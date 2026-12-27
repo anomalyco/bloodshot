@@ -1,0 +1,264 @@
+/// Regression tests for fail-closed MetalRT command-buffer and encoder completion
+/// plus multi-frame moving-instance frame-hash determinism across readback and the
+/// native AVFoundation IOSurface sink.
+namespace bloodshot
+
+priv extern service SyncFaultHost {
+    fn fail_next_encoders(n: u32) -> u64 = "bloodshot_gpu_fail_next_encoders"
+}
+
+@derive(Copy)
+priv struct SphereRingRig {
+    priv tile: MeshId
+    priv sphere: MeshId
+}
+
+priv fn ring_sphere_pose(index: u64, t: f32) -> Transform3D {
+    let angle = index.to_f32() * 6.2831853 / 8.0 + t * 2.0
+    let x = std.f32.cos(angle) * 1.8
+    let z = std.f32.sin(angle) * 1.8
+    let y = 0.4 + 0.1 * std.f32.sin(angle * 2.0 + t * 3.0)
+    Transform3D.at(v3(x, y, z))
+}
+
+impl Painter for SphereRingRig {
+    fn draw(rig: SphereRingRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        v.stack("ring", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>
+            let t0 = secs(sample.t_ns)
+            let t1 = t0 + stage.shutter_s
+            let cam = Camera3D.photograph(v3(0.0, 3.6, 5.4), v3(0.0, 0.2, 0.0), 6.4, 0.024, 0.036, 0.0)
+            stage.scene3d.begin_shutter(cam, cam, Trace3D {
+                spp: 2u32, bounces: 2u32, sample_key: .Some(sample.frame + 1u64)
+                denoise_passes: 0u32, environment: v3(0.01, 0.01, 0.01), exposure: 1.0
+            })
+            let light = Material3D { albedo: v3(0.85, 0.85, 0.82), roughness: 0.6 }
+            let dark = Material3D { albedo: v3(0.10, 0.10, 0.12), roughness: 0.6 }
+            let flat = Transform3D {}.rotated_about(v3(1.0, 0.0, 0.0), -1.5707963)
+            for iz in 0..4 {
+                for ix in 0..4 {
+                    let pos = v3(ix.to_f32() - 1.5, 0.0, iz.to_f32() - 1.5)
+                    let mat = if (ix + iz) % 2 == 0 { light } else { dark }
+                    stage.scene3d.instance(rig.tile, Transform3D { origin: pos, ..flat }, mat)
+                }
+            }
+            let blue = Material3D { albedo: v3(0.08, 0.28, 0.92), roughness: 0.25 }
+            for i in 0..8 {
+                stage.scene3d.moving_instance_trs(
+                    rig.sphere, ring_sphere_pose(i, t0), ring_sphere_pose(i, t1), blue,
+                )
+            }
+            stage.scene3d.area_light(
+                rig.tile, v3(-2.5, 5.0, 2.5), v3(0.0, 0.0, 0.0), v3(0.0, 1.0, 0.0),
+                2.5, 2.5, v3(200.0, 200.0, 200.0),
+            )
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { log_contrast: 1.0 })
+        }
+    }
+}
+
+priv fn build_ring_scene(spec: CanvasSpec) -> Scene<SphereRingRig> {
+    let g = Geometry3D {}
+    let tile = g.add(Mesh3D.panel())
+    let sphere = g.add(Mesh3D.sphere(0.32, 1u64))
+    let dur = ms(1000)
+    Scene<SphereRingRig> {
+        title: "SphereRingSync", spec, duration_ns: dur, geometry: move g
+        rig: SphereRingRig { tile, sphere }
+        tl: CompiledTimeline.empty(dur), audio: []
+    }
+}
+
+priv fn digest_frame(av_handle: u64, bgra: [u8]) -> str needs { Host } {
+    let hex_buf = std.buf.filled<u8>(64u64, 0u8)
+    let hex = std.buf.slice_mut<u8>(mut hex_buf, 0u64, 64u64)
+    assert Host.encoder_sha256(av_handle, bgra, mut hex) == 1u64
+    std.text.from_utf8_lossy(std.buf.slice<u8>(hex_buf, 0u64, 64u64))
+}
+
+priv fn assert_corners_opaque_and_lit(bgra: [u8], w: u64, h: u64) {
+    let xs: [u64; 2] = [0u64, w - 1u64]
+    let ys: [u64; 2] = [0u64, h - 1u64]
+    for yi in 0..2 {
+        for xi in 0..2 {
+            let a = bgra[(ys[yi] * w + xs[xi]) * 4u64 + 3u64]
+            assert a == 255u8
+        }
+    }
+    let sum: u64 = 0
+    let bright: u64 = 0
+    for i in 0..(w * h) {
+        let o = i * 4u64
+        let b = bgra[o].to_u64()
+        let g = bgra[o + 1u64].to_u64()
+        let r = bgra[o + 2u64].to_u64()
+        sum += b + g + r
+        if b > 120u64 || g > 120u64 || r > 120u64 { bright += 1u64 }
+    }
+    // Environment-only background (0.01 linear) stays dark and uniform, far below the lit scene.
+    let mean = sum / (w * h * 3u64)
+    assert mean > 30u64 && bright > 200u64
+}
+
+test "bloodshot.gpu: Scene3D TLAS encoder fault and dropped UI flush fail closed" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, ui.WindowHost, Host, SyncFaultHost } {
+        let w = 128u64
+        let h = 72u64
+        let spec = CanvasSpec {
+            width_px: EvenPx(w.to_u32()), height_px: EvenPx(h.to_u32())
+            scale: BackingScale.OneX, ..CanvasSpec.hd1080p60()
+        }
+        let scene = build_ring_scene(spec)
+        let blur = BlurConfig { mode: ShutterMode.Fixed { samples: 1u8 } }
+        let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+        defer sh.close()
+        let eval = EvalHarness.for_spec(scene.tl, spec)
+        let post = PostScratch.new()
+        let prev: Option<FrameHash> = .None
+        let pixels = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+
+        // Warm frame 0 so geometry BLASes and pipelines are resident.
+        let req0 = FrameRenderSpec { output: spec, frame: 0u64, n_sub: 1u8, blur }
+        assert !render_frame_gpu(scene, req0, mut sh, mut eval, mut post, mut prev)?
+        let out0 = std.buf.slice_mut<u8>(mut pixels, 0u64, spec.frame_bytes())
+        canvas_read_into(spec, mut out0)?
+        let view0 = std.buf.slice<u8>(pixels, 0u64, spec.frame_bytes())
+        assert_corners_opaque_and_lit(view0, w, h)
+        let ref_hash = digest_frame(0u64, view0)
+
+        // Fail the TLAS acceleration-structure encoder on frame 1 (readback path).
+        prev = .None
+        assert SyncFaultHost.fail_next_encoders(1u32) == 1u64
+        let req1 = FrameRenderSpec { output: spec, frame: 1u64, n_sub: 1u8, blur }
+        let fault_msg: Option<str> = try {
+            let _ = render_frame_gpu(scene, req1, mut sh, mut eval, mut post, mut prev)?
+            .None
+        } catch {
+            Error { detail, .. } => .Some(detail)
+        }
+        let _ = SyncFaultHost.fail_next_encoders(0u32)
+        let .Some(msg) = fault_msg else { assert false; return }
+        assert msg.contains("TLAS")
+        let out_bad = std.buf.slice_mut<u8>(mut pixels, 0u64, spec.frame_bytes())
+        assert Host.canvas_read_bgra(mut out_bad, w.to_u32(), h.to_u32()) == 0u64
+
+        // Fail the TLAS encoder on the native AVFoundation sink: must not hash or commit.
+        let .Some(dir) = open_test_dir("pathtrace_sync_fault") else { assert false; return }
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let mp4 = std.path.join_in(std.path.host_flavor(), dir, "fault.mp4")
+        let none = std.bytes.Bytes.with_capacity(0)
+        let av = Host.av_open_with_bitrate(mp4, w, h, 60, 0, 0, 18, 0u32, 0u32, 0, none.view_of())
+        assert av != 0u64
+        prev = .None
+        assert SyncFaultHost.fail_next_encoders(1u32) == 1u64
+        let req_av = FrameRenderSpec { output: spec, frame: 2u64, n_sub: 1u8, blur, av_handle: av }
+        let av_fault: Option<str> = try {
+            let _ = render_frame_gpu(scene, req_av, mut sh, mut eval, mut post, mut prev)?
+            .None
+        } catch {
+            Error { detail, .. } => .Some(detail)
+        }
+        let _ = SyncFaultHost.fail_next_encoders(0u32)
+        let .Some(av_msg) = av_fault else { let _ = Host.av_abort(av); assert false; return }
+        assert av_msg.contains("TLAS")
+        let hex_buf = std.buf.filled<u8>(64u64, 0u8)
+        let hex = std.buf.slice_mut<u8>(mut hex_buf, 0u64, 64u64)
+        let empty_bgra: [u8; 0] = []
+        assert Host.encoder_sha256(av, empty_bgra, mut hex) == 0u64
+        assert Host.av_commit_captured(av) == 0u64
+        let _ = Host.av_abort(av)
+
+        // An armed base pass whose UI submission never fired must fail closed.
+        let blank: [f32; 0] = []
+        assert Host.canvas_begin(0u64, 0u32, 0.0, 0u32) == 1u64
+        assert Host.canvas_arm_base(sh.host_handle(), w.to_u32(), h.to_u32(), 1.0, blank, 0u32, 0u32, 1u32, blank, blank, 0u32) == 1u64
+        Host.canvas_ui_done()
+        assert Host.canvas_finish() == 0u64
+        let out_drop = std.buf.slice_mut<u8>(mut pixels, 0u64, spec.frame_bytes())
+        assert Host.canvas_read_bgra(mut out_drop, w.to_u32(), h.to_u32()) == 0u64
+
+        // Subsequent clean render recovers bit-identically.
+        prev = .None
+        assert !render_frame_gpu(scene, req0, mut sh, mut eval, mut post, mut prev)?
+        let out_rec = std.buf.slice_mut<u8>(mut pixels, 0u64, spec.frame_bytes())
+        canvas_read_into(spec, mut out_rec)?
+        assert digest_frame(0u64, std.buf.slice<u8>(pixels, 0u64, spec.frame_bytes())) == ref_hash
+    }
+}
+
+priv fn collect_readback_hashes(scene: Scene<SphereRingRig>, spec: CanvasSpec, count: u64) -> Vec<str>
+    needs { ui.WindowHost, Host } fails { Error } {
+    let blur = BlurConfig { mode: ShutterMode.Fixed { samples: 1u8 } }
+    let reader = SceneReader.open(scene, spec)?
+    let pixels = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+    let hashes: Vec<str> = Vec.with_capacity(count)
+    let problem: Option<Error> = try {
+        for f in 0..count {
+            let dst = std.buf.slice_mut<u8>(mut pixels, 0u64, spec.frame_bytes())
+            reader.read_bgra(scene, f, blur, mut dst)?
+            let view = std.buf.slice<u8>(pixels, 0u64, spec.frame_bytes())
+            assert_corners_opaque_and_lit(view, spec.width_px.to_u64(), spec.height_px.to_u64())
+            hashes.push(digest_frame(0u64, view))
+        }
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    reader.close()
+    if problem is .Some(e) { fail e }
+    move hashes
+}
+
+test "bloodshot.gpu: moving-instance Scene3D frame hashes match across readback and AVFoundation" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, ui.WindowHost, Host } {
+        let w = 128u64
+        let h = 72u64
+        let count = 12u64
+        let spec = CanvasSpec {
+            width_px: EvenPx(w.to_u32()), height_px: EvenPx(h.to_u32())
+            scale: BackingScale.OneX, ..CanvasSpec.hd1080p60()
+        }
+        let scene = build_ring_scene(spec)
+        let run_a = collect_readback_hashes(scene, spec, count)?
+        let run_b = collect_readback_hashes(scene, spec, count)?
+        assert run_a.len() == count && run_b.len() == count
+        for i in 0..count {
+            assert run_a[i] == run_b[i]
+            for j in (i + 1u64)..count {
+                assert run_a[i] != run_a[j]
+            }
+        }
+
+        // Native AVFoundation IOSurface sink (exercises the 4-corner linear-resolve receipt).
+        let .Some(dir) = open_test_dir("pathtrace_sync_av") else { assert false; return }
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let mp4 = std.path.join_in(std.path.host_flavor(), dir, "ring.mp4")
+        let none = std.bytes.Bytes.with_capacity(0)
+        let av = Host.av_open_with_bitrate(mp4, w, h, 60, 0, 0, 18, 0u32, 0u32, 0, none.view_of())
+        assert av != 0u64
+        let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+        defer sh.close()
+        let eval = EvalHarness.for_spec(scene.tl, spec)
+        let post = PostScratch.new()
+        let prev: Option<FrameHash> = .None
+        let blur = BlurConfig { mode: ShutterMode.Fixed { samples: 1u8 } }
+        let empty_bgra: [u8; 0] = []
+        let av_err: Option<Error> = try {
+            for f in 0..count {
+                let req = FrameRenderSpec { output: spec, frame: f, n_sub: 1u8, blur, av_handle: av }
+                assert !render_frame_gpu(scene, req, mut sh, mut eval, mut post, mut prev)?
+                assert digest_frame(av, empty_bgra) == run_a[f]
+                assert Host.av_commit_captured(av) == 1u64
+            }
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        if av_err is .Some(e) {
+            let _ = Host.av_abort(av)
+            fail e
+        }
+        assert Host.av_finish(av) == 1u64
+    }
+}

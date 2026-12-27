@@ -157,10 +157,11 @@ BLOODSHOT_EXPORT void bloodshot_canvas_4x_flush(
         ui_metal_render_frame(m, quads, (uint32_t)nq, tris, (uint32_t)nt, icons, (uint32_t)ni,
             runs, (uint32_t)nr, text, len, strokes, (uint32_t)ns, images, (uint32_t)nm,
             clips, (uint32_t)nc, 0.0f, UI_METAL_FRAME_OFFSCREEN);
-        if (batch && batch.status < MTLCommandBufferStatusCompleted) [batch waitUntilCompleted];
+        char batch_err[BS_ERR_CAP] = {0};
+        const bool batch_ok = !batch || bs_metal_wait(batch, "4x GPU canvas batch failed", batch_err, sizeof(batch_err));
         pthread_mutex_lock(&bs_cv_mu);
-        if (!g_replay.draw || !bs_cv_completed_locked() || (batch && batch.status != MTLCommandBufferStatusCompleted)) {
-            bs_cv_fail("4x GPU canvas submission failed");
+        if (!g_replay.draw || !bs_cv_completed_locked() || !batch_ok) {
+            bs_cv_fail(batch_err[0] ? batch_err : "4x GPU canvas submission failed");
             g_cv.step_ok = false;
             if (g_replay.record) g_replay.record->len = 0;
         }

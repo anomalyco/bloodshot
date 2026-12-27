@@ -189,11 +189,7 @@ static bool strip_verify_pending(char *err, size_t cap) {
 
 static bool strip_verify(id<MTLCommandBuffer> cb, MTLRegion tile, NSUInteger slot,
                          char *err, size_t cap) {
-    [cb waitUntilCompleted];
-    if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
-        bs_err_set_ns(err,cap,"Scene3D tiled dispatch",cb.error);
-        return false;
-    }
+    if (!bs_metal_wait(cb, "Scene3D tiled dispatch", err, cap)) return false;
     return strip_check_receipt(tile, slot, err, cap);
 }
 
@@ -408,7 +404,7 @@ static id<MTLCommandBuffer> trace_strips(id<MTLCommandBuffer> cb, Accel tree, Bs
                 g_strips.edges[slot]=[cb.device newBufferWithLength:need options:MTLResourceStorageModeShared];
             }
             edges=g_strips.edges[slot];
-            if (!edges) { bs_err_set(err,cap,"Scene3D sample queue unavailable"); goto fail; }
+            if (!edges) { [ce endEncoding]; bs_err_set(err,cap,"Scene3D sample queue unavailable"); goto fail; }
             // MTLDispatchThreadgroupsIndirectArguments followed by pixel count.
             const uint32_t empty[8]={0,1,1,0,0,1,1,0};
             memcpy(edges.contents,empty,sizeof(empty));

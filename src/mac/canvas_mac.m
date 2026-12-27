@@ -164,15 +164,18 @@ static bool cv_encode_tails(id<MTLCommandBuffer> cb, id<MTLTexture> base, id<MTL
         if (emits) {
             id<MTLTexture> dst = av_dst ? av_dst : g_cv.alt.unorm;
             // cinema_resolve with CN_LINEAR=1 writes alpha 255 to every pixel of a 1-mip BGRA8 target.
-            // Seed the four corners to alpha 0 while alt is idle so finish catches a partial dispatch.
-            const bool mark = w > 0u && h > 0u && dst == g_cv.alt.unorm && !run_lens &&
-                              !g_replay.batch && !g_replay.inflight;
+            // Seed the four corners to alpha 0 while the target is idle so finish catches a partial dispatch.
+            const bool idle = w > 0u && h > 0u && !g_replay.batch && !g_replay.inflight;
+            const bool mark = idle && dst == g_cv.alt.unorm && !run_lens;
+            const bool mark_av = idle && dst == av_dst && dst.mipmapLevelCount == 1u &&
+                                 bs_av_linear_receipt(g_cv.av_handle, w, h, false, NULL, 0);
             if (mark) cv_mark_linear_receipt(&g_cv.alt, w, h);
             bool separated = g_cv.trace.count && !g_cv.trace.camera[65] && g_cv.trace.camera[66] > 0;
             if (!bs_cinema_encode_tex(cb, plate, ink, dst, w, h, g_cv.cinema_params, g_cv.cinema_seed,
                                       separated, NULL, bs_cv_err, sizeof(bs_cv_err))) return false;
             cv_wrote(dst, av_dst, &cur, &in_av);
             if (mark) g_cv.linear_receipt = true;
+            if (mark_av) g_cv.av_linear_receipt = true;
         }
     } else if (g_cv.blur_on) {
         id<MTLTexture> dst = !blur_last ? nil : ((av_dst && !run_cinema) ? av_dst : g_cv.alt.unorm);
@@ -367,17 +370,9 @@ bool bs_cv_completed_locked(void) {
     id<MTLCommandBuffer> cb = g_replay.draw;
     if (!cb) return g_cv.step_ok;
     g_replay.draw = nil;
-    MTLCommandBufferStatus state = cb.status;
-    if (state == MTLCommandBufferStatusCommitted || state == MTLCommandBufferStatusScheduled) {
-        [cb waitUntilCompleted];
-        state = cb.status;
-    }
-    if (state != MTLCommandBufferStatusCompleted || cb.error != nil) {
-        if (!bs_cv_err[0]) {
-            char msg[96];
-            snprintf(msg, sizeof(msg), "GPU canvas flush failed (status=%lu)", (unsigned long)state);
-            bs_err_set_ns(bs_cv_err, sizeof(bs_cv_err), msg, cb.error);
-        }
+    char err[BS_ERR_CAP];
+    if (!bs_metal_wait(cb, "GPU canvas flush failed", err, sizeof(err))) {
+        bs_cv_fail(err);
         g_cv.step_ok = false;
     }
     return g_cv.step_ok;
@@ -415,6 +410,7 @@ void bs_cv_end_frame_locked(bool ok) {
     g_cv.isolation.active = g_cv.isolation.armed = 0;
     g_cv.mattes.count = 0;  // also called by begin, including after an aborted sample
     g_cv.linear_receipt = false;
+    g_cv.av_linear_receipt = false;
     g_cv.mode = BS_CV_IDLE;
 }
 
@@ -681,6 +677,10 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_finish(void) {
             ok = g_replay.batch && cv_encode_tails(g_replay.batch, nil, nil) && bs_cv_submit_locked();
         }
         if (ok && g_cv.linear_receipt && !cv_verify_linear_receipt(&g_cv.frame, g_cv.width, g_cv.height)) {
+            ok = false;
+        }
+        if (ok && g_cv.av_linear_receipt &&
+            !bs_av_linear_receipt(g_cv.av_handle, g_cv.width, g_cv.height, true, bs_cv_err, sizeof(bs_cv_err))) {
             ok = false;
         }
         if (!ok) {

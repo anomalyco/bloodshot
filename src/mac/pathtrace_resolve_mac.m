@@ -73,7 +73,7 @@ typedef void (*FnOidnExecuteFilter)(OidnFilter);
 typedef void (*FnOidnSyncDevice)(OidnDevice);
 
 typedef struct {
-    bool ready, useShared, sharedQueue, bufF32, bound;
+    bool ready, useShared, sharedQueue, bufF32, bound, pendingAsync;
     BsOidnAuxMode auxMode;
     int version, quality;
     double pendingInitMs;
@@ -106,6 +106,7 @@ typedef struct {
     FnOidnSyncDevice syncDevice;
     id<MTLBuffer> mtlColor, mtlAlbedo, mtlNormal, mtlAlpha;
     id<MTLComputePipelineState> packPSO[2], unpackPSO[2];
+    id<MTLCommandBuffer> pendingPackCb;
 } BsOidnState;
 static BsOidnState g_oidn;
 
@@ -203,8 +204,9 @@ static bool oidn_check_err(const char *what, char *err, size_t cap) {
     const char *msg = NULL;
     int code = g_oidn.getDeviceError(g_oidn.dev, &msg);
     if (code == BS_OIDN_ERROR_NONE) return true;
-    snprintf(err, cap, "BLOODSHOT_DENOISE=oidn %s failed (code %d): %s",
-             what, code, msg ? msg : "unknown error");
+    if (err && cap > 0u)
+        snprintf(err, cap, "BLOODSHOT_DENOISE=oidn %s failed (code %d): %s",
+                 what, code, msg ? msg : "unknown error");
     return false;
 }
 
@@ -645,34 +647,39 @@ id<MTLCommandBuffer> bs_trace_oidn(id<MTLCommandBuffer> cb, id<MTLTexture> diff,
     FnOidnExecuteFilter runFilter = canAsync ? g_oidn.executeFilterAsync : g_oidn.executeFilter;
     if (!canAsync && !bs_metal_finish(cb, "Scene3D OIDN pack", err, cap)) return nil;
 
+    id<MTLCommandBuffer> outCb = nil;
     const uint64_t t0 = logInfo ? mach_absolute_time() : 0u;
-    if (canAsync) [cb commit];
+    if (canAsync) {
+        g_oidn.pendingPackCb = cb;
+        g_oidn.pendingAsync = true;
+        [cb commit];
+    }
     const size_t pxBytes = f32 ? (size_t)BS_OIDN_FLOAT_PIXEL_BYTES : (size_t)BS_OIDN_HALF_PIXEL_BYTES;
     const size_t bytes = (size_t)w * (size_t)h * pxBytes;
     if (!g_oidn.useShared) {
         g_oidn.writeBuffer(g_oidn.oidnColor, 0, bytes, g_oidn.mtlColor.contents);
         g_oidn.writeBuffer(g_oidn.oidnAlbedo, 0, bytes, g_oidn.mtlAlbedo.contents);
         g_oidn.writeBuffer(g_oidn.oidnNormal, 0, bytes, g_oidn.mtlNormal.contents);
-        if (!oidn_check_err("oidnWriteBuffer", err, cap)) return nil;
+        if (!oidn_check_err("oidnWriteBuffer", err, cap)) goto fail_async;
     }
     if (auxMode == BS_OIDN_AUX_PREFILTER) {
         runFilter(g_oidn.albedoFilter);
-        if (!oidn_check_err("oidnExecuteFilter(albedo)", err, cap)) return nil;
+        if (!oidn_check_err("oidnExecuteFilter(albedo)", err, cap)) goto fail_async;
         runFilter(g_oidn.normalFilter);
-        if (!oidn_check_err("oidnExecuteFilter(normal)", err, cap)) return nil;
+        if (!oidn_check_err("oidnExecuteFilter(normal)", err, cap)) goto fail_async;
     }
     runFilter(g_oidn.filter);
-    if (!oidn_check_err("oidnExecuteFilter", err, cap)) return nil;
+    if (!oidn_check_err("oidnExecuteFilter", err, cap)) goto fail_async;
     if (!g_oidn.useShared) {
         g_oidn.readBuffer(g_oidn.oidnColor, 0, bytes, g_oidn.mtlColor.contents);
-        if (!oidn_check_err("oidnReadBuffer", err, cap)) return nil;
+        if (!oidn_check_err("oidnReadBuffer", err, cap)) goto fail_async;
     }
     if (logInfo) {
         // Sync only when logging telemetry so oidn_exec_ms reflects GPU execution rather
         // than CPU enqueue latency; normal renders let unpack stay pipelined on the queue.
         if (canAsync && g_oidn.syncDevice) {
             g_oidn.syncDevice(g_oidn.dev);
-            if (!oidn_check_err("oidnSyncDevice", err, cap)) return nil;
+            if (!oidn_check_err("oidnSyncDevice", err, cap)) goto fail_async;
         }
         const double execMs = oidn_ms_since(t0);
         fprintf(stderr,
@@ -683,19 +690,36 @@ id<MTLCommandBuffer> bs_trace_oidn(id<MTLCommandBuffer> cb, id<MTLTexture> diff,
                 oidn_aux_mode_name(auxMode), oidn_quality_name(quality), f32 ? 1 : 0);
     }
 
-    id<MTLCommandBuffer> outCb = [bs_metal_queue() commandBuffer];
+    outCb = [bs_metal_queue() commandBuffer];
     if (!outCb) {
         bs_err_set(err, cap, "BLOODSHOT_DENOISE=oidn: unpack command buffer unavailable");
-        return nil;
+        goto fail_async;
     }
     ce = bs_metal_compute(outCb, "Scene3D OIDN unpack", err, cap);
-    if (!ce) return nil;
+    if (!ce) goto fail_async;
     [ce setComputePipelineState:g_oidn.unpackPSO[psoSlot]];
     [ce setBuffer:g_oidn.mtlColor offset:0 atIndex:0];
     [ce setBuffer:g_oidn.mtlAlpha offset:0 atIndex:1];
     [ce setBytes:&params length:sizeof(params) atIndex:2];
     [ce setTexture:dst atIndex:0];
-    if (!bs_metal_dispatch(ce, w, h)) return nil;
+    if (!bs_metal_dispatch(ce, w, h)) goto fail_async;
     return outCb;
+
+fail_async:
+    if (canAsync && g_oidn.syncDevice) g_oidn.syncDevice(g_oidn.dev);
+    (void)bs_trace_oidn_finish(NULL, 0);
+    return nil;
+}
+
+bool bs_trace_oidn_finish(char *err, size_t cap) {
+    id<MTLCommandBuffer> packCb = g_oidn.pendingPackCb;
+    const bool wasAsync = g_oidn.pendingAsync;
+    g_oidn.pendingPackCb = nil;
+    g_oidn.pendingAsync = false;
+    bool ok = !packCb || bs_metal_wait(packCb, "Scene3D OIDN pack", err, cap);
+    if (wasAsync && g_oidn.ready && g_oidn.getDeviceError) {
+        if (!oidn_check_err("oidnExecuteFilterAsync", ok ? err : NULL, ok ? cap : 0u)) ok = false;
+    }
+    return ok;
 }
 #pragma GCC visibility pop

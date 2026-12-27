@@ -35,11 +35,15 @@ id<MTLComputePipelineState> bs_metal_compile_pipeline(NSString *source, NSString
 // dropping itself. `bloodshot_gpu_fail_next_encoders` makes the next n calls fail (tests).
 id<MTLComputeCommandEncoder> bs_metal_compute(id<MTLCommandBuffer> cb, const char *what, char *err_buf, size_t err_cap);
 id<MTLBlitCommandEncoder> bs_metal_blit(id<MTLCommandBuffer> cb, const char *what, char *err_buf, size_t err_cap);
+id<MTLAccelerationStructureCommandEncoder> bs_metal_accel(id<MTLCommandBuffer> cb, const char *what, char *err_buf, size_t err_cap);
 
 // Dispatches `w x h` threads in 16 x 16 groups and ends `ce`. False, with nothing encoded, when
 // `ce` is nil.
 bool bs_metal_dispatch(id<MTLComputeCommandEncoder> ce, NSUInteger w, NSUInteger h);
-// Commits `cb` and waits for it. Returns false with "`what`: reason" in `err_buf` if it failed.
+// Waits for an already-committed `cb` (never blocking on an uncommitted buffer) and returns true
+// only when it finished with MTLCommandBufferStatusCompleted and a nil error.
+bool bs_metal_wait(id<MTLCommandBuffer> cb, const char *what, char *err_buf, size_t err_cap);
+// Commits `cb` and waits via `bs_metal_wait`. Returns false with "`what` (status=...): reason" on failure.
 bool bs_metal_finish(id<MTLCommandBuffer> cb, const char *what, char *err_buf, size_t err_cap);
 
 // A private-storage texture on the shared device, for intermediates the CPU never touches.

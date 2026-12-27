@@ -12,6 +12,7 @@
 #pragma GCC visibility push(hidden)
 
 void bs_err_set_ns(char *err_buf, size_t err_cap, const char *prefix, NSError *err) {
+    if (!err_buf || err_cap == 0u) return;
     const char *detail = err ? [[err localizedDescription] UTF8String] : NULL;
     // Metal appends the real diagnostic after all earlier warnings. Keep
     // its file and line in the bounded error packet, even for large shaders.
@@ -159,6 +160,12 @@ id<MTLBlitCommandEncoder> bs_metal_blit(id<MTLCommandBuffer> cb, const char *wha
     return be;
 }
 
+id<MTLAccelerationStructureCommandEncoder> bs_metal_accel(id<MTLCommandBuffer> cb, const char *what, char *err_buf, size_t err_cap) {
+    id<MTLAccelerationStructureCommandEncoder> ae = (cb && !bs_encoder_fault()) ? [cb accelerationStructureCommandEncoder] : nil;
+    if (!ae) bs_encoder_err(what, "acceleration-structure", err_buf, err_cap);
+    return ae;
+}
+
 // Makes the calling thread's next `n` encoder requests through `bs_metal_compute` /
 // `bs_metal_blit` fail, so a test can prove a pass reports a lost encoder instead of returning
 // success. Returns 1.
@@ -174,16 +181,32 @@ bool bs_metal_dispatch(id<MTLComputeCommandEncoder> ce, NSUInteger w, NSUInteger
     return true;
 }
 
+bool bs_metal_wait(id<MTLCommandBuffer> cb, const char *what, char *err_buf, size_t err_cap) {
+    if (!cb) {
+        if (err_buf && err_cap > 0u) bs_err_set(err_buf, err_cap, what);
+        return false;
+    }
+    MTLCommandBufferStatus st = cb.status;
+    if (st == MTLCommandBufferStatusCommitted || st == MTLCommandBufferStatusScheduled) {
+        [cb waitUntilCompleted];
+        st = cb.status;
+    }
+    if (st == MTLCommandBufferStatusCompleted && cb.error == nil) return true;
+    if (err_buf && err_cap > 0u) {
+        char msg[192];
+        snprintf(msg, sizeof(msg), "%s (status=%lu)", what ? what : "Metal command buffer failed", (unsigned long)st);
+        bs_err_set_ns(err_buf, err_cap, msg, cb.error);
+    }
+    return false;
+}
+
 bool bs_metal_finish(id<MTLCommandBuffer> cb, const char *what, char *err_buf, size_t err_cap) {
     if (!cb) {
-        bs_err_set(err_buf, err_cap, what);
+        if (err_buf && err_cap > 0u) bs_err_set(err_buf, err_cap, what);
         return false;
     }
     [cb commit];
-    [cb waitUntilCompleted];
-    if (cb.status == MTLCommandBufferStatusCompleted) return true;
-    bs_err_set_ns(err_buf, err_cap, what, cb.error);
-    return false;
+    return bs_metal_wait(cb, what, err_buf, err_cap);
 }
 
 static MTLTextureDescriptor *bs_texture_descriptor(

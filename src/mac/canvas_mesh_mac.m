@@ -169,10 +169,8 @@ bool bs_mesh_encode(BsLayerMesh *mesh, id<MTLCommandBuffer> cb, id<MTLTexture> t
 bool bs_mesh_complete(BsLayerMesh *mesh, char *err, size_t cap) {
     id<MTLCommandBuffer> draw = mesh->draw;
     mesh->draw = nil;
-    if (draw && (draw.status == MTLCommandBufferStatusCommitted || draw.status == MTLCommandBufferStatusScheduled)) {
-        [draw waitUntilCompleted];
-    }
-    if (draw && draw.status == MTLCommandBufferStatusCompleted) return true;
-    if (!err[0]) bs_err_set_ns(err, cap, "oversized project triangle submission did not complete", draw.error);
+    char msg[BS_ERR_CAP];
+    if (bs_metal_wait(draw, "oversized project triangle submission did not complete", msg, sizeof(msg))) return true;
+    if (err && cap > 0u && !err[0]) bs_err_set(err, cap, msg);
     return false;
 }

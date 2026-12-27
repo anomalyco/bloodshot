@@ -271,7 +271,7 @@ typedef struct {
     BsExposure exposure;           // optional scene-linear background and title integral
     BsExposure backdrop;           // camera misses behind Scene3D, independent of indirect light
     id<MTLTexture> primary;        // RG32F, only for post-Scene3D stamps
-    bool linear, linear_receipt, negative_ready, film_ready, film_graded;
+    bool linear, linear_receipt, av_linear_receipt, negative_ready, film_ready, film_graded;
     BsDualTex frame;               // the picture so far
     BsDualTex alt;                 // the next pass's output, swapped with `frame`
     BsDualTex layer;               // a layer with its own ShaderStamps
@@ -505,6 +505,10 @@ bool bs_av_encode_yuv420p(id<MTLCommandBuffer> cb, id<MTLTexture> src_unorm, id<
                           char *err_buf, size_t err_cap);
 bool bs_yuv420_stage(uint64_t handle, BsAvTarget *target);
 bool bs_yuv420_mark(uint64_t handle, bool ok);
+
+// Seeds (verify=false, alpha 0) or checks (verify=true, alpha 255) the four corner pixels of a
+// staged opaque 1-mip BGRA8 AVAssetWriter pixel buffer to catch a missed or partial linear resolve.
+bool bs_av_linear_receipt(uint64_t av_handle, uint32_t w, uint32_t h, bool verify, char *err_buf, size_t err_cap);
 
 // Marks `av_handle`'s staged pixel buffer captured (`ok`) or drops it.
 void bs_av_mark_captured(uint64_t av_handle, bool ok);

@@ -301,8 +301,9 @@ static id<MTLCommandBuffer> timed_flush(id<MTLCommandBuffer> cb, const char *wha
 
 static bool finish_plate(id<MTLCommandBuffer> cb, const char *what, Accel built,
                          id<MTLBuffer> descs, NSUInteger count, char *err, size_t cap) {
-    if (!bs_metal_finish(cb, what, err, cap)) { strip_clear_pending(); bs_trace_spheres_invalidate(); return false; }
-    if (!strip_verify_pending(err, cap)) { bs_trace_spheres_invalidate(); return false; }
+    bool ok = bs_metal_finish(cb, what, err, cap);
+    ok = bs_trace_oidn_finish(ok ? err : NULL, ok ? cap : 0u) && ok;
+    if (!ok || !strip_verify_pending(err, cap)) { strip_clear_pending(); bs_trace_spheres_invalidate(); return false; }
     if (built && descs) {
         NSUInteger bytes = count * sizeof(MTLAccelerationStructureInstanceDescriptor);
         NSData *copy = [NSData dataWithBytes:descs.contents length:bytes];
@@ -591,6 +592,7 @@ static bool render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex
 
 static bool finish_trace(BsTrace *frame, bool ok) {
     if (!ok) {
+        (void)bs_trace_oidn_finish(NULL, 0u);
         viewerIdW = viewerIdH = 0;
         if (frame->spheres.totalCount > 0u) bs_trace_spheres_invalidate();
     }

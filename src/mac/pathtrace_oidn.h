@@ -30,4 +30,8 @@ id<MTLCommandBuffer> bs_trace_oidn(id<MTLCommandBuffer> cb, id<MTLTexture> diff,
                                    id<MTLTexture> dst, uint32_t ox, uint32_t oy,
                                    uint32_t w, uint32_t h, bool mist, char *err, size_t cap);
 
+// Waits for any asynchronously committed OIDN pack command buffer and checks the OIDN device error
+// once the frame's unpack command buffer finishes (or drains it on an aborted exposure).
+bool bs_trace_oidn_finish(char *err, size_t cap);
+
 #pragma GCC visibility pop

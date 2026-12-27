@@ -224,11 +224,7 @@ bool bs_sparse_vol_sync(BsSparseVol *v, char *err, size_t err_cap) {
             bs_err_set(err, err_cap, "D3: submit the encoded work before readback");
             return false;
         }
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            bs_err_set_ns(err, err_cap, "D3 command buffer", cb.error);
-            return false;
-        }
+        if (!bs_metal_wait(cb, "D3 command buffer", err, err_cap)) return false;
         v->last = nil;
     }
     const uint32_t *n = v->blk.contents;

@@ -109,8 +109,10 @@ static BsAccel blas_cache_lookup(id<MTLDevice> dev, id<MTLCommandBuffer> cb,
             if (!owner) { blas_cache_clear_slot_locked(i, &stale); break; }
             if (owner != cb) {
                 MTLCommandBufferStatus st = owner.status;
-                if (st == MTLCommandBufferStatusError) blas_cache_clear_slot_locked(i, &stale);
-                if (st != MTLCommandBufferStatusCompleted) break;
+                const bool faulted = st == MTLCommandBufferStatusError ||
+                                     (st == MTLCommandBufferStatusCompleted && owner.error != nil);
+                if (faulted) blas_cache_clear_slot_locked(i, &stale);
+                if (st != MTLCommandBufferStatusCompleted || faulted) break;
                 e->ready = true;
                 e->buildCb = nil;
             }
@@ -208,7 +210,7 @@ static void blas_cache_store(id<MTLDevice> dev, id<MTLCommandBuffer> cb,
     if (storedSlot >= 0 && cb) {
         [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
             BsAccel drop = nil;
-            bool ok = done.status == MTLCommandBufferStatusCompleted;
+            bool ok = done.status == MTLCommandBufferStatusCompleted && done.error == nil;
             pthread_mutex_lock(&g_blas_mu);
             BsBlasEntry *e = &g_blas_cache[storedSlot];
             if (e->used && e->gen == storedGen) {
@@ -237,7 +239,7 @@ static BsAccel bs_trace_build_opt(id<MTLCommandBuffer> cb, MTLAccelerationStruct
         : pool_acquire_accel(dev, cb, sz);
     id<MTLBuffer> scratch = pool_acquire_scratch(dev, cb, size.buildScratchBufferSize);
     if (!as || !scratch) return nil;
-    id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
+    id<MTLAccelerationStructureCommandEncoder> enc = bs_metal_accel(cb, "Scene3D acceleration structure", NULL, 0);
     if (!enc) return nil;
     [enc buildAccelerationStructure:as descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
     [enc endEncoding];
@@ -314,7 +316,7 @@ BsAccel bs_trace_blas_into(id<MTLCommandBuffer> cb, id<MTLBuffer> vb, NSUInteger
     const bool doRefit = srcRefit && srcRefit.device == dev && dst.size >= srcRefit.size;
     const NSUInteger scratchNeed = doRefit ? sizes.refitScratchBufferSize : sizes.buildScratchBufferSize;
     id<MTLBuffer> scratch = pool_acquire_scratch(dev, cb, scratchNeed);
-    id<MTLAccelerationStructureCommandEncoder> enc = scratch ? [cb accelerationStructureCommandEncoder] : nil;
+    id<MTLAccelerationStructureCommandEncoder> enc = scratch ? bs_metal_accel(cb, "Scene3D acceleration structure", NULL, 0) : nil;
     if (!enc) return nil;
     if (doRefit) {
         [enc refitAccelerationStructure:srcRefit descriptor:desc destination:dst

@@ -362,6 +362,57 @@ bool bs_av_encode_straight(id<MTLCommandBuffer> cb, id<MTLTexture> src_unorm, id
     return bs_metal_dispatch(ce, src_unorm.width, src_unorm.height);
 }
 
+bool bs_av_linear_receipt(uint64_t av_handle, uint32_t w, uint32_t h, bool verify, char *err_buf, size_t err_cap) {
+    if (!av_handle || !w || !h || bs_yuv420_is_handle(av_handle) || (av_handle & 255) > RGB_BASE) return false;
+    BsAvWriter *s = bs_av_slot_acquire(av_handle);
+    CVPixelBufferRef pb = (s && !s->failed && s->output == BS_OUT_BGRA8 && !s->straight_alpha &&
+                           s->width == w && s->height == h) ? s->staged_pb : NULL;
+    if (!pb || CVPixelBufferIsPlanar(pb)) {
+        bs_av_slot_release(s);
+        if (verify && err_buf && err_cap > 0u && !err_buf[0])
+            bs_err_set(err_buf, err_cap, "GPU canvas linear resolve missing staged AVAssetWriter pixel buffer");
+        return false;
+    }
+    const CVPixelBufferLockFlags flags = verify ? kCVPixelBufferLock_ReadOnly : 0;
+    if (CVPixelBufferLockBaseAddress(pb, flags) != kCVReturnSuccess) {
+        bs_av_slot_release(s);
+        if (verify && err_buf && err_cap > 0u && !err_buf[0])
+            bs_err_set(err_buf, err_cap, "GPU canvas could not lock staged AVAssetWriter pixel buffer for receipt");
+        return false;
+    }
+    uint8_t *base = (uint8_t *)CVPixelBufferGetBaseAddress(pb);
+    const size_t stride = CVPixelBufferGetBytesPerRow(pb);
+    bool ok = base != NULL && stride >= (size_t)w * 4u;
+    if (ok) {
+        const uint32_t xs[2] = { 0u, w - 1u };
+        const uint32_t ys[2] = { 0u, h - 1u };
+        for (unsigned yi = 0u; ok && yi < 2u; ++yi) {
+            for (unsigned xi = 0u; ok && xi < 2u; ++xi) {
+                uint8_t *alpha = base + (size_t)ys[yi] * stride + (size_t)xs[xi] * 4u + 3u;
+                if (!verify) {
+                    *alpha = 0u;
+                } else if (*alpha != 255u) {
+                    if (err_buf && err_cap > 0u && !err_buf[0]) {
+                        snprintf(err_buf, err_cap,
+                                 "GPU canvas linear resolve left (%u,%u) unwritten (%ux%u)",
+                                 xs[xi], ys[yi], w, h);
+                    }
+                    ok = false;
+                }
+            }
+        }
+    } else if (verify && err_buf && err_cap > 0u && !err_buf[0]) {
+        bs_err_set(err_buf, err_cap, "GPU canvas staged AVAssetWriter pixel buffer has invalid layout");
+    }
+    if (CVPixelBufferUnlockBaseAddress(pb, flags) != kCVReturnSuccess) {
+        if (verify && err_buf && err_cap > 0u && !err_buf[0])
+            bs_err_set(err_buf, err_cap, "GPU canvas could not unlock staged AVAssetWriter pixel buffer");
+        ok = false;
+    }
+    bs_av_slot_release(s);
+    return ok;
+}
+
 void bs_av_mark_captured(uint64_t av_handle, bool ok) {
     if (bs_yuv420_mark(av_handle, ok)) return;
     RgbCapture *rgb = rgb_slot(av_handle);

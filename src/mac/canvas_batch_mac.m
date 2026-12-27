@@ -62,9 +62,9 @@ static void cv_filtered_commit_locked(void);
 
 static bool cv_wait_cb(id<MTLCommandBuffer> cb) {
     if (!cb) return true;
-    if (cb.status < MTLCommandBufferStatusCompleted) [cb waitUntilCompleted];
-    if (cb.status == MTLCommandBufferStatusCompleted) return true;
-    bs_err_set_ns(bs_cv_err, sizeof(bs_cv_err), "GPU canvas shutter batch failed", cb.error);
+    char err[BS_ERR_CAP];
+    if (bs_metal_wait(cb, "GPU canvas shutter batch failed", err, sizeof(err))) return true;
+    bs_cv_fail(err);
     g_cv.step_ok = false;
     g_replay.stills.coverage = (MTLRegion){0};
     return false;
