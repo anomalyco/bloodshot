@@ -88,7 +88,7 @@ uint32_t bloodshot_font_register_slice(const uint8_t *p, uint64_t n,
   faces[slot] = f;
   return 1;
 }
-static float bucket(float pt) {
+float bs_text_bucket(float pt) {
   unsigned units = lroundf(pt * 16);
   unsigned step = units < 256 ? 1 : units < 512 ? 2 : units < 1024 ? 4 : 8;
   return ((units + step / 2) / step) * step / 16.f;
@@ -132,7 +132,7 @@ FT_Face bs_linux_face(uint32_t i, float size) {
   }
   FT_Face f = faces[i];
   return f && f->units_per_EM &&
-                 !FT_Set_Char_Size(f, 0, lroundf(bucket(size) * 64), 72, 72)
+                 !FT_Set_Char_Size(f, 0, lroundf(bs_text_bucket(size) * 64), 72, 72)
              ? f
              : NULL;
 }
@@ -179,7 +179,7 @@ uint64_t bloodshot_text_metrics_buf(float size, uint32_t i, float *out,
     out[3] = f->glyph->metrics.height / 64.f;
   if (!FT_Load_Char(f, 'x', FT_LOAD_NO_HINTING))
     out[4] = f->glyph->metrics.height / 64.f;
-  if (i >= 16) registered_metrics(f, bucket(size), out);
+  if (i >= 16) registered_metrics(f, bs_text_bucket(size), out);
   return 1;
 }
 #include <hb-ot.h>
@@ -286,7 +286,7 @@ FT_Face bs_run_face(FT_Face primary, uint32_t slot, uint32_t cp, float size) {
     FcPatternDestroy(match);
   }
   if (!fallback || !fallback->units_per_EM ||
-      FT_Set_Char_Size(fallback, 0, lroundf(bucket(size) * 64), 72, 72))
+      FT_Set_Char_Size(fallback, 0, lroundf(bs_text_bucket(size) * 64), 72, 72))
     return primary;
   return fallback;
 }
@@ -361,7 +361,7 @@ static float shape(const uint8_t *s, uint64_t n, float size, uint32_t i,
   hb_unicode_funcs_t *uf = hb_unicode_funcs_get_default();
   hb_direction_t dir = run_direction(s, 0, len, uf, HB_DIRECTION_LTR);
   bool rtl = HB_DIRECTION_IS_BACKWARD(dir);
-  double pt = (double)bucket(size);
+  double pt = (double)bs_text_bucket(size);
   double x = 0, l = INFINITY, r = -INFINITY, t = -INFINITY, bot = INFINITY;
   int cursor = rtl ? len : 0;
   // Shape and consume each same-face sub-run immediately: bs_run_face caches

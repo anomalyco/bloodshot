@@ -15,6 +15,7 @@
 #pragma clang fp contract(off)
 extern FT_Face bs_run_face(FT_Face, uint32_t, uint32_t, float);
 extern FT_Face bs_linux_face(uint32_t, float);
+extern float bs_text_bucket(float);
 extern hb_font_t *bs_font(FT_Face);
 extern void bs_shape(hb_font_t *, hb_buffer_t *, uint32_t);
 extern bool bs_keep_primary(FT_Face, uint32_t, uint32_t);
@@ -160,6 +161,7 @@ uint64_t bloodshot_text_anim_line(const uint8_t *s, uint64_t len, float pt,
   FT_Face f = bs_linux_face(face, pt);
   if (!f)
     return 0;
+  double bucket_pt = (double)bs_text_bucket(pt);
   uint64_t result = 0;
   Mesh *m = malloc(sizeof(Mesh));
   if (m) memset(m, 0, offsetof(Mesh, points));
@@ -263,7 +265,7 @@ uint64_t bloodshot_text_anim_line(const uint8_t *s, uint64_t len, float pt,
         continue;
       }
       hb_font_t *font = bs_font(f);
-      double scale = (double)pt / f->units_per_EM;
+      double scale = bucket_pt / f->units_per_EM;
       hb_buffer_t *buf = hb_buffer_create();
       if (!buf || !hb_buffer_allocation_successful(buf)) {
         if (buf)

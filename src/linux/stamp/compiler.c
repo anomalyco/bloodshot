@@ -45,8 +45,12 @@ static FILE *scratch_file(void) {
 }
 #ifndef _WIN32
 static bool run_glslc(const char *name,FILE *in,FILE *out,FILE *err) {
+  // Keep -O0: glslc still runs HLSL legalization and dead-binding stripping,
+  // while -O/-Os lets spirv-opt reuse OpAccessChain pointers defined inside
+  // inlined single-case OpSwitch blocks across their merge block, which Naga
+  // tries to spill into an illegal pointer-typed local variable.
   char *args[]={"glslc","-x","hlsl","-fshader-stage=compute","-fentry-point=main",
-                "-O","-o","-","-",NULL};
+                "-O0","-o","-","-",NULL};
   posix_spawn_file_actions_t actions;
   if (posix_spawn_file_actions_init(&actions)) return stamp_error("stamp: compiler pipes");
   posix_spawnattr_t attr;

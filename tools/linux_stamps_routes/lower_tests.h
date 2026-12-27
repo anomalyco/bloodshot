@@ -62,7 +62,37 @@ static void run_stamp_lower_tests(void) {
         "#else\n#ifndef BM_IN\nint c;\n#endif\n#endif\n",
         "\nint c;");
 
+    // Numeric #define literals: unsigned ints, decimal floats, scientific notation.
+    expect_prepare_ok(
+        PRE
+        "#define BM_RIVER_IOR 1.333f\n"
+        "#ifndef BM_RIVER_IOR\n"
+        "#define BM_RIVER_IOR 9.9f\n"
+        "#endif\n"
+        "#define BM_U 16u\n"
+        "#define BM_UU 32U\n"
+        "#define BM_DOT .5F\n"
+        "#define BM_TRAIL 2.\n"
+        "#define BM_SCI 1.25e-4f\n"
+        "#define BM_SCIP 3E+2\n"
+        "float a = BM_RIVER_IOR + BM_DOT + BM_TRAIL + BM_SCI + BM_SCIP;\n"
+        "uint b = BM_U + BM_UU;\n",
+        "\nfloat a = 1.333f + .5F + 2. + 1.25e-4f + 3E+2;\n"
+        "uint b = 16u + 32U;");
+
     // Rejections in prepare().
+    expect_prepare_err(PRE "#define BM_EXPR 1.0f + 2.0f\n", "unsupported preprocessor directive");
+    expect_prepare_err(PRE "#define BM_PAREN (1.0f)\n", "unsupported preprocessor directive");
+    expect_prepare_err(PRE "#define BM_NEG -1.0f\n", "unsupported preprocessor directive");
+    expect_prepare_err(PRE "#define BM_DOT .\n", "unsupported preprocessor directive");
+    expect_prepare_err(PRE "#define BM_DOTF .f\n", "unsupported preprocessor directive");
+    expect_prepare_err(PRE "#define BM_INTF 1f\n", "unsupported preprocessor directive");
+    expect_prepare_err(PRE "#define BM_FLTU 1.0u\n", "unsupported preprocessor directive");
+    expect_prepare_err(PRE "#define BM_EXP 1e\n", "unsupported preprocessor directive");
+    expect_prepare_err(PRE "#define BM_EXPS 1e+\n", "unsupported preprocessor directive");
+    expect_prepare_err(PRE "#define BM_DUP 1.2.3\n", "unsupported preprocessor directive");
+    expect_prepare_err(PRE "#define BM_BIG 12345678901\n", "unsupported preprocessor directive");
+    expect_prepare_err(PRE "#define BM_ID foo\n", "unsupported preprocessor directive");
     expect_prepare_err("int x;", "expected BmCustomUni preamble");
     expect_prepare_err(PRE "int abiFoo = 0;", "unsupported stamp declaration, resource or loop");
     expect_prepare_err(PRE "while (1) {}", "unsupported stamp declaration, resource or loop");

@@ -136,7 +136,8 @@ static inline bool bs_is_line_break(char c) {
          c == '\x1c' || c == '\x1d' || c == '\x1e';
 }
 
-// Match \s*#define\s+(BM_\w+)\s+([0-9]{1,5})\s*
+// Match \s*#define\s+(BM_\w+)\s+<numeric-literal>\s* where <numeric-literal>
+// is an integer ([0-9]{1,10}[uU]?) or decimal/scientific float (optional [fF]).
 static inline bool bs_parse_define(const char *s, size_t n,
                                    size_t *k0, size_t *k1, size_t *v0, size_t *v1) {
   size_t i = bs_skip_ws(s, n, 0);
@@ -149,7 +150,32 @@ static inline bool bs_parse_define(const char *s, size_t n,
   if (vs == ke) return false;
   size_t ve = vs;
   while (ve < n && bs_is_digit(s[ve])) ve++;
-  if (ve == vs || ve - vs > 5) return false;
+  size_t int_digits = ve - vs;
+  bool has_dot = false, has_exp = false;
+  size_t frac_digits = 0;
+  if (ve < n && s[ve] == '.') {
+    has_dot = true;
+    ve++;
+    size_t fs = ve;
+    while (ve < n && bs_is_digit(s[ve])) ve++;
+    frac_digits = ve - fs;
+  }
+  if (int_digits == 0 && frac_digits == 0) return false;
+  if (ve < n && (s[ve] == 'e' || s[ve] == 'E')) {
+    has_exp = true;
+    ve++;
+    if (ve < n && (s[ve] == '+' || s[ve] == '-')) ve++;
+    size_t es = ve;
+    while (ve < n && bs_is_digit(s[ve])) ve++;
+    if (ve == es) return false;
+  }
+  if (has_dot || has_exp) {
+    if (ve < n && (s[ve] == 'f' || s[ve] == 'F')) ve++;
+    if (ve - vs > 32) return false;
+  } else {
+    if (int_digits > 10) return false;
+    if (ve < n && (s[ve] == 'u' || s[ve] == 'U')) ve++;
+  }
   if (bs_skip_ws(s, n, ve) != n) return false;
   *k0 = j;
   *k1 = ke;
