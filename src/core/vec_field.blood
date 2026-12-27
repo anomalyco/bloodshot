@@ -1,0 +1,434 @@
+/// Deep-embedded, immutable, deterministic, BLAKE3-hashable 3D vector and
+/// linear-RGB color spacetime fields (`VecGrid`, `WindSpec`, `VecField`,
+/// `ColorStop`, `ColorField`).
+///
+/// `VecField.curl` and `VecField.wind` use analytic spatial derivatives of
+/// three decorrelated simplex potentials so the resulting 3D vector field is
+/// divergence-free (`div(curl(F)) = 0`) for both static and time-varying inputs.
+namespace bloodshot
+
+priv const CURL_SEED_B: u32 = 0x68bc_21ebu32
+priv const CURL_SEED_C: u32 = 0x02e5_be93u32
+
+/// Dense 3D vector grid over `Bounds` in `(z * ny + y) * nx + x` order.
+///
+/// Node `(i, j, k)` sits at `lo + (i / (nx - 1), j / (ny - 1), k / (nz - 1)) * (hi - lo)`
+/// (constant along any axis of length `1`). Sampling outside `bounds` returns `(0, 0, 0)`.
+pub struct VecGrid {
+    priv bounds: Bounds
+    priv nx: u32
+    priv ny: u32
+    priv nz: u32
+    priv data: Vec<V3>
+}
+
+/// Steady wind plus divergence-free turbulent gust parameters for `VecField.wind`.
+@derive(Copy)
+pub struct WindSpec {
+    /// Mean wind vector (m/s or m/s^2 depending on consumer).
+    pub velocity: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Turbulent curl-noise gust amplitude.
+    pub gust_strength: f32 = 0.0
+    /// Spatial frequency of gusts (`1/m`).
+    pub gust_scale: f32 = 1.0
+    /// Temporal evolution rate of gusts (`1/s`).
+    pub gust_speed: f32 = 1.0
+    /// Deterministic 64-bit seed for gust turbulence.
+    pub seed: u64 = 1u64
+}
+
+priv enum VecFieldNode {
+    Const { value: V3 }
+    Xyz { x: Box<Field>, y: Box<Field>, z: Box<Field> }
+    Curl { spec: NoiseSpec, amp: f32 }
+    Vortex { origin: V3, axis: V3, strength: f32, radius: f32 }
+    Radial { origin: V3, strength: f32, falloff: f32 }
+    Grid { grid: VecGrid }
+    Add { a: Box<VecField>, b: Box<VecField> }
+    Scale { inner: Box<VecField>, factor: Box<Field> }
+}
+
+/// Deep-embedded, immutable, deterministic vector spacetime function `(V3, Duration) -> V3`.
+pub struct VecField {
+    priv node: VecFieldNode
+}
+
+/// One stop on a linear-RGB `ColorField.ramp`.
+@derive(Copy, Eq)
+pub struct ColorStop {
+    pub at: f32
+    pub color: bloodshot.color.Rgb
+}
+
+priv enum ColorFieldNode {
+    Const { color: bloodshot.color.Rgb }
+    Rgb { r: Box<Field>, g: Box<Field>, b: Box<Field> }
+    Ramp { driver: Box<Field>, stops: Vec<ColorStop> }
+    Mix { a: Box<ColorField>, b: Box<ColorField>, t: Box<Field> }
+}
+
+/// Deep-embedded, immutable, deterministic linear-RGB spacetime function `(V3, Duration) -> Rgb`.
+pub struct ColorField {
+    priv node: ColorFieldNode
+}
+
+/// Construct a `VecGrid` over `bounds` with node counts `dims = (nx, ny, nz)`.
+///
+/// Returns an empty grid when `bounds` is empty, any dimension is `0`, `nx * ny * nz`
+/// overflows, or `data.len() != nx * ny * nz`.
+pub fn VecGrid.new(bounds: Bounds, dims: (u32, u32, u32), move data: Vec<V3>) -> VecGrid {
+    let (nx, ny, nz) = dims
+    if bounds.is_empty() || nx == 0u32 || ny == 0u32 || nz == 0u32 {
+        return VecGrid { bounds: Bounds.empty(), nx: 0u32, ny: 0u32, nz: 0u32, data: [] }
+    }
+    let xy = nx.to_u64() * ny.to_u64()
+    if xy > std.u64.MAX / nz.to_u64() || xy * nz.to_u64() != data.len() {
+        return VecGrid { bounds: Bounds.empty(), nx: 0u32, ny: 0u32, nz: 0u32, data: [] }
+    }
+    VecGrid { bounds, nx, ny, nz, data }
+}
+
+/// Returns `true` when `g` holds no samples.
+@inline
+pub fn VecGrid.is_empty(g: VecGrid) -> bool { g.data.is_empty() }
+
+@inline
+priv fn VecGrid.axis_coord(x: f32, lo: f32, hi: f32, n: u32) -> (u64, u64, f32) {
+    if n <= 1u32 { return (0u64, 0u64, 0.0f32) }
+    let span = hi.to_f64() - lo.to_f64()
+    let u = ((x.to_f64() - lo.to_f64()) / span) * (n - 1u32).to_f64()
+    let max_i = (n - 1u32).to_u64()
+    if u <= 0.0 { return (0u64, 0u64, 0.0f32) }
+    if u >= max_i.to_f64() { return (max_i, max_i, 0.0f32) }
+    let i0 = std.f64.floor(u).to_u64()
+    let i1 = if i0 < max_i { i0 + 1u64 } else { max_i }
+    (i0, i1, (u - i0.to_f64()).to_f32())
+}
+
+@inline
+priv fn VecGrid.fetch(g: VecGrid, ix: u64, iy: u64, iz: u64) -> V3 {
+    let idx = (iz * g.ny.to_u64() + iy) * g.nx.to_u64() + ix
+    field_clean_v3(g.data[idx])
+}
+
+/// Trilinearly sample `g` at `p`. Returns `(0, 0, 0)` when empty, non-finite, or outside `bounds`.
+pub fn VecGrid.sample(g: VecGrid, p: V3) -> V3 {
+    if g.data.is_empty() || !g.bounds.contains(p) { return v3(0.0, 0.0, 0.0) }
+    let lo = g.bounds.lo()
+    let hi = g.bounds.hi()
+    let (x0, x1, tx) = VecGrid.axis_coord(p.x, lo.x, hi.x, g.nx)
+    let (y0, y1, ty) = VecGrid.axis_coord(p.y, lo.y, hi.y, g.ny)
+    let (z0, z1, tz) = VecGrid.axis_coord(p.z, lo.z, hi.z, g.nz)
+    let c00 = g.fetch(x0, y0, z0).lerp(g.fetch(x1, y0, z0), tx)
+    let c10 = g.fetch(x0, y1, z0).lerp(g.fetch(x1, y1, z0), tx)
+    let c01 = g.fetch(x0, y0, z1).lerp(g.fetch(x1, y0, z1), tx)
+    let c11 = g.fetch(x0, y1, z1).lerp(g.fetch(x1, y1, z1), tx)
+    let c0 = c00.lerp(c10, ty)
+    let c1 = c01.lerp(c11, ty)
+    field_clean_v3(c0.lerp(c1, tz))
+}
+
+/// Feed `g` into a domain-separated BLAKE3 `Hasher`.
+pub fn VecGrid.hash(g: VecGrid, mut h: Hasher) {
+    h.str("VecGrid")
+    let buf = std.bytes.Bytes.new()
+    Codec.encode<Bounds>(g.bounds, mut buf)
+    h.bytes(buf.view_of())
+    h.u64(g.nx.to_u64())
+    h.u64(g.ny.to_u64())
+    h.u64(g.nz.to_u64())
+    h.u64(g.data.len())
+    for v in g.data { field_hash_v3(mut h, v) }
+}
+
+priv fn VecField.curl_octave(seed: u32, p: V3, w: Option<f32>) -> V3 {
+    match w {
+        .None => {
+            let c = (Noise { seed }).curl3(p.x, p.y, p.z)
+            v3(c.x, c.y, c.z)
+        }
+        .Some(wv) => {
+            let a = (Noise { seed }).simplex4(p.x, p.y, p.z, wv).gradient
+            let b = (Noise { seed: seed ^ CURL_SEED_B }).simplex4(p.x, p.y, p.z, wv).gradient
+            let c = (Noise { seed: seed ^ CURL_SEED_C }).simplex4(p.x, p.y, p.z, wv).gradient
+            v3(c.y - b.z, a.z - c.x, b.x - a.y)
+        }
+    }
+}
+
+priv fn VecField.curl_slice(spec: NoiseSpec, p: V3, w: Option<f32>) -> V3 {
+    let oct = std.num.min<u32>(spec.octaves, FIELD_MAX_OCTAVES)
+    if oct == 0u32 { return v3(0.0, 0.0, 0.0) }
+    let lac = field_safe_clamp(spec.lacunarity, 0.0f32, 8.0f32)
+    let gain = field_safe_clamp(spec.gain, 0.0f32, 2.0f32)
+    let base_seed = field_fold_seed(spec.seed)
+    let sum = v3(0.0, 0.0, 0.0)
+    let norm: f32 = 0.0f32
+    let amp: f32 = 1.0f32
+    let freq: f32 = 1.0f32
+    for i in 0u32..oct {
+        let s = base_seed ^ field_fold_seed(i.to_u64() + 17u64)
+        let wf: Option<f32> = match w { .None => .None, .Some(wv) => .Some(wv * freq) }
+        sum = sum.add(VecField.curl_octave(s, p.mul(freq), wf).mul(amp))
+        norm += amp
+        freq *= lac
+        amp *= gain
+    }
+    if norm > 0.0f32 { sum.mul(1.0f32 / norm) } else { v3(0.0, 0.0, 0.0) }
+}
+
+priv fn VecField.eval_curl(spec: NoiseSpec, amp: f32, p: V3, t: std.time.Duration) -> V3 {
+    let a = field_finite_or(amp, 0.0f32)
+    if a == 0.0f32 { return v3(0.0, 0.0, 0.0) }
+    let q = field_clean_v3(p).mul(field_finite_or(spec.scale, 1.0f32))
+    let ts = field_finite_or(spec.time_scale, 0.0f32)
+    if ts == 0.0f32 {
+        return VecField.curl_slice(spec, q, .None).mul(a)
+    }
+    if spec.loop_period is .Some(period) && period.ns > 0 {
+        let rem = std.i64.rem_floor(t.ns, period.ns)
+        let phase = (rem.to_f64() / period.ns.to_f64()).to_f32()
+        let span = ((period.ns.to_f64() * FIELD_NS_TO_S) * ts.to_f64()).to_f32()
+        let blend = phase * phase * (3.0f32 - 2.0f32 * phase)
+        let v0 = VecField.curl_slice(spec, q, .Some(phase * span))
+        let v1 = VecField.curl_slice(spec, q, .Some((phase - 1.0f32) * span))
+        return v0.lerp(v1, blend).mul(a)
+    }
+    VecField.curl_slice(spec, q, .Some(field_secs_f32(t) * ts)).mul(a)
+}
+
+/// Constant 3D vector field.
+pub fn VecField.const(v: V3) -> VecField {
+    VecField { node: .Const { value: field_clean_v3(v) } }
+}
+
+/// Compose a vector field from three scalar `Field` components.
+pub fn VecField.xyz(x: Field, y: Field, z: Field) -> VecField {
+    VecField { node: .Xyz { x: Box.new(x.clone()), y: Box.new(y.clone()), z: Box.new(z.clone()) } }
+}
+
+/// Uniform downward gravity `(0, -g, 0)` in right-handed Y-up SI coordinates (m/s^2).
+pub fn VecField.gravity(g: f32 = 9.81) -> VecField {
+    VecField.const(v3(0.0, -field_finite_or(g, 0.0f32), 0.0))
+}
+
+/// Steady wind plus divergence-free turbulent curl gusts.
+pub fn VecField.wind(spec: WindSpec) -> VecField {
+    let steady = VecField.const(spec.velocity)
+    let gust = field_finite_or(spec.gust_strength, 0.0f32)
+    if gust == 0.0f32 { return steady }
+    let turb = VecField.curl(NoiseSpec {
+        scale: spec.gust_scale,
+        octaves: 2u32,
+        seed: spec.seed,
+        kind: .Simplex,
+        time_scale: spec.gust_speed,
+    }, gust)
+    steady.add(turb)
+}
+
+/// Divergence-free 3D curl-noise field scaled by `amp`.
+pub fn VecField.curl(spec: NoiseSpec, amp: f32) -> VecField {
+    VecField { node: .Curl { spec, amp: field_finite_or(amp, 0.0f32) } }
+}
+
+/// Swirl around the line `(origin, unit(axis))` with smooth Gaussian-like radial falloff over `radius`.
+pub fn VecField.vortex(origin: V3, axis: V3, strength: f32, radius: f32) -> VecField {
+    VecField {
+        node: .Vortex {
+            origin: field_clean_v3(origin),
+            axis: field_unit_or(axis, v3(0.0, 1.0, 0.0)),
+            strength: field_finite_or(strength, 0.0f32),
+            radius: std.f32.max(field_finite_or(radius, 0.0f32), 0.0f32),
+        },
+    }
+}
+
+/// Radial outward (positive `strength`) or inward (negative `strength`) field `strength / (1 + falloff * r^2)`.
+pub fn VecField.radial(origin: V3, strength: f32, falloff: f32) -> VecField {
+    VecField {
+        node: .Radial {
+            origin: field_clean_v3(origin),
+            strength: field_finite_or(strength, 0.0f32),
+            falloff: std.f32.max(field_finite_or(falloff, 0.0f32), 0.0f32),
+        },
+    }
+}
+
+/// Trilinearly sampled 3D vector grid field (zero outside `grid`'s bounds).
+pub fn VecField.grid(grid: VecGrid) -> VecField {
+    VecField { node: .Grid { grid: grid.clone() } }
+}
+
+/// Pointwise vector sum `a + b`.
+pub fn VecField.add(a: VecField, b: VecField) -> VecField {
+    VecField { node: .Add { a: Box.new(a.clone()), b: Box.new(b.clone()) } }
+}
+
+/// Pointwise scalar-field scaling `a * s`.
+pub fn VecField.scale(a: VecField, s: Field) -> VecField {
+    VecField { node: .Scale { inner: Box.new(a.clone()), factor: Box.new(s.clone()) } }
+}
+
+/// Evaluate `f` at world position `p` (m) and timestamp `t`. Non-finite components become `0.0`.
+pub fn VecField.at(f: VecField, p: V3, t: std.time.Duration = std.time.Duration { ns: 0 }) -> V3 {
+    let q = field_clean_v3(p)
+    let raw = match f.node {
+        .Const { value } => value
+        .Xyz { x, y, z } => v3(x.view().at(q, t), y.view().at(q, t), z.view().at(q, t))
+        .Curl { spec, amp } => VecField.eval_curl(spec, amp, q, t)
+        .Vortex { origin, axis, strength, radius } => {
+            let rel = q.sub(origin)
+            let radial = rel.sub(axis.mul(rel.dot(axis)))
+            let r = radial.length()
+            if !(r > FIELD_MIN_NORM) {
+                v3(0.0, 0.0, 0.0)
+            } else {
+                let tangent = axis.cross(radial).mul(1.0f32 / r)
+                let env = if radius > 0.0f32 {
+                    let u = r / radius
+                    std.f32.exp(-u * u)
+                } else {
+                    1.0f32
+                }
+                tangent.mul(strength * env)
+            }
+        }
+        .Radial { origin, strength, falloff } => {
+            let rel = q.sub(origin)
+            let r_sq = rel.dot(rel)
+            if !(r_sq > FIELD_MIN_NORM * FIELD_MIN_NORM) {
+                v3(0.0, 0.0, 0.0)
+            } else {
+                let r = std.f32.sqrt(r_sq)
+                rel.mul((strength / (1.0f32 + falloff * r_sq)) / r)
+            }
+        }
+        .Grid { grid } => grid.sample(p)
+        .Add { a, b } => a.view().at(q, t).add(b.view().at(q, t))
+        .Scale { inner, factor } => inner.view().at(q, t).mul(factor.view().at(q, t))
+    }
+    field_clean_v3(raw)
+}
+
+/// Feed the full AST of `f` into a domain-separated BLAKE3 `Hasher`.
+pub fn VecField.hash(f: VecField, mut h: Hasher) {
+    h.str("VecField")
+    match f.node {
+        .Const { value } => { h.u64(0); field_hash_v3(mut h, value) }
+        .Xyz { x, y, z } => {
+            h.u64(1)
+            x.view().hash(mut h); y.view().hash(mut h); z.view().hash(mut h)
+        }
+        .Curl { spec, amp } => { h.u64(2); noise_spec_hash(spec, mut h); h.f32(amp) }
+        .Vortex { origin, axis, strength, radius } => {
+            h.u64(3)
+            field_hash_v3(mut h, origin); field_hash_v3(mut h, axis)
+            h.f32(strength); h.f32(radius)
+        }
+        .Radial { origin, strength, falloff } => {
+            h.u64(4); field_hash_v3(mut h, origin); h.f32(strength); h.f32(falloff)
+        }
+        .Grid { grid } => { h.u64(5); grid.hash(mut h) }
+        .Add { a, b } => { h.u64(6); a.view().hash(mut h); b.view().hash(mut h) }
+        .Scale { inner, factor } => { h.u64(7); inner.view().hash(mut h); factor.view().hash(mut h) }
+    }
+}
+
+@inline
+priv fn ColorField.lerp_rgb(a: bloodshot.color.Rgb, b: bloodshot.color.Rgb, u: f32) -> bloodshot.color.Rgb {
+    bloodshot.color.Rgb.new(
+        a.r + (b.r - a.r) * u,
+        a.g + (b.g - a.g) * u,
+        a.b + (b.b - a.b) * u,
+    ).clean()
+}
+
+/// Constant linear-RGB color field.
+pub fn ColorField.const(c: bloodshot.color.Rgb) -> ColorField {
+    ColorField { node: .Const { color: c.clean() } }
+}
+
+/// Compose a linear-RGB color field from three scalar `Field` channels.
+pub fn ColorField.rgb(r: Field, g: Field, b: Field) -> ColorField {
+    ColorField { node: .Rgb { r: Box.new(r.clone()), g: Box.new(g.clone()), b: Box.new(b.clone()) } }
+}
+
+/// Piecewise-linear color ramp driven by `driver`, sorting `stops` by `at` and clamping outside.
+/// An empty stop list evaluates to black `(0, 0, 0)`.
+pub fn ColorField.ramp(driver: Field, move stops: Vec<ColorStop>) -> ColorField {
+    let clean = Vec.with_capacity<ColorStop>(stops.len())
+    for s in stops {
+        if std.f32.is_finite(s.at) {
+            clean.push(ColorStop { at: s.at, color: s.color.clean() })
+        }
+    }
+    clean.sort_by { a, b =>
+        if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal }
+    }
+    ColorField { node: .Ramp { driver: Box.new(driver.clone()), stops: move clean } }
+}
+
+/// Linearly blend `a` and `b` by `clamp(t, 0, 1)`.
+pub fn ColorField.mix(a: ColorField, b: ColorField, t: Field) -> ColorField {
+    ColorField { node: .Mix { a: Box.new(a.clone()), b: Box.new(b.clone()), t: Box.new(t.clone()) } }
+}
+
+/// Evaluate `f` at world position `p` (m) and timestamp `t`. Non-finite channels become `0.0`.
+pub fn ColorField.at(
+    f: ColorField, p: V3, t: std.time.Duration = std.time.Duration { ns: 0 },
+) -> bloodshot.color.Rgb {
+    let q = field_clean_v3(p)
+    match f.node {
+        .Const { color } => color.clean()
+        .Rgb { r, g, b } => bloodshot.color.Rgb.new(
+            r.view().at(q, t), g.view().at(q, t), b.view().at(q, t),
+        ).clean()
+        .Ramp { driver, stops } => {
+            let n = stops.len()
+            if n == 0 { return bloodshot.color.Rgb.new(0.0, 0.0, 0.0) }
+            let x = driver.view().at(q, t)
+            if x <= stops[0].at { return stops[0].color }
+            if x >= stops[n - 1].at { return stops[n - 1].color }
+            let lo: u64 = 0
+            let hi: u64 = n - 1
+            while lo + 1 < hi {
+                let mid = lo + (hi - lo) / 2
+                if stops[mid].at <= x { lo = mid } else { hi = mid }
+            }
+            let s0 = stops[lo]
+            let s1 = stops[hi]
+            let d = s1.at - s0.at
+            if !(d > FIELD_MIN_NORM) { return s1.color }
+            ColorField.lerp_rgb(s0.color, s1.color, field_safe_clamp((x - s0.at) / d, 0.0f32, 1.0f32))
+        }
+        .Mix { a, b, t: factor } => {
+            let u = field_safe_clamp(factor.view().at(q, t), 0.0f32, 1.0f32)
+            ColorField.lerp_rgb(a.view().at(q, t), b.view().at(q, t), u)
+        }
+    }
+}
+
+/// Feed the full AST of `f` into a domain-separated BLAKE3 `Hasher`.
+pub fn ColorField.hash(f: ColorField, mut h: Hasher) {
+    h.str("ColorField")
+    match f.node {
+        .Const { color } => { h.u64(0); h.f32(color.r); h.f32(color.g); h.f32(color.b) }
+        .Rgb { r, g, b } => {
+            h.u64(1)
+            r.view().hash(mut h); g.view().hash(mut h); b.view().hash(mut h)
+        }
+        .Ramp { driver, stops } => {
+            h.u64(2)
+            driver.view().hash(mut h)
+            h.u64(stops.len())
+            for s in stops {
+                h.f32(s.at); h.f32(s.color.r); h.f32(s.color.g); h.f32(s.color.b)
+            }
+        }
+        .Mix { a, b, t } => {
+            h.u64(3)
+            a.view().hash(mut h); b.view().hash(mut h); t.view().hash(mut h)
+        }
+    }
+}

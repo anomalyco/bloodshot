@@ -1,0 +1,655 @@
+/// Stateless, deterministic, pure particle `Emitter` monoid (`Duration -> Vec<Particle>`),
+/// `Force` modifiers, `BurstSpec` / `EventEmitSpec` / `TrailSpec`, and direct lowering
+/// to `Puff` and `Volume.billows`.
+///
+/// Every particle is derived strictly from its explicit `seed: u64`, index, and query
+/// timestamp `t` — never from wall clock, unseeded RNG, or cross-frame mutable state.
+/// `Emitter.looped(period)` wraps births across the seam so `sample(t)` and
+/// `sample(t + period)` are bit-identical and long-lived particles cross `0` smoothly.
+namespace bloodshot
+
+priv const EMITTER_S_TO_NS: f64 = 1.0e9
+priv const EMITTER_STEP_S: f32 = 1.0f32 / 60.0f32
+priv const EMITTER_MAX_STEPS: u32 = 480u32
+priv const EMITTER_MAX_LOOP_CYCLES: u32 = 64u32
+priv const EMITTER_MAX_TRAIL_BURSTS: u64 = 4096u64
+priv const EMITTER_INV_U24: f32 = 1.0f32 / 16777216.0f32
+
+/// One sampled particle in world space (SI units, right-handed Y-up).
+/// Exceeds the 64-byte `Copy` budget; duplicate explicitly with `.clone()`.
+pub struct Particle {
+    pub pos: V3
+    pub vel: V3
+    pub rot: RigidQuat
+    pub ang_vel: V3
+    pub radius: f32
+    pub age: std.time.Duration
+    pub life: std.time.Duration
+    pub density: f32
+    pub temp_k: f32
+    pub color: bloodshot.color.Rgb
+    pub seed: u64
+}
+
+/// Pure force or contact constraint applied during stateless `Emitter` integration.
+pub enum Force {
+    /// Constant acceleration (m/s^2), e.g. `v3(0.0, -9.81, 0.0)`.
+    Gravity(V3)
+    /// Exponential linear velocity damping rate (`1/s`, clamped `>= 0`).
+    Drag(f32)
+    /// Spacetime acceleration field (m/s^2) evaluated at `(pos, t)`.
+    Wind(VecField)
+    /// Constant buoyant acceleration along `unit(up)` (m/s^2).
+    Buoyancy { accel: f32, up: V3 = V3 { x: 0.0, y: 1.0, z: 0.0 } }
+    /// Horizontal floor plane at `y` (m) with normal `bounce` and tangential `friction` in `[0, 1]`.
+    Plane { y: f32 = 0.0, bounce: f32 = 0.0, friction: f32 = 0.8 }
+    /// General unified `Collider` projection using its `Contact` restitution and friction.
+    Collide(Collider)
+}
+
+/// Parameters for a single deterministic particle burst (SI units).
+pub struct BurstSpec {
+    /// Number of particles spawned.
+    pub count: u32 = 16u32
+    /// Launch speed range (m/s).
+    pub speed: Range = Range { lo: 1.0, hi: 5.0 }
+    /// Half-angle cone spread around the launch direction (rad, clamped to `[0, PI]`).
+    pub spread_rad: f32 = 0.8
+    /// Optional launch axis override (defaults to `+Y`, or `event.normal` in `from_events`).
+    pub dir: Option<V3> = .None
+    /// Fraction of the source's velocity inherited at birth.
+    pub inherit_vel: f32 = 0.0
+    /// Initial particle radius range (m).
+    pub radius: Range = Range { lo: 0.02, hi: 0.06 }
+    /// Particle lifetime range (s).
+    pub life_s: Range = Range { lo: 1.0, hi: 3.0 }
+    /// Initial density range (for `puffs` / `billows`).
+    pub density: Range = Range { lo: 0.5, hi: 1.0 }
+    /// Initial temperature (K).
+    pub temp_k: f32 = 0.0
+    /// Initial angular speed range (rad/s).
+    pub ang_speed: Range = Range { lo: 0.0, hi: 4.0 }
+    /// Linear-RGB particle tint.
+    pub color: bloodshot.color.Rgb = bloodshot.color.Rgb { r: 1.0, g: 1.0, b: 1.0 }
+    /// Uniform birth-time jitter in `[0, jitter_s]` (s).
+    pub jitter_s: f32 = 0.0
+    /// Random radial spawn offset within a ball of radius `offset_m` (m).
+    pub offset_m: f32 = 0.0
+    /// Deterministic 64-bit seed.
+    pub seed: u64 = 1u64
+}
+
+/// Parameters for converting an `Events` stream into bursts via `Emitter.from_events`.
+pub struct EventEmitSpec {
+    /// Base burst emitted per qualifying event.
+    pub burst: BurstSpec = BurstSpec {}
+    /// Skip events with `energy_j < min_energy_j`.
+    pub min_energy_j: f32 = 0.0
+    /// Launch speed multiplier per joule (`1 + k * max(energy_j, 0)`).
+    pub speed_by_energy: f32 = 0.0
+    /// Extra spawn `offset_m` added per metre of `event.radius_m`.
+    pub radius_by_event: f32 = 0.0
+    /// Deterministic 64-bit seed mixed with each event's seed and index.
+    pub seed: u64 = 1u64
+}
+
+/// One timestamped waypoint along a motion path for `Emitter.trail` (32 bytes, `Copy`).
+@derive(Copy)
+pub struct TrailSample {
+    pub t: std.time.Duration
+    pub pos: V3
+    /// Optional explicit velocity (m/s); when both segment endpoints are zero, finite-difference speed is used.
+    pub vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+/// Parameters for emitting particles along a sampled trajectory via `Emitter.trail`.
+pub struct TrailSpec {
+    /// Emission bursts per second along the path (capped at `4096` total bursts).
+    pub rate_hz: f32 = 60.0
+    /// Minimum path speed (m/s) required to emit.
+    pub min_speed: f32 = 0.5
+    /// Burst emitted at each qualifying sample instant.
+    pub burst: BurstSpec = BurstSpec { count: 1u32 }
+    /// Deterministic 64-bit seed.
+    pub seed: u64 = 1u64
+}
+
+/// Mapping from sampled `Particle`s to pyroclastic `Puff`s (20 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct PuffMap {
+    /// Linear fractional radius growth per second of age (`r * (1 + grow_rate * age_s)`).
+    pub grow_rate: f32 = 0.2
+    /// Elongation factor multiplied by particle velocity (`stretch = vel * stretch_by_vel`).
+    pub stretch_by_vel: f32 = 0.0
+    /// Roll multiplier applied to `ang_vel * age_s`.
+    pub roll_rate: f32 = 0.5
+    /// Normalized-life fraction `[0, 1]` for linear density fade-in.
+    pub fade_in: f32 = 0.1
+    /// Normalized-life fraction `[0, 1]` for linear density fade-out.
+    pub fade_out: f32 = 0.4
+}
+
+priv struct SpawnBurst {
+    priv t0_ns: i64
+    priv origin: V3
+    priv base_vel: V3
+    priv default_dir: V3
+    priv spec: BurstSpec
+}
+
+priv struct EmitterStream {
+    priv bursts: Vec<SpawnBurst>
+    priv forces: Vec<Force>
+    priv loop_period_ns: Option<i64>
+}
+
+/// Pure, stateless, deterministic particle emitter (monoid under `empty` and `merged`).
+pub struct Emitter {
+    priv streams: Vec<EmitterStream>
+}
+
+@inline
+priv fn Emitter.rand01(seed: u64, lane: u64) -> f32 {
+    let h = std.hash.mix64(seed ^ std.hash.mix64(lane ^ 0x9e37_79b9_7f4a_7c15u64))
+    ((h >> 40) & 0xFF_FFFFu64).to_f32() * EMITTER_INV_U24
+}
+
+@inline
+priv fn Emitter.rand_range(seed: u64, lane: u64, r: Range) -> f32 {
+    let a = field_finite_or(r.lo, 0.0f32)
+    let b = field_finite_or(r.hi, a)
+    let lo = std.f32.min(a, b)
+    let hi = std.f32.max(a, b)
+    lo + (hi - lo) * Emitter.rand01(seed, lane)
+}
+
+@inline
+priv fn Emitter.secs_to_ns(s: f32) -> i64 {
+    if !std.f32.is_finite(s) || s <= 0.0f32 { return 0 }
+    let x = s.to_f64() * EMITTER_S_TO_NS
+    if x >= std.i64.MAX.to_f64() { std.i64.MAX } else { (x + 0.5).to_i64() }
+}
+
+priv fn Emitter.unit_sphere(seed: u64, lane_a: u64, lane_b: u64) -> V3 {
+    let z = 1.0f32 - 2.0f32 * Emitter.rand01(seed, lane_a)
+    let phi = std.f32.TAU * Emitter.rand01(seed, lane_b)
+    let r = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - z * z))
+    let (sp, cp) = std.f32.sin_cos(phi)
+    v3(r * cp, z, r * sp)
+}
+
+priv fn Emitter.cone_dir(axis: V3, spread_rad: f32, seed: u64, lane_a: u64, lane_b: u64) -> V3 {
+    let w = field_unit_or(axis, v3(0.0, 1.0, 0.0))
+    let half = field_safe_clamp(spread_rad, 0.0f32, std.f32.PI)
+    if half <= 1.0e-6f32 { return w }
+    let cos_max = std.f32.cos(half)
+    let cos_t = 1.0f32 - Emitter.rand01(seed, lane_a) * (1.0f32 - cos_max)
+    let sin_t = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - cos_t * cos_t))
+    let phi = std.f32.TAU * Emitter.rand01(seed, lane_b)
+    let (sp, cp) = std.f32.sin_cos(phi)
+    let ref_v = if std.f32.abs(w.y) < 0.9f32 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) }
+    let u = field_unit_or(ref_v.cross(w), v3(1.0, 0.0, 0.0))
+    let v = w.cross(u)
+    field_unit_or(u.mul(sin_t * cp).add(v.mul(sin_t * sp)).add(w.mul(cos_t)), w)
+}
+
+priv fn Emitter.resolve_contact(pos: V3, vel: V3, n: V3, dist: f32, bounce: f32, friction: f32) -> (V3, V3) {
+    if dist >= 0.0f32 { return (pos, vel) }
+    let p = pos.sub(n.mul(dist))
+    let vn = vel.dot(n)
+    if vn >= 0.0f32 { return (p, vel) }
+    let vt = vel.sub(n.mul(vn))
+    let e = field_safe_clamp(bounce, 0.0f32, 1.0f32)
+    let keep = 1.0f32 - field_safe_clamp(friction, 0.0f32, 1.0f32)
+    (p, vt.mul(keep).add(n.mul(-vn * e)))
+}
+
+priv fn Emitter.integrate(
+    pos0: V3, vel0: V3, birth_ns: i64, age_s: f32, forces: [Force],
+) -> (V3, V3) {
+    if !(age_s > 0.0f32) || forces.len() == 0 {
+        return (pos0.add(vel0.mul(std.f32.max(age_s, 0.0f32))), vel0)
+    }
+    // Fast exact path when only constant accelerations are present.
+    let const_acc = v3(0.0, 0.0, 0.0)
+    let only_const = true
+    for i in 0..forces.len() {
+        match forces[i] {
+            .Gravity(g) => { const_acc = const_acc.add(field_clean_v3(g)) }
+            .Buoyancy { accel, up } => {
+                const_acc = const_acc.add(field_unit_or(up, v3(0.0, 1.0, 0.0)).mul(field_finite_or(accel, 0.0f32)))
+            }
+            _ => { only_const = false }
+        }
+    }
+    if only_const {
+        let p = pos0.add(vel0.mul(age_s)).add(const_acc.mul(0.5f32 * age_s * age_s))
+        let v = vel0.add(const_acc.mul(age_s))
+        return (field_clean_v3(p), field_clean_v3(v))
+    }
+
+    let max_dt = std.f32.max(EMITTER_STEP_S, age_s / EMITTER_MAX_STEPS.to_f32())
+    let pos = pos0
+    let vel = vel0
+    let elapsed: f32 = 0.0f32
+    let steps: u32 = 0u32
+    while elapsed < age_s && steps < EMITTER_MAX_STEPS + 1u32 {
+        let rem = age_s - elapsed
+        let dt = if rem < max_dt { rem } else { max_dt }
+        if !(dt > 0.0f32) { break }
+        let t_cur = std.time.Duration { ns: std.i64.saturating_add(birth_ns, Emitter.secs_to_ns(elapsed)) }
+        let acc = const_acc
+        let drag: f32 = 0.0f32
+        for i in 0..forces.len() {
+            match forces[i] {
+                .Drag(k) => { drag += std.f32.max(field_finite_or(k, 0.0f32), 0.0f32) }
+                .Wind(wf) => { acc = acc.add(wf.at(pos, t_cur)) }
+                _ => {}
+            }
+        }
+        vel = vel.add(acc.mul(dt))
+        if drag > 0.0f32 { vel = vel.mul(std.f32.exp(-drag * dt)) }
+        pos = pos.add(vel.mul(dt))
+        let t_next = std.time.Duration { ns: std.i64.saturating_add(birth_ns, Emitter.secs_to_ns(elapsed + dt)) }
+        for i in 0..forces.len() {
+            match forces[i] {
+                .Plane { y, bounce, friction } => {
+                    let fy = field_finite_or(y, 0.0f32)
+                    let (np, nv) = Emitter.resolve_contact(pos, vel, v3(0.0, 1.0, 0.0), pos.y - fy, bounce, friction)
+                    pos = np; vel = nv
+                }
+                .Collide(col) => {
+                    let (d, n) = col.sdf_and_normal(pos, t_next)
+                    let ct = col.contact()
+                    let (np, nv) = Emitter.resolve_contact(pos, vel, n, d, ct.restitution, ct.friction)
+                    pos = np; vel = nv
+                }
+                _ => {}
+            }
+        }
+        elapsed += dt
+        steps += 1u32
+    }
+    (field_clean_v3(pos), field_clean_v3(vel))
+}
+
+priv fn Emitter.spawn_one(
+    b: SpawnBurst, pseed: u64, birth_eval_ns: i64, age_ns: i64, life_ns: i64, forces: [Force],
+) -> Particle {
+    let sp = b.spec
+    let axis = match sp.dir { .Some(d) => d, .None => b.default_dir }
+    let dir = Emitter.cone_dir(axis, sp.spread_rad, pseed, 2, 3)
+    let speed = Emitter.rand_range(pseed, 4, sp.speed)
+    let inh = field_finite_or(sp.inherit_vel, 0.0f32)
+    let vel0 = dir.mul(speed).add(b.base_vel.mul(inh))
+    let off_r = std.f32.max(field_finite_or(sp.offset_m, 0.0f32), 0.0f32)
+    let pos0 = if off_r > 0.0f32 {
+        let u = std.f32.cbrt(Emitter.rand01(pseed, 5))
+        b.origin.add(Emitter.unit_sphere(pseed, 6, 7).mul(off_r * u))
+    } else {
+        b.origin
+    }
+    let radius = std.f32.max(Emitter.rand_range(pseed, 8, sp.radius), 0.0f32)
+    let density = std.f32.max(Emitter.rand_range(pseed, 9, sp.density), 0.0f32)
+    let ang_axis = Emitter.unit_sphere(pseed, 10, 11)
+    let ang_speed = Emitter.rand_range(pseed, 12, sp.ang_speed)
+    let ang_vel = ang_axis.mul(ang_speed)
+    let init_angle = std.f32.TAU * Emitter.rand01(pseed, 13)
+    let age_s = (age_ns.to_f64() * FIELD_NS_TO_S).to_f32()
+    let rot0 = RigidQuat.from_axis_angle(Emitter.unit_sphere(pseed, 14, 15), init_angle)
+    let spin = RigidQuat.from_axis_angle(ang_axis, ang_speed * age_s)
+    let (pos, vel) = Emitter.integrate(pos0, vel0, birth_eval_ns, age_s, forces)
+    Particle {
+        pos,
+        vel,
+        rot: spin.mul(rot0).normalized(),
+        ang_vel,
+        radius,
+        age: std.time.Duration { ns: age_ns },
+        life: std.time.Duration { ns: life_ns },
+        density,
+        temp_k: std.f32.max(field_finite_or(sp.temp_k, 0.0f32), 0.0f32),
+        color: sp.color.clean(),
+        seed: pseed,
+    }
+}
+
+priv fn Emitter.sample_burst(
+    b: SpawnBurst, forces: [Force], loop_period_ns: Option<i64>, t_ns: i64, mut out: Vec<Particle>,
+) {
+    let count = b.spec.count
+    if count == 0u32 { return }
+    let jitter_s = std.f32.max(field_finite_or(b.spec.jitter_s, 0.0f32), 0.0f32)
+    let max_life_s = std.f32.max(
+        field_finite_or(b.spec.life_s.lo, 0.0f32),
+        field_finite_or(b.spec.life_s.hi, 0.0f32),
+    )
+    if !(max_life_s > 0.0f32) { return }
+    if loop_period_ns is .None {
+        if t_ns < b.t0_ns { return }
+        let max_end = std.i64.saturating_add(
+            b.t0_ns,
+            std.i64.saturating_add(Emitter.secs_to_ns(jitter_s), Emitter.secs_to_ns(max_life_s)),
+        )
+        if t_ns >= max_end { return }
+    }
+    for i in 0u32..count {
+        let pseed = std.hash.mix64(b.spec.seed ^ std.hash.mix64(i.to_u64() + 1u64))
+        let jit_ns = if jitter_s > 0.0f32 {
+            Emitter.secs_to_ns(jitter_s * Emitter.rand01(pseed, 0))
+        } else {
+            0
+        }
+        let life_ns = Emitter.secs_to_ns(Emitter.rand_range(pseed, 1, b.spec.life_s))
+        if life_ns <= 0 { continue }
+        let birth_ns = std.i64.saturating_add(b.t0_ns, jit_ns)
+        match loop_period_ns {
+            .None => {
+                if t_ns < birth_ns { continue }
+                let age_ns = t_ns - birth_ns
+                if age_ns >= life_ns { continue }
+                out.push(Emitter.spawn_one(b, pseed, birth_ns, age_ns, life_ns, forces))
+            }
+            .Some(period_ns) => {
+                let u_ns = std.i64.rem_floor(t_ns, period_ns)
+                let b_mod = std.i64.rem_floor(birth_ns, period_ns)
+                let age_ns = std.i64.rem_floor(u_ns - b_mod, period_ns)
+                let cycle: u32 = 0u32
+                while age_ns < life_ns && cycle < EMITTER_MAX_LOOP_CYCLES {
+                    out.push(Emitter.spawn_one(b, pseed, b_mod, age_ns, life_ns, forces))
+                    if age_ns > std.i64.MAX - period_ns { break }
+                    age_ns += period_ns
+                    cycle += 1u32
+                }
+            }
+        }
+    }
+}
+
+/// Empty emitter (identity of `Emitter.merged`).
+pub fn Emitter.empty() -> Emitter { Emitter { streams: [] } }
+
+/// Returns `true` when `e` contains no emission streams.
+@inline
+pub fn Emitter.is_empty(e: Emitter) -> bool { e.streams.is_empty() }
+
+/// Combine two emitters in order (associative monoid operation).
+pub fn Emitter.merged(a: Emitter, b: Emitter) -> Emitter {
+    let out = Vec.with_capacity<EmitterStream>(a.streams.len() + b.streams.len())
+    for i in 0..a.streams.len() { out.push(a.streams[i].clone()) }
+    for i in 0..b.streams.len() { out.push(b.streams[i].clone()) }
+    Emitter { streams: move out }
+}
+
+/// Combine all emitters in `items` in order (`Emitter.empty()` when empty).
+pub fn Emitter.all(items: [Emitter]) -> Emitter {
+    let total: u64 = 0u64
+    for i in 0..items.len() { total += items[i].streams.len() }
+    let out = Vec.with_capacity<EmitterStream>(total)
+    for i in 0..items.len() {
+        for j in 0..items[i].streams.len() {
+            out.push(items[i].streams[j].clone())
+        }
+    }
+    Emitter { streams: move out }
+}
+
+/// Emit a single deterministic burst at `(t0, origin)`.
+/// Returns `Emitter.empty()` when `spec.count == 0` or `origin` is non-finite.
+pub fn Emitter.burst(t0: std.time.Duration, origin: V3, spec: BurstSpec) -> Emitter {
+    if spec.count == 0u32 || !field_is_finite_v3(origin) { return Emitter.empty() }
+    Emitter {
+        streams: [EmitterStream {
+            bursts: [SpawnBurst {
+                t0_ns: t0.ns,
+                origin,
+                base_vel: v3(0.0, 0.0, 0.0),
+                default_dir: v3(0.0, 1.0, 0.0),
+                spec: spec.clone(),
+            }],
+            forces: [],
+            loop_period_ns: .None,
+        }],
+    }
+}
+
+/// Emit one deterministic burst per qualifying event in `events` (fractures, impacts, crests, splashes).
+pub fn Emitter.from_events(events: Events, spec: EventEmitSpec) -> Emitter {
+    if spec.burst.count == 0u32 || events.is_empty() { return Emitter.empty() }
+    let min_e = field_finite_or(spec.min_energy_j, 0.0f32)
+    let spd_k = std.f32.max(field_finite_or(spec.speed_by_energy, 0.0f32), 0.0f32)
+    let rad_k = std.f32.max(field_finite_or(spec.radius_by_event, 0.0f32), 0.0f32)
+    let items = events.view()
+    let bursts: Vec<SpawnBurst> = []
+    for i in 0..items.len() {
+        let ev = items[i]
+        if !field_is_finite_v3(ev.pos) { continue }
+        let ej = field_finite_or(ev.energy_j, 0.0f32)
+        if ej < min_e { continue }
+        let scale = 1.0f32 + spd_k * std.f32.max(ej, 0.0f32)
+        let extra_r = rad_k * std.f32.max(field_finite_or(ev.radius_m, 0.0f32), 0.0f32)
+        let mixed = std.hash.mix64(spec.seed ^ std.hash.mix64(spec.burst.seed ^ std.hash.mix64(ev.seed ^ i)))
+        let bs = BurstSpec {
+            speed: Range { lo: spec.burst.speed.lo * scale, hi: spec.burst.speed.hi * scale },
+            offset_m: std.f32.max(field_finite_or(spec.burst.offset_m, 0.0f32), 0.0f32) + extra_r,
+            seed: mixed,
+            ..spec.burst.clone()
+        }
+        bursts.push(SpawnBurst {
+            t0_ns: ev.t.ns,
+            origin: ev.pos,
+            base_vel: field_clean_v3(ev.vel),
+            default_dir: field_unit_or(ev.normal, v3(0.0, 1.0, 0.0)),
+            spec: move bs,
+        })
+    }
+    if bursts.is_empty() { return Emitter.empty() }
+    Emitter { streams: [EmitterStream { bursts: move bursts, forces: [], loop_period_ns: .None }] }
+}
+
+/// Emit bursts uniformly at `spec.rate_hz` along a sampled motion trajectory.
+/// Returns `Emitter.empty()` when fewer than 2 finite samples are given or `rate_hz <= 0`.
+pub fn Emitter.trail(samples: [TrailSample], spec: TrailSpec) -> Emitter {
+    let rate = field_finite_or(spec.rate_hz, 0.0f32)
+    if spec.burst.count == 0u32 || !(rate > 0.0f32) || samples.len() < 2 {
+        return Emitter.empty()
+    }
+    let pts = Vec.with_capacity<TrailSample>(samples.len())
+    for i in 0..samples.len() {
+        if field_is_finite_v3(samples[i].pos) { pts.push(samples[i]) }
+    }
+    if pts.len() < 2 { return Emitter.empty() }
+    pts.sort_by { a, b =>
+        if a.t.ns < b.t.ns { .Less } else if a.t.ns > b.t.ns { .Greater } else { .Equal }
+    }
+    let t_start = pts[0].t.ns
+    let t_end = pts[pts.len() - 1].t.ns
+    if t_end <= t_start { return Emitter.empty() }
+    let span_s = (t_end.to_f64() - t_start.to_f64()) * FIELD_NS_TO_S
+    let raw_count = std.f64.floor(span_s * rate.to_f64()) + 1.0
+    let n = if !std.f64.is_finite(raw_count) || raw_count > EMITTER_MAX_TRAIL_BURSTS.to_f64() {
+        EMITTER_MAX_TRAIL_BURSTS
+    } else {
+        raw_count.to_u64()
+    }
+    let min_spd = std.f32.max(field_finite_or(spec.min_speed, 0.0f32), 0.0f32)
+    let bursts: Vec<SpawnBurst> = []
+    let seg: u64 = 0u64
+    for k in 0u64..n {
+        let off_ns = Emitter.secs_to_ns((k.to_f64() / rate.to_f64()).to_f32())
+        let tk = std.i64.saturating_add(t_start, off_ns)
+        if tk > t_end { break }
+        while seg + 2 < pts.len() && pts[seg + 1].t.ns < tk { seg += 1u64 }
+        let s0 = pts[seg]
+        let s1 = pts[seg + 1]
+        let dt_s = ((s1.t.ns.to_f64() - s0.t.ns.to_f64()) * FIELD_NS_TO_S).to_f32()
+        let u = if dt_s > 1.0e-9f32 {
+            field_safe_clamp(((tk.to_f64() - s0.t.ns.to_f64()) * FIELD_NS_TO_S).to_f32() / dt_s, 0.0f32, 1.0f32)
+        } else {
+            0.0f32
+        }
+        let pos = s0.pos.lerp(s1.pos, u)
+        let v0 = field_clean_v3(s0.vel)
+        let v1 = field_clean_v3(s1.vel)
+        let vel = if v0.length() > 0.0f32 || v1.length() > 0.0f32 {
+            v0.lerp(v1, u)
+        } else if dt_s > 1.0e-9f32 {
+            s1.pos.sub(s0.pos).mul(1.0f32 / dt_s)
+        } else {
+            v3(0.0, 0.0, 0.0)
+        }
+        if vel.length() < min_spd { continue }
+        let mixed = std.hash.mix64(spec.seed ^ std.hash.mix64(spec.burst.seed ^ k))
+        let bs = BurstSpec { seed: mixed, ..spec.burst.clone() }
+        bursts.push(SpawnBurst {
+            t0_ns: tk,
+            origin: pos,
+            base_vel: vel,
+            default_dir: field_unit_or(vel.mul(-1.0f32), v3(0.0, 1.0, 0.0)),
+            spec: move bs,
+        })
+    }
+    if bursts.is_empty() { return Emitter.empty() }
+    Emitter { streams: [EmitterStream { bursts: move bursts, forces: [], loop_period_ns: .None }] }
+}
+
+/// Wrap `e` seamlessly with period `period` so `sample(t)` and `sample(t + period)` are bit-identical.
+/// Non-positive periods return `e` unchanged.
+pub fn Emitter.looped(e: Emitter, period: std.time.Duration) -> Emitter {
+    if period.ns <= 0 || e.streams.is_empty() { return e.clone() }
+    let out = Vec.with_capacity<EmitterStream>(e.streams.len())
+    for i in 0..e.streams.len() {
+        let s = e.streams[i]
+        out.push(EmitterStream {
+            bursts: s.bursts.clone(),
+            forces: s.forces.clone(),
+            loop_period_ns: .Some(period.ns),
+        })
+    }
+    Emitter { streams: move out }
+}
+
+/// Append `force` to every stream in `e`.
+pub fn Emitter.with_force(e: Emitter, force: Force) -> Emitter {
+    if e.streams.is_empty() { return Emitter.empty() }
+    let out = Vec.with_capacity<EmitterStream>(e.streams.len())
+    for i in 0..e.streams.len() {
+        let s = e.streams[i]
+        let fs = s.forces.clone()
+        fs.push(force.clone())
+        out.push(EmitterStream {
+            bursts: s.bursts.clone(),
+            forces: move fs,
+            loop_period_ns: s.loop_period_ns,
+        })
+    }
+    Emitter { streams: move out }
+}
+
+/// Purely sample all live particles of `e` at timestamp `t`.
+pub fn Emitter.sample(e: Emitter, t: std.time.Duration) -> Vec<Particle> {
+    let out: Vec<Particle> = []
+    for i in 0..e.streams.len() {
+        let s = e.streams[i]
+        for j in 0..s.bursts.len() {
+            Emitter.sample_burst(s.bursts[j], s.forces.view_of(), s.loop_period_ns, t.ns, mut out)
+        }
+    }
+    out
+}
+
+/// Sample `e` at `t` and convert each live particle into a pyroclastic `Puff`.
+pub fn Emitter.puffs(e: Emitter, t: std.time.Duration, map: PuffMap = PuffMap {}) -> Vec<Puff> {
+    let parts = e.sample(t)
+    let out = Vec.with_capacity<Puff>(parts.len())
+    let grow = std.f32.max(field_finite_or(map.grow_rate, 0.0f32), 0.0f32)
+    let stretch_k = std.f32.max(field_finite_or(map.stretch_by_vel, 0.0f32), 0.0f32)
+    let roll_k = field_finite_or(map.roll_rate, 0.0f32)
+    let fi_span = field_safe_clamp(map.fade_in, 0.0f32, 1.0f32)
+    let fo_span = field_safe_clamp(map.fade_out, 0.0f32, 1.0f32)
+    for i in 0..parts.len() {
+        let p = parts[i]
+        let age_s = field_secs_f32(p.age)
+        let life_s = field_secs_f32(p.life)
+        if !(life_s > 0.0f32) { continue }
+        let u = field_safe_clamp(age_s / life_s, 0.0f32, 1.0f32)
+        let fi = if fi_span > 0.0f32 { field_safe_clamp(u / fi_span, 0.0f32, 1.0f32) } else { 1.0f32 }
+        let fo = if fo_span > 0.0f32 { field_safe_clamp((1.0f32 - u) / fo_span, 0.0f32, 1.0f32) } else { 1.0f32 }
+        let d = field_safe_clamp(p.density * fi * fo, 0.0f32, 1.0f32)
+        let r = p.radius * (1.0f32 + grow * age_s)
+        if !(r > 0.0f32) || !(d > 0.0f32) { continue }
+        out.push(Puff {
+            center: p.pos,
+            radius: r,
+            density: d,
+            roll: p.ang_vel.mul(age_s * roll_k),
+            stretch: p.vel.mul(stretch_k),
+            age: u,
+            seed: field_fold_seed(p.seed),
+        })
+    }
+    out
+}
+
+/// Sample `e` at `t` and build a declarative pyroclastic `Volume` via `Volume.billows`.
+pub fn Emitter.billows(
+    e: Emitter, t: std.time.Duration, spec: BillowSpec, medium: Medium, map: PuffMap = PuffMap {},
+) -> Volume {
+    let ps = e.puffs(t, map)
+    Volume.billows(ps.view_of(), spec, medium)
+}
+
+priv fn Emitter.hash_burst_spec(s: BurstSpec, mut h: Hasher) {
+    h.u64(s.count.to_u64())
+    h.f32(s.speed.lo); h.f32(s.speed.hi)
+    h.f32(s.spread_rad)
+    match s.dir {
+        .None => h.bool(false)
+        .Some(d) => { h.bool(true); field_hash_v3(mut h, d) }
+    }
+    h.f32(s.inherit_vel)
+    h.f32(s.radius.lo); h.f32(s.radius.hi)
+    h.f32(s.life_s.lo); h.f32(s.life_s.hi)
+    h.f32(s.density.lo); h.f32(s.density.hi)
+    h.f32(s.temp_k)
+    h.f32(s.ang_speed.lo); h.f32(s.ang_speed.hi)
+    h.f32(s.color.r); h.f32(s.color.g); h.f32(s.color.b)
+    h.f32(s.jitter_s); h.f32(s.offset_m); h.u64(s.seed)
+}
+
+priv fn Emitter.hash_force(f: Force, mut h: Hasher) {
+    match f {
+        .Gravity(g) => { h.u64(0); field_hash_v3(mut h, g) }
+        .Drag(k) => { h.u64(1); h.f32(k) }
+        .Wind(wf) => { h.u64(2); wf.hash(mut h) }
+        .Buoyancy { accel, up } => { h.u64(3); h.f32(accel); field_hash_v3(mut h, up) }
+        .Plane { y, bounce, friction } => { h.u64(4); h.f32(y); h.f32(bounce); h.f32(friction) }
+        .Collide(col) => { h.u64(5); col.hash(mut h) }
+    }
+}
+
+/// Feed `e` into a domain-separated BLAKE3 `Hasher`.
+pub fn Emitter.hash(e: Emitter, mut h: Hasher) {
+    h.str("Emitter")
+    h.u64(e.streams.len())
+    for i in 0..e.streams.len() {
+        let s = e.streams[i]
+        h.u64(s.bursts.len())
+        for j in 0..s.bursts.len() {
+            let b = s.bursts[j]
+            h.i64(b.t0_ns)
+            field_hash_v3(mut h, b.origin)
+            field_hash_v3(mut h, b.base_vel)
+            field_hash_v3(mut h, b.default_dir)
+            Emitter.hash_burst_spec(b.spec, mut h)
+        }
+        h.u64(s.forces.len())
+        for j in 0..s.forces.len() {
+            Emitter.hash_force(s.forces[j], mut h)
+        }
+        match s.loop_period_ns {
+            .None => h.bool(false)
+            .Some(p) => { h.bool(true); h.i64(p) }
+        }
+    }
+}

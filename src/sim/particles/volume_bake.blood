@@ -1,0 +1,487 @@
+/// Private voxel-budget sizing, tiling, field/mask sampling, and `Geometry3D`
+/// upload helpers for `Volume.bake` (`volume.blood`).
+namespace bloodshot
+
+// Mirrors BS_VOL3D_MAX_COUNT in src/gpu/pathtrace_map_abi.h (active 3D volumes per frame).
+priv const VOLUME_MAX_ACTIVE_TILES: u64 = 64u64
+// Guard against enumerating absurdly huge empty tile grids before culling.
+priv const VOLUME_MAX_TILE_GRID: u64 = 4096u64
+priv const VOLUME_AXIS_EPS: f64 = 1.0e-4
+
+@derive(Copy)
+priv struct BudgetCaps {
+    priv axis: u32
+    priv grid_voxels: u64
+    priv total_voxels: u64
+}
+
+@derive(Copy)
+priv struct ResolvedCell {
+    priv cell_m: f32
+    priv coarsened: bool
+}
+
+priv struct BakeState {
+    priv parts: Vec<BakedPart>
+    priv bounds: Bounds
+    priv report: BakeReport
+    priv unit_vol: Option<VolId>
+    priv active_maps: u64
+}
+
+@inline
+priv fn VoxelBudget.next_up_pos(x: f32) -> f32 {
+    if !std.f32.is_finite(x) || x < 0.0f32 { return x }
+    std.f32.from_bits(x.to_bits() + 1u32)
+}
+
+@inline
+priv fn VoxelBudget.ceil_to_f32(x: f64) -> f32 {
+    let f = x.to_f32()
+    if std.f32.is_finite(f) && f.to_f64() < x { VoxelBudget.next_up_pos(f) } else { f }
+}
+
+priv fn voxel_budget_caps(b: VoxelBudget) -> BudgetCaps fails { Error } {
+    if !std.f32.is_finite(b.min_cell_m) || b.min_cell_m <= 0.0f32 {
+        fail err(ErrorKind.InvalidInput, "VoxelBudget.min_cell_m must be finite and > 0")
+    }
+    if b.max_axis == 0u32 {
+        fail err(ErrorKind.InvalidInput, "VoxelBudget.max_axis must be >= 1")
+    }
+    if b.max_voxels == 0u64 {
+        fail err(ErrorKind.InvalidInput, "VoxelBudget.max_voxels must be >= 1")
+    }
+    BudgetCaps {
+        axis: std.num.min<u32>(b.max_axis, VOL3D_MAX_DIM),
+        grid_voxels: std.num.min<u64>(b.max_voxels, MAP_MAX_TEXELS),
+        total_voxels: b.max_voxels,
+    }
+}
+
+/// Mirrors `billow_axis_dim` so resolved cell sizes never trip a rounding mismatch.
+priv fn VoxelBudget.axis_dim(lo: f32, hi: f32, cell: f32, axis_cap: u32) -> Option<u32> {
+    if !std.f32.is_finite(cell) || cell <= 0.0f32 { return .None }
+    let span = hi.to_f64() - lo.to_f64()
+    if !std.f64.is_finite(span) || span <= 0.0 { return .None }
+    let raw = span / cell.to_f64()
+    if !std.f64.is_finite(raw) || raw > axis_cap.to_f64() + VOLUME_AXIS_EPS { return .None }
+    let nu = std.f64.max(std.f64.ceil(raw - VOLUME_AXIS_EPS), 1.0).to_u32()
+    if nu == 0u32 || nu > axis_cap { .None } else { .Some(nu) }
+}
+
+priv fn voxel_budget_grid_dims(bounds: Bounds, cell: f32, axis_cap: u32) -> Option<(u32, u32, u32)> {
+    let lo = bounds.lo()
+    let hi = bounds.hi()
+    let .Some(nx) = VoxelBudget.axis_dim(lo.x, hi.x, cell, axis_cap) else { return .None }
+    let .Some(ny) = VoxelBudget.axis_dim(lo.y, hi.y, cell, axis_cap) else { return .None }
+    let .Some(nz) = VoxelBudget.axis_dim(lo.z, hi.z, cell, axis_cap) else { return .None }
+    .Some((nx, ny, nz))
+}
+
+priv fn voxel_budget_resolve_single(b: VoxelBudget, bounds: Bounds, caps: BudgetCaps) -> ResolvedCell fails { Error } {
+    if voxel_budget_grid_dims(bounds, b.min_cell_m, caps.axis) is .Some((nx, ny, nz)) {
+        let vox = nx.to_u64() * ny.to_u64() * nz.to_u64()
+        if vox <= caps.grid_voxels {
+            return ResolvedCell { cell_m: b.min_cell_m, coarsened: false }
+        }
+    }
+    if b.overflow is .Fail {
+        fail err(
+            ErrorKind.BudgetExceeded,
+            "Volume exceeds VoxelBudget (min_cell_m=${b.min_cell_m}, max_axis=${caps.axis}, max_voxels=${caps.grid_voxels})",
+        )
+    }
+    let lo = bounds.lo()
+    let hi = bounds.hi()
+    let sx = hi.x.to_f64() - lo.x.to_f64()
+    let sy = hi.y.to_f64() - lo.y.to_f64()
+    let sz = hi.z.to_f64() - lo.z.to_f64()
+    let max_span = std.f64.max(sx, std.f64.max(sy, sz))
+    let c_axis = max_span / caps.axis.to_f64()
+    let c_vol = std.f64.cbrt((sx * sy * sz) / caps.grid_voxels.to_f64())
+    let c = std.f64.max(b.min_cell_m.to_f64(), std.f64.max(c_axis, c_vol))
+    let cell = VoxelBudget.ceil_to_f32(c)
+    for _ in 0u32..64u32 {
+        if !std.f32.is_finite(cell) {
+            fail err(ErrorKind.BudgetExceeded, "Volume bounds overflow finite voxel cell size")
+        }
+        if voxel_budget_grid_dims(bounds, cell, caps.axis) is .Some((nx, ny, nz)) {
+            let vox = nx.to_u64() * ny.to_u64() * nz.to_u64()
+            if vox <= caps.grid_voxels {
+                return ResolvedCell { cell_m: cell, coarsened: true }
+            }
+            let ratio = vox.to_f64() / caps.grid_voxels.to_f64()
+            let active = (if nx > 1u32 { 1u32 } else { 0u32 }) +
+                (if ny > 1u32 { 1u32 } else { 0u32 }) +
+                (if nz > 1u32 { 1u32 } else { 0u32 })
+            let grow = if active <= 1u32 {
+                ratio
+            } else if active == 2u32 {
+                std.f64.sqrt(ratio)
+            } else {
+                std.f64.cbrt(ratio)
+            }
+            let next = VoxelBudget.ceil_to_f32(cell.to_f64() * std.f64.max(grow, 1.0005))
+            cell = if next > cell { next } else { VoxelBudget.next_up_pos(cell) }
+        } else {
+            let next = VoxelBudget.ceil_to_f32(std.f64.max(cell.to_f64() * 1.0005, c_axis * 1.0001))
+            cell = if next > cell { next } else { VoxelBudget.next_up_pos(cell) }
+        }
+    }
+    let fallback = VoxelBudget.ceil_to_f32(max_span)
+    if voxel_budget_grid_dims(bounds, fallback, caps.axis) is .Some((nx, ny, nz)) {
+        if nx.to_u64() * ny.to_u64() * nz.to_u64() <= caps.grid_voxels {
+            return ResolvedCell { cell_m: fallback, coarsened: true }
+        }
+    }
+    fail err(ErrorKind.BudgetExceeded, "Volume could not be coarsened within VoxelBudget")
+}
+
+priv fn VoxelBudget.total_axis_voxels(lo: f32, hi: f32, cell: f32) -> u64 fails { Error } {
+    let span = hi.to_f64() - lo.to_f64()
+    let raw = span / cell.to_f64()
+    let limit = VOLUME_MAX_TILE_GRID.to_f64() * VOL3D_MAX_DIM.to_f64()
+    if !std.f64.is_finite(raw) || raw > limit {
+        fail err(ErrorKind.BudgetExceeded, "Volume tile grid exceeds maximum axis span at min_cell_m=$cell")
+    }
+    std.f64.max(std.f64.ceil(raw - VOLUME_AXIS_EPS), 1.0).to_u64()
+}
+
+priv fn VoxelBudget.split_axis(lo: f32, hi: f32, cell: f32, tile_dim: u32, total: u64) -> Vec<(f32, f32)> fails { Error } {
+    let td = tile_dim.to_u64()
+    let count = (total + td - 1u64) / td
+    let lo_d = lo.to_f64()
+    let span = hi.to_f64() - lo_d
+    for _ in 0u32..8u32 {
+        if count > VOLUME_MAX_TILE_GRID {
+            fail err(ErrorKind.BudgetExceeded, "Volume requires more than $VOLUME_MAX_TILE_GRID tiles along one axis")
+        }
+        let spans = Vec.with_capacity<(f32, f32)>(count)
+        let ok = for i in 0u64..count {
+            let a = if i == 0u64 { lo } else { (lo_d + span * (i.to_f64() / count.to_f64())).to_f32() }
+            let b = if i + 1u64 == count { hi } else { (lo_d + span * ((i + 1u64).to_f64() / count.to_f64())).to_f32() }
+            if !(a < b) || VoxelBudget.axis_dim(a, b, cell, tile_dim) is .None {
+                break false
+            }
+            spans.push((a, b))
+        } else { true }
+        if ok { return spans }
+        count += 1u64
+    }
+    fail err(ErrorKind.BudgetExceeded, "Volume axis could not be split into tiles within max_axis=$tile_dim")
+}
+
+/// Splits `bounds` into disjoint axis-aligned tiles covering `bounds` at `min_cell_m`.
+priv fn VoxelBudget.tile_bounds(b: VoxelBudget, bounds: Bounds, caps: BudgetCaps) -> Vec<Bounds> fails { Error } {
+    let lo = bounds.lo()
+    let hi = bounds.hi()
+    let nx = VoxelBudget.total_axis_voxels(lo.x, hi.x, b.min_cell_m)?
+    let ny = VoxelBudget.total_axis_voxels(lo.y, hi.y, b.min_cell_m)?
+    let nz = VoxelBudget.total_axis_voxels(lo.z, hi.z, b.min_cell_m)?
+    let cap = caps.axis.to_u64()
+    let tx = std.num.min<u64>(nx, cap).to_u32()
+    let ty = std.num.min<u64>(ny, cap).to_u32()
+    let tz = std.num.min<u64>(nz, cap).to_u32()
+    while tx.to_u64() * ty.to_u64() * tz.to_u64() > MAP_MAX_TEXELS {
+        if tx >= ty && tx >= tz {
+            tx = std.num.max<u32>(tx / 2u32, 1u32)
+        } else if ty >= tz {
+            ty = std.num.max<u32>(ty / 2u32, 1u32)
+        } else {
+            tz = std.num.max<u32>(tz / 2u32, 1u32)
+        }
+    }
+    let xs = VoxelBudget.split_axis(lo.x, hi.x, b.min_cell_m, tx, nx)?
+    let ys = VoxelBudget.split_axis(lo.y, hi.y, b.min_cell_m, ty, ny)?
+    let zs = VoxelBudget.split_axis(lo.z, hi.z, b.min_cell_m, tz, nz)?
+    let xy = xs.len() * ys.len()
+    if xs.len() > VOLUME_MAX_TILE_GRID || xy > VOLUME_MAX_TILE_GRID || xy * zs.len() > VOLUME_MAX_TILE_GRID {
+        fail err(ErrorKind.BudgetExceeded, "Volume tile grid exceeds $VOLUME_MAX_TILE_GRID candidate tiles")
+    }
+    let out = Vec.with_capacity<Bounds>(xy * zs.len())
+    for k in 0..zs.len() {
+        let (z0, z1) = zs[k]
+        for j in 0..ys.len() {
+            let (y0, y1) = ys[j]
+            for i in 0..xs.len() {
+                let (x0, x1) = xs[i]
+                let tb = Bounds.new(v3(x0, y0, z0), v3(x1, y1, z1))
+                if !tb.is_empty() { out.push(tb) }
+            }
+        }
+    }
+    out
+}
+
+priv fn volume_puff_boxes(puffs: [Puff], spec: BillowSpec) -> Vec<Bounds> {
+    let clean = billow_clean_spec(spec)
+    let out = Vec.with_capacity<Bounds>(puffs.len())
+    for i in 0..puffs.len() {
+        let .Some(pp) = billow_prepare_puff(puffs[i], clean) else { continue }
+        let b = Bounds.new(pp.center.sub(pp.half), pp.center.add(pp.half))
+        if !b.is_empty() { out.push(b) }
+    }
+    out
+}
+
+priv fn volume_any_overlaps(boxes: [Bounds], target: Bounds) -> bool {
+    for i in 0..boxes.len() {
+        if !boxes[i].intersect(target).is_empty() { return true }
+    }
+    false
+}
+
+priv fn Volume.add_hull(mut g: Geometry3D, bounds: Bounds) -> MeshId fails { Error } {
+    let m = Mesh3D.slab(bounds.size(), 0.0f32)
+    let c = bounds.center()
+    for p in mut m.positions {
+        p = p.add(c)
+    }
+    let id = g.add(move m)
+    if id.index == MESH_INVALID_ID {
+        fail err(ErrorKind.BudgetExceeded, "Geometry3D could not allocate implicit volume hull mesh")
+    }
+    id
+}
+
+priv fn Volume.upload_density(mut g: Geometry3D, cloud: BillowVolume, emissive: bool) -> VolId fails { Error } {
+    let voxels = cloud.nx.to_u64() * cloud.ny.to_u64() * cloud.nz.to_u64()
+    if cloud.nx == 0u32 || cloud.ny == 0u32 || cloud.nz == 0u32 ||
+       cloud.nx > VOL3D_MAX_DIM || cloud.ny > VOL3D_MAX_DIM || cloud.nz > VOL3D_MAX_DIM {
+        fail err(ErrorKind.BudgetExceeded, "baked volume axis exceeds $VOL3D_MAX_DIM")
+    }
+    if voxels > MAP_MAX_TEXELS {
+        fail err(ErrorKind.BudgetExceeded, "baked volume exceeds $MAP_MAX_TEXELS voxel budget")
+    }
+    if g.map_count < MAP_MAX_COUNT { g.maps.reserve(voxels + 2u64) }
+    let id = begin_map_record(mut g, cloud.nx | MAP_VOL3D_BIT, cloud.ny | (cloud.nz << VOL3D_DEPTH_SHIFT))?
+    let rgb_mask = if emissive { 0x00FF_FFFFu32 } else { 0x0000_FFFFu32 }
+    for i in 0u64..voxels {
+        g.maps.push(rgb_mask | (vol3d_u8(cloud.density[i]).to_u32() << 24u32))
+    }
+    VolId { index: id.index }
+}
+
+priv fn Volume.upload_unit(mut g: Geometry3D) -> VolId fails { Error } {
+    if g.map_count < MAP_MAX_COUNT { g.maps.reserve(3u64) }
+    let id = begin_map_record(mut g, 1u32 | MAP_VOL3D_BIT, 1u32 | (1u32 << VOL3D_DEPTH_SHIFT))?
+    g.maps.push(0xFFFF_FFFFu32)
+    VolId { index: id.index }
+}
+
+/// Applies `mask` (clamped to `[0, 1]`) at voxel centres of `cloud`; returns `true` if any voxel survives quantization.
+priv fn Volume.apply_mask(mut cloud: BillowVolume, mask: Field, t: std.time.Duration) -> bool {
+    let lo = cloud.lo
+    let hi = cloud.hi
+    let dx = (hi.x.to_f64() - lo.x.to_f64()) / cloud.nx.to_f64()
+    let dy = (hi.y.to_f64() - lo.y.to_f64()) / cloud.ny.to_f64()
+    let dz = (hi.z.to_f64() - lo.z.to_f64()) / cloud.nz.to_f64()
+    let any_live = false
+    let idx: u64 = 0u64
+    for iz in 0u32..cloud.nz {
+        let pz = (lo.z.to_f64() + (iz.to_f64() + 0.5) * dz).to_f32()
+        for iy in 0u32..cloud.ny {
+            let py = (lo.y.to_f64() + (iy.to_f64() + 0.5) * dy).to_f32()
+            for ix in 0u32..cloud.nx {
+                let cur = cloud.density[idx]
+                if cur > 0.0f32 {
+                    let px = (lo.x.to_f64() + (ix.to_f64() + 0.5) * dx).to_f32()
+                    let m = field_safe_clamp(mask.at(v3(px, py, pz), t), 0.0f32, 1.0f32)
+                    let d = cur * m
+                    cloud.density[idx] = d
+                    if vol3d_u8(d) > 0u8 { any_live = true }
+                }
+                idx += 1u64
+            }
+        }
+    }
+    any_live
+}
+
+/// Samples `density` (and optional `mask`) at voxel centres of `tile`; returns `.None` when every quantized voxel is zero.
+priv fn Volume.sample_field_tile(
+    tile: Bounds, dims: (u32, u32, u32), density: Field, mask: Option<Field>, t: std.time.Duration,
+) -> Option<BillowVolume> {
+    let (nx, ny, nz) = dims
+    let lo = tile.lo()
+    let hi = tile.hi()
+    let dx = (hi.x.to_f64() - lo.x.to_f64()) / nx.to_f64()
+    let dy = (hi.y.to_f64() - lo.y.to_f64()) / ny.to_f64()
+    let dz = (hi.z.to_f64() - lo.z.to_f64()) / nz.to_f64()
+    let total = nx.to_u64() * ny.to_u64() * nz.to_u64()
+    let data = Vec.with_capacity<f32>(total)
+    let any_live = false
+    for iz in 0u32..nz {
+        let pz = (lo.z.to_f64() + (iz.to_f64() + 0.5) * dz).to_f32()
+        for iy in 0u32..ny {
+            let py = (lo.y.to_f64() + (iy.to_f64() + 0.5) * dy).to_f32()
+            for ix in 0u32..nx {
+                let px = (lo.x.to_f64() + (ix.to_f64() + 0.5) * dx).to_f32()
+                let p = v3(px, py, pz)
+                let d = field_safe_clamp(density.at(p, t), 0.0f32, 1.0f32)
+                if d > 0.0f32 && mask is .Some(mf) {
+                    d *= field_safe_clamp(mf.at(p, t), 0.0f32, 1.0f32)
+                }
+                if vol3d_u8(d) > 0u8 { any_live = true }
+                data.push(d)
+            }
+        }
+    }
+    if !any_live { return .None }
+    .Some(BillowVolume { nx, ny, nz, lo, hi, density: move data })
+}
+
+priv fn BakeState.reserve_map_slot(mut st: BakeState) fails { Error } {
+    if st.active_maps >= VOLUME_MAX_ACTIVE_TILES {
+        fail err(
+            ErrorKind.BudgetExceeded,
+            "Volume exceeds $VOLUME_MAX_ACTIVE_TILES active 3D volume slots in one frame",
+        )
+    }
+    st.active_maps += 1u64
+}
+
+priv fn BakeState.commit_cloud(
+    mut st: BakeState, mut g: Geometry3D, medium: Medium, tile: Bounds, cloud: BillowVolume, cell_m: f32,
+) fails { Error } {
+    st.reserve_map_slot()?
+    let hull = Volume.add_hull(mut g, tile)?
+    let vol = Volume.upload_density(mut g, cloud, medium_has_emission(medium))?
+    let abi = medium.to_medium3d(vol, tile)
+    let dims = (cloud.nx, cloud.ny, cloud.nz)
+    let vox = cloud.nx.to_u64() * cloud.ny.to_u64() * cloud.nz.to_u64()
+    st.parts.push(BakedPart { hull, medium: abi, bounds: tile, dims })
+    st.bounds = st.bounds.union(tile)
+    st.report.tiles += 1u32
+    st.report.voxels += vox
+    st.report.cell_m = std.f32.max(st.report.cell_m, cell_m)
+}
+
+priv fn BakeState.push_homogeneous(
+    mut st: BakeState, mut g: Geometry3D, leaf: VolumeLeaf, t: std.time.Duration,
+) fails { Error } {
+    if leaf.mask is .Some(mask) {
+        st.push_field_source(mut g, leaf, mask, .None, t)?
+        return
+    }
+    let vol = match st.unit_vol {
+        .Some(id) => id
+        .None => {
+            st.reserve_map_slot()?
+            let id = Volume.upload_unit(mut g)?
+            st.unit_vol = .Some(id)
+            st.report.voxels += 1u64
+            id
+        }
+    }
+    let hull = Volume.add_hull(mut g, leaf.bounds)?
+    let medium = leaf.medium.to_medium3d(vol, leaf.bounds)
+    st.parts.push(BakedPart { hull, medium, bounds: leaf.bounds, dims: (1u32, 1u32, 1u32) })
+    st.bounds = st.bounds.union(leaf.bounds)
+    st.report.tiles += 1u32
+}
+
+priv fn BakeState.push_field_source(
+    mut st: BakeState, mut g: Geometry3D, leaf: VolumeLeaf,
+    density: Field, mask: Option<Field>, t: std.time.Duration,
+) fails { Error } {
+    let caps = voxel_budget_caps(leaf.budget)?
+    if !(leaf.budget.overflow is .Tile) {
+        let res = voxel_budget_resolve_single(leaf.budget, leaf.bounds, caps)?
+        let .Some(dims) = voxel_budget_grid_dims(leaf.bounds, res.cell_m, caps.axis) else {
+            fail err(ErrorKind.BudgetExceeded, "Volume field exceeds max_axis=${caps.axis}")
+        }
+        if Volume.sample_field_tile(leaf.bounds, dims, density, mask, t) is .Some(cloud) {
+            if res.coarsened { st.report.coarsened = true }
+            st.commit_cloud(mut g, leaf.medium, leaf.bounds, cloud, res.cell_m)?
+        }
+        return
+    }
+    let candidates = leaf.budget.tile_bounds(leaf.bounds, caps)?
+    let leaf_voxels: u64 = 0u64
+    for i in 0..candidates.len() {
+        let tb = candidates[i]
+        let .Some(dims) = voxel_budget_grid_dims(tb, leaf.budget.min_cell_m, caps.axis) else {
+            fail err(ErrorKind.BudgetExceeded, "Volume tile exceeds max_axis=${caps.axis}")
+        }
+        let .Some(cloud) = Volume.sample_field_tile(tb, dims, density, mask, t) else { continue }
+        let vox = dims.0.to_u64() * dims.1.to_u64() * dims.2.to_u64()
+        if vox > caps.total_voxels - leaf_voxels {
+            fail err(ErrorKind.BudgetExceeded, "Volume active tiles exceed max_voxels=${caps.total_voxels}")
+        }
+        leaf_voxels += vox
+        st.commit_cloud(mut g, leaf.medium, tb, cloud, leaf.budget.min_cell_m)?
+    }
+}
+
+priv fn BakeState.push_billow_tile(
+    mut st: BakeState, mut g: Geometry3D, leaf: VolumeLeaf,
+    tile: Bounds, cell_m: f32, t: std.time.Duration,
+) needs { std.tasks.Tasks } fails { Error } {
+    let .Billows { puffs, spec } = leaf.source else { return }
+    let cloud = bake_billows(puffs.view_of(), tile.lo(), tile.hi(), cell_m, spec)?
+    if leaf.mask is .Some(mask) {
+        if !Volume.apply_mask(mut cloud, mask, t) { return }
+    }
+    st.commit_cloud(mut g, leaf.medium, tile, cloud, cell_m)?
+}
+
+priv fn BakeState.push_billows(
+    mut st: BakeState, mut g: Geometry3D, leaf: VolumeLeaf, t: std.time.Duration,
+) needs { std.tasks.Tasks } fails { Error } {
+    let .Billows { puffs, spec } = leaf.source else { return }
+    let caps = voxel_budget_caps(leaf.budget)?
+    if !(leaf.budget.overflow is .Tile) {
+        let res = voxel_budget_resolve_single(leaf.budget, leaf.bounds, caps)?
+        let before = st.parts.len()
+        st.push_billow_tile(mut g, leaf, leaf.bounds, res.cell_m, t)?
+        if res.coarsened && st.parts.len() > before { st.report.coarsened = true }
+        return
+    }
+    let candidates = leaf.budget.tile_bounds(leaf.bounds, caps)?
+    let boxes = volume_puff_boxes(puffs.view_of(), spec)
+    let active: Vec<Bounds> = []
+    let leaf_voxels: u64 = 0u64
+    for i in 0..candidates.len() {
+        let tb = candidates[i]
+        if !volume_any_overlaps(boxes.view_of(), tb) { continue }
+        let .Some((nx, ny, nz)) = voxel_budget_grid_dims(tb, leaf.budget.min_cell_m, caps.axis) else {
+            fail err(ErrorKind.BudgetExceeded, "Volume tile exceeds max_axis=${caps.axis}")
+        }
+        let vox = nx.to_u64() * ny.to_u64() * nz.to_u64()
+        if leaf.mask is .None {
+            if vox > caps.total_voxels - leaf_voxels {
+                fail err(ErrorKind.BudgetExceeded, "Volume active tiles exceed max_voxels=${caps.total_voxels}")
+            }
+            leaf_voxels += vox
+        }
+        active.push(tb)
+    }
+    if leaf.mask is .None && st.active_maps + active.len() > VOLUME_MAX_ACTIVE_TILES {
+        fail err(
+            ErrorKind.BudgetExceeded,
+            "Volume requires ${st.active_maps + active.len()} active 3D volume tiles (max $VOLUME_MAX_ACTIVE_TILES)",
+        )
+    }
+    for i in 0..active.len() {
+        let before_vox = st.report.voxels
+        st.push_billow_tile(mut g, leaf, active[i], leaf.budget.min_cell_m, t)?
+        if leaf.mask is .Some(_) {
+            let added = st.report.voxels - before_vox
+            if added > caps.total_voxels - leaf_voxels {
+                fail err(ErrorKind.BudgetExceeded, "Volume active tiles exceed max_voxels=${caps.total_voxels}")
+            }
+            leaf_voxels += added
+        }
+    }
+}
+
+priv fn volume_bake_leaf(
+    mut st: BakeState, mut g: Geometry3D, leaf: VolumeLeaf, t: std.time.Duration,
+) needs { std.tasks.Tasks } fails { Error } {
+    match leaf.source {
+        .Homogeneous => st.push_homogeneous(mut g, leaf, t)?
+        .Field { density } => st.push_field_source(mut g, leaf, density, leaf.mask, t)?
+        .Billows { .. } => st.push_billows(mut g, leaf, t)?
+    }
+}

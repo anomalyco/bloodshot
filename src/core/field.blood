@@ -1,0 +1,621 @@
+/// Deep-embedded, immutable, deterministic, BLAKE3-hashable scalar spacetime
+/// fields (`Field`: `(V3, Duration) -> f32`), 1D eased `Curve`, `Range`,
+/// `NoiseSpec`, and event-stamping `StampSpec`.
+///
+/// All evaluations are pure and total: non-finite inputs or results sanitize to
+/// `0.0` (or `0` for degenerate denominators), with no wall clock, no unseeded
+/// RNG, and no stored capturing closures. Units are SI metres and seconds.
+namespace bloodshot
+
+priv const FIELD_NS_TO_S: f64 = 1.0e-9
+priv const FIELD_MAX_OCTAVES: u32 = 16u32
+priv const FIELD_MIN_NORM: f32 = 1.0e-9f32
+
+/// Closed scalar interval `[lo, hi]`.
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub lo: f32 = 0.0
+    pub hi: f32 = 1.0
+}
+
+/// One keyframe on a 1D time-varying `Curve`.
+/// `ease` shapes the outgoing segment from this key to the next.
+@derive(Copy, Eq, Show)
+pub struct CurveKey {
+    pub at: std.time.Duration
+    pub value: f32
+    pub ease: Ease = .CubicInOut
+}
+
+/// Pure, deterministic, piecewise-eased `Duration -> f32` curve.
+/// Clamps to endpoint values outside the key range; an empty curve evaluates to `0.0`.
+pub struct Curve {
+    priv keys: Vec<CurveKey>
+}
+
+/// Noise basis/folding mode for `NoiseSpec` (distinct from 2D `FractalNoise`'s `NoiseKind`).
+@derive(Copy, Eq, Show)
+pub enum FieldNoise {
+    Perlin
+    Simplex
+    Worley
+    Ridged
+    Billow
+}
+
+/// Parameters for deterministic 3D/4D procedural noise in `Field.fbm` and `VecField.curl`.
+@derive(Copy, Eq, Show)
+pub struct NoiseSpec {
+    /// Spatial frequency multiplier (`1/m`).
+    pub scale: f32 = 1.0
+    /// Octave count, clamped to `0..=16`.
+    pub octaves: u32 = 4u32
+    /// Frequency multiplier per octave, clamped to `[0, 8]`.
+    pub lacunarity: f32 = 2.0
+    /// Amplitude multiplier per octave, clamped to `[0, 2]`.
+    pub gain: f32 = 0.5
+    /// Deterministic 64-bit seed.
+    pub seed: u64 = 1u64
+    /// Noise basis / folding mode.
+    pub kind: FieldNoise = .Perlin
+    /// Temporal evolution rate (`1/s`); `0.0` evaluates static 3D noise.
+    pub time_scale: f32 = 0.0
+    /// Optional seamless loop period; when positive and `time_scale != 0`, `t` and `t + period` match.
+    pub loop_period: Option<std.time.Duration> = .None
+}
+
+/// Accumulation rule for `Field.from_events`.
+@derive(Copy, Eq, Show)
+pub enum StampMode {
+    Add
+    Max
+    Replace
+}
+
+/// Radial spacetime stamp shape for `Field.from_events` (wetmaps, scorch, frost, craters).
+@derive(Copy, Eq, Show)
+pub struct StampSpec {
+    /// Stamp outer radius in metres (`<= 0` contributes nothing).
+    pub radius_m: f32 = 0.1
+    /// Peak amplitude at the event centre.
+    pub strength: f32 = 1.0
+    /// Radial falloff exponent applied to `1 - d / radius_m` (clamped `>= 0`).
+    pub falloff: f32 = 2.0
+    /// Linear ramp-in duration after `event.t` in seconds (`<= 0` is instant).
+    pub growth_s: f32 = 0.05
+    /// Optional exponential decay time constant in seconds after `event.t`.
+    pub decay_s: Option<f32> = .None
+    /// Extra amplitude multiplier per joule of `event.energy_j` (`1 + k * max(energy_j, 0)`).
+    pub scale_by_energy: f32 = 0.0
+    /// How overlapping stamps combine in deterministic event order.
+    pub mode: StampMode = .Max
+}
+
+priv enum FieldNode {
+    Const { value: f32 }
+    Time
+    AxisX
+    AxisY
+    AxisZ
+    Curve { curve: Curve }
+    SphereSdf { center: V3, radius: f32 }
+    BoxSdf { center: V3, half: V3 }
+    PlaneSdf { normal: V3, offset: f32 }
+    Fbm { spec: NoiseSpec }
+    FromEvents { events: Events, spec: StampSpec }
+    Custom { eval: fn(V3, f32, u64) -> f32, tag: u64 }
+    Add { a: Box<Field>, b: Box<Field> }
+    Sub { a: Box<Field>, b: Box<Field> }
+    Mul { a: Box<Field>, b: Box<Field> }
+    Min { a: Box<Field>, b: Box<Field> }
+    Max { a: Box<Field>, b: Box<Field> }
+    Clamp { inner: Box<Field>, lo: f32, hi: f32 }
+    Smoothstep { inner: Box<Field>, edge0: f32, edge1: f32 }
+    Remap { inner: Box<Field>, from: Range, to: Range }
+    Scaled { inner: Box<Field>, factor: f32 }
+    Offset { inner: Box<Field>, bias: f32 }
+    Warp { inner: Box<Field>, offset: Box<VecField> }
+    AtTime { inner: Box<Field>, t: std.time.Duration }
+}
+
+/// Deep-embedded, immutable, deterministic scalar spacetime function `(V3, Duration) -> f32`.
+pub struct Field {
+    priv node: FieldNode
+}
+
+@inline
+priv fn field_finite_or(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+@inline
+priv fn field_is_finite_v3(p: V3) -> bool {
+    std.f32.is_finite(p.x) && std.f32.is_finite(p.y) && std.f32.is_finite(p.z)
+}
+
+@inline
+priv fn field_clean_v3(p: V3) -> V3 {
+    v3(field_finite_or(p.x, 0.0f32), field_finite_or(p.y, 0.0f32), field_finite_or(p.z, 0.0f32))
+}
+
+@inline
+priv fn field_unit_or(v: V3, fallback: V3) -> V3 {
+    let c = field_clean_v3(v)
+    let len = c.length()
+    if std.f32.is_finite(len) && len > FIELD_MIN_NORM { c.mul(1.0f32 / len) } else { fallback }
+}
+
+@inline
+priv fn field_safe_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    let a = field_finite_or(lo, 0.0f32)
+    let b = field_finite_or(hi, 0.0f32)
+    let mn = std.f32.min(a, b)
+    let mx = std.f32.max(a, b)
+    let v = field_finite_or(x, mn)
+    std.f32.clamp(v, mn, mx)
+}
+
+@inline
+priv fn field_secs_f32(t: std.time.Duration) -> f32 {
+    field_finite_or((t.ns.to_f64() * FIELD_NS_TO_S).to_f32(), 0.0f32)
+}
+
+@inline
+priv fn field_fold_seed(seed: u64) -> u32 {
+    let m = std.hash.mix64(seed)
+    ((m ^ (m >> 32)) & 0xFFFF_FFFFu64).to_u32()
+}
+
+@inline
+priv fn field_hash_v3(mut h: Hasher, v: V3) {
+    h.f32(v.x)
+    h.f32(v.y)
+    h.f32(v.z)
+}
+
+priv fn Field.hash_ease(mut h: Hasher, e: Ease) {
+    match e {
+        .Linear => h.u64(0)
+        .Smoothstep => h.u64(1)
+        .CubicIn => h.u64(2)
+        .CubicOut => h.u64(3)
+        .CubicInOut => h.u64(4)
+        .ExpoOut => h.u64(5)
+        .QuadOut => h.u64(6)
+        .QuadInOut => h.u64(7)
+        .QuartOut => h.u64(8)
+        .QuartInOut => h.u64(9)
+        .QuintOut => h.u64(10)
+        .QuintInOut => h.u64(11)
+        .ExpoIn => h.u64(12)
+        .ExpoInOut => h.u64(13)
+        .CircOut => h.u64(14)
+        .CircInOut => h.u64(15)
+        .BackOut => h.u64(16)
+        .Bezier { x1, y1, x2, y2 } => {
+            h.u64(17)
+            h.f32(x1)
+            h.f32(y1)
+            h.f32(x2)
+            h.f32(y2)
+        }
+    }
+}
+
+/// Constant curve returning `v` at every timestamp.
+pub fn Curve.const(v: f32) -> Curve {
+    Curve { keys: [CurveKey { at: std.time.Duration { ns: 0 }, value: field_finite_or(v, 0.0f32), ease: .Linear }] }
+}
+
+/// Construct a curve from keyframes, sorting deterministically by timestamp.
+pub fn Curve.keys(move keys: Vec<CurveKey>) -> Curve {
+    keys.sort_by { a, b =>
+        if a.at.ns < b.at.ns { .Less } else if a.at.ns > b.at.ns { .Greater } else { .Equal }
+    }
+    Curve { keys }
+}
+
+/// Evaluate `c` at `t`, clamping outside the first and last keyframes.
+pub fn Curve.at(c: Curve, t: std.time.Duration) -> f32 {
+    let n = c.keys.len()
+    if n == 0 { return 0.0f32 }
+    if t.ns <= c.keys[0].at.ns { return field_finite_or(c.keys[0].value, 0.0f32) }
+    if t.ns >= c.keys[n - 1].at.ns { return field_finite_or(c.keys[n - 1].value, 0.0f32) }
+    let lo: u64 = 0
+    let hi: u64 = n - 1
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if c.keys[mid].at.ns <= t.ns { lo = mid } else { hi = mid }
+    }
+    let k0 = c.keys[lo]
+    let k1 = c.keys[hi]
+    let v0 = field_finite_or(k0.value, 0.0f32)
+    let v1 = field_finite_or(k1.value, 0.0f32)
+    let span = k1.at.ns.to_f64() - k0.at.ns.to_f64()
+    if !(span > 0.0) { return v1 }
+    let u = field_safe_clamp(((t.ns.to_f64() - k0.at.ns.to_f64()) / span).to_f32(), 0.0f32, 1.0f32)
+    let w = ease_at(k0.ease, u)
+    field_finite_or(v0 + (v1 - v0) * w, v0)
+}
+
+/// Feed `c` into a domain-separated BLAKE3 `Hasher`.
+pub fn Curve.hash(c: Curve, mut h: Hasher) {
+    h.str("Curve")
+    h.u64(c.keys.len())
+    for k in c.keys {
+        h.i64(k.at.ns)
+        h.f32(k.value)
+        Field.hash_ease(mut h, k.ease)
+    }
+}
+
+priv fn noise_spec_hash(s: NoiseSpec, mut h: Hasher) {
+    h.f32(s.scale)
+    h.u64(s.octaves.to_u64())
+    h.f32(s.lacunarity)
+    h.f32(s.gain)
+    h.u64(s.seed)
+    let tag: u64 = match s.kind {
+        .Perlin => 0
+        .Simplex => 1
+        .Worley => 2
+        .Ridged => 3
+        .Billow => 4
+    }
+    h.u64(tag)
+    h.f32(s.time_scale)
+    match s.loop_period {
+        .None => h.bool(false)
+        .Some(p) => {
+            h.bool(true)
+            h.i64(p.ns)
+        }
+    }
+}
+
+priv fn NoiseSpec.eval_worley(n: Noise, p: V3, w: Option<f32>, octaves: u32, lac: f32, gain: f32) -> f32 {
+    if octaves == 0u32 { return 0.0f32 }
+    let sum: f32 = 0.0f32
+    let norm: f32 = 0.0f32
+    let amp: f32 = 1.0f32
+    let freq: f32 = 1.0f32
+    for i in 0u32..octaves {
+        let on = Noise { seed: n.seed ^ field_fold_seed(i.to_u64() + 1u64) }
+        let cell = match w {
+            .None => on.worley3(p.x * freq, p.y * freq, p.z * freq)
+            .Some(wv) => on.worley4(p.x * freq, p.y * freq, p.z * freq, wv * freq)
+        }
+        sum += amp * cell.f1.value
+        norm += amp
+        freq *= lac
+        amp *= gain
+    }
+    if norm > 0.0f32 { sum / norm } else { 0.0f32 }
+}
+
+priv fn NoiseSpec.eval_slice(s: NoiseSpec, p: V3, w: Option<f32>) -> f32 {
+    let oct = std.num.min<u32>(s.octaves, FIELD_MAX_OCTAVES)
+    if oct == 0u32 { return 0.0f32 }
+    let lac = field_safe_clamp(s.lacunarity, 0.0f32, 8.0f32)
+    let gain = field_safe_clamp(s.gain, 0.0f32, 2.0f32)
+    let n = Noise { seed: field_fold_seed(s.seed) }
+    if s.kind is .Worley {
+        return NoiseSpec.eval_worley(n, p, w, oct, lac, gain)
+    }
+    let (basis, sum_kind) = match s.kind {
+        .Perlin => (NoiseBasis.Perlin, NoiseSum.Fbm)
+        .Simplex => (NoiseBasis.Simplex, NoiseSum.Fbm)
+        .Ridged => (NoiseBasis.Perlin, NoiseSum.Ridged)
+        .Billow => (NoiseBasis.Perlin, NoiseSum.Turbulence)
+        .Worley => (NoiseBasis.Perlin, NoiseSum.Fbm)
+    }
+    let spec = NoiseFractal { basis, kind: sum_kind, octaves: oct, lacunarity: lac, gain }
+    let raw = match w {
+        .None => n.fractal3(p.x, p.y, p.z, spec).value
+        .Some(wv) => n.fractal4(p.x, p.y, p.z, wv, spec).value
+    }
+    if s.kind is .Billow { 2.0f32 * raw - 1.0f32 } else { raw }
+}
+
+/// Evaluates `s` at `(p, t)` with C1-smooth, bit-exact periodic wrapping when `loop_period` is set.
+priv fn NoiseSpec.eval(s: NoiseSpec, p: V3, t: std.time.Duration) -> f32 {
+    let sc = field_finite_or(s.scale, 1.0f32)
+    let q = field_clean_v3(p).mul(sc)
+    let ts = field_finite_or(s.time_scale, 0.0f32)
+    if ts == 0.0f32 {
+        return field_finite_or(NoiseSpec.eval_slice(s, q, .None), 0.0f32)
+    }
+    if s.loop_period is .Some(period) && period.ns > 0 {
+        let rem = std.i64.rem_floor(t.ns, period.ns)
+        let phase = (rem.to_f64() / period.ns.to_f64()).to_f32()
+        let span = ((period.ns.to_f64() * FIELD_NS_TO_S) * ts.to_f64()).to_f32()
+        let w0 = phase * span
+        let w1 = (phase - 1.0f32) * span
+        let blend = phase * phase * (3.0f32 - 2.0f32 * phase)
+        let a = NoiseSpec.eval_slice(s, q, .Some(w0))
+        let b = NoiseSpec.eval_slice(s, q, .Some(w1))
+        return field_finite_or(a + (b - a) * blend, 0.0f32)
+    }
+    let w = field_secs_f32(t) * ts
+    field_finite_or(NoiseSpec.eval_slice(s, q, .Some(w)), 0.0f32)
+}
+
+priv fn StampSpec.hash(s: StampSpec, mut h: Hasher) {
+    h.f32(s.radius_m)
+    h.f32(s.strength)
+    h.f32(s.falloff)
+    h.f32(s.growth_s)
+    match s.decay_s {
+        .None => h.bool(false)
+        .Some(d) => {
+            h.bool(true)
+            h.f32(d)
+        }
+    }
+    h.f32(s.scale_by_energy)
+    let tag: u64 = match s.mode {
+        .Add => 0
+        .Max => 1
+        .Replace => 2
+    }
+    h.u64(tag)
+}
+
+priv fn Field.eval_events(events: Events, spec: StampSpec, p: V3, t: std.time.Duration) -> f32 {
+    let r = field_finite_or(spec.radius_m, 0.0f32)
+    if !(r > 0.0f32) { return 0.0f32 }
+    let strength = field_finite_or(spec.strength, 0.0f32)
+    let falloff = std.f32.max(field_finite_or(spec.falloff, 0.0f32), 0.0f32)
+    let growth = field_finite_or(spec.growth_s, 0.0f32)
+    let energy_k = std.f32.max(field_finite_or(spec.scale_by_energy, 0.0f32), 0.0f32)
+    let r_sq = r * r
+    let items = events.view()
+    let acc: f32 = 0.0f32
+    for i in 0..items.len() {
+        let ev = items[i]
+        if ev.t.ns > t.ns { break }
+        let d_sq = p.distance_sq(ev.pos)
+        if !std.f32.is_finite(d_sq) || d_sq >= r_sq { continue }
+        let age_s = ((t.ns.to_f64() - ev.t.ns.to_f64()) * FIELD_NS_TO_S).to_f32()
+        let grow = if growth > 0.0f32 { field_safe_clamp(age_s / growth, 0.0f32, 1.0f32) } else { 1.0f32 }
+        let decay = match spec.decay_s {
+            .None => 1.0f32
+            .Some(tau) => {
+                if std.f32.is_finite(tau) && tau > 0.0f32 { std.f32.exp(-age_s / tau) } else { 0.0f32 }
+            }
+        }
+        let u = 1.0f32 - std.f32.sqrt(d_sq) / r
+        let radial = if falloff == 0.0f32 { 1.0f32 } else { std.f32.pow(u, falloff) }
+        let ej = std.f32.max(field_finite_or(ev.energy_j, 0.0f32), 0.0f32)
+        let val = field_finite_or(strength * (1.0f32 + energy_k * ej) * radial * grow * decay, 0.0f32)
+        acc = match spec.mode {
+            .Add => acc + val
+            .Max => std.f32.max(acc, val)
+            .Replace => val
+        }
+    }
+    acc
+}
+
+priv fn Field.eval_box_sdf(p: V3, center: V3, half: V3) -> f32 {
+    let qx = std.f32.abs(p.x - center.x) - std.f32.max(field_finite_or(half.x, 0.0f32), 0.0f32)
+    let qy = std.f32.abs(p.y - center.y) - std.f32.max(field_finite_or(half.y, 0.0f32), 0.0f32)
+    let qz = std.f32.abs(p.z - center.z) - std.f32.max(field_finite_or(half.z, 0.0f32), 0.0f32)
+    let ox = std.f32.max(qx, 0.0f32)
+    let oy = std.f32.max(qy, 0.0f32)
+    let oz = std.f32.max(qz, 0.0f32)
+    let inside = std.f32.min(std.f32.max(qx, std.f32.max(qy, qz)), 0.0f32)
+    std.f32.sqrt(ox * ox + oy * oy + oz * oz) + inside
+}
+
+/// Constant scalar field.
+pub fn Field.const(v: f32) -> Field {
+    Field { node: .Const { value: field_finite_or(v, 0.0f32) } }
+}
+
+/// Evaluation time in seconds (`t.ns * 1e-9`).
+pub fn Field.time() -> Field { Field { node: .Time } }
+
+/// World-space X coordinate (m).
+pub fn Field.x() -> Field { Field { node: .AxisX } }
+
+/// World-space Y coordinate (m).
+pub fn Field.y() -> Field { Field { node: .AxisY } }
+
+/// World-space Z coordinate (m).
+pub fn Field.z() -> Field { Field { node: .AxisZ } }
+
+/// Spatially uniform field driven by a 1D time `Curve`.
+pub fn Field.curve(c: Curve) -> Field {
+    Field { node: .Curve { curve: c.clone() } }
+}
+
+/// Exact signed distance to a sphere (negative inside, metres).
+pub fn Field.sphere_sdf(center: V3, radius: f32) -> Field {
+    Field { node: .SphereSdf { center: field_clean_v3(center), radius: std.f32.max(field_finite_or(radius, 0.0f32), 0.0f32) } }
+}
+
+/// Exact signed distance to an axis-aligned box with half-extents `half` (negative inside, metres).
+pub fn Field.box_sdf(center: V3, half: V3) -> Field {
+    Field { node: .BoxSdf { center: field_clean_v3(center), half: field_clean_v3(half) } }
+}
+
+/// Exact signed distance to the half-space `dot(unit(normal), p) - offset` (metres).
+pub fn Field.plane_sdf(normal: V3, offset: f32) -> Field {
+    Field {
+        node: .PlaneSdf {
+            normal: field_unit_or(normal, v3(0.0, 1.0, 0.0)),
+            offset: field_finite_or(offset, 0.0f32),
+        },
+    }
+}
+
+/// Deterministic 3D (or 4D when `spec.time_scale != 0`) procedural noise field.
+pub fn Field.fbm(spec: NoiseSpec) -> Field {
+    Field { node: .Fbm { spec } }
+}
+
+/// Time-varying radial stamp field accumulated from a sorted `Events` stream.
+pub fn Field.from_events(events: Events, spec: StampSpec) -> Field {
+    Field { node: .FromEvents { events: events.clone(), spec } }
+}
+
+/// Non-capturing pure function-pointer field `(pos, t_s, tag) -> f32`.
+/// `tag` is passed to `eval` and hashed into `Field.hash` to identify the callback and parameters.
+pub fn Field.custom(eval: fn(V3, f32, u64) -> f32, tag: u64) -> Field {
+    Field { node: .Custom { eval, tag } }
+}
+
+/// Pointwise sum `a + b`.
+pub fn Field.add(a: Field, b: Field) -> Field {
+    Field { node: .Add { a: Box.new(a.clone()), b: Box.new(b.clone()) } }
+}
+
+/// Pointwise difference `a - b`.
+pub fn Field.sub(a: Field, b: Field) -> Field {
+    Field { node: .Sub { a: Box.new(a.clone()), b: Box.new(b.clone()) } }
+}
+
+/// Pointwise product `a * b`.
+pub fn Field.mul(a: Field, b: Field) -> Field {
+    Field { node: .Mul { a: Box.new(a.clone()), b: Box.new(b.clone()) } }
+}
+
+/// Pointwise minimum `min(a, b)` (exact SDF union).
+pub fn Field.min(a: Field, b: Field) -> Field {
+    Field { node: .Min { a: Box.new(a.clone()), b: Box.new(b.clone()) } }
+}
+
+/// Pointwise maximum `max(a, b)` (exact SDF intersection).
+pub fn Field.max(a: Field, b: Field) -> Field {
+    Field { node: .Max { a: Box.new(a.clone()), b: Box.new(b.clone()) } }
+}
+
+/// Clamp `a` to `[min(lo, hi), max(lo, hi)]`.
+pub fn Field.clamp(a: Field, lo: f32, hi: f32) -> Field {
+    Field { node: .Clamp { inner: Box.new(a.clone()), lo, hi } }
+}
+
+/// Cubic Hermite smoothstep from `edge0` to `edge1` (returns `0`/`1` step when `edge0 == edge1`).
+pub fn Field.smoothstep(a: Field, edge0: f32, edge1: f32) -> Field {
+    Field { node: .Smoothstep { inner: Box.new(a.clone()), edge0, edge1 } }
+}
+
+/// Linearly remap `a` from `from` into `to` (returns `to.lo` when `from.lo == from.hi`).
+pub fn Field.remap(a: Field, from: Range, to: Range) -> Field {
+    Field { node: .Remap { inner: Box.new(a.clone()), from, to } }
+}
+
+/// Multiply `a` by constant scalar `k`.
+pub fn Field.scaled(a: Field, k: f32) -> Field {
+    Field { node: .Scaled { inner: Box.new(a.clone()), factor: field_finite_or(k, 0.0f32) } }
+}
+
+/// Add constant scalar `k` to `a`.
+pub fn Field.offset(a: Field, k: f32) -> Field {
+    Field { node: .Offset { inner: Box.new(a.clone()), bias: field_finite_or(k, 0.0f32) } }
+}
+
+/// Domain-warp `a` by sampling at `p + offset.at(p, t)`.
+pub fn Field.warp(a: Field, offset: VecField) -> Field {
+    Field { node: .Warp { inner: Box.new(a.clone()), offset: Box.new(offset.clone()) } }
+}
+
+/// Freeze `a`'s evaluation timestamp to `t`.
+pub fn Field.at_time(a: Field, t: std.time.Duration) -> Field {
+    Field { node: .AtTime { inner: Box.new(a.clone()), t } }
+}
+
+/// Evaluate `f` at world position `p` (m) and timestamp `t`. Non-finite outputs become `0.0`.
+pub fn Field.at(f: Field, p: V3, t: std.time.Duration = std.time.Duration { ns: 0 }) -> f32 {
+    let q = field_clean_v3(p)
+    let raw: f32 = match f.node {
+        .Const { value } => value
+        .Time => field_secs_f32(t)
+        .AxisX => q.x
+        .AxisY => q.y
+        .AxisZ => q.z
+        .Curve { curve } => curve.at(t)
+        .SphereSdf { center, radius } => q.distance(center) - radius
+        .BoxSdf { center, half } => Field.eval_box_sdf(q, center, half)
+        .PlaneSdf { normal, offset } => normal.dot(q) - offset
+        .Fbm { spec } => NoiseSpec.eval(spec, q, t)
+        .FromEvents { events, spec } => Field.eval_events(events, spec, q, t)
+        .Custom { eval, tag } => eval(q, field_secs_f32(t), tag)
+        .Add { a, b } => a.view().at(q, t) + b.view().at(q, t)
+        .Sub { a, b } => a.view().at(q, t) - b.view().at(q, t)
+        .Mul { a, b } => a.view().at(q, t) * b.view().at(q, t)
+        .Min { a, b } => std.f32.min(a.view().at(q, t), b.view().at(q, t))
+        .Max { a, b } => std.f32.max(a.view().at(q, t), b.view().at(q, t))
+        .Clamp { inner, lo, hi } => field_safe_clamp(inner.view().at(q, t), lo, hi)
+        .Smoothstep { inner, edge0, edge1 } => {
+            let x = inner.view().at(q, t)
+            let e0 = field_finite_or(edge0, 0.0f32)
+            let e1 = field_finite_or(edge1, 0.0f32)
+            let d = e1 - e0
+            if std.f32.abs(d) <= FIELD_MIN_NORM {
+                if x >= e1 { 1.0f32 } else { 0.0f32 }
+            } else {
+                let u = field_safe_clamp((x - e0) / d, 0.0f32, 1.0f32)
+                u * u * (3.0f32 - 2.0f32 * u)
+            }
+        }
+        .Remap { inner, from, to } => {
+            let x = inner.view().at(q, t)
+            let d = from.hi - from.lo
+            if !std.f32.is_finite(d) || std.f32.abs(d) <= FIELD_MIN_NORM {
+                field_finite_or(to.lo, 0.0f32)
+            } else {
+                let u = (x - from.lo) / d
+                to.lo + (to.hi - to.lo) * u
+            }
+        }
+        .Scaled { inner, factor } => inner.view().at(q, t) * factor
+        .Offset { inner, bias } => inner.view().at(q, t) + bias
+        .Warp { inner, offset } => inner.view().at(q.add(offset.view().at(q, t)), t)
+        .AtTime { inner, t: fixed } => inner.view().at(q, fixed)
+    }
+    field_finite_or(raw, 0.0f32)
+}
+
+/// Feed the full AST of `f` into a domain-separated BLAKE3 `Hasher`.
+pub fn Field.hash(f: Field, mut h: Hasher) {
+    h.str("Field")
+    match f.node {
+        .Const { value } => { h.u64(0); h.f32(value) }
+        .Time => h.u64(1)
+        .AxisX => h.u64(2)
+        .AxisY => h.u64(3)
+        .AxisZ => h.u64(4)
+        .Curve { curve } => { h.u64(5); curve.hash(mut h) }
+        .SphereSdf { center, radius } => { h.u64(6); field_hash_v3(mut h, center); h.f32(radius) }
+        .BoxSdf { center, half } => { h.u64(7); field_hash_v3(mut h, center); field_hash_v3(mut h, half) }
+        .PlaneSdf { normal, offset } => { h.u64(8); field_hash_v3(mut h, normal); h.f32(offset) }
+        .Fbm { spec } => { h.u64(9); noise_spec_hash(spec, mut h) }
+        .FromEvents { events, spec } => {
+            h.u64(10)
+            let buf = std.bytes.Bytes.new()
+            Codec.encode<Events>(events, mut buf)
+            h.bytes(buf.view_of())
+            StampSpec.hash(spec, mut h)
+        }
+        .Custom { tag, .. } => { h.u64(11); h.u64(tag) }
+        .Add { a, b } => { h.u64(12); a.view().hash(mut h); b.view().hash(mut h) }
+        .Sub { a, b } => { h.u64(13); a.view().hash(mut h); b.view().hash(mut h) }
+        .Mul { a, b } => { h.u64(14); a.view().hash(mut h); b.view().hash(mut h) }
+        .Min { a, b } => { h.u64(15); a.view().hash(mut h); b.view().hash(mut h) }
+        .Max { a, b } => { h.u64(16); a.view().hash(mut h); b.view().hash(mut h) }
+        .Clamp { inner, lo, hi } => { h.u64(17); inner.view().hash(mut h); h.f32(lo); h.f32(hi) }
+        .Smoothstep { inner, edge0, edge1 } => { h.u64(18); inner.view().hash(mut h); h.f32(edge0); h.f32(edge1) }
+        .Remap { inner, from, to } => {
+            h.u64(19)
+            inner.view().hash(mut h)
+            h.f32(from.lo); h.f32(from.hi)
+            h.f32(to.lo); h.f32(to.hi)
+        }
+        .Scaled { inner, factor } => { h.u64(20); inner.view().hash(mut h); h.f32(factor) }
+        .Offset { inner, bias } => { h.u64(21); inner.view().hash(mut h); h.f32(bias) }
+        .Warp { inner, offset } => { h.u64(22); inner.view().hash(mut h); offset.view().hash(mut h) }
+        .AtTime { inner, t } => { h.u64(23); inner.view().hash(mut h); h.i64(t.ns) }
+    }
+}
