@@ -1,0 +1,542 @@
+/// Persistent GPU-resident NDJSON lookdev session (`--session [--size WxH] [--scale S]`).
+///
+/// Keeps the headless GPU shell, Metal device, compiled PSOs, cached BLASes/textures,
+/// last-rendered BGRA8 frame, and per-draw projected screen-space bounds resident across
+/// newline-delimited JSON commands on stdin/stdout (diagnostics stay on stderr):
+/// - `{"cmd":"params"}`
+/// - `{"cmd":"set","name":"...","value":...}` or `{"cmd":"set","values":{...}}`
+/// - `{"cmd":"undo"}`
+/// - `{"cmd":"render","at":"f0","out":"path.png","rect":[x,y,w,h]?,"object":N?,"pad":P?,"spp":S?}`
+/// - `{"cmd":"quit"}`
+namespace bloodshot
+
+priv const SESSION_LINE_MAX: u64 = 65536
+priv const SESSION_UNDO_MAX: u64 = 64
+
+/// Resident state shared across all commands in one `--session` process.
+priv struct LookdevSession {
+    priv spec: CanvasSpec
+    priv shell: CaptureShell
+    priv shell_open: bool = false
+    priv eval: EvalHarness
+    priv post: PostScratch
+    priv pick_idx: PickIndex
+    priv cached_bgra: std.bytes.Bytes
+    priv scratch_bgra: std.bytes.Bytes
+    priv has_cached: bool = false
+    priv cached_frame: u64 = 0
+    priv cached_t_ns: u64 = 0
+    priv cached_w: u32 = 0u32
+    priv cached_h: u32 = 0u32
+    priv cached_snap: SessionSnapshot = SessionSnapshot {}
+    priv bound: Vec<BoundParam>
+    priv current_sets: Vec<str>
+    priv undo_stack: Vec<Vec<str>> = []
+    priv reader: LineReader
+    priv reply: std.bytes.Bytes
+}
+
+priv fn lookdev_session_new<Rig: Painter>(
+    scene: Scene<Rig>, spec: CanvasSpec, move bound: Vec<BoundParam>,
+) -> LookdevSession {
+    let current_sets = canonical_sets_from_bound(bound.view_of())
+    let session_spec = CanvasSpec { shutter_samples: SubSamples(1u8), ..spec }
+    LookdevSession {
+        spec: session_spec
+        shell: CaptureShell { window: ui.Window.headless(session_spec.theme), target_4x: 0 }
+        eval: EvalHarness.for_spec(scene.tl, session_spec)
+        post: PostScratch.new()
+        pick_idx: pick_index_new()
+        cached_bgra: std.bytes.Bytes.new()
+        scratch_bgra: std.bytes.Bytes.new()
+        bound: move bound
+        current_sets: move current_sets
+        reader: line_reader_new()
+        reply: std.bytes.Bytes.new()
+    }
+}
+
+priv fn lookdev_session_close(mut sess: LookdevSession) needs { ui.WindowHost, Host } {
+    Host.pathtrace_region(0u32, 0u32, 0u32, 0u32)
+    if sess.shell_open {
+        sess.shell.close()
+        sess.shell_open = false
+    }
+}
+
+priv fn LookdevSession.ensure_shell<Rig: Painter>(mut sess: LookdevSession, scene: Scene<Rig>)
+    needs { ui.WindowHost, Host } fails { Error } {
+    let bytes = sess.spec.frame_bytes()
+    if !sess.shell_open {
+        let next_shell = open_headless_for(sess.spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+        if next_shell.host_handle() == 0 {
+            fail err(ErrorKind.Host, "failed to open headless GPU shell for --session")
+        }
+        sess.shell = move next_shell
+        sess.shell_open = true
+    }
+    if sess.cached_bgra.len() != bytes {
+        sess.cached_bgra = std.bytes.Bytes.zeroed(bytes)
+        sess.has_cached = false
+    }
+    if sess.scratch_bgra.len() != bytes {
+        sess.scratch_bgra = std.bytes.Bytes.zeroed(bytes)
+    }
+}
+
+priv fn LookdevSession.valid_names(sess: LookdevSession) -> Vec<str> {
+    let out = Vec.with_capacity<str>(sess.bound.len())
+    for b in sess.bound { out.push(b.name.clone()) }
+    out
+}
+
+priv fn LookdevSession.find_param(sess: LookdevSession, name: str) -> Option<u64> {
+    for i in 0..sess.bound.len() {
+        if sess.bound[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn LookdevSession.set_error(mut sess: LookdevSession, detail: str) {
+    sess.reply.clear()
+    sess.reply.push_str("{\"ok\":false,\"error\":${std.json.encode(detail)}}\n")
+}
+
+priv fn LookdevSession.set_param_error(mut sess: LookdevSession, detail: str) {
+    let valid = sess.valid_names()
+    sess.reply.clear()
+    sess.reply.push_str("{\"ok\":false,\"error\":${std.json.encode(detail)},\"valid\":${std.json.encode(valid)}}\n")
+}
+
+priv fn LookdevSession.write_reply(sess: LookdevSession) needs { std.sys.Stdio } fails { Error } {
+    try { std.sys.Stdio.write_out(sess.reply.view_of())? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot write --session reply")
+    }
+}
+
+priv fn LookdevSession.handle_params(mut sess: LookdevSession) {
+    sess.reply.clear()
+    sess.reply.push_str("{\"ok\":true,\"params\":${std.json.encode(sess.bound)}}\n")
+}
+
+priv fn LookdevSession.collect_set_edits(
+    sess: LookdevSession, keys: [str], values: [std.json.Value],
+) -> Vec<str> fails { Error } {
+    let name_idx = json_object_lookup(keys, "name")
+    let val_idx = json_object_lookup(keys, "value")
+    let vals_idx = json_object_lookup(keys, "values")
+    if vals_idx.is_some() && (name_idx.is_some() || val_idx.is_some()) {
+        fail err(ErrorKind.Cli, "set accepts either name+value or values, not both")
+    }
+    let edits: Vec<str> = []
+    if vals_idx is .Some(vi) {
+        let std.json.Value.Object { keys: ek, values: ev } = values[vi] else {
+            fail err(ErrorKind.Cli, "field 'values' must be a JSON object")
+        }
+        if ek.len() == 0 { fail err(ErrorKind.Cli, "field 'values' must not be empty") }
+        for i in 0..ek.len() {
+            let k = ek[i]
+            let .Some(bi) = sess.find_param(k) else {
+                fail err(ErrorKind.Cli, "unknown parameter ${std.json.encode(k)}")
+            }
+            let encoded = encode_typed_param(sess.bound[bi], ev[i])?
+            edits.push("$k=$encoded")
+        }
+        return edits
+    }
+    let .Some(ni) = name_idx else {
+        fail err(ErrorKind.Cli, "set requires 'name' and 'value' (or 'values')")
+    }
+    let .Some(vi) = val_idx else {
+        fail err(ErrorKind.Cli, "set requires 'value' alongside 'name'")
+    }
+    let std.json.Value.Str { value: name } = values[ni] else {
+        fail err(ErrorKind.Cli, "field 'name' must be a string")
+    }
+    let .Some(bi) = sess.find_param(name) else {
+        fail err(ErrorKind.Cli, "unknown parameter ${std.json.encode(name)}")
+    }
+    let encoded = encode_typed_param(sess.bound[bi], values[vi])?
+    edits.push("$name=$encoded")
+    edits
+}
+
+priv fn rebuild_session_scene<Pose, Rig: Painter>(
+    sets: [str],
+    bind: fn(mut FilmParams) -> Result<Pose, Error>,
+    build: fn(Pose) -> Result<Scene<Rig>, Error>,
+) -> (Scene<Rig>, Vec<BoundParam>) fails { Error } {
+    let argv = Vec.with_capacity<str>(sets.len() * 2)
+    for edit in sets {
+        argv.push("--set")
+        argv.push(edit.clone())
+    }
+    let cand = try { FilmParams.parse(argv)? } catch {
+        cli.Usage { message, .. } => fail err(ErrorKind.Cli, message)
+    }
+    let pose = match bind(mut cand) {
+        .Ok(p) => p
+        .Err(e) => fail e
+    }
+    let _ = cand.resolved_json()?
+    let next_scene = match build(pose) {
+        .Ok(s) => s
+        .Err(e) => fail e
+    }
+    (move next_scene, move cand.bound)
+}
+
+priv fn LookdevSession.commit_bound<Rig: Painter>(
+    mut sess: LookdevSession, scene: Scene<Rig>, move next_bound: Vec<BoundParam>,
+) {
+    sess.current_sets = canonical_sets_from_bound(next_bound.view_of())
+    sess.bound = move next_bound
+    sess.pick_idx.boxes.clear()
+    sess.eval = EvalHarness.for_spec(scene.tl, sess.spec)
+    sess.reply.clear()
+    sess.reply.push_str("{\"ok\":true,\"params\":${std.json.encode(sess.bound)}}\n")
+}
+
+priv fn LookdevSession.handle_set<Pose, Rig: Painter>(
+    mut sess: LookdevSession,
+    mut scene: Scene<Rig>,
+    bind: fn(mut FilmParams) -> Result<Pose, Error>,
+    build: fn(Pose) -> Result<Scene<Rig>, Error>,
+    keys: [str],
+    values: [std.json.Value],
+) {
+    let res: Result<(Scene<Rig>, Vec<BoundParam>), Error> = try {
+        let edits = sess.collect_set_edits(keys, values)?
+        let cand_sets = sess.current_sets.clone()
+        for e in edits { cand_sets.push(e.clone()) }
+        .Ok(rebuild_session_scene(cand_sets.view_of(), bind, build)?)
+    } catch {
+        e => .Err(e)
+    }
+    match res {
+        .Err(e) => sess.set_param_error(e.detail)
+        .Ok((next_scene, next_bound)) => {
+            let prev = sess.current_sets.clone()
+            if sess.undo_stack.len() >= SESSION_UNDO_MAX {
+                let trimmed = Vec.with_capacity<Vec<str>>(SESSION_UNDO_MAX)
+                for i in 1..sess.undo_stack.len() { trimmed.push(sess.undo_stack[i].clone()) }
+                sess.undo_stack = move trimmed
+            }
+            sess.undo_stack.push(move prev)
+            scene = move next_scene
+            sess.commit_bound(scene, move next_bound)
+        }
+    }
+}
+
+priv fn LookdevSession.handle_undo<Pose, Rig: Painter>(
+    mut sess: LookdevSession,
+    mut scene: Scene<Rig>,
+    bind: fn(mut FilmParams) -> Result<Pose, Error>,
+    build: fn(Pose) -> Result<Scene<Rig>, Error>,
+) {
+    if sess.undo_stack.is_empty() {
+        sess.set_error("nothing to undo")
+        return
+    }
+    let prev_sets = sess.undo_stack[sess.undo_stack.len() - 1].clone()
+    let res: Result<(Scene<Rig>, Vec<BoundParam>), Error> = try {
+        .Ok(rebuild_session_scene(prev_sets.view_of(), bind, build)?)
+    } catch {
+        e => .Err(e)
+    }
+    match res {
+        .Err(e) => sess.set_error(e.detail)
+        .Ok((next_scene, next_bound)) => {
+            let _ = sess.undo_stack.pop() ?? []
+            scene = move next_scene
+            sess.commit_bound(scene, move next_bound)
+        }
+    }
+}
+
+priv fn LookdevSession.plan_render(
+    sess: LookdevSession,
+    req: SessionRenderRequest,
+    cur: SessionSnapshot,
+    frame: u64,
+    t_ns: u64,
+    temporal_active: bool,
+) -> RenderPlan {
+    let fw = sess.spec.width_px.to_u64().to_u32()
+    let fh = sess.spec.height_px.to_u64().to_u32()
+    if req.rect.is_none() && req.object.is_none() { return render_plan_full(fw, fh, .None) }
+    if req.out.ends_with(".exr") { return render_plan_full(fw, fh, .Some("exr_requires_full")) }
+    if std.os.target_os() != 1u8 { return render_plan_full(fw, fh, .Some("region_unsupported_on_platform")) }
+    if !sess.has_cached { return render_plan_full(fw, fh, .Some("no_cached_frame")) }
+    if sess.cached_w != fw || sess.cached_h != fh { return render_plan_full(fw, fh, .Some("size_changed")) }
+    if sess.cached_frame != frame || sess.cached_t_ns != t_ns {
+        return render_plan_full(fw, fh, .Some("frame_changed"))
+    }
+    if !cur.has_3d || !sess.cached_snap.has_3d { return render_plan_full(fw, fh, .Some("no_scene3d")) }
+    if temporal_active { return render_plan_full(fw, fh, .Some("temporal_active")) }
+    if cur.camera_hash != sess.cached_snap.camera_hash {
+        return render_plan_full(fw, fh, .Some("camera_changed"))
+    }
+    let (mode, target): (str, SessionRect) = if req.rect is .Some(r) {
+        ("rect", session_rect_padded(r, req.pad ?? 0u32, fw, fh))
+    } else if req.object is .Some(di) {
+        match resolve_object_rect(sess.cached_snap, cur, di, req.pad ?? SESSION_DEFAULT_OBJECT_PAD, fw, fh) {
+            .Ok(r) => ("object", r)
+            .Err(reason) => return render_plan_full(fw, fh, .Some(reason))
+        }
+    } else {
+        return render_plan_full(fw, fh, .None)
+    }
+    if session_rect_is_full(target, fw, fh) {
+        return render_plan_full(fw, fh, .Some("region_covers_frame"))
+    }
+    RenderPlan {
+        mode, rect: target, fallback_reason: .None
+        stale_reasons: session_stale_reasons(cur, sess.cached_snap)
+    }
+}
+
+priv fn LookdevSession.handle_render<Rig: Painter>(
+    mut sess: LookdevSession, scene: Scene<Rig>, keys: [str], values: [std.json.Value],
+) needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, Host } fails { Error } {
+    let t0 = std.sys.Clock.now()
+    let fw = sess.spec.width_px.to_u64().to_u32()
+    let fh = sess.spec.height_px.to_u64().to_u32()
+    let req = parse_session_render(keys, values, fw, fh)?
+    let t_ns = parse_time_ns(req.at, sess.spec.fps)?
+    let frame = ns_to_frame(t_ns, sess.spec.fps)
+    let total = total_frames_for(scene.duration_ns, sess.spec.fps)
+    if frame >= total { fail err(ErrorKind.Cli, "frame $frame is outside [0,$total)") }
+    sess.ensure_shell(scene)?
+
+    sess.eval.stage.scene3d.capture_view = CameraView3D {}
+    eval_scene_frame_host_into(
+        scene, frame, t_ns, sess.shell.window,
+        mut sess.eval.stage, mut sess.eval.slab, mut sess.eval.scratch, mut sess.eval.fb,
+    )
+    if req.spp is .Some(spp) { vw_apply_spp_cap(mut sess.eval.stage.scene3d, spp) }
+    let temporal_active = sess.eval.stage.scene3d.temporal.is_some() || sess.spec.temporal_merge > 0u8
+    let cur_snap = capture_session_snapshot(
+        mut sess.pick_idx, scene.geometry, sess.eval.stage, sess.eval.fb, fw, fh,
+    )
+    let plan = sess.plan_render(req, cur_snap, frame, t_ns, temporal_active)
+    let is_partial = plan.mode != "full"
+    if is_partial {
+        Host.pathtrace_region(plan.rect.x, plan.rect.y, plan.rect.w, plan.rect.h)
+    } else {
+        Host.pathtrace_region(0u32, 0u32, 0u32, 0u32)
+    }
+    defer {
+        if is_partial { Host.pathtrace_region(0u32, 0u32, 0u32, 0u32) }
+    }
+
+    let bytes = sess.spec.frame_bytes()
+    let dst = sess.scratch_bgra.slice_mut(0, bytes)
+    capture_scene_bgra(
+        scene, sess.spec, t_ns, mut sess.shell,
+        mut sess.eval.stage, mut sess.eval.slab, mut sess.eval.scratch, mut sess.eval.fb,
+        mut sess.post, mut dst,
+    )?
+
+    let had_prev = sess.has_cached && sess.cached_w == fw && sess.cached_h == fh
+    let cached_sl = sess.cached_bgra.slice_mut(0, bytes)
+    let fresh_ro = sess.scratch_bgra.view_of()[0..bytes]
+    let img_rect = ImgRect { x: plan.rect.x, y: plan.rect.y, w: plan.rect.w, h: plan.rect.h }
+    let diff = diff_bgra8_splice(mut cached_sl, fresh_ro, fw, fh, img_rect, had_prev)
+
+    sess.has_cached = true
+    sess.cached_frame = frame
+    sess.cached_t_ns = t_ns
+    sess.cached_w = fw
+    sess.cached_h = fh
+    sess.cached_snap = move cur_snap
+
+    ensure_parent_dir(req.out)?
+    if req.out.ends_with(".exr") {
+        write_session_exr(sess.spec, req.out)?
+    } else {
+        write_bgra_png(sess.spec, sess.cached_bgra.view_of()[0..bytes], req.out)?
+    }
+
+    let now = std.sys.Clock.now()
+    let elapsed_ms = if now >= t0 { (now - t0).to_f64() / 1_000_000.0 } else { 0.0 }
+    format_session_render_reply(mut sess.reply, frame, plan, diff, elapsed_ms, req.out)
+}
+
+priv fn decode_session_envelope(raw: [u8]) -> (str, buf<str>, buf<std.json.Value>) fails { Error } {
+    let line = if raw.len() > 0 && raw[raw.len() - 1] == '\r' { raw[0..(raw.len() - 1)] } else { raw }
+    if line.len() == 0 { fail err(ErrorKind.Cli, "empty request line") }
+    let root = try { std.json.decode_bytes<std.json.Value>(line)? } catch {
+        std.json.Bad { at, expected, .. } =>
+            fail err(ErrorKind.Cli, "invalid JSON at byte $at: expected $expected")
+    }
+    let std.json.Value.Object { keys, values } = root else {
+        fail err(ErrorKind.Cli, "expected a JSON object")
+    }
+    let .Some(ci) = json_object_lookup(keys.view_of(), "cmd") else {
+        fail err(ErrorKind.Cli, "missing required string field 'cmd'")
+    }
+    let std.json.Value.Str { value: cmd } = values[ci] else {
+        fail err(ErrorKind.Cli, "field 'cmd' must be a string")
+    }
+    (cmd.clone(), move keys, move values)
+}
+
+/// Dispatches one raw NDJSON line for a live parametric session. Returns `false` only on `quit`.
+priv fn lookdev_dispatch_param<Pose, Rig: Painter>(
+    mut sess: LookdevSession,
+    mut scene: Scene<Rig>,
+    bind: fn(mut FilmParams) -> Result<Pose, Error>,
+    build: fn(Pose) -> Result<Scene<Rig>, Error>,
+    raw: [u8],
+) -> bool needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, Host } {
+    try {
+        let (cmd, keys, values) = decode_session_envelope(raw)?
+        let kv = keys.view_of()
+        let vv = values.view_of()
+        if cmd == "params" { sess.handle_params(); true }
+        else if cmd == "set" { sess.handle_set(mut scene, bind, build, kv, vv); true }
+        else if cmd == "undo" { sess.handle_undo(mut scene, bind, build); true }
+        else if cmd == "render" { sess.handle_render(scene, kv, vv)?; true }
+        else if cmd == "quit" { sess.reply.clear(); sess.reply.push_str("{\"ok\":true}\n"); false }
+        else { fail err(ErrorKind.Cli, "unknown cmd ${std.json.encode(cmd)}") }
+    } catch {
+        Error { detail, .. } => { sess.set_error(detail); true }
+    }
+}
+
+/// Dispatches one raw NDJSON line for a fixed (0-param) session without cloning `scene`.
+priv fn lookdev_dispatch_fixed<Rig: Painter>(
+    mut sess: LookdevSession, scene: Scene<Rig>, raw: [u8],
+) -> bool needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, Host } {
+    try {
+        let (cmd, keys, values) = decode_session_envelope(raw)?
+        let kv = keys.view_of()
+        let vv = values.view_of()
+        if cmd == "params" { sess.handle_params(); true }
+        else if cmd == "set" {
+            let detail = try {
+                let _ = sess.collect_set_edits(kv, vv)?
+                "film has no live editable parameters"
+            } catch { e => e.detail }
+            sess.set_param_error(detail)
+            true
+        }
+        else if cmd == "undo" { sess.set_error("nothing to undo"); true }
+        else if cmd == "render" { sess.handle_render(scene, kv, vv)?; true }
+        else if cmd == "quit" { sess.reply.clear(); sess.reply.push_str("{\"ok\":true}\n"); false }
+        else { fail err(ErrorKind.Cli, "unknown cmd ${std.json.encode(cmd)}") }
+    } catch {
+        Error { detail, .. } => { sess.set_error(detail); true }
+    }
+}
+
+/// Runs `--session` for a fixed `Scene<Rig>` (0 live editable parameters).
+priv fn run_fixed_session<Rig: Painter>(scene: Scene<Rig>, spec: CanvasSpec)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.WindowHost, Host } fails { Error } {
+    let sess = lookdev_session_new(scene, spec, [])
+    defer lookdev_session_close(mut sess)
+    let line = std.bytes.Bytes.new()
+    loop {
+        match read_line(mut sess.reader, mut line, SESSION_LINE_MAX, "cannot read --session request")? {
+            .Eof => break
+            .TooLong => {
+                sess.set_error("request line exceeds $SESSION_LINE_MAX bytes")
+                sess.write_reply()?
+            }
+            .Unterminated => {
+                if line.len() > 0 {
+                    let _ = lookdev_dispatch_fixed(mut sess, scene, line.view_of())
+                    sess.write_reply()?
+                }
+                break
+            }
+            .Line => {
+                let keep = lookdev_dispatch_fixed(mut sess, scene, line.view_of())
+                sess.write_reply()?
+                if !keep { break }
+            }
+        }
+    }
+}
+
+priv fn run_param_session<Pose, Rig: Painter>(
+    mut scene: Scene<Rig>,
+    spec: CanvasSpec,
+    move bound: Vec<BoundParam>,
+    bind: fn(mut FilmParams) -> Result<Pose, Error>,
+    build: fn(Pose) -> Result<Scene<Rig>, Error>,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.WindowHost, Host } fails { Error } {
+    let sess = lookdev_session_new(scene, spec, move bound)
+    defer lookdev_session_close(mut sess)
+    let line = std.bytes.Bytes.new()
+    loop {
+        match read_line(mut sess.reader, mut line, SESSION_LINE_MAX, "cannot read --session request")? {
+            .Eof => break
+            .TooLong => {
+                sess.set_error("request line exceeds $SESSION_LINE_MAX bytes")
+                sess.write_reply()?
+            }
+            .Unterminated => {
+                if line.len() > 0 {
+                    let _ = lookdev_dispatch_param(mut sess, mut scene, bind, build, line.view_of())
+                    sess.write_reply()?
+                }
+                break
+            }
+            .Line => {
+                let keep = lookdev_dispatch_param(mut sess, mut scene, bind, build, line.view_of())
+                sess.write_reply()?
+                if !keep { break }
+            }
+        }
+    }
+}
+
+/// Parses `FilmCli`, applies `BLOODSHOT_PARAMS < --params-json < --set`, runs `bind`
+/// before `build` (so `--params` exits early), and dispatches either a live
+/// GPU-resident `--session` with validated `set`/`undo` or `run_scene_cli`.
+pub fn run_parametric_cli<Pose, Rig: Painter>(
+    args: Vec<str>,
+    bind: fn(mut FilmParams) -> Result<Pose, Error>,
+    build: fn(Pose) -> Result<Scene<Rig>, Error>,
+) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, Host, TextHost
+} {
+    let params = try { FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        let pose = match bind(mut params) {
+            .Ok(p) => p
+            .Err(e) => fail e
+        }
+        let bound = params.bound.clone()
+        let .Some(opts_in) = params.finish()? else { return 0u8 }
+        let scene = match build(pose) {
+            .Ok(s) => s
+            .Err(e) => fail e
+        }
+        if opts_in.session {
+            let opts = move opts_in
+            let base_blur = BlurConfig {
+                mode: default_scene_shutter_mode(scene.spec)
+                kernel: parse_shutter_kernel(opts.shutter_kernel)?
+                dither: !opts.no_dither
+            }
+            let resolved = resolve_preset(scene.spec, base_blur, opts.preset, opts.draft, opts.previs, opts.no_verify)?
+            let spec = resolved.spec
+            let blur = resolved.blur
+            apply_cli_spec_overrides(mut opts, scene.duration_ns, false, mut spec, mut blur)?
+            run_param_session(mut scene, spec, move bound, bind, build)?
+            return 0u8
+        }
+        run_scene_cli(scene, opts_in)
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodshot error [${e.kind}]: ${e.detail}")
+            1u8
+        }
+    }
+}

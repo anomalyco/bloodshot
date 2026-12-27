@@ -1,0 +1,210 @@
+/// NDJSON request parsing, strict `FilmParams` JSON type encoding, BGRA8 splice+diff
+/// (reusing `image_diff_cli.blood`'s `DiffAccumulator`), and reply formatting for `--session`.
+/// All items stay `priv` in `namespace bloodshot`.
+namespace bloodshot
+
+priv const SESSION_SPP_MAX: u64 = 1024
+
+/// Parsed `render` command arguments.
+priv struct SessionRenderRequest {
+    priv at: str
+    priv out: str
+    priv rect: Option<SessionRect>
+    priv object: Option<u64>
+    priv pad: Option<u32>
+    priv spp: Option<u32>
+}
+
+/// Converts resolved `BoundParam` entries into compact `NAME=VALUE` strings so repeated
+/// edits and undo snapshots stay `O(num_params)` and relative `time` edits compose cleanly.
+priv fn canonical_sets_from_bound(bound: [BoundParam]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(bound.len())
+    for b in bound {
+        let raw = if b.kind == "time" {
+            "${b.value}ms"
+        } else if b.kind == "color" || b.kind == "text" || b.kind == "choice" {
+            std.json.decode<str>(b.value) ?? b.value.clone()
+        } else {
+            b.value.clone()
+        }
+        out.push("${b.name}=$raw")
+    }
+    out
+}
+
+priv fn json_object_lookup(keys: [str], name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..keys.len() {
+        if keys[i] == name { found = .Some(i) }
+    }
+    found
+}
+
+priv fn json_as_u64(val: std.json.Value, field: str) -> u64 fails { Error } {
+    let std.json.Value.Number { value } = val else {
+        fail err(ErrorKind.Cli, "field '$field' must be a non-negative integer")
+    }
+    try { std.num.parse_u64(value.text)? } catch {
+        std.Malformed { .. } => fail err(ErrorKind.Cli, "field '$field' must be a non-negative integer")
+        std.Overflow => fail err(ErrorKind.Cli, "field '$field' overflows u64")
+    }
+}
+
+/// Strictly validates the JSON value type against the declared `BoundParam.kind` and encodes
+/// it into a `FilmParams` `--set` string. Range and format checks then run via `SessionFilm.bind`.
+priv fn encode_typed_param(b: BoundParam, val: std.json.Value) -> str fails { Error } {
+    if b.kind == "float" {
+        let std.json.Value.Number { value } = val else {
+            fail err(ErrorKind.Cli, "parameter ${std.json.encode(b.name)} expects a JSON number (float)")
+        }
+        return value.text.clone()
+    }
+    if b.kind == "integer" {
+        let std.json.Value.Number { value } = val else {
+            fail err(ErrorKind.Cli, "parameter ${std.json.encode(b.name)} expects a JSON integer")
+        }
+        return value.text.clone()
+    }
+    if b.kind == "bool" {
+        let std.json.Value.Bool { value } = val else {
+            fail err(ErrorKind.Cli, "parameter ${std.json.encode(b.name)} expects a JSON boolean")
+        }
+        return if value { "true" } else { "false" }
+    }
+    if b.kind == "time" {
+        match val {
+            std.json.Value.Number { value } => {
+                let n = try { std.num.parse_u64(value.text)? } catch {
+                    std.Malformed { .. } => fail err(ErrorKind.Cli, "parameter ${std.json.encode(b.name)} expects whole milliseconds")
+                    std.Overflow => fail err(ErrorKind.Cli, "parameter ${std.json.encode(b.name)} overflows milliseconds")
+                }
+                return "${n}ms"
+            }
+            std.json.Value.Str { value } => return value.clone()
+            _ => fail err(ErrorKind.Cli, "parameter ${std.json.encode(b.name)} expects whole milliseconds or a string like \"250ms\"")
+        }
+    }
+    if b.kind == "color" || b.kind == "text" || b.kind == "choice" {
+        let std.json.Value.Str { value } = val else {
+            fail err(ErrorKind.Cli, "parameter ${std.json.encode(b.name)} expects a JSON string (${b.kind})")
+        }
+        return value.clone()
+    }
+    if b.kind == "vec3" {
+        let std.json.Value.List { items } = val else {
+            fail err(ErrorKind.Cli, "parameter ${std.json.encode(b.name)} expects a 3-number JSON array")
+        }
+        if items.len() != 3 {
+            fail err(ErrorKind.Cli, "parameter ${std.json.encode(b.name)} expects a 3-number JSON array")
+        }
+        let parts: Vec<str> = []
+        for i in 0..3u64 {
+            match items[i] {
+                std.json.Value.Number { value } => parts.push(value.text.clone())
+                _ => fail err(ErrorKind.Cli, "parameter ${std.json.encode(b.name)} array items must be numbers")
+            }
+        }
+        return "[${parts[0]},${parts[1]},${parts[2]}]"
+    }
+    fail err(ErrorKind.Cli, "unsupported parameter type '${b.kind}' for ${std.json.encode(b.name)}")
+}
+
+priv fn parse_session_render(
+    keys: [str], values: [std.json.Value], fw: u32, fh: u32,
+) -> SessionRenderRequest fails { Error } {
+    let at = if json_object_lookup(keys, "at") is .Some(i) {
+        let std.json.Value.Str { value } = values[i] else {
+            fail err(ErrorKind.Cli, "field 'at' must be a timestamp string (e.g. \"f0\" or \"1.5s\")")
+        }
+        value.clone()
+    } else { "f0" }
+    let .Some(oi) = json_object_lookup(keys, "out") else {
+        fail err(ErrorKind.Cli, "render requires 'out' path (.png or .exr)")
+    }
+    let std.json.Value.Str { value: out } = values[oi] else {
+        fail err(ErrorKind.Cli, "field 'out' must be a string")
+    }
+    if out.len() == 0 || (!out.ends_with(".png") && !out.ends_with(".exr")) {
+        fail err(ErrorKind.Cli, "field 'out' must end with .png or .exr")
+    }
+    let rect: Option<SessionRect> = if json_object_lookup(keys, "rect") is .Some(ri) {
+        let std.json.Value.List { items } = values[ri] else {
+            fail err(ErrorKind.Cli, "field 'rect' must be [x, y, w, h]")
+        }
+        if items.len() != 4 { fail err(ErrorKind.Cli, "field 'rect' must have 4 integers [x, y, w, h]") }
+        let x = json_as_u64(items[0], "rect[0]")?
+        let y = json_as_u64(items[1], "rect[1]")?
+        let w = json_as_u64(items[2], "rect[2]")?
+        let h = json_as_u64(items[3], "rect[3]")?
+        let fwu = fw.to_u64()
+        let fhu = fh.to_u64()
+        if w == 0 || h == 0 || x >= fwu || y >= fhu || w > fwu - x || h > fhu - y {
+            fail err(ErrorKind.Cli, "rect [$x,$y,$w,$h] is empty or exceeds frame bounds (${fw}x${fh})")
+        }
+        .Some(SessionRect { x: x.to_u32(), y: y.to_u32(), w: w.to_u32(), h: h.to_u32() })
+    } else { .None }
+    let object: Option<u64> = if json_object_lookup(keys, "object") is .Some(di) {
+        .Some(json_as_u64(values[di], "object")?)
+    } else { .None }
+    if rect.is_some() && object.is_some() {
+        fail err(ErrorKind.Cli, "specify either 'rect' or 'object', not both")
+    }
+    let pad: Option<u32> = if json_object_lookup(keys, "pad") is .Some(pi) {
+        let p = json_as_u64(values[pi], "pad")?
+        if p > SESSION_MAX_PAD { fail err(ErrorKind.Cli, "field 'pad' must be in 0..=$SESSION_MAX_PAD") }
+        .Some(p.to_u32())
+    } else { .None }
+    let spp: Option<u32> = if json_object_lookup(keys, "spp") is .Some(si) {
+        let s = json_as_u64(values[si], "spp")?
+        if s < 1 || s > SESSION_SPP_MAX { fail err(ErrorKind.Cli, "field 'spp' must be in 1..=$SESSION_SPP_MAX") }
+        .Some(s.to_u32())
+    } else { .None }
+    SessionRenderRequest { at, out: out.clone(), rect, object, pad, spp }
+}
+
+priv fn write_session_exr(spec: CanvasSpec, out_path: str) needs { std.sys.Fs, Host } fails { Error } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("bloodshot-exr")
+    let tmp = "$out_path.bloodshot-tmp-$pid-$nonce.exr"
+    let ok = Host.canvas_negative(spec.width_px, spec.height_px, tmp) != 0
+    if !ok {
+        std.sys.Fs.remove(tmp) ?? ()
+        fail err(ErrorKind.Io, host_err_text(HostErrorChannel.Canvas, "negative '$out_path'"))
+    }
+    publish_staged_png(true, tmp, out_path, "EXR")?
+}
+
+priv fn format_session_render_reply(
+    mut out: std.bytes.Bytes,
+    frame: u64,
+    plan: RenderPlan,
+    diff: ImageDiffReport,
+    elapsed_ms: f64,
+    out_path: str,
+) {
+    let total = diff.width.to_u64() * diff.height.to_u64()
+    let traced_pct = if total > 0 { 100.0 * session_rect_area(plan.rect).to_f64() / total.to_f64() } else { 0.0 }
+    let r = plan.rect
+    let changed_s = if diff.changed { "true" } else { "false" }
+    let stale_s = if plan.stale_reasons.len() > 0 { "true" } else { "false" }
+    out.clear()
+    out.push_str("{\"ok\":true,\"frame\":$frame,\"mode\":${std.json.encode(plan.mode)}")
+    if plan.fallback_reason is .Some(reason) {
+        out.push_str(",\"fallback_reason\":${std.json.encode(reason)}")
+    }
+    out.push_str(",\"traced_rect\":[${r.x},${r.y},${r.w},${r.h}]")
+    out.push_str(",\"traced_pct\":${format_diff_num(traced_pct, 2u32)}")
+    out.push_str(",\"changed\":$changed_s")
+    out.push_str(",\"changed_pixels\":${diff.changed_pixels}")
+    out.push_str(",\"changed_pct\":${format_diff_num(diff.changed_pct, 4u32)}")
+    match diff.bbox {
+        .Some(b) => out.push_str(",\"bbox\":[${b.x},${b.y},${b.w},${b.h}]")
+        .None => out.push_str(",\"bbox\":null")
+    }
+    out.push_str(",\"mae\":${format_diff_num(diff.mae, 4u32)}")
+    out.push_str(",\"rmse\":${format_diff_num(diff.rmse, 4u32)}")
+    out.push_str(",\"max_diff\":${format_diff_num(diff.max_diff, 4u32)}")
+    out.push_str(",\"elapsed_ms\":${format_diff_num(elapsed_ms, 2u32)}")
+    out.push_str(",\"may_be_stale_outside\":$stale_s")
+    out.push_str(",\"stale_reasons\":${std.json.encode(plan.stale_reasons)}")
+    out.push_str(",\"out\":${std.json.encode(out_path)}}\n")
+}
