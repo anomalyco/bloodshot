@@ -137,6 +137,11 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
     World scene={tree,objects,{vertices,indices,&bank,seed}};
 #endif
     uint first=temporal ? uint(anchor.read(p).w)-1u : extraPass ? pane_image : ~0u;
+    // Keep the temporal primary label out of a SIMD-uniform register across the
+    // sample loop. On M5 a whole 32-lane SIMD group can otherwise clobber it
+    // and publish another object's label (matching the !temporal guard below).
+    thread volatile uint temporalFirst;
+    if (temporal) temporalFirst=first;
     bool mixed=false, multiple=false, seen=false;
     uint other=~0u, outside=0, paneImages=0;
     float2 size=float2(dst.get_width(),dst.get_height());
@@ -471,14 +476,14 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
         } else if (!temporal && !image && (sample_lanes>1 ? (!slice && !seen) : s==paneImages)) {
             // Keep the first surface label across scalar path samples. On M5 a
             // SIMD group can otherwise publish zero for a uniform nonzero ID.
-            if (spatial_filter(cam)) {
+            if (spatial_filter(cam) || write_aov) {
                 thread volatile uint &surfaceID=first;
                 surfaceID=g.instance;
             } else first=g.instance;
             seen=true;
         }
         if (image) ++paneImages;
-        else if (!(sample_lanes>1 && !temporal && slice) && g.instance!=first) {
+        else if (!(sample_lanes>1 && !temporal && slice) && g.instance!=(temporal ? temporalFirst : first)) {
             if (mixed && other!=g.instance) multiple=true;
             mixed=true;
             other=g.instance;

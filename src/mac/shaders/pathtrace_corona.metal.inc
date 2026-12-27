@@ -210,7 +210,10 @@ float photosphere_T(device const Object &star,constant Camera &cam,float3 origin
 // (also when it lies *inside* the plasma). Split the quadrature across the
 // subpixel rays. asinh puts the finest steps near closest approach. The
 // Jacobian converts each step back to path length in stellar radii.
-float3 coronal_radiance(device const Object &star,constant Camera &cam,ray eye,float limit,uint s,uint strata,uint seed,uint shard,
+// Keep the camera moments outside the plasma march's live state. Inlining this
+// loop into trace_paths can drop individual color channels on a whole SIMD
+// group on Apple M5 (matching path() in pathtrace_msl_transport.metal.inc).
+__attribute__((noinline)) float3 coronal_radiance(device const Object &star,constant Camera &cam,ray eye,float limit,uint s,uint strata,uint seed,uint shard,
     uint stride) {
     float R=star.x.x;
     float3 o=(eye.origin-star.origin.xyz)/R;

@@ -133,6 +133,7 @@
         if (shard) return;
         mixed=outside!=0;
     }
+    if (temporal) first=temporalFirst;
     if (extraPass && first==pane_image) first=~0u;
     if (batch.y) {
         AdaptState next;
