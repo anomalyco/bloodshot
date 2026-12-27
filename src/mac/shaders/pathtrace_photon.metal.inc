@@ -7,7 +7,8 @@ struct PhotonLaunch {
     float cell;
     float4 caster;   // xyz = dielectric caster bounding-sphere center, w = radius
     float sunDist;   // start distance along -d outside the shadow-casting scene AABB
-    float pad0, pad1, pad2;
+    uint dispersive;
+    float pad1, pad2;
 };
 static_assert(sizeof(PhotonLaunch) == 48, "PhotonLaunch ABI");
 
@@ -100,18 +101,64 @@ kernel void photon_guide(Tree tree [[buffer(0)]], device const Vertex *vertices 
     geo.write(half4(0.h, 0.h, 0.h, 65000.h), p);
 }
 
-kernel void photons(Tree tree [[buffer(0)]], device const Vertex *vertices [[buffer(1)]],
-                    device const uint *indices [[buffer(2)]], device const Object *objects [[buffer(3)]],
-                    constant Camera &cam [[buffer(4)]], device const MapBank &bank [[buffer(6)]],
-                    constant PhotonLaunch &launch [[buffer(8)]], device atomic_uint *energy [[buffer(10)]],
-                    device atomic_uint *worldHash [[buffer(11)]],
-                    texture2d<half, access::read> geo [[texture(1)]], uint tid [[thread_position_in_grid]]) {
-    uint id = launch.offset + tid;
-    uint count = launch.count;
-    if (id >= count) return;
-    uint source = launch.source;
-    device const Object &lamp = objects[source];
-    uint key = hash32(id + source * 0x9e3779b9u);
+// A shared offset in four 80 nm strata. Keep the emitter position, shutter,
+// visibility and Fresnel draws common: coincident rays should add back to the
+// input colour even in a pixel reached by just one packet.
+struct PhotonSpectrum {
+    float4 lambda;
+    float4 red, green, blue;
+};
+
+// Wyman, Sloan & Shirley (2013), analytic CIE 1931 2-degree observer.
+float4 photon_lobe(float4 nm, float center, float left, float right) {
+    float4 t = (nm - center) * select(float4(left), float4(right), nm >= center);
+    return exp(-.5f * t * t);
+}
+
+// A smooth positive part for out-of-gamut primaries, relative to the local
+// response so the dim ends of the spectrum stay dim. Each primary is a
+// nonnegative partition of unity over this packet (the common PDF cancels).
+float4 photon_primary(float4 channel, float4 scale) {
+    float4 w = max(channel + sqrt(channel * channel + .0025f * scale * scale), 0.f);
+    return w / max(dot(w, float4(1.f)), 1e-8f);
+}
+
+PhotonSpectrum photon_spectrum(uint id, uint source, uint key) {
+    // Stratify the offset too, independently of the aperture's Weyl sequence.
+    uint stratum = (id ^ hash32((id >> 6u) + source * 0x9e3779b9u)) & 63u;
+    float u = (float(stratum) + uniform01(key + 19u)) * (1.f / 64.f);
+    float4 nm = 380.f + 80.f * (float4(0, 1, 2, 3) + u);
+    float4 x = .362f * photon_lobe(nm, 442.f, .0624f, .0374f)
+             + 1.056f * photon_lobe(nm, 599.8f, .0264f, .0323f)
+             - .065f * photon_lobe(nm, 501.1f, .0490f, .0382f);
+    float4 y = .821f * photon_lobe(nm, 568.8f, .0213f, .0247f)
+             + .286f * photon_lobe(nm, 530.9f, .0613f, .0322f);
+    float4 z = 1.217f * photon_lobe(nm, 437.f, .0845f, .0278f)
+             + .681f * photon_lobe(nm, 459.f, .0385f, .0725f);
+    float4 scale = max(max(x, y), z);
+    // Express the precise F/d/C lines in the shared obj_ior convention:
+    // B is packed with the rounded F-C interval and cauchy anchors at .5876.
+    // This changes the argument for *both* sides of a nested boundary.
+    float4 um = nm * .001f;
+    float interval = 1.f / sq(.48613f) - 1.f / sq(.65627f);
+    float4 offset = (1.f / (um * um) - 1.f / sq(.58756f)) * (1.9103885f / interval);
+    return PhotonSpectrum{
+        rsqrt(1.f / sq(.5876f) + offset),
+        photon_primary(3.2404542f * x - 1.5371385f * y - .4985314f * z, scale),
+        photon_primary(-.9692660f * x + 1.8760108f * y + .0415560f * z, scale),
+        photon_primary(.0556434f * x - .2040259f * y + 1.0572252f * z, scale)
+    };
+}
+
+struct PhotonEmission {
+    uint id;
+    float3 pos, d, flux;
+    float baseDiam, spreadAngle;
+};
+
+PhotonEmission emit_photon(device const Object &lamp, device const MapBank &bank,
+                           constant PhotonLaunch &launch, uint id, uint key) {
+    uint source = launch.source, count = launch.count;
     // The integer Weyl sequence retains angular precision beyond 2^18
     // photons. Floating-point fract(id*phi) made radial spokes there.
     float2 u = float2(min((float(id) + .5f) / float(count), 0.99999994f),
@@ -123,7 +170,7 @@ kernel void photons(Tree tree [[buffer(0)]], device const Vertex *vertices [[buf
         // uniform disc of radius R perpendicular to d through the dielectric
         // caster bounding sphere and step back outside the full scene AABB.
         float R = launch.caster.w;
-        if (!(R > 0.f)) return;
+        if (!(R > 0.f)) return {};
         float c = clamp(lamp.cone.x, 1e-4f, 1.f);
         float height = max(0.f, 1.f - c);
         float2 ud = float2(uniform01(key), uniform01(key + 1u));
@@ -158,18 +205,29 @@ kernel void photons(Tree tree [[buffer(0)]], device const Vertex *vertices [[buf
         spreadAngle = sqrt(solid / float(count));
         flux = emitted(lamp, pos, d, bank, spreadAngle) * (lamp.nx.w * dot(lamp.z.xyz, d) * solid / float(count));
     }
-    if (peak(flux) <= 0.f) return;
-    uint band = id % 3u;
-    float lambda = hero_wavelength(band, key + 19u);
+    return PhotonEmission{id, pos, d, flux, baseDiam, spreadAngle};
+}
+
+void trace_photon(World scene, constant Camera &cam, constant PhotonLaunch &launch,
+                  device atomic_uint *energy, device atomic_uint *worldHash,
+                  texture2d<half, access::read> geo, PhotonEmission emission,
+                  uint lane, thread PhotonSpectrum &spectrum) {
+    device const Object *objects = scene.objects;
+    device const Vertex *vertices = scene.coverage.vertices;
+    device const uint *indices = scene.coverage.indices;
+    device const MapBank &bank = *scene.coverage.bank;
+    uint key = scene.coverage.key, source = launch.source, id = emission.id;
+    float3 pos = emission.pos, d = emission.d, flux = emission.flux;
+    float lambda = 0.f;
     float time = uniform01(key + 3u);
     float jitter = uniform01(key + 41u);
     MediumStack media = medium_empty();
     int inside = -1;
-    bool spectral = false, through = false;
+    bool through = false;
     Query test;
     test.assume_geometry_type(geometry_type::triangle);
     [[unroll(1)]] for (uint depth = 0; depth < 12u; ++depth) {
-        World scene = {tree, objects, {vertices, indices, &bank, key + depth * 0x1323u}};
+        scene.coverage.key = key + depth * 0x1323u;
         // Use shadow visibility (bit 1) so cast_shadow=false panel lights and
         // bounce cards/scrims (including reflection_set 0) do not block photons.
         auto hit = visible_hit(test, ray(pos, d, 0.f, INFINITY), scene, 2u, time);
@@ -188,7 +246,7 @@ kernel void photons(Tree tree [[buffer(0)]], device const Vertex *vertices [[buf
         device const Vertex *mesh = vertices + o.span.x;
         device const uint *tri = indices + o.span.z + 3u * hit.primitive_id;
         pos = triangle_hit_pos(o, mesh, tri, hit.triangle_barycentric_coord, time);
-        float diameter = baseDiam + hit.distance * spreadAngle;
+        float diameter = emission.baseDiam + hit.distance * emission.spreadAngle;
         Surface s = filtered_surface(o, mesh, tri, bank, hit.triangle_barycentric_coord,
                                      -d, time, diameter, cone_footprint(d, diameter), false);
         float3 n = s.frame.n;
@@ -232,9 +290,13 @@ kernel void photons(Tree tree [[buffer(0)]], device const Vertex *vertices [[buf
                 pos = ray_origin(pos, -s.geometric);
                 continue;
             }
-            if (!spectral && o.optic.z > 0.f) {
-                flux *= select(float3(0.f), float3(3.f), uint3(0, 1, 2) == band);
-                spectral = true;
+            if (lambda == 0.f && o.optic.z > 0.f) {
+                if (lane == 0u) spectrum = photon_spectrum(id, source, key);
+                lambda = spectrum.lambda[lane];
+                // Split the emitted RGB power in the normalized Rec.709 basis.
+                // Beer attenuation commutes with this diagonal split: for fixed
+                // length L, sum_i(w_i * E * exp(-sigma L)) = E * exp(-sigma L).
+                flux *= float3(spectrum.red[lane], spectrum.green[lane], spectrum.blue[lane]);
             }
             float ior = obj_ior(o, true, lambda);
             float eta = medium_eta(objects, media, inside, hitId, hitPrio, ior, s.entering, true, lambda);
@@ -294,45 +356,114 @@ kernel void photons(Tree tree [[buffer(0)]], device const Vertex *vertices [[buf
         float area = sq(pitch) * dot(-view, lens.fwd) / nvg;
         if (!(area > 0.f)) return;
         float3 result = (f.diffuse + f.gloss) * flux * (cam.quality.w / (max(.002f, nl) * area));
-        device atomic_uint *out = energy + 3u * (p.y * size.x + p.x);
+        uint pixel = p.y * size.x + p.x;
+        device atomic_uint *out = energy + 3u * pixel;
         deposit(out, result.x, jitter);
         deposit(out + 1u, result.y, jitter);
         deposit(out + 2u, result.z, jitter);
+        if (launch.dispersive && lambda > 0.f)
+            atomic_fetch_add_explicit(energy + 3u * size.x * size.y + pixel, 1u, memory_order_relaxed);
         return;
     }
 }
 
+kernel void photons(Tree tree [[buffer(0)]], device const Vertex *vertices [[buffer(1)]],
+                    device const uint *indices [[buffer(2)]], device const Object *objects [[buffer(3)]],
+                    constant Camera &cam [[buffer(4)]], device const MapBank &bank [[buffer(6)]],
+                    constant PhotonLaunch &launch [[buffer(8)]], device atomic_uint *energy [[buffer(10)]],
+                    device atomic_uint *worldHash [[buffer(11)]],
+                    texture2d<half, access::read> geo [[texture(1)]], uint tid [[thread_position_in_grid]]) {
+    uint id = launch.offset + tid;
+    uint count = launch.count;
+    if (id >= count) return;
+    uint source = launch.source;
+    device const Object &lamp = objects[source];
+    uint key = hash32(id + source * 0x9e3779b9u);
+    World scene = {tree, objects, {vertices, indices, &bank, key}};
+    PhotonEmission emission = emit_photon(lamp, bank, launch, id, key);
+    if (peak(emission.flux) <= 0.f) return;
+    // Replay the same emission only if it reached a dispersive interface.
+    // A miss, absorption or reflection on the first lane must not drop its siblings.
+    PhotonSpectrum spectrum = {};
+    [[unroll(1)]] for (uint lane = 0u; lane < 4u; ++lane) {
+        trace_photon(scene, cam, launch, energy, worldHash, geo, emission, lane, spectrum);
+        if (spectrum.lambda.x == 0.f) break;
+    }
+}
+
+// Exchange chroma between sparse spectral estimates only. Each pair contributes
+// opposite RGB deltas and zero change in Rec.709 luminance at either pixel.
+// The sum of outgoing weights is bounded by one, so no channel goes negative.
+float4 photon_chroma(texture2d<half, access::read> focus, texture2d<half, access::read> geo,
+                     int2 size, uint2 p, bool vertical) {
+    float4 a = float4(focus.read(p));
+    // Fade out at two arrivals per pixel (about 40 across the density
+    // footprint). Dense prismatic fringes keep their full colour resolution.
+    if (!(a.w > 0.f && a.w < 2.f)) return a;
+    float4 center = float4(geo.read(p));
+    float ya = lum(a.rgb);
+    float3 delta = 0.f;
+    // The dilated Gaussian reaches 12 px; eight taps sum to < 0.921.
+    for (int i = -4; i <= 4; ++i) {
+        if (i == 0) continue;
+        int2 coord = int2(p) + (vertical ? int2(0, 3 * i) : int2(3 * i, 0));
+        if (any(coord < 0) || any(coord >= size)) continue;
+        uint2 q = uint2(coord);
+        float4 b = float4(focus.read(q));
+        if (!(b.w > 0.f && b.w < 2.f)) continue;
+        float4 g = float4(geo.read(q));
+        float edge = abs(g.w - center.w) / max(.0001f, .009f * min(g.w, center.w))
+                   + 8.f * sq(length(g.xyz - center.xyz));
+        float w = .18f * exp2(-.10f * i * i - edge) * (1.f - smoothstep(.1f, 2.f, max(a.w, b.w)));
+        float yb = lum(b.rgb);
+        delta += w * (ya * b.rgb - yb * a.rgb) / max(1e-8f, max(ya, yb));
+    }
+    return float4(a.rgb + delta, a.w);
+}
+
 // Narrow normalized screen-space kernel guided by geometric normal and depth.
-// Read only after the last photon encoder. Runs before OIDN (when active) so
-// dispersive 1-of-3-band speckle is denoised, and after a-trous otherwise.
-kernel void gather_photons(device const uint *energy [[buffer(10)]],
-                           texture2d<half, access::read> geo [[texture(1)]],
-                           texture2d<half, access::read> src [[texture(0)]],
-                           texture2d<half, access::read> horizontal [[texture(2)]],
-                           texture2d<half, access::write> dst [[texture(3)]],
-                           constant uint &axis [[buffer(8)]], uint2 p [[thread_position_in_grid]]) {
-    int2 size = int2(geo.get_width(), geo.get_height());
-    if (any(int2(p) >= size)) return;
+// Keep a local spectral sample density in alpha through the intermediate passes.
+float4 photon_density(device const uint *energy, texture2d<half, access::read> geo,
+                      texture2d<half, access::read> focus, int2 size, uint2 p, bool vertical, bool spectral) {
     float4 center = float4(geo.read(p));
     float cw = min(center.w, 65000.f);
     float3 sum = 0.f;
-    float norm = 0.f;
+    float norm = 0.f, density = 0.f;
     for (int i = -5; i <= 5; ++i) {
-        int2 coord = int2(p) + (axis == 0u ? int2(i, 0) : int2(0, i));
+        int2 coord = int2(p) + (vertical ? int2(0, i) : int2(i, 0));
         if (any(coord < 0) || any(coord >= size)) continue;
         uint2 q = uint2(coord);
         float4 g = float4(geo.read(q));
         float gw = min(g.w, 65000.f);
         float w = exp2(-.209f * i * i - min(30.f, abs(gw - cw) / max(.0001f, .009f * cw)
                                             + 8.f * sq(length(g.xyz - center.xyz))));
-        if (axis == 0u) {
-            uint j = 3u * (q.y * uint(size.x) + q.x);
+        if (!vertical) {
+            uint pixel = q.y * uint(size.x) + q.x;
+            uint j = 3u * pixel;
             sum += w * float3(energy[j], energy[j + 1u], energy[j + 2u]) * (1.f / 65536.f);
+            if (spectral) density += w * float(energy[3u * uint(size.x) * uint(size.y) + pixel]);
         } else {
-            sum += w * float3(horizontal.read(q).rgb);
+            float4 h = float4(focus.read(q));
+            sum += w * h.rgb;
+            density += w * h.w;
         }
         norm += w;
     }
-    float4 c = axis == 0u ? float4(0.f) : float4(src.read(p));
-    dst.write(half4(min(c + float4(sum / max(norm, 1e-8f), 0.f), 65000.f)), p);
+    return float4(sum, density) / max(norm, 1e-8f);
+}
+
+kernel void gather_photons(device const uint *energy [[buffer(10)]],
+                           texture2d<half, access::read> geo [[texture(1)]],
+                           texture2d<half, access::read> src [[texture(0)]],
+                           texture2d<half, access::read> focus [[texture(2)]],
+                           texture2d<half, access::write> dst [[texture(3)]],
+                           constant uint2 &gather [[buffer(8)]], uint2 p [[thread_position_in_grid]]) {
+    int2 size = int2(geo.get_width(), geo.get_height());
+    if (any(int2(p) >= size)) return;
+    uint pass = gather.x, passes = gather.y;
+    bool vertical = (pass & 1u) != 0u;
+    float4 c = pass < 2u ? photon_density(energy, geo, focus, size, p, vertical, passes > 2u)
+                         : photon_chroma(focus, geo, size, p, vertical);
+    if (pass + 1u == passes) c = float4(src.read(p)) + float4(c.rgb, 0.f);
+    dst.write(half4(min(c, 65000.f)), p);
 }
