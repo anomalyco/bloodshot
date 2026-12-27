@@ -359,6 +359,7 @@ static id<MTLCommandBuffer> trace_strips(id<MTLCommandBuffer> cb, Accel tree, Bs
         simd_uint2 start=simd_make_uint2(x,y);
         [ce setBytes:&start length:sizeof(start) atIndex:8];
         if (volume) {
+            [ce setBytes:&frame->localLight length:sizeof(frame->localLight) atIndex:15];
             [ce setTexture:guide atIndex:0];
             [ce setTexture:dst atIndex:1];
         } else {

@@ -500,8 +500,10 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
     [values setConstantValue:&planarLights type:MTLDataTypeBool atIndex:FcPlanarLights];
     id<MTLLibrary> lib=slot->lib;
     id<MTLFunction> fn=[lib newFunctionWithName:@"trace_paths" constantValues:values error:&failure];
-    // BsControlLinear only switches output readback, not specialization constants.
-    NSURL *url=(frame->control & ~BsControlLinear) ? nil : archive_path(slot->digest,key);
+    // BsControlLinear only switches output readback; BsControlGeneric and BsControlWhite
+    // (and every derived constant, tier, lane count, and linked function) are encoded in key.
+    const unsigned cachedControl = BsControlLinear | BsControlGeneric | BsControlWhite;
+    NSURL *url=(frame->control & ~cachedControl) ? nil : archive_path(slot->digest,key);
     id<MTLFunction> order=needOrder ? [lib newFunctionWithName:@"first_face"] : nil;
     id<MTLFunction> sphereFn=hasSpheres ? [lib newFunctionWithName:@"isect_sphere"] : nil;
     id<MTLComputePipelineState> pso=fn && (!needOrder || order) &&

@@ -8,7 +8,8 @@ kernel void scatter_air(Tree tree [[buffer(0)]],device const Vertex *vertices [[
                         Fast mask [[texture(14)]],
                         texture2d<half,access::read> geometry [[texture(0)]],
                         texture2d<half,access::write> fog [[texture(1)]],
-                        constant uint2 &originPx [[buffer(8)]],uint2 p [[thread_position_in_grid]]) {
+                        constant uint2 &originPx [[buffer(8)]],
+                        constant float4 &localLight [[buffer(15)]],uint2 p [[thread_position_in_grid]]) {
     p+=originPx;
     Lens lens=lens_at(cam,.5f);
     float2 size=float2(geometry.get_width(),geometry.get_height());
@@ -70,9 +71,13 @@ kernel void scatter_air(Tree tree [[buffer(0)]],device const Vertex *vertices [[
                 if (peak(flux)<=0) continue;
             }
             World scene={tree,objects,{vertices,indices,&bank,key+i}};
-            flux*=visibility(scene,objects,bank,pos,l,dist,uniform01(key+i),0,pointLight ? uint(lamp.cone.w) : 0u);
+            flux*=visibility(scene,objects,bank,pos,l,dist,uniform01(key+i),0,lamp_ignore(lamp));
             if (peak(flux)<=0) continue;
             uint2 streams=uint2(hash32(key+i+0x321au),hash32(stratum+i+257*j));
+            if (localLight.w>0) {
+                flux*=mist_transmittance(objects,localLight.zw,ray(lens.eye,dir,0.f,t),t,.5f,uniform01(streams.x^0x51a7u));
+                if (peak(flux)<=0) continue;
+            }
             float eye=air_segment(cam,lens.eye,dir,t,streams,8);
             float mass=cam.air.x*density(cam,pos)*eye*jac/n;
             sum+=mass*phase_hg(dot(l,dir),cam.air.z)*lamp.lamp.x*flux*transmittance(cam,pos,l,dist,streams^0x36184du);

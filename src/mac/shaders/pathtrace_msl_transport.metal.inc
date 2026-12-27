@@ -24,15 +24,17 @@ void add_light(thread Light &sum, float3 power, float3 diffuse_part) {
 // Distance haze over the eye's straight line, `gone` metres of it already behind the ray and `ahead`
 // to go: taken out of the light still to come, added to what the eye already has.
 void veil(constant TraceExtra &extra,device const Object *objects,uint lights,ray r,float gone,float ahead,bool seen,
-          thread float3 &weight,thread Light &result,thread EyeSample &eye,thread PrimaryRay &eyeRay) {
+          thread float3 &weight,thread Light &result,thread EyeSample &eye,thread PrimaryRay &eyeRay,
+          float priorDist,thread float &fogOp,bool eyeSeg) {
     float opacity=0.f;
-    float3 haze=analytic_fog(extra,objects,lights,r.origin-gone*r.direction,r.direction,gone+ahead,opacity);
+    float3 haze=analytic_fog(extra,objects,lights,r.origin-gone*r.direction,r.direction,gone+ahead,opacity,priorDist,fogOp);
     if (opacity<=0.f) return;
     float3 add=weight*(opacity*haze);
     result.glossy+=add;
     if (write_volume && seen) eye.volume+=add;
     weight*=1.f-opacity;
-    if (write_primary) eyeRay.transmission*=1.f-opacity;
+    fogOp=min(extra.fog1.w,fogOp+(1.f-fogOp)*opacity);
+    if (write_primary && eyeSeg) eyeRay.transmission*=1.f-opacity;
     if (write_transmittance && seen) eye.transmittance*=1.f-opacity;
 }
 // Bit-level checks stay intact under MTLMathModeFast (unlike isfinite()).
@@ -209,6 +211,8 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         }
         uint limit=primary ? baseLimit : min(baseLimit,3u);
         uint thinCrossings=0;
+        bool fogPath=primary;
+        float fogDist=0.f, fogOp=0.f;
 #if !BS_SURFACE_ONLY
         // While a path has only crossed the faces of open-air volumes the eye still looks straight on:
         // `depth==airCrossings`, with `aired` metres of that line behind the ray.
@@ -297,7 +301,8 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 nullptr,
 #endif
                 (write_volume && primary && !depth) ? &eye.volume : nullptr,
-                write_primary && primary && !depth ? &eyeRay.transmission : nullptr);
+                write_primary && primary && !depth ? &eyeRay.transmission : nullptr,
+                (has_local_light && extra.fog0.x>0.f) ? &extra : nullptr,hazy ? aired : fogDist,fogOp);
             if (!wasRefl && reflectedPane) { last_gloss=float3(1.f); guideChain=false; }
             if (primary && !depth && volHit.w > 0.0f && hit.instance_id == ~0u) {
                 guide.normal = volHit.xyz;
@@ -374,7 +379,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                         lobe,vars.xyz,time,airKey,hot,cold,1.f,8.f),diffuse_part);
                 }
                 if (w.stop>=0.f) {
-                    if (hazy) veil(extra,objects,uint(cam.limits.y),r,aired,w.stop,mask==1u,weight,result,eye,eyeRay);
+                    if (hazy) veil(extra,objects,uint(cam.limits.y),r,aired,w.stop,mask==1u,weight,result,eye,eyeRay,0.f,fogOp,true);
                     width+=w.stop*spread;
                     spread=max(spread,.35f);
                     if (filterGlossy>0.f) minAlpha=filter_glossy_alpha(minAlpha,.35f,filterGlossy);
@@ -391,7 +396,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                     // Fire and cold jets are not sampled above, so the bounce still has to bring their light.
                     if (last_pdf>0.f) fireMirror=1;
                     if (has_light_tree) { last_lt_pos=p; last_lt_n=0; }
-                    guideChain=false;
+                    guideChain=false; fogPath=false;
                     receiver=false; caustic=false;
                     if (heteroScatters<hm->meta.z) { ++heteroScatters; ++limit; }
                     if (lit) {
@@ -452,7 +457,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 r=ray(r.origin+length*r.direction,d,0.f,INFINITY);
                 last_gloss=0;
                 last_pdf=0; last_dist=0;
-                guideChain=false;
+                guideChain=false; fogPath=false;
                 receiver=false; caustic=false;
                 BS_PATH_CONTINUE;
             }
@@ -524,8 +529,14 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             }
         }
 #endif
-        // The haze runs from the lens to whatever ends that line, whichever volumes it crossed on the way.
-        if (hazy) veil(extra,objects,uint(cam.limits.y),r,aired,hit.distance,mask==1u,weight,result,eye,eyeRay);
+        // The haze runs from the lens across open-air volumes, then continues across exterior glass/mirror legs.
+        if (hazy) {
+            veil(extra,objects,uint(cam.limits.y),r,aired,hit.distance,mask==1u,weight,result,eye,eyeRay,0.f,fogOp,true);
+            fogDist=aired+hit.distance;
+        } else if (has_local_light && extra.fog0.x>0.f && !terminal && fogPath && inside<0) {
+            veil(extra,objects,uint(cam.limits.y),r,0.f,hit.distance,false,weight,result,eye,eyeRay,fogDist,fogOp,false);
+            fogDist+=hit.distance;
+        }
         bool screen=screen_hit(o);
         // A terminal query only completes the last direct estimate. It
         // can see a sampled screen via MIS, but cannot buy another glass

@@ -8,6 +8,7 @@ struct Direct {
     int star;
     uint ignore;
     bool alone; // a point or a parallel beam, which no bounce can find
+    float mis_w, diff_w;
 };
 // A scattering event in a Medium3D takes the place of a surface: no cosine,
 // no horizon, a forward lobe and an optional backward one.
@@ -19,6 +20,8 @@ float phase_value(PhaseLobe m,float3 l) {
 bool receives(PhaseLobe,float3) { return true; }
 float3 light_origin(PhaseLobe,float3 p,float3) { return p; }
 float3 light_tree_normal(PhaseLobe) { return float3(0); }
+float3 probe_normal(Lobes m) { return m.frame.n; }
+float3 probe_normal(PhaseLobe) { return float3(0); }
 Response evaluate(PhaseLobe m,float3,float3 l) {
     float f=phase_value(m,l);
     return Response{float3(f),float3(0),f};
@@ -112,18 +115,27 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
             flux=emitted(lamp,point,-l,bank,m.footprint/dist);
             pl=use_light_tree(bank) ? light_pdf_with_pmf(lamp,point,l,d2,p_sel) : light_pdf(lamp,point,l,d2);
             specularScale=lamp_specular_scale(lamp);
+            ignore=lamp_ignore(lamp);
             if (lamp_is_hidden_field(lamp)) last=true; // no competing aperture
         }
     }
     if (pl<=0 || !receives(m,l) || peak(flux)<=0) return dark;
     Response f=evaluate(m,v,l);
     f.gloss*=specularScale;
-    float3 scale=flux*((last ? 1.f : mis(pl,f.pdf))/pl);
+    float w=last ? 1.f : mis(pl,f.pdf);
+    float dw=w;
+    float3 scale=flux*(w/pl);
     // The volume includes visible sky and indirect diffuse, but explicit
     // finite emitters still need a local shadow. Only GGX continues here.
     float3 diffuse=f.diffuse*scale;
-    if (probe_grid(cam)) diffuse=u.z<cam.env.w ? float3(0) : f.diffuse*flux/pl;
-    return Direct{Response{diffuse,f.gloss*scale,pl},l,dist,star,ignore,last};
+    if (probe_grid(cam)) {
+        float pw=probe_weight(cam,pos,probe_normal(m));
+        if (pw>0.f) {
+            diffuse=u.z<cam.env.w ? diffuse*(1.f-pw) : mix(diffuse,f.diffuse*flux/pl,pw);
+            if (u.z>=cam.env.w) dw=mix(w,1.f,pw);
+        }
+    }
+    return Direct{Response{diffuse,f.gloss*scale,pl},l,dist,star,ignore,last,w,dw};
 }
 
 float target(Direct d) {
@@ -360,8 +372,8 @@ kernel void seed_di(instance_acceleration_structure tree [[buffer(0)]],device co
         else surf.coatFrame=surf.frame;
     }
     Lobes m=finish(surf,o,-d,bank);
-    if (cam.grid.w>0 && m.ps>0) m.ps=1-m.pc;
     float3 rawPos=hit.type==intersection_type::triangle ? triangle_hit_pos(o,mesh,tri,bc,.5f) : lens.eye+d*hit.distance;
+    if (cam.grid.w>0 && m.ps>0) m.ps=mix(m.ps,1-m.pc,probe_weight(cam,rawPos,surf.frame.n));
     float3 pos=is_fiber(m) ? rawPos : ray_origin(rawPos,surf.geometric);
     uint probeKey=hash32(o.label.x^o.label.y);
     uint current=hash32(frame^probeKey), previous=hash32((frame-1u)^probeKey);
@@ -515,8 +527,14 @@ Response direct_light(World scene,device const Object *objects,device const MapB
 #endif
         corona=photosphere_T(objects[pick.star],cam,pos,pick.dir,hit.distance,airKey+4);
     }
-    float3 filter=pick.star>=0 ? float3(1) : visibility(scene,objects,bank,pos,pick.dir,pick.distance,time,first,pick.ignore,clear_shadows(cam));
+    bool skipped=false;
+    float3 filter=pick.star>=0 ? float3(1) : visibility_skipped(scene,objects,bank,pos,pick.dir,pick.distance,time,first,pick.ignore,clear_shadows(cam),skipped);
     if (peak(filter)==0) return none;
+    // A BSDF continuation ray stops on an ignored shadow_group occluder, so NEE owns the full weight.
+    if (skipped && !pick.alone) {
+        if (pick.diff_w>1e-12f) pick.f.diffuse/=pick.diff_w;
+        if (pick.mis_w>1e-12f) pick.f.gloss/=pick.mis_w;
+    }
 #if !BS_SURFACE_ONLY
     if (has_thermal && !is_null_texture(hot))
         filter*=thermal_shadow_all(bank,hot,cam,pos,pick.dir,pick.distance,time,uniform01(airKey.x^0x13af7u));

@@ -159,8 +159,8 @@ float pane_clean(device const Object &o,device const MapBank &bank,float3 p,floa
     return exp(-tau/max(1e-5f,ci));
 }
 
-float3 visibility(World scene,device const Object *objects,device const MapBank &bank,float3 p,float3 d,float dist,
-                  float time,float start=0,uint ignore=0,bool clear_shadow=false) {
+float3 visibility_skipped(World scene,device const Object *objects,device const MapBank &bank,float3 p,float3 d,float dist,
+                          float time,float start,uint ignore,bool clear_shadow,thread bool &skipped) {
     if (!has_panes && !has_hetero_medium && !ignore && !clear_shadow)
         return occluded(scene,p,d,dist,time,start) ? float3(0) : float3(1);
     Query test;
@@ -198,6 +198,7 @@ float3 visibility(World scene,device const Object *objects,device const MapBank 
         device const Object &o=objects[inst];
         uchar hitPrio=obj_dielectric_priority(bank,o);
         if (ignore && o.finish.w==0 && ((uint(o.origin.w)>>1u)&255u)==ignore) {
+            skipped=true;
             start=past_pane(hdist);
             if (start>=end) return tau*last_stretch(scene,objects,bank,media,p,d,segStart,end,time,i);
             continue;
@@ -306,6 +307,11 @@ float3 visibility(World scene,device const Object *objects,device const MapBank 
     }
     return 0;
 }
+float3 visibility(World scene,device const Object *objects,device const MapBank &bank,float3 p,float3 d,float dist,
+                  float time,float start=0,uint ignore=0,bool clear_shadow=false) {
+    bool skipped=false;
+    return visibility_skipped(scene,objects,bank,p,d,dist,time,start,ignore,clear_shadow,skipped);
+}
 
 float3 point_flux(device const Object &light,float3 outgoing,float distance2,device const MapBank &bank) {
     float cone=light.cone.y<0 ? 1.f : smoothstep(light.cone.y,light.cone.x,dot(outgoing,light.z.xyz));
@@ -376,7 +382,7 @@ float3 pane_dust(World scene,device const Object *objects,device const MapBank &
         float omega=min(2*pi,abs(dot(lamp.z.xyz,l))*lamp.nx.w/dd);
         float3 light=emitted(lamp,point,-l,bank,width*invDist);
         if (peak(light)<=0) continue;
-        sum+=visibility(scene,objects,bank,start,l,dd*invDist,time)*light*(omega*lamp.lamp.x);
+        sum+=visibility(scene,objects,bank,start,l,dd*invDist,time,0,lamp_ignore(lamp))*light*(omega*lamp.lamp.x);
     }
     return sum*(.25f/pi);
 }
@@ -465,7 +471,8 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
                 thread float3 &specular,thread float3 &volume,thread bool &reflectedPane,float2 fields,
                 thread PaneSplit *splits,thread uint &splitCount,thread float4 *volHit = nullptr,
                 thread AeMemo *memo = nullptr,thread float3 *eyeVolume = nullptr,
-                thread float *transmission = nullptr) {
+                thread float *transmission = nullptr,
+                constant TraceExtra *fogExtra = nullptr,float fogDist = 0.f,float fogOp = 0.f) {
     float walked=0;
     [[unroll(1)]] for (uint i=0;i<32;++i) {
         float end=hit.instance_id==~0u ? INFINITY : hit.distance;
@@ -473,9 +480,11 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
         if (has_local_light && fields.y>0 && (!depth || (depth==1 && pdf==0))) {
             float u=nested(net.c,seed+0x391b31u+i*7177u,s).x;
 #if !BS_SURFACE_ONLY
-            mist_segment(objects,fields,r,end,time,u,weight,volume,aether.excl,uint(aether.gndRad.w));
+            mist_segment(objects,fields,r,end,time,u,weight,volume,aether.excl,uint(aether.gndRad.w),
+                         fogExtra,uint(cam.limits.y),fogDist+walked,fogOp);
 #else
-            mist_segment(objects,fields,r,end,time,u,weight,volume);
+            mist_segment(objects,fields,r,end,time,u,weight,volume,nullptr,0u,
+                         fogExtra,uint(cam.limits.y),fogDist+walked,fogOp);
 #endif
         }
         bool atPane = hit.instance_id!=~0u && objects[hit.instance_id].finish.w==-4.f;
@@ -572,7 +581,7 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
             float3 D=exp(-o.medium.rgb*leg);
             float3 front=R, pass=(1-R)*(1-R)*D, ghost=pass*R*D;
             float3 tail=(1-R)*R*R*D*D;
-            if (!depth) {
+            if (!depth && !(fogExtra && fogExtra->fog0.x>0.f)) {
                 float3 light=0;
                 pane_aperture(scene,objects,order,bank,ray_origin(p,n),mirror,time,pitch,walked,front,light);
                 pane_aperture(scene,objects,order,bank,ray_origin(back,n),mirror,time,pitch,walked+2*leg*inv,ghost,light);
@@ -681,46 +690,6 @@ bool sample_point_sphere(device const Object &lamp, float3 origin, float2 u,
     l = delta / dist;
     gain = 1.f;
     return true;
-}
-// Closed-form exponential + height-falloff distance fog along [start_m, tHit].
-// Uses max(u0, u1) and du = |u0 - u1| >= 0 so exp(-du) never overflows in either direction.
-float3 analytic_fog(constant TraceExtra &extra, device const Object *objects, uint lightCount,
-                    float3 origin, float3 dir, float tHit, thread float &opacity) {
-    opacity = 0.f;
-    float density = extra.fog0.x, falloff = extra.fog0.y, baseY = extra.fog0.z, t0 = max(0.f, extra.fog0.w);
-    float maxOp = extra.fog1.w;
-    if (density <= 0.f || maxOp <= 0.f || tHit <= t0) return float3(0.f);
-    float len = tHit - t0;
-    float tau;
-    if (falloff <= 0.f) {
-        tau = density * len;
-    } else {
-        float y0 = origin.y + t0 * dir.y;
-        float y1 = origin.y + tHit * dir.y;
-        float u0 = -falloff * (y0 - baseY);
-        float u1 = -falloff * (y1 - baseY);
-        float um = max(u0, u1);
-        if (um < -80.f) return float3(0.f);
-        float du = abs(u0 - u1);
-        float phi = du < 1e-4f ? (1.f - 0.5f * du + du * du * (1.f / 6.f)) : ((1.f - exp(-min(du, 80.f))) / du);
-        tau = um > 80.f ? 1e30f : (density * len * exp(um) * phi);
-    }
-    opacity = tau > 80.f ? maxOp : min(maxOp, 1.f - exp(-max(0.f, tau)));
-    if (opacity <= 0.f) return float3(0.f);
-    float3 inscatter = extra.fog1.rgb;
-    float sunScale = extra.fog2.x;
-    if (sunScale > 0.f && has_lights) {
-        float g = extra.fog2.y, g2 = g * g;
-        for (uint j = 0u; j < lightCount; ++j) {
-            device const Object &lamp = objects[j];
-            if (lamp.finish.w != 6) continue;
-            float mu = dot(dir, normalize(-lamp.z.xyz));
-            float denom = max(1e-4f, 1.f + g2 - 2.f * g * mu);
-            float hg = (1.f - g2) / (4.f * pi * denom * sqrt(denom));
-            inscatter += lamp.emit.rgb * (sunScale * hg);
-        }
-    }
-    return inscatter;
 }
 float3 sky_radiance(constant Camera &cam, float3 dir) {
     return cam.sky.rgb+cam.dome.rgb*pow(saturate(dir.y),cam.dome.w);

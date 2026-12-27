@@ -260,6 +260,7 @@ kernel void pick_pixel(Tree tree [[buffer(0)]],
                     if (!receives(m, l)) continue;
                     flux = emitted(lamp, pt, -l, bank, m.footprint / dist);
                     specScale = lamp_specular_scale(lamp);
+                    ignore = lamp_ignore(lamp);
                     pl = pick_panel_pdf(lamp, pt, l, d2);
                 }
                 if (pl <= 0.f || !receives(m, l) || peak(flux) <= 0.f) continue;

@@ -190,8 +190,52 @@ inline float volume_exclude_mask(constant float4 *excl,uint count,float3 p) {
     }
     return m;
 }
+// Closed-form exponential + height-falloff distance fog along [max(0, start_m - priorDist), tHit].
+// Uses max(u0, u1) and du = |u0 - u1| >= 0 so exp(-du) never overflows in either direction.
+float3 analytic_fog(constant TraceExtra &extra, device const Object *objects, uint lightCount,
+                    float3 origin, float3 dir, float tHit, thread float &opacity,
+                    float priorDist = 0.f, float priorOp = 0.f) {
+    opacity = 0.f;
+    float density = extra.fog0.x, falloff = extra.fog0.y, baseY = extra.fog0.z, t0 = max(0.f, extra.fog0.w - priorDist);
+    float maxOp = extra.fog1.w;
+    if (density <= 0.f || maxOp <= 0.f || priorOp >= maxOp || tHit <= t0) return float3(0.f);
+    float len = tHit - t0;
+    float tau;
+    if (falloff <= 0.f) {
+        tau = density * len;
+    } else {
+        float y0 = origin.y + t0 * dir.y;
+        float y1 = origin.y + tHit * dir.y;
+        float u0 = -falloff * (y0 - baseY);
+        float u1 = -falloff * (y1 - baseY);
+        float um = max(u0, u1);
+        if (um < -80.f) return float3(0.f);
+        float du = abs(u0 - u1);
+        float phi = du < 1e-4f ? (1.f - 0.5f * du + du * du * (1.f / 6.f)) : ((1.f - exp(-min(du, 80.f))) / du);
+        tau = um > 80.f ? 1e30f : (density * len * exp(um) * phi);
+    }
+    float raw = tau > 80.f ? 1.f : (1.f - exp(-max(0.f, tau)));
+    float rem = 1.f - priorOp;
+    float totalOp = min(maxOp, priorOp + rem * raw);
+    opacity = rem > 1e-6f ? max(0.f, (totalOp - priorOp) / rem) : 0.f;
+    if (opacity <= 0.f) return float3(0.f);
+    float3 inscatter = extra.fog1.rgb;
+    float sunScale = extra.fog2.x;
+    if (sunScale > 0.f && has_lights) {
+        float g = extra.fog2.y, g2 = g * g;
+        for (uint j = 0u; j < lightCount; ++j) {
+            device const Object &lamp = objects[j];
+            if (lamp.finish.w != 6) continue;
+            float mu = dot(dir, normalize(-lamp.z.xyz));
+            float denom = max(1e-4f, 1.f + g2 - 2.f * g * mu);
+            float hg = (1.f - g2) / (4.f * pi * denom * sqrt(denom));
+            inscatter += lamp.emit.rgb * (sunScale * hg);
+        }
+    }
+    return inscatter;
+}
 float mist_column(device const Object &o,ray r,float end,float time,float phase,
-                  constant float4 *excl=nullptr,uint exclCount=0u) {
+                  constant float4 *excl=nullptr,uint exclCount=0u,thread float *tMid=nullptr) {
     float3 center=mix(o.origin.xyz,o.closeOrigin.xyz,time);
     float3x3 T=float3x3(o.nx.xyz,o.ny.xyz,o.nz.xyz);
     float3 p=(r.origin-center)*T, d=r.direction*T;
@@ -206,6 +250,7 @@ float mist_column(device const Object &o,ray r,float end,float time,float phase,
     float a=max(-sk,t+r.min_distance*rInv);
     float b=min(sk,t+end*rInv);
     if (b<=a) return 0;
+    if (tMid) *tMid=max(0.f,(.5f*(a+b)-t)*inv);
     // Exact integral of (k-u²)² about the interval midpoint.
     float m=sq(.5f*(a+b)), v=sq(.5f*(b-a));
     float smoothMass=sq(k-m)+(2*m-2*k/3.f)*v+.2f*v*v;
@@ -240,15 +285,34 @@ float mist_column(device const Object &o,ray r,float end,float time,float phase,
 }
 // Optical depths add exactly. For a common incident fill the source
 // integral is exact as well; otherwise use its thin-mixture mean.
+float3 mist_transmittance(device const Object *objects,float2 fields,ray r,float end,float time,float phase) {
+    float3 tau=0;
+    for (uint j=0;j<uint(fields.y);++j) {
+        device const Object &o=objects[uint(fields.x)+j];
+        tau+=o.medium.xyz*mist_column(o,r,end,time,fract(phase+.618034f*j));
+    }
+    return exp(-tau);
+}
 void mist_segment(device const Object *objects,float2 fields,ray r,float end,float time,float phase,
                   thread float3 &weight,thread float3 &volume,
-                  constant float4 *excl=nullptr,uint exclCount=0u) {
+                  constant float4 *excl=nullptr,uint exclCount=0u,
+                  constant TraceExtra *fogExtra=nullptr,uint lightCount=0u,
+                  float fogDist=0.f,float fogOp=0.f) {
     float3 tau=0, source=0;
     for (uint j=0;j<uint(fields.y);++j) {
         device const Object &o=objects[uint(fields.x)+j];
-        float3 optical=o.medium.xyz*mist_column(o,r,end,time,fract(phase+.618034f*j),excl,exclCount);
+        float tMid=0.f;
+        float3 optical=o.medium.xyz*mist_column(o,r,end,time,fract(phase+.618034f*j),excl,exclCount,&tMid);
+        float3 src=o.base.xyz;
+        // (1-T_m)*mix(S_m, L_f, f_m) + T_m*mix(L_bg, L_f, f_hit) equals exact
+        // front-fog, mist, and back-fog compositing without double-counting fog.
+        if (fogExtra && fogExtra->fog0.x>0.f && peak(optical)>0.f) {
+            float fop=0.f;
+            float3 fin=analytic_fog(*fogExtra,objects,lightCount,r.origin,r.direction,tMid,fop,fogDist,fogOp);
+            if (fop>0.f) src=mix(src,fin,fop);
+        }
         tau+=optical;
-        source+=optical*o.base.xyz;
+        source+=optical*src;
     }
     float3 tr=exp(-tau);
     volume+=weight*(1-tr)*source/max(tau,1e-10f);

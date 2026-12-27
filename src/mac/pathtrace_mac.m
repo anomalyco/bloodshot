@@ -664,12 +664,29 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
         if (screen || emissive) planarLights = false;
     }
     frame->planarLightsOnly = planarLights;
-    // Keep a single small directional sun from being starved by intense local point lights (unbiased: MIS uses ny.w).
+    // Keep a single small directional sun from being starved by intense local or large distant emitters (unbiased: MIS uses ny.w).
     if (!p[BS_CAM_PROBE_ITERS] && !stellar && lights > 1 && total > 0) {
         NSUInteger sun = lights, nDir = 0;
-        for (NSUInteger k = 0; k < lights; ++k)
-            if (objects[k].finish.w == BS_DRAW_DIRECTIONAL && objects[k].ny.w > 0 && objects[k].cone.x > 0.9995f) { sun = k; ++nDir; }
-        if (nDir == 1) {
+        bool hasDir = false;
+        for (NSUInteger k = 0; k < lights; ++k) {
+            if (objects[k].finish.w == BS_DRAW_DIRECTIONAL && objects[k].ny.w > 0) {
+                hasDir = true;
+                if (objects[k].cone.x > 0.9995f) { sun = k; ++nDir; }
+            }
+        }
+        if (hasDir) {
+            simd_float3 target = simd_make_float3(p[BS_CAM_TARGET_X], p[BS_CAM_TARGET_Y], p[BS_CAM_TARGET_Z]);
+            double scaled = 0;
+            for (NSUInteger k = 0; k < lights; ++k) {
+                if (objects[k].finish.w != BS_DRAW_DIRECTIONAL) {
+                    float dist = fmaxf(1e-6f, fmaxf(sqrtf(objects[k].nx.w), simd_distance(objects[k].origin.xyz, target)));
+                    objects[k].ny.w /= dist;
+                }
+                scaled += objects[k].ny.w;
+            }
+            total = (float)scaled;
+        }
+        if (nDir == 1 && total > 0) {
             float rest = total - objects[sun].ny.w, floorW = rest * (0.35f / 0.65f);
             if (rest > 0 && objects[sun].ny.w < floorW) { total = rest + floorW; objects[sun].ny.w = floorW; }
         }

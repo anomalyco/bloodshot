@@ -65,7 +65,7 @@
                     } else {
                         device const Object &lamp=objects[lampId];
                         bool card=screen_hit(lamp);
-                        if (lamp.finish.w!=4 && (card || lampId<uint(cam.limits.y) ||
+                        if (!(has_local_light && extra.fog0.x>0.f) && lamp.finish.w!=4 && (card || lampId<uint(cam.limits.y) ||
                             (lamp.medium.w<=1 && !lamp.pbr.y && any(lamp.emit.rgb>0)))) {
                             bool photonSpot=skipPhotonLamp && !card && lamp.finish.w==5 && lamp.lamp.z>0;
                             float3 flux=photonSpot ? float3(0) :
@@ -250,7 +250,7 @@
                         else add_light(result,mirror,diffuse_part);
                         p=0;
                     }
-                    if (lampId!=~0u) {
+                    if (lampId!=~0u && !(has_local_light && extra.fog0.x>0.f)) {
                         device const Object &lamp=objects[lampId];
                         bool card=screen_hit(lamp);
                         if (lamp.finish.w!=4 && (card || lampId<uint(cam.limits.y) ||
@@ -421,7 +421,8 @@
                 m.alpha=0; // cosine exit; Oren-Nayar at zero RMS slope
             }
         }
-        bool cached=probe_grid(cam);
+        float probeW=probe_grid(cam) ? probe_weight(cam,pos,n) : 0.f;
+        bool cached=probeW>=1.f;
         bool hasDirect=studio_mis || (runtime_features ? cam.limits.y>0 || cam.env.w>0 : has_lights || has_dome);
 #if BS_SURFACE_ONLY
         bool finalMis=depth>0 && depth+1==limit && hasDirect && (m.ps+m.pc)>0 && !cached;
@@ -430,14 +431,14 @@
             (!has_cryo || !cold.lo.w);
 #endif
         bool last=depth+1==limit && !finalMis;
-        if (cached && m.ps>0) m.ps=1-m.pc;
+        if (probeW>0.f && m.ps>0) m.ps=mix(m.ps,1-m.pc,probeW);
         // A thin water film splits into the real specular path and a
         // transmitted path to the wet substrate. The latter keeps its pores.
         float water=0;
         if (has_water && surf.water>0) {
             water=surf.water*dielectric_boundary(dot(surf.level,v),1/1.333f).reflectance;
         }
-        float3 kd=cached ? probe_albedo(m)*probeLight(probes,cam,pos,n) : float3(0);
+        float3 kd=probeW>0.f ? probe_albedo(m)*probeLight(probes,cam,pos,n)*probeW : float3(0);
         if (has_photons && extra.fog2.w>0.f && (!primary || depth>0 || reflectedPane || inside>=0) && !is_fiber(m) && any(m.kd>0.f))
             kd+=probe_albedo(m)*caustic_hash_lookup(causticHash,pos,surf.geometric,extra.fog2.w);
         if (key_light(cam)) {
@@ -453,7 +454,7 @@
             float3 beam=(key.diffuse+key.gloss)*((1-water)*smoke);
             // Only the exaggerated studies approximate a second bounce.
             // Surveyed terrain sees visibility-tested emitters alone.
-            if (m.regolith && o.cone.y<=0 && !cached) {
+            if (m.regolith && o.cone.y<=0 && !probe_grid(cam)) {
                 device const Object &disk=objects[uint(cam.tuning.w)-1];
                 float3 radial=normalize(pos-mix(o.origin.xyz,o.closeOrigin.xyz,time));
                 float nearLight=saturate(.29f-.71f*dot(radial,disk.z.xyz));
@@ -534,6 +535,7 @@
         }
         if (cached && m.ps==0) break;
 
+        fogPath=fogPath && bs.z<m.ps+m.pc && rough<.25f;
         spread=max(spread,.32f*rough);
         if (filterGlossy>0.f) minAlpha=filter_glossy_alpha(minAlpha,rough,filterGlossy);
         float3 l=scatter(m,v,bs.xyz);
@@ -543,7 +545,7 @@
         last_pdf=f.pdf; last_dist=0;
         if (has_light_tree) { last_lt_pos=origin; last_lt_n=light_tree_normal(m); }
         if (last_pdf<1e-9f) break;
-        if (cached) f.diffuse=0;
+        if (probeW>0.f) f.diffuse*=1.f-probeW;
         float3 total=f.diffuse+f.gloss;
         last_gloss=f.gloss/max(total,1e-10f);
 #if !BS_SURFACE_ONLY
@@ -641,6 +643,7 @@
               receiver=false;
               caustic=false;
               limit=baseLimit; thinCrossings=0;
+              fogPath=true; fogDist=0.f; fogOp=0.f;
               scene.coverage.key=hash32(seed+s*0x85ebca6bu);
               depth=0;
               laneActive=true;

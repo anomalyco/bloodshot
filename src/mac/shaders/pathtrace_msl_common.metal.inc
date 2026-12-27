@@ -39,6 +39,17 @@ bool temporal_filter(constant Camera &c) { return runtime_features ? c.temporal.
 bool spatial_filter(constant Camera &c) { return runtime_features ? c.quality.z>0 : has_filter; }
 bool split_glass(constant Camera &c) { return runtime_features ? c.shutter.z>0 : has_split; }
 bool probe_grid(constant Camera &c) { return runtime_features ? c.grid.w>0 : has_probes; }
+float probe_weight(constant Camera &c, float3 pos, float3 n) {
+    if (!probe_grid(c)) return 0.f;
+    float3 coord = (pos - c.lattice.xyz) / c.lattice.w + .16f * n;
+    float3 upper = max(float3(0.f), c.grid.xyz - 1.f);
+    float3 clamped = clamp(coord, float3(0.f), upper);
+    return 1.f - smoothstep(.5f, 1.5f, length(coord - clamped));
+}
+uint lamp_ignore(device const Object &lamp) {
+    float k = lamp.finish.w;
+    return (k == 1 || k == 2 || k == 3 || k == 7 || k == 8) ? uint(lamp.cone.w) : 0u;
+}
 bool key_light(constant Camera &c) { return runtime_features ? c.tuning.w>0 : has_sun; }
 bool winsorize(constant Camera &c) { return runtime_features ? c.limits.x>0 : has_knee; }
 constant float pi = M_PI_F;

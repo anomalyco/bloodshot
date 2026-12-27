@@ -162,6 +162,9 @@ bool bs_material_validate(const BsObject *o, char *reason, size_t cap) {
             return bs_mat_fail(reason, cap,
                 "point_light cone inner_cos=%g, outer_cos=%g must satisfy outer_cos < inner_cos <= 1", o->cone.x, o->cone.y);
     }
+    if ((kind == BS_DRAW_SOFTBOX || kind == BS_DRAW_STUDIO_LIGHT ||
+         kind == BS_DRAW_DIFFUSER || kind == BS_DRAW_SILK) && !bs_integer(o->cone.w, 0, 255))
+        return bs_mat_fail(reason, cap, "panel_light ignore=%g out of integer [0, 255]", o->cone.w);
     if (kind == 6 && !(o->cone.x > 0 && o->cone.x <= 1))
         return bs_mat_fail(reason, cap, "directional cos(radius)=%g out of (0, 1]", o->cone.x);
     if (!(fabsf(o->optic.x) <= 1))
