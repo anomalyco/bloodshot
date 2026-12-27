@@ -46,7 +46,7 @@ static bool step(BsImpactSim *s, char *err) {
 
 static double test(float height,char *err) {
     BsImpactSim s={0};
-    if (!bs_impact_init_region(&s,.35f,(simd_float3){33,height,33},6000,6000,false,err,1024)) return 0;
+    if (!bs_impact_init_region(&s,.35f,(simd_float3){33,height,33},6000,6000,err,1024)) return 0;
     for (int l=0;l<2;l++) {
         BsImpactGrid *g=s.grid+l;
         BsSparseVol *v=&g->vol;

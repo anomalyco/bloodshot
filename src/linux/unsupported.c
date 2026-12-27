@@ -92,3 +92,9 @@ uint64_t bloodshot_pathtrace_pick(const float *, uint64_t, const uint32_t *, uin
                                   uint32_t, uint32_t, uint32_t, uint32_t, float *, uint64_t) {
   return 0u;
 }
+
+// Shared by Linux and Windows. Return the byte count of the diagnostic.
+uint64_t bloodshot_liquid_step(const float *, uint64_t, const float *, uint64_t,
+                               float *, uint64_t, double *, uint64_t, uint8_t *err, uint64_t cap) {
+    return bs_err_copy("Sparse GPU liquid requires Metal on macOS", 64, err, cap);
+}

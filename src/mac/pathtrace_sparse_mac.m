@@ -17,7 +17,13 @@ enum {
 enum { SpZero = 1, SpUpd = 2, SpDot = 4, SpProl = 8, SpInit = 16 };
 enum { SpBindFirst = 1, SpBindCount = 29, SpSrcIndex = 30 };
 
-static id<MTLComputePipelineState> g_sp[2][SpKCount];
+typedef enum { GasGrid, ImpactGrid, LiquidGrid, GridCount } SparseVariant;
+static id<MTLComputePipelineState> g_sp[GridCount][SpKCount];
+
+static SparseVariant sp_variant(const BsSpUni *u) {
+    if (u->flags & BsSpLiquid) return LiquidGrid;
+    return (u->flags & 4u) ? ImpactGrid : GasGrid;
+}
 
 NSString *bs_sparse_bricks_msl(void) {
     static const char k_bricks[] = {
@@ -45,7 +51,7 @@ static NSString *sp_msl(void) {
     return s;
 }
 
-static bool sp_pipes(bool impact, char *err, size_t cap) {
+static bool sp_pipes(SparseVariant variant, char *err, size_t cap) {
     static NSString *const names[SpKCount] = {
         @"sp_scan_local", @"sp_scan_blocks", @"sp_scan_apply", @"sp_build_nbr", @"sp_flag_pages",
         @"sp_migrate", @"sp_export", @"mg_coef", @"mg_smooth", @"mg_restrict",
@@ -53,11 +59,12 @@ static bool sp_pipes(bool impact, char *err, size_t cap) {
         @"sp_stats", @"mac_adv_scalar", @"mac_mid", @"mac_adv_vel", @"mac_rhs", @"mac_grad",
         @"sp_sum2", @"sp_center"
     };
-    if (g_sp[impact][SpKCount - 1]) return true;
+    if (g_sp[variant][SpKCount - 1]) return true;
     // Keep the stock density expression in a separate library. Even an
     // untaken obstacle branch can change fused FP32 arithmetic in MGPCG.
     NSString *src = sp_msl();
-    if (impact) src = [@"#define BS_D3_IMPACT 1\n" stringByAppendingString:src];
+    if (variant == LiquidGrid) src = [@"#define BS_D3_LIQUID 1\n" stringByAppendingString:src];
+    if (variant == ImpactGrid) src = [@"#define BS_D3_IMPACT 1\n" stringByAppendingString:src];
     for (int i = 0; i < SpKCount; ++i) {
         id<MTLComputePipelineState> ps = bs_metal_compile_pipeline(src, names[i], err, cap);
         if (!ps) return false;
@@ -65,13 +72,17 @@ static bool sp_pipes(bool impact, char *err, size_t cap) {
             bs_err_set(err, cap, "AetherVol D3: a sparse kernel cannot run 256 threads per brick");
             return false;
         }
-        g_sp[impact][i] = ps;
+        g_sp[variant][i] = ps;
     }
     return true;
 }
 
 bool bs_sparse_prepare_impact(char *err, size_t cap) {
-    @synchronized (bs_metal_device()) { return sp_pipes(true,err,cap); }
+    @synchronized (bs_metal_device()) { return sp_pipes(ImpactGrid,err,cap); }
+}
+
+bool bs_sparse_prepare_liquid(char *err, size_t cap) {
+    @synchronized (bs_metal_device()) { return sp_pipes(LiquidGrid, err, cap); }
 }
 
 static id<MTLBuffer> sp_buf(BsSparseVol *v, uint64_t len) {
@@ -128,7 +139,7 @@ void bs_sparse_bind(id<MTLComputeCommandEncoder> ce, const BsSparseVol *v) {
 
 static void sp_fixed(id<MTLComputeCommandEncoder> ce, int k, const BsSpUni *u, NSUInteger threads) {
     if (threads == 0) return;
-    [ce setComputePipelineState:g_sp[(u->flags & 4u) != 0u][k]];
+    [ce setComputePipelineState:g_sp[sp_variant(u)][k]];
     [ce setBytes:u length:sizeof(*u) atIndex:0];
     [ce dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads < 256 ? threads : 256, 1, 1)];
 }
@@ -139,7 +150,7 @@ void bs_sparse_dispatch(id<MTLComputeCommandEncoder> ce, id<MTLBuffer> blk, uint
 }
 
 static void sp_go(id<MTLComputeCommandEncoder> ce, id<MTLBuffer> blk, int k, const BsSpUni *u, uint32_t shift) {
-    [ce setComputePipelineState:g_sp[(u->flags & 4u) != 0u][k]];
+    [ce setComputePipelineState:g_sp[sp_variant(u)][k]];
     [ce setBytes:u length:sizeof(*u) atIndex:0];
     bs_sparse_dispatch(ce, blk, shift);
 }
@@ -154,7 +165,7 @@ bool bs_sparse_vol_init(BsSparseVol *v, uint32_t nx, uint32_t ny, uint32_t nz, u
         return false;
     }
     @synchronized (bs_metal_device()) {
-        if (!sp_pipes(false, err, err_cap)) return false;
+        if (!sp_pipes(GasGrid, err, err_cap)) return false;
     }
     v->dim[0] = nx;
     v->dim[1] = ny;
@@ -231,6 +242,13 @@ bool bs_sparse_vol_sync(BsSparseVol *v, char *err, size_t err_cap) {
     return true;
 }
 
+void bs_sparse_assign_pages(id<MTLComputeCommandEncoder> ce, const BsSparseVol *v, BsSpUni u) {
+    sp_fixed(ce, SpScanLocal, &u, ((NSUInteger)v->npages + 255) / 256 * 256);
+    sp_fixed(ce, SpScanBlocks, &u, 1);
+    sp_fixed(ce, SpScanApply, &u, v->npages);
+    sp_go(ce, v->blk, SpBuildNbr, &u, 0);
+}
+
 bool bs_sparse_encode_activate(BsSparseVol *v, id<MTLCommandBuffer> cb, const uint8_t *mask,
                                float thresh, bool prepared, char *err, size_t err_cap) {
     BsSpUni u = bs_sparse_uniform(v, NULL);
@@ -253,10 +271,7 @@ bool bs_sparse_encode_activate(BsSparseVol *v, id<MTLCommandBuffer> cb, const ui
     if (!ce) return false;
     bs_sparse_bind(ce, v);
     if (!mask && !prepared) sp_go(ce, v->blk, SpFlagPages, &u, 8);
-    sp_fixed(ce, SpScanLocal, &u, ((NSUInteger)v->npages + 255) / 256 * 256);
-    sp_fixed(ce, SpScanBlocks, &u, 1);
-    sp_fixed(ce, SpScanApply, &u, v->npages);
-    sp_go(ce, v->blk, SpBuildNbr, &u, 0);
+    bs_sparse_assign_pages(ce,v,u);
     static const BsSpField carried[] = { BsSpU0, BsSpV0, BsSpW0, BsSpPhi, BsSpS0, BsSpT0 };
     for (size_t i = 0; i < (v->impact ? 4 : sizeof(carried) / sizeof(carried[0])); ++i) {
         BsSpField k = carried[i];
@@ -349,6 +364,34 @@ void bs_sparse_project(id<MTLComputeCommandEncoder> ce, const BsSparseVol *v, Bs
     }
     sp_go(ce, blk, SpGrad, &u, 9);
     if (p->want_stats) sp_go(ce, blk, SpStats, &u, 8);
+}
+
+// Liquid supplies the fine operator in binding 12 and the RHS in 15.
+// Use the same symmetric V-cycle and fixed-order PCG reductions. An
+// explicit update gives a residual test after each iteration, even mid-batch.
+void bs_sparse_liquid_solve(id<MTLComputeCommandEncoder> ce, const BsSparseVol *v,
+                            BsSpUni u, bool first, uint32_t iterations) {
+    id<MTLBuffer> blk = v->blk;
+    BsSpUni r = u;
+    if (first) {
+        for (uint32_t l = 1; l <= 3; ++l) {
+            BsSpUni c = u;
+            c.level = l;
+            sp_go(ce, blk, SpCoef, &c, 9 - 3 * l);
+        }
+        sp_vcycle(ce, blk, u, SpZero | SpInit, 1);
+        r.mode = 1;
+        sp_fixed(ce, SpReduce, &r, 256);
+    }
+    for (uint32_t i = 0; i < iterations; ++i) {
+        sp_go(ce, blk, SpApplyDot, &u, 8);
+        r.mode = 0;
+        sp_fixed(ce, SpReduce, &r, 256);
+        sp_go(ce, blk, SpUpdXr, &u, 9);
+        sp_vcycle(ce, blk, u, SpZero, 1);
+        r.mode = 2;
+        sp_fixed(ce, SpReduce, &r, 256);
+    }
 }
 
 bool bs_sparse_encode_step(BsSparseVol *v, id<MTLCommandBuffer> cb, const BsSparseParams *p,

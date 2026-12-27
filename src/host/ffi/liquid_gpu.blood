@@ -1,0 +1,116 @@
+/// Sparse Metal APIC. The caller owns the particles, so checkpoints need no
+/// native handles. The host builds a fresh grid each substep, with no dense
+/// `LiquidWorld` allocation and no hidden state between calls.
+namespace bloodshot
+
+/// Peak resident Metal buffer lengths and solver diagnostics across substeps.
+/// `liquid_cells` refers to the last pressure projection. Speeds are in m/s,
+/// `max_div` is the measured post-projection divergence in 1/s.
+@derive(Copy)
+pub struct GpuLiquidStats {
+    pub active_bricks: u32
+    pub buffer_bytes: u64
+    pub peak_pressure_pa: f32
+    pub liquid_cells: u32
+    pub substeps: u32
+    pub pressure_iters: u32
+    pub max_div: f32
+    pub max_speed: f32
+}
+
+priv fn wall_bit(closed: bool, bit: u32) -> u32 {
+    if closed { bit } else { 0 }
+}
+
+priv fn pack_obstacle(c: LiquidCollider, mut data: Vec<f32>) fails { Error } {
+    let (tag, args) = match c.shape {
+        .Box { half } => (0.0f32, [half.x, half.y, half.z, 0.0f32])
+        .Sphere { radius } => (1.0f32, [radius, 0.0f32, 0.0f32, 0.0f32])
+        .Cylinder { radius, half_height } => (2.0f32, [radius, half_height, 0.0f32, 0.0f32])
+        .HollowCylinder { inner_radius, wall, height, floor_thickness } =>
+            (3.0f32, [inner_radius, wall, height, floor_thickness])
+        .Plane { normal, offset } => (4.0f32, [normal.x, normal.y, normal.z, offset])
+        .Sdf { .. } => fail Error { kind: .Host, detail: "Metal liquid requires analytic colliders" }
+    }
+    let q = c.rot.normalized()
+    for value in [
+        c.pos.x, c.pos.y, c.pos.z, tag, q.x, q.y, q.z, q.w,
+        c.linear_vel.x, c.linear_vel.y, c.linear_vel.z, c.friction,
+        c.angular_vel.x, c.angular_vel.y, c.angular_vel.z, 0.0f32,
+        args[0], args[1], args[2], args[3],
+    ] { data.push(value) }
+}
+
+/// Advance a full particle set by `dt` seconds on Metal (2..512 cells per
+/// axis). Use the same SI units, staggered grid and affine rows as `LiquidWorld`.
+/// The caller supplies collider poses at the start of each step. Particle order
+/// and mass are preserved except for outflow through open faces. Failure leaves
+/// the input untouched, including when Metal is unavailable.
+///
+/// This path always keeps the bulk particles. Seeding, sheet maintenance,
+/// Eulerian interior advection and two-way impulse logging belong to `LiquidWorld`.
+/// Tension uses a capillary-limited explicit pressure jump; Newtonian viscosity
+/// uses a stability-limited diffusion step. Pressure tolerance is in 1/s.
+pub fn step_liquid_gpu(
+    mut particles: Vec<ApicParticle>, config: LiquidConfig, colliders: [LiquidCollider], dt: f32,
+) -> GpuLiquidStats needs { Host } fails { Error } {
+    if !(config.viscosity_model is .Newtonian) || config.implicit_tension || config.adhesion != 0.0 {
+        fail Error { kind: .Host, detail: "Metal liquid requires Newtonian viscosity, explicit tension and zero adhesion" }
+    }
+    if particles.len() > config.max_particles || particles.len() > 0x0fff_ffff {
+        fail Error { kind: .Host, detail: "Metal liquid particle capacity exceeded" }
+    }
+    let solids = Vec.with_capacity<f32>(colliders.len() * 20)
+    for c in colliders { pack_obstacle(c, mut solids)? }
+    let w = config.walls
+    let mask = wall_bit(w.neg_x, 1) | wall_bit(w.pos_x, 2) | wall_bit(w.neg_y, 4)
+        | wall_bit(w.pos_y, 8) | wall_bit(w.neg_z, 16) | wall_bit(w.pos_z, 32)
+    let o = config.origin
+    let g = config.gravity
+    let radius = liquid_radius_cells(config.particles_per_axis)
+    let params = [
+        config.nx.to_f32(), config.ny.to_f32(), config.nz.to_f32(), mask.to_f32(),
+        o.x, o.y, o.z, config.dx, g.x, g.y, g.z, config.density,
+        config.surface_tension, radius, config.flip_blend, config.viscosity,
+        dt, config.cfl, config.max_substeps.to_f32(), config.extrapolate_layers.to_f32(),
+        config.pressure_tol, config.max_pressure_iters.to_f32(), if config.use_apic { 1.0f32 } else { 0.0f32 }, config.wall_no_slip,
+        config.contact_angle_rad,
+    ]
+    // V3 has no C layout promise. Pack exactly 16 floats per particle.
+    let count = particles.len()
+    let packet = Vec.with_capacity<f32>(count * 16)
+    for p in particles {
+        for v in [p.pos, p.vel, p.c_x, p.c_y, p.c_z] {
+            packet.push(v.x)
+            packet.push(v.y)
+            packet.push(v.z)
+        }
+        packet.push(p.mass)
+    }
+    let data = packet.items.slice_mut(0, count * 16)
+    let stats: [f64; 9] = [0.0; 9]
+    let error: [u8; 1024] = [0; 1024]
+    let n = Host.liquid_step(params, solids.view_of(), mut data, mut stats, mut error)
+    if n > 0 {
+        fail Error { kind: .Host, detail: std.text.from_utf8_lossy(error[0..n]) }
+    }
+    let kept = stats[8].to_u64()
+    for i in 0..kept {
+        let j = i * 16
+        particles[i] = ApicParticle {
+            pos: v3(data[j], data[j+1], data[j+2]),
+            vel: v3(data[j+3], data[j+4], data[j+5]),
+            c_x: v3(data[j+6], data[j+7], data[j+8]),
+            c_y: v3(data[j+9], data[j+10], data[j+11]),
+            c_z: v3(data[j+12], data[j+13], data[j+14]),
+            mass: data[j+15],
+        }
+    }
+    particles.truncate(kept)
+    GpuLiquidStats {
+        active_bricks: stats[0].to_u32(), buffer_bytes: stats[1].to_u64(),
+        peak_pressure_pa: stats[2].to_f32(), liquid_cells: stats[3].to_u32(),
+        substeps: stats[4].to_u32(), pressure_iters: stats[5].to_u32(),
+        max_div: stats[6].to_f32(), max_speed: stats[7].to_f32(),
+    }
+}

@@ -77,15 +77,15 @@ typedef struct {
     double gpu_ms;
 } BsImpactStats;
 
-// Pass .35 or .30. Zero capacities select the film pools. Allocates the two grids and
-// stamps the pad proxy when pad is true. For a surveyed proxy pass false then stamp it.
+// Pass .35 or .30. Zero capacities select the film pools. Both grids start empty.
+// Supply the scene geometry with bs_impact_stamp_mesh.
 // Static solids must be supplied before the first encode. Ground is always a -Y wall.
 #pragma GCC visibility push(hidden)
 bool bs_impact_init(BsImpactSim *s, float pitch, uint32_t near_cap, uint32_t far_cap,
-                    bool pad, char *err, size_t cap);
+                    char *err, size_t cap);
 // A smaller fine patch retains the same exterior and conservative flux interface.
 bool bs_impact_init_region(BsImpactSim *s, float pitch, simd_float3 extent, uint32_t near_cap,
-                           uint32_t far_cap, bool pad, char *err, size_t cap);
+                           uint32_t far_cap, char *err, size_t cap);
 void bs_impact_release(BsImpactSim *s);
 bool bs_impact_stamp_mesh(BsImpactSim *s, const BsImpactSolid *mesh, size_t count);
 

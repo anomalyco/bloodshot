@@ -115,6 +115,13 @@ NSString *bs_sparse_bricks_msl(void);
 void bs_sparse_bind(id<MTLComputeCommandEncoder> ce, const BsSparseVol *v);
 BsSpUni bs_sparse_uniform(const BsSparseVol *v, const BsSparseParams *p);
 void bs_sparse_dispatch(id<MTLComputeCommandEncoder> ce, id<MTLBuffer> blk, uint32_t shift);
+// Scan prepared flags and build the neighbour table. A fresh liquid grid
+// needs no copy of the old topology or migration of previous fields.
+void bs_sparse_assign_pages(id<MTLComputeCommandEncoder> ce, const BsSparseVol *v, BsSpUni u);
+enum { BsSpLiquid = 8u };
+bool bs_sparse_prepare_liquid(char *err, size_t cap);
+void bs_sparse_liquid_solve(id<MTLComputeCommandEncoder> ce, const BsSparseVol *v,
+                            BsSpUni u, bool first, uint32_t iterations);
 bool bs_sparse_prepare_impact(char *err, size_t cap);
 void bs_sparse_project(id<MTLComputeCommandEncoder> ce, const BsSparseVol *v, BsSpUni u,
                        const BsSparseParams *p);

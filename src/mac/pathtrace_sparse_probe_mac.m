@@ -201,7 +201,7 @@ static bool sp_corner(BsImpactSim *s, double *out, char *e, size_t cap) {
 
 static bool sp_interface(double *out, char *e, size_t cap) {
     BsImpactSim s={0};
-    if (!bs_impact_init(&s,.35f,5000,1200,false,e,cap)) return false;
+    if (!bs_impact_init(&s,.35f,5000,1200,e,cap)) return false;
     BsImpactSolid obstacles[]={
         {.shape=BsImpactBox,.a={4,0,-1},.b={5,5,1}},
         {.shape=BsImpactTriangle,.a={-5,1,-1},.b={-5,1,1},.c={-5,5,0}},
@@ -284,6 +284,130 @@ BLOODSHOT_EXPORT uint64_t bloodshot_sparse_interface(double *out, uint64_t n) {
         fprintf(stderr,"D3 interface probe: %s\n",err);
     }
     return 0;
+}
+
+// Test-only bridge. Hash the complete live state in slot order, and sample three
+// shutter times from a pair whose page maps were captured on different steps.
+static uint64_t digest(uint64_t h, id<MTLBuffer> buf, size_t len) {
+    const uint8_t *p=buf.contents;
+    for (size_t i=0;i<len;++i) h=(h^p[i])*1099511628211ull;
+    return h;
+}
+static uint64_t replay_hash(const BsImpactSim *s) {
+    uint64_t h=14695981039346656037ull;
+    for (int k=0;k<2;++k) {
+        const BsImpactGrid *g=s->grid+k;
+        const BsSparseVol *v=&g->vol;
+        uint64_t count=v->nbricks*512ull;
+        h=digest(h,v->page,v->page.length);
+        for (int i=0;i<3;++i) h=digest(h,v->f[i],4*count);
+        h=digest(h,v->f[BsSpPhi],4*count);
+        h=digest(h,g->q,16*count);
+        h=digest(h,g->view.optics[1],sizeof(BsSparseOptic)*count);
+        h=digest(h,g->view.majorant,g->view.majorant.length);
+    }
+    return h;
+}
+
+static bool stamp_probe_solids(BsImpactSim *s) {
+    // Plate on its concrete foundation; 7.5 m water header under the open OLM.
+    // The 6 splayed legs and 32 m tower offset use the study's South Bay transform.
+    BsImpactSolid pad[24] = {
+        {.shape=BsImpactCylinder, .a={0,-1,0}, .b={0,.22,0}, .radius=9.5},
+        {.shape=BsImpactCylinder, .a={0,.22,0}, .b={0,.62,0}, .radius=8},
+        {.shape=BsImpactCylinder, .a={0,12.0,0}, .b={0,12.5,0}, .radius=7.8, .inner=7.2},
+        {.shape=BsImpactCylinder, .a={0,13.0,0}, .b={0,16.8,0}, .radius=12, .inner=5.6},
+        {.shape=BsImpactBox, .a={-29,-1,16}, .b={-9,8,36}},
+    };
+    size_t n=5;
+    for (int i=-1; i<=1; ++i) for (int sign=-1; sign<=1; sign+=2) {
+        simd_float3 cross = (simd_float3){-.206f,0,-.979f}*(6.8f*i), along = (simd_float3){.979f,0,-.206f}*sign;
+        simd_float3 foot = cross + 14.8f*along + (simd_float3){0,1.15f,0};
+        simd_float3 tip = cross + 9.4f*along + (simd_float3){0,13.1f,0};
+        pad[n++] = (BsImpactSolid){.shape=BsImpactCylinder,.a=foot,.b=tip,.radius=1.08f};
+        pad[n++] = (BsImpactSolid){.shape=BsImpactBox,.a=foot-1.6f,.b=foot+(simd_float3){1.6f,.7f,1.6f}};
+    }
+    for (int k=0; k<4; ++k) {
+        simd_float3 p = {-18.81f+((k&1)?7:-7),7,25.89f+((k&2)?7:-7)};
+        pad[n++] = (BsImpactSolid){.shape=BsImpactBox,.a=p-1,.b=p+(simd_float3){1,27,1}};
+    }
+    return bs_impact_stamp_mesh(s,pad,n);
+}
+
+static bool im_probe(float throttle, float spray, double *out, uint64_t *hash, char *err, size_t cap) {
+    BsImpactSim s={0};
+    if (!bs_impact_init(&s,.35f,6200,1700,err,cap) || !stamp_probe_solids(&s)) return false;
+    BsImpactState p={.nozzle_origin={0,17.8f,0},.nozzle_axis={0,-1,0},.nozzle_radius=.46f,
+        .thrust_throttle=throttle,.deluge_flow=spray,.mass_flux=980,.jet_speed=180,.jet_temp_k=1200,
+        .water_temp_k=293,.ambient_temp_k=299,.ambient_rh=.84f,.dt_s=1.f/60,.seed=11,
+        .spray_speed=25,.confinement=2,.nozzle_back_radius=4.5f,.nozzle_back_offset=1.54f};
+    BsImpactStats st;
+    enum { Frames=24, N=160*96 };
+    id<MTLBuffer> probe[3];
+    for (int f=0;f<Frames;++f) @autoreleasepool {
+        p.sim_time_s=(f+.5f)*p.dt_s;
+        bool resume=false;
+        do {
+            id<MTLCommandBuffer> cb=[bs_metal_queue() commandBuffer];
+            if (!bs_impact_encode(&s,cb,&p,resume?1:(throttle>0?5:1),resume,err,cap)) return false;
+            [cb commit];
+            if (!bs_impact_readback(&s,&st,err,cap) || st.steps[0]>192) return false;
+            resume=true;
+        } while (!st.complete);
+        out[0]=fmax(out[0],st.max_cfl);
+        if (f!=Frames/2 && f+1!=Frames) continue;
+        id<MTLCommandBuffer> cb=[bs_metal_queue() commandBuffer];
+        if (!bs_impact_capture(&s,cb,f+1==Frames,err,cap)) return false;
+        if (f+1==Frames) for (int j=0;j<3;++j) {
+            probe[j]=[bs_metal_device() newBufferWithLength:16*N options:MTLResourceStorageModeShared];
+            if (!bs_impact_downsample_to_dense3d(&s,cb,probe[j],(simd_uint3){160,96,1},(simd_float3){-28,0,.12f},
+                                                 (simd_float3){28,33.6f,.12f},.5f*j,err,cap)) return false;
+        }
+        [cb commit];
+        if (!bs_impact_readback(&s,&st,err,cap)) return false;
+    }
+    BsImpactBalance b;
+    if (!bs_impact_balance(&s,&p,&b)) return false;
+    out[1]=b.momentum;
+    out[2]=b.wall_speed; out[3]=b.wall_faces;
+    out[4]=b.wall_jet; out[5]=b.upward; out[6]=fmin(b.roll_left,b.roll_right);
+    out[7]=b.core_k; out[8]=b.hot_liquid; out[9]=b.mixing_sigma;
+    out[10]=fabs(b.water-b.water_initial+b.water_out-b.water_in)/fmax(1,b.water_in);
+    out[11]=fabs(b.enthalpy-b.enthalpy_initial+b.enthalpy_out-b.enthalpy_in)/fmax(1,fabs(b.enthalpy_in));
+    out[12]=b.residual;
+    out[13]=b.water_in;
+    const simd_float4 *a=probe[0].contents, *mid=probe[1].contents, *z=probe[2].contents;
+    for (int i=0;i<N;++i) {
+        if (!bs_impact_valid3(mid[i].xyz) || mid[i].x<0) return false;
+        out[14]=fmax(out[14],fabs(.5*(a[i].x+z[i].x)-mid[i].x)/fmax(1,mid[i].x));
+        out[15]=fmax(out[15],fabs(z[i].x-a[i].x));
+    }
+    *hash=replay_hash(&s);
+    printf("Impact thr=%.0f spray=%.0f CFL=%.4g P=%.6g wall=%.6g/%llu radial=%.5g up=%.5g curl=%.5g roll=%.4g/%.4g "
+           "core=%.5g K hotLiquid=%.4g mix=%.4g H2O=%.7g kg residuals(w,H,div)=%.4g,%.4g,%.4g "
+           "shutter=%.4g delta=%.5g replay=%016llx\n",throttle,spray,out[0],b.momentum,b.wall_speed,
+           b.wall_faces,b.wall_jet,b.upward,b.curl_max,b.roll_left,b.roll_right,b.core_k,b.hot_liquid,b.mixing_sigma,b.water_in,
+           out[10],out[11],b.residual,out[14],out[15],*hash);
+    bs_impact_release(&s);
+    return true;
+}
+BLOODSHOT_EXPORT uint64_t bloodshot_impact_probe(double *out, uint64_t n) {
+    if (!out || n<19) return 0;
+    memset(out,0,19*sizeof(double));
+    uint64_t previous=0;
+    for (int j=0;j<4;++j) @autoreleasepool {
+        double m[16]={0};
+        char err[BS_ERROR_CAP]={0};
+        uint64_t hash=0;
+        if (!im_probe(j>0,j>=2?1800:0,m,&hash,err,sizeof err)) {
+            fprintf(stderr,"Impact proof: %s\n",err);
+            return 0;
+        }
+        if (j<2) out[16+j]=m[1];
+        else if (j==2) { memcpy(out,m,sizeof m); previous=hash; }
+        else out[18]=hash==previous;
+    }
+    return 1;
 }
 
 #pragma GCC visibility pop

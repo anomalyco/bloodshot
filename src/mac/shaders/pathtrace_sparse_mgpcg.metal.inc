@@ -35,6 +35,38 @@ inline uint sp_parent(uint n, uint ln) {
     return ((n >> (3u * ln)) << (3u * ln - 3u)) | sp_local(lc >> 1, ln - 1u);
 }
 
+// xyz are the three negative face apertures between wet cells. Keep the
+// one-sided Dirichlet term separate in w at *every* level. Restricting a
+// sealed region then sums exact zeros instead of subtracting two large
+// nearly equal diagonals. A negative w marks an inactive fine cell.
+#ifdef BS_D3_LIQUID
+inline float3 sp_l0_row(constant SpUni &u, device const uchar *, device const uint *nbr,
+                        device const float *sm, device const float *x,
+                        uint slot, uint3 lc, float, bool want_off, device const float *pc = nullptr) {
+    device const float4 *a = (device const float4 *)sm;
+    uint i = (slot << 9) | sp_local(lc, 3u);
+    float4 c = a[i];
+    if (c.w < 0.0f) return float3(0.0f);
+    float diag = c.w, off = 0.0f, ax = 0.0f;
+    float xi = want_off ? x[i] : 0.0f;
+    for (uint d = 0; d < 6; ++d) {
+        uint j = sp_nbr_cell(nbr, slot, lc, 3u, d);
+        if (j >= SP_CODE) continue;
+        float w = (d & 1) ? a[j][d >> 1] : c[d >> 1];
+        diag += w;
+        if (want_off) {
+            float xj = pc ? x[j] + u.omega_c * pc[sp_parent(j, 3u)] : x[j];
+            off += w * xj;
+            ax += w * (xi - xj);
+        }
+    }
+    return float3(diag, off, ax + c.w * xi);
+}
+inline float4 sp_l0_coef(constant SpUni &, device const uchar *, device const uint *,
+                         device const float *sm, uint slot, uint3 lc) {
+    return max(((device const float4 *)sm)[(slot << 9) | sp_local(lc, 3u)], 0.0f);
+}
+#else
 // Level-0 row: (diagonal, sum beta_n x_n, (A x)_i). Dirichlet faces add 1/rho_i to the diagonal
 // only. (A x)_i is summed as beta (x_i - x_n) so a large closed-box pressure offset cannot cancel.
 inline float3 sp_l0_row(constant SpUni &u, device const uchar *wall, device const uint *nbr,
@@ -83,11 +115,22 @@ inline float4 sp_l0_coef(constant SpUni &u, device const uchar *wall, device con
     return c;
 }
 
+#endif
+
 // Coarse row (levels 1..3); x and cf already offset to the level.
 inline float2 sp_lc_row(device const uint *nbr, device const float4 *cf, device const float *x,
                         uint slot, uint3 lc, uint ln, bool want_off, device const float *pc = nullptr, float om = 0.0f) {
     float4 c = cf[(slot << (3u * ln)) | sp_local(lc, ln)];
     float off = 0.0f;
+#ifdef BS_D3_LIQUID
+    for (uint d = 0u; d < 6u; ++d) {
+        uint n = sp_nbr_cell(nbr, slot, lc, ln, d);
+        if (n >= SP_CODE) continue;
+        float b = (d & 1u) ? cf[n][d >> 1] : c[d >> 1];
+        c.w += b;
+        if (want_off) off += b * (pc ? x[n] + om * pc[sp_parent(n, ln)] : x[n]);
+    }
+#else
     if (want_off) {
         for (uint d = 0u; d < 6u; ++d) {
             uint n = sp_nbr_cell(nbr, slot, lc, ln, d);
@@ -96,6 +139,7 @@ inline float2 sp_lc_row(device const uint *nbr, device const float4 *cf, device 
             off += b * (pc ? x[n] + om * pc[sp_parent(n, ln)] : x[n]);
         }
     }
+#endif
     return float2(c.w, off);
 }
 
@@ -121,7 +165,11 @@ kernel void mg_coef(constant SpUni &u [[buffer(0)]],
         if (o.y == 0u) acc.y += c.y; else inner += c.y;
         if (o.z == 0u) acc.z += c.z; else inner += c.z;
     }
+#ifndef BS_D3_LIQUID
     acc.w -= 2.0f * inner;
+#else
+    (void)inner;
+#endif
     cf[sp_loff(u, L) + gid] = acc;
 }
 
@@ -159,6 +207,16 @@ kernel void mg_smooth(constant SpUni &u [[buffer(0)]],
         if (u.mode & SP_DOT) {
             float s = sp_tg_sum(r[i] * zi + r[j] * z[j], tg, tid);
             if (tid == 0u) partial[slot] = s;
+#ifdef BS_D3_LIQUID
+            // The two halves together cover every fine residual exactly once.
+            float m = simd_max(max(abs(r[i]), abs(r[j])));
+            if ((tid & 31u) == 0u) tg[tid >> 5] = m;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                for (uint k = 0; k < 8; ++k) m = max(m, tg[k]);
+                partial[u.stride + slot] = m;
+            }
+#endif
         }
         return;
     }
@@ -248,7 +306,7 @@ kernel void pcg_apply_dot(constant SpUni &u [[buffer(0)]],
 // 1: rz = sum, beta = 0 (first direction); 2: beta = sum / rz, rz = sum; 3: scal[1] = the means
 // of the float2 partials of sp_sum2 (closed box).
 kernel void pcg_reduce(constant SpUni &u [[buffer(0)]],
-                     device const uint *live [[buffer(28)]], device const float *partial [[buffer(20)]],
+                       device uint *live [[buffer(28)]], device const float *partial [[buffer(20)]],
                        device float4 *scal [[buffer(21)]], uint tid [[thread_position_in_threadgroup]]) {
     threadgroup float tg[8];
     if (!live[0]) return;
@@ -266,6 +324,24 @@ kernel void pcg_reduce(constant SpUni &u [[buffer(0)]],
     for (uint i = tid; i < live[0]; i += 256u)
         acc += partial[i];
     float s = sp_tg_sum(acc, tg, tid);
+#ifdef BS_D3_LIQUID
+    // scal[2]: iterations, stopped, peak residual. Once converged the
+    // remaining indirect passes of this batch have zero threadgroups.
+    if (scal[2].y != 0.0f) return;
+    float m = 0.0f;
+    if (u.mode != 0u) {
+        for (uint i = tid; i < live[0]; i += 256u) m = max(m, partial[u.stride+i]);
+        m = simd_max(m);
+        if ((tid & 31u) == 0u) tg[tid >> 5] = m;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            for (uint k = 0; k < 8; ++k) m = max(m, tg[k]);
+            bool done = m <= u.thresh;
+            scal[2] = float4(scal[2].x + float(u.mode == 2u), float(done), m, 0.0f);
+            if (done) sp_dispatch_sizes(live, 0u);
+        }
+    }
+#endif
     if (tid != 0u) return;
     float4 q = scal[0];
     if (u.mode == 0u) q.y = s > 1e-30f ? q.x / s : 0.0f;
@@ -275,6 +351,9 @@ kernel void pcg_reduce(constant SpUni &u [[buffer(0)]],
         q.z = 0.0f;
     }
     else { q.z = q.x > 1e-30f ? s / q.x : 0.0f; q.x = s; }
+#ifdef BS_D3_LIQUID
+    if (u.mode == 2u) q.y = 0.0f; // already applied by pcg_update_xr
+#endif
     q.w = s;
     scal[0] = q;
 }
