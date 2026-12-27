@@ -102,6 +102,10 @@ blood run tools/linux_proof.blood
   shutter. Some effects and grades still use CPU passes. The custom stamp path
   translates the project's rectangular kernel subset to GLSL for `glslc`;
   it doesn't compile arbitrary Metal programs.
+* Under WSL2, set `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1` (or `true`) to
+  let the headless `wgpu-native` compute tracer see non-conformant Vulkan
+  adapters such as Mesa Dozen instead of only `llvmpipe`. It is off by default,
+  and non-conformant drivers may have missing or broken features.
 * `project preview` serves BGRA, PNG and JPEG over JSONL, and with
   `--engine metal` (macOS only) short silent pieces of video:
   `{"at":120,"frames":30,"out":"piece.mp4"}` writes fragmented 10-bit HEVC that

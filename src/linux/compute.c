@@ -32,6 +32,7 @@ static bool wait(Wait *w) {
   return w->ok;
 }
 #ifndef _WIN32
+#include "compute_instance.h"
 static void adapter(WGPURequestAdapterStatus st,WGPUAdapter a,WGPUStringView msg,void *ctx,void *) {
   Wait *w=ctx;
   w->adapter=a;
@@ -51,7 +52,9 @@ Compute *bs_compute(void) {
   static _Thread_local Compute g;
   if (g.device) { g.error[0]=0; return &g; }
   if (g.error[0]) return &g;
-  WGPUInstanceDescriptor desc=WGPU_INSTANCE_DESCRIPTOR_INIT;
+  WGPUInstanceDescriptor desc;
+  WGPUInstanceExtras extras;
+  bs_configure_compute_instance(&desc,&extras,getenv("WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER"));
   g.instance=wgpuCreateInstance(&desc);
   if (!g.instance) { strcpy(g.error,"cannot initialize wgpu"); return &g; }
   WGPURequestAdapterOptions options=WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
