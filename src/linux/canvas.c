@@ -520,6 +520,15 @@ uint64_t bloodshot_canvas_read_bgra(uint8_t *out, uint64_t n, uint32_t w,
                                                frame.params.seed));
 }
 
+uint64_t bloodshot_canvas_read_rgba16(uint8_t *out, uint64_t n, uint32_t w,
+                                      uint32_t h) {
+  (void)out;
+  (void)n;
+  (void)w;
+  (void)h;
+  return 0;
+}
+
 uint64_t bloodshot_canvas_read_preview(uint8_t *out, uint64_t n, uint32_t w,
                                           uint32_t h, uint32_t dw, uint32_t dh,
                                           uint32_t left, uint32_t top,

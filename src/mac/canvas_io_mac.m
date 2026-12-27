@@ -7,6 +7,7 @@
 #import "canvas_raster.h"
 #import "negative_exr.h"
 
+#include "../gpu/color_transfer_abi.h"
 #include <pthread.h>
 #include <string.h>
 
@@ -28,6 +29,109 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_read_preview(uint8_t *out, uint64_t l
 
 BLOODSHOT_EXPORT uint64_t bloodshot_canvas_read_bgra(uint8_t *out, uint64_t len, uint32_t w, uint32_t h) {
     return bloodshot_canvas_read_preview(out, len, w, h, w, h, 0, 0, w, h);
+}
+
+static inline uint16_t cv_unit_to_u16(float v) {
+    if (!(v > 0.0f)) return 0u;
+    if (v >= 1.0f) return 65535u;
+    return (uint16_t)(v * 65535.0f + 0.5f);
+}
+
+static inline void cv_store_u16_le(uint8_t *dst, uint16_t v) {
+    dst[0] = (uint8_t)(v & 0xFFu);
+    dst[1] = (uint8_t)(v >> 8);
+}
+
+// Unpremultiplies in linear light (no colour under alpha 0, matching film_444) and
+// encodes with the shared IEC 61966-2-1 sRGB OETF (matching film_bgra's sf_to_srgb).
+static inline void cv_encode_rgba16(uint8_t *dst, float r, float g, float b, float a) {
+    const float alpha = !(a > 0.0f) ? 0.0f : (a >= 1.0f ? 1.0f : a);
+    const uint16_t a16 = cv_unit_to_u16(alpha);
+    uint16_t r16 = 0u, g16 = 0u, b16 = 0u;
+    if (a16 > 0u) {
+        const float sr = alpha < 1.0f ? r / alpha : r;
+        const float sg = alpha < 1.0f ? g / alpha : g;
+        const float sb = alpha < 1.0f ? b / alpha : b;
+        r16 = cv_unit_to_u16(bs_lin_to_srgb(sr));
+        g16 = cv_unit_to_u16(bs_lin_to_srgb(sg));
+        b16 = cv_unit_to_u16(bs_lin_to_srgb(sb));
+    }
+    cv_store_u16_le(dst + 0, r16);
+    cv_store_u16_le(dst + 2, g16);
+    cv_store_u16_le(dst + 4, b16);
+    cv_store_u16_le(dst + 6, a16);
+}
+
+static bool cv_read_rgba16_locked(uint8_t *out, uint64_t len, uint32_t w, uint32_t h) {
+    char *err = bs_cv_err;
+    const size_t cap = sizeof(bs_cv_err);
+    if (!out || !w || !h || (uint64_t)w * h > len / 8u) {
+        bs_cv_fail("GPU canvas output RGBA16 slice too small");
+        return false;
+    }
+    if (g_replay.draw || g_cv.linear_receipt || !g_cv.film_ready || !bs_cv_completed_locked() ||
+        g_cv.width != w || g_cv.height != h || !bs_cv_submit_locked()) {
+        bs_cv_fail("GPU canvas has no completed 16-bit float frame to read");
+        return false;
+    }
+    id<MTLTexture> src = bs_film_finished(&g_cv);
+    if (!src || src.width != w || src.height != h) {
+        bs_cv_fail("GPU canvas float frame texture is unavailable");
+        return false;
+    }
+    const MTLPixelFormat fmt = src.pixelFormat;
+    const bool is_f32 = fmt == MTLPixelFormatRGBA32Float;
+    if (!is_f32 && fmt != MTLPixelFormatRGBA16Float) {
+        bs_cv_fail("GPU canvas float frame has an unsupported pixel format");
+        return false;
+    }
+    const NSUInteger bpp = is_f32 ? 16u : 8u;
+    const NSUInteger stride = (bpp * (NSUInteger)w + 255u) & ~(NSUInteger)255u;
+    if (stride == 0u || (uint64_t)h > UINT64_MAX / (uint64_t)stride) {
+        bs_cv_fail("GPU canvas RGBA16 readback size overflow");
+        return false;
+    }
+    id<MTLBuffer> stage = [bs_metal_device() newBufferWithLength:stride * (NSUInteger)h
+                                                         options:MTLResourceStorageModeShared];
+    if (!stage) {
+        bs_cv_fail("cannot allocate 16-bit float canvas readback");
+        return false;
+    }
+    id<MTLCommandBuffer> cb = [bs_metal_queue() commandBuffer];
+    id<MTLBlitCommandEncoder> blit = bs_metal_blit(cb, "float canvas RGBA16", err, cap);
+    if (!blit) return false;
+    [blit copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(w, h, 1) toBuffer:stage destinationOffset:0
+    destinationBytesPerRow:stride destinationBytesPerImage:0];
+    [blit endEncoding];
+    if (!bs_metal_finish(cb, "float canvas RGBA16 readback failed", err, cap)) return false;
+    const uint8_t *base = (const uint8_t *)stage.contents;
+    for (uint32_t y = 0; y < h; ++y) {
+        uint8_t *dst_row = out + (uint64_t)y * (uint64_t)w * 8u;
+        if (is_f32) {
+            const float *row = (const float *)(base + (NSUInteger)y * stride);
+            for (uint32_t x = 0; x < w; ++x) {
+                const size_t i = (size_t)x * 4u;
+                cv_encode_rgba16(dst_row + (size_t)x * 8u, row[i], row[i + 1], row[i + 2], row[i + 3]);
+            }
+        } else {
+            const _Float16 *row = (const _Float16 *)(base + (NSUInteger)y * stride);
+            for (uint32_t x = 0; x < w; ++x) {
+                const size_t i = (size_t)x * 4u;
+                cv_encode_rgba16(dst_row + (size_t)x * 8u, (float)row[i], (float)row[i + 1],
+                                 (float)row[i + 2], (float)row[i + 3]);
+            }
+        }
+    }
+    return true;
+}
+
+BLOODSHOT_EXPORT uint64_t bloodshot_canvas_read_rgba16(uint8_t *out, uint64_t len, uint32_t w, uint32_t h) {
+    pthread_mutex_lock(&bs_cv_mu);
+    bool ok = false;
+    @autoreleasepool { ok = cv_read_rgba16_locked(out, len, w, h); }
+    pthread_mutex_unlock(&bs_cv_mu);
+    return ok ? 1uLL : 0uLL;
 }
 
 // Snapshot the same shutter that just fed cinema.
