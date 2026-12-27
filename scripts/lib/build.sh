@@ -36,6 +36,12 @@ resolve_example() {
     exit 1
   fi
   if [[ "$file" == "$ROOT"/src/examples/*/*/main.blood ]]; then
+    local ex_rel="${file#"$ROOT"/src/examples/}"
+    local ex_rest="${ex_rel#*/}"
+    if [[ "${ex_rest#*/}" != "main.blood" ]]; then
+      echo "bloodshot: '$raw' is a subdirectory of a multi-file film, not a film root" >&2
+      exit 1
+    fi
     dir="${file%/main.blood}"
     base="${dir##*/}"
   fi

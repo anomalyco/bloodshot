@@ -3,10 +3,11 @@
 # Sourced by scripts/bloodshot.
 
 # Films live under src/examples/<group>/<film>.blood (single-file) or
-# src/examples/<group>/<film>/main.blood plus sibling *.blood helpers (multi-file),
-# under a short name no other film has.
+# src/examples/<group>/<film>/main.blood plus sibling or nested *.blood helpers
+# (multi-file, e.g. src/examples/<group>/<film>/<subdir>/*.blood), under a short
+# name no other film has.
 check_examples_layout() {
-  local bad=0 f g k rel rest film known dupes has_rec=0
+  local bad=0 f g k rel rest sub film known dupes has_rec=0
   while IFS= read -r f; do
     rel="${f#"$ROOT"/src/examples/}"
     if [[ "$rel" == */* ]]; then
@@ -14,18 +15,22 @@ check_examples_layout() {
       if [[ "$rest" != */* ]]; then
         continue
       fi
-      if [[ "${rest#*/}" != */* ]]; then
-        g="${rel%%/*}"
-        film="${rest%%/*}"
-        if [[ -f "$ROOT/src/examples/$g/$film/main.blood" ]]; then
-          continue
-        fi
+      g="${rel%%/*}"
+      film="${rest%%/*}"
+      sub="${rest#*/}"
+      if [[ ! -f "$ROOT/src/examples/$g/$film/main.blood" ]]; then
         echo "layout: src/examples/$g/$film/ is missing main.blood (required for multi-file films)" >&2
         bad=1
         continue
       fi
+      if [[ "$sub" == */main.blood ]]; then
+        echo "layout: ${f#"$ROOT"/}: main.blood belongs only at the film root src/examples/$g/$film/main.blood" >&2
+        bad=1
+        continue
+      fi
+      continue
     fi
-    echo "layout: ${f#"$ROOT"/} must sit in src/examples/<folder>/<film>.blood or src/examples/<folder>/<film>/*.blood (folders: ${EXAMPLE_GROUPS[*]})" >&2
+    echo "layout: ${f#"$ROOT"/} must sit in src/examples/<folder>/<film>.blood or src/examples/<folder>/<film>/**/*.blood (folders: ${EXAMPLE_GROUPS[*]})" >&2
     bad=1
   done < <(if [[ -d "$ROOT/src/examples" ]]; then find "$ROOT/src/examples" -type f -name '*.blood' | LC_ALL=C sort; fi)
   for f in "$ROOT"/src/examples/*/; do
@@ -50,6 +55,10 @@ check_examples_layout() {
       fi
       if compgen -G "$ROOT/src/examples/$g/*/*.blood" >/dev/null && ! grep -q -F "\"src/examples/$g/*/*.blood\"" "$ROOT/src/package.blood"; then
         echo "layout: the leaf batch in src/package.blood does not include \"src/examples/$g/*/*.blood\"" >&2
+        bad=1
+      fi
+      if [[ -d "$ROOT/src/examples/$g" ]] && [[ -n "$(find "$ROOT/src/examples/$g" -mindepth 3 -type f -name '*.blood' -print -quit)" ]]; then
+        echo "layout: nested film subdirectories under src/examples/$g/ require \"src/examples/**/*.blood\" in src/package.blood" >&2
         bad=1
       fi
     done
