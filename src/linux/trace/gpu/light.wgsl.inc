@@ -194,7 +194,8 @@ fn propose(p:vec3f,a:f32,b:f32,u:f32,last:bool,pilot:bool)->Light {
     if(pilot && m.finish.w==5.) {power=mix(power,m.emit.xyz,.5);}
     return Light(d,length0,power,panelPdf(id,d,length0)*point.w,lampHiddenField(m),none,0u,lampSpecScale(m));
 }
-struct Candidate { p:vec3f, d:vec3f, flux:vec3f, distance:f32, star:u32, skip:u32, }
+struct Split { total:vec3f, diff:vec3f, }
+struct Candidate { p:vec3f, d:vec3f, flux:vec3f, diff:vec3f, distance:f32, star:u32, skip:u32, }
 fn importance(flux:vec3f)->f32 {return (flux.x+flux.y+flux.z)*(1./3.);}
 fn evaluateCandidate(s:Surface,l:Closure,u:vec3f,last:bool,pilot:bool)->Candidate {
     var p=offset(s.point,s.geometric);
@@ -213,27 +214,30 @@ fn evaluateCandidate(s:Surface,l:Closure,u:vec3f,last:bool,pilot:bool)->Candidat
     if(probeW>0. && u.z<cam.envP) {e.matte*=1.-probeW;}
     let w=select(balance(light.pdf,e.pdf),1.,last || light.delta);
     var flux=light.power*((w/light.pdf)*(e.matte+e.spec));
+    var diff=light.power*((w/light.pdf)*e.matte);
     if(probeW>0. && u.z>=cam.envP && !last && !light.delta) {
-        flux=light.power*((mix(w,1.,probeW)*e.matte+w*e.spec)/light.pdf);
+        let wd=mix(w,1.,probeW);
+        diff=light.power*((wd/light.pdf)*e.matte);
+        flux=light.power*((wd*e.matte+w*e.spec)/light.pdf);
     }
-    return Candidate(p,light.d,flux,light.length,light.star,light.skip);
+    return Candidate(p,light.d,flux,diff,light.length,light.star,light.skip);
 }
 fn candidate(s:Surface,l:Closure,u:vec3f,last:bool)->Candidate {
     return evaluateCandidate(s,l,u,last,false);
 }
-fn connect(pick:Candidate,scale:f32,time:f32,key:u32,s:Surface,l:Closure)->vec3f {
-    if(peak(pick.flux)<=0.) {return vec3f(0);}
+fn connect(pick:Candidate,scale:f32,time:f32,key:u32,s:Surface,l:Closure)->Split {
+    if(peak(pick.flux)<=0.) {return Split();}
     let ray=Ray(pick.p,pick.d);
     var start=0.;
     if(hasFiber && l.fiber) {start=fiberExit(s,l.id,ray,time,pick.distance,2u);}
     var vis=vec3f(1);
     if(hasStar && pick.star!=none) {
         let h=traverse(ray,time,nearestShadow,start,far);
-        if(h.id!=pick.star) {return vec3f(0);}
+        if(h.id!=pick.star) {return Split();}
         vis*=coronaT(objects[pick.star],ray,h.t,key+4u);
     } else {vis=visibilityFrom(ray,pick.distance,time,start,pick.skip);}
-    if(peak(vis)<=0.) {return vec3f(0);}
+    if(peak(vis)<=0.) {return Split();}
     vis*=attenuation(pick.p,pick.d,pick.distance,key);
     if(hasFire) {vis*=soot(ray,pick.distance,time,random01(key+47u));}
-    return vis*pick.flux*scale;
+    return Split(vis*pick.flux*scale,vis*pick.diff*scale);
 }

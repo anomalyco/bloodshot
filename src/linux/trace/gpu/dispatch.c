@@ -250,7 +250,11 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,con
   Extras extra={0};
   err=pt_volume(g,b,w,&packet,&extra);
   if (err) return err;
-  size_t n=(size_t)rows*e->width*sizeof(Pixel);
+  // When denoising, keep Pixel at 96 bytes and store the glossy lobe plane
+  // right after the diffuse strip (pixels[i + width * rows]).
+  bool split=c[BS_CAM_DENOISE_PASSES]!=0;
+  size_t planes=split ? 2 : 1;
+  size_t n=(size_t)rows*e->width*planes*sizeof(Pixel);
   if (!bs_reserve(g,&b->result,n,WGPUBufferUsage_Storage|WGPUBufferUsage_CopySrc|WGPUBufferUsage_CopyDst) ||
       !bs_reserve(g,&b->read,n,WGPUBufferUsage_MapRead|WGPUBufferUsage_CopyDst))
     return "cannot allocate wgpu path pixels";
@@ -332,14 +336,17 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,con
 #endif
     }
     size_t size=(size_t)e->width*packet.rows;
-    if (ok) ok=bs_read(g,enc,b->result,b->read,out,size*sizeof(Pixel));
+    if (ok) ok=bs_read(g,enc,b->result,b->read,out,size*planes*sizeof(Pixel));
     if (enc) wgpuCommandEncoderRelease(enc);
     if (!bs_pop(g) || !ok) { err="wgpu path dispatch or readback failed"; break; }
     size_t offset=y*e->width;
     for (size_t j=0;j<size;j++) {
       const Pixel *p=out+j;
       if (!p->samples || p->samples>count) { err="incomplete wgpu path tile"; break; }
-      e->output[offset+j]=p->total;
+      if (split) {
+        if (e->glossy) { e->output[offset+j]=p->total; e->glossy[offset+j]=out[size+j].total; }
+        else e->output[offset+j]=p->total+out[size+j].total;
+      } else e->output[offset+j]=p->total;
       if (e->budget) {
         Guide *guide=e->guide+offset+j;
         if (guide->id!=p->id) { guide->id=UINT32_MAX-1; guide->tint=rgb(1); }
@@ -348,6 +355,7 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,con
     }
     if (err) break;
   }
+  if (!err && split && e->glossy) e->has_glossy=true;
   if (!err && getenv("BLOODSHOT_GPU_INFO")) {
     size_t table=b->nodes.capacity+b->indices.capacity+b->vertices.capacity+b->atlas.capacity;
     size_t allocated=sc->tables.size+b->batch.size+b->objects.size+b->result.size+b->read.size+b->aux.size;

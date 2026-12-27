@@ -35,10 +35,12 @@ static inline V valid_reflection(V ng,V v,V n) {
 
 static inline __attribute__((always_inline)) V path(
     bool simple,const Exposure *e,unsigned pixel,Ray r,Lens lens,float time,
-    Net n,const float *bg,Guide *g,unsigned count,float *meter) {
+    Net n,const float *bg,Guide *g,unsigned count,float *meter,V *diff_out) {
   const World *w=e->world;
   const float *c=w->c;
+  bool split=diff_out!=NULL;
   V sum=rgb(0),weight=rgb(1),last_gloss=rgb(0);
+  V diff=rgb(0),diff_part=rgb(0),sum_after_0=rgb(0);
   V fire_share=rgb(1);
   unsigned mask=Primary;
   float start=0;
@@ -155,6 +157,10 @@ static inline __attribute__((always_inline)) V path(
       V emitted=weight*flux*ratio;
       if (!depth && m->finish.w==4 && g->id!=PaneImage) *meter+=dot(emitted,v3(.6f,.32f,.08f));
       sum+=emitted;
+      if (split && depth==1 && (ss<1.f || ds<1.f) && peak(diff_part)>0) {
+        V dp=(diff_part*ds)/vmax(diff_part*ds+(rgb(1)-diff_part)*ss,rgb(1.e-10f));
+        diff+=emitted*dp; sum_after_0+=emitted;
+      }
       break;
     }
     if (terminal) break;
@@ -177,14 +183,20 @@ static inline __attribute__((always_inline)) V path(
     }
     if (m->pbr.y || o->canopy) {
       V em=s.emission;
+      float ss=1.f,ds=1.f;
       if (m->finish.w==-3) {
         if (pt_studio_backface(m,-r.d)) em=rgb(0);
         else {
-          float ds=pt_lamp_diffuse_scale(m);
-          if (m->lamp.w<1.f || ds<1.f) em*=rgb(ds)+(m->lamp.w-ds)*last_gloss;
+          ss=m->lamp.w; ds=pt_lamp_diffuse_scale(m);
+          if (ss<1.f || ds<1.f) em*=rgb(ds)+(ss-ds)*last_gloss;
         }
       }
-      sum+=weight*em;
+      V emitted=weight*em;
+      sum+=emitted;
+      if (split && depth==1 && (ss<1.f || ds<1.f) && peak(diff_part)>0) {
+        V dp=(diff_part*ds)/vmax(diff_part*ds+(rgb(1)-diff_part)*ss,rgb(1.e-10f));
+        diff+=emitted*dp; sum_after_0+=emitted;
+      }
     }
     if (m->finish.w==-3 && m->pbr.y) break;
     // One stratified ordinate partitions the continuation budget. Each
@@ -203,7 +215,7 @@ static inline __attribute__((always_inline)) V path(
           float ef=fuzz_ltc(hi(1.e-5f,sat(dot(-r.d,s.frame.z))),bound(m->surface.x,.01f,1.f)).z;
           ga=mix(ga,clip(m->fuzz.xyz),sat(sat(m->fuzz.w)*ef));
         }
-        g->tint=vmax(ga,rgb(.015f));
+        g->tint=vmax(ga,rgb(.002f));
       }
       g->rough=glass ? -.5f : s.rough;
       if (m->finish.w==0 && m->lamp.x>0) {
@@ -322,9 +334,13 @@ static inline __attribute__((always_inline)) V path(
     bool final_mis=depth>0 && depth+1==limit && has_direct && (l.ps+l.pc)>0 && probe_w<1.f && !w->fire;
     bool last=simple || (depth+1==limit && !final_mis);
     bool reuse=!simple && e->di && !depth && (!c[BS_CAM_HISTORY_COUNT] || s.metal<.75f);
-    V direct=reuse ? pt_reuse(e,pixel,&s,&l,h.t,time,n,last) : pt_direct(w,&s,&l,time,n,depth,last);
-    if (!simple && w->fire) direct+=pt_thermal(w,&s,&l,-r.d,n,depth,time,last);
+    bool primary_split=split && !depth && g->id!=PaneImage;
+    V d_direct=rgb(0),d_fire=rgb(0);
+    V *dd=primary_split ? &d_direct : NULL;
+    V direct=reuse ? pt_reuse(e,pixel,&s,&l,h.t,time,n,last,dd) : pt_direct(w,&s,&l,time,n,depth,last,dd);
+    if (!simple && w->fire) direct+=pt_thermal(w,&s,&l,-r.d,n,depth,time,last,primary_split ? &d_fire : NULL);
     sum+=weight*(1-water)*(direct+cached);
+    if (primary_split) diff+=weight*(1-water)*(d_direct+d_fire+cached);
     if (last) break;
     if (water>0) {
       float p=lo(.95f,hi(water,.56f*s.water));
@@ -352,6 +368,10 @@ static inline __attribute__((always_inline)) V path(
     if (w->fire) fire_share=pt_cone(&l,-r.d,d)*f.spec/vmax(rgb(1.e-12f),f.diffuse+f.spec);
     V total=f.diffuse+f.spec;
     last_gloss=f.spec/vmax(rgb(1.e-10f),total);
+    if (primary_split) {
+      diff_part=f.diffuse/vmax(rgb(1.e-10f),total);
+      sum_after_0=sum;
+    }
     weight*=total/pdf;
     if (!(peak(weight)>0)) break;
     if (depth>=2) {
@@ -367,6 +387,10 @@ static inline __attribute__((always_inline)) V path(
       r=(Ray){pt_fiber_origin(&s,d),d};
       start=pt_fiber_exit(w,&s,m,r,time,FLT_MAX,mask);
     } else r=(Ray){offset(s.p,back ? -s.geometric : s.geometric),d};
+  }
+  if (split) {
+    V d=diff+(sum-sum_after_0)*diff_part;
+    *diff_out=finite3(sum) ? vmin(vmax(d,rgb(0)),vmax(sum,rgb(0))) : d;
   }
   return sum;
 }
@@ -401,10 +425,11 @@ static inline __attribute__((always_inline)) void pixels(void *ptr,unsigned y,bo
     const float *bg=e->backdrop ? e->backdrop+4*pixel : NULL;
     unsigned count=budget(e,x,y);
     if (e->world->stellar && !c[BS_CAM_HISTORY_COUNT]) count=pt_limb(e,x,y,count);
-    V4 total={0};
+    bool split=e->glossy!=NULL;
+    V4 total={0},gtotal={0};
     float meter=0;
     float mean=0,m2=0,third=0;
-    V worst=rgb(0),next=rgb(0);
+    V worst=rgb(0),next=rgb(0),worst_d=rgb(0),next_d=rgb(0);
     Guide guide={.id=PaneImage};
     unsigned guide_n=0,second_n=0;
     bool mixed=false;
@@ -415,7 +440,8 @@ static inline __attribute__((always_inline)) void pixels(void *ptr,unsigned y,bo
       if (e->world->orbit) { u=pixel_filter(u,.4165f); v=pixel_filter(v,.4165f); }
       Ray r=pt_primary(l,c,x+u,y+v,e->width,e->height,n);
       Guide g={.tint=rgb(1),.rough=-1,.id=UINT32_MAX,.z=60000};
-      V value=path(simple,e,pixel,r,l,t,n,bg,&g,count,&meter);
+      V dval=rgb(0);
+      V value=path(simple,e,pixel,r,l,t,n,bg,&g,count,&meter,split ? &dval : NULL);
       if (guide.id==PaneImage) {
         guide=g;
         if (g.id!=PaneImage) { guide_n=1; if (g.second>0) second_n=1; }
@@ -434,20 +460,19 @@ static inline __attribute__((always_inline)) void pixels(void *ptr,unsigned y,bo
         }
       }
       if (c[BS_CAM_FIREFLY_LIMIT] && peak(value)>third) {
-        V v=value;
+        V v=value,vd=dval;
         if (peak(v)>peak(worst)) {
-          V tmp=worst;
-          worst=v;
-          v=tmp;
+          V tmp=worst; worst=v; v=tmp;
+          if (split) { V td=worst_d; worst_d=vd; vd=td; }
         }
         if (peak(v)>peak(next)) {
-          V tmp=next;
-          next=v;
-          v=tmp;
+          V tmp=next; next=v; v=tmp;
+          if (split) { V td=next_d; next_d=vd; vd=td; }
         }
         third=peak(v);
       }
-      total+=moment(value);
+      if (split) { total+=moment(dval); gtotal+=moment(value-dval); }
+      else total+=moment(value);
       if (c[BS_CAM_ADAPTIVE_ERROR]>0 && guide.rough>=0 &&
           (!c[BS_CAM_HISTORY_COUNT] || !c[BS_CAM_EDGE_BUDGET] || count<c[BS_CAM_EDGE_BUDGET])) {
         float a=n.sample+1,delta=lum(value)-mean;
@@ -463,15 +488,27 @@ static inline __attribute__((always_inline)) void pixels(void *ptr,unsigned y,bo
       for (int i=0;i<2;i++) {
         V v=i ? next : worst;
         if (peak(v)>knee) {
-          float f=knee/peak(v);
-          total+=moment(v*(f*(2-f)))-moment(v);
+          float f=knee/peak(v),sc=f*(2-f);
+          if (split) {
+            V vd=i ? next_d : worst_d,vg=v-vd;
+            total+=moment(vd*sc)-moment(vd);
+            gtotal+=moment(vg*sc)-moment(vg);
+          } else total+=moment(v*sc)-moment(v);
         }
       }
     }
+    float expv=c[BS_CAM_EXPOSURE],denom=hi(1,(float)count-1);
     total/=count;
-    total.w=hi(0,total.w-dot(total.xyz,total.xyz)/3)/hi(1,(float)count-1);
-    total*=c[BS_CAM_EXPOSURE]; total.w*=c[BS_CAM_EXPOSURE];
-    if (e->world->stellar && !c[BS_CAM_DENOISE_PASSES]) total.w=meter*c[BS_CAM_EXPOSURE]/count;
+    total.w=hi(0,total.w-dot(total.xyz,total.xyz)/3)/denom;
+    total*=expv; total.w*=expv;
+    if (split) {
+      gtotal/=count;
+      gtotal.w=hi(0,gtotal.w-dot(gtotal.xyz,gtotal.xyz)/3)/denom;
+      gtotal*=expv; gtotal.w*=expv;
+      e->glossy[pixel]=gtotal;
+    } else if (e->world->stellar && !c[BS_CAM_DENOISE_PASSES]) {
+      total.w=meter*expv/count;
+    }
     e->output[pixel]=total;
     if (e->guide) {
       if (e->budget) { mixed|=e->guide[pixel].id!=guide.id; guide=e->guide[pixel]; }
@@ -484,6 +521,7 @@ static void direct_row(void *ptr,unsigned y) { pixels(ptr,y,true); }
 static void row(void *ptr,unsigned y) { pixels(ptr,y,false); }
 const char *pt_raw(Scene *s,Exposure *e) {
   bool dispatched=false;
+  e->has_glossy=false;
   const char *err=pt_gpu(s,e,&dispatched);
   if (!err && !dispatched) {
     if (!(e->control&Generic)) pt_specialize(e->world);
@@ -492,16 +530,19 @@ const char *pt_raw(Scene *s,Exposure *e) {
     const World *w=e->world;
     bool simple=!err && !(e->control&Generic) && w->c[BS_CAM_BOUNCES]==1 && !w->glass && !w->fire &&
                 !e->di && !e->grid && !w->panes && !w->stellar && !haze(w->c);
-    if (!err) bs_rows(e->height,simple ? direct_row : row,e);
+    if (!err) {
+      bs_rows(e->height,simple ? direct_row : row,e);
+      if (e->glossy) e->has_glossy=true;
+    }
     free(e->di); e->di=NULL;
     free(e->grid); e->grid=NULL;
   }
   return err;
 }
 typedef struct {
-  V4 *output,*tmp;
+  V4 *output,*glossy,*tmp;
   Guide *guide;
-  size_t out_cap,guide_cap,tmp_cap;
+  size_t out_cap,glossy_cap,guide_cap,tmp_cap;
   bool busy;
 } PlateScratch;
 static pthread_key_t plate_key;
@@ -511,6 +552,7 @@ static void plate_drop(void *ptr) {
   PlateScratch *ps=ptr;
   if (!ps) return;
   free(ps->output);
+  free(ps->glossy);
   free(ps->guide);
   free(ps->tmp);
   free(ps);
@@ -572,16 +614,19 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
       e.guide=pg;
     }
     if (need_denoise) {
-      void *pt=plate_grow(ps->tmp,&ps->tmp_cap,sizeof(V4)*n);
+      void *pg=plate_grow(ps->glossy,&ps->glossy_cap,sizeof(V4)*n);
+      if (pg) ps->glossy=pg;
+      e.glossy=pg;
+      void *pt=plate_grow(ps->tmp,&ps->tmp_cap,sizeof(V4)*2*n);
       if (pt) ps->tmp=pt;
       tmp=pt;
     }
   } else {
     e.output=malloc(sizeof(V4)*n);
     if (need_guide) e.guide=malloc(sizeof(Guide)*n);
-    if (need_denoise) tmp=malloc(sizeof(V4)*n);
+    if (need_denoise) { e.glossy=malloc(sizeof(V4)*n); tmp=malloc(sizeof(V4)*2*n); }
   }
-  if (!e.output || (need_guide && !e.guide) || (need_denoise && !tmp)) {
+  if (!e.output || (need_guide && !e.guide) || (need_denoise && (!e.glossy || !tmp))) {
     error="Scene3D plate allocation failed"; goto done;
   }
   for (unsigned j=0;j<world.count;j++) {
@@ -607,6 +652,7 @@ done:
   if (ps) ps->busy=false;
   else if (owned) {
     free(e.output);
+    free(e.glossy);
     free(e.guide);
     free(tmp);
   }

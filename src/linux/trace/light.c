@@ -284,10 +284,13 @@ static inline __attribute__((always_inline)) Candidate select_light(
   if (probe_w>0.f && u.z<w->env_p) f.diffuse*=1.f-probe_w;
   float balance=last || light.delta ? 1 : mis(light.pdf,f.pdf);
   V fcos=(balance/light.pdf)*(f.diffuse+f.spec);
-  if (probe_w>0.f && u.z>=w->env_p && !last && !light.delta)
+  V dcos=(balance/light.pdf)*f.diffuse;
+  if (probe_w>0.f && u.z>=w->env_p && !last && !light.delta) {
+    dcos=lerp(balance,1.f,probe_w)*f.diffuse/light.pdf;
     fcos=(lerp(balance,1.f,probe_w)*f.diffuse+balance*f.spec)/light.pdf;
+  }
   V flux=light.radiance*fcos;
-  return (Candidate){p,light.direction,flux,light.length,light.star,light.ignore};
+  return (Candidate){p,light.direction,flux,light.radiance*dcos,light.length,light.star,light.ignore};
 }
 static Candidate candidate(const World *w,const Surface *s,const Lobes *l,V u,bool last,bool seed) {
   return select_light(false,w,s,l,u,last,seed);
@@ -299,7 +302,8 @@ float pt_seed_target(const World *w,const Surface *s,const Lobes *l,V u,bool las
   return importance(candidate(w,s,l,u,last,true).flux);
 }
 V pt_connect(const World *w,Candidate pick,float scale,float time,unsigned seed,
-             const Surface *s,const Lobes *l) {
+             const Surface *s,const Lobes *l,V *diff_out) {
+  if (diff_out) *diff_out=rgb(0);
   if (peak(pick.flux)<=0) return rgb(0);
   V v;
   Ray r={pick.origin,pick.dir};
@@ -311,9 +315,11 @@ V pt_connect(const World *w,Candidate pick,float scale,float time,unsigned seed,
   } else v=pt_visibility_from(w,pick.origin,pick.dir,pick.distance,time,start,pick.ignore);
   if (haze(w->c) && peak(v)>0) v*=pt_air(w->c,pick.origin,pick.dir,pick.distance,seed);
   if (w->fire && peak(v)>0) v*=pt_soot(w,pick.origin,pick.dir,pick.distance,time,uniform(seed+47));
+  if (diff_out) *diff_out=v*pick.diff*scale;
   return v*pick.flux*scale;
 }
-V pt_direct(const World *w,const Surface *s,const Lobes *l,float time,Net n,unsigned depth,bool last) {
+V pt_direct(const World *w,const Surface *s,const Lobes *l,float time,Net n,unsigned depth,bool last,V *diff_out) {
+  if (diff_out) *diff_out=rgb(0);
   if (!w->light_count && !w->dome) return rgb(0);
   unsigned dim=5+depth*BounceDims;
   V u=v3(draw(n,dim),draw(n,dim+1),draw(n,dim+2));
@@ -323,7 +329,9 @@ V pt_direct(const World *w,const Surface *s,const Lobes *l,float time,Net n,unsi
     Candidate pick=select_light(true,w,s,l,u,last,false);
     if (peak(pick.flux)<=0) return rgb(0);
     Hit h=pt_hit(w,(Ray){pick.origin,pick.dir},time,Shadow,0,endpoint(pick.distance));
-    return rgb(found(h) ? 0 : 1)*pick.flux;
+    V vis=rgb(found(h) ? 0 : 1);
+    if (diff_out) *diff_out=vis*pick.diff;
+    return vis*pick.flux;
   }
-  return pt_connect(w,pt_proposal(w,s,l,u,last),1,time,hash32(n.seed+n.sample*53+dim),s,l);
+  return pt_connect(w,pt_proposal(w,s,l,u,last),1,time,hash32(n.seed+n.sample*53+dim),s,l,diff_out);
 }

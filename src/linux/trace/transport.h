@@ -74,6 +74,8 @@ typedef struct {
   Lens lens;
   const float *backdrop;
   V4 *output;
+  V4 *glossy;
+  bool has_glossy;
   Guide *guide;
   const uint32_t *budget;
   struct Reservoir *di;
@@ -138,7 +140,7 @@ V pt_emitted(const World *w,const Object *o,V p,V outgoing);
 Source pt_propose(const World *w,V p,float a,float b,float select,bool last);
 V pt_visibility_from(const World *w,V p,V d,float length,float time,float start,unsigned ignore);
 V pt_visibility(const World *w,V p,V d,float length,float time);
-V pt_direct(const World *w,const Surface *s,const Lobes *l,float time,Net n,unsigned depth,bool last);
+V pt_direct(const World *w,const Surface *s,const Lobes *l,float time,Net n,unsigned depth,bool last,V *diff_out);
 const char *pt_photons(Exposure *exp);
 void pt_filter(const Exposure *exp,V4 *temp);
 #pragma GCC visibility pop

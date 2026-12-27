@@ -3,7 +3,7 @@
 
 typedef struct Reservoir { V4 uvw,normal; } Reservoir;
 typedef struct {
-  V origin,dir,flux;
+  V origin,dir,flux,diff;
   float distance;
   const Object *star;
   unsigned ignore;
@@ -20,8 +20,8 @@ static inline float importance(V flux) { return (flux.x+flux.y+flux.z)*(1.f/3.f)
 Candidate pt_proposal(const World *w,const Surface *s,const Lobes *l,V u,bool last);
 float pt_seed_target(const World *w,const Surface *s,const Lobes *l,V u,bool last);
 V pt_connect(const World *w,Candidate pick,float scale,float time,unsigned seed,
-             const Surface *s,const Lobes *l);
+             const Surface *s,const Lobes *l,V *diff_out);
 const char *pt_seed_di(Exposure *e);
 V pt_reuse(const Exposure *e,unsigned index,const Surface *s,const Lobes *l,float distance,
-           float time,Net n,bool last);
+           float time,Net n,bool last,V *diff_out);
 #pragma GCC visibility pop

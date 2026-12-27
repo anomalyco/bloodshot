@@ -68,11 +68,11 @@ fn fireCone(l:Closure,s:Surface,view:vec3f,d:vec3f)->f32 {
 }
 // Shadow and attenuate one importance sampled heat cluster. Let the real
 // continuation resolve the central lobe of nearly specular reflectors.
-fn thermal(s:Surface,l:Closure,view:vec3f,n:Net,key:u32,time:f32,last:bool)->vec3f {
+fn thermal(s:Surface,l:Closure,view:vec3f,n:Net,key:u32,time:f32,last:bool)->Split {
     let dim=key+13u;
     var low=0u;var high=cam.clusters-1u;
     let total=aux[cam.coal+2u*high+1u].w;
-    if(!(total>0.)) {return vec3f(0);}
+    if(!(total>0.)) {return Split();}
     let u=draw(n,dim)*total;
     while(low<high) {
         let mid=(low+high)/2u;
@@ -81,7 +81,7 @@ fn thermal(s:Surface,l:Closure,view:vec3f,n:Net,key:u32,time:f32,last:bool)->vec
     let q=aux[cam.coal+2u*low];
     let power=aux[cam.coal+2u*low+1u].xyz;
     let flux=power*(total/max(1.e-20,power.x+power.y+power.z));
-    if(peak(flux)<=0.) {return vec3f(0);}
+    if(peak(flux)<=0.) {return Split();}
     var d=q.xyz-s.point;
     let frame=basis(unit(d+vec3f(1.e-6,0,0)));
     let point=disk(draw(n,dim+2u),q.w*draw(n,dim+1u));
@@ -91,15 +91,16 @@ fn thermal(s:Surface,l:Closure,view:vec3f,n:Net,key:u32,time:f32,last:bool)->vec
     if(hasFiber && l.fiber) {p=fiberOrigin(s,d);}
     d+=s.point-p;
     let d2=dot(d,d);let dist=sqrt(d2);
-    if(d2<1.e-10) {return vec3f(0);}
+    if(d2<1.e-10) {return Split();}
     d/=dist;
-    if(!l.fiber && l.through==0. && dot(d,s.axes[2])<=0. && !(hasCoat && l.coat>0. && dot(d,s.coatAxes[2])>0.)) {return vec3f(0);}
+    if(!l.fiber && l.through==0. && dot(d,s.axes[2])<=0. && !(hasCoat && l.coat>0. && dot(d,s.coatAxes[2])>0.)) {return Split();}
     let ray=Ray(p,d);
     var start=0.;
     if(hasFiber && l.fiber) {start=fiberExit(s,l.id,ray,time,dist,2u);}
     let vis=visibilityFrom(ray,dist,time,start,0u);
-    if(peak(vis)<=0.) {return vec3f(0);}
+    if(peak(vis)<=0.) {return Split();}
     let t=soot(ray,dist,time,draw(n,dim+3u))*attenuation(p,d,dist,hash32(n.seed+n.sample*53u+dim));
     let f=evaluate(l,d,s.axes);
-    return (f.matte+f.spec*select(1.-fireCone(l,s,view,d),1.,last))*flux*vis*(t/(d2+q.w));
+    let scale=flux*vis*(t/(d2+q.w));
+    return Split((f.matte+f.spec*select(1.-fireCone(l,s,view,d),1.,last))*scale,f.matte*scale);
 }

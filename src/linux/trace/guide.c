@@ -86,7 +86,7 @@ static Guide pinpoint(const Exposure *e,Ray r,Lens l,Hit h,Echo *b) {
         float ef=fuzz_ltc(hi(1.e-5f,sat(dot(-r.d,s.frame.z))),bound(m->surface.x,.01f,1.f)).z;
         ga=mix(ga,clip(m->fuzz.xyz),sat(sat(m->fuzz.w)*ef));
       }
-      g.tint=vmax(ga,rgb(.015f));
+      g.tint=vmax(ga,rgb(.002f));
     }
     lighting(w,&s,m,-r.d,b);
   }

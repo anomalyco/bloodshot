@@ -10,7 +10,7 @@ const char *pt_ignite(Scene *scene,World *w);
 void pt_quench(Scene *s);
 void pt_flame(const World *w,Ray r,float end,float time,float phase,V share,V *weight,V *sum);
 float pt_soot(const World *w,V p,V d,float end,float time,float phase);
-V pt_thermal(const World *w,const Surface *s,const Lobes *l,V view,Net n,unsigned depth,float time,bool last);
+V pt_thermal(const World *w,const Surface *s,const Lobes *l,V view,Net n,unsigned depth,float time,bool last,V *diff_out);
 float pt_cone(const Lobes *l,V view,V d);
 void pt_char(const World *w,const Object *o,Surface *s,float spent);
 #pragma GCC visibility pop

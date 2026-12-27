@@ -100,7 +100,7 @@ static bool gather(const Merge *m,Match a,V2 q,V4 *result) {
     unsigned p=(y+j)*w+x+i;
     if (!cubic && !visible(m,a,p)) continue;
     V4 tap=m->prior->raw[p];
-    V scale=a.g.tint/m->prior->guide[p].tint;
+    V scale=vmax(a.g.tint,rgb(.015f))/vmax(m->prior->guide[p].tint,rgb(.015f));
     float past=m->prior->echo[p].flux;
     if (past>1.e-5f && a.echo.flux>0) {
       float ratio=a.echo.flux/past;

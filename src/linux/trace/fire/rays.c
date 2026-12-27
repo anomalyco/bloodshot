@@ -48,7 +48,8 @@ float pt_cone(const Lobes *l,V view,V d) {
   if (l->coat>0) slope=lo(slope,l->gloss);
   return (1-smooth(.028f,.103f,slope))*smooth(.813f,.956f,dot(reflect(-view,l->frame.z),d));
 }
-V pt_thermal(const World *w,const Surface *s,const Lobes *l,V view,Net n,unsigned depth,float time,bool last) {
+V pt_thermal(const World *w,const Surface *s,const Lobes *l,V view,Net n,unsigned depth,float time,bool last,V *diff_out) {
+  if (diff_out) *diff_out=rgb(0);
   const Fire *f=w->fire;
   unsigned lo=0,right=f->lamps-1,dim=BounceDims+1+depth*BounceDims;
   float total=f->lights[right].cdf;
@@ -80,5 +81,7 @@ V pt_thermal(const World *w,const Surface *s,const Lobes *l,V view,Net n,unsigne
   Response r=pt_eval(l,d);
   // The central lobe of a mirror is resolved by the actual continuation.
   // Partition power between that estimator and these coarser clusters.
-  return (r.diffuse+r.spec*(last ? 1 : 1-pt_cone(l,view,d)))*flux*filter*(t/(d2+q.radius2));
+  V scale=flux*filter*(t/(d2+q.radius2));
+  if (diff_out) *diff_out=r.diffuse*scale;
+  return (r.diffuse+r.spec*(last ? 1 : 1-pt_cone(l,view,d)))*scale;
 }
