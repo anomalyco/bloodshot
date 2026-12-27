@@ -315,6 +315,7 @@ NSString *bs_trace_svgf(void);
 typedef struct {
     id<MTLBuffer> vertices, indices;
     NSArray<BsAccel> *meshes;
+    NSData *meshMeta;
     uint64_t gen;
 } BsTraceBank;
 BsTraceBank bs_trace_bank(void);
@@ -454,6 +455,7 @@ bool bs_trace_mat_ext_parse(const uint32_t *exts, uint64_t nexts,
 void bs_trace_mediums_clear(BsTrace *frame);
 bool bs_trace_mediums_parse(const uint32_t *mediums, uint64_t nwords,
                             BsTrace *frame, char *err, size_t cap);
+bool bs_trace_mediums_index_instances(BsTrace *frame, char *err, size_t cap);
 void bs_trace_side_tables_share(BsTrace *dst, const BsTrace *src);
 // Deferred texture upload batch: bs_maps_material queues Private uploads and mipgen
 // (auto-flushing past 128 MiB and calling bs_maps_discard on failure). Callers must

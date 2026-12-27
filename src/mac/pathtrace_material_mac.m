@@ -345,6 +345,116 @@ bool bs_trace_mediums_parse(const uint32_t *mediums, uint64_t nwords,
     return true;
 }
 
+// Append a compact list of index-matched (ior == 1) Medium3D instance bounds
+// after the HeteroMedium records in frame->mediums.buf so primary and PaneSplit
+// rays can seed their enclosing medium stack without scanning frame->objects.
+// Header words: [0] = mcount, [1] = nullVolCount, [2] = wordOffset, [3] = 0.
+// Each entry is two float4s: (bmin.xyz, bitcast(inst)), (bmax.xyz, bitcast(prio)).
+bool bs_trace_mediums_index_instances(BsTrace *frame, char *err, size_t cap) {
+    if (!frame || !frame->mediums.count || !frame->mediums.buf) return true;
+    const uint32_t *medSrc = (const uint32_t *)frame->mediums.buf.contents;
+    const uint32_t mcount = frame->mediums.count;
+    const uint32_t baseWords = BS_MEDIUM_HEADER_WORDS + mcount * BS_MEDIUM_WORDS;
+    const bool hasExt = frame->matExt.extCount > 0u && frame->matExt.buf != nil &&
+                        frame->objects != nil && frame->count > 0u;
+    const uint32_t *meTbl = hasExt ? (const uint32_t *)frame->matExt.buf.contents : NULL;
+    const uint32_t drawCount = hasExt ? meTbl[0] : 0u;
+    const uint32_t extCount = hasExt ? meTbl[1] : 0u;
+    const uint32_t *extOfDraw = hasExt ? (meTbl + BS_MAT_EXT_HEADER_WORDS) : NULL;
+    const BsMatExt *recs = hasExt ? (const BsMatExt *)(meTbl + meTbl[2]) : NULL;
+    const BsObject *objs = hasExt ? (const BsObject *)frame->objects.contents : NULL;
+    uint32_t nVol = 0u;
+    if (hasExt) {
+        for (NSUInteger i = 0; i < frame->count; ++i) {
+            const BsObject *o = &objs[i];
+            if (o->finish.w != BS_DRAW_INSTANCE || o->medium.w != 1.f) continue;
+            const uint32_t d = o->label.x;
+            if (d >= drawCount) continue;
+            const uint32_t extId = extOfDraw[d];
+            if (extId && extId <= extCount && recs[extId - 1u].medium_id > 0u &&
+                recs[extId - 1u].medium_id <= mcount)
+                ++nVol;
+        }
+    }
+    if (nVol == 0u && medSrc[1] == 0u) return true;
+    const NSUInteger totalBytes = ((NSUInteger)baseWords + (NSUInteger)nVol * 8u) * sizeof(uint32_t);
+    id<MTLBuffer> buf = bs_trace_shared(NULL, totalBytes);
+    if (!buf) return bs_trace_err(err, cap, "Scene3D Medium3D instance index allocation failed");
+    uint32_t *dst = (uint32_t *)buf.contents;
+    memcpy(dst, medSrc, (size_t)baseWords * sizeof(uint32_t));
+    dst[1] = nVol;
+    dst[2] = baseWords;
+    dst[3] = 0u;
+    if (nVol > 0u) {
+        const BsMedium3D *meds = (const BsMedium3D *)(medSrc + BS_MEDIUM_HEADER_WORDS);
+        const BsTraceBank bank = bs_trace_bank();
+        const BsMeshMeta *metas = (const BsMeshMeta *)bank.meshMeta.bytes;
+        const NSUInteger metaCount = bank.meshMeta.length / sizeof(BsMeshMeta);
+        simd_float4 *out = (simd_float4 *)(dst + baseWords);
+        uint32_t k = 0u;
+        for (NSUInteger i = 0; i < frame->count && k < nVol; ++i) {
+            const BsObject *o = &objs[i];
+            if (o->finish.w != BS_DRAW_INSTANCE || o->medium.w != 1.f) continue;
+            const uint32_t d = o->label.x;
+            if (d >= drawCount) continue;
+            const uint32_t extId = extOfDraw[d];
+            if (!extId || extId > extCount) continue;
+            const BsMatExt *ext = &recs[extId - 1u];
+            if (!ext->medium_id || ext->medium_id > mcount) continue;
+            const uint32_t mi = (uint32_t)o->finish.z;
+            simd_float3 bmin, bmax;
+            if (metas && mi < metaCount) {
+                bmin = metas[mi].bmin;
+                bmax = metas[mi].bmax;
+            } else {
+                const BsMedium3D *m = &meds[ext->medium_id - 1u];
+                simd_float3 c = simd_make_float3(m->center[0], m->center[1], m->center[2]);
+                simd_float3 h = simd_make_float3(m->half_extent[0], m->half_extent[1], m->half_extent[2]);
+                bmin = c - h;
+                bmax = c + h;
+            }
+            const uint32_t inst = (uint32_t)i, prio = ext->dielectric_priority & 0xffu;
+            float instBits = 0.f, prioBits = 0.f;
+            memcpy(&instBits, &inst, sizeof(instBits));
+            memcpy(&prioBits, &prio, sizeof(prioBits));
+            out[2u * k] = simd_make_float4(bmin, instBits);
+            out[2u * k + 1u] = simd_make_float4(bmax, prioBits);
+            ++k;
+        }
+        // Sort outermost (largest world-space box volume) first, tie-breaking by
+        // ascending authored draw ordinal (label.x), so equal-priority nested
+        // boxes push outer-before-inner and match outside-entry LIFO order.
+        for (uint32_t a = 1u; a < k; ++a) {
+            const simd_float4 loA = out[2u * a], hiA = out[2u * a + 1u];
+            uint32_t instA = 0u;
+            const float wA = loA.w; memcpy(&instA, &wA, sizeof(instA));
+            const BsObject *oA = &objs[instA];
+            const simd_float3 eA = simd_max(hiA.xyz - loA.xyz, 0.f);
+            const float detA = fabsf(simd_dot(oA->x.xyz, simd_cross(oA->y.xyz, oA->z.xyz)));
+            const float volA = eA.x * eA.y * eA.z * detA;
+            uint32_t b = a;
+            while (b > 0u) {
+                const simd_float4 loB = out[2u * (b - 1u)], hiB = out[2u * (b - 1u) + 1u];
+                uint32_t instB = 0u;
+                const float wB = loB.w; memcpy(&instB, &wB, sizeof(instB));
+                const BsObject *oB = &objs[instB];
+                const simd_float3 eB = simd_max(hiB.xyz - loB.xyz, 0.f);
+                const float detB = fabsf(simd_dot(oB->x.xyz, simd_cross(oB->y.xyz, oB->z.xyz)));
+                const float volB = eB.x * eB.y * eB.z * detB;
+                if (volB > volA || (volB == volA && oB->label.x <= oA->label.x)) break;
+                out[2u * b] = loB;
+                out[2u * b + 1u] = hiB;
+                --b;
+            }
+            out[2u * b] = loA;
+            out[2u * b + 1u] = hiA;
+        }
+        dst[1] = k;
+    }
+    frame->mediums.buf = buf;
+    return true;
+}
+
 // Fold each draw's MatExt identity into its material fingerprint so
 // SVGF, temporal merge and ReSTIR never bleed across differently masked instances.
 static void apply_mat_ext_labels(BsTrace *frame, const uint32_t *extOfDraw,

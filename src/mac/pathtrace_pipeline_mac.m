@@ -429,7 +429,7 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
     bool ties=frame->hasTies;
     bool writePrimary=frame->primary!=nil;
     bool hasSpheres=frame->spheres.totalCount>0u;
-    bool needOrder=ties || hasAlpha || generic;
+    bool needOrder=ties || hasAlpha || generic || (motion!=0u && frame->mediums.count>0u);
     bool planarLights=!generic && frame->planarLightsOnly && !sphereEmit;
     unsigned tier=surfaceOnly ? 1u : 0u;
     // Keep the same camera reduction for every media subset. Specializing

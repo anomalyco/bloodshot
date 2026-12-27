@@ -501,7 +501,7 @@ Defects are caught at the cheapest layer that can see them:
    (`≤ 25` non-test `.blood` files per folder; `src/` max is 24, in `src/host/measure`).
 6. **File sizes and hygiene:** engine `.blood` files under 750 non-test lines and 800 total;
    every `.c`, `.m`, and `.h` in `src/mac/`, `src/linux/`, `src/win/`, and `src/gpu/` at most 750
-   lines; every non-vendor `src/**/*.inc` at most 800 lines; every `src/mac/*.m` and non-vendor
+   lines; every non-vendor `src/**/*.inc` at most 750 lines; every `src/mac/*.m` and non-vendor
    `src/{linux,win}/**/*.c` listed in `c_sources` (macOS Obj-C compiled with warnings fatal and
    `BLOODSHOT_EXPORT` matching macOS externs 1:1); plus shader/traversal hygiene guards.
 7. **Zero Python:** `tools/python_files.blood` rejects any Python file, Python shebang, or inline

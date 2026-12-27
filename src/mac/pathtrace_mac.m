@@ -57,7 +57,7 @@ static bool motion_basis_invertible(simd_float3x3 a_f, simd_float3x3 b_f) {
 }
 
 BsTraceBank bs_trace_bank(void) {
-    return (BsTraceBank){ .vertices = vertices, .indices = indices, .meshes = meshes, .gen = geomGen };
+    return (BsTraceBank){ .vertices = vertices, .indices = indices, .meshes = meshes, .meshMeta = meshMeta, .gen = geomGen };
 }
 
 static inline id<MTLBuffer> shared(const void *src, NSUInteger n) { return bs_trace_shared(src, n); }

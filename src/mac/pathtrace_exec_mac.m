@@ -395,6 +395,7 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
         return error(err, cap, "Scene3D plate or guide allocation failed");
     if (frame->matExt.maxMediumId > frame->mediums.count)
         return error(err, cap, "Scene3D MatExt medium_id out of range");
+    if (!bs_trace_mediums_index_instances(frame, err, cap)) return false;
     bs_maps_set_mat_ext(frame->matExt.buf);
     bs_maps_set_mediums(frame->mediums.buf);
     bs_maps_set_light_tree(frame->lightTree);
@@ -603,10 +604,20 @@ bool bs_trace_render(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate
     } else if (detailPlate.buf) {
         detailPlate = (BsSharedTex){0};
     }
-    if (frame->mergeCount && !frame->deforming && !backdrop &&
-        !frame->viewerBatch && !frame->viewerDraft && !frame->viewerIds &&
-        !frame->spheres.totalCount)
-        return finish_trace(frame, bs_trace_render_merge(cb, frame, plate, &features, w, h, err, cap));
+    if (frame->mergeCount) {
+        const char *skip = frame->deforming ? "deforming"
+            : backdrop ? "backdrop"
+            : frame->viewerBatch ? "viewer_batch"
+            : frame->viewerDraft ? "viewer_draft"
+            : frame->viewerIds ? "viewer_ids"
+            : frame->spheres.totalCount ? "spheres"
+            : NULL;
+        if (!skip)
+            return finish_trace(frame, bs_trace_render_merge(cb, frame, plate, &features, w, h, err, cap));
+        if (getenv("BLOODSHOT_GPU_INFO") != NULL)
+            fprintf(stderr, "trace: merge f%u skipped (%s)\n",
+                    (unsigned)frame->camera[BS_CAM_SAMPLE_TICK], skip);
+    }
     bool temporal=frame->camera[BS_CAM_HISTORY_COUNT]>0;
     if (frame->camera[BS_CAM_DENOISE_PASSES]>0 && !bs_history_setup(&features,w,h,frame,err,cap))
         return finish_trace(frame, false);

@@ -77,6 +77,11 @@ bool occluded(World scene, float3 origin, float3 d, float distance, float time, 
     test.assume_geometry_type(geometry_type::triangle);
     test.accept_any_intersection(!has_alpha);
     ray shadow(origin,d,start,before_light(distance));
+#if !BS_SURFACE_ONLY
+    if (has_hetero_medium && scene.coverage.bank) {
+        if (null_medium_occluded(scene,shadow,2u,time)) return true;
+    } else
+#endif
     if (visible_hit(test,shadow,scene,2u,time).type != intersection_type::none) return true;
 #if SPECIALIZE
     if (has_spheres && sphere_occluded(scene.spheres,shadow,2u,time)) return true;
@@ -195,6 +200,17 @@ float3 visibility_skipped(World scene,device const Object *objects,device const 
         }
 #endif
         if (inst==~0u) return tau*last_stretch(scene,objects,bank,media,p,d,segStart,end,time,i);
+#if !BS_SURFACE_ONLY
+        if (has_hetero_medium && !isSphere && is_null_medium(bank,objects[inst])) {
+            float eps=max(0x1p-19f,hdist*0x1p-18f);
+            PathHit sh; bool sf=true;
+            if (null_medium_solid_hit(scene,objects,bank,p,d,max(start,hdist-eps),min(end,past_pane(hdist)),2u,time,sh,sf) &&
+                !(ignore && objects[sh.instance_id].finish.w==0 && ((uint(objects[sh.instance_id].origin.w)>>1u)&255u)==ignore)) {
+                inst=sh.instance_id; hdist=sh.distance; front=sf;
+                h.primitive_id=sh.primitive_id; h.triangle_barycentric_coord=sh.triangle_barycentric_coord;
+            }
+        }
+#endif
         device const Object &o=objects[inst];
         uchar hitPrio=obj_dielectric_priority(bank,o);
         if (ignore && o.finish.w==0 && ((uint(o.origin.w)>>1u)&255u)==ignore) {

@@ -44,7 +44,7 @@ Every pillar is pure to build (zero disk I/O), validated once before playback, a
    - Never create `util/`, `misc/`, `helpers/`, `common/`, or `foo/foo.blood`.
    - Never use 2–4 letter `priv fn` file-scope prefixes (`proj_`, `perf_`, `wc_`, `vu_`); use owner methods or the owning child namespace.
    - Test files end in plural `*_tests.blood` (never `*_tests_*.blood`) and declare **zero** `pub` items.
-   - Engine `.blood` files stay `< 750` non-test lines (`< 800` total); native C/Obj-C files and headers in `src/mac/`, `src/linux/`, `src/win/`, and `src/gpu/` stay `≤ 750` lines, and non-vendor `src/**/*.inc` shader includes stay `≤ 800` lines.
+   - Engine `.blood` files stay `< 750` non-test lines (`< 800` total); native C/Obj-C files and headers in `src/mac/`, `src/linux/`, `src/win/`, and `src/gpu/` stay `≤ 750` lines, and non-vendor `src/**/*.inc` shader includes stay `≤ 750` lines.
 10. **Zero-cliff escape hatches.** Every high-level helper mixes cleanly with the layer below: `s.ui() { mut v => ... }`, `ShaderStamp.Custom`, `a.field_history`, `Mesh.builder()`, `s.draw_glyphs`, and direct `sc.instance_with` beside `sc.model`.
 
 ---

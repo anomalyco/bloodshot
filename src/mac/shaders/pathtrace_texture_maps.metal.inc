@@ -185,6 +185,18 @@ inline device const HeteroMedium *medium_lookup(device const MapBank &bank, uint
     return (ext && ext->medium_id > 0u) ? medium_by_id(bank, ext->medium_id) : nullptr;
 }
 
+// Boundaryless, index-matched open-air heterogeneous volume (ior == 1.0).
+inline bool is_null_medium(device const MapBank &bank, device const Object &o) {
+    if (!has_hetero_medium || o.finish.w != 0.f || o.medium.w != 1.f) return false;
+    device const MatExt *ext = mat_ext_lookup(bank, o.label.x);
+    return ext != nullptr && ext->medium_id > 0u;
+}
+
+inline uint null_medium_count(device const MapBank &bank) {
+    if (!has_hetero_medium || !bank.mediums) return 0u;
+    return bank.mediums[1];
+}
+
 inline float4 mask_sample4(device const MapBank &bank, uint ref, MaskCoord mc) {
     uint slot = 2u * ((ref & 4095u) - 1u) + ((ref >> 20u) & 1u);
     sampler smp = bank.linear[(ref >> 12u) & 15u];

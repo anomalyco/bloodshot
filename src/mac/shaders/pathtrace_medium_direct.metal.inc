@@ -117,6 +117,13 @@ inline float3 medium_visibility(World scene,device const Object *objects,device 
                 if (inst==~0u)
                     return end<.9e5f ? medium_transmittance_scaled(bank,*hm,bo,time,p,d,end,skey,scatterScale,rateMult)
                                      : float3(1.f);
+                if (is_null_medium(bank,objects[inst])) {
+                    float eps=max(0x1p-19f,hdist*0x1p-18f);
+                    PathHit sh; bool sf=true;
+                    if (null_medium_solid_hit(scene,objects,bank,p,d,max(0.f,hdist-eps),min(end,past_pane(hdist)),2u,time,sh,sf)) {
+                        inst=sh.instance_id; hdist=sh.distance; front=sf;
+                    }
+                }
                 if (inst==box && !front) {
                     float3 tau=medium_transmittance_scaled(bank,*hm,bo,time,p,d,hdist,skey,scatterScale,rateMult);
                     if (peak(tau)<=0.f) return float3(0.f);

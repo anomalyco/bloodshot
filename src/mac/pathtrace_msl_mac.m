@@ -96,6 +96,9 @@ NSString *bs_trace_svgf_msl(void) {
 }
 
 static NSString *transport_msl(void) {
+    static const char volume_bytes[] = {
+#embed "shaders/pathtrace_msl_transport_volume.metal.inc"
+    };
     static const char transport_bytes[] = {
 #embed "shaders/pathtrace_msl_transport.metal.inc"
     };
@@ -105,6 +108,7 @@ static NSString *transport_msl(void) {
     static NSString *s;
     if (!s) {
         s = [@[
+            bs_embed_msl(volume_bytes, sizeof(volume_bytes)),
             bs_embed_msl(transport_bytes, sizeof(transport_bytes)),
             bs_embed_msl(scatter_bytes, sizeof(scatter_bytes)),
         ] componentsJoinedByString:@""];

@@ -17,16 +17,16 @@
                 float3 t_slab=(omR*omR)*T/denom;
                 float3 refl=reflect(r.direction,valid_reflection(surf.geometric,v,n));
 #if BS_SURFACE_ONLY
-                if (inside<0 && depth<4 && depth+1<limit && peak(r_slab)>1e-7f) {
+                if (inside<0 && surfDepth<4 && depth+1<limit && peak(r_slab)>1e-7f) {
 #else
-                if (inside<0 && depth<4 && depth+1<limit && peak(r_slab)>1e-7f && (!has_cryo || !cold.lo.w)) {
+                if (inside<0 && surfDepth<4 && depth+1<limit && peak(r_slab)>1e-7f && (!has_cryo || !cold.lo.w)) {
 #endif
                     float3 start=ray_origin(pos,surf.geometric);
                     PathHit spec=first_hit(scene,objects,order,ray(start,refl,0.f,INFINITY),reflection_mask,time);
                     uint lampId=spec.instance_id;
                     float reach=lampId==~0u ? INFINITY : spec.distance;
                     float3 toward=refl, cover=1;
-                    if (has_panes && primary && !depth && split_glass(cam) &&
+                    if (has_panes && primary && !surfDepth && split_glass(cam) &&
 #if !BS_SURFACE_ONLY
                         (!has_thermal || is_null_texture(hot)) &&
 #endif
@@ -59,7 +59,7 @@
                             flux*=thermal_shadow_all(bank,hot,cam,start,toward,INFINITY,time,vars.y);
 #endif
                         float3 mirror=weight*cover*(r_slab*transmittance(cam,start,toward,cam.air.w,airKey+1))*flux;
-                        if (!depth && protect) glint+=mirror;
+                        if (!surfDepth && protect) glint+=mirror;
                         else add_light(result,mirror,diffuse_part);
                         r_slab=0;
                     } else {
@@ -78,16 +78,16 @@
                                 tr*=thermal_shadow_all(bank,hot,cam,start,toward,reach,time,vars.y);
 #endif
                             float3 mirror=weight*cover*(r_slab*tr)*flux;
-                            if (!depth && protect) glint+=mirror;
+                            if (!surfDepth && protect) glint+=mirror;
                             else add_light(result,mirror,diffuse_part);
                             r_slab=0;
                         }
                     }
                 }
-                if (primary && !depth && split_glass(cam) && splitCount<2u && o.closeY.w==0 && peak(r_slab)>1e-4f) {
+                if (primary && !surfDepth && split_glass(cam) && splitCount<2u && o.closeY.w==0 && peak(r_slab)>1e-4f) {
                     splits[splitCount++]=PaneSplit{
                         ray_origin(pos,surf.geometric), refl, weight*r_slab,
-                        eyeChain ? apparent : hit.distance, false
+                        eyeChain ? apparent : (aired+hit.distance), false
                     };
                     r_slab=0;
                 }
@@ -143,7 +143,7 @@
             float trRough=o.finish.w==0 ? o.lamp.y : 0.f;
             if (has_mat_ext && (hitEb & kExtTransRough))
                 trRough=saturate(mask_apply1(bank,hitExt->transmission_roughness,trRough,surf.mask));
-            if (depth && filterGlossy>0.f && minAlpha>0.f && !eyeChain)
+            if (surfDepth && filterGlossy>0.f && minAlpha>0.f && !eyeChain)
                 trRough=max(trRough,sqrt(minAlpha));
             float3 out;
             bool isTir=false;
@@ -163,7 +163,7 @@
                     ? shell_reflectance(o,surf.entering ? vh : boundary.cos_t,boundary.reflectance)
                     : float3(1.f);
                 float fr=clamp((rho.x+rho.y+rho.z)*(1.f/3.f),0.f,1.f);
-                float p=depth<4u ? max(fr,.15f) : fr;
+                float p=surfDepth<4u ? max(fr,.15f) : fr;
                 if (fr<=1e-6f) p=0.f;
                 else if (fr>=1.f-1e-6f || boundary.cos_t<=0.f) { p=1.f; isTir=boundary.cos_t<=0.f; }
                 bool doReflect=p>=1.f || (p>0.f && vars.w<p);
@@ -193,12 +193,12 @@
                 // ray lands on a panel, integrate that branch exactly and use
                 // the remaining path for transmission. Otherwise sample both
                 // branches in proportion to power, with a floor for thin glints.
-                float p=depth<4 && !split_glass(cam) ? max(fr,.15f) : fr;
+                float p=surfDepth<4 && !split_glass(cam) ? max(fr,.15f) : fr;
                 if (abs(eta-1.f)<1e-4f && fr<=1e-6f) p=0.f;
 #if BS_SURFACE_ONLY
-                bool tryGlassNee=inside<0 && depth<4 && depth+1<uint(cam.quality.y);
+                bool tryGlassNee=inside<0 && surfDepth<4 && surfDepth+1<uint(cam.quality.y);
 #else
-                bool tryGlassNee=inside<0 && depth<4 && depth+1<uint(cam.quality.y) && (!has_cryo || !cold.lo.w);
+                bool tryGlassNee=inside<0 && surfDepth<4 && surfDepth+1<uint(cam.quality.y) && (!has_cryo || !cold.lo.w);
 #endif
                 if (tryGlassNee && planar_lights && !split_glass(cam) && !has_motion)
                     tryGlassNee=glass_nee_may_hit(objects,uint(cam.limits.y),ray_origin(pos,surf.geometric),out);
@@ -213,7 +213,7 @@
                     // and sample keys the reflected path would use. Only
                     // remove the branch from roulette if it terminates on
                     // a light or sky. Volumes retain the full continuation.
-                    if (has_panes && !depth && split_glass(cam) &&
+                    if (has_panes && !surfDepth && split_glass(cam) &&
 #if !BS_SURFACE_ONLY
                         (!has_thermal || is_null_texture(hot)) &&
 #endif
@@ -246,7 +246,7 @@
                             flux*=thermal_shadow_all(bank,hot,cam,start,toward,INFINITY,time,vars.y);
 #endif
                         float3 mirror=weight*cover*(rho*transmittance(cam,start,toward,cam.air.w,airKey+1))*flux;
-                        if (!depth && protect) glint+=mirror;
+                        if (!surfDepth && protect) glint+=mirror;
                         else add_light(result,mirror,diffuse_part);
                         p=0;
                     }
@@ -266,7 +266,7 @@
                                 tr*=thermal_shadow_all(bank,hot,cam,start,toward,reach,time,vars.y);
 #endif
                             float3 mirror=weight*cover*(rho*tr)*flux;
-                            if (!depth && protect) glint+=mirror;
+                            if (!surfDepth && protect) glint+=mirror;
                             else add_light(result,mirror,diffuse_part);
                             p=0;
                         }
@@ -274,20 +274,20 @@
                 }
                 // Keep the reflection/transmission decision paired across RGB.
                 float choice=vars.w;
-                if (p>0 && temporal_filter(cam) && split_glass(cam) && depth<6) {
+                if (p>0 && temporal_filter(cam) && split_glass(cam) && surfDepth<6) {
                     // Different scrambles for the front, back and liquid.
                     // Reusing the same ramp across interfaces locks rare
                     // reflections together, making whole paths pulse.
-                    uint dim=depth<4 ? net.b[depth] : net.c[depth-4];
+                    uint dim=surfDepth<4 ? net.b[surfDepth] : net.c[surfDepth-4];
                     choice=nested(uint4(dim),salt+9527u,s).x;
-                } else if (p>0 && split_glass(cam) && depth<4 && guide.spectral) {
+                } else if (p>0 && split_glass(cam) && surfDepth<4 && guide.spectral) {
                     uint groups=uint(cam.quality.x)/3;
                     if (groups>=3) {
                         p=max(p,1.f/groups);
                         choice=fract(uniform01(salt+9527u)+float(s/3u)/groups);
                     }
                 }
-                if (!sphereHit && eyeChain && depth==1 && hitId==inside && media.n==1 && depth+2<limit) {
+                if (!sphereHit && eyeChain && surfDepth==1 && hitId==inside && media.n==1 && depth+2<limit) {
                     RearPath branch;
                     ray bounce=ray(ray_origin(pos,surf.geometric),out,0.f,INFINITY);
                     if (rear_light(scene,order,objects,vertices,indices,bank,cam,hit.instance_id,
@@ -352,9 +352,9 @@
         }
         mask=reflection_mask;
         eyeChain=false;
-        receiver=depth==0 || (has_photons && cam.reuse.z>0 && extra.fog2.w>0.f);
+        receiver=surfDepth==0 || (has_photons && cam.reuse.z>0 && extra.fog2.w>0.f);
         caustic=false;
-        if (depth && o.medium.w<=1) {
+        if (surfDepth && o.medium.w<=1) {
             if (filterGlossy>0.f && minAlpha>0.f) {
                 float fgRough=sqrt(minAlpha);
                 surf.rough=max(surf.rough,fgRough);
@@ -369,7 +369,7 @@
             guide.specular=m.coat>0 ? mix(F,coat_fresnel(nv,o)+(1-coat_fresnel(nv,o))*F,m.coat) : F;
         }
         float3 origin=is_fiber(m) ? pos : ray_origin(pos,surf.geometric);
-        if (has_local_light && localLight.x>0 && !depth && primary && !is_fiber(m) && any(m.kd>0)) {
+        if (has_local_light && localLight.x>0 && !surfDepth && primary && !is_fiber(m) && any(m.kd>0)) {
             float2 u=nested(net.c,salt+0x7ebf5b1du,s).xy;
             float2 disk=polar(u.x)*sqrt(u.y);
             float3 n0=surf.geometric, axis=basis_x(n0);
@@ -425,9 +425,9 @@
         bool cached=probeW>=1.f;
         bool hasDirect=studio_mis || (runtime_features ? cam.limits.y>0 || cam.env.w>0 : has_lights || has_dome);
 #if BS_SURFACE_ONLY
-        bool finalMis=depth>0 && depth+1==limit && hasDirect && (m.ps+m.pc)>0 && !cached;
+        bool finalMis=surfDepth>0 && depth+1==limit && hasDirect && (m.ps+m.pc)>0 && !cached;
 #else
-        bool finalMis=depth>0 && depth+1==limit && hasDirect && (m.ps+m.pc)>0 && !cached && (!has_thermal || is_null_texture(hot)) &&
+        bool finalMis=surfDepth>0 && depth+1==limit && hasDirect && (m.ps+m.pc)>0 && !cached && (!has_thermal || is_null_texture(hot)) &&
             (!has_cryo || !cold.lo.w);
 #endif
         bool last=depth+1==limit && !finalMis;
@@ -439,7 +439,7 @@
             water=surf.water*dielectric_boundary(dot(surf.level,v),1/1.333f).reflectance;
         }
         float3 kd=probeW>0.f ? probe_albedo(m)*probeLight(probes,cam,pos,n)*probeW : float3(0);
-        if (has_photons && extra.fog2.w>0.f && (!primary || depth>0 || reflectedPane || inside>=0) && !is_fiber(m) && any(m.kd>0.f))
+        if (has_photons && extra.fog2.w>0.f && (!primary || surfDepth>0 || reflectedPane || inside>=0) && !is_fiber(m) && any(m.kd>0.f))
             kd+=probe_albedo(m)*caustic_hash_lookup(causticHash,pos,surf.geometric,extra.fog2.w);
         if (key_light(cam)) {
             Response key=solar(scene,objects,bank,cam,origin,v,m,vars.xy,time,airKey+2);
@@ -460,18 +460,18 @@
                 float nearLight=saturate(.29f-.71f*dot(radial,disk.z.xyz));
                 kd+=m.kd*disk.emit.rgb*(nearLight*.008f);
             }
-            if (!depth && spatial_filter(cam)) glint+=weight*beam;
+            if (!surfDepth && spatial_filter(cam)) glint+=weight*beam;
             else add_light(result,weight*beam,diffuse_part);
         }
         float rough=bs.z<m.pc ? m.gloss : bs.z<m.ps+m.pc ? sq(surf.rough) : 1.f;
         if (hasDirect) {
             // Reusing one reservoir across a polished edge correlates all
             // of its subpixel samples. Take fresh MIS proposals instead.
-            bool reuse=!depth && primary && (!temporal_filter(cam) || surf.metallic<.75f);
+            bool reuse=!surfDepth && primary && (!temporal_filter(cam) || surf.metallic<.75f);
             Response a=studio_mis ? studio_light(scene,order,objects,vertices,indices,bank,cam,origin,v,m,
-                                        vars.xyz,max(spread,.32f*rough),time,depth,last) :
+                                        vars.xyz,max(spread,.32f*rough),time,surfDepth,last) :
                 direct_light(scene,objects,bank,cam,env,cdf,origin,v,m,vars.xyz,last,time,
-                             pixel,hash32(salt+s*2039u),airKey+3,reuse ? hit.distance : 0.f,samples,guides
+                             pixel,hash32(salt+s*2039u),airKey+3,reuse ? (aired+hit.distance) : 0.f,samples,guides
 #if !BS_SURFACE_ONLY
                              ,hot,cold
 #endif
@@ -498,10 +498,10 @@
                         seen++;
                     }
                     device const CoalLight *pe = reinterpret_cast<device const CoalLight *>(bank.plumeEmbers) + pt->slot[pick].meta.y;
-                    uint fStrata = ((uint(pt->slot[pick].mode.y) & 2048u) != 0u && !depth) ? 4u : 1u;
+                    uint fStrata = ((uint(pt->slot[pick].mode.y) & 2048u) != 0u && !surfDepth) ? 4u : 1u;
                     Response f=fire_incident(scene,objects,bank,cam,bank.plumeTex[pick*kPlumeTexPerSlot],cold,pe,origin,v,m,z,time,airKey+43,last,fStrata);
                     float scale = float(nEmit) * (1 - water);
-                    if (!depth) {
+                    if (!surfDepth) {
                         result.diffuse+=weight*f.diffuse*scale;
                         result.glossy+=weight*f.gloss*scale;
                     } else add_light(result,weight*scale*(f.diffuse+f.gloss),diffuse_part);
@@ -510,9 +510,9 @@
                          int(aether.mode.x + 0.5f) != 5)) {
                 float3 z=nested(net.c,salt+0x46d2fu,s).xyz;
                 uint fFlags = uint(aether.mode.y);
-                uint fStrata = (fFlags & 64u) != 0u ? 8u : (((fFlags & 2048u) != 0u && !depth) ? 4u : 1u);
+                uint fStrata = (fFlags & 64u) != 0u ? 8u : (((fFlags & 2048u) != 0u && !surfDepth) ? 4u : 1u);
                 Response f=fire_incident(scene,objects,bank,cam,hot,cold,embers,origin,v,m,z,time,airKey+43,last,fStrata);
-                if (!depth) {
+                if (!surfDepth) {
                     result.diffuse+=weight*f.diffuse*(1-water);
                     result.glossy+=weight*f.gloss*(1-water);
                 } else add_light(result,weight*(1-water)*(f.diffuse+f.gloss),diffuse_part);
@@ -561,8 +561,8 @@
         // Two delta crossings on the eye ray are not two diffuse bounces.
         // Give the first object under a clear shell its full reflection
         // budget, just as it gets without the shell. No change to depth.
-        bool behindGlass=has_glass && split_glass(cam) && depth==2u && guide.cover;
-        if (depth>=2u && !behindGlass) {
+        bool behindGlass=has_glass && split_glass(cam) && surfDepth==2u && guide.cover;
+        if (surfDepth>=2u && !behindGlass) {
             if (bs.w>=survive) break;
             weight/=survive;
         }

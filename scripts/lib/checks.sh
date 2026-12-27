@@ -255,9 +255,8 @@ check_portable_c() {
 }
 
 # Non-vendor shader/include fragments (.metal.inc, .wgsl.inc, .hlsl.inc) stay bounded.
-# Budget is 800 temporarily; tighten to 750 once pathtrace_msl_transport.metal.inc is split.
 check_shader_incs() {
-  local bad=0 stats="" count=0 largest=0 c l tag rest budget=800
+  local bad=0 stats="" count=0 largest=0 c l tag rest budget=750
   stats="$(find "$ROOT/src" -type f -name '*.inc' -not -path '*/vendor/*' -print0 \
     | LC_ALL=C sort -z \
     | xargs -0 env LC_ALL=C ROOT_PREFIX="$ROOT/" INC_BUDGET="$budget" awk '
@@ -495,7 +494,7 @@ check_sizes_and_hygiene() {
   check_objc
   "$banner" "C and GPU header sizes (src/linux, src/win, src/gpu, at most 750 lines each)"
   check_portable_c
-  "$banner" "shader include sizes (non-vendor src/**/*.inc, at most 800 lines each)"
+  "$banner" "shader include sizes (non-vendor src/**/*.inc, at most 750 lines each)"
   check_shader_incs
   "$banner" "vendored pkg/ui headers (byte-identical to pkg/ui when present)"
   check_vendor_ui

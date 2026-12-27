@@ -93,13 +93,31 @@ struct HitOrder {
     device const Object *objects;
     PathHit nearest;
     Coverage coverage;
+#if MOVING && defined(BS_SURFACE_ONLY) && !BS_SURFACE_ONLY
+    device const MapBank *nullBank;
+#endif
 };
+#if MOVING && defined(BS_SURFACE_ONLY) && !BS_SURFACE_ONLY
+// Function-constant-free check for first_face(), which is fetched unspecialized.
+inline bool is_null_medium_raw(device const MapBank *bank, device const Object &o) {
+    if (!bank || o.finish.w != 0.f || o.medium.w != 1.f) return false;
+    device const uint *tbl = bank->matExt;
+    if (!tbl || o.label.x >= tbl[0]) return false;
+    uint extId = tbl[4u + o.label.x];
+    if (extId == 0u || extId > tbl[1]) return false;
+    device const MatExt *ext = (device const MatExt *)(tbl + tbl[2] + (extId - 1u) * 56u);
+    return ext->medium_id > 0u;
+}
+#endif
 // Committing the closest hit can prune the other side of a shared edge.
 // Keep it in the payload instead. Only a farther hit shortens traversal.
 // The guard band is for pruning alone; even a one-ulp lead wins outright.
 [[intersection(triangle, triangle_data, WORLD_TAGS)]]
 bool first_face(uint i [[instance_id]], uint p [[primitive_id]], float t [[distance]],
                 float2 uv [[barycentric_coord]], ray_data HitOrder &best [[payload]]) {
+#if MOVING && defined(BS_SURFACE_ONLY) && !BS_SURFACE_ONLY
+    if (best.nullBank && is_null_medium_raw(best.nullBank, best.objects[i])) return false;
+#endif
     uint id=best.nearest.instance_id;
     if (id!=~0u) {
         float d=best.nearest.distance;
@@ -131,7 +149,11 @@ PathHit first_hit(World world,device const Object *objects,TieTable order,ray r,
             out=PathHit{h.instance_id,h.primitive_id,h.distance,h.triangle_barycentric_coord};
     } else {
         q.force_opacity(forced_opacity::non_opaque);
+#if MOVING && defined(BS_SURFACE_ONLY) && !BS_SURFACE_ONLY
+        HitOrder best={objects,{~0u,0,0,float2(0)},world.coverage,nullptr};
+#else
         HitOrder best={objects,{~0u,0,0,float2(0)},world.coverage};
+#endif
         if (has_alpha) best.coverage=ray_coverage(world.coverage,r);
         else best.coverage.bank=nullptr;
 #if MOVING
@@ -150,3 +172,125 @@ PathHit first_hit(World world,device const Object *objects,TieTable order,ray r,
 #endif
     return out;
 }
+
+#if defined(BS_SURFACE_ONLY) && !BS_SURFACE_ONLY
+// When a ray lands on an index-matched (ior == 1) volume-box face, stepping past
+// it with ray_origin() or past_pane() would jump over a coplanar or tightly
+// intersecting solid (e.g. a dust box resting flush on an opaque y = 0 floor).
+// Probe [tLo, tHi] along the ray for the nearest non-null-medium triangle.
+inline bool null_medium_solid_hit(World world, device const Object *objects,
+                                  device const MapBank &bank, float3 origin, float3 dir,
+                                  float tLo, float tHi, uint mask, float time,
+                                  thread PathHit &out, thread bool &front) {
+    if (!has_hetero_medium || tHi < tLo) return false;
+    ray slab(origin, dir, max(0.f, tLo), tHi);
+#if !MOVING
+    (void)time;
+    intersection_params params;
+    params.assume_geometry_type(geometry_type::triangle);
+    params.force_opacity(forced_opacity::non_opaque);
+    intersection_query<triangle_data, instancing> q(slab, world.tree, mask, params);
+    Coverage cov = has_alpha ? ray_coverage(world.coverage, slab) : world.coverage;
+    bool found = false;
+    PathHit best = {~0u, 0u, tHi, float2(0.f)};
+    bool bestFront = true;
+    while (q.next()) {
+        uint i = q.get_candidate_instance_id();
+        if (is_null_medium(bank, objects[i])) continue;
+        float t = q.get_candidate_triangle_distance();
+        uint p = q.get_candidate_primitive_id();
+        if (found) {
+            if (t > best.distance) continue;
+            if (t == best.distance &&
+                (i == best.instance_id ? p >= best.primitive_id
+                                       : objects[i].label.x > objects[best.instance_id].label.x))
+                continue;
+        }
+        float2 bc = q.get_candidate_triangle_barycentric_coord();
+        if (has_alpha && !covered(cov, objects[i], p, bc)) continue;
+        best = PathHit{i, p, t, bc};
+        bestFront = q.is_candidate_triangle_front_facing();
+        found = true;
+    }
+    if (found) { out = best; front = bestFront; }
+    return found;
+#else
+    // Metal's intersection_query does not accept motion tags; shadow rays
+    // without a TieTable probe both winding sides (catching an oppositely-wound
+    // coplanar floor at the exact same t) and step past null-medium hits by 1 ULP.
+    Query q;
+    q.assume_geometry_type(geometry_type::triangle);
+    for (uint k = 0u; k < 8u; ++k) {
+        q.set_triangle_cull_mode(triangle_cull_mode::none);
+        auto h = visible_hit(q, slab, world, mask, time);
+        if (h.type != intersection_type::triangle) return false;
+        if (!is_null_medium(bank, objects[h.instance_id])) {
+            out = PathHit{h.instance_id, h.primitive_id, h.distance, h.triangle_barycentric_coord};
+            front = h.triangle_front_facing;
+            return true;
+        }
+        q.set_triangle_cull_mode(h.triangle_front_facing ? triangle_cull_mode::front : triangle_cull_mode::back);
+        auto opp = visible_hit(q, ray(origin, dir, slab.min_distance, h.distance), world, mask, time);
+        if (opp.type == intersection_type::triangle && !is_null_medium(bank, objects[opp.instance_id])) {
+            out = PathHit{opp.instance_id, opp.primitive_id, opp.distance, opp.triangle_barycentric_coord};
+            front = opp.triangle_front_facing;
+            return true;
+        }
+        float next = as_type<float>(as_type<uint>(abs(h.distance)) + 1u);
+        if (next > slab.max_distance) return false;
+        slab.min_distance = next;
+    }
+    return false;
+#endif
+}
+
+// Exact variant for path() rays that carry the TieTable (handles MOVING == 1/2
+// same-winding coplanar ties via first_face's nullBank filter).
+inline bool null_medium_solid_hit_ordered(World world, device const Object *objects,
+                                          TieTable order, device const MapBank &bank,
+                                          float3 origin, float3 dir, float tLo, float tHi,
+                                          uint mask, float time, thread PathHit &out) {
+#if !MOVING
+    (void)order;
+    bool front = true;
+    return null_medium_solid_hit(world, objects, bank, origin, dir, tLo, tHi, mask, time, out, front);
+#else
+    if (!has_hetero_medium || tHi < tLo) return false;
+    Query q;
+    q.assume_geometry_type(geometry_type::triangle);
+    q.force_opacity(forced_opacity::non_opaque);
+    ray slab(origin, dir, max(0.f, tLo), tHi);
+    HitOrder best = {objects, {~0u, 0u, 0.f, float2(0.f)}, world.coverage, &bank};
+    if (has_alpha) best.coverage = ray_coverage(world.coverage, slab);
+    else best.coverage.bank = nullptr;
+    q.intersect(slab, world.tree, mask, time, order, best);
+    if (best.nearest.instance_id == ~0u) return false;
+    out = best.nearest;
+    return true;
+#endif
+}
+
+// Triangle occlusion test that steps past index-matched (ior == 1) volume-box
+// faces without skipping a coplanar solid behind them (used by contact shadows).
+inline bool null_medium_occluded(World scene, ray shadow, uint mask, float time) {
+    Query test;
+    test.assume_geometry_type(geometry_type::triangle);
+    test.accept_any_intersection(false);
+    device const MapBank &bank = *scene.coverage.bank;
+    for (uint k = 0u; k < 16u; ++k) {
+        auto h = visible_hit(test, shadow, scene, mask, time);
+        if (h.type == intersection_type::none) return false;
+        if (!is_null_medium(bank, scene.objects[h.instance_id])) return true;
+        float eps = max(0x1p-19f, h.distance * 0x1p-18f);
+        float next = h.distance + eps;
+        PathHit sh; bool sf = true;
+        if (null_medium_solid_hit(scene, scene.objects, bank, shadow.origin, shadow.direction,
+                                  max(shadow.min_distance, h.distance - eps),
+                                  min(shadow.max_distance, next), mask, time, sh, sf))
+            return true;
+        if (next >= shadow.max_distance) return false;
+        shadow.min_distance = next;
+    }
+    return false;
+}
+#endif

@@ -1,118 +1,4 @@
-// One observation per camera sample, before turning or entering a solid.
-// Spectral paths share the segment, as do orbital quadrature slices.
-struct EyeSample { float3 volume, sky, transmittance, matte; };
-struct Guide {
-    float3 normal, albedo;
-    float depth, rough;
-    bool spectral;
-    uint instance;
-    float second;
-    uint cover;
-    float4 window;
-    float metal;
-    float3 diffuse, specular;
-};
-// A rough camera reflection contributes radiance, never the material
-// or coverage of the transmitted image. ~0u still means a real escape.
-constant uint pane_image=~1u;
-struct PrimaryRay { float distance, transmission; };
-struct Light { float3 diffuse, glossy; };
-void add_light(thread Light &sum, float3 power, float3 diffuse_part) {
-    sum.diffuse += power*diffuse_part;
-    sum.glossy += power*(1-diffuse_part);
-}
-// Distance haze over the eye's straight line, `gone` metres of it already behind the ray and `ahead`
-// to go: taken out of the light still to come, added to what the eye already has.
-void veil(constant TraceExtra &extra,device const Object *objects,uint lights,ray r,float gone,float ahead,bool seen,
-          thread float3 &weight,thread Light &result,thread EyeSample &eye,thread PrimaryRay &eyeRay,
-          float priorDist,thread float &fogOp,bool eyeSeg) {
-    float opacity=0.f;
-    float3 haze=analytic_fog(extra,objects,lights,r.origin-gone*r.direction,r.direction,gone+ahead,opacity,priorDist,fogOp);
-    if (opacity<=0.f) return;
-    float3 add=weight*(opacity*haze);
-    result.glossy+=add;
-    if (write_volume && seen) eye.volume+=add;
-    weight*=1.f-opacity;
-    fogOp=min(extra.fog1.w,fogOp+(1.f-fogOp)*opacity);
-    if (write_primary && eyeSeg) eyeRay.transmission*=1.f-opacity;
-    if (write_transmittance && seen) eye.transmittance*=1.f-opacity;
-}
-// Bit-level checks stay intact under MTLMathModeFast (unlike isfinite()).
-bool finite1(float v) { return (as_type<uint>(v)&0x7fffffffu)<0x7f800000u; }
-float3 finite3(float3 v) { return all((as_type<uint3>(v)&0x7fffffffu)<0x7f800000u) ? v : float3(0.f); }
-float4 moment(float3 c) { return float4(c,dot(c,c)/3); }
-// Use exactly the serial comparison order, including ties and the third peak.
-void deposit(constant Camera &cam,Light value,thread float4 &a,thread float4 &b,
-             thread float &worst,thread float &second,thread float &third,
-             thread Light &brightest,thread Light &runner) {
-    float intensity=peak(value.diffuse+value.glossy);
-    if (winsorize(cam) && intensity>second) {
-        third=second;
-        if (intensity>worst) {
-            second=worst; runner=brightest;
-            worst=intensity; brightest=value;
-        } else { second=intensity; runner=value; }
-    } else if (winsorize(cam)) third=max(third,intensity);
-    a+=moment(value.diffuse);
-    b+=moment(value.glossy);
-}
-// Conservative ray-vs-panel test for solid-glass mirror NEE when the host
-// proved every visible non-star emitter is a static unit-square XY panel
-// (planar_lights). Rejects only rays that cannot hit any emitter, keeping
-// the actual first_hit result bit-identical.
-inline bool glass_nee_may_hit(device const Object *objects, uint lightCount, float3 start, float3 dir) {
-    for (uint li=0; li<lightCount; ++li) {
-        device const Object &lp=objects[li];
-        float kw=lp.finish.w;
-        if (kw==4.f || kw==6.f || kw==8.f || lamp_is_hidden_field(lp)) continue;
-        float3 toO=lp.origin.xyz-start;
-        float denom=dot(dir,lp.nz.xyz);
-        float num=dot(toO,lp.nz.xyz);
-        if (abs(denom)<=1e-12f) {
-            if (abs(num)<=1e-3f) return true;
-            continue;
-        }
-        float tl=num/denom;
-        if (!finite1(tl)) return true;
-        if (tl>-1e-3f) {
-            float3 rel=dir*tl-toO;
-            if (abs(dot(rel,lp.nx.xyz))<=0.502f && abs(dot(rel,lp.ny.xyz))<=0.502f) return true;
-        }
-    }
-    return false;
-}
 #if BS_SURFACE_ONLY
-struct FlatAcc {
-    float4 a, b, normal, base;
-    float worst, second, third;
-    Light brightest, runner;
-    uint first, paneImages;
-    bool mixed;
-};
-inline void flat_deposit(constant Camera &cam, Light value, thread const Guide &g,
-                         float eyeCos, uint s, thread FlatAcc &acc) {
-    value.diffuse=finite3(value.diffuse);
-    value.glossy=finite3(value.glossy);
-    bool needAov=write_aov;
-    bool needGeo=has_photons || has_volumetrics || write_aov;
-    if (needAov || needGeo) {
-        uint id=g.instance;
-        if ((has_panes || has_glass || has_alpha) && id==pane_image) ++acc.paneImages;
-        else {
-            if (s==acc.paneImages) acc.first=id;
-            acc.mixed=acc.mixed || id!=acc.first;
-        }
-    }
-    if (needGeo) {
-        float gd=finite1(g.depth) ? g.depth : 60000.f;
-        acc.normal+=float4(finite3(g.normal),clamp(gd*eyeCos,0.f,65000.f));
-    }
-    if (needAov) {
-        float gr=finite1(g.rough) ? g.rough : -1.f;
-        acc.base+=float4(finite3(g.albedo),gr);
-    }
-    deposit(cam,value,acc.a,acc.b,acc.worst,acc.second,acc.third,acc.brightest,acc.runner);
-}
 #define BS_PATH_CONTINUE do { stepAlive=true; } while (false); break
 // Surface-only exposures carry no thermal or cold-vapor state, so inlining
 // path() lets Metal drop unused guide/argument traffic safely.
@@ -150,8 +36,8 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
     // Visibility follows the optical path, not the number of intersections.
     // Refraction alone must not reveal a camera-flagged softbox.
     uint mask=1u;
-    MediumStack media=medium_empty();
-    int inside=-1;
+    MediumStack media=init_null_media(objects,bank,r.origin,mask,time);
+    int inside=medium_top(media);
     // Preserve the continuous, analytically connected front reflection
     // outside the stochastic transmitted-light reconstruction.
     bool protect=split_glass(cam) && spatial_filter(cam);
@@ -194,8 +80,8 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             last_dist=0;
             launch={float3(0),float3(0),0};
             mask=7u;
-            media=medium_empty();
-            inside=-1;
+            media=init_null_media(objects,bank,r.origin,mask,time);
+            inside=medium_top(media);
             apparent=sp.walked;
             reflectedPane=false;
             eyeChain=false;
@@ -235,7 +121,8 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
     [[unroll(1)]] for (uint depth=0;depth<=limit;++depth) {
 #endif
         bool terminal=depth==limit;
-        bool hazy=has_local_light && extra.fog0.x>0.f && primary && depth==airCrossings;
+        uint surfDepth=depth-airCrossings;
+        bool hazy=has_local_light && extra.fog0.x>0.f && primary && !surfDepth;
 #if !BS_SURFACE_ONLY
         if (has_hetero_medium) scene.coverage.within=
             inside>=0 && objects[inside].finish.w==0 && medium_lookup(bank,objects[inside].label.x) ? uint(inside)+1u : 0u;
@@ -248,7 +135,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         float3 preWeight=weight;
         float preReach=0.f;
         bool preTried=false, preWalked=false;
-        if (has_hetero_medium && has_glass && inside>=0 && !terminal && !hazy && depth>airCrossings &&
+        if (has_hetero_medium && has_glass && inside>=0 && !terminal && !hazy && surfDepth>0u &&
             !(has_panes || has_thermal || has_cryo || (has_local_light && localLight.w>0)) &&
             objects[inside].finish.w==0) {
             device const HeteroMedium *preHm=medium_lookup(bank,objects[inside].label.x);
@@ -270,6 +157,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         ray qr=r;
         if (preWalked) qr.max_distance=preW.stop;
         PathHit hit=first_hit(scene,objects,order,qr,mask,time);
+        if (has_hetero_medium) resolve_null_medium_hit(scene,objects,order,vertices,indices,bank,r,mask,time,hit);
         bool preScatter=preWalked && hit.instance_id==~0u;
 #else
         PathHit hit=first_hit(scene,objects,order,r,mask,time);
@@ -281,64 +169,69 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         uint stratum=(pixel.x>>2)+65537u*(pixel.y>>2)+uint(cam.temporal.x)*0xdf1e5u;
         uint2 airKey=uint2(randomKey,hash32(stratum+(s>>4)*479u+depth*313u));
         // Save the first interface before pane traversal or a steam guide can replace it.
-        if (write_primary && primary && !depth) {
-            eyeRay.distance=hit.instance_id==~0u ? 1e30f : hit.distance;
-            eyeRay.transmission=transmittance(cam,r.origin,r.direction,eyeRay.distance,airKey);
+        if (write_primary && primary && !surfDepth) {
+            float seg=hit.instance_id==~0u ? 1e30f : hit.distance;
+            eyeRay.distance=hit.instance_id==~0u ? 1e30f : aired+hit.distance;
+            float tr=transmittance(cam,r.origin,r.direction,seg,airKey);
+            eyeRay.transmission=!depth ? tr : eyeRay.transmission*tr;
         }
         float4 volHit = float4(0.0f);
         if (has_panes || has_thermal || has_cryo || (has_local_light && localLight.w>0)) {
             bool wasRefl=reflectedPane;
-            pass_panes(scene,objects,order,r,hit,primary ? depth : depth+1,mask,time,net,bseed,s,weight,last_pdf,
+            pass_panes(scene,objects,order,r,hit,primary ? surfDepth : surfDepth+1,mask,time,net,bseed,s,weight,last_pdf,
                 bank,cam,
 #if !BS_SURFACE_ONLY
                 hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,mx,cold,
 #endif
                 width,fireMirror,spread,protect ? glint : result.glossy,result.glossy,reflectedPane,inside<0 ? localLight.zw : float2(0),
-                primary && !depth ? splits : nullptr,splitCount, (primary && !depth) ? &volHit : nullptr,
+                primary && !surfDepth ? splits : nullptr,splitCount, (primary && !surfDepth) ? &volHit : nullptr,
 #if !BS_SURFACE_ONLY
                 memo,
 #else
                 nullptr,
 #endif
-                (write_volume && primary && !depth) ? &eye.volume : nullptr,
-                write_primary && primary && !depth ? &eyeRay.transmission : nullptr,
+                (write_volume && primary && !surfDepth) ? &eye.volume : nullptr,
+                write_primary && primary && !surfDepth ? &eyeRay.transmission : nullptr,
                 (has_local_light && extra.fog0.x>0.f) ? &extra : nullptr,hazy ? aired : fogDist,fogOp);
             if (!wasRefl && reflectedPane) { last_gloss=float3(1.f); guideChain=false; }
-            if (primary && !depth && volHit.w > 0.0f && hit.instance_id == ~0u) {
+#if !BS_SURFACE_ONLY
+            if (has_panes && has_hetero_medium) resolve_null_medium_hit(scene,objects,order,vertices,indices,bank,r,mask,time,hit);
+#endif
+            if (primary && !surfDepth && volHit.w > 0.0f && hit.instance_id == ~0u) {
                 guide.normal = volHit.xyz;
-                guide.depth = volHit.w;
+                guide.depth = aired + volHit.w;
             }
         }
-        if (write_transmittance && primary && !depth && mask==1u) eye.transmittance=weight;
+        if (write_transmittance && primary && !surfDepth && mask==1u) eye.transmittance=weight;
         if (hit.instance_id==~0u && !preScatter) {
-            float3 flux=terminal ? env_miss(env,cdf,cam,r.direction,last_pdf) : (!depth && primary && backdrop) ? sky
+            float3 flux=terminal ? env_miss(env,cdf,cam,r.direction,last_pdf) : (!surfDepth && primary && backdrop) ? sky
                 : sky_radiance(cam,r.direction)+env_miss(env,cdf,cam,r.direction,last_pdf);
             if (has_lights) {
                 bool skipC=!studio_mis && has_photons && cam.reuse.z>0 && receiver && caustic;
                 flux+=use_light_tree(bank) ? distant_disk_tree(bank,objects,r.direction,last_pdf,uint(cam.tuning.w),skipC)
                                            : distant_disk(objects,uint(cam.limits.y),r.direction,last_pdf,uint(cam.tuning.w),skipC);
             }
-            if (depth && inside<0) flux*=transmittance(cam,r.origin,r.direction,cam.air.w,airKey);
-            if (write_sky && primary && !depth && mask==1u) eye.sky=weight*flux;
+            if (surfDepth && inside<0) flux*=transmittance(cam,r.origin,r.direction,cam.air.w,airKey);
+            if (write_sky && primary && !surfDepth && mask==1u) eye.sky=weight*flux;
             add_light(result,weight*flux,diffuse_part);
             break;
         }
-        uint salt=bseed+depth*0x9e3779b9u;
+        uint salt=bseed+surfDepth*0x9e3779b9u;
         if (!preScatter) {
             if (eyeChain || guideChain) apparent+=hit.distance/(inside<0 ? 1.f : objects[inside].medium.w);
             if (followGloss) {
                 guide.second+=hit.distance;
                 followGloss=objects[hit.instance_id].finish.w==-6;
-            } else if (!studio_mis && depth==1) guide.second=hit.distance;
+            } else if (!studio_mis && surfDepth==1) guide.second=hit.distance;
         }
         uint4 sb=net.b, sc=net.c;
-        if (depth && !terminal) {
-            uint slot=depth<6u ? depth-1u : (depth-1u)%5u;
-            uint row=depth<6u ? (tick&1023u) : ((tick^(tick>>3)^(tick>>4)^(tick>>6))&1023u);
+        if (surfDepth && !terminal) {
+            uint slot=surfDepth<6u ? surfDepth-1u : (surfDepth-1u)%5u;
+            uint row=surfDepth<6u ? (tick&1023u) : ((tick^(tick>>3)^(tick>>4)^(tick>>6))&1023u);
             sb=bounces[row*10u+slot*2u];
             sc=bounces[row*10u+slot*2u+1u];
         }
-        float4 vars=terminal ? float4(0) : (depth ? nested(sb,salt,s) : screen_net(sb,salt,key,s));
+        float4 vars=terminal ? float4(0) : (surfDepth ? nested(sb,salt,s) : screen_net(sb,salt,key,s));
         float4 bs=terminal ? float4(0) : nested(sc,salt+4u,s);
         if (has_glass && inside>=0) {
             device const Object &medium=objects[inside];
@@ -350,7 +243,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 PhaseLobe baseLobe=phase_lobe(*hm,medium,r.direction);
                 PhaseLobe lobe=baseLobe;
                 bool lit=(hm->meta.w&kMediumLit)!=0u && !studio_mis && !probe_grid(cam);
-                bool gather=lit && !terminal && primary && depth==airCrossings;
+                bool gather=lit && !terminal && primary && !surfDepth;
                 bool canSim=!gather && medium.medium.w==1.f && hm->emit_color_scale.w<=0.f;
                 float simScale=canSim ? medium_sim_scale(baseLobe,heteroScatters) : 1.f;
                 if (simScale<1.f) { lobe.g=0.f; lobe.back=0.f; lobe.share=0.f; }
@@ -462,7 +355,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 BS_PATH_CONTINUE;
             }
             if (guideChain && any(sigma_a>0.f)) guideTint*=exp(-sigma_a*hit.distance);
-        } else if (depth) weight*=transmittance(cam,r.origin,r.direction,hit.distance,airKey);
+        } else if (surfDepth) weight*=transmittance(cam,r.origin,r.direction,hit.distance,airKey);
         device const Object &o=objects[hit.instance_id];
         float3 pos=r.origin+hit.distance*r.direction;
 #if SPECIALIZE
@@ -472,18 +365,18 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
 #else
         const bool sphereHit=false;
 #endif
-        if (!depth) guide.instance=hit.instance_id;
-        if (write_matte && has_mat_ext && primary && !depth && mask==1u && o.finish.w==0) {
+        if (!surfDepth) guide.instance=hit.instance_id;
+        if (write_matte && has_mat_ext && primary && !surfDepth && mask==1u && o.finish.w==0) {
             device const MatExt *me=mat_ext_lookup(bank,o.label.x);
             if (me && me->matte_group>0u) {
                 uint mg=me->matte_group;
                 eye.matte=float3(mg==1u ? 1.f : 0.f, mg==2u ? 1.f : 0.f, mg==3u ? 1.f : 0.f);
             }
         }
-        if (has_holdout && primary && !depth && mask==1u && is_holdout(o)) {
+        if (has_holdout && primary && !surfDepth && mask==1u && is_holdout(o)) {
             // Retain the depth and identity of the first solid for air, IDs
             // and filtering; only the supplied plate shows through the matte.
-            guide.depth=hit.distance;
+            guide.depth=aired+hit.distance;
             float3 backing=sky*(1-o.lamp.x);
             if (write_sky) eye.sky=weight*backing;
             if (o.lamp.x>0) {
@@ -494,7 +387,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                     float2 bc=hit.triangle_barycentric_coord;
                     Facet f=surface_facet(o,vertices+o.span.x,indices+o.span.z+3*hit.primitive_id,bc,time);
                     float2 uv=f.a.uv+(f.b.uv-f.a.uv)*bc.x+(f.c.uv-f.a.uv)*bc.y;
-                    Footprint foot=camera_footprint(lens_at(cam,time),r.direction,hit.distance*pitch);
+                    Footprint foot=camera_footprint(lens_at(cam,time),r.direction,(aired+hit.distance)*pitch);
                     MapUV q=map_uv(f.a,f.b,f.c,object_basis(o,time),uv,o.maps.w,r.direction,foot);
                     ink*=image_map(bank,o.maps.x,q,true);
                 }
@@ -510,21 +403,12 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         if (has_hetero_medium && !sphereHit && o.finish.w==0 && o.medium.w==1.f) {
             device const MatExt *vExt=mat_ext_lookup(bank,o.label.x);
             if (vExt && vExt->medium_id>0u) {
-                if (!depth) guide.instance=~0u;
-                Facet vf=surface_facet(o,vertices+o.span.x,indices+o.span.z+3*hit.primitive_id,
-                                       hit.triangle_barycentric_coord,time);
-                bool vEnter=dot(vf.n,-r.direction)>=0.f;
-                float3 vGeo=dot(vf.geometric,-r.direction)<0.f ? -vf.geometric : vf.geometric;
-                float3 vPos=triangle_hit_pos(o,vertices+o.span.x,indices+o.span.z+3*hit.primitive_id,
-                                             hit.triangle_barycentric_coord,time);
+                if (!surfDepth) guide.instance=~0u;
                 width+=spread*hit.distance;
                 if (last_pdf>0.f) last_dist+=hit.distance;
-                if (vEnter) medium_push(media,int(hit.instance_id),uchar(vExt->dielectric_priority&0xffu));
-                else medium_remove(media,int(hit.instance_id));
-                inside=medium_top(media);
+                r=cross_null_medium(objects,vertices,indices,bank,hit,*vExt,r,mask,time,media,inside);
                 if (thinCrossings<16u) { ++thinCrossings; ++limit; }
                 ++airCrossings; aired+=hit.distance;
-                r=ray(ray_origin(vPos,-vGeo),r.direction,0.f,INFINITY);
                 BS_PATH_CONTINUE;
             }
         }
@@ -553,9 +437,9 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 float omega=cap_area(sq(o.x.x),dot(to,to));
                 if (last_pdf>0) balance=mis(last_pdf,o.ny.w/omega);
                 flux=stellar_flux(o,normalize(pos-o.origin.xyz),r.direction);
-                if (!depth && primary) flux*=o.base.x;
+                if (!surfDepth && primary) flux*=o.base.x;
                 float coronaT=photosphere_T(o,cam,r.origin,r.direction,hit.distance,airKey+4);
-                if (write_transmittance && primary && !depth) eye.transmittance*=coronaT;
+                if (write_transmittance && primary && !surfDepth) eye.transmittance*=coronaT;
                 flux*=coronaT;
             } else {
                 if (last_pdf>0 && studio_mis && (screen || o.finish.w>0))
@@ -575,10 +459,10 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             float3 dp=diffuse_part;
             if (ss<1.f || ds<1.f) {
                 flux*=mix(float3(ds),float3(ss),last_gloss);
-                if (depth==1u && primary) dp=(diffuse_part*ds)/max(diffuse_part*ds+(1.f-diffuse_part)*ss,1e-10f);
+                if (surfDepth==1u && primary) dp=(diffuse_part*ds)/max(diffuse_part*ds+(1.f-diffuse_part)*ss,1e-10f);
             }
             add_light(result,weight*flux*balance,dp);
-            if (!depth) guide.depth=hit.distance;
+            if (!surfDepth) guide.depth=aired+hit.distance;
             break;
         }
         if (terminal) break;
@@ -587,13 +471,13 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         // scattering actually selects a rough lobe.
         float3 v=-r.direction;
         width+=spread*hit.distance;
-        Lens footLens=(!depth || guideChain) ? lens_at(cam,time) : Lens{};
-        Footprint foot=(!depth || (guideChain && dot(r.direction,footLens.fwd)>0.5f)) ?
-            camera_footprint(footLens,r.direction,depth ? width : hit.distance*pitch) :
+        Lens footLens=(!surfDepth || guideChain) ? lens_at(cam,time) : Lens{};
+        Footprint foot=(!surfDepth || (guideChain && dot(r.direction,footLens.fwd)>0.5f)) ?
+            camera_footprint(footLens,r.direction,surfDepth ? width : (aired+hit.distance)*pitch) :
             cone_footprint(r.direction,width);
-        bool allowPom=depth<2 || guideChain;
+        bool allowPom=surfDepth<2 || guideChain;
         // The first two bounces never play roulette, so its number is free to pick a thread there.
-        float yarn=depth<2u ? bs.w : uniform01(randomKey^0x2f6e2b1du);
+        float yarn=surfDepth<2u ? bs.w : uniform01(randomKey^0x2f6e2b1du);
 #if SPECIALIZE
         Surface surf=sphereHit ? sphere_surface(o,sphereOutN,v,width,sphere_tint(scene.spheres,hit.primitive_id)) :
                      filtered_surface(o,vertices+o.span.x,indices+o.span.z+3*hit.primitive_id,
@@ -617,7 +501,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             }
         }
 #endif
-        bool subject=!depth || (eyeChain && o.finish.w!=-6);
+        bool subject=!surfDepth || (eyeChain && o.finish.w!=-6);
         if (o.pbr.y>0 || (has_thermal && o.closeX.w==4)) {
             // A visible emissive texel is deterministic, even when the
             // illumination of the supporting surface is very noisy.
@@ -675,9 +559,9 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         // A transmission lottery is not a change of pigment. Guide the
         // diffuse term by the real substrate, even on a transmitted ray.
         if (has_mat_ext && has_weather && hitExt && (hitExt->weather_flags & kWeatherAo) &&
-            depth<2u && !solid && (!has_fiber || surf.strand.y==0.f)) {
+            surfDepth<2u && !solid && (!has_fiber || surf.strand.y==0.f)) {
             float aoStr=hitExt->ao.w, aoRad=hitExt->weather_params.x;
-            uint aoRays=depth==0u ? 2u : 1u;
+            uint aoRays=surfDepth==0u ? 2u : 1u;
             float3 aoOrg=ray_origin(pos,surf.geometric);
             float3 aoT=basis_x(surf.geometric), aoB=cross(surf.geometric,aoT);
             float aoHits=0.f;
@@ -714,7 +598,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         // Skip writing hard opaque guide discontinuities for faint stochastic alpha_map
         // hits (alpha_cutoff == 0, alpha < 0.35, e.g. steam/mist cards) so OIDN aux=clean
         // averages only the clean background behind them; foliage at alpha >= 0.35 is untouched.
-        if (has_alpha && primary && !depth && !sphereHit && !spatial_filter(cam) && !temporal_filter(cam) &&
+        if (has_alpha && primary && !surfDepth && !sphereHit && !spatial_filter(cam) && !temporal_filter(cam) &&
             o.optic.w==0.f && alpha_binding(o)!=0u) {
             device const uint *atri=indices+o.span.z+3*hit.primitive_id;
             device const Vertex *amesh=vertices+o.span.x;
@@ -730,9 +614,9 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         if (writeGuide) {
             // The refracted path owns the substrate. Keep the covering
             // interface as a separate sample-budget decision.
-            if (!depth && clear) {
+            if (!surfDepth && clear) {
                 guide.cover=o.label.x+1;
-                if (studio_mis) guide.window=float4(n,hit.distance);
+                if (studio_mis) guide.window=float4(n,aired+hit.distance);
             }
             float3 gn=n;
             // Blend guide normal softly toward the smooth clearcoat normal so OIDN preserves sharp
@@ -745,7 +629,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 if (cl2>1.0e-8f) gn=cn*rsqrt(cl2);
             }
             if (!keepGlassNormal) guide.normal=gn;
-            if (!depth && glassBumped) keepGlassNormal=true;
+            if (!surfDepth && glassBumped) keepGlassNormal=true;
             float3 ga=clear ? float3(1) : surf.base;
             if (!clear) {
                 if (surf.ao<1.f) ga*=mix(surf.ao,1.f,surf.metallic);
@@ -763,9 +647,9 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 }
             }
             if (has_mat_ext && !clear && hitExt && hitExt->weave_warp!=0u && any(surf.swatch>0.f)) ga*=surf.swatch;
-            if (!clear && depth>0u && guideChain && !spatial_filter(cam) && !temporal_filter(cam)) ga*=guideTint;
+            if (!clear && surfDepth>0u && guideChain && !spatial_filter(cam) && !temporal_filter(cam)) ga*=guideTint;
             guide.albedo=ga;
-            guide.depth=(eyeChain || guideChain) ? apparent : hit.distance;
+            guide.depth=(eyeChain || guideChain) ? apparent : (aired+hit.distance);
             guide.rough=clear ? -.5f : surf.rough;
             guide.spectral=guide.spectral || (has_dispersion && glass && o.optic.z>0);
             guide.instance=hit.instance_id;
@@ -777,14 +661,14 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         // For spatial reconstruction carry its screen-space line instead.
         // Double the angle so opposite sweeps agree; crossing locks cancel.
         // z=-2 distinguishes this guide from any unit surface normal.
-        if (!depth && has_fiber && surf.strand.y!=0 && spatial_filter(cam) && !temporal_filter(cam)) {
+        if (!surfDepth && has_fiber && surf.strand.y!=0 && spatial_filter(cam) && !temporal_filter(cam)) {
             Lens lens=lens_at(cam,time);
             float3 t=surf.frame.b;
             t-=r.direction*(dot(t,lens.fwd)/max(.001f,dot(r.direction,lens.fwd)));
             float2 a=float2(dot(t,lens.right),-dot(t,lens.up));
             guide.normal=float3(float2(a.x*a.x-a.y*a.y,2*a.x*a.y)/max(.01f,dot(a,a)),-2.f);
         }
-        if (!depth && o.finish.w==0 && o.lamp.x>0) {
+        if (!surfDepth && o.finish.w==0 && o.lamp.x>0) {
             float3 plate=o.cone.xyz;
             if (o.maps.x>0) plate*=surf.base/max(o.base.rgb,.00001f);
             result.glossy+=o.lamp.x*print_radiance(plate)/max(cam.quality.w,.00001f);

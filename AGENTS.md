@@ -31,8 +31,7 @@ Layout: the engine (`src/` minus `src/examples/`), native platform hosts (`src/m
   into a new file in the same folder. Films are exempt.
 - **Native C/Obj-C and shader files stay small.** Each `.c`, `.m`, and `.h` file in `src/mac/`,
   `src/linux/`, `src/win/`, and `src/gpu/` is at most 750 lines, and each non-vendor `src/**/*.inc`
-  shader include is at most 800 lines (tightening to 750 once `pathtrace_msl_transport.metal.inc`
-  is split). Every `src/mac/*.m` and non-vendor `src/{linux,win}/**/*.c` is listed in `c_sources`
+  shader include is at most 750 lines. Every `src/mac/*.m` and non-vendor `src/{linux,win}/**/*.c` is listed in `c_sources`
   in `src/package.blood`; macOS Obj-C compiles under `-std=c23 -fobjc-arc -Wall -Wextra -Werror`
   and exports only `bloodshot_*` symbols.
 - **Lint is clean.** `blood-lint.json` is `{"lexicon": true, "allow": []}` — 0 warnings and 0
