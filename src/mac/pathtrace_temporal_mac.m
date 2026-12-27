@@ -63,11 +63,16 @@ bool bs_trace_render_merge(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex 
             if (!plan.hit[i]) output = i;
     }
     unsigned misses = 0;
+    uint32_t installed = plan.window.center;
     for (uint32_t step = 0; step <= plan.window.count; ++step) {
         bool warm = step < plan.window.count;
         uint32_t i = warm ? step : output;
         if (warm && (i == output || plan.hit[i])) continue;
         @autoreleasepool {
+            if (frame->mergePatches && installed != i && (!plan.hit[i] || !simple)) {
+                if (!bs_trace_apply_merge_patch(&plan.patch[i], frame->mergeRest, err, cap)) return false;
+                installed = i;
+            }
             BsTrace raw = {0}, *exposure = frame;
             if (i != plan.window.center) {
                 if (!bs_trace_exposure(&raw, plan.packet[i], n, err, cap)) return false;
@@ -91,8 +96,9 @@ bool bs_trace_render_merge(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex 
         }
     }
     if (getenv("BLOODSHOT_GPU_INFO"))
-        fprintf(stderr, "trace: merge f%u %u raw, %u traced\n",
-                (unsigned)frame->camera[BS_CAM_SAMPLE_TICK], plan.window.count, misses);
+        fprintf(stderr, "trace: merge f%u %u raw, %u traced%s\n",
+                (unsigned)frame->camera[BS_CAM_SAMPLE_TICK], plan.window.count, misses,
+                plan.hasDeform ? " (deform)" : "");
     return true;
 }
 

@@ -57,7 +57,7 @@ static bool motion_basis_invertible(simd_float3x3 a_f, simd_float3x3 b_f) {
 }
 
 BsTraceBank bs_trace_bank(void) {
-    return (BsTraceBank){ .vertices = vertices, .indices = indices, .meshes = meshes, .meshMeta = meshMeta, .gen = geomGen };
+    return (BsTraceBank){ .vertices = vertices, .indices = indices, .meshes = meshes, .meshMeta = meshMeta, .ranges = ranges, .gen = geomGen };
 }
 
 static inline id<MTLBuffer> shared(const void *src, NSUInteger n) { return bs_trace_shared(src, n); }
@@ -86,14 +86,13 @@ static void drop_bank_and_stamp(uint64_t stamp) {
         if (g_dyn[j].used && g_dyn[j].stamp == stamp) dyn_clear(&g_dyn[j]);
 }
 
-static bool paint_ok(const float *paint, NSUInteger n) {
-    for (NSUInteger j = 0; j < n; ++j) {
-        for (NSUInteger c = 0; c < 3; ++c)
-            if (!(paint[8*j + c] >= 0.f && paint[8*j + c] <= 1.f)) return false;
-        if (!(paint[8*j + 6] >= -1.f && paint[8*j + 6] <= 1.f) ||
-            !(paint[8*j + 7] >= -1.f && paint[8*j + 7] <= 1.f)) return false;
-    }
-    return true;
+static inline bool paint_ok(const float *paint, NSUInteger n) { return dyn_paint_ok(paint, n); }
+bool bs_trace_parse_patch_window(const float *data, uint64_t length, NSUInteger records,
+                                 BsVertexPatch *out, char *err, size_t cap) {
+    return dyn_parse_patch_window(data, length, records, out, err, cap);
+}
+bool bs_trace_apply_merge_patch(const BsVertexPatch *pose, NSData *rest, char *err, size_t cap) {
+    return dyn_apply_merge_patch(pose, rest, err, cap);
 }
 
 // An endpoint pair occupies two consecutive blocks of eight-float vertices.
@@ -137,7 +136,7 @@ static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUIntege
         NSMutableData *dirtyBuf = [NSMutableData data], *modeBuf = [NSMutableData dataWithLength:meshCount];
         if (!dirtyBuf || !modeBuf) return error(err, cap, "Scene3D slot allocation failed");
         uint8_t *curMode = modeBuf.mutableBytes;
-        bool hasDirtyGroom = false;
+        bool hasDirtyGroom = false, allDirtyPatched = nrec > 0;
         for (NSUInteger m = 0; m < meshCount; ++m) {
             const BsPatchRec *pr = nrec ? find_patch(recs, nrec, (uint32_t)m) : NULL;
             const NSUInteger firstW = (NSUInteger)s[4*m] * 8, words = bs_span_vertices(s[4*m + 1]) * 8;
@@ -145,6 +144,7 @@ static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUIntege
             curMode[m] = pr ? (isMulti ? 2u : 1u) : 0u;
             if (prevMode[m] != curMode[m] || memcmp(curV + firstW, src, words * 4) != 0) {
                 if (s[4*m + 1] & BsGroom) { hasDirtyGroom = true; break; }
+                if (!pr) allDirtyPatched = false;
                 uint32_t mu = (uint32_t)m;
                 [dirtyBuf appendBytes:&mu length:sizeof(mu)];
             } else if (pr) {
@@ -200,7 +200,7 @@ static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUIntege
                 const BsPatchRec *pr = nrec ? find_patch(recs, nrec, m) : NULL;
                 memcpy((float *)vertices.contents + firstW, pr ? pr->data : v + firstW, words * 4);
             }
-            bs_history_forget();
+            if (allDirtyPatched) bs_history_forget_causal(); else bs_history_forget();
             bs_fire_forget();
             ++geomGen;
             bs_trace_tlas_invalidate();
@@ -322,15 +322,12 @@ bool bs_trace_prepare(BsTrace *frame, const float *v, uint64_t nv, const uint32_
     if (np%records || (np/records)<BsCameraFloats+BsInstanceFloats ||
         (np/records-BsCameraFloats)%BsInstanceFloats)
         return error(err, cap, "inconsistent Scene3D exposure sizes");
-    if (pose) {
-        if (p[BS_CAM_HISTORY_COUNT] || p[BS_CAM_HISTORY_EXTRA] ||
-            (pose->mesh != BsPatchMultiTag && p[BS_CAM_CLOSE_TAN_HALF_FOV]))
-            return error(err,cap,"Scene3D sampled mesh needs a single spatial pose");
-        if (pose->mesh != BsPatchMultiTag)
-            for (NSUInteger k = BsCameraFloats; k < np; k += BsInstanceFloats)
-                if (p[k+BsCloseOffset+15]) return error(err,cap,"Scene3D sampled mesh cannot mix shutter endpoints");
-    }
-    if (!geometry(v,nv,i,ni,s,ns,pose,err,cap) || !bs_maps_prepare(maps,nm,err,cap)) return false;
+    frame->mergePatches = nil; frame->mergeRest = nil;
+    BsVertexPatch centerPose = {0}; const BsVertexPatch *usePose = pose;
+    NSData *mergePatches __attribute__((objc_precise_lifetime)) = nil, *mergeRest = nil;
+    if (!dyn_check_pose(pose, p, np, records, v, nv, s, ns, &centerPose, &usePose, &mergePatches, &mergeRest, err, cap))
+        return false;
+    if (!geometry(v,nv,i,ni,s,ns,usePose,err,cap) || !bs_maps_prepare(maps,nm,err,cap)) return false;
     // UI flush can outlive the caller's slice. Share the owned copy between
     // sample overrides and history so every replay uses the same ray budget.
     NSUInteger stride = np/records;
@@ -360,6 +357,8 @@ bool bs_trace_prepare(BsTrace *frame, const float *v, uint64_t nv, const uint32_
                 return error(err,cap,"Scene3D merge requires raw exposures");
         if (!bs_trace_exposure(frame,raw+center*stride,stride,err,cap)) return false;
         frame->window=window;
+        frame->mergePatches=mergePatches;
+        frame->mergeRest=mergeRest;
         frame->mergeCount=(uint32_t)records;
         frame->mergeCenter=(uint32_t)center;
         return true;
@@ -375,6 +374,8 @@ bool bs_trace_prepare(BsTrace *frame, const float *v, uint64_t nv, const uint32_
 bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,size_t cap) {
     frame->lightTree = nil;
     frame->mergeCount=0;
+    frame->mergePatches=nil;
+    frame->mergeRest=nil;
     const uint32_t *s=ranges.bytes, *map=slots.bytes;
     NSUInteger meshCount=ranges.length/16;
     for (NSUInteger k = 0; k < np; ++k)
@@ -423,8 +424,6 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
     frame->deforming = false;
     frame->hasGroom = false;
     frame->groomStaticToken = 0;
-    for (NSUInteger k=0;k<meshCount;++k)
-        frame->deforming |= (s[4*k+1]&BsTwoPoses)!=0;
     bool pyro=false,leaf=false;
     NSUInteger pockets=0, solids=0;
     frame->localLight=(simd_float4){0};
@@ -446,6 +445,9 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
             shift=simd_make_float2(ctl[4],ctl[5]);
             continue;
         }
+        if (q[BS_DRAW_KIND_SLOT]!=BS_DRAW_FOG && q[BS_DRAW_MESH_SLOT]>=0 && q[BS_DRAW_MESH_SLOT]<meshCount &&
+            !bs_trace_is_field(q[BS_DRAW_KIND_SLOT], q[BS_DRAW_CTL_OFFSET+7]) && (s[4*(NSUInteger)q[BS_DRAW_MESH_SLOT]+1]&BsTwoPoses))
+            frame->deforming = true;
         if (q[BS_DRAW_KIND_SLOT]!=BS_DRAW_FOG && q[BS_DRAW_MESH_SLOT]>=0 && q[BS_DRAW_MESH_SLOT]<meshCount && (s[4*(NSUInteger)q[BS_DRAW_MESH_SLOT]+1]&BsGroom)) {
             if (q[BS_DRAW_KIND_SLOT]!=BS_DRAW_INSTANCE || q[BsCloseOffset+3]!=0)
                 return error(err,cap,"Scene3D groom requires a non-burning surface");

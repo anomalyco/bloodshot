@@ -116,7 +116,7 @@ typedef struct {
     id<MTLBuffer> embers, burnVertices, groomIndices;
     NSArray<BsAccel> *burnMeshes;
     NSUInteger count;
-    NSData *window;
+    NSData *window, *mergePatches, *mergeRest;
     uint32_t mergeCount, mergeCenter;
     bool detail2x; // offline trace grid only; never part of the camera ABI
     // Only standalone linear measurements can select a control pipeline.
@@ -284,14 +284,29 @@ typedef struct {
 // Only the index list crosses into Metal. Order is chronological even when
 // the cache slots, requested frames and wrapped sample ticks are not.
 enum { BsMergeSlots = 5 };
+enum { BsMergeRigid = 0u, BsMergeDeformable = 1u, BsMergeReject = 2u };
+typedef struct {
+    uint32_t vOffset, vCount, iOffset, triCount;
+    uint32_t mode, compat, pad0, pad1;
+} BsMergeDeform;
+static_assert(sizeof(BsMergeDeform) == 32, "BsMergeDeform must match MSL MergeDeform");
 typedef struct {
     uint32_t count, center, objects, slot[BsMergeSlots];
 } BsMergeWindow;
 typedef struct {
+    const float *data;
+    uint64_t length;
+    uint32_t mesh;
+} BsVertexPatch;
+typedef struct {
     BsMergeWindow window;
     uint32_t index;
+    bool hasDeform;
     bool hit[BsMergeSlots];
     const float *packet[BsMergeSlots];
+    BsVertexPatch patch[BsMergeSlots];
+    uint8_t patchDigest[BsMergeSlots][32];
+    NSData *deformModes;
 } BsMergePlan;
 bool bs_merge_plan(BsMergePlan *plan, const BsTrace *frame, BsFeatures *f,
                    uint32_t w, uint32_t h, char *err, size_t cap);
@@ -302,6 +317,7 @@ void bs_merge_accept(const BsMergePlan *plan);
 bool bs_merge_resolve(id<MTLCommandBuffer> cb, const BsMergePlan *plan, id<MTLTexture> dst,
                       id<MTLTexture> albedo, id<MTLTexture> guide, char *err, size_t cap);
 void bs_history_forget(void);
+void bs_history_forget_causal(void);
 bool bs_history_setup(BsFeatures *out, uint32_t w, uint32_t h, BsTrace *frame,
                       char *err, size_t cap);
 bool bs_history_has(const float *p, NSUInteger n);
@@ -315,7 +331,7 @@ NSString *bs_trace_svgf(void);
 typedef struct {
     id<MTLBuffer> vertices, indices;
     NSArray<BsAccel> *meshes;
-    NSData *meshMeta;
+    NSData *meshMeta, *ranges;
     uint64_t gen;
 } BsTraceBank;
 BsTraceBank bs_trace_bank(void);
@@ -337,14 +353,15 @@ enum {
     BsDynMaxTris = 4194304u,
     BsDynMaxIndices = 12582912u,
     BsDynMaxPerFrame = 256u,
+    BsPatchWindowTag = 0xFFFFFFFDu,
+    BsPatchWindowMagic = 0x424D5731u,
     BsPatchMultiTag = 0xFFFFFFFEu,
     BsPatchMultiMagic = 0x424D4431u,
+    BsPatchNoneTag = 0xFFFFFFFFu,
 };
-typedef struct {
-    const float *data;
-    uint64_t length;
-    uint32_t mesh;
-} BsVertexPatch;
+bool bs_trace_parse_patch_window(const float *data, uint64_t length, NSUInteger records,
+                                 BsVertexPatch *out, char *err, size_t cap);
+bool bs_trace_apply_merge_patch(const BsVertexPatch *pose, NSData *rest, char *err, size_t cap);
 bool bs_trace_prepare(BsTrace *frame, const float *vertices, uint64_t nv,
                       const uint32_t *indices, uint64_t ni, const uint32_t *spans, uint64_t ns,
                       const uint32_t *maps, uint64_t nm, const float *params, uint64_t np,

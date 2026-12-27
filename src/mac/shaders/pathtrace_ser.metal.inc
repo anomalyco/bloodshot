@@ -30,7 +30,14 @@ template <typename T> struct RayScene {
 #endif
 };
 using World=RayScene<Tree>;
-using Pinhole=RayScene<instance_acceleration_structure>;
+#if MOVING == 2
+using PinholeTree=Tree;
+using PinholeQuery=Query;
+#else
+using PinholeTree=instance_acceleration_structure;
+using PinholeQuery=intersector<triangle_data,instancing>;
+#endif
+using Pinhole=RayScene<PinholeTree>;
 
 // BS_DRAW_HOLDOUT_BIT in the shared draw ABI. The sign still flips normal Y.
 constant uint holdout_bit=1u<<16;

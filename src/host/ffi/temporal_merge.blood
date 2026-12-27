@@ -45,12 +45,54 @@ priv fn merge_window(spec: CanvasSpec, duration_ns: u64, cuts: [u64], frame: u64
     w
 }
 
-// Patched vertices and sphere clouds belong only to their own exposure.
-// Material extension and Medium3D side tables are shared across a window only
-// when every packed neighbour matches the centre's tables word for word.
+// Mirrors BsPatchWindowTag / BsPatchWindowMagic in src/mac/pathtrace_internal.h.
+priv const PATCH_WINDOW_TAG: u32 = 0xFFFF_FFFDu32
+priv const PATCH_WINDOW_MAGIC: u32 = 0x424D_5731u32
+
+// Sphere clouds belong only to their own exposure. Sealed Patch3D and
+// DynamicMesh3D poses travel in a per-exposure window stream when every
+// packed neighbour shares the centre's patched mesh layout. Material extension
+// and Medium3D side tables are shared only when they match word for word.
 priv fn merge_supported(s: Scene3D) -> bool {
-    s.params.len() > CAM_WORDS && s.patch.state is .Idle &&
+    s.params.len() > CAM_WORDS && (s.patch.state is .Idle || s.patch.state is .Ready) &&
         s.spheres.spans.len() == 0 && s.params[CAM_HISTORY_EXTRA] == 0.0
+}
+
+priv fn patch_layout_equal(a: PatchPose, b: PatchPose) -> bool {
+    if a.state is .Idle && b.state is .Idle { return true }
+    if !(a.state is .Ready) || !(b.state is .Ready) { return false }
+    if a.mesh != b.mesh || a.multi != b.multi || a.data.len() != b.data.len() { return false }
+    if !a.multi { return true }
+    if a.entries.len() != b.entries.len() { return false }
+    let n_rec = a.entries.len() / 2
+    for r in 0..n_rec {
+        let off_a = a.entries[r * 2 + 1]
+        let off_b = b.entries[r * 2 + 1]
+        if a.entries[r * 2] != b.entries[r * 2] || off_a != off_b || off_a < 4 { return false }
+        for k in 1..=4 {
+            if a.data[off_a - k].to_bits() != b.data[off_b - k].to_bits() { return false }
+        }
+    }
+    true
+}
+
+priv fn reset_patch_window(mut out: Vec<f32>) {
+    out.clear()
+    out.push(std.f32.from_bits(PATCH_WINDOW_MAGIC))
+    out.push(std.f32.from_bits(0u32))
+    out.push(std.f32.from_bits(0u32))
+    out.push(std.f32.from_bits(0u32))
+}
+
+priv fn append_patch_entry(mut out: Vec<f32>, pose: PatchPose) {
+    let n = pose.data.len()
+    out.reserve(2 + n)
+    out.push(std.f32.from_bits(pose.mesh))
+    out.push(std.f32.from_bits(n.to_u32()))
+    if n > 0 {
+        let at = out.len()
+        std.buf.copy_from_slice<f32>(mut out.items, at, pose.data.view_of(), 0, n)
+    }
 }
 
 priv fn words_equal(a: [u32], b: [u32]) -> bool {
@@ -122,9 +164,16 @@ priv fn merge_window_into<Rig: Painter>(
     }
     stage.tl = scene.tl.clone()
     stage.scene3d.capture_view = current.capture_view
+    let patched = current.patch.state is .Ready
     scratch.shot.params.clear()
+    scratch.shot.patch.reset()
     let stride = current.params.len()
-    scratch.shot.params.reserve(stride*(w.last-w.first+1))
+    let span = w.last-w.first+1
+    scratch.shot.params.reserve(stride*span)
+    if patched {
+        scratch.shot.patch.data.reserve(4 + span*(2 + current.patch.data.len()))
+        reset_patch_window(mut scratch.shot.patch.data)
+    }
     let center: u64 = 0
     for i in w.first..=w.last {
         let tick = w.frames[i]
@@ -133,6 +182,7 @@ priv fn merge_window_into<Rig: Painter>(
             center = scratch.shot.params.len()/stride
             if frame == tick {
                 append_raw(mut scratch.shot.params, current, key)
+                if patched { append_patch_entry(mut scratch.shot.patch.data, current.patch) }
                 continue
             }
         }
@@ -140,21 +190,45 @@ priv fn merge_window_into<Rig: Painter>(
         let shot = ShotWindow.at(scene.cuts, base)
         let at = base + phase
         if at > shot.last_ns || at >= scene.duration_ns {
-            if i < 2 { scratch.shot.params.clear(); continue }
+            if i < 2 {
+                scratch.shot.params.clear()
+                if patched { reset_patch_window(mut scratch.shot.patch.data) }
+                continue
+            }
             break
         }
         history_sample(scene, spec, tick, at, mut stage, mut slab)
+        stage.scene3d.seal_patch(scene.geometry)
         if !merge_supported(stage.scene3d) || stage.scene3d.params.len() != stride ||
-            stage.exr_plate.handle != 0 || !side_tables_equal(stage.scene3d.mat_exts, current.mat_exts) {
-            if i < 2 { scratch.shot.params.clear(); continue }
+            stage.exr_plate.handle != 0 || !side_tables_equal(stage.scene3d.mat_exts, current.mat_exts) ||
+            !patch_layout_equal(stage.scene3d.patch, current.patch) {
+            if i < 2 {
+                scratch.shot.params.clear()
+                if patched { reset_patch_window(mut scratch.shot.patch.data) }
+                continue
+            }
             break
         }
         append_raw(mut scratch.shot.params, stage.scene3d, key)
+        if patched { append_patch_entry(mut scratch.shot.patch.data, stage.scene3d.patch) }
     }
     scratch.past = .Some(move stage)
     scratch.slab = .Some(move slab)
     let count = scratch.shot.params.len()/stride
-    if count <= center { return false }
+    if count <= center {
+        scratch.shot.patch.reset()
+        return false
+    }
+    if patched {
+        if count <= 1 {
+            scratch.shot.patch.data.clear()
+            return false
+        }
+        scratch.shot.patch.data[1] = std.f32.from_bits(count.to_u32())
+        scratch.shot.patch.mesh = PATCH_WINDOW_TAG
+        scratch.shot.patch.multi = false
+        scratch.shot.patch.state = .Ready
+    }
     seal_merge(mut scratch.shot.params, center, count)
     copy_words(mut scratch.shot.mat_exts.data, current.mat_exts.data.view_of())
     copy_words(mut scratch.shot.mat_exts.ext_of_draw, current.mat_exts.ext_of_draw.view_of())

@@ -147,11 +147,15 @@ float target(Direct d) {
 // Metal may return either closest triangle after rebuilding the BVH. Enumerate
 // that depth without committing a hit (which could prune the other candidate).
 // The narrow ray interval limits traversal only: never merge distinct depths.
-intersection_result<triangle_data,instancing> guide_hit(Pinhole scene,
+auto guide_hit(Pinhole scene,
         device const Object *objects, float3 eye, float3 d, bool temporal, uint mask) {
-    intersector<triangle_data,instancing> test;
+    PinholeQuery test;
     test.assume_geometry_type(geometry_type::triangle);
     auto hit=visible_hit(test,ray(eye,d,0.f,INFINITY),scene,mask,.5f);
+#if MOVING == 2
+    (void)objects; (void)temporal;
+    return hit;
+#else
     if (!temporal || hit.type==intersection_type::none) return hit;
     intersection_params params;
     params.assume_geometry_type(geometry_type::triangle);
@@ -170,6 +174,7 @@ intersection_result<triangle_data,instancing> guide_hit(Pinhole scene,
         hit.triangle_barycentric_coord=q.get_candidate_triangle_barycentric_coord();
     }
     return hit;
+#endif
 }
 
 // A reflection sees the common set and only its owner's private cards.
@@ -245,6 +250,14 @@ VirtualGuide virtual_guide(Pinhole scene,device const Object *objects,
         float2 bc=hit.triangle_barycentric_coord;
         if (target.medium.w<=1 || target.lamp.w<=.5f) {
             float3 a=mesh[tri[0]].p, b=mesh[tri[1]].p, c=mesh[tri[2]].p;
+#if MOVING == 2
+            if (target.span.y & kBsTwoPoses) {
+                device const Vertex *end=mesh+(target.span.y & kBsCountMask);
+                a=mix(a,float3(end[tri[0]].p),.5f);
+                b=mix(b,float3(end[tri[1]].p),.5f);
+                c=mix(c,float3(end[tri[2]].p),.5f);
+            }
+#endif
             uint identity=hash32(key^hash32(target.label.x)^target.label.y);
             uint tag=(identity&0xffffffu) | (uint(255*confidence)<<24);
             uint id=target.label.x | (glass ? 0x80000000u : 0u);
@@ -270,7 +283,7 @@ uint2 gradient_pixel(uint2 cell,uint tick,uint2 size) {
     return min(size-1,3u*cell+gradient_offset(tick));
 }
 bool gradient_visible(Pinhole scene,float3 p,float3 l,float dist,int star) {
-    intersector<triangle_data,instancing> query;
+    PinholeQuery query;
     query.assume_geometry_type(geometry_type::triangle);
     query.accept_any_intersection(!has_alpha && star<0);
     auto hit=visible_hit(query,ray(p,l,0.f,star<0 ? before_light(dist) : INFINITY),scene,2u,.5f);
@@ -297,7 +310,7 @@ float direct_gradient(Pinhole scene,device const Object *objects,
 }
 // Independent per-pixel streams. The floor on the target preserves support
 // across grazing horizons. W=sum(target)/(candidateCount*selectedTarget).
-kernel void seed_di(instance_acceleration_structure tree [[buffer(0)]],device const Vertex *vertices [[buffer(1)]],
+kernel void seed_di(PinholeTree tree [[buffer(0)]],device const Vertex *vertices [[buffer(1)]],
                     device const uint *indices [[buffer(2)]],device const Object *objects [[buffer(3)]],
                     constant Camera &cam [[buffer(4)]],device const MapBank &bank [[buffer(6)]],
                     device const float *cdf [[buffer(9)]],Dome env [[texture(6)]],
@@ -318,8 +331,8 @@ kernel void seed_di(instance_acceleration_structure tree [[buffer(0)]],device co
     float3 d=normalize(film_axis(lens,float2(pixel)+.5f,size));
     uint2 cell=pixel/3u;
     uint frame=uint(cam.temporal.x);
-    bool predict=cam.temporal.y>0 && all(pixel==gradient_pixel(cell,frame,uint2(size)));
-    bool revisit=cam.temporal.y>0 && all(pixel==gradient_pixel(cell,frame-1u,uint2(size)));
+    bool predict=cam.temporal.y>0 && cam.temporal.w>=0 && all(pixel==gradient_pixel(cell,frame,uint2(size)));
+    bool revisit=cam.temporal.y>0 && cam.temporal.w>=0 && all(pixel==gradient_pixel(cell,frame-1u,uint2(size)));
     Pinhole scene={tree,objects,{vertices,indices,&bank,seed}};
     auto hit=guide_hit(scene,objects,lens.eye,d,cam.temporal.y>0,1u);
     if (hit.type==intersection_type::none) {
@@ -347,8 +360,23 @@ kernel void seed_di(instance_acceleration_structure tree [[buffer(0)]],device co
     if (cam.temporal.y>0) {
         // A pinhole hit at the pixel centre and middle of the shutter, not
         // the average of two unrelated surfaces across a silhouette.
-        float3 a=mesh[tri[0]].p, b=mesh[tri[1]].p, c=mesh[tri[2]].p;
-        anchor.write(float4(a+(b-a)*bc.x+(c-a)*bc.y,hit.instance_id+1),pixel);
+        if (cam.temporal.w<0.f) {
+            // Deforming symmetric merge: store exact (primitive_id, barycentrics)
+            // as non-subnormal IEEE-754 floats; pack_merge_deform unpacks rigid hits.
+            float prim=hit.primitive_id<(1u<<24) ? float(hit.primitive_id) : -1.f;
+            anchor.write(float4(prim,bc.x,bc.y,float(hit.instance_id+1)),pixel);
+        } else {
+            float3 a=mesh[tri[0]].p, b=mesh[tri[1]].p, c=mesh[tri[2]].p;
+#if MOVING == 2
+            if (o.span.y & kBsTwoPoses) {
+                device const Vertex *end=mesh+(o.span.y & kBsCountMask);
+                a=mix(a,float3(end[tri[0]].p),.5f);
+                b=mix(b,float3(end[tri[1]].p),.5f);
+                c=mix(c,float3(end[tri[2]].p),.5f);
+            }
+#endif
+            anchor.write(float4(a+(b-a)*bc.x+(c-a)*bc.y,hit.instance_id+1),pixel);
+        }
         VirtualGuide path=virtual_guide(scene,objects,vertices,indices,bank,cam,hit.instance_id,
                                         surf,lens.eye+d*hit.distance,d,2*lens.slope/size.y,hit.distance);
         endpoint.write(float4(path.point,path.distance),pixel);

@@ -163,3 +163,200 @@ kernel void resolve_merge(constant Camera *cameras [[buffer(0)]],
     }
     dst.write(half4(half3(sum/weight),current.w),p);
 }
+
+// Deforming-scene symmetric merge. Rigid scenes keep pack_merge/resolve_merge
+// above untouched for bit-identical output.
+// mode: 0 = rigid (local point, points.w = 1), 1 = deformable (prim/bc, points.w = 2),
+// 2 = reject per-pixel (moving groom, burning foliage, or non-bank span, points.w = 0).
+struct MergeDeform {
+    uint vOffset, vCount, iOffset, triCount;
+    uint mode, compat, pad0, pad1;
+};
+
+kernel void pack_merge_deform(device const Object *objects [[buffer(0)]],
+                              constant uint4 &info [[buffer(1)]],
+                              device const MergeDeform *deform [[buffer(2)]],
+                              device const Vertex *vertices [[buffer(3)]],
+                              device const uint *indices [[buffer(4)]],
+                              texture2d<half,access::read> diff [[texture(0)]],
+                              texture2d<half,access::read> spec [[texture(1)]],
+                              texture2d<half,access::read> front [[texture(2)]],
+                              texture2d<half,access::read> albedo [[texture(3)]],
+                              texture2d<float,access::read> anchor [[texture(4)]],
+                              texture2d<uint,access::read> labels [[texture(5)]],
+                              texture2d_array<half,access::write> colors [[texture(6)]],
+                              texture2d_array<float,access::write> points [[texture(7)]],
+                              uint2 p [[thread_position_in_grid]]) {
+    float4 c=float4(diff.read(p));
+    if (info.z) {
+        c=c*float4(float3(albedo.read(p).rgb),1)+float4(spec.read(p));
+        if (info.w) c.rgb+=float3(front.read(p).rgb);
+    }
+    colors.write(half4(clamp(c,0.f,65000.f)),p,info.x);
+    float4 a=anchor.read(p);
+    uint instance=uint(a.w)-1u;
+    float4 out=float4(0);
+    if (instance<info.y) {
+        device const Object &o=objects[instance];
+        bool lampOrGlass=any(o.emit.rgb>0) || (o.medium.w>1 && o.lamp.w>.5f);
+        if (lampOrGlass) {
+            out.w=-1.f;
+        } else if (a.x>=0.f && all(o.label.xy==labels.read(p).xy) && o.label.x<info.y) {
+            uint mode=deform[o.label.x].mode;
+            uint prim=uint(a.x);
+            float2 bc=a.yz;
+            if (mode==1u) {
+                if (prim<deform[o.label.x].triCount) out=float4(a.x,bc.x,bc.y,2.f);
+            } else if (mode==0u && prim*3u+2u<o.span.w) {
+                device const Vertex *mesh=vertices+o.span.x;
+                device const uint *tri=indices+o.span.z+3u*prim;
+                float3 v0=float3(mesh[tri[0]].p), v1=float3(mesh[tri[1]].p), v2=float3(mesh[tri[2]].p);
+                if (o.span.y & kBsTwoPoses) {
+                    device const Vertex *end=mesh+(o.span.y & kBsCountMask);
+                    v0=mix(v0,float3(end[tri[0]].p),.5f);
+                    v1=mix(v1,float3(end[tri[1]].p),.5f);
+                    v2=mix(v2,float3(end[tri[2]].p),.5f);
+                }
+                out=float4(v0+(v1-v0)*bc.x+(v2-v0)*bc.y,1.f);
+            }
+        }
+    }
+    points.write(out,p,info.x);
+}
+
+inline device const float *merge_slot_verts(uint slot,
+                                            device const float *v0, device const float *v1,
+                                            device const float *v2, device const float *v3,
+                                            device const float *v4) {
+    switch (slot) {
+        case 0u: return v0;
+        case 1u: return v1;
+        case 2u: return v2;
+        case 3u: return v3;
+        default: return v4;
+    }
+}
+
+inline float3 merge_load_pos(device const float *buf, uint idx) {
+    uint at=idx*3u;
+    return float3(buf[at],buf[at+1u],buf[at+2u]);
+}
+
+inline float3 merge_eval_tri(device const float *buf, uint vOffset, uint3 tri, float2 bc) {
+    float3 a=merge_load_pos(buf,vOffset+tri.x);
+    float3 b=merge_load_pos(buf,vOffset+tri.y);
+    float3 c=merge_load_pos(buf,vOffset+tri.z);
+    return a+(b-a)*bc.x+(c-a)*bc.y;
+}
+
+kernel void resolve_merge_deform(constant Camera *cameras [[buffer(0)]],
+                                 device const Pose *poses [[buffer(1)]],
+                                 constant MergeWindow &win [[buffer(2)]],
+                                 device const MergeDeform *deform [[buffer(3)]],
+                                 device const uint *indices [[buffer(4)]],
+                                 device const float *sv0 [[buffer(5)]],
+                                 device const float *sv1 [[buffer(6)]],
+                                 device const float *sv2 [[buffer(7)]],
+                                 device const float *sv3 [[buffer(8)]],
+                                 device const float *sv4 [[buffer(9)]],
+                                 texture2d_array<half,access::read> colors [[texture(0)]],
+                                 texture2d_array<half,access::read> albedos [[texture(1)]],
+                                 texture2d_array<half,access::read> surfaces [[texture(2)]],
+                                 texture2d_array<uint,access::read> labels [[texture(3)]],
+                                 texture2d_array<float,access::read> points [[texture(4)]],
+                                 texture2d_array<float,access::read> endpoints [[texture(5)]],
+                                 texture2d_array<uint,access::read> signatures [[texture(6)]],
+                                 texture2d<half,access::write> dst [[texture(7)]],
+                                 texture2d<half,access::write> albedo [[texture(8)]],
+                                 texture2d<half,access::write> guide [[texture(9)]],
+                                 uint2 p [[thread_position_in_grid]]) {
+    uint here=win.slot[win.center];
+    half4 current=colors.read(p,here);
+    float4 a=float4(albedos.read(p,here)), surface=float4(surfaces.read(p,here));
+    albedo.write(half4(a),p);
+    guide.write(half4(surface),p);
+    uint2 id=labels.read(p,here).xy;
+    float4 point=points.read(p,here);
+    float2 size=float2(dst.get_width(),dst.get_height());
+    if (id.x>=win.objects || point.w<=0 || a.w<0 || dot(surface.xyz,surface.xyz)<.9f) {
+        dst.write(current,p);
+        return;
+    }
+    bool isDeform=point.w>1.5f;
+    uint3 tri=uint3(0);
+    float2 bc=point.yz;
+    float3 localHere=point.xyz;
+    if (isDeform) {
+        MergeDeform dh=deform[here*win.objects+id.x];
+        uint prim=uint(point.x);
+        if (dh.mode!=1u || prim>=dh.triCount) { dst.write(current,p); return; }
+        uint base=dh.iOffset+3u*prim;
+        tri=uint3(indices[base],indices[base+1u],indices[base+2u]);
+        if (any(tri>=dh.vCount)) { dst.write(current,p); return; }
+        localHere=merge_eval_tri(merge_slot_verts(here,sv0,sv1,sv2,sv3,sv4),dh.vOffset,tri,bc);
+    }
+    MergeStats stats=merge_stats(colors,points,labels,p,here,id,int2(size));
+    if (stats.count<3) { dst.write(current,p); return; }
+    float3 n=normalize(surface.xyz);
+    float3 incoming=normalize(film_axis(lens_at(cameras[here],.5f),float2(p)+.5f,size));
+    float3 span=1.5f*stats.sigma+.015f*stats.mean+.0005f;
+    uint2 hereSig=signatures.read(p,here).xy;
+    bool reflDeform=false;
+    if (hereSig.x!=0u) {
+        uint target=hereSig.y&0x7fffffffu;
+        if (target<win.objects && deform[here*win.objects+target].mode!=0u) reflDeform=true;
+    }
+    float3 sum=0;
+    float weight=0;
+    [[unroll(1)]] for (uint i=0;i<win.count;++i) {
+        if (i==win.center) { sum+=float3(current.rgb); weight+=1; continue; }
+        if (reflDeform) continue;
+        uint slot=win.slot[i];
+        float3 localK=localHere;
+        if (isDeform) {
+            MergeDeform dk=deform[slot*win.objects+id.x];
+            if (dk.compat==0u) continue;
+            localK=merge_eval_tri(merge_slot_verts(slot,sv0,sv1,sv2,sv3,sv4),dk.vOffset,tri,bc);
+        }
+        Lens lens=lens_at(cameras[slot],.5f);
+        float3 world=primary_point(poses[slot*win.objects+id.x],localK);
+        float3 coord=project_point(lens,world,size);
+        if (!in_frame(coord,size)) continue;
+        uint2 q=uint2(floor(coord.xy+.5f));
+        uint2 qid=labels.read(q,slot).xy;
+        // Swapped per-frame MeshIds change label.y (bs_material_id hashes the
+        // mesh slot); merge_compatible already proved all material words match.
+        bool sameId=isDeform ? (qid.x==id.x) : all(qid==id);
+        if (!sameId || points.read(q,slot).w<=0) continue;
+        float4 g=float4(surfaces.read(q,slot)), b=float4(albedos.read(q,slot));
+        float3 planeN=n;
+        if (isDeform) {
+            if (dot(g.xyz,g.xyz)<.9f) continue;
+            float3 nk=normalize(g.xyz);
+            float minDot=a.w<.35f ? .96f : .90f;
+            if (dot(n,nk)<minDot) continue;
+            planeN=nk;
+        } else if (dot(n,g.xyz)<.96f) {
+            continue;
+        }
+        if (abs(a.w-b.w)>.06f || any(abs(a.rgb-b.rgb)>.06f)) continue;
+        float3 ray=film_axis(lens,float2(q)+.5f,size);
+        if (abs(g.w-coord.z)>.02f*coord.z+.0002f ||
+            abs(dot(ray*g.w-(world-lens.eye),planeN))>.004f*coord.z+.0002f) continue;
+        float confidence=merge_gloss(endpoints,signatures,poses,uint2(here,win.objects),slot,p,q,
+                                     id.x,localHere,world,n,a.w,incoming,lens,size,coord.xy);
+        if (confidence<=0) continue;
+        MergeStats tap=merge_stats(colors,points,labels,q,slot,qid,int2(size));
+        if (tap.count<3) continue;
+        float y=lum(stats.mean), old=lum(tap.mean);
+        float change=abs(old-y)/(.01f+old+y);
+        if (change>.35f) continue;
+        float3 c=float3(colors.read(q,slot).rgb);
+        c=clamp(c,stats.mean-span,stats.mean+span);
+        float dt=float(i)-float(win.center);
+        float w=confidence*(1-change)/(1.f+.10f*dt*dt);
+        sum+=c*w;
+        weight+=w;
+    }
+    dst.write(half4(half3(sum/weight),current.w),p);
+}
