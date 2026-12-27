@@ -279,7 +279,7 @@ BLOOD
     # Use the scene constructor each main hands to run_cli (including optional arguments).
     while IFS= read -r film; do
       resolve_example "$film"
-      builder="$(sed -nE '/^(pub )?fn main\(/,/^}/s/.*Result\.Ok\(([[:alnum:]_]+\((\.None)?\))\?\).*/\1/p' "$EXAMPLE_FILE")"
+      builder="$(sed -nE '/^(pub )?fn main\(/,/^}/s/.*(Result\.Ok|run_cli)\(([[:alnum:]_]+\((\.None)?\))\?\).*/\2/p' "$EXAMPLE_FILE" | head -n 1)"
       # Parameterized films resolve overrides in main; use their default constructor here.
       if [[ -z "$builder" ]] && grep -qE "^(pub )?fn ${film}_scene\(\)" "$EXAMPLE_FILE"; then
         builder="${film}_scene()"
