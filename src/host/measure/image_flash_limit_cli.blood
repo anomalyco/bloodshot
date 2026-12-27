@@ -1,0 +1,398 @@
+/// `bloodshot image flash-limit` CLI subcommand and 8-bit/16-bit PNG sequence I/O.
+///
+/// Streams a sorted directory of PNG frames through `FlashLimiter` (`flash_limit.blood`). Clean
+/// frames are copied byte-for-byte; modified 8-bit frames are saved via `save_rgba_png` and
+/// modified 16-bit frames via `write_rgba16_png`. All items are `priv` in `namespace bloodshot`.
+namespace bloodshot
+
+priv const FLASH_LIMIT_MAX_FEATHER_PX: u32 = 512u32
+priv const FLASH_LIMIT_MAX_FPS: f64 = 480.0
+priv const FLASH_LIMIT_DEFAULT_FPS: f64 = 60.0
+priv const FLASH_LIMIT_DEFAULT_MAX_PER_SEC: u32 = 2u32
+priv const FLASH_LIMIT_DEFAULT_FEATHER_PX: u32 = 16u32
+
+/// Parsed options for `image flash-limit`.
+priv struct FlashLimitOptions {
+    priv in_dir: str
+    priv out_dir: Option<str>
+    priv fps: f64
+    priv max_per_sec: u32
+    priv feather_px: u32
+    priv cuts: Vec<u64>
+    priv dry_run: bool
+    priv fmt: CliOutFmt
+}
+
+/// Summary emitted after `image flash-limit` completes.
+priv struct FlashLimitReport {
+    priv in_dir: str
+    priv out_dir: Option<str>
+    priv dry_run: bool
+    priv frames: u64
+    priv width: u32
+    priv height: u32
+    priv fps: f64
+    priv max_per_sec: u32
+    priv feather_px: u32
+    priv cuts: Vec<u64>
+    priv frames_touched: u64
+    priv pixels_modified: u64
+    priv total_pixels: u64
+    priv before: FlashLimitPeaks
+    priv after: FlashLimitPeaks
+}
+
+/// One loaded PNG frame alongside its untouched source bytes for zero-touch copying.
+priv struct FlashLimitFrame {
+    priv width: u32
+    priv height: u32
+    priv pixels: FlashLimitPixels
+    priv raw_bytes: Vec<u8>
+}
+
+priv fn FlashLimitFrame.probe_png16(bytes: [u8]) -> Option<(u32, u32, u8)> {
+    if bytes.len() < PNG_MIN_BYTES { return .None }
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    for i in 0..8u64 {
+        if bytes[i] != sig[i] { return .None }
+    }
+    if read_png_be32(bytes, 8u64) != 13u32 { return .None }
+    if !chunk_tag_is(bytes, 12u64, 'I', 'H', 'D', 'R') { return .None }
+    let w = read_png_be32(bytes, 16u64)
+    let h = read_png_be32(bytes, 20u64)
+    let depth = bytes[24u64]
+    let color = bytes[25u64]
+    if depth != 16u8 || (color != 2u8 && color != 6u8) { return .None }
+    if bytes[26u64] != 0u8 || bytes[27u64] != 0u8 || bytes[28u64] != 0u8 { return .None }
+    .Some((w, h, color))
+}
+
+priv fn unfilter_png_row(
+    filter: u8, src: [u8], prev: [u8], bpp: u64, mut cur: Vec<u8>,
+) -> bool {
+    let n = src.len()
+    if filter == 0u8 {
+        for i in 0..n { cur[i] = src[i] }
+        return true
+    }
+    if filter == 1u8 {
+        for i in 0..n {
+            let a = if i >= bpp { cur[i - bpp] } else { 0u8 }
+            cur[i] = src[i].wrapping_add(a)
+        }
+        return true
+    }
+    if filter == 2u8 {
+        for i in 0..n { cur[i] = src[i].wrapping_add(prev[i]) }
+        return true
+    }
+    if filter == 3u8 {
+        for i in 0..n {
+            let a = if i >= bpp { cur[i - bpp].to_u32() } else { 0u32 }
+            let b = prev[i].to_u32()
+            cur[i] = src[i].wrapping_add(((a + b) >> 1).to_u8())
+        }
+        return true
+    }
+    if filter == 4u8 {
+        for i in 0..n {
+            let a = if i >= bpp { cur[i - bpp] } else { 0u8 }
+            let b = prev[i]
+            let c = if i >= bpp { prev[i - bpp] } else { 0u8 }
+            cur[i] = src[i].wrapping_add(png_paeth_predict(a, b, c))
+        }
+        return true
+    }
+    false
+}
+
+priv fn FlashLimitFrame.decode_png16(
+    bytes: [u8], dims: (u32, u32, u8), path: str,
+) -> Vec<u16> fails { Error } {
+    let (w, h, color) = dims
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    if wu == 0u64 || hu == 0u64 {
+        fail err(ErrorKind.Cli, "image flash-limit: empty frame '$path'")
+    }
+    let idat: Vec<u8> = []
+    if !validate_png_chunks(bytes, w, h, false, true, mut idat, true) {
+        fail err(ErrorKind.Io, "image flash-limit: invalid 16-bit PNG '$path'")
+    }
+    let channels: u64 = if color == 6u8 { 4u64 } else { 3u64 }
+    let bpp = channels * 2u64
+    if wu > ((std.u64.MAX - 16u64) / 9u64) / hu {
+        fail err(ErrorKind.Io, "image flash-limit: 16-bit PNG dimensions overflow '$path'")
+    }
+    let row_bytes = wu * bpp
+    let stride = row_bytes + 1u64
+    let expected = hu * stride
+    let raw = try {
+        std.compress.deflate.inflate_zlib(
+            idat.view_of(),
+            std.compress.deflate.Options { max_out: expected + 16u64 },
+        )?
+    } catch {
+        _deflate_err => fail err(ErrorKind.Io, "image flash-limit: failed to inflate 16-bit PNG '$path'")
+    }
+    if raw.len() != expected {
+        fail err(ErrorKind.Io, "image flash-limit: 16-bit PNG '$path' decoded to ${raw.len()} bytes, expected $expected")
+    }
+    let prev: Vec<u8> = Vec.filled(row_bytes, 0u8)
+    let cur: Vec<u8> = Vec.filled(row_bytes, 0u8)
+    let out: Vec<u16> = Vec.with_capacity(wu * hu * 4u64)
+    for y in 0..hu {
+        let off = y * stride
+        let row_src = raw.view_of()[(off + 1u64)..(off + stride)]
+        if !unfilter_png_row(raw[off], row_src, prev.view_of(), bpp, mut cur) {
+            fail err(ErrorKind.Io, "image flash-limit: unsupported PNG filter ${raw[off]} in '$path'")
+        }
+        for x in 0..wu {
+            let base = x * bpp
+            for ch in 0..channels {
+                let s = base + ch * 2u64
+                out.push((cur[s].to_u16() << 8) | cur[s + 1u64].to_u16())
+            }
+            if channels == 3u64 { out.push(65535u16) }
+        }
+        for i in 0..row_bytes { prev[i] = cur[i] }
+    }
+    out
+}
+
+priv fn load_flash_limit_frame(path: str) -> FlashLimitFrame
+    needs { std.sys.Fs, Host } fails { Error } {
+    let raw_bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot read frame '$path'")
+    }
+    if FlashLimitFrame.probe_png16(raw_bytes.view_of()) is .Some(dims) {
+        let samples = FlashLimitFrame.decode_png16(raw_bytes.view_of(), dims, path)?
+        return FlashLimitFrame {
+            width: dims.0, height: dims.1,
+            pixels: .Rgba16 { data: move samples },
+            raw_bytes: move raw_bytes,
+        }
+    }
+    let dec = decode_image_rgba(path)?
+    FlashLimitFrame {
+        width: dec.width, height: dec.height,
+        pixels: .Rgba8 { data: move dec.rgba },
+        raw_bytes: move raw_bytes,
+    }
+}
+
+priv fn FlashLimitFrame.write_output(
+    out_path: str, width: u32, height: u32, step: FlashLimitStep, raw_bytes: Vec<u8>,
+) needs { std.sys.Fs } fails { Error } {
+    if step.modified_pixels == 0u64 {
+        try { std.sys.Fs.write(out_path, raw_bytes)? } catch {
+            std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot write PNG '$out_path'")
+        }
+        return
+    }
+    match step.pixels {
+        .Rgba8 { data } => save_rgba_png(out_path, width, height, data)?
+        .Rgba16 { data } => write_rgba16_png(data.view_of(), width, height, out_path)?
+    }
+}
+
+priv fn FlashLimitOptions.usage_text() -> str {
+    let s: str = "Usage: image flash-limit --in DIR [--out DIR] [options]\n\n"
+    s.push("Cut-aware, spatially feathered WCAG 2.3.1 photosensitivity limiter for a sorted\n")
+    s.push("directory of 8-bit or 16-bit PNG frames. Clean frames are copied byte-for-byte;\n")
+    s.push("only regions exceeding --max-per-sec are damped in linear light with alpha intact.\n\n")
+    s.push("Options:\n")
+    s.push("  --in DIR           Input directory of .png frames (sorted by filename)\n")
+    s.push("  --out DIR          Output directory for .png frames (required unless --dry-run;\n")
+    s.push("                     must differ from --in)\n")
+    s.push("  --fps F            Frame rate in (0, 480] (default 60.0)\n")
+    s.push("  --max-per-sec N    Max general or saturated-red flashes/s per cell (default 2)\n")
+    s.push("  --cuts f1,f2,...   0-based first frame index of each new shot (resets history)\n")
+    s.push("  --feather PX       Outward spatial feather width in pixels, 0..512 (default 16)\n")
+    s.push("  --dry-run          Compute and print the summary without writing output files\n")
+    s.push("  --json             Emit a single JSON summary object\n")
+    s.push("  -h, --help         Show this help text\n")
+    s
+}
+
+priv fn FlashLimitOptions.is_cut(options: FlashLimitOptions, frame_idx: u64) -> bool {
+    for i in 0..options.cuts.len() {
+        if options.cuts[i] == frame_idx { return true }
+    }
+    false
+}
+
+priv fn parse_flash_limit_options(args: Vec<str>, start: u64) -> Option<FlashLimitOptions> fails { Error } {
+    let in_dir: str = ""
+    let out_dir: Option<str> = .None
+    let fps: f64 = FLASH_LIMIT_DEFAULT_FPS
+    let max_per_sec: u32 = FLASH_LIMIT_DEFAULT_MAX_PER_SEC
+    let feather_px: u32 = FLASH_LIMIT_DEFAULT_FEATHER_PX
+    let cuts: Vec<u64> = []
+    let dry_run = false
+    let fmt = CliOutFmt.Text
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" { return .None }
+        else if a == "--in" { in_dir = need_arg(args, mut i, a)? }
+        else if a == "--out" { out_dir = .Some(need_arg(args, mut i, a)?) }
+        else if a == "--fps" { fps = parse_f(need_arg(args, mut i, a)?, "--fps")? }
+        else if a == "--max-per-sec" { max_per_sec = parse_u32(need_arg(args, mut i, a)?, "--max-per-sec")? }
+        else if a == "--cuts" { cuts = img_deflicker_parse_cuts(need_arg(args, mut i, a)?)? }
+        else if a == "--feather" { feather_px = parse_u32(need_arg(args, mut i, a)?, "--feather")? }
+        else if a == "--dry-run" { dry_run = true }
+        else if a == "--json" { fmt = .Json }
+        else if a.starts_with("-") { fail err(ErrorKind.Cli, "image flash-limit: unknown option '$a'") }
+        else { fail err(ErrorKind.Cli, "image flash-limit: unexpected argument '$a'") }
+        i += 1u64
+    }
+    if in_dir.is_empty() { fail err(ErrorKind.Cli, "image flash-limit: missing --in DIR") }
+    if !dry_run && out_dir.is_none() {
+        fail err(ErrorKind.Cli, "image flash-limit: missing --out DIR (or pass --dry-run)")
+    }
+    if out_dir is .Some(od) {
+        if od.is_empty() { fail err(ErrorKind.Cli, "image flash-limit: --out DIR must not be empty") }
+        let flavor = std.path.host_flavor()
+        let norm_in = std.path.normalize_in(flavor, in_dir)
+        let norm_out = std.path.normalize_in(flavor, od)
+        let same_dir = if flavor == std.path.PathFlavor.Windows {
+            std.text.eq_ignore_ascii_case(norm_in, norm_out)
+        } else {
+            norm_in == norm_out
+        }
+        if same_dir { fail err(ErrorKind.Cli, "image flash-limit: --out must differ from --in") }
+    }
+    if !std.f64.is_finite(fps) || fps <= 0.0 || fps > FLASH_LIMIT_MAX_FPS {
+        fail err(ErrorKind.Cli, "image flash-limit: --fps must be in (0, 480]")
+    }
+    if feather_px > FLASH_LIMIT_MAX_FEATHER_PX {
+        fail err(ErrorKind.Cli, "image flash-limit: --feather must be <= $FLASH_LIMIT_MAX_FEATHER_PX, got $feather_px")
+    }
+    .Some(FlashLimitOptions {
+        in_dir: move in_dir, out_dir: move out_dir, fps, max_per_sec, feather_px,
+        cuts: move cuts, dry_run, fmt,
+    })
+}
+
+priv fn FlashLimitReport.modified_pct(rep: FlashLimitReport) -> f64 {
+    if rep.total_pixels == 0u64 { 0.0 } else { 100.0 * rep.pixels_modified.to_f64() / rep.total_pixels.to_f64() }
+}
+
+priv fn FlashLimitReport.to_json(rep: FlashLimitReport) -> str {
+    let o: str = "{"
+    o.push("\"in\":${std.json.encode(rep.in_dir)},\"out\":")
+    match rep.out_dir {
+        .Some(od) => o.push(std.json.encode(od))
+        .None => o.push("null")
+    }
+    o.push(",\"dry_run\":${rep.dry_run},\"frames\":${rep.frames},")
+    o.push("\"width\":${rep.width},\"height\":${rep.height},")
+    o.push("\"fps\":${ff(rep.fps, 3u32)},\"max_per_sec\":${rep.max_per_sec},")
+    o.push("\"feather\":${rep.feather_px},\"cuts\":[")
+    for i in 0..rep.cuts.len() {
+        if i > 0u64 { o.push(",") }
+        o.push("${rep.cuts[i]}")
+    }
+    let before_ok = rep.before.general <= rep.max_per_sec && rep.before.red <= rep.max_per_sec
+    let after_ok = rep.after.general <= rep.max_per_sec && rep.after.red <= rep.max_per_sec
+    o.push("],\"frames_touched\":${rep.frames_touched},")
+    o.push("\"pixels_modified\":${rep.pixels_modified},\"total_pixels\":${rep.total_pixels},")
+    o.push("\"pixels_modified_pct\":${ff(rep.modified_pct(), 4u32)},")
+    o.push("\"before\":{\"peak_general_flashes_per_s\":${rep.before.general},")
+    o.push("\"peak_red_flashes_per_s\":${rep.before.red},\"passed\":$before_ok},")
+    o.push("\"after\":{\"peak_general_flashes_per_s\":${rep.after.general},")
+    o.push("\"peak_red_flashes_per_s\":${rep.after.red},\"passed\":$after_ok}}\n")
+    o
+}
+
+priv fn FlashLimitReport.to_text(rep: FlashLimitReport) -> str {
+    let dest = match rep.out_dir {
+        .Some(od) => if rep.dry_run { "$od (dry-run)" } else { od.clone() }
+        .None => "(dry-run)"
+    }
+    let o: str = "flash-limit: ${rep.frames} frames (${rep.width}x${rep.height} @ ${ff(rep.fps, 2u32)} fps) -> $dest"
+    o.push("  max=${rep.max_per_sec}/s feather=${rep.feather_px}px cuts=${rep.cuts.len()}")
+    o.push(" touched=${rep.frames_touched}/${rep.frames}")
+    o.push(" modified=${ff(rep.modified_pct(), 3u32)}%")
+    o.push(" general=${rep.before.general}->${rep.after.general}/s")
+    o.push(" red=${rep.before.red}->${rep.after.red}/s\n")
+    o
+}
+
+priv fn run_image_flash_limit(args: Vec<str>, start: u64) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, Host } fails { Error } {
+    let .Some(options) = parse_flash_limit_options(args, start)? else {
+        measure_stdout(FlashLimitOptions.usage_text())?
+        return 0u8
+    }
+    let names = img_deflicker_list_pngs(options.in_dir)?
+    if !options.dry_run {
+        if options.out_dir is .Some(od) {
+            try { std.sys.Fs.make_dir_all(od)? } catch {
+                std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot create output directory '$od'")
+            }
+        }
+    }
+    let flavor = std.path.host_flavor()
+    let first_path = std.path.join_in(flavor, options.in_dir, names[0])
+    let first = load_flash_limit_frame(first_path)?
+    if first.width == 0u32 || first.height == 0u32 {
+        fail err(ErrorKind.Cli, "image flash-limit: empty frame '$first_path'")
+    }
+    let width = first.width
+    let height = first.height
+    let limiter = new_flash_limiter(width, height, options.fps, options.max_per_sec, options.feather_px)
+    let frames_touched: u64 = 0u64
+    let pixels_modified: u64 = 0u64
+
+    let first_step = step_flash_limiter(mut limiter, move first.pixels, options.is_cut(0u64))
+    if !options.dry_run {
+        if options.out_dir is .Some(od) {
+            let out_path = std.path.join_in(flavor, od, names[0])
+            FlashLimitFrame.write_output(out_path, width, height, first_step, first.raw_bytes)?
+        }
+    }
+
+    for t in 1..names.len() {
+        let in_path = std.path.join_in(flavor, options.in_dir, names[t])
+        let frame = load_flash_limit_frame(in_path)?
+        if frame.width != width || frame.height != height {
+            fail err(ErrorKind.Cli,
+                "image flash-limit: '$in_path' is ${frame.width}x${frame.height}, expected ${width}x${height}")
+        }
+        let step = step_flash_limiter(mut limiter, move frame.pixels, options.is_cut(t))
+        if step.modified_pixels > 0u64 {
+            frames_touched += 1u64
+            pixels_modified += step.modified_pixels
+        }
+        if !options.dry_run {
+            if options.out_dir is .Some(od) {
+                let out_path = std.path.join_in(flavor, od, names[t])
+                FlashLimitFrame.write_output(out_path, width, height, step, frame.raw_bytes)?
+            }
+        }
+    }
+
+    let rep = FlashLimitReport {
+        in_dir: options.in_dir.clone(),
+        out_dir: options.out_dir.clone(),
+        dry_run: options.dry_run,
+        frames: names.len(),
+        width, height,
+        fps: options.fps,
+        max_per_sec: options.max_per_sec,
+        feather_px: options.feather_px,
+        cuts: options.cuts.clone(),
+        frames_touched,
+        pixels_modified,
+        total_pixels: names.len() * width.to_u64() * height.to_u64(),
+        before: limiter.before_peaks,
+        after: limiter.after_peaks,
+    }
+    match options.fmt {
+        .Json => measure_stdout(rep.to_json())?
+        .Text => measure_stdout(rep.to_text())?
+    }
+    0u8
+}

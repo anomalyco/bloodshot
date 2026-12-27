@@ -2,7 +2,7 @@
 // primitive acceleration structure (MTLAccelerationStructureBoundingBoxGeometryDescriptor)
 // paired with an analytic ray-sphere intersection function.
 // Zero cost and zero bindings when a scene submits no sphere clouds.
-#import "pathtrace_internal.h"
+#import "pathtrace_spheres_internal.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -21,11 +21,6 @@ typedef struct {
 } BsSphereXform;
 static_assert(sizeof(BsSphereXform) == 64, "BsSphereXform must match MSL SphereXform");
 
-static inline bool sp_err(char *err, size_t cap, const char *msg) {
-    bs_err_set(err, cap, msg);
-    return false;
-}
-
 static inline uint32_t f32_bits(float v) {
     uint32_t b;
     memcpy(&b, &v, sizeof(b));
@@ -42,52 +37,6 @@ static inline bool f32_finite_bits(uint32_t b) {
     return (b & 0x7f800000u) < 0x7f800000u;
 }
 
-static void split_spheres_msl(NSString * __strong *coreOut,
-                              NSString * __strong *surfOut,
-                              NSString * __strong *genOut) {
-    static NSString *s_core, *s_surf, *s_gen;
-    if (!s_core) {
-        static const char bytes[] = {
-#embed "shaders/pathtrace_spheres.metal.inc"
-        };
-        NSString *all = bs_embed_msl(bytes, sizeof(bytes));
-        NSArray<NSString *> *p1 = [all componentsSeparatedByString:@"// --- SURFACE ---"];
-        NSCAssert(p1.count == 2, @"Expected // --- SURFACE --- marker in pathtrace_spheres.metal.inc");
-        NSArray<NSString *> *p2 = [p1[1] componentsSeparatedByString:@"// --- GEN_AABB ---"];
-        NSCAssert(p2.count == 2, @"Expected // --- GEN_AABB --- marker in pathtrace_spheres.metal.inc");
-        s_core = p1[0];
-        s_surf = p2[0];
-        s_gen = p2[1];
-    }
-    if (coreOut) *coreOut = s_core;
-    if (surfOut) *surfOut = s_surf;
-    if (genOut) *genOut = s_gen;
-}
-
-NSString *bs_trace_spheres_msl(void) {
-    NSString *s = nil;
-    split_spheres_msl(&s, NULL, NULL);
-    return s;
-}
-
-NSString *bs_trace_spheres_surface_msl(void) {
-    NSString *s = nil;
-    split_spheres_msl(NULL, &s, NULL);
-    return s;
-}
-
-// Resident single-entry BLAS cache (byte-compared, never address-compared) and
-// reusable scratch/world/AABB buffers, protected by bs_cv_mu.
-typedef struct {
-    id<MTLDevice> dev;
-    id<MTLComputePipelineState> genAabbPSO;
-    id<MTLBuffer> raw, world, aabb;
-    BsAccel blas;
-    NSData *xforms;
-    NSUInteger count;
-    bool hasExt, hasRot;
-} BsSphereBlasCache;
-
 // Resident single-entry parse and prepared-table caches (byte-compared against
 // caller slices, never caller-pointer-compared; buffers are immutable once cached
 // and freshly allocated on every miss so in-flight command buffers stay safe).
@@ -100,41 +49,20 @@ typedef struct {
     uint32_t total, cloudCount, unionMask;
     bool tight, mixedMask, anyTransform, hasExt, hasRot;
 } BsSphereParseCache;
+static BsSphereParseCache g_sphere_parse;
 
-typedef struct {
-    id<MTLBuffer> comb;
-    NSUInteger combBase;
-    uint32_t combClouds;
-    NSData *combObjData;
-    id<MTLBuffer> combMatExt;
-    id<MTLBuffer> cloudsBuf;
-    NSUInteger cloudsBase;
-    uint32_t cloudsCount;
-    NSData *cloudsData;
-    id<MTLBuffer> hdrBuf;
-    BsSphereHeader hdr;
-} BsSpherePrepCache;
-
-typedef struct {
-    BsSphereBlasCache blas;
-    BsSphereParseCache parse;
-    BsSpherePrepCache prep;
-} BsSphereState;
-static BsSphereState g_spheres;
-
-static void sp_clear_parse_cache(void) { g_spheres.parse = (BsSphereParseCache){0}; }
-static void sp_clear_prep_tables(void) { g_spheres.prep = (BsSpherePrepCache){0}; }
+static void sp_clear_parse_cache(void) { g_sphere_parse = (BsSphereParseCache){0}; }
 
 static bool sp_parse_spheres_match(const float *spheres, const uint32_t *ext,
                                    const uint32_t *rotSrc, const uint32_t *spans, uint64_t rawClouds) {
-    const size_t baseBytes = (size_t)g_spheres.parse.total * 16u;
-    const size_t extBytes = g_spheres.parse.hasExt ? (size_t)g_spheres.parse.total * 32u : 0u;
-    const size_t rotBytes = g_spheres.parse.hasRot ? (size_t)g_spheres.parse.total * 16u : 0u;
-    if (g_spheres.parse.rawBuf.length < baseBytes + extBytes + rotBytes) return false;
-    const uint8_t *raw = (const uint8_t *)g_spheres.parse.rawBuf.contents;
+    const size_t baseBytes = (size_t)g_sphere_parse.total * 16u;
+    const size_t extBytes = g_sphere_parse.hasExt ? (size_t)g_sphere_parse.total * 32u : 0u;
+    const size_t rotBytes = g_sphere_parse.hasRot ? (size_t)g_sphere_parse.total * 16u : 0u;
+    if (g_sphere_parse.rawBuf.length < baseBytes + extBytes + rotBytes) return false;
+    const uint8_t *raw = (const uint8_t *)g_sphere_parse.rawBuf.contents;
     const uint8_t *rawExt = raw + baseBytes;
     const uint8_t *rawRot = rawExt + extBytes;
-    if (g_spheres.parse.tight) {
+    if (g_sphere_parse.tight) {
         if (memcmp(raw, spheres, baseBytes) != 0) return false;
         return (extBytes + rotBytes == 0u) || memcmp(rawExt, ext, extBytes + rotBytes) == 0;
     }
@@ -145,10 +73,10 @@ static bool sp_parse_spheres_match(const float *spheres, const uint32_t *ext,
         if (cnt == 0u) continue;
         if (memcmp(raw + (size_t)outCursor * 16u, spheres + (uint64_t)first * 4u, (size_t)cnt * 16u) != 0)
             return false;
-        if (g_spheres.parse.hasExt &&
+        if (g_sphere_parse.hasExt &&
             memcmp(rawExt + (size_t)outCursor * 32u, ext + (uint64_t)first * 8u, (size_t)cnt * 32u) != 0)
             return false;
-        if (g_spheres.parse.hasRot &&
+        if (g_sphere_parse.hasRot &&
             memcmp(rawRot + (size_t)outCursor * 16u, rotSrc + (uint64_t)first * 4u, (size_t)cnt * 16u) != 0)
             return false;
         outCursor += cnt;
@@ -161,12 +89,13 @@ void bs_trace_spheres_clear(BsTrace *frame) {
     frame->spheres = (BsSpheres){0};
 }
 
+void bs_spheres_clear_parse_if_other_dev(id<MTLDevice> dev) {
+    if (g_sphere_parse.dev != dev) sp_clear_parse_cache();
+}
+
 void bs_trace_spheres_invalidate(void) {
     sp_clear_parse_cache();
-    sp_clear_prep_tables();
-    g_spheres.blas.blas = nil;
-    g_spheres.blas.xforms = nil;
-    g_spheres.blas.count = 0;
+    bs_spheres_invalidate_build();
 }
 
 static bool sp_check_xform(const BsObject *o, BsSphereXform *out, bool *isIdent, char *err, size_t cap) {
@@ -229,26 +158,26 @@ bool bs_trace_spheres_parse(const float *spheres, uint64_t ns,
     id<MTLDevice> dev = bs_metal_device();
     const size_t spansBytes = (size_t)nsp * sizeof(uint32_t);
     const size_t matsBytes = (size_t)nm * sizeof(float);
-    if (dev && g_spheres.parse.rawBuf && g_spheres.parse.dev == dev &&
-        g_spheres.parse.ns == ns && g_spheres.parse.ne == ne &&
-        g_spheres.parse.nsp == nsp && g_spheres.parse.nm == nm &&
-        g_spheres.parse.hasExt == hasExt && g_spheres.parse.hasRot == hasRot &&
-        g_spheres.parse.spans && g_spheres.parse.spans.length == spansBytes &&
-        g_spheres.parse.mats && g_spheres.parse.mats.length == matsBytes &&
-        memcmp(g_spheres.parse.spans.bytes, spans, spansBytes) == 0 &&
-        memcmp(g_spheres.parse.mats.bytes, materials, matsBytes) == 0 &&
+    if (dev && g_sphere_parse.rawBuf && g_sphere_parse.dev == dev &&
+        g_sphere_parse.ns == ns && g_sphere_parse.ne == ne &&
+        g_sphere_parse.nsp == nsp && g_sphere_parse.nm == nm &&
+        g_sphere_parse.hasExt == hasExt && g_sphere_parse.hasRot == hasRot &&
+        g_sphere_parse.spans && g_sphere_parse.spans.length == spansBytes &&
+        g_sphere_parse.mats && g_sphere_parse.mats.length == matsBytes &&
+        memcmp(g_sphere_parse.spans.bytes, spans, spansBytes) == 0 &&
+        memcmp(g_sphere_parse.mats.bytes, materials, matsBytes) == 0 &&
         sp_parse_spheres_match(spheres, ext, rotSrc, spans, rawClouds)) {
-        frame->spheres.rawBuf = g_spheres.parse.rawBuf;
-        frame->spheres.objectsData = g_spheres.parse.objs;
-        frame->spheres.cloudsData = g_spheres.parse.clouds;
-        frame->spheres.xformsData = g_spheres.parse.xforms;
-        frame->spheres.totalCount = g_spheres.parse.total;
-        frame->spheres.cloudCount = g_spheres.parse.cloudCount;
-        frame->spheres.unionMask = g_spheres.parse.unionMask;
-        frame->spheres.mixedMask = g_spheres.parse.mixedMask;
-        frame->spheres.anyTransform = g_spheres.parse.anyTransform;
-        frame->spheres.hasExt = g_spheres.parse.hasExt;
-        frame->spheres.hasRot = g_spheres.parse.hasRot;
+        frame->spheres.rawBuf = g_sphere_parse.rawBuf;
+        frame->spheres.objectsData = g_sphere_parse.objs;
+        frame->spheres.cloudsData = g_sphere_parse.clouds;
+        frame->spheres.xformsData = g_sphere_parse.xforms;
+        frame->spheres.totalCount = g_sphere_parse.total;
+        frame->spheres.cloudCount = g_sphere_parse.cloudCount;
+        frame->spheres.unionMask = g_sphere_parse.unionMask;
+        frame->spheres.mixedMask = g_sphere_parse.mixedMask;
+        frame->spheres.anyTransform = g_sphere_parse.anyTransform;
+        frame->spheres.hasExt = g_sphere_parse.hasExt;
+        frame->spheres.hasRot = g_sphere_parse.hasRot;
         return true;
     }
 
@@ -479,7 +408,7 @@ bool bs_trace_spheres_parse(const float *spheres, uint64_t ns,
         NSData *spansCopy = [NSData dataWithBytes:spans length:spansBytes];
         NSData *matsCopy = [NSData dataWithBytes:materials length:matsBytes];
         if (spansCopy && matsCopy) {
-            g_spheres.parse = (BsSphereParseCache){
+            g_sphere_parse = (BsSphereParseCache){
                 .dev = dev, .ns = ns, .ne = ne, .nsp = nsp, .nm = nm,
                 .spans = spansCopy, .mats = matsCopy, .rawBuf = rawBuf,
                 .objs = objsData, .clouds = cloudsData, .xforms = xformsData,
@@ -494,210 +423,6 @@ bool bs_trace_spheres_parse(const float *spheres, uint64_t ns,
         sp_clear_parse_cache();
     }
     return true;
-}
-
-bool bs_trace_spheres_prepare(id<MTLCommandBuffer> cb, BsTrace *frame, char *err, size_t cap) {
-    if (!frame || frame->spheres.totalCount == 0u) return true;
-    id<MTLDevice> dev = cb.device;
-    if (!dev.supportsRaytracing)
-        return sp_err(err, cap, "SphereCloud3D requires a Metal device with ray tracing");
-    if (g_spheres.blas.dev != dev) {
-        g_spheres.blas = (BsSphereBlasCache){ .dev = dev };
-        sp_clear_prep_tables();
-        if (g_spheres.parse.dev != dev) sp_clear_parse_cache();
-    }
-
-    const uint32_t total = frame->spheres.totalCount;
-    const uint32_t cloudCount = frame->spheres.cloudCount;
-    const bool hasExt = frame->spheres.hasExt, hasRot = frame->spheres.hasRot;
-    const NSUInteger rawBytes = (NSUInteger)total * (16u + (hasExt ? 32u : 0u) + (hasRot ? 16u : 0u));
-
-    // 1. Build or reuse combined objects buffer: [0..frame->count-1] triangles/lights,
-    //    [frame->count..frame->count+cloudCount-1] sphere cloud materials.
-    const NSUInteger baseObjs = frame->count;
-    const NSUInteger baseBytes = baseObjs * sizeof(BsObject);
-    const NSUInteger combBytes = (baseObjs + cloudCount) * sizeof(BsObject);
-    const bool combMetaSame = g_spheres.prep.comb && g_spheres.prep.combBase == baseObjs &&
-        g_spheres.prep.combClouds == cloudCount && g_spheres.prep.combMatExt == frame->matExt.buf &&
-        g_spheres.prep.combObjData &&
-        (g_spheres.prep.combObjData == frame->spheres.objectsData ||
-         [g_spheres.prep.combObjData isEqualToData:frame->spheres.objectsData]);
-    const bool combHit = combMetaSame &&
-        (baseObjs == 0u ||
-         (frame->objects && frame->objects.length >= baseBytes &&
-          memcmp(g_spheres.prep.comb.contents, frame->objects.contents, baseBytes) == 0));
-    if (combHit) {
-        frame->spheres.combinedObjects = g_spheres.prep.comb;
-    } else {
-        id<MTLBuffer> comb = bs_trace_shared(NULL, combBytes);
-        if (!comb) return sp_err(err, cap, "SphereCloud3D object table allocation failed");
-        if (baseObjs > 0u) memcpy(comb.contents, frame->objects.contents, baseBytes);
-        BsObject *dstObjs = (BsObject *)comb.contents + baseObjs;
-        memcpy(dstObjs, frame->spheres.objectsData.bytes, (size_t)cloudCount * sizeof(BsObject));
-        const uint32_t *meTbl = (frame->matExt.buf && frame->matExt.extCount > 0u)
-            ? (const uint32_t *)frame->matExt.buf.contents : NULL;
-        const uint32_t meDraws = meTbl ? meTbl[0] : 0u, meCount = meTbl ? meTbl[1] : 0u;
-        const BsMatExt *meRecs = meTbl ? (const BsMatExt *)(meTbl + meTbl[2]) : NULL;
-        for (uint32_t c = 0; c < cloudCount; ++c) {
-            const uint32_t ord = (uint32_t)(baseObjs + c);
-            dstObjs[c].label.x = ord;
-            if (meTbl && ord < meDraws) {
-                const uint32_t extId = meTbl[BS_MAT_EXT_HEADER_WORDS + ord];
-                if (extId > 0u && extId <= meCount)
-                    dstObjs[c].label.y = bs_material_id_ext((const float *)&dstObjs[c], extId, &meRecs[extId - 1u]);
-            }
-        }
-        g_spheres.prep.comb = comb;
-        g_spheres.prep.combBase = baseObjs;
-        g_spheres.prep.combClouds = cloudCount;
-        g_spheres.prep.combObjData = frame->spheres.objectsData;
-        g_spheres.prep.combMatExt = frame->matExt.buf;
-        frame->spheres.combinedObjects = comb;
-    }
-
-    // 2. Upload or reuse cloud descriptors (with objectIndex = baseObjs + c) and header.
-    const bool cloudsHit = g_spheres.prep.cloudsBuf && g_spheres.prep.cloudsBase == baseObjs &&
-        g_spheres.prep.cloudsCount == cloudCount && g_spheres.prep.cloudsData &&
-        (g_spheres.prep.cloudsData == frame->spheres.cloudsData ||
-         [g_spheres.prep.cloudsData isEqualToData:frame->spheres.cloudsData]);
-    if (cloudsHit) {
-        frame->spheres.cloudsBuf = g_spheres.prep.cloudsBuf;
-    } else {
-        id<MTLBuffer> cloudsBuf = bs_trace_shared(NULL, (NSUInteger)cloudCount * sizeof(BsSphereCloud));
-        if (!cloudsBuf) return sp_err(err, cap, "SphereCloud3D descriptor allocation failed");
-        BsSphereCloud *cd = (BsSphereCloud *)cloudsBuf.contents;
-        memcpy(cd, frame->spheres.cloudsData.bytes, (size_t)cloudCount * sizeof(BsSphereCloud));
-        for (uint32_t c = 0; c < cloudCount; ++c)
-            cd[c].objectIndex = (uint32_t)(baseObjs + c);
-        g_spheres.prep.cloudsBuf = cloudsBuf;
-        g_spheres.prep.cloudsBase = baseObjs;
-        g_spheres.prep.cloudsCount = cloudCount;
-        g_spheres.prep.cloudsData = frame->spheres.cloudsData;
-        frame->spheres.cloudsBuf = cloudsBuf;
-    }
-
-    BsSphereHeader hdr = {
-        .totalSpheres = total,
-        .cloudCount = cloudCount,
-        .unionMask = frame->spheres.unionMask,
-        .objectBase = (uint32_t)baseObjs,
-        .flags = (frame->spheres.mixedMask ? 1u : 0u) | (hasExt ? 2u : 0u) | (hasRot ? 4u : 0u),
-    };
-    if (g_spheres.prep.hdrBuf && memcmp(&g_spheres.prep.hdr, &hdr, sizeof(hdr)) == 0) {
-        frame->spheres.headerBuf = g_spheres.prep.hdrBuf;
-    } else {
-        id<MTLBuffer> hdrBuf = bs_trace_shared(&hdr, sizeof(hdr));
-        if (!hdrBuf) return sp_err(err, cap, "SphereCloud3D header allocation failed");
-        g_spheres.prep.hdrBuf = hdrBuf;
-        g_spheres.prep.hdr = hdr;
-        frame->spheres.headerBuf = hdrBuf;
-    }
-    frame->spheres.header = hdr;
-
-    // 3. Reuse cached bounding-box BLAS when sphere bytes and transforms are identical.
-    const bool cacheHit = g_spheres.blas.blas && g_spheres.blas.count == total &&
-                          g_spheres.blas.hasExt == hasExt && g_spheres.blas.hasRot == hasRot &&
-                          g_spheres.blas.raw && g_spheres.blas.raw.length >= rawBytes &&
-                          g_spheres.blas.xforms &&
-                          (g_spheres.blas.xforms == frame->spheres.xformsData ||
-                           [g_spheres.blas.xforms isEqualToData:frame->spheres.xformsData]) &&
-                          (g_spheres.blas.raw == frame->spheres.rawBuf ||
-                           memcmp(g_spheres.blas.raw.contents, frame->spheres.rawBuf.contents, rawBytes) == 0);
-    if (cacheHit) {
-        frame->spheres.worldBuf = g_spheres.blas.world;
-        frame->spheres.blas = g_spheres.blas.blas;
-        return true;
-    }
-
-    if (!g_spheres.blas.genAabbPSO) {
-        NSString *genMsl = nil;
-        split_spheres_msl(NULL, NULL, &genMsl);
-        g_spheres.blas.genAabbPSO = bs_metal_compile_pipeline(genMsl, @"bs_sphere_gen_aabb", err, cap);
-        if (!g_spheres.blas.genAabbPSO) return false;
-    }
-
-    const NSUInteger aabbBytes = (NSUInteger)total * 24u;
-    if (!g_spheres.blas.aabb || g_spheres.blas.aabb.length < aabbBytes) {
-        g_spheres.blas.aabb = [dev newBufferWithLength:aabbBytes options:MTLResourceStorageModePrivate];
-        if (!g_spheres.blas.aabb) return sp_err(err, cap, "SphereCloud3D AABB buffer allocation failed");
-    }
-
-    const bool writeWorld = frame->spheres.anyTransform;
-    id<MTLBuffer> worldBuf = frame->spheres.rawBuf;
-    if (writeWorld) {
-        if (!g_spheres.blas.world || g_spheres.blas.world == g_spheres.blas.raw || g_spheres.blas.world.length < rawBytes) {
-            g_spheres.blas.world = [dev newBufferWithLength:rawBytes options:MTLResourceStorageModePrivate];
-            if (!g_spheres.blas.world) return sp_err(err, cap, "SphereCloud3D world buffer allocation failed");
-        }
-        worldBuf = g_spheres.blas.world;
-    }
-
-    id<MTLBuffer> xfBuf = bs_trace_shared(frame->spheres.xformsData.bytes, frame->spheres.xformsData.length);
-    if (!xfBuf) return sp_err(err, cap, "SphereCloud3D transform buffer allocation failed");
-
-    id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "Scene3D sphere AABBs", err, cap);
-    if (!ce) return false;
-    const simd_uint4 meta = simd_make_uint4(total, cloudCount, writeWorld ? 1u : 0u, (hasExt ? 1u : 0u) | (hasRot ? 2u : 0u));
-    [ce setComputePipelineState:g_spheres.blas.genAabbPSO];
-    [ce setBuffer:frame->spheres.rawBuf offset:0 atIndex:0];
-    [ce setBuffer:worldBuf offset:0 atIndex:1];
-    [ce setBuffer:g_spheres.blas.aabb offset:0 atIndex:2];
-    [ce setBuffer:xfBuf offset:0 atIndex:3];
-    [ce setBytes:&meta length:sizeof(meta) atIndex:4];
-    const NSUInteger tg = MIN((NSUInteger)256u, g_spheres.blas.genAabbPSO.maxTotalThreadsPerThreadgroup);
-    [ce dispatchThreads:MTLSizeMake(total, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-    [ce endEncoding];
-
-    MTLAccelerationStructureBoundingBoxGeometryDescriptor *gd =
-        [MTLAccelerationStructureBoundingBoxGeometryDescriptor descriptor];
-    gd.boundingBoxBuffer = g_spheres.blas.aabb;
-    gd.boundingBoxBufferOffset = 0;
-    gd.boundingBoxStride = 24u;
-    gd.boundingBoxCount = total;
-    gd.opaque = YES;
-
-    MTLPrimitiveAccelerationStructureDescriptor *pd = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
-    pd.geometryDescriptors = @[gd];
-    pd.usage = MTLAccelerationStructureUsagePreferFastBuild;
-
-    BsAccel blas = bs_trace_build(cb, pd, err, cap);
-    if (!blas) return (err && cap && err[0]) ? false : sp_err(err, cap, "SphereCloud3D BLAS build failed");
-
-    g_spheres.blas.raw = frame->spheres.rawBuf;
-    g_spheres.blas.world = worldBuf;
-    g_spheres.blas.blas = blas;
-    g_spheres.blas.xforms = [frame->spheres.xformsData copy];
-    g_spheres.blas.count = total;
-    g_spheres.blas.hasExt = hasExt;
-    g_spheres.blas.hasRot = hasRot;
-
-    frame->spheres.worldBuf = worldBuf;
-    frame->spheres.blas = blas;
-    return true;
-}
-
-void bs_trace_spheres_bind(id<MTLComputeCommandEncoder> ce, const BsTrace *frame, BsTraceProgram *program) {
-    if (!frame || frame->spheres.totalCount == 0u || !program || !program.sphereIft) return;
-    id<MTLIntersectionFunctionTable> ift = program.sphereIft;
-    if (program.sphereIftWorld != frame->spheres.worldBuf) {
-        [ift setBuffer:frame->spheres.worldBuf offset:0 atIndex:0];
-        program.sphereIftWorld = frame->spheres.worldBuf;
-    }
-    if (program.sphereIftClouds != frame->spheres.cloudsBuf) {
-        [ift setBuffer:frame->spheres.cloudsBuf offset:0 atIndex:1];
-        program.sphereIftClouds = frame->spheres.cloudsBuf;
-    }
-    if (program.sphereIftHeader != frame->spheres.headerBuf) {
-        [ift setBuffer:frame->spheres.headerBuf offset:0 atIndex:2];
-        program.sphereIftHeader = frame->spheres.headerBuf;
-    }
-    [ce setAccelerationStructure:frame->spheres.blas atBufferIndex:20];
-    if (frame->spheres.blas) [ce useResource:frame->spheres.blas usage:MTLResourceUsageRead];
-    [ce setIntersectionFunctionTable:ift atBufferIndex:21];
-    [ce setBuffer:frame->spheres.worldBuf offset:0 atIndex:22];
-    [ce setBuffer:frame->spheres.cloudsBuf offset:0 atIndex:23];
-    [ce setBytes:&frame->spheres.header length:sizeof(frame->spheres.header) atIndex:24];
-    [ce useResource:frame->spheres.headerBuf usage:MTLResourceUsageRead];
 }
 
 #pragma GCC visibility pop

@@ -97,6 +97,8 @@ static const char *me_parse(const uint32_t *exts, uint64_t nexts,
       return "invalid Scene3D Weave warp mask";
     if (!me_in(e.weft_anisotropy, 0, 1) || !me_in(e.specular_aa, 0, 1))
       return "Scene3D MatExt weft_anisotropy or specular_aa out of [0, 1]";
+    if (!bs_mat_ext_cloth_valid(&e))
+      return "Scene3D MatExt reserved cloth bits set";
     uint32_t actual = 0u;
     for (unsigned k = 0; k < BS_MAT_EXT_SLOTS; ++k) {
       const uint32_t ref = e.slots[k];

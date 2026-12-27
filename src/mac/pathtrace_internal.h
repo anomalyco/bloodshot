@@ -153,7 +153,7 @@ typedef struct {
     struct {
         id<MTLBuffer> buf;
         uint32_t extCount, drawCount, presentUnion, weatherUnion, maxMediumId;
-        bool hasPriority, woven;
+        bool hasPriority, woven, hasSheer;
     } matExt;
     struct {
         id<MTLBuffer> buf;

@@ -106,6 +106,8 @@ kernel void bake_probes(Tree tree [[buffer(0)]],device const Vertex *vertices [[
                 m.ps=0;
                 m.pc=0;
                 m.coat=0;
+                m.fuzzWeight=0;
+                m.pf=0;
                 if (cam.tuning.w>0)
                     L+=solar(scene,objects,bank,cam,p,-d,m,float2(uniform01(seed+4),uniform01(seed+5)),time,stream+631u).diffuse;
                 if (cam.limits.y>0) {

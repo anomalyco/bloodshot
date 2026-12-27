@@ -642,7 +642,7 @@
               lambda=0;
               receiver=false;
               caustic=false;
-              limit=baseLimit; thinCrossings=0;
+              limit=baseLimit; thinCrossings=0; airCrossings=0; aired=0.f;
               fogPath=true; fogDist=0.f; fogOp=0.f;
               scene.coverage.key=hash32(seed+s*0x85ebca6bu);
               depth=0;
