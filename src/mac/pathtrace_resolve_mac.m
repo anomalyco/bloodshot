@@ -5,9 +5,6 @@
 
 #pragma GCC visibility push(hidden)
 
-// Defined in pathtrace_texture_mac.m; true when the bound mediums buffer holds any ior == 1 instance.
-bool bs_maps_has_null_mediums(void);
-
 NSString *bs_trace_resolve(void) {
     static const char k_msl[] = {
 #embed "shaders/pathtrace_resolve.metal.inc"
@@ -137,8 +134,10 @@ static const char k_oidn_msl[] =
     "    //   (even unlit), because rays transmitting straight through a null medium record a finite\n"
     "    //   guide.depth (aired + hit.distance) and zero sample variance when all samples transmit;\n"
     "    // - !any(f > 0) rejects stochastic front glints;\n"
+    "    // - allowBypass is also cleared on the host when min spp < 2, because average() always\n"
+    "    //   reports zero sample variance at 1 spp (so DOF, motion blur and AA edges stay denoised);\n"
     "    // - sample variance (alpha) <= 1e-4 * mean2 (<= 1% relative std error) rejects noisy\n"
-    "    //   multi-sample emitter edges, thermal/cryo scatter, and faint alpha cards (0 at 1 spp).\n"
+    "    //   multi-sample emitter edges, thermal/cryo scatter, and faint alpha cards.\n"
     "    const float mean2 = dot(lit, lit) * (1.0f / 3.0f);\n"
     "    const bool bypass = allowBypass && centerEmitter && a.w < -0.999f &&\n"
     "        all(isfinite(g)) && dot(g.xyz, g.xyz) < 1e-8f && g.w > 0.0f && g.w < 10000.0f &&\n"
@@ -305,17 +304,26 @@ static id<MTLCommandBuffer> oidn_run(id<MTLCommandBuffer> cb, id<MTLTexture> dif
     return outCb;
 }
 
+id<MTLCommandBuffer> bs_trace_oidn_frame(id<MTLCommandBuffer> cb, id<MTLTexture> diff,
+                                         id<MTLTexture> spec, id<MTLTexture> front,
+                                         id<MTLTexture> albedo, id<MTLTexture> guide,
+                                         id<MTLTexture> dst, uint32_t ox, uint32_t oy,
+                                         uint32_t w, uint32_t h, bool mist, bool allow_bypass,
+                                         char *err, size_t cap) {
+    if (!albedo || !guide) {
+        bs_err_set(err, cap, "BLOODSHOT_DENOISE=oidn: invalid texture or dimensions");
+        return nil;
+    }
+    const bool bypass = allow_bypass && !mist && !bs_maps_has_null_mediums();
+    return oidn_run(cb, diff, spec, front, albedo, guide, dst, ox, oy, w, h, mist, true, bypass, err, cap);
+}
+
 id<MTLCommandBuffer> bs_trace_oidn(id<MTLCommandBuffer> cb, id<MTLTexture> diff,
                                    id<MTLTexture> spec, id<MTLTexture> front,
                                    id<MTLTexture> albedo, id<MTLTexture> guide,
                                    id<MTLTexture> dst, uint32_t ox, uint32_t oy,
                                    uint32_t w, uint32_t h, bool mist, char *err, size_t cap) {
-    if (!albedo || !guide) {
-        bs_err_set(err, cap, "BLOODSHOT_DENOISE=oidn: invalid texture or dimensions");
-        return nil;
-    }
-    const bool bypass = !mist && !bs_maps_has_null_mediums();
-    return oidn_run(cb, diff, spec, front, albedo, guide, dst, ox, oy, w, h, mist, true, bypass, err, cap);
+    return bs_trace_oidn_frame(cb, diff, spec, front, albedo, guide, dst, ox, oy, w, h, mist, true, err, cap);
 }
 
 id<MTLCommandBuffer> bs_oidn_filter_rgba16f(id<MTLCommandBuffer> cb, id<MTLTexture> src,

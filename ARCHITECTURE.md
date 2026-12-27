@@ -304,7 +304,7 @@ Encoder                                   AVAssetWriter (H.264, HEVC, ProRes 444
   unfiltered exposure, the spare variance channel carries direct stellar light so `hdr_mac.m`
   can drive diffraction and coated-lens ghosts while the corona still exposes the print.
 - **Sampled meshes.** Register one disjoint final rest mesh via `geometry.add_patch(move sheet)?`
-  (at most 256 vertices, 512 triangles) and draw with
+  (at most 2,097,152 vertices, 4,194,304 triangles) and draw with
   `stage.scene3d.sampled_instance(patch, wave, sample.t_ns, transform, material)` where `wave`
   implements `PatchSource.sample_vertex(index, t_ns)`. Indices and UVs stay fixed; all instances
   share the pose. Requires a point camera and ordinary transforms per outer shutter tap; a second

@@ -485,6 +485,8 @@ void bs_maps_begin_volumes(void);
 bool bs_maps_upload_vol3d(uint32_t mapIndex, uint32_t *outSlot, uint8_t *outNonzero, char *err, size_t cap);
 void bs_maps_set_mat_ext(id<MTLBuffer> buf);
 void bs_maps_set_mediums(id<MTLBuffer> buf);
+// True when the bound mediums buffer holds any ior == 1 instance.
+bool bs_maps_has_null_mediums(void);
 void bs_maps_set_light_tree(id<MTLBuffer> buf);
 bool bs_trace_light_tree_prepare(BsTrace *frame, uint32_t lights, bool hasPower, char *err, size_t cap);
 void bs_maps_set_plumes(id<MTLBuffer> tableBuf, id<MTLBuffer> embersBuf, uint32_t count,
@@ -505,6 +507,14 @@ NSString *bs_trace_subsurface(void);
 NSString *bs_trace_light(void);
 NSString *bs_trace_corona(void);
 NSString *bs_trace_resolve(void);
+// Same as bs_trace_oidn, with an explicit caller gate for the primary-emitter bypass
+// (cleared when min spp < 2, where average() always reports zero sample variance).
+id<MTLCommandBuffer> bs_trace_oidn_frame(id<MTLCommandBuffer> cb, id<MTLTexture> diff,
+                                         id<MTLTexture> spec, id<MTLTexture> front,
+                                         id<MTLTexture> albedo, id<MTLTexture> guide,
+                                         id<MTLTexture> dst, uint32_t ox, uint32_t oy,
+                                         uint32_t w, uint32_t h, bool mist, bool allow_bypass,
+                                         char *err, size_t cap);
 bool bs_trace_reveal_parse(const float *p, uint64_t n, BsTrace *frame, char *err, size_t cap);
 bool bs_trace_reveal_apply(id<MTLCommandBuffer> cb, BsAccel tree, const BsTrace *frame,
                            id<MTLBuffer> vertices, id<MTLBuffer> indices, NSArray<BsAccel> *meshes,

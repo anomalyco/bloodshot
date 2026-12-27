@@ -1,6 +1,6 @@
 # Edit and track a plate
 
-Keep the original sound, frame timestamps, orientation, pixel aspect and color tags. A title over a shot lives on the output clock. A painted mark on a passing bus lives on the bus's recorded exposure. Hold the mark through repeated pictures, even if the editor delivers more frames per second.
+Keep the original sound, frame timestamps, orientation, pixel aspect and color tags. Video readers on macOS, Linux and Windows drop container `elst` edit-list pre-roll and post-roll frames from the visible presentation index while retaining preceding sync samples for accurate seeking. A title over a shot lives on the output clock. A painted mark on a passing bus lives on the bus's recorded exposure. Hold the mark through repeated pictures, even if the editor delivers more frames per second.
 
 ## Choose the timeline
 
@@ -20,7 +20,7 @@ Keep the original sound, frame timestamps, orientation, pixel aspect and color t
 ./target/project schema --section pin --pretty
 ```
 
-The native binary handles all 35 project verbs. Exit 75 means the requested case was delegated; a direct invocation stops there. Check the flags, platform and input. `./scripts/bloodshot project` still enters a separate helper. Prefer the Blood binary when extending an edit.
+The native binary (also built and invoked directly by `./scripts/bloodshot project`) handles all 35 project verbs plus `fingerprint`, `check`, `info`, `frame-at` and `manifest`. Unknown verbs and unported edge cases fail cleanly with a JSON `not_implemented` error and exit code 2.
 
 | Job | Verbs |
 |---|---|

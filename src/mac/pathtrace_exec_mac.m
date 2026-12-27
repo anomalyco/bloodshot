@@ -494,8 +494,13 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
             if (s1) s1 = focused; else s0 = focused;
         }
         id<MTLTexture> sg = merge ? nil : front;
-        if (!(cb = bs_trace_oidn(cb, s0, s1, sg, albedo, guide,
-        air ? radiance[passes % 2] : plate->tex, roi.x, roi.y, roi.w, roi.h, frame->mediums.lit, err, cap)))
+        // At 1 spp, average() in pathtrace_adapt_shared.metal.inc always reports zero
+        // sample variance, so gate the primary-emitter bypass on at least 2 spp.
+        float minSpp = c[BS_CAM_OPAQUE_SPP] > 0 ? fminf(c[BS_CAM_SPP], c[BS_CAM_OPAQUE_SPP]) : c[BS_CAM_SPP];
+        if (c[BS_CAM_ADAPTIVE_ERROR] > 0) minSpp = fminf(minSpp, c[BS_CAM_MIN_SPP]);
+        if (!(cb = bs_trace_oidn_frame(cb, s0, s1, sg, albedo, guide,
+        air ? radiance[passes % 2] : plate->tex, roi.x, roi.y, roi.w, roi.h,
+        frame->mediums.lit, minSpp >= 2.0f, err, cap)))
             return false;
     } else
     for (unsigned j = 0; j < passes; ++j) {

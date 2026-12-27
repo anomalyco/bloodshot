@@ -19,7 +19,7 @@ for the filmmaking guide and examples.
   computes frames, mixes and verdicts from data, a host that drives the GPU and the encoder, and
   films at the edge. The compiler order is checked, tests included.
 - **A Metal frame pipeline.** Vector and text from `Stage`, procedural shader stamps and lit
-  `Surface` materials, After Effects style pre-comp layers, the MacroLens tilt and bokeh, an 8x
+  `Surface` materials, After Effects style pre-comp layers, the MacroLens tilt and bokeh, an adaptive 1–16 tap
   Hann shutter in linear light, a `CinemaGrade` film look, then hardware H.264, HEVC or ProRes.
 - **Sound computed like picture.** Recorded one-shots, a synth and a cinema audio rack through a
   three-bus mix (`voice`, `music`, `foley`), mastered to a BS.1770-4 loudness target under a true-peak limiter.

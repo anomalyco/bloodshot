@@ -17,7 +17,8 @@
 Write a film in code instead of clicking through five different apps. Bloodshot
 combines 3D modeling, path tracing, simulation, 2D motion graphics, compositing,
 editing, and sound mixing in one codebase. Each film compiles to a single ~5 MB
-native binary with no third-party runtime libraries, and every frame renders
+native binary (system frameworks only on macOS, with optional OIDN; `wgpu-native`,
+FFmpeg, and system media/font libraries on Linux and Windows), and every frame renders
 independently with deterministic output — so you can preview, verify, or split
 any frame across machines in any order and get the same pixels and audio.
 
