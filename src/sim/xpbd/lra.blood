@@ -1,0 +1,300 @@
+/// Long-Range Attachments (Kim, Chentanez & Müller-Fischer 2012, SCA) for pinned,
+/// inextensible, non-tearable cloth bodies in `XpbdWorld`.
+///
+/// Groups pinned vertices of each eligible cloth body into connected attachment
+/// islands (folded round-robin into at most `LRA_MAX_ISLANDS` buckets so every pin
+/// stays active) and runs deterministic multi-source Dijkstra in `f64` over active
+/// inextensible edges (`compliance <= LRA_MAX_COMPLIANCE`). Unpinned bodies,
+/// compliant sheets (e.g. rubber), and tearable bodies (`tear_strain > 0`) are
+/// skipped automatically. Rebuilt lazily from `(bodies, particles, pins, dists)`
+/// so `SimCache` resume stays bit-exact with no codec version bump.
+namespace bloodshot
+
+/// Maximum edge compliance (m/N) treated as an inextensible woven yarn for LRA.
+/// Excludes elastic rubber sheets and compliant shear/bias diagonals.
+priv const LRA_MAX_COMPLIANCE: f32 = 1.0e-4
+/// Fractional unilateral tether slack above the geodesic rest distance.
+priv const LRA_SLACK: f64 = 0.01
+/// Maximum multi-source attachment-island buckets per cloth body.
+priv const LRA_MAX_ISLANDS: u64 = 4
+priv const LRA_INF: f64 = 1.0e300
+
+/// One unilateral geodesic tether `|p_vertex - p_anchor| <= max_dist` (12 bytes, `Copy`).
+@derive(Copy)
+priv struct XpbdTether {
+    priv vertex: u32
+    priv anchor: u32
+    priv max_dist: f32
+}
+
+@derive(Copy)
+priv struct LraHeapItem {
+    priv dist: f64
+    priv anchor: u32
+    priv vertex: u32
+}
+
+@inline
+priv fn LraHeapItem.before(a: LraHeapItem, b: LraHeapItem) -> bool {
+    if a.dist != b.dist { return a.dist < b.dist }
+    if a.anchor != b.anchor { return a.anchor < b.anchor }
+    a.vertex < b.vertex
+}
+
+priv struct LraHeap {
+    priv items: Vec<LraHeapItem> = []
+}
+
+priv fn LraHeap.push(mut h: LraHeap, item: LraHeapItem) {
+    let i = h.items.len()
+    h.items.push(item)
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if !h.items[i].before(h.items[parent]) { break }
+        let tmp = h.items[parent]
+        h.items[parent] = h.items[i]
+        h.items[i] = tmp
+        i = parent
+    }
+}
+
+priv fn LraHeap.pop(mut h: LraHeap) -> Option<LraHeapItem> {
+    let n = h.items.len()
+    if n == 0 { return .None }
+    let top = h.items[0]
+    let last = h.items.pop() ?? top
+    let m = n - 1
+    if m == 0 { return .Some(top) }
+    h.items[0] = last
+    let i: u64 = 0
+    while true {
+        let left = i * 2 + 1
+        if left >= m { break }
+        let right = left + 1
+        let best = if right < m && h.items[right].before(h.items[left]) { right } else { left }
+        if !h.items[best].before(h.items[i]) { break }
+        let tmp = h.items[i]
+        h.items[i] = h.items[best]
+        h.items[best] = tmp
+        i = best
+    }
+    .Some(top)
+}
+
+/// CSR adjacency of active inextensible edges across eligible cloth bodies.
+priv struct LraGraph {
+    priv offsets: Vec<u32>
+    priv to: Vec<u32>
+    priv len: Vec<f32>
+}
+
+@inline
+priv fn LraGraph.edge_eligible(w: XpbdWorld, d: XpbdDist, eligible: [bool]) -> bool {
+    if !d.active || !(d.rest_len > 1.0e-8) || !std.f32.is_finite(d.rest_len) { return false }
+    if !(d.compliance <= LRA_MAX_COMPLIANCE) || d.tear_strain > 0.0 { return false }
+    let ba = w.particles[d.a.to_u64()].body.to_u64()
+    let bb = w.particles[d.b.to_u64()].body.to_u64()
+    ba == bb && eligible[ba]
+}
+
+priv fn LraGraph.build(w: XpbdWorld, eligible: [bool]) -> LraGraph {
+    let np = w.particles.len()
+    let deg = Vec.filled<u32>(np, 0)
+    for i in 0..w.dists.len() {
+        let d = w.dists[i]
+        if !LraGraph.edge_eligible(w, d, eligible) { continue }
+        deg[d.a.to_u64()] += 1
+        deg[d.b.to_u64()] += 1
+    }
+    let offsets = Vec.with_capacity<u32>(np + 1)
+    let total: u32 = 0
+    for i in 0..np {
+        offsets.push(total)
+        total += deg[i]
+    }
+    offsets.push(total)
+    if total == 0 {
+        return LraGraph { offsets, to: [], len: [] }
+    }
+    let to = Vec.filled<u32>(total.to_u64(), 0)
+    let len = Vec.filled<f32>(total.to_u64(), 0.0)
+    let cursor = offsets.clone()
+    for i in 0..w.dists.len() {
+        let d = w.dists[i]
+        if !LraGraph.edge_eligible(w, d, eligible) { continue }
+        let ia = d.a.to_u64()
+        let ib = d.b.to_u64()
+        let ca = cursor[ia].to_u64()
+        to[ca] = d.b
+        len[ca] = d.rest_len
+        cursor[ia] += 1
+        let cb = cursor[ib].to_u64()
+        to[cb] = d.a
+        len[cb] = d.rest_len
+        cursor[ib] += 1
+    }
+    LraGraph { offsets, to, len }
+}
+
+/// Partition sorted pinned vertices into connected islands along `graph`, folded
+/// round-robin into at most `LRA_MAX_ISLANDS` buckets per body.
+priv fn LraGraph.assign_pin_buckets(
+    g: LraGraph, w: XpbdWorld, pin_list: [u32], is_pin: [bool], mut pin_bucket: Vec<u32>,
+) -> u64 {
+    let body_islands = Vec.filled<u64>(w.bodies.len(), 0)
+    let stack: Vec<u32> = []
+    let max_buckets: u64 = 0
+    for pi in 0..pin_list.len() {
+        let seed = pin_list[pi]
+        if pin_bucket[seed.to_u64()] != std.u32.MAX { continue }
+        let bi = w.particles[seed.to_u64()].body.to_u64()
+        let bucket = body_islands[bi] % LRA_MAX_ISLANDS
+        body_islands[bi] += 1
+        if bucket + 1 > max_buckets { max_buckets = bucket + 1 }
+        let b_u32 = bucket.to_u32()
+        pin_bucket[seed.to_u64()] = b_u32
+        stack.push(seed)
+        while !stack.is_empty() {
+            let u = (stack.pop() ?? 0u32).to_u64()
+            let lo = g.offsets[u].to_u64()
+            let hi = g.offsets[u + 1].to_u64()
+            for e in lo..hi {
+                let v = g.to[e]
+                let vi = v.to_u64()
+                if is_pin[vi] && pin_bucket[vi] == std.u32.MAX {
+                    pin_bucket[vi] = b_u32
+                    stack.push(v)
+                }
+            }
+        }
+    }
+    max_buckets
+}
+
+/// Rebuild deterministic geodesic LRA tethers from current pins and active edges.
+/// Allocates nothing when the world has no pins or no eligible cloth body.
+priv fn rebuild_xpbd_lra(mut w: XpbdWorld) {
+    w.lra_tethers.clear()
+    w.lra_dirty = false
+    let np = w.particles.len()
+    let nb = w.bodies.len()
+    if w.pins.is_empty() || np == 0 || nb == 0 || w.dists.is_empty() { return }
+
+    let has_cloth_pin = for i in 0..w.pins.len() {
+        let vi = w.pins[i].vertex.to_u64()
+        if vi < np && w.bodies[w.particles[vi].body.to_u64()].kind == .Cloth {
+            break true
+        }
+    } else { false }
+    if !has_cloth_pin { return }
+
+    let eligible = Vec.filled<bool>(nb, false)
+    for i in 0..w.pins.len() {
+        let vi = w.pins[i].vertex.to_u64()
+        if vi >= np { continue }
+        let bi = w.particles[vi].body.to_u64()
+        if w.bodies[bi].kind == .Cloth { eligible[bi] = true }
+    }
+    for i in 0..w.dists.len() {
+        let d = w.dists[i]
+        if d.active && d.tear_strain > 0.0 {
+            eligible[w.particles[d.a.to_u64()].body.to_u64()] = false
+            eligible[w.particles[d.b.to_u64()].body.to_u64()] = false
+        }
+    }
+    let any_eligible = for bi in 0..nb {
+        if eligible[bi] { break true }
+    } else { false }
+    if !any_eligible { return }
+
+    let graph = LraGraph.build(w, eligible.view_of())
+    if graph.to.is_empty() { return }
+
+    let is_pin = Vec.filled<bool>(np, false)
+    let pin_list: Vec<u32> = []
+    for i in 0..w.pins.len() {
+        let v = w.pins[i].vertex
+        let vi = v.to_u64()
+        if vi < np && eligible[w.particles[vi].body.to_u64()] && !is_pin[vi] {
+            is_pin[vi] = true
+            pin_list.push(v)
+        }
+    }
+    if pin_list.is_empty() { return }
+    pin_list.sort()
+
+    let pin_bucket = Vec.filled<u32>(np, std.u32.MAX)
+    let num_buckets = graph.assign_pin_buckets(w, pin_list.view_of(), is_pin.view_of(), mut pin_bucket)
+
+    let dist = Vec.filled<f64>(np, LRA_INF)
+    let anchor = Vec.filled<u32>(np, std.u32.MAX)
+    let heap = LraHeap {}
+    let scale = 1.0 + LRA_SLACK
+
+    for b in 0..num_buckets {
+        if b > 0 {
+            for i in 0..np { dist[i] = LRA_INF; anchor[i] = std.u32.MAX }
+            heap.items.clear()
+        }
+        let b_u32 = b.to_u32()
+        for pi in 0..pin_list.len() {
+            let p = pin_list[pi]
+            let idx = p.to_u64()
+            if pin_bucket[idx] == b_u32 {
+                dist[idx] = 0.0
+                anchor[idx] = p
+                heap.push(LraHeapItem { dist: 0.0, anchor: p, vertex: p })
+            }
+        }
+        while heap.pop() is .Some(cur) {
+            let u = cur.vertex.to_u64()
+            if cur.dist > dist[u] || (cur.dist == dist[u] && cur.anchor != anchor[u]) { continue }
+            let lo = graph.offsets[u].to_u64()
+            let hi = graph.offsets[u + 1].to_u64()
+            for e in lo..hi {
+                let v = graph.to[e]
+                let vi = v.to_u64()
+                let nd = cur.dist + graph.len[e].to_f64()
+                if nd < dist[vi] || (nd == dist[vi] && cur.anchor < anchor[vi]) {
+                    dist[vi] = nd
+                    anchor[vi] = cur.anchor
+                    heap.push(LraHeapItem { dist: nd, anchor: cur.anchor, vertex: v })
+                }
+            }
+        }
+        for vi in 0..np {
+            if is_pin[vi] || !(w.particles[vi].inv_mass > 0.0) { continue }
+            let anc = anchor[vi]
+            let dv = dist[vi]
+            if anc == std.u32.MAX || !(dv > 0.0) || dv >= LRA_INF { continue }
+            let max_dist = (dv * scale).to_f32()
+            if std.f32.is_finite(max_dist) && max_dist > 0.0 {
+                w.lra_tethers.push(XpbdTether { vertex: vi.to_u32(), anchor: anc, max_dist })
+            }
+        }
+    }
+}
+
+/// Project every free tethered particle back onto its unilateral geodesic sphere
+/// `|p_i - p_anchor| <= max_dist`. No-op when `lra_tethers` is empty.
+priv fn solve_xpbd_lra(mut w: XpbdWorld) {
+    let nt = w.lra_tethers.len()
+    if nt == 0 { return }
+    for i in 0..nt {
+        let t = w.lra_tethers[i]
+        let vi = t.vertex.to_u64()
+        let pv = w.particles[vi]
+        if !(pv.inv_mass > 0.0) { continue }
+        let pa = w.particles[t.anchor.to_u64()].pos
+        let d = pv.pos.sub(pa)
+        let len2 = d.dot(d)
+        let md = t.max_dist
+        if len2 > md * md && std.f32.is_finite(len2) {
+            let len = std.f32.sqrt(len2)
+            if len > 1.0e-8 {
+                let next = pa.add(d.mul(md / len))
+                if vector_finite(next) { w.particles[vi].pos = next }
+            }
+        }
+    }
+}
