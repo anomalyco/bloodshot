@@ -159,7 +159,7 @@ typedef struct {
         id<MTLBuffer> buf;
         NSData *raw; // authored BsMedium3D words (mapIndex, before GPU vol_slot rewrite)
         uint32_t count;
-        bool lit, active;
+        bool lit, active, analyticBoxes, tlasNulls;
     } mediums;
 } BsTrace;
 enum { BsPassRevealWords = 20, BsRevealOff = 0, BsRevealMax = 7 };

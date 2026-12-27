@@ -273,6 +273,8 @@ void bs_trace_mediums_clear(BsTrace *frame) {
     frame->mediums.count = 0;
     frame->mediums.lit = false;
     frame->mediums.active = false;
+    frame->mediums.analyticBoxes = false;
+    frame->mediums.tlasNulls = false;
 }
 
 static bool medium_finite_nonneg3(const float v[3]) {
@@ -369,10 +371,14 @@ bool bs_trace_mediums_parse(const uint32_t *mediums, uint64_t nwords,
 // Append a compact list of index-matched (ior == 1) Medium3D instance bounds
 // after the HeteroMedium records in frame->mediums.buf so primary and PaneSplit
 // rays can seed their enclosing medium stack without scanning frame->objects.
-// Header words: [0] = mcount, [1] = nullVolCount, [2] = wordOffset, [3] = 0.
+#import "pathtrace_medium_box.h"
+
+// Header words: [0] = mcount, [1] = nullVolCount, [2] = wordOffset, [3] = analyticBoxes.
 // Each entry is two float4s: (bmin.xyz, bitcast(inst)), (bmax.xyz, bitcast(prio)).
 bool bs_trace_mediums_index_instances(BsTrace *frame, char *err, size_t cap) {
     if (!frame || !frame->mediums.count || !frame->mediums.buf) return true;
+    frame->mediums.analyticBoxes = false;
+    frame->mediums.tlasNulls = false;
     const uint32_t *medSrc = (const uint32_t *)frame->mediums.buf.contents;
     const uint32_t mcount = frame->mediums.count;
     const uint32_t baseWords = BS_MEDIUM_HEADER_WORDS + mcount * BS_MEDIUM_WORDS;
@@ -457,6 +463,13 @@ bool bs_trace_mediums_index_instances(BsTrace *frame, char *err, size_t cap) {
         const BsMeshMeta *metas = (const BsMeshMeta *)bank.meshMeta.bytes;
         const NSUInteger metaCount = bank.meshMeta.length / sizeof(BsMeshMeta);
         simd_float4 *out = (simd_float4 *)(dst + baseWords);
+        bool analytic = nVol <= 8u && !(frame->control & BsControlGeneric) &&
+                        !frame->viewerIds && !frame->burnMeshes && !frame->plume &&
+                        frame->cryo.lo.w <= 0.f && frame->localLight.w <= 0.f &&
+                        frame->camera[BS_CAM_AIR_SIGMA_S] <= 0.f &&
+                        frame->camera[BS_CAM_AIR_SIGMA_A] <= 0.f && frame->descriptors != nil;
+        for (NSUInteger i = 0; analytic && i < frame->count; ++i)
+            if (objs[i].finish.w == BS_DRAW_PANE || objs[i].finish.w == BS_DRAW_OPTICAL_SHELL) analytic = false;
         uint32_t k = 0u;
         for (NSUInteger i = 0; i < frame->count && k < nVol; ++i) {
             const BsObject *o = &objs[i];
@@ -485,6 +498,8 @@ bool bs_trace_mediums_index_instances(BsTrace *frame, char *err, size_t cap) {
             memcpy(&prioBits, &prio, sizeof(prioBits));
             out[2u * k] = simd_make_float4(bmin, instBits);
             out[2u * k + 1u] = simd_make_float4(bmax, prioBits);
+            if (analytic && !(metas && mi < metaCount && bs_is_analytic_null_box(o, ext, &bank, bmin, bmax)))
+                analytic = false;
             ++k;
         }
         // Sort outermost (largest world-space box volume) first, tie-breaking by
@@ -516,6 +531,18 @@ bool bs_trace_mediums_index_instances(BsTrace *frame, char *err, size_t cap) {
             out[2u * b + 1u] = hiA;
         }
         dst[1] = k;
+        if (analytic && k > 0u) {
+            const bool moving = bs_traversal(frame) != BsStatic;
+            for (uint32_t a = 0u; a < k; ++a) {
+                uint32_t inst = 0u; const float w = out[2u * a].w; memcpy(&inst, &w, sizeof(inst));
+                if (moving) ((MTLAccelerationStructureMotionInstanceDescriptor *)frame->descriptors.contents)[inst].mask = 0u;
+                else ((MTLAccelerationStructureInstanceDescriptor *)frame->descriptors.contents)[inst].mask = 0u;
+            }
+            dst[3] = 1u;
+            frame->mediums.analyticBoxes = true;
+        } else if (k > 0u) {
+            frame->mediums.tlasNulls = true;
+        }
     }
     frame->mediums.buf = buf;
     return true;

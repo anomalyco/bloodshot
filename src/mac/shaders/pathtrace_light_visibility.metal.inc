@@ -78,7 +78,7 @@ bool occluded(World scene, float3 origin, float3 d, float distance, float time, 
     test.accept_any_intersection(!has_alpha);
     ray shadow(origin,d,start,before_light(distance));
 #if !BS_SURFACE_ONLY
-    if (has_hetero_medium && scene.coverage.bank) {
+    if (has_null_medium_tlas && scene.coverage.bank && !analytic_null_media(*scene.coverage.bank)) {
         if (null_medium_occluded(scene,shadow,2u,time)) return true;
     } else
 #endif
@@ -166,8 +166,15 @@ float pane_clean(device const Object &o,device const MapBank &bank,float3 p,floa
 
 float3 visibility_skipped(World scene,device const Object *objects,device const MapBank &bank,float3 p,float3 d,float dist,
                           float time,float start,uint ignore,bool clear_shadow,thread bool &skipped) {
-    if (!has_panes && !has_hetero_medium && !ignore && !clear_shadow)
-        return occluded(scene,p,d,dist,time,start) ? float3(0) : float3(1);
+    if (!has_panes && !has_null_medium_tlas && !ignore && !clear_shadow &&
+        (!has_hetero_medium || scene.coverage.within==0u)) {
+        if (occluded(scene,p,d,dist,time,start)) return float3(0);
+#if !BS_SURFACE_ONLY
+        if (has_hetero_medium && analytic_null_media(bank))
+            return analytic_null_media_tau(scene,objects,bank,p,d,start,before_light(dist),time,0u);
+#endif
+        return float3(1);
+    }
     Query test;
     test.assume_geometry_type(geometry_type::triangle);
     float3 tau=1;
@@ -201,7 +208,7 @@ float3 visibility_skipped(World scene,device const Object *objects,device const 
 #endif
         if (inst==~0u) return tau*last_stretch(scene,objects,bank,media,p,d,segStart,end,time,i);
 #if !BS_SURFACE_ONLY
-        if (has_hetero_medium && !isSphere && is_null_medium(bank,objects[inst])) {
+        if (has_null_medium_tlas && !isSphere && is_null_medium(bank,objects[inst])) {
             float eps=max(0x1p-19f,hdist*0x1p-18f);
             PathHit sh; bool sf=true;
             if (null_medium_solid_hit(scene,objects,bank,p,d,max(start,hdist-eps),min(end,past_pane(hdist)),2u,time,sh,sf) &&
@@ -236,7 +243,7 @@ float3 visibility_skipped(World scene,device const Object *objects,device const 
                 if (o.lamp.x>0) tau*=pane_clean(o,bank,p+hdist*d,ci,hdist*.0015f);
             }
 #if !BS_SURFACE_ONLY
-        } else if (has_hetero_medium && o.finish.w==0 && o.medium.w==1.f && medium_lookup(bank,o.label.x)!=nullptr) {
+        } else if (has_null_medium_tlas && o.finish.w==0 && o.medium.w==1.f && medium_lookup(bank,o.label.x)!=nullptr) {
             // Index-matched open-air Vol3D: zero Fresnel loss, attenuate strictly by voxel transmittance.
             int cur=medium_top(media);
             if (cur>=0) tau*=shadow_segment_tau(objects[cur],bank,scene,p,d,segStart,hdist,time,i);
@@ -273,6 +280,10 @@ float3 visibility_skipped(World scene,device const Object *objects,device const 
                 }
                 if (cur>=0) tau*=shadow_segment_tau(objects[cur],bank,scene,p,d,segStart,hdist,time,i);
                 else if (!front) tau*=shadow_segment_tau(o,bank,scene,p,d,segStart,hdist,time,i);
+#if !BS_SURFACE_ONLY
+                else if (has_hetero_medium && analytic_null_media(bank))
+                    tau*=analytic_null_media_tau(scene,objects,bank,p,d,segStart,hdist,time,i);
+#endif
                 if (front) {
                     medium_push(media,hitId,hitPrio);
                 } else {

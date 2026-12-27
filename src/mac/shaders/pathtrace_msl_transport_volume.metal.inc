@@ -122,9 +122,9 @@ inline MediumStack init_null_media(device const Object *objects, device const Ma
                                    float3 origin, uint mask, float time) {
     MediumStack st = medium_empty();
 #if !BS_SURFACE_ONLY
-    if (!has_hetero_medium) return st;
+    if (!has_null_medium_tlas) return st;
     device const uint *tbl = bank.mediums;
-    if (!tbl) return st;
+    if (!tbl || tbl[3] != 0u) return st;
     uint n = tbl[1];
     if (n == 0u) return st;
     device const float4 *entries = (device const float4 *)(tbl + tbl[2]);
@@ -161,7 +161,7 @@ inline void resolve_null_medium_hit(World scene, device const Object *objects, T
                                     device const Vertex *vertices, device const uint *indices,
                                     device const MapBank &bank, ray r, uint mask, float time,
                                     thread PathHit &hit) {
-    if (!has_hetero_medium || hit.instance_id == ~0u) return;
+    if (!has_null_medium_tlas || hit.instance_id == ~0u) return;
 #if SPECIALIZE
     if (has_spheres && sphere_is_hit(scene.spheres, hit.instance_id)) return;
 #endif
@@ -237,5 +237,104 @@ inline ray cross_null_medium(device const Object *objects,
     }
     inside = medium_top(media);
     return ray(vNext, r.direction, 0.f, INFINITY);
+}
+
+// Walk one heterogeneous-medium interval [t0, t0 + segLen] along `r`, adding
+// emission and (at most one) NEE sample, and scattering if delta tracking stops.
+// Returns 0 = transmitted, 1 = scattered (continue path loop), 2 = terminated (break).
+inline int eval_hetero_segment(
+    World scene, device const Object *objects, device const MapBank &bank, constant Camera &cam,
+    constant TraceExtra &extra, Dome env, device const float *cdf, ThermalGrid hot, constant CryoSet &cold,
+    uint medInst, device const HeteroMedium &hm, float t0, float segLen, float gone,
+    uint walkKey, uint randomKey, uint2 airKey, float4 vars, float4 bs, float time, float filterGlossy,
+    bool primary, bool terminal, bool hazy, uint surfDepth,
+    bool reusePre, thread const Stretch &preW, float3 preWeight,
+    thread ray &r, thread uint &mask, thread float3 &weight, float3 diffuse_part,
+    thread Light &result, thread EyeSample &eye, thread PrimaryRay &eyeRay, thread float &fogOp,
+    thread float &width, thread float &spread, thread float &minAlpha,
+    thread float3 &last_gloss, thread float &last_pdf, thread float &last_dist, thread float3 &fireMirror,
+    thread float3 &last_lt_pos, thread float3 &last_lt_n,
+    thread bool &guideChain, thread bool &fogPath, thread bool &receiver, thread bool &caustic,
+    thread uint &heteroScatters, thread uint &limit) {
+    device const Object &medium = objects[medInst];
+    PhaseLobe baseLobe = phase_lobe(hm, medium, r.direction);
+    PhaseLobe lobe = baseLobe;
+    bool lit = (hm.meta.w & kMediumLit) != 0u && !studio_mis && !probe_grid(cam);
+    bool gather = lit && !terminal && primary && !surfDepth;
+    bool canSim = !gather && medium.medium.w == 1.f && hm.emit_color_scale.w <= 0.f;
+    float simScale = canSim ? medium_sim_scale(baseLobe, heteroScatters) : 1.f;
+    if (simScale < 1.f) { lobe.g = 0.f; lobe.back = 0.f; lobe.share = 0.f; }
+    float3 segOrg = r.origin + t0 * r.direction;
+    Stretch w;
+    if (reusePre) {
+        w = preW; weight = preWeight;
+    } else {
+        float3 lo, ld;
+        hetero_to_local_ray(medium, time, segOrg, r.direction, lo, ld);
+        w = walk_medium(bank, hm, lo, ld, segLen, walkKey, gather, terminal, hazy,
+                        diffuse_part, weight, result.diffuse, result.glossy, simScale);
+    }
+    float3 eyeOrg = r.origin - gone * r.direction;
+    float front = 0.f;
+    if (hazy && w.heft > 0.f) {
+        // Dark smoke hides the haze behind it, never the haze in front.
+        float3 haze = analytic_fog(extra, objects, uint(cam.limits.y), eyeOrg, r.direction,
+                                   gone + t0 + w.mid / w.heft, front);
+        float3 add = w.lost * (front * haze);
+        result.glossy += add;
+        if (write_volume && mask == 1u) eye.volume += add;
+        add_light(result, w.glow * (1.f - front), diffuse_part);
+    }
+    bool mdGather = w.sum > 0.f;
+    bool mdScatter = w.stop >= 0.f && lit && !gather;
+    if (w.stop >= 0.f && !gather && hazy)
+        veil(extra, objects, uint(cam.limits.y), r, gone, t0 + w.stop, mask == 1u, weight, result, eye, eyeRay, 0.f, fogOp, true);
+    uint nextScatters = heteroScatters < hm.meta.z ? heteroScatters + 1u : heteroScatters;
+    if (mdGather || mdScatter) {
+        World mscene = scene;
+        mscene.coverage.within = medInst + 1u;
+        float3 mdScale = weight;
+        float3 mdPos = segOrg + (mdGather ? w.at : w.stop) * r.direction;
+        float mdSim = 1.f, mdRate = 8.f;
+        if (mdGather) {
+            front = 0.f;
+            if (hazy) analytic_fog(extra, objects, uint(cam.limits.y), eyeOrg, r.direction, gone + t0 + w.at, front);
+            mdScale = (1.f - front) * w.sum * w.part;
+        } else {
+            // Match NEE transmittance to the outgoing bounce's scatter scale so MIS stays
+            // energy-conserving across the transition into the similarity regime.
+            mdSim = canSim ? medium_sim_scale(baseLobe, nextScatters) : 1.f;
+            mdRate = kMediumShadowRateMult;
+        }
+        add_light(result, mdScale * medium_direct(mscene, objects, bank, cam, env, cdf, mdPos,
+                  lobe, vars.xyz, time, airKey, hot, cold, mdSim, mdRate), diffuse_part);
+    }
+    if (w.stop < 0.f) return 0;
+    float tStop = t0 + w.stop;
+    if (gather && hazy)
+        veil(extra, objects, uint(cam.limits.y), r, gone, tStop, mask == 1u, weight, result, eye, eyeRay, 0.f, fogOp, true);
+    width += tStop * spread;
+    spread = max(spread, .35f);
+    if (filterGlossy > 0.f) minAlpha = filter_glossy_alpha(minAlpha, .35f, filterGlossy);
+    mask = 7u;
+    float3 p = segOrg + w.stop * r.direction, d = phase_sample(lobe, bs.xyz);
+    r = ray(p, d, 0.f, INFINITY);
+    last_gloss = 0;
+    last_pdf = lit && !lobe.sealed ? phase_value(lobe, d) : 0.f; last_dist = 0;
+    // Fire and cold jets are not sampled above, so the bounce still has to bring their light.
+    if (last_pdf > 0.f) fireMirror = 1;
+    if (has_light_tree) { last_lt_pos = p; last_lt_n = 0; }
+    guideChain = false; fogPath = false;
+    receiver = false; caustic = false;
+    if (heteroScatters < hm.meta.z) { ++heteroScatters; ++limit; }
+    if (lit) {
+        // Deep bounces recycle Sobol dimensions. Draw a fresh roulette
+        // variate so the survival tests stay independent along the walk.
+        bool deep = heteroScatters >= 8u;
+        float keep = min(1.f, (deep ? 1.f : 4.f) * peak(weight));
+        if ((deep ? uniform01(randomKey ^ 0xbe5466cfu) : bs.w) >= keep) return 2;
+        weight /= keep;
+    }
+    return 1;
 }
 #endif

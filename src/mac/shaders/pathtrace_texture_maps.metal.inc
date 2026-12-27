@@ -197,6 +197,11 @@ inline uint null_medium_count(device const MapBank &bank) {
     return bank.mediums[1];
 }
 
+inline bool analytic_null_media(device const MapBank &bank) {
+    if (!has_hetero_medium || !bank.mediums) return false;
+    return bank.mediums[3] != 0u;
+}
+
 inline float4 mask_sample4(device const MapBank &bank, uint ref, MaskCoord mc) {
     uint slot = 2u * ((ref & 4095u) - 1u) + ((ref >> 20u) & 1u);
     sampler smp = bank.linear[(ref >> 12u) & 15u];

@@ -18,7 +18,7 @@ static const char *const names[] = {
     "has_filter", "has_adaptive", "has_knee", "has_procedural",
     "has_lights", "has_split", "has_bounces", "has_standard", "has_panes", "has_thermal",
     "has_subsurface", "has_fiber", "has_local_light", "has_alpha", "has_holdout", "has_cryo", "has_fuzz", "has_pom",
-        "has_mat_ext", "has_hetero_medium", "has_light_tree"
+        "has_mat_ext", "has_hetero_medium", "has_null_medium_tlas", "has_light_tree"
 };
 enum {
     Fields = sizeof(names) / sizeof(names[0]),
@@ -256,7 +256,7 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
         weather|=m->z.w>0;
         procedural|=(m->finish.w==BS_DRAW_INSTANCE || m->finish.w==BS_DRAW_TERRAIN) && (m->finish.y>0 || m->detail.w>0);
     }
-    if (frame->mediums.active || frame->matExt.hasPriority) glass=true;
+    if (frame->matExt.hasPriority) glass=true;
     const bool matExt=frame->matExt.extCount>0u;
     if (matExt) {
         const uint32_t pb=frame->matExt.presentUnion;
@@ -276,7 +276,7 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
         stars,c[BS_CAM_GPU_SUN_INDEX]>0,c[BS_CAM_HDRI_PROB]>0,c[BS_CAM_DI_CANDIDATES]>0,c[BS_CAM_HISTORY_COUNT]>0,
         c[BS_CAM_DENOISE_PASSES]>0,c[BS_CAM_ADAPTIVE_ERROR]>0 && c[BS_CAM_MIN_SPP]<c[BS_CAM_SPP],c[BS_CAM_FIREFLY_LIMIT]>0,procedural,
         c[BS_CAM_GPU_LIGHT_COUNT]>0,c[BS_CAM_SPLIT_GLASS]>0,c[BS_CAM_BOUNCES]>1,standard,panes,frame->plume!=nil,subsurface,fiber,
-        frame->localLight.x>0 || frame->localLight.w>0 || frame->extra.fog0.x>0,alpha,holdout,frame->cryo.lo.w>0,fuzz,pom,matExt,frame->mediums.active,frame->lightTree!=nil
+        frame->localLight.x>0 || frame->localLight.w>0 || frame->extra.fog0.x>0,alpha,holdout,frame->cryo.lo.w>0,fuzz,pom,matExt,frame->mediums.active,frame->mediums.tlasNulls,frame->lightTree!=nil
     };
     static_assert(sizeof(active)/sizeof(active[0])==Fields);
     bool sphereEmit=false;
@@ -429,7 +429,7 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
     bool ties=frame->hasTies;
     bool writePrimary=frame->primary!=nil;
     bool hasSpheres=frame->spheres.totalCount>0u;
-    bool needOrder=ties || hasAlpha || generic || (motion!=0u && frame->mediums.active);
+    bool needOrder=ties || hasAlpha || generic || (motion!=0u && frame->mediums.tlasNulls);
     bool planarLights=!generic && frame->planarLightsOnly && !sphereEmit;
     unsigned tier=surfaceOnly ? 1u : 0u;
     // Keep the same camera reduction for every media subset. Specializing

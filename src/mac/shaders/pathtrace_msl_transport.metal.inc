@@ -134,30 +134,42 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         Stretch preW={-1.f,float3(0),float3(0),0.f,0.f,float3(0),float3(0),0.f,0.f};
         float3 preWeight=weight;
         float preReach=0.f;
+        uint preInst=~0u;
         bool preTried=false, preWalked=false;
-        if (has_hetero_medium && has_glass && inside>=0 && !terminal && !hazy && surfDepth>0u &&
-            !(has_panes || has_thermal || has_cryo || (has_local_light && localLight.w>0)) &&
-            objects[inside].finish.w==0) {
-            device const HeteroMedium *preHm=medium_lookup(bank,objects[inside].label.x);
-            if (preHm && preHm->emit_color_scale.w<=0.f) {
-                float3 preLo, preLd;
-                hetero_to_local_ray(objects[inside],time,r.origin,r.direction,preLo,preLd);
-                preReach=medium_box_exit(*preHm,preLo,preLd);
-                if (preReach>0.f) {
-                    float preSim=objects[inside].medium.w==1.f
-                        ? medium_sim_scale(phase_lobe(*preHm,objects[inside],r.direction),heteroScatters) : 1.f;
-                    float3 dd=0, dg=0;
-                    preW=walk_medium(bank,*preHm,preLo,preLd,preReach,randomKey^0x51a7c3e5u,false,false,false,
-                                     diffuse_part,preWeight,dd,dg,preSim);
-                    preTried=true;
-                    preWalked=preW.stop>0.f;
+        if (has_hetero_medium && !terminal && !hazy && surfDepth>0u &&
+            !(has_panes || has_thermal || has_cryo || (has_local_light && localLight.w>0))) {
+            int pIdx=inside;
+            float pExit=0.f;
+            bool useAnalytic=!has_null_medium_tlas && inside<0 && analytic_null_media(bank);
+            if (useAnalytic) {
+                uint bi=0u; float bs0=0.f, bs1=0.f;
+                if (next_null_box_seg(objects,bank,r.origin,r.direction,mask,time,0.f,INFINITY,bi,bs0,bs1) && bs0==0.f) {
+                    pIdx=int(bi); pExit=bs1;
+                }
+            }
+            if (pIdx>=0 && objects[pIdx].finish.w==0) {
+                device const HeteroMedium *preHm=medium_lookup(bank,objects[pIdx].label.x);
+                if (preHm && preHm->emit_color_scale.w<=0.f) {
+                    float3 preLo, preLd;
+                    hetero_to_local_ray(objects[pIdx],time,r.origin,r.direction,preLo,preLd);
+                    preReach=useAnalytic ? pExit : medium_box_exit(*preHm,preLo,preLd);
+                    if (preReach>0.f) {
+                        float preSim=objects[pIdx].medium.w==1.f
+                            ? medium_sim_scale(phase_lobe(*preHm,objects[pIdx],r.direction),heteroScatters) : 1.f;
+                        float3 dd=0, dg=0;
+                        preW=walk_medium(bank,*preHm,preLo,preLd,preReach,randomKey^0x51a7c3e5u,false,false,false,
+                                         diffuse_part,preWeight,dd,dg,preSim);
+                        preInst=uint(pIdx);
+                        preTried=true;
+                        preWalked=preW.stop>0.f;
+                    }
                 }
             }
         }
         ray qr=r;
         if (preWalked) qr.max_distance=preW.stop;
         PathHit hit=first_hit(scene,objects,order,qr,mask,time);
-        if (has_hetero_medium) resolve_null_medium_hit(scene,objects,order,vertices,indices,bank,r,mask,time,hit);
+        if (has_null_medium_tlas) resolve_null_medium_hit(scene,objects,order,vertices,indices,bank,r,mask,time,hit);
         bool preScatter=preWalked && hit.instance_id==~0u;
 #else
         PathHit hit=first_hit(scene,objects,order,r,mask,time);
@@ -195,13 +207,54 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 (has_local_light && extra.fog0.x>0.f) ? &extra : nullptr,hazy ? aired : fogDist,fogOp);
             if (!wasRefl && reflectedPane) { last_gloss=float3(1.f); guideChain=false; }
 #if !BS_SURFACE_ONLY
-            if (has_panes && has_hetero_medium) resolve_null_medium_hit(scene,objects,order,vertices,indices,bank,r,mask,time,hit);
+            if (has_panes && has_null_medium_tlas) resolve_null_medium_hit(scene,objects,order,vertices,indices,bank,r,mask,time,hit);
 #endif
             if (primary && !surfDepth && volHit.w > 0.0f && hit.instance_id == ~0u) {
                 guide.normal = volHit.xyz;
                 guide.depth = aired + volHit.w;
             }
         }
+#if !BS_SURFACE_ONLY
+        if (has_hetero_medium && !has_null_medium_tlas && inside<0 && analytic_null_media(bank)) {
+            float segEnd=preScatter ? preW.stop : (hit.instance_id==~0u ? INFINITY : hit.distance);
+            float curT=0.f;
+            uint cap=bank.mediums[1]==1u ? 1u : 16u;
+            int action=0;
+            bool haveVars=false;
+            float4 mVars=float4(0), mBs=float4(0);
+            for (uint seg=0u;seg<cap;++seg) {
+                uint bInst=0u; float s0=0.f, s1=0.f;
+                if (!next_null_box_seg(objects,bank,r.origin,r.direction,mask,time,curT,segEnd,bInst,s0,s1)) break;
+                device const HeteroMedium *hm=medium_lookup(bank,objects[bInst].label.x);
+                if (hm) {
+                    if (!haveVars && !terminal) {
+                        uint mSalt=bseed+surfDepth*0x9e3779b9u;
+                        uint4 sb=net.b, sc=net.c;
+                        if (surfDepth) {
+                            uint slot=surfDepth<6u ? surfDepth-1u : (surfDepth-1u)%5u;
+                            uint row=surfDepth<6u ? (tick&1023u) : ((tick^(tick>>3)^(tick>>4)^(tick>>6))&1023u);
+                            sb=bounces[row*10u+slot*2u]; sc=bounces[row*10u+slot*2u+1u];
+                        }
+                        mVars=surfDepth ? nested(sb,mSalt,s) : screen_net(sb,mSalt,key,s);
+                        mBs=nested(sc,mSalt+4u,s);
+                        haveVars=true;
+                    }
+                    bool reuse=seg==0u && bInst==preInst && s0==0.f &&
+                        (preScatter || (preTried && preW.stop<0.f && (s1==preReach || (s1<=preReach && all(preWeight==weight)))));
+                    uint wk=seg==0u ? (randomKey^0x51a7c3e5u) : hash32(randomKey^(seg*0x9e3779b9u)^0x51a7c3e5u);
+                    action=eval_hetero_segment(scene,objects,bank,cam,extra,env,cdf,hot,cold,bInst,*hm,s0,s1-s0,aired,
+                        wk,randomKey,airKey,mVars,mBs,time,filterGlossy,primary,terminal,hazy,surfDepth,
+                        reuse,preW,preWeight,r,mask,weight,diffuse_part,result,eye,eyeRay,fogOp,
+                        width,spread,minAlpha,last_gloss,last_pdf,last_dist,fireMirror,last_lt_pos,last_lt_n,
+                        guideChain,fogPath,receiver,caustic,heteroScatters,limit);
+                    if (action!=0) break;
+                }
+                curT=s1;
+            }
+            if (action==1) { BS_PATH_CONTINUE; }
+            if (action==2) break;
+        }
+#endif
         if (write_transmittance && primary && !surfDepth && mask==1u) eye.transmittance=weight;
         if (hit.instance_id==~0u && !preScatter) {
             float3 flux=terminal ? env_miss(env,cdf,cam,r.direction,last_pdf) : (!surfDepth && primary && backdrop) ? sky
@@ -233,78 +286,24 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         }
         float4 vars=terminal ? float4(0) : (surfDepth ? nested(sb,salt,s) : screen_net(sb,salt,key,s));
         float4 bs=terminal ? float4(0) : nested(sc,salt+4u,s);
-        if (has_glass && inside>=0) {
+        if ((has_glass || has_null_medium_tlas) && inside>=0) {
             device const Object &medium=objects[inside];
             float3 sigma_a=medium.medium.rgb, sigma_s=medium.scatter.rgb;
             float length=hit.distance;
 #if !BS_SURFACE_ONLY
             device const HeteroMedium *hm=(has_hetero_medium && medium.finish.w==0) ? medium_lookup(bank,medium.label.x) : nullptr;
             if (hm) {
-                PhaseLobe baseLobe=phase_lobe(*hm,medium,r.direction);
-                PhaseLobe lobe=baseLobe;
-                bool lit=(hm->meta.w&kMediumLit)!=0u && !studio_mis && !probe_grid(cam);
-                bool gather=lit && !terminal && primary && !surfDepth;
-                bool canSim=!gather && medium.medium.w==1.f && hm->emit_color_scale.w<=0.f;
-                float simScale=canSim ? medium_sim_scale(baseLobe,heteroScatters) : 1.f;
-                if (simScale<1.f) { lobe.g=0.f; lobe.back=0.f; lobe.share=0.f; }
-                Stretch w;
-                if (preScatter || (preTried && preW.stop<0.f && hit.distance<=preReach && all(preWeight==weight))) {
-                    w=preW; weight=preWeight;
-                } else {
-                    float3 lo, ld;
-                    hetero_to_local_ray(medium,time,r.origin,r.direction,lo,ld);
-                    w=walk_medium(bank,*hm,lo,ld,hit.distance,randomKey^0x51a7c3e5u,gather,terminal,hazy,
-                                  diffuse_part,weight,result.diffuse,result.glossy,simScale);
-                }
-                float front=0;
-                if (hazy && w.heft>0.f) {
-                    // Dark smoke hides the haze behind it, never the haze in front.
-                    float3 haze=analytic_fog(extra,objects,uint(cam.limits.y),r.origin-aired*r.direction,r.direction,aired+w.mid/w.heft,front);
-                    float3 add=w.lost*(front*haze);
-                    result.glossy+=add;
-                    if (write_volume && mask==1u) eye.volume+=add;
-                    add_light(result,w.glow*(1.f-front),diffuse_part);
-                }
-                if (w.sum>0.f) {
-                    front=0;
-                    if (hazy) analytic_fog(extra,objects,uint(cam.limits.y),r.origin-aired*r.direction,r.direction,aired+w.at,front);
-                    add_light(result,(1.f-front)*w.sum*w.part*medium_direct(scene,objects,bank,cam,env,cdf,r.origin+w.at*r.direction,
-                        lobe,vars.xyz,time,airKey,hot,cold,1.f,8.f),diffuse_part);
-                }
-                if (w.stop>=0.f) {
-                    if (hazy) veil(extra,objects,uint(cam.limits.y),r,aired,w.stop,mask==1u,weight,result,eye,eyeRay,0.f,fogOp,true);
-                    width+=w.stop*spread;
-                    spread=max(spread,.35f);
-                    if (filterGlossy>0.f) minAlpha=filter_glossy_alpha(minAlpha,.35f,filterGlossy);
-                    mask=7u;
-                    float3 p=r.origin+w.stop*r.direction, d=phase_sample(lobe,bs.xyz);
-                    // Match NEE transmittance to the outgoing bounce's scatter scale so MIS stays
-                    // energy-conserving across the transition into the similarity regime.
-                    uint nextScatters=heteroScatters<hm->meta.z ? heteroScatters+1u : heteroScatters;
-                    float outSim=canSim ? medium_sim_scale(baseLobe,nextScatters) : 1.f;
-                    if (lit && !gather) add_light(result,weight*medium_direct(scene,objects,bank,cam,env,cdf,p,lobe,vars.xyz,time,airKey,hot,cold,outSim),diffuse_part);
-                    r=ray(p,d,0.f,INFINITY);
-                    last_gloss=0;
-                    last_pdf=lit && !lobe.sealed ? phase_value(lobe,d) : 0.f; last_dist=0;
-                    // Fire and cold jets are not sampled above, so the bounce still has to bring their light.
-                    if (last_pdf>0.f) fireMirror=1;
-                    if (has_light_tree) { last_lt_pos=p; last_lt_n=0; }
-                    guideChain=false; fogPath=false;
-                    receiver=false; caustic=false;
-                    if (heteroScatters<hm->meta.z) { ++heteroScatters; ++limit; }
-                    if (lit) {
-                        // Deep bounces recycle Sobol dimensions. Draw a fresh roulette
-                        // variate so the survival tests stay independent along the walk.
-                        bool deep=heteroScatters>=8u;
-                        float keep=min(1.f,(deep ? 1.f : 4.f)*peak(weight));
-                        if ((deep ? uniform01(randomKey^0xbe5466cfu) : bs.w)>=keep) break;
-                        weight/=keep;
-                    }
-                    BS_PATH_CONTINUE;
-                }
+                bool reuse=preScatter || (preTried && preW.stop<0.f && hit.distance<=preReach && all(preWeight==weight));
+                int action=eval_hetero_segment(scene,objects,bank,cam,extra,env,cdf,hot,cold,uint(inside),*hm,0.f,hit.distance,aired,
+                    randomKey^0x51a7c3e5u,randomKey,airKey,vars,bs,time,filterGlossy,primary,terminal,hazy,surfDepth,
+                    reuse,preW,preWeight,r,mask,weight,diffuse_part,result,eye,eyeRay,fogOp,
+                    width,spread,minAlpha,last_gloss,last_pdf,last_dist,fireMirror,last_lt_pos,last_lt_n,
+                    guideChain,fogPath,receiver,caustic,heteroScatters,limit);
+                if (action==1) { BS_PATH_CONTINUE; }
+                if (action==2) break;
             } else
 #endif
-            if (has_medium && (sigma_s.x!=sigma_s.y || sigma_s.y!=sigma_s.z)) {
+            if (has_glass && has_medium && (sigma_s.x!=sigma_s.y || sigma_s.y!=sigma_s.z)) {
                 float3 sigma_t=sigma_a+sigma_s;
                 float3 tr_d=exp(-sigma_t*hit.distance);
                 if (!medium.pbr.y) {
@@ -331,7 +330,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                         weight*=tr_d/max(dot(c,tr_d),1e-20f);
                     }
                 }
-            } else {
+            } else if (has_glass) {
                 // Analog free flights account for out-scattering by survival.
                 // Only absorption belongs in the Beer factor on this segment.
                 float scatterRate=scatter_rate(medium);
@@ -341,7 +340,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 if (!medium.pbr.y) add_light(result,weight*medium.emit.rgb*integral,diffuse_part);
                 weight*=tr;
             }
-            if (has_medium && length<hit.distance) {
+            if (has_glass && has_medium && length<hit.distance) {
                 width+=length*spread;
                 spread=max(spread,.35f);
                 if (filterGlossy>0.f) minAlpha=filter_glossy_alpha(minAlpha,.35f,filterGlossy);
@@ -354,7 +353,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 receiver=false; caustic=false;
                 BS_PATH_CONTINUE;
             }
-            if (guideChain && any(sigma_a>0.f)) guideTint*=exp(-sigma_a*hit.distance);
+            if (has_glass && guideChain && any(sigma_a>0.f)) guideTint*=exp(-sigma_a*hit.distance);
         } else if (surfDepth) weight*=transmittance(cam,r.origin,r.direction,hit.distance,airKey);
         device const Object &o=objects[hit.instance_id];
         float3 pos=r.origin+hit.distance*r.direction;
@@ -400,7 +399,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         // Boundaryless, index-matched open-air Vol3D (ior == 1.0): cross straight through
         // with no Fresnel reflection/refraction, no split_glass, no guide overwrite, and
         // no consumed bounce budget.
-        if (has_hetero_medium && !sphereHit && o.finish.w==0 && o.medium.w==1.f) {
+        if (has_null_medium_tlas && !sphereHit && o.finish.w==0 && o.medium.w==1.f) {
             device const MatExt *vExt=mat_ext_lookup(bank,o.label.x);
             if (vExt && vExt->medium_id>0u) {
                 if (!surfDepth) guide.instance=~0u;

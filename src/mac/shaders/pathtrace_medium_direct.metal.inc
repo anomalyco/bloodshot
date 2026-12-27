@@ -53,7 +53,7 @@ inline bool medium_step(thread MediumDDA &d,device const MapBank &bank,device co
         float bound=scatter+peak(absorption);
         float rate=max(1.002f*bound,min(rateMult*bound,d.budget));
         if (emission && upper.z*mask>0.f) rate=max(rate,d.budget);
-        d.rate=rate>0.f ? max(min(rate,global),floorRate) : 0.f;
+        d.rate=rate>0.f ? max(min(rate,global),scatter>0.f ? floorRate : 0.f) : 0.f;
         float edge=min(d.next.x,min(d.next.y,d.next.z));
         d.end=min(edge,reach);
         bool3 crossFace=d.next<=d.end;
@@ -87,6 +87,30 @@ inline float3 medium_transmittance_scaled(device const MapBank &bank,device cons
     }
     return tr;
 }
+inline float3 analytic_null_media_tau_scaled(World scene,device const Object *objects,device const MapBank &bank,
+                                             float3 p,float3 d,float t0,float t1,float time,
+                                             uint scaledBox,float scatterScale,float rateMult) {
+    float3 tau=float3(1.f);
+    float curT=t0;
+    uint cap=bank.mediums[1]==1u ? 1u : 16u;
+    for (uint seg=0u;seg<cap;++seg) {
+        uint inst=0u; float s0=0.f, s1=0.f;
+        if (!next_null_box_seg(objects,bank,p,d,2u,time,curT,t1,inst,s0,s1)) break;
+        device const Object &o=objects[inst];
+        device const HeteroMedium *hm=medium_lookup(bank,o.label.x);
+        if (hm) {
+            uint skey=hash32(as_type<uint>(p.x)^(as_type<uint>(p.y)*0x9e3779b9u)^
+                             (as_type<uint>(p.z)*0x85ebca6bu)^(seg*0x27d4eb2fu)^scene.coverage.key);
+            if (inst==scaledBox)
+                tau*=medium_transmittance_scaled(bank,*hm,o,time,p+s0*d,d,s1-s0,skey,scatterScale,rateMult);
+            else
+                tau*=hetero_transmittance(bank,*hm,o,time,p+s0*d,d,s1-s0,skey);
+            if (peak(tau)<=0.f) return float3(0.f);
+        }
+        curT=s1;
+    }
+    return tau;
+}
 // Shadow query from inside an open-air (ior == 1) heterogeneous volume. Evaluates the
 // enclosing stretch with the same scatterScale as the outgoing phase bounce (keeping MIS
 // energy-conserving) and stops before tracing outside the box when transmittance drops to 0.
@@ -96,7 +120,36 @@ inline float3 medium_visibility(World scene,device const Object *objects,device 
     if (has_hetero_medium && scene.coverage.within>0u) {
         uint box=scene.coverage.within-1u;
         device const Object &bo=objects[box];
-        if (bo.finish.w==0 && bo.medium.w==1.f) {
+        if (bo.finish.w==0 && bo.medium.w==1.f && analytic_null_media(bank)) {
+            float end=before_light(dist);
+            if (!has_panes && !ignore && !clear_shadow) {
+                if (occluded(scene,p,d,dist,time,0.f)) return float3(0.f);
+                return analytic_null_media_tau_scaled(scene,objects,bank,p,d,0.f,end,time,box,scatterScale,rateMult);
+            }
+            uint sInst=0u; float s0=0.f, s1=0.f;
+            device const HeteroMedium *hm=medium_lookup(bank,bo.label.x);
+            if (hm && next_null_box_seg(objects,bank,p,d,2u,time,0.f,end,sInst,s0,s1) && sInst==box && s0==0.f) {
+                Query test;
+                test.assume_geometry_type(geometry_type::triangle);
+                auto h=visible_hit(test,ray(p,d,0.f,s1),scene,2u,time);
+                uint inst=h.type==intersection_type::none ? ~0u : h.instance_id;
+#if SPECIALIZE
+                if (has_spheres && sphere_occluded(scene.spheres,ray(p,d,0.f,inst==~0u ? s1 : h.distance),2u,time))
+                    inst=0xfffffffeu;
+#endif
+                if (inst==~0u) {
+                    uint skey=hash32(as_type<uint>(p.x)^(as_type<uint>(p.y)*0x9e3779b9u)^
+                                     (as_type<uint>(p.z)*0x85ebca6bu)^scene.coverage.key);
+                    float3 tau=medium_transmittance_scaled(bank,*hm,bo,time,p,d,s1,skey,scatterScale,rateMult);
+                    if (peak(tau)<=0.f || s1>=end) return tau;
+                    World out=scene; out.coverage.within=0u;
+                    return tau*visibility(out,objects,bank,p,d,dist,time,s1,ignore,clear_shadow);
+                }
+            }
+            World out=scene; out.coverage.within=0u;
+            return visibility(out,objects,bank,p,d,dist,time,0.f,ignore,clear_shadow);
+        }
+        if (has_null_medium_tlas && bo.finish.w==0 && bo.medium.w==1.f) {
             device const HeteroMedium *hm=medium_lookup(bank,bo.label.x);
             if (hm) {
                 Query test;

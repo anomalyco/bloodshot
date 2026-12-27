@@ -140,6 +140,102 @@ inline float3 hetero_transmittance(device const MapBank &bank, device const Hete
     }
     return tr;
 }
+
+// Exact ray-vs-OBB slab intersection for an orthogonal (shear-free) ior == 1
+// Medium3D box. Returns world-space [out0, out1] clipped to [tMin, tMax].
+inline bool null_box_span(device const Object &o, float3 bmin, float3 bmax,
+                          float3 origin, float3 dir, float time,
+                          float tMin, float tMax, thread float &out0, thread float &out1) {
+    float3 lo, ld;
+    hetero_to_local_ray(o, time, origin, dir, lo, ld);
+    bool3 flat = abs(ld) < 1e-12f;
+    if (any(flat & ((lo <= bmin) | (lo >= bmax)))) return false;
+    float3 inv = 1.f / select(ld, float3(1.f), flat);
+    float3 a = (bmin - lo) * inv, b = (bmax - lo) * inv;
+    float3 tNear = select(min(a, b), float3(-INFINITY), flat);
+    float3 tFar  = select(max(a, b), float3( INFINITY), flat);
+    float enter = max(tMin, max(tNear.x, max(tNear.y, tNear.z)));
+    float exit  = min(tMax, min(tFar.x,  min(tFar.y,  tFar.z)));
+    if (!(exit > enter)) return false;
+    out0 = enter;
+    out1 = exit;
+    return true;
+}
+
+// Next non-empty active-medium interval [outT0, outT1] inside [curT, tEnd] across
+// the host-sorted analytic ior == 1 OBB list (outermost first; later entry wins,
+// ties break toward higher index = innermost/later-drawn, matching LIFO).
+inline bool next_null_box_seg(device const Object *objects, device const MapBank &bank,
+                              float3 origin, float3 dir, uint mask, float time,
+                              float curT, float tEnd,
+                              thread uint &outInst, thread float &outT0, thread float &outT1) {
+    if (!(tEnd > curT)) return false;
+    device const uint *tbl = bank.mediums;
+    uint n = tbl[1];
+    device const float4 *entries = (device const float4 *)(tbl + tbl[2]);
+    if (n == 1u) {
+        float4 lo4 = entries[0], hi4 = entries[1];
+        uint inst = as_type<uint>(lo4.w);
+        device const Object &o = objects[inst];
+        if (mask == 1u && ((uint(o.origin.w) & 1u) == 0u)) return false;
+        if (!null_box_span(o, lo4.xyz, hi4.xyz, origin, dir, time, curT, tEnd, outT0, outT1)) return false;
+        outInst = inst;
+        return true;
+    }
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        bool have = false;
+        uint bestInst = 0u;
+        float bestEnter = -1.f, bestExit = tEnd, nextEnter = tEnd;
+        for (uint k = 0u; k < n; ++k) {
+            float4 lo4 = entries[2u * k], hi4 = entries[2u * k + 1u];
+            uint inst = as_type<uint>(lo4.w);
+            device const Object &o = objects[inst];
+            if (mask == 1u && ((uint(o.origin.w) & 1u) == 0u)) continue;
+            float s0, s1;
+            if (!null_box_span(o, lo4.xyz, hi4.xyz, origin, dir, time, 0.f, tEnd, s0, s1)) continue;
+            if (s1 <= curT) continue;
+            if (s0 <= curT) {
+                if (!have || s0 >= bestEnter) {
+                    have = true; bestInst = inst; bestEnter = s0; bestExit = s1;
+                }
+            } else if (s0 < nextEnter) {
+                nextEnter = s0;
+            }
+        }
+        if (have) {
+            outInst = bestInst;
+            outT0 = curT;
+            outT1 = min(bestExit, nextEnter);
+            return outT1 > outT0;
+        }
+        if (!(nextEnter < tEnd)) return false;
+        curT = nextEnter;
+    }
+    return false;
+}
+
+inline float3 analytic_null_media_tau(World scene, device const Object *objects, device const MapBank &bank,
+                                      float3 p, float3 d, float t0, float t1, float time, uint step) {
+    float3 tau = float3(1.f);
+    float curT = t0;
+    uint n = bank.mediums[1];
+    uint cap = n == 1u ? 1u : 16u;
+    for (uint seg = 0u; seg < cap; ++seg) {
+        uint inst = 0u; float s0 = 0.f, s1 = 0.f;
+        if (!next_null_box_seg(objects, bank, p, d, 2u, time, curT, t1, inst, s0, s1)) break;
+        device const Object &o = objects[inst];
+        device const HeteroMedium *hm = medium_lookup(bank, o.label.x);
+        if (hm) {
+            uint skey = hash32(as_type<uint>(p.x) ^ (as_type<uint>(p.y) * 0x9e3779b9u) ^
+                               (as_type<uint>(p.z) * 0x85ebca6bu) ^ ((step + seg) * 0x27d4eb2fu) ^
+                               scene.coverage.key);
+            tau *= hetero_transmittance(bank, *hm, o, time, p + s0 * d, d, s1 - s0, skey);
+            if (peak(tau) <= 0.f) return float3(0.f);
+        }
+        curT = s1;
+    }
+    return tau;
+}
 #endif
 
 // BS_DRAW_TRANSPARENT_SHADOWS_BIT (origin.w bit 9) on ordinary instances.
@@ -169,9 +265,13 @@ inline float3 shadow_segment_tau(device const Object &o,device const MapBank &ba
 float3 last_stretch(World scene,device const Object *objects,device const MapBank &bank,MediumStack media,
                     float3 p,float3 d,float t0,float t1,float time,uint step) {
 #if !BS_SURFACE_ONLY
-    int cur=has_hetero_medium && t1<.9e5f ? medium_top(media) : -1;
-    if (cur>=0 && objects[cur].finish.w==0 && medium_lookup(bank,objects[cur].label.x)!=nullptr)
-        return shadow_segment_tau(objects[cur],bank,scene,p,d,t0,t1,time,step);
+    int top=has_hetero_medium ? medium_top(media) : -1;
+    if (top>=0) {
+        if (t1<.9e5f && objects[top].finish.w==0 && medium_lookup(bank,objects[top].label.x)!=nullptr)
+            return shadow_segment_tau(objects[top],bank,scene,p,d,t0,t1,time,step);
+    } else if (has_hetero_medium && analytic_null_media(bank)) {
+        return analytic_null_media_tau(scene,objects,bank,p,d,t0,t1,time,step);
+    }
 #endif
     return 1.f;
 }
