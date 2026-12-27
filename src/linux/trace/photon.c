@@ -2,6 +2,7 @@
 // outside both the history and the outlier filter. Quantize once, *after*
 // camera projection: Q28 addition with saturation commutes, float splats do not.
 #include "air.h"
+#include "mat_ext.h"
 #include <stdatomic.h>
 
 typedef _Atomic uint64_t Bin;
@@ -115,12 +116,14 @@ static void trace_photon(Focus *f,unsigned id,unsigned key,float time,float spre
                          Ray ray,V flux,unsigned lane,PhotonSpectrum *spectrum) {
   const World *w=f->e->world;
   const Material *inside=NULL;
+  PtMediumStack media={0};
   bool through=false;
   float lambda=0.f;
-  for (unsigned depth=0;depth<12 && peak(flux)>0;depth++) {
+  for (unsigned depth=0,limit=12,skips=0;depth<limit && peak(flux)>0;depth++) {
     Hit h=pt_hit(w,ray,time,NearestShadow,0,FLT_MAX);
     if (!found(h)) return;
-    const Material *m=&w->objects[h.id].m;
+    const Object *o=w->objects+h.id;
+    const Material *m=&o->m;
     if (m->finish.w>0) return;
     if (inside) {
       V ss=(inside->scatter.x==inside->scatter.y && inside->scatter.y==inside->scatter.z) ? rgb(inside->optic.w) : inside->scatter.xyz;
@@ -128,7 +131,16 @@ static void trace_photon(Focus *f,unsigned id,unsigned key,float time,float spre
     }
     else if (haze(w->c)) flux*=pt_air(w->c,ray.o,ray.d,h.t,key+541*depth);
     Surface s=pt_surface(w,h,ray,time,h.t*spread,basis(ray.d),false,false);
-    if (m->medium.w<=1 || m->lamp.w<=0) {
+    uint8_t prio=w->nested_prio ? pt_obj_prio(o) : 0u;
+    bool solid=w->nested_prio ? pt_obj_is_dielectric(o,prio) : m->medium.w>1;
+    if (solid && w->nested_prio && m->media.w==0.f &&
+        pt_medium_false_boundary(&media,(int32_t)h.id,prio,s.front)) {
+      inside=pt_medium_step(w->objects,&media,(int32_t)h.id,prio,s.front);
+      if (skips<16u) { ++skips; ++limit; }
+      ray=(Ray){offset(s.p,-s.geometric),ray.d};
+      continue;
+    }
+    if (!solid || m->lamp.w<=0) {
       if (through && !inside) connect(f,h,&s,-ray.d,time,key,flux,lambda>0.f);
       return;
     }
@@ -140,14 +152,17 @@ static void trace_photon(Focus *f,unsigned id,unsigned key,float time,float spre
       flux*=v3(spectrum->red[lane],spectrum->green[lane],spectrum->blue[lane]);
     }
     float ior=m->optic.z>0 ? m->medium.w+m->optic.z*(1/sq(lambda)-1/sq(.5876f)) : m->medium.w;
-    float eta=s.front ? 1/ior : ior,ci=sat(-dot(s.frame.z,ray.d)),ct;
+    float eta=w->nested_prio ? pt_medium_eta(w->objects,&media,(int32_t)h.id,prio,ior,s.front,lambda)
+                              : (s.front ? 1/ior : ior);
+    float ci=sat(-dot(s.frame.z,ray.d)),ct;
     float loss=fresnel(ci,eta,&ct);
     if (ct<=0) ray=(Ray){offset(s.p,s.geometric),reflect(ray.d,s.frame.z)};
     else {
       flux*=(1-loss)*(s.front ? m->lamp.w : 1);
       ray=(Ray){offset(s.p,-s.geometric),unit(eta*ray.d+(eta*ci-ct)*s.frame.z)};
       through=true;
-      inside=s.front ? m : NULL;
+      inside=w->nested_prio ? pt_medium_step(w->objects,&media,(int32_t)h.id,prio,s.front)
+                            : (s.front ? m : NULL);
     }
   }
 }

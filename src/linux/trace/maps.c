@@ -359,6 +359,10 @@ const char *pt_bind(Maps *maps,const Material *m,bool current) {
   }
   return NULL;
 }
+const char *pt_bind_ref(Maps *maps,uint32_t mask_ref) {
+  if (!mask_ref) return NULL;
+  return bind(maps,(float)(mask_ref&BS_MASK_BIND_MASK),(mask_ref&BS_MASK_SRGB_BIT)!=0u,true);
+}
 // Publish only the validated current bindings. History is validated too,
 // but a different map is a cut (history.c) and will never be traced here.
 // Keep decoded CPU mips for the packet plus a bounded set for undo.
@@ -421,6 +425,18 @@ float pt_tex_level(const Maps *m,float ref,V2 uv,float lod) {
   float a=sample(p,mode,l,uv).x;
   if (l+1>=p->levels || clamped==(float)l) return a;
   return lerp(a,sample(p,mode,l+1,uv).x,clamped-(float)l);
+}
+V pt_tex_level3(const Maps *m,float ref,bool color,V2 uv,float lod) {
+  unsigned id=(unsigned)ref, mode=id>>BS_MAP_BIND_SHIFT;
+  const Mips *p=&m->images[(id&BS_MAP_BIND_MASK)-1].role[color];
+  if (p->levels<=1 || !isfinite(uv.x) || !isfinite(uv.y)) return p->pixels[p->levels-1][0];
+  if (fabsf(uv.x)>16000) uv.x=mode%3==1 ? sat(uv.x) : fmodf(uv.x,2);
+  if (fabsf(uv.y)>16000) uv.y=mode/3==1 ? sat(uv.y) : fmodf(uv.y,2);
+  float clamped=bound(lod,0.f,(float)(p->levels-1));
+  unsigned l=(unsigned)clamped;
+  V a=sample(p,mode,l,uv);
+  if (l+1>=p->levels || clamped==(float)l) return a;
+  return mix(a,sample(p,mode,l+1,uv),clamped-(float)l);
 }
 V pt_tex(const Maps *m,float ref,bool color,V2 uv,V2 dx,V2 dy) {
   unsigned id=(unsigned)ref, mode=id>>BS_MAP_BIND_SHIFT;

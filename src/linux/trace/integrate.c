@@ -9,6 +9,7 @@
 #include "reservoir.h"
 #include "probes.h"
 #include "fuzz.h"
+#include "mat_ext.h"
 #ifdef _WIN32
 #include "../../win/compat.h"
 #else
@@ -49,6 +50,7 @@ static inline __attribute__((always_inline)) V path(
   V last_lt_pos=rgb(0),last_lt_n=rgb(0);
   float fog_dist=0.f,fog_op=0.f;
   const Material *inside=NULL;
+  PtMediumStack media={0}; unsigned thin_cross=0; float last_dist=0.f;
   bool receiver=false,caustic=false,fog_path=true;
   unsigned limit=simple ? 1 : (unsigned)c[BS_CAM_BOUNCES];
   for (unsigned depth=0;depth<=limit;depth++) {
@@ -156,7 +158,10 @@ static inline __attribute__((always_inline)) V path(
           (w->glass && !w->dispersion && c[BS_CAM_DENOISE_PASSES]>0 && c[BS_CAM_HISTORY_COUNT]==0 &&
           c[BS_CAM_FIREFLY_LIMIT]>0 && c[BS_CAM_PHOTONS]==0 && c[BS_CAM_BOUNCES]>=4))) break;
       float ratio=1;
-      if (pdf>0 && m->finish.w>0 && m->finish.w!=4) ratio=mis(pdf,pt_light_pdf(w,o,r,h.t,last_lt_pos,last_lt_n));
+      if (pdf>0 && m->finish.w>0 && m->finish.w!=4) {
+        Ray lr=last_dist>0.f ? (Ray){r.o-r.d*last_dist,r.d} : r;
+        ratio=mis(pdf,pt_light_pdf(w,o,lr,last_dist>0.f ? h.t+last_dist : h.t,last_lt_pos,last_lt_n));
+      }
       if (m->finish.w==4) {
         float omega=TAU*cap_height(m,m->origin.xyz-r.o);
         if (pdf>0) ratio=mis(pdf,(1-w->env_p)*o->pmf/hi(1.e-20f,omega));
@@ -180,8 +185,19 @@ static inline __attribute__((always_inline)) V path(
     if (terminal) break;
     width+=spread*h.t;
     Axes frame=depth ? basis(r.d) : (Axes){lens.right,lens.up,lens.fwd};
-    Surface s=pt_surface(w,h,r,time,width,frame,!depth && mask==Primary,depth<2);
-    if (m->medium.w<=1 && s.strand.y==0) {
+    float yarn=(o->ext && o->ext->weave_warp) ? uniform((n.seed+key+0x9e3779b9u*n.sample)^0x2f6e2b1du) : -1.f;
+    Surface s=pt_surface_yarn(w,h,r,time,width,frame,!depth && mask==Primary,depth<2,yarn);
+    uint8_t hit_prio=(!simple && w->nested_prio) ? pt_obj_prio(o) : 0u;
+    bool solid=!simple && (w->nested_prio ? pt_obj_is_dielectric(o,hit_prio) : m->medium.w>1);
+    if (solid && w->nested_prio && m->media.w==0.f &&
+        pt_medium_false_boundary(&media,(int32_t)h.id,hit_prio,s.front)) {
+      inside=pt_medium_step(w->objects,&media,(int32_t)h.id,hit_prio,s.front);
+      if (pdf>0.f) last_dist+=h.t;
+      if (thin_cross<16u) { ++thin_cross; ++limit; }
+      r=(Ray){offset(s.p,-s.geometric),r.d};
+      continue;
+    }
+    if (!solid && m->medium.w<=1 && s.strand.y==0) {
       s.frame.z=valid_reflection(s.geometric,-r.d,s.frame.z);
       V tx=s.frame.x-s.frame.z*dot(s.frame.x,s.frame.z);
       s.frame.x=dot(tx,tx)>1.e-16f ? unit(tx) : basis(s.frame.z).x;
@@ -217,8 +233,12 @@ static inline __attribute__((always_inline)) V path(
     // time we take the residual branch we must renormalise its interval
     // before testing against the next probability (including roulette).
     float residual=draw(n,key+11);
-    float clear=m->medium.w>1 ? m->lamp.w : 0;
-    bool glass=!simple && m->medium.w>1 && (inside || residual<clear);
+    float clear=solid ? m->lamp.w : 0;
+    bool glass=solid && (w->nested_prio
+        ? (clear>=1.f || (!s.front && inside) || pt_medium_has(&media,(int32_t)h.id) || residual<clear)
+        : (inside || residual<clear));
+    if (o->ext && (o->ext->weather_flags&BS_WEATHER_AO) && depth<2u && !solid && s.strand.y==0.f)
+      pt_weather_ao(w,o->ext,&s,time,n,key,depth);
     if (!depth) {
       g->normal=s.frame.z; g->local=s.local;
       if (glass) g->tint=rgb(1);
@@ -229,6 +249,7 @@ static inline __attribute__((always_inline)) V path(
           float ef=fuzz_ltc(hi(1.e-5f,sat(dot(-r.d,s.frame.z))),bound(m->surface.x,.01f,1.f)).z;
           ga=mix(ga,clip(m->fuzz.xyz),sat(sat(m->fuzz.w)*ef));
         }
+        if (o->ext && o->ext->weave_warp && peak(s.swatch)>0.f) ga*=s.swatch;
         g->tint=vmax(ga,rgb(.002f));
       }
       g->rough=glass ? -.5f : s.rough;
@@ -277,7 +298,8 @@ static inline __attribute__((always_inline)) V path(
         }
         ior+=m->optic.z*(1/sq(lambda)-1/sq(.5876f));
       }
-      float eta=s.front ? 1/ior : ior,ci=sat(-dot(s.frame.z,r.d)),ct;
+      float eta=w->nested_prio ? pt_medium_eta(w->objects,&media,(int32_t)h.id,hit_prio,ior,s.front,lambda) : (s.front ? 1/ior : ior);
+      float ci=sat(-dot(s.frame.z,r.d)),ct;
       float f=fresnel(ci,eta,&ct);
       V d=reflect(r.d,s.frame.z);
       bool transmit=false;
@@ -301,7 +323,7 @@ static inline __attribute__((always_inline)) V path(
             hero[band]=3;
             weight*=hero;
           }
-          inside=s.front ? m : NULL;
+          inside=w->nested_prio ? pt_medium_step(w->objects,&media,(int32_t)h.id,hit_prio,s.front) : (s.front ? m : NULL);
           caustic=true;
           spread*=eta;
         }
@@ -376,7 +398,7 @@ static inline __attribute__((always_inline)) V path(
     bool back=dot(d,ref_n)<0 || (!l.fiber && !l.through && dot(d,s.geometric)<=0);
     if (back && !l.fiber && (!l.through || z<l.ps+l.pc)) break;
     Response f=pt_eval(&l,d);
-    pdf=f.pdf;
+    pdf=f.pdf; last_dist=0.f;
     if (!(pdf>1.e-9f)) break;
     if (w->light_tree) {
       last_lt_pos=l.fiber ? s.p : offset(s.p,s.geometric);

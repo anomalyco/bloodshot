@@ -483,6 +483,7 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
         return "Scene3D foliage needs consecutive Mesh3D.leaf blades";
     }
   }
+  if ((err=pt_mat_ext_bind_pending(s->maps))) return err;
   if (s->bank.grooms && (err=pt_grow_guides(&s->bank,p,stride))) return err;
   float *packet=realloc(s->packet,in.np*4);
   if (!packet) return "cannot stage Scene3D packet";
@@ -570,6 +571,10 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     if (kind==BS_DRAW_REGOLITH && m->medium.w<=1) w->orbit=o;
     if (kind==BS_DRAW_PLUME) w->pilot=m;
     w->glass|=m->medium.w>1;
+    if (o->ext && o->ext->dielectric_priority>0u) {
+      w->nested_prio=true;
+      if (m->medium.w==1.f && m->media.w==0.f) w->glass=true;
+    }
     w->panes|=kind==BS_DRAW_PANE || kind==BS_DRAW_OPTICAL_SHELL ||
               (kind==BS_DRAW_INSTANCE && ((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT));
     w->dispersion|=m->optic.z>0;

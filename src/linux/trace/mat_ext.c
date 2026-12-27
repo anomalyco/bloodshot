@@ -1,7 +1,7 @@
 // Validated per-draw MatExt side-table storage for the Linux/Windows path
 // tracer. Mirrors bs_trace_mat_ext_parse in src/mac/pathtrace_material_mac.m
-// (without binding mask textures, which remain MetalRT-only).
-#include "world.h"
+// (binds weave_warp masks; per-parameter slots[23] and medium_id stay MetalRT-only).
+#include "transport.h"
 #include <math.h>
 #include <string.h>
 
@@ -147,10 +147,28 @@ const char *pt_mat_ext_pending(const uint32_t *exts, uint64_t nexts,
   return NULL;
 }
 
+static const char *me_bind(Maps *maps, const PtMatExt *t, bool *bound_any) {
+  if (bound_any) *bound_any = false;
+  if (!maps || !t) return NULL;
+  for (uint32_t i = 0; i < t->ext_count; ++i) {
+    const uint32_t ref = t->recs[i].weave_warp;
+    if (!ref) continue;
+    const char *err = pt_bind_ref(maps, ref);
+    if (err) return err;
+    if (bound_any) *bound_any = true;
+  }
+  return NULL;
+}
+
 void pt_mat_ext_clear_pending(void) {
   me_free(pending_ext);
   pending_ext = NULL;
   pending_set = false;
+}
+
+const char *pt_mat_ext_bind_pending(Maps *maps) {
+  if (!pending_set || !pending_ext) return NULL;
+  return me_bind(maps, pending_ext, NULL);
 }
 
 void pt_mat_ext_reset(Scene *s) {
@@ -177,8 +195,18 @@ const char *pt_mat_ext_stage(const uint32_t *exts, uint64_t nexts,
     me_free(last_prepared->mat_ext);
     last_prepared->mat_ext = NULL;
   }
-  return me_parse(exts, nexts, ext_of_draw, ndraws,
-                  last_prepared ? &last_prepared->mat_ext : NULL);
+  const char *err = me_parse(exts, nexts, ext_of_draw, ndraws,
+                             last_prepared ? &last_prepared->mat_ext : NULL);
+  if (err || !last_prepared || !last_prepared->mat_ext) return err;
+  bool bound_any = false;
+  err = me_bind(last_prepared->maps, last_prepared->mat_ext, &bound_any);
+  if (err) {
+    me_free(last_prepared->mat_ext);
+    last_prepared->mat_ext = NULL;
+    return err;
+  }
+  if (bound_any) pt_retain(last_prepared->maps);
+  return NULL;
 }
 
 const BsMatExt *pt_mat_ext_lookup(const PtMatExt *t, uint32_t draw_id) {
@@ -190,6 +218,31 @@ const BsMatExt *pt_mat_ext_lookup(const PtMatExt *t, uint32_t draw_id) {
 
 uint64_t pt_mat_ext_version(const PtMatExt *t) {
   return t ? t->version : 0ull;
+}
+
+void pt_weather_ao(const World *w, const BsMatExt *ext, Surface *s,
+                   float time, Net n, unsigned key, unsigned depth) {
+  const float ao_str = ext->ao[3], ao_rad = ext->weather_params[0];
+  const unsigned rays = depth == 0u ? 2u : 1u;
+  const V org = offset(s->p, s->geometric);
+  const Axes b = basis(s->geometric);
+  const unsigned rkey = n.seed + key + 0x9e3779b9u * n.sample;
+  float hits = 0.f;
+  for (unsigned k = 0u; k < rays; ++k) {
+    const unsigned rk = hash32(rkey ^ (0x3c6ef372u + k * 0x9e3779b9u));
+    const float u1 = uniform(rk), u2 = uniform(rk + 0x85ebca6bu);
+    const V2 d = disk(u2, u1);
+    const V ad = mul(b, v3(d.x, d.y, sqrtf(hi(0.f, 1.f - u1))));
+    const V vis = pt_visibility(w, org, ad, ao_rad, time);
+    if (vis.x < 1.f || vis.y < 1.f || vis.z < 1.f)
+      hits += 1.f - sat(lum(vis));
+  }
+  const float occ = (hits / (float)rays) * ao_str;
+  if (occ > 0.f) {
+    s->base = mix(s->base, s->base * load3(ext->ao), occ);
+    s->rough = lerp(s->rough, hi(s->rough, .92f), occ * .75f);
+    s->metal *= 1.f - .65f * occ;
+  }
 }
 
 #pragma GCC visibility pop
