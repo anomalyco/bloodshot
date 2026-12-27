@@ -333,6 +333,7 @@ void thermal_segment(World scene, device const Object *objects, device const Map
     int mode = int(au.mode.x + 0.5f);
 
     // R0: Exact legacy single-scatter dark-soot raymarch (bit-identical for all existing films!)
+    float feather = cam.aerosol.w > 0.f ? cam.extent.w : 0.f;
     bool grid = gas && mode!=0 && !is_null_texture(maj);
     if (!cold && !grid) {
         float3 a = grid_uv(cam, r.origin + range.x * r.direction);
@@ -345,13 +346,14 @@ void thermal_segment(World scene, device const Object *objects, device const Map
         float T = 1;
         uint exclCount = uint(au.gndRad.w);
         [[unroll(1)]] for (uint k = 0; k < n; ++k) {
-            float keep = 1.f;
+            float3 pos = a + (float(k) + u) * delta;
+            float keep = ae_box_feather(pos, feather);
+            if (keep <= 0.f) continue;
             if (exclCount > 0u) {
                 float3 wp = r.origin + (range.x + (float(k) + u) * ds) * r.direction;
-                keep = volume_exclude_mask(au.excl, exclCount, wp);
+                keep *= volume_exclude_mask(au.excl, exclCount, wp);
                 if (keep <= 0.f) continue;
             }
-            float3 pos = a + (float(k) + u) * delta;
             float4 cell = thermal_at(map, pos, time);
             constexpr sampler haze(coord::normalized, address::clamp_to_edge, filter::linear);
             if (cell.w > .0001f) cell.xyz += float3(soot.sample(haze, pos, level(0.f)).xyz);
@@ -536,11 +538,10 @@ void thermal_segment(World scene, device const Object *objects, device const Map
                                          - max(0.0f, -micro) * mix(0.12f, 0.32f, grit));
                     }
                 }
-                if (au.gndRad.w > 0.0f && (cv.a > 0.0f || (!steamOnly && peak(cv.rgb) > 0.0f))) {
-                    float keep = volume_exclude_mask(au.excl, uint(au.gndRad.w), wp);
-                    cv.a *= keep;
-                    if (!steamOnly) cv.rgb *= keep;
-                }
+                float keep = (occupied && feather > 0.f) ? ae_box_feather(uvp, feather) : 1.f;
+                if (au.gndRad.w > 0.0f && keep > 0.f && (cv.a > 0.0f || (!steamOnly && peak(cv.rgb) > 0.0f)))
+                    keep *= volume_exclude_mask(au.excl, uint(au.gndRad.w), wp);
+                if (keep < 1.f) { cv.a *= keep; if (!steamOnly) cv.rgb *= keep; }
                 if (!steamOnly && emScale > 1.0f) cv.rgb *= emScale;
                 float3 nc = -r.direction;
                 float4 cc = float4(0);
@@ -550,7 +551,7 @@ void thermal_segment(World scene, device const Object *objects, device const Map
                     float3 l0 = float3(0.0f);
                     float3 N = -r.direction;
                     if (cv.a>1e-4f && !grid) {
-                        cv.rgb += float3(soot.sample(haze,uvp,level(0.f)).rgb) * emScale;
+                        cv.rgb += float3(soot.sample(haze,uvp,level(0.f)).rgb) * (emScale * keep);
                     } else if (cv.a>1e-4f && (mode==3 || mode==4)) {
                         l0 = w0*ae_nee(map,maj,cam,au,phase,wp,r.direction,time,0.f,rng,staticVol);
                         if (mode==4) l0 += ae_hybrid_residual(soot,sootDir,uvp,r.direction) * emScale;

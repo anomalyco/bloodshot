@@ -33,7 +33,12 @@ BLOODSHOT_EXPORT void bloodshot_canvas_release_children(void) {
     pthread_mutex_lock(&bs_cv_mu);
     bs_cv_selected = 0;
     for (unsigned i = 1; i <= BS_COMP_MAX; ++i) {
-        if (bs_cv_replays[i].inflight) [bs_cv_replays[i].inflight waitUntilCompleted];
+        if (bs_cv_replays[i].inflight) {
+            char err[BS_ERR_CAP];
+            if (!bs_metal_wait(bs_cv_replays[i].inflight, "GPU canvas child shutter batch failed", err, sizeof(err))) {
+                bs_cv_fail(err);
+            }
+        }
         bs_cv_canvases[i] = (BsCanvas){0};
         bs_cv_replays[i] = (BsReplay){0};
     }
@@ -82,7 +87,7 @@ bool bs_cv_submit_locked(void) {
 // An abandoned exposure may have submitted work before a later arm failed.
 void bs_cv_discard_locked(void) {
     bs_cv_take_batch_locked();
-    [g_replay.inflight waitUntilCompleted];
+    (void)cv_wait_cb(g_replay.inflight);
     g_replay.inflight = nil;
     g_replay.stills.coverage = (MTLRegion){0};
     if (g_cv.fx.picture.active >= 0) {

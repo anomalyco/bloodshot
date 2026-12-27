@@ -415,7 +415,7 @@ static bool validate_plume(const BsObject *source,const BsAetherUni *fields,bool
         bs_err_set(err,cap,"Scene3D plume ground_albedo must be in [0, 1]");
         return false;
     }
-    float maxRes=(sflags || rmode!=BS_PLUME_RENDER_LEGACY) ? 485.f : 176.f;
+    float maxRes=(rmode!=BS_PLUME_RENDER_LEGACY) ? 485.f : 176.f;
     bool bounded=hasAirBox || pitch>0;
     if (!bounded || source->x.x<=0 || source->cone.x<=0 || source->cone.z<0 ||
         source->optic.w<0 || source->optic.w>9 || source->base.y<=0 || resolution<24 || resolution>maxRes || age+shutter>240) {

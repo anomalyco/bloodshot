@@ -188,12 +188,14 @@ inline float4 ae_bspline4(ThermalGrid tex, float3 uv) {
 float thermal_shadow(ThermalGrid map, constant Camera &cam, float3 p, float3 d, float end, float time, float u) {
     float2 range = air_chord(cam, p, d, end);
     if (range.y <= range.x) return 1;
+    float feather = cam.aerosol.w > 0.f ? cam.extent.w : 0.f;
     float step = (range.y - range.x) / 36;
     float3 a = grid_uv(cam, p + d * (range.x + step * u));
     float3 delta = .5f * step * d / cam.extent.xyz;
     float mass = 0;
     [[unroll(1)]] for (int i = 0; i < 36; ++i) {
-        mass += thermal_at(map, a + float(i) * delta, time).a;
+        float3 uv = a + float(i) * delta;
+        mass += thermal_at(map, uv, time).a * ae_box_feather(uv, feather);
         if (mass * step > 9.2f) return 0;
     }
     return exp(-mass * step);
