@@ -1,0 +1,670 @@
+/// Seeded, deterministic, seamlessly periodic 2D procedural textile maps:
+/// woven fabrics (`weave_satin`, `weave_plain`, `weave_twill`, `weave_basket`)
+/// with continuous full-float yarn arches, recessed satin weft bindings,
+/// inter-yarn cavity AO, along-yarn linen slubs, dyed-yarn variance, and
+/// multi-tone wool heathering, plus `velvet_nap` for directional brushed and
+/// crushed velvet pile tilt (`Slope2D`), micro-tuft breakup, and fuzz masks.
+///
+/// All maps wrap seamlessly in `[0, 1)^2` when `warp_count` and `weft_count`
+/// are multiples of the pattern repeat (`2` for plain, `4` for 2x2 basket,
+/// `twill_over + twill_under` for twill, `harness` for satin). Warp runs along
+/// mesh `V` (image `y`); weft runs along mesh `U` (image `x`).
+namespace bloodshot
+
+priv const TEXTILE_MAX_PERIOD: u32 = 1_048_576u32
+priv const VELVET_DEFAULT_TILT_MIN_RAD: f32 = 0.13962634f32 // 8 deg
+priv const VELVET_DEFAULT_TILT_MAX_RAD: f32 = 0.26179939f32 // 15 deg
+priv const VELVET_MAX_TILT_RAD: f32 = 1.2f32                // ~68.8 deg, keeps tan() finite
+
+// ── Woven fabrics ────────────────────────────────────────────────────────────
+
+/// Output maps of `weave_satin`, `weave_plain`, `weave_twill`, and `weave_basket`
+/// (all finite and clamped to `[0, 1]`).
+pub struct Weave2D {
+    /// Normalized yarn heightfield in `[0, 1]`. Derive tangent-space normals
+    /// with `height.to_slope(strength, .Repeat)` or `height.to_normal(strength, .Repeat)`.
+    pub height: Field2D
+    /// Linear roughness in `[0, 1]`.
+    pub roughness: Field2D
+    /// Linear sheen / fuzz-density factor in `[0, 1]`.
+    pub sheen: Field2D
+    /// `1` on a warp yarn (runs along V), `0` on a weft yarn (runs along U), `0.5` in a gap.
+    /// Upload linear and bind `map.r()` to `Material3D.weave.warp`.
+    pub warp: Field2D
+    /// Inter-yarn cavity ambient occlusion in `[0, 1]` (`~1` on exposed yarn
+    /// crowns, falling to `1 - ao_depth` in crevices and open gaps).
+    pub ao: Field2D
+    /// Relative yarn dye / melange value in `[0, 1]`, centred at `0.5` (nominal
+    /// dye). Thick linen slubs and pale melange fibers sit above `0.5`; darker
+    /// dyed yarns and dark melange fibers sit below `0.5`. Scale linear albedo
+    /// by `2.0 * tone` (or blend dark/base/light dye stops).
+    pub tone: Field2D
+}
+
+/// Parameters for procedural woven fabric tiles (64 bytes, `Copy`).
+/// For seamless tiling, choose `warp_count` and `weft_count` to be multiples of
+/// the pattern repeat (`2` for plain, `4` for 2x2 basket,
+/// `twill_over + twill_under` for twill, `harness` for satin).
+@derive(Copy)
+pub struct WeaveSpec {
+    pub warp_count: u32 = 20u32
+    pub weft_count: u32 = 20u32
+    pub yarn_width: f32 = 0.86f32
+    pub rough_warp: f32 = 0.26f32
+    pub rough_weft: f32 = 0.48f32
+    pub rough_gap: f32 = 0.88f32
+    /// Satin harness count (e.g. `5` for 80% warp float, `8` for 87.5%).
+    pub harness: u32 = 5u32
+    /// Satin step/counter (coprime to `harness`, e.g. `2` for 5-harness, `3` for 8-harness).
+    pub step: u32 = 2u32
+    pub twill_over: u32 = 2u32
+    pub twill_under: u32 = 2u32
+    /// Subtle diagonal yarn-twist micro-ripple amplitude in `[0, 0.3]`.
+    pub twist_amp: f32 = 0.06f32
+    pub seed: u32 = 1u32
+    /// Along-yarn linen slub strength in `[0, 1]` (elongated thick/thin streaks
+    /// affecting yarn width, height, twist, roughness, and lighter-slub `tone`).
+    pub slub: f32 = 0.0f32
+    /// Yarn-to-yarn height and dyed-value variance in `[0, 0.5]`.
+    pub yarn_var: f32 = 0.04f32
+    /// Wool heathering / melange strength in `[0, 1]` (multi-tone fiber-level
+    /// `tone` variation plus soft felt/micro-tuft height and sheen breakup).
+    pub heather: f32 = 0.0f32
+    /// Inter-yarn cavity AO darkening depth in `[0, 1]` (`0.28` gives
+    /// `0.72 + 0.28 * z / h_peak` for satin; raise to `0.45..0.65` for linen/canvas).
+    pub ao_depth: f32 = 0.28f32
+}
+
+@derive(Copy, Eq)
+priv enum WeaveKind { Plain, Basket, Twill, Satin }
+
+@derive(Copy)
+priv struct WeaveSample {
+    priv height: f32, priv roughness: f32, priv sheen: f32
+    priv warp: f32, priv ao: f32, priv tone: f32
+}
+
+priv struct WeaveKernel {
+    priv kind: WeaveKind, priv nx: u32, priv ny: u32
+    priv inv_w: f32, priv inv_h: f32, priv half_w: f32
+    priv rough_warp: f32, priv rough_weft: f32, priv rough_gap: f32
+    priv harness: u32, priv step: u32
+    priv twill_over: u32, priv twill_under: u32, priv twill_period: u32
+    priv twist: f32, priv slub: f32, priv slub_per_warp: u32, priv slub_per_weft: u32
+    priv yarn_var: f32, priv heather: f32, priv ao_depth: f32, priv h_peak: f32
+    priv noise: Noise, priv felt_noise: Noise, priv fiber_noise: Noise
+}
+
+priv fn WeaveKernel.from_spec(w: u32, h: u32, spec: WeaveSpec, kind: WeaveKind) -> WeaveKernel {
+    let nx = if spec.warp_count == 0u32 { 1u32 } else { std.num.min<u32>(spec.warp_count, TEXTILE_MAX_PERIOD) }
+    let ny = if spec.weft_count == 0u32 { 1u32 } else { std.num.min<u32>(spec.weft_count, TEXTILE_MAX_PERIOD) }
+    let half_w = std.num.clamp<f32>(tex2d_finite_or(spec.yarn_width, 0.85f32), 0.1f32, 1.0f32) * 0.5f32
+    let twist = std.num.clamp<f32>(tex2d_finite_or(spec.twist_amp, 0.0f32), 0.0f32, 0.3f32)
+    let harness = if spec.harness < 2u32 { 5u32 } else { std.num.min<u32>(spec.harness, TEXTILE_MAX_PERIOD) }
+    let step_rem = spec.step % harness
+    let step = if step_rem == 0u32 { 1u32 } else { step_rem }
+    let twill_over = if spec.twill_over == 0u32 { 1u32 } else { spec.twill_over }
+    let twill_under = if spec.twill_under == 0u32 { 1u32 } else { spec.twill_under }
+    let twill_period = twill_over.saturating_add(twill_under)
+    let slub = tex2d_clamp01_safe(tex2d_finite_or(spec.slub, 0.0f32))
+    let yarn_var = std.num.clamp<f32>(tex2d_finite_or(spec.yarn_var, 0.04f32), 0.0f32, 0.5f32)
+    let heather = tex2d_clamp01_safe(tex2d_finite_or(spec.heather, 0.0f32))
+    let ao_depth = tex2d_clamp01_safe(tex2d_finite_or(spec.ao_depth, 0.28f32))
+    // Keep at least 2 periodic nodes so slubs vary smoothly even on small tiles,
+    // while spanning roughly 6 crossing yarns on larger tiles.
+    let slub_per_warp = std.num.clamp<u32>(ny / 6u32, 2u32, 64u32)
+    let slub_per_weft = std.num.clamp<u32>(nx / 6u32, 2u32, 64u32)
+    let h_peak = if kind is .Satin { 0.96f32 } else { 0.92f32 }
+    WeaveKernel {
+        kind, nx, ny, inv_w: 1.0f32 / w.to_f32(), inv_h: 1.0f32 / h.to_f32(), half_w,
+        rough_warp: tex2d_clamp01_safe(tex2d_finite_or(spec.rough_warp, 0.26f32)),
+        rough_weft: tex2d_clamp01_safe(tex2d_finite_or(spec.rough_weft, 0.48f32)),
+        rough_gap: tex2d_clamp01_safe(tex2d_finite_or(spec.rough_gap, 0.88f32)),
+        harness, step, twill_over, twill_under, twill_period, twist,
+        slub, slub_per_warp, slub_per_weft, yarn_var, heather, ao_depth, h_peak,
+        noise: Noise { seed: spec.seed },
+        felt_noise: Noise { seed: spec.seed ^ 0x5bf03635u32 },
+        fiber_noise: Noise { seed: spec.seed ^ 0x9e3779b1u32 },
+    }
+}
+
+/// Cylindrical cross-section profile `sqrt(1 - d^2)` across a yarn cell.
+@inline
+priv fn WeaveKernel.crown(f: f32, half_w: f32) -> f32 {
+    let d = std.f32.abs(f - 0.5f32) / half_w
+    if d >= 1.0f32 { 0.0f32 } else { std.f32.sqrt(1.0f32 - d * d) }
+}
+
+/// Broad, C-infinity smooth float arch on `t in [0, 1]` (`0` at ends, `1` at mid-float).
+@inline
+priv fn WeaveKernel.float_arch(t: f32) -> f32 {
+    let s = std.f32.sin(std.f32.PI * tex2d_clamp01_safe(t))
+    s * (2.0f32 - s)
+}
+
+/// C2-continuous periodic 1D value noise in `[-1, 1]` along a single yarn.
+@inline
+priv fn WeaveKernel.periodic_1d(k: WeaveKernel, t: f32, period: u32, yarn_id: i32, chan: i32) -> f32 {
+    let p = period.to_i32()
+    let pos = t * period.to_f32()
+    let i0f = std.f32.floor(pos)
+    let frac = pos - i0f
+    let i0 = tex2d_mod_i32(i0f.to_i32(), p)
+    let i1 = if i0 + 1i32 == p { 0i32 } else { i0 + 1i32 }
+    let a = k.noise.signed(i0, yarn_id, chan, 0i32)
+    let b = k.noise.signed(i1, yarn_id, chan, 0i32)
+    a + (b - a) * smoother(frac)
+}
+
+/// Asymmetric along-yarn linen slub signal in `[-1, 1]` (pronounced thick swells,
+/// gentler thin sections), strictly periodic along `t in [0, 1)`.
+@inline
+priv fn WeaveKernel.slub_at(k: WeaveKernel, t: f32, period: u32, yarn_id: i32, chan: i32) -> f32 {
+    if k.slub <= 0.0f32 { return 0.0f32 }
+    let c0 = k.periodic_1d(t, period, yarn_id, chan)
+    let c1 = k.periodic_1d(t, period * 2u32, yarn_id, chan + 16i32)
+    let raw = 0.72f32 * c0 + 0.28f32 * c1
+    let shaped = if raw > 0.0f32 { raw * (1.0f32 + 0.35f32 * raw) } else { raw * 0.75f32 }
+    std.num.clamp<f32>(shaped, -1.0f32, 1.0f32)
+}
+
+/// Returns `(warp_over, h_warp_env, h_weft_env)` with C0-continuous yarn
+/// envelopes across every cell boundary and full-float arches for satin,
+/// twill, and 2x2 basket weaves.
+@inline
+priv fn WeaveKernel.envelopes(k: WeaveKernel, ix: u32, iy: u32, fx: f32, fy: f32) -> (bool, f32, f32) {
+    match k.kind {
+        .Plain => {
+            let over = ((ix + iy) & 1u32) == 0u32
+            if over {
+                (true, 0.48f32 + 0.44f32 * WeaveKernel.float_arch(fy), 0.48f32 - 0.14f32 * std.f32.sin(std.f32.PI * fx))
+            } else {
+                (false, 0.48f32 - 0.14f32 * std.f32.sin(std.f32.PI * fy), 0.48f32 + 0.44f32 * WeaveKernel.float_arch(fx))
+            }
+        }
+        .Basket => {
+            // 2x2 paired yarns: each pair arches smoothly across two crossing yarns.
+            let over = (((ix / 2u32) + (iy / 2u32)) & 1u32) == 0u32
+            let tx = ((ix & 1u32).to_f32() + fx) * 0.5f32
+            let ty = ((iy & 1u32).to_f32() + fy) * 0.5f32
+            if over {
+                (true, 0.48f32 + 0.44f32 * WeaveKernel.float_arch(ty), 0.48f32 - 0.14f32 * std.f32.sin(std.f32.PI * tx))
+            } else {
+                (false, 0.48f32 - 0.14f32 * std.f32.sin(std.f32.PI * ty), 0.48f32 + 0.44f32 * WeaveKernel.float_arch(tx))
+            }
+        }
+        .Twill => {
+            let phase = (ix + iy) % k.twill_period
+            if phase < k.twill_over {
+                let ty = (phase.to_f32() + fy) / k.twill_over.to_f32()
+                let tx = (phase.to_f32() + fx) / k.twill_over.to_f32()
+                (true, 0.48f32 + 0.44f32 * WeaveKernel.float_arch(ty), 0.48f32 - 0.14f32 * std.f32.sin(std.f32.PI * tx))
+            } else {
+                let u_idx = (phase - k.twill_over).to_f32()
+                let inv_u = 1.0f32 / k.twill_under.to_f32()
+                let tx = (u_idx + fx) * inv_u
+                let ty = (u_idx + fy) * inv_u
+                (false, 0.48f32 - 0.14f32 * std.f32.sin(std.f32.PI * ty), 0.48f32 + 0.44f32 * WeaveKernel.float_arch(tx))
+            }
+        }
+        .Satin => {
+            // Warp-faced satin: one recessed weft binding per harness repeat.
+            // `m == 0` is the binding cell; `m in 1..harness` spans one smooth float.
+            let bind_y = (((ix % k.harness).to_u64() * k.step.to_u64()) % k.harness.to_u64()).to_u32()
+            let m = (iy % k.harness + k.harness - bind_y) % k.harness
+            if m != 0u32 {
+                let span = (k.harness - 1u32).to_f32()
+                let t = ((m - 1u32).to_f32() + fy) / span
+                let hw = 0.42f32 + 0.54f32 * WeaveKernel.float_arch(t)
+                let hf = 0.38f32 - 0.08f32 * std.f32.sin(std.f32.PI * fx)
+                (true, hw, hf)
+            } else {
+                let hw = 0.42f32 - 0.12f32 * std.f32.sin(std.f32.PI * fy)
+                let hf = 0.38f32 + 0.32f32 * std.f32.sin(std.f32.PI * fx)
+                (false, hw, hf)
+            }
+        }
+    }
+}
+
+/// Multi-tone wool heathering sample `(melange, felt)` in `[-1, 1]^2`,
+/// seamlessly periodic over `[0, 1)^2`.
+@inline
+priv fn WeaveKernel.heather_at(k: WeaveKernel, u: f32, v: f32, is_warp: bool, yarn_id: i32) -> (f32, f32) {
+    if k.heather <= 0.0f32 { return (0.0f32, 0.0f32) }
+    let (fx_p, fy_p) = if is_warp {
+        (std.num.min<u32>(k.nx.saturating_mul(4u32), TEXTILE_MAX_PERIOD),
+         std.num.min<u32>(k.ny.saturating_mul(2u32), TEXTILE_MAX_PERIOD))
+    } else {
+        (std.num.min<u32>(k.nx.saturating_mul(2u32), TEXTILE_MAX_PERIOD),
+         std.num.min<u32>(k.ny.saturating_mul(4u32), TEXTILE_MAX_PERIOD))
+    }
+    let fiber = tex2d_perlin2_tile(k.fiber_noise, u * fx_p.to_f32(), v * fy_p.to_f32(), fx_p.to_i32(), fy_p.to_i32()).0
+    let felt_px = std.num.min<u32>(k.nx.saturating_mul(3u32), TEXTILE_MAX_PERIOD)
+    let felt_py = std.num.min<u32>(k.ny.saturating_mul(3u32), TEXTILE_MAX_PERIOD)
+    let felt = tex2d_perlin2_tile(k.felt_noise, u * felt_px.to_f32(), v * felt_py.to_f32(), felt_px.to_i32(), felt_py.to_i32()).0
+    let yarn_tone = k.noise.signed(yarn_id, if is_warp { 1i32 } else { 2i32 }, 9i32, 0i32)
+    // Push stronger fiber excursions toward distinct pale and dark melange flecks
+    // while keeping a mid-tone body (three-tone heather distribution).
+    let mix_f = std.num.clamp<f32>(0.68f32 * fiber * 1.4f32 + 0.32f32 * yarn_tone, -1.0f32, 1.0f32)
+    let fleck = if mix_f > 0.25f32 {
+        tex2d_smoothstep_scalar(0.25f32, 0.70f32, mix_f)
+    } else if mix_f < -0.25f32 {
+        -tex2d_smoothstep_scalar(0.25f32, 0.70f32, -mix_f)
+    } else {
+        0.0f32
+    }
+    let melange = std.num.clamp<f32>(0.45f32 * mix_f + 0.55f32 * fleck, -1.0f32, 1.0f32)
+    let felt_c = std.num.clamp<f32>(felt * 1.35f32, -1.0f32, 1.0f32)
+    (melange, felt_c)
+}
+
+@inline
+priv fn WeaveKernel.sample(k: WeaveKernel, x: u32, y: u32) -> WeaveSample {
+    let u = (x.to_f32() + 0.5f32) * k.inv_w
+    let v = (y.to_f32() + 0.5f32) * k.inv_h
+    let px = u * k.nx.to_f32()
+    let py = v * k.ny.to_f32()
+    let ixf = std.f32.floor(px)
+    let iyf = std.f32.floor(py)
+    let fx = px - ixf
+    let fy = py - iyf
+    let ix = ixf.to_u32() % k.nx
+    let iy = iyf.to_u32() % k.ny
+    let ixi = ix.to_i32()
+    let iyi = iy.to_i32()
+
+    let slub_w = k.slub_at(v, k.slub_per_warp, ixi, 5i32)
+    let slub_f = k.slub_at(u, k.slub_per_weft, iyi, 6i32)
+    let hw_warp = std.num.clamp<f32>(k.half_w * (1.0f32 + 0.28f32 * k.slub * slub_w), 0.05f32, 0.5f32)
+    let hw_weft = std.num.clamp<f32>(k.half_w * (1.0f32 + 0.28f32 * k.slub * slub_f), 0.05f32, 0.5f32)
+    let cw_warp = WeaveKernel.crown(fx, hw_warp)
+    let cw_weft = WeaveKernel.crown(fy, hw_weft)
+
+    let warp_var = 1.0f32 + k.yarn_var * k.noise.signed(ixi, 0i32, 2i32, 0i32) + 0.22f32 * k.slub * slub_w
+    let weft_var = 1.0f32 + k.yarn_var * k.noise.signed(0i32, iyi, 1i32, 0i32) + 0.22f32 * k.slub * slub_f
+    let (warp_over, env_w, env_f) = k.envelopes(ix, iy, fx, fy)
+
+    let tw_amp_w = k.twist * (1.0f32 - 0.35f32 * k.slub * slub_w)
+    let tw_amp_f = k.twist * (1.0f32 - 0.35f32 * k.slub * slub_f)
+    let tw_warp = 1.0f32 + tw_amp_w * std.f32.sin(std.f32.TAU * (fx * 2.0f32 + fy * 3.0f32))
+    let tw_weft = 1.0f32 + tw_amp_f * std.f32.sin(std.f32.TAU * (fy * 2.0f32 - fx * 3.0f32))
+    let h_warp = cw_warp * env_w * std.f32.max(0.1f32, warp_var) * tw_warp
+    let h_weft = cw_weft * env_f * std.f32.max(0.1f32, weft_var) * tw_weft
+
+    if h_warp <= 0.0f32 && h_weft <= 0.0f32 {
+        let (mel, felt) = k.heather_at(u, v, true, ixi)
+        let felt_h = if k.heather > 0.0f32 {
+            0.18f32 * k.heather * (0.55f32 + 0.25f32 * felt) + 0.08f32 * k.heather * felt
+        } else {
+            0.0f32
+        }
+        return WeaveSample {
+            height: tex2d_clamp01_safe(felt_h),
+            roughness: k.rough_gap,
+            sheen: tex2d_clamp01_safe(0.18f32 * k.heather * (0.5f32 + 0.5f32 * felt)),
+            warp: 0.5f32,
+            ao: tex2d_clamp01_safe(1.0f32 - k.ao_depth),
+            tone: tex2d_clamp01_safe(0.5f32 + 0.12f32 * k.heather * mel),
+        }
+    }
+
+    let is_warp = h_warp >= h_weft
+    let h_raw = if is_warp { h_warp } else { h_weft }
+    let cov = tex2d_clamp01_safe(if is_warp { cw_warp } else { cw_weft })
+    let slub_s = if is_warp { slub_w } else { slub_f }
+    let dye = if is_warp {
+        k.noise.signed(ixi, 0i32, 4i32, 0i32)
+    } else {
+        k.noise.signed(0i32, iyi, 3i32, 0i32)
+    }
+    let (mel, felt) = k.heather_at(u, v, is_warp, if is_warp { ixi } else { iyi })
+
+    // Soft felt/micro-tuft breakup gently lifts crevices and adds fluff on wool.
+    let h_felt = if k.heather > 0.0f32 {
+        let blend = 0.18f32 * k.heather
+        let fluff = 0.55f32 + 0.25f32 * felt
+        h_raw * (1.0f32 - blend) + fluff * blend + 0.08f32 * k.heather * felt
+    } else {
+        h_raw
+    }
+    let r_yarn = if is_warp { k.rough_warp } else { k.rough_weft }
+    let r_base = k.rough_gap + (r_yarn - k.rough_gap) * cov
+    let r_out = r_base + 0.05f32 * k.slub * slub_s + 0.06f32 * k.heather * felt
+    let sh_base = if is_warp {
+        cov * (if warp_over { 1.0f32 } else { 0.55f32 })
+    } else {
+        cov * 0.45f32
+    }
+    let sh_out = sh_base * (1.0f32 + 0.25f32 * k.heather * felt)
+    let h_norm = tex2d_clamp01_safe(h_raw / k.h_peak)
+    let ao = (1.0f32 - k.ao_depth) + k.ao_depth * h_norm
+    let tone = 0.5f32 + 0.55f32 * k.yarn_var * dye + 0.14f32 * k.slub * slub_s + 0.28f32 * k.heather * mel
+
+    WeaveSample {
+        height: tex2d_clamp01_safe(h_felt),
+        roughness: tex2d_clamp01_safe(r_out),
+        sheen: tex2d_clamp01_safe(sh_out),
+        warp: if is_warp { 1.0f32 } else { 0.0f32 },
+        ao: tex2d_clamp01_safe(ao),
+        tone: tex2d_clamp01_safe(tone),
+    }
+}
+
+priv fn WeaveKernel.bake(w: u32, h: u32, spec: WeaveSpec, kind: WeaveKind) -> Weave2D {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let n = wu * hu
+    if n == 0u64 {
+        return Weave2D {
+            height: Field2D.zeros(w, h),
+            roughness: Field2D.zeros(w, h),
+            sheen: Field2D.zeros(w, h),
+            warp: Field2D.zeros(w, h),
+            ao: Field2D.zeros(w, h),
+            tone: Field2D.zeros(w, h),
+        }
+    }
+    let k = WeaveKernel.from_spec(w, h, spec, kind)
+    let ht = Vec.with_capacity<f32>(n)
+    let rg = Vec.with_capacity<f32>(n)
+    let sh = Vec.with_capacity<f32>(n)
+    let wp = Vec.with_capacity<f32>(n)
+    let ao = Vec.with_capacity<f32>(n)
+    let tn = Vec.with_capacity<f32>(n)
+    for y in 0u64..hu {
+        let yu = y.to_u32()
+        for x in 0u64..wu {
+            let s = k.sample(x.to_u32(), yu)
+            ht.push(s.height)
+            rg.push(s.roughness)
+            sh.push(s.sheen)
+            wp.push(s.warp)
+            ao.push(s.ao)
+            tn.push(s.tone)
+        }
+    }
+    Weave2D {
+        height: Field2D { w, h, data: ht },
+        roughness: Field2D { w, h, data: rg },
+        sheen: Field2D { w, h, data: sh },
+        warp: Field2D { w, h, data: wp },
+        ao: Field2D { w, h, data: ao },
+        tone: Field2D { w, h, data: tn },
+    }
+}
+
+/// Warp-faced satin weave (long smooth warp floats and recessed weft bindings,
+/// e.g. 5-harness `step: 2` for 80% warp or 8-harness `step: 3` for 87.5% warp).
+pub fn weave_satin(w: u32, h: u32, spec: WeaveSpec) -> Weave2D {
+    WeaveKernel.bake(w, h, spec, .Satin)
+}
+
+/// Balanced 1/1 plain weave.
+pub fn weave_plain(w: u32, h: u32, spec: WeaveSpec) -> Weave2D {
+    WeaveKernel.bake(w, h, spec, .Plain)
+}
+
+/// Diagonal twill weave (`twill_over / twill_under`).
+pub fn weave_twill(w: u32, h: u32, spec: WeaveSpec) -> Weave2D {
+    WeaveKernel.bake(w, h, spec, .Twill)
+}
+
+/// Balanced 2x2 basket weave (paired warp and weft yarns, e.g. duck canvas;
+/// choose `warp_count` and `weft_count` as multiples of `4` for seamless tiling).
+pub fn weave_basket(w: u32, h: u32, spec: WeaveSpec) -> Weave2D {
+    WeaveKernel.bake(w, h, spec, .Basket)
+}
+
+// ── Velvet directional nap-tilt & crushed-pile maps ──────────────────────────
+
+/// Parameters for `velvet_nap` (52 bytes, `Copy`).
+/// Defaults match calibrated plush-to-crushed velvet: `8..15 deg` directional
+/// nap tilt, `0.55 -> 0.28` fuzz weight, and `0.35 -> 0.62` fuzz roughness.
+@derive(Copy)
+pub struct VelvetNapSpec {
+    /// Minimum nap tilt angle from `+Z` in radians (default `8 deg`).
+    pub tilt_min_rad: f32 = VELVET_DEFAULT_TILT_MIN_RAD
+    /// Maximum nap tilt angle from `+Z` in radians (default `15 deg`).
+    pub tilt_max_rad: f32 = VELVET_DEFAULT_TILT_MAX_RAD
+    /// Dominant brushed-nap azimuth in tangent space (radians; `0` = `+U`, `PI/2` = `+V`).
+    pub brush_angle_rad: f32 = 1.5707964f32
+    /// Macro crushed-pile swirl and patchiness in `[0, 1]` (`0` = evenly brushed).
+    pub crush: f32 = 0.55f32
+    /// Integer lattice period of macro brush/crush patches across `[0, 1]`.
+    pub macro_freq: u32 = 3u32
+    /// Integer lattice period of micro-tuft pile cells across `[0, 1]` (`0` disables tufts).
+    pub tuft_freq: u32 = 48u32
+    /// Micro-tuft height, tilt, fuzz, and cavity-AO breakup strength in `[0, 1]`.
+    pub tuft_amp: f32 = 0.35f32
+    /// `fuzz_weight` on upright plush pile in `[0, 1]`.
+    pub fuzz_plush: f32 = 0.55f32
+    /// `fuzz_weight` on flattened/crushed pile in `[0, 1]`.
+    pub fuzz_crushed: f32 = 0.28f32
+    /// `fuzz_roughness` on upright plush pile in `[0, 1]`.
+    pub rough_plush: f32 = 0.35f32
+    /// `fuzz_roughness` on flattened/crushed pile in `[0, 1]`.
+    pub rough_crushed: f32 = 0.62f32
+    /// Inter-tuft cavity AO darkening depth in `[0, 1]`.
+    pub ao_depth: f32 = 0.35f32
+    /// Deterministic seed.
+    pub seed: u32 = 1u32
+}
+
+/// Output maps of `velvet_nap`, all seamlessly periodic in `[0, 1)^2`.
+/// Bind `slope.to_normal16_bytes()` (or `to_slope16_bytes()`) as the shading
+/// normal so LTC fuzz inherits the directional nap tilt, and bind
+/// `fuzz_weight` / `fuzz_roughness` with `.replace()` on `MaterialMasks3D`.
+pub struct VelvetNap2D {
+    /// Directional nap-tilt slopes `(dx, dy)` in `Slope2D` convention
+    /// (`normalize(-dx, dy, 1)` gives the tilted tangent-space normal, with
+    /// `atan(hypot(dx, dy))` strictly inside `[tilt_min_rad, tilt_max_rad]`).
+    pub slope: Slope2D
+    /// Normalized pile height in `[0, 1]` (crushed patches and tuft gaps sit lower).
+    pub height: Field2D
+    /// Calibrated `fuzz_weight` mask in `[0, 1]`.
+    pub fuzz_weight: Field2D
+    /// Calibrated `fuzz_roughness` mask in `[0, 1]`.
+    pub fuzz_roughness: Field2D
+    /// Inter-tuft cavity ambient occlusion in `[0, 1]`.
+    pub ao: Field2D
+}
+
+@derive(Copy)
+priv struct VelvetNapSample {
+    priv dx: f32, priv dy: f32, priv height: f32
+    priv fuzz_weight: f32, priv fuzz_roughness: f32, priv ao: f32
+}
+
+priv struct VelvetNapKernel {
+    priv inv_w: f32, priv inv_h: f32, priv tilt_lo: f32, priv tilt_hi: f32
+    priv brush_angle: f32, priv crush: f32, priv macro_freq: u32
+    priv tuft_freq: u32, priv tuft_amp: f32, priv seed: u32
+    priv fuzz_plush: f32, priv fuzz_crushed: f32
+    priv rough_plush: f32, priv rough_crushed: f32, priv ao_depth: f32
+    priv warp_noise: Noise, priv swirl_noise: Noise
+    priv tuft_site: Noise, priv tuft_tilt: Noise, priv tuft_az: Noise
+}
+
+priv fn VelvetNapKernel.from_spec(w: u32, h: u32, spec: VelvetNapSpec) -> VelvetNapKernel {
+    let a = std.num.clamp<f32>(tex2d_finite_or(spec.tilt_min_rad, VELVET_DEFAULT_TILT_MIN_RAD), 0.0f32, VELVET_MAX_TILT_RAD)
+    let b = std.num.clamp<f32>(tex2d_finite_or(spec.tilt_max_rad, VELVET_DEFAULT_TILT_MAX_RAD), 0.0f32, VELVET_MAX_TILT_RAD)
+    let (tilt_lo, tilt_hi) = if a <= b { (a, b) } else { (b, a) }
+    let macro_freq = std.num.clamp<u32>(if spec.macro_freq == 0u32 { 1u32 } else { spec.macro_freq }, 1u32, TEXTILE_MAX_PERIOD / 4u32)
+    let tuft_freq = std.num.min<u32>(spec.tuft_freq, TEXTILE_MAX_PERIOD)
+    let tuft_amp = if tuft_freq == 0u32 { 0.0f32 } else { tex2d_clamp01_safe(tex2d_finite_or(spec.tuft_amp, 0.35f32)) }
+    VelvetNapKernel {
+        inv_w: 1.0f32 / w.to_f32(), inv_h: 1.0f32 / h.to_f32(), tilt_lo, tilt_hi,
+        brush_angle: tex2d_finite_or(spec.brush_angle_rad, 1.5707964f32),
+        crush: tex2d_clamp01_safe(tex2d_finite_or(spec.crush, 0.55f32)),
+        macro_freq, tuft_freq, tuft_amp, seed: spec.seed,
+        fuzz_plush: tex2d_clamp01_safe(tex2d_finite_or(spec.fuzz_plush, 0.55f32)),
+        fuzz_crushed: tex2d_clamp01_safe(tex2d_finite_or(spec.fuzz_crushed, 0.28f32)),
+        rough_plush: tex2d_clamp01_safe(tex2d_finite_or(spec.rough_plush, 0.35f32)),
+        rough_crushed: tex2d_clamp01_safe(tex2d_finite_or(spec.rough_crushed, 0.62f32)),
+        ao_depth: tex2d_clamp01_safe(tex2d_finite_or(spec.ao_depth, 0.35f32)),
+        warp_noise: Noise { seed: spec.seed ^ 0x27d4eb2du32 },
+        swirl_noise: Noise { seed: spec.seed ^ 0x165667b1u32 },
+        tuft_site: Noise { seed: spec.seed ^ 0x85ebca6bu32 },
+        tuft_tilt: Noise { seed: spec.seed ^ 0xc2b2ae35u32 },
+        tuft_az: Noise { seed: spec.seed ^ 0x68bc21ebu32 },
+    }
+}
+
+/// 3-octave periodic Perlin fBm in roughly `[-1, 1]`.
+@inline
+priv fn VelvetNapKernel.macro_fbm(k: VelvetNapKernel, u: f32, v: f32, salt: u32) -> f32 {
+    let p = k.macro_freq
+    let amp = 1.0f32
+    let wt = 0.0f32
+    let acc = 0.0f32
+    for o in 0u32..3u32 {
+        let pi = p.to_i32()
+        let pf = p.to_f32()
+        let ns = Noise { seed: k.seed ^ salt ^ o.wrapping_mul(0x9e3779b1u32) }
+        acc += tex2d_perlin2_tile(ns, u * pf, v * pf, pi, pi).0 * amp
+        wt += amp
+        amp *= 0.5f32
+        p *= 2u32
+    }
+    std.num.clamp<f32>((acc / wt) * 1.45f32, -1.0f32, 1.0f32)
+}
+
+/// Exact 3x3 periodic Worley `f1` distance for pile tufts. Restricting site
+/// jitter to `[0.2, 0.8]^2` bounds the own-cell distance to `sqrt(2) * 0.8 = 1.131`,
+/// strictly below the `1.20` minimum distance to any site two cells away.
+@inline
+priv fn VelvetNapKernel.tuft_dome(k: VelvetNapKernel, u: f32, v: f32) -> f32 {
+    if k.tuft_freq == 0u32 || k.tuft_amp <= 0.0f32 { return 1.0f32 }
+    let cf = k.tuft_freq.to_f32()
+    let ci = k.tuft_freq.to_i32()
+    let px = u * cf
+    let py = v * cf
+    let ixf = std.f32.floor(px)
+    let iyf = std.f32.floor(py)
+    let fx = px - ixf
+    let fy = py - iyf
+    let ix = ixf.to_i32()
+    let iy = iyf.to_i32()
+    let best = 4.0f32
+    for oy in -1i32..=1i32 {
+        let wy = tex2d_mod_i32(iy + oy, ci)
+        let ly = fy - oy.to_f32()
+        for ox in -1i32..=1i32 {
+            let wx = tex2d_mod_i32(ix + ox, ci)
+            let hh = k.tuft_site.hash(wx, wy, 0i32, 0i32)
+            let jx = 0.2f32 + 0.6f32 * noise_jitter(hh)
+            let jy = 0.2f32 + 0.6f32 * noise_jitter(hh >> 16u32)
+            let dx = (fx - ox.to_f32()) - jx
+            let dy = ly - jy
+            let r2 = dx * dx + dy * dy
+            if r2 < best { best = r2 }
+        }
+    }
+    let f1 = std.f32.sqrt(best)
+    1.0f32 - tex2d_smoothstep_scalar(0.05f32, 0.68f32, f1)
+}
+
+@inline
+priv fn VelvetNapKernel.sample(k: VelvetNapKernel, x: u32, y: u32) -> VelvetNapSample {
+    let u = (x.to_f32() + 0.5f32) * k.inv_w
+    let v = (y.to_f32() + 0.5f32) * k.inv_h
+
+    // Gentle periodic curl-like domain warp produces organic brushed/crushed whorls.
+    let mp = k.macro_freq.to_i32()
+    let mpf = k.macro_freq.to_f32()
+    let wp = tex2d_perlin2_tile(k.warp_noise, u * mpf, v * mpf, mp, mp)
+    let warp_amt = 0.08f32 * k.crush
+    let wu = u + wp.2 * warp_amt
+    let wv = v - wp.1 * warp_amt
+
+    let crush_raw = 0.5f32 + 0.5f32 * k.macro_fbm(wu, wv, 0x01000193u32)
+    let crush_amt = k.crush * tex2d_smoothstep_scalar(0.22f32, 0.78f32, crush_raw)
+    let macro_tilt_n = k.macro_fbm(wu, wv, 0x7feb352du32)
+    let swirl_s = tex2d_perlin2_tile(k.swirl_noise, wu * mpf, wv * mpf, mp, mp).0
+    let swirl_n = std.num.clamp<f32>(swirl_s * 1.4f32, -1.0f32, 1.0f32)
+
+    let dome = k.tuft_dome(u, v)
+    let (tuft_n, tuft_az_n) = if k.tuft_freq > 0u32 && k.tuft_amp > 0.0f32 {
+        let tp = k.tuft_freq.to_i32()
+        let tpf = k.tuft_freq.to_f32()
+        let tn = tex2d_perlin2_tile(k.tuft_tilt, u * tpf, v * tpf, tp, tp).0
+        let ta = tex2d_perlin2_tile(k.tuft_az, u * tpf, v * tpf, tp, tp).0
+        (std.num.clamp<f32>(tn * 1.4f32, -1.0f32, 1.0f32),
+         std.num.clamp<f32>(ta * 1.4f32, -1.0f32, 1.0f32))
+    } else {
+        (0.0f32, 0.0f32)
+    }
+
+    // Parameterize tilt in polar form so the final slope stays strictly in [tilt_lo, tilt_hi].
+    let tilt_t = tex2d_clamp01_safe(
+        0.20f32 + 0.60f32 * crush_amt + 0.15f32 * k.crush * macro_tilt_n + 0.20f32 * k.tuft_amp * tuft_n,
+    )
+    let theta = k.tilt_lo + (k.tilt_hi - k.tilt_lo) * tilt_t
+    let phi = k.brush_angle + 1.15f32 * k.crush * swirl_n + 0.35f32 * k.tuft_amp * tuft_az_n
+    let tan_t = std.f32.tan(theta)
+    // Slope2D.to_normal maps (dx, dy) -> normalize(-dx, dy, 1).
+    let dx = -tan_t * std.f32.cos(phi)
+    let dy = tan_t * std.f32.sin(phi)
+
+    let gap = 1.0f32 - dome
+    let height = (1.0f32 - 0.35f32 * crush_amt) * (1.0f32 - 0.55f32 * k.tuft_amp * gap) + 0.08f32 * k.tuft_amp * tuft_n
+    let fw_base = k.fuzz_plush + (k.fuzz_crushed - k.fuzz_plush) * crush_amt
+    let fw = fw_base * (1.0f32 - 0.22f32 * k.tuft_amp * gap + 0.12f32 * k.tuft_amp * tuft_n)
+    let fr_base = k.rough_plush + (k.rough_crushed - k.rough_plush) * crush_amt
+    let fr = fr_base + 0.10f32 * k.tuft_amp * (0.5f32 - dome) + 0.06f32 * k.tuft_amp * tuft_n
+    let crevice = tex2d_clamp01_safe(k.tuft_amp * gap + 0.20f32 * crush_amt * (1.0f32 - 0.5f32 * dome))
+    let ao = 1.0f32 - k.ao_depth * crevice
+
+    VelvetNapSample {
+        dx: tex2d_finite_or(dx, 0.0f32),
+        dy: tex2d_finite_or(dy, 0.0f32),
+        height: tex2d_clamp01_safe(height),
+        fuzz_weight: tex2d_clamp01_safe(fw),
+        fuzz_roughness: tex2d_clamp01_safe(fr),
+        ao: tex2d_clamp01_safe(ao),
+    }
+}
+
+/// Synthesize seamlessly tileable velvet directional nap-tilt slopes, pile
+/// height, `fuzz_weight`, `fuzz_roughness`, and inter-tuft cavity AO maps.
+pub fn velvet_nap(w: u32, h: u32, spec: VelvetNapSpec) -> VelvetNap2D {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let n = wu * hu
+    if n == 0u64 {
+        return VelvetNap2D {
+            slope: Slope2D.zeros(w, h),
+            height: Field2D.zeros(w, h),
+            fuzz_weight: Field2D.zeros(w, h),
+            fuzz_roughness: Field2D.zeros(w, h),
+            ao: Field2D.zeros(w, h),
+        }
+    }
+    let k = VelvetNapKernel.from_spec(w, h, spec)
+    let dx = Vec.with_capacity<f32>(n)
+    let dy = Vec.with_capacity<f32>(n)
+    let ht = Vec.with_capacity<f32>(n)
+    let fw = Vec.with_capacity<f32>(n)
+    let fr = Vec.with_capacity<f32>(n)
+    let ao = Vec.with_capacity<f32>(n)
+    for y in 0u64..hu {
+        let yu = y.to_u32()
+        for x in 0u64..wu {
+            let s = k.sample(x.to_u32(), yu)
+            dx.push(s.dx)
+            dy.push(s.dy)
+            ht.push(s.height)
+            fw.push(s.fuzz_weight)
+            fr.push(s.fuzz_roughness)
+            ao.push(s.ao)
+        }
+    }
+    VelvetNap2D {
+        slope: Slope2D { w, h, dx, dy },
+        height: Field2D { w, h, data: ht },
+        fuzz_weight: Field2D { w, h, data: fw },
+        fuzz_roughness: Field2D { w, h, data: fr },
+        ao: Field2D { w, h, data: ao },
+    }
+}
