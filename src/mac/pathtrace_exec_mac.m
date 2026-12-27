@@ -219,7 +219,7 @@ static Accel guide_tree(id<MTLCommandBuffer> cb, const BsTrace *frame) {
     return bs_trace_build(cb,desc);
 }
 
-static bool initial_di(id<MTLCommandBuffer> cb, Accel tree, BsTrace *frame,
+static bool initial_di(id<MTLCommandBuffer> cb, Accel tree, BsTrace *frame, bool merge,
                        uint32_t w, uint32_t h, char *err, size_t cap) {
     if (frame->transforms) {
         tree=guide_tree(cb,frame);
@@ -237,7 +237,15 @@ static bool initial_di(id<MTLCommandBuffer> cb, Accel tree, BsTrace *frame,
     [ce setTexture:hasDi ? reservoirs : nil atIndex:7];
     [ce setTexture:hasDi ? diGuide : nil atIndex:8];
     [ce setTexture:guide atIndex:10];
-    bool hasHist = frame->camera[BS_CAM_HISTORY_COUNT]>0;
+    bool hasHist = merge || frame->camera[BS_CAM_HISTORY_COUNT]>0;
+    if (merge) {
+        // Request pinhole correspondence from seed_di only. Leave the
+        // radiance kernel's spatial sample budget and pixel filter intact.
+        float camera[BsCameraFloats];
+        memcpy(camera,frame->camera,sizeof(camera));
+        camera[BS_CAM_HISTORY_COUNT]=1;
+        [ce setBytes:camera length:sizeof(camera) atIndex:4];
+    }
     [ce setTexture:hasHist ? features.localPoint : nil atIndex:9];
     [ce setTexture:hasHist ? features.endpoint : nil atIndex:11];
     [ce setTexture:hasHist ? features.signature : nil atIndex:12];
@@ -304,12 +312,12 @@ static bool finish_plate(id<MTLCommandBuffer> cb, const char *what, Accel built,
 }
 
 static bool render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate, id<MTLTexture> backdrop, bool warm,
-                     uint32_t w, uint32_t h, char *err, size_t cap) {
+                     BsMergePlan *merge, uint32_t w, uint32_t h, char *err, size_t cap) {
     strip_clear_pending();
     const float *c = frame->camera;
     unsigned moving = bs_traversal(frame);
     bool temporal = c[BS_CAM_HISTORY_COUNT]>0;
-    bool di = c[BS_CAM_DI_CANDIDATES] > 0 || temporal, photons = c[BS_CAM_PHOTONS] > 0;
+    bool di = c[BS_CAM_DI_CANDIDATES] > 0 || temporal || merge, photons = c[BS_CAM_PHOTONS] > 0;
     bool air = c[BS_CAM_AIR_SIGMA_S] > 0 || c[BS_CAM_AIR_SIGMA_A] > 0;
     bool bilateral = air && c[BS_CAM_AIR_BILATERAL] > 0;
     bool post = air || photons;
@@ -317,6 +325,9 @@ static bool render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex
     BsAovCapture aov = {0};
     if (!warm && !bs_trace_aov_begin(&aov, passes, w, h, err, cap)) return false;
     bool reveal = !warm && frame->reveal.mode != BsRevealOff;
+    // Auxiliary output and post passes also consume transient per-trace
+    // resources. Rebuild the centre for them, even when its color is cached.
+    bool cached=merge && merge->hit[merge->index] && !aov.mask && !post && !reveal;
     NSString *msl = ((di && !seedDI[moving]) || (air && !march[moving])) ? bs_trace_ray_msl(moving) : nil;
     if (di && !seedDI[moving]) seedDI[moving] = bs_metal_compile_pipeline(msl,@"seed_di",err,cap);
     if (di && !seedDI[moving]) return false;
@@ -326,8 +337,8 @@ static bool render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex
     if ((oidn && !bs_trace_oidn_ready(err, cap)) ||
     (!passes && ((aov.mask & BsAovDefault) || oidn || reveal) && !bs_history_setup(&features, w, h, frame, err, cap)))
         return false;
-    if (passes && !oidn && !filter) filter = bs_metal_compile_pipeline(bs_trace_resolve(),@"atrous",err,cap);
-    if (passes && !oidn && !filter) return false;
+    if (passes && !merge && !oidn && !filter) filter = bs_metal_compile_pipeline(bs_trace_resolve(),@"atrous",err,cap);
+    if (passes && !merge && !oidn && !filter) return false;
     if (bilateral && !soften) soften = bs_metal_compile_pipeline(bs_trace_resolve(),@"soften_air",err,cap);
     if (bilateral && !soften) return false;
     if (air && !composite) composite = bs_metal_compile_pipeline(bs_trace_resolve(), @"composite_air", err, cap);
@@ -424,40 +435,50 @@ static bool render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex
         if (useTlasCache) saveTlas = tree;
         if (gpuInfo && !(cb = timed_flush(cb, "Scene3D TLAS", stageT0, &accelMs, err, cap))) return false;
     }
-    if (c[BS_CAM_PROBE_ITERS] > 0 && !bake_grid(cb,tree,frame,err,cap)) return false;
-    if (di && !initial_di(cb,tree,frame,w,h,err,cap)) return false;
+    if (!cached && c[BS_CAM_PROBE_ITERS] > 0 && !bake_grid(cb,tree,frame,err,cap)) return false;
+    if (!cached && di && !initial_di(cb,tree,frame,merge!=NULL,w,h,err,cap)) return false;
     if (photons) {
         cb = bs_photon_shoot(cb, tree, frame, w, h, gpuInfo, &photonMs, err, cap);
         if (!cb) { strip_clear_pending(); bs_trace_spheres_invalidate(); return false; }
     }
     bool cropped = false;
-    const BsTraceRegion roi = resolve_trace_roi(frame, w, h, temporal, oidn, passes, bilateral, &cropped);
+    const BsTraceRegion roi = resolve_trace_roi(frame, w, h, temporal || merge, oidn, passes, bilateral, &cropped);
     if (cropped && plate->buf) {
         id<MTLBlitCommandEncoder> clr = bs_metal_blit(cb, "Scene3D clear crop plate", err, cap);
         if (!clr) return false;
         [clr fillBuffer:plate->buf range:NSMakeRange(0, (NSUInteger)plate->bpr * h) value:0];
         [clr endEncoding];
     }
-    frame->aovMask = aov.mask & BsAovMedia;
-    if (!passes && ((aov.mask & BsAovDefault) || oidn || reveal)) frame->aovMask |= BsAovDefault;
-    cb = trace_strips(cb, tree, frame, passes || post ? radiance[0] : plate->tex, backdrop, false, roi, err, cap);
-    frame->aovMask = 0;
-    if (!cb) return false;
-    if ((aov.mask & BsAovDefault) && !bs_trace_aov_stage(cb, &aov, albedo, guide, features.idPair,
-                                        passes ? radiance[0] : nil, passes ? glossy[0] : nil, err, cap))
-        return false;
+    id<MTLTexture> raw=passes || post ? radiance[0] : plate->tex;
+    id<MTLTexture> front=passes && (c[BS_CAM_SPLIT_GLASS]>0 || c[BS_CAM_GPU_SUN_INDEX]>0) ? glints : nil;
+    if (!cached) {
+        frame->aovMask = aov.mask & BsAovMedia;
+        if (!passes && ((aov.mask & BsAovDefault) || oidn || reveal || merge)) frame->aovMask |= BsAovDefault;
+        cb = trace_strips(cb, tree, frame, raw, backdrop, false, roi, err, cap);
+        frame->aovMask = 0;
+        if (!cb) return false;
+        if ((aov.mask & BsAovDefault) && !bs_trace_aov_stage(cb, &aov, albedo, guide, features.idPair,
+                                            passes ? radiance[0] : nil, passes ? glossy[0] : nil, err, cap))
+            return false;
+        if (merge) {
+            if (!bs_merge_store(cb,merge,frame,&features,raw,passes ? glossy[0] : nil,front,albedo,guide,err,cap)) return false;
+            if (warm) return finish_plate(cb,"Scene3D merge",saveTlas,frame->descriptors,frame->count,err,cap);
+            merge->hit[merge->index]=false;
+        }
+    }
+    if (merge && !bs_merge_resolve(cb,merge,raw,albedo,guide,err,cap)) return false;
     if (temporal) {
         if (!bs_history_resolve(cb,frame,&features,radiance[0],glossy[0],guide,warm,err,cap)) return false;
         if (warm) return finish_plate(cb,"Scene3D history",saveTlas,frame->descriptors,frame->count,err,cap);
     }
     id<MTLComputeCommandEncoder> ce;
     if (oidn) {
-        id<MTLTexture> s0 = (temporal && passes) ? features.diffuse : (passes || post ? radiance[0] : plate->tex);
-        id<MTLTexture> s1 = passes ? (temporal ? features.specular : glossy[0]) : nil;
+        id<MTLTexture> s0 = (temporal && passes) ? features.diffuse : raw;
+        id<MTLTexture> s1 = passes && !merge ? (temporal ? features.specular : glossy[0]) : nil;
         if (photons) {
             // Composite screen-space caustics before OIDN so 1-of-3-band spectral
-            // dispersion speckle is denoised. When passes > 0, s0 is demodulated
-            // by albedo while s1 is undemodulated linear radiance, so add to s1.
+            // dispersion speckle is denoised. Add to specular when the inputs
+            // are split, or directly to the merged linear beauty.
             double gatherMs = 0.0;
             if (gpuInfo) clock_gettime(CLOCK_MONOTONIC, &stageT0);
             if (!bs_photon_gather(cb, s1 ?: s0, focused, err, cap)) return false;
@@ -465,7 +486,7 @@ static bool render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex
             photonMs += gatherMs;
             if (s1) s1 = focused; else s0 = focused;
         }
-        id<MTLTexture> sg = (passes && (c[BS_CAM_SPLIT_GLASS] > 0 || c[BS_CAM_GPU_SUN_INDEX] > 0)) ? glints : nil;
+        id<MTLTexture> sg = merge ? nil : front;
         if (!(cb = bs_trace_oidn(cb, s0, s1, sg, albedo, guide,
         air ? radiance[passes % 2] : plate->tex, roi.x, roi.y, roi.w, roi.h, err, cap)))
             return false;
@@ -562,17 +583,70 @@ static bool finish_trace(BsTrace *frame, bool ok) {
     return ok;
 }
 
+static bool render_window(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate,
+                          uint32_t w, uint32_t h, char *err, size_t cap) {
+    BsMergePlan plan={0};
+    if (!bs_trace_oidn_enabled() && frame->camera[BS_CAM_DENOISE_PASSES]>0)
+        return error(err,cap,"Scene3D temporal merge needs BLOODSHOT_DENOISE=oidn or zero spatial passes");
+    if (!bs_history_setup(&features,w,h,frame,err,cap) ||
+        !bs_merge_plan(&plan,frame,&features,w,h,err,cap)) return false;
+    NSUInteger n=BsCameraFloats+frame->count*BsInstanceFloats;
+    // On a sequential run the only missing raw plate is normally the
+    // leading edge. Resolve in its command buffer, avoiding a CPU fence
+    // and a second TLAS build for a centre that's already in the cache.
+    // Post effects and AOV exports require the actual centre's resources.
+    uint32_t output=plan.window.center;
+    const float *c=frame->camera;
+    bool simple=!getenv("BLOODSHOT_AOV_DIR") && frame->reveal.mode==BsRevealOff &&
+                !c[BS_CAM_PHOTONS] && !c[BS_CAM_AIR_SIGMA_S] && !c[BS_CAM_AIR_SIGMA_A];
+    if (simple && plan.hit[output]) {
+        // bs_history_compatible already matched the post and denoise settings.
+        for (uint32_t i=0;i<plan.window.count;++i)
+            if (!plan.hit[i]) output=i;
+    }
+    unsigned misses=0;
+    for (uint32_t step=0;step<=plan.window.count;++step) {
+        bool warm=step<plan.window.count;
+        uint32_t i=warm ? step : output;
+        if (warm && (i==output || plan.hit[i])) continue;
+        @autoreleasepool {
+            BsTrace raw={0}, *exposure=frame;
+            if (i!=plan.window.center) {
+                if (!bs_trace_exposure(&raw,plan.packet[i],n,err,cap)) return false;
+                raw.control=frame->control;
+                exposure=&raw;
+            }
+            plan.index=i;
+            id<MTLCommandBuffer> commands=warm ? [bs_metal_queue() commandBuffer] : cb;
+            if (!commands) return error(err,cap,"Scene3D merge command buffer unavailable");
+            if (!render_exposure(commands,exposure,plate,nil,warm,&plan,w,h,err,cap)) return false;
+            if (!plan.hit[i]) {
+                if (warm || !getenv("BLOODSHOT_AOV_DIR")) bs_merge_accept(&plan);
+                ++misses;
+            }
+        }
+    }
+    if (getenv("BLOODSHOT_GPU_INFO"))
+        fprintf(stderr,"trace: merge f%u %u raw, %u traced\n",(unsigned)frame->camera[BS_CAM_SAMPLE_TICK],
+                plan.window.count,misses);
+    return true;
+}
+
 // Cache only a raw, unfiltered plate for each requested tick. A sequential
 // step misses once. A seek fills the missing slots without recursively
 // resolving them. No previously graded or reprojected image enters the set.
 bool bs_trace_render(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate, id<MTLTexture> backdrop,
                      uint32_t w, uint32_t h, char *err, size_t cap) {
     sync_bank();
+    if (frame->mergeCount && !frame->deforming && !backdrop &&
+        !frame->viewerBatch && !frame->viewerDraft && !frame->viewerIds &&
+        !frame->spheres.totalCount && !frame->matExt.extCount && !frame->mediums.count)
+        return finish_trace(frame,render_window(cb,frame,plate,w,h,err,cap));
     bool temporal=frame->camera[BS_CAM_HISTORY_COUNT]>0;
     if (frame->camera[BS_CAM_DENOISE_PASSES]>0 && !bs_history_setup(&features,w,h,frame,err,cap))
         return finish_trace(frame, false);
     if (!temporal) {
-        bool ok = render_exposure(cb,frame,plate,backdrop,false,w,h,err,cap);
+        bool ok = render_exposure(cb,frame,plate,backdrop,false,NULL,w,h,err,cap);
         if (ok && frame->viewerBatch) viewerCount = frame->viewerStart + (uint32_t)frame->camera[BS_CAM_SPP];
         return finish_trace(frame, ok);
     }
@@ -589,11 +663,11 @@ bool bs_trace_render(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate
             prev.control=frame->control;
             id<MTLCommandBuffer> warm=[bs_metal_queue() commandBuffer];
             if (!warm) return finish_trace(frame, error(err,cap,"Scene3D history command buffer unavailable"));
-            if (!render_exposure(warm,&prev,plate,nil,true,w,h,err,cap)) return finish_trace(frame, false);
+            if (!render_exposure(warm,&prev,plate,nil,true,NULL,w,h,err,cap)) return finish_trace(frame, false);
             bs_history_accept(prior,n);
         }
     }
-    if (!render_exposure(cb,frame,plate,nil,false,w,h,err,cap)) return finish_trace(frame, false);
+    if (!render_exposure(cb,frame,plate,nil,false,NULL,w,h,err,cap)) return finish_trace(frame, false);
     bs_history_accept(p,n);
     if (getenv("BLOODSHOT_GPU_INFO"))
         fprintf(stderr,"trace: temporal f%u %u prior, %lu/%u hits\n",

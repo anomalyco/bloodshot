@@ -59,6 +59,23 @@ BLOODSHOT_DENOISE=oidn BLOODSHOT_DENOISE_QUALITY=balanced \
 
 Quality is `fast`, `balanced` or `high` (default). Auxiliary albedo and normal guides use `clean` by default. Try `prefilter` for noisy guides — including smooth solid glass (`denoise_passes: 0` OIDN `guideChain`) looking into a scattering liquid, where it cuts guide speckle sharply while keeping glass rims crisp — or `noisy` to mark them as such. The shared Metal queue can run filters asynchronously when supported. Look for `async=1`; separate `oidn_init_ms` from `oidn_exec_ms`. Logging can synchronize work, so remeasure without diagnostics.
 
+### Merge raw frames before OIDN
+
+For a noisy MetalRT sequence, start with three exposures:
+
+```sh
+BLOODSHOT_DENOISE=oidn BLOODSHOT_DENOISE_AUX=prefilter \
+  ./target/celadon --render target/glaze.mp4 --temporal-merge 1
+```
+
+`--temporal-merge 0|1|2` overrides `BLOODSHOT_TEMPORAL_MERGE`. In Blood, set `CanvasSpec.temporal_merge`. Zero (the default) keeps the original path. One gathers `t−1, t, t+1`; two gathers `t−2` through `t+2`. `--loop` (`CanvasSpec.temporal_loop`) wraps over the **whole film**, even for a chunk or `--stills --negative`. A declared cut stops the window in either direction; a cut at zero closes the seam. Without `--loop` the window shrinks at the ends.
+
+The renderer replays the painter at the output cadence. It uses the wrapped frame index for the sampling scramble, overriding a fixed `sample_key` and replacing `Temporal3D` history while merging. Up to three or five independent sample sets contribute on stable surfaces. Rejection, weighting and clipping reduce the effective count. A seek fills missing raw exposures. A sequential step usually traces one new exposure. `BLOODSHOT_GPU_INFO=1` reports the actual counts. The five-slot cache uses 72 bytes per pixel per slot, plus camera, pose and packet storage.
+
+Each tap must agree on the visible surface, depth, normal, material and lighting. A moving mirror image can invalidate a tap even on a stationary floor. High-transmission glass, visible lights and their immediate neighbors keep the center sample. The merge preserves center guides and runs before OIDN, optics, UI and grading. With zero spatial passes you can also inspect the raw merge without OIDN. With spatial passes enabled, use OIDN.
+
+Sampled vertices, deforming geometry, separate backdrops, sphere clouds and material side tables use single-frame rendering. Incompatible draw records and relights shorten the window. `BLOODSHOT_AOV_DIR` still exports the center trace's original AOVs; that diagnostic mode and post passes needing transient trace data can require another center trace. Use `--stills --negative` to export the reconstructed linear plate.
+
 ## Measure two pictures
 
 Use the [Blood measurement CLI](../../../src/host/measure/measure_cli.blood) on matching views, for example the two [stripe tests](first-film.md#lesson-2-turn-a-rim-into-a-volume--scene3d). Keep size and framing identical. If `resized` is true the candidate was resampled to the reference.

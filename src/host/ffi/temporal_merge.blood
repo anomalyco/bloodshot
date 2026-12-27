@@ -1,0 +1,138 @@
+/// Film-clock windows for MetalRT. The capture and a single-frame seek build
+/// identical packets, including the two sides of a loop seam. Nothing here
+/// depends on the order in which output pictures happen to be requested.
+namespace bloodshot
+
+@derive(Copy)
+priv struct MergeWindow {
+    frames: [u64; 5]
+    first: u64 = 2
+    last: u64 = 2
+}
+
+priv fn merge_window(spec: CanvasSpec, duration_ns: u64, cuts: [u64], frame: u64) -> MergeWindow {
+    let n = total_frames_for(duration_ns, spec.fps)
+    let center = frame % n
+    let w = MergeWindow { frames: [0, 0, center, 0, 0] }
+    let radius = std.num.min<u64>(2, spec.temporal_merge.to_u64())
+    // Walk adjacent edges. A cut on a skipped intermediate frame must
+    // also block the outer tap. A declared cut at zero closes the seam.
+    for step in 1..=radius {
+        for side in 0..2 {
+            let right = side == 1
+            if (right && w.last != 1+step) || (!right && w.first != 3-step) { continue }
+            let from = w.frames[if right { w.last } else { w.first }]
+            let wrap = if right { from+1 == n } else { from == 0 }
+            if wrap && !spec.temporal_loop { continue }
+            let next = if right { (from+1)%n } else { (from+n-1)%n }
+            let lo = if right { from } else { next }
+            let hi = if right { next } else { from }
+            let blocked = for cut in cuts {
+                let edge = cut_frame(cut, spec.fps)
+                if (wrap && (edge == 0 || (edge == n && cut <= duration_ns))) ||
+                    (!wrap && edge > lo && edge <= hi) { break true }
+            } else { false }
+            if blocked { continue }
+            // Tiny loops use each distinct source once, nearest offset first.
+            let repeated = for k in w.first..=w.last {
+                if w.frames[k] == next { break true }
+            } else { false }
+            if repeated { continue }
+            if right { w.last += 1; w.frames[w.last] = next }
+            else { w.first -= 1; w.frames[w.first] = next }
+        }
+    }
+    w
+}
+
+// Side tables and patched vertices belong only to their own exposure.
+// Never replay another frame's parameter block against those resources.
+priv fn merge_supported(s: Scene3D) -> bool {
+    s.params.len() > CAM_WORDS && s.patch.state is .Idle &&
+        s.spheres.spans.len() == 0 && s.mat_exts.data.len() == 0 &&
+        s.mat_exts.mediums.len() == 0 && s.params[CAM_HISTORY_EXTRA] == 0.0
+}
+
+// The wire holds exactly 24 bits of integer sample key. A very long loop
+// can end one to four ticks into a new period. Move just that short tail
+// out of the first four keys so even a five-frame seam has distinct taps.
+priv fn merge_sample_key(frame: u64, total: u64) -> u64 {
+    let period = 16777216u64
+    let tail = total % period
+    let key = frame % period
+    if total > period && tail <= 4 && frame >= total-tail { key+4 } else { key }
+}
+
+priv fn append_raw(mut out: Vec<f32>, s: Scene3D, key: u64) {
+    let at = out.len()
+    std.buf.copy_from_slice<f32>(mut out.items, at, s.params.view_of(), 0, s.params.len())
+    // Each raw exposure gets an independent scramble, even for an authored
+    // hold. Never feed an SVGF reconstruction back into this window.
+    out[at+CAM_SAMPLE_TICK] = key.to_f32()
+    out[at+CAM_HISTORY_COUNT] = 0.0
+}
+
+priv fn seal_merge(mut params: Vec<f32>, center: u64, count: u64) {
+    // On the Metal wire only, a negative history count denotes an ordered
+    // window. Its magnitude is the one-based centre index. Both header
+    // words are removed before hashing, tracing or uploading the camera.
+    if count > 1 {
+        params[CAM_HISTORY_COUNT] = -(center+1).to_f32()
+        params[CAM_HISTORY_EXTRA] = (count-1).to_f32()
+    }
+}
+
+priv fn merge_window_into<Rig: Painter>(
+    scene: Scene<Rig>, spec: CanvasSpec, stamp: u64, current: Scene3D, mut scratch: HistoryScratch,
+) -> bool {
+    if spec.temporal_merge == 0u8 || !merge_supported(current) { return false }
+    let frame = ns_to_frame(stamp, spec.fps)
+    let total = total_frames_for(scene.duration_ns, spec.fps)
+    if !spec.temporal_loop && frame >= total { return false }
+    let frame_ns = frame_to_ns(frame, spec.fps)
+    if stamp > ShotWindow.at(scene.cuts,frame_ns).last_ns { return false }
+    let phase = stamp-frame_ns
+    let w = merge_window(spec, scene.duration_ns, scene.cuts, frame)
+    prepare_history(mut scratch, scene.tl, spec)
+    let .Some(stage) = std.mem.take(mut scratch.past) else { return false }
+    let .Some(slab) = std.mem.take(mut scratch.slab) else {
+        scratch.past = .Some(move stage)
+        return false
+    }
+    stage.tl = scene.tl.clone()
+    stage.scene3d.capture_view = current.capture_view
+    scratch.shot.params.clear()
+    let stride = current.params.len()
+    scratch.shot.params.reserve(stride*(w.last-w.first+1))
+    let center: u64 = 0
+    for i in w.first..=w.last {
+        let tick = w.frames[i]
+        let key = merge_sample_key(tick,total)
+        if i == 2 {
+            center = scratch.shot.params.len()/stride
+            if frame == tick {
+                append_raw(mut scratch.shot.params, current, key)
+                continue
+            }
+        }
+        let base = frame_to_ns(tick, spec.fps)
+        let shot = ShotWindow.at(scene.cuts, base)
+        let at = base + phase
+        if at > shot.last_ns || at >= scene.duration_ns {
+            if i < 2 { scratch.shot.params.clear(); continue }
+            break
+        }
+        history_sample(scene, spec, tick, at, mut stage, mut slab)
+        if !merge_supported(stage.scene3d) || stage.scene3d.params.len() != stride || stage.exr_plate.handle != 0 {
+            if i < 2 { scratch.shot.params.clear(); continue }
+            break
+        }
+        append_raw(mut scratch.shot.params, stage.scene3d, key)
+    }
+    scratch.past = .Some(move stage)
+    scratch.slab = .Some(move slab)
+    let count = scratch.shot.params.len()/stride
+    if count <= center { return false }
+    seal_merge(mut scratch.shot.params, center, count)
+    true
+}

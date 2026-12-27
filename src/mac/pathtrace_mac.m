@@ -316,6 +316,28 @@ bool bs_trace_prepare(BsTrace *frame, const float *v, uint64_t nv, const uint32_
                 if (p[k+BsCloseOffset+15]) return error(err,cap,"Scene3D sampled mesh cannot mix shutter endpoints");
     }
     if (!geometry(v,nv,i,ni,s,ns,pose,err,cap) || !bs_maps_prepare(maps,nm,err,cap)) return false;
+    // Ordered merge packets reuse the existing length word. Restore the
+    // independent spatial cameras (including the first) before validation,
+    // cache lookup, specialization or tracing. Never upload a window tag.
+    if (p[BS_CAM_HISTORY_COUNT]<0) {
+        float tag=-p[BS_CAM_HISTORY_COUNT];
+        if (records<2 || records>BsMergeSlots || tag<1 || tag>3 || tag>records ||
+            records-tag>2 || floorf(tag)!=tag)
+            return error(err,cap,"invalid Scene3D merge window");
+        NSUInteger stride=np/records, center=(NSUInteger)tag-1;
+        NSMutableData *window=[NSMutableData dataWithBytes:p length:np*sizeof(float)];
+        if (!window) return error(err,cap,"Scene3D merge window allocation failed");
+        float *raw=window.mutableBytes;
+        raw[BS_CAM_HISTORY_COUNT]=raw[BS_CAM_HISTORY_EXTRA]=0;
+        for (NSUInteger j=1;j<records;++j)
+            if (raw[j*stride+BS_CAM_HISTORY_COUNT] || raw[j*stride+BS_CAM_HISTORY_EXTRA])
+                return error(err,cap,"Scene3D merge requires raw exposures");
+        if (!bs_trace_exposure(frame,raw+center*stride,stride,err,cap)) return false;
+        frame->window=window;
+        frame->mergeCount=(uint32_t)records;
+        frame->mergeCenter=(uint32_t)center;
+        return true;
+    }
     if (p[BS_CAM_HISTORY_COUNT]>0) {
         // UI flush happens after Blood releases its slice. Store a canonical
         // packet per exposure, independent of the history used to resolve it.
@@ -328,6 +350,7 @@ bool bs_trace_prepare(BsTrace *frame, const float *v, uint64_t nv, const uint32_
 }
 
 bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,size_t cap) {
+    frame->mergeCount=0;
     const uint32_t *s=ranges.bytes, *map=slots.bytes;
     NSUInteger meshCount=ranges.length/16;
     for (NSUInteger k = 0; k < np; ++k)
