@@ -3,6 +3,13 @@
 fn gridIndex(index:u32,iteration:u32)->u32 {
     return (index+(iteration&1u)*cam.cells)*8u;
 }
+fn probeWeight(p:vec3f,normal0:vec3f)->f32 {
+    if(cam.cells==0u) {return 0.;}
+    let coord=(p-cam.lattice.xyz)/cam.lattice.w+.16*normal0;
+    let upper=max(vec3f(0),cam.probes.xyz-1.);
+    let clamped=clamp(coord,vec3f(0),upper);
+    return 1.-smoothstep(.5,1.5,length(coord-clamped));
+}
 fn diffuseAlbedo(l:Closure)->vec3f {
     var kd=l.kd*l.remaining;
     if(hasCoat && l.coat>0.) {kd*=mix(vec3f(1),l.coatReturn*coatPath(l.id,2./3.),l.coat);}

@@ -135,7 +135,41 @@ fn mistDensity(q:vec3f,roll:f32,seed:f32)->f32 {
                .91*exp2(-8230.*sq(wisp+.093*group))+.24*exp2(-115.*sq(wisp));
     return core*(.001+body+fringe)*exp2(-2.26*sq(q.z));
 }
-fn mistColumn(o:Object,r:Ray,end:f32,time:f32,phase:f32)->f32 {
+fn analyticFog(origin:vec3f,dir:vec3f,tHit:f32,priorDist:f32,priorOp:f32)->vec4f {
+    let density=cam.fog0.x;let falloff=cam.fog0.y;let baseY=cam.fog0.z;let t0=max(0.,cam.fog0.w-priorDist);
+    let maxOp=cam.fog1.w;
+    if(density<=0. || maxOp<=0. || priorOp>=maxOp || tHit<=t0) {return vec4f(0);}
+    let len=tHit-t0;
+    var tau=density*len;
+    if(falloff>0.) {
+        let u0=-falloff*(origin.y+t0*dir.y-baseY);
+        let u1=-falloff*(origin.y+tHit*dir.y-baseY);
+        let um=max(u0,u1);
+        if(um<-80.) {return vec4f(0);}
+        let du=abs(u0-u1);
+        let phi=select((1.-exp(-min(du,80.)))/max(du,1.e-4),1.-.5*du+du*du*(1./6.),du<1.e-4);
+        tau=select(density*len*exp(min(um,80.))*phi,1.e30,um>80.);
+    }
+    let raw=select(1.-exp(-max(0.,tau)),1.,tau>80.);
+    let rem=1.-priorOp;
+    let totalOp=min(maxOp,priorOp+rem*raw);
+    let op=select(0.,max(0.,(totalOp-priorOp)/max(rem,1.e-6)),rem>1.e-6);
+    if(op<=0.) {return vec4f(0);}
+    var inscatter=cam.fog1.xyz;
+    if(cam.fogSunInscatter>0.) {
+        let g=cam.fogAnisotropy;let g2=g*g;
+        for(var j=0u;j<cam.lights;j++) {
+            let lm=objects[objects[j].light];
+            if(lm.finish.w!=6.) {continue;}
+            let mu=dot(dir,unit(-lm.z.xyz));
+            let denom=max(1.e-4,1.+g2-2.*g*mu);
+            let hg=(1.-g2)/(4.*pi*denom*sqrt(denom));
+            inscatter+=lm.emit.xyz*(cam.fogSunInscatter*hg);
+        }
+    }
+    return vec4f(inscatter,op);
+}
+fn mistColumn(o:Object,r:Ray,end:f32,time:f32,phase:f32)->vec2f {
     let dual=mat3x3f(o.nx.xyz,o.ny.xyz,o.nz.xyz);
     let p=(r.o-mix(o.offset.xyz,o.closeOffset.xyz,time))*dual;
     var d=r.d*dual;
@@ -144,26 +178,33 @@ fn mistColumn(o:Object,r:Ray,end:f32,time:f32,phase:f32)->f32 {
     let t=dot(p,d);
     let h=p-d*t;
     let k=1.-dot(h,h);
-    if(k<=0.) {return 0.;}
+    if(k<=0.) {return vec2f(0);}
     let a=max(-sqrt(k),t);let b=min(sqrt(k),t+end/inv);
-    if(b<=a) {return 0.;}
+    if(b<=a) {return vec2f(0);}
+    let tMid=max(0.,(.5*(a+b)-t)*inv);
     let mid=sq(.5*(a+b));let v=sq(.5*(b-a));
     let mass=sq(k-mid)+(2.*mid-2.*k/3.)*v+.2*v*v;
     let span=(b-a)*inv;
-    if(o.cone.y==0.) {return span*mass;}
+    if(o.cone.y==0.) {return vec2f(span*mass,tMid);}
     let seed=tau*fract(o.cone.z*.618034);
     var sum=0.;
     for(var j=0u;j<24u;j++) {sum+=mistDensity(h+d*mix(a,b,(f32(j)+phase)/24.),o.cone.x,seed);}
-    return span*mix(mass,sum/24.,o.cone.y);
+    return vec2f(span*mix(mass,sum/24.,o.cone.y),tMid);
 }
 struct Mist { trans:vec3f, light:vec3f, }
-fn mist(r:Ray,end:f32,time:f32,n:Net,turn:u32)->Mist {
+fn mist(r:Ray,end:f32,time:f32,n:Net,turn:u32,fogDist:f32,fogOp:f32)->Mist {
     let phase=draw(Net(n.seed+0x391b31u+7177u*turn,n.sample),0u);
     var optical=vec3f(0);var source=vec3f(0);
     for(var j=0u;j<cam.mists;j++) {
         let o=objects[objects[cam.draws-1u-j].light];
-        let depth=o.medium.xyz*mistColumn(o,r,end,time,fract(phase+.618034*f32(j)));
-        optical+=depth;source+=depth*o.base.xyz;
+        let col=mistColumn(o,r,end,time,fract(phase+.618034*f32(j)));
+        let depth=o.medium.xyz*col.x;
+        var src=o.base.xyz;
+        if(cam.fog0.x>0. && peak(depth)>0.) {
+            let fog=analyticFog(r.o,r.d,col.y,fogDist,fogOp);
+            if(fog.w>0.) {src=mix(src,fog.xyz,fog.w);}
+        }
+        optical+=depth;source+=depth*src;
     }
     let trans=exp(-optical);
     return Mist(trans,(1.-trans)*source/max(optical,vec3f(1.e-10)));

@@ -1,0 +1,471 @@
+/// Elastoplastic and viscoplastic constitutive models for the unified MLS-MPM
+/// solver (Hu et al. 2018):
+/// - `Sand`: Klar et al. (2016) Drucker-Prager elastoplasticity in Hencky
+///   strain with optional cohesion (dry, desert, and wet sand).
+/// - `Snow`: Stomakhin et al. (2013) fixed-corotated hyperelasticity with
+///   singular-value clamping `[1 - theta_c, 1 + theta_s]` and exponential
+///   multiplicative hardening `exp(xi * (1 - J_p))`.
+/// - `Mud`: cohesive von Mises / Herschel-Bulkley viscoplasticity in Hencky
+///   strain with safeguarded Newton-bisection radial return mapping and
+///   volume-preserving deviatoric projection.
+/// - `Elastic`: Stomakhin et al. (2012) fixed-corotated hyperelasticity.
+///
+/// All quantities use SI units (Pa, kg/m^3, radians, seconds).
+namespace bloodshot
+
+/// Constitutive material model and linear RGB base tint for an MPM particle
+/// (44 bytes, `Copy`).
+@derive(Copy)
+pub enum MpmMaterial {
+    /// Klar et al. (2016) Drucker-Prager granular elastoplasticity.
+    Sand {
+        youngs_pa: f32
+        poisson: f32
+        density: f32
+        friction_angle_rad: f32
+        cohesion_pa: f32
+        tint: V3
+    }
+    /// Stomakhin et al. (2013) hardening/fracturing snow.
+    Snow {
+        youngs_pa: f32
+        poisson: f32
+        density: f32
+        hardening: f32
+        crit_compression: f32
+        crit_stretch: f32
+        tint: V3
+    }
+    /// Cohesive Herschel-Bulkley / von Mises viscoplastic mud or sludge.
+    Mud {
+        youngs_pa: f32
+        poisson: f32
+        density: f32
+        yield_stress_pa: f32
+        consistency: f32
+        flow_index: f32
+        cohesion_pa: f32
+        tint: V3
+    }
+    /// Stomakhin et al. (2012) fixed-corotated hyperelastic solid (jelly/rubber).
+    Elastic {
+        youngs_pa: f32
+        poisson: f32
+        density: f32
+        tint: V3
+    }
+}
+
+/// Dry quartz sand preset (`phi = 33 deg`, zero cohesion).
+pub fn MpmMaterial.dry_sand() -> MpmMaterial {
+    .Sand {
+        youngs_pa: 3.0e5,
+        poisson: 0.2,
+        density: 1600.0,
+        friction_angle_rad: 0.57595865,
+        cohesion_pa: 0.0,
+        tint: v3(0.76, 0.62, 0.40),
+    }
+}
+
+/// Warm iron-oxide desert dune sand preset (`phi = 35 deg`, zero cohesion).
+pub fn MpmMaterial.desert_sand() -> MpmMaterial {
+    .Sand {
+        youngs_pa: 3.0e5,
+        poisson: 0.2,
+        density: 1600.0,
+        friction_angle_rad: 0.61086524,
+        cohesion_pa: 0.0,
+        tint: v3(0.84, 0.50, 0.22),
+    }
+}
+
+/// Damp cohesive beach/packing sand preset (`phi = 37 deg`, `900 Pa` cohesion).
+pub fn MpmMaterial.wet_sand() -> MpmMaterial {
+    .Sand {
+        youngs_pa: 2.5e5,
+        poisson: 0.25,
+        density: 1900.0,
+        friction_angle_rad: 0.6457718,
+        cohesion_pa: 900.0,
+        tint: v3(0.42, 0.30, 0.17),
+    }
+}
+
+/// Packing snow preset (Stomakhin et al. 2013; `theta_c = 0.025`, `theta_s = 0.005`, `xi = 10`).
+pub fn MpmMaterial.snow() -> MpmMaterial {
+    .Snow {
+        youngs_pa: 1.4e5,
+        poisson: 0.2,
+        density: 400.0,
+        hardening: 10.0,
+        crit_compression: 0.025,
+        crit_stretch: 0.005,
+        tint: v3(0.95, 0.97, 1.0),
+    }
+}
+
+/// Thick cohesive shear-thinning mud preset (`tau_y = 450 Pa`, `n = 0.55`).
+pub fn MpmMaterial.mud() -> MpmMaterial {
+    .Mud {
+        youngs_pa: 6.0e4,
+        poisson: 0.42,
+        density: 1700.0,
+        yield_stress_pa: 450.0,
+        consistency: 60.0,
+        flow_index: 0.55,
+        cohesion_pa: 1200.0,
+        tint: v3(0.14, 0.085, 0.048),
+    }
+}
+
+/// Bouncy soft elastic jelly preset (`E = 30 kPa`, `nu = 0.35`).
+pub fn MpmMaterial.jelly() -> MpmMaterial {
+    .Elastic {
+        youngs_pa: 3.0e4,
+        poisson: 0.35,
+        density: 1000.0,
+        tint: v3(0.88, 0.16, 0.24),
+    }
+}
+
+/// Result of one particle's return mapping and Kirchhoff stress evaluation.
+priv struct MpmStressOut {
+    priv fe: MpmMat3
+    priv tau: MpmMat3
+    priv jp: f32
+}
+
+@inline
+priv fn continuum_sanitize_lame(youngs_pa: f32, poisson: f32) -> (f64, f64) {
+    let e = if std.f32.is_finite(youngs_pa) {
+        std.f64.clamp(youngs_pa.to_f64(), 100.0, 1.0e9)
+    } else {
+        1.0e5
+    }
+    let nu = if std.f32.is_finite(poisson) {
+        std.f64.clamp(poisson.to_f64(), 0.0, 0.48)
+    } else {
+        0.2
+    }
+    let mu = e / (2.0 * (1.0 + nu))
+    let lam = e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu))
+    (mu, lam)
+}
+
+@inline
+priv fn continuum_density(mat: MpmMaterial) -> f32 {
+    let raw = match mat {
+        .Sand { density, .. } => density
+        .Snow { density, .. } => density
+        .Mud { density, .. } => density
+        .Elastic { density, .. } => density
+    }
+    if std.f32.is_finite(raw) && raw >= 1.0 { raw } else { 1000.0 }
+}
+
+@inline
+priv fn continuum_base_tint(mat: MpmMaterial) -> V3 {
+    let t = match mat {
+        .Sand { tint, .. } => tint
+        .Snow { tint, .. } => tint
+        .Mud { tint, .. } => tint
+        .Elastic { tint, .. } => tint
+    }
+    v3(
+        if std.f32.is_finite(t.x) { clamp_f32(t.x, 0.0, 1.0) } else { 1.0 },
+        if std.f32.is_finite(t.y) { clamp_f32(t.y, 0.0, 1.0) } else { 1.0 },
+        if std.f32.is_finite(t.z) { clamp_f32(t.z, 0.0, 1.0) } else { 1.0 },
+    )
+}
+
+@inline
+priv fn continuum_is_sand(mat: MpmMaterial) -> bool {
+    mat is .Sand { .. }
+}
+
+/// Longitudinal p-wave speed `sqrt((lambda + 2 * mu) / rho)` (m/s) for CFL sizing.
+priv fn continuum_wave_speed(mat: MpmMaterial, jp: f32) -> f64 {
+    let rho = continuum_density(mat).to_f64()
+    match mat {
+        .Sand { youngs_pa, poisson, .. } => {
+            let (mu, lam) = continuum_sanitize_lame(youngs_pa, poisson)
+            std.f64.sqrt((lam + 2.0 * mu) / rho)
+        }
+        .Snow { youngs_pa, poisson, hardening, .. } => {
+            let (mu, lam) = continuum_sanitize_lame(youngs_pa, poisson)
+            let xi = if std.f32.is_finite(hardening) { std.f64.clamp(hardening.to_f64(), 0.0, 30.0) } else { 10.0 }
+            let j = if std.f32.is_finite(jp) { std.f64.clamp(jp.to_f64(), 0.1, 10.0) } else { 1.0 }
+            let h = std.f64.clamp(std.f64.exp(xi * (1.0 - j)), 0.1, 5.0)
+            std.f64.sqrt(h * (lam + 2.0 * mu) / rho)
+        }
+        .Mud { youngs_pa, poisson, .. } => {
+            let (mu, lam) = continuum_sanitize_lame(youngs_pa, poisson)
+            std.f64.sqrt((lam + 2.0 * mu) / rho)
+        }
+        .Elastic { youngs_pa, poisson, .. } => {
+            let (mu, lam) = continuum_sanitize_lame(youngs_pa, poisson)
+            std.f64.sqrt((lam + 2.0 * mu) / rho)
+        }
+    }
+}
+
+/// Solve `2 * mu * x + a * x^n = r` on `(0, r / (2 * mu))` via safeguarded
+/// Newton-bisection (strictly monotone, deterministic, safe for `n` in `[0.2, 2.0]`).
+priv fn continuum_solve_hb(two_mu: f64, a: f64, n: f64, r: f64) -> f64 {
+    let hi = r / two_mu
+    if !(a > 1.0e-12) || !(hi > 1.0e-18) { return hi }
+    let lo = 0.0
+    let x = 0.5 * hi
+    let tol = 1.0e-10 * r
+    for _ in 0..14 {
+        let xn = std.f64.pow(x, n)
+        let g = two_mu * x + a * xn - r
+        if std.f64.abs(g) <= tol { return x }
+        if g < 0.0 { lo = x } else { hi = x }
+        let dg = two_mu + a * n * (xn / std.f64.max(x, 1.0e-30))
+        let cand = x - g / dg
+        x = if cand > lo && cand < hi && std.f64.is_finite(cand) {
+            cand
+        } else {
+            0.5 * (lo + hi)
+        }
+    }
+    x
+}
+
+/// Evaluate Klar et al. (2016) Drucker-Prager return mapping and Hencky Kirchhoff stress.
+priv fn continuum_eval_sand(
+    d: MpmSvd3,
+    jp_in: f64,
+    mu: f64,
+    lam: f64,
+    phi_raw: f32,
+    cohesion_raw: f32,
+) -> MpmStressOut {
+    let phi = if std.f32.is_finite(phi_raw) { std.f64.clamp(phi_raw.to_f64(), 0.0, 1.35) } else { 0.576 }
+    let coh = if std.f32.is_finite(cohesion_raw) { std.f64.max(cohesion_raw.to_f64(), 0.0) } else { 0.0 }
+    let sin_phi = std.f64.sin(phi)
+    let cos_phi = std.f64.cos(phi)
+    let alpha = std.f64.sqrt(2.0 / 3.0) * (2.0 * sin_phi) / (3.0 - sin_phi)
+    let bulk3 = 3.0 * lam + 2.0 * mu
+
+    let s0 = std.f64.clamp(d.s0, 1.0e-4, 100.0)
+    let s1 = std.f64.clamp(d.s1, 1.0e-4, 100.0)
+    let s2 = std.f64.clamp(d.s2, 1.0e-4, 100.0)
+    let e0 = std.f64.ln(s0)
+    let e1 = std.f64.ln(s1)
+    let e2 = std.f64.ln(s2)
+    let tr = e0 + e1 + e2
+    let mean = tr / 3.0
+    let h0 = e0 - mean
+    let h1 = e1 - mean
+    let h2 = e2 - mean
+    let h_norm = std.f64.sqrt(h0 * h0 + h1 * h1 + h2 * h2)
+
+    // Apex shift in volumetric Hencky strain from cohesion `c * cot(phi)`.
+    let c_eps = if coh > 0.0 && sin_phi > 1.0e-4 {
+        std.f64.clamp(3.0 * coh * cos_phi / (bulk3 * sin_phi), 0.0, 0.2)
+    } else if coh > 0.0 {
+        std.f64.clamp(3.0 * coh / bulk3, 0.0, 0.2)
+    } else {
+        0.0
+    }
+    let tr_shifted = tr - c_eps
+
+    let ne0 = e0
+    let ne1 = e1
+    let ne2 = e2
+    if tr_shifted >= 0.0 {
+        // Tension past the yield-cone apex: fracture cleanly to stress-free grains.
+        ne0 = 0.0
+        ne1 = 0.0
+        ne2 = 0.0
+    } else if h_norm > 1.0e-12 {
+        let dg = if sin_phi > 1.0e-4 {
+            h_norm + (bulk3 / (2.0 * mu)) * tr_shifted * alpha
+        } else {
+            let kc = std.f64.sqrt(2.0 / 3.0) * 2.0 * coh
+            h_norm - kc / (2.0 * mu)
+        }
+        if dg > 0.0 {
+            // Non-associative, volume-preserving radial projection onto the cone.
+            let scale = std.f64.max(0.0, (h_norm - dg) / h_norm)
+            ne0 = h0 * scale + mean
+            ne1 = h1 * scale + mean
+            ne2 = h2 * scale + mean
+        }
+    }
+
+    let ntr = ne0 + ne1 + ne2
+    let ns0 = std.f64.exp(ne0)
+    let ns1 = std.f64.exp(ne1)
+    let ns2 = std.f64.exp(ne2)
+    let t0 = 2.0 * mu * ne0 + lam * ntr
+    let t1 = 2.0 * mu * ne1 + lam * ntr
+    let t2 = 2.0 * mu * ne2 + lam * ntr
+    let jp_new = std.f64.clamp(jp_in * std.f64.exp(std.f64.clamp(tr - ntr, -2.0, 2.0)), 0.1, 10.0)
+    MpmStressOut {
+        fe: tensor3_recompose(d.u, ns0, ns1, ns2, d.v),
+        tau: tensor3_recompose_sym(d.u, t0, t1, t2),
+        jp: jp_new.to_f32(),
+    }
+}
+
+/// Evaluate Stomakhin et al. (2013) snow plasticity, hardening, and Kirchhoff stress.
+priv fn continuum_eval_snow(
+    d: MpmSvd3,
+    jp_in: f64,
+    mu0: f64,
+    lam0: f64,
+    hardening_raw: f32,
+    tc_raw: f32,
+    ts_raw: f32,
+) -> MpmStressOut {
+    let xi = if std.f32.is_finite(hardening_raw) { std.f64.clamp(hardening_raw.to_f64(), 0.0, 30.0) } else { 10.0 }
+    let tc = if std.f32.is_finite(tc_raw) { std.f64.clamp(tc_raw.to_f64(), 1.0e-4, 0.5) } else { 0.025 }
+    let ts = if std.f32.is_finite(ts_raw) { std.f64.clamp(ts_raw.to_f64(), 1.0e-4, 0.5) } else { 0.005 }
+    let lo = 1.0 - tc
+    let hi = 1.0 + ts
+
+    let r0 = std.f64.clamp(d.s0, 1.0e-4, 100.0)
+    let r1 = std.f64.clamp(d.s1, 1.0e-4, 100.0)
+    let r2 = std.f64.clamp(d.s2, 1.0e-4, 100.0)
+    let s0 = std.f64.clamp(r0, lo, hi)
+    let s1 = std.f64.clamp(r1, lo, hi)
+    let s2 = std.f64.clamp(r2, lo, hi)
+
+    let je = s0 * s1 * s2
+    let j_ratio = (r0 * r1 * r2) / je
+    let jp_new = std.f64.clamp(jp_in * j_ratio, 0.1, 10.0)
+    let h = std.f64.clamp(std.f64.exp(xi * (1.0 - jp_new)), 0.1, 5.0)
+    let mu = mu0 * h
+    let lam = lam0 * h
+    let vol = lam * (je - 1.0) * je
+    let t0 = 2.0 * mu * (s0 - 1.0) * s0 + vol
+    let t1 = 2.0 * mu * (s1 - 1.0) * s1 + vol
+    let t2 = 2.0 * mu * (s2 - 1.0) * s2 + vol
+    MpmStressOut {
+        fe: tensor3_recompose(d.u, s0, s1, s2, d.v),
+        tau: tensor3_recompose_sym(d.u, t0, t1, t2),
+        jp: jp_new.to_f32(),
+    }
+}
+
+/// Evaluate cohesive Herschel-Bulkley / von Mises viscoplastic mud.
+priv fn continuum_eval_mud(
+    d: MpmSvd3,
+    jp_in: f64,
+    mu: f64,
+    lam: f64,
+    yield_raw: f32,
+    cons_raw: f32,
+    idx_raw: f32,
+    coh_raw: f32,
+    dt: f64,
+) -> MpmStressOut {
+    let tau_y = if std.f32.is_finite(yield_raw) { std.f64.max(yield_raw.to_f64(), 0.0) } else { 450.0 }
+    let k_hb = if std.f32.is_finite(cons_raw) { std.f64.max(cons_raw.to_f64(), 0.0) } else { 0.0 }
+    let n = if std.f32.is_finite(idx_raw) { std.f64.clamp(idx_raw.to_f64(), 0.2, 2.0) } else { 1.0 }
+    let coh = if std.f32.is_finite(coh_raw) { std.f64.max(coh_raw.to_f64(), 0.0) } else { 0.0 }
+
+    let s0 = std.f64.clamp(d.s0, 1.0e-3, 100.0)
+    let s1 = std.f64.clamp(d.s1, 1.0e-3, 100.0)
+    let s2 = std.f64.clamp(d.s2, 1.0e-3, 100.0)
+    let e0 = std.f64.ln(s0)
+    let e1 = std.f64.ln(s1)
+    let e2 = std.f64.ln(s2)
+    let tr = e0 + e1 + e2
+    let mean = tr / 3.0
+    let h0 = e0 - mean
+    let h1 = e1 - mean
+    let h2 = e2 - mean
+    let h_norm = std.f64.sqrt(h0 * h0 + h1 * h1 + h2 * h2)
+
+    let two_mu = 2.0 * mu
+    let s_trial = two_mu * h_norm
+    let sqrt2 = std.f64.sqrt(2.0)
+    let y0 = sqrt2 * tau_y
+    let nh0 = h0
+    let nh1 = h1
+    let nh2 = h2
+    if s_trial > y0 && s_trial > 1.0e-12 {
+        let r = s_trial - y0
+        let dg = if k_hb > 1.0e-9 && dt > 1.0e-12 {
+            let a = sqrt2 * k_hb * std.f64.pow(sqrt2 / dt, n)
+            continuum_solve_hb(two_mu, a, n, r)
+        } else {
+            r / two_mu
+        }
+        let scale = std.f64.max(0.0, (s_trial - two_mu * dg) / s_trial)
+        nh0 = h0 * scale
+        nh1 = h1 * scale
+        nh2 = h2 * scale
+    }
+
+    // Preserve volume in compression; cap hydrostatic tension at cohesion so mud can tear.
+    let bulk3 = 3.0 * lam + two_mu
+    let tr_max = if coh > 0.0 { std.f64.clamp(3.0 * coh / bulk3, 0.0, 0.15) } else { 0.0 }
+    let ntr = std.f64.clamp(tr, -0.5, tr_max)
+    let nmean = ntr / 3.0
+    let ne0 = nh0 + nmean
+    let ne1 = nh1 + nmean
+    let ne2 = nh2 + nmean
+    let t0 = two_mu * ne0 + lam * ntr
+    let t1 = two_mu * ne1 + lam * ntr
+    let t2 = two_mu * ne2 + lam * ntr
+    let jp_new = std.f64.clamp(jp_in * std.f64.exp(std.f64.clamp(tr - ntr, -2.0, 2.0)), 0.1, 10.0)
+    MpmStressOut {
+        fe: tensor3_recompose(d.u, std.f64.exp(ne0), std.f64.exp(ne1), std.f64.exp(ne2), d.v),
+        tau: tensor3_recompose_sym(d.u, t0, t1, t2),
+        jp: jp_new.to_f32(),
+    }
+}
+
+/// Evaluate Stomakhin et al. (2012) fixed-corotated hyperelasticity.
+priv fn continuum_eval_elastic(d: MpmSvd3, jp_in: f64, mu: f64, lam: f64) -> MpmStressOut {
+    let s0 = std.f64.clamp(d.s0, -10.0, 10.0)
+    let s1 = std.f64.clamp(d.s1, -10.0, 10.0)
+    let s2 = std.f64.clamp(d.s2, -10.0, 10.0)
+    let j = std.f64.clamp(s0 * s1 * s2, 0.05, 20.0)
+    let vol = lam * (j - 1.0) * j
+    let t0 = 2.0 * mu * (s0 - 1.0) * s0 + vol
+    let t1 = 2.0 * mu * (s1 - 1.0) * s1 + vol
+    let t2 = 2.0 * mu * (s2 - 1.0) * s2 + vol
+    MpmStressOut {
+        fe: tensor3_recompose(d.u, s0, s1, s2, d.v),
+        tau: tensor3_recompose_sym(d.u, t0, t1, t2),
+        jp: jp_in.to_f32(),
+    }
+}
+
+/// Project `f_trial` through `mat`'s plasticity return map and return the
+/// updated elastic deformation gradient `F_E`, Kirchhoff stress `tau = P * F_E^T`,
+/// and plastic volume ratio `J_p`.
+priv fn continuum_project_stress(
+    mat: MpmMaterial,
+    f_trial: MpmMat3,
+    jp_raw: f32,
+    dt: f64,
+) -> MpmStressOut {
+    let jp_in = if std.f32.is_finite(jp_raw) { std.f64.clamp(jp_raw.to_f64(), 0.1, 10.0) } else { 1.0 }
+    let d = if tensor3_is_finite(f_trial) { tensor3_svd(f_trial) } else { tensor3_svd(tensor3_identity()) }
+    match mat {
+        .Sand { youngs_pa, poisson, friction_angle_rad, cohesion_pa, .. } => {
+            let (mu, lam) = continuum_sanitize_lame(youngs_pa, poisson)
+            continuum_eval_sand(d, jp_in, mu, lam, friction_angle_rad, cohesion_pa)
+        }
+        .Snow { youngs_pa, poisson, hardening, crit_compression, crit_stretch, .. } => {
+            let (mu, lam) = continuum_sanitize_lame(youngs_pa, poisson)
+            continuum_eval_snow(d, jp_in, mu, lam, hardening, crit_compression, crit_stretch)
+        }
+        .Mud { youngs_pa, poisson, yield_stress_pa, consistency, flow_index, cohesion_pa, .. } => {
+            let (mu, lam) = continuum_sanitize_lame(youngs_pa, poisson)
+            continuum_eval_mud(d, jp_in, mu, lam, yield_stress_pa, consistency, flow_index, cohesion_pa, dt)
+        }
+        .Elastic { youngs_pa, poisson, .. } => {
+            let (mu, lam) = continuum_sanitize_lame(youngs_pa, poisson)
+            continuum_eval_elastic(d, jp_in, mu, lam)
+        }
+    }
+}

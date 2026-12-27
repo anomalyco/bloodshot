@@ -331,7 +331,10 @@ inline void ae_walk_box(ThermalGrid map, ThermalGrid maj, float3 boxC, float3 bo
             return;
         }
         float3 xp = rp + rd * tHit;
-        if (cell.a > 1e-5f && (uint(au.mode.y) & 32u) == 0u) radiance += thru * (cell.rgb / cell.a);
+        if (cell.a > 1e-5f && (uint(au.mode.y) & 32u) == 0u) {
+            float emS = ((uint(au.mode.y) & 64u) == 0u && au.pt0Flux.w > 1.0f) ? au.pt0Flux.w : 1.0f;
+            radiance += thru * (cell.rgb * emS / cell.a);
+        }
         // Relax the phase anisotropy after four scatters.
         float relax = clamp(float(max(b - 3, 0)) / 6.0f, 0.0f, 0.85f);
         float3 nee = ae_nee_box(map, maj, boxC, boxE, au, phase, xp, rd, time, relax, rng, staticVol);

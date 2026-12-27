@@ -111,11 +111,12 @@ kernel void ae_r5_init(constant FireBox &s [[buffer(0)]], constant AetherUni &au
             if (src.power.w < 1e-5f) continue;
             float3 dl = src.center.xyz - wp;
             float d2 = dot(dl, dl), dist = sqrt(max(d2, 1e-6f));
-            pE += src.power.xyz * (w0 * exp(-ae_cone_tau(dMip, s, wp, dl / dist, dist)) / (12.5663706f * (d2 + src.center.w + soft2)));
+            pE += src.power.xyz * (w0 * exp(-ae_cone_tau(dMip, s, wp, dl / dist, dist)) / (d2 + src.center.w + soft2));
         }
     }
     sigL.write(half4(half(min(sig, 60000.0f)), half(trS), 0.0h, 1.0h), i);
-    ptsE1.write(half4(half3(min(pE, float3(60000.0f))), 1.0h), i);
+    float invEm = ((uint(au.mode.y) & 32u) == 0u && s.sky.w > 1.0f) ? (1.0f / s.sky.w) : 1.0f;
+    ptsE1.write(half4(half3(min(pE * invEm, float3(60000.0f))), 1.0h), i);
 }
 
 kernel void ae_r5_gather(constant FireBox &s [[buffer(0)]], constant AetherUni &au [[buffer(1)]],
@@ -213,7 +214,8 @@ kernel void ae_r5_setup(constant FireBox &s [[buffer(0)]], constant AetherUni &a
     // Exact source: sun order 4 + point lights order 1 + sky/ground order 1!
     // Historical, uncoupled steam footage only; coupled uses ae_coupled_setup.
     float ptDiffK = ((uint(au.mode.y) & 32u) != 0u) ? 0.06f : 1.0f;
-    float3 src = (sig * w4) * au.sunRad.rgb * e4 + (sig * ptDiffK) * pE + (sig * w0) * amb * (12.5663706f * openSky);
+    float invEm = ((uint(au.mode.y) & 32u) == 0u && s.sky.w > 1.0f) ? (1.0f / s.sky.w) : 1.0f;
+    float3 src = (sig * w4) * (au.sunRad.rgb * invEm) * e4 + (sig * ptDiffK) * pE + (sig * w0) * (amb * invEm) * (12.5663706f * openSky);
     coef.write(half4(half(min(sig, 60000.0f)), half(min(D, 60000.0f)), 0.0h, 1.0h), i);
     rhs.write(half4(half3(min(src, float3(60000.0f))), 0.0h), i);
     phi.write(half4(0.0h), i);
@@ -358,7 +360,8 @@ kernel void ae_r5_pack_full(constant FireBox &s [[buffer(0)]], constant AetherUn
     float openSky = float(skyT.sample(ae_zero, uv, level(0.0f)).x);
     float3 amb = 0.5f * (au.skyRad.rgb + au.gndRad.rgb);
     // outSoot.rgb = Phi_d + 4pi*openSky*amb (occupancy-weighted by occ stored in outDir.a); outDir.rgb = pE * occ
-    outSoot.write(half4(half3(min(ph + amb * (12.5663706f * openSky * occ), float3(60000.0f))), half(burnt)), i);
+    float invEm = ((uint(au.mode.y) & 32u) == 0u && s.sky.w > 1.0f) ? (1.0f / s.sky.w) : 1.0f;
+    outSoot.write(half4(half3(min(ph + (amb * invEm) * (12.5663706f * openSky * occ), float3(60000.0f))), half(burnt)), i);
     outDir.write(half4(half3(min(pE, float3(60000.0f))), half(occ)), i);
 }
 

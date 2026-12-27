@@ -1,0 +1,407 @@
+// S-tier pyro extensions for AetherVol:
+//   - Zehnder, Narain & Thomaszewski (2018), TOG 37(4): Advection-Reflection
+//   - Kim, Thurey, James & Gross (2008), TOG 27(3): Energy-matched 3D Wavelet Turbulence
+//   - Wyman, Sloan & Shirley (2013), JCGT: CIE 1931 2-deg Planckian blackbody
+//   - Moving OBB/mesh obstacle velocity injection (v_solid = v + omega x r)
+//   - Downward Stokes settling for heavy dust, sand, and ash
+// Embedded before pathtrace_aether_sim.metal.inc (after pathtrace_fluid_fire_fluid.metal.inc).
+
+constexpr sampler py_wrap(coord::normalized, address::repeat, filter::linear);
+
+struct MovingObb {
+    float4 r0;      // invR0 row 0 (xyz), pad
+    float4 r1;      // invR0 row 1 (xyz), pad
+    float4 r2;      // invR0 row 2 (xyz), pad
+    float4 center;  // world center at t_ref (xyz), t_ref (w)
+    float4 halfExt; // world-scaled local half-extents (xyz), pad
+    float4 vel;     // world linear velocity (xyz), pad
+    float4 omega;   // world angular velocity rad/s (xyz), pad
+};
+struct MovingObbSet {
+    uint4 meta;     // x = count (0..16), y = hasMeshVel (0/1), z/w = pad
+    MovingObb box[16];
+};
+static_assert(sizeof(MovingObb) == 112 && alignof(MovingObb) == 16, "MovingObb ABI");
+static_assert(sizeof(MovingObbSet) == 16 + 16 * 112, "MovingObbSet ABI");
+
+inline float py_em_scale(constant FireBox &s) {
+    return (s.sky.w > 1.0f) ? s.sky.w : 1.0f;
+}
+
+inline float3 py_walls(float3 v, uint3 i, uint3 d, bool open) {
+    if (open) {
+        if (i.y == 0u || i.y + 1u == d.y) v.y = max(v.y, 0.0f);
+        return v;
+    }
+    return select(v, float3(0.0f), (i == 0u) | (i + 1u == d));
+}
+
+// --- 1. Zehnder et al. (2018) Advection-Reflection (RK2 + clamped MacCormack) ---
+// meta: x = open_bounds (0/1), y = dt_scale (0.5), z = max_speed, w = settling_speed
+kernel void ae_ar_advect(constant FireBox &s [[buffer(0)]], constant float4 &meta [[buffer(1)]],
+                         Grid src [[texture(0)]], Grid vel [[texture(1)]], Skin shape [[texture(2)]],
+                         Output dst [[texture(3)]], uint3 i [[thread_position_in_grid]]) {
+    uint3 d = uint3(s.grid.xyz);
+    if (any(i >= d)) return;
+    if (shape.read(i).x > 0.99f) { dst.write(half4(0.0h), i); return; }
+    bool open = meta.x > 0.5f;
+    float3 pos = (float3(i) + 0.5f) / float3(d);
+    float3 k = (s.grid.w * meta.y) / s.span.xyz;
+    float3 v0 = voxel(vel, i).xyz;
+    float3 vm = field(vel, clamp(pos - 0.5f * k * v0, 0.0f, 1.0f)).xyz;
+    float3 donor = pos - k * vm;
+    bool outDom = open && (any(donor < 0.0f) || any(donor > 1.0f));
+    // Quiescent ambient air enters across open inflow faces (prevents self-amplifying downdrafts).
+    float4 val = outDom ? float4(0.0f) : field(src, clamp(donor, 0.0f, 1.0f));
+    val.xyz = py_walls(val.xyz, i, d, open);
+    dst.write(half4(val), i);
+}
+
+kernel void ae_ar_maccormack(constant FireBox &s [[buffer(0)]], constant float4 &meta [[buffer(1)]],
+                             Grid src [[texture(0)]], Grid fwd [[texture(1)]], Grid vel [[texture(2)]],
+                             Skin shape [[texture(3)]], Output dst [[texture(4)]],
+                             uint3 i [[thread_position_in_grid]]) {
+    uint3 d = uint3(s.grid.xyz);
+    if (any(i >= d)) return;
+    if (shape.read(i).x > 0.99f) { dst.write(half4(0.0h), i); return; }
+    bool open = meta.x > 0.5f;
+    float3 pos = (float3(i) + 0.5f) / float3(d);
+    float3 k = (s.grid.w * meta.y) / s.span.xyz;
+    float3 v0 = voxel(vel, i).xyz;
+    float3 vm = field(vel, clamp(pos - 0.5f * k * v0, 0.0f, 1.0f)).xyz;
+    float3 donor = pos - k * vm;
+    float4 adv = voxel(fwd, i);
+    if (any(donor < 0.0f) || any(donor > 1.0f)) {
+        dst.write(half4(adv), i);
+        return;
+    }
+    float3 vp = field(vel, clamp(pos + 0.5f * k * v0, 0.0f, 1.0f)).xyz;
+    float3 home = pos + k * vp;
+    if (any(home < 0.0f) || any(home > 1.0f)) {
+        dst.write(half4(adv), i);
+        return;
+    }
+    float4 corr = adv + 0.5f * (voxel(src, i) - field(fwd, home));
+    float4 outV = limited(src, corr, donor, float3(d));
+    outV.xyz = py_walls(outV.xyz, i, d, open);
+    dst.write(half4(outV), i);
+}
+
+kernel void ae_ar_reflect(constant FireBox &s [[buffer(0)]], constant float4 &meta [[buffer(1)]],
+                          Grid uProj [[texture(0)]], Grid uAdv [[texture(1)]], Skin shape [[texture(2)]],
+                          Output dst [[texture(3)]], uint3 i [[thread_position_in_grid]]) {
+    uint3 d = uint3(s.grid.xyz);
+    if (any(i >= d)) return;
+    if (shape.read(i).x > 0.99f) { dst.write(half4(0.0h), i); return; }
+    float4 up = voxel(uProj, i);
+    float4 ua = voxel(uAdv, i);
+    bool open = meta.x > 0.5f;
+    bool nearEdge = open && (any(i <= 1u) || any(i + 2u >= d));
+    float3 ur = nearEdge ? up.xyz : (2.0f * up.xyz - ua.xyz);
+    float maxSpd = min(max(meta.z, 1.0f), sqrt(max(dot(ua.xyz, ua.xyz), dot(up.xyz, up.xyz))) + 0.15f);
+    float s2 = dot(ur, ur);
+    if (s2 > maxSpd * maxSpd) ur *= maxSpd * rsqrt(s2);
+    ur = py_walls(ur, i, d, meta.x > 0.5f);
+    dst.write(half4(float4(ur, max(0.0f, up.w))), i);
+}
+
+// --- 2. Downward Stokes settling for heavy dust/sand/ash ---
+kernel void ae_stokes_settle(constant FireBox &s [[buffer(0)]], constant float4 &meta [[buffer(1)]],
+                             Grid gasIn [[texture(0)]], Grid uIn [[texture(1)]], Skin shape [[texture(2)]],
+                             Output gasOut [[texture(3)]], Output uOut [[texture(4)]],
+                             uint3 i [[thread_position_in_grid]]) {
+    uint3 d = uint3(s.grid.xyz);
+    if (any(i >= d)) return;
+    if (shape.read(i).x > 0.99f) {
+        gasOut.write(half4(0.0h), i);
+        uOut.write(half4(0.0h), i);
+        return;
+    }
+    float vs = max(meta.w, 0.0f);
+    float dt = s.grid.w;
+    float4 g = voxel(gasIn, i);
+    float4 u = voxel(uIn, i);
+    float3 uv = (float3(i) + 0.5f) / float3(d);
+    float dy = (vs * dt) / max(s.span.y, 1e-5f);
+    float srcY = uv.y + dy;
+    bool open = meta.x > 0.5f;
+    bool blockedAbove = (i.y + 1u < d.y) && (shape.read(uint3(i.x, i.y + 1u, i.z)).x > 0.99f);
+    float settled = 0.0f;
+    if (blockedAbove) {
+        float cellFrac = saturate(dy * float(d.y));
+        settled = g.y * (1.0f - cellFrac);
+    } else if (srcY <= 1.0f) {
+        settled = field(gasIn, float3(uv.x, srcY, uv.z)).y;
+    } else if (!open) {
+        settled = field(gasIn, float3(uv.x, 1.0f, uv.z)).y * saturate(1.0f - (srcY - 1.0f) * float(d.y));
+    }
+    // Keep grains from leaking through the floor or a solid ledge below.
+    bool blockedBelow = (i.y == 0u) || (shape.read(uint3(i.x, i.y - 1u, i.z)).x > 0.99f);
+    if (blockedBelow) {
+        float cellFrac = saturate(dy * float(d.y));
+        settled = min(6.0f, settled + g.y * cellFrac * 0.65f);
+    }
+    g.y = max(0.0f, settled);
+    // Gentle particulate loading drag toward downward drift.
+    u.y -= dt * min(vs * 1.4f, 8.0f) * saturate(g.y * 0.35f);
+    u.xyz = py_walls(u.xyz, i, d, open);
+    gasOut.write(half4(g), i);
+    uOut.write(half4(u), i);
+}
+
+// --- 3. Moving obstacle solid fraction + v_solid = v + omega x r injection ---
+inline float3 py_rodrigues(float3 v, float3 rotVec) {
+    float ang = length(rotVec);
+    if (ang < 1e-6f) return v;
+    float3 k = rotVec / ang;
+    float c = cos(ang), sn = sin(ang);
+    return v * c + cross(k, v) * sn + k * (dot(k, v) * (1.0f - c));
+}
+
+kernel void ae_apply_moving_solids(constant FireBox &s [[buffer(0)]],
+                                   constant MovingObbSet &obs [[buffer(1)]],
+                                   Skin staticShape [[texture(0)]],
+                                   Grid uIn [[texture(1)]], Grid gasIn [[texture(2)]],
+                                   texture3d<float, access::write> dynShape [[texture(3)]],
+                                   Output uOut [[texture(4)]], Output gasOut [[texture(5)]],
+                                   texture3d<float, access::read> meshVel [[texture(6)]],
+                                   uint3 i [[thread_position_in_grid]]) {
+    uint3 d = uint3(s.grid.xyz);
+    if (any(i >= d)) return;
+    float4 sh = staticShape.read(i);
+    float4 u = voxel(uIn, i);
+    float4 g = voxel(gasIn, i);
+    if (sh.x > 0.99f && obs.meta.y == 0u) {
+        dynShape.write(sh, i);
+        uOut.write(half4(0.0h), i);
+        gasOut.write(half4(0.0h), i);
+        return;
+    }
+    float3 pitch = s.span.xyz / float3(d);
+    float3 p = s.lo.xyz + (float3(i) + 0.5f) * pitch;
+    float cell = max(pitch.x, max(pitch.y, pitch.z));
+    bool hit = false;
+    float3 vSol = float3(0.0f);
+    float3 vHalo = float3(0.0f);
+    float wHalo = 0.0f;
+    if (obs.meta.y != 0u && !is_null_texture(meshVel)) {
+        float4 mv = meshVel.read(i);
+        if (mv.w > 0.5f) {
+            hit = true;
+            vSol = mv.xyz;
+        }
+    }
+    uint n = min(obs.meta.x, 16u);
+    float t = s.clock.x;
+    for (uint k = 0u; k < n; ++k) {
+        MovingObb b = obs.box[k];
+        float dtRel = t - b.center.w;
+        float3 c = b.center.xyz + b.vel.xyz * dtRel;
+        float3 r = p - c;
+        float3 r0 = py_rodrigues(r, -b.omega.xyz * dtRel);
+        float3 q = float3(dot(b.r0.xyz, r0), dot(b.r1.xyz, r0), dot(b.r2.xyz, r0));
+        float3 out = max(abs(q) - b.halfExt.xyz, float3(0.0f));
+        float d2 = dot(out, out);
+        float3 vs = b.vel.xyz + cross(b.omega.xyz, r);
+        if (d2 <= 0.0f) {
+            hit = true;
+            vSol = vs;
+        } else if (!hit && d2 < cell * cell * 2.25f) {
+            float w = 1.0f - sqrt(d2) / (1.5f * cell);
+            if (w > wHalo) { wHalo = w; vHalo = vs; }
+        }
+    }
+    if (hit) {
+        float s2 = dot(vSol, vSol);
+        if (s2 > 625.0f) vSol *= 25.0f * rsqrt(s2);
+        dynShape.write(float4(1.0f, sh.y, sh.z, sh.w), i);
+        uOut.write(half4(float4(vSol, 0.0f)), i);
+        gasOut.write(half4(0.0h), i);
+        return;
+    }
+    if (sh.x > 0.99f) {
+        dynShape.write(sh, i);
+        uOut.write(half4(0.0h), i);
+        gasOut.write(half4(0.0h), i);
+        return;
+    }
+    if (wHalo > 0.0f) {
+        float s2 = dot(vHalo, vHalo);
+        if (s2 > 625.0f) vHalo *= 25.0f * rsqrt(s2);
+        u.xyz = mix(u.xyz, vHalo, 0.35f * wHalo);
+    }
+    dynShape.write(sh, i);
+    uOut.write(half4(u), i);
+    gasOut.write(half4(g), i);
+}
+
+// --- 4. Kim et al. (2008) C2-Smooth Band-Limited 3D Wavelet Noise Tile (64^3) ---
+inline float3 py_wn_hash3(int3 c, uint mask, uint salt) {
+    uint3 u = uint3(c) & mask;
+    uint h = u.x * 73856093u ^ u.y * 19349663u ^ u.z * 83492791u ^ salt;
+    uint3 k = uint3(h, h ^ 0x27d4eb2du, h ^ 0x165667b1u);
+    k ^= k >> 16u; k *= 0x7feb352du;
+    k ^= k >> 15u; k *= 0x846ca68bu;
+    k ^= k >> 16u;
+    return float3(k >> 8u) * 0x1p-23f - 1.0f;
+}
+
+// Periodic C2 quintic-interpolated 3D value noise on a power-of-two lattice.
+inline float3 py_wn_smooth(float3 uvw, uint period, uint salt) {
+    float3 p = uvw * float(period);
+    int3 i = int3(floor(p));
+    float3 f = p - float3(i);
+    float3 w = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
+    uint m = period - 1u;
+    float3 c000 = py_wn_hash3(i + int3(0,0,0), m, salt), c100 = py_wn_hash3(i + int3(1,0,0), m, salt);
+    float3 c010 = py_wn_hash3(i + int3(0,1,0), m, salt), c110 = py_wn_hash3(i + int3(1,1,0), m, salt);
+    float3 c001 = py_wn_hash3(i + int3(0,0,1), m, salt), c101 = py_wn_hash3(i + int3(1,0,1), m, salt);
+    float3 c011 = py_wn_hash3(i + int3(0,1,1), m, salt), c111 = py_wn_hash3(i + int3(1,1,1), m, salt);
+    float3 x00 = mix(c000, c100, w.x), x10 = mix(c010, c110, w.x);
+    float3 x01 = mix(c001, c101, w.x), x11 = mix(c011, c111, w.x);
+    return mix(mix(x00, x10, w.y), mix(x01, x11, w.y), w.z);
+}
+
+// Single-octave band-limited potential (8 cycles/tile minus 4-cycle residual,
+// 8 texels per wave so trilinear sampling and curl are silky-smooth with zero confetti).
+inline float3 py_wn_band(float3 uvw) {
+    return py_wn_smooth(uvw, 8u, 0x9e3779b9u) - 0.55f * py_wn_smooth(uvw, 4u, 0x517cc1b7u);
+}
+
+// Bakes divergence-free curl (RGB) + scalar band-limited wavelet noise (A) once at init.
+kernel void ae_bake_wavelet(texture3d<half, access::write> dst [[texture(0)]],
+                            uint3 i [[thread_position_in_grid]]) {
+    if (any(i >= 64u)) return;
+    float3 uvw = (float3(i) + 0.5f) * (1.0f / 64.0f);
+    const float e = 1.0f / 64.0f;
+    float3 px = py_wn_band(uvw + float3(e, 0, 0)) - py_wn_band(uvw - float3(e, 0, 0));
+    float3 py = py_wn_band(uvw + float3(0, e, 0)) - py_wn_band(uvw - float3(0, e, 0));
+    float3 pz = py_wn_band(uvw + float3(0, 0, e)) - py_wn_band(uvw - float3(0, 0, e));
+    // Scale to ~unit RMS divergence-free curl and ~[-1, 1] scalar.
+    float3 curl = float3(py.z - pz.y, pz.x - px.z, px.y - py.x) * 1.45f;
+    float sc = py_wn_band(uvw).x * 1.15f;
+    dst.write(half4(clamp(float4(curl, sc), float4(-2.5f), float4(2.5f))), i);
+}
+
+// Local missing-band kinetic energy estimate (Kim et al. 2008, Eq. 5-6) from
+// the 3D discrete high-pass velocity residual u - avg6(u) plus shear magnitude.
+inline float py_missing_energy(Grid u0, Grid u1, float3 uv, float ct, float3 h, float3 jet) {
+    float3 uc = mix(field(u0, uv).xyz, field(u1, uv).xyz, ct);
+    float3 xp = mix(field(u0, uv + float3(h.x, 0, 0)).xyz, field(u1, uv + float3(h.x, 0, 0)).xyz, ct);
+    float3 xm = mix(field(u0, uv - float3(h.x, 0, 0)).xyz, field(u1, uv - float3(h.x, 0, 0)).xyz, ct);
+    float3 yp = mix(field(u0, uv + float3(0, h.y, 0)).xyz, field(u1, uv + float3(0, h.y, 0)).xyz, ct);
+    float3 ym = mix(field(u0, uv - float3(0, h.y, 0)).xyz, field(u1, uv - float3(0, h.y, 0)).xyz, ct);
+    float3 zp = mix(field(u0, uv + float3(0, 0, h.z)).xyz, field(u1, uv + float3(0, 0, h.z)).xyz, ct);
+    float3 zm = mix(field(u0, uv - float3(0, 0, h.z)).xyz, field(u1, uv - float3(0, 0, h.z)).xyz, ct);
+    float3 hp = uc - (xp + xm + yp + ym + zp + zm) * (1.0f / 6.0f);
+    float3 dx = xp - xm, dy = yp - ym, dz = zp - zm;
+    float eBand = 0.5f * dot(hp, hp) + 0.035f * (dot(dx, dx) + dot(dy, dy) + dot(dz, dz));
+    float eRef = max(0.06f, 0.14f * dot(jet, jet));
+    return clamp(sqrt(eBand / eRef), 0.18f, 2.2f);
+}
+
+// 4 Kolmogorov-weighted (2^(-5/6 * k)) octaves of advected 3D wavelet curl (xyz) + scalar (w),
+// with Nyquist fade against the 2x refined voxel pitch h2 so sub-voxel bands never speckle.
+inline float4 py_wavelet_eval(texture3d<half, access::sample> wt, float3 xA, float3 xB,
+                              float w, float dr2, float baseLam, float h2, float seedO, float flameStretch) {
+    const float3x3 rot = float3x3(float3(0.80f, 0.60f, 0.0f),
+                                  float3(-0.36f, 0.48f, 0.80f),
+                                  float3(0.48f, -0.64f, 0.60f));
+    const float kw[4] = { 1.0f, 0.5612f, 0.3150f, 0.1768f };
+    // Stretch along +Y for sinuous licking vertical flame tongues; keep smoke rolls isotropic.
+    float3 aniso = float3(1.0f, mix(0.92f, 0.46f, flameStretch), 1.0f);
+    // Tile holds 8 smooth cycles, so 1 wave = baseLam * 0.125.
+    float3 pA = (xA * aniso) / max(baseLam, 1e-3f) + seedO;
+    float3 pB = (xB * aniso) / max(baseLam, 1e-3f) + seedO;
+    float4 acc = float4(0.0f);
+    float wave = baseLam * 0.125f;
+    for (int k = 0; k < 4; ++k) {
+        float nyq = smoothstep(2.2f * h2, 4.8f * h2, wave);
+        if (nyq > 0.005f) {
+            float4 sA = float4(wt.sample(py_wrap, pA, level(0.0f)));
+            float4 sB = float4(wt.sample(py_wrap, pB, level(0.0f)));
+            float corr = exp(-2.8f * dr2 / max(wave * wave, 1e-4f));
+            float vp = rsqrt(max(w * w + (1.0f - w) * (1.0f - w) + 2.0f * w * (1.0f - w) * corr, 0.25f));
+            acc += mix(sB, sA, w) * (kw[k] * vp * nyq);
+        }
+        pA = (rot * pA) * 2.03f + 0.173f;
+        pB = (rot * pB) * 2.03f + 0.173f;
+        wave *= 0.4926f;
+    }
+    return acc;
+}
+
+// --- 5. True HDR Planckian Blackbody (Wyman, Sloan & Shirley 2013 CIE 1931 2-deg) ---
+inline float3 py_cie_xyz(float nm) {
+    float x1 = (nm - 442.0f) * (nm < 442.0f ? 0.0624f : 0.0374f);
+    float x2 = (nm - 599.8f) * (nm < 599.8f ? 0.0264f : 0.0323f);
+    float x3 = (nm - 501.1f) * (nm < 501.1f ? 0.0490f : 0.0382f);
+    float y1 = (nm - 568.8f) * (nm < 568.8f ? 0.0213f : 0.0247f);
+    float y2 = (nm - 530.9f) * (nm < 530.9f ? 0.0613f : 0.0322f);
+    float z1 = (nm - 437.0f) * (nm < 437.0f ? 0.0845f : 0.0278f);
+    float z2 = (nm - 459.0f) * (nm < 459.0f ? 0.0385f : 0.0725f);
+    return float3(0.362f * exp(-0.5f * x1 * x1) + 1.056f * exp(-0.5f * x2 * x2) - 0.065f * exp(-0.5f * x3 * x3),
+                  0.821f * exp(-0.5f * y1 * y1) + 0.286f * exp(-0.5f * y2 * y2),
+                  1.217f * exp(-0.5f * z1 * z1) + 0.681f * exp(-0.5f * z2 * z2));
+}
+
+inline float3 py_planck_raw(float kelvin) {
+    float K = clamp(kelvin, 650.0f, 12000.0f);
+    float3 xyz = float3(0.0f);
+    for (int j = 0; j < 9; ++j) {
+        float nm = 420.0f + float(j) * 32.5f;
+        float um = nm * 0.001f;
+        float um2 = um * um;
+        float um5 = um2 * um2 * um;
+        float ex = min(14387.77f / (um * K), 80.0f);
+        float b = 1.0f / (um5 * max(exp(ex) - 1.0f, 1e-6f));
+        xyz += b * py_cie_xyz(nm);
+    }
+    float3 rgb = float3( 3.2404542f * xyz.x - 1.5371385f * xyz.y - 0.4985314f * xyz.z,
+                        -0.9692660f * xyz.x + 1.8760108f * xyz.y + 0.0415560f * xyz.z,
+                         0.0556434f * xyz.x - 0.2040259f * xyz.y + 1.0572252f * xyz.z);
+    return max(rgb, float3(0.0f));
+}
+
+// Exact Planckian chromaticity with cinema-range intensity scaling relative to peakK
+// so 1150 K crimson-rust soot -> 1750 K amber -> 2400 K gold -> peakK creamy white
+// all roll off smoothly inside AgX without clipping to flat lemon-yellow.
+inline float3 py_planck_flame(float kelvin, float peakK) {
+    const float3 luma = float3(0.2126f, 0.7152f, 0.0722f);
+    float3 raw = py_planck_raw(kelvin);
+    float y = dot(raw, luma);
+    if (y <= 1e-20f) return float3(0.0f);
+    float yRef = max(dot(py_planck_raw(peakK), luma), 1e-12f);
+    float3 chroma = raw / max(max(raw.r, raw.g), max(raw.b, 1e-20f));
+    float rel = pow(clamp(y / yRef, 0.0f, 4.0f), 0.46f);
+    return chroma * rel;
+}
+
+// Crisp flame -> glowing hot soot -> thick dark cooling smoke emission & optical depth.
+inline float4 py_combustion_emit(constant FireBox &s, float4 gasW, float heat, float rho,
+                                 float wScalar, float turb) {
+    float peakK = (s.solver.w >= 1200.0f) ? clamp(s.solver.w, 1200.0f, 8000.0f) : 3400.0f;
+    float fuel = gasW.z;
+    float vapor = gasW.x;
+    float o2def = gasW.w;
+    // Wrinkled stoichiometric reaction sheet + roaring incandescent core.
+    float phi = saturate(0.72f * vapor + 0.38f * o2def + 0.56f * fuel + 0.24f * turb * wScalar);
+    float r = 2.0f * phi - 1.0f;
+    float band = max(0.0f, 1.0f - r * r);
+    float ws = clamp(wScalar, -1.2f, 1.2f);
+    float sheet = smoothstep(0.04f, 0.38f, fuel * (0.45f + 0.90f * band) + 0.08f * turb * ws * saturate(fuel * 3.0f))
+                * smoothstep(0.18f, 0.62f, heat + 0.12f * ws * turb);
+    float core = smoothstep(0.28f, 0.85f, fuel) * smoothstep(0.62f, 1.35f, heat);
+    float flame = sheet * (0.48f + 1.25f * fuel) + core * 1.55f;
+    // Glowing hot-soot transition band right above the flame tips (deep amber -> crimson-rust).
+    float emberSoot = smoothstep(0.12f, 0.75f, rho) * smoothstep(0.30f, 0.88f, heat)
+                    * (1.0f - 0.60f * core) * clamp(0.72f + 0.38f * ws, 0.15f, 1.35f);
+    float tFlame = saturate(0.06f + 0.46f * saturate(heat * 0.62f) + 0.34f * saturate(fuel)
+                            + 0.24f * core + 0.10f * turb * ws);
+    float kFlame = mix(1300.0f, peakK, tFlame * tFlame * (1.30f - 0.30f * tFlame));
+    float kSoot = mix(1150.0f, min(1950.0f, peakK), saturate((heat - 0.28f) * 1.15f));
+    float3 em = s.power.xyz * (py_planck_flame(kFlame, peakK) * (flame * 4.8f)
+                             + py_planck_flame(kSoot, peakK) * (emberSoot * 0.85f));
+    float extraSig = (sheet * 0.32f + core * 0.22f) * max(0.28f * s.chemistry.y, 0.25f);
+    return float4(em, extraSig);
+}

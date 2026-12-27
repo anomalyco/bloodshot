@@ -121,6 +121,9 @@ static bool add_field(BsAetherUni *u,const BsObject *o,NSUInteger slot,char *err
 static bool add_exclude_box(BsAetherUni *u,const BsObject *o,char *err,size_t cap) {
     unsigned idx=(unsigned)u->gndRad.w;
     if (idx>=BS_EXCLUDE_BOX_MAX || !isfinite(o->cone.x) || o->cone.x<0.f ||
+        (o->cone.y!=0.f && o->cone.y!=1.f) ||
+        !isfinite(o->fuzz.x) || !isfinite(o->fuzz.y) || !isfinite(o->fuzz.z) ||
+        !isfinite(o->surface.x) || !isfinite(o->surface.y) || !isfinite(o->surface.z) ||
         !isfinite(o->base.x) || !isfinite(o->base.y) || !isfinite(o->base.z) ||
         simd_reduce_min(o->base.xyz)<=0.f) {
         bs_err_set(err,cap,"Scene3D expects up to 16 volume exclusion boxes with positive half sizes and nonnegative feather");
@@ -171,18 +174,55 @@ static bool dense_safe(const BsFireBox *box,unsigned flags,unsigned anchors,char
     return true;
 }
 
-// Append fluid-obstacle poses to the checkpoint key and rank the top 8 finite
-// lights contributing to the plume box.
+// Per-plume HDR emission scale so RGBA16F (max 65504) never clips ultra-bright
+// fire cores above radiance ~1000, while leaving ordinary plumes bit-identical (1.0).
+static inline float bs_plume_em_scale(const BsObject *source,unsigned sflags,bool coupled) {
+    if (coupled || (sflags & BsPlumeSteamOnly)) return 1.0f;
+    float peak=simd_reduce_max(source->emit.xyz);
+    return peak>1000.0f ? (peak/1000.0f) : 1.0f;
+}
+
+// Append fluid-obstacle poses and solid VolumeExcludeBox records to the checkpoint
+// key, collect moving solid OBBs, and rank the top 8 finite lights.
 static void collect_plume_key_and_lights(const BsTrace *frame,const BsObject *objects,
-                                         BsFireBox *box,NSMutableData *key) {
+                                         BsFireBox *box,float age,float shutter,
+                                         BsMovingObbSet *moving,NSMutableData *key) {
+    memset(moving,0,sizeof(*moving));
     float ranked[8]={0};
     for (NSUInteger j=0;j<frame->count;++j) {
         const BsObject *o=objects+j;
-        if (o->finish.w==BS_DRAW_INSTANCE && o->closeX.w>0) {
+        if (o->finish.w==BS_DRAW_PLUME && o->detail.x==BS_PLUME_EXCLUDE_BOX && o->cone.y>0.5f) {
+            [key appendBytes:&o->x length:sizeof(simd_float4)*4];
+            [key appendBytes:&o->base length:sizeof(simd_float4)];
+            bool isMov=(simd_length_squared(o->fuzz.xyz)>0.f || simd_length_squared(o->surface.xyz)>0.f);
+            if (isMov && moving->meta.x<BS_EXCLUDE_BOX_MAX) {
+                simd_float3 cx=o->x.xyz, cy=o->y.xyz, cz=o->z.xyz;
+                float sx=simd_length(cx), sy=simd_length(cy), sz=simd_length(cz);
+                simd_float3x3 R={ .columns={ cx/sx, cy/sy, cz/sz } };
+                simd_float3x3 invR=simd_inverse(R);
+                BsMovingObb mb={
+                    .r0=simd_make_float4(invR.columns[0].x,invR.columns[1].x,invR.columns[2].x,0.f),
+                    .r1=simd_make_float4(invR.columns[0].y,invR.columns[1].y,invR.columns[2].y,0.f),
+                    .r2=simd_make_float4(invR.columns[0].z,invR.columns[1].z,invR.columns[2].z,0.f),
+                    .center=simd_make_float4(o->origin.xyz,fmaxf(0.f,age)),
+                    .halfExt=simd_make_float4(o->base.x*sx,o->base.y*sy,o->base.z*sz,0.f),
+                    .vel=simd_make_float4(o->fuzz.xyz,0.f),
+                    .omega=simd_make_float4(o->surface.xyz,0.f),
+                };
+                moving->box[moving->meta.x++]=mb;
+                float tRef=mb.center.w;
+                [key appendBytes:&mb.vel length:sizeof(simd_float4)*2];
+                [key appendBytes:&tRef length:sizeof(tRef)];
+            }
+        } else if (o->finish.w==BS_DRAW_INSTANCE && o->closeX.w>0) {
             [key appendBytes:&o->x length:sizeof(simd_float4)*4];
             simd_float2 flags=simd_make_float2(o->closeX.w,o->closeOrigin.w);
             [key appendBytes:&flags length:sizeof(flags)];
             [key appendBytes:&o->span length:sizeof(o->span)];
+            if (o->closeOrigin.w>0 || (o->span.y&BsTwoPoses)) {
+                [key appendBytes:&o->closeX length:sizeof(simd_float4)*4];
+                [key appendBytes:&shutter length:sizeof(float)];
+            }
         } else if (o->finish.w>0 && o->finish.w!=BS_DRAW_DIRECTIONAL && o->lamp.x>0) {
             // Keep the strongest contributors, not just the current winner.
             // A stroke can be brighter than a lamp for a single exposure.
@@ -295,9 +335,12 @@ static void fill_aether_uni(BsAetherUni *u,const BsTrace *frame,const BsObject *
         u->pt1Flux.z=(fields->micro.x>0 && other) ? 2 : 1;
         u->skyRad=simd_make_float4(horiz+(impact ? frame->domeUpper : frame->domeMean),dp);
         u->gndRad=simd_make_float4(zen,fields->gndRad.w);
-    } else if (shutter == 0.0f) {
-        // Both shutter halves of `volume` are identical; raymarch skips the second slice fetch.
-        u->sunRad.w = 1.0f;
+    } else {
+        u->pt0Flux.w = (box->sky.w > 1.0f) ? box->sky.w : 1.0f;
+        if (shutter == 0.0f) {
+            // Both shutter halves of `volume` are identical; raymarch skips the second slice fetch.
+            u->sunRad.w = 1.0f;
+        }
     }
 }
 
@@ -335,12 +378,26 @@ static bool validate_plume(const BsObject *source,const BsAetherUni *fields,bool
         }
         sflags |= BsPlumeCoupled|BsPlumeSteamOnly;
     }
-    if (!isfinite(curlDetail) || curlDetail<0.f || curlDetail>3.f || (curlDetail>0.f && !(sflags & BS_PLUME_WORLEY_CAULI))) {
-        bs_err_set(err,cap,"Scene3D plume curl_detail must be in [0, 3] and requires solver.worley_cauli");
+    if (!isfinite(curlDetail) || curlDetail<0.f || curlDetail>3.f ||
+        (curlDetail>0.f && !(sflags & (BS_PLUME_WORLEY_CAULI | BS_PLUME_WAVELET_TURB)))) {
+        bs_err_set(err,cap,"Scene3D plume curl_detail must be in [0, 3] and requires solver.worley_cauli or solver.wavelet_turb");
         return false;
     }
-    if (rmode==BS_PLUME_RENDER_LEGACY && (sflags & (BS_PLUME_WORLEY_CAULI | BS_PLUME_STEAM_ONLY))) {
-        bs_err_set(err,cap,"Scene3D plume worley_cauli and steam_only require a non-legacy render mode");
+    if (rmode==BS_PLUME_RENDER_LEGACY && (sflags & (BS_PLUME_WORLEY_CAULI | BS_PLUME_WAVELET_TURB | BS_PLUME_STEAM_ONLY))) {
+        bs_err_set(err,cap,"Scene3D plume worley_cauli, wavelet_turb and steam_only require a non-legacy render mode");
+        return false;
+    }
+    float settle=source->fuzz.w, expand=source->surface.x, tempK=source->surface.y;
+    if (!isfinite(settle) || settle<0.f || settle>20.f) {
+        bs_err_set(err,cap,"Scene3D plume settling_speed must be in [0, 20]");
+        return false;
+    }
+    if (!isfinite(expand) || expand<0.f || expand>4.f) {
+        bs_err_set(err,cap,"Scene3D plume expansion must be in [0, 4]");
+        return false;
+    }
+    if (!isfinite(tempK) || (tempK!=0.f && (tempK<1200.f || tempK>8000.f))) {
+        bs_err_set(err,cap,"Scene3D plume flame_temp_k must be 0 or in [1200, 8000]");
         return false;
     }
     if (!isfinite(dropletUm) || (dropletUm!=0.f && (dropletUm<2.f || dropletUm>200.f))) {

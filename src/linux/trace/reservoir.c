@@ -2,6 +2,7 @@
 // COORDINATES rather than a light evaluated at the wrong position. Recompute
 // BRDF, Jacobian, emitter falloff and MIS weight at the actual path vertex.
 #include "reservoir.h"
+#include "probes.h"
 
 typedef struct {
   Exposure *e;
@@ -45,7 +46,7 @@ static void seed_row(void *ptr,unsigned y) {
     if (m->medium.w>1 || m->finish.w>0 || (!m->pbr.y && peak(m->emit.xyz)>0)) continue;
     Surface s=pt_surface(w,h,r,.5f,2*h.t*lens.slope/e->height,(Axes){lens.right,lens.up,lens.fwd},false,true);
     Lobes l=pt_finish(m,&s,-r.d);
-    if (w->c[BS_CAM_PROBE_ITERS] && l.ps>0) l.ps=1-l.pc;
+    if (w->c[BS_CAM_PROBE_ITERS] && l.ps>0) l.ps=lerp(l.ps,1-l.pc,pt_probe_weight(w->c,s.p,s.frame.z));
     unsigned pixel=y*e->width+x;
     for (unsigned pass=0;pass<e->fields;pass++) {
       Reservoir *entry=&e->di[pass*e->width*e->height+pixel];

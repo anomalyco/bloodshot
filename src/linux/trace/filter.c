@@ -37,7 +37,7 @@ static float protect(V4 center,bool edge,float rough,float budget) {
   return keep*sat((budget-1)/3);
 }
 // Specialise the two footprints outside the tap loop.
-static __attribute__((always_inline)) inline void smooth_pixel(Filter *f,unsigned y,int x,bool edge) {
+static __attribute__((always_inline)) inline void smooth_pixel(Filter *f,unsigned y,int x,bool edge,float cov_scale) {
   const Exposure *e=f->e;
   int width=e->width,height=e->height,step=1<<f->pass;
   const float *c=e->world->c;
@@ -45,7 +45,7 @@ static __attribute__((always_inline)) inline void smooth_pixel(Filter *f,unsigne
   unsigned p=y*width+x;
   Guide g=e->guide[p];
   V4 center=f->from[p];
-  float coverage=!c[BS_CAM_HISTORY_COUNT] && f->pass+1==c[BS_CAM_DENOISE_PASSES] ? sat(c[BS_CAM_IN_COVERAGE_FILTER]) : 0;
+  float coverage=!c[BS_CAM_HISTORY_COUNT] && f->pass+1==c[BS_CAM_DENOISE_PASSES] ? sat(c[BS_CAM_IN_COVERAGE_FILTER])*cov_scale : 0;
   if ((edge && !coverage) || (g.rough<0 && f->pass>=2 && !coverage)) {
     f->to[p]=center; return;
   }
@@ -54,7 +54,7 @@ static __attribute__((always_inline)) inline void smooth_pixel(Filter *f,unsigne
   bool ring=edge && x>=3 && x+3<width && y>=3 && (int)y+3<height;
   V sum=rgb(0);
   float mass=0,variance=0,self=0;
-  V gt=edge ? g.tint : vmax(g.tint,rgb(1.e-4f));
+  V gt=edge ? rgb(1) : vmax(g.tint,rgb(1.e-4f));
   V ref=edge ? center.xyz : center.xyz/gt;
   float clum=lum(center.xyz),cw=hi(0,center.w);
   float cscale=edge ? 1 : hi(.01f,lum(g.tint));
@@ -63,7 +63,8 @@ static __attribute__((always_inline)) inline void smooth_pixel(Filter *f,unsigne
   float ring_v0=ring ? sq(.16f+.18f*clum) : 0;
   float phi_n2=sq(c[BS_CAM_PHI_N]),phi_z_step=c[BS_CAM_PHI_Z]*step;
   bool use_lobe=!edge && !(e->control&Wide) && g.rough>=0 && g.rough<.5f && g.second>0;
-  float d2_unit=use_lobe ? sq(step*2*e->lens.slope*g.z/height) : 0;
+  float slope=c[BS_CAM_CLOSE_TAN_HALF_FOV]>0 ? .5f*(c[BS_CAM_TAN_HALF_FOV]+c[BS_CAM_CLOSE_TAN_HALF_FOV]) : c[BS_CAM_TAN_HALF_FOV];
+  float d2_unit=use_lobe ? sq(step*2*slope*g.z/height) : 0;
   float c2=use_lobe ? sq(g.second*sq(g.rough)) : 0,c2_hi=hi(1.e-12f,c2),c2_lim=19*c2;
   V4 win[49];
   float l2[49];
@@ -160,9 +161,19 @@ static void smooth_row(void *ptr,unsigned y) {
   Filter *f=ptr;
   unsigned width=f->e->width;
   const Guide *g=f->e->guide+y*width;
+  const float *c=f->e->world->c;
+  bool last_cov=!c[BS_CAM_HISTORY_COUNT] && f->pass+1==c[BS_CAM_DENOISE_PASSES] && c[BS_CAM_IN_COVERAGE_FILTER]>0;
+  float slope=c[BS_CAM_CLOSE_TAN_HALF_FOV]>0 ? .5f*(c[BS_CAM_TAN_HALF_FOV]+c[BS_CAM_CLOSE_TAN_HALF_FOV]) : c[BS_CAM_TAN_HALF_FOV];
+  float lr=c[BS_CAM_CLOSE_TAN_HALF_FOV]>0 ? .5f*(c[BS_CAM_LENS_RADIUS]+c[BS_CAM_CLOSE_LENS_RADIUS]) : c[BS_CAM_LENS_RADIUS];
+  float pupil=(last_cov && slope>0 && !(f->e->control&Wide)) ? lr*f->e->height/(2*slope) : 0;
+  float inv_focus=c[BS_CAM_CLOSE_TAN_HALF_FOV]>0 ? .5f*(1/c[BS_CAM_FOCUS]+1/c[BS_CAM_CLOSE_FOCUS]) : 1/c[BS_CAM_FOCUS];
   for (unsigned x=0;x<width;x++) {
-    if (g[x].id==UINT32_MAX-1) smooth_pixel(f,y,x,true);
-    else smooth_pixel(f,y,x,false);
+    if (g[x].id==UINT32_MAX-1) { smooth_pixel(f,y,x,true,1.f); continue; }
+    if (pupil>0 && g[x].id!=UINT32_MAX) {
+      float blur=smooth(.45f,2.4f,pupil*fabsf(1/hi(.0001f,g[x].z)-inv_focus));
+      if (blur>0) { smooth_pixel(f,y,x,true,blur); continue; }
+    }
+    smooth_pixel(f,y,x,false,1.f);
   }
 }
 void pt_filter(const Exposure *e,V4 *tmp) {

@@ -414,9 +414,9 @@ Response fire_sample(World scene,device const Object *objects,device const MapBa
 // inverse PDF. A common random rotation preserves each marginal.
 Response fire_incident(World scene,device const Object *objects,device const MapBank &bank,
                         constant Camera &cam,ThermalGrid hot,constant CryoSet &cold,device const CoalLight *lights,
-                        float3 pos,float3 v,Lobes m,float3 u,float time,uint2 seed,bool last,bool coupled) {
+                        float3 pos,float3 v,Lobes m,float3 u,float time,uint2 seed,bool last,uint strata) {
     Response sum={float3(0),float3(0),0};
-    uint count=coupled ? 8u : 1u;
+    uint count=max(strata,1u);
     [[unroll(1)]] for (uint j=0;j<count;++j) {
         float3 s=float3((u.x+float(j))/float(count),fract(u.yz+float(j)*float2(.618034f,.414214f)));
         Response f=fire_sample(scene,objects,bank,cam,hot,cold,lights,pos,v,m,s,time,seed+17u*j,last);

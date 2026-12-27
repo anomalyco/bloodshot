@@ -313,7 +313,8 @@ static bool material_validate(const Material *m, char *reason, size_t cap) {
   if (kind==BS_DRAW_PLUME) {
     if (m->detail.x==BS_PLUME_EXCLUDE_BOX)
       return mat_fail(reason,cap,"Scene3D volume exclusion boxes require the Metal backend");
-    if (m->scatter.x!=0 || m->scatter.y!=0 || m->scatter.z!=0 || m->scatter.w!=0)
+    if (m->scatter.x!=0 || m->scatter.y!=0 || m->scatter.z!=0 || m->scatter.w!=0 ||
+        (m->detail.x>0 && (m->fuzz.w!=0 || m->surface.x!=0 || m->surface.y!=0)))
       return mat_fail(reason,cap,"Scene3D plume extended solver/render/curl/droplet fields require the Metal backend");
     if (!finite3(m->media.xyz) || !isfinite(m->media.w) ||
         v_min3(m->media.xyz)<0.f || peak(m->media.xyz)>0.999f ||
@@ -606,6 +607,42 @@ const char *pt_world(World *w,Scene *s,const float *c) {
   }
   if (!pt_build(&w->tree,boxes,count)) goto oom;
   free(boxes);
+  if (total>0 && !w->stellar && w->light_count>1) {
+    unsigned sun=w->light_count,n_sun=0;
+    bool has_dir=false;
+    for (unsigned j=0;j<w->light_count;j++) {
+      const Object *o=w->objects+w->lights[j];
+      if (o->m.finish.w==BS_DRAW_DIRECTIONAL && o->pmf>0) {
+        has_dir=true;
+        if (o->m.cone.x>0.9995f) { sun=j; n_sun++; }
+      }
+    }
+    // Put finite emitters in the same sqrt(irradiance) units as a directional
+    // light so a large, dim, distant panel does not starve the sun (unbiased).
+    if (has_dir) {
+      V target=load3(c+BS_CAM_TARGET_X);
+      double scaled=0;
+      for (unsigned j=0;j<w->light_count;j++) {
+        Object *o=w->objects+w->lights[j];
+        if (o->m.finish.w!=BS_DRAW_DIRECTIONAL) {
+          float dist=hi(1.e-6f,hi(sqrtf(o->area),norm(o->m.origin.xyz-target)));
+          o->pmf/=dist;
+        }
+        scaled+=o->pmf;
+      }
+      total=scaled;
+    }
+    // Keep a single small directional sun from being starved by intense local
+    // lights (matches MetalRT; unbiased because sampling and MIS read o->pmf).
+    if (n_sun==1 && total>0) {
+      Object *so=w->objects+w->lights[sun];
+      double rest=total-so->pmf,floor_w=rest*(0.35/0.65);
+      if (rest>0 && so->pmf<floor_w) {
+        so->pmf=(float)floor_w;
+        total=rest+so->pmf;
+      }
+    }
+  }
   if (total>0) {
     float sum=0;
     for (unsigned j=0;j<w->light_count;j++) {

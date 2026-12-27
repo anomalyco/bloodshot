@@ -495,7 +495,8 @@
                         seen++;
                     }
                     device const CoalLight *pe = reinterpret_cast<device const CoalLight *>(bank.plumeEmbers) + pt->slot[pick].meta.y;
-                    Response f=fire_incident(scene,objects,bank,cam,bank.plumeTex[pick*kPlumeTexPerSlot],cold,pe,origin,v,m,z,time,airKey+43,last,false);
+                    uint fStrata = ((uint(pt->slot[pick].mode.y) & 2048u) != 0u && !depth) ? 4u : 1u;
+                    Response f=fire_incident(scene,objects,bank,cam,bank.plumeTex[pick*kPlumeTexPerSlot],cold,pe,origin,v,m,z,time,airKey+43,last,fStrata);
                     float scale = float(nEmit) * (1 - water);
                     if (!depth) {
                         result.diffuse+=weight*f.diffuse*scale;
@@ -505,7 +506,9 @@
             } else if (!((uint(aether.mode.y) & 32u) != 0u && aether.mode.x > 0.5f && int(aether.mode.x + 0.5f) != 2 &&
                          int(aether.mode.x + 0.5f) != 5)) {
                 float3 z=nested(net.c,salt+0x46d2fu,s).xyz;
-                Response f=fire_incident(scene,objects,bank,cam,hot,cold,embers,origin,v,m,z,time,airKey+43,last,(uint(aether.mode.y)&64u)!=0);
+                uint fFlags = uint(aether.mode.y);
+                uint fStrata = (fFlags & 64u) != 0u ? 8u : (((fFlags & 2048u) != 0u && !depth) ? 4u : 1u);
+                Response f=fire_incident(scene,objects,bank,cam,hot,cold,embers,origin,v,m,z,time,airKey+43,last,fStrata);
                 if (!depth) {
                     result.diffuse+=weight*f.diffuse*(1-water);
                     result.glossy+=weight*f.gloss*(1-water);

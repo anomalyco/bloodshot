@@ -235,22 +235,38 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
         uint3 sz = uint3(s.grid.xyz) / 4u;
         uint3 tiles = (sz + 5u) / 6u;
         uint begin = sz.x * sz.y * sz.z;
-        float soft2 = max(cell * cell * 18.0f, 0.004f * maxD * maxD);
+        bool comb = (uint(au.mode.y) & 2048u) != 0u;
+        float soft2 = comb ? max(cell * cell * 6.0f, 0.0012f * maxD * maxD)
+                           : max(cell * cell * 18.0f, 0.004f * maxD * maxD);
+        // CoalLight.power is radiant intensity (integral of emission dV, W/sr);
+        // the single 1/(4*pi) isotropic phase factor is applied to hotS/fwdL below.
         for (uint j = 0; j < tiles.x * tiles.y * tiles.z; j++) {
             CoalLight src = lights[begin + j];
             if (src.power.w < 1e-5f) continue;
             float3 dl = src.center.xyz - p;
             float d2 = dot(dl, dl), dist = sqrt(max(d2, 1e-6f));
             float3 ld = dl / dist;
-            float trC = exp(-ae_cone_tau(dMip, s, p, ld, dist));
-            float3 e = src.power.xyz * (w0 / (4.0f * 3.14159265f * (d2 + src.center.w + soft2)));
+            float tauC = ae_cone_tau(dMip, s, p, ld, dist);
+            float trC = exp(-tauC);
+            float invD2 = 1.0f / (d2 + src.center.w + soft2);
+            float3 e = src.power.xyz * (w0 * invD2);
             float ey = dot(e, luma);
             hotL += e * trC; L1 += ld * (ey * trC);
+            if (mode == 2) {
+                // Multi-octave warm-shifted internal firelight scattering through dense soot.
+                float3 trSub = max(exp(-tauC * float3(0.28f, 0.36f, 0.48f)) - trC, float3(0.0f)) * (comb ? 0.55f : 0.22f)
+                             + max(exp(-tauC * float3(0.11f, 0.16f, 0.26f)) - trC, float3(0.0f)) * (comb ? 0.20f : 0.06f);
+                float3 wSub = comb ? (w0 * (0.50f + 0.50f * w0)) : (w0 * w0);
+                fwdL += src.power.xyz * (wSub * trSub * invD2);
+            }
             sumE += ey; sumT += ey * trC;
         }
     }
-    float3 cool = 0.5f * w0 * (au.skyRad.rgb * openSky + au.gndRad.rgb * openDn);
-    float3 hotS = hotL * (1.0f / 12.5663706f);
+    float invEm = (!steamOnly && s.sky.w > 1.0f) ? (1.0f / s.sky.w) : 1.0f;
+    float3 cool = 0.5f * w0 * (au.skyRad.rgb * openSky + au.gndRad.rgb * openDn) * invEm;
+    float3 hotS = hotL * (invEm / 12.5663706f);
+    fwdL *= invEm;
+    L1 *= invEm;
     float W = 1.0f - exp(-sig * cell);
     if (mode == 2) {
         // A first moment of attenuated light cancels out for opposed sources.

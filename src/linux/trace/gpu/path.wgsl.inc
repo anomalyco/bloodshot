@@ -19,37 +19,7 @@ fn filterGlossyAlpha(prev:f32,lobeAlpha:f32,fg:f32)->f32 {
     let k=fg/(fg+1.);
     return max(prev,clamp(lobeAlpha*k,0.,1.));
 }
-fn analyticFog(origin:vec3f,dir:vec3f,tHit:f32)->vec4f {
-    let density=cam.fog0.x;let falloff=cam.fog0.y;let baseY=cam.fog0.z;let t0=max(0.,cam.fog0.w);
-    let maxOp=cam.fog1.w;
-    if(density<=0. || maxOp<=0. || tHit<=t0) {return vec4f(0);}
-    let len=tHit-t0;
-    var tau=density*len;
-    if(falloff>0.) {
-        let u0=-falloff*(origin.y+t0*dir.y-baseY);
-        let u1=-falloff*(origin.y+tHit*dir.y-baseY);
-        let um=max(u0,u1);
-        if(um<-80.) {return vec4f(0);}
-        let du=abs(u0-u1);
-        let phi=select((1.-exp(-min(du,80.)))/max(du,1.e-4),1.-.5*du+du*du*(1./6.),du<1.e-4);
-        tau=select(density*len*exp(min(um,80.))*phi,1.e30,um>80.);
-    }
-    let op=select(min(maxOp,1.-exp(-max(0.,tau))),maxOp,tau>80.);
-    if(op<=0.) {return vec4f(0);}
-    var inscatter=cam.fog1.xyz;
-    if(cam.fogSunInscatter>0.) {
-        let g=cam.fogAnisotropy;let g2=g*g;
-        for(var j=0u;j<cam.lights;j++) {
-            let lm=objects[objects[j].light];
-            if(lm.finish.w!=6.) {continue;}
-            let mu=dot(dir,unit(-lm.z.xyz));
-            let denom=max(1.e-4,1.+g2-2.*g*mu);
-            let hg=(1.-g2)/(4.*pi*denom*sqrt(denom));
-            inscatter+=lm.emit.xyz*(cam.fogSunInscatter*hg);
-        }
-    }
-    return vec4f(inscatter,op);
-}
+
 fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
     var sample=Sample(vec3f(0),none,vec4f(0,0,0,60000),vec4f(1,1,1,-1),0.,0.);
     var r=primary(lens0,p,n);
@@ -67,6 +37,9 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
     var lambda=0.;
     var caustic=false;
     var receiver=false;
+    var fogPath=true;
+    var fogDist=0.;
+    var fogOp=0.;
     let maxDepth=u32(cam.quality.y);
     for(var depth=0u;depth<=maxDepth;depth++) {
         let terminal=depth==maxDepth;
@@ -84,7 +57,7 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
         }
         if((hasLocal && cam.mists!=0u) ||
            (hasPane && cam.panes!=0u && hit.id!=none && objects[hit.id].finish.w==-4.)) {
-            let tail=panes(Segment(r,hit,mask,weight,sample.light,pdf),time,n,depth,spread,fireShare,inside==none);
+            let tail=panes(Segment(r,hit,mask,weight,sample.light,pdf),time,n,depth,spread,fireShare,inside==none,fogDist,fogOp);
             r=tail.r;
             hit=tail.h;
             mask=tail.mask;
@@ -108,11 +81,16 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
         if(depth==0u) {
             if(sample.id!=paneImage) {sample.id=hit.id;}
             sample.normalZ.w=hit.t*dot(r.d,lens0.axes[2]);
-            if(hasLocal && inside==none && cam.fog0.x>0.) {
-                let fog=analyticFog(r.o,r.d,hit.t);
-                if(fog.w>0.) {sample.light+=weight*(fog.w*fog.xyz);weight*=1.-fog.w;}
-            }
         } else if(depth==1u) {sample.second=hit.t;}
+        if(hasLocal && !terminal && fogPath && inside==none && cam.fog0.x>0.) {
+            let fog=analyticFog(r.o,r.d,hit.t,fogDist,fogOp);
+            if(fog.w>0.) {
+                sample.light+=weight*(fog.w*fog.xyz);
+                weight*=1.-fog.w;
+                fogOp=min(cam.fog1.w,fogOp+(1.-fogOp)*fog.w);
+            }
+            fogDist+=hit.t;
+        }
         let m=objects[hit.id];
         if(hasGlass && inside!=none) {
             let medium=objects[inside];
@@ -163,6 +141,7 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
                 width+=flight*spread;spread=max(spread,.35);
                 if(fg>0.) {minAlpha=filterGlossyAlpha(minAlpha,.35,fg);}
                 lastGloss=vec3f(0);
+                fogPath=false;
                 r=Ray(r.o+flight*r.d,dir);
                 pdf=0.;
                 mask=4u;
@@ -377,12 +356,16 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
             water=s.water*dielectric(ci,1./1.333,transmitted(ci,1.333));
         }
         var cached=vec3f(0);
+        var probeW=0.;
         if(hasGrid && cam.cells!=0u) {
-            if(l.ps>0.) {l.ps=1.-l.pc;}
-            cached=diffuseAlbedo(l)*indirect(s,l,u32(cam.probes.w)-1u);
+            probeW=probeWeight(s.point,s.axes[2]);
+            if(probeW>0.) {
+                if(l.ps>0.) {l.ps=mix(l.ps,1.-l.pc,probeW);}
+                cached=diffuseAlbedo(l)*indirect(s,l,u32(cam.probes.w)-1u)*probeW;
+            }
         }
         let hasDirect=cam.lights!=0u || cam.envP>0.;
-        let finalMis=depth>0u && depth+1u==maxDepth && hasDirect && (l.ps+l.pc)>0. && !(hasGrid && cam.cells!=0u) && !hasFire;
+        let finalMis=depth>0u && depth+1u==maxDepth && hasDirect && (l.ps+l.pc)>0. && probeW<1. && !hasFire;
         let last=depth+1u==maxDepth && !finalMis;
         var sun=vec3f(0);
         if(hasDirect) {sun=direct(s,l,n,key,time,last,p,hit.t);}
@@ -401,7 +384,7 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
             residual=(residual-chance)/(1.-chance);
             weight*=(1.-water)/(1.-chance);
         }
-        if(hasGrid && cam.cells!=0u && l.ps==0.) {break;}
+        if(probeW>=1. && l.ps==0.) {break;}
         receiver=depth==0u;
         let z=draw(n,key+10u);
         let d=scatter(l,n,key,z,s.axes);
@@ -411,7 +394,7 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
         var f=evaluate(l,d,s.axes);
         pdf=f.pdf;
         if(!(pdf>1.e-9)) {break;}
-        if(hasGrid && cam.cells!=0u) {f.matte=vec3f(0);}
+        if(probeW>0.) {f.matte*=1.-probeW;}
         if(hasFire) {fireShare=fireCone(l,s,-r.d,d)*f.spec/max(vec3f(1.e-12),f.matte+f.spec);}
         let total=f.matte+f.spec;
         lastGloss=f.spec/max(vec3f(1.e-10),total);
@@ -423,6 +406,7 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
             weight/=survive;
         }
         let br=select(select(1.,sq(s.rough),z<l.ps+l.pc),l.gloss,z<l.pc);
+        fogPath=fogPath && z<l.ps+l.pc && br<.25;
         spread=max(spread,.32*br);
         if(fg>0.) {minAlpha=filterGlossyAlpha(minAlpha,br,fg);}
         if(hasFiber && l.fiber) {
@@ -488,8 +472,12 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
         } else if(cam.quality.z>0. && cam.history.y==0. && s.id!=paneImage) {
             // Online mean over the footprint, persistent across batches.
             // As on the host, reflected pane rays hold the current mean.
-            let tint=pixel.tintRough.xyz;
-            pixel.tintRough=vec4f(tint+(s.tintRough.xyz-tint)*(1./f32(j+1u)),pixel.tintRough.w);
+            let inv=1./f32(j+1u);
+            pixel.normalZ+=(s.normalZ-pixel.normalZ)*inv;
+            pixel.tintRough+=(s.tintRough-pixel.tintRough)*inv;
+            if(s.second>0.) {
+                pixel.second=select(pixel.second+(s.second-pixel.second)*inv,s.second,pixel.second<=0.);
+            }
         }
         if(cam.limits.x>0. && peak(s.light)>pixel.third) {
             var v=s.light;

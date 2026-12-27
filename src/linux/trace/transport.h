@@ -130,7 +130,8 @@ float pt_light_pdf(const World *w,const Object *o,Ray r,float dist);
 bool pt_glint(const World *w,Ray r,float time,Net n,unsigned depth,uint32_t mask,
               float width,float pitch,V *value);
 Hit pt_panes(const World *w,Hit h,Ray *r,float time,Net n,unsigned depth,float pitch,
-             uint32_t *mask,V *weight,V *sum,float *pdf,V share,bool exterior);
+             uint32_t *mask,V *weight,V *sum,float *pdf,V share,bool exterior,
+             float fog_dist,float fog_op);
 V pt_escaped_direct(const World *w,V d,float pdf);
 V pt_escaped(const World *w,V d,float pdf,const float *bg);
 V pt_emitted(const World *w,const Object *o,V p,V outgoing);

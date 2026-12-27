@@ -65,6 +65,10 @@ static V scatter(const World *w,Ray ray,Chord chord,unsigned seed) {
       flux*=pt_visibility_from(w,p,direction,distance,uniform(key+k),0,ignore);
       if (peak(flux)<=0) continue;
       unsigned path=hash32(key+k+0x321a);
+      if (w->mists) {
+        flux*=pt_mist_trans(w,ray,t,.5f,uniform(path^0x51a7u));
+        if (peak(flux)<=0) continue;
+      }
       float eye=pt_air(c,ray.o,ray.d,t,path);
       float mass=c[BS_CAM_AIR_SIGMA_S]*pt_density(c,p)*eye*jac/n;
       float through=pt_air(c,p,direction,distance,path^0x36184du);

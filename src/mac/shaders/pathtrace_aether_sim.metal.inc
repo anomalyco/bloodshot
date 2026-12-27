@@ -110,9 +110,9 @@ kernel void ae_bake_worley(texture3d<float, access::write> dst [[texture(0)]], u
 }
 
 // 1. Open-boundary velocity clamp & 4-level Geometric V-Cycle Multigrid
-inline float3 ae_walls(float3 v, uint3 i, uint3 d, bool open) {
+inline float3 ae_walls(float3 v, uint3 i, uint3 d, bool open, bool capTop = false) {
     if (open) {
-        if (i.y == 0u) v.y = max(v.y, 0.0f); // solid floor only; sides & top vent freely!
+        if (i.y == 0u || (capTop && i.y + 1u == d.y)) v.y = max(v.y, 0.0f); // solid floor; optional no-downdraft top
         return v;
     }
     return select(v, float3(0.0f), (i == 0u) | (i + 1u == d));
@@ -120,7 +120,7 @@ inline float3 ae_walls(float3 v, uint3 i, uint3 d, bool open) {
 
 inline float ae_samp_u(Grid u, Skin shape, int3 q, int3 dd, float own, int ax, bool open) {
     if (any(q < 0) || any(q >= dd)) return (open && q.y >= 0) ? own : -own;
-    if (shape.read(uint3(q)).x > 0.99f) return -own;
+    if (shape.read(uint3(q)).x > 0.99f) return 2.0f * voxel(u, uint3(q))[ax] - own;
     return voxel(u, uint3(q))[ax];
 }
 inline float ae_samp_p(texture3d<float, access::read> p, Skin shape, int3 q, int3 dd, float own, bool open) {
@@ -142,10 +142,11 @@ kernel void ae_diverge_open(constant FireBox &s [[buffer(0)]], constant MgLevel 
     float div = (ae_samp_u(u, shape, ii + int3(1,0,0), dd, v.x, 0, open) - ae_samp_u(u, shape, ii + int3(-1,0,0), dd, v.x, 0, open))
               + (ae_samp_u(u, shape, ii + int3(0,1,0), dd, v.y, 1, open) - ae_samp_u(u, shape, ii + int3(0,-1,0), dd, v.y, 1, open))
               + (ae_samp_u(u, shape, ii + int3(0,0,1), dd, v.z, 2, open) - ae_samp_u(u, shape, ii + int3(0,0,-1), dd, v.z, 2, open));
-    float expansion = 0.023f * voxel(gas, i).z;
-    if (s.streams.x > 0) {
+    bool combDiv = (uint(s.solver.x + 0.5f) & 2048u) != 0u;
+    float expansion = ((combDiv ? 0.038f : 0.023f) + 0.028f * max(s.lo.w, 0.0f)) * voxel(gas, i).z;
+    if (ml.meta.w <= 0.5f && s.streams.x > 0) {
         expansion += 1.238f * s.power.w * voxel(pulse, i).x * (s.span.y / s.grid.y) / max(0.051f, s.tip.w);
-    } else if (s.power.w > 0 && s.clock.x < 0.121f) {
+    } else if (ml.meta.w <= 0.5f && s.power.w > 0 && s.clock.x < 0.121f) {
         float3 pos = s.lo.xyz + s.span.xyz * ((float3(i) + 0.5f) / s.grid.xyz);
         float size = s.tip.w + (0.53f + 0.49f * s.span.w) * s.power.w * s.clock.x;
         float len = length(pos - s.tip.xyz);
@@ -300,7 +301,7 @@ kernel void ae_project_open(constant FireBox &s [[buffer(0)]], constant MgLevel 
                             uint3 i [[thread_position_in_grid]]) {
     uint3 d = uint3(s.grid.xyz);
     if (any(i >= d)) return;
-    if (shape.read(i).x > 0.99f) { dst.write(half4(0), i); return; }
+    if (shape.read(i).x > 0.99f) { dst.write(half4(half3(voxel(u, i).xyz), 0.0h), i); return; }
     bool open = ml.meta.x > 0.5f;
     int3 ii = int3(i), dd = int3(d);
     float own = p.read(i).x;
@@ -308,7 +309,7 @@ kernel void ae_project_open(constant FireBox &s [[buffer(0)]], constant MgLevel 
                          ae_samp_p(p, shape, ii + int3(0,1,0), dd, own, open) - ae_samp_p(p, shape, ii + int3(0,-1,0), dd, own, open),
                          ae_samp_p(p, shape, ii + int3(0,0,1), dd, own, open) - ae_samp_p(p, shape, ii + int3(0,0,-1), dd, own, open));
     float4 wind = voxel(u, i);
-    wind.xyz = ae_walls(wind.xyz - 0.5f * grad, i, d, open);
+    wind.xyz = ae_walls(wind.xyz - 0.5f * grad, i, d, open, (uint(s.solver.x + 0.5f) & 2560u) != 0u);
     dst.write(half4(wind), i);
 }
 
@@ -364,7 +365,7 @@ kernel void ae_fm_predict(constant FireBox &s [[buffer(0)]], constant MgLevel &m
     toA.write(half4(float4(rA, 0.0f)), i);
     toB.write(half4(float4(rB, 0.0f)), i);
 
-    float4 uStd = outDom ? float4(v0, 0.0f) : field(wind, dc);
+    float4 uStd = outDom ? (((uint(s.solver.x + 0.5f) & 2560u) != 0u) ? float4(0.0f) : float4(v0, 0.0f)) : field(wind, dc);
     float4 qStd = outDom ? float4(0.0f) : field(gas, dc);
 
     // Pull back gas & covector-impulse velocity from the two staggered 24-tick snapshots!
@@ -571,6 +572,7 @@ kernel void ae_refine(constant FireBox &s [[buffer(0)]], constant AetherUni &au 
                       Grid a1 [[texture(7)]], Grid b1 [[texture(8)]],
                       texture3d<float, access::sample> worley [[texture(9)]],
                       Grid qMix [[texture(10)]],
+                      texture3d<half, access::sample> wavelet [[texture(11)]],
                       uint3 i [[thread_position_in_grid]]) {
     uint3 fd = uint3(2u * uint(s.grid.x), 2u * uint(s.grid.y), 2u * uint(s.grid.z));
     if (any(i >= fd)) return;
@@ -578,12 +580,15 @@ kernel void ae_refine(constant FireBox &s [[buffer(0)]], constant AetherUni &au 
     uint3 dst = i + uint3(0u, 0u, uint(fd.z * uint(s.clock.z)));
     float4 gas = mix(field(q0, uv), field(q1, uv), s.clock.y);
     float detailK = clamp(au.optics.y, 0.0f, 3.0f);
-    bool doCauli = (detailK > 0.01f && (uint(au.mode.y) & 8u) != 0u);
+    uint mFlags = uint(au.mode.y);
+    bool doCauli = (detailK > 0.01f && (mFlags & 8u) != 0u);
+    bool doWave = ((mFlags & 1024u) != 0u) && !is_null_texture(wavelet);
+    bool doComb = (mFlags & 2048u) != 0u;
     float3 h = 1.0f / s.grid.xyz;
     float R = max(s.tip.w, s.span.y / s.grid.y * 4.0f);
     if (gas.y + gas.z < 0.0001f) {
-        if (!doCauli) { image.write(half4(0), dst); return; }
-        float3 pu = min(0.55f * R * min(detailK, 1.9f), s.span.y * 0.14f) / s.span.xyz;
+        if (!doCauli && !doWave) { image.write(half4(0), dst); return; }
+        float3 pu = min(0.55f * R * max(min(detailK, 1.9f), doWave ? 0.9f : 0.0f), s.span.y * 0.14f) / s.span.xyz;
         float nb = max(max(max(field(q0,uv+float3(pu.x,0,0)).y, field(q1,uv+float3(pu.x,0,0)).y),
             max(field(q0,uv-float3(pu.x,0,0)).y, field(q1,uv-float3(pu.x,0,0)).y)),
                        max(max(max(field(q0,uv+float3(0,pu.y,0)).y, field(q1,uv+float3(0,pu.y,0)).y),
@@ -594,9 +599,31 @@ kernel void ae_refine(constant FireBox &s [[buffer(0)]], constant AetherUni &au 
     }
 
     bool steamOnly = (uint(au.mode.y) & 32u) != 0u;
-    float rho = gas.y, fuel = gas.z;
+    float rho = gas.y, fuel = gas.z, wScalar = 0.0f;
     float heat = mix(field(u0, uv).w, field(u1, uv).w, s.clock.y);
+    float4 gasW = gas;
+    float3 uvShift = float3(0.0f);
     float crease = 1.0f;
+    if (doWave) {
+        uint per = ((mFlags & 4u) != 0u) ? 144u : 24u;
+        float ph = s.clock.x / s.grid.w, ww = 0.5f - 0.5f * cos(ph * (6.28318530718f / float(per)));
+        uint st = uint(max(0.0f, round(ph - s.clock.y + 1.0f))) % per;
+        float3 rA = mix(field(a0, uv).xyz, field(a1, uv).xyz, (st == 0u) ? 0.0f : s.clock.y);
+        float3 rB = mix(field(b0, uv).xyz, field(b1, uv).xyz, (st == (per >> 1u)) ? 0.0f : s.clock.y);
+        float3 pW = s.lo.xyz + uv * s.span.xyz; float h2w = s.span.y / float(fd.y);
+        float eAmp = py_missing_energy(u0, u1, uv, s.clock.y, h, s.jet.xyz);
+        float wk = (detailK > 0.01f ? min(detailK, 2.0f) : 1.0f) * (0.45f + 0.55f * s.jet.w);
+        float4 wt = py_wavelet_eval(wavelet, pW + rA, pW + rB, ww, dot(rA - rB, rA - rB),
+            max(1.15f * R, 8.0f * h2w) * 8.0f, h2w,
+            float(uint(s.chemistry.w) % 257u) * 0.137f, saturate(fuel * 1.6f));
+        uvShift = (wt.xyz * (0.13f * R * wk * min(eAmp, 1.5f))) / s.span.xyz;
+        float3 uvW = clamp(uv - uvShift, 0.0f, 1.0f);
+        gasW = mix(field(q0, uvW), field(q1, uvW), s.clock.y);
+        heat = mix(heat, mix(field(u0, uvW).w, field(u1, uvW).w, s.clock.y), 0.85f);
+        wScalar = wt.w * min(eAmp, 1.4f);
+        rho = max(0.0f, mix(rho, gasW.y, 0.85f) * clamp(1.0f + 0.34f * wk * wScalar, 0.25f, 1.85f));
+        fuel = gasW.z;
+    }
     if (doCauli) {
         uint per = ((uint(au.mode.y) & 4u) != 0u) ? 144u : 24u;
         uint halfPer = per >> 1u;
@@ -658,7 +685,7 @@ kernel void ae_refine(constant FireBox &s [[buffer(0)]], constant AetherUni &au 
         float sh = smoothstep(0.004f, 0.14f, max(qm, 0.08f * (rxp+rxm+ryp+rym+rzp+rzm))) * (1.0f - smoothstep(0.84f, 0.995f, qm));
         float dk = min(detailK, 1.9f);
         float disp = R * dk * (0.34f * b0v + 0.19f * b1v + 0.085f * b2v);
-        float3 uvD = clamp(uv - (nOut * disp) / s.span.xyz, 0.0f, 1.0f);
+        float3 uvD = clamp(uv - uvShift * 0.65f - (nOut * disp) / s.span.xyz, 0.0f, 1.0f);
         float rhoD = ae36_qy(q0, q1, qMix, uvD, ct, useMix);
         // Combine smooth macro shell displacement with plump convex F1 daughter-lobe carving (zero ridged wool fuzz!)
         float lobe = b0v * 0.42f + b1v * 0.72f + b2v * 0.56f;
@@ -702,13 +729,18 @@ kernel void ae_refine(constant FireBox &s [[buffer(0)]], constant AetherUni &au 
         return;
     }
     float3 em = float3(0.0f);
-    if (keep > 0.0f && fuel > 0.008f && (s.power.x + s.power.y + s.power.z) > 1e-4f) {
-        float temp = clamp(0.18f + 0.48f * heat + 0.42f * fuel, 0.0f, 1.0f);
-        float invT = 1.0f / mix(1250.0f, 2850.0f, temp);
-        float3 bb = exp(23587.0f * (1.0f / 2850.0f - invT)) * float3(1.0f, 2.024f * exp(-3757.0f * invT), 4.12f * exp(-9320.0f * invT));
-        float reaction = smoothstep(0.06f, 0.48f, fuel) * smoothstep(0.22f, 0.68f, heat) * fuel;
-        em = s.power.xyz * bb * reaction * 3.8f * keep;
-        sigma_t += reaction * 0.45f * s.chemistry.y * keep;
+    if (keep > 0.0f && (s.power.x + s.power.y + s.power.z) > 1e-4f) {
+        if (doComb && (fuel > 0.004f || heat > 0.20f)) {
+            float4 ce = py_combustion_emit(s, float4(gasW.x, rho, fuel, gasW.w), heat, rho, wScalar, s.jet.w);
+            em = ce.rgb * keep; sigma_t += ce.w * keep;
+        } else if (!doComb && fuel > 0.008f) {
+            float temp = clamp(0.18f + 0.48f * heat + 0.42f * fuel, 0.0f, 1.0f);
+            float invT = 1.0f / mix(1250.0f, 2850.0f, temp);
+            float3 bb = exp(23587.0f * (1.0f / 2850.0f - invT)) * float3(1.0f, 2.024f * exp(-3757.0f * invT), 4.12f * exp(-9320.0f * invT));
+            float reaction = smoothstep(0.06f, 0.48f, fuel) * smoothstep(0.22f, 0.68f, heat) * fuel;
+            em = s.power.xyz * bb * reaction * 3.8f * keep;
+            sigma_t += reaction * 0.45f * s.chemistry.y * keep;
+        }
     }
-    image.write(half4(min(float4(em, sigma_t), 65000.0f)), dst);
+    image.write(half4(min(float4(em / py_em_scale(s), sigma_t), 65000.0f)), dst);
 }

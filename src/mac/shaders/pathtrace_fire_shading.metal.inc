@@ -261,7 +261,8 @@ kernel void refine_fire(constant FireBox &s [[buffer(0)]],Grid u0 [[texture(0)]]
         emission=(s.span.w==1.f) ? s.power.xyz*burn : mix(emission,s.power.xyz*burn,s.span.w);
         absorption=(s.span.w==1.f) ? charSmoke+.721f*surface : mix(absorption,charSmoke+.721f*surface,s.span.w);
     }
-    image.write(half4(min(float4(emission,absorption+ash),65000.f)),dst);
+    float invEm=s.sky.w>1.f ? 1.f/s.sky.w : 1.f;
+    image.write(half4(min(float4(emission*invEm,absorption+ash),65000.f)),dst);
 }
 
 // Compress 8³ luminous subcells into one power-weighted representative.
@@ -292,7 +293,8 @@ kernel void cluster_fire(constant FireBox &s [[buffer(0)]],device CoalLight *lig
     uint id=(group.z*n.y+group.y)*n.x+group.x;
     float3 dx=s.span.xyz/(2*s.grid.xyz);
     float3 xyz=s.lo.xyz+dx*moment[0].xyz/max(1e-14f,moment[0].w);
-    float3 power=sum[0].xyz*(dx.x*dx.y*dx.z);
+    float emScale=s.sky.w>1.f ? s.sky.w : 1.f;
+    float3 power=sum[0].xyz*(dx.x*dx.y*dx.z*emScale);
     lights[id]=CoalLight{float4(xyz,5.6f*dot(dx,dx)),float4(power,dot(power,float3(1)))};
 }
 kernel void prefix_fire(constant FireBox &s [[buffer(0)]],device CoalLight *lights [[buffer(1)]],
@@ -401,5 +403,6 @@ kernel void illuminate_fire(constant FireBox &s [[buffer(0)]],device const CoalL
         float3 pale=tint/(12.566371f*mix(.0194f,.0337f,s.span.w));
         light*=soot+ash*pale;
     }
-    glow.write(half4(min(float4(light,burnt),65000.f)),i);
+    float invEm=s.sky.w>1.f ? 1.f/s.sky.w : 1.f;
+    glow.write(half4(min(float4(light*invEm,burnt),65000.f)),i);
 }

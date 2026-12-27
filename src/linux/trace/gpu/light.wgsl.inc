@@ -208,11 +208,13 @@ fn evaluateCandidate(s:Surface,l:Closure,u:vec3f,last:bool,pilot:bool)->Candidat
     if(hasFiber && l.fiber) {p=fiberOrigin(s,light.d);}
     var e=evaluate(l,light.d,s.axes);
     e.spec*=light.specularScale;
-    if(hasGrid && cam.cells!=0u && u.z<cam.envP) {e.matte=vec3f(0);}
+    var probeW=0.;
+    if(hasGrid && cam.cells!=0u) {probeW=probeWeight(s.point,s.axes[2]);}
+    if(probeW>0. && u.z<cam.envP) {e.matte*=1.-probeW;}
     let w=select(balance(light.pdf,e.pdf),1.,last || light.delta);
     var flux=light.power*((w/light.pdf)*(e.matte+e.spec));
-    if(hasGrid && cam.cells!=0u && !last && !light.delta) {
-        flux=light.power*((e.matte+w*e.spec)/light.pdf);
+    if(probeW>0. && u.z>=cam.envP && !last && !light.delta) {
+        flux=light.power*((mix(w,1.,probeW)*e.matte+w*e.spec)/light.pdf);
     }
     return Candidate(p,light.d,flux,light.length,light.star,light.skip);
 }

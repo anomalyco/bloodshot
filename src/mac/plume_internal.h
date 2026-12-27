@@ -39,8 +39,22 @@ static_assert(sizeof(BsFireBox) == 2112 && alignof(BsFireBox) == 16 &&
 // Opaque mid-shutter obstacles for secondary packet flights.
 BsAccel bs_plume_walls(id<MTLCommandBuffer> cb,const BsTrace *frame,const BsFireBox *box,
                         const float *vertices,const uint32_t *indices);
-// Filled once from the fixed poses in a field, sampled by the fluid step.
-bool bs_fire_surface(id<MTLTexture> shape, const BsFireBox *box,
+typedef struct {
+    simd_float4 r0, r1, r2, center, halfExt, vel, omega;
+} BsMovingObb;
+typedef struct {
+    simd_uint4 meta; // x = count (0..16), y = hasMeshVel (0/1), z/w = pad
+    BsMovingObb box[BS_EXCLUDE_BOX_MAX];
+} BsMovingObbSet;
+static_assert(sizeof(BsMovingObb) == 112 && alignof(BsMovingObb) == 16,
+              "BsMovingObb must match MSL MovingObb");
+static_assert(sizeof(BsMovingObbSet) == 16 + BS_EXCLUDE_BOX_MAX * 112,
+              "BsMovingObbSet must match MSL MovingObbSet");
+
+// Filled once from the field's fuel, obstacles (static and moving), and static
+// solid VolumeExcludeBox records. Moving obstacles populate *outMeshVel (RGBA32F).
+bool bs_fire_surface(id<MTLTexture> shape, id<MTLTexture> __strong *outMeshVel,
+                     const BsFireBox *box, float shutter,
                      const BsObject *objects, NSUInteger count, const float *vertices,
                      const uint32_t *indices, char *err, size_t cap);
 
@@ -57,6 +71,11 @@ enum {
     BsPlumeCoupled = BS_PLUME_COUPLED,
     BsPlumeVapor = BS_PLUME_VAPOR,
     BsPlumeImpact = BS_PLUME_IMPACT,
+    BsPlumeAdvectReflect = BS_PLUME_ADVECT_REFLECT,
+    BsPlumeWaveletTurb = BS_PLUME_WAVELET_TURB,
+    BsPlumeCombustion = BS_PLUME_COMBUSTION,
+    BsPlumeAetherSimMask = BS_PLUME_OPEN_BOUNDS | BS_PLUME_MULTIGRID | BS_PLUME_FLOW_MAP |
+                           BS_PLUME_SCALE_INVARIANT | BS_PLUME_STEAM_ONLY | BS_PLUME_ADVECT_REFLECT,
     BsReferenceBounces = 256,
     BsAetherMaxBounces = 64,
 };
@@ -68,7 +87,8 @@ NSString *bs_aether_vol_msl(void);
 void bs_aether_forget(void);
 void bs_aether_forget_slot(unsigned slot);
 void bs_aether_select_slot(unsigned slot);
-bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, unsigned mode, char *err, size_t cap);
+bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, unsigned mode,
+                    bool hasMoving, bool hasSettle, char *err, size_t cap);
 void bs_aether_reset_flowmap(id<MTLCommandBuffer> cb, const BsFireBox *box);
 typedef struct {
     const BsFireBox *box;
@@ -79,6 +99,8 @@ typedef struct {
     id<MTLTexture> shape, adv, movGas, spin, prov, p1;
     id<MTLTexture> skinA, skinB, ashA, ashB;
     id<MTLComputePipelineState> reactPipe;
+    const BsMovingObbSet *moving;
+    id<MTLTexture> meshVel;
 } BsAetherStepSpec;
 
 typedef struct {
