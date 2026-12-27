@@ -1,0 +1,489 @@
+/// Deterministic XPBD tear-boundary snapshots and UV-aligned frayed-edge yarn
+/// mesh builder.
+///
+/// Every opened cloth half-edge is keyed by its invariant `(tri_index, slot)`
+/// pair, so `TearEdge.id` and `XpbdWorld.fray_mesh` yarn identity, count,
+/// weave-axis choice, length, curl, and taper stay fixed across frames, later
+/// vertex splits, and shutter sub-samples. Untorn worlds allocate nothing and
+/// return empty snapshots and meshes.
+///
+/// All spatial quantities use SI metres in right-handed Y-up space.
+namespace bloodshot
+
+priv const FRAY_MAX_SEGMENTS: u32 = 16u32
+priv const FRAY_MIN_LEN_M: f32 = 1.0e-5
+priv const FRAY_MIN_RADIUS_M: f32 = 1.0e-6
+priv const FRAY_RING_SIDES: u64 = 3
+priv const FRAY_COS_120: f32 = -0.5
+priv const FRAY_SIN_120: f32 = 0.8660254
+
+/// One opened torn cloth half-edge snapshot from `XpbdWorld.tear_edges` (56 bytes, `Copy`).
+///
+/// `id` is derived strictly from the owning triangle index and half-edge slot,
+/// staying invariant across frames and shutter sub-samples. `a` and `b` are the
+/// current corner particle indices on this lip; `opp_a` and `opp_b` are the
+/// paired corner particle indices on the opposite lip aligned to `a` and `b`.
+@derive(Copy)
+pub struct TearEdge {
+    /// Stable half-edge identifier `(tri_index << 2) | edge_slot`.
+    pub id: u64
+    /// Owning body identifier (matches `XpbdBody.id`).
+    pub body: u32
+    /// Current start particle index on this lip.
+    pub a: u32
+    /// Current end particle index on this lip.
+    pub b: u32
+    /// Current paired particle index opposite `a` on the other lip.
+    pub opp_a: u32
+    /// Current paired particle index opposite `b` on the other lip.
+    pub opp_b: u32
+    /// Original source UV at `a`.
+    pub uv_a: UV3D
+    /// Original source UV at `b`.
+    pub uv_b: UV3D
+    /// 1-based `XpbdWorld.step` count when this half-edge first tore open.
+    pub birth_step: u32
+    /// Simulation clock (s) when this half-edge first tore open.
+    pub birth_s: f32
+}
+
+/// Parameters for `XpbdWorld.fray_mesh` (56 bytes, `Copy`).
+///
+/// Yarn counts and random attributes are hashed strictly from `TearEdge.id`,
+/// `seed`, and original source UV spacing — never from world-space edge length
+/// or frame index — so open and close poses share identical topology whenever
+/// no new tear opens.
+@derive(Copy)
+pub struct FraySpec {
+    /// Target spacing between stray yarns along a torn edge, in source UV units.
+    pub uv_spacing: f32 = 0.015
+    /// Nominal pulled-yarn length (m) once the tear gap is wide open.
+    pub length: f32 = 0.018
+    /// Fractional per-yarn length variation clamped to `[0, 0.95]`.
+    pub length_jitter: f32 = 0.55
+    /// Root yarn radius (m).
+    pub radius: f32 = 0.0006
+    /// Tip radius as a fraction of `radius`, clamped to `[0, 1]`.
+    pub tip_taper: f32 = 0.15
+    /// Lateral and out-of-plane curl amplitude as a fraction of yarn length.
+    pub curl: f32 = 0.22
+    /// Downward (`-Y`) sag as a fraction of yarn length.
+    pub droop: f32 = 0.15
+    /// Fraction of the local lip-to-lip gap a yarn may smoothly extend into.
+    pub gap_scale: f32 = 0.65
+    /// Lengthwise segments per tapered 3-sided yarn tube (clamped to `1..=16`).
+    pub segments: u32 = 4
+    /// Maximum total yarns emitted across the returned mesh.
+    pub max_yarns: u32 = 4096
+    /// Linear velocity extrapolation offset (s), matching `XpbdWorld.to_shutter_positions`.
+    pub shutter_s: f32 = 0.0
+    /// Deterministic seed mixed with each `TearEdge.id`.
+    pub seed: u64 = 0x517c_c1b7_2722_0a95
+}
+
+priv struct LipFrame {
+    priv pa: V3
+    priv pb: V3
+    priv opa: V3
+    priv opb: V3
+    priv uv_a: UV3D
+    priv uv_b: UV3D
+    priv normal: V3
+    priv edge_dir: V3
+    priv dir_u: V3
+    priv dir_v: V3
+    priv uv_rate_u: f32
+    priv uv_rate_v: f32
+    priv prob_v: f32
+}
+
+priv struct YarnPose {
+    priv root: V3
+    priv root_uv: UV3D
+    priv base_dir: V3
+    priv side: V3
+    priv up: V3
+    priv eff_len: f32
+    priv root_r: f32
+    priv tip_r: f32
+    priv curl_side: f32
+    priv curl_lift: f32
+    priv curl_phase: f32
+    priv curl_freq: f32
+    priv droop_amp: f32
+    priv uv_du: f32
+    priv uv_dv: f32
+}
+
+@inline
+priv fn LipFrame.half_edge(tr: XpbdTri, slot: u8) -> (u32, u32, u32) {
+    if slot == 0u8 { (tr.a, tr.b, tr.c) }
+    else if slot == 1u8 { (tr.b, tr.c, tr.a) }
+    else { (tr.c, tr.a, tr.b) }
+}
+
+@inline
+priv fn TearEdge.record_id(rec: XpbdTearRecord) -> u64 {
+    (rec.tri.to_u64() << 2u64) | rec.slot.to_u64()
+}
+
+@inline
+priv fn XpbdWorld.resolve_tear_edge(w: XpbdWorld, rec: XpbdTearRecord) -> TearEdge {
+    let tr = w.tris[rec.tri.to_u64()]
+    let opp = w.tris[rec.opp_tri.to_u64()]
+    let (a, b, _) = LipFrame.half_edge(tr, rec.slot)
+    let (oa0, ob0, _) = LipFrame.half_edge(opp, rec.opp_slot)
+    let (opp_a, opp_b) = if rec.opp_rev { (ob0, oa0) } else { (oa0, ob0) }
+    TearEdge {
+        id: TearEdge.record_id(rec),
+        body: tr.body,
+        a, b, opp_a, opp_b,
+        uv_a: w.particles[a.to_u64()].uv,
+        uv_b: w.particles[b.to_u64()].uv,
+        birth_step: rec.birth_step,
+        birth_s: rec.birth_s,
+    }
+}
+
+priv fn XpbdWorld.has_tear_half_edge(w: XpbdWorld, tri: u32, slot: u8) -> bool {
+    for i in 0..w.tear_records.len() {
+        let rec = w.tear_records[i]
+        if rec.tri == tri && rec.slot == slot { return true }
+    }
+    false
+}
+
+priv fn XpbdWorld.push_tear_pair(mut w: XpbdWorld, tp: u32, sp: u8, tn: u32, sn: u8, opp_rev: bool) {
+    let birth_step = w.step_count
+    let birth_s = w.time_s
+    if !w.has_tear_half_edge(tp, sp) {
+        w.tear_records.push(XpbdTearRecord {
+            tri: tp, opp_tri: tn, slot: sp, opp_slot: sn, opp_rev, birth_step, birth_s,
+        })
+    }
+    if !w.has_tear_half_edge(tn, sn) {
+        w.tear_records.push(XpbdTearRecord {
+            tri: tn, opp_tri: tp, slot: sn, opp_slot: sp, opp_rev, birth_step, birth_s,
+        })
+    }
+}
+
+priv fn XpbdWorld.find_opposite_half_edge(
+    w: XpbdWorld, neg_tris: [u64], pa0: u32, pb0: u32,
+) -> Option<(u32, u8, bool)> {
+    for ni in 0..neg_tris.len() {
+        let tn = neg_tris[ni]
+        let tr_n = w.tris[tn]
+        for sn in 0..3u8 {
+            let (na, nb, _) = LipFrame.half_edge(tr_n, sn)
+            if pa0 == nb && pb0 == na { return .Some((tn.to_u32(), sn, true)) }
+            if pa0 == na && pb0 == nb { return .Some((tn.to_u32(), sn, false)) }
+        }
+    }
+    .None
+}
+
+/// Record each newly separated half-edge pair after `v` splits into `v` (kept by
+/// `neg_tris`) and `v_new` (assigned to `pos_tris`). Both lists are already in
+/// ascending triangle-index order, so recording order is strictly deterministic.
+priv fn record_split_tear_edges(
+    mut w: XpbdWorld, pos_tris: [u64], neg_tris: [u64], v: u32, v_new: u32,
+) {
+    for pi in 0..pos_tris.len() {
+        let tp = pos_tris[pi]
+        let tr_p = w.tris[tp]
+        for sp in 0..3u8 {
+            let (pa, pb, _) = LipFrame.half_edge(tr_p, sp)
+            if pa != v_new && pb != v_new { continue }
+            let pa0 = if pa == v_new { v } else { pa }
+            let pb0 = if pb == v_new { v } else { pb }
+            if w.find_opposite_half_edge(neg_tris, pa0, pb0) is .Some((tn, sn, opp_rev)) {
+                w.push_tear_pair(tp.to_u32(), sp, tn, sn, opp_rev)
+            }
+        }
+    }
+}
+
+/// Return a deterministic snapshot of every torn cloth half-edge opened so far,
+/// in monotonic `birth_step` order. Allocates nothing when no tear has occurred.
+pub fn XpbdWorld.tear_edges(w: XpbdWorld) -> Vec<TearEdge> {
+    let n = w.tear_records.len()
+    if n == 0 { return [] }
+    let out = Vec.with_capacity<TearEdge>(n)
+    for i in 0..n {
+        out.push(w.resolve_tear_edge(w.tear_records[i]))
+    }
+    out
+}
+
+@inline
+priv fn FraySpec.unit_hash(key: u64, lane: u64) -> f32 {
+    let bits = std.rand.splitmix_word(key, lane) >> 40u64
+    bits.to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+@inline
+priv fn LipFrame.finite_uv(uv: UV3D) -> UV3D {
+    UV3D {
+        u: if std.f32.is_finite(uv.u) { uv.u } else { 0.0 },
+        v: if std.f32.is_finite(uv.v) { uv.v } else { 0.0 },
+    }
+}
+
+@inline
+priv fn LipFrame.orient_outward(raw: V3, out_dir: V3) -> (V3, f32) {
+    let d = vector_unit_or(raw, out_dir)
+    let sign = if d.dot(out_dir) < 0.0 { -1.0f32 } else { 1.0f32 }
+    let oriented = d.mul(sign)
+    // Keep severely sheared threads pointing out of the lip instead of burying along the edge.
+    let aligned = if oriented.dot(out_dir) < 0.08 {
+        vector_unit_or(oriented.add(out_dir.mul(0.15)), out_dir)
+    } else {
+        oriented
+    }
+    (aligned, sign)
+}
+
+priv fn LipFrame.from_record(w: XpbdWorld, rec: XpbdTearRecord, dt: f32) -> LipFrame {
+    let tr = w.tris[rec.tri.to_u64()]
+    let opp = w.tris[rec.opp_tri.to_u64()]
+    let (a, b, c) = LipFrame.half_edge(tr, rec.slot)
+    let (oa0, ob0, _) = LipFrame.half_edge(opp, rec.opp_slot)
+    let (oa, ob) = if rec.opp_rev { (ob0, oa0) } else { (oa0, ob0) }
+
+    let part_a = w.particles[a.to_u64()]
+    let part_b = w.particles[b.to_u64()]
+    let part_c = w.particles[c.to_u64()]
+    let pa = shutter_point(part_a, dt)
+    let pb = shutter_point(part_b, dt)
+    let pc = shutter_point(part_c, dt)
+    let opa = shutter_point(w.particles[oa.to_u64()], dt)
+    let opb = shutter_point(w.particles[ob.to_u64()], dt)
+
+    let uv_a = LipFrame.finite_uv(part_a.uv)
+    let uv_b = LipFrame.finite_uv(part_b.uv)
+    let uv_c = LipFrame.finite_uv(part_c.uv)
+
+    let e1 = pb.sub(pa)
+    let e2 = pc.sub(pa)
+    let normal = vector_unit_or(e1.cross(e2), v3(0.0, 1.0, 0.0))
+    let edge_dir = vector_unit_or(e1, v3(1.0, 0.0, 0.0))
+    let out_raw = edge_dir.cross(normal)
+    let out_signed = if out_raw.dot(e2) > 0.0 { out_raw.mul(-1.0) } else { out_raw }
+    let out_dir = vector_unit_or(out_signed, v3(0.0, 0.0, 1.0))
+
+    let u1 = uv_b.u - uv_a.u
+    let v1 = uv_b.v - uv_a.v
+    let u2 = uv_c.u - uv_a.u
+    let v2 = uv_c.v - uv_a.v
+    let adu = std.f32.abs(u1)
+    let adv = std.f32.abs(v1)
+    // A tear running along U cuts across V threads (and vice versa).
+    let prob_v = if adu + adv > 1.0e-8 { adu / (adu + adv) } else { 0.5 }
+
+    let det = u1 * v2 - u2 * v1
+    let uv_scale2 = u1 * u1 + v1 * v1 + u2 * u2 + v2 * v2
+    let dir_u = out_dir
+    let dir_v = out_dir
+    let uv_rate_u: f32 = 0.0
+    let uv_rate_v: f32 = 0.0
+    if std.f32.abs(det) > 1.0e-6 * uv_scale2 && std.f32.is_finite(det) {
+        let inv_det = 1.0 / det
+        let dp_du = e1.mul(v2).sub(e2.mul(v1)).mul(inv_det)
+        let dp_dv = e2.mul(u1).sub(e1.mul(u2)).mul(inv_det)
+        let mu = dp_du.length()
+        let mv = dp_dv.length()
+        let (ou, su) = LipFrame.orient_outward(dp_du, out_dir)
+        let (ov, sv) = LipFrame.orient_outward(dp_dv, out_dir)
+        dir_u = ou
+        dir_v = ov
+        if mu > 1.0e-5 && std.f32.is_finite(mu) { uv_rate_u = su / mu }
+        if mv > 1.0e-5 && std.f32.is_finite(mv) { uv_rate_v = sv / mv }
+    }
+
+    LipFrame {
+        pa, pb, opa, opb, uv_a, uv_b,
+        normal, edge_dir, dir_u, dir_v,
+        uv_rate_u, uv_rate_v, prob_v,
+    }
+}
+
+priv fn FraySpec.is_active(spec: FraySpec) -> bool {
+    spec.max_yarns > 0 &&
+        spec.uv_spacing > 0.0 && std.f32.is_finite(spec.uv_spacing) &&
+        spec.length > 0.0 && std.f32.is_finite(spec.length) &&
+        spec.radius > 0.0 && std.f32.is_finite(spec.radius)
+}
+
+priv fn FraySpec.edge_yarn_count(spec: FraySpec, uv_a: UV3D, uv_b: UV3D, edge_key: u64) -> u64 {
+    let du = uv_b.u - uv_a.u
+    let dv = uv_b.v - uv_a.v
+    let uv_len = std.f32.sqrt(du * du + dv * dv)
+    if !(uv_len > 1.0e-6) || !std.f32.is_finite(uv_len) { return 0 }
+    let exact = uv_len / spec.uv_spacing
+    if !(exact > 0.0) || !std.f32.is_finite(exact) { return 0 }
+    let capped = std.f32.min(exact, spec.max_yarns.to_f32())
+    let whole = std.f32.floor(capped)
+    let base = whole.to_u64()
+    if FraySpec.unit_hash(edge_key, 0u64) < capped - whole { base + 1 } else { base }
+}
+
+priv fn YarnPose.sample(frame: LipFrame, spec: FraySpec, ykey: u64,
+                        yi: u64, count: u64, min_len: f32, min_r: f32) -> YarnPose {
+    let jitter = (FraySpec.unit_hash(ykey, 1u64) - 0.5) * 0.65
+    let t = clamp_f32((yi.to_f32() + 0.5 + jitter) / count.to_f32(), 0.02, 0.98)
+    let root = frame.pa.add(frame.pb.sub(frame.pa).mul(t))
+    let opp_root = frame.opa.add(frame.opb.sub(frame.opa).mul(t))
+    let root_uv = UV3D {
+        u: frame.uv_a.u + (frame.uv_b.u - frame.uv_a.u) * t,
+        v: frame.uv_a.v + (frame.uv_b.v - frame.uv_a.v) * t,
+    }
+
+    let use_v = FraySpec.unit_hash(ykey, 2u64) < frame.prob_v
+    let base_dir = if use_v { frame.dir_v } else { frame.dir_u }
+    let uv_du = if use_v { 0.0f32 } else { frame.uv_rate_u }
+    let uv_dv = if use_v { frame.uv_rate_v } else { 0.0f32 }
+
+    let jit = if std.f32.is_finite(spec.length_jitter) {
+        clamp_f32(spec.length_jitter, 0.0, 0.95)
+    } else { 0.0 }
+    let len_mul = 1.0 + (FraySpec.unit_hash(ykey, 3u64) * 2.0 - 1.0) * jit
+    let target_len = std.f32.max(spec.length * len_mul, min_len)
+
+    let gap_raw = root.distance(opp_root)
+    let gap = if std.f32.is_finite(gap_raw) && gap_raw > 0.0 { gap_raw } else { 0.0 }
+    let gs = if std.f32.is_finite(spec.gap_scale) { std.f32.max(spec.gap_scale, 0.0) } else { 0.0 }
+    let cap = gap * gs
+    // Smooth, strictly bounded growth: 0 at gap=0, <= cap and <= target_len everywhere.
+    let grown_len = target_len * (1.0 - std.f32.exp(-cap / target_len))
+    // Keep a sub-visible positive floor so topology stays invariant with zero degenerate triangles.
+    let eff_len = std.f32.max(grown_len, min_len)
+    let grow_r = clamp_f32(grown_len / std.f32.max(target_len * 0.25, 1.0e-6), 0.0, 1.0)
+    let root_r = min_r + (spec.radius - min_r) * grow_r
+    let taper = if std.f32.is_finite(spec.tip_taper) { clamp_f32(spec.tip_taper, 0.0, 1.0) } else { 0.15 }
+    let tip_r = std.f32.max(root_r * taper, min_r * 0.25)
+
+    let curl_k = if std.f32.is_finite(spec.curl) { std.f32.max(spec.curl, 0.0) } else { 0.0 }
+    let droop_k = if std.f32.is_finite(spec.droop) { std.f32.max(spec.droop, 0.0) } else { 0.0 }
+    let curl_amp = curl_k * eff_len
+    let curl_side = (FraySpec.unit_hash(ykey, 4u64) * 2.0 - 1.0) * curl_amp
+    let curl_lift = (FraySpec.unit_hash(ykey, 5u64) * 2.0 - 1.0) * curl_amp * 0.7
+    let curl_phase = FraySpec.unit_hash(ykey, 6u64) * (2.0 * std.f32.PI)
+    let curl_freq = 1.2 + FraySpec.unit_hash(ykey, 7u64) * 1.6
+
+    let side = vector_unit_or(frame.normal.cross(base_dir), frame.edge_dir)
+    let up = vector_unit_or(base_dir.cross(side), frame.normal)
+    let side_ortho = vector_unit_or(up.cross(base_dir), side)
+
+    YarnPose {
+        root, root_uv, base_dir, side: side_ortho, up,
+        eff_len, root_r, tip_r,
+        curl_side, curl_lift, curl_phase, curl_freq,
+        droop_amp: droop_k * eff_len, uv_du, uv_dv,
+    }
+}
+
+@inline
+priv fn YarnPose.center_at(yp: YarnPose, s: f32) -> V3 {
+    let s2 = s * s
+    let wave = std.f32.sin(yp.curl_phase + s * yp.curl_freq * std.f32.PI) - std.f32.sin(yp.curl_phase)
+    let lat = yp.curl_side * (0.55 * s2 + 0.45 * s * wave)
+    let lift = yp.curl_lift * (0.65 * s2 + 0.35 * s * wave)
+    let sag = -yp.droop_amp * s2
+    yp.root
+        .add(yp.base_dir.mul(yp.eff_len * s))
+        .add(yp.side.mul(lat))
+        .add(yp.up.mul(lift))
+        .add(v3(0.0, sag, 0.0))
+}
+
+priv fn YarnPose.emit(yp: YarnPose, segs: u64, mut centers: Vec<V3>, mut mesh: Mesh3D) {
+    centers.clear()
+    let inv_segs = 1.0 / segs.to_f32()
+    for k in 0..=segs {
+        centers.push(yp.center_at(k.to_f32() * inv_segs))
+    }
+
+    let base_v = mesh.positions.len()
+    let side = yp.side
+    let up = yp.up
+    let ring_cs: [(f32, f32); 3] = [
+        (1.0, 0.0),
+        (FRAY_COS_120, FRAY_SIN_120),
+        (FRAY_COS_120, -FRAY_SIN_120),
+    ]
+
+    for k in 0..=segs {
+        let s = k.to_f32() * inv_segs
+        let delta = if k == 0 { centers[1].sub(centers[0]) }
+            else if k == segs { centers[segs].sub(centers[segs - 1]) }
+            else { centers[k + 1].sub(centers[k - 1]) }
+        let fwd = vector_unit_or(delta, yp.base_dir)
+        let proj = side.sub(fwd.mul(side.dot(fwd)))
+        let next_side = if proj.dot(proj) > 1.0e-8 {
+            vector_unit_or(proj, side)
+        } else {
+            vector_unit_or(up.cross(fwd), side)
+        }
+        let next_up = vector_unit_or(fwd.cross(next_side), up)
+        side = vector_unit_or(next_up.cross(fwd), next_side)
+        up = next_up
+
+        let r = yp.root_r + (yp.tip_r - yp.root_r) * s
+        let u = yp.root_uv.u + clamp_f32(yp.uv_du * yp.eff_len * s, -0.05, 0.05)
+        let v = yp.root_uv.v + clamp_f32(yp.uv_dv * yp.eff_len * s, -0.05, 0.05)
+        let c = centers[k]
+        for j in 0..FRAY_RING_SIDES {
+            let (ca, sa) = ring_cs[j]
+            let radial = vector_unit_or(side.mul(ca).add(up.mul(sa)), up)
+            mesh.vertex(c.add(radial.mul(r)), radial, u, v)
+        }
+    }
+
+    // With `side x up = fwd`, `(i00, i01, i11)` and `(i00, i11, i10)` wind outward CCW.
+    for k in 0..segs {
+        let r0 = base_v + k * FRAY_RING_SIDES
+        let r1 = r0 + FRAY_RING_SIDES
+        for j in 0..FRAY_RING_SIDES {
+            let jn = (j + 1) % FRAY_RING_SIDES
+            mesh.triangle(r0 + j, r0 + jn, r1 + jn)
+            mesh.triangle(r0 + j, r1 + jn, r1 + j)
+        }
+    }
+}
+
+/// Build a deterministic, shutter-coherent `Mesh3D` of tapered, UV-aligned stray
+/// yarns along every torn cloth half-edge in `w`.
+///
+/// Each yarn aligns with the owning triangle's warp (`U`) or weft (`V`) tangent
+/// weighted by which weave axis crosses the torn edge (`|dU|` vs `|dV|`), grows
+/// smoothly from the local lip-to-lip gap, and carries outward unit normals and
+/// source-anchored UVs so it can reuse the cloth's `Material3D`.
+pub fn XpbdWorld.fray_mesh(w: XpbdWorld, spec: FraySpec) -> Mesh3D {
+    let mesh = Mesh3D {}
+    if w.tear_records.is_empty() || !spec.is_active() { return mesh }
+
+    let segs = std.num.clamp<u32>(spec.segments, 1u32, FRAY_MAX_SEGMENTS).to_u64()
+    let budget = spec.max_yarns.to_u64()
+    let dt = if std.f32.is_finite(spec.shutter_s) { spec.shutter_s } else { 0.0 }
+    let min_len = std.f32.min(FRAY_MIN_LEN_M, spec.length * 0.01)
+    let min_r = std.f32.min(FRAY_MIN_RADIUS_M, spec.radius * 0.05)
+    let centers = Vec.with_capacity<V3>(segs + 1)
+    let emitted: u64 = 0
+
+    for i in 0..w.tear_records.len() {
+        if emitted >= budget { break }
+        let rec = w.tear_records[i]
+        let edge_key = std.rand.splitmix_word(spec.seed, TearEdge.record_id(rec))
+        let frame = LipFrame.from_record(w, rec, dt)
+        let count = spec.edge_yarn_count(frame.uv_a, frame.uv_b, edge_key)
+        for yi in 0..count {
+            if emitted >= budget { break }
+            let ykey = std.rand.splitmix_word(edge_key, yi + 1)
+            let pose = YarnPose.sample(frame, spec, ykey, yi, count, min_len, min_r)
+            pose.emit(segs, mut centers, mut mesh)
+            emitted += 1
+        }
+    }
+    mesh
+}
