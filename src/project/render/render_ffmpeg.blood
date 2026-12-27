@@ -166,7 +166,7 @@ priv fn proj_rf_quantized_ffv1(item: ProjMediaMetadata, rate: Rational) -> bool
         .Some(r) => r,
         .None => return false
     }
-    if !rat_eq(rat_from_i64(ms_count), dur_ms) { return false }
+    if !rat_eq(rat_from_i64(ms_count), dur_ms) && !rat_eq(count_r, rat_from_i64(count)) { return false }
     let st = try { std.sys.Fs.stat(item.path)? } catch {
         std.sys.IoError { .. } => return false
     }
@@ -226,9 +226,11 @@ priv fn proj_rf_quantized_ffv1(item: ProjMediaMetadata, rate: Rational) -> bool
     true
 }
 
-/// Half-tick bias for streams whose coarse timebase (Matroska/WebM, or any container
-/// using a 1/1000 s timebase) rounds frame timestamps past exact frame boundaries,
-/// causing `fps=...:round=up` to drop every third picture at 24, 30, or 60 fps.
+/// Full-tick bias for streams whose coarse timebase (Matroska/WebM, or any container
+/// using a 1/1000 s timebase) rounds frame timestamps past exact frame boundaries.
+/// Subtracting a rounded-down start PTS from a rounded-up later PTS can overshoot by
+/// up to < 1 tick (e.g. 0.667 ms at 24/30/60 fps); `tb * rate < 1/2` keeps `2 * tb`
+/// strictly below one frame period so `fps=...:round=up` never drops or shifts a frame.
 priv fn quantized_timebase_bias(item: ProjMediaMetadata, rate: Rational) -> Rational {
     let lower = proj_ascii_lower(item.path)
     let is_mkv = item.format_name == "matroska,webm"
@@ -265,12 +267,13 @@ priv fn quantized_timebase_bias(item: ProjMediaMetadata, rate: Rational) -> Rati
         }
     }
     if !out_inexact && !src_inexact { return rat_zero() }
-    proj_rf_rat_mul_o(tb, half) ?? rat_zero()
+    tb
 }
 
 /// True when `d_ms` (in whole milliseconds) lands strictly past an exact `rate`
-/// frame boundary by at most 0.5 ms, as happens when 24/30/60 fps PTS are rounded
-/// to a 1 ms clock (for example, 42 ms at 24 fps, 67 ms at 30 fps, 17 ms at 60 fps).
+/// frame boundary by less than 1 ms, as happens when 24/30/60 fps PTS (or deltas
+/// from a rounded-down start PTS) are rounded to a 1 ms clock (e.g. 42 or 84 ms at
+/// 24 fps, 34 or 67 ms at 30 fps, 17 or 34 ms at 60 fps).
 priv fn ms_overshoots_boundary(d_ms: i64, rate: Rational) -> bool {
     if d_ms <= 0 || rate.num <= 0 || rate.den <= 0 { return false }
     let .Some(t) = proj_rf_rat_new_o(d_ms, 1000) else { return false }
@@ -281,8 +284,8 @@ priv fn ms_overshoots_boundary(d_ms: i64, rate: Rational) -> bool {
     }
     if !rat_gt(frac, rat_zero()) { return false }
     let .Some(overshoot) = proj_rf_rat_div_o(frac, rate) else { return false }
-    let .Some(half_ms) = proj_rf_rat_new_o(1, 2000) else { return false }
-    rat_le(overshoot, half_ms)
+    let .Some(one_ms) = proj_rf_rat_new_o(1, 1000) else { return false }
+    rat_lt(overshoot, one_ms)
 }
 
 /// Detect MP4/MOV (or other non-Matroska) clips whose packet PTS were quantized to
@@ -337,6 +340,85 @@ priv fn has_whole_ms_pts(item: ProjMediaMetadata, rate: Rational) -> bool
     any_overshoot
 }
 
+/// Shared source-time PTS bias for both FFmpeg and native playback of coarse or
+/// whole-millisecond-quantized video tracks.
+priv fn media_pts_bias(item: ProjMediaMetadata, rate: Rational, mut cache: Map<str, bool>)
+    -> Rational needs { std.sys.Process } {
+    let bias = quantized_timebase_bias(item, rate)
+    if !rat_eq(bias, rat_zero()) { return bias }
+    let vpath = item.path.clone()
+    if !cache.contains(vpath.clone()) {
+        cache.insert(vpath.clone(), has_whole_ms_pts(item, rate))
+    }
+    if cache.lookup(vpath) ?? false { proj_rf_rat_new_o(1, 1000) ?? rat_zero() } else { rat_zero() }
+}
+
+priv fn pts_bias_to_ns(bias: Rational) -> i64 fails { ProjError } {
+    if !rat_gt(bias, rat_zero()) { return 0 }
+    let .Some(ns) = proj_rf_rat_mul_o(bias, rat_from_i64(1_000_000_000)) else {
+        fail proj_failed("rational overflow")
+    }
+    rat_ceil(ns) + 1
+}
+
+/// Convert non-BT.709 or full-range inputs to limited-range BT.709 during `scale`,
+/// leaving already-limited-range BT.709 clips untouched.
+priv fn scale_bt709_suffix(item: ProjMediaMetadata) -> str {
+    let pix = pjson_get_str(item.json, "pixel_format") ?? ""
+    let full_pix = pix.starts_with("yuvj")
+    if item.color_space == "bt709" && item.color_range == "tv" && !full_pix { return "" }
+    let in_mat = match item.color_space {
+        "bt709" => "bt709",
+        "smpte170m" | "bt470bg" => "bt601",
+        "fcc" => "fcc",
+        "smpte240m" => "smpte240m",
+        "bt2020nc" | "bt2020c" => "bt2020",
+        _ => "auto",
+    }
+    let in_rng = if item.color_range == "pc" || full_pix { "pc" }
+        else if item.color_range == "tv" { "tv" }
+        else { "auto" }
+    ":in_color_matrix=${in_mat}:in_range=${in_rng}:out_color_matrix=bt709:out_range=tv"
+}
+
+/// Integer pixel rect covered by the native engine's float32 fitted quad under
+/// the GPU top-left pixel-center rule (pixel `p` covered iff `e0 <= p + 0.5 < e1`).
+priv fn fitted_pixel_rect(clip: PJson, item: ProjMediaMetadata, size_w: i64, size_h: i64)
+    -> Option<PJson> {
+    let fit = pjson_get_str(clip, "fit") ?? "contain"
+    if fit == "stretch" { return .None }
+    let (sw, sh) = media_display_aspect(item)
+    if sw <= 0 || sh <= 0 { return .None }
+    let rc = proj_scene_rect_i64(clip, size_w, size_h)
+    let a = rc[2].to_f64() / sw.to_f64()
+    let b = rc[3].to_f64() / sh.to_f64()
+    let s = if fit == "contain" { if a < b { a } else { b } } else { if a > b { a } else { b } }
+    let dw = sw.to_f64() * s
+    let dh = sh.to_f64() * s
+    let fx = (rc[0].to_f64() + (rc[2].to_f64() - dw) / 2.0).to_f32()
+    let fy = (rc[1].to_f64() + (rc[3].to_f64() - dh) / 2.0).to_f32()
+    let dw32 = dw.to_f32()
+    let dh32 = dh.to_f32()
+    let x0 = std.f64.ceil(fx.to_f64() - 0.5).to_i64()
+    let x1 = std.f64.ceil((fx + dw32).to_f64() - 0.5).to_i64()
+    let y0 = std.f64.ceil(fy.to_f64() - 0.5).to_i64()
+    let y1 = std.f64.ceil((fy + dh32).to_f64() - 0.5).to_i64()
+    if fit == "cover" {
+        if x0 > rc[0] { x0 = rc[0] }
+        if x1 < rc[0] + rc[2] { x1 = rc[0] + rc[2] }
+        if y0 > rc[1] { y0 = rc[1] }
+        if y1 < rc[1] + rc[3] { y1 = rc[1] + rc[3] }
+    } else {
+        if x0 < rc[0] { x0 = rc[0] }
+        if x1 > rc[0] + rc[2] { x1 = rc[0] + rc[2] }
+        if y0 < rc[1] { y0 = rc[1] }
+        if y1 > rc[1] + rc[3] { y1 = rc[1] + rc[3] }
+    }
+    let pw = if x1 - x0 < 1 { 1 } else { x1 - x0 }
+    let ph = if y1 - y0 < 1 { 1 } else { y1 - y0 }
+    .Some(PJson.Arr([PJson.Int(x0), PJson.Int(y0), PJson.Int(pw), PJson.Int(ph)]))
+}
+
 priv struct ProjRfVideoSpec {
     rate: Rational
     speed: Rational
@@ -347,6 +429,7 @@ priv struct ProjRfVideoSpec {
     size_w: i64
     size_h: i64
     direct: bool
+    color_suffix: str
 }
 
 /// Exact `render._video`: per-picture filter chain and optional overlay, or a direct base.
@@ -397,6 +480,9 @@ priv fn proj_rf_video(clip: PJson, spec: ProjRfVideoSpec, chroma: str,
         let aspect = if fit == "cover" { "increase" } else { "decrease" }
         scale_out = "${scale}:force_original_aspect_ratio=${aspect}"
     }
+    if spec.color_suffix.len() > 0 {
+        scale_out = "${scale_out}${spec.color_suffix}"
+    }
     filters.push(scale_out)
     if fit == "cover" {
         let origin = ""
@@ -437,7 +523,7 @@ priv fn proj_rf_graph(project: PJson, media: [ProjMediaMetadata], start: i64, en
     let (width, height) = proj_rf_size(project)?
     let chroma = proj_rf_chroma(project, media)?
     let inputs: Vec<str> = []
-    let canvas = "color=black:s=${width}x${height}:r=${rat_to_str(rate)},trim=end_frame=${end - start}[base]"
+    let canvas = "color=black:s=${width}x${height}:r=${rat_to_str(rate)},trim=end_frame=${end - start},setparams=range=tv:colorspace=bt709[base]"
     let graph: Vec<str> = []
     let video = "[base]"
     let sounds: Vec<str> = []
@@ -510,21 +596,14 @@ priv fn proj_rf_graph(project: PJson, media: [ProjMediaMetadata], start: i64, en
                 && pjson_eq_py(pjson_get(clip, "opacity") ?? PJson.Int(1), PJson.Int(1))
                 && proj_rf_rect_is_full(clip, width, height)
             let aligned = proj_scene_aligned_fit(clip, item, width, height, 0.0)?
-            let bias = if rounding == "near" { rat_zero() } else { quantized_timebase_bias(item, rate) }
-            if rounding != "near" && rat_eq(bias, rat_zero()) {
-                let vpath = item.path.clone()
-                if !ms_quantized.contains(vpath.clone()) {
-                    ms_quantized.insert(vpath.clone(), has_whole_ms_pts(item, rate))
-                }
-                if ms_quantized.lookup(vpath) ?? false {
-                    bias = proj_rf_rat_new_o(1, 2000) ?? rat_zero()
-                }
-            }
+            let fit_rect = if aligned.is_some() { aligned } else { fitted_pixel_rect(clip, item, width, height) }
+            let bias = if rounding == "near" { rat_zero() } else { media_pts_bias(item, rate, mut ms_quantized) }
             let vspec = ProjRfVideoSpec {
                 rate: rate, speed: speed, source: pic_source, bias: bias, offset: begin - start,
                 length: finish - begin, size_w: width, size_h: height, direct: direct,
+                color_suffix: scale_bt709_suffix(item),
             }
-            let (filters, overlay_opt) = proj_rf_video(clip, vspec, chroma, aligned, rounding)?
+            let (filters, overlay_opt) = proj_rf_video(clip, vspec, chroma, fit_rect, rounding)?
             if direct {
                 canvas = "[${index}:v:0]${filters}[v${index}]"
             } else {

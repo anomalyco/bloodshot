@@ -1,0 +1,192 @@
+/// Matroska/WebM video-stream duration probing.
+///
+/// Matroska and WebM omit per-stream `duration_ts`, round container duration to
+/// the 1 ms timebase, and set `format.duration` to the longest stream (including
+/// audio). Read the video stream's `DURATION` tag as a seek hint and inspect its
+/// trailing video packet headers so CFR clips recover their exact rational length
+/// and longer audio tracks never append trailing black frames.
+namespace bloodshot
+
+priv fn parse_mkv_duration_tag(raw: str) -> Option<Rational> {
+    let t = raw.trim()
+    let c1 = t.find_byte_in(0, t.len(), ':')
+    if c1 == 0 || c1 + 1 >= t.len() { return .None }
+    let c2 = t.find_byte_in(c1 + 1, t.len(), ':')
+    if c2 <= c1 + 1 || c2 + 1 >= t.len() { return .None }
+    let .Some(hh) = proj_pm_py_int_str(t[0..c1].clone()) else { return .None }
+    let .Some(mm) = proj_pm_py_int_str(t[c1 + 1..c2].clone()) else { return .None }
+    if hh < 0 || mm < 0 || mm >= 60 { return .None }
+    let sec_part = t[c2 + 1..t.len()].clone()
+    let dot = sec_part.find_byte_in(0, sec_part.len(), '.')
+    let whole_s = if dot < sec_part.len() { sec_part[0..dot].clone() } else { sec_part.clone() }
+    let .Some(ss) = proj_pm_py_int_str(whole_s) else { return .None }
+    if ss < 0 || ss >= 60 { return .None }
+    let total_s = hh * 3600 + mm * 60 + ss
+    if dot + 1 >= sec_part.len() {
+        return .Some(rat_from_i64(total_s))
+    }
+    let frac_raw = sec_part[dot + 1..sec_part.len()]
+    let digits = if frac_raw.len() > 9u64 { 9u64 } else { frac_raw.len() }
+    let frac_num: i64 = 0
+    let frac_den: i64 = 1
+    for i in 0..digits {
+        let b = frac_raw.byte(i)
+        if b < '0' || b > '9' { return .None }
+        frac_num = frac_num * 10 + (b - '0').to_i64()
+        frac_den *= 10
+    }
+    try {
+        let frac = rat_new(frac_num, frac_den)?
+        .Some(rat_add(rat_from_i64(total_s), frac)?)
+    } catch {
+        RationalError { .. } => .None
+    }
+}
+
+priv fn mkv_stream_duration_tag(v: PJson) -> Option<Rational> {
+    let .Some(tags) = pjson_get(v, "tags") else { return .None }
+    if pjson_get_str(tags, "DURATION") is .Some(s) {
+        if parse_mkv_duration_tag(s) is .Some(r) { return .Some(r) }
+    }
+    if pjson_get_str(tags, "duration") is .Some(s) {
+        if parse_mkv_duration_tag(s) is .Some(r) { return .Some(r) }
+    }
+    .None
+}
+
+priv fn probe_mkv_last_video_packet(path: str, stream_sel: str, seek_sec: Option<i64>)
+    -> Option<(i64, i64)> needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-v", "error", "-protocol_whitelist", "file", "-nofind_stream_info",
+        "-select_streams", stream_sel.clone(),
+    ]
+    if seek_sec is .Some(sec) && sec > 0 {
+        args.push("-read_intervals")
+        args.push("${sec}%")
+    }
+    args.push("-show_entries")
+    args.push("packet=pts,duration")
+    args.push("-of")
+    args.push("csv=p=0")
+    args.push(path.clone())
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = move args
+    cmd.timeout_ns = 15_000_000_000u64
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) || ran.stderr.len() > 0 {
+        return .None
+    }
+    let best_pts: Option<i64> = .None
+    let best_dur: i64 = 0
+    for line in ran.stdout.lines() {
+        let row = line.trim()
+        if row.len() == 0 { continue }
+        let comma = row.find_byte_in(0, row.len(), ',')
+        let pts_s = if comma < row.len() { row[0..comma].clone() } else { row.clone() }
+        let .Some(pts) = proj_pm_py_int_str(pts_s) else { continue }
+        let dur: i64 = 0
+        if comma + 1 < row.len() {
+            let rest = row[comma + 1..row.len()]
+            let comma2 = rest.find_byte_in(0, rest.len(), ',')
+            let dur_s = if comma2 < rest.len() { rest[0..comma2].clone() } else { rest.clone() }
+            if proj_pm_py_int_str(dur_s) is .Some(d) && d > 0 { dur = d }
+        }
+        let take = match best_pts {
+            .Some(cur) => pts > cur || (pts == cur && dur > best_dur),
+            .None => true,
+        }
+        if take {
+            best_pts = .Some(pts)
+            best_dur = dur
+        }
+    }
+    let .Some(pts) = best_pts else { return .None }
+    .Some((pts, best_dur))
+}
+
+priv fn snap_mkv_cfr_duration(span: Rational, last_dur: i64, tb: Rational, rate: Rational)
+    -> Option<Rational> {
+    if !rat_gt(rate, rat_zero()) || !rat_gt(tb, rat_zero()) { return .None }
+    try {
+        let half = rat_new(1, 2)?
+        if !rat_lt(rat_mul(tb, rate)?, half) { return .None }
+        let last_idx = rat_round(rat_mul(span, rate)?)
+        if last_idx < 0 { return .None }
+        let expected = rat_div(rat_from_i64(last_idx), rate)?
+        let span_err = rat_abs(rat_sub(span, expected)?)?
+        if rat_gt(span_err, tb) { return .None }
+        if last_dur > 0 {
+            let period = rat_div(rat_one(), rate)?
+            let dur_r = rat_mul(rat_from_i64(last_dur), tb)?
+            let dur_err = rat_abs(rat_sub(dur_r, period)?)?
+            if rat_gt(dur_err, tb) { return .None }
+        }
+        .Some(rat_div(rat_from_i64(last_idx + 1), rate)?)
+    } catch {
+        RationalError { .. } => .None
+    }
+}
+
+/// Derive a Matroska/WebM video stream's duration anchored at `vstart_r`.
+priv fn probe_mkv_video_duration(path: str, v: PJson, tb: Rational, vstart_r: Rational,
+    fmt_dur: Rational) -> Option<Rational> needs { std.sys.Process } {
+    if !rat_gt(tb, rat_zero()) { return .None }
+    let end_hint = mkv_stream_duration_tag(v)
+    let stream_sel = match proj_pm_json_int(pjson_get(v, "index") ?? PJson.Null) {
+        .Some(idx) if idx >= 0 => "${idx}",
+        _ => "v:0",
+    }
+    let seek_hint = end_hint ?? fmt_dur
+    let hint_sec = rat_floor(seek_hint)
+    let tail: Option<(i64, i64)> = if hint_sec > 10 {
+        probe_mkv_last_video_packet(path, stream_sel, .Some(hint_sec - 2))
+    } else {
+        .None
+    }
+    let pkt = if tail.is_some() {
+        tail
+    } else {
+        probe_mkv_last_video_packet(path, stream_sel, .None)
+    }
+    let .Some((max_pts, last_dur)) = pkt else {
+        if end_hint is .Some(eh) && rat_gt(eh, vstart_r) {
+            return try { .Some(rat_sub(eh, vstart_r)?) } catch { RationalError { .. } => .None }
+        }
+        return .None
+    }
+    let span_opt: Option<Rational> = try {
+        let last_pts_r = rat_mul(rat_from_i64(max_pts), tb)?
+        if rat_lt(last_pts_r, vstart_r) { return .None }
+        Option.Some(rat_sub(last_pts_r, vstart_r)?)
+    } catch {
+        RationalError { .. } => Option.None
+    }
+    let .Some(span) = span_opt else { return .None }
+    let avg = proj_pm_json_fraction(pjson_get(v, "avg_frame_rate") ?? PJson.Null)
+    let rfr = proj_pm_json_fraction(pjson_get(v, "r_frame_rate") ?? PJson.Null)
+    if avg is .Some(ar) && rfr is .Some(rr) && rat_gt(ar, rat_zero()) && rat_eq(ar, rr) {
+        if snap_mkv_cfr_duration(span, last_dur, tb, ar) is .Some(exact) {
+            return .Some(exact)
+        }
+    }
+    if last_dur > 0 {
+        return try {
+            .Some(rat_add(span, rat_mul(rat_from_i64(last_dur), tb)?)?)
+        } catch {
+            RationalError { .. } => .None
+        }
+    }
+    if rfr is .Some(rr) && rat_gt(rr, rat_zero()) {
+        return try {
+            .Some(rat_add(span, rat_div(rat_one(), rr)?)?)
+        } catch {
+            RationalError { .. } => .None
+        }
+    }
+    if end_hint is .Some(eh) && rat_gt(eh, vstart_r) {
+        return try { .Some(rat_sub(eh, vstart_r)?) } catch { RationalError { .. } => .None }
+    }
+    .None
+}
