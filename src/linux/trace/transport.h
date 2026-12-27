@@ -4,7 +4,7 @@
 typedef struct {
   Axes frame,coat_frame;
   V p,local,geometric,base,emission;
-  float rough,coat_rough,metal,water,ao,footprint;
+  float rough,coat_rough,coat_widen,metal,water,ao,footprint;
   bool front;
   V level;
   V2 tissue,strand;
@@ -81,6 +81,8 @@ typedef struct {
   bool has_glossy;
   Guide *guide;
   PtMedia *media;
+  V *matte;
+  bool has_matte;
   const uint32_t *budget;
   struct Reservoir *di;
   unsigned fields;

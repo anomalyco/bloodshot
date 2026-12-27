@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include "../../gpu/pathtrace_camera_abi.h"
 #include "../../gpu/pathtrace_draw_abi.h"
+#include "../../gpu/pathtrace_mat_ext_abi.h"
 
 enum { TreeDepth=44, CameraWords=BS_CAM_WORDS, DrawWords=BS_DRAW_WORDS, PriorLimit=BS_CAM_MAX_HISTORY, MotionBit=BS_SPAN_MOVING,
        PaintBit=BS_SPAN_PAINT, GroomBit=BS_SPAN_GROOM, CountMask=BS_SPAN_COUNT_MASK,
@@ -57,6 +58,7 @@ typedef struct {
 typedef struct Facet Facet;
 typedef struct {
   Material m;
+  const BsMatExt *ext;
   const Facet *facets;
   const Packed *packed;
   Mesh *canopy;
@@ -130,6 +132,7 @@ typedef struct {
   struct TraceBuffers *device;
   struct History *history;
   struct Fire *fire;
+  struct PtMatExt *mat_ext;
 } Scene;
 
 typedef struct {
@@ -161,5 +164,12 @@ const char *pt_dome(World *w);
 const char *pt_light_tree(World *w);
 V pt_env(const World *w,V d,float *pdf);
 V pt_env_sample(const World *w,float a,float b,V *dir,float *pdf);
+const char *pt_mat_ext_pending(const uint32_t *exts,uint64_t nexts,const uint32_t *ext_of_draw,uint64_t ndraws);
+void pt_mat_ext_clear_pending(void);
+void pt_mat_ext_reset(Scene *s);
+void pt_mat_ext_commit(Scene *s);
+const char *pt_mat_ext_stage(const uint32_t *exts,uint64_t nexts,const uint32_t *ext_of_draw,uint64_t ndraws);
+const BsMatExt *pt_mat_ext_lookup(const struct PtMatExt *t,uint32_t draw_id);
+uint64_t pt_mat_ext_version(const struct PtMatExt *t);
 const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float *out);
 #pragma GCC visibility pop

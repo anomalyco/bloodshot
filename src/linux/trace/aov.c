@@ -229,13 +229,14 @@ static BsHalf aov_half_clamp(float v, float cap) {
 }
 
 static void aov_pack_channel(const Exposure *e, size_t pixels, unsigned bit, BsHalf *dst) {
-  if (bit & (PtAovLighting | PtAovMedia)) {
-    const float cap = bit == PtAovTransmittance ? 1.f : 65000.f;
+  if (bit & (PtAovLighting | PtAovMedia | PtAovMatte)) {
+    const float cap = (bit == PtAovTransmittance || bit == PtAovMatte) ? 1.f : 65000.f;
     for (size_t i = 0; i < pixels; ++i) {
       V c = bit == PtAovDiffuse ? e->output[i].xyz :
             bit == PtAovSpecular ? e->glossy[i].xyz :
             bit == PtAovVolume ? e->media[i].volume :
-            bit == PtAovSky ? e->media[i].sky : e->media[i].transmittance;
+            bit == PtAovSky ? e->media[i].sky :
+            bit == PtAovMatte ? e->matte[i] : e->media[i].transmittance;
       BsHalf *o = dst + 4u * i;
       o[0] = aov_half_clamp(c.x, cap);
       o[1] = aov_half_clamp(c.y, cap);
@@ -307,6 +308,11 @@ const char *pt_aov_write(const PtAov *aov, unsigned subset, const Exposure *e, u
   if (!e || !aov->w || !aov->h) return "AOV exposure missing";
   if ((mask & PtAovGuides) && !e->guide) return "AOV guide buffer missing";
   if ((mask & PtAovMedia) && !e->media) return "AOV media buffer missing";
+  if ((mask & PtAovMatte) && (!e->has_matte || !e->matte)) {
+    fprintf(stderr, "aov: skipping matte (not yet tracked on this backend)\n");
+    mask &= ~PtAovMatte;
+    if (!mask) return NULL;
+  }
   if ((mask & PtAovLighting) && (!e->has_glossy || !e->output || !e->glossy)) {
     fprintf(stderr, "aov: skipping diffuse/specular (raw lobe split unavailable)\n");
     mask &= ~PtAovLighting;

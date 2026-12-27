@@ -18,7 +18,7 @@ enum {
   PtAovGuides        = PtAovAlbedo | PtAovNormal | PtAovRoughness | PtAovDepth | PtAovId,
   PtAovLighting      = PtAovDiffuse | PtAovSpecular,
   PtAovMedia         = PtAovVolume | PtAovSky | PtAovTransmittance,
-  PtAovSupported     = PtAovDefault | PtAovMedia,
+  PtAovSupported     = PtAovDefault | PtAovMedia | PtAovMatte,
 };
 
 typedef struct {

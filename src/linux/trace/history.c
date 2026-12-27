@@ -12,7 +12,7 @@ typedef struct History {
   Slot slots[Capacity];
   uint64_t used[Capacity],clock;
   unsigned width,height,stride,limit,span,mode;
-  uint64_t vertices,images;
+  uint64_t vertices,images,mat_ext;
   uint32_t *budget;
   float *mass;
   size_t scratch_cap;
@@ -55,7 +55,7 @@ static Slot *lookup(History *h,const float *p,unsigned age,Slot *fallback,bool *
   h->used[choice]=++h->clock;
   return &h->slots[choice];
 }
-static const char *record(Scene *s,History *h,Exposure e,V4 *tmp,Slot *slot) {
+static const char *record(Scene *s,History *h,Exposure e,V4 *tmp,Slot *slot,bool *has_matte) {
   size_t n=(size_t)e.width*e.height;
   if (!slot->key) {
     slot->key=malloc(4ull*s->stride);
@@ -89,6 +89,7 @@ static const char *record(Scene *s,History *h,Exposure e,V4 *tmp,Slot *slot) {
   e.budget=budget;
   const char *err=pt_raw(s,&e);
   if (err) { discard(slot); return err; }
+  if (has_matte) *has_matte=e.has_matte;
   // A tight spatial prefilter of this exposure only. Filtering the blend
   // instead can leak stale illumination into a newly uncovered pixel.
   pt_filter(&e,tmp);
@@ -110,7 +111,8 @@ const char *pt_temporal(Scene *s,Exposure *e,V4 *tmp) {
   const char *select=getenv("BLOODSHOT_TRACE");
   unsigned mode=!select || !strcmp(select,"auto") ? 0 : !strcmp(select,"cpu") ? 1 :
                 !strcmp(select,"wgpu") ? 2 : 3;
-  if (h->vertices!=s->bank.version || h->images!=s->maps->version || h->stride!=s->stride ||
+  uint64_t me_ver=pt_mat_ext_version(s->mat_ext);
+  if (h->vertices!=s->bank.version || h->images!=s->maps->version || h->mat_ext!=me_ver || h->stride!=s->stride ||
       h->width!=e->width || h->height!=e->height || h->mode!=mode) {
     for (unsigned i=0;i<h->limit;i++)
       discard(&h->slots[i]);
@@ -125,7 +127,7 @@ const char *pt_temporal(Scene *s,Exposure *e,V4 *tmp) {
     h->stride=s->stride;
     h->width=e->width;
     h->height=e->height;
-    h->vertices=s->bank.version; h->images=s->maps->version;
+    h->vertices=s->bank.version; h->images=s->maps->version; h->mat_ext=me_ver;
     h->limit=lo(Capacity,CacheBytes/bytes);
     h->span=lo(Slots,h->limit);
     h->clock=1;
@@ -136,8 +138,8 @@ const char *pt_temporal(Scene *s,Exposure *e,V4 *tmp) {
   Merge m={.e=e,.current=source};
   const char *err=NULL;
   unsigned hits=0,reads=0;
-  if (hit && !e->media) hits++;
-  else if ((err=record(s,h,*e,tmp,source))) goto done;
+  if (hit && !e->media && !e->matte) hits++;
+  else if ((err=record(s,h,*e,tmp,source,&e->has_matte))) goto done;
   reads++;
   memcpy(e->output,source->raw,n*sizeof(V4));
   if (e->guide) memcpy(e->guide,source->guide,n*sizeof(Guide));
@@ -161,11 +163,11 @@ const char *pt_temporal(Scene *s,Exposure *e,V4 *tmp) {
     World w;
     err=pt_world(&w,s,past);
     if (err) { pt_release(&w); goto done; }
-    Exposure old=*e; old.world=&w; old.media=NULL;
+    Exposure old=*e; old.world=&w; old.media=NULL; old.matte=NULL;
     m.past=&w;
     m.prior=lookup(h,past,age,&prior,&hit);
     if (hit) hits++;
-    else err=record(s,h,old,tmp,m.prior);
+    else err=record(s,h,old,tmp,m.prior,NULL);
     if (!err) bs_rows(e->height,pt_project_row,&m);
     pt_release(&w);
     if (err) goto done;

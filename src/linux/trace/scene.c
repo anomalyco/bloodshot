@@ -391,6 +391,7 @@ static bool invertible(Axes a,Axes b) {
   return true;
 }
 const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
+  pt_mat_ext_reset(s);
   const float *p=in.p;
   if (!p || in.np<CameraWords+DrawWords || in.np>UINT32_MAX || !integer(p[BS_CAM_HISTORY_EXTRA],0,PriorLimit) ||
       !all_finite(p,in.np)) return "invalid or non-finite Scene3D exposure packet";
@@ -492,6 +493,7 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
   s->packet=packet;
   s->stride=stride;
   s->control=control;
+  pt_mat_ext_commit(s);
   return NULL;
 }
 
@@ -527,6 +529,7 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     Material *m=&o->m;
     memcpy(m,c+CameraWords+j*DrawWords,sizeof *m);
     int kind=m->finish.w;
+    if (s->mat_ext && kind==BS_DRAW_INSTANCE) o->ext=pt_mat_ext_lookup(s->mat_ext,j);
     o->open=(Pose){{m->x.xyz,m->y.xyz,m->z.xyz},m->origin.xyz};
     o->close=(Pose){{m->close_x.xyz,m->close_y.xyz,m->close_z.xyz},m->close_origin.xyz};
     o->moves=m->close_origin.w>0;

@@ -176,6 +176,13 @@ float pt_fiber_exit(const World *w,const Surface *s,const Material *m,Ray r,floa
   if ((dot(face(w,h,time).t.g,r.d)<0)==(radius>0)) return 0;
   return lo(end,h.t+hi(0x1p-19f,h.t*0x1p-18f));
 }
+// GGX slopes have variance alpha^2/2 per axis, so averaging away a slope
+// variance s2 leaves alpha^2 + 2*s2 (Olano and Baker, LEAN mapping).
+static inline float widen_rough(float rough,float widen) { return sqrtf(sqrtf(lo(1.f,sq(rough*rough)+widen))); }
+static inline float normal_variance(float nlen,float strength,float aa) {
+  // The last term is the length lost to 16-bit rounding of a unit normal.
+  return 2.f*aa*sq(strength)*hi(0.f,(1.f-nlen)/hi(nlen,.05f)-3.e-5f);
+}
 Surface pt_surface(const World *w,Hit h,Ray r,float time,float width,Axes frame,bool raster,bool allow_pom) {
   const Object *o=w->objects+h.id;
   const Material *m=&o->m;
@@ -185,7 +192,7 @@ Surface pt_surface(const World *w,Hit h,Ray r,float time,float width,Axes frame,
     V g=dot(t->g,r.d)>0 ? -t->g : t->g;
     Axes ff=front ? t->front : t->back;
     return (Surface){ff,ff,r.o+r.d*h.t,t->a+h.u*t->ab+h.v*t->ac,
-      g,clip(m->base.xyz),m->emit.xyz,m->base.w,m->optic.y,m->emit.w,0,1.f,width,front,
+      g,clip(m->base.xyz),m->emit.xyz,m->base.w,m->optic.y,0.f,m->emit.w,0,1.f,width,front,
       front ? t->front.z : t->back.z,{1,0},{0,0}};
   }
   Face hit=face(w,h,time);
@@ -200,7 +207,7 @@ Surface pt_surface(const World *w,Hit h,Ray r,float time,float width,Axes frame,
   if (o->canopy) t.st.y=.5f;
   V2 st=t.st+h.u*t.u+h.v*t.v;
   Axes f=tangent(n,t.tx,t.ty);
-  Surface s={f,f,r.o+r.d*h.t,t.a+h.u*t.ab+h.v*t.ac,g,m->base.xyz,m->emit.xyz,m->base.w,m->optic.y,m->emit.w,0,1.f,width,front,n,
+  Surface s={f,f,r.o+r.d*h.t,t.a+h.u*t.ab+h.v*t.ac,g,m->base.xyz,m->emit.xyz,m->base.w,m->optic.y,0.f,m->emit.w,0,1.f,width,front,n,
       {1,0},{0,0}};
   Domain d={};
   float paint_dr=0.f,paint_dm=0.f;
@@ -253,12 +260,20 @@ Surface pt_surface(const World *w,Hit h,Ray r,float time,float width,Axes frame,
   }
   V bump=rgb(0);
   float base_coat_rough=s.coat_rough;
+  float aa=(inst && o->ext) ? o->ext->specular_aa : 0.f;
   if (m->maps.y) {
     V q=2*read_map(w,m->maps.y,false,uv)-1;
     // Toksvig variance-to-roughness from mipmapped (non-renormalized) tangent normals.
     // RG16 slope maps store Z=1 (length >= 1), so they stay untouched.
     float nlen=norm(q);
-    if (nlen>.05f && nlen<.999f) {
+    if (aa>0.f) {
+      float widen=normal_variance(nlen,m->detail.y,aa);
+      s.rough=widen_rough(s.rough,widen);
+      if (!(m->scatter.w>0)) {
+        s.coat_rough=widen_rough(s.coat_rough,widen);
+        s.coat_widen=sq(sq(s.coat_rough))-sq(sq(base_coat_rough));
+      }
+    } else if (nlen>.05f && nlen<.999f) {
       float s2=(1.f-nlen)/nlen;
       float k=lo(m->detail.y,1.5f);
       float var=s2*k*k;
@@ -272,7 +287,9 @@ Surface pt_surface(const World *w,Hit h,Ray r,float time,float width,Axes frame,
     float coat_str=inst ? m->surface.w : 1.f;
     V q=2*read_map(w,m->scatter.w,false,coat_uv)-1;
     float cnlen=norm(q);
-    if (cnlen>.05f && cnlen<.999f) {
+    if (aa>0.f) {
+      s.coat_rough=widen_rough(s.coat_rough,normal_variance(cnlen,coat_str,aa));
+    } else if (cnlen>.05f && cnlen<.999f) {
       float cs2=(1.f-cnlen)/cnlen;
       float ck=lo(coat_str,1.5f);
       s.coat_rough=sqrtf(sat(s.coat_rough*s.coat_rough+cs2*ck*ck));
@@ -322,6 +339,7 @@ Surface pt_surface(const World *w,Hit h,Ray r,float time,float width,Axes frame,
       float pool=smooth(.45f,.95f,s.water);
       bump*=1.f-pool;
       if (!(m->scatter.w>0)) s.coat_rough=lerp(s.coat_rough,base_coat_rough,pool);
+      if (s.coat_widen>0.f) s.coat_widen=lo(s.coat_widen,hi(0.f,sq(sq(s.coat_rough))-sq(sq(base_coat_rough))));
     }
   }
   if (dot(bump,bump)>0) {

@@ -147,7 +147,8 @@ Lobes pt_finish(const Material *m,const Surface *s,V view) {
     coat_rough=sqrtf(sat(coat_rough*coat_rough+fp*fp*.14f));
   }
   float rough=s->rough,alpha=rough*rough,aniso=m->optic.x;
-  if (l.coat>0) alpha=sqrtf(lo(1,sq(alpha)+2*l.coat*sq(sq(coat_rough))));
+  // Relief the coat shares with the base has widened the base already.
+  if (l.coat>0) alpha=sqrtf(lo(1,sq(alpha)+2*l.coat*hi(0.f,sq(sq(coat_rough))-s->coat_widen)));
   l.alpha=slopes(alpha,sqrtf(1-.92f*fabsf(aniso)));
   if (aniso<0) l.alpha=l.alpha.yx;
   if (m->finish.w<0) return l;

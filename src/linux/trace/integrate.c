@@ -443,9 +443,10 @@ static inline __attribute__((always_inline)) void pixels(void *ptr,unsigned y,bo
     const float *bg=e->backdrop ? e->backdrop+4*pixel : NULL;
     unsigned count=budget(e,x,y);
     if (e->world->stellar && !c[BS_CAM_HISTORY_COUNT]) count=pt_limb(e,x,y,count);
-    bool split=e->glossy!=NULL,want_media=e->media!=NULL;
+    bool split=e->glossy!=NULL,want_media=e->media!=NULL,want_matte=e->matte!=NULL;
     V4 total={0},gtotal={0};
     PtMedia msum={0};
+    V matte_sum=rgb(0);
     float meter=0;
     float mean=0,m2=0,third=0;
     V worst=rgb(0),next=rgb(0),worst_d=rgb(0),next_d=rgb(0);
@@ -466,6 +467,13 @@ static inline __attribute__((always_inline)) void pixels(void *ptr,unsigned y,bo
         if (finite3(eye.volume)) msum.volume+=eye.volume;
         if (finite3(eye.sky)) msum.sky+=eye.sky;
         if (finite3(eye.transmittance)) msum.transmittance+=eye.transmittance;
+      }
+      if (want_matte && g.id<e->world->count) {
+        const BsMatExt *me=e->world->objects[g.id].ext;
+        if (me && me->matte_group) {
+          uint32_t mg=me->matte_group;
+          matte_sum+=v3(mg==1u ? 1.f : 0.f,mg==2u ? 1.f : 0.f,mg==3u ? 1.f : 0.f);
+        }
       }
       if (guide.id==PaneImage) {
         guide=g;
@@ -539,6 +547,7 @@ static inline __attribute__((always_inline)) void pixels(void *ptr,unsigned y,bo
       float scale=expv/count;
       e->media[pixel]=(PtMedia){msum.volume*scale,msum.sky*scale,clip(msum.transmittance/count)};
     }
+    if (want_matte) e->matte[pixel]=clip(matte_sum/count);
     if (e->guide) {
       if (e->budget) { mixed|=e->guide[pixel].id!=guide.id; guide=e->guide[pixel]; }
       if (mixed) { guide.id=Mixed; guide.tint=rgb(1); }
@@ -551,6 +560,7 @@ static void row(void *ptr,unsigned y) { pixels(ptr,y,false); }
 const char *pt_raw(Scene *s,Exposure *e) {
   bool dispatched=false;
   e->has_glossy=false;
+  e->has_matte=false;
   const char *err=pt_gpu(s,e,&dispatched);
   if (!err && !dispatched) {
     if (!(e->control&Generic)) pt_specialize(e->world);
@@ -562,6 +572,7 @@ const char *pt_raw(Scene *s,Exposure *e) {
     if (!err) {
       bs_rows(e->height,simple ? direct_row : row,e);
       if (e->glossy) e->has_glossy=true;
+      if (e->matte) e->has_matte=true;
     }
     free(e->di); e->di=NULL;
     free(e->grid); e->grid=NULL;
@@ -633,6 +644,7 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   bool filter_here=need_denoise && !c[BS_CAM_HISTORY_COUNT];
   bool need_guide=filter_here || (aov.mask&PtAovGuides)!=0;
   bool need_media=(aov.mask&PtAovMedia)!=0;
+  bool need_matte=(aov.mask&PtAovMatte)!=0;
   if ((ps=plate_acquire(n))) {
     owned=false;
     void *po=plate_grow(ps->output,&ps->out_cap,sizeof(V4)*n);
@@ -657,7 +669,8 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
     if (need_denoise) { e.glossy=malloc(sizeof(V4)*n); tmp=malloc(sizeof(V4)*2*n); }
   }
   if (need_media) e.media=malloc(sizeof(PtMedia)*n);
-  if (!e.output || (need_guide && !e.guide) || (need_media && !e.media) || (need_denoise && (!e.glossy || !tmp))) {
+  if (need_matte) e.matte=malloc(sizeof(V)*n);
+  if (!e.output || (need_guide && !e.guide) || (need_media && !e.media) || (need_matte && !e.matte) || (need_denoise && (!e.glossy || !tmp))) {
     error="Scene3D plate allocation failed"; goto done;
   }
   for (unsigned j=0;j<world.count;j++) {
@@ -674,7 +687,7 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   if (filter_here) pt_filter(&e,tmp);
   if ((error=pt_photons(&e))) goto done;
   if ((error=pt_shafts(&e))) goto done;
-  if ((aov.mask&PtAovMedia) && (error=pt_aov_write(&aov,PtAovMedia,&e,tick))) goto done;
+  if ((aov.mask&(PtAovMedia|PtAovMatte)) && (error=pt_aov_write(&aov,PtAovMedia|PtAovMatte,&e,tick))) goto done;
   for (size_t j=0;j<n;j++) {
     V4 v=e.output[j];
     if (!finite3(v.xyz) || !isfinite(v.w)) { error="non-finite Scene3D sample"; goto done; }
@@ -683,6 +696,7 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   }
 done:
   free(e.media);
+  free(e.matte);
   if (ps) ps->busy=false;
   else if (owned) {
     free(e.output);
