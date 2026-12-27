@@ -94,8 +94,18 @@ pub fn draw_pill(
 /// overhang.
 priv const TEXT_BOX_PAD_PT: f32 = 4.0
 
-/// One `draw_text_spec` node whose box width is fitted after `eval_place` to the active layout's
-/// measured `laid.line[node] + TEXT_BOX_PAD_PT` (native host font metrics under
+/// Vertical allowance in points (1 pt top, 1 pt bottom) added when a single-line text box grows to
+/// fit a taller measured face (such as Segoe UI at `2724/2048 = 1.3301` em), covering baseline
+/// pixel snapping and 1 px anti-aliased descender fringe at 1x.
+priv const TEXT_BOX_VPAD_PT: f32 = 2.0
+
+/// Upper bound on an auto-fitted single-line `TextRun` box height in ems, matching
+/// `src/project/text/typography_layout.blood` so every backend stays strictly below
+/// `ui.engine.RUN_WRAP_HEIGHT_RATIO` (`2.2`) after 1/16 pt `size_milli` rounding.
+priv const TEXT_BOX_MAX_EM: f32 = 2.0
+
+/// One `draw_text_spec` (or `FaceTable.draw_text`) node whose box is fitted after `eval_place` to
+/// the active layout's measured metrics (native host font metrics under
 /// `eval_scene_frame_host_into`, `TextSystem` metrics under `eval_scene_frame_into`).
 @derive(Copy)
 priv struct AutoTextFit {
@@ -103,19 +113,105 @@ priv struct AutoTextFit {
     /// Optional auto-sized mask box from `draw_masked_rise_spec` / `draw_slot_roll_spec`, or
     /// `ui.NO_NODE` for plain or caller-masked text.
     mask: u32
+    /// False for `FaceTable.draw_text`, which already carries the exact registered-face advance and
+    /// only needs vertical expansion when the host face is taller than `line_height(size_pt)`.
+    fit_w: bool = true
 }
 
 @budget(max_heap_allocs: 0)
-priv fn resize_place_wrapper(parents: [u32], child: u64, child_x: f32, child_w: f32, mut targets: Vec<ui.Rect>) {
+priv fn resize_place_wrapper(parents: [u32], child: u64, cr: ui.Rect, mut targets: Vec<ui.Rect>) {
     if child >= parents.len { return }
     let up = parents[child]
     if up == ui.NO_NODE { return }
     let p = up.to_u64()
     if p >= targets.len() { return }
     let pr = targets[p]
-    let pw = ui.nonneg_f32((child_x - pr.x) + child_w)
-    if pw != pr.w {
-        targets[p] = ui.Rect { w: pw, ..pr }
+    let pw = ui.nonneg_f32((cr.x - pr.x) + cr.w)
+    let ph = ui.nonneg_f32((cr.y - pr.y) + cr.h)
+    if pw != pr.w || ph != pr.h {
+        targets[p] = ui.Rect { w: pw, h: ph, ..pr }
+    }
+}
+
+/// Target single-line box height in points when growing a `line_height(size_pt)` box to fit a
+/// taller measured face (`ascent + descent + leading`). Faces at or below `cur_h` (including
+/// `SfText` and macOS SF Pro) return `cur_h` unchanged, and repeated calls are idempotent.
+@inline @budget(max_heap_allocs: 0)
+priv fn auto_text_want_h(cur_h: f32, measured_h: f32, size_pt: f32) -> f32 {
+    if !std.f32.is_finite(cur_h) || !std.f32.is_finite(measured_h) || !std.f32.is_finite(size_pt) || !(size_pt > 0.0) {
+        return cur_h
+    }
+    // Ignore 1-2 ULP drift from recovering the private `Laid.line_h` slot via `resolved_base`.
+    let eps = std.num.max<f32>(0.001, cur_h * 0.0001)
+    if !(measured_h > cur_h + eps) { return cur_h }
+    let max_h = std.num.max<f32>(cur_h, size_pt * TEXT_BOX_MAX_EM)
+    std.num.min<f32>(measured_h + TEXT_BOX_VPAD_PT, max_h)
+}
+
+/// Recovers the measured single-line `ink.h` (`ascent + descent + leading`) stored in
+/// `ui.engine.Laid` for an unpadded, non-cap-trimmed `Kind.Text` node with zero allocations.
+/// `ui.engine.resolved_base(decl, laid, ni, 0.0)` returns `laid.base[ni] - line_h * 0.5` for
+/// single-line text and `laid.base[ni]` when `line_h == 0.0` (multiline or cell medium).
+@inline @budget(max_heap_allocs: 0)
+priv fn measured_single_line_h(decl: ui.engine.Decl, laid: ui.engine.Laid, ni: u64) -> f32 {
+    if ni >= laid.base.len() || ni >= decl.font.len() || ni >= decl.style.len() { return 0.0 }
+    let si = decl.style[ni].to_u64()
+    if si < decl.styles.len() && decl.styles[si].text_trim == ui.TextTrim.Cap { return 0.0 }
+    let base = laid.base[ni]
+    if !std.f32.is_finite(base) { return 0.0 }
+    let r0 = ui.engine.resolved_base(decl, laid, ni, 0.0)
+    if !std.f32.is_finite(r0) { return 0.0 }
+    let lh = (base - r0) * 2.0
+    if std.f32.is_finite(lh) && lh > 0.0 { lh } else { 0.0 }
+}
+
+/// Expands single-line auto-fitted text boxes (and any paired auto-sized rise/roll mask)
+/// symmetrically around their vertical center when the measured face is taller than `cur.h`.
+/// Every native backend centers a single-line run at `y + (h + asc - desc) * 0.5` and clips to
+/// `[y, y + h]`, so `(y - pad, h + 2 * pad)` preserves the exact baseline while giving descenders
+/// and ascenders full room without shifting macOS SF Pro or `SfText` frames.
+@budget(max_heap_allocs: 0)
+priv fn fit_auto_text_heights(fits: [AutoTextFit], decl: ui.engine.Decl, mut laid: ui.engine.Laid) {
+    if fits.len == 0 { return }
+    let kinds = decl.kind.view_of()
+    let parents = decl.parent.view_of()
+    let n_decl = std.num.min<u64>(kinds.len, parents.len)
+    let n_tgt = laid.target.len()
+    let n = std.num.min<u64>(n_decl, std.num.min<u64>(n_tgt, decl.font.len()))
+    for k in 0..fits.len {
+        let fit = fits[k]
+        let ni = fit.node.to_u64()
+        if ni >= n || !(kinds[ni] is ui.engine.Kind.Text) { continue }
+        let cur = laid.target[ni]
+        let measured_h = measured_single_line_h(decl, laid, ni)
+        let want_h = auto_text_want_h(cur.h, measured_h, decl.font[ni].effective_pt())
+        let dh = want_h - cur.h
+        if !(dh > 0.0) { continue }
+        let pad = dh * 0.5
+        let next = ui.Rect { y: cur.y - pad, h: want_h, ..cur }
+        laid.target[ni] = next
+        resize_place_wrapper(parents, ni, next, mut laid.target)
+        if fit.mask != ui.NO_NODE {
+            let mi = fit.mask.to_u64()
+            if mi < n_decl && mi < n_tgt {
+                // Slot rolls share one auto-mask across old/new runs at the same size and face;
+                // expand it only once.
+                let seen = for j in 0..k {
+                    if fits[j].mask == fit.mask {
+                        let jn = fits[j].node.to_u64()
+                        if jn < n && (kinds[jn] is ui.engine.Kind.Text) && laid.target[jn].h >= want_h {
+                            break true
+                        }
+                    }
+                } else { false }
+                if !seen {
+                    let mr = laid.target[mi]
+                    let next_m = ui.Rect { y: mr.y - pad, h: mr.h + dh, ..mr }
+                    laid.target[mi] = next_m
+                    resize_place_wrapper(parents, mi, next_m, mut laid.target)
+                }
+            }
+        }
     }
 }
 
@@ -135,6 +231,7 @@ priv fn fit_auto_text_targets(
     let n = std.num.min<u64>(n_decl, std.num.min<u64>(n_tgt, lines.len))
     for k in 0..fits.len {
         let fit = fits[k]
+        if !fit.fit_w { continue }
         let ni = fit.node.to_u64()
         if ni >= n || !(kinds[ni] is ui.engine.Kind.Text) { continue }
         let adv = lines[ni]
@@ -142,8 +239,9 @@ priv fn fit_auto_text_targets(
         let want_w = adv + TEXT_BOX_PAD_PT
         let cur = targets[ni]
         if want_w != cur.w {
-            targets[ni] = ui.Rect { w: want_w, ..cur }
-            resize_place_wrapper(parents, ni, cur.x, want_w, mut targets)
+            let next = ui.Rect { w: want_w, ..cur }
+            targets[ni] = next
+            resize_place_wrapper(parents, ni, next, mut targets)
         }
         if fit.mask != ui.NO_NODE {
             let mi = fit.mask.to_u64()
@@ -154,7 +252,7 @@ priv fn fit_auto_text_targets(
                 // narrow registered faces as well as widening); later runs sharing it (slot roll)
                 // expand to the wider of the two.
                 let seen = for j in 0..k {
-                    if fits[j].mask == fit.mask {
+                    if fits[j].fit_w && fits[j].mask == fit.mask {
                         let jn = fits[j].node.to_u64()
                         if jn < n && (kinds[jn] is ui.engine.Kind.Text) && std.f32.is_finite(lines[jn]) && lines[jn] > 0.0 {
                             break true
@@ -163,8 +261,9 @@ priv fn fit_auto_text_targets(
                 } else { false }
                 let next_mw = if seen { std.num.max<f32>(mr.w, want_mw) } else { want_mw }
                 if next_mw != mr.w {
-                    targets[mi] = ui.Rect { w: next_mw, ..mr }
-                    resize_place_wrapper(parents, mi, mr.x, next_mw, mut targets)
+                    let next_m = ui.Rect { w: next_mw, ..mr }
+                    targets[mi] = next_m
+                    resize_place_wrapper(parents, mi, next_m, mut targets)
                 }
             }
         }
@@ -172,12 +271,15 @@ priv fn fit_auto_text_targets(
 }
 
 /// Fits every `draw_text_spec` line (and any auto-sized rise/roll mask paired with it) to the
-/// unclamped line advance `eval_place` just measured in `laid.line`, plus `TEXT_BOX_PAD_PT`.
+/// unclamped line advance `eval_place` just measured in `laid.line`, plus `TEXT_BOX_PAD_PT`, and
+/// symmetrically grows the line box height (plus `FaceTable.draw_text`) whenever the measured
+/// single-line font height exceeds `line_height(size_pt)` (capped at `TEXT_BOX_MAX_EM` em).
 ///
-/// Unlike `ui.Sizing.Hug`, this never clamps a line to its parent stack's width (so lines in a
-/// `bleed_begin` scope or off-screen under a `CameraRig` keep their full width instead of picking
-/// up an ellipsis) and preserves the 4 pt allowance against 1/16 pt size rounding and trailing
-/// glyph overhang. Explicit `View.text_box` callers and caller-supplied masks are untouched.
+/// Unlike `ui.Sizing.Hug`, this never clamps a line to its parent stack's width or triggers a
+/// second wrapping probe (so lines in a `bleed_begin` scope or off-screen under a `CameraRig` keep
+/// their full width instead of picking up an ellipsis), and preserves the 4 pt allowance against
+/// 1/16 pt size rounding and trailing glyph overhang. Explicit `View.text_box` callers and
+/// caller-supplied masks are untouched.
 @budget(max_heap_allocs: 0)
 fn Stage.apply_auto_text(st: Stage, decl: ui.engine.Decl, mut laid: ui.engine.Laid) {
     fit_auto_text_targets(
@@ -187,6 +289,7 @@ fn Stage.apply_auto_text(st: Stage, decl: ui.engine.Decl, mut laid: ui.engine.La
         laid.line.view_of(),
         mut laid.target,
     )
+    fit_auto_text_heights(st.auto_text.view_of(), decl, mut laid)
 }
 
 priv fn draw_text_spec_fitted(
