@@ -202,7 +202,7 @@ check_objc() {
 
 # Shared Linux/Windows C, src/gpu and top-level src/*.h headers, and non-vendor
 # tools/ native files stay small (at most 750 lines each); every non-vendor .c
-# under src/linux and src/win must be listed in c_sources.
+# under src/linux, src/win, and src/gpu must be listed in c_sources.
 check_portable_c() {
   local bad=0 stats="" count=0 largest=0 c l tag rest
   stats="$({
@@ -240,7 +240,7 @@ check_portable_c() {
           f = ARGV[i]
           count++
           rel = relpath(f)
-          if ((index(rel, "src/win/") == 1 || index(rel, "src/linux/") == 1) && rel ~ /\.c$/) {
+          if ((index(rel, "src/win/") == 1 || index(rel, "src/linux/") == 1 || index(rel, "src/gpu/") == 1) && rel ~ /\.c$/) {
             crel = substr(rel, 5)
             if (index(pkg, "\"" crel "\"") == 0) {
               printf "ERR\tc: %s is not in c_sources in src/package.blood, so it is never compiled\n", rel
@@ -272,7 +272,7 @@ check_portable_c() {
   check_portable_c_exports windows || bad=1
   [[ $bad -eq 0 ]] || return 1
   echo "c: $count files under src/{linux,win,gpu}, src/*.h, and tools/, largest $largest lines;" \
-    "every src/{linux,win} .c is in c_sources; bloodshot_* exports match Linux and Windows externs 1:1"
+    "every src/{linux,win,gpu} .c is in c_sources; bloodshot_* exports match Linux and Windows externs 1:1"
 }
 
 # Verify that a portable platform's compiled c_sources (plus transitive local #includes under
@@ -464,7 +464,13 @@ check_portable_c_exports() {
 # Non-vendor shader/include fragments (.metal.inc, .wgsl.inc, .hlsl.inc) stay bounded.
 check_shader_incs() {
   local bad=0 stats="" count=0 largest=0 c l tag rest budget=750
-  stats="$(find "$ROOT/src" -type f -name '*.inc' -not -path '*/vendor/*' -print0 \
+  stats="$({
+      find "$ROOT/src" -type f -name '*.inc' -not -path '*/vendor/*' -print0
+      if [[ -d "$ROOT/tools" ]]; then
+        find "$ROOT/tools" -type f -name '*.inc' -not -path '*/vendor/*' \
+          -not -path '*/target/*' -not -path '*/.blood/*' -print0
+      fi
+    } \
     | LC_ALL=C sort -z \
     | xargs -0 env LC_ALL=C ROOT_PREFIX="$ROOT/" INC_BUDGET="$budget" awk '
       function relpath(p) {
@@ -504,7 +510,7 @@ check_shader_incs() {
     esac
   done <<< "$stats"
   [[ $bad -eq 0 ]] || return 1
-  echo "inc: $count non-vendor .inc files under src/, largest $largest lines (budget $budget)"
+  echo "inc: $count non-vendor .inc files under src/ and tools/, largest $largest lines (budget $budget)"
 }
 
 # Every batch entry in src/package.blood points at a folder the architecture doc names.
@@ -717,7 +723,7 @@ check_sizes_and_hygiene() {
   check_objc
   "$banner" "C, Obj-C tool, and shared header sizes and exports (src/{linux,win,gpu}, src/*.h, tools/, at most 750 lines each)"
   check_portable_c
-  "$banner" "shader include sizes (non-vendor src/**/*.inc, at most 750 lines each)"
+  "$banner" "shader include sizes (non-vendor src/**/*.inc and tools/**/*.inc, at most 750 lines each)"
   check_shader_incs
   "$banner" "vendored pkg/ui headers (byte-identical to pkg/ui when present)"
   check_vendor_ui
