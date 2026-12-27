@@ -16,12 +16,13 @@ enum {
     BS_OIDN_FLAG_GUIDES = 4u,
     BS_OIDN_FLAG_MIST = 8u,
     BS_OIDN_FLAG_CLAMP = 16u,
+    BS_OIDN_FLAG_BYPASS = 32u,
 };
 
 typedef struct { uint32_t w, h, flags, ox, oy; } BsOidnParams;
 
 typedef struct {
-    id<MTLBuffer> color, albedo, normal, alpha;
+    id<MTLBuffer> color, albedo, normal, alpha; // alpha: half4(bypass_rgb or -1, alpha)
     bool f32;
 } BsOidnScratch;
 
@@ -36,7 +37,8 @@ bool bs_trace_oidn_ready(bool mist, char *err, size_t cap);
 // Packs linear HDR beauty (combining demodulated `diff` with `albedo`, `spec`, and optional
 // `front` when `spec != nil`, or taking `diff` directly at denoise_passes == 0) with a gentle
 // 3x3 luminance-MAD firefly clamp on `diff`/`spec`, plus clamped linear albedo and world-space
-// normal guides, executes the cached OIDN RT filter on Metal, and encodes the unpack into `dst`
+// normal guides, bypasses full-coverage noise-free primary-hit emitters around OIDN, executes
+// the cached OIDN RT filter on Metal, and encodes the unpack into `dst`
 // on a fresh command buffer returned to the caller.
 // Consumes `cb` (commits asynchronously on the shared queue when oidnExecuteFilterAsync is
 // available, or waits via bs_metal_finish on the synchronous fallback); returns nil on failure.

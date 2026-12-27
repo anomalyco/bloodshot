@@ -1,4 +1,5 @@
-// Spatial reconstruction MSL and OIDN Metal pack/unpack bridge (with 3x3 MAD firefly clamping).
+// Spatial reconstruction MSL and OIDN Metal pack/unpack bridge (with 3x3 MAD firefly clamping
+// and emission-clean bypass for noise-free primary-hit emitters).
 #import "pathtrace_internal.h"
 #import "pathtrace_oidn.h"
 
@@ -16,8 +17,10 @@ NSString *bs_trace_resolve(void) {
 static id<MTLComputePipelineState> g_oidn_pack_pso[2];
 static id<MTLComputePipelineState> g_oidn_unpack_pso[2];
 
-// Alpha is stored in a dedicated float buffer so in-place OIDN albedo/normal prefiltering
-// cannot clobber the fourth padding lane of a HALF3/FLOAT3 strided pixel.
+// Alpha and optional bypassed primary-emitter RGB are stored in a dedicated half4 buffer
+// (xyz = exact pre-OIDN RGB when bypassed, or x = -1 when filtered; w = alpha) so in-place
+// OIDN albedo/normal prefiltering cannot clobber the fourth padding lane of a HALF3/FLOAT3
+// strided pixel, and so oidn_unpack never aliases `dst` with `diff`.
 // Note: `front` mixes split-glass mirror reflections, sampled direct-sun penumbrae, and
 // studio emissive texels, so it is NOT bypassed around OIDN; it is added after the 3x3
 // firefly clamp so genuine sharp glints/highlights in `front` are never clamped.
@@ -55,7 +58,7 @@ static const char k_oidn_msl[] =
     "                      device BS_T4 *outColor [[buffer(0)]],\n"
     "                      device BS_T4 *outAlbedo [[buffer(1)]],\n"
     "                      device BS_T4 *outNormal [[buffer(2)]],\n"
-    "                      device float *outAlpha [[buffer(4)]],\n"
+    "                      device half4 *outAlpha [[buffer(4)]],\n"
     "                      constant OidnParams &u [[buffer(3)]],\n"
     "                      uint2 p [[thread_position_in_grid]]) {\n"
     "    if (p.x >= u.w || p.y >= u.h) return;\n"
@@ -64,20 +67,25 @@ static const char k_oidn_msl[] =
     "    const bool hasGuides = (u.flags & 4u) != 0u && !is_null_texture(albedo) && !is_null_texture(guide);\n"
     "    const bool mist = (u.flags & 8u) != 0u;\n"
     "    const bool doClamp = (u.flags & 16u) != 0u;\n"
+    "    const bool allowBypass = (u.flags & 32u) != 0u;\n"
     "    uint2 sp = p + uint2(u.ox, u.oy);\n"
     "    float4 d = float4(diff.read(sp));\n"
     "    float4 a = hasGuides ? float4(albedo.read(sp)) : float4(1.0f, 1.0f, 1.0f, 0.0f);\n"
+    "    float4 g = hasGuides ? float4(guide.read(sp)) : float4(0.0f);\n"
     "    float3 albRaw = fin3(a.rgb);\n"
     "    float3 lit;\n"
     "    float3 f = float3(0.0f);\n"
     "    float alpha;\n"
+    "    bool varFinite;\n"
     "    if (split) {\n"
     "        float4 s = is_null_texture(spec) ? float4(0.0f) : float4(spec.read(sp));\n"
     "        lit = clamp(fin3(albRaw * fin3(d.rgb) + fin3(s.rgb)), 0.0f, 65000.0f);\n"
     "        if (hasFront) f = clamp(fin3(float3(front.read(sp).rgb)), 0.0f, 65000.0f);\n"
+    "        varFinite = isfinite(d.w) && isfinite(s.w);\n"
     "        alpha = (isfinite(d.w) ? d.w : 0.0f) + (isfinite(s.w) ? s.w : 0.0f);\n"
     "    } else {\n"
     "        lit = clamp(fin3(d.rgb), 0.0f, 65000.0f);\n"
+    "        varFinite = isfinite(d.w);\n"
     "        alpha = isfinite(d.w) ? d.w : 1.0f;\n"
     "    }\n"
     "    // 3x3 luminance-MAD clamp for isolated HDR fireflies (cap >= 0.4, so cy <= 0.4 skips reads).\n"
@@ -119,14 +127,70 @@ static const char k_oidn_msl[] =
     "            if (cy > cap) lit *= (cap / cy);\n"
     "        }\n"
     "    }\n"
+    "    // Bypass OIDN only for full-coverage, noise-free, finite-depth primary-hit emitters:\n"
+    "    // - a.w < -0.999 and g.xyz == 0 reject partial-coverage AA/DOF surface edges and volume hits;\n"
+    "    // - 0 < g.w < 10000 rejects sky misses and rays that crossed an open-air Medium3D (even unlit,\n"
+    "    //   since guide.depth stays at the 60000 m sentinel whenever depth > 0);\n"
+    "    // - !mist rejects lit Medium3D scenes; !any(f > 0) rejects stochastic front glints;\n"
+    "    // - sample variance (alpha) <= 1e-4 * mean2 (<= 1% relative std error) rejects noisy\n"
+    "    //   emitter-vs-emitter DOF/motion-blur edges, thermal/cryo scatter, and faint alpha cards.\n"
+    "    const float mean2 = dot(lit, lit) * (1.0f / 3.0f);\n"
+    "    const bool bypass = allowBypass && centerEmitter && a.w < -0.999f &&\n"
+    "        all(isfinite(g)) && dot(g.xyz, g.xyz) < 1e-8f && g.w > 0.0f && g.w < 10000.0f &&\n"
+    "        !any(f > 0.0f) && varFinite && alpha >= 0.0f && alpha < 64900.0f &&\n"
+    "        alpha <= 1e-4f * mean2;\n"
     "    float3 col = clamp(fin3(lit + f), 0.0f, 65000.0f);\n"
+    "    float3 oidnCol = col;\n"
+    "    float3 oidnAlb = clamp(albRaw, 0.0f, 1.0f);\n"
+    "    float3 oidnN = g.xyz;\n"
+    "    // Inpaint bypassed emitter border pixels in OIDN's input (color median plus matching\n"
+    "    // surface albedo/normal) so bright 1-2 px emitters neither bleed halos nor trigger a\n"
+    "    // false albedo=1 irradiance dip on adjacent dark surfaces. Keep the true emitter value\n"
+    "    // whenever a neighbor is a partial-coverage AA/DOF edge, glass, or fiber (and in wide\n"
+    "    // emitter interiors with cnt == 0) so OIDN does not crush antialiased emitter edges.\n"
+    "    if (bypass) {\n"
+    "        float rs[8], gs[8], bs[8];\n"
+    "        float3 sumAlb = float3(0.0f), sumN = float3(0.0f);\n"
+    "        uint cnt = 0u;\n"
+    "        bool hasPartial = false;\n"
+    "        for (int dy = -1; dy <= 1 && !hasPartial; ++dy) {\n"
+    "            int qy = int(p.y) + dy;\n"
+    "            if (qy < 0 || uint(qy) >= u.h) continue;\n"
+    "            for (int dx = -1; dx <= 1; ++dx) {\n"
+    "                if (dx == 0 && dy == 0) continue;\n"
+    "                int qx = int(p.x) + dx;\n"
+    "                if (qx < 0 || uint(qx) >= u.w) continue;\n"
+    "                uint2 nsp = uint2(uint(qx) + u.ox, uint(qy) + u.oy);\n"
+    "                float4 na = float4(albedo.read(nsp));\n"
+    "                if (isfinite(na.w) && na.w < -0.99f) continue;\n"
+    "                float3 nn = float4(guide.read(nsp)).xyz;\n"
+    "                if (!isfinite(na.w) || na.w < 0.0f || !all(isfinite(nn)) ||\n"
+    "                    nn.z < -1.25f || dot(nn, nn) < 0.9f) {\n"
+    "                    hasPartial = true;\n"
+    "                    break;\n"
+    "                }\n"
+    "                float3 naRaw = fin3(na.rgb);\n"
+    "                float3 nc = read_lit(diff, spec, naRaw, nsp, split);\n"
+    "                rs[cnt] = nc.r; gs[cnt] = nc.g; bs[cnt] = nc.b;\n"
+    "                sumAlb += clamp(naRaw, 0.0f, 1.0f);\n"
+    "                sumN += nn;\n"
+    "                ++cnt;\n"
+    "            }\n"
+    "        }\n"
+    "        if (!hasPartial && cnt > 0u) {\n"
+    "            sort_asc(rs, cnt); sort_asc(gs, cnt); sort_asc(bs, cnt);\n"
+    "            oidnCol = float3(sorted_median(rs, cnt), sorted_median(gs, cnt), sorted_median(bs, cnt));\n"
+    "            float invCnt = 1.0f / float(cnt);\n"
+    "            oidnAlb = sumAlb * invCnt;\n"
+    "            oidnN = sumN * invCnt;\n"
+    "        }\n"
+    "    }\n"
     "    alpha = clamp(isfinite(alpha) ? alpha : 1.0f, 0.0f, 65000.0f);\n"
     "    uint idx = p.y * u.w + p.x;\n"
-    "    outColor[idx] = BS_T4(BS_T3(col), BS_T1(1.0f));\n"
-    "    outAlpha[idx] = alpha;\n"
+    "    outColor[idx] = BS_T4(BS_T3(oidnCol), BS_T1(1.0f));\n"
+    "    outAlpha[idx] = half4(bypass ? half3(col) : half3(-1.0h, 0.0h, 0.0h), half(alpha));\n"
     "    if (hasGuides) {\n"
-    "        float3 alb = clamp(albRaw, 0.0f, 1.0f);\n"
-    "        float3 n = float4(guide.read(sp)).xyz;\n"
+    "        float3 n = oidnN;\n"
     "        if (!all(isfinite(n)) || n.z < -1.25f) {\n"
     "            n = float3(0.0f);\n"
     "        } else {\n"
@@ -134,19 +198,24 @@ static const char k_oidn_msl[] =
     "            if (len > 1.0f) n /= len;\n"
     "            n = clamp(n, -1.0f, 1.0f);\n"
     "        }\n"
-    "        outAlbedo[idx] = BS_T4(BS_T3(alb), BS_T1(0.0f));\n"
+    "        outAlbedo[idx] = BS_T4(BS_T3(oidnAlb), BS_T1(0.0f));\n"
     "        outNormal[idx] = BS_T4(BS_T3(n), BS_T1(0.0f));\n"
     "    }\n"
     "}\n"
     "kernel void oidn_unpack(device const BS_T4 *inColor [[buffer(0)]],\n"
-    "                        device const float *inAlpha [[buffer(1)]],\n"
+    "                        device const half4 *inAlpha [[buffer(1)]],\n"
     "                        texture2d<half, access::write> dst [[texture(0)]],\n"
     "                        constant OidnParams &u [[buffer(2)]],\n"
     "                        uint2 p [[thread_position_in_grid]]) {\n"
     "    if (p.x >= u.w || p.y >= u.h) return;\n"
     "    uint idx = p.y * u.w + p.x;\n"
+    "    half4 saved = inAlpha[idx];\n"
+    "    if (((u.flags & 32u) != 0u) && saved.x >= 0.0h) {\n"
+    "        dst.write(saved, p + uint2(u.ox, u.oy));\n"
+    "        return;\n"
+    "    }\n"
     "    float3 c = clamp(fin3(float3(inColor[idx].rgb)), 0.0f, 65000.0f);\n"
-    "    dst.write(half4(half3(c), half(inAlpha[idx])), p + uint2(u.ox, u.oy));\n"
+    "    dst.write(half4(half3(c), saved.w), p + uint2(u.ox, u.oy));\n"
     "}\n";
 
 bool bs_oidn_ensure_pipelines(bool f32, char *err, size_t cap) {
@@ -171,7 +240,7 @@ static id<MTLCommandBuffer> oidn_run(id<MTLCommandBuffer> cb, id<MTLTexture> dif
                                      id<MTLTexture> albedo, id<MTLTexture> guide,
                                      id<MTLTexture> dst, uint32_t ox, uint32_t oy,
                                      uint32_t w, uint32_t h, bool mist, bool clamp_fireflies,
-                                     char *err, size_t cap) {
+                                     bool bypass_emitters, char *err, size_t cap) {
     const bool guided = albedo != nil || guide != nil;
     if (!cb || !w || !h || w > 16384u || h > 16384u ||
         !oidn_rect_fits(diff, ox, oy, w, h) || !oidn_rect_fits(dst, ox, oy, w, h) ||
@@ -188,7 +257,8 @@ static id<MTLCommandBuffer> oidn_run(id<MTLCommandBuffer> cb, id<MTLTexture> dif
                            ((spec && front) ? BS_OIDN_FLAG_FRONT : 0u) |
                            (guided ? BS_OIDN_FLAG_GUIDES : 0u) |
                            (mist ? BS_OIDN_FLAG_MIST : 0u) |
-                           (clamp_fireflies ? BS_OIDN_FLAG_CLAMP : 0u);
+                           (clamp_fireflies ? BS_OIDN_FLAG_CLAMP : 0u) |
+                           ((bypass_emitters && guided) ? BS_OIDN_FLAG_BYPASS : 0u);
     const BsOidnParams params = { w, h, flags, ox, oy };
     id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "Scene3D OIDN pack", err, cap);
     if (!ce) return nil;
@@ -239,7 +309,7 @@ id<MTLCommandBuffer> bs_trace_oidn(id<MTLCommandBuffer> cb, id<MTLTexture> diff,
         bs_err_set(err, cap, "BLOODSHOT_DENOISE=oidn: invalid texture or dimensions");
         return nil;
     }
-    return oidn_run(cb, diff, spec, front, albedo, guide, dst, ox, oy, w, h, mist, true, err, cap);
+    return oidn_run(cb, diff, spec, front, albedo, guide, dst, ox, oy, w, h, mist, true, true, err, cap);
 }
 
 id<MTLCommandBuffer> bs_oidn_filter_rgba16f(id<MTLCommandBuffer> cb, id<MTLTexture> src,
@@ -247,7 +317,7 @@ id<MTLCommandBuffer> bs_oidn_filter_rgba16f(id<MTLCommandBuffer> cb, id<MTLTextu
                                             id<MTLTexture> dst, uint32_t ox, uint32_t oy,
                                             uint32_t w, uint32_t h, bool clamp_fireflies,
                                             char *err, size_t cap) {
-    return oidn_run(cb, src, nil, nil, albedo, normal, dst, ox, oy, w, h, false, clamp_fireflies, err, cap);
+    return oidn_run(cb, src, nil, nil, albedo, normal, dst, ox, oy, w, h, false, clamp_fireflies, false, err, cap);
 }
 
 #pragma GCC visibility pop

@@ -345,7 +345,7 @@ fail:
 static bool oidn_ensure_bufs(uint32_t w, uint32_t h, bool f32, bool *rebound, char *err, size_t cap) {
     const uint64_t px = f32 ? (uint64_t)BS_OIDN_FLOAT_PIXEL_BYTES : (uint64_t)BS_OIDN_HALF_PIXEL_BYTES;
     const uint64_t need = (uint64_t)w * (uint64_t)h * px;
-    const uint64_t needAlpha = (uint64_t)w * (uint64_t)h * sizeof(float);
+    const uint64_t needAlpha = (uint64_t)w * (uint64_t)h * (uint64_t)BS_OIDN_HALF_PIXEL_BYTES;
     if (g_oidn.bufF32 == f32 && g_oidn.bufBytes >= need && g_oidn.alphaBytes >= needAlpha &&
         g_oidn.oidnBuf[0] && g_oidn.oidnBuf[1] && g_oidn.oidnBuf[2] &&
         g_oidn.mtlBuf[0] && g_oidn.mtlBuf[1] && g_oidn.mtlBuf[2] && g_oidn.mtlAlpha) return true;
