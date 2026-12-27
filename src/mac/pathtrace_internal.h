@@ -159,7 +159,7 @@ typedef struct {
         id<MTLBuffer> buf;
         NSData *raw; // authored BsMedium3D words (mapIndex, before GPU vol_slot rewrite)
         uint32_t count;
-        bool lit;
+        bool lit, active;
     } mediums;
 } BsTrace;
 enum { BsPassRevealWords = 20, BsRevealOff = 0, BsRevealMax = 7 };
@@ -465,7 +465,7 @@ bool bs_maps_material(const BsObject *o,char *err,size_t cap);
 bool bs_maps_mat_ext(const BsMatExt *ext,char *err,size_t cap);
 // Call once per frame before its uploads; volumes of earlier frames become evictable.
 void bs_maps_begin_volumes(void);
-bool bs_maps_upload_vol3d(uint32_t mapIndex, uint32_t *outSlot, char *err, size_t cap);
+bool bs_maps_upload_vol3d(uint32_t mapIndex, uint32_t *outSlot, uint8_t *outNonzero, char *err, size_t cap);
 void bs_maps_set_mat_ext(id<MTLBuffer> buf);
 void bs_maps_set_mediums(id<MTLBuffer> buf);
 void bs_maps_set_light_tree(id<MTLBuffer> buf);

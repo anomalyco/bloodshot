@@ -272,11 +272,27 @@ void bs_trace_mediums_clear(BsTrace *frame) {
     frame->mediums.raw = nil;
     frame->mediums.count = 0;
     frame->mediums.lit = false;
+    frame->mediums.active = false;
 }
 
 static bool medium_finite_nonneg3(const float v[3]) {
     return isfinite(v[0]) && isfinite(v[1]) && isfinite(v[2]) &&
            v[0] >= 0.f && v[1] >= 0.f && v[2] >= 0.f;
+}
+
+// Conservative across trilinear neighbours: check global per-channel nonzero bits
+// (R=scatter, G=absorption, B=emission, A=mask) before multiplying by the mask.
+static bool medium_is_active(const BsMedium3D *m, uint8_t nz) {
+    if (m->sigma_a_base[0] > 0.f || m->sigma_a_base[1] > 0.f || m->sigma_a_base[2] > 0.f)
+        return true;
+    if ((nz & 8u) == 0u) return false;
+    if (m->sigma_s_scale > 0.f && (nz & 1u) != 0u) return true;
+    if ((m->sigma_a_scale[0] > 0.f || m->sigma_a_scale[1] > 0.f || m->sigma_a_scale[2] > 0.f) &&
+        (nz & 2u) != 0u) return true;
+    if (m->emit_scale > 0.f &&
+        (m->emit_color[0] > 0.f || m->emit_color[1] > 0.f || m->emit_color[2] > 0.f) &&
+        (nz & 4u) != 0u) return true;
+    return false;
 }
 
 bool bs_trace_mediums_parse(const uint32_t *mediums, uint64_t nwords,
@@ -329,19 +345,24 @@ bool bs_trace_mediums_parse(const uint32_t *mediums, uint64_t nwords,
     BsMedium3D *dst = (BsMedium3D *)(hdr + BS_MEDIUM_HEADER_WORDS);
     memcpy(dst, src, (size_t)nwords * sizeof(uint32_t));
     bs_maps_begin_volumes();
-    bool lit = false;
+    bool lit = false, active = false;
     for (uint32_t i = 0; i < mcount; ++i) {
         uint32_t slot = 0u;
-        if (!bs_maps_upload_vol3d(src[i].vol_slot, &slot, err, cap)) return false;
+        uint8_t nz = 0u;
+        if (!bs_maps_upload_vol3d(src[i].vol_slot, &slot, &nz, err, cap)) return false;
         dst[i].vol_slot = slot;
-        lit = lit || (src[i].flags & BS_MEDIUM_LIT) != 0u;
+        if (medium_is_active(&src[i], nz)) {
+            active = true;
+            lit = lit || (src[i].flags & BS_MEDIUM_LIT) != 0u;
+        }
     }
     frame->mediums.lit = lit;
+    frame->mediums.active = active;
     frame->mediums.buf = buf;
     frame->mediums.raw = [NSData dataWithBytes:mediums length:(NSUInteger)nwords * sizeof(uint32_t)];
     frame->mediums.count = mcount;
-    // Studio MIS assumes empty air between panels and optical shells (no open-air Vol3D).
-    frame->studioMIS = false;
+    // Studio MIS assumes empty air between panels and optical shells (no active open-air Vol3D).
+    if (active) frame->studioMIS = false;
     return true;
 }
 
@@ -363,6 +384,51 @@ bool bs_trace_mediums_index_instances(BsTrace *frame, char *err, size_t cap) {
     const uint32_t *extOfDraw = hasExt ? (meTbl + BS_MAT_EXT_HEADER_WORDS) : NULL;
     const BsMatExt *recs = hasExt ? (const BsMatExt *)(meTbl + meTbl[2]) : NULL;
     const BsObject *objs = hasExt ? (const BsObject *)frame->objects.contents : NULL;
+    // Even when every Medium3D is optically empty, keep the medium path active if
+    // an instance uses dielectric_priority (nested air cavity) or attaches a
+    // Medium3D to an ior != 1 shell whose homogeneous tint/interior it overrides.
+    if (!frame->mediums.active && hasExt) {
+        for (NSUInteger i = 0; i < frame->count; ++i) {
+            const BsObject *o = &objs[i];
+            if (o->finish.w != BS_DRAW_INSTANCE) continue;
+            const uint32_t d = o->label.x;
+            if (d >= drawCount) continue;
+            const uint32_t extId = extOfDraw[d];
+            if (!extId || extId > extCount) continue;
+            const BsMatExt *ext = &recs[extId - 1u];
+            if (!ext->medium_id || ext->medium_id > mcount) continue;
+            const bool overridesShell = o->medium.w != 1.f &&
+                (simd_reduce_max(o->medium.xyz) > 0.f || bs_scatter_rate(o) > 0.f ||
+                 (!o->pbr.y && simd_reduce_max(o->emit.xyz) > 0.f) ||
+                 o->base.x != 1.f || o->base.y != 1.f || o->base.z != 1.f);
+            if (ext->dielectric_priority > 0u || overridesShell) {
+                frame->mediums.active = true;
+                frame->studioMIS = false;
+                break;
+            }
+        }
+    }
+    // Hide optically empty ior == 1 Medium3D hulls from the TLAS so tier=surface
+    // never hits them as opaque blockers; keep BsControlGeneric on the full path.
+    if (!frame->mediums.active && !(frame->control & BsControlGeneric)) {
+        if (hasExt && frame->descriptors) {
+            const bool moving = bs_traversal(frame) != BsStatic;
+            for (NSUInteger i = 0; i < frame->count; ++i) {
+                const BsObject *o = &objs[i];
+                if (o->finish.w != BS_DRAW_INSTANCE || o->medium.w != 1.f) continue;
+                const uint32_t d = o->label.x;
+                if (d >= drawCount) continue;
+                const uint32_t extId = extOfDraw[d];
+                if (!extId || extId > extCount || !recs[extId - 1u].medium_id ||
+                    recs[extId - 1u].medium_id > mcount) continue;
+                if (moving)
+                    ((MTLAccelerationStructureMotionInstanceDescriptor *)frame->descriptors.contents)[i].mask = 0u;
+                else
+                    ((MTLAccelerationStructureInstanceDescriptor *)frame->descriptors.contents)[i].mask = 0u;
+            }
+        }
+        return true;
+    }
     uint32_t nVol = 0u;
     if (hasExt) {
         for (NSUInteger i = 0; i < frame->count; ++i) {
@@ -474,7 +540,7 @@ static void apply_mat_ext_labels(BsTrace *frame, const uint32_t *extOfDraw,
 void bs_trace_side_tables_share(BsTrace *dst, const BsTrace *src) {
     dst->matExt = src->matExt;
     dst->mediums = src->mediums;
-    if (src->mediums.count > 0u || src->matExt.hasPriority) dst->studioMIS = false;
+    if (src->mediums.active || src->matExt.hasPriority) dst->studioMIS = false;
     if (src->matExt.buf && src->matExt.extCount > 0u && src->matExt.drawCount > 0u) {
         const uint32_t *tbl = (const uint32_t *)src->matExt.buf.contents;
         const uint32_t *extOfDraw = tbl + BS_MAT_EXT_HEADER_WORDS;

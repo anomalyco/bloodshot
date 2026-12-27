@@ -38,6 +38,7 @@ static id<MTLSamplerState> samplers[BS_MAP_BIND_MODES];
 static id<MTLTexture> energy, textures[MapSlots], volTextures[BS_VOL3D_MAX_COUNT];
 static id<MTLBuffer> volBounds[BS_VOL3D_MAX_COUNT];
 static uint32_t volMapIndex[BS_VOL3D_MAX_COUNT], volCount;
+static uint8_t volNonzero[BS_VOL3D_MAX_COUNT]; // bits 0..3: any voxel R/G/B/A > 0
 // An animated volume is one bank record per frame. Slots stamped before the
 // current frame may be reused; residentRaw position of each slot in volResident.
 static uint64_t volStamp[BS_VOL3D_MAX_COUNT], volFrame;
@@ -426,10 +427,14 @@ static id<MTLBuffer> volume_bounds(id<MTLCommandBuffer> cb, id<MTLTexture> tex, 
     return bounds;
 }
 
-bool bs_maps_upload_vol3d(uint32_t mapIndex, uint32_t *outSlot, char *err, size_t cap) {
+bool bs_maps_upload_vol3d(uint32_t mapIndex, uint32_t *outSlot, uint8_t *outNonzero, char *err, size_t cap) {
     if (!outSlot || !mapIndex) return fail(err,cap,"invalid Scene3D 3D volume index");
     for (uint32_t j=0;j<volCount;++j) {
-        if (volMapIndex[j]==mapIndex) { volStamp[j]=volFrame; *outSlot=j; return true; }
+        if (volMapIndex[j]==mapIndex) {
+            volStamp[j]=volFrame; *outSlot=j;
+            if (outNonzero) *outNonzero=volNonzero[j];
+            return true;
+        }
     }
     const uint32_t *record=bs_map_record((float)mapIndex);
     if (!record) return fail(err,cap,"invalid Scene3D 3D volume map index");
@@ -441,16 +446,27 @@ bool bs_maps_upload_vol3d(uint32_t mapIndex, uint32_t *outSlot, char *err, size_
     const size_t ny=h1&BS_VOL3D_HEIGHT_MASK;
     const size_t nz=(h1>>BS_VOL3D_DEPTH_SHIFT)&BS_VOL3D_DEPTH_MASK;
     const bool vf16=(h1&BS_VOL3D_F16_BIT)!=0u;
+    uint8_t nzMask=0u;
     if (vf16) {
         const size_t words=2u*nx*ny*nz;
         for (size_t k=0;k<words;++k) {
             const uint32_t word=record[2+k];
+            const unsigned base=(unsigned)((k&1u)<<1);
             for (int lane=0;lane<2;++lane) {
                 const uint32_t hb=(word>>(lane*16))&0xffffu;
                 if ((hb&0x7c00u)==0x7c00u) return fail(err,cap,"invalid Scene3D Vol3D RGBA16F non-finite voxel");
                 if ((hb&0x8000u) && (hb&0x7fffu)) return fail(err,cap,"invalid Scene3D Vol3D RGBA16F negative voxel");
+                if (hb&0x7fffu) nzMask|=(uint8_t)(1u<<(base+(unsigned)lane));
             }
         }
+    } else {
+        const size_t words=nx*ny*nz;
+        uint32_t any=0u;
+        for (size_t k=0;k<words;++k) any|=record[2+k];
+        if (any&0x000000ffu) nzMask|=1u;
+        if (any&0x0000ff00u) nzMask|=2u;
+        if (any&0x00ff0000u) nzMask|=4u;
+        if (any&0xff000000u) nzMask|=8u;
     }
     const size_t bpr=(vf16 ? 8u : 4u)*nx;
     const size_t bpi=bpr*ny;
@@ -482,12 +498,14 @@ bool bs_maps_upload_vol3d(uint32_t mapIndex, uint32_t *outSlot, char *err, size_
     volTextures[slot]=tex;
     volBounds[slot]=bounds;
     volMapIndex[slot]=mapIndex;
+    volNonzero[slot]=nzMask;
     volStamp[slot]=volFrame;
     [layout setTexture:tex atIndex:FirstVolume+slot];
     [layout setBuffer:bounds offset:0 atIndex:FirstVolumeBounds+slot];
     residentRaw[volResident[slot]]=tex;
     residentRaw[volResident[slot]+1]=bounds;
     *outSlot=slot;
+    if (outNonzero) *outNonzero=nzMask;
     return true;
 }
 

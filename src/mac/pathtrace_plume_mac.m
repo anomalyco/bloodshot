@@ -616,10 +616,12 @@ bool bs_trace_distill(BsTrace *frame,id<MTLBuffer> vertices,id<MTLBuffer> indice
     const BsObject *sources[BS_PLUME_MAX]={0};
     NSUInteger srcIdx[BS_PLUME_MAX]={0};
     uint32_t sourceCount=0;
+    bool hasFireSurf=false;
     frame->cryo.lo.w=0;
     BsAetherUni fields={0};
     fields.pt1Flux=simd_make_float4(1,1,0,0);
     for (NSUInteger i=0;i<frame->count;++i) {
+        if (objects[i].finish.w==BS_DRAW_INSTANCE && objects[i].closeX.w>=2.f && objects[i].closeX.w<=4.f) hasFireSurf=true;
         if (objects[i].finish.w==BS_DRAW_CRYO && !bs_cryo_add(&frame->cryo,objects+i,i,err,cap)) return false;
         if (objects[i].finish.w!=BS_DRAW_PLUME) continue;
         if (objects[i].detail.x==BS_PLUME_EXHAUST || objects[i].detail.x==BS_PLUME_STEAM_BOX) {
@@ -666,6 +668,17 @@ bool bs_trace_distill(BsTrace *frame,id<MTLBuffer> vertices,id<MTLBuffer> indice
         if (!distill_one(frame,sources[pi],srcIdx[pi],nextIdx,sourceCount,pi,hasAirBox,&fields,
                          sflags[pi],rmodes[pi],coupled[pi],vertices,indices,&res[pi],err,cap))
             return false;
+    }
+    bool anyNonempty=false;
+    for (uint32_t pi=0;pi<sourceCount;++pi) anyNonempty=anyNonempty || res[pi].nonempty;
+    if (!anyNonempty && !anyCoupled && !hasFireSurf && !(frame->control & BsControlGeneric)) {
+        for (NSUInteger k=0;k<6;++k) frame->steam[k]=nil;
+        frame->soot=nil; frame->sootDir=nil;
+        if (fields.gndRad.w>0.f) {
+            frame->aether.gndRad.w=fields.gndRad.w;
+            memcpy(frame->aether.excl,fields.excl,sizeof(fields.excl));
+        }
+        return true;
     }
     frame->plumeCount=sourceCount;
     frame->plume=res[0].hot;
