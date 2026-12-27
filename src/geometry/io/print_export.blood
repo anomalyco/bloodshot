@@ -1,0 +1,380 @@
+/// Pure-Blood 3D-print / fabrication encoders (binary STL, ASCII OBJ, 3MF) and
+/// binary STL decoder for `Mesh3D`.
+///
+/// Shares unit/axis conversion, deterministic welding, and bed seating with
+/// `print_audit.blood` via `PrintExportOptions` and `PrintMesh`. All functions are
+/// pure (no I/O, no FFI, no wall clock) and deterministic. `encode_3mf` writes a
+/// stored (uncompressed) OPC/ZIP archive following the 3MF Core Specification 1.2.3
+/// with IEEE CRC-32 via `std.hash.crc32`.
+namespace bloodshot
+
+priv const STL_HEADER_BYTES: u64 = 80
+priv const STL_PREAMBLE_BYTES: u64 = 84
+priv const STL_FACET_BYTES: u64 = 50
+priv const ZIP_LOCAL_SIG: u32 = 0x0403_4B50u32
+priv const ZIP_CENTRAL_SIG: u32 = 0x0201_4B50u32
+priv const ZIP_END_SIG: u32 = 0x0605_4B50u32
+priv const ZIP_VERSION: u16 = 20u16
+priv const ZIP_FLAG_UTF8: u16 = 0x0800u16
+priv const ZIP_METHOD_STORE: u16 = 0u16
+priv const ZIP_DOS_DATE_EPOCH: u16 = 0x0021u16
+
+priv struct PrintZipWriter {
+    priv body: std.bytes.Bytes
+    priv directory: std.bytes.Bytes
+    priv count: u64
+}
+
+priv fn PrintZipWriter.new() -> PrintZipWriter {
+    PrintZipWriter {
+        body: std.bytes.Bytes.new()
+        directory: std.bytes.Bytes.new()
+        count: 0
+    }
+}
+
+priv fn PrintZipWriter.push(mut zw: PrintZipWriter, name: str, data: [u8]) fails { Error } {
+    let offset = zw.body.len()
+    let size = data.len
+    let name_len = name.len()
+    if offset > PRINT_MAX_U32 || size > PRINT_MAX_U32 || name_len > 0xFFFF {
+        fail err(ErrorKind.Encode, "3MF export: ZIP entry exceeds 32-bit archive limit")
+    }
+    let crc = std.hash.crc32(data)
+    let hdr = std.bytes.Bytes.with_capacity(26)
+    hdr.push_u16_le(ZIP_VERSION)
+    hdr.push_u16_le(ZIP_FLAG_UTF8)
+    hdr.push_u16_le(ZIP_METHOD_STORE)
+    hdr.push_u16_le(0u16)
+    hdr.push_u16_le(ZIP_DOS_DATE_EPOCH)
+    hdr.push_u32_le(crc)
+    hdr.push_u32_le(size.to_u32())
+    hdr.push_u32_le(size.to_u32())
+    hdr.push_u16_le(name_len.to_u16())
+    hdr.push_u16_le(0u16)
+
+    zw.body.push_u32_le(ZIP_LOCAL_SIG)
+    zw.body.push_bytes(hdr.view_of())
+    zw.body.push_str(name)
+    zw.body.push_bytes(data)
+
+    zw.directory.push_u32_le(ZIP_CENTRAL_SIG)
+    zw.directory.push_u16_le(ZIP_VERSION)
+    zw.directory.push_bytes(hdr.view_of())
+    zw.directory.push_u16_le(0u16)
+    zw.directory.push_u16_le(0u16)
+    zw.directory.push_u16_le(0u16)
+    zw.directory.push_u32_le(0u32)
+    zw.directory.push_u32_le(offset.to_u32())
+    zw.directory.push_str(name)
+    zw.count += 1
+}
+
+priv fn PrintZipWriter.finish(move zw: PrintZipWriter) -> Vec<u8> fails { Error } {
+    let dir_offset = zw.body.len()
+    let dir_size = zw.directory.len()
+    if dir_offset > PRINT_MAX_U32 || dir_size > PRINT_MAX_U32 || zw.count > 0xFFFF {
+        fail err(ErrorKind.Encode, "3MF export: ZIP archive exceeds 32-bit limit")
+    }
+    let out = move zw.body
+    out.push_bytes(zw.directory.view_of())
+    out.push_u32_le(ZIP_END_SIG)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(zw.count.to_u16())
+    out.push_u16_le(zw.count.to_u16())
+    out.push_u32_le(dir_size.to_u32())
+    out.push_u32_le(dir_offset.to_u32())
+    out.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `mesh` as a deterministic binary STL (`84 + 50 * triangle_count` bytes)
+/// with little-endian outward unit normals and zeroed attribute byte counts.
+/// Rejects invalid options, non-finite vertices, bad indices, and empty meshes.
+pub fn encode_stl_binary(mesh: Mesh3D, options: PrintExportOptions) -> Vec<u8> fails { Error } {
+    let pm = prepare_print_mesh(mesh, options)?
+    let tri_count = pm.indices.len() / 3
+    if tri_count == 0 {
+        fail err(ErrorKind.Io, "binary STL export: mesh has no non-degenerate triangles")
+    }
+    if tri_count > PRINT_MAX_U32 {
+        fail err(ErrorKind.Encode, "binary STL export: triangle count exceeds u32 limit")
+    }
+    let out = std.bytes.Bytes.with_capacity(STL_PREAMBLE_BYTES + tri_count * STL_FACET_BYTES)
+    let label = "bloodshot binary STL"
+    out.push_str(label)
+    for _ in label.len()..STL_HEADER_BYTES {
+        out.push_byte(0u8)
+    }
+    out.push_u32_le(tri_count.to_u32())
+    for t in 0..tri_count {
+        let a = pm.positions[pm.indices[t * 3].to_u64()]
+        let b = pm.positions[pm.indices[t * 3 + 1].to_u64()]
+        let c = pm.positions[pm.indices[t * 3 + 2].to_u64()]
+        let n = triangle_print_normal(a, b, c)
+        push_print_v3_le(mut out, n)
+        push_print_v3_le(mut out, a)
+        push_print_v3_le(mut out, b)
+        push_print_v3_le(mut out, c)
+        out.push_u16_le(0u16)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a binary STL into a `Mesh3D` preserving raw coordinates and per-facet
+/// flat normals (three vertices per facet, zero UVs). Validates the 84-byte
+/// preamble, exact `84 + 50 * count` byte length, non-zero count, and finite floats.
+pub fn decode_stl_binary(bytes: [u8]) -> Mesh3D fails { Error } {
+    if bytes.len < STL_PREAMBLE_BYTES {
+        fail err(ErrorKind.Io, "binary STL decode: input shorter than 84-byte header")
+    }
+    let tri_count = std.bytes.load_u32_le(bytes, STL_HEADER_BYTES).to_u64()
+    if tri_count == 0 {
+        fail err(ErrorKind.Io, "binary STL decode: zero triangles")
+    }
+    let payload = bytes.len - STL_PREAMBLE_BYTES
+    if payload % STL_FACET_BYTES != 0 || payload / STL_FACET_BYTES != tri_count {
+        fail err(ErrorKind.Io, "binary STL decode: byte length does not match triangle count")
+    }
+    if tri_count > PRINT_MAX_U32 / 3 {
+        fail err(ErrorKind.Io, "binary STL decode: triangle count exceeds u32 vertex limit")
+    }
+    let mesh = Mesh3D {}
+    mesh.positions.reserve(tri_count * 3)
+    mesh.normals.reserve(tri_count * 3)
+    mesh.uvs.reserve(tri_count * 3)
+    mesh.indices.reserve(tri_count * 3)
+    for t in 0..tri_count {
+        let at = STL_PREAMBLE_BYTES + t * STL_FACET_BYTES
+        let raw_n = load_print_v3_le(bytes, at)
+        let a = load_print_v3_le(bytes, at + 12)
+        let b = load_print_v3_le(bytes, at + 24)
+        let c = load_print_v3_le(bytes, at + 36)
+        if !is_finite_print_v3(raw_n) || !is_finite_print_v3(a) || !is_finite_print_v3(b) || !is_finite_print_v3(c) {
+            fail err(ErrorKind.Io, "binary STL decode: non-finite float in facet $t")
+        }
+        let n_len = std.f64.sqrt(
+            raw_n.x.to_f64() * raw_n.x.to_f64() +
+            raw_n.y.to_f64() * raw_n.y.to_f64() +
+            raw_n.z.to_f64() * raw_n.z.to_f64(),
+        )
+        let n = if std.f64.is_finite(n_len) && n_len > 0.0 {
+            let inv = 1.0 / n_len
+            v3(
+                canonical_print_f32((raw_n.x.to_f64() * inv).to_f32()),
+                canonical_print_f32((raw_n.y.to_f64() * inv).to_f32()),
+                canonical_print_f32((raw_n.z.to_f64() * inv).to_f32()),
+            )
+        } else {
+            triangle_print_normal(a, b, c)
+        }
+        let base = mesh.positions.len()
+        mesh.vertex(a, n, 0.0, 0.0)
+        mesh.vertex(b, n, 0.0, 0.0)
+        mesh.vertex(c, n, 0.0, 0.0)
+        mesh.triangle(base, base + 1, base + 2)
+    }
+    mesh
+}
+
+/// Encodes `mesh` as deterministic ASCII Wavefront OBJ with welded positions (`v`)
+/// and optional deduplicated UVs (`vt`) and transformed unit normals (`vn`).
+/// Rejects invalid options, non-finite attributes, mismatched streams, and empty meshes.
+pub fn encode_obj(mesh: Mesh3D, options: PrintExportOptions) -> Vec<u8> fails { Error } {
+    let nv = mesh.positions.len()
+    let emit_normals = options.include_normals && !mesh.normals.is_empty()
+    let emit_uvs = options.include_uvs && !mesh.uvs.is_empty()
+    if emit_normals && mesh.normals.len() != nv {
+        fail err(ErrorKind.Io, "OBJ export: normals length does not match positions")
+    }
+    if emit_uvs && mesh.uvs.len() != nv {
+        fail err(ErrorKind.Io, "OBJ export: uvs length does not match positions")
+    }
+    let pm = prepare_print_mesh(mesh, options)?
+    let tri_count = pm.indices.len() / 3
+    if tri_count == 0 {
+        fail err(ErrorKind.Io, "OBJ export: mesh has no non-degenerate triangles")
+    }
+
+    let uv_map = Map.new<PrintUvKey, u32>()
+    let uvs = Vec.new<UV3D>()
+    let uv_refs = Vec.new<u32>()
+    if emit_uvs {
+        uv_refs.reserve(pm.source_indices.len())
+        for si in pm.source_indices {
+            let uv = mesh.uvs[si.to_u64()]
+            if !std.f32.is_finite(uv.u) || !std.f32.is_finite(uv.v) {
+                fail err(ErrorKind.Io, "OBJ export: non-finite UV at vertex $si")
+            }
+            let cu = canonical_print_f32(uv.u)
+            let cv = canonical_print_f32(uv.v)
+            let key = PrintUvKey { u: cu.to_bits(), v: cv.to_bits() }
+            let id = if uv_map.lookup(key) is .Some(existing) {
+                existing
+            } else {
+                let next_id = uvs.len().to_u32()
+                uv_map.insert(key, next_id)
+                uvs.push(UV3D { u: cu, v: cv })
+                next_id
+            }
+            uv_refs.push(id)
+        }
+    }
+
+    let norm_map = Map.new<PrintWeldKey, u32>()
+    let normals = Vec.new<V3>()
+    let norm_refs = Vec.new<u32>()
+    if emit_normals {
+        norm_refs.reserve(pm.source_indices.len())
+        for t in 0..tri_count {
+            let pa = pm.positions[pm.indices[t * 3].to_u64()]
+            let pb = pm.positions[pm.indices[t * 3 + 1].to_u64()]
+            let pc = pm.positions[pm.indices[t * 3 + 2].to_u64()]
+            let flat = triangle_print_normal(pa, pb, pc)
+            for k in 0..3 {
+                let si = pm.source_indices[t * 3 + k]
+                let raw = mesh.normals[si.to_u64()]
+                if !is_finite_print_v3(raw) {
+                    fail err(ErrorKind.Io, "OBJ export: non-finite normal at vertex $si")
+                }
+                let (mx, my, mz) = map_print_axis(options.up_axis, raw.x.to_f64(), raw.y.to_f64(), raw.z.to_f64())
+                let len = std.f64.sqrt(mx * mx + my * my + mz * mz)
+                let n = if std.f64.is_finite(len) && len > 0.0 {
+                    let inv = 1.0 / len
+                    v3(
+                        canonical_print_f32((mx * inv).to_f32()),
+                        canonical_print_f32((my * inv).to_f32()),
+                        canonical_print_f32((mz * inv).to_f32()),
+                    )
+                } else {
+                    flat
+                }
+                let key = exact_print_weld_key(n)
+                let id = if norm_map.lookup(key) is .Some(existing) {
+                    existing
+                } else {
+                    let next_id = normals.len().to_u32()
+                    norm_map.insert(key, next_id)
+                    normals.push(n)
+                    next_id
+                }
+                norm_refs.push(id)
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("# bloodshot OBJ (unit=")
+    out.push_str(format_print_unit(options.unit))
+    out.push_str(", up=")
+    out.push_str(format_print_axis(options.up_axis))
+    out.push_str(")\n")
+    for p in pm.positions {
+        out.push_str("v ")
+        push_print_f32_text(mut out, p.x)
+        out.push_byte(' ')
+        push_print_f32_text(mut out, p.y)
+        out.push_byte(' ')
+        push_print_f32_text(mut out, p.z)
+        out.push_byte('\n')
+    }
+    for uv in uvs {
+        out.push_str("vt ")
+        push_print_f32_text(mut out, uv.u)
+        out.push_byte(' ')
+        push_print_f32_text(mut out, uv.v)
+        out.push_byte('\n')
+    }
+    for n in normals {
+        out.push_str("vn ")
+        push_print_f32_text(mut out, n.x)
+        out.push_byte(' ')
+        push_print_f32_text(mut out, n.y)
+        out.push_byte(' ')
+        push_print_f32_text(mut out, n.z)
+        out.push_byte('\n')
+    }
+    for t in 0..tri_count {
+        out.push_byte('f')
+        for k in 0..3 {
+            let idx = t * 3 + k
+            out.push_byte(' ')
+            out.push_u64(pm.indices[idx].to_u64() + 1)
+            if emit_uvs && emit_normals {
+                out.push_byte('/')
+                out.push_u64(uv_refs[idx].to_u64() + 1)
+                out.push_byte('/')
+                out.push_u64(norm_refs[idx].to_u64() + 1)
+            } else if emit_uvs {
+                out.push_byte('/')
+                out.push_u64(uv_refs[idx].to_u64() + 1)
+            } else if emit_normals {
+                out.push_str("//")
+                out.push_u64(norm_refs[idx].to_u64() + 1)
+            }
+        }
+        out.push_byte('\n')
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `mesh` as a deterministic 3MF Core 1.2.3 OPC/ZIP archive (stored,
+/// uncompressed entries with exact IEEE CRC-32) containing `[Content_Types].xml`,
+/// `_rels/.rels`, and `3D/3dmodel.model` with `unit` matching `options.unit`.
+/// Rejects invalid options, non-finite vertices, bad indices, and empty meshes.
+pub fn encode_3mf(mesh: Mesh3D, options: PrintExportOptions) -> Vec<u8> fails { Error } {
+    let pm = prepare_print_mesh(mesh, options)?
+    let tri_count = pm.indices.len() / 3
+    if tri_count == 0 {
+        fail err(ErrorKind.Io, "3MF export: mesh has no non-degenerate triangles")
+    }
+
+    let content_types = """
+<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>
+</Types>
+"""
+    let rels = """
+<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
+</Relationships>
+"""
+    let model = std.bytes.Bytes.new()
+    model.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<model unit=\"")
+    model.push_str(format_print_unit(options.unit))
+    model.push_str("\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n")
+    model.push_str("  <resources>\n    <object id=\"1\" type=\"model\">\n      <mesh>\n        <vertices>\n")
+    for p in pm.positions {
+        model.push_str("          <vertex x=\"")
+        push_print_f32_text(mut model, p.x)
+        model.push_str("\" y=\"")
+        push_print_f32_text(mut model, p.y)
+        model.push_str("\" z=\"")
+        push_print_f32_text(mut model, p.z)
+        model.push_str("\"/>\n")
+    }
+    model.push_str("        </vertices>\n        <triangles>\n")
+    for t in 0..tri_count {
+        model.push_str("          <triangle v1=\"")
+        model.push_u64(pm.indices[t * 3].to_u64())
+        model.push_str("\" v2=\"")
+        model.push_u64(pm.indices[t * 3 + 1].to_u64())
+        model.push_str("\" v3=\"")
+        model.push_u64(pm.indices[t * 3 + 2].to_u64())
+        model.push_str("\"/>\n")
+    }
+    model.push_str("        </triangles>\n      </mesh>\n    </object>\n  </resources>\n")
+    model.push_str("  <build>\n    <item objectid=\"1\"/>\n  </build>\n</model>\n")
+
+    let ct_bytes = std.bytes.of_str(content_types)
+    let rels_bytes = std.bytes.of_str(rels)
+    let zw = PrintZipWriter.new()
+    zw.push("[Content_Types].xml", ct_bytes.view_of())?
+    zw.push("_rels/.rels", rels_bytes.view_of())?
+    zw.push("3D/3dmodel.model", model.view_of())?
+    zw.finish()?
+}

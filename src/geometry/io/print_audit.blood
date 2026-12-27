@@ -1,0 +1,592 @@
+/// Pure-Blood 3D-print preparation (unit/axis transform, deterministic welding,
+/// bed seating) and oriented 2-manifold printability audit for `Mesh3D`.
+///
+/// Transforms right-handed Y-up `Mesh3D` geometry into slicer units and axis order
+/// (default: SI metres to millimetres, Z-up via `(x, y, z) -> (x, -z, y)` with
+/// `det = +1` so outward counter-clockwise winding is preserved), welds vertices
+/// deterministically (bit-exact or quantized grid), drops zero-area degenerate
+/// triangles, and optionally seats the lowest surviving vertex at exact `0.0`.
+/// All functions are pure (no I/O, no FFI, no wall clock) and deterministic.
+namespace bloodshot
+
+priv const PRINT_MAX_U32: u64 = 0xFFFF_FFFF
+priv const PRINT_MAX_QUANT: f64 = 4.0e18
+priv const PRINT_DEGEN_REL: f64 = 1.0e-12
+priv const PRINT_BED_REL: f64 = 1.0e-6
+
+/// Output length unit for 3D-print export and manifold audits.
+/// When `PrintExportOptions.scale` is `.None`, coordinates convert from
+/// Bloodshot SI metres (`1000.0` for millimetres, `1.0` for metres,
+/// `1.0 / 0.0254` for inches).
+@derive(Copy, Eq, Show)
+pub enum PrintUnit {
+    Millimeters
+    Meters
+    Inches
+}
+
+/// Output vertical axis for 3D-print export and manifold audits.
+/// `ZUp` maps `(x, y, z)` to `(x, -z, y)`, preserving outward CCW winding.
+/// `YUp` leaves coordinates in their input axis order and treats `+Y` as up.
+@derive(Copy, Eq, Show)
+pub enum PrintUpAxis {
+    ZUp
+    YUp
+}
+
+/// Options controlling unit conversion, axis orientation, bed seating,
+/// deterministic vertex welding, overhang detection, and OBJ attributes.
+@derive(Copy)
+pub struct PrintExportOptions {
+    /// Target physical unit (also written to 3MF `model/@unit`).
+    pub unit: PrintUnit = .Millimeters
+    /// Optional explicit uniform scale factor overriding the default SI-metre
+    /// conversion for `unit` (for example `.Some(1.0)` when input is already in mm).
+    pub scale: Option<f32> = .None
+    /// Output vertical axis (default: `.ZUp` for slicers).
+    pub up_axis: PrintUpAxis = .ZUp
+    /// Shift the minimum vertical coordinate (`z` for `ZUp`, `y` for `YUp`) to exact `0.0`.
+    pub seat_on_bed: bool = true
+    /// Deterministic weld grid spacing in output units. `0.0` welds bit-exact
+    /// positions after normalizing `-0.0` to `+0.0`.
+    pub weld_epsilon: f32 = 0.0
+    /// Overhang threshold in degrees from vertical (`0.0..=90.0`, default `45.0`).
+    /// Non-bed faces whose outward normal tilts downward steeper than this angle
+    /// count toward `MeshAudit.overhang_area_fraction`.
+    pub overhang_deg: f32 = 45.0
+    /// Emit transformed unit normals (`vn`) in `encode_obj` when `mesh.normals` is populated.
+    pub include_normals: bool = true
+    /// Emit texture coordinates (`vt`) in `encode_obj` when `mesh.uvs` is populated.
+    pub include_uvs: bool = false
+}
+
+/// Oriented 2-manifold topology and printability summary in output units and axes.
+pub struct MeshAudit {
+    /// Welded vertices referenced by surviving non-degenerate triangles.
+    pub vertex_count: u64
+    /// Surviving non-degenerate triangles.
+    pub triangle_count: u64
+    /// Input triangles dropped for repeated welded corners or zero area.
+    pub degenerate_tris: u64
+    /// Undirected edges incident to exactly one triangle.
+    pub boundary_edges: u64
+    /// Undirected edges incident to three or more triangles.
+    pub non_manifold_edges: u64
+    /// Undirected edges shared by two half-edges with the same direction.
+    pub flipped_edges: u64
+    /// Edge-connected triangle components.
+    pub connected_components: u64
+    /// True when closed, consistently oriented, manifold, non-degenerate, and positive-volume.
+    pub is_watertight: bool
+    /// Axis-aligned bounding-box minimum in output units.
+    pub bounds_min: V3
+    /// Axis-aligned bounding-box maximum in output units.
+    pub bounds_max: V3
+    /// Signed volume in cubic output units (exact `f64` tetrahedral integration).
+    pub signed_volume: f64
+    /// Total surface area in square output units.
+    pub surface_area: f64
+    /// Volume-weighted center of mass in output units (`(0, 0, 0)` when volume is zero).
+    pub center_of_mass: V3
+    /// Fraction of non-bed surface area facing downward steeper than `overhang_deg`.
+    pub overhang_area_fraction: f64
+}
+
+@derive(Copy, Eq, Hash)
+priv struct PrintWeldKey {
+    priv x: i64
+    priv y: i64
+    priv z: i64
+}
+
+@derive(Copy, Eq, Hash)
+priv struct PrintUvKey {
+    priv u: u32
+    priv v: u32
+}
+
+@derive(Copy)
+priv struct PrintEdgeRecord {
+    priv first_tri: u32
+    priv forward: u32
+    priv backward: u32
+}
+
+priv struct PrintDisjointSet {
+    priv parent: Vec<u32>
+    priv rank: Vec<u8>
+    priv components: u64
+}
+
+priv struct PrintMesh {
+    priv positions: Vec<V3>
+    priv indices: Vec<u32>
+    priv source_indices: Vec<u32>
+    priv degenerate_tris: u64
+}
+
+
+@inline priv fn canonical_print_f32(x: f32) -> f32 {
+    if x == 0.0f32 { 0.0f32 } else { x }
+}
+
+@inline priv fn is_finite_print_v3(p: V3) -> bool {
+    std.f32.is_finite(p.x) && std.f32.is_finite(p.y) && std.f32.is_finite(p.z)
+}
+
+@inline priv fn PrintUnit.scale_from_meters(u: PrintUnit) -> f64 {
+    match u {
+        .Millimeters => 1000.0
+        .Meters => 1.0
+        .Inches => 1.0 / 0.0254
+    }
+}
+
+@inline priv fn format_print_unit(u: PrintUnit) -> str {
+    match u {
+        .Millimeters => "millimeter"
+        .Meters => "meter"
+        .Inches => "inch"
+    }
+}
+
+@inline priv fn format_print_axis(a: PrintUpAxis) -> str {
+    match a {
+        .ZUp => "Z"
+        .YUp => "Y"
+    }
+}
+
+@inline priv fn map_print_axis(a: PrintUpAxis, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    match a {
+        .ZUp => (x, -z, y)
+        .YUp => (x, y, z)
+    }
+}
+
+@inline priv fn PrintUpAxis.up_f32(a: PrintUpAxis, p: V3) -> f32 {
+    match a {
+        .ZUp => p.z
+        .YUp => p.y
+    }
+}
+
+@inline priv fn PrintUpAxis.with_up(a: PrintUpAxis, p: V3, up: f32) -> V3 {
+    match a {
+        .ZUp => v3(p.x, p.y, up)
+        .YUp => v3(p.x, up, p.z)
+    }
+}
+
+priv fn PrintExportOptions.effective_scale(options: PrintExportOptions) -> f64 fails { Error } {
+    if !std.f32.is_finite(options.weld_epsilon) || options.weld_epsilon < 0.0f32 {
+        fail err(ErrorKind.Io, "print export: weld_epsilon must be finite and non-negative")
+    }
+    if !std.f32.is_finite(options.overhang_deg) || options.overhang_deg < 0.0f32 || options.overhang_deg > 90.0f32 {
+        fail err(ErrorKind.Io, "print export: overhang_deg must be within 0..=90")
+    }
+    if options.scale is .Some(s) {
+        if !std.f32.is_finite(s) || s <= 0.0f32 {
+            fail err(ErrorKind.Io, "print export: scale must be finite and positive")
+        }
+        return s.to_f64()
+    }
+    options.unit.scale_from_meters()
+}
+
+priv fn exact_print_weld_key(p: V3) -> PrintWeldKey {
+    PrintWeldKey {
+        x: canonical_print_f32(p.x).to_bits().to_i64()
+        y: canonical_print_f32(p.y).to_bits().to_i64()
+        z: canonical_print_f32(p.z).to_bits().to_i64()
+    }
+}
+
+priv fn PrintWeldKey.from_point(p: V3, eps: f64) -> PrintWeldKey fails { Error } {
+    if eps == 0.0 {
+        return exact_print_weld_key(p)
+    }
+    let qx = std.f64.round(p.x.to_f64() / eps)
+    let qy = std.f64.round(p.y.to_f64() / eps)
+    let qz = std.f64.round(p.z.to_f64() / eps)
+    if !std.f64.is_finite(qx) || !std.f64.is_finite(qy) || !std.f64.is_finite(qz) ||
+       std.f64.abs(qx) > PRINT_MAX_QUANT || std.f64.abs(qy) > PRINT_MAX_QUANT || std.f64.abs(qz) > PRINT_MAX_QUANT {
+        fail err(ErrorKind.Io, "print export: weld_epsilon is too small for coordinate range")
+    }
+    PrintWeldKey { x: qx.to_i64(), y: qy.to_i64(), z: qz.to_i64() }
+}
+
+priv fn PrintDisjointSet.new(n: u64) -> PrintDisjointSet {
+    let parent = Vec.with_capacity<u32>(n)
+    for i in 0..n {
+        parent.push(i.to_u32())
+    }
+    PrintDisjointSet { parent, rank: Vec.filled<u8>(n, 0u8), components: n }
+}
+
+priv fn PrintDisjointSet.find(mut ds: PrintDisjointSet, start: u32) -> u32 {
+    let root = start
+    while ds.parent[root.to_u64()] != root {
+        root = ds.parent[root.to_u64()]
+    }
+    let cur = start
+    while cur != root {
+        let next = ds.parent[cur.to_u64()]
+        ds.parent[cur.to_u64()] = root
+        cur = next
+    }
+    root
+}
+
+priv fn PrintDisjointSet.unite(mut ds: PrintDisjointSet, a: u32, b: u32) {
+    let ra = ds.find(a)
+    let rb = ds.find(b)
+    if ra == rb { return }
+    let ia = ra.to_u64()
+    let ib = rb.to_u64()
+    if ds.rank[ia] < ds.rank[ib] {
+        ds.parent[ia] = rb
+    } else if ds.rank[ia] > ds.rank[ib] {
+        ds.parent[ib] = ra
+    } else {
+        ds.parent[ib] = ra
+        ds.rank[ia] = ds.rank[ia] + 1u8
+    }
+    ds.components -= 1
+}
+
+priv fn PrintMesh.cross_f64(a: V3, b: V3, c: V3) -> (f64, f64, f64, f64) {
+    let abx = b.x.to_f64() - a.x.to_f64()
+    let aby = b.y.to_f64() - a.y.to_f64()
+    let abz = b.z.to_f64() - a.z.to_f64()
+    let acx = c.x.to_f64() - a.x.to_f64()
+    let acy = c.y.to_f64() - a.y.to_f64()
+    let acz = c.z.to_f64() - a.z.to_f64()
+    let bcx = c.x.to_f64() - b.x.to_f64()
+    let bcy = c.y.to_f64() - b.y.to_f64()
+    let bcz = c.z.to_f64() - b.z.to_f64()
+    let nx = aby * acz - abz * acy
+    let ny = abz * acx - abx * acz
+    let nz = abx * acy - aby * acx
+    let e0 = abx * abx + aby * aby + abz * abz
+    let e1 = acx * acx + acy * acy + acz * acz
+    let e2 = bcx * bcx + bcy * bcy + bcz * bcz
+    let max_edge_sq = std.num.max(e0, std.num.max(e1, e2))
+    (nx, ny, nz, max_edge_sq)
+}
+
+priv fn triangle_print_normal(a: V3, b: V3, c: V3) -> V3 {
+    let (nx, ny, nz, _) = PrintMesh.cross_f64(a, b, c)
+    let len = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+    if !std.f64.is_finite(len) || len == 0.0 {
+        return v3(0.0, 0.0, 1.0)
+    }
+    let inv = 1.0 / len
+    v3(
+        canonical_print_f32((nx * inv).to_f32()),
+        canonical_print_f32((ny * inv).to_f32()),
+        canonical_print_f32((nz * inv).to_f32()),
+    )
+}
+
+priv fn push_print_f32_text(mut out: std.bytes.Bytes, x: f32) {
+    let buf: [u8; 32] = [0u8; 32]
+    let at: u64 = 0
+    std.json.put_f32(mut buf, mut at, canonical_print_f32(x))
+    out.push_bytes(buf[0..at])
+}
+
+priv fn push_print_v3_le(mut out: std.bytes.Bytes, p: V3) {
+    out.push_u32_le(canonical_print_f32(p.x).to_bits())
+    out.push_u32_le(canonical_print_f32(p.y).to_bits())
+    out.push_u32_le(canonical_print_f32(p.z).to_bits())
+}
+
+priv fn load_print_v3_le(bytes: [u8], off: u64) -> V3 {
+    v3(
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, off)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 4)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 8)),
+    )
+}
+
+priv fn prepare_print_mesh(mesh: Mesh3D, options: PrintExportOptions) -> PrintMesh fails { Error } {
+    let factor = options.effective_scale()?
+    let ni = mesh.indices.len()
+    if ni % 3 != 0 {
+        fail err(ErrorKind.Io, "print export: index count must be a multiple of 3")
+    }
+    let nv = mesh.positions.len()
+    if nv > PRINT_MAX_U32 {
+        fail err(ErrorKind.Io, "print export: vertex count exceeds u32 limit")
+    }
+    let transformed = Vec.with_capacity<V3>(nv)
+    for i in 0..nv {
+        let p = mesh.positions[i]
+        if !is_finite_print_v3(p) {
+            fail err(ErrorKind.Io, "print export: non-finite vertex position at index $i")
+        }
+        let (mx, my, mz) = map_print_axis(options.up_axis, 
+            p.x.to_f64() * factor,
+            p.y.to_f64() * factor,
+            p.z.to_f64() * factor,
+        )
+        let tp = v3(canonical_print_f32(mx.to_f32()), canonical_print_f32(my.to_f32()), canonical_print_f32(mz.to_f32()))
+        if !is_finite_print_v3(tp) {
+            fail err(ErrorKind.Io, "print export: scaled vertex position overflowed f32 at index $i")
+        }
+        transformed.push(tp)
+    }
+
+    let eps = options.weld_epsilon.to_f64()
+    let raw_map = Map.new<PrintWeldKey, u32>()
+    let raw_pos = Vec.new<V3>()
+    let compact_map = Map.new<u32, u32>()
+    let positions = Vec.new<V3>()
+    let indices = Vec.with_capacity<u32>(ni)
+    let source_indices = Vec.with_capacity<u32>(ni)
+    let degenerate_tris: u64 = 0
+    let tri_count = ni / 3
+
+    for t in 0..tri_count {
+        let s0 = mesh.indices[t * 3]
+        let s1 = mesh.indices[t * 3 + 1]
+        let s2 = mesh.indices[t * 3 + 2]
+        if s0.to_u64() >= nv || s1.to_u64() >= nv || s2.to_u64() >= nv {
+            fail err(ErrorKind.Io, "print export: triangle $t has out-of-bounds vertex index")
+        }
+        let src: [u32; 3] = [s0, s1, s2]
+        let welded: [u32; 3] = [0u32, 0u32, 0u32]
+        for k in 0..3 {
+            let p = transformed[src[k].to_u64()]
+            let key = PrintWeldKey.from_point(p, eps)?
+            if raw_map.lookup(key) is .Some(id) {
+                welded[k] = id
+            } else {
+                let id = raw_pos.len().to_u32()
+                raw_map.insert(key, id)
+                raw_pos.push(p)
+                welded[k] = id
+            }
+        }
+        if welded[0] == welded[1] || welded[1] == welded[2] || welded[2] == welded[0] {
+            degenerate_tris += 1
+            continue
+        }
+        let pa = raw_pos[welded[0].to_u64()]
+        let pb = raw_pos[welded[1].to_u64()]
+        let pc = raw_pos[welded[2].to_u64()]
+        let (nx, ny, nz, max_edge_sq) = PrintMesh.cross_f64(pa, pb, pc)
+        let cross_len = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+        if !std.f64.is_finite(cross_len) || cross_len == 0.0 || cross_len <= PRINT_DEGEN_REL * max_edge_sq {
+            degenerate_tris += 1
+            continue
+        }
+        for k in 0..3 {
+            let wid = welded[k]
+            let cid = if compact_map.lookup(wid) is .Some(existing) {
+                existing
+            } else {
+                let next_id = positions.len().to_u32()
+                compact_map.insert(wid, next_id)
+                positions.push(raw_pos[wid.to_u64()])
+                next_id
+            }
+            indices.push(cid)
+            source_indices.push(src[k])
+        }
+    }
+
+    if options.seat_on_bed && !positions.is_empty() {
+        let min_up = options.up_axis.up_f32(positions[0])
+        for i in 1..positions.len() {
+            min_up = std.f32.min(min_up, options.up_axis.up_f32(positions[i]))
+        }
+        for i in 0..positions.len() {
+            let p = positions[i]
+            let up = options.up_axis.up_f32(p)
+            let shifted = if up == min_up { 0.0f32 } else { canonical_print_f32(up - min_up) }
+            if !std.f32.is_finite(shifted) {
+                fail err(ErrorKind.Io, "print export: bed-seating shift overflowed f32")
+            }
+            positions[i] = options.up_axis.with_up(p, shifted)
+        }
+    }
+
+    PrintMesh { positions, indices, source_indices, degenerate_tris }
+}
+
+priv fn PrintMesh.audit(pm: PrintMesh, options: PrintExportOptions) -> MeshAudit {
+    let tri_count = pm.indices.len() / 3
+    if tri_count == 0 {
+        return MeshAudit {
+            vertex_count: 0
+            triangle_count: 0
+            degenerate_tris: pm.degenerate_tris
+            boundary_edges: 0
+            non_manifold_edges: 0
+            flipped_edges: 0
+            connected_components: 0
+            is_watertight: false
+            bounds_min: v3(0.0, 0.0, 0.0)
+            bounds_max: v3(0.0, 0.0, 0.0)
+            signed_volume: 0.0
+            surface_area: 0.0
+            center_of_mass: v3(0.0, 0.0, 0.0)
+            overhang_area_fraction: 0.0
+        }
+    }
+
+    let bmin = pm.positions[0]
+    let bmax = pm.positions[0]
+    for i in 1..pm.positions.len() {
+        bmin = bmin.min(pm.positions[i])
+        bmax = bmax.max(pm.positions[i])
+    }
+    let rx = 0.5 * (bmin.x.to_f64() + bmax.x.to_f64())
+    let ry = 0.5 * (bmin.y.to_f64() + bmax.y.to_f64())
+    let rz = 0.5 * (bmin.z.to_f64() + bmax.z.to_f64())
+    let bed_up = options.up_axis.up_f32(bmin).to_f64()
+    let span_up = options.up_axis.up_f32(bmax).to_f64() - bed_up
+    let bed_tol = PRINT_BED_REL * std.num.max(1.0, span_up)
+    let overhang_sin = std.f64.sin(options.overhang_deg.to_f64() * std.f64.PI / 180.0)
+
+    let edges = Map.new<u64, PrintEdgeRecord>()
+    let ds = PrintDisjointSet.new(tri_count)
+    let vol6 = 0.0f64
+    let cx = 0.0f64
+    let cy = 0.0f64
+    let cz = 0.0f64
+    let surface_area = 0.0f64
+    let non_bed_area = 0.0f64
+    let overhang_area = 0.0f64
+
+    for t in 0..tri_count {
+        let i0 = pm.indices[t * 3]
+        let i1 = pm.indices[t * 3 + 1]
+        let i2 = pm.indices[t * 3 + 2]
+        let corners: [u32; 3] = [i0, i1, i2]
+        for k in 0..3 {
+            let u = corners[k].to_u64()
+            let v = corners[(k + 1) % 3].to_u64()
+            let is_fwd = u < v
+            let key = if is_fwd { (u << 32) | v } else { (v << 32) | u }
+            let df = if is_fwd { 1u32 } else { 0u32 }
+            let db = if is_fwd { 0u32 } else { 1u32 }
+            if edges.lookup(key) is .Some(rec) {
+                ds.unite(rec.first_tri, t.to_u32())
+                edges.insert(key, PrintEdgeRecord {
+                    first_tri: rec.first_tri
+                    forward: rec.forward + df
+                    backward: rec.backward + db
+                })
+            } else {
+                edges.insert(key, PrintEdgeRecord { first_tri: t.to_u32(), forward: df, backward: db })
+            }
+        }
+
+        let pa = pm.positions[i0.to_u64()]
+        let pb = pm.positions[i1.to_u64()]
+        let pc = pm.positions[i2.to_u64()]
+        let ax = pa.x.to_f64() - rx
+        let ay = pa.y.to_f64() - ry
+        let az = pa.z.to_f64() - rz
+        let bx = pb.x.to_f64() - rx
+        let by = pb.y.to_f64() - ry
+        let bz = pb.z.to_f64() - rz
+        let dx = pc.x.to_f64() - rx
+        let dy = pc.y.to_f64() - ry
+        let dz = pc.z.to_f64() - rz
+        let abx = bx - ax
+        let aby = by - ay
+        let abz = bz - az
+        let acx = dx - ax
+        let acy = dy - ay
+        let acz = dz - az
+        let nx = aby * acz - abz * acy
+        let ny = abz * acx - abx * acz
+        let nz = abx * acy - aby * acx
+        let len = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+        let area = 0.5 * len
+        surface_area += area
+
+        let v6 = ax * nx + ay * ny + az * nz
+        vol6 += v6
+        cx += v6 * (ax + bx + dx)
+        cy += v6 * (ay + by + dy)
+        cz += v6 * (az + bz + dz)
+
+        let ua = options.up_axis.up_f32(pa).to_f64()
+        let ub = options.up_axis.up_f32(pb).to_f64()
+        let uc = options.up_axis.up_f32(pc).to_f64()
+        let on_bed = ua <= bed_up + bed_tol && ub <= bed_up + bed_tol && uc <= bed_up + bed_tol
+        if !on_bed {
+            non_bed_area += area
+            let n_up = match options.up_axis {
+                .ZUp => nz
+                .YUp => ny
+            }
+            if n_up < -overhang_sin * len {
+                overhang_area += area
+            }
+        }
+    }
+
+    let boundary_edges: u64 = 0
+    let non_manifold_edges: u64 = 0
+    let flipped_edges: u64 = 0
+    for key in edges.keys_view() {
+        if edges.lookup(key) is .Some(rec) {
+            let total = rec.forward.to_u64() + rec.backward.to_u64()
+            if total == 1 {
+                boundary_edges += 1
+            } else if total == 2 {
+                if rec.forward != 1u32 || rec.backward != 1u32 {
+                    flipped_edges += 1
+                }
+            } else {
+                non_manifold_edges += 1
+            }
+        }
+    }
+
+    let signed_volume = vol6 / 6.0
+    let center_of_mass = if std.f64.abs(vol6) > 0.0 {
+        let inv = 1.0 / (4.0 * vol6)
+        v3(
+            canonical_print_f32((rx + cx * inv).to_f32()),
+            canonical_print_f32((ry + cy * inv).to_f32()),
+            canonical_print_f32((rz + cz * inv).to_f32()),
+        )
+    } else {
+        v3(0.0, 0.0, 0.0)
+    }
+    let overhang_area_fraction = if non_bed_area > 0.0 { overhang_area / non_bed_area } else { 0.0 }
+    let is_watertight = boundary_edges == 0 && non_manifold_edges == 0 &&
+        flipped_edges == 0 && pm.degenerate_tris == 0 && signed_volume > 0.0
+
+    MeshAudit {
+        vertex_count: pm.positions.len()
+        triangle_count: tri_count
+        degenerate_tris: pm.degenerate_tris
+        boundary_edges
+        non_manifold_edges
+        flipped_edges
+        connected_components: ds.components
+        is_watertight
+        bounds_min: bmin
+        bounds_max: bmax
+        signed_volume
+        surface_area
+        center_of_mass
+        overhang_area_fraction
+    }
+}
+
+/// Audits `mesh` after applying `options` (unit scaling, axis mapping, deterministic
+/// welding, degenerate-triangle removal, and optional bed seating). Rejects invalid
+/// options, non-finite vertices, misaligned or out-of-bounds indices.
+pub fn audit_print_mesh(mesh: Mesh3D, options: PrintExportOptions) -> MeshAudit fails { Error } {
+    let pm = prepare_print_mesh(mesh, options)?
+    pm.audit(options)
+}
