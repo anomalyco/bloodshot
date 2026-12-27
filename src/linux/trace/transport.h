@@ -69,6 +69,9 @@ typedef struct {
   uint32_t id;
 } Guide;
 typedef struct {
+  V volume,sky,transmittance;
+} PtMedia;
+typedef struct {
   unsigned width,height,control;
   World *world;
   Lens lens;
@@ -77,6 +80,7 @@ typedef struct {
   V4 *glossy;
   bool has_glossy;
   Guide *guide;
+  PtMedia *media;
   const uint32_t *budget;
   struct Reservoir *di;
   unsigned fields;
@@ -133,7 +137,7 @@ bool pt_glint(const World *w,Ray r,float time,Net n,unsigned depth,uint32_t mask
               float width,float pitch,V *value);
 Hit pt_panes(const World *w,Hit h,Ray *r,float time,Net n,unsigned depth,float pitch,
              uint32_t *mask,V *weight,V *sum,float *pdf,V share,bool exterior,
-             float fog_dist,float fog_op);
+             float fog_dist,float fog_op,V *eye_vol);
 V pt_escaped_direct(const World *w,V d,float pdf);
 V pt_escaped(const World *w,V d,float pdf,const float *bg);
 V pt_emitted(const World *w,const Object *o,V p,V outgoing);

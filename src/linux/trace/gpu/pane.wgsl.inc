@@ -152,13 +152,15 @@ fn ripple(m:Object,incident:vec3f,norm:vec3f,a:f32,b:f32)->vec3f {
     delta*=min(1.,-.45*dot(incident,norm)/max(1.e-8,length(delta)));
     return reflect(incident,unit(norm+delta));
 }
-struct Segment { r:Ray, h:Hit, mask:u32, weight:vec3f, sum:vec3f, pdf:f32, }
+struct Segment { r:Ray, h:Hit, mask:u32, weight:vec3f, sum:vec3f, pdf:f32, vol:vec3f, }
 fn panes(start:Segment,time:f32,n:Net,depth:u32,pitch:f32,share:vec3f,exterior:bool,fogDist:f32,fogOp:f32)->Segment {
     var walked=0.;var s=start;
     for(var i=0u;i<32u;i++) {
         if(hasLocal && exterior && cam.mists!=0u && (depth==0u || (depth==1u && s.pdf==0.))) {
             let column=mist(s.r,s.h.t,time,n,i,fogDist+walked,fogOp);
-            s.sum+=s.weight*column.light;
+            let add=s.weight*column.light;
+            s.sum+=add;
+            if(hasMedia && depth==0u && s.mask==1u) {s.vol+=add;}
             s.weight*=column.trans;
         }
         if(s.h.id==none) {break;}
@@ -232,7 +234,9 @@ fn panes(start:Segment,time:f32,n:Net,depth:u32,pitch:f32,share:vec3f,exterior:b
         s.h=intersect(s.r,time,s.mask,far);
         if(hasFire) {
             let v=flame(s.r,s.h.t,time,draw(n,k+5u),select(vec3f(1),share,s.pdf>0.));
-            s.sum+=s.weight*v.xyz;
+            let add=s.weight*v.xyz;
+            s.sum+=add;
+            if(hasMedia && depth==0u && s.mask==1u) {s.vol+=add;}
             s.weight*=v.w;
         }
         if(hasAir && dot(s.r.d,norm)*select(-1.,1.,entry)>0.) {
@@ -256,7 +260,7 @@ fn glint(r:Ray,time:f32,n:Net,depth:u32,mask:u32,width:f32,pitch:f32)->vec4f {
     if(hasFire || (hasLocal && cam.mists!=0u)) {return vec4f(0);}
     let hit=intersect(r,time,mask,far);
     let sky=cam.shutter.z>0.;
-    var s=Segment(r,hit,mask,vec3f(1),vec3f(0),0.);
+    var s=Segment(r,hit,mask,vec3f(1),vec3f(0),0.,vec3f(0));
     if(hasPane && depth==0u && sky && cam.panes!=0u && hit.id!=none && objects[hit.id].finish.w==-4.) {
         s=panes(s,time,n,1u,pitch,vec3f(1),true,0.,0.);
     }

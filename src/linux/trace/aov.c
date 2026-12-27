@@ -1,6 +1,6 @@
 // Optional linear HALF ZIP diagnostic AOV plates for the Linux/Windows path
 // tracer. Mirrors src/mac/pathtrace_aov_mac.m for parsing, filenames, Rec.709
-// metadata, and pixel encoding of the primary guide channels tracked in Guide.
+// metadata, and pixel encoding of guides, raw diffuse/specular, and eye media.
 #include "aov.h"
 #include "../../mac/linear_exr.h"
 #include <ctype.h>
@@ -170,7 +170,7 @@ const char *pt_aov_begin(PtAov *out, unsigned passes, uint32_t w, uint32_t h) {
       fprintf(stderr, "aov: skipping diffuse/specular at denoise_passes=0\n");
     mask &= ~(PtAovDiffuse | PtAovSpecular);
   }
-  unsigned untracked = mask & ~PtAovGuides;
+  unsigned untracked = mask & ~PtAovSupported;
   if (untracked) {
     if (explicit_spec) {
       fprintf(stderr, "aov: skipping ");
@@ -182,7 +182,7 @@ const char *pt_aov_begin(PtAov *out, unsigned passes, uint32_t w, uint32_t h) {
       }
       fprintf(stderr, " (not yet tracked on this backend)\n");
     }
-    mask &= PtAovGuides;
+    mask &= PtAovSupported;
   }
   if (!mask) return NULL;
 
@@ -224,9 +224,28 @@ static void aov_id_rgb(uint32_t label, float out[3]) {
   out[2] = b + m;
 }
 
-static void aov_pack_channel(const Guide *guide, size_t pixels, unsigned bit, BsHalf *dst) {
+static BsHalf aov_half_clamp(float v, float cap) {
+  return bs_half_from_float(isfinite(v) ? bound(v, 0.f, cap) : 0.f);
+}
+
+static void aov_pack_channel(const Exposure *e, size_t pixels, unsigned bit, BsHalf *dst) {
+  if (bit & (PtAovLighting | PtAovMedia)) {
+    const float cap = bit == PtAovTransmittance ? 1.f : 65000.f;
+    for (size_t i = 0; i < pixels; ++i) {
+      V c = bit == PtAovDiffuse ? e->output[i].xyz :
+            bit == PtAovSpecular ? e->glossy[i].xyz :
+            bit == PtAovVolume ? e->media[i].volume :
+            bit == PtAovSky ? e->media[i].sky : e->media[i].transmittance;
+      BsHalf *o = dst + 4u * i;
+      o[0] = aov_half_clamp(c.x, cap);
+      o[1] = aov_half_clamp(c.y, cap);
+      o[2] = aov_half_clamp(c.z, cap);
+      o[3] = BS_HALF_ONE;
+    }
+    return;
+  }
   for (size_t i = 0; i < pixels; ++i) {
-    const Guide *g = guide + i;
+    const Guide *g = e->guide + i;
     BsHalf *o = dst + 4u * i;
     if (bit == PtAovAlbedo) {
       o[0] = bs_half_from_float(g->tint.x);
@@ -282,9 +301,17 @@ static const char *aov_write_file(const char *dir, uint32_t tick, const char *na
   return NULL;
 }
 
-const char *pt_aov_write(const PtAov *aov, const Guide *guide, uint32_t tick) {
-  if (!aov->mask) return NULL;
-  if (!guide || !aov->w || !aov->h) return "AOV guide buffer missing";
+const char *pt_aov_write(const PtAov *aov, unsigned subset, const Exposure *e, uint32_t tick) {
+  unsigned mask = aov->mask & subset;
+  if (!mask) return NULL;
+  if (!e || !aov->w || !aov->h) return "AOV exposure missing";
+  if ((mask & PtAovGuides) && !e->guide) return "AOV guide buffer missing";
+  if ((mask & PtAovMedia) && !e->media) return "AOV media buffer missing";
+  if ((mask & PtAovLighting) && (!e->has_glossy || !e->output || !e->glossy)) {
+    fprintf(stderr, "aov: skipping diffuse/specular (raw lobe split unavailable)\n");
+    mask &= ~PtAovLighting;
+    if (!mask) return NULL;
+  }
   const size_t pixels = (size_t)aov->w * (size_t)aov->h;
   BsHalf *pack = malloc(pixels * 4u * sizeof(BsHalf));
   if (!pack) return "AOV pack buffer allocation failed";
@@ -302,8 +329,8 @@ const char *pt_aov_write(const PtAov *aov, const Guide *guide, uint32_t tick) {
   const char *err = NULL;
   for (unsigned i = 0; !err && i < AovChannelCount; ++i) {
     unsigned bit = aov_channels[i].bit;
-    if (!(aov->mask & bit)) continue;
-    aov_pack_channel(guide, pixels, bit, pack);
+    if (!(mask & bit)) continue;
+    aov_pack_channel(e, pixels, bit, pack);
     err = aov_write_file(aov->dir, tick, aov_channels[i].name, &info, pack);
   }
   free(pack);

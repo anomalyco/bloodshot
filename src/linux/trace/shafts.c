@@ -118,7 +118,9 @@ static void composite(void *ptr,unsigned y) {
         if (chord.start<chord.end) sum=scatter(e->world,ray,chord,hash32(y*e->width+x));
       }
     }
-    e->output[y*e->width+x].xyz+=sum*c[BS_CAM_EXPOSURE];
+    V add=sum*c[BS_CAM_EXPOSURE];
+    e->output[y*e->width+x].xyz+=add;
+    if (e->media) e->media[y*e->width+x].volume+=add;
   }
 }
 const char *pt_shafts(Exposure *e) {

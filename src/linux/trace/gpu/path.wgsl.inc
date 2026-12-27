@@ -2,6 +2,10 @@
 // device across dispatches; no float atomics or cross-workgroup reductions.
 struct Sample {
     light:vec3f, diff:vec3f, id:u32, normalZ:vec4f, tintRough:vec4f, second:f32, meter:f32,
+    vol:vec3f, sky:vec3f, trans:vec3f,
+}
+fn finiteVec(v:vec3f)->vec3f {
+    return select(vec3f(0),v,all((bitcast<vec3u>(v)&vec3u(0x7fffffffu))<vec3u(0x7f800000u)));
 }
 fn validReflection(ng:vec3f,v:vec3f,n:vec3f)->vec3f {
     let r=2.*dot(v,n)*n-v;
@@ -21,7 +25,7 @@ fn filterGlossyAlpha(prev:f32,lobeAlpha:f32,fg:f32)->f32 {
 }
 
 fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
-    var sample=Sample(vec3f(0),vec3f(0),none,vec4f(0,0,0,60000),vec4f(1,1,1,-1),0.,0.);
+    var sample=Sample(vec3f(0),vec3f(0),none,vec4f(0,0,0,60000),vec4f(1,1,1,-1),0.,0.,vec3f(0),vec3f(0),vec3f(0));
     let split=cam.quality.z>0.;
     var diffPart=vec3f(0);
     var sumAfter0=vec3f(0);
@@ -49,10 +53,16 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
         let key=depth*12u;
         var hit=traverse(r,time,mask,start,far);
         start=0.;
-        if(hasStar && depth==0u && cam.stellar!=0u) {sample.light+=corona(r,hit.t,spread,n,count);}
+        if(hasStar && depth==0u && cam.stellar!=0u) {
+            let cor=corona(r,hit.t,spread,n,count);
+            sample.light+=cor;
+            if(hasMedia) {sample.vol+=cor;}
+        }
         if(hasFire && inside==none) {
             let v=flame(r,hit.t,time,draw(n,key+12u),select(vec3f(1),fireShare,pdf>0.));
-            sample.light+=weight*v.xyz;
+            let add=weight*v.xyz;
+            sample.light+=add;
+            if(hasMedia && depth==0u) {sample.vol+=add;}
             weight*=v.w;
         }
         if(hasAir && inside==none) {
@@ -60,25 +70,30 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
         }
         if((hasLocal && cam.mists!=0u) ||
            (hasPane && cam.panes!=0u && hit.id!=none && objects[hit.id].finish.w==-4.)) {
-            let tail=panes(Segment(r,hit,mask,weight,sample.light,pdf),time,n,depth,spread,fireShare,inside==none,fogDist,fogOp);
+            let tail=panes(Segment(r,hit,mask,weight,sample.light,pdf,vec3f(0)),time,n,depth,spread,fireShare,inside==none,fogDist,fogOp);
             r=tail.r;
             hit=tail.h;
             mask=tail.mask;
             weight=tail.weight;
             sample.light=tail.sum;
             pdf=tail.pdf;
+            if(hasMedia && depth==0u) {sample.vol+=tail.vol;}
             if(depth==0u && mask==4u) {sample.id=paneImage;lastGloss=vec3f(1);}
         }
+        if(hasMedia && depth==0u && mask==1u) {sample.trans=weight;}
         if(hit.id==none) {
+            var esc:vec3f;
             if(terminal) {
-                sample.light+=weight*escapeDirect(r.d,pdf);
+                esc=weight*escapeDirect(r.d,pdf);
             } else {
                 var back=none;
                 if(depth==0u && cam.backdrop!=none) {
                     back=cam.backdrop+(p.y-cam.origin)*cam.size.x+p.x;
                 }
-                sample.light+=weight*escape(r.d,pdf,back);
+                esc=weight*escape(r.d,pdf,back);
             }
+            sample.light+=esc;
+            if(hasMedia && depth==0u && mask==1u) {sample.sky=esc;}
             break;
         }
         if(depth==0u) {
@@ -88,8 +103,10 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
         if(hasLocal && !terminal && fogPath && inside==none && cam.fog0.x>0.) {
             let fog=analyticFog(r.o,r.d,hit.t,fogDist,fogOp);
             if(fog.w>0.) {
-                sample.light+=weight*(fog.w*fog.xyz);
+                let add=weight*(fog.w*fog.xyz);
+                sample.light+=add;
                 weight*=1.-fog.w;
+                if(hasMedia && depth==0u && mask==1u) {sample.vol+=add;sample.trans*=1.-fog.w;}
                 fogOp=min(cam.fog1.w,fogOp+(1.-fogOp)*fog.w);
             }
             fogDist+=hit.t;
@@ -166,7 +183,9 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
                 let omega=tau*cap(m,m.offset.xyz-r.o);
                 if(pdf>0.) {k=balance(pdf,(1.-cam.envP)*m.ny.w/max(1.e-20,omega));}
                 if(depth==0u) {k*=m.base.x;}
-                k*=coronaT(m,r,hit.t,hash32(n.seed+n.sample*53u+key)+4u);
+                let ct=coronaT(m,r,hit.t,hash32(n.seed+n.sample*53u+key)+4u);
+                k*=ct;
+                if(hasMedia && depth==0u && mask==1u) {sample.trans*=ct;}
             }
             var flux=emitted(hit.id,r.o+r.d*hit.t,-r.d);
             let ss=lampSpecScale(m);
@@ -483,14 +502,17 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
     let seed=hash32(p.y*cam.size.x+p.x+u32(cam.history.x)*0x9e3779b9u);
     let split=cam.quality.z>0.;
     let strip=cam.size.x*cam.rows;
+    let moff=select(strip,2u*strip,split);
     var pixel:Pixel;
     var gpix:Pixel;
+    var mpix:Pixel;
     if(cam.first!=0u || cam.history.y>0.) {pixel=pixels[i];}
     else {
         pixel.samples=budget(p);
         if(hasStar && cam.stellar!=0u) {pixel.samples=limb(p,pixel.samples);}
     }
     if(split && cam.first!=0u) {gpix=pixels[i+strip];}
+    if(hasMedia && cam.first!=0u) {mpix=pixels[i+moff];}
     let meter=hasStar && cam.stellar!=0u && cam.quality.z==0.;
     for(var j=cam.first;j<min(cam.end,pixel.samples);j++) {
         let n=Net(seed,j);
@@ -530,6 +552,11 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
                 if(split) {let td=gpix.next.xyz;gpix.next=vec4f(vd,0.);vd=td;}
             }
             pixel.third=peak(v);
+        }
+        if(hasMedia) {
+            mpix.total+=vec4f(finiteVec(s.vol),0.);
+            mpix.normalZ+=vec4f(finiteVec(s.sky),0.);
+            mpix.tintRough+=vec4f(finiteVec(s.trans),0.);
         }
         if(meter) {pixel.total+=vec4f(s.light,s.meter);}
         else if(split) {pixel.total+=moment(s.diff);gpix.total+=moment(s.light-s.diff);}
@@ -576,7 +603,14 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
             let gvar=max(0.,gv.w-dot(gv.xyz,gv.xyz)/3.)/denom;
             gpix.total=cam.quality.w*vec4f(gv.xyz,cam.quality.w*gvar);
         }
+        if(hasMedia) {
+            let scale=cam.quality.w/count;
+            mpix.total=vec4f(mpix.total.xyz*scale,0.);
+            mpix.normalZ=vec4f(mpix.normalZ.xyz*scale,0.);
+            mpix.tintRough=vec4f(saturate(mpix.tintRough.xyz/count),0.);
+        }
     }
     pixels[i]=pixel;
     if(split) {pixels[i+strip]=gpix;}
+    if(hasMedia) {pixels[i+moff]=mpix;}
 }

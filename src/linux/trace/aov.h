@@ -16,6 +16,9 @@ enum {
   PtAovTransmittance = 1u << 9,
   PtAovMatte         = 1u << 10,
   PtAovGuides        = PtAovAlbedo | PtAovNormal | PtAovRoughness | PtAovDepth | PtAovId,
+  PtAovLighting      = PtAovDiffuse | PtAovSpecular,
+  PtAovMedia         = PtAovVolume | PtAovSky | PtAovTransmittance,
+  PtAovSupported     = PtAovDefault | PtAovMedia,
 };
 
 typedef struct {
@@ -26,5 +29,5 @@ typedef struct {
 
 #pragma GCC visibility push(hidden)
 const char *pt_aov_begin(PtAov *out, unsigned passes, uint32_t w, uint32_t h);
-const char *pt_aov_write(const PtAov *aov, const Guide *guide, uint32_t tick);
+const char *pt_aov_write(const PtAov *aov, unsigned subset, const Exposure *e, uint32_t tick);
 #pragma GCC visibility pop

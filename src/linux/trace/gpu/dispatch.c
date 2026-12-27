@@ -58,7 +58,7 @@ static const char kernels[]={
 
 enum { MapsOn=1, GlossOn=2, GlassOn=4, DetailOn=8, CoatOn=16, AirOn=32, DiOn=64, GridOn=128,
        PaneOn=256, StarOn=512, PaintOn=1024, LocalOn=2048, SkinOn=4096, FiberOn=8192, FuzzOn=16384, PomOn=32768, Paged=65536,
-           FireOn=131072, Cache=12 };
+           FireOn=131072, MediaOn=262144, Cache=12 };
 typedef struct {
   uint64_t used;
   unsigned key;
@@ -143,6 +143,7 @@ static unsigned capability(const Exposure *e) {
         (m->finish.w==BS_DRAW_REGOLITH && m->lamp.y)) key|=MapsOn;
   }
   if (e->control&Generic) key|=Paged-1;
+  if (e->media) key|=MediaOn;
   return key;
 }
 // A bounded LRU of entry points. A generic spatial PSO may include grid
@@ -165,9 +166,10 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
     static const char *const flags[]={"Maps","Gloss","Glass","Detail","Coat","Air","DI","Grid","Pane","Star","Paint","Local",
         "Skin","Fiber","Fuzz","Pom"};
     const char *thermal=key&FireOn ? hearth : "const hasFire=false;fn sampleVolume(p:vec3f)->vec4f {return vec4f(0); }\n";
+    const char *media_hdr=key&MediaOn ? "const hasMedia=true;\n" : "const hasMedia=false;\n";
     const char *header=key&Paged ? pages : tables;
-    size_t tlen=strlen(thermal),hlen=strlen(header);
-    char *source=malloc(512+tlen+hlen+sizeof kernels);
+    size_t tlen=strlen(thermal),mlen=strlen(media_hdr),hlen=strlen(header);
+    char *source=malloc(512+tlen+mlen+hlen+sizeof kernels);
     if (!source) return NULL;
     int n=0;
     for (unsigned i=0;i<sizeof flags/sizeof flags[0];i++) {
@@ -178,6 +180,8 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
     size_t pos=(size_t)n;
     memcpy(source+pos,thermal,tlen);
     pos+=tlen;
+    memcpy(source+pos,media_hdr,mlen);
+    pos+=mlen;
     memcpy(source+pos,header,hlen);
     memcpy(source+pos+hlen,kernels,sizeof kernels);
     bool ok=(p->path || (p->path=bs_wgsl(g,source,"trace"))!=NULL) &&
@@ -249,10 +253,12 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,con
   Extras extra={0};
   err=pt_volume(g,b,w,&packet,&extra);
   if (err) return err;
-  // When denoising, keep Pixel at 96 bytes and store the glossy lobe plane
-  // right after the diffuse strip (pixels[i + width * rows]).
+  // Keep Pixel at 96 bytes: store the optional glossy lobe plane right after
+  // the diffuse strip, and the optional eye-media AOV plane right after that.
   bool split=c[BS_CAM_DENOISE_PASSES]!=0;
-  size_t planes=split ? 2 : 1;
+  bool media=e->media!=NULL;
+  size_t media_plane=split ? 2 : 1;
+  size_t planes=media_plane+(media ? 1 : 0);
   size_t n=(size_t)rows*e->width*planes*sizeof(Pixel);
   if (!bs_reserve(g,&b->result,n,WGPUBufferUsage_Storage|WGPUBufferUsage_CopySrc|WGPUBufferUsage_CopyDst) ||
       !bs_reserve(g,&b->read,n,WGPUBufferUsage_MapRead|WGPUBufferUsage_CopyDst))
@@ -342,6 +348,10 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,con
         if (e->glossy) { e->output[offset+j]=p->total; e->glossy[offset+j]=out[size+j].total; }
         else e->output[offset+j]=p->total+out[size+j].total;
       } else e->output[offset+j]=p->total;
+      if (media) {
+        const Pixel *mp=out+media_plane*size+j;
+        e->media[offset+j]=(PtMedia){mp->total.xyz,mp->normal_z.xyz,mp->tint_rough.xyz};
+      }
       if (e->budget) {
         Guide *guide=e->guide+offset+j;
         if (guide->id!=p->id) { guide->id=UINT32_MAX-1; guide->tint=rgb(1); }

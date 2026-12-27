@@ -35,7 +35,7 @@ static inline V valid_reflection(V ng,V v,V n) {
 
 static inline __attribute__((always_inline)) V path(
     bool simple,const Exposure *e,unsigned pixel,Ray r,Lens lens,float time,
-    Net n,const float *bg,Guide *g,unsigned count,float *meter,V *diff_out) {
+    Net n,const float *bg,Guide *g,unsigned count,float *meter,V *diff_out,PtMedia *eye) {
   const World *w=e->world;
   const float *c=w->c;
   bool split=diff_out!=NULL;
@@ -57,16 +57,25 @@ static inline __attribute__((always_inline)) V path(
     start=0;
     if (!simple && !depth && w->stellar) {
       unsigned strata=c[BS_CAM_HISTORY_COUNT] || c[BS_CAM_ADAPTIVE_ERROR] || c[BS_CAM_OPAQUE_SPP] ? 1 : count;
-      sum+=pt_corona(w,r,h.t,spread,n.sample,strata,hash32(n.seed+n.sample));
+      V cor=pt_corona(w,r,h.t,spread,n.sample,strata,hash32(n.seed+n.sample));
+      sum+=cor;
+      if (eye) eye->volume+=cor;
     }
-    if (!simple && !inside && w->fire)
+    if (!simple && !inside && w->fire) {
+      V before=sum;
       pt_flame(w,r,h.t,time,draw(n,key+BounceDims),pdf ? fire_share : rgb(1),&weight,&sum);
+      if (eye && !depth) eye->volume+=sum-before;
+    }
     if (!simple && !inside && haze(c)) weight*=pt_air(c,r.o,r.d,h.t,hash32(n.seed+n.sample*53+key));
     if (w->panes || w->mists)
-      h=pt_panes(w,h,&r,time,n,depth,spread,&mask,&weight,&sum,&pdf,fire_share,!inside,fog_dist,fog_op);
+      h=pt_panes(w,h,&r,time,n,depth,spread,&mask,&weight,&sum,&pdf,fire_share,!inside,fog_dist,fog_op,
+                 (eye && !depth) ? &eye->volume : NULL);
     if (!depth && mask==Indirect) { g->id=PaneImage; last_gloss=rgb(1); }
+    if (eye && !depth && mask==Primary) eye->transmittance=weight;
     if (!found(h)) {
-      sum+=weight*(terminal ? pt_escaped_direct(w,r.d,pdf) : pt_escaped(w,r.d,pdf,depth ? NULL : bg));
+      V esc=weight*(terminal ? pt_escaped_direct(w,r.d,pdf) : pt_escaped(w,r.d,pdf,depth ? NULL : bg));
+      sum+=esc;
+      if (eye && !depth && mask==Primary) eye->sky=esc;
       break;
     }
     const Object *o=w->objects+h.id;
@@ -79,8 +88,10 @@ static inline __attribute__((always_inline)) V path(
       float step_op=0.f;
       V fog_in=pt_fog(w,r.o,r.d,h.t,fog_dist,fog_op,&step_op);
       if (step_op>0.f) {
-        sum+=weight*(step_op*fog_in);
+        V add=weight*(step_op*fog_in);
+        sum+=add;
         weight*=1.f-step_op;
+        if (eye && !depth && mask==Primary) { eye->volume+=add; eye->transmittance*=1.f-step_op; }
         fog_op=lo(w->fog1.w,fog_op+(1.f-fog_op)*step_op);
       }
       fog_dist+=h.t;
@@ -149,7 +160,9 @@ static inline __attribute__((always_inline)) V path(
         float omega=TAU*cap_height(m,m->origin.xyz-r.o);
         if (pdf>0) ratio=mis(pdf,(1-w->env_p)*o->pmf/hi(1.e-20f,omega));
         if (!depth) ratio*=m->base.x;
-        ratio*=pt_coronal_T(m,r,h.t,hash32(n.seed+n.sample*53+key)+4);
+        float ct=pt_coronal_T(m,r,h.t,hash32(n.seed+n.sample*53+key)+4);
+        ratio*=ct;
+        if (eye && !depth && mask==Primary) eye->transmittance*=ct;
       }
       V flux=pt_emitted(w,o,r.o+h.t*r.d,-r.d);
       float ss=pt_lamp_specular_scale(m),ds=pt_lamp_diffuse_scale(m);
@@ -425,8 +438,9 @@ static inline __attribute__((always_inline)) void pixels(void *ptr,unsigned y,bo
     const float *bg=e->backdrop ? e->backdrop+4*pixel : NULL;
     unsigned count=budget(e,x,y);
     if (e->world->stellar && !c[BS_CAM_HISTORY_COUNT]) count=pt_limb(e,x,y,count);
-    bool split=e->glossy!=NULL;
+    bool split=e->glossy!=NULL,want_media=e->media!=NULL;
     V4 total={0},gtotal={0};
+    PtMedia msum={0};
     float meter=0;
     float mean=0,m2=0,third=0;
     V worst=rgb(0),next=rgb(0),worst_d=rgb(0),next_d=rgb(0);
@@ -441,7 +455,13 @@ static inline __attribute__((always_inline)) void pixels(void *ptr,unsigned y,bo
       Ray r=pt_primary(l,c,x+u,y+v,e->width,e->height,n);
       Guide g={.tint=rgb(1),.rough=-1,.id=UINT32_MAX,.z=60000};
       V dval=rgb(0);
-      V value=path(simple,e,pixel,r,l,t,n,bg,&g,count,&meter,split ? &dval : NULL);
+      PtMedia eye={0};
+      V value=path(simple,e,pixel,r,l,t,n,bg,&g,count,&meter,split ? &dval : NULL,want_media ? &eye : NULL);
+      if (want_media) {
+        if (finite3(eye.volume)) msum.volume+=eye.volume;
+        if (finite3(eye.sky)) msum.sky+=eye.sky;
+        if (finite3(eye.transmittance)) msum.transmittance+=eye.transmittance;
+      }
       if (guide.id==PaneImage) {
         guide=g;
         if (g.id!=PaneImage) { guide_n=1; if (g.second>0) second_n=1; }
@@ -510,6 +530,10 @@ static inline __attribute__((always_inline)) void pixels(void *ptr,unsigned y,bo
       total.w=meter*expv/count;
     }
     e->output[pixel]=total;
+    if (want_media) {
+      float scale=expv/count;
+      e->media[pixel]=(PtMedia){msum.volume*scale,msum.sky*scale,clip(msum.transmittance/count)};
+    }
     if (e->guide) {
       if (e->budget) { mixed|=e->guide[pixel].id!=guide.id; guide=e->guide[pixel]; }
       if (mixed) { guide.id=Mixed; guide.tint=rgb(1); }
@@ -602,7 +626,8 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   if (error) goto done;
   bool need_denoise=c[BS_CAM_DENOISE_PASSES]!=0;
   bool filter_here=need_denoise && !c[BS_CAM_HISTORY_COUNT];
-  bool need_guide=filter_here || aov.mask!=0;
+  bool need_guide=filter_here || (aov.mask&PtAovGuides)!=0;
+  bool need_media=(aov.mask&PtAovMedia)!=0;
   if ((ps=plate_acquire(n))) {
     owned=false;
     void *po=plate_grow(ps->output,&ps->out_cap,sizeof(V4)*n);
@@ -626,7 +651,8 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
     if (need_guide) e.guide=malloc(sizeof(Guide)*n);
     if (need_denoise) { e.glossy=malloc(sizeof(V4)*n); tmp=malloc(sizeof(V4)*2*n); }
   }
-  if (!e.output || (need_guide && !e.guide) || (need_denoise && (!e.glossy || !tmp))) {
+  if (need_media) e.media=malloc(sizeof(PtMedia)*n);
+  if (!e.output || (need_guide && !e.guide) || (need_media && !e.media) || (need_denoise && (!e.glossy || !tmp))) {
     error="Scene3D plate allocation failed"; goto done;
   }
   for (unsigned j=0;j<world.count;j++) {
@@ -638,10 +664,12 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   e.lens=pt_lens(c,0);
   error=c[BS_CAM_HISTORY_COUNT] ? pt_temporal(s,&e,tmp) : pt_raw(s,&e);
   if (error) goto done;
-  if (aov.mask && (error=pt_aov_write(&aov,e.guide,(uint32_t)c[BS_CAM_SAMPLE_TICK]))) goto done;
+  uint32_t tick=(uint32_t)c[BS_CAM_SAMPLE_TICK];
+  if ((aov.mask&PtAovDefault) && (error=pt_aov_write(&aov,PtAovDefault,&e,tick))) goto done;
   if (filter_here) pt_filter(&e,tmp);
   if ((error=pt_photons(&e))) goto done;
   if ((error=pt_shafts(&e))) goto done;
+  if ((aov.mask&PtAovMedia) && (error=pt_aov_write(&aov,PtAovMedia,&e,tick))) goto done;
   for (size_t j=0;j<n;j++) {
     V4 v=e.output[j];
     if (!finite3(v.xyz) || !isfinite(v.w)) { error="non-finite Scene3D sample"; goto done; }
@@ -649,6 +677,7 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
       out[4*j+k]=bound(v[k],0,65000);
   }
 done:
+  free(e.media);
   if (ps) ps->busy=false;
   else if (owned) {
     free(e.output);

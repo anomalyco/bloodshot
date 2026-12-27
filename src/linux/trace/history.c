@@ -136,7 +136,7 @@ const char *pt_temporal(Scene *s,Exposure *e,V4 *tmp) {
   Merge m={.e=e,.current=source};
   const char *err=NULL;
   unsigned hits=0,reads=0;
-  if (hit) hits++;
+  if (hit && !e->media) hits++;
   else if ((err=record(s,h,*e,tmp,source))) goto done;
   reads++;
   memcpy(e->output,source->raw,n*sizeof(V4));
@@ -161,7 +161,7 @@ const char *pt_temporal(Scene *s,Exposure *e,V4 *tmp) {
     World w;
     err=pt_world(&w,s,past);
     if (err) { pt_release(&w); goto done; }
-    Exposure old=*e; old.world=&w;
+    Exposure old=*e; old.world=&w; old.media=NULL;
     m.past=&w;
     m.prior=lookup(h,past,age,&prior,&hit);
     if (hit) hits++;
