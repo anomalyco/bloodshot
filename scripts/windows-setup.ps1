@@ -9,6 +9,9 @@ param(
     [ValidateSet('gpl', 'lgpl')]
     [string]$FfmpegLicense = 'gpl',
     [string]$ZlibRoot = $env:ZLIB_ROOT,
+    [string]$MsvcDir = $env:VCToolsInstallDir,
+    [string]$WindowsSdkDir = $env:WindowsSdkDir,
+    [string]$WindowsSdkVersion = $env:WindowsSDKVersion,
     [string]$BloodSource = $env:BLOOD_BIN,
     [string]$StdStore = $env:BLOOD_STD_STORE,
     [string]$Packages = '',
@@ -435,8 +438,10 @@ function Stage-PkgSnapshot([string]$srcPkg, [string]$dstPkg) {
 
 # Normalize any MSYS POSIX paths passed in from Git Bash.
 $FfmpegRoot  = ConvertTo-NativePath $FfmpegRoot
-$ZlibRoot    = ConvertTo-NativePath $ZlibRoot
-$BloodSource = ConvertTo-NativePath $BloodSource
+$ZlibRoot      = ConvertTo-NativePath $ZlibRoot
+$MsvcDir       = ConvertTo-NativePath $MsvcDir
+$WindowsSdkDir = ConvertTo-NativePath $WindowsSdkDir
+$BloodSource   = ConvertTo-NativePath $BloodSource
 $StdStore    = ConvertTo-NativePath $StdStore
 $Packages    = ConvertTo-NativePath $Packages
 
@@ -474,44 +479,103 @@ if ([string]::IsNullOrWhiteSpace($rtLib) -or -not (Test-Path -LiteralPath $rtLib
 }
 Ok "clang $clangMajor -> $clang (lld-link, compiler-rt ok)"
 
-$vswhere = Find-First @('C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe')
-$vsRoot = $null
-if ($vswhere) {
-    $vsRes = Invoke-NativeQuiet $vswhere @('-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath')
-    if ($vsRes.ExitCode -eq 0 -and $vsRes.Lines.Count -gt 0) {
-        $vsRoot = ($vsRes.Lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1)
+$msvcToolDir = $null
+$msvcLabel = ''
+if (-not [string]::IsNullOrWhiteSpace($MsvcDir)) {
+    if (-not (Test-Path -LiteralPath $MsvcDir -PathType Container)) {
+        throw "windows-setup: -MsvcDir directory not found: $MsvcDir"
     }
+    $msvcCand = (Resolve-Path -LiteralPath $MsvcDir).Path
+    if ($msvcCand.Length -gt 3) { $msvcCand = $msvcCand.TrimEnd('\') }
+    if ((Test-Path -LiteralPath (Join-Path $msvcCand 'include') -PathType Container) -and
+        (Test-Path -LiteralPath (Join-Path $msvcCand 'lib\x64') -PathType Container)) {
+        $msvcToolDir = $msvcCand
+        $msvcLabel = Split-Path -Leaf $msvcToolDir
+    } elseif (Test-Path -LiteralPath (Join-Path $msvcCand 'VC\Tools\MSVC') -PathType Container) {
+        $msvcVers = @(Get-ChildItem -LiteralPath (Join-Path $msvcCand 'VC\Tools\MSVC') -Directory -ErrorAction SilentlyContinue |
+            Sort-Object { [version]($_.Name -replace '[^0-9.].*$', '') } -Descending)
+        if ($msvcVers.Count -eq 0) { throw "windows-setup: no MSVC toolset under $msvcCand\VC\Tools\MSVC" }
+        $msvcToolDir = $msvcVers[0].FullName
+        $msvcLabel = $msvcVers[0].Name
+    } else {
+        throw "windows-setup: MSVC x64 headers/libs missing under $msvcCand (expected include and lib\x64, or VC\Tools\MSVC\<version>)"
+    }
+} else {
+    $vswhere = Find-First @('C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe')
+    $vsRoot = $null
+    if ($vswhere) {
+        $vsRes = Invoke-NativeQuiet $vswhere @('-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath')
+        if ($vsRes.ExitCode -eq 0 -and $vsRes.Lines.Count -gt 0) {
+            $vsRoot = ($vsRes.Lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1)
+        }
+    }
+    if (-not $vsRoot) {
+        $vsRoot = @(
+            'C:\Program Files\Microsoft Visual Studio\2022\BuildTools',
+            'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools',
+            'C:\Program Files\Microsoft Visual Studio\2022\Community',
+            'C:\Program Files\Microsoft Visual Studio\2022\Professional',
+            'C:\Program Files\Microsoft Visual Studio\2022\Enterprise',
+            'C:\Program Files\Microsoft Visual Studio\2026\BuildTools',
+            'C:\Program Files (x86)\Microsoft Visual Studio\2026\BuildTools'
+        ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    }
+    if (-not $vsRoot) { throw 'windows-setup: Visual Studio C++ Build Tools not found (pass -MsvcDir or set VCToolsInstallDir)' }
+    $msvcVers = @(Get-ChildItem (Join-Path $vsRoot 'VC\Tools\MSVC') -Directory -ErrorAction SilentlyContinue |
+        Sort-Object { [version]($_.Name -replace '[^0-9.].*$', '') } -Descending)
+    if ($msvcVers.Count -eq 0) { throw "windows-setup: no MSVC toolset under $vsRoot\VC\Tools\MSVC" }
+    $msvcToolDir = $msvcVers[0].FullName
+    $msvcLabel = $msvcVers[0].Name
 }
-if (-not $vsRoot) {
-    $vsRoot = @(
-        'C:\Program Files\Microsoft Visual Studio\2022\BuildTools',
-        'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools',
-        'C:\Program Files\Microsoft Visual Studio\2022\Community',
-        'C:\Program Files\Microsoft Visual Studio\2022\Professional',
-        'C:\Program Files\Microsoft Visual Studio\2022\Enterprise',
-        'C:\Program Files\Microsoft Visual Studio\2026\BuildTools',
-        'C:\Program Files (x86)\Microsoft Visual Studio\2026\BuildTools'
-    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+$msvcInc = Join-Path $msvcToolDir 'include'
+$msvcLib = Join-Path $msvcToolDir 'lib\x64'
+if (-not (Test-Path -LiteralPath $msvcInc -PathType Container) -or -not (Test-Path -LiteralPath $msvcLib -PathType Container)) {
+    throw "windows-setup: MSVC x64 headers/libs missing under $msvcToolDir"
 }
-if (-not $vsRoot) { throw 'windows-setup: Visual Studio C++ Build Tools not found' }
-$msvcVers = @(Get-ChildItem (Join-Path $vsRoot 'VC\Tools\MSVC') -Directory -ErrorAction SilentlyContinue |
-    Sort-Object { [version]($_.Name -replace '[^0-9.].*$', '') } -Descending)
-if ($msvcVers.Count -eq 0) { throw "windows-setup: no MSVC toolset under $vsRoot\VC\Tools\MSVC" }
-$msvcDir = $msvcVers[0].FullName
-$msvcInc = Join-Path $msvcDir 'include'
-$msvcLib = Join-Path $msvcDir 'lib\x64'
-if (-not (Test-Path -LiteralPath $msvcInc) -or -not (Test-Path -LiteralPath $msvcLib)) {
-    throw "windows-setup: MSVC x64 headers/libs missing under $msvcDir"
-}
-Ok "MSVC $($msvcVers[0].Name) -> $msvcDir"
+Ok "MSVC $msvcLabel -> $msvcToolDir"
 
-$sdkLibBase = 'C:\Program Files (x86)\Windows Kits\10\Lib'
-$sdkIncBase = 'C:\Program Files (x86)\Windows Kits\10\Include'
-$sdkVer = Get-ChildItem $sdkIncBase -Directory -ErrorAction SilentlyContinue |
-    Where-Object { (Test-Path -LiteralPath (Join-Path $_.FullName 'ucrt')) -and (Test-Path -LiteralPath (Join-Path $sdkLibBase "$($_.Name)\um\x64")) } |
-    Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
-if (-not $sdkVer) { throw 'windows-setup: Windows 10/11 SDK headers/libs not found' }
-$sdkv = $sdkVer.Name
+$sdkRoot = 'C:\Program Files (x86)\Windows Kits\10'
+if (-not [string]::IsNullOrWhiteSpace($WindowsSdkDir)) {
+    if (-not (Test-Path -LiteralPath $WindowsSdkDir -PathType Container)) {
+        throw "windows-setup: -WindowsSdkDir directory not found: $WindowsSdkDir"
+    }
+    $sdkRoot = (Resolve-Path -LiteralPath $WindowsSdkDir).Path
+    if ($sdkRoot.Length -gt 3) { $sdkRoot = $sdkRoot.TrimEnd('\') }
+}
+$sdkLibBase = Join-Path $sdkRoot 'Lib'
+$sdkIncBase = Join-Path $sdkRoot 'Include'
+$sdkWantVer = if ([string]::IsNullOrWhiteSpace($WindowsSdkVersion)) { '' } else { $WindowsSdkVersion.Trim().TrimEnd('\', '/') }
+if ($sdkWantVer) {
+    $sdkv = $sdkWantVer
+    $sdkRequired = @(
+        (Join-Path $sdkIncBase "$sdkv\ucrt"),
+        (Join-Path $sdkIncBase "$sdkv\um"),
+        (Join-Path $sdkIncBase "$sdkv\shared"),
+        (Join-Path $sdkLibBase "$sdkv\ucrt\x64"),
+        (Join-Path $sdkLibBase "$sdkv\um\x64")
+    )
+    foreach ($req in $sdkRequired) {
+        if (-not (Test-Path -LiteralPath $req -PathType Container)) {
+            throw "windows-setup: Windows SDK $sdkv is missing required directory: $req"
+        }
+    }
+} else {
+    $sdkVer = $null
+    if (Test-Path -LiteralPath $sdkIncBase -PathType Container) {
+        $sdkVer = Get-ChildItem -LiteralPath $sdkIncBase -Directory -ErrorAction SilentlyContinue |
+            Where-Object {
+                ($_.Name -match '^\d+\.\d+(\.\d+){0,2}$') -and
+                (Test-Path -LiteralPath (Join-Path $_.FullName 'ucrt') -PathType Container) -and
+                (Test-Path -LiteralPath (Join-Path $_.FullName 'um') -PathType Container) -and
+                (Test-Path -LiteralPath (Join-Path $_.FullName 'shared') -PathType Container) -and
+                (Test-Path -LiteralPath (Join-Path $sdkLibBase "$($_.Name)\ucrt\x64") -PathType Container) -and
+                (Test-Path -LiteralPath (Join-Path $sdkLibBase "$($_.Name)\um\x64") -PathType Container)
+            } |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+    }
+    if (-not $sdkVer) { throw "windows-setup: Windows 10/11 SDK headers/libs not found under $sdkRoot (pass -WindowsSdkDir or set WindowsSdkDir)" }
+    $sdkv = $sdkVer.Name
+}
 $IncludeList = @(
     $Inc,
     $msvcInc,

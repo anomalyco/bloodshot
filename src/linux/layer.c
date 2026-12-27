@@ -417,6 +417,8 @@ static bool stack(Plane a, const float *fx, uint64_t len, float sigma, const FxI
   if (error) return reject(error);
   if (!(sigma >= 0 && sigma <= 125)) return reject("invalid layer blur radius");
   if (!len && !sigma) return true;
+  for (unsigned i = 0; i < plan.count; ++i)
+    if (fx[16*i] == 15 && !check_lut(fx + 16*i, inputs)) return false;
   bool tmp_owned = false;
   Pixel *tmp = layer_buf_get(0, (size_t)a.w * (size_t)a.h, &tmp_owned);
   if (!tmp) return reject("layer scratch allocation failed");

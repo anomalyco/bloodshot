@@ -75,12 +75,17 @@ static void apply_lut(void *context, unsigned y) {
     row[x].rgb=limit(result,65504)*ink.a;
   }
 }
-static bool lookup(Plane a, const float *p, const FxInputs *inputs) {
+static bool check_lut(const float *p, const FxInputs *inputs) {
   if (p[1]<0 || p[1]>=4 || p[1]!=floorf(p[1]) || p[2]<0 || p[2]>1 || (p[3]!=0 && p[3]!=1))
-    return reject("invalid LUT parameters");
+    return reject("invalid LUT slot, strength or space");
   unsigned index=p[1];
   if (!inputs || !inputs->cubes || !inputs->cubes->slot[index].side)
-    return reject("unbound project LUT slot");
+    return reject("unbound LUT slot");
+  return true;
+}
+static bool lookup(Plane a, const float *p, const FxInputs *inputs) {
+  if (!check_lut(p, inputs)) return false;
+  unsigned index=p[1];
   if (!p[2]) return true;
   const Cube *c=&inputs->cubes->slot[index];
   Look job={a,p,inputs->cubes->data+c->offset,c};

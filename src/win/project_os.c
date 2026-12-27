@@ -1,7 +1,8 @@
 // Windows bridge for the `bloodshot project` CLI: pinned-directory filesystem
 // ops (project_fs.h), overlapped named-pipe and AF_UNIX IPC, subprocess and
-// pipeline execution (project_proc.h), WIC BGRA-to-JPEG encoding, and -1 stubs
-// for the remaining macOS-only CoreText/ICU/CoreGraphics calls.
+// pipeline execution (project_proc.h), System32 ICU breaks and properties
+// (project_icu.h), WIC BGRA-to-JPEG encoding, and -1 stubs for the remaining
+// macOS-only CoreText/CoreGraphics calls.
 //
 // Exports only bloodshot_* symbols. Do not define INITGUID here: src/win/image.c
 // owns WIC GUID definitions, so local static const GUIDs prevent duplicates.
@@ -21,9 +22,10 @@
 #include <stdint.h>
 
 #include "project_fs.h"
+#include "project_icu.h"
 #include "project_proc.h"
 
-// macOS-only CoreText / ICU / CoreGraphics stubs (-1).
+// macOS-only CoreText / CoreGraphics stubs (-1).
 int64_t bloodshot_project_fonts_list(uint8_t *out, uint64_t cap) {
   (void)out; (void)cap; return -1;
 }
@@ -40,9 +42,9 @@ int32_t bloodshot_project_font_check_fallback(uint32_t mono, double size, const 
 }
 int64_t bloodshot_project_ubrk(uint32_t kind, const uint8_t *t, uint64_t tn, uint32_t *out,
                                uint64_t cap) {
-  (void)kind; (void)t; (void)tn; (void)out; (void)cap; return -1;
+  return bs_proj_ubrk(kind, t, tn, out, cap);
 }
-int32_t bloodshot_project_unicode_prop(uint32_t cp) { (void)cp; return -1; }
+int32_t bloodshot_project_unicode_prop(uint32_t cp) { return bs_proj_unicode_prop(cp); }
 int64_t bloodshot_project_icc_709(uint8_t *out, uint64_t cap) { (void)out; (void)cap; return -1; }
 
 // WIC BGRA8 (alpha ignored) -> JPEG encoder.
