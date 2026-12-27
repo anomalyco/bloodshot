@@ -16,6 +16,7 @@
 ///   `to_mesh` (closed 3D teardrop/spherical-cap droplets on `z = 0` facing `+Z`, `+Y` up).
 namespace bloodshot
 
+priv const RIVULET_FILM_M: f32 = 0.000004
 priv const RIVULET_MAX_MAP: u32 = 2048u32
 priv const RIVULET_MIN_ANGLE: f32 = 0.05
 priv const RIVULET_MAX_ANGLE: f32 = 2.95
@@ -54,10 +55,10 @@ pub struct RivuletConfig {
     pub trail_attraction: f32 = 0.25
     /// Wet-streak half-width relative to droplet base radius.
     pub trail_width_scale: f32 = 0.75
-    /// Peak wetness deposited along a sliding droplet's track (`[0, 1]`).
+    /// Peak wiped coverage along a sliding droplet's track (`[0, 1]`).
     pub trail_wetness: f32 = 0.9
-    /// Physical film thickness (metres) of a `wetness = 1.0` streak in `bake_maps`.
-    pub streak_thickness_m: f32 = 0.00008
+    /// Thickness at full saturation (m). Sliding leaves at most 4 µm on the pane.
+    pub streak_thickness_m: f32 = RIVULET_FILM_M
     /// Exponential drying rate in `s^-1` (`wetness *= exp(-rate * dt)`).
     pub evaporation_rate: f32 = 0.02
     /// Travel distance (metres) between shed micro-satellite beads (`0` disables).
@@ -113,7 +114,7 @@ pub struct RivuletSim {
     priv nucleation_accum: f64
     /// Active droplets in deterministic index order.
     pub drops: Vec<RivuletDrop>
-    /// Persistent trailing wetness map in `[0, 1]`.
+    /// Residual film as a fraction of saturation. Use `bake_maps().wetness` for the wipe mask.
     pub wetness: Field2D
 }
 
@@ -280,21 +281,28 @@ pub fn RivuletSim.total_volume(s: RivuletSim) -> f64 {
 
 // ── Wetness sampling, stamping & coalescence ────────────────────────────────
 
+// A runner wipes away the bulk of a thick layer. Store the fraction left
+// behind so multiplying raw wetness by the configured thickness gives metres.
+// Pinning and optical coverage still respond to the full wiped footprint.
+priv fn RivuletConfig.retained(c: RivuletConfig) -> f32 {
+    RIVULET_FILM_M / std.f32.max(RIVULET_FILM_M, c.streak_thickness_m)
+}
+
 priv fn sample_wetness_at(s: RivuletSim, x: f32, y: f32) -> f64 {
     let u = std.f32.clamp(x / s.cfg.width_m, 0.0, 1.0)
     let v = std.f32.clamp(y / s.cfg.height_m, 0.0, 1.0)
-    s.wetness.sample(u, v, .Clamp, .Bilinear).to_f64()
+    ui.clamp01(s.wetness.sample(u, v, .Clamp, .Bilinear) / s.cfg.retained()).to_f64()
 }
 
 priv fn stamp_wet_segment(
-    mut wetness: Field2D, width_m: f32, height_m: f32,
-    x0: f32, y0: f32, x1: f32, y1: f32, half_w: f32, peak: f32,
+    mut wetness: Field2D, cfg: RivuletConfig,
+    x0: f32, y0: f32, x1: f32, y1: f32, radius: f32,
 ) {
+    let half_w = radius * cfg.trail_width_scale
+    let peak = cfg.trail_wetness * cfg.retained()
     if half_w <= 0.0 || peak <= 0.0 { return }
-    let mw = wetness.w.to_u64()
-    let mh = wetness.h.to_u64()
-    let dx = width_m / mw.to_f32()
-    let dy = height_m / mh.to_f32()
+    let (mw, mh) = (wetness.w.to_u64(), wetness.h.to_u64())
+    let (dx, dy) = (cfg.width_m / mw.to_f32(), cfg.height_m / mh.to_f32())
     let min_x = std.f32.min(x0, x1) - half_w
     let max_x = std.f32.max(x0, x1) + half_w
     let min_y = std.f32.min(y0, y1) - half_w
@@ -303,8 +311,7 @@ priv fn stamp_wet_segment(
     let ix1 = std.f32.clamp(std.f32.ceil(max_x / dx), 0.0, (mw - 1).to_f32()).to_u64()
     let iy0 = std.f32.clamp(std.f32.floor(min_y / dy), 0.0, (mh - 1).to_f32()).to_u64()
     let iy1 = std.f32.clamp(std.f32.ceil(max_y / dy), 0.0, (mh - 1).to_f32()).to_u64()
-    let sx = x1 - x0
-    let sy = y1 - y0
+    let (sx, sy) = (x1 - x0, y1 - y0)
     let slen2 = sx * sx + sy * sy
     let hw2 = half_w * half_w
     for iy in iy0..=iy1 {
@@ -324,7 +331,12 @@ priv fn stamp_wet_segment(
             let d2 = ex * ex + ey * ey
             if d2 >= hw2 { continue }
             let q = 1.0 - std.f32.sqrt(d2) / half_w
-            let val = peak * (q * q * (3.0 - 2.0 * q))
+            // The contact line pins to the same grain on every pass. Sparse
+            // peaks retain little beads along the feathered outer margin.
+            let grain = roughness_noise(cfg.seed, px.to_f64(), py.to_f64(), 0.00046).to_f32()
+            let t = ui.clamp01((q - 0.12 + 0.10 * grain) / 0.56)
+            let bead = ui.clamp01((grain - 0.53) * 2.0) * ui.clamp01(q * 10.0)
+            let val = peak * std.f32.max(t * t * (3.0 - 2.0 * t), bead)
             let idx = row + ix
             if val > wetness.data[idx] { wetness.data[idx] = val }
         }
@@ -508,11 +520,7 @@ pub fn RivuletSim.step(mut s: RivuletSim, dt: f32) fails { Error } {
         let dist = std.f32.sqrt(move_dx * move_dx + move_dy * move_dy)
 
         if dist > 0.0 {
-            stamp_wet_segment(
-                mut s.wetness, width_m, height_m,
-                x0, y0, x1, y1,
-                d.radius * s.cfg.trail_width_scale, s.cfg.trail_wetness,
-            )
+            stamp_wet_segment(mut s.wetness, s.cfg, x0, y0, x1, y1, d.radius)
         }
 
         // Drop exited the bottom edge of the pane.
@@ -577,17 +585,15 @@ priv fn drop_axis(d: RivuletDrop) -> (f32, f32) {
 /// Bake `wetness`, spherical-cap + streak `height` (metres), and signed
 /// tangent-space `normal` maps for the current pane state.
 pub fn RivuletSim.bake_maps(s: RivuletSim) -> RivuletMaps {
-    let mw = s.cfg.map_width
-    let mh = s.cfg.map_height
-    let mwu = mw.to_u64()
-    let mhu = mh.to_u64()
-    let dx = s.cfg.width_m / mw.to_f32()
-    let dy = s.cfg.height_m / mh.to_f32()
+    let (mw, mh) = (s.cfg.map_width, s.cfg.map_height)
+    let (mwu, mhu) = (mw.to_u64(), mh.to_u64())
+    let (dx, dy) = (s.cfg.width_m / mw.to_f32(), s.cfg.height_m / mh.to_f32())
     let wetness = s.wetness.clone()
     let height = Field2D.zeros(mw, mh)
-    let streak_h = s.cfg.streak_thickness_m
+    let retained = s.cfg.retained()
     for i in 0..height.data.len() {
-        height.data[i] = wetness.data[i] * streak_h
+        height.data[i] = wetness.data[i] * s.cfg.streak_thickness_m
+        wetness.data[i] = ui.clamp01(wetness.data[i] / retained)
     }
     for i in 0..s.drops.len() {
         let d = s.drops[i]
@@ -598,7 +604,7 @@ pub fn RivuletSim.bake_maps(s: RivuletSim) -> RivuletMaps {
         let r_sph = (a * a + h_cap * h_cap) / (2.0 * std.f32.max(h_cap, 1.0e-9))
         let z_off = r_sph - h_cap
         let st = std.f32.max(d.stretch, 1.0)
-        let inv_st = 1.0 / st
+        let front = 1.0 + 0.28 * (st - 1.0)
         let (ux, uy) = drop_axis(d)
         let bound = a * st
         let ix0 = std.f32.clamp(std.f32.floor((d.pos.x - bound) / dx), 0.0, (mwu - 1).to_f32()).to_u64()
@@ -612,7 +618,8 @@ pub fn RivuletSim.bake_maps(s: RivuletSim) -> RivuletMaps {
             let row = iy * mwu
             for ix in ix0..=ix1 {
                 let px = (ix.to_f32() + 0.5) * dx - d.pos.x
-                let along = (px * ux + py * uy) * inv_st
+                let axial = px * ux + py * uy
+                let along = axial / (if axial < 0.0 { st } else { front })
                 let across = -px * uy + py * ux
                 let d2 = along * along + across * across
                 if d2 >= a2 { continue }
@@ -650,9 +657,12 @@ priv fn teardrop_local(
     let cy_c = std.f32.clamp(cy, -1.0, 1.0)
     let tail_t = 0.5 * (1.0 - cy_c)
     let r2_c = std.f32.min(rho * rho, 1.0)
-    let along = a * (cy * (1.0 + (st - 1.0) * (0.30 + 0.85 * tail_t)) + 0.16 * asym * (1.0 - r2_c))
-    let across = a * cx * (1.0 + 0.10 * asym) * (1.0 - 0.52 * asym * tail_t * tail_t)
-    let z_scale = std.f32.max(0.35, 1.0 + asym * (0.12 * cy_c - 0.45 * (1.0 - h_ratio) * tail_t))
+    // Ease the axial displacement into both ends. A wider receding
+    // shoulder and finite end curvature keep the contact line rounded.
+    let sweep = cy_c * (1.4 - 0.4 * cy_c * cy_c)
+    let along = a * (cy + (st - 1.0) * sweep * (0.64 - 0.36 * sweep) + 0.10 * asym * (1.0 - r2_c))
+    let across = a * cx * (1.0 + 0.05 * asym) * (1.0 - 0.24 * asym * tail_t * tail_t)
+    let z_scale = 1.0 + asym * (0.10 * cy_c - 0.38 * (1.0 - h_ratio) * tail_t)
     v3(across, along, std.f32.max(0.0, r_sph * (cp - cos_th)) * z_scale)
 }
 
@@ -691,7 +701,7 @@ pub fn RivuletSim.to_mesh(s: RivuletSim, rings: u32, segments: u32) -> Mesh3D {
         let ty = teardrop_local(ep, 0.5 * std.f32.PI, a, r_sph, cos_th, st, asym, h_ratio)
             .sub(teardrop_local(ep, 1.5 * std.f32.PI, a, r_sph, cos_th, st, asym, h_ratio))
         let (apx, apy) = (d.pos.x + ux * ap.y, d.pos.y + uy * ap.y)
-        mesh.vertex(v3(apx, h_pane - apy, ap.z), local_to_pane_n(tx.cross(ty), ux, uy), apx / w_pane, 1.0 - apy / h_pane)
+        mesh.vertex(v3(apx, h_pane - apy, ap.z), local_to_pane_n(tx.unit().cross(ty.unit()), ux, uy), apx / w_pane, 1.0 - apy / h_pane)
         for ir in 1..=nr {
             let phi = th * (ir.to_f32() / nr.to_f32())
             let (p_lo, p_hi) = (std.f32.max(0.0, phi - ep), std.f32.min(th, phi + ep))
@@ -704,7 +714,7 @@ pub fn RivuletSim.to_mesh(s: RivuletSim, rings: u32, segments: u32) -> Mesh3D {
                 let da = teardrop_local(phi, ang + eps, a, r_sph, cos_th, st, asym, h_ratio)
                     .sub(teardrop_local(phi, ang - eps, a, r_sph, cos_th, st, asym, h_ratio))
                 let (px, py) = (d.pos.x + ux * lp.y - uy * lp.x, d.pos.y + uy * lp.y + ux * lp.x)
-                mesh.vertex(v3(px, h_pane - py, z), local_to_pane_n(dp.cross(da), ux, uy), px / w_pane, 1.0 - py / h_pane)
+                mesh.vertex(v3(px, h_pane - py, z), local_to_pane_n(dp.unit().cross(da.unit()), ux, uy), px / w_pane, 1.0 - py / h_pane)
             }
         }
         // e_across x e_along = +Z in 3D (both basis and y_3d flip), so (base, v0, v1) is outward CCW.
