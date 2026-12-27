@@ -138,7 +138,8 @@ bool bs_ink_encode_buf(
 );
 
 // A custom-shader stamp (KIND 7, src/gpu/shader.blood) packs as two rects: a head carrying the
-// rect, time, alpha, the compiled pipeline handle, the camera zoom and the under flag (slots 0..9,
+// rect, time, alpha, the compiled pipeline handle, the camera zoom and flags (slot 9: bit 0 under,
+// bit 1 OIDN denoise; slots 0..9,
 // then params 0..5 in slots 10..15), and a payload rect (KIND 8 in slot 0, params 6..15 in slots
 // 1..10). `bs_custom_present` is true when `rects` holds a live head; `bs_custom_encode_buf`
 // runs each one on `cb` over `img_buf`. ShaderStamp calls both (shader_mac.m).
@@ -146,6 +147,7 @@ bool bs_custom_present(const float *rects, uint32_t count);
 typedef struct {
     float rects[BS_SH_MAX_RECTS * BS_SH_STRIDE];
     uint32_t count;
+    bool denoise;
 } BsLinearStamps;
 void bs_custom_split_linear(float *rects, uint32_t *count, BsLinearStamps *base, BsLinearStamps *post);
 typedef struct {

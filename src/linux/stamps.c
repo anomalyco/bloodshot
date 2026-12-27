@@ -176,8 +176,8 @@ static void shader_stamp_pass(uchar4 *img, const float *rects,
       float3 tint = max(float3(s[11], s[12], s[13]), ((float3)(0.0f)));
       float tmax = max(tint.r, max(tint.g, tint.b));
       // A warm beam burns incandescent where it is hottest: its flare leans to
-      // orange.
-      float warmth = clamp((tint.r - tint.b) / max(tmax, 1.0e-4f), 0.0f, 1.0f);
+      // orange, unless flags >= 0.5 (preserve_hue) keeps it on tint's hue.
+      float warmth = s[15] >= 0.5f ? 0.0f : clamp((tint.r - tint.b) / max(tmax, 1.0e-4f), 0.0f, 1.0f);
       float3 hot = tint + warmth * tmax * float3(0.0f, 0.13f, 0.07f);
       float3 ember = tint + warmth * tmax * float3(0.0f, 0.21f, 0.09f);
       // The core is white-hot: a warm white on a warm beam, a faintly cool one

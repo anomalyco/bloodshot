@@ -110,6 +110,35 @@ int main(void) {
         assert(bs_stamps(img, sizeof img, 8, 8, 1.0f, r, 16ull * cnt, cnt, NULL) == 0);
         assert(g_custom_calls == 0 && all_zero(img, sizeof img));
     }
+    // OPTICAL_BEAM (KIND 4) with cherry-red #F80525: default shifts flare warm (G > B),
+    // while flags = 1 (preserve_hue) keeps every pixel at G <= B.
+    {
+        enum { BW = 128, BH = 64 };
+        uint8_t bimg[BW * BH * 4];
+        float br[16] = {
+            4.0f, 8.0f, 4.0f, 112.0f, 56.0f,
+            0.0f, 1.5f, 0.5f, 1.0f, 1.6f, 0.0f,
+            0.938686f, 0.001518f, 0.018500f, 20.0f, 0.0f,
+        };
+        unsigned warm_gt = 0, kept_gt = 0, kept_sat = 0;
+        memset(bimg, 0, sizeof bimg);
+        assert(bs_stamps(bimg, sizeof bimg, BW, BH, 1.0f, br, 16, 1, NULL) == 1);
+        for (size_t i = 0; i < BW * BH; ++i) {
+            uint8_t b = bimg[i * 4], g = bimg[i * 4 + 1], rd = bimg[i * 4 + 2];
+            if (rd > 120 && rd > g + 40 && rd > b + 40 && g > b) warm_gt++;
+        }
+        br[15] = 1.0f;
+        memset(bimg, 0, sizeof bimg);
+        assert(bs_stamps(bimg, sizeof bimg, BW, BH, 1.0f, br, 16, 1, NULL) == 1);
+        for (size_t i = 0; i < BW * BH; ++i) {
+            uint8_t b = bimg[i * 4], g = bimg[i * 4 + 1], rd = bimg[i * 4 + 2];
+            if (rd > 120 && rd > g + 40 && rd > b + 40) {
+                kept_sat++;
+                if (g > b) kept_gt++;
+            }
+        }
+        assert(warm_gt > 0 && kept_sat > 0 && kept_gt == 0);
+    }
     run_stamp_lower_tests();
     return 0;
 }

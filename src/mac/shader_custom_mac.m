@@ -256,9 +256,14 @@ BLOODSHOT_EXPORT uint64_t bloodshot_shader_is_linear(uint64_t handle) {
     return hdr;
 }
 
+static bool cu_wants_denoise(const float *s) {
+    return isfinite(s[9]) && s[9] >= 0.0f && s[9] <= 255.0f && (((uint32_t)s[9]) & 2u) != 0u;
+}
+
 // Partition the base flush into backdrop, post-Scene3D and ink, preserving order within each.
 void bs_custom_split_linear(float *rects, uint32_t *count, BsLinearStamps *base, BsLinearStamps *post) {
     base->count = post->count = 0;
+    base->denoise = post->denoise = false;
     if (!*count) return;
     uint32_t keep = 0;
     pthread_mutex_lock(&g_cu_mu);
@@ -271,6 +276,7 @@ void bs_custom_split_linear(float *rects, uint32_t *count, BsLinearStamps *base,
             BsLinearStamps *pass = slot->wants_primary ? post : base;
             memcpy(pass->rects + pass->count * BS_SH_STRIDE, s, sizeof(float) * 2 * BS_SH_STRIDE);
             pass->count += 2;
+            if (cu_wants_denoise(s)) pass->denoise = true;
             r += 2;
         } else {
             if (keep != r) memcpy(rects + keep * BS_SH_STRIDE, s, sizeof(float) * BS_SH_STRIDE);
@@ -328,6 +334,11 @@ bool bs_custom_encode_buf(const BsCustomEncodeSpec *spec) {
         }
         if (slot->hdr != spec->linear) {
             bs_err_set(spec->err_buf, spec->err_cap, "CustomShader: half4 stamps belong on the base plate, not a BGRA layer");
+            ok = false;
+            break;
+        }
+        if (!spec->linear && cu_wants_denoise(s)) {
+            bs_err_set(spec->err_buf, spec->err_cap, "CustomShader: denoise requires a linear half4 stamp on the base plate");
             ok = false;
             break;
         }

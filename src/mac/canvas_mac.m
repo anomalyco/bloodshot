@@ -15,6 +15,7 @@
 
 #import "canvas_internal.h"
 #import "canvas_raster.h"
+#import "pathtrace_oidn.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -224,6 +225,16 @@ static bool cv_encode_tails(id<MTLCommandBuffer> cb, id<MTLTexture> base, id<MTL
     return true;
 }
 
+static bool cv_denoise_plate(id<MTLCommandBuffer> cb, id<MTLTexture> tex, uint32_t w, uint32_t h) {
+    if (!bs_trace_oidn_ready(false, bs_cv_err, sizeof(bs_cv_err))) return false;
+    id<MTLCommandBuffer> out = bs_oidn_filter_rgba16f(cb, tex, nil, nil, tex,
+                                                      0u, 0u, w, h, true,
+                                                      bs_cv_err, sizeof(bs_cv_err));
+    if (!out) return false;
+    bool ok = bs_metal_finish(out, "CustomShader OIDN denoise", bs_cv_err, sizeof(bs_cv_err));
+    return bs_trace_oidn_finish(ok ? bs_cv_err : NULL, ok ? sizeof(bs_cv_err) : 0u) && ok;
+}
+
 bool bs_cv_encode_flush(id<MTLCommandBuffer> cb, uint32_t mode, id<MTLTexture> src) {
     if (g_cv.particles.count && !bs_particles_encode(&g_cv.particles, cb, src, g_cv.scale, bs_cv_err, sizeof(bs_cv_err))) return false;
     switch (mode) {
@@ -260,10 +271,10 @@ bool bs_cv_encode_flush(id<MTLCommandBuffer> cb, uint32_t mode, id<MTLTexture> s
         }
         g_cv.linear = linear;
         BsExposure *base = traced ? &g_cv.backdrop : &g_cv.exposure;
-        // A long path trace can outlive pkg/ui's two-second offscreen wait.
-        // Finish the independent linear plate before handing the flush back to
-        // UI. The overlay and grade stay on the original command buffer.
-        id<MTLCommandBuffer> scene = traced ? [bs_metal_queue() commandBuffer] : cb;
+        // A long path trace (or OIDN, which consumes its input command buffer) can outlive
+        // pkg/ui's two-second offscreen wait. Finish the independent linear plate before
+        // handing the flush back to UI. The overlay and grade stay on the original command buffer.
+        id<MTLCommandBuffer> scene = (traced || plate.denoise) ? [bs_metal_queue() commandBuffer] : cb;
         if (!scene) { bs_cv_fail("Scene3D plate command buffer unavailable"); return false; }
         if (exr && !bs_exr_plate_expose(scene, base, g_cv.exr_handle, g_cv.exr_picture, g_cv.exr_gain,
                                         g_cv.width, g_cv.height, bs_cv_err, sizeof(bs_cv_err))) return false;
@@ -278,14 +289,26 @@ bool bs_cv_encode_flush(id<MTLCommandBuffer> cb, uint32_t mode, id<MTLTexture> s
         } else if (!exr && (plate.count || (cards && !traced)) &&
                    !bs_exposure_open(scene, base, g_cv.width, g_cv.height, g_cv.scale,
                                      plate.rects, plate.count, bs_cv_err, sizeof(bs_cv_err))) return false;
+        if (plate.denoise) {
+            if (!cv_denoise_plate(scene, base->plate.tex, g_cv.width, g_cv.height)) return false;
+            if (traced) {
+                scene = [bs_metal_queue() commandBuffer];
+                if (!scene) { bs_cv_fail("Scene3D plate command buffer unavailable"); return false; }
+            }
+        }
         BsSharedTex *hdr = &g_cv.exposure.plate;
         if (traced) g_cv.trace.postHalo = bs_cv_trace_post_halo(&g_cv);
         if (traced && !bs_trace_render(scene, &g_cv.trace, hdr, (plate.count || exr) ? base->plate.tex : nil,
                                        g_cv.width, g_cv.height, bs_cv_err, sizeof(bs_cv_err))) return false;
-        if (post.count && !bs_custom_encode_buf(&(BsCustomEncodeSpec){
-                .cb = cb, .img_buf = hdr->buf, .linear = true, .primary = g_cv.primary, .stride_px = (uint32_t)(hdr->bpr / 8),
-                .width = g_cv.width, .height = g_cv.height, .scale = g_cv.scale, .rects = post.rects, .count = post.count,
-                .err_buf = bs_cv_err, .err_cap = sizeof(bs_cv_err) })) return false;
+        if (post.count) {
+            id<MTLCommandBuffer> post_cb = post.denoise ? [bs_metal_queue() commandBuffer] : cb;
+            if (!post_cb) { bs_cv_fail("custom shader post command buffer unavailable"); return false; }
+            if (!bs_custom_encode_buf(&(BsCustomEncodeSpec){
+                    .cb = post_cb, .img_buf = hdr->buf, .linear = true, .primary = g_cv.primary, .stride_px = (uint32_t)(hdr->bpr / 8),
+                    .width = g_cv.width, .height = g_cv.height, .scale = g_cv.scale, .rects = post.rects, .count = post.count,
+                    .err_buf = bs_cv_err, .err_cap = sizeof(bs_cv_err) })) return false;
+            if (post.denoise && !cv_denoise_plate(post_cb, hdr->tex, g_cv.width, g_cv.height)) return false;
+        }
         if (cards && !bs_cards_encode(cb, &g_cv.cards, g_cv.exposure.plate.tex,
                                       bs_cv_err, sizeof(bs_cv_err))) return false;
         const MTLRegion all = MTLRegionMake2D(0, 0, g_cv.width, g_cv.height);

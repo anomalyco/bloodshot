@@ -52,7 +52,8 @@
 //                       (seconds; every ripple runs a
 //                       whole number of cycles in 5 s, so a loop of 5 s, 10 s, ... is seamless),
 //                       seed = shimmer seed, param0..2 = sheath radiance (linear r, g, b, tint x
-//                       glow), param3 = needle half-height (pt). Emission E is HDR and lands
+//                       glow), param3 = needle half-height (pt), flags = 1 to preserve tint hue
+//                       (skip the warm-orange flare/core shift). Emission E is HDR and lands
 //                       through a filmic shoulder, dst = 1 - (1 - dst) * exp(-E), in linear
 //                       light: saturated tint at low E, incandescent white where it piles up.
 // KIND 5 `HATCH_SPAN`   a translucent 45-degree hatched band (the saved-time gap between two
