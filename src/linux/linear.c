@@ -267,7 +267,7 @@ void bloodshot_linear_close(uint64_t id) {
   sc = (Scene){0};
 }
 
-static uint64_t camera_open(Camera *c, const char *name) {
+static uint64_t camera_open(Camera *c, const char *name, const char **why) {
   if (c->input)
     return 0;
 #if defined(_WIN32)
@@ -307,6 +307,11 @@ static uint64_t camera_open(Camera *c, const char *name) {
   if (c->stream < 0 || !codec || codec->id != AV_CODEC_ID_HEVC)
     goto fail;
   AVStream *s = c->input->streams[c->stream];
+  AVRational sar = av_guess_sample_aspect_ratio(c->input, s, NULL);
+  if (sar.num > 0 && sar.den > 0 && sar.num != sar.den) {
+    *why = "linear requires square pixels (pixel aspect ratio / SAR 1:1)";
+    goto fail;
+  }
   if (s->nb_frames <= 0 || s->codecpar->width != (int)sc.w ||
       s->codecpar->height != (int)sc.h ||
       av_cmp_q(s->avg_frame_rate, (AVRational){(int)sc.num, (int)sc.den}) ||
@@ -334,9 +339,9 @@ uint64_t bloodshot_linear_bind(uint64_t id, uint32_t slot,
       slot >= CAMERAS + LEGACY_PLATES || !path_copy(name, path, n))
     return 0;
   if (slot < CAMERAS) {
-    uint64_t count = camera_open(&sc.cameras[slot], name);
-    return count ? count
-                 : bs_media_error("expected matching unrotated HEVC MOV/MP4 and rate");
+    const char *why = "expected matching unrotated HEVC MOV/MP4 and rate";
+    uint64_t count = camera_open(&sc.cameras[slot], name, &why);
+    return count ? count : bs_media_error(why);
   }
   slot -= CAMERAS;
   BsLinuxSeqCache *cache = ensure_seq();

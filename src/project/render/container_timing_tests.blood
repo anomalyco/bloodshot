@@ -1,0 +1,382 @@
+/// Hermetic regression tests for project container timing, MKV/WebM routing and
+/// start-time duration, linear SAR diagnostics, and varispeed AAC timestamp jitter.
+namespace bloodshot
+
+priv fn timing_varispeed_batch(aac: bool, first: i64, low: i64, high: i64) -> ProjVsBatch {
+    ProjVsBatch {
+        path: "dummy.mp4",
+        windows: [],
+        stream: ProjRampAudioStream { aac, first, end: high, padding: 0 },
+        low,
+        high,
+        seek: 0,
+        allowance: high + 16384,
+    }
+}
+
+priv fn timing_ashowinfo_line(n: i64, pts: i64, nb_samples: i64) -> str {
+    "[ashowinfo@ramp @ 0x1] n:${n} pts:${pts} pts_time:0 fmt:fltp channels:2 chlayout:stereo rate:48000 nb_samples:${nb_samples}\n"
+}
+
+priv fn timing_has_encoder(name: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-hide_banner", "-v", "error", "-encoders"]
+    cmd.timeout_ns = 10_000_000_000u64
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) { return false }
+    ran.stdout.contains(" ${name} ")
+}
+
+test "project.timing: 1ms-quantized MP4/MOV bias and boundary overshoot detection" {
+    let half_ms = rat_new(1, 2000)?
+    let mp4_1k_24 = parity_dummy_video("a.mp4", 16, 16, "24/1", "mov,mp4,m4a,3gp,3g2,mj2", "1/1000")
+    let mp4_1k_30 = parity_dummy_video("a.mp4", 16, 16, "30/1", "mov,mp4,m4a,3gp,3g2,mj2", "1/1000")
+    let mov_1k_60 = parity_dummy_video("a.mov", 16, 16, "60/1", "mov,mp4,m4a,3gp,3g2,mj2", "1/1000")
+    let mp4_1k_25 = parity_dummy_video("a.mp4", 16, 16, "25/1", "mov,mp4,m4a,3gp,3g2,mj2", "1/1000")
+    let mp4_exact = parity_dummy_video("a.mp4", 16, 16, "30/1", "mov,mp4,m4a,3gp,3g2,mj2", "1/15360")
+    let mp4_empty_tb = parity_dummy_video("a.mp4", 16, 16, "30/1", "mov,mp4,m4a,3gp,3g2,mj2", "")
+    assert rat_eq(quantized_timebase_bias(mp4_1k_24, rat_from_i64(24)), half_ms)
+    assert rat_eq(quantized_timebase_bias(mp4_1k_30, rat_from_i64(30)), half_ms)
+    assert rat_eq(quantized_timebase_bias(mov_1k_60, rat_from_i64(60)), half_ms)
+    assert rat_eq(quantized_timebase_bias(mp4_1k_25, rat_from_i64(25)), rat_zero())
+    assert rat_eq(quantized_timebase_bias(mp4_exact, rat_from_i64(30)), rat_zero())
+    assert rat_eq(quantized_timebase_bias(mp4_empty_tb, rat_from_i64(30)), rat_zero())
+
+    assert ms_overshoots_boundary(42, rat_from_i64(24))
+    assert ms_overshoots_boundary(67, rat_from_i64(30))
+    assert ms_overshoots_boundary(17, rat_from_i64(60))
+    assert ms_overshoots_boundary(67, rat_new(30000, 1001)?)
+    assert !ms_overshoots_boundary(33, rat_from_i64(30))
+    assert !ms_overshoots_boundary(40, rat_from_i64(30))
+    assert !ms_overshoots_boundary(100, rat_from_i64(30))
+    assert !ms_overshoots_boundary(0, rat_from_i64(30))
+}
+
+test "project.timing: FFmpeg engine keeps all 6 pictures of MKV-remuxed 24, 30, and 60 fps MP4/MOV" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, Host } {
+        let dir = "target/bloodshot_timing_remux"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let rates: [i64; 3] = [24, 30, 60]
+        for r in rates {
+            let mkv = "$dir/in_${r}.mkv"
+            let _ = parity_run_ffmpeg([
+                "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+                "-i", "color=c=black:s=16x16:r=${r}:d=1,geq=lum='(N+1)*30':cb=128:cr=128",
+                "-frames:v", "6", "-c:v", "libx264", "-preset", "ultrafast",
+                "-qp", "0", "-pix_fmt", "yuv420p", mkv.clone(),
+            ])?
+            for ext in ["mp4", "mov"] {
+                let remux = "$dir/remux_${r}.${ext}"
+                let dst = "$dir/out_${r}_${ext}.mp4"
+                let _ = parity_run_ffmpeg([
+                    "-hide_banner", "-loglevel", "error", "-y",
+                    "-i", mkv.clone(), "-c", "copy", remux.clone(),
+                ])?
+                let meta = proj_probe_file_media("v", remux)?
+                assert has_whole_ms_pts(meta, rat_from_i64(r))
+                let doc = proj_parse_json(
+                    "{\"version\":1,\"rate\":\"${r}\",\"size\":[16,16],\"media\":{\"v\":\"remux_${r}.${ext}\"},\"clips\":[{\"id\":\"c0\",\"src\":\"v\",\"at\":0,\"in\":0,\"duration\":6,\"track\":0}]}"
+                )?
+                let media: Vec<ProjMediaMetadata> = [meta]
+                proj_rf_render(doc, media.view_of(), dst, 0, 6, "h264", false, 0, false, 0)?
+                let lumas = parity_frame_lumas(dst)?
+                assert lumas.len() == 6
+                for i in 0..6u64 {
+                    let want = (i.to_i64() + 1) * 30
+                    assert (lumas[i] - want).abs() <= 2
+                }
+            }
+        }
+
+        // Also cover an explicit 1/1000 MP4 timescale, and verify a genuine 1/90000 30 fps
+        // MP4 (3000 ticks/frame, not whole-ms) is not misclassified as ms-quantized.
+        let mp4_1k = "$dir/remux_30_1k.mp4"
+        let dst_1k = "$dir/out_30_1k.mp4"
+        let _ = parity_run_ffmpeg([
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-i", "$dir/in_30.mkv", "-c", "copy", "-video_track_timescale", "1000", mp4_1k.clone(),
+        ])?
+        let meta_1k = proj_probe_file_media("v", mp4_1k)?
+        assert rat_eq(quantized_timebase_bias(meta_1k, rat_from_i64(30)), rat_new(1, 2000)?)
+        let doc_1k = proj_parse_json(
+            "{\"version\":1,\"rate\":\"30\",\"size\":[16,16],\"media\":{\"v\":\"remux_30_1k.mp4\"},\"clips\":[{\"id\":\"c0\",\"src\":\"v\",\"at\":0,\"in\":0,\"duration\":6,\"track\":0}]}"
+        )?
+        let media_1k: Vec<ProjMediaMetadata> = [meta_1k]
+        proj_rf_render(doc_1k, media_1k.view_of(), dst_1k, 0, 6, "h264", false, 0, false, 0)?
+        let lumas_1k = parity_frame_lumas(dst_1k)?
+        assert lumas_1k.len() == 6
+        for i in 0..6u64 {
+            assert (lumas_1k[i] - (i.to_i64() + 1) * 30).abs() <= 2
+        }
+
+        let exact_90k = "$dir/exact_90k.mp4"
+        let _ = parity_run_ffmpeg([
+            "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+            "-i", "color=c=gray:s=16x16:r=30:d=0.5", "-frames:v", "6",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-video_track_timescale", "90000", exact_90k.clone(),
+        ])?
+        let meta_90k = proj_probe_file_media("v", exact_90k)?
+        assert !has_whole_ms_pts(meta_90k, rat_from_i64(30))
+    }
+}
+
+test "project.timing: auto engine keeps translucent MKV/WebM clips on FFmpeg" {
+    let mp4 = parity_dummy_video("a.mp4", 32, 32, "10/1", "mov,mp4,m4a,3gp,3g2,mj2", "1/10240")
+    let mkv = parity_dummy_video("b.mkv", 32, 32, "10/1", "matroska,webm", "1/1000")
+    mkv.id = "m"
+    let webm = parity_dummy_video("c.webm", 32, 32, "10/1", "matroska,webm", "1/1000")
+    webm.id = "w"
+    assert media_is_native_video(mp4)
+    assert !media_is_native_video(mkv)
+    assert !media_is_native_video(webm)
+    let media: Vec<ProjMediaMetadata> = [mp4, mkv, webm]
+    let c_mp4 = proj_parse_json("{\"src\":\"v\",\"opacity\":0.5}")?
+    let c_mkv = proj_parse_json("{\"src\":\"m\",\"opacity\":0.5}")?
+    let c_mkv_opaque = proj_parse_json("{\"src\":\"m\",\"opacity\":1}")?
+    let c_mkv_hidden = proj_parse_json("{\"src\":\"m\",\"opacity\":0}")?
+    let c_mkv_off = proj_parse_json("{\"src\":\"m\",\"video\":false,\"opacity\":0.5}")?
+    assert clips_support_native_video([pjson_clone(c_mp4)], media.view_of())
+    assert !clips_support_native_video([c_mkv], media.view_of())
+    assert !clips_support_native_video([pjson_clone(c_mp4), c_mkv_opaque], media.view_of())
+    assert clips_support_native_video([pjson_clone(c_mp4), c_mkv_hidden, c_mkv_off], media.view_of())
+
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, Host, TextHost
+    } {
+        let dir = "target/bloodshot_timing_mkv_opacity"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let src = "$dir/white.mkv"
+        let proj = "$dir/edit.json"
+        let out = "$dir/out.mp4"
+        let _ = parity_run_ffmpeg([
+            "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+            "-i", "color=c=white:s=32x32:r=10:d=0.4", "-frames:v", "4",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", src,
+        ])?
+        std.sys.Fs.write_atomic(
+            proj,
+            "{\"version\":1,\"rate\":\"10\",\"size\":[32,32],\"media\":{\"v\":\"white.mkv\"},\"clips\":[{\"id\":\"c0\",\"src\":\"v\",\"at\":0,\"in\":0,\"duration\":4,\"track\":0,\"opacity\":0.5}]}",
+        )?
+        let (vrc, _, _) = proj_test_capture(["validate", proj.clone()])
+        assert vrc == 0u8
+        let (rrc, rout, _) = proj_test_capture(["render", proj, "-o", out.clone()])
+        assert rrc == 0u8
+        assert rout.contains("\"engine\":\"ffmpeg\"")
+        let lumas = parity_frame_lumas(out)?
+        assert lumas.len() == 4
+        assert lumas[0] > 80 && lumas[0] < 180
+    }
+}
+
+test "project.timing: MKV and WebM with positive start_time subtract start offset from duration" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, Host, TextHost
+    } {
+        let dir = "target/bloodshot_timing_mkv_start"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let base = "$dir/base.mkv"
+        let late = "$dir/late.mkv"
+        let _ = parity_run_ffmpeg([
+            "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+            "-i", "color=c=black:s=32x32:r=10:d=1,geq=lum='(N+1)*40':cb=128:cr=128",
+            "-frames:v", "4", "-c:v", "libx264", "-preset", "ultrafast",
+            "-crf", "10", "-pix_fmt", "yuv420p", base.clone(),
+        ])?
+        let _ = parity_run_ffmpeg([
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-itsoffset", "0.2", "-i", base.clone(), "-c", "copy", late.clone(),
+        ])?
+
+        let base_meta = proj_probe_file_media("v", base)?
+        assert base_meta.video_start == "" && base_meta.seconds == "2/5"
+
+        let late_meta = proj_probe_file_media("v", late)?
+        assert late_meta.video_start == "1/5" && late_meta.seconds == "2/5"
+
+        // Also cover a standard-preset MKV where ffprobe reports stream.start_pts and omits duration_ts.
+        let late_std = "$dir/late_std.mkv"
+        let _ = parity_run_ffmpeg([
+            "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+            "-i", "color=c=gray:s=32x32:r=10:d=0.4", "-frames:v", "4",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-output_ts_offset", "0.2", late_std.clone(),
+        ])?
+        let late_std_meta = proj_probe_file_media("v", late_std)?
+        assert late_std_meta.video_start == "1/5" && late_std_meta.seconds == "2/5"
+
+        let proj = "$dir/late.json"
+        let out = "$dir/late_out.mp4"
+        let (irc, iout, _) = proj_test_capture([
+            "init", late, "--rate", "10", "--size", "32x32", "-o", proj.clone(),
+        ])
+        assert irc == 0u8 && iout.contains("\"frames\":4")
+        let (rrc, _, _) = proj_test_capture(["render", proj, "-o", out.clone()])
+        assert rrc == 0u8
+        let lumas = parity_frame_lumas(out)?
+        assert lumas.len() == 4
+        for i in 0..4u64 {
+            let want = (i.to_i64() + 1) * 40
+            assert (lumas[i] - want).abs() <= 3
+        }
+
+        // MP4 with positive start_time already carries per-stream duration_ts; do not subtract twice.
+        let base_mp4 = "$dir/base.mp4"
+        let late_mp4 = "$dir/late.mp4"
+        let _ = parity_run_ffmpeg([
+            "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+            "-i", "color=c=gray:s=32x32:r=10:d=0.4", "-frames:v", "4",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", base_mp4.clone(),
+        ])?
+        let _ = parity_run_ffmpeg([
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-itsoffset", "0.2", "-i", base_mp4, "-c", "copy", late_mp4.clone(),
+        ])?
+        let mp4_meta = proj_probe_file_media("v", late_mp4)?
+        assert mp4_meta.video_start == "1/5" && mp4_meta.seconds == "2/5"
+
+        if timing_has_encoder("libvpx-vp9") {
+            let webm = "$dir/late.webm"
+            let _ = parity_run_ffmpeg([
+                "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+                "-i", "color=c=gray:s=32x32:r=10:d=0.4", "-frames:v", "4",
+                "-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p",
+                "-output_ts_offset", "0.2", webm.clone(),
+            ])?
+            let webm_meta = proj_probe_file_media("v", webm)?
+            assert webm_meta.video_start == "1/5" && webm_meta.seconds == "2/5"
+        }
+    }
+}
+
+test "project.timing: linear engine reports pixel aspect ratio for non-square SAR at both canvas sizes" {
+    let e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut e, "video_codec", PJson.Str("hevc"))
+    pjson_obj_push(mut e, "pixel_format", PJson.Str("yuv420p10le"))
+    let src = ProjMediaMetadata {
+        id: "v", video: true, audio: false, still: false,
+        is_generator: false, is_comp: false, is_lut: false,
+        width: 64, height: 64, rotation: 0, frames: .Some(4),
+        rate: "24/1", seconds: "1/6", path: "anamorphic.mp4",
+        sha256: "", font_sha256: "", needs_layout: false, json: PJson.Obj(move e),
+        sar_num: 2, sar_den: 1,
+    }
+    let clip = proj_parse_json("{\"id\":\"c0\",\"src\":\"v\",\"at\":0,\"in\":0,\"duration\":4,\"track\":0}")?
+
+    // Display-size canvas (128x64) and coded-size canvas (64x64) must both name SAR.
+    let disp = try proj_scene_linear_clip(pjson_clone(clip), proj_media_clone(src), 128, 64, "clips[0]")
+    let .Some(de) = disp.err() else { assert false; return }
+    assert de.message.contains("pixel aspect ratio") && de.message.contains("SAR 1:1") && de.message.contains("2:1")
+
+    let coded = try proj_scene_linear_clip(pjson_clone(clip), proj_media_clone(src), 64, 64, "clips[0]")
+    let .Some(ce) = coded.err() else { assert false; return }
+    assert ce.message.contains("pixel aspect ratio") && ce.message.contains("SAR 1:1") && ce.message.contains("2:1")
+
+    src.sar_num = 1
+    src.sar_den = 1
+    assert (try proj_scene_linear_clip(clip, src, 64, 64, "clips[0]")).is_ok()
+}
+
+test "project.timing: varispeed tolerates 1ms AAC PTS jitter and rejects real gaps or PCM jitter" {
+    let aac_batch = timing_varispeed_batch(true, 0, 0, 4096)
+    let mkv_rounded = ""
+    mkv_rounded.push(timing_ashowinfo_line(0, 0, 1024))
+    mkv_rounded.push(timing_ashowinfo_line(1, 1008, 1024))
+    mkv_rounded.push(timing_ashowinfo_line(2, 2064, 1024))
+    mkv_rounded.push(timing_ashowinfo_line(3, 3072, 1024))
+    assert (try check_varispeed_pts_text(mkv_rounded, aac_batch)).is_ok()
+
+    // PCM stays strictly sample-exact.
+    let pcm_batch = timing_varispeed_batch(false, 0, 0, 4096)
+    let pcm_res = try check_varispeed_pts_text(mkv_rounded, pcm_batch)
+    assert pcm_res.err() is .Some(e) && e.message.contains("discontinuous audio")
+
+    // Dropped 1024-sample AAC packet is rejected.
+    let gapped = ""
+    gapped.push(timing_ashowinfo_line(0, 0, 1024))
+    gapped.push(timing_ashowinfo_line(1, 1024, 1024))
+    gapped.push(timing_ashowinfo_line(2, 3072, 1024))
+    gapped.push(timing_ashowinfo_line(3, 4096, 1024))
+    let gap_res = try check_varispeed_pts_text(gapped, aac_batch)
+    assert gap_res.err() is .Some(e) && e.message.contains("discontinuous audio")
+
+    // Cumulative drift past 48 samples (1 ms at 48 kHz) is rejected.
+    let drifted = ""
+    drifted.push(timing_ashowinfo_line(0, 0, 1024))
+    drifted.push(timing_ashowinfo_line(1, 1054, 1024))
+    drifted.push(timing_ashowinfo_line(2, 2108, 1024))
+    drifted.push(timing_ashowinfo_line(3, 3132, 1024))
+    let drift_res = try check_varispeed_pts_text(drifted, aac_batch)
+    assert drift_res.err() is .Some(e) && e.message.contains("discontinuous audio")
+
+    // Non-monotonic timestamps are rejected even within the 48-sample window.
+    let dup = ""
+    dup.push(timing_ashowinfo_line(0, 0, 16))
+    dup.push(timing_ashowinfo_line(1, 0, 16))
+    let dup_res = try check_varispeed_pts_text(dup, timing_varispeed_batch(true, 0, 0, 32))
+    assert dup_res.err() is .Some(e) && e.message.contains("discontinuous audio")
+}
+
+test "project.timing: varispeed preflight and stem decode handle MKV-remuxed AAC and reject gaps" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Host } {
+        let dir = "target/bloodshot_timing_varispeed"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let mkv = "$dir/src.mkv"
+        let remux = "$dir/remux.mp4"
+        let _ = parity_run_ffmpeg([
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "color=c=green:s=16x16:r=25:d=0.8",
+            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=0.8",
+            "-ac", "2", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", mkv.clone(),
+        ])?
+        let _ = parity_run_ffmpeg([
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-i", mkv, "-c", "copy", remux.clone(),
+        ])?
+
+        let meta = proj_probe_file_media("v", remux)?
+        let doc = proj_parse_json(
+            "{\"version\":1,\"rate\":\"25\",\"size\":[16,16],\"media\":{\"v\":\"remux.mp4\"},\"clips\":[{\"id\":\"c0\",\"src\":\"v\",\"at\":0,\"in\":0,\"duration\":10,\"track\":0,\"audio\":true,\"ramp\":{\"sound\":\"varispeed\",\"keys\":[{\"at\":0,\"speed\":\"1\"},{\"at\":10,\"speed\":\"2\"}]}}]}"
+        )?
+        let media: Vec<ProjMediaMetadata> = [meta]
+        let rate = rat_from_i64(25)
+        preflight_varispeed_audio(pjson_clone(doc), media.view_of(), rate, 0, 10)?
+        let (stems, dirs) = proj_vs_prepare(pjson_clone(doc), media.view_of(), rate, 0, 10)?
+        defer {
+            for di in 0..dirs.len() { std.sys.Fs.remove_tree(dirs[di]) ?? () }
+        }
+        let .Some(stem_path) = stems.lookup("c0") else { assert false; return }
+        let st = std.sys.Fs.stat(stem_path)?
+        // 10 frames @ 25 fps = 0.4 s = 19200 stereo f32 samples (8 bytes each).
+        assert st.len == 19200u64 * 8u64
+
+        // Introduce a real 2048-sample audio gap and verify preflight catches it.
+        let gapped = "$dir/gapped.mp4"
+        let _ = parity_run_ffmpeg([
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-i", remux, "-c", "copy",
+            "-bsf:a", "setts=pts='if(gte(PTS,4000),PTS+2048,PTS)':dts='if(gte(DTS,4000),DTS+2048,DTS)'",
+            gapped.clone(),
+        ])?
+        let gap_meta = proj_probe_file_media("v", gapped)?
+        let gap_media: Vec<ProjMediaMetadata> = [gap_meta]
+        let gap_res = try preflight_varispeed_audio(doc, gap_media.view_of(), rate, 0, 10)
+        assert gap_res.err() is .Some(e) && e.message.contains("discontinuous audio")
+    }
+}

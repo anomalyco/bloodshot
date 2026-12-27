@@ -9,6 +9,9 @@ priv const PROJ_VS_MAX_SOURCES: i64 = 8
 priv const PROJ_VS_MAX_STEM_SECONDS: i64 = 120 * 48000
 priv const PROJ_VS_MAX_WORK_SECONDS: i64 = 300 * 48000
 priv const PROJ_VS_MAX_DECODE_SECONDS: i64 = 300 * 48000
+/// 1 ms at 48 kHz: covers Matroska-style whole-millisecond rounding on 1024-sample
+/// AAC-LC packets without accepting a dropped packet (1024 samples) or cumulative drift.
+priv const AAC_JITTER_SAMPLES: i64 = 48
 
 priv struct ProjVsWindow {
     clip: str
@@ -414,15 +417,12 @@ priv fn proj_vs_parse_info(s: str) -> Option<(i64, i64)> {
     .None
 }
 
-priv fn proj_vs_check_pts(log_path: str, batch: ProjVsBatch)
-    needs { std.sys.Fs } fails { ProjError } {
-    let data = try { std.sys.Fs.read(log_path)? } catch {
-        std.sys.IoError { kind, .. } => fail proj_vs_io(kind, log_path)
-    }
-    let text = std.text.from_utf8_lossy(data.view_of())
+priv fn check_varispeed_pts_text(text: str, batch: ProjVsBatch) fails { ProjError } {
     let n = text.len()
     let pos = 0u64
     let expected: Option<i64> = .None
+    let prev_pts: Option<i64> = .None
+    let jitter: i64 = if batch.stream.aac { AAC_JITTER_SAMPLES } else { 0 }
     while pos < n {
         let nl = text.find_byte_in(pos, n, 0x0au8)
         let end = if nl < n { nl } else { n }
@@ -434,16 +434,22 @@ priv fn proj_vs_check_pts(log_path: str, batch: ProjVsBatch)
             }
             let pts = pair.0
             let ns = pair.1
-            if expected.is_none() {
+            let is_first = expected.is_none()
+            if is_first {
                 expected = .Some(if batch.seek != 0 { pts } else { batch.stream.first })
                 if !(batch.stream.first <= pts && pts <= batch.low) {
                     fail proj_failed("varispeed: decoder missed the start of the source window")
                 }
             }
             let exp = expected ?? 0
-            if pts != exp || ns <= 0 {
+            // Keep the first unseeked frame exact so `asetpts=N+STARTPTS` anchors at stream.first;
+            // advance `expected` by decoded sample count so bounded AAC rounding never accumulates.
+            let tol = if is_first && batch.seek == 0 { 0 } else { jitter }
+            let monotonic = match prev_pts { .Some(pp) => pts > pp, .None => true }
+            if !monotonic || (pts - exp).abs() > tol || ns <= 0 {
                 fail proj_failed("varispeed: discontinuous audio at sample ${exp}, got ${pts}")
             }
+            prev_pts = .Some(pts)
             expected = .Some(exp + ns)
         }
         pos = if nl < n { nl + 1 } else { n }
@@ -453,6 +459,46 @@ priv fn proj_vs_check_pts(log_path: str, batch: ProjVsBatch)
     }
     if (expected ?? 0) < batch.high {
         fail proj_failed("varispeed: incomplete audio or decoder preroll exceeded its budget")
+    }
+}
+
+priv fn proj_vs_check_pts(log_path: str, batch: ProjVsBatch)
+    needs { std.sys.Fs } fails { ProjError } {
+    let data = try { std.sys.Fs.read(log_path)? } catch {
+        std.sys.IoError { kind, .. } => fail proj_vs_io(kind, log_path)
+    }
+    check_varispeed_pts_text(std.text.from_utf8_lossy(data.view_of()), batch)?
+}
+
+/// Verify decoded varispeed audio continuity during preflight without building stems.
+priv fn preflight_varispeed_audio(project: PJson, media: [ProjMediaMetadata], rate: Rational,
+    start: i64, end: i64) needs { std.sys.Process } fails { ProjError } {
+    let batches = proj_vs_plan(project, media, rate, start, end)?
+    for i in 0..batches.len() {
+        let batch = batches[i]
+        if batch.low >= batch.high { continue }
+        let args: Vec<str> = []
+        proj_rf_push_strs(mut args, ["-hide_banner", "-nostdin", "-nostats", "-xerror",
+            "-copyts", "-protocol_whitelist", "file", "-vn"])
+        if batch.seek != 0 {
+            proj_rf_push_strs(mut args, ["-ss", "${batch.seek}", "-noaccurate_seek"])
+        }
+        let filters = "asettb=1/${PROJ_RF_HZ},atrim=end_sample=${batch.allowance},ashowinfo@ramp"
+        proj_rf_push_strs(mut args, ["-i", batch.path.clone(), "-map", "0:a:0", "-af", filters,
+            "-f", "null", "-"])
+        let cmd = std.sys.command("ffmpeg")
+        cmd.args = args
+        cmd.timeout_ns = 120_000_000_000u64
+        let ran = try { std.sys.Process.run_status(cmd)? } catch {
+            std.sys.IoError { kind, .. } => {
+                fail proj_failed(proj_io_errno_message(kind, "ffmpeg", "varispeed: cannot run ffmpeg"))
+            }
+        }
+        if !(ran.status is std.sys.Exit.Code { code: 0u8 }) {
+            let tail = proj_typo_tail_chars(proj_vs_strip(ran.stderr), 1000)
+            fail proj_failed("varispeed: audio processing failed: ${tail}")
+        }
+        check_varispeed_pts_text(ran.stderr, batch)?
     }
 }
 
@@ -474,8 +520,11 @@ priv fn proj_vs_decode(folder: str, batch: ProjVsBatch)
     if batch.seek != 0 {
         proj_rf_push_strs(mut args, ["-ss", "${batch.seek}", "-noaccurate_seek"])
     }
+    // Re-stamp AAC frames onto their contiguous decoded sample clock after ashowinfo@ramp
+    // records the raw PTS, so sub-millisecond packet jitter cannot skew atrim's sample count.
+    let settle = if batch.stream.aac { "asetpts=N+STARTPTS," } else { "" }
     let filters =
-        "asettb=1/${PROJ_RF_HZ},atrim=end_sample=${batch.allowance},ashowinfo@ramp,atrim=start_pts=${batch.low}:end_pts=${batch.high}"
+        "asettb=1/${PROJ_RF_HZ},atrim=end_sample=${batch.allowance},ashowinfo@ramp,${settle}atrim=start_pts=${batch.low}:end_pts=${batch.high}"
     proj_rf_push_strs(mut args, ["-i", batch.path.clone(), "-map", "0:a:0", "-af", filters,
         "-c:a", "pcm_f32le", "-f", "f32le", "-"])
     let log_path = std.path.join_in(std.path.host_flavor(), folder, "decode.log")

@@ -276,8 +276,11 @@ static void search(Recovery *work) {
 }
 
 static bool distinct(const Key *s, Pose a, Pose b) {
+    // Match search()'s 4 * pitch NMS separation so a jittered duplicate of the
+    // true pose on a near-minimum ROI (22 * pitch) cannot defeat itself.
+    float radius = fmaxf(.115f * fminf((float)s->w, (float)s->h), 4.f * (float)s->pitch);
     return sq(a.x - b.x) + sq(a.y - b.y) + .25 * (sq(a.a - b.a) + sq(a.b - b.b)) * (sq(s->w) + sq(s->h)) >
-           sq(.115f * fmin(s->w, s->h));
+           sq(radius);
 }
 
 static void vote(const Recovery *work, Pose *v) {
