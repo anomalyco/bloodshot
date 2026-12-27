@@ -1,0 +1,291 @@
+/// Hermetic tests for `--resume` frame-staged video rendering and `--stills --resume` validation.
+namespace bloodshot
+
+@derive(Copy)
+priv struct ResumeWitness {
+    priv min_allowed_frame: u64
+}
+
+impl Painter for ResumeWitness {
+    fn draw(r: ResumeWitness, s: Sample, mut _st: Stage, mut v: ui.View<PreviewMsg>) {
+        // Fails immediately if an already-staged frame is ever re-drawn.
+        assert s.frame >= r.min_allowed_frame
+        let palette: [u32; 5] = [0xd92626u32, 0x26b84au32, 0x2659d9u32, 0xd9a626u32, 0x9b26d9u32]
+        let ink = palette[s.frame % 5]
+        let root_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(ink, 1.0)) })
+        let root = v.open_stack("resume-witness", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        v.end(move root)
+    }
+}
+
+priv fn build_resume_scene(min_allowed_frame: u64) -> Scene<ResumeWitness> {
+    let spec = CanvasSpec {
+        width_px: EvenPx(64u32)
+        height_px: EvenPx(64u32)
+        fps: Fps(10u32)
+        scale: BackingScale.OneX
+        shutter_samples: SubSamples(1u8)
+        shutter_deg: ShutterDeg(0u16)
+        ..CanvasSpec.hd1080p60()
+    }
+    let dur = frame_to_ns(5, spec.fps)
+    Scene<ResumeWitness> {
+        title: "ResumeWitness"
+        spec
+        duration_ns: dur
+        rig: ResumeWitness { min_allowed_frame }
+        tl: CompiledTimeline.empty(dur)
+        audio: []
+    }
+}
+
+priv fn extract_frame_hash_lines(stderr_text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in stderr_text.lines() {
+        if line.starts_with("frame-sha256 ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+priv fn decode_mp4_raw_rgb(mp4_path: str, raw_out: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("ffmpeg")
+    let args: Vec<str> = ["-nostdin", "-y", "-v", "error", "-i", mp4_path.clone(), "-f", "rawvideo", "-pix_fmt", "rgb24", raw_out.clone()]
+    cmd.args = args
+    let _ = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to run ffmpeg for '$mp4_path'")
+        std.sys.Nonzero { .. } => fail err(ErrorKind.Encode, "ffmpeg failed decoding '$mp4_path'")
+    }
+    try { std.sys.Fs.read(raw_out)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to read decoded rawvideo '$raw_out'")
+    }
+}
+
+test "bloodshot.capture: resume staged PNG round-trips BGRA8 bit-exactly and rejects corruption" {
+    assert resume_frame_name(0) == "f000000.png"
+    assert resume_frame_name(42) == "f000042.png"
+    assert resume_frame_name(1_000_000) == "f1000000.png"
+
+    let w = 16u32
+    let h = 12u32
+    let total = w.to_u64() * h.to_u64() * 4
+    let src: Vec<u8> = Vec.filled(total, 0u8)
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let off = (y * w.to_u64() + x) * 4
+            src[off] = ((x * 17 + y * 5) & 255).to_u8()
+            src[off + 1] = ((x * 3 + y * 23) & 255).to_u8()
+            src[off + 2] = ((x * 31 ^ y * 13) & 255).to_u8()
+            src[off + 3] = ((x * 11 + y * 19) & 255).to_u8()
+        }
+    }
+    let png = encode_bgra_stage_png(w, h, src.view_of())
+    let unused: Vec<u8> = []
+    assert validate_png_chunks(png.view_of(), w, h, true, false, mut unused)
+    assert !validate_png_chunks(png.view_of(), w + 2u32, h, true, false, mut unused)
+    assert !validate_png_chunks(png.view_of(), w, h + 2u32, true, false, mut unused)
+    // Truncated before IEND.
+    assert !validate_png_chunks(png.view_of()[0..(png.len() - 4)], w, h, true, false, mut unused)
+    // Bit-flip inside IDAT fails CRC32.
+    let corrupt = png.clone()
+    corrupt[42] = corrupt[42] ^ 0x01u8
+    assert !validate_png_chunks(corrupt.view_of(), w, h, true, false, mut unused)
+    // RGB8 PNG passes relaxed stills check, fails strict RGBA8 stage check.
+    let rgb = Vec.filled(w.to_u64() * h.to_u64() * 3, 90u8)
+    let rgb_png = bloodshot.measure.encode_png_rgb(w, h, rgb.view_of())
+    assert validate_png_chunks(rgb_png.view_of(), w, h, false, false, mut unused)
+    assert !validate_png_chunks(rgb_png.view_of(), w, h, true, false, mut unused)
+
+    let dst_buf = std.buf.filled<u8>(total, 0u8)
+    let dst_sl = std.buf.slice_mut<u8>(mut dst_buf, 0, total)
+    decode_stage_png_bgra(png.view_of(), w, h, mut dst_sl, "roundtrip")?
+    let dst_ro = std.buf.slice<u8>(dst_buf, 0, total)
+    for i in 0..total {
+        assert dst_ro[i] == src[i]
+    }
+}
+
+test "bloodshot.capture: render --resume skips valid frames, replaces stale .tmp and corrupt PNG, and matches fresh render" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("render-resume")
+        let root = "target/render-resume-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let sc_full = build_resume_scene(0)
+        let spec = sc_full.spec
+        let blur = BlurConfig { mode: .Fixed { samples: SubSamples(1u8) }, kernel: .Hann, dither: false }
+        let opts = RenderOptions {
+            format: Format.Mp4H264
+            backend: Backend.Ffmpeg
+            verify_before_render: false
+            check_lufs: false
+            frame_hashes: true
+            log_progress: false
+        }
+
+        // 1. Fresh reference render (streaming path, unchanged).
+        let fresh_mp4 = "$root/fresh.mp4"
+        std.sys.Stdio.Capture.clear_stderr()
+        let fresh_st = render_video_with(sc_full, spec, fresh_mp4, 0, 5, opts, blur, false)?
+        let fresh_hashes = extract_frame_hash_lines(std.sys.Stdio.Capture.stderr_text() ?? "")
+        assert fresh_st.frames == 5 && fresh_hashes.len() == 5
+
+        // 2. Simulate an interrupted render: frames 0 and 1 complete, frame 2 has only a stale
+        //    .tmp file, frame 3 is truncated, and frame 4 is missing.
+        let resumed_mp4 = "$root/resumed.mp4"
+        let stage_dir = resume_stage_dir(resumed_mp4)
+        let stamp = resume_stamp_for_render(spec, blur, 0, 5, false, false)
+        prepare_resume_dir(stage_dir, stamp)?
+
+        let reader = SceneReader.open(sc_full, spec)?
+        let total_bytes = spec.frame_bytes()
+        let buf = std.buf.filled<u8>(total_bytes, 0u8)
+        let seed_err: Option<Error> = try {
+            for f in 0u64..2u64 {
+                let dst = std.buf.slice_mut<u8>(mut buf, 0, total_bytes)
+                reader.read_bgra(sc_full, f, blur, mut dst)?
+                let png = encode_bgra_stage_png(64u32, 64u32, std.buf.slice<u8>(buf, 0, total_bytes))
+                write_file_via_tmp(resume_frame_path(stage_dir, f), png)?
+            }
+            .None
+        } catch { e => .Some(e) }
+        reader.close()
+        if seed_err is .Some(e) { fail e }
+
+        let stale_tmp = "${resume_frame_path(stage_dir, 2)}.tmp"
+        std.sys.Fs.write(stale_tmp, std.bytes.of_str("half-written-frame"))?
+        let trunc_f3 = resume_frame_path(stage_dir, 3)
+        std.sys.Fs.write(trunc_f3, [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 1u8, 2u8, 3u8])?
+
+        // 3. Resume with a witness that traps if frames 0 or 1 are ever re-drawn.
+        let sc_resume = build_resume_scene(2)
+        std.sys.Stdio.Capture.clear_stderr()
+        let (res_st, skipped) = render_video_resumable(sc_resume, spec, resumed_mp4, 0, 5, opts, blur, false)?
+        let res_hashes = extract_frame_hash_lines(std.sys.Stdio.Capture.stderr_text() ?? "")
+
+        assert skipped == 2
+        assert res_st.frames == 5
+        assert res_st.total_subsamples == 3
+        assert std.sys.Fs.exists(resumed_mp4)?
+        assert !std.sys.Fs.exists(stage_dir)?
+        assert res_hashes.len() == fresh_hashes.len()
+        for i in 0..fresh_hashes.len() {
+            assert res_hashes[i] == fresh_hashes[i]
+        }
+
+        // 4. Decoded output video matches the fresh render byte-for-byte.
+        let fresh_rgb = decode_mp4_raw_rgb(fresh_mp4, "$root/fresh.rgb")?
+        let res_rgb = decode_mp4_raw_rgb(resumed_mp4, "$root/resumed.rgb")?
+        assert fresh_rgb.len() == 5 * 64 * 64 * 3
+        assert fresh_rgb == res_rgb
+    }
+}
+
+test "bloodshot.capture: resume rejects mismatched settings, corrupt metadata, and deep video" {
+    provide { std.sys.SystemFs } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("resume-mismatch")
+        let root = "target/resume-mismatch-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let base = CanvasSpec {
+            width_px: EvenPx(64u32), height_px: EvenPx(64u32), fps: Fps(30u32),
+            scale: BackingScale.OneX, shutter_samples: SubSamples(1u8), shutter_deg: ShutterDeg(0u16),
+            ..CanvasSpec.hd1080p60()
+        }
+        let blur = BlurConfig { mode: .Fixed { samples: SubSamples(1u8) } }
+        let stage_dir = "$root/out.mp4.resume"
+        prepare_resume_dir(stage_dir, resume_stamp_for_render(base, blur, 0, 10, false, false))?
+
+        let cases: Vec<(ResumeStamp, str)> = [
+            (resume_stamp_for_render(CanvasSpec { width_px: EvenPx(128u32), ..base }, blur, 0, 10, false, false), "width"),
+            (resume_stamp_for_render(CanvasSpec { height_px: EvenPx(96u32), ..base }, blur, 0, 10, false, false), "height"),
+            (resume_stamp_for_render(CanvasSpec { fps: Fps(60u32), ..base }, blur, 0, 10, false, false), "fps"),
+            (resume_stamp_for_render(CanvasSpec { scale: BackingScale.Retina2x, ..base }, blur, 0, 10, false, false), "scale"),
+            (resume_stamp_for_render(CanvasSpec { deep: true, ..base }, blur, 0, 10, false, false), "deep"),
+            (resume_stamp_for_render(base, blur, 2, 10, false, false), "start_frame"),
+            (resume_stamp_for_render(base, blur, 0, 12, false, false), "end_frame"),
+        ]
+        for i in 0..cases.len() {
+            let (bad_stamp, field) = (cases[i].0.clone(), cases[i].1.clone())
+            let rejected = try {
+                prepare_resume_dir(stage_dir, bad_stamp)?
+                false
+            } catch {
+                Error { kind: ErrorKind.Cli, detail } => detail.contains(field)
+                e => fail e
+            }
+            assert rejected
+        }
+        // Existing staging directory stays intact on mismatch.
+        assert std.sys.Fs.exists("$stage_dir/meta.json")?
+
+        // Corrupt meta.json is rejected cleanly.
+        let bad_dir = "$root/corrupt.resume"
+        std.sys.Fs.make_dir_all(bad_dir)?
+        std.sys.Fs.write("$bad_dir/meta.json", std.bytes.of_str("{not-json"))?
+        let corrupt_rejected = try {
+            prepare_resume_dir(bad_dir, resume_stamp_for_render(base, blur, 0, 10, false, false))?
+            false
+        } catch {
+            Error { kind: ErrorKind.Cli, .. } => true
+            e => fail e
+        }
+        assert corrupt_rejected
+
+        // --stills resume helpers: skip valid PNG, drop orphaned EXR when PNG is missing.
+        let stills_dir = "$root/stills"
+        std.sys.Fs.make_dir_all(stills_dir)?
+        prepare_stills_resume(stills_dir, base, base, blur, true, .None)?
+        let orphan_exr = "$stills_dir/f0.exr"
+        std.sys.Fs.write(orphan_exr, [0x76u8, 0x2fu8, 0x31u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])?
+        assert !stills_frame_ready(stills_dir, 0, base, true)
+        assert !std.sys.Fs.exists(orphan_exr)?
+
+        let rgba = Vec.filled(64 * 64 * 4, 200u8)
+        let ok_png = bloodshot.measure.encode_png_rgba(64u32, 64u32, rgba.view_of())
+        std.sys.Fs.write("$stills_dir/f0.png", ok_png)?
+        std.sys.Fs.write(orphan_exr, [0x76u8, 0x2fu8, 0x31u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])?
+        assert stills_frame_ready(stills_dir, 0, base, true)
+
+        let stills_bad_fps = try {
+            prepare_stills_resume(stills_dir, base, CanvasSpec { fps: Fps(24u32), ..base }, blur, true, .None)?
+            false
+        } catch {
+            Error { kind: ErrorKind.Cli, detail } => detail.contains("fps")
+            e => fail e
+        }
+        assert stills_bad_fps
+    }
+
+    // CLI flag parsing and --resume mode guard.
+    assert parse_request(["--render", "out.mp4", "--resume"]) is .Ok(c) && c.resume
+    assert parse_request(["--stills", "dir", "--at", "f0", "--resume"]) is .Ok(cs) && cs.resume
+    assert parse_request(["--render", "out.mp4"]) is .Ok(cd) && !cd.resume
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let sc = build_resume_scene(0)
+        let .Ok(bad_cli) = parse_request(["--resume", "--lint"]) else { assert false; return }
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc = run_scene_cli(sc, move bad_cli)
+        let err_txt = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert rc == 1u8 && err_txt.contains("--resume requires --render or --stills")
+
+        let deep_spec = CanvasSpec { deep: true, ..sc.spec }
+        let deep_rejected = try {
+            let _ = render_video_resumable(sc, deep_spec, "target/never-deep.mp4", 0, 1, RenderOptions {}, BlurConfig {}, false)?
+            false
+        } catch {
+            Error { kind: ErrorKind.Cli, detail } => detail.contains("deep")
+            e => fail e
+        }
+        assert deep_rejected
+    }
+}

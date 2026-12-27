@@ -326,6 +326,7 @@ usage: bloodshot render <film> [out.mp4] [options]
   --around SPOT_IN              Render the revised action. --from or --to overrides that edge.
   --pad 250ms                   Add pre/post-roll to the cue (or f12 for twelve frames on each side)
   --beat NAME | --chunk k/N     Isolate a beat or a GOP-aligned part
+  --resume                      Stage frames atomically and skip completed ones after interruption
   --backend auto|avfoundation|ffmpeg|vaapi|nvenc|mf   --no-audio   --timeout SECONDS
   --preset master|print|prores|web-vp9|social-x|draft|previs
 Example: ./scripts/bloodshot render copper_relay target/cut.mp4 --from f30 --to f150

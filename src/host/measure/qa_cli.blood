@@ -25,6 +25,12 @@ priv fn qa_usage_text() -> str {
     s.push("  --cues SPEC            Check A/V sync within +-150 ms: 't1,t2,...' or 'name:sec,...'\n")
     s.push("  --sections SPEC        Analyze named spans: 'name:start_s:end_s,...'\n")
     s.push("  --stem NAME=FILE.wav   Add a stem WAV for per-stem section/masking QA (repeatable)\n")
+    s.push("  --dialogue FILE.wav    Dialogue WAV for per-interval RMS SNR check (requires --bed)\n")
+    s.push("  --bed FILE.wav         Music/foley bed WAV for per-interval RMS SNR check (requires --dialogue)\n")
+    s.push("  --min-snr-db F         Fail if any active-speech window SNR is below F dB (advisory if omitted)\n")
+    s.push("  --snr-window-ms N      Dialogue SNR sliding window length in ms (default 250)\n")
+    s.push("  --snr-hop-ms N         Dialogue SNR sliding window hop in ms (default 100)\n")
+    s.push("  --voice-gate-dbfs F    Ignore dialogue windows below F dBFS RMS (default -40)\n")
     s.push("  --chroma               Emit 12-bin normalized chroma (C..B) per section (or full audio)\n")
     s.push("  --loop                 Treat sequence as a seamless loop (audio seam and --flicker wrap)\n")
     s.push("  --loop-audio           Run detailed cyclic loop-seam QA (step, slope, RMS, xfade hint)\n")
@@ -153,6 +159,10 @@ priv struct QaCliOptions {
     audio_path: str = ""
     section_marks: Vec<SectionMark> = []
     stem_specs: Vec<(str, str)> = []
+    dialogue_path: str = ""
+    bed_path: str = ""
+    snr_opts: DialogueSnrOptions = DialogueSnrOptions {}
+    has_snr_tuning: bool = false
     want_chroma: bool = false
     want_loop_audio: bool = false
     want_seam: bool = false
@@ -185,6 +195,7 @@ priv struct QaRunResults {
     loop_rep: Option<AudioLoopReport> = .None
     cue_reps: Vec<QaCueResult> = []
     stem_reps: Vec<StemReport> = []
+    dialogue_snr: Option<DialogueSnrReport> = .None
 }
 
 /// Parses `qa` CLI arguments; returns `.None` when `-h` / `--help` is encountered.
@@ -247,6 +258,26 @@ priv fn parse_qa_args(args: Vec<str>) -> Option<QaCliOptions> fails { Error } {
             opts.section_marks = parse_qa_sections(need_arg(args, mut i, a)?)?
         } else if a == "--stem" {
             opts.stem_specs.push(parse_qa_stem_arg(need_arg(args, mut i, a)?)?)
+        } else if a == "--dialogue" {
+            opts.dialogue_path = need_arg(args, mut i, a)?
+        } else if a == "--bed" {
+            opts.bed_path = need_arg(args, mut i, a)?
+        } else if a == "--min-snr-db" {
+            let v = parse_f(need_arg(args, mut i, a)?, a)?
+            if !std.f64.is_finite(v) { fail err(ErrorKind.Cli, "--min-snr-db must be a finite number") }
+            opts.snr_opts.min_snr_db = .Some(v)
+            opts.has_snr_tuning = true
+        } else if a == "--snr-window-ms" {
+            opts.snr_opts.window_ms = parse_snr_ms_arg(need_arg(args, mut i, a)?, a)?
+            opts.has_snr_tuning = true
+        } else if a == "--snr-hop-ms" {
+            opts.snr_opts.hop_ms = parse_snr_ms_arg(need_arg(args, mut i, a)?, a)?
+            opts.has_snr_tuning = true
+        } else if a == "--voice-gate-dbfs" {
+            let v = parse_f(need_arg(args, mut i, a)?, a)?
+            if !std.f64.is_finite(v) { fail err(ErrorKind.Cli, "--voice-gate-dbfs must be a finite number") }
+            opts.snr_opts.voice_gate_dbfs = v
+            opts.has_snr_tuning = true
         } else if a == "--chroma" {
             opts.want_chroma = true
         } else if a == "--loop" {
@@ -280,8 +311,17 @@ priv fn validate_qa_options(mut opts: QaCliOptions) needs { std.sys.Fs } fails {
     if opts.frames_dir.len() > 0 {
         collect_frame_dir(opts.frames_dir, mut opts.frame_paths)?
     }
-    if opts.frame_paths.len() == 0 && opts.audio_path.len() == 0 && opts.stem_specs.len() == 0 && opts.join_pair is .None {
-        fail err(ErrorKind.Cli, "provide --frames DIR, image paths, --join A:B, --audio FILE.wav, and/or --stem NAME=FILE.wav")
+    let has_dialogue = opts.dialogue_path.len() > 0
+    let has_bed = opts.bed_path.len() > 0
+    if has_dialogue != has_bed {
+        fail err(ErrorKind.Cli, "--dialogue and --bed must be provided together")
+    }
+    if opts.has_snr_tuning && !has_dialogue {
+        fail err(ErrorKind.Cli, "--min-snr-db, --snr-window-ms, --snr-hop-ms, and --voice-gate-dbfs require --dialogue and --bed")
+    }
+    if opts.frame_paths.len() == 0 && opts.audio_path.len() == 0 && opts.stem_specs.len() == 0
+        && opts.join_pair is .None && !has_dialogue {
+        fail err(ErrorKind.Cli, "provide --frames DIR, image paths, --join A:B, --audio FILE.wav, --stem NAME=FILE.wav, and/or --dialogue/--bed")
     }
     if (opts.want_chroma || opts.want_loop_audio || opts.spec_out.len() > 0) && opts.audio_path.len() == 0 {
         fail err(ErrorKind.Cli, "--chroma, --loop-audio, and --spec-out require --audio FILE.wav")
@@ -407,6 +447,9 @@ priv fn execute_qa_checks(opts: QaCliOptions) -> QaRunResults needs { std.sys.Fs
     if opts.stem_specs.len() > 0 {
         out.stem_reps = qa_run_stems(opts)?
     }
+    if opts.dialogue_path.len() > 0 {
+        out.dialogue_snr = .Some(run_dialogue_snr_files(opts.dialogue_path, opts.bed_path, opts.snr_opts)?)
+    }
     out
 }
 
@@ -436,6 +479,7 @@ priv fn format_qa_json(opts: QaCliOptions, res: QaRunResults, passed: bool, pic_
     if opts.spec_out.len() > 0 { out.push(",\"spec_out\":${std.json.encode(opts.spec_out)}") }
     if opts.seam_wave_out.len() > 0 { out.push(",\"seam_wave_out\":${std.json.encode(opts.seam_wave_out)}") }
     if opts.cue_specs.len() > 0 { out.push(",\"cues\":${qa_cues_json(res.cue_reps.view_of())}") }
+    if res.dialogue_snr is .Some(ds) { out.push(",\"dialogue_snr\":${dialogue_snr_json(ds)}") }
     out.push("}\n")
     out
 }
@@ -464,6 +508,7 @@ priv fn write_qa_text(
     }
     if opts.want_chroma { measure_stdout("chroma: ${res.chroma_json}\n")? }
     if res.loop_rep is .Some(lr) { measure_stdout("loop_seam: ${lr.to_json()}\n")? }
+    if res.dialogue_snr is .Some(ds) { measure_stdout("${dialogue_snr_summary(ds)}\n")? }
 }
 
 priv fn run_qa_args(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, Host } {
@@ -488,7 +533,8 @@ priv fn run_qa_args(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, Hos
         }
         let loop_ok = match run.loop_rep { .Some(lr) => lr.ok, .None => true }
         let flicker_ok = match run.flicker_rep { .Some(fr) => flicker_passed(fr), .None => true }
-        let passed = pic_ok && aud_ok && loop_ok && flicker_ok
+        let snr_ok = match run.dialogue_snr { .Some(ds) => ds.passed, .None => true }
+        let passed = pic_ok && aud_ok && loop_ok && flicker_ok && snr_ok
         if opts.as_json {
             measure_stdout(format_qa_json(opts, run, passed, pic_out, aud_out))?
         } else {

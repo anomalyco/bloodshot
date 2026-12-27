@@ -1,0 +1,224 @@
+/// Hermetic tests for per-interval dialogue-over-bed SNR checks in `qa`.
+namespace bloodshot
+
+priv fn fill_sine_span(
+    mut buf: audio.Buffer,
+    start_s: f64,
+    end_s: f64,
+    freq_hz: f64,
+    rms_dbfs: f32,
+) {
+    let sr = buf.sample_rate
+    let total = buf.frames()
+    let lo = std.num.min<u64>((start_s * sr.to_f64() + 0.5).to_u64(), total)
+    let hi = std.num.min<u64>((end_s * sr.to_f64() + 0.5).to_u64(), total)
+    // Sine peak is sqrt(2) * RMS.
+    let peak = db_to_linear(rms_dbfs).to_f64() * std.f64.sqrt(2.0)
+    let w = std.f64.TAU * freq_hz / sr.to_f64()
+    for i in lo..hi {
+        let s = (peak * std.f64.sin(w * i.to_f64())).to_f32()
+        buf.samples[i * 2] = s
+        buf.samples[i * 2 + 1] = s
+    }
+}
+
+priv fn write_test_wav_f32(path: str, buf: audio.Buffer) needs { std.sys.Fs } fails { Error } {
+    let bytes = try { audio.encode_wav_f32(buf)? } catch {
+        audio.Error { detail } => fail err(ErrorKind.Audio, "encode_wav_f32 failed: $detail")
+    }
+    try { std.sys.Fs.write(path, bytes)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "write failed for '$path'")
+    }
+}
+
+priv fn write_test_mono_wav_f32(path: str, samples: [f32], sr: u32) needs { std.sys.Fs } fails { Error } {
+    let bytes = try { audio.encode_wav_mono_f32(samples, sr)? } catch {
+        audio.Error { detail } => fail err(ErrorKind.Audio, "encode_wav_mono_f32 failed: $detail")
+    }
+    try { std.sys.Fs.write(path, bytes)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "write failed for '$path'")
+    }
+}
+
+priv fn assert_clean_json(text: str) fails { std.json.Bad } {
+    assert !text.contains("NaN")
+    assert !text.contains("Inf")
+    assert !text.contains("inf")
+    assert std.json.decode<std.json.Value>(text)? is std.json.Value.Object { .. }
+}
+
+test "qa.dialogue_snr: clean dialogue over quiet bed passes (including mono voice vs stereo bed)" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("qa-snr-clean")
+        let root = "target/qa-snr-clean-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let sr = 48000u32
+        let frames = 96000u64
+        let voice = audio.Buffer.silent(sr, frames)
+        fill_sine_span(mut voice, 0.0, 2.0, 440.0, -18.0)
+        let bed = audio.Buffer.silent(sr, frames)
+        fill_sine_span(mut bed, 0.0, 2.0, 220.0, -38.0)
+
+        let rep = analyze_dialogue_snr(voice, bed, DialogueSnrOptions { min_snr_db: .Some(6.0) })?
+        assert rep.passed && rep.violations == 0 && rep.active_windows > 0
+        let .Some(min_snr) = rep.min_snr_db else { assert false; return }
+        let .Some(p10_snr) = rep.p10_snr_db else { assert false; return }
+        let .Some(med_snr) = rep.median_snr_db else { assert false; return }
+        assert (min_snr - 20.0).abs() < 0.2
+        assert (p10_snr - 20.0).abs() < 0.2
+        assert (med_snr - 20.0).abs() < 0.2
+        assert rep.worst_intervals.len() <= 5
+
+        // Mono voice WAV vs stereo bed WAV through the CLI entry point.
+        let mono: Vec<f32> = Vec.with_capacity(frames)
+        for i in 0..frames { mono.push(voice.samples[i * 2]) }
+        let vp = "$root/voice_mono.wav"
+        let bp = "$root/bed_stereo.wav"
+        write_test_mono_wav_f32(vp, mono.view_of(), sr)?
+        write_test_wav_f32(bp, bed)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc = run_qa_args(["--dialogue", vp, "--bed", bp, "--min-snr-db", "6.0", "--json"])
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert rc == 0u8
+        assert_clean_json(out)?
+        assert out.contains("\"dialogue_snr\":{")
+        assert out.contains("\"weighting\":\"rms\"")
+        assert out.contains("\"violations\":0,\"passed\":true")
+    }
+}
+
+test "qa.dialogue_snr: brief loud music spike burying 0.5s of dialogue fails while full-clip LUFS passes" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("qa-snr-spike")
+        let root = "target/qa-snr-spike-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let sr = 48000u32
+        let frames = 4 * 48000u64
+        let voice = audio.Buffer.silent(sr, frames)
+        fill_sine_span(mut voice, 0.0, 4.0, 500.0, -20.0)
+        let bed = audio.Buffer.silent(sr, frames)
+        fill_sine_span(mut bed, 0.0, 4.0, 220.0, -40.0)
+        // 0.5 s loud spike at [1.5, 2.0) burying dialogue by ~10 dB.
+        fill_sine_span(mut bed, 1.5, 2.0, 1000.0, -10.0)
+
+        // Full-clip summed mix still sits comfortably inside the default BS.1770-4 LUFS gate.
+        let mix = audio.Buffer.silent(sr, frames)
+        for i in 0..mix.samples.len() {
+            mix.samples[i] = voice.samples[i] + bed.samples[i]
+        }
+        let mix_rep = analyze_audio(mix, AudioGateConfig.default())
+        assert mix_rep.passed
+
+        let rep = analyze_dialogue_snr(voice, bed, DialogueSnrOptions { min_snr_db: .Some(6.0) })?
+        assert !rep.passed && rep.violations > 0
+        let .Some(min_snr) = rep.min_snr_db else { assert false; return }
+        let .Some(med_snr) = rep.median_snr_db else { assert false; return }
+        assert (min_snr - (-10.0)).abs() < 0.3
+        assert med_snr > 15.0
+        assert rep.worst_intervals.len() == 1
+        let w = rep.worst_intervals[0]
+        assert w.start_s >= 1.25 && w.start_s <= 1.50
+        assert w.end_s >= 2.00 && w.end_s <= 2.25
+        assert (w.snr_db - (-10.0)).abs() < 0.3
+
+        let vp = "$root/voice.wav"
+        let bp = "$root/bed.wav"
+        write_test_wav_f32(vp, voice)?
+        write_test_wav_f32(bp, bed)?
+
+        // Enforced threshold exits 1.
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_fail = run_qa_args(["--dialogue", vp.clone(), "--bed", bp.clone(), "--min-snr-db", "6.0", "--json"])
+        let out_fail = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert rc_fail == 1u8
+        assert_clean_json(out_fail)?
+        assert out_fail.contains("\"passed\":false")
+
+        // Advisory mode (no --min-snr-db) exits 0 and omits violations.
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_adv = run_qa_args(["--dialogue", vp, "--bed", bp, "--json"])
+        let out_adv = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert rc_adv == 0u8
+        assert_clean_json(out_adv)?
+        assert !out_adv.contains("\"violations\":")
+    }
+}
+
+test "qa.dialogue_snr: silent pause with loud music is ignored by the voice gate" {
+    let sr = 48000u32
+    let frames = 3 * 48000u64
+    let voice = audio.Buffer.silent(sr, frames)
+    fill_sine_span(mut voice, 0.0, 0.8, 440.0, -18.0)
+    // Pause in [0.8, 2.0); loud music sits strictly inside [1.15, 1.65) (> 250 ms from speech).
+    fill_sine_span(mut voice, 2.0, 3.0, 440.0, -18.0)
+
+    let bed = audio.Buffer.silent(sr, frames)
+    fill_sine_span(mut bed, 0.0, 3.0, 220.0, -38.0)
+    fill_sine_span(mut bed, 1.15, 1.65, 880.0, -6.0)
+
+    let rep = analyze_dialogue_snr(voice, bed, DialogueSnrOptions { min_snr_db: .Some(6.0) })?
+    assert rep.passed && rep.violations == 0 && rep.active_windows > 0
+    let .Some(min_snr) = rep.min_snr_db else { assert false; return }
+    assert min_snr > 6.0
+}
+
+test "qa.dialogue_snr: silent bed, no active speech, shorter bed, rate mismatch, and CLI validation" {
+    let sr = 48000u32
+    let frames = 48000u64
+    let voice = audio.Buffer.silent(sr, frames)
+    fill_sine_span(mut voice, 0.0, 1.0, 440.0, -18.0)
+    let silent_bed = audio.Buffer.silent(sr, frames)
+
+    // Exact digital-zero bed -> bed_db is null, snr_db clamped to 120.0, zero NaN/Inf.
+    let rep_silent = analyze_dialogue_snr(voice, silent_bed, DialogueSnrOptions { min_snr_db: .Some(6.0) })?
+    assert rep_silent.passed && rep_silent.violations == 0 && rep_silent.active_windows > 0
+    assert rep_silent.min_snr_db is .Some(m) && m == 120.0
+    assert rep_silent.worst_intervals[0].bed_db is .None
+    let js_silent = dialogue_snr_json(rep_silent)
+    assert_clean_json(js_silent)?
+    assert js_silent.contains("\"bed_db\":null")
+    assert js_silent.contains("\"snr_db\":120.00")
+
+    // Shorter bed stem is zero-padded cleanly.
+    let short_bed = audio.Buffer.silent(sr, 12000u64)
+    fill_sine_span(mut short_bed, 0.0, 0.25, 220.0, -38.0)
+    let rep_short = analyze_dialogue_snr(voice, short_bed, DialogueSnrOptions { min_snr_db: .Some(6.0) })?
+    assert rep_short.passed && rep_short.active_windows > 0
+    assert_clean_json(dialogue_snr_json(rep_short))?
+
+    // No active speech -> active_windows 0, clean pass with note.
+    let quiet_voice = audio.Buffer.silent(sr, frames)
+    let rep_empty = analyze_dialogue_snr(quiet_voice, silent_bed, DialogueSnrOptions { min_snr_db: .Some(6.0) })?
+    assert rep_empty.active_windows == 0 && rep_empty.passed && rep_empty.violations == 0
+    assert rep_empty.min_snr_db is .None && rep_empty.p10_snr_db is .None && rep_empty.median_snr_db is .None
+    let js_empty = dialogue_snr_json(rep_empty)
+    assert_clean_json(js_empty)?
+    assert js_empty.contains("\"note\":\"no active speech above voice gate\"")
+    assert dialogue_snr_summary(rep_empty).contains("active_windows=0")
+
+    // Mismatched sample rates are rejected clearly.
+    let bed_24k = audio.Buffer.silent(24000u32, 24000u64)
+    let mismatch = try {
+        let _ = analyze_dialogue_snr(voice, bed_24k, DialogueSnrOptions {})?
+        false
+    } catch {
+        Error { kind: ErrorKind.Verify, detail } => detail.contains("48000") && detail.contains("24000")
+        e => fail e
+    }
+    assert mismatch
+
+    // CLI argument validation.
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, Host } {
+        assert run_qa_args(["--dialogue", "a.wav"]) == 2u8
+        assert run_qa_args(["--bed", "b.wav"]) == 2u8
+        assert run_qa_args(["--min-snr-db", "6.0"]) == 2u8
+        assert run_qa_args(["--dialogue", "a.wav", "--bed", "b.wav", "--snr-window-ms", "0"]) == 2u8
+        assert run_qa_args(["--dialogue", "a.wav", "--bed", "b.wav", "--snr-hop-ms", "abc"]) == 2u8
+    }
+}

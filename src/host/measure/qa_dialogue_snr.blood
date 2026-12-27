@@ -1,0 +1,333 @@
+/// Per-interval dialogue-over-bed SNR check for `qa` (`--dialogue`, `--bed`, `--min-snr-db`,
+/// `--snr-window-ms`, `--snr-hop-ms`, `--voice-gate-dbfs`). Measures phase-independent stereo
+/// RMS in dBFS over sliding windows on active speech (`voice_db >= voice_gate_dbfs`) so brief
+/// music or foley spikes that bury spoken words are surfaced even when full-clip LUFS passes.
+namespace bloodshot
+
+priv const DIALOGUE_SNR_SILENCE_RMS: f64 = 1.0e-12
+priv const DIALOGUE_SNR_CLAMP_DB: f64 = 120.0
+priv const DIALOGUE_SNR_MAX_WORST: u64 = 5
+priv const DIALOGUE_SNR_MAX_MS: u64 = 60_000
+
+@derive(Copy)
+priv struct DialogueSnrOptions {
+    priv window_ms: u64 = 250
+    priv hop_ms: u64 = 100
+    priv voice_gate_dbfs: f64 = -40.0
+    priv min_snr_db: Option<f64> = .None
+}
+
+@derive(Copy)
+priv struct DialogueSnrInterval {
+    priv start_s: f64
+    priv end_s: f64
+    priv voice_db: f64
+    priv bed_db: Option<f64>
+    priv snr_db: f64
+}
+
+priv struct DialogueSnrReport {
+    priv sample_rate: u32
+    priv window_ms: u64
+    priv hop_ms: u64
+    priv voice_gate_dbfs: f64
+    priv active_windows: u64
+    priv min_snr_db: Option<f64>
+    priv p10_snr_db: Option<f64>
+    priv median_snr_db: Option<f64>
+    priv worst_intervals: Vec<DialogueSnrInterval>
+    priv threshold_db: Option<f64>
+    priv violations: u64
+    priv passed: bool
+}
+
+priv fn parse_snr_ms_arg(raw: str, flag: str) -> u64 fails { Error } {
+    let t = raw.trim()
+    let v = try { std.num.parse_u64(t)? } catch {
+        std.Malformed { .. } => fail err(ErrorKind.Cli, "invalid $flag '$raw': expected integer milliseconds")
+        std.Overflow { .. } => fail err(ErrorKind.Cli, "invalid $flag '$raw': value out of range")
+    }
+    if v == 0 || v > DIALOGUE_SNR_MAX_MS {
+        fail err(ErrorKind.Cli, "$flag must be in 1..=$DIALOGUE_SNR_MAX_MS")
+    }
+    v
+}
+
+/// Phase-independent stereo RMS over `[start_f, end_f)`, treating frames past the end of `samples`
+/// as silence so a shorter bed stem does not inflate its window RMS.
+priv fn padded_window_rms(samples: [f32], start_f: u64, end_f: u64) -> f64 {
+    if end_f <= start_f { return 0.0 }
+    let total = samples.len() / 2
+    if start_f >= total { return 0.0 }
+    if end_f <= total { return measure_rms_f64(samples, start_f, end_f) }
+    let partial = measure_rms_f64(samples, start_f, total)
+    partial * std.f64.sqrt((total - start_f).to_f64() / (end_f - start_f).to_f64())
+}
+
+priv fn compare_f64_asc(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn compare_interval_worst(a: DialogueSnrInterval, b: DialogueSnrInterval) -> Ordering {
+    if a.snr_db < b.snr_db { return .Less }
+    if a.snr_db > b.snr_db { return .Greater }
+    compare_f64_asc(a.start_s, b.start_s)
+}
+
+priv fn sorted_quantile(sorted: [f64], q: f64) -> f64 {
+    let n = sorted.len()
+    if n == 0 { return 0.0 }
+    if n == 1 { return sorted[0] }
+    let pos = q * (n - 1).to_f64()
+    let lo = std.f64.floor(pos).to_u64()
+    let hi = std.num.min<u64>(lo + 1, n - 1)
+    let frac = pos - lo.to_f64()
+    sorted[lo] + (sorted[hi] - sorted[lo]) * frac
+}
+
+priv fn select_worst_intervals(
+    active: [DialogueSnrInterval],
+    threshold_db: Option<f64>,
+) -> Vec<DialogueSnrInterval> {
+    if active.len() == 0 { return [] }
+    if threshold_db is .Some(limit) {
+        // Merge overlapping/contiguous violating windows so one buried phrase is one span.
+        let merged: Vec<DialogueSnrInterval> = []
+        for i in 0..active.len() {
+            let w = active[i]
+            if w.snr_db >= limit { continue }
+            if merged.len() > 0 {
+                let last_idx = merged.len() - 1
+                let cur = merged[last_idx]
+                if w.start_s <= cur.end_s + 1.0e-9 {
+                    let end_s = if w.end_s > cur.end_s { w.end_s } else { cur.end_s }
+                    let worse = w.snr_db < cur.snr_db
+                    merged[last_idx] = DialogueSnrInterval {
+                        start_s: cur.start_s
+                        end_s
+                        voice_db: if worse { w.voice_db } else { cur.voice_db }
+                        bed_db: if worse { w.bed_db } else { cur.bed_db }
+                        snr_db: if worse { w.snr_db } else { cur.snr_db }
+                    }
+                    continue
+                }
+            }
+            merged.push(w)
+        }
+        if merged.len() > 0 {
+            merged.sort_by(compare_interval_worst)
+            let keep = std.num.min<u64>(merged.len(), DIALOGUE_SNR_MAX_WORST)
+            return merged.slice(0, keep)
+        }
+    }
+    // Advisory mode or zero violations: report top worst non-overlapping active windows.
+    let ranked: Vec<DialogueSnrInterval> = Vec.with_capacity(active.len())
+    for i in 0..active.len() { ranked.push(active[i]) }
+    ranked.sort_by(compare_interval_worst)
+    let picked: Vec<DialogueSnrInterval> = []
+    for i in 0..ranked.len() {
+        if picked.len() >= DIALOGUE_SNR_MAX_WORST { break }
+        let cand = ranked[i]
+        let overlaps = for j in 0..picked.len() {
+            let p = picked[j]
+            if cand.start_s < p.end_s && p.start_s < cand.end_s {
+                break true
+            }
+        } else { false }
+        if !overlaps { picked.push(cand) }
+    }
+    picked
+}
+
+priv fn push_snr_window(
+    voice: [f32],
+    bed: [f32],
+    sr: u32,
+    start_f: u64,
+    end_f: u64,
+    gate_dbfs: f64,
+    mut active: Vec<DialogueSnrInterval>,
+) {
+    let voice_rms = padded_window_rms(voice, start_f, end_f)
+    if voice_rms <= DIALOGUE_SNR_SILENCE_RMS { return }
+    let voice_db = 20.0 * std.f64.log10(voice_rms)
+    if !std.f64.is_finite(voice_db) || voice_db < gate_dbfs { return }
+    let bed_rms = padded_window_rms(bed, start_f, end_f)
+    let (bed_db, snr_db): (Option<f64>, f64) = if bed_rms <= DIALOGUE_SNR_SILENCE_RMS {
+        (Option.None, DIALOGUE_SNR_CLAMP_DB)
+    } else {
+        let bdb = 20.0 * std.f64.log10(bed_rms)
+        let diff = std.num.clamp<f64>(voice_db - bdb, -DIALOGUE_SNR_CLAMP_DB, DIALOGUE_SNR_CLAMP_DB)
+        (Option.Some(bdb), diff)
+    }
+    let sr_f = sr.to_f64()
+    active.push(DialogueSnrInterval {
+        start_s: start_f.to_f64() / sr_f
+        end_s: end_f.to_f64() / sr_f
+        voice_db
+        bed_db
+        snr_db
+    })
+}
+
+priv fn analyze_dialogue_snr(
+    voice: audio.Buffer,
+    bed: audio.Buffer,
+    options: DialogueSnrOptions,
+) -> DialogueSnrReport fails { Error } {
+    let voice_sr = if voice.sample_rate == 0u32 { audio.SR } else { voice.sample_rate }
+    let bed_sr = if bed.sample_rate == 0u32 { audio.SR } else { bed.sample_rate }
+    if voice_sr != bed_sr {
+        fail err(ErrorKind.Verify, "dialogue is ${voice_sr} Hz but bed is ${bed_sr} Hz; sample rates must match")
+    }
+    if !voice.all_finite() {
+        fail err(ErrorKind.Verify, "dialogue WAV contains non-finite samples")
+    }
+    if !bed.all_finite() {
+        fail err(ErrorKind.Verify, "bed WAV contains non-finite samples")
+    }
+    if options.window_ms == 0 || options.hop_ms == 0 {
+        fail err(ErrorKind.Cli, "--snr-window-ms and --snr-hop-ms must be >= 1")
+    }
+
+    let voice_frames = voice.frames()
+    let win_frames = std.num.max<u64>(1, (voice_sr.to_u64() * options.window_ms + 500) / 1000)
+    let hop_frames = std.num.max<u64>(1, (voice_sr.to_u64() * options.hop_ms + 500) / 1000)
+    let vs = voice.samples.view_of()
+    let bs = bed.samples.view_of()
+    let active: Vec<DialogueSnrInterval> = []
+
+    if voice_frames > 0 && voice_frames < win_frames {
+        push_snr_window(vs, bs, voice_sr, 0, voice_frames, options.voice_gate_dbfs, mut active)
+    } else if voice_frames >= win_frames {
+        let start_f: u64 = 0
+        let last_end: u64 = 0
+        while start_f + win_frames <= voice_frames {
+            let end_f = start_f + win_frames
+            push_snr_window(vs, bs, voice_sr, start_f, end_f, options.voice_gate_dbfs, mut active)
+            last_end = end_f
+            start_f += hop_frames
+        }
+        if last_end < voice_frames {
+            push_snr_window(vs, bs, voice_sr, voice_frames - win_frames, voice_frames, options.voice_gate_dbfs, mut active)
+        }
+    }
+
+    let count = active.len()
+    if count == 0 {
+        return DialogueSnrReport {
+            sample_rate: voice_sr
+            window_ms: options.window_ms
+            hop_ms: options.hop_ms
+            voice_gate_dbfs: options.voice_gate_dbfs
+            active_windows: 0
+            min_snr_db: .None
+            p10_snr_db: .None
+            median_snr_db: .None
+            worst_intervals: []
+            threshold_db: options.min_snr_db
+            violations: 0
+            passed: true
+        }
+    }
+
+    let snrs: Vec<f64> = Vec.with_capacity(count)
+    let violations: u64 = 0
+    for i in 0..count {
+        let v = active[i].snr_db
+        snrs.push(v)
+        if options.min_snr_db is .Some(limit) && v < limit {
+            violations += 1
+        }
+    }
+    snrs.sort_by(compare_f64_asc)
+    let worst = select_worst_intervals(active.view_of(), options.min_snr_db)
+    let passed = match options.min_snr_db {
+        .Some(_) => violations == 0
+        .None => true
+    }
+    DialogueSnrReport {
+        sample_rate: voice_sr
+        window_ms: options.window_ms
+        hop_ms: options.hop_ms
+        voice_gate_dbfs: options.voice_gate_dbfs
+        active_windows: count
+        min_snr_db: .Some(snrs[0])
+        p10_snr_db: .Some(sorted_quantile(snrs.view_of(), 0.10))
+        median_snr_db: .Some(sorted_quantile(snrs.view_of(), 0.50))
+        worst_intervals: move worst
+        threshold_db: options.min_snr_db
+        violations
+        passed
+    }
+}
+
+priv fn run_dialogue_snr_files(
+    dialogue_path: str,
+    bed_path: str,
+    options: DialogueSnrOptions,
+) -> DialogueSnrReport needs { std.sys.Fs } fails { Error } {
+    let voice = read_wav(dialogue_path)?
+    let bed = read_wav(bed_path)?
+    analyze_dialogue_snr(voice, bed, options)?
+}
+
+priv fn format_opt_db_json(val: Option<f64>) -> str {
+    match val {
+        .Some(v) => ff(v, 2u32)
+        .None => "null"
+    }
+}
+
+priv fn dialogue_snr_json(rep: DialogueSnrReport) -> str {
+    let s: str = "{\"weighting\":\"rms\""
+    s.push(",\"sample_rate\":${rep.sample_rate}")
+    s.push(",\"window_ms\":${rep.window_ms}")
+    s.push(",\"hop_ms\":${rep.hop_ms}")
+    s.push(",\"voice_gate_dbfs\":${ff(rep.voice_gate_dbfs, 2u32)}")
+    s.push(",\"active_windows\":${rep.active_windows}")
+    s.push(",\"min_snr_db\":${format_opt_db_json(rep.min_snr_db)}")
+    s.push(",\"p10_snr_db\":${format_opt_db_json(rep.p10_snr_db)}")
+    s.push(",\"median_snr_db\":${format_opt_db_json(rep.median_snr_db)}")
+    s.push(",\"worst_intervals\":[")
+    for i in 0..rep.worst_intervals.len() {
+        if i > 0 { s.push(",") }
+        let w = rep.worst_intervals[i]
+        s.push("{\"start_s\":${ff(w.start_s, 3u32)},\"end_s\":${ff(w.end_s, 3u32)}")
+        s.push(",\"voice_db\":${ff(w.voice_db, 2u32)}")
+        s.push(",\"bed_db\":${format_opt_db_json(w.bed_db)}")
+        s.push(",\"snr_db\":${ff(w.snr_db, 2u32)}}")
+    }
+    s.push("]")
+    if rep.active_windows == 0 {
+        s.push(",\"note\":\"no active speech above voice gate\"")
+    }
+    if rep.threshold_db is .Some(limit) {
+        s.push(",\"threshold_db\":${ff(limit, 2u32)},\"violations\":${rep.violations},\"passed\":${rep.passed}")
+    }
+    s.push("}")
+    s
+}
+
+priv fn dialogue_snr_summary(rep: DialogueSnrReport) -> str {
+    if rep.active_windows == 0 {
+        return "dialogue_snr (rms): active_windows=0 (no active speech above ${ff(rep.voice_gate_dbfs, 1u32)} dBFS)"
+    }
+    let min_s = format_opt_db_json(rep.min_snr_db)
+    let p10_s = format_opt_db_json(rep.p10_snr_db)
+    let med_s = format_opt_db_json(rep.median_snr_db)
+    let s: str = "dialogue_snr (rms): active_windows=${rep.active_windows} min=${min_s}dB p10=${p10_s}dB median=${med_s}dB"
+    if rep.threshold_db is .Some(limit) {
+        let status = if rep.passed { "PASS" } else { "FAIL" }
+        s.push(" threshold=${ff(limit, 1u32)}dB violations=${rep.violations} $status")
+    }
+    if rep.worst_intervals.len() > 0 {
+        let w = rep.worst_intervals[0]
+        let bed_s = match w.bed_db {
+            .Some(b) => "${ff(b, 2u32)}dBFS"
+            .None => "-inf"
+        }
+        s.push(" worst=[${ff(w.start_s, 3u32)}..${ff(w.end_s, 3u32)}s] voice=${ff(w.voice_db, 2u32)}dBFS bed=$bed_s snr=${ff(w.snr_db, 2u32)}dB")
+    }
+    s
+}
