@@ -250,8 +250,197 @@ check_portable_c() {
         ;;
     esac
   done <<< "$stats"
+  check_portable_c_exports linux || bad=1
+  check_portable_c_exports windows || bad=1
   [[ $bad -eq 0 ]] || return 1
-  echo "c: $count files under src/linux, src/win, and src/gpu, largest $largest lines; every .c is in c_sources"
+  echo "c: $count files under src/linux, src/win, and src/gpu, largest $largest lines;" \
+    "every .c is in c_sources; bloodshot_* exports match Linux and Windows externs 1:1"
+}
+
+# Verify that a portable platform's compiled c_sources (plus transitive local #includes under
+# src/{linux,win,mac}/, honoring direct _WIN32 preprocessor guards) define bloodshot_* symbols
+# 1:1 against Blood's platform-applicable extern declarations, with no duplicates.
+check_portable_c_exports() {
+  local plat="$1" is_win=0 bad=0 exp_tmp ext_tmp dupes only_c only_b
+  [[ "$plat" == "windows" ]] && is_win=1
+  exp_tmp="$(mktemp)"
+  ext_tmp="$(mktemp)"
+  (cd "$ROOT" && LC_ALL=C awk -v plat="$plat" -v is_win="$is_win" '
+    function norm(p,   n, parts, out, k, i, res) {
+      n = split(p, parts, "/")
+      k = 0
+      for (i = 1; i <= n; i++) {
+        if (parts[i] == "" || parts[i] == ".") continue
+        if (parts[i] == ".." && k > 0 && out[k] != "..") { k--; continue }
+        out[++k] = parts[i]
+      }
+      res = out[1]
+      for (i = 2; i <= k; i++) res = res "/" out[i]
+      return res
+    }
+    function dirname(p,   d) {
+      d = p; sub(/\/[^\/]*$/, "", d)
+      return (d == p) ? "." : d
+    }
+    function emit_def(s,   m) {
+      if (s ~ /^[[:space:]]*(static|extern|typedef)([^A-Za-z0-9_]|$)/) return
+      if (match(s, /bloodshot_[A-Za-z0-9_]+[[:space:]]*\(/)) {
+        m = substr(s, RSTART, RLENGTH)
+        sub(/[[:space:]]*\($/, "", m)
+        print m
+      }
+    }
+    function scan_file(path,   line, dir, inc, sp, parent, known, taken, cur_on, in_def, buf, cond, val, in_blk, p, q, rest, prev_static) {
+      if (path in visited) return
+      visited[path] = 1
+      dir = dirname(path)
+      sp = 0; cur_on = 1; in_def = 0; buf = ""; in_blk = 0; prev_static = 0
+      while ((getline line < path) > 0) {
+        sub(/\r$/, "", line)
+        if (in_blk) {
+          p = index(line, "*/")
+          if (p == 0) continue
+          line = substr(line, p + 2)
+          in_blk = 0
+        }
+        while ((p = index(line, "/*")) > 0) {
+          rest = substr(line, p + 2)
+          q = index(rest, "*/")
+          if (q > 0) {
+            line = substr(line, 1, p - 1) " " substr(rest, q + 2)
+          } else {
+            line = substr(line, 1, p - 1)
+            in_blk = 1
+            break
+          }
+        }
+        sub(/\/\/.*/, "", line)
+        if (line ~ /^[[:space:]]*#[[:space:]]*(ifdef|ifndef|if)([^A-Za-z0-9_]|$)/) {
+          sp++
+          parent[sp] = cur_on
+          cond = line
+          sub(/^[[:space:]]*#[[:space:]]*/, "", cond)
+          val = -1
+          if (cond ~ /^ifdef[[:space:]]+_WIN32[[:space:]]*$/ || cond ~ /^if[[:space:]]+defined[[:space:]]*\(?[[:space:]]*_WIN32[[:space:]]*\)?[[:space:]]*$/) {
+            val = is_win
+          } else if (cond ~ /^ifndef[[:space:]]+_WIN32[[:space:]]*$/ || cond ~ /^if[[:space:]]+![[:space:]]*defined[[:space:]]*\(?[[:space:]]*_WIN32[[:space:]]*\)?[[:space:]]*$/) {
+            val = 1 - is_win
+          }
+          known[sp] = (val >= 0) ? 1 : 0
+          if (val >= 0) {
+            cur_on = (parent[sp] && val) ? 1 : 0
+            taken[sp] = val
+          } else {
+            cur_on = parent[sp]
+            taken[sp] = 0
+          }
+          continue
+        }
+        if (line ~ /^[[:space:]]*#[[:space:]]*else([^A-Za-z0-9_]|$)/) {
+          if (sp > 0 && known[sp]) {
+            cur_on = (parent[sp] && !taken[sp]) ? 1 : 0
+            taken[sp] = 1
+          }
+          continue
+        }
+        if (line ~ /^[[:space:]]*#[[:space:]]*elif([^A-Za-z0-9_]|$)/) {
+          if (sp > 0 && known[sp] && taken[sp]) cur_on = 0
+          continue
+        }
+        if (line ~ /^[[:space:]]*#[[:space:]]*endif([^A-Za-z0-9_]|$)/) {
+          if (sp > 0) { cur_on = parent[sp]; sp-- }
+          continue
+        }
+        if (!cur_on) continue
+        if (line ~ /^[[:space:]]*#[[:space:]]*include[[:space:]]*"[^"]+"/) {
+          inc = line
+          sub(/.*#[[:space:]]*include[[:space:]]*"/, "", inc)
+          sub(/".*/, "", inc)
+          if (inc ~ /\.(h|c|m)$/) {
+            inc = norm(dir "/" inc)
+            if (index(inc, "/vendor/") == 0 && (index(inc, "src/linux/") == 1 || index(inc, "src/win/") == 1 || index(inc, "src/mac/") == 1)) {
+              queue[++qn] = inc
+            }
+          }
+          continue
+        }
+        if (in_def) {
+          buf = buf " " line
+          if (line ~ /\{/) { emit_def(buf); in_def = 0; buf = "" }
+          else if (line ~ /;/) { in_def = 0; buf = "" }
+          continue
+        }
+        if (line ~ /^([A-Za-z_][A-Za-z0-9_ *]*[ *])?bloodshot_[A-Za-z0-9_]+[[:space:]]*\(/) {
+          if (line ~ /^(static|extern|typedef|return|if|while|for)([^A-Za-z0-9_]|$)/ || (line ~ /^bloodshot_/ && prev_static)) {
+            prev_static = 0
+            continue
+          }
+          prev_static = 0
+          if (line ~ /\{/) { emit_def(line) }
+          else if (line ~ /;/) { continue }
+          else { buf = line; in_def = 1 }
+          continue
+        }
+        if (line !~ /^[[:space:]]*$/) {
+          prev_static = (line ~ /^(static|extern|typedef)([^A-Za-z0-9_]|$)/) ? 1 : 0
+        }
+      }
+      close(path)
+    }
+    $0 ~ "^[[:space:]]*" plat ":[[:space:]]*Link[[:space:]]*\\{" { in_p = 1; next }
+    in_p && /c_sources:[[:space:]]*\[/ { in_c = 1 }
+    in_p && in_c {
+      line = $0
+      while (match(line, /"[^"]+\.c"/)) {
+        queue[++qn] = "src/" substr(line, RSTART + 1, RLENGTH - 2)
+        line = substr(line, RSTART + RLENGTH)
+      }
+      if ($0 ~ /\]/) { in_c = 0; in_p = 0 }
+    }
+    END {
+      for (qi = 1; qi <= qn; qi++) scan_file(queue[qi])
+    }
+  ' src/package.blood) | LC_ALL=C sort > "$exp_tmp"
+  find "$ROOT/src" -type f -name '*.blood' -print0 | LC_ALL=C sort -z | xargs -0 env LC_ALL=C awk -v plat="$plat" '
+    FNR == 1 { pending_target = "" }
+    {
+      if (match($0, /@target\(os[[:space:]]*[:=][[:space:]]*"[a-z]+"\)/)) {
+        t = substr($0, RSTART, RLENGTH)
+        match(t, /"[a-z]+"/)
+        pending_target = substr(t, RSTART + 1, RLENGTH - 2)
+        next
+      }
+      if (index($0, "\"bloodshot_") > 0) {
+        if (pending_target == "" || pending_target == plat) {
+          line = $0
+          while (match(line, /"bloodshot_[A-Za-z0-9_]+"/)) {
+            print substr(line, RSTART + 1, RLENGTH - 2)
+            line = substr(line, RSTART + RLENGTH)
+          }
+        }
+        pending_target = ""
+      } else if ($0 ~ /\{/ || $0 ~ /;/) {
+        pending_target = ""
+      }
+    }
+  ' | LC_ALL=C sort -u > "$ext_tmp"
+  dupes="$(LC_ALL=C uniq -d "$exp_tmp" | tr '\n' ' ')"
+  only_c="$(LC_ALL=C comm -23 <(LC_ALL=C sort -u "$exp_tmp") "$ext_tmp" | tr '\n' ' ')"
+  only_b="$(LC_ALL=C comm -13 <(LC_ALL=C sort -u "$exp_tmp") "$ext_tmp" | tr '\n' ' ')"
+  rm -f "$exp_tmp" "$ext_tmp"
+  if [[ -n "$dupes" ]]; then
+    echo "c ($plat): duplicate bloodshot_* definition: ${dupes% }" >&2
+    bad=1
+  fi
+  if [[ -n "$only_c" ]]; then
+    echo "c ($plat): bloodshot_* definition without $plat Blood extern: ${only_c% }" >&2
+    bad=1
+  fi
+  if [[ -n "$only_b" ]]; then
+    echo "c ($plat): $plat Blood extern without bloodshot_* definition: ${only_b% }" >&2
+    bad=1
+  fi
+  [[ $bad -eq 0 ]]
 }
 
 # Non-vendor shader/include fragments (.metal.inc, .wgsl.inc, .hlsl.inc) stay bounded.
@@ -357,6 +546,8 @@ check_batch_docs() {
 #      CUSTOM_MSL_PREAMBLE).
 #  (b) Bool-indexed pipeline lookup: a deforming traversal (BsDeform == 2) must index
 #      shoot/seedDI by bs_traversal(frame), never by frame->transforms != nil (0/1).
+#  (c) Raw waitUntilCompleted: every Metal command-buffer wait in src/mac/ must go through
+#      bs_metal_wait in src/mac/metal_shared.m so GPU errors and timeouts are checked.
 check_hygiene() {
   local bad=0 hits rc
   local grep_cmd=(grep -rnE)
@@ -383,14 +574,28 @@ check_hygiene() {
     echo "hygiene: grep failed (exit $rc) while checking bool-indexed pipeline lookup" >&2
     bad=1
   fi
+  hits="$(cd "$ROOT" && "${grep_cmd[@]}" 'waitUntilCompleted' src/mac 2>&1)" && rc=0 || rc=$?
+  if [[ $rc -eq 0 ]]; then
+    hits="$(printf '%s\n' "$hits" | grep -v '^src/mac/metal_shared\.m:' || true)"
+    if [[ -n "$hits" ]]; then
+      printf '%s\n' "$hits" >&2
+      echo "hygiene: raw waitUntilCompleted outside src/mac/metal_shared.m; call bs_metal_wait instead" >&2
+      bad=1
+    fi
+  elif [[ $rc -ne 1 ]]; then
+    printf '%s\n' "$hits" >&2
+    echo "hygiene: grep failed (exit $rc) while checking waitUntilCompleted" >&2
+    bad=1
+  fi
   [[ $bad -eq 0 ]] || return 1
-  echo "hygiene: no shifted-IGN dither or bool-indexed traversal pipeline lookup"
+  echo "hygiene: no shifted-IGN dither, bool-indexed traversal pipeline lookup, or raw waitUntilCompleted"
 }
 
-# Engine Blood files stay small: < 750 lines outside tests, < 800 in all. Films are exempt.
+# Engine and tools Blood files stay small: < 750 lines outside tests, < 800 in all. Films are exempt.
 check_engine_sizes() {
   local size_bad=0
-  find "$ROOT/src" -type f -name '*.blood' -not -path "$ROOT/src/examples/*" -print0 \
+  find "$ROOT/src" "$ROOT/tools" -type f -name '*.blood' \
+    -not -path "$ROOT/src/examples/*" -not -path '*/target/*' -not -path '*/.blood/*' -print0 \
     | LC_ALL=C sort -z \
     | xargs -0 env LC_ALL=C ROOT_PREFIX="$ROOT/" awk '
       function flush(   rel) {
@@ -420,7 +625,7 @@ check_engine_sizes() {
       }
     ' >&2 || size_bad=1
   [[ $size_bad -eq 0 ]] || return 1
-  echo "size: every engine file is inside its budget"
+  echo "size: every engine and tools file is inside its budget"
 }
 
 # Compile and run the standalone C23 regression harnesses for src/linux/stamps.c, routes.h and
@@ -488,17 +693,17 @@ check_vendor_ui() {
 # Pass `step` as the first argument to emit section headers; defaults to a no-op.
 check_sizes_and_hygiene() {
   local banner="${1:-:}"
-  "$banner" "engine file sizes (< 750 lines outside tests, < 800 in all)"
+  "$banner" "engine and tools file sizes (< 750 lines outside tests, < 800 in all)"
   check_engine_sizes
   "$banner" "Obj-C file sizes (src/mac, at most 750 lines each)"
   check_objc
-  "$banner" "C and GPU header sizes (src/linux, src/win, src/gpu, at most 750 lines each)"
+  "$banner" "C and GPU header sizes and exports (src/linux, src/win, src/gpu, at most 750 lines each)"
   check_portable_c
   "$banner" "shader include sizes (non-vendor src/**/*.inc, at most 750 lines each)"
   check_shader_incs
   "$banner" "vendored pkg/ui headers (byte-identical to pkg/ui when present)"
   check_vendor_ui
-  "$banner" "hygiene guards (shifted-IGN dither, bool-indexed pipeline lookup)"
+  "$banner" "hygiene guards (shifted-IGN dither, bool-indexed pipeline lookup, raw waitUntilCompleted)"
   check_hygiene
   "$banner" "Linux stamps/routes C23 regression tests (stamps.c, routes.h, isolation.h)"
   check_linux_stamps_routes_c
