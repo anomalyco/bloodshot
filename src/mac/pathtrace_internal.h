@@ -100,7 +100,7 @@ typedef struct {
     NSData *objectsData, *cloudsData, *xformsData;
     BsSphereHeader header;
     uint32_t totalCount, cloudCount, unionMask;
-    bool mixedMask, anyTransform, hasExt;
+    bool mixedMask, anyTransform, hasExt, hasRot;
 } BsSpheres;
 
 typedef struct {

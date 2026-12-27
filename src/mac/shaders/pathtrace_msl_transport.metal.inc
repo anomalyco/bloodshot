@@ -584,7 +584,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         // The first two bounces never play roulette, so its number is free to pick a thread there.
         float yarn=depth<2u ? bs.w : uniform01(randomKey^0x2f6e2b1du);
 #if SPECIALIZE
-        Surface surf=sphereHit ? sphere_surface(o,sphereOutN,v,width,sphere_tint(scene.spheres,hit.primitive_id)) :
+        Surface surf=sphereHit ? sphere_surface(o,bank,scene.spheres,hit.primitive_id,sphereOutN,v,width,foot) :
                      filtered_surface(o,vertices+o.span.x,indices+o.span.z+3*hit.primitive_id,
                                       bank,hit.triangle_barycentric_coord,v,time,width,foot,allowPom,yarn);
 #else

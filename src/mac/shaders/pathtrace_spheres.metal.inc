@@ -8,6 +8,8 @@
 //   When (header.flags & 2u) != 0u (optional 32-byte extended sidecar):
 //   [totalSpheres + prim * 2 + 0]                 : float4(vel.xyz, stretch)
 //   [totalSpheres + prim * 2 + 1]                 : float4(axis.xyz, as_float(tint_rgba8))
+//   When (header.flags & 4u) != 0u (optional 16-byte orientation sidecar):
+//   [totalSpheres * (hasExt ? 3 : 1) + prim]      : float4(qx, qy, qz, qw) unit quat
 // `vel` is world-space displacement across the shutter interval t in [0, 1],
 // centered at mid-shutter: c(t) = c0 + vel * (t - 0.5). `axis` is unit-length.
 // --- CORE ---
@@ -23,7 +25,7 @@ struct SphereHeader {
     uint cloudCount;
     uint unionMask;
     uint objectBase;
-    uint flags; // bit 0: differing visibility masks; bit 1: extended sidecar present
+    uint flags; // bit 0: differing visibility masks; bit 1: ext sidecar; bit 2: rotation sidecar
     uint pad0, pad1, pad2;
 };
 
@@ -230,25 +232,169 @@ static inline float3 sphere_tint(SphereScene s, uint prim) {
 #endif
 // --- SURFACE ---
 #if SPECIALIZE
-static inline Surface sphere_surface(device const Object &o, float3 outwardN, float3 view, float pitch, float3 tint) {
+static inline float3 sphere_quat_rot(float4 q, float3 v) {
+    float3 t = 2.0f * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+static inline Surface sphere_surface(device const Object &o, device const MapBank &bank,
+                                     SphereScene s, uint prim, float3 outwardN,
+                                     float3 view, float pitch, Footprint foot) {
     bool front = dot(outwardN, view) >= 0.0f;
     float3 n = front ? outwardN : -outwardN;
-    float3 t = basis_x(n);
-    Frame f = Frame{n, t, cross(n, t)};
+    float3 tint = sphere_tint(s, prim);
+    bool hasRot = (s.header.flags & 4u) != 0u;
+    bool anyMap = has_maps && (any(o.maps.xyz > 0.0f) || any(o.pbr.xyz > 0.0f) ||
+                               o.scatter.w > 0.0f || o.aux_maps.x > 0.0f || o.aux_maps.y > 0.0f);
+    if (!hasRot && !anyMap) {
+        float3 t = basis_x(n);
+        Frame f = Frame{n, t, cross(n, t)};
+        return Surface{
+            f, f,
+            saturate(o.base.rgb * tint),
+            saturate(o.base.w),
+            saturate(o.optic.y),
+            front,
+            saturate(o.x.w),
+            1.0f,
+            n,
+            o.emit.w,
+            o.emit.rgb,
+            pitch,
+            n,
+            float2(1.0f, 0.0f),
+            float2(0.0f),
+            {},
+            o.finish.x
+        };
+    }
+
+    // Map outward world normal into cloud-local space, then sphere-local space via conj(q).
+    float invScale = rsqrt(max(dot(o.x.xyz, o.x.xyz), 1.0e-12f));
+    float3 ux = o.x.xyz * invScale, uy = o.y.xyz * invScale, uz = o.z.xyz * invScale;
+    float3 nCloud = float3(dot(ux, outwardN), dot(uy, outwardN), dot(uz, outwardN));
+    float4 q = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    if (hasRot) {
+        uint ro = s.header.totalSpheres * (((s.header.flags & 2u) != 0u) ? 3u : 1u) + prim;
+        q = s.spheres[ro];
+    }
+    float3 nl = hasRot ? sphere_quat_rot(float4(-q.xyz, q.w), nCloud) : nCloud;
+
+    // Equirectangular frame matching Mesh3D.sphere (lathe): x = cos(a), z = -sin(a),
+    // u = a / (2*pi) (+X -> 0, -Z -> 0.25, -X -> 0.5, +Z -> 0.75), v = 1 - acos(y) / pi.
+    float r2 = nl.x * nl.x + nl.z * nl.z;
+    float sinTheta = sqrt(r2);
+    float3 tLocal = r2 > 1.0e-12f ? float3(nl.z, 0.0f, -nl.x) * (1.0f / sinTheta) : float3(1.0f, 0.0f, 0.0f);
+    float3 bLocal = cross(nl, tLocal);
+    float3 tCloud = hasRot ? sphere_quat_rot(q, tLocal) : tLocal;
+    float3 bCloud = hasRot ? sphere_quat_rot(q, bLocal) : bLocal;
+    float3 tW = ux * tCloud.x + uy * tCloud.y + uz * tCloud.z;
+    float3 bW = ux * bCloud.x + uy * bCloud.y + uz * bCloud.z;
+    tW -= n * dot(tW, n);
+    float tl2 = dot(tW, tW);
+    tW = tl2 > 1.0e-16f ? tW * rsqrt(tl2) : basis_x(n);
+    float3 b = cross(n, tW);
+    if (dot(b, bW) < 0.0f) b = -b;
+    Frame f = Frame{n, tW, b};
+    Frame coatFrame = f;
+
+    float3 base = o.base.rgb * tint;
+    float rough = o.base.w;
+    float coatRough = o.optic.y;
+    float metallic = o.emit.w;
+    float3 emission = o.emit.rgb;
+    float ao = 1.0f;
+    float2 tissue = float2(1.0f, 0.0f);
+
+    if (anyMap) {
+        float u = 0.0f;
+        if (r2 > 1.0e-12f) {
+            float phi = atan2(-nl.z, nl.x);
+            u = phi * (0.5f / pi) + (phi < 0.0f ? 1.0f : 0.0f);
+        }
+        float v = 1.0f - acos(clamp(nl.y, -1.0f, 1.0f)) * (1.0f / pi);
+        // Analytic tangent-plane UV differentials avoid the u = 0/1 wrap spike.
+        float invNdv = 1.0f / max(dot(n, view), 0.1f);
+        float3 dpx = foot.dx - view * (dot(foot.dx, n) * invNdv);
+        float3 dpy = foot.dy - view * (dot(foot.dy, n) * invNdv);
+        float invR = 1.0f / max(s.spheres[prim].w, 1.0e-6f);
+        float duScale = invR / (2.0f * pi * max(sinTheta, 0.02f));
+        float dvScale = invR * (1.0f / pi);
+        float2 flipped = float2(1.0f, -1.0f) * o.maps.w;
+        float2 gx = float2(dot(dpx, tW) * duScale, dot(dpx, b) * dvScale);
+        float2 gy = float2(dot(dpy, tW) * duScale, dot(dpy, b) * dvScale);
+        MapUV tex = {
+            image_uv(float2(u, v), o.maps.w),
+            clamp(flipped * gx, -1.0e4f, 1.0e4f),
+            clamp(flipped * gy, -1.0e4f, 1.0e4f)
+        };
+
+        if (o.maps.x > 0.0f) base *= image_map(bank, o.maps.x, tex, true);
+        if (o.maps.z > 0.0f) {
+            float3 fm = image_map(bank, o.maps.z, tex, false);
+            rough *= fm.r;
+            tissue = fm.gb;
+        }
+        if (o.pbr.x > 0.0f) {
+            float2 orm = image_map(bank, o.pbr.x, tex, false).gb;
+            rough *= orm.x;
+            metallic *= orm.y;
+        }
+        if (o.pbr.y > 0.0f) emission *= image_map(bank, o.pbr.y, tex, true);
+        if (o.pbr.z > 0.0f) metallic *= image_map(bank, o.pbr.z, tex, false).r;
+        if (o.aux_maps.x > 0.0f) coatRough *= image_map(bank, o.aux_maps.x, tex, false).r;
+        if (o.aux_maps.y > 0.0f) {
+            float aoTex = image_map(bank, o.aux_maps.y, tex, false).r;
+            ao = mix(1.0f, saturate(aoTex), saturate(o.spec_tint.w));
+        }
+
+        float flipY = copysign(1.0f, o.pbr.w);
+        float3 delta = 0.0f;
+        if (o.maps.y > 0.0f) {
+            float3 nm = image_map(bank, o.maps.y, tex, false) * 2.0f - 1.0f;
+            float nlen = length(nm);
+            nm.y *= flipY;
+            delta = (f.t * nm.x + f.b * nm.y) * o.detail.y / max(0.1f, nm.z);
+            if (nlen > 0.05f && nlen < 0.999f) {
+                float k = min(o.detail.y, 1.5f);
+                float var = ((1.0f - nlen) / nlen) * k * k;
+                rough = sqrt(saturate(rough * rough + var));
+                if (!(o.scatter.w > 0.0f)) coatRough = sqrt(saturate(coatRough * coatRough + var));
+            }
+        }
+        if (o.scatter.w > 0.0f) {
+            float3 cn = image_map(bank, o.scatter.w, tex, false) * 2.0f - 1.0f;
+            float cnlen = length(cn);
+            cn.y *= flipY;
+            float3 cd = (f.t * cn.x + f.b * cn.y) * o.surface.w / max(0.1f, cn.z);
+            if (cnlen > 0.05f && cnlen < 0.999f) {
+                float ck = min(o.surface.w, 1.5f);
+                coatRough = sqrt(saturate(coatRough * coatRough + ((1.0f - cnlen) / cnlen) * ck * ck));
+            }
+            float cs = dot(cd, view);
+            if (cs < 0.0f) cd *= min(1.0f, 0.8f * dot(n, view) / (-cs));
+            coatFrame = reframe(f, normalize(n + cd));
+        }
+        float slope = dot(delta, view);
+        if (slope < 0.0f) delta *= min(1.0f, 0.8f * dot(n, view) / (-slope));
+        if (dot(delta, delta) > 0.0f) f = reframe(f, normalize(n + delta));
+        if (!(o.scatter.w > 0.0f)) coatFrame = f;
+    }
+
     return Surface{
-        f, f,
-        saturate(o.base.rgb * tint),
-        saturate(o.base.w),
-        saturate(o.optic.y),
+        f, coatFrame,
+        saturate(base),
+        saturate(rough),
+        saturate(coatRough),
         front,
         saturate(o.x.w),
-        1.0f,
+        ao,
         n,
-        o.emit.w,
-        o.emit.rgb,
+        saturate(metallic),
+        emission,
         pitch,
         n,
-        float2(1.0f, 0.0f),
+        tissue,
         float2(0.0f),
         {},
         o.finish.x
@@ -270,12 +416,13 @@ kernel void bs_sphere_gen_aabb(device const float4 *raw [[buffer(0)]],
                                device float4 *worldOut [[buffer(1)]],
                                device packed_float3 *aabbs [[buffer(2)]],
                                constant SphereXform *xforms [[buffer(3)]],
-                               constant uint4 &meta [[buffer(4)]], // total, cloudCount, writeWorld, hasExt
+                               constant uint4 &meta [[buffer(4)]], // total, cloudCount, writeWorld, sideFlags (1=ext, 2=rot)
                                uint gid [[thread_position_in_grid]]) {
     uint total = meta.x;
     if (gid >= total) return;
     bool writeWorld = meta.z != 0u;
-    bool hasExt = meta.w != 0u;
+    bool hasExt = (meta.w & 1u) != 0u;
+    bool hasRot = (meta.w & 2u) != 0u;
     float4 s = raw[gid];
     float4 e0 = float4(0.0f, 0.0f, 0.0f, 1.0f);
     float4 e1 = float4(0.0f, 1.0f, 0.0f, as_type<float>(0xFFFFFFFFu));
@@ -314,6 +461,18 @@ kernel void bs_sphere_gen_aabb(device const float4 *raw [[buffer(0)]],
             uint eo = total + gid * 2u;
             worldOut[eo] = e0;
             worldOut[eo + 1u] = e1;
+        }
+        if (hasRot) {
+            uint ro = total * (hasExt ? 3u : 1u) + gid;
+            float4 q = raw[ro];
+            float qm = max(max(abs(q.x), abs(q.y)), max(abs(q.z), abs(q.w)));
+            if (qm > 1.0e-6f && isfinite(qm)) {
+                float4 qs = q * (1.0f / qm);
+                q = qs * rsqrt(dot(qs, qs));
+            } else {
+                q = float4(0.0f, 0.0f, 0.0f, 1.0f);
+            }
+            worldOut[ro] = q;
         }
     }
     bool ok = all(isfinite(s)) && s.w > 0.0f;

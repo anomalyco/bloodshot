@@ -56,7 +56,7 @@ uint64_t bloodshot_canvas_spheres(const float *spheres, uint64_t ns,
   if ((ns > 0u && !spheres) || (ne > 0u && !ext) || (nsp > 0u && !spans) || (nm > 0u && !materials)) return 0u;
   if ((ns % 4u) != 0u || (nsp % 2u) != 0u || nm != (nsp / 2u) * 104u) return 0u;
   const uint64_t total = ns / 4u;
-  if (ne != 0u && (total > UINT64_MAX / 8u || ne != total * 8u)) return 0u;
+  if (ne != 0u && (total > UINT64_MAX / 12u || (ne != total * 4u && ne != total * 8u && ne != total * 12u))) return 0u;
   for (uint64_t c = 0u; c + 1u < nsp; c += 2u) {
     if ((uint64_t)spans[c] > total || (uint64_t)spans[c + 1u] > total - (uint64_t)spans[c]) return 0u;
   }
