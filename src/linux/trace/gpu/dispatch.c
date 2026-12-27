@@ -1,6 +1,7 @@
 // No adapter or shader entry depends on film identity. The packet selects
 // work; explicit requests always return failures rather than CPU stand-ins.
 #include "packet.h"
+#include "tile_policy.h"
 #ifdef _WIN32
 #include "../../../win/compat.h"
 #else
@@ -214,6 +215,10 @@ static bool flush_batch(Compute *g,WGPUCommandEncoder *enc) {
   wgpuCommandBufferRelease(cb);
   wgpuDevicePoll(g->device,true,NULL);
   if (g->instance) wgpuInstanceProcessEvents(g->instance);
+  // Stop on the first failed or lost batch while keeping the tile's scope balanced.
+  bool ok=bs_pop(g);
+  bs_push(g);
+  if (!ok) return false;
   *enc=wgpuDeviceCreateCommandEncoder(g->device,NULL);
   return *enc!=NULL;
 }
@@ -241,8 +246,9 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,con
   packet.count=count;
   // Bound the command workload as well as storage. A chunk resumes the
   // exact previous sums in increasing Sobol order, independent of tiling.
-  unsigned group=16,steps=(count+group-1)/group;
-  unsigned rows=layout->rows;
+  unsigned rows=0,group=0;
+  pt_tile_budget(e->width,layout->rows,pt_adapter_is_integrated(g->adapter),&rows,&group);
+  unsigned steps=(count+group-1)/group;
   // Reserve a full interior tile including both halos before writing the
   // probe lattice: a later reallocation would discard the first tile's bake.
   packet.rows=rows;
@@ -263,12 +269,18 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,con
   if (!bs_reserve(g,&b->result,n,WGPUBufferUsage_Storage|WGPUBufferUsage_CopySrc|WGPUBufferUsage_CopyDst) ||
       !bs_reserve(g,&b->read,n,WGPUBufferUsage_MapRead|WGPUBufferUsage_CopyDst))
     return "cannot allocate wgpu path pixels";
+  WGPULimits limits=WGPU_LIMITS_INIT;
+  uint32_t ubo_align=wgpuDeviceGetLimits(g->device,&limits)==WGPUStatus_Success
+                     ? limits.minUniformBufferOffsetAlignment : 0u;
+  size_t batch_stride=pt_batch_stride(sizeof(Batch),ubo_align);
+  size_t slots=(size_t)steps+passes;
+  if (!batch_stride || slots>SIZE_MAX/batch_stride) return "cannot allocate wgpu batch uniforms";
+  size_t batch_bytes=slots*batch_stride;
   Pixel *out=malloc(n);
-  size_t batch_bytes=(steps+passes)*sizeof(Batch);
   if (!bs_reserve(g,&b->batch,batch_bytes,WGPUBufferUsage_Uniform|WGPUBufferUsage_CopyDst)) {
     free(out); return "cannot allocate wgpu batch uniforms";
   }
-  Batch *batch=malloc(batch_bytes);
+  uint8_t *batch=calloc(slots,batch_stride);
   if (!out || !batch) {
     free(out);
     free(batch);
@@ -289,37 +301,42 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,con
     packet.rows=rows<e->height-y ? rows : e->height-y;
     packet.origin=y;
     if (pt_tile(e,&packet)>full) { err="invalid wgpu reservoir halo"; break; }
+    size_t size=(size_t)e->width*packet.rows;
+    size_t offset=(size_t)y*e->width;
+    bs_push(g);
     if (e->backdrop) {
-      wgpuQueueWriteBuffer(g->queue,b->aux.handle,packet.backdrop*sizeof(V4),e->backdrop+4ull*y*e->width,
-                           packet.rows*e->width*sizeof(V4));
+      wgpuQueueWriteBuffer(g->queue,b->aux.handle,(size_t)packet.backdrop*sizeof(V4),e->backdrop+4ull*offset,
+                           size*sizeof(V4));
     }
     for (unsigned j=0;j<passes;j++) {
       packet.iteration=j;
-      batch[steps+j]=packet;
+      memcpy(batch+((size_t)steps+j)*batch_stride,&packet,sizeof(Batch));
     }
     for (unsigned j=0;j<steps;j++) {
       packet.first=j*group;
       packet.end=count<(j+1)*group ? count : (j+1)*group;
-      batch[j]=packet;
+      memcpy(batch+(size_t)j*batch_stride,&packet,sizeof(Batch));
     }
     wgpuQueueWriteBuffer(g->queue,b->batch.handle,0,batch,batch_bytes);
     if (e->budget) {
-      size_t strip=packet.rows*e->width;
-      memset(out,0,strip*sizeof(Pixel));
-      for (size_t i=0;i<strip;i++)
-        out[i].samples=e->budget[e->width*y+i];
-      wgpuQueueWriteBuffer(g->queue,b->result.handle,0,out,strip*sizeof(Pixel));
+      memset(out,0,size*sizeof(Pixel));
+      for (size_t i=0;i<size;i++)
+        out[i].samples=e->budget[offset+i];
+      wgpuQueueWriteBuffer(g->queue,b->result.handle,0,out,size*sizeof(Pixel));
     }
-    bs_push(g);
     WGPUCommandEncoder enc=wgpuDeviceCreateCommandEncoder(g->device,NULL);
     Binding args[]={{b->batch,0},{b->objects,0},{b->nodes.buffer,0},{b->indices.buffer,0},
                     {b->vertices.buffer,0},{b->atlas.buffer,0},{sc->tables,0},{b->result,0},{b->aux,0}};
     bool ok=enc!=NULL;
+    // Zero the primary plane so a silently dropped or killed dispatch on a
+    // later strip reads back samples==0 instead of recycling the prior strip.
+    if (ok && !e->budget)
+      wgpuCommandEncoderClearBuffer(enc,b->result.handle,0,size*sizeof(Pixel));
     // Each compute pass ends before the next reads its immutable result.
     // Prepasses don't bind the path output (binding 7).
     unsigned input_mask=mask&~(1u<<7);
     if (!y) for (unsigned j=0;ok && j<passes;j++) {
-      args[0].offset=(steps+j)*sizeof(Batch);
+      args[0].offset=((size_t)steps+j)*batch_stride;
       args[0].storage.size=args[0].offset+sizeof(Batch);
       ok=bs_dispatch_inputs(g,enc,psos->bake,args,input_mask,&extra,((unsigned)c[BS_CAM_PROBE_W]+3)/4,
                           ((unsigned)c[BS_CAM_PROBE_H]+3)/4,((unsigned)c[BS_CAM_PROBE_D]+3)/4);
@@ -331,19 +348,31 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,con
     }
     if (ok && steps && ((!y && passes) || packet.di_fields)) ok=flush_batch(g,&enc);
     for (unsigned j=0;ok && j<steps;j++) {
-      args[0].offset=j*sizeof(Batch);
+      args[0].offset=(size_t)j*batch_stride;
       args[0].storage.size=args[0].offset+sizeof(Batch);
       ok=bs_dispatch_inputs(g,enc,psos->path,args,mask,&extra,(e->width+7)/8,(packet.rows+7)/8,1);
       if (ok && j+1<steps) ok=flush_batch(g,&enc);
     }
-    size_t size=(size_t)e->width*packet.rows;
     if (ok) ok=bs_read(g,enc,b->result,b->read,out,size*planes*sizeof(Pixel));
     if (enc) wgpuCommandEncoderRelease(enc);
-    if (!bs_pop(g) || !ok) { err="wgpu path dispatch or readback failed"; break; }
-    size_t offset=y*e->width;
+    if (!bs_pop(g) || !ok) { err=PT_WGPU_DISPATCH_FAILED; break; }
     for (size_t j=0;j<size;j++) {
       const Pixel *p=out+j;
-      if (!p->samples || p->samples>count) { err="incomplete wgpu path tile"; break; }
+      if (!p->samples || p->samples>count) {
+        // Drain pending callbacks so device loss or a late driver error is not
+        // masked as an incomplete tile.
+        wgpuDevicePoll(g->device,true,NULL);
+        if (g->instance) wgpuInstanceProcessEvents(g->instance);
+        bs_push(g);
+        if (!bs_pop(g) || g->error[0]) {
+          err=PT_WGPU_DISPATCH_FAILED;
+        } else {
+          static _Thread_local char tile_err[256];
+          pt_format_incomplete_tile(tile_err,sizeof tile_err,y,e->width,j,p->samples,count);
+          err=tile_err;
+        }
+        break;
+      }
       if (split) {
         if (e->glossy) { e->output[offset+j]=p->total; e->glossy[offset+j]=out[size+j].total; }
         else e->output[offset+j]=p->total+out[size+j].total;

@@ -1,0 +1,115 @@
+/// Hermetic C23 regression tests for wgpu path-tracer tile budgeting, uniform
+/// stride alignment, adapter classification, and incomplete-tile diagnostics.
+namespace bloodshot
+
+priv const WGPU_TILE_C23_HARNESS: str = """
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include "src/linux/trace/gpu/tile_policy.h"
+
+int main(void) {
+    // Integrated GPU detection (WGPUAdapterType_IntegratedGPU == 2).
+    assert(pt_adapter_is_integrated(
+        "Vulkan AMD Radeon Vega 8 Graphics (RADV RAVEN) (Mesa 26.3.3-arch1.1), type=2"));
+    assert(pt_adapter_is_integrated("D3D12 Intel Iris Xe (driver), type=2 DXC"));
+    assert(!pt_adapter_is_integrated("Vulkan AMD Radeon RX 7900 (RADV), type=1"));
+    assert(!pt_adapter_is_integrated("Vulkan llvmpipe (LLVM 20.1.2), type=3 CPU"));
+    assert(!pt_adapter_is_integrated("Vulkan Unknown (driver), type=4"));
+    assert(!pt_adapter_is_integrated("Vulkan Weird (foo, type=2), type=1"));
+    assert(!pt_adapter_is_integrated("Vulkan Weird (foo), type=20"));
+    assert(!pt_adapter_is_integrated(""));
+    assert(!pt_adapter_is_integrated(NULL));
+
+    // Tile budgeting: discrete/CPU unchanged; integrated capped to 64k px (8-row aligned) x 4 spp.
+    unsigned rows = 0, group = 0;
+    pt_tile_budget(1920u, 136u, false, &rows, &group);
+    assert(rows == 136u && group == 16u);
+
+    pt_tile_budget(1920u, 136u, true, &rows, &group);
+    assert(rows == 32u && group == 4u);
+    assert((uint64_t)rows * 1920u * group * 16u < (uint64_t)136u * 1920u * 16u);
+
+    pt_tile_budget(1920u, 10u, true, &rows, &group);
+    assert(rows == 10u && group == 4u);
+
+    pt_tile_budget(16384u, 16u, true, &rows, &group);
+    assert(rows == 4u && group == 4u);
+
+    pt_tile_budget(100000u, 1u, true, &rows, &group);
+    assert(rows == 1u && group == 4u);
+
+    pt_tile_budget(320u, 180u, true, &rows, &group);
+    assert(rows == 180u && group == 4u);
+
+    // Uniform offset alignment stride (sizeof(Batch) == 512).
+    assert(pt_batch_stride(512u, 0u) == 512u);
+    assert(pt_batch_stride(512u, 1u) == 512u);
+    assert(pt_batch_stride(512u, 16u) == 512u);
+    assert(pt_batch_stride(512u, 64u) == 512u);
+    assert(pt_batch_stride(512u, 256u) == 512u);
+    assert(pt_batch_stride(512u, 512u) == 512u);
+    assert(pt_batch_stride(512u, 384u) == 768u);
+    assert(pt_batch_stride(512u, 1024u) == 1024u);
+    assert(pt_batch_stride(SIZE_MAX - 1u, 256u) == 0u);
+
+    // Incomplete-tile diagnostic includes tile origin, pixel, sample counts, and CPU hint.
+    char msg[256];
+    pt_format_incomplete_tile(msg, sizeof msg, 0u, 1920u, 0u, 0u, 48u);
+    assert(strstr(msg, "incomplete wgpu path tile") != NULL);
+    assert(strstr(msg, "tile y=0") != NULL);
+    assert(strstr(msg, "pixel (0,0)") != NULL);
+    assert(strstr(msg, "samples=0, expected 1..48") != NULL);
+    assert(strstr(msg, "BLOODSHOT_TRACE=cpu") != NULL);
+
+    pt_format_incomplete_tile(msg, sizeof msg, 136u, 1920u, 1920u * 3u + 42u, 99u, 48u);
+    assert(strstr(msg, "tile y=136") != NULL);
+    assert(strstr(msg, "pixel (42,139)") != NULL);
+    assert(strstr(msg, "samples=99, expected 1..48") != NULL);
+    assert(strstr(msg, "BLOODSHOT_TRACE=cpu") != NULL);
+
+    assert(strstr(PT_WGPU_DISPATCH_FAILED, "BLOODSHOT_TRACE=cpu") != NULL);
+    return 0;
+}
+"""
+
+test "bloodshot.gpu: wgpu tile policy caps integrated GPU batches and formats diagnostics" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let dispatch_c = std.sys.Fs.read_text("src/linux/trace/gpu/dispatch.c")?
+        assert dispatch_c.contains("#include \"tile_policy.h\"")
+        assert dispatch_c.contains("pt_tile_budget(")
+        assert dispatch_c.contains("wgpuCommandEncoderClearBuffer(")
+        assert dispatch_c.contains("pt_format_incomplete_tile(")
+        // wgpu-native v29 panics on both of these; keep them out of live code.
+        assert !dispatch_c.contains("wgpuDeviceGetAdapterInfo(")
+        assert !dispatch_c.contains("WGPUErrorFilter_Internal")
+
+        let compute_c = std.sys.Fs.read_text("src/linux/compute.c")?
+        assert compute_c.contains("WGPUPowerPreference_HighPerformance")
+        assert compute_c.contains("dd.uncapturedErrorCallbackInfo.userdata1=&tls_compute;")
+        assert !compute_c.contains("WGPUErrorFilter_Internal")
+
+        let probe = std.sys.command("clang")
+        probe.args = ["--version"]
+        let has_cc = try {
+            std.sys.Process.run_status(probe)?.status is std.sys.Exit.Code { code: 0u8 }
+        } catch { std.sys.IoError { .. } => false }
+        if !has_cc { return }
+
+        let (pid, nonce) = std.sys.Fs.temp_seed("wgpu-tile")
+        let dir = "target/wgpu-tile-${pid}-${nonce}"
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        std.sys.Fs.make_dir_all(dir)?
+        let src = "$dir/harness.c"
+        let bin = "$dir/harness"
+        std.sys.write_text(src, WGPU_TILE_C23_HARNESS)?
+        let cc = std.sys.command("clang")
+        cc.args = ["-std=c23", "-Wall", "-Wextra", "-Werror", "-I.", src, "-o", bin.clone()]
+        let cc_out = std.sys.Process.run_status(cc)?
+        assert cc_out.status is std.sys.Exit.Code { code: 0u8 }
+        let run = std.sys.command(bin)
+        let run_out = std.sys.Process.run_status(run)?
+        assert run_out.status is std.sys.Exit.Code { code: 0u8 }
+    }
+}
