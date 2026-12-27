@@ -429,6 +429,12 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
           else tau*=m->base.xyz;
         }
       }
+    } else if (m->finish.w==0 && m->medium.w<=1.f &&
+               o->ext && (o->ext->sheer&BS_MAT_EXT_SHEER_COVER_MASK)!=0u) {
+      float td=pt_sheer_hit_tau(w,h,o->ext->sheer,d,time,NULL,NULL);
+      if (td<=0.f) return rgb(0);
+      tau*=td;
+      if (peak(tau)<1.e-6f) return rgb(0);
     } else return rgb(0);
     start=h.t+hi(0x1p-19f,h.t*0x1p-18f);
     if (start>=end) return tau;

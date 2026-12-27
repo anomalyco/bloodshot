@@ -41,9 +41,10 @@ typedef struct {
   Axes frame,coat_frame;
   V view,coat_view,kd,f0,f0_diel,boost,substrate,coat_boost,return_path,fuzz_color,fuzz_ltc;
   V tail,tail_diel,weft_f0,weft_boost;
-  V2 alpha,weft_alpha;
+  V2 alpha,weft_alpha,fwd,weft_tt_scale;
   V4 coat_param;
   float diffuse_rough,fuzz_weight,pf,coat,film_nm,gloss,ps,pc,through,weft_share;
+  uint8_t cloth_mode; // 0 = GGX, 1 = microcylinder warp (along V), 2 = weft (along U)
   bool fiber;
   Fiber strand;
 } Lobes;
@@ -144,6 +145,7 @@ void pt_specialize(World *w);
 float pt_noise(V p);
 Surface pt_surface_yarn(const World *w,Hit hit,Ray ray,float time,float width,Axes frame,bool raster,bool allow_pom,float yarn);
 Surface pt_surface(const World *w,Hit hit,Ray ray,float time,float width,Axes frame,bool raster,bool allow_pom);
+float pt_sheer_hit_tau(const World *w,Hit h,uint32_t sheer,V dir,float time,V *geom_out,V *pos_out);
 void pt_weather_ao(const World *w,const BsMatExt *ext,Surface *s,float time,Net n,unsigned key,unsigned depth);
 float pt_fiber_exit(const World *w,const Surface *s,const Material *m,Ray r,float time,
                     float end,unsigned mask);

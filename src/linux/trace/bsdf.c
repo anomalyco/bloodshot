@@ -3,6 +3,7 @@
 #include "probes.h"
 #include "fuzz.h"
 #include "mat_ext.h"
+#include "cloth_microcyl.h"
 #ifdef _WIN32
 #include "../../win/compat.h"
 #else
@@ -174,7 +175,13 @@ Lobes pt_finish(const Material *m,const Surface *s,V view) {
       l.through=sat(pt_mask_apply1(s->maps,ext->slots[BS_MAT_EXT_DIFFUSE_TRANSMISSION],l.through,s->mask));
   }
   bool dual_weave=s->weft_share>0.f;
-  if (s->weft!=0.f && !dual_weave) aniso=s->weft;
+  bool pure_weft=s->weft!=0.f && !dual_weave;
+  if (pure_weft) aniso=s->weft;
+  bool has_fiber_cloth=ext && (ext->fiber_tt&0x00ff00ffu)!=0u;
+  if (ext && (ext->sheer&0xff000000u)!=0u) {
+    V4 sh=pt_unpack_unorm4x8(ext->sheer);
+    l.fwd=(V2){lo(sh.z,0.9f),sh.w};
+  }
   l.coat_param=coat_param;
   l.film_nm=film_nm;
   float coat_rough=s->coat_rough;
@@ -223,27 +230,64 @@ Lobes pt_finish(const Material *m,const Surface *s,V view) {
   }
   l.kd*=(1-s->metal)*s->ao;
   float under=peak(l.kd);
-  if (peak(l.f0) || l.coat || peak(l.tail)) {
+  if (peak(l.f0) || l.coat || peak(l.tail) || has_fiber_cloth) {
     l.pc=.15f*l.coat;
     l.ps=(1-l.pc)*bound(peak(l.f0)/(peak(l.f0)+peak(l.kd)+1.e-6f),.16f,1);
-    V2 e=energy(l.view,sqrtf(alpha),aniso);
-    l.boost=1+l.f0*((1-e.x)/hi(.0001f,e.x));
-    V albedo=l.boost*(l.f0*e.x+(1-l.f0)*(l.tail*e.y));
-    // Only the dielectric share sits above the (1 - metallic) diffuse substrate.
-    V diel_boost=1+l.f0_diel*((1-e.x)/hi(.0001f,e.x));
-    V diel_albedo=diel_boost*(l.f0_diel*e.x+(1-l.f0_diel)*(l.tail_diel*e.y));
-    if (dual_weave) {
-      V2 ef=energy(l.view,sqrtf(weft_a),s->weft);
-      l.weft_boost=1+l.weft_f0*((1-ef.x)/hi(.0001f,ef.x));
-      V albedo_f=l.weft_boost*(l.weft_f0*ef.x+(1-l.weft_f0)*(l.tail*ef.y));
-      V diel_boost_f=1+l.f0_diel*((1-ef.x)/hi(.0001f,ef.x));
-      V diel_albedo_f=diel_boost_f*(l.f0_diel*ef.x+(1-l.f0_diel)*(l.tail_diel*ef.y));
-      albedo=mix(albedo,albedo_f,l.weft_share);
-      diel_albedo=mix(diel_albedo,diel_albedo_f,l.weft_share);
+    V albedo=rgb(0);
+    if (has_fiber_cloth) {
+      // Dual-lobe microcylinder R + TT: crisp Fresnel-scaled R above a
+      // broad, dye-tinted internal TT lobe; exact unit-integral layering.
+      V4 ft=pt_unpack_unorm4x8(ext->fiber_tt);
+      float tt_w=ft.x,tt_rough=hi(0.04f,ft.y),r_w=ft.z;
+      float p5v=fifth(1.f-sat(l.view.z));
+      V e_rd=clip(r_w*(l.f0_diel+(rgb(1.f)-l.f0_diel)*(l.tail_diel*p5v)));
+      V e_r=clip(r_w*(l.f0+(rgb(1.f)-l.f0)*(l.tail*p5v)));
+      V tint=pt_unpack_unorm4x8(ext->fiber_tint).xyz;
+      V weft_tint=ext->weave_warp!=0u ? pt_unpack_unorm4x8(ext->weft_finish).xyz : rgb(1.f);
+      if (pure_weft) tint*=weft_tint;
+      V tt_base=(rgb(1.f)-e_rd)*((1.f-s->metal)*tt_w*s->ao);
+      float r_rough=sqrtf(alpha);
+      // Reuse GGX-only Lobes slots (never read outside bsdf.c), matching MetalRT:
+      // f0_diel=eR, boost=eTt, weft_alpha=R scale, tail_diel=(TT scale, pR),
+      // weft_boost=weft eTt, weft_f0=(weft R scale, weft pR).
+      V4 sc=pt_cloth_microcyl_scales(r_rough,hi(tt_rough,r_rough),aniso);
+      V e_tt=tt_base*tint;
+      l.cloth_mode=aniso<0.f ? 2u : 1u;
+      l.f0_diel=e_r;
+      l.boost=e_tt;
+      l.weft_alpha=sc.xy;
+      l.tail_diel=v3(sc.z,sc.w,pt_cloth_microcyl_pr(peak(e_r),peak(e_tt)));
+      albedo=e_r+e_tt;
+      if (dual_weave) {
+        float wr_rough=sqrtf(weft_a);
+        V4 wsc=pt_cloth_microcyl_scales(wr_rough,hi(tt_rough,wr_rough),s->weft);
+        V we_tt=tt_base*(tint*weft_tint);
+        l.weft_boost=we_tt;
+        l.weft_f0=v3(wsc.x,wsc.y,pt_cloth_microcyl_pr(peak(e_r),peak(we_tt)));
+        l.weft_tt_scale=wsc.zw;
+        albedo=mix(albedo,e_r+we_tt,l.weft_share);
+      }
+      l.substrate=clip((rgb(1.f)-e_rd)*(1.f-tt_w));
+    } else {
+      V2 e=energy(l.view,sqrtf(alpha),aniso);
+      l.boost=1+l.f0*((1-e.x)/hi(.0001f,e.x));
+      albedo=l.boost*(l.f0*e.x+(1-l.f0)*(l.tail*e.y));
+      // Only the dielectric share sits above the (1 - metallic) diffuse substrate.
+      V diel_boost=1+l.f0_diel*((1-e.x)/hi(.0001f,e.x));
+      V diel_albedo=diel_boost*(l.f0_diel*e.x+(1-l.f0_diel)*(l.tail_diel*e.y));
+      if (dual_weave) {
+        V2 ef=energy(l.view,sqrtf(weft_a),s->weft);
+        l.weft_boost=1+l.weft_f0*((1-ef.x)/hi(.0001f,ef.x));
+        V albedo_f=l.weft_boost*(l.weft_f0*ef.x+(1-l.weft_f0)*(l.tail*ef.y));
+        V diel_boost_f=1+l.f0_diel*((1-ef.x)/hi(.0001f,ef.x));
+        V diel_albedo_f=diel_boost_f*(l.f0_diel*ef.x+(1-l.f0_diel)*(l.tail_diel*ef.y));
+        albedo=mix(albedo,albedo_f,l.weft_share);
+        diel_albedo=mix(diel_albedo,diel_albedo_f,l.weft_share);
+      }
+      l.substrate=clip(1-diel_albedo);
+      if (s->metal>0.f && s->metal<1.f)
+        l.substrate=vmin(l.substrate,clip((1-albedo)/(1-s->metal)));
     }
-    l.substrate=clip(1-diel_albedo);
-    if (s->metal>0.f && s->metal<1.f)
-      l.substrate=vmin(l.substrate,clip((1-albedo)/(1-s->metal)));
     V coat_r=rgb(0),trans=rgb(1);
     if (l.coat>0) {
       l.gloss=hi(.0004f,sq(coat_rough));
@@ -264,6 +308,10 @@ Lobes pt_finish(const Material *m,const Surface *s,V view) {
       l.ps=ws<=1.e-6f ? 0 : (1-l.pc)*(wd<=1.e-6f ? 1 : bound(ws/hi(ws+wd,1.e-6f),lerp(.25f,.05f,sqrtf(alpha)),.98f));
     } else {
       l.pc=0; l.ps=0;
+    }
+    if (has_fiber_cloth && l.ps==0.f && l.pc==0.f) {
+      l.kd*=l.substrate;
+      l.substrate=rgb(1.f);
     }
   }
   float fw_raw=inst ? pt_fuzz_weight(m,s) : 0.f;
@@ -340,7 +388,9 @@ Response pt_eval(const Lobes *l,V dir) {
   float pd=hi(0.f,1.f-l->ps-l->pc-pf);
   Response r={0};
   if (nl>0 || l->through) {
-    float diffuse=(nl<0 ? l->through : 1-l->through)*(fabsf(nl)/PI);
+    float diffuse=(nl<0 && l->fwd.y>0.f)
+        ? l->through*lerp(-nl/PI,pt_cloth_hg_hemi_pdf(v,d,l->fwd.x),l->fwd.y)
+        : (nl<0 ? l->through : 1-l->through)*(fabsf(nl)/PI);
     r.pdf=diffuse*pd;
     if (nl<=0 || !l->ps) {
       if (l->m->finish.w<0) r.diffuse=rock(l,d);
@@ -353,19 +403,35 @@ Response pt_eval(const Lobes *l,V dir) {
         r.diffuse=kd*coat*diffuse;
       }
     } else {
-      V h=unit(v+d);
-      float vh=sat(dot(v,h));
-      float p5=fifth(1-vh);
-      V f=l->f0+(rgb(1)-l->f0)*(l->tail*p5);
-      V fd=l->f0_diel+(rgb(1)-l->f0_diel)*(l->tail_diel*p5);
-      V diff_scale=vmin(1-fd,l->substrate);
-      float pdf=density(v,h,l->alpha);
-      V gloss=pdf*f*smith(d,l->alpha)*l->boost;
-      if (l->weft_share>0.f) {
-        float dw=density(v,h,l->weft_alpha);
-        V fw=l->weft_f0+(rgb(1)-l->weft_f0)*(l->tail*p5);
-        gloss=mix(gloss,dw*fw*smith(d,l->weft_alpha)*l->weft_boost,l->weft_share);
-        pdf=lerp(pdf,dw,l->weft_share);
+      V h=unit(v+d),diff_scale,gloss;
+      float pdf;
+      if (l->cloth_mode!=0u) {
+        gloss=pt_cloth_microcyl_eval(v,d,l->cloth_mode==2u,
+            (V4){l->weft_alpha.x,l->weft_alpha.y,l->tail_diel.x,l->tail_diel.y},
+            l->f0_diel,l->boost,l->tail_diel.z,&pdf);
+        if (l->weft_share>0.f) {
+          float dw=0.f;
+          V gw=pt_cloth_microcyl_eval(v,d,true,
+              (V4){l->weft_f0.x,l->weft_f0.y,l->weft_tt_scale.x,l->weft_tt_scale.y},
+              l->f0_diel,l->weft_boost,l->weft_f0.z,&dw);
+          gloss=mix(gloss,gw,l->weft_share);
+          pdf=lerp(pdf,dw,l->weft_share);
+        }
+        diff_scale=l->substrate;
+      } else {
+        float vh=sat(dot(v,h));
+        float p5=fifth(1-vh);
+        V f=l->f0+(rgb(1)-l->f0)*(l->tail*p5);
+        V fd=l->f0_diel+(rgb(1)-l->f0_diel)*(l->tail_diel*p5);
+        diff_scale=vmin(1-fd,l->substrate);
+        pdf=density(v,h,l->alpha);
+        gloss=pdf*f*smith(d,l->alpha)*l->boost;
+        if (l->weft_share>0.f) {
+          float dw=density(v,h,l->weft_alpha);
+          V fw=l->weft_f0+(rgb(1)-l->weft_f0)*(l->tail*p5);
+          gloss=mix(gloss,dw*fw*smith(d,l->weft_alpha)*l->weft_boost,l->weft_share);
+          pdf=lerp(pdf,dw,l->weft_share);
+        }
       }
       r.pdf+=l->ps*pdf;
       r.diffuse=l->diffuse_rough>0.f
@@ -409,10 +475,30 @@ V pt_scatter(const Lobes *l,float a,float b,float z) {
     return mul(l->frame,fuzz_sample_ltc(l->view,xy,sqrtf(hi(0.f,1.f-b)),l->fuzz_ltc.x,l->fuzz_ltc.y));
   }
   if (z>=l->ps+l->pc) {
-    float side=z<(1.f-pf)-l->through*hi(0.f,1.f-pf-l->ps-l->pc) ? 1 : -1;
+    float pd=hi(0.f,1.f-pf-l->ps-l->pc);
+    float side=z<(1.f-pf)-l->through*pd ? 1 : -1;
+    if (side<0.f && l->fwd.y>0.f) {
+      float span=l->through*pd;
+      if (z-((1.f-pf)-span)<l->fwd.y*span)
+        return mul(l->frame,pt_cloth_hg_hemi_sample(l->view,l->fwd.x,(V2){a,b}));
+    }
     return mul(l->frame,v3(xy.x,xy.y,side*sqrtf(1-b)));
   }
   bool coat=l->coat>0 && z<l->pc;
+  if (l->cloth_mode!=0u && !coat) {
+    float u=bound((z-l->pc)/hi(l->ps,1.e-7f),0.f,0.9999999f);
+    bool use_weft=false;
+    if (l->weft_share>0.f) {
+      float ws=1.f-l->weft_share;
+      if (u>=ws) { use_weft=true; u=(u-ws)/hi(l->weft_share,1.e-7f); }
+      else u/=hi(ws,1.e-7f);
+    }
+    V2 r_sc=use_weft ? l->weft_f0.xy : l->weft_alpha;
+    V2 t_sc=use_weft ? l->weft_tt_scale : l->tail_diel.xy;
+    float pr=use_weft ? l->weft_f0.z : l->tail_diel.z;
+    V ll=pt_cloth_microcyl_sample(l->view,use_weft || l->cloth_mode==2u,u<pr ? r_sc : t_sc,(V2){a,b});
+    return mul(l->frame,ll);
+  }
   Axes f=coat ? l->coat_frame : l->frame;
   V v=coat ? l->coat_view : l->view;
   V2 ax=coat ? (V2){l->gloss,l->gloss}

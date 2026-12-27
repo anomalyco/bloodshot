@@ -2,6 +2,7 @@
 #include "air.h"
 #include "probes.h"
 #include "mat_ext.h"
+#include "cloth_microcyl.h"
 
 // Smooth object-space value noise. Derivative is analytic: bump, wetness and
 // pigment can share the same field without six shifted evaluations per hit.
@@ -195,9 +196,10 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
     bool front=dot(t->front.z,r.d)<=0;
     V g=dot(t->g,r.d)>0 ? -t->g : t->g;
     Axes ff=front ? t->front : t->back;
+    const BsMatExt *fext=(o->ext && (o->ext->sheer || o->ext->fiber_tt)) ? o->ext : NULL;
     return (Surface){ff,ff,r.o+r.d*h.t,t->a+h.u*t->ab+h.v*t->ac,
       g,clip(m->base.xyz),m->emit.xyz,m->base.w,m->optic.y,0.f,m->emit.w,0,1.f,width,front,
-      front ? t->front.z : t->back.z,{1,0},{0,0},0.f,0.f,0.f,rgb(1.f),m->finish.x,NULL,NULL,{0}};
+      front ? t->front.z : t->back.z,{1,0},{0,0},0.f,0.f,0.f,rgb(1.f),m->finish.x,NULL,fext,{0}};
   }
   Face hit=face(w,h,time);
   const float *a=hit.a,*b=hit.b,*c=hit.c;
@@ -327,7 +329,7 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
     return s;
   }
   s.coat=eff_coat;
-  if (ext_bits || s.weft_share>0.f) { s.maps=w->maps; s.ext=ext; s.mask=mc; }
+  if (ext_bits || s.weft_share>0.f || (ext && (ext->sheer || ext->fiber_tt))) { s.maps=w->maps; s.ext=ext; s.mask=mc; }
   V bump=rgb(0);
   float base_coat_rough=s.coat_rough;
   float aa=ext ? ext->specular_aa : 0.f;
@@ -453,6 +455,26 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
 }
 Surface pt_surface(const World *w,Hit h,Ray r,float time,float width,Axes frame,bool raster,bool allow_pom) {
   return pt_surface_yarn(w,h,r,time,width,frame,raster,allow_pom,-1.f);
+}
+float pt_sheer_hit_tau(const World *w,Hit h,uint32_t sheer,V dir,float time,V *geom_out,V *pos_out) {
+  const Object *o=w->objects+h.id;
+  Axes f;
+  V g,p;
+  if (o->facets) {
+    const Facet *t=o->facets+h.tri;
+    f=dot(t->front.z,dir)<=0 ? t->front : t->back;
+    g=t->g;
+    p=point(o->open,t->a+h.u*t->ab+h.v*t->ac);
+  } else {
+    Face hit=face(w,h,time);
+    V n=dot(hit.normal,dir)<0.f ? hit.normal : -hit.normal;
+    f=tangent(n,hit.t.tx,hit.t.ty);
+    g=hit.t.g;
+    p=point(hit.pose,hit.t.a+h.u*hit.t.ab+h.v*hit.t.ac);
+  }
+  if (geom_out) *geom_out=g;
+  if (pos_out) *pos_out=p;
+  return pt_cloth_sheer_tau(sheer,f,dir);
 }
 
 // World-space Burley diffusion. Project the radial proposal onto the first

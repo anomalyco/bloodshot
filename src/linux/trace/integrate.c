@@ -50,7 +50,7 @@ static inline __attribute__((always_inline)) V path(
   V last_lt_pos=rgb(0),last_lt_n=rgb(0);
   float fog_dist=0.f,fog_op=0.f;
   const Material *inside=NULL;
-  PtMediumStack media={0}; unsigned thin_cross=0; float last_dist=0.f;
+  PtMediumStack media={0}; unsigned thin_cross=0,sheer_skip=0; float last_dist=0.f,sheer_z=0.f;
   bool receiver=false,caustic=false,fog_path=true;
   unsigned limit=simple ? 1 : (unsigned)c[BS_CAM_BOUNCES];
   for (unsigned depth=0;depth<=limit;depth++) {
@@ -73,20 +73,21 @@ static inline __attribute__((always_inline)) V path(
     if (w->panes || w->mists)
       h=pt_panes(w,h,&r,time,n,depth,spread,&mask,&weight,&sum,&pdf,fire_share,!inside,fog_dist,fog_op,
                  (eye && !depth) ? &eye->volume : NULL);
-    if (!depth && mask==Indirect) { g->id=PaneImage; last_gloss=rgb(1); }
-    if (eye && !depth && mask==Primary) eye->transmittance=weight;
+    bool first_surf=depth==sheer_skip;
+    if (first_surf && mask==Indirect) { g->id=PaneImage; last_gloss=rgb(1); }
+    if (eye && first_surf && mask==Primary) eye->transmittance=weight;
     if (!found(h)) {
-      V esc=weight*(terminal ? pt_escaped_direct(w,r.d,pdf) : pt_escaped(w,r.d,pdf,depth ? NULL : bg));
+      V esc=weight*(terminal ? pt_escaped_direct(w,r.d,pdf) : pt_escaped(w,r.d,pdf,first_surf ? bg : NULL));
       sum+=esc;
-      if (eye && !depth && mask==Primary) eye->sky=esc;
+      if (eye && first_surf && mask==Primary) eye->sky=esc;
       break;
     }
     const Object *o=w->objects+h.id;
     const Material *m=&o->m;
-    if (!depth) {
+    if (first_surf) {
       if (g->id!=PaneImage) g->id=h.id;
-      g->z=h.t*dot(r.d,lens.fwd);
-    } else if (depth==1) g->second=h.t;
+      g->z=(sheer_z+h.t)*dot(r.d,lens.fwd);
+    } else if (depth==sheer_skip+1) g->second=h.t;
     if (!terminal && fog_path && !inside && w->fog0.x>0.f) {
       float step_op=0.f;
       V fog_in=pt_fog(w,r.o,r.d,h.t,fog_dist,fog_op,&step_op);
@@ -94,7 +95,7 @@ static inline __attribute__((always_inline)) V path(
         V add=weight*(step_op*fog_in);
         sum+=add;
         weight*=1.f-step_op;
-        if (eye && !depth && mask==Primary) { eye->volume+=add; eye->transmittance*=1.f-step_op; }
+        if (eye && first_surf && mask==Primary) { eye->volume+=add; eye->transmittance*=1.f-step_op; }
         fog_op=lo(w->fog1.w,fog_op+(1.f-fog_op)*step_op);
       }
       fog_dist+=h.t;
@@ -103,6 +104,25 @@ static inline __attribute__((always_inline)) V path(
                                  &min_alpha,&last_gloss,&receiver,&fog_path,&pdf,
                                  &last_lt_pos,&last_lt_n,&mask))
       continue;
+    // Angle-dependent unscattered sheer-cloth gap transmission T_delta(theta, phi).
+    if (!simple && w->panes && m->finish.w==0 && m->medium.w<=1.f &&
+        o->ext && (o->ext->sheer&BS_MAT_EXT_SHEER_COVER_MASK)!=0u && thin_cross<16u) {
+      V sg_raw,hp;
+      float td=pt_sheer_hit_tau(w,h,o->ext->sheer,r.d,time,&sg_raw,&hp);
+      if (td>0.f && uniform((n.seed+key+0x9e3779b9u*n.sample)^0x6d2b79f5u)<td) {
+        if (first_surf) {
+          if (g->id!=PaneImage) g->id=UINT32_MAX;
+          ++sheer_skip;
+          sheer_z+=h.t;
+        }
+        width+=spread*h.t;
+        if (pdf>0.f) last_dist+=h.t;
+        V sg=dot(sg_raw,r.d)<0.f ? sg_raw : -sg_raw;
+        r=(Ray){offset(hp,-sg),r.d};
+        ++thin_cross; ++limit;
+        continue;
+      }
+    }
     if (m->finish.w>0 || (!terminal && m->medium.w<=1 && !m->pbr.y && peak(m->emit.xyz)>0)) {
       // The explicit forward estimator owns E→opaque→transmission(s)→spot.
       if (receiver && caustic && !inside && ((m->finish.w==BS_DRAW_SPOT && m->lamp.z && c[BS_CAM_PHOTONS]) ||
@@ -197,7 +217,7 @@ static inline __attribute__((always_inline)) V path(
         : (inside || residual<clear));
     if (o->ext && (o->ext->weather_flags&BS_WEATHER_AO) && depth<2u && !solid && s.strand.y==0.f)
       pt_weather_ao(w,o->ext,&s,time,n,key,depth);
-    if (!depth) {
+    if (first_surf) {
       g->normal=s.frame.z; g->local=s.local;
       if (glass) g->tint=rgb(1);
       else {
@@ -264,10 +284,10 @@ static inline __attribute__((always_inline)) V path(
       cached=pt_probe_albedo(&l)*pt_indirect(e->grid,c,s.p,s.frame.z,l.through)*probe_w;
     }
     bool has_direct=w->light_count>0 || w->env_p>0;
-    bool final_mis=depth>0 && depth+1==limit && has_direct && (l.ps+l.pc)>0 && probe_w<1.f && !w->fire;
+    bool final_mis=depth>sheer_skip && depth+1==limit && has_direct && (l.ps+l.pc)>0 && probe_w<1.f && !w->fire;
     bool last=simple || (depth+1==limit && !final_mis);
     bool reuse=!simple && e->di && !depth && (!c[BS_CAM_HISTORY_COUNT] || s.metal<.75f);
-    bool primary_split=split && !depth && g->id!=PaneImage;
+    bool primary_split=split && first_surf && g->id!=PaneImage;
     V d_direct=rgb(0),d_fire=rgb(0);
     V *dd=primary_split ? &d_direct : NULL;
     V direct=reuse ? pt_reuse(e,pixel,&s,&l,h.t,time,n,last,dd) : pt_direct(w,&s,&l,time,n,depth,last,dd);
