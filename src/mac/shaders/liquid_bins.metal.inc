@@ -8,7 +8,7 @@ struct LiquidParticle {
 };
 struct LiquidParams {
     float4 extentWalls, originH, gravityRho, fluid, step, solve;
-    uint count, solids, shift, groups;
+    uint count, solids;
     float elapsed, contact;
 };
 
@@ -35,13 +35,17 @@ kernel void liquid_keys(constant SpUni &u [[buffer(0)]], device const uint *page
     }
 }
 
-kernel void liquid_histogram(constant LiquidParams &l [[buffer(4)]], device const uint2 *pairs [[buffer(6)]],
+// Shared with the anisotropic surface pass. One record per key, independent
+// of how many keys each particle contributes.
+struct LiquidSort { uint count, shift, groups, limit; };
+
+kernel void liquid_histogram(constant LiquidSort &l [[buffer(4)]], device const uint2 *pairs [[buffer(6)]],
                              device uint *hist [[buffer(8)]], uint i [[thread_position_in_grid]],
                              uint tid [[thread_position_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {
     threadgroup atomic_uint counts[256];
     atomic_store_explicit(counts + tid, 0, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (i < 4 * l.count)
+    if (i < l.count)
         atomic_fetch_add_explicit(counts + ((pairs[i].x >> l.shift) & 255u), 1u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     hist[256 * group + tid] = atomic_load_explicit(counts + tid, memory_order_relaxed);
@@ -49,7 +53,7 @@ kernel void liquid_histogram(constant LiquidParams &l [[buffer(4)]], device cons
 
 // One lane per digit. The first pass gives the global offset of each digit,
 // the second its exclusive prefix in each consecutive block of 256 pairs.
-kernel void liquid_prefix(constant LiquidParams &l [[buffer(4)]], device uint *hist [[buffer(8)]],
+kernel void liquid_prefix(constant LiquidSort &l [[buffer(4)]], device uint *hist [[buffer(8)]],
                           uint tid [[thread_position_in_threadgroup]]) {
     threadgroup uint sums[8];
     uint n = 0;
@@ -65,7 +69,7 @@ kernel void liquid_prefix(constant LiquidParams &l [[buffer(4)]], device uint *h
     }
 }
 
-kernel void liquid_scatter(constant LiquidParams &l [[buffer(4)]], device const uint2 *pairs [[buffer(6)]],
+kernel void liquid_scatter(constant LiquidSort &l [[buffer(4)]], device const uint2 *pairs [[buffer(6)]],
                            device uint2 *out [[buffer(7)]], device const uint *hist [[buffer(8)]],
                            uint i [[thread_position_in_grid]], uint tid [[thread_position_in_threadgroup]],
                            uint group [[threadgroup_position_in_grid]]) {
@@ -73,12 +77,12 @@ kernel void liquid_scatter(constant LiquidParams &l [[buffer(4)]], device const 
     threadgroup atomic_uint masks[8 * 256];
     for (uint j = 0; j < 8; ++j) atomic_store_explicit(masks + j*256 + tid, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint2 item = i < 4*l.count ? pairs[i] : uint2(0);
+    uint2 item = i < l.count ? pairs[i] : uint2(0);
     uint digit = (item.x >> l.shift) & 255u;
     uint bit = 1u << (tid & 31), word = tid >> 5;
     atomic_fetch_or_explicit(masks + 256*word + digit, bit, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (i >= 4*l.count) return;
+    if (i >= l.count) return;
     uint rank = hist[256*group + digit];
     for (uint j = 0; j <= word; ++j) {
         uint m = atomic_load_explicit(masks + 256*j + digit, memory_order_relaxed);
@@ -87,11 +91,11 @@ kernel void liquid_scatter(constant LiquidParams &l [[buffer(4)]], device const 
     out[rank] = item;
 }
 
-kernel void liquid_ranges(constant SpUni &u [[buffer(0)]], constant LiquidParams &l [[buffer(4)]],
+kernel void liquid_ranges(constant LiquidSort &l [[buffer(4)]],
                           device const uint2 *pairs [[buffer(6)]], device uint *range [[buffer(9)]],
                           uint i [[thread_position_in_grid]]) {
     uint k = pairs[i].x;
-    if (k >= 4 * 512 * u.stride) return;
+    if (k >= l.limit) return;
     if (i == 0 || pairs[i-1].x != k) range[2*k] = i;
-    if (i+1 == 4*l.count || pairs[i+1].x != k) range[2*k+1] = i+1;
+    if (i+1 == l.count || pairs[i+1].x != k) range[2*k+1] = i+1;
 }

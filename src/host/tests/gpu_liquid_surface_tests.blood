@@ -1,0 +1,201 @@
+/// Topology and replay checks use the same directed-edge and volume oracles
+/// as the CPU surfacer. A changed vertex numbering need not change the mesh.
+namespace bloodshot
+
+priv fn checked_surface(points: [LiquidParticle], options: LiquidSurfaceOptions) -> LiquidSurface
+    needs { Host, std.tasks.Tasks, std.sys.Stdio } fails { Error } {
+    let gpu = surface_liquid_gpu(points, options)?
+    let again = surface_liquid_gpu(points, options)?
+    assert_surfaces_bit_eq(gpu, again)
+    assert gpu.buffer_bytes == again.buffer_bytes && gpu.buffer_bytes > 0
+    assert gpu.stats.verts == gpu.mesh.positions.len()
+    assert gpu.stats.tris * 3 == gpu.mesh.indices.len()
+    assert_surface_finite(gpu)
+    for i in 0..gpu.mesh.uvs.len() {
+        let uv = gpu.mesh.uvs[i]
+        assert std.f32.is_finite(uv.u) && std.f32.is_finite(uv.v)
+        assert uv.u.to_bits() == again.mesh.uvs[i].u.to_bits()
+        assert uv.v.to_bits() == again.mesh.uvs[i].v.to_bits()
+    }
+    let (volume, boundary, duplicates) = signed_volume_and_closed(gpu.mesh)
+    assert volume > 0.0 && boundary == 0 && duplicates == 0
+    for t in 0..gpu.stats.tris {
+        let a = gpu.mesh.positions[gpu.mesh.indices[3*t].to_u64()]
+        let b = gpu.mesh.positions[gpu.mesh.indices[3*t+1].to_u64()]
+        let c = gpu.mesh.positions[gpu.mesh.indices[3*t+2].to_u64()]
+        let area = b.sub(a).cross(c.sub(a))
+        assert area.dot(area) > 0.0
+    }
+    let cpu = surface_liquid_par(points, options, 0)?
+    let (reference, open, repeated) = signed_volume_and_closed(cpu.mesh)
+    assert reference > 0.0 && open == 0 && repeated == 0
+    let delta = std.f64.abs(volume / reference - 1.0)
+    std.sys.Stdio.eprintln("Surface ${points.len()} particles: ${cpu.stats.tris} CPU / ${gpu.stats.tris} GPU triangles, relative volume error $delta")
+    assert delta < 0.001
+    assert gpu.droplets.len() == cpu.droplets.len()
+    assert connected_components(gpu.mesh) == connected_components(cpu.mesh)
+    gpu
+}
+
+test "bloodshot.gpu: liquid surface routes isolated particles in order, including empty input" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let opts = LiquidSurfaceOptions { droplet_radius_scale: 1.5 }
+        let empty = surface_liquid_gpu([], opts)?
+        assert empty.stats.tris == 0 && empty.mesh.positions.is_empty() && empty.droplets.is_empty()
+        let a = LiquidParticle { pos: v3(500.0, -120.0, 42.0), vel: v3(2.0, 0.0, 1.0), radius: 0.004 }
+        let b = LiquidParticle { pos: v3(-20.0, 0.0, 0.0), radius: 0.002 }
+        let spray = surface_liquid_gpu([a,b], opts)?
+        assert spray.stats.active_bricks == 0 && spray.droplets.len() == 2
+        assert spray.droplets[0].pos.x == a.pos.x && spray.droplets[0].vel.x == a.vel.x
+        assert spray.droplets[1].pos.x == b.pos.x
+        assert std.f32.abs(spray.droplets[0].radius - 0.006) < 1e-7
+    }
+}
+
+test "bloodshot.gpu: spherical liquid kernel is outward CCW with radial analytic normals" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.tasks.PoolTasks, std.sys.SystemStdio } {
+        let p = LiquidParticle { pos: v3(-0.1, 0.03, 0.08), radius: 0.005 }
+        let opts = LiquidSurfaceOptions {
+            isolated_neighbors: 0, voxel_size: 0.0006, smooth_radius: 0.022, kn: 0.65,
+        }
+        let result = checked_surface([p], opts)?
+        let m = move result.mesh
+        assert result.droplets.is_empty() && result.stats.active_bricks > 1
+        for i in 0..m.positions.len() {
+            let radial = m.positions[i].sub(p.pos)
+            assert m.normals[i].dot(radial) > 0.95 * radial.length()
+        }
+        for t in 0..result.stats.tris {
+            let a = m.positions[m.indices[3*t].to_u64()]
+            let b = m.positions[m.indices[3*t+1].to_u64()]
+            let c = m.positions[m.indices[3*t+2].to_u64()]
+            assert b.sub(a).cross(c.sub(a)).dot(a.sub(p.pos)) > 0.0
+        }
+    }
+}
+
+test "bloodshot.gpu: one-particle sheet stays connected, with no holes or spray contamination" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.tasks.PoolTasks, std.sys.SystemStdio } {
+        let v = v3(1.25, -0.5, 2.0)
+        let points = build_flat_sheet(v3(-0.02, 0.01, 0.0), 0.002, 20, v)
+        points.push(LiquidParticle { pos: v3(500.0, -120.0, 42.0), radius: 0.001 })
+        let opts = LiquidSurfaceOptions { voxel_size: 0.0012, smooth_radius: 0.005 }
+        let result = checked_surface(points.view_of(), opts)?
+        assert result.droplets.len() == 1 && result.droplets[0].pos.x == 500.0
+        assert connected_components(result.mesh) == 1
+        // A connected, closed triangulated disk thickened on both sides is
+        // genus zero: V - E + F = 2 and E = 3F/2. A pinhole changes this.
+        assert 2 * result.stats.verts == result.stats.tris + 4
+        for velocity in result.velocities { assert velocity.sub(v).length() < 1e-5 }
+    }
+}
+
+test "bloodshot.gpu: distant meshed drops occupy a sparse 512 voxel domain without smoothing" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.tasks.PoolTasks, std.sys.SystemStdio } {
+        let a = LiquidParticle { pos: v3(0.0, 0.0, 0.0), radius: 0.002 }
+        let b = LiquidParticle { pos: v3(0.51, 0.51, 0.51), radius: 0.002 }
+        let opts = LiquidSurfaceOptions {
+            voxel_size: 0.001, smooth_radius: 0.008, isolated_neighbors: 0, smooth_iters: 0,
+        }
+        let result = checked_surface([a,b], opts)?
+        assert result.stats.total_bricks > 64*64*64
+        assert result.stats.active_bricks <= 54 && result.buffer_bytes < 8*1024*1024
+        assert connected_components(result.mesh) == 2
+    }
+}
+
+test "bloodshot.gpu: liquid surface rejects invalid input, draft mode and exceeded budgets" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let p = LiquidParticle { pos: v3(0.0, 0.0, 0.0), radius: 0.01 }
+        let o = LiquidSurfaceOptions { isolated_neighbors: 0, voxel_size: 0.002 }
+        let invalid = try surface_liquid_gpu([p], LiquidSurfaceOptions { voxel_size: 0.0, ..o })
+        let draft = try surface_liquid_gpu([p], LiquidSurfaceOptions { mode: .ZhuBridson, ..o })
+        let bricks = try surface_liquid_gpu([p], LiquidSurfaceOptions { max_active_bricks: 1, ..o })
+        let triangles = try surface_liquid_gpu([p], LiquidSurfaceOptions { max_tris: 1, ..o })
+        assert invalid.is_err() && draft.is_err() && bricks.is_err() && triangles.is_err()
+    }
+}
+
+test "bloodshot.gpu: filled spherical drop retains smooth normals and interpolated motion" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.tasks.PoolTasks, std.sys.SystemStdio } {
+        let pts: Vec<LiquidParticle> = []
+        for k in -9i64..=9i64 {
+            for j in -9i64..=9i64 {
+                for i in -9i64..=9i64 {
+                    let pos = v3(i.to_f32(), j.to_f32(), k.to_f32())
+                    if pos.length() > 9.25 { continue }
+                    pts.push(LiquidParticle {
+                        pos: pos.mul(0.002), vel: v3(-pos.z, 2.0, pos.x), radius: 0.0012,
+                    })
+                }
+            }
+        }
+        let options = LiquidSurfaceOptions {
+            smooth_radius: 0.0076, voxel_size: 0.001, kr: 3.0, ks: 1.05, center_smooth: 0.8,
+        }
+        let result = checked_surface(pts.view_of(), options)?
+        assert connected_components(result.mesh) == 1
+        for i in 0..result.stats.verts {
+            let p = result.mesh.positions[i]
+            assert result.mesh.normals[i].dot(p.unit()) > 0.95
+            let vel = result.velocities[i]
+            assert std.f32.abs(vel.y - 2.0) < 1e-4
+            assert std.f32.abs(vel.x + p.z*500.0) < 3.0
+            assert std.f32.abs(vel.z - p.x*500.0) < 3.0
+        }
+    }
+}
+
+// A corrugated, rising crown on a pool. Eight samples per grid cell;
+// advance the same physical impact once before extracting either mesh.
+priv fn splash_frame(n: u32) needs { Host, std.tasks.Tasks, std.sys.Stdio } fails { Error } {
+    let h = 0.24f32 / n.to_f32()
+    let cfg = LiquidConfig {
+        nx: n, ny: n, nz: n, dx: h, narrow_band_cells: 0.0, pressure_tol: 0.001,
+        preserve_sheets: false, reseed_density: false, flip_blend: 0.25,
+    }
+    let radius = n.to_u64() / 5
+    let ps: Vec<ApicParticle> = []
+    for k in 0..(2*radius) {
+        for i in 0..(2*radius) {
+            let x = (i.to_f32()+0.5)/radius.to_f32() - 1.0
+            let z = (k.to_f32()+0.5)/radius.to_f32() - 1.0
+            let r = std.f32.sqrt(x*x + z*z)
+            if r >= 1.0 { continue }
+            let crest = (r - 0.76) / 0.13
+            let wave = std.f32.exp(-crest*crest) * (1.0 + 0.32*std.f32.cos(15.0*x)*std.f32.sin(12.0*z))
+            let height = ((0.29 + 0.68*wave)*radius.to_f32()).to_u64()
+            for j in 0..height {
+                let y = (j.to_f32()+0.5)*0.5*h
+                let spread = 0.5*h*radius.to_f32() + 0.22*y
+                ps.push(ApicParticle {
+                    pos: v3(0.12 + x*spread, y, 0.12 + z*spread),
+                    vel: v3(0.3*x, 1.4*wave, 0.3*z),
+                })
+            }
+        }
+    }
+    let step = step_liquid_gpu(mut ps, cfg, [], 0.0006)?
+    assert step.active_bricks > 1
+    let points = Vec.with_capacity<LiquidParticle>(ps.len())
+    for p in ps { points.push(LiquidParticle { pos: p.pos, vel: p.vel, radius: 0.63*h }) }
+    let opts = LiquidSurfaceOptions { voxel_size: 0.5*h, smooth_radius: 1.35*h }
+    let result = checked_surface(points.view_of(), opts)?
+    assert result.stats.tris > 10000 && result.stats.verts > 5000
+}
+
+test "bloodshot.gpu: 128 cubed APIC splash has repeatable welded surface and CPU volume" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.tasks.PoolTasks, std.sys.SystemStdio } { splash_frame(128)? }
+}
+
+test "bloodshot.gpu: 256 cubed APIC splash has repeatable welded surface and CPU volume" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.tasks.PoolTasks, std.sys.SystemStdio } { splash_frame(256)? }
+}

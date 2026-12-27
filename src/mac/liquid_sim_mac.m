@@ -2,6 +2,7 @@
 // footprint, CFL bound and compact particle stream cross the CPU/GPU seam.
 // Transfer, cut cells, the entire pressure hierarchy and advection are Metal.
 #import "sparse_volume_internal.h"
+#import "liquid_sort.h"
 #include <math.h>
 #include <simd/simd.h>
 #include <stdlib.h>
@@ -11,10 +12,10 @@
 typedef simd_float4 F4;
 typedef struct {
     F4 extent_walls, origin_h, gravity_rho, fluid, step, solve;
-    uint32_t count, solids, shift, groups;
+    uint32_t count, solids;
     float elapsed, contact;
 } LiquidParams;
-_Static_assert(sizeof(LiquidParams) == 128, "liquid uniforms must match the Metal layout");
+_Static_assert(sizeof(LiquidParams) == 112, "liquid uniforms must match the Metal layout");
 _Static_assert(offsetof(LiquidParams, count) == 24*sizeof(float), "liquid parameter layout");
 
 enum {
@@ -135,7 +136,7 @@ static bool allocate_grid(LiquidGrid *g, const float *p, const float *solid, cha
     g->solids = buffer(g,l.solids ? obstacles : 80);
     g->pairs = buffer(g,pairs*8);
     g->scratch = buffer(g,pairs*8);
-    g->hist = buffer(g,1024ull*l.groups);
+    g->hist = buffer(g,1024ull*((pairs+255)/256));
     g->range = buffer(g,cells*32);
     g->faces = buffer(g,cells*48);
     g->matrix = buffer(g,cells*16);
@@ -190,18 +191,8 @@ static void transfer(id<MTLComputeCommandEncoder> ce, LiquidGrid *g) {
     uint32_t cells = 512*v->cap;
     bind_grid(ce,g);
     run(ce,Keys,l.count);
-    for (l.shift = 0; l.shift < 32 && ((4*cells-1) >> l.shift); l.shift += 8) {
-        [ce setBytes:&l length:sizeof(l) atIndex:4];
-        run(ce,Histogram,256*l.groups);
-        run(ce,Prefix,256);
-        run(ce,Scatter,256*l.groups);
-        id<MTLBuffer> temp = g->pairs;
-        g->pairs = g->scratch;
-        g->scratch = temp;
-        [ce setBuffer:g->pairs offset:0 atIndex:6];
-        [ce setBuffer:g->scratch offset:0 atIndex:7];
-    }
-    run(ce,Ranges,4*l.count);
+    bs_liquid_sort(ce,&kernels[Histogram],&g->pairs,&g->scratch,4*l.count,4*cells);
+    [ce setBytes:&l length:sizeof l atIndex:4];
     if (l.solids) [ce setBuffer:v->f[BsSpT0] offset:0 atIndex:13];
     run(ce,P2g,cells);
     if (l.solids) {
@@ -309,7 +300,6 @@ static bool simulate(LiquidParams l, float *p, const float *solid, double *out, 
     for (uint32_t s = 0; s < steps && l.count; ++s) @autoreleasepool {
         LiquidGrid g = {0};
         l.elapsed = s*l.step.x;
-        l.groups = (4*l.count+255)/256;
         g.l = l;
         if (!allocate_grid(&g,p,solid,err,cap) || !advance(&g,err,cap)) return false;
         const float *src = g.particles.contents;
