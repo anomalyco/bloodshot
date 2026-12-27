@@ -100,17 +100,21 @@ static bool video_index(BsVideoReader *r, AVAssetTrack *track, AVSampleCursor *f
     // Preserve its decode-order entry before sorting; a non-sync start stays invalid.
     uint32_t sync = frames[0].sync;
     qsort(frames, r->samples, sizeof(*frames), compare_pts);
+    CMTime origin = kCMTimeInvalid;
     for (uint32_t i = 0; i < r->samples; ++i) {
         BsVideoFrame f = frames[i];
         if (f.sync != UINT32_MAX) sync = f.decode;
-        if (i + 1 < r->samples && CMTimeCompare(CMTimeMake(frames[i + 1].pts, scale), range.start) <= 0)
-            continue;
         CMTime pts = CMTimeMake(f.pts, scale);
+        // Drop pre-roll samples strictly before the edit's media_time (keeping their sync point
+        // above) and rebase visible timestamps to the first kept sample, matching FFmpeg's
+        // edit-list trimming and the Linux reader when media_time falls between two frames.
+        if (CMTimeCompare(pts, range.start) < 0) continue;
         if (CMTimeCompare(pts, end) >= 0) break;
         if (sync > f.decode) return bs_video_fail("video picture has no preceding sync sample");
         f.sync = sync;
         if (sync < f.decode) r->has_inter = true;
-        CMTime t = CMTimeConvertScale(CMTimeSubtract(pts, range.start), NSEC_PER_SEC,
+        if (!r->count) origin = pts;
+        CMTime t = CMTimeConvertScale(CMTimeSubtract(pts, origin), NSEC_PER_SEC,
                                       kCMTimeRoundingMethod_RoundTowardNegativeInfinity);
         if (!CMTIME_IS_NUMERIC(t) || (r->count && t.value <= (int64_t)frames[r->count - 1].start_ns))
             return bs_video_fail("invalid or duplicate video presentation timestamp");
