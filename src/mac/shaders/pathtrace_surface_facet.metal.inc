@@ -94,6 +94,18 @@ inline float3 triangle_hit_pos(device const Object &o, device const Vertex *mesh
 #endif
     return object_basis(o,time)*lp+org;
 }
+#if MOVING == 2
+// A comb ring has three transported radial normals and a seam duplicate.
+// Recover the knot tangent from two spokes, independent of which face
+// was hit. Interpolate those tangents rather than the triangle's UV slope.
+float3 comb_axis(device const Vertex *mesh,uint index,uint count,float time) {
+    uint k=index&~3u;
+    if (k+1>=count) return 0;
+    float3 a=mix(float3(mesh[k].n),float3(mesh[k+count].n),time);
+    float3 b=mix(float3(mesh[k+1].n),float3(mesh[k+count+1].n),time);
+    return cross(a,b);
+}
+#endif
 Surface filtered_surface(device const Object &o, device const Vertex *mesh, device const uint *ix,
                          device const MapBank &bank, float2 bc, float3 view, float time, float pitch, Footprint foot,
                          bool allowPom) {
@@ -251,6 +263,31 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
     }
     Frame f = tangent_frame(basis,n,a,b,c);
     if (has_fiber && o.finish.w==0 && o.cone.w==6) {
+        if (o.lamp.x==0 && (o.cone.z==3 || o.cone.z==4)) {
+#if MOVING == 2
+            if (o.span.y&kBsTwoPoses) {
+                uint count=o.span.y&kBsCountMask;
+                float3 first=comb_axis(mesh,ix[0],count,time);
+                float3 other=comb_axis(mesh,a.uv.y==b.uv.y ? ix[2] : ix[1],count,time);
+                float3 axis=basis*mix(first,other,a.uv.y==b.uv.y ? bc.y : bc.x);
+                float3 around=cross(axis,n);
+                if (dot(around,around)>1.e-20f) {
+                    f.t=normalize(around);
+                    f.b=cross(n,f.t);
+                }
+            }
+#endif
+            float density=1.f+.12f*(1-saturate(uv.y));
+            if (any(o.cone.xy>0)) {
+                // Hash the swatch, never an interpolated float or a world
+                // position. The two effects use independent variates.
+                uint key=uint(a.uv.x*4096.f);
+                density*=exp((2*uniform01(key)-1)*o.cone.x);
+                rough*=1+o.cone.y*(2*uniform01(key^0x9e3779b9u)-1);
+            }
+            // sigma_a is proportional to log(reflectance)^2.
+            base=powr(max(saturate(base),1.e-10f),float3(sqrt(density)));
+        }
         bool entry=dot(hit.geometric,view)>=0;
         Vertex x=a,y=b;
         if (b.uv.y==c.uv.y) x=c;

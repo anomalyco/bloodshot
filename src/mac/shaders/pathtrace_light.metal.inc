@@ -114,6 +114,34 @@ float fiber_exit(World scene,device const Object *objects,Lobes m,float3 p,float
     return min(end,past_pane(h.distance));
 }
 
+// Directional deep transmittance for the two-stream closure. Count actual
+// walls in the same bundle (two per shaft), integrating half the mean
+// projected chord pi/2 per wall. Never jump a different object. At the
+// work bound, ordinary visibility or the next path vertex takes over.
+float fiber_bundle_exit(World scene,device const Object *objects,Lobes m,float3 p,float3 l,
+                        float end,float time,uint mask,thread float3 &throughput) {
+    float start=fiber_exit(scene,objects,m,p,l,end,time,mask);
+    if (!is_fiber(m) || m.strand.globalShare<=0 || m.strand.diffuse<.001f || start>=end) return start;
+    Query q;
+    q.assume_geometry_type(geometry_type::triangle);
+    uint walls=0;
+    [[unroll(1)]] for (;walls<16;++walls) {
+        auto h=visible_hit(q,ray(p,l,start,end),scene,mask,time);
+        if (h.type==intersection_type::none || objects+h.instance_id!=m.material) break;
+#if SPECIALIZE
+        if (has_spheres && sphere_occluded(scene.spheres,ray(p,l,start,h.distance),mask,time)) break;
+#endif
+        start=min(end,past_pane(h.distance));
+        if (start>=end) { ++walls; break; }
+    }
+    if (walls) {
+        float co=sqrt(1-sq(m.strand.sine/1.55f));
+        float ci=sqrt(1-sq(dot(l,m.frame.b)/1.55f));
+        throughput*=exp(m.strand.optical*(co/ci*(pi/8)*float(walls)));
+    }
+    return start;
+}
+
 // A measured coverage map stays on the plate as the view reverses.
 // The negative face was wound with -u. Undo its sign here. Width is
 // a world-space cone; point connections use the base level.

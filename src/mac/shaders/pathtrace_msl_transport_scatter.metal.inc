@@ -563,7 +563,7 @@
         }
         r=ray(light_origin(m,origin,l),l,0.f,INFINITY);
         if (studio_mis) launch=PanelRay{r.origin,r.direction,o.nz.w};
-        if (is_fiber(m)) r.min_distance=fiber_exit(scene,objects,m,r.origin,l,INFINITY,time,mask);
+        if (is_fiber(m)) r.min_distance=fiber_bundle_exit(scene,objects,m,r.origin,l,INFINITY,time,mask,weight);
 #if BS_SURFACE_ONLY
         stepAlive=true;
       } while (false);

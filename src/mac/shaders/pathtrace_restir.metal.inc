@@ -473,7 +473,8 @@ Response direct_light(World scene,device const Object *objects,device const MapB
     Response none={float3(0),float3(0),0};
     if (pick.f.pdf<=0) return none;
     pos=light_origin(m,pos,pick.dir);
-    float first=fiber_exit(scene,objects,m,pos,pick.dir,pick.distance,time,2u);
+    float3 bundle=1;
+    float first=fiber_bundle_exit(scene,objects,m,pos,pick.dir,pick.distance,time,2u,bundle);
     float corona=1;
     if (pick.star>=0) {
         Query test;
@@ -493,6 +494,6 @@ Response direct_light(World scene,device const Object *objects,device const MapB
         filter*=thermal_shadow_all(bank,hot,cam,pos,pick.dir,pick.distance,time,uniform01(airKey.x^0x13af7u));
     if (has_cryo) filter*=exp(-cryo_tau(cold,pos,pick.dir,pick.distance));
 #endif
-    float3 scale=filter*((W*corona)*transmittance(cam,pos,pick.dir,pick.distance,airKey));
+    float3 scale=filter*bundle*((W*corona)*transmittance(cam,pos,pick.dir,pick.distance,airKey));
     return Response{pick.f.diffuse*scale,pick.f.gloss*scale,pick.f.pdf};
 }

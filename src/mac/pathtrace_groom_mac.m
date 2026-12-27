@@ -120,6 +120,15 @@ bool bs_groom_expand(id<MTLCommandBuffer> cb,BsTrace *frame,id<MTLBuffer> vb,id<
         [ce setBuffer:vb offset:32ul*span.x atIndex:0];
         [ce setBuffer:vertices offset:32*first atIndex:3];
         [ce setBuffer:indices offset:4*base atIndex:4];
+        // A pigmented groom can encode one stable swatch per child in U.
+        // Mark expanded guides in the private object copy (3/4 vs 1/2)
+        // so a sweep or a ribbon cannot be mistaken for a comb.
+        BsObject *o=&objects[i];
+        bool pigment=o->finish.w==BS_DRAW_INSTANCE && o->cone.w==6 && o->lamp.x==0 &&
+                     (o->cone.z==1 || o->cone.z==2);
+        uint32_t swatch=pigment && (o->cone.x>0 || o->cone.y>0);
+        if (pigment) o->cone.z+=2;
+        [ce setBytes:&swatch length:sizeof(swatch) atIndex:6];
         NSUInteger at=8ul*span.x+16;
         simd_uint4 run={0,0,0,(uint32_t)s.vertices};
         for (NSUInteger k=0;k<span.w;++k) {

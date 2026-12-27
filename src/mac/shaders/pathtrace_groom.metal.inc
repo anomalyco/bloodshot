@@ -107,6 +107,7 @@ float3 unit_or(float3 v,float3 other) {
 kernel void comb(constant Bounds &box [[buffer(0)]],constant Guide &g [[buffer(1)]],
                  device const Knot *tape [[buffer(2)]],device Vertex *out [[buffer(3)]],
                  device uint *ix [[buffer(4)]],constant Run &run [[buffer(5)]],
+                 constant uint &swatch [[buffer(6)]],
                  uint2 tid [[thread_position_in_grid]]) {
     uint id=tid.x;
     device const Knot *keys=tape+tid.y;
@@ -154,7 +155,11 @@ kernel void comb(constant Bounds &box [[buffer(0)]],constant Guide &g [[buffer(1
             x.p=here.p+here.r*n;
             x.n=n;
             float u=float(k)/3.f;
-            if (box.lip.w>0) u=.001f+.998f*tint+.0017f*(u-.5f);
+            // Keep the four distinct U values required by the tangent
+            // frame, all strictly inside one exactly representable bin.
+            // Both shutter keys use the same (guide seed, child ordinal).
+            if (swatch) u=(floor(4096.f*tint)+.125f+.75f*u)/4096.f;
+            else if (box.lip.w>0) u=.001f+.998f*tint+.0017f*(u-.5f);
             x.uv=float2(u,v);
             out[base+k+tid.y*run.total]=x;
             if (tid.y==0 && j+1<count && k<3) {

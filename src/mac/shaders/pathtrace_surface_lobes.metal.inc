@@ -50,7 +50,7 @@ Lobes finish(Surface s, device const Object &o,float3 view,device const MapBank 
     if (has_fiber && m.fiberRadius!=0) {
         float betaN=o.optic.x>0 ? max(.10f,o.optic.x) : .30f;
         m.strand=fiber_finish(s.frame.b,view,s.strand.x,s.frame.n,abs(s.strand.y)==ribbon_radius,
-                              s.base,s.rough,betaN);
+                              s.base,s.rough,betaN,o.lamp.x==0 && (o.cone.z==2 || o.cone.z==4));
         m.kd=0;
         m.ps=1;
         m.pc=0;

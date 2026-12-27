@@ -19,7 +19,7 @@ struct Fiber {
     uint panels;
     float4 weights;
     float3 normal, bulk;
-    float transverse,diffuse;
+    float transverse,diffuse,globalShare;
     Chord hit;
 };
 float3 fiber_radial(float3 axis,float3 view) {
@@ -115,7 +115,7 @@ float4 fiber_escaped(Fiber f,Chord c) {
 }
 
 Fiber fiber_finish(float3 axis,float3 view,float h,float3 normal,bool ribbon,
-                   float3 color,float beta,float n) {
+                   float3 color,float beta,float n,bool dual) {
     Fiber f={};
     f.radial=fiber_radial(axis,view);
     f.sine=clamp(dot(view,axis),-1.f,1.f);
@@ -134,6 +134,21 @@ Fiber fiber_finish(float3 axis,float3 view,float h,float3 normal,bool ribbon,
     f.v=sq(.726f*b+.812f*b*b+3.7f*powr(b,20.f));
     if (!ribbon) {
         f.hit=fiber_chord(f,h);
+        if (dual) {
+            // Zinke et al. (2008), two-stream approximation. Move part
+            // of TT into neighbouring fibres, leaving R and TRT sharp.
+            // Two additional cortex crossings suppress the broad lobe
+            // for dark fibres. The two terms sum to the original TT.
+            // Use one split probability for RGB: separate channel-wise
+            // weights would shift the hue of the remaining narrow TT.
+            float a=saturate(lum(exp(f.optical)));
+            f.bulk=f.hit.tt*(.75f*a*a);
+            f.hit.tt-=f.bulk;
+            f.diffuse=lum(f.bulk);
+            // Sum repeated forward events, then one backward event.
+            // Split the return equally between the two hemispheres.
+            f.globalShare=.5f*.07f*a/(1-.93f*a);
+        }
         f.weights=fiber_energy(f.hit);
     } else {
         f.normal=normal;
@@ -199,6 +214,15 @@ float3 fiber_pair(Fiber f,Chord c,float4 M,float phi) {
     float3 N=.5f*(fiber_N(f,phi-centers)+fiber_N(f,-phi-centers));
     return fiber_power(c,M*float4(N,.5f/pi));
 }
+// Local forward scatter about the incident ray (cos^3, integral pi/2)
+// plus global isotropic return. Both integrate to one over solid angle.
+float3 fiber_forward(Fiber f,float3 axis) {
+    return -(f.radial*f.cosine+axis*f.sine);
+}
+float fiber_phase(Fiber f,float3 axis,float3 light) {
+    float mu=saturate(dot(fiber_forward(f,axis),light));
+    return mix(2*mu*mu*mu,.25f,f.globalShare)/pi;
+}
 Response fiber_evaluate(Fiber f,float3 axis,float3 light) {
     float nl=dot(f.normal,light);
     if (f.panels && nl<=0) return Response{float3(0),float3(0),0};
@@ -218,7 +242,8 @@ Response fiber_evaluate(Fiber f,float3 axis,float3 light) {
     if (!f.panels) {
         float3 centers=f.hit.offset+float3(0,1,2)*f.hit.step;
         float4 d=M*float4(fiber_N(f,phi-centers),.5f/pi);
-        return Response{float3(0),fiber_power(f.hit,d),dot(f.weights,d)};
+        float phase=f.diffuse>0 ? fiber_phase(f,axis,light) : 0.f;
+        return Response{float3(0),fiber_power(f.hit,d)+f.bulk*phase,dot(f.weights,d)+f.diffuse*phase};
     }
     float3 single=0;
     float width=.5f*pi/f.panels;
@@ -238,6 +263,12 @@ Response fiber_evaluate(Fiber f,float3 axis,float3 light) {
 float3 fiber_scatter(Fiber f,float3 axis,float3 u) {
     if (u.z<f.diffuse) {
         float a=2*pi*u.x;
+        if (!f.panels) {
+            float3 dir=fiber_forward(f,axis);
+            float3 t=basis_x(dir);
+            float mu=u.z<f.diffuse*f.globalShare ? 2*u.y-1 : sqrt(sqrt(u.y));
+            return mu*dir+sqrt(saturate(1-mu*mu))*(cos(a)*t+sin(a)*cross(dir,t));
+        }
         return sqrt(1-u.y)*f.normal+sqrt(u.y)*(cos(a)*axis+sin(a)*cross(axis,f.normal));
     }
     // Recycle the conditional position inside the chosen order's mass
