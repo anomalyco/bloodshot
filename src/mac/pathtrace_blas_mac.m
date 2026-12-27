@@ -22,6 +22,8 @@ static const NSUInteger kBlasCacheMaxTotal = 192u << 20;
 static const NSUInteger kBlasCacheMaxProtected = 160u << 20;
 static const NSUInteger kBlasCacheMaxMotion = 32u << 20;
 static const NSUInteger kBlasCacheMaxInput = 32u << 20;
+// Skip compaction on small static meshes so tiny props avoid an extra GPU sync.
+static const NSUInteger kBlasCompactMinBytes = 256u << 10;
 
 typedef struct {
     bool used, protectedSeg, ready, pair;
@@ -39,6 +41,7 @@ static BsBlasEntry g_blas_cache[BsBlasCacheCap];
 static uint64_t g_blas_clock = 0, g_blas_gen = 0, g_blas_evictions = 0;
 static NSUInteger g_blas_total = 0, g_blas_prot_total = 0;
 static NSUInteger g_blas_motion_total = 0, g_blas_motion_count = 0;
+static uint64_t g_blas_compacted_count = 0, g_blas_compact_before = 0, g_blas_compact_after = 0;
 
 static inline bool blas_cache_disabled(void) {
     const char *v = getenv("BLOODSHOT_NO_BLAS_CACHE");
@@ -191,7 +194,7 @@ static void blas_cache_store(id<MTLDevice> dev, id<MTLCommandBuffer> cb,
         BsBlasEntry *e = &g_blas_cache[slot];
         e->used = true;
         e->protectedSeg = false;
-        e->ready = false;
+        e->ready = (cb == nil);
         e->pair = pair;
         memcpy(e->digest, digest, CC_SHA256_DIGEST_LENGTH);
         e->dev = dev;
@@ -452,6 +455,70 @@ BsAccel bs_trace_blas_into(id<MTLCommandBuffer> cb, id<MTLBuffer> vb, NSUInteger
     return dst;
 }
 
+// Builds a cacheable, non-refittable static BLAS on standalone command buffers
+// and compacts it before returning, so the caller's uncommitted (not-yet-enqueued)
+// command buffer is never waited on and the uncompacted BLAS is freed at once.
+static BsAccel bs_trace_build_compacted(id<MTLCommandQueue> queue, id<MTLDevice> dev,
+                                        MTLPrimitiveAccelerationStructureDescriptor *desc,
+                                        MTLAccelerationStructureSizes sizes,
+                                        NSUInteger *outBytes, char *err, size_t cap) {
+    const NSUInteger sz = sizes.accelerationStructureSize;
+    BsAccel result = nil;
+    NSUInteger finalBytes = sz;
+    @autoreleasepool {
+        id<MTLCommandBuffer> buildCb = [queue commandBuffer];
+        BsAccel raw = buildCb ? [dev newAccelerationStructureWithSize:sz] : nil;
+        id<MTLBuffer> scratch = raw ? pool_acquire_scratch(dev, buildCb, sizes.buildScratchBufferSize) : nil;
+        id<MTLBuffer> sizeBuf = scratch
+            ? [dev newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared]
+            : nil;
+        if (!buildCb || !raw || !scratch || !sizeBuf) {
+            if (err && cap) bs_err_set(err, cap, "Scene3D BLAS allocation failed");
+            return nil;
+        }
+        memset(sizeBuf.contents, 0, sizeof(uint32_t));
+        id<MTLAccelerationStructureCommandEncoder> enc = bs_metal_accel(buildCb, "Scene3D BLAS", err, cap);
+        if (!enc) return nil;
+        [enc buildAccelerationStructure:raw descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
+        [enc writeCompactedAccelerationStructureSize:raw toBuffer:sizeBuf offset:0];
+        [enc endEncoding];
+        if (!bs_metal_finish(buildCb, "Scene3D BLAS", err, cap)) return nil;
+
+        uint32_t compact32 = 0;
+        memcpy(&compact32, sizeBuf.contents, sizeof(compact32));
+        const NSUInteger compactSz = (NSUInteger)compact32;
+        if (compactSz == 0 || compactSz >= sz) {
+            result = raw;
+        } else {
+            BsAccel compact = [dev newAccelerationStructureWithSize:compactSz];
+            if (!compact) {
+                result = raw;
+            } else {
+                id<MTLCommandBuffer> copyCb = [queue commandBuffer];
+                if (!copyCb) {
+                    if (err && cap) bs_err_set(err, cap, "Scene3D BLAS compaction command buffer unavailable");
+                    return nil;
+                }
+                id<MTLAccelerationStructureCommandEncoder> cenc =
+                    bs_metal_accel(copyCb, "Scene3D BLAS compact", err, cap);
+                if (!cenc) return nil;
+                [cenc copyAndCompactAccelerationStructure:raw toAccelerationStructure:compact];
+                [cenc endEncoding];
+                if (!bs_metal_finish(copyCb, "Scene3D BLAS compact", err, cap)) return nil;
+                pthread_mutex_lock(&g_blas_mu);
+                ++g_blas_compacted_count;
+                g_blas_compact_before += (uint64_t)sz;
+                g_blas_compact_after += (uint64_t)compactSz;
+                pthread_mutex_unlock(&g_blas_mu);
+                result = compact;
+                finalBytes = compactSz;
+            }
+        }
+    }
+    if (outBytes) *outBytes = finalBytes;
+    return result;
+}
+
 BsAccel bs_trace_blas(id<MTLCommandBuffer> cb,id<MTLBuffer> vb,NSUInteger offset,NSUInteger n,
                       id<MTLBuffer> ib,NSUInteger off,NSUInteger count,bool pair,
                       char *err,size_t cap) {
@@ -468,20 +535,36 @@ BsAccel bs_trace_blas(id<MTLCommandBuffer> cb,id<MTLBuffer> vb,NSUInteger offset
         if (hit) return hit;
     }
     NSUInteger accelBytes = 0;
-    BsAccel built = bs_trace_build_opt(cb, desc, cacheable, &accelBytes, err, cap);
-    if (built && cacheable) blas_cache_store(dev, cb, digest, n, count, pair, usage, built, accelBytes);
+    BsAccel built = nil;
+    id<MTLCommandBuffer> storeCb = cb;
+    const bool canCompact = cacheable && !pair && (u & MTLAccelerationStructureUsageRefit) == 0 &&
+                            cb.status == MTLCommandBufferStatusNotEnqueued && cb.commandQueue != nil;
+    if (canCompact) {
+        MTLAccelerationStructureSizes sizes = [dev accelerationStructureSizesWithDescriptor:desc];
+        if (sizes.accelerationStructureSize >= kBlasCompactMinBytes &&
+            sizes.accelerationStructureSize <= kBlasCacheMaxEntry * 2u) {
+            built = bs_trace_build_compacted(cb.commandQueue, dev, desc, sizes, &accelBytes, err, cap);
+            storeCb = nil;
+        }
+    }
+    if (!built && storeCb == cb)
+        built = bs_trace_build_opt(cb, desc, cacheable, &accelBytes, err, cap);
+    if (built && cacheable) blas_cache_store(dev, storeCb, digest, n, count, pair, usage, built, accelBytes);
     return built;
 }
 
 BLOODSHOT_EXPORT uint64_t bloodshot_trace_blas_stats(uint64_t *out, uint64_t len) {
     if (!out || len < 12u) return 0u;
-    uint64_t used = 0;
+    uint64_t used = 0, cmpCount = 0, cmpBefore = 0, cmpAfter = 0;
     pthread_mutex_lock(&g_blas_mu);
     for (int i = 0; i < BsBlasCacheCap; ++i)
         if (g_blas_cache[i].used) ++used;
     out[0] = used; out[1] = (uint64_t)g_blas_total;
     out[2] = (uint64_t)g_blas_motion_count; out[3] = (uint64_t)g_blas_motion_total;
     out[4] = g_blas_evictions;
+    cmpCount = g_blas_compacted_count;
+    cmpBefore = g_blas_compact_before;
+    cmpAfter = g_blas_compact_after;
     pthread_mutex_unlock(&g_blas_mu);
     pthread_mutex_lock(&g_pool_mu);
     out[5] = (uint64_t)g_scratch_total; out[6] = (uint64_t)g_heap_total;
@@ -492,6 +575,11 @@ BLOODSHOT_EXPORT uint64_t bloodshot_trace_blas_stats(uint64_t *out, uint64_t len
     if (len >= 17u) {
         bs_groom_stats(&out[12], &out[13], &out[14]);
         bs_trace_tlas_stats(&out[15], &out[16]);
+    }
+    if (len >= 20u) {
+        out[17] = cmpCount;
+        out[18] = cmpBefore;
+        out[19] = cmpAfter;
     }
     return 1u;
 }

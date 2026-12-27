@@ -1,0 +1,188 @@
+/// Hermetic MetalRT regression tests for static BLAS compaction:
+/// small meshes skip compaction, large static meshes compact and replay
+/// bit-identically across warm and SLRU-cache-hit traces, two-pose motion
+/// meshes are never compacted, and BLOODSHOT_NO_BLAS_CACHE bypasses both.
+namespace bloodshot
+
+priv extern service BlasCompactStatsHost {
+    @target(os: "macos")
+    fn stats(mut out: [u64]) -> u64 = "bloodshot_trace_blas_stats"
+}
+
+priv fn bc_read_stats() -> [u64; 20] needs { BlasCompactStatsHost } {
+    let out: [u64; 20] = [0u64; 20]
+    assert BlasCompactStatsHost.stats(mut out) == 1u64
+    out
+}
+
+priv fn bc_cache_disabled() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODSHOT_NO_BLAS_CACHE") is .Some(v) {
+        return v.len() > 0u64 && v != "0"
+    }
+    false
+}
+
+priv fn bc_wavy_grid(nx: u64, ny: u64, width: f32, height: f32, amp: f32) -> Mesh3D {
+    let m = Mesh3D {}
+    let nv = nx * ny
+    let nt = (nx - 1) * (ny - 1) * 2
+    m.positions.reserve(nv)
+    m.normals.reserve(nv)
+    m.uvs.reserve(nv)
+    m.indices.reserve(nt * 3)
+    let dx = 1.0 / (nx - 1).to_f32()
+    let dy = 1.0 / (ny - 1).to_f32()
+    for iy in 0..ny {
+        let v = iy.to_f32() * dy
+        let y = (v - 0.5) * height
+        for ix in 0..nx {
+            let u = ix.to_f32() * dx
+            let x = (u - 0.5) * width
+            let px = u * 18.849556
+            let py = v * 12.566371
+            let z = amp * std.f32.sin(px) * std.f32.cos(py)
+            let dz_dx = amp * 18.849556 * std.f32.cos(px) * std.f32.cos(py) / width
+            let dz_dy = -amp * 12.566371 * std.f32.sin(px) * std.f32.sin(py) / height
+            let inv = 1.0 / std.f32.sqrt(dz_dx * dz_dx + dz_dy * dz_dy + 1.0)
+            m.vertex(v3(x, y, z), v3(-dz_dx * inv, -dz_dy * inv, inv), u, v)
+        }
+    }
+    for iy in 0..(ny - 1) {
+        let row = iy * nx
+        for ix in 0..(nx - 1) {
+            let a = row + ix
+            let b = a + 1
+            let c = a + nx
+            let d = c + 1
+            m.triangle(a, b, d)
+            m.triangle(a, d, c)
+        }
+    }
+    move m
+}
+
+priv fn bc_cam() -> Camera3D {
+    Camera3D { eye: v3(0.4, 0.3, 3.2), target: v3(0.0, 0.0, 0.0), focus_distance: 3.2, fov_y_deg: 38.0 }
+}
+
+priv fn bc_trace_mesh(g: Geometry3D, mesh: MeshId, light_panel: MeshId, key: u64, w: u32, h: u32) -> Vec<f32> needs { Host } fails { Error } {
+    let s = Scene3D {}
+    s.begin(bc_cam(), Trace3D {
+        sample_key: .Some(key), spp: 4u32, bounces: 2u32, denoise_passes: 0u32
+        environment: v3(0.02, 0.03, 0.05), firefly_limit: 0.0
+    })
+    s.directional(light_panel, v3(-0.35, -0.45, -0.82), 0.5, v3(3.0, 2.8, 2.5))
+    s.instance(mesh, Transform3D {}, Material3D { albedo: v3(0.72, 0.58, 0.44), roughness: 0.35 })
+    trace_size(g, s, w, h)?
+}
+
+priv fn bc_evict_bank() needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let p = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(bc_cam(), Trace3D { sample_key: .Some(1u64), spp: 1u32, bounces: 1u32, denoise_passes: 0u32 })
+    s.instance(p, Transform3D {}, Material3D { emission: v3(0.1, 0.1, 0.1) })
+    let _ = trace_size(g, s, 4u32, 4u32)?
+}
+
+@overflow(wrap)
+priv fn bc_hash_f32(px: [f32]) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    for i in 0..px.len() {
+        h = (h ^ px[i].to_bits().to_u64()) * 0x100000001b3u64
+    }
+    h
+}
+
+test "bloodshot.gpu: static BLAS compaction shrinks large static meshes and replays bit-identically" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, BlasCompactStatsHost, std.sys.Host } {
+        let no_cache = bc_cache_disabled()
+
+        // 1. Small static mesh (162 tris, well under the 256 KiB threshold) skips compaction.
+        let small_g = Geometry3D {}
+        let small_panel = small_g.add(Mesh3D.panel())
+        let small_mesh = small_g.add(bc_wavy_grid(10, 10, 1.2, 1.2, 0.08))
+        let s0 = bc_read_stats()
+        let ts0 = std.sys.Clock.now()
+        let _ = bc_trace_mesh(small_g, small_mesh, small_panel, 7u64, 32u32, 32u32)?
+        let small_us = (std.sys.Clock.now() - ts0) / 1000u64
+        let s1 = bc_read_stats()
+        assert s1[17] == s0[17]
+        if no_cache {
+            assert s1[0] == s0[0] && s1[1] == s0[1]
+        }
+
+        // 2. Dense static 3D mesh (320x320 = 102,400 verts, 203,522 tris) compacts once and replays identically.
+        let big_g = Geometry3D {}
+        let big_panel = big_g.add(Mesh3D.panel())
+        let big_mesh = big_g.add(bc_wavy_grid(320, 320, 1.8, 1.4, 0.18))
+        let b0 = bc_read_stats()
+        let tb0 = std.sys.Clock.now()
+        let f0 = bc_trace_mesh(big_g, big_mesh, big_panel, 42u64, 64u32, 64u32)?
+        let cold_us = (std.sys.Clock.now() - tb0) / 1000u64
+        let b1 = bc_read_stats()
+
+        let tw0 = std.sys.Clock.now()
+        let f1 = bc_trace_mesh(big_g, big_mesh, big_panel, 42u64, 64u32, 64u32)?
+        let warm_us = (std.sys.Clock.now() - tw0) / 1000u64
+        let b2 = bc_read_stats()
+
+        // Evict the resident geometry bank and re-trace to exercise the SLRU cache hit path.
+        bc_evict_bank()?
+        let th0 = std.sys.Clock.now()
+        let f2 = bc_trace_mesh(big_g, big_mesh, big_panel, 42u64, 64u32, 64u32)?
+        let rehit_us = (std.sys.Clock.now() - th0) / 1000u64
+        let b3 = bc_read_stats()
+
+        assert f0.len() == f1.len() && f0.len() == f2.len()
+        let energy = 0.0f32
+        for i in 0..f0.len() {
+            assert std.f32.is_finite(f0[i])
+            assert f0[i].to_bits() == f1[i].to_bits()
+            assert f0[i].to_bits() == f2[i].to_bits()
+            if i % 4 != 3 { energy += f0[i] }
+        }
+        assert energy > 10.0
+
+        let d_cnt = b1[17] - b0[17]
+        let d_before = b1[18] - b0[18]
+        let d_after = b1[19] - b0[19]
+        let slru_delta = if b1[1] >= b0[1] { b1[1] - b0[1] } else { 0u64 }
+        let h0 = bc_hash_f32(f0.view_of())
+        std.sys.Stdio.eprintln("blas_compact 203522_tris no_cache=$no_cache cnt=$d_cnt before=${d_before}B after=${d_after}B slru_delta=${slru_delta}B mtl_before=${b0[11]}B mtl_after=${b1[11]}B small_us=$small_us cold_us=$cold_us warm_us=$warm_us rehit_us=$rehit_us hash=$h0")
+
+        if no_cache {
+            assert d_cnt == 0u64
+            assert b1[0] == b0[0] && b1[1] == b0[1]
+        } else {
+            assert d_cnt == 1u64
+            assert d_before >= 256u64 * 1024u64
+            assert d_after > 0u64 && d_after < d_before
+            if b1[4] == b0[4] {
+                assert b1[1] - b0[1] == d_after
+            }
+            // Warm and SLRU-cache-hit traces reuse the compacted BLAS without rebuilding.
+            assert b2[17] == b1[17] && b3[17] == b1[17]
+        }
+
+        // 3. Large two-pose motion mesh (200x100 = 39,402 tris) is never compacted.
+        let mot_g = Geometry3D {}
+        let open = bc_wavy_grid(200, 100, 1.4, 1.0, 0.1)
+        let close: Vec<V3> = []
+        close.reserve(open.positions.len())
+        for p in open.positions.view_of() {
+            close.push(v3(p.x + 0.05, p.y, p.z + 0.02))
+        }
+        let fixed: [V3; 0] = []
+        let ribbon = mot_g.shutter_mesh(move open, close.view_of(), fixed)?
+        let m0 = bc_read_stats()
+        let ms = Scene3D {}
+        ms.begin(bc_cam(), Trace3D { sample_key: .Some(99u64), spp: 2u32, bounces: 1u32, denoise_passes: 0u32 })
+        ms.instance(ribbon, Transform3D {}, Material3D { emission: v3(0.5, 0.3, 0.2) })
+        let mp = trace_size(mot_g, ms, 16u32, 16u32)?
+        let m1 = bc_read_stats()
+        for i in 0..mp.len() { assert std.f32.is_finite(mp[i]) }
+        assert m1[17] == m0[17]
+    }
+}
