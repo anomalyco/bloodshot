@@ -646,9 +646,11 @@ uint64_t bloodshot_pathtrace_linear_mediums(
     const uint32_t *ext_of_draw, uint64_t ndraws,
     const uint32_t *mediums, uint64_t nmed,
     uint32_t w, uint32_t h, float *out, uint64_t len) {
-  if ((nmed > 0u && !mediums) || (nmed % BS_MEDIUM_WORDS) != 0u)
-    return fail("invalid Scene3D MatExt/Medium3D slices");
-  return bloodshot_pathtrace_linear_mat_ext(v,nv,i,ni,s,ns,maps,nm,p,np,exts,nexts,ext_of_draw,ndraws,w,h,out,len);
+  const char *mde = pt_mediums_pending(mediums, nmed);
+  if (mde) return fail(mde);
+  uint64_t ok = bloodshot_pathtrace_linear_mat_ext(v,nv,i,ni,s,ns,maps,nm,p,np,exts,nexts,ext_of_draw,ndraws,w,h,out,len);
+  pt_mediums_clear_pending();
+  return ok;
 }
 uint64_t bloodshot_pathtrace_chart(const float *c, uint64_t nc, float *out, uint64_t n) {
   frame.error[0] = 0;

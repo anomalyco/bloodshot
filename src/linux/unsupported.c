@@ -62,10 +62,10 @@ uint64_t bloodshot_canvas_mat_ext(const uint32_t *exts, uint64_t nexts,
                                   const uint32_t *ext_of_draw, uint64_t ndraws) {
   return pt_mat_ext_stage(exts, nexts, ext_of_draw, ndraws) ? 0u : 1u;
 }
-// Heterogeneous Medium3D side-table is currently Metal-only; validate and skip cleanly.
+// Validate and stage heterogeneous Medium3D side-tables for the active Scene3D
+// (rendered by the Linux/Windows CPU tracer; skipped on wgpu/WGSL).
 uint64_t bloodshot_canvas_mediums(const uint32_t *mediums, uint64_t nmed) {
-  if ((nmed > 0u && !mediums) || (nmed % 24u) != 0u) return 0u;
-  return 1u;
+  return pt_mediums_stage(mediums, nmed) ? 0u : 1u;
 }
 // Viewer primary-hit draw_index outline cache is currently Metal-only.
 uint32_t bloodshot_scene3d_outline(uint32_t, uint32_t, uint32_t, uint8_t *, size_t) { return 0u; }

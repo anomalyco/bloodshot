@@ -1,6 +1,6 @@
 // Validated per-draw MatExt side-table storage for the Linux/Windows path
 // tracer. Mirrors bs_trace_mat_ext_parse in src/mac/pathtrace_material_mac.m
-// (binds slots[23] and weave_warp masks; medium_id stays MetalRT-only).
+// (binds slots[23] and weave_warp masks; medium_id resolves via medium.c).
 #include "transport.h"
 #include <math.h>
 #include <string.h>
@@ -10,7 +10,7 @@
 typedef struct PtMatExt {
   BsMatExt *recs;
   uint32_t *ext_of_draw;
-  uint32_t ext_count, draw_count;
+  uint32_t ext_count, draw_count, max_medium_id;
   uint64_t version;
 } PtMatExt;
 
@@ -57,6 +57,7 @@ static const char *me_parse(const uint32_t *exts, uint64_t nexts,
   }
   if (ext_count == 0u) return NULL;
 
+  uint32_t max_medium_id = 0u;
   for (uint32_t i = 0; i < ext_count; ++i) {
     BsMatExt e;
     memcpy(&e, exts + (size_t)i * BS_MAT_EXT_WORDS, sizeof e);
@@ -64,6 +65,7 @@ static const char *me_parse(const uint32_t *exts, uint64_t nexts,
       return "Scene3D MatExt reserved present_bits set";
     if (e.medium_id > BS_MEDIUM_MAX_COUNT)
       return "Scene3D MatExt medium_id out of range";
+    if (e.medium_id > max_medium_id) max_medium_id = e.medium_id;
     if (e.matte_group > BS_MATTE_GROUP_MAX)
       return "Scene3D MatExt matte_group out of range (expected 0..3)";
     if (e.dielectric_priority > BS_DIELECTRIC_PRIORITY_MAX)
@@ -128,6 +130,7 @@ static const char *me_parse(const uint32_t *exts, uint64_t nexts,
   memcpy(t->ext_of_draw, ext_of_draw, draw_bytes);
   t->ext_count = ext_count;
   t->draw_count = draw_count;
+  t->max_medium_id = max_medium_id;
   uint64_t h = 14695981039346656037ull;
   h = me_hash_bytes(h, &ext_count, sizeof ext_count);
   h = me_hash_bytes(h, &draw_count, sizeof draw_count);
@@ -231,6 +234,10 @@ const BsMatExt *pt_mat_ext_lookup(const PtMatExt *t, uint32_t draw_id) {
 
 uint64_t pt_mat_ext_version(const PtMatExt *t) {
   return t ? t->version : 0ull;
+}
+
+uint32_t pt_mat_ext_max_medium(const PtMatExt *t) {
+  return t ? t->max_medium_id : 0u;
 }
 
 void pt_weather_ao(const World *w, const BsMatExt *ext, Surface *s,

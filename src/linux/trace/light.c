@@ -4,6 +4,7 @@
 #include "fire.h"
 #include "reservoir.h"
 #include "probes.h"
+#include "medium.h"
 #include "../../gpu/light_tree.h"
 
 static inline float lt_emit_energy(V e) {
@@ -358,17 +359,31 @@ V pt_visibility(const World *w,V p,V d,float length,float time) {
   return pt_visibility_from(w,p,d,length,time,0,0);
 }
 static V visibility_skipped(const World *w,V p,V d,float length,float time,float start,
-                            unsigned ignore,bool *skipped) {
+                            unsigned ignore,uint32_t within,uint32_t seed,bool *skipped) {
   float end=endpoint(length);
   bool clear_shadow=w->glass && !w->dispersion && w->c[BS_CAM_DENOISE_PASSES]>0 && w->c[BS_CAM_HISTORY_COUNT]==0 &&
       w->c[BS_CAM_FIREFLY_LIMIT]>0 && w->c[BS_CAM_PHOTONS]==0 && w->c[BS_CAM_BOUNCES]>=4;
+  const bool has_med=w->mediums!=NULL;
+  PtMediumStack media={0};
+  float seg_start=start;
+  if (has_med) {
+    if (within>0u) {
+      uint32_t box=within-1u;
+      pt_medium_push(&media,(int32_t)box,pt_obj_prio(&w->objects[box]));
+    } else if (w->med_tlas_nulls) {
+      media=pt_init_null_media(w,p+start*d,Shadow,time);
+    }
+  }
   V tau=rgb(1);
   uint32_t solid_inst=UINT32_MAX;
   float solid_entry=0;
   unsigned trans_hits=0;
   for (unsigned k=0;k<32;k++) {
-    Hit h=pt_hit(w,(Ray){p,d},time,(ignore || clear_shadow) ? NearestShadow : Shadow,start,end);
-    if (!found(h)) return tau;
+    Hit h=pt_hit(w,(Ray){p,d},time,(ignore || clear_shadow || w->med_tlas_nulls) ? NearestShadow : Shadow,start,end);
+    if (!found(h))
+      return has_med ? tau*pt_medium_last_stretch(w,&media,p,d,seg_start,end,time,k,seed) : tau;
+    if (w->med_tlas_nulls && !pt_is_sphere_hit(w,h.id) && w->objects[h.id].null_med)
+      pt_null_medium_shadow_solid(w,p,d,start,end,time,ignore,&h);
     const Object *o=w->objects+h.id;
     const Material *m=&o->m;
     if (ignore && !m->finish.w && (((unsigned)m->origin.w>>1)&255u)==ignore) {
@@ -386,6 +401,15 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
         tau*=plate(m,ci);
         if (m->lamp.x) tau*=pt_clean(w,o,p+h.t*d,ci,0);
       }
+    } else if (w->med_tlas_nulls && !pt_is_sphere_hit(w,h.id) && o->null_med) {
+      bool front=pt_null_medium_front(w,h,d,time);
+      int32_t cur=pt_medium_top(&media);
+      if (cur>=0) tau*=pt_shadow_segment_tau(w,&w->objects[cur],p,d,seg_start,h.t,time,k,seed);
+      else if (!front) tau*=pt_shadow_segment_tau(w,o,p,d,seg_start,h.t,time,k,seed);
+      if (front) pt_medium_push(&media,(int32_t)h.id,pt_obj_prio(o));
+      else pt_medium_remove(&media,(int32_t)h.id);
+      seg_start=h.t;
+      if (peak(tau)<=0.f) return rgb(0);
     } else if (m->finish.w==BS_DRAW_INSTANCE && ((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT) &&
                m->medium.w>1 && m->lamp.w>0) {
       if (++trans_hits>8) return rgb(0);
@@ -400,7 +424,20 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
         float omc=1-sat(fabsf(dot(d,sf.geometric)));
         float F=lo(f0+(1-f0)*sq(sq(omc))*omc,.92f);
         tau*=1-F;
-        if (sf.front) {
+        if (has_med) {
+          int32_t cur=pt_medium_top(&media);
+          if (cur>=0) tau*=pt_shadow_segment_tau(w,&w->objects[cur],p,d,seg_start,h.t,time,k,seed);
+          else if (!sf.front) tau*=pt_shadow_segment_tau(w,o,p,d,seg_start,h.t,time,k,seed);
+          else if (w->med_analytic) tau*=pt_analytic_null_tau(w,p,d,seg_start,h.t,time,k,seed);
+          if (sf.front) pt_medium_push(&media,(int32_t)h.id,pt_obj_prio(o));
+          else {
+            pt_medium_remove(&media,(int32_t)h.id);
+            tau*=m->lamp.w;
+            if (!pt_medium_of_obj(w,o) && peak(m->medium.xyz)<=0.f) tau*=m->base.xyz;
+          }
+          seg_start=h.t;
+          if (peak(tau)<=0.f) return rgb(0);
+        } else if (sf.front) {
           solid_inst=h.id;
           solid_entry=h.t;
         } else {
@@ -425,8 +462,14 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
         tau*=1-f0;
         bool front=pt_surface(w,h,(Ray){p,d},time,0,(Axes){0},false,false).front;
         if (!front) {
-          if (peak(m->medium.xyz)>0) tau*=exp3(-m->medium.xyz*hi(0,h.t-start));
+          if (has_med && pt_medium_of_obj(w,o))
+            tau*=pt_shadow_segment_tau(w,o,p,d,start,h.t,time,k,seed);
+          else if (peak(m->medium.xyz)>0) tau*=exp3(-m->medium.xyz*hi(0,h.t-start));
           else tau*=m->base.xyz;
+          if (has_med && pt_medium_top(&media)==(int32_t)h.id) {
+            pt_medium_remove(&media,(int32_t)h.id);
+            seg_start=h.t;
+          }
         }
       }
     } else if (m->finish.w==0 && m->medium.w<=1.f && !pt_is_sphere_hit(w,h.id) &&
@@ -437,12 +480,17 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
       if (peak(tau)<1.e-6f) return rgb(0);
     } else return rgb(0);
     start=h.t+hi(0x1p-19f,h.t*0x1p-18f);
-    if (start>=end) return tau;
+    if (start>=end)
+      return has_med ? tau*pt_medium_last_stretch(w,&media,p,d,seg_start,end,time,k,seed) : tau;
   }
   return rgb(0);
 }
+V pt_visibility_med(const World *w,V p,V d,float length,float time,float start,
+                    unsigned ignore,uint32_t within,uint32_t seed,bool *skipped) {
+  return visibility_skipped(w,p,d,length,time,start,ignore,within,seed,skipped);
+}
 V pt_visibility_from(const World *w,V p,V d,float length,float time,float start,unsigned ignore) {
-  return visibility_skipped(w,p,d,length,time,start,ignore,NULL);
+  return visibility_skipped(w,p,d,length,time,start,ignore,0u,0u,NULL);
 }
 static inline Source source(bool panels,const World *w,V p,V lt_p,V lt_n,V u,bool last,bool seed) {
   if (panels) {
@@ -513,7 +561,7 @@ V pt_connect(const World *w,Candidate pick,float scale,float time,unsigned seed,
     Hit hit=pt_hit(w,r,time,NearestShadow,start,FLT_MAX);
     if (!found(hit) || w->objects+hit.id!=pick.star) return rgb(0);
     v=rgb(pt_coronal_T(&pick.star->m,r,hit.t,seed+4));
-  } else v=visibility_skipped(w,pick.origin,pick.dir,pick.distance,time,start,pick.ignore,&skipped);
+  } else v=visibility_skipped(w,pick.origin,pick.dir,pick.distance,time,start,pick.ignore,0u,seed,&skipped);
   // A BSDF continuation ray stops on an ignored shadow_group occluder, so NEE owns the full weight.
   if (skipped && peak(v)>0) {
     if (pick.diff_w==pick.mis_w) {

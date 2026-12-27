@@ -187,7 +187,7 @@ static inline bool instances(const World *w,Ray r,float time,float start,uint32_
   for (unsigned j=0;j<count;j++) {
     unsigned id=w->tree.order[first+j];
     const Object *o=w->objects+id;
-    if (!(o->mask & mask)) continue;
+    if (!(o->mask & mask) || ((mask & SkipNullMedium) && o->null_med)) continue;
     Pose pose=at_time(o,time);
     Axes inv=o->moves ? dual(pose.b) : o->dual;
     Ray local={project(inv,r.o-pose.o),project(inv,r.d)};

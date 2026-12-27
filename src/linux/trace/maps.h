@@ -17,9 +17,21 @@ struct Dome {
   V *pixels;
   double *cdf;
 };
+typedef struct {
+  const uint32_t *data; // points into Maps.bytes (record + 2)
+  V4 *bounds;           // 8^3 brick per-channel maxima with 1-voxel halo
+  uint32_t map_index;   // 1-based Geometry3D.maps index (0 = unused)
+  uint32_t nx,ny,nz,bx,by,bz;
+  uint64_t stamp;
+  uint8_t nz_mask;      // bit 0=R, 1=G, 2=B, 3=A
+  bool f16;
+} PtVol3D;
 struct Maps {
   uint64_t version;
   uint32_t *bytes,n,used;
   Image *images;
   Dome dome;
+  PtVol3D *vols;
+  uint32_t vol_count;
+  uint64_t vol_frame;
 };

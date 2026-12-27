@@ -111,7 +111,7 @@ const char *pt_temporal(Scene *s,Exposure *e,V4 *tmp) {
   const char *select=getenv("BLOODSHOT_TRACE");
   unsigned mode=!select || !strcmp(select,"auto") ? 0 : !strcmp(select,"cpu") ? 1 :
                 !strcmp(select,"wgpu") ? 2 : 3;
-  uint64_t me_ver=pt_mat_ext_version(s->mat_ext)^(pt_spheres_version(s->spheres)*0x9e3779b97f4a7c15ull);
+  uint64_t me_ver=pt_mat_ext_version(s->mat_ext)^(pt_spheres_version(s->spheres)*0x9e3779b97f4a7c15ull)^(pt_mediums_version(s->mediums)*0xbf58476d1ce4e5b9ull);
   if (s->spheres) count=0;
   if (h->vertices!=s->bank.version || h->images!=s->maps->version || h->mat_ext!=me_ver || h->stride!=s->stride ||
       h->width!=e->width || h->height!=e->height || h->mode!=mode) {

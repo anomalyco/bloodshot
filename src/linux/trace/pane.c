@@ -55,7 +55,7 @@ static bool terminal(const World *w,Ray r,Hit h,float time,bool sky,float width,
   return true;
 }
 static bool pane_light(const World *w,V p,V d,float time,float pitch,float walked,V *value) {
-  if (w->fire || w->mists) return false;
+  if (w->fire || w->mists || w->med_analytic || w->med_tlas_nulls) return false;
   Ray r={p,d};
   Hit h=pt_hit(w,r,time,Indirect,0,FLT_MAX);
   if (found(h) && w->fog0.x>0.f) return false;
@@ -163,7 +163,7 @@ Hit pt_panes(const World *w,Hit h,Ray *r,float time,Net n,unsigned depth,float p
 // into a common reflection. Charge each air and glass segment once.
 bool pt_glint(const World *w,Ray r,float time,Net n,unsigned depth,uint32_t mask,
               float width,float pitch,V *value) {
-  if (w->fire || w->mists) return false;
+  if (w->fire || w->mists || w->med_analytic || w->med_tlas_nulls) return false;
   Hit h=pt_hit(w,r,time,mask,0,FLT_MAX);
   Ray start=r;
   float reach=h.t;

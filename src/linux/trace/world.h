@@ -9,7 +9,8 @@
 
 enum { TreeDepth=44, CameraWords=BS_CAM_WORDS, DrawWords=BS_DRAW_WORDS, PriorLimit=BS_CAM_MAX_HISTORY, MotionBit=BS_SPAN_MOVING,
        PaintBit=BS_SPAN_PAINT, GroomBit=BS_SPAN_GROOM, CountMask=BS_SPAN_COUNT_MASK,
-       Primary=1, Shadow=2, Indirect=4, NearestShadow=Shadow|256, Generic=2, White=4, Wide=8 };
+       Primary=1, Shadow=2, Indirect=4, NearestShadow=Shadow|256, SkipNullMedium=512,
+       Generic=2, White=4, Wide=8 };
 typedef union {
   float values[DrawWords];
   struct {
@@ -65,7 +66,7 @@ typedef struct {
   Pose open,close;
   Axes dual;
   uint32_t mesh,mask;
-  bool moves;
+  bool moves,null_med;
   float area,pmf,cdf;
 } Object;
 typedef struct {
@@ -107,7 +108,7 @@ typedef struct {
   V4 fog0,fog1;
   float fog_sun_inscatter,fog_anisotropy;
   Tree tree;
-  bool panes,glass,dispersion,stellar,softboxes,nested_prio;
+  bool panes,glass,dispersion,stellar,softboxes,nested_prio,med_analytic,med_tlas_nulls;
   unsigned pilots;
   const Object *orbit;
   const Material *pilot;
@@ -115,6 +116,9 @@ typedef struct {
   const Dome *dome;
   const struct PtSpheres *spheres;
   uint32_t sphere_clouds;
+  const struct PtMediums *mediums;
+  struct PtNullVol *null_vols;
+  uint32_t null_vol_count;
   void *light_tree;
   float env_p,map_pitch;
 } World;
@@ -139,6 +143,7 @@ typedef struct {
   struct Fire *fire;
   struct PtMatExt *mat_ext;
   struct PtSpheres *spheres;
+  struct PtMediums *mediums;
 } Scene;
 
 typedef struct {
@@ -182,6 +187,15 @@ void pt_mat_ext_commit(Scene *s);
 const char *pt_mat_ext_stage(const uint32_t *exts,uint64_t nexts,const uint32_t *ext_of_draw,uint64_t ndraws);
 const BsMatExt *pt_mat_ext_lookup(const struct PtMatExt *t,uint32_t draw_id);
 uint64_t pt_mat_ext_version(const struct PtMatExt *t);
+uint32_t pt_mat_ext_max_medium(const struct PtMatExt *t);
+const char *pt_mediums_pending(const uint32_t *mediums,uint64_t nmed);
+void pt_mediums_clear_pending(void);
+const char *pt_mediums_bind_pending(Maps *maps);
+void pt_mediums_reset(Scene *s);
+void pt_mediums_commit(Scene *s);
+const char *pt_mediums_stage(const uint32_t *mediums,uint64_t nmed);
+uint64_t pt_mediums_version(const struct PtMediums *m);
+const char *pt_mediums_attach(World *w,const Scene *s);
 bool pt_material_validate(const Material *m,char *reason,size_t cap);
 const char *pt_spheres_pending(const float *spheres,uint64_t ns,const uint32_t *ext,uint64_t ne,
                                const uint32_t *spans,uint64_t nsp,const float *materials,uint64_t nm);

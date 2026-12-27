@@ -10,6 +10,7 @@
 #include "probes.h"
 #include "fuzz.h"
 #include "integrate_medium.h"
+#include "medium.h"
 #ifdef _WIN32
 #include "../../win/compat.h"
 #else
@@ -50,9 +51,17 @@ static inline __attribute__((always_inline)) V path(
   V last_lt_pos=rgb(0),last_lt_n=rgb(0);
   float fog_dist=0.f,fog_op=0.f;
   const Material *inside=NULL;
-  PtMediumStack media={0}; unsigned thin_cross=0,sheer_skip=0; float last_dist=0.f,sheer_z=0.f;
+  PtMediumStack media={0}; unsigned thin_cross=0,sheer_skip=0,med_scatters=0;
+  float last_dist=0.f,sheer_z=0.f;
   bool receiver=false,caustic=false,fog_path=true;
   unsigned limit=simple ? 1 : (unsigned)c[BS_CAM_BOUNCES];
+  if (!simple && w->med_tlas_nulls) {
+    media=pt_init_null_media(w,r.o,mask,time);
+    int32_t top=pt_medium_top(&media);
+    if (top>=0) inside=&w->objects[top].m;
+  }
+  PtMedPath mp={&r,&mask,&weight,&sum,&width,&spread,&min_alpha,&last_gloss,&pdf,&last_dist,
+                &fire_share,&last_lt_pos,&last_lt_n,&receiver,&caustic,&fog_path,&med_scatters,&limit};
   for (unsigned depth=0;depth<=limit;depth++) {
     bool terminal=depth==limit;
     unsigned key=depth*BounceDims;
@@ -73,8 +82,14 @@ static inline __attribute__((always_inline)) V path(
     if (w->panes || w->mists)
       h=pt_panes(w,h,&r,time,n,depth,spread,&mask,&weight,&sum,&pdf,fire_share,!inside,fog_dist,fog_op,
                  (eye && !depth) ? &eye->volume : NULL);
+    if (!simple && w->med_tlas_nulls && found(h)) pt_resolve_null_medium_hit(w,r,mask,time,&h);
     bool first_surf=depth==sheer_skip;
     if (first_surf && mask==Indirect) { g->id=PaneImage; last_gloss=rgb(1); }
+    if (!simple && w->med_analytic && !inside) {
+      int act=pt_walk_analytic_media(w,found(h) ? h.t : INFINITY,time,n,key,fg,first_surf,terminal,&mp);
+      if (act==1) continue;
+      if (act==2) break;
+    }
     if (eye && first_surf && mask==Primary) eye->transmittance=weight;
     if (!found(h)) {
       V esc=weight*(terminal ? pt_escaped_direct(w,r.d,pdf) : pt_escaped(w,r.d,pdf,first_surf ? bg : NULL));
@@ -100,10 +115,28 @@ static inline __attribute__((always_inline)) V path(
       }
       fog_dist+=h.t;
     }
-    if (inside && pt_step_medium(inside,h.t,terminal,n,key,fg,&r,&weight,&sum,&width,&spread,
-                                 &min_alpha,&last_gloss,&receiver,&fog_path,&pdf,
-                                 &last_lt_pos,&last_lt_n,&mask))
+    if (inside) {
+      int32_t top=(!simple && w->mediums) ? pt_medium_top(&media) : -1;
+      const BsMedium3D *hm=top>=0 ? pt_medium_of_obj(w,&w->objects[top]) : NULL;
+      if (hm) {
+        uint32_t rkey=hash32(n.seed+key+0x9e3779b9u*n.sample);
+        int act=pt_eval_hetero_segment(w,(uint32_t)top,hm,0.f,h.t,time,n,key,rkey^0x51a7c3e5u,rkey,
+                                       fg,first_surf,terminal,true,&mp);
+        if (act==1) { if (first_surf && g->id!=PaneImage) g->id=UINT32_MAX; continue; }
+        if (act==2) break;
+      } else if (pt_step_medium(inside,h.t,terminal,n,key,fg,&r,&weight,&sum,&width,&spread,
+                                &min_alpha,&last_gloss,&receiver,&fog_path,&pdf,
+                                &last_lt_pos,&last_lt_n,&mask))
+        continue;
+    }
+    if (!simple && w->med_tlas_nulls && !pt_is_sphere_hit(w,h.id) && o->null_med) {
+      if (first_surf) { if (g->id!=PaneImage) g->id=UINT32_MAX; ++sheer_skip; sheer_z+=h.t; }
+      width+=spread*h.t;
+      if (pdf>0.f) last_dist+=h.t;
+      r=pt_cross_null_medium(w,h,r,mask,time,&media,&inside);
+      if (thin_cross<16u) { ++thin_cross; ++limit; }
       continue;
+    }
     // Angle-dependent unscattered sheer-cloth gap transmission T_delta(theta, phi).
     if (!simple && w->panes && m->finish.w==0 && m->medium.w<=1.f && !pt_is_sphere_hit(w,h.id) &&
         o->ext && (o->ext->sheer&BS_MAT_EXT_SHEER_COVER_MASK)!=0u && thin_cross<16u) {
@@ -212,6 +245,8 @@ static inline __attribute__((always_inline)) V path(
       if (hit_eb&(1u<<BS_MAT_EXT_IOR))
         eff_ior=hi(1.0001f,pt_mask_apply1(w->maps,o->ext->slots[BS_MAT_EXT_IOR],eff_ior,s.mask));
     }
+    if (!simple && w->mediums && solid && s.front && o->ext && o->ext->medium_id>0u)
+      clear*=pt_medium_skin_frost(w,o,s.p,s.geometric,time);
     bool glass=solid && (w->nested_prio
         ? (clear>=1.f || (!s.front && inside) || pt_medium_has(&media,(int32_t)h.id) || residual<clear)
         : (inside || residual<clear));
@@ -507,7 +542,7 @@ const char *pt_raw(Scene *s,Exposure *e) {
     if (!err) err=pt_seed_di(e);
     const World *w=e->world;
     bool simple=!err && !(e->control&Generic) && w->c[BS_CAM_BOUNCES]==1 && !w->glass && !w->fire &&
-                !e->di && !e->grid && !w->panes && !w->stellar && !haze(w->c);
+                !e->di && !e->grid && !w->panes && !w->mediums && !w->stellar && !haze(w->c);
     if (!err) {
       bs_rows(e->height,simple ? direct_row : row,e);
       if (e->glossy) e->has_glossy=true;

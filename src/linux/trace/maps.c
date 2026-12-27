@@ -33,6 +33,8 @@ static void dispose(Maps *m) {
   }
   free(m->images);
   free(m->bytes);
+  for (uint32_t i=0;i<m->vol_count;i++) free(m->vols[i].bounds);
+  free(m->vols);
   free(m->dome.pixels);
   free(m->dome.cdf);
   free(m);

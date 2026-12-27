@@ -393,6 +393,7 @@ static bool invertible(Axes a,Axes b) {
 const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
   pt_mat_ext_reset(s);
   pt_spheres_reset(s);
+  pt_mediums_reset(s);
   const float *p=in.p;
   if (!p || in.np<CameraWords+DrawWords || in.np>UINT32_MAX || !integer(p[BS_CAM_HISTORY_EXTRA],0,PriorLimit) ||
       !all_finite(p,in.np)) return "invalid or non-finite Scene3D exposure packet";
@@ -486,6 +487,7 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
   }
   if ((err=pt_mat_ext_bind_pending(s->maps))) return err;
   if ((err=pt_spheres_bind_pending(s->maps))) return err;
+  if ((err=pt_mediums_bind_pending(s->maps))) return err;
   if (s->bank.grooms && (err=pt_grow_guides(&s->bank,p,stride))) return err;
   float *packet=realloc(s->packet,in.np*4);
   if (!packet) return "cannot stage Scene3D packet";
@@ -498,6 +500,7 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
   s->control=control;
   pt_mat_ext_commit(s);
   pt_spheres_commit(s);
+  pt_mediums_commit(s);
   return NULL;
 }
 
@@ -608,9 +611,13 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     }
   }
   if (sp_clouds) pt_spheres_attach(w,s,&sweep);
+  if (s->mat_ext || s->mediums) {
+    const char *merr=pt_mediums_attach(w,s);
+    if (merr) { free(boxes); return merr; }
+  }
   if (w->glass && c[BS_CAM_OPAQUE_SPP] && c[BS_CAM_OPAQUE_SPP]<c[BS_CAM_SPP] && !c[BS_CAM_HISTORY_COUNT])
     w->pilots=sweep ? 2 : 1;
-  if (!w->stellar || sp_clouds || count!=w->light_count+1 || c[BS_CAM_HISTORY_COUNT] || c[BS_CAM_OPAQUE_SPP] ||
+  if (!w->stellar || sp_clouds || w->mediums || count!=w->light_count+1 || c[BS_CAM_HISTORY_COUNT] || c[BS_CAM_OPAQUE_SPP] ||
       c[BS_CAM_ADAPTIVE_ERROR] || c[BS_CAM_DENOISE_PASSES] || c[BS_CAM_BOUNCES]!=1 ||
       c[BS_CAM_AIR_SIGMA_S] || c[BS_CAM_AIR_SIGMA_A] || c[BS_CAM_PHOTONS] || c[BS_CAM_FIREFLY_LIMIT])
     w->orbit=NULL;
@@ -686,6 +693,7 @@ void pt_release(World *w) {
     }
   }
   pt_free_tree(&w->tree);
+  free(w->null_vols);
   free(w->light_tree);
   free(w->cache);
   free(w->lights);
