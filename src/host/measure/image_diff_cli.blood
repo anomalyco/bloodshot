@@ -1,0 +1,696 @@
+/// `bloodshot image diff` CLI subcommand: fast 1-line JSON edit-diff (RGBA8 and linear EXR),
+/// unbiased noise-corrected A/B-reference RMSE in linear light, and equal-time Pareto JSON
+/// comparison. All items stay `priv` in `namespace bloodshot` so `unwired_export` stays flat.
+namespace bloodshot
+
+priv const DIFF_GRID_MAX: u64 = 8
+priv const DIFF_BIAS_FLOOR: f64 = 1.0e-6
+priv const DIFF_DEFAULT_EXR_EPS: f64 = 1.0e-6
+priv const PARETO_EPS: f64 = 1.0e-9
+
+/// Value domain of an `image diff` report.
+@derive(Copy, Eq)
+priv enum DiffDomain {
+    Rgba8
+    LinearSrgb
+    LinearExr
+}
+
+priv fn DiffDomain.label(d: DiffDomain) -> str {
+    match d {
+        .Rgba8 => "rgba8"
+        .LinearSrgb => "linear_srgb"
+        .LinearExr => "linear_exr"
+    }
+}
+
+priv fn DiffDomain.peak(d: DiffDomain) -> f64 {
+    match d {
+        .Rgba8 => 255.0
+        .LinearSrgb => 1.0
+        .LinearExr => 1.0
+    }
+}
+
+/// Worst-MAE cell in the `8x8` spatial diff grid.
+@derive(Copy)
+priv struct DiffTile {
+    priv x: u32
+    priv y: u32
+    priv w: u32
+    priv h: u32
+    priv mae: f64
+}
+
+/// Noise-corrected Monte Carlo A/B-reference error metrics in linear RGB and linear luminance.
+@derive(Copy)
+priv struct AbRefMetrics {
+    priv mse_raw: f64
+    priv ref_var: f64
+    priv ref_noise_rmse: f64
+    priv rmse_corrected: f64
+    priv luma_mse_raw: f64
+    priv luma_ref_var: f64
+    priv luma_ref_noise_rmse: f64
+    priv luma_rmse_corrected: f64
+}
+
+/// Full edit-diff (and optional A/B-reference) summary for one image pair or triple.
+priv struct ImageDiffReport {
+    priv domain: DiffDomain
+    priv width: u32
+    priv height: u32
+    priv eps: f64
+    priv changed: bool
+    priv changed_pixels: u64
+    priv changed_pct: f64
+    priv bbox: Option<ImgRect>
+    priv mae: f64
+    priv rmse: f64
+    priv psnr_db: f64
+    priv max_diff: f64
+    priv bias_pct: f64
+    priv worst_tile: DiffTile
+    priv nonfinite_pixels: u64
+    priv ab: Option<AbRefMetrics>
+}
+
+/// Running accumulator over a `width x height` raster and its `<= 8x8` tile grid.
+priv struct DiffAccumulator {
+    priv width: u32
+    priv height: u32
+    priv gx: u64
+    priv gy: u64
+    priv eps: f64
+    priv changed_pixels: u64
+    priv min_x: u64
+    priv min_y: u64
+    priv max_x: u64
+    priv max_y: u64
+    priv finite_pixels: u64
+    priv nonfinite_pixels: u64
+    priv sum_abs_rgb: f64
+    priv sum_sq_rgb: f64
+    priv max_diff: f64
+    priv sum_luma_a: f64
+    priv sum_luma_b: f64
+    priv tile_sum: Vec<f64>
+    priv tile_cnt: Vec<u64>
+}
+
+@inline
+priv fn rec709_luma(r: f64, g: f64, b: f64) -> f64 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+priv fn format_diff_num(v: f64, decimals: u32) -> str {
+    if !std.f64.is_finite(v) { return "0.0" }
+    let av = v.abs()
+    if av == 0.0 { return ff(0.0, decimals) }
+    if av >= 1.0e11 || (decimals >= 6u32 && av < 1.0e-4) {
+        return std.json.encode(v)
+    }
+    ff(v, decimals)
+}
+
+priv fn DiffAccumulator.new(width: u32, height: u32, eps: f64) -> DiffAccumulator {
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    let gx = std.num.min(DIFF_GRID_MAX, wu)
+    let gy = std.num.min(DIFF_GRID_MAX, hu)
+    let tn = gx * gy
+    DiffAccumulator {
+        width, height, gx, gy, eps,
+        changed_pixels: 0,
+        min_x: wu, min_y: hu, max_x: 0, max_y: 0,
+        finite_pixels: 0, nonfinite_pixels: 0,
+        sum_abs_rgb: 0.0, sum_sq_rgb: 0.0, max_diff: 0.0,
+        sum_luma_a: 0.0, sum_luma_b: 0.0,
+        tile_sum: Vec.filled(tn, 0.0),
+        tile_cnt: Vec.filled(tn, 0u64),
+    }
+}
+
+@inline
+priv fn DiffAccumulator.mark_changed(mut acc: DiffAccumulator, x: u64, y: u64) {
+    acc.changed_pixels += 1
+    if x < acc.min_x { acc.min_x = x }
+    if y < acc.min_y { acc.min_y = y }
+    if x > acc.max_x { acc.max_x = x }
+    if y > acc.max_y { acc.max_y = y }
+}
+
+@inline
+priv fn DiffAccumulator.push_finite(
+    mut acc: DiffAccumulator, x: u64, y: u64, a: [f64; 4], b: [f64; 4],
+) {
+    let dr = (a[0] - b[0]).abs()
+    let dg = (a[1] - b[1]).abs()
+    let db = (a[2] - b[2]).abs()
+    let da = (a[3] - b[3]).abs()
+    let px_max = std.f64.max(std.f64.max(dr, dg), std.f64.max(db, da))
+    if px_max > acc.max_diff { acc.max_diff = px_max }
+    if px_max > acc.eps { acc.mark_changed(x, y) }
+    let abs_rgb = dr + dg + db
+    acc.sum_abs_rgb += abs_rgb
+    acc.sum_sq_rgb += dr * dr + dg * dg + db * db
+    acc.sum_luma_a += rec709_luma(a[0], a[1], a[2])
+    acc.sum_luma_b += rec709_luma(b[0], b[1], b[2])
+    acc.finite_pixels += 1
+    let tx = (x * acc.gx) / acc.width.to_u64()
+    let ty = (y * acc.gy) / acc.height.to_u64()
+    let ti = ty * acc.gx + tx
+    acc.tile_sum[ti] += abs_rgb
+    acc.tile_cnt[ti] += 1
+}
+
+priv fn DiffAccumulator.finish(
+    acc: DiffAccumulator, domain: DiffDomain, ab: Option<AbRefMetrics>,
+) -> ImageDiffReport {
+    let wu = acc.width.to_u64()
+    let hu = acc.height.to_u64()
+    let total = wu * hu
+    let changed = acc.changed_pixels > 0
+    let changed_pct = if total > 0 { 100.0 * acc.changed_pixels.to_f64() / total.to_f64() } else { 0.0 }
+    let bbox: Option<ImgRect> = if changed {
+        .Some(ImgRect {
+            x: acc.min_x.to_u32(),
+            y: acc.min_y.to_u32(),
+            w: (acc.max_x - acc.min_x + 1).to_u32(),
+            h: (acc.max_y - acc.min_y + 1).to_u32(),
+        })
+    } else { .None }
+    let (mae, mse, bias_pct): (f64, f64, f64) = if acc.finite_pixels > 0 {
+        let nf = acc.finite_pixels.to_f64()
+        let ch = nf * 3.0
+        let mean_a = acc.sum_luma_a / nf
+        let mean_b = acc.sum_luma_b / nf
+        let denom = std.f64.max(mean_b, DIFF_BIAS_FLOOR)
+        (acc.sum_abs_rgb / ch, acc.sum_sq_rgb / ch, (mean_a - mean_b) / denom * 100.0)
+    } else { (0.0, 0.0, 0.0) }
+    let rmse = std.f64.sqrt(std.f64.max(0.0, mse))
+    let psnr_db = sq_psnr(mse, domain.peak()).to_f64()
+
+    let worst = DiffTile { x: 0u32, y: 0u32, w: 0u32, h: 0u32, mae: 0.0 }
+    let have_worst = false
+    for ty in 0..acc.gy {
+        let y0 = (ty * hu) / acc.gy
+        let y1 = ((ty + 1) * hu) / acc.gy
+        for tx in 0..acc.gx {
+            let x0 = (tx * wu) / acc.gx
+            let x1 = ((tx + 1) * wu) / acc.gx
+            let ti = ty * acc.gx + tx
+            let cnt = acc.tile_cnt[ti]
+            let tmae = if cnt > 0 { acc.tile_sum[ti] / (cnt.to_f64() * 3.0) } else { 0.0 }
+            if !have_worst || tmae > worst.mae {
+                worst = DiffTile {
+                    x: x0.to_u32(), y: y0.to_u32(),
+                    w: (x1 - x0).to_u32(), h: (y1 - y0).to_u32(),
+                    mae: tmae,
+                }
+                have_worst = true
+            }
+        }
+    }
+    ImageDiffReport {
+        domain, width: acc.width, height: acc.height, eps: acc.eps,
+        changed, changed_pixels: acc.changed_pixels, changed_pct, bbox,
+        mae, rmse, psnr_db, max_diff: acc.max_diff, bias_pct,
+        worst_tile: worst, nonfinite_pixels: acc.nonfinite_pixels, ab,
+    }
+}
+
+/// Computes an edit-diff between two tightly packed RGBA8 buffers (`0..255` code values).
+priv fn diff_rgba8(a: [u8], b: [u8], width: u32, height: u32, eps: f64) -> ImageDiffReport fails { Error } {
+    let .Some(need) = df_rgba_byte_len(width, height) else {
+        fail err(ErrorKind.Cli, "image diff: invalid image dimensions ${width}x${height}")
+    }
+    if a.len() != need || b.len() != need {
+        fail err(ErrorKind.Cli, "image diff: RGBA8 buffer length mismatch for ${width}x${height}")
+    }
+    let acc = DiffAccumulator.new(width, height, eps)
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    for y in 0..hu {
+        let row = y * wu
+        for x in 0..wu {
+            let o = (row + x) * 4
+            let pa = [a[o].to_f64(), a[o + 1].to_f64(), a[o + 2].to_f64(), a[o + 3].to_f64()]
+            let pb = [b[o].to_f64(), b[o + 1].to_f64(), b[o + 2].to_f64(), b[o + 3].to_f64()]
+            acc.push_finite(x, y, pa, pb)
+        }
+    }
+    acc.finish(.Rgba8, .None)
+}
+
+@inline
+priv fn rgba_f32_all_finite(buf: [f32], o: u64) -> bool {
+    std.f32.is_finite(buf[o]) && std.f32.is_finite(buf[o + 1])
+        && std.f32.is_finite(buf[o + 2]) && std.f32.is_finite(buf[o + 3])
+}
+
+@inline
+priv fn rgba_f32_bits_eq(a: [f32], b: [f32], o: u64) -> bool {
+    a[o].to_bits() == b[o].to_bits() && a[o + 1].to_bits() == b[o + 1].to_bits()
+        && a[o + 2].to_bits() == b[o + 2].to_bits() && a[o + 3].to_bits() == b[o + 3].to_bits()
+}
+
+/// Computes an edit-diff between two tightly packed linear RGBA `f32` buffers (e.g. EXR).
+priv fn diff_linear_f32(
+    a: [f32], b: [f32], width: u32, height: u32, eps: f64,
+) -> ImageDiffReport fails { Error } {
+    let .Some(need) = df_rgba_byte_len(width, height) else {
+        fail err(ErrorKind.Cli, "image diff: invalid image dimensions ${width}x${height}")
+    }
+    if a.len() != need || b.len() != need {
+        fail err(ErrorKind.Cli, "image diff: RGBA f32 buffer length mismatch for ${width}x${height}")
+    }
+    let acc = DiffAccumulator.new(width, height, eps)
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    for y in 0..hu {
+        let row = y * wu
+        for x in 0..wu {
+            let o = (row + x) * 4
+            if rgba_f32_all_finite(a, o) && rgba_f32_all_finite(b, o) {
+                let pa = [a[o].to_f64(), a[o + 1].to_f64(), a[o + 2].to_f64(), a[o + 3].to_f64()]
+                let pb = [b[o].to_f64(), b[o + 1].to_f64(), b[o + 2].to_f64(), b[o + 3].to_f64()]
+                acc.push_finite(x, y, pa, pb)
+            } else {
+                acc.nonfinite_pixels += 1
+                if !rgba_f32_bits_eq(a, b, o) { acc.mark_changed(x, y) }
+            }
+        }
+    }
+    acc.finish(.LinearExr, .None)
+}
+
+/// Input bundle for `diff_linear_ab` (keeps function arity `< 6`).
+@derive(Copy)
+priv struct AbDiffSpec {
+    priv width: u32
+    priv height: u32
+    priv eps: f64
+    priv domain: DiffDomain
+}
+
+/// Computes edit-diff vs `ref_avg = 0.5 * (ref_a + ref_b)` plus unbiased noise-corrected RMSE
+/// (`ref_var = 0.25 * MSE(ref_a, ref_b)`, `rmse_corrected = sqrt(max(0, mse_raw - ref_var))`)
+/// in both linear RGB and linear Rec. 709 luminance.
+priv fn diff_linear_ab(
+    img: [f32], ref_a: [f32], ref_b: [f32], spec: AbDiffSpec,
+) -> ImageDiffReport fails { Error } {
+    let .Some(need) = df_rgba_byte_len(spec.width, spec.height) else {
+        fail err(ErrorKind.Cli, "image diff: invalid image dimensions ${spec.width}x${spec.height}")
+    }
+    if img.len() != need || ref_a.len() != need || ref_b.len() != need {
+        fail err(ErrorKind.Cli, "image diff: A/B buffer length mismatch for ${spec.width}x${spec.height}")
+    }
+    let acc = DiffAccumulator.new(spec.width, spec.height, spec.eps)
+    let wu = spec.width.to_u64()
+    let hu = spec.height.to_u64()
+    let sum_ab_sq_rgb: f64 = 0.0
+    let sum_raw_sq_luma: f64 = 0.0
+    let sum_ab_sq_luma: f64 = 0.0
+    for y in 0..hu {
+        let row = y * wu
+        for x in 0..wu {
+            let o = (row + x) * 4
+            if rgba_f32_all_finite(img, o) && rgba_f32_all_finite(ref_a, o) && rgba_f32_all_finite(ref_b, o) {
+                let ir = img[o].to_f64()
+                let ig = img[o + 1].to_f64()
+                let ib = img[o + 2].to_f64()
+                let ia = img[o + 3].to_f64()
+                let ar = ref_a[o].to_f64()
+                let ag = ref_a[o + 1].to_f64()
+                let ab = ref_a[o + 2].to_f64()
+                let aa = ref_a[o + 3].to_f64()
+                let br = ref_b[o].to_f64()
+                let bg = ref_b[o + 1].to_f64()
+                let bb = ref_b[o + 2].to_f64()
+                let ba = ref_b[o + 3].to_f64()
+                let mr = 0.5 * (ar + br)
+                let mg = 0.5 * (ag + bg)
+                let mb = 0.5 * (ab + bb)
+                let ma = 0.5 * (aa + ba)
+                acc.push_finite(x, y, [ir, ig, ib, ia], [mr, mg, mb, ma])
+                let dar = ar - br
+                let dag = ag - bg
+                let dab = ab - bb
+                sum_ab_sq_rgb += dar * dar + dag * dag + dab * dab
+                let dl_raw = rec709_luma(ir, ig, ib) - rec709_luma(mr, mg, mb)
+                let dl_ab = rec709_luma(ar, ag, ab) - rec709_luma(br, bg, bb)
+                sum_raw_sq_luma += dl_raw * dl_raw
+                sum_ab_sq_luma += dl_ab * dl_ab
+            } else {
+                acc.nonfinite_pixels += 1
+                acc.mark_changed(x, y)
+            }
+        }
+    }
+    let ab_metrics = if acc.finite_pixels > 0 {
+        let nf = acc.finite_pixels.to_f64()
+        let ch = nf * 3.0
+        let mse_raw = acc.sum_sq_rgb / ch
+        let ref_var = 0.25 * (sum_ab_sq_rgb / ch)
+        let luma_mse_raw = sum_raw_sq_luma / nf
+        let luma_ref_var = 0.25 * (sum_ab_sq_luma / nf)
+        AbRefMetrics {
+            mse_raw,
+            ref_var,
+            ref_noise_rmse: std.f64.sqrt(std.f64.max(0.0, ref_var)),
+            rmse_corrected: std.f64.sqrt(std.f64.max(0.0, mse_raw - ref_var)),
+            luma_mse_raw,
+            luma_ref_var,
+            luma_ref_noise_rmse: std.f64.sqrt(std.f64.max(0.0, luma_ref_var)),
+            luma_rmse_corrected: std.f64.sqrt(std.f64.max(0.0, luma_mse_raw - luma_ref_var)),
+        }
+    } else {
+        AbRefMetrics {
+            mse_raw: 0.0, ref_var: 0.0, ref_noise_rmse: 0.0, rmse_corrected: 0.0,
+            luma_mse_raw: 0.0, luma_ref_var: 0.0, luma_ref_noise_rmse: 0.0, luma_rmse_corrected: 0.0,
+        }
+    }
+    acc.finish(spec.domain, .Some(ab_metrics))
+}
+
+priv fn rgba8_to_linear_f32(rgba: [u8]) -> Vec<f32> {
+    let lut = df_srgb_lut()
+    let n = rgba.len() / 4
+    let out: Vec<f32> = Vec.with_capacity(n * 4)
+    for i in 0..n {
+        let o = i * 4
+        out.push(lut[rgba[o].to_u64()])
+        out.push(lut[rgba[o + 1].to_u64()])
+        out.push(lut[rgba[o + 2].to_u64()])
+        out.push((rgba[o + 3].to_f64() / 255.0).to_f32())
+    }
+    out
+}
+
+priv fn format_image_diff_json(rep: ImageDiffReport) -> str {
+    let o: str = "{"
+    o.push("\"domain\":${std.json.encode(rep.domain.label())},")
+    o.push("\"width\":${rep.width},\"height\":${rep.height},")
+    o.push("\"eps\":${format_diff_num(rep.eps, 6u32)},")
+    let ch_s = if rep.changed { "true" } else { "false" }
+    o.push("\"changed\":$ch_s,\"changed_pixels\":${rep.changed_pixels},")
+    o.push("\"changed_pct\":${format_diff_num(rep.changed_pct, 4u32)},")
+    match rep.bbox {
+        .None => o.push("\"bbox\":null,")
+        .Some(b) => o.push("\"bbox\":{\"x\":${b.x},\"y\":${b.y},\"w\":${b.w},\"h\":${b.h}},")
+    }
+    o.push("\"mae\":${format_diff_num(rep.mae, 6u32)},")
+    o.push("\"rmse\":${format_diff_num(rep.rmse, 6u32)},")
+    o.push("\"psnr_db\":${format_diff_num(rep.psnr_db, 2u32)},")
+    o.push("\"max_diff\":${format_diff_num(rep.max_diff, 6u32)},")
+    o.push("\"bias_pct\":${format_diff_num(rep.bias_pct, 4u32)},")
+    let wt = rep.worst_tile
+    o.push("\"worst_tile\":{\"x\":${wt.x},\"y\":${wt.y},\"w\":${wt.w},\"h\":${wt.h},\"mae\":${format_diff_num(wt.mae, 6u32)}},")
+    o.push("\"nonfinite_pixels\":${rep.nonfinite_pixels}")
+    if rep.ab is .Some(ab) {
+        o.push(",\"mse_raw\":${format_diff_num(ab.mse_raw, 6u32)}")
+        o.push(",\"ref_var\":${format_diff_num(ab.ref_var, 6u32)}")
+        o.push(",\"ref_noise_rmse\":${format_diff_num(ab.ref_noise_rmse, 6u32)}")
+        o.push(",\"rmse_corrected\":${format_diff_num(ab.rmse_corrected, 6u32)}")
+        o.push(",\"luma_mse_raw\":${format_diff_num(ab.luma_mse_raw, 6u32)}")
+        o.push(",\"luma_ref_var\":${format_diff_num(ab.luma_ref_var, 6u32)}")
+        o.push(",\"luma_ref_noise_rmse\":${format_diff_num(ab.luma_ref_noise_rmse, 6u32)}")
+        o.push(",\"luma_rmse_corrected\":${format_diff_num(ab.luma_rmse_corrected, 6u32)}")
+    }
+    o.push("}\n")
+    o
+}
+
+priv fn format_image_diff_text(rep: ImageDiffReport) -> str {
+    let o: str = "diff (${rep.domain.label()} ${rep.width}x${rep.height}): "
+    if !rep.changed {
+        o.push("unchanged")
+    } else {
+        o.push("changed=${rep.changed_pixels} (${format_diff_num(rep.changed_pct, 2u32)}%)")
+        if rep.bbox is .Some(b) { o.push(" bbox=${b.x},${b.y},${b.w},${b.h}") }
+    }
+    o.push(" mae=${format_diff_num(rep.mae, 4u32)} rmse=${format_diff_num(rep.rmse, 4u32)}")
+    o.push(" psnr=${format_diff_num(rep.psnr_db, 2u32)}dB max=${format_diff_num(rep.max_diff, 4u32)}")
+    o.push(" bias=${format_diff_num(rep.bias_pct, 2u32)}%")
+    if rep.ab is .Some(ab) {
+        o.push(" rmse_corrected=${format_diff_num(ab.rmse_corrected, 6u32)}")
+        o.push(" ref_noise=${format_diff_num(ab.ref_noise_rmse, 6u32)}")
+        o.push(" luma_rmse_corrected=${format_diff_num(ab.luma_rmse_corrected, 6u32)}")
+    }
+    o.push("\n")
+    o
+}
+
+/// Before/after delta for one scalar benchmark metric.
+@derive(Copy)
+priv struct ParetoMetric {
+    priv before: f64
+    priv after: f64
+    priv delta: f64
+    priv pct_change: Option<f64>
+}
+
+/// Equal-time / Pareto comparison between two JSON metric summaries.
+priv struct ParetoReport {
+    priv verdict: str
+    priv rmse_key: Option<str>
+    priv ms_per_frame: Option<ParetoMetric>
+    priv rmse: Option<ParetoMetric>
+    priv shimmer_mean: Option<ParetoMetric>
+    priv bias_pct: Option<ParetoMetric>
+}
+
+priv fn json_optional_num(obj: std.json.Value, key: str) -> Option<f64> fails { Error } {
+    let v = try { obj.get(key)? } catch { NotFound => return .None }
+    if v is std.json.Value.Null { return .None }
+    .Some(mj_as_num(v)?)
+}
+
+priv fn json_shimmer_num(root: std.json.Value) -> Option<f64> fails { Error } {
+    if json_optional_num(root, "shimmer_mean")? is .Some(v) { return .Some(v) }
+    let sub = try { root.get("flicker")? } catch { NotFound => return .None }
+    if sub is std.json.Value.Null { return .None }
+    json_optional_num(sub, "shimmer_mean")?
+}
+
+priv fn pair_metric(before: Option<f64>, after: Option<f64>) -> Option<ParetoMetric> {
+    let .Some(b) = before else { return .None }
+    let .Some(a) = after else { return .None }
+    let delta = a - b
+    let pct_change: Option<f64> = if b.abs() > 1.0e-12 { .Some(100.0 * delta / b.abs()) } else { .None }
+    .Some(ParetoMetric { before: b, after: a, delta, pct_change })
+}
+
+@inline
+priv fn metric_dir(before: f64, after: f64) -> i32 {
+    if after < before - PARETO_EPS { -1i32 }
+    else if after > before + PARETO_EPS { 1i32 }
+    else { 0i32 }
+}
+
+priv fn compare_pareto_json(before_text: str, after_text: str) -> ParetoReport fails { Error } {
+    let br = mj_decode(before_text)?
+    let ar = mj_decode(after_text)?
+    let ms = pair_metric(json_optional_num(br, "ms_per_frame")?, json_optional_num(ar, "ms_per_frame")?)
+    let rc = pair_metric(json_optional_num(br, "rmse_corrected")?, json_optional_num(ar, "rmse_corrected")?)
+    let (rmse, rmse_key): (Option<ParetoMetric>, Option<str>) = if rc.is_some() {
+        (rc, .Some("rmse_corrected"))
+    } else {
+        let rr = pair_metric(json_optional_num(br, "rmse")?, json_optional_num(ar, "rmse")?)
+        if rr.is_some() { (rr, .Some("rmse")) } else { (.None, .None) }
+    }
+    let shimmer = pair_metric(json_shimmer_num(br)?, json_shimmer_num(ar)?)
+    let bias = pair_metric(json_optional_num(br, "bias_pct")?, json_optional_num(ar, "bias_pct")?)
+    if ms.is_none() && rmse.is_none() && shimmer.is_none() && bias.is_none() {
+        fail err(ErrorKind.Cli, "image diff --compare-json: no shared metric (ms_per_frame, rmse_corrected, rmse, shimmer_mean, bias_pct)")
+    }
+    let speed_dir = match ms { .Some(m) => metric_dir(m.before, m.after), .None => 0i32 }
+    let d_rmse = match rmse { .Some(m) => metric_dir(m.before, m.after), .None => 0i32 }
+    let d_shim = match shimmer { .Some(m) => metric_dir(m.before, m.after), .None => 0i32 }
+    let d_bias = match bias { .Some(m) => metric_dir(m.before.abs(), m.after.abs()), .None => 0i32 }
+    let any_cleaner = d_rmse < 0i32 || d_shim < 0i32 || d_bias < 0i32
+    let any_noisier = d_rmse > 0i32 || d_shim > 0i32 || d_bias > 0i32
+    let qual_dir = if any_cleaner && !any_noisier { -1i32 }
+        else if any_noisier && !any_cleaner { 1i32 }
+        else if !any_cleaner && !any_noisier { 0i32 }
+        else if d_rmse != 0i32 { d_rmse }
+        else if d_shim != 0i32 { d_shim }
+        else { d_bias }
+    let verdict = if speed_dir == 0i32 && qual_dir == 0i32 { "unchanged" }
+        else if speed_dir <= 0i32 && qual_dir <= 0i32 { "pareto_better" }
+        else if speed_dir >= 0i32 && qual_dir >= 0i32 { "pareto_worse" }
+        else if speed_dir < 0i32 { "faster_noisier" }
+        else { "slower_cleaner" }
+    ParetoReport { verdict, rmse_key, ms_per_frame: ms, rmse, shimmer_mean: shimmer, bias_pct: bias }
+}
+
+priv fn pareto_metric_json(m: Option<ParetoMetric>) -> str {
+    let .Some(v) = m else { return "null" }
+    let pct = match v.pct_change { .Some(p) => format_diff_num(p, 4u32), .None => "null" }
+    "{\"before\":${format_diff_num(v.before, 6u32)},\"after\":${format_diff_num(v.after, 6u32)},\"delta\":${format_diff_num(v.delta, 6u32)},\"pct_change\":$pct}"
+}
+
+priv fn format_pareto_json(rep: ParetoReport) -> str {
+    let rk = match rep.rmse_key { .Some(k) => std.json.encode(k), .None => "null" }
+    let o: str = "{\"verdict\":${std.json.encode(rep.verdict)},\"rmse_key\":$rk,"
+    o.push("\"ms_per_frame\":${pareto_metric_json(rep.ms_per_frame)},")
+    o.push("\"rmse\":${pareto_metric_json(rep.rmse)},")
+    o.push("\"shimmer_mean\":${pareto_metric_json(rep.shimmer_mean)},")
+    o.push("\"bias_pct\":${pareto_metric_json(rep.bias_pct)}}\n")
+    o
+}
+
+priv fn push_pareto_text(mut o: str, name: str, m: Option<ParetoMetric>) {
+    let .Some(v) = m else { return }
+    o.push(" $name=${format_diff_num(v.delta, 4u32)}")
+    if v.pct_change is .Some(p) { o.push(" (${format_diff_num(p, 2u32)}%)") }
+}
+
+priv fn format_pareto_text(rep: ParetoReport) -> str {
+    let o: str = "compare: ${rep.verdict}"
+    push_pareto_text(mut o, "ms_per_frame", rep.ms_per_frame)
+    let rname = match rep.rmse_key { .Some(k) => k.clone(), .None => "rmse" }
+    push_pareto_text(mut o, rname, rep.rmse)
+    push_pareto_text(mut o, "shimmer_mean", rep.shimmer_mean)
+    push_pareto_text(mut o, "bias_pct", rep.bias_pct)
+    o.push("\n")
+    o
+}
+
+priv fn image_diff_usage_text() -> str {
+    let s: str = "Usage:\n"
+    s.push("  image diff <a> <b> [--eps F] [--json]\n")
+    s.push("  image diff <img> --ref-a <a.exr|png> --ref-b <b.exr|png> [--eps F] [--json]\n")
+    s.push("  image diff --compare-json <before.json> <after.json> [--json]\n\n")
+    s.push("Modes:\n")
+    s.push("  <a> <b>          Edit-diff (<a> vs <b>; positive bias_pct = <a> brighter).\n")
+    s.push("                   PNG/JPEG in 0..255 RGBA8; .exr in unclamped linear float.\n")
+    s.push("  --ref-a/--ref-b  Unbiased noise-corrected RMSE vs two independent MC halves\n")
+    s.push("                   in linear light (sRGB PNG/JPEG decoded to linear; EXR direct).\n")
+    s.push("  --compare-json   Pareto verdict across ms_per_frame, rmse_corrected/rmse,\n")
+    s.push("                   shimmer_mean (or flicker.shimmer_mean), and |bias_pct|.\n")
+    s.push("Options:\n")
+    s.push("  --eps F          Per-channel threshold for changed/bbox (default 0 rgba8, 1e-6 linear)\n")
+    s.push("  --json           Emit one compact JSON line\n")
+    s.push("  -h, --help       Show this help text\n")
+    s
+}
+
+priv fn check_same_dims(aw: u32, ah: u32, bw: u32, bh: u32, label: str) fails { Error } {
+    if aw != bw || ah != bh {
+        fail err(ErrorKind.Cli, "image diff: '$label' is ${bw}x${bh}, expected ${aw}x${ah}")
+    }
+}
+
+priv fn run_image_diff_pair(path_a: str, path_b: str, eps_in: Option<f64>) -> ImageDiffReport
+    needs { std.sys.Fs, std.sys.Env, Host } fails { Error } {
+    let a_exr = img_is_exr(path_a)
+    if a_exr != img_is_exr(path_b) {
+        fail err(ErrorKind.Cli, "image diff: cannot mix .exr and non-.exr inputs")
+    }
+    if a_exr {
+        let da = decode_exr_rgba(path_a)?
+        let db = decode_exr_rgba(path_b)?
+        check_same_dims(da.width, da.height, db.width, db.height, path_b)?
+        let eps = eps_in ?? DIFF_DEFAULT_EXR_EPS
+        return diff_linear_f32(da.rgba.view_of(), db.rgba.view_of(), da.width, da.height, eps)?
+    }
+    let da = decode_image_rgba(path_a)?
+    let db = decode_image_rgba(path_b)?
+    check_same_dims(da.width, da.height, db.width, db.height, path_b)?
+    let eps = eps_in ?? 0.0
+    diff_rgba8(da.rgba.view_of(), db.rgba.view_of(), da.width, da.height, eps)?
+}
+
+priv fn run_image_diff_ab(path_img: str, path_a: str, path_b: str, eps_in: Option<f64>) -> ImageDiffReport
+    needs { std.sys.Fs, std.sys.Env, Host } fails { Error } {
+    let is_exr = img_is_exr(path_img)
+    if is_exr != img_is_exr(path_a) || is_exr != img_is_exr(path_b) {
+        fail err(ErrorKind.Cli, "image diff: cannot mix .exr and non-.exr inputs")
+    }
+    let eps = eps_in ?? DIFF_DEFAULT_EXR_EPS
+    if is_exr {
+        let di = decode_exr_rgba(path_img)?
+        let da = decode_exr_rgba(path_a)?
+        let db = decode_exr_rgba(path_b)?
+        check_same_dims(di.width, di.height, da.width, da.height, path_a)?
+        check_same_dims(di.width, di.height, db.width, db.height, path_b)?
+        let spec = AbDiffSpec { width: di.width, height: di.height, eps, domain: .LinearExr }
+        return diff_linear_ab(di.rgba.view_of(), da.rgba.view_of(), db.rgba.view_of(), spec)?
+    }
+    let di = decode_image_rgba(path_img)?
+    let da = decode_image_rgba(path_a)?
+    let db = decode_image_rgba(path_b)?
+    check_same_dims(di.width, di.height, da.width, da.height, path_a)?
+    check_same_dims(di.width, di.height, db.width, db.height, path_b)?
+    let li = rgba8_to_linear_f32(di.rgba.view_of())
+    let la = rgba8_to_linear_f32(da.rgba.view_of())
+    let lb = rgba8_to_linear_f32(db.rgba.view_of())
+    let spec = AbDiffSpec { width: di.width, height: di.height, eps, domain: .LinearSrgb }
+    diff_linear_ab(li.view_of(), la.view_of(), lb.view_of(), spec)?
+}
+
+priv fn run_image_diff(args: Vec<str>, start: u64) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Host } fails { Error } {
+    let pos: Vec<str> = []
+    let ref_a: str = ""
+    let ref_b: str = ""
+    let cmp_before: str = ""
+    let cmp_after: str = ""
+    let has_cmp = false
+    let eps_in: Option<f64> = .None
+    let fmt = CliOutFmt.Text
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" { measure_stdout(image_diff_usage_text())?; return 0u8 }
+        else if a == "--eps" {
+            let v = parse_f(need_arg(args, mut i, a)?, "--eps")?
+            if v < 0.0 { fail err(ErrorKind.Cli, "image diff: --eps must be >= 0") }
+            eps_in = .Some(v)
+        }
+        else if a == "--ref-a" { ref_a = need_arg(args, mut i, a)? }
+        else if a == "--ref-b" { ref_b = need_arg(args, mut i, a)? }
+        else if a == "--compare-json" {
+            cmp_before = need_arg(args, mut i, a)?
+            cmp_after = need_arg(args, mut i, a)?
+            has_cmp = true
+        }
+        else if a == "--json" { fmt = .Json }
+        else if a.starts_with("-") { fail err(ErrorKind.Cli, "image diff: unknown option '$a'") }
+        else { pos.push(a.clone()) }
+        i += 1
+    }
+    if has_cmp {
+        if !pos.is_empty() || !ref_a.is_empty() || !ref_b.is_empty() {
+            fail err(ErrorKind.Cli, "image diff: --compare-json cannot be combined with image arguments")
+        }
+        let rep = compare_pareto_json(read_text_file(cmp_before)?, read_text_file(cmp_after)?)?
+        match fmt {
+            .Json => measure_stdout(format_pareto_json(rep))?
+            .Text => measure_stdout(format_pareto_text(rep))?
+        }
+        return 0u8
+    }
+    if !ref_a.is_empty() || !ref_b.is_empty() {
+        if ref_a.is_empty() || ref_b.is_empty() || pos.len() != 1 {
+            fail err(ErrorKind.Cli, "image diff: A/B mode expects <img> --ref-a <A> --ref-b <B>")
+        }
+        let rep = run_image_diff_ab(pos[0], ref_a, ref_b, eps_in)?
+        match fmt {
+            .Json => measure_stdout(format_image_diff_json(rep))?
+            .Text => measure_stdout(format_image_diff_text(rep))?
+        }
+        return 0u8
+    }
+    if pos.len() != 2 {
+        fail err(ErrorKind.Cli, "image diff: expected <a> <b> (or <img> --ref-a <A> --ref-b <B>, or --compare-json <before> <after>)")
+    }
+    let rep = run_image_diff_pair(pos[0], pos[1], eps_in)?
+    match fmt {
+        .Json => measure_stdout(format_image_diff_json(rep))?
+        .Text => measure_stdout(format_image_diff_text(rep))?
+    }
+    0u8
+}

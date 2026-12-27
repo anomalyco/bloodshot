@@ -30,6 +30,9 @@ priv struct DeflickerSpec {
     blend: f32 = 0.0
     /// Maximum gain ratio `r >= 1`; clamps envelope gain to `[1 / r, r]`.
     max_gain_ratio: f32 = 2.0
+    /// Optional motion-guard threshold in linear `0..=1` (`0.0` = off, exact legacy path).
+    /// Smoothly rejects neighbor taps whose local luma/chroma delta exceeds `[t, 2*t]`.
+    motion_guard: f32 = 0.0
 }
 
 /// Target frame coordinate and raster dimensions for `deflicker_window_rgba8`.
@@ -50,7 +53,12 @@ priv struct DfCleanSpec {
     blend: f64
     min_gain: f64
     max_gain: f64
+    motion_guard: f64
 }
+
+/// Pixel coordinate, raster dimensions, and motion-guard threshold for guarded temporal blending.
+@derive(Copy)
+priv struct DfPixelPos { x: u64, y: u64, width: u64, height: u64, guard: f64 }
 
 /// Padded coarse-grid geometry shared by every frame's `DeflickerEnv` for a given `(w, h, spec)`.
 @derive(Copy, Eq)
@@ -118,6 +126,7 @@ priv fn df_clean_spec(spec: DeflickerSpec, width: u32, height: u32) -> DfCleanSp
         radius: spec.radius_frames, sigma_px: sigma, has_roi, x0, y0, x1, y1,
         feather_px: spec.feather_px, strength: df_sanitize_unit(spec.strength),
         blend: df_sanitize_unit(spec.blend), min_gain: 1.0 / max_g, max_gain: max_g,
+        motion_guard: df_sanitize_unit(spec.motion_guard),
     }
 }
 
@@ -362,6 +371,148 @@ priv fn df_blend_rgb(window: [DeflickerFrame], act: DfActive, off: u64, lut: [f3
     (ar, ag, ab)
 }
 
+@inline
+priv fn df_luma_chroma_diff(dr: f64, dg: f64, db: f64) -> f64 {
+    let dl = 0.2126 * dr + 0.7152 * dg + 0.0722 * db
+    let cr = (dr - dl).abs()
+    let cg = (dg - dl).abs()
+    let cb = (db - dl).abs()
+    let dc = std.f64.max(cr, std.f64.max(cg, cb))
+    std.f64.max(dl.abs(), dc)
+}
+
+/// Smooth C1 rejection weight: `1.0` for `diff <= threshold`, `0.0` for `diff >= 2 * threshold`.
+@inline
+priv fn df_motion_weight(diff: f64, threshold: f64) -> f64 {
+    if diff <= threshold { return 1.0 }
+    if diff >= threshold * 2.0 { return 0.0 }
+    let u = (diff - threshold) / threshold
+    1.0 - u * u * (3.0 - 2.0 * u)
+}
+
+/// Row-major `3x3` linear-RGB mean around `(x, y)` (clamped to frame bounds).
+/// Using the signed difference of `3x3` means dilutes isolated 1 px glints and zero-mean noise
+/// while keeping coherent moving silhouettes and edges strong.
+priv fn df_patch3_mean(rgba: [u8], pos: DfPixelPos, lut: [f32]) -> (f64, f64, f64) {
+    let x0 = if pos.x > 0 { pos.x - 1 } else { 0u64 }
+    let y0 = if pos.y > 0 { pos.y - 1 } else { 0u64 }
+    let x1 = std.num.min(pos.x + 1, pos.width - 1)
+    let y1 = std.num.min(pos.y + 1, pos.height - 1)
+    let sr: f64 = 0.0
+    let sg: f64 = 0.0
+    let sb: f64 = 0.0
+    for sy in y0..=y1 {
+        let row = sy * pos.width
+        for sx in x0..=x1 {
+            let o = (row + sx) * 4
+            sr += lut[rgba[o].to_u64()].to_f64()
+            sg += lut[rgba[o + 1].to_u64()].to_f64()
+            sb += lut[rgba[o + 2].to_u64()].to_f64()
+        }
+    }
+    let inv = 1.0 / ((x1 - x0 + 1) * (y1 - y0 + 1)).to_f64()
+    (sr * inv, sg * inv, sb * inv)
+}
+
+/// Motion-guarded envelope accumulation in increasing frame-index order (`act.slots`).
+priv fn df_accumulate_env_guarded(
+    window: [DeflickerFrame], act: DfActive, grid: DfEnvGrid, guard: f64,
+) -> Option<DeflickerEnv> {
+    let cn = grid.dw * grid.dh
+    if cn == 0 { return .None }
+    for k in 0..act.slots.len() {
+        if !df_env_valid(window[act.slots[k]].env, grid) { return .None }
+    }
+    let cur_env = window[act.cur_slot].env
+    let ar: Vec<f64> = Vec.filled(cn, 0.0)
+    let ag: Vec<f64> = Vec.filled(cn, 0.0)
+    let ab: Vec<f64> = Vec.filled(cn, 0.0)
+    let aw: Vec<f64> = Vec.filled(cn, 0.0)
+    for k in 0..act.slots.len() {
+        let slot = act.slots[k]
+        let wt = act.weights[k]
+        let env = window[slot].env
+        let is_cur = slot == act.cur_slot
+        for p in 0..cn {
+            let er = env.r[p].to_f64()
+            let eg = env.g[p].to_f64()
+            let eb = env.b[p].to_f64()
+            let mw = if is_cur {
+                1.0
+            } else {
+                let d = df_luma_chroma_diff(
+                    er - cur_env.r[p].to_f64(),
+                    eg - cur_env.g[p].to_f64(),
+                    eb - cur_env.b[p].to_f64(),
+                )
+                df_motion_weight(d, guard)
+            }
+            let ew = wt * mw
+            if ew > 0.0 {
+                ar[p] += er * ew
+                ag[p] += eg * ew
+                ab[p] += eb * ew
+                aw[p] += ew
+            }
+        }
+    }
+    let sr: Vec<f32> = Vec.with_capacity(cn)
+    let sg: Vec<f32> = Vec.with_capacity(cn)
+    let sb: Vec<f32> = Vec.with_capacity(cn)
+    for p in 0..cn {
+        let wsum = aw[p]
+        if wsum > 0.0 {
+            let inv = 1.0 / wsum
+            sr.push((ar[p] * inv).to_f32())
+            sg.push((ag[p] * inv).to_f32())
+            sb.push((ab[p] * inv).to_f32())
+        } else {
+            sr.push(cur_env.r[p])
+            sg.push(cur_env.g[p])
+            sb.push(cur_env.b[p])
+        }
+    }
+    .Some(DeflickerEnv { grid, r: move sr, g: move sg, b: move sb })
+}
+
+/// Motion-guarded direct linear-RGB temporal blend in increasing frame-index order (`act.slots`).
+priv fn df_blend_rgb_guarded(
+    window: [DeflickerFrame], act: DfActive, pos: DfPixelPos, off: u64, lut: [f32],
+) -> (f64, f64, f64) {
+    let cur_px = window[act.cur_slot].rgba
+    let (cr, cg, cb) = df_patch3_mean(cur_px.view_of(), pos, lut)
+    let ar: f64 = 0.0
+    let ag: f64 = 0.0
+    let ab: f64 = 0.0
+    let wsum: f64 = 0.0
+    for k in 0..act.slots.len() {
+        let slot = act.slots[k]
+        let px = window[slot].rgba
+        let mw = if slot == act.cur_slot {
+            1.0
+        } else {
+            let (nr, ng, nb) = df_patch3_mean(px.view_of(), pos, lut)
+            df_motion_weight(df_luma_chroma_diff(nr - cr, ng - cg, nb - cb), pos.guard)
+        }
+        let ew = act.weights[k] * mw
+        if ew > 0.0 {
+            ar += lut[px[off].to_u64()].to_f64() * ew
+            ag += lut[px[off + 1].to_u64()].to_f64() * ew
+            ab += lut[px[off + 2].to_u64()].to_f64() * ew
+            wsum += ew
+        }
+    }
+    if wsum <= 0.0 {
+        return (
+            lut[cur_px[off].to_u64()].to_f64(),
+            lut[cur_px[off + 1].to_u64()].to_f64(),
+            lut[cur_px[off + 2].to_u64()].to_f64(),
+        )
+    }
+    let inv = 1.0 / wsum
+    (ar * inv, ag * inv, ab * inv)
+}
+
 /// Deflickers `q.frame_idx` from a (possibly ring-buffered) slice of prepared `DeflickerFrame`s.
 /// Returns `[]` only on invalid dimensions, invalid `lut`, or when `q.frame_idx` is absent/malformed.
 priv fn deflicker_window_rgba8(
@@ -380,7 +531,11 @@ priv fn deflicker_window_rgba8(
 
     let cur_env = window[act.cur_slot].env
     let smooth_opt: Option<DeflickerEnv> = if cs.strength > 0.0 {
-        df_accumulate_env(window, act, cur_env.grid)
+        if cs.motion_guard > 0.0 {
+            df_accumulate_env_guarded(window, act, cur_env.grid, cs.motion_guard)
+        } else {
+            df_accumulate_env(window, act, cur_env.grid)
+        }
     } else { .None }
     let (has_smooth, se) = match smooth_opt {
         .Some(env) => (true, move env)
@@ -414,7 +569,14 @@ priv fn deflicker_window_rgba8(
                 vb = df_apply_gain(vb, cb, sb, ws, cs)
             }
             if wb > 0.0 {
-                let (ar, ag, ab) = df_blend_rgb(window, act, off, lut)
+                let (ar, ag, ab) = if cs.motion_guard > 0.0 {
+                    let pos = DfPixelPos {
+                        x, y, width: wu, height: q.height.to_u64(), guard: cs.motion_guard,
+                    }
+                    df_blend_rgb_guarded(window, act, pos, off, lut)
+                } else {
+                    df_blend_rgb(window, act, off, lut)
+                }
                 vr += (ar - vr) * wb
                 vg += (ag - vg) * wb
                 vb += (ab - vb) * wb
