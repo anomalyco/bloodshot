@@ -143,20 +143,70 @@ pub fn ssh_control_path(control_dir: str, worker: WorkerSpec) -> str {
     "$control_dir/$short"
 }
 
-/// Ensure a short mode-0700 directory under `/tmp` for SSH `ControlMaster` sockets.
-/// Keyed on `home` so `ControlPersist=60s` survives across consecutive runs by the same user.
-pub fn ensure_ssh_control_dir(home: Option<str>, run_id: str) -> str
-    needs { std.sys.Fs, std.sys.Random } fails { Error }
+priv fn control_dir_stat_ok(kind: std.sys.FileKind, mode: u16, uid: u32, euid: Option<u32>) -> bool {
+    let .Some(me) = euid else { return false }
+    kind == std.sys.FileKind.Dir && (mode & 0o777u16) == 0o700u16 && uid == me
+}
+
+/// Read `st_uid` and `st_ino` via `lstat` (no `-L`) using the system `stat` binary at a fixed
+/// path, since `std.sys.Stat` does not expose `st_uid` and `farm` stays free of `.Ffi`.
+priv fn lstat_owner_and_inode(path: str) -> Option<(u32, u64)> needs { std.sys.Fs, std.sys.Process } {
+    let flag = match std.os.target() {
+        .Linux => "-c",
+        .MacOs => "-f",
+        _ => return .None,
+    }
+    let bin = if is_executable_file("/usr/bin/stat") {
+        "/usr/bin/stat"
+    } else if is_executable_file("/bin/stat") {
+        "/bin/stat"
+    } else {
+        return .None
+    }
+    let cmd = std.sys.command(bin)
+    cmd.args = [flag, "%u %i", "--", path.clone()]
+    cmd.timeout_ns = 5_000_000_000u64
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) { return .None }
+    let parts = out.stdout.trim().split(" ")
+    if parts.len() != 2 { return .None }
+    let uid64 = try { std.num.parse_u64(parts[0])? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    let ino = try { std.num.parse_u64(parts[1])? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if uid64 > std.u32.MAX.to_u64() { return .None }
+    .Some((uid64.to_u32(), ino))
+}
+
+priv fn is_safe_control_dir(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !(std.os.target() is .Linux | .MacOs) { return false }
+    let euid = std.os.current_euid()
+    if euid.is_none() { return false }
+    let .Some(st) = lstat_opt(path) else { return false }
+    if st.kind != std.sys.FileKind.Dir || (st.mode & 0o777u16) != 0o700u16 { return false }
+    let .Some((uid, ino)) = lstat_owner_and_inode(path) else { return false }
+    if ino != st.inode { return false }
+    control_dir_stat_ok(st.kind, st.mode, uid, euid)
+}
+
+priv fn ensure_ssh_control_dir_in(base: str, home: Option<str>, run_id: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { Error }
 {
     let seed = match home {
         .Some(h) => if h.is_empty() { run_id.clone() } else { h.clone() },
         .None => run_id.clone(),
     }
     let tag = slice_str(sha256_str(seed), 0, 10)
-    let cand = "/tmp/bsf-$tag"
-    if lstat_opt(cand) is .Some(st) {
-        if st.kind == std.sys.FileKind.Dir { return cand }
-        return mkdtemp_in("/tmp", "bsf-")?
+    let cand = std.path.join(base, "bsf-$tag")
+    if lstat_opt(cand).is_some() {
+        if is_safe_control_dir(cand) { return cand }
+        return mkdtemp_in(base, "bsf-")?
     }
     let created = try {
         std.sys.Fs.create_dir_mode(cand, 0o700u32)?
@@ -165,10 +215,18 @@ pub fn ensure_ssh_control_dir(home: Option<str>, run_id: str) -> str
         std.sys.IoError { .. } => false,
     }
     if created { return cand }
-    if lstat_opt(cand) is .Some(st) {
-        if st.kind == std.sys.FileKind.Dir { return cand }
-    }
-    mkdtemp_in("/tmp", "bsf-")?
+    if is_safe_control_dir(cand) { return cand }
+    mkdtemp_in(base, "bsf-")?
+}
+
+/// Ensure a short mode-0700 directory under `/tmp` for SSH `ControlMaster` sockets.
+/// Keyed on `home` so `ControlPersist=60s` survives across consecutive runs by the same user.
+/// Reuses `/tmp/bsf-$tag` only when `lstat` confirms a real directory (not a symlink) owned by
+/// the current effective UID with mode `0700`; otherwise creates a fresh unique `0700` directory.
+pub fn ensure_ssh_control_dir(home: Option<str>, run_id: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { Error }
+{
+    ensure_ssh_control_dir_in("/tmp", home, run_id)?
 }
 
 /// Hash the film binary and all resolved assets into a deterministic CAS manifest.

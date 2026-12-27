@@ -226,6 +226,7 @@ pub fn CameraPose.layer_transform(p: CameraPose, x: bloodshot.gpu.LayerTransform
     bloodshot.gpu.LayerTransform { tx: x.tx * p.zoom, ty: x.ty * p.zoom, anchor_x: a.x, anchor_y: a.y, ..x }
 }
 
+priv const PROJECT_EFFECT_TAG: f32 = 8.0
 priv const MASK_EFFECT_TAG: f32 = 11.0
 
 @inline @budget(max_heap_allocs: 0)
@@ -233,18 +234,97 @@ priv fn clamp_mask_px(v: f32, lo: f32) -> f32 {
     if std.f32.is_finite(v) { std.num.clamp<f32>(v, lo, 65536.0) } else { 0.0 }
 }
 
-/// Projects `LayerEffect.mask` (tag 11) records in `effects` through camera `p`. Mask geometry is
-/// stored in backing pixels (`layout_pt * px_per_pt`) before `LayerTransform`, so its centre rides
-/// `p.point` and its pixel extents scale by `p.zoom`, saturating at `±65536` like `LayerEffect.mask`.
+@inline @budget(max_heap_allocs: 0)
+priv fn clear_project_words(mut effects: bloodshot.gpu.EffectStack, at: u64) {
+    for j in 1..16u64 { effects.words[at + j] = 0.0 }
+}
+
+/// Conjugates one `LayerEffect.project` / `corner_pin` (tag 8) record through camera `p`.
+/// Both the layer texture and comp frame are in backing pixels (`layout_pt * s`) mapped by
+/// `C(q) = z * q + t`, so the inverse homography becomes `H' = C * H * C^-1` and the source crop
+/// `[x0, y0, x1, y1]` maps by `C`. Because `C`'s bottom row is `(0, 0, 1)`, inverse depth `W` and
+/// its sign stay unchanged; all three rows and the optional upper `W` limit (`words[14]`) are
+/// rescaled together by a positive factor like `LayerEffect.project`.
 @budget(max_heap_allocs: 0)
-priv fn project_layer_masks(p: CameraPose, mut effects: bloodshot.gpu.EffectStack, px_per_pt: f32) {
+priv fn project_layer_warp(p: CameraPose, mut effects: bloodshot.gpu.EffectStack, at: u64, s: f32) {
+    let z = p.zoom.to_f64()
+    let sf = s.to_f64()
+    let cx = p.vw_pt.to_f64() * 0.5 + p.shake_dx.to_f64()
+    let cy = p.vh_pt.to_f64() * 0.5 + p.shake_dy.to_f64()
+    let tx = sf * (cx - p.x.to_f64() * z)
+    let ty = sf * (cy - p.y.to_f64() * z)
+    let max_w = effects.words[at + 14].to_f64()
+    if !(z > 0.0) || !std.f64.is_finite(z) || !std.f64.is_finite(tx) || !std.f64.is_finite(ty) || !(max_w >= 0.0) {
+        clear_project_words(mut effects, at)
+        return
+    }
+    let c0x = effects.words[at + 1].to_f64()
+    let c0y = effects.words[at + 2].to_f64()
+    let c0z = effects.words[at + 3].to_f64()
+    let c1x = effects.words[at + 4].to_f64()
+    let c1y = effects.words[at + 5].to_f64()
+    let c1z = effects.words[at + 6].to_f64()
+    let c2x = effects.words[at + 7].to_f64()
+    let c2y = effects.words[at + 8].to_f64()
+    let c2z = effects.words[at + 9].to_f64()
+
+    // Column-major H' = C * H * C^-1.
+    let inv_z = 1.0 / z
+    let h0z = c0z * inv_z
+    let h1z = c1z * inv_z
+    let h2z = c2z - tx * h0z - ty * h1z
+    let h0x = c0x + tx * h0z
+    let h0y = c0y + ty * h0z
+    let h1x = c1x + tx * h1z
+    let h1y = c1y + ty * h1z
+    let h2x = z * c2x - tx * c0x - ty * c1x + tx * h2z
+    let h2y = z * c2y - tx * c0y - ty * c1y + ty * h2z
+
+    let k = std.num.max<f64>(h0z.abs(), std.num.max<f64>(h1z.abs(), h2z.abs()))
+    if !(k > 0.0) || !std.f64.is_finite(k) {
+        clear_project_words(mut effects, at)
+        return
+    }
+    let next: [f32; 14] = [
+        (h0x / k).to_f32(), (h0y / k).to_f32(), (h0z / k).to_f32(),
+        (h1x / k).to_f32(), (h1y / k).to_f32(), (h1z / k).to_f32(),
+        (h2x / k).to_f32(), (h2y / k).to_f32(), (h2z / k).to_f32(),
+        (effects.words[at + 10].to_f64() * z + tx).to_f32(),
+        (effects.words[at + 11].to_f64() * z + ty).to_f32(),
+        (effects.words[at + 12].to_f64() * z + tx).to_f32(),
+        (effects.words[at + 13].to_f64() * z + ty).to_f32(),
+        if max_w > 0.0 { (max_w / k).to_f32() } else { 0.0 },
+    ]
+    if max_w > 0.0 && !(next[13] > 0.0) {
+        clear_project_words(mut effects, at)
+        return
+    }
+    for j in 0..14u64 {
+        if !(next[j].abs() <= ui.MAX_LAYOUT_F32) {
+            clear_project_words(mut effects, at)
+            return
+        }
+    }
+    for j in 0..14u64 { effects.words[at + 1 + j] = next[j] }
+}
+
+/// Projects backing-pixel layer effects (`LayerEffect.project` / `corner_pin` tag 8 and
+/// `LayerEffect.mask` tag 11) in `effects` through camera `p`. Both run before `LayerTransform`
+/// in `layout_pt * px_per_pt` coordinates.
+@budget(max_heap_allocs: 0)
+priv fn project_layer_effects(p: CameraPose, mut effects: bloodshot.gpu.EffectStack, px_per_pt: f32) {
     let n = std.num.min<u64>(effects.count, 16)
     if n == 0 { return }
     let s = if std.f32.is_finite(px_per_pt) && px_per_pt > 0.0 { px_per_pt } else { 1.0 }
     let z = p.zoom
     for i in 0..n {
         let at = i * 16
-        if effects.words[at] != MASK_EFFECT_TAG { continue }
+        let tag = effects.words[at]
+        if tag == PROJECT_EFFECT_TAG {
+            project_layer_warp(p, mut effects, at, s)
+            continue
+        }
+        if tag != MASK_EFFECT_TAG { continue }
         let c = p.point(effects.words[at + 2] / s, effects.words[at + 3] / s)
         let hw = clamp_mask_px(effects.words[at + 4] * z, 0.0)
         let hh = clamp_mask_px(effects.words[at + 5] * z, 0.0)
@@ -262,17 +342,17 @@ priv fn project_layer_masks(p: CameraPose, mut effects: bloodshot.gpu.EffectStac
     }
 }
 
-/// Carries a frame's pre-comp layer transforms and `LayerEffect.mask` geometry (`Stage.layers`)
-/// through camera `p` in place (`CameraPose.layer_transform`), so each layer scales and turns about
-/// the point its anchor is filmed at and its backing-pixel masks (`px_per_pt`) stay locked to the
-/// projected content. The identity pose leaves every layer bit-identical. Once per frame, like
-/// `apply_shaders`.
+/// Carries a frame's pre-comp layer transforms and backing-pixel `LayerEffect.project` /
+/// `corner_pin` (tag 8) and `LayerEffect.mask` (tag 11) geometry (`Stage.layers`) through camera
+/// `p` in place (`CameraPose.layer_transform`), so each layer scales and turns about the point its
+/// anchor is filmed at and its warps and masks (`px_per_pt`) stay locked to the projected content.
+/// The identity pose leaves every layer bit-identical. Once per frame, like `apply_shaders`.
 @budget(max_heap_allocs: 0)
 pub fn CameraPose.apply_layers(p: CameraPose, mut layers: Vec<bloodshot.gpu.LayerInst>, px_per_pt: f32) {
     if p.is_identity() { return }
     for l in mut layers {
         l.xform = p.layer_transform(l.xform)
-        project_layer_masks(p, mut l.effects, px_per_pt)
+        project_layer_effects(p, mut l.effects, px_per_pt)
     }
 }
 
