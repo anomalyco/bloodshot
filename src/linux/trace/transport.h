@@ -13,7 +13,7 @@ typedef struct {
   bool front;
   V level;
   V2 tissue,strand;
-  float weft;
+  float weft,weft_share,weft_rough;
   V swatch;
   float coat;
   const Maps *maps;
@@ -40,9 +40,10 @@ typedef struct {
   const Material *m;
   Axes frame,coat_frame;
   V view,coat_view,kd,f0,f0_diel,boost,substrate,coat_boost,return_path,fuzz_color,fuzz_ltc;
-  V2 alpha;
+  V tail,tail_diel,weft_f0,weft_boost;
+  V2 alpha,weft_alpha;
   V4 coat_param;
-  float tail,tail_diel,diffuse_rough,fuzz_weight,pf,coat,film_nm,gloss,ps,pc,through;
+  float diffuse_rough,fuzz_weight,pf,coat,film_nm,gloss,ps,pc,through,weft_share;
   bool fiber;
   Fiber strand;
 } Lobes;

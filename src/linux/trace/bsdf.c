@@ -116,7 +116,10 @@ static V coat_path(V4 cp,float mu) {
 V pt_probe_albedo(const Lobes *l) {
   V kd=l->kd*l->substrate;
   if (l->coat>0) kd*=mix(rgb(1),l->return_path*coat_path(l->coat_param,2.f/3),l->coat);
-  if (l->fuzz_weight>0.f) kd*=1.f-l->fuzz_weight*l->fuzz_ltc.z;
+  if (l->fuzz_weight>0.f) {
+    float fr=l->fuzz_weight*l->fuzz_ltc.z;
+    kd=kd*(1.f-fr)+l->fuzz_color*fr;
+  }
   return kd;
 }
 static V return_path(V4 cp,float mu,V albedo,V fraction) {
@@ -130,7 +133,7 @@ Lobes pt_finish(const Material *m,const Surface *s,V view) {
   bool inst=m->finish.w==0;
   Lobes l={.m=m,.frame=s->frame,.coat_frame=s->coat_frame,.view=project(s->frame,view),
            .coat_view=project(s->coat_frame,view),.kd=s->base,.substrate=rgb(1),
-           .diffuse_rough=inst ? sat(m->surface.y) : 0.f};
+           .weft_boost=rgb(1),.diffuse_rough=inst ? sat(m->surface.y) : 0.f};
   l.view.z=hi(l.view.z,.00001f);
   l.coat_view.z=hi(l.coat_view.z,.00001f);
   if (s->strand.y) {
@@ -170,7 +173,8 @@ Lobes pt_finish(const Material *m,const Surface *s,V view) {
     if ((eb&(1u<<BS_MAT_EXT_DIFFUSE_TRANSMISSION)) && m->lamp.z>=0.f)
       l.through=sat(pt_mask_apply1(s->maps,ext->slots[BS_MAT_EXT_DIFFUSE_TRANSMISSION],l.through,s->mask));
   }
-  if (s->weft!=0.f) aniso=s->weft;
+  bool dual_weave=s->weft_share>0.f;
+  if (s->weft!=0.f && !dual_weave) aniso=s->weft;
   l.coat_param=coat_param;
   l.film_nm=film_nm;
   float coat_rough=s->coat_rough;
@@ -181,21 +185,45 @@ Lobes pt_finish(const Material *m,const Surface *s,V view) {
   }
   float rough=s->rough,alpha=rough*rough;
   // Relief the coat shares with the base has widened the base already.
-  if (l.coat>0) alpha=sqrtf(lo(1,sq(alpha)+2*l.coat*hi(0.f,sq(sq(coat_rough))-s->coat_widen)));
+  float coat_add=l.coat>0 ? 2*l.coat*hi(0.f,sq(sq(coat_rough))-s->coat_widen) : 0.f;
+  if (l.coat>0) alpha=sqrtf(lo(1,sq(alpha)+coat_add));
   l.alpha=slopes(alpha,sqrtf(1-.92f*fabsf(aniso)));
   if (aniso<0) l.alpha=l.alpha.yx;
+  float weft_a=alpha;
+  if (dual_weave) {
+    weft_a=sq(s->weft_rough);
+    if (l.coat>0) weft_a=sqrtf(lo(1,sq(weft_a)+coat_add));
+    l.weft_alpha=slopes(weft_a,sqrtf(1-.92f*fabsf(s->weft)));
+    if (s->weft<0) l.weft_alpha=l.weft_alpha.yx;
+  }
   if (m->finish.w<0) return l;
   float f0_raw=lerp(normal_r(base_ior),normal_r(base_ior/coat_param.w),l.coat);
   float dielectric=lo(1.f,f0_raw*sw);
   float wet_scale=1-.94f*s->water;
   V diel_f0=vmin(rgb(1.f),dielectric*st);
-  l.tail_diel=lo(1.f,sw*sat(25*f0_raw));
+  float tail_s=lo(1.f,sw*sat(25*f0_raw));
+  float d0=dielectric*wet_scale;
   l.f0_diel=diel_f0*wet_scale;
-  l.tail=lerp(l.tail_diel,1.f,s->metal);
+  // OpenPBR specular_color tints the full dielectric Fresnel (F0 and F90):
+  // f0_diel + (1 - f0_diel) * tail_diel * p5 == st * (d0 + (1 - d0) * tail_s * p5).
+  l.tail_diel=(st.x==1.f && st.y==1.f && st.z==1.f) ? rgb(tail_s)
+      : (tail_s*(1.f-d0))*st/vmax(rgb(1.f)-l.f0_diel,rgb(1.e-6f));
+  l.tail=mix(l.tail_diel,rgb(1.f),s->metal);
   l.f0=mix(diel_f0,s->base,s->metal)*wet_scale;
+  if (dual_weave) {
+    l.weft_share=s->weft_share;
+    l.weft_f0=l.f0;
+    if (s->metal>0.f && ext) {
+      V wt=pt_unpack_unorm4x8(ext->weft_finish).xyz;
+      V even=mix(wt,rgb(1.f),1.f-s->weft_share);
+      V base_w=clip(s->base/vmax(even,rgb(1.e-4f)));
+      l.f0=mix(diel_f0,base_w,s->metal)*wet_scale;
+      l.weft_f0=mix(diel_f0,base_w*wt,s->metal)*wet_scale;
+    }
+  }
   l.kd*=(1-s->metal)*s->ao;
   float under=peak(l.kd);
-  if (peak(l.f0) || l.coat || l.tail) {
+  if (peak(l.f0) || l.coat || peak(l.tail)) {
     l.pc=.15f*l.coat;
     l.ps=(1-l.pc)*bound(peak(l.f0)/(peak(l.f0)+peak(l.kd)+1.e-6f),.16f,1);
     V2 e=energy(l.view,sqrtf(alpha),aniso);
@@ -204,6 +232,15 @@ Lobes pt_finish(const Material *m,const Surface *s,V view) {
     // Only the dielectric share sits above the (1 - metallic) diffuse substrate.
     V diel_boost=1+l.f0_diel*((1-e.x)/hi(.0001f,e.x));
     V diel_albedo=diel_boost*(l.f0_diel*e.x+(1-l.f0_diel)*(l.tail_diel*e.y));
+    if (dual_weave) {
+      V2 ef=energy(l.view,sqrtf(weft_a),s->weft);
+      l.weft_boost=1+l.weft_f0*((1-ef.x)/hi(.0001f,ef.x));
+      V albedo_f=l.weft_boost*(l.weft_f0*ef.x+(1-l.weft_f0)*(l.tail*ef.y));
+      V diel_boost_f=1+l.f0_diel*((1-ef.x)/hi(.0001f,ef.x));
+      V diel_albedo_f=diel_boost_f*(l.f0_diel*ef.x+(1-l.f0_diel)*(l.tail_diel*ef.y));
+      albedo=mix(albedo,albedo_f,l.weft_share);
+      diel_albedo=mix(diel_albedo,diel_albedo_f,l.weft_share);
+    }
     l.substrate=clip(1-diel_albedo);
     if (s->metal>0.f && s->metal<1.f)
       l.substrate=vmin(l.substrate,clip((1-albedo)/(1-s->metal)));
@@ -234,7 +271,7 @@ Lobes pt_finish(const Material *m,const Surface *s,V view) {
     float fw=sat(fw_raw);
     V ltc=fuzz_ltc(l.view.z,bound(pt_fuzz_rough(m,s),.01f,1.f));
     if (ltc.x>=1.e-5f && ltc.z>=1.e-5f) {
-      V fc=pt_fuzz_color(m,s);
+      V fc=pt_fuzz_color(m,s)*s->ao;
       l.fuzz_weight=fw;
       l.fuzz_color=fc;
       l.fuzz_ltc=ltc;
@@ -319,15 +356,22 @@ Response pt_eval(const Lobes *l,V dir) {
       V h=unit(v+d);
       float vh=sat(dot(v,h));
       float p5=fifth(1-vh);
-      V f=mix(l->f0,rgb(1),l->tail*p5);
-      V fd=mix(l->f0_diel,rgb(1),l->tail_diel*p5);
+      V f=l->f0+(rgb(1)-l->f0)*(l->tail*p5);
+      V fd=l->f0_diel+(rgb(1)-l->f0_diel)*(l->tail_diel*p5);
       V diff_scale=vmin(1-fd,l->substrate);
       float pdf=density(v,h,l->alpha);
+      V gloss=pdf*f*smith(d,l->alpha)*l->boost;
+      if (l->weft_share>0.f) {
+        float dw=density(v,h,l->weft_alpha);
+        V fw=l->weft_f0+(rgb(1)-l->weft_f0)*(l->tail*p5);
+        gloss=mix(gloss,dw*fw*smith(d,l->weft_alpha)*l->weft_boost,l->weft_share);
+        pdf=lerp(pdf,dw,l->weft_share);
+      }
       r.pdf+=l->ps*pdf;
       r.diffuse=l->diffuse_rough>0.f
           ? eon_diffuse(l->kd,l->diffuse_rough,d,v,nl,v.z)*diff_scale*coat*(1-l->through)
           : l->kd*diff_scale*diffuse*coat;
-      r.spec=pdf*f*smith(d,l->alpha)*l->boost*coat;
+      r.spec=gloss*coat;
       if (!l->m->finish.w && l->m->cone.w==8 && !(l->fuzz_weight>0.f)) {
         // A convex blend under the coat. Charlie NDF, Neubelt visibility.
         float power=2/(1+sqrtf(l->alpha.x*l->alpha.y));
@@ -371,7 +415,8 @@ V pt_scatter(const Lobes *l,float a,float b,float z) {
   bool coat=l->coat>0 && z<l->pc;
   Axes f=coat ? l->coat_frame : l->frame;
   V v=coat ? l->coat_view : l->view;
-  V2 ax=coat ? (V2){l->gloss,l->gloss} : l->alpha;
+  V2 ax=coat ? (V2){l->gloss,l->gloss}
+      : ((l->weft_share>0.f && z>=l->pc+l->ps*(1.f-l->weft_share)) ? l->weft_alpha : l->alpha);
   return mul(f,reflect(-v,visible(v,ax,xy)));
 }
 // Isotropic GGX VNDF rough dielectric scatter (mirrors pathtrace_msl_transport_scatter.metal.inc).

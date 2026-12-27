@@ -187,6 +187,7 @@ static inline float normal_variance(float nlen,float strength,float aa) {
   return 2.f*aa*sq(strength)*hi(0.f,(1.f-nlen)/hi(nlen,.05f)-3.e-5f);
 }
 Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes frame,bool raster,bool allow_pom,float yarn) {
+  (void)yarn;
   const Object *o=w->objects+h.id;
   const Material *m=&o->m;
   if (o->facets) {
@@ -196,7 +197,7 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
     Axes ff=front ? t->front : t->back;
     return (Surface){ff,ff,r.o+r.d*h.t,t->a+h.u*t->ab+h.v*t->ac,
       g,clip(m->base.xyz),m->emit.xyz,m->base.w,m->optic.y,0.f,m->emit.w,0,1.f,width,front,
-      front ? t->front.z : t->back.z,{1,0},{0,0},0.f,rgb(1.f),m->finish.x,NULL,NULL,{0}};
+      front ? t->front.z : t->back.z,{1,0},{0,0},0.f,0.f,0.f,rgb(1.f),m->finish.x,NULL,NULL,{0}};
   }
   Face hit=face(w,h,time);
   const float *a=hit.a,*b=hit.b,*c=hit.c;
@@ -211,7 +212,7 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
   V2 st=t.st+h.u*t.u+h.v*t.v;
   Axes f=tangent(n,t.tx,t.ty);
   Surface s={f,f,r.o+r.d*h.t,t.a+h.u*t.ab+h.v*t.ac,g,m->base.xyz,m->emit.xyz,m->base.w,m->optic.y,0.f,m->emit.w,0,1.f,width,front,n,
-      {1,0},{0,0},0.f,rgb(1.f),m->finish.x,NULL,NULL,{0}};
+      {1,0},{0,0},0.f,0.f,m->base.w,rgb(1.f),m->finish.x,NULL,NULL,{0}};
   Domain d={};
   float paint_dr=0.f,paint_dm=0.f;
   if (span.count&PaintBit) {
@@ -261,20 +262,25 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
     if (has_ext) { mc.uv=uv.xy; mc.dx=uv.dx; mc.dy=uv.dy; }
   }
   if (ext && ext->weave_warp) {
-    // Pick one yarn per path vertex by filtered coverage so both anisotropic
-    // lobes integrate with the single-lobe BSDF, sampler and energy balance.
+    // Blend both crossing yarn lobes deterministically at intermediate filtered
+    // coverage (exact MIS in pt_eval/pt_scatter) to avoid subpixel speckle.
     V4 wf=pt_unpack_unorm4x8(ext->weft_finish);
     float cover=sat(pt_mask_sample1(w->maps,ext->weave_warp,mc));
-    V even=mix(wf.xyz,rgb(1),cover),dye=rgb(1);
-    if (yarn<0.f) { dye=even; s.rough=lerp(wf.w,s.rough,cover); }
-    else if (yarn>=cover) { dye=wf.xyz; s.rough=wf.w; s.weft=-hi(ext->weft_anisotropy,1.e-6f); }
-    s.base*=dye;
-    s.swatch=even/vmax(dye,rgb(1.e-3f));
+    if (cover<=1.e-5f) {
+      s.base*=wf.xyz; s.rough=wf.w; s.weft=-hi(ext->weft_anisotropy,1.e-6f);
+    } else if (cover<1.f-1.e-5f) {
+      s.base*=mix(wf.xyz,rgb(1.f),cover);
+      s.weft=-hi(ext->weft_anisotropy,1.e-6f);
+      s.weft_share=1.f-cover;
+      s.weft_rough=wf.w;
+    }
+    s.swatch=rgb(1.f);
   }
   if (m->maps.x) s.base*=use_tri ? pt_tri_map(w->maps,m->maps.x,tri_p,n,tri_scale,width,true) : read_map(w,m->maps.x,true,uv);
   if (m->maps.z) {
     V finish=use_tri ? pt_tri_map(w->maps,m->maps.z,tri_p,n,tri_scale,width,false) : read_map(w,m->maps.z,false,uv);
     s.rough*=finish.x;
+    if (s.weft_share>0.f) s.weft_rough*=finish.x;
     s.tissue=finish.yz;
   }
   if (ext_bits&(1u<<BS_MAT_EXT_SUBSURFACE)) {
@@ -284,6 +290,7 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
   if (m->pbr.x) {
     V mr=use_tri ? pt_tri_map(w->maps,m->pbr.x,tri_p,n,tri_scale,width,false) : read_map(w,m->pbr.x,false,uv);
     s.rough*=mr.y; s.metal*=mr.z;
+    if (s.weft_share>0.f) s.weft_rough*=mr.y;
   }
   if (m->pbr.y) s.emission*=use_tri ? pt_tri_map(w->maps,m->pbr.y,tri_p,n,tri_scale,width,true) : read_map(w,m->pbr.y,true,uv);
   if (m->pbr.z) s.metal*=(use_tri ? pt_tri_map(w->maps,m->pbr.z,tri_p,n,tri_scale,width,false) : read_map(w,m->pbr.z,false,uv)).x;
@@ -312,6 +319,7 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
   }
   if (paint_dr!=0.f || paint_dm!=0.f) {
     s.rough=sat(s.rough+paint_dr);
+    if (s.weft_share>0.f) s.weft_rough=sat(s.weft_rough+paint_dr);
     s.metal=sat(s.metal+paint_dm);
   }
   if (m->finish.w==0 && m->cone.w==6) {
@@ -319,7 +327,7 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
     return s;
   }
   s.coat=eff_coat;
-  if (ext_bits) { s.maps=w->maps; s.ext=ext; s.mask=mc; }
+  if (ext_bits || s.weft_share>0.f) { s.maps=w->maps; s.ext=ext; s.mask=mc; }
   V bump=rgb(0);
   float base_coat_rough=s.coat_rough;
   float aa=ext ? ext->specular_aa : 0.f;
@@ -338,6 +346,7 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
       if (use_tri) nlen/=pt_tri_kept(n);
       float widen=normal_variance(nlen,eff_norm_str,aa);
       s.rough=widen_rough(s.rough,widen);
+      if (s.weft_share>0.f) s.weft_rough=widen_rough(s.weft_rough,widen);
       if (!(m->scatter.w>0)) {
         s.coat_rough=widen_rough(s.coat_rough,widen);
         s.coat_widen=sq(sq(s.coat_rough))-sq(sq(base_coat_rough));
@@ -347,6 +356,7 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
       float k=lo(eff_norm_str,1.5f);
       float var=s2*k*k;
       s.rough=sqrtf(sat(s.rough*s.rough+var));
+      if (s.weft_share>0.f) s.weft_rough=sqrtf(sat(s.weft_rough*s.weft_rough+var));
       if (!(m->scatter.w>0)) s.coat_rough=sqrtf(sat(s.coat_rough*s.coat_rough+var));
     }
   }
@@ -377,6 +387,7 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
       bump=mix(bump,f.x*slope.x+f.y*slope.y,blend);
     }
   }
+  float weave_rough_pre=s.rough;
   if (w->fire && m->close_x.w>=2) {
     float spent=o->canopy ? lerp(a[7],a[7+8*(span.count&CountMask)],time) : 0;
     pt_char(w,o,&s,spent);
@@ -436,6 +447,7 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
     if (cs<0) coat_bump*=lo(1.f,-.8f*dot(n,view)/cs);
     s.coat_frame=tangent(unit(n+coat_bump),f.x,f.y);
   } else s.coat_frame=s.frame;
+  if (s.weft_share>0.f) s.weft_rough=sat(s.weft_rough+(s.rough-weave_rough_pre));
   s.base=clip(s.base);
   return s;
 }
