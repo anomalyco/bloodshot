@@ -1,0 +1,634 @@
+/// Deterministic Garland-Heckbert (1997) quadric-error-metric (QEM) triangle
+/// mesh decimation (`Mesh3D.decimated`).
+///
+/// Accumulates symmetric 4x4 `f64` plane quadrics per vertex, adds weighted
+/// constraint planes along open borders, UV/split-normal seams, and sharp
+/// creases, and greedily collapses edges from a binary min-heap with lazy
+/// version invalidation and `(cost, v_min, v_max)` tie-breaking. Every
+/// collapse enforces the 2-manifold link condition, rejects duplicate
+/// triangles, zero-area slivers, and normal flips, interpolates UVs along the
+/// collapsed edge, compacts unused vertices, and recomputes crease- and
+/// seam-aware unit normals via `Mesh3D.creased_normals`.
+namespace bloodshot
+
+priv const DECIMATE_FLAG_BORDER: u8 = 1
+priv const DECIMATE_FLAG_SEAM: u8 = 2
+priv const DECIMATE_FLAG_CREASE: u8 = 4
+priv const DECIMATE_FLAG_CORNER: u8 = 8
+priv const DECIMATE_FLAG_OPEN: u8 = 16
+priv const DECIMATE_KIND_MASK: u8 = 7
+priv const DECIMATE_FEAT_MASK: u8 = 15
+
+priv const DECIMATE_DET_REL_EPS: f64 = 1.0e-9
+priv const DECIMATE_TRACE_EPS: f64 = 1.0e-24
+priv const DECIMATE_AREA_EPS: f64 = 1.0e-24
+priv const DECIMATE_SLIVER_RATIO: f64 = 1.0e-4
+priv const DECIMATE_MIN_FLIP_DOT: f64 = 0.2
+priv const DECIMATE_OPT_RADIUS2: f64 = 9.0
+
+/// Controls for `Mesh3D.decimated`.
+@derive(Copy)
+pub struct DecimateSpec {
+    /// Desired maximum surviving triangle count. Values `>=` the input triangle
+    /// count return a clone; `0` stops when no valid flip-free collapse remains.
+    pub target_tris: u32
+    /// Dihedral angle threshold in degrees separating smooth edges from sharp
+    /// creases (clamped to `[0, 180]`). Also passed to `Mesh3D.creased_normals`.
+    pub crease_deg: f32 = 35.0
+    /// Lock open boundary vertices onto their border edges and pin boundary
+    /// corners. UV/split-normal seams and sharp creases stay guarded either way.
+    pub preserve_border: bool = true
+    /// Optional upper bound on a collapse's quadric error (`v^T Q v`, squared
+    /// distance sum in local units squared). `.None` places no error cap.
+    pub max_error: Option<f32> = .None
+    /// Dimensionless weight applied to border, seam, and crease constraint planes.
+    pub border_weight: f32 = 100.0
+}
+
+@derive(Copy)
+priv struct DPoint { priv x: f64, priv y: f64, priv z: f64 }
+
+@inline priv fn DPoint.zero() -> DPoint { DPoint { x: 0.0, y: 0.0, z: 0.0 } }
+@inline priv fn DPoint.from_v3(v: V3) -> DPoint { DPoint { x: v.x.to_f64(), y: v.y.to_f64(), z: v.z.to_f64() } }
+@inline priv fn DPoint.to_v3(p: DPoint) -> V3 { v3(p.x.to_f32(), p.y.to_f32(), p.z.to_f32()) }
+@inline priv fn DPoint.is_finite(p: DPoint) -> bool { std.f64.is_finite(p.x) && std.f64.is_finite(p.y) && std.f64.is_finite(p.z) }
+@inline priv fn DPoint.sub(a: DPoint, b: DPoint) -> DPoint { DPoint { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline priv fn DPoint.mid(a: DPoint, b: DPoint) -> DPoint { DPoint { x: 0.5 * (a.x + b.x), y: 0.5 * (a.y + b.y), z: 0.5 * (a.z + b.z) } }
+@inline priv fn DPoint.dot(a: DPoint, b: DPoint) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline priv fn DPoint.len2(p: DPoint) -> f64 { p.dot(p) }
+@inline priv fn DPoint.dist2(a: DPoint, b: DPoint) -> f64 { a.sub(b).len2() }
+@inline priv fn DPoint.cross(a: DPoint, b: DPoint) -> DPoint {
+    DPoint { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+@inline priv fn DPoint.unit_or_zero(p: DPoint) -> DPoint {
+    let len = std.f64.sqrt(p.len2())
+    if len > DECIMATE_AREA_EPS && std.f64.is_finite(len) {
+        let inv = 1.0 / len
+        DPoint { x: p.x * inv, y: p.y * inv, z: p.z * inv }
+    } else { DPoint.zero() }
+}
+
+/// Symmetric 4x4 plane-error quadric (10 `f64`s = 80 B; intentionally non-Copy).
+priv struct Quadric {
+    priv a00: f64, priv a01: f64, priv a02: f64, priv a03: f64,
+    priv a11: f64, priv a12: f64, priv a13: f64,
+    priv a22: f64, priv a23: f64, priv a33: f64,
+}
+
+priv fn Quadric.zero() -> Quadric {
+    Quadric { a00: 0.0, a01: 0.0, a02: 0.0, a03: 0.0, a11: 0.0, a12: 0.0, a13: 0.0, a22: 0.0, a23: 0.0, a33: 0.0 }
+}
+
+priv fn Quadric.add_plane(mut q: Quadric, n: DPoint, point: DPoint, weight: f64) {
+    let d = -n.dot(point)
+    if !std.f64.is_finite(d) || !std.f64.is_finite(weight) || !(weight > 0.0) { return }
+    let wa = weight * n.x; let wb = weight * n.y; let wc = weight * n.z
+    q.a00 += wa * n.x; q.a01 += wa * n.y; q.a02 += wa * n.z; q.a03 += wa * d
+    q.a11 += wb * n.y; q.a12 += wb * n.z; q.a13 += wb * d
+    q.a22 += wc * n.z; q.a23 += wc * d; q.a33 += weight * d * d
+}
+
+priv fn Quadric.sum(a: Quadric, b: Quadric) -> Quadric {
+    Quadric {
+        a00: a.a00 + b.a00, a01: a.a01 + b.a01, a02: a.a02 + b.a02, a03: a.a03 + b.a03,
+        a11: a.a11 + b.a11, a12: a.a12 + b.a12, a13: a.a13 + b.a13,
+        a22: a.a22 + b.a22, a23: a.a23 + b.a23, a33: a.a33 + b.a33,
+    }
+}
+
+@inline priv fn Quadric.eval(q: Quadric, p: DPoint) -> f64 {
+    let x = p.x; let y = p.y; let z = p.z
+    let val = q.a00 * x * x + 2.0 * (q.a01 * x * y + q.a02 * x * z + q.a03 * x)
+        + q.a11 * y * y + 2.0 * (q.a12 * y * z + q.a13 * y)
+        + q.a22 * z * z + 2.0 * q.a23 * z + q.a33
+    if !std.f64.is_finite(val) { std.f64.INFINITY } else if val < 0.0 { 0.0 } else { val }
+}
+
+/// Solve `A x = -b` via symmetric 3x3 cofactors when well-conditioned.
+priv fn Quadric.solve_optimal(q: Quadric) -> Option<DPoint> {
+    let trace = q.a00 + q.a11 + q.a22
+    if !(trace > DECIMATE_TRACE_EPS) || !std.f64.is_finite(trace) { return .None }
+    let c00 = q.a11 * q.a22 - q.a12 * q.a12
+    let c01 = q.a02 * q.a12 - q.a01 * q.a22
+    let c02 = q.a01 * q.a12 - q.a02 * q.a11
+    let det = q.a00 * c00 + q.a01 * c01 + q.a02 * c02
+    let avg = trace / 3.0
+    if !(std.f64.abs(det) > DECIMATE_DET_REL_EPS * avg * avg * avg) || !std.f64.is_finite(det) { return .None }
+    let c11 = q.a00 * q.a22 - q.a02 * q.a02
+    let c12 = q.a01 * q.a02 - q.a00 * q.a12
+    let c22 = q.a00 * q.a11 - q.a01 * q.a01
+    let inv = -1.0 / det
+    let p = DPoint {
+        x: (c00 * q.a03 + c01 * q.a13 + c02 * q.a23) * inv,
+        y: (c01 * q.a03 + c11 * q.a13 + c12 * q.a23) * inv,
+        z: (c02 * q.a03 + c12 * q.a13 + c22 * q.a23) * inv,
+    }
+    if p.is_finite() { .Some(p) } else { .None }
+}
+
+@derive(Copy)
+priv struct DecimateTri { priv v0: u32, priv v1: u32, priv v2: u32, priv alive: bool }
+
+@inline priv fn DecimateTri.contains(t: DecimateTri, v: u32) -> bool { t.v0 == v || t.v1 == v || t.v2 == v }
+@inline priv fn DecimateTri.other_two(t: DecimateTri, v: u32) -> (u32, u32) {
+    if t.v0 == v { (t.v1, t.v2) } else if t.v1 == v { (t.v2, t.v0) } else { (t.v0, t.v1) }
+}
+@inline priv fn DecimateTri.third(t: DecimateTri, a: u32, b: u32) -> u32 {
+    if t.v0 != a && t.v0 != b { t.v0 } else if t.v1 != a && t.v1 != b { t.v1 } else { t.v2 }
+}
+
+@derive(Copy)
+priv struct DecimatePlacement { priv cost: f64, priv pos: DPoint, priv t_uv: f64 }
+
+@derive(Copy)
+priv struct DecimateEntry { priv cost: f64, priv v0: u32, priv v1: u32, priv ver0: u32, priv ver1: u32 }
+
+@inline priv fn DecimateEntry.less(a: DecimateEntry, b: DecimateEntry) -> bool {
+    if a.cost != b.cost { return a.cost < b.cost }
+    if a.v0 != b.v0 { return a.v0 < b.v0 }
+    a.v1 < b.v1
+}
+
+/// Binary min-heap ordered deterministically by `(cost, v0, v1)`.
+priv struct DecimateHeap { priv items: Vec<DecimateEntry> }
+
+priv fn DecimateHeap.push(mut h: DecimateHeap, entry: DecimateEntry) {
+    let i = h.items.len()
+    h.items.push(entry)
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if !h.items[i].less(h.items[parent]) { break }
+        h.items.swap(i, parent)
+        i = parent
+    }
+}
+
+priv fn DecimateHeap.pop(mut h: DecimateHeap) -> Option<DecimateEntry> {
+    let n = h.items.len()
+    if n == 0 { return .None }
+    let top = h.items[0]
+    let last = h.items.pop() catch { NotFound => return .None }
+    if n == 1 { return .Some(top) }
+    h.items[0] = last
+    let len = n - 1; let i: u64 = 0
+    while true {
+        let left = 2 * i + 1
+        if left >= len { break }
+        let right = left + 1
+        let best = if right < len && h.items[right].less(h.items[left]) { right } else { left }
+        if !h.items[best].less(h.items[i]) { break }
+        h.items.swap(i, best)
+        i = best
+    }
+    .Some(top)
+}
+
+@derive(Copy)
+priv struct DecimateEdgeRec { priv da: u32, priv db: u32, priv t0: u32, priv t1: u32, priv count: u32 }
+
+priv struct DecimateFeatures { priv deg: Vec<u32>, priv d0: Vec<DPoint>, priv d1: Vec<DPoint> }
+
+priv fn DecimateFeatures.record(mut f: DecimateFeatures, v: u64, dir: DPoint) {
+    let k = f.deg[v]
+    if k == 0u32 { f.d0[v] = dir } else if k == 1u32 { f.d1[v] = dir }
+    f.deg[v] = k + 1u32
+}
+
+priv struct Decimator {
+    priv pos: Vec<DPoint>, priv uv: Vec<UV3D>, priv orig_n: Vec<V3>, priv quadrics: Vec<Quadric>,
+    priv flags: Vec<u8>, priv ver: Vec<u32>, priv v_alive: Vec<bool>, priv v_tris: Vec<Vec<u32>>,
+    priv tris: Vec<DecimateTri>, priv tri_n: Vec<DPoint>, priv live_tris: u64,
+    priv cos_crease: f64, priv border_weight: f64, priv preserve_border: bool,
+    priv heap: DecimateHeap, priv rejected: Set<u64>, priv has_rejected: Vec<bool>,
+    priv shared: Vec<u32>, priv only0: Vec<u32>, priv only1: Vec<u32>,
+    priv nb0: Vec<u32>, priv nb1: Vec<u32>, priv wake: Vec<u64>,
+}
+
+priv fn Decimator.push_unique(mut list: Vec<u32>, v: u32) {
+    for i in 0..list.len() { if list[i] == v { return } }
+    list.push(v)
+}
+
+priv fn Decimator.remove_ref(mut list: Vec<u32>, target: u32) {
+    let n = list.len()
+    for i in 0..n {
+        if list[i] == target {
+            let last = list.pop() catch { NotFound => return }
+            if i < n - 1 { list[i] = last }
+            return
+        }
+    }
+}
+
+priv fn Decimator.add_edge_constraint(mut d: Decimator, a: u64, b: u64, tri: u64, include_face: bool) {
+    let tn = d.tri_n[tri]
+    if tn.len2() < 0.5 { return }
+    let pa = d.pos[a]
+    let perp = d.pos[b].sub(pa).cross(tn).unit_or_zero()
+    if perp.len2() > 0.5 {
+        d.quadrics[a].add_plane(perp, pa, d.border_weight)
+        d.quadrics[b].add_plane(perp, pa, d.border_weight)
+    }
+    if include_face {
+        d.quadrics[a].add_plane(tn, pa, d.border_weight)
+        d.quadrics[b].add_plane(tn, pa, d.border_weight)
+    }
+}
+
+priv fn Decimator.build(m: Mesh3D, cos_crease: f64, border_weight: f64, preserve_border: bool) -> Decimator {
+    let nv = m.positions.len(); let nt = m.indices.len() / 3
+    let pos = Vec.with_capacity<DPoint>(nv); let uv = Vec.with_capacity<UV3D>(nv)
+    let orig_n = Vec.with_capacity<V3>(nv); let quadrics = Vec.with_capacity<Quadric>(nv)
+    let v_tris = Vec.with_capacity<Vec<u32>>(nv)
+    for i in 0..nv {
+        pos.push(DPoint.from_v3(m.positions[i])); uv.push(m.uvs[i])
+        orig_n.push(mops_unit_or(m.normals[i], v3(0.0, 1.0, 0.0)))
+        quadrics.push(Quadric.zero()); v_tris.push([])
+    }
+    let tris = Vec.with_capacity<DecimateTri>(nt); let tri_n = Vec.with_capacity<DPoint>(nt)
+    let live: u64 = 0
+    for t in 0..nt {
+        let i0 = m.indices[3 * t]; let i1 = m.indices[3 * t + 1]; let i2 = m.indices[3 * t + 2]
+        let (cx, cy, cz) = if i0 == i1 || i1 == i2 || i2 == i0 { (0.0f64, 0.0f64, 0.0f64) }
+            else { triangle_cross_f64(m.positions[i0.to_u64()], m.positions[i1.to_u64()], m.positions[i2.to_u64()]) }
+        let n = DPoint { x: cx, y: cy, z: cz }.unit_or_zero()
+        if n.len2() < 0.5 {
+            tris.push(DecimateTri { v0: i0, v1: i1, v2: i2, alive: false }); tri_n.push(DPoint.zero())
+            continue
+        }
+        let p0 = pos[i0.to_u64()]; let tid = t.to_u32()
+        quadrics[i0.to_u64()].add_plane(n, p0, 1.0)
+        quadrics[i1.to_u64()].add_plane(n, p0, 1.0)
+        quadrics[i2.to_u64()].add_plane(n, p0, 1.0)
+        v_tris[i0.to_u64()].push(tid); v_tris[i1.to_u64()].push(tid); v_tris[i2.to_u64()].push(tid)
+        tris.push(DecimateTri { v0: i0, v1: i1, v2: i2, alive: true }); tri_n.push(n)
+        live += 1
+    }
+    let d = Decimator {
+        pos, uv, orig_n, quadrics,
+        flags: Vec.filled<u8>(nv, 0), ver: Vec.filled<u32>(nv, 0u32), v_alive: Vec.filled<bool>(nv, true),
+        v_tris, tris, tri_n, live_tris: live, cos_crease, border_weight, preserve_border,
+        heap: DecimateHeap { items: Vec.with_capacity<DecimateEntry>(live * 2 + 8) },
+        rejected: Set.new(), has_rejected: Vec.filled<bool>(nv, false),
+        shared: [], only0: [], only1: [], nb0: [], nb1: [], wake: [],
+    }
+    d.classify_and_seed(m)
+    d
+}
+
+priv fn Decimator.mark_feature_edge(mut d: Decimator, mut feat: DecimateFeatures, a: u64, b: u64, flag: u8) {
+    d.flags[a] = d.flags[a] | flag; d.flags[b] = d.flags[b] | flag
+    let dir = d.pos[b].sub(d.pos[a]).unit_or_zero()
+    feat.record(a, dir)
+    feat.record(b, DPoint { x: -dir.x, y: -dir.y, z: -dir.z })
+}
+
+priv fn Decimator.classify_and_seed(mut d: Decimator, m: Mesh3D) {
+    let nv = d.pos.len()
+    let pw = build_position_weld(m.positions, WELD_TOPO_EPS)
+    let est_e = d.live_tris + d.live_tris / 2 + 8
+    let geo_dir: Set<u64> = Set.new()
+    let edge_map: Map<u64, u32> = Map.with_capacity(est_e)
+    let edges = Vec.with_capacity<DecimateEdgeRec>(est_e)
+    for t in 0..d.tris.len() {
+        let tr = d.tris[t]
+        if !tr.alive { continue }
+        let vs = [tr.v0, tr.v1, tr.v2]
+        for k in 0..3 {
+            let a = vs[k]; let b = vs[(k + 1) % 3]
+            let ga = pw.remap[a.to_u64()]; let gb = pw.remap[b.to_u64()]
+            if ga != gb { let _ = geo_dir.insert(directed_edge_key(ga, gb)) }
+            let key = mops_edge_key(a, b)
+            if edge_map.lookup(key) is .Some(id) {
+                let idx = id.to_u64(); let rec = edges[idx]
+                let next_t1 = if rec.count == 1u32 { t.to_u32() } else { rec.t1 }
+                edges[idx] = DecimateEdgeRec { da: rec.da, db: rec.db, t0: rec.t0, t1: next_t1, count: rec.count + 1u32 }
+            } else {
+                let id = edges.len().to_u32()
+                edges.push(DecimateEdgeRec { da: a, db: b, t0: t.to_u32(), t1: 0u32, count: 1u32 })
+                edge_map.insert(key, id)
+            }
+        }
+    }
+    let feat = DecimateFeatures {
+        deg: Vec.filled<u32>(nv, 0u32),
+        d0: Vec.filled<DPoint>(nv, DPoint.zero()),
+        d1: Vec.filled<DPoint>(nv, DPoint.zero()),
+    }
+    for e in 0..edges.len() {
+        let rec = edges[e]; let a = rec.da.to_u64(); let b = rec.db.to_u64()
+        if rec.count == 1u32 {
+            d.flags[a] = d.flags[a] | DECIMATE_FLAG_OPEN; d.flags[b] = d.flags[b] | DECIMATE_FLAG_OPEN
+            let ga = pw.remap[a]; let gb = pw.remap[b]
+            if ga != gb && geo_dir.contains(directed_edge_key(gb, ga)) {
+                d.mark_feature_edge(mut feat, a, b, DECIMATE_FLAG_SEAM)
+                d.add_edge_constraint(a, b, rec.t0.to_u64(), true)
+            } else if d.preserve_border {
+                d.mark_feature_edge(mut feat, a, b, DECIMATE_FLAG_BORDER)
+                d.add_edge_constraint(a, b, rec.t0.to_u64(), true)
+            }
+        } else if rec.count == 2u32 {
+            if d.tri_n[rec.t0.to_u64()].dot(d.tri_n[rec.t1.to_u64()]) < d.cos_crease {
+                d.mark_feature_edge(mut feat, a, b, DECIMATE_FLAG_CREASE)
+                d.add_edge_constraint(a, b, rec.t0.to_u64(), false)
+                d.add_edge_constraint(a, b, rec.t1.to_u64(), false)
+            }
+        } else {
+            let lock = DECIMATE_FLAG_CORNER | DECIMATE_FLAG_OPEN
+            d.flags[a] = d.flags[a] | lock; d.flags[b] = d.flags[b] | lock
+        }
+    }
+    for v in 0..nv {
+        let deg = feat.deg[v]
+        if deg == 0u32 { continue }
+        let kind = d.flags[v] & DECIMATE_KIND_MASK
+        let mixed = kind != 0 && (kind & (kind - 1)) != 0
+        let sharp_turn = deg == 2u32 && -feat.d0[v].dot(feat.d1[v]) < d.cos_crease
+        if deg != 2u32 || mixed || sharp_turn { d.flags[v] = d.flags[v] | DECIMATE_FLAG_CORNER }
+    }
+    for e in 0..edges.len() {
+        let rec = edges[e]
+        if rec.count <= 2u32 { d.push_edge(rec.da, rec.db) }
+    }
+}
+
+priv fn Decimator.is_feature_edge(d: Decimator, v0: u32, v1: u32, kind: u8) -> bool {
+    let list = d.v_tris[v0.to_u64()]
+    let cnt: u32 = 0u32; let t0: u32 = 0u32; let t1: u32 = 0u32
+    for i in 0..list.len() {
+        let tid = list[i]; let tr = d.tris[tid.to_u64()]
+        if !tr.alive || !tr.contains(v1) { continue }
+        if cnt == 0u32 { t0 = tid } else if cnt == 1u32 { t1 = tid }
+        cnt += 1u32
+    }
+    if (kind & (DECIMATE_FLAG_BORDER | DECIMATE_FLAG_SEAM)) != 0 { return cnt == 1u32 }
+    if (kind & DECIMATE_FLAG_CREASE) != 0 {
+        return cnt == 2u32 && d.tri_n[t0.to_u64()].dot(d.tri_n[t1.to_u64()]) < d.cos_crease
+    }
+    false
+}
+
+priv fn Decimator.evaluate_edge(d: Decimator, v0: u32, v1: u32) -> Option<DecimatePlacement> {
+    let i0 = v0.to_u64(); let i1 = v1.to_u64()
+    let f0 = d.flags[i0] & DECIMATE_FEAT_MASK; let f1 = d.flags[i1] & DECIMATE_FEAT_MASK
+    let c0 = (f0 & DECIMATE_FLAG_CORNER) != 0; let c1 = (f1 & DECIMATE_FLAG_CORNER) != 0
+    if c0 && c1 { return .None }
+    let k0 = f0 & DECIMATE_KIND_MASK; let k1 = f1 & DECIMATE_KIND_MASK
+    let p0 = d.pos[i0]; let p1 = d.pos[i1]
+    let q = Quadric.sum(d.quadrics[i0], d.quadrics[i1])
+    if c0 {
+        if k1 != 0 && !d.is_feature_edge(v0, v1, k1) { return .None }
+        return .Some(DecimatePlacement { cost: q.eval(p0), pos: p0, t_uv: 0.0 })
+    }
+    if c1 {
+        if k0 != 0 && !d.is_feature_edge(v0, v1, k0) { return .None }
+        return .Some(DecimatePlacement { cost: q.eval(p1), pos: p1, t_uv: 1.0 })
+    }
+    if k0 != 0 && k1 == 0 { return .Some(DecimatePlacement { cost: q.eval(p0), pos: p0, t_uv: 0.0 }) }
+    if k1 != 0 && k0 == 0 { return .Some(DecimatePlacement { cost: q.eval(p1), pos: p1, t_uv: 1.0 }) }
+    if k0 != 0 && k1 != 0 {
+        if k0 != k1 || !d.is_feature_edge(v0, v1, k0) { return .None }
+        let e0 = q.eval(p0); let e1 = q.eval(p1)
+        return .Some(if e0 <= e1 { DecimatePlacement { cost: e0, pos: p0, t_uv: 0.0 } }
+            else { DecimatePlacement { cost: e1, pos: p1, t_uv: 1.0 } })
+    }
+    let mid = p0.mid(p1)
+    let em = q.eval(mid); let e0 = q.eval(p0); let e1 = q.eval(p1)
+    let best = if em <= e0 && em <= e1 { DecimatePlacement { cost: em, pos: mid, t_uv: 0.5 } }
+        else if e0 <= e1 { DecimatePlacement { cost: e0, pos: p0, t_uv: 0.0 } }
+        else { DecimatePlacement { cost: e1, pos: p1, t_uv: 1.0 } }
+    if q.solve_optimal() is .Some(opt) {
+        let len2 = p0.dist2(p1)
+        if opt.dist2(mid) <= DECIMATE_OPT_RADIUS2 * len2 {
+            let eo = q.eval(opt)
+            if std.f64.is_finite(eo) && eo <= best.cost {
+                let t = if len2 > 1.0e-30 { std.f64.clamp(opt.sub(p0).dot(p1.sub(p0)) / len2, 0.0, 1.0) } else { 0.5 }
+                return .Some(DecimatePlacement { cost: eo, pos: opt, t_uv: t })
+            }
+        }
+    }
+    .Some(best)
+}
+
+priv fn Decimator.push_edge(mut d: Decimator, a: u32, b: u32) {
+    if a == b { return }
+    let v0 = if a < b { a } else { b }; let v1 = if a < b { b } else { a }
+    if !d.v_alive[v0.to_u64()] || !d.v_alive[v1.to_u64()] { return }
+    let .Some(pl) = d.evaluate_edge(v0, v1) else { return }
+    if !std.f64.is_finite(pl.cost) { return }
+    d.heap.push(DecimateEntry { cost: pl.cost, v0, v1, ver0: d.ver[v0.to_u64()], ver1: d.ver[v1.to_u64()] })
+}
+
+priv fn Decimator.tri_stays_valid(d: Decimator, tid: u32, replaced: u32, target: DPoint) -> bool {
+    let (a, b) = d.tris[tid.to_u64()].other_two(replaced)
+    let pa = d.pos[a.to_u64()]; let pb = d.pos[b.to_u64()]
+    let e1 = pa.sub(target); let e2 = pb.sub(target); let cr = e1.cross(e2)
+    let area2 = std.f64.sqrt(cr.len2())
+    if !(area2 > DECIMATE_AREA_EPS) || !std.f64.is_finite(area2) { return false }
+    let max_e2 = std.num.max<f64>(std.num.max<f64>(e1.len2(), e2.len2()), pb.dist2(pa))
+    if area2 < DECIMATE_SLIVER_RATIO * max_e2 { return false }
+    let old_n = d.tri_n[tid.to_u64()]
+    if old_n.len2() > 0.5 && !(cr.dot(old_n) / area2 >= DECIMATE_MIN_FLIP_DOT) { return false }
+    true
+}
+
+priv fn Decimator.can_collapse(mut d: Decimator, v0: u32, v1: u32, target: DPoint) -> bool {
+    d.shared.clear(); d.only0.clear(); d.only1.clear(); d.nb0.clear(); d.nb1.clear()
+    for i in 0..d.v_tris[v0.to_u64()].len() {
+        let tid = d.v_tris[v0.to_u64()][i]; let tr = d.tris[tid.to_u64()]
+        if !tr.alive { continue }
+        let (a, b) = tr.other_two(v0)
+        if a != v1 { Decimator.push_unique(mut d.nb0, a) }
+        if b != v1 { Decimator.push_unique(mut d.nb0, b) }
+        if tr.contains(v1) { d.shared.push(tid) } else { d.only0.push(tid) }
+    }
+    let sc = d.shared.len()
+    if sc == 0 || sc > 2 { return false }
+    if sc == 2 {
+        if d.tris[d.shared[0].to_u64()].third(v0, v1) == d.tris[d.shared[1].to_u64()].third(v0, v1) { return false }
+        if (d.flags[v0.to_u64()] & DECIMATE_FLAG_OPEN) != 0 && (d.flags[v1.to_u64()] & DECIMATE_FLAG_OPEN) != 0 {
+            return false
+        }
+    }
+    for i in 0..d.v_tris[v1.to_u64()].len() {
+        let tid = d.v_tris[v1.to_u64()][i]; let tr = d.tris[tid.to_u64()]
+        if !tr.alive { continue }
+        let (a, b) = tr.other_two(v1)
+        if a != v0 { Decimator.push_unique(mut d.nb1, a) }
+        if b != v0 { Decimator.push_unique(mut d.nb1, b) }
+        if !tr.contains(v0) { d.only1.push(tid) }
+    }
+    // 2-manifold link condition: |N(v0) cap N(v1)| == shared triangle count.
+    let common: u64 = 0
+    for i in 0..d.nb0.len() {
+        let w = d.nb0[i]
+        for j in 0..d.nb1.len() { if d.nb1[j] == w { common += 1; break } }
+    }
+    if common != sc { return false }
+    // Prevent collapsing a tetrahedron into two back-to-back duplicate triangles.
+    for i in 0..d.only1.len() {
+        let (a1, b1) = d.tris[d.only1[i].to_u64()].other_two(v1)
+        let k1 = mops_edge_key(a1, b1)
+        for j in 0..d.only0.len() {
+            let (a0, b0) = d.tris[d.only0[j].to_u64()].other_two(v0)
+            if mops_edge_key(a0, b0) == k1 { return false }
+        }
+    }
+    for i in 0..d.only0.len() { if !d.tri_stays_valid(d.only0[i], v0, target) { return false } }
+    for i in 0..d.only1.len() { if !d.tri_stays_valid(d.only1[i], v1, target) { return false } }
+    true
+}
+
+priv fn Decimator.refresh_tri_normal(mut d: Decimator, tid: u32) {
+    let tr = d.tris[tid.to_u64()]
+    let p0 = d.pos[tr.v0.to_u64()]; let p1 = d.pos[tr.v1.to_u64()]; let p2 = d.pos[tr.v2.to_u64()]
+    d.tri_n[tid.to_u64()] = p1.sub(p0).cross(p2.sub(p0)).unit_or_zero()
+}
+
+priv fn Decimator.apply_collapse(mut d: Decimator, v0: u32, v1: u32, pl: DecimatePlacement) {
+    let i0 = v0.to_u64(); let i1 = v1.to_u64()
+    let u0 = d.uv[i0]; let u1 = d.uv[i1]; let t = pl.t_uv
+    d.pos[i0] = pl.pos
+    d.uv[i0] = UV3D {
+        u: (u0.u.to_f64() + (u1.u.to_f64() - u0.u.to_f64()) * t).to_f32(),
+        v: (u0.v.to_f64() + (u1.v.to_f64() - u0.v.to_f64()) * t).to_f32(),
+    }
+    let merged_q = Quadric.sum(d.quadrics[i0], d.quadrics[i1])
+    d.quadrics[i0] = move merged_q
+    d.flags[i0] = d.flags[i0] | d.flags[i1]
+    d.ver[i0] += 1u32; d.v_alive[i1] = false
+    for i in 0..d.shared.len() {
+        let tid = d.shared[i]; let tr = d.tris[tid.to_u64()]
+        d.tris[tid.to_u64()] = DecimateTri { v0: tr.v0, v1: tr.v1, v2: tr.v2, alive: false }
+        Decimator.remove_ref(mut d.v_tris[tr.third(v0, v1).to_u64()], tid)
+        d.live_tris -= 1
+    }
+    d.v_tris[i0].clear()
+    for i in 0..d.only0.len() {
+        let tid = d.only0[i]; d.v_tris[i0].push(tid); d.refresh_tri_normal(tid)
+    }
+    for i in 0..d.only1.len() {
+        let tid = d.only1[i]; let tr = d.tris[tid.to_u64()]
+        d.tris[tid.to_u64()] = DecimateTri {
+            v0: if tr.v0 == v1 { v0 } else { tr.v0 },
+            v1: if tr.v1 == v1 { v0 } else { tr.v1 },
+            v2: if tr.v2 == v1 { v0 } else { tr.v2 },
+            alive: true,
+        }
+        d.v_tris[i0].push(tid); d.refresh_tri_normal(tid)
+    }
+    d.v_tris[i1].clear()
+    d.nb0.clear()
+    for i in 0..d.v_tris[i0].len() {
+        let (a, b) = d.tris[d.v_tris[i0][i].to_u64()].other_two(v0)
+        Decimator.push_unique(mut d.nb0, a); Decimator.push_unique(mut d.nb0, b)
+    }
+    d.nb0.sort()
+    for i in 0..d.nb0.len() {
+        let nb = d.nb0[i]
+        let _ = d.rejected.remove(mops_edge_key(v0, nb))
+        d.push_edge(v0, nb)
+    }
+    if !d.rejected.is_empty() { d.wake_rejected_neighbors() }
+}
+
+priv fn Decimator.wake_rejected_neighbors(mut d: Decimator) {
+    d.wake.clear()
+    for i in 0..d.nb0.len() {
+        let nb = d.nb0[i]
+        if !d.has_rejected[nb.to_u64()] { continue }
+        d.has_rejected[nb.to_u64()] = false
+        for j in 0..d.v_tris[nb.to_u64()].len() {
+            let tr = d.tris[d.v_tris[nb.to_u64()][j].to_u64()]
+            if !tr.alive { continue }
+            let (a, b) = tr.other_two(nb)
+            let ka = mops_edge_key(nb, a); let kb = mops_edge_key(nb, b)
+            if d.rejected.remove(ka) { d.wake.push(ka) }
+            if d.rejected.remove(kb) { d.wake.push(kb) }
+        }
+    }
+    d.wake.sort()
+    for i in 0..d.wake.len() {
+        let key = d.wake[i]
+        d.push_edge((key >> 32u64).to_u32(), (key & 0xFFFF_FFFFu64).to_u32())
+    }
+}
+
+priv fn Decimator.run(mut d: Decimator, target: u64, max_err: Option<f64>) {
+    while d.live_tris > target {
+        let .Some(entry) = d.heap.pop() else { break }
+        let i0 = entry.v0.to_u64(); let i1 = entry.v1.to_u64()
+        if !d.v_alive[i0] || !d.v_alive[i1] { continue }
+        if d.ver[i0] != entry.ver0 || d.ver[i1] != entry.ver1 { continue }
+        if max_err is .Some(limit) { if entry.cost > limit { break } }
+        let .Some(pl) = d.evaluate_edge(entry.v0, entry.v1) else { continue }
+        if !d.can_collapse(entry.v0, entry.v1, pl.pos) {
+            let _ = d.rejected.insert(mops_edge_key(entry.v0, entry.v1))
+            d.has_rejected[i0] = true; d.has_rejected[i1] = true
+            continue
+        }
+        d.apply_collapse(entry.v0, entry.v1, pl)
+    }
+}
+
+priv fn Decimator.finish(d: Decimator, crease_deg: f32) -> Mesh3D {
+    let out = Mesh3D {}
+    if d.live_tris == 0 { return out }
+    let remap = Vec.filled<Option<u32>>(d.pos.len(), .None)
+    out.positions.reserve(d.live_tris + 4); out.normals.reserve(d.live_tris + 4)
+    out.uvs.reserve(d.live_tris + 4); out.indices.reserve(d.live_tris * 3)
+    for t in 0..d.tris.len() {
+        let tr = d.tris[t]
+        if !tr.alive { continue }
+        let vs = [tr.v0, tr.v1, tr.v2]; let dst = [0u32, 0u32, 0u32]
+        for k in 0..3 {
+            let vi = vs[k].to_u64()
+            dst[k] = match remap[vi] {
+                .Some(existing) => existing
+                .None => {
+                    let next_id = out.positions.len().to_u32(); let uv = d.uv[vi]
+                    out.vertex(d.pos[vi].to_v3(), d.orig_n[vi], uv.u, uv.v)
+                    remap[vi] = .Some(next_id)
+                    next_id
+                }
+            }
+        }
+        out.indices.push(dst[0]); out.indices.push(dst[1]); out.indices.push(dst[2])
+    }
+    out.creased_normals(crease_deg)
+}
+
+priv fn Decimator.inputs_finite(m: Mesh3D) -> bool {
+    for i in 0..m.positions.len() {
+        let uv = m.uvs[i]
+        if !is_finite_v3(m.positions[i]) || !std.f32.is_finite(uv.u) || !std.f32.is_finite(uv.v) { return false }
+    }
+    true
+}
+
+/// Return a deterministically simplified copy of `m` using Garland-Heckbert
+/// (1997) quadric-error-metric edge collapses according to `spec`.
+///
+/// Returns a clone when `m` is empty, has an invalid layout, contains
+/// non-finite positions/UVs, or already has at most `spec.target_tris`
+/// triangles. Stops early when `spec.max_error` would be exceeded or when no
+/// remaining collapse passes the link, sliver, and normal-flip checks.
+pub fn Mesh3D.decimated(m: Mesh3D, spec: DecimateSpec) -> Mesh3D {
+    if !mesh_has_valid_layout(m) || !Decimator.inputs_finite(m) { return mops_clone(m) }
+    let target = spec.target_tris.to_u64()
+    if target >= m.indices.len() / 3 { return mops_clone(m) }
+    let max_err: Option<f64> = match spec.max_error {
+        .None => .None
+        .Some(e) => {
+            if !std.f32.is_finite(e) || e < 0.0 { return mops_clone(m) }
+            .Some(e.to_f64())
+        }
+    }
+    let crease = if std.f32.is_finite(spec.crease_deg) { std.f32.clamp(spec.crease_deg, 0.0, 180.0) } else { 35.0 }
+    let cos_crease = std.f64.cos(crease.to_f64() * (std.f64.PI / 180.0)) - 1.0e-9
+    let bw = if std.f32.is_finite(spec.border_weight) && spec.border_weight > 0.0 { spec.border_weight.to_f64() } else { 0.0 }
+    let d = Decimator.build(m, cos_crease, bw, spec.preserve_border)
+    if d.live_tris == 0 { return Mesh3D {} }
+    d.run(target, max_err)
+    d.finish(crease)
+}
