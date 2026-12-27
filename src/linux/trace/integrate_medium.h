@@ -1,0 +1,175 @@
+// Private homogeneous-medium and dielectric interface helpers for integrate.c.
+// Kept inline so the reference path loop retains identical codegen and stays
+// well below the 750-line native file budget.
+#pragma once
+#include "mat_ext.h"
+
+// Advance through a homogeneous interior medium up to `dist`. Returns true when
+// an in-volume scattering event redirects `r` (caller continues the path loop).
+static inline bool pt_step_medium(
+    const Material *inside,float dist,bool terminal,Net n,unsigned key,float fg,
+    Ray *r,V *weight,V *sum,float *width,float *spread,float *min_alpha,
+    V *last_gloss,bool *receiver,bool *fog_path,float *pdf,
+    V *last_lt_pos,V *last_lt_n,unsigned *mask) {
+  float flight=dist;
+  V sigma_a=inside->medium.xyz,sigma_s=inside->scatter.xyz;
+  if (sigma_s.x!=sigma_s.y || sigma_s.y!=sigma_s.z) {
+    V sigma_t=sigma_a+sigma_s,tr_d=exp3(-sigma_t*dist);
+    if (peak(inside->emit.xyz)>0 && !inside->pbr.y) {
+      V integral=(sigma_t>1.e-6f) ? (1-tr_d)/vmax(sigma_t,rgb(1.e-6f)) : rgb(dist);
+      *sum+=*weight*inside->emit.xyz*integral;
+    }
+    if (terminal) {
+      *weight*=tr_d;
+    } else {
+      V cw=vmax(*weight,rgb(0));
+      float wsum=cw.x+cw.y+cw.z;
+      V cc=wsum>1.e-12f ? cw/wsum : rgb(1.f/3.f);
+      // key+4 is unused when inside!=NULL (depth>=1 after glass/medium continuation skips pt_thermal);
+      // keep key+11 dedicated to the surface continuation residual so no-scatter doesn't bias it.
+      float u_ch=uniform((n.seed+key+0x9e3779b9u*n.sample)^0x6b2f91d3u);
+      float u_t=bound(draw(n,key+4),1.e-6f,1.f-1.e-6f);
+      float st_k=(u_ch<cc.x || (cc.y<=0 && cc.z<=0)) ? sigma_t.x :
+                 ((u_ch<cc.x+cc.y || cc.z<=0) ? sigma_t.y : sigma_t.z);
+      float t=st_k>0 ? -logf(u_t)/st_k : dist;
+      if (t<dist) {
+        flight=t;
+        V tr=exp3(-sigma_t*t);
+        *weight*=(sigma_s*tr)/hi(dot(cc,sigma_t*tr),1.e-20f);
+      } else {
+        *weight*=tr_d/hi(dot(cc,tr_d),1.e-20f);
+      }
+    }
+  } else {
+    if (inside->optic.w>0) flight=lo(flight,-logf(draw(n,key+4))/inside->optic.w);
+    V beer=exp3(-sigma_a*flight);
+    if (peak(inside->emit.xyz)>0 && !inside->pbr.y) {
+      V integral=(sigma_a>1.e-6f) ? (1-beer)/vmax(sigma_a,rgb(1.e-6f)) : rgb(flight);
+      *sum+=*weight*inside->emit.xyz*integral;
+    }
+    *weight*=beer;
+  }
+  if (flight>=dist) return false;
+  float a=draw(n,key+8),phase=inside->detail.z;
+  float mu=fabsf(phase)<.001f ? 2*a-1 : (1+phase*phase-sq((1-phase*phase)/(1-phase+2*phase*a)))/(2*phase);
+  V2 p=disk(draw(n,key+9),sat(1-mu*mu));
+  *r=(Ray){r->o+flight*r->d,mul(basis(r->d),v3(p.x,p.y,mu))};
+  *width+=flight*(*spread); *spread=hi(*spread,.35f);
+  if (fg>0.f) *min_alpha=pt_filter_glossy_alpha(*min_alpha,.35f,fg);
+  *last_gloss=rgb(0);
+  *receiver=false;
+  *fog_path=false;
+  *pdf=0; *last_lt_pos=r->o; *last_lt_n=rgb(0); *mask=Indirect;
+  return true;
+}
+
+// Evaluate a thin-wall, rough (GGX VNDF), or smooth dielectric boundary.
+// Returns true to continue tracing `r`, or false to terminate the path.
+static inline bool pt_step_glass(
+    const World *w,const Object *o,const Surface *s,uint32_t hit_id,uint8_t hit_prio,
+    uint32_t hit_eb,float eff_ior,float time,Net n,unsigned key,unsigned depth,
+    unsigned limit,uint32_t bounce,float width,float fg,
+    PtMediumStack *media,const Material **inside,Ray *r,V *weight,V *sum,
+    float *lambda,float *spread,float *min_alpha,unsigned *mask,
+    V *last_gloss,bool *receiver,bool *caustic,float *pdf) {
+  const Material *m=&o->m;
+  if (m->finish.w==BS_DRAW_INSTANCE && m->media.w>0) {
+    float eta=1/eff_ior,ci=sat(fabsf(dot(r->d,s->frame.z))),ct_raw;
+    float sw=m->surface.z;
+    if (hit_eb&(1u<<BS_MAT_EXT_SPECULAR_WEIGHT))
+      sw=pt_mask_apply1(w->maps,o->ext->slots[BS_MAT_EXT_SPECULAR_WEIGHT],sw,s->mask);
+    float R=fresnel(ci,eta,&ct_raw)*sat(sw),ct=hi(ct_raw,.1f);
+    V T=exp3(-m->medium.xyz*(m->media.w/ct));
+    V denom=vmax(rgb(1)-rgb(R*R)*(T*T),rgb(1.e-6f));
+    V r_slab=rgb(R)+rgb(sq(1-R)*R)*(T*T)/denom;
+    V t_slab=rgb(sq(1-R))*T/denom;
+    float p=peak(r_slab)<=0.f ? 0.f : bound(peak(r_slab)/hi(peak(r_slab)+peak(t_slab),1.e-6f),.05f,.95f);
+    bool transmit=draw(n,key+7)>=p;
+    V d=r->d;
+    if (transmit) {
+      *weight*=t_slab/(1-p);
+      *caustic=true;
+    } else {
+      *weight*=r_slab/p;
+      d=reflect(r->d,s->frame.z);
+      *mask=bounce;
+      *last_gloss=rgb(1);
+      *receiver=false;
+    }
+    *r=(Ray){offset(s->p,transmit ? -s->geometric : s->geometric),d};
+    *pdf=0;
+    return true;
+  }
+  float ior=eff_ior;
+  bool spectral=m->optic.z>0 && !*lambda;
+  int band=(n.sample+hash32(n.seed+31)%3)%3;
+  if (m->optic.z>0) {
+    if (spectral) {
+      float u=uniform(n.seed+47*(n.sample/3));
+      *lambda=band==0 ? .600f+.070f*u : band==1 ? .510f+.090f*u : .425f+.085f*u;
+    }
+    ior+=m->optic.z*(1/sq(*lambda)-1/sq(.5876f));
+  }
+  float eta=w->nested_prio
+      ? pt_medium_eta(w->objects,media,(int32_t)hit_id,hit_prio,ior,s->front,*lambda)
+      : (s->front ? 1/ior : ior);
+  float tr_rough=m->finish.w==0 ? m->lamp.y : 0.f;
+  if (hit_eb&(1u<<BS_MAT_EXT_TRANSMISSION_ROUGHNESS))
+    tr_rough=sat(pt_mask_apply1(w->maps,o->ext->slots[BS_MAT_EXT_TRANSMISSION_ROUGHNESS],tr_rough,s->mask));
+  V d;
+  bool transmit=false,tir=false;
+  if (tr_rough>0.f) {
+    if (!pt_rough_dielectric(m,s,r->d,eta,tr_rough,depth,
+                             draw(n,key+8),draw(n,key+9),draw(n,key+7),
+                             weight,&d,&transmit,&tir))
+      return false;
+    if (transmit) {
+      if (spectral) {
+        V hero=rgb(0);
+        hero[band]=3;
+        *weight*=hero;
+      }
+      *inside=w->nested_prio ? pt_medium_step(w->objects,media,(int32_t)hit_id,hit_prio,s->front) : (s->front ? m : NULL);
+      *caustic=true;
+      *spread*=eta;
+    }
+    float tr_alpha=hi(1.e-4f,tr_rough*tr_rough);
+    *spread=hi(*spread,tr_alpha);
+    if (fg>0.f) *min_alpha=pt_filter_glossy_alpha(*min_alpha,tr_alpha,fg);
+  } else {
+    float ci=sat(-dot(s->frame.z,r->d)),ct;
+    float f=fresnel(ci,eta,&ct);
+    d=reflect(r->d,s->frame.z);
+    tir=!(ct>0);
+    if (ct>0) {
+      V rho=m->film.x>0 ? pt_film(m,s->front ? ci : ct) : rgb(f);
+      f=(rho.x+rho.y+rho.z)/3.f;
+      float chance=f;
+      V light;
+      if (!*inside && depth+1<limit && depth<4 &&
+          pt_glint(w,(Ray){offset(s->p,s->geometric),d},time,n,depth,bounce,width,*spread,&light)) {
+        *sum+=*weight*rho*light;
+        chance=0;
+      }
+      if (draw(n,key+7)<chance) *weight*=rho/chance;
+      else {
+        transmit=true;
+        *weight*=(rgb(1)-rho)/(1-chance);
+        d=unit(eta*r->d+(eta*ci-ct)*s->frame.z);
+        if (spectral) {
+          V hero=rgb(0);
+          hero[band]=3;
+          *weight*=hero;
+        }
+        *inside=w->nested_prio ? pt_medium_step(w->objects,media,(int32_t)hit_id,hit_prio,s->front) : (s->front ? m : NULL);
+        *caustic=true;
+        *spread*=eta;
+      }
+    }
+  }
+  if (!transmit) { *mask=bounce; *last_gloss=rgb(1); if (spectral) *lambda=0; }
+  if (!transmit && !tir) *receiver=false;
+  *r=(Ray){offset(s->p,transmit ? -s->geometric : s->geometric),d};
+  *pdf=0;
+  return true;
+}

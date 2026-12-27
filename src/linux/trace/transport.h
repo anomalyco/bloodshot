@@ -2,6 +2,11 @@
 #include "sampling.h"
 
 typedef struct {
+  V2 uv,dx,dy;
+  V p,n;
+  float pitch,scale;
+} PtMaskCoord;
+typedef struct {
   Axes frame,coat_frame;
   V p,local,geometric,base,emission;
   float rough,coat_rough,coat_widen,metal,water,ao,footprint;
@@ -10,6 +15,10 @@ typedef struct {
   V2 tissue,strand;
   float weft;
   V swatch;
+  float coat;
+  const Maps *maps;
+  const BsMatExt *ext;
+  PtMaskCoord mask;
 } Surface;
 #define RibbonRadius 1.e-30f
 static inline V pt_fiber_origin(const Surface *s,V d) {
@@ -32,7 +41,8 @@ typedef struct {
   Axes frame,coat_frame;
   V view,coat_view,kd,f0,f0_diel,boost,substrate,coat_boost,return_path,fuzz_color,fuzz_ltc;
   V2 alpha;
-  float tail,tail_diel,diffuse_rough,fuzz_weight,pf,coat,gloss,ps,pc,through;
+  V4 coat_param;
+  float tail,tail_diel,diffuse_rough,fuzz_weight,pf,coat,film_nm,gloss,ps,pc,through;
   bool fiber;
   Fiber strand;
 } Lobes;
@@ -148,6 +158,9 @@ const char *pt_gpu(Scene *s,Exposure *e,bool *active);
 Lobes pt_finish(const Material *m,const Surface *s,V view);
 Response pt_eval(const Lobes *l,V dir);
 V pt_scatter(const Lobes *l,float a,float b,float z);
+bool pt_rough_dielectric(const Material *m,const Surface *s,V in_dir,float eta,
+                         float tr_rough,unsigned depth,float u0,float u1,float u2,
+                         V *weight,V *out_dir,bool *transmit,bool *tir);
 float pt_clean(const World *w,const Object *o,V p,float ci,float width);
 float pt_light_pdf(const World *w,const Object *o,Ray r,float dist,V lt_p,V lt_n);
 bool pt_glint(const World *w,Ray r,float time,Net n,unsigned depth,uint32_t mask,

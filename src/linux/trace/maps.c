@@ -19,8 +19,10 @@
 #include <png.h>
 #endif
 static void drop(Mips *p) {
-  for (unsigned j=0;j<p->levels;j++)
+  for (unsigned j=0;j<p->levels;j++) {
     free(p->pixels[j]);
+    free(p->alpha[j]);
+  }
   *p=(Mips){0};
 }
 static void dispose(Maps *m) {
@@ -245,6 +247,34 @@ static void reduce(const V *src,V *dst,unsigned w,unsigned h) {
     }
   }
 }
+static inline float restrict_x1(const float *row,unsigned x,unsigned w) {
+  const float *p=row+2*x;
+  float result=*p;
+  if ((w&1) && x) result+=(p[-1]-*p)*((float)x/w);
+  if (2*x+1<w) result+=(p[1]-*p)*((w&1) ? (float)(w/2-x)/w : .5f);
+  return result;
+}
+static void reduce1(const float *src,float *dst,unsigned w,unsigned h) {
+  unsigned nw=(w+1)/2,nh=(h+1)/2;
+  if (!(w&1) && !(h&1)) {
+    for (unsigned y=0;y<nh;y++)
+      for (unsigned x=0;x<nw;x++) {
+        const float *p=src+2*y*w+2*x;
+        dst[y*nw+x]=.25f*((p[0]+p[1])+(p[w]+p[w+1]));
+      }
+    return;
+  }
+  for (unsigned y=0;y<nh;y++) {
+    const float *row=src+2*y*w;
+    float before=(h&1) ? (float)y/h : 0,after=(h&1) ? (float)(h/2-y)/h : .5f;
+    for (unsigned x=0;x<nw;x++) {
+      float a=restrict_x1(row,x,w),q=a;
+      if (before) q+=before*(restrict_x1(row-w,x,w)-a);
+      if (after) q+=after*(restrict_x1(row+w,x,w)-a);
+      dst[y*nw+x]=q;
+    }
+  }
+}
 static inline bool f16_invalid(uint16_t h) {
   return (h&0x7c00u)==0x7c00u || ((h&0x8000u) && (h&0x7fffu));
 }
@@ -294,10 +324,17 @@ static const char *bind(Maps *m,float ref,bool color,bool current) {
   size_t count=(size_t)w*h;
   p.pixels[0]=malloc(sizeof(V)*count);
   if (!p.pixels[0]) { free(decoded); return "Scene3D image allocation failed"; }
+  bool has_alpha=false;
   if (norm16) {
     for (size_t j=0;j<count;j++) {
       uint32_t a=src[2*j], b=src[2*j+1];
       p.pixels[0][j]=v3((a&65535u)/65535.f,(a>>16)/65535.f,(b&65535u)/65535.f);
+      has_alpha|=(b>>16)!=65535u;
+    }
+    if (has_alpha) {
+      p.alpha[0]=malloc(sizeof(float)*count);
+      if (!p.alpha[0]) { drop(&p); return "Scene3D image allocation failed"; }
+      for (size_t j=0;j<count;j++) p.alpha[0][j]=(src[2*j+1]>>16)/65535.f;
     }
   } else if (hdr16) {
     for (size_t j=0;j<count;j++) {
@@ -308,6 +345,12 @@ static const char *bind(Maps *m,float ref,bool color,bool current) {
         return "invalid Scene3D RGBA16F texel";
       }
       p.pixels[0][j]=v3(f16_to_f32(c0),f16_to_f32(c1),f16_to_f32(c2));
+      has_alpha|=c3!=0x3c00u;
+    }
+    if (has_alpha) {
+      p.alpha[0]=malloc(sizeof(float)*count);
+      if (!p.alpha[0]) { drop(&p); return "Scene3D image allocation failed"; }
+      for (size_t j=0;j<count;j++) p.alpha[0][j]=f16_to_f32(src[2*j+1]>>16);
     }
   } else if (r16) {
     for (size_t j=0;j<count;j++) {
@@ -327,16 +370,25 @@ static const char *bind(Maps *m,float ref,bool color,bool current) {
     for (size_t j=0;j<count;j++) {
       uint32_t a=src[j];
       p.pixels[0][j]=v3(table[a&255u],table[(a>>8)&255u],table[(a>>16)&255u]);
+      has_alpha|=(a>>24)!=255u;
+    }
+    if (has_alpha) {
+      // Alpha stays linear even on sRGB colour views (matches RGBA8Unorm_sRGB).
+      p.alpha[0]=malloc(sizeof(float)*count);
+      if (!p.alpha[0]) { free(decoded); drop(&p); return "Scene3D image allocation failed"; }
+      for (size_t j=0;j<count;j++) p.alpha[0][j]=((src[j]>>24)&255u)/255.f;
     }
   }
   free(decoded);
   while (w>1 || h>1) {
     unsigned nw=(w+1)/2,nh=(h+1)/2;
     V *from=p.pixels[p.levels-1],*to=malloc(sizeof(V)*nw*nh);
-    if (!to) {
-      for (unsigned k=0;k<p.levels;k++)
-        free(p.pixels[k]);
-      return "Scene3D mip allocation failed";
+    if (!to) { drop(&p); return "Scene3D mip allocation failed"; }
+    if (p.alpha[0]) {
+      float *ato=malloc(sizeof(float)*nw*nh);
+      if (!ato) { free(to); drop(&p); return "Scene3D mip allocation failed"; }
+      reduce1(p.alpha[p.levels-1],ato,w,h);
+      p.alpha[p.levels]=ato;
     }
     p.pixels[p.levels++]=to;
     reduce(from,to,w,h);
@@ -380,7 +432,7 @@ void pt_retain(Maps *m) {
       unsigned w=p->width,h=p->height;
       size_t bytes=0;
       for (unsigned k=0;k<p->levels;k++) {
-        bytes+=sizeof(V)*w*h;
+        bytes+=(sizeof(V)+(p->alpha[k] ? sizeof(float) : 0))*w*h;
         w=(w+1)/2; h=(h+1)/2;
       }
       if (bytes>budget) drop(p);
@@ -462,6 +514,58 @@ V pt_tex(const Maps *m,float ref,bool color,V2 uv,V2 dx,V2 dy) {
     V2 q=uv+axis*((i+.5f)/n-.5f);
     V a0=sample(p,mode,l,q);
     sum+=lod==l ? a0 : mix(a0,sample(p,mode,l+1,q),lod-l);
+  }
+  return sum/n;
+}
+static float sample_alpha(const Mips *p,unsigned mode,unsigned level,V2 uv) {
+  int w=(p->width+(1u<<level)-1)>>level,h=(p->height+(1u<<level)-1)>>level;
+  V2 xy=uv*(V2){w,h}-.5f;
+  int x=(int)floorf(xy.x),y=(int)floorf(xy.y);
+  const float *t=p->alpha[level];
+  if ((unsigned)x<(unsigned)(w-1) && (unsigned)y<(unsigned)(h-1)) {
+    t+=y*w+x;
+    return lerp(lerp(t[0],t[1],xy.x-x),lerp(t[w],t[w+1],xy.x-x),xy.y-y);
+  }
+  int u=wrap(x,w,mode%3),a=wrap(x+1,w,mode%3);
+  int v=wrap(y,h,mode/3)*w,b=wrap(y+1,h,mode/3)*w;
+  return lerp(lerp(t[v+u],t[v+a],xy.x-x),lerp(t[b+u],t[b+a],xy.x-x),xy.y-y);
+}
+float pt_tex_level_a(const Maps *m,float ref,bool color,V2 uv,float lod) {
+  unsigned id=(unsigned)ref, mode=id>>BS_MAP_BIND_SHIFT;
+  const Mips *p=&m->images[(id&BS_MAP_BIND_MASK)-1].role[color];
+  if (!p->alpha[0]) return 1.f;
+  if (p->levels<=1 || !isfinite(uv.x) || !isfinite(uv.y)) return p->alpha[p->levels-1][0];
+  if (fabsf(uv.x)>16000) uv.x=mode%3==1 ? sat(uv.x) : fmodf(uv.x,2);
+  if (fabsf(uv.y)>16000) uv.y=mode/3==1 ? sat(uv.y) : fmodf(uv.y,2);
+  float clamped=bound(lod,0.f,(float)(p->levels-1));
+  unsigned l=(unsigned)clamped;
+  float a=sample_alpha(p,mode,l,uv);
+  if (l+1>=p->levels || clamped==(float)l) return a;
+  return lerp(a,sample_alpha(p,mode,l+1,uv),clamped-(float)l);
+}
+float pt_tex_a(const Maps *m,float ref,bool color,V2 uv,V2 dx,V2 dy) {
+  unsigned id=(unsigned)ref, mode=id>>BS_MAP_BIND_SHIFT;
+  const Mips *p=&m->images[(id&BS_MAP_BIND_MASK)-1].role[color];
+  if (!p->alpha[0]) return 1.f;
+  if (p->levels==1) return p->alpha[0][0];
+  V2 size={p->width,p->height},a=dx*size,b=dy*size;
+  float xx=a.x*a.x+b.x*b.x,xy=a.x*a.y+b.x*b.y,yy=a.y*a.y+b.y*b.y;
+  float d=sqrtf(sq(xx-yy)+4*xy*xy),large=.5f*(xx+yy+d);
+  float major=sqrtf(large),minor=hi(hi(1,major/16),sqrtf(hi(0,.5f*(xx+yy-d))));
+  if (!isfinite(major) || !isfinite(uv.x) || !isfinite(uv.y)) return p->alpha[p->levels-1][0];
+  if (fabsf(uv.x)>16000) uv.x=mode%3==1 ? sat(uv.x) : fmodf(uv.x,2);
+  if (fabsf(uv.y)>16000) uv.y=mode/3==1 ? sat(uv.y) : fmodf(uv.y,2);
+  if (major<=1) return sample_alpha(p,mode,0,uv);
+  float lod=log2f(minor);
+  if (lod>=p->levels-1) return p->alpha[p->levels-1][0];
+  unsigned l=(unsigned)lod,n=(unsigned)bound(ceilf(major/minor-.05f),1,16);
+  V2 axis=xx>yy ? (V2){large-yy,xy} : (V2){xy,large-xx};
+  axis*=major/(hi(1.e-15f,sqrtf(axis.x*axis.x+axis.y*axis.y))*size);
+  float sum=0.f;
+  for (unsigned i=0;i<n;i++) {
+    V2 q=uv+axis*((i+.5f)/n-.5f);
+    float a0=sample_alpha(p,mode,l,q);
+    sum+=lod==l ? a0 : lerp(a0,sample_alpha(p,mode,l+1,q),lod-l);
   }
   return sum/n;
 }

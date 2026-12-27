@@ -2,6 +2,7 @@
 // the same visible normal distribution and separable Smith shadowing.
 #include "probes.h"
 #include "fuzz.h"
+#include "mat_ext.h"
 #ifdef _WIN32
 #include "../../win/compat.h"
 #else
@@ -90,37 +91,40 @@ static inline float airy(float a,float b,float cphase,float weight) {
   float z=2*a*b*cphase;
   return sat(lerp(mean,(a2+b2+z)/hi(1.e-8f,1+ab2+z),weight));
 }
-V pt_film(const Material *m,float mu) {
-  float nc=((m->finish.w==0 && m->finish.x>0) || m->medium.w<=1) ? m->coat.w : m->medium.w;
+static V film_ext(const Material *m,float mu,float coat_w,float coat_ior,float film_nm) {
+  float nc=((m->finish.w==0 && coat_w>0) || m->medium.w<=1) ? coat_ior : m->medium.w;
   float c0=hi(1.e-5f,sat(mu));
-  if (!m->film.x) { float ct; return rgb(fresnel(c0,1/nc,&ct)); }
+  if (!film_nm) { float ct; return rgb(fresnel(c0,1/nc,&ct)); }
   float nf=m->film.y,c1=transmitted(c0,nf),c2=transmitted(c0,nc);
   float as=(c0-nf*c1)/(c0+nf*c1),bs=(nf*c1-nc*c2)/(nf*c1+nc*c2);
   float ap=(nf*c0-c1)/(nf*c0+c1),bp=(nc*c1-nf*c2)/(nc*c1+nf*c2);
   V wave=TAU*nf*c1/v3(610,550,460),color;
-  float var=sq(m->film.z)+sq(m->film.x)*(.0016f+sq(sq(m->optic.y)*(1-c1)));
+  float var=sq(m->film.z)+sq(film_nm)*(.0016f+sq(sq(m->optic.y)*(1-c1)));
   for (int j=0;j<3;j++) {
-    float cphase=cosf(2*wave[j]*m->film.x),vis=expf(-2*sq(wave[j])*var);
+    float cphase=cosf(2*wave[j]*film_nm),vis=expf(-2*sq(wave[j])*var);
     color[j]=.5f*(airy(as,bs,cphase,vis)+airy(ap,bp,cphase,vis));
   }
   return color;
 }
-static V coat_path(const Material *m,float mu) {
-  if (peak(1-m->coat.xyz)==0) return rgb(1);
-  return pow3(m->coat.xyz,.5f/transmitted(mu,m->coat.w));
+V pt_film(const Material *m,float mu) {
+  return film_ext(m,mu,m->finish.x,m->coat.w,m->film.x);
+}
+static V coat_path(V4 cp,float mu) {
+  if (peak(1-cp.xyz)==0) return rgb(1);
+  return pow3(cp.xyz,.5f/transmitted(mu,cp.w));
 }
 V pt_probe_albedo(const Lobes *l) {
   V kd=l->kd*l->substrate;
-  if (l->coat>0) kd*=mix(rgb(1),l->return_path*coat_path(l->m,2.f/3),l->coat);
+  if (l->coat>0) kd*=mix(rgb(1),l->return_path*coat_path(l->coat_param,2.f/3),l->coat);
   if (l->fuzz_weight>0.f) kd*=1.f-l->fuzz_weight*l->fuzz_ltc.z;
   return kd;
 }
-static V return_path(const Material *m,float mu,V albedo,V fraction) {
-  float n=m->coat.w,ct;
+static V return_path(V4 cp,float mu,V albedo,V fraction) {
+  float n=cp.w,ct;
   float hemi=hi(0,logf((10893*n-1438.2f)/(-774.4f*n*n+10212*n+1)));
   float kr=1-(1-hemi)/(n*n),ks=fresnel(mu,1/n,&ct);
   V k=kr+(ks-kr)*fraction;
-  return (1-k)/vmax(rgb(1.e-6f),1-k*albedo*m->coat.xyz*m->coat.xyz);
+  return (1-k)/vmax(rgb(1.e-6f),1-k*albedo*cp.xyz*cp.xyz);
 }
 Lobes pt_finish(const Material *m,const Surface *s,V view) {
   bool inst=m->finish.w==0;
@@ -138,23 +142,50 @@ Lobes pt_finish(const Material *m,const Surface *s,V view) {
     l.alpha=(V2){s->rough,n};
     return l;
   }
-  l.coat=m->finish.w==0 ? m->finish.x : 0;
-  l.through=m->finish.w==0 ? hi(0.f,m->lamp.z) : 0;
+  const BsMatExt *ext=inst ? s->ext : NULL;
+  uint32_t eb=ext ? ext->present_bits : 0u;
+  l.coat=inst ? s->coat : 0;
+  l.through=inst ? hi(0.f,m->lamp.z) : 0;
+  float sw=inst ? hi(0.f,m->surface.z) : 1.f;
+  V st=inst ? clip(m->spec_tint.xyz) : rgb(1.f);
+  float base_ior=m->film.w,film_nm=m->film.x,aniso=m->optic.x;
+  V4 coat_param=m->coat;
+  if (eb) {
+    if (eb&(1u<<BS_MAT_EXT_DIFFUSE_ROUGHNESS))
+      l.diffuse_rough=sat(pt_mask_apply1(s->maps,ext->slots[BS_MAT_EXT_DIFFUSE_ROUGHNESS],l.diffuse_rough,s->mask));
+    if (eb&(1u<<BS_MAT_EXT_SPECULAR_WEIGHT))
+      sw=hi(0.f,pt_mask_apply1(s->maps,ext->slots[BS_MAT_EXT_SPECULAR_WEIGHT],sw,s->mask));
+    if (eb&(1u<<BS_MAT_EXT_SPECULAR_TINT))
+      st=clip(pt_mask_apply3(s->maps,ext->slots[BS_MAT_EXT_SPECULAR_TINT],st,s->mask));
+    if (eb&(1u<<BS_MAT_EXT_BASE_IOR))
+      base_ior=bound(pt_mask_apply1(s->maps,ext->slots[BS_MAT_EXT_BASE_IOR],base_ior,s->mask),1.f,3.f);
+    if (eb&(1u<<BS_MAT_EXT_COAT_COLOR))
+      coat_param.xyz=clip(pt_mask_apply3(s->maps,ext->slots[BS_MAT_EXT_COAT_COLOR],coat_param.xyz,s->mask));
+    if (eb&(1u<<BS_MAT_EXT_COAT_IOR))
+      coat_param.w=bound(pt_mask_apply1(s->maps,ext->slots[BS_MAT_EXT_COAT_IOR],coat_param.w,s->mask),1.f,3.f);
+    if (eb&(1u<<BS_MAT_EXT_FILM_THICKNESS_NM))
+      film_nm=bound(pt_mask_apply1(s->maps,ext->slots[BS_MAT_EXT_FILM_THICKNESS_NM],film_nm,s->mask),0.f,1.e6f);
+    if (eb&(1u<<BS_MAT_EXT_ANISOTROPY))
+      aniso=bound(pt_mask_apply1(s->maps,ext->slots[BS_MAT_EXT_ANISOTROPY],aniso,s->mask),-1.f,1.f);
+    if ((eb&(1u<<BS_MAT_EXT_DIFFUSE_TRANSMISSION)) && m->lamp.z>=0.f)
+      l.through=sat(pt_mask_apply1(s->maps,ext->slots[BS_MAT_EXT_DIFFUSE_TRANSMISSION],l.through,s->mask));
+  }
+  if (s->weft!=0.f) aniso=s->weft;
+  l.coat_param=coat_param;
+  l.film_nm=film_nm;
   float coat_rough=s->coat_rough;
   // Widen waxy clearcoat over large ray footprints on thin foliage to prevent sparkle.
   if (l.coat>0 && l.through>0 && s->footprint>0) {
     float fp=sat(s->footprint*18.f);
     coat_rough=sqrtf(sat(coat_rough*coat_rough+fp*fp*.14f));
   }
-  float rough=s->rough,alpha=rough*rough,aniso=s->weft!=0.f ? s->weft : m->optic.x;
+  float rough=s->rough,alpha=rough*rough;
   // Relief the coat shares with the base has widened the base already.
   if (l.coat>0) alpha=sqrtf(lo(1,sq(alpha)+2*l.coat*hi(0.f,sq(sq(coat_rough))-s->coat_widen)));
   l.alpha=slopes(alpha,sqrtf(1-.92f*fabsf(aniso)));
   if (aniso<0) l.alpha=l.alpha.yx;
   if (m->finish.w<0) return l;
-  float sw=inst ? hi(0.f,m->surface.z) : 1.f;
-  V st=inst ? clip(m->spec_tint.xyz) : rgb(1.f);
-  float f0_raw=lerp(normal_r(m->film.w),normal_r(m->film.w/m->coat.w),l.coat);
+  float f0_raw=lerp(normal_r(base_ior),normal_r(base_ior/coat_param.w),l.coat);
   float dielectric=lo(1.f,f0_raw*sw);
   float wet_scale=1-.94f*s->water;
   V diel_f0=vmin(rgb(1.f),dielectric*st);
@@ -180,12 +211,12 @@ Lobes pt_finish(const Material *m,const Surface *s,V view) {
     if (l.coat>0) {
       l.gloss=hi(.0004f,sq(coat_rough));
       V2 ec=energy(l.coat_view,coat_rough,0);
-      V fc=pt_film(m,1);
+      V fc=film_ext(m,1,l.coat,coat_param.w,film_nm);
       l.coat_boost=1+fc*((1-ec.x)/hi(.0001f,ec.x));
       V refl=clip(l.coat_boost*(fc*ec.x+(1-fc)*ec.y));
       V base=clip(albedo+l.substrate*l.kd);
       V fraction=clip(albedo/vmax(base,rgb(1.e-6f)))*(1-alpha);
-      l.return_path=(1-refl)*return_path(m,l.coat_view.z,base,fraction)*coat_path(m,l.coat_view.z);
+      l.return_path=(1-refl)*return_path(coat_param,l.coat_view.z,base,fraction)*coat_path(coat_param,l.coat_view.z);
       coat_r=l.coat*refl;
       trans=mix(rgb(1),l.return_path,l.coat);
     }
@@ -198,11 +229,12 @@ Lobes pt_finish(const Material *m,const Surface *s,V view) {
       l.pc=0; l.ps=0;
     }
   }
-  if (inst && m->fuzz.w>0.f) {
-    float fw=sat(m->fuzz.w);
-    V ltc=fuzz_ltc(l.view.z,bound(m->surface.x,.01f,1.f));
+  float fw_raw=inst ? pt_fuzz_weight(m,s) : 0.f;
+  if (inst && fw_raw>0.f) {
+    float fw=sat(fw_raw);
+    V ltc=fuzz_ltc(l.view.z,bound(pt_fuzz_rough(m,s),.01f,1.f));
     if (ltc.x>=1.e-5f && ltc.z>=1.e-5f) {
-      V fc=clip(m->fuzz.xyz);
+      V fc=pt_fuzz_color(m,s);
       l.fuzz_weight=fw;
       l.fuzz_color=fc;
       l.fuzz_ltc=ltc;
@@ -266,7 +298,7 @@ Response pt_eval(const Lobes *l,V dir) {
   float nl=d.z,nlc=dc_dir.z;
   if (nl<=0 && !l->through && !(l->coat && nlc>0)) return (Response){0};
   V coat=rgb(1);
-  if (l->coat) coat=mix(coat,l->return_path*coat_path(l->m,hi(1.e-5f,fabsf(nlc))),l->coat);
+  if (l->coat) coat=mix(coat,l->return_path*coat_path(l->coat_param,hi(1.e-5f,fabsf(nlc))),l->coat);
   float pf=l->pf>0.f ? lo(l->pf,hi(0.f,1.f-l->ps-l->pc)) : 0.f;
   float pd=hi(0.f,1.f-l->ps-l->pc-pf);
   Response r={0};
@@ -310,7 +342,7 @@ Response pt_eval(const Lobes *l,V dir) {
     V vc=l->coat_view,hc=unit(vc+dc_dir);
     V2 axis={l->gloss,l->gloss};
     float dc=density(vc,hc,axis);
-    r.spec+=dc*l->coat*pt_film(l->m,sat(dot(vc,hc)))*smith(dc_dir,axis)*l->coat_boost;
+    r.spec+=dc*l->coat*film_ext(l->m,sat(dot(vc,hc)),l->coat,l->coat_param.w,l->film_nm)*smith(dc_dir,axis)*l->coat_boost;
     r.pdf+=l->pc*dc;
   }
   if (l->fuzz_weight>0.f) {
@@ -341,4 +373,43 @@ V pt_scatter(const Lobes *l,float a,float b,float z) {
   V v=coat ? l->coat_view : l->view;
   V2 ax=coat ? (V2){l->gloss,l->gloss} : l->alpha;
   return mul(f,reflect(-v,visible(v,ax,xy)));
+}
+// Isotropic GGX VNDF rough dielectric scatter (mirrors pathtrace_msl_transport_scatter.metal.inc).
+bool pt_rough_dielectric(const Material *m,const Surface *s,V in_dir,float eta,
+                         float tr_rough,unsigned depth,float u0,float u1,float u2,
+                         V *weight,V *out_dir,bool *transmit,bool *tir) {
+  float alpha=hi(1.e-4f,tr_rough*tr_rough);
+  V2 a={alpha,alpha};
+  V v=-in_dir,lv=project(s->frame,v);
+  if (lv.z<=1.e-6f) return false;
+  V lh=visible(lv,a,disk(u0,sat(u1)));
+  V h=unit(mul(s->frame,lh));
+  float vh=dot(v,h);
+  if (vh<=1.e-6f) return false;
+  vh=lo(vh,1.f);
+  float ct,fr_raw=fresnel(vh,eta,&ct);
+  V rho=ct>0.f ? (m->film.x>0 ? pt_film(m,s->front ? vh : ct) : rgb(fr_raw)) : rgb(1.f);
+  float fr=bound((rho.x+rho.y+rho.z)*(1.f/3.f),0.f,1.f);
+  float p=depth<4u ? hi(fr,.15f) : fr;
+  bool is_tir=false;
+  if (fr<=1.e-6f) p=0.f;
+  else if (fr>=1.f-1.e-6f || ct<=0.f) { p=1.f; is_tir=ct<=0.f; }
+  bool do_reflect=p>=1.f || (p>0.f && u2<p);
+  V out;
+  if (do_reflect) {
+    out=unit(reflect(in_dir,h));
+    V lo_v=project(s->frame,out);
+    if (lo_v.z<=0.f || dot(out,s->geometric)<=0.f) return false;
+    *weight*=(rho/p)*smith(lo_v,a);
+  } else {
+    out=unit(eta*in_dir+(eta*vh-ct)*h);
+    V lo_v=project(s->frame,out);
+    if (lo_v.z>=0.f || dot(out,s->geometric)>=0.f || dot(out,-h)<=0.f) return false;
+    *weight*=((rgb(1.f)-rho)/hi(1.f-p,1.e-6f))*smith(v3(lo_v.x,lo_v.y,-lo_v.z),a);
+  }
+  if (!(peak(*weight)>0.f)) return false;
+  *out_dir=out;
+  *transmit=!do_reflect;
+  *tir=is_tir;
+  return true;
 }

@@ -1,6 +1,7 @@
 // Mid-shutter, mid-pixel pinhole paths for *correspondence*, never colour.
 #include "history.h"
 #include "fuzz.h"
+#include "mat_ext.h"
 
 // Follow the principal transmitted ray. Carry apparent displacement in the
 // front instance's frame. A plane parallel stack of thickness D contributes
@@ -82,9 +83,10 @@ static Guide pinpoint(const Exposure *e,Ray r,Lens l,Hit h,Echo *b) {
     if (!m->finish.w && !peak(s.emission)) {
       V ga=s.base;
       if (s.ao<1.f) ga*=lerp(s.ao,1.f,s.metal);
-      if (m->fuzz.w>0.f) {
-        float ef=fuzz_ltc(hi(1.e-5f,sat(dot(-r.d,s.frame.z))),bound(m->surface.x,.01f,1.f)).z;
-        ga=mix(ga,clip(m->fuzz.xyz),sat(sat(m->fuzz.w)*ef));
+      float fw=pt_fuzz_weight(m,&s);
+      if (fw>0.f) {
+        float ef=fuzz_ltc(hi(1.e-5f,sat(dot(-r.d,s.frame.z))),bound(pt_fuzz_rough(m,&s),.01f,1.f)).z;
+        ga=mix(ga,pt_fuzz_color(m,&s),sat(sat(fw)*ef));
       }
       g.tint=vmax(ga,rgb(.002f));
     }

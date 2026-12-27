@@ -4,6 +4,7 @@
 typedef struct {
   unsigned width,height,levels;
   V *pixels[15];
+  float *alpha[15]; // NULL when every texel is opaque (1.0); always linear
 } Mips;
 typedef struct {
   const uint32_t *record;

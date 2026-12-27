@@ -231,7 +231,7 @@ static V weave(Surface *s,int mode,V2 st0,float scale,UV uv,float strength) {
   s->rough=sqrtf(sat(rv*rv+ks*(bvar.x*(1.f-fu*fu)+bvar.y*(1.f-fv*fv))));
   return bump;
 }
-static V grain(Surface *s,const Material *m,V p,float width,const Domain *d) {
+static V grain(Surface *s,const Material *m,V p,float width,const Domain *d,float wear) {
   float strength=m->finish.y;
   V stretch=rgb(1);
   float freq=18,amplitude=.17f;
@@ -265,7 +265,7 @@ static V grain(Surface *s,const Material *m,V p,float width,const Domain *d) {
   if (roll<.35f) r+=.47f*relief(stretch*p*(freq*3.81f))*(1-smooth(.1f,.35f,roll));
   float t=r.w*strength;
   s->base*=hi(.1f,1+amplitude*t);
-  s->rough=sat(s->rough+.19f*t+m->detail.w*sat(.2f+r.w));
+  s->rough=sat(s->rough+.19f*t+wear*sat(.2f+r.w));
   V slope=s->frame.x*r.x+s->frame.y*r.y;
   if (d) {
     V gradient=r.xyz*stretch;

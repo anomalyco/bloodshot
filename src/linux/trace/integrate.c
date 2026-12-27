@@ -9,7 +9,7 @@
 #include "reservoir.h"
 #include "probes.h"
 #include "fuzz.h"
-#include "mat_ext.h"
+#include "integrate_medium.h"
 #ifdef _WIN32
 #include "../../win/compat.h"
 #else
@@ -99,59 +99,10 @@ static inline __attribute__((always_inline)) V path(
       }
       fog_dist+=h.t;
     }
-    if (inside) {
-      float flight=h.t;
-      V sigma_a=inside->medium.xyz,sigma_s=inside->scatter.xyz;
-      if (sigma_s.x!=sigma_s.y || sigma_s.y!=sigma_s.z) {
-        V sigma_t=sigma_a+sigma_s,tr_d=exp3(-sigma_t*h.t);
-        if (peak(inside->emit.xyz)>0 && !inside->pbr.y) {
-          V integral=(sigma_t>1.e-6f) ? (1-tr_d)/vmax(sigma_t,rgb(1.e-6f)) : rgb(h.t);
-          sum+=weight*inside->emit.xyz*integral;
-        }
-        if (terminal) {
-          weight*=tr_d;
-        } else {
-          V cw=vmax(weight,rgb(0));
-          float wsum=cw.x+cw.y+cw.z;
-          V cc=wsum>1.e-12f ? cw/wsum : rgb(1.f/3.f);
-          // key+4 is unused when inside!=NULL (depth>=1 after glass/medium continuation skips pt_thermal);
-          // keep key+11 dedicated to the surface continuation residual so no-scatter doesn't bias it.
-          float u_ch=uniform((n.seed+key+0x9e3779b9u*n.sample)^0x6b2f91d3u);
-          float u_t=bound(draw(n,key+4),1.e-6f,1.f-1.e-6f);
-          float st_k=(u_ch<cc.x || (cc.y<=0 && cc.z<=0)) ? sigma_t.x :
-                     ((u_ch<cc.x+cc.y || cc.z<=0) ? sigma_t.y : sigma_t.z);
-          float t=st_k>0 ? -logf(u_t)/st_k : h.t;
-          if (t<h.t) {
-            flight=t;
-            V tr=exp3(-sigma_t*t);
-            weight*=(sigma_s*tr)/hi(dot(cc,sigma_t*tr),1.e-20f);
-          } else {
-            weight*=tr_d/hi(dot(cc,tr_d),1.e-20f);
-          }
-        }
-      } else {
-        if (inside->optic.w>0) flight=lo(flight,-logf(draw(n,key+4))/inside->optic.w);
-        V beer=exp3(-sigma_a*flight);
-        if (peak(inside->emit.xyz)>0 && !inside->pbr.y) {
-          V integral=(sigma_a>1.e-6f) ? (1-beer)/vmax(sigma_a,rgb(1.e-6f)) : rgb(flight);
-          sum+=weight*inside->emit.xyz*integral;
-        }
-        weight*=beer;
-      }
-      if (flight<h.t) {
-        float a=draw(n,key+8),phase=inside->detail.z;
-        float mu=fabsf(phase)<.001f ? 2*a-1 : (1+phase*phase-sq((1-phase*phase)/(1-phase+2*phase*a)))/(2*phase);
-        V2 p=disk(draw(n,key+9),sat(1-mu*mu));
-        r=(Ray){r.o+flight*r.d,mul(basis(r.d),v3(p.x,p.y,mu))};
-        width+=flight*spread; spread=hi(spread,.35f);
-        if (fg>0.f) min_alpha=pt_filter_glossy_alpha(min_alpha,.35f,fg);
-        last_gloss=rgb(0);
-        receiver=false;
-        fog_path=false;
-        pdf=0; last_lt_pos=r.o; last_lt_n=rgb(0); mask=Indirect;
-        continue;
-      }
-    }
+    if (inside && pt_step_medium(inside,h.t,terminal,n,key,fg,&r,&weight,&sum,&width,&spread,
+                                 &min_alpha,&last_gloss,&receiver,&fog_path,&pdf,
+                                 &last_lt_pos,&last_lt_n,&mask))
+      continue;
     if (m->finish.w>0 || (!terminal && m->medium.w<=1 && !m->pbr.y && peak(m->emit.xyz)>0)) {
       // The explicit forward estimator owns E→opaque→transmission(s)→spot.
       if (receiver && caustic && !inside && ((m->finish.w==BS_DRAW_SPOT && m->lamp.z && c[BS_CAM_PHOTONS]) ||
@@ -233,7 +184,14 @@ static inline __attribute__((always_inline)) V path(
     // time we take the residual branch we must renormalise its interval
     // before testing against the next probability (including roulette).
     float residual=draw(n,key+11);
-    float clear=solid ? m->lamp.w : 0;
+    uint32_t hit_eb=(m->finish.w==0 && o->ext) ? o->ext->present_bits : 0u;
+    float clear=solid ? m->lamp.w : 0,eff_ior=m->medium.w;
+    if (solid && hit_eb) {
+      if (hit_eb&(1u<<BS_MAT_EXT_TRANSMISSION))
+        clear=sat(pt_mask_apply1(w->maps,o->ext->slots[BS_MAT_EXT_TRANSMISSION],clear,s.mask));
+      if (hit_eb&(1u<<BS_MAT_EXT_IOR))
+        eff_ior=hi(1.0001f,pt_mask_apply1(w->maps,o->ext->slots[BS_MAT_EXT_IOR],eff_ior,s.mask));
+    }
     bool glass=solid && (w->nested_prio
         ? (clear>=1.f || (!s.front && inside) || pt_medium_has(&media,(int32_t)h.id) || residual<clear)
         : (inside || residual<clear));
@@ -245,9 +203,12 @@ static inline __attribute__((always_inline)) V path(
       else {
         V ga=s.base;
         if (s.ao<1.f) ga*=lerp(s.ao,1.f,s.metal);
-        if (m->finish.w==0 && m->fuzz.w>0.f) {
-          float ef=fuzz_ltc(hi(1.e-5f,sat(dot(-r.d,s.frame.z))),bound(m->surface.x,.01f,1.f)).z;
-          ga=mix(ga,clip(m->fuzz.xyz),sat(sat(m->fuzz.w)*ef));
+        if (m->finish.w==0) {
+          float fw=pt_fuzz_weight(m,&s);
+          if (fw>0.f) {
+            float ef=fuzz_ltc(hi(1.e-5f,sat(dot(-r.d,s.frame.z))),bound(pt_fuzz_rough(m,&s),.01f,1.f)).z;
+            ga=mix(ga,pt_fuzz_color(m,&s),sat(sat(fw)*ef));
+          }
         }
         if (o->ext && o->ext->weave_warp && peak(s.swatch)>0.f) ga*=s.swatch;
         g->tint=vmax(ga,rgb(.002f));
@@ -264,74 +225,10 @@ static inline __attribute__((always_inline)) V path(
     // A transmission keeps the incoming mask, including on the way out.
     uint32_t bounce=reflection_mask(m);
     if (glass) {
-      if (m->finish.w==BS_DRAW_INSTANCE && m->media.w>0) {
-        float eta=1/m->medium.w,ci=sat(fabsf(dot(r.d,s.frame.z))),ct_raw;
-        float R=fresnel(ci,eta,&ct_raw)*sat(m->surface.z),ct=hi(ct_raw,.1f);
-        V T=exp3(-m->medium.xyz*(m->media.w/ct));
-        V denom=vmax(rgb(1)-rgb(R*R)*(T*T),rgb(1.e-6f));
-        V r_slab=rgb(R)+rgb(sq(1-R)*R)*(T*T)/denom;
-        V t_slab=rgb(sq(1-R))*T/denom;
-        float p=peak(r_slab)<=0.f ? 0.f : bound(peak(r_slab)/hi(peak(r_slab)+peak(t_slab),1.e-6f),.05f,.95f);
-        bool transmit=draw(n,key+7)>=p;
-        V d=r.d;
-        if (transmit) {
-          weight*=t_slab/(1-p);
-          caustic=true;
-        } else {
-          weight*=r_slab/p;
-          d=reflect(r.d,s.frame.z);
-          mask=bounce;
-          last_gloss=rgb(1);
-          receiver=false;
-        }
-        r=(Ray){offset(s.p,transmit ? -s.geometric : s.geometric),d};
-        pdf=0;
-        continue;
-      }
-      float ior=m->medium.w;
-      bool spectral=m->optic.z>0 && !lambda;
-      int band=(n.sample+hash32(n.seed+31)%3)%3;
-      if (m->optic.z>0) {
-        if (spectral) {
-          float u=uniform(n.seed+47*(n.sample/3));
-          lambda=band==0 ? .600f+.070f*u : band==1 ? .510f+.090f*u : .425f+.085f*u;
-        }
-        ior+=m->optic.z*(1/sq(lambda)-1/sq(.5876f));
-      }
-      float eta=w->nested_prio ? pt_medium_eta(w->objects,&media,(int32_t)h.id,hit_prio,ior,s.front,lambda) : (s.front ? 1/ior : ior);
-      float ci=sat(-dot(s.frame.z,r.d)),ct;
-      float f=fresnel(ci,eta,&ct);
-      V d=reflect(r.d,s.frame.z);
-      bool transmit=false;
-      if (ct>0) {
-        V rho=m->film.x>0 ? pt_film(m,s.front ? ci : ct) : rgb(f);
-        f=(rho.x+rho.y+rho.z)/3.f;
-        float chance=f;
-        V light;
-        if (!inside && depth+1<limit && depth<4 &&
-            pt_glint(w,(Ray){offset(s.p,s.geometric),d},time,n,depth,bounce,width,spread,&light)) {
-          sum+=weight*rho*light;
-          chance=0;
-        }
-        if (draw(n,key+7)<chance) weight*=rho/chance;
-        else {
-          transmit=true;
-          weight*=(rgb(1)-rho)/(1-chance);
-          d=unit(eta*r.d+(eta*ci-ct)*s.frame.z);
-          if (spectral) {
-            V hero=rgb(0);
-            hero[band]=3;
-            weight*=hero;
-          }
-          inside=w->nested_prio ? pt_medium_step(w->objects,&media,(int32_t)h.id,hit_prio,s.front) : (s.front ? m : NULL);
-          caustic=true;
-          spread*=eta;
-        }
-      }
-      if (!transmit) { mask=bounce; last_gloss=rgb(1); if (spectral) lambda=0; }
-      if (!transmit && ct>0) receiver=false;
-      r=(Ray){offset(s.p,transmit ? -s.geometric : s.geometric),d};
-      pdf=0;
+      if (!pt_step_glass(w,o,&s,h.id,hit_prio,hit_eb,eff_ior,time,n,key,depth,limit,bounce,
+                         width,fg,&media,&inside,&r,&weight,&sum,&lambda,&spread,&min_alpha,
+                         &mask,&last_gloss,&receiver,&caustic,&pdf))
+        break;
       continue;
     }
     if (clear>0) residual=(residual-clear)/(1-clear);
@@ -697,7 +594,9 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   }
   for (unsigned j=0;j<world.count;j++) {
     const Material *m=&world.objects[j].m;
-    if (!m->finish.w && (m->film.w!=1 || m->emit.w || m->finish.x || m->base.w>0 || m->pbr.z!=0)) { pt_init_ggx(); break; }
+    const BsMatExt *me=world.objects[j].ext;
+    if (!m->finish.w && (m->film.w!=1 || m->emit.w || m->finish.x || m->base.w>0 || m->pbr.z!=0 ||
+                         (me && me->present_bits))) { pt_init_ggx(); break; }
   }
   pt_init_samples();
   s->stellar=world.stellar && !c[BS_CAM_DENOISE_PASSES];

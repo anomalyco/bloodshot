@@ -1,7 +1,7 @@
 // Shared CPU helpers for BsMatExt evaluation on Linux/Windows:
 //   - 8-slot priority-sorted nested dielectric stack (Schmidt & Budge 2002)
 //   - world-space triplanar PBR map and normal-delta sampling
-//   - scalar MaskRef sampling (R/G/B; alpha reads 1.0 until Mips stores RGBA)
+//   - scalar and RGB MaskRef sampling (R/G/B and linear A, invert, replace, sRGB, triplanar, mesh_uv)
 //   - layered world-space procedural weathering (mottle, grime/streaks, top)
 // Mirrors src/mac/shaders/pathtrace_{msl_common,texture_maps,procedural}.metal.inc.
 #pragma once
@@ -190,32 +190,91 @@ static inline V4 pt_unpack_unorm4x8(uint32_t u) {
               ((u >> 16) & 255u) / 255.f, ((u >> 24) & 255u) / 255.f};
 }
 
-static inline float pt_mask_sample1(const Maps *maps, uint32_t ref,
-                                    V2 uv, V2 dx, V2 dy,
-                                    V lp, V ln, float pitch, float scale) {
+static inline void pt_mask_uv(uint32_t ref, PtMaskCoord mc, V2 *uv, V2 *dx, V2 *dy) {
+  *uv = mc.uv; *dx = mc.dx; *dy = mc.dy;
+  if ((ref & BS_MASK_MESH_UV_BIT) && mc.scale != 1.f && fabsf(mc.scale) > 1.e-12f) {
+    // Undo image_uv's uv_scale around (0, 1) to sample raw 1.0 mesh UVs.
+    float inv = 1.f / mc.scale;
+    *uv = (*uv - (V2){0.f, 1.f}) * inv + (V2){0.f, 1.f};
+    *dx *= inv;
+    *dy *= inv;
+  }
+}
+
+static inline V pt_mask_sample3(const Maps *maps, uint32_t ref, PtMaskCoord mc) {
   float binding = (float)(ref & BS_MASK_BIND_MASK);
   bool srgb = (ref & BS_MASK_SRGB_BIT) != 0u;
-  V c;
   if (ref & BS_MASK_TRIPLANAR_BIT) {
-    V w = pt_tri_weights(ln);
+    V w = pt_tri_weights(mc.n);
     V2 dims = pt_tex_size(maps, binding, srgb);
-    float lod = hi(0.f, log2f(hi(pitch * fabsf(scale) * hi(dims.x, dims.y), 1.e-6f)));
-    c = rgb(0.f);
-    if (w.x > 1.e-4f) c += w.x * pt_tex_level3(maps, binding, srgb, pt_image_uv((V2){lp.z, lp.y}, scale), lod);
-    if (w.y > 1.e-4f) c += w.y * pt_tex_level3(maps, binding, srgb, pt_image_uv((V2){lp.x, lp.z}, scale), lod);
-    if (w.z > 1.e-4f) c += w.z * pt_tex_level3(maps, binding, srgb, pt_image_uv((V2){lp.x, lp.y}, scale), lod);
-  } else {
-    if ((ref & BS_MASK_MESH_UV_BIT) && scale != 1.f && fabsf(scale) > 1.e-12f) {
-      float inv = 1.f / scale;
-      uv = (uv - (V2){0.f, 1.f}) * inv + (V2){0.f, 1.f};
-      dx *= inv;
-      dy *= inv;
-    }
-    c = pt_tex(maps, binding, srgb, uv, dx, dy);
+    float lod = hi(0.f, log2f(hi(mc.pitch * fabsf(mc.scale) * hi(dims.x, dims.y), 1.e-6f)));
+    V c = rgb(0.f);
+    if (w.x > 1.e-4f) c += w.x * pt_tex_level3(maps, binding, srgb, pt_image_uv((V2){mc.p.z, mc.p.y}, mc.scale), lod);
+    if (w.y > 1.e-4f) c += w.y * pt_tex_level3(maps, binding, srgb, pt_image_uv((V2){mc.p.x, mc.p.z}, mc.scale), lod);
+    if (w.z > 1.e-4f) c += w.z * pt_tex_level3(maps, binding, srgb, pt_image_uv((V2){mc.p.x, mc.p.y}, mc.scale), lod);
+    return c;
   }
+  V2 uv, dx, dy;
+  pt_mask_uv(ref, mc, &uv, &dx, &dy);
+  return pt_tex(maps, binding, srgb, uv, dx, dy);
+}
+
+static inline float pt_mask_sample1(const Maps *maps, uint32_t ref, PtMaskCoord mc) {
   uint32_t ch = (ref >> BS_MASK_CHAN_SHIFT) & 3u;
-  float v = ch == 0u ? c.x : (ch == 1u ? c.y : (ch == 2u ? c.z : 1.f));
+  float v;
+  if (ch == 3u) {
+    float binding = (float)(ref & BS_MASK_BIND_MASK);
+    bool srgb = (ref & BS_MASK_SRGB_BIT) != 0u;
+    if (ref & BS_MASK_TRIPLANAR_BIT) {
+      V w = pt_tri_weights(mc.n);
+      V2 dims = pt_tex_size(maps, binding, srgb);
+      float lod = hi(0.f, log2f(hi(mc.pitch * fabsf(mc.scale) * hi(dims.x, dims.y), 1.e-6f)));
+      v = 0.f;
+      if (w.x > 1.e-4f) v += w.x * pt_tex_level_a(maps, binding, srgb, pt_image_uv((V2){mc.p.z, mc.p.y}, mc.scale), lod);
+      if (w.y > 1.e-4f) v += w.y * pt_tex_level_a(maps, binding, srgb, pt_image_uv((V2){mc.p.x, mc.p.z}, mc.scale), lod);
+      if (w.z > 1.e-4f) v += w.z * pt_tex_level_a(maps, binding, srgb, pt_image_uv((V2){mc.p.x, mc.p.y}, mc.scale), lod);
+    } else {
+      V2 uv, dx, dy;
+      pt_mask_uv(ref, mc, &uv, &dx, &dy);
+      v = pt_tex_a(maps, binding, srgb, uv, dx, dy);
+    }
+  } else {
+    V c = pt_mask_sample3(maps, ref, mc);
+    v = ch == 0u ? c.x : (ch == 1u ? c.y : c.z);
+  }
   return (ref & BS_MASK_INVERT_BIT) ? (1.f - v) : v;
+}
+
+static inline float pt_mask_apply1(const Maps *maps, uint32_t ref, float base, PtMaskCoord mc) {
+  float v = pt_mask_sample1(maps, ref, mc);
+  return (ref & BS_MASK_REPLACE_BIT) ? v : (base * v);
+}
+
+static inline V pt_mask_apply3(const Maps *maps, uint32_t ref, V base, PtMaskCoord mc) {
+  V v = pt_mask_sample3(maps, ref, mc);
+  if (ref & BS_MASK_INVERT_BIT) v = rgb(1.f) - v;
+  return (ref & BS_MASK_REPLACE_BIT) ? v : (base * v);
+}
+
+static inline float pt_fuzz_weight(const Material *m, const Surface *s) {
+  float fw = m->fuzz.w;
+  if (s->ext && (s->ext->present_bits & (1u << BS_MAT_EXT_FUZZ_WEIGHT)))
+    fw = sat(pt_mask_apply1(s->maps, s->ext->slots[BS_MAT_EXT_FUZZ_WEIGHT], fw, s->mask));
+  return fw;
+}
+
+static inline float pt_fuzz_rough(const Material *m, const Surface *s) {
+  float fr = m->surface.x;
+  if (s->ext && (s->ext->present_bits & (1u << BS_MAT_EXT_FUZZ_ROUGHNESS)))
+    fr = sat(pt_mask_apply1(s->maps, s->ext->slots[BS_MAT_EXT_FUZZ_ROUGHNESS], fr, s->mask));
+  return fr;
+}
+
+static inline V pt_fuzz_color(const Material *m, const Surface *s) {
+  V fc = clip(m->fuzz.xyz);
+  if (s->ext && (s->ext->present_bits & (1u << BS_MAT_EXT_FUZZ_COLOR)))
+    fc = clip(pt_mask_apply3(s->maps, s->ext->slots[BS_MAT_EXT_FUZZ_COLOR], fc, s->mask));
+  return fc;
 }
 
 static inline float pt_plasma_hash(uint32_t k) {

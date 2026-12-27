@@ -1,6 +1,6 @@
 // Validated per-draw MatExt side-table storage for the Linux/Windows path
 // tracer. Mirrors bs_trace_mat_ext_parse in src/mac/pathtrace_material_mac.m
-// (binds weave_warp masks; per-parameter slots[23] and medium_id stay MetalRT-only).
+// (binds slots[23] and weave_warp masks; medium_id stays MetalRT-only).
 #include "transport.h"
 #include <math.h>
 #include <string.h>
@@ -147,15 +147,26 @@ const char *pt_mat_ext_pending(const uint32_t *exts, uint64_t nexts,
   return NULL;
 }
 
+static const char *me_bind_one(Maps *maps, uint32_t ref, bool *bound_any) {
+  if (!ref) return NULL;
+  if (!maps) return "unknown Scene3D map";
+  const char *err = pt_bind_ref(maps, ref);
+  if (err) return err;
+  if (bound_any) *bound_any = true;
+  return NULL;
+}
+
 static const char *me_bind(Maps *maps, const PtMatExt *t, bool *bound_any) {
   if (bound_any) *bound_any = false;
-  if (!maps || !t) return NULL;
+  if (!t) return NULL;
   for (uint32_t i = 0; i < t->ext_count; ++i) {
-    const uint32_t ref = t->recs[i].weave_warp;
-    if (!ref) continue;
-    const char *err = pt_bind_ref(maps, ref);
+    const BsMatExt *e = &t->recs[i];
+    for (unsigned k = 0; k < BS_MAT_EXT_SLOTS; ++k) {
+      const char *err = me_bind_one(maps, e->slots[k], bound_any);
+      if (err) return err;
+    }
+    const char *err = me_bind_one(maps, e->weave_warp, bound_any);
     if (err) return err;
-    if (bound_any) *bound_any = true;
   }
   return NULL;
 }
