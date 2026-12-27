@@ -9,6 +9,9 @@
 
 typedef BsObject Object;
 
+// Defined in pathtrace_light_mac.m (hidden visibility).
+float bs_spot_gobo_mean(float binding, uint64_t *outGen);
+
 static inline id<MTLBuffer> shared(const void *src, NSUInteger n) { return bs_trace_shared(src, n); }
 static inline bool error(char *err, size_t cap, const char *msg) { return bs_trace_err(err, cap, msg); }
 
@@ -245,6 +248,7 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
                 omega = fminf(omega, rect);
             }
             power *= sqrtf(fmaxf(.0001f, omega));
+            if (o->lamp.y > 0.f) power *= sqrtf(bs_spot_gobo_mean(o->lamp.y, NULL));
         }
         if (lamp && (kind == BS_DRAW_DIFFUSER || kind == BS_DRAW_SILK))
             power *= 0.5f; // mean of cos^2(pi*u)*cos^2(pi*v) over [-0.5,0.5]^2 is 1/4

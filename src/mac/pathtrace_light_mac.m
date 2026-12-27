@@ -1,6 +1,8 @@
 // Physical light sources, inhomogeneous volumes, and SAOH many-light BVH host.
+#import "media_shared.h"
 #import "pathtrace_internal.h"
 #include "../gpu/light_tree.h"
+#include "../gpu/pathtrace_map_abi.h"
 
 #pragma GCC visibility push(hidden)
 
@@ -33,7 +35,92 @@ static id<MTLBuffer> g_lt_buf;
 static NSData *g_lt_key;
 static uint32_t g_lt_count;
 static float g_lt_env_prob;
+static uint64_t g_lt_gobo_gen;
 static id<MTLDevice> g_lt_dev;
+
+typedef struct {
+    uint64_t gen;
+    uint32_t offset;
+    bool valid;
+    float mean;
+} BsGoboMeanEntry;
+
+enum { BS_GOBO_CACHE_CAP = 64 };
+static BsGoboMeanEntry g_gobo_cache[BS_GOBO_CACHE_CAP];
+
+// Mean linear red-channel transmittance of a Spot3D gobo binding, cached by
+// (maps_gen, map_offset) under the caller's canvas lock (same as bs_trace_dome).
+// Returns 0.0 only when every texel has R <= 0 (truly black); otherwise clamps
+// to [1e-4, 1e6] so importance sampling stays unbiased without fireflies.
+float bs_spot_gobo_mean(float binding, uint64_t *outGen);
+float bs_spot_gobo_mean(float binding, uint64_t *outGen) {
+    if (!(binding > 0.f) || binding >= (float)BS_MAP_BIND_MAX || binding != floorf(binding))
+        return 1.f;
+    const uint32_t index = (uint32_t)binding & BS_MAP_BIND_MASK;
+    const uint32_t *record = bs_map_record((float)index);
+    if (!record) return 1.f;
+
+    uint64_t gen = 0;
+    uint32_t off = 0;
+    const bool hasKey = bs_map_key(record, &gen, &off);
+    if (outGen && hasKey) *outGen = gen;
+    const uint32_t slot = (off ^ (off >> 6)) & (BS_GOBO_CACHE_CAP - 1u);
+    if (hasKey && g_gobo_cache[slot].valid &&
+        g_gobo_cache[slot].gen == gen && g_gobo_cache[slot].offset == off) {
+        return g_gobo_cache[slot].mean;
+    }
+
+    const uint32_t raw = record[0];
+    if ((raw & BS_MAP_VOL3D_BIT) != 0u) return 1.f;
+    const bool slope = (raw & BS_MAP_SLOPE_BIT) != 0u;
+    const bool norm16 = (raw & BS_MAP_NORM16_BIT) != 0u;
+    const bool hdr16 = (raw & BS_MAP_HDR16_BIT) != 0u;
+    const bool r16 = (raw & BS_MAP_R16_BIT) != 0u;
+    size_t w = raw & ~(uint32_t)BS_MAP_FLAGS_MASK;
+    size_t h = record[1];
+    const void *pixels = record + 2;
+    uint8_t *decoded = NULL;
+    if (!w) {
+        decoded = bs_image_decode_embedded(pixels, h, &w, &h);
+        if (!decoded) return 1.f;
+        pixels = decoded;
+    }
+    const size_t n = w * h;
+    if (n == 0) { free(decoded); return 1.f; }
+
+    double mean = 0.0;
+    bool any = false;
+    if (hdr16) {
+        const _Float16 *p = (const _Float16 *)pixels;
+        double sum = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const float r = (float)p[i * 4u];
+            if (isfinite(r) && r > 0.f) { sum += (double)r; any = true; }
+        }
+        mean = sum / (double)n;
+    } else if (norm16 || slope || r16) {
+        const uint16_t *p = (const uint16_t *)pixels;
+        const size_t stride = norm16 ? 4u : (slope ? 2u : 1u);
+        uint64_t sum = 0;
+        for (size_t i = 0; i < n; ++i) sum += (uint64_t)p[i * stride];
+        any = sum > 0;
+        mean = ((double)sum / (double)n) * (1.0 / 65535.0);
+    } else {
+        const uint8_t *p = (const uint8_t *)pixels;
+        uint64_t sum = 0;
+        for (size_t i = 0; i < n; ++i) sum += (uint64_t)p[i * 4u];
+        any = sum > 0;
+        mean = ((double)sum / (double)n) * (1.0 / 255.0);
+    }
+    free(decoded);
+
+    const float result = !any ? 0.f
+        : (!isfinite(mean) ? 1.f : fminf(1e6f, fmaxf(1e-4f, (float)mean)));
+    if (hasKey) {
+        g_gobo_cache[slot] = (BsGoboMeanEntry){ .gen = gen, .offset = off, .valid = true, .mean = result };
+    }
+    return result;
+}
 
 static inline float lt_emit_energy(simd_float3 e) {
     float r = fmaxf(0.f, e.x), g = fmaxf(0.f, e.y), b = fmaxf(0.f, e.z);
@@ -79,7 +166,6 @@ static inline void lt_fill_finite(const BsObject *o, uint32_t idx, BsLightTreeIn
         out->bmax[0] = c.x + h.x; out->bmax[1] = c.y + h.y; out->bmax[2] = c.z + h.z;
         float flux = o->nx.w * energy;
         if (kind == BS_DRAW_DIFFUSER || kind == BS_DRAW_SILK) flux *= 0.25f;
-        out->flux = flux;
         if (!valid_z) {
             out->axis[2] = 1.f;
             out->theta_o = pi;
@@ -88,7 +174,31 @@ static inline void lt_fill_finite(const BsObject *o, uint32_t idx, BsLightTreeIn
         } else if (kind == BS_DRAW_SPOT) {
             out->axis[0] = z.x; out->axis[1] = z.y; out->axis[2] = z.z;
             out->theta_o = 0.f;
-            out->theta_e = fminf(pi, acosf(bs_lt_clampf(o->cone.y, -1.f, 1.f)) + 1e-4f);
+            float theta_e = fminf(pi, acosf(bs_lt_clampf(o->cone.y, -1.f, 1.f)) + 1e-4f);
+            if ((o->cone.z > 0.f || o->cone.w > 0.f) && o->cone.y > 0.f) {
+                float r = sqrtf(fmaxf(0.f, 1.f - o->cone.y * o->cone.y)) / o->cone.y;
+                float dx = o->cone.z > 0.f ? fminf(o->cone.z, r) : r;
+                float dy = o->cone.w > 0.f ? fminf(o->cone.w, r) : r;
+                float rect = (4.f / pi) * atanf((dx * dy) / sqrtf(1.f + dx * dx + dy * dy));
+                float corner = hypotf(dx, dy);
+                float boundOmega = 2.f * (1.f - o->cone.y);
+                if (corner < r) {
+                    // Tighten the bounding cone to the barn-door rectangle corner (exact,
+                    // zero false pruning) and normalize the opening fraction against it so
+                    // we do not double-count the cone shrinkage inside the beam.
+                    theta_e = fminf(theta_e, atanf(corner) + 1e-4f);
+                    float s = sqrtf(1.f + corner * corner);
+                    boundOmega = 2.f * (corner * corner) / (s * (1.f + s));
+                }
+                // sqrt(fraction) is Cauchy-Schwarz optimal for binary masks/slits
+                // (minimizing E[m * L^2 / p]), avoiding fireflies inside narrow openings.
+                if (boundOmega > 0.f) {
+                    float doorFrac = fminf(1.f, rect / boundOmega);
+                    flux *= sqrtf(fmaxf(1e-4f, doorFrac));
+                }
+            }
+            if (o->lamp.y > 0.f) flux *= sqrtf(bs_spot_gobo_mean(o->lamp.y, NULL));
+            out->theta_e = theta_e;
         } else {
             out->axis[0] = z.x; out->axis[1] = z.y; out->axis[2] = z.z;
             out->theta_o = 0.f;
@@ -96,6 +206,7 @@ static inline void lt_fill_finite(const BsObject *o, uint32_t idx, BsLightTreeIn
             bool one_sided = (kind == BS_DRAW_STUDIO_LIGHT && o->cone.x > 0.f);
             if (!one_sided) out->flags = BS_LIGHT_TREE_FLAG_TWO_SIDED;
         }
+        out->flux = flux;
     }
     if (!isfinite(out->flux) || out->flux <= 0.f) out->flux = 1e-20f;
     else if (out->flux > 1e30f) out->flux = 1e30f;
@@ -116,6 +227,7 @@ bool bs_trace_light_tree_prepare(BsTrace *frame, uint32_t lights, bool hasPower,
     const BsObject *objects = (const BsObject *)frame->objects.contents;
     uint32_t finiteCount = 0u, distantCount = 0u;
     double distSum = 0.0, finSum = 0.0;
+    uint64_t goboGen = 0;
     for (uint32_t j = 0u; j < lights; ++j) {
         const float w = objects[j].ny.w;
         if (!(w > 0.f)) continue;
@@ -126,6 +238,8 @@ bool bs_trace_light_tree_prepare(BsTrace *frame, uint32_t lights, bool hasPower,
         } else {
             ++finiteCount;
             finSum += (double)w;
+            if (kind == BS_DRAW_SPOT && objects[j].lamp.y > 0.f && goboGen == 0)
+                (void)bs_spot_gobo_mean(objects[j].lamp.y, &goboGen);
         }
     }
     const uint32_t minFinite = (mode == BS_LIGHT_TREE_MODE_ON) ? 1u : BS_LIGHT_TREE_AUTO_MIN;
@@ -134,6 +248,7 @@ bool bs_trace_light_tree_prepare(BsTrace *frame, uint32_t lights, bool hasPower,
     id<MTLDevice> dev = bs_metal_device();
     const size_t keyBytes = (size_t)lights * sizeof(BsObject);
     if (g_lt_buf && g_lt_dev == dev && g_lt_count == lights && g_lt_env_prob == envProb &&
+        g_lt_gobo_gen == goboGen &&
         g_lt_key.length == keyBytes && memcmp(g_lt_key.bytes, objects, keyBytes) == 0) {
         frame->lightTree = g_lt_buf;
         return true;
@@ -186,6 +301,7 @@ bool bs_trace_light_tree_prepare(BsTrace *frame, uint32_t lights, bool hasPower,
     g_lt_key = [NSData dataWithBytes:objects length:keyBytes];
     g_lt_count = lights;
     g_lt_env_prob = envProb;
+    g_lt_gobo_gen = goboGen;
     g_lt_dev = dev;
     frame->lightTree = buf;
     return true;
