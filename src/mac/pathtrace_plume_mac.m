@@ -3,13 +3,16 @@
 // random access; the canonical input is still geometry + recipe + time.
 #import "pathtrace_plume_slots.h"
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #pragma GCC visibility push(hidden)
 
 enum { Clear, Predict, React, Diverge, Poisson, Project, Refine, Cluster, Prefix, Gather, Illuminate, Pipelines };
 enum { TickHz=BsPlumeTickHz, Sweeps=12, Anchors=BsPlumeAnchors, Period=48 };
 static id<MTLComputePipelineState> kernel[Pipelines];
 static id<MTLLibrary> g_fireLib;
+static BsMetalDigest g_fireDigest;
 // Shared single-solve scratch textures (plumes integrate sequentially and finish
 // before the next slot begins; only single-plume ae36 retains spin..movingGas).
 static id<MTLTexture> g_advection, g_movingGas, g_spin, g_provisional, g_pressure[2], g_rhs;
@@ -100,6 +103,7 @@ void bs_fire_forget(void) {
 }
 
 id<MTLLibrary> bs_plume_library(void) { return g_fireLib; }
+BsMetalDigest bs_plume_library_digest(void) { return g_fireDigest; }
 
 void bs_plume_capture_steam_scratch(id<MTLTexture> __strong out[6]) {
     out[0]=g_spin; out[1]=g_provisional;
@@ -112,17 +116,20 @@ bool bs_plume_ready(char *err,size_t cap) {
         @"project_fire",@"refine_fire",@"cluster_fire",@"prefix_fire",@"gather_fire",@"illuminate_fire"
     };
     if (kernel[Illuminate] && g_fireLib) return true;
-    NSString *text=[[bs_fire_fluid() stringByAppendingString:bs_fire_shading()] stringByAppendingString:bs_aether_vol_msl()];
-    NSError *ne=nil;
-    g_fireLib=[bs_metal_device() newLibraryWithSource:text options:nil error:&ne];
-    if (!g_fireLib) { bs_err_set_ns(err,cap,"Scene3D fluid shader compile failed",ne); return false; }
-    for (int i=0;i<Pipelines;++i) {
-        id<MTLFunction> fn=[g_fireLib newFunctionWithName:names[i]];
-        if (!fn) { bs_err_set(err,cap,"Scene3D fluid kernel missing"); return false; }
-        kernel[i]=[bs_metal_device() newComputePipelineStateWithFunction:fn error:&ne];
-        if (!kernel[i]) { bs_err_set_ns(err,cap,"Scene3D fluid pipeline failed",ne); return false; }
+    id<MTLDevice> dev=bs_metal_device();
+    if (!dev) { bs_err_set(err,cap,"MTLCreateSystemDefaultDevice returned nil"); return false; }
+    double libMs=0.0;
+    if (!g_fireLib) {
+        NSString *text=[[bs_fire_fluid() stringByAppendingString:bs_fire_shading()] stringByAppendingString:bs_aether_vol_msl()];
+        const bool measure=getenv("BLOODSHOT_GPU_INFO")!=NULL;
+        const uint64_t t0=measure ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0u;
+        NSError *ne=nil;
+        g_fireLib=[dev newLibraryWithSource:text options:nil error:&ne];
+        if (!g_fireLib) { bs_err_set_ns(err,cap,"Scene3D fluid shader compile failed",ne); return false; }
+        if (measure) libMs=(double)(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)-t0)*1.0e-6;
+        g_fireDigest=bs_metal_library_digest(dev,nil,text);
     }
-    return true;
+    return bs_metal_archive_library_pipelines(g_fireLib,g_fireDigest,"plume",names,Pipelines,libMs,kernel,err,cap);
 }
 
 static bool image(id<MTLTexture> __strong *out,MTLSize n,MTLPixelFormat format) {

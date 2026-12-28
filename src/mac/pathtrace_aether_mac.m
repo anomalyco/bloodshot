@@ -250,14 +250,10 @@ bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, un
         @"ae_ar_advect", @"ae_ar_maccormack", @"ae_ar_reflect", @"ae_stokes_settle",
         @"ae_apply_moving_solids", @"ae_bake_wavelet"
     };
-    if (!g_ae.pipes[AeBakeWavelet]) {
-        for (int i = 0; i < AePipeCount; ++i) {
-            id<MTLFunction> fn = [lib newFunctionWithName:names[i]];
-            if (!fn) { bs_err_set(err, cap, "AetherVol: missing Metal kernel"); return false; }
-            NSError *ne = nil;
-            g_ae.pipes[i] = [lib.device newComputePipelineStateWithFunction:fn error:&ne];
-            if (!g_ae.pipes[i]) { bs_err_set_ns(err, cap, "AetherVol: pipeline compile failed", ne); return false; }
-        }
+    if (!g_ae.pipes[AeBakeWavelet] &&
+        !bs_metal_archive_library_pipelines(lib, bs_plume_library_digest(), "aether",
+                                            names, AePipeCount, 0.0, g_ae.pipes, err, cap)) {
+        return false;
     }
     NSUInteger w = (NSUInteger)box->grid.x, h = (NSUInteger)box->grid.y, d = (NSUInteger)box->grid.z;
     bool solChanged = false, fmChanged = false, majChanged = false, worleyChanged = false, waveChanged = false;

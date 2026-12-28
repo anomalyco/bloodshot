@@ -6,7 +6,9 @@
 
 #include <math.h>
 #include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 // Past this line only a BLOODSHOT_EXPORT function is visible outside the linked image (err_shared.h).
 #pragma GCC visibility push(hidden)
@@ -52,29 +54,25 @@ static NSUInteger g_lib_len[BS_LIB_CACHE_CAP];
 static NSUInteger g_lib_hash[BS_LIB_CACHE_CAP];
 static uint64_t g_lib_tick[BS_LIB_CACHE_CAP];
 static id<MTLLibrary> g_lib_val[BS_LIB_CACHE_CAP];
+static BsMetalDigest g_lib_digest[BS_LIB_CACHE_CAP];
+static bool g_lib_has_digest[BS_LIB_CACHE_CAP];
 static uint64_t g_lib_clock = 0u;
 
-id<MTLComputePipelineState> bs_metal_compile_pipeline(NSString *source, NSString *fn_name, char *err_buf, size_t err_cap) {
-    id<MTLDevice> dev = bs_metal_device();
-    if (!dev) {
-        bs_err_set(err_buf, err_cap, "MTLCreateSystemDefaultDevice returned nil");
-        return nil;
-    }
-    if (!source) {
-        bs_err_set(err_buf, err_cap, "nil Metal shader source");
-        return nil;
-    }
-    char what[160];
-    NSError *err = nil;
+static id<MTLLibrary> bs_metal_get_library(id<MTLDevice> dev, NSString *source,
+                                           BsMetalDigest *out_digest, double *out_lib_ms,
+                                           NSError **out_err) {
     id<MTLLibrary> lib = nil;
+    int slot = -1;
     const NSUInteger len = source.length;
     bool hashed = false;
     NSUInteger h = 0u;
+    if (out_lib_ms) *out_lib_ms = 0.0;
     pthread_mutex_lock(&g_lib_mu);
     for (int i = 0; i < BS_LIB_CACHE_CAP; ++i) {
         if (g_lib_dev[i] == dev && g_lib_source[i] == source) {
             g_lib_tick[i] = ++g_lib_clock;
             lib = g_lib_val[i];
+            slot = i;
             break;
         }
     }
@@ -92,6 +90,7 @@ id<MTLComputePipelineState> bs_metal_compile_pipeline(NSString *source, NSString
                 if (g_lib_hash[i] == h && [g_lib_source[i] isEqualToString:source]) {
                     g_lib_tick[i] = ++g_lib_clock;
                     lib = g_lib_val[i];
+                    slot = i;
                     break;
                 }
             }
@@ -101,7 +100,11 @@ id<MTLComputePipelineState> bs_metal_compile_pipeline(NSString *source, NSString
             }
         }
         if (!lib) {
-            lib = [dev newLibraryWithSource:source options:nil error:&err];
+            const bool measure = out_lib_ms && getenv("BLOODSHOT_GPU_INFO") != NULL;
+            const uint64_t t0 = measure ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0u;
+            lib = [dev newLibraryWithSource:source options:nil error:out_err];
+            if (measure && lib)
+                *out_lib_ms = (double)(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) * 1.0e-6;
             if (lib) {
                 if (!hashed) h = source.hash;
                 g_lib_dev[victim] = dev;
@@ -110,10 +113,35 @@ id<MTLComputePipelineState> bs_metal_compile_pipeline(NSString *source, NSString
                 g_lib_hash[victim] = h;
                 g_lib_tick[victim] = ++g_lib_clock;
                 g_lib_val[victim] = lib;
+                g_lib_has_digest[victim] = false;
+                slot = victim;
             }
         }
     }
+    if (lib && out_digest && slot >= 0) {
+        if (!g_lib_has_digest[slot]) {
+            g_lib_digest[slot] = bs_metal_library_digest(dev, nil, source);
+            g_lib_has_digest[slot] = true;
+        }
+        *out_digest = g_lib_digest[slot];
+    }
     pthread_mutex_unlock(&g_lib_mu);
+    return lib;
+}
+
+id<MTLComputePipelineState> bs_metal_compile_pipeline(NSString *source, NSString *fn_name, char *err_buf, size_t err_cap) {
+    id<MTLDevice> dev = bs_metal_device();
+    if (!dev) {
+        bs_err_set(err_buf, err_cap, "MTLCreateSystemDefaultDevice returned nil");
+        return nil;
+    }
+    if (!source) {
+        bs_err_set(err_buf, err_cap, "nil Metal shader source");
+        return nil;
+    }
+    char what[160];
+    NSError *err = nil;
+    id<MTLLibrary> lib = bs_metal_get_library(dev, source, NULL, NULL, &err);
     if (!lib) {
         snprintf(what, sizeof(what), "failed compiling the Metal library of %s", fn_name.UTF8String);
         bs_err_set_ns(err_buf, err_cap, what, err);
@@ -131,6 +159,34 @@ id<MTLComputePipelineState> bs_metal_compile_pipeline(NSString *source, NSString
         bs_err_set_ns(err_buf, err_cap, what, err);
     }
     return pipeline;
+}
+
+bool bs_metal_compile_pipelines(NSString *source,
+                                const char *kind,
+                                NSString *const *names,
+                                size_t count,
+                                id<MTLComputePipelineState> __strong *out,
+                                char *err_buf, size_t err_cap) {
+    id<MTLDevice> dev = bs_metal_device();
+    if (!dev) {
+        bs_err_set(err_buf, err_cap, "MTLCreateSystemDefaultDevice returned nil");
+        return false;
+    }
+    if (!source || !kind || !kind[0] || !names || !out || count == 0u) {
+        bs_err_set(err_buf, err_cap, "invalid Metal shader batch");
+        return false;
+    }
+    NSError *err = nil;
+    BsMetalDigest digest = {0, 0};
+    double lib_ms = 0.0;
+    id<MTLLibrary> lib = bs_metal_get_library(dev, source, &digest, &lib_ms, &err);
+    if (!lib) {
+        char what[160];
+        snprintf(what, sizeof(what), "failed compiling the %s Metal library", kind);
+        bs_err_set_ns(err_buf, err_cap, what, err);
+        return false;
+    }
+    return bs_metal_archive_library_pipelines(lib, digest, kind, names, count, lib_ms, out, err_buf, err_cap);
 }
 
 // Encoder requests left to fail on purpose on this thread (`bloodshot_gpu_fail_next_encoders`):

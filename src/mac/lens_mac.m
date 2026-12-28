@@ -365,9 +365,13 @@ static NSString *lens_msl(void) {
 }
 
 static bool lens_ensure_pipelines(void) {
-    if (!g_lens.warp) g_lens.warp = bs_metal_compile_pipeline(lens_msl(), @"lens_warp_coc", g_lens.err, sizeof(g_lens.err));
-    if (g_lens.warp && !g_lens.resolve) {
-        g_lens.resolve = bs_metal_compile_pipeline(lens_msl(), @"lens_bokeh_resolve", g_lens.err, sizeof(g_lens.err));
+    if (!g_lens.warp || !g_lens.resolve) {
+        static NSString *const names[2] = { @"lens_warp_coc", @"lens_bokeh_resolve" };
+        id<MTLComputePipelineState> built[2] = { nil, nil };
+        if (!bs_metal_compile_pipelines(lens_msl(), "lens", names, 2, built, g_lens.err, sizeof(g_lens.err)))
+            return false;
+        g_lens.warp = built[0];
+        g_lens.resolve = built[1];
     }
     return g_lens.warp && g_lens.resolve && bs_metal_queue();
 }

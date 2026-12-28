@@ -48,15 +48,15 @@ static bool prepare(char *err, size_t cap) {
         if (kernels[CheckMesh]) return true;
         NSString *source = [@[bs_sparse_bricks_msl(), bs_embed_msl(bins,sizeof bins),
                               bs_embed_msl(surface,sizeof surface)] componentsJoinedByString:@"\n"];
+        id<MTLComputePipelineState> built[KernelCount] = { nil };
+        if (!bs_metal_compile_pipelines(source,"liquid-surface",names,KernelCount,built,err,cap)) return false;
         for (int k = 0; k < KernelCount; ++k) {
-            id<MTLComputePipelineState> p = bs_metal_compile_pipeline(source,names[k],err,cap);
-            if (!p) return false;
-            if (p.maxTotalThreadsPerThreadgroup < 256 || p.threadExecutionWidth != 32) {
+            if (built[k].maxTotalThreadsPerThreadgroup < 256 || built[k].threadExecutionWidth != 32) {
                 bs_err_set(err,cap,"Liquid surfacing requires 32-wide SIMD and 256 threads per group");
                 return false;
             }
-            kernels[k] = p;
         }
+        for (int k = 0; k < KernelCount; ++k) kernels[k] = built[k];
     }
     return true;
 }

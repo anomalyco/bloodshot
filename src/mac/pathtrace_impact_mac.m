@@ -34,15 +34,15 @@ static bool pipelines(char *err, size_t cap) {
                          bs_embed_msl(sampling, sizeof(sampling)),
                          bs_embed_msl(impact, sizeof(impact)),
                          bs_embed_msl(impact_solve, sizeof(impact_solve))];
+        id<MTLComputePipelineState> built[BsImpactPassCount] = { nil };
+        if (!bs_metal_compile_pipelines(src, "impact", names, BsImpactPassCount, built, err, cap)) return false;
         for (int i = 0; i < BsImpactPassCount; ++i) {
-            id<MTLComputePipelineState> ps = bs_metal_compile_pipeline(src, names[i], err, cap);
-            if (!ps) return false;
-            if (ps.maxTotalThreadsPerThreadgroup < 256) {
+            if (built[i].maxTotalThreadsPerThreadgroup < 256) {
                 bs_err_set(err, cap, "Impact requires 256 threads per group");
                 return false;
             }
-            pipe_im[i] = ps;
         }
+        for (int i = 0; i < BsImpactPassCount; ++i) pipe_im[i] = built[i];
     }
     return true;
 }

@@ -174,14 +174,10 @@ bool bs_aether_r5_init(id<MTLLibrary> lib, const BsFireBox *box, char *err, size
         @"ae_r5_init", @"ae_r5_gather", @"ae_r5_setup", @"ae_r5_coef_down", @"ae_r5_smooth",
         @"ae_r5_restrict", @"ae_r5_prolong", @"ae_r5_pack_ord", @"ae_r5_pack_full"
     };
-    if (!g_r5[R5PackFull]) {
-        for (int i = 0; i < R5Count; ++i) {
-            id<MTLFunction> fn = [lib newFunctionWithName:names[i]];
-            if (!fn) { bs_err_set(err, cap, "AetherVol R5: missing Metal kernel"); return false; }
-            NSError *ne = nil;
-            g_r5[i] = [lib.device newComputePipelineStateWithFunction:fn error:&ne];
-            if (!g_r5[i]) { bs_err_set_ns(err, cap, "AetherVol R5: pipeline compile failed", ne); return false; }
-        }
+    if (!g_r5[R5PackFull] &&
+        !bs_metal_archive_library_pipelines(lib, bs_plume_library_digest(), "aether-r5",
+                                            names, R5Count, 0.0, g_r5, err, cap)) {
+        return false;
     }
     NSUInteger lw = ((NSUInteger)box->grid.x + 1) >> 1;
     NSUInteger lh = ((NSUInteger)box->grid.y + 1) >> 1;

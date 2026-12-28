@@ -66,11 +66,11 @@ static inline bool bs_cache_mkdir_p(const char *dir) {
     for (char *p = buf + 1; *p != '\0'; ++p) {
         if (*p == '/' && p[-1] != '/') {
             *p = '\0';
-            if (mkdir(buf, 0755) != 0 && errno != EEXIST) return false;
+            if (mkdir(buf, 0700) != 0 && errno != EEXIST) return false;
             *p = '/';
         }
     }
-    if (mkdir(buf, 0755) != 0 && errno != EEXIST) return false;
+    if (mkdir(buf, 0700) != 0 && errno != EEXIST) return false;
     return stat(buf, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
@@ -175,7 +175,7 @@ static inline void bs_cache_write(const char *kind, uint64_t magic, uint64_t ver
                       dir, kind, (unsigned long long)device_id, (unsigned long long)source_hash,
                       (long)getpid(), (unsigned long long)++seq, (unsigned)arc4random());
     if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return;
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (fd < 0) return;
     BsCacheHeader hdr = {
         .magic = magic,

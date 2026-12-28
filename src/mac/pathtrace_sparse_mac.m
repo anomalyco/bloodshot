@@ -65,15 +65,15 @@ static bool sp_pipes(SparseVariant variant, char *err, size_t cap) {
     NSString *src = sp_msl();
     if (variant == LiquidGrid) src = [@"#define BS_D3_LIQUID 1\n" stringByAppendingString:src];
     if (variant == ImpactGrid) src = [@"#define BS_D3_IMPACT 1\n" stringByAppendingString:src];
+    id<MTLComputePipelineState> built[SpKCount] = { nil };
+    if (!bs_metal_compile_pipelines(src, "sparse", names, SpKCount, built, err, cap)) return false;
     for (int i = 0; i < SpKCount; ++i) {
-        id<MTLComputePipelineState> ps = bs_metal_compile_pipeline(src, names[i], err, cap);
-        if (!ps) return false;
-        if (ps.maxTotalThreadsPerThreadgroup < 256) {
+        if (built[i].maxTotalThreadsPerThreadgroup < 256) {
             bs_err_set(err, cap, "AetherVol D3: a sparse kernel cannot run 256 threads per brick");
             return false;
         }
-        g_sp[variant][i] = ps;
     }
+    for (int i = 0; i < SpKCount; ++i) g_sp[variant][i] = built[i];
     return true;
 }
 

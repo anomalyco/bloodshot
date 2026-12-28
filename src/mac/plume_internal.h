@@ -84,6 +84,7 @@ bool bs_aether_clear_fuel(id<MTLCommandBuffer> cb,id<MTLTexture> field,char *err
 bool bs_impact_light_field(id<MTLCommandBuffer> cb, const BsFireBox *box, float age, float diameter,
                            id<MTLTexture> field, char *err, size_t cap);
 NSString *bs_aether_vol_msl(void);
+BsMetalDigest bs_plume_library_digest(void);
 void bs_aether_forget(void);
 void bs_aether_forget_slot(unsigned slot);
 void bs_aether_select_slot(unsigned slot);
