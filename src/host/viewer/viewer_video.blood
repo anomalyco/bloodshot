@@ -1,0 +1,133 @@
+/// Stateful, picture-only video decoder adapter for `bloodshot.viewer`.
+/// Wraps `VideoSource` with its exact presentation-timestamp index and caches the last decoded
+/// frame ordinal so unchanged redraws skip redundant decoding and GPU texture uploads.
+namespace bloodshot
+
+priv struct VideoViewer {
+    priv loaded: bool = false
+    priv path: str = ""
+    priv source: Option<VideoSource> = .None
+    priv starts_ns: Vec<u64> = []
+    priv bgra: buf<u8> = std.buf.filled<u8>(1, 0u8)
+    priv last_frame: Option<u64> = .None
+    priv decode_count: u64 = 0
+    priv width: u32 = 0u32
+    priv height: u32 = 0u32
+    priv fps: u32 = 60u32
+    priv total_frames: u64 = 0
+    priv duration_ns: u64 = 0
+}
+
+priv fn video_viewer_new() -> VideoViewer { VideoViewer {} }
+
+/// Rounds a rational frame rate into `Fps`'s valid `1..=240` range, falling back to 60.
+priv fn video_viewer_fps(fps_num: u64, fps_den: u64) -> u32 {
+    if fps_num == 0 || fps_den == 0 { return 60u32 }
+    let rate = fps_num.to_f64() / fps_den.to_f64()
+    if !std.f64.is_finite(rate) || !(rate > 0.0) { return 60u32 }
+    let rounded = std.f64.floor(rate + 0.5)
+    if rounded < 1.0 { 1u32 } else if rounded > 240.0 { 240u32 } else { rounded.to_u32() }
+}
+
+/// Consumes a `VideoViewer` and closes any open `VideoSource`.
+priv fn video_viewer_close(move viewer: VideoViewer) needs { Host } {
+    let VideoViewer { source, .. } = move viewer
+    match move source {
+        .Some(src) => src.close()
+        .None => ()
+    }
+}
+
+/// Closes any open `VideoSource` and resets cached metadata and frame state.
+priv fn video_viewer_clear(mut viewer: VideoViewer) needs { Host } {
+    let old = move viewer.source
+    viewer.source = .None
+    viewer.loaded = false
+    viewer.path = ""
+    viewer.starts_ns.clear()
+    viewer.last_frame = .None
+    viewer.width = 0u32
+    viewer.height = 0u32
+    viewer.fps = 60u32
+    viewer.total_frames = 0
+    viewer.duration_ns = 0
+    match move old {
+        .Some(src) => src.close()
+        .None => ()
+    }
+}
+
+/// Opens `path` via `VideoSource`, closing any previously open handle first.
+priv fn video_viewer_load(mut viewer: VideoViewer, path: str) needs { Host } fails { Error } {
+    video_viewer_clear(mut viewer)
+    let video = VideoSource.open(path)?
+    let info = video.info
+    if info.width == 0u32 || info.height == 0u32 || info.frame_count == 0 {
+        video.close()
+        fail err(ErrorKind.Io, "video '$path' has no decodable frames")
+    }
+    let n = info.frame_count
+    let starts = Vec.filled<u64>(n, 0)
+    let starts_slice = starts.slice_mut(0, n)
+    let got = Host.video_starts(video.handle, mut starts_slice)
+    if got != n {
+        video.close()
+        fail err(ErrorKind.Io, host_err_text(HostErrorChannel.Media, "cannot read frame timestamps for '$path'"))
+    }
+    viewer.loaded = true
+    viewer.path = path.clone()
+    let prev = move viewer.source
+    viewer.source = .Some(move video)
+    match move prev {
+        .Some(old) => old.close()
+        .None => ()
+    }
+    viewer.starts_ns = move starts
+    viewer.last_frame = .None
+    viewer.width = info.width
+    viewer.height = info.height
+    viewer.fps = video_viewer_fps(info.fps_num, info.fps_den)
+    viewer.total_frames = n
+    viewer.duration_ns = info.duration_ns
+}
+
+/// Decodes `frame` (clamped to `0..total_frames`) into tight RGBA8 `dst_rgba`.
+/// Returns `true` when `dst_rgba` was updated, or `false` when the requested frame is already cached.
+priv fn video_viewer_decode(
+    mut viewer: VideoViewer, frame: u64, force: bool, mut dst_rgba: Vec<u8>,
+) -> bool needs { Host } fails { Error } {
+    if !viewer.loaded || viewer.total_frames == 0 || viewer.width == 0u32 || viewer.height == 0u32 {
+        fail err(ErrorKind.Host, "no video loaded")
+    }
+    let clamped = player_clamp_frame(frame, viewer.total_frames)
+    let total_bytes = viewer.width.to_u64() * viewer.height.to_u64() * 4
+    if !force && viewer.last_frame == .Some(clamped) && dst_rgba.len() == total_bytes {
+        return false
+    }
+    if std.buf.len<u8>(viewer.bgra) < total_bytes {
+        viewer.bgra = std.buf.filled<u8>(total_bytes, 0u8)
+    }
+    if dst_rgba.len() != total_bytes {
+        dst_rgba = Vec.filled(total_bytes, 255u8)
+    }
+    let t_ns = viewer.starts_ns[clamped]
+    let src_opt = move viewer.source
+    viewer.source = .None
+    let .Some(src) = move src_opt else { fail err(ErrorKind.Host, "no video loaded") }
+    let res: Option<Error> = try {
+        let out_sl = std.buf.slice_mut<u8>(mut viewer.bgra, 0, total_bytes)
+        let _ = src.frame_bgra(t_ns, mut out_sl)?
+        .None
+    } catch { e => .Some(e) }
+    let prev = move viewer.source
+    viewer.source = .Some(move src)
+    match move prev {
+        .Some(old) => old.close()
+        .None => ()
+    }
+    if res is .Some(e) { fail e }
+    viewer_swizzle(std.buf.slice<u8>(viewer.bgra, 0, total_bytes), mut dst_rgba)
+    viewer.last_frame = .Some(clamped)
+    viewer.decode_count += 1
+    true
+}
