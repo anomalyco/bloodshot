@@ -120,7 +120,7 @@ typedef struct {
   // Emitter ids grow from the start of lights, mist ids from the end.
   uint32_t count,*lights,light_count,mists;
   float contact_range,contact_loss;
-  V4 fog0,fog1;
+  V4 fog0,fog1,fog3,fog4,air0,air1;
   float fog_sun_inscatter,fog_anisotropy;
   Tree tree;
   bool panes,glass,dispersion,stellar,softboxes,nested_prio,med_analytic,med_tlas_nulls,alpha,holdout,reveal;

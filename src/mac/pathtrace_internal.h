@@ -104,6 +104,18 @@ typedef struct {
 } BsSpheres;
 
 typedef struct {
+    simd_float4 fog0;    // density, height_falloff, base_y, start_m
+    simd_float4 fog1;    // color.rgb, max_opacity
+    simd_float4 fog2;    // sun_inscatter, anisotropy, filter_glossy, caustic_cell
+    simd_float4 pupil;   // barrel clip, inverse squeeze, focal plane slopes (right, up)
+    simd_float4 fog3;    // sky_distance_m, sky_blend, variation, frequency
+    simd_float4 fog4;    // time_s, loop_hz, 0, 0
+    simd_float4 air0;    // lobe_g, lobe_weight, height_falloff, base_y
+    simd_float4 air1;    // loop_hz, firefly_limit (0 = off), 0, 0
+} BsTraceExtra;
+static_assert(sizeof(BsTraceExtra) == 128, "TraceExtra ABI");
+
+typedef struct {
     id<MTLBuffer> objects, descriptors, transforms, distribution, lightTree;
     id<MTLTexture> environment, plume, soot, sootDir, majorant, r5Ord, r5Lut;
     simd_float3 domeMean, domeUpper; // full sphere and upper hemisphere radiance
@@ -132,12 +144,7 @@ typedef struct {
     float coverageFilter;
     simd_float4 localLight;  // contact range, strength, first mist slot, mist count
     simd_float2 denoisePhi;
-    struct {
-        simd_float4 fog0;    // density, height_falloff, base_y, start_m
-        simd_float4 fog1;    // color.rgb, max_opacity
-        simd_float4 fog2;    // sun_inscatter, anisotropy, filter_glossy, caustic_cell
-        simd_float4 pupil;   // barrel clip, inverse squeeze, focal plane slopes (right, up)
-    } extra;
+    BsTraceExtra extra;
     simd_float4 causticCaster; // xyz = dielectric caster sphere center, w = radius (0 if none)
     simd_float3 sceneMin, sceneMax; // shadow-casting scene AABB (for directional-sun photons)
     float camera[BsCameraFloats];

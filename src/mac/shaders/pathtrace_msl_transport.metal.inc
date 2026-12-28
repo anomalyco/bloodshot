@@ -184,7 +184,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         if (write_primary && primary && !surfDepth) {
             float seg=hit.instance_id==~0u ? 1e30f : hit.distance;
             eyeRay.distance=hit.instance_id==~0u ? 1e30f : aired+hit.distance;
-            float tr=transmittance(cam,r.origin,r.direction,seg,airKey);
+            float tr=air_transmittance_ext(cam,extra,r.origin,r.direction,seg,airKey);
             eyeRay.transmission=!depth ? tr : eyeRay.transmission*tr;
         }
         float4 volHit = float4(0.0f);
@@ -259,7 +259,9 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
 #endif
         if (write_transmittance && primary && !surfDepth && mask==1u) eye.transmittance=weight;
         if (hit.instance_id==~0u && !preScatter) {
-            eval_ray_miss(bank,objects,cam,env,cdf,r,sky,backdrop,terminal,primary,surfDepth,inside,mask,
+            veil_miss(extra,objects,cam,env,cdf,r,hazy,terminal,fogPath,inside,mask,aired,fogDist,
+                      weight,result,eye,eyeRay,fogOp,lg);
+            eval_ray_miss(bank,objects,cam,extra,env,cdf,r,sky,backdrop,terminal,primary,surfDepth,inside,mask,
                           last_pdf,receiver,caustic,airKey,weight,diffuse_part,result,eye,lg);
             break;
         }
@@ -348,7 +350,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 BS_PATH_CONTINUE;
             }
             if (has_glass && guideChain && any(sigma_a>0.f)) guideTint*=exp(-sigma_a*hit.distance);
-        } else if (surfDepth) weight*=transmittance(cam,r.origin,r.direction,hit.distance,airKey);
+        } else if (surfDepth) weight*=air_transmittance_ext(cam,extra,r.origin,r.direction,hit.distance,airKey);
         device const Object &o=objects[hit.instance_id];
         float3 pos=r.origin+hit.distance*r.direction;
 #if SPECIALIZE
@@ -408,10 +410,10 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
 #endif
         // The haze runs from the lens across open-air volumes, then continues across exterior glass/mirror legs.
         if (hazy) {
-            veil(extra,objects,uint(cam.limits.y),r,aired,hit.distance,mask==1u,weight,result,eye,eyeRay,0.f,fogOp,true,lg);
+            veil_env(extra,objects,cam,env,cdf,r,aired,hit.distance,mask==1u,weight,result,eye,eyeRay,0.f,fogOp,true,lg);
             fogDist=aired+hit.distance;
         } else if (has_local_light && extra.fog0.x>0.f && !terminal && fogPath && inside<0) {
-            veil(extra,objects,uint(cam.limits.y),r,0.f,hit.distance,false,weight,result,eye,eyeRay,fogDist,fogOp,false,lg);
+            veil_env(extra,objects,cam,env,cdf,r,0.f,hit.distance,false,weight,result,eye,eyeRay,fogDist,fogOp,false,lg);
             fogDist+=hit.distance;
         }
         // Angle-dependent unscattered sheer-cloth gap transmission T_delta(theta, phi).

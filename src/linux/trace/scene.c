@@ -186,14 +186,16 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
       if (pose && q[BS_DRAW_MOTION_SLOT]) return "cannot combine sampled and moving poses";
       Material m;
       memcpy(&m,q,sizeof m);
+      Material mv=m;
+      if (m.finish.w==BS_DRAW_FOG) mv.media=mv.scatter=mv.fuzz=mv.surface=(V4){0};
       char why[256];
-      if (!pt_material_validate(&m, why, sizeof why)) {
+      if (!pt_material_validate(&mv, why, sizeof why)) {
         static _Thread_local char msg[384];
         unsigned obj = (k - CameraWords) / DrawWords;
         snprintf(msg, sizeof msg, "invalid Scene3D material, image or beam (object %u: %s)", obj, why);
         return msg;
       }
-      if ((err=pt_bind(s->maps,&m,age==0))) return err;
+      if ((err=pt_bind(s->maps,&mv,age==0))) return err;
       if (!m.finish.w && !integer(m.close_x.w,0,4)) return "invalid Scene3D fire material";
       if (!m.finish.w && m.close_x.w==4 && (s->bank.meshes[(unsigned)q[BS_DRAW_MESH_SLOT]].span.count&PaintBit))
         return "Scene3D burning foliage requires unpainted blades";
@@ -202,9 +204,22 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
         contact=true;
       }
       if (m.finish.w==BS_DRAW_FOG) {
-        if (fog || m.cone.x<0 || m.cone.y<0 || m.cone.w<0 || m.lamp.x<0 ||
-            m.lamp.w!=sat(m.lamp.w) || !(fabsf(m.detail.z)<1) || !nonnegative(m.emit.xyz))
+        float sky_dist=q[BS_FOG_SKY_DISTANCE_M],sky_blend=q[BS_FOG_SKY_BLEND];
+        float fog_var=q[BS_FOG_VARIATION],fog_freq=q[BS_FOG_FREQUENCY];
+        float fog_time=q[BS_FOG_TIME_S],fog_loop=q[BS_FOG_LOOP_HZ];
+        if (fog || !(m.cone.x>=0) || !(m.cone.y>=0) || !isfinite(m.cone.z) || !(m.cone.w>=0) || !(m.lamp.x>=0) ||
+            m.lamp.w!=sat(m.lamp.w) || !(fabsf(m.detail.z)<1) || !nonnegative(m.emit.xyz) ||
+            !isfinite(sky_dist) || sky_dist<0 || !isfinite(sky_blend) || sky_blend<0 || sky_blend>1 ||
+            !isfinite(fog_var) || fog_var<0 || fog_var>1 || !isfinite(fog_freq) || fog_freq<=0 ||
+            !isfinite(fog_time) || !isfinite(fog_loop) || fog_loop<0)
           return "invalid Scene3D fog settings";
+        float lobe_g=q[BS_FOG_AIR_LOBE_G],lobe_w=q[BS_FOG_AIR_LOBE_WEIGHT];
+        float air_fall=q[BS_FOG_AIR_HEIGHT_FALLOFF],air_base=q[BS_FOG_AIR_BASE_Y];
+        float air_loop=q[BS_FOG_AIR_LOOP_HZ],air_firefly=q[BS_FOG_AIR_FIREFLY];
+        if (!isfinite(lobe_g) || fabsf(lobe_g)>=1 || !isfinite(lobe_w) || lobe_w<0 || lobe_w>1 ||
+            !isfinite(air_fall) || air_fall<0 || !isfinite(air_base) ||
+            !isfinite(air_loop) || air_loop<0 || !isfinite(air_firefly) || air_firefly<0)
+          return "invalid Scene3D air settings";
         fog=true;
       }
       if (m.finish.w==BS_DRAW_BURST_JET) {
@@ -270,7 +285,7 @@ static Box box_transform(Box b,Pose p) {
 }
 const char *pt_world(World *w,Scene *s,const float *c) {
   uint32_t count=(s->stride-CameraWords)/DrawWords;
-  *w=(World){.bank=&s->bank,.maps=s->maps,.c=c,.count=count,.reveal=s->reveal.mode!=0u};
+  *w=(World){.bank=&s->bank,.maps=s->maps,.c=c,.count=count,.fog3=(V4){0.f,0.f,0.f,0.02f},.reveal=s->reveal.mode!=0u};
   // Jitter already integrates a film pixel. Prefilter the remaining
   // stratum (two samples per axis), not another whole film pixel per ray.
   // The angular pitch multiplies forward depth, not slant distance. Keep
@@ -315,6 +330,10 @@ const char *pt_world(World *w,Scene *s,const float *c) {
       w->fog1=(V4){m->emit.x,m->emit.y,m->emit.z,m->lamp.w};
       w->fog_sun_inscatter=m->lamp.x;
       w->fog_anisotropy=m->detail.z;
+      w->fog3=m->media;
+      w->fog4=(V4){m->scatter.x,m->scatter.y,0.f,0.f};
+      w->air0=m->fuzz;
+      w->air1=(V4){m->surface.x,m->surface.y,0.f,0.f};
     }
     if (kind==BS_DRAW_INSTANCE && !((uint32_t)m->origin.w&1u)) hidden=true;
     o->mask=field ? 0 : kind==BS_DRAW_BOUNCE_CARD ? scrim_bit(m) : hidden ? Shadow|Indirect : Primary|Shadow|Indirect;

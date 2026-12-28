@@ -83,6 +83,9 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   if (w->alpha) return "Scene3D alpha_map is unsupported on wgpu";
   if (w->holdout) return "Scene3D holdout is unsupported on wgpu";
   if (w->reveal) return "Scene3D PassReveal3D is unsupported on wgpu";
+  if (w->fog3.x>0.f || w->fog3.y>0.f || w->fog3.z>0.f ||
+      w->air0.y>0.f || w->air0.z>0.f || w->air1.x>0.f || w->air1.y>0.f)
+    return "Scene3D extended Fog and Air3D fields are unsupported on wgpu";
   if (w->dome && w->c[BS_CAM_HDRI_SOURCE]>0.f &&
       w->c[BS_CAM_HDRI_SOURCE]!=floorf(w->c[BS_CAM_HDRI_SOURCE]))
     return "Scene3D Environment3D.linear_filter is unsupported on wgpu";

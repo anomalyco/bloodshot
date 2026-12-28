@@ -290,7 +290,7 @@ static id<MTLCommandBuffer> trace_strips(id<MTLCommandBuffer> cb, Accel tree, Bs
     const bool tiled = cols<rw || rows<rh;
     const char *syncEnv = getenv("BLOODSHOT_SYNC_STRIPS");
     auto traceExtra = frame->extra;
-    static_assert(sizeof(traceExtra) == 64, "TraceExtra ABI");
+    static_assert(sizeof(traceExtra) == 128, "TraceExtra ABI");
     float filterGlossy = frame->extra.fog2.z;
     if (!volume && !bs_trace_filter_glossy_env(&filterGlossy, err, cap)) return nil;
     traceExtra.fog2.z = filterGlossy;
@@ -359,6 +359,7 @@ static id<MTLCommandBuffer> trace_strips(id<MTLCommandBuffer> cb, Accel tree, Bs
         simd_uint2 start=simd_make_uint2(x,y);
         [ce setBytes:&start length:sizeof(start) atIndex:8];
         if (volume) {
+            [ce setBytes:&traceExtra length:sizeof(traceExtra) atIndex:13];
             [ce setBytes:&frame->localLight length:sizeof(frame->localLight) atIndex:15];
             [ce setTexture:guide atIndex:0];
             [ce setTexture:dst atIndex:1];

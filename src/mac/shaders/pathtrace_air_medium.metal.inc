@@ -113,6 +113,95 @@ float transmittance(constant Camera &cam,float3 p,float3 d,float length,uint2 se
     uint taps=uint(clamp(ceil(min(dist*cam.dust.z,22*tau*max(cam.dust.y,cam.extent.w))),2.f,8.f));
     return air_segment(cam,p,d,dist,seed,taps);
 }
+inline float air_billow_fbm(float3 q, float t) {
+    float3 b=billow(q,t);
+    return .59f*plasma_noise(b)+.275f*plasma_noise(b*2.71f)+.135f*plasma_noise(b*6.31f);
+}
+// Variance-preserving two-phase periodic crossfade weights and phase times: (t0, t1, w0, w1).
+inline float4 loop_phase_weights(float time_s, float loop_hz) {
+    float period=1.f/loop_hz;
+    float x=time_s*loop_hz;
+    float u0=x-floor(x);
+    float u1=u0+0.5f;
+    u1-=floor(u1);
+    float s=sin(pi*u0);
+    float w0=s*s, w1=1.f-w0;
+    return float4(u0*period,u1*period,w0,w1);
+}
+inline float air_density_ext(constant Camera &cam,constant TraceExtra &extra,float3 p) {
+    if (extra.air0.z==0.f && extra.air1.x==0.f) return density(cam,p);
+    float fade=1.f;
+    if (cam.aerosol.w>0 && cam.extent.w>0) {
+        float3 rim=1-abs(p-cam.aerosol.xyz)/cam.extent.xyz;
+        float3 f=smoothstep(float3(0),float3(cam.extent.w),rim);
+        fade=f.x*f.y*f.z;
+    }
+    if (extra.air0.z>0.f) {
+        float e=-extra.air0.z*max(0.f,p.y-extra.air0.w);
+        if (e<-80.f) return 0.f;
+        fade*=exp(e);
+    }
+    if (cam.dust.y==0 || fade<=0.f) return fade;
+    float3 q=p*cam.dust.z;
+    float f;
+    if (extra.air1.x>0.f) {
+        float4 lp=loop_phase_weights(cam.dust.w,extra.air1.x);
+        float n0=air_billow_fbm(q,lp.x);
+        float n1=air_billow_fbm(q+float3(17.3f,5.7f,-11.9f),lp.y);
+        f=saturate(0.5f+(lp.z*(n0-0.5f)+lp.w*(n1-0.5f))/sqrt(lp.z*lp.z+lp.w*lp.w));
+    } else {
+        f=air_billow_fbm(q,cam.dust.w);
+    }
+    float smoke=.20f+1.40f*smoothstep(.26f,.73f,f)+.42f*exp(-abs(f-.49f)*24);
+    return fade*mix(1.f,smoke,cam.dust.y);
+}
+inline float air_exp_above_mean(float k,float a,float b) {
+    float u0=-k*a, u1=-k*b;
+    float um=max(u0,u1);
+    if (um<-80.f) return 0.f;
+    float du=abs(u0-u1);
+    float phi=du<1e-4f ? (1.f-0.5f*du+du*du*(1.f/6.f)) : ((1.f-exp(-min(du,80.f)))/du);
+    return exp(um)*phi;
+}
+inline float air_height_mean(float k,float y0,float y1) {
+    if (y0<=0.f && y1<=0.f) return 1.f;
+    if (y0>=0.f && y1>=0.f) return air_exp_above_mean(k,y0,y1);
+    float s=-y0/(y1-y0);
+    if (y0<0.f) return s+(1.f-s)*air_exp_above_mean(k,0.f,y1);
+    return s*air_exp_above_mean(k,y0,0.f)+(1.f-s);
+}
+float air_segment_ext(constant Camera &cam,constant TraceExtra &extra,float3 p,float3 d,float length,uint2 seed,uint taps) {
+    if (extra.air0.z==0.f && extra.air1.x==0.f && extra.air1.y==0.f)
+        return air_segment(cam,p,d,length,seed,taps);
+    if (cam.aerosol.w>0) {
+        float2 interval=air_chord(cam,p,d,length);
+        p+=d*interval.x;
+        length=interval.y-interval.x;
+    }
+    if (length<=0) return 1;
+    float tau=(cam.air.x+cam.air.y)*length;
+    if (tau<=0) return 1;
+    if (!cam.dust.y && !(cam.aerosol.w>0 && cam.extent.w>0)) {
+        if (extra.air0.z>0.f)
+            tau*=air_height_mean(extra.air0.z,p.y-extra.air0.w,p.y+d.y*length-extra.air0.w);
+        return exp(-max(0.f,tau));
+    }
+    uint M=max(taps,8u);
+    float u=extra.air1.y>0.f ? 0.5f : uniform01(seed.x);
+    float sum=0.f;
+    [[unroll(1)]] for (uint i=0;i<M;++i)
+        sum+=air_density_ext(cam,extra,p+d*(length*((float(i)+u)/float(M))));
+    return exp(-max(0.f,tau*(sum/float(M))));
+}
+float air_transmittance_ext(constant Camera &cam,constant TraceExtra &extra,float3 p,float3 d,float length,uint2 seed) {
+    if (!has_volumetrics || cam.air.x+cam.air.y==0) return 1;
+    if (extra.air0.z==0.f && extra.air1.x==0.f && extra.air1.y==0.f)
+        return transmittance(cam,p,d,length,seed);
+    float dist=min(length,cam.air.w);
+    float tau=dist*(cam.air.x+cam.air.y);
+    uint taps=uint(clamp(ceil(min(dist*cam.dust.z,22*tau*max(cam.dust.y,cam.extent.w))),2.f,8.f));
+    return air_segment_ext(cam,extra,p,d,dist,seed,taps);
+}
 // Backtrace a folded sheet in the local frame of a puff. Each planar
 // shear and each radius-dependent rotation has unit Jacobian. The three
 // neighbouring folds fan apart at the tip and wind around a vortex pair.
@@ -190,36 +279,113 @@ inline float volume_exclude_mask(constant float4 *excl,uint count,float3 p) {
     }
     return m;
 }
+inline float2 fog_fbm_eval(float3 q, float t, float foot) {
+    float3 d = q + float3(0.085f, -0.008f, 0.032f) * t;
+    d += 0.46f * (sin(d.zxy * 1.15f + float3(0.04f, -0.03f, 0.025f) * t) + 0.5f * cos(d.yzx * 1.9f - 0.03f * t));
+    float vis0 = 1.f - smoothstep(0.55f, 1.65f, foot);
+    float vis1 = 1.f - smoothstep(0.55f, 1.65f, foot * 2.13f);
+    float vis2 = 1.f - smoothstep(0.55f, 1.65f, foot * 4.37f);
+    float o0 = vis0 > 0.f ? mix(0.5f, plasma_noise(d), vis0) : 0.5f;
+    float o1 = vis1 > 0.f ? mix(0.5f, plasma_noise(d * 2.13f), vis1) : 0.5f;
+    float o2 = vis2 > 0.f ? mix(0.5f, plasma_noise(d * 4.37f), vis2) : 0.5f;
+    float ab0 = vis0 > 0.f ? mix(0.5f, plasma_noise(d + float3(0.f, 0.62f, 0.f)), vis0) : 0.5f;
+    float ab1 = vis1 > 0.f ? mix(0.5f, plasma_noise(d * 2.13f + float3(0.f, 0.85f, 0.f)), vis1) : 0.5f;
+    float above = 0.68f * ab0 + 0.32f * ab1;
+    return float2(0.56f * o0 + 0.29f * o1 + 0.15f * o2, above);
+}
+inline float2 fog_fbm(float3 q, float time_s, float loop_hz, float foot) {
+    if (loop_hz <= 0.f) return fog_fbm_eval(q, time_s, foot);
+    float4 lp = loop_phase_weights(time_s, loop_hz);
+    float2 n0 = fog_fbm_eval(q, lp.x, foot);
+    float2 n1 = fog_fbm_eval(q + float3(17.3f, 5.7f, -11.9f), lp.y, foot);
+    float inv = 1.f / sqrt(lp.z * lp.z + lp.w * lp.w);
+    return saturate(0.5f + (lp.z * (n0 - 0.5f) + lp.w * (n1 - 0.5f)) * inv);
+}
+inline float fog_analytic_tau(float density, float falloff, float baseY, float3 origin, float3 dir, float ta, float tb) {
+    float len = tb - ta;
+    if (falloff <= 0.f) return density * len;
+    float u0 = -falloff * (origin.y + ta * dir.y - baseY);
+    float u1 = -falloff * (origin.y + tb * dir.y - baseY);
+    float um = max(u0, u1);
+    if (um < -80.f) return 0.f;
+    float du = abs(u0 - u1);
+    float phi = du < 1e-4f ? (1.f - 0.5f * du + du * du * (1.f / 6.f)) : ((1.f - exp(-min(du, 80.f))) / du);
+    return um > 80.f ? 1e30f : (density * len * exp(um) * phi);
+}
 // Closed-form exponential + height-falloff distance fog along [max(0, start_m - priorDist), tHit].
 // Uses max(u0, u1) and du = |u0 - u1| >= 0 so exp(-du) never overflows in either direction.
 float3 analytic_fog(constant TraceExtra &extra, device const Object *objects, uint lightCount,
                     float3 origin, float3 dir, float tHit, thread float &opacity,
-                    float priorDist = 0.f, float priorOp = 0.f) {
+                    float priorDist = 0.f, float priorOp = 0.f,
+                    float3 skyHaze = float3(0.f), float skyBlend = 0.f) {
     opacity = 0.f;
     float density = extra.fog0.x, falloff = extra.fog0.y, baseY = extra.fog0.z, t0 = max(0.f, extra.fog0.w - priorDist);
     float maxOp = extra.fog1.w;
     if (density <= 0.f || maxOp <= 0.f || priorOp >= maxOp || tHit <= t0) return float3(0.f);
-    float len = tHit - t0;
-    float tau;
-    if (falloff <= 0.f) {
-        tau = density * len;
+    float variation = extra.fog3.z;
+    float raw, meanShade = 1.f;
+    if (variation <= 0.f) {
+        float len = tHit - t0;
+        float tau;
+        if (falloff <= 0.f) {
+            tau = density * len;
+        } else {
+            float y0 = origin.y + t0 * dir.y;
+            float y1 = origin.y + tHit * dir.y;
+            float u0 = -falloff * (y0 - baseY);
+            float u1 = -falloff * (y1 - baseY);
+            float um = max(u0, u1);
+            if (um < -80.f) return float3(0.f);
+            float du = abs(u0 - u1);
+            float phi = du < 1e-4f ? (1.f - 0.5f * du + du * du * (1.f / 6.f)) : ((1.f - exp(-min(du, 80.f))) / du);
+            tau = um > 80.f ? 1e30f : (density * len * exp(um) * phi);
+        }
+        raw = tau > 80.f ? 1.f : (1.f - exp(-max(0.f, tau)));
     } else {
-        float y0 = origin.y + t0 * dir.y;
-        float y1 = origin.y + tHit * dir.y;
-        float u0 = -falloff * (y0 - baseY);
-        float u1 = -falloff * (y1 - baseY);
-        float um = max(u0, u1);
-        if (um < -80.f) return float3(0.f);
-        float du = abs(u0 - u1);
-        float phi = du < 1e-4f ? (1.f - 0.5f * du + du * du * (1.f / 6.f)) : ((1.f - exp(-min(du, 80.f))) / du);
-        tau = um > 80.f ? 1e30f : (density * len * exp(um) * phi);
+        if (falloff > 0.f) {
+            float u0 = -falloff * (origin.y + t0 * dir.y - baseY);
+            float u1 = -falloff * (origin.y + tHit * dir.y - baseY);
+            if (max(u0, u1) < -80.f) return float3(0.f);
+        }
+        float freq = extra.fog3.w, timeS = extra.fog4.x, loopHz = extra.fog4.y;
+        float invD = 1.f / max(density, 1e-4f);
+        float scale = clamp(0.75f * invD, 12.f, 180.f);
+        float tMax = t0 + max(40.f, 6.f * invD);
+        float L = log(1.f + (tMax - t0) / scale);
+        float tr = 1.f, shadeSum = 0.f;
+        [[unroll(1)]] for (uint k = 0u; k < 24u; ++k) {
+            float ta = t0 + scale * (exp((float(k) * (1.f / 24.f)) * L) - 1.f);
+            float tb = t0 + scale * (exp((float(k + 1u) * (1.f / 24.f)) * L) - 1.f);
+            if (ta >= tHit) break;
+            tb = min(tb, tHit);
+            float dt = tb - ta;
+            float3 pm = origin + dir * (0.5f * (ta + tb));
+            float h = falloff <= 0.f ? 1.f : exp(clamp(-falloff * (pm.y - baseY), -80.f, 80.f));
+            float2 ns = fog_fbm(float3(pm.x, pm.y * 2.8f, pm.z) * freq, timeS, loopHz, dt * freq * 0.28f);
+            float bank = 0.04f + 2.15f * smoothstep(0.28f, 0.72f, ns.x);
+            float dtau = clamp(density * h * mix(1.f, bank, variation) * dt, 0.f, 80.f);
+            float stepA = 1.f - exp(-dtau);
+            float shade = 0.42f + 1.16f * smoothstep(0.22f, 0.78f, 1.f - ns.y);
+            float lit = mix(1.f, shade, variation * 0.90f);
+            shadeSum += tr * stepA * lit;
+            tr *= (1.f - stepA);
+            if (tr < 1e-4f) break;
+        }
+        if (tHit > tMax && tr >= 1e-4f) {
+            float tauTail = fog_analytic_tau(density, falloff, baseY, origin, dir, tMax, tHit);
+            float tailA = tauTail > 80.f ? 1.f : (1.f - exp(-max(0.f, tauTail)));
+            shadeSum += tr * tailA;
+            tr *= (1.f - tailA);
+        }
+        raw = 1.f - tr;
+        meanShade = raw > 1e-6f ? (shadeSum / raw) : 1.f;
     }
-    float raw = tau > 80.f ? 1.f : (1.f - exp(-max(0.f, tau)));
     float rem = 1.f - priorOp;
     float totalOp = min(maxOp, priorOp + rem * raw);
     opacity = rem > 1e-6f ? max(0.f, (totalOp - priorOp) / rem) : 0.f;
     if (opacity <= 0.f) return float3(0.f);
-    float3 inscatter = extra.fog1.rgb;
+    float3 baseCol = skyBlend > 0.f ? mix(extra.fog1.rgb, skyHaze, skyBlend) : extra.fog1.rgb;
+    float3 inscatter = variation > 0.f ? (baseCol * meanShade) : baseCol;
     float sunScale = extra.fog2.x;
     if (sunScale > 0.f && has_lights) {
         float g = extra.fog2.y, g2 = g * g;

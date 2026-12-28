@@ -170,6 +170,23 @@ enum BsPlumeRenderMode {
     BS_PLUME_RENDER_MAX = 5,
 };
 
+// Named extended float-slot indices inside a BS_DRAW_FOG (104-float) record.
+// Core fog fields stay in emit.xyz (20..22), detail.z (38), CTL+0..4 (72..76), CTL+7 (79).
+enum BsDrawFogSlot {
+    BS_FOG_SKY_DISTANCE_M = BS_DRAW_MEDIA_OFFSET,
+    BS_FOG_SKY_BLEND = BS_DRAW_MEDIA_OFFSET + 1,
+    BS_FOG_VARIATION = BS_DRAW_MEDIA_OFFSET + 2,
+    BS_FOG_FREQUENCY = BS_DRAW_MEDIA_OFFSET + 3,
+    BS_FOG_TIME_S = BS_DRAW_SCATTER_OFFSET,
+    BS_FOG_LOOP_HZ = BS_DRAW_SCATTER_OFFSET + 1,
+    BS_FOG_AIR_LOBE_G = BS_DRAW_FUZZ_OFFSET,
+    BS_FOG_AIR_LOBE_WEIGHT = BS_DRAW_FUZZ_OFFSET + 1,
+    BS_FOG_AIR_HEIGHT_FALLOFF = BS_DRAW_FUZZ_OFFSET + 2,
+    BS_FOG_AIR_BASE_Y = BS_DRAW_FUZZ_OFFSET + 3,
+    BS_FOG_AIR_LOOP_HZ = BS_DRAW_SURFACE_OFFSET,
+    BS_FOG_AIR_FIREFLY = BS_DRAW_SURFACE_OFFSET + 1,
+};
+
 // Named float-slot indices inside a BS_DRAW_BURST_JET (104-float) record.
 enum BsDrawBurstJetSlot {
     BS_JET_BOW_X = 12,

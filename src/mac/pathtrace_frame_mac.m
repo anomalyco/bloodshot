@@ -113,6 +113,10 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
     frame->extra.fog1=(simd_float4){0};
     frame->extra.fog2=simd_make_float4(0.f,0.f,p[BS_CAM_IN_FILTER_GLOSSY],0.f);
     frame->extra.pupil=simd_make_float4(0,1,0,0);
+    frame->extra.fog3=simd_make_float4(0.f,0.f,0.f,0.02f);
+    frame->extra.fog4=(simd_float4){0};
+    frame->extra.air0=(simd_float4){0};
+    frame->extra.air1=(simd_float4){0};
     simd_float2 shift={0};
     bool hasFog=false, hasLens=false;
     for (NSUInteger k=0;k<count;++k) {
@@ -147,14 +151,31 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
         }
         if (q[BS_DRAW_KIND_SLOT]==BS_DRAW_FOG) {
             const float *ctl=q+BS_DRAW_CTL_OFFSET;
-            if (hasFog || ctl[0]<0 || ctl[1]<0 || ctl[3]<0 || ctl[4]<0 || ctl[7]<0 || ctl[7]>1 ||
-                fabsf(q[38])>=1 || q[20]<0 || q[21]<0 || q[22]<0)
+            float skyDist=q[BS_FOG_SKY_DISTANCE_M], skyBlend=q[BS_FOG_SKY_BLEND];
+            float fogVar=q[BS_FOG_VARIATION], fogFreq=q[BS_FOG_FREQUENCY];
+            float fogTime=q[BS_FOG_TIME_S], fogLoop=q[BS_FOG_LOOP_HZ];
+            if (hasFog || !(ctl[0]>=0) || !(ctl[1]>=0) || !isfinite(ctl[2]) || !(ctl[3]>=0) || !(ctl[4]>=0) ||
+                !(ctl[7]>=0 && ctl[7]<=1) || !(fabsf(q[38])<1) || !(q[20]>=0) || !(q[21]>=0) || !(q[22]>=0) ||
+                !isfinite(skyDist) || skyDist<0 || !isfinite(skyBlend) || skyBlend<0 || skyBlend>1 ||
+                !isfinite(fogVar) || fogVar<0 || fogVar>1 || !isfinite(fogFreq) || fogFreq<=0 ||
+                !isfinite(fogTime) || !isfinite(fogLoop) || fogLoop<0)
                 return error(err,cap,"invalid Scene3D fog settings");
+            float lobeG=q[BS_FOG_AIR_LOBE_G], lobeW=q[BS_FOG_AIR_LOBE_WEIGHT];
+            float airFall=q[BS_FOG_AIR_HEIGHT_FALLOFF], airBase=q[BS_FOG_AIR_BASE_Y];
+            float airLoop=q[BS_FOG_AIR_LOOP_HZ], airFirefly=q[BS_FOG_AIR_FIREFLY];
+            if (!isfinite(lobeG) || fabsf(lobeG)>=1 || !isfinite(lobeW) || lobeW<0 || lobeW>1 ||
+                !isfinite(airFall) || airFall<0 || !isfinite(airBase) ||
+                !isfinite(airLoop) || airLoop<0 || !isfinite(airFirefly) || airFirefly<0)
+                return error(err,cap,"invalid Scene3D air settings");
             hasFog=true;
             frame->extra.fog0=simd_make_float4(ctl[0],ctl[1],ctl[2],ctl[3]);
             frame->extra.fog1=simd_make_float4(q[20],q[21],q[22],ctl[7]);
             frame->extra.fog2.x=ctl[4];
             frame->extra.fog2.y=q[38];
+            frame->extra.fog3=simd_make_float4(skyDist,skyBlend,fogVar,fogFreq);
+            frame->extra.fog4=simd_make_float4(fogTime,fogLoop,0.f,0.f);
+            frame->extra.air0=simd_make_float4(lobeG,lobeW,airFall,airBase);
+            frame->extra.air1=simd_make_float4(airLoop,airFirefly,0.f,0.f);
         }
         pyro |= q[BS_DRAW_KIND_SLOT]==BS_DRAW_PLUME && q[BS_PLUME_RESOLUTION]>0;
         leaf |= q[BS_DRAW_KIND_SLOT]==BS_DRAW_INSTANCE && q[BsCloseOffset+3]==4;
@@ -203,6 +224,7 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
         // The lens payload has been consumed. These same slots can name
         // textures or material properties on geometry and light records.
         if (kind == BS_DRAW_LENS) o->cone=o->lamp=(simd_float4){0};
+        if (kind == BS_DRAW_FOG) o->media=o->scatter=o->fuzz=o->surface=(simd_float4){0};
         o->label=(simd_uint4){(uint32_t)k,bs_material_id(data),0,0};
         if (!bs_maps_material(o,err,cap)) { bs_maps_discard(); return false; }
         char why[256];
