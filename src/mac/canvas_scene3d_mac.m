@@ -148,6 +148,7 @@ bool bs_cv_scene3d_cache_key(const BsCanvas *cv, bool has_backdrop, bool mutates
         "BLOODSHOT_NO_BLAS_CACHE",
         "BLOODSHOT_NO_TLAS_CACHE",
         "BLOODSHOT_SYNC_STRIPS",
+        "BLOODSHOT_TRACE_BAND_ROWS",
         "BLOODSHOT_AOV",
         "BLOODSHOT_IMPACT_CONTROL",
     };

@@ -62,6 +62,8 @@ inline float3 percept_tm(float3 c) {
     return select(1.055f * pow(max(x, 0.0031308f), 1.f / 2.4f) - 0.055f, 12.92f * x, x <= 0.0031308f);
 }
 
+struct TraceGrid { uint2 start; uint2 origin; uint2 full; };
+
 kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
                         device const Vertex *vertices [[buffer(1)]], device const uint *indices [[buffer(2)]],
                         device const Object *objects [[buffer(3)]], constant Camera &cam [[buffer(4)]],
@@ -114,8 +116,9 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
                         device uint *adaptTag [[buffer(27)]], constant AdaptParams &ap [[buffer(28)]],
                         device uchar *adaptAlive [[buffer(29)]],
                         constant uint2 &batch [[buffer(7)]], device AdaptState *prefix [[buffer(30)]],
-                        constant uint2 &start [[buffer(8)]], uint2 grid [[thread_position_in_grid]],
+                        constant TraceGrid &tg [[buffer(8)]], uint2 grid [[thread_position_in_grid]],
                         uint simdLane [[thread_index_in_simdgroup]]) {
+    uint2 start=tg.start, origin=tg.origin, full=tg.full;
     bool refine=studio_mis && cam.shutter.w>cam.quality.x;
     bool extraPass=refine && start.y==~0u;
     bool temporal=temporal_filter(cam);
@@ -142,9 +145,10 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
         p=pending[item*2+start.x];
     }
     uint shard=grid.x&(cohortLanes-1u);
-    if (p.x>=dst.get_width()) return;
+    uint2 wp=p-origin;
+    if (p.x>=full.x || wp.x>=dst.get_width() || wp.y>=dst.get_height()) return;
     uint phase=uint(cam.temporal.x)*0x9e3779b9u;
-    uint seed=hash32(p.y*dst.get_width()+p.x+phase);
+    uint seed=hash32(p.y*full.x+p.x+phase);
 #if SPECIALIZE
     SphereScene spheres={};
     if (has_spheres) spheres={sphereTree,sphereIft,sphereData,sphereClouds,sphereHdr};
@@ -160,7 +164,7 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
     if (temporal) temporalFirst=first;
     bool mixed=false, multiple=false, seen=false;
     uint other=~0u, outside=0, paneImages=0;
-    float2 size=float2(dst.get_width(),dst.get_height());
+    float2 size=float2(full.x,full.y);
     EyeSample eyeSum={};
     LightGroups lgSum;
     if (write_light_groups) lg_zero(lgSum);
@@ -275,7 +279,7 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
     uint visit0=shard/slices;
     // A viewer batch is a uniform Sobol range. Continue the *unclipped*
     // moments in sampling order; the current display resolve is disposable.
-    uint pixel=p.y*dst.get_width()+p.x;
+    uint pixel=p.y*full.x+p.x;
     if (batch.y) {
         useMemo=false;
         visit0=batch.x+shard;

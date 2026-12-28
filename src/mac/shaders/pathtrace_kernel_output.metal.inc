@@ -77,7 +77,7 @@
         float4 sum=float4(a.xyz+b.xyz,directStar);
         for (ushort lane=1;lane<sample_lanes;lane*=2)
             sum+=simd_shuffle_xor(sum,lane);
-        if (!shard) dst.write(half4(clamp_plate(sum*(cam.quality.w/count))),p);
+        if (!shard) dst.write(half4(clamp_plate(sum*(cam.quality.w/count))),wp);
         if (write_aov) {
             float4 gn=slice ? float4(0) : normal, gb=slice ? float4(0) : base;
             // Orbital cohorts never contain panes; pane_image marks an idle lane
@@ -93,12 +93,12 @@
             if (!shard) {
                 float inv=1.f/float(max(1u,count));
                 float4 ab=gb*inv;
-                geometry.write(half4(float4(gn.xyz*inv,clamp(gn.w*inv,0.f,65000.f))),p);
+                geometry.write(half4(float4(gn.xyz*inv,clamp(gn.w*inv,0.f,65000.f))),wp);
                 // Undemodulated guide/AOV path: keep a deep 0.002 floor for dark albedo detail.
-                albedo.write(half4(float4(clamp(ab.rgb,.002f,65000.f),clamp(ab.w,-1.f,65000.f))),p);
+                albedo.write(half4(float4(clamp(ab.rgb,.002f,65000.f),clamp(ab.w,-1.f,65000.f))),wp);
                 uint2 lid=gid==~0u || gid==pane_image ? uint2(~0u) : objects[gid].label.xy;
                 if (gmix) lid.x|=0x80000000u;
-                labels.write(uint4(lid,0,0),p);
+                labels.write(uint4(lid,0,0),wp);
             }
         }
         return;
@@ -197,15 +197,15 @@
     float exposure=cam.quality.w;
     float4 scale=float4(float3(exposure),exposure*exposure);
     if (spatial_filter(cam)) {
-        if (split_glass(cam) || key_light(cam)) front.write(half4(clamp_plate(float4(glint*(exposure/count),0))),p);
-        dst.write(half4(average(a*scale,count,tint)),p);
-        glossy.write(half4(average(b*scale,count,float3(1))),p);
+        if (split_glass(cam) || key_light(cam)) front.write(half4(clamp_plate(float4(glint*(exposure/count),0))),wp);
+        dst.write(half4(average(a*scale,count,tint)),wp);
+        glossy.write(half4(average(b*scale,count,float3(1))),wp);
     } else {
         float4 plate=average((a+b)*scale,count,float3(1));
         // No spatial filter on this path: variance is spare, and this
         // channel gets exactly the same shutter integral as the colour.
         if (orbit) plate.w=clamp_plate(float4(0,0,0,directStar*exposure/count)).w;
-        dst.write(half4(plate),p);
+        dst.write(half4(plate),wp);
     }
     if (spatial_filter(cam) || write_aov) {
         uint2 id=first==~0u ? uint2(~0u) : objects[first].label.xy;
@@ -234,21 +234,21 @@
             uint coverage=uint(round(255.f*covered/count));
             id=uint2((shell-1u)|0x80000000u,0xfffffe00u|coverage);
         }
-        labels.write(uint4(id,0,0),p);
+        labels.write(uint4(id,0,0),wp);
     }
     if (!temporal && (has_filter || has_photons || has_volumetrics || write_aov))
-        geometry.write(half4(float4(normal.xyz,clamp(normal.w,0.f,65000.f))),p);
+        geometry.write(half4(float4(normal.xyz,clamp(normal.w,0.f,65000.f))),wp);
     if (spatial_filter(cam) || write_aov) {
         // Keep the 0.015 demodulation floor when dst was divided by tint (so remodulation is exact
         // and firefly-free); lower to 0.002 only when writing an undemodulated guide/AOV (e.g. OIDN at passes=0).
         float3 guideAlbedo = spatial_filter(cam) ? tint : clamp(base.rgb,.002f,65000.f);
-        albedo.write(half4(float4(guideAlbedo,clamp(base.w,-1.f,65000.f))),p);
+        albedo.write(half4(float4(guideAlbedo,clamp(base.w,-1.f,65000.f))),wp);
     }
     if (spatial_filter(cam)) {
         if (studio_mis) {
             float angular=sqrt(saturate(1-dot(normal.xyz,normal.xyz)));
-            specularAlbedo.write(half4(half3(saturate(fresnel/guidesN)),half(angular)),p);
+            specularAlbedo.write(half4(half3(saturate(fresnel/guidesN)),half(angular)),wp);
         }
-        if (!temporal) hitDistance.write(float4(distanceSum/max(distances,1.f)),p);
+        if (!temporal) hitDistance.write(float4(distanceSum/max(distances,1.f)),wp);
     }
 }

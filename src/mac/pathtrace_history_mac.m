@@ -172,10 +172,14 @@ bool bs_history_prepare_guides(BsFeatures *f, uint32_t w, uint32_t h, char *err,
 
 bool bs_history_setup(BsFeatures *f, uint32_t w, uint32_t h, BsTrace *frame,
                       char *err, size_t cap) {
-    if (f->idPair.width!=w || f->idPair.height!=h)
+    if (f->idPair.width!=w || f->idPair.height!=h) {
+        f->idPair=nil;
         f->idPair=bs_history_texture(MTLPixelFormatRG32Uint,w,h,1);
-    if (f->hitDistance.width!=w || f->hitDistance.height!=h)
+    }
+    if (f->hitDistance.width!=w || f->hitDistance.height!=h) {
+        f->hitDistance=nil;
         f->hitDistance=bs_history_texture(MTLPixelFormatR32Float,w,h,1);
+    }
     if (!f->hitDistance || !f->idPair) { bs_err_set(err,cap,"Scene3D identity allocation failed"); return false; }
     if (frame->camera[BS_CAM_HISTORY_COUNT]<=0) return true;
     if (!clip_history(frame,err,cap)) return false;

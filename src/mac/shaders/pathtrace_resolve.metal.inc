@@ -164,9 +164,10 @@ kernel void atrous(texture2d<half,access::read> src [[texture(0)]],
     bool draft=settings[12]>0;
     int2 lo=int2(settings[13],settings[14]);
     int2 hi=int2(settings[15],settings[16]);
+    uint2 origin=uint2(settings[17],settings[18]);
+    int2 end=int2(settings[19],settings[20]);
     p+=uint2(lo);
     if (int(p.x)>hi.x || int(p.y)>hi.y) return;
-    int2 end=int2(src.get_width()-1,src.get_height()-1);
     uint2 id=labels.read(p).xy;
     uint pass=uint(tuning.x);
     int step=1<<pass;
@@ -257,7 +258,7 @@ kernel void atrous(texture2d<half,access::read> src [[texture(0)]],
                    temporal ? (glossy ? 3.7f : 2.3f) : split ? 5.2f : glass ? 1.95f : 2.15f;
         float ws=keep ? 0.f : draft ? w : w*radiance_stop(k,s,stop);
         if (!draft && !edge && !glass && !keep)
-            ws*=cone_weight(p,q,g.w,h.w,end,settings[5],hit,a.w);
+            ws*=cone_weight(p+origin,q+origin,g.w,h.w,end,settings[5],hit,a.w);
         if (fit) {
             float3 x=float3(dot(t,dn)/alpha,dot(v,dn)/alpha,2*(b.w-a.w)/max(a.w,.06f));
             ws*=exp2(-dot(x,x));
