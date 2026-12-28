@@ -5,7 +5,114 @@
 namespace bloodshot
 
 priv const AVBD_MAX_TRI_CELLS: i64 = 256
-priv const AVBD_MAX_FALLBACK_SCAN: u64 = 2048
+priv const AVBD_SELF_KEY_MASK: u64 = 0x3FFF_FFFFu64
+
+@inline
+priv fn encode_self_key(kind: u32, a: u64, b: u64) -> u64 {
+    ((kind.to_u64() & 0x3u64) << 60) | ((a & AVBD_SELF_KEY_MASK) << 30) | (b & AVBD_SELF_KEY_MASK)
+}
+
+@inline
+priv fn AvbdWorld.self_key_bodies(w: AvbdWorld, key: u64) -> Option<(u64, u64)> {
+    let kind = key >> 60
+    let ka = (key >> 30) & AVBD_SELF_KEY_MASK
+    let kb = key & AVBD_SELF_KEY_MASK
+    if kind == AVBD_SELF_VV.to_u64() {
+        if ka >= w.pos.len() || kb >= w.pos.len() { return .None }
+        .Some((w.vert_body[ka].to_u64(), w.vert_body[kb].to_u64()))
+    } else if kind == AVBD_SELF_VT.to_u64() {
+        if ka >= w.tris.len() || kb >= w.pos.len() { return .None }
+        .Some((w.tris[ka].body.to_u64(), w.vert_body[kb].to_u64()))
+    } else if kind == AVBD_SELF_EE.to_u64() {
+        if ka >= w.edges.len() || kb >= w.edges.len() { return .None }
+        let va = w.edges[ka].a.to_u64()
+        let vb = w.edges[kb].a.to_u64()
+        .Some((w.vert_body[va].to_u64(), w.vert_body[vb].to_u64()))
+    } else {
+        .None
+    }
+}
+
+/// Propagate grounding (and, when `include_quiet`, coupled-island rest eligibility)
+/// across active inter-body OGC self-contact duals to a fixed point with zero allocs.
+priv fn propagate_self_islands(w: AvbdWorld, mut sc: AvbdScratch, include_quiet: bool) {
+    let nb = w.bodies.len()
+    if nb < 2 || w.self_duals.is_empty() { return }
+    for _ in 0..nb {
+        let changed = false
+        for k in 0..w.self_duals.len() {
+            let e = w.self_duals[k]
+            if !(e.dual.lam_n < 0.0) { continue }
+            let .Some((ba, bb)) = w.self_key_bodies(e.key) else { continue }
+            if ba == bb { continue }
+            if sc.body_touched[ba] != sc.body_touched[bb] {
+                sc.body_touched[ba] = true; sc.body_touched[bb] = true; changed = true
+            }
+            if include_quiet {
+                if sc.body_quiet[ba] != sc.body_quiet[bb] {
+                    sc.body_quiet[ba] = false; sc.body_quiet[bb] = false; changed = true
+                }
+                if sc.body_snap[ba] != sc.body_snap[bb] {
+                    sc.body_snap[ba] = false; sc.body_snap[bb] = false; changed = true
+                }
+            }
+        }
+        if !changed { break }
+    }
+}
+
+/// Reduced (harmonic) effective mass of two contacting cloth primitives so a heavy
+/// lower sheet never inflates the initial penalty stiffness of a light upper sheet.
+@inline
+priv fn reduced_pair_mass(ma: f64, mb: f64) -> f64 {
+    if ma > 0.0 && mb > 0.0 { (ma * mb) / (ma + mb) }
+    else if ma > 0.0 { ma }
+    else { mb }
+}
+
+@inline
+priv fn initial_self_penalties(m_eff: f64, inv_h2: f64) -> (f64, f64) {
+    let base = m_eff * inv_h2
+    let kn = std.f64.clamp(20.0 * base, 1.0, AVBD_K_MAX)
+    let kt = std.f64.clamp(10.0 * base, 1.0, AVBD_K_MAX)
+    (kn, kt)
+}
+
+/// Mark all vertices referenced by active persistent OGC self-contact duals.
+priv fn mark_self_dual_verts(w: AvbdWorld, mut flags: Vec<bool>) {
+    for k in 0..w.self_duals.len() {
+        let e = w.self_duals[k]
+        if !(e.dual.lam_n < 0.0) { continue }
+        let kind = e.key >> 60
+        let ka = (e.key >> 30) & AVBD_SELF_KEY_MASK
+        let kb = e.key & AVBD_SELF_KEY_MASK
+        if kind == AVBD_SELF_VV.to_u64() {
+            if ka < flags.len() && kb < flags.len() { flags[ka] = true; flags[kb] = true }
+        } else if kind == AVBD_SELF_VT.to_u64() {
+            if ka < w.tris.len() && kb < flags.len() {
+                let t = w.tris[ka]
+                flags[t.a.to_u64()] = true; flags[t.b.to_u64()] = true; flags[t.c.to_u64()] = true
+                flags[kb] = true
+            }
+        } else if kind == AVBD_SELF_EE.to_u64() {
+            if ka < w.edges.len() && kb < w.edges.len() {
+                let (e0, e1) = (w.edges[ka], w.edges[kb])
+                flags[e0.a.to_u64()] = true; flags[e0.b.to_u64()] = true
+                flags[e1.a.to_u64()] = true; flags[e1.b.to_u64()] = true
+            }
+        }
+    }
+}
+
+@inline
+priv fn mark_self_contact_verts(c: AvbdSelfContact, mut flags: Vec<bool>) {
+    flags[c.i0.to_u64()] = true
+    flags[c.i1.to_u64()] = true
+    if c.kind != AVBD_SELF_VV {
+        flags[c.i2.to_u64()] = true
+        flags[c.i3.to_u64()] = true
+    }
+}
 
 priv fn selfgrid_finish(mut g: AvbdSelfGrid, n: u64, table_size: u64, inv_cell: f32) {
     let mask = table_size - 1
@@ -143,24 +250,25 @@ priv fn AvbdWorld.emit_vv_candidates(
         tighten_ogc_trust(mut sc.trust_rad, j, d)
         let n = f64vec_unit_or(dv, space3d.Vec3.new(0.0, 1.0, 0.0))
         let mu = combine_self_friction(w.friction[i].to_f32(), w.friction[j].to_f32(), cfg_mu)
-        let m_eff = 0.5 * (w.rest_mass[i] + w.rest_mass[j])
-        let kn = std.f64.clamp(std.f64.max(AVBD_K_MIN, 150.0 * m_eff * inv_h2), AVBD_K_MIN, AVBD_K_MAX)
+        let m_eff = reduced_pair_mass(w.mass[i], w.mass[j])
+        let (kn, kt) = initial_self_penalties(m_eff, inv_h2)
         sc.self_contacts.push(AvbdSelfContact {
             i0: i.to_u32(), i1: j.to_u32(), i2: 0u32, i3: 0u32,
             w0: 1.0, w1: -1.0, w2: 0.0, w3: 0.0,
             h_sep: h_sep.to_f32(), mu, moll: 1.0, kind: AVBD_SELF_VV, k_n: kn, lam_n: 0.0,
         })
+        sc.self_contact_keys.push(encode_self_key(AVBD_SELF_VV, i, j))
         sc.self_normals.push(n)
+        sc.self_k_t.push(kt)
         sc.self_lam_t.push(f64vec_zero())
     }
 }
 
 priv fn AvbdWorld.emit_vt_candidates(
-    w: AvbdWorld, mut sc: AvbdScratch, t: AvbdTri, d_pad: f64, inv_h2: f64, cfg_mu: f32,
+    w: AvbdWorld, mut sc: AvbdScratch, ti: u64, t: AvbdTri, d_pad: f64, inv_h2: f64, cfg_mu: f32,
 ) {
     let (ia, ib, ic) = (t.a.to_u64(), t.b.to_u64(), t.c.to_u64())
     let (pa, pb, pc) = (sc.prev[ia], sc.prev[ib], sc.prev[ic])
-    let (va, vb, vc) = (f64vec_to_v3(pa), f64vec_to_v3(pb), f64vec_to_v3(pc))
     let tri_n = f64vec_unit_or(pb.sub(pa).cross(pc.sub(pa)), space3d.Vec3.new(0.0, 1.0, 0.0))
     for k in 0..sc.cand_buf.len() {
         let iv = sc.cand_buf[k].to_u64()
@@ -168,9 +276,8 @@ priv fn AvbdWorld.emit_vt_candidates(
             || neighbors_within_two_rings(w, iv, ic) { continue }
         if !(w.mass[iv] > 0.0 || w.mass[ia] > 0.0 || w.mass[ib] > 0.0 || w.mass[ic] > 0.0) { continue }
         let pv = sc.prev[iv]
-        let (ba, bb, bc) = closest_bary_on_triangle(va, vb, vc, f64vec_to_v3(pv))
-        if ba > 0.999 || bb > 0.999 || bc > 0.999 { continue }
-        let (wa, wb, wc) = (ba.to_f64(), bb.to_f64(), bc.to_f64())
+        let (wa, wb, wc) = closest_bary_origin_f64(pa.sub(pv), pb.sub(pv), pc.sub(pv))
+        if wa > 0.999 || wb > 0.999 || wc > 0.999 { continue }
         let q = f64vec_add_scaled(f64vec_add_scaled(pa.scaled(wa), pb, wb), pc, wc)
         let h_sep = w.radius[iv] + wa * w.radius[ia] + wb * w.radius[ib] + wc * w.radius[ic]
         let lim = h_sep + d_pad
@@ -185,22 +292,31 @@ priv fn AvbdWorld.emit_vt_candidates(
         let n = if d > 1.0e-9 { dv.scaled(1.0 / d) } else { tri_n }
         let ft = (wa * w.friction[ia] + wb * w.friction[ib] + wc * w.friction[ic]).to_f32()
         let mu = combine_self_friction(w.friction[iv].to_f32(), ft, cfg_mu)
-        let m_eff = 0.5 * (w.rest_mass[iv] + (w.rest_mass[ia] + w.rest_mass[ib] + w.rest_mass[ic]) / 3.0)
-        let kn = std.f64.clamp(std.f64.max(AVBD_K_MIN, 150.0 * m_eff * inv_h2), AVBD_K_MIN, AVBD_K_MAX)
+        let mt = wa * w.mass[ia] + wb * w.mass[ib] + wc * w.mass[ic]
+        let m_eff = reduced_pair_mass(w.mass[iv], mt)
+        let (kn, kt) = initial_self_penalties(m_eff, inv_h2)
         sc.self_contacts.push(AvbdSelfContact {
             i0: iv.to_u32(), i1: t.a, i2: t.b, i3: t.c,
-            w0: 1.0, w1: -ba, w2: -bb, w3: -bc,
+            w0: 1.0, w1: (-wa).to_f32(), w2: (-wb).to_f32(), w3: (-wc).to_f32(),
             h_sep: h_sep.to_f32(), mu, moll: 1.0, kind: AVBD_SELF_VT, k_n: kn, lam_n: 0.0,
         })
+        sc.self_contact_keys.push(encode_self_key(AVBD_SELF_VT, ti, iv))
         sc.self_normals.push(n)
+        sc.self_k_t.push(kt)
         sc.self_lam_t.push(f64vec_zero())
     }
 }
 
 priv fn AvbdWorld.collect_vt_self(
-    w: AvbdWorld, mut sc: AvbdScratch, max_r: f64, d_pad: f64, inv_h2: f64, cfg_mu: f32,
+    w: AvbdWorld, mut sc: AvbdScratch, max_r: f64, max_edge: f64, d_pad: f64, inv_h2: f64, cfg_mu: f32,
 ) {
     let np = w.pos.len()
+    // Size the VT vertex hash to the largest triangle edge so thin-cloth triangles
+    // tilted over a curved support span only a handful of cells instead of overflowing.
+    let vv_cell = 2.0 * max_r + d_pad
+    if max_edge > vv_cell {
+        selfgrid_rebuild_verts(mut sc.self_grid, sc.prev.view_of(), max_edge.to_f32())
+    }
     let inv_c = sc.self_grid.inv_cell
     for ti in 0..w.tris.len() {
         let t = w.tris[ti]
@@ -224,12 +340,10 @@ priv fn AvbdWorld.collect_vt_self(
                 }
             }
             if sc.cand_buf.len() > 1 { sc.cand_buf.sort() }
-        } else if np <= AVBD_MAX_FALLBACK_SCAN {
-            for v in 0..np { sc.cand_buf.push(v.to_u32()) }
         } else {
-            continue
+            for v in 0..np { sc.cand_buf.push(v.to_u32()) }
         }
-        w.emit_vt_candidates(mut sc, t, d_pad, inv_h2, cfg_mu)
+        w.emit_vt_candidates(mut sc, ti, t, d_pad, inv_h2, cfg_mu)
     }
 }
 
@@ -241,7 +355,8 @@ priv fn AvbdWorld.emit_ee_candidates(
     let (pa, pb) = (sc.prev[ia], sc.prev[ib])
     let d0 = pb.sub(pa)
     for k in 0..sc.cand_buf.len() {
-        let e1 = w.edges[sc.cand_buf[k].to_u64()]
+        let e1i = sc.cand_buf[k].to_u64()
+        let e1 = w.edges[e1i]
         let (ic, id) = (e1.a.to_u64(), e1.b.to_u64())
         if neighbors_within_two_rings(w, ia, ic) || neighbors_within_two_rings(w, ia, id)
             || neighbors_within_two_rings(w, ib, ic) || neighbors_within_two_rings(w, ib, id) { continue }
@@ -266,35 +381,37 @@ priv fn AvbdWorld.emit_ee_candidates(
         } else {
             1.0
         }
-        if !(moll > 1.0e-4) { continue }
         tighten_ogc_trust(mut sc.trust_rad, ia, d)
         tighten_ogc_trust(mut sc.trust_rad, ib, d)
         tighten_ogc_trust(mut sc.trust_rad, ic, d)
         tighten_ogc_trust(mut sc.trust_rad, id, d)
+        if !(moll > 1.0e-4) { continue }
         let n = f64vec_unit_or(dv, f64vec_unit_or(cr, space3d.Vec3.new(0.0, 1.0, 0.0)))
         let f0 = ((1.0 - s) * w.friction[ia] + s * w.friction[ib]).to_f32()
         let f1 = ((1.0 - t) * w.friction[ic] + t * w.friction[id]).to_f32()
         let mu = combine_self_friction(f0, f1, cfg_mu)
-        let m_eff = 0.25 * (w.rest_mass[ia] + w.rest_mass[ib] + w.rest_mass[ic] + w.rest_mass[id])
-        let kn = std.f64.clamp(std.f64.max(AVBD_K_MIN, 150.0 * m_eff * inv_h2), AVBD_K_MIN, AVBD_K_MAX)
+        let m0 = (1.0 - s) * w.mass[ia] + s * w.mass[ib]
+        let m1 = (1.0 - t) * w.mass[ic] + t * w.mass[id]
+        let m_eff = reduced_pair_mass(m0, m1)
+        let (kn, kt) = initial_self_penalties(m_eff, inv_h2)
         sc.self_contacts.push(AvbdSelfContact {
             i0: e0.a, i1: e0.b, i2: e1.a, i3: e1.b,
             w0: (1.0 - s).to_f32(), w1: s.to_f32(), w2: -(1.0 - t).to_f32(), w3: -t.to_f32(),
             h_sep: h_sep.to_f32(), mu, moll: moll.to_f32(), kind: AVBD_SELF_EE, k_n: kn, lam_n: 0.0,
         })
+        sc.self_contact_keys.push(encode_self_key(AVBD_SELF_EE, e0i, e1i))
         sc.self_normals.push(n)
+        sc.self_k_t.push(kt)
         sc.self_lam_t.push(f64vec_zero())
     }
 }
 
 priv fn AvbdWorld.collect_ee_self(
-    w: AvbdWorld, mut sc: AvbdScratch, max_r: f64, d_pad: f64, inv_h2: f64, cfg_mu: f32,
+    w: AvbdWorld, mut sc: AvbdScratch, max_r: f64, max_edge: f64, d_pad: f64, inv_h2: f64, cfg_mu: f32,
 ) {
     let ne = w.edges.len()
     if ne < 2 { return }
-    let max_len: f64 = 0.0
-    for i in 0..ne { if w.edges[i].rest_len > max_len { max_len = w.edges[i].rest_len } }
-    let cell = (max_len + 2.0 * max_r + d_pad).to_f32()
+    let cell = (max_edge + 2.0 * max_r + d_pad).to_f32()
     selfgrid_rebuild_edges(mut sc.edge_grid, sc.prev.view_of(), w.edges.view_of(), cell)
     for e0i in 0..ne {
         sc.cand_buf.clear()
@@ -312,21 +429,38 @@ priv fn AvbdWorld.collect_ee_self(
     }
 }
 
-/// Detect canonical-order VV, VT, and EE proximity contacts and compute OGC trust radii.
-priv fn prepare_self_contacts(w: AvbdWorld, mut sc: AvbdScratch, inv_h2: f64, max_disp: f64) {
+/// Detect canonical-order VV, VT, and EE proximity contacts, compute OGC trust radii,
+/// and warm-start persistent normal/tangent ALM duals via a sorted two-pointer merge.
+priv fn prepare_self_contacts(
+    mut w: AvbdWorld, mut sc: AvbdScratch, inv_h2: f64,
+    alpha: f64, gamma: f64, max_disp: f64,
+) {
     let np = w.pos.len()
     sc.self_contacts.clear()
+    sc.self_contact_keys.clear()
     sc.self_normals.clear()
+    sc.self_k_t.clear()
     sc.self_lam_t.clear()
-    fill_scratch_vec(mut sc.trust_rad, np, 1.0e9)
     let max_r: f64 = 0.0
     for i in 0..np { if w.radius[i] > max_r { max_r = w.radius[i] } }
     if !w.cfg.self_collision || np < 2 || !(max_r > 0.0) {
+        w.self_duals.clear()
+        fill_scratch_vec(mut sc.trust_rad, np, 1.0e9)
         fill_scratch_vec(mut sc.sc_offsets, np + 1, 0u32)
         sc.sc_items.clear()
         return
     }
-    let d_pad = std.f64.max(max_r, 2.0 * max_disp + 0.001)
+    // 0.45 * 2.5 = 1.125 > 1.0 so free-fall is never clamped while no vertex can
+    // step past an undetected primitive lying beyond h_sep + d_pad in one substep.
+    let d_pad = std.f64.max(max_r, 2.5 * max_disp + 0.001)
+    fill_scratch_vec(mut sc.trust_rad, np, AVBD_OGC_GAMMA * d_pad)
+    let max_edge: f64 = 0.0
+    for i in 0..w.edges.len() {
+        let e = w.edges[i]
+        let cur_len = f64vec_len(sc.prev[e.b.to_u64()].sub(sc.prev[e.a.to_u64()]))
+        let el = std.f64.max(e.rest_len, cur_len)
+        if el > max_edge && std.f64.is_finite(el) { max_edge = el }
+    }
     selfgrid_rebuild_verts(mut sc.self_grid, sc.prev.view_of(), (2.0 * max_r + d_pad).to_f32())
     let cfg_mu = w.cfg.self_friction
     for i in 0..np {
@@ -343,8 +477,31 @@ priv fn prepare_self_contacts(w: AvbdWorld, mut sc: AvbdScratch, inv_h2: f64, ma
         if sc.cand_buf.len() > 1 { sc.cand_buf.sort() }
         w.emit_vv_candidates(mut sc, i, d_pad, inv_h2, cfg_mu)
     }
-    w.collect_vt_self(mut sc, max_r, d_pad, inv_h2, cfg_mu)
-    w.collect_ee_self(mut sc, max_r, d_pad, inv_h2, cfg_mu)
+    w.collect_vt_self(mut sc, max_r, max_edge, d_pad, inv_h2, cfg_mu)
+    w.collect_ee_self(mut sc, max_r, max_edge, d_pad, inv_h2, cfg_mu)
+
+    // Two-pointer merge warm-start for strictly increasing (kind, a, b) keys.
+    let n_old = w.self_duals.len()
+    let oi: u64 = 0
+    for k in 0..sc.self_contacts.len() {
+        let key = sc.self_contact_keys[k]
+        while oi < n_old && w.self_duals[oi].key < key { oi += 1 }
+        if oi < n_old && w.self_duals[oi].key == key {
+            let old = w.self_duals[oi].dual
+            let c = sc.self_contacts[k]
+            let n = sc.self_normals[k]
+            let d_prev = eval_self_diff(c, sc.prev.view_of()).dot(n)
+            let kn = std.f64.clamp(gamma * old.k_n, c.k_n, AVBD_K_MAX)
+            let kt = std.f64.clamp(gamma * old.k_t, sc.self_k_t[k], AVBD_K_MAX)
+            let ln = if d_prev - c.h_sep.to_f64() < 0.0005 { std.f64.min(alpha * old.lam_n, 0.0) } else { 0.0 }
+            let lt = if ln < 0.0 { f64vec_tangent(old.lam_t.scaled(alpha), n) } else { f64vec_zero() }
+            sc.self_contacts[k].k_n = kn
+            sc.self_contacts[k].lam_n = ln
+            sc.self_k_t[k] = kt
+            sc.self_lam_t[k] = lt
+            if ln < 0.0 { mark_self_contact_verts(c, mut sc.vert_in_contact) }
+        }
+    }
 
     fill_scratch_vec(mut sc.sc_offsets, np + 1, 0u32)
     let nsc = sc.self_contacts.len()
@@ -374,15 +531,34 @@ priv fn prepare_self_contacts(w: AvbdWorld, mut sc: AvbdScratch, inv_h2: f64, ma
     }
 }
 
+/// Return a count of active self-contacts on vertex `i` at its current `w.pos[i]`.
+@inline
+priv fn count_active_self_vertex(w: AvbdWorld, sc: AvbdScratch, i: u64) -> u32 {
+    let lo = sc.sc_offsets[i].to_u64()
+    let hi = sc.sc_offsets[i + 1].to_u64()
+    if lo >= hi { return 0u32 }
+    let cnt: u32 = 0u32
+    for k in lo..hi {
+        let inc = sc.sc_items[k]
+        let si = inc.elem.to_u64()
+        let c = sc.self_contacts[si]
+        if std.f64.abs(self_slot_weight(c, inc.slot)) < 1.0e-6 { continue }
+        let cn = eval_self_diff(c, w.pos.view_of()).dot(sc.self_normals[si]) - c.h_sep.to_f64()
+        if cn < 0.0 || c.k_n * c.moll.to_f64() * cn + c.lam_n < 0.0 { cnt += 1u32 }
+    }
+    cnt
+}
+
 /// Accumulate OGC-style `C^2` offset barrier + ALM normal + Coulomb friction on vertex `i`.
+/// Returns the number of active self-contacts applied.
 priv fn accum_self_vertex(
     w: AvbdWorld, sc: AvbdScratch, i: u64,
     mut grad: space3d.Vec3, mut hess: Sym3d,
-) -> bool {
+) -> u32 {
     let lo = sc.sc_offsets[i].to_u64()
     let hi = sc.sc_offsets[i + 1].to_u64()
-    if lo >= hi { return false }
-    let hit = false
+    if lo >= hi { return 0u32 }
+    let hits: u32 = 0u32
     for k in lo..hi {
         let inc = sc.sc_items[k]
         let si = inc.elem.to_u64()
@@ -396,12 +572,12 @@ priv fn accum_self_vertex(
         let moll = c.moll.to_f64()
         let cn = d - h_sep
         let dual = AvbdSolidDual {
-            k_n: c.k_n * moll, lam_n: c.lam_n * moll,
-            k_t: c.k_n * moll, lam_t: sc.self_lam_t[si].scaled(moll),
+            k_n: c.k_n * moll, lam_n: c.lam_n,
+            k_t: sc.self_k_t[si] * moll, lam_t: sc.self_lam_t[si],
         }
         let dv_prev = eval_self_diff(c, sc.prev.view_of())
         let mu = c.mu.to_f64()
-        if accum_coulomb_dual(dual, cn, n, dv.sub(dv_prev), wk, mu, mu, mut grad, mut hess) { hit = true }
+        let hit = accum_coulomb_dual(dual, cn, n, dv.sub(dv_prev), wk, mu, mu, mut grad, mut hess)
         if cn < 0.0 && h_sep > 1.0e-9 {
             let ds = std.f64.max(d, 0.05 * h_sep)
             let u = ds - h_sep
@@ -415,8 +591,9 @@ priv fn accum_self_vertex(
                 hit = true
             }
         }
+        if hit { hits += 1u32 }
     }
-    hit
+    hits
 }
 
 /// Update ALM duals for active self-contacts.
@@ -428,14 +605,72 @@ priv fn update_self_duals(w: AvbdWorld, mut sc: AvbdScratch, beta: f64) -> u32 {
         let dv = eval_self_diff(c, w.pos.view_of())
         let dv_prev = eval_self_diff(c, sc.prev.view_of())
         let mu = c.mu.to_f64()
-        let cur = AvbdSolidDual { k_n: c.k_n, lam_n: c.lam_n, k_t: c.k_n, lam_t: sc.self_lam_t[si] }
-        let next = step_coulomb_dual(cur, dv.dot(n) - c.h_sep.to_f64(), n, dv.sub(dv_prev), mu, mu, beta)
-        if next.lam_n < 0.0 { active += 1u32 }
-        sc.self_contacts[si].k_n = next.k_n
+        let moll = c.moll.to_f64()
+        let cur = AvbdSolidDual {
+            k_n: c.k_n * moll, lam_n: c.lam_n,
+            k_t: sc.self_k_t[si] * moll, lam_t: sc.self_lam_t[si],
+        }
+        let next = step_coulomb_dual(cur, dv.dot(n) - c.h_sep.to_f64(), n, dv.sub(dv_prev), mu, mu, beta * moll)
+        if next.lam_n < 0.0 {
+            active += 1u32
+            mark_self_contact_verts(c, mut sc.vert_in_contact)
+        }
+        let inv_m = if moll > 1.0e-4 { 1.0 / moll } else { 1.0 }
+        sc.self_contacts[si].k_n = std.f64.min(AVBD_K_MAX, next.k_n * inv_m)
         sc.self_contacts[si].lam_n = next.lam_n
+        sc.self_k_t[si] = std.f64.min(AVBD_K_MAX, next.k_t * inv_m)
         sc.self_lam_t[si] = next.lam_t
     }
     active
+}
+
+/// Persist active OGC self-contact ALM duals in strictly sorted key order for the next substep.
+priv fn commit_self_duals(mut w: AvbdWorld, sc: AvbdScratch) {
+    w.self_duals.clear()
+    for si in 0..sc.self_contacts.len() {
+        let c = sc.self_contacts[si]
+        if c.lam_n < 0.0 {
+            let dual = AvbdSolidDual {
+                k_n: c.k_n, lam_n: c.lam_n, k_t: sc.self_k_t[si], lam_t: sc.self_lam_t[si],
+            }
+            w.self_duals.push(AvbdTriSolidEntry { key: sc.self_contact_keys[si], dual })
+        }
+    }
+}
+
+/// Remove spurious separating velocity created by projecting out a start-of-substep
+/// self-contact overlap (`d_prev < h_sep - 1e-7`), matching the solid-contact
+/// inelastic clamp while conserving linear momentum across two moving sheets.
+priv fn clamp_self_rebound(mut w: AvbdWorld, sc: AvbdScratch) {
+    for si in 0..sc.self_contacts.len() {
+        let c = sc.self_contacts[si]
+        let n = sc.self_normals[si]
+        let d_prev = eval_self_diff(c, sc.prev.view_of()).dot(n)
+        if !(d_prev < c.h_sep.to_f64() - 1.0e-7) { continue }
+        if eval_self_diff(c, w.prev_vel.view_of()).dot(n) > 0.0 { continue }
+        let vn_new = eval_self_diff(c, w.vel.view_of()).dot(n)
+        if !(vn_new > 0.0) { continue }
+        let count: u32 = if c.kind == AVBD_SELF_VV { 2u32 } else { 4u32 }
+        let ids: [u32; 4] = [c.i0, c.i1, c.i2, c.i3]
+        let denom: f64 = 0.0
+        for sl in 0u32..count {
+            let m = w.mass[ids[sl.to_u64()].to_u64()]
+            if m > 0.0 {
+                let wk = self_slot_weight(c, sl)
+                denom += wk * wk / m
+            }
+        }
+        if !(denom > 1.0e-18) || !std.f64.is_finite(denom) { continue }
+        let j = -vn_new / denom
+        for sl in 0u32..count {
+            let vi = ids[sl.to_u64()].to_u64()
+            let m = w.mass[vi]
+            if m > 0.0 {
+                let nv = f64vec_add_scaled(w.vel[vi], n, j * self_slot_weight(c, sl) / m)
+                if nv.finite() { w.vel[vi] = nv }
+            }
+        }
+    }
 }
 
 /// Enforce the OGC per-vertex trust-region ball `||x_i - x_i^n|| <= gamma_p * d_min`.

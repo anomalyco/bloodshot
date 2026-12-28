@@ -26,7 +26,8 @@ pub fn AvbdWorld.new(config: AvbdConfig) -> AvbdWorld {
         pos: [], vel: [], prev_vel: [], uv: [],
         mass: [], rest_mass: [], radius: [], friction: [], vert_body: [],
         tris: [], tri_duals: [], bends: [], bend_state: [],
-        edges: [], edge_is_yarn: [], pins: [], colliders: [], solid_duals: [], tri_solid_duals: [],
+        edges: [], edge_is_yarn: [], pins: [], colliders: [],
+        solid_duals: [], tri_solid_duals: [], self_duals: [],
         topo_dirty: false,
         vtri_offsets: [], vtri_items: [], vbend_offsets: [], vbend_items: [],
         adj_offsets: [], adj_items: [],
@@ -239,8 +240,8 @@ priv fn AvbdWorld.solve_vertex(
     let base_hess = hess
     let solid_before = accum_solid_vertex(w, sc, i, h, mut grad, mut hess)
     if solid_before > 0u32 { sc.vert_in_contact[i] = true }
-    let had_self = if use_self { accum_self_vertex(w, sc, i, mut grad, mut hess) } else { false }
-    if had_self { sc.vert_in_contact[i] = true }
+    let self_before = if use_self { accum_self_vertex(w, sc, i, mut grad, mut hess) } else { 0u32 }
+    if self_before > 0u32 { sc.vert_in_contact[i] = true }
 
     if !grad.finite() { return }
     let dx = sym3d_solve_ldlt(hess, grad.scaled(-1.0))
@@ -256,7 +257,8 @@ priv fn AvbdWorld.solve_vertex(
     // Active-set safeguard: if an inactive vertex stepped into a unilateral solid or
     // self contact, immediately re-solve its 3x3 block using the linearized elastic
     // quadratic + newly active contact so the dual update never sees an unprojected jump.
-    if (count_active_solid_vertex(w, sc, i) > solid_before) || (use_self && !had_self) {
+    if (count_active_solid_vertex(w, sc, i) > solid_before)
+        || (use_self && count_active_self_vertex(w, sc, i) > self_before) {
         let d0 = next.sub(pi)
         let g2 = space3d.Vec3 {
             x: base_grad.x + base_hess.xx * d0.x + base_hess.xy * d0.y + base_hess.xz * d0.z,
@@ -265,7 +267,7 @@ priv fn AvbdWorld.solve_vertex(
         }
         let h2 = base_hess
         let s1 = accum_solid_vertex(w, sc, i, h, mut g2, mut h2) > 0u32
-        let s2 = if use_self { accum_self_vertex(w, sc, i, mut g2, mut h2) } else { false }
+        let s2 = if use_self { accum_self_vertex(w, sc, i, mut g2, mut h2) > 0u32 } else { false }
         if (s1 || s2) && g2.finite() {
             sc.vert_in_contact[i] = true
             let dx_c = sym3d_solve_ldlt(h2, g2.scaled(-1.0))
@@ -353,26 +355,14 @@ priv fn AvbdWorld.run_substeps(
             ) ?? w.bend_state[bi].rest_angle
         }
 
-        // Mark vertices supported by an active persistent triangle-solid dual
-        // (e.g. curved sphere crowns where triangle interiors touch before vertices).
-        // Mark vertices supported by an active persistent triangle-solid dual
-        // (e.g. curved sphere crowns where triangle interiors touch before vertices).
-        fill_scratch_vec(mut sc.vert_in_contact, np, false)
-        for k in 0..w.tri_solid_duals.len() {
-            let e = w.tri_solid_duals[k]
-            if e.dual.lam_n < 0.0 {
-                let ti = (e.key >> 4) & 0xFFFF_FFFFu64
-                if ti < nt {
-                    let t = w.tris[ti]
-                    sc.vert_in_contact[t.a.to_u64()] = true
-                    sc.vert_in_contact[t.b.to_u64()] = true
-                    sc.vert_in_contact[t.c.to_u64()] = true
-                }
-            }
-        }
-        let max_disp: f64 = 0.0
+        // Mark directly supported vertices (active solid, tri-solid, or OGC self duals)
+        // for per-vertex adaptive acceleration, and compute a uniform COM acceleration
+        // factor per anchored body so hanging skirts do not suffer a full g*h^2 drop
+        // every substep while adjacent non-contact vertices never get mismatched s in [0, 1].
+        // Completely free-falling bodies keep s = 1 so stiff membranes never coast.
         let has_prev = w.substep_count > 0u64
-        let nc = w.colliders.len()
+        w.prepare_accel_warmstart(mut sc, has_prev, g, g2, inv_h)
+        let max_disp: f64 = 0.0
         for i in 0..np {
             let v_pre = sc.prev[i]
             let p0 = w.pos[i]
@@ -381,24 +371,12 @@ priv fn AvbdWorld.run_substeps(
             let v = w.vel[i].scaled(damp)
             let y = f64vec_add_scaled(f64vec_add_scaled(p0, v, h), g, h2)
             sc.inertia[i] = y
-            // Apply Giles et al. 2025 adaptive acceleration warm-start only to vertices
-            // currently supported by an active vertex- or triangle-solid dual (both
-            // serialized in codec.blood). Free vertices start at the full inertial target y
-            // so stiff membranes cannot lock onto s < 1 and coast against gravity.
-            let supported = if sc.vert_in_contact[i] {
-                true
-            } else {
-                for ci in 0..nc {
-                    if w.solid_duals[i * nc + ci].lam_n < 0.0 { break true }
-                } else {
-                    false
-                }
-            }
-            let s = if supported && has_prev && g2 > 1.0e-12 {
-                let a_prev = v_pre.sub(w.prev_vel[i]).scaled(inv_h)
-                std.f64.clamp(a_prev.dot(g) / g2, 0.0, 1.0)
-            } else {
+            let s = if !has_prev || !(g2 > 1.0e-12) {
                 1.0
+            } else if sc.vert_in_contact[i] {
+                std.f64.clamp(v_pre.sub(w.prev_vel[i]).scaled(inv_h).dot(g) / g2, 0.0, 1.0)
+            } else {
+                sc.body_accel_s[w.vert_body[i].to_u64()]
             }
             w.pos[i] = f64vec_add_scaled(f64vec_add_scaled(p0, v, h), g, s * h2)
             let disp = f64vec_len(y.sub(p0))
@@ -407,7 +385,7 @@ priv fn AvbdWorld.run_substeps(
 
         prepare_solid_contacts(mut w, mut sc, inv_h2, alpha, gamma, max_disp)
         if use_self {
-            prepare_self_contacts(w, mut sc, inv_h2, max_disp)
+            prepare_self_contacts(mut w, mut sc, inv_h2, alpha, gamma, max_disp)
             for i in 0..np {
                 if w.mass[i] > 0.0 { w.pos[i] = clamp_ogc_trust(w.pos[i], sc.prev[i], sc.trust_rad[i]) }
             }
@@ -439,6 +417,7 @@ priv fn AvbdWorld.run_substeps(
         self_total += sub_self
 
         commit_tri_solid_duals(mut w, sc)
+        if use_self { commit_self_duals(mut w, sc) }
         commit_bend_history(mut w, h)
         for i in 0..np {
             if !(w.mass[i] > 0.0) {
@@ -457,6 +436,7 @@ priv fn AvbdWorld.run_substeps(
             w.prev_vel[i] = v_old
             w.vel[i] = v_new
         }
+        if use_self { clamp_self_rebound(mut w, sc) }
         w.time_s += h
         w.substep_count += 1u64
     }
@@ -476,17 +456,87 @@ priv fn AvbdWorld.can_damp_resting_cloth(w: AvbdWorld) -> bool {
     true
 }
 
-/// Quiet residual sub-millimetre micro-motion on a cloth body in verified static
-/// equilibrium against a stationary collider (matching `XpbdWorld.damp_resting_cloth`):
-/// requires `rms < 1 mm/s`, `max_v < 10 mm/s`, no pin moved, and every vertex
-/// drifting `< 2.0 mm/s * dt` across the full step. Never masks real motion and
-/// wakes immediately on the next step if any force, pin, or collider moves it.
-priv fn AvbdWorld.damp_resting_cloth(mut w: AvbdWorld, dt: f64, sc: AvbdScratch) {
-    let np = w.pos.len()
+/// Populate `sc.vert_in_contact` (direct persistent duals) and `sc.body_accel_s`
+/// (uniform COM adaptive-acceleration factor for non-contact vertices of anchored bodies).
+priv fn AvbdWorld.prepare_accel_warmstart(
+    w: AvbdWorld, mut sc: AvbdScratch, has_prev: bool, g: space3d.Vec3, g2: f64, inv_h: f64,
+) {
+    let (np, nc, nb) = (w.pos.len(), w.colliders.len(), w.bodies.len())
+    fill_scratch_vec(mut sc.vert_in_contact, np, false)
+    fill_scratch_vec(mut sc.body_accel_s, nb, 1.0)
+    if !has_prev || !(g2 > 1.0e-12) { return }
+    for i in 0..np {
+        for ci in 0..nc {
+            if w.solid_duals[i * nc + ci].lam_n < 0.0 { sc.vert_in_contact[i] = true; break }
+        }
+    }
+    for k in 0..w.tri_solid_duals.len() {
+        let e = w.tri_solid_duals[k]
+        if e.dual.lam_n < 0.0 {
+            let ti = (e.key >> 4) & 0xFFFF_FFFFu64
+            if ti < w.tris.len() {
+                let t = w.tris[ti]
+                sc.vert_in_contact[t.a.to_u64()] = true
+                sc.vert_in_contact[t.b.to_u64()] = true
+                sc.vert_in_contact[t.c.to_u64()] = true
+            }
+        }
+    }
+    if w.cfg.self_collision { mark_self_dual_verts(w, mut sc.vert_in_contact) }
+    w.mark_grounded_bodies(mut sc, true)
+    for bi in 0..nb {
+        if !sc.body_touched[bi] { continue }
+        let bm = w.bodies[bi]
+        let lo = bm.first_vertex.to_u64()
+        let hi = std.num.min<u64>(lo + bm.vertex_count.to_u64(), np)
+        let (sm, dv_g) = (0.0f64, 0.0f64)
+        for i in lo..hi {
+            let m = w.mass[i]
+            if !(m > 0.0) || sc.vert_in_contact[i] { continue }
+            sm += m
+            dv_g += m * sc.prev[i].sub(w.prev_vel[i]).dot(g)
+        }
+        if sm > 1.0e-20 {
+            sc.body_accel_s[bi] = std.f64.clamp((dv_g * inv_h) / (sm * g2), 0.0, 1.0)
+        }
+    }
+}
+
+/// Mark bodies touching an active solid dual (and optionally pins), then propagate
+/// across active inter-body OGC self-contact duals with zero allocations.
+priv fn AvbdWorld.mark_grounded_bodies(w: AvbdWorld, mut sc: AvbdScratch, include_pins: bool) {
+    fill_scratch_vec(mut sc.body_touched, w.bodies.len(), false)
+    let nc = w.colliders.len()
+    for i in 0..w.pos.len() {
+        let bi = w.vert_body[i].to_u64()
+        if sc.body_touched[bi] { continue }
+        if include_pins && !(w.mass[i] > 0.0) { sc.body_touched[bi] = true; continue }
+        for ci in 0..nc {
+            if w.solid_duals[i * nc + ci].lam_n < 0.0 { sc.body_touched[bi] = true; break }
+        }
+    }
+    for k in 0..w.tri_solid_duals.len() {
+        let e = w.tri_solid_duals[k]
+        if e.dual.lam_n < 0.0 {
+            let ti = (e.key >> 4) & 0xFFFF_FFFFu64
+            if ti < w.tris.len() { sc.body_touched[w.tris[ti].body.to_u64()] = true }
+        }
+    }
+    if w.cfg.self_collision { propagate_self_islands(w, mut sc, false) }
+}
+
+/// Quiet residual sub-millimetre micro-motion on a grounded cloth island in verified
+/// static equilibrium against a stationary collider: propagates grounding across
+/// active inter-body OGC contacts and damps an island only when every body in it
+/// satisfies `rms < 1 mm/s`, `max_v < 10 mm/s`, no pin moved, and every vertex
+/// drifting `< 2.0 mm/s * dt` across the full step.
+priv fn AvbdWorld.damp_resting_cloth(mut w: AvbdWorld, dt: f64, mut sc: AvbdScratch) {
+    let (np, nb) = (w.pos.len(), w.bodies.len())
     let disp_lim = 0.002 * dt
     let disp_lim2 = disp_lim * disp_lim
-    for bi in 0..w.bodies.len() {
-        if !sc.body_touched[bi] { continue }
+    fill_scratch_vec(mut sc.body_quiet, nb, false)
+    fill_scratch_vec(mut sc.body_snap, nb, false)
+    for bi in 0..nb {
         let bm = w.bodies[bi]
         let lo = bm.first_vertex.to_u64()
         let hi = std.num.min<u64>(lo + bm.vertex_count.to_u64(), np)
@@ -503,23 +553,35 @@ priv fn AvbdWorld.damp_resting_cloth(mut w: AvbdWorld, dt: f64, sc: AvbdScratch)
             sum_v2 += v2
             cnt += 1
         }
-        if pin_moved || cnt == 0 { continue }
+        if pin_moved { continue }
+        if cnt == 0 {
+            sc.body_quiet[bi] = true
+            sc.body_snap[bi] = w.step_count > 0u32
+            continue
+        }
         let rms2 = sum_v2 / cnt.to_f64()
         if max_v2 < 1.0e-4 && rms2 < 1.0e-6 && max_d2 < disp_lim2 {
-            if max_d2 < disp_lim2 * 0.5625 && w.step_count > 0u32 {
-                for i in lo..hi {
-                    if !(w.mass[i] > 0.0) { continue }
-                    w.pos[i] = sc.step_start[i]
-                    w.vel[i] = f64vec_zero()
-                    w.prev_vel[i] = f64vec_zero()
-                }
+            sc.body_quiet[bi] = true
+            sc.body_snap[bi] = max_d2 < disp_lim2 * 0.5625 && w.step_count > 0u32
+        }
+    }
+    if w.cfg.self_collision { propagate_self_islands(w, mut sc, true) }
+    let s = std.f64.exp(-80.0 * dt)
+    for bi in 0..nb {
+        if !sc.body_touched[bi] || !sc.body_quiet[bi] { continue }
+        let bm = w.bodies[bi]
+        let lo = bm.first_vertex.to_u64()
+        let hi = std.num.min<u64>(lo + bm.vertex_count.to_u64(), np)
+        let snap = sc.body_snap[bi]
+        for i in lo..hi {
+            if !(w.mass[i] > 0.0) { continue }
+            if snap {
+                w.pos[i] = sc.step_start[i]
+                w.vel[i] = f64vec_zero()
+                w.prev_vel[i] = f64vec_zero()
             } else {
-                let s = std.f64.exp(-80.0 * dt)
-                for i in lo..hi {
-                    if !(w.mass[i] > 0.0) { continue }
-                    w.vel[i] = w.vel[i].scaled(s)
-                    w.prev_vel[i] = w.prev_vel[i].scaled(s)
-                }
+                w.vel[i] = w.vel[i].scaled(s)
+                w.prev_vel[i] = w.prev_vel[i].scaled(s)
             }
         }
     }
@@ -567,22 +629,8 @@ pub fn AvbdWorld.step(mut w: AvbdWorld, dt: f32) -> XpbdStats {
     let dt_d = dt.to_f64()
     let (solid_hits, self_hits) = w.run_substeps(mut sc, dt_d, substeps)
     if can_rest && solid_hits > 0u32 {
-        let nc = w.colliders.len()
-        for i in 0..w.pos.len() {
-            let bi = w.vert_body[i].to_u64()
-            if sc.body_touched[bi] { continue }
-            for ci in 0..nc {
-                if w.solid_duals[i * nc + ci].lam_n < 0.0 { sc.body_touched[bi] = true; break }
-            }
-        }
-        for k in 0..w.tri_solid_duals.len() {
-            let e = w.tri_solid_duals[k]
-            if e.dual.lam_n < 0.0 {
-                let ti = (e.key >> 4) & 0xFFFF_FFFFu64
-                if ti < w.tris.len() { sc.body_touched[w.tris[ti].body.to_u64()] = true }
-            }
-        }
-        w.damp_resting_cloth(dt_d, sc)
+        w.mark_grounded_bodies(mut sc, false)
+        w.damp_resting_cloth(dt_d, mut sc)
     }
     w.scratch = move sc
     w.step_count += 1u32
