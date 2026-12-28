@@ -191,28 +191,92 @@ priv fn collide_capsule_obb(cap: WorldCapsule, b: WorldObb, surface_b: SurfaceKi
     reduce_manifold(sc.manifold_raw, 2, mut sc.chosen, mut out)
 }
 
-priv fn collide_sphere_triangle(
+/// Sphere-vs-triangle contact tagged with whether it hit the face interior or
+/// an active edge/vertex. Inactive internal-edge/vertex hits are re-projected
+/// onto `tri_n` directly under `ca` to avoid ghost normals and spurious torque.
+priv fn sphere_triangle_contact(
     ca: V3,
     ra: f32,
     t0: V3,
     t1: V3,
     t2: V3,
     tri_n: V3,
+    active_mask: u8,
     feat: u32,
     surface_b: SurfaceKind,
-    mut out: Vec<RawContact>,
-) {
-    let cp = closest_point_triangle(ca, t0, t1, t2)
+) -> Option<(RawContact, bool)> {
+    let (cp, vfeat) = closest_triangle_feature(ca, t0, t1, t2)
     let d = ca.sub(cp)
     let d2 = d.dot(d)
-    if d2 >= ra * ra { return }
+    if d2 >= ra * ra { return .None }
     let dist = std.f32.sqrt(d2)
+    let plane_d = ca.sub(t0).dot(tri_n)
     let n = if dist > 1.0e-5f32 { d.mul(1.0f32 / dist) } else { tri_n }
     // Keep one-sided upward bias when deeply embedded on the front side.
-    if n.dot(tri_n) < -0.2f32 && ca.sub(t0).dot(tri_n) < 0.0f32 {
-        return
+    if n.dot(tri_n) < -0.2f32 && plane_d < 0.0f32 {
+        return .None
     }
-    out.push(RawContact { point: cp, normal: n, penetration: ra - dist, feature: feat, surface_b })
+    if tri_feature_active(active_mask, vfeat) {
+        return .Some((RawContact { point: cp, normal: n, penetration: ra - dist, feature: feat, surface_b }, true))
+    }
+    let proj = ca.sub(tri_n.mul(plane_d))
+    .Some((RawContact { point: proj, normal: tri_n, penetration: ra - dist, feature: feat, surface_b }, false))
+}
+
+/// Emit active/face sphere contacts against `hits`, keeping a re-projected
+/// inactive-edge/vertex contact only when no active/face contact covers its
+/// hemisphere (e.g. a sphere centered exactly on a shared seam or vertex).
+priv fn gather_sphere_trimesh_hits(
+    ca: V3,
+    ra: f32,
+    tm: StaticTriMesh,
+    hits: Vec<u32>,
+    feat_shift: u32,
+    feat_tag: u32,
+    mut out: Vec<RawContact>,
+) {
+    let start = out.len()
+    let saw_inactive = false
+    for hi in 0..hits.len() {
+        let ti = hits[hi]
+        let tu = ti.to_u64()
+        let o = tu * 3
+        let t0 = tm.positions[tm.indices[o].to_u64()]
+        let t1 = tm.positions[tm.indices[o + 1].to_u64()]
+        let t2 = tm.positions[tm.indices[o + 2].to_u64()]
+        let fid = (ti << feat_shift) | feat_tag
+        if sphere_triangle_contact(ca, ra, t0, t1, t2, tm.tri_normals[tu], tm.active_edges[tu], fid, tm.surface) is .Some((rc, active)) {
+            if active { out.push(rc) } else { saw_inactive = true }
+        }
+    }
+    if !saw_inactive { return }
+    let active_end = out.len()
+    for hi in 0..hits.len() {
+        let ti = hits[hi]
+        let tu = ti.to_u64()
+        let o = tu * 3
+        let t0 = tm.positions[tm.indices[o].to_u64()]
+        let t1 = tm.positions[tm.indices[o + 1].to_u64()]
+        let t2 = tm.positions[tm.indices[o + 2].to_u64()]
+        let fid = (ti << feat_shift) | feat_tag
+        let .Some((rc, active)) = sphere_triangle_contact(ca, ra, t0, t1, t2, tm.tri_normals[tu], tm.active_edges[tu], fid, tm.surface) else { continue }
+        if active { continue }
+        let covered = for k in start..active_end {
+            if out[k].normal.dot(rc.normal) > -0.1f32 { break true }
+        } else {
+            false
+        }
+        if covered { continue }
+        let merged = for k in active_end..out.len() {
+            if out[k].normal.dot(rc.normal) > TRI_FLAT_COS_F32 {
+                if rc.penetration > out[k].penetration { out[k] = rc }
+                break true
+            }
+        } else {
+            false
+        }
+        if !merged { out.push(rc) }
+    }
 }
 
 /// 13-axis SAT OBB-vs-triangle (1 tri normal + 3 OBB faces + 9 edge-edge)
@@ -223,6 +287,7 @@ priv fn collide_obb_triangle(
     t1: V3,
     t2: V3,
     tri_n: V3,
+    active_mask: u8,
     tri_id: u32,
     surface_b: SurfaceKind,
     mut clip_a: Vec<ClipVertex>,
@@ -260,7 +325,8 @@ priv fn collide_obb_triangle(
         let pen_pos = r - tmin // push box in -axis
         let pen_neg = tmax + r // push box in +axis
         let (pen, n) = if pen_pos < pen_neg { (pen_pos, axis.mul(-1.0f32)) } else { (pen_neg, axis) }
-        if pen + 0.004f32 < best_pen * 0.85f32 && n.dot(tri_n) >= -0.1f32 {
+        if pen + 0.004f32 < best_pen * 0.85f32 && n.dot(tri_n) >= -0.1f32 &&
+            support_mask_active(p0, p1, p2, pen_pos < pen_neg, active_mask) {
             best_pen = pen
             best_n = n
         }
@@ -283,7 +349,8 @@ priv fn collide_obb_triangle(
             let pen_pos = r - tmin
             let pen_neg = tmax + r
             let (pen, n) = if pen_pos < pen_neg { (pen_pos, axis.mul(-1.0f32)) } else { (pen_neg, axis) }
-            if pen + 0.006f32 < best_pen * 0.80f32 && n.dot(tri_n) >= 0.0f32 {
+            if (active_mask & (1u8 << j.to_u8())) != 0u8 &&
+                pen + 0.006f32 < best_pen * 0.80f32 && n.dot(tri_n) >= 0.0f32 {
                 best_pen = pen
                 best_n = n
             }
@@ -330,19 +397,30 @@ priv fn collide_obb_triangle(
             }
         }
     }
+    let check_seam = active_mask != TRI_ALL_ACTIVE && best_n.dot(tri_n) < TRI_FLAT_COS_F32
+    let seam_tol = std.num.max<f32>(0.002f32, best_pen * 2.0f32)
     if added == 0 && !clip_a.is_empty() {
         for i in 0..clip_a.len() {
+            let p = clip_a[i].p
+            let snap = check_seam && hit_on_inactive_feature(t0, t1, t2, active_mask, p, best_n, seam_tol)
             out.push(RawContact {
-                point: clip_a[i].p
-                normal: best_n
-                penetration: best_pen
+                point: p
+                normal: if snap { tri_n } else { best_n }
+                penetration: if snap { tri_pen } else { best_pen }
                 feature: clip_a[i].id
                 surface_b
             })
         }
     } else if added == 0 {
         let cp = closest_point_triangle(box_a.center, t0, t1, t2)
-        out.push(RawContact { point: cp, normal: best_n, penetration: best_pen, feature: base_id | 63u32, surface_b })
+        let snap = check_seam && hit_on_inactive_feature(t0, t1, t2, active_mask, cp, best_n, seam_tol)
+        out.push(RawContact {
+            point: cp
+            normal: if snap { tri_n } else { best_n }
+            penetration: if snap { tri_pen } else { best_pen }
+            feature: base_id | 63u32
+            surface_b
+        })
     }
 }
 
@@ -351,14 +429,7 @@ priv fn collide_sphere_trimesh(ca: V3, ra: f32, tm: StaticTriMesh, mut sc: Rigid
     sc.tri_hits.clear()
     trimesh_query_aabb(tm, RigidAabb { min: ca.sub(r), max: ca.add(r) }, mut sc.bvh_stack, mut sc.tri_hits)
     sc.manifold_raw.clear()
-    for hi in 0..sc.tri_hits.len() {
-        let ti = sc.tri_hits[hi]
-        let o = ti.to_u64() * 3
-        let t0 = tm.positions[tm.indices[o].to_u64()]
-        let t1 = tm.positions[tm.indices[o + 1].to_u64()]
-        let t2 = tm.positions[tm.indices[o + 2].to_u64()]
-        collide_sphere_triangle(ca, ra, t0, t1, t2, tm.tri_normals[ti.to_u64()], ti, tm.surface, mut sc.manifold_raw)
-    }
+    gather_sphere_trimesh_hits(ca, ra, tm, sc.tri_hits, 0u32, 0u32, mut sc.manifold_raw)
     reduce_manifold(sc.manifold_raw, 4, mut sc.chosen, mut out)
 }
 
@@ -366,19 +437,21 @@ priv fn collide_capsule_trimesh(cap: WorldCapsule, tm: StaticTriMesh, mut sc: Ri
     sc.tri_hits.clear()
     trimesh_query_aabb(tm, world_capsule_aabb(cap), mut sc.bvh_stack, mut sc.tri_hits)
     sc.manifold_raw.clear()
+    gather_sphere_trimesh_hits(cap.a, cap.radius, tm, sc.tri_hits, 2u32, 1u32, mut sc.manifold_raw)
+    gather_sphere_trimesh_hits(cap.b, cap.radius, tm, sc.tri_hits, 2u32, 2u32, mut sc.manifold_raw)
+    let mid = cap.a.add(cap.b).mul(0.5f32)
     for hi in 0..sc.tri_hits.len() {
         let ti = sc.tri_hits[hi]
-        let o = ti.to_u64() * 3
+        let tu = ti.to_u64()
+        let o = tu * 3
         let t0 = tm.positions[tm.indices[o].to_u64()]
         let t1 = tm.positions[tm.indices[o + 1].to_u64()]
         let t2 = tm.positions[tm.indices[o + 2].to_u64()]
-        let tn = tm.tri_normals[ti.to_u64()]
-        collide_sphere_triangle(cap.a, cap.radius, t0, t1, t2, tn, (ti << 2u32) | 1u32, tm.surface, mut sc.manifold_raw)
-        collide_sphere_triangle(cap.b, cap.radius, t0, t1, t2, tn, (ti << 2u32) | 2u32, tm.surface, mut sc.manifold_raw)
-        let mid = cap.a.add(cap.b).mul(0.5f32)
         let cp = closest_point_triangle(mid, t0, t1, t2)
         let sp = closest_point_segment(cp, cap.a, cap.b)
-        collide_sphere_triangle(sp, cap.radius, t0, t1, t2, tn, (ti << 2u32) | 3u32, tm.surface, mut sc.manifold_raw)
+        if sphere_triangle_contact(sp, cap.radius, t0, t1, t2, tm.tri_normals[tu], tm.active_edges[tu], (ti << 2u32) | 3u32, tm.surface) is .Some((rc, _)) {
+            sc.manifold_raw.push(rc)
+        }
     }
     reduce_manifold(sc.manifold_raw, 4, mut sc.chosen, mut out)
 }
@@ -393,7 +466,8 @@ priv fn collide_obb_trimesh(box_a: WorldObb, tm: StaticTriMesh, mut sc: RigidScr
         let t0 = tm.positions[tm.indices[o].to_u64()]
         let t1 = tm.positions[tm.indices[o + 1].to_u64()]
         let t2 = tm.positions[tm.indices[o + 2].to_u64()]
-        collide_obb_triangle(box_a, t0, t1, t2, tm.tri_normals[ti.to_u64()], ti, tm.surface, mut sc.clip_a, mut sc.clip_b, mut sc.manifold_raw)
+        let tu = ti.to_u64()
+        collide_obb_triangle(box_a, t0, t1, t2, tm.tri_normals[tu], tm.active_edges[tu], ti, tm.surface, mut sc.clip_a, mut sc.clip_b, mut sc.manifold_raw)
     }
     reduce_manifold(sc.manifold_raw, 6, mut sc.chosen, mut out)
 }
@@ -468,8 +542,8 @@ priv fn collide_obb_heightfield(box_a: WorldObb, hf: Heightfield, mut sc: RigidS
                 let cid = ((iz * nx + ix) * 2).to_u32()
                 let n0 = vector_unit_or(p01.sub(p00).cross(p10.sub(p00)), v3(0.0, 1.0, 0.0))
                 let n1 = vector_unit_or(p01.sub(p11).cross(p10.sub(p11)).mul(-1.0f32), v3(0.0, 1.0, 0.0))
-                collide_obb_triangle(box_a, p00, p01, p10, n0, cid, surf, mut sc.clip_a, mut sc.clip_b, mut sc.manifold_raw)
-                collide_obb_triangle(box_a, p10, p01, p11, n1, cid + 1u32, surf, mut sc.clip_a, mut sc.clip_b, mut sc.manifold_raw)
+                collide_obb_triangle(box_a, p00, p01, p10, n0, TRI_ALL_ACTIVE, cid, surf, mut sc.clip_a, mut sc.clip_b, mut sc.manifold_raw)
+                collide_obb_triangle(box_a, p10, p01, p11, n1, TRI_ALL_ACTIVE, cid + 1u32, surf, mut sc.clip_a, mut sc.clip_b, mut sc.manifold_raw)
             }
         }
     }
@@ -522,6 +596,7 @@ priv fn sphere_cast_trimesh(
     let best_t = max_dist + 1.0f32
     let best_p = v3(0.0, 0.0, 0.0)
     let best_n = v3(0.0, 1.0, 0.0)
+    let best_t0_active = false
     for ti in hits {
         let o = ti.to_u64() * 3
         let a = tm.positions[tm.indices[o].to_u64()]
@@ -542,12 +617,14 @@ priv fn sphere_cast_trimesh(
         // Also test the center ray directly (for slightly embedded starts) and edge/vertex proximity.
         let dist0 = origin.sub(a).dot(n)
         if dist0 >= -radius * 0.5f32 && dist0 <= radius {
-            let cp = closest_point_triangle(origin, a, b, c)
+            let (cp, vfeat) = closest_triangle_feature(origin, a, b, c)
             let d = origin.sub(cp)
-            if d.dot(d) <= radius * radius && 0.0f32 < best_t {
+            let active = tri_feature_active(tm.active_edges[ti.to_u64()], vfeat)
+            if d.dot(d) <= radius * radius && (0.0f32 < best_t || (best_t == 0.0f32 && active && !best_t0_active)) {
                 best_t = 0.0f32
-                best_p = cp
+                best_p = if active { cp } else { origin.sub(n.mul(dist0)) }
                 best_n = n
+                best_t0_active = active
             }
         }
     }

@@ -1,0 +1,434 @@
+/// Hermetic regression tests for `StaticTriMesh` internal-edge seam removal:
+/// spheres, capsules, OBBs, and `ConvexHull`s sliding across flat subdivided
+/// coplanar meshes (welded and unwelded duplicate vertices, grid-aligned and
+/// diagonal), plus controls for convex 90-degree curbs, boundary cliff edges,
+/// concave 90-degree wall-floor corners, zero warm-step allocations, and
+/// bit-exact determinism.
+namespace bloodshot
+
+/// Subdivided flat XZ floor at `y = 0` facing `+Y`. When `welded` is false,
+/// every triangle emits 3 distinct duplicate-position vertices.
+priv fn make_flat_grid(
+    x0: f32, z0: f32, nx: u64, nz: u64, cell: f32, welded: bool,
+) -> StaticTriMesh {
+    let m = Mesh3D {}
+    let up = v3(0.0, 1.0, 0.0)
+    if welded {
+        let stride = nx + 1
+        for iz in 0..=nz {
+            let z = z0 + iz.to_f32() * cell
+            for ix in 0..=nx {
+                let x = x0 + ix.to_f32() * cell
+                m.vertex(v3(x, 0.0, z), up, 0.0, 0.0)
+            }
+        }
+        for iz in 0..nz {
+            for ix in 0..nx {
+                let i00 = iz * stride + ix
+                let i10 = i00 + 1
+                let i01 = i00 + stride
+                let i11 = i01 + 1
+                m.triangle(i00, i01, i10)
+                m.triangle(i10, i01, i11)
+            }
+        }
+    } else {
+        let base: u64 = 0
+        for iz in 0..nz {
+            let za = z0 + iz.to_f32() * cell
+            let zb = za + cell
+            for ix in 0..nx {
+                let xa = x0 + ix.to_f32() * cell
+                let xb = xa + cell
+                m.vertex(v3(xa, 0.0, za), up, 0.0, 0.0)
+                m.vertex(v3(xa, 0.0, zb), up, 0.0, 0.0)
+                m.vertex(v3(xb, 0.0, za), up, 0.0, 0.0)
+                m.triangle(base, base + 1, base + 2)
+                base += 3
+                m.vertex(v3(xb, 0.0, za), up, 0.0, 0.0)
+                m.vertex(v3(xa, 0.0, zb), up, 0.0, 0.0)
+                m.vertex(v3(xb, 0.0, zb), up, 0.0, 0.0)
+                m.triangle(base, base + 1, base + 2)
+                base += 3
+            }
+        }
+    }
+    StaticTriMesh.from_mesh(m, .Steel)
+}
+
+/// Lower floor `x in [-4, 0]` at `y = 0`, vertical riser at `x = 0` facing `-X`
+/// up to `y = step_h`, and optional upper floor `x in [0, 4]` at `y = step_h`.
+/// Consistently oriented CCW manifold mesh.
+priv fn make_step_or_corner(step_h: f32, with_upper: bool) -> StaticTriMesh {
+    let m = Mesh3D {}
+    let up = v3(0.0, 1.0, 0.0)
+    let left = v3(-1.0, 0.0, 0.0)
+    let z0 = -3.0f32
+    let z1 = 3.0f32
+    // 0..3: lower floor
+    m.vertex(v3(-4.0, 0.0, z0), up, 0.0, 0.0)
+    m.vertex(v3(0.0, 0.0, z0), up, 0.0, 0.0)
+    m.vertex(v3(-4.0, 0.0, z1), up, 0.0, 0.0)
+    m.vertex(v3(0.0, 0.0, z1), up, 0.0, 0.0)
+    m.triangle(0, 2, 1)
+    m.triangle(1, 2, 3)
+    // 4..5: top of riser at x = 0 (shares 1, 3 at bottom)
+    m.vertex(v3(0.0, step_h, z0), left, 0.0, 0.0)
+    m.vertex(v3(0.0, step_h, z1), left, 0.0, 0.0)
+    m.triangle(1, 3, 4)
+    m.triangle(4, 3, 5)
+    if with_upper {
+        // 6..7: far edge of upper floor (shares 4, 5 at top of riser)
+        m.vertex(v3(4.0, step_h, z0), up, 0.0, 0.0)
+        m.vertex(v3(4.0, step_h, z1), up, 0.0, 0.0)
+        m.triangle(4, 5, 6)
+        m.triangle(6, 5, 7)
+    }
+    StaticTriMesh.from_mesh(m, .Concrete)
+}
+
+@derive(Copy)
+priv struct SlideMetrics {
+    priv peak_vy: f32
+    priv speed_loss: f32
+    priv peak_tilt_deg: f32
+    priv peak_omega: f32
+    priv min_y: f32
+}
+
+/// Slide one body across `tm` for `steps` at 120 Hz and report peak upward `v_y`,
+/// horizontal speed loss, peak tilt (from `start_rot`'s local `+Y`), peak `|omega|`,
+/// and minimum center `y`.
+priv fn run_slide(
+    move tm: StaticTriMesh,
+    move hull_opt: Option<ConvexHull>,
+    col: RigidCollider,
+    start_pos: V3,
+    start_rot: RigidQuat,
+    start_vel: V3,
+    steps: u64,
+) -> SlideMetrics {
+    let w = RigidWorld.new(RigidConfig { substep_hz: 480, sleep_enabled: false })
+    w.push_trimesh(move tm)
+    let use_col = match hull_opt {
+        .Some(h) => {
+            let hid = w.push_hull(move h)
+            RigidCollider { shape: .Convex { hull: hid }, ..col }
+        }
+        .None => col
+    }
+    let id = w.push_body(BodySpec {
+        position: start_pos
+        rotation: start_rot
+        velocity: start_vel
+        mass: 5.0
+        linear_damping: 0.0
+        angular_damping: 0.0
+        colliders: [use_col]
+    })
+    let v0_h = std.f32.sqrt(start_vel.x * start_vel.x + start_vel.z * start_vel.z)
+    let ref_up = start_rot.rotate(v3(0.0, 1.0, 0.0))
+    let dt = 1.0f32 / 120.0f32
+    let peak_vy = 0.0f32
+    let peak_tilt = 0.0f32
+    let peak_omega = 0.0f32
+    let min_y = start_pos.y
+    for _ in 0..steps {
+        w.step(dt)
+        let p = w.pose(id)
+        assert pose_is_finite(p)
+        if p.velocity.y > peak_vy { peak_vy = p.velocity.y }
+        if p.position.y < min_y { min_y = p.position.y }
+        let om = p.angular_velocity.length()
+        if om > peak_omega { peak_omega = om }
+        let tilt = body_tilt_deg(p.rotation, ref_up)
+        if tilt > peak_tilt { peak_tilt = tilt }
+    }
+    let fin = w.pose(id)
+    let v1_h = std.f32.sqrt(fin.velocity.x * fin.velocity.x + fin.velocity.z * fin.velocity.z)
+    SlideMetrics {
+        peak_vy
+        speed_loss: v0_h - v1_h
+        peak_tilt_deg: peak_tilt
+        peak_omega
+        min_y
+    }
+}
+
+priv fn build_mixed_grid_world() -> (RigidWorld, u32) {
+    let w = RigidWorld.new(RigidConfig { substep_hz: 480, sleep_enabled: false, min_event_impulse: 1.0e9, min_event_slip: 1.0e9 })
+    w.push_trimesh(make_flat_grid(-2.0, -4.0, 24, 16, 0.5, true))
+    let hid = w.push_hull(ConvexHull.from_box(v3(0.22, 0.18, 0.22)))
+    let q_cap = RigidQuat.from_axis_angle(v3(1.0, 0.0, 0.0), 0.5f32 * std.f32.PI)
+    let _ = w.push_body(BodySpec {
+        position: v3(0.1, 0.248, -2.0), velocity: v3(6.0, 0.0, 0.0), mass: 3.0
+        linear_damping: 0.0, angular_damping: 0.0
+        colliders: [RigidCollider { shape: .Sphere { radius: 0.25 }, surface: .Steel, friction_scale: 0.0, restitution_scale: 0.0 }]
+    })
+    let _ = w.push_body(BodySpec {
+        position: v3(0.1, 0.198, -0.7), rotation: q_cap, velocity: v3(6.0, 0.0, 0.0), mass: 4.0
+        linear_damping: 0.0, angular_damping: 0.0
+        colliders: [RigidCollider { shape: .Capsule { radius: 0.2, half_height: 0.2 }, surface: .Steel, friction_scale: 0.0, restitution_scale: 0.0 }]
+    })
+    let _ = w.push_body(BodySpec {
+        position: v3(0.1, 0.198, 0.7), velocity: v3(6.0, 0.0, 0.0), mass: 5.0
+        linear_damping: 0.0, angular_damping: 0.0
+        colliders: [RigidCollider { shape: .Obb { half: v3(0.22, 0.2, 0.22) }, surface: .Steel, friction_scale: 0.0, restitution_scale: 0.0 }]
+    })
+    let _ = w.push_body(BodySpec {
+        position: v3(0.1, 0.178, 2.0), velocity: v3(6.0, 0.0, 0.0), mass: 5.0
+        linear_damping: 0.0, angular_damping: 0.0
+        colliders: [RigidCollider { shape: .Convex { hull: hid }, surface: .Steel, friction_scale: 0.0, restitution_scale: 0.0 }]
+    })
+    (move w, 4u32)
+}
+
+test "bloodshot.rigid: sphere slides smoothly across welded and unwelded StaticTriMesh seams" {
+    let r = 0.25f32
+    let col = RigidCollider { shape: .Sphere { radius: r }, surface: .Steel, friction_scale: 0.0, restitution_scale: 0.0 }
+    let id = RigidQuat {}
+
+    // 1. Grid-aligned, welded, 2 mm depressed start, 10 m/s across ~16 seams.
+    let m_weld = run_slide(
+        make_flat_grid(-1.0, -2.0, 24, 8, 0.5, true), .None, col,
+        v3(0.05, r - 0.002, 0.13), id, v3(10.0, 0.0, 0.0), 96,
+    )
+    // 2. Grid-aligned, unwelded duplicate vertices, 2 mm depressed start, 10 m/s.
+    let m_unweld = run_slide(
+        make_flat_grid(-1.0, -2.0, 24, 8, 0.5, false), .None, col,
+        v3(0.05, r - 0.002, 0.13), id, v3(10.0, 0.0, 0.0), 96,
+    )
+    // 3. Diagonal, welded, 3 mm depressed start, 12 m/s across grid + diagonal seams.
+    let m_diag = run_slide(
+        make_flat_grid(-1.0, -1.0, 20, 20, 0.5, true), .None, col,
+        v3(0.05, r - 0.003, 0.05), id, v3(8.485281, 0.0, 8.485281), 84,
+    )
+    // 4. Low-friction rolling, welded, 2 mm depressed start, 10 m/s.
+    let col_roll = RigidCollider { shape: .Sphere { radius: r }, surface: .Steel, friction_scale: 0.2, restitution_scale: 0.0 }
+    let m_roll = run_slide(
+        make_flat_grid(-1.0, -2.0, 24, 8, 0.5, true), .None, col_roll,
+        v3(0.05, r - 0.002, 0.13), id, v3(10.0, 0.0, 0.0), 96,
+    )
+
+    assert m_weld.peak_vy < 0.01f32
+    assert std.f32.abs(m_weld.speed_loss) < 1.0e-3f32
+    assert m_unweld.peak_vy < 0.01f32
+    assert std.f32.abs(m_unweld.speed_loss) < 1.0e-3f32
+    assert m_diag.peak_vy < 0.05f32
+    assert std.f32.abs(m_diag.speed_loss) < 1.0e-3f32
+    assert m_roll.peak_vy < 0.01f32
+    assert m_weld.min_y > r - 0.01f32
+
+    // Exact shared-edge and shared-vertex centers must still produce an upward contact.
+    let tm = make_flat_grid(-1.0, -1.0, 4, 4, 0.5, false)
+    let sc = RigidScratch {}
+    let out: Vec<RawContact> = []
+    collide_sphere_trimesh(v3(0.0, r - 0.002, 0.25), r, tm, mut sc, mut out)
+    assert !out.is_empty()
+    for c in out { assert c.normal.y > 0.9999f32 }
+    out.clear()
+    collide_sphere_trimesh(v3(0.0, r - 0.002, 0.0), r, tm, mut sc, mut out)
+    assert !out.is_empty()
+    for c in out { assert c.normal.y > 0.9999f32 }
+}
+
+test "bloodshot.rigid: capsule, OBB, and ConvexHull slide smoothly across StaticTriMesh seams" {
+    let id = RigidQuat {}
+    let q_horiz = RigidQuat.from_axis_angle(v3(1.0, 0.0, 0.0), 0.5f32 * std.f32.PI)
+    let col_cap = RigidCollider {
+        shape: .Capsule { radius: 0.2, half_height: 0.2 }
+        surface: .Steel, friction_scale: 0.0, restitution_scale: 0.0
+    }
+    let m_cap_h = run_slide(
+        make_flat_grid(-1.0, -2.0, 24, 8, 0.5, true), .None, col_cap,
+        v3(0.05, 0.2 - 0.002, 0.13), q_horiz, v3(10.0, 0.0, 0.0), 96,
+    )
+    let m_cap_u = run_slide(
+        make_flat_grid(-1.0, -2.0, 24, 8, 0.5, false), .None, col_cap,
+        v3(0.05, 0.4 - 0.002, 0.13), id, v3(10.0, 0.0, 0.0), 96,
+    )
+
+    let col_obb = RigidCollider {
+        shape: .Obb { half: v3(0.25, 0.2, 0.25) }
+        surface: .Steel, friction_scale: 0.0, restitution_scale: 0.0
+    }
+    let m_obb_2 = run_slide(
+        make_flat_grid(-1.0, -2.0, 24, 8, 0.5, true), .None, col_obb,
+        v3(0.05, 0.2 - 0.002, 0.13), id, v3(10.0, 0.0, 0.0), 96,
+    )
+    let q_yaw = RigidQuat.from_axis_angle(v3(0.0, 1.0, 0.0), 0.52f32)
+    let m_obb_8 = run_slide(
+        make_flat_grid(-1.0, -2.0, 24, 8, 0.5, false), .None, col_obb,
+        v3(0.2495, 0.2 - 0.008, 0.13), q_yaw, v3(10.0, 0.0, 0.0), 96,
+    )
+
+    let col_cvx = RigidCollider {
+        shape: .Convex { hull: 0u32 }
+        surface: .Steel, friction_scale: 0.0, restitution_scale: 0.0
+    }
+    let m_cvx_2 = run_slide(
+        make_flat_grid(-1.0, -2.0, 24, 8, 0.5, true),
+        .Some(ConvexHull.from_box(v3(0.25, 0.2, 0.25))), col_cvx,
+        v3(0.05, 0.2 - 0.002, 0.13), id, v3(10.0, 0.0, 0.0), 96,
+    )
+    let m_cvx_8 = run_slide(
+        make_flat_grid(-1.0, -2.0, 24, 8, 0.5, false),
+        .Some(ConvexHull.from_box(v3(0.25, 0.2, 0.25))), col_cvx,
+        v3(0.2505, 0.2 - 0.008, 0.25), id, v3(10.0, 0.0, 0.0), 96,
+    )
+
+
+    // Direct narrowphase check: deeply embedded (8 mm) OBB and ConvexHull just
+    // crossing an internal seam at x = 0.5 by 0.5 mm, plus a 45-deg tilted hull
+    // (EPA fallback, align_a <= 0.70) crossing the same internal seam.
+    let tm = make_flat_grid(-1.0, -1.0, 6, 6, 0.5, false)
+    let sc = RigidScratch {}
+    let out: Vec<RawContact> = []
+    let obb = world_obb_from_pose(v3(0.2505, 0.2 - 0.008, 0.25), id, col_obb, v3(0.25, 0.2, 0.6))
+    collide_obb_trimesh(obb, tm, mut sc, mut out)
+    let obb_min_ny = 1.0f32
+    for c in out { if c.normal.y < obb_min_ny { obb_min_ny = c.normal.y } }
+
+    let hulls: Vec<ConvexHull> = [ConvexHull.from_box(v3(0.25, 0.2, 0.25))]
+    let p_flat = v3(0.2505, 0.2 - 0.008, 0.25)
+    out.clear()
+    collide_convex_trimesh(hulls, 0u32, p_flat, id, world_convex_aabb(hulls[0], p_flat, id, col_cvx), tm, mut sc, mut out)
+    let cvx_flat_min_ny = 1.0f32
+    for c in out { if c.normal.y < cvx_flat_min_ny { cvx_flat_min_ny = c.normal.y } }
+
+    let q_tilt = RigidQuat.from_axis_angle(v3(0.0, 0.0, 1.0), 0.25f32 * std.f32.PI)
+    let half_diag = 0.25f32 * std.f32.sqrt(2.0f32)
+    let cubes: Vec<ConvexHull> = [ConvexHull.from_box(v3(0.25, 0.25, 0.25))]
+    let p_tilt = v3(0.495, half_diag - 0.008, 0.25)
+    out.clear()
+    collide_convex_trimesh(cubes, 0u32, p_tilt, q_tilt, world_convex_aabb(cubes[0], p_tilt, q_tilt, col_cvx), tm, mut sc, mut out)
+    let cvx_tilt_min_ny = 1.0f32
+    for c in out { if c.normal.y < cvx_tilt_min_ny { cvx_tilt_min_ny = c.normal.y } }
+
+    assert m_cap_h.peak_vy < 0.01f32 && std.f32.abs(m_cap_h.speed_loss) < 1.0e-3f32
+    assert m_cap_u.peak_vy < 0.01f32 && std.f32.abs(m_cap_u.speed_loss) < 1.0e-3f32
+    assert m_cap_u.peak_tilt_deg < 0.5f32
+    assert m_obb_2.peak_vy < 0.02f32 && std.f32.abs(m_obb_2.speed_loss) < 1.0e-3f32
+    assert std.f32.abs(m_obb_8.speed_loss) < 1.0e-3f32 && m_obb_8.peak_tilt_deg < 2.0f32
+    assert m_cvx_2.peak_vy < 0.02f32 && std.f32.abs(m_cvx_2.speed_loss) < 1.0e-3f32
+    assert std.f32.abs(m_cvx_8.speed_loss) < 1.0e-3f32 && m_cvx_8.peak_tilt_deg < 2.0f32
+    assert obb_min_ny > 0.999f32
+    assert cvx_flat_min_ny > 0.999f32
+    assert cvx_tilt_min_ny > 0.999f32
+}
+
+test "bloodshot.rigid: StaticTriMesh preserves convex curb, boundary cliff, and concave corner" {
+    let r = 0.25f32
+    let sc = RigidScratch {}
+    let out: Vec<RawContact> = []
+
+    // 1. Convex 90-deg curb (height 0.12 m): top edge at (0, 0.12, z) must stay active.
+    let curb = make_step_or_corner(0.12, true)
+    collide_sphere_trimesh(v3(-0.20, 0.248, 0.0), r, curb, mut sc, mut out)
+    let min_nx = 0.0f32
+    for c in out { if c.normal.x < min_nx { min_nx = c.normal.x } }
+    assert min_nx < -0.5f32
+
+    let col = RigidCollider { shape: .Sphere { radius: r }, surface: .Concrete, friction_scale: 0.0, restitution_scale: 0.0 }
+    let m_curb = run_slide(
+        make_step_or_corner(0.12, true), .None, col,
+        v3(-1.0, r, 0.0), RigidQuat {}, v3(6.0, 0.0, 0.0), 48,
+    )
+    assert m_curb.peak_vy > 1.0f32
+    assert m_curb.speed_loss > 1.0f32
+
+    // 2. Boundary edge of a flat platform ending at x = 0: must keep outward tilted normal.
+    let plat = make_flat_grid(-2.0, -2.0, 4, 8, 0.5, true)
+    out.clear()
+    collide_sphere_trimesh(v3(0.08, 0.23, 0.1), r, plat, mut sc, mut out)
+    assert !out.is_empty()
+    let max_nx = 0.0f32
+    for c in out { if c.normal.x > max_nx { max_nx = c.normal.x } }
+    assert max_nx > 0.25f32
+
+    let m_cliff = run_slide(
+        make_flat_grid(-2.0, -2.0, 4, 8, 0.5, true), .None, col,
+        v3(-0.5, r, 0.1), RigidQuat {}, v3(4.0, 0.0, 0.0), 60,
+    )
+    assert m_cliff.min_y < -0.2f32
+
+    // 3. Concave 90-deg wall-floor corner at x = 0: sphere stops cleanly and never tunnels.
+    for speed in [10.0f32, 25.0f32] {
+        let w = RigidWorld.new(RigidConfig { substep_hz: 480, sleep_enabled: false })
+        w.push_trimesh(make_step_or_corner(3.0, false))
+        let id = w.push_body(BodySpec {
+            position: v3(-1.5, r - 0.002, 0.0), velocity: v3(speed, 0.0, 0.0), mass: 5.0
+            linear_damping: 0.0, angular_damping: 0.0
+            colliders: [col]
+        })
+        let max_x = -10.0f32
+        let min_y = r
+        for _ in 0u64..60u64 {
+            w.step(1.0f32 / 120.0f32)
+            let p = w.pose(id)
+            assert pose_is_finite(p)
+            if p.position.x > max_x { max_x = p.position.x }
+            if p.position.y < min_y { min_y = p.position.y }
+        }
+        assert max_x <= -r + 0.02f32
+        assert min_y >= r - 0.02f32
+    }
+}
+
+test "bloodshot.rigid: StaticTriMesh seam sliding is zero-alloc when warm and bit-exact" {
+    let (w, n) = build_mixed_grid_world()
+    let dt = 1.0f32 / 60.0f32
+    for _ in 0u64..15u64 { w.step(dt) }
+    let a0 = std.perf.heap_allocs()
+    for _ in 0u64..15u64 { w.step(dt) }
+    let warm_allocs = std.perf.heap_allocs() - a0
+    assert warm_allocs == 0u64
+    let digest = hash_rigid_poses(w, n)
+
+    let (w2, n2) = build_mixed_grid_world()
+    assert n2 == n
+    for _ in 0u64..30u64 { w2.step(dt) }
+    assert hash_rigid_poses(w2, n2) == digest
+}
+test "bloodshot.rigid: StaticTriMesh active-edge masks and embedded sphere_cast seam projection" {
+    // 4x4 flat grid (32 tris): interior 2x2 cells (8 tris) have zero active edges/verts,
+    // identically for welded and unwelded duplicate-position meshes.
+    let g_weld = make_flat_grid(-1.0, -1.0, 4, 4, 0.5, true)
+    let g_unweld = make_flat_grid(-1.0, -1.0, 4, 4, 0.5, false)
+    assert g_weld.active_edges.len() == 32
+    assert g_unweld.active_edges.len() == 32
+    for t in 0..32u64 {
+        assert g_weld.active_edges[t] == g_unweld.active_edges[t]
+    }
+    for iz in 1..3u64 {
+        for ix in 1..3u64 {
+            let base = (iz * 4 + ix) * 2
+            assert g_weld.active_edges[base] == 0u8
+            assert g_weld.active_edges[base + 1] == 0u8
+        }
+    }
+    // Outer corner triangle (0, 0) touches boundary edges on x = -1 and z = -1.
+    assert (g_weld.active_edges[0] & TRI_EDGE_ALL) != 0u8
+
+    // Curb: tri 1 = (1, 2, 3) shares concave bottom edge (3, 1) [edge 2] with riser tri 2 = (1, 3, 4) [edge 0].
+    // Riser tri 3 = (4, 3, 5) shares convex top edge (5, 4) [edge 2] with upper tri 4 = (4, 5, 6) [edge 0].
+    let curb = make_step_or_corner(0.12, true)
+    assert (curb.active_edges[1] & 4u8) == 0u8
+    assert (curb.active_edges[2] & 1u8) == 0u8
+    assert (curb.active_edges[3] & 4u8) != 0u8
+    assert (curb.active_edges[4] & 1u8) != 0u8
+
+    // Embedded sphere_cast_trimesh near an internal seam projects directly beneath origin.
+    let stack: Vec<u32> = []
+    let hits: Vec<u32> = []
+    let origin = v3(-0.02, 0.248, 0.13)
+    let dir = vector_unit_or(v3(1.0, -0.01, 0.0), v3(1.0, 0.0, 0.0))
+    let .Some((t_hit, cp, n)) = sphere_cast_trimesh(origin, dir, 0.5, 0.25, g_unweld, mut stack, mut hits) else {
+        assert false
+        return
+    }
+    assert t_hit == 0.0f32
+    assert n.y > 0.9999f32
+    assert std.f32.abs(cp.x - origin.x) < 1.0e-5f32
+    assert std.f32.abs(cp.z - origin.z) < 1.0e-5f32
+}

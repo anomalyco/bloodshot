@@ -1,0 +1,374 @@
+/// Precomputed active-edge and active-vertex masks for `StaticTriMesh`
+/// internal-edge seam removal, plus `f64` Voronoi-region feature classification.
+///
+/// At build time, duplicate-position vertices (including unwelded flat-shaded
+/// or UV-split meshes) are deterministically quantized and welded, then every
+/// shared manifold edge with consistent opposite CCW winding is classified:
+/// coplanar (within 1 degree) and concave edges are marked inactive, while
+/// boundary, non-manifold, flipped-winding, 180-degree folded, and convex
+/// edges stay active. A welded vertex is active if any incident edge is active.
+///
+/// Mask layout (1 byte per triangle):
+///   bits 0..2: edges (v0, v1), (v1, v2), (v2, v0)
+///   bits 3..5: vertices v0, v1, v2
+namespace bloodshot
+
+priv const TRI_EDGE_ALL: u8 = 0x07u8
+priv const TRI_ALL_ACTIVE: u8 = 0x3fu8
+priv const TRI_FEAT_FACE: u8 = 7u8
+/// `cos(1 deg)`: shared edges flatter than 1 degree are treated as coplanar.
+priv const TRI_FLAT_COS: f64 = 0.9998476951563913
+priv const TRI_FLAT_COS_F32: f32 = 0.9998477f32
+/// Keep 180-degree folded-back knife-edge flaps active.
+priv const TRI_FOLD_COS: f64 = -0.999
+
+@derive(Copy)
+priv struct QuantVert {
+    priv qx: i64
+    priv qy: i64
+    priv qz: i64
+    priv orig: u32
+}
+
+@derive(Copy)
+priv struct SeamHalfEdge {
+    priv lo: u32
+    priv hi: u32
+    priv tri: u32
+    priv ia: u32
+    priv ib: u32
+    priv edge: u8
+    priv fwd: bool
+}
+
+@inline
+priv fn quantize_weld_coord(v: f32, inv_cell: f64) -> i64 {
+    let scaled = std.f64.max(-1.0e15, std.f64.min(1.0e15, v.to_f64() * inv_cell))
+    std.f64.round(scaled).to_i64()
+}
+
+/// Assign deterministic welded vertex IDs in `0..num_welded` to every vertex
+/// referenced by `indices`, returning `num_welded`.
+priv fn weld_seam_vertices(
+    positions: Vec<V3>,
+    indices: Vec<u32>,
+    mut out_ids: Vec<u32>,
+) -> u64 {
+    let nv = positions.len()
+    if nv == 0 || indices.is_empty() { return 0 }
+    let seen = Vec.filled<bool>(nv, false)
+    let p_first = positions[indices[0].to_u64()]
+    let min_x = p_first.x.to_f64()
+    let min_y = p_first.y.to_f64()
+    let min_z = p_first.z.to_f64()
+    let max_x = min_x
+    let max_y = min_y
+    let max_z = min_z
+    let ref_count: u64 = 0
+    for idx in indices {
+        let vi = idx.to_u64()
+        if seen[vi] { continue }
+        seen[vi] = true
+        ref_count += 1
+        let p = positions[vi]
+        let px = p.x.to_f64()
+        let py = p.y.to_f64()
+        let pz = p.z.to_f64()
+        if px < min_x { min_x = px }
+        if py < min_y { min_y = py }
+        if pz < min_z { min_z = pz }
+        if px > max_x { max_x = px }
+        if py > max_y { max_y = py }
+        if pz > max_z { max_z = pz }
+    }
+    let dx = max_x - min_x
+    let dy = max_y - min_y
+    let dz = max_z - min_z
+    let diag = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    let cell = std.f64.min(1.0e-5, std.f64.max(diag * 1.0e-6, 1.0e-9))
+    let inv_cell = 1.0 / cell
+    let max_abs = std.f64.max(
+        std.f64.max(std.f64.abs(min_x), std.f64.abs(max_x)),
+        std.f64.max(
+            std.f64.max(std.f64.abs(min_y), std.f64.abs(max_y)),
+            std.f64.max(std.f64.abs(min_z), std.f64.abs(max_z)),
+        ),
+    )
+    if max_abs > 0.0 && max_abs * inv_cell > 1.0e15 {
+        inv_cell = 1.0e15 / max_abs
+    }
+
+    let qverts = Vec.with_capacity<QuantVert>(ref_count)
+    for vi in 0..nv {
+        if !seen[vi] { continue }
+        let p = positions[vi]
+        qverts.push(QuantVert {
+            qx: quantize_weld_coord(p.x, inv_cell)
+            qy: quantize_weld_coord(p.y, inv_cell)
+            qz: quantize_weld_coord(p.z, inv_cell)
+            orig: vi.to_u32()
+        })
+    }
+    qverts.sort_by { a, b =>
+        if a.qx != b.qx { return if a.qx < b.qx { .Less } else { .Greater } }
+        if a.qy != b.qy { return if a.qy < b.qy { .Less } else { .Greater } }
+        if a.qz != b.qz { return if a.qz < b.qz { .Less } else { .Greater } }
+        if a.orig < b.orig { .Less } else if a.orig > b.orig { .Greater } else { .Equal }
+    }
+
+    let cur_id: u32 = 0u32
+    for i in 0..qverts.len() {
+        if i > 0 {
+            let prev = qverts[i - 1]
+            let cur = qverts[i]
+            if cur.qx != prev.qx || cur.qy != prev.qy || cur.qz != prev.qz {
+                cur_id += 1u32
+            }
+        }
+        out_ids[qverts[i].orig.to_u64()] = cur_id
+    }
+    cur_id.to_u64() + 1
+}
+
+/// True when the shared manifold edge `a -> b` (directed CCW on triangle 0 with
+/// unit normal `n0`, opposite-directed on triangle 1 with unit normal `n1`) is
+/// coplanar within 1 degree or strictly concave.
+@inline
+priv fn shared_edge_inactive(a: V3, b: V3, n0: V3, n1: V3) -> bool {
+    let dn0 = dvec3_from_v3(n0)
+    let dn1 = dvec3_from_v3(n1)
+    let cos_a = dvec3_dot(dn0, dn1)
+    if cos_a >= TRI_FLAT_COS { return true }
+    if cos_a <= TRI_FOLD_COS { return false }
+    let de = dvec3_sub(dvec3_from_v3(b), dvec3_from_v3(a))
+    // For CCW triangle 0 along `a -> b`, `(n0 x n1) . (b - a)` is negative when
+    // triangle 1 bends toward `+n0` (concave) and positive when convex.
+    dvec3_dot(dvec3_cross(dn0, dn1), de) < 0.0
+}
+
+@inline
+priv fn push_half_edge(
+    mut edges: Vec<SeamHalfEdge>,
+    weld_ids: Vec<u32>,
+    tri: u32,
+    edge: u8,
+    ia: u32,
+    ib: u32,
+) {
+    let wa = weld_ids[ia.to_u64()]
+    let wb = weld_ids[ib.to_u64()]
+    if wa == wb { return }
+    let fwd = wa < wb
+    let lo = if fwd { wa } else { wb }
+    let hi = if fwd { wb } else { wa }
+    edges.push(SeamHalfEdge { lo, hi, tri, ia, ib, edge, fwd })
+}
+
+/// Compute one `u8` active-edge/active-vertex mask per triangle in `indices`.
+priv fn build_active_edge_masks(
+    positions: Vec<V3>,
+    indices: Vec<u32>,
+    tri_normals: Vec<V3>,
+) -> Vec<u8> {
+    let nt = indices.len() / 3
+    if nt == 0 { return [] }
+    let weld_ids = Vec.filled<u32>(positions.len(), 0u32)
+    let nw = weld_seam_vertices(positions, indices, mut weld_ids)
+
+    let edges = Vec.with_capacity<SeamHalfEdge>(nt * 3)
+    for t in 0..nt {
+        let o = t * 3
+        let i0 = indices[o]
+        let i1 = indices[o + 1]
+        let i2 = indices[o + 2]
+        let tu = t.to_u32()
+        push_half_edge(mut edges, weld_ids, tu, 0u8, i0, i1)
+        push_half_edge(mut edges, weld_ids, tu, 1u8, i1, i2)
+        push_half_edge(mut edges, weld_ids, tu, 2u8, i2, i0)
+    }
+    edges.sort_by { a, b =>
+        if a.lo != b.lo { return if a.lo < b.lo { .Less } else { .Greater } }
+        if a.hi != b.hi { return if a.hi < b.hi { .Less } else { .Greater } }
+        if a.tri != b.tri { return if a.tri < b.tri { .Less } else { .Greater } }
+        if a.edge < b.edge { .Less } else if a.edge > b.edge { .Greater } else { .Equal }
+    }
+
+    let masks = Vec.filled<u8>(nt, TRI_EDGE_ALL)
+    let ne = edges.len()
+    let i: u64 = 0
+    while i < ne {
+        let lo = edges[i].lo
+        let hi = edges[i].hi
+        let j = i + 1
+        while j < ne && edges[j].lo == lo && edges[j].hi == hi {
+            j += 1
+        }
+        if j - i == 2 {
+            let h0 = edges[i]
+            let h1 = edges[i + 1]
+            let t0 = h0.tri.to_u64()
+            let t1 = h1.tri.to_u64()
+            if t0 != t1 && h0.fwd != h1.fwd {
+                let a = positions[h0.ia.to_u64()]
+                let b = positions[h0.ib.to_u64()]
+                if shared_edge_inactive(a, b, tri_normals[t0], tri_normals[t1]) {
+                    masks[t0] = masks[t0] & (TRI_EDGE_ALL ^ (1u8 << h0.edge))
+                    masks[t1] = masks[t1] & (TRI_EDGE_ALL ^ (1u8 << h1.edge))
+                }
+            }
+        }
+        i = j
+    }
+
+    let vert_active = Vec.filled<bool>(nw, false)
+    for t in 0..nt {
+        let m = masks[t]
+        if m == 0u8 { continue }
+        let o = t * 3
+        let w0 = weld_ids[indices[o].to_u64()].to_u64()
+        let w1 = weld_ids[indices[o + 1].to_u64()].to_u64()
+        let w2 = weld_ids[indices[o + 2].to_u64()].to_u64()
+        if (m & 1u8) != 0u8 { vert_active[w0] = true; vert_active[w1] = true }
+        if (m & 2u8) != 0u8 { vert_active[w1] = true; vert_active[w2] = true }
+        if (m & 4u8) != 0u8 { vert_active[w2] = true; vert_active[w0] = true }
+    }
+    for t in 0..nt {
+        let o = t * 3
+        let m = masks[t]
+        if vert_active[weld_ids[indices[o].to_u64()].to_u64()] { m = m | 8u8 }
+        if vert_active[weld_ids[indices[o + 1].to_u64()].to_u64()] { m = m | 16u8 }
+        if vert_active[weld_ids[indices[o + 2].to_u64()].to_u64()] { m = m | 32u8 }
+        masks[t] = m
+    }
+    masks
+}
+
+/// Exact `f64` Ericson Voronoi-region closest point on `(a, b, c)` to `p`,
+/// returning `(closest_point, feature_mask)` where the 3-bit feature mask is
+/// `1=a, 2=b, 4=c, 3=ab, 6=bc, 5=ca, 7=face`.
+priv fn closest_triangle_feature(p: V3, a: V3, b: V3, c: V3) -> (V3, u8) {
+    let dp = dvec3_from_v3(p)
+    let da = dvec3_from_v3(a)
+    let db = dvec3_from_v3(b)
+    let dc = dvec3_from_v3(c)
+    let ab = dvec3_sub(db, da)
+    let ac = dvec3_sub(dc, da)
+    let ap = dvec3_sub(dp, da)
+    let d1 = dvec3_dot(ab, ap)
+    let d2 = dvec3_dot(ac, ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return (a, 1u8) }
+
+    let bp = dvec3_sub(dp, db)
+    let d3 = dvec3_dot(ab, bp)
+    let d4 = dvec3_dot(ac, bp)
+    if d3 >= 0.0 && d4 <= d3 { return (b, 2u8) }
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let denom = d1 - d3
+        let v = if denom > 0.0 { d1 / denom } else { 0.0 }
+        return (dvec3_to_v3(dvec3_add(da, dvec3_mul(ab, v))), 3u8)
+    }
+
+    let cp = dvec3_sub(dp, dc)
+    let d5 = dvec3_dot(ab, cp)
+    let d6 = dvec3_dot(ac, cp)
+    if d6 >= 0.0 && d5 <= d6 { return (c, 4u8) }
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let denom = d2 - d6
+        let w = if denom > 0.0 { d2 / denom } else { 0.0 }
+        return (dvec3_to_v3(dvec3_add(da, dvec3_mul(ac, w))), 5u8)
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let denom = (d4 - d3) + (d5 - d6)
+        let w = if denom > 0.0 { (d4 - d3) / denom } else { 0.0 }
+        return (dvec3_to_v3(dvec3_add(db, dvec3_mul(dvec3_sub(dc, db), w))), 6u8)
+    }
+
+    let sum = va + vb + vc
+    if !(sum > 0.0) { return (a, 1u8) }
+    let inv = 1.0 / sum
+    let out = dvec3_add(dvec3_add(da, dvec3_mul(ab, vb * inv)), dvec3_mul(ac, vc * inv))
+    (dvec3_to_v3(out), TRI_FEAT_FACE)
+}
+
+/// True when the 3-bit Voronoi feature `feat` is the face interior or an
+/// active edge/vertex according to `mask`.
+@inline
+priv fn tri_feature_active(mask: u8, feat: u8) -> bool {
+    match feat {
+        3u8 => (mask & 1u8) != 0u8
+        6u8 => (mask & 2u8) != 0u8
+        5u8 => (mask & 4u8) != 0u8
+        1u8 => (mask & 8u8) != 0u8
+        2u8 => (mask & 16u8) != 0u8
+        4u8 => (mask & 32u8) != 0u8
+        _ => true
+    }
+}
+
+/// True when the triangle's extreme supporting feature along a projected axis
+/// (`min` when `pick_min`, else `max`) is active under `mask`.
+@inline
+priv fn support_mask_active(p0: f32, p1: f32, p2: f32, pick_min: bool, mask: u8) -> bool {
+    if mask == TRI_ALL_ACTIVE { return true }
+    let tmin = std.num.min<f32>(p0, std.num.min<f32>(p1, p2))
+    let tmax = std.num.max<f32>(p0, std.num.max<f32>(p1, p2))
+    let eps = 1.0e-4f32 * std.num.max<f32>(1.0f32, tmax - tmin)
+    let ext = if pick_min { tmin } else { tmax }
+    let feat: u8 = 0u8
+    if std.f32.abs(p0 - ext) <= eps { feat = feat | 1u8 }
+    if std.f32.abs(p1 - ext) <= eps { feat = feat | 2u8 }
+    if std.f32.abs(p2 - ext) <= eps { feat = feat | 4u8 }
+    tri_feature_active(mask, feat)
+}
+
+@inline
+priv fn segment_dist_sq_f64(p: SolidVec3, a: SolidVec3, b: SolidVec3) -> f64 {
+    let ab = dvec3_sub(b, a)
+    let l2 = dvec3_len2(ab)
+    let t = if l2 > 1.0e-24 { std.f64.max(0.0, std.f64.min(1.0, dvec3_dot(dvec3_sub(p, a), ab) / l2)) } else { 0.0 }
+    dvec3_len2(dvec3_sub(p, dvec3_add(a, dvec3_mul(ab, t))))
+}
+
+/// True when a non-face-aligned contact `(pt, n)` against triangle `(a, b, c)`
+/// lands on an inactive internal edge or vertex (allowing `tol` for EPA
+/// midpoints or clipped points slightly inside the triangle boundary).
+priv fn hit_on_inactive_feature(
+    a: V3, b: V3, c: V3,
+    mask: u8,
+    pt: V3,
+    n: V3,
+    tol: f32,
+) -> bool {
+    if mask == 0u8 { return true }
+    if mask == TRI_ALL_ACTIVE { return false }
+    let (_, feat) = closest_triangle_feature(pt, a, b, c)
+    if feat != TRI_FEAT_FACE {
+        return !tri_feature_active(mask, feat)
+    }
+    let dp = dvec3_from_v3(pt)
+    let da = dvec3_from_v3(a)
+    let db = dvec3_from_v3(b)
+    let dc = dvec3_from_v3(c)
+    let td = std.f64.max(tol.to_f64(), 1.0e-5)
+    let tol2 = td * td
+    if (mask & 8u8) != 0u8 && dvec3_len2(dvec3_sub(dp, da)) <= tol2 { return false }
+    if (mask & 16u8) != 0u8 && dvec3_len2(dvec3_sub(dp, db)) <= tol2 { return false }
+    if (mask & 32u8) != 0u8 && dvec3_len2(dvec3_sub(dp, dc)) <= tol2 { return false }
+    let d0 = segment_dist_sq_f64(dp, da, db)
+    let d1 = segment_dist_sq_f64(dp, db, dc)
+    let d2 = segment_dist_sq_f64(dp, dc, da)
+    let best_d = d0
+    let best_e: u8 = 0u8
+    if d1 < best_d { best_d = d1; best_e = 1u8 }
+    if d2 < best_d { best_d = d2; best_e = 2u8 }
+    if best_d <= tol2 {
+        return (mask & (1u8 << best_e)) == 0u8
+    }
+    !support_mask_active(a.dot(n), b.dot(n), c.dot(n), false, mask)
+}
