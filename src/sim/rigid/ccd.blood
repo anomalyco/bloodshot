@@ -40,6 +40,262 @@ priv fn body_min_ccd_radius(b: RigidBodyState, hulls: Vec<ConvexHull>) -> f32 {
     r
 }
 
+/// World-space AABB of one collider at body pose `(pos, rot)` for swept CCD broadphase.
+priv fn collider_world_aabb(pos: V3, rot: RigidQuat, c: RigidCollider, hulls: Vec<ConvexHull>) -> RigidAabb {
+    match c.shape {
+        .Obb { half } => world_obb_aabb(world_obb_from_pose(pos, rot, c, half))
+        .Sphere { radius } => {
+            let wc = pos.add(rot.rotate(c.offset))
+            let r = std.num.max<f32>(radius, 0.002f32)
+            let rv = v3(r, r, r)
+            RigidAabb { min: wc.sub(rv), max: wc.add(rv) }
+        }
+        .Capsule { radius, half_height } => world_capsule_aabb(world_capsule_from_pose(pos, rot, c, radius, half_height))
+        .Convex { hull } => {
+            let hi = hull.to_u64()
+            if hi < hulls.len() {
+                world_convex_aabb(hulls[hi], pos, rot, c)
+            } else {
+                let wc = pos.add(rot.rotate(c.offset))
+                let rv = v3(0.01f32, 0.01f32, 0.01f32)
+                RigidAabb { min: wc.sub(rv), max: wc.add(rv) }
+            }
+        }
+    }
+}
+
+/// Exact directional support extent and supporting-feature centroid of collider `c`
+/// along `-n` (where `n` is a unit plane normal pointing toward the moving body).
+/// Averaging tied extrema avoids spurious torque on flat face or edge landings.
+priv fn collider_plane_support(pos: V3, rot: RigidQuat, c: RigidCollider, hulls: Vec<ConvexHull>, n: V3) -> (f32, V3) {
+    let oa = pos.add(rot.rotate(c.offset))
+    match c.shape {
+        .Sphere { radius } => {
+            let r = std.num.max<f32>(radius, 0.002f32)
+            (r, oa.sub(n.mul(r)))
+        }
+        .Obb { half } => {
+            let obb = world_obb_from_pose(pos, rot, c, half)
+            let ext = world_obb_project_radius(obb, n)
+            let sp = obb.center
+            for k in 0u64..3u64 {
+                let d = obb.axes[k].dot(n)
+                if std.f32.abs(d) > 1.0e-4f32 {
+                    let s = if d > 0.0f32 { -1.0f32 } else { 1.0f32 }
+                    sp = sp.add(obb.axes[k].mul(s * vector_axis(obb.half, k)))
+                }
+            }
+            (ext, sp)
+        }
+        .Capsule { radius, half_height } => {
+            let cap = world_capsule_from_pose(pos, rot, c, radius, half_height)
+            let da = n.dot(cap.a)
+            let db = n.dot(cap.b)
+            let base = if std.f32.abs(da - db) <= 1.0e-4f32 {
+                cap.a.add(cap.b).mul(0.5f32)
+            } else if da < db {
+                cap.a
+            } else {
+                cap.b
+            }
+            let ext = n.dot(oa) - (std.num.min<f32>(da, db) - cap.radius)
+            (ext, base.sub(n.mul(cap.radius)))
+        }
+        .Convex { hull } => {
+            let hi = hull.to_u64()
+            if hi >= hulls.len() || hulls[hi].vertices.is_empty() {
+                return (0.01f32, oa.sub(n.mul(0.01f32)))
+            }
+            let hq = rot.mul(c.rotation).normalized()
+            let ln = hq.inv_rotate(n)
+            let min_proj = 1.0e30f32
+            for v in hulls[hi].vertices {
+                let d = v.dot(ln)
+                if d < min_proj { min_proj = d }
+            }
+            let sum = v3(0.0, 0.0, 0.0)
+            let count: u64 = 0
+            for v in hulls[hi].vertices {
+                if v.dot(ln) <= min_proj + 1.0e-4f32 {
+                    sum = sum.add(v)
+                    count += 1
+                }
+            }
+            let avg = if count > 0 { sum.mul(1.0f32 / count.to_f32()) } else { v3(0.0, 0.0, 0.0) }
+            (-min_proj, oa.add(hq.rotate(avg)))
+        }
+    }
+}
+
+@derive(Copy)
+priv struct MovingSatState {
+    priv t_first: f32 = 0.0
+    priv t_last: f32 = 1.0
+    priv best_n: V3 = V3 { x: 0.0, y: 1.0, z: 0.0 }
+    priv min_pen: f32 = 1.0e30
+    priv min_pen_n: V3 = V3 { x: 0.0, y: 1.0, z: 0.0 }
+    priv best_kind: u32 = 0
+    priv min_pen_kind: u32 = 0
+    priv has_enter: bool = false
+}
+
+/// Intersect one unit separating axis into `st` for `a` translating by `rdisp`
+/// relative to `b` (`delta = a.center - b.center`). Returns false when separated.
+priv fn moving_sat_axis(
+    mut st: MovingSatState,
+    a: WorldObb,
+    b: WorldObb,
+    delta: V3,
+    rdisp: V3,
+    axis: V3,
+    kind: u64,
+) -> bool {
+    let r = world_obb_project_radius(a, axis) + world_obb_project_radius(b, axis)
+    let dist = delta.dot(axis)
+    let rel = rdisp.dot(axis)
+    let is_edge = kind >= 6u64
+    let pen = r - std.f32.abs(dist)
+    let pen_bias = if is_edge { 1.0e-5f32 } else { 0.0f32 }
+    if pen + pen_bias < st.min_pen {
+        st.min_pen = pen
+        st.min_pen_n = if dist >= 0.0f32 { axis } else { axis.mul(-1.0f32) }
+        st.min_pen_kind = kind.to_u32()
+    }
+    if std.f32.abs(rel) <= 1.0e-8f32 {
+        return std.f32.abs(dist) <= r
+    }
+    let inv = 1.0f32 / rel
+    let t0 = (-r - dist) * inv
+    let t1 = (r - dist) * inv
+    let (t_enter, t_exit, n_axis) = if rel < 0.0f32 {
+        (t1, t0, axis)
+    } else {
+        (t0, t1, axis.mul(-1.0f32))
+    }
+    if t_enter > st.t_first {
+        if !st.has_enter || !is_edge || t_enter > st.t_first + 1.0e-6f32 {
+            st.best_n = n_axis
+            st.best_kind = kind.to_u32()
+            st.has_enter = true
+        }
+        st.t_first = t_enter
+    }
+    if t_exit < st.t_last { st.t_last = t_exit }
+    st.t_first <= st.t_last
+}
+
+priv fn swept_obb_contact(a_hit: WorldObb, b: WorldObb, kind: u64, n: V3, mut sc: RigidScratch) -> V3 {
+    if kind >= 6u64 {
+        let ea = (kind - 6u64) / 3u64
+        let eb = (kind - 6u64) % 3u64
+        let (a0, a1) = obb_support_edge(a_hit, ea, n.mul(-1.0f32))
+        let (b0, b1) = obb_support_edge(b, eb, n)
+        let (pa, pb) = closest_points_segments(a0, a1, b0, b1)
+        return pa.add(pb).mul(0.5f32)
+    }
+    let pts = std.mem.replace(mut sc.raw, [])
+    pts.clear()
+    if kind < 3u64 {
+        let s = if a_hit.axes[kind].dot(n) >= 0.0f32 { -1.0f32 } else { 1.0f32 }
+        obb_face_manifold(a_hit, b, kind, s, true, .Steel, mut sc, mut pts)
+    } else {
+        let bi = kind - 3u64
+        let s = if b.axes[bi].dot(n) >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        obb_face_manifold(b, a_hit, bi, s, false, .Steel, mut sc, mut pts)
+    }
+    let count = pts.len()
+    let cp = if count > 0 {
+        let sum = v3(0.0, 0.0, 0.0)
+        for rc in pts { sum = sum.add(rc.point) }
+        sum.mul(1.0f32 / count.to_f32())
+    } else {
+        let pa = world_obb_closest_point(a_hit, b.center)
+        let pb = world_obb_closest_point(b, a_hit.center)
+        pa.add(pb).mul(0.5f32)
+    }
+    pts.clear()
+    sc.raw = move pts
+    cp
+}
+
+/// Exact 15-axis moving SAT for `a` translating along unit `rdir` over `[0, rdist]`
+/// against `b`. Returns `(t_dist, contact_point, normal)` with `normal` pointing B -> A.
+priv fn sweep_obb_obb(
+    a: WorldObb,
+    b: WorldObb,
+    rdir: V3,
+    rdist: f32,
+    mut sc: RigidScratch,
+) -> Option<(f32, V3, V3)> {
+    let delta = a.center.sub(b.center)
+    let rdisp = rdir.mul(rdist)
+    let st = MovingSatState {}
+    for i in 0u64..3u64 {
+        if !moving_sat_axis(mut st, a, b, delta, rdisp, a.axes[i], i) { return .None }
+    }
+    for i in 0u64..3u64 {
+        if !moving_sat_axis(mut st, a, b, delta, rdisp, b.axes[i], 3u64 + i) { return .None }
+    }
+    for i in 0u64..3u64 {
+        for j in 0u64..3u64 {
+            let cr = a.axes[i].cross(b.axes[j])
+            let len_sq = cr.dot(cr)
+            if len_sq < 1.0e-10f32 { continue }
+            let axis = cr.mul(1.0f32 / std.f32.sqrt(len_sq))
+            if !moving_sat_axis(mut st, a, b, delta, rdisp, axis, 6u64 + i * 3u64 + j) { return .None }
+        }
+    }
+    let (u, n, kind) = if st.has_enter {
+        (st.t_first, st.best_n, st.best_kind.to_u64())
+    } else {
+        (0.0f32, st.min_pen_n, st.min_pen_kind.to_u64())
+    }
+    let a_hit = WorldObb { center: a.center.add(rdisp.mul(u)), axes: a.axes, half: a.half }
+    let cp = swept_obb_contact(a_hit, b, kind, n, mut sc)
+    .Some((u * rdist, cp, n))
+}
+
+priv fn sweep_collider_pair(
+    hulls: Vec<ConvexHull>,
+    pa: V3, qa: RigidQuat, ca: RigidCollider, oa: V3, ra: f32,
+    pb: V3, qb: RigidQuat, cb: RigidCollider,
+    rdir: V3, rdist: f32,
+    mut sc: RigidScratch,
+) -> Option<(f32, V3, V3)> {
+    if ca.shape is .Obb { half: ha } {
+        let box_a = world_obb_from_pose(pa, qa, ca, ha)
+        if cb.shape is .Obb { half: hb } {
+            return sweep_obb_obb(box_a, world_obb_from_pose(pb, qb, cb, hb), rdir, rdist, mut sc)
+        }
+        if cb.shape is .Sphere { radius: rb } {
+            let sb_pos = pb.add(qb.rotate(cb.offset))
+            let .Some((t_hit, cp, n)) = sphere_cast_obb(sb_pos, rdir.mul(-1.0f32), rdist, rb, box_a) else {
+                return .None
+            }
+            return .Some((t_hit, cp.add(rdir.mul(t_hit)), n.mul(-1.0f32)))
+        }
+    }
+    match cb.shape {
+        .Obb { half } => sphere_cast_obb(oa, rdir, rdist, ra, world_obb_from_pose(pb, qb, cb, half))
+        .Sphere { radius } => sphere_cast_sphere(oa, rdir, rdist, ra, pb.add(qb.rotate(cb.offset)), radius)
+        .Capsule { radius, half_height } => {
+            let cap = world_capsule_from_pose(pb, qb, cb, radius, half_height)
+            let mid = cap.a.add(cap.b).mul(0.5f32)
+            sphere_cast_sphere(oa, rdir, rdist, ra, mid, radius + half_height * 0.5f32)
+        }
+        .Convex { hull } => {
+            let hi = hull.to_u64()
+            if hi < hulls.len() {
+                let hq = qb.mul(cb.rotation).normalized()
+                let hp = pb.add(qb.rotate(cb.offset))
+                sphere_cast_convex(oa, rdir, rdist, ra, hulls[hi], hp, hq)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
 /// Exact swept sphere-vs-sphere TOI distance in `[0, max_dist]` along unit `dir`.
 priv fn sphere_cast_sphere(origin: V3, dir: V3, max_dist: f32, ra: f32, cb: V3, rb: f32) -> Option<(f32, V3, V3)> {
     let m = origin.sub(cb)
@@ -74,21 +330,24 @@ priv fn ccd_find_earliest(w: RigidWorld, ai: u64, pos: V3, rot: RigidQuat, vel: 
         let ca = w.bodies[ai].colliders[sa]
         let ra = collider_ccd_radius(ca, w.hulls)
         let oa = pos.add(rot.rotate(ca.offset))
+        let aabb_a = collider_world_aabb(pos, rot, ca, w.hulls)
 
-        // 1. Static planes.
+        // 1. Static planes (exact directional support along -n).
         for pi in 0..w.planes.len() {
             let pl = w.planes[pi]
             let n = vector_unit_or(pl.normal, v3(0.0, 1.0, 0.0))
             let vn = vel.dot(n)
             if vn >= -1.0e-4f32 { continue }
-            let d0 = n.dot(oa) - pl.offset - ra
+            let (ext, sp) = collider_plane_support(pos, rot, ca, w.hulls, n)
+            let d0 = n.dot(oa) - pl.offset - ext
             let d1 = d0 + vn * rem_dt
-            if d0 >= -ra && d1 < 0.0f32 {
+            let allow_pen = std.num.max<f32>(ext, ra)
+            if d0 >= -allow_pen && d1 < 0.0f32 {
                 let toi = clamp_f32(d0 / (-vn * rem_dt), 0.0f32, 1.0f32)
                 if toi < best_toi {
                     best_toi = toi
                     best = .Some(CcdHit {
-                        toi, point: oa.add(disp.mul(toi)).sub(n.mul(ra)), normal: n
+                        toi, point: sp.add(disp.mul(toi)), normal: n
                         body_b: .None, col_a: ca, surface_b: pl.surface, fric_b: 1.0f32, rest_b: 1.0f32
                     })
                 }
@@ -120,11 +379,8 @@ priv fn ccd_find_earliest(w: RigidWorld, ai: u64, pos: V3, rot: RigidQuat, vel: 
             let rdisp = rvel.mul(rem_dt)
             let rdist = rdisp.length()
             if !(rdist > 1.0e-5f32) { continue }
-            let end_a = oa.add(rdisp)
-            let swept = bounds_expanded(RigidAabb {
-                min: v3(std.num.min<f32>(oa.x, end_a.x), std.num.min<f32>(oa.y, end_a.y), std.num.min<f32>(oa.z, end_a.z))
-                max: v3(std.num.max<f32>(oa.x, end_a.x), std.num.max<f32>(oa.y, end_a.y), std.num.max<f32>(oa.z, end_a.z))
-            }, ra + 0.005f32)
+            let end_box = RigidAabb { min: aabb_a.min.add(rdisp), max: aabb_a.max.add(rdisp) }
+            let swept = bounds_expanded(bounds_merge(aabb_a, end_box), 0.005f32)
             if !bounds_overlaps(swept, w.bodies[bi].aabb) { continue }
             let rdir = rdisp.mul(1.0f32 / rdist)
             let pb = w.bodies[bi].pos
@@ -132,26 +388,9 @@ priv fn ccd_find_earliest(w: RigidWorld, ai: u64, pos: V3, rot: RigidQuat, vel: 
 
             for sb in 0..w.bodies[bi].colliders.len() {
                 let cb = w.bodies[bi].colliders[sb]
-                let hit_opt: Option<(f32, V3, V3)> = match cb.shape {
-                    .Obb { half } => sphere_cast_obb(oa, rdir, rdist, ra, world_obb_from_pose(pb, qb, cb, half))
-                    .Sphere { radius } => sphere_cast_sphere(oa, rdir, rdist, ra, pb.add(qb.rotate(cb.offset)), radius)
-                    .Capsule { radius, half_height } => {
-                        let cap = world_capsule_from_pose(pb, qb, cb, radius, half_height)
-                        let mid = cap.a.add(cap.b).mul(0.5f32)
-                        sphere_cast_sphere(oa, rdir, rdist, ra, mid, radius + half_height * 0.5f32)
-                    }
-                    .Convex { hull } => {
-                        let hi = hull.to_u64()
-                        if hi < w.hulls.len() {
-                            let hq = qb.mul(cb.rotation).normalized()
-                            let hp = pb.add(qb.rotate(cb.offset))
-                            sphere_cast_convex(oa, rdir, rdist, ra, w.hulls[hi], hp, hq)
-                        } else {
-                            .None
-                        }
-                    }
-                }
-                let .Some((t_hit, cp, n)) = hit_opt else { continue }
+                let .Some((t_hit, cp, n)) = sweep_collider_pair(
+                    w.hulls, pos, rot, ca, oa, ra, pb, qb, cb, rdir, rdist, mut sc,
+                ) else { continue }
                 if !(rvel.dot(n) < -1.0e-4f32) { continue }
                 let toi = clamp_f32(t_hit / rdist, 0.0f32, 1.0f32)
                 if !(toi < best_toi) { continue }
