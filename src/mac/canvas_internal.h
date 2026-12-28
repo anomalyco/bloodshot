@@ -235,6 +235,25 @@ typedef struct {
     bool straight_alpha;
 } BsAvTarget;
 
+// Per-frame staged Scene3D input digests (SHA-256) captured under bs_cv_mu before
+// canvas_encode runs. Cleared by canvas_begin and each Scene3D upload.
+typedef struct {
+    bool ready, was_viewer, has_history;
+    bool has_reveal, has_spheres, has_mat_ext, has_mediums;
+    uint64_t bank_gen, groom_gen, maps_gen;
+    uint8_t scene[32], reveal[32], spheres[32], mat_ext[32], mediums[32];
+} BsScene3DInput;
+
+// 1-entry hold-cache tag for BsCanvas.exposure.plate (no extra GPU allocation).
+// Valid only while exposure.plate holds the exact completed output of the last
+// eligible bs_trace_render call on this canvas.
+typedef struct {
+    bool valid;
+    uint32_t width, height;
+    uint64_t format, bpr, device_ptr, device_reg;
+    uint8_t key[32];
+} BsScene3DCache;
+
 typedef struct {
     // The frame, from canvas_begin and canvas_arm_base.
     BsAvTarget av;                 // av.dst nil: the frame stays on the canvas
@@ -267,6 +286,8 @@ typedef struct {
     BsLayerMesh mesh;
     // Size-keyed textures, kept across frames.
     BsTrace trace;
+    BsScene3DInput trace_input;
+    BsScene3DCache trace_cache;
     BsCards cards;
     uint64_t exr_handle, exr_picture;
     float exr_gain;
@@ -477,6 +498,11 @@ typedef struct {
     uint32_t cinema_seed;
 } BsCanvasBaseSpec;
 
+void bs_cv_scene3d_cache_invalidate(BsCanvas *cv);
+bool bs_cv_scene3d_cache_key(const BsCanvas *cv, bool has_backdrop, bool mutates_plate,
+                             uint32_t w, uint32_t h, uint8_t out_key[32]);
+bool bs_cv_scene3d_cache_hit(const BsCanvas *cv, const uint8_t key[32], uint32_t w, uint32_t h);
+void bs_cv_scene3d_cache_store(BsCanvas *cv, const uint8_t key[32], uint32_t w, uint32_t h);
 bool bs_cv_encode_flush(id<MTLCommandBuffer> cb, uint32_t mode, id<MTLTexture> src);
 bool bs_cv_encode_tails(id<MTLCommandBuffer> cb, id<MTLTexture> base, id<MTLTexture> hud);
 bool bs_cv_verify_linear_receipt(const BsDualTex *t, uint32_t w, uint32_t h);

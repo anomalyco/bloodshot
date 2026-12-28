@@ -36,6 +36,7 @@ id<MTLComputePipelineState> bs_metal_compile_pipeline(NSString *source, NSString
 id<MTLComputeCommandEncoder> bs_metal_compute(id<MTLCommandBuffer> cb, const char *what, char *err_buf, size_t err_cap);
 id<MTLBlitCommandEncoder> bs_metal_blit(id<MTLCommandBuffer> cb, const char *what, char *err_buf, size_t err_cap);
 id<MTLAccelerationStructureCommandEncoder> bs_metal_accel(id<MTLCommandBuffer> cb, const char *what, char *err_buf, size_t err_cap);
+bool bs_metal_fault_pending(void);
 
 // Dispatches `w x h` threads in 16 x 16 groups and ends `ce`. False, with nothing encoded, when
 // `ce` is nil.

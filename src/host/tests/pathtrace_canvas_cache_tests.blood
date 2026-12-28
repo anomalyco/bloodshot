@@ -1,0 +1,469 @@
+/// Hermetic regression tests for the macOS MetalRT 1-entry canvas Scene3D hold cache.
+/// Verifies cache hits on held 3D shots with changing 2D overlays and CinemaGrade,
+/// byte-identical BGRA frames and linear EXR negatives against BLOODSHOT_NO_CACHE=1,
+/// cache misses on every changed 3D input or sideband, and fail-closed fault injection.
+namespace bloodshot
+
+priv extern service CanvasCacheFaultHost {
+    fn fail_next_encoders(n: u32) -> u64 = "bloodshot_gpu_fail_next_encoders"
+}
+
+@derive(Copy)
+priv struct ShiftQuadSource {
+    shift: f32
+}
+
+impl PatchSource for ShiftQuadSource {
+    fn sample_vertex(src: ShiftQuadSource, i: u64, t_ns: u64) -> PatchVertex {
+        let u = if (i % 2) == 1 { 0.45 } else { -0.45 }
+        let v = if i >= 2 { 0.45 } else { -0.45 }
+        let dx = if t_ns > 0 { src.shift } else { -src.shift }
+        PatchVertex { point: v3(u + dx, v, 0.35), normal: v3(0.0, 0.0, 1.0) }
+    }
+}
+
+@derive(Copy)
+priv struct HoldRig {
+    panel: MeshId
+    ball: MeshId
+    box_mesh: MeshId
+    dyn_quad: DynamicMesh3D
+    mask_map: Map3D
+    vol_id: VolId
+    variant: u32 = 0u32
+    overlay_x: f32 = -1.0
+    vignette: f32 = 0.0
+    bloom: f32 = 0.0
+}
+
+priv fn append_face(mut m: Mesh3D, a: V3, b: V3, c: V3, d: V3, n: V3) {
+    let base = m.positions.len()
+    m.vertex(a, n, 0.0, 0.0)
+    m.vertex(b, n, 1.0, 0.0)
+    m.vertex(c, n, 1.0, 1.0)
+    m.vertex(d, n, 0.0, 1.0)
+    m.triangle(base, base + 1, base + 2)
+    m.triangle(base, base + 2, base + 3)
+}
+
+priv fn unit_cube_mesh() -> Mesh3D {
+    let m = Mesh3D {}
+    let p000 = v3(-0.6, -0.6, -0.6)
+    let p100 = v3(0.6, -0.6, -0.6)
+    let p110 = v3(0.6, 0.6, -0.6)
+    let p010 = v3(-0.6, 0.6, -0.6)
+    let p001 = v3(-0.6, -0.6, 0.6)
+    let p101 = v3(0.6, -0.6, 0.6)
+    let p111 = v3(0.6, 0.6, 0.6)
+    let p011 = v3(-0.6, 0.6, 0.6)
+    append_face(mut m, p001, p101, p111, p011, v3(0.0, 0.0, 1.0))
+    append_face(mut m, p100, p000, p010, p110, v3(0.0, 0.0, -1.0))
+    append_face(mut m, p101, p100, p110, p111, v3(1.0, 0.0, 0.0))
+    append_face(mut m, p000, p001, p011, p010, v3(-1.0, 0.0, 0.0))
+    append_face(mut m, p011, p111, p110, p010, v3(0.0, 1.0, 0.0))
+    append_face(mut m, p000, p100, p101, p001, v3(0.0, -1.0, 0.0))
+    m
+}
+
+priv fn quad_patch_mesh() -> Mesh3D {
+    let m = Mesh3D {}
+    m.vertex(v3(-0.45, -0.45, 0.35), v3(0.0, 0.0, 1.0), 0.0, 0.0)
+    m.vertex(v3(0.45, -0.45, 0.35), v3(0.0, 0.0, 1.0), 1.0, 0.0)
+    m.vertex(v3(-0.45, 0.45, 0.35), v3(0.0, 0.0, 1.0), 0.0, 1.0)
+    m.vertex(v3(0.45, 0.45, 0.35), v3(0.0, 0.0, 1.0), 1.0, 1.0)
+    m.triangle(0, 1, 3)
+    m.triangle(0, 3, 2)
+    m
+}
+
+priv fn build_hold_scene(w: u32, h: u32) -> Scene<HoldRig> fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let ball = g.add(Mesh3D.sphere(0.48, 2))
+    let box_mesh = g.add(unit_cube_mesh())
+    let dyn_quad = g.add_dynamic_mesh(quad_patch_mesh(), false)?
+    let rgba: Vec<u8> = []
+    for _y in 0..4 {
+        for x in 0..16 {
+            let left = x < 8
+            rgba.push(if left { 255u8 } else { 0u8 })
+            rgba.push(if left { 0u8 } else { 255u8 })
+            rgba.push(0u8)
+            rgba.push(255u8)
+        }
+    }
+    let raw = g.image(16u32, 4u32, rgba.view_of())?
+    let mask_map = Map3D { index: raw.index, wrap_u: .Clamp, wrap_v: .Clamp }
+    let vol = Vol3D.new(8u32, 8u32, 8u32)?
+    for z in 0u32..8u32 {
+        for y in 0u32..8u32 {
+            for x in 0u32..8u32 {
+                vol.set(x, y, z, (0.9, 0.2, 1.0, 1.0))
+            }
+        }
+    }
+    let vol_id = g.volume(vol, .Rgba8Unorm)?
+    let spec = CanvasSpec {
+        width_px: EvenPx(w), height_px: EvenPx(h), scale: .OneX,
+        shutter_samples: SubSamples(1u8), ..CanvasSpec.hd1080p60()
+    }
+    Scene<HoldRig> {
+        title: "CanvasHoldCache", spec, duration_ns: NS_PER_S,
+        rig: HoldRig { panel, ball, box_mesh, dyn_quad, mask_map, vol_id },
+        geometry: move g, tl: CompiledTimeline.empty(NS_PER_S), audio: [],
+    }
+}
+
+priv fn populate_variant(r: HoldRig, mut s: Scene3D) {
+    let eye = if r.variant == 1u32 { v3(0.85, 0.35, 3.4) } else { v3(0.0, 0.0, 3.4) }
+    let key = if r.variant == 4u32 { 97u64 } else { 11u64 }
+    let cam = Camera3D { eye, target: v3(0.0, 0.0, 0.0), focus_distance: 3.4, fov_y_deg: 42.0 }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(key), spp: 2u32, bounces: 2u32, denoise_passes: 0u32,
+        environment: v3(0.08, 0.09, 0.12), firefly_limit: 0.0,
+    })
+    let light_rgb = if r.variant == 2u32 { v3(4.0, 36.0, 6.0) } else { v3(28.0, 22.0, 18.0) }
+    s.softbox(r.panel, v3(0.6, 1.8, 2.2), v3(0.9, 0.0, 0.0), v3(0.0, 0.0, 0.9), light_rgb)
+    s.instance(r.panel, Transform3D.at(v3(0.0, 0.0, -1.2)).scaled(6.0, 6.0, 1.0),
+        Material3D { albedo: v3(0.28, 0.30, 0.34), roughness: 0.85 })
+    if r.variant == 5u32 || r.variant == 6u32 {
+        let mask = if r.variant == 5u32 { r.mask_map.r() } else { r.mask_map.g() }
+        let coat = 1.0
+        s.instance(r.panel, Transform3D.at(v3(0.0, 0.0, 0.2)).scaled(2.4, 2.4, 1.0), Material3D {
+            albedo: v3(0.04, 0.04, 0.04), roughness: 1.0, specular_weight: 0.0,
+            clearcoat: coat, coat_roughness: 0.25, coat_ior: 1.8,
+            masks: MaterialMasks3D { clearcoat: mask },
+        })
+        return
+    }
+    if r.variant == 9u32 || r.variant == 10u32 {
+        let emit = if r.variant == 9u32 { v3(1.0, 0.2, 0.1) } else { v3(0.1, 0.3, 1.0) }
+        let med = Medium3D {
+            volume: r.vol_id, half_extent: v3(0.6, 0.6, 0.6), majorant: 8.0,
+            sigma_s_scale: 4.0, emit_color: emit, emit_scale: 5.0,
+            max_steps: 64u32, max_scatters: 4u32,
+        }
+        s.instance(r.box_mesh, Transform3D {}, Material3D {
+            albedo: v3(1.0, 1.0, 1.0), roughness: 0.02, ior: 1.4, transmission: 1.0, medium: med,
+        })
+        return
+    }
+    if r.variant == 13u32 || r.variant == 14u32 {
+        let pose_ns = if r.variant == 13u32 { 0u64 } else { NS_PER_S }
+        s.dynamic_instance(r.dyn_quad, ShiftQuadSource { shift: 0.45 }, pose_ns, Transform3D {},
+            Material3D { emission: v3(1.2, 0.25, 0.1) })
+        return
+    }
+    let albedo = if r.variant == 3u32 { v3(0.1, 0.25, 0.9) } else { v3(0.85, 0.22, 0.18) }
+    s.instance(r.ball, Transform3D {}, Material3D { albedo, roughness: 0.45 })
+    if r.variant == 7u32 || r.variant == 8u32 {
+        let cloud = SphereCloud3D {}
+        let sx = if r.variant == 7u32 { -0.65 } else { 0.65 }
+        cloud.push(v3(sx, 0.0, 0.5), 0.32)
+        s.sphere_cloud(cloud, Transform3D {}, Material3D { emission: v3(0.1, 1.5, 0.4) })
+    }
+    if r.variant == 11u32 || r.variant == 12u32 {
+        let rad = if r.variant == 11u32 { 0.8 } else { 4.0 }
+        s.pass_reveal = PassReveal3D {
+            mode: .Clay, origin: v3(0.0, 0.0, 0.0), radius: rad,
+            edge_width: 0.15, edge_color: v3(3.0, 0.4, 0.1), strength: 1.0,
+        }
+    }
+}
+
+impl Painter for HoldRig {
+    fn draw(r: HoldRig, _sample: Sample, mut stage: Stage, mut view: ui.View<PreviewMsg>) {
+        let root = view.open_stack("hold-cache", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        populate_variant(r, mut stage.scene3d)
+        if r.overlay_x >= 0.0 {
+            let tint = ui.Color.srgb(240u8, 220u8, 40u8, 1.0)
+            stage.under(ui.engine.quad(
+                ui.Rect.new(r.overlay_x, 6.0, 14.0, 14.0), ui.Rect.zero(), ui.engine.QUAD_RECT, 0u32,
+                0.0, 0.0, tint, ui.Color.clear(), 0.0, 0.0, 0.0, 0.85,
+            ))
+        }
+        stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+            vignette: r.vignette, bloom_intensity: r.bloom, bloom_threshold: 0.6, bloom_radius_px: 8.0,
+        })
+        view.end(move root)
+    }
+}
+
+priv fn count_needle(haystack: str, needle: str) -> u64 {
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle)
+    if nb.len() == 0 || hb.len() < nb.len() { return 0 }
+    let hits = 0u64
+    let limit = hb.len() - nb.len() + 1
+    for i in 0..limit {
+        let same = true
+        for j in 0..nb.len() {
+            if hb[i + j] != nb[j] {
+                same = false
+                break
+            }
+        }
+        if same { hits += 1 }
+    }
+    hits
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn single_tap_blur() -> BlurConfig {
+    BlurConfig { mode: .Fixed { samples: SubSamples(1u8) }, kernel: .Hann, dither: false }
+}
+
+priv fn exercise_overlay_role(dir: str, tag: str)
+    needs { Host, ui.WindowHost, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let sc = build_hold_scene(48u32, 32u32)?
+    let reader = SceneReader.open(sc, sc.spec)?
+    let blur = single_tap_blur()
+    let size = sc.spec.frame_bytes()
+    let buf = std.buf.filled<u8>(size, 0u8)
+    let out = std.buf.slice_mut<u8>(mut buf, 0, size)
+    let frames: Vec<Vec<u8>> = []
+    let failure: Option<Error> = .None
+    for f in 0u64..4u64 {
+        sc.rig.overlay_x = 2.0 + f.to_f32() * 9.0
+        let res: Result<(), Error> = try {
+            if f == 0 || f == 2 {
+                reader.read_negative(sc, f, blur, mut out, "$dir/ov_${tag}_f${f}.exr")?
+            } else {
+                reader.read_bgra(sc, f, blur, mut out)?
+            }
+            .Ok(())
+        } catch { e => .Err(e) }
+        if res is .Err(e) { failure = .Some(e); break }
+        frames.push(out.to_vec())
+    }
+    reader.close()
+    if failure is .Some(e) { fail e }
+    for f in 0u64..frames.len() {
+        std.sys.Fs.write("$dir/ov_${tag}_f${f}.bgra", frames[f].clone())?
+    }
+}
+
+priv fn verify_grade_role(dir: str, tag: str)
+    needs { Host, ui.WindowHost, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let sc = build_hold_scene(48u32, 32u32)?
+    let reader = SceneReader.open(sc, sc.spec)?
+    let blur = single_tap_blur()
+    let size = sc.spec.frame_bytes()
+    let buf = std.buf.filled<u8>(size, 0u8)
+    let out = std.buf.slice_mut<u8>(mut buf, 0, size)
+    let frames: Vec<Vec<u8>> = []
+    let failure: Option<Error> = .None
+    for f in 0u64..3u64 {
+        sc.rig.vignette = f.to_f32() * 0.35
+        sc.rig.bloom = if f == 2 { 0.25 } else { 0.0 }
+        let res: Result<(), Error> = try {
+            reader.read_bgra(sc, f, blur, mut out)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        if res is .Err(e) { failure = .Some(e); break }
+        frames.push(out.to_vec())
+    }
+    reader.close()
+    if failure is .Some(e) { fail e }
+    for f in 0u64..frames.len() {
+        std.sys.Fs.write("$dir/gr_${tag}_f${f}.bgra", frames[f].clone())?
+    }
+}
+
+priv fn sweep_invalidation_role(dir: str, tag: str)
+    needs { Host, ui.WindowHost, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let sc = build_hold_scene(48u32, 32u32)?
+    let reader = SceneReader.open(sc, sc.spec)?
+    let blur = single_tap_blur()
+    let size = sc.spec.frame_bytes()
+    let buf = std.buf.filled<u8>(size, 0u8)
+    let out = std.buf.slice_mut<u8>(mut buf, 0, size)
+    let frames: Vec<Vec<u8>> = []
+    let failure: Option<Error> = .None
+    // 15 distinct 3D inputs: base, cam, light, mat, sample_key, mat_ext x2,
+    // spheres x2, mediums x2, reveal x2, dynamic_instance x2.
+    for v in 0u32..15u32 {
+        sc.rig.variant = v
+        let res: Result<(), Error> = try {
+            reader.read_bgra(sc, v.to_u64(), blur, mut out)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        if res is .Err(e) { failure = .Some(e); break }
+        frames.push(out.to_vec())
+    }
+    reader.close()
+    if failure is .Some(e) { fail e }
+    for v in 0u64..frames.len() {
+        std.sys.Fs.write("$dir/inv_${tag}_v${v}.bgra", frames[v].clone())?
+    }
+
+    // 16th render: same variant 14 on a different output size must miss cleanly.
+    let small = build_hold_scene(32u32, 24u32)?
+    small.rig.variant = 14u32
+    let r2 = SceneReader.open(small, small.spec)?
+    let s2 = small.spec.frame_bytes()
+    let b2 = std.buf.filled<u8>(s2, 0u8)
+    let o2 = std.buf.slice_mut<u8>(mut b2, 0, s2)
+    let res2: Result<(), Error> = try {
+        r2.read_bgra(small, 15u64, blur, mut o2)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    r2.close()
+    if res2 is .Err(e) { fail e }
+    std.sys.Fs.write("$dir/inv_${tag}_v15.bgra", o2.to_vec())?
+}
+
+priv fn probe_fault_role()
+    needs { Host, ui.WindowHost, CanvasCacheFaultHost } fails { Error } {
+    let sc = build_hold_scene(32u32, 32u32)?
+    let reader = SceneReader.open(sc, sc.spec)?
+    let blur = single_tap_blur()
+    let size = sc.spec.frame_bytes()
+    let b0 = std.buf.filled<u8>(size, 0u8)
+    let o0 = std.buf.slice_mut<u8>(mut b0, 0, size)
+    let b1 = std.buf.filled<u8>(size, 0u8)
+    let o1 = std.buf.slice_mut<u8>(mut b1, 0, size)
+    let b2 = std.buf.filled<u8>(size, 0u8)
+    let o2 = std.buf.slice_mut<u8>(mut b2, 0, size)
+    let outcome: Result<(), Error> = try {
+        // Frame 0: warm the cache (trace 1).
+        reader.read_bgra(sc, 0u64, blur, mut o0)?
+        // Frame 1: injected encoder fault on identical held scene must NOT be masked.
+        assert CanvasCacheFaultHost.fail_next_encoders(1u32) == 1u64
+        let failed = try { reader.read_bgra(sc, 1u64, blur, mut o1)?; false } catch { Error { .. } => true }
+        let _ = CanvasCacheFaultHost.fail_next_encoders(0u32)
+        assert failed
+        // Frame 2: cache was invalidated before the failed trace, so this re-traces (trace 2).
+        reader.read_bgra(sc, 2u64, blur, mut o2)?
+        assert bytes_equal(o0, o2)
+        // Frame 3: now cleanly cached again (hit 1).
+        reader.read_bgra(sc, 3u64, blur, mut o1)?
+        assert bytes_equal(o0, o1)
+        .Ok(())
+    } catch { e => .Err(e) }
+    reader.close()
+    if outcome is .Err(e) { fail e }
+}
+
+priv fn spawn_cache_child(exe: str, role: str, dir: str, no_cache: bool) -> str
+    needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = [
+        "-u", "BLOODSHOT_SPP", "-u", "BLOODSHOT_BOUNCES", "-u", "BLOODSHOT_ADAPTIVE_ERROR",
+        "-u", "BLOODSHOT_DENOISE", "-u", "BLOODSHOT_AOV_DIR", "-u", "BLOODSHOT_AOV",
+        "-u", "BLOODSHOT_IMPACT_DIR", "-u", "BLOODSHOT_NO_CACHE", "-u", "BLOODSHOT_GPU_INFO",
+        "BLOODSHOT_GPU_INFO=1",
+        "BLOODSHOT_CANVAS_CACHE_ROLE=$role",
+        "BLOODSHOT_CANVAS_CACHE_DIR=$dir",
+    ]
+    if no_cache { cmd.args.push("BLOODSHOT_NO_CACHE=1") }
+    cmd.args.push(exe.clone())
+    let i = 0u64
+    loop {
+        match std.sys.Env.arg(i) {
+            .Some(a) => {
+                cmd.args.push(a)
+                i += 1
+            }
+            .None => break
+        }
+    }
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        fail err(ErrorKind.Host, "canvas cache child '$role' failed: ${out.stdout} ${out.stderr}")
+    }
+    out.stderr
+}
+
+priv fn assert_files_match(a: str, b: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ba = std.sys.Fs.read(a)?
+    let bb = std.sys.Fs.read(b)?
+    assert bytes_equal(ba.view_of(), bb.view_of())
+}
+
+priv fn assert_files_differ(a: str, b: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ba = std.sys.Fs.read(a)?
+    let bb = std.sys.Fs.read(b)?
+    assert !bytes_equal(ba.view_of(), bb.view_of())
+}
+
+test "bloodshot.gpu: canvas Scene3D hold cache hits on held shots, stays bit-identical, misses on 3D edits, and fails closed" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, ui.WindowHost, CanvasCacheFaultHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let role = std.sys.Env.var("BLOODSHOT_CANVAS_CACHE_ROLE") ?? ""
+        if role.len() > 0 {
+            let dir = std.sys.Env.var("BLOODSHOT_CANVAS_CACHE_DIR") ?? ""
+            let tag = if (std.sys.Env.var("BLOODSHOT_NO_CACHE") ?? "") == "1" { "off" } else { "on" }
+            if role == "overlay" { exercise_overlay_role(dir, tag)?; return }
+            if role == "grade" { verify_grade_role(dir, tag)?; return }
+            if role == "invalidate" { sweep_invalidation_role(dir, tag)?; return }
+            if role == "fault" { probe_fault_role()?; return }
+            fail err(ErrorKind.Host, "unknown canvas cache test role '$role'")
+        }
+
+        let (pid, nonce) = std.sys.Fs.temp_seed("canvas-cache")
+        let dir = "target/canvas-cache-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false } }
+        let exe = std.sys.Process.self_path()?
+
+        // 1. Held Scene3D + moving 2D overlay + linear EXR negative plates.
+        let ov_on = spawn_cache_child(exe, "overlay", dir, false)?
+        let ov_off = spawn_cache_child(exe, "overlay", dir, true)?
+        assert count_needle(ov_on, "trace: stages") == 1u64
+        assert count_needle(ov_on, "scene3d: cache hit") == 3u64
+        assert count_needle(ov_off, "trace: stages") == 4u64
+        assert count_needle(ov_off, "scene3d: cache hit") == 0u64
+        for f in 0u64..4u64 {
+            assert_files_match("$dir/ov_on_f${f}.bgra", "$dir/ov_off_f${f}.bgra")?
+        }
+        assert_files_differ("$dir/ov_on_f0.bgra", "$dir/ov_on_f1.bgra")?
+        assert_files_match("$dir/ov_on_f0.exr", "$dir/ov_off_f0.exr")?
+        assert_files_match("$dir/ov_on_f2.exr", "$dir/ov_off_f2.exr")?
+        assert_files_match("$dir/ov_on_f0.exr", "$dir/ov_on_f2.exr")?
+
+        // 2. Held Scene3D + changing CinemaGrade (vignette and full-frame bloom 0 -> 0.25).
+        let gr_on = spawn_cache_child(exe, "grade", dir, false)?
+        let gr_off = spawn_cache_child(exe, "grade", dir, true)?
+        assert count_needle(gr_on, "trace: stages") == 1u64
+        assert count_needle(gr_on, "scene3d: cache hit") == 2u64
+        assert count_needle(gr_off, "trace: stages") == 3u64
+        assert count_needle(gr_off, "scene3d: cache hit") == 0u64
+        for f in 0u64..3u64 {
+            assert_files_match("$dir/gr_on_f${f}.bgra", "$dir/gr_off_f${f}.bgra")?
+        }
+        assert_files_differ("$dir/gr_on_f0.bgra", "$dir/gr_on_f2.bgra")?
+
+        // 3. Every changed 3D input/sideband/size misses and matches uncached byte-for-byte.
+        let inv_on = spawn_cache_child(exe, "invalidate", dir, false)?
+        let inv_off = spawn_cache_child(exe, "invalidate", dir, true)?
+        assert count_needle(inv_on, "trace: stages") == 16u64
+        assert count_needle(inv_on, "scene3d: cache hit") == 0u64
+        assert count_needle(inv_off, "trace: stages") == 16u64
+        for v in 0u32..16u32 {
+            assert_files_match("$dir/inv_on_v${v}.bgra", "$dir/inv_off_v${v}.bgra")?
+        }
+        // Confirm distinct variants actually changed pixels (no degenerate no-op test cases).
+        assert_files_differ("$dir/inv_on_v0.bgra", "$dir/inv_on_v1.bgra")?
+        assert_files_differ("$dir/inv_on_v0.bgra", "$dir/inv_on_v2.bgra")?
+        assert_files_differ("$dir/inv_on_v0.bgra", "$dir/inv_on_v3.bgra")?
+        assert_files_differ("$dir/inv_on_v0.bgra", "$dir/inv_on_v4.bgra")?
+        assert_files_differ("$dir/inv_on_v5.bgra", "$dir/inv_on_v6.bgra")?
+        assert_files_differ("$dir/inv_on_v7.bgra", "$dir/inv_on_v8.bgra")?
+        assert_files_differ("$dir/inv_on_v9.bgra", "$dir/inv_on_v10.bgra")?
+        assert_files_differ("$dir/inv_on_v11.bgra", "$dir/inv_on_v12.bgra")?
+        assert_files_differ("$dir/inv_on_v13.bgra", "$dir/inv_on_v14.bgra")?
+
+        // 4. Encoder fault injection is never masked and never poisons the cache.
+        let flt = spawn_cache_child(exe, "fault", dir, false)?
+        assert count_needle(flt, "trace: stages") == 2u64
+        assert count_needle(flt, "scene3d: cache hit") == 1u64
+    }
+}

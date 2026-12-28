@@ -45,6 +45,7 @@ BLOODSHOT_EXPORT void bloodshot_pathtrace_region(uint32_t x, uint32_t y, uint32_
     g_traceRegion = (w > 0u && h > 0u) ? (BsTraceRegion){ x, y, w, h } : (BsTraceRegion){ 0u, 0u, 0u, 0u };
     pthread_mutex_unlock(&bs_cv_mu);
 }
+BsTraceRegion bs_trace_region(void) { return g_traceRegion; }
 
 static BsTraceRegion resolve_trace_roi(const BsTrace *frame, uint32_t w, uint32_t h,
                                        bool temporal, bool oidn, unsigned passes,

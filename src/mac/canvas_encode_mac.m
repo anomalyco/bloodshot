@@ -11,6 +11,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #pragma GCC visibility push(hidden)
@@ -243,10 +244,24 @@ bool bs_cv_encode_flush(id<MTLCommandBuffer> cb, uint32_t mode, id<MTLTexture> s
         }
         g_cv.linear = linear;
         BsExposure *base = traced ? &g_cv.backdrop : &g_cv.exposure;
+        const bool has_backdrop = plate.count > 0 || exr || plate.denoise;
+        const bool mutates_plate = post.count > 0 || cards;
+        if (!traced && (linear || plate.denoise)) bs_cv_scene3d_cache_invalidate(&g_cv);
+        uint8_t trace_key[32] = {0};
+        bool trace_cacheable = false, trace_hit = false;
+        if (traced) {
+            g_cv.trace.postHalo = bs_cv_trace_post_halo(&g_cv);
+            trace_cacheable = bs_cv_scene3d_cache_key(&g_cv, has_backdrop, mutates_plate,
+                                                      g_cv.width, g_cv.height, trace_key);
+            trace_hit = trace_cacheable && bs_cv_scene3d_cache_hit(&g_cv, trace_key, g_cv.width, g_cv.height);
+            if (trace_hit && getenv("BLOODSHOT_GPU_INFO") != NULL)
+                fprintf(stderr, "scene3d: cache hit %ux%u\n", g_cv.width, g_cv.height);
+        }
         // A long path trace (or OIDN, which consumes its input command buffer) can outlive
         // pkg/ui's two-second offscreen wait. Finish the independent linear plate before
         // handing the flush back to UI. The overlay and grade stay on the original command buffer.
-        id<MTLCommandBuffer> scene = (traced || plate.denoise) ? [bs_metal_queue() commandBuffer] : cb;
+        const bool need_scene_cb = (traced && !trace_hit) || plate.denoise;
+        id<MTLCommandBuffer> scene = need_scene_cb ? [bs_metal_queue() commandBuffer] : cb;
         if (!scene) { bs_cv_fail("Scene3D plate command buffer unavailable"); return false; }
         if (exr && !bs_exr_plate_expose(scene, base, g_cv.exr_handle, g_cv.exr_picture, g_cv.exr_gain,
                                         g_cv.width, g_cv.height, bs_cv_err, sizeof(bs_cv_err))) return false;
@@ -269,9 +284,12 @@ bool bs_cv_encode_flush(id<MTLCommandBuffer> cb, uint32_t mode, id<MTLTexture> s
             }
         }
         BsSharedTex *hdr = &g_cv.exposure.plate;
-        if (traced) g_cv.trace.postHalo = bs_cv_trace_post_halo(&g_cv);
-        if (traced && !bs_trace_render(scene, &g_cv.trace, hdr, (plate.count || exr) ? base->plate.tex : nil,
-                                       g_cv.width, g_cv.height, bs_cv_err, sizeof(bs_cv_err))) return false;
+        if (traced && !trace_hit) {
+            bs_cv_scene3d_cache_invalidate(&g_cv);
+            if (!bs_trace_render(scene, &g_cv.trace, hdr, (plate.count || exr) ? base->plate.tex : nil,
+                                 g_cv.width, g_cv.height, bs_cv_err, sizeof(bs_cv_err))) return false;
+            if (trace_cacheable) bs_cv_scene3d_cache_store(&g_cv, trace_key, g_cv.width, g_cv.height);
+        }
         if (post.count) {
             id<MTLCommandBuffer> post_cb = post.denoise ? [bs_metal_queue() commandBuffer] : cb;
             if (!post_cb) { bs_cv_fail("custom shader post command buffer unavailable"); return false; }

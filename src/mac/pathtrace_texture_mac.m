@@ -252,6 +252,7 @@ bool bs_maps_prepare(const uint32_t *p,uint64_t n,char *err,size_t cap) {
     ++mapsGen;
     return true;
 }
+uint64_t bs_maps_gen(void) { return mapsGen; }
 
 const uint32_t *bs_map_record(float index) {
     // Dome sources reserve half-integer IDs for filtered RGBE. Material

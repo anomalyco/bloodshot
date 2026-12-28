@@ -404,6 +404,7 @@ NSString *bs_trace_surface_msl(unsigned motion);
 NSString *bs_trace_ids_msl(unsigned motion);
 NSString *bs_trace_pick_msl(unsigned motion);
 typedef struct { uint32_t x, y, w, h; } BsTraceRegion;
+BsTraceRegion bs_trace_region(void);
 enum { BsPickHeaderFloats = 48, BsPickLightFloats = 16, BsPickMaxLights = 64 };
 bool bs_trace_pick(BsTrace *frame, uint32_t w, uint32_t h, uint32_t px, uint32_t py,
                    float *out, uint64_t outLen, char *err, size_t cap);
@@ -468,6 +469,7 @@ bool bs_photon_gather(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture
                       char *err, size_t cap);
 NSString *bs_trace_air(void);
 bool bs_maps_prepare(const uint32_t *p,uint64_t n,char *err,size_t cap);
+uint64_t bs_maps_gen(void);
 const uint32_t *bs_map_record(float index);
 bool bs_map_key(const uint32_t *record,uint64_t *outGen,uint32_t *outOffset);
 bool bs_material_valid(const BsObject *o);

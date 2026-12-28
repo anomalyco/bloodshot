@@ -92,6 +92,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_begin(uint64_t av_handle, uint32_t bl
         const bool torn = blur_on && !(blur_flags & BS_BLUR_FIRST) && deep != g_cv.deep;
         if (torn) bs_cv_fail("a shutter cannot change canvas between its samples");
         g_cv.trace = (BsTrace){0};
+        g_cv.trace_input = (BsScene3DInput){0};
         g_cv.cards = (BsCards){0};
         g_cv.exr_handle = 0;
         bs_exr_plate_clear_bound();

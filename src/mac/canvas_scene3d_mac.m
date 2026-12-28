@@ -4,7 +4,9 @@
 // Compiled with: -std=c23 -fobjc-arc -Wall -Wextra -Werror
 
 #import "canvas_internal.h"
+#import "pathtrace_cache.h"
 #import "../gpu/pathtrace_overrides.h"
+#import <CommonCrypto/CommonDigest.h>
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -12,6 +14,198 @@
 
 // Past this line only a BLOODSHOT_EXPORT function is visible outside the linked image (err_shared.h).
 #pragma GCC visibility push(hidden)
+
+static void cv_sha_raw(CC_SHA256_CTX *ctx, const void *data, uint64_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    const uint64_t chunk_max = 1u << 30;
+    while (len > 0u) {
+        const CC_LONG step = (CC_LONG)(len > chunk_max ? chunk_max : len);
+        CC_SHA256_Update(ctx, p, step);
+        p += step;
+        len -= step;
+    }
+}
+
+static bool cv_sha_slice(CC_SHA256_CTX *ctx, const void *data, uint64_t count, size_t elem) {
+    if (elem > 0u && count > UINT64_MAX / (uint64_t)elem) return false;
+    const uint64_t bytes = count * (uint64_t)elem;
+    if (bytes > 0u && !data) return false;
+    CC_SHA256_Update(ctx, &count, (CC_LONG)sizeof(count));
+    if (bytes > 0u) cv_sha_raw(ctx, data, bytes);
+    return true;
+}
+
+static void cv_sha_env(CC_SHA256_CTX *ctx, const char *name) {
+    const char *v = getenv(name);
+    const uint8_t present = v != NULL ? 1u : 0u;
+    CC_SHA256_Update(ctx, &present, 1u);
+    if (v) {
+        const uint64_t len = (uint64_t)strlen(v);
+        CC_SHA256_Update(ctx, &len, (CC_LONG)sizeof(len));
+        if (len > 0u) cv_sha_raw(ctx, v, len);
+    }
+}
+
+static bool cv_env_nonempty(const char *name) {
+    const char *v = getenv(name);
+    return v != NULL && v[0] != '\0';
+}
+
+static bool cv_trace_has_stateful_draw(const BsTrace *frame) {
+    if (frame->plumeCount > 0u || frame->plume || frame->burnVertices || frame->burnMeshes)
+        return true;
+    if (!frame->objects || frame->count == 0u ||
+        (uint64_t)frame->objects.length < (uint64_t)frame->count * sizeof(BsObject))
+        return true;
+    const BsObject *objs = (const BsObject *)frame->objects.contents;
+    if (!objs) return true;
+    for (NSUInteger i = 0; i < frame->count; ++i) {
+        const float kind = objs[i].finish.w;
+        if (kind == BS_DRAW_PLUME || kind == BS_DRAW_BURST_JET) return true;
+        if (kind == BS_DRAW_INSTANCE && objs[i].closeX.w >= 2.0f && objs[i].closeX.w <= 4.0f)
+            return true;
+    }
+    return false;
+}
+
+static void cv_record_scene_input(BsScene3DInput *in, const BsTrace *frame, bool was_viewer,
+                                  const float *ep, uint64_t np, const BsVertexPatch *pose) {
+    *in = (BsScene3DInput){0};
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    if (!cv_sha_slice(&ctx, ep, np, sizeof(float))) return;
+    const uint8_t has_pose = pose != NULL ? 1u : 0u;
+    CC_SHA256_Update(&ctx, &has_pose, 1u);
+    if (pose) {
+        CC_SHA256_Update(&ctx, &pose->mesh, (CC_LONG)sizeof(pose->mesh));
+        if (!cv_sha_slice(&ctx, pose->data, pose->length, sizeof(float))) return;
+    }
+    CC_SHA256_Final(in->scene, &ctx);
+    const BsTraceBank bank = bs_trace_bank();
+    in->bank_gen = bank.gen;
+    in->groom_gen = bank.groomGen;
+    in->maps_gen = bs_maps_gen();
+    in->was_viewer = was_viewer || frame->viewerDraft || frame->viewerBatch ||
+                     frame->viewerIds || frame->viewerStart != 0u;
+    in->has_history = np >= BsCameraFloats &&
+                      (ep[BS_CAM_HISTORY_COUNT] != 0.0f || ep[BS_CAM_HISTORY_EXTRA] != 0.0f);
+    in->ready = true;
+}
+
+void bs_cv_scene3d_cache_invalidate(BsCanvas *cv) {
+    if (cv) cv->trace_cache.valid = false;
+}
+
+bool bs_cv_scene3d_cache_key(const BsCanvas *cv, bool has_backdrop, bool mutates_plate,
+                             uint32_t w, uint32_t h, uint8_t out_key[32]) {
+    if (!cv || !out_key || !w || !h || has_backdrop || mutates_plate) return false;
+    if (bs_cache_disabled() || bs_metal_fault_pending()) return false;
+    if (cv_env_nonempty("BLOODSHOT_AOV_DIR") || cv_env_nonempty("BLOODSHOT_IMPACT_DIR"))
+        return false;
+    const BsScene3DInput *in = &cv->trace_input;
+    const BsTrace *f = &cv->trace;
+    if (!in->ready || in->was_viewer || in->has_history) return false;
+    if (f->viewerDraft || f->viewerBatch || f->viewerIds || f->viewerStart != 0u) return false;
+    if (f->primary || f->control != 0u || f->aovMask != 0u) return false;
+    if (f->mergeCount != 0u || f->window || f->mergePatches || f->mergeRest ||
+        f->camera[BS_CAM_HISTORY_COUNT] != 0.0f || f->camera[BS_CAM_HISTORY_EXTRA] != 0.0f)
+        return false;
+    if (cv_trace_has_stateful_draw(f)) return false;
+    id<MTLDevice> dev = bs_metal_device();
+    if (!dev) return false;
+    const BsTraceBank bank = bs_trace_bank();
+    const uint64_t maps_gen = bs_maps_gen();
+    if (bank.gen == 0u || !bank.meshes || bank.gen != in->bank_gen ||
+        bank.groomGen != in->groom_gen || maps_gen != in->maps_gen)
+        return false;
+
+    const BsTraceRegion reg = bs_trace_region();
+    // postHalo only widens a cropped trace ROI; full-frame traces ignore it so
+    // animating CinemaGrade bloom/halation/CA on a held shot still hits.
+    const uint32_t eff_halo = (reg.w > 0u && reg.h > 0u) ? f->postHalo : 0u;
+    const uint64_t dev_ptr = (uint64_t)(uintptr_t)(__bridge void *)dev;
+    const uint64_t dev_reg = dev.registryID;
+    const uint64_t fmt = (uint64_t)MTLPixelFormatRGBA16Float;
+    const uint8_t flags[5] = {
+        f->detail2x ? 1u : 0u,
+        in->has_reveal ? 1u : 0u,
+        in->has_spheres ? 1u : 0u,
+        in->has_mat_ext ? 1u : 0u,
+        in->has_mediums ? 1u : 0u,
+    };
+    const uint32_t dims[7] = { w, h, reg.x, reg.y, reg.w, reg.h, eff_halo };
+    const uint64_t meta[6] = { dev_ptr, dev_reg, fmt, bank.gen, bank.groomGen, maps_gen };
+    static const char k_tag[8] = "BSS3DC1";
+    static const char *const k_envs[] = {
+        "BLOODSHOT_FILTER_GLOSSY",
+        "BLOODSHOT_LIGHT_TREE",
+        "BLOODSHOT_DENOISE",
+        "BLOODSHOT_DENOISE_AUX",
+        "BLOODSHOT_DENOISE_F32",
+        "BLOODSHOT_DENOISE_QUALITY",
+        "BLOODSHOT_OIDN_LIB",
+        "BLOODSHOT_NO_QUARTET",
+        "BLOODSHOT_NO_BLAS_CACHE",
+        "BLOODSHOT_NO_TLAS_CACHE",
+        "BLOODSHOT_SYNC_STRIPS",
+        "BLOODSHOT_AOV",
+        "BLOODSHOT_IMPACT_CONTROL",
+    };
+
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    CC_SHA256_Update(&ctx, k_tag, (CC_LONG)sizeof(k_tag));
+    CC_SHA256_Update(&ctx, meta, (CC_LONG)sizeof(meta));
+    CC_SHA256_Update(&ctx, dims, (CC_LONG)sizeof(dims));
+    CC_SHA256_Update(&ctx, flags, (CC_LONG)sizeof(flags));
+    CC_SHA256_Update(&ctx, in->scene, 32u);
+    CC_SHA256_Update(&ctx, in->reveal, 32u);
+    CC_SHA256_Update(&ctx, in->spheres, 32u);
+    CC_SHA256_Update(&ctx, in->mat_ext, 32u);
+    CC_SHA256_Update(&ctx, in->mediums, 32u);
+    for (size_t i = 0; i < sizeof(k_envs) / sizeof(k_envs[0]); ++i)
+        cv_sha_env(&ctx, k_envs[i]);
+    CC_SHA256_Final(out_key, &ctx);
+    return true;
+}
+
+bool bs_cv_scene3d_cache_hit(const BsCanvas *cv, const uint8_t key[32], uint32_t w, uint32_t h) {
+    if (!cv || !key) return false;
+    const BsScene3DCache *c = &cv->trace_cache;
+    const BsSharedTex *hdr = &cv->exposure.plate;
+    id<MTLDevice> dev = bs_metal_device();
+    if (!c->valid || !dev || !hdr->tex || !hdr->buf || hdr->tex.device != dev) return false;
+    return c->width == w && c->height == h &&
+           hdr->tex.width == w && hdr->tex.height == h &&
+           hdr->tex.pixelFormat == MTLPixelFormatRGBA16Float &&
+           c->format == (uint64_t)MTLPixelFormatRGBA16Float &&
+           c->bpr == (uint64_t)hdr->bpr &&
+           c->device_ptr == (uint64_t)(uintptr_t)(__bridge void *)dev &&
+           c->device_reg == dev.registryID &&
+           memcmp(c->key, key, 32u) == 0;
+}
+
+void bs_cv_scene3d_cache_store(BsCanvas *cv, const uint8_t key[32], uint32_t w, uint32_t h) {
+    if (!cv || !key) return;
+    const BsSharedTex *hdr = &cv->exposure.plate;
+    id<MTLDevice> dev = bs_metal_device();
+    if (!dev || !hdr->tex || !hdr->buf || hdr->tex.device != dev ||
+        hdr->tex.width != w || hdr->tex.height != h ||
+        hdr->tex.pixelFormat != MTLPixelFormatRGBA16Float) {
+        cv->trace_cache.valid = false;
+        return;
+    }
+    cv->trace_cache = (BsScene3DCache){
+        .valid = true,
+        .width = w,
+        .height = h,
+        .format = (uint64_t)MTLPixelFormatRGBA16Float,
+        .bpr = (uint64_t)hdr->bpr,
+        .device_ptr = (uint64_t)(uintptr_t)(__bridge void *)dev,
+        .device_reg = dev.registryID,
+    };
+    memcpy(cv->trace_cache.key, key, 32u);
+}
 
 static bool cv_trace_slices_ok(const float *v, uint64_t nv, const uint32_t *i, uint64_t ni,
                                const uint32_t *s, uint64_t ns, const uint32_t *maps, uint64_t nm,
@@ -52,11 +246,13 @@ static uint64_t cv_scene3d(const float *v, uint64_t nv, const uint32_t *i, uint6
     pthread_mutex_lock(&bs_cv_mu);
     bool ok = false;
     @autoreleasepool {
+        g_cv.trace_input = (BsScene3DInput){0};
         if (!cv_trace_slices_ok(v, nv, i, ni, s, ns, maps, nm, p, np, pose)) {
             bs_err_set(bs_cv_err, sizeof(bs_cv_err), "invalid Scene3D slice");
         } else {
             const float *ep = p;
             float *owned = NULL;
+            const bool was_viewer = viewerRequest;
             memset(&g_cv.trace.reveal, 0, sizeof(g_cv.trace.reveal));
             bs_trace_spheres_clear(&g_cv.trace);
             bs_trace_mat_ext_clear(&g_cv.trace);
@@ -69,6 +265,7 @@ static uint64_t cv_scene3d(const float *v, uint64_t nv, const uint32_t *i, uint6
             if (g_cv.trace.viewerDraft || g_cv.trace.viewerBatch ||
                 bs_trace_apply_env_overrides(p, np, &ep, &owned, bs_cv_err, sizeof(bs_cv_err)))
                 ok = cv_prepare_trace(v, nv, i, ni, s, ns, maps, nm, ep, np, pose);
+            if (ok) cv_record_scene_input(&g_cv.trace_input, &g_cv.trace, was_viewer, ep, np, pose);
             free(owned);
         }
     }
@@ -94,6 +291,21 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_pass_reveal(const float *p, uint64_t 
     pthread_mutex_lock(&bs_cv_mu);
     bs_cv_err[0] = '\0';
     const bool ok = bs_trace_reveal_parse(p, n, &g_cv.trace, bs_cv_err, sizeof(bs_cv_err));
+    BsScene3DInput *in = &g_cv.trace_input;
+    memset(in->reveal, 0, sizeof(in->reveal));
+    in->has_reveal = false;
+    if (!ok) {
+        in->ready = false;
+    } else if (in->ready && n > 0u) {
+        CC_SHA256_CTX ctx;
+        CC_SHA256_Init(&ctx);
+        if (cv_sha_slice(&ctx, p, n, sizeof(float))) {
+            CC_SHA256_Final(in->reveal, &ctx);
+            in->has_reveal = true;
+        } else {
+            in->ready = false;
+        }
+    }
     pthread_mutex_unlock(&bs_cv_mu);
     return ok;
 }
@@ -107,6 +319,24 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_spheres(const float *spheres, uint64_
     @autoreleasepool {
         bs_cv_err[0] = '\0';
         ok = bs_trace_spheres_parse(spheres, ns, ext, ne, spans, nsp, materials, nm, &g_cv.trace, bs_cv_err, sizeof(bs_cv_err));
+        BsScene3DInput *in = &g_cv.trace_input;
+        memset(in->spheres, 0, sizeof(in->spheres));
+        in->has_spheres = false;
+        if (!ok) {
+            in->ready = false;
+        } else if (in->ready && (ns || ne || nsp || nm)) {
+            CC_SHA256_CTX ctx;
+            CC_SHA256_Init(&ctx);
+            if (cv_sha_slice(&ctx, spheres, ns, sizeof(float)) &&
+                cv_sha_slice(&ctx, ext, ne, sizeof(uint32_t)) &&
+                cv_sha_slice(&ctx, spans, nsp, sizeof(uint32_t)) &&
+                cv_sha_slice(&ctx, materials, nm, sizeof(float))) {
+                CC_SHA256_Final(in->spheres, &ctx);
+                in->has_spheres = true;
+            } else {
+                in->ready = false;
+            }
+        }
     }
     pthread_mutex_unlock(&bs_cv_mu);
     return ok;
@@ -119,6 +349,22 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_mat_ext(const uint32_t *exts, uint64_
     @autoreleasepool {
         bs_cv_err[0] = '\0';
         ok = bs_trace_mat_ext_parse(exts, nexts, ext_of_draw, ndraws, &g_cv.trace, bs_cv_err, sizeof(bs_cv_err));
+        BsScene3DInput *in = &g_cv.trace_input;
+        memset(in->mat_ext, 0, sizeof(in->mat_ext));
+        in->has_mat_ext = false;
+        if (!ok) {
+            in->ready = false;
+        } else if (in->ready && (nexts || ndraws)) {
+            CC_SHA256_CTX ctx;
+            CC_SHA256_Init(&ctx);
+            if (cv_sha_slice(&ctx, exts, nexts, sizeof(uint32_t)) &&
+                cv_sha_slice(&ctx, ext_of_draw, ndraws, sizeof(uint32_t))) {
+                CC_SHA256_Final(in->mat_ext, &ctx);
+                in->has_mat_ext = true;
+            } else {
+                in->ready = false;
+            }
+        }
     }
     pthread_mutex_unlock(&bs_cv_mu);
     return ok;
@@ -130,6 +376,21 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_mediums(const uint32_t *mediums, uint
     @autoreleasepool {
         bs_cv_err[0] = '\0';
         ok = bs_trace_mediums_parse(mediums, nmed, &g_cv.trace, bs_cv_err, sizeof(bs_cv_err));
+        BsScene3DInput *in = &g_cv.trace_input;
+        memset(in->mediums, 0, sizeof(in->mediums));
+        in->has_mediums = false;
+        if (!ok) {
+            in->ready = false;
+        } else if (in->ready && nmed > 0u) {
+            CC_SHA256_CTX ctx;
+            CC_SHA256_Init(&ctx);
+            if (cv_sha_slice(&ctx, mediums, nmed, sizeof(uint32_t))) {
+                CC_SHA256_Final(in->mediums, &ctx);
+                in->has_mediums = true;
+            } else {
+                in->ready = false;
+            }
+        }
     }
     pthread_mutex_unlock(&bs_cv_mu);
     return ok;
@@ -240,8 +501,10 @@ BLOODSHOT_EXPORT uint64_t bloodshot_pathtrace_control(const float *v, uint64_t n
         if (!viewerRequest) viewerBank = 0;
         viewerMode = w;
         viewerStart = h;
-        if (!viewerRequest || w == BsViewerOff)
+        if (!viewerRequest || w == BsViewerOff) {
             bs_trace_accum(&g_cv.trace, BsViewerOff, 0);
+            bs_cv_scene3d_cache_invalidate(&g_cv);
+        }
         pthread_mutex_unlock(&bs_cv_mu);
         return 1;
     }

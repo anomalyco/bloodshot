@@ -136,6 +136,7 @@ id<MTLComputePipelineState> bs_metal_compile_pipeline(NSString *source, NSString
 // Encoder requests left to fail on purpose on this thread (`bloodshot_gpu_fail_next_encoders`):
 // per thread, so a test's injected failure never lands on a pass another thread encodes.
 static thread_local uint32_t g_fail_encoders = 0u;
+bool bs_metal_fault_pending(void) { return g_fail_encoders != 0u; }
 
 // Consumes one injected failure, if any is pending.
 static bool bs_encoder_fault(void) {
