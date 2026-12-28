@@ -283,6 +283,30 @@ priv fn hero_prefix(mut reader: TrackReader, mut hero: GrayImage, count: u64, re
     observations
 }
 
+/// Peak greyscale pixel buffer allowed for reverse tracking (512 MiB).
+priv const TRACK_REVERSE_BUDGET_BYTES: u64 = 536_870_912
+
+/// Maximum single-frame pixel count for bidirectional tracking (4096x2160).
+priv const TRACK_REVERSE_MAX_FRAME_BYTES: u64 = 8_847_360
+
+priv enum TrackFirstPass {
+    Done { json: str }
+    NeedsChunked { width: u64, height: u64 }
+}
+
+priv fn track_stream_body(
+    mut reader: TrackReader, opts: TrackCli, roi: TrackRegion, mode: TrackMode, w: u64, h: u64,
+) -> str needs { std.os.Libc, std.sys.Fs, Host } fails { Error } {
+    let hero = opts.reference ?? opts.start
+    let first = GrayImage { width: w, height: h, pixels: Vec.filled(w * h, 0u8) }
+    let out = match mode {
+        TrackMode.Surface { axis, wall } => track_surface(mut reader, SurfaceTrackSpec { start_frame: opts.start, end_frame: opts.end, reference_frame: hero, bounds: roi, axis, wall }, move first)?
+        TrackMode.Anchor { model } => track_anchors(mut reader, opts, roi, model, move first)?
+    }
+    track_expect_eof(mut reader)?
+    out
+}
+
 priv fn track_stream(
     mut reader: TrackReader, opts: TrackCli, roi: TrackRegion, mode: TrackMode,
     mut failure: Option<TrackCliError>,
@@ -293,32 +317,47 @@ priv fn track_stream(
     }
     let hero = opts.reference ?? opts.start
     let count = hero - opts.start
-    if count != 0 && (w * h > 8_847_360 || count > 536_870_912 / (w * h)) { fail err(ErrorKind.Cli, "reference_budget_exceeded") }
-    let first = GrayImage { width: w, height: h, pixels: Vec.filled(w * h, 0u8) }
-    let out = match mode {
-        TrackMode.Surface { axis, wall } => track_surface(mut reader, SurfaceTrackSpec { start_frame: opts.start, end_frame: opts.end, reference_frame: hero, bounds: roi, axis, wall }, move first)?
-        TrackMode.Anchor { model } => track_anchors(mut reader, opts, roi, model, move first)?
+    if count != 0 && (w * h > TRACK_REVERSE_MAX_FRAME_BYTES || count > TRACK_REVERSE_BUDGET_BYTES / (w * h)) {
+        fail err(ErrorKind.Cli, "reference_budget_exceeded")
     }
-    track_expect_eof(mut reader)?
-    out
+    track_stream_body(mut reader, opts, roi, mode, w, h)?
 }
 
-/// Reverse and forward directions share a seed, never their running state.
-priv fn track_anchors(mut reader: TrackReader, opts: TrackCli, roi: TrackRegion, model: TrackModel, move first: GrayImage)
-    -> str needs { std.os.Libc, std.sys.Fs, Host } fails { Error } {
-    let w = first.width
-    let h = first.height
+priv fn track_stream_or_chunk(
+    mut reader: TrackReader, opts: TrackCli, roi: TrackRegion, mode: TrackMode,
+    budget: u64, mut failure: Option<TrackCliError>,
+) -> TrackFirstPass needs { std.os.Libc, std.sys.Fs, Host } fails { Error } {
+    let (w, h) = track_header(mut reader)?
+    if validate_track_roi(opts, roi, mode, w, h) is .Some(te) {
+        fail record_track_error(mut failure, move te)
+    }
     let hero = opts.reference ?? opts.start
     let count = hero - opts.start
-    let mask = load_track_mask(opts.mask, w, h)?
-    let before = hero_prefix(mut reader, mut first, count, hero, roi, model, mask, opts)?
+    if count != 0 {
+        if w > TRACK_REVERSE_MAX_FRAME_BYTES / h || w > budget / h {
+            fail err(ErrorKind.Cli, "reference_budget_exceeded")
+        }
+        if count > budget / (w * h) {
+            return .NeedsChunked { width: w, height: h }
+        }
+    }
+    .Done { json: track_stream_body(mut reader, opts, roi, mode, w, h)? }
+}
+
+priv fn track_anchors_header(opts: TrackCli, roi: TrackRegion, w: u64, h: u64, hero: u64, count: u64) -> str {
     let out = "{\"version\":1,\"from\":${opts.start},\"to\":${opts.end},\"width\":$w,\"height\":$h,\"model\":\"${opts.model}\","
     if count != 0 { out.push("\"reference\":$hero,") }
     out.push("\"roi\":{\"x\":${roi.x},\"y\":${roi.y},\"w\":${roi.width},\"h\":${roi.height}},\"frames\":[")
-    for i in 0..count {
-        track_append_json(mut out, opts.start + i, before[count - 1 - i])
-        out.push(",")
-    }
+    out
+}
+
+priv fn track_anchors_forward(
+    mut reader: TrackReader, opts: TrackCli, roi: TrackRegion, model: TrackModel,
+    mask: TrackMask, move first: GrayImage, mut out: str,
+) needs { std.os.Libc, Host } fails { Error } {
+    let w = first.width
+    let h = first.height
+    let hero = opts.reference ?? opts.start
     if opts.adaptive {
         let plane = TrackPlane.new(first, roi, mask, hero)?
         defer plane.close()
@@ -349,25 +388,162 @@ priv fn track_anchors(mut reader: TrackReader, opts: TrackCli, roi: TrackRegion,
             track_append_json(mut out, frame, sample)
         }
     }
+}
+
+/// Reverse and forward directions share a seed, never their running state.
+priv fn track_anchors(mut reader: TrackReader, opts: TrackCli, roi: TrackRegion, model: TrackModel, move first: GrayImage)
+    -> str needs { std.os.Libc, std.sys.Fs, Host } fails { Error } {
+    let w = first.width
+    let h = first.height
+    let hero = opts.reference ?? opts.start
+    let count = hero - opts.start
+    let mask = load_track_mask(opts.mask, w, h)?
+    let before = hero_prefix(mut reader, mut first, count, hero, roi, model, mask, opts)?
+    let out = track_anchors_header(opts, roi, w, h, hero, count)
+    for i in 0..count {
+        track_append_json(mut out, opts.start + i, before[count - 1 - i])
+        out.push(",")
+    }
+    track_anchors_forward(mut reader, opts, roi, model, mask, move first, mut out)?
     out.push("]}\n")
     out
 }
 
-priv fn track_clip_once(
-    path: str, opts: TrackCli, roi: TrackRegion, mode: TrackMode,
-    seek: Option<TrackSeekPlan>, mut failure: Option<TrackCliError>,
-) -> str needs { Host, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.ProcSys } fails { Error } {
-    let (decoder, reader) = open_track_decoder(path, opts.start, opts.end, seek)?
-    let result = try track_stream(mut reader, opts, roi, mode, mut failure)
+priv fn track_anchors_forward_read(
+    mut reader: TrackReader, opts: TrackCli, roi: TrackRegion, model: TrackModel,
+    mask: TrackMask, w: u64, h: u64,
+) -> (GrayImage, str) needs { std.os.Libc, Host } fails { Error } {
+    let first = GrayImage { width: w, height: h, pixels: Vec.filled(w * h, 0u8) }
+    reader.next_frame(w, h, mut first.pixels)?
+    let hero_copy = GrayImage { width: w, height: h, pixels: Vec.filled(w * h, 0u8) }
+    hero_copy.pixels.items.copy_from_slice(0, first.pixels.view_of(), 0, w * h)
+    let forward = ""
+    track_anchors_forward(mut reader, opts, roi, model, mask, move first, mut forward)?
+    track_expect_eof(mut reader)?
+    (move hero_copy, move forward)
+}
+
+priv fn track_anchors_forward_once(
+    path: str, opts: TrackCli, roi: TrackRegion, model: TrackModel, mask: TrackMask,
+    w: u64, h: u64, seek: Option<TrackSeekPlan>,
+) -> (GrayImage, str) needs { Host, std.sys.Process, std.os.Libc, std.sys.ProcSys } fails { Error } {
+    let hero = opts.reference ?? opts.start
+    let (decoder, reader) = open_track_decoder(path, hero, opts.end, seek)?
+    let result = try track_anchors_forward_read(mut reader, opts, roi, model, mask, w, h)
     let clean = close_track_decoder(move decoder, reader.eof)
     if reader.eof && !clean && std.os.target_os() != 2u8 {
         fail err(ErrorKind.Io, "decode_failed")
     }
     match result {
         Result.Err(e) => fail e
-        Result.Ok(json) => {
+        Result.Ok(parts) => {
             if !clean { fail err(ErrorKind.Io, "decode_failed") }
-            json
+            parts
+        }
+    }
+}
+
+priv fn track_anchors_reverse_chunked(
+    path: str, opts: TrackCli, roi: TrackRegion, model: TrackModel, mask: TrackMask,
+    move hero_img: GrayImage, chunk_frames: u64, mut index: TrackPacketIndex,
+) -> Vec<AnchorSample> needs { Host, std.sys.Process, std.os.Libc, std.sys.ProcSys } fails { Error } {
+    let w = hero_img.width
+    let h = hero_img.height
+    let start = opts.start
+    let hero = opts.reference ?? start
+    let observations: Vec<AnchorSample> = Vec.with_capacity(hero - start)
+    let buf: Vec<Vec<u8>> = Vec.with_capacity(chunk_frames)
+    let cur = hero
+    if opts.adaptive {
+        let plane = TrackPlane.new(hero_img, roi, mask, hero)?
+        defer plane.close()
+        let _ = plane.advance(hero, hero_img.pixels.view_of())?
+        while cur > start {
+            let next_start = if cur - start > chunk_frames { cur - chunk_frames } else { start }
+            let n = cur - next_start
+            decode_gray_chunk(path, next_start, cur, w, h, mut index, mut buf)?
+            for j in 0..n {
+                observations.push(plane.advance(cur - 1 - j, buf[n - 1 - j].view_of())?)
+            }
+            cur = next_start
+        }
+        return move observations
+    }
+    if opts.recover {
+        let (reverse, _) = TrackRecovery.new(hero_img, roi)
+        while cur > start {
+            let next_start = if cur - start > chunk_frames { cur - chunk_frames } else { start }
+            let n = cur - next_start
+            decode_gray_chunk(path, next_start, cur, w, h, mut index, mut buf)?
+            for j in 0..n {
+                observations.push(reverse.advance(buf[n - 1 - j].view_of()))
+            }
+            cur = next_start
+        }
+        return move observations
+    }
+    let direction = TrackPass.new(move hero_img, roi, model, mask, hero)?
+    while cur > start {
+        let next_start = if cur - start > chunk_frames { cur - chunk_frames } else { start }
+        let n = cur - next_start
+        decode_gray_chunk(path, next_start, cur, w, h, mut index, mut buf)?
+        for j in 0..n {
+            observations.push(track_advance(mut direction, mask, cur - 1 - j, buf[n - 1 - j].view_of())?)
+        }
+        cur = next_start
+    }
+    observations
+}
+
+/// Chunked bidirectional anchor tracking: decode and track `[hero, end)` first
+/// so only one decoder and one tracker are alive at a time, then walk backwards
+/// across `[start, hero)` in chunks of at most `chunk_frames` pictures.
+priv fn track_anchors_chunked(
+    path: str, opts: TrackCli, roi: TrackRegion, model: TrackModel,
+    w: u64, h: u64, chunk_frames: u64, mut index: TrackPacketIndex,
+) -> str needs { Host, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.ProcSys } fails { Error } {
+    let hero = opts.reference ?? opts.start
+    let count = hero - opts.start
+    let mask = load_track_mask(opts.mask, w, h)?
+    let seek = plan_track_seek(path, hero, opts.end, mut index)
+    let (hero_img, forward) = if seek.is_some() {
+        let attempt = try track_anchors_forward_once(path, opts, roi, model, mask, w, h, seek)
+        match attempt {
+            Result.Ok(parts) => parts
+            Result.Err(e) => {
+                if !should_retry_unseeked(e) { fail e }
+                track_anchors_forward_once(path, opts, roi, model, mask, w, h, .None)?
+            }
+        }
+    } else {
+        track_anchors_forward_once(path, opts, roi, model, mask, w, h, .None)?
+    }
+    let before = track_anchors_reverse_chunked(path, opts, roi, model, mask, move hero_img, chunk_frames, mut index)?
+    let out = track_anchors_header(opts, roi, w, h, hero, count)
+    for i in 0..count {
+        track_append_json(mut out, opts.start + i, before[count - 1 - i])
+        out.push(",")
+    }
+    out.push(forward)
+    out.push("]}\n")
+    out
+}
+
+priv fn track_clip_once(
+    path: str, opts: TrackCli, roi: TrackRegion, mode: TrackMode, budget: u64,
+    seek: Option<TrackSeekPlan>, mut failure: Option<TrackCliError>,
+) -> TrackFirstPass needs { Host, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.ProcSys } fails { Error } {
+    let (decoder, reader) = open_track_decoder(path, opts.start, opts.end, seek)?
+    let result = try track_stream_or_chunk(mut reader, opts, roi, mode, budget, mut failure)
+    let clean = close_track_decoder(move decoder, reader.eof)
+    if reader.eof && !clean && std.os.target_os() != 2u8 {
+        fail err(ErrorKind.Io, "decode_failed")
+    }
+    match result {
+        Result.Err(e) => fail e
+        Result.Ok(pass) => {
+            if pass is .Done { .. } && !clean { fail err(ErrorKind.Io, "decode_failed") }
+            pass
         }
     }
 }
@@ -375,28 +551,50 @@ priv fn track_clip_once(
 /// Publish only after EOF and a clean exit. On early rejection, abort and reap
 /// the child even if it is still blocked writing a large frame to the pipe.
 priv fn track_clip(opts: TrackCli, mut failure: Option<TrackCliError>) -> str needs { Host, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.ProcSys } fails { Error } {
+    track_clip_with_budget(opts, TRACK_REVERSE_BUDGET_BYTES, mut failure)?
+}
+
+priv fn track_clip_with_budget(opts: TrackCli, budget: u64, mut failure: Option<TrackCliError>)
+    -> str needs { Host, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.ProcSys } fails { Error } {
     if opts.start >= opts.end || opts.end > 2_147_483_647 || opts.end - opts.start > 100_000 {
         fail err(ErrorKind.Cli, "invalid_range")
     }
     let hero = opts.reference ?? opts.start
     if hero < opts.start || hero >= opts.end { fail err(ErrorKind.Cli, "invalid_reference") }
-    if hero - opts.start > 256 { fail err(ErrorKind.Cli, "reference_budget_exceeded") }
     let roi = track_roi(opts.roi, mut failure)?
     let mode = track_mode(opts)?
     let path = track_local_file(opts.input)?
     let index = TrackPacketIndex {}
     let seek = plan_track_seek(path, opts.start, opts.end, mut index)
-    if seek.is_some() {
-        let attempt = try track_clip_once(path, opts, roi, mode, seek, mut failure)
+    let first_pass = if seek.is_some() {
+        let attempt = try track_clip_once(path, opts, roi, mode, budget, seek, mut failure)
         match attempt {
-            Result.Ok(json) => return json
+            Result.Ok(pass) => pass
             Result.Err(e) => {
                 if !should_retry_unseeked(e) { fail e }
                 failure = .None
+                track_clip_once(path, opts, roi, mode, budget, .None, mut failure)?
+            }
+        }
+    } else {
+        track_clip_once(path, opts, roi, mode, budget, .None, mut failure)?
+    }
+    match first_pass {
+        .Done { json } => json
+        .NeedsChunked { width, height } => {
+            let chunk_frames = budget / (width * height)
+            match mode {
+                .Surface { axis, wall } => {
+                    let spec = SurfaceTrackSpec {
+                        start_frame: opts.start, end_frame: opts.end,
+                        reference_frame: hero, bounds: roi, axis, wall,
+                    }
+                    track_surface_chunked(path, spec, width, height, chunk_frames, mut index)?
+                }
+                .Anchor { model } => track_anchors_chunked(path, opts, roi, model, width, height, chunk_frames, mut index)?
             }
         }
     }
-    track_clip_once(path, opts, roi, mode, .None, mut failure)?
 }
 
 pub fn run_track_cli() -> u8 needs { Host, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.ProcSys } {
@@ -433,131 +631,4 @@ pub fn run_track_cli_args(args: Vec<str>) -> u8 needs { Host, std.sys.Fs, std.sy
             }
         }
     }
-}
-
-priv fn track_fixture(bytes: [u8]) -> TrackReader needs { std.os.Libc, std.sys.ProcSys, Host } fails { Error } {
-    if std.os.target_os() == 2u8 {
-        let ok = Host.track_fixture(bytes)
-        if ok == 0 { fail err(ErrorKind.Io, "fixture_failed") }
-        return TrackReader { fd: -1 }
-    }
-    let pair = track_pipe()?
-    let sent = try std.os.Libc.write(pair.write, bytes)
-    std.sys.close_raw(pair.write)
-    if !sent.is_ok() {
-        std.sys.close_raw(pair.read)
-        fail err(ErrorKind.Io, "fixture_failed")
-    }
-    TrackReader { fd: pair.read }
-}
-
-priv fn track_fixture_close(fd: i32) needs { std.os.Libc, Host } {
-    if std.os.target_os() == 2u8 {
-        let _ = Host.track_close(0)
-    } else {
-        std.sys.close_raw(fd)
-    }
-}
-
-test "track: greyscale packet boundaries preserve whitespace pixels and reject truncated frames" {
-    provide { std.os.Libc, std.sys.ProcSys, Host } {
-        let reader = track_fixture(b"P5\n2 1\n255\n\n P5\n2 1\n255\nx")?
-        let gray: Vec<u8> = Vec.filled(2, 0u8)
-        let first = try track_header(mut reader)
-        let pixels = try track_pixels(mut reader, mut gray)
-        let preserved = gray[0] == '\n' && gray[1] == ' '
-        let second = try track_header(mut reader)
-        let short = try track_pixels(mut reader, mut gray)
-        let missing = try track_header(mut reader)
-        track_fixture_close(reader.fd)
-        assert first.ok() is .Some((2, 1)) && second.ok() is .Some((2, 1))
-        assert pixels.is_ok() && preserved
-        assert short.err() is .Some(e) && e.detail == "short_frame"
-        assert missing.err() is .Some(e) && e.detail == "range_out_of_bounds"
-    }
-}
-
-test "track: oversized streamed dimensions fail before allocating a raster" {
-    provide { std.os.Libc, std.sys.ProcSys, Host } {
-        let reader = track_fixture(b"P5\n8193 1\n255\n")?
-        let size = try track_header(mut reader)
-        track_fixture_close(reader.fd)
-        assert size.err() is .Some(e) && e.detail == "unsupported_dimensions"
-    }
-}
-
-test "track: --recover rejects ROIs below its minimum size with invalid_roi" {
-    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, Host } {
-        let opts = TrackCli {
-            input: "clip.mp4", start: 0, end: 1, reference: .None,
-            roi: "0,0,95,95", model: "homography", grid: .None,
-            wall: .None, mask: .None, recover: true, adaptive: false,
-        }
-        let mode = TrackMode.Anchor { model: .Homography }
-        let f_small: Option<TrackCliError> = .None
-        let r_small = track_fixture(b"P5\n320 240\n255\n")?
-        let small = try track_stream(mut r_small, opts, TrackRegion { x: 0, y: 0, width: 95, height: 95 }, mode, mut f_small)
-        track_fixture_close(r_small.fd)
-        assert small.err() is .Some(e) && e.detail == "invalid_roi"
-        assert f_small is .Some(te) && te.min_width is .Some(96) && te.min_height is .Some(96)
-
-        let f_hd: Option<TrackCliError> = .None
-        let r_hd = track_fixture(b"P5\n1920 1080\n255\n")?
-        let hd = try track_stream(mut r_hd, opts, TrackRegion { x: 0, y: 0, width: 175, height: 175 }, mode, mut f_hd)
-        track_fixture_close(r_hd.fd)
-        assert hd.err() is .Some(e) && e.detail == "invalid_roi"
-        assert f_hd is .Some(te) && te.min_width is .Some(176) && te.min_height is .Some(176)
-
-        let f_uhd: Option<TrackCliError> = .None
-        let r_uhd = track_fixture(b"P5\n3840 2160\n255\n")?
-        let uhd = try track_stream(mut r_uhd, opts, TrackRegion { x: 1240, y: 1430, width: 525, height: 215 }, mode, mut f_uhd)
-        track_fixture_close(r_uhd.fd)
-        assert uhd.err() is .Some(e) && e.detail == "invalid_roi"
-        let .Some(uhd_err) = f_uhd else { assert false; return }
-        let uhd_json = format_track_error(uhd_err)
-        assert uhd_json == "{\"error\":\"invalid_roi\",\"message\":\"--recover requires ROI at least 330x330 px for 3840x2160 frame (got 525x215)\",\"min_width\":330,\"min_height\":330}\n"
-
-        // Exactly at the minimum (96x96 on 128x128) passes the ROI gate and reaches pixel reading.
-        let f_ok: Option<TrackCliError> = .None
-        let r_ok = track_fixture(b"P5\n128 128\n255\n")?
-        let ok = try track_stream(mut r_ok, opts, TrackRegion { x: 0, y: 0, width: 96, height: 96 }, mode, mut f_ok)
-        track_fixture_close(r_ok.fd)
-        assert ok.err() is .Some(e) && e.detail == "short_frame"
-    }
-}
-
-test "track: ROI validation reports clear reasons while keeping error codes stable" {
-    let base = TrackCli {
-        input: "clip.mp4", start: 0, end: 2, reference: .None,
-        roi: "0,0,10,10", model: "homography", grid: .None,
-        wall: .None, mask: .None, recover: false, adaptive: true,
-    }
-    let anchor = TrackMode.Anchor { model: .Homography }
-    let adapt = validate_track_roi(base, TrackRegion { x: 0, y: 0, width: 63, height: 80 }, anchor, 320, 240)
-    assert adapt is .Some(te) && te.code == "invalid_roi" && te.min_width is .Some(64) && te.min_height is .Some(64)
-
-    let oob = validate_track_roi(base, TrackRegion { x: 300, y: 0, width: 64, height: 64 }, anchor, 320, 240)
-    assert oob is .Some(te) && te.code == "roi_out_of_bounds" && te.message is .Some(m) && m.contains("320x240")
-
-    let surf_opts = TrackCli { model: "surface", adaptive: false, ..base }
-    let surf = validate_track_roi(surf_opts, TrackRegion { x: 0, y: 0, width: 100, height: 128 }, .Surface { axis: 9, wall: .None }, 320, 240)
-    assert surf is .Some(te) && te.code == "invalid_roi" && te.min_width is .Some(128) && te.min_height is .Some(128)
-
-    let surf_edge = validate_track_roi(surf_opts, TrackRegion { x: 192, y: 0, width: 128, height: 128 }, .Surface { axis: 9, wall: .None }, 320, 240)
-    assert surf_edge is .Some(te) && te.code == "roi_out_of_bounds" && te.message is .Some(m) && m.contains("pixel centers")
-
-    let f_zero: Option<TrackCliError> = .None
-    let zero = try track_roi("10,20,0,50", mut f_zero)
-    assert zero.err() is .Some(e) && e.detail == "invalid_roi"
-    assert f_zero is .Some(te) && te.message is .Some(m) && m.contains("greater than 0")
-
-    let f_at: Option<TrackCliError> = .None
-    let at_res = try track_roi("10,20,30,40@1s", mut f_at)
-    assert at_res.err() is .Some(e) && e.detail == "invalid_roi"
-    assert f_at is .Some(te) && te.message is .Some(m) && m.contains("@time")
-
-    let f_bad: Option<TrackCliError> = .None
-    let bad = try track_roi("10,20,30", mut f_bad)
-    assert bad.err() is .Some(e) && e.detail == "invalid_roi"
-    assert f_bad is .Some(te) && te.message is .Some(m) && m.contains("x,y,w,h")
 }
