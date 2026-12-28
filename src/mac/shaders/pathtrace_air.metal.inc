@@ -10,9 +10,10 @@ inline bool clip_lamp_cone(device const Object &lamp,float3 eye,float3 dir,threa
     float cosO=lamp.cone.y;
     if (cosO>0.99999f) return true;
     float rAp=isSpot ? 0.5f*(length(lamp.x.xyz)+length(lamp.y.xyz))*1.001f : 0.f;
+    float rPt=isConedPoint && lamp.lamp.z>0.f ? lamp.lamp.z*1.001f : 0.f;
     float c=max(0.f,cosO-1e-4f);
     float3 axis=normalize(lamp.z.xyz);
-    float h0=dot(eye-lamp.origin.xyz,axis), hd=dot(dir,axis);
+    float h0=dot(eye-lamp.origin.xyz,axis)+rPt, hd=dot(dir,axis);
     if (abs(hd)<1e-9f) {
         if (h0<0.f) return false;
     } else {
@@ -23,7 +24,7 @@ inline bool clip_lamp_cone(device const Object &lamp,float3 eye,float3 dir,threa
     if (t1<=t0) return false;
     if (c>0.f) {
         float sO=sqrt(max(1e-8f,1.f-c*c));
-        float3 apex=lamp.origin.xyz-axis*(rAp*c/sO);
+        float3 apex=lamp.origin.xyz-axis*((isSpot ? rAp*c : rPt)/sO);
         float sLo=0.f, sHi=t1-t0;
         float3 co=(eye+t0*dir)-apex;
         float dv=hd, cv=dot(co,axis), c2=c*c;
@@ -89,7 +90,7 @@ kernel void scatter_air(Tree tree [[buffer(0)]],device const Vertex *vertices [[
         if (cam.shutter.y>0 && !clip_lamp_cone(lamp,lens.eye,dir,t0,t1)) continue;
         float3 to=lamp.origin.xyz-lens.eye;
         float centre=dot(dir,to);
-        float radius=pointLight ? sqrt(lamp.cone.z) : .35f*sqrt(lamp.nx.w);
+        float radius=pointLight ? max(sqrt(lamp.cone.z),lamp.lamp.z) : .35f*sqrt(lamp.nx.w);
         float D=max(length(to-centre*dir),max(.001f,radius));
         float start=atan((t0-centre)/D), span=atan((t1-centre)/D)-start;
         bool angular=cam.shutter.y>0 && !distant && span>1e-5f;
@@ -111,6 +112,11 @@ kernel void scatter_air(Tree tree [[buffer(0)]],device const Vertex *vertices [[
                 l=cone_direction(-lamp.z.xyz,1-lamp.cone.x,xy);
                 flux=lamp.emit.rgb*2/(1+lamp.cone.x);
                 dist=1e5f;
+            } else if (pointLight && lamp.lamp.z>0.f) {
+                float d2=0.f, gain=1.f;
+                if (!sample_point_sphere(lamp,pos,xy,l,dist,d2,gain)) continue;
+                flux=point_flux(lamp,-l,d2,bank)*gain;
+                if (peak(flux)<=0) continue;
             } else {
                 float3 point=lamp.origin.xyz;
                 if (!pointLight) point+=(xy.x-.5f)*lamp.x.xyz+(xy.y-.5f)*lamp.y.xyz;

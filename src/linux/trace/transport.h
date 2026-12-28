@@ -77,6 +77,35 @@ static inline V pt_point_flux(const Maps *maps,const Material *m,V outgoing,floa
   }
   return m->emit.xyz*(cone/(m->cone.z+d2));
 }
+// Sample a spherical PointLight3D (radius = m->lamp.z > 0) uniformly over its
+// visible solid-angle cap when outside, or uniformly over its surface when
+// inside. Mirrors sample_point_sphere in pathtrace_light.metal.inc.
+static inline bool pt_sample_point_sphere(const Material *m,V origin,float a,float b,
+                                          V *dir,float *dist,float *d2_out,float *gain_out) {
+  V to=m->origin.xyz-origin;
+  float d2=dot(to,to),r=m->lamp.z,r2=r*r;
+  *d2_out=d2;
+  if (d2>r2) {
+    float s2=sat(r2/d2),h=s2/(1.f+sqrtf(hi(0.f,1.f-s2))),k=a*h;
+    V2 ring=disk(b,hi(0.f,k*(2.f-k)));
+    V l=mul(basis(to/sqrtf(d2)),v3(ring.x,ring.y,1.f-k));
+    float along=dot(to,l);
+    V lateral=to-along*l;
+    *dir=l;
+    *dist=hi(0.f,along-sqrtf(hi(0.f,r2-dot(lateral,lateral))));
+    *gain_out=2.f/(2.f-h);
+    return true;
+  }
+  float z=1.f-2.f*a;
+  V2 ring=disk(b,hi(0.f,1.f-z*z));
+  V delta=to+r*v3(ring.x,ring.y,z);
+  float sd2=dot(delta,delta);
+  if (sd2<=1.e-12f) return false;
+  *dist=sqrtf(sd2);
+  *dir=delta/(*dist);
+  *gain_out=1.f;
+  return true;
+}
 typedef struct {
   V normal,tint,local;
   float z,rough,second;

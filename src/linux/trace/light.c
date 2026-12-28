@@ -287,28 +287,12 @@ static Source propose(const World *w,V p,V lt_p,V lt_n,float a,float b,float sel
   const Material *m=&o->m;
   light.group=pt_light_group(m);
   if (m->finish.w==8) {
-    V to=m->origin.xyz-p;
-    float d2=dot(to,to),r=m->lamp.z,gain=1.f;
-    if (r>0.f) {
-      float r2=r*r;
-      if (d2>r2) {
-        float s2=sat(r2/d2),h=s2/(1.f+sqrtf(hi(0.f,1.f-s2))),k=a*h;
-        V2 ring=disk(b,hi(0.f,k*(2.f-k)));
-        light.direction=mul(basis(to/sqrtf(d2)),v3(ring.x,ring.y,1.f-k));
-        float along=dot(to,light.direction);
-        V lateral=to-along*light.direction;
-        light.length=hi(0.f,along-sqrtf(hi(0.f,r2-dot(lateral,lateral))));
-        gain=2.f/(2.f-h);
-      } else {
-        float z=1.f-2.f*a;
-        V2 ring=disk(b,hi(0.f,1.f-z*z));
-        V delta=to+r*v3(ring.x,ring.y,z);
-        float sd2=dot(delta,delta);
-        if (sd2<=1.e-12f) return light;
-        light.length=sqrtf(sd2);
-        light.direction=delta/light.length;
-      }
+    float d2=0.f,gain=1.f;
+    if (m->lamp.z>0.f) {
+      if (!pt_sample_point_sphere(m,p,a,b,&light.direction,&light.length,&d2,&gain)) return light;
     } else {
+      V to=m->origin.xyz-p;
+      d2=dot(to,to);
       if (d2<=0) return light;
       light.length=sqrtf(d2);
       light.direction=to/light.length;

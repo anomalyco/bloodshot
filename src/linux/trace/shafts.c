@@ -21,9 +21,10 @@ static bool clip_lamp_cone(const Material *m,V eye,V dir,float *t0,float *t1) {
   float cos_o=m->cone.y;
   if (cos_o>0.99999f) return true;
   float r_ap=is_spot ? .5f*(norm(m->x.xyz)+norm(m->y.xyz))*1.001f : 0.f;
+  float r_pt=is_coned_point && m->lamp.z>0.f ? m->lamp.z*1.001f : 0.f;
   float c=hi(0.f,cos_o-1.e-4f);
   V axis=unit(m->z.xyz);
-  float h0=dot(eye-m->origin.xyz,axis),hd=dot(dir,axis);
+  float h0=dot(eye-m->origin.xyz,axis)+r_pt,hd=dot(dir,axis);
   if (fabsf(hd)<1.e-9f) {
     if (h0<0.f) return false;
   } else {
@@ -34,7 +35,7 @@ static bool clip_lamp_cone(const Material *m,V eye,V dir,float *t0,float *t1) {
   if (*t1<=*t0) return false;
   if (c>0.f) {
     float s_o=sqrtf(hi(1.e-8f,1.f-c*c));
-    V apex=m->origin.xyz-axis*(r_ap*c/s_o);
+    V apex=m->origin.xyz-axis*((is_spot ? r_ap*c : r_pt)/s_o);
     float s_lo=0.f,s_hi=*t1-*t0;
     V co=(eye+*t0*dir)-apex;
     float dv=hd,cv=dot(co,axis),c2=c*c;
@@ -80,7 +81,7 @@ static V scatter(const World *w,Ray ray,Chord chord,unsigned seed) {
     if (c[BS_CAM_AIR_EQUIANGULAR]>0 && !clip_lamp_cone(m,ray.o,ray.d,&t0,&t1)) continue;
     V to=m->origin.xyz-ray.o;
     float mid=dot(ray.d,to);
-    float radius=point ? sqrtf(m->cone.z) : .35f*sqrtf(o->area);
+    float radius=point ? hi(sqrtf(m->cone.z),m->lamp.z) : .35f*sqrtf(o->area);
     float d=hi(norm(to-ray.d*mid),hi(.001f,radius));
     float start=atanf((t0-mid)/d),span=atanf((t1-mid)/d)-start;
     unsigned key=hash32(seed+j*13);
@@ -101,6 +102,11 @@ static V scatter(const World *w,Ray ray,Chord chord,unsigned seed) {
         direction=sphere_cap(-m->z.xyz,m->cone.x,x,y);
         flux=m->emit.xyz*(2/(1+m->cone.x));
         distance=FLT_MAX;
+      } else if (point && m->lamp.z>0.f) {
+        float d2=0.f,gain=1.f;
+        if (!pt_sample_point_sphere(m,p,x,y,&direction,&distance,&d2,&gain)) continue;
+        flux=pt_point_flux(w->maps,m,-direction,d2)*gain;
+        if (peak(flux)<=0) continue;
       } else {
         V at=m->origin.xyz;
         if (!point) at+=(x-.5f)*m->x.xyz+(y-.5f)*m->y.xyz;
