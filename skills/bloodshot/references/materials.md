@@ -169,7 +169,7 @@ The [12 map slots](../../../src/shading/materials/material3d.blood) have distinc
 
 Multipliers **stack**. To see the packed finish alone, set `roughness: 1.0`, `metallic: 1.0` and leave the two standalone multipliers unbound. At the default `metallic: 0.0`, the metalness channel has no effect.
 
-On MetalRT `alpha_map` uses linear R as a hit probability at zero cutoff. A positive `alpha_cutoff` makes a hard edge. Set `Material3D.matte_group: u8` (`0u8` none, `1u8` R, `2u8` G, `3u8` B) to write antialiased RGB coverage into [`BLOODSHOT_AOV=matte`](rendering.md#inspect-the-light-passes) (MetalRT and Linux/Windows CPU; skipped on WGSL). Inspect silhouettes against both black and white.
+On MetalRT and Linux/Windows CPU, `alpha_map` uses linear R as a hit probability at zero cutoff (both `alpha_map` and legacy `holdout` fall back from `wgpu` to CPU under `BLOODSHOT_TRACE=auto`). A positive `alpha_cutoff` makes a hard edge. Set `Material3D.matte_group: u8` (`0u8` none, `1u8` R, `2u8` G, `3u8` B) to write antialiased RGB coverage into [`BLOODSHOT_AOV=matte`](rendering.md#inspect-the-light-passes) (MetalRT and Linux/Windows CPU; skipped on WGSL). Inspect silhouettes against both black and white.
 
 > **Deprecated compatibility paths:** Avoid packing dermis/thin-region tissue weights into `roughness_map.g/.b` (use `MaterialMasks3D` / `masks.subsurface` instead) and avoid `Material3D.holdout` (retained only for legacy scenes to stop the camera at the object while keeping foreground media and the linear backdrop; prefer `Material3D.matte_group` with `BLOODSHOT_AOV=matte` for compositing mattes).
 

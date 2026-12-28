@@ -489,6 +489,9 @@ void bs_maps_set_mediums(id<MTLBuffer> buf);
 bool bs_maps_has_null_mediums(void);
 void bs_maps_set_light_tree(id<MTLBuffer> buf);
 bool bs_trace_light_tree_prepare(BsTrace *frame, uint32_t lights, bool hasPower, char *err, size_t cap);
+// Mean linear red-channel transmittance of a Spot3D gobo binding (defined in pathtrace_light_mac.m).
+__attribute__((visibility("hidden")))
+float bs_spot_gobo_mean(float binding, uint64_t *outGen);
 void bs_maps_set_plumes(id<MTLBuffer> tableBuf, id<MTLBuffer> embersBuf, uint32_t count,
                         id<MTLTexture> __unsafe_unretained const *tex3d,
                         id<MTLTexture> __unsafe_unretained const *lut1d);

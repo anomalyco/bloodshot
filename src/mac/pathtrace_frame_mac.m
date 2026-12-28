@@ -9,9 +9,6 @@
 
 typedef BsObject Object;
 
-// Defined in pathtrace_light_mac.m (hidden visibility).
-float bs_spot_gobo_mean(float binding, uint64_t *outGen);
-
 static inline id<MTLBuffer> shared(const void *src, NSUInteger n) { return bs_trace_shared(src, n); }
 static inline bool error(char *err, size_t cap, const char *msg) { return bs_trace_err(err, cap, msg); }
 

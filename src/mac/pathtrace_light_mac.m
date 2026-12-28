@@ -52,7 +52,6 @@ static BsGoboMeanEntry g_gobo_cache[BS_GOBO_CACHE_CAP];
 // (maps_gen, map_offset) under the caller's canvas lock (same as bs_trace_dome).
 // Returns 0.0 only when every texel has R <= 0 (truly black); otherwise clamps
 // to [1e-4, 1e6] so importance sampling stays unbiased without fireflies.
-float bs_spot_gobo_mean(float binding, uint64_t *outGen);
 float bs_spot_gobo_mean(float binding, uint64_t *outGen) {
     if (!(binding > 0.f) || binding >= (float)BS_MAP_BIND_MAX || binding != floorf(binding))
         return 1.f;
