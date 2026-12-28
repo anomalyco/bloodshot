@@ -252,16 +252,71 @@ static V2 fog_fbm(V q,float time_s,float loop_hz,float foot) {
   return (V2){sat(.5f+(lp.z*(n0.x-.5f)+lp.w*(n1.x-.5f))*inv),
               sat(.5f+(lp.z*(n0.y-.5f)+lp.w*(n1.y-.5f))*inv)};
 }
+static float fog_log1p(float x) {
+  return fabsf(x)<1.e-3f ? (x*(1.f-x*(.5f-x*(1.f/3.f)))) : logf(1.f+x);
+}
+static float fog_expm1(float x) {
+  return fabsf(x)<1.e-3f ? (x*(1.f+x*(.5f+x*(1.f/6.f)))) : (expf(x)-1.f);
+}
 static float fog_analytic_tau(float density,float falloff,float base_y,V origin,V dir,float ta,float tb) {
   float len=tb-ta;
-  if (falloff<=0.f) return density*len;
+  if (len<=0.f) return 0.f;
+  if (falloff<=0.f) return lo(density*len,1.e30f);
   float u0=-falloff*(origin.y+ta*dir.y-base_y);
   float u1=-falloff*(origin.y+tb*dir.y-base_y);
   float um=hi(u0,u1);
   if (um<-80.f) return 0.f;
+  if (um>80.f) return 1.e30f;
   float du=fabsf(u0-u1);
   float phi=du<1.e-4f ? (1.f-.5f*du+du*du*(1.f/6.f)) : ((1.f-expf(-lo(du,80.f)))/du);
-  return um>80.f ? 1.e30f : (density*len*expf(um)*phi);
+  float base=density*(len*phi);
+  if (um>0.f && base>=1.e30f*expf(-um)) return 1.e30f;
+  return lo(base*expf(um),1.e30f);
+}
+// Closed-form inverse of fog_analytic_tau(..., t0, t) = target for target in [0, tau_total].
+static float fog_inv_tau(float density,float falloff,float base_y,float origin_y,float dir_y,
+                         float t0,float t1,float tau_total,float target) {
+  if (target<=0.f) return t0;
+  if (target>=tau_total) return t1;
+  if (falloff<=0.f) return bound(t0+target/density,t0,t1);
+  float u0=-falloff*(origin_y+t0*dir_y-base_y);
+  float u1=-falloff*(origin_y+t1*dir_y-base_y);
+  float a=-falloff*dir_y;
+  float du=fabsf(u1-u0);
+  if (du<1.e-4f || fabsf(a)<1.e-30f) {
+    if (hi(u0,u1)>80.f || tau_total>=1.e30f) return t0;
+    return bound(t0+(target/tau_total)*(t1-t0),t0,t1);
+  }
+  if (a>0.f) {
+    // Descending into denser fog: exp(u) = exp(u0) + (a / density) * target in log-space
+    // so extreme altitudes (u0 << -80) and depths (u1 >> 80) neither underflow nor overflow.
+    if (target<1.e-37f) return t0;
+    float lc=logf(a)+logf(target)-logf(hi(density,1.e-37f));
+    if (lc<u0) {
+      float d=lc-u0;
+      float du_t=d<-80.f ? 0.f : fog_log1p(expf(d));
+      return bound(t0+du_t/a,t0,t1);
+    }
+    float d=u0-lc;
+    float u=lc+(d<-80.f ? 0.f : fog_log1p(expf(d)));
+    float t=(u-u0<=u1-u) ? (t0+(u-u0)/a) : (t1+(u-u1)/a);
+    return bound(t,t0,t1);
+  }
+  // Ascending out of fog: 1 - exp(-b * (t - t0)) = (target / tau_total) * (1 - exp(-du)).
+  float b=-a;
+  if (u0>80.f || tau_total>=1.e30f) {
+    if (target<1.e-37f) return t0;
+    float d=logf(b)+logf(target)-logf(hi(density,1.e-37f))-u0;
+    if (d<-80.f) return t0;
+    float r=lo(expf(lo(d,0.f)),1.f-1.e-7f);
+    return bound(t0-fog_log1p(-r)/b,t0,t1);
+  }
+  float f=bound(target/tau_total,0.f,1.f);
+  float em=du>80.f ? 0.f : expf(-du);
+  float one_minus_em=du>80.f ? 1.f : -fog_expm1(-du);
+  float r=f*one_minus_em;
+  float du_t=r<.5f ? -fog_log1p(-r) : -logf(hi((1.f-f)+f*em,1.e-37f));
+  return bound(t0+du_t/b,t0,t1);
 }
 static V fog_horizon_sky(const World *w,V dir) {
   V hd=v3(dir.x,hi(dir.y,0.f),dir.z);
@@ -313,43 +368,64 @@ V pt_fog(const World *w,V origin,V dir,float t_hit,float prior_dist,float prior_
     }
     raw=tau>80.f ? 1.f : (1.f-expf(-hi(0.f,tau)));
   } else {
-    if (falloff>0.f) {
-      float u0=-falloff*(origin.y+t0*dir.y-base_y);
-      float u1=-falloff*(origin.y+t_hit*dir.y-base_y);
-      if (hi(u0,u1)<-80.f) return rgb(0);
+    float t1=lo(t_hit,1.e20f);
+    float tau_total=fog_analytic_tau(density,falloff,base_y,origin,dir,t0,t1);
+    if (!(tau_total>0.f)) return rgb(0);
+    if (tau_total<=1.e-6f) {
+      raw=1.f-expf(-tau_total);
+    } else {
+      // March in cumulative analytic optical depth so all 24 steps land inside the
+      // actual fog mass (even far past 6 / density from an elevated camera) and each
+      // segment carries its exact analytic optical depth dtau_base (converging to the
+      // closed-form integral as variation -> 0 with no rings or opacity loss).
+      const float tau_cap=12.f,tau_scale=.75f;
+      float tau_end=lo(tau_total,tau_cap);
+      float L=fog_log1p(tau_end/tau_scale);
+      float freq=w->fog3.w,time_s=w->fog4.x,loop_hz=w->fog4.y;
+      float tr=1.f,shade_sum=0.f;
+      float tau_a=0.f,ta=t0;
+      for (unsigned k=0;k<24u;k++) {
+        float tau_b=k==23u ? tau_end : (tau_scale*fog_expm1(((float)(k+1u)*(1.f/24.f))*L));
+        float dtau_base=hi(0.f,tau_b-tau_a);
+        float tau_mid=.5f*(tau_a+tau_b);
+        float tb=hi(ta,fog_inv_tau(density,falloff,base_y,origin.y,dir.y,t0,t1,tau_total,tau_b));
+        float t_mid=bound(fog_inv_tau(density,falloff,base_y,origin.y,dir.y,t0,t1,tau_total,tau_mid),ta,tb);
+        V pm=origin+dir*t_mid;
+        float dt_eff=tb-ta;
+        if (falloff>0.f) {
+          float u_mid=-falloff*(pm.y-base_y);
+          if (u_mid>80.f) {
+            dt_eff=0.f;
+          } else if (u_mid>-80.f) {
+            float sigma_mid=density*expf(u_mid);
+            if (sigma_mid>1.e-30f) dt_eff=lo(dt_eff,dtau_base/sigma_mid);
+          }
+        }
+        // Fade modulation smoothly into the unmodulated analytic tail past tau_cap.
+        float var_eff=variation*(1.f-smooth(8.f,tau_cap,tau_mid));
+        V2 ns=fog_fbm(v3(pm.x,pm.y*2.8f,pm.z)*freq,time_s,loop_hz,dt_eff*freq*.28f);
+        float bank=.04f+2.15f*smooth(.28f,.72f,ns.x);
+        float dtau=bound(dtau_base*lerp(1.f,bank,var_eff),0.f,80.f);
+        float step_tr=expf(-dtau);
+        float step_a=1.f-step_tr;
+        float shade=.42f+1.16f*smooth(.22f,.78f,1.f-ns.y);
+        float lit=lerp(1.f,shade,var_eff*.90f);
+        shade_sum+=tr*step_a*lit;
+        tr*=step_tr;
+        tau_a=tau_b;
+        ta=tb;
+        if (tr<1.e-4f) break;
+      }
+      if (tau_total>tau_end && tr>=1.e-4f) {
+        float tau_tail=tau_total-tau_end;
+        float tail_tr=tau_tail>80.f ? 0.f : expf(-tau_tail);
+        float tail_a=1.f-tail_tr;
+        shade_sum+=tr*tail_a;
+        tr*=tail_tr;
+      }
+      raw=1.f-tr;
+      mean_shade=raw>1.e-6f ? (shade_sum/raw) : 1.f;
     }
-    float freq=w->fog3.w,time_s=w->fog4.x,loop_hz=w->fog4.y;
-    float inv_d=1.f/hi(density,1.e-4f);
-    float scale=bound(.75f*inv_d,12.f,180.f);
-    float t_max=t0+hi(40.f,6.f*inv_d);
-    float L=logf(1.f+(t_max-t0)/scale);
-    float tr=1.f,shade_sum=0.f;
-    for (unsigned k=0;k<24u;k++) {
-      float ta=t0+scale*(expf(((float)k*(1.f/24.f))*L)-1.f);
-      float tb=t0+scale*(expf(((float)(k+1u)*(1.f/24.f))*L)-1.f);
-      if (ta>=t_hit) break;
-      tb=lo(tb,t_hit);
-      float dt=tb-ta;
-      V pm=origin+dir*(.5f*(ta+tb));
-      float h=falloff<=0.f ? 1.f : expf(bound(-falloff*(pm.y-base_y),-80.f,80.f));
-      V2 ns=fog_fbm(v3(pm.x,pm.y*2.8f,pm.z)*freq,time_s,loop_hz,dt*freq*.28f);
-      float bank=.04f+2.15f*smooth(.28f,.72f,ns.x);
-      float dtau=bound(density*h*lerp(1.f,bank,variation)*dt,0.f,80.f);
-      float step_a=1.f-expf(-dtau);
-      float shade=.42f+1.16f*smooth(.22f,.78f,1.f-ns.y);
-      float lit=lerp(1.f,shade,variation*.90f);
-      shade_sum+=tr*step_a*lit;
-      tr*=(1.f-step_a);
-      if (tr<1.e-4f) break;
-    }
-    if (t_hit>t_max && tr>=1.e-4f) {
-      float tau_tail=fog_analytic_tau(density,falloff,base_y,origin,dir,t_max,t_hit);
-      float tail_a=tau_tail>80.f ? 1.f : (1.f-expf(-hi(0.f,tau_tail)));
-      shade_sum+=tr*tail_a;
-      tr*=(1.f-tail_a);
-    }
-    raw=1.f-tr;
-    mean_shade=raw>1.e-6f ? (shade_sum/raw) : 1.f;
   }
   float rem=1.f-prior_op;
   float total_op=lo(max_op,prior_op+rem*raw);
