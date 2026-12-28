@@ -2,25 +2,38 @@
 ///
 /// 1. **Strict pre-halation aperture mask.** Every digit wheel renders inside a layer masked by
 ///    `LayerEffect.mask` (`RoundedBox`) to `[baseline - cap * (1 + pad_cap), baseline + cap * pad_cap]`
-///    with a feathered rim before any halation pass. Stationary commas, decimal point, and optional
+///    with a wide feathered rim before any halation pass. Stationary commas, decimal point, and optional
 ///    prefix/suffix render on a companion unclipped layer so descenders stay sharp and never jump.
 /// 2. **True cylindrical drum.** Consecutive digits are spaced by `step = step_cap * cap` on a
-///    cylinder of radius `R = step / theta_step_rad`, foreshortened by `cos(theta)` and faded at
-///    the rim by `cos(theta)^rim_power`.
-/// 3. **True `9 -> 0` carry + bounded whole-turn reels.** The top `carry_wheels` columns follow
-///    exact cascading mechanical `9 -> 0` carry (up or down). Lower-order columns roll an exact
-///    integer number of whole turns capped so peak speed stays `<= max_digits_per_frame`, avoiding
-///    double-exposed ghost digits under multi-tap shutter blur, and lock left-to-right with a
-///    damped mechanical detent.
-/// 4. **Per-wheel continuous `DirectionalBlur`.** Each moving wheel receives a vertical
-///    `LayerEffect.directional_blur` sized to sub-tap shutter travel *before* the aperture mask.
+///    cylinder of radius `R = step / theta_step_rad`, foreshortened by `cos(theta)` and dissolved
+///    at the rim, so a digit is fully gone one step from centre and no sliver shows at rest.
+/// 3. **`9 -> 0` carry + bounded whole-turn reels.** The top `carry_wheels` columns share one value
+///    with cascading `9 -> 0` carry (up or down). Lower-order columns roll an exact integer number
+///    of whole turns capped so peak speed stays `<= max_digits_per_frame`. Every column shares one
+///    launch-and-settle curve and the locks overlap left to right, so the row lands as one wave:
+///    each wheel only ever slows down, and stops with zero velocity and zero acceleration.
+/// 4. **Per-wheel continuous `DirectionalBlur`.** A fast wheel dissolves into a full-step vertical
+///    haze of one steady tone (no strobing from digit to digit), and the blur tapers
+///    continuously to `0` *before* the aperture mask as the wheel slows.
 namespace bloodshot
 
 /// Maximum digit wheels supported by `Odometer`.
 pub const ODOMETER_MAX_DIGITS: u64 = 16
 
-/// Conservative upper bound on `d/du reel_ease(u)` (actual peak is ~1.62).
-priv const REEL_PEAK_SLOPE: f32 = 1.66
+/// Conservative upper bound on `d/du reel_ease(u)` (actual peak is ~1.79).
+priv const REEL_PEAK_SLOPE: f32 = 1.80
+/// Wheel speeds (digits per frame) where the spin haze starts to open and is fully open.
+priv const HAZE_LO_DPF: f32 = 0.022
+priv const HAZE_HI_DPF: f32 = 0.090
+/// Ink across a wheel too fast to read: `(offset from its centre in cells, weight)`, close to the
+/// average of all ten digits, so the wheel holds one steady tone instead of pulsing with each digit.
+priv const HAZE_PROFILE: [(f32, f32); 5] = [(-0.46, 0.0), (-0.22, 0.40), (0.0, 0.31), (0.22, 0.40), (0.46, 0.0)]
+/// How much of the passing digits still shows through a fully open haze: enough to read as turning.
+priv const HAZE_GHOST: f32 = 0.30
+/// Wheels blurred by less than this many pixels share the sharp still layer.
+priv const STILL_BLUR_PX: f32 = 0.05
+/// Length (s) of the optional `Odometer.detent_amp` dip after a wheel locks.
+priv const SEAT_DIP_S: f32 = 0.30
 
 /// Equal-width tabular numerals (`"0123456789,."`) shaped once outside `Painter.draw`, plus
 /// optional stationary `prefix` and `suffix` display lines (e.g. `"$"`, `"%"`, `" ms"`).
@@ -69,13 +82,15 @@ pub struct Odometer {
     /// Soft rim-fade exponent applied to `cos(theta)`.
     pub rim_power: f32 = 2.2
     /// Aperture padding above cap-top and below baseline, in multiples of `cap_pt`.
-    pub pad_cap: f32 = 0.105
-    /// Soft aperture rim feather half-width, in multiples of `cap_pt`.
-    pub feather_cap: f32 = 0.11
-    /// Damped mechanical detent amplitude on wheel lock, in digits (`0.0` disables).
-    pub detent_amp: f32 = 0.042
+    pub pad_cap: f32 = 0.24
+    /// Soft aperture rim feather half-width, in multiples of `cap_pt` (keep it below `pad_cap` so
+    /// a resting digit sits wholly inside the clear part of the window).
+    pub feather_cap: f32 = 0.20
+    /// Optional single soft over-travel after a wheel locks, in digits: one dip that leaves and
+    /// returns with zero velocity and never rings. `0.0` (the default) stops dead still.
+    pub detent_amp: f32 = 0.0
     /// Peak reel-speed ceiling for lower-order wheels, in digits per frame at `fps`.
-    pub max_digits_per_frame: f32 = 0.36
+    pub max_digits_per_frame: f32 = 0.14
     /// Frame rate used to cap whole-turn reel counts and compute shutter exposure time.
     pub fps: u16 = 60u16
     /// Shutter angle in degrees for sizing per-wheel vertical `DirectionalBlur`.
@@ -84,8 +99,9 @@ pub struct Odometer {
     pub digits: u8 = 8u8
     /// Fractional digits after the decimal point (`0` = integer; clamped to `< digits`).
     pub decimals: u8 = 0u8
-    /// Most-significant wheels driven by exact `9 -> 0` mechanical carry.
-    pub carry_wheels: u8 = 2u8
+    /// Most-significant wheels driven by one shared value with cascading `9 -> 0` carry. `1` rolls
+    /// the leading wheel slowly on its own; raise it for counters whose upper digits must agree.
+    pub carry_wheels: u8 = 1u8
     /// Active multi-tap shutter sample count (`1` = full-exposure directional blur).
     pub shutter_taps: u8 = 8u8
     /// Insert thousands-separator commas in the integer part.
@@ -139,43 +155,73 @@ priv fn extract_digits(v: u64, n: u64) -> [u64; 16] {
     out
 }
 
-/// Damped single-tooth mechanical detent ring (0 at `dt <= 0` and `dt >= 1.4 * over`).
-@inline priv fn detent_ring(dt: f32, over: f32) -> f32 {
-    if !std.f32.is_finite(dt) || dt <= 0.0 || dt >= over * 1.4 { return 0.0 }
-    std.f32.exp(-5.4 * dt / over) * std.f32.sin(18.849556 * dt / over) / 0.6826
+/// Single-sided seating dip: `x^2 (1 - x)^4` over `0..over`, peaking at `1.0` a third of the way
+/// in, with zero velocity where it leaves and returns to rest.
+@inline priv fn seat_dip(dt: f32, over: f32) -> f32 {
+    if !std.f32.is_finite(dt) || dt <= 0.0 || dt >= over { return 0.0 }
+    let x = dt / over
+    let k = (1.0 - x) * (1.0 - x)
+    45.5625 * x * x * k * k
 }
 
-/// Smooth launch-and-brake reel curve on `0..=1` (zero slope at both ends, peak slope ~1.62).
+/// Launch-and-settle reel curve on `0..=1`: a quick launch, then one long deceleration whose
+/// velocity and acceleration both reach zero at `1.0` (monotonic, peak slope ~1.79).
 @inline priv fn reel_ease(u: f32) -> f32 {
     let x = ui.clamp01(finite_or(u, 0.0))
-    let launch = std.f32.pow(x, 1.25)
-    1.0 - std.f32.pow(1.0 - launch, 2.35)
+    let launch = x * std.f32.sqrt(x)
+    1.0 - std.f32.pow(1.0 - launch, 3.2)
 }
 
-/// Exact lock time (s) for digit column `col` (`0` = most significant), staggered left-to-right.
-/// Use this to sync mechanical lock ticks in the soundtrack.
+/// Eased single-tooth carry over the last digit of the wheel below: engages and releases with zero
+/// velocity instead of being kicked into motion (`0 -> 0`, `0.5 -> 0.5`, `1 -> 1`, monotonic).
+@inline priv fn carry_ease(c: f64) -> f64 {
+    if c <= 0.0 { return 0.0 }
+    if c >= 1.0 { return 1.0 }
+    c - std.f64.sin(6.283185307179586 * c) / 6.283185307179586
+}
+
+/// Vertical blur length (px) for a wheel turning at `speed_dps` digits per second: sub-tap shutter
+/// travel that opens into one full digit step of haze at speed, with a soft toe so it leaves and
+/// reaches `0` without a visible switch.
+priv fn wheel_blur_px(o: Odometer, speed_dps: f32, step_px: f32) -> f32 {
+    let speed = finite_or(speed_dps, 0.0).abs()
+    if speed <= 0.0 || step_px <= 0.0 { return 0.0 }
+    let fps = std.num.max<f32>(o.fps.to_f32(), 1.0)
+    let taps = std.num.max<f32>(o.shutter_taps.to_f32(), 1.0)
+    let sub_scale: f32 = if o.shutter_taps <= 1u8 { 1.0 } else { 1.55 / taps }
+    let travel = speed * (o.shutter_deg.to_f32() / 360.0) / fps * step_px * sub_scale
+    let open = haze_open(speed / fps)
+    let raw = travel + std.num.max<f32>(step_px - travel, 0.0) * open
+    let toe = 0.012 * step_px
+    std.f32.sqrt(raw * raw + toe * toe) - toe
+}
+
+/// Splits a wheel's blur into two equal passes, so large type can smear past the 160 px one
+/// `DirectionalBlur` holds and the streaks fade out along their length instead of stopping.
+@inline priv fn haze_pass_px(blur_px: f32) -> f32 {
+    std.num.min<f32>(blur_px * 0.70710678, 160.0)
+}
+
+/// How far the spin haze has opened (`0..=1`) at `dpf` digits per frame.
+@inline priv fn haze_open(dpf: f32) -> f32 {
+    smooth_fade(dpf - HAZE_LO_DPF, HAZE_HI_DPF - HAZE_LO_DPF)
+}
+
+/// Exact lock time (s) for digit column `col` (`0` = most significant). Locks are evenly spaced
+/// over the last fifth of the roll, close enough that neighbouring wheels settle together as one
+/// left-to-right wave. Use this to sync mechanical lock ticks in the soundtrack.
 pub fn Odometer.lock_time(o: Odometer, col: u64) -> f32 {
     let n = wheel_count(o)
     let dur = std.num.max<f32>(finite_or(o.end_s - o.start_s, 0.1), 0.05)
     if n <= 1 { return o.start_s + dur }
     let idx = if col < n { col } else { n - 1 }
-    let cw = std.num.min<u64>(o.carry_wheels.to_u64(), n)
-    let frac = if cw == 0 || cw >= n {
-        0.62 + 0.38 * idx.to_f32() / (n - 1).to_f32()
-    } else if idx < cw {
-        if cw == 1 { 0.72 } else { 0.62 + 0.17 * idx.to_f32() / (cw - 1).to_f32() }
-    } else {
-        let low_n = n - cw
-        let k = (idx - cw + 1).to_f32()
-        0.79 + 0.21 * k / low_n.to_f32()
-    }
-    o.start_s + dur * frac
+    o.start_s + dur * (0.80 + 0.20 * idx.to_f32() / (n - 1).to_f32())
 }
 
-/// Film time (s) after which every wheel (including its post-lock detent ring) is strictly at rest.
+/// Film time (s) after which every wheel (including any `detent_amp` dip) is strictly at rest.
 pub fn Odometer.settled_s(o: Odometer) -> f32 {
     let end = o.lock_time(wheel_count(o) - 1)
-    if o.detent_amp.abs() > 0.0 { end + 0.42 } else { end }
+    if o.detent_amp.abs() > 0.0 { end + SEAT_DIP_S } else { end }
 }
 
 /// Continuous wheel phases (in digits, modulo 10) for columns `0..o.digits` at time `t_s`.
@@ -210,8 +256,9 @@ pub fn Odometer.phases(o: Odometer, t_s: f32, carry_progress: Option<f32> = .Non
         } else {
             reel_ease((t - o.start_s) / std.num.max<f32>(lock_c - o.start_s, 0.05))
         }
-        let ring = if hi_start != hi_end { (detent * detent_ring(t - lock_c, 0.30)).to_f64() } else { 0.0 }
-        let val = hi_start + (hi_end - hi_start) * prog.to_f64() + ring
+        let dip_dir: f64 = if hi_end >= hi_start { 1.0 } else { -1.0 }
+        let dip = if hi_start != hi_end { dip_dir * (detent * seat_dip(t - lock_c, SEAT_DIP_S)).to_f64() } else { 0.0 }
+        let val = hi_start + (hi_end - hi_start) * prog.to_f64() + dip
         // Anchor each wheel's phase near its start digit (exact modulo 10) for full f32 precision.
         let base_lo = std.f64.floor(hi_start / 10.0) * 10.0
         out[cw - 1] = (val - base_lo).to_f32()
@@ -221,8 +268,8 @@ pub fn Odometer.phases(o: Odometer, t_s: f32, carry_progress: Option<f32> = .Non
             let p = pow10_u64(cw - 1 - j).to_f64()
             let whole = std.f64.floor(val / p)
             let sub = val - whole * p
-            // True cascading 9 -> 0 carry: stays still until all lower carry wheels sit on 9.xxx.
-            let carry = if sub <= p - 1.0 { 0.0 } else { sub - (p - 1.0) }
+            // Cascading 9 -> 0 carry: stays still until all lower carry wheels sit on 9.xxx.
+            let carry = carry_ease(sub - (p - 1.0))
             let start_whole = std.f64.floor(hi_start / p)
             let anchor = std.f64.floor(start_whole / 10.0) * 10.0
             out[j] = (whole + carry - anchor).to_f32()
@@ -231,7 +278,7 @@ pub fn Odometer.phases(o: Odometer, t_s: f32, carry_progress: Option<f32> = .Non
 
     let up_dir = end_c >= start_c
     let fps = std.num.max<f32>(o.fps.to_f32(), 1.0)
-    let max_dpf = std.num.max<f32>(finite_or(o.max_digits_per_frame, 0.36), 0.01)
+    let max_dpf = std.num.max<f32>(finite_or(o.max_digits_per_frame, 0.14), 0.01)
     for i in cw..n {
         let lock_i = o.lock_time(i)
         let dur_i = std.num.max<f32>(lock_i - o.start_s, 0.05)
@@ -245,7 +292,7 @@ pub fn Odometer.phases(o: Odometer, t_s: f32, carry_progress: Option<f32> = .Non
         let total = (turns * 10u64 + delta).to_f32()
         let u = ui.clamp01((t - o.start_s) / dur_i)
         let sign: f32 = if up_dir { 1.0 } else { -1.0 }
-        let settle = if total > 0.0 { sign * detent * detent_ring(t - lock_i, 0.30) } else { 0.0 }
+        let settle = if total > 0.0 { sign * detent * seat_dip(t - lock_i, SEAT_DIP_S) } else { 0.0 }
         out[i] = sd[i].to_f32() + sign * total * reel_ease(u) + settle
     }
     out
@@ -304,7 +351,9 @@ priv fn draw_drum_wheel(
         let theta = u * theta_step
         if theta.abs() >= 1.38 { continue }
         let c = std.num.max<f32>(std.f32.cos(theta), 0.0)
-        let rim_a = std.f32.pow(c, rim_pow)
+        // Cylinder falloff, dissolved to exactly zero one step from centre: a digit is never cut off
+        // by the window, and its neighbours leave no sliver behind at rest.
+        let rim_a = std.f32.pow(c, rim_pow) * (1.0 - smooth_fade(u.abs() - 0.30, 0.68))
         if rim_a <= 0.012 { continue }
         let rel_y = std.f32.sin(theta) * radius
         if rel_y.abs() - 0.5 * cap * c > cull_half { continue }
@@ -315,6 +364,42 @@ priv fn draw_drum_wheel(
         let w_spot = DisplaySpot { ink: foot, top_ink: top, ..spot }
         d.line.draw_glyph(mut st, digit, w_spot, GlyphPose { dy: rel_y, sy: c, alpha: rim_a })
     }
+}
+
+/// The drum as the eye sees it at speed: one column of light with `HAZE_PROFILE` across it, brightest
+/// where the drum faces the viewer and sinking into `rim_ink` as it curves away above and below.
+priv fn draw_haze(mut st: Stage, spot: DisplaySpot, rim_ink: ui.Color, cell: f32, cap: f32, open: f32) {
+    if open <= 0.004 { return }
+    let mid = spot.y - 0.5 * cap
+    for i in 1u64..5u64 {
+        let l = HAZE_PROFILE[i - 1]
+        let r = HAZE_PROFILE[i]
+        let inner_l = ui.canvas.Pt { x: spot.x + l.0 * cell, y: mid }
+        let inner_r = ui.canvas.Pt { x: spot.x + r.0 * cell, y: mid }
+        for reach in [-1.5 * cap, 1.5 * cap] {
+            st.fill_quad_gradient(
+                inner_l, inner_r,
+                ui.canvas.Pt { x: inner_r.x, y: mid + reach }, ui.canvas.Pt { x: inner_l.x, y: mid + reach },
+                spot.ink.with_alpha(l.1), spot.ink.with_alpha(r.1),
+                rim_ink.with_alpha(r.1), rim_ink.with_alpha(l.1), open,
+            )
+        }
+    }
+}
+
+/// Window mask over `window` (centre x, centre y, half width, half height, in px). A wheel in full
+/// haze (`open == 1.0`) sees a much softer window, so its streaks shade off like a turning drum
+/// instead of ending in a cut bar; a resting digit sits wholly inside the clear part.
+priv fn aperture(o: Odometer, window: [f32; 4], cap_px: f32, open: f32) -> bloodshot.gpu.LayerEffect {
+    let feather = std.num.max<f32>(finite_or(o.feather_cap, 0.20), 0.0) + 0.28 * open
+    bloodshot.gpu.LayerEffect.mask(bloodshot.gpu.Mask {
+        shape: .RoundedBox
+        center_x_px: window[0]
+        center_y_px: window[1]
+        half_width_px: window[2] + 0.28 * open * cap_px
+        half_height_px: std.num.max<f32>(window[3] - 0.18 * open * cap_px, 1.0)
+        feather_px: std.num.max<f32>(cap_px * feather, 1.5)
+    })
 }
 
 /// Renders the cylindrical odometer with strict pre-halation aperture masking, per-wheel vertical
@@ -356,42 +441,41 @@ pub fn Odometer.draw(
     let dt: f32 = 1.0 / 240.0
     let p_lo = o.phases(options.t_s - dt, options.carry_progress)
     let p_hi = o.phases(options.t_s + dt, options.carry_progress)
-    let fps = std.num.max<f32>(o.fps.to_f32(), 1.0)
-    let shutter_s = (o.shutter_deg.to_f32() / 360.0) / fps
     let px_per_pt = st.output.scale.factor().to_f32()
     let step_px = std.num.max<f32>(finite_or(o.step_cap, 1.28), 0.8) * cap * px_per_pt
-    let taps_f = std.num.max<f32>(o.shutter_taps.to_f32(), 1.0)
-    let sub_scale: f32 = if o.shutter_taps <= 1u8 { 1.0 } else { 1.55 / taps_f }
-    let pad = std.num.max<f32>(finite_or(o.pad_cap, 0.105), 0.0)
-    let win_top = at.y - cap * (1.0 + pad)
-    let win_bot = at.y + cap * pad
-    let aperture = bloodshot.gpu.LayerEffect.mask(bloodshot.gpu.Mask {
-        shape: .RoundedBox
-        center_x_px: (digits_left + digits_w * 0.5) * px_per_pt
-        center_y_px: (win_top + win_bot) * 0.5 * px_per_pt
-        half_width_px: (digits_w * 0.5 + std.num.max<f32>(cap * 0.18, 16.0)) * px_per_pt
-        half_height_px: std.num.max<f32>((win_bot - win_top) * 0.5 * px_per_pt, 1.0)
-        feather_px: std.num.max<f32>(cap * std.num.max<f32>(o.feather_cap, 0.0) * px_per_pt, 1.5)
-    })
+    let pad = std.num.max<f32>(finite_or(o.pad_cap, 0.24), 0.0)
+    let window: [f32; 4] = [
+        (digits_left + digits_w * 0.5) * px_per_pt
+        (at.y - cap * 0.5) * px_per_pt
+        (digits_w * 0.5 + std.num.max<f32>(cap * 0.18, 16.0)) * px_per_pt
+        cap * (0.5 + pad) * px_per_pt
+    ]
+    let cap_px = cap * px_per_pt
 
+    let fps = std.num.max<f32>(o.fps.to_f32(), 1.0)
     let blurs: [f32; 16] = [0.0; 16]
+    let opens: [f32; 16] = [0.0; 16]
     let has_still = false
     for idx in 0..n {
         let vel_dps = (p_hi[idx] - p_lo[idx]).abs() / (2.0 * dt)
-        let travel_px = vel_dps * shutter_s * step_px
-        let bl = std.num.min<f32>(travel_px * sub_scale, 160.0)
-        if bl > 0.6 { blurs[idx] = bl } else { has_still = true }
+        let bl = wheel_blur_px(o, vel_dps, step_px)
+        if bl > STILL_BLUR_PX {
+            blurs[idx] = bl
+            opens[idx] = haze_open(vel_dps / fps)
+        } else {
+            has_still = true
+        }
     }
 
     // 1. Still/locked wheels share one sharp masked layer.
     if has_still {
         st.layer_begin(v, bloodshot.gpu.LayerTransform { opacity })
-        st.layer_effect(aperture)
+        st.layer_effect(aperture(o, window, cap_px, 0.0))
         let x = digits_left
         for idx in 0..n {
             let sep = separator_before(o, idx, n, dec)
             if sep == 1u8 { x += kw } else if sep == 2u8 { x += dw }
-            if blurs[idx] <= 0.6 {
+            if blurs[idx] <= STILL_BLUR_PX {
                 draw_drum_wheel(o, d, mut st, DisplaySpot { x: x + cw * 0.5, ..spot }, options.rim_ink, phases[idx])
             }
             x += cw
@@ -404,15 +488,29 @@ pub fn Odometer.draw(
     for idx in 0..n {
         let sep = separator_before(o, idx, n, dec)
         if sep == 1u8 { x += kw } else if sep == 2u8 { x += dw }
-        if blurs[idx] > 0.6 {
+        if blurs[idx] > STILL_BLUR_PX {
             st.layer_begin(v, bloodshot.gpu.LayerTransform { opacity })
-            st.layer_effect(bloodshot.gpu.LayerEffect.directional_blur(bloodshot.gpu.DirectionalBlur {
-                length_px: blurs[idx]
-                angle_deg: 90.0
-                edge: .Transparent
-            }))
-            st.layer_effect(aperture)
-            draw_drum_wheel(o, d, mut st, DisplaySpot { x: x + cw * 0.5, ..spot }, options.rim_ink, phases[idx])
+            for _ in 0u64..2u64 {
+                st.layer_effect(bloodshot.gpu.LayerEffect.directional_blur(bloodshot.gpu.DirectionalBlur {
+                    length_px: haze_pass_px(blurs[idx])
+                    angle_deg: 90.0
+                    edge: .Transparent
+                }))
+            }
+            // Haze also softens sideways, so stems melt into one column of light.
+            let side = 0.16 * cw * px_per_pt * opens[idx]
+            if side > STILL_BLUR_PX {
+                st.layer_effect(bloodshot.gpu.LayerEffect.directional_blur(bloodshot.gpu.DirectionalBlur {
+                    length_px: std.num.min<f32>(side, 160.0)
+                    angle_deg: 0.0
+                    edge: .Transparent
+                }))
+            }
+            st.layer_effect(aperture(o, window, cap_px, opens[idx]))
+            let wheel = DisplaySpot { x: x + cw * 0.5, ..spot }
+            draw_haze(mut st, wheel, options.rim_ink, cw, cap, opens[idx])
+            let ghost = 1.0 - (1.0 - HAZE_GHOST) * opens[idx]
+            draw_drum_wheel(o, d, mut st, DisplaySpot { alpha: ghost, ..wheel }, options.rim_ink, phases[idx])
             st.layer_end(v)
         }
         x += cw

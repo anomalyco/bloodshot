@@ -345,6 +345,142 @@ test "farm: tar extraction rejects traversal, non-file, and bad PNG" {
     }
 }
 
+priv fn push_tar_entry(mut out: std.bytes.Bytes, name: str, data: [u8], typeflag: u8) {
+    let hdr = build_ustar_header(name, "", 0o644, data.len, typeflag)
+    out.push_bytes(hdr.view_of())
+    out.push_bytes(data)
+    let rem = data.len % 512
+    if rem != 0 {
+        for _ in 0..(512 - rem) { out.push_byte(0u8) }
+    }
+}
+
+priv fn push_pax_raw_record(mut out: std.bytes.Bytes, key: str, val: [u8]) {
+    // POSIX PAX record: "<len> <key>=<val>\n", where <len> counts the entire record in bytes.
+    let body_len = 1u64 + key.len() + 1u64 + val.len + 1u64
+    let total = body_len + 1u64
+    loop {
+        let digits = "$total"
+        let cand = digits.len() + body_len
+        if cand == total {
+            out.push_str(digits)
+            out.push_byte(' ')
+            out.push_str(key)
+            out.push_byte('=')
+            out.push_bytes(val)
+            out.push_byte('\n')
+            return
+        }
+        total = cand
+    }
+}
+
+priv fn write_pax_entry_tar(path: str, pax_flag: u8, pax: [u8], name: str, data: [u8], typeflag: u8)
+    needs { std.sys.Fs } fails { Error }
+{
+    let out = std.bytes.Bytes.new()
+    push_tar_entry(mut out, "PaxHeader/entry", pax, pax_flag)
+    push_tar_entry(mut out, name, data, typeflag)
+    for _ in 0..1024u64 { out.push_byte(0u8) }
+    try { std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))? } catch { e => fail io_err(e) }
+}
+
+test "farm: tar extraction skips binary PAX xattr records and keeps path checks" {
+    provide { std.sys.Host } {
+        let root = make_test_dir("tar-pax")?
+        defer remove_tree_quiet(root)
+        let png = sample_png_bytes()
+
+        // Binary LIBARCHIVE.xattr.* and SCHILY.xattr.* (with 0xff, 0xfe, NUL, '=', and '\n')
+        // followed by a valid UTF-8 path= override and size= override.
+        let pax_ok = std.bytes.Bytes.new()
+        let bin_lib: [u8; 5] = [0xff, 0xfe, 0x00, 0x01, 0x80]
+        let bin_schily: [u8; 9] = [0x01, 0x02, 0xff, 0xfe, 0x00, '=', '\n', 0x03, 0x04]
+        push_pax_raw_record(mut pax_ok, "LIBARCHIVE.xattr.com.apple.provenance", bin_lib)
+        push_pax_raw_record(mut pax_ok, "SCHILY.xattr.com.apple.provenance", bin_schily)
+        push_pax_raw_record(mut pax_ok, "path", b"./f0.png")
+        let sz_s = "${png.len()}"
+        push_pax_raw_record(mut pax_ok, "size", sz_s)
+
+        let out_ok = std.path.join(root, "out-ok")
+        let ok_tar = std.path.join(root, "ok.tar")
+        write_pax_entry_tar(ok_tar, 'x', pax_ok.view_of(), "ignored.png", png.view_of(), '0')?
+        extract_verified_batch_tar(ok_tar, expected_batch_outputs([0], out_ok, .Stills, .Png).view_of(), "r1")?
+        assert is_valid_png_file(std.path.join(out_ok, "frame_000000.png"))
+
+        // Global PAX header ('g') with binary metadata is also skipped cleanly.
+        let out_g = std.path.join(root, "out-g")
+        let g_tar = std.path.join(root, "g.tar")
+        let pax_g = std.bytes.Bytes.new()
+        push_pax_raw_record(mut pax_g, "SCHILY.xattr.com.apple.provenance", bin_lib)
+        write_pax_entry_tar(g_tar, 'g', pax_g.view_of(), "f0.png", png.view_of(), '0')?
+        extract_verified_batch_tar(g_tar, expected_batch_outputs([0], out_g, .Stills, .Png).view_of(), "r1")?
+        assert is_valid_png_file(std.path.join(out_g, "frame_000000.png"))
+
+        // Security checks remain enforced alongside binary PAX records.
+        let out_bad = std.path.join(root, "out-bad")
+        let expect_bad = expected_batch_outputs([0], out_bad, .Stills, .Png)
+
+        let pax_trav = std.bytes.Bytes.new()
+        push_pax_raw_record(mut pax_trav, "SCHILY.xattr.com.apple.provenance", bin_lib)
+        push_pax_raw_record(mut pax_trav, "path", b"../f0.png")
+        let trav_tar = std.path.join(root, "trav.tar")
+        write_pax_entry_tar(trav_tar, 'x', pax_trav.view_of(), "f0.png", png.view_of(), '0')?
+        assert try { extract_verified_batch_tar(trav_tar, expect_bad.view_of(), "r1")?; false } catch { Error { .. } => true }
+
+        let bad_utf8: [u8; 2] = [0xff, 0xfe]
+        for key in ["path", "linkpath"] {
+            let pax_u = std.bytes.Bytes.new()
+            push_pax_raw_record(mut pax_u, key, bad_utf8)
+            let u_tar = std.path.join(root, "utf8-$key.tar")
+            write_pax_entry_tar(u_tar, 'x', pax_u.view_of(), "f0.png", png.view_of(), '0')?
+            assert try { extract_verified_batch_tar(u_tar, expect_bad.view_of(), "r1")?; false } catch { Error { .. } => true }
+        }
+
+        let nul_path: [u8; 7] = ['f', '0', '.', 'p', 'n', 'g', 0x00]
+        let pax_nul = std.bytes.Bytes.new()
+        push_pax_raw_record(mut pax_nul, "path", nul_path)
+        let nul_tar = std.path.join(root, "nul.tar")
+        write_pax_entry_tar(nul_tar, 'x', pax_nul.view_of(), "f0.png", png.view_of(), '0')?
+        assert try { extract_verified_batch_tar(nul_tar, expect_bad.view_of(), "r1")?; false } catch { Error { .. } => true }
+
+        let sym_tar = std.path.join(root, "sym.tar")
+        write_pax_entry_tar(sym_tar, 'x', pax_g.view_of(), "f0.png", [], '2')?
+        assert try { extract_verified_batch_tar(sym_tar, expect_bad.view_of(), "r1")?; false } catch { Error { .. } => true }
+
+        let no_nl_tar = std.path.join(root, "no-nl.tar")
+        write_pax_entry_tar(no_nl_tar, 'x', b"10 a=bcdef", "f0.png", png.view_of(), '0')?
+        assert try { extract_verified_batch_tar(no_nl_tar, expect_bad.view_of(), "r1")?; false } catch { Error { .. } => true }
+
+        let ovf_tar = std.path.join(root, "ovf.tar")
+        write_pax_entry_tar(ovf_tar, 'x', b"18446744073709551615 a=b\n", "f0.png", png.view_of(), '0')?
+        assert try { extract_verified_batch_tar(ovf_tar, expect_bad.view_of(), "r1")?; false } catch { Error { .. } => true }
+
+        assert lstat_opt(std.path.join(out_bad, "frame_000000.png")).is_none()
+
+        // On macOS, verify an actual bsdtar archive of a file carrying a binary xattr.
+        if std.os.target() is .MacOs {
+            let src_dir = std.path.join(root, "xattr-src")
+            mkdir_all(src_dir)?
+            let src_png = std.path.join(src_dir, "f0.png")
+            std.sys.Fs.write(src_png, png.clone())?
+            let xcmd = std.sys.command("xattr")
+            xcmd.args = ["-wx", "com.example.bloodshot.bin", "0102fffe000304", src_png]
+            let xout = std.sys.Process.run_status(xcmd)?
+            if exit_code_i64(xout.status) == 0 {
+                let real_tar = std.path.join(root, "real-xattr.tar")
+                let tcmd = std.sys.command("/usr/bin/env")
+                tcmd.args = ["COPYFILE_DISABLE=1", "tar", "-cf", real_tar.clone(), "-C", src_dir, "f0.png"]
+                let tout = std.sys.Process.run_status(tcmd)?
+                assert exit_code_i64(tout.status) == 0
+                let out_real = std.path.join(root, "out-real")
+                extract_verified_batch_tar(real_tar, expected_batch_outputs([0], out_real, .Stills, .Png).view_of(), "r1")?
+                assert is_valid_png_file(std.path.join(out_real, "frame_000000.png"))
+            }
+        }
+    }
+}
+
 test "farm: Mach-O and preflight parsing" {
     provide { std.sys.Host } {
         let td = make_test_dir("macho")?

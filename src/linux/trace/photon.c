@@ -145,6 +145,39 @@ static void trace_photon(Focus *f,unsigned id,unsigned key,float time,float spre
       if (through && !inside) connect(f,h,&s,-ray.d,time,key,flux,lambda>0.f);
       return;
     }
+    bool trans_shadow=m->finish.w==BS_DRAW_INSTANCE &&
+                      ((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT)!=0u;
+    if (m->finish.w==BS_DRAW_INSTANCE && m->media.w>0.f) {
+      float ci=sat(-dot(s.frame.z,ray.d)),ct_raw;
+      float bare=fresnel(ci,1.f/m->medium.w,&ct_raw),ct=hi(ct_raw,.1f);
+      V R=(m->film.x>0.f ? pt_film(m,ci) : rgb(bare))*sat(m->surface.z);
+      V T=exp3(-m->medium.xyz*(m->media.w/ct));
+      V omR=rgb(1)-R;
+      V denom=vmax(rgb(1)-(R*R)*(T*T),rgb(1.e-6f));
+      V r_slab=R+(omR*omR*R)*(T*T)/denom;
+      V t_slab=(omR*omR)*T/denom;
+      if (!inside) flux*=m->lamp.w;
+      float rr=peak(r_slab),tt=peak(t_slab),sum=rr+tt;
+      if (sum<=1.e-12f) return;
+      float choice=uniform(key+depth*0x27d4eb2du+31u);
+      if (rr>0.f && (tt<=0.f || choice*sum<rr)) {
+        flux*=(r_slab/rr)*sum;
+        ray=(Ray){offset(s.p,s.geometric),reflect(ray.d,s.frame.z)};
+        through=true;
+      } else {
+        flux*=(t_slab/tt)*sum;
+        ray=(Ray){offset(s.p,-s.geometric),ray.d};
+        if (!trans_shadow) through=true;
+        if (skips<16u) { ++skips; ++limit; }
+      }
+      continue;
+    }
+    int32_t hit_id=(int32_t)h.id;
+    if (w->nested_prio && !s.front && m->finish.w==BS_DRAW_PANE) {
+      // Pane3D emits each face as a separate instance; pop the entered pane face.
+      for (int k=media.n-1;k>=0;k--)
+        if (w->objects[media.id[k]].m.finish.w==BS_DRAW_PANE) { hit_id=media.id[k]; break; }
+    }
     if (lambda==0.f && m->optic.z>0) {
       if (lane==0) *spectrum=photon_spectrum(id,f->source,key);
       lambda=spectrum->lambda[lane];
@@ -153,16 +186,19 @@ static void trace_photon(Focus *f,unsigned id,unsigned key,float time,float spre
       flux*=v3(spectrum->red[lane],spectrum->green[lane],spectrum->blue[lane]);
     }
     float ior=m->optic.z>0 ? m->medium.w+m->optic.z*(1/sq(lambda)-1/sq(.5876f)) : m->medium.w;
-    float eta=w->nested_prio ? pt_medium_eta(w->objects,&media,(int32_t)h.id,prio,ior,s.front,lambda)
+    float eta=w->nested_prio ? pt_medium_eta(w->objects,&media,hit_id,prio,ior,s.front,lambda)
                               : (s.front ? 1/ior : ior);
     float ci=sat(-dot(s.frame.z,ray.d)),ct;
     float loss=fresnel(ci,eta,&ct);
+    bool is_cover=m->finish.w==BS_DRAW_PANE || m->finish.w==BS_DRAW_OPTICAL_SHELL;
     if (ct<=0) ray=(Ray){offset(s.p,s.geometric),reflect(ray.d,s.frame.z)};
     else {
       flux*=(1-loss)*(s.front ? m->lamp.w : 1);
       ray=(Ray){offset(s.p,-s.geometric),unit(eta*ray.d+(eta*ci-ct)*s.frame.z)};
-      through=true;
-      inside=w->nested_prio ? pt_medium_step(w->objects,&media,(int32_t)h.id,prio,s.front)
+      // visibility() already transmits panes, optical shells, and
+      // transparent_shadows dielectrics along straight shadow rays.
+      if (!is_cover && !trans_shadow) through=true;
+      inside=w->nested_prio ? pt_medium_step(w->objects,&media,hit_id,prio,s.front)
                             : (s.front ? m : NULL);
     }
   }

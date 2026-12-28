@@ -47,8 +47,17 @@ static void lighting(const World *w,const Surface *s,const Material *m,V view,Ec
   V p=offset(s->p,s->geometric);
   float choose=(1+w->env_p)*.5f;
   Source center=pt_propose(w,p,.5f,.5f,choose,false);
-  if (center.pdf>0 && dot(s->frame.z,center.direction)>0)
-    b->visibility=lum(pt_visibility_from(w,p,center.direction,center.length,.5f,0,center.ignore));
+  if (center.pdf>0) {
+    float nd=dot(s->frame.z,center.direction);
+    if (nd>0) {
+      b->visibility=lum(pt_visibility_from(w,p,center.direction,center.length,.5f,0,center.ignore));
+    } else if (l.through>0 && nd<0) {
+      V bp=offset(s->p,-s->geometric);
+      Source back=pt_propose(w,bp,.5f,.5f,choose,false);
+      if (back.pdf>0 && dot(s->frame.z,back.direction)<0)
+        b->visibility=lum(pt_visibility_from(w,bp,back.direction,back.length,.5f,0,back.ignore));
+    }
+  }
   if (center.delta && w->light_count==1) return;
   // Gauss-Legendre on the area light, stratified emitter selection. This
   // estimates low-frequency change; a narrow highlight can miss all taps.

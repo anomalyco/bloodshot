@@ -5,25 +5,30 @@
 
 static size_t stride(unsigned n) { return 8+20*n+4*(n&1); }
 bool pt_groom_valid(const float *box,unsigned records,unsigned count) {
-  if (records<2 || !count || box[14]<0 || box[14]>1 || (box[15]!=0 && box[15]!=1)) return false;
-  if (box[3] && (box[8]<=0 || box[9]<=0 || box[10]<=0 || box[11]<0)) return false;
+  if (records<2 || !count || !(box[14]>=0 && box[14]<=1) || (box[15]!=0 && box[15]!=1) ||
+      !isfinite(box[3])) return false;
+  if (box[3] && !(isfinite(box[8]) && box[8]>0 && isfinite(box[9]) && box[9]>0 &&
+                  isfinite(box[10]) && box[10]>0 && isfinite(box[11]) && box[11]>=0 &&
+                  !(box[11]>0 && !(box[7]<=box[5])))) return false;
   const float *p=box+16,*end=box+8ull*records;
   for (unsigned i=0;i<count;i++) {
-    if (end-p<8 || p[0]<2 || p[0]>4096 || p[0]!=truncf(p[0]) ||
-        p[1]<1 || p[1]>1048576 || p[1]!=truncf(p[1]) || p[2]<=0) return false;
-    unsigned n=p[0];
-    if ((size_t)(end-p)<stride(n)) return false;
+    if (end-p<8 || !(p[0]>=2 && p[0]<=4096) || p[0]!=truncf(p[0]) ||
+        !(p[1]>=1 && p[1]<=1048576) || p[1]!=truncf(p[1]) || !(p[2]>0 && isfinite(p[2]))) return false;
     if (box[3]) for (int j=0;j<3;j++) {
       float ceiling=j==1 && box[11]>0 ? box[7] : box[j+4];
-      if (ceiling-box[j]<2*(box[j+8]+1.36f*p[2])) return false;
+      if (!isfinite(box[j]) || !isfinite(ceiling) ||
+          !(ceiling-box[j]>=2*(box[j+8]+1.36f*p[2]))) return false;
     }
+    unsigned n=p[0];
+    if ((size_t)(end-p)<stride(n)) return false;
     for (unsigned j=3;j<8;j++)
-      if (p[j]<0 || p[j]>(j==7 ? .5f : 1.f)) return false;
+      if (!(p[j]>=0 && p[j]<=(j==7 ? .5f : 1.f))) return false;
     for (int e=0;e<2;e++) {
       const float *v=p+8+10*e+3;
-      if (!(v[0]<v[20*(n-1)])) return false;
+      float span=v[20*(n-1)]-v[0];
+      if (!isfinite(v[0]) || !(span>0 && isfinite(span))) return false;
       for (unsigned j=1;j<n;j++)
-        if (v[20*j]<v[20*(j-1)]) return false;
+        if (!isfinite(v[20*j]) || !(v[20*j]>=v[20*(j-1)])) return false;
     }
     p+=stride(n);
   }
@@ -52,7 +57,7 @@ static Child child(const float *g,const float *box,unsigned seed,unsigned id) {
                  .63f*rnd(k+13)+.24f*rnd(group+3)+.13f*rnd(seed+62)};
 }
 static float stop(float x,float edge,float c) {
-  return x<=edge-c ? x : edge-c*c/(x-edge+2*c);
+  return x<=edge-c ? x : edge-c*(c/(x-edge+2*c));
 }
 static float gate(float x,float min,float max,float c) {
   return stop(-stop(-x,-min,c),max,c);
@@ -104,7 +109,10 @@ static Point follicle(const float *g,const float *box,const float *keys,const Ch
   if (g[6]>0) r*=1-.88f*smooth(1-g[6],1,t);
   return (Point){press(p,box,r),r};
 }
-static V unit_or(V v,V other) { return dot(v,v)>1.e-16f ? unit(v) : other; }
+static V unit_or(V v,V other) {
+  float d=dot(v,v);
+  return (d>1.e-16f && d<1.e36f) ? v/sqrtf(d) : other;
+}
 static void shaft(const float *g,const float *box,Child h,unsigned e,
                   float *out,uint32_t *ix,unsigned base) {
   const float *tape=g+8,*keys=tape+10*e;

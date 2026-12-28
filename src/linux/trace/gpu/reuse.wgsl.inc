@@ -58,7 +58,7 @@ fn direct(s:Surface,l:Closure,n:Net,key:u32,time:f32,last:bool,p:vec2u,dist:f32)
     var independent:Candidate;var extra=0.;
     // Finite total mass for the frozen fields, even with adaptive SPP.
     let roundId=max(0.,f32(n.sample/max(1u,cam.diFields))-1.)*.5;
-    let mass=1./(1.+roundId*roundId);
+    let mass=cam.reuse.x/(1.+roundId*roundId);
     let k=hash32(n.seed+n.sample*2039u+0x3701f5cdu);
     for(var j=0u;j<=select(0u,u32(cam.reuse.y)+1u,reuse);j++) {
         var u=fresh;

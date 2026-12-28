@@ -2,6 +2,7 @@
 // Only the dense and iid controls and the test pattern are chart-specific.
 #include "air.h"
 #include "../../mac/linear_exr.h"
+#include "pick.h"
 typedef struct {
   const float *c;
   float *output;

@@ -66,8 +66,11 @@ static const Mips *bound_role(const Maps *m,unsigned j) {
   const Image *image=m->images+j/2;
   return image->active&(1u<<(j%2)) ? &image->role[j%2] : &empty;
 }
-static bool mat_ext_active(const BsMatExt *ext) {
+static bool mat_ext_active(const BsMatExt *ext,bool visible) {
+  // pt_mediums_attach clears mask on optically inactive ior==1 null-medium boxes
+  // so they can stay on wgpu; guard any still-visible medium_id defensively.
   return ext && (ext->present_bits || ext->matte_group || ext->weather_flags ||
+                 (visible && ext->medium_id) ||
                  ext->triplanar_scale!=0.f || ext->dielectric_priority ||
                  ext->weave_warp || ext->weft_finish || ext->weft_anisotropy!=0.f ||
                  ext->specular_aa!=0.f || ext->sheer || ext->fiber_tt || ext->fiber_tint);
@@ -80,8 +83,15 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   if (w->alpha) return "Scene3D alpha_map is unsupported on wgpu";
   if (w->holdout) return "Scene3D holdout is unsupported on wgpu";
   if (e->groups) return "Scene3D light-group AOVs are unsupported on wgpu";
+  if (e->matte) {
+    // Under auto/unset, fall back to CPU so matte is written instead of skipped;
+    // explicit BLOODSHOT_TRACE=wgpu still renders other AOVs and skips matte.
+    const char *mode=getenv("BLOODSHOT_TRACE");
+    if (!mode || strcmp(mode,"wgpu")) return "Scene3D matte AOV is unsupported on wgpu";
+  }
   for (unsigned j=0;j<w->count;j++)
-    if (mat_ext_active(w->objects[j].ext)) return "Scene3D MatExt is unsupported on wgpu";
+    if (mat_ext_active(w->objects[j].ext,w->objects[j].mask!=0u))
+      return "Scene3D MatExt is unsupported on wgpu";
   if (e->width>65535*8) return "Scene3D width exceeds wgpu dispatch limit";
   if (w->count*sizeof(DrawPacket)>BS_STORAGE_LIMIT) return "Scene3D draws exceed a 128 MiB wgpu binding";
   *p=(Layout){.vertices=bank->packed_nv/8};

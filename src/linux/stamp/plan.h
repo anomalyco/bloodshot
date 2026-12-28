@@ -83,6 +83,7 @@ typedef struct {
   bool field;
   bool look;
   bool volume;
+  const BsMap *ref_fns;
 } BsStampStageSpec;
 
 static inline bool bs_stamp_stage(const BsStampStageSpec *spec,
@@ -296,8 +297,8 @@ static inline bool bs_stamp_stage(const BsStampStageSpec *spec,
   bs_buf_add(&combined, bs_buf_cstr(&body), body.len);
   if (combined.oom) { bs_err_oom(err); goto done; }
 
-  if (!bs_stamp_lower(bs_buf_cstr(&combined), combined.len,
-                      out_name, out_ty, snap_name, snap_ty, &code, err))
+  if (!bs_stamp_lower_refs(bs_buf_cstr(&combined), combined.len,
+                           out_name, out_ty, snap_name, snap_ty, spec->ref_fns, &code, err))
     goto done;
   if (which >= Index && !prepass && strstr(bs_buf_cstr(&code), "abiWrite(")) {
     bs_err_fmt(err, "recorded textures must be read-only");
@@ -456,6 +457,7 @@ static inline bool bs_stamp_plan_spec(const BsStampPlanSpec *spec,
 
   BsBuf prep0 = {0}, model = {0}, joined = {0}, prep1 = {0}, full_buf = {0};
   BsBuf library = {0}, model_lib = {0};
+  BsMap ref_fns = {0};
   BsKernels passes = {0}, views_buf = {0};
   bool have_model_lib = false;
   bool ok = false;
@@ -498,7 +500,7 @@ static inline bool bs_stamp_plan_spec(const BsStampPlanSpec *spec,
     if (!bs_check_volume_samplers(bs_buf_cstr(full), full->len, err)) goto done;
   }
 
-  if (!bs_stamp_helpers(bs_buf_cstr(full), full->len, &library, err)) goto done;
+  if (!bs_stamp_helpers_refs(bs_buf_cstr(full), full->len, &ref_fns, &library, err)) goto done;
 
   BsBuf src = {0};
   uint32_t head[5] = {0};
@@ -508,7 +510,7 @@ static inline bool bs_stamp_plan_spec(const BsStampPlanSpec *spec,
       .prefix = prefix, .prefix_len = prefix_len,
       .support = bs_buf_cstr(&library), .support_len = library.len,
       .which = View, .mapped = mapped, .field = field, .look = look,
-      .volume = volume,
+      .volume = volume, .ref_fns = &ref_fns,
   };
   if (!bs_stamp_stage(&entry_spec, &src, head, err)) {
     bs_buf_free(&src);
@@ -610,6 +612,7 @@ done:
   bs_buf_free(&joined);
   bs_buf_free(&prep1); bs_buf_free(&full_buf);
   bs_buf_free(&library); bs_buf_free(&model_lib);
+  bs_map_free(&ref_fns);
   bs_kernels_free(&passes); bs_kernels_free(&views_buf);
   if (!ok) bs_stamp_plan_free(plan);
   return ok;

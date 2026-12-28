@@ -33,7 +33,7 @@ Run `./scripts/bloodshot setup` at the repository root after checking [platform 
 | Edit, track or composite | [Blood project CLI, KLT tracking, masks, pins and clone search](references/footage.md) |
 | Score and mix | [Score, SfxTrack, MixGraph and mastering](references/sound.md) · [loudness, sections, chroma and partials](references/sound.md#read-loudness-without-changing-it) |
 | Grade or match a reference | [CinemaGrade, AgX, `isolum` and linear outputs](references/grade.md#which-output-is-linear) · [read EXR floats](references/grade.md#keep-a-negative) · [measure (SSIM, ΔE), relight-diff and audit](references/rendering.md#measure-two-pictures) |
-| Fix grain, fireflies or slow frames | [BLOODSHOT_SPP, adaptive error, OIDN, GPU diagnostics, eleven AOVs and remote farm](references/rendering.md) · [Metal and asset caches](references/iteration.md#spend-time-on-the-right-pass) |
+| Fix grain, fireflies or slow frames | [BLOODSHOT_SPP, adaptive error, OIDN, GPU diagnostics, 19 AOVs and remote farm](references/rendering.md) · [Metal and asset caches](references/iteration.md#spend-time-on-the-right-pass) |
 | Deliver or debug | [Verifier JSON, `--lint --loop`, `--strict-peak`, `--audio-copy`, encoding, WCAG 2.3.1, picture and audio QA](references/qa.md) · [locate a stall](references/engine.md#locate-a-stall) |
 
 ## Why 3D looks flat, dark or noisy

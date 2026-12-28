@@ -3,7 +3,7 @@
 // glslc's HLSL front end provides vector splats/comparisons, struct
 // initializers, default arguments, thread references and overloaded math.
 #pragma once
-#include "prepare.h"
+#include "lower_refs.h"
 
 static inline bool bs_emit_sampler(const char *name, size_t nn, const char *args, size_t na,
                                    BsBuf *out, BsErr *err) {
@@ -470,10 +470,10 @@ static inline bool bs_lower_literals_and_types(const char *s, size_t n, BsBuf *o
   return true;
 }
 
-static inline bool bs_stamp_lower(const char *src, size_t len,
-                                  const char *out_name, const char *out_ty,
-                                  const char *snap_name, const char *snap_ty,
-                                  BsBuf *out, BsErr *err) {
+static inline bool bs_stamp_lower_refs(const char *src, size_t len,
+                                       const char *out_name, const char *out_ty,
+                                       const char *snap_name, const char *snap_ty,
+                                       const BsMap *ref_fns, BsBuf *out, BsErr *err) {
   BsBuf a = {0}, b = {0};
   BsMap kinds = {0};
   bool ok = false;
@@ -489,6 +489,11 @@ static inline bool bs_stamp_lower(const char *src, size_t len,
     if (!bs_lower_output_writes(bs_buf_cstr(&a), a.len, out_name, &b, err)) goto done;
     bs_buf_swap(&a, &b);
     bs_buf_clear(&b);
+    if (ref_fns && ref_fns->len) {
+      if (!bs_lower_ref_calls(bs_buf_cstr(&a), a.len, out_name, ref_fns, &b, err)) goto done;
+      bs_buf_swap(&a, &b);
+      bs_buf_clear(&b);
+    }
     if (!bs_map_set(&kinds, out_name, strlen(out_name), "destination", 11)) {
       bs_err_oom(err);
       goto done;
@@ -506,32 +511,15 @@ done:
   return ok;
 }
 
-// Match `(?m)^\s*(?:inline\s+)?\w+\s+\w+\s*\([^;{}]*\)\s*\{` at line start `pos`.
-static inline bool bs_match_helper_head(const char *s, size_t n, size_t pos, size_t *lbrace) {
-  size_t p = bs_skip_ws(s, n, pos);
-  if (bs_match_kw(s, n, p, "inline")) {
-    size_t after = bs_skip_ws(s, n, p + 6);
-    if (after > p + 6) p = after;
-  }
-  size_t t1 = bs_skip_word(s, n, p);
-  if (t1 == p) return false;
-  size_t ns = bs_skip_ws(s, n, t1);
-  if (ns == t1) return false;
-  size_t ne = bs_skip_word(s, n, ns);
-  if (ne == ns) return false;
-  size_t lp = bs_skip_ws(s, n, ne);
-  if (lp >= n || s[lp] != '(') return false;
-  size_t scan = lp + 1;
-  while (scan < n && s[scan] != ';' && s[scan] != '{' && s[scan] != '}') scan++;
-  if (scan >= n || s[scan] != '{') return false;
-  size_t rp = scan;
-  while (rp > lp + 1 && bs_is_space(s[rp - 1])) rp--;
-  if (rp <= lp + 1 || s[rp - 1] != ')') return false;
-  *lbrace = scan;
-  return true;
+static inline bool bs_stamp_lower(const char *src, size_t len,
+                                  const char *out_name, const char *out_ty,
+                                  const char *snap_name, const char *snap_ty,
+                                  BsBuf *out, BsErr *err) {
+  return bs_stamp_lower_refs(src, len, out_name, out_ty, snap_name, snap_ty, NULL, out, err);
 }
 
-static inline bool bs_stamp_helpers(const char *s, size_t n, BsBuf *out, BsErr *err) {
+static inline bool bs_stamp_helpers_refs(const char *s, size_t n, BsMap *ref_fns,
+                                         BsBuf *out, BsErr *err) {
   size_t i = 0;
   for (size_t pos = 0; pos < n; pos++) {
     if (pos != 0 && s[pos - 1] != '\n') continue;
@@ -541,9 +529,17 @@ static inline bool bs_stamp_helpers(const char *s, size_t n, BsBuf *out, BsErr *
     if (!bs_stamp_lower(s + i, pos - i, NULL, NULL, NULL, NULL, out, err)) return false;
     size_t rb = 0;
     if (!bs_close_delim(s, n, lb, '{', '}', &rb, err)) return false;
-    if (!bs_stamp_lower(s + pos, rb + 1 - pos, NULL, NULL, NULL, NULL, out, err)) return false;
+    BsBuf rewritten = {0};
+    bool ok = bs_lower_helper_refs(s + pos, rb + 1 - pos, lb - pos, ref_fns, &rewritten, err) &&
+              bs_stamp_lower(bs_buf_cstr(&rewritten), rewritten.len, NULL, NULL, NULL, NULL, out, err);
+    bs_buf_free(&rewritten);
+    if (!ok) return false;
     i = rb + 1;
     pos = rb;
   }
   return bs_stamp_lower(s + i, n - i, NULL, NULL, NULL, NULL, out, err);
+}
+
+static inline bool bs_stamp_helpers(const char *s, size_t n, BsBuf *out, BsErr *err) {
+  return bs_stamp_helpers_refs(s, n, NULL, out, err);
 }
