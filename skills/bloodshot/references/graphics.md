@@ -13,7 +13,7 @@ priv fn headline(mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stag
     let style = bloodshot.TypeStyle.new(108.0, ui.FACE_SEMIBOLD, ink).tracking(-0.035)
     let x = 480.0 - style.width("RELAY") * 0.5
     stage.layer_begin(v, bloodshot.gpu.LayerTransform { anchor_x: 480.0, sx: 0.82 })
-    stage.type_line(mut v, "title", "RELAY", x, 196.0, style)
+    stage.type_line(mut v, "title", "RELAY", bloodshot.StyledTextSpec { x, y: 196.0, style })
     stage.layer_effect(bloodshot.gpu.LayerEffect.drop_shadow(bloodshot.gpu.DropShadow {
         radius_px: 0.0, spread_px: 3.0, dx_px: 0.0, dy_px: 0.0, tint: edge
     }))

@@ -57,7 +57,7 @@ On Metal, supply an unrotated `shot.mov` at 1920×1080, 60 fps, at least 120 pic
 3. **Support:** [masks](../../../src/stage/tracking/support.blood) exclude unreliable matches. Inspect KLT tracks and [robust fits](../../../src/stage/tracking/estimate.blood) against withheld points. Reproject into final pixels. Split at cuts. Set loss to `hide`, `hold` or `error`.
 4. **Occlusion:** a tracking mask controls the solve. Use a timed matte for foreground coverage. Inspect each cell of a [cloth mesh](../../../docs/cloth.md) for flips and stretch before lighting it.
 
-**Track one feature in Blood.** Build equal-size [GaussianPyramid](../../../src/stage/tracking/pyramid.blood) inputs. [track_point(a, b, p, max_fb_px)](../../../src/stage/tracking/klt.blood) follows an 11×11 patch forward and back. The round-trip limit is in original pixels. A match has `src` and `dst`. Treat `.None` as lost: a flat patch, a single straight edge or an occluder can defeat the solve. `track_point_masked` takes two extra `TrackSupport` values, before and after.
+**Track one feature in Blood.** Build equal-size [GaussianPyramid](../../../src/stage/tracking/pyramid.blood) inputs. [track_point(a, b, p, max_fb_px)](../../../src/stage/tracking/klt.blood) follows an 11×11 patch forward and back. The round-trip limit is in original pixels. A match has `src` and `dst`. Treat `.None` as lost: a flat patch, a single straight edge or an occluder can defeat the solve. `track_point_masked(a, b, TrackPointQuery { point, max_fb_px }, before, after)` adds `before` and `after` `TrackSupport` masks.
 
 ## Replace an object
 

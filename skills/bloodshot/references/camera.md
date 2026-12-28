@@ -15,7 +15,7 @@ Name the thing a move reveals. Keep a fixed view as a reference. If a pan weaken
 ```blood
 priv fn push(mut seq: bloodshot.Seq) -> bloodshot.CameraRig {
     let cam = bloodshot.CameraRig.build(mut seq.tl, 960.0, 540.0)
-    let _ = cam.push_in(mut seq.tl, bloodshot.ms(500), 740.0, 270.0, 1.6, bloodshot.ms(500))
+    let _ = cam.push_in(mut seq.tl, bloodshot.CameraPushSpec { at_ns: bloodshot.ms(500), center_x: 740.0, center_y: 270.0, zoom: 1.6, beat_ns: bloodshot.ms(500) })
     cam
 }
 ```
