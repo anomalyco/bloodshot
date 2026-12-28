@@ -57,6 +57,7 @@ line.draw_with(mut stage, spot) { i, n =>
 | `HalationPass` / `draw_halated` | Two-width (tight + wide, optional ambient) linear-light glow. `draw_halated` places the glow layer behind a second crisp ink layer so the core never washes out; `.adjust` runs once over a `CanvasSpec.deep` frame with zero extra triangles. |
 | `TabularDigits` / `Odometer` | Cylindrical mechanical odometer (`1..=16` digits, commas, decimals, optional `prefix`/`suffix`). Top `carry_wheels` use exact cascading `9 -> 0` carry; lower wheels use bounded whole-turn reels (`<= max_digits_per_frame`) with per-wheel vertical `DirectionalBlur` before the aperture mask. Sync sound ticks to `Odometer.lock_time(col)`. |
 | `CaptionCue` / `draw_captions` | Word-timed captions (`CaptionWord`, `CaptionStyle`, `CaptionHighlight`: `.Ink`, `.Underline`, `.Tint`, optional `Stage.surface` plate), `active_caption`, and pure-Blood `format_srt` / `format_vtt(cues, word_timing)` export. |
+| `SvgStyle` / `draw_svg` | Draws a parsed `SvgDocument` (`parse_svg`) onto `Stage` (`src/stage/svg.blood`): filled compound paths with holes via `SvgPath.triangulate` (shared interior edges marked `TRI_SHARP_*`), stroked polylines via `SvgPath.flatten` (chunked across `CTX_STROKES`), `viewBox` mapping with centered aspect-preserving fit, `opacity`, optional `tint`, and atomic `max_tris` / `max_strokes` guards (`fails { Error }`). |
 
 ## Triangle budget and static tracked labels
 

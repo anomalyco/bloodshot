@@ -1,0 +1,401 @@
+/// Composable 2D `Stage` drawing helper for parsed `SvgDocument` geometry.
+///
+/// Builds directly on `src/geometry/svg/` (`SvgPath.triangulate` for filled paths including
+/// compound holes and `SvgPath.flatten` for stroked polylines). Every primitive is validated and
+/// staged before touching `stage` or `v`, so budget or coordinate errors fail closed without
+/// leaving a half-drawn document behind.
+namespace bloodshot
+
+/// Placement, paint, flattening, and budget options for `draw_svg`.
+///
+/// Every field is `pub` with a default so external film namespaces can construct literals and
+/// `..base` updates directly.
+pub struct SvgStyle {
+    /// View-tree key scoping any emitted stroke canvas nodes.
+    pub key: str = "svg"
+    /// Destination rectangle in logical stage points.
+    pub rect: ui.Rect = ui.Rect.zero()
+    /// Preserve the `viewBox` aspect ratio and center inside `rect` when true;
+    /// stretch independently along X and Y when false.
+    pub preserve_aspect: bool = true
+    /// Maximum cubic flattening error in `viewBox` units (must be finite and `> 0`).
+    pub tolerance: f64 = 0.25
+    /// Overall opacity multiplier clamped to `[0, 1]`.
+    pub opacity: f32 = 1.0
+    /// Optional linear-sRGB tint blended over each path's fill and stroke RGB by `tint.a`
+    /// (`a = 1.0` recolors fully while keeping each path's own alpha; `.None` keeps SVG paint).
+    pub tint: Option<ui.Color> = .None
+    /// Maximum filled triangles this call may emit (also bounded by remaining `Stage` capacity).
+    pub max_tris: u32 = 4096u32
+    /// Maximum stroke segments this call may emit (also bounded by remaining frame capacity).
+    pub max_strokes: u32 = 4096u32
+}
+
+@inline
+priv fn SvgStyle.resolve_ink(style: SvgStyle, base: ui.Color, opacity: f32) -> ui.Color {
+    let a = ui.clamp01(base.a) * opacity
+    let src = ui.Color {
+        r: ui.clamp01(base.r)
+        g: ui.clamp01(base.g)
+        b: ui.clamp01(base.b)
+        a: 1.0
+    }
+    let rgb = if style.tint is .Some(t) {
+        let target = ui.Color {
+            r: ui.clamp01(t.r)
+            g: ui.clamp01(t.g)
+            b: ui.clamp01(t.b)
+            a: 1.0
+        }
+        mix_color(src, target, ui.clamp01(t.a))
+    } else {
+        src
+    }
+    ui.Color { r: rgb.r, g: rgb.g, b: rgb.b, a }
+}
+
+/// Validated affine mapping from `SvgViewBox` user units into logical stage points.
+@derive(Copy)
+priv struct SvgFit {
+    priv min_x: f64
+    priv min_y: f64
+    priv sx: f64
+    priv sy: f64
+    priv ox: f64
+    priv oy: f64
+}
+
+priv fn SvgFit.compute(vb: SvgViewBox, r: ui.Rect, preserve_aspect: bool) -> Option<SvgFit> {
+    if !(std.f32.is_finite(r.x) && std.f32.is_finite(r.y)
+        && std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
+        && r.w > 0.0 && r.h > 0.0
+        && std.f32.is_finite(r.x + r.w) && std.f32.is_finite(r.y + r.h)) {
+        return .None
+    }
+    if !(std.f64.is_finite(vb.min_x) && std.f64.is_finite(vb.min_y)
+        && std.f64.is_finite(vb.width) && std.f64.is_finite(vb.height)
+        && vb.width > 0.0 && vb.height > 0.0) {
+        return .None
+    }
+    let rx = r.x.to_f64()
+    let ry = r.y.to_f64()
+    let rw = r.w.to_f64()
+    let rh = r.h.to_f64()
+    let raw_sx = rw / vb.width
+    let raw_sy = rh / vb.height
+    if !(std.f64.is_finite(raw_sx) && std.f64.is_finite(raw_sy)
+        && raw_sx > 0.0 && raw_sy > 0.0) {
+        return .None
+    }
+    let (sx, sy, ox, oy) = if preserve_aspect {
+        let s = std.f64.min(raw_sx, raw_sy)
+        (s, s, rx + 0.5 * (rw - vb.width * s), ry + 0.5 * (rh - vb.height * s))
+    } else {
+        (raw_sx, raw_sy, rx, ry)
+    }
+    if !(std.f64.is_finite(ox) && std.f64.is_finite(oy)) { return .None }
+    .Some(SvgFit { min_x: vb.min_x, min_y: vb.min_y, sx, sy, ox, oy })
+}
+
+@inline
+priv fn SvgFit.map_pt(fit: SvgFit, p: Point2) -> ui.canvas.Pt fails { Error } {
+    let wx = (fit.ox + (p.x.to_f64() - fit.min_x) * fit.sx).to_f32()
+    let wy = (fit.oy + (p.y.to_f64() - fit.min_y) * fit.sy).to_f32()
+    if !(std.f32.is_finite(wx) && std.f32.is_finite(wy)) {
+        fail err(ErrorKind.InvalidInput, "mapped SVG coordinate is non-finite in f32")
+    }
+    ui.canvas.Pt.new(wx, wy)
+}
+
+/// Scales a local-space SVG `stroke-width` by the RMS singular value of the combined
+/// `fit * path.transform` linear part (exact for rotations, reflections, and uniform scales).
+@inline
+priv fn SvgFit.stroke_width_pt(fit: SvgFit, xf: SvgTransform, local_w: f64) -> f32 {
+    let m00 = fit.sx * xf.a
+    let m01 = fit.sx * xf.c
+    let m10 = fit.sy * xf.b
+    let m11 = fit.sy * xf.d
+    let rms_sq = 0.5 * (m00 * m00 + m01 * m01 + m10 * m10 + m11 * m11)
+    if !(std.f64.is_finite(rms_sq) && rms_sq > 0.0) { return 0.0 }
+    let w = (local_w * std.f64.sqrt(rms_sq)).to_f32()
+    if !(std.f32.is_finite(w) && w > 0.0) { return 0.0 }
+    std.num.min<f32>(w, ui.PAINT_HALF_MAX)
+}
+
+/// Canonical undirected edge keyed by normalized `f32` vertex bits so shared ear-clip diagonals
+/// and duplicated hole-bridge edges are both detected deterministically.
+@derive(Copy, Eq)
+priv struct SvgEdge {
+    priv a: u64
+    priv b: u64
+}
+
+@inline
+priv fn SvgEdge.pack_pt(p: ui.canvas.Pt) -> u64 {
+    let x: f32 = if p.x == 0.0 { 0.0 } else { p.x }
+    let y: f32 = if p.y == 0.0 { 0.0 } else { p.y }
+    (x.to_bits().to_u64() << 32) | y.to_bits().to_u64()
+}
+
+@inline
+priv fn SvgEdge.new(p: ui.canvas.Pt, q: ui.canvas.Pt) -> SvgEdge {
+    let u = SvgEdge.pack_pt(p)
+    let v = SvgEdge.pack_pt(q)
+    if u <= v { SvgEdge { a: u, b: v } } else { SvgEdge { a: v, b: u } }
+}
+
+@inline
+priv fn SvgEdge.cmp(x: SvgEdge, y: SvgEdge) -> Ordering {
+    if x.a < y.a { return .Less }
+    if x.a > y.a { return .Greater }
+    if x.b < y.b { return .Less }
+    if x.b > y.b { return .Greater }
+    .Equal
+}
+
+priv fn SvgEdge.is_shared(sorted: [SvgEdge], target: SvgEdge) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = sorted.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if SvgEdge.cmp(sorted[mid], target) is .Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo + 1 < sorted.len && sorted[lo] == target && sorted[lo + 1] == target
+}
+
+@derive(Copy)
+priv struct SvgRawTri {
+    priv a: ui.canvas.Pt
+    priv b: ui.canvas.Pt
+    priv c: ui.canvas.Pt
+}
+
+@derive(Copy)
+priv struct SvgStrokeSeg {
+    priv a: ui.canvas.Pt
+    priv b: ui.canvas.Pt
+    priv width: f32
+    priv ink: ui.Color
+}
+
+priv struct SvgBatch {
+    priv tris: Vec<ui.engine.TriInst>
+    priv strokes: Vec<SvgStrokeSeg>
+    priv tri_budget: u64
+    priv stroke_budget: u64
+}
+
+priv fn SvgBatch.collect_fill(
+    mut batch: SvgBatch,
+    path: SvgPath,
+    fit: SvgFit,
+    tolerance: f64,
+    ink: ui.Color,
+) fails { Error } {
+    let mesh = path.triangulate(tolerance)?
+    let tri_n = mesh.indices.len() / 3
+    if tri_n == 0 { return }
+    let mapped: Vec<ui.canvas.Pt> = Vec.with_capacity(mesh.vertices.len())
+    for i in 0..mesh.vertices.len() {
+        mapped.push(fit.map_pt(mesh.vertices[i])?)
+    }
+    let raw: Vec<SvgRawTri> = Vec.with_capacity(tri_n)
+    let edges: Vec<SvgEdge> = Vec.with_capacity(tri_n * 3)
+    let vn = mapped.len()
+    for t in 0..tri_n {
+        let ia = mesh.indices[t * 3].to_u64()
+        let ib = mesh.indices[t * 3 + 1].to_u64()
+        let ic = mesh.indices[t * 3 + 2].to_u64()
+        if ia >= vn || ib >= vn || ic >= vn { continue }
+        let a = mapped[ia]
+        let b = mapped[ib]
+        let c = mapped[ic]
+        let ka = SvgEdge.pack_pt(a)
+        let kb = SvgEdge.pack_pt(b)
+        let kc = SvgEdge.pack_pt(c)
+        if ka == kb || kb == kc || kc == ka { continue }
+        if batch.tris.len() + raw.len() >= batch.tri_budget {
+            fail err(ErrorKind.BudgetExceeded, "SVG draw exceeded triangle budget (${batch.tri_budget})")
+        }
+        raw.push(SvgRawTri { a, b, c })
+        edges.push(SvgEdge.new(a, b))
+        edges.push(SvgEdge.new(b, c))
+        edges.push(SvgEdge.new(c, a))
+    }
+    edges.sort_by { x, y => SvgEdge.cmp(x, y) }
+    let sorted = edges.view_of()
+    for i in 0..raw.len() {
+        let rt = raw[i]
+        let flags: u32 = 0u32
+        if SvgEdge.is_shared(sorted, SvgEdge.new(rt.a, rt.b)) { flags = flags | ui.engine.TRI_SHARP_AB }
+        if SvgEdge.is_shared(sorted, SvgEdge.new(rt.b, rt.c)) { flags = flags | ui.engine.TRI_SHARP_BC }
+        if SvgEdge.is_shared(sorted, SvgEdge.new(rt.c, rt.a)) { flags = flags | ui.engine.TRI_SHARP_CA }
+        batch.tris.push(ui.engine.tri_solid(
+            rt.a.x, rt.a.y, rt.b.x, rt.b.y, rt.c.x, rt.c.y,
+            ink, 1.0, ui.engine.NO_CLIP, flags,
+        ))
+    }
+}
+
+priv fn SvgBatch.collect_contour_strokes(
+    mut batch: SvgBatch,
+    contour: SvgContour,
+    fit: SvgFit,
+    origin: ui.canvas.Pt,
+    width: f32,
+    ink: ui.Color,
+) fails { Error } {
+    let n = contour.points.len()
+    if n < 2 { return }
+    let local: Vec<ui.canvas.Pt> = Vec.with_capacity(n)
+    for i in 0..n {
+        let wp = fit.map_pt(contour.points[i])?
+        let lx = wp.x - origin.x
+        let ly = wp.y - origin.y
+        if !(std.f32.is_finite(lx) && std.f32.is_finite(ly)) {
+            fail err(ErrorKind.InvalidInput, "mapped SVG stroke coordinate is non-finite in f32")
+        }
+        local.push(ui.canvas.Pt.new(lx, ly))
+    }
+    let edge_n = if contour.closed && n >= 3 { n } else { n - 1 }
+    for i in 0..edge_n {
+        let a = local[i]
+        let b = local[(i + 1) % n]
+        if a.x == b.x && a.y == b.y { continue }
+        if batch.strokes.len() >= batch.stroke_budget {
+            fail err(ErrorKind.BudgetExceeded, "SVG draw exceeded stroke budget (${batch.stroke_budget})")
+        }
+        batch.strokes.push(SvgStrokeSeg { a, b, width, ink })
+    }
+}
+
+priv fn SvgBatch.collect_stroke(
+    mut batch: SvgBatch,
+    path: SvgPath,
+    fit: SvgFit,
+    tolerance: f64,
+    ink: ui.Color,
+    origin: ui.canvas.Pt,
+) fails { Error } {
+    if !(std.f64.is_finite(path.stroke_width) && path.stroke_width > 0.0) { return }
+    let contours = path.flatten(tolerance)?
+    let width = fit.stroke_width_pt(path.transform, path.stroke_width)
+    if !(width > 0.0) { return }
+    for i in 0..contours.len() {
+        batch.collect_contour_strokes(contours[i], fit, origin, width, ink)?
+    }
+}
+
+priv fn SvgBatch.paint_chunk(batch: SvgBatch, lo: u64, hi: u64, mut c: ui.canvas.Ctx) {
+    for i in lo..hi {
+        let seg = batch.strokes[i]
+        let st = ui.canvas.StrokeStyle { width: seg.width, ink: seg.ink, caps: ui.CAP_ROUND }
+        c.line(seg.a, seg.b, st)
+    }
+}
+
+priv fn SvgBatch.emit_strokes(
+    batch: SvgBatch,
+    mut v: ui.View<PreviewMsg>,
+    mut stage: Stage,
+    key: str,
+    origin: ui.canvas.Pt,
+    size: ui.Size,
+) {
+    if batch.strokes.is_empty() { return }
+    let g = stage.place_at(mut v, "${key}_p", origin.x, origin.y, size.w, size.h)
+    let stack_box = ui.Box {
+        w: ui.Sizing.Fixed { pt: size.w }
+        h: ui.Sizing.Fixed { pt: size.h }
+    }
+    let total = batch.strokes.len()
+    v.stack("${key}_s", stack_box) { mut sv =>
+        let off: u64 = 0
+        let chunk: u64 = 0
+        while off < total {
+            let hi = std.num.min<u64>(off + ui.canvas.CTX_STROKES, total)
+            sv.canvas_static("${key}_c${chunk}", size, { mut c => batch.paint_chunk(off, hi, mut c) })
+            off = hi
+            chunk += 1
+        }
+    }
+    v.end(move g)
+}
+
+/// Draws a parsed `SvgDocument` into `style.rect` on `v` and `stage`.
+///
+/// Filled paths (including compound glyph holes and nested islands) are triangulated via
+/// `SvgPath.triangulate`, tagged with `TRI_SHARP_*` on shared interior edges, and queued on
+/// `Stage.tri`. Stroked paths are flattened via `SvgPath.flatten` and emitted through stacked
+/// `View.canvas_static` boxes chunked to `ui.canvas.CTX_STROKES` (256) so large diagrams never
+/// overflow a single canvas box. Within one layer pass, strokes render above fills (standard
+/// `tri -> stroke` order); split into separate `Stage` layers if a later fill must occlude an
+/// earlier stroke.
+///
+/// Empty documents, zero/non-finite `opacity`, and degenerate or non-finite `style.rect` or
+/// `doc.view_box` values return cleanly without emitting primitives. Fails atomically with
+/// `ErrorKind.InvalidInput` on invalid `tolerance`, non-finite transforms, or `f32` coordinate
+/// overflow, and with `ErrorKind.BudgetExceeded` when `max_tris`, `max_strokes`, or remaining
+/// frame GPU capacity would be exceeded.
+pub fn draw_svg(
+    mut v: ui.View<PreviewMsg>,
+    mut stage: Stage,
+    doc: SvgDocument,
+    style: SvgStyle = SvgStyle {},
+) fails { Error } {
+    if !(std.f64.is_finite(style.tolerance) && style.tolerance > 0.0) {
+        fail err(ErrorKind.InvalidInput, "SvgStyle.tolerance must be finite and positive")
+    }
+    if doc.paths.is_empty() { return }
+    let opacity = ui.clamp01(style.opacity)
+    if !(opacity > 0.0001) { return }
+    let .Some(fit) = SvgFit.compute(doc.view_box, style.rect, style.preserve_aspect) else { return }
+
+    let tri_limit = stage.tri_limit()
+    let tri_room = if stage.tris.len() < tri_limit { tri_limit - stage.tris.len() } else { 0 }
+    let stroke_used = v.decl.strokes.len()
+    let stroke_room = if stroke_used < bloodshot.gpu.GPU_MAX_STROKES {
+        bloodshot.gpu.GPU_MAX_STROKES - stroke_used
+    } else {
+        0
+    }
+    let batch = SvgBatch {
+        tris: []
+        strokes: []
+        tri_budget: std.num.min<u64>(style.max_tris.to_u64(), tri_room)
+        stroke_budget: std.num.min<u64>(style.max_strokes.to_u64(), stroke_room)
+    }
+
+    let r = style.rect
+    let origin = ui.canvas.Pt.new(
+        if stage.bleed_open { r.x } else { ui.nonneg_f32(r.x) },
+        if stage.bleed_open { r.y } else { ui.nonneg_f32(r.y) },
+    )
+    let size = ui.Size { w: ui.nonneg_f32(r.w), h: ui.nonneg_f32(r.h) }
+
+    for i in 0..doc.paths.len() {
+        let path = doc.paths[i]
+        if path.fill is .Some(fill) {
+            let ink = style.resolve_ink(fill, opacity)
+            if ink.a > 0.0001 {
+                batch.collect_fill(path, fit, style.tolerance, ink)?
+            }
+        }
+        if path.stroke is .Some(stroke) {
+            let ink = style.resolve_ink(stroke, opacity)
+            if ink.a > 0.0001 {
+                batch.collect_stroke(path, fit, style.tolerance, ink, origin)?
+            }
+        }
+    }
+
+    for i in 0..batch.tris.len() {
+        stage.tri(batch.tris[i])
+    }
+    let key = if style.key.is_empty() { "svg" } else { style.key }
+    batch.emit_strokes(mut v, mut stage, key, origin, size)
+}
