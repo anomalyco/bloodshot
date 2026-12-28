@@ -7,6 +7,8 @@ priv const PNG16_DEFLATE_LEVEL: u8 = 6u8
 priv const PNG16_MAX_DIM: u32 = 0x7FFF_FFFFu32
 priv const PNG16_MAX_CHUNK: u64 = 0x7FFF_FFFFu64
 priv const PNG16_BPP: u64 = 8u64
+/// Flush `u32x4` residual-cost accumulators before any lane can overflow (`1 MiB * 128 << u32.MAX`).
+priv const PNG16_COST_FLUSH_BYTES: u64 = 1_048_576u64
 
 priv fn write_be32_word(mut out: Vec<u8>, v: u32) {
     let b: [u8; 4] = [
@@ -44,23 +46,221 @@ priv fn signed_residual_cost(v: u8) -> u64 {
     if n < 128u64 { n } else { 256u64 - n }
 }
 
-priv fn append_filtered_rgba16_row(mut dst: Vec<u8>, cur: [u8], prev: [u8], has_prev: bool) {
+@inline
+priv fn abs_diff_u8x16(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    std.simd.u8x16.wrapping_sub(std.simd.u8x16.max(a, b), std.simd.u8x16.min(a, b))
+}
+
+/// Exact 16-lane unsigned-byte Paeth predictor (matches `paeth_sample` for all `u8` triples).
+/// When `a - c` and `b - c` share a sign, `pc = pa + pb >= max(pa, pb)`, so saturating `pc` to
+/// `255` preserves both `pa <= pc` and `pb <= pc`; otherwise `pc = |pa - pb| <= 255` is exact.
+@inline
+priv fn paeth_u8x16(a: simd<u8, 16>, b: simd<u8, 16>, c: simd<u8, 16>) -> simd<u8, 16> {
+    let pa = abs_diff_u8x16(b, c)
+    let pb = abs_diff_u8x16(a, c)
+    let same_pc = std.simd.u8x16.sat_add(pa, pb)
+    let diff_pc = abs_diff_u8x16(pa, pb)
+    let b_ge_c = b >= c
+    let pc_when_a_ge = std.simd.u8x16.select(b_ge_c, same_pc, diff_pc)
+    let pc_when_a_lt = std.simd.u8x16.select(b_ge_c, diff_pc, same_pc)
+    let pc = std.simd.u8x16.select(a >= c, pc_when_a_ge, pc_when_a_lt)
+    let bc = std.simd.u8x16.select(pb <= pc, b, c)
+    let a_or_bc = std.simd.u8x16.select(pa <= pc, a, bc)
+    std.simd.u8x16.select(pa <= pb, a_or_bc, bc)
+}
+
+@inline
+priv fn accum_residual_cost(
+    acc: simd<u32, 4>,
+    v: simd<u8, 16>,
+    zero: simd<u8, 16>,
+    ones: simd<u8, 16>,
+) -> simd<u32, 4> {
+    let mag = std.simd.u8x16.min(v, std.simd.u8x16.wrapping_sub(zero, v))
+    std.simd.u8x16.udot(acc, mag, ones)
+}
+
+@inline
+priv fn sum_u32x4(v: simd<u32, 4>) -> u64 {
+    let lanes = std.simd.u32x4.to_array(v)
+    lanes[0].to_u64() + lanes[1].to_u64() + lanes[2].to_u64() + lanes[3].to_u64()
+}
+
+/// Byte-swaps a tightly packed little-endian RGBA16 row (`len` is a multiple of 8) into big-endian.
+priv fn swap_rgba16_le_to_be(src: [u8], mut dst: [u8]) {
+    let n = src.len()
+    let perm = std.simd.u8x16.from_array([
+        1u8, 0u8, 3u8, 2u8, 5u8, 4u8, 7u8, 6u8,
+        9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
+    ])
+    let i: u64 = 0
+    while i + 16u64 <= n {
+        let v = std.simd.u8x16.load(src, i)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(v, perm), mut dst, i)
+        i += 16u64
+    }
+    while i + 8u64 <= n {
+        let word = std.bytes.load_u64_le(src, i)
+        let swapped = ((word & 0x00FF_00FF_00FF_00FFu64) << 8) | ((word >> 8) & 0x00FF_00FF_00FF_00FFu64)
+        std.bytes.store_u64_le_slice(mut dst, i, swapped)
+        i += 8u64
+    }
+}
+
+priv struct FilterRowScratch {
+    priv cur: buf<u8>
+    priv prev: buf<u8>
+    priv sub_row: buf<u8>
+    priv up_row: buf<u8>
+    priv paeth_row: buf<u8>
+}
+
+priv fn new_filter_row_scratch(row_bytes: u64) -> FilterRowScratch {
+    FilterRowScratch {
+        cur: std.buf.filled<u8>(row_bytes, 0u8),
+        prev: std.buf.filled<u8>(row_bytes, 0u8),
+        sub_row: std.buf.filled<u8>(row_bytes, 0u8),
+        up_row: std.buf.filled<u8>(row_bytes, 0u8),
+        paeth_row: std.buf.filled<u8>(row_bytes, 0u8),
+    }
+}
+
+/// Evaluates None/Sub (and Up/Paeth when `has_prev`) in one SIMD pass over `cur`, stores the
+/// candidate residuals in `sub_row`/`up_row`/`paeth_row`, and copies the winning scanline
+/// (`1 + row_bytes` bytes) into `dst` at `dst_off`.
+priv fn filter_rgba16_first_row(
+    mut dst: buf<u8>,
+    dst_off: u64,
+    cur: [u8],
+    mut sub_buf: buf<u8>,
+) {
     let n = cur.len()
+    let sub_sl = std.buf.slice_mut<u8>(mut sub_buf, 0, n)
+    let zero = std.simd.u8x16.splat(0u8)
+    let ones = std.simd.u8x16.splat(1u8)
+    let cost_none: u64 = 0
+    let cost_sub: u64 = 0
+    let acc_none = std.simd.u32x4.splat(0u32)
+    let acc_sub = std.simd.u32x4.splat(0u32)
+    let prev_x = zero
+    let i: u64 = 0
+    let since_flush: u64 = 0
+    while i + 16u64 <= n {
+        let x = std.simd.u8x16.load(cur, i)
+        let a = std.simd.u8x16.alignr(prev_x, x, 8u32)
+        let s = std.simd.u8x16.wrapping_sub(x, a)
+        std.simd.u8x16.store(s, mut sub_sl, i)
+        acc_none = accum_residual_cost(acc_none, x, zero, ones)
+        acc_sub = accum_residual_cost(acc_sub, s, zero, ones)
+        prev_x = x
+        i += 16u64
+        since_flush += 16u64
+        if since_flush >= PNG16_COST_FLUSH_BYTES {
+            cost_none += sum_u32x4(acc_none)
+            cost_sub += sum_u32x4(acc_sub)
+            acc_none = std.simd.u32x4.splat(0u32)
+            acc_sub = std.simd.u32x4.splat(0u32)
+            since_flush = 0
+        }
+    }
+    cost_none += sum_u32x4(acc_none)
+    cost_sub += sum_u32x4(acc_sub)
+    while i < n {
+        let x = cur[i]
+        let a = if i >= PNG16_BPP { cur[i - PNG16_BPP] } else { 0u8 }
+        let s = x.wrapping_sub(a)
+        sub_sl[i] = s
+        cost_none += signed_residual_cost(x)
+        cost_sub += signed_residual_cost(s)
+        i += 1u64
+    }
+    if cost_sub < cost_none {
+        std.buf.set<u8>(mut dst, dst_off, 1u8)
+        std.buf.copy_from_slice<u8>(mut dst, dst_off + 1u64, std.buf.slice<u8>(sub_buf, 0, n), 0, n)
+    } else {
+        std.buf.set<u8>(mut dst, dst_off, 0u8)
+        std.buf.copy_from_slice<u8>(mut dst, dst_off + 1u64, cur, 0, n)
+    }
+}
+
+priv fn filter_rgba16_next_row(
+    mut dst: buf<u8>,
+    dst_off: u64,
+    cur: [u8],
+    prev: [u8],
+    mut sub_buf: buf<u8>,
+    mut up_buf: buf<u8>,
+    mut paeth_buf: buf<u8>,
+) {
+    let n = cur.len()
+    let sub_sl = std.buf.slice_mut<u8>(mut sub_buf, 0, n)
+    let up_sl = std.buf.slice_mut<u8>(mut up_buf, 0, n)
+    let paeth_sl = std.buf.slice_mut<u8>(mut paeth_buf, 0, n)
+    let zero = std.simd.u8x16.splat(0u8)
+    let ones = std.simd.u8x16.splat(1u8)
     let cost_none: u64 = 0
     let cost_sub: u64 = 0
     let cost_up: u64 = 0
     let cost_paeth: u64 = 0
-    for i in 0..n {
+    let acc_none = std.simd.u32x4.splat(0u32)
+    let acc_sub = std.simd.u32x4.splat(0u32)
+    let acc_up = std.simd.u32x4.splat(0u32)
+    let acc_paeth = std.simd.u32x4.splat(0u32)
+    let prev_x = zero
+    let prev_b = zero
+    let i: u64 = 0
+    let since_flush: u64 = 0
+    while i + 16u64 <= n {
+        let x = std.simd.u8x16.load(cur, i)
+        let b = std.simd.u8x16.load(prev, i)
+        let a = std.simd.u8x16.alignr(prev_x, x, 8u32)
+        let c = std.simd.u8x16.alignr(prev_b, b, 8u32)
+        let s = std.simd.u8x16.wrapping_sub(x, a)
+        let u = std.simd.u8x16.wrapping_sub(x, b)
+        let p = std.simd.u8x16.wrapping_sub(x, paeth_u8x16(a, b, c))
+        std.simd.u8x16.store(s, mut sub_sl, i)
+        std.simd.u8x16.store(u, mut up_sl, i)
+        std.simd.u8x16.store(p, mut paeth_sl, i)
+        acc_none = accum_residual_cost(acc_none, x, zero, ones)
+        acc_sub = accum_residual_cost(acc_sub, s, zero, ones)
+        acc_up = accum_residual_cost(acc_up, u, zero, ones)
+        acc_paeth = accum_residual_cost(acc_paeth, p, zero, ones)
+        prev_x = x
+        prev_b = b
+        i += 16u64
+        since_flush += 16u64
+        if since_flush >= PNG16_COST_FLUSH_BYTES {
+            cost_none += sum_u32x4(acc_none)
+            cost_sub += sum_u32x4(acc_sub)
+            cost_up += sum_u32x4(acc_up)
+            cost_paeth += sum_u32x4(acc_paeth)
+            acc_none = std.simd.u32x4.splat(0u32)
+            acc_sub = std.simd.u32x4.splat(0u32)
+            acc_up = std.simd.u32x4.splat(0u32)
+            acc_paeth = std.simd.u32x4.splat(0u32)
+            since_flush = 0
+        }
+    }
+    cost_none += sum_u32x4(acc_none)
+    cost_sub += sum_u32x4(acc_sub)
+    cost_up += sum_u32x4(acc_up)
+    cost_paeth += sum_u32x4(acc_paeth)
+    while i < n {
         let x = cur[i]
         let a = if i >= PNG16_BPP { cur[i - PNG16_BPP] } else { 0u8 }
+        let b = prev[i]
+        let c = if i >= PNG16_BPP { prev[i - PNG16_BPP] } else { 0u8 }
+        let s = x.wrapping_sub(a)
+        let u = x.wrapping_sub(b)
+        let p = x.wrapping_sub(paeth_sample(a, b, c))
+        sub_sl[i] = s
+        up_sl[i] = u
+        paeth_sl[i] = p
         cost_none += signed_residual_cost(x)
-        cost_sub += signed_residual_cost(x.wrapping_sub(a))
-        if has_prev {
-            let b = prev[i]
-            let c = if i >= PNG16_BPP { prev[i - PNG16_BPP] } else { 0u8 }
-            cost_up += signed_residual_cost(x.wrapping_sub(b))
-            cost_paeth += signed_residual_cost(x.wrapping_sub(paeth_sample(a, b, c)))
-        }
+        cost_sub += signed_residual_cost(s)
+        cost_up += signed_residual_cost(u)
+        cost_paeth += signed_residual_cost(p)
+        i += 1u64
     }
     let best: u8 = 0u8
     let best_cost = cost_none
@@ -68,40 +268,28 @@ priv fn append_filtered_rgba16_row(mut dst: Vec<u8>, cur: [u8], prev: [u8], has_
         best = 1u8
         best_cost = cost_sub
     }
-    if has_prev {
-        if cost_up < best_cost {
-            best = 2u8
-            best_cost = cost_up
-        }
-        if cost_paeth < best_cost {
-            best = 4u8
-        }
+    if cost_up < best_cost {
+        best = 2u8
+        best_cost = cost_up
     }
-    dst.push(best)
-    if best == 0u8 {
-        dst.push_bytes(cur)
+    if cost_paeth < best_cost {
+        best = 4u8
+    }
+    std.buf.set<u8>(mut dst, dst_off, best)
+    let winner = if best == 0u8 {
+        cur
     } else if best == 1u8 {
-        for i in 0..n {
-            let a = if i >= PNG16_BPP { cur[i - PNG16_BPP] } else { 0u8 }
-            dst.push(cur[i].wrapping_sub(a))
-        }
+        std.buf.slice<u8>(sub_buf, 0, n)
     } else if best == 2u8 {
-        for i in 0..n {
-            dst.push(cur[i].wrapping_sub(prev[i]))
-        }
+        std.buf.slice<u8>(up_buf, 0, n)
     } else {
-        for i in 0..n {
-            let a = if i >= PNG16_BPP { cur[i - PNG16_BPP] } else { 0u8 }
-            let b = prev[i]
-            let c = if i >= PNG16_BPP { prev[i - PNG16_BPP] } else { 0u8 }
-            dst.push(cur[i].wrapping_sub(paeth_sample(a, b, c)))
-        }
+        std.buf.slice<u8>(paeth_buf, 0, n)
     }
+    std.buf.copy_from_slice<u8>(mut dst, dst_off + 1u64, winner, 0, n)
 }
 
-/// Encodes tightly packed straight-alpha 16-bit RGBA samples (`w * h * 4` `u16` values)
-/// as a lossless non-interlaced PNG (`bit_depth = 16`, `color_type = 6`, big-endian samples).
-priv fn encode_png_rgba16(w: u32, h: u32, rgba: [u16]) -> Vec<u8> fails { Error } {
+/// Validates 16-bit RGBA PNG dimensions and returns `(row_bytes, raw_len, filtered_len)`.
+priv fn validate_rgba16_dims(w: u32, h: u32) -> (u64, u64, u64) fails { Error } {
     if w == 0u32 || h == 0u32 || w > PNG16_MAX_DIM || h > PNG16_MAX_DIM {
         fail err(ErrorKind.Io, "16-bit PNG requires dimensions in 1..=${PNG16_MAX_DIM} (got ${w}x${h})")
     }
@@ -111,34 +299,16 @@ priv fn encode_png_rgba16(w: u32, h: u32, rgba: [u16]) -> Vec<u8> fails { Error 
     if pixels > std.u64.MAX / PNG16_BPP {
         fail err(ErrorKind.Io, "16-bit PNG dimensions overflow byte count (${w}x${h})")
     }
-    let expected_samples = pixels * 4u64
-    if rgba.len() != expected_samples {
-        fail err(ErrorKind.Io, "16-bit PNG expected $expected_samples RGBA16 samples for ${w}x${h}, got ${rgba.len()}")
-    }
-    let row_samples = wu * 4u64
     let row_bytes = wu * PNG16_BPP
     if hu > std.u64.MAX / (row_bytes + 1u64) {
         fail err(ErrorKind.Io, "16-bit PNG scanline buffer overflows (${w}x${h})")
     }
-    let filtered: Vec<u8> = Vec.with_capacity(hu * (row_bytes + 1u64))
-    let cur: Vec<u8> = Vec.filled(row_bytes, 0u8)
-    let prev: Vec<u8> = Vec.filled(row_bytes, 0u8)
-    for y in 0..hu {
-        let base = y * row_samples
-        for i in 0..row_samples {
-            let s = rgba[base + i]
-            cur[i * 2u64] = (s >> 8).to_u8()
-            cur[i * 2u64 + 1u64] = (s & 0xFFu16).to_u8()
-        }
-        append_filtered_rgba16_row(mut filtered, cur.view_of(), prev.view_of(), y > 0)
-        for i in 0..row_bytes { prev[i] = cur[i] }
-    }
+    (row_bytes, pixels * PNG16_BPP, hu * (row_bytes + 1u64))
+}
 
-    let z = std.compress.deflate.deflate_zlib_level(filtered.view_of(), PNG16_DEFLATE_LEVEL)
-    let out: Vec<u8> = Vec.with_capacity(8u64 + 25u64 + 12u64 + z.len() + 12u64)
+priv fn append_png16_header(mut out: Vec<u8>, w: u32, h: u32) {
     let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
     out.push_bytes(sig)
-
     let ihdr: [u8; 13] = [
         ((w >> 24) & 0xFFu32).to_u8(), ((w >> 16) & 0xFFu32).to_u8(),
         ((w >> 8) & 0xFFu32).to_u8(), (w & 0xFFu32).to_u8(),
@@ -147,24 +317,114 @@ priv fn encode_png_rgba16(w: u32, h: u32, rgba: [u16]) -> Vec<u8> fails { Error 
         16u8, 6u8, 0u8, 0u8, 0u8,
     ]
     append_png_chunk(mut out, [73u8, 72u8, 68u8, 82u8], ihdr)
+}
 
-    let zlen = z.len()
+/// Compresses `filtered` scanlines directly after the PNG/IHDR/IDAT header to avoid a second
+/// full-size compressed buffer copy whenever the zlib stream fits in a single `IDAT` chunk.
+priv fn finish_png_rgba16(w: u32, h: u32, filtered: [u8]) -> Vec<u8> {
+    // Reserve header + input size + trailer so typical 16-bit stills (often > 50% of filtered
+    // size) do not trigger a mid-stream doubling realloc; untouched pages stay unfaulted.
+    let init_cap = if filtered.len() <= std.u64.MAX - 128u64 { filtered.len() + 128u64 } else { 64u64 }
+    let out: Vec<u8> = Vec.with_capacity(init_cap)
+    append_png16_header(mut out, w, h)
+    let idat_len_off = out.len()
+    write_be32_word(mut out, 0u32)
+    let idat_tag_off = out.len()
+    let idat_tag: [u8; 4] = [73u8, 68u8, 65u8, 84u8]
+    out.push_bytes(idat_tag)
+    let idat_data_off = out.len()
+    let zlen = std.compress.deflate.deflate_zlib_level_into(filtered, PNG16_DEFLATE_LEVEL, mut out)
+    let empty: [u8; 0] = []
+    if zlen <= PNG16_MAX_CHUNK {
+        let len_u32 = zlen.to_u32()
+        out[idat_len_off] = ((len_u32 >> 24) & 0xFFu32).to_u8()
+        out[idat_len_off + 1u64] = ((len_u32 >> 16) & 0xFFu32).to_u8()
+        out[idat_len_off + 2u64] = ((len_u32 >> 8) & 0xFFu32).to_u8()
+        out[idat_len_off + 3u64] = (len_u32 & 0xFFu32).to_u8()
+        let crc = std.hash.crc32_from(0u32, out.view_of()[idat_tag_off..idat_data_off + zlen])
+        write_be32_word(mut out, crc)
+        append_png_chunk(mut out, [73u8, 69u8, 78u8, 68u8], empty)
+        return out
+    }
+    let chunks = (zlen + PNG16_MAX_CHUNK - 1u64) / PNG16_MAX_CHUNK
+    let split: Vec<u8> = Vec.with_capacity(8u64 + 25u64 + chunks * 12u64 + zlen + 12u64)
+    append_png16_header(mut split, w, h)
+    let z = out.view_of()[idat_data_off..idat_data_off + zlen]
     let pos: u64 = 0
     while pos < zlen {
         let end = std.num.min<u64>(pos + PNG16_MAX_CHUNK, zlen)
-        append_png_chunk(mut out, [73u8, 68u8, 65u8, 84u8], z.view_of()[pos..end])
+        append_png_chunk(mut split, idat_tag, z[pos..end])
         pos = end
     }
-
-    let empty: [u8; 0] = []
-    append_png_chunk(mut out, [73u8, 69u8, 78u8, 68u8], empty)
-    out
+    append_png_chunk(mut split, [73u8, 69u8, 78u8, 68u8], empty)
+    split
 }
 
-/// Writes tightly packed straight-alpha 16-bit RGBA samples (`w * h * 4` `u16` values)
-/// atomically to a 16-bit RGBA PNG at `out_path`.
-priv fn write_rgba16_png(rgba: [u16], w: u32, h: u32, out_path: str) needs { std.sys.Fs } fails { Error } {
-    let bytes = encode_png_rgba16(w, h, rgba)?
+/// Encodes tightly packed straight-alpha 16-bit RGBA samples (`w * h * 4` `u16` values)
+/// as a lossless non-interlaced PNG (`bit_depth = 16`, `color_type = 6`, big-endian samples).
+priv fn encode_png_rgba16(w: u32, h: u32, rgba: [u16]) -> Vec<u8> fails { Error } {
+    let (row_bytes, raw_len, filtered_len) = validate_rgba16_dims(w, h)?
+    let expected_samples = raw_len / 2u64
+    if rgba.len() != expected_samples {
+        fail err(ErrorKind.Io, "16-bit PNG expected $expected_samples RGBA16 samples for ${w}x${h}, got ${rgba.len()}")
+    }
+    let hu = h.to_u64()
+    let row_samples = w.to_u64() * 4u64
+    let stride = row_bytes + 1u64
+    let filtered = std.buf.filled<u8>(filtered_len, 0u8)
+    let sc = new_filter_row_scratch(row_bytes)
+    for y in 0..hu {
+        let base = y * row_samples
+        let cur_sl = std.buf.slice_mut<u8>(mut sc.cur, 0, row_bytes)
+        for i in 0..row_samples {
+            let s = rgba[base + i]
+            cur_sl[i * 2u64] = (s >> 8).to_u8()
+            cur_sl[i * 2u64 + 1u64] = (s & 0xFFu16).to_u8()
+        }
+        let cur_ro = std.buf.slice<u8>(sc.cur, 0, row_bytes)
+        if y == 0u64 {
+            filter_rgba16_first_row(mut filtered, 0u64, cur_ro, mut sc.sub_row)
+        } else {
+            let prev_ro = std.buf.slice<u8>(sc.prev, 0, row_bytes)
+            filter_rgba16_next_row(mut filtered, y * stride, cur_ro, prev_ro, mut sc.sub_row, mut sc.up_row, mut sc.paeth_row)
+        }
+        std.mem.swap(mut sc.cur, mut sc.prev)
+    }
+    finish_png_rgba16(w, h, std.buf.slice<u8>(filtered, 0, filtered_len))
+}
+
+/// Filters tightly packed little-endian RGBA16 bytes stored in `raw[0..w*h*8]` backwards in place
+/// into `raw[0..h*(w*8+1)]` and returns the encoded 16-bit PNG, releasing `raw` before returning.
+priv fn encode_png_rgba16_le_in_place(move raw: buf<u8>, w: u32, h: u32) -> Vec<u8> fails { Error } {
+    let (row_bytes, _raw_len, filtered_len) = validate_rgba16_dims(w, h)?
+    if std.buf.len<u8>(raw) != filtered_len {
+        fail err(ErrorKind.Io, "16-bit PNG expected $filtered_len staging bytes for ${w}x${h}, got ${std.buf.len<u8>(raw)}")
+    }
+    let hu = h.to_u64()
+    let stride = row_bytes + 1u64
+    let sc = new_filter_row_scratch(row_bytes)
+    let y = hu - 1u64
+    let last_src = std.buf.slice<u8>(raw, y * row_bytes, (y + 1u64) * row_bytes)
+    let cur_init = std.buf.slice_mut<u8>(mut sc.cur, 0, row_bytes)
+    swap_rgba16_le_to_be(last_src, mut cur_init)
+    // Writing filtered row `y` at `y * (row_bytes + 1)` never touches unread input rows `0..y`,
+    // which all end at or before `y * row_bytes <= y * (row_bytes + 1)`.
+    while y > 0u64 {
+        let prev_src = std.buf.slice<u8>(raw, (y - 1u64) * row_bytes, y * row_bytes)
+        let prev_sl = std.buf.slice_mut<u8>(mut sc.prev, 0, row_bytes)
+        swap_rgba16_le_to_be(prev_src, mut prev_sl)
+        let cur_ro = std.buf.slice<u8>(sc.cur, 0, row_bytes)
+        let prev_ro = std.buf.slice<u8>(sc.prev, 0, row_bytes)
+        filter_rgba16_next_row(mut raw, y * stride, cur_ro, prev_ro, mut sc.sub_row, mut sc.up_row, mut sc.paeth_row)
+        std.mem.swap(mut sc.cur, mut sc.prev)
+        y -= 1u64
+    }
+    let row0_ro = std.buf.slice<u8>(sc.cur, 0, row_bytes)
+    filter_rgba16_first_row(mut raw, 0u64, row0_ro, mut sc.sub_row)
+    finish_png_rgba16(w, h, std.buf.slice<u8>(raw, 0, filtered_len))
+}
+
+priv fn write_staged_png_bytes(bytes: Vec<u8>, out_path: str) needs { std.sys.Fs } fails { Error } {
     let tmp = staged_png_path(out_path, "16-bit PNG")?
     let saved = try {
         std.sys.Fs.write(tmp, bytes)?
@@ -173,4 +433,19 @@ priv fn write_rgba16_png(rgba: [u16], w: u32, h: u32, out_path: str) needs { std
         std.sys.IoError { .. } => false
     }
     publish_staged_png(saved, tmp, out_path, "16-bit PNG")?
+}
+
+/// Writes tightly packed straight-alpha 16-bit RGBA samples (`w * h * 4` `u16` values)
+/// atomically to a 16-bit RGBA PNG at `out_path`.
+priv fn write_rgba16_png(rgba: [u16], w: u32, h: u32, out_path: str) needs { std.sys.Fs } fails { Error } {
+    let bytes = encode_png_rgba16(w, h, rgba)?
+    write_staged_png_bytes(bytes, out_path)?
+}
+
+/// Encodes little-endian straight-alpha RGBA16 bytes from `raw[0..w*h*8]` in place (using the
+/// `h` trailing bytes of `raw` for PNG filter tags) and writes the 16-bit PNG atomically.
+priv fn write_rgba16_le_png_in_place(move raw: buf<u8>, w: u32, h: u32, out_path: str)
+    needs { std.sys.Fs } fails { Error } {
+    let bytes = encode_png_rgba16_le_in_place(move raw, w, h)?
+    write_staged_png_bytes(bytes, out_path)?
 }
