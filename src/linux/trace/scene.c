@@ -158,9 +158,11 @@ bool pt_material_validate(const Material *m, char *reason, size_t cap) {
   float kind=m->finish.w;
   if (!integer(kind,BS_DRAW_KIND_MIN,BS_DRAW_KIND_MAX))
     return mat_fail(reason,cap,"kind=%g out of integer [%d, %d]",kind,BS_DRAW_KIND_MIN,BS_DRAW_KIND_MAX);
-  // Do not interpret a packed mask as a normal scale or a scattering rate.
-  if (fabsf(m->pbr.w)!=1)
-    return mat_fail(reason,cap,"alpha_map and holdout require MetalRT");
+  float alpha_bind=pt_alpha_binding(m);
+  if (!integer(alpha_bind,0,9*4096-1))
+    return mat_fail(reason,cap,"invalid alpha_map binding");
+  if (alpha_bind && !(m->optic.w>=0 && m->optic.w<=1))
+    return mat_fail(reason,cap,"alpha_cutoff=%g out of [0, 1]",m->optic.w);
   if (!integer(m->close_y.w,0,5))
     return mat_fail(reason,cap,"reflection_set=%g out of integer [0, 5]",m->close_y.w);
   if (kind==BS_DRAW_CRYO) return mat_fail(reason,cap,"Scene3D cryo fields require the Metal backend");
@@ -577,6 +579,8 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     }
     if (kind==BS_DRAW_REGOLITH && m->medium.w<=1) w->orbit=o;
     if (kind==BS_DRAW_PLUME) w->pilot=m;
+    w->alpha|=pt_alpha_binding(m)!=0.f;
+    w->holdout|=pt_is_holdout(m);
     w->glass|=m->medium.w>1;
     if (o->ext && o->ext->dielectric_priority>0u) {
       w->nested_prio=true;
@@ -611,13 +615,23 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     }
   }
   if (sp_clouds) pt_spheres_attach(w,s,&sweep);
+  if (!w->nested_prio && w->glass) {
+    uint32_t solid_diel=0;
+    for (uint32_t j=0;j<count+sp_clouds;j++) {
+      const Object *o=w->objects+j;
+      if (o->mask && o->m.finish.w!=BS_DRAW_PANE && o->m.medium.w>1.f && o->m.media.w==0.f && ++solid_diel>=2u) {
+        w->nested_prio=true;
+        break;
+      }
+    }
+  }
   if (s->mat_ext || s->mediums) {
     const char *merr=pt_mediums_attach(w,s);
     if (merr) { free(boxes); return merr; }
   }
   if (w->glass && c[BS_CAM_OPAQUE_SPP] && c[BS_CAM_OPAQUE_SPP]<c[BS_CAM_SPP] && !c[BS_CAM_HISTORY_COUNT])
     w->pilots=sweep ? 2 : 1;
-  if (!w->stellar || sp_clouds || w->mediums || count!=w->light_count+1 || c[BS_CAM_HISTORY_COUNT] || c[BS_CAM_OPAQUE_SPP] ||
+  if (!w->stellar || sp_clouds || w->mediums || w->alpha || w->holdout || count!=w->light_count+1 || c[BS_CAM_HISTORY_COUNT] || c[BS_CAM_OPAQUE_SPP] ||
       c[BS_CAM_ADAPTIVE_ERROR] || c[BS_CAM_DENOISE_PASSES] || c[BS_CAM_BOUNCES]!=1 ||
       c[BS_CAM_AIR_SIGMA_S] || c[BS_CAM_AIR_SIGMA_A] || c[BS_CAM_PHOTONS] || c[BS_CAM_FIREFLY_LIMIT])
     w->orbit=NULL;

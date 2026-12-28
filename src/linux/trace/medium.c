@@ -371,6 +371,7 @@ static Box exact_mesh_bounds(const Bank *bank, uint32_t mesh_id) {
 
 static bool is_analytic_null_box(const Object *o, const Bank *bank, V bmin, V bmax) {
   const BsMatExt *ext = o->ext;
+  if (pt_is_holdout(&o->m) || pt_alpha_binding(&o->m) != 0.f) return false;
   if (ext->dielectric_priority != 0u || ext->matte_group != 0u) return false;
   if ((((uint32_t)o->m.origin.w >> 1u) & 255u) != 0u) return false;
   const Span sp = bank->meshes[o->mesh].span;
@@ -442,7 +443,7 @@ const char *pt_mediums_attach(World *w, const Scene *s) {
       const Object *o = &w->objects[i];
       if (o->m.finish.w != BS_DRAW_INSTANCE || !o->ext || !o->ext->medium_id) continue;
       const bool overrides_shell = o->m.medium.w != 1.f &&
-          (peak(o->m.medium.xyz) > 0.f || o->m.optic.w > 0.f || peak(o->m.scatter.xyz) > 0.f ||
+          (peak(o->m.medium.xyz) > 0.f || pt_scatter_rate(&o->m) > 0.f || peak(o->m.scatter.xyz) > 0.f ||
            (!o->m.pbr.y && peak(o->m.emit.xyz) > 0.f) ||
            o->m.base.x != 1.f || o->m.base.y != 1.f || o->m.base.z != 1.f);
       if (o->ext->dielectric_priority > 0u || overrides_shell) { active = true; break; }

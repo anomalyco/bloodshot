@@ -52,8 +52,11 @@ static inline __attribute__((always_inline)) V path(
   float fog_dist=0.f,fog_op=0.f;
   const Material *inside=NULL;
   PtMediumStack media={0}; unsigned thin_cross=0,sheer_skip=0,med_scatters=0;
-  float last_dist=0.f,sheer_z=0.f;
-  bool receiver=false,caustic=false,fog_path=true;
+  float last_dist=0.f,sheer_z=0.f,apparent=0.f;
+  V guide_tint=rgb(1.f);
+  bool receiver=false,caustic=false,fog_path=true,keep_glass_n=false;
+  bool guide_chain=!simple && e->guide && !c[BS_CAM_DENOISE_PASSES] && !c[BS_CAM_HISTORY_COUNT];
+  if (w->alpha) pt_set_coverage_key(hash32(n.seed+n.sample*0x85ebca6bu));
   unsigned limit=simple ? 1 : (unsigned)c[BS_CAM_BOUNCES];
   if (!simple && w->med_tlas_nulls) {
     media=pt_init_null_media(w,r.o,mask,time);
@@ -61,7 +64,8 @@ static inline __attribute__((always_inline)) V path(
     if (top>=0) inside=&w->objects[top].m;
   }
   PtMedPath mp={&r,&mask,&weight,&sum,&width,&spread,&min_alpha,&last_gloss,&pdf,&last_dist,
-                &fire_share,&last_lt_pos,&last_lt_n,&receiver,&caustic,&fog_path,&med_scatters,&limit};
+                &fire_share,&last_lt_pos,&last_lt_n,&receiver,&caustic,&fog_path,&guide_chain,
+                &med_scatters,&limit,&fog_op,eye,0.f,false};
   for (unsigned depth=0;depth<=limit;depth++) {
     bool terminal=depth==limit;
     unsigned key=depth*BounceDims;
@@ -79,12 +83,15 @@ static inline __attribute__((always_inline)) V path(
       if (eye && !depth) eye->volume+=sum-before;
     }
     if (!simple && !inside && haze(c)) weight*=pt_air(c,r.o,r.d,h.t,hash32(n.seed+n.sample*53+key));
-    if (w->panes || w->mists)
-      h=pt_panes(w,h,&r,time,n,depth,spread,&mask,&weight,&sum,&pdf,fire_share,!inside,fog_dist,fog_op,
-                 (eye && !depth) ? &eye->volume : NULL);
-    if (!simple && w->med_tlas_nulls && found(h)) pt_resolve_null_medium_hit(w,r,mask,time,&h);
     bool first_surf=depth==sheer_skip;
+    bool hazy=w->fog0.x>0.f && first_surf;
+    if (w->panes || w->mists)
+      h=pt_panes(w,h,&r,time,n,depth,spread,&mask,&weight,&sum,&pdf,fire_share,!inside,
+                 hazy ? sheer_z : fog_dist,fog_op,(eye && !depth) ? &eye->volume : NULL);
+    if (!simple && w->med_tlas_nulls && found(h)) pt_resolve_null_medium_hit(w,r,mask,time,&h);
     if (first_surf && mask==Indirect) { g->id=PaneImage; last_gloss=rgb(1); }
+    if (mask!=Primary) guide_chain=false;
+    mp.gone=sheer_z; mp.hazy=hazy;
     if (!simple && w->med_analytic && !inside) {
       int act=pt_walk_analytic_media(w,found(h) ? h.t : INFINITY,time,n,key,fg,first_surf,terminal,&mp);
       if (act==1) continue;
@@ -99,22 +106,11 @@ static inline __attribute__((always_inline)) V path(
     }
     const Object *o=w->objects+h.id;
     const Material *m=&o->m;
+    if (guide_chain) apparent+=h.t/(inside ? inside->medium.w : 1.f);
     if (first_surf) {
       if (g->id!=PaneImage) g->id=h.id;
       g->z=(sheer_z+h.t)*dot(r.d,lens.fwd);
     } else if (depth==sheer_skip+1) g->second=h.t;
-    if (!terminal && fog_path && !inside && w->fog0.x>0.f) {
-      float step_op=0.f;
-      V fog_in=pt_fog(w,r.o,r.d,h.t,fog_dist,fog_op,&step_op);
-      if (step_op>0.f) {
-        V add=weight*(step_op*fog_in);
-        sum+=add;
-        weight*=1.f-step_op;
-        if (eye && first_surf && mask==Primary) { eye->volume+=add; eye->transmittance*=1.f-step_op; }
-        fog_op=lo(w->fog1.w,fog_op+(1.f-fog_op)*step_op);
-      }
-      fog_dist+=h.t;
-    }
     if (inside) {
       int32_t top=(!simple && w->mediums) ? pt_medium_top(&media) : -1;
       const BsMedium3D *hm=top>=0 ? pt_medium_of_obj(w,&w->objects[top]) : NULL;
@@ -126,8 +122,15 @@ static inline __attribute__((always_inline)) V path(
         if (act==2) break;
       } else if (pt_step_medium(inside,h.t,terminal,n,key,fg,&r,&weight,&sum,&width,&spread,
                                 &min_alpha,&last_gloss,&receiver,&fog_path,&pdf,
-                                &last_lt_pos,&last_lt_n,&mask))
+                                &last_lt_pos,&last_lt_n,&mask)) {
+        guide_chain=false;
         continue;
+      } else if (guide_chain && peak(inside->medium.xyz)>0.f)
+        guide_tint*=exp3(-inside->medium.xyz*h.t);
+    }
+    if (w->holdout && first_surf && mask==Primary && pt_is_holdout(m)) {
+      sum+=weight*pt_holdout_backing(w,m,h,r,lens,time,width+spread*h.t,bg,weight,eye);
+      break;
     }
     if (!simple && w->med_tlas_nulls && !pt_is_sphere_hit(w,h.id) && o->null_med) {
       if (first_surf) { if (g->id!=PaneImage) g->id=UINT32_MAX; ++sheer_skip; sheer_z+=h.t; }
@@ -136,6 +139,13 @@ static inline __attribute__((always_inline)) V path(
       r=pt_cross_null_medium(w,h,r,mask,time,&media,&inside);
       if (thin_cross<16u) { ++thin_cross; ++limit; }
       continue;
+    }
+    if (hazy) {
+      pt_fog_veil(w,r,sheer_z,h.t,0.f,mask==Primary,&weight,&sum,&fog_op,eye);
+      fog_dist=sheer_z+h.t;
+    } else if (!terminal && fog_path && !inside && w->fog0.x>0.f) {
+      pt_fog_veil(w,r,0.f,h.t,fog_dist,false,&weight,&sum,&fog_op,NULL);
+      fog_dist+=h.t;
     }
     // Angle-dependent unscattered sheer-cloth gap transmission T_delta(theta, phi).
     if (!simple && w->panes && m->finish.w==0 && m->medium.w<=1.f && !pt_is_sphere_hit(w,h.id) &&
@@ -252,8 +262,13 @@ static inline __attribute__((always_inline)) V path(
         : (inside || residual<clear));
     if (o->ext && (o->ext->weather_flags&BS_WEATHER_AO) && depth<2u && !solid && s.strand.y==0.f)
       pt_weather_ao(w,o->ext,&s,time,n,key,depth);
-    if (first_surf) {
-      g->normal=s.frame.z; g->local=s.local;
+    bool glass_bumped=false;
+    bool smooth_cover=guide_chain && pt_guide_smooth_cover(w,o,&s,hit_eb,solid && clear>=1.f,&glass_bumped);
+    if (first_surf || (guide_chain && !smooth_cover)) {
+      if (!keep_glass_n) g->normal=s.frame.z;
+      if (first_surf && glass_bumped) keep_glass_n=true;
+      g->local=s.local;
+      if (!first_surf) { g->z=apparent; if (g->id!=PaneImage) g->id=h.id; }
       if (glass) g->tint=rgb(1);
       else {
         V ga=s.base;
@@ -266,10 +281,11 @@ static inline __attribute__((always_inline)) V path(
           }
         }
         if (o->ext && o->ext->weave_warp && peak(s.swatch)>0.f) ga*=s.swatch;
+        if (!first_surf && guide_chain) ga*=guide_tint;
         g->tint=vmax(ga,rgb(.002f));
       }
       g->rough=glass ? -.5f : s.rough;
-      if (m->finish.w==0 && m->lamp.x>0) {
+      if (first_surf && m->finish.w==0 && m->lamp.x>0) {
         V ink=m->cone.xyz;
         if (m->maps.x) ink*=s.base/vmax(m->base.xyz,rgb(1.e-5f));
         sum+=negative(ink)*(m->lamp.x/hi(1.e-5f,c[BS_CAM_EXPOSURE]));
@@ -277,13 +293,16 @@ static inline __attribute__((always_inline)) V path(
         weight*=1-m->lamp.x;
       }
     }
+    if (!smooth_cover) guide_chain=false;
     // A transmission keeps the incoming mask, including on the way out.
     uint32_t bounce=reflection_mask(m);
     if (glass) {
-      if (!pt_step_glass(w,o,&s,h.id,hit_prio,hit_eb,eff_ior,time,n,key,depth,limit,bounce,
+      bool guide_skip=false;
+      if (!pt_step_glass(w,o,&s,h.id,hit_prio,hit_eb,eff_ior,time,n,key,depth,&thin_cross,&limit,bounce,
                          width,fg,&media,&inside,&r,&weight,&sum,&lambda,&spread,&min_alpha,
-                         &mask,&last_gloss,&receiver,&caustic,&pdf))
+                         &mask,&last_gloss,&receiver,&caustic,&pdf,&guide_chain,&guide_skip))
         break;
+      if (guide_skip) g->id=PaneImage;
       continue;
     }
     if (clear>0) residual=(residual-clear)/(1-clear);
@@ -395,6 +414,7 @@ static unsigned budget(const Exposure *e,unsigned x,unsigned y) {
   const World *w=e->world;
   unsigned full=w->c[BS_CAM_SPP],cap=w->c[BS_CAM_OPAQUE_SPP];
   if (!cap || cap>=full) return full;
+  if (w->alpha) pt_set_coverage_key(hash32(y*e->width+x+(uint32_t)w->c[BS_CAM_SAMPLE_TICK]*0x9e3779b9u));
   for (unsigned i=0;i<w->pilots;i++) {
     float t=w->pilots==1 ? .5f : .125f+i*.75f;
     Lens l=w->c[BS_CAM_CLOSE_TAN_HALF_FOV] ? pt_lens(w->c,t) : e->lens;

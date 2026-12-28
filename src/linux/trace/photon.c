@@ -120,13 +120,14 @@ static void trace_photon(Focus *f,unsigned id,unsigned key,float time,float spre
   bool through=false;
   float lambda=0.f;
   for (unsigned depth=0,limit=12,skips=0;depth<limit && peak(flux)>0;depth++) {
+    if (w->alpha) pt_set_coverage_key(key+depth*0x1323u);
     Hit h=pt_hit(w,ray,time,NearestShadow,0,FLT_MAX);
     if (!found(h)) return;
     const Object *o=w->objects+h.id;
     const Material *m=&o->m;
     if (m->finish.w>0) return;
     if (inside) {
-      V ss=(inside->scatter.x==inside->scatter.y && inside->scatter.y==inside->scatter.z) ? rgb(inside->optic.w) : inside->scatter.xyz;
+      V ss=(inside->scatter.x==inside->scatter.y && inside->scatter.y==inside->scatter.z) ? rgb(pt_scatter_rate(inside)) : inside->scatter.xyz;
       flux*=exp3(-(inside->medium.xyz+ss)*h.t);
     }
     else if (haze(w->c)) flux*=pt_air(w->c,ray.o,ray.d,h.t,key+541*depth);

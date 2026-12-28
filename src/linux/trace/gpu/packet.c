@@ -77,6 +77,8 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   const Bank *bank=w->bank;
   if (w->spheres) return "Scene3D SphereCloud3D is unsupported on wgpu";
   if (w->mediums) return "Scene3D Medium3D is unsupported on wgpu";
+  if (w->alpha) return "Scene3D alpha_map is unsupported on wgpu";
+  if (w->holdout) return "Scene3D holdout is unsupported on wgpu";
   for (unsigned j=0;j<w->count;j++)
     if (mat_ext_active(w->objects[j].ext)) return "Scene3D MatExt is unsupported on wgpu";
   if (e->width>65535*8) return "Scene3D width exceeds wgpu dispatch limit";

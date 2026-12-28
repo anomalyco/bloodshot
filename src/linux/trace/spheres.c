@@ -466,6 +466,7 @@ void pt_spheres_attach(World *w, const Scene *s, bool *sweep) {
     o->mask = sp->clouds[c].mask;
     o->moves = false;
     w->glass |= o->m.medium.w > 1.f;
+    w->holdout |= pt_is_holdout(&o->m);
     if (o->ext && o->ext->dielectric_priority > 0u) {
       w->nested_prio = true;
       if (o->m.medium.w == 1.f && o->m.media.w == 0.f) w->glass = true;

@@ -411,7 +411,8 @@ const char *pt_bind(Maps *maps,const Material *m,bool current) {
     const char *e=bind(maps,m->values[slots[i]],i<2,current);
     if (e) return e;
   }
-  return NULL;
+  float ab=pt_alpha_binding(m);
+  return ab!=0.f ? bind(maps,ab,false,current) : NULL;
 }
 const char *pt_bind_ref(Maps *maps,uint32_t mask_ref) {
   if (!mask_ref) return NULL;
