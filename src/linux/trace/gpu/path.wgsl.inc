@@ -418,11 +418,11 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
             let contact=Ray(offset(s.point,s.geometric),dir);
             if(intersect(contact,time,2u,cam.contactRange).id!=none) {l.kd*=1.-cam.contactLoss;}
         }
-        if(hasSkin && (m.closeZ.w>0. || any(m.media.xyz>vec3f(0))) && s.front) {
+        if(hasSkin && (m.closeZ.w>0. || any(m.media.xyz>vec3f(0))) && s.front && s.metal<1.) {
             let salt=n.seed+key+0x9e3779b9u*n.sample;
             if(random01(salt^0xdd9d2471u)<s.tissue.x) {
                 let fuzzRefl=hasFuzz && l.pf>0.;
-                let spec=select(select(0.,clamp(l.ps+l.pc,.25,.6),peak(l.f0)>0. || l.coat>0.),
+                let spec=select(select(0.,clamp(l.ps+l.pc,.25,.6),peak(l.f0)>0. || l.ps>0. || l.coat>0.),
                                 clamp(l.ps+l.pc+l.pf,.25,.9),fuzzRefl);
                 if(random01(salt^0x77ee963fu)<spec) {
                     l.kd=vec3f(0);
@@ -442,7 +442,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                     if(rw) {
                         if(!(peak(gain)>0.)) {break;}
                         // Random-walk SSS already includes mapped pigment via single-scattering albedo.
-                        l.kd=vec3f(s.ao);
+                        l.kd=vec3f(s.ao*(1.-s.metal));
                         l.diffuseRough=0.;
                     }
                     if(hasFuzz && l.fuzzWeight>0.) {

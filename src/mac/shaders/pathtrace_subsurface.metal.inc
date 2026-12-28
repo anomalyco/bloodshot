@@ -282,7 +282,7 @@ SkinPoint tissue_sample(World scene, device const Object &o, device const Vertex
 // layer (1 - w_fuzz * E_fuzz(wo)). Bit-identical when fuzz is absent.
 inline float tissue_surface_prob(Lobes m) {
     if (has_fuzz && m.pf > 0.f) return clamp(m.ps + m.pc + m.pf, .25f, .9f);
-    return (peak(m.f0) > 0 || m.coat > 0) ? clamp(m.ps + m.pc, .25f, .6f) : 0.f;
+    return (peak(m.f0) > 0 || m.ps > 0 || m.coat > 0) ? clamp(m.ps + m.pc, .25f, .6f) : 0.f;
 }
 inline void tissue_keep_surface(thread Lobes &m) {
     m.kd = 0;

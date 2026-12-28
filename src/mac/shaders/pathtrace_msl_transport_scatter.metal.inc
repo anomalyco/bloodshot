@@ -383,7 +383,7 @@
             float3 d=axis*disk.x+cross(n0,axis)*disk.y+n0*sqrt(1-u.y);
             if (occluded(scene,origin,d,localLight.x,time)) m.kd*=1-localLight.y;
         }
-        if (has_subsurface && (o.closeZ.w>0 || any(o.media.xyz>0)) && surf.entering &&
+        if (has_subsurface && (o.closeZ.w>0 || any(o.media.xyz>0)) && surf.entering && surf.metallic<1.f &&
             surf.tissue.x>uniform01(randomKey^0xdd9d2471u)) {
             // Condition both NEE and BSDF sampling on the same event. The
             // original hit still owns the guide, all gloss and all pigment.
@@ -399,7 +399,7 @@
                 if (o.lamp.z<=-1.f) {
                     if (all(gain==0.f)) break;
                     // Random-walk SSS already includes mapped pigment via single-scattering albedo.
-                    m.kd=float3(surf.ao);
+                    m.kd=float3(surf.ao*(1.f-surf.metallic));
                     m.diffuseRough=0.f;
                 }
                 if (has_fuzz && m.fuzzWeight>0.f) {

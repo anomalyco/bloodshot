@@ -64,12 +64,8 @@ bool bs_material_validate(const BsObject *o, char *reason, size_t cap) {
                 "subsurface cannot combine with full dielectric transmission (ior=%g, transmission=%g)", o->medium.w, o->lamp.w);
         if (o->lamp.z > 0)
             return bs_mat_fail(reason, cap, "subsurface cannot combine with diffuse_transmission");
-        if (o->emit.w > 0)
+        if (o->emit.w >= 1.0f && !(o->pbr.x > 0) && !(o->pbr.z > 0))
             return bs_mat_fail(reason, cap, "subsurface cannot combine with metallic=%g", o->emit.w);
-        if (o->pbr.x > 0)
-            return bs_mat_fail(reason, cap, "subsurface cannot combine with metallic_roughness_map");
-        if (o->pbr.z > 0)
-            return bs_mat_fail(reason, cap, "subsurface cannot combine with metallic_map");
         if (o->x.w > 0)
             return bs_mat_fail(reason, cap, "subsurface cannot combine with wetness=%g", o->x.w);
     }

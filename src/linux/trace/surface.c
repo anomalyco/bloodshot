@@ -539,9 +539,9 @@ static bool receiver(const World *w,unsigned id,V start,V axis,float reach,float
 V pt_diffuse(const World *w,unsigned id,float time,float width,Net n,unsigned key,
              Surface *s,Lobes *l) {
   unsigned salt=n.seed+key+0x9e3779b9u*n.sample;
-  if (uniform(salt^0xdd9d2471u)>=s->tissue.x) return rgb(1);
+  if (s->metal>=1.f || uniform(salt^0xdd9d2471u)>=s->tissue.x) return rgb(1);
   float spec=l->pf>0.f ? bound(l->ps+l->pc+l->pf,.25f,.9f)
-                       : ((peak(l->f0)>0 || l->coat>0) ? bound(l->ps+l->pc,.25f,.6f) : 0);
+                       : ((peak(l->f0)>0 || l->ps>0 || l->coat>0) ? bound(l->ps+l->pc,.25f,.6f) : 0);
   if (uniform(salt^0x77ee963fu)<spec) {
     l->kd=rgb(0);
     if (l->pf>0.f) {
@@ -573,7 +573,7 @@ V pt_diffuse(const World *w,unsigned id,float time,float width,Net n,unsigned ke
     SkinPoint at=tissue_random_walk(w,id,s,d,g,time,width,u3,&gain);
     if (peak(gain)<=0.f) return rgb(0);
     // Random-walk SSS already includes mapped pigment via single-scattering albedo.
-    l->kd=rgb(s->ao);
+    l->kd=rgb(s->ao*(1.f-s->metal));
     l->diffuse_rough=0.f;
     if (l->fuzz_weight>0.f) {
       gain*=1.f-l->fuzz_weight*l->fuzz_ltc.z;

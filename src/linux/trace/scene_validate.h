@@ -53,12 +53,8 @@ bool pt_material_validate(const Material *m, char *reason, size_t cap) {
           m->medium.w,m->lamp.w);
     if (m->lamp.z>0)
       return mat_fail(reason,cap,"subsurface cannot combine with diffuse_transmission");
-    if (m->emit.w>0)
+    if (m->emit.w>=1.f && !(m->pbr.x>0) && !(m->pbr.z>0))
       return mat_fail(reason,cap,"subsurface cannot combine with metallic=%g",m->emit.w);
-    if (m->pbr.x>0)
-      return mat_fail(reason,cap,"subsurface cannot combine with metallic_roughness_map");
-    if (m->pbr.z>0)
-      return mat_fail(reason,cap,"subsurface cannot combine with metallic_map");
     if (m->x.w>0)
       return mat_fail(reason,cap,"subsurface cannot combine with wetness=%g",m->x.w);
   }
