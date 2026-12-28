@@ -32,7 +32,7 @@ core  <  scene  <  verify  <  host  <  leaf
 |---|---|---|
 | `core` | `src/core/`, `src/core/math/`, `src/core/anim/` | Time (`Fps`, `Span`, `Stagger`), `CompiledTimeline`, `Ease`, springs, `Seq`/`Prop`, `ReelPlan`, `BeatGrid`, linear algebra/L-BFGS-B/rationals, temporal keyframes |
 | | `src/core/color/`, `src/core/noise/`, `src/core/space/` | Color transforms, procedural noise fields, and 3D layer-space transforms |
-| | `src/geometry/mesh/`, `src/geometry/io/`, `src/geometry/sdf/` | Procedural meshes, splines, KD-tree, OBJ/glTF/GLB I/O, and dense/sparse SDF meshing |
+| | `src/geometry/mesh/`, `src/geometry/io/`, `src/geometry/sdf/`, `src/geometry/svg/` | Procedural meshes, splines, KD-tree, OBJ/glTF/GLB I/O, dense/sparse SDF meshing, and reusable SVG path geometry |
 | | `src/shading/materials/`, `src/shading/texture/`, `src/shading/grade/`, `src/shading/stamps/` | `Material3D` and `pkg/materials` adapter, 2D/3D textures, `CinemaGrade`, `ShaderKind`, `Surface`, `InkWater`, and custom shader stamps |
 | | `src/scene/`, `src/scene/assembly/`, `src/scene/camera/` | `Scene3D` and ABI packets, lighting/daylight/IES, budgets, `bloodshot.shot` 3D assembly DSL, and 3D cameras |
 | | `src/character/rig/`, `src/character/solve/`, `src/character/motion/`, `src/character/mesh/`, `src/character/eval/` | 2D/3D rigs, visemes, skeletal solvers, locomotion/dynamics, skinning/BVH, and evaluation benchmarks |

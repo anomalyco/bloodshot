@@ -1,0 +1,404 @@
+/// Deterministic SVG path flattening, compound-contour fill-rule classification,
+/// 2D triangulation, and flat/extruded `Mesh3D` conversion.
+///
+/// Reuses `PolyPt`, `bridge_holes`, `triangulate_ear_clip`, and
+/// `Mesh3D.extrude_polygon` from `src/geometry/mesh/mesh3d_extrude.blood`.
+namespace bloodshot
+
+priv const SVG_MAX_FLATTEN_DEPTH: u32 = 16u32
+priv const SVG_MAX_FLATTEN_POINTS: u64 = 262_144
+
+@derive(Copy)
+priv struct SvgCubicSeg {
+    priv x0: f64, priv y0: f64
+    priv x1: f64, priv y1: f64
+    priv x2: f64, priv y2: f64
+    priv x3: f64, priv y3: f64
+}
+
+priv struct SvgCubicTask {
+    priv seg: SvgCubicSeg
+    priv depth: u32
+}
+
+priv struct SvgRegion {
+    priv outer: Vec<Point2>
+    priv holes: Vec<Vec<Point2>>
+}
+
+priv fn SvgRegion.to_point2(x: f64, y: f64) -> Point2 fails { Error } {
+    let fx = x.to_f32()
+    let fy = y.to_f32()
+    require_svg(std.f32.is_finite(fx) && std.f32.is_finite(fy),
+        "transformed SVG coordinate is non-finite in f32")?
+    Point2 { x: fx, y: fy }
+}
+
+priv fn SvgRegion.push_pt(mut pts: Vec<Point2>, mut total: u64, x: f64, y: f64) fails { Error } {
+    let p = SvgRegion.to_point2(x, y)?
+    if !pts.is_empty() {
+        let prev = pts[pts.len() - 1]
+        if prev.x == p.x && prev.y == p.y { return }
+    }
+    require_svg_budget(total < SVG_MAX_FLATTEN_POINTS,
+        "SVG flattening exceeded ${SVG_MAX_FLATTEN_POINTS} points")?
+    pts.push(p)
+    total += 1
+}
+
+/// Iterative adaptive de Casteljau subdivision bounded by `16 * tol^2` (Wang/Hain
+/// cubic flatness bound) and `SVG_MAX_FLATTEN_DEPTH`.
+priv fn SvgRegion.flatten_cubic(
+    mut pts: Vec<Point2>, mut total: u64, root: SvgCubicSeg, tol_sq16: f64,
+) fails { Error } {
+    let stack: Vec<SvgCubicTask> = [SvgCubicTask { seg: root, depth: 0u32 }]
+    while !stack.is_empty() {
+        let task = stack.pop() catch { NotFound => break }
+        let s = task.seg
+        let ux = 3.0 * s.x1 - 2.0 * s.x0 - s.x3
+        let uy = 3.0 * s.y1 - 2.0 * s.y0 - s.y3
+        let vx = 3.0 * s.x2 - 2.0 * s.x3 - s.x0
+        let vy = 3.0 * s.y2 - 2.0 * s.y3 - s.y0
+        let err_sq = std.f64.max(ux * ux, vx * vx) + std.f64.max(uy * uy, vy * vy)
+        if task.depth >= SVG_MAX_FLATTEN_DEPTH || (std.f64.is_finite(err_sq) && err_sq <= tol_sq16) {
+            SvgRegion.push_pt(mut pts, mut total, s.x3, s.y3)?
+            continue
+        }
+        let x01 = 0.5 * (s.x0 + s.x1); let y01 = 0.5 * (s.y0 + s.y1)
+        let x12 = 0.5 * (s.x1 + s.x2); let y12 = 0.5 * (s.y1 + s.y2)
+        let x23 = 0.5 * (s.x2 + s.x3); let y23 = 0.5 * (s.y2 + s.y3)
+        let x012 = 0.5 * (x01 + x12); let y012 = 0.5 * (y01 + y12)
+        let x123 = 0.5 * (x12 + x23); let y123 = 0.5 * (y12 + y23)
+        let xm = 0.5 * (x012 + x123); let ym = 0.5 * (y012 + y123)
+        let nd = task.depth + 1u32
+        // Push right half first so the left half pops and emits in curve order.
+        stack.push(SvgCubicTask {
+            seg: SvgCubicSeg { x0: xm, y0: ym, x1: x123, y1: y123, x2: x23, y2: y23, x3: s.x3, y3: s.y3 },
+            depth: nd,
+        })
+        stack.push(SvgCubicTask {
+            seg: SvgCubicSeg { x0: s.x0, y0: s.y0, x1: x01, y1: y01, x2: x012, y2: y012, x3: xm, y3: ym },
+            depth: nd,
+        })
+    }
+}
+
+priv fn SvgRegion.finish_contour(mut out: Vec<SvgContour>, mut pts: Vec<Point2>, closed: bool) {
+    if pts.is_empty() { return }
+    if closed {
+        while pts.len() > 1 {
+            let a = pts[0]
+            let b = pts[pts.len() - 1]
+            let dx = (a.x - b.x).to_f64()
+            let dy = (a.y - b.y).to_f64()
+            if dx * dx + dy * dy <= 1.0e-18 {
+                let _ = pts.pop() ?? Point2 { x: 0.0, y: 0.0 }
+            } else {
+                break
+            }
+        }
+    }
+    let taken = std.mem.take(mut pts)
+    out.push(SvgContour { points: move taken, closed })
+}
+
+/// Flatten `path` into deterministic 2D polylines in `viewBox` coordinates.
+///
+/// Applies `path.transform` in `f64` before adaptive cubic subdivision so
+/// `tolerance` is measured directly in `viewBox` units. Fails closed on
+/// non-finite or non-positive `tolerance`, non-finite transforms/coordinates,
+/// or curves exceeding the 262,144-point per-path flattening budget.
+pub fn SvgPath.flatten(path: SvgPath, tolerance: f64 = 0.25) -> Vec<SvgContour> fails { Error } {
+    require_svg(std.f64.is_finite(tolerance) && tolerance > 0.0,
+        "SVG flatten tolerance must be finite and positive")?
+    require_svg(is_svg_transform_finite(path.transform), "non-finite SVG path transform")?
+    let tol_sq16 = 16.0 * tolerance * tolerance
+    let xf = path.transform
+    let out: Vec<SvgContour> = []
+    let cur: Vec<Point2> = []
+    let total: u64 = 0
+    let px = 0.0; let py = 0.0
+    let sx = 0.0; let sy = 0.0
+    let has_cur = false
+    for cmd in path.commands {
+        match cmd {
+            .MoveTo { x, y } => {
+                SvgRegion.finish_contour(mut out, mut cur, false)
+                let (tx, ty) = apply_svg_transform(xf, x, y)
+                SvgRegion.push_pt(mut cur, mut total, tx, ty)?
+                px = tx; py = ty; sx = tx; sy = ty
+                has_cur = true
+            }
+            .LineTo { x, y } => {
+                require_svg(has_cur, "SVG path command before MoveTo")?
+                let (tx, ty) = apply_svg_transform(xf, x, y)
+                SvgRegion.push_pt(mut cur, mut total, tx, ty)?
+                px = tx; py = ty
+            }
+            .CubicTo { x1, y1, x2, y2, x, y } => {
+                require_svg(has_cur, "SVG path command before MoveTo")?
+                let (tx1, ty1) = apply_svg_transform(xf, x1, y1)
+                let (tx2, ty2) = apply_svg_transform(xf, x2, y2)
+                let (tx3, ty3) = apply_svg_transform(xf, x, y)
+                require_svg(std.f64.is_finite(tx1) && std.f64.is_finite(ty1)
+                    && std.f64.is_finite(tx2) && std.f64.is_finite(ty2)
+                    && std.f64.is_finite(tx3) && std.f64.is_finite(ty3),
+                    "non-finite transformed SVG cubic coordinate")?
+                let seg = SvgCubicSeg {
+                    x0: px, y0: py, x1: tx1, y1: ty1, x2: tx2, y2: ty2, x3: tx3, y3: ty3,
+                }
+                SvgRegion.flatten_cubic(mut cur, mut total, seg, tol_sq16)?
+                px = tx3; py = ty3
+            }
+            .Close => {
+                SvgRegion.finish_contour(mut out, mut cur, true)
+                px = sx; py = sy
+            }
+        }
+    }
+    SvgRegion.finish_contour(mut out, mut cur, false)
+    out
+}
+
+priv fn SvgRegion.signed_area(pts: [Point2]) -> f64 {
+    let n = pts.len()
+    if n < 3 { return 0.0 }
+    let s = 0.0
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        s += a.x.to_f64() * b.y.to_f64() - b.x.to_f64() * a.y.to_f64()
+    }
+    0.5 * s
+}
+
+/// Deterministic even-odd horizontal ray-cast test for `p` strictly inside `ring`.
+priv fn SvgRegion.point_in_ring(px: f64, py: f64, ring: [Point2]) -> bool {
+    let n = ring.len()
+    let inside = false
+    let j = n - 1
+    for i in 0..n {
+        let xi = ring[i].x.to_f64(); let yi = ring[i].y.to_f64()
+        let xj = ring[j].x.to_f64(); let yj = ring[j].y.to_f64()
+        if (yi > py) != (yj > py) {
+            let x_hit = xi + (py - yi) * (xj - xi) / (yj - yi)
+            if px < x_hit { inside = !inside }
+        }
+        j = i
+    }
+    inside
+}
+
+/// Classify non-self-intersecting contours into `(outer, holes)` regions under
+/// `fill_rule`. Open subpaths with `>= 3` points are implicitly closed per SVG.
+priv fn SvgRegion.classify_regions(contours: [SvgContour], fill_rule: SvgFillRule) -> Vec<SvgRegion> {
+    let rings: Vec<Vec<Point2>> = []
+    let areas: Vec<f64> = []
+    let signs: Vec<i64> = []
+    for i in 0..contours.len() {
+        let pts = contours[i].points.view_of()
+        if pts.len() < 3 { continue }
+        let a = SvgRegion.signed_area(pts)
+        if std.f64.abs(a) <= 1.0e-12 { continue }
+        rings.push(contours[i].points.clone())
+        areas.push(std.f64.abs(a))
+        signs.push(if a > 0.0 { 1i64 } else { -1i64 })
+    }
+    let m = rings.len()
+    if m == 0 { return [] }
+    let parent: Vec<Option<u64>> = Vec.filled(m, .None)
+    let depth: Vec<u64> = Vec.filled(m, 0u64)
+    let wind_out: Vec<i64> = Vec.filled(m, 0i64)
+    for i in 0..m {
+        let sample = rings[i][0]
+        let sx = sample.x.to_f64(); let sy = sample.y.to_f64()
+        let best_area = std.f64.INFINITY
+        for j in 0..m {
+            if i == j || areas[j] <= areas[i] { continue }
+            if SvgRegion.point_in_ring(sx, sy, rings[j].view_of()) {
+                depth[i] += 1
+                wind_out[i] += signs[j]
+                if areas[j] < best_area {
+                    best_area = areas[j]
+                    parent[i] = .Some(j)
+                }
+            }
+        }
+    }
+    // 0 = ignored (interior-to-interior), 1 = outer, 2 = hole.
+    let role: Vec<u8> = Vec.filled(m, 0u8)
+    let region_of: Vec<Option<u64>> = Vec.filled(m, .None)
+    let regions: Vec<SvgRegion> = []
+    for i in 0..m {
+        let (in_fill, out_fill) = match fill_rule {
+            .EvenOdd => ((depth[i] % 2) == 0, (depth[i] % 2) == 1)
+            .NonZero => ((wind_out[i] + signs[i]) != 0i64, wind_out[i] != 0i64)
+        }
+        if in_fill && !out_fill {
+            role[i] = 1u8
+            region_of[i] = .Some(regions.len())
+            regions.push(SvgRegion { outer: rings[i].clone(), holes: [] })
+        } else if !in_fill && out_fill {
+            role[i] = 2u8
+        }
+    }
+    for i in 0..m {
+        if role[i] != 2u8 { continue }
+        let cur = parent[i]
+        let steps: u64 = 0
+        while cur is .Some(p) && steps < m {
+            if region_of[p] is .Some(ri) {
+                regions[ri].holes.push(rings[i].clone())
+                break
+            }
+            cur = parent[p]
+            steps += 1
+        }
+    }
+    regions
+}
+
+priv fn SvgRegion.sanitize_ring(src: [Point2], want_ccw: bool) -> Vec<PolyPt> {
+    let out: Vec<PolyPt> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        let p = src[i]
+        if !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) { return [] }
+        let q = PolyPt { x: p.x.to_f64(), y: p.y.to_f64() }
+        if out.is_empty() {
+            out.push(q)
+        } else {
+            let prev = out[out.len() - 1]
+            let dx = prev.x - q.x; let dy = prev.y - q.y
+            if dx * dx + dy * dy > 1.0e-12 { out.push(q) }
+        }
+    }
+    while out.len() > 1 {
+        let a = out[0]; let b = out[out.len() - 1]
+        let dx = a.x - b.x; let dy = a.y - b.y
+        if dx * dx + dy * dy <= 1.0e-12 { let _ = out.pop() ?? PolyPt { x: 0.0, y: 0.0 } } else { break }
+    }
+    if out.len() < 3 { return [] }
+    let area = 0.0
+    for i in 0..out.len() {
+        let a = out[i]; let b = out[(i + 1) % out.len()]
+        area += a.x * b.y - b.x * a.y
+    }
+    area *= 0.5
+    if std.f64.abs(area) <= 1.0e-12 { return [] }
+    if (area > 0.0) != want_ccw {
+        let lo = 0u64; let hi = out.len() - 1
+        while lo < hi { out.swap(lo, hi); lo += 1; hi -= 1 }
+    }
+    out
+}
+
+priv fn SvgRegion.triangulate_region(outer: [Point2], holes: [Vec<Point2>])
+    -> (Vec<PolyPt>, Vec<(u64, u64, u64)>) {
+    let outer_ring = SvgRegion.sanitize_ring(outer, true)
+    if outer_ring.is_empty() { return ([], []) }
+    let hole_rings: Vec<Vec<PolyPt>> = Vec.with_capacity(holes.len())
+    for h in 0..holes.len() {
+        let hr = SvgRegion.sanitize_ring(holes[h], false)
+        if !hr.is_empty() { hole_rings.push(move hr) }
+    }
+    let merged = bridge_holes(outer_ring, hole_rings)
+    let tris = triangulate_ear_clip(merged)
+    (move merged, move tris)
+}
+
+/// Flatten and triangulate `path`'s filled interior (including compound glyph
+/// holes and nested islands) according to `path.fill_rule`.
+///
+/// Returns CCW-wound 2D triangles in `viewBox` coordinates, reusing the
+/// engine's deterministic Eberly hole-bridging and ear-clipping triangulator.
+pub fn SvgPath.triangulate(path: SvgPath, tolerance: f64 = 0.25) -> SvgTriangles fails { Error } {
+    let contours = path.flatten(tolerance)?
+    let regions = SvgRegion.classify_regions(contours.view_of(), path.fill_rule)
+    let vertices: Vec<Point2> = []
+    let indices: Vec<u32> = []
+    for r in 0..regions.len() {
+        let (merged, tris) = SvgRegion.triangulate_region(
+            regions[r].outer.view_of(), regions[r].holes.view_of())
+        if tris.is_empty() { continue }
+        let base = vertices.len()
+        require_svg_budget(base <= 0xFFFF_FFFFu64 - merged.len(),
+            "SVG triangulation vertex count exceeds u32")?
+        for i in 0..merged.len() {
+            vertices.push(Point2 { x: merged[i].x.to_f32(), y: merged[i].y.to_f32() })
+        }
+        for t in 0..tris.len() {
+            let (a, b, c) = tris[t]
+            indices.push((base + a).to_u32())
+            indices.push((base + b).to_u32())
+            indices.push((base + c).to_u32())
+        }
+    }
+    SvgTriangles { vertices: move vertices, indices: move indices }
+}
+
+priv fn SvgRegion.map_ring(
+    ring: [Point2], ox: f64, oy: f64, scale: f64, flip_y: bool,
+) -> Vec<Point2> fails { Error } {
+    let out: Vec<Point2> = Vec.with_capacity(ring.len())
+    let y_sign = if flip_y { -1.0 } else { 1.0 }
+    for i in 0..ring.len() {
+        let x = (ring[i].x.to_f64() - ox) * scale
+        let y = (ring[i].y.to_f64() - oy) * y_sign * scale
+        out.push(SvgRegion.to_point2(x, y)?)
+    }
+    out
+}
+
+/// Convert every filled path (`fill is .Some(_)`) in `doc` into a single `Mesh3D`.
+///
+/// Emits a flat `+Z`-facing triangle mesh at `z = 0` when `options.extrude` is
+/// `.None`, or a watertight beveled extrusion via `Mesh3D.extrude_polygon` when
+/// `.Some(...)`. Stroke-only paths (`fill is .None`) are skipped.
+pub fn SvgDocument.to_mesh(doc: SvgDocument, options: SvgMeshOptions = SvgMeshOptions {})
+    -> Mesh3D fails { Error } {
+    require_svg(std.f32.is_finite(options.scale) && options.scale > 0.0,
+        "SvgMeshOptions.scale must be finite and positive")?
+    let vb = doc.view_box
+    require_svg(std.f64.is_finite(vb.min_x) && std.f64.is_finite(vb.min_y)
+        && std.f64.is_finite(vb.width) && std.f64.is_finite(vb.height),
+        "non-finite SvgDocument.view_box")?
+    let ox = if options.center { vb.min_x + 0.5 * vb.width } else { vb.min_x }
+    let oy = if options.center { vb.min_y + 0.5 * vb.height }
+        else if options.flip_y { vb.min_y + vb.height }
+        else { vb.min_y }
+    let scale = options.scale.to_f64()
+    let out = Mesh3D {}
+    let nf = v3(0.0, 0.0, 1.0)
+    for pi in 0..doc.paths.len() {
+        let path = doc.paths[pi]
+        if path.fill.is_none() { continue }
+        let contours = path.flatten(options.tolerance)?
+        let regions = SvgRegion.classify_regions(contours.view_of(), path.fill_rule)
+        for ri in 0..regions.len() {
+            let outer = SvgRegion.map_ring(regions[ri].outer.view_of(), ox, oy, scale, options.flip_y)?
+            let holes: Vec<Vec<Point2>> = Vec.with_capacity(regions[ri].holes.len())
+            for hi in 0..regions[ri].holes.len() {
+                holes.push(SvgRegion.map_ring(regions[ri].holes[hi].view_of(), ox, oy, scale, options.flip_y)?)
+            }
+            if options.extrude is .Some(ext) {
+                let part = Mesh3D.extrude_polygon(outer.view_of(), holes.view_of(), ext)
+                out.push_mesh(part, Transform3D {})
+            } else {
+                let (merged, tris) = SvgRegion.triangulate_region(outer.view_of(), holes.view_of())
+                if tris.is_empty() { continue }
+                let base = out.positions.len()
+                require_svg_budget(base <= 0xFFFF_FFFFu64 - merged.len(),
+                    "SVG mesh vertex count exceeds u32")?
+                for i in 0..merged.len() {
+                    let x = merged[i].x.to_f32(); let y = merged[i].y.to_f32()
+                    out.vertex(v3(x, y, 0.0), nf, x, y)
+                }
+                for t in 0..tris.len() {
+                    let (a, b, c) = tris[t]
+                    out.triangle(base + a, base + b, base + c)
+                }
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,438 @@
+/// Shared SVG path-data parser, elliptical arc lowering, basic-shape builders,
+/// and 2D affine transform parser.
+namespace bloodshot
+
+@inline
+priv fn SvgCommand.upper(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+@inline
+priv fn SvgCommand.is_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+
+priv fn SvgCommand.arity(k: u8) -> u64 {
+    if k == 'H' || k == 'V' { 1 }
+    else if k == 'A' { 7 }
+    else if k == 'C' { 6 }
+    else if k == 'S' || k == 'Q' { 4 }
+    else if k == 'Z' { 0 }
+    else { 2 }
+}
+
+priv fn format_svg_cmd_byte(b: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(1)
+    out.push_byte(b)
+    out.to_str() ?? ""
+}
+
+priv fn SvgCommand.push_cmd(mut out: Vec<SvgCommand>, cmd: SvgCommand, max_per_path: u64) fails { Error } {
+    let finite = match cmd {
+        .MoveTo { x, y } => std.f64.is_finite(x) && std.f64.is_finite(y)
+        .LineTo { x, y } => std.f64.is_finite(x) && std.f64.is_finite(y)
+        .CubicTo { x1, y1, x2, y2, x, y } =>
+            std.f64.is_finite(x1) && std.f64.is_finite(y1)
+                && std.f64.is_finite(x2) && std.f64.is_finite(y2)
+                && std.f64.is_finite(x) && std.f64.is_finite(y)
+        .Close => true
+    }
+    require_svg(finite, "non-finite SVG path coordinate")?
+    out.push(cmd)
+    require_svg_budget(out.len() <= max_per_path,
+        "more than ${max_per_path} commands in a path")?
+}
+
+/// Lower an SVG endpoint-parameterized elliptical arc (`A`/`a`) into at most 4
+/// cubic Bezier commands (W3C SVG 1.1 Appendix F.6.5–F.6.6).
+priv fn SvgCommand.push_arc(
+    mut out: Vec<SvgCommand>,
+    x1: f64, y1: f64,
+    params: [f64],
+    x2: f64, y2: f64,
+    max_per_path: u64,
+) fails { Error } {
+    if x1 == x2 && y1 == y2 { return }
+    let rx = std.f64.abs(params[0])
+    let ry = std.f64.abs(params[1])
+    if rx == 0.0 || ry == 0.0 {
+        SvgCommand.push_cmd(mut out, .LineTo { x: x2, y: y2 }, max_per_path)?
+        return
+    }
+    let rot_deg = params[2]
+    require_svg(std.f64.is_finite(rot_deg) && std.f64.abs(rot_deg) <= 1.0e7,
+        "SVG arc rotation out of range")?
+    let large_arc = params[3] != 0.0
+    let sweep = params[4] != 0.0
+    let phi = rot_deg * (std.f64.PI / 180.0)
+    let (sin_phi, cos_phi) = sincos_svg(phi)
+    require_svg(std.f64.is_finite(sin_phi) && std.f64.is_finite(cos_phi),
+        "non-finite SVG arc rotation")?
+
+    let dx2 = (x1 - x2) * 0.5
+    let dy2 = (y1 - y2) * 0.5
+    let x1p = cos_phi * dx2 + sin_phi * dy2
+    let y1p = -sin_phi * dx2 + cos_phi * dy2
+    let rx_sq = rx * rx
+    let ry_sq = ry * ry
+    let x1p_sq = x1p * x1p
+    let y1p_sq = y1p * y1p
+    if rx_sq == 0.0 || ry_sq == 0.0 {
+        SvgCommand.push_cmd(mut out, .LineTo { x: x2, y: y2 }, max_per_path)?
+        return
+    }
+    let lam = x1p_sq / rx_sq + y1p_sq / ry_sq
+    require_svg(std.f64.is_finite(lam), "non-finite SVG arc radii")?
+    if lam > 1.0 {
+        let s = std.f64.sqrt(lam)
+        rx *= s; ry *= s
+        rx_sq = rx * rx; ry_sq = ry * ry
+    }
+    let denom = rx_sq * y1p_sq + ry_sq * x1p_sq
+    if !(denom > 0.0) || !std.f64.is_finite(denom) {
+        SvgCommand.push_cmd(mut out, .LineTo { x: x2, y: y2 }, max_per_path)?
+        return
+    }
+    let num = std.f64.max(0.0, rx_sq * ry_sq - denom)
+    let coef = std.f64.sqrt(num / denom)
+    if large_arc == sweep { coef = -coef }
+    let cxp = coef * (rx * y1p / ry)
+    let cyp = coef * -(ry * x1p / rx)
+    let cx = cos_phi * cxp - sin_phi * cyp + (x1 + x2) * 0.5
+    let cy = sin_phi * cxp + cos_phi * cyp + (y1 + y2) * 0.5
+
+    let ux = (x1p - cxp) / rx
+    let uy = (y1p - cyp) / ry
+    let vx = (-x1p - cxp) / rx
+    let vy = (-y1p - cyp) / ry
+    let theta1 = atan2_svg(uy, ux)
+    let dtheta = atan2_svg(ux * vy - uy * vx, ux * vx + uy * vy)
+    let two_pi = 2.0 * std.f64.PI
+    if !sweep && dtheta > 0.0 { dtheta -= two_pi }
+    if sweep && dtheta < 0.0 { dtheta += two_pi }
+    require_svg(std.f64.is_finite(theta1) && std.f64.is_finite(dtheta),
+        "non-finite SVG arc sweep")?
+
+    let raw_segs = std.f64.ceil(std.f64.abs(dtheta) / (std.f64.PI * 0.5))
+    let segs: u64 = if raw_segs <= 1.0 { 1 } else if raw_segs >= 4.0 { 4 } else { raw_segs.to_u64() }
+    let delta = dtheta / segs.to_f64()
+    let (sq, cq) = sincos_svg(delta * 0.25)
+    let alpha = (4.0 / 3.0) * (sq / cq)
+
+    for k in 0..segs {
+        let t1 = theta1 + k.to_f64() * delta
+        let t2 = t1 + delta
+        let (s1, c1) = sincos_svg(t1)
+        let (s2, c2) = sincos_svg(t2)
+        let q1x = c1 - alpha * s1; let q1y = s1 + alpha * c1
+        let q2x = c2 + alpha * s2; let q2y = s2 - alpha * c2
+        let cp1x = cx + cos_phi * rx * q1x - sin_phi * ry * q1y
+        let cp1y = cy + sin_phi * rx * q1x + cos_phi * ry * q1y
+        let cp2x = cx + cos_phi * rx * q2x - sin_phi * ry * q2y
+        let cp2y = cy + sin_phi * rx * q2x + cos_phi * ry * q2y
+        let ex = if k + 1 == segs { x2 } else { cx + cos_phi * rx * c2 - sin_phi * ry * s2 }
+        let ey = if k + 1 == segs { y2 } else { cy + sin_phi * rx * c2 + cos_phi * ry * s2 }
+        SvgCommand.push_cmd(mut out,
+            .CubicTo { x1: cp1x, y1: cp1y, x2: cp2x, y2: cp2y, x: ex, y: ey }, max_per_path)?
+    }
+}
+
+/// Parse an SVG path `d` attribute into normalized absolute commands.
+priv fn parse_svg_path_data(
+    data: str, max_per_path: u64, max_coord: f64, allow_arcs: bool, strict_project: bool,
+) -> Vec<SvgCommand> fails { Error } {
+    let per_cmd: u64 = if allow_arcs { 8 } else { 7 }
+    let max_tokens = if max_per_path > std.u64.MAX / per_cmd { std.u64.MAX } else { max_per_path * per_cmd }
+    let tokens = tokenize_svg(data, SvgTokenPolicy {
+        is_path: true, allow_arcs, max_tokens, max_coord, strict_project,
+    })?
+    let start_ok = tokens.len() > 0 && match tokens[0] {
+        .Cmd { ch } => ch == 'M' || ch == 'm'
+        .Num { .. } => false
+    }
+    require_svg(start_ok, "start each path with M")?
+    let rows: Vec<SvgCommand> = []
+    let i: u64 = 0
+    let px = 0.0f64; let py = 0.0f64
+    let fx = 0.0f64; let fy = 0.0f64
+    let cx = 0.0f64; let cy = 0.0f64
+    let has_op = false
+    let op: u8 = 0u8
+    let prev: u8 = 0u8
+    while i < tokens.len() {
+        if tokens[i] is .Cmd { ch } {
+            op = ch
+            has_op = true
+            i += 1
+        }
+        require_svg(has_op, "expected a command after Z")?
+        let k = SvgCommand.upper(op)
+        let n = SvgCommand.arity(k)
+        let v: Vec<f64> = Vec.with_capacity(n)
+        let count_ok = i + n <= tokens.len()
+        if count_ok {
+            for j in i..(i + n) {
+                if tokens[j] is .Num { value } { v.push(value) } else { break }
+            }
+        }
+        require_svg(count_ok && v.len() == n, "missing ${format_svg_cmd_byte(op)} parameter")?
+        i += n
+        let rel = SvgCommand.is_lower(op)
+        let bx = if rel { px } else { 0.0 }
+        let by = if rel { py } else { 0.0 }
+        if k == 'Z' {
+            SvgCommand.push_cmd(mut rows, .Close, max_per_path)?
+            px = fx; py = fy
+            has_op = false
+        } else if k == 'M' {
+            fx = bx + v[0]; fy = by + v[1]
+            px = fx; py = fy
+            SvgCommand.push_cmd(mut rows, .MoveTo { x: px, y: py }, max_per_path)?
+            op = if op == 'm' { 'l' } else { 'L' }
+        } else if k == 'L' || k == 'H' || k == 'V' {
+            if k == 'H' { px = bx + v[0] }
+            else if k == 'V' { py = by + v[0] }
+            else { px = bx + v[0]; py = by + v[1] }
+            SvgCommand.push_cmd(mut rows, .LineTo { x: px, y: py }, max_per_path)?
+        } else if k == 'A' {
+            let ex = bx + v[5]; let ey = by + v[6]
+            SvgCommand.push_arc(mut rows, px, py, v.view_of(), ex, ey, max_per_path)?
+            px = ex; py = ey
+        } else if k == 'Q' || k == 'T' {
+            let ex = if k == 'Q' { bx + v[2] } else { bx + v[0] }
+            let ey = if k == 'Q' { by + v[3] } else { by + v[1] }
+            if k == 'Q' { cx = bx + v[0]; cy = by + v[1] }
+            else if prev == 'Q' || prev == 'T' { cx = px * 2.0 - cx; cy = py * 2.0 - cy }
+            else { cx = px; cy = py }
+            let ax = px + ((cx - px) * 2.0) / 3.0
+            let ay = py + ((cy - py) * 2.0) / 3.0
+            let b2x = ex + ((cx - ex) * 2.0) / 3.0
+            let b2y = ey + ((cy - ey) * 2.0) / 3.0
+            SvgCommand.push_cmd(mut rows,
+                .CubicTo { x1: ax, y1: ay, x2: b2x, y2: b2y, x: ex, y: ey }, max_per_path)?
+            px = ex; py = ey
+        } else {
+            let ex = if k == 'C' { bx + v[4] } else { bx + v[2] }
+            let ey = if k == 'C' { by + v[5] } else { by + v[3] }
+            let ax = if k == 'C' { bx + v[0] }
+                else if prev == 'C' || prev == 'S' { px * 2.0 - cx }
+                else { px }
+            let ay = if k == 'C' { by + v[1] }
+                else if prev == 'C' || prev == 'S' { py * 2.0 - cy }
+                else { py }
+            let b2x = if k == 'C' { bx + v[2] } else { bx + v[0] }
+            let b2y = if k == 'C' { by + v[3] } else { by + v[1] }
+            cx = b2x; cy = b2y
+            SvgCommand.push_cmd(mut rows,
+                .CubicTo { x1: ax, y1: ay, x2: b2x, y2: b2y, x: ex, y: ey }, max_per_path)?
+            px = ex; py = ey
+        }
+        prev = k
+    }
+    rows
+}
+
+priv fn SvgCommand.attr_num(attrs: [SvgXmlAttr], key: str, def: str, max_coord: f64, strict_project: bool)
+    -> f64 fails { Error } {
+    let v = find_svg_attr(attrs, key) ?? def.clone()
+    parse_svg_number(v, max_coord, strict_project)?
+}
+
+/// Build an exact 8-cubic rounded rectangle (also used for `circle` and `ellipse`).
+/// When `rx == ry`, matches `project svg`'s original complex-arithmetic rounding.
+priv fn SvgCommand.rounded_box(
+    x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64, max_per_path: u64,
+) -> Vec<SvgCommand> fails { Error } {
+    let rows: Vec<SvgCommand> = []
+    if rx == 0.0 || ry == 0.0 {
+        SvgCommand.push_cmd(mut rows, .MoveTo { x, y }, max_per_path)?
+        SvgCommand.push_cmd(mut rows, .LineTo { x: x + w, y }, max_per_path)?
+        SvgCommand.push_cmd(mut rows, .LineTo { x: x + w, y: y + h }, max_per_path)?
+        SvgCommand.push_cmd(mut rows, .LineTo { x, y: y + h }, max_per_path)?
+        SvgCommand.push_cmd(mut rows, .Close, max_per_path)?
+        return rows
+    }
+    let cur_x = x + w - rx
+    let cur_y = y
+    SvgCommand.push_cmd(mut rows, .MoveTo { x: cur_x, y: cur_y }, max_per_path)?
+    let km = (4.0 / 3.0) * 0.19891236737965798
+    let cxs = [x + w - rx, x + w - rx, x + rx, x + rx]
+    let cys = [y + ry, y + h - ry, y + h - ry, y + ry]
+    let sq = std.f64.sqrt(2.0)
+    // Unit-circle start, mid, and end vectors for the 4 clockwise (Y-down) corners.
+    let sxs = [0.0f64, 1.0, 0.0, -1.0]
+    let sys = [-1.0f64, 0.0, 1.0, 0.0]
+    let exs = [1.0f64, 0.0, -1.0, 0.0]
+    let eys = [0.0f64, 1.0, 0.0, -1.0]
+    for i in 0..4u64 {
+        let cx = cxs[i]; let cy = cys[i]
+        let u0 = sxs[i]; let v0 = sys[i]
+        let fx = cx + rx * u0; let fy = cy + ry * v0
+        if hypot_svg(cur_x - fx, cur_y - fy) > 1.0e-10 {
+            SvgCommand.push_cmd(mut rows, .LineTo { x: fx, y: fy }, max_per_path)?
+        }
+        let u2 = exs[i]; let v2 = eys[i]
+        let u1 = (u0 + u2) / sq; let v1 = (v0 + v2) / sq
+        let us = [u0, u1, u2]
+        let vs = [v0, v1, v2]
+        for j in 0..2u64 {
+            let ua = us[j]; let va = vs[j]
+            let ub = us[j + 1]; let vb = vs[j + 1]
+            let c1x = cx + rx * (ua - km * va)
+            let c1y = cy + ry * (va + km * ua)
+            let c2x = cx + rx * (ub + km * vb)
+            let c2y = cy + ry * (vb - km * ub)
+            let ex = cx + rx * ub
+            let ey = cy + ry * vb
+            SvgCommand.push_cmd(mut rows,
+                .CubicTo { x1: c1x, y1: c1y, x2: c2x, y2: c2y, x: ex, y: ey }, max_per_path)?
+            cur_x = ex; cur_y = ey
+        }
+    }
+    SvgCommand.push_cmd(mut rows, .Close, max_per_path)?
+    rows
+}
+
+/// Convert `circle` or `rect` attributes into normalized commands (shared with `project svg`).
+priv fn build_svg_rounded_shape(
+    tag: str, attrs: [SvgXmlAttr], max_per_path: u64, max_coord: f64, strict_project: bool,
+) -> Vec<SvgCommand> fails { Error } {
+    if tag == "circle" {
+        let r = SvgCommand.attr_num(attrs, "r", "0", max_coord, strict_project)?
+        let cx = SvgCommand.attr_num(attrs, "cx", "0", max_coord, strict_project)?
+        let cy = SvgCommand.attr_num(attrs, "cy", "0", max_coord, strict_project)?
+        if !strict_project {
+            require_svg(r >= 0.0, "negative circle radius")?
+            if r == 0.0 { return [] }
+        }
+        let d = 2.0 * r
+        require_svg(d > 0.0, "empty shape")?
+        return SvgCommand.rounded_box(cx - r, cy - r, d, d, r, r, max_per_path)?
+    }
+    let x = SvgCommand.attr_num(attrs, "x", "0", max_coord, strict_project)?
+    let y = SvgCommand.attr_num(attrs, "y", "0", max_coord, strict_project)?
+    let w = SvgCommand.attr_num(attrs, "width", "0", max_coord, strict_project)?
+    let h = SvgCommand.attr_num(attrs, "height", "0", max_coord, strict_project)?
+    let rx_def = find_svg_attr(attrs, "ry") ?? "0"
+    let ry_def = find_svg_attr(attrs, "rx") ?? "0"
+    let rx = SvgCommand.attr_num(attrs, "rx", rx_def, max_coord, strict_project)?
+    let ry = SvgCommand.attr_num(attrs, "ry", ry_def, max_coord, strict_project)?
+    if strict_project {
+        let mn = if w < h { w } else { h }
+        require_svg(rx == ry && 0.0 <= rx && rx <= mn / 2.0, "unsupported corner radii")?
+        require_svg(mn > 0.0, "empty shape")?
+        return SvgCommand.rounded_box(x, y, w, h, rx, ry, max_per_path)?
+    }
+    require_svg(w >= 0.0 && h >= 0.0 && rx >= 0.0 && ry >= 0.0, "negative rect dimension")?
+    if w == 0.0 || h == 0.0 { return [] }
+    let crx = std.f64.min(rx, w * 0.5)
+    let cry = std.f64.min(ry, h * 0.5)
+    SvgCommand.rounded_box(x, y, w, h, crx, cry, max_per_path)?
+}
+
+/// Convert `ellipse`, `line`, `polyline`, or `polygon` into normalized commands.
+priv fn build_svg_extra_shape(
+    tag: str, attrs: [SvgXmlAttr], max_per_path: u64, max_coord: f64,
+) -> Vec<SvgCommand> fails { Error } {
+    if tag == "ellipse" {
+        let cx = SvgCommand.attr_num(attrs, "cx", "0", max_coord, false)?
+        let cy = SvgCommand.attr_num(attrs, "cy", "0", max_coord, false)?
+        let rx = SvgCommand.attr_num(attrs, "rx", "0", max_coord, false)?
+        let ry = SvgCommand.attr_num(attrs, "ry", "0", max_coord, false)?
+        require_svg(rx >= 0.0 && ry >= 0.0, "negative ellipse radius")?
+        if rx == 0.0 || ry == 0.0 { return [] }
+        return SvgCommand.rounded_box(cx - rx, cy - ry, 2.0 * rx, 2.0 * ry, rx, ry, max_per_path)?
+    }
+    if tag == "line" {
+        let x1 = SvgCommand.attr_num(attrs, "x1", "0", max_coord, false)?
+        let y1 = SvgCommand.attr_num(attrs, "y1", "0", max_coord, false)?
+        let x2 = SvgCommand.attr_num(attrs, "x2", "0", max_coord, false)?
+        let y2 = SvgCommand.attr_num(attrs, "y2", "0", max_coord, false)?
+        let rows: Vec<SvgCommand> = []
+        SvgCommand.push_cmd(mut rows, .MoveTo { x: x1, y: y1 }, max_per_path)?
+        SvgCommand.push_cmd(mut rows, .LineTo { x: x2, y: y2 }, max_per_path)?
+        return rows
+    }
+    let pts_raw = find_svg_attr(attrs, "points") ?? ""
+    if !is_svg_nonblank(pts_raw) { return [] }
+    let max_tokens = if max_per_path > std.u64.MAX / 2 { std.u64.MAX } else { max_per_path * 2 }
+    let toks = tokenize_svg(pts_raw, SvgTokenPolicy {
+        is_path: false, allow_arcs: false, max_tokens, max_coord, strict_project: false,
+    })?
+    require_svg(toks.len() % 2 == 0, "expected an even number of polygon/polyline coordinates")?
+    let rows: Vec<SvgCommand> = []
+    let pairs = toks.len() / 2
+    for i in 0..pairs {
+        let .Num { value: x } = toks[i * 2] else { fail err(ErrorKind.InvalidInput, "expected coordinate") }
+        let .Num { value: y } = toks[i * 2 + 1] else { fail err(ErrorKind.InvalidInput, "expected coordinate") }
+        let cmd: SvgCommand = if i == 0 { .MoveTo { x, y } } else { .LineTo { x, y } }
+        SvgCommand.push_cmd(mut rows, cmd, max_per_path)?
+    }
+    if tag == "polygon" && pairs > 0 {
+        SvgCommand.push_cmd(mut rows, .Close, max_per_path)?
+    }
+    rows
+}
+
+/// Parse a full SVG 2D affine `transform` attribute (`matrix`, `translate`,
+/// `scale` including non-uniform and negative, `rotate`, `skewX`, `skewY`).
+priv fn parse_svg_transform(text: str, max_coord: f64) -> SvgTransform fails { Error } {
+    require_svg(count_svg_chars(text) <= 2048, "overlong transform")?
+    let acc = SvgTransform {}
+    let pos: u64 = 0
+    let search: u64 = 0
+    let idx: u64 = 0
+    while true {
+        let .Some((ms, me, name, data)) = match_svg_transform_call(text, search) else { break }
+        let gap = text[pos..ms].clone()
+        let nonblank = is_svg_nonblank(gap)
+        let gs = strip_svg_space(gap)
+        let cond = idx < 32u64 && (!nonblank || (idx > 0u64 && gs == ","))
+        require_svg(cond, "bad transform list")?
+        pos = me
+        let toks = tokenize_svg(data, SvgTokenPolicy {
+            is_path: false, allow_arcs: false, max_tokens: 6, max_coord, strict_project: false,
+        })?
+        let v: Vec<f64> = Vec.with_capacity(toks.len())
+        for t in toks {
+            if t is .Num { value } { v.push(value) }
+        }
+        let step = SvgCommand.transform_op(name, v.view_of(), text[ms..me].clone())?
+        acc = compose_svg_transform(acc, step)
+        require_svg(is_svg_transform_finite(acc), "non-finite SVG transform")?
+        idx += 1
+        search = me
+    }
+    let tail_ok = !is_svg_nonblank(text[pos..text.len()].clone())
+    require_svg(pos > 0 && tail_ok && is_svg_transform_finite(acc), "invalid transform")?
+    acc
+}
+
+priv fn SvgCommand.transform_op(name: str, v: [f64], raw: str) -> SvgTransform fails { Error } {
+    if name == "matrix" && v.len() == 6 {
+        return SvgTransform { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] }
+    }
+    if name == "translate" && (v.len() == 1 || v.len() == 2) {
+        let ty = if v.len() == 2 { v[1] } else { 0.0 }
+        return SvgTransform { e: v[0], f: ty }
+    }
+    if name == "scale" && (v.len() == 1 || v.len() == 2) {
+        let sy = if v.len() == 2 { v[1] } else { v[0] }
+        return SvgTransform { a: v[0], d: sy }
+    }
+    if name == "rotate" && (v.len() == 1 || v.len() == 3) {
+        require_svg(std.f64.abs(v[0]) <= 1.0e7, "SVG rotation angle out of range")?
+        let (s, c) = sincos_svg(v[0] * (std.f64.PI / 180.0))
+        require_svg(std.f64.is_finite(s) && std.f64.is_finite(c), "non-finite SVG rotation")?
+        let cx = if v.len() == 3 { v[1] } else { 0.0 }
+        let cy = if v.len() == 3 { v[2] } else { 0.0 }
+        return SvgTransform { a: c, b: s, c: -s, d: c, e: cx - c * cx + s * cy, f: cy - s * cx - c * cy }
+    }
+    if (name == "skewX" || name == "skewY") && v.len() == 1 {
+        require_svg(std.f64.abs(v[0]) <= 1.0e7, "SVG skew angle out of range")?
+        let (s, c) = sincos_svg(v[0] * (std.f64.PI / 180.0))
+        require_svg(std.f64.is_finite(s) && std.f64.is_finite(c) && std.f64.abs(c) > 1.0e-12,
+            "degenerate SVG skew angle")?
+        let t = s / c
+        return if name == "skewX" { SvgTransform { c: t } } else { SvgTransform { b: t } }
+    }
+    fail err(ErrorKind.InvalidInput, "unsupported transform: ${trunc_svg_text(raw, 60)}")
+}
