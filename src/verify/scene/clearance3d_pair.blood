@@ -1,0 +1,472 @@
+/// BVH-accelerated triangle-pair clearance and crossing-edge penetration checks for `clearance3d`.
+///
+/// Complements the symmetric vertex/centroid signed-distance pass in `check_mesh_clearance`:
+/// - Exact edge-to-edge closest distance (Ericson 5.1.9, in `f64`) catches close-passing or
+///   flush-touching edges whose vertices are far from the opposing mesh.
+/// - Möller-Trumbore segment-vs-triangle piercing plus opposing-BVH chord-midpoint signed-distance
+///   probes catch crossing closed meshes with no interior vertices or centroids, without turning
+///   flush face-face or edge-on-face contact into a false penetration.
+/// - A strict-interior pierce fallback reports a negative clearance when an edge cuts cleanly
+///   through an open sheet, and probing the root AABB overlap center catches coincident meshes.
+namespace bloodshot
+
+priv const PAIR_BARY_EPS: f64 = 1.0e-9
+
+@derive(Copy)
+priv struct ClearanceNodePair {
+    priv a: u32
+    priv b: u32
+}
+
+@derive(Copy)
+priv struct ClearanceSegment {
+    priv p0: V3
+    priv p1: V3
+}
+
+@derive(Copy)
+priv struct ClearanceTri {
+    priv a: V3
+    priv b: V3
+    priv c: V3
+}
+
+@derive(Copy)
+priv struct ClearanceEdgeHit {
+    priv t: f64
+    priv strict: bool
+    priv point: V3
+}
+
+priv struct ClearancePairState {
+    priv min_dist: f32
+    priv worst_pt: V3
+    priv saw_strict_pierce: bool
+    priv pierce_pt: V3
+    priv probed_a: Vec<bool>
+    priv probed_b: Vec<bool>
+    priv hits: Vec<f64>
+    priv seg_stack: Vec<u32>
+}
+
+@inline
+priv fn clamp_unit_f64(x: f64) -> f64 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+/// Exact squared Euclidean distance between two BVH node AABBs in `f64`.
+@inline
+priv fn aabb_pair_dist_sq(a: ClBvhNode, b: ClBvhNode) -> f64 {
+    let dx = if a.max_x < b.min_x { b.min_x.to_f64() - a.max_x.to_f64() }
+             else if b.max_x < a.min_x { a.min_x.to_f64() - b.max_x.to_f64() }
+             else { 0.0 }
+    let dy = if a.max_y < b.min_y { b.min_y.to_f64() - a.max_y.to_f64() }
+             else if b.max_y < a.min_y { a.min_y.to_f64() - b.max_y.to_f64() }
+             else { 0.0 }
+    let dz = if a.max_z < b.min_z { b.min_z.to_f64() - a.max_z.to_f64() }
+             else if b.max_z < a.min_z { a.min_z.to_f64() - b.max_z.to_f64() }
+             else { 0.0 }
+    dx * dx + dy * dy + dz * dz
+}
+
+@inline
+priv fn node_half_perimeter(n: ClBvhNode) -> f64 {
+    (n.max_x.to_f64() - n.min_x.to_f64())
+        + (n.max_y.to_f64() - n.min_y.to_f64())
+        + (n.max_z.to_f64() - n.min_z.to_f64())
+}
+
+@inline
+priv fn triangle_of_bvh(bvh: TriBvh3D, idx: u64) -> ClearanceTri {
+    ClearanceTri { a: bvh.v0[idx], b: bvh.v1[idx], c: bvh.v2[idx] }
+}
+
+@inline
+priv fn triangle_edge(tri: ClearanceTri, edge: u64) -> ClearanceSegment {
+    if edge == 0 { ClearanceSegment { p0: tri.a, p1: tri.b } }
+    else if edge == 1 { ClearanceSegment { p0: tri.b, p1: tri.c } }
+    else { ClearanceSegment { p0: tri.c, p1: tri.a } }
+}
+
+/// Exact squared distance between two 3D line segments (Ericson, Real-Time Collision Detection
+/// 5.1.9), returning `(dist_sq, closest_point_on_s1)`. Handles degenerate and parallel segments.
+priv fn segment_pair_closest(s1: ClearanceSegment, s2: ClearanceSegment) -> (f64, V3) {
+    let p1x = s1.p0.x.to_f64(); let p1y = s1.p0.y.to_f64(); let p1z = s1.p0.z.to_f64()
+    let p2x = s2.p0.x.to_f64(); let p2y = s2.p0.y.to_f64(); let p2z = s2.p0.z.to_f64()
+    let d1x = s1.p1.x.to_f64() - p1x; let d1y = s1.p1.y.to_f64() - p1y; let d1z = s1.p1.z.to_f64() - p1z
+    let d2x = s2.p1.x.to_f64() - p2x; let d2y = s2.p1.y.to_f64() - p2y; let d2z = s2.p1.z.to_f64() - p2z
+    let rx = p1x - p2x; let ry = p1y - p2y; let rz = p1z - p2z
+
+    let a = d1x * d1x + d1y * d1y + d1z * d1z
+    let e = d2x * d2x + d2y * d2y + d2z * d2z
+    let f = d2x * rx + d2y * ry + d2z * rz
+    let eps: f64 = 1.0e-24
+    let s: f64 = 0.0
+    let t: f64 = 0.0
+
+    if a <= eps && e <= eps {
+        s = 0.0
+        t = 0.0
+    } else if a <= eps {
+        t = clamp_unit_f64(f / e)
+    } else {
+        let c = d1x * rx + d1y * ry + d1z * rz
+        if e <= eps {
+            s = clamp_unit_f64(-c / a)
+        } else {
+            let b = d1x * d2x + d1y * d2y + d1z * d2z
+            let denom = a * e - b * b
+            if denom > 1.0e-20 * a * e {
+                s = clamp_unit_f64((b * f - c * e) / denom)
+            }
+            t = (b * s + f) / e
+            if t < 0.0 {
+                t = 0.0
+                s = clamp_unit_f64(-c / a)
+            } else if t > 1.0 {
+                t = 1.0
+                s = clamp_unit_f64((b - c) / a)
+            }
+        }
+    }
+
+    let c1x = p1x + d1x * s; let c1y = p1y + d1y * s; let c1z = p1z + d1z * s
+    let ex = c1x - (p2x + d2x * t)
+    let ey = c1y - (p2y + d2y * t)
+    let ez = c1z - (p2z + d2z * t)
+    (ex * ex + ey * ey + ez * ez, v3(c1x.to_f32(), c1y.to_f32(), c1z.to_f32()))
+}
+
+/// Double-sided Möller-Trumbore segment-vs-triangle intersection in `f64` with a scale-relative
+/// parallelism guard. Sets `strict` only when `seg` crosses the triangle plane from `> CL_SURF_EPS`
+/// on each side and hits strictly farther than `CL_SURF_EPS` from all three triangle edges.
+priv fn segment_triangle_hit(seg: ClearanceSegment, tri: ClearanceTri) -> Option<ClearanceEdgeHit> {
+    let ax = tri.a.x.to_f64(); let ay = tri.a.y.to_f64(); let az = tri.a.z.to_f64()
+    let e1x = tri.b.x.to_f64() - ax; let e1y = tri.b.y.to_f64() - ay; let e1z = tri.b.z.to_f64() - az
+    let e2x = tri.c.x.to_f64() - ax; let e2y = tri.c.y.to_f64() - ay; let e2z = tri.c.z.to_f64() - az
+    let nx = e1y * e2z - e1z * e2y
+    let ny = e1z * e2x - e1x * e2z
+    let nz = e1x * e2y - e1y * e2x
+    let n_sq = nx * nx + ny * ny + nz * nz
+    if n_sq <= 1.0e-48 { return .None }
+
+    let p0x = seg.p0.x.to_f64(); let p0y = seg.p0.y.to_f64(); let p0z = seg.p0.z.to_f64()
+    let dx = seg.p1.x.to_f64() - p0x; let dy = seg.p1.y.to_f64() - p0y; let dz = seg.p1.z.to_f64() - p0z
+    let d_sq = dx * dx + dy * dy + dz * dz
+    if d_sq <= 1.0e-30 { return .None }
+
+    let hx = dy * e2z - dz * e2y
+    let hy = dz * e2x - dx * e2z
+    let hz = dx * e2y - dy * e2x
+    let det = e1x * hx + e1y * hy + e1z * hz
+    if det * det <= 1.0e-24 * n_sq * d_sq { return .None }
+
+    let inv = 1.0 / det
+    let sx = p0x - ax; let sy = p0y - ay; let sz = p0z - az
+    let u = inv * (sx * hx + sy * hy + sz * hz)
+    if u < -PAIR_BARY_EPS || u > 1.0 + PAIR_BARY_EPS { return .None }
+
+    let qx = sy * e1z - sz * e1y
+    let qy = sz * e1x - sx * e1z
+    let qz = sx * e1y - sy * e1x
+    let v = inv * (dx * qx + dy * qy + dz * qz)
+    let w = 1.0 - u - v
+    if v < -PAIR_BARY_EPS || w < -PAIR_BARY_EPS { return .None }
+
+    let t_raw = inv * (e2x * qx + e2y * qy + e2z * qz)
+    if t_raw < -PAIR_BARY_EPS || t_raw > 1.0 + PAIR_BARY_EPS { return .None }
+    let t = clamp_unit_f64(t_raw)
+
+    let eps = CL_SURF_EPS.to_f64()
+    let eps_sq = eps * eps
+    let s0 = sx * nx + sy * ny + sz * nz
+    let s1 = s0 + dx * nx + dy * ny + dz * nz
+    let opp = (s0 > 0.0 && s1 < 0.0) || (s0 < 0.0 && s1 > 0.0)
+    let far = opp && s0 * s0 > eps_sq * n_sq && s1 * s1 > eps_sq * n_sq
+    let strict = if far && u > 0.0 && v > 0.0 && w > 0.0 {
+        let e1_sq = e1x * e1x + e1y * e1y + e1z * e1z
+        let e2_sq = e2x * e2x + e2y * e2y + e2z * e2z
+        let e3x = e2x - e1x; let e3y = e2y - e1y; let e3z = e2z - e1z
+        let e3_sq = e3x * e3x + e3y * e3y + e3z * e3z
+        v * v * n_sq > eps_sq * e1_sq && u * u * n_sq > eps_sq * e2_sq && w * w * n_sq > eps_sq * e3_sq
+    } else {
+        false
+    }
+    let pt = v3((p0x + t * dx).to_f32(), (p0y + t * dy).to_f32(), (p0z + t * dz).to_f32())
+    .Some(ClearanceEdgeHit { t, strict, point: pt })
+}
+
+@inline
+priv fn slab_axis_clip(o: f64, d: f64, mn: f64, mx: f64, tmin: f64, tmax: f64) -> (bool, f64, f64) {
+    if d.abs() <= 1.0e-15 {
+        return (o >= mn && o <= mx, tmin, tmax)
+    }
+    let inv = 1.0 / d
+    let t0 = (mn - o) * inv
+    let t1 = (mx - o) * inv
+    let lo = std.f64.max(tmin, std.f64.min(t0, t1))
+    let hi = std.f64.min(tmax, std.f64.max(t0, t1))
+    (hi >= lo, lo, hi)
+}
+
+priv fn segment_hits_aabb(n: ClBvhNode, seg: ClearanceSegment, pad: f64) -> bool {
+    let ox = seg.p0.x.to_f64(); let dx = seg.p1.x.to_f64() - ox
+    let (okx, t0, t1) = slab_axis_clip(ox, dx, n.min_x.to_f64() - pad, n.max_x.to_f64() + pad, 0.0, 1.0)
+    if !okx { return false }
+    let oy = seg.p0.y.to_f64(); let dy = seg.p1.y.to_f64() - oy
+    let (oky, t2, t3) = slab_axis_clip(oy, dy, n.min_y.to_f64() - pad, n.max_y.to_f64() + pad, t0, t1)
+    if !oky { return false }
+    let oz = seg.p0.z.to_f64(); let dz = seg.p1.z.to_f64() - oz
+    let (okz, _, _) = slab_axis_clip(oz, dz, n.min_z.to_f64() - pad, n.max_z.to_f64() + pad, t2, t3)
+    okz
+}
+
+priv fn ClearancePairState.sort_hits(mut st: ClearancePairState) {
+    for i in 1..st.hits.len() {
+        let key = st.hits[i]
+        let j = i
+        while j > 0 && st.hits[j - 1] > key {
+            st.hits[j] = st.hits[j - 1]
+            j -= 1
+        }
+        st.hits[j] = key
+    }
+}
+
+priv fn mark_edge_once(mut flags: Vec<bool>, total: u64, key: u64) -> bool {
+    if flags.len() < total {
+        flags.reserve(total - flags.len())
+        while flags.len() < total { flags.push(false) }
+    }
+    if flags[key] { return false }
+    flags[key] = true
+    true
+}
+
+priv fn ClearancePairState.record_dist(mut st: ClearancePairState, d: f32, pt: V3) {
+    if d < st.min_dist {
+        st.min_dist = d
+        st.worst_pt = pt
+    }
+}
+
+priv fn ClearancePairState.prune_limit_sq(st: ClearancePairState, eps_sq: f64) -> f64 {
+    if st.min_dist > 0.0 {
+        let md = st.min_dist.to_f64()
+        std.f64.max(md * md, eps_sq)
+    } else {
+        eps_sq
+    }
+}
+
+/// Traces `seg` through `target`, sorts all triangle hit parameters in `[0, 1]`, and probes
+/// `cl_signed_distance` at the midpoint of every chord longer than `CL_SURF_EPS`.
+priv fn ClearancePairState.probe_edge_chords(mut st: ClearancePairState, target: TriBvh3D, seg: ClearanceSegment) {
+    let pad = CL_SURF_EPS.to_f64()
+    st.hits.clear()
+    st.seg_stack.clear()
+    st.seg_stack.push(0u32)
+
+    while st.seg_stack.len() > 0 {
+        let ni = st.seg_stack.pop() catch { NotFound => break }
+        let node = target.nodes[ni.to_u64()]
+        if !segment_hits_aabb(node, seg, pad) { continue }
+        if node.count > 0u32 {
+            let first = node.left_or_first.to_u64()
+            let last = first + node.count.to_u64()
+            for i in first..last {
+                let tri = triangle_of_bvh(target, target.tri_order[i].to_u64())
+                if segment_triangle_hit(seg, tri) is .Some(hit) {
+                    st.hits.push(hit.t)
+                }
+            }
+        } else {
+            let li = node.left_or_first
+            st.seg_stack.push(li + 1u32)
+            st.seg_stack.push(li)
+        }
+    }
+
+    if st.hits.len() < 2 { return }
+    st.sort_hits()
+    let p0x = seg.p0.x.to_f64(); let p0y = seg.p0.y.to_f64(); let p0z = seg.p0.z.to_f64()
+    let dx = seg.p1.x.to_f64() - p0x; let dy = seg.p1.y.to_f64() - p0y; let dz = seg.p1.z.to_f64() - p0z
+    let edge_len = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    for k in 0..(st.hits.len() - 1) {
+        let t0 = st.hits[k]
+        let t1 = st.hits[k + 1]
+        if (t1 - t0) * edge_len <= pad { continue }
+        let tm = 0.5 * (t0 + t1)
+        let mid = v3((p0x + tm * dx).to_f32(), (p0y + tm * dy).to_f32(), (p0z + tm * dz).to_f32())
+        st.record_dist(cl_signed_distance(target, mid), mid)
+    }
+}
+
+priv fn ClearancePairState.check_tri_edges(
+    mut st: ClearancePairState,
+    tri_a: ClearanceTri,
+    tri_b: ClearanceTri,
+    ta: u64,
+    tb: u64,
+    bvh_a: TriBvh3D,
+    bvh_b: TriBvh3D,
+) {
+    let total_a = bvh_a.v0.len() * 3
+    for ea in 0..3 {
+        let seg = triangle_edge(tri_a, ea)
+        if segment_triangle_hit(seg, tri_b) is .Some(hit) {
+            if hit.strict && !st.saw_strict_pierce {
+                st.saw_strict_pierce = true
+                st.pierce_pt = hit.point
+            }
+            if mark_edge_once(mut st.probed_a, total_a, ta * 3 + ea) {
+                st.probe_edge_chords(bvh_b, seg)
+            }
+        }
+    }
+    let total_b = bvh_b.v0.len() * 3
+    for eb in 0..3 {
+        let seg = triangle_edge(tri_b, eb)
+        if segment_triangle_hit(seg, tri_a) is .Some(hit) {
+            if hit.strict && !st.saw_strict_pierce {
+                st.saw_strict_pierce = true
+                st.pierce_pt = hit.point
+            }
+            if mark_edge_once(mut st.probed_b, total_b, tb * 3 + eb) {
+                st.probe_edge_chords(bvh_a, seg)
+            }
+        }
+    }
+}
+
+priv fn ClearancePairState.check_edge_distances(mut st: ClearancePairState, tri_a: ClearanceTri, tri_b: ClearanceTri) {
+    for ea in 0..3 {
+        let sa = triangle_edge(tri_a, ea)
+        for eb in 0..3 {
+            if st.min_dist <= 0.0 { return }
+            let md = st.min_dist.to_f64()
+            let (d2, pt) = segment_pair_closest(sa, triangle_edge(tri_b, eb))
+            if d2 < md * md {
+                let d = std.f64.sqrt(d2).to_f32()
+                let snapped = if d <= CL_SURF_EPS { 0.0 } else { d }
+                st.record_dist(snapped, pt)
+            }
+        }
+    }
+}
+
+priv fn ClearancePairState.visit_leaf_pair(
+    mut st: ClearancePairState,
+    bvh_a: TriBvh3D,
+    bvh_b: TriBvh3D,
+    na: ClBvhNode,
+    nb: ClBvhNode,
+    check_pierce: bool,
+) {
+    let fa = na.left_or_first.to_u64()
+    let la = fa + na.count.to_u64()
+    let fb = nb.left_or_first.to_u64()
+    let lb = fb + nb.count.to_u64()
+    for ia in fa..la {
+        let ta = bvh_a.tri_order[ia].to_u64()
+        let tri_a = triangle_of_bvh(bvh_a, ta)
+        for ib in fb..lb {
+            let tb = bvh_b.tri_order[ib].to_u64()
+            let tri_b = triangle_of_bvh(bvh_b, tb)
+            if st.min_dist > 0.0 {
+                st.check_edge_distances(tri_a, tri_b)
+            }
+            if check_pierce {
+                st.check_tri_edges(tri_a, tri_b, ta, tb, bvh_a, bvh_b)
+            }
+        }
+    }
+}
+
+/// Probes the center of the overlapping root AABBs when it has positive thickness on all axes.
+/// A point strictly inside both closed meshes witnesses a penetration of at least `min(-sa, -sb)`,
+/// catching coincident identical meshes and deep interior overlap centers.
+priv fn ClearancePairState.probe_overlap_center(mut st: ClearancePairState, bvh_a: TriBvh3D, bvh_b: TriBvh3D) {
+    let ra = bvh_a.nodes[0]
+    let rb = bvh_b.nodes[0]
+    let mnx = cl_max_f32(ra.min_x, rb.min_x)
+    let mny = cl_max_f32(ra.min_y, rb.min_y)
+    let mnz = cl_max_f32(ra.min_z, rb.min_z)
+    let mxx = cl_min_f32(ra.max_x, rb.max_x)
+    let mxy = cl_min_f32(ra.max_y, rb.max_y)
+    let mxz = cl_min_f32(ra.max_z, rb.max_z)
+    let min_span = 2.0f32 * CL_SURF_EPS
+    if mxx - mnx <= min_span || mxy - mny <= min_span || mxz - mnz <= min_span { return }
+    let q = v3(0.5f32 * (mnx + mxx), 0.5f32 * (mny + mxy), 0.5f32 * (mnz + mxz))
+    let sa = cl_signed_distance(bvh_a, q)
+    if sa >= -CL_SURF_EPS { return }
+    let sb = cl_signed_distance(bvh_b, q)
+    if sb >= -CL_SURF_EPS { return }
+    st.record_dist(cl_max_f32(sa, sb), q)
+}
+
+@inline
+priv fn should_visit_pair(d2: f64, limit_sq: f64, eps_sq: f64) -> bool {
+    d2 <= eps_sq || d2 < limit_sq
+}
+
+/// Refines `(init_dist, init_pt)` from the vertex/centroid pass with a deterministic explicit-stack
+/// dual-BVH traversal covering edge-edge closest distance and edge-triangle crossings.
+priv fn refine_pair_clearance(bvh_a: TriBvh3D, bvh_b: TriBvh3D, init_dist: f32, init_pt: V3) -> (f32, V3) {
+    let eps = CL_SURF_EPS.to_f64()
+    let eps_sq = eps * eps
+    let st = ClearancePairState {
+        min_dist: init_dist,
+        worst_pt: init_pt,
+        saw_strict_pierce: false,
+        pierce_pt: init_pt,
+        probed_a: [],
+        probed_b: [],
+        hits: [],
+        seg_stack: [],
+    }
+
+    let stack: Vec<ClearanceNodePair> = Vec.with_capacity(64)
+    stack.push(ClearanceNodePair { a: 0u32, b: 0u32 })
+
+    while stack.len() > 0 {
+        let pair = stack.pop() catch { NotFound => break }
+        let na = bvh_a.nodes[pair.a.to_u64()]
+        let nb = bvh_b.nodes[pair.b.to_u64()]
+        let d2 = aabb_pair_dist_sq(na, nb)
+        let limit_sq = st.prune_limit_sq(eps_sq)
+        if !should_visit_pair(d2, limit_sq, eps_sq) { continue }
+
+        let leaf_a = na.count > 0u32
+        let leaf_b = nb.count > 0u32
+        if leaf_a && leaf_b {
+            st.visit_leaf_pair(bvh_a, bvh_b, na, nb, d2 <= eps_sq)
+            continue
+        }
+
+        let split_a = !leaf_a && (leaf_b || node_half_perimeter(na) >= node_half_perimeter(nb))
+        let (p_left, p_right) = if split_a {
+            let li = na.left_or_first
+            (ClearanceNodePair { a: li, b: pair.b }, ClearanceNodePair { a: li + 1u32, b: pair.b })
+        } else {
+            let li = nb.left_or_first
+            (ClearanceNodePair { a: pair.a, b: li }, ClearanceNodePair { a: pair.a, b: li + 1u32 })
+        }
+        let dl = aabb_pair_dist_sq(bvh_a.nodes[p_left.a.to_u64()], bvh_b.nodes[p_left.b.to_u64()])
+        let dr = aabb_pair_dist_sq(bvh_a.nodes[p_right.a.to_u64()], bvh_b.nodes[p_right.b.to_u64()])
+        if dl <= dr {
+            if should_visit_pair(dr, limit_sq, eps_sq) { stack.push(p_right) }
+            if should_visit_pair(dl, limit_sq, eps_sq) { stack.push(p_left) }
+        } else {
+            if should_visit_pair(dl, limit_sq, eps_sq) { stack.push(p_left) }
+            if should_visit_pair(dr, limit_sq, eps_sq) { stack.push(p_right) }
+        }
+    }
+
+    st.probe_overlap_center(bvh_a, bvh_b)
+    if st.saw_strict_pierce && st.min_dist >= 0.0 {
+        st.min_dist = -2.0f32 * CL_SURF_EPS
+        st.worst_pt = st.pierce_pt
+    }
+    (st.min_dist, st.worst_pt)
+}
