@@ -578,3 +578,116 @@ test "qa.video: check_decoded_video_ordinal accepts exact and equal-PTS VFR ordi
     }
     assert oob
 }
+
+priv fn encode_hold_fixture(
+    raw_path: str, out_path: str, vfr: bool, bframes: str,
+) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ffmpeg")
+    if vfr {
+        cmd.args = [
+            "-y", "-v", "error", "-nostdin",
+            "-f", "rawvideo", "-pix_fmt", "gray", "-s", "64x48", "-framerate", "25",
+            "-i", raw_path.clone(),
+            "-vf", "setpts='if(lt(N,5),N*100,500+(N-5))'",
+            "-fps_mode", "vfr",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "10", "-bf", bframes.clone(),
+            "-movflags", "+faststart", out_path.clone(),
+        ]
+    } else {
+        cmd.args = [
+            "-y", "-v", "error", "-nostdin",
+            "-f", "rawvideo", "-pix_fmt", "gray", "-s", "64x48", "-framerate", "25",
+            "-i", raw_path.clone(),
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "10", "-bf", bframes.clone(),
+            "-movflags", "+faststart", out_path.clone(),
+        ]
+    }
+    let res = std.sys.Process.run_status(cmd)?
+    assert res.status is std.sys.Exit.Code { code: 0u8 }
+}
+
+priv fn run_video_hold_qa(
+    video_path: str, hold: Option<str>,
+) -> (u8, std.json.Value) needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, Host } fails { std.json.Bad } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let rc = match hold {
+        .Some(range) => run_qa_args(["--video", video_path.clone(), "--strict-health", "--hold", range.clone(), "--json"])
+        .None => run_qa_args(["--video", video_path.clone(), "--strict-health", "--json"])
+    }
+    let parsed = assert_no_nan_json(std.sys.Stdio.Capture.stdout_text() ?? "")?
+    (rc, parsed)
+}
+
+test "qa.video: --hold matches actual VFR presentation timestamps instead of average fps" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("qa-vfr-hold")
+        let root = "target/qa-vfr-hold-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 100 grayscale 64x48 frames @ 25 fps timebase: 0..4 ramp up, 5..=40 freeze at 130,
+        // 41..99 ramp up (monotonic ramps avoid WCAG flash violations and low-luma flags).
+        let frame_px = 64u64 * 48u64
+        let raw: Vec<u8> = Vec.with_capacity(100 * frame_px)
+        for f in 0..100u64 {
+            let v: u8 = if f < 5 { (60 + f * 12).to_u8() }
+                else if f <= 40 { 130u8 }
+                else { (60 + (f - 41) * 3).to_u8() }
+            for _ in 0..frame_px { raw.push(v) }
+        }
+        let raw_path = std.path.join_in(flavor, root, "late.gray")
+        std.sys.Fs.write(raw_path, raw)?
+
+        // VFR: 0..4 at 0, 4, 8, 12, 16 s; frozen 5..=40 at 20.00..21.40 s (ends 21.44 s);
+        // average fps ~4.2 would falsely map 5..=40 to ~1.2..9.5 s.
+        for (name, bf) in [("vfr.mp4", "0"), ("vfr_bf2.mp4", "2")] {
+            let mp4 = std.path.join_in(flavor, root, name)
+            encode_hold_fixture(raw_path, mp4, true, bf)?
+
+            let (rc_none, j_none) = run_video_hold_qa(mp4, .None)?
+            assert rc_none == 1u8
+            let std.json.Value.List { items: spans_none } = j_none.get("picture")?.get("frozen_spans")? else {
+                assert false; return
+            }
+            assert spans_none.len() == 1
+            assert stream_json_u64(spans_none[0].get("start_frame")?) == 5
+            assert stream_json_u64(spans_none[0].get("end_frame")?) == 40
+
+            // Wrong interval (matches average-FPS mapping) must still fail.
+            let (rc_wrong, j_wrong) = run_video_hold_qa(mp4, .Some("0..10"))?
+            assert rc_wrong == 1u8
+            let std.json.Value.List { items: spans_wrong } = j_wrong.get("picture")?.get("frozen_spans")? else {
+                assert false; return
+            }
+            assert spans_wrong.len() == 1
+            assert stream_json_u64(spans_wrong[0].get("start_frame")?) == 5
+            assert stream_json_u64(spans_wrong[0].get("end_frame")?) == 40
+
+            // True VFR PTS interval exempts all 36 frozen frames.
+            let (rc_ok, j_ok) = run_video_hold_qa(mp4, .Some("20..21.44"))?
+            assert rc_ok == 0u8
+            assert j_ok.get("passed")? == std.json.Value.Bool { value: true }
+
+            // Partial overlap 20..20.2 exempts frames 5..=9 and leaves 10..=40 (31 >= 30) flagged.
+            let (rc_part, j_part) = run_video_hold_qa(mp4, .Some("20..20.2"))?
+            assert rc_part == 1u8
+            let std.json.Value.List { items: spans_part } = j_part.get("picture")?.get("frozen_spans")? else {
+                assert false; return
+            }
+            assert spans_part.len() == 1
+            assert stream_json_u64(spans_part[0].get("start_frame")?) == 10
+            assert stream_json_u64(spans_part[0].get("end_frame")?) == 40
+            assert stream_json_u64(spans_part[0].get("frames")?) == 31
+        }
+
+        // CFR control (25 fps): frozen 5..=40 is at 0.20..1.60 s.
+        let cfr = std.path.join_in(flavor, root, "cfr.mp4")
+        encode_hold_fixture(raw_path, cfr, false, "0")?
+        let (rc_cfr_ok, _) = run_video_hold_qa(cfr, .Some("0..10"))?
+        assert rc_cfr_ok == 0u8
+        let (rc_cfr_bad, _) = run_video_hold_qa(cfr, .Some("20..21.44"))?
+        assert rc_cfr_bad == 1u8
+    }
+}
