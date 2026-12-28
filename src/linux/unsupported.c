@@ -80,13 +80,26 @@ uint32_t bloodshot_scene3d_outline(uint32_t, uint32_t, uint32_t, uint8_t *, size
 uint32_t bloodshot_viewer_slice(uint32_t) { return 0u; }
 // Region-render scissor is a MetalRT optimization; other hosts render the full frame and slice.
 void bloodshot_pathtrace_region(uint32_t, uint32_t, uint32_t, uint32_t) {}
-// Single-pixel MetalRT light-attribution probe is currently Metal-only.
-uint64_t bloodshot_pathtrace_pick(const float *, uint64_t, const uint32_t *, uint64_t,
-                                  const uint32_t *, uint64_t, const uint32_t *, uint64_t,
-                                  const float *, uint64_t, uint32_t, const float *, uint64_t,
-                                  const uint32_t *, uint64_t, const uint32_t *, uint64_t,
-                                  uint32_t, uint32_t, uint32_t, uint32_t, float *, uint64_t) {
-  return 0u;
+// Single-pixel CPU light-attribution probe shared by Linux and Windows.
+uint64_t bloodshot_pathtrace_pick(
+    const float *v, uint64_t nv, const uint32_t *i, uint64_t ni,
+    const uint32_t *s, uint64_t ns, const uint32_t *maps, uint64_t nm,
+    const float *p, uint64_t np, uint32_t patch_mesh, const float *patch_tail, uint64_t patch_len,
+    const uint32_t *mat_exts, uint64_t nme, const uint32_t *ext_of_draw, uint64_t neod,
+    uint32_t w, uint32_t h, uint32_t px, uint32_t py, float *out, uint64_t out_len) {
+  static _Thread_local Scene picker;
+  const bool slices_ok = (!nv || v) && (!ni || i) && (!ns || s) && (!nm || maps) &&
+                         (!np || p) && (!patch_len || patch_tail) &&
+                         (!nme || mat_exts) && (!neod || ext_of_draw);
+  if (!slices_ok) return stage_canvas_result("invalid Scene3D pick slice");
+  const char *err = pt_mat_ext_pending(mat_exts, nme, ext_of_draw, neod);
+  if (err) return stage_canvas_result(err);
+  Patch pose = { .data = patch_tail, .n = patch_len, .mesh = patch_mesh };
+  Input in = { v, i, s, maps, p, nv, ni, ns, nm, np };
+  err = pt_prepare(&picker, in, patch_len > 0 ? &pose : NULL, 0);
+  pt_mat_ext_clear_pending();
+  if (!err) err = pt_pick(&picker, ext_of_draw, neod, w, h, px, py, out, out_len);
+  return stage_canvas_result(err);
 }
 
 // Shared by Linux and Windows. Return the byte count of the diagnostic.

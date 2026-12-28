@@ -467,6 +467,17 @@ Response pt_eval(const Lobes *l,V dir) {
   }
   return r;
 }
+V pt_eval_coat(const Lobes *l,V dir) {
+  if (l->fiber || !(l->coat>0.f) || (!l->ps && !l->pc)) return rgb(0);
+  V dc_dir=project(l->coat_frame,dir);
+  if (dc_dir.z<=0.f) return rgb(0);
+  V vc=l->coat_view,hc=unit(vc+dc_dir);
+  V2 axis={l->gloss,l->gloss};
+  float dc=density(vc,hc,axis);
+  V c=dc*l->coat*film_ext(l->m,sat(dot(vc,hc)),l->coat,l->coat_param.w,l->film_nm)*smith(dc_dir,axis)*l->coat_boost;
+  if (l->fuzz_weight>0.f) c*=1.f-l->fuzz_weight*l->fuzz_ltc.z;
+  return c;
+}
 V pt_scatter(const Lobes *l,float a,float b,float z) {
   if (l->fiber) return pt_fiber_scatter(&l->strand,l->frame.y,a,b,z);
   V2 xy=disk(a,b);

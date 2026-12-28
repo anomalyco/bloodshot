@@ -170,6 +170,7 @@ const void *pt_energy(size_t *n);
 const char *pt_gpu(Scene *s,Exposure *e,bool *active);
 Lobes pt_finish(const Material *m,const Surface *s,V view);
 Response pt_eval(const Lobes *l,V dir);
+V pt_eval_coat(const Lobes *l,V dir);
 V pt_scatter(const Lobes *l,float a,float b,float z);
 bool pt_rough_dielectric(const Material *m,const Surface *s,V in_dir,float eta,
                          float tr_rough,unsigned depth,float u0,float u1,float u2,
