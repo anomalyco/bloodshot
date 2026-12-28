@@ -99,10 +99,10 @@ static __attribute__((always_inline)) inline void smooth_pixel(Filter *f,unsigne
   float gcap_reach=dual && gloss_cap ? .08f+2*gclum+sqrtf(gcw) : 0;
   float ring_v0=ring ? sq(.16f+.18f*clum) : 0;
   float phi_n2=sq(c[BS_CAM_PHI_N]),phi_z_step=c[BS_CAM_PHI_Z]*step;
-  bool use_lobe=!edge && !(e->control&Wide) && g.rough>=0 && g.rough<.5f && g.second>0;
+  bool lobe_ok=!edge && !(e->control&Wide) && g.rough>=0 && g.rough<.5f;
   float slope=c[BS_CAM_CLOSE_TAN_HALF_FOV]>0 ? .5f*(c[BS_CAM_TAN_HALF_FOV]+c[BS_CAM_CLOSE_TAN_HALF_FOV]) : c[BS_CAM_TAN_HALF_FOV];
-  float d2_unit=use_lobe ? sq(step*2*slope*g.z/height) : 0;
-  float c2=use_lobe ? sq(g.second*sq(g.rough)) : 0,c2_hi=hi(1.e-12f,c2),c2_lim=19*c2;
+  float d2_unit=lobe_ok ? sq(step*2*slope*g.z/height) : 0;
+  float r4=lobe_ok ? sq(sq(g.rough)) : 0;
   V4 win[49];
   float l2[49];
   if (ring) {
@@ -135,18 +135,23 @@ static __attribute__((always_inline)) inline void smooth_pixel(Filter *f,unsigne
       V value=tap.xyz;
       float lobe_w=1.f;
       if (!edge) {
-        if (use_lobe) {
-          float d2=(i*i+j*j)*d2_unit;
-          if (d2>c2_lim) {
-            if (!dual) continue;
-            lobe_w=0.f;
-          } else {
-            float lobe=1+d2/c2_hi;
-            lobe_w=1.f/sq(lobe);
-            if (!dual) k*=lobe_w;
+        Guide h=grow[a];
+        if (lobe_ok) {
+          // Gate symmetrically when one side's principal reflected ray missed
+          // (second == 0) so a dark gap cannot pull in a bright reflected edge.
+          float sec=g.second>0 ? (h.second>0 ? lo(g.second,h.second) : g.second) : h.second;
+          if (sec>0) {
+            float d2=(i*i+j*j)*d2_unit,c2=sq(sec)*r4;
+            if (d2>19*c2) {
+              if (!dual) continue;
+              lobe_w=0.f;
+            } else {
+              float lobe=1+d2/hi(1.e-12f,c2);
+              lobe_w=1.f/sq(lobe);
+              if (!dual) k*=lobe_w;
+            }
           }
         }
-        Guide h=grow[a];
         V dn=g.normal-h.normal,da=g.tint-h.tint;
         float dz=fabsf(g.z-h.z)/hi(.0001f,phi_z_step*lo(g.z,h.z));
         k*=exp2f(-dot(dn,dn)/phi_n2-dz-5*dot(da,da)-3*fabsf(g.rough-h.rough));
