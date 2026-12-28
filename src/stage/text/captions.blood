@@ -1,0 +1,664 @@
+/// Word-timed captions, pure-Blood SRT and WebVTT export, and active-word `Stage` rendering.
+///
+/// Every cue and word uses half-open nanosecond intervals `[start_ns, end_ns)`. All public structs
+/// expose `pub` fields with defaults so external film namespaces can build them as struct literals.
+namespace bloodshot
+
+/// One timed word inside a `CaptionCue`.
+@derive(Eq, Show)
+pub struct CaptionWord {
+    pub text: str = ""
+    pub start_ns: u64 = 0
+    pub end_ns: u64 = 0
+}
+
+/// One timed subtitle cue, carrying word-level timings, plain text, or both.
+///
+/// When `text` is empty, SRT and plain WebVTT export join `words` with single spaces. When `text`
+/// is non-empty, SRT and plain WebVTT preserve `text` (including explicit line breaks), while
+/// WebVTT `word_timing` and active-word `Stage` rendering use `words` whenever `words` contains
+/// at least one non-blank token.
+@derive(Eq, Show)
+pub struct CaptionCue {
+    pub start_ns: u64 = 0
+    pub end_ns: u64 = 0
+    pub words: Vec<CaptionWord> = []
+    pub text: str = ""
+}
+
+/// How the currently spoken word is marked in `draw_captions`.
+@derive(Copy, Eq)
+pub enum CaptionHighlight {
+    /// Crisp editorial ink shift only (upcoming -> active -> spoken).
+    Ink
+    /// Ink shift plus a thin rule drawn `offset_pt` below the active word's line box.
+    Underline { thickness_pt: f32 = 2.0, offset_pt: f32 = 0.5 }
+    /// Ink shift plus a subtle rounded backing tint behind the active word.
+    Tint {
+        fill: ui.Color = ui.Color.srgb(255u8, 255u8, 255u8, 0.14)
+        radius_pt: f32 = 6.0
+        pad_x_pt: f32 = 5.0
+    }
+}
+
+/// The cue and optional spoken word active at a single film timestamp `t_ns`.
+@derive(Copy, Eq, Show)
+pub struct ActiveCaption {
+    /// Index of the active cue in the slice passed to `active_caption`.
+    pub cue_index: u64 = 0
+    /// Index of the word whose `[start_ns, end_ns)` contains `t_ns`, or `.None` in gaps or plain cues.
+    pub word_index: Option<u64> = .None
+    /// Count of words in the active cue that have finished by `t_ns`.
+    pub spoken_count: u64 = 0
+    /// Normalized progress `0.0..=1.0` through the active word (`0.0` when `word_index` is `.None`).
+    pub word_progress: f32 = 0.0
+}
+
+/// Typography, placement, colors, and active-word styling for `draw_captions`.
+///
+/// Defaults fit a `CanvasSpec.hd1080p60()` (960 x 540 logical pt) lower third on a dark stage.
+pub struct CaptionStyle {
+    /// View-tree key scoping all emitted caption nodes.
+    pub key: str = "captions"
+    /// Horizontal anchor of each wrapped line (logical pt).
+    pub align: AlignX = AlignX.Center(480.0)
+    /// Top of the first line box (logical pt).
+    pub y_pt: f32 = 440.0
+    /// Maximum wrapped line width before breaking between words (logical pt).
+    pub max_w_pt: f32 = 760.0
+    /// Font face slot (`ui.FACE_*`, `FACE_*`, or registered slot `16..=255`).
+    pub face: u8 = ui.FACE_SEMIBOLD
+    /// Font size in logical points.
+    pub size_pt: f32 = 22.0
+    /// Line pitch as a multiple of `size_pt` (floored to the standard `16/13` line box).
+    pub line_height_em: f32 = 1.35
+    /// Ink for the currently spoken word (and for plain cues without word timings).
+    pub active_color: ui.Color = ui.Color.srgb(250u8, 250u8, 252u8, 1.0)
+    /// Ink for words already spoken in the active cue.
+    pub spoken_color: ui.Color = ui.Color.srgb(214u8, 216u8, 224u8, 0.92)
+    /// Ink for words not yet spoken in the active cue.
+    pub upcoming_color: ui.Color = ui.Color.srgb(168u8, 172u8, 184u8, 0.72)
+    /// Active-word highlight treatment.
+    pub highlight: CaptionHighlight = CaptionHighlight.Ink
+    /// Smooth color and highlight ramp in nanoseconds on word onset and release (`0` = instant).
+    pub transition_ns: u64 = 60_000_000
+    /// Cue fade-in and fade-out duration in nanoseconds (`0` = hard cut).
+    pub fade_ns: u64 = 80_000_000
+    /// Optional `Stage.surface` plate laid behind the wrapped caption block.
+    pub surface: Option<bloodshot.gpu.Surface> = .None
+    /// Horizontal padding around the caption block when `surface` is set (logical pt).
+    pub pad_x_pt: f32 = 18.0
+    /// Vertical padding around the caption block when `surface` is set (logical pt).
+    pub pad_y_pt: f32 = 10.0
+}
+
+// =============================================================================================
+// Active cue / word selection
+// =============================================================================================
+
+priv fn caption_ratio01(num: u64, den: u64) -> f32 {
+    if den == 0 { return 1.0 }
+    if num >= den { return 1.0 }
+    ui.clamp01((num.to_f64() / den.to_f64()).to_f32())
+}
+
+/// Selects the active cue and word at `t_ns` using half-open `[start_ns, end_ns)` intervals.
+/// When multiple cues or words overlap (including unsorted slices), the latest `start_ns` wins,
+/// breaking ties by later slice index.
+pub fn active_caption(cues: [CaptionCue], t_ns: u64) -> Option<ActiveCaption> {
+    let best_cue: Option<u64> = .None
+    let best_start: u64 = 0
+    for i in 0..cues.len {
+        let c = cues[i]
+        if c.start_ns <= t_ns && t_ns < c.end_ns {
+            if best_cue.is_none() || c.start_ns >= best_start {
+                best_cue = .Some(i)
+                best_start = c.start_ns
+            }
+        }
+    }
+    let .Some(cue_index) = best_cue else { return .None }
+    let cue = cues[cue_index]
+    let best_word: Option<u64> = .None
+    let best_word_start: u64 = 0
+    let spoken_count: u64 = 0
+    for j in 0..cue.words.len() {
+        let w = cue.words[j]
+        if w.start_ns <= t_ns && w.end_ns <= t_ns {
+            spoken_count += 1
+        }
+        if w.start_ns <= t_ns && t_ns < w.end_ns {
+            if best_word.is_none() || w.start_ns >= best_word_start {
+                best_word = .Some(j)
+                best_word_start = w.start_ns
+            }
+        }
+    }
+    let word_progress: f32 = if best_word is .Some(wi) {
+        let w = cue.words[wi]
+        caption_ratio01(t_ns - w.start_ns, w.end_ns - w.start_ns)
+    } else {
+        0.0
+    }
+    .Some(ActiveCaption { cue_index, word_index: best_word, spoken_count, word_progress })
+}
+
+// =============================================================================================
+// SRT and WebVTT export
+// =============================================================================================
+
+/// Rounds nanoseconds to the nearest millisecond (half-up) without overflowing `u64`.
+priv fn round_caption_ns_to_ms(ns: u64) -> u64 {
+    let whole = ns / NS_PER_MS
+    let rem = ns % NS_PER_MS
+    if rem >= NS_PER_MS / 2 { whole + 1 } else { whole }
+}
+
+priv fn push_padded_two(mut out: str, val: u64) {
+    if val < 10 { out.push("0") }
+    std.text.push_u64(mut out, val)
+}
+
+priv fn push_padded_three(mut out: str, val: u64) {
+    if val < 10 {
+        out.push("00")
+    } else if val < 100 {
+        out.push("0")
+    }
+    std.text.push_u64(mut out, val)
+}
+
+priv fn push_caption_timestamp(mut out: str, total_ms: u64, sep: str) {
+    let millis = total_ms % 1000
+    let total_s = total_ms / 1000
+    let secs = total_s % 60
+    let total_m = total_s / 60
+    let mins = total_m % 60
+    let hours = total_m / 60
+    push_padded_two(mut out, hours)
+    out.push(":")
+    push_padded_two(mut out, mins)
+    out.push(":")
+    push_padded_two(mut out, secs)
+    out.push(sep)
+    push_padded_three(mut out, millis)
+}
+
+priv fn sanitize_caption_arrows(text: str, vtt: bool) -> str {
+    // Neither replacement can form a new `-->`, even from `---->`.
+    if vtt { text.replace("-->", "--&gt;") } else { text.replace("-->", "-- >") }
+}
+
+priv fn normalize_caption_newlines(text: str) -> str {
+    text.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+priv fn collapse_caption_whitespace(raw: str) -> str {
+    let flat = raw.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    let parts = flat.split(" ")
+    let out = ""
+    let wrote = false
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.is_empty() { continue }
+        if wrote { out.push(" ") }
+        out.push(p)
+        wrote = true
+    }
+    out
+}
+
+priv fn CaptionCue.rounded_span_ms(cue: CaptionCue) -> Option<(u64, u64)> {
+    if cue.end_ns <= cue.start_ns { return .None }
+    let start_ms = round_caption_ns_to_ms(cue.start_ns)
+    let end_ms = round_caption_ns_to_ms(cue.end_ns)
+    if end_ms <= start_ms {
+        .Some((start_ms, start_ms + 1))
+    } else {
+        .Some((start_ms, end_ms))
+    }
+}
+
+priv fn CaptionCue.sanitize_body(raw: str, vtt: bool) -> str {
+    let norm = normalize_caption_newlines(raw)
+    let safe = sanitize_caption_arrows(norm, vtt)
+    let lines = safe.split("\n")
+    let out = ""
+    let wrote = false
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.trim().is_empty() { continue }
+        if wrote { out.push("\n") }
+        out.push(line)
+        wrote = true
+    }
+    out
+}
+
+priv fn CaptionCue.plain_body(cue: CaptionCue, vtt: bool) -> str {
+    if !cue.text.is_empty() {
+        return CaptionCue.sanitize_body(cue.text, vtt)
+    }
+    let out = ""
+    let wrote = false
+    for i in 0..cue.words.len() {
+        let tok = collapse_caption_whitespace(cue.words[i].text)
+        if tok.is_empty() { continue }
+        if wrote { out.push(" ") }
+        out.push(sanitize_caption_arrows(tok, vtt))
+        wrote = true
+    }
+    out
+}
+
+priv fn CaptionCue.vtt_timed_body(cue: CaptionCue, start_ms: u64, end_ms: u64) -> str {
+    let out = ""
+    let prev_ms = start_ms
+    let wrote = false
+    for i in 0..cue.words.len() {
+        let w = cue.words[i]
+        let tok = collapse_caption_whitespace(w.text)
+        if tok.is_empty() { continue }
+        if wrote { out.push(" ") }
+        let w_ms = round_caption_ns_to_ms(w.start_ns)
+        if w_ms > prev_ms && w_ms < end_ms {
+            out.push("<")
+            push_caption_timestamp(mut out, w_ms, ".")
+            out.push(">")
+            prev_ms = w_ms
+        }
+        out.push(sanitize_caption_arrows(tok, true))
+        wrote = true
+    }
+    if wrote { out } else { CaptionCue.sanitize_body(cue.text, true) }
+}
+
+/// Formats `cues` as deterministic UTF-8 SubRip (`.srt`) text with `HH:MM:SS,mmm` timestamps.
+/// Empty or non-positive-duration cues are skipped; `-->` and blank lines inside cue bodies are
+/// sanitized so they cannot break cue framing.
+pub fn format_srt(cues: [CaptionCue]) -> str {
+    let out = ""
+    let seq: u64 = 0
+    for i in 0..cues.len {
+        let cue = cues[i]
+        let .Some((start_ms, end_ms)) = cue.rounded_span_ms() else { continue }
+        let body = cue.plain_body(false)
+        if body.is_empty() { continue }
+        if seq > 0 { out.push("\n") }
+        seq += 1
+        std.text.push_u64(mut out, seq)
+        out.push("\n")
+        push_caption_timestamp(mut out, start_ms, ",")
+        out.push(" --> ")
+        push_caption_timestamp(mut out, end_ms, ",")
+        out.push("\n")
+        out.push(body)
+        out.push("\n")
+    }
+    out
+}
+
+/// Formats `cues` as deterministic UTF-8 WebVTT (`.vtt`) text with `HH:MM:SS.mmm` timestamps.
+/// When `word_timing` is `true`, cues with `words` emit monotonic inline `<HH:MM:SS.mmm>` tags
+/// strictly inside the cue's rounded `(start, end)` span.
+pub fn format_vtt(cues: [CaptionCue], word_timing: bool = false) -> str {
+    let out = "WEBVTT\n"
+    for i in 0..cues.len {
+        let cue = cues[i]
+        let .Some((start_ms, end_ms)) = cue.rounded_span_ms() else { continue }
+        let body = if word_timing && !cue.words.is_empty() {
+            cue.vtt_timed_body(start_ms, end_ms)
+        } else {
+            cue.plain_body(true)
+        }
+        if body.is_empty() { continue }
+        out.push("\n")
+        push_caption_timestamp(mut out, start_ms, ".")
+        out.push(" --> ")
+        push_caption_timestamp(mut out, end_ms, ".")
+        out.push("\n")
+        out.push(body)
+        out.push("\n")
+    }
+    out
+}
+
+// =============================================================================================
+// Active-word Stage rendering
+// =============================================================================================
+
+priv struct CaptionToken {
+    priv text: str
+    priv width: f32
+    priv word_idx: u64
+}
+
+@derive(Copy)
+priv struct CaptionSpan {
+    priv start: u64
+    priv end: u64
+    priv width: f32
+}
+
+priv struct CaptionPlainLine {
+    priv text: str
+    priv width: f32
+}
+
+@derive(Copy)
+priv struct CaptionBounds {
+    priv min_x: f32
+    priv max_x: f32
+    priv total_h: f32
+}
+
+priv fn nonneg_finite_f32(val: f32) -> f32 {
+    if std.f32.is_finite(val) { ui.nonneg_f32(val) } else { 0.0 }
+}
+
+priv fn caption_coord(stage: Stage, c: f32) -> f32 {
+    if stage.bleed_open { c } else { ui.nonneg_f32(c) }
+}
+
+priv fn CaptionStyle.is_valid(style: CaptionStyle) -> bool {
+    let ax = match style.align {
+        AlignX.Left(x) => x
+        AlignX.Center(x) => x
+        AlignX.Right(x) => x
+    }
+    std.f32.is_finite(ax)
+        && std.f32.is_finite(style.y_pt)
+        && std.f32.is_finite(style.size_pt) && style.size_pt > 0.0
+        && std.f32.is_finite(style.max_w_pt) && style.max_w_pt > 0.0
+        && std.f32.is_finite(style.line_height_em)
+}
+
+priv fn CaptionStyle.row_pitch(style: CaptionStyle, lh: f32) -> f32 {
+    std.num.max<f32>(lh, style.size_pt * style.line_height_em)
+}
+
+priv fn CaptionCue.fade_alpha(cue: CaptionCue, t_ns: u64, fade_ns: u64) -> f32 {
+    if fade_ns == 0 || cue.end_ns <= cue.start_ns { return 1.0 }
+    let half = (cue.end_ns - cue.start_ns) / 2
+    let eff = std.num.min<u64>(fade_ns, half)
+    if eff == 0 { return 1.0 }
+    let in_a = smoother(caption_ratio01(t_ns - cue.start_ns, eff))
+    let out_a = smoother(caption_ratio01(cue.end_ns - t_ns, eff))
+    std.num.min<f32>(in_a, out_a)
+}
+
+priv fn CaptionWord.blend_at(
+    w: CaptionWord,
+    t_ns: u64,
+    is_winner: bool,
+    style: CaptionStyle,
+) -> (ui.Color, f32) {
+    if t_ns < w.start_ns {
+        return (style.upcoming_color, 0.0)
+    }
+    if t_ns < w.end_ns {
+        if !is_winner { return (style.spoken_color, 0.0) }
+        if style.transition_ns == 0 { return (style.active_color, 1.0) }
+        let ramp = std.num.min<u64>(style.transition_ns, w.end_ns - w.start_ns)
+        let u = smoother(caption_ratio01(t_ns - w.start_ns, ramp))
+        return (mix_color(style.upcoming_color, style.active_color, u), u)
+    }
+    if style.transition_ns == 0 || w.end_ns <= w.start_ns {
+        return (style.spoken_color, 0.0)
+    }
+    let u = smoother(caption_ratio01(t_ns - w.end_ns, style.transition_ns))
+    (mix_color(style.active_color, style.spoken_color, u), 1.0 - u)
+}
+
+priv fn wrap_caption_tokens(tokens: [CaptionToken], space_w: f32, max_w: f32) -> Vec<CaptionSpan> {
+    let lines: Vec<CaptionSpan> = []
+    if tokens.len == 0 { return lines }
+    let start: u64 = 0
+    let cur_w: f32 = tokens[0].width
+    for i in 1..tokens.len {
+        let ww = tokens[i].width
+        if cur_w + space_w + ww > max_w {
+            lines.push(CaptionSpan { start, end: i, width: cur_w })
+            start = i
+            cur_w = ww
+        } else {
+            cur_w = cur_w + space_w + ww
+        }
+    }
+    lines.push(CaptionSpan { start, end: tokens.len, width: cur_w })
+    lines
+}
+
+priv fn wrap_caption_plain(raw: str, style: CaptionStyle, space_w: f32) -> Vec<CaptionPlainLine> {
+    let out: Vec<CaptionPlainLine> = []
+    let norm = normalize_caption_newlines(raw)
+    let paras = norm.split("\n")
+    for pi in 0..paras.len() {
+        let flat = collapse_caption_whitespace(paras[pi])
+        if flat.is_empty() { continue }
+        let words = flat.split(" ")
+        let cur = ""
+        let cur_w: f32 = 0.0
+        for wi in 0..words.len() {
+            let word = words[wi]
+            let ww = text_w(word, style.size_pt, style.face)
+            if cur.is_empty() {
+                cur = word.clone()
+                cur_w = ww
+            } else if cur_w + space_w + ww > style.max_w_pt {
+                out.push(CaptionPlainLine { text: cur.clone(), width: cur_w })
+                cur = word.clone()
+                cur_w = ww
+            } else {
+                cur.push(" ")
+                cur.push(word)
+                cur_w = cur_w + space_w + ww
+            }
+        }
+        if !cur.is_empty() {
+            out.push(CaptionPlainLine { text: move cur, width: cur_w })
+        }
+    }
+    out
+}
+
+priv fn CaptionBounds.from_widths(widths: [f32], align: AlignX, lh: f32, pitch: f32) -> CaptionBounds {
+    let first_x = align.left(widths[0])
+    let min_x = first_x
+    let max_x = first_x + widths[0]
+    for i in 1..widths.len {
+        let lx = align.left(widths[i])
+        let rx = lx + widths[i]
+        if lx < min_x { min_x = lx }
+        if rx > max_x { max_x = rx }
+    }
+    let total_h = (widths.len - 1).to_f32() * pitch + lh
+    CaptionBounds { min_x, max_x, total_h }
+}
+
+priv fn draw_caption_surface(
+    mut stage: Stage,
+    bounds: CaptionBounds,
+    style: CaptionStyle,
+    surf: bloodshot.gpu.Surface,
+    alpha: f32,
+) {
+    let px = nonneg_finite_f32(style.pad_x_pt)
+    let py = nonneg_finite_f32(style.pad_y_pt)
+    let rx = caption_coord(stage, bounds.min_x - px)
+    let ry = caption_coord(stage, style.y_pt - py)
+    let rw = (bounds.max_x + px) - rx
+    let rh = (style.y_pt + bounds.total_h + py) - ry
+    if rw > 0.01 && rh > 0.01 {
+        stage.surface(ui.Rect.new(rx, ry, rw, rh), surf, alpha)
+    }
+}
+
+priv fn draw_caption_mark(
+    mut v: ui.View<PreviewMsg>,
+    stage: Stage,
+    idx: u64,
+    x: f32,
+    y: f32,
+    w: f32,
+    lh: f32,
+    style: CaptionStyle,
+    alpha: f32,
+) {
+    if alpha <= 0.004 || w <= 0.01 { return }
+    match style.highlight {
+        CaptionHighlight.Ink => ()
+        CaptionHighlight.Underline { thickness_pt, offset_pt } => {
+            if !std.f32.is_finite(thickness_pt) || thickness_pt <= 0.01 || !std.f32.is_finite(offset_pt) {
+                return
+            }
+            let uy = caption_coord(stage, y + lh + offset_pt)
+            let ux = caption_coord(stage, x)
+            let fill = with_alpha(style.active_color, style.active_color.a * alpha)
+            let _ = draw_panel_spec(mut v, "u${idx}", ui.Rect.new(ux, uy, w, thickness_pt), PanelSpec {
+                radius: thickness_pt * 0.5
+                fill
+            })
+        }
+        CaptionHighlight.Tint { fill, radius_pt, pad_x_pt } => {
+            let tpx = nonneg_finite_f32(pad_x_pt)
+            let trad = nonneg_finite_f32(radius_pt)
+            let tx = caption_coord(stage, x - tpx)
+            let tw = (x + w + tpx) - tx
+            let tinted = with_alpha(fill, fill.a * alpha)
+            let _ = draw_panel_spec(mut v, "h${idx}", ui.Rect.new(tx, caption_coord(stage, y), tw, lh), PanelSpec {
+                radius: trad
+                fill: tinted
+            })
+        }
+    }
+}
+
+priv fn draw_caption_words(
+    mut v: ui.View<PreviewMsg>,
+    mut stage: Stage,
+    cue: CaptionCue,
+    tokens: [CaptionToken],
+    act: ActiveCaption,
+    t_ns: u64,
+    style: CaptionStyle,
+    cue_alpha: f32,
+) {
+    let lh = line_height(style.size_pt)
+    let pitch = style.row_pitch(lh)
+    let space_w = text_w(" ", style.size_pt, style.face)
+    let lines = wrap_caption_tokens(tokens, space_w, style.max_w_pt)
+    let widths: Vec<f32> = Vec.with_capacity(lines.len())
+    for i in 0..lines.len() { widths.push(lines[i].width) }
+    let bounds = CaptionBounds.from_widths(widths.view_of(), style.align, lh, pitch)
+
+    let opened_layer = style.surface.is_some() && !stage.layer_open
+    if opened_layer {
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: cue_alpha })
+    }
+    let item_alpha = if opened_layer { 1.0 } else { cue_alpha }
+    if style.surface is .Some(surf) {
+        draw_caption_surface(mut stage, bounds, style, surf, item_alpha)
+    }
+
+    v.stack(style.key, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+        for li in 0..lines.len() {
+            let line = lines[li]
+            let at_x = style.align.left(line.width)
+            let line_y = style.y_pt + li.to_f32() * pitch
+            for ti in line.start..line.end {
+                let tok = tokens[ti]
+                let is_winner = act.word_index == .Some(tok.word_idx)
+                let (ink, weight) = cue.words[tok.word_idx].blend_at(t_ns, is_winner, style)
+                draw_caption_mark(mut v, stage, ti, at_x, line_y, tok.width, lh, style, weight * item_alpha)
+                draw_text_spec(mut v, mut stage, "w${ti}", tok.text, TextSpec {
+                    x: at_x
+                    y: line_y
+                    size_pt: style.size_pt
+                    face: style.face
+                    ink: with_alpha(ink, ink.a * item_alpha)
+                })
+                at_x = at_x + tok.width + space_w
+            }
+        }
+    }
+    if opened_layer { stage.layer_end(v) }
+}
+
+priv fn draw_caption_plain(
+    mut v: ui.View<PreviewMsg>,
+    mut stage: Stage,
+    raw: str,
+    style: CaptionStyle,
+    cue_alpha: f32,
+) {
+    let lh = line_height(style.size_pt)
+    let pitch = style.row_pitch(lh)
+    let space_w = text_w(" ", style.size_pt, style.face)
+    let lines = wrap_caption_plain(raw, style, space_w)
+    if lines.is_empty() { return }
+    let widths: Vec<f32> = Vec.with_capacity(lines.len())
+    for i in 0..lines.len() { widths.push(lines[i].width) }
+    let bounds = CaptionBounds.from_widths(widths.view_of(), style.align, lh, pitch)
+
+    let opened_layer = style.surface.is_some() && !stage.layer_open
+    if opened_layer {
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: cue_alpha })
+    }
+    let item_alpha = if opened_layer { 1.0 } else { cue_alpha }
+    if style.surface is .Some(surf) {
+        draw_caption_surface(mut stage, bounds, style, surf, item_alpha)
+    }
+
+    let ink = with_alpha(style.active_color, style.active_color.a * item_alpha)
+    v.stack(style.key, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+        for li in 0..lines.len() {
+            let line = lines[li]
+            let lx = style.align.left(line.width)
+            let ly = style.y_pt + li.to_f32() * pitch
+            draw_text_spec(mut v, mut stage, "l${li}", line.text, TextSpec {
+                x: lx
+                y: ly
+                size_pt: style.size_pt
+                face: style.face
+                ink
+            })
+        }
+    }
+    if opened_layer { stage.layer_end(v) }
+}
+
+/// Draws the active caption cue at `t_ns` onto `v` and `stage` as a pure function of `t_ns`.
+///
+/// Wraps words within `style.max_w_pt`, smoothly shifts spoken/active/upcoming word ink, and
+/// emits auto-fitted `draw_text_spec` runs so `verify` sees zero `text_overflow`. When
+/// `style.surface` is set outside an open pre-comp layer, the plate and words are wrapped in one
+/// layer so the surface sits beneath the text and fades with it as a single object.
+pub fn draw_captions(
+    mut v: ui.View<PreviewMsg>,
+    mut stage: Stage,
+    cues: [CaptionCue],
+    t_ns: u64,
+    style: CaptionStyle = CaptionStyle {},
+) {
+    if !style.is_valid() { return }
+    let .Some(act) = active_caption(cues, t_ns) else { return }
+    let cue = cues[act.cue_index]
+    let cue_alpha = cue.fade_alpha(t_ns, style.fade_ns)
+    if cue_alpha <= 0.004 { return }
+
+    if !cue.words.is_empty() {
+        let tokens: Vec<CaptionToken> = Vec.with_capacity(cue.words.len())
+        for i in 0..cue.words.len() {
+            let clean = collapse_caption_whitespace(cue.words[i].text)
+            if clean.is_empty() { continue }
+            let width = text_w(clean, style.size_pt, style.face)
+            tokens.push(CaptionToken { text: move clean, width, word_idx: i })
+        }
+        if !tokens.is_empty() {
+            draw_caption_words(mut v, mut stage, cue, tokens.view_of(), act, t_ns, style, cue_alpha)
+            return
+        }
+    }
+    draw_caption_plain(mut v, mut stage, cue.text, style, cue_alpha)
+}
