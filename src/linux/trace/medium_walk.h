@@ -3,6 +3,77 @@
 // Included solely by src/linux/trace/medium.c.
 #pragma once
 
+static inline bool null_box_span(const Object *o, V bmin, V bmax, V origin, V dir,
+                                 float time, float t_min, float t_max,
+                                 float *out0, float *out1) {
+  V lo_p, ld;
+  hetero_to_local_ray(o, time, origin, dir, &lo_p, &ld);
+  float enter = t_min, exit_t = t_max;
+  for (int a = 0; a < 3; ++a) {
+    if (fabsf(ld[a]) < 1.e-12f) {
+      if (lo_p[a] <= bmin[a] || lo_p[a] >= bmax[a]) return false;
+      continue;
+    }
+    const float inv = 1.f / ld[a];
+    const float ta = (bmin[a] - lo_p[a]) * inv, tb = (bmax[a] - lo_p[a]) * inv;
+    enter = hi(enter, lo(ta, tb));
+    exit_t = lo(exit_t, hi(ta, tb));
+  }
+  if (!(exit_t > enter)) return false;
+  *out0 = enter;
+  *out1 = exit_t;
+  return true;
+}
+
+static bool next_null_box_seg(const World *w, V origin, V dir, uint32_t mask, float time,
+                              float cur_t, float t_end,
+                              uint32_t *out_inst, float *out_t0, float *out_t1) {
+  if (!(t_end > cur_t)) return false;
+  const uint32_t n = w->null_vol_count;
+  const PtNullVol *entries = w->null_vols;
+  if (n == 1u) {
+    const uint32_t inst = entries[0].inst;
+    const Object *o = &w->objects[inst];
+    if (mask == Primary && ((uint32_t)o->m.origin.w & 1u) == 0u) return false;
+    if (!null_box_span(o, entries[0].bmin, entries[0].bmax, origin, dir, time,
+                       cur_t, t_end, out_t0, out_t1))
+      return false;
+    *out_inst = inst;
+    return true;
+  }
+  for (uint32_t pass = 0u; pass < 2u; ++pass) {
+    bool have = false;
+    uint32_t best_inst = 0u;
+    float best_enter = -1.f, best_exit = t_end, next_enter = t_end;
+    for (uint32_t k = 0u; k < n; ++k) {
+      const uint32_t inst = entries[k].inst;
+      const Object *o = &w->objects[inst];
+      if (mask == Primary && ((uint32_t)o->m.origin.w & 1u) == 0u) continue;
+      float s0, s1;
+      if (!null_box_span(o, entries[k].bmin, entries[k].bmax, origin, dir, time,
+                         0.f, t_end, &s0, &s1))
+        continue;
+      if (s1 <= cur_t) continue;
+      if (s0 <= cur_t) {
+        if (!have || s0 >= best_enter) {
+          have = true; best_inst = inst; best_enter = s0; best_exit = s1;
+        }
+      } else if (s0 < next_enter) {
+        next_enter = s0;
+      }
+    }
+    if (have) {
+      *out_inst = best_inst;
+      *out_t0 = cur_t;
+      *out_t1 = lo(best_exit, next_enter);
+      return *out_t1 > *out_t0;
+    }
+    if (!(next_enter < t_end)) return false;
+    cur_t = next_enter;
+  }
+  return false;
+}
+
 typedef struct {
   float s;
   V a, e;
@@ -340,7 +411,7 @@ static V medium_visibility(const World *w, uint32_t box, V p, V d, float dist, f
 
 static Stretch walk_medium(const PtVol3D *vol, const BsMedium3D *m, V lo_p, V ld,
                            float reach, uint32_t key, bool gather, bool terminal, bool apart,
-                           V *weight, V *sum, float scatter_scale) {
+                           V *weight, V *sum, float scatter_scale, V *emit_sum) {
   Stretch st = {.stop = -1.f, .tr = *weight};
   const uint32_t steps = m->max_steps;
   MediumDDA d = medium_dda(vol, m, lo_p, ld, reach, steps);
@@ -378,7 +449,7 @@ static Stretch walk_medium(const PtVol3D *vol, const BsMedium3D *m, V lo_p, V ld
     if (emit) {
       const V glow = *weight * (h.e / maj);
       if (apart) { st.glow += glow; st.mid += t * peak(glow); st.heft += peak(glow); }
-      else *sum += glow;
+      else { *sum += glow; if (emit_sum) *emit_sum += glow; }
     }
     if (!terminal) {
       key = hash32(key + 0x85ebca6bu);
@@ -402,7 +473,8 @@ static Stretch walk_medium(const PtVol3D *vol, const BsMedium3D *m, V lo_p, V ld
 }
 
 static V medium_direct(const World *w, uint32_t box, V p, PhaseLobe lobe, V u, float time,
-                       uint32_t seed, float scatter_scale, float rate_mult) {
+                       uint32_t seed, float scatter_scale, float rate_mult, unsigned *group_out) {
+  if (group_out) *group_out = 0u;
   if (!w->light_count && !w->dome) return rgb(0.f);
   const Source light = pt_propose(w, p, u.x, u.y, u.z, false);
   if (!(light.pdf > 0.f) || peak(light.radiance) <= 0.f) return rgb(0.f);
@@ -418,6 +490,7 @@ static V medium_direct(const World *w, uint32_t box, V p, PhaseLobe lobe, V u, f
   if (light.star) tau *= pt_coronal_T(&light.star->m, (Ray){p, light.direction}, light.length, seed + 4u);
   if (haze(w->c)) tau *= pt_air(w->c, p, light.direction, light.length, seed + 3u);
   if (w->fire) tau *= pt_soot(w, p, light.direction, light.length, time, uniform(seed ^ 0x13af7u));
+  if (group_out) *group_out = light.group;
   return tau * light.radiance * (pv * balance / light.pdf);
 }
 
@@ -441,22 +514,28 @@ int pt_eval_hetero_segment(const World *w, uint32_t med_inst, const BsMedium3D *
   hetero_to_local_ray(medium, time, seg_org, mp->r->d, &lo_p, &ld);
   const bool hazy = mp->hazy;
   const float gone = mp->gone;
+  const unsigned med_group = mp->lg ? pt_light_group(&medium->m) : 0u;
+  V med_emit = rgb(0.f);
   const Stretch st = walk_medium(vol, hm, lo_p, ld, seg_len, walk_key, gather, terminal, hazy,
-                                 mp->weight, mp->sum, sim_scale);
+                                 mp->weight, mp->sum, sim_scale, mp->lg ? &med_emit : NULL);
+  pt_lg_add(mp->lg, med_group, med_emit);
   const V eye_org = gone > 0.f ? mp->r->o - gone * mp->r->d : mp->r->o;
   if (hazy && st.heft > 0.f) {
     // Dark smoke hides the haze behind it, never the haze in front.
     float front = 0.f;
     const V fog_in = pt_fog(w, eye_org, mp->r->d, gone + t0 + st.mid / st.heft, 0.f, 0.f, &front);
     const V add = st.lost * (front * fog_in);
-    *mp->sum += add + st.glow * (1.f - front);
+    const V glow = st.glow * (1.f - front);
+    *mp->sum += add + glow;
+    pt_lg_add(mp->lg, 0u, add);
+    pt_lg_add(mp->lg, med_group, glow);
     if (mp->eye && *mp->mask == Primary) mp->eye->volume += add;
   }
   const bool md_gather = st.sum > 0.f;
   const bool md_scatter = st.stop >= 0.f && lit && !gather;
   if (st.stop >= 0.f && !gather && hazy)
     pt_fog_veil(w, *mp->r, gone, t0 + st.stop, 0.f, *mp->mask == Primary,
-                mp->weight, mp->sum, mp->fog_op, mp->eye);
+                mp->weight, mp->sum, mp->fog_op, mp->eye, mp->lg);
   const uint32_t next_scatters = *mp->scatters < hm->max_scatters ? *mp->scatters + 1u : *mp->scatters;
   if (md_gather || md_scatter) {
     const V u = primary_seg
@@ -473,13 +552,17 @@ int pt_eval_hetero_segment(const World *w, uint32_t med_inst, const BsMedium3D *
     const float md_sim = md_gather ? 1.f : (can_sim ? medium_sim_scale(base_lobe, next_scatters) : 1.f);
     const float md_rate = md_gather ? 8.f : kMedShadowRateMult;
     const uint32_t sseed = hash32(walk_key ^ 0x7f4a7c15u);
-    *mp->sum += md_scale * medium_direct(w, med_inst, md_pos, lobe, u, time, sseed, md_sim, md_rate);
+    unsigned md_group = 0u;
+    const V md = md_scale * medium_direct(w, med_inst, md_pos, lobe, u, time, sseed, md_sim, md_rate,
+                                          mp->lg ? &md_group : NULL);
+    *mp->sum += md;
+    pt_lg_add(mp->lg, md_group, md);
   }
   if (st.stop < 0.f) return 0;
   const float t_stop = t0 + st.stop;
   if (gather && hazy)
     pt_fog_veil(w, *mp->r, gone, t_stop, 0.f, *mp->mask == Primary,
-                mp->weight, mp->sum, mp->fog_op, mp->eye);
+                mp->weight, mp->sum, mp->fog_op, mp->eye, mp->lg);
   *mp->width += t_stop * (*mp->spread);
   *mp->spread = hi(*mp->spread, 0.35f);
   if (fg > 0.f) *mp->min_alpha = pt_filter_glossy_alpha(*mp->min_alpha, 0.35f, fg);

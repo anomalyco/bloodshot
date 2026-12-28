@@ -207,13 +207,22 @@ static V integrate(const Material *m,Column q,unsigned s,unsigned strata,unsigne
   }
   return total*(dx*lum(m->emit.xyz)*m->base.x);
 }
-V pt_corona(const World *w,Ray r,float length,float pitch,unsigned s,unsigned strata,unsigned seed) {
+V pt_corona(const World *w,Ray r,float length,float pitch,unsigned s,unsigned strata,unsigned seed,
+            PtLightGroups *lg) {
   V total=rgb(0);
   for (unsigned i=0;i<w->count;i++) {
     const Material *m=&w->objects[i].m;
     if (m->finish.w!=4) continue;
-    if (peak(m->cone.xyz)>0) total+=integrate(m,column(m,r,length),s%strata,strata,seed);
-    if (m->cone.w && length==FLT_MAX) total+=m->cone.w*sky(r.d,pitch,m->finish.y);
+    if (peak(m->cone.xyz)>0) {
+      V c=integrate(m,column(m,r,length),s%strata,strata,seed);
+      total+=c;
+      pt_lg_add(lg,pt_light_group(m),c);
+    }
+    if (m->cone.w && length==FLT_MAX) {
+      V c=m->cone.w*sky(r.d,pitch,m->finish.y);
+      total+=c;
+      pt_lg_add(lg,0u,c);
+    }
   }
   return total;
 }

@@ -161,7 +161,7 @@ static float lt_pmf(const World *w,const Object *o,V p,V n) {
   const float pv[3]={p.x,p.y,p.z},nv[3]={n.x,n.y,n.z};
   return hdr->p_finite_joint*bs_lt_pmf_finite(w->light_tree,pv,nv,(uint32_t)(o-w->objects));
 }
-static inline V add_distant_disks(const World *w,V sky,V d,float pdf) {
+static inline V add_distant_disks(const World *w,V sky,V d,float pdf,PtLightGroups *lg,V lg_scale) {
   if (w->light_tree) {
     const uint32_t *raw=(const uint32_t *)w->light_tree;
     const BsLightTreeHeader *hdr=(const BsLightTreeHeader *)raw;
@@ -172,7 +172,9 @@ static inline V add_distant_disks(const World *w,V sky,V d,float pdf) {
       float k=m->cone.x;
       if (m->finish.w!=6 || k>=1 || -dot(d,m->z.xyz)<k) continue;
       float p=(1-w->env_p)*o->pmf/(TAU*(1-k));
-      sky+=m->emit.xyz*((pdf>0 ? mis(pdf,p) : 1)/(PI*(1-k)*(1+k)));
+      V part=m->emit.xyz*((pdf>0 ? mis(pdf,p) : 1)/(PI*(1-k)*(1+k)));
+      sky+=part;
+      pt_lg_add(lg,pt_light_group(m),lg_scale*part);
     }
     return sky;
   }
@@ -182,21 +184,24 @@ static inline V add_distant_disks(const World *w,V sky,V d,float pdf) {
     float k=m->cone.x;
     if (m->finish.w!=6 || k>=1 || -dot(d,m->z.xyz)<k) continue;
     float p=(1-w->env_p)*o->pmf/(TAU*(1-k));
-    sky+=m->emit.xyz*((pdf>0 ? mis(pdf,p) : 1)/(PI*(1-k)*(1+k)));
+    V part=m->emit.xyz*((pdf>0 ? mis(pdf,p) : 1)/(PI*(1-k)*(1+k)));
+    sky+=part;
+    pt_lg_add(lg,pt_light_group(m),lg_scale*part);
   }
   return sky;
 }
 
-V pt_escaped_direct(const World *w,V d,float pdf) {
+V pt_escaped_direct(const World *w,V d,float pdf,PtLightGroups *lg,V lg_scale) {
   V sky=rgb(0);
   if (w->dome) {
     float p;
     V e=pt_env(w,d,&p);
     sky+=e*(pdf>0 ? mis(pdf,p) : 1);
   }
-  return add_distant_disks(w,sky,d,pdf);
+  pt_lg_add(lg,0u,lg_scale*sky);
+  return add_distant_disks(w,sky,d,pdf,lg,lg_scale);
 }
-V pt_escaped(const World *w,V d,float pdf,const float *bg) {
+V pt_escaped(const World *w,V d,float pdf,const float *bg,PtLightGroups *lg,V lg_scale) {
   const float *c=w->c;
   V sky=bg ? load3(bg) : load3(c+BS_CAM_SKY_R);
   if (!bg && (c[BS_CAM_ZENITH_R] || c[BS_CAM_ZENITH_G] || c[BS_CAM_ZENITH_B]))
@@ -206,7 +211,8 @@ V pt_escaped(const World *w,V d,float pdf,const float *bg) {
     V e=pt_env(w,d,&p);
     sky+=e*(pdf>0 ? mis(pdf,p) : 1);
   }
-  return add_distant_disks(w,sky,d,pdf);
+  pt_lg_add(lg,0u,lg_scale*sky);
+  return add_distant_disks(w,sky,d,pdf,lg,lg_scale);
 }
 V pt_emitted(const World *w,const Object *o,V p,V outgoing) {
   const Material *m=&o->m;
@@ -250,7 +256,7 @@ static const Object *emitter(const World *w,float select) {
 }
 static Source panel(const Object *o,float pick,V p,float a,float b,V *at) {
   Source light={.specular_scale=pt_lamp_specular_scale(&o->m),.delta=pt_lamp_hidden_field(&o->m),
-                .ignore=pt_lamp_ignore(&o->m)};
+                .ignore=pt_lamp_ignore(&o->m),.group=pt_light_group(&o->m)};
   float density=1;
   *at=portal_draw(o,p,a,b,&density);
   V d=*at-p;
@@ -279,6 +285,7 @@ static Source propose(const World *w,V p,V lt_p,V lt_n,float a,float b,float sel
     pick=o->pmf*(1-w->env_p);
   }
   const Material *m=&o->m;
+  light.group=pt_light_group(m);
   if (m->finish.w==8) {
     V to=m->origin.xyz-p;
     float d2=dot(to,to),r=m->lamp.z,gain=1.f;
@@ -538,7 +545,7 @@ static inline __attribute__((always_inline)) Candidate select_light(
     fcos=(diff_w*f.diffuse+balance*f.spec)/light.pdf;
   }
   V flux=light.radiance*fcos;
-  return (Candidate){p,light.direction,flux,light.radiance*dcos,light.length,light.star,light.ignore,balance,diff_w};
+  return (Candidate){p,light.direction,flux,light.radiance*dcos,light.length,light.star,light.ignore,balance,diff_w,light.group};
 }
 static Candidate candidate(const World *w,const Surface *s,const Lobes *l,V u,bool last,bool seed) {
   return select_light(false,w,s,l,u,last,seed);
@@ -581,8 +588,10 @@ V pt_connect(const World *w,Candidate pick,float scale,float time,unsigned seed,
   if (diff_out) *diff_out=v*pick.diff*scale;
   return v*pick.flux*scale;
 }
-V pt_direct(const World *w,const Surface *s,const Lobes *l,float time,Net n,unsigned depth,bool last,V *diff_out) {
+V pt_direct(const World *w,const Surface *s,const Lobes *l,float time,Net n,unsigned depth,bool last,
+            V *diff_out,unsigned *group_out) {
   if (diff_out) *diff_out=rgb(0);
+  if (group_out) *group_out=0u;
   if (!w->light_count && !w->dome) return rgb(0);
   unsigned dim=5+depth*BounceDims;
   V u=v3(draw(n,dim),draw(n,dim+1),draw(n,dim+2));
@@ -594,7 +603,10 @@ V pt_direct(const World *w,const Surface *s,const Lobes *l,float time,Net n,unsi
     Hit h=pt_hit(w,(Ray){pick.origin,pick.dir},time,Shadow,0,endpoint(pick.distance));
     V vis=rgb(found(h) ? 0 : 1);
     if (diff_out) *diff_out=vis*pick.diff;
+    if (group_out) *group_out=pick.group;
     return vis*pick.flux;
   }
-  return pt_connect(w,pt_proposal(w,s,l,u,last),1,time,hash32(n.seed+n.sample*53+dim),s,l,diff_out);
+  Candidate pick=pt_proposal(w,s,l,u,last);
+  if (group_out) *group_out=pick.group;
+  return pt_connect(w,pick,1,time,hash32(n.seed+n.sample*53+dim),s,l,diff_out);
 }

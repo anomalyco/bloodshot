@@ -23,6 +23,7 @@ typedef struct {
   unsigned *scatters, *limit;
   float *fog_op;
   PtMedia *eye;
+  PtLightGroups *lg;
   float gone;
   bool hazy;
 } PtMedPath;

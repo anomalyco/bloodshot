@@ -35,10 +35,11 @@ static V dust(const World *w,V p,V n,float thick,float time,float a,float b) {
   }
   return sum*(.25f/PI);
 }
-static bool terminal(const World *w,Ray r,Hit h,float time,bool sky,float width,V *value) {
+static bool terminal(const World *w,Ray r,Hit h,float time,bool sky,float width,V *value,
+                     PtLightGroups *lg,V lg_scale) {
   if (!found(h)) {
     if (!sky) return false;
-    *value=pt_escaped(w,r.d,0,NULL);
+    *value=pt_escaped(w,r.d,0,NULL,lg,lg_scale);
     return true;
   }
   const Object *o=w->objects+h.id;
@@ -48,10 +49,12 @@ static bool terminal(const World *w,Ray r,Hit h,float time,bool sky,float width,
   if (m->finish.w==-3 && m->pbr.y) {
     *value=pt_studio_backface(m,-r.d) ? rgb(0) :
            pt_surface(w,h,r,time,width,basis(r.d),false,false).emission*pt_lamp_specular_scale(m);
+    pt_lg_add(lg,pt_light_group(m),lg_scale*(*value));
     return true;
   }
   if (m->finish.w==4 || !(m->finish.w>0 || (m->medium.w<=1 && !m->pbr.y && peak(m->emit.xyz)>0))) return false;
   *value=pt_emitted(w,o,r.o+r.d*h.t,-r.d)*pt_lamp_specular_scale(m);
+  pt_lg_add(lg,pt_light_group(m),lg_scale*(*value));
   return true;
 }
 static bool pane_light(const World *w,V p,V d,float time,float pitch,float walked,V *value) {
@@ -59,7 +62,7 @@ static bool pane_light(const World *w,V p,V d,float time,float pitch,float walke
   Ray r={p,d};
   Hit h=pt_hit(w,r,time,Indirect,0,FLT_MAX);
   if (found(h) && w->fog0.x>0.f) return false;
-  if (!terminal(w,r,h,time,true,pitch*(walked+h.t),value)) return false;
+  if (!terminal(w,r,h,time,true,pitch*(walked+h.t),value,NULL,rgb(0))) return false;
   if (haze(w->c)) *value*=pt_air(w->c,p,d,h.t,hash32(time*16777216));
   return true;
 }
@@ -162,7 +165,7 @@ Hit pt_panes(const World *w,Hit h,Ray *r,float time,Net n,unsigned depth,float p
 // A cover may transmit that ray, preserving its private set, or turn it
 // into a common reflection. Charge each air and glass segment once.
 bool pt_glint(const World *w,Ray r,float time,Net n,unsigned depth,uint32_t mask,
-              float width,float pitch,V *value) {
+              float width,float pitch,V *value,PtLightGroups *lg,V lg_scale) {
   if (w->fire || w->mists || w->med_analytic || w->med_tlas_nulls) return false;
   Hit h=pt_hit(w,r,time,mask,0,FLT_MAX);
   Ray start=r;
@@ -175,8 +178,14 @@ bool pt_glint(const World *w,Ray r,float time,Net n,unsigned depth,uint32_t mask
     h=pt_panes(w,h,&r,time,n,1,pitch,&mask,&cover,&unused,&pdf,rgb(1),true,0.f,0.f,NULL);
   }
   if (found(h) && w->fog0.x>0.f) return false;
-  if (!terminal(w,r,h,time,sky,width+pitch*h.t,value)) return false;
+  PtLightGroups gl;
+  if (lg) memset(&gl,0,sizeof gl);
+  if (!terminal(w,r,h,time,sky,width+pitch*h.t,value,lg ? &gl : NULL,rgb(1))) return false;
   if (haze(w->c)) cover*=pt_air(w->c,start.o,start.d,reach,hash32(n.seed+n.sample*53+(depth+1)*BounceDims));
   *value*=cover;
+  if (lg) {
+    V sc=lg_scale*cover;
+    for (unsigned k=0;k<PtLightGroupCount;k++) lg->g[k]+=sc*gl.g[k];
+  }
   return true;
 }

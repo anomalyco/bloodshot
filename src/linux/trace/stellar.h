@@ -13,7 +13,8 @@ static inline float pixel_filter(float u,float width) {
 }
 #pragma GCC visibility push(hidden)
 V pt_continuum(const Material *m,V normal,V outgoing);
-V pt_corona(const World *w,Ray r,float length,float pitch,unsigned s,unsigned strata,unsigned seed);
+V pt_corona(const World *w,Ray r,float length,float pitch,unsigned s,unsigned strata,unsigned seed,
+            PtLightGroups *lg);
 float pt_coronal_T(const Material *m,Ray ray,float distance,unsigned key);
 unsigned pt_limb(const Exposure *e,unsigned x,unsigned y,unsigned count);
 #pragma GCC visibility pop

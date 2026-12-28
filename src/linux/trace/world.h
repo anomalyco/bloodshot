@@ -33,6 +33,12 @@ static inline float pt_alpha_binding(const Material *m) {
 static inline float pt_scatter_rate(const Material *m) {
   return pt_alpha_binding(m)!=0.f ? peak(m->scatter.xyz) : m->optic.w;
 }
+// Bits 10..12 of origin.w carry the per-light-group AOV index (0..7) on
+// instances, lights, and bounce-card scrims (matching MetalRT).
+static inline uint32_t pt_light_group(const Material *m) {
+  return (m->finish.w>=0.f || m->finish.w==BS_DRAW_BOUNCE_CARD)
+      ? (((uint32_t)m->origin.w>>10u)&7u) : 0u;
+}
 typedef struct {
   float x[3];
   uint32_t start;

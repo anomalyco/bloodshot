@@ -79,8 +79,9 @@ const char *pt_seed_di(Exposure *e) {
   return NULL;
 }
 V pt_reuse(const Exposure *e,unsigned pixel,const Surface *s,const Lobes *l,float distance,
-           float time,Net n,bool last,V *diff_out) {
+           float time,Net n,bool last,V *diff_out,unsigned *group_out) {
   if (diff_out) *diff_out=rgb(0);
+  if (group_out) *group_out=0u;
   const World *w=e->world;
   unsigned seed=hash32(n.seed+n.sample*2039u+0x3701f5cdu);
   unsigned extras=(unsigned)w->c[BS_CAM_DI_NEIGHBOURS]+1;
@@ -138,5 +139,6 @@ V pt_reuse(const Exposure *e,unsigned pixel,const Surface *s,const Lobes *l,floa
     if (uniform(seed+2)*sum<weight) { pick=fresh; selected=t; }
   }
   if (!(sum>0 && selected>0 && isfinite(sum) && isfinite(selected))) return rgb(0);
+  if (group_out) *group_out=pick.group;
   return pt_connect(w,pick,sum/(count*selected),time,seed+1,s,l,diff_out);
 }

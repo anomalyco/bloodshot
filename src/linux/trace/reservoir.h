@@ -8,6 +8,7 @@ typedef struct {
   const Object *star;
   unsigned ignore;
   float mis_w,diff_w;
+  unsigned group;
 } Candidate;
 
 // Use the same number of independent fields, even on a tiled device.
@@ -24,5 +25,5 @@ V pt_connect(const World *w,Candidate pick,float scale,float time,unsigned seed,
              const Surface *s,const Lobes *l,V *diff_out);
 const char *pt_seed_di(Exposure *e);
 V pt_reuse(const Exposure *e,unsigned index,const Surface *s,const Lobes *l,float distance,
-           float time,Net n,bool last,V *diff_out);
+           float time,Net n,bool last,V *diff_out,unsigned *group_out);
 #pragma GCC visibility pop

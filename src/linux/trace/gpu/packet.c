@@ -79,6 +79,7 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   if (w->mediums) return "Scene3D Medium3D is unsupported on wgpu";
   if (w->alpha) return "Scene3D alpha_map is unsupported on wgpu";
   if (w->holdout) return "Scene3D holdout is unsupported on wgpu";
+  if (e->groups) return "Scene3D light-group AOVs are unsupported on wgpu";
   for (unsigned j=0;j<w->count;j++)
     if (mat_ext_active(w->objects[j].ext)) return "Scene3D MatExt is unsupported on wgpu";
   if (e->width>65535*8) return "Scene3D width exceeds wgpu dispatch limit";

@@ -17,12 +17,14 @@ float pt_comb(const float *c,V origin,V delta,float tau,unsigned seed,unsigned t
 float pt_air(const float *c,V p,V d,float length,unsigned seed);
 V pt_fog(const World *w,V origin,V dir,float t_hit,float prior_dist,float prior_op,float *step_op);
 static inline void pt_fog_veil(const World *w,Ray r,float gone,float ahead,float prior_dist,
-                               bool seen,V *weight,V *sum,float *fog_op,PtMedia *eye) {
+                               bool seen,V *weight,V *sum,float *fog_op,PtMedia *eye,
+                               PtLightGroups *lg) {
   float step_op=0.f;
   V fog_in=pt_fog(w,gone>0.f ? r.o-gone*r.d : r.o,r.d,gone+ahead,prior_dist,*fog_op,&step_op);
   if (step_op<=0.f) return;
   V add=*weight*(step_op*fog_in);
   *sum+=add;
+  pt_lg_add(lg,0u,add);
   *weight*=1.f-step_op;
   *fog_op=lo(w->fog1.w,*fog_op+(1.f-*fog_op)*step_op);
   if (eye && seen) { eye->volume+=add; eye->transmittance*=1.f-step_op; }

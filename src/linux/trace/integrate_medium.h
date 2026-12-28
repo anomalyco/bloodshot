@@ -10,14 +10,16 @@ static inline bool pt_step_medium(
     const Material *inside,float dist,bool terminal,Net n,unsigned key,float fg,
     Ray *r,V *weight,V *sum,float *width,float *spread,float *min_alpha,
     V *last_gloss,bool *receiver,bool *fog_path,float *pdf,
-    V *last_lt_pos,V *last_lt_n,unsigned *mask) {
+    V *last_lt_pos,V *last_lt_n,unsigned *mask,PtLightGroups *lg) {
   float flight=dist;
   V sigma_a=inside->medium.xyz,sigma_s=inside->scatter.xyz;
   if (sigma_s.x!=sigma_s.y || sigma_s.y!=sigma_s.z) {
     V sigma_t=sigma_a+sigma_s,tr_d=exp3(-sigma_t*dist);
     if (peak(inside->emit.xyz)>0 && !inside->pbr.y) {
       V integral=(sigma_t>1.e-6f) ? (1-tr_d)/vmax(sigma_t,rgb(1.e-6f)) : rgb(dist);
-      *sum+=*weight*inside->emit.xyz*integral;
+      V em=*weight*inside->emit.xyz*integral;
+      *sum+=em;
+      pt_lg_add(lg,pt_light_group(inside),em);
     }
     if (terminal) {
       *weight*=tr_d;
@@ -46,7 +48,9 @@ static inline bool pt_step_medium(
     V beer=exp3(-sigma_a*flight);
     if (peak(inside->emit.xyz)>0 && !inside->pbr.y) {
       V integral=(sigma_a>1.e-6f) ? (1-beer)/vmax(sigma_a,rgb(1.e-6f)) : rgb(flight);
-      *sum+=*weight*inside->emit.xyz*integral;
+      V em=*weight*inside->emit.xyz*integral;
+      *sum+=em;
+      pt_lg_add(lg,pt_light_group(inside),em);
     }
     *weight*=beer;
   }
@@ -73,7 +77,7 @@ static inline bool pt_step_glass(
     PtMediumStack *media,const Material **inside,Ray *r,V *weight,V *sum,
     float *lambda,float *spread,float *min_alpha,unsigned *mask,
     V *last_gloss,bool *receiver,bool *caustic,float *pdf,
-    bool *guide_chain,bool *guide_skip) {
+    bool *guide_chain,bool *guide_skip,PtLightGroups *lg) {
   const Material *m=&o->m;
   if (m->finish.w==BS_DRAW_INSTANCE && m->media.w>0) {
     float eta=1/eff_ior,ci=sat(fabsf(dot(r->d,s->frame.z))),ct_raw;
@@ -152,7 +156,8 @@ static inline bool pt_step_glass(
       float chance=f;
       V light;
       if (!*inside && depth+1<*limit && depth<4 &&
-          pt_glint(w,(Ray){offset(s->p,s->geometric),d},time,n,depth,bounce,width,*spread,&light)) {
+          pt_glint(w,(Ray){offset(s->p,s->geometric),d},time,n,depth,bounce,width,*spread,&light,
+                   lg,lg ? *weight*rho : rgb(0))) {
         *sum+=*weight*rho*light;
         chance=0;
       }

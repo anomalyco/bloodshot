@@ -33,10 +33,19 @@ static const struct { unsigned bit; const char *name; } aov_channels[] = {
   {PtAovSky, "sky"},
   {PtAovTransmittance, "transmittance"},
   {PtAovMatte, "matte"},
+  {PtAovGroup0, "group0"},
+  {PtAovGroup1, "group1"},
+  {PtAovGroup2, "group2"},
+  {PtAovGroup3, "group3"},
+  {PtAovGroup4, "group4"},
+  {PtAovGroup5, "group5"},
+  {PtAovGroup6, "group6"},
+  {PtAovGroup7, "group7"},
 };
 enum { AovChannelCount = sizeof(aov_channels) / sizeof(aov_channels[0]) };
 
 static unsigned aov_parse_token(const char *s, size_t n) {
+  if (n == 12 && !memcmp(s, "light_groups", 12)) return PtAovLightGroups;
   for (unsigned i = 0; i < AovChannelCount; ++i) {
     if (n == strlen(aov_channels[i].name) && !memcmp(s, aov_channels[i].name, n))
       return aov_channels[i].bit;
@@ -155,7 +164,7 @@ const char *pt_aov_begin(PtAov *out, unsigned passes, uint32_t w, uint32_t h) {
         if (!bit) {
           snprintf(aov_err, sizeof(aov_err),
                    "unknown BLOODSHOT_AOV channel '%.*s' "
-                   "(expected albedo,normal,roughness,depth,diffuse,specular,id,volume,sky,transmittance,matte)",
+                   "(expected albedo,normal,roughness,depth,diffuse,specular,id,volume,sky,transmittance,matte,group0..group7,light_groups)",
                    (int)(b - a), a);
           return aov_err;
         }
@@ -229,6 +238,19 @@ static BsHalf aov_half_clamp(float v, float cap) {
 }
 
 static void aov_pack_channel(const Exposure *e, size_t pixels, unsigned bit, BsHalf *dst) {
+  if (bit & PtAovLightGroups) {
+    unsigned k = 0u;
+    while (k + 1u < PtLightGroupCount && ((unsigned)PtAovGroup0 << k) != bit) ++k;
+    for (size_t i = 0; i < pixels; ++i) {
+      V c = e->groups[i].g[k];
+      BsHalf *o = dst + 4u * i;
+      o[0] = aov_half_clamp(c.x, 65000.f);
+      o[1] = aov_half_clamp(c.y, 65000.f);
+      o[2] = aov_half_clamp(c.z, 65000.f);
+      o[3] = BS_HALF_ONE;
+    }
+    return;
+  }
   if (bit & (PtAovLighting | PtAovMedia | PtAovMatte)) {
     const float cap = (bit == PtAovTransmittance || bit == PtAovMatte) ? 1.f : 65000.f;
     for (size_t i = 0; i < pixels; ++i) {
@@ -311,6 +333,11 @@ const char *pt_aov_write(const PtAov *aov, unsigned subset, const Exposure *e, u
   if ((mask & PtAovMatte) && (!e->has_matte || !e->matte)) {
     fprintf(stderr, "aov: skipping matte (not yet tracked on this backend)\n");
     mask &= ~PtAovMatte;
+    if (!mask) return NULL;
+  }
+  if ((mask & PtAovLightGroups) && (!e->has_groups || !e->groups)) {
+    fprintf(stderr, "aov: skipping light_groups (not yet tracked on this backend)\n");
+    mask &= ~PtAovLightGroups;
     if (!mask) return NULL;
   }
   if ((mask & PtAovLighting) && (!e->has_glossy || !e->output || !e->glossy)) {
