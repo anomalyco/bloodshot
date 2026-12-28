@@ -1,0 +1,295 @@
+/// Regression tests for `analyze_audio_qa` `hf_floor` gating on silent rests,
+/// synthesized pads/shimmers, clean narration pauses, smooth fades, and real hiss splices.
+namespace bloodshot
+
+@overflow(wrap)
+priv fn next_uniform_noise(mut state: u64) -> f32 {
+    let x = state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    state = x
+    let u = ((x >> 11) & 0x1F_FFFFu64).to_f64() / 1_048_576.0
+    (u - 1.0).to_f32()
+}
+
+priv fn wide_audio_gate() -> AudioGateConfig {
+    AudioGateConfig { min_lufs: -120.0, max_lufs: 0.0, max_true_peak_dbtp: 0.0, max_clipped: 0 }
+}
+
+priv fn edge_exempt_config() -> AudioQaConfig {
+    AudioQaConfig { allow_sof_hard_cut: true, allow_eof_hard_cut: true, ..AudioQaConfig.default() }
+}
+
+/// Exact magnitude gain of the 4 kHz one-pole HPF `y[n] = alpha * (y[n-1] + x[n] - x[n-1])`
+/// at `freq_hz` for `sr = 48000`, so sine fixtures hit a known post-HPF RMS level.
+priv fn one_pole_hpf_gain(freq_hz: f64, sr: u32) -> f64 {
+    let sr_f = sr.to_f64()
+    let rc = 1.0 / (std.f64.TAU * 4000.0)
+    let dt = 1.0 / sr_f
+    let alpha = rc / (rc + dt)
+    let w = std.f64.TAU * freq_hz / sr_f
+    let cw = std.f64.cos(w)
+    let num = std.f64.sqrt(2.0 - 2.0 * cw)
+    let den = std.f64.sqrt(1.0 + alpha * alpha - 2.0 * alpha * cw)
+    alpha * num / den
+}
+
+priv fn write_stereo_mono(mut samples: Vec<f32>, fi: u64, v: f32) {
+    samples[fi * 2] = v
+    samples[fi * 2 + 1] = v
+}
+
+priv fn shimmer_tone_between_rests(target_hf_dbfs: f32) -> audio.Buffer {
+    let sr = 48000u32
+    let sr_f = sr.to_f64()
+    let frames = 76800u64 // 0.5 s silence, 0.6 s tone, 0.5 s silence
+    let samples: Vec<f32> = Vec.filled(frames * 2, 0.0)
+    let freq = 6000.0
+    let gain = one_pole_hpf_gain(freq, sr)
+    let rms = db_to_linear(target_hf_dbfs).to_f64() / gain
+    let peak = rms * std.f64.sqrt(2.0)
+    for fi in 24000..52800 {
+        let phase = std.f64.TAU * freq * (fi.to_f64() / sr_f)
+        write_stereo_mono(mut samples, fi, (std.f64.sin(phase) * peak).to_f32())
+    }
+    audio.Buffer { sample_rate: sr, samples }
+}
+
+test "qa.audio.hf_floor: silent rests around soft synthesized tones, pads, and near-floor shimmer pass" {
+    let gate = wide_audio_gate()
+    let cfg = edge_exempt_config()
+
+    // 1a/1b. Digital silence (-120 dBFS) -> 6 kHz tone at -54.89 and -54.0 dBFS post-HPF -> silence.
+    let r_5489 = analyze_audio_qa(shimmer_tone_between_rests(-54.89), gate, cfg)
+    assert r_5489.hf_floor_ok && r_5489.hf_floor_steps.len() == 0
+
+    let r_5400 = analyze_audio_qa(shimmer_tone_between_rests(-54.0), gate, cfg)
+    assert r_5400.hf_floor_ok && r_5400.hf_floor_steps.len() == 0
+
+    // 1c. Multi-voice synthesized pad + high shimmer chord (~-42 dBFS broadband, ~-50 dBFS HF)
+    //     between digital-silence rests is tonal music, not spliced broadband hiss.
+    let sr = 48000u32
+    let sr_f = sr.to_f64()
+    let frames = 76800u64
+    let pad_s: Vec<f32> = Vec.filled(frames * 2, 0.0)
+    let body_a = db_to_linear(-46.0).to_f64()
+    let shim_a = db_to_linear(-50.0).to_f64()
+    for fi in 24000..52800 {
+        let t = fi.to_f64() / sr_f
+        let body = std.f64.sin(std.f64.TAU * 220.0 * t)
+            + 0.7 * std.f64.sin(std.f64.TAU * 330.0 * t)
+            + 0.5 * std.f64.sin(std.f64.TAU * 440.0 * t)
+        let shim = std.f64.sin(std.f64.TAU * 5543.65 * t)
+            + 0.8 * std.f64.sin(std.f64.TAU * 6592.55 * t)
+        write_stereo_mono(mut pad_s, fi, (body * body_a + shim * shim_a).to_f32())
+    }
+    let r_pad = analyze_audio_qa(audio.Buffer { sample_rate: sr, samples: pad_s }, gate, cfg)
+    assert r_pad.hf_floor_ok && r_pad.hf_floor_steps.len() == 0
+
+    // 1d. Non-tonal near-floor air (-51.4 dBFS RMS white noise -> ~-54.8 dBFS post-HPF)
+    //     after exact digital silence must not explode into a 65 dB sub-floor cliff.
+    let air_s: Vec<f32> = Vec.filled(frames * 2, 0.0)
+    let rng: u64 = 0xD1B5_4A32_D192_ED03u64
+    let air_amp = db_to_linear(-51.4) * 1.7320508
+    for fi in 24000..52800 {
+        write_stereo_mono(mut air_s, fi, next_uniform_noise(mut rng) * air_amp)
+    }
+    let r_air = analyze_audio_qa(audio.Buffer { sample_rate: sr, samples: air_s }, gate, cfg)
+    assert r_air.hf_floor_ok && r_air.hf_floor_steps.len() == 0
+}
+
+priv fn narration_envelope_buffer(onset_rms_dbfs: f32, onset_ms: u64, seed: u64) -> audio.Buffer {
+    let sr = 48000u32
+    let sr_u = 48000u64
+    let sr_f = sr.to_f64()
+    let pause_f = (sr_u * 500) / 1000
+    let onset_f = (sr_u * onset_ms) / 1000
+    let speech_f = (sr_u * 400) / 1000
+    let cycle_f = pause_f + onset_f + speech_f + onset_f
+    let reps = 5u64
+    let total_f = cycle_f * reps + pause_f
+    let samples: Vec<f32> = Vec.filled(total_f * 2, 0.0)
+    let rng = seed
+    let pause_a = db_to_linear(-75.0) * 1.7320508
+    let onset_a = db_to_linear(onset_rms_dbfs) * 1.7320508
+    let voice_a = db_to_linear(-17.0) * 1.4142135
+    let speech_hf_a = db_to_linear(-24.0) * 1.7320508
+
+    for fi in 0..total_f {
+        let n = next_uniform_noise(mut rng)
+        let v: f32 = if fi >= cycle_f * reps {
+            n * pause_a
+        } else {
+            let off = fi % cycle_f
+            if off < pause_f {
+                n * pause_a
+            } else if off < pause_f + onset_f {
+                n * onset_a
+            } else if off < pause_f + onset_f + speech_f {
+                let t = fi.to_f64() / sr_f
+                let voiced = (std.f64.sin(std.f64.TAU * 180.0 * t)
+                    + 0.4 * std.f64.sin(std.f64.TAU * 540.0 * t)).to_f32() * voice_a
+                voiced + n * speech_hf_a
+            } else {
+                n * onset_a
+            }
+        }
+        write_stereo_mono(mut samples, fi, v)
+    }
+    audio.Buffer { sample_rate: sr, samples }
+}
+
+test "qa.audio.hf_floor: clean narration pauses with soft consonant/breath onsets and offsets pass" {
+    let gate = wide_audio_gate()
+    let cfg = edge_exempt_config()
+
+    // 200 ms -35 dBFS soft sibilant/breath onsets and trailing offsets around -16 dBFS speech (x5).
+    let r_200 = analyze_audio_qa(narration_envelope_buffer(-35.0, 200, 0x9E37_79B9_7F4A_7C15u64), gate, cfg)
+    assert r_200.hf_floor_ok && r_200.hf_floor_steps.len() == 0
+
+    // 150 ms -35 dBFS onsets/offsets (unaligned to 100 ms windows, x5).
+    let r_150 = analyze_audio_qa(narration_envelope_buffer(-35.0, 150, 0x243F_6A88_85A3_08D3u64), gate, cfg)
+    assert r_150.hf_floor_ok && r_150.hf_floor_steps.len() == 0
+
+    // Quieter 200 ms -42 dBFS breaths/trailing sibilants (below quiet RMS cap, still < 300 ms, x5).
+    let r_breath = analyze_audio_qa(narration_envelope_buffer(-42.0, 200, 0x517C_C1B7_2722_0A95u64), gate, cfg)
+    assert r_breath.hf_floor_ok && r_breath.hf_floor_steps.len() == 0
+}
+
+test "qa.audio.hf_floor: smooth fade-in and fade-out through floor pass (quiet-only and across loud)" {
+    let gate = wide_audio_gate()
+    let cfg = edge_exempt_config()
+    let sr = 48000u32
+    let sr_u = 48000u64
+    let noise_40 = db_to_linear(-40.0) * 1.7320508
+    let loud_12 = db_to_linear(-12.0) * 1.7320508
+
+    // 3a. Quiet-only: 500 ms silence -> 800 ms linear-amplitude fade-in from 0 (-120 dBFS)
+    //     through -55 to -40 dBFS RMS -> 500 ms hold -> 800 ms linear fade-out -> 500 ms silence.
+    let sil_f = (sr_u * 500) / 1000
+    let fade_f = (sr_u * 800) / 1000
+    let hold_f = (sr_u * 500) / 1000
+    let total_a = sil_f + fade_f + hold_f + fade_f + sil_f
+    let sa: Vec<f32> = Vec.filled(total_a * 2, 0.0)
+    let rng_a: u64 = 0xA076_1D64_78BD_642Fu64
+    for fi in 0..total_a {
+        let g: f32 = if fi < sil_f {
+            0.0
+        } else if fi < sil_f + fade_f {
+            (fi - sil_f).to_f32() / fade_f.to_f32()
+        } else if fi < sil_f + fade_f + hold_f {
+            1.0
+        } else if fi < sil_f + fade_f + hold_f + fade_f {
+            1.0 - (fi - (sil_f + fade_f + hold_f)).to_f32() / fade_f.to_f32()
+        } else {
+            0.0
+        }
+        write_stereo_mono(mut sa, fi, next_uniform_noise(mut rng_a) * noise_40 * g)
+    }
+    let r_quiet = analyze_audio_qa(audio.Buffer { sample_rate: sr, samples: sa }, gate, cfg)
+    assert r_quiet.hf_floor_ok && r_quiet.hf_floor_steps.len() == 0
+
+    // 3b. Across loud segments: 500 ms silence -> 900 ms dB fade-in (-80 -> -40, 4.4 dB/100 ms)
+    //     -> 300 ms loud -12 -> 500 ms -40 hold -> 300 ms loud -12 -> 900 ms dB fade-out -> 500 ms silence.
+    let ramp_f = (sr_u * 900) / 1000
+    let loud_f = (sr_u * 300) / 1000
+    let t1 = sil_f
+    let t2 = t1 + ramp_f
+    let t3 = t2 + loud_f
+    let t4 = t3 + hold_f
+    let t5 = t4 + loud_f
+    let t6 = t5 + ramp_f
+    let total_b = t6 + sil_f
+    let sb: Vec<f32> = Vec.filled(total_b * 2, 0.0)
+    let rng_b: u64 = 0xE703_7ED1_A0B4_28DBu64
+    for fi in 0..total_b {
+        let a: f32 = if fi < t1 {
+            0.0
+        } else if fi < t2 {
+            let db = -40.0 * (1.0 - (fi - t1).to_f32() / ramp_f.to_f32())
+            noise_40 * db_to_linear(db)
+        } else if fi < t3 {
+            loud_12
+        } else if fi < t4 {
+            noise_40
+        } else if fi < t5 {
+            loud_12
+        } else if fi < t6 {
+            let db = -40.0 * ((fi - t5).to_f32() / ramp_f.to_f32())
+            noise_40 * db_to_linear(db)
+        } else {
+            0.0
+        }
+        write_stereo_mono(mut sb, fi, next_uniform_noise(mut rng_b) * a)
+    }
+    let r_loud = analyze_audio_qa(audio.Buffer { sample_rate: sr, samples: sb }, gate, cfg)
+    assert r_loud.hf_floor_ok && r_loud.hf_floor_steps.len() == 0
+}
+
+priv fn hiss_step_buffer(from_rms_dbfs: Option<f32>, to_rms_dbfs: f32, hiss_ms: u64, seed: u64) -> audio.Buffer {
+    let sr = 48000u32
+    let sr_u = 48000u64
+    let pre_f = (sr_u * 500) / 1000
+    let hiss_f = (sr_u * hiss_ms) / 1000
+    let total_f = pre_f + hiss_f
+    let samples: Vec<f32> = Vec.filled(total_f * 2, 0.0)
+    let rng = seed
+    let pre_a: f32 = match from_rms_dbfs {
+        .Some(db) => db_to_linear(db) * 1.7320508
+        .None => 0.0
+    }
+    let hiss_a = db_to_linear(to_rms_dbfs) * 1.7320508
+    for fi in 0..total_f {
+        let a = if fi < pre_f { pre_a } else { hiss_a }
+        write_stereo_mono(mut samples, fi, next_uniform_noise(mut rng) * a)
+    }
+    audio.Buffer { sample_rate: sr, samples }
+}
+
+test "qa.audio.hf_floor: catches real injected hiss steps and spliced mic floor across loud speech" {
+    let gate = wide_audio_gate()
+    let cfg = edge_exempt_config()
+
+    // 4. Sustained >= 400 ms -45 and -42 dBFS RMS white/HF noise beds from -120 and -75 dBFS.
+    let r_sil_45 = analyze_audio_qa(hiss_step_buffer(.None, -45.0, 400, 0x1111_2222_3333_4444u64), gate, cfg)
+    assert !r_sil_45.hf_floor_ok && !r_sil_45.passed && r_sil_45.hf_floor_steps.len() == 1
+
+    let r_75_45 = analyze_audio_qa(hiss_step_buffer(.Some(-75.0), -45.0, 400, 0x5555_6666_7777_8888u64), gate, cfg)
+    assert !r_75_45.hf_floor_ok && !r_75_45.passed && r_75_45.hf_floor_steps.len() == 1
+
+    let r_sil_42 = analyze_audio_qa(hiss_step_buffer(.None, -42.0, 400, 0x9999_AAAA_BBBB_CCCCu64), gate, cfg)
+    assert !r_sil_42.hf_floor_ok && !r_sil_42.passed && r_sil_42.hf_floor_steps.len() == 1
+
+    let r_75_42 = analyze_audio_qa(hiss_step_buffer(.Some(-75.0), -42.0, 500, 0xDDDD_EEEE_FFFF_0001u64), gate, cfg)
+    assert !r_75_42.hf_floor_ok && !r_75_42.passed && r_75_42.hf_floor_steps.len() == 1
+
+    // 5. Real spliced mic noise floor across loud speech: -70 dBFS pause -> -16 dBFS speech -> -45 dBFS hiss.
+    let sr = 48000u32
+    let sr_u = 48000u64
+    let sr_f = sr.to_f64()
+    let pre_f = (sr_u * 500) / 1000
+    let speech_f = (sr_u * 400) / 1000
+    let post_f = (sr_u * 500) / 1000
+    let total_f = pre_f + speech_f + post_f
+    let s: Vec<f32> = Vec.filled(total_f * 2, 0.0)
+    let rng: u64 = 0x8EBC_6AF0_9C88_C6E3u64
+    let pre_a = db_to_linear(-70.0) * 1.7320508
+    let post_a = db_to_linear(-45.0) * 1.7320508
+    let voice_a = db_to_linear(-17.0) * 1.4142135
+    let speech_hf_a = db_to_linear(-24.0) * 1.7320508
+    for fi in 0..total_f {
+        let n = next_uniform_noise(mut rng)
+        let v: f32 = if fi < pre_f {
+            n * pre_a
+        } else if fi < pre_f + speech_f {
+            let t = fi.to_f64() / sr_f
+            std.f64.sin(std.f64.TAU * 180.0 * t).to_f32() * voice_a + n * speech_hf_a
+        } else {
+            n * post_a
+        }
+        write_stereo_mono(mut s, fi, v)
+    }
+    let r_splice = analyze_audio_qa(audio.Buffer { sample_rate: sr, samples: s }, gate, cfg)
+    assert !r_splice.hf_floor_ok && !r_splice.passed && r_splice.hf_floor_steps.len() == 1
+}

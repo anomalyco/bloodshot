@@ -34,13 +34,15 @@ pub struct AudioQaConfig {
     /// One-pole high-pass cutoff frequency in Hz for isolating hiss / HF room tone.
     pub hf_cutoff_hz: f32 = 4000.0
     /// Only windows whose broadband RMS is at or below this level (dBFS) count as quiet frames.
-    pub hf_quiet_max_rms_dbfs: f32 = -30.0
-    /// At least the louder side of a quiet-window HF step must exceed this floor (dBFS).
-    pub hf_floor_min_dbfs: f32 = -55.0
+    pub hf_quiet_max_rms_dbfs: f32 = -38.0
+    /// Audibility floor (dBFS) for HF noise-floor steps; levels below it are clamped here when
+    /// measuring step magnitude so jumps out of digital silence do not form a sub-floor cliff.
+    pub hf_floor_min_dbfs: f32 = -60.0
     /// Maximum allowed step (dB) between consecutive steady quiet-frame HF floors.
     pub hf_max_step_db: f32 = 6.0
-    /// Consecutive quiet windows required to establish a steady HF floor (avoids transient tails).
-    pub hf_min_quiet_windows: u32 = 2u32
+    /// Consecutive quiet windows required to establish a steady HF floor (avoids transient tails
+    /// and brief 150-200 ms soft speech onsets, breaths, or sibilants).
+    pub hf_min_quiet_windows: u32 = 3u32
     /// Maximum spread (dB) across `hf_min_quiet_windows` for a quiet block to count as steady.
     pub hf_steady_spread_db: f32 = 4.0
 }
@@ -154,6 +156,84 @@ priv struct QuietWin {
     quiet: bool
 }
 
+priv fn audible_hf_db(db: f32, floor_min: f32) -> f32 {
+    std.num.max<f32>(db, floor_min)
+}
+
+priv fn channel_is_tonal(y: [f64], min_lag: u64, max_lag: u64) -> bool {
+    let n = y.len
+    if max_lag < min_lag || n <= max_lag + min_lag { return false }
+    // Broadband and band-limited hiss stay below ~0.32 normalized lag correlation over
+    // 1024 samples; tones, harmonic pads, and multi-voice shimmers sit above ~0.63.
+    let thresh_sq: f64 = 0.55 * 0.55
+    for lag in min_lag..=max_lag {
+        let s: f64 = 0.0
+        let e1: f64 = 0.0
+        let e2: f64 = 0.0
+        for i in lag..n {
+            let a = y[i]
+            let b = y[i - lag]
+            s = s + a * b
+            e1 = e1 + a * a
+            e2 = e2 + b * b
+        }
+        if e1 > 0.0 && e2 > 0.0 && s * s > thresh_sq * e1 * e2 {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true when the high-passed HF energy in `samples[base..base+win_f]` is strongly
+/// periodic on every active channel (e.g. a quiet synthesized tone, pad, or shimmer) rather
+/// than stochastic broadband hiss or room tone.
+priv fn is_tonal_hf_window(
+    samples: [f32],
+    base: u64,
+    win_f: u64,
+    sr_u: u64,
+    alpha: f64,
+) -> bool {
+    let warm: u64 = 64
+    let slice_cap: u64 = 1024
+    if win_f <= warm { return false }
+    let slice_len = std.num.min<u64>(win_f - warm, slice_cap)
+    let min_lag = std.num.max<u64>(sr_u / 3000, 4)
+    let max_lag = std.num.min<u64>(std.num.max<u64>(sr_u / 100, min_lag), slice_len / 2)
+    if slice_len < min_lag * 4 || max_lag < min_lag { return false }
+    let yl_buf: Vec<f64> = Vec.with_capacity(slice_len)
+    let yr_buf: Vec<f64> = Vec.with_capacity(slice_len)
+    let prev_xl: f64 = 0.0
+    let prev_xr: f64 = 0.0
+    let prev_yl: f64 = 0.0
+    let prev_yr: f64 = 0.0
+    let el: f64 = 0.0
+    let er: f64 = 0.0
+    for j in 0..(warm + slice_len) {
+        let idx = (base + j) * 2
+        let xl = samples[idx].to_f64()
+        let xr = samples[idx + 1].to_f64()
+        let yl = alpha * (prev_yl + xl - prev_xl)
+        let yr = alpha * (prev_yr + xr - prev_xr)
+        prev_xl = xl
+        prev_xr = xr
+        prev_yl = yl
+        prev_yr = yr
+        if j >= warm {
+            yl_buf.push(yl)
+            yr_buf.push(yr)
+            el = el + yl * yl
+            er = er + yr * yr
+        }
+    }
+    let peak_e = if el > er { el } else { er }
+    if peak_e <= 0.0 { return false }
+    let active_min = peak_e * 0.01
+    let l_ok = el <= active_min || channel_is_tonal(yl_buf.view_of(), min_lag, max_lag)
+    if !l_ok { return false }
+    er <= active_min || channel_is_tonal(yr_buf.view_of(), min_lag, max_lag)
+}
+
 /// Returns the largest audible adjacent-window change when `wins[from_idx..=to_idx]` is an
 /// unbroken quiet, monotonic transition whose every audible step stays within `cfg.hf_max_step_db`.
 /// Steady-block tracking skips windows whose spread falls between `hf_steady_spread_db` and
@@ -171,9 +251,10 @@ priv fn smooth_quiet_ramp_step(
         let a = wins[m]
         let b = wins[m + 1]
         if !a.quiet || !b.quiet { return .None }
-        let pair_louder = if a.hf_db > b.hf_db { a.hf_db } else { b.hf_db }
-        if pair_louder <= cfg.hf_floor_min_dbfs { continue }
-        let step = b.hf_db - a.hf_db
+        let a_db = audible_hf_db(a.hf_db, cfg.hf_floor_min_dbfs)
+        let b_db = audible_hf_db(b.hf_db, cfg.hf_floor_min_dbfs)
+        if a_db <= cfg.hf_floor_min_dbfs && b_db <= cfg.hf_floor_min_dbfs { continue }
+        let step = b_db - a_db
         if rising && step < 0.0 { return .None }
         if !rising && step > 0.0 { return .None }
         let mag = step.abs()
@@ -199,29 +280,71 @@ priv fn smooth_fade_out_after_loud(
         if !wins[m].quiet { break true }
     } else { false }
     if !saw_loud { return .None }
-    let tail_drop = prev_floor - wins[to_idx].hf_db
-    if wins[to_idx].hf_db <= cfg.hf_floor_min_dbfs && tail_drop <= cfg.hf_max_step_db {
+    let prev_aud = audible_hf_db(prev_floor, cfg.hf_floor_min_dbfs)
+    let tail_aud = audible_hf_db(wins[to_idx].hf_db, cfg.hf_floor_min_dbfs)
+    let tail_drop = prev_aud - tail_aud
+    if tail_aud <= cfg.hf_floor_min_dbfs && tail_drop <= cfg.hf_max_step_db {
         return .Some(std.num.max<f32>(0.0, tail_drop))
     }
     let max_adj: f32 = 0.0
     let m = to_idx
     while m > from_idx {
-        let a = wins[m - 1]
-        let b = wins[m]
-        let pair_louder = if a.hf_db > b.hf_db { a.hf_db } else { b.hf_db }
-        if pair_louder > cfg.hf_floor_min_dbfs {
-            let step = b.hf_db - a.hf_db
+        let a_db = audible_hf_db(wins[m - 1].hf_db, cfg.hf_floor_min_dbfs)
+        let b_db = audible_hf_db(wins[m].hf_db, cfg.hf_floor_min_dbfs)
+        if a_db > cfg.hf_floor_min_dbfs || b_db > cfg.hf_floor_min_dbfs {
+            let step = b_db - a_db
             if step > 0.0 { return .None }
             let mag = -step
             if mag > cfg.hf_max_step_db { return .None }
             if mag > max_adj { max_adj = mag }
         }
-        let entry_drop = prev_floor - a.hf_db
+        let entry_drop = prev_aud - a_db
         if entry_drop <= cfg.hf_max_step_db {
             if entry_drop > max_adj { max_adj = entry_drop }
             return .Some(max_adj)
         }
         m -= 1
+    }
+    .None
+}
+
+/// Symmetric counterpart to `smooth_fade_out_after_loud`: returns the largest audible
+/// adjacent-window rise when a rising transition from `from_idx` to `next_floor` (at `to_idx`)
+/// crosses at least one non-quiet window, yet begins with a smooth, monotonic fade-in whose
+/// every audible step stays within `cfg.hf_max_step_db` and reaches within one
+/// `cfg.hf_max_step_db` step of `next_floor`.
+priv fn smooth_fade_in_before_loud(
+    wins: [QuietWin],
+    from_idx: u64,
+    to_idx: u64,
+    next_floor: f32,
+    cfg: AudioQaConfig,
+) -> Option<f32> {
+    if to_idx <= from_idx { return .None }
+    let saw_loud = for m in from_idx..=to_idx {
+        if !wins[m].quiet { break true }
+    } else { false }
+    if !saw_loud { return .None }
+    let next_aud = audible_hf_db(next_floor, cfg.hf_floor_min_dbfs)
+    let head_aud = audible_hf_db(wins[from_idx].hf_db, cfg.hf_floor_min_dbfs)
+    let head_rise = next_aud - head_aud
+    if head_aud <= cfg.hf_floor_min_dbfs && head_rise <= cfg.hf_max_step_db {
+        return .Some(std.num.max<f32>(0.0, head_rise))
+    }
+    let max_adj: f32 = 0.0
+    for m in from_idx..to_idx {
+        let a_db = audible_hf_db(wins[m].hf_db, cfg.hf_floor_min_dbfs)
+        let b_db = audible_hf_db(wins[m + 1].hf_db, cfg.hf_floor_min_dbfs)
+        if a_db > cfg.hf_floor_min_dbfs || b_db > cfg.hf_floor_min_dbfs {
+            let step = b_db - a_db
+            if step < 0.0 || step > cfg.hf_max_step_db { return .None }
+            if step > max_adj { max_adj = step }
+        }
+        let exit_rise = next_aud - b_db
+        if exit_rise <= cfg.hf_max_step_db {
+            if exit_rise > max_adj { max_adj = exit_rise }
+            return .Some(max_adj)
+        }
     }
     .None
 }
@@ -344,17 +467,26 @@ priv fn detect_hf_floor_steps(
         let steady = hi <= cfg.hf_floor_min_dbfs || (hi - lo) <= cfg.hf_steady_spread_db
         if !steady { continue }
         let floor_db = (sum / k.to_f64()).to_f32()
-        let louder = if floor_db > prev_floor { floor_db } else { prev_floor }
-        if has_prev && louder > cfg.hf_floor_min_dbfs {
-            let raw_delta = (floor_db - prev_floor).abs()
+        let floor_aud = audible_hf_db(floor_db, cfg.hf_floor_min_dbfs)
+        let prev_aud = audible_hf_db(prev_floor, cfg.hf_floor_min_dbfs)
+        if floor_aud > cfg.hf_floor_min_dbfs
+            && (!has_prev || (floor_aud - prev_aud).abs() > cfg.hf_steady_spread_db)
+            && is_tonal_hf_window(samples, i * win_f, win_f, sr_u, alpha)
+        {
+            continue
+        }
+        if has_prev && (floor_aud > cfg.hf_floor_min_dbfs || prev_aud > cfg.hf_floor_min_dbfs) {
+            let raw_delta = (floor_aud - prev_aud).abs()
             let delta = if raw_delta > cfg.hf_max_step_db {
                 let from_idx = prev_i + k - 1
-                let rising = floor_db > prev_floor
+                let rising = floor_aud > prev_aud
                 match smooth_quiet_ramp_step(wins.view_of(), from_idx, i, rising, cfg) {
                     .Some(d) => d
-                    .None => if !rising {
+                    .None => if rising {
+                        smooth_fade_in_before_loud(wins.view_of(), from_idx, i, floor_db, cfg) ?? raw_delta
+                    } else {
                         smooth_fade_out_after_loud(wins.view_of(), from_idx, i, prev_floor, cfg) ?? raw_delta
-                    } else { raw_delta }
+                    }
                 }
             } else { raw_delta }
             if delta > max_step { max_step = delta }
