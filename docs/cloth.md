@@ -25,9 +25,9 @@ coordinates and writes a `version: 1` surface-track JSON to stdout:
   tracks accept 2–10,000 frames and up to 64 MiB of JSON.
 * `--reference N` is the absolute seed picture in `[START, END)` (default
   `START`). Tracking runs independently in both directions from the reference.
-  Before the reference, the tracker holds at most 256 pictures and 512 MiB of
-  grayscale pixels (64 pictures at UHD); bidirectional mode accepts up to
-  4096×2160.
+  Before the reference, the tracker buffers up to 512 MiB of grayscale pixels
+  at a time (64 pictures per chunk at UHD), decoding longer spans backward in
+  chunks; bidirectional mode accepts up to 4096×2160.
 * `--roi X,Y,W,H` is drawn at `--reference`. Both `W` and `H` must be at least
   128, and both `(X, Y)` and `(X+W, Y+H)` must be pixel centers inside the frame.
 * `--grid 5|9` sets vertices per axis (default `9`). Omit `--mask` and

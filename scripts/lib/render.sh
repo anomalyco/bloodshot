@@ -88,8 +88,9 @@ area >=4096 px², a single key and no exclusions. Pick stationary texture on the
 same plane. The artwork still maps from the ROI or its own pin.surface.
 Example: bloodshot track --input shot.mov --to 360 --reference 80 --roi 640,590,460,250 --model homography --adaptive --mask wood.json > plane.json
 
-Before the reference: at most 256 pictures and 512 MiB of gray pixels
-(64 pictures at UHD). Bidirectional mode accepts up to 4096x2160 pixels.
+Before the reference: buffered up to 512 MiB of gray pixels at a time
+(64 pictures per chunk at UHD), decoding longer spans backward in chunks.
+Bidirectional mode accepts up to 4096x2160 pixels.
 Anchor JSON on stdout: chronological rows. Each 3x3 matrix maps from the reference,
 which is recorded when different from START. Only --recover and --adaptive can resume after loss.
 Draw pin surfaces on the reference; pin.in remains an absolute picture.
