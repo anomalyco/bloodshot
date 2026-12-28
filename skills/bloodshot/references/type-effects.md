@@ -56,6 +56,7 @@ line.draw_with(mut stage, spot) { i, n =>
 | `MirrorReflect` | Vertical reflection across `at.y + gap_pt` with depth fade, `squash_y`, `skew_x`, blur, and optional animated ripple. Use `.draw_layer` + `.reflect_pose` to reflect animated poses. |
 | `HalationPass` / `draw_halated` | Two-width (tight + wide, optional ambient) linear-light glow. `draw_halated` places the glow layer behind a second crisp ink layer so the core never washes out; `.adjust` runs once over a `CanvasSpec.deep` frame with zero extra triangles. |
 | `TabularDigits` / `Odometer` | Cylindrical mechanical odometer (`1..=16` digits, commas, decimals, optional `prefix`/`suffix`). Top `carry_wheels` use exact cascading `9 -> 0` carry; lower wheels use bounded whole-turn reels (`<= max_digits_per_frame`) with per-wheel vertical `DirectionalBlur` before the aperture mask. Sync sound ticks to `Odometer.lock_time(col)`. |
+| `CaptionCue` / `draw_captions` | Word-timed captions (`CaptionWord`, `CaptionStyle`, `CaptionHighlight`: `.Ink`, `.Underline`, `.Tint`, optional `Stage.surface` plate), `active_caption`, and pure-Blood `format_srt` / `format_vtt(cues, word_timing)` export. |
 
 ## Triangle budget and static tracked labels
 
