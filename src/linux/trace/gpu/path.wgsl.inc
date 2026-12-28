@@ -438,11 +438,19 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 } else {
                     let event=diffusePatch(hit.id,s,time,width,draw(n,key+10u),salt);
                     var gain=event.gain;
+                    let rw=m.lamp.z<=-1.;
+                    if(rw) {
+                        if(!(peak(gain)>0.)) {break;}
+                        // Random-walk SSS already includes mapped pigment via single-scattering albedo.
+                        l.kd=vec3f(s.ao);
+                        l.diffuseRough=0.;
+                    }
                     if(hasFuzz && l.fuzzWeight>0.) {
                         gain*=1.-l.fuzzWeight*l.fuzzLtc.z;
                         l.fuzzWeight=0.;l.pf=0.;
                     }
                     weight*=gain/(1.-spec);
+                    if(rw && !(peak(weight)>0.)) {break;}
                     s.point=event.at.point;s.geometric=event.at.facet;
                     s.axes=basis(event.at.n);
                     s.coatAxes=s.axes;
@@ -667,11 +675,12 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
         }
         let count=f32(pixel.samples);
         let denom=max(1.,count-1.);
-        let v=pixel.total/count;
+        // Vulkan OpFDiv allows 2.5 ULP (e.g. x * rcp(count) -> 0.99999994 for 24/24).
+        let v=select(pixel.total/count,vec4f(1.),pixel.total==vec4f(count));
         let variance=max(0.,v.w-dot(v.xyz,v.xyz)/3.)/denom;
         pixel.total=cam.quality.w*vec4f(v.xyz,select(cam.quality.w*variance,v.w,meter));
         if(split) {
-            let gv=gpix.total/count;
+            let gv=select(gpix.total/count,vec4f(1.),gpix.total==vec4f(count));
             let gvar=max(0.,gv.w-dot(gv.xyz,gv.xyz)/3.)/denom;
             gpix.total=cam.quality.w*vec4f(gv.xyz,cam.quality.w*gvar);
         }

@@ -35,7 +35,7 @@ fn visibilityFrom(r:Ray,dist:f32,time:f32,first:f32,skip:u32)->vec3f {
 fn visibilitySkipped(r:Ray,dist:f32,time:f32,first:f32,skip:u32)->vec4f {
     let end=dist*(1.-1./262144.);
     var start=first;var trans=vec3f(1);var skipped=0.;
-    var solidInst=none;var solidEntry=0.;var transHits=0u;
+    var media=MediumStack();var segStart=first;var transHits=0u;
     // A casing or transparent pane may hide a nearer opaque caster.
     let clearShadow=hasGlass && cam.quality.z>0. && cam.history.y==0. && cam.limits.x>0. && cam.reuse.z==0. && cam.quality.y>=4.;
     let mask=select(2u,nearestShadow,skip!=0u || clearShadow || (hasPane && cam.panes!=0u));
@@ -57,10 +57,10 @@ fn visibilitySkipped(r:Ray,dist:f32,time:f32,first:f32,skip:u32)->vec4f {
                 if(m.lamp.x>0.) {trans*=clearShare(m,r.o+h.t*r.d,ci,0.);}
             }
         } else if(hasGlass && m.finish.w==0. && (u32(m.offset.w)&512u)!=0u && m.medium.w>1. && m.lamp.w>0.) {
-            transHits+=1u;
-            if(transHits>8u) {return vec4f(0);}
-            let f0=sq((m.medium.w-1.)/(m.medium.w+1.));
             if(m.media.w>0.) {
+                transHits+=1u;
+                if(transHits>8u) {return vec4f(0);}
+                let f0=sq((m.medium.w-1.)/(m.medium.w+1.));
                 var R=vec3f(f0);
                 if(m.film.x>0.) {R=reflectance(h.id,1.);}
                 R*=saturate(m.surface.z);
@@ -68,20 +68,39 @@ fn visibilitySkipped(r:Ray,dist:f32,time:f32,first:f32,skip:u32)->vec4f {
                 let omR=vec3f(1.)-R;
                 trans*=((omR*omR)*T/max(vec3f(1.)-(R*R)*(T*T),vec3f(1.e-6)))*m.lamp.w;
             } else {
-                let fn_=face(h,time).normal;
-                let omc=1.-saturate(abs(dot(fn_,r.d)));
-                let F=min(f0+(1.-f0)*sq(sq(omc))*omc,.92);
-                trans*=1.-F;
-                if(dot(fn_,r.d)<=0.) {
-                    solidInst=h.id;
-                    solidEntry=h.t;
-                } else {
-                    let seg=select(max(0.,h.t-start),max(0.,h.t-solidEntry),solidInst==h.id);
-                    if(solidInst==h.id) {solidInst=none;}
-                    trans*=m.lamp.w;
-                    if(peak(m.medium.xyz)>0.) {trans*=exp(-m.medium.xyz*seg);}
-                    else {trans*=m.base.xyz;}
+                let sf=face(h,time);
+                let front=dot(sf.normal,r.d)<=0.;
+                let cur=mediumTop(&media);
+                let falseB=!front && media.n>0u && media.id[media.n-1u]!=h.id;
+                let eta=select(mediumEta(&media,h.id,m.medium.w,front,0.),1.,falseB);
+                if(abs(eta-1.)>=1.e-4) {
+                    transHits+=1u;
+                    if(transHits>8u) {return vec4f(0);}
+                    let f0=sq((eta-1.)/(eta+1.));
+                    let omc=1.-saturate(abs(dot(r.d,sf.g)));
+                    let F=min(f0+(1.-f0)*sq(sq(omc))*omc,.92);
+                    trans*=1.-F;
                 }
+                let seg=max(0.,h.t-segStart);
+                if(seg>0.) {
+                    if(cur!=none) {
+                        let sa=objects[cur].medium.xyz;
+                        if(peak(sa)>0.) {trans*=exp(-sa*seg);}
+                    } else if(!front && peak(m.medium.xyz)>0.) {
+                        trans*=exp(-m.medium.xyz*seg);
+                    }
+                }
+                if(front) {
+                    mediumPush(&media,h.id);
+                } else {
+                    mediumRemove(&media,h.id);
+                    if(!falseB) {
+                        trans*=m.lamp.w;
+                        if(peak(m.medium.xyz)<=0.) {trans*=m.base.xyz;}
+                    }
+                }
+                segStart=h.t;
+                if(peak(trans)<=0.) {return vec4f(0);}
             }
         } else if(clearShadow && m.medium.w>1. && m.optic.z==0.) {
             let f0=sq((m.medium.w-1.)/(m.medium.w+1.));
