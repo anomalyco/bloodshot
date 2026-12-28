@@ -500,10 +500,109 @@ priv fn proj_rf_finish_run(outcome: ProjRfRunOutcome, total: i64, progress: bool
     if progress { proj_rf_emit_progress(total, total) }
 }
 
+/// Maximum inline `-filter_complex` argument size in bytes before spilling to a temp file.
+/// Keeps graphs well under Linux `MAX_ARG_STRLEN` (128 KiB) and Windows' 32,767-char command line.
+priv const INLINE_FILTER_COMPLEX_MAX_BYTES: u64 = 16_384u64
+
+/// Picks the FFmpeg option that reads a complex filtergraph from a file.
+/// FFmpeg 7+ adds `-/filter_complex` (and 9.0 removes `-filter_complex_script`);
+/// older releases only accept `-filter_complex_script`.
+priv fn select_filter_complex_file_flag(help: str) -> str {
+    if help.contains("-filter_complex_script") && !help.contains("-/filter_complex") {
+        "-filter_complex_script"
+    } else {
+        "-/filter_complex"
+    }
+}
+
+priv fn probe_filter_complex_file_flag() -> str needs { std.sys.Process } fails { ProjError } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-hide_banner", "-h", "long"]
+    cmd.stderr = std.sys.Stream.MergeStdout
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => {
+            fail proj_failed(proj_io_errno_message(kind, "ffmpeg", "cannot run ffmpeg"))
+        }
+    }
+    select_filter_complex_file_flag(ran.stdout)
+}
+
+priv fn has_oversized_filter_complex(args: [str]) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "-i" && i + 1 < args.len() {
+            i += 2
+            continue
+        }
+        if args[i] == "-filter_complex" && i + 1 < args.len()
+            && args[i + 1].len() > INLINE_FILTER_COMPLEX_MAX_BYTES {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Replaces any `-filter_complex` argument larger than `INLINE_FILTER_COMPLEX_MAX_BYTES` with a
+/// file inside a fresh private `0700` directory under `stage_parent`. Returns the rewritten argv
+/// and the temporary directory the caller must remove once FFmpeg exits.
+priv fn spill_filter_complex_args(args: [str], stage_parent: str) -> (Vec<str>, Option<str>)
+    needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
+    if !has_oversized_filter_complex(args) {
+        let copy: Vec<str> = Vec.with_capacity(args.len())
+        for i in 0..args.len() { copy.push(args[i].clone()) }
+        return (copy, .None)
+    }
+    let flag = probe_filter_complex_file_flag()?
+    let parent = if stage_parent.len() == 0 { "." } else { stage_parent.clone() }
+    let (pid, nonce): (i32, u64) = std.sys.Fs.temp_seed("filtergraph")
+    let dir = proj_sv_temp_dir(parent, pid, nonce)?
+    let flavor = std.path.host_flavor()
+    let out: Vec<str> = Vec.with_capacity(args.len())
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "-i" && i + 1 < args.len() {
+            out.push(args[i].clone())
+            out.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if args[i] == "-filter_complex" && i + 1 < args.len()
+            && args[i + 1].len() > INLINE_FILTER_COMPLEX_MAX_BYTES {
+            let script_path = std.path.join_in(flavor, dir, "filter-${count}.txt")
+            try { proj_runner_write_text(script_path, args[i + 1])? } catch {
+                ProjError { code, field, message, extra } => {
+                    std.sys.Fs.remove_tree(dir) ?? ()
+                    fail ProjError { code, field, message, extra }
+                }
+            }
+            out.push(flag.clone())
+            out.push(script_path)
+            count += 1
+            i += 2
+            continue
+        }
+        out.push(args[i].clone())
+        i += 1
+    }
+    (out, .Some(dir))
+}
+
+/// Runs FFmpeg after spilling any oversized `-filter_complex` argument, always removing the temp dir.
+priv fn run_ffmpeg_with_spilled_graph(args: [str], total: i64, stage_parent: str) -> ProjRfRunOutcome
+    needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
+    let (prepared, temp_dir) = spill_filter_complex_args(args, stage_parent)?
+    defer {
+        if temp_dir is .Some(d) { std.sys.Fs.remove_tree(d) ?? () }
+    }
+    proj_rf_run_outcome(prepared.view_of(), total)
+}
+
 /// Runs FFmpeg for callers such as `mux.blood` that only need completion or failure.
-priv fn proj_rf_run(args: [str], total: i64, progress: bool)
-    needs { std.sys.Process, std.sys.Stdio } fails { ProjError } {
-    let outcome = proj_rf_run_outcome(args, total)
+priv fn proj_rf_run(args: [str], total: i64, progress: bool, stage_parent: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ProjError } {
+    let outcome = run_ffmpeg_with_spilled_graph(args, total, stage_parent)?
     proj_rf_finish_run(outcome, total, progress)?
 }
 
