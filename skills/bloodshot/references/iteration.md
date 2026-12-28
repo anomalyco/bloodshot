@@ -6,7 +6,7 @@ Lock the reference, frame, seed and camera. Predict one difference. Pick the che
 |---|---|
 | Does the API exist? | `./scripts/bloodshot catalog "Scene3D.diffuser" --limit 3 --json`. Indexes functions, types, recipes and `pub` struct fields (with docstrings and defaults). Read `signature` and `///` at `source`. |
 | Which frames fail CPU checks? | `./target/<film> --lint --json` collects up to 64 defects (`VerifyConfig.max_defects`). Narrow with `--from`/`--to`, `--beat` or `--chunk`, or stop on the first with `--fail-fast`. |
-| Did a word move? | `./scripts/bloodshot inspect copper_relay f90` for JSON. Compare two dumps with `./scripts/bloodshot state-diff a.json b.json`. |
+| Did a word move? | `./scripts/bloodshot inspect copper_relay f90` (or `--dump-layout f88,f90` / `f88..f92` / `f88..=f92` for `{"frames":[...]}`) for JSON with post-layer `view_rect` and `Stage.tag` regions. Compare two single-frame dumps with `./scripts/bloodshot state-diff a.json b.json`. |
 | Where is the fastest action? | `./scripts/bloodshot scout <film>` on a film with `Stage.subject` marks. The CPU projects the supplied extremities and suggests picks. |
 | Does the pose work? | `--still target/pose.png --at f90 --shutter-deg 0` on the film. A bare `--still` skips outer accumulation, but a 3D painter can still use the in-path shutter. |
 | Does the exposure work? | `./scripts/bloodshot frame copper_relay f90 target/frame.png` uses `--still` with `--match-render`. For several exposures, use one batch below. |
