@@ -611,8 +611,11 @@ uint64_t bloodshot_pathtrace_linear_reveal(
     const uint32_t *s, uint64_t ns, const uint32_t *maps, uint64_t nm,
     const float *p, uint64_t np, const float *reveal, uint64_t nr,
     uint32_t w, uint32_t h, float *out, uint64_t len) {
-  if (nr != 0u && (!reveal || nr != 20u)) return fail("Scene3D pass reveal expects 0 or 20 floats");
-  return bloodshot_pathtrace_control(v,nv,i,ni,s,ns,maps,nm,p,np,w,h,0,out,len);
+  const char *re = pt_reveal_pending(reveal, nr);
+  if (re) return fail(re);
+  uint64_t ok = bloodshot_pathtrace_control(v,nv,i,ni,s,ns,maps,nm,p,np,w,h,0,out,len);
+  pt_reveal_clear_pending();
+  return ok;
 }
 uint64_t bloodshot_pathtrace_linear_spheres(
     const float *v, uint64_t nv, const uint32_t *i, uint64_t ni,

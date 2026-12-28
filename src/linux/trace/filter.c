@@ -248,3 +248,4 @@ void pt_filter(const Exposure *e,V4 *tmp) {
   }
   if (from!=e->output) memcpy(e->output,from,n*sizeof(V4));
 }
+#include "reveal.h"

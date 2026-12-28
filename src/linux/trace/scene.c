@@ -151,6 +151,7 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
   pt_mat_ext_reset(s);
   pt_spheres_reset(s);
   pt_mediums_reset(s);
+  pt_reveal_reset(s);
   const float *p=in.p;
   if (!p || in.np<CameraWords+DrawWords || in.np>UINT32_MAX || !integer(p[BS_CAM_HISTORY_EXTRA],0,PriorLimit) ||
       !all_finite(p,in.np)) return "invalid or non-finite Scene3D exposure packet";
@@ -258,6 +259,7 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
   pt_mat_ext_commit(s);
   pt_spheres_commit(s);
   pt_mediums_commit(s);
+  pt_reveal_commit(s);
   return NULL;
 }
 
@@ -268,7 +270,7 @@ static Box box_transform(Box b,Pose p) {
 }
 const char *pt_world(World *w,Scene *s,const float *c) {
   uint32_t count=(s->stride-CameraWords)/DrawWords;
-  *w=(World){.bank=&s->bank,.maps=s->maps,.c=c,.count=count};
+  *w=(World){.bank=&s->bank,.maps=s->maps,.c=c,.count=count,.reveal=s->reveal.mode!=0u};
   // Jitter already integrates a film pixel. Prefilter the remaining
   // stratum (two samples per axis), not another whole film pixel per ray.
   // The angular pitch multiplies forward depth, not slant distance. Keep

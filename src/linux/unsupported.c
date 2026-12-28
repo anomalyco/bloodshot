@@ -44,16 +44,17 @@ uint64_t bloodshot_cinema_last_gpu_ns(void) { return 0; } // CPU reference pass,
 // The projected PNG card bank currently uses Metal texture arrays.
 uint64_t bloodshot_canvas_card_source(uint32_t, const uint8_t *, uint64_t) { return 0; }
 uint64_t bloodshot_canvas_cards(const float *, uint64_t) { return 0; }
-// Pass reveal-pulse compositing is currently Metal-only; pass through beauty cleanly.
-uint64_t bloodshot_canvas_pass_reveal(const float *p, uint64_t n) {
-  return (n == 0u || (p != NULL && n == 20u)) ? 1u : 0u;
-}
 #pragma GCC visibility push(hidden)
 void bs_canvas_set_error(const char *msg);
 #pragma GCC visibility pop
 static uint64_t stage_canvas_result(const char *err) {
   bs_canvas_set_error(err);
   return err ? 0u : 1u;
+}
+// Validate and stage PassReveal3D parameters for the active Scene3D
+// (rendered by the Linux/Windows CPU tracer; unsupported on wgpu/WGSL).
+uint64_t bloodshot_canvas_pass_reveal(const float *p, uint64_t n) {
+  return stage_canvas_result(pt_reveal_stage(p, n));
 }
 // Validate and stage analytic SphereCloud3D side-tables for the active Scene3D
 // (rendered by the Linux/Windows CPU tracer; unsupported on wgpu/WGSL).
