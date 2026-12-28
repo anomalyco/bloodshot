@@ -66,14 +66,15 @@ Every pillar is validated before playback and sampled deterministically as a pur
 | Gate | Status | What it enforces |
 |---|---|---|
 | `blood-lint.json` | Live (default CI) | `{"lexicon": true, "allow": [], "affine": ["bloodshot.Coupled", "bloodshot.Hooked"]}` (`affine` skips `unmarked_copy` on those two types). `0` warnings, `0` `advice`, and `0` errors except `unwired_export` up to `unwired_cap = 1572` (`scripts/lib/checks.sh`). |
-| `tools/lexicon.blood --check` | Live (default CI) | Rules 1–8: `banned_suffix` (`Opts`, `Cfg`, `Ctx`, `Ctrl`, `Err`, `Problem`, `Mgr`, `Manager`, `Helper`, `Util`, `Info`, `Bank`, `V2`–`V4`), `none_variant`, `leaked_test_pub`, `trailing_semi`, `folder_breadth` (`src/` only, `≤ 25` non-test `.blood` files), `same_name_file` (`src/` only, no `foo/foo.blood`), `misnamed_test` (no `*_tests_*.blood`), `banned_codename` (`MotionHost`, `MotionCli`, `MotionVerdict`, `Aether`, `Bisque`, `Kite`, `Marrow`). |
+| `tools/lexicon.blood --check` | Live (default CI) | Rules 1–9: `banned_suffix` (`Opts`, `Cfg`, `Ctx`, `Ctrl`, `Err`, `Problem`, `Mgr`, `Manager`, `Helper`, `Util`, `Info`, `Bank`, `V2`–`V4`), `none_variant`, `leaked_test_pub`, `trailing_semi`, `folder_breadth` (`src/` only, `≤ 25` non-test `.blood` files), `same_name_file` (`src/` only, no `foo/foo.blood`), `misnamed_test` (no `*_tests_*.blood`), `banned_codename` (`MotionHost`, `MotionCli`, `MotionVerdict`, `Aether`, `Bisque`, `Kite`, `Marrow`), `pub_fn_budget` (no `@budget(...)` on `pub fn`; `709 → 0`). |
 | `tools/lexicon.blood --strict` | Opt-in (not in default CI) | Adds `deep_nesting` (indent `> 32`), `file_prefix` (2–4 letter `priv fn` prefixes appearing `≥ 3` times per file, plus `*3D` `pub` type suffixes), and exact `V3`. |
 | `./scripts/bloodshot dag` | Live (default CI) | 5-batch DAG `core < scene < verify < host < leaf`, tests included. |
 | `./scripts/bloodshot static` | Live (no compiler / `pkg/`) | Examples layout, `ARCHITECTURE.md` batch-docs parity, file-size budgets (incl. `scripts/**/*.sh` `≤ 750` lines), native `c_sources`/export parity, and hygiene guards. |
 | Pure-Blood gate | Live (default CI) | Rejects foreign scripting files, shebangs, and inline scripts across `src/`, `tools/`, `scripts/`, and `.github/workflows/`. |
 
 **Tracked `0.1.x` debt (do not add more; not yet 0-violation or gated by `--check`):**
-- `709` existing non-test `pub fn`s in `src/` still carry `@budget(...)`.
+- `pub_fn_budget` is now default-enforced (`709 → 0` `pub fn`s carrying `@budget(...)`).
+- `2` lines remain under `deep_nesting` (down from `147`, both in `src/host/viewer/preview.blood`; still `--strict`-only).
 - `195` existing non-test `pub fn`s in `src/` still take `≥ 6` parameters.
 - `5` `draw_*_spec` positional twins remain in `src/stage/draw.blood` (`draw_{panel,pill,text,masked_rise,slot_roll}_spec`).
 - Manual `Stage.{layer,bleed}_{begin,end}` pairs, `MixGraph.room_tone_dbfs = -120.0`, plain-`u32` IDs (`0` `std.NonMaxU32` uses in `src/`), and `0.2` renames (`*3D`, `V3`, `Transform3D`, `Perf*`, `Proj*`, `ErrorKind`).
