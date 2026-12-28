@@ -366,6 +366,7 @@ static id<MTLCommandBuffer> trace_strips(id<MTLCommandBuffer> cb, Accel tree, Bs
             [ce setTexture:dst atIndex:0];
             if (!program.surfaceOnly) bs_fire_bind(ce,frame);
             if (frame->aovMask & BsAovMedia) bs_trace_aov_bind(ce, frame->aovMask, 28);
+            if (frame->aovMask & BsAovLightGroups) bs_trace_aov_bind_groups(ce, frame->aovMask, 32);
             [ce setBytes:&traceExtra length:sizeof(traceExtra) atIndex:13];
             [ce setBytes:&frame->localLight length:sizeof(frame->localLight) atIndex:15];
             [ce setTexture:guide atIndex:1];

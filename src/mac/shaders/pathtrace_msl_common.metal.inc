@@ -50,6 +50,15 @@ uint lamp_ignore(device const Object &lamp) {
     float k = lamp.finish.w;
     return (k == 1 || k == 2 || k == 3 || k == 7 || k == 8) ? uint(lamp.cone.w) : 0u;
 }
+constant uint kLightGroupCount = 8u;
+struct LightGroups { float3 g[kLightGroupCount]; };
+inline uint object_light_group(device const Object &o) {
+    if (!write_light_groups) return 0u;
+    return (o.finish.w >= 0.f || o.finish.w == -3.f) ? ((uint(o.origin.w) >> 10u) & 7u) : 0u;
+}
+inline void lg_add(thread LightGroups *lg, uint group, float3 power) {
+    if (write_light_groups && lg) lg->g[group & 7u] += power;
+}
 bool key_light(constant Camera &c) { return runtime_features ? c.tuning.w>0 : has_sun; }
 bool winsorize(constant Camera &c) { return runtime_features ? c.limits.x>0 : has_knee; }
 constant float pi = M_PI_F;

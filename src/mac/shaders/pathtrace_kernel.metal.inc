@@ -42,6 +42,18 @@ inline void reduce_eye(thread EyeSample &eye,thread float &nearest,thread float 
     }
 }
 
+inline void lg_zero(thread LightGroups &lg) {
+    #pragma unroll
+    for (uint k=0;k<kLightGroupCount;++k) lg.g[k]=float3(0);
+}
+inline void reduce_light_groups(thread LightGroups &lg,uint lanes) {
+    if (!write_light_groups) return;
+    for (ushort step=1;step<lanes;step*=2) {
+        #pragma unroll
+        for (uint k=0;k<kLightGroupCount;++k) lg.g[k]+=simd_shuffle_xor(lg.g[k],step);
+    }
+}
+
 // Exposed Reinhard + sRGB OETF maps HDR radiance into perceptual [0, 1] display space
 // so adaptive error thresholds track visible noise instead of raw linear HDR swings.
 inline float3 percept_tm(float3 c) {
@@ -83,6 +95,10 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
                         texture2d<half,access::write> skyOut [[texture(29)]],
                         texture2d<half,access::write> transmissionOut [[texture(30)]],
                         texture2d<half,access::write> matteOut [[texture(31)]],
+                        texture2d<half,access::write> group0Out [[texture(32)]], texture2d<half,access::write> group1Out [[texture(33)]],
+                        texture2d<half,access::write> group2Out [[texture(34)]], texture2d<half,access::write> group3Out [[texture(35)]],
+                        texture2d<half,access::write> group4Out [[texture(36)]], texture2d<half,access::write> group5Out [[texture(37)]],
+                        texture2d<half,access::write> group6Out [[texture(38)]], texture2d<half,access::write> group7Out [[texture(39)]],
 #if SPECIALIZE
                         SphereTree sphereTree [[buffer(20), function_constant(has_spheres)]],
                         SphereTable sphereIft [[buffer(21), function_constant(has_spheres)]],
@@ -146,6 +162,8 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
     uint other=~0u, outside=0, paneImages=0;
     float2 size=float2(dst.get_width(),dst.get_height());
     EyeSample eyeSum={};
+    LightGroups lgSum;
+    if (write_light_groups) lg_zero(lgSum);
     float4 a=0, b=0, normal=0, base=0;
     float3 glint=0, fresnel=0;
     float3 sky=is_null_texture(backdrop) ? float3(0) : float3(backdrop.read(p).rgb);
@@ -338,6 +356,8 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
         // differences between colour bands are not Monte Carlo noise.
         Guide g;
         Light pathLight={float3(0),float3(0)};
+        LightGroups sampleLg;
+        if (write_light_groups) lg_zero(sampleLg);
         float3 mirrors=0;
         uint lanes=1;
         [[unroll(1)]] for (uint lane=0;lane<(has_dispersion ? lanes : 1u);++lane) {
@@ -346,13 +366,15 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
             if (slice) break;
             float3 mirror=0;
             EyeSample eye={};
+            LightGroups laneLg;
+            if (write_light_groups) lg_zero(laneLg);
             PrimaryRay eyeRay={};
 #if BS_SURFACE_ONLY
             FlatAcc flatAcc={a,b,normal,base,worst,second,third,brightest,runner,first,paneImages,mixed};
             Light l=path(scene,order,vertices,indices,objects,cam,bank,r,net,sobol+3072u,tick,seed,s,lane,key,sky,2*lens.slope/size.y,
                 !is_null_texture(backdrop),
                          eye,g,eyeRay,mirror,probes,causticHash,time,p,env,cdf,samples,guides,localLight,traceExtra,
-                         sobol,low,size,dot(dir,lens.fwd),shot.flux,count,flatAcc);
+                         sobol,low,size,dot(dir,lens.fwd),shot.flux,count,flatAcc,write_light_groups ? &laneLg : nullptr);
             if (flat_loop) {
                 a=flatAcc.a;
                 b=flatAcc.b;
@@ -371,7 +393,7 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
             Light l=path(scene,order,vertices,indices,objects,cam,bank,r,net,sobol+3072u,tick,seed,s,lane,key,sky,2*lens.slope/size.y,
                 !is_null_texture(backdrop),
                          eye,g,eyeRay,mirror,probes,causticHash,time,p,env,cdf,samples,guides,hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,mx,
-                             useMemo ? &eyeMemo : nullptr,embers,localLight,cold,traceExtra);
+                             useMemo ? &eyeMemo : nullptr,embers,localLight,cold,traceExtra,write_light_groups ? &laneLg : nullptr);
 #endif
             if (traceExtra.pupil.x>0) {
                 l.diffuse*=shot.flux;
@@ -389,6 +411,14 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
             if (write_primary && !lane) {
                 nearest=min(nearest,eyeRay.distance);
                 transmission+=eyeRay.transmission;
+            }
+            if (write_light_groups) {
+                #pragma unroll
+                for (uint k=0;k<kLightGroupCount;++k) {
+                    float3 gv=laneLg.g[k];
+                    if (traceExtra.pupil.x>0) gv*=shot.flux;
+                    sampleLg.g[k]+=finite3(gv);
+                }
             }
             pathLight.diffuse+=finite3(l.diffuse);
             pathLight.glossy+=finite3(l.glossy);
@@ -414,11 +444,19 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
         g.specular=finite3(g.specular);
         if (studio_mis && g.cover && !all((as_type<uint4>(g.window)&0x7fffffffu)<0x7f800000u))
             g.window=float4(0,0,0,60000.f);
+        if (write_light_groups) {
+            float invL=(has_dispersion && lanes>1u) ? (1.f/float(lanes)) : 1.f;
+            #pragma unroll
+            for (uint k=0;k<kLightGroupCount;++k) lgSum.g[k]+=finite3(sampleLg.g[k])*invL;
+        }
         if (ordered) {
             // Reduce the last full quartet while all peers still participate
             // in the light shuffles. After the loop Metal can return zeros
             // for peer lanes, losing both depth and transmittance.
-            if (visit+cohortLanes>=count) reduce_eye(eyeSum,nearest,transmission,cohortLanes);
+            if (visit+cohortLanes>=count) {
+                reduce_eye(eyeSum,nearest,transmission,cohortLanes);
+                reduce_light_groups(lgSum,cohortLanes);
+            }
             // Only shard zero publishes. XOR with 0,1,2,3 on that lane sees
             // ascending s. Every peer participates in every shuffle.
             // The first *transmitted* sample sets the surface label.
@@ -523,12 +561,14 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
                 float3 corona=finite3(coronal_radiance(star,cam,eye,limit,s%strata,strata,hash32(seed+s),slice,slices));
                 if (traceExtra.pupil.x>0) corona*=shot.flux;
                 if (write_volume) eyeSum.volume+=corona;
+                if (write_light_groups) lg_add(&lgSum,object_light_group(star),corona);
                 pathLight.glossy+=corona;
             }
             if (!slice && star.cone.w>0 && g.instance==~0u) {
                 float3 stars=finite3(star.cone.w*stellar_sky(dir,2*lens.slope/size.y,star.finish.y));
                 if (traceExtra.pupil.x>0) stars*=shot.flux;
                 if (write_sky) eyeSum.sky+=stars;
+                if (write_light_groups) lg_add(&lgSum,0u,stars);
                 pathLight.glossy+=stars;
             }
         }

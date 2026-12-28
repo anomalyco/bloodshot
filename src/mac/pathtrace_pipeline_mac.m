@@ -83,6 +83,7 @@ typedef struct {
 } BsPipelineState;
 static BsPipelineState g_pipe;
 
+static_assert(((BsAovDefault | BsAovMedia | BsAovLightGroups) >> 23) == 0);
 static inline BsTraceKey trace_key_make(const BsTraceKeySpec *sp) {
     uint64_t flags = ((uint64_t)(sp->motion & 3u) << 0)
                    | ((uint64_t)(sp->deforming ? 1u : 0u) << 2)
@@ -130,8 +131,9 @@ NSString *bs_trace_constants(void) {
                      "constant bool write_volume=(aov_mask & %uu)!=0;\n"
                      "constant bool write_sky=(aov_mask & %uu)!=0;\n"
                      "constant bool write_transmittance=(aov_mask & %uu)!=0;\n"
-                     "constant bool write_matte=(aov_mask & %uu)!=0;\n",
-                     BsAovDefault,BsAovVolume,BsAovSky,BsAovTransmittance,BsAovMatte];
+                     "constant bool write_matte=(aov_mask & %uu)!=0;\n"
+                     "constant bool write_light_groups=(aov_mask & %uu)!=0;\n",
+                     BsAovDefault,BsAovVolume,BsAovSky,BsAovTransmittance,BsAovMatte,BsAovLightGroups];
     [s appendFormat:@"constant uint kBsGroom=0x%08xu;\n"
                      "constant uint kBsPaint=0x%08xu;\n"
                      "constant uint kBsTwoPoses=0x%08xu;\n"
@@ -167,7 +169,7 @@ static bool has_star_or_dispersion(const BsTrace *f) {
 static bool trace_flat_loop(const BsTrace *f) {
     const float *c=f->camera;
     if (!trace_surface_only(f) || f->viewerBatch || (f->control & ~BsControlLinear) ||
-        f->studioMIS || (f->aovMask & BsAovMedia) || f->primary != nil ||
+        f->studioMIS || (f->aovMask & (BsAovMedia | BsAovLightGroups)) || f->primary != nil ||
         c[BS_CAM_HISTORY_COUNT] || c[BS_CAM_GPU_OCCULTER_AA] || c[BS_CAM_OPAQUE_SPP] ||
         c[BS_CAM_ADAPTIVE_ERROR] || c[BS_CAM_EDGE_BUDGET] || c[BS_CAM_SPLIT_GLASS] ||
         c[BS_CAM_DENOISE_PASSES] || c[BS_CAM_BOUNCES] <= 1 || c[BS_CAM_SPP] < 4) return false;
@@ -181,7 +183,7 @@ static bool trace_flat_loop(const BsTrace *f) {
 static bool spatial_quartet(const BsTrace *f) {
     const float *c=f->camera;
     if ((f->control & ~BsControlLinear) || f->studioMIS || c[BS_CAM_HISTORY_COUNT] || c[BS_CAM_GPU_OCCULTER_AA] ||
-        c[BS_CAM_OPAQUE_SPP] || (c[BS_CAM_ADAPTIVE_ERROR] && ((f->aovMask & BsAovMedia) || f->primary != nil)) ||
+        c[BS_CAM_OPAQUE_SPP] || (c[BS_CAM_ADAPTIVE_ERROR] && ((f->aovMask & (BsAovMedia | BsAovLightGroups)) || f->primary != nil)) ||
         c[BS_CAM_DI_CANDIDATES] ||
         c[BS_CAM_PHOTONS] || c[BS_CAM_EDGE_BUDGET] || c[BS_CAM_PROBE_ITERS] ||
         c[BS_CAM_SPP]<16 || c[BS_CAM_SPP]!=(float)(unsigned)c[BS_CAM_SPP] || ((unsigned)c[BS_CAM_SPP]&3u)) return false;
@@ -438,6 +440,7 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
     // textures still select which layers to store.
     unsigned aovMask=frame->aovMask;
     if (aovMask&BsAovMedia) aovMask|=BsAovMedia;
+    if (aovMask&BsAovLightGroups) aovMask|=BsAovLightGroups;
     BsTraceKey key = trace_key_make(&(BsTraceKeySpec){
         .mask = mask, .motion = motion, .lanes = lanes, .aovMask = aovMask,
         .deforming = frame->deforming, .white = white, .generic = generic,

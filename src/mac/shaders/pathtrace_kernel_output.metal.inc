@@ -45,7 +45,10 @@
     }
     // Reduce the camera estimates before any non-publishing lanes exit.
     // A refinement replays its prefix; only the final sample count applies.
-    if (!ordered) reduce_eye(eyeSum,nearest,transmission,cohortLanes);
+    if (!ordered) {
+        reduce_eye(eyeSum,nearest,transmission,cohortLanes);
+        reduce_light_groups(lgSum,cohortLanes);
+    }
     if (!shard) {
         float scale=cam.quality.w/count;
         if (write_volume && !is_null_texture(volumeOut)) volumeOut.write(half4(clamp_plate(float4(eyeSum.volume*scale,1))),p);
@@ -53,6 +56,16 @@
         if (write_transmittance && !is_null_texture(transmissionOut))
             transmissionOut.write(half4(half3(saturate(eyeSum.transmittance/count)),1),p);
         if (write_matte && !is_null_texture(matteOut)) matteOut.write(half4(half3(saturate(eyeSum.matte/count)),1),p);
+        if (write_light_groups) {
+            if (!is_null_texture(group0Out)) group0Out.write(half4(clamp_plate(float4(lgSum.g[0]*scale,1))),p);
+            if (!is_null_texture(group1Out)) group1Out.write(half4(clamp_plate(float4(lgSum.g[1]*scale,1))),p);
+            if (!is_null_texture(group2Out)) group2Out.write(half4(clamp_plate(float4(lgSum.g[2]*scale,1))),p);
+            if (!is_null_texture(group3Out)) group3Out.write(half4(clamp_plate(float4(lgSum.g[3]*scale,1))),p);
+            if (!is_null_texture(group4Out)) group4Out.write(half4(clamp_plate(float4(lgSum.g[4]*scale,1))),p);
+            if (!is_null_texture(group5Out)) group5Out.write(half4(clamp_plate(float4(lgSum.g[5]*scale,1))),p);
+            if (!is_null_texture(group6Out)) group6Out.write(half4(clamp_plate(float4(lgSum.g[6]*scale,1))),p);
+            if (!is_null_texture(group7Out)) group7Out.write(half4(clamp_plate(float4(lgSum.g[7]*scale,1))),p);
+        }
         // Keep the nearest surface at silhouettes. Average transmittance over camera
         // samples, counting each spectral packet and split orbital quadrature once.
         if (write_primary) primary.write(float4(nearest,saturate(transmission/count),0,0),p);

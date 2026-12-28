@@ -9,6 +9,7 @@ struct Direct {
     uint ignore;
     bool alone; // a point or a parallel beam, which no bounce can find
     float mis_w, diff_w;
+    uint group;
 };
 // A scattering event in a Medium3D takes the place of a surface: no cosine,
 // no horizon, a forward lobe and an optional backward one.
@@ -34,7 +35,7 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
     float pl,dist;
     float specularScale=1;
     int star=-1;
-    uint ignore=0;
+    uint ignore=0, group=0;
     if (has_dome && u.z<cam.env.w) {
         flux=env_sample(env,cdf,cam,u.xy,l,pl);
         dist=1e5f;
@@ -58,6 +59,7 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
         }
         if (j+1==uint(cam.tuning.w)) return dark;
         device const Object &lamp=objects[j];
+        group=object_light_group(lamp);
         if (has_stars && lamp.finish.w==4) {
             float3 to=lamp.origin.xyz-pos;
             float d2=dot(to,to);
@@ -135,7 +137,7 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
             if (u.z>=cam.env.w) dw=mix(w,1.f,pw);
         }
     }
-    return Direct{Response{diffuse,f.gloss*scale,pl},l,dist,star,ignore,last,w,dw};
+    return Direct{Response{diffuse,f.gloss*scale,pl},l,dist,star,ignore,last,w,dw,group};
 }
 
 float target(Direct d) {
@@ -499,7 +501,8 @@ bool clear_shadows(constant Camera &cam) {
 Response direct_light(World scene,device const Object *objects,device const MapBank &bank,
                       constant Camera &cam,Dome env,device const float *cdf,float3 pos,float3 v,
                       Lobes m,float3 random,bool last,float time,uint2 p,uint seed,uint2 airKey,float depth,
-                      texture2d<float,access::read> samples,texture2d<half,access::read> guides
+                      texture2d<float,access::read> samples,texture2d<half,access::read> guides,
+                      thread uint &outGroup
 #if !BS_SURFACE_ONLY
                       ,ThermalGrid hot,constant CryoSet &cold
 #endif
@@ -568,6 +571,7 @@ Response direct_light(World scene,device const Object *objects,device const MapB
         filter*=thermal_shadow_all(bank,hot,cam,pos,pick.dir,pick.distance,time,uniform01(airKey.x^0x13af7u));
     if (has_cryo) filter*=exp(-cryo_tau(cold,pos,pick.dir,pick.distance));
 #endif
+    if (write_light_groups) outGroup=pick.group;
     float3 scale=filter*bundle*((W*corona)*transmittance(cam,pos,pick.dir,pick.distance,airKey));
     return Response{pick.f.diffuse*scale,pick.f.gloss*scale,pick.f.pdf};
 }

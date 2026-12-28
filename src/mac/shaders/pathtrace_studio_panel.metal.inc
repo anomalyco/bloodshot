@@ -46,7 +46,7 @@ float projected_pdf(device const Object &lamp,PanelRay proposal) {
 Response studio_light(World scene,TieTable order,device const Object *objects,
                       device const Vertex *vertices,device const uint *indices,device const MapBank &bank,
                       constant Camera &cam,float3 origin,float3 v,Lobes m,float3 u,
-                      float spread,float time,uint depth,bool last) {
+                      float spread,float time,uint depth,bool last,thread uint &outGroup) {
     Response none={float3(0),float3(0),0};
     device const Object &receiver=*m.material;
     float total=receiver.nz.w;
@@ -104,6 +104,7 @@ Response studio_light(World scene,TieTable order,device const Object *objects,
             Response f=evaluate(m,v,l);
             float balance=competes ? mis(pl,f.pdf) : 1.f;
             float3 scale=flux*tau*(balance/pl);
+            if (write_light_groups) outGroup=object_light_group(lamp);
             return Response{f.diffuse*(scale*lamp_diffuse_scale(lamp)),f.gloss*(scale*lamp_specular_scale(lamp)),pl};
         }
         device const Object &o=objects[h.instance_id];
@@ -140,6 +141,7 @@ struct RearPath {
     ray tail;
     float3 flux,rho;
     float distance;
+    uint group;
 };
 bool rear_light(World scene,TieTable order,device const Object *objects,device const Vertex *vertices,
                 device const uint *indices,device const MapBank &bank,constant Camera &cam,
@@ -160,6 +162,7 @@ bool rear_light(World scene,TieTable order,device const Object *objects,device c
     float3 start=ray_origin(p,outward);
     PathHit spec=first_hit(scene,objects,order,ray(start,t,0.f,INFINITY),mask,time);
     float3 source=sky_radiance(cam,t);
+    uint srcGroup=0u;
     if (spec.instance_id!=~0u) {
         device const Object &light=objects[spec.instance_id];
         if (screen_hit(light)) {
@@ -169,6 +172,7 @@ bool rear_light(World scene,TieTable order,device const Object *objects,device c
             source=emitted(light,start+t*spec.distance,-t,bank,spread*o.medium.w);
         } else return false;
         source*=lamp_specular_scale(light);
+        srcGroup=object_light_group(light);
     }
     float3 fresnel=shell_reflectance(o,boundary.cos_t,boundary.reflectance);
     float3 D=exp(-o.medium.rgb*front.distance);
@@ -176,5 +180,6 @@ bool rear_light(World scene,TieTable order,device const Object *objects,device c
     branch.rho=D*fresnel;
     branch.tail=ray(ray_origin(p,-outward),reflect(d,face.n),0.f,INFINITY);
     branch.distance=front.distance;
+    branch.group=srcGroup;
     return true;
 }

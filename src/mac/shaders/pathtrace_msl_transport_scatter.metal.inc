@@ -51,14 +51,16 @@
                     }
                     bool skipPhotonLamp=!studio_mis && has_photons && cam.reuse.z>0 && receiver;
                     if (lampId==~0u) {
-                        float3 flux=sky_radiance(cam,toward)+env_miss(env,cdf,cam,toward,0)
-                                   +(use_light_tree(bank) ? distant_disk_tree(bank,objects,toward,0,0,skipPhotonLamp)
-                                                          : distant_disk(objects,uint(cam.limits.y),toward,0,0,skipPhotonLamp));
+                        float3 reflW=weight*cover*(r_slab*transmittance(cam,start,toward,cam.air.w,airKey+1));
+                        float smoke=1.f;
 #if !BS_SURFACE_ONLY
-                        if (has_thermal && !is_null_texture(hot))
-                            flux*=thermal_shadow_all(bank,hot,cam,start,toward,INFINITY,time,vars.y);
+                        if (has_thermal && !is_null_texture(hot)) smoke=thermal_shadow_all(bank,hot,cam,start,toward,INFINITY,time,vars.y);
 #endif
-                        float3 mirror=weight*cover*(r_slab*transmittance(cam,start,toward,cam.air.w,airKey+1))*flux;
+                        float3 flux=eval_mirror_sky(bank,objects,cam,env,cdf,toward,skipPhotonLamp,write_light_groups ? reflW*smoke : float3(0),lg);
+#if !BS_SURFACE_ONLY
+                        if (has_thermal && !is_null_texture(hot)) flux*=smoke;
+#endif
+                        float3 mirror=reflW*flux;
                         if (!surfDepth && protect) glint+=mirror;
                         else add_light(result,mirror,diffuse_part);
                         r_slab=0;
@@ -80,6 +82,7 @@
                             float3 mirror=weight*cover*(r_slab*tr)*flux;
                             if (!surfDepth && protect) glint+=mirror;
                             else add_light(result,mirror,diffuse_part);
+                            lg_add(lg,object_light_group(lamp),mirror);
                             r_slab=0;
                         }
                     }
@@ -238,14 +241,16 @@
                     }
                     bool skipPhotonLamp=!studio_mis && has_photons && cam.reuse.z>0 && receiver && o.finish.w!=-4 && o.finish.w!=-6;
                     if (lampId==~0u && split_glass(cam)) {
-                        float3 flux=sky_radiance(cam,toward)+env_miss(env,cdf,cam,toward,0)
-                                   +(use_light_tree(bank) ? distant_disk_tree(bank,objects,toward,0,0,skipPhotonLamp)
-                                                          : distant_disk(objects,uint(cam.limits.y),toward,0,0,skipPhotonLamp));
+                        float3 reflW=weight*cover*(rho*transmittance(cam,start,toward,cam.air.w,airKey+1));
+                        float smoke=1.f;
 #if !BS_SURFACE_ONLY
-                        if (has_thermal && !is_null_texture(hot))
-                            flux*=thermal_shadow_all(bank,hot,cam,start,toward,INFINITY,time,vars.y);
+                        if (has_thermal && !is_null_texture(hot)) smoke=thermal_shadow_all(bank,hot,cam,start,toward,INFINITY,time,vars.y);
 #endif
-                        float3 mirror=weight*cover*(rho*transmittance(cam,start,toward,cam.air.w,airKey+1))*flux;
+                        float3 flux=eval_mirror_sky(bank,objects,cam,env,cdf,toward,skipPhotonLamp,write_light_groups ? reflW*smoke : float3(0),lg);
+#if !BS_SURFACE_ONLY
+                        if (has_thermal && !is_null_texture(hot)) flux*=smoke;
+#endif
+                        float3 mirror=reflW*flux;
                         if (!surfDepth && protect) glint+=mirror;
                         else add_light(result,mirror,diffuse_part);
                         p=0;
@@ -268,6 +273,7 @@
                             float3 mirror=weight*cover*(rho*tr)*flux;
                             if (!surfDepth && protect) glint+=mirror;
                             else add_light(result,mirror,diffuse_part);
+                            lg_add(lg,object_light_group(lamp),mirror);
                             p=0;
                         }
                     }
@@ -295,6 +301,7 @@
                         float3 mirror=weight*rho*branch.flux;
                         if (protect) glint+=mirror;
                         else result.glossy+=mirror;
+                        lg_add(lg,branch.group,mirror);
                         float3 tail=rho*branch.rho;
                         p=peak(tail)/max(1e-9f,peak(tail)+peak(1-rho));
                         if (choice<p) {
@@ -462,16 +469,18 @@
             }
             if (!surfDepth && spatial_filter(cam)) glint+=weight*beam;
             else add_light(result,weight*beam,diffuse_part);
+            lg_add(lg,object_light_group(objects[uint(cam.tuning.w)-1]),weight*beam);
         }
         float rough=bs.z<m.pc ? m.gloss : bs.z<m.ps+m.pc ? sq(surf.rough) : 1.f;
         if (hasDirect) {
             // Reusing one reservoir across a polished edge correlates all
             // of its subpixel samples. Take fresh MIS proposals instead.
             bool reuse=!surfDepth && primary && (!temporal_filter(cam) || surf.metallic<.75f);
+            uint directGroup=0u;
             Response a=studio_mis ? studio_light(scene,order,objects,vertices,indices,bank,cam,origin,v,m,
-                                        vars.xyz,max(spread,.32f*rough),time,surfDepth,last) :
+                                        vars.xyz,max(spread,.32f*rough),time,surfDepth,last,directGroup) :
                 direct_light(scene,objects,bank,cam,env,cdf,origin,v,m,vars.xyz,last,time,
-                             pixel,hash32(salt+s*2039u),airKey+3,reuse ? (aired+hit.distance) : 0.f,samples,guides
+                             pixel,hash32(salt+s*2039u),airKey+3,reuse ? (aired+hit.distance) : 0.f,samples,guides,directGroup
 #if !BS_SURFACE_ONLY
                              ,hot,cold
 #endif
@@ -480,7 +489,11 @@
                 result.diffuse+=weight*(kd+a.diffuse)*(1-water);
                 result.glossy+=weight*a.gloss*(1-water);
             } else add_light(result,weight*(1-water)*(kd+a.diffuse+a.gloss),diffuse_part);
-        } else add_light(result,weight*(1-water)*kd,diffuse_part);
+            if (write_light_groups) {
+                lg_add(lg,0u,weight*(1-water)*kd);
+                lg_add(lg,directGroup,weight*(1-water)*(a.diffuse+a.gloss));
+            }
+        } else add_light_g(result,lg,0u,weight*(1-water)*kd,diffuse_part);
 #if !BS_SURFACE_ONLY
         if (has_thermal && !is_null_texture(hot)) {
             uint pc = plume_count(bank);
@@ -505,6 +518,7 @@
                         result.diffuse+=weight*f.diffuse*scale;
                         result.glossy+=weight*f.gloss*scale;
                     } else add_light(result,weight*scale*(f.diffuse+f.gloss),diffuse_part);
+                    lg_add(lg,0u,weight*scale*(f.diffuse+f.gloss));
                 }
             } else if (!((uint(aether.mode.y) & 32u) != 0u && aether.mode.x > 0.5f && int(aether.mode.x + 0.5f) != 2 &&
                          int(aether.mode.x + 0.5f) != 5)) {
@@ -516,6 +530,7 @@
                     result.diffuse+=weight*f.diffuse*(1-water);
                     result.glossy+=weight*f.gloss*(1-water);
                 } else add_light(result,weight*(1-water)*(f.diffuse+f.gloss),diffuse_part);
+                lg_add(lg,0u,weight*(1-water)*(f.diffuse+f.gloss));
             }
         }
 #endif

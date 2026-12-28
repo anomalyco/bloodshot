@@ -21,16 +21,58 @@ void add_light(thread Light &sum, float3 power, float3 diffuse_part) {
     sum.diffuse += power*diffuse_part;
     sum.glossy += power*(1-diffuse_part);
 }
+inline void add_light_g(thread Light &sum, thread LightGroups *lg, uint group, float3 power, float3 diffuse_part) {
+    add_light(sum, power, diffuse_part);
+    lg_add(lg, group, power);
+}
+inline void eval_ray_miss(device const MapBank &bank, device const Object *objects, constant Camera &cam,
+                          Dome env, device const float *cdf, ray r, float3 sky, bool backdrop,
+                          bool terminal, bool primary, uint surfDepth, int inside, uint mask,
+                          float last_pdf, bool receiver, bool caustic, uint2 airKey,
+                          float3 weight, float3 diffuse_part,
+                          thread Light &result, thread EyeSample &eye, thread LightGroups *lg) {
+    float3 flux=terminal ? env_miss(env,cdf,cam,r.direction,last_pdf) : (!surfDepth && primary && backdrop) ? sky
+        : sky_radiance(cam,r.direction)+env_miss(env,cdf,cam,r.direction,last_pdf);
+    float tr=(surfDepth && inside<0) ? transmittance(cam,r.origin,r.direction,cam.air.w,airKey) : 1.f;
+    if (write_light_groups) lg_add(lg,0u,weight*(flux*tr));
+    if (has_lights) {
+        bool skipC=!studio_mis && has_photons && cam.reuse.z>0 && receiver && caustic;
+        float3 lgScale=write_light_groups ? weight*tr : float3(0);
+        flux+=use_light_tree(bank) ? distant_disk_tree(bank,objects,r.direction,last_pdf,uint(cam.tuning.w),skipC,lg,lgScale)
+                                   : distant_disk(objects,uint(cam.limits.y),r.direction,last_pdf,uint(cam.tuning.w),skipC,lg,lgScale);
+    }
+    if (surfDepth && inside<0) flux*=tr;
+    if (write_sky && primary && !surfDepth && mask==1u) eye.sky=weight*flux;
+    add_light(result,weight*flux,diffuse_part);
+}
+inline float3 eval_mirror_sky(device const MapBank &bank, device const Object *objects, constant Camera &cam,
+                              Dome env, device const float *cdf, float3 toward, bool skipPhotonLamp,
+                              float3 lgScale, thread LightGroups *lg) {
+    float3 envFlux=sky_radiance(cam,toward)+env_miss(env,cdf,cam,toward,0);
+    lg_add(lg,0u,lgScale*envFlux);
+    float3 disk=use_light_tree(bank) ? distant_disk_tree(bank,objects,toward,0,0,skipPhotonLamp,lg,lgScale)
+                                     : distant_disk(objects,uint(cam.limits.y),toward,0,0,skipPhotonLamp,lg,lgScale);
+    return envFlux+disk;
+}
+// First-hit radial normals decorrelate across a subpixel cylinder; carry its
+// double-angle screen-space line instead (z=-2 marks it from unit normals).
+inline float3 fiber_guide_normal(constant Camera &cam, float time, float3 dir, float3 tangent) {
+    Lens lens=lens_at(cam,time);
+    float3 t=tangent-dir*(dot(tangent,lens.fwd)/max(.001f,dot(dir,lens.fwd)));
+    float2 a=float2(dot(t,lens.right),-dot(t,lens.up));
+    return float3(float2(a.x*a.x-a.y*a.y,2*a.x*a.y)/max(.01f,dot(a,a)),-2.f);
+}
 // Distance haze over the eye's straight line, `gone` metres of it already behind the ray and `ahead`
 // to go: taken out of the light still to come, added to what the eye already has.
 void veil(constant TraceExtra &extra,device const Object *objects,uint lights,ray r,float gone,float ahead,bool seen,
           thread float3 &weight,thread Light &result,thread EyeSample &eye,thread PrimaryRay &eyeRay,
-          float priorDist,thread float &fogOp,bool eyeSeg) {
+          float priorDist,thread float &fogOp,bool eyeSeg,thread LightGroups *lg) {
     float opacity=0.f;
     float3 haze=analytic_fog(extra,objects,lights,r.origin-gone*r.direction,r.direction,gone+ahead,opacity,priorDist,fogOp);
     if (opacity<=0.f) return;
     float3 add=weight*(opacity*haze);
     result.glossy+=add;
+    lg_add(lg,0u,add);
     if (write_volume && seen) eye.volume+=add;
     weight*=1.f-opacity;
     fogOp=min(extra.fog1.w,fogOp+(1.f-fogOp)*opacity);
@@ -255,7 +297,7 @@ inline int eval_hetero_segment(
     thread float3 &last_gloss, thread float &last_pdf, thread float &last_dist, thread float3 &fireMirror,
     thread float3 &last_lt_pos, thread float3 &last_lt_n,
     thread bool &guideChain, thread bool &fogPath, thread bool &receiver, thread bool &caustic,
-    thread uint &heteroScatters, thread uint &limit) {
+    thread uint &heteroScatters, thread uint &limit, thread LightGroups *lg) {
     device const Object &medium = objects[medInst];
     PhaseLobe baseLobe = phase_lobe(hm, medium, r.direction);
     PhaseLobe lobe = baseLobe;
@@ -271,8 +313,11 @@ inline int eval_hetero_segment(
     } else {
         float3 lo, ld;
         hetero_to_local_ray(medium, time, segOrg, r.direction, lo, ld);
+        float3 medEmit = float3(0);
         w = walk_medium(bank, hm, lo, ld, segLen, walkKey, gather, terminal, hazy,
-                        diffuse_part, weight, result.diffuse, result.glossy, simScale);
+                        diffuse_part, weight, result.diffuse, result.glossy, simScale,
+                        write_light_groups ? &medEmit : nullptr);
+        lg_add(lg, object_light_group(medium), medEmit);
     }
     float3 eyeOrg = r.origin - gone * r.direction;
     float front = 0.f;
@@ -282,13 +327,14 @@ inline int eval_hetero_segment(
                                    gone + t0 + w.mid / w.heft, front);
         float3 add = w.lost * (front * haze);
         result.glossy += add;
+        lg_add(lg, 0u, add);
         if (write_volume && mask == 1u) eye.volume += add;
-        add_light(result, w.glow * (1.f - front), diffuse_part);
+        add_light_g(result, lg, object_light_group(medium), w.glow * (1.f - front), diffuse_part);
     }
     bool mdGather = w.sum > 0.f;
     bool mdScatter = w.stop >= 0.f && lit && !gather;
     if (w.stop >= 0.f && !gather && hazy)
-        veil(extra, objects, uint(cam.limits.y), r, gone, t0 + w.stop, mask == 1u, weight, result, eye, eyeRay, 0.f, fogOp, true);
+        veil(extra, objects, uint(cam.limits.y), r, gone, t0 + w.stop, mask == 1u, weight, result, eye, eyeRay, 0.f, fogOp, true, lg);
     uint nextScatters = heteroScatters < hm.meta.z ? heteroScatters + 1u : heteroScatters;
     if (mdGather || mdScatter) {
         World mscene = scene;
@@ -307,12 +353,12 @@ inline int eval_hetero_segment(
             mdRate = kMediumShadowRateMult;
         }
         add_light(result, mdScale * medium_direct(mscene, objects, bank, cam, env, cdf, mdPos,
-                  lobe, vars.xyz, time, airKey, hot, cold, mdSim, mdRate), diffuse_part);
+                  lobe, vars.xyz, time, airKey, hot, cold, mdSim, mdRate, lg, mdScale), diffuse_part);
     }
     if (w.stop < 0.f) return 0;
     float tStop = t0 + w.stop;
     if (gather && hazy)
-        veil(extra, objects, uint(cam.limits.y), r, gone, tStop, mask == 1u, weight, result, eye, eyeRay, 0.f, fogOp, true);
+        veil(extra, objects, uint(cam.limits.y), r, gone, tStop, mask == 1u, weight, result, eye, eyeRay, 0.f, fogOp, true, lg);
     width += tStop * spread;
     spread = max(spread, .35f);
     if (filterGlossy > 0.f) minAlpha = filter_glossy_alpha(minAlpha, .35f, filterGlossy);

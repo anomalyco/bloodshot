@@ -465,7 +465,7 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
     id<MTLTexture> raw=passes || post ? radiance[0] : plate->tex;
     id<MTLTexture> front=passes && (c[BS_CAM_SPLIT_GLASS]>0 || c[BS_CAM_GPU_SUN_INDEX]>0) ? glints : nil;
     if (!cached) {
-        frame->aovMask = aov.mask & BsAovMedia;
+        frame->aovMask = aov.mask & (BsAovMedia | BsAovLightGroups);
         if (!passes && ((aov.mask & BsAovDefault) || oidn || reveal || merge)) frame->aovMask |= BsAovDefault;
         cb = trace_strips(cb, tree, frame, raw, backdrop, false, roi, err, cap);
         frame->aovMask = 0;

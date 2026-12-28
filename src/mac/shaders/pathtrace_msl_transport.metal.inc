@@ -10,7 +10,7 @@ inline Light path(World scene,TieTable order,device const Vertex *vertices,
                device const Probe *probes,device const uint4 *causticHash,float time,uint2 pixel,Dome env,device const float *cdf,
            texture2d<float,access::read> samples,texture2d<half,access::read> guides,
            float4 localLight,constant TraceExtra &extra,
-           device const uint4 *sobol0,uint4 lowKey,float2 imgSize,float eyeCos,float pupilFlux,uint sEnd,thread FlatAcc &flatAcc) {
+           device const uint4 *sobol0,uint4 lowKey,float2 imgSize,float eyeCos,float pupilFlux,uint sEnd,thread FlatAcc &flatAcc,thread LightGroups *lg) {
 #else
 #define BS_PATH_CONTINUE continue
 // Keep the camera moments outside the integrator's live state. Inlining
@@ -24,7 +24,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                device const Probe *probes,device const uint4 *causticHash,float time,uint2 pixel,Dome env,device const float *cdf,
            texture2d<float,access::read> samples,texture2d<half,access::read> guides,ThermalGrid hot,ThermalGrid soot,ThermalGrid sootDir,
                ThermalGrid majorant,ThermalGrid r5Ord,texture1d<float,access::sample> r5Lut,constant AetherUni &aether,
-           AeMaps mx,thread AeMemo *memo,device const CoalLight *embers,float4 localLight,constant CryoSet &cold,constant TraceExtra &extra) {
+           AeMaps mx,thread AeMemo *memo,device const CoalLight *embers,float4 localLight,constant CryoSet &cold,constant TraceExtra &extra,thread LightGroups *lg) {
 #endif
     const float filterGlossy=extra.fog2.z;
     Light result = {float3(0),float3(0)};
@@ -190,6 +190,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         float4 volHit = float4(0.0f);
         if (has_panes || has_thermal || has_cryo || (has_local_light && localLight.w>0)) {
             bool wasRefl=reflectedPane;
+            float3 prevPane=write_light_groups ? (result.glossy+glint) : float3(0);
             pass_panes(scene,objects,order,r,hit,primary ? surfDepth : surfDepth+1,mask,time,net,bseed,s,weight,last_pdf,
                 bank,cam,
 #if !BS_SURFACE_ONLY
@@ -205,6 +206,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 (write_volume && primary && !surfDepth) ? &eye.volume : nullptr,
                 write_primary && primary && !surfDepth ? &eyeRay.transmission : nullptr,
                 (has_local_light && extra.fog0.x>0.f) ? &extra : nullptr,hazy ? aired : fogDist,fogOp);
+            if (write_light_groups) lg_add(lg,0u,(result.glossy+glint)-prevPane);
             if (!wasRefl && reflectedPane) { last_gloss=float3(1.f); guideChain=false; }
 #if !BS_SURFACE_ONLY
             if (has_panes && has_null_medium_tlas) resolve_null_medium_hit(scene,objects,order,vertices,indices,bank,r,mask,time,hit);
@@ -246,7 +248,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                         wk,randomKey,airKey,mVars,mBs,time,filterGlossy,primary,terminal,hazy,surfDepth,
                         reuse,preW,preWeight,r,mask,weight,diffuse_part,result,eye,eyeRay,fogOp,
                         width,spread,minAlpha,last_gloss,last_pdf,last_dist,fireMirror,last_lt_pos,last_lt_n,
-                        guideChain,fogPath,receiver,caustic,heteroScatters,limit);
+                        guideChain,fogPath,receiver,caustic,heteroScatters,limit,lg);
                     if (action!=0) break;
                 }
                 curT=s1;
@@ -257,16 +259,8 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
 #endif
         if (write_transmittance && primary && !surfDepth && mask==1u) eye.transmittance=weight;
         if (hit.instance_id==~0u && !preScatter) {
-            float3 flux=terminal ? env_miss(env,cdf,cam,r.direction,last_pdf) : (!surfDepth && primary && backdrop) ? sky
-                : sky_radiance(cam,r.direction)+env_miss(env,cdf,cam,r.direction,last_pdf);
-            if (has_lights) {
-                bool skipC=!studio_mis && has_photons && cam.reuse.z>0 && receiver && caustic;
-                flux+=use_light_tree(bank) ? distant_disk_tree(bank,objects,r.direction,last_pdf,uint(cam.tuning.w),skipC)
-                                           : distant_disk(objects,uint(cam.limits.y),r.direction,last_pdf,uint(cam.tuning.w),skipC);
-            }
-            if (surfDepth && inside<0) flux*=transmittance(cam,r.origin,r.direction,cam.air.w,airKey);
-            if (write_sky && primary && !surfDepth && mask==1u) eye.sky=weight*flux;
-            add_light(result,weight*flux,diffuse_part);
+            eval_ray_miss(bank,objects,cam,env,cdf,r,sky,backdrop,terminal,primary,surfDepth,inside,mask,
+                          last_pdf,receiver,caustic,airKey,weight,diffuse_part,result,eye,lg);
             break;
         }
         uint salt=bseed+surfDepth*0x9e3779b9u;
@@ -298,7 +292,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                     randomKey^0x51a7c3e5u,randomKey,airKey,vars,bs,time,filterGlossy,primary,terminal,hazy,surfDepth,
                     reuse,preW,preWeight,r,mask,weight,diffuse_part,result,eye,eyeRay,fogOp,
                     width,spread,minAlpha,last_gloss,last_pdf,last_dist,fireMirror,last_lt_pos,last_lt_n,
-                    guideChain,fogPath,receiver,caustic,heteroScatters,limit);
+                    guideChain,fogPath,receiver,caustic,heteroScatters,limit,lg);
                 if (action==1) { BS_PATH_CONTINUE; }
                 if (action==2) break;
             } else
@@ -308,7 +302,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 float3 tr_d=exp(-sigma_t*hit.distance);
                 if (!medium.pbr.y) {
                     float3 integral=select(float3(hit.distance),(1-tr_d)/max(sigma_t,1e-6f),sigma_t>1e-6f);
-                    add_light(result,weight*medium.emit.rgb*integral,diffuse_part);
+                    add_light_g(result,lg,object_light_group(medium),weight*medium.emit.rgb*integral,diffuse_part);
                 }
                 if (terminal) {
                     weight*=tr_d;
@@ -337,7 +331,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 if (has_medium && !terminal && scatterRate>0) length=min(length,-log(uniform01(randomKey^0x9c4e7a25u))/scatterRate);
                 float3 tr=exp(-sigma_a*length);
                 float3 integral=select(float3(length),(1-tr)/max(sigma_a,1e-6f),sigma_a>1e-6f);
-                if (!medium.pbr.y) add_light(result,weight*medium.emit.rgb*integral,diffuse_part);
+                if (!medium.pbr.y) add_light_g(result,lg,object_light_group(medium),weight*medium.emit.rgb*integral,diffuse_part);
                 weight*=tr;
             }
             if (has_glass && has_medium && length<hit.distance) {
@@ -392,7 +386,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 }
                 backing+=o.lamp.x*print_radiance(ink)/max(cam.quality.w,.00001f);
             }
-            result.glossy+=weight*backing;
+            result.glossy+=weight*backing; lg_add(lg,0u,weight*backing);
             break;
         }
 #if !BS_SURFACE_ONLY
@@ -414,10 +408,10 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
 #endif
         // The haze runs from the lens across open-air volumes, then continues across exterior glass/mirror legs.
         if (hazy) {
-            veil(extra,objects,uint(cam.limits.y),r,aired,hit.distance,mask==1u,weight,result,eye,eyeRay,0.f,fogOp,true);
+            veil(extra,objects,uint(cam.limits.y),r,aired,hit.distance,mask==1u,weight,result,eye,eyeRay,0.f,fogOp,true,lg);
             fogDist=aired+hit.distance;
         } else if (has_local_light && extra.fog0.x>0.f && !terminal && fogPath && inside<0) {
-            veil(extra,objects,uint(cam.limits.y),r,0.f,hit.distance,false,weight,result,eye,eyeRay,fogDist,fogOp,false);
+            veil(extra,objects,uint(cam.limits.y),r,0.f,hit.distance,false,weight,result,eye,eyeRay,fogDist,fogOp,false,lg);
             fogDist+=hit.distance;
         }
         // Angle-dependent unscattered sheer-cloth gap transmission T_delta(theta, phi).
@@ -484,7 +478,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 flux*=mix(float3(ds),float3(ss),last_gloss);
                 if (surfDepth==1u && primary) dp=(diffuse_part*ds)/max(diffuse_part*ds+(1.f-diffuse_part)*ss,1e-10f);
             }
-            add_light(result,weight*flux*balance,dp);
+            add_light_g(result,lg,object_light_group(o),weight*flux*balance,dp);
             if (!surfDepth) guide.depth=aired+hit.distance;
             break;
         }
@@ -530,6 +524,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             // illumination of the supporting surface is very noisy.
             if (subject && studio_mis && protect) glint+=weight*surf.emission;
             else add_light(result,weight*surf.emission,diffuse_part);
+            lg_add(lg,object_light_group(o),weight*surf.emission);
         }
         device const MatExt *hitExt=(has_mat_ext && o.finish.w==0) ? mat_ext_lookup(bank,o.label.x) : nullptr;
         uint hitEb=(has_mat_ext && hitExt) ? hitExt->present_bits : 0u;
@@ -680,21 +675,13 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             if (clear) guide.specular=shell_reflectance(o,saturate(dot(v,n)),normal_R(effIor));
         }
         if (!smoothCover) guideChain=false;
-        // First-hit radial normals decorrelate across a subpixel cylinder.
-        // For spatial reconstruction carry its screen-space line instead.
-        // Double the angle so opposite sweeps agree; crossing locks cancel.
-        // z=-2 distinguishes this guide from any unit surface normal.
-        if (!surfDepth && has_fiber && surf.strand.y!=0 && spatial_filter(cam) && !temporal_filter(cam)) {
-            Lens lens=lens_at(cam,time);
-            float3 t=surf.frame.b;
-            t-=r.direction*(dot(t,lens.fwd)/max(.001f,dot(r.direction,lens.fwd)));
-            float2 a=float2(dot(t,lens.right),-dot(t,lens.up));
-            guide.normal=float3(float2(a.x*a.x-a.y*a.y,2*a.x*a.y)/max(.01f,dot(a,a)),-2.f);
-        }
+        if (!surfDepth && has_fiber && surf.strand.y!=0 && spatial_filter(cam) && !temporal_filter(cam))
+            guide.normal=fiber_guide_normal(cam,time,r.direction,surf.frame.b);
         if (!surfDepth && o.finish.w==0 && o.lamp.x>0) {
             float3 plate=o.cone.xyz;
             if (o.maps.x>0) plate*=surf.base/max(o.base.rgb,.00001f);
-            result.glossy+=o.lamp.x*print_radiance(plate)/max(cam.quality.w,.00001f);
+            float3 stamp=o.lamp.x*print_radiance(plate)/max(cam.quality.w,.00001f);
+            result.glossy+=stamp; lg_add(lg,0u,stamp);
             if (o.lamp.x>=1) break;
             weight*=1-o.lamp.x;
         }

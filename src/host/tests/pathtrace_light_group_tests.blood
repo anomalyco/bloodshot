@@ -1,0 +1,436 @@
+/// Hermetic MetalRT integration tests for per-light-group linear EXR AOVs
+/// (`BLOODSHOT_AOV=group0..group7` and `light_groups` shorthand).
+/// Verifies bit-identical beauty when disabled/enabled, exact zero cross-talk
+/// isolation across directional/spot/area/point/emissive/env and Medium3D
+/// (direct + emission) and ReSTIR DI, `sum(group0..7) == beauty` within fp16
+/// tolerance, subset selection, 2-run byte-identical EXR replay, and rejection
+/// of `light_group = 8` in both CPU lint and MetalRT validation.
+namespace bloodshot
+
+priv const LG_W: u32 = 32u32
+priv const LG_H: u32 = 32u32
+priv const LG_VOL_W: u32 = 16u32
+priv const LG_VOL_H: u32 = 16u32
+
+priv struct LightGroupRole {
+    priv role: str
+    priv dir: str = ""
+    priv filter: str = ""
+}
+
+@derive(Copy)
+priv struct LightGroupStats {
+    priv max_r: f32
+    priv max_g: f32
+    priv max_b: f32
+}
+
+priv fn light_group_rm_dir(path: str) -> bool needs { std.os.Libc } {
+    try {
+        std.os.remove_all(path)?
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+priv fn light_group_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.read(path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn light_group_write_f32s(path: str, vals: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(vals.len() * 4)
+    for i in 0..vals.len() {
+        out.push_u32_le(std.f32.to_bits(vals[i]))
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+}
+
+priv fn light_group_read_f32s(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    let n = raw.len() / 4
+    let out = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let o = i * 4
+        let b0 = raw[o].to_u32()
+        let b1 = raw[o + 1].to_u32() << 8u32
+        let b2 = raw[o + 2].to_u32() << 16u32
+        let b3 = raw[o + 3].to_u32() << 24u32
+        out.push(std.f32.from_bits(b0 | b1 | b2 | b3))
+    }
+    out
+}
+
+priv fn light_group_probe_zip_half(path: str, w: u32, h: u32) -> bool needs { Host, std.sys.Fs } {
+    let abs = std.sys.Fs.resolve(path) ?? path.clone()
+    let words = std.buf.filled<u64>(6, 0)
+    let meta = std.buf.slice_mut<u64>(mut words, 0, 6)
+    Host.linear_probe_layer(abs, "", mut meta) == 1 &&
+        meta[0] == w.to_u64() && meta[1] == h.to_u64() &&
+        meta[2] == 3 && meta[3] == 1 && meta[4] == 1 && meta[5] == 1
+}
+
+priv fn light_group_stats(img: DecodedExr) -> LightGroupStats {
+    let mr = 0.0f32
+    let mg = 0.0f32
+    let mb = 0.0f32
+    let n = img.rgba.len() / 4
+    for i in 0..n {
+        let o = i * 4
+        let r = img.rgba[o]
+        let g = img.rgba[o + 1]
+        let b = img.rgba[o + 2]
+        let a = img.rgba[o + 3]
+        assert std.f32.is_finite(r) && std.f32.is_finite(g) && std.f32.is_finite(b)
+        assert r >= 0.0 && g >= 0.0 && b >= 0.0
+        assert a == 1.0
+        if r > mr { mr = r }
+        if g > mg { mg = g }
+        if b > mb { mb = b }
+    }
+    LightGroupStats { max_r: mr, max_g: mg, max_b: mb }
+}
+
+priv fn light_group_surface_scene(grouped: bool, restir: bool, tick: u64) -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let sphere = g.add(Mesh3D.sphere(0.65, 3))
+    let bulb = g.add(Mesh3D.sphere(0.28, 2))
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let cands = if restir { 4u32 } else { 0u32 }
+    let nbrs = if restir { 2u32 } else { 0u32 }
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.8, 4.2), target: v3(0.0, 0.0, 0.0), focus_distance: 4.2, fov_y_deg: 45.0 },
+        Trace3D {
+            sample_key: .Some(tick), spp: 16u32, bounces: 3u32, denoise_passes: 0u32,
+            firefly_limit: 0.0, exposure: 1.5, environment: v3(0.05, 0.05, 0.05),
+            candidates: cands, neighbours: nbrs,
+        },
+    )
+    // Neutral grey receivers so single-channel lights never mix RGB on indirect bounces.
+    let matte = Material3D { albedo: v3(0.75, 0.75, 0.75), roughness: 0.7 }
+    let glossy = Material3D { albedo: v3(0.8, 0.8, 0.8), roughness: 0.25 }
+    s.instance(sphere, Transform3D.at(v3(-0.45, 0.0, 0.0)), matte.clone())
+    s.instance(sphere, Transform3D.at(v3(0.75, -0.1, -0.3)), glossy)
+    s.instance(panel, Transform3D {
+        origin: v3(0.0, -0.7, 0.0), x: v3(8.0, 0.0, 0.0), y: v3(0.0, 0.0, -8.0), z: v3(0.0, 1.0, 0.0),
+    }, matte)
+
+    let g1 = if grouped { 1u8 } else { 0u8 }
+    let g2 = if grouped { 2u8 } else { 0u8 }
+    let g3 = if grouped { 3u8 } else { 0u8 }
+
+    // Group 1: pure red directional + pure red spot.
+    s.directional(panel, v3(0.5, -1.0, -0.4), 1.5, v3(1.8, 0.0, 0.0))
+    if g1 > 0u8 { s.set_light_group(g1) }
+    s.spot(panel, Spot3D {
+        center: v3(-2.0, 2.2, 2.0), aim: v3(-0.3, 0.0, 0.0),
+        radiance: v3(60.0, 0.0, 0.0), width: 0.35, height: 0.35,
+        inner_deg: 20.0, outer_deg: 35.0, light_group: g1,
+    })
+
+    // Group 2: pure green area light + pure green point light.
+    s.push_area_light(panel, AreaLight {
+        position: v3(2.2, 2.0, 1.8), target: v3(0.0, 0.0, 0.0),
+        width: 1.0, height: 1.0, flux: v3(0.0, 28.0, 0.0),
+        one_sided: true, light_group: g2,
+    })
+    s.point_light(panel, PointLight3D {
+        position: v3(0.0, 1.6, 1.5), intensity: v3(0.0, 2.5, 0.0),
+        softening2: 0.04, light_group: g2,
+    })
+
+    // Group 3: pure blue emissive mesh instance (visible directly and via bounces).
+    s.instance(bulb, Transform3D.at(v3(0.1, 0.85, -0.2)), Material3D {
+        emission: v3(0.0, 0.0, 5.0), light_group: g3,
+    })
+    (move g, move s)
+}
+
+priv fn light_group_volume_scene(tick: u64) -> (Geometry3D, Scene3D) fails { Error } {
+    let g = Geometry3D {}
+    let cube = g.add(v3d_cube())
+    let panel = g.add(Mesh3D.panel())
+    let vol = Vol3D.new(4u32, 4u32, 4u32)?
+    vol.fill(1.0, 0.0, 1.0, 1.0)
+    let medium = Medium3D {
+        volume: g.volume(vol, VolFormat3D.Rgba16Float)?,
+        majorant: 0.6, sigma_s_scale: 0.5,
+        emit_color: v3(0.0, 0.0, 1.0), emit_scale: 0.25,
+        light_sampling: true, max_scatters: 4u32, max_steps: 128u32,
+    }
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.0, 6.0), target: v3(0.0, 0.0, 0.0), focus_distance: 6.0, fov_y_deg: 25.0 },
+        Trace3D {
+            sample_key: .Some(tick), spp: 8u32, bounces: 3u32, denoise_passes: 0u32,
+            firefly_limit: 0.0, exposure: 1.0, environment: v3(0.04, 0.04, 0.04),
+        },
+    )
+    // Group 3: emissive scattering Medium3D (pure blue emission).
+    s.instance(cube, Transform3D.at(v3(0.0, 0.0, 0.0)), Material3D {
+        ior: 1.0, transmission: 1.0, medium, light_group: 3u8,
+    })
+    // Group 1: pure red directional sun.
+    s.directional(panel, v3(0.0, -1.0, 0.0), 0.5, v3(3.0, 0.0, 0.0))
+    s.set_light_group(1u8)
+    // Group 7: pure green softbox (exercises the highest light group index).
+    s.softbox(panel, v3(0.0, 3.0, 0.0), v3(1.5, 0.0, 0.0), v3(0.0, 0.0, 1.5), v3(0.0, 12.0, 0.0))
+    s.set_light_group(7u8)
+    (move g, move s)
+}
+
+priv fn light_group_spawn(exe: str, spec: LightGroupRole)
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = ["-u", "BLOODSHOT_AOV_DIR", "-u", "BLOODSHOT_AOV", "BLOODSHOT_LG_TEST_ROLE=${spec.role}"]
+    if spec.dir.len() > 0 { cmd.args.push("BLOODSHOT_AOV_DIR=${spec.dir}") }
+    if spec.filter.len() > 0 { cmd.args.push("BLOODSHOT_AOV=${spec.filter}") }
+    cmd.args.push(exe.clone())
+    let i = 0u64
+    loop {
+        match std.sys.Env.arg(i) {
+            .Some(a) => { cmd.args.push(a); i += 1 }
+            .None => break
+        }
+    }
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        let m = "role ${spec.role} failed: stdout=${out.stdout} stderr=${out.stderr}"
+        std.sys.Stdio.eprintln("LG_FAIL: $m")
+        fail err(ErrorKind.Host, m)
+    }
+    if out.stderr.len() > 0 {
+        std.sys.Stdio.eprintln("LG_CHILD[${spec.role}]: ${out.stderr}")
+    }
+}
+
+priv fn light_group_check_sum(label: str, dir: str, tick: u64, w: u32, h: u32, beauty: [f32])
+    -> Vec<LightGroupStats>
+    needs { Host, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Error } {
+    let imgs: Vec<DecodedExr> = []
+    let stats: Vec<LightGroupStats> = []
+    for k in 0..8u64 {
+        let path = "${dir}/f${tick}_group${k}.exr"
+        assert light_group_probe_zip_half(path, w, h)
+        let img = decode_exr_rgba(path)?
+        stats.push(light_group_stats(img))
+        imgs.push(move img)
+    }
+    let n = w.to_u64() * h.to_u64()
+    assert beauty.len() == n * 4
+    let max_abs = 0.0f32
+    let max_rel = 0.0f32
+    for i in 0..n {
+        let o = i * 4
+        for c in 0..3u64 {
+            let sum = 0.0f32
+            for k in 0..8u64 {
+                sum += imgs[k].rgba[o + c]
+            }
+            let ref_v = beauty[o + c]
+            let diff = std.f32.abs(sum - ref_v)
+            let denom = std.num.max<f32>(1.0, std.f32.abs(ref_v))
+            let rel = diff / denom
+            if diff > max_abs { max_abs = diff }
+            if rel > max_rel { max_rel = rel }
+            if rel > 0.004 {
+                let m = "$label px=$i ch=$c sum=$sum beauty=$ref_v diff=$diff rel=$rel"
+                std.sys.Stdio.eprintln("LG_SUM_FAIL: $m")
+                fail err(ErrorKind.Host, m)
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("LG_METRICS $label: max_abs=$max_abs max_rel=$max_rel")
+    stats
+}
+
+priv fn light_group_run_child(role: str) -> bool needs { Host, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if role == "ref_ungrouped" {
+        let (g, s) = light_group_surface_scene(false, false, 77u64)
+        let px = trace_size(g, s, LG_W, LG_H)?
+        light_group_write_f32s("target/lg_test_ref/ungrouped.bin", px.view_of())?
+        return true
+    }
+    if role == "ref_off" {
+        let (g, s) = light_group_surface_scene(true, false, 77u64)
+        let px = trace_size(g, s, LG_W, LG_H)?
+        light_group_write_f32s("target/lg_test_ref/off.bin", px.view_of())?
+        return true
+    }
+    if role == "on_a" || role == "on_b" {
+        let (g, s) = light_group_surface_scene(true, false, 77u64)
+        let px = trace_size(g, s, LG_W, LG_H)?
+        light_group_write_f32s("target/lg_test_ref/${role}.bin", px.view_of())?
+        return true
+    }
+    if role == "sub" {
+        let (g, s) = light_group_surface_scene(true, false, 77u64)
+        let _ = trace_size(g, s, LG_W, LG_H)?
+        return true
+    }
+    if role == "restir" {
+        let (g, s) = light_group_surface_scene(true, true, 78u64)
+        let px = trace_size(g, s, LG_W, LG_H)?
+        light_group_write_f32s("target/lg_test_ref/restir.bin", px.view_of())?
+        return true
+    }
+    if role == "vol" {
+        let (g, s) = light_group_volume_scene(79u64)?
+        let px = trace_size(g, s, LG_VOL_W, LG_VOL_H)?
+        light_group_write_f32s("target/lg_test_ref/vol.bin", px.view_of())?
+        return true
+    }
+    if role == "bad_aov" {
+        let (g, s) = light_group_surface_scene(true, false, 77u64)
+        return try { let _ = trace_size(g, s, LG_W, LG_H)?; false } catch { Error { .. } => true }
+    }
+    false
+}
+
+priv fn light_group_expect_invalid(g: Geometry3D, s: Scene3D) needs { Host } {
+    let cpu_rejected = try { check_scene3d_materials(s, 0u64)?; false } catch { Error { .. } => true }
+    assert cpu_rejected
+    let gpu_rejected = try { let _ = trace_size(g, s, 4u32, 4u32)?; false } catch { Error { .. } => true }
+    assert gpu_rejected
+}
+
+test "bloodshot.gpu: per-light-group EXR AOVs isolate lights, sum to beauty, and preserve off-path bytes" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.os.Libc } {
+        let role = std.sys.Env.var("BLOODSHOT_LG_TEST_ROLE") ?? ""
+        if role.len() > 0 {
+            if !light_group_run_child(role)? {
+                fail err(ErrorKind.Host, "light_group child $role returned false")
+            }
+            return
+        }
+
+        // Reject light_group = 8 in both CPU lint and MetalRT validation.
+        let cam = Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 45.0 }
+        let gi = Geometry3D {}
+        let pi = gi.add(Mesh3D.panel())
+        let si = Scene3D {}
+        si.begin(cam, Trace3D { spp: 1u32, bounces: 1u32, denoise_passes: 0u32 })
+        si.instance(pi, Transform3D {}, Material3D { emission: v3(1.0, 1.0, 1.0), light_group: 8u8 })
+        light_group_expect_invalid(gi, si)
+
+        let gs = Geometry3D {}
+        let ps = gs.add(Mesh3D.panel())
+        let ss = Scene3D {}
+        ss.begin(cam, Trace3D { spp: 1u32, bounces: 1u32, denoise_passes: 0u32 })
+        ss.spot(ps, Spot3D { center: v3(0.0, 2.0, 0.0), aim: v3(0.0, 0.0, 0.0), radiance: v3(1.0, 1.0, 1.0), light_group: 8u8 })
+        light_group_expect_invalid(gs, ss)
+
+        let gp = Geometry3D {}
+        let pp = gp.add(Mesh3D.panel())
+        let sp = Scene3D {}
+        sp.begin(cam, Trace3D { spp: 1u32, bounces: 1u32, denoise_passes: 0u32 })
+        sp.point_light(pp, PointLight3D { position: v3(0.0, 1.0, 0.0), intensity: v3(1.0, 1.0, 1.0), softening2: 0.1, light_group: 8u8 })
+        light_group_expect_invalid(gp, sp)
+
+        let gd = Geometry3D {}
+        let pd = gd.add(Mesh3D.panel())
+        let sd = Scene3D {}
+        sd.begin(cam, Trace3D { spp: 1u32, bounces: 1u32, denoise_passes: 0u32 })
+        sd.directional(pd, v3(0.0, -1.0, 0.0), 0.5, v3(1.0, 1.0, 1.0))
+        sd.set_light_group(8u8)
+        light_group_expect_invalid(gd, sd)
+
+        let dir_ref = "target/lg_test_ref"
+        let dir_a = "target/lg_test_a"
+        let dir_b = "target/lg_test_b"
+        let dir_sub = "target/lg_test_sub"
+        let dir_restir = "target/lg_test_restir"
+        let dir_vol = "target/lg_test_vol"
+        std.sys.Fs.make_dir_all("target") ?? ()
+        defer {
+            let _ = light_group_rm_dir(dir_ref)
+            let _ = light_group_rm_dir(dir_a)
+            let _ = light_group_rm_dir(dir_b)
+            let _ = light_group_rm_dir(dir_sub)
+            let _ = light_group_rm_dir(dir_restir)
+            let _ = light_group_rm_dir(dir_vol)
+        }
+        let _ = light_group_rm_dir(dir_ref)
+        let _ = light_group_rm_dir(dir_a)
+        let _ = light_group_rm_dir(dir_b)
+        let _ = light_group_rm_dir(dir_sub)
+        let _ = light_group_rm_dir(dir_restir)
+        let _ = light_group_rm_dir(dir_vol)
+        std.sys.Fs.make_dir_all(dir_ref)?
+
+        let exe = std.sys.Process.self_path()?
+        light_group_spawn(exe, LightGroupRole { role: "ref_ungrouped" })?
+        light_group_spawn(exe, LightGroupRole { role: "ref_off" })?
+        light_group_spawn(exe, LightGroupRole { role: "on_a", dir: dir_a.clone(), filter: "light_groups" })?
+        light_group_spawn(exe, LightGroupRole { role: "on_b", dir: dir_b.clone(), filter: "group0,group1,group2,group3,group4,group5,group6,group7" })?
+        light_group_spawn(exe, LightGroupRole { role: "sub", dir: dir_sub.clone(), filter: " group1 , group3 " })?
+        light_group_spawn(exe, LightGroupRole { role: "restir", dir: dir_restir.clone(), filter: "light_groups" })?
+        light_group_spawn(exe, LightGroupRole { role: "vol", dir: dir_vol.clone(), filter: "light_groups" })?
+        light_group_spawn(exe, LightGroupRole { role: "bad_aov", dir: dir_sub.clone(), filter: "group8" })?
+
+        // Bit-identical beauty when light-group AOVs are off (grouped vs ungrouped) and on vs off.
+        let ungrouped = std.sys.Fs.read("${dir_ref}/ungrouped.bin")?
+        let off = std.sys.Fs.read("${dir_ref}/off.bin")?
+        let on_a = std.sys.Fs.read("${dir_ref}/on_a.bin")?
+        let on_b = std.sys.Fs.read("${dir_ref}/on_b.bin")?
+        assert std.bytes.eq(ungrouped.view_of(), off.view_of())
+        assert std.bytes.eq(off.view_of(), on_a.view_of())
+        assert std.bytes.eq(on_a.view_of(), on_b.view_of())
+
+        // 2-run byte-identical EXR replay (and light_groups shorthand == explicit group0..group7).
+        for k in 0..8u64 {
+            let ea = std.sys.Fs.read("${dir_a}/f77_group${k}.exr")?
+            let eb = std.sys.Fs.read("${dir_b}/f77_group${k}.exr")?
+            assert std.bytes.eq(ea.view_of(), eb.view_of())
+        }
+
+        // Subset selection writes only the requested group EXRs.
+        assert light_group_exists("${dir_sub}/f77_group1.exr")
+        assert light_group_exists("${dir_sub}/f77_group3.exr")
+        for k in [0u64, 2u64, 4u64, 5u64, 6u64, 7u64] {
+            assert !light_group_exists("${dir_sub}/f77_group${k}.exr")
+        }
+        assert !light_group_exists("${dir_sub}/f77_albedo.exr")
+
+        // Surface multi-bounce isolation & energy conservation.
+        let beauty = light_group_read_f32s("${dir_ref}/on_a.bin")?
+        let st = light_group_check_sum("surface", dir_a, 77u64, LG_W, LG_H, beauty.view_of())?
+        std.sys.Stdio.eprintln(
+            "LG_PEAKS surface: g0=(${st[0].max_r},${st[0].max_g},${st[0].max_b}) g1=(${st[1].max_r},${st[1].max_g},${st[1].max_b}) g2=(${st[2].max_r},${st[2].max_g},${st[2].max_b}) g3=(${st[3].max_r},${st[3].max_g},${st[3].max_b})"
+        )
+        assert st[0].max_r > 0.01 && st[0].max_g > 0.01 && st[0].max_b > 0.01
+        assert st[1].max_r > 0.1 && st[1].max_g == 0.0 && st[1].max_b == 0.0
+        assert st[2].max_g > 0.1 && st[2].max_r == 0.0 && st[2].max_b == 0.0
+        assert st[3].max_b > 0.1 && st[3].max_r == 0.0 && st[3].max_g == 0.0
+        for k in 4..8u64 {
+            assert st[k].max_r == 0.0 && st[k].max_g == 0.0 && st[k].max_b == 0.0
+        }
+
+        // ReSTIR DI isolation & energy conservation.
+        let r_beauty = light_group_read_f32s("${dir_ref}/restir.bin")?
+        let rst = light_group_check_sum("restir", dir_restir, 78u64, LG_W, LG_H, r_beauty.view_of())?
+        assert rst[1].max_r > 0.1 && rst[1].max_g == 0.0 && rst[1].max_b == 0.0
+        assert rst[2].max_g > 0.1 && rst[2].max_r == 0.0 && rst[2].max_b == 0.0
+        assert rst[3].max_b > 0.1 && rst[3].max_r == 0.0 && rst[3].max_g == 0.0
+        for k in 4..8u64 {
+            assert rst[k].max_r == 0.0 && rst[k].max_g == 0.0 && rst[k].max_b == 0.0
+        }
+
+        // Medium3D (direct sun + direct softbox + volume emission) isolation & energy conservation.
+        let v_beauty = light_group_read_f32s("${dir_ref}/vol.bin")?
+        let vst = light_group_check_sum("volume", dir_vol, 79u64, LG_VOL_W, LG_VOL_H, v_beauty.view_of())?
+        std.sys.Stdio.eprintln(
+            "LG_PEAKS volume: g0=(${vst[0].max_r},${vst[0].max_g},${vst[0].max_b}) g1=(${vst[1].max_r},${vst[1].max_g},${vst[1].max_b}) g3=(${vst[3].max_r},${vst[3].max_g},${vst[3].max_b}) g7=(${vst[7].max_r},${vst[7].max_g},${vst[7].max_b})"
+        )
+        assert vst[0].max_r > 0.005 && vst[0].max_g > 0.005 && vst[0].max_b > 0.005
+        assert vst[1].max_r > 0.01 && vst[1].max_g == 0.0 && vst[1].max_b == 0.0
+        assert vst[3].max_b > 0.01 && vst[3].max_r == 0.0 && vst[3].max_g == 0.0
+        assert vst[7].max_g > 0.01 && vst[7].max_r == 0.0 && vst[7].max_b == 0.0
+        for k in [2u64, 4u64, 5u64, 6u64] {
+            assert vst[k].max_r == 0.0 && vst[k].max_g == 0.0 && vst[k].max_b == 0.0
+        }
+    }
+}

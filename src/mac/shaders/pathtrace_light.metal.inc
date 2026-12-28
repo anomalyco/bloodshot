@@ -379,7 +379,8 @@ bool sample_point_sphere(device const Object &lamp, float3 origin, float2 u,
 float3 sky_radiance(constant Camera &cam, float3 dir) {
     return cam.sky.rgb+cam.dome.rgb*pow(saturate(dir.y),cam.dome.w);
 }
-float3 distant_disk(device const Object *objects, uint count, float3 dir, float pdf, uint explicitSun, bool skipCaustic = false) {
+float3 distant_disk(device const Object *objects, uint count, float3 dir, float pdf, uint explicitSun,
+                    bool skipCaustic = false, thread LightGroups *lg = nullptr, float3 lgScale = float3(0)) {
     float3 sky=0;
     for (uint j=0;j<count;++j) {
         if (pdf>0 && j+1==explicitSun) continue;
@@ -391,7 +392,9 @@ float3 distant_disk(device const Object *objects, uint count, float3 dir, float 
         float oneMinusC=1-c;
         float omega=(2*pi)*oneMinusC;
         float balance=pdf>0 ? mis(pdf,sun.ny.w/omega) : 1.f;
-        sky+=sun.emit.rgb*(balance/(pi*oneMinusC*(1+c)));
+        float3 part=sun.emit.rgb*(balance/(pi*oneMinusC*(1+c)));
+        sky+=part;
+        lg_add(lg,object_light_group(sun),lgScale*part);
     }
     return sky;
 }

@@ -527,6 +527,9 @@ enum {
     BsAovVolume = 1u << 7, BsAovSky = 1u << 8, BsAovTransmittance = 1u << 9,
     BsAovMatte = 1u << 10,
     BsAovMedia = BsAovVolume | BsAovSky | BsAovTransmittance | BsAovMatte,
+    BsAovGroup0 = 1u << 11, BsAovGroup1 = 1u << 12, BsAovGroup2 = 1u << 13, BsAovGroup3 = 1u << 14,
+    BsAovGroup4 = 1u << 15, BsAovGroup5 = 1u << 16, BsAovGroup6 = 1u << 17, BsAovGroup7 = 1u << 18,
+    BsAovLightGroups = 0xffu << 11,
 };
 typedef struct {
     unsigned mask;
@@ -540,6 +543,7 @@ bool bs_trace_aov_stage(id<MTLCommandBuffer> cb, BsAovCapture *aov,
                         id<MTLTexture> albedo, id<MTLTexture> guide, id<MTLTexture> idPair,
                         id<MTLTexture> diffuse, id<MTLTexture> specular, char *err, size_t cap);
 void bs_trace_aov_bind(id<MTLComputeCommandEncoder> ce, unsigned mask, NSUInteger first);
+void bs_trace_aov_bind_groups(id<MTLComputeCommandEncoder> ce, unsigned mask, NSUInteger first);
 bool bs_trace_aov_write(const BsAovCapture *aov, uint32_t tick, char *err, size_t cap);
 id<MTLBuffer> bs_trace_sobol(void);
 NSString *bs_trace_sampling(void);

@@ -18,13 +18,20 @@ static id<MTLBuffer> aovStaging;
 // aligned shared textures and read them only after the plate completes.
 static const struct { unsigned bit; const char *name; } layers[] = {
     {BsAovVolume, "volume"}, {BsAovSky, "sky"}, {BsAovTransmittance, "transmittance"}, {BsAovMatte, "matte"},
+    {BsAovGroup0, "group0"}, {BsAovGroup1, "group1"}, {BsAovGroup2, "group2"}, {BsAovGroup3, "group3"},
+    {BsAovGroup4, "group4"}, {BsAovGroup5, "group5"}, {BsAovGroup6, "group6"}, {BsAovGroup7, "group7"},
 };
-enum { LayerCount = sizeof(layers) / sizeof(layers[0]) };
+enum { MediaLayerCount = 4, LayerCount = sizeof(layers) / sizeof(layers[0]) };
 static BsSharedTex layerTex[LayerCount];
 
 void bs_trace_aov_bind(id<MTLComputeCommandEncoder> ce, unsigned mask, NSUInteger first) {
-    for (unsigned i = 0; i < LayerCount; ++i)
+    for (unsigned i = 0; i < MediaLayerCount; ++i)
         [ce setTexture:(mask & layers[i].bit) ? layerTex[i].tex : nil atIndex:first + i];
+}
+
+void bs_trace_aov_bind_groups(id<MTLComputeCommandEncoder> ce, unsigned mask, NSUInteger first) {
+    for (unsigned i = MediaLayerCount; i < LayerCount; ++i)
+        [ce setTexture:(mask & layers[i].bit) ? layerTex[i].tex : nil atIndex:first + (i - MediaLayerCount)];
 }
 
 static unsigned aov_parse_token(const char *s, size_t n) {
@@ -35,6 +42,7 @@ static unsigned aov_parse_token(const char *s, size_t n) {
     if (n == 7 && !memcmp(s, "diffuse", 7)) return BsAovDiffuse;
     if (n == 8 && !memcmp(s, "specular", 8)) return BsAovSpecular;
     if (n == 2 && !memcmp(s, "id", 2)) return BsAovId;
+    if (n == 12 && !memcmp(s, "light_groups", 12)) return BsAovLightGroups;
     for (unsigned i = 0; i < LayerCount; ++i)
         if (n == strlen(layers[i].name) && !memcmp(s, layers[i].name, n)) return layers[i].bit;
     return 0u;
@@ -70,7 +78,7 @@ bool bs_trace_aov_begin(BsAovCapture *out, unsigned passes, uint32_t w, uint32_t
                 if (!bit) {
                     snprintf(err, cap,
                              "unknown BLOODSHOT_AOV channel '%.*s' "
-                             "(expected albedo,normal,roughness,depth,diffuse,specular,id,volume,sky,transmittance,matte)",
+                             "(expected albedo,normal,roughness,depth,diffuse,specular,id,volume,sky,transmittance,matte,group0..group7,light_groups)",
                              (int)(b - a), a);
                     return false;
                 }

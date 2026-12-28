@@ -244,7 +244,8 @@ inline float light_tree_pmf(device const MapBank &bank, float3 p, float3 n, uint
 // Same evaluation as distant_disk(), iterating only over the compact distant
 // emitter list so ray misses stay O(distant) instead of O(all lights).
 inline float3 distant_disk_tree(device const MapBank &bank, device const Object *objects,
-                                float3 dir, float pdf, uint explicitSun, bool skipCaustic = false) {
+                                float3 dir, float pdf, uint explicitSun, bool skipCaustic = false,
+                                thread LightGroups *lg = nullptr, float3 lgScale = float3(0)) {
     device const uint *raw = bank.lightTree;
     device const LightTreeHeader *hdr = reinterpret_cast<device const LightTreeHeader *>(raw);
     uint n = hdr->distantCount;
@@ -263,7 +264,9 @@ inline float3 distant_disk_tree(device const MapBank &bank, device const Object 
         float oneMinusC = 1 - c;
         float omega = (2 * pi) * oneMinusC;
         float balance = pdf > 0 ? mis(pdf, sun.ny.w / omega) : 1.f;
-        sky += sun.emit.rgb * (balance / (pi * oneMinusC * (1 + c)));
+        float3 part = sun.emit.rgb * (balance / (pi * oneMinusC * (1 + c)));
+        sky += part;
+        lg_add(lg, object_light_group(sun), lgScale * part);
     }
     return sky;
 }

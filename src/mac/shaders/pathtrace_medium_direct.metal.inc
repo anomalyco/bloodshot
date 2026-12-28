@@ -213,7 +213,8 @@ struct Stretch {
 constant float kGatherCollisions=16.f;
 Stretch walk_medium(device const MapBank &bank,device const HeteroMedium &m,float3 lo,float3 ld,float reach,uint key,
                     bool gather,bool terminal,bool apart,float3 share,thread float3 &weight,
-                    thread float3 &diffuse,thread float3 &glossy,float scatterScale=1.f) {
+                    thread float3 &diffuse,thread float3 &glossy,float scatterScale=1.f,
+                    thread float3 *emitSum=nullptr) {
     Stretch w={-1.f,weight,float3(0),0.f,0.f,float3(0),float3(0),0.f,0.f};
     uint steps=m.meta.y;
     MediumDDA d=medium_dda(bank,m,lo,ld,reach,steps);
@@ -251,7 +252,10 @@ Stretch walk_medium(device const MapBank &bank,device const HeteroMedium &m,floa
         }
         float3 glow=weight*(h.e/maj);
         if (apart) { w.glow+=glow; w.mid+=t*peak(glow); w.heft+=peak(glow); }
-        else { diffuse+=glow*share; glossy+=glow*(1-share); }
+        else {
+            diffuse+=glow*share; glossy+=glow*(1-share);
+            if (write_light_groups && emitSum) *emitSum+=glow;
+        }
         if (!terminal) {
             key=hash32(key+0x85ebca6bu);
             if ((float(key>>9)+0.5f)*0x1p-23f<saturate(h.s/maj)) {
@@ -277,7 +281,8 @@ Stretch walk_medium(device const MapBank &bank,device const HeteroMedium &m,floa
 float3 medium_direct(World scene,device const Object *objects,device const MapBank &bank,constant Camera &cam,
                      Dome env,device const float *cdf,float3 p,PhaseLobe m,float3 u,float time,uint2 airKey,
                      ThermalGrid hot,constant CryoSet &cold,float scatterScale=1.f,
-                     float rateMult=kMediumShadowRateMult) {
+                     float rateMult=kMediumShadowRateMult,
+                     thread LightGroups *lg=nullptr,float3 lgScale=float3(0)) {
     float3 sum=0;
     if (key_light(cam) && (!m.sealed || objects[uint(cam.tuning.w)-1].cone.x>=1.f)) {
         device const Object &sun=objects[uint(cam.tuning.w)-1];
@@ -287,6 +292,7 @@ float3 medium_direct(World scene,device const Object *objects,device const MapBa
         if (has_thermal && !is_null_texture(hot)) tau*=thermal_shadow_all(bank,hot,cam,p,l,1e5f,time,uniform01(airKey.x));
         if (has_cryo && cold.lo.w>0) tau*=exp(-cryo_tau(cold,p,l,1e5f));
         sum=tau*sun.emit.rgb*(phase_value(m,l)*2/(1+sun.cone.x));
+        lg_add(lg,object_light_group(sun),lgScale*sum);
     }
     if (!(runtime_features ? cam.limits.y>0 || cam.env.w>0 : has_lights || has_dome)) return sum;
     Direct pick=proposal(objects,bank,cam,env,cdf,p,float3(0),m,u,false);
@@ -299,6 +305,8 @@ float3 medium_direct(World scene,device const Object *objects,device const MapBa
     if (has_thermal && !is_null_texture(hot))
         tau*=thermal_shadow_all(bank,hot,cam,p,pick.dir,pick.distance,time,uniform01(airKey.x^0x13af7u));
     if (has_cryo && cold.lo.w>0) tau*=exp(-cryo_tau(cold,p,pick.dir,pick.distance));
-    return sum+tau*pick.f.diffuse;
+    float3 picked=tau*pick.f.diffuse;
+    lg_add(lg,pick.group,lgScale*picked);
+    return sum+picked;
 }
 #endif
