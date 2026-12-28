@@ -212,12 +212,41 @@ hb_font_t *bs_font(FT_Face f) {
   return font;
 }
 
+static bool has_ot_feature(hb_face_t *face, hb_tag_t table, hb_tag_t want) {
+  hb_tag_t tags[32];
+  unsigned offset = 0;
+  for (;;) {
+    unsigned count = 32;
+    unsigned total =
+        hb_ot_layout_table_get_feature_tags(face, table, offset, &count, tags);
+    for (unsigned i = 0; i < count; i++) {
+      if (tags[i] == want)
+        return true;
+    }
+    offset += count;
+    if (count == 0 || offset >= total)
+      return false;
+  }
+}
+
 void bs_shape(hb_font_t *font, hb_buffer_t *b, uint32_t face) {
   hb_buffer_guess_segment_properties(b);
   hb_feature_t features[] = {{HB_TAG('l', 'i', 'g', 'a'), 0, 0, UINT_MAX},
                              {HB_TAG('c', 'l', 'i', 'g'), 0, 0, UINT_MAX},
-                             {HB_TAG('t', 'n', 'u', 'm'), 1, 0, UINT_MAX}};
-  hb_shape(font, b, features, face == 6 ? 3 : 2);
+                             {HB_TAG('t', 'n', 'u', 'm'), 1, 0, UINT_MAX},
+                             {HB_TAG('k', 'e', 'r', 'n'), 0, 0, UINT_MAX}};
+  unsigned count = 2;
+  if (face == 6) {
+    // Fonts without a `tnum` feature (e.g. Liberation Sans) can have equal-width
+    // digits in `hmtx` yet still kern digit pairs such as `11` in GPOS; disable
+    // kerning there so tabular figures stay fixed-width.
+    hb_face_t *hbf = hb_font_get_face(font);
+    bool has_tnum =
+        has_ot_feature(hbf, HB_OT_TAG_GSUB, HB_TAG('t', 'n', 'u', 'm')) ||
+        has_ot_feature(hbf, HB_OT_TAG_GPOS, HB_TAG('t', 'n', 'u', 'm'));
+    count = has_tnum ? 3 : 4;
+  }
+  hb_shape(font, b, features, count);
 }
 
 // Keep user fonts, emoji codepoints, and covered glyphs on the primary face.
