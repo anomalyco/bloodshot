@@ -335,11 +335,17 @@ constant uint kCausticHashSlots = 1u << 20;
 constant uint kCausticHashMask = kCausticHashSlots - 1u;
 constant uint kCausticHashProbes = 8u;
 
-inline uint caustic_normal_bucket(float3 ng) {
-    float3 a = abs(ng);
-    if (a.x >= a.y && a.x >= a.z) return ng.x < 0.f ? 1u : 0u;
-    if (a.y >= a.z) return ng.y < 0.f ? 3u : 2u;
-    return ng.z < 0.f ? 5u : 4u;
+// Overlap band for the 6 signed-axis normal buckets, as |n[ax]| / max(|n|).
+// Lookup blends faces smoothly above kCausticReadRatio (~36.9..53.1 deg across
+// a 45 deg seam); deposit fills a wider guard band above kCausticDepositRatio
+// (~21.8..68.2 deg) so bilinear neighbors stay full, while cardinal 0/90 deg
+// receivers still touch a single bucket with no cross-talk.
+constant float kCausticDepositRatio = 0.40f;
+constant float kCausticReadRatio = 0.75f;
+
+inline float3 caustic_axis_weights(float3 a, float amax) {
+    float3 w = smoothstep(float3(kCausticReadRatio), float3(1.f), a / amax);
+    return w / (w.x + w.y + w.z);
 }
 // Chain non-linear hash32 mixes per axis: plain XOR of (coord * odd_prime)
 // cancels two's-complement negation on pairs of odd coordinates ((-x, -z) == (x, z)).
@@ -366,22 +372,24 @@ inline float3 caustic_hash_read(device const uint4 *table, int3 c, uint nb) {
     }
     return float3(0.f);
 }
-// Bilinear in the two tangent axes of the dominant geometric-normal face,
-// summing the two nearest slices along the normal axis so flat receivers on
-// an exact cell boundary (such as y == 0) never split or lose photon energy.
 inline int3 caustic_cell_coord(uint ax, int cu, int cv, int ck) {
     if (ax == 0u) return int3(ck, cu, cv);
     if (ax == 1u) return int3(cv, ck, cu);
     return int3(cu, cv, ck);
 }
-inline float3 caustic_hash_lookup(device const uint4 *table, float3 pos, float3 ng, float cell) {
-    uint nb = caustic_normal_bucket(ng);
-    uint ax = nb >> 1u;
-    float3 q = pos / cell;
+// Bilinear in the two tangent axes of one signed geometric-normal face. Each
+// neighbor column projects onto the receiver's tangent plane and sums the two
+// nearest normal-axis slices (three when tilted so a sloped cell stays covered),
+// keeping both exact cell boundaries (such as y == 0) and sloped walls lossless.
+inline float3 caustic_hash_lookup_face(device const uint4 *table, float3 q, float3 n, uint ax) {
+    float nn = ax == 0u ? n.x : (ax == 1u ? n.y : n.z);
+    uint nb = (ax << 1u) | (nn < 0.f ? 1u : 0u);
     float qn = ax == 0u ? q.x : (ax == 1u ? q.y : q.z);
-    float2 quv = (ax == 0u ? q.yz : (ax == 1u ? q.zx : q.xy)) - 0.5f;
-    int k0 = int(floor(qn));
-    int k1 = (qn - float(k0)) < 0.5f ? k0 - 1 : k0 + 1;
+    float2 quv0 = ax == 0u ? q.yz : (ax == 1u ? q.zx : q.xy);
+    float2 nuv = ax == 0u ? n.yz : (ax == 1u ? n.zx : n.xy);
+    float2 slope = nuv / nn;
+    bool threeSlice = 0.5f * (abs(slope.x) + abs(slope.y)) > 0.25f;
+    float2 quv = quv0 - 0.5f;
     int2 i0 = int2(floor(quv));
     float2 f = quv - float2(i0);
     float3 sum = float3(0.f);
@@ -390,10 +398,30 @@ inline float3 caustic_hash_lookup(device const uint4 *table, float3 pos, float3 
         for (int du = 0; du < 2; ++du) {
             float w = wv * (du == 0 ? (1.f - f.x) : f.x);
             int cu = i0.x + du, cv = i0.y + dv;
-            float3 v = caustic_hash_read(table, caustic_cell_coord(ax, cu, cv, k0), nb)
+            float2 d = float2(float(cu) + 0.5f, float(cv) + 0.5f) - quv0;
+            float qnc = qn - dot(slope, d);
+            int kc = int(floor(qnc));
+            int k1 = (qnc - float(kc)) < 0.5f ? kc - 1 : kc + 1;
+            float3 v = caustic_hash_read(table, caustic_cell_coord(ax, cu, cv, kc), nb)
                      + caustic_hash_read(table, caustic_cell_coord(ax, cu, cv, k1), nb);
+            if (threeSlice)
+                v += caustic_hash_read(table, caustic_cell_coord(ax, cu, cv, 2 * kc - k1), nb);
             sum += w * v;
         }
     }
+    return sum;
+}
+inline float3 caustic_hash_lookup(device const uint4 *table, float3 pos, float3 ng, float cell) {
+    float len2 = dot(ng, ng);
+    if (!(len2 > 0.f) || !(cell > 0.f)) return float3(0.f);
+    float3 n = ng * rsqrt(len2);
+    float3 a = abs(n);
+    float amax = max(a.x, max(a.y, a.z));
+    if (!(amax > 0.f)) return float3(0.f);
+    float3 w = caustic_axis_weights(a, amax);
+    float3 q = pos / cell;
+    float3 sum = float3(0.f);
+    for (uint ax = 0u; ax < 3u; ++ax)
+        if (w[ax] > 0.f) sum += w[ax] * caustic_hash_lookup_face(table, q, n, ax);
     return sum;
 }

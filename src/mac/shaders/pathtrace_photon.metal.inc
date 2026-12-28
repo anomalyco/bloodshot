@@ -30,14 +30,7 @@ void deposit(device atomic_uint *dst, float value, float jitter) {
 // into the world-space spatial hash for submerged, refracted, reflected, and
 // secondary diffuse receivers. Open addressing with a non-zero 32-bit tag keeps
 // disjoint cells separate; Q16.16 accumulation stays associative.
-void deposit_world(device atomic_uint *table, float3 pos, float3 ng, float3 flux, float cell, float jitter) {
-    if (!(cell > 0.f)) return;
-    uint nb = caustic_normal_bucket(ng);
-    uint ax = nb >> 1u;
-    float area = (cell * cell) / max(0.5f, abs(ng[ax]));
-    float3 irr = flux / (pi * area);
-    if (!(peak(irr) > 0.f)) return;
-    int3 c = int3(floor(pos / cell));
+void deposit_world_face(device atomic_uint *table, int3 c, uint nb, float3 irr, float jitter) {
     uint slot = caustic_cell_hash(c, nb) & kCausticHashMask;
     uint tag = caustic_cell_tag(c, nb);
     for (uint k = 0; k < kCausticHashProbes; ++k) {
@@ -56,6 +49,27 @@ void deposit_world(device atomic_uint *table, float3 pos, float3 ng, float3 flux
             deposit(entry + 3u, irr.z, jitter);
             return;
         }
+    }
+}
+
+void deposit_world(device atomic_uint *table, float3 pos, float3 ng, float3 flux, float cell, float jitter) {
+    float len2 = dot(ng, ng);
+    if (!(cell > 0.f) || !(len2 > 0.f)) return;
+    float3 n = ng * rsqrt(len2);
+    float3 a = abs(n);
+    float amax = max(a.x, max(a.y, a.z));
+    if (!(amax > 0.f)) return;
+    // Projected area on face ax is cell^2 / |n[ax]|, so flux / (pi * area)
+    // equals flux * |n[ax]| / (pi * cell^2) without dividing by a small cosine.
+    float invArea = 1.f / (pi * cell * cell);
+    float thresh = kCausticDepositRatio * amax;
+    int3 c = int3(floor(pos / cell));
+    for (uint ax = 0u; ax < 3u; ++ax) {
+        if (a[ax] < thresh) continue;
+        float3 irr = flux * (a[ax] * invArea);
+        if (!(peak(irr) > 0.f)) continue;
+        uint nb = (ax << 1u) | (n[ax] < 0.f ? 1u : 0u);
+        deposit_world_face(table, c, nb, irr, jitter);
     }
 }
 
