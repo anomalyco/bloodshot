@@ -1,0 +1,227 @@
+/// Hermetic VFR presentation-timestamp tests for `qa --video` 1-second flash detection.
+namespace bloodshot
+
+priv fn write_flash_burst_gray(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // 17 grayscale 64x48 frames: 0..4 static dark (16), 5..16 alternating bright (240) / dark (16)
+    // (6 opposing UP/DN pairs = 6 flashes).
+    let frame_px = 64u64 * 48u64
+    let raw: Vec<u8> = Vec.with_capacity(17 * frame_px)
+    for f in 0..17u64 {
+        let v: u8 = if f < 5 { 16u8 } else if (f - 5) % 2 == 0 { 240u8 } else { 16u8 }
+        for _ in 0..frame_px { raw.push(v) }
+    }
+    std.sys.Fs.write(path, raw)?
+}
+
+priv fn write_flash_slow_gray(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // 165 grayscale 64x48 frames: 0..149 static dark (16), 150..159 alternating bright (240) / dark (16)
+    // (5 opposing UP/DN pairs), 160..164 trailing static dark (16) so MP4 B-frame DTS delay flushes
+    // past the 0.6 s step and stream duration exceeds the final PTS.
+    let frame_px = 64u64 * 48u64
+    let raw: Vec<u8> = Vec.with_capacity(165 * frame_px)
+    for f in 0..165u64 {
+        let v: u8 = if f >= 150 && f < 160 && (f - 150) % 2 == 0 { 240u8 } else { 16u8 }
+        for _ in 0..frame_px { raw.push(v) }
+    }
+    std.sys.Fs.write(path, raw)?
+}
+
+priv fn encode_flash_vfr_fixture(
+    raw_path: str, out_path: str, framerate: str, setpts: Option<str>, bframes: str,
+) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ffmpeg")
+    match setpts {
+        .Some(expr) => {
+            cmd.args = [
+                "-y", "-v", "error", "-nostdin",
+                "-f", "rawvideo", "-pix_fmt", "gray", "-s", "64x48", "-framerate", framerate.clone(),
+                "-i", raw_path.clone(),
+                "-vf", "setpts='$expr'",
+                "-fps_mode", "vfr",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "10", "-bf", bframes.clone(),
+                "-movflags", "+faststart", out_path.clone(),
+            ]
+        }
+        .None => {
+            cmd.args = [
+                "-y", "-v", "error", "-nostdin",
+                "-f", "rawvideo", "-pix_fmt", "gray", "-s", "64x48", "-framerate", framerate.clone(),
+                "-i", raw_path.clone(),
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "10", "-bf", bframes.clone(),
+                "-movflags", "+faststart", out_path.clone(),
+            ]
+        }
+    }
+    let res = std.sys.Process.run_status(cmd)?
+    assert res.status is std.sys.Exit.Code { code: 0u8 }
+}
+
+priv fn run_video_flash_qa(
+    video_path: str,
+) -> (u8, std.json.Value) needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, Host } fails { std.json.Bad } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let rc = run_qa_args(["--video", video_path.clone(), "--json"])
+    assert (std.sys.Stdio.Capture.stderr_text() ?? "") == ""
+    let parsed = assert_no_nan_json(std.sys.Stdio.Capture.stdout_text() ?? "")?
+    (rc, parsed)
+}
+
+priv fn build_solid_rgb_frame(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n * 3)
+    for _ in 0..n {
+        out.push(r)
+        out.push(g)
+        out.push(b)
+    }
+    out
+}
+
+test "qa.video: flash window catches rapid VFR burst after long static hold" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("qa-vfr-flash-fn")
+        let root = "target/qa-vfr-flash-fn-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let raw_path = std.path.join_in(flavor, root, "burst.gray")
+        write_flash_burst_gray(raw_path)?
+
+        // 0..4 at 0, 4, 8, 12, 16 s; 5..16 at 20.00..20.44 s (6 flashes in 0.44 s).
+        // Average fps ~0.83 would shrink a fixed frame-count ring to 1 frame and miss the burst.
+        let expr = "if(lt(N,5),N*100,500+(N-5))"
+        for (name, bf) in [("vfr.mp4", "0"), ("vfr_bf2.mp4", "2")] {
+            let mp4 = std.path.join_in(flavor, root, name)
+            encode_flash_vfr_fixture(raw_path, mp4, "25", .Some(expr.clone()), bf)?
+            let (rc, j) = run_video_flash_qa(mp4)?
+            assert rc == 1u8
+            assert j.get("passed")? == std.json.Value.Bool { value: false }
+            let pic = j.get("picture")?
+            assert stream_json_u64(pic.get("flash_violations")?) == 1
+            assert stream_json_u64(pic.get("peak_general_flashes_per_s")?) == 6
+        }
+
+        // CFR controls (25 fps and 30 fps): same 6-flash burst is flagged identically.
+        for (name, rate) in [("cfr25.mp4", "25"), ("cfr30.mp4", "30")] {
+            let mp4 = std.path.join_in(flavor, root, name)
+            encode_flash_vfr_fixture(raw_path, mp4, rate, .None, "0")?
+            let (rc, j) = run_video_flash_qa(mp4)?
+            assert rc == 1u8
+            let pic = j.get("picture")?
+            assert stream_json_u64(pic.get("flash_violations")?) == 1
+            assert stream_json_u64(pic.get("peak_general_flashes_per_s")?) == 6
+        }
+    }
+}
+
+test "qa.video: flash window does not false-positive on slow VFR flashes after fast opening" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("qa-vfr-flash-fp")
+        let root = "target/qa-vfr-flash-fp-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let raw_path = std.path.join_in(flavor, root, "slow.gray")
+        write_flash_slow_gray(raw_path)?
+
+        // 0..149 at 25 fps (0..5.96 s); 150..159 spaced 0.6 s apart (6.0..11.4 s); 160..164 at 25 fps
+        // (12.00..12.16 s). Average fps ~13.5 would pack all 10 alternating frames into one ring window.
+        let expr = "if(lt(N,150),N,if(lt(N,160),150+(N-150)*15,300+(N-160)))"
+        for (name, bf) in [("vfr.mp4", "0"), ("vfr_bf2.mp4", "2")] {
+            let mp4 = std.path.join_in(flavor, root, name)
+            encode_flash_vfr_fixture(raw_path, mp4, "25", .Some(expr.clone()), bf)?
+            let (rc, j) = run_video_flash_qa(mp4)?
+            assert rc == 0u8
+            assert j.get("passed")? == std.json.Value.Bool { value: true }
+            let pic = j.get("picture")?
+            assert stream_json_u64(pic.get("flash_violations")?) == 0
+            assert stream_json_u64(pic.get("peak_general_flashes_per_s")?) == 1
+        }
+    }
+}
+
+test "qa.picture: PTS flash window handles saturated red, 1s boundary, diagnostics, and CFR parity" {
+    let w = 8u32
+    let h = 8u32
+    let dark = build_solid_rgb_frame(w, h, 0u8, 0u8, 0u8)
+    let bright = build_solid_rgb_frame(w, h, 255u8, 255u8, 255u8)
+    // Saturated red (255, 0, 0) vs neutral dark gray (0, 0, 0) triggers both red and general;
+    // pair with isoluminant-ish dark green (0, 128, 0) so red flashes are cleanly exercised.
+    let red = build_solid_rgb_frame(w, h, 255u8, 0u8, 0u8)
+    let green = build_solid_rgb_frame(w, h, 0u8, 128u8, 0u8)
+
+    // Saturated red false-negative: low avg fps (0.5) + 5 red flashes inside 0.4 s.
+    let red_starts: Vec<u64> = [
+        0, 10_000_000_000,
+        20_000_000_000, 20_040_000_000, 20_080_000_000, 20_120_000_000, 20_160_000_000,
+        20_200_000_000, 20_240_000_000, 20_280_000_000, 20_320_000_000, 20_360_000_000,
+    ]
+    let sc_red = PictureQaScanner.new(w, h, 0.5, PictureQaConfig.default())
+    scanner_set_frame_starts(mut sc_red, red_starts.view_of())
+    scanner_enable_flash_map(mut sc_red)
+    assert scanner_enable_flash_trace(mut sc_red, 0u32, 0u32)
+    sc_red.push_rgb(green.view_of())
+    sc_red.push_rgb(green.view_of())
+    for i in 0..10u64 {
+        if i % 2 == 0 { sc_red.push_rgb(red.view_of()) } else { sc_red.push_rgb(green.view_of()) }
+    }
+    let rep_red = sc_red.finish()
+    assert !rep_red.passed
+    assert rep_red.peak_red_flashes_per_s == 5u32
+    assert rep_red.flash_violations >= 1
+    let peaks = scanner_flash_cell_peaks(sc_red)
+    assert peaks.red_peaks[0] == 5u32
+    let trace = scanner_flash_trace_samples(sc_red)
+    assert trace[trace.len() - 1].red_rate == 5u32
+
+    // Saturated red false-positive: high avg fps (60) + 5 red flashes spaced 0.6 s apart.
+    let slow_starts: Vec<u64> = []
+    for i in 0..11u64 { slow_starts.push(i * 600_000_000) }
+    let sc_red_slow = PictureQaScanner.new(w, h, 60.0, PictureQaConfig.default())
+    scanner_set_frame_starts(mut sc_red_slow, slow_starts.view_of())
+    for i in 0..11u64 {
+        if i % 2 == 0 { sc_red_slow.push_rgb(green.view_of()) } else { sc_red_slow.push_rgb(red.view_of()) }
+    }
+    let rep_red_slow = sc_red_slow.finish()
+    assert rep_red_slow.passed
+    assert rep_red_slow.peak_red_flashes_per_s == 1u32
+    assert rep_red_slow.flash_violations == 0
+
+    // Exact half-open 1 s boundary (t - 1_000_000_000, t]:
+    // 8 transitions (4 flashes) starting at t = 100 ms; last at 1_100_000_000 evicts the first UP
+    // (leaving 3 UP, 4 DN -> 3 flashes), while 1_099_999_999 keeps it (4 UP, 4 DN -> 4 flashes).
+    for (last_ns, expected_peak) in [(1_099_999_999u64, 4u32), (1_100_000_000u64, 3u32)] {
+        let b_starts: Vec<u64> = [
+            0, 100_000_000, 200_000_000, 300_000_000, 400_000_000,
+            500_000_000, 600_000_000, 700_000_000, last_ns,
+        ]
+        let sc_b = PictureQaScanner.new(w, h, 1.0, PictureQaConfig.default())
+        scanner_set_frame_starts(mut sc_b, b_starts.view_of())
+        for i in 0..9u64 {
+            if i % 2 == 0 { sc_b.push_rgb(dark.view_of()) } else { sc_b.push_rgb(bright.view_of()) }
+        }
+        let rep_b = sc_b.finish()
+        assert rep_b.peak_general_flashes_per_s == expected_peak
+    }
+
+    // CFR parity at 30 fps: exact 30 fps PTS matches the fixed frame-count ring byte-for-byte.
+    let cfr_starts: Vec<u64> = []
+    for i in 0..75u64 { cfr_starts.push((i * 1_000_000_000) / 30) }
+    let sc_fixed = PictureQaScanner.new(w, h, 30.0, PictureQaConfig.default())
+    let sc_pts = PictureQaScanner.new(w, h, 30.0, PictureQaConfig.default())
+    scanner_set_frame_starts(mut sc_pts, cfr_starts.view_of())
+    for i in 0..75u64 {
+        let use_bright = (i / 4) % 2 == 1
+        if use_bright {
+            sc_fixed.push_rgb(bright.view_of())
+            sc_pts.push_rgb(bright.view_of())
+        } else {
+            sc_fixed.push_rgb(dark.view_of())
+            sc_pts.push_rgb(dark.view_of())
+        }
+    }
+    assert sc_fixed.finish().to_json() == sc_pts.finish().to_json()
+}

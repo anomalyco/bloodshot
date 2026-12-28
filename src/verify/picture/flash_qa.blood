@@ -264,10 +264,121 @@ priv fn scanner_last_frame_mad(sc: PictureQaScanner) -> f32 {
     sc.last_mad
 }
 
-/// Supplies per-frame presentation start timestamps (in ns) for `PictureQaConfig.holds` matching
-/// on variable-frame-rate streams. Frames outside `starts_ns` fall back to `frame / fps`.
+priv const FLASH_WINDOW_NS: u64 = 1_000_000_000
+/// Upper bound on active transitioning frames retained inside one 1 s PTS window.
+/// Keeps `PictureQaScanner.ring` bounded (~12 MiB at 64x48) and `QaCellState` `u16` counts safe.
+priv const FLASH_PTS_RING_MAX: u64 = 4096
+
+/// Circular FIFO metadata indexing `PictureQaScanner.ring` when per-frame PTS are supplied.
+/// Inactive (`times` empty) in CFR / `--frames` mode so the fixed frame-count ring is untouched.
+priv struct FlashPtsWindow {
+    times: Vec<u64> = []
+    head: u64 = 0
+    len: u64 = 0
+}
+
+@inline
+priv fn frame_start_ns(frame: u64, fps: f64, starts_ns: [u64]) -> u64 {
+    if frame < starts_ns.len() {
+        starts_ns[frame]
+    } else {
+        std.f64.floor((frame.to_f64() * 1_000_000_000.0) / fps + 0.5).to_u64()
+    }
+}
+
+@inline
+priv fn subtract_flash_bits(mut st: QaCellState, bits: u8) {
+    if (bits & FLASH_BIT_GEN_UP) != 0u8 { st.gen_up = st.gen_up - 1u16 }
+    if (bits & FLASH_BIT_GEN_DN) != 0u8 { st.gen_dn = st.gen_dn - 1u16 }
+    if (bits & FLASH_BIT_RED_UP) != 0u8 { st.red_up = st.red_up - 1u16 }
+    if (bits & FLASH_BIT_RED_DN) != 0u8 { st.red_dn = st.red_dn - 1u16 }
+}
+
+@inline
+priv fn increment_flash_bits(mut st: QaCellState, bits: u8) {
+    if (bits & FLASH_BIT_GEN_UP) != 0u8 { st.gen_up = st.gen_up + 1u16 }
+    if (bits & FLASH_BIT_GEN_DN) != 0u8 { st.gen_dn = st.gen_dn + 1u16 }
+    if (bits & FLASH_BIT_RED_UP) != 0u8 { st.red_up = st.red_up + 1u16 }
+    if (bits & FLASH_BIT_RED_DN) != 0u8 { st.red_dn = st.red_dn + 1u16 }
+}
+
+priv fn evict_flash_ring_slot(mut sc: PictureQaScanner, base: u64, count: u64) {
+    for c in 0..count {
+        let old_bits = sc.ring[base + c]
+        if old_bits != 0u8 {
+            let st = sc.cells[c]
+            subtract_flash_bits(mut st, old_bits)
+            sc.cells[c] = st
+            sc.ring[base + c] = 0u8
+        }
+    }
+}
+
+priv fn grow_flash_pts_ring(mut sc: PictureQaScanner, cells: u64) {
+    let old_cap = sc.pts_ring.times.len()
+    let doubled = old_cap * 2
+    let new_cap = if doubled > FLASH_PTS_RING_MAX { FLASH_PTS_RING_MAX } else { doubled }
+    let new_times: Vec<u64> = Vec.filled(new_cap, 0u64)
+    let new_ring: Vec<u8> = Vec.filled(new_cap * cells, 0u8)
+    let head = sc.pts_ring.head
+    let len = sc.pts_ring.len
+    for k in 0..len {
+        let src_slot = (head + k) % old_cap
+        new_times[k] = sc.pts_ring.times[src_slot]
+        let src_base = src_slot * cells
+        let dst_base = k * cells
+        for c in 0..cells { new_ring[dst_base + c] = sc.ring[src_base + c] }
+    }
+    sc.pts_ring.times = move new_times
+    sc.pts_ring.head = 0
+    sc.ring = move new_ring
+}
+
+/// Returns the `sc.ring` byte offset for `frame`. In CFR mode (no `frame_starts_ns`), returns the
+/// fixed `frame % win_frames` slot so `push_rgb` overwrites and evicts it in place. In PTS mode,
+/// expires all queued slots outside `(t_ns - 1 s, t_ns]` and reserves a zeroed tail slot.
+priv fn prepare_flash_slot(mut sc: PictureQaScanner, frame: u64, cells: u64) -> u64 {
+    if sc.frame_starts_ns.len() == 0 {
+        return (frame % sc.win_frames) * cells
+    }
+    let t_ns = frame_start_ns(frame, sc.fps, sc.frame_starts_ns.view_of())
+    let cap = sc.pts_ring.times.len()
+    while sc.pts_ring.len > 0 {
+        let head = sc.pts_ring.head
+        let head_t = sc.pts_ring.times[head]
+        if t_ns < head_t || t_ns - head_t < FLASH_WINDOW_NS { break }
+        evict_flash_ring_slot(mut sc, head * cells, cells)
+        sc.pts_ring.head = (head + 1) % cap
+        sc.pts_ring.len -= 1
+    }
+    if sc.pts_ring.len == cap {
+        if cap < FLASH_PTS_RING_MAX {
+            grow_flash_pts_ring(mut sc, cells)
+            cap = sc.pts_ring.times.len()
+        } else {
+            let head = sc.pts_ring.head
+            evict_flash_ring_slot(mut sc, head * cells, cells)
+            sc.pts_ring.head = (head + 1) % cap
+            sc.pts_ring.len -= 1
+        }
+    }
+    let tail = (sc.pts_ring.head + sc.pts_ring.len) % cap
+    sc.pts_ring.times[tail] = t_ns
+    sc.pts_ring.len += 1
+    tail * cells
+}
+
+/// Supplies per-frame presentation start timestamps (in ns) for the 1-second flash window and
+/// `PictureQaConfig.holds` matching on variable-frame-rate streams. Frames outside `starts_ns`
+/// fall back to `frame / fps`. Call before the first `push_rgb`.
 priv fn scanner_set_frame_starts(mut sc: PictureQaScanner, starts_ns: [u64]) {
     let out: Vec<u64> = Vec.with_capacity(starts_ns.len())
     for i in 0..starts_ns.len() { out.push(starts_ns[i]) }
     sc.frame_starts_ns = move out
+    if sc.frame_starts_ns.len() > 0 {
+        let cap = sc.ring.len() / (sc.gw * sc.gh)
+        sc.pts_ring = FlashPtsWindow { times: Vec.filled(cap, 0u64), head: 0, len: 0 }
+    } else {
+        sc.pts_ring = FlashPtsWindow {}
+    }
 }
