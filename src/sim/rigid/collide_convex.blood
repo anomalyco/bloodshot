@@ -1,5 +1,5 @@
 /// SAT face-axis check/fallback and 4-point Sutherland-Hodgman clipped contact
-/// manifolds for `ConvexHull` against `ConvexHull`, `Obb`, `Sphere`, and `Capsule`
+/// manifolds for `ConvexHull` against `ConvexHull`, `Obb`, `Sphere`, `Capsule`, and `StaticTriMesh` triangles
 /// (built on `collide_gjk.blood`, reusing `RigidScratch` across warm substeps).
 ///
 /// Convention: `RawContact.normal` points from B toward A (pushing A along `+normal` separates).
@@ -71,9 +71,10 @@ priv fn obb_best_face(b: WorldObb, dir: V3, mut out: WorldFacePoly) {
     out.id = best_ax.to_u32() * 2u32 + (if best_s > 0.0f32 { 1u32 } else { 0u32 })
 }
 
-/// Clip `inc_face` against the outward side planes of `ref_face` and reduce to <= 4 contacts.
+/// Clip `inc_face` against the outward side planes of `ref_face` and append
+/// penetrating (or within 1 mm) contacts to `raw` without clearing it.
 /// `flip_normal` is true when `ref_face` belongs to A (so contact normal B->A is `-ref_face.normal`).
-priv fn convex_clip_faces(
+priv fn append_clipped_face_contacts(
     ref_face: WorldFacePoly,
     inc_face: WorldFacePoly,
     flip_normal: bool,
@@ -81,8 +82,6 @@ priv fn convex_clip_faces(
     mut clip_a: Vec<ClipVertex>,
     mut clip_b: Vec<ClipVertex>,
     mut raw: Vec<RawContact>,
-    mut chosen: Vec<bool>,
-    mut out: Vec<RawContact>,
 ) -> bool {
     let base_id = ((ref_face.id & 0xffu32) << 12u32) | ((inc_face.id & 0xffu32) << 4u32) |
         (if flip_normal { 1u32 << 22u32 } else { 0u32 })
@@ -105,7 +104,7 @@ priv fn convex_clip_faces(
         if clip_a.is_empty() { return false }
     }
     let contact_n = if flip_normal { rn.mul(-1.0f32) } else { rn }
-    raw.clear()
+    let start = raw.len()
     for i in 0..clip_a.len() {
         let sep = rn.dot(clip_a[i].p) - ref_face.offset
         if sep <= 0.001f32 {
@@ -114,7 +113,26 @@ priv fn convex_clip_faces(
             raw.push(RawContact { point: pt, normal: contact_n, penetration: pen, feature: clip_a[i].id, surface_b })
         }
     }
-    if raw.is_empty() { return false }
+    raw.len() > start
+}
+
+/// Clip `inc_face` against the outward side planes of `ref_face` and reduce to <= 4 contacts.
+/// `flip_normal` is true when `ref_face` belongs to A (so contact normal B->A is `-ref_face.normal`).
+priv fn convex_clip_faces(
+    ref_face: WorldFacePoly,
+    inc_face: WorldFacePoly,
+    flip_normal: bool,
+    surface_b: SurfaceKind,
+    mut clip_a: Vec<ClipVertex>,
+    mut clip_b: Vec<ClipVertex>,
+    mut raw: Vec<RawContact>,
+    mut chosen: Vec<bool>,
+    mut out: Vec<RawContact>,
+) -> bool {
+    raw.clear()
+    if !append_clipped_face_contacts(ref_face, inc_face, flip_normal, surface_b, mut clip_a, mut clip_b, mut raw) {
+        return false
+    }
     reduce_manifold(raw, 4, mut chosen, mut out)
     true
 }
@@ -294,5 +312,82 @@ priv fn collide_convex_capsule(
     if !overlap { return }
     if hit_opt is .Some(hit) {
         out.push(RawContact { point: hit.point, normal: hit.normal, penetration: hit.depth, feature: 0x0400_0001u32, surface_b })
+    }
+}
+
+/// Append contacts for one `ConvexHull` (A) against one CCW `StaticTriMesh`
+/// triangle `(a, b, c)` with unit normal `tri_n` (B) into `sc.manifold_raw`.
+/// Clips the hull's best opposing face against the triangle when aligned with
+/// `tri_n`, and falls back to the single EPA contact for vertex, edge, or side hits.
+priv fn collide_convex_triangle(
+    hulls: Vec<ConvexHull>,
+    ha_idx: u32, pos: V3, rot: RigidQuat,
+    a: V3, b: V3, c: V3, tri_n: V3, tri_id: u32,
+    surface_b: SurfaceKind,
+    mut sc: RigidScratch,
+) {
+    let sa = SupportShape.Hull { hull_idx: ha_idx, pos, rot }
+    let st = SupportShape.Triangle { a, b, c }
+    let (ov, hit_opt) = gjk_epa_query(sa, st, hulls, mut sc)
+    if !ov { return }
+
+    let h_idx = ha_idx.to_u64()
+    let tri_offset = tri_n.dot(a)
+    let sup_down = dvec3_to_v3(support_shape_point(sa, hulls, dvec3_from_v3(tri_n.mul(-1.0f32))))
+    let tri_pen = std.num.max<f32>(tri_offset - tri_n.dot(sup_down), 0.0f32)
+    let world_com = pos.add(rot.rotate(hulls[h_idx].centroid))
+    let center_side = tri_n.dot(world_com) - tri_offset
+    let r_tri = std.num.max<f32>(center_side + tri_pen, 0.0f32)
+
+    // Prefer the triangle face normal for smooth face and seam contacts (matching
+    // `collide_obb_triangle`), while keeping back-facing and true side-edge hits on EPA.
+    let front_ok = center_side >= -r_tri * 0.65f32 && tri_n.dot(tri_n) > 0.5f32
+    let use_tri_face = front_ok && match hit_opt {
+        .Some(hit) => {
+            let nd = hit.normal.dot(tri_n)
+            (nd >= 0.0f32 || center_side >= 0.0f32) &&
+                (nd > 0.70f32 || !(hit.depth + 0.004f32 < tri_pen * 0.85f32))
+        }
+        .None => center_side >= 0.0f32
+    }
+
+    if use_tri_face && convex_best_face(hulls[h_idx], pos, rot, tri_n.mul(-1.0f32), mut sc.face_a) {
+        let align_a = -sc.face_a.normal.dot(tri_n)
+        if align_a > 0.70f32 {
+            sc.face_b.verts.clear()
+            sc.face_b.verts.push(a)
+            sc.face_b.verts.push(b)
+            sc.face_b.verts.push(c)
+            sc.face_b.normal = tri_n
+            sc.face_b.offset = tri_offset
+            sc.face_b.id = tri_id
+            let start = sc.manifold_raw.len()
+            let clipped = append_clipped_face_contacts(
+                sc.face_b, sc.face_a, false, surface_b,
+                mut sc.clip_a, mut sc.clip_b, mut sc.manifold_raw,
+            )
+            if clipped {
+                // Fold upper triangle-index bits in so meshes with > 256 triangles
+                // retain distinct warm-start feature keys per triangle.
+                let hi_tag = ((tri_id >> 8u32) << 20u32) ^ (tri_id >> 20u32)
+                if hi_tag != 0u32 {
+                    for k in start..sc.manifold_raw.len() {
+                        sc.manifold_raw[k].feature = sc.manifold_raw[k].feature ^ hi_tag
+                    }
+                }
+                return
+            }
+        }
+    }
+
+    if hit_opt is .Some(hit) {
+        let n = if hit.normal.dot(tri_n) >= 0.0f32 { hit.normal } else { tri_n }
+        sc.manifold_raw.push(RawContact {
+            point: hit.point
+            normal: n
+            penetration: hit.depth
+            feature: tri_id
+            surface_b
+        })
     }
 }
