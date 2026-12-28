@@ -455,9 +455,9 @@ static inline __attribute__((always_inline)) void pixels(void *ptr,unsigned y,bo
       } else if (g.id!=PaneImage) {
         mixed|=g.id!=guide.id;
         // Average primary surface guides over all transmitted samples of the
-        // pixel, lens and shutter footprint (matching MetalRT) so DOF and
-        // motion blur do not freeze depth/normal/roughness at sample zero.
-        if (e->guide && !e->budget && c[BS_CAM_DENOISE_PASSES]) {
+        // pixel, lens and shutter footprint (matching MetalRT) so DOF, motion
+        // blur and denoise_passes=0 AOV exports do not freeze at sample zero.
+        if (e->guide && !e->budget) {
           float inv=1.f/(float)++guide_n;
           guide.tint+=(g.tint-guide.tint)*inv;
           guide.normal+=(g.normal-guide.normal)*inv;
