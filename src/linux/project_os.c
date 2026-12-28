@@ -1,13 +1,17 @@
 // Linux bridge for the `bloodshot project` CLI: POSIX anchored-directory / IPC / subprocess
-// helpers from src/project_posix.h, plus unsupported (-1) stubs for macOS-only CoreText,
-// libicucore, CoreGraphics and ImageIO calls (Blood uses fc-list, profile709 and ffmpeg there).
+// helpers from src/project_posix.h, Fontconfig font catalog (project_fonts.h), Unicode break
+// iteration and properties via lazy libicuuc with a FriBidi/HarfBuzz fallback (project_icu.h),
+// and unsupported (-1) stubs for remaining macOS-only CoreText, CoreGraphics and ImageIO calls.
 #define _GNU_SOURCE
+#include <fontconfig/fontconfig.h>
+#include <fribidi/fribidi.h>
+#include <hb.h>
 #include "../project_posix.h"
+#include "project_icu.h"
+#include "project_fonts.h"
 
 int64_t bloodshot_project_fonts_list(uint8_t *out, uint64_t cap) {
-  (void)out;
-  (void)cap;
-  return -1;
+  return bs_proj_fonts_list(out, cap);
 }
 int64_t bloodshot_project_font_lookup(const uint8_t *ps, uint64_t ps_n, uint8_t *out, uint64_t cap) {
   (void)ps;
@@ -31,16 +35,10 @@ int32_t bloodshot_project_font_check_fallback(uint32_t mono, double size, const 
   return -1;
 }
 int64_t bloodshot_project_ubrk(uint32_t kind, const uint8_t *t, uint64_t tn, uint32_t *out, uint64_t cap) {
-  (void)kind;
-  (void)t;
-  (void)tn;
-  (void)out;
-  (void)cap;
-  return -1;
+  return bs_proj_ubrk(kind, t, tn, out, cap);
 }
 int32_t bloodshot_project_unicode_prop(uint32_t cp) {
-  (void)cp;
-  return -1;
+  return bs_proj_unicode_prop(cp);
 }
 int64_t bloodshot_project_icc_709(uint8_t *out, uint64_t cap) {
   (void)out;
