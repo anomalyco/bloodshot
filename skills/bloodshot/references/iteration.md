@@ -10,7 +10,7 @@ Lock the reference, frame, seed and camera. Predict one difference. Pick the che
 | Where is the fastest action? | `./scripts/bloodshot scout <film>` on a film with `Stage.subject` marks. The CPU projects the supplied extremities and suggests picks. |
 | Does the pose work? | `--still target/pose.png --at f90 --shutter-deg 0` on the film. A bare `--still` skips outer accumulation, but a 3D painter can still use the in-path shutter. |
 | Does the exposure work? | `./scripts/bloodshot frame copper_relay f90 target/frame.png` uses `--still` with `--match-render`. For several exposures, use one batch below. |
-| What hit or lit this pixel? | `./target/celadon --pick 960,540 --at f57 --json` on macOS MetalRT (see [below](#inspect-a-detail)). |
+| What hit or lit this pixel? | `./target/celadon --pick 960,540 --at f57 --json` on macOS MetalRT and Linux/Windows CPU (see [below](#inspect-a-detail)). |
 | Does the sequence read? | `./scripts/bloodshot strip copper_relay` spans the shot. `./scripts/bloodshot beats copper_relay` picks markers and midpoints. |
 | Did encoding change it? | [Inspect the decoded movie](qa.md#inspect-the-decode). |
 
@@ -67,7 +67,7 @@ Run the pure-Blood [sheet CLI](../../../src/cli/sheet.blood) through the `sheet`
 
 `--crop x,y,w,h[@time]` takes a rectangle **inside the output**, in physical pixels from the top left (`@time` defaults to `--at`). Here `--scale` magnifies the slice 1–4× by nearest neighbor. Expect an 840×540 PNG. On macOS MetalRT (non-temporal 3D), [render_crop](../../../src/host/capture/render_loop.blood) is a **true region render**: it traces only the ROI (plus a filter/OIDN halo) while keeping full-frame projection, aspect and per-pixel RNG keys. Flat 2D shots and temporal 3D still render the whole frame and slice it.
 
-On macOS MetalRT, `--pick x,y` (run directly on the built binary) inspects the [3D hit](../../../src/host/ffi/pick.blood): position, shading/geometric normals, UV, material, reflection ray, `aim_highlight` lamp positions for `--pick-dist` (default `1,2,3`), and per-light (up to 64), environment and indirect shares. Pass a chosen point to [`aim_highlight`](lighting.md#put-a-stripe-on-a-curved-rim). Inside the interactive [viewer](../../../src/host/viewer/viewer_pick.blood), cursor picking tests a CPU ray at shutter open. To isolate a reflection visually, change one light and compare [the same view](rendering.md#measure-two-pictures).
+On macOS MetalRT and the Linux/Windows CPU tracer, `--pick x,y` (run directly on the built binary) inspects the [3D hit](../../../src/host/ffi/pick.blood): position, shading/geometric normals, UV, material, reflection ray, `aim_highlight` lamp positions for `--pick-dist` (default `1,2,3`), and per-light (up to 64), environment and indirect shares. Pass a chosen point to [`aim_highlight`](lighting.md#put-a-stripe-on-a-curved-rim). Inside the interactive [viewer](../../../src/host/viewer/viewer_pick.blood), cursor picking tests a CPU ray at shutter open. To isolate a reflection visually, change one light and compare [the same view](rendering.md#measure-two-pictures).
 
 ## Spend time on the right pass
 

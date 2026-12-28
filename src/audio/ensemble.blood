@@ -9,6 +9,9 @@ pub struct Ensemble { pub track: audio.sfx.Track }
 @budget(max_heap_allocs: 0)
 priv fn ensemble_sr(tr: audio.sfx.Track) -> u32 { audio_rate_or_default(tr.sample_rate) }
 
+@overflow(wrap) @inline @budget(max_heap_allocs: 0)
+priv fn ensemble_seed_add(a: u64, b: u64) -> u64 { a + b }
+
 @budget(max_heap_allocs: 0)
 priv fn ensemble_pan(pan: f32) -> (f64, f64) {
     let p: f64 = if pan < -1.0 { -1.0 } else if pan > 1.0 { 1.0 } else { pan.to_f64() }
@@ -56,7 +59,14 @@ priv fn Swell.span_at(n: Swell, sr: u32) -> (u64, u64) {
         return (0, 0)
     }
     let srf = sr.to_f64()
-    ((n.start_s * srf + 0.5).to_u64(), ((n.end_s - n.start_s) * srf + 0.5).to_u64())
+    let start_raw = n.start_s * srf + 0.5
+    let count_raw = (n.end_s - n.start_s) * srf + 0.5
+    if !std.f64.is_finite(start_raw) || start_raw >= AUDIO_U64_LIMIT_F64
+        || !std.f64.is_finite(count_raw) || count_raw > SINE_MAX_FRAMES.to_f64()
+    {
+        return (0, 0)
+    }
+    (start_raw.to_u64(), count_raw.to_u64())
 }
 
 @derive(Copy)
@@ -90,15 +100,20 @@ priv struct SwellEnv {
 
 @budget(max_heap_allocs: 0)
 priv fn SwellEnv.new(crest_s: f64, tail_s: f64, srf: f64) -> SwellEnv {
-    let ci = (crest_s * srf).to_u64()
-    while ci.to_f64() / srf < crest_s { ci += 1 }
-    while ci > 0 && (ci - 1).to_f64() / srf >= crest_s { ci -= 1 }
-    let ei = (tail_s * srf).to_u64()
-    while ei.to_f64() / srf < tail_s { ei += 1 }
-    while ei > ci && (ei - 1).to_f64() / srf >= tail_s { ei -= 1 }
+    let exact_lim = 1u64 << 53
+    let ci = audio_f64_to_u64_sat(crest_s * srf)
+    if ci < exact_lim {
+        while ci < exact_lim && ci.to_f64() / srf < crest_s { ci += 1 }
+        while ci > 0 && (ci - 1).to_f64() / srf >= crest_s { ci -= 1 }
+    }
+    let ei = audio_f64_to_u64_sat(tail_s * srf)
+    if ei < exact_lim {
+        while ei < exact_lim && ei.to_f64() / srf < tail_s { ei += 1 }
+        while ei > ci && (ei - 1).to_f64() / srf >= tail_s { ei -= 1 }
+    }
     let fall_span = tail_s - crest_s
     let fall_t0 = ci.to_f64() / srf
-    let fall_u0 = audio.clamp_f64((tail_s - fall_t0) / fall_span, 0.0, 1.0)
+    let fall_u0 = if fall_span > 0.0 { audio.clamp_f64((tail_s - fall_t0) / fall_span, 0.0, 1.0) } else { 0.0 }
     SwellEnv {
         crest_i: ci
         end_i: ei
@@ -130,21 +145,30 @@ priv fn geom_lerp(lo: f64, hi: f64, t: f64) -> f64 {
 }
 
 priv fn add_48k_to_track(mut tr: audio.sfx.Track, move samples_48: Vec<f32>, start_s: f64) {
+    let start_ns_raw = start_s * 1_000_000_000.0 + 0.5
+    if !std.f64.is_finite(start_ns_raw) || !(start_ns_raw >= 0.0) || start_ns_raw >= AUDIO_U64_LIMIT_F64 {
+        return
+    }
     let dst_sr = ensemble_sr(tr)
     let buf = audio.Buffer { sample_rate: audio.SR, samples: move samples_48 }
-    let start_ns = (start_s * 1_000_000_000.0 + 0.5).to_u64()
+    let start_ns = start_ns_raw.to_u64()
     audio.mix_resampled(mut tr.samples, dst_sr, buf, start_ns, 0, buf.frames(), 0.0, 0.0, 0.0)
 }
 
 priv struct Sink48 { direct: bool, start_48: u64, limit: u64, buf: Vec<f32> }
 
 priv fn Sink48.new(tr: audio.sfx.Track, start_48: u64, direct_cap: u64, resample_cap: u64, reserve: u64) -> Sink48 {
-    if ensemble_sr(tr) == audio.SR {
-        let total = tr.samples.len() / 2
+    let dst_sr = ensemble_sr(tr)
+    let total = tr.samples.len() / 2
+    if dst_sr == audio.SR {
         let avail = if start_48 < total { total - start_48 } else { 0u64 }
         return Sink48 { direct: true, start_48, limit: std.num.min<u64>(direct_cap, avail), buf: [] }
     }
-    Sink48 { direct: false, start_48, limit: resample_cap, buf: Vec.with_capacity(reserve * 2) }
+    let total_48 = audio_f64_to_u64_sat(total.to_f64() * (48000.0 / dst_sr.to_f64()) + 256.0)
+    let avail_48 = if start_48 < total_48 { total_48 - start_48 } else { 0u64 }
+    let cap = std.num.min<u64>(resample_cap, std.num.min<u64>(avail_48, SINE_MAX_FRAMES))
+    let res = std.num.min<u64>(reserve, cap)
+    Sink48 { direct: false, start_48, limit: cap, buf: Vec.with_capacity(res * 2) }
 }
 
 @inline
@@ -282,7 +306,7 @@ pub fn Ensemble.bow(mut e: Ensemble, n: Swell) {
     patch.amp_release_ms = 24.0
     patch.lpf_cutoff_hz = audio.clamp_f64(900.0 + 2.2 * n.hz, 400.0, srf * 0.38).to_f32()
     patch.gain = 0.24
-    let seed = start ^ ((n.hz * 65537.0).to_u64() + 0x51A7u64)
+    let seed = start ^ ensemble_seed_add(audio_f64_to_u64_sat(n.hz * 65537.0), 0x51A7u64)
     let synth = audio.AnalogPolySynth.with_config(patch, 2u64, sr32, seed)
     synth.note_on(n.hz.to_f32(), 0.85)
     let tape = audio.TapeDrift.new_at_sr(0.14, 0.10, sr32, seed ^ 0x9E37_79B9u64)
@@ -326,7 +350,7 @@ priv fn auto_voice_part(hz: f64) -> audio.VoicePart {
 priv fn sing_with_part(mut e: Ensemble, n: Swell, part: audio.VoicePart, vowel: audio.Vowel, to: audio.Vowel) {
     let (start_48, count) = n.span_at(audio.SR)
     if count == 0 { return }
-    let seed = start_48 + (n.hz * 131071.0).to_u64() + 13
+    let seed = ensemble_seed_add(ensemble_seed_add(start_48, audio_f64_to_u64_sat(n.hz * 131071.0)), 13u64)
     let v = audio.VocalVoice.new_part(part)
     let tilt: f32 = match part {
         .Bass => 0.38
@@ -394,13 +418,20 @@ pub fn Ensemble.brass(mut e: Ensemble, n: Swell, interval: f32, grit: f32) {
 
 /// One membrane and its shell. The attack lands on the specified sample.
 pub fn Ensemble.drum(mut e: Ensemble, time_s: f64, root_hz: f32, decay_s: f32, level_db: f32) {
-    if !(time_s >= 0.0 && root_hz > 0.0 && decay_s > 0.0) { return }
+    if !std.f64.is_finite(time_s) || !std.f32.is_finite(root_hz)
+        || !std.f32.is_finite(decay_s) || !std.f32.is_finite(level_db)
+        || !(time_s >= 0.0 && root_hz > 0.0 && decay_s > 0.0)
+    {
+        return
+    }
     let sr = ensemble_sr(e.track)
-    let start_48 = (time_s * 48000.0 + 0.5).to_u64()
+    let start_raw = time_s * 48000.0 + 0.5
+    if !std.f64.is_finite(start_raw) || start_raw >= AUDIO_U64_LIMIT_F64 { return }
+    let start_48 = start_raw.to_u64()
     let drum = audio.CinemaDrum.new()
     let level = db_to_linear(level_db)
-    drum.trigger(root_hz, 1.0, decay_s * 1000.0, 0.83, 0.44, 0.0, start_48 + 5497, audio.SubPhaseLock {})
-    let max_48 = if sr == audio.SR { 0u64 } else { ((decay_s.to_f64() + 0.5) * 48000.0).to_u64() }
+    drum.trigger(root_hz, 1.0, decay_s * 1000.0, 0.83, 0.44, 0.0, ensemble_seed_add(start_48, 5497u64), audio.SubPhaseLock {})
+    let max_48 = if sr == audio.SR { 0u64 } else { audio_f64_to_u64_sat((decay_s.to_f64() + 0.5) * 48000.0) }
     let sink = Sink48.new(e.track, start_48, std.u64.MAX, max_48, std.num.min<u64>(max_48, 48000u64))
     let i = 0u64
     while !drum.drained && i < sink.limit {
@@ -434,7 +465,7 @@ pub fn Ensemble.bronze(mut e: Ensemble, n: Swell) {
         let stroke = std.f64.TAU * (5.07 + 0.376 * j)
         let tail = n.crest_s - n.start_s
         let stop = tail + (n.end_s - n.crest_s) / (1.0 + 0.039 * j)
-        let units = std.num.min<u64>(count, (stop * srf).to_u64())
+        let units = std.num.min<u64>(count, audio_f64_to_u64_sat(stop * srf))
         let base = 0.472 * gain / (1.0 + 0.114 * j) / std.f64.sqrt(ratios[k])
         let gl = base * l
         let gr = base * r
@@ -639,4 +670,15 @@ test "ensemble: Swell.span_at rejects NaN and inf across all fields" {
         e.bronze(b)
     }
     for v in e.track.samples { assert v == 0.0 }
+    // Finite-but-huge spans and SwellEnv bounds never overflow u64 or spin.
+    assert base.span_at(audio.SR) == (480u64, 3360u64)
+    assert (Swell { start_s: 1.0e30, crest_s: 2.0e30, end_s: 3.0e30, ..base }).span_at(audio.SR) == (0u64, 0u64)
+    assert (Swell { start_s: 0.0, crest_s: 1.0, end_s: 1.0e30, ..base }).span_at(audio.SR) == (0u64, 0u64)
+    assert (Swell { start_s: 0.0, crest_s: 1.0, end_s: 2000.0, ..base }).span_at(audio.SR) == (0u64, 0u64)
+    let env = SwellEnv.new(1.0e30, 2.0e30, 48000.0)
+    assert env.crest_i == std.u64.MAX && env.end_i == std.u64.MAX
+    assert std.f64.is_finite(env.next(0)) && std.f64.is_finite(env.next(1))
+    let env_mid = SwellEnv.new(0.01, 1.0e308, 48000.0)
+    assert env_mid.crest_i == 480u64 && env_mid.end_i == std.u64.MAX
+    assert std.f64.is_finite(env_mid.next(0)) && std.f64.is_finite(env_mid.next(480))
 }
