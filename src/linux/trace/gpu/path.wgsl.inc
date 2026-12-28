@@ -421,21 +421,28 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
         if(hasSkin && (m.closeZ.w>0. || any(m.media.xyz>vec3f(0))) && s.front) {
             let salt=n.seed+key+0x9e3779b9u*n.sample;
             if(random01(salt^0xdd9d2471u)<s.tissue.x) {
-                let spec=select(0.,clamp(l.ps+l.pc,.25,.6),peak(l.f0)>0. || l.coat>0.);
+                let fuzzRefl=hasFuzz && l.pf>0.;
+                let spec=select(select(0.,clamp(l.ps+l.pc,.25,.6),peak(l.f0)>0. || l.coat>0.),
+                                clamp(l.ps+l.pc+l.pf,.25,.9),fuzzRefl);
                 if(random01(salt^0x77ee963fu)<spec) {
                     l.kd=vec3f(0);
-                    let gsum=l.ps+l.pc;
-                    if(gsum>0.) {
-                        l.ps/=gsum;
-                        l.pc/=gsum;
+                    if(fuzzRefl) {
+                        let gsum=l.ps+l.pc+l.pf;
+                        l.ps/=gsum;l.pc/=gsum;l.pf=max(0.,1.-l.ps-l.pc);
                     } else {
-                        l.ps=1.;
-                        l.pc=0.;
+                        let gsum=l.ps+l.pc;
+                        if(gsum>0.) {l.ps/=gsum;l.pc/=gsum;}
+                        else {l.ps=1.;l.pc=0.;}
                     }
                     weight/=spec;
                 } else {
                     let event=diffusePatch(hit.id,s,time,width,draw(n,key+10u),salt);
-                    weight*=event.gain/(1.-spec);
+                    var gain=event.gain;
+                    if(hasFuzz && l.fuzzWeight>0.) {
+                        gain*=1.-l.fuzzWeight*l.fuzzLtc.z;
+                        l.fuzzWeight=0.;l.pf=0.;
+                    }
+                    weight*=gain/(1.-spec);
                     s.point=event.at.point;s.geometric=event.at.facet;
                     s.axes=basis(event.at.n);
                     s.coatAxes=s.axes;

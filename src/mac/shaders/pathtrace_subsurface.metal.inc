@@ -276,3 +276,24 @@ SkinPoint tissue_sample(World scene, device const Object &o, device const Vertex
     }
     return at;
 }
+
+// Split an SSS entry hit into a surface-reflection event (fuzz + coat + spec)
+// at the entry point, or a subsurface-only event attenuated by the entry fuzz
+// layer (1 - w_fuzz * E_fuzz(wo)). Bit-identical when fuzz is absent.
+inline float tissue_surface_prob(Lobes m) {
+    if (has_fuzz && m.pf > 0.f) return clamp(m.ps + m.pc + m.pf, .25f, .9f);
+    return (peak(m.f0) > 0 || m.coat > 0) ? clamp(m.ps + m.pc, .25f, .6f) : 0.f;
+}
+inline void tissue_keep_surface(thread Lobes &m) {
+    m.kd = 0;
+    if (has_fuzz && m.pf > 0.f) {
+        float gsum = m.ps + m.pc + m.pf;
+        m.ps /= gsum;
+        m.pc /= gsum;
+        m.pf = max(0.f, 1.f - m.ps - m.pc);
+        return;
+    }
+    float gsum = m.ps + m.pc;
+    if (gsum > 0) { m.ps /= gsum; m.pc /= gsum; }
+    else { m.ps = 1; m.pc = 0; }
+}

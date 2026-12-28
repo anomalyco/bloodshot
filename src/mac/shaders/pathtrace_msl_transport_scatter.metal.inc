@@ -387,17 +387,9 @@
             surf.tissue.x>uniform01(randomKey^0xdd9d2471u)) {
             // Condition both NEE and BSDF sampling on the same event. The
             // original hit still owns the guide, all gloss and all pigment.
-            float spec=(peak(m.f0)>0 || m.coat>0) ? clamp(m.ps+m.pc,.25f,.6f) : 0.f;
+            float spec=tissue_surface_prob(m);
             if (vars.w<spec) {
-                m.kd=0;
-                float gsum=m.ps+m.pc;
-                if (gsum>0) {
-                    m.ps/=gsum;
-                    m.pc/=gsum;
-                } else {
-                    m.ps=1;
-                    m.pc=0;
-                }
+                tissue_keep_surface(m);
                 weight/=spec;
             } else {
                 float3 gain;
@@ -409,6 +401,9 @@
                     // Random-walk SSS already includes mapped pigment via single-scattering albedo.
                     m.kd=float3(surf.ao);
                     m.diffuseRough=0.f;
+                }
+                if (has_fuzz && m.fuzzWeight>0.f) {
+                    gain*=1.f-m.fuzzWeight*m.fuzzLtc.z;
                     m.fuzzWeight=0.f;
                     m.pf=0.f;
                 }

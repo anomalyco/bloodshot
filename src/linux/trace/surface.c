@@ -540,16 +540,24 @@ V pt_diffuse(const World *w,unsigned id,float time,float width,Net n,unsigned ke
              Surface *s,Lobes *l) {
   unsigned salt=n.seed+key+0x9e3779b9u*n.sample;
   if (uniform(salt^0xdd9d2471u)>=s->tissue.x) return rgb(1);
-  float spec=(peak(l->f0)>0 || l->coat>0) ? bound(l->ps+l->pc,.25f,.6f) : 0;
+  float spec=l->pf>0.f ? bound(l->ps+l->pc+l->pf,.25f,.9f)
+                       : ((peak(l->f0)>0 || l->coat>0) ? bound(l->ps+l->pc,.25f,.6f) : 0);
   if (uniform(salt^0x77ee963fu)<spec) {
     l->kd=rgb(0);
-    float gsum=l->ps+l->pc;
-    if (gsum>0) {
+    if (l->pf>0.f) {
+      float gsum=l->ps+l->pc+l->pf;
       l->ps/=gsum;
       l->pc/=gsum;
+      l->pf=hi(0.f,1.f-l->ps-l->pc);
     } else {
-      l->ps=1;
-      l->pc=0;
+      float gsum=l->ps+l->pc;
+      if (gsum>0) {
+        l->ps/=gsum;
+        l->pc/=gsum;
+      } else {
+        l->ps=1;
+        l->pc=0;
+      }
     }
     return rgb(1/spec);
   }
@@ -567,8 +575,11 @@ V pt_diffuse(const World *w,unsigned id,float time,float width,Net n,unsigned ke
     // Random-walk SSS already includes mapped pigment via single-scattering albedo.
     l->kd=rgb(s->ao);
     l->diffuse_rough=0.f;
-    l->fuzz_weight=0.f;
-    l->pf=0.f;
+    if (l->fuzz_weight>0.f) {
+      gain*=1.f-l->fuzz_weight*l->fuzz_ltc.z;
+      l->fuzz_weight=0.f;
+      l->pf=0.f;
+    }
     s->p=at.p; s->geometric=at.g;
     l->coat_frame=s->coat_frame=l->frame=s->frame=basis(at.n);
     if (l->coat>0) { l->kd=pt_probe_albedo(l); l->substrate=rgb(1); }
@@ -603,6 +614,11 @@ V pt_diffuse(const World *w,unsigned id,float time,float width,Net n,unsigned ke
         at=back;
       } else gain*=(1-share)/(1-chance);
     }
+  }
+  if (l->fuzz_weight>0.f) {
+    gain*=1.f-l->fuzz_weight*l->fuzz_ltc.z;
+    l->fuzz_weight=0.f;
+    l->pf=0.f;
   }
   s->p=at.p; s->geometric=at.g;
   l->coat_frame=s->coat_frame=l->frame=s->frame=basis(at.n);
