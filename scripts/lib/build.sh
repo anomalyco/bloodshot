@@ -387,7 +387,8 @@ run_test() {
     case "$1" in
       --only) test_only+=("${2:?--only needs a path substring}"); shift 2 ;;
       --only=*) test_only+=("${1#--only=}"); shift ;;
-      -k|--filter|--timeout|--db|--engine) test_flags+=("$1" "${2:?$1 needs a value}"); shift 2 ;;
+      -k|--filter|--tag|--skip-tag|--seed|--seeds|--fuzz|--replay|--trials|--shrink-probes|--engine|--timeout|--slowest|--db|--slot|--color|--format|--self-profile-trace)
+        test_flags+=("$1" "${2:?$1 needs a value}"); shift 2 ;;
       -*) test_flags+=("$1"); shift ;;
       *) test_operands+=("$1"); shift ;;
     esac
