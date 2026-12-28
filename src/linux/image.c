@@ -98,6 +98,9 @@ uint64_t bloodshot_image_open_slice(const uint8_t *path, uint64_t len,
   if (!turn || turn > 8 || !png_image_begin_read_from_memory(&im, data, size))
     goto bad;
   im.format = PNG_FORMAT_RGBA;
+  // Treat untagged 16-bit PNGs (no sRGB/gAMA chunk) as sRGB, matching macOS
+  // ImageIO and Windows WIC; explicit sRGB and gAMA chunks stay respected.
+  im.flags |= PNG_IMAGE_FLAG_16BIT_sRGB;
   unsigned w = im.width, h = im.height;
   if (!w || !h || (uint64_t)w * h > 33554432)
     goto bad;
