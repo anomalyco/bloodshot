@@ -106,6 +106,11 @@ blood run tools/linux_proof.blood
   let the headless `wgpu-native` compute tracer see non-conformant Vulkan
   adapters such as Mesa Dozen instead of only `llvmpipe`. It is off by default,
   and non-conformant drivers may have missing or broken features.
+* For `Scene3D`, `BLOODSHOT_TRACE=auto` (default, or unset) automatically falls
+  back from `wgpu` to the CPU path tracer (all `60/60` `BsMatExt` words,
+  `Medium3D`/`Vol3D` and analytic `SphereCloud3D`) whenever a scene uses
+  `SphereCloud3D`, active `Medium3D` or active `MatExt`. Explicit
+  `BLOODSHOT_TRACE=wgpu` fails with an error instead of dropping them.
 * `project preview` serves BGRA, PNG and JPEG over JSONL, and with
   `--engine metal` (macOS only) short silent pieces of video:
   `{"at":120,"frames":30,"out":"piece.mp4"}` writes fragmented 10-bit HEVC that
@@ -186,7 +191,10 @@ source target/win/env.sh
   and D3D12 offers a higher-tier adapter. When D3D12 falls back to FXC as the
   only available backend, `Scene3D` falls back to CPU tracing under
   `BLOODSHOT_TRACE=auto` (and fails with a DXC diagnostic under
-  `BLOODSHOT_TRACE=wgpu`). Set `BLOODSHOT_GPU_INFO=1` (any set value) to log the selected
+  `BLOODSHOT_TRACE=wgpu`). Scenes using `SphereCloud3D`, active `Medium3D` or
+  active `MatExt` likewise fall back to the CPU tracer under
+  `BLOODSHOT_TRACE=auto` (and fail with an error under `BLOODSHOT_TRACE=wgpu`).
+  Set `BLOODSHOT_GPU_INFO=1` (any set value) to log the selected
   adapter and GPU diagnostics to stderr.
 - **Video encoding.** `--backend ffmpeg` uses software encoding (`libx264` /
   `libx265`, requires the `gpl` FFmpeg build); `--backend nvenc` and
