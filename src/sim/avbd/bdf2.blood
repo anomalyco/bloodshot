@@ -1,0 +1,188 @@
+/// Opt-in acceleration-limited variable-step BDF2 time integration for
+/// `AvbdWorld`, automatically falling back to BDF1 on the first two substeps,
+/// on pinned, newly released, or resting-damped vertices, and on any vertex
+/// touched by a solid or self-contact in the previous or current substep.
+///
+/// The variable-step BDF2 share `full = w^2 / (1 + 2 w)` (`w = min(2, h / h_prev)`),
+/// shock-capturing acceleration limiter `clamp(dot(a, a_prev) / dot(a, a), 0, 1)`,
+/// and contact-zeroed inertial target are adapted from `cloth/src/solver.cpp` in
+/// `voyager-so/physika` `cloth/` (commit `8afe8689`, dual-licensed
+/// MIT OR Apache-2.0; MIT elected, Copyright (c) 2026 Nullframe, Inc.).
+namespace bloodshot
+
+/// Persistent per-vertex BDF2 history (stays empty when `AvbdConfig.bdf2` is false).
+priv struct AvbdBdf2History {
+    priv prev_h: f64 = 0.0
+    priv prev_x: Vec<space3d.Vec3> = []
+    priv prev_v: Vec<space3d.Vec3> = []
+    priv prev_a: Vec<space3d.Vec3> = []
+    /// `0` = invalid (no history, pinned, released, quieted, or contact-touched);
+    /// `1` = one prior `(prev_x, prev_v)` sample; `2` = full `(prev_x, prev_v, prev_a)`.
+    priv stage: Vec<u8> = []
+}
+
+/// Invalidate BDF2 history for vertex `i` so its next substep falls back to BDF1.
+@inline
+priv fn reset_bdf2_vertex(mut w: AvbdWorld, i: u64) {
+    if i < w.bdf2.stage.len() { w.bdf2.stage[i] = 0u8 }
+}
+
+/// Grow persistent BDF2 history and reusable scratch arrays to `np` vertices
+/// (zero heap allocations once warm).
+priv fn ensure_bdf2_buffers(mut w: AvbdWorld, mut sc: AvbdScratch, np: u64) {
+    let z = f64vec_zero()
+    while w.bdf2.stage.len() < np {
+        w.bdf2.prev_x.push(z)
+        w.bdf2.prev_v.push(z)
+        w.bdf2.prev_a.push(z)
+        w.bdf2.stage.push(0u8)
+    }
+    fill_scratch_vec(mut sc.bdf2_base, np, z)
+    fill_scratch_vec(mut sc.bdf2_y1, np, z)
+    fill_scratch_vec(mut sc.bdf2_v0, np, z)
+    fill_scratch_vec(mut sc.bdf2_span, np, 0.0)
+    fill_scratch_vec(mut sc.bdf2_inert, np, 0.0)
+}
+
+/// Snapshot pre-aerodynamics start-of-substep velocities for BDF2 acceleration limiting.
+priv fn snapshot_bdf2_v0(w: AvbdWorld, mut sc: AvbdScratch) {
+    for i in 0..w.vel.len() { sc.bdf2_v0[i] = w.vel[i] }
+}
+
+/// Replace `sc.inertia[i]` with the acceleration-limited variable-step BDF2
+/// target for eligible free, non-contact vertices while retaining the BDF1
+/// fallback target in `sc.bdf2_y1[i]`. Returns the updated `max_disp`.
+priv fn apply_bdf2_targets(
+    w: AvbdWorld, mut sc: AvbdScratch,
+    g: space3d.Vec3, h: f64, inv_h2: f64, max_disp: f64,
+) -> f64 {
+    let past_h = w.bdf2.prev_h
+    let has_h = past_h > 0.0 && std.f64.is_finite(past_h)
+    let ratio = if has_h { std.f64.min(2.0, h / past_h) } else { 0.0 }
+    let full = ratio * ratio / (1.0 + 2.0 * ratio)
+    let damping = w.cfg.damping.to_f64()
+    let best_disp = max_disp
+    for i in 0..w.pos.len() {
+        let p0 = sc.prev[i]
+        let y1 = sc.inertia[i]
+        sc.bdf2_y1[i] = y1
+        sc.bdf2_base[i] = p0
+        sc.bdf2_span[i] = h
+        sc.bdf2_inert[i] = inv_h2
+        if !(w.mass[i] > 0.0) || !has_h || w.bdf2.stage[i] < 2u8 || sc.vert_in_contact[i] {
+            continue
+        }
+        let a = sc.bdf2_v0[i].sub(w.bdf2.prev_v[i]).scaled(1.0 / past_h)
+        if !a.finite() { continue }
+        let l = f64vec_len2(a)
+        let lim = if l > 0.0 && std.f64.is_finite(l) {
+            std.f64.clamp(a.dot(w.bdf2.prev_a[i]) / l, 0.0, 1.0)
+        } else if l == 0.0 {
+            1.0
+        } else {
+            0.0
+        }
+        let b = full * lim
+        if !(b > 0.0) || !std.f64.is_finite(b) { continue }
+        let span = h - b * past_h
+        if !(span > 0.0) || !std.f64.is_finite(span) { continue }
+        let air = 1.0 + damping * span
+        let inert = air / (span * span)
+        let base = f64vec_add_scaled(p0, p0.sub(w.bdf2.prev_x[i]), b)
+        let v_cur = w.vel[i]
+        let u = f64vec_add_scaled(v_cur, v_cur.sub(w.bdf2.prev_v[i]), b)
+        let y = f64vec_add_scaled(base, f64vec_add_scaled(u, g, span), span / air)
+        if !std.f64.is_finite(inert) || !base.finite() || !y.finite() { continue }
+        sc.bdf2_base[i] = base
+        sc.bdf2_span[i] = span
+        sc.bdf2_inert[i] = inert
+        sc.inertia[i] = y
+        let disp = f64vec_len(y.sub(p0))
+        if disp > best_disp { best_disp = disp }
+    }
+    best_disp
+}
+
+/// Demote a single vertex's current-substep inertial target back to BDF1.
+@inline
+priv fn demote_bdf2_vertex(mut sc: AvbdScratch, i: u64, h: f64, inv_h2: f64) {
+    sc.bdf2_base[i] = sc.prev[i]
+    sc.bdf2_span[i] = h
+    sc.bdf2_inert[i] = inv_h2
+    sc.inertia[i] = sc.bdf2_y1[i]
+}
+
+/// Demote any vertex already touching or about to touch a solid or self-contact
+/// in the current substep back to BDF1 before the first Gauss-Seidel sweep.
+priv fn demote_bdf2_contacts(w: AvbdWorld, mut sc: AvbdScratch, h: f64, inv_h2: f64) {
+    for i in 0..w.pos.len() {
+        if sc.vert_in_contact[i] && sc.bdf2_span[i] != h {
+            demote_bdf2_vertex(mut sc, i, h, inv_h2)
+        }
+    }
+    if !w.cfg.self_collision { return }
+    for si in 0..sc.self_contacts.len() {
+        let c = sc.self_contacts[si]
+        let n = sc.self_normals[si]
+        let hs = c.h_sep.to_f64()
+        let d0 = eval_self_diff(c, sc.prev.view_of()).dot(n)
+        let d1 = eval_self_diff(c, w.pos.view_of()).dot(n)
+        if std.f64.min(d0, d1) - hs < 1.0e-4 {
+            demote_bdf2_vertex(mut sc, c.i0.to_u64(), h, inv_h2)
+            demote_bdf2_vertex(mut sc, c.i1.to_u64(), h, inv_h2)
+            if c.kind != AVBD_SELF_VV {
+                demote_bdf2_vertex(mut sc, c.i2.to_u64(), h, inv_h2)
+                demote_bdf2_vertex(mut sc, c.i3.to_u64(), h, inv_h2)
+            }
+        }
+    }
+}
+
+/// Replace an already-assembled BDF2 inertial contribution on vertex `i` with
+/// BDF1 when a contact activates mid-sweep.
+@inline
+priv fn switch_bdf2_block_to_bdf1(
+    mut sc: AvbdScratch, i: u64, m: f64, pi: space3d.Vec3, h: f64, inv_h2: f64,
+    mut grad: space3d.Vec3, mut hess: Sym3d,
+    mut base_grad: space3d.Vec3, mut base_hess: Sym3d,
+) {
+    let old_mi = m * sc.bdf2_inert[i]
+    let old_y = sc.inertia[i]
+    demote_bdf2_vertex(mut sc, i, h, inv_h2)
+    let new_mi = m * inv_h2
+    let dg = pi.sub(sc.inertia[i]).scaled(new_mi).sub(pi.sub(old_y).scaled(old_mi))
+    let dm = new_mi - old_mi
+    grad = grad.add(dg); base_grad = base_grad.add(dg)
+    sym3d_add_diag(mut hess, dm); sym3d_add_diag(mut base_hess, dm)
+}
+
+/// Advance persistent per-vertex BDF2 history after a substep, resetting any
+/// pinned, non-finite, or contact-touched vertex to `stage = 0`.
+priv fn commit_bdf2_history(mut w: AvbdWorld, sc: AvbdScratch, h: f64) {
+    let past_h = w.bdf2.prev_h
+    let has_h = past_h > 0.0 && std.f64.is_finite(past_h)
+    for i in 0..w.pos.len() {
+        if !(w.mass[i] > 0.0) || sc.vert_in_contact[i] || !w.pos[i].finite() || !w.vel[i].finite() {
+            w.bdf2.stage[i] = 0u8
+            continue
+        }
+        let v0 = sc.bdf2_v0[i]
+        let st = w.bdf2.stage[i]
+        if st >= 1u8 && has_h {
+            let a_prev = v0.sub(w.bdf2.prev_v[i]).scaled(1.0 / past_h)
+            if a_prev.finite() {
+                w.bdf2.prev_a[i] = a_prev
+                w.bdf2.stage[i] = 2u8
+            } else {
+                w.bdf2.prev_a[i] = f64vec_zero()
+                w.bdf2.stage[i] = 1u8
+            }
+        } else {
+            w.bdf2.prev_a[i] = f64vec_zero()
+            w.bdf2.stage[i] = 1u8
+        }
+        w.bdf2.prev_x[i] = sc.prev[i]
+        w.bdf2.prev_v[i] = v0
+    }
+    w.bdf2.prev_h = h
+}
