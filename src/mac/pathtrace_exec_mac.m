@@ -535,8 +535,11 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
             return false;
     } else if (passes > 0u) {
         id<MTLTexture> finalDst = !post ? plate->tex : radiance[passes % 2u];
-        if (!encode_atrous(cb, frame, passes, temporal, finalDst, roi, simd_make_uint2(0u, 0u), w, h, err, cap))
-            return false;
+        const bool splitAtrous = (uint64_t)roi.w * (uint64_t)roi.h > MaxHwStripPixels;
+        const bool flushLast = post || frame->detail2x || reveal || traceIds;
+        cb = encode_atrous(cb, frame, passes, temporal, finalDst, roi, simd_make_uint2(0u, 0u),
+                           w, h, splitAtrous, flushLast, err, cap);
+        if (!cb) return false;
     }
     id<MTLTexture> surface = radiance[passes%2];
     if (gpuInfo && post && passes && !oidn &&

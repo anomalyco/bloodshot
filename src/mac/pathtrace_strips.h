@@ -10,6 +10,7 @@
 
 enum { StampStride = 256, StampCols = 16, StampRows = 3, StampMax = StampCols * StampRows, StripRing = 3, SingleSlots = 2 };
 enum { AdaptRing = 2, AdaptMaxWaves = 16, AdaptStateBytes = 176, AdaptMaxPixels = 524288 };
+enum { MaxHwStripPixels = 4u << 20, HeavyStripPixels = 2u << 20 };
 typedef struct {
     uint32_t tileW, tileH, waveStart, waveEnd;
     uint32_t inQ, outQ, inOff, outOff;
@@ -271,7 +272,7 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
     // A continuous shutter on a deforming triangle bank can visit both
     // keyframes' bounds on every ray. On software RT a close crop of the
     // liquid sheet used to starve the display even at 560 pixels wide.
-    uint64_t budget = hardwareRT ? 512u << 20 : (frame->deforming ? 256u << 10 : 2u << 20);
+    uint64_t budget = hardwareRT ? 128u << 20 : (frame->deforming ? 256u << 10 : 2u << 20);
     // A high-sample thermal exposure can exceed even the software
     // watchdog budget on one row. A tile never splits a pixel cohort;
     // use the absolute pixel for all integrator, lens and sensor keys.
@@ -284,6 +285,7 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
     uint32_t waveStart[AdaptMaxWaves] = {}, waveEnd[AdaptMaxWaves] = {}, numWaves = 0;
     if (adaptWave) numWaves = adapt_build_waves((uint32_t)c[BS_CAM_SPP], (uint32_t)c[BS_CAM_MIN_SPP], waveStart, waveEnd);
     uint64_t pixels=MAX(1ull,budget/MAX(rays,1ull));
+    if (!volume && hardwareRT && pixels > MaxHwStripPixels) pixels = MaxHwStripPixels;
     if (adaptWave && numWaves > 1u && pixels > AdaptMaxPixels) pixels = AdaptMaxPixels;
     const bool interruptible = frame->viewerBatch && viewerInterruptible;
     if (interruptible) pixels = MIN(pixels, 256u << 10);
@@ -318,6 +320,7 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
     NSUInteger depth = syncStrips ? 1 : StripRing;
     if (interruptible) depth = MIN(depth, 2u);
     if (adaptWave && depth > AdaptRing) depth = AdaptRing;
+    if (tiled && (uint64_t)cols * (uint64_t)rows >= HeavyStripPixels) depth = MIN(depth, 2u);
     id<MTLCommandBuffer> ringCb[StripRing] = {};
     MTLRegion ringTile[StripRing] = {};
     NSUInteger head = 0, pending = 0;

@@ -186,10 +186,12 @@ static bool ensure_full_scratch(BsTrace *frame, BsSharedTex *plate, uint32_t w, 
     return true;
 }
 
-static bool encode_atrous(id<MTLCommandBuffer> cb, const BsTrace *frame,
-                          unsigned passes, bool temporal, id<MTLTexture> finalDst,
-                          BsTraceRegion localRoi, simd_uint2 origin,
-                          uint32_t fullW, uint32_t fullH, char *err, size_t cap) {
+static id<MTLCommandBuffer> encode_atrous(id<MTLCommandBuffer> cb, const BsTrace *frame,
+                                          unsigned passes, bool temporal, id<MTLTexture> finalDst,
+                                          BsTraceRegion localRoi, simd_uint2 origin,
+                                          uint32_t fullW, uint32_t fullH,
+                                          bool splitPasses, bool flushLast,
+                                          char *err, size_t cap) {
     const float *c = frame->camera;
     const bool hasFront = c[BS_CAM_SPLIT_GLASS] > 0 || c[BS_CAM_GPU_SUN_INDEX] > 0;
     float slope = c[BS_CAM_CLOSE_TAN_HALF_FOV] > 0
@@ -206,7 +208,7 @@ static bool encode_atrous(id<MTLCommandBuffer> cb, const BsTrace *frame,
 
     for (unsigned j = 0; j < passes; ++j) {
         id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "Scene3D atrous", err, cap);
-        if (!ce) return false;
+        if (!ce) return nil;
         const bool last = j + 1u == passes;
         [ce setComputePipelineState:filter];
         [ce setTexture:(temporal && j == 0) ? features.diffuse : radiance[j % 2] atIndex:0];
@@ -231,9 +233,18 @@ static bool encode_atrous(id<MTLCommandBuffer> cb, const BsTrace *frame,
             (float)origin.x, (float)origin.y, (float)(fullW - 1u), (float)(fullH - 1u),
         };
         [ce setBytes:tuning length:sizeof(tuning) atIndex:0];
-        if (!bs_metal_dispatch(ce, localRoi.w, localRoi.h)) return false;
+        if (!bs_metal_dispatch(ce, localRoi.w, localRoi.h)) return nil;
+        if (splitPasses && (!last || flushLast)) {
+            if (!bs_metal_finish(cb, "Scene3D atrous", err, cap) || !strip_verify_pending(err, cap)) {
+                strip_clear_pending();
+                bs_trace_spheres_invalidate();
+                return nil;
+            }
+            cb = [bs_metal_queue() commandBuffer];
+            if (!cb) { bs_err_set(err, cap, "Scene3D command buffer unavailable"); return nil; }
+        }
     }
-    return true;
+    return cb;
 }
 
 static void band_copy_rows(id<MTLBlitCommandEncoder> blit, id<MTLTexture> src, uint32_t srcY,
@@ -321,8 +332,8 @@ static id<MTLCommandBuffer> run_trace_bands(id<MTLCommandBuffer> cb, Accel tree,
         if (passes > 0u) {
             bandOut = radiance[passes % 2u];
             const BsTraceRegion localRoi = { 0u, 0u, roi.w, bh };
-            if (!encode_atrous(cb, frame, passes, false, bandOut, localRoi, origin, w, h, err, cap))
-                return nil;
+            cb = encode_atrous(cb, frame, passes, false, bandOut, localRoi, origin, w, h, false, false, err, cap);
+            if (!cb) return nil;
         }
 
         const uint32_t coreOffY = cy0 - by0, coreH = cy1 - cy0;
