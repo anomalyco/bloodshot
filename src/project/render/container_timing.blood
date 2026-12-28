@@ -63,26 +63,74 @@ priv fn ms_overshoots_boundary(d_ms: i64, rate: Rational) -> bool {
     rat_lt(overshoot, one_ms)
 }
 
-/// Detect MP4/MOV (or other non-Matroska) clips whose packet PTS were quantized to
+/// Presentation-order prefix checked when classifying remuxed whole-ms CFR streams.
+priv const WHOLE_MS_SAMPLE_LIMIT: u64 = 16u64
+
+/// Ticks per millisecond when `video_time_base` evenly divides 1/1000 s and `rate`
+/// has a non-integer millisecond frame period strictly longer than 2 ms.
+priv fn whole_ms_ticks(video_time_base: str, rate: Rational) -> Option<i64> {
+    if video_time_base.len() == 0 { return .None }
+    let .Some(tb) = proj_rf_rat_parse(video_time_base) else { return .None }
+    if rat_le(tb, rat_zero()) { return .None }
+    let .Some(ms) = proj_rf_rat_new_o(1, 1000) else { return .None }
+    let .Some(half) = proj_rf_rat_new_o(1, 2) else { return .None }
+    let .Some(frame_frac) = proj_rf_rat_mul_o(ms, rate) else { return .None }
+    if !rat_lt(frame_frac, half) { return .None }
+    let .Some(step) = proj_rf_rat_div_o(rat_one(), frame_frac) else { return .None }
+    if step.den == 1 { return .None }
+    let .Some(ticks_r) = proj_rf_rat_div_o(ms, tb) else { return .None }
+    if ticks_r.den != 1 || ticks_r.num < 1 { return .None }
+    .Some(ticks_r.num)
+}
+
+/// True when ascending whole-millisecond PTS offsets (starting at 0) follow a
+/// constant frame rate quantized to 1 ms and at least one offset lands strictly
+/// past an exact `rate` boundary by less than 1 ms.
+///
+/// For any CFR sequence `q(k) = round/floor/ceil(t0 + k * P)` with `d[k] = q(k) - q(0)`,
+/// consecutive steps lie in `{floor(P), ceil(P)}` (`max_step - min_step <= 1`) and
+/// every `d[k]` stays within 1 ms of the chord `k * d[m] / m` (`|d[k]*m - k*d[m]| <= m`),
+/// so variable-frame-rate clips whose timestamps happen to be whole milliseconds are rejected.
+priv fn is_quantized_cfr_ms(sorted_ms: [i64], rate: Rational) -> bool {
+    let n = sorted_ms.len()
+    if n < 2u64 || sorted_ms[0] != 0 { return false }
+    let m = (n - 1u64).to_i64()
+    let span = sorted_ms[n - 1u64]
+    let first_step = sorted_ms[1]
+    if span <= 0 || first_step <= 0 { return false }
+    let min_step = first_step
+    let max_step = first_step
+    let any_overshoot = false
+    for i in 1u64..n {
+        let d = sorted_ms[i]
+        let step = try { d.checked_sub(sorted_ms[i - 1u64])? } catch { std.Overflow {} => return false }
+        if step <= 0 { return false }
+        if step < min_step { min_step = step }
+        if step > max_step { max_step = step }
+        if max_step - min_step > 1 { return false }
+        let lhs = try { d.checked_mul(m)? } catch { std.Overflow {} => return false }
+        let rhs = try { i.to_i64().checked_mul(span)? } catch { std.Overflow {} => return false }
+        let err = try { lhs.checked_sub(rhs)? } catch { std.Overflow {} => return false }
+        if err > m || err < -m { return false }
+        if !any_overshoot && ms_overshoots_boundary(d, rate) {
+            any_overshoot = true
+        }
+    }
+    any_overshoot
+}
+
+/// Detect MP4/MOV (or other non-Matroska) CFR clips whose packet PTS were quantized to
 /// whole milliseconds before remuxing into a finer timescale such as 1/16000 or 1/90000.
 priv fn has_whole_ms_pts(item: ProjMediaMetadata, rate: Rational) -> bool
     needs { std.sys.Process } {
-    if item.video_time_base.len() == 0 || item.path.len() == 0 { return false }
-    let .Some(tb) = proj_rf_rat_parse(item.video_time_base) else { return false }
-    if rat_le(tb, rat_zero()) { return false }
-    let .Some(ms) = proj_rf_rat_new_o(1, 1000) else { return false }
-    let .Some(half) = proj_rf_rat_new_o(1, 2) else { return false }
-    let .Some(frame_frac) = proj_rf_rat_mul_o(ms, rate) else { return false }
-    if !rat_lt(frame_frac, half) { return false }
-    let .Some(step) = proj_rf_rat_div_o(rat_one(), frame_frac) else { return false }
-    if step.den == 1 { return false }
-    let .Some(ticks_r) = proj_rf_rat_div_o(ms, tb) else { return false }
-    if ticks_r.den != 1 || ticks_r.num < 1 { return false }
-    let ms_ticks = ticks_r.num
+    if item.path.len() == 0 { return false }
+    let .Some(ms_ticks) = whole_ms_ticks(item.video_time_base, rate) else { return false }
+    // Read up to 32 decode-order packets so B-frame reordering (up to 16 frames)
+    // cannot leave a gap inside the first 16 presentation-order timestamps.
     let cmd = std.sys.command("ffprobe")
     cmd.args = [
         "-v", "error", "-protocol_whitelist", "file", "-nofind_stream_info",
-        "-select_streams", "v:0", "-read_intervals", "%+#16",
+        "-select_streams", "v:0", "-read_intervals", "%+#32",
         "-show_entries", "packet=pts", "-of", "json", item.path.clone(),
     ]
     cmd.timeout_ns = 10_000_000_000u64
@@ -96,23 +144,22 @@ priv fn has_whole_ms_pts(item: ProjMediaMetadata, rate: Rational) -> bool
     let .Arr(packets) = (pjson_get(data, "packets") ?? PJson.Null) else { return false }
     if packets.len() < 2u64 { return false }
     let stamps: Vec<i64> = Vec.with_capacity(packets.len())
-    let min_pts: i64 = 0
     for i in 0..packets.len() {
         let .Some(pts) = proj_pm_json_int(pjson_get(packets[i], "pts") ?? PJson.Null) else {
             return false
         }
-        if i == 0 || pts < min_pts { min_pts = pts }
         stamps.push(pts)
     }
-    let any_overshoot = false
-    for pts in stamps {
-        let delta = try { pts.checked_sub(min_pts)? } catch { std.Overflow {} => return false }
+    stamps.sort()
+    let limit = if stamps.len() < WHOLE_MS_SAMPLE_LIMIT { stamps.len() } else { WHOLE_MS_SAMPLE_LIMIT }
+    let min_pts = stamps[0]
+    let deltas_ms: Vec<i64> = Vec.with_capacity(limit)
+    for i in 0..limit {
+        let delta = try { stamps[i].checked_sub(min_pts)? } catch { std.Overflow {} => return false }
         if delta % ms_ticks != 0 { return false }
-        if !any_overshoot && ms_overshoots_boundary(delta / ms_ticks, rate) {
-            any_overshoot = true
-        }
+        deltas_ms.push(delta / ms_ticks)
     }
-    any_overshoot
+    is_quantized_cfr_ms(deltas_ms.view_of(), rate)
 }
 
 /// Shared source-time PTS bias for both FFmpeg and native playback of coarse or
