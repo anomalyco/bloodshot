@@ -1,0 +1,206 @@
+/// Per-step convergence and clearance receipt (`AvbdStepReport`), telemetry
+/// collection, and Peirce (1930) fold-resolution subdivision advisor for
+/// `AvbdWorld`.
+///
+/// The residual correction-speed stopping criterion (`max |dx| / h <= speed_tol`),
+/// step-report shape, and area-weighted median bending-length subdivision rule
+/// (`1.25 * c` target; `1.3x` resolves folds, `2.4x` misses them) are adapted from
+/// `cloth/src/solver.cpp`, `cloth/include/physika_cloth.h`, and `cloth/src/api.cpp`
+/// in `voyager-so/physika` `cloth/` (commit `8afe8689`, dual-licensed
+/// MIT OR Apache-2.0; MIT elected, Copyright (c) 2026 Nullframe, Inc.), using
+/// Peirce's (1930) bending length `c = cbrt(B / (rho * |g|))`.
+namespace bloodshot
+
+/// Target ratio of effective cell edge length `sqrt(2 * area)` to Peirce bending
+/// length `c` (so `1.3 * c` rounds to `0` cuts and `2.4 * c` rounds to `1` cut).
+priv const PEIRCE_CELL_TARGET: f64 = 1.25
+/// Upper bound on recommended uniform subdivision cuts (`4^6 = 4096x` triangles).
+priv const MAX_CLOTH_SUBDIV_CUTS: u32 = 6u32
+
+/// Compact convergence, clearance, and stretch receipt from the most recent
+/// `AvbdWorld.step` call (24 bytes, `Copy`).
+@derive(Copy)
+pub struct AvbdStepReport {
+    /// Substeps executed during the step (`0` when `dt <= 0` or non-finite).
+    pub substeps: u32 = 0u32
+    /// Total primal-dual Gauss-Seidel iterations executed across all substeps.
+    pub iters: u32 = 0u32
+    /// Peak final-iteration vertex correction speed `|dx| / h` (m/s) across
+    /// substeps (uses the unclamped Newton step when a vertex was clamped by
+    /// `max_step` or the OGC trust region).
+    pub max_corr_mps: f32 = 0.0
+    /// Smallest signed surface gap (m) across solid colliders and active
+    /// self-contacts at the end of the step (negative indicates penetration;
+    /// `+inf` when no collider or self-contact was present).
+    pub min_gap: f32 = std.f32.INFINITY
+    /// Largest edge stretch ratio `len / rest_len` across mesh edges (`1.0` at
+    /// rest; `0.0` when the world has no valid edges).
+    pub max_stretch: f32 = 0.0
+    /// True when `AvbdConfig.speed_tol > 0` and at least one substep exhausted
+    /// `iterations` above `speed_tol` or while still clamped by `max_step` /
+    /// the OGC trust region (or after a non-finite vertex block).
+    pub unsolved: bool = false
+}
+
+/// Return the convergence and clearance receipt from the most recent `step`.
+pub fn AvbdWorld.last_report(w: AvbdWorld) -> AvbdStepReport {
+    w.last_report
+}
+
+/// Recommend uniform midpoint subdivision cuts (`0` when already fine enough,
+/// capped at `6`) so `mesh` can resolve `mat`'s gravity-driven folds.
+///
+/// Compares the area-weighted median effective cell edge `sqrt(2 * area)`
+/// against Peirce's (1930) bending length `c = cbrt(B / (rho * |g|))`, where
+/// `B = 1 / mat.bend_compliance`. Cells around `1.3 * c` return `0`; cells
+/// around `2.4 * c` return `1`. Returns `0` for empty, degenerate,
+/// zero-gravity, zero-density, or zero/infinite-bending-rigidity inputs.
+pub fn recommend_cloth_subdivisions(mesh: Mesh3D, mat: ClothMaterial, gravity: f32) -> u32 {
+    let g = std.f64.abs(gravity.to_f64())
+    let rho = mat.density.to_f64()
+    let bend_c = mat.bend_compliance.to_f64()
+    if !(g > 0.0) || !std.f64.is_finite(g) { return 0u32 }
+    if !(rho > 0.0) || !std.f64.is_finite(rho) { return 0u32 }
+    if !(bend_c > 0.0) || !std.f64.is_finite(bend_c) { return 0u32 }
+    let bend_b = 1.0 / bend_c
+    let weight = rho * g
+    if !(bend_b > 0.0) || !std.f64.is_finite(bend_b) || !(weight > 0.0) || !std.f64.is_finite(weight) {
+        return 0u32
+    }
+    let bend_len = std.f64.cbrt(bend_b / weight)
+    if !(bend_len > 0.0) || !std.f64.is_finite(bend_len) { return 0u32 }
+
+    let np = mesh.positions.len()
+    let nt = mesh.indices.len() / 3
+    if np < 3 || nt == 0 { return 0u32 }
+
+    // With a single material, `log2(sqrt(2 * area) / (1.25 * bend_len))` is
+    // strictly increasing in `area`, so sorting triangle areas yields the exact
+    // area-weighted median cell size.
+    let areas: Vec<f64> = Vec.with_capacity<f64>(nt)
+    let total_area: f64 = 0.0
+    for ti in 0..nt {
+        let base = ti * 3
+        let ia = mesh.indices[base].to_u64()
+        let ib = mesh.indices[base + 1].to_u64()
+        let ic = mesh.indices[base + 2].to_u64()
+        if ia >= np || ib >= np || ic >= np { continue }
+        let (pa, pb, pc) = (mesh.positions[ia], mesh.positions[ib], mesh.positions[ic])
+        if !vector_finite(pa) || !vector_finite(pb) || !vector_finite(pc) { continue }
+        let a0 = f64vec_from_v3(pa)
+        let cr = f64vec_from_v3(pb).sub(a0).cross(f64vec_from_v3(pc).sub(a0))
+        let area = 0.5 * f64vec_len(cr)
+        if area > 0.0 && std.f64.is_finite(area) {
+            areas.push(area)
+            total_area += area
+        }
+    }
+    if areas.is_empty() || !(total_area > 0.0) || !std.f64.is_finite(total_area) {
+        return 0u32
+    }
+    areas.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let half = 0.5 * total_area
+    let accum: f64 = 0.0
+    let med_area = areas[areas.len() - 1]
+    for i in 0..areas.len() {
+        accum += areas[i]
+        if accum >= half {
+            med_area = areas[i]
+            break
+        }
+    }
+    let ratio = std.f64.sqrt(2.0 * med_area) / (PEIRCE_CELL_TARGET * bend_len)
+    if !(ratio > 1.0) || !std.f64.is_finite(ratio) { return 0u32 }
+    let cuts = std.f64.round(std.f64.log2(ratio))
+    if !(cuts >= 1.0) || !std.f64.is_finite(cuts) { return 0u32 }
+    if cuts >= MAX_CLOTH_SUBDIV_CUTS.to_f64() { MAX_CLOTH_SUBDIV_CUTS } else { cuts.to_u32() }
+}
+
+priv fn measure_avbd_max_stretch(w: AvbdWorld) -> f32 {
+    let best: f64 = 0.0
+    for i in 0..w.edges.len() {
+        let e = w.edges[i]
+        if !(e.rest_len > 1.0e-18) || !std.f64.is_finite(e.rest_len) { continue }
+        let ratio = f64vec_len(w.pos[e.b.to_u64()].sub(w.pos[e.a.to_u64()])) / e.rest_len
+        if ratio > best && std.f64.is_finite(ratio) { best = ratio }
+    }
+    best.to_f32()
+}
+
+priv fn measure_avbd_min_gap(w: AvbdWorld, sc: AvbdScratch) -> f32 {
+    let best: f64 = 0.0
+    let seen = false
+    let nc = sc.frames.len()
+    for ci in 0..nc {
+        let f = sc.frames[ci]
+        for i in 0..w.pos.len() {
+            let (d, _) = solid_frame_sdf(f, w.pos[i])
+            let gap = d - w.radius[i]
+            if std.f64.is_finite(gap) && (!seen || gap < best) {
+                best = gap
+                seen = true
+            }
+        }
+    }
+    for k in 0..sc.tri_contacts.len() {
+        let tc = sc.tri_contacts[k]
+        let (ia, ib, ic) = (tc.a.to_u64(), tc.b.to_u64(), tc.c.to_u64())
+        let ci = tc.ci.to_u64()
+        let (ba, bb, bc) = eval_tri_contact_bary(sc.frames[ci], tc, w.pos[ia], w.pos[ib], w.pos[ic])
+        let p = f64vec_add_scaled(f64vec_add_scaled(w.pos[ia].scaled(ba), w.pos[ib], bb), w.pos[ic], bc)
+        let (d, _) = solid_frame_sdf(sc.frames[ci], p)
+        let gap = d - tc.radius
+        if std.f64.is_finite(gap) && (!seen || gap < best) {
+            best = gap
+            seen = true
+        }
+    }
+    if w.cfg.self_collision {
+        for si in 0..sc.self_contacts.len() {
+            let c = sc.self_contacts[si]
+            let gap = eval_self_diff(c, w.pos.view_of()).dot(sc.self_normals[si]) - c.h_sep.to_f64()
+            if std.f64.is_finite(gap) && (!seen || gap < best) {
+                best = gap
+                seen = true
+            }
+        }
+    }
+    if seen { best.to_f32() } else { std.f32.INFINITY }
+}
+
+priv fn build_avbd_step_report(
+    w: AvbdWorld, sc: AvbdScratch,
+    substeps: u32, iters: u32, max_corr_mps: f64, unsolved: bool,
+) -> AvbdStepReport {
+    AvbdStepReport {
+        substeps,
+        iters,
+        max_corr_mps: if std.f64.is_finite(max_corr_mps) { max_corr_mps.to_f32() } else { std.f32.INFINITY },
+        min_gap: measure_avbd_min_gap(w, sc),
+        max_stretch: measure_avbd_max_stretch(w),
+        unsolved,
+    }
+}
+
+priv fn collect_avbd_stats(w: AvbdWorld, substeps: u32, solid_contacts: u32, self_contacts: u32) -> XpbdStats {
+    let max_speed: f64 = 0.0
+    for i in 0..w.vel.len() {
+        let s = f64vec_len(w.vel[i])
+        if s > max_speed && std.f64.is_finite(s) { max_speed = s }
+    }
+    let max_strain: f64 = 0.0
+    for i in 0..w.edges.len() {
+        if !w.edge_is_yarn[i] { continue }
+        let e = w.edges[i]
+        let st = (f64vec_len(w.pos[e.b.to_u64()].sub(w.pos[e.a.to_u64()])) - e.rest_len) / e.rest_len
+        if st > max_strain && std.f64.is_finite(st) { max_strain = st }
+    }
+    XpbdStats {
+        particle_count: w.pos.len(), triangle_count: w.tris.len(),
+        substeps, solid_contacts, self_contacts,
+        tear_count: 0u32, step_tears: 0u32, inverted_tets: 0u32,
+        max_speed: max_speed.to_f32(), max_strain: max_strain.to_f32(), time_s: w.time_s.to_f32(),
+    }
+}
