@@ -95,7 +95,7 @@ Summary of the core rules (full guides live in `skills/bloodshot/references/`).
 - **Groups move as layers.** Wrap moving/fading groups in `Stage.layer_begin` .. `layer_end`
   (up to `LAYER_MAX` = 64 flat layers; 8 linear stack slots).
 - **Audio.** Keep silence silent by default — never inject `add_studio_bed` or synthetic room-tone
-  unless explicitly asked (`MixGraph.new` defaults `room_tone_dbfs` to `-120.0`). Master once to a
+  unless explicitly asked (`MixGraph.new` defaults `room_tone_dbfs` to `.None`). Master once to a
   BS.1770-4 target (`MixGraph` with voice, `audio.sfx.Track.master_clean` without); leave ~0.5 dB
   headroom for AAC and never master sparse foley alone to `-16 LUFS` or with single-pass `loudnorm`.
 - **Timing & easing.** Put picture and sound cues on one `BeatGrid`; declare hard cuts in

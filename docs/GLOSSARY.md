@@ -161,7 +161,7 @@ Each naming fork below is locked to a single choice aligned with Blood's style g
 | `farm.Problem`, `frames.Problem`, `transport.Problem`, `PreflightInfo` | `Error`, `PreflightReport` | ✅ Done (`0.1.0`) | `tools/{farm,frames,transport}/` |
 | `PerfError`, `PerformanceError`, `PerformanceFileError`, `PerfCliError` | `character.Error` (with `Error.Kind`), `character.FileError`, `character.CliError` | Planned for `0.2` (not yet renamed) | `src/core/`, `src/character/`, `src/host/` |
 | `edit.EditError`, `shot.ShotError` | `edit.Error`, `shot.Error` (`Assembly.Error` in `0.2`) | ✅ Done (`0.1.0`) | `src/edit/sequence.blood`, `src/scene/assembly/rig.blood` |
-| `ErrorKind`, `LinalgErrorKind`, `RationalErrorKind`, `PuppetErrorKind`, `RigErrorKind` | `Error.Kind`, `LinalgError.Kind`, etc. | Planned for `0.2` (not yet renamed) | `src/core/`, `src/character/rig/` |
+| `ErrorKind`, `LinalgErrorKind`, `RationalErrorKind`, `PuppetErrorKind`, `RigErrorKind` | `Error.Kind`, `LinalgError.Kind`, `RationalError.Kind`, `PuppetError.Kind`, `RigError.Kind` | Partial: `RigError.Kind`, `LinalgError.Kind`, and `RationalError.Kind` migrated; only `PuppetErrorKind` and root `ErrorKind` remain (planned for `0.2`) | `src/core/`, `src/character/rig/` |
 | `color.ColorMatrix`, `gpu.GpuBudget` | `color.Matrix`, `gpu.Budget` | ✅ Done (`0.1.0`) | `src/core/color/primaries.blood`, `src/scene/budget.blood` |
 | `GpuBudget.of_frame` | `gpu.Budget.from_frame` | ✅ Done (`0.1.0`) | `src/scene/budget.blood` |
 | `make_dir` | `create_dir` (or `priv`) | ✅ Done (`0.1.0`) | `src/host/measure/measure_cli_args.blood` |
