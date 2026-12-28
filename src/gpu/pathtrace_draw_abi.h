@@ -47,6 +47,15 @@ enum {
     BS_SPAN_COUNT_MASK = (BS_SPAN_GROOM - 1u),
 };
 
+// Per-mesh limits for Patch3D (sampled_instance) and DynamicMesh3D.
+// Mirrored in src/geometry/mesh/patch3d.blood (DYN_MESH_MAX_*).
+enum {
+    BS_DYN_MESH_MAX_VERTS = 2097152u,
+    BS_DYN_MESH_MAX_TRIS = 4194304u,
+    BS_DYN_MESH_MAX_INDICES = 12582912u,
+    BS_DYN_MESH_MAX_PER_FRAME = 256u,
+};
+
 // Slot 78 (row 19 / lamp.z) holds diffuse_transmission in [0, 1] on ordinary
 // instances. Because subsurface cannot combine with diffuse_transmission,
 // negative values in [-2.9, -1.1] encode opt-in 3D Random-Walk SSS as
@@ -301,4 +310,8 @@ _Static_assert((BS_SPAN_GROOM & BS_SPAN_PAINT) == 0u &&
                (BS_SPAN_PAINT & BS_SPAN_COUNT_MASK) == 0u &&
                (BS_SPAN_MOVING & BS_SPAN_COUNT_MASK) == 0u,
                "span tag bits and count mask must be pairwise disjoint");
+_Static_assert(BS_DYN_MESH_MAX_INDICES == BS_DYN_MESH_MAX_TRIS * 3u,
+               "BS_DYN_MESH_MAX_INDICES must equal 3 * BS_DYN_MESH_MAX_TRIS");
+_Static_assert(BS_DYN_MESH_MAX_VERTS <= BS_SPAN_COUNT_MASK,
+               "BS_DYN_MESH_MAX_VERTS must fit in BS_SPAN_COUNT_MASK");
 #endif

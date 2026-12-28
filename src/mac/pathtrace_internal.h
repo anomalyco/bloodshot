@@ -358,10 +358,10 @@ static inline bool bs_trace_err(char *err, size_t cap, const char *msg) {
 // One held pose (legacy final-mesh Patch3D) or a BsPatchMultiTag record stream
 // of 1-pose/2-pose DynamicMesh3D updates; consumed before bs_trace_prepare returns.
 enum {
-    BsDynMaxVerts = 2097152u,
-    BsDynMaxTris = 4194304u,
-    BsDynMaxIndices = 12582912u,
-    BsDynMaxPerFrame = 256u,
+    BsDynMaxVerts = BS_DYN_MESH_MAX_VERTS,
+    BsDynMaxTris = BS_DYN_MESH_MAX_TRIS,
+    BsDynMaxIndices = BS_DYN_MESH_MAX_INDICES,
+    BsDynMaxPerFrame = BS_DYN_MESH_MAX_PER_FRAME,
     BsPatchWindowTag = 0xFFFFFFFDu,
     BsPatchWindowMagic = 0x424D5731u,
     BsPatchMultiTag = 0xFFFFFFFEu,

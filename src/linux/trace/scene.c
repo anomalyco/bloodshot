@@ -43,9 +43,13 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
   if (cut>=nv) return "invalid Scene3D final mesh";
   const float *tail=pose ? pose->data : in.v+cut;
   bool disjoint=8ull*bank_vertices(s[ns-3])==nv-cut;
-  if (pose && ((s[ns-3]&(MotionBit|PaintBit|GroomBit)) || !tail || last!=pose->mesh ||
-               pose->n!=nv-cut || pose->n>256*8 || s[ns-1]>512*3))
-    return "sampled pose must replace the entire final mesh";
+  if (pose) {
+    if ((s[ns-3]&(MotionBit|PaintBit|GroomBit)) || !tail || last!=pose->mesh ||
+        pose->n!=nv-cut || !disjoint)
+      return "sampled pose must replace the entire final mesh";
+    if (pose->n>8ull*BS_DYN_MESH_MAX_VERTS || s[ns-1]>BS_DYN_MESH_MAX_INDICES)
+      return "sampled pose exceeds vertex or triangle limit";
+  }
   bool same=b->nv==nv && b->ni==ni && b->ns==ns && !memcmp(b->spans,s,4ull*ns) &&
             !memcmp(b->indices,in.i,4ull*ni) && !memcmp(b->vertices,in.v,4*cut);
   if (disjoint) for (size_t k=0;k<ns-4;k+=4) {

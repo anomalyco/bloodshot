@@ -155,8 +155,9 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   }
   return NULL;
 }
-// A sampled mesh has at most 512 triangles. Leave enough room for
-// its SAH to split differently on every tap, not another static bank.
+// For a small final mesh (<= 512 triangles), leave enough room for a sampled
+// pose's SAH to split differently on every tap without reallocating. Larger
+// final meshes grow via the capacity check in hierarchy().
 static size_t with_slack(size_t size,size_t extra,bool paged) {
   size_t limit=paged ? (size_t)PageWidth*MaxPages*16 : BS_STORAGE_LIMIT;
   return size<=limit-extra ? size+extra : limit;
