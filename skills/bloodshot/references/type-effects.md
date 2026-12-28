@@ -66,5 +66,5 @@ line.draw_with(mut stage, spot) { i, n =>
 - For multi-layer heroes like `Odometer`, prefer `HalationPass.adjust` (on `CanvasSpec.deep: true`)
   over `draw_halated` so the wheel triangles are emitted once and the aperture mask stays strictly
   before halation.
-- `FaceTable.type_line` honors the caller's `loose` argument: pass `0.0` for static tracked labels
+- `FaceTable.type_line` honors `StyledTextSpec.loose`: keep `0.0` for static tracked labels
   so they do not consume `STAGE_MAX_GLIDES` (96) slots.
