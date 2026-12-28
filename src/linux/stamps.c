@@ -406,7 +406,12 @@ uint64_t bloodshot_shader_apply_slice(uint8_t *data, uint64_t n, uint32_t w,
 uint64_t bs_stamps(uint8_t *data,uint64_t n,uint32_t w,uint32_t h,float scale,
                    const float *rect,uint64_t nr,uint32_t count,const float *plate) {
   diagnostic[0]=0;
-  if (!data || !w || !h || w > 8192 || h > 8192 || n < 4ull * w * h ||
+  if (w > 8192 || h > 8192) {
+    bs_err_set(diagnostic, sizeof diagnostic,
+               "ShaderStamp frame dimensions exceed 8192");
+    return 0;
+  }
+  if (!data || !w || !h || n < 4ull * w * h ||
       count > 256 || nr < 16ull * count || (!rect && count))
     return 0;
   if (!(scale > 0) || !isfinite(scale)) {
