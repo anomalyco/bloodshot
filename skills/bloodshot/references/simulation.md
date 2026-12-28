@@ -71,7 +71,7 @@ The [simulation folders](../../../src/sim/) group the reusable solvers (with vis
 | Tailored cloth | [drape3d](../../../src/sim/drape3d.blood) `Mesh3D.drape` · [fabric tests](../../../src/sim/drape3d_tests.blood) |
 | Silk and other woven cloth | [weave](../../../src/sim/xpbd/weave.blood) `XpbdWorld.add_woven_mesh` · [tailoring](../../../src/sim/xpbd/tailoring.blood) `Mesh3D.tailored_cloth` / `XpbdWorld.weight_hem` / `add_cloth_isotropic` · [wrinkles](../../../src/sim/xpbd/wrinkles.blood) `ClothWrinkles.fold` · [fray](../../../src/sim/xpbd/fray.blood) `XpbdWorld.tear_edges` / `fray_mesh` |
 | Rough breaks in concrete and stone | [spall](../../../src/sim/fracture/spall.blood) `VoronoiFracture.spall_all` |
-| Sand that slides and piles up | [sand_slope](../../../src/sim/sand_slope.blood) `SandSlope.step` · [sand_ripples](../../../src/sim/sand_ripples.blood) `wind_ripples` |
+| Sand that slides and piles up | [sand_slope](../../../src/sim/sand/slope.blood) `SandSlope.step` · [sand_ripples](../../../src/sim/sand/ripples.blood) `wind_ripples` |
 | Billowing dust | [puff_jet](../../../src/sim/particles/puff_jet.blood) `PuffJet.at` · [billow](../../../src/sim/particles/billow.blood) `bake_billows` · [volume](../../../src/sim/particles/volume.blood) `Volume.bake` |
 | Cold demolition dust | [dust](../../../src/sim/pyro/dust.blood) `DustSim.step` · [dust_export](../../../src/sim/pyro/dust_export.blood) `DustSim.export` |
 | Solid halves, brittle shell, broken rock | [hemispheres](../../../src/sim/fracture/hemispheres.blood) `SplitSphere3D` · [shell3d](../../../src/sim/fracture/shell3d.blood) `Geometry3D.shell` · [stone3d](../../../src/sim/fracture/stone3d.blood) `Mesh3D.stone` |
