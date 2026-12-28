@@ -288,6 +288,37 @@ static void project(Plane a, Pixel *tmp, const float *p) {
 #include "fx_glow.h"
 #include "fx_wrap.h"
 #include "fx_surface.h"
+typedef struct {
+  Pixel *dst;
+  const Pixel *src;
+  int w, sw, pad;
+} ShadowPadJob;
+static void shadow_pad_row(void *ctx, unsigned yi) {
+  const ShadowPadJob *j = ctx;
+  memcpy(j->dst + (size_t)((int)yi + j->pad) * j->sw + j->pad,
+         j->src + (size_t)yi * j->w, (size_t)j->w * sizeof(Pixel));
+}
+typedef struct {
+  Plane a, shadow;
+  int pad;
+  float dx, dy, opacity;
+  Pixel tint;
+  bool shadow_only;
+} ShadowCompJob;
+static void shadow_comp_row(void *ctx, unsigned yi) {
+  const ShadowCompJob *j = ctx;
+  const int y = (int)yi, w = j->a.w, pad = j->pad;
+  const Plane shadow = j->shadow;
+  const float dx = j->dx, sy = (float)(pad + y) - j->dy, opacity = j->opacity;
+  const Pixel tint = j->tint;
+  const bool shadow_only = j->shadow_only;
+  Pixel *restrict row = j->a.v + (size_t)y * w;
+  for (int x = 0; x < w; x++) {
+    Pixel fg = shadow_only ? (Pixel){0} : row[x];
+    float alpha = bilinear(shadow, (float)(pad + x) - dx, sy).a * opacity;
+    row[x] = fg + tint * alpha * (1 - fg.a);
+  }
+}
 static bool apply(Plane a, Pixel *tmp, const float *p, float amount, const FxInputs *inputs) {
   if (p[0]==18) return surface_warp(a,tmp,p,inputs);
   if (p[0]==10) return layer_glow(a,tmp,p,amount);
@@ -316,20 +347,33 @@ static bool apply(Plane a, Pixel *tmp, const float *p, float amount, const FxInp
     // Keep the filter halo outside the viewport until after the shift.
     int pad = ceilf(1.5f * p[1]) + ceilf(p[2]) + 1;
     int sw = a.w + 2 * pad, sh = a.h + 2 * pad;
-    Pixel *copy = calloc(2ull * sw * sh, sizeof(Pixel));
+    size_t sn = (size_t)sw * (size_t)sh;
+    float sigma = p[1] * .5f;
+    bool do_spread = p[2] != 0.f, do_blur = sigma > .0001f;
+    Pixel *copy = calloc((do_spread || do_blur ? 2u : 1u) * sn, sizeof(Pixel));
     if (!copy)
       return false;
-    for (int y = 0; y < a.h; y++)
-      memcpy(copy + (y + pad) * sw + pad, a.v + y * a.w, a.w * sizeof(Pixel));
+    bool par = (uint64_t)a.w * (uint64_t)a.h >= 32768u;
+    ShadowPadJob pj = {copy, a.v, a.w, sw, pad};
+    if (par) bs_rows((unsigned)a.h, shadow_pad_row, &pj);
+    else for (unsigned y = 0; y < (unsigned)a.h; y++)
+      shadow_pad_row(&pj, y);
     Plane shadow = {copy, sw, sh};
-    matte(shadow, copy + sw * sh, -p[2], 0, 0);
-    blur(shadow, copy + sw * sh, p[1] * .5f, false);
-    for (int i = 0; i < n; i++) {
-      Pixel fg = p[9] ? (Pixel){0} : a.v[i];
-      float alpha =
-          bilinear(shadow, pad + i % a.w - p[3], pad + i / a.w - p[4]).a * p[8];
-      a.v[i] = fg + (Pixel){p[5], p[6], p[7], 1} * alpha * (1 - fg.a);
+    Pixel *scratch = (do_spread || do_blur) ? copy + sn : NULL;
+    if (do_spread) {
+      Pixel *out = matte_into(shadow, scratch, -p[2], 0, 0);
+      if (out != shadow.v) {
+        scratch = shadow.v;
+        shadow.v = out;
+      }
     }
+    if (do_blur)
+      blur(shadow, scratch, sigma, false);
+    ShadowCompJob cj = {a, shadow, pad, p[3], p[4], p[8],
+                        (Pixel){p[5], p[6], p[7], 1}, p[9] != 0.f};
+    if (par) bs_rows((unsigned)a.h, shadow_comp_row, &cj);
+    else for (unsigned y = 0; y < (unsigned)a.h; y++)
+      shadow_comp_row(&cj, y);
     free(copy);
     return true;
   }
