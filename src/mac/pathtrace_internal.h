@@ -340,6 +340,8 @@ typedef struct {
     NSArray<BsAccel> *meshes;
     NSData *meshMeta, *ranges;
     uint64_t gen;
+    // Increments only on bank replace, growth, or drop; never on in-place non-groom edits.
+    uint64_t groomGen;
 } BsTraceBank;
 BsTraceBank bs_trace_bank(void);
 void bs_trace_tlas_invalidate(void);

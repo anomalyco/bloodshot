@@ -15,10 +15,10 @@ typedef BsObject Object;
 static id<MTLBuffer> vertices, indices;
 static NSArray<Accel> *meshes;
 static NSData *ranges, *slots, *meshMeta, *posedMask;
-static uint64_t geomGen;
+static uint64_t geomGen, groomGen;
 
 BsTraceBank bs_trace_bank(void) {
-    return (BsTraceBank){ .vertices = vertices, .indices = indices, .meshes = meshes, .meshMeta = meshMeta, .ranges = ranges, .gen = geomGen };
+    return (BsTraceBank){ .vertices = vertices, .indices = indices, .meshes = meshes, .meshMeta = meshMeta, .ranges = ranges, .gen = geomGen, .groomGen = groomGen };
 }
 
 NSData *bs_trace_bank_slots(void) { return slots; }
@@ -44,6 +44,7 @@ static void drop_bank_and_stamp(uint64_t stamp) {
     slots = nil;
     meshMeta = nil;
     posedMask = nil;
+    ++groomGen;
     bs_groom_forget();
     for (int j = 0; j < BsDynSlotCap; ++j)
         if (g_dyn[j].used && g_dyn[j].stamp == stamp) dyn_clear(&g_dyn[j]);
@@ -247,7 +248,9 @@ static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUIntege
     bs_history_forget();
     bs_fire_forget();
     ++geomGen;
+    ++groomGen;
     bs_trace_tlas_invalidate();
+    bs_groom_forget();
     slots = ids;
     vertices = vb;
     indices = ib;

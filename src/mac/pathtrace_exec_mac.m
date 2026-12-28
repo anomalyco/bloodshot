@@ -86,7 +86,7 @@ void bs_trace_tlas_invalidate(void) {
     cachedTlas = nil;
     cachedTlasDescs = nil;
     cachedTlasGroomToken = 0;
-    bs_groom_forget();
+    // Bank replace/drop calls bs_groom_forget(); in-place non-groom edits keep it.
     vertices = nil;
     indices = nil;
     meshes = nil;
