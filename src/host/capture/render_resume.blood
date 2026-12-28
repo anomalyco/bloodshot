@@ -157,7 +157,7 @@ priv fn purge_resume_tmp_files(dir: str) needs { std.sys.Fs } fails { Error } {
     }
     let flavor = std.path.host_flavor()
     for entry in entries {
-        if entry.name.ends_with(".tmp") {
+        if entry.name.ends_with(".tmp") || entry.name.starts_with(STAGE_ENCODE_PREFIX) {
             let p = std.path.join_in(flavor, dir, entry.name)
             std.sys.Fs.remove(p) ?? ()
         }
@@ -316,104 +316,6 @@ priv fn stills_frame_ready(
     false
 }
 
-priv fn png_paeth_predict(a: u8, b: u8, c: u8) -> u8 {
-    let ai = a.to_i32()
-    let bi = b.to_i32()
-    let ci = c.to_i32()
-    let p = ai + bi - ci
-    let pa = (p - ai).abs()
-    let pb = (p - bi).abs()
-    let pc = (p - ci).abs()
-    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
-}
-
-/// Encodes tightly packed BGRA8 pixels as a bit-exact lossless RGBA8 PNG (swapping B and R only,
-/// without altering alpha or premultiplication).
-priv fn encode_bgra_stage_png(w: u32, h: u32, bgra: [u8]) -> Vec<u8> {
-    let total = w.to_u64() * h.to_u64() * 4
-    let rgba: Vec<u8> = Vec.filled(total, 0u8)
-    let pixels = w.to_u64() * h.to_u64()
-    for i in 0..pixels {
-        let off = i * 4
-        rgba[off] = bgra[off + 2]
-        rgba[off + 1] = bgra[off + 1]
-        rgba[off + 2] = bgra[off]
-        rgba[off + 3] = bgra[off + 3]
-    }
-    bloodshot.measure.encode_png_rgba(w, h, rgba.view_of())
-}
-
-/// Decodes a staged 8-bit non-interlaced RGBA PNG into tightly packed BGRA8 bytes in `dst_bgra`,
-/// preserving exact sample values (no color management or alpha premultiplication change).
-priv fn decode_stage_png_bgra(bytes: [u8], w: u32, h: u32, mut dst_bgra: [u8], label: str) fails { Error } {
-    let row_bytes = w.to_u64() * 4
-    let rows = h.to_u64()
-    let total = rows * row_bytes
-    if dst_bgra.len() < total {
-        fail err(ErrorKind.Io, "resume: destination buffer too small for '$label'")
-    }
-    let idat: Vec<u8> = []
-    if !validate_png_chunks(bytes, w, h, true, true, mut idat) {
-        fail err(ErrorKind.Io, "resume: staged frame '$label' failed PNG integrity check")
-    }
-    let expected = rows * (row_bytes + 1)
-    let raw = try {
-        std.compress.deflate.inflate_zlib(
-            idat.view_of(),
-            std.compress.deflate.Options { max_out: expected + 16 },
-        )?
-    } catch {
-        _deflate_err => fail err(ErrorKind.Io, "resume: failed to inflate staged frame '$label'")
-    }
-    if raw.len() != expected {
-        fail err(ErrorKind.Io, "resume: staged frame '$label' decoded to ${raw.len()} bytes, expected $expected")
-    }
-    let prev: Vec<u8> = Vec.filled(row_bytes, 0u8)
-    let cur: Vec<u8> = Vec.filled(row_bytes, 0u8)
-    for y in 0..rows {
-        let src_off = y * (row_bytes + 1)
-        let filter = raw[src_off]
-        let rstart = src_off + 1
-        if filter == 0u8 {
-            for i in 0..row_bytes { cur[i] = raw[rstart + i] }
-        } else if filter == 1u8 {
-            for i in 0..row_bytes {
-                let a = if i >= 4 { cur[i - 4] } else { 0u8 }
-                cur[i] = raw[rstart + i].wrapping_add(a)
-            }
-        } else if filter == 2u8 {
-            for i in 0..row_bytes {
-                cur[i] = raw[rstart + i].wrapping_add(prev[i])
-            }
-        } else if filter == 3u8 {
-            for i in 0..row_bytes {
-                let a = if i >= 4 { cur[i - 4].to_u32() } else { 0u32 }
-                let b = prev[i].to_u32()
-                cur[i] = raw[rstart + i].wrapping_add(((a + b) >> 1).to_u8())
-            }
-        } else if filter == 4u8 {
-            for i in 0..row_bytes {
-                let a = if i >= 4 { cur[i - 4] } else { 0u8 }
-                let b = prev[i]
-                let c = if i >= 4 { prev[i - 4] } else { 0u8 }
-                cur[i] = raw[rstart + i].wrapping_add(png_paeth_predict(a, b, c))
-            }
-        } else {
-            fail err(ErrorKind.Io, "resume: unsupported PNG filter $filter in '$label'")
-        }
-        let dst_row = y * row_bytes
-        let pixels = w.to_u64()
-        for x in 0..pixels {
-            let p = x * 4
-            dst_bgra[dst_row + p] = cur[p + 2]
-            dst_bgra[dst_row + p + 1] = cur[p + 1]
-            dst_bgra[dst_row + p + 2] = cur[p]
-            dst_bgra[dst_row + p + 3] = cur[p + 3]
-        }
-        for i in 0..row_bytes { prev[i] = cur[i] }
-    }
-}
-
 priv fn collect_missing_resume_frames(
     stage_dir: str, start_frame: u64, end_frame: u64, w: u32, h: u32,
 ) -> (Vec<u64>, u64) needs { std.sys.Fs } {
@@ -436,20 +338,62 @@ priv struct StageRenderCounts {
     priv total_subsamples: u64
 }
 
-priv fn stage_missing_frames<Rig: Painter>(
+/// Reads an already-staged PNG frame from `path`, reusing `prev_bgra` without inflating when the
+/// compressed PNG bytes match `prev_png` identically. Returns `true` when `prev_bgra` was reused.
+priv fn replay_staged_frame(
+    path: str,
+    w: u32,
+    h: u32,
+    total_bytes: u64,
+    mut has_prev: bool,
+    mut prev_png: Vec<u8>,
+    mut prev_bgra: buf<u8>,
+    mut scratch: StagePngScratch,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "resume: cannot read staged frame '$path'")
+    }
+    if has_prev && raw.len() == prev_png.len() && std.bytes.eq(raw.view_of(), prev_png.view_of()) {
+        return true
+    }
+    let dst = std.buf.slice_mut<u8>(mut prev_bgra, 0, total_bytes)
+    decode_stage_png_into(raw.view_of(), w, h, mut scratch, mut dst, path)?
+    prev_png = move raw
+    has_prev = true
+    false
+}
+
+priv fn warn_skipped_scene3d(scene3d: Scene3D, mut warned_bits: u32) needs { std.sys.Stdio } {
+    if std.os.target_os() == 1u8 || warned_bits == SKIP_ALL_METAL_ONLY { return }
+    let newly = scene3d_metal_only_bits(scene3d) & (SKIP_ALL_METAL_ONLY ^ warned_bits)
+    if newly == 0u32 { return }
+    let warns = scene3d_skipped_warnings(newly, std.os.target_os())
+    for wi in 0..warns.len() {
+        std.sys.Stdio.eprintln("bloodshot warning: ${warns[wi]}")
+    }
+    warned_bits = warned_bits | newly
+}
+
+/// Single-pass resumable render: iterates `[start_frame, end_frame)` in order, replaying already
+/// staged PNGs (skipping decode on identical consecutive PNGs) and rendering, atomically staging,
+/// and immediately feeding missing frames to `enc` without re-reading or re-decoding them from
+/// disk. Consecutive byte-identical BGRA8 frames reuse `prev_png` without re-encoding PNG.
+priv fn stream_staged_render<Rig: Painter>(
     scene: Scene<Rig>,
     spec: CanvasSpec,
     blur: BlurConfig,
     shutter_ranges: [ShutterRange],
     stage_dir: str,
+    stage_out: str,
+    audio_sl: [AudioClip],
+    open_opts: RenderOptions,
+    start_frame: u64,
+    end_frame: u64,
     missing: [u64],
-    straight: bool,
-    log_progress: bool,
-    total_count: u64,
     skipped: u64,
     t0: u64,
 ) -> StageRenderCounts needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Stdio, ui.WindowHost, Host, TextHost
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ui.WindowHost, Host, TextHost
 } fails { Error } {
     let vw = spec.logical_w()
     let vh = spec.logical_h()
@@ -463,70 +407,101 @@ priv fn stage_missing_frames<Rig: Painter>(
         sh.close()
     }
 
+    let enc = encoder_open_for(stage_out, spec, audio_sl, open_opts, false)?
+    if open_opts.frame_hashes { std.sys.Stdio.eprintln("frame-format ${enc.pixels}") }
+
     let w = spec.width_px.to_u64().to_u32()
     let h = spec.height_px.to_u64().to_u32()
     let total_bytes = spec.frame_bytes()
+    let total_count = end_frame - start_frame
     let total_frames = total_frames_for(scene.duration_ns, spec.fps)
-    let bgra_buf = std.buf.filled<u8>(total_bytes, 0u8)
+    let straight = open_opts.straight_input
+    let prev_bgra = std.buf.filled<u8>(total_bytes, 0u8)
+    let cur_bgra = std.buf.filled<u8>(total_bytes, 0u8)
+    let hex_buf = std.buf.filled<u8>(if open_opts.frame_hashes { 64u64 } else { 0u64 }, 0u8)
     let alpha_table = std.bytes.Bytes.new()
+    let scratch = new_stage_png_scratch()
     let lx = PostScratch.new()
     let eval = EvalHarness.for_spec(scene.tl, spec)
     let probe = AdaptiveProbe.new(scene.tl, spec)
     let prev_hash: Option<FrameHash> = .None
-    let prev_frame: Option<u64> = .None
+    let prev_rendered: Option<u64> = .None
     let prev_png: Vec<u8> = []
+    let prev_digest: str = ""
+    let has_prev = false
+    let miss_idx: u64 = 0
     let dedup_frames: u64 = 0
     let total_subsamples: u64 = 0
     let warned_skip_bits: u32 = 0u32
     let last_log_ns = t0
     let log_stride = std.num.max<u64>(spec.fps.to_u64(), 30u64)
 
-    for idx in 0..missing.len() {
-        let f = missing[idx]
-        if prev_frame is .Some(pf) {
-            if pf + 1 != f { prev_hash = .None }
-        }
-        let frame_blur = blur_for_frame(blur, shutter_ranges, f)
-        let n_sub = resolve_frame_samples_host(scene, spec, frame_blur, f, total_frames, sh.window, mut probe)
-        let req = FrameRenderSpec { output: spec, frame: f, n_sub, blur: frame_blur, av_handle: 0 }
-        let hit = render_frame_gpu(scene, req, mut sh, mut eval, mut lx, mut prev_hash)?
-        if std.os.target_os() != 1u8 && warned_skip_bits != SKIP_ALL_METAL_ONLY {
-            let newly = scene3d_metal_only_bits(eval.stage.scene3d) & (SKIP_ALL_METAL_ONLY ^ warned_skip_bits)
-            if newly != 0u32 {
-                let warns = scene3d_skipped_warnings(newly, std.os.target_os())
-                for wi in 0..warns.len() {
-                    std.sys.Stdio.eprintln("bloodshot warning: ${warns[wi]}")
+    let failed: Option<Error> = try {
+        for f in start_frame..end_frame {
+            let frame_path = resume_frame_path(stage_dir, f)
+            let is_missing = miss_idx < missing.len() && missing[miss_idx] == f
+            let same_as_prev = false
+            if !is_missing {
+                same_as_prev = replay_staged_frame(
+                    frame_path, w, h, total_bytes, mut has_prev, mut prev_png, mut prev_bgra, mut scratch,
+                )?
+            } else {
+                miss_idx += 1
+                if prev_rendered is .Some(pf) && pf + 1 != f { prev_hash = .None }
+                let frame_blur = blur_for_frame(blur, shutter_ranges, f)
+                let n_sub = resolve_frame_samples_host(scene, spec, frame_blur, f, total_frames, sh.window, mut probe)
+                let req = FrameRenderSpec { output: spec, frame: f, n_sub, blur: frame_blur, av_handle: 0 }
+                let hit = render_frame_gpu(scene, req, mut sh, mut eval, mut lx, mut prev_hash)?
+                warn_skipped_scene3d(eval.stage.scene3d, mut warned_skip_bits)
+                if hit && has_prev && prev_png.len() > 0 {
+                    dedup_frames += 1
+                    same_as_prev = true
+                } else {
+                    total_subsamples += if spec.shutter_deg == 0u16 { 1 } else { n_sub.to_u64() }
+                    let out_sl: [u8] = std.buf.slice_mut<u8>(mut cur_bgra, 0, total_bytes)
+                    canvas_read_into(spec, mut out_sl)?
+                    if straight { straight_bgra(spec.theme, mut alpha_table, mut out_sl)? }
+                    let cur_ro = std.buf.slice<u8>(cur_bgra, 0, total_bytes)
+                    let prev_ro = std.buf.slice<u8>(prev_bgra, 0, total_bytes)
+                    if has_prev && prev_png.len() > 0 && std.bytes.eq(cur_ro, prev_ro) {
+                        same_as_prev = true
+                    } else {
+                        encode_bgra_stage_png_into(w, h, cur_ro, mut scratch, mut prev_png)
+                        std.mem.swap(mut prev_bgra, mut cur_bgra)
+                        has_prev = true
+                    }
                 }
-                warned_skip_bits = warned_skip_bits | newly
+                write_stage_bytes(frame_path, prev_png.view_of())?
+                prev_rendered = .Some(f)
+                if open_opts.log_progress {
+                    let done = skipped + miss_idx
+                    let now = std.sys.Clock.now()
+                    let due = (done % log_stride == 0 && now - last_log_ns >= NS_PER_S) || now - last_log_ns >= 2 * NS_PER_S
+                    if done < total_count && due {
+                        std.sys.Stdio.eprintln(format_render_progress(done, total_count, (now - t0) / NS_PER_MS))
+                        last_log_ns = now
+                    }
+                }
             }
-        }
-        if hit && prev_png.len() > 0 {
-            dedup_frames += 1
-        } else {
-            total_subsamples += if spec.shutter_deg == 0u16 { 1 } else { n_sub.to_u64() }
-            let out_sl: [u8] = std.buf.slice_mut<u8>(mut bgra_buf, 0, total_bytes)
-            canvas_read_into(spec, mut out_sl)?
-            if straight { straight_bgra(spec.theme, mut alpha_table, mut out_sl)? }
-            prev_png = encode_bgra_stage_png(w, h, std.buf.slice<u8>(bgra_buf, 0, total_bytes))
-        }
-        let frame_path = resume_frame_path(stage_dir, f)
-        write_file_via_tmp(frame_path, prev_png)?
-        prev_frame = .Some(f)
-        if log_progress {
-            let done = skipped + idx + 1
-            let now = std.sys.Clock.now()
-            if done < total_count &&
-                ((done % log_stride == 0 && now - last_log_ns >= NS_PER_S) || now - last_log_ns >= 2 * NS_PER_S) {
-                std.sys.Stdio.eprintln(format_render_progress(done, total_count, (now - t0) / NS_PER_MS))
-                last_log_ns = now
+            let bgra_ro = std.buf.slice<u8>(prev_bgra, 0, total_bytes)
+            if open_opts.frame_hashes {
+                emit_resume_frame_hash(f, start_frame, same_as_prev, bgra_ro, mut hex_buf, mut prev_digest)?
             }
+            enc.write_frame(bgra_ro)?
         }
+        .None
+    } catch { e => .Some(e) }
+    if failed is .Some(e) {
+        enc.abort()
+        fail e
     }
+    enc.close()?
     StageRenderCounts { dedup_frames, total_subsamples }
 }
 
+/// Encodes `stage_out` purely from already-staged PNGs without opening a GPU window.
 priv fn encode_staged_frames(
-    out_path: str,
+    stage_out: str,
     stage_dir: str,
     spec: CanvasSpec,
     audio_sl: [AudioClip],
@@ -534,35 +509,26 @@ priv fn encode_staged_frames(
     start_frame: u64,
     end_frame: u64,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Host } fails { Error } {
-    let enc = encoder_open_for(out_path, spec, audio_sl, open_opts, false)?
+    let enc = encoder_open_for(stage_out, spec, audio_sl, open_opts, false)?
     if open_opts.frame_hashes { std.sys.Stdio.eprintln("frame-format ${enc.pixels}") }
     let w = spec.width_px.to_u64().to_u32()
     let h = spec.height_px.to_u64().to_u32()
     let total_bytes = spec.frame_bytes()
-    let bgra_buf = std.buf.filled<u8>(total_bytes, 0u8)
+    let prev_bgra = std.buf.filled<u8>(total_bytes, 0u8)
     let hex_buf = std.buf.filled<u8>(if open_opts.frame_hashes { 64u64 } else { 0u64 }, 0u8)
+    let scratch = new_stage_png_scratch()
+    let prev_png: Vec<u8> = []
     let prev_digest: str = ""
+    let has_prev = false
     let failed: Option<Error> = try {
         for f in start_frame..end_frame {
             let path = resume_frame_path(stage_dir, f)
-            let raw = try { std.sys.Fs.read(path)? } catch {
-                std.sys.IoError { .. } => fail err(ErrorKind.Io, "resume: cannot read staged frame '$path'")
-            }
-            let dst = std.buf.slice_mut<u8>(mut bgra_buf, 0, total_bytes)
-            decode_stage_png_bgra(raw.view_of(), w, h, mut dst, path)?
-            let bgra_ro = std.buf.slice<u8>(bgra_buf, 0, total_bytes)
+            let same_as_prev = replay_staged_frame(
+                path, w, h, total_bytes, mut has_prev, mut prev_png, mut prev_bgra, mut scratch,
+            )?
+            let bgra_ro = std.buf.slice<u8>(prev_bgra, 0, total_bytes)
             if open_opts.frame_hashes {
-                let hex = std.buf.slice_mut<u8>(mut hex_buf, 0, 64)
-                if Host.encoder_sha256(0, bgra_ro, mut hex) == 0 {
-                    fail err(ErrorKind.Encode, "cannot hash encoder input at frame $f")
-                }
-                let digest = std.text.from_utf8_lossy(std.buf.slice<u8>(hex_buf, 0, 64))
-                if f > start_frame && digest == prev_digest {
-                    std.sys.Stdio.eprintln("frame-sha256 $f repeat")
-                } else {
-                    std.sys.Stdio.eprintln("frame-sha256 $f $digest")
-                    prev_digest = digest
-                }
+                emit_resume_frame_hash(f, start_frame, same_as_prev, bgra_ro, mut hex_buf, mut prev_digest)?
             }
             enc.write_frame(bgra_ro)?
         }
@@ -576,7 +542,8 @@ priv fn encode_staged_frames(
 }
 
 /// Renders `[start_frame, end_frame)` through an atomic `<out_path>.resume/` PNG staging directory,
-/// skipping already-complete valid frames, encoding `out_path` once every frame is staged, and
+/// skipping already-complete valid frames, streaming into a staged video inside
+/// `<out_path>.resume/`, atomically publishing `out_path` only after every frame completes, and
 /// removing `<out_path>.resume/` on clean success. Returns `(stats, skipped_frames)`.
 priv fn render_video_resumable<Rig: Painter>(
     scene: Scene<Rig>,
@@ -634,17 +601,21 @@ priv fn render_video_resumable<Rig: Painter>(
     if options.log_progress {
         std.sys.Stdio.eprintln("render: resuming $out_path (${w}x${h} @ ${spec.fps.to_u64()}fps, $skipped/$count staged, ${missing.len()} remaining)")
     }
-    let counts = if missing.len() > 0 {
-        stage_missing_frames(scene, spec, blur, shutter_ranges, stage_dir, missing.view_of(), straight, options.log_progress, count, skipped, t0)?
-    } else {
-        StageRenderCounts { dedup_frames: 0, total_subsamples: 0 }
-    }
-
     let empty_audio: Vec<AudioClip> = []
     let audio_sl = if include_audio { scene.audio.view_of() } else { empty_audio.view_of() }
     let clip_dur_ns = frame_to_ns(count, spec.fps)
     let open_opts = RenderOptions { video_dur_ns: clip_dur_ns, straight_input: straight, ..options }
-    encode_staged_frames(out_path, stage_dir, spec, audio_sl, open_opts, start_frame, end_frame)?
+    let stage_out = std.path.join_in(std.path.host_flavor(), stage_dir, STAGE_ENCODE_PREFIX)
+    let counts = if missing.len() > 0 {
+        stream_staged_render(
+            scene, spec, blur, shutter_ranges, stage_dir, stage_out, audio_sl, open_opts,
+            start_frame, end_frame, missing.view_of(), skipped, t0,
+        )?
+    } else {
+        encode_staged_frames(stage_out, stage_dir, spec, audio_sl, open_opts, start_frame, end_frame)?
+        StageRenderCounts { dedup_frames: 0, total_subsamples: 0 }
+    }
+    publish_resume_output(stage_out, out_path)?
 
     try { std.sys.Fs.remove_tree(stage_dir)? } catch {
         std.sys.IoError { .. } => fail err(ErrorKind.Io, "resume: rendered '$out_path' but failed to remove '$stage_dir'")

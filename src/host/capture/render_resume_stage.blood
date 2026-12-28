@@ -1,0 +1,363 @@
+/// Fast, lossless, pure-Blood RGBA8 PNG staging codec and atomic frame-publish helpers for
+/// `--render --resume`. Staged files live in `<out>.resume/` only until the final video is
+/// atomically published, so encoding uses a single SIMD BGRA->RGBA + Sub-filter pass, reused
+/// scratch buffers, and fast DEFLATE compression while remaining 100% standard, CRC-checked PNG.
+namespace bloodshot
+
+priv const STAGE_PNG_DEFLATE_LEVEL: u8 = 1u8
+priv const STAGE_PNG_MAX_CHUNK: u64 = 0x7FFF_FFFFu64
+priv const STAGE_ENCODE_PREFIX: str = "encode.tmp"
+
+/// Reusable buffers for encoding and decoding staged RGBA8 PNG frames without per-frame
+/// full-frame heap allocations.
+priv struct StagePngScratch {
+    priv filtered: buf<u8>
+    priv filtered_cap: u64
+    priv compress: std.compress.deflate.CompressScratch
+    priv inflate: std.compress.deflate.InflateScratch
+    priv idat: Vec<u8>
+    priv raw: Vec<u8>
+    priv row_prev: Vec<u8>
+    priv row_cur: Vec<u8>
+}
+
+priv fn new_stage_png_scratch() -> StagePngScratch {
+    StagePngScratch {
+        filtered: std.buf.filled<u8>(0, 0u8)
+        filtered_cap: 0
+        compress: std.compress.deflate.CompressScratch.new()
+        inflate: std.compress.deflate.InflateScratch.new()
+        idat: []
+        raw: []
+        row_prev: []
+        row_cur: []
+    }
+}
+
+/// Fuses BGRA8 -> RGBA8 channel swapping with PNG `Sub` (filter type 1) scanline encoding
+/// directly into `dst` (`h * (w * 4 + 1)` bytes). Preserves exact alpha and premultiplication.
+priv fn swizzle_bgra_sub_rows(bgra: [u8], w: u64, h: u64, mut dst: buf<u8>) {
+    let row_bytes = w * 4
+    let stride = row_bytes + 1
+    let perm = std.simd.u8x16.from_array([
+        2u8, 1u8, 0u8, 3u8, 6u8, 5u8, 4u8, 7u8,
+        10u8, 9u8, 8u8, 11u8, 14u8, 13u8, 12u8, 15u8,
+    ])
+    let zero = std.simd.u8x16.splat(0u8)
+    let out = std.buf.slice_mut<u8>(mut dst, 0, h * stride)
+    for y in 0..h {
+        let src_off = y * row_bytes
+        let dst_off = y * stride
+        out[dst_off] = 1u8
+        let prev = zero
+        let i: u64 = 0
+        while i + 16 <= row_bytes {
+            let cur = std.simd.u8x16.swizzle(std.simd.u8x16.load(bgra, src_off + i), perm)
+            let left = std.simd.u8x16.alignr(prev, cur, 12u32)
+            std.simd.u8x16.store(std.simd.u8x16.wrapping_sub(cur, left), mut out, dst_off + 1 + i)
+            prev = cur
+            i += 16
+        }
+        while i < row_bytes {
+            let p = src_off + i
+            let r = bgra[p + 2]
+            let g = bgra[p + 1]
+            let b = bgra[p]
+            let a = bgra[p + 3]
+            let pr = if i >= 4 { bgra[p - 2] } else { 0u8 }
+            let pg = if i >= 4 { bgra[p - 3] } else { 0u8 }
+            let pb = if i >= 4 { bgra[p - 4] } else { 0u8 }
+            let pa = if i >= 4 { bgra[p - 1] } else { 0u8 }
+            let q = dst_off + 1 + i
+            out[q] = r.wrapping_sub(pr)
+            out[q + 1] = g.wrapping_sub(pg)
+            out[q + 2] = b.wrapping_sub(pb)
+            out[q + 3] = a.wrapping_sub(pa)
+            i += 4
+        }
+    }
+}
+
+/// Swaps tightly packed RGBA8 `src` into BGRA8 `dst` (same byte length, multiple of 4).
+priv fn swizzle_rgba_to_bgra(src: [u8], mut dst: [u8], dst_off: u64, row_bytes: u64) {
+    let perm = std.simd.u8x16.from_array([
+        2u8, 1u8, 0u8, 3u8, 6u8, 5u8, 4u8, 7u8,
+        10u8, 9u8, 8u8, 11u8, 14u8, 13u8, 12u8, 15u8,
+    ])
+    let i: u64 = 0
+    while i + 16 <= row_bytes {
+        let v = std.simd.u8x16.load(src, i)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(v, perm), mut dst, dst_off + i)
+        i += 16
+    }
+    while i < row_bytes {
+        dst[dst_off + i] = src[i + 2]
+        dst[dst_off + i + 1] = src[i + 1]
+        dst[dst_off + i + 2] = src[i]
+        dst[dst_off + i + 3] = src[i + 3]
+        i += 4
+    }
+}
+
+priv fn append_rgba8_header(mut out: Vec<u8>, w: u32, h: u32) {
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    out.push_bytes(sig)
+    let ihdr: [u8; 13] = [
+        ((w >> 24) & 0xFFu32).to_u8(), ((w >> 16) & 0xFFu32).to_u8(),
+        ((w >> 8) & 0xFFu32).to_u8(), (w & 0xFFu32).to_u8(),
+        ((h >> 24) & 0xFFu32).to_u8(), ((h >> 16) & 0xFFu32).to_u8(),
+        ((h >> 8) & 0xFFu32).to_u8(), (h & 0xFFu32).to_u8(),
+        8u8, 6u8, 0u8, 0u8, 0u8,
+    ]
+    append_png_chunk(mut out, [73u8, 72u8, 68u8, 82u8], ihdr)
+}
+
+/// Encodes tightly packed BGRA8 pixels as a bit-exact lossless RGBA8 PNG into `out`, reusing
+/// `scratch` and `out`'s existing capacity and compressing directly after the `IDAT` header.
+priv fn encode_bgra_stage_png_into(
+    w: u32,
+    h: u32,
+    bgra: [u8],
+    mut scratch: StagePngScratch,
+    mut out: Vec<u8>,
+) {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let filtered_len = hu * (wu * 4 + 1)
+    if scratch.filtered_cap < filtered_len {
+        scratch.filtered = std.buf.filled<u8>(filtered_len, 0u8)
+        scratch.filtered_cap = filtered_len
+    }
+    swizzle_bgra_sub_rows(bgra, wu, hu, mut scratch.filtered)
+    let filtered = std.buf.slice<u8>(scratch.filtered, 0, filtered_len)
+
+    out.clear()
+    let want_cap = if filtered_len <= std.u64.MAX - 128u64 { filtered_len / 2 + 128u64 } else { 64u64 }
+    if out.cap() < want_cap {
+        out.reserve(want_cap - out.len())
+    }
+    append_rgba8_header(mut out, w, h)
+    let idat_len_off = out.len()
+    write_be32_word(mut out, 0u32)
+    let idat_tag_off = out.len()
+    let idat_tag: [u8; 4] = [73u8, 68u8, 65u8, 84u8]
+    out.push_bytes(idat_tag)
+    let idat_data_off = out.len()
+    scratch.compress.reset()
+    let zlen = std.compress.deflate.deflate_zlib_level_with_scratch_into(
+        filtered, STAGE_PNG_DEFLATE_LEVEL, mut scratch.compress, mut out,
+    )
+    let empty: [u8; 0] = []
+    if zlen <= STAGE_PNG_MAX_CHUNK {
+        let len_u32 = zlen.to_u32()
+        out[idat_len_off] = ((len_u32 >> 24) & 0xFFu32).to_u8()
+        out[idat_len_off + 1] = ((len_u32 >> 16) & 0xFFu32).to_u8()
+        out[idat_len_off + 2] = ((len_u32 >> 8) & 0xFFu32).to_u8()
+        out[idat_len_off + 3] = (len_u32 & 0xFFu32).to_u8()
+        let crc = std.hash.crc32_from(0u32, out.view_of()[idat_tag_off..(idat_data_off + zlen)])
+        write_be32_word(mut out, crc)
+        append_png_chunk(mut out, [73u8, 69u8, 78u8, 68u8], empty)
+        return
+    }
+    let chunks = (zlen + STAGE_PNG_MAX_CHUNK - 1) / STAGE_PNG_MAX_CHUNK
+    let split: Vec<u8> = Vec.with_capacity(8u64 + 25u64 + chunks * 12u64 + zlen + 12u64)
+    append_rgba8_header(mut split, w, h)
+    let z = out.view_of()[idat_data_off..(idat_data_off + zlen)]
+    let pos: u64 = 0
+    while pos < zlen {
+        let end = std.num.min<u64>(pos + STAGE_PNG_MAX_CHUNK, zlen)
+        append_png_chunk(mut split, idat_tag, z[pos..end])
+        pos = end
+    }
+    append_png_chunk(mut split, [73u8, 69u8, 78u8, 68u8], empty)
+    out = move split
+}
+
+/// Encodes tightly packed BGRA8 pixels as a bit-exact lossless RGBA8 PNG (swapping B and R only,
+/// without altering alpha or premultiplication).
+priv fn encode_bgra_stage_png(w: u32, h: u32, bgra: [u8]) -> Vec<u8> {
+    let scratch = new_stage_png_scratch()
+    let out: Vec<u8> = []
+    encode_bgra_stage_png_into(w, h, bgra, mut scratch, mut out)
+    out
+}
+
+@inline
+priv fn png_paeth_predict(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = (p - ai).abs()
+    let pb = (p - bi).abs()
+    let pc = (p - ci).abs()
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+priv fn unfilter_rgba8_row(
+    filter: u8,
+    raw: [u8],
+    rstart: u64,
+    row_bytes: u64,
+    prev: [u8],
+    mut cur: Vec<u8>,
+    label: str,
+) fails { Error } {
+    if filter == 0u8 {
+        if row_bytes > 0 { std.buf.copy_from_slice<u8>(mut cur.items, 0, raw, rstart, row_bytes) }
+    } else if filter == 1u8 {
+        for i in 0..row_bytes {
+            let a = if i >= 4 { cur[i - 4] } else { 0u8 }
+            cur[i] = raw[rstart + i].wrapping_add(a)
+        }
+    } else if filter == 2u8 {
+        for i in 0..row_bytes {
+            cur[i] = raw[rstart + i].wrapping_add(prev[i])
+        }
+    } else if filter == 3u8 {
+        for i in 0..row_bytes {
+            let a = if i >= 4 { cur[i - 4].to_u32() } else { 0u32 }
+            let b = prev[i].to_u32()
+            cur[i] = raw[rstart + i].wrapping_add(((a + b) >> 1).to_u8())
+        }
+    } else if filter == 4u8 {
+        for i in 0..row_bytes {
+            let a = if i >= 4 { cur[i - 4] } else { 0u8 }
+            let b = prev[i]
+            let c = if i >= 4 { prev[i - 4] } else { 0u8 }
+            cur[i] = raw[rstart + i].wrapping_add(png_paeth_predict(a, b, c))
+        }
+    } else {
+        fail err(ErrorKind.Io, "resume: unsupported PNG filter $filter in '$label'")
+    }
+}
+
+/// Decodes a staged 8-bit non-interlaced RGBA PNG into tightly packed BGRA8 bytes in `dst_bgra`,
+/// reusing `scratch` and preserving exact sample values (no color management or alpha change).
+priv fn decode_stage_png_into(
+    bytes: [u8],
+    w: u32,
+    h: u32,
+    mut scratch: StagePngScratch,
+    mut dst_bgra: [u8],
+    label: str,
+) fails { Error } {
+    let row_bytes = w.to_u64() * 4
+    let rows = h.to_u64()
+    let total = rows * row_bytes
+    if dst_bgra.len() < total {
+        fail err(ErrorKind.Io, "resume: destination buffer too small for '$label'")
+    }
+    scratch.idat.clear()
+    if !validate_png_chunks(bytes, w, h, true, true, mut scratch.idat) {
+        fail err(ErrorKind.Io, "resume: staged frame '$label' failed PNG integrity check")
+    }
+    let expected = rows * (row_bytes + 1)
+    scratch.raw.clear()
+    scratch.inflate.reset()
+    let opts = std.compress.deflate.Options { max_out: expected + 16, size_hint: expected }
+    let written = try {
+        std.compress.deflate.inflate_zlib_with_scratch_into(
+            scratch.idat.view_of(), opts, mut scratch.inflate, mut scratch.raw,
+        )?
+    } catch {
+        _deflate_err => fail err(ErrorKind.Io, "resume: failed to inflate staged frame '$label'")
+    }
+    if written != expected || scratch.raw.len() != expected {
+        fail err(ErrorKind.Io, "resume: staged frame '$label' decoded to $written bytes, expected $expected")
+    }
+    if scratch.row_prev.len() != row_bytes {
+        scratch.row_prev = Vec.filled(row_bytes, 0u8)
+        scratch.row_cur = Vec.filled(row_bytes, 0u8)
+    } else {
+        for i in 0..row_bytes { scratch.row_prev[i] = 0u8 }
+    }
+    let raw_ro = scratch.raw.view_of()
+    for y in 0..rows {
+        let src_off = y * (row_bytes + 1)
+        let filter = raw_ro[src_off]
+        unfilter_rgba8_row(filter, raw_ro, src_off + 1, row_bytes, scratch.row_prev.view_of(), mut scratch.row_cur, label)?
+        swizzle_rgba_to_bgra(scratch.row_cur.view_of(), mut dst_bgra, y * row_bytes, row_bytes)
+        std.mem.swap(mut scratch.row_prev, mut scratch.row_cur)
+    }
+}
+
+/// Decodes a staged 8-bit non-interlaced RGBA PNG into tightly packed BGRA8 bytes in `dst_bgra`,
+/// preserving exact sample values (no color management or alpha premultiplication change).
+priv fn decode_stage_png_bgra(bytes: [u8], w: u32, h: u32, mut dst_bgra: [u8], label: str) fails { Error } {
+    let scratch = new_stage_png_scratch()
+    decode_stage_png_into(bytes, w, h, mut scratch, mut dst_bgra, label)?
+}
+
+/// Writes a temporary staged frame to `<path>.tmp` and atomically renames it over `path` without
+/// forcing a per-frame full-disk sync. Process interruption always sees either the prior file or
+/// a complete PNG; after sudden power loss, `validate_png_chunks` rejects any incomplete or
+/// CRC-mismatched frame on resume so it is cleanly re-rendered.
+priv fn write_stage_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let tmp = "${path}.tmp"
+    let fd = try { std.sys.Fs.open(tmp, std.sys.OpenHow.Truncate)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.remove(tmp) ?? ()
+            fail err(ErrorKind.Io, "resume: failed to open temporary file '$tmp'")
+        }
+    }
+    let write_ok = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let close_ok = try {
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !write_ok || !close_ok {
+        std.sys.Fs.remove(tmp) ?? ()
+        fail err(ErrorKind.Io, "resume: failed to write temporary file '$tmp'")
+    }
+    try { std.sys.Fs.rename(tmp, path)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.remove(tmp) ?? ()
+            fail err(ErrorKind.Io, "resume: failed to rename '$tmp' -> '$path'")
+        }
+    }
+}
+
+/// Emits one `frame-sha256` receipt line, skipping SHA-256 when `same_as_prev` already proved
+/// `bgra_ro` is byte-identical to the immediately preceding emitted frame.
+priv fn emit_resume_frame_hash(
+    frame: u64,
+    start_frame: u64,
+    same_as_prev: bool,
+    bgra_ro: [u8],
+    mut hex_buf: buf<u8>,
+    mut prev_digest: str,
+) needs { std.sys.Stdio, Host } fails { Error } {
+    if same_as_prev && frame > start_frame && !prev_digest.is_empty() {
+        std.sys.Stdio.eprintln("frame-sha256 $frame repeat")
+        return
+    }
+    let hex = std.buf.slice_mut<u8>(mut hex_buf, 0, 64)
+    if Host.encoder_sha256(0, bgra_ro, mut hex) == 0 {
+        fail err(ErrorKind.Encode, "cannot hash encoder input at frame $frame")
+    }
+    let digest = std.text.from_utf8_lossy(std.buf.slice<u8>(hex_buf, 0, 64))
+    if frame > start_frame && digest == prev_digest {
+        std.sys.Stdio.eprintln("frame-sha256 $frame repeat")
+    } else {
+        std.sys.Stdio.eprintln("frame-sha256 $frame $digest")
+        prev_digest = digest
+    }
+}
+
+/// Atomically moves the finalized video from inside `<out_path>.resume/` to `out_path`.
+priv fn publish_resume_output(stage_out: str, out_path: str) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.rename(stage_out, out_path)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.remove(stage_out) ?? ()
+            fail err(ErrorKind.Io, "resume: failed to publish '$stage_out' -> '$out_path'")
+        }
+    }
+}

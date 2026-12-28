@@ -1,0 +1,334 @@
+/// Hermetic regression tests for fast lossless `--render --resume` staging: SIMD BGRA/RGBA Sub-filter
+/// PNG round-trips (including unaligned widths and translucent/dirty-zero alpha), pixel-level and
+/// PNG-byte hold deduplication, interrupted resume mid-hold and mid-motion, all-staged replay,
+/// `transparent: true` alpha preservation, and cleanup of stale `.tmp` and `encode.tmp*` artifacts.
+namespace bloodshot
+
+@derive(Copy)
+priv struct HoldMoveWitness {
+    priv min_allowed_frame: u64
+    priv translucent: bool
+}
+
+impl Painter for HoldMoveWitness {
+    fn draw(r: HoldMoveWitness, s: Sample, mut _st: Stage, mut v: ui.View<PreviewMsg>) {
+        assert s.frame >= r.min_allowed_frame
+        // 8-frame hold / move / hold pattern: [A, A, A, B, C, D, D, D].
+        let palette: [u32; 8] = [
+            0xd92626u32, 0xd92626u32, 0xd92626u32,
+            0x26b84au32, 0x2659d9u32,
+            0xd9a626u32, 0xd9a626u32, 0xd9a626u32,
+        ]
+        let ink = palette[s.frame % 8]
+        if r.translucent {
+            let root = v.open_stack("hold-alpha-root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+            let fill = ui.Color.from_rgb(ink, 0.6)
+            let x = if s.frame < 3 { 4.0 } else if s.frame == 3 { 12.0 } else { 20.0 }
+            let _ = draw_panel(mut v, "patch", ui.Rect.new(x, 4.0, 24.0, 24.0), PanelSpec { fill })
+            v.end(move root)
+        } else {
+            let root_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(ink, 1.0)) })
+            let root = v.open_stack("hold-move-root", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+            v.end(move root)
+        }
+    }
+}
+
+priv fn make_hold_move_scene(min_allowed_frame: u64, frames: u64, translucent: bool, shutter_deg: u16) -> Scene<HoldMoveWitness> {
+    let spec = CanvasSpec {
+        width_px: EvenPx(64u32)
+        height_px: EvenPx(64u32)
+        fps: Fps(10u32)
+        scale: BackingScale.OneX
+        shutter_samples: SubSamples(1u8)
+        shutter_deg: ShutterDeg(shutter_deg)
+        ..CanvasSpec.hd1080p60()
+    }
+    let dur = frame_to_ns(frames, spec.fps)
+    Scene<HoldMoveWitness> {
+        title: "HoldMoveWitness"
+        spec
+        duration_ns: dur
+        rig: HoldMoveWitness { min_allowed_frame, translucent }
+        tl: CompiledTimeline.empty(dur)
+        audio: []
+    }
+}
+
+priv fn expand_hash_lines(lines: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let prev: str = ""
+    for line in lines {
+        let parts: Vec<str> = []
+        for tok in line.split(" ") { parts.push(tok.clone()) }
+        assert parts.len() == 3 && parts[0] == "frame-sha256"
+        let digest = if parts[2] == "repeat" { prev.clone() } else { parts[2].clone() }
+        assert !digest.is_empty()
+        out.push("frame-sha256 ${parts[1]} $digest")
+        prev = digest
+    }
+    out
+}
+
+priv fn assert_no_temp_leftovers(dir: str) needs { std.sys.Fs } fails { Error } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot list '$dir'")
+    }
+    for entry in entries {
+        assert !entry.name.ends_with(".tmp")
+        assert !entry.name.ends_with(".resume")
+        assert !entry.name.contains("bloodshot-tmp")
+    }
+}
+
+priv fn seed_staged_prefix(
+    scene: Scene<HoldMoveWitness>,
+    spec: CanvasSpec,
+    blur: BlurConfig,
+    stage_dir: str,
+    count: u64,
+    legacy_frame: Option<u64>,
+) needs { std.sys.Fs, ui.WindowHost, Host, TextHost } fails { Error } {
+    let reader = SceneReader.open(scene, spec)?
+    let w = spec.width_px.to_u64().to_u32()
+    let h = spec.height_px.to_u64().to_u32()
+    let total_bytes = spec.frame_bytes()
+    let buf = std.buf.filled<u8>(total_bytes, 0u8)
+    let seed_err: Option<Error> = try {
+        for f in 0u64..count {
+            let dst = std.buf.slice_mut<u8>(mut buf, 0, total_bytes)
+            reader.read_bgra(scene, f, blur, mut dst)?
+            let ro = std.buf.slice<u8>(buf, 0, total_bytes)
+            let use_legacy = legacy_frame is .Some(lf) && lf == f
+            let png = if use_legacy {
+                let rgba: Vec<u8> = Vec.filled(total_bytes, 0u8)
+                let pixels = total_bytes / 4
+                for i in 0..pixels {
+                    let off = i * 4
+                    rgba[off] = ro[off + 2]
+                    rgba[off + 1] = ro[off + 1]
+                    rgba[off + 2] = ro[off]
+                    rgba[off + 3] = ro[off + 3]
+                }
+                bloodshot.measure.encode_png_rgba(w, h, rgba.view_of())
+            } else {
+                encode_bgra_stage_png(w, h, ro)
+            }
+            write_stage_bytes(resume_frame_path(stage_dir, f), png.view_of())?
+        }
+        .None
+    } catch { e => .Some(e) }
+    reader.close()
+    if seed_err is .Some(e) { fail e }
+}
+
+test "bloodshot.capture: stage PNG codec round-trips unaligned widths, alpha, and reused scratch" {
+    provide { std.sys.SystemFs, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("stage-png-codec")
+        let root = "target/stage-png-codec-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let scratch = new_stage_png_scratch()
+        let png: Vec<u8> = []
+        let unused: Vec<u8> = []
+        let widths: [u32; 7] = [1u32, 2u32, 3u32, 4u32, 5u32, 7u32, 17u32]
+        let heights: [u32; 3] = [1u32, 3u32, 5u32]
+        for w in widths {
+            for h in heights {
+                let total = w.to_u64() * h.to_u64() * 4
+                let src: Vec<u8> = Vec.filled(total, 0u8)
+                for y in 0..h.to_u64() {
+                    for x in 0..w.to_u64() {
+                        let off = (y * w.to_u64() + x) * 4
+                        src[off] = ((x * 29 + y * 7 + 1) & 255).to_u8()
+                        src[off + 1] = ((x * 13 + y * 41 + 3) & 255).to_u8()
+                        src[off + 2] = ((x * 53 ^ y * 19 + 5) & 255).to_u8()
+                        // Exercise dirty-zero (a=0 with non-zero RGB), translucent, and opaque alpha.
+                        src[off + 3] = if (x + y) % 5 == 0 { 0u8 } else if (x + y) % 3 == 0 { 255u8 } else { ((x * 37 + y * 11 + 17) & 255).to_u8() }
+                    }
+                }
+                encode_bgra_stage_png_into(w, h, src.view_of(), mut scratch, mut png)
+                assert validate_png_chunks(png.view_of(), w, h, true, false, mut unused)
+                let dst_buf = std.buf.filled<u8>(total, 0u8)
+                let dst_sl = std.buf.slice_mut<u8>(mut dst_buf, 0, total)
+                decode_stage_png_into(png.view_of(), w, h, mut scratch, mut dst_sl, "unaligned")?
+                assert std.bytes.eq(std.buf.slice<u8>(dst_buf, 0, total), src.view_of())
+            }
+        }
+
+        // Cross-check an opaque staged PNG with the independent host PNG decoder.
+        let ow = 5u32
+        let oh = 3u32
+        let ototal = ow.to_u64() * oh.to_u64() * 4
+        let osrc: Vec<u8> = Vec.filled(ototal, 0u8)
+        for i in 0..(ototal / 4) {
+            let off = i * 4
+            osrc[off] = ((i * 19 + 10) & 255).to_u8()
+            osrc[off + 1] = ((i * 31 + 20) & 255).to_u8()
+            osrc[off + 2] = ((i * 47 + 30) & 255).to_u8()
+            osrc[off + 3] = 255u8
+        }
+        encode_bgra_stage_png_into(ow, oh, osrc.view_of(), mut scratch, mut png)
+        let p_a = "$root/a.png"
+        let p_b = "$root/b.png"
+        let p_c = "$root/c.png"
+        write_stage_bytes(p_a, png.view_of())?
+        write_stage_bytes(p_b, png.view_of())?
+        let dec = decode_image_rgba(p_a)?
+        assert dec.width == ow && dec.height == oh
+        for i in 0..(ototal / 4) {
+            let off = i * 4
+            assert dec.rgba[off] == osrc[off + 2]
+            assert dec.rgba[off + 1] == osrc[off + 1]
+            assert dec.rgba[off + 2] == osrc[off]
+            assert dec.rgba[off + 3] == 255u8
+        }
+
+        // replay_staged_frame reuses prev_bgra on identical PNG bytes and decodes on change.
+        osrc[0] = osrc[0] ^ 0x40u8
+        let png_c = encode_bgra_stage_png(ow, oh, osrc.view_of())
+        write_stage_bytes(p_c, png_c.view_of())?
+        let prev_bgra = std.buf.filled<u8>(ototal, 0u8)
+        let prev_png: Vec<u8> = []
+        let has_prev = false
+        assert !replay_staged_frame(p_a, ow, oh, ototal, mut has_prev, mut prev_png, mut prev_bgra, mut scratch)?
+        assert has_prev
+        assert replay_staged_frame(p_b, ow, oh, ototal, mut has_prev, mut prev_png, mut prev_bgra, mut scratch)?
+        assert !replay_staged_frame(p_c, ow, oh, ototal, mut has_prev, mut prev_png, mut prev_bgra, mut scratch)?
+        assert std.bytes.eq(std.buf.slice<u8>(prev_bgra, 0, ototal), osrc.view_of())
+        assert_no_temp_leftovers(root)?
+    }
+}
+
+test "bloodshot.capture: resume deduplicates holds across fresh, mid-hold, mid-motion, and full replay" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("resume-hold-move")
+        let root = "target/resume-hold-move-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // Multi-sample shutter (2x @ 180 deg) bypasses single-tap scene-hash dedup so pixel-level
+        // BGRA hold deduplication is exercised on frames 1, 2, 6, and 7.
+        let frames = 8u64
+        let sc_full = make_hold_move_scene(0, frames, false, 180u16)
+        let spec = sc_full.spec
+        let blur = BlurConfig { mode: .Fixed { samples: SubSamples(2u8) }, kernel: .Hann, dither: false }
+        let opts = RenderOptions {
+            format: Format.Mp4H264
+            backend: Backend.Ffmpeg
+            verify_before_render: false
+            check_lufs: false
+            frame_hashes: true
+            log_progress: false
+        }
+
+        let direct_mp4 = "$root/direct.mp4"
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = render_video_with(sc_full, spec, direct_mp4, VideoRenderOptions {
+            start_frame: 0, end_frame: frames, render: opts, blur, include_audio: false,
+        })?
+        let direct_exp = expand_hash_lines(extract_frame_hash_lines(std.sys.Stdio.Capture.stderr_text() ?? "").view_of())
+        assert direct_exp.len() == frames
+        let direct_rgb = decode_mp4_raw_rgb(direct_mp4, "$root/direct.rgb")?
+
+        // 1. Fresh --resume: holds emit `repeat` and expanded hashes + decoded pixels match direct.
+        let fresh_mp4 = "$root/fresh.mp4"
+        std.sys.Stdio.Capture.clear_stderr()
+        let (st_fresh, sk_fresh) = render_video_resumable(sc_full, spec, fresh_mp4, 0, frames, opts, blur, [], false)?
+        let fresh_raw = extract_frame_hash_lines(std.sys.Stdio.Capture.stderr_text() ?? "")
+        assert sk_fresh == 0 && st_fresh.frames == frames
+        assert fresh_raw[1] == "frame-sha256 1 repeat"
+        assert fresh_raw[2] == "frame-sha256 2 repeat"
+        assert fresh_raw[6] == "frame-sha256 6 repeat"
+        assert fresh_raw[7] == "frame-sha256 7 repeat"
+        assert expand_hash_lines(fresh_raw.view_of()) == direct_exp
+        assert decode_mp4_raw_rgb(fresh_mp4, "$root/fresh.rgb")? == direct_rgb
+
+        // 2. Interrupted mid-hold (f0, f1 staged; f1 written by legacy encoder; stale .tmp and encode.tmp*).
+        let hold_mp4 = "$root/mid_hold.mp4"
+        let hold_stage = resume_stage_dir(hold_mp4)
+        prepare_resume_dir(hold_stage, resume_stamp_for_render(spec, blur, 0, frames, false, false))?
+        seed_staged_prefix(sc_full, spec, blur, hold_stage, 2, .Some(1u64))?
+        std.sys.Fs.write("${resume_frame_path(hold_stage, 2)}.tmp", std.bytes.of_str("partial-png"))?
+        std.sys.Fs.write("$hold_stage/encode.tmp", std.bytes.of_str("partial-out"))?
+        std.sys.Fs.write("$hold_stage/encode.tmp.bloodshot-tmp.mp4", std.bytes.of_str("partial-mp4"))?
+        std.sys.Stdio.Capture.clear_stderr()
+        let (st_hold, sk_hold) = render_video_resumable(make_hold_move_scene(2, frames, false, 180u16), spec, hold_mp4, 0, frames, opts, blur, [], false)?
+        let hold_raw = extract_frame_hash_lines(std.sys.Stdio.Capture.stderr_text() ?? "")
+        assert sk_hold == 2 && st_hold.frames == frames
+        assert hold_raw == fresh_raw
+        assert decode_mp4_raw_rgb(hold_mp4, "$root/mid_hold.rgb")? == direct_rgb
+
+        // 3. Interrupted mid-motion (f0..f4 staged).
+        let move_mp4 = "$root/mid_move.mp4"
+        let move_stage = resume_stage_dir(move_mp4)
+        prepare_resume_dir(move_stage, resume_stamp_for_render(spec, blur, 0, frames, false, false))?
+        seed_staged_prefix(sc_full, spec, blur, move_stage, 4, .None)?
+        std.sys.Stdio.Capture.clear_stderr()
+        let (st_move, sk_move) = render_video_resumable(make_hold_move_scene(4, frames, false, 180u16), spec, move_mp4, 0, frames, opts, blur, [], false)?
+        let move_raw = extract_frame_hash_lines(std.sys.Stdio.Capture.stderr_text() ?? "")
+        assert sk_move == 4 && st_move.frames == frames
+        assert move_raw == fresh_raw
+
+        // 4. All frames already staged: replay-only path never draws a frame and deduplicates holds.
+        let all_mp4 = "$root/all_staged.mp4"
+        let all_stage = resume_stage_dir(all_mp4)
+        prepare_resume_dir(all_stage, resume_stamp_for_render(spec, blur, 0, frames, false, false))?
+        seed_staged_prefix(sc_full, spec, blur, all_stage, frames, .None)?
+        std.sys.Stdio.Capture.clear_stderr()
+        let (st_all, sk_all) = render_video_resumable(make_hold_move_scene(999, frames, false, 180u16), spec, all_mp4, 0, frames, opts, blur, [], false)?
+        let all_raw = extract_frame_hash_lines(std.sys.Stdio.Capture.stderr_text() ?? "")
+        assert sk_all == frames && st_all.total_subsamples == 0
+        assert all_raw == fresh_raw
+
+        assert_no_temp_leftovers(root)?
+    }
+}
+
+test "bloodshot.capture: resume preserves transparent alpha frame hashes across hold and move" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("resume-alpha")
+        let root = "target/resume-alpha-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let frames = 4u64
+        let sc = make_hold_move_scene(0, frames, true, 0u16)
+        let spec = sc.spec
+        let blur = BlurConfig { mode: .Fixed { samples: SubSamples(1u8) }, kernel: .Hann, dither: false }
+        let opts = RenderOptions {
+            format: Format.MovProRes4444
+            backend: Backend.Ffmpeg
+            transparent: true
+            verify_before_render: false
+            check_lufs: false
+            frame_hashes: true
+            log_progress: false
+        }
+
+        let direct_mov = "$root/direct.mov"
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = render_video_with(sc, spec, direct_mov, VideoRenderOptions {
+            start_frame: 0, end_frame: frames, render: opts, blur, include_audio: false,
+        })?
+        let direct_exp = expand_hash_lines(extract_frame_hash_lines(std.sys.Stdio.Capture.stderr_text() ?? "").view_of())
+        assert direct_exp.len() == frames
+
+        let res_mov = "$root/resumed.mov"
+        std.sys.Stdio.Capture.clear_stderr()
+        let (st, sk) = render_video_resumable(sc, spec, res_mov, 0, frames, opts, blur, [], false)?
+        let res_raw = extract_frame_hash_lines(std.sys.Stdio.Capture.stderr_text() ?? "")
+        assert sk == 0 && st.frames == frames
+        assert res_raw[1] == "frame-sha256 1 repeat"
+        assert res_raw[2] == "frame-sha256 2 repeat"
+        assert expand_hash_lines(res_raw.view_of()) == direct_exp
+        assert_no_temp_leftovers(root)?
+    }
+}
