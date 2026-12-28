@@ -61,8 +61,6 @@ priv fn proj_rf_continuous_core(left: PJson, right: PJson) -> bool {
     if !pjson_truthy(pjson_get(right, "audio") ?? PJson.Bool(true)) { return false }
     if !pjson_eq_py(pjson_get(left, "audio_offset_samples") ?? PJson.Int(0),
                     pjson_get(right, "audio_offset_samples") ?? PJson.Int(0)) { return false }
-    if !pjson_eq_py(pjson_get(left, "gain_db") ?? PJson.Int(0),
-                    pjson_get(right, "gain_db") ?? PJson.Int(0)) { return false }
     if pjson_truthy(pjson_get(left, "fade_out") ?? PJson.Null) { return false }
     if pjson_truthy(pjson_get(right, "fade_in") ?? PJson.Null) { return false }
     let lspeed = match proj_rf_speed_opt(left) { .Some(v) => v, .None => return false }
@@ -88,6 +86,22 @@ priv fn proj_rf_continuous_audio_media(left: PJson, right: PJson, media: [ProjMe
     proj_rf_media_audio(media, pjson_get_str(left, "src") ?? "")
 }
 
+/// Collects coalesced `[end_frame, gain_db]` spans when a joined run varies in `gain_db`.
+priv fn joined_gain_spans(clips: [PJson], order: [u64], i: u64, j: u64, end: i64) -> Option<PJson> {
+    let spans: Vec<PJson> = []
+    let prev = pjson_py_num(pjson_get(clips[order[i]], "gain_db") ?? PJson.Int(0)) ?? 0.0
+    for k in (i + 1)..j {
+        let c = clips[order[k]]
+        let g = pjson_py_num(pjson_get(c, "gain_db") ?? PJson.Int(0)) ?? 0.0
+        if g == prev { continue }
+        spans.push(PJson.Arr([PJson.Int(pjson_get_i64(c, "at") ?? 0), PJson.Float(prev)]))
+        prev = g
+    }
+    if spans.len() == 0 { return .None }
+    spans.push(PJson.Arr([PJson.Int(end), PJson.Float(prev)]))
+    .Some(PJson.Arr(move spans))
+}
+
 priv fn proj_rf_plan_clips(project: PJson, media: [ProjMediaMetadata], audio: bool) -> Vec<PJson> {
     let clips = proj_rf_clips(project)
     let order: Vec<u64> = []
@@ -106,8 +120,7 @@ priv fn proj_rf_plan_clips(project: PJson, media: [ProjMediaMetadata], audio: bo
     let i: u64 = 0
     while i < order.len() {
         let first_i = order[i]
-        let j0 = i + 1
-        let j = j0
+        let j = i + 1
         while audio && j < order.len()
             && proj_rf_continuous_audio_media(clips[order[j - 1]], clips[order[j]], media) {
             j += 1
@@ -117,12 +130,16 @@ priv fn proj_rf_plan_clips(project: PJson, media: [ProjMediaMetadata], audio: bo
         } else {
             let first = clips[first_i]
             let last = clips[order[j - 1]]
-            let duration = (pjson_get_i64(last, "at") ?? 0) + (pjson_get_i64(last, "duration") ?? 0)
-                - (pjson_get_i64(first, "at") ?? 0)
+            let run_end = (pjson_get_i64(last, "at") ?? 0) + (pjson_get_i64(last, "duration") ?? 0)
+            let duration = run_end - (pjson_get_i64(first, "at") ?? 0)
             let joined = pjson_with_field(pjson_clone(first), "video", PJson.Bool(false))
             joined = pjson_with_field(joined, "duration", PJson.Int(duration))
             let fo = if pjson_get(last, "fade_out") is .Some(v) { v } else { PJson.Int(0) }
             joined = pjson_with_field(joined, "fade_out", move fo)
+            if joined_gain_spans(clips.view_of(), order.view_of(), i, j, run_end) is .Some(gs) {
+                joined = pjson_with_field(joined, "_gain_spans", move gs)
+                joined = pjson_with_field(joined, "_gain_tag", PJson.Int(first_i.to_i64()))
+            }
             out.push(joined)
             for k in i..j {
                 out.push(pjson_with_field(pjson_clone(clips[order[k]]), "audio", PJson.Bool(false)))
@@ -252,20 +269,50 @@ priv fn proj_rf_tempo(speed_arg: Rational, samples_arg: i64) -> Vec<str> fails {
     out
 }
 
-priv fn proj_rf_audio_controls_vec(mut filters: Vec<str>, clip: PJson, rate: Rational,
-    start: i64, begin: i64) -> str fails { ProjError } {
-    let delay = proj_rf_sample(rate, begin)? - proj_rf_sample(rate, start)?
-    let gain = pjson_py_num(pjson_get(clip, "gain_db") ?? PJson.Int(0)) ?? 0.0
-    if gain != 0.0 {
-        let gain_s = proj_py_float(gain)?
-        filters.push("volume=${gain_s}dB")
+/// Applies a uniform `gain_db` or sample-exact post-retime per-clip gains for a joined run.
+priv fn append_gain_filter(mut filters: Vec<str>, clip: PJson, rate: Rational,
+    begin: i64, finish: i64, begin_s: i64) fails { ProjError } {
+    let items = pjson_arr_items(pjson_get(clip, "_gain_spans") ?? PJson.Null)
+    let cur = pjson_get_i64(clip, "at") ?? 0
+    let segs: Vec<(i64, i64, f64)> = []
+    for k in 0..items.len() {
+        let pair = pjson_arr_items(items[k])
+        let seg_end = pjson_as_i64(pair[0]) ?? cur
+        let lo = proj_rf_sample(rate, std.num.max(cur, begin))? - begin_s
+        let hi = proj_rf_sample(rate, std.num.min(seg_end, finish))? - begin_s
+        cur = seg_end
+        if hi > lo { segs.push((lo, hi, pjson_py_num(pair[1]) ?? 0.0)) }
     }
+    if segs.len() <= 1 {
+        let gain = if segs.len() == 1 { segs[0].2 } else { pjson_py_num(pjson_get(clip, "gain_db") ?? PJson.Int(0)) ?? 0.0 }
+        if gain != 0.0 { filters.push("volume=${proj_py_float(gain)?}dB") }
+        return
+    }
+    let tag = pjson_get_i64(clip, "_gain_tag") ?? 0
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("asplit=${segs.len()}")
+    for k in 0..segs.len() { buf.push_str("[rg${tag}_${k}]") }
+    for k in 0..segs.len() {
+        let (lo, hi, gain) = segs[k]
+        let vol = if gain != 0.0 { ",volume=${proj_py_float(gain)?}dB" } else { "" }
+        buf.push_str(";[rg${tag}_${k}]atrim=start_sample=${lo}:end_sample=${hi},asetpts=PTS-STARTPTS${vol}[rs${tag}_${k}]")
+    }
+    buf.push_str(";")
+    for k in 0..segs.len() { buf.push_str("[rs${tag}_${k}]") }
+    buf.push_str("concat=n=${segs.len()}:v=0:a=1,asettb=1/${PROJ_RF_HZ},asetpts=N")
+    filters.push(buf.to_str() ?? "")
+}
+
+priv fn proj_rf_audio_controls_vec(mut filters: Vec<str>, clip: PJson, rate: Rational,
+    start: i64, begin: i64, finish: i64) -> str fails { ProjError } {
+    let begin_s = proj_rf_sample(rate, begin)?
+    let delay = begin_s - proj_rf_sample(rate, start)?
+    append_gain_filter(mut filters, clip, rate, begin, finish, begin_s)?
     let fade_in = pjson_get_i64(clip, "fade_in") ?? 0
     let fade_out = pjson_get_i64(clip, "fade_out") ?? 0
     if fade_in != 0 || fade_out != 0 {
         let at = pjson_get_i64(clip, "at") ?? 0
         let end = at + (pjson_get_i64(clip, "duration") ?? 0)
-        let begin_s = proj_rf_sample(rate, begin)?
         filters.push("asetpts=N+${begin_s + 1}")
         let left = at
         let right = at + fade_in
@@ -296,7 +343,7 @@ priv fn proj_rf_audio_controls(filters: [str], clip: PJson, rate: Rational, star
     begin: i64) -> str fails { ProjError } {
     let f = Vec.with_capacity<str>(filters.len() + 8u64)
     for i in 0..filters.len() { f.push(filters[i].clone()) }
-    proj_rf_audio_controls_vec(mut f, clip, rate, start, begin)?
+    proj_rf_audio_controls_vec(mut f, clip, rate, start, begin, begin)?
 }
 
 /// Exact `render._audio`: one clip's complete audio filter chain, anchored at `origin` seconds.
@@ -353,7 +400,7 @@ priv fn proj_rf_audio(clip: PJson, rate: Rational, speed: Rational, start: i64, 
     }
     filters.push("atrim=start_sample=${elapsed}:end_sample=${elapsed + length}")
     if elapsed != 0 { filters.push("asetpts=PTS-STARTPTS") }
-    proj_rf_audio_controls_vec(mut filters, clip, rate, start, begin)?
+    proj_rf_audio_controls_vec(mut filters, clip, rate, start, begin, finish)?
 }
 
 /// Exact `render._input`: input options for one source clip.

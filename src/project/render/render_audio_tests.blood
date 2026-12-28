@@ -1,0 +1,241 @@
+/// Hermetic regression tests for contiguous retimed audio joins with per-clip `gain_db`.
+namespace bloodshot
+
+priv fn write_pulse_wav(path: str, total_samples: u64, pulses: [(u64, u64, f64)])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data_bytes = (total_samples * 4u64).to_u32()
+    let out = std.bytes.Bytes.with_capacity(44u64 + total_samples * 4u64)
+    out.push_str("RIFF")
+    out.push_u32_le(36u32 + data_bytes)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(2u16)
+    out.push_u32_le(48000u32)
+    out.push_u32_le(192000u32)
+    out.push_u16_le(4u16)
+    out.push_u16_le(16u16)
+    out.push_str("data")
+    out.push_u32_le(data_bytes)
+    for i in 0..total_samples {
+        let amp = 0.0
+        for p in 0..pulses.len() {
+            let (ps, plen, pa) = pulses[p]
+            if i >= ps && i < ps + plen {
+                let t = (i - ps).to_f64() / 48000.0
+                amp += pa * std.f64.sin(std.f64.TAU * 800.0 * t)
+            }
+        }
+        let s = std.f64.round_ties_even(amp * 32767.0).to_i64()
+        let clamped = std.num.max(-32768i64, std.num.min(32767i64, s))
+        let bits = (if clamped < 0 { clamped + 65536i64 } else { clamped }).to_u16()
+        out.push_u16_le(bits)
+        out.push_u16_le(bits)
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+}
+
+priv fn build_audio_doc(clips_json: str) -> PJson fails { ProjError } {
+    proj_parse_json(
+        "{\"version\":1,\"rate\":\"24\",\"size\":[16,16],\"media\":{\"s\":\"src.wav\"},\"clips\":[${clips_json}]}"
+    )?
+}
+
+priv fn render_prores_pcm(doc: PJson, media: [ProjMediaMetadata], dir: str, tag: str,
+    start: i64, end: i64) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ProjError, std.sys.IoError } {
+    let mov = "${dir}/${tag}.mov"
+    let pcm = "${dir}/${tag}.pcm"
+    proj_rf_render(doc, media, mov, start, end, "prores", true, 0, false, 0)?
+    let _ = parity_run_ffmpeg([
+        "-hide_banner", "-loglevel", "error", "-y", "-i", mov,
+        "-vn", "-f", "s16le", "-acodec", "pcm_s16le", pcm.clone(),
+    ])?
+    std.sys.Fs.read(pcm)?
+}
+
+priv fn bounce_mux_pcm(doc: PJson, media: [ProjMediaMetadata], dir: str, tag: str,
+    start: i64, end: i64) -> (Vec<u8>, str)
+    needs { std.sys.Fs, std.sys.Process } fails { ProjError, std.sys.IoError } {
+    let stems = Map.new<str, str>()
+    let (mix_args, mix_label) = proj_mux_mix_build(doc, media, rat_from_i64(24), start, end, stems)?
+    let graph = mix_args[mix_args.len() - 1u64].clone()
+    let pcm = "${dir}/${tag}.pcm"
+    let args: Vec<str> = [
+        "-hide_banner", "-loglevel", "error", "-y", "-copyts", "-start_at_zero",
+        "-f", "lavfi", "-i", "nullsrc=s=16x16:r=24:d=0.05",
+    ]
+    for i in 0..mix_args.len() { args.push(mix_args[i].clone()) }
+    args.push("-map")
+    args.push(mix_label)
+    args.push("-f")
+    args.push("s16le")
+    args.push(pcm.clone())
+    let _ = parity_run_ffmpeg(args)?
+    (std.sys.Fs.read(pcm)?, graph)
+}
+
+priv fn changed_stereo_pairs(a: [u8], b: [u8], start_pair: u64, count: u64) -> u64 {
+    let diff: u64 = 0
+    for i in start_pair..(start_pair + count) {
+        let off = i * 4u64
+        if a[off] != b[off] || a[off + 1] != b[off + 1]
+            || a[off + 2] != b[off + 2] || a[off + 3] != b[off + 3] {
+            diff += 1
+        }
+    }
+    diff
+}
+
+priv fn peak_s16_abs(pcm: [u8], start_pair: u64, count: u64) -> i64 {
+    let best: i64 = 0
+    for i in start_pair..(start_pair + count) {
+        let off = i * 4u64
+        for ch in 0..2u64 {
+            let raw = std.bytes.load_u16_le(pcm, off + ch * 2u64).to_i64()
+            let val = if raw >= 32768 { raw - 65536 } else { raw }
+            let mag = val.abs()
+            if mag > best { best = mag }
+        }
+    }
+    best
+}
+
+priv fn expect_zero_changed(label: str, a: [u8], b: [u8], start_pair: u64, count: u64)
+    fails { ProjError } {
+    let n = changed_stereo_pairs(a, b, start_pair, count)
+    if n != 0 {
+        fail proj_failed("${label}: ${n} of ${count} stereo PCM pairs changed")
+    }
+}
+
+test "project.render_audio: editing adjacent gain_db keeps retimed 1/2x clip a byte-identical" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, Host } {
+        let dir = "target/bloodshot_retime_gain_join_a"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        // 48 kHz stereo PCM16: 10 ms 800 Hz pulse at 190 ms (sample 9120); clip b is silent.
+        let wav = "${dir}/src.wav"
+        write_pulse_wav(wav, 48000u64, [(9120u64, 480u64, 0.5)])?
+        let media: Vec<ProjMediaMetadata> = [proj_probe_file_media("s", wav)?]
+
+        let ca = "{\"id\":\"a\",\"src\":\"s\",\"at\":0,\"in\":4,\"duration\":4,\"track\":0,\"speed\":\"1/2\"}"
+        let doc0 = build_audio_doc("${ca},{\"id\":\"b\",\"src\":\"s\",\"at\":4,\"in\":6,\"duration\":4,\"track\":0,\"speed\":\"1/2\",\"gain_db\":0}")?
+        let doc_m6 = build_audio_doc("${ca},{\"id\":\"b\",\"src\":\"s\",\"at\":4,\"in\":6,\"duration\":4,\"track\":0,\"speed\":\"1/2\",\"gain_db\":-6}")?
+        let doc_p6 = build_audio_doc("${ca},{\"id\":\"b\",\"src\":\"s\",\"at\":4,\"in\":6,\"duration\":4,\"track\":0,\"speed\":\"1/2\",\"gain_db\":6}")?
+
+        let diff = proj_ops_diff(doc0, doc_m6)?
+        let dirty = pjson_arr_items(pjson_get(diff, "dirty") ?? PJson.Null)
+        assert dirty.len() == 1u64
+        let span = pjson_arr_items(dirty[0])
+        assert (pjson_as_i64(span[0]) ?? -1) == 4 && (pjson_as_i64(span[1]) ?? -1) == 8
+
+        let pcm0 = render_prores_pcm(doc0, media.view_of(), dir, "r0", 0, 8)?
+        let pcm_m6 = render_prores_pcm(doc_m6, media.view_of(), dir, "rm6", 0, 8)?
+        let pcm_p6 = render_prores_pcm(doc_p6, media.view_of(), dir, "rp6", 0, 8)?
+        assert pcm0.len() == 64000u64 && pcm_m6.len() == 64000u64 && pcm_p6.len() == 64000u64
+        expect_zero_changed("1/2x b=0->-6 clip a", pcm0.view_of(), pcm_m6.view_of(), 0u64, 8000u64)?
+        expect_zero_changed("1/2x b=0->+6 clip a", pcm0.view_of(), pcm_p6.view_of(), 0u64, 8000u64)?
+
+        // Audible pulse in b (280 ms = sample 13440): b scales by -6 dB while a stays byte-identical.
+        let wav_ab = "${dir}/src_ab.wav"
+        write_pulse_wav(wav_ab, 48000u64, [(9120u64, 480u64, 0.5), (13440u64, 480u64, 0.5)])?
+        let media_ab: Vec<ProjMediaMetadata> = [proj_probe_file_media("s", wav_ab)?]
+        let (ab0, g0) = bounce_mux_pcm(doc0, media_ab.view_of(), dir, "ab0", 0, 8)?
+        let (ab_m6, _) = bounce_mux_pcm(doc_m6, media_ab.view_of(), dir, "abm6", 0, 8)?
+        assert !g0.contains("asplit")
+        assert ab0.len() == 64000u64 && ab_m6.len() == 64000u64
+        expect_zero_changed("mux 1/2x audible b clip a", ab0.view_of(), ab_m6.view_of(), 0u64, 8000u64)?
+        let pk0 = peak_s16_abs(ab0.view_of(), 8000u64, 8000u64)
+        let pk_m6 = peak_s16_abs(ab_m6.view_of(), 8000u64, 8000u64)
+        assert pk0 > 4000
+        let ratio = pk_m6.to_f64() / pk0.to_f64()
+        assert ratio > 0.49 && ratio < 0.515
+
+        // Partial range [0, 4) drops the unused segment without emitting asplit; [2, 6) stays exact.
+        let (part_a, ga) = bounce_mux_pcm(doc_m6, media_ab.view_of(), dir, "pa", 0, 4)?
+        assert !ga.contains("asplit")
+        expect_zero_changed("partial [0,4)", ab_m6.view_of(), part_a.view_of(), 0u64, 8000u64)?
+        let (part_mid, _) = bounce_mux_pcm(doc_m6, media_ab.view_of(), dir, "pm", 2, 6)?
+        assert part_mid.len() == 32000u64
+        for i in 0..32000u64 { assert part_mid[i] == ab_m6[16000u64 + i] }
+
+        // Outer fades on the joined run keep clip a byte-identical (concat timebase restored).
+        let fa = "{\"id\":\"a\",\"src\":\"s\",\"at\":0,\"in\":4,\"duration\":4,\"track\":0,\"speed\":\"1/2\",\"fade_in\":1}"
+        let fd0 = build_audio_doc("${fa},{\"id\":\"b\",\"src\":\"s\",\"at\":4,\"in\":6,\"duration\":4,\"track\":0,\"speed\":\"1/2\",\"fade_out\":1,\"gain_db\":0}")?
+        let fdm6 = build_audio_doc("${fa},{\"id\":\"b\",\"src\":\"s\",\"at\":4,\"in\":6,\"duration\":4,\"track\":0,\"speed\":\"1/2\",\"fade_out\":1,\"gain_db\":-6}")?
+        let (fp0, _) = bounce_mux_pcm(fd0, media_ab.view_of(), dir, "fp0", 0, 8)?
+        let (fpm6, _) = bounce_mux_pcm(fdm6, media_ab.view_of(), dir, "fpm6", 0, 8)?
+        expect_zero_changed("faded 1/2x clip a", fp0.view_of(), fpm6.view_of(), 0u64, 8000u64)?
+    }
+}
+
+test "project.render_audio: 3-clip 1/2x, 2x, 1x, equal-gain unsplit, and multi-track joins" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, Host } {
+        let dir = "target/bloodshot_retime_gain_join_b"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        // Pulses in source intervals for 1/2x (a=190ms, b=280ms, c=360ms) and 2x (a=400ms, b=600ms).
+        let wav = "${dir}/src.wav"
+        write_pulse_wav(wav, 48000u64, [
+            (9120u64, 480u64, 0.4),
+            (13440u64, 480u64, 0.4),
+            (17280u64, 480u64, 0.4),
+            (19200u64, 480u64, 0.4),
+            (28800u64, 480u64, 0.4),
+        ])?
+        let media: Vec<ProjMediaMetadata> = [proj_probe_file_media("s", wav)?]
+
+        // 3 contiguous 1/2x clips: editing b.gain_db leaves both a and c byte-identical.
+        let a3 = "{\"id\":\"a\",\"src\":\"s\",\"at\":0,\"in\":4,\"duration\":4,\"track\":0,\"speed\":\"1/2\"}"
+        let c3 = "{\"id\":\"c\",\"src\":\"s\",\"at\":8,\"in\":8,\"duration\":4,\"track\":0,\"speed\":\"1/2\"}"
+        let d3_0 = build_audio_doc("${a3},{\"id\":\"b\",\"src\":\"s\",\"at\":4,\"in\":6,\"duration\":4,\"track\":0,\"speed\":\"1/2\",\"gain_db\":0},${c3}")?
+        let d3_m6 = build_audio_doc("${a3},{\"id\":\"b\",\"src\":\"s\",\"at\":4,\"in\":6,\"duration\":4,\"track\":0,\"speed\":\"1/2\",\"gain_db\":-6},${c3}")?
+        let (p3_0, _) = bounce_mux_pcm(d3_0, media.view_of(), dir, "t3_0", 0, 12)?
+        let (p3_m6, _) = bounce_mux_pcm(d3_m6, media.view_of(), dir, "t3_m6", 0, 12)?
+        assert p3_0.len() == 96000u64 && p3_m6.len() == 96000u64
+        expect_zero_changed("3-clip 1/2x clip a", p3_0.view_of(), p3_m6.view_of(), 0u64, 8000u64)?
+        expect_zero_changed("3-clip 1/2x clip c", p3_0.view_of(), p3_m6.view_of(), 16000u64, 8000u64)?
+        assert peak_s16_abs(p3_m6.view_of(), 8000u64, 8000u64) < peak_s16_abs(p3_0.view_of(), 8000u64, 8000u64)
+
+        // speed: "2" (fast-forward) and speed: "1" control.
+        let f2_a = "{\"id\":\"a\",\"src\":\"s\",\"at\":0,\"in\":4,\"duration\":4,\"track\":0,\"speed\":\"2\"}"
+        let f2_0 = build_audio_doc("${f2_a},{\"id\":\"b\",\"src\":\"s\",\"at\":4,\"in\":12,\"duration\":4,\"track\":0,\"speed\":\"2\",\"gain_db\":0}")?
+        let f2_m6 = build_audio_doc("${f2_a},{\"id\":\"b\",\"src\":\"s\",\"at\":4,\"in\":12,\"duration\":4,\"track\":0,\"speed\":\"2\",\"gain_db\":-6}")?
+        let (pf2_0, _) = bounce_mux_pcm(f2_0, media.view_of(), dir, "f2_0", 0, 8)?
+        let (pf2_m6, _) = bounce_mux_pcm(f2_m6, media.view_of(), dir, "f2_m6", 0, 8)?
+        expect_zero_changed("2x clip a", pf2_0.view_of(), pf2_m6.view_of(), 0u64, 8000u64)?
+
+        let f1_a = "{\"id\":\"a\",\"src\":\"s\",\"at\":0,\"in\":4,\"duration\":4,\"track\":0,\"speed\":\"1\"}"
+        let f1_0 = build_audio_doc("${f1_a},{\"id\":\"b\",\"src\":\"s\",\"at\":4,\"in\":8,\"duration\":4,\"track\":0,\"speed\":\"1\",\"gain_db\":0}")?
+        let f1_m6 = build_audio_doc("${f1_a},{\"id\":\"b\",\"src\":\"s\",\"at\":4,\"in\":8,\"duration\":4,\"track\":0,\"speed\":\"1\",\"gain_db\":-6}")?
+        let (pf1_0, _) = bounce_mux_pcm(f1_0, media.view_of(), dir, "f1_0", 0, 8)?
+        let (pf1_m6, _) = bounce_mux_pcm(f1_m6, media.view_of(), dir, "f1_m6", 0, 8)?
+        expect_zero_changed("1x clip a", pf1_0.view_of(), pf1_m6.view_of(), 0u64, 8000u64)?
+
+        // Equal gain_db (both 0 and both -3) matches a single unsplit retimed clip with no asplit.
+        for g in [0i64, -3i64] {
+            let split_doc = build_audio_doc(
+                "{\"id\":\"a\",\"src\":\"s\",\"at\":0,\"in\":4,\"duration\":4,\"track\":0,\"speed\":\"1/2\",\"gain_db\":${g}},{\"id\":\"b\",\"src\":\"s\",\"at\":4,\"in\":6,\"duration\":4,\"track\":0,\"speed\":\"1/2\",\"gain_db\":${g}}"
+            )?
+            let whole_doc = build_audio_doc(
+                "{\"id\":\"w\",\"src\":\"s\",\"at\":0,\"in\":4,\"duration\":8,\"track\":0,\"speed\":\"1/2\",\"gain_db\":${g}}"
+            )?
+            let (ps, gs) = bounce_mux_pcm(split_doc, media.view_of(), dir, "eq_s_${g}", 0, 8)?
+            let (pw, gw) = bounce_mux_pcm(whole_doc, media.view_of(), dir, "eq_w_${g}", 0, 8)?
+            assert !gs.contains("asplit") && gs == gw
+            expect_zero_changed("equal gain ${g} vs unsplit", pw.view_of(), ps.view_of(), 0u64, 16000u64)?
+        }
+
+        // Two independent joined runs with differing gain_db on tracks 0 and 1 share no pad labels.
+        let mt = build_audio_doc(
+            "{\"id\":\"a0\",\"src\":\"s\",\"at\":0,\"in\":4,\"duration\":4,\"track\":0,\"speed\":\"1/2\",\"gain_db\":0},{\"id\":\"b0\",\"src\":\"s\",\"at\":4,\"in\":6,\"duration\":4,\"track\":0,\"speed\":\"1/2\",\"gain_db\":-6},{\"id\":\"a1\",\"src\":\"s\",\"at\":0,\"in\":4,\"duration\":4,\"track\":1,\"speed\":\"1/2\",\"gain_db\":-3},{\"id\":\"b1\",\"src\":\"s\",\"at\":4,\"in\":6,\"duration\":4,\"track\":1,\"speed\":\"1/2\",\"gain_db\":3}"
+        )?
+        let (pmt, _) = bounce_mux_pcm(mt, media.view_of(), dir, "mt", 0, 8)?
+        assert pmt.len() == 64000u64
+    }
+}
