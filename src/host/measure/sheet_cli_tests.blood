@@ -129,3 +129,165 @@ test "sheet.cli: --in directory sorts frame filenames naturally without u64 over
         }
     }
 }
+
+/// Computes `(ast_depth, max_paren_depth)` for a `select='...'` expression using
+/// FFmpeg `libavutil/eval.c`'s left-associative `+` rule (`MAX_DEPTH = 100`).
+priv fn sheet_test_parse_primary(body: str, mut pos: u64, paren: u64) -> (u64, u64) {
+    if body.byte(pos) == '(' {
+        pos += 1
+        let (d, mp) = sheet_test_parse_sum(body, mut pos, paren + 1)
+        assert pos < body.len() && body.byte(pos) == ')'
+        pos += 1
+        return (d, mp)
+    }
+    while pos < body.len() && body.byte(pos) != ')' { pos += 1 }
+    assert pos < body.len() && body.byte(pos) == ')'
+    pos += 1
+    (1u64, paren + 1)
+}
+
+priv fn sheet_test_parse_sum(body: str, mut pos: u64, paren: u64) -> (u64, u64) {
+    let (d, mp) = sheet_test_parse_primary(body, mut pos, paren)
+    while pos < body.len() && body.byte(pos) == '+' {
+        pos += 1
+        let (d2, mp2) = sheet_test_parse_primary(body, mut pos, paren)
+        d = (if d > d2 { d } else { d2 }) + 1
+        if mp2 > mp { mp = mp2 }
+    }
+    (d, mp)
+}
+
+priv fn sheet_test_expr_depth(expr: str) -> (u64, u64) {
+    assert expr.starts_with("select='") && expr.ends_with("'")
+    let body = expr[8..expr.len() - 1].clone()
+    let pos: u64 = 0
+    let res = sheet_test_parse_sum(body, mut pos, 0)
+    assert pos == body.len()
+    res
+}
+
+priv fn sheet_test_assert_tiles(png_path: str, cols: u64, tile_px: u64, want: [u64])
+    needs { Host } fails { Error } {
+    let img = load_rgb_image(png_path)?
+    let rows = (want.len + cols - 1) / cols
+    assert img.width.to_u64() == cols * tile_px
+    assert img.height.to_u64() == rows * tile_px
+    let stride = img.width.to_u64()
+    for i in 0..want.len {
+        let x = (i % cols) * tile_px
+        let y = (i / cols) * tile_px
+        let off = (y * stride + x) * 3
+        let idx = want[i]
+        let got_idx = img.rgb[off].to_u64() + img.rgb[off + 1].to_u64() * 256
+        assert got_idx == idx
+        assert img.rgb[off + 2] == 77u8
+    }
+}
+
+test "sheet.cli: select expression stays under FFmpeg MAX_DEPTH 100 and collapses runs" {
+    assert sheet_select_expr([0u64]) == "select='eq(n\\,0)'"
+    assert sheet_select_expr([0u64, 1u64, 2u64]) == "select='between(n\\,0\\,2)'"
+    assert sheet_select_expr([0u64, 2u64, 5u64, 6u64, 7u64, 10u64])
+        == "select='(eq(n\\,0)+eq(n\\,2))+(between(n\\,5\\,7)+eq(n\\,10))'"
+    // No overflow when checking adjacency at u64::MAX.
+    assert sheet_select_expr([std.u64.MAX - 1, std.u64.MAX])
+        == "select='between(n\\,${std.u64.MAX - 1}\\,${std.u64.MAX})'"
+
+    let counts: [u64; 5] = [100, 101, 200, 256, 500]
+    for c in 0..counts.len() {
+        let n = counts[c]
+        let sparse: Vec<u64> = []
+        for i in 0..n { sparse.push(i * 2) }
+        let expr = sheet_select_expr(sparse.view_of())
+        let (ast_d, paren_d) = sheet_test_expr_depth(expr)
+        assert ast_d <= 16
+        assert paren_d <= 16
+    }
+
+    // Worst-case batch of 20-digit `between` runs stays under 8 KB (well below Windows' 32 KB limit).
+    let huge: Vec<(u64, u64)> = []
+    let base = std.u64.MAX - 1000
+    for i in 0..SHEET_SELECT_MAX_TERMS {
+        let lo = base + i * 3
+        huge.push((lo, lo + 1))
+    }
+    let batch_expr = sheet_select_runs_expr(huge.view_of(), 0, huge.len())
+    assert batch_expr.len() < 8192
+    let (bd, bp) = sheet_test_expr_depth(batch_expr)
+    assert bd <= 8 && bp <= 8
+}
+
+test "sheet.cli: video --count and --frames extract >100 frames in exact order" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("sheet-vid-depth")
+        let root = "target/sheet-vid-depth-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 400-frame 4x4 lossless RGB24 MOV; frame k encodes k in (R, G) and 77 in B.
+        let total: u64 = 400
+        let px: u64 = 4
+        let raw: Vec<u8> = Vec.with_capacity(total * px * px * 3)
+        for k in 0..total {
+            let r = (k % 256).to_u8()
+            let g = (k / 256).to_u8()
+            for _p in 0..(px * px) {
+                raw.push(r)
+                raw.push(g)
+                raw.push(77u8)
+            }
+        }
+        let raw_path = std.path.join_in(flavor, root, "frames.rgb")
+        std.sys.Fs.write(raw_path, raw)?
+        let mov = std.path.join_in(flavor, root, "clip.mov")
+        let enc = std.sys.command("ffmpeg")
+        enc.args = [
+            "-nostdin", "-y", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "4x4", "-r", "30",
+            "-i", raw_path, "-c:v", "png", mov.clone(),
+        ]
+        let enc_out = std.sys.Process.run_status(enc)?
+        assert enc_out.status is std.sys.Exit.Code { code: 0u8 }
+
+        // --count 0 is rejected; --count 1, 101 (single >100-term batch), 200 (multi-batch),
+        // 400 (== total), and 500 (> total) all preserve exact frame count and order.
+        let out0 = std.path.join_in(flavor, root, "c0.png")
+        assert run_sheet_args(["--in", mov.clone(), "--count", "0", "--out", out0]) == 2u8
+
+        let cases: [u64; 5] = [1, 101, 200, 400, 500]
+        for ci in 0..cases.len() {
+            let cnt = cases[ci]
+            let out = std.path.join_in(flavor, root, "c${cnt}.png")
+            let cols: u64 = if cnt == 1 { 1 } else { 20 }
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let rc = run_sheet_args([
+                "--in", mov.clone(), "--count", "$cnt",
+                "--cols", "$cols", "--gap", "0", "--out", out.clone(), "--json",
+            ])
+            assert rc == 0u8
+            let want = sheet_pick_indices(total, SheetSelect.Count { count: cnt })?
+            let json = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert json.contains("\"tiles\":${want.len()}")
+            sheet_test_assert_tiles(out, cols, px, want.view_of())?
+        }
+
+        // Unsorted, duplicate, and mixed contiguous/sparse --frames with >100 unique indices.
+        let want_f: Vec<u64> = [399, 10, 11, 12, 2]
+        for i in 0..105u64 { want_f.push(i * 3) }
+        want_f.push(10)
+        let spec: str = ""
+        for i in 0..want_f.len() {
+            if i > 0 { spec.push(",") }
+            spec.push("${want_f[i]}")
+        }
+        let out_f = std.path.join_in(flavor, root, "frames.png")
+        let rc_f = run_sheet_args([
+            "--in", mov.clone(), "--frames", spec,
+            "--cols", "20", "--gap", "0", "--out", out_f.clone(),
+        ])
+        assert rc_f == 0u8
+        sheet_test_assert_tiles(out_f, 20, px, want_f.view_of())?
+    }
+}
