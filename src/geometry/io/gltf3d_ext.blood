@@ -1,0 +1,169 @@
+/// glTF 2.0 extension validation (`extensionsRequired`, spec §3.10) and
+/// `KHR_texture_transform` parsing and UV baking (companion to `gltf3d.blood`).
+namespace bloodshot
+
+@derive(std.Json)
+priv struct GlbTextureTransform {
+    offset: Option<Vec<f32>>
+    rotation: f32 = 0.0
+    scale: Option<Vec<f32>>
+    texCoord: Option<u64>
+}
+
+@derive(std.Json)
+priv struct GlbTextureExtensions {
+    KHR_texture_transform: Option<GlbTextureTransform>
+}
+
+/// Validated `KHR_texture_transform` in glTF UV space (origin top-left, V down).
+@derive(Copy)
+priv struct GlbUvTransform {
+    ox: f32 = 0.0
+    oy: f32 = 0.0
+    rot: f32 = 0.0
+    sx: f32 = 1.0
+    sy: f32 = 1.0
+}
+
+/// Canonical bit representation of `GlbUvTransform` for `GlbStreams` deduplication
+/// (`-0.0` normalized to `+0.0` so `Eq` and `Hash` agree with numeric equality).
+@derive(Copy, Eq, Hash)
+priv struct GlbUvTransformKey {
+    ox: u32 = 0
+    oy: u32 = 0
+    rot: u32 = 0
+    sx: u32 = 0x3f80_0000
+    sy: u32 = 0x3f80_0000
+}
+
+priv fn supports_gltf_extension(name: str) -> bool {
+    match name {
+        "KHR_texture_transform"
+        | "KHR_materials_transmission"
+        | "KHR_materials_ior"
+        | "KHR_materials_emissive_strength"
+        | "KHR_materials_clearcoat"
+        | "KHR_materials_specular"
+        | "KHR_materials_sheen"
+        | "KHR_materials_volume" => true
+        _ => false
+    }
+}
+
+priv fn validate_required_extensions(names: [str]) fails { Error } {
+    for name in names {
+        if !supports_gltf_extension(name) {
+            fail err(ErrorKind.Io, "glTF: unsupported required extension '$name'")
+        }
+    }
+}
+
+/// Effective `TEXCOORD` set for a `textureInfo`: `KHR_texture_transform.texCoord`
+/// overrides `textureInfo.texCoord` when supplied.
+priv fn effective_tex_coord(info: GlbTextureInfo) -> u64 {
+    if info.extensions is .Some(ext) {
+        if ext.KHR_texture_transform is .Some(xf) {
+            if xf.texCoord is .Some(tc) { return tc }
+        }
+    }
+    info.texCoord
+}
+
+priv fn canonical_f32_bits(x: f32) -> u32 {
+    if x == 0.0f32 { 0u32 } else { x.to_bits() }
+}
+
+priv fn transform_cache_key(xf: GlbUvTransform) -> GlbUvTransformKey {
+    GlbUvTransformKey {
+        ox: canonical_f32_bits(xf.ox)
+        oy: canonical_f32_bits(xf.oy)
+        rot: canonical_f32_bits(xf.rot)
+        sx: canonical_f32_bits(xf.sx)
+        sy: canonical_f32_bits(xf.sy)
+    }
+}
+
+priv fn parse_vec2_finite(raw: Option<Vec<f32>>, fallback: f32, label: str) -> (f32, f32) fails { Error } {
+    let .Some(vals) = raw else { return (fallback, fallback) }
+    if vals.len() != 2 {
+        fail err(ErrorKind.Io, "glTF: KHR_texture_transform $label must have 2 components")
+    }
+    if !std.f32.is_finite(vals[0]) || !std.f32.is_finite(vals[1]) {
+        fail err(ErrorKind.Io, "glTF: non-finite KHR_texture_transform $label")
+    }
+    (vals[0], vals[1])
+}
+
+priv fn slot_uv_transform(info: GlbTextureInfo, is_normal: bool) -> GlbUvTransform fails { Error } {
+    if effective_tex_coord(info) != 0 {
+        fail err(ErrorKind.Io, "glTF: invalid texture or unsupported TEXCOORD set")
+    }
+    let .Some(ext) = info.extensions else { return GlbUvTransform {} }
+    let .Some(raw) = ext.KHR_texture_transform else { return GlbUvTransform {} }
+    let (ox, oy) = parse_vec2_finite(raw.offset, 0.0f32, "offset")?
+    let (sx, sy) = parse_vec2_finite(raw.scale, 1.0f32, "scale")?
+    if !std.f32.is_finite(raw.rotation) {
+        fail err(ErrorKind.Io, "glTF: non-finite KHR_texture_transform rotation")
+    }
+    // Metal and WGSL both derive tangent frames directly from triangle UV edges
+    // (with sign(det)), so baking rotation/mirroring rotates the normal-map basis
+    // automatically; only a zero scale collapses the UV Jacobian.
+    if is_normal && (sx == 0.0f32 || sy == 0.0f32) {
+        fail err(ErrorKind.Io, "glTF: KHR_texture_transform on normal texture has zero scale")
+    }
+    GlbUvTransform { ox, oy, rot: raw.rotation, sx, sy }
+}
+
+priv fn merge_uv_transform(
+    acc: Option<GlbUvTransform>, info: Option<GlbTextureInfo>, is_normal: bool,
+) -> Option<GlbUvTransform> fails { Error } {
+    let .Some(ref) = info else { return acc }
+    let xf = slot_uv_transform(ref, is_normal)?
+    if acc is .Some(prev) {
+        if transform_cache_key(prev) != transform_cache_key(xf) {
+            fail err(ErrorKind.Io, "glTF: mismatched KHR_texture_transform across material texture slots is not supported")
+        }
+        return .Some(prev)
+    }
+    .Some(xf)
+}
+
+/// Resolves the single shared `KHR_texture_transform` across all parsed texture
+/// slots of `m`. `Material3D` has one UV set and no per-slot UV transform, so
+/// differing transforms across slots fail rather than silently misrendering.
+priv fn material_uv_transform(m: GlbMaterial) -> GlbUvTransform fails { Error } {
+    let acc: Option<GlbUvTransform> = .None
+    if m.pbrMetallicRoughness is .Some(pbr) {
+        acc = merge_uv_transform(acc, pbr.baseColorTexture, false)?
+        acc = merge_uv_transform(acc, pbr.metallicRoughnessTexture, false)?
+    }
+    acc = merge_uv_transform(acc, m.normalTexture, true)?
+    acc = merge_uv_transform(acc, m.occlusionTexture, false)?
+    acc = merge_uv_transform(acc, m.emissiveTexture, false)?
+    if m.extensions is .Some(ext) {
+        if ext.KHR_materials_clearcoat is .Some(coat) {
+            acc = merge_uv_transform(acc, coat.clearcoatRoughnessTexture, false)?
+            acc = merge_uv_transform(acc, coat.clearcoatNormalTexture, true)?
+        }
+    }
+    acc ?? GlbUvTransform {}
+}
+
+/// Applies `T * R * S` in glTF UV space (CCW rotation with V pointing down:
+/// `R = [[cos, sin], [-sin, cos]]`) before the importer flips `v` to `1 - v`.
+priv fn apply_uv_transform(xf: GlbUvTransform, u: f32, v: f32) -> (f32, f32) fails { Error } {
+    if xf.ox == 0.0f32 && xf.oy == 0.0f32 && xf.rot == 0.0f32 && xf.sx == 1.0f32 && xf.sy == 1.0f32 {
+        return (u, v)
+    }
+    let su = xf.sx.to_f64() * u.to_f64()
+    let sv = xf.sy.to_f64() * v.to_f64()
+    let r = xf.rot.to_f64()
+    let c = std.f64.cos(r)
+    let s = std.f64.sin(r)
+    let tu = (su * c + sv * s + xf.ox.to_f64()).to_f32()
+    let tv = (-su * s + sv * c + xf.oy.to_f64()).to_f32()
+    if !std.f32.is_finite(tu) || !std.f32.is_finite(tv) {
+        fail err(ErrorKind.Io, "glTF: KHR_texture_transform produced non-finite UV")
+    }
+    (tu, tv)
+}
