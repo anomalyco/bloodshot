@@ -1,0 +1,248 @@
+/// Non-destructive WAV cue shaping for `AudioClip`: source region trimming,
+/// proportionally scaled raised-cosine edge fades, cue-relative linear-in-dB
+/// gain automation, and exact random-access windowed mixing onto the output
+/// sample grid.
+namespace bloodshot
+
+/// Upper clamp (dB) before narrowing a combined `f64` gain to `f32` for
+/// `audio.db_to_lin` (whose `fast_exp2` already clamps around `+361 dB`).
+priv const MAX_CLIP_GAIN_DB: f64 = 400.0
+
+@derive(Copy)
+priv struct OrderedGainKey {
+    priv at_ns: u64
+    priv order: u64
+    priv gain_db: f32
+}
+
+/// True when `clip` requests source trimming, edge fades, or gain automation.
+priv fn AudioClip.is_shaped(clip: AudioClip) -> bool {
+    clip.src_in_ns > 0u64
+        || clip.src_out_ns is .Some(_)
+        || clip.fade_in_ns > 0u64
+        || clip.fade_out_ns > 0u64
+        || !clip.gain_keys.is_empty()
+}
+
+/// True when any clip must be pre-mixed through `mix_delivery_window` instead of
+/// taking a raw single-clip passthrough or FFmpeg `amix` filter graph.
+priv fn audio_requires_premix(clips: [AudioClip]) -> bool {
+    for i in 0..clips.len {
+        if clips[i].is_shaped() || !std.f32.is_finite(clips[i].gain_db) {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolves `clip`'s `[src_in_ns, src_out_ns)` trim against `src` into an
+/// isolated source frame range `[first, end)` and normalized source sample rate.
+/// Past-EOF, empty, or inverted ranges return `(0, 0)` without underflow.
+priv fn resolve_clip_region(clip: AudioClip, dst_sr: u32, src: audio.Buffer) -> RegionSpan {
+    let src_sr = audio_rate_or(src.sample_rate, dst_sr)
+    let total = src.frames()
+    let first = audio.ns_to_frame(clip.src_in_ns, src_sr)
+    if first >= total {
+        return RegionSpan { src_sr, first: 0u64, end: 0u64 }
+    }
+    let end = match clip.src_out_ns {
+        .None => total
+        .Some(out_ns) => {
+            if out_ns <= clip.src_in_ns {
+                return RegionSpan { src_sr, first: 0u64, end: 0u64 }
+            }
+            std.num.min<u64>(total, audio.ns_to_frame(out_ns, src_sr))
+        }
+    }
+    if end <= first {
+        RegionSpan { src_sr, first: 0u64, end: 0u64 }
+    } else {
+        RegionSpan { src_sr, first, end }
+    }
+}
+
+/// Converts `fade_in_ns` and `fade_out_ns` to output frames and scales both
+/// proportionally when their sum exceeds `region_frames`, keeping both edges
+/// anchored at `0.0` with no overlap jump or `u64` overflow.
+priv fn scaled_fade_frames(fade_in_ns: u64, fade_out_ns: u64, dst_sr: u32, region_frames: u64) -> (u64, u64) {
+    if region_frames == 0u64 || dst_sr == 0u32 {
+        return (0u64, 0u64)
+    }
+    let fi_raw = audio.ns_to_frame(fade_in_ns, dst_sr)
+    let fo_raw = audio.ns_to_frame(fade_out_ns, dst_sr)
+    if fi_raw <= region_frames && fo_raw <= region_frames - fi_raw {
+        return (fi_raw, fo_raw)
+    }
+    if fi_raw == 0u64 { return (0u64, region_frames) }
+    if fo_raw == 0u64 { return (region_frames, 0u64) }
+    if region_frames == 1u64 { return (1u64, 1u64) }
+    let fi_f = fi_raw.to_f64()
+    let sum_f = fi_f + fo_raw.to_f64()
+    let scaled_in = audio_f64_to_u64_sat(region_frames.to_f64() * (fi_f / sum_f) + 0.5)
+    let fi = std.num.clamp<u64>(scaled_in, 1u64, region_frames - 1u64)
+    (fi, region_frames - fi)
+}
+
+/// Stably sorts `keys` by `at_ns`, preserving input order for duplicate
+/// timestamps. Returns `.None` if any key carries a non-finite `gain_db`.
+priv fn sort_gain_keys(keys: [GainKey]) -> Option<Vec<OrderedGainKey>> {
+    let out: Vec<OrderedGainKey> = Vec.with_capacity(keys.len)
+    for i in 0..keys.len {
+        let k = keys[i]
+        if !std.f32.is_finite(k.gain_db) { return .None }
+        out.push(OrderedGainKey { at_ns: k.at_ns, order: i, gain_db: k.gain_db })
+    }
+    out.sort_by { a: OrderedGainKey, b: OrderedGainKey =>
+        if a.at_ns < b.at_ns {
+            Ordering.Less
+        } else if a.at_ns > b.at_ns {
+            Ordering.Greater
+        } else if a.order < b.order {
+            Ordering.Less
+        } else if a.order > b.order {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    .Some(move out)
+}
+
+/// Evaluates stably sorted, non-empty `keys` at cue-relative `t_ns` (linear in
+/// dB, holding the first key before `keys[0]` and the last key after `keys[n-1]`,
+/// stepping cleanly to the later key on duplicate `at_ns`). Advances `cursor`
+/// monotonically for non-decreasing `t_ns`.
+priv fn eval_gain_keys_db(keys: [OrderedGainKey], t_ns: f64, mut cursor: u64) -> f64 {
+    let n = keys.len
+    while cursor + 1u64 < n && keys[cursor + 1u64].at_ns.to_f64() <= t_ns {
+        cursor += 1u64
+    }
+    let k0 = keys[cursor]
+    let t0 = k0.at_ns.to_f64()
+    if t_ns < t0 || cursor + 1u64 >= n {
+        return k0.gain_db.to_f64()
+    }
+    let k1 = keys[cursor + 1u64]
+    if k1.at_ns <= k0.at_ns {
+        return k1.gain_db.to_f64()
+    }
+    let span = (k1.at_ns - k0.at_ns).to_f64()
+    if !(span > 0.0) || !std.f64.is_finite(span) {
+        return k1.gain_db.to_f64()
+    }
+    let u = audio.clamp_f64((t_ns - t0) / span, 0.0, 1.0)
+    let g0 = k0.gain_db.to_f64()
+    let g1 = k1.gain_db.to_f64()
+    g0 + (g1 - g0) * u
+}
+
+@inline
+priv fn finite_pcm_sample(x: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { 0.0f32 }
+}
+
+@inline
+priv fn combined_gain_linear(base_db: f64, offset_db: f64) -> f64 {
+    let total_db = base_db + offset_db
+    if !std.f64.is_finite(total_db) || total_db <= SILENT_DBFS.to_f64() {
+        return 0.0
+    }
+    let clamped = if total_db > MAX_CLIP_GAIN_DB { MAX_CLIP_GAIN_DB } else { total_db }
+    let g = audio.db_to_lin(clamped.to_f32()).to_f64()
+    if std.f64.is_finite(g) && g > 0.0 { g } else { 0.0 }
+}
+
+/// Additively mixes `clip` (decoded as `src`) into `dst`, which covers absolute
+/// output frames `[window_start_f, window_start_f + dst.len() / 2)` at `dst_sr`.
+///
+/// Every output frame is evaluated strictly from its cue-relative frame index
+/// `i = out_frame - clip_start_frame`, so any excerpt matches the exact same
+/// slice of the full mix and shifting `clip.start_ns` by whole output frames
+/// shifts the shaped cue bit-identically. Non-finite `gain_db` on the clip or
+/// any `GainKey` silences the clip.
+priv fn mix_clip_into_window(
+    clip: AudioClip,
+    mut dst: Vec<f32>,
+    dst_sr: u32,
+    src: audio.Buffer,
+    window_start_f: u64,
+) {
+    let dst_frames = dst.len() / 2u64
+    if dst_sr == 0u32 || dst_frames == 0u64 || !std.f32.is_finite(clip.gain_db) {
+        return
+    }
+    if window_start_f == 0u64 && !clip.is_shaped() {
+        audio.mix_resampled(mut dst, dst_sr, src, clip.start_ns, 0u64, src.frames(), clip.gain_db, 0.0, 0.0)
+        return
+    }
+    let span = resolve_clip_region(clip, dst_sr, src)
+    if span.end <= span.first { return }
+    let region_dst_frames = audio.resampled_frames(span.end - span.first, span.src_sr, dst_sr)
+    if region_dst_frames == 0u64 { return }
+
+    let clip_start_f = audio.ns_to_frame(clip.start_ns, dst_sr)
+    let window_end_f = if dst_frames > std.u64.MAX - window_start_f {
+        std.u64.MAX
+    } else {
+        window_start_f + dst_frames
+    }
+    if clip_start_f >= window_end_f { return }
+    let i_start = if window_start_f > clip_start_f { window_start_f - clip_start_f } else { 0u64 }
+    if i_start >= region_dst_frames { return }
+    let i_end = std.num.min<u64>(region_dst_frames, window_end_f - clip_start_f)
+    let dst_base = if clip_start_f > window_start_f { clip_start_f - window_start_f } else { 0u64 }
+
+    let has_keys = !clip.gain_keys.is_empty()
+    let sorted_keys: Vec<OrderedGainKey> = if has_keys {
+        let .Some(ks) = sort_gain_keys(clip.gain_keys.view_of()) else { return }
+        move ks
+    } else {
+        []
+    }
+    let static_gain = if has_keys { 0.0 } else { audio.db_to_lin(clip.gain_db).to_f64() }
+    if !has_keys && (!std.f64.is_finite(static_gain) || !(static_gain > 0.0)) {
+        return
+    }
+
+    let (fi_len, fo_len) = scaled_fade_frames(clip.fade_in_ns, clip.fade_out_ns, dst_sr, region_dst_frames)
+    let data = src.samples.view_of()
+    let same_rate = span.src_sr == dst_sr
+    let rate = audio.PolyphaseResampler.new(span.src_sr, dst_sr)
+    let base_db = clip.gain_db.to_f64()
+    let sr_f = dst_sr.to_f64()
+    let keys_view = sorted_keys.view_of()
+    let cursor: u64 = 0u64
+
+    for i in i_start..i_end {
+        let gain = if has_keys {
+            let t_ns = i.to_f64() * 1_000_000_000.0 / sr_f
+            combined_gain_linear(base_db, eval_gain_keys_db(keys_view, t_ns, mut cursor))
+        } else {
+            static_gain
+        }
+        let env_in: f64 = if fi_len > 0u64 && i < fi_len {
+            0.5 - 0.5 * std.f64.cos(std.f64.PI * i.to_f64() / fi_len.to_f64())
+        } else {
+            1.0
+        }
+        let rem = region_dst_frames - 1u64 - i
+        let env_out: f64 = if fo_len > 0u64 && rem < fo_len {
+            0.5 - 0.5 * std.f64.cos(std.f64.PI * rem.to_f64() / fo_len.to_f64())
+        } else {
+            1.0
+        }
+        let g = gain * env_in * env_out
+        if !(g > 0.0) || !std.f64.is_finite(g) { continue }
+        let (left, right) = if same_rate {
+            let si = (span.first + i) * 2u64
+            (finite_pcm_sample(data[si]), finite_pcm_sample(data[si + 1u64]))
+        } else {
+            rate.sample_stereo(data, span.first, span.end, i)
+        }
+        let di = (dst_base + (i - i_start)) * 2u64
+        let next_l = dst[di] + (left.to_f64() * g).to_f32()
+        let next_r = dst[di + 1u64] + (right.to_f64() * g).to_f32()
+        if std.f32.is_finite(next_l) { dst[di] = next_l }
+        if std.f32.is_finite(next_r) { dst[di + 1u64] = next_r }
+    }
+}

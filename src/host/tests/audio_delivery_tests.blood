@@ -55,3 +55,420 @@ test "bloodshot.mix: pre-roll before a trim cannot ring through the slice bounda
     mix_region(mut dst, source, 0, ms(50), ms(100), 0.0, 0.0, 0.0)
     for i in 0..dst.samples.len() { assert dst.samples[i] == 0.0 }
 }
+
+priv fn constant_stereo(sr: u32, frames: u64, level: f32) -> audio.Buffer {
+    audio.Buffer { sample_rate: sr, samples: Vec.filled(frames * 2u64, level) }
+}
+
+priv fn write_wav_f32_fixture(path: str, buf: audio.Buffer) needs { std.sys.Fs } fails { Error } {
+    let bytes = try { audio.encode_wav_f32(buf)? } catch {
+        audio.Error { detail } => fail err(ErrorKind.Audio, "failed to encode f32 WAV: $detail")
+    }
+    try { std.sys.Fs.write(path, bytes)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Audio, "failed to write WAV '$path'")
+    }
+}
+
+priv fn extract_mov_wav(mov_path: str, wav_out: str) -> audio.Buffer needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = [
+        "-nostdin", "-y", "-v", "error",
+        "-i", mov_path.clone(),
+        "-map", "0:a:0", "-c:a", "pcm_s16le",
+        wav_out.clone(),
+    ]
+    cmd.stdout = std.sys.Stream.Null {}
+    cmd.stderr = std.sys.Stream.Capture {}
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Encode, "failed to spawn ffmpeg to extract audio")
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) {
+        fail err(ErrorKind.Encode, "ffmpeg audio extract failed: ${ran.stderr.trim()}")
+    }
+    read_wav(wav_out)?
+}
+
+priv fn encode_solid_mov(
+    out_path: str,
+    spec: CanvasSpec,
+    clips: [AudioClip],
+    opts: RenderOptions,
+    frames: u64,
+) needs { std.sys.Fs, std.sys.Process, Host } fails { Error } {
+    let bgra: Vec<u8> = Vec.filled(spec.frame_bytes(), 32u8)
+    let enc = Encoder.open(out_path, spec, clips, opts)?
+    let failed: Option<Error> = .None
+    for _ in 0..frames {
+        try { enc.write_frame(bgra.view_of())? } catch {
+            e => { failed = .Some(e); break }
+        }
+    }
+    if failed is .Some(e) {
+        enc.abort()
+        fail e
+    }
+    enc.close()?
+}
+
+test "bloodshot.mix: default AudioClip stays bit-identical to audio.mix_resampled across rates" {
+    provide { std.sys.SystemFs } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("audio-clip-default")
+        let dir = "target/audio-clip-default-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(dir)?
+        let p48 = "$dir/s48.wav"
+        let p44 = "$dir/s44.wav"
+        let p96 = "$dir/s96.wav"
+        write_wav_i16(p48, synthesize_sine_stereo(48000u32, 0.12, 440.0, 0.4))?
+        write_wav_i16(p44, synthesize_sine_stereo(44100u32, 0.12, 880.0, 0.35))?
+        write_wav_i16(p96, synthesize_sine_stereo(96000u32, 0.08, 1200.0, 0.25))?
+
+        let clips: Vec<AudioClip> = [
+            AudioClip { id: ClipId { raw: 0u32 }, path: p48.clone(), start_ns: 0, gain_db: -1.5 },
+            AudioClip { id: ClipId { raw: 1u32 }, path: p44.clone(), start_ns: ms(25), gain_db: -3.0 },
+            AudioClip { id: ClipId { raw: 2u32 }, path: p96.clone(), start_ns: ms(50), gain_db: 0.0 },
+        ]
+        assert !audio_requires_premix(clips.view_of())
+        let got = mix_delivery(clips.view_of(), .None)?
+
+        let s48 = read_wav(p48)?
+        let s44 = read_wav(p44)?
+        let s96 = read_wav(p96)?
+        let ref_samples: Vec<f32> = Vec.filled(got.samples.len(), 0.0)
+        audio.mix_resampled(mut ref_samples, audio.SR, s48, 0, 0, s48.frames(), -1.5, 0.0, 0.0)
+        audio.mix_resampled(mut ref_samples, audio.SR, s44, ms(25), 0, s44.frames(), -3.0, 0.0, 0.0)
+        audio.mix_resampled(mut ref_samples, audio.SR, s96, ms(50), 0, s96.frames(), 0.0, 0.0, 0.0)
+        assert got.samples == ref_samples
+
+        // Unshaped excerpt matches slicing the full mix bit-for-bit (including 44.1/96 kHz).
+        let skip = audio.ns_to_frame(ms(40), audio.SR)
+        let len = audio.ns_to_frame(ms(60), audio.SR)
+        let sub = mix_delivery_window(clips.view_of(), skip, .Some(len))?
+        assert sub.frames() == len
+        for i in 0..(len * 2u64) {
+            assert sub.samples[i] == got.samples[skip * 2u64 + i]
+        }
+
+        // Eq/Show work on shaped AudioClip and GainKey.
+        let k = GainKey { at_ns: ms(10), gain_db: -6.0 }
+        let shaped = AudioClip { gain_keys: [k], ..AudioClip.single(p48) }
+        assert shaped == shaped.clone()
+        assert std.text.show(shaped).contains("GainKey")
+        std.sys.Fs.remove_tree(dir) ?? ()
+    }
+}
+
+test "bloodshot.mix: AudioClip trims [src_in_ns, src_out_ns) cleanly at 48 kHz and 44.1 kHz" {
+    provide { std.sys.SystemFs } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("audio-clip-trim")
+        let dir = "target/audio-clip-trim-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(dir)?
+        let p48 = "$dir/ramp48.wav"
+        // 300 ms of 48 kHz: [0, 100ms) = 0.25, [100ms, 200ms) = 0.5, [200ms, 300ms) = -0.75.
+        let seg = 4800u64
+        let raw: Vec<f32> = Vec.with_capacity(seg * 6u64)
+        for i in 0..(seg * 3u64) {
+            let v: f32 = if i < seg { 0.25 } else if i < seg * 2u64 { 0.5 } else { -0.75 }
+            raw.push(v)
+            raw.push(v)
+        }
+        write_wav_f32_fixture(p48, audio.Buffer { sample_rate: 48000u32, samples: move raw })?
+
+        // Unbounded mix ends at the trimmed region end (20 ms + 100 ms = 120 ms), not full 300 ms.
+        let mid = AudioClip {
+            start_ns: ms(20), src_in_ns: ms(100), src_out_ns: .Some(ms(200)),
+            ..AudioClip.single(p48)
+        }
+        let mixed = mix_delivery([mid], .None)?
+        assert mixed.frames() == 960u64 + 4800u64
+        for f in 0..960u64 { assert mixed.samples[f * 2u64] == 0.0 }
+        for f in 960u64..(960u64 + 4800u64) { assert mixed.samples[f * 2u64] == 0.5 }
+
+        // Open-ended and overflowing src_out_ns both clamp cleanly to EOF.
+        let tail_open = AudioClip { src_in_ns: ms(200), ..AudioClip.single(p48) }
+        let tail_max = AudioClip { src_in_ns: ms(200), src_out_ns: .Some(std.u64.MAX), ..AudioClip.single(p48) }
+        let m_open = mix_delivery([tail_open], .None)?
+        let m_max = mix_delivery([tail_max], .None)?
+        assert m_open.frames() == 4800u64 && m_open.samples == m_max.samples
+        assert m_open.samples[0] == -0.75 && m_open.samples[4799u64 * 2u64] == -0.75
+
+        // Past-EOF, zero-length, inverted, and u64.MAX in-points produce 0 frames and exact silence.
+        let empties: Vec<AudioClip> = [
+            AudioClip { start_ns: ms(50), src_in_ns: ms(300), ..AudioClip.single(p48) },
+            AudioClip { start_ns: ms(50), src_in_ns: std.u64.MAX, ..AudioClip.single(p48) },
+            AudioClip { src_out_ns: .Some(0u64), ..AudioClip.single(p48) },
+            AudioClip { src_in_ns: ms(150), src_out_ns: .Some(ms(150)), ..AudioClip.single(p48) },
+            AudioClip { src_in_ns: ms(200), src_out_ns: .Some(ms(100)), ..AudioClip.single(p48) },
+        ]
+        for c in empties.view_of() {
+            let unb = mix_delivery([c.clone()], .None)?
+            assert unb.frames() == 0u64
+            let bnd = mix_delivery([c.clone()], .Some(480u64))?
+            assert bnd.frames() == 480u64
+            for s in bnd.samples.view_of() { assert s == 0.0 }
+        }
+
+        // 44.1 kHz source: pre-roll impulse before src_in_ns stays isolated and length matches trimmed span.
+        let p44 = "$dir/s44.wav"
+        let s44 = constant_stereo(44100u32, 8820u64, 0.0)
+        s44.samples[2204u64 * 2u64] = 1.0
+        for f in 2205u64..6615u64 {
+            s44.samples[f * 2u64] = 0.5
+            s44.samples[f * 2u64 + 1u64] = 0.5
+        }
+        write_wav_f32_fixture(p44, s44)?
+        let c44 = AudioClip { src_in_ns: ms(50), src_out_ns: .Some(ms(150)), ..AudioClip.single(p44) }
+        let m44 = mix_delivery([c44], .None)?
+        assert m44.frames() == audio.resampled_frames(4410u64, 44100u32, 48000u32)
+        assert (m44.samples[0] - 0.5).abs() < 1.0e-5
+        assert (m44.samples[2400u64 * 2u64] - 0.5).abs() < 1.0e-5
+        std.sys.Fs.remove_tree(dir) ?? ()
+    }
+}
+
+test "bloodshot.mix: AudioClip edge fades hit zero, midpoint, and scale overlaps without jumps" {
+    let src = constant_stereo(48000u32, 4800u64, 1.0)
+    // 10 ms fade-in (480 frames), 20 ms fade-out (960 frames) on a 100 ms (4800-frame) clip.
+    let c = AudioClip { fade_in_ns: ms(10), fade_out_ns: ms(20), ..AudioClip.single("mem.wav") }
+    let dst: Vec<f32> = Vec.filled(4800u64 * 2u64, 0.0)
+    mix_clip_into_window(c, mut dst, 48000u32, src, 0u64)
+    assert dst[0] == 0.0
+    assert (dst[240u64 * 2u64] - 0.5).abs() < 1.0e-6
+    assert dst[480u64 * 2u64] == 1.0
+    assert dst[2400u64 * 2u64] == 1.0
+    assert (dst[(4799u64 - 480u64) * 2u64] - 0.5).abs() < 1.0e-6
+    assert dst[4799u64 * 2u64] == 0.0
+
+    // Overlapping fades: 1:3 ratio (100 ms + 300 ms) on 100 ms (4800 frames) -> 1200 + 3600 frames.
+    assert scaled_fade_frames(ms(100), ms(300), 48000u32, 4800u64) == (1200u64, 3600u64)
+    let ov = AudioClip { fade_in_ns: ms(100), fade_out_ns: ms(300), ..AudioClip.single("mem.wav") }
+    let ov_dst: Vec<f32> = Vec.filled(4800u64 * 2u64, 0.0)
+    mix_clip_into_window(ov, mut ov_dst, 48000u32, src, 0u64)
+    assert ov_dst[0] == 0.0 && ov_dst[4799u64 * 2u64] == 0.0
+    assert (ov_dst[600u64 * 2u64] - 0.5).abs() < 1.0e-6
+    assert ov_dst[1199u64 * 2u64] > 0.999 && ov_dst[1200u64 * 2u64] > 0.999
+    for f in 0..4800u64 {
+        let v = ov_dst[f * 2u64]
+        assert std.f32.is_finite(v) && v >= 0.0 && v <= 1.0
+        if f > 0u64 {
+            assert (v - ov_dst[(f - 1u64) * 2u64]).abs() < 0.002
+        }
+    }
+
+    // Extreme u64.MAX fades and 1-frame region stay bounded, finite, and overflow-free.
+    assert scaled_fade_frames(std.u64.MAX, std.u64.MAX, 48000u32, 100u64) == (50u64, 50u64)
+    assert scaled_fade_frames(std.u64.MAX, 0u64, 48000u32, 100u64) == (100u64, 0u64)
+    let one = constant_stereo(48000u32, 1u64, 1.0)
+    let one_dst: Vec<f32> = Vec.filled(2u64, 0.0)
+    let c_max = AudioClip { fade_in_ns: std.u64.MAX, fade_out_ns: std.u64.MAX, ..AudioClip.single("mem.wav") }
+    mix_clip_into_window(c_max, mut one_dst, 48000u32, one, 0u64)
+    assert one_dst[0] == 0.0 && one_dst[1] == 0.0
+}
+
+test "bloodshot.mix: AudioClip gain_keys interpolate in dB, step on ties, guard non-finite, and shift cleanly" {
+    let src = constant_stereo(48000u32, 19200u64, 1.0) // 400 ms
+    // Deliberately unsorted keys, with a duplicate timestamp at 200 ms stepping -12 -> -24 dB.
+    let keys: Vec<GainKey> = [
+        GainKey { at_ns: ms(300), gain_db: -6.0 },
+        GainKey { at_ns: ms(200), gain_db: -12.0 },
+        GainKey { at_ns: ms(100), gain_db: 0.0 },
+        GainKey { at_ns: ms(200), gain_db: -24.0 },
+    ]
+    let clip = AudioClip { gain_db: -3.0, gain_keys: keys.clone(), ..AudioClip.single("mem.wav") }
+    let dst: Vec<f32> = Vec.filled(19200u64 * 2u64, 0.0)
+    mix_clip_into_window(clip, mut dst, 48000u32, src, 0u64)
+
+    // Hold before first key (0..100 ms): -3 + 0 = -3 dB.
+    assert (dst[0] - db_to_linear(-3.0)).abs() < 1.0e-6
+    assert (dst[2400u64 * 2u64] - db_to_linear(-3.0)).abs() < 1.0e-6
+    // Midpoint of 100..200 ms ramp (150 ms = frame 7200): -3 + (-6) = -9 dB.
+    assert (dst[7200u64 * 2u64] - db_to_linear(-9.0)).abs() < 1.0e-5
+    // Just before 200 ms approaches -3 + (-12) = -15 dB; exactly at 200 ms (frame 9600) steps to -27 dB.
+    assert (dst[9599u64 * 2u64] - db_to_linear(-15.0)).abs() < 5.0e-4
+    assert (dst[9600u64 * 2u64] - db_to_linear(-27.0)).abs() < 1.0e-5
+    // Midpoint of 200..300 ms ramp (250 ms = frame 12000): -3 + (-15) = -18 dB.
+    assert (dst[12000u64 * 2u64] - db_to_linear(-18.0)).abs() < 1.0e-5
+    // Hold after last key (350 ms = frame 16800): -3 + (-6) = -9 dB.
+    assert (dst[16800u64 * 2u64] - db_to_linear(-9.0)).abs() < 1.0e-6
+
+    // Shift invariance: moving start_ns by +0.5 s shifts the entire shaped cue by exactly 24,000 frames.
+    let shifted = AudioClip { start_ns: ms(500), gain_db: -3.0, gain_keys: keys, ..AudioClip.single("mem.wav") }
+    let shift_f = 24000u64
+    let dst_s: Vec<f32> = Vec.filled((shift_f + 19200u64) * 2u64, 0.0)
+    mix_clip_into_window(shifted, mut dst_s, 48000u32, src, 0u64)
+    for i in 0..(shift_f * 2u64) { assert dst_s[i] == 0.0 }
+    for i in 0..(19200u64 * 2u64) { assert dst_s[shift_f * 2u64 + i] == dst[i] }
+
+    // Combined gain <= -120 dB is exact silence; huge positive gain stays finite.
+    let muted = AudioClip {
+        gain_db: -60.0,
+        gain_keys: [GainKey { at_ns: 0, gain_db: -60.0 }],
+        ..AudioClip.single("mem.wav")
+    }
+    let m_dst: Vec<f32> = Vec.filled(64u64, 0.0)
+    mix_clip_into_window(muted, mut m_dst, 48000u32, src, 0u64)
+    for s in m_dst.view_of() { assert s == 0.0 }
+
+    let huge = AudioClip {
+        gain_db: 1.0e30f32,
+        gain_keys: [GainKey { at_ns: 0, gain_db: 1.0e30f32 }],
+        ..AudioClip.single("mem.wav")
+    }
+    let h_dst: Vec<f32> = Vec.filled(64u64, 0.0)
+    mix_clip_into_window(huge, mut h_dst, 48000u32, src, 0u64)
+    for s in h_dst.view_of() { assert std.f32.is_finite(s) }
+
+    // Non-finite clip.gain_db or GainKey.gain_db silences the clip without NaN/Inf.
+    for bad in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+        let bc = AudioClip { gain_db: bad, ..AudioClip.single("mem.wav") }
+        let bk = AudioClip {
+            gain_keys: [GainKey { at_ns: 0, gain_db: 0.0 }, GainKey { at_ns: ms(50), gain_db: bad }],
+            ..AudioClip.single("mem.wav")
+        }
+        assert audio_requires_premix([bc.clone()])
+        assert audio_requires_premix([bk.clone()])
+        let out_c: Vec<f32> = Vec.filled(64u64, 0.0)
+        let out_k: Vec<f32> = Vec.filled(64u64, 0.0)
+        mix_clip_into_window(bc, mut out_c, 48000u32, src, 0u64)
+        mix_clip_into_window(bk, mut out_k, 48000u32, src, 0u64)
+        for s in out_c.view_of() { assert s == 0.0 }
+        for s in out_k.view_of() { assert s == 0.0 }
+    }
+}
+
+test "bloodshot.mix: shaped excerpts match full mix across verify, --audio-out, and FFmpeg Encoder" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("audio-clip-e2e")
+        let dir = "target/audio-clip-e2e-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(dir)?
+        let p48 = "$dir/tone48.wav"
+        let p44 = "$dir/tone44.wav"
+        write_wav_i16(p48, synthesize_sine_stereo(48000u32, 0.6, 440.0, 0.5))?
+        write_wav_i16(p44, synthesize_sine_stereo(44100u32, 0.6, 660.0, 0.35))?
+
+        let c48 = AudioClip {
+            id: ClipId { raw: 0u32 }
+            path: p48.clone()
+            start_ns: 0u64
+            gain_db: 0.0
+            src_in_ns: ms(50)
+            src_out_ns: .Some(ms(450))
+            fade_in_ns: ms(80)
+            fade_out_ns: ms(80)
+            gain_keys: [
+                GainKey { at_ns: ms(100), gain_db: 0.0 },
+                GainKey { at_ns: ms(200), gain_db: -18.0 },
+                GainKey { at_ns: ms(200), gain_db: -12.0 },
+                GainKey { at_ns: ms(300), gain_db: 0.0 },
+            ]
+        }
+        let c44 = AudioClip {
+            id: ClipId { raw: 1u32 }
+            path: p44.clone()
+            start_ns: ms(60)
+            gain_db: -3.0
+            src_in_ns: ms(30)
+            src_out_ns: .Some(ms(350))
+            fade_in_ns: ms(40)
+            fade_out_ns: ms(60)
+            gain_keys: [
+                GainKey { at_ns: 0u64, gain_db: -6.0 },
+                GainKey { at_ns: ms(150), gain_db: 0.0 },
+            ]
+        }
+        let clips: Vec<AudioClip> = [c48.clone(), c44]
+        let total_f = audio.ns_to_frame(ms(500), audio.SR)
+        let full = mix_delivery(clips.view_of(), .Some(total_f))?
+
+        // Excerpt invariance: mid-fade (40 ms), mid-dip (150 ms), exact tie step (200 ms), and past end (420 ms).
+        for win in [(ms(40), ms(120)), (ms(150), ms(150)), (ms(200), ms(100)), (ms(420), ms(80))] {
+            let sf = audio.ns_to_frame(win.0, audio.SR)
+            let nf = audio.ns_to_frame(win.1, audio.SR)
+            let sub = mix_delivery_window(clips.view_of(), sf, .Some(nf))?
+            assert sub.frames() == nf
+            for i in 0..(nf * 2u64) {
+                assert sub.samples[i] == full.samples[sf * 2u64 + i]
+            }
+        }
+
+        // Single-clip fast-path check: start_ns=0, gain_db=0 with shaping still requires premix.
+        let single: Vec<AudioClip> = [c48]
+        assert audio_requires_premix(single.view_of())
+
+        // verify_audio_clips and --audio-out (export_scene_audio) agree with mix_delivery.
+        let (rep_opt, _) = verify_audio_clips(single.view_of(), ms(400), AudioGateConfig.default(), AudioQaConfig.default())?
+        let .Some(rep) = rep_opt else { assert false; return }
+        let single_full = mix_delivery(single.view_of(), .Some(audio.ns_to_frame(ms(400), audio.SR)))?
+        let rep_direct = analyze_audio(single_full, AudioGateConfig.default())
+        assert rep == rep_direct
+
+        let ao_wav = "$dir/audio-out.wav"
+        let ao_frames = export_scene_audio(single.view_of(), ms(400), ao_wav, false)?
+        assert ao_frames == single_full.frames()
+        let ao_pcm = read_wav(ao_wav)?
+
+        // FFmpeg Encoder (lossless PCM MOV): full single-clip and mid-dip excerpt match --audio-out
+        // (no bypassed shaping, no double audio_skip_ns, and temp .mix.wav is cleaned up).
+        let spec = CanvasSpec {
+            width_px: EvenPx(32u32)
+            height_px: EvenPx(32u32)
+            fps: Fps(10u32)
+            scale: BackingScale.OneX
+            shutter_samples: SubSamples(1u8)
+            shutter_deg: ShutterDeg(0u16)
+            ..CanvasSpec.hd1080p60()
+        }
+        let mov_full = "$dir/full.rgb.mov"
+        encode_solid_mov(mov_full, spec, single.view_of(), RenderOptions {
+            format: Format.MovLosslessRgb, backend: Backend.Ffmpeg, video_dur_ns: ms(400),
+        }, 4u64)?
+        assert !(std.sys.Fs.exists("$mov_full.bloodshot-tmp.mov.mix.wav") ?? true)
+        let got_full = extract_mov_wav(mov_full, "$dir/full-extracted.wav")?
+        assert got_full.frames() == ao_pcm.frames()
+        assert got_full.samples == ao_pcm.samples
+
+        let mov_sub = "$dir/sub.rgb.mov"
+        let skip_ns = ms(100)
+        let dur_ns = ms(200)
+        encode_solid_mov(mov_sub, spec, single.view_of(), RenderOptions {
+            format: Format.MovLosslessRgb, backend: Backend.Ffmpeg,
+            audio_skip_ns: skip_ns, video_dur_ns: dur_ns,
+        }, 2u64)?
+        assert !(std.sys.Fs.exists("$mov_sub.bloodshot-tmp.mov.mix.wav") ?? true)
+        let got_sub = extract_mov_wav(mov_sub, "$dir/sub-extracted.wav")?
+        let skip_f = audio.ns_to_frame(skip_ns, audio.SR)
+        let dur_f = audio.ns_to_frame(dur_ns, audio.SR)
+        assert got_sub.frames() == dur_f
+        // Allow 1-2 LSB for independent TPDF dither seed starting at frame 0 of the excerpt WAV.
+        for i in 0..(dur_f * 2u64) {
+            assert (got_sub.samples[i] - ao_pcm.samples[skip_f * 2u64 + i]).abs() < 2.0e-4
+        }
+
+        // Empty trimmed clip with video_dur_ns == 0 encodes cleanly without leaving a temp WAV.
+        let empty_clip: Vec<AudioClip> = [AudioClip { src_in_ns: ms(900), ..AudioClip.single(p48) }]
+        let mov_empty = "$dir/empty.rgb.mov"
+        encode_solid_mov(mov_empty, spec, empty_clip.view_of(), RenderOptions {
+            format: Format.MovLosslessRgb, backend: Backend.Ffmpeg,
+        }, 2u64)?
+        assert !(std.sys.Fs.exists("$mov_empty.bloodshot-tmp.mov.mix.wav") ?? true)
+
+        // Non-WAV shaped clip fails clearly with ErrorKind.Audio instead of silently dropping shaping.
+        let bad_path = "$dir/not-a-wav.m4a"
+        std.sys.Fs.write(bad_path, [0u8, 0u8, 0u8, 24u8, 102u8, 116u8, 121u8, 112u8])?
+        let bad_clip: Vec<AudioClip> = [AudioClip { fade_in_ns: ms(20), ..AudioClip.single(bad_path) }]
+        let mov_bad = "$dir/bad.mp4"
+        let rejected = try {
+            let enc = Encoder.open(mov_bad, spec, bad_clip.view_of(), RenderOptions {
+                format: Format.Mp4H264, backend: Backend.Ffmpeg,
+            })?
+            enc.abort()
+            false
+        } catch {
+            Error { kind: ErrorKind.Audio, detail } => detail.contains("WAV")
+            Error { .. } => false
+        }
+        assert rejected
+        assert !(std.sys.Fs.exists("$mov_bad.bloodshot-tmp.mp4.mix.wav") ?? true)
+
+        std.sys.Fs.remove_tree(dir) ?? ()
+    }
+}

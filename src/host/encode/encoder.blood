@@ -225,6 +225,35 @@ priv fn mix_wav_clips_for_av(audio: [AudioClip], temp_wav: str) -> bool needs { 
     }
 }
 
+/// Pre-mixes shaped WAV `AudioClip`s over `[skip_ns, skip_ns + dur_ns)` (or to the last clip's
+/// end when `dur_ns == 0`) into a single 48 kHz stereo 16-bit WAV so `AVAssetWriter` and FFmpeg
+/// receive the exact same samples as `verify` and `--audio-out`. Fails with `ErrorKind.Audio`
+/// when any clip cannot be decoded as WAV. Returns the frame count written (`0` skips writing).
+priv fn premix_shaped_wav(
+    clips: [AudioClip],
+    skip_ns: u64,
+    dur_ns: u64,
+    temp_wav: str,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let skip_f = audio.ns_to_frame(skip_ns, audio.SR)
+    let limit: Option<u64> = if dur_ns > 0 {
+        .Some(audio.ns_to_frame(dur_ns, audio.SR))
+    } else {
+        .None
+    }
+    let mixed = try { mix_delivery_window(clips, skip_f, limit)? } catch {
+        Error { detail, .. } => fail err(
+            ErrorKind.Audio,
+            "audio clips with trim, fades, or gain_keys require decodable WAV inputs: $detail",
+        )
+    }
+    let frames = mixed.frames()
+    if frames > 0 {
+        write_wav_i16(temp_wav, mixed)?
+    }
+    frames
+}
+
 priv fn hardware_backend_error(reason: str, target_os: u8) -> str {
     if target_os == 1u8 {
         "$reason requires VideoToolbox; FFmpeg and automatic fallback are unsupported"
@@ -296,10 +325,27 @@ priv fn encoder_open_for(
     }
     let tmp = temp_path_for(path, options.format)
     let use_av = !options.print_roll && pick_use_av(options)
+    let require_av = options.draft || options.video_bitrate_kbps != 0u32
+    let has_audio = audio.len > 0 && !(options.format is Format.Gif)
+    let shaped_audio = has_audio && audio_requires_premix(audio)
+    let premixed_empty = false
     let temp_audio_path = ""
     let av_audio_path = ""
 
-    if use_av && audio.len > 0 {
+    if shaped_audio {
+        if require_av && !use_av && !(options.backend is Backend.Vaapi | Backend.Nvenc | Backend.MediaFoundation) {
+            let reason = if options.draft { "draft" } else { "video_bitrate_kbps" }
+            fail err(ErrorKind.Encode, hardware_backend_error(reason, std.os.target_os()))
+        }
+        let mix_path = "$tmp.mix.wav"
+        let frames = premix_shaped_wav(audio, options.audio_skip_ns, options.video_dur_ns, mix_path)?
+        if frames == 0 {
+            premixed_empty = true
+        } else {
+            temp_audio_path = mix_path.clone()
+            av_audio_path = mix_path
+        }
+    } else if use_av && has_audio {
         let needs_mix = audio.len > 1 || audio[0].start_ns > 0 || audio[0].gain_db.abs() > 0.005
         if needs_mix {
             let mix_path = "$tmp.mix.wav"
@@ -320,8 +366,8 @@ priv fn encoder_open_for(
         }
     }
 
-    let require_av = options.draft || options.video_bitrate_kbps != 0u32
     if require_av && !use_av && !(options.backend is Backend.Vaapi | Backend.Nvenc | Backend.MediaFoundation) {
+        if temp_audio_path.len > 0 { std.sys.Fs.remove(temp_audio_path) ?? () }
         let reason = if options.draft { "draft" } else { "video_bitrate_kbps" }
         fail err(ErrorKind.Encode, hardware_backend_error(reason, std.os.target_os()))
     }
@@ -337,6 +383,7 @@ priv fn encoder_open_for(
             | (if options.piece { AV_CODEC_PIECE } else { 0u64 })
         let pb = ui.engine.shell_bytes(tmp)
         let ab = if av_audio_path.len > 0 { ui.engine.shell_bytes(av_audio_path) } else { std.bytes.Bytes.with_capacity(0) }
+        let av_skip_ns = if shaped_audio { 0u64 } else { options.audio_skip_ns }
         let h = Host.av_open_with_bitrate(
             pb.view_of(),
             spec.width_px.to_u64(),
@@ -347,7 +394,7 @@ priv fn encoder_open_for(
             options.crf.to_u64(),
             options.video_bitrate_kbps,
             options.keyframe_interval,
-            options.audio_skip_ns,
+            av_skip_ns,
             ab.view_of(),
         )
         if h != 0 {
@@ -367,12 +414,13 @@ priv fn encoder_open_for(
             }
         }
         std.sys.Fs.remove(tmp) ?? ()
-        if temp_audio_path.len > 0 {
+        if require_av || !(options.backend is Backend.Auto) {
+            if temp_audio_path.len > 0 { std.sys.Fs.remove(temp_audio_path) ?? () }
+            fail err(ErrorKind.Encode, host_err_text(HostErrorChannel.Av, "AVAssetWriter failed to open '$tmp'"))
+        }
+        if !shaped_audio && temp_audio_path.len > 0 {
             std.sys.Fs.remove(temp_audio_path) ?? ()
             temp_audio_path = ""
-        }
-        if require_av || !(options.backend is Backend.Auto) {
-            fail err(ErrorKind.Encode, host_err_text(HostErrorChannel.Av, "AVAssetWriter failed to open '$tmp'"))
         }
     }
 
@@ -381,16 +429,27 @@ priv fn encoder_open_for(
     if wide_capture(options.format) {
         // FFmpeg owns the file and muxes audio. Metal supplies the graded samples.
         h = Host.av_open_ex([],spec.width_px.to_u64(),spec.height_px.to_u64(),spec.fps.to_u64(),AV_CAPTURE_RGB48,0,0,0,[])
-        if h == 0 { fail err(ErrorKind.Encode, "failed to allocate RGB48 capture target") }
+        if h == 0 {
+            if temp_audio_path.len > 0 { std.sys.Fs.remove(temp_audio_path) ?? () }
+            fail err(ErrorKind.Encode, "failed to allocate RGB48 capture target")
+        }
     } else if allow_gpu_yuv && yuv420_capture(spec, options) {
         // Optional GPU BT.709 limited-range YUV420P capture; falls back to BGRA when unavailable.
         h = Host.av_open_ex([],spec.width_px.to_u64(),spec.height_px.to_u64(),spec.fps.to_u64(),AV_CAPTURE_YUV420P,0,0,0,[])
         raw_yuv = h != 0
     }
-    let cmd = build_ffmpeg_cmd_for(tmp, spec, audio, options, raw_yuv)
+    let ff_premix: Vec<AudioClip> = if shaped_audio && !premixed_empty {
+        [AudioClip.single(temp_audio_path)]
+    } else {
+        []
+    }
+    let ff_audio = if shaped_audio { ff_premix.view_of() } else { audio }
+    let ff_opts = if shaped_audio { RenderOptions { audio_skip_ns: 0u64, ..options } } else { options }
+    let cmd = build_ffmpeg_cmd_for(tmp, spec, ff_audio, ff_opts, raw_yuv)
     let child = try { std.sys.spawn_stdin(cmd)? } catch {
         std.sys.IoError { .. } => {
             if h != 0 { let _ = Host.av_abort(h) }
+            if temp_audio_path.len > 0 { std.sys.Fs.remove(temp_audio_path) ?? () }
             fail err(ErrorKind.Encode, "failed to spawn ffmpeg PipeChild for '$tmp'")
         }
     }
@@ -401,7 +460,7 @@ priv fn encoder_open_for(
         av_handle: h
         raw_buf: Vec.filled(raw_len, 0u8)
         raw_yuv
-        temp_audio_path: ""
+        temp_audio_path
         output_path: path.clone()
         temp_path: tmp
         frame_bytes: spec.frame_bytes()
