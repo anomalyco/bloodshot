@@ -1,0 +1,538 @@
+/// Hermetic unit and simulation tests for Kawabata KES-FB1 `LT` tensile crimp
+/// and the Peirce/Euler compression buckling cap in AVBD's CST membrane.
+namespace bloodshot
+
+priv fn approx_rel(a: f64, b: f64, tol: f64, floor: f64) -> bool {
+    if !std.f64.is_finite(a) || !std.f64.is_finite(b) { return false }
+    let scale = std.f64.max(floor, std.f64.max(std.f64.abs(a), std.f64.abs(b)))
+    std.f64.abs(a - b) <= tol * scale
+}
+
+priv fn world_is_finite(w: AvbdWorld) -> bool {
+    for i in 0..w.pos.len() {
+        if !w.pos[i].finite() || !w.vel[i].finite() { return false }
+    }
+    for i in 0..w.tri_duals.len() {
+        let d = w.tri_duals[i]
+        if !std.f64.is_finite(d.k_u) || !std.f64.is_finite(d.lam_u)
+            || !std.f64.is_finite(d.k_v) || !std.f64.is_finite(d.lam_v) { return false }
+    }
+    true
+}
+
+priv fn single_tri_world(
+    lt: f32, load: f32, poisson: f32, buckling: bool, bend_c: f32,
+) -> AvbdWorld {
+    let w = AvbdWorld.new(AvbdConfig {
+        gravity: v3(0.0, 0.0, 0.0), substeps: 2u32, iterations: 2u32,
+        damping: 0.0, air_density: 0.0, self_collision: false,
+    })
+    let mesh = Mesh3D {}
+    let up = v3(0.0, 1.0, 0.0)
+    mesh.vertex(v3(0.0, 0.0, 0.0), up, 0.0, 0.0)
+    mesh.vertex(v3(0.04, 0.0, 0.0), up, 1.0, 0.0)
+    mesh.vertex(v3(0.0, 0.0, 0.04), up, 0.0, 1.0)
+    mesh.triangle(0, 2, 1)
+    let mat = ClothMaterial {
+        density: 0.1255, thickness: 0.001,
+        stretch_compliance: 1.0 / 2363.0, shear_compliance: 1.0 / 26.4,
+        bend_compliance: bend_c,
+        stretch_damping: 0.0, shear_damping: 0.0, bend_damping: 0.0,
+        bend_hysteresis: 0.0, drag: 0.0, lift: 0.0,
+    }
+    let _ = w.push_cloth(AvbdClothSpec {
+        shape: .Mesh { mesh, vel: v3(0.0, 0.0, 0.0) },
+        material: mat,
+        weft_ratio: 0.85,
+        poisson,
+        shear_lock_stiffness: 0.0,
+        compression_ratio: 0.25,
+        tensile_linearity: lt,
+        tensile_load: load,
+        euler_buckling: buckling,
+    })
+    // Isolate the axial + Poisson CST potential at full physical stiffness.
+    let m0 = w.membranes[0]
+    w.membranes[0] = AvbdMembrane { shear_g: 0.0, shear_lock_k: 0.0, stretch_damp: 0.0, ..m0 }
+    w.tri_duals[0] = AvbdTriDual { k_u: m0.c11, lam_u: 0.0, k_v: m0.c22, lam_v: 0.0 }
+    w
+}
+
+priv fn tri_axial_energy(w: AvbdWorld) -> f64 {
+    let t = w.tris[0]
+    let mem = w.membranes[0]
+    let crimp = w.crimps[0]
+    let st = measure_cst_strain(t, w.pos[t.a.to_u64()], w.pos[t.b.to_u64()], w.pos[t.c.to_u64()])
+    let fb = triangle_buckle_load(crimp, t.area)
+    let au = eval_axial_response(st.e11, mem.c11, crimp.bow, crimp.end_u, mem.comp_ratio, fb)
+    let av = eval_axial_response(st.e22, mem.c22, crimp.bow, crimp.end_v, mem.comp_ratio, fb)
+    let k12 = if !(fb > 0.0) { mem.comp_ratio * (1.0 - crimp.bow) * mem.c12 } else { 0.0 }
+    t.area * (au.energy + av.energy + k12 * st.e11 * st.e22)
+}
+
+priv fn eval_vertex_block(w: AvbdWorld, vi: u64) -> (space3d.Vec3, Sym3d) {
+    let sc = AvbdScratch {}
+    sc.tri_prev.push(AvbdTriPrev { e11: 0.0, e22: 0.0, gamma: 0.0 })
+    let g = f64vec_zero()
+    let h = sym3d_diag(0.0)
+    accum_cst_incident(w, sc, vi, 1.0, mut g, mut h)
+    (g, h)
+}
+
+priv fn sym3_is_psd(h: Sym3d, tol: f64) -> bool {
+    let m1 = h.xx
+    let m2 = h.xx * h.yy - h.xy * h.xy
+    let m3 = h.xx * (h.yy * h.zz - h.yz * h.yz)
+        - h.xy * (h.xy * h.zz - h.yz * h.xz)
+        + h.xz * (h.xy * h.yz - h.yy * h.xz)
+    let s = std.f64.max(1.0, std.f64.max(std.f64.abs(h.xx), std.f64.max(std.f64.abs(h.yy), std.f64.abs(h.zz))))
+    m1 >= -tol * s && h.yy >= -tol * s && h.zz >= -tol * s
+        && m2 >= -tol * s * s && m3 >= -tol * s * s * s
+}
+
+priv fn axis_offset(axis: u64, eps: f64) -> space3d.Vec3 {
+    if axis == 0 { space3d.Vec3.new(eps, 0.0, 0.0) }
+    else if axis == 1 { space3d.Vec3.new(0.0, eps, 0.0) }
+    else { space3d.Vec3.new(0.0, 0.0, eps) }
+}
+
+priv fn vec_component(v: space3d.Vec3, axis: u64) -> f64 {
+    if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z }
+}
+
+priv fn sym_entry(h: Sym3d, r: u64, c: u64) -> f64 {
+    if r == 0 && c == 0 { h.xx }
+    else if (r == 0 && c == 1) || (r == 1 && c == 0) { h.xy }
+    else if (r == 0 && c == 2) || (r == 2 && c == 0) { h.xz }
+    else if r == 1 && c == 1 { h.yy }
+    else if (r == 1 && c == 2) || (r == 2 && c == 1) { h.yz }
+    else { h.zz }
+}
+
+priv fn hanging_strip_elongation(lt: f32, pull_g: f32, bottom_mass_kg: f64) -> f64 {
+    let w = AvbdWorld.new(AvbdConfig {
+        gravity: v3(0.0, -pull_g, 0.0), substeps: 8u32, iterations: 12u32,
+        damping: 8.0, air_density: 0.0, beta: 1.0e7, self_collision: false,
+    })
+    let width: f32 = 0.10
+    let len: f32 = 0.20
+    let mesh = Mesh3D {}
+    let n = v3(0.0, 0.0, 1.0)
+    // Two-triangle vertical strip: y = 0 pinned, y = -len loaded along weft/warp.
+    mesh.vertex(v3(0.0, 0.0, 0.0), n, 0.0, 0.0)
+    mesh.vertex(v3(width, 0.0, 0.0), n, 1.0, 0.0)
+    mesh.vertex(v3(0.0, -len, 0.0), n, 0.0, 1.0)
+    mesh.vertex(v3(width, -len, 0.0), n, 1.0, 1.0)
+    mesh.triangle(0, 2, 3)
+    mesh.triangle(0, 3, 1)
+    let mat = ClothMaterial {
+        density: 0.1255, thickness: 0.001,
+        stretch_compliance: 1.0 / 2363.0, shear_compliance: 1.0 / 26.4,
+        bend_compliance: 1.0 / 1.0e-5,
+        stretch_damping: 2.0e-4, shear_damping: 1.0e-4, bend_damping: 0.0,
+        bend_hysteresis: 0.0, drag: 0.0, lift: 0.0,
+    }
+    let _ = w.push_cloth(AvbdClothSpec {
+        shape: .Mesh { mesh, vel: v3(0.0, 0.0, 0.0) },
+        material: mat,
+        weft_ratio: 1.0,
+        poisson: 0.0,
+        tensile_linearity: lt,
+        tensile_load: 490.0,
+        euler_buckling: false,
+    })
+    w.pin(0u32, .Some(v3(0.0, 0.0, 0.0)))
+    w.pin(1u32, .Some(v3(width, 0.0, 0.0)))
+    w.mass[2] = 0.5 * bottom_mass_kg
+    w.mass[3] = 0.5 * bottom_mass_kg
+    w.rest_mass[2] = w.mass[2]
+    w.rest_mass[3] = w.mass[3]
+    for _ in 0..90u32 { let _ = w.step(1.0 / 60.0) }
+    assert world_is_finite(w)
+    let y_bot = 0.5 * (w.pos[2].y + w.pos[3].y)
+    (-y_bot) - len.to_f64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_avbd_zero_alloc(mut w: AvbdWorld, dt: f32) {
+    let _ = w.step(dt)
+}
+
+test "bloodshot.avbd: Kawabata LT inversion matches KES-FB1 load and work ratio" {
+    let cases: [(f64, f64); 2] = [(0.632, 2363.0), (0.749, 5810.0)]
+    let load = 490.0
+    for (lt, k_mean) in cases {
+        let bow = solve_kawabata_bow(lt)
+        assert bow > 0.0 && bow < 0.999
+        assert approx_rel(kawabata_linearity(bow), lt, 1.0e-12, 1.0e-12)
+        let end = load / k_mean
+        let at_end = eval_axial_response(end, k_mean, bow, end, 0.25, 0.0)
+        assert approx_rel(at_end.force, load, 1.0e-12, 1.0e-12)
+        let wt_ratio = at_end.energy / (0.5 * load * end)
+        assert approx_rel(wt_ratio, lt, 1.0e-12, 1.0e-12)
+        assert approx_rel(at_end.slope, k_mean / (1.0 - bow), 1.0e-12, 1.0e-12)
+        let at_tiny = eval_axial_response(1.0e-12, k_mean, bow, end, 0.25, 0.0)
+        assert approx_rel(at_tiny.slope, k_mean * (1.0 - bow), 1.0e-8, 1.0e-12)
+        assert at_tiny.slope < k_mean && at_end.slope > k_mean
+    }
+    assert solve_kawabata_bow(1.0) == 0.0
+    assert solve_kawabata_bow(1.25) == 0.0
+    assert solve_kawabata_bow(0.0) == 0.0
+    assert solve_kawabata_bow(-0.5) == 0.0
+    assert solve_kawabata_bow(std.f64.NAN) == 0.0
+    assert solve_kawabata_bow(std.f64.INFINITY) == 0.0
+    let extreme = solve_kawabata_bow(0.001)
+    assert extreme > 0.99 && extreme <= 0.999
+}
+
+test "bloodshot.avbd: 1D finite differences for Kawabata LT crimp and Euler buckling" {
+    let load = 490.0
+    let fabrics: [(f64, f64); 2] = [(0.632, 2363.0), (0.749, 5810.0)]
+    for (lt, k_mean) in fabrics {
+        let bow = solve_kawabata_bow(lt)
+        let end = load / k_mean
+        let t_edge = 1.0e-3 * end / bow
+        let strains: [f64; 9] = [
+            1.0e-6, 0.5 * t_edge, 1.0 * t_edge, 2.0 * t_edge,
+            0.25 * end, 0.8 * end, end, 1.25 * end, 3.0 * end,
+        ]
+        for e in strains {
+            let h = std.f64.max(1.0e-8, 1.0e-7 * e)
+            let r0 = eval_axial_response(e, k_mean, bow, end, 0.25, 0.0)
+            let rp = eval_axial_response(e + h, k_mean, bow, end, 0.25, 0.0)
+            let rm = eval_axial_response(e - h, k_mean, bow, end, 0.25, 0.0)
+            let fd_f = (rp.energy - rm.energy) / (2.0 * h)
+            let fd_g = (rp.force - rm.force) / (2.0 * h)
+            assert r0.energy >= 0.0 && r0.slope > 0.0
+            assert approx_rel(r0.force, fd_f, 1.0e-5, 1.0e-6)
+            assert approx_rel(r0.slope, fd_g, 1.0e-4, 1.0e-4)
+        }
+        // C^2 continuity across e = end.
+        let eps = 1.0e-9 * end
+        let left = eval_axial_response(end - eps, k_mean, bow, end, 0.25, 0.0)
+        let right = eval_axial_response(end + eps, k_mean, bow, end, 0.25, 0.0)
+        assert approx_rel(left.energy, right.energy, 1.0e-7, 1.0e-12)
+        assert approx_rel(left.force, right.force, 1.0e-7, 1.0e-12)
+        assert approx_rel(left.slope, right.slope, 1.0e-6, 1.0e-12)
+    }
+
+    // Compression buckling cap across e < 0, e = 0 (C^1 and C^2), and e > 0.
+    let k_mean = 2363.0
+    let bow = solve_kawabata_bow(0.632)
+    let end = load / k_mean
+    let k0 = k_mean * (1.0 - bow)
+    let fb = 1.5
+    let xs: [f64; 10] = [-1000.0, -200.0, -50.0, -10.0, -2.0, -0.2, -1.0e-2, -1.0e-4, 0.0, 0.5]
+    for x in xs {
+        let e = x * fb / k0
+        let h = 1.0e-8 * std.f64.max(1.0, std.f64.abs(e))
+        let r0 = eval_axial_response(e, k_mean, bow, end, 0.25, fb)
+        let rp = eval_axial_response(e + h, k_mean, bow, end, 0.25, fb)
+        let rm = eval_axial_response(e - h, k_mean, bow, end, 0.25, fb)
+        let fd_f = (rp.energy - rm.energy) / (2.0 * h)
+        let fd_g = (rp.force - rm.force) / (2.0 * h)
+        assert r0.energy >= 0.0 && r0.slope >= 0.0
+        if e <= 0.0 { assert r0.force <= 0.0 && r0.force >= -fb * (1.0 + 1.0e-15) }
+        assert approx_rel(r0.force, fd_f, 1.0e-5, 1.0e-6)
+        assert approx_rel(r0.slope, fd_g, 1.0e-4, 1.0e-5)
+    }
+    // C^1 / C^2 continuity across e = 0 with buckling active.
+    let z0 = eval_axial_response(0.0, k_mean, bow, end, 0.25, fb)
+    let zm = eval_axial_response(-1.0e-10, k_mean, bow, end, 0.25, fb)
+    let zp = eval_axial_response(1.0e-10, k_mean, bow, end, 0.25, fb)
+    assert z0.energy == 0.0 && z0.force == 0.0
+    assert approx_rel(zm.slope, k0, 1.0e-6, 1.0e-12)
+    assert approx_rel(zp.slope, k0, 1.0e-6, 1.0e-12)
+    assert std.f64.abs(zp.force - zm.force) < 1.0e-6
+    // C^1 continuity across e = 0 with crimp only (scalar comp_ratio = 0.25).
+    let cm = eval_axial_response(-1.0e-10, k_mean, bow, end, 0.25, 0.0)
+    let cp = eval_axial_response(1.0e-10, k_mean, bow, end, 0.25, 0.0)
+    assert std.f64.abs(cp.force - cm.force) < 1.0e-6
+    assert approx_rel(cm.slope, 0.25 * k0, 1.0e-12, 1.0e-12)
+}
+
+test "bloodshot.avbd: extreme strains and NaN/Inf inputs stay finite and safe" {
+    let bow = solve_kawabata_bow(0.632)
+    let bad_e: [f64; 11] = [
+        std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY,
+        -1.0e300, -1.0e12, -1.0e6, -0.5, 0.0, 1.0e6, 1.0e12, 1.0e300,
+    ]
+    let bad_fb: [f64; 8] = [
+        0.0, 1.0e-300, 1.0e-12, 1.0, 1.0e12, 1.0e200, std.f64.NAN, std.f64.INFINITY,
+    ]
+    for e in bad_e {
+        for fb in bad_fb {
+            let r = eval_axial_response(e, 2363.0, bow, 0.2, 0.25, fb)
+            assert std.f64.is_finite(r.force) && std.f64.is_finite(r.slope) && std.f64.is_finite(r.energy)
+            assert r.slope >= 0.0 && r.energy >= 0.0
+        }
+    }
+    for km in [0.0f64, -10.0, std.f64.NAN, std.f64.INFINITY] {
+        let r = eval_axial_response(0.1, km, bow, 0.2, 0.25, 1.0)
+        assert r.force == 0.0 && r.slope == 0.0 && r.energy == 0.0
+    }
+    for b in [std.f64.NAN, -1.0f64, 2.0] {
+        let r = eval_axial_response(0.1, 1000.0, b, 0.2, 0.25, 1.0)
+        assert std.f64.is_finite(r.force) && std.f64.is_finite(r.slope) && std.f64.is_finite(r.energy)
+    }
+    for en in [0.0f64, -1.0, 1.0e-300, std.f64.NAN, std.f64.INFINITY] {
+        let r = eval_axial_response(0.1, 1000.0, bow, en, 0.25, 1.0)
+        assert std.f64.is_finite(r.force) && std.f64.is_finite(r.slope) && std.f64.is_finite(r.energy)
+    }
+    let bad_spec = AvbdClothSpec {
+        tensile_linearity: std.f32.NAN, tensile_load: -5.0, euler_buckling: true,
+    }
+    let c = build_avbd_crimp(bad_spec, 1000.0, 1000.0, std.f64.NAN, 0.1, std.f64.INFINITY)
+    assert c.bow == 0.0 && c.buckle_b == 0.0 && c.buckle_floor == 0.0
+    let ok_c = AvbdCrimp { buckle_b: 1.0e-4, buckle_floor: 0.1 }
+    assert triangle_buckle_load(ok_c, 0.0) == 0.0
+    assert triangle_buckle_load(ok_c, -1.0) == 0.0
+    assert triangle_buckle_load(ok_c, std.f64.NAN) == 0.0
+    assert triangle_buckle_load(ok_c, std.f64.INFINITY) == 0.0
+    let tiny_a = triangle_buckle_load(ok_c, 1.0e-300)
+    assert std.f64.is_finite(tiny_a) && tiny_a > 0.0
+}
+
+test "bloodshot.avbd: 3D CST gradient and PSD Hessian match finite differences" {
+    let eps = 1.0e-7
+    // (lt, buckling, p1x, p1y, p2z, p2y, expect_exact_hess)
+    let configs: [(f32, bool, f64, f64, f64, f64, bool); 4] = [
+        (0.632, false, 0.044, 0.003, 0.043, -0.002, true),
+        (0.749, true, 0.046, 0.002, 0.042, 0.004, true),
+        (0.632, true, 0.036, 0.001, 0.044, 0.002, false),
+        (0.632, true, 0.035, 0.002, 0.034, -0.001, false),
+    ]
+    for (lt, buckling, p1x, p1y, p2z, p2y, exact_h) in configs {
+        let w = single_tri_world(lt, 490.0, 0.25, buckling, 1.0 / 5.0e-4)
+        w.pos[1] = space3d.Vec3.new(p1x, p1y, 0.001)
+        w.pos[2] = space3d.Vec3.new(-0.001, p2y, p2z)
+        let t = w.tris[0]
+        let mem = w.membranes[0]
+        let crimp = w.crimps[0]
+        let st = measure_cst_strain(t, w.pos[t.a.to_u64()], w.pos[t.b.to_u64()], w.pos[t.c.to_u64()])
+        let fb = triangle_buckle_load(crimp, t.area)
+        let au = eval_axial_response(st.e11, mem.c11, crimp.bow, crimp.end_u, mem.comp_ratio, fb)
+        let av = eval_axial_response(st.e22, mem.c22, crimp.bow, crimp.end_v, mem.comp_ratio, fb)
+        let k12 = if !(fb > 0.0) { mem.comp_ratio * (1.0 - crimp.bow) * mem.c12 } else { 0.0 }
+        let s1_a = t.area * (au.force + k12 * st.e22)
+        let s2_a = t.area * (av.force + k12 * st.e11)
+        let neg1 = if s1_a < 0.0 { -s1_a } else { 0.0 }
+        let neg2 = if s2_a < 0.0 { -s2_a } else { 0.0 }
+
+        for vi in 0..3u64 {
+            let (g0, h0) = eval_vertex_block(w, vi)
+            assert sym3_is_psd(h0, 1.0e-10)
+            let slot = w.vtri_items[w.vtri_offsets[vi].to_u64()].slot
+            let (gu, gv) = if slot == 0u32 { (-(t.g1u + t.g2u), -(t.g1v + t.g2v)) }
+                else if slot == 1u32 { (t.g1u, t.g1v) }
+                else { (t.g2u, t.g2v) }
+            let proj_shift = 2.0 * (gu * gu * neg1 + gv * gv * neg2)
+            if exact_h { assert proj_shift == 0.0 }
+            let base = w.pos[vi]
+            for ax in 0..3u64 {
+                let d = axis_offset(ax, eps)
+                w.pos[vi] = base.add(d)
+                let ep = tri_axial_energy(w)
+                let (gp, _) = eval_vertex_block(w, vi)
+                w.pos[vi] = base.sub(d)
+                let em = tri_axial_energy(w)
+                let (gm, _) = eval_vertex_block(w, vi)
+                w.pos[vi] = base
+                let fd_g = (ep - em) / (2.0 * eps)
+                assert approx_rel(vec_component(g0, ax), fd_g, 1.0e-5, 1.0e-6)
+                for row in 0..3u64 {
+                    let fd_h = (vec_component(gp, row) - vec_component(gm, row)) / (2.0 * eps)
+                    let want = if row == ax { fd_h + proj_shift } else { fd_h }
+                    assert approx_rel(sym_entry(h0, row, ax), want, 1.0e-4, 1.0e-4)
+                }
+            }
+        }
+    }
+}
+
+test "bloodshot.avbd: default linearity 1.0 and buckling off are bit-identical" {
+    let w_def = AvbdWorld.new(AvbdConfig {
+        gravity: v3(0.0, -9.81, 0.0), substeps: 4u32, iterations: 4u32,
+        damping: 0.05, air_density: 1.225, self_collision: false,
+    })
+    let w_exp = AvbdWorld.new(AvbdConfig {
+        gravity: v3(0.0, -9.81, 0.0), substeps: 4u32, iterations: 4u32,
+        damping: 0.05, air_density: 1.225, self_collision: false,
+    })
+    let grid = ClothGridSpec {
+        center: v3(0.0, 0.2, 0.0), width: 0.16, depth: 0.16, cols: 4u32, rows: 4u32,
+    }
+    let _ = w_def.push_cloth(AvbdClothSpec { shape: .Grid { spec: grid }, material: ClothMaterial.silk() })
+    let _ = w_exp.push_cloth(AvbdClothSpec {
+        shape: .Grid { spec: grid }, material: ClothMaterial.silk(),
+        tensile_linearity: 1.0, tensile_load: 123.0, euler_buckling: false,
+    })
+    let c = w_exp.crimps[0]
+    assert c.bow.to_bits() == 0.0f64.to_bits()
+    assert c.end_u.to_bits() == 0.0f64.to_bits()
+    assert c.end_v.to_bits() == 0.0f64.to_bits()
+    assert c.buckle_b.to_bits() == 0.0f64.to_bits()
+    assert c.buckle_floor.to_bits() == 0.0f64.to_bits()
+    w_def.pin(0u32, .Some(v3(-0.08, 0.2, -0.08)))
+    w_exp.pin(0u32, .Some(v3(-0.08, 0.2, -0.08)))
+    for _ in 0..10u32 {
+        let _ = w_def.step(1.0 / 60.0)
+        let _ = w_exp.step(1.0 / 60.0)
+    }
+    let (b1, b2) = (w_def.encode_state(), w_exp.encode_state())
+    assert b1.len() == b2.len()
+    for i in 0..b1.len() { assert b1[i] == b2[i] }
+
+    // Bit-exact match against the original linear CST formula on a deformed triangle.
+    let wt = single_tri_world(1.0, 490.0, 0.25, false, 250000.0)
+    wt.pos[1] = space3d.Vec3.new(0.043, 0.002, 0.0)
+    wt.pos[2] = space3d.Vec3.new(0.0, -0.001, 0.037)
+    let (g, h) = eval_vertex_block(wt, 1u64)
+    let t = wt.tris[0]
+    let mem = wt.membranes[0]
+    let p0 = wt.pos[t.a.to_u64()]
+    let p1 = wt.pos[t.b.to_u64()]
+    let p2 = wt.pos[t.c.to_u64()]
+    let e1 = p1.sub(p0)
+    let e2 = p2.sub(p0)
+    let fu = e1.scaled(t.g1u).add(e2.scaled(t.g2u))
+    let fv = e1.scaled(t.g1v).add(e2.scaled(t.g2v))
+    let e11 = 0.5 * (fu.dot(fu) - 1.0)
+    let e22 = 0.5 * (fv.dot(fv) - 1.0)
+    let k11 = if e11 > 0.0 { mem.c11 } else { mem.comp_ratio * mem.c11 }
+    let k22 = if e22 > 0.0 { mem.c22 } else { mem.comp_ratio * mem.c22 }
+    let k12 = mem.comp_ratio * mem.c12 * 1.0
+    let s1_a = t.area * (k11 * e11 + k12 * e22 + 0.0) + t.sqrt_area * 0.0
+    let s2_a = t.area * (k12 * e11 + k22 * e22 + 0.0) + t.sqrt_area * 0.0
+    let slot = wt.vtri_items[wt.vtri_offsets[1].to_u64()].slot
+    let (gu, gv) = if slot == 0u32 { (-(t.g1u + t.g2u), -(t.g1v + t.g2v)) }
+        else if slot == 1u32 { (t.g1u, t.g1v) }
+        else { (t.g2u, t.g2v) }
+    let b1x = fu.x * gu
+    let b2x = fv.x * gv
+    let want_gx = b1x * s1_a + b2x * s2_a
+    let as1 = if s1_a >= 0.0 { s1_a } else { -s1_a }
+    let as2 = if s2_a >= 0.0 { s2_a } else { -s2_a }
+    let want_hxx = (t.area * k11) * b1x * b1x + (t.area * k22) * b2x * b2x
+        + (gu * gu * as1 + gv * gv * as2) + (2.0 * (t.area * k12)) * b1x * b2x
+    assert g.x.to_bits() == want_gx.to_bits()
+    assert h.xx.to_bits() == want_hxx.to_bits()
+}
+
+test "bloodshot.avbd: LT 0.632 stretches softer under light load and locks under heavy load" {
+    // Strip width 0.10 m, KES-FB1 load 490 N/m -> 49 N total reference pull.
+    // Light load: 0.4 kg * 10 m/s^2 = 4 N (40 N/m << 490 N/m).
+    let light_crimp = hanging_strip_elongation(0.632, 10.0, 0.4)
+    let light_lin = hanging_strip_elongation(1.0, 10.0, 0.4)
+    assert light_lin > 0.0 && light_crimp > 1.5 * light_lin
+
+    // Heavy load: 12 kg * 10 m/s^2 = 120 N (1200 N/m > 490 N/m, past crimp lock).
+    let heavy_crimp = hanging_strip_elongation(0.632, 10.0, 12.0)
+    let heavy_lin = hanging_strip_elongation(1.0, 10.0, 12.0)
+    assert heavy_lin > light_lin && heavy_crimp > light_crimp
+    assert heavy_crimp < heavy_lin
+}
+
+test "bloodshot.avbd: Euler buckling scales as B/L^2 with Peirce floor and bounds stress" {
+    let spec = AvbdClothSpec { euler_buckling: true }
+    let b1 = 4.0e-6
+    let c_b1 = build_avbd_crimp(spec, 2500.0, 2500.0, 1.0 / b1, 0.07, 0.0)
+    let c_b2 = build_avbd_crimp(spec, 2500.0, 2500.0, 1.0 / (2.0 * b1), 0.07, 0.0)
+    let l = 0.02
+    let a_l = 0.5 * l * l
+    let a_2l = 0.5 * (2.0 * l) * (2.0 * l)
+    let fb_1 = triangle_buckle_load(c_b1, a_l)
+    let fb_2b = triangle_buckle_load(c_b2, a_l)
+    let fb_2l = triangle_buckle_load(c_b1, a_2l)
+    assert approx_rel(fb_1, std.f64.PI * std.f64.PI * b1 / (l * l), 1.0e-12, 1.0e-12)
+    assert approx_rel(fb_2b, 2.0 * fb_1, 1.0e-12, 1.0e-12)
+    assert approx_rel(fb_2l, 0.25 * fb_1, 1.0e-12, 1.0e-12)
+
+    // Under Earth gravity, coarse triangles floor at Peirce's (1930) bending length.
+    let rho = 0.07
+    let g = 9.81
+    let c_g = build_avbd_crimp(spec, 2500.0, 2500.0, 1.0 / b1, rho, g)
+    let peirce = std.f64.PI * std.f64.PI * std.f64.cbrt(b1 * (rho * g) * (rho * g))
+    let fb_fine = triangle_buckle_load(c_g, 0.5 * 0.005 * 0.005)
+    let fb_coarse = triangle_buckle_load(c_g, 0.5 * 0.10 * 0.10)
+    assert fb_fine > peirce
+    assert approx_rel(fb_coarse, peirce, 1.0e-12, 1.0e-12)
+
+    // Compressed thin silk-like triangle: Euler cap avoids linear membrane locking.
+    let w_cap = single_tri_world(1.0, 490.0, 0.25, true, 250000.0)
+    let w_lin = single_tri_world(1.0, 490.0, 0.25, false, 250000.0)
+    w_cap.pos[1] = space3d.Vec3.new(0.032, 0.0, 0.0)
+    w_lin.pos[1] = space3d.Vec3.new(0.032, 0.0, 0.0)
+    let (g_cap, _) = eval_vertex_block(w_cap, 1u64)
+    let (g_lin, _) = eval_vertex_block(w_lin, 1u64)
+    assert f64vec_len(g_cap) > 0.0 && f64vec_len(g_cap) < 0.01 * f64vec_len(g_lin)
+
+    // Multi-step compressed sheet stays finite with zero NaN/Inf.
+    let ws = AvbdWorld.new(AvbdConfig {
+        gravity: v3(0.0, -9.81, 0.0), substeps: 6u32, iterations: 6u32,
+        damping: 0.2, air_density: 0.0, self_collision: false,
+    })
+    let _ = ws.push_cloth(AvbdClothSpec {
+        shape: .Grid { spec: ClothGridSpec {
+            center: v3(0.0, 0.2, 0.0), width: 0.20, depth: 0.10, cols: 6u32, rows: 3u32,
+        } },
+        material: ClothMaterial.silk(),
+        tensile_linearity: 0.632,
+        euler_buckling: true,
+    })
+    for iz in 0..4u32 {
+        let z = (iz.to_f32() / 3.0 - 0.5) * 0.10
+        ws.pin(iz * 7u32, .Some(v3(-0.07, 0.2, z)))
+        ws.pin(iz * 7u32 + 6u32, .Some(v3(0.07, 0.2, z)))
+    }
+    for _ in 0..20u32 { let _ = ws.step(1.0 / 60.0) }
+    assert world_is_finite(ws)
+}
+
+test "bloodshot.avbd: crimp/buckling checkpoint round-trip and zero warm-step allocs" {
+    let w = AvbdWorld.new(AvbdConfig {
+        gravity: v3(0.0, -9.81, 0.0), substeps: 4u32, iterations: 4u32,
+        damping: 0.05, air_density: 1.225, self_collision: false,
+    })
+    let _ = w.push_collider(XpbdCollider {
+        shape: .Plane { normal: v3(0.0, 1.0, 0.0), offset: 0.0 }, friction: 0.4, static_friction: 0.5,
+    })
+    let _ = w.push_cloth(AvbdClothSpec {
+        shape: .Grid { spec: ClothGridSpec {
+            center: v3(0.0, 0.12, 0.0), width: 0.16, depth: 0.16, cols: 4u32, rows: 4u32,
+        } },
+        material: ClothMaterial.silk(),
+        weft_ratio: 0.8,
+        tensile_linearity: 0.632,
+        tensile_load: 490.0,
+        euler_buckling: true,
+    })
+    w.pin(0u32, .Some(v3(-0.08, 0.12, -0.08)))
+    // Warm up scratch buffers, then verify zero heap allocations on subsequent steps.
+    let _ = w.step(1.0 / 60.0)
+    for _ in 0..5u32 { step_avbd_zero_alloc(mut w, 1.0 / 60.0) }
+
+    let snap = w.encode_state()
+    let resumed = AvbdWorld.decode_state(snap.view_of()) catch { Error { .. } => { assert false; return } }
+    let (c0, c1) = (w.crimps[0], resumed.crimps[0])
+    assert c0.bow > 0.0 && c0.buckle_b > 0.0 && c0.buckle_floor > 0.0
+    assert c0.bow.to_bits() == c1.bow.to_bits()
+    assert c0.end_u.to_bits() == c1.end_u.to_bits()
+    assert c0.end_v.to_bits() == c1.end_v.to_bits()
+    assert c0.buckle_b.to_bits() == c1.buckle_b.to_bits()
+    assert c0.buckle_floor.to_bits() == c1.buckle_floor.to_bits()
+
+    for _ in 0..6u32 {
+        let _ = w.step(1.0 / 60.0)
+        let _ = resumed.step(1.0 / 60.0)
+    }
+    assert world_is_finite(w)
+    let (b1, b2) = (w.encode_state(), resumed.encode_state())
+    assert b1.len() == b2.len()
+    for i in 0..b1.len() { assert b1[i] == b2[i] }
+
+    // Reject legacy v3 state payload cleanly.
+    let bad = snap.clone()
+    bad[8] = 3u8
+    assert (try AvbdWorld.decode_state(bad.view_of())).is_err()
+}

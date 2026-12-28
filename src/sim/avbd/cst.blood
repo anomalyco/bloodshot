@@ -1,9 +1,159 @@
 /// Orthotropic UV-aligned Constant-Strain Triangle (CST) membrane energy with
 /// C^1-smooth adaptive-penalty AVBD stretch (ALM duals when `K >= AVBD_K_MAX`),
-/// quartic `gamma_lock` shear-locking barrier, and discrete-shell signed
-/// dihedral bending with Kawabata `2HB` Jenkins-slider hysteresis, `dt`-scaled
+/// optional Kawabata KES-FB1 `LT` tensile crimp and Peirce/Euler compression
+/// buckling cap (Peirce 1930; Pipkin 1986; Choi & Ko 2002), quartic
+/// `gamma_lock` shear-locking barrier, and discrete-shell signed dihedral
+/// bending with Kawabata `2HB` Jenkins-slider hysteresis, `dt`-scaled
 /// plasticity, and rotation-invariant Rayleigh damping.
+///
+/// The hyperbolic `LT` crimp and exponential buckling curve parameterizations
+/// are adapted from `voyager-so/physika` `cloth/src/solver.cpp` (`8afe8689`),
+/// Copyright (c) 2026 Nullframe, Inc., MIT license elected.
 namespace bloodshot
+
+/// Uniaxial membrane stress resultant, tangent stiffness, and strain-energy
+/// density along one yarn axis (24 bytes, `Copy`).
+@derive(Copy)
+priv struct AxialResponse {
+    priv force: f64
+    priv slope: f64
+    priv energy: f64
+}
+
+/// Kawabata KES-FB1 tensile linearity `LT(r)` for hyperbolic crimp ratio `r` in `(0, 1)`.
+@inline
+priv fn kawabata_linearity(r: f64) -> f64 {
+    2.0 * (1.0 - r) * (-r - std.f64.log1p(-r)) / (r * r)
+}
+
+/// Invert `kawabata_linearity(r) == linearity` on `[1e-3, 0.999]` by bisection.
+/// Returns `0.0` (exact linear) when `linearity` is at or above `LT(1e-3)` or invalid.
+priv fn solve_kawabata_bow(linearity: f64) -> f64 {
+    if !std.f64.is_finite(linearity) || !(linearity > 0.0) { return 0.0 }
+    let a = 1.0e-3
+    let b = 0.999
+    if !(linearity < kawabata_linearity(a)) { return 0.0 }
+    let bow = a
+    for _ in 0..60u32 {
+        bow = 0.5 * (a + b)
+        if kawabata_linearity(bow) > linearity { a = bow } else { b = bow }
+    }
+    bow
+}
+
+/// Build per-body Kawabata `LT` crimp and Peirce/Euler buckling constants.
+priv fn build_avbd_crimp(
+    spec: AvbdClothSpec, c11: f64, c22: f64, bend_c: f64, density: f64, gravity_mag: f64,
+) -> AvbdCrimp {
+    let lt = if spec.tensile_linearity > 0.0 && std.f32.is_finite(spec.tensile_linearity) {
+        std.f64.min(spec.tensile_linearity.to_f64(), 1.0)
+    } else {
+        1.0
+    }
+    let load = if spec.tensile_load > 0.0 && std.f32.is_finite(spec.tensile_load) {
+        spec.tensile_load.to_f64()
+    } else {
+        490.0
+    }
+    let raw_bow = if lt < 1.0 && c11 > 0.0 && c22 > 0.0 { solve_kawabata_bow(lt) } else { 0.0 }
+    let (bow, end_u, end_v): (f64, f64, f64) = if raw_bow > 0.0 {
+        let eu = load / c11
+        let ev = load / c22
+        if eu > 1.0e-18 && ev > 1.0e-18 && std.f64.is_finite(eu) && std.f64.is_finite(ev) {
+            (raw_bow, eu, ev)
+        } else {
+            (0.0f64, 0.0f64, 0.0f64)
+        }
+    } else {
+        (0.0f64, 0.0f64, 0.0f64)
+    }
+    let (buckle_b, buckle_floor): (f64, f64) = if spec.euler_buckling && bend_c > 1.0e-12 && std.f64.is_finite(bend_c) {
+        let pi2 = std.f64.PI * std.f64.PI
+        let bend_b = 1.0 / bend_c
+        let bb = pi2 * bend_b
+        let bf = if gravity_mag > 0.0 && std.f64.is_finite(gravity_mag) && density > 0.0 {
+            let weight = density * gravity_mag
+            pi2 * std.f64.cbrt(bend_b * weight * weight)
+        } else {
+            0.0f64
+        }
+        if std.f64.is_finite(bb) && bb > 0.0 {
+            (bb, if std.f64.is_finite(bf) && bf > 0.0 { bf } else { 0.0f64 })
+        } else {
+            (0.0f64, 0.0f64)
+        }
+    } else {
+        (0.0f64, 0.0f64)
+    }
+    AvbdCrimp { bow, end_u, end_v, buckle_b, buckle_floor }
+}
+
+/// Per-triangle Euler buckling load `pi^2 * B / L^2` (`L^2 = 2 * area`),
+/// floored by Peirce's (1930) bending-length load `pi^2 * cbrt(B * (rho * g)^2)`.
+@inline
+priv fn triangle_buckle_load(crimp: AvbdCrimp, area: f64) -> f64 {
+    if !(crimp.buckle_b > 0.0) || !(area > 0.0) || !std.f64.is_finite(area) { return 0.0 }
+    let euler = crimp.buckle_b / (2.0 * area)
+    let fb = if euler > crimp.buckle_floor { euler } else { crimp.buckle_floor }
+    if std.f64.is_finite(fb) && fb > 0.0 { fb } else { 0.0 }
+}
+
+/// Evaluate exact uniaxial energy, force `dW/de`, and PSD tangent `d^2W/de^2`
+/// for Kawabata `LT` tensile crimp (`e > 0`, `C^2` tangent continuation past `end`)
+/// and Peirce/Euler exponential buckling (`e <= 0`, `f_b * expm1(k0 * e / f_b)`).
+@inline
+priv fn eval_axial_response(
+    e: f64, k_mean: f64, bow: f64, end: f64, comp_ratio: f64, f_buckle: f64,
+) -> AxialResponse {
+    if !std.f64.is_finite(e) || !(k_mean > 0.0) || !std.f64.is_finite(k_mean) {
+        return AxialResponse { force: 0.0, slope: 0.0, energy: 0.0 }
+    }
+    let r = if bow > 0.0 && std.f64.is_finite(bow) { std.f64.min(bow, 0.999) } else { 0.0 }
+    let k0 = k_mean * (1.0 - r)
+    let ec = std.f64.clamp(e, -1.0e12, 1.0e12)
+    if ec > 0.0 {
+        if r > 0.0 && end > 1.0e-18 && std.f64.is_finite(end) {
+            let q = if ec < end { ec } else { end }
+            let over = ec - q
+            let t = std.f64.min(r * (q / end), r)
+            let omt = 1.0 - t
+            let f = k0 * q / omt
+            let g = k0 / (omt * omt)
+            let w = if t < 1.0e-3 {
+                k0 * q * q * (0.5 + t * (1.0 / 3.0 + t * (0.25 + t * 0.2)))
+            } else {
+                let l = end / r
+                k0 * l * l * (-t - std.f64.log1p(-t))
+            }
+            return AxialResponse {
+                force: f + g * over,
+                slope: g,
+                energy: w + f * over + 0.5 * g * over * over,
+            }
+        }
+        return AxialResponse { force: k0 * ec, slope: k0, energy: 0.5 * k0 * ec * ec }
+    }
+    if f_buckle > 0.0 && std.f64.is_finite(f_buckle) {
+        let x = k0 * ec / f_buckle
+        if x < -700.0 {
+            return AxialResponse {
+                force: -f_buckle,
+                slope: 0.0,
+                energy: -f_buckle * ec - (f_buckle / k0) * f_buckle,
+            }
+        }
+        let t = std.f64.expm1(x)
+        let f = f_buckle * t
+        let w = if x > -1.0e-2 {
+            k0 * ec * ec * (0.5 + x * (1.0 / 6.0 + x * (1.0 / 24.0 + x * (1.0 / 120.0 + x / 720.0))))
+        } else {
+            (f_buckle / k0) * f - f_buckle * ec
+        }
+        return AxialResponse { force: f, slope: k0 * std.f64.exp(x), energy: w }
+    }
+    let kc = comp_ratio * k0
+    AxialResponse { force: kc * ec, slope: kc, energy: 0.5 * kc * ec * ec }
+}
 
 /// Build an orthonormal UV-aligned 2D rest frame in metres for `(p0, p1, p2)`.
 /// Falls back to the triangle's first edge when UVs are missing or degenerate.
@@ -116,20 +266,38 @@ priv fn accum_cst_incident(
         let cr = mem.comp_ratio
         let ku_eff = if dual.k_u < mem.c11 { dual.k_u } else { mem.c11 }
         let kv_eff = if dual.k_v < mem.c22 { dual.k_v } else { mem.c22 }
-        let k11 = if e11 > 0.0 { ku_eff } else { cr * ku_eff }
-        let k22 = if e22 > 0.0 { kv_eff } else { cr * kv_eff }
-        let k12 = if mem.c12 != 0.0 && mem.c11 > 0.0 && mem.c22 > 0.0 {
-            let su = ku_eff / mem.c11
-            let sv = kv_eff / mem.c22
-            cr * mem.c12 * (if su < sv { su } else { sv })
+        let crimp = w.crimps[bid]
+        let (f1, k11, f2, k22, k12, d11, d22) = if crimp.bow == 0.0 && crimp.buckle_b == 0.0 {
+            let lu = if e11 > 0.0 { ku_eff } else { cr * ku_eff }
+            let lv = if e22 > 0.0 { kv_eff } else { cr * kv_eff }
+            let l12 = if mem.c12 != 0.0 && mem.c11 > 0.0 && mem.c22 > 0.0 {
+                let su = ku_eff / mem.c11
+                let sv = kv_eff / mem.c22
+                cr * mem.c12 * (if su < sv { su } else { sv })
+            } else {
+                0.0
+            }
+            let ds = mem.stretch_damp * inv_h
+            (lu * e11, lu, lv * e22, lv, l12, ds * ku_eff, ds * kv_eff)
         } else {
-            0.0
+            let fb = triangle_buckle_load(crimp, t.area)
+            let au = eval_axial_response(e11, ku_eff, crimp.bow, crimp.end_u, cr, fb)
+            let av = eval_axial_response(e22, kv_eff, crimp.bow, crimp.end_v, cr, fb)
+            let scale = 1.0 - crimp.bow
+            // Keep the 2x2 strain Hessian strictly PSD and compressive stress bounded by fb:
+            // scale Poisson coupling by (1 - bow) for crimp-only, and decouple it when buckling.
+            let l12 = if !(fb > 0.0) && mem.c12 != 0.0 && mem.c11 > 0.0 && mem.c22 > 0.0 {
+                let su = ku_eff / mem.c11
+                let sv = kv_eff / mem.c22
+                cr * scale * mem.c12 * (if su < sv { su } else { sv })
+            } else {
+                0.0
+            }
+            let ds = mem.stretch_damp * inv_h * scale
+            (au.force, au.slope, av.force, av.slope, l12, ds * ku_eff, ds * kv_eff)
         }
-        let ds = mem.stretch_damp * inv_h
-        let d11 = ds * ku_eff
-        let d22 = ds * kv_eff
-        let s1_a = t.area * (k11 * e11 + k12 * e22 + d11 * (e11 - prev_s.e11)) + t.sqrt_area * dual.lam_u
-        let s2_a = t.area * (k12 * e11 + k22 * e22 + d22 * (e22 - prev_s.e22)) + t.sqrt_area * dual.lam_v
+        let s1_a = t.area * (f1 + k12 * e22 + d11 * (e11 - prev_s.e11)) + t.sqrt_area * dual.lam_u
+        let s2_a = t.area * (k12 * e11 + f2 + d22 * (e22 - prev_s.e22)) + t.sqrt_area * dual.lam_v
         let h11_a = t.area * (k11 + d11)
         let h22_a = t.area * (k22 + d22)
         let h12_a = t.area * k12
