@@ -532,7 +532,10 @@ static void comp_row(void *ctx, unsigned yi) {
     for (int ch = 0; ch < 3; ch++)
       f[ch] = !has_mode ? unit(f[ch]) : fmaxf(0, f[ch]);
     f.a = unit(f.a);
-    if (has_mode && !f.a) continue;
+    // Add (4) accepts pure-emissive premultiplied light (alpha 0, RGB > 0) such as
+    // additive shader stamps; other modes may divide by f.a and require f.a > 0.
+    if (has_mode && !f.a && (mode != 4u || !(f.r > 0.f || f.g > 0.f || f.b > 0.f)))
+      continue;
     f *= p7;
     Pixel b = load(row_dst + 4 * xi);
     if (has_mode && b.a * f.a > 0) {

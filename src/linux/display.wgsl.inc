@@ -84,7 +84,9 @@ fn layer_sample(xy:vec2f)->vec4f {
 // source and destination actually overlap.
 fn layer_ink(ink:vec4f, amount:f32)->vec4f {
     if(p.effect.y==0.) { return saturate(ink)*amount; }
-    if(ink.a<=0.) { return vec4f(0); }
+    // Add (4) accepts pure-emissive premultiplied light (alpha 0, RGB > 0) such as
+    // additive shader stamps; other modes may divide by fg.a and require ink.a > 0.
+    if(ink.a<=0. && (p.effect.y!=4. || !any(ink.rgb>vec3f(0.)))) { return vec4f(0); }
     return vec4f(max(vec3f(0),ink.rgb),saturate(ink.a))*amount;
 }
 fn over(bg:vec4f, fg:vec4f)->vec4f {
