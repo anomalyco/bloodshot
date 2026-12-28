@@ -1,0 +1,375 @@
+/// Streaming greyscale PGM decoder for `bloodshot track`, with optional
+/// zero-decode packet-level keyframe seeking via `ffprobe` for high `--from`
+/// offsets. Both `ffmpeg` and `ffprobe` receive argv only (never a shell) and
+/// restrict input to `-protocol_whitelist file`.
+namespace bloodshot
+
+/// Skip spawning `ffprobe` for small offsets where decoding from frame 0 is cheaper.
+priv const TRACK_SEEK_MIN_FRAMES: u64 = 32
+
+/// Largest inclusive `last_pts` whose exclusive `end_pts = last_pts + 1` fits in `i64`.
+priv const TRACK_MAX_PTS: i64 = 9_223_372_036_854_775_806i64
+
+@derive(Copy)
+priv struct TrackPacket {
+    pts: i64
+    key_index: Option<u64>
+}
+
+/// Cached presentation-order packet table for a single `track` invocation.
+/// `probed` prevents retrying `ffprobe` when a clip cannot be safely seeked.
+priv struct TrackPacketIndex {
+    probed: bool = false
+    valid: bool = false
+    packets: Vec<TrackPacket> = []
+    key_times: Vec<str> = []
+}
+
+priv struct TrackSeekPlan {
+    seek_time: str
+    start_pts: i64
+    end_pts: i64
+}
+
+priv fn valid_packet_time(raw: str) -> bool {
+    if raw.len() == 0 || raw.len() > 32 { return false }
+    let saw_dot = false
+    let saw_digit = false
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c >= '0' && c <= '9' {
+            saw_digit = true
+        } else if c == '.' && !saw_dot {
+            saw_dot = true
+        } else {
+            return false
+        }
+    }
+    saw_digit
+}
+
+priv fn parse_packet_line(line: str, mut key_times: Vec<str>) -> Option<TrackPacket> {
+    let first_comma: Option<u64> = .None
+    let second_comma: Option<u64> = .None
+    for i in 0..line.len() {
+        if line.byte(i) != ',' { continue }
+        if first_comma.is_none() {
+            first_comma = .Some(i)
+        } else if second_comma.is_none() {
+            second_comma = .Some(i)
+        } else {
+            return .None
+        }
+    }
+    let .Some(c1) = first_comma else { return .None }
+    let .Some(c2) = second_comma else { return .None }
+    let pts_s = line[0..c1].trim().clone()
+    let time_s = line[(c1 + 1)..c2].trim().clone()
+    let flags = line[(c2 + 1)..line.len()].trim()
+    let pts = try { std.num.parse_i64(pts_s)? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow => return .None
+    }
+    if pts < 0 || !valid_packet_time(time_s) { return .None }
+    // Bail out on discarded (edit-list preroll) or corrupt packets so frame
+    // indices always match an unseeked frame-0 decode.
+    if flags.contains("D") || flags.contains("C") { return .None }
+    let key_index: Option<u64> = if flags.contains("K") {
+        let idx = key_times.len()
+        key_times.push(move time_s)
+        .Some(idx)
+    } else {
+        .None
+    }
+    .Some(TrackPacket { pts, key_index })
+}
+
+/// Parse `ffprobe -show_packets -show_entries packet=pts,pts_time,flags -of csv=p=0`
+/// into strictly increasing presentation order. Returns `.None` on any missing,
+/// negative, duplicate, discarded, or corrupt packet.
+priv fn parse_packet_index(raw: str) -> Option<(Vec<TrackPacket>, Vec<str>)> {
+    let packets: Vec<TrackPacket> = []
+    let key_times: Vec<str> = []
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.len() == 0 { continue }
+        let .Some(pkt) = parse_packet_line(line, mut key_times) else { return .None }
+        packets.push(pkt)
+    }
+    if packets.len() == 0 { return .None }
+    packets.sort_by_key { p: TrackPacket => p.pts }
+    for i in 1..packets.len() {
+        if packets[i].pts <= packets[i - 1].pts { return .None }
+    }
+    .Some((move packets, move key_times))
+}
+
+priv fn probe_packet_index(path: str, mut index: TrackPacketIndex) needs { std.sys.Process } {
+    if index.probed { return }
+    index.probed = true
+    if std.os.target_os() == 2u8 { return }
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = [
+        "-v", "error", "-protocol_whitelist", "file",
+        "-select_streams", "v:0", "-show_packets",
+        "-show_entries", "packet=pts,pts_time,flags",
+        "-of", "csv=p=0", path.clone(),
+    ]
+    cmd.timeout_ns = 30_000_000_000u64
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) || ran.stderr.len() > 0 { return }
+    if parse_packet_index(ran.stdout) is .Some((packets, key_times)) {
+        index.packets = move packets
+        index.key_times = move key_times
+        index.valid = true
+    }
+}
+
+priv fn plan_seek_from_index(index: TrackPacketIndex, first: u64, end: u64) -> Option<TrackSeekPlan> {
+    if !index.valid || first == 0 || first >= end || end > index.packets.len() { return .None }
+    let start_pts = index.packets[first].pts
+    let last_pts = index.packets[end - 1].pts
+    if start_pts < 0 || last_pts < start_pts || last_pts > TRACK_MAX_PTS { return .None }
+    let at = first
+    loop {
+        if index.packets[at].key_index is .Some(ki) {
+            // Seeking to packet 0 saves no decoding; keep the frame-0 path.
+            if at == 0 { return .None }
+            return .Some(TrackSeekPlan {
+                seek_time: index.key_times[ki].clone()
+                start_pts
+                end_pts: last_pts + 1
+            })
+        }
+        if at == 0 { return .None }
+        at -= 1
+    }
+}
+
+priv fn plan_track_seek(path: str, first: u64, end: u64, mut index: TrackPacketIndex)
+    -> Option<TrackSeekPlan> needs { std.sys.Process } {
+    if first < TRACK_SEEK_MIN_FRAMES || first >= end || std.os.target_os() == 2u8 { return .None }
+    probe_packet_index(path, mut index)
+    plan_seek_from_index(index, first, end)
+}
+
+/// Build the argv-only `ffmpeg` command. When `seek` is present, jump to the
+/// preceding keyframe with `-seek_timestamp 1 -noaccurate_seek -copyts` and
+/// bracket the exact presentation-order PTS interval `[start_pts, end_pts)` so
+/// any seek overshoot yields fewer frames and triggers a frame-0 fallback.
+priv fn track_decode_command(path: str, first: u64, end: u64, writer: i32, seek: Option<TrackSeekPlan>) -> std.sys.Command {
+    let command = std.sys.command("ffmpeg")
+    let count = end - first
+    if seek is .Some(plan) {
+        command.args = [
+            "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file", "-noautorotate",
+            "-seek_timestamp", "1", "-noaccurate_seek", "-ss", plan.seek_time.clone(), "-copyts",
+            "-i", path.clone(),
+            "-map", "0:v:0", "-an", "-sn", "-dn",
+            "-vf", "trim=start_pts=${plan.start_pts}:end_pts=${plan.end_pts},format=gray",
+            "-frames:v", "$count", "-fps_mode", "passthrough", "-c:v", "pgm", "-f", "image2pipe", "pipe:$writer",
+        ]
+    } else {
+        command.args = [
+            "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file", "-noautorotate", "-i", path.clone(),
+            "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", "trim=start_frame=$first:end_frame=$end,format=gray",
+            "-frames:v", "$count", "-fps_mode", "passthrough", "-c:v", "pgm", "-f", "image2pipe", "pipe:$writer",
+        ]
+    }
+    // Only the PGM pipe is drained during tracking. Never let diagnostics fill
+    // a second pipe while we wait for a frame.
+    command.stdout = .Null
+    command.stderr = .Null
+    command
+}
+
+priv fn should_retry_unseeked(e: Error) -> bool {
+    e.kind is .Io && (
+        e.detail == "range_out_of_bounds"
+        || e.detail == "short_frame"
+        || e.detail == "decode_failed"
+        || e.detail == "invalid_frame"
+    )
+}
+
+/// PipeChild owns the process group but has no streaming stdout reader. Let
+/// ffmpeg inherit just the write end of our pipe and target it by descriptor.
+priv fn track_pipe() -> std.sys.PipePair needs { std.os.Libc, std.sys.ProcSys } fails { Error } {
+    if std.os.target_os() == 2u8 { fail err(ErrorKind.Io, "posix_pipe_unavailable") }
+    let pair = std.sys.PipePair { read: -1, write: -1 }
+    try {
+        std.sys.ProcSys.pipe(mut pair)?
+        std.sys.close_on_exec(pair.read)?
+        if pair.write < 3 {
+            // F_DUPFD: keep the writer above spawn's stdin/stdout/stderr actions.
+            let high = std.os.Libc.fcntl(pair.write, 0, 3)?
+            std.sys.close_raw(pair.write)
+            pair.write = high
+        }
+    } catch {
+        std.os.Errno { .. } => {
+            std.sys.close_raw(pair.read)
+            std.sys.close_raw(pair.write)
+            fail err(ErrorKind.Io, "ffmpeg_unavailable")
+        }
+    }
+    pair
+}
+
+@derive(Copy)
+pub struct TrackReader { pub fd: i32, pub eof: bool = false }
+
+priv linear enum TrackDecoder {
+    Windows
+    Posix { child: std.sys.PipeChild, read_fd: i32 }
+}
+
+priv fn open_track_decoder(path: str, first: u64, end: u64, seek: Option<TrackSeekPlan>)
+    -> (TrackDecoder, TrackReader) needs { Host, std.sys.Process, std.os.Libc, std.sys.ProcSys } fails { Error } {
+    if std.os.target_os() == 2u8 {
+        let opened = Host.track_open(path, first, end)
+        if opened == 0 { fail err(ErrorKind.Io, "ffmpeg_unavailable") }
+        return (.Windows, TrackReader { fd: -1 })
+    }
+    let pair = track_pipe()?
+    let cmd = track_decode_command(path, first, end, pair.write, seek)
+    let child = try { std.sys.spawn_stdin(cmd)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.close_raw(pair.read)
+            std.sys.close_raw(pair.write)
+            fail err(ErrorKind.Io, "ffmpeg_unavailable")
+        }
+    }
+    std.sys.close_raw(pair.write)
+    (.Posix { child: move child, read_fd: pair.read }, TrackReader { fd: pair.read })
+}
+
+/// Close and reap the decoder. When `eof` is true, require a clean exit status;
+/// otherwise abort immediately so a blocked writer cannot hang the caller.
+priv fn close_track_decoder(move decoder: TrackDecoder, eof: bool) -> bool
+    needs { Host, std.sys.Process, std.os.Libc } {
+    match move decoder {
+        .Windows => {
+            if std.os.target_os() == 2u8 {
+                Host.track_close(if eof { 1u64 } else { 0u64 }) != 0
+            } else {
+                false
+            }
+        }
+        .Posix { child, read_fd } => {
+            std.sys.close_raw(read_fd)
+            if !eof {
+                child.abort()
+                return true
+            }
+            let output = try { child.close()? } catch {
+                std.sys.IoError { .. } => return false
+            }
+            output.status is std.sys.Exit.Code { code: 0u8 }
+        }
+    }
+}
+
+/// A stalled decoder must not leave the command hanging. Bound inactivity,
+/// not the whole run: a long range may legitimately take many minutes.
+priv fn track_read(mut r: TrackReader, mut dst: [u8]) -> u64 needs { std.os.Libc, Host } fails { Error } {
+    if std.os.target_os() == 2u8 {
+        let got = Host.track_read(mut dst)
+        if got == -2 { fail err(ErrorKind.Io, "decode_timeout") }
+        if got < 0 { fail err(ErrorKind.Io, "decode_failed") }
+        if got == 0 { r.eof = true }
+        return got.to_u64()
+    }
+    let fds = std.os.poll_batch(r.fd, std.os.POLLIN)
+    loop {
+        let ready = try { std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 120_000)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail err(ErrorKind.Io, "decode_failed")
+            }
+        }
+        if ready == 0 { fail err(ErrorKind.Io, "decode_timeout") }
+        break
+    }
+    let n = try { std.sys.read_raw(r.fd, mut dst)? } catch {
+        std.os.Errno { .. } => fail err(ErrorKind.Io, "decode_failed")
+    }
+    if n == 0 { r.eof = true }
+    n
+}
+
+priv fn track_header_byte(mut r: TrackReader) -> u8 needs { std.os.Libc, Host } fails { Error } {
+    let byte: [u8; 1] = [0]
+    if track_read(mut r, mut byte)? == 0 { fail err(ErrorKind.Io, "invalid_frame") }
+    byte[0]
+}
+
+/// ffmpeg emits exactly "P5\nW H\n255\n". Read no further: the next byte
+/// may be a whitespace-valued pixel. Both dimensions fit in four digits.
+priv fn track_header(mut r: TrackReader) -> (u64, u64) needs { std.os.Libc, Host } fails { Error } {
+    let first: [u8; 1] = [0]
+    if track_read(mut r, mut first)? == 0 { fail err(ErrorKind.Io, "range_out_of_bounds") }
+    if first[0] != 'P' || track_header_byte(mut r)? != '5' || track_header_byte(mut r)? != '\n' {
+        fail err(ErrorKind.Io, "invalid_frame")
+    }
+    let dims: [u64; 2] = [0; 2]
+    for i in 0..2 {
+        let c = track_header_byte(mut r)?
+        for digit in 0..4 {
+            if c < '0' || c > '9' { break }
+            dims[i] = dims[i] * 10 + (c - '0').to_u64()
+            c = track_header_byte(mut r)?
+        }
+        if dims[i] > 8192 || (c >= '0' && c <= '9') { fail err(ErrorKind.Io, "unsupported_dimensions") }
+        let sep = if i == 0 { ' ' } else { '\n' }
+        if dims[i] == 0 || c != sep { fail err(ErrorKind.Io, "invalid_frame") }
+    }
+    for expected in b"255\n" {
+        if track_header_byte(mut r)? != expected { fail err(ErrorKind.Io, "invalid_frame") }
+    }
+    (dims[0], dims[1])
+}
+
+priv fn track_pixels(mut r: TrackReader, mut gray: Vec<u8>) needs { std.os.Libc, Host } fails { Error } {
+    let size = gray.len()
+    let at: u64 = 0
+    while at < size {
+        let tail: [u8] = std.buf.slice_u8_mut(mut gray.items, at, size)
+        let n = track_read(mut r, mut tail)?
+        if n == 0 { fail err(ErrorKind.Io, "short_frame") }
+        at += n
+    }
+}
+
+priv fn track_expect_eof(mut r: TrackReader) needs { std.os.Libc, Host } fails { Error } {
+    let extra: [u8; 1] = [0]
+    if track_read(mut r, mut extra)? != 0 { fail err(ErrorKind.Io, "invalid_frame") }
+}
+
+/// Read through the hero in decode order. Only the strictly earlier pictures
+/// need buffering; callers check their pixel budget before allocation.
+pub fn TrackReader.read_hero(mut reader: TrackReader, mut hero: GrayImage, count: u64)
+    -> Vec<Vec<u8>> needs { std.os.Libc, Host } fails { Error } {
+    let w = hero.width
+    let h = hero.height
+    let prefix: Vec<Vec<u8>> = Vec.with_capacity(count)
+    for i in 0..count {
+        let gray = Vec.filled(w * h, 0u8)
+        track_pixels(mut reader, mut gray)?
+        prefix.push(move gray)
+        let (width, height) = track_header(mut reader)?
+        if width != w || height != h { fail err(ErrorKind.Io, "dimensions_changed") }
+    }
+    track_pixels(mut reader, mut hero.pixels)?
+    prefix
+}
+
+pub fn TrackReader.next_frame(mut reader: TrackReader, w: u64, h: u64, mut gray: Vec<u8>)
+    needs { std.os.Libc, Host } fails { Error } {
+    let (width, height) = track_header(mut reader)?
+    if width != w || height != h { fail err(ErrorKind.Io, "dimensions_changed") }
+    track_pixels(mut reader, mut gray)?
+}

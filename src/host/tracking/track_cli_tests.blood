@@ -1,0 +1,130 @@
+/// Unit and integration tests for `track_decode.blood` and `track_cli.blood`.
+namespace bloodshot
+
+priv fn encode_track_fixture_clip(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = args.clone()
+    cmd.timeout_ns = 60_000_000_000u64
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    ran.status is std.sys.Exit.Code { code: 0u8 }
+}
+
+priv fn decode_raw_window(path: str, first: u64, end: u64, seek: Option<TrackSeekPlan>)
+    -> Vec<u8> needs { Host, std.sys.Process, std.os.Libc, std.sys.ProcSys } fails { Error } {
+    let (decoder, reader) = open_track_decoder(path, first, end, seek)?
+    let result = try read_raw_window(mut reader, end - first)
+    let clean = close_track_decoder(move decoder, reader.eof)
+    match result {
+        Result.Err(e) => fail e
+        Result.Ok(bytes) => {
+            if !clean { fail err(ErrorKind.Io, "decode_failed") }
+            bytes
+        }
+    }
+}
+
+priv fn read_raw_window(mut reader: TrackReader, count: u64)
+    -> Vec<u8> needs { std.os.Libc, Host } fails { Error } {
+    let out: Vec<u8> = []
+    for _ in 0..count {
+        let (w, h) = track_header(mut reader)?
+        let frame = Vec.filled(w * h, 0u8)
+        track_pixels(mut reader, mut frame)?
+        for i in 0..frame.len() { out.push(frame[i]) }
+    }
+    track_expect_eof(mut reader)?
+    out
+}
+
+priv fn track_bytes_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+test "track_decode: packet index sorts B-frames and rejects ambiguous streams" {
+    // Demux order with B-frames (0, 3, 1, 2, 4=K, 6, 5)
+    let csv = "0,0.000000,K__\n300,0.120000,___\n100,0.040000,___\n200,0.080000,___\n400,0.160000,K__\n600,0.240000,___\n500,0.200000,___\n"
+    let .Some((packets, key_times)) = parse_packet_index(csv) else { assert false; return }
+    assert packets.len() == 7 && key_times.len() == 2
+    assert packets[0].pts == 0 && packets[1].pts == 100 && packets[4].pts == 400 && packets[6].pts == 600
+
+    let idx = TrackPacketIndex { probed: true, valid: true, packets: move packets, key_times: move key_times }
+    // Keyframe at index 0 saves nothing, so skip seeking for first = 3 (kf - 1).
+    assert plan_seek_from_index(idx, 3, 5).is_none()
+    // Right on keyframe (first = 4) and after keyframe (first = 5) both seek to 0.160000.
+    let .Some(on_kf) = plan_seek_from_index(idx, 4, 6) else { assert false; return }
+    assert on_kf.seek_time == "0.160000" && on_kf.start_pts == 400 && on_kf.end_pts == 501
+    let .Some(after_kf) = plan_seek_from_index(idx, 5, 7) else { assert false; return }
+    assert after_kf.seek_time == "0.160000" && after_kf.start_pts == 500 && after_kf.end_pts == 601
+    // Past end of packet list falls back to frame-0 decode.
+    assert plan_seek_from_index(idx, 5, 8).is_none()
+
+    // Reject missing, negative, duplicate, discarded, corrupt, and empty inputs.
+    assert parse_packet_index("").is_none()
+    assert parse_packet_index("N/A,0.000000,K__\n").is_none()
+    assert parse_packet_index("0,N/A,K__\n").is_none()
+    assert parse_packet_index("-100,-0.040000,K__\n").is_none()
+    assert parse_packet_index("0,0.000000,K__\n0,0.000000,___\n").is_none()
+    assert parse_packet_index("0,0.000000,KD_\n100,0.040000,___\n").is_none()
+    assert parse_packet_index("0,0.000000,K__\n100,0.040000,__C\n").is_none()
+
+    // Verify argv preserves -protocol_whitelist file, -noautorotate, and seek flags.
+    let cmd = track_decode_command("/tmp/clip.mp4", 4, 6, 7, .Some(on_kf))
+    assert cmd.args.len() > 20
+    let joined = ""
+    for i in 0..cmd.args.len() {
+        if i > 0 { joined.push(" ") }
+        joined.push(cmd.args[i])
+    }
+    assert joined.contains("-protocol_whitelist file")
+    assert joined.contains("-noautorotate")
+    assert joined.contains("-seek_timestamp 1 -noaccurate_seek -ss 0.160000 -copyts")
+    assert joined.contains("trim=start_pts=400:end_pts=501,format=gray")
+}
+
+test "track_decode: seeked decode is byte-identical to frame-0 decode on B-frames and offset PTS" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.sys.ProcSys, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("track-seek")
+        let dir = "target/track-seek-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let bf = "$dir/bf.mp4"
+        let off = "$dir/off.mp4"
+        let ok_bf = encode_track_fixture_clip([
+            "-nostdin", "-v", "error", "-y", "-f", "lavfi",
+            "-i", "testsrc2=s=96x64:r=25:d=4.4",
+            "-c:v", "libx264", "-preset", "fast", "-bf", "3", "-g", "40",
+            "-sc_threshold", "0", "-pix_fmt", "yuv420p", bf.clone(),
+        ])
+        assert ok_bf
+        let ok_off = encode_track_fixture_clip([
+            "-nostdin", "-v", "error", "-y", "-itsoffset", "0.5",
+            "-i", bf.clone(), "-c", "copy", off.clone(),
+        ])
+        assert ok_off
+
+        for clip in [bf.clone(), off.clone()] {
+            let abs = std.sys.Fs.resolve(clip)?
+            let index = TrackPacketIndex {}
+            // Below TRACK_SEEK_MIN_FRAMES must not even probe ffprobe.
+            assert plan_track_seek(abs, 10, 14, mut index).is_none()
+            assert !index.probed
+            // Test kf - 1 (39 -> kf 0 fallback), kf (40), kf + 1 (41), and second GOP (79, 80, 81).
+            for first in [39u64, 40u64, 41u64, 79u64, 80u64, 81u64] {
+                let end = first + 5
+                let plan = plan_track_seek(abs, first, end, mut index)
+                if first >= 40 { assert plan.is_some() }
+                let expected = decode_raw_window(abs, first, end, .None)?
+                let actual = decode_raw_window(abs, first, end, plan)?
+                assert track_bytes_equal(expected, actual)
+            }
+            assert index.probed && index.valid
+        }
+    }
+}
