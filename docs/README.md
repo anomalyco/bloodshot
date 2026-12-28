@@ -37,7 +37,7 @@ for the filmmaking guide and examples.
 | Materials and light | `Surface`, `ShaderKind` (`OpticalBeam`, `HatchSpan`, `InkWater`), `ImageSpec.sf_symbol` | [`src/shading/stamps/`](../src/shading/stamps/), [`src/stage/`](../src/stage/) |
 | Compositing | `Stage.layer_begin` / `layer_end` with a `LayerTransform`, `Scene.cuts` | [`src/stage/layer/transform.blood`](../src/stage/layer/transform.blood) |
 | Film look | `CinemaGrade` (`apple_dark`, `crimson_halation`, `editorial_print`) | [`src/shading/grade/cinema.blood`](../src/shading/grade/cinema.blood) |
-| Sound | `sfx.SfxTrack`, `SampleKit`, `FoleyLevel`, the cinema audio rack, `MixGraph` | `pkg/sfx/`, [`src/audio/`](../src/audio/) |
+| Sound | `audio.sfx.Track`, `SampleKit`, the cinema audio rack, `MixGraph` | `pkg/audio/sfx/`, [`src/audio/`](../src/audio/) |
 | Screen-life | macOS chrome, menus, cursors, terminal, charts, annotation, `TokenStream`, `CodeDiff` | [`src/stage/kit/`](../src/stage/kit/) |
 
 Each file opens with a `///` header that states its contract; that header is the reference.
@@ -48,7 +48,7 @@ Each file opens with a `///` header that states its contract; that header is the
 src/
   core/ geometry/ shading/ scene/      core batch: time, math, meshes/SDFs, materials/grade/stamps, 3D scene
   character/                           core batch: rigs, solvers, motion, skinning, evaluation
-  sim/ stage/ audio/ edit/             scene batch: solvers, 2D/2.5D stage, sound, NLE editing
+  sim/ stage/ audio/ edit/             scene batch (sim/{fracture,pyro,organic}, stage/layer sit in core)
   verify/                              the CPU pre-render verifier, measurement, and QA
   host/ project/                       capture, shutter, encoders, viewer, GPU tests, project editor
   cli/                                 standalone bloodshot CLI, viewer, and helper entry points

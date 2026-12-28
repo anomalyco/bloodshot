@@ -5,7 +5,7 @@ one frame. One executable verifies the film on the CPU, scrubs in a preview wind
 1080p60 through Metal.
 
 The engine is Blood over `pkg/ui` (UI runtime), `pkg/audio` (zero-allocation studio DSP), and
-`pkg/sfx` (procedural SFX, foley, modal, granular, cinema, and velvet synthesis on `SfxTrack`),
+`pkg/audio/sfx` (procedural SFX, foley, modal, granular, cinema, and velvet synthesis on `audio.sfx.Track`),
 all pinned read-only from the upstream Blood toolchain snapshot, plus an Objective-C host in
 `src/mac/` for Metal post-passes and AVFoundation.
 
@@ -57,8 +57,8 @@ core  <  scene  <  verify  <  host  <  leaf
   WAV). Given measured text and the resolved canvas, the picture verdict needs no disk or clock.
 - **Namespaces span folders.** Folders group by capability; films still call `bloodshot.verify` and
   `bloodshot.SampleKit.load_default` even though those adapters live in `src/host/`.
-- **Pinned Blood packages.** `pkg/audio`, `pkg/sfx`, and `pkg/materials` are copied by the
-  [installer](docs/setup.md). Films and `src/audio/` share `audio.AudioBuffer` and `sfx.SfxTrack`
+- **Pinned Blood packages.** `pkg/audio`, `pkg/audio/sfx`, and `pkg/materials` are copied by the
+  [installer](docs/setup.md). Films and `src/audio/` share `audio.Buffer` and `audio.sfx.Track`
   directly with no bridge copy. `src/host/io/audio_files.blood` owns `audio_to_wav`, WAV I/O, the
   sample-kit loader, and the delivery mix (`audio.mix_resampled` for alias-free resampling).
 - **Native FFI.** `src/mac/` is not a batch; its `.m` files are compiled under
@@ -429,10 +429,10 @@ with its own slope and holds the target at rest once elapsed.
 
 ```
 SampleKit            six recorded 48 kHz one-shots in assets/sfx/      ─┐
-SfxTrack synth       taps, chimes, sweeps, modal resonator foley       ─┤
+audio.sfx.Track      taps, chimes, sweeps, modal resonator foley       ─┤
 Ensemble             strings, voices, brass, bronze, drums, and hall   ─┤
-Cinema Audio Rack    studio bed · riser · cinema impact · tick         ─┼─▶ foley bus (SfxTrack)
-score / music stems  resampled via MixGraph.add_music                  ─┼─▶ music bus (SfxTrack)
+Cinema Audio Rack    studio bed · riser · cinema impact · tick         ─┼─▶ foley bus (audio.sfx.Track)
+score / music stems  resampled via MixGraph.add_music                  ─┼─▶ music bus (audio.sfx.Track)
 narration WAVs       levelled to -18 dBFS active RMS                   ─┴─▶ voice bus
                                    │
 MixGraph             foley early reflections, lookahead sidechain duck under voice,
@@ -444,14 +444,14 @@ master_clean         BS.1770-4 K-weighted gated loudness via audio.master_buffer
 write_wav_i16  ─▶  Scene.audio  ─▶  verifier AudioGate  ─▶  encoder mux (AAC)
 ```
 
-- **Deterministic synthesis.** Sound is sample-accurate and seeded. Procedural `sfx.SfxTrack`
-  synthesis lives in `pkg/sfx`; `src/audio/` holds `mix.blood` (`MixGraph`, ducking, region
+- **Deterministic synthesis.** Sound is sample-accurate and seeded. Procedural `audio.sfx.Track`
+  synthesis lives in `pkg/audio/sfx`; `src/audio/` holds `mix.blood` (`MixGraph`, ducking, region
   mixing), `sampler.blood` (`SampleKit`, `cinema_impact`), `ensemble.blood` (`Swell` and `hall`
-  returning an `SfxTrack`), offline analysis/plotting, and `meter.blood` (the `Error`-adapting
+  returning an `audio.sfx.Track`), offline analysis/plotting, and `meter.blood` (the `Error`-adapting
   face of `pkg/audio`'s WAV codec, BS.1770-4 meter, and gate).
-- **Studio rack (`pkg/audio`).** `audio.Score` bounces directly to `audio.AudioBuffer` in pure
-  Blood; cyclic `bounce_loop` mastering keeps loop wraps quiet (`AudioBuffer.seam_delta`).
-- **Routing and tempo.** Films without voice skip `MixGraph` and master `SfxTrack` directly.
+- **Studio rack (`pkg/audio`).** `audio.Score` bounces directly to `audio.Buffer` in pure
+  Blood; cyclic `bounce_loop` mastering keeps loop wraps quiet (`audio.Buffer.seam_delta`).
+- **Routing and tempo.** Films without voice skip `MixGraph` and master `audio.sfx.Track` directly.
   `BeatGrid` (`src/core/rhythm.blood`) keeps picture and sound on one tempo.
 - **Delivery timing.** In the FFmpeg mux, resample filtered audio to 48 kHz before delaying and
   subtract absolute clip/excerpt sample boundaries (1 frame at 60 Hz = 800 stereo pairs).
@@ -466,7 +466,7 @@ Defects are caught at the cheapest layer that can see them:
 
 | Layer | Catches | Cost |
 |---|---|---|
-| Types | `EvenPx`, `Fps`, `SubSamples`, `ShutterDeg`, `bloodshot.lens.Shot`, leaked `Encoder`, `@budget(max_heap_allocs = 0)` | compile |
+| Types | `EvenPx`, `Fps`, `SubSamples`, `ShutterDeg`, `bloodshot.lens.Shot`, leaked `Encoder`, `@budget(max_heap_allocs: 0)` | compile |
 | `bloodshot.verify` | Every frame on the CPU, no GPU (rules below) | frames × visible pre-comps |
 | `./scripts/bloodshot check` | Layout, build, batch docs, DAG, lint, budgets, hygiene, tests | hardware dependent |
 | Stills | Visual craft: `strip`, `beats`, `--still`, `--stills` | resolution and sampling |
@@ -490,21 +490,21 @@ Defects are caught at the cheapest layer that can see them:
 `./scripts/bloodshot check` runs the repository gate in order:
 
 1. **Examples layout:** every film sits in a recognized `src/examples/` folder with a unique
-   short name (currently `src/examples/flagship/copper_relay.blood`).
-2. **Load and type-check** the workspace (`blood load .` and `blood check src/`).
+   short name (currently `src/examples/flagship/celadon.blood` and `src/examples/flagship/copper_relay.blood`).
+2. **Load and type-check** the workspace (`blood load .`, `blood check src/`, and `blood check tools/`).
 3. **Batch docs parity:** every `src/package.blood` batch entry is named in this file.
 4. **DAG:** zero backward edges across batches, tests included.
-5. **Lint & lexicon:** `blood-lint.json` enforces `{"lexicon": true, "allow": []}` (0 warnings,
-   0 `advice`; only `unwired_export` within the ratchet cap is allowed), and
-   `tools/lexicon.blood --check` enforces banned suffixes, `.None` variants, zero `pub` items in
-   `*_tests.blood`, plural test-file naming, no `foo/foo.blood`, and the studio folder-breadth cap
-   (`≤ 25` non-test `.blood` files per folder; `src/` max is 20).
-6. **File sizes and hygiene:** engine `.blood` files under 750 non-test lines and 800 total;
-   every `.c`, `.m`, and `.h` in `src/mac/`, `src/linux/`, `src/win/`, and `src/gpu/` at most 750
-   lines; every non-vendor `src/**/*.inc` and `scripts/**/*.sh` at most 750 lines; every `src/mac/*.m` and non-vendor
-   `src/{linux,win}/**/*.c` listed in `c_sources` (macOS Obj-C compiled with warnings fatal and
+5. **Lint & lexicon:** `blood-lint.json` enforces `{"lexicon": true, "allow": [], "affine": ["bloodshot.Coupled", "bloodshot.Hooked"]}` (0 warnings,
+   0 `advice`; only `unwired_export` up to `unwired_cap = 1572` is allowed), and
+   `tools/lexicon.blood --check` enforces banned suffixes, retired `pub` codenames (`banned_codename`),
+   `.None` variants, zero `pub` items in `*_tests.blood`, trailing semicolons, plural test-file naming,
+   and (in `src/`) no `foo/foo.blood` and the studio folder-breadth cap (`≤ 25` non-test `.blood` files per folder; `src/` max is 20).
+6. **File sizes and hygiene:** engine and `tools/` `.blood` files under 750 non-test lines and 800 total;
+   every `.c`, `.m`, and `.h` in `src/mac/`, `src/linux/`, `src/win/`, `src/gpu/`, top-level `src/*.h`, and non-vendor `tools/` at most 750
+   lines; every non-vendor `src/**/*.inc`, `tools/**/*.inc`, and `scripts/**/*.sh` at most 750 lines; every `src/mac/*.m` and non-vendor
+   `src/{linux,win,gpu}/**/*.c` listed in `c_sources` (macOS Obj-C compiled with warnings fatal and
    `BLOODSHOT_EXPORT` matching macOS externs 1:1); plus shader/traversal hygiene guards.
 7. **Zero Python:** `tools/python_files.blood` rejects any Python file, Python shebang, or inline
    Python in `src/`, `tools/`, `scripts/`, and `.github/workflows/` (0 Python files in the repo).
-8. **Tests:** every Blood `test` block under `src/` and `tools/`, plus standalone tool checks on
-   non-Windows (`tools/frames`, `tools/shot`, `tools/farm`, `tools/linux_stamps_routes`).
+8. **Tests:** every Blood `test` block under `src/` and `tools/`, plus standalone tool checks
+   (`tools/frames`, `tools/shot`, `tools/transport`, and on non-Windows `tools/farm` and `tools/linux_stamps_routes`).
