@@ -28,11 +28,7 @@ int64_t bloodshot_project_font_data_ps(const uint8_t *d, uint64_t dn, uint8_t *o
   return -1;
 }
 int32_t bloodshot_project_font_check_fallback(uint32_t mono, double size, const uint8_t *t, uint64_t tn) {
-  (void)mono;
-  (void)size;
-  (void)t;
-  (void)tn;
-  return -1;
+  return bs_proj_font_check_fallback(mono, size, t, tn);
 }
 int64_t bloodshot_project_ubrk(uint32_t kind, const uint8_t *t, uint64_t tn, uint32_t *out, uint64_t cap) {
   return bs_proj_ubrk(kind, t, tn, out, cap);
