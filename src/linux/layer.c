@@ -72,29 +72,34 @@ static const float k_srgb_lin[256] = {
 static float lin(float t) {
   return t <= .04045f ? t / 12.92f : powf((t + .055f) / 1.055f, 2.4f);
 }
-static uint8_t byte(float t) { return (uint8_t)(255.f * unit(t) + .5f); }
 static Pixel load(const uint8_t *b) {
   return (Pixel){k_srgb_lin[b[2]], k_srgb_lin[b[1]], k_srgb_lin[b[0]],
                  b[3] / 255.f};
 }
-static inline Pixel clamp01_px(Pixel v) {
-  return (Pixel){fminf(fmaxf(v[0], 0.f), 1.f), fminf(fmaxf(v[1], 0.f), 1.f),
-                 fminf(fmaxf(v[2], 0.f), 1.f), fminf(fmaxf(v[3], 0.f), 1.f)};
+static inline float clamp01_f(float x) {
+  return x > 0.f ? (x < 1.f ? x : 1.f) : 0.f;
 }
-static void store(uint8_t *b, Pixel v) {
+static inline Pixel clamp01_px(Pixel v) {
+  return (Pixel){clamp01_f(v[0]), clamp01_f(v[1]),
+                 clamp01_f(v[2]), clamp01_f(v[3])};
+}
+// Vectorized IEC 61966-2-1 linear-to-sRGB fit (max error < 7e-7 across [0, 1]).
+static inline Pixel encode_srgb_px(Pixel v) {
   Pixel c = clamp01_px(v);
   Pixel s = __builtin_elementwise_sqrt(__builtin_elementwise_sqrt(c));
   Pixel p = ((((((-0.0719658426f * s + 0.376334839f) * s - 0.865389785f) * s + 1.17733616f) * s - 1.13820809f) * s +
       1.45586885f) * s + 0.124537033f) * s - 0.0585134138f;
-  Pixel e = {c.b < .0031308f ? 12.92f * c.b : p.b,
-             c.g < .0031308f ? 12.92f * c.g : p.g,
-             c.r < .0031308f ? 12.92f * c.r : p.r,
-             c.a};
-  e = clamp01_px(e) * 255.f + .5f;
-  b[0] = (uint8_t)e[0];
-  b[1] = (uint8_t)e[1];
-  b[2] = (uint8_t)e[2];
-  b[3] = (uint8_t)e[3];
+  return clamp01_px((Pixel){c.r < .0031308f ? 12.92f * c.r : p.r,
+                            c.g < .0031308f ? 12.92f * c.g : p.g,
+                            c.b < .0031308f ? 12.92f * c.b : p.b,
+                            c.a});
+}
+static void store(uint8_t *b, Pixel v) {
+  Pixel e = encode_srgb_px(v) * 255.f + .5f;
+  b[0] = (uint8_t)e.b;
+  b[1] = (uint8_t)e.g;
+  b[2] = (uint8_t)e.r;
+  b[3] = (uint8_t)e.a;
 }
 static float dot(RGB a, RGB b) {
   RGB t = a * b;
@@ -388,7 +393,7 @@ static float blend(unsigned mode, float b, float s) {
 }
 // Reuse up to 32 MiB per slot (covers 1920x1080 RGBA32F) to avoid repeated
 // mmap/page-fault/munmap churn; larger canvases use transient malloc/free.
-// Slot 0: stack() scratch. Slot 1: composite/optics src. Slot 2: lens mid.
+// Slot 0: stack() scratch. Slot 1: composite/optics src. Slot 2: lens mid / cinema glow.
 enum { LAYER_SCRATCH_SLOTS = 3, LAYER_SCRATCH_CAP = 2u << 20 };
 static _Thread_local struct {
   Pixel *ptr;

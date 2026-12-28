@@ -1,27 +1,31 @@
 // Dual-Kawase in scene light. Half size to 1/128; independent response in
 // alpha for halation, so increasing anamorphic spread doesn't stretch film.
 #include "negative.h"
+#include "rows.h"
 #include "../gpu/color_transfer_abi.h"
 
 enum { BLOOM_SLAB_CAP = 1u << 20 }; // 16 MiB (covers 4K internal pyramid levels 1..6)
 static _Thread_local V4 *bloom_slab;
 static _Thread_local size_t bloom_slab_cap;
-static void extract(Raster dst,Raster p,const float *g,bool linear) {
-  float g0=isfinite(g[BS_CINEMA_THRESHOLD]) ? g[BS_CINEMA_THRESHOLD] : (g[BS_CINEMA_THRESHOLD]>0 ? FLT_MAX : 0.f);
-  bool hdr=linear && g0>1;
-  float th=hdr ? g0 : srgb_decode(fminf(1.f,fmaxf(0.f,g0)));
-  float k=fmaxf(1.e-4f,th*(hdr ? .08f : .5f));
-  if (hdr) th+=k;
-  bool valid_th=isfinite(th) && isfinite(k) && isfinite(2*k);
-  bool sep_hal=isfinite(g[BS_CINEMA_HAL_THRESHOLD]) && g[BS_CINEMA_HAL_THRESHOLD]>0.f;
-  float hth=0.f,hk=0.f;
-  if (sep_hal) bs_halation_knee(g[BS_CINEMA_HAL_THRESHOLD],linear,&hth,&hk);
-  for (unsigned y=0;y<dst.h;y++)
-    for (unsigned x=0;x<dst.w;x++) {
+typedef struct {
+  Raster dst, p;
+  float th, k, hth, hk;
+  bool linear, valid_th, sep_hal;
+} ExtractJob;
+static void extract_row(void *ctx, unsigned y) {
+  const ExtractJob *e = ctx;
+  const Raster dst = e->dst, p = e->p;
+  const float th = e->th, k = e->k, hth = e->hth, hk = e->hk;
+  const bool linear = e->linear, valid_th = e->valid_th, sep_hal = e->sep_hal;
+  const float floor_b = th - k;
+  const float floor_all = sep_hal && (hth - hk) < floor_b ? (hth - hk) : floor_b;
+  V4 *restrict out = dst.px + (size_t)y * dst.w;
+  for (unsigned x=0;x<dst.w;x++) {
     V v=rgb(0),hv=rgb(0);
     if (valid_th) for (int j=0;j<4;j++) {
       V c=bs_finite_rgb(tap(p,(int)(2*x+(unsigned)(j&1)),(int)(2*y+(unsigned)(j/2))).xyz);
       float m=peak(c);
+      if (m<=floor_all) continue;
       float lift=(linear ? 1.f : 1.f+2.f*m*m)/fmaxf(m,.00001f);
       float soft=fminf(2*k,fmaxf(0.f,m-th+k));
       float r=soft/(2*k);
@@ -44,18 +48,41 @@ static void extract(Raster dst,Raster p,const float *g,bool linear) {
     }
     V4 a;
     a.xyz=v; a.w=dot(sep_hal ? hv : a.xyz,v3(.65f,.27f,.08f));
-    dst.px[(size_t)y*dst.w+x]=a;
+    out[x]=a;
   }
+}
+static void extract(Raster dst,Raster p,const float *g,bool linear) {
+  float g0=isfinite(g[BS_CINEMA_THRESHOLD]) ? g[BS_CINEMA_THRESHOLD] : (g[BS_CINEMA_THRESHOLD]>0 ? FLT_MAX : 0.f);
+  bool hdr=linear && g0>1;
+  float th=hdr ? g0 : srgb_decode(fminf(1.f,fmaxf(0.f,g0)));
+  float k=fmaxf(1.e-4f,th*(hdr ? .08f : .5f));
+  if (hdr) th+=k;
+  bool valid_th=isfinite(th) && isfinite(k) && isfinite(2*k);
+  bool sep_hal=isfinite(g[BS_CINEMA_HAL_THRESHOLD]) && g[BS_CINEMA_HAL_THRESHOLD]>0.f;
+  float hth=0.f,hk=0.f;
+  if (sep_hal) bs_halation_knee(g[BS_CINEMA_HAL_THRESHOLD],linear,&hth,&hk);
+  ExtractJob job={dst,p,th,k,hth,hk,linear,valid_th,sep_hal};
+  if ((uint64_t)dst.w*dst.h>=8192u) bs_rows(dst.h,extract_row,&job);
+  else for (unsigned y=0;y<dst.h;y++) extract_row(&job,y);
 }
 static V4 diagonals(Raster p,float x,float y,float d) {
   return field(p,x-d,y-d)+field(p,x+d,y-d)+field(p,x-d,y+d)+field(p,x+d,y+d);
 }
-static void reduce(Raster dst,Raster p) {
-  for (unsigned j=0;j<dst.h;j++)
-    for (unsigned i=0;i<dst.w;i++) {
-    float x=(i+.5f)*p.w/dst.w-.5f,y=(j+.5f)*p.h/dst.h-.5f;
-    dst.px[(size_t)j*dst.w+i]=(4*field(p,x,y)+diagonals(p,x,y,1))*.125f;
+typedef struct { Raster dst, p; } ReduceJob;
+static void reduce_row(void *ctx, unsigned j) {
+  const ReduceJob *r = ctx;
+  const Raster dst = r->dst, p = r->p;
+  const float y = (j + .5f) * p.h / dst.h - .5f;
+  V4 *restrict out = dst.px + (size_t)j * dst.w;
+  for (unsigned i=0;i<dst.w;i++) {
+    float x=(i+.5f)*p.w/dst.w-.5f;
+    out[i]=(4*field(p,x,y)+diagonals(p,x,y,1))*.125f;
   }
+}
+static void reduce(Raster dst,Raster p) {
+  ReduceJob job={dst,p};
+  if ((uint64_t)dst.w*dst.h>=16384u) bs_rows(dst.h,reduce_row,&job);
+  else for (unsigned j=0;j<dst.h;j++) reduce_row(&job,j);
 }
 static inline V4 expand_wings(V4 v,Raster p,float x,float y,float stretch) {
   if (stretch>0) {
@@ -85,50 +112,56 @@ static inline void expand_slow(V4 *a,Raster p,unsigned i,unsigned j,
   v=expand_wings(v,p,x,y,stretch);
   *a+=(v-*a)*k;
 }
-static void expand(Raster dst,Raster p,float weight,float stretch,float hweight,float hmix) {
-  V4 k=(V4){weight*.71f,weight*.71f,weight*.71f,hweight*hmix};
-  if (dst.w!=2*p.w || dst.h!=2*p.h || p.w<5 || p.h<5) {
-    for (unsigned j=0;j<dst.h;j++) {
-      V4 *row=dst.px+(size_t)j*dst.w;
-      for (unsigned i=0;i<dst.w;i++)
-        expand_slow(row+i,p,i,j,dst.w,dst.h,stretch,k);
-    }
+typedef struct {
+  Raster dst, p;
+  V4 k;
+  float stretch;
+  bool exact;
+} ExpandJob;
+static void expand_row(void *ctx, unsigned j) {
+  const ExpandJob *e = ctx;
+  const Raster dst = e->dst, p = e->p;
+  const V4 k = e->k;
+  const float stretch = e->stretch;
+  V4 *restrict row = dst.px + (size_t)j * dst.w;
+  if (!e->exact || j < 4 || j >= dst.h - 4) {
+    for (unsigned i = 0; i < dst.w; i++)
+      expand_slow(row + i, p, i, j, dst.w, dst.h, stretch, k);
     return;
   }
-  for (unsigned j=0;j<dst.h;j++) {
-    V4 *restrict row=dst.px+(size_t)j*dst.w;
-    if (j<4 || j>=dst.h-4) {
-      for (unsigned i=0;i<dst.w;i++)
-        expand_slow(row+i,p,i,j,dst.w,dst.h,stretch,k);
-      continue;
+  for (unsigned i = 0; i < 4; i++)
+    expand_slow(row + i, p, i, j, dst.w, dst.h, stretch, k);
+  ptrdiff_t vy = (ptrdiff_t)(j >> 1), sy = (j & 1) ? -1 : 1, stride = (ptrdiff_t)p.w;
+  const V4 *restrict r0 = p.px + (vy - 2 * sy) * stride;
+  const V4 *restrict r1 = p.px + (vy - sy) * stride;
+  const V4 *restrict r2 = p.px + vy * stride;
+  const V4 *restrict r3 = p.px + (vy + sy) * stride;
+  if (stretch <= 0) {
+    for (ptrdiff_t u = 2; u < stride - 2; u++) {
+      V4 v0 = expand_tap13(r0, r1, r2, r3, u, 1);
+      V4 v1 = expand_tap13(r0, r1, r2, r3, u, -1);
+      row[2 * u] += (v0 - row[2 * u]) * k;
+      row[2 * u + 1] += (v1 - row[2 * u + 1]) * k;
     }
-    for (unsigned i=0;i<4;i++)
-      expand_slow(row+i,p,i,j,dst.w,dst.h,stretch,k);
-    ptrdiff_t vy=(ptrdiff_t)(j>>1), sy=(j&1) ? -1 : 1, stride=(ptrdiff_t)p.w;
-    const V4 *restrict r0=p.px+(vy-2*sy)*stride;
-    const V4 *restrict r1=p.px+(vy-sy)*stride;
-    const V4 *restrict r2=p.px+vy*stride;
-    const V4 *restrict r3=p.px+(vy+sy)*stride;
-    if (stretch<=0) {
-      for (ptrdiff_t u=2;u<stride-2;u++) {
-        V4 v0=expand_tap13(r0,r1,r2,r3,u,1);
-        V4 v1=expand_tap13(r0,r1,r2,r3,u,-1);
-        row[2*u]+=(v0-row[2*u])*k;
-        row[2*u+1]+=(v1-row[2*u+1])*k;
-      }
-    } else {
-      float y=(j+.5f)*.5f-.5f;
-      for (ptrdiff_t u=2;u<stride-2;u++) {
-        unsigned i0=(unsigned)(2*u);
-        V4 v0=expand_wings(expand_tap13(r0,r1,r2,r3,u,1),p,(i0+.5f)*.5f-.5f,y,stretch);
-        V4 v1=expand_wings(expand_tap13(r0,r1,r2,r3,u,-1),p,(i0+1.5f)*.5f-.5f,y,stretch);
-        row[i0]+=(v0-row[i0])*k;
-        row[i0+1]+=(v1-row[i0+1])*k;
-      }
+  } else {
+    float y = (j + .5f) * .5f - .5f;
+    for (ptrdiff_t u = 2; u < stride - 2; u++) {
+      unsigned i0 = (unsigned)(2 * u);
+      V4 v0 = expand_wings(expand_tap13(r0, r1, r2, r3, u, 1), p, (i0 + .5f) * .5f - .5f, y, stretch);
+      V4 v1 = expand_wings(expand_tap13(r0, r1, r2, r3, u, -1), p, (i0 + 1.5f) * .5f - .5f, y, stretch);
+      row[i0] += (v0 - row[i0]) * k;
+      row[i0 + 1] += (v1 - row[i0 + 1]) * k;
     }
-    for (unsigned i=dst.w-4;i<dst.w;i++)
-      expand_slow(row+i,p,i,j,dst.w,dst.h,stretch,k);
   }
+  for (unsigned i = dst.w - 4; i < dst.w; i++)
+    expand_slow(row + i, p, i, j, dst.w, dst.h, stretch, k);
+}
+static void expand(Raster dst,Raster p,float weight,float stretch,float hweight,float hmix) {
+  V4 k=(V4){weight*.71f,weight*.71f,weight*.71f,hweight*hmix};
+  bool exact = dst.w == 2 * p.w && dst.h == 2 * p.h && p.w >= 5 && p.h >= 5;
+  ExpandJob job = {dst, p, k, stretch, exact};
+  if ((uint64_t)dst.w * dst.h >= 16384u) bs_rows(dst.h, expand_row, &job);
+  else for (unsigned j = 0; j < dst.h; j++) expand_row(&job, j);
 }
 bool bs_bloom(Raster *light,Raster src,const float *g,bool linear) {
   if (!light || !src.px || !src.w || !src.h || !g || src.w>(1u<<30) || src.h>(1u<<30)) return false;
