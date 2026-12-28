@@ -10,9 +10,9 @@ At 60 fps and 48 kHz, f90 starts at sample **72,000 per channel**. A recording w
 
 | Cue | Build it in Blood | Listen for |
 |---|---|---|
-| A control locks | `sfx.SfxTrack.new(duration_ns, 48000u32)`, `add_anticipation_riser` then `add_harmonic_tick` | The first argument to each method is the hit time in **seconds**. Leave space around it. |
+| A control locks | `audio.sfx.Track.new(duration_ns, 48000u32)`, `add_anticipation_riser` then `add_harmonic_tick` | The first argument to each method is the hit time in **seconds**. Leave space around it. |
 | A heavy object hits | `add_cinema_impact` or [cinema_impact](../../../src/audio/sampler.blood) with a `SampleKit` | Separate the fast edge, slower body and resonance. Mute the edge. Can you still identify the material? |
-| Recorded one-shot | `SfxTrack.sample_hit(clip, hit_ns, gain_db, pan, pitch)` as a method on the track | It compensates for the detected onset and playback pitch. Verify the result by ear. |
+| Recorded one-shot | `audio.sfx.Track.sample_hit(clip, hit_ns, gain_db, pan, pitch)` as a method on the track | It compensates for the detected onset and playback pitch. Verify the result by ear. |
 | An irregular roll | Derive gain and pitch from speed and contact. Use actual impacts for ticks. | A roll thins out in flight. Pan follows screen position. |
 | Bowed, sung or struck phrase | [Ensemble](../../../src/audio/ensemble.blood): `bow`, `sing`, `brass`, `drum`, `bronze` | Give resonance time to leave before the cut. |
 | Picture follows music | [detect_beats](../../../src/audio/audio_analysis_beats.blood), [envelope or Timeline.convert_audio_to_keyframes](../../../src/audio/audio_analysis_levels.blood), [AudioSpectrum](../../../src/audio/audio_analysis.blood) | Build once and read by time. Use a brief attack and a slower release to avoid chatter. |
