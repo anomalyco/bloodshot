@@ -382,8 +382,6 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
     }
   }
   V tau=rgb(1);
-  uint32_t solid_inst=UINT32_MAX;
-  float solid_entry=0;
   unsigned trans_hits=0;
   for (unsigned k=0;k<32;k++) {
     Hit h=pt_hit(w,(Ray){p,d},time,(ignore || clear_shadow || w->med_tlas_nulls) ? NearestShadow : Shadow,start,end);
@@ -418,42 +416,42 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
       seg_start=h.t;
       if (peak(tau)<=0.f) return rgb(0);
     } else if (m->finish.w==BS_DRAW_INSTANCE && ((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT) &&
-               m->medium.w>1 && m->lamp.w>0) {
-      if (++trans_hits>8) return rgb(0);
-      float f0=sq((m->medium.w-1)/(m->medium.w+1));
+               pt_obj_is_dielectric(o,pt_obj_prio(o)) && m->lamp.w>0) {
       if (m->media.w>0) {
+        if (++trans_hits>8) return rgb(0);
+        float f0=sq((m->medium.w-1)/(m->medium.w+1));
         V R=(m->film.x>0 ? pt_film(m,1.f) : rgb(f0))*sat(m->surface.z);
         V T=exp3(-m->medium.xyz*m->media.w);
         V omR=rgb(1)-R;
         tau*=((omR*omR)*T/vmax(rgb(1)-(R*R)*(T*T),rgb(1.e-6f)))*m->lamp.w;
       } else {
         Surface sf=pt_surface(w,h,(Ray){p,d},time,0,(Axes){0},false,false);
-        float omc=1-sat(fabsf(dot(d,sf.geometric)));
-        float F=lo(f0+(1-f0)*sq(sq(omc))*omc,.92f);
-        tau*=1-F;
-        if (has_med) {
-          int32_t cur=pt_medium_top(&media);
-          if (cur>=0) tau*=pt_shadow_segment_tau(w,&w->objects[cur],p,d,seg_start,h.t,time,k,seed);
-          else if (!sf.front) tau*=pt_shadow_segment_tau(w,o,p,d,seg_start,h.t,time,k,seed);
-          else if (w->med_analytic) tau*=pt_analytic_null_tau(w,p,d,seg_start,h.t,time,k,seed);
-          if (sf.front) pt_medium_push(&media,(int32_t)h.id,pt_obj_prio(o));
-          else {
-            pt_medium_remove(&media,(int32_t)h.id);
-            tau*=m->lamp.w;
-            if (!pt_medium_of_obj(w,o) && peak(m->medium.xyz)<=0.f) tau*=m->base.xyz;
-          }
-          seg_start=h.t;
-          if (peak(tau)<=0.f) return rgb(0);
-        } else if (sf.front) {
-          solid_inst=h.id;
-          solid_entry=h.t;
-        } else {
-          float seg=solid_inst==h.id ? hi(0,h.t-solid_entry) : hi(0,h.t-start);
-          if (solid_inst==h.id) solid_inst=UINT32_MAX;
-          tau*=m->lamp.w;
-          if (peak(m->medium.xyz)>0) tau*=exp3(-m->medium.xyz*seg);
-          else tau*=m->base.xyz;
+        uint8_t hit_prio=pt_obj_prio(o);
+        int32_t cur=pt_medium_top(&media),hit_id=(int32_t)h.id;
+        bool false_b=pt_medium_false_boundary(&media,hit_id,hit_prio,sf.front);
+        float eta=false_b ? 1.f : pt_medium_eta(w->objects,&media,hit_id,hit_prio,m->medium.w,sf.front,0.f);
+        if (fabsf(eta-1.f)>=1.e-4f) {
+          if (++trans_hits>8) return rgb(0);
+          float f0=sq((eta-1.f)/(eta+1.f));
+          float omc=1-sat(fabsf(dot(d,sf.geometric)));
+          float F=lo(f0+(1-f0)*sq(sq(omc))*omc,.92f);
+          tau*=1-F;
         }
+        if (cur>=0) tau*=pt_shadow_segment_tau(w,&w->objects[cur],p,d,seg_start,h.t,time,k,seed);
+        else if (!sf.front) tau*=pt_shadow_segment_tau(w,o,p,d,seg_start,h.t,time,k,seed);
+        else if (has_med && w->med_analytic) tau*=pt_analytic_null_tau(w,p,d,seg_start,h.t,time,k,seed);
+        if (sf.front) {
+          pt_medium_push(&media,hit_id,hit_prio);
+        } else {
+          pt_medium_remove(&media,hit_id);
+          if (!false_b) {
+            tau*=m->lamp.w;
+            bool has_hm=has_med && pt_medium_of_obj(w,o)!=NULL;
+            if (!has_hm && peak(m->medium.xyz)<=0.f) tau*=m->base.xyz;
+          }
+        }
+        seg_start=h.t;
+        if (peak(tau)<=0.f) return rgb(0);
       }
     } else if (clear_shadow && m->medium.w>1 && m->optic.z==0) {
       float f0=sq((m->medium.w-1)/(m->medium.w+1));
