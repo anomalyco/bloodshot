@@ -161,7 +161,7 @@ Each naming fork below is locked to a single choice aligned with Blood's style g
 | `farm.Problem`, `frames.Problem`, `transport.Problem`, `PreflightInfo` | `Error`, `PreflightReport` | ✅ Done (`0.1.0`) | `tools/{farm,frames,transport}/` |
 | `PerfError`, `PerformanceError`, `PerformanceFileError`, `PerfCliError` | `character.Error` (with `Error.Kind`), `character.FileError`, `character.CliError` | Planned for `0.2` (not yet renamed) | `src/core/`, `src/character/`, `src/host/` |
 | `edit.EditError`, `shot.ShotError` | `edit.Error`, `shot.Error` (`Assembly.Error` in `0.2`) | ✅ Done (`0.1.0`) | `src/edit/sequence.blood`, `src/scene/assembly/rig.blood` |
-| `ErrorKind`, `LinalgErrorKind`, `RationalErrorKind`, `PuppetErrorKind`, `RigErrorKind` | `Error.Kind`, `LinalgError.Kind`, `RationalError.Kind`, `PuppetError.Kind`, `RigError.Kind` | Partial: `RigError.Kind`, `LinalgError.Kind`, and `RationalError.Kind` migrated; only `PuppetErrorKind` and root `ErrorKind` remain (planned for `0.2`) | `src/core/`, `src/character/rig/` |
+| `ErrorKind`, `LinalgErrorKind`, `RationalErrorKind`, `PuppetErrorKind`, `RigErrorKind` | `Error.Kind`, `LinalgError.Kind`, `RationalError.Kind`, `PuppetError.Kind`, `RigError.Kind` | Partial: all 4 non-root kinds (`RigError.Kind`, `PuppetError.Kind`, `LinalgError.Kind`, `RationalError.Kind`) migrated; only root `ErrorKind` remains (planned for `0.2`) | `src/core/`, `src/character/rig/` |
 | `color.ColorMatrix`, `gpu.GpuBudget` | `color.Matrix`, `gpu.Budget` | ✅ Done (`0.1.0`) | `src/core/color/primaries.blood`, `src/scene/budget.blood` |
 | `GpuBudget.of_frame` | `gpu.Budget.from_frame` | ✅ Done (`0.1.0`) | `src/scene/budget.blood` |
 | `make_dir` | `create_dir` (or `priv`) | ✅ Done (`0.1.0`) | `src/host/measure/measure_cli_args.blood` |
@@ -187,7 +187,7 @@ Each naming fork below is locked to a single choice aligned with Blood's style g
 | `pub` types in test files | `priv struct` (0 leaked `pub` items in `*_tests.blood`) | ✅ Done (`0.1.0`) | `src/**/*_tests.blood` |
 | 52 `gpu_pathtrace_tests_*.blood` | `pathtrace_*_tests.blood` in `src/host/tests/` | ✅ Done (`0.1.0`) | `src/host/tests/` |
 | 15 `foo/foo.blood` files | Concept name (`sequence.blood`, `service.blood`, `runner.blood`, etc.) | ✅ Done (`0.1.0`) | `src/*/` |
-| `draw_{panel,pill,text,masked_rise,slot_roll}` + `*_spec` | `Stage.{panel,pill,text}` (delete positional twins & `_spec` suffix) | Planned for `0.2` (not yet renamed) | `src/stage/draw.blood` |
+| `draw_{panel,pill,text,masked_rise,slot_roll}` + `*_spec` | `Stage.{panel,pill,text}` (delete positional twins & `_spec` suffix) | Partial: `*_spec` twins retired (`0` remaining); `Stage.*` move planned for `0.2` | `src/stage/draw.blood` |
 | `MixGraph.add_{voice,music}`, `ReelPlan.add_shot*`, `ShapePath.add_*` | `Mix.insert`, `Reel.push`, `ShapePath.push_*` | Planned for `0.2` (not yet renamed) | `src/audio/`, `src/core/reel.blood`, `src/stage/shape/` |
 
 **Wire/hash literal freeze:** Do **not** alter `"BKU1"`, `perf/results.jsonl` keys, `project` JSON schema field names, or shader-cache hash domains during symbol renames unless bumped in a dedicated format-version PR.
@@ -207,7 +207,7 @@ Each naming fork below is locked to a single choice aligned with Blood's style g
   ]
 }
 ```
-**Live and enforced in `0.1.x`:** `0` warnings and `0` `advice` (only `unwired_export` up to `unwired_cap = 1572` in `scripts/lib/checks.sh` is permitted; `affine` skips `unmarked_copy` on `bloodshot.Coupled` and `bloodshot.Hooked`).
+**Live and enforced in `0.1.x`:** `0` warnings and `0` `advice` (only `unwired_export` up to `unwired_cap = 1555` in `scripts/lib/checks.sh` is permitted; `affine` skips `unmarked_copy` on `bloodshot.Coupled` and `bloodshot.Hooked`).
 
 ### 7.2 `tools/lexicon.blood` (pure-Blood, `std`-only, live and enforced via `--check`)
 Scans `src/` and `tools/` (skipping `pkg/`, `target/`, comments, strings, raw strings, multi-line shaders, and `${...}` interpolations so embedded MSL, WGSL, and C never false-positive). `tools/lexicon.blood --check` is **live and enforced** for rules 1–10 (`banned_suffix`, `none_variant`, `leaked_test_pub`, `trailing_semi`, `folder_breadth` in `src/` — currently max 20, `same_name_file` in `src/`, `misnamed_test`, `banned_codename`, `pub_fn_budget` — `709 → 0`, and `default_const` — no `pub`/`priv`/bare `const DEFAULT_*`), exiting `1` on any violation. `--strict` additionally enforces `deep_nesting` (indent `> 32`, down to `2` from `147`), `file_prefix` (2–4 letter `priv fn` prefixes and `*3D` `pub` type suffixes), and exact `V3`. Items below note where the full `0.2` spec extends what `--check` enforces today (items 3, 8, and 9 are planned for `0.2` and not yet checked by `tools/lexicon.blood`):

@@ -42,7 +42,7 @@ Every pillar is validated before playback and sampled deterministically as a pur
    - *Target `0.2`:* Scoped `s.layer(transform) { mut l => ... }` over `LayerStage`.
 6. **Illegal states unrepresentable; zero sentinels; no trapping `pub` constructors.**
    - Prefer `Option<T>` and `@derive(Copy)` enums over `bool` mode params and sentinels (`0xFFFF_FFFF`, `0`, `-1.0`, `-120.0`). Keep `priv` fields with validating constructors that return `fails { Error }` or `Option<T>` — **never** trap in `pub` constructors or put `requires` on caller-supplied runtime inputs.
-   - *Live `0.1.x`:* Existing IDs wrap plain `u32` (not yet `std.NonMaxU32`), `MixGraph.room_tone_dbfs` defaults to `-120.0` (off), `Timebase` has `pub` fields `{ num, den }`, and grading uses `CinemaGrade` (`Stage.set_cinema_grade`) and `Trace3D`.
+   - *Live `0.1.x`:* Existing IDs wrap plain `u32` (not yet `std.NonMaxU32`), `MixGraph.room_tone_dbfs` is `Option<f32>` defaulting to `.None` (off), `Timebase` has `pub` fields `{ num, den }`, and grading uses `CinemaGrade` (`Stage.set_cinema_grade`) and `Trace3D`.
    - *Target `0.2`:* Back IDs with `priv raw: std.NonMaxU32` (+ `priv owner: u32` on `Assets` IDs), add validating `Timebase.new`, split mutually exclusive modes into enums (`Grade.Optics`, `Denoise`, `Reverb`, `Master`, `Layer.Matte`), and separate `Grade.Linear` from `Grade.Display`.
 7. **One math & unit system.**
    - *Live `0.1.x`:* Existing 3D APIs use `V3` and `Transform3D`; prefer `pkg/math` (`math.{Vec2, Vec3, Vec4, Quat, Mat4, Transform}`) for new math. 3D uses SI metres and radians (`mm`, `deg` in `src/scene/assembly/look.blood`). 2D/engine scalars carry explicit suffixes (`_pt`, `_px`, `_em`, `_db`, `_hz`, `_rad`). `Scene`/`Timeline` take `u64` nanoseconds (`ms`, `sec` in `src/core/time.blood`); newer modules (`src/core/events.blood`, `src/core/time_map.blood`) use `std.time.Duration`.
@@ -65,7 +65,7 @@ Every pillar is validated before playback and sampled deterministically as a pur
 
 | Gate | Status | What it enforces |
 |---|---|---|
-| `blood-lint.json` | Live (default CI) | `{"lexicon": true, "allow": [], "affine": ["bloodshot.Coupled", "bloodshot.Hooked"]}` (`affine` skips `unmarked_copy` on those two types). `0` warnings, `0` `advice`, and `0` errors except `unwired_export` up to `unwired_cap = 1572` (`scripts/lib/checks.sh`). |
+| `blood-lint.json` | Live (default CI) | `{"lexicon": true, "allow": [], "affine": ["bloodshot.Coupled", "bloodshot.Hooked"]}` (`affine` skips `unmarked_copy` on those two types). `0` warnings, `0` `advice`, and `0` errors except `unwired_export` up to `unwired_cap = 1555` (`scripts/lib/checks.sh`). |
 | `tools/lexicon.blood --check` | Live (default CI) | Rules 1–10: `banned_suffix` (`Opts`, `Cfg`, `Ctx`, `Ctrl`, `Err`, `Problem`, `Mgr`, `Manager`, `Helper`, `Util`, `Info`, `Bank`, `V2`–`V4`), `none_variant`, `leaked_test_pub`, `trailing_semi`, `folder_breadth` (`src/` only, `≤ 25` non-test `.blood` files), `same_name_file` (`src/` only, no `foo/foo.blood`), `misnamed_test` (no `*_tests_*.blood`), `banned_codename` (`MotionHost`, `MotionCli`, `MotionVerdict`, `Aether`, `Bisque`, `Kite`, `Marrow`), `pub_fn_budget` (no `@budget(...)` on `pub fn`; `709 → 0`), `default_const` (no `pub`/`priv`/bare `const DEFAULT_*`). |
 | `tools/lexicon.blood --strict` | Opt-in (not in default CI) | Adds `deep_nesting` (indent `> 32`), `file_prefix` (2–4 letter `priv fn` prefixes appearing `≥ 3` times per file, plus `*3D` `pub` type suffixes), and exact `V3`. |
 | `./scripts/bloodshot dag` | Live (default CI) | 5-batch DAG `core < scene < verify < host < leaf`, tests included. |
@@ -75,7 +75,7 @@ Every pillar is validated before playback and sampled deterministically as a pur
 **Tracked `0.1.x` debt (do not add more; not yet 0-violation or gated by `--check`):**
 - `pub_fn_budget` is now default-enforced (`709 → 0` `pub fn`s carrying `@budget(...)`).
 - `2` lines remain under `deep_nesting` (down from `147`, both in `src/host/viewer/preview.blood`; still `--strict`-only).
-- `195` existing non-test `pub fn`s in `src/` still take `≥ 6` parameters.
-- `5` `draw_*_spec` positional twins remain in `src/stage/draw.blood` (`draw_{panel,pill,text,masked_rise,slot_roll}_spec`).
-- Manual `Stage.{layer,bleed}_{begin,end}` pairs, `MixGraph.room_tone_dbfs = -120.0`, plain-`u32` IDs (`0` `std.NonMaxU32` uses in `src/`), and `0.2` renames (`*3D`, `V3`, `Transform3D`, `Perf*`, `Proj*`, `ErrorKind`).
+- `86` existing non-test `pub fn`s in `src/` still take `≥ 6` parameters (`7` take `≥ 8`, `0` take `≥ 10`, max arity `8`; down from `195` / `67` / `22` / `16`).
+- `0` `draw_*_spec` positional twins remain in `src/stage/draw.blood` (down from `5`), and `0` shader `*_spec()` constructors remain in `src/shading/stamps/` (all 12 live on `CustomShaderSpec.*`).
+- Manual `Stage.{layer,bleed}_{begin,end}` pairs, plain-`u32` IDs (`0` `std.NonMaxU32` uses in `src/`), and `0.2` renames (`*3D`, `V3`, `Transform3D`, `Perf*`, `Proj*`, root `ErrorKind`). (`MixGraph.room_tone_dbfs` is now `Option<f32>` defaulting to `.None`.)
 - `tools/` top-level currently holds `29` non-test `.blood` files (`folder_breadth` and `same_name_file` check `src/` only). See [GLOSSARY.md §7](GLOSSARY.md#7-ci-lint-gate-specification) for the full `0.2` gate spec.

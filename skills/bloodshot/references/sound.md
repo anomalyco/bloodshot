@@ -34,7 +34,7 @@ Bars start at **1** and include both endpoints. This grid has 16 steps per bar. 
 
 ## Master once
 
-**Silence is the default.** Keep the room off unless the director explicitly wants it. `MixGraph.new` sets `room_tone_dbfs` to −120 (any value `<= -90.0` or non-finite stays strictly off, keeping an empty bounce bit-silent). Never fill gaps with hiss or a continuous bed. Check for baked-in noise in recordings and long tails. If exact zeros matter, check samples after quantization.
+**Silence is the default.** Keep the room off unless the director explicitly wants it. `MixGraph.new` sets `room_tone_dbfs` to `.None` (`Option<f32>`; `.None`, any value `<= -90.0`, or non-finite stays strictly off, keeping an empty bounce bit-silent). Never fill gaps with hiss or a continuous bed. Check for baked-in noise in recordings and long tails. If exact zeros matter, check samples after quantization.
 
 For voice, use the [three-bus mixer](../../../src/audio/mix.blood). Feed **unmastered** music from `phrase()`. `at_ns` is the destination; the next two times select the source interval `[in,out)`. `add_voice` aims for −18 dBFS active RMS on that region, limits the correction to ±18 dB, then applies the requested gain. `add_music` preserves dynamics and fades the edges. The voice can duck music and foley independently.
 
