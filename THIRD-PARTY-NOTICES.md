@@ -38,6 +38,9 @@ License: **MIT License** (reproduced below).
 The following files adapt algorithms or curated reference tables from [`voyager-so/physika`](https://github.com/voyager-so/physika/tree/8afe8689e6494778b46c5f6d72001c03178362d1) (commit `8afe8689e6494778b46c5f6d72001c03178362d1`, strictly from `cloth/` and `engine/`):
 
 - `src/sim/avbd/barrier.blood` and `src/sim/avbd/self_contact.blood`: the closed-form `C^1` landing-brake potential (`brake_energy`, `brake_deriv`, `brake_hess`), its critical-damping scaling, and the `u < 0.1` adaptive barrier hardening ratio (`barrier_deriv(u) / barrier_deriv(0.2)`), adapted from `cloth/src/solver.cpp`.
+- `src/sim/avbd/cst.blood`: the hyperbolic Kawabata KES-FB1 `LT` tensile crimp and exponential compression buckling curve parameterizations, adapted from `cloth/src/solver.cpp`.
+- `src/sim/contact/predicates.blood`, `src/sim/contact/bvh.blood`, and `src/sim/contact/ccd.blood`: the grow-expansion `orient3d` and SoS segment/triangle crossing structure (adapted from `cloth/src/tangle.h`), the depth-first skip-link median-split refittable AABB BVH (`Box`, `Tree`), and the degenerate-safe closest-point checks and linear separating-plane certification (adapted from `cloth/src/near.h`).
+- `src/sim/rigid/stack.blood`: the adaptive stack-depth velocity iteration budget, surface-speed convergence early-out criterion, and thin-sheet 20-iteration floor, adapted from `engine/solvers/rigid/stack.h` and `engine/solvers/rigid/iterations.h`.
 - `src/sim/xpbd/presets.blood`: curated measured SI `ClothMaterial` (`cotton`, `jersey`) and keratin `RodMaterial` fibre reference table values, adapted from `cloth/` (with the underlying published sources cited on each preset).
 - `src/sim/xpbd/plastic.blood`: the `C = F^T F` elastic certification bound, deviatoric log-strain (Hencky) tetrahedral plasticity return map, and post-rounding binary32 rest-metric determinant guard, adapted from `engine/solvers/deformable/solid_plastic.h`.
 

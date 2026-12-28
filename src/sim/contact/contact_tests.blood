@@ -1,0 +1,553 @@
+/// Adversarial, hermetic unit tests for `src/sim/contact/` (predicates, SoS,
+/// refittable BVH, closest points, and conservative CCD). Zero `pub` exports.
+namespace bloodshot
+
+@inline
+priv fn point3(x: f64, y: f64, z: f64) -> space3d.Vec3 {
+    space3d.Vec3.new(x, y, z)
+}
+
+/// Deterministic xorshift64* PRNG for repeatable adversarial tests.
+@overflow(wrap)
+priv fn next_rand_u64(mut state: u64) -> u64 {
+    let x = state
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    state = x
+    x * 0x2545_F491_4F6C_DD1Du64
+}
+
+/// Uniform-ish deterministic `f64` in `[-span, +span]`.
+priv fn next_rand_range(mut state: u64, span: f64) -> f64 {
+    let bits = next_rand_u64(mut state) >> 11
+    let u = bits.to_f64() * (1.0 / 9007199254740992.0)
+    (2.0 * u - 1.0) * span
+}
+
+priv fn next_rand_vec(mut state: u64, span: f64) -> space3d.Vec3 {
+    let x = next_rand_range(mut state, span)
+    let y = next_rand_range(mut state, span)
+    let z = next_rand_range(mut state, span)
+    point3(x, y, z)
+}
+
+/// Verify strict antisymmetry of `orient3d_sos` across all 24 permutations of 4 vertices.
+priv fn assert_sos_all_permutations(pts: [space3d.Vec3; 4], ids: [u32; 4]) {
+    let base = orient3d_sos(pts[0], pts[1], pts[2], pts[3], ids[0], ids[1], ids[2], ids[3])
+    assert(base == 1 || base == -1)
+    let p: [u64; 4] = [0, 1, 2, 3]
+    let checked: u64 = 0
+    for i0 in 0..4u64 {
+        for i1 in 0..4u64 {
+            if i1 == i0 { continue }
+            for i2 in 0..4u64 {
+                if i2 == i0 || i2 == i1 { continue }
+                let i3 = 6 - i0 - i1 - i2
+                p[0] = i0; p[1] = i1; p[2] = i2; p[3] = i3
+                let inv: u64 = 0
+                for a in 0..4u64 {
+                    for b in (a + 1)..4u64 {
+                        if p[a] > p[b] { inv += 1 }
+                    }
+                }
+                let expected = if (inv % 2) == 0 { base } else { -base }
+                let got = orient3d_sos(
+                    pts[i0], pts[i1], pts[i2], pts[i3],
+                    ids[i0], ids[i1], ids[i2], ids[i3],
+                )
+                assert(got == expected)
+                checked += 1
+            }
+        }
+    }
+    assert(checked == 24)
+}
+
+priv fn sort_contact_pairs(mut pairs: Vec<ContactPair>) {
+    pairs.sort_by { x, y =>
+        if x.a < y.a { .Less }
+        else if x.a > y.a { .Greater }
+        else if x.b < y.b { .Less }
+        else if x.b > y.b { .Greater }
+        else { .Equal }
+    }
+}
+
+priv fn assert_pairs_equal(a: [ContactPair], b: [ContactPair]) {
+    assert(a.len() == b.len())
+    for i in 0..a.len() {
+        assert(a[i].a == b[i].a && a[i].b == b[i].b)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_bvh_refit_and_query(
+    mut tree_a: ContactBvh,
+    tree_b: ContactBvh,
+    pos0: [space3d.Vec3],
+    pos1: [space3d.Vec3],
+    tris_a: [ContactTri],
+    target: ContactAabb,
+    mut stack: Vec<ContactPair>,
+    mut out_pairs: Vec<ContactPair>,
+    mut out_hits: Vec<u32>,
+) {
+    bvh_refit_swept_tris(mut tree_a, pos0, pos1, tris_a, 0.02)
+    bvh_query_aabb(tree_a, target, mut out_hits)
+    bvh_query_self(tree_a, mut stack, mut out_pairs)
+    bvh_query_pair(tree_a, tree_b, mut stack, mut out_pairs)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_predicates_and_ccd(
+    a: space3d.Vec3,
+    b: space3d.Vec3,
+    c: space3d.Vec3,
+    d: space3d.Vec3,
+) -> (i32, f64) {
+    let s = orient3d_sos(a, b, c, d, 3u32, 1u32, 4u32, 2u32)
+    let toi = ccd_point_tri(
+        contact_move(point3(0.2, 0.2, 0.5), point3(0.2, 0.2, -0.5)),
+        contact_move_static(point3(0.0, 0.0, 0.0)),
+        contact_move_static(point3(1.0, 0.0, 0.0)),
+        contact_move_static(point3(0.0, 1.0, 0.0)),
+        0.01,
+    )
+    (s, toi)
+}
+
+/// Densely sample `d(t)` across `[0, toi]` and assert `d(t) >= min_sep` everywhere.
+priv fn assert_ccd_safe_samples(
+    m0: ContactMove,
+    m1: ContactMove,
+    m2: ContactMove,
+    m3: ContactMove,
+    min_sep: f64,
+    toi: f64,
+    is_edge_edge: bool,
+    samples: u64,
+) {
+    assert(std.f64.is_finite(toi) && toi >= 0.0 && toi <= 1.0)
+    if toi == 0.0 { return }
+    for k in 0..=samples {
+        let t = toi * (k.to_f64() / samples.to_f64())
+        let p0 = m0.x0.add(m0.x1.sub(m0.x0).scaled(t))
+        let p1 = m1.x0.add(m1.x1.sub(m1.x0).scaled(t))
+        let p2 = m2.x0.add(m2.x1.sub(m2.x0).scaled(t))
+        let p3 = m3.x0.add(m3.x1.sub(m3.x0).scaled(t))
+        let d = if is_edge_edge {
+            closest_edge_edge(p0, p1, p2, p3).dist
+        } else {
+            closest_point_tri(p0, p1, p2, p3).dist
+        }
+        assert(d >= min_sep)
+    }
+}
+
+test "bloodshot.contact: orient3d_exact standard, parity, coplanar, and extreme cancellation" {
+    let a = point3(0.0, 0.0, 0.0)
+    let b = point3(1.0, 0.0, 0.0)
+    let c = point3(0.0, 1.0, 0.0)
+    assert(orient3d_exact(a, b, c, point3(0.0, 0.0, 1.0)) == 1)
+    assert(orient3d_exact(a, b, c, point3(0.0, 0.0, -1.0)) == -1)
+    assert(orient3d_exact(a, b, c, point3(0.25, 0.25, 0.0)) == 0)
+
+    // Swapping any two arguments flips the sign.
+    let d = point3(0.3, 0.4, 2.0)
+    assert(orient3d_exact(a, b, c, d) == 1)
+    assert(orient3d_exact(b, a, c, d) == -1)
+    assert(orient3d_exact(a, c, b, d) == -1)
+    assert(orient3d_exact(a, b, d, c) == -1)
+    assert(orient3d_exact(b, c, a, d) == 1)
+
+    // Truly coplanar at large coordinates (1e6).
+    let o = 1.0e6
+    let la = point3(o, o, o)
+    let lb = point3(o + 1.0, o, o)
+    let lc = point3(o, o + 1.0, o)
+    let ld = point3(o + 0.5, o + 0.5, o)
+    assert(orient3d_exact(la, lb, lc, ld) == 0)
+
+    // 1-ULP perturbation at 1e6 (ulp(1e6) = 2^-33 ~= 1.164e-10).
+    let o_up = std.f64.from_bits(std.f64.to_bits(o) + 1u64)
+    let o_dn = std.f64.from_bits(std.f64.to_bits(o) - 1u64)
+    assert(orient3d_exact(la, lb, lc, point3(o + 0.5, o + 0.5, o_up)) == 1)
+    assert(orient3d_exact(la, lb, lc, point3(o + 0.5, o + 0.5, o_dn)) == -1)
+
+    // 1e-15 and 1e-30 perturbations with 1e6-scale tilted plane (36-decade cancellation!).
+    // b, c, d = b + c, and (0, 0, 0) are strictly coplanar; permanent is ~4e18.
+    let tb = point3(1.0e6, 1.0, 1.0e6)
+    let tc = point3(1.0, 1.0e6, 1.0e6)
+    let td = point3(1.0e6 + 1.0, 1.0e6 + 1.0, 2.0e6)
+    // Since td - a = (tb - a) + (tc - a) + a, det = (tb x tc) . a = (1e12 - 1) * a.z.
+    assert(orient3d_exact(point3(0.0, 0.0, 0.0), tb, tc, td) == 0)
+    assert(orient3d_exact(point3(0.0, 0.0, 1.0e-15), tb, tc, td) == 1)
+    assert(orient3d_exact(point3(0.0, 0.0, -1.0e-15), tb, tc, td) == -1)
+    assert(orient3d_exact(point3(0.0, 0.0, 1.0e-30), tb, tc, td) == 1)
+    assert(orient3d_exact(point3(0.0, 0.0, -1.0e-30), tb, tc, td) == -1)
+
+    // Non-finite inputs return 0 cleanly.
+    assert(orient3d_exact(a, b, c, point3(0.0, 0.0, std.f64.NAN)) == 0)
+    assert(orient3d_exact(a, b, c, point3(0.0, 0.0, std.f64.INFINITY)) == 0)
+}
+
+test "bloodshot.contact: orient3d_sos strict antisymmetry on all degeneracies" {
+    let ids: [u32; 4] = [10u32, 2u32, 99u32, 7u32]
+    // General position
+    assert_sos_all_permutations(
+        [point3(0.0, 0.0, 0.0), point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0), point3(0.0, 0.0, 1.0)],
+        ids,
+    )
+    // Coplanar in XY, XZ, YZ
+    assert_sos_all_permutations(
+        [point3(0.0, 0.0, 5.0), point3(1.0, 0.0, 5.0), point3(0.0, 1.0, 5.0), point3(0.5, 0.5, 5.0)],
+        ids,
+    )
+    assert_sos_all_permutations(
+        [point3(0.0, 3.0, 0.0), point3(1.0, 3.0, 0.0), point3(0.0, 3.0, 1.0), point3(0.5, 3.0, 0.5)],
+        ids,
+    )
+    assert_sos_all_permutations(
+        [point3(2.0, 0.0, 0.0), point3(2.0, 1.0, 0.0), point3(2.0, 0.0, 1.0), point3(2.0, 0.5, 0.5)],
+        ids,
+    )
+    // Collinear along X, Y, Z, and diagonal
+    assert_sos_all_permutations(
+        [point3(0.0, 0.0, 0.0), point3(1.0, 0.0, 0.0), point3(2.0, 0.0, 0.0), point3(3.0, 0.0, 0.0)],
+        ids,
+    )
+    assert_sos_all_permutations(
+        [point3(0.0, 0.0, 0.0), point3(0.0, 1.0, 0.0), point3(0.0, 2.0, 0.0), point3(0.0, 3.0, 0.0)],
+        ids,
+    )
+    assert_sos_all_permutations(
+        [point3(0.0, 0.0, 0.0), point3(0.0, 0.0, 1.0), point3(0.0, 0.0, 2.0), point3(0.0, 0.0, 3.0)],
+        ids,
+    )
+    assert_sos_all_permutations(
+        [point3(1.0, 1.0, 1.0), point3(2.0, 2.0, 2.0), point3(3.0, 3.0, 3.0), point3(4.0, 4.0, 4.0)],
+        ids,
+    )
+    // All four coincident (hits the final constant minor).
+    assert_sos_all_permutations(
+        [point3(7.0, -3.0, 1.0), point3(7.0, -3.0, 1.0), point3(7.0, -3.0, 1.0), point3(7.0, -3.0, 1.0)],
+        ids,
+    )
+    // Duplicate ID returns 0.
+    let z = point3(0.0, 0.0, 0.0)
+    assert(orient3d_sos(z, z, z, z, 1u32, 2u32, 1u32, 3u32) == 0)
+}
+
+test "bloodshot.contact: tri_tri_crosses_exact piercing, touching, coplanar, adjacent, 1-ULP" {
+    let a0 = point3(0.0, 0.0, 0.0)
+    let a1 = point3(2.0, 0.0, 0.0)
+    let a2 = point3(0.0, 2.0, 0.0)
+
+    // Piercing
+    assert(tri_tri_crosses_exact(a0, a1, a2, point3(0.5, 0.5, -1.0), point3(0.5, 0.5, 1.0), point3(3.0, 0.5, 0.0)))
+    // Disjoint
+    assert(!tri_tri_crosses_exact(a0, a1, a2, point3(0.0, 0.0, 0.5), point3(2.0, 0.0, 0.5), point3(0.0, 2.0, 0.5)))
+    // Touching at interior point
+    assert(tri_tri_crosses_exact(a0, a1, a2, point3(0.5, 0.5, 0.0), point3(0.5, 0.5, 1.0), point3(1.5, 0.5, 1.0)))
+    // Touching at shared vertex
+    assert(tri_tri_crosses_exact(a0, a1, a2, point3(0.0, 0.0, 0.0), point3(-1.0, 0.0, 1.0), point3(0.0, -1.0, 1.0)))
+    // Coplanar overlapping, contained, and disjoint
+    assert(tri_tri_crosses_exact(a0, a1, a2, point3(0.5, 0.5, 0.0), point3(3.0, 0.5, 0.0), point3(0.5, 3.0, 0.0)))
+    assert(tri_tri_crosses_exact(a0, a1, a2, point3(0.2, 0.2, 0.0), point3(0.6, 0.2, 0.0), point3(0.2, 0.6, 0.0)))
+    assert(!tri_tri_crosses_exact(a0, a1, a2, point3(1.5, 1.5, 0.0), point3(3.0, 1.5, 0.0), point3(1.5, 3.0, 0.0)))
+
+    // 1-ULP separated at z = 1.0 (and touching at z = 1.0).
+    let z1 = 1.0
+    let z1_up = std.f64.from_bits(std.f64.to_bits(z1) + 1u64)
+    let p0 = point3(0.0, 0.0, z1)
+    let p1 = point3(2.0, 0.0, z1)
+    let p2 = point3(0.0, 2.0, z1)
+    assert(tri_tri_crosses_exact(p0, p1, p2, point3(0.5, 0.5, z1), point3(0.5, 0.5, 2.0), point3(1.0, 0.5, 2.0)))
+    assert(!tri_tri_crosses_exact(p0, p1, p2, point3(0.5, 0.5, z1_up), point3(0.5, 0.5, 2.0), point3(1.0, 0.5, 2.0)))
+
+    // Indexed shared-edge and shared-vertex skipping + SoS flat-sheet check.
+    let pos: [space3d.Vec3; 6] = [
+        point3(0.0, 0.0, 0.0),
+        point3(1.0, 0.0, 0.0),
+        point3(0.0, 1.0, 0.0),
+        point3(1.0, 1.0, 0.0),
+        point3(-1.0, -1.0, 0.0),
+        point3(-1.0, 0.0, 0.0),
+    ]
+    let t0 = ContactTri { a: 0u32, b: 1u32, c: 2u32 }
+    let t_edge = ContactTri { a: 1u32, b: 3u32, c: 2u32 }
+    let t_vert = ContactTri { a: 0u32, b: 4u32, c: 5u32 }
+    assert(tri_tri_crosses_indexed(pos, t0, t_edge, false))
+    assert(!tri_tri_crosses_indexed(pos, t0, t_edge, true))
+    assert(tri_tri_crosses_indexed(pos, t0, t_vert, false))
+    assert(!tri_tri_crosses_indexed(pos, t0, t_vert, true))
+    assert(!triangles_cross_sos(pos, t0, t_edge))
+    assert(!triangles_cross_sos(pos, t0, t_vert))
+
+    // Shared-vertex triangle whose opposite edge genuinely pierces t0.
+    let pierce_pos: [space3d.Vec3; 5] = [
+        point3(0.0, 0.0, 0.0),
+        point3(2.0, 0.0, 0.0),
+        point3(0.0, 2.0, 0.0),
+        point3(0.5, 0.5, -1.0),
+        point3(0.5, 0.5, 1.0),
+    ]
+    assert(triangles_cross_sos(
+        pierce_pos,
+        ContactTri { a: 0u32, b: 1u32, c: 2u32 },
+        ContactTri { a: 0u32, b: 3u32, c: 4u32 },
+    ))
+}
+
+test "bloodshot.contact: ContactBvh edge cases, brute-force parity, refit, and zero warm allocs" {
+    let stack: Vec<ContactPair> = []
+    let out: Vec<ContactPair> = []
+    let hits: Vec<u32> = []
+
+    // Empty and 1-triangle BVH.
+    let empty_pos: [space3d.Vec3; 0] = []
+    let empty_tris: [ContactTri; 0] = []
+    let empty_bvh = bvh_build_tris(empty_pos, empty_tris, 0.1)
+    bvh_query_self(empty_bvh, mut stack, mut out)
+    assert(out.is_empty())
+    bvh_query_aabb(empty_bvh, contact_aabb_from_tri(point3(0.0, 0.0, 0.0), point3(1.0, 1.0, 1.0), point3(0.0, 1.0, 0.0), 0.0), mut hits)
+    assert(hits.is_empty())
+
+    let one_pos: [space3d.Vec3; 3] = [point3(0.0, 0.0, 0.0), point3(0.0, 0.0, 0.0), point3(0.0, 0.0, 0.0)]
+    let one_tris: [ContactTri; 1] = [ContactTri { a: 0u32, b: 1u32, c: 2u32 }]
+    let one_bvh = bvh_build_tris(one_pos, one_tris, 0.05)
+    bvh_query_self(one_bvh, mut stack, mut out)
+    assert(out.is_empty())
+    bvh_query_pair(empty_bvh, one_bvh, mut stack, mut out)
+    assert(out.is_empty())
+
+    // Build two deterministic deforming triangle soups (including degenerate/coincident tris).
+    let rng: u64 = 0xC0FFEE_1234_5678u64
+    let n_a: u64 = 36
+    let n_b: u64 = 24
+    let pos_a0: Vec<space3d.Vec3> = Vec.with_capacity(n_a * 3)
+    let pos_a1: Vec<space3d.Vec3> = Vec.with_capacity(n_a * 3)
+    let tris_a: Vec<ContactTri> = Vec.with_capacity(n_a)
+    for i in 0..n_a {
+        let c = if i < 4 { point3(0.0, 0.0, 0.0) } else { next_rand_vec(mut rng, 1.5) }
+        for _ in 0..3u64 {
+            let off = if i < 2 { point3(0.0, 0.0, 0.0) } else { next_rand_vec(mut rng, 0.35) }
+            let p0 = c.add(off)
+            let p1 = p0.add(next_rand_vec(mut rng, 0.4))
+            pos_a0.push(p0)
+            pos_a1.push(p1)
+        }
+        let base = (i * 3).to_u32()
+        tris_a.push(ContactTri { a: base, b: base + 1u32, c: base + 2u32 })
+    }
+    // Make triangle 5 share a vertex with triangle 4 to test adjacency filtering.
+    tris_a[5] = ContactTri { a: tris_a[4].a, b: tris_a[5].b, c: tris_a[5].c }
+
+    let pos_b: Vec<space3d.Vec3> = Vec.with_capacity(n_b * 3)
+    let tris_b: Vec<ContactTri> = Vec.with_capacity(n_b)
+    for i in 0..n_b {
+        let c = next_rand_vec(mut rng, 1.5)
+        for _ in 0..3u64 {
+            pos_b.push(c.add(next_rand_vec(mut rng, 0.35)))
+        }
+        let base = (i * 3).to_u32()
+        tris_b.push(ContactTri { a: base, b: base + 1u32, c: base + 2u32 })
+    }
+
+    let margin = 0.05
+    let tree_a = bvh_build_swept_tris(pos_a0, pos_a1, tris_a, margin)
+    let tree_b = bvh_build_tris(pos_b, tris_b, margin)
+    bvh_refit_tris(mut tree_b, pos_b, tris_b, margin)
+
+    // Deform mesh A significantly and refit with swept AABBs.
+    for i in 0..pos_a0.len() {
+        pos_a0[i] = pos_a0[i].add(next_rand_vec(mut rng, 0.8))
+        pos_a1[i] = pos_a0[i].add(next_rand_vec(mut rng, 0.6))
+    }
+    bvh_refit_swept_tris(mut tree_a, pos_a0, pos_a1, tris_a, margin)
+
+    // Compare query_self against O(N^2) brute force and verify deterministic order.
+    let out_repeat: Vec<ContactPair> = []
+    bvh_query_self(tree_a, mut stack, mut out)
+    bvh_query_self(tree_a, mut stack, mut out_repeat)
+    assert_pairs_equal(out, out_repeat)
+    for p in out { assert(p.a < p.b) }
+
+    let brute_self: Vec<ContactPair> = []
+    for i in 0..n_a {
+        let bi = contact_aabb_swept_tri(pos_a0, pos_a1, tris_a[i], margin)
+        for j in (i + 1)..n_a {
+            let bj = contact_aabb_swept_tri(pos_a0, pos_a1, tris_a[j], margin)
+            if contact_aabb_overlaps(bi, bj) {
+                brute_self.push(ContactPair { a: i.to_u32(), b: j.to_u32() })
+            }
+        }
+    }
+    let sorted_self = out.clone()
+    sort_contact_pairs(mut sorted_self)
+    assert_pairs_equal(sorted_self, brute_self)
+    assert(!brute_self.is_empty())
+
+    // Adjacency-filtered self query excludes (4, 5).
+    bvh_query_self_tris(tree_a, tris_a, mut stack, mut out)
+    for p in out {
+        assert(!(p.a == 4u32 && p.b == 5u32))
+    }
+    assert(out.len() + 1 == brute_self.len())
+
+    // Compare query_pair against O(N * M) brute force.
+    bvh_query_pair(tree_a, tree_b, mut stack, mut out)
+    let brute_pair: Vec<ContactPair> = []
+    for i in 0..n_a {
+        let bi = contact_aabb_swept_tri(pos_a0, pos_a1, tris_a[i], margin)
+        for j in 0..n_b {
+            let bj = contact_aabb_indexed_tri(pos_b, tris_b[j], margin)
+            if contact_aabb_overlaps(bi, bj) {
+                brute_pair.push(ContactPair { a: i.to_u32(), b: j.to_u32() })
+            }
+        }
+    }
+    sort_contact_pairs(mut out)
+    assert_pairs_equal(out, brute_pair)
+    assert(!brute_pair.is_empty())
+
+    // Warm capacity and verify strictly 0 heap allocations on refit + all 3 queries.
+    let target = ContactAabb { lo: point3(-0.5, -0.5, -0.5), hi: point3(0.5, 0.5, 0.5) }
+    bvh_query_aabb(tree_a, target, mut hits)
+    hits.sort()
+    let brute_hits: Vec<u32> = []
+    for i in 0..n_a {
+        let bi = contact_aabb_swept_tri(pos_a0, pos_a1, tris_a[i], margin)
+        if contact_aabb_overlaps(bi, target) { brute_hits.push(i.to_u32()) }
+    }
+    assert(hits.len() == brute_hits.len())
+    for i in 0..hits.len() { assert(hits[i] == brute_hits[i]) }
+    let warm_stack: Vec<ContactPair> = Vec.with_capacity(512)
+    let warm_pairs: Vec<ContactPair> = Vec.with_capacity(n_a * n_a + n_a * n_b)
+    let warm_hits: Vec<u32> = Vec.with_capacity(n_a)
+    warm_bvh_refit_and_query(
+        mut tree_a, tree_b, pos_a0, pos_a1, tris_a, target,
+        mut warm_stack, mut warm_pairs, mut warm_hits,
+    )
+    let (s_ok, toi_ok) = warm_predicates_and_ccd(
+        point3(0.0, 0.0, 1.0e-30),
+        point3(1.0e6, 1.0, 1.0e6),
+        point3(1.0, 1.0e6, 1.0e6),
+        point3(1.0e6 + 1.0, 1.0e6 + 1.0, 2.0e6),
+    )
+    assert(s_ok == 1 || s_ok == -1)
+    assert(toi_ok > 0.0 && toi_ok < 0.5)
+}
+
+test "bloodshot.contact: closest_point_tri and closest_edge_edge degenerate cases" {
+    // Zero-area collinear triangle.
+    let cl_col = closest_point_tri(point3(0.5, 2.0, 0.0), point3(0.0, 0.0, 0.0), point3(1.0, 0.0, 0.0), point3(2.0, 0.0, 0.0))
+    assert(std.f64.abs(cl_col.dist - 2.0) < 1.0e-12)
+    // All-coincident triangle.
+    let cl_pt = closest_point_tri(point3(3.0, 4.0, 0.0), point3(0.0, 0.0, 0.0), point3(0.0, 0.0, 0.0), point3(0.0, 0.0, 0.0))
+    assert(std.f64.abs(cl_pt.dist - 5.0) < 1.0e-12)
+    // Parallel edges.
+    let cl_par = closest_edge_edge(point3(0.0, 0.0, 0.0), point3(2.0, 0.0, 0.0), point3(1.0, 0.5, 0.0), point3(3.0, 0.5, 0.0))
+    assert(std.f64.abs(cl_par.dist - 0.5) < 1.0e-12)
+    // Zero-length edges.
+    let cl_zero = closest_edge_edge(point3(1.0, 0.0, 0.0), point3(1.0, 0.0, 0.0), point3(1.0, 3.0, 4.0), point3(1.0, 3.0, 4.0))
+    assert(std.f64.abs(cl_zero.dist - 5.0) < 1.0e-12)
+}
+
+test "bloodshot.contact: ccd_point_tri and ccd_edge_edge adversarial scenarios" {
+    let ta = contact_move_static(point3(0.0, 0.0, 0.0))
+    let tb = contact_move_static(point3(1.0, 0.0, 0.0))
+    let tc = contact_move_static(point3(0.0, 1.0, 0.0))
+
+    // Head-on point-triangle.
+    let p_hit = contact_move(point3(0.2, 0.2, 1.0), point3(0.2, 0.2, -1.0))
+    let toi_hit = ccd_point_tri(p_hit, ta, tb, tc, 0.0)
+    assert(toi_hit > 0.4 && toi_hit < 0.5)
+    assert_ccd_safe_samples(p_hit, ta, tb, tc, 0.0, toi_hit, false, 200)
+
+    // Separating point-triangle.
+    let p_sep = contact_move(point3(0.2, 0.2, 0.5), point3(0.2, 0.2, 5.0))
+    assert(ccd_point_tri(p_sep, ta, tb, tc, 0.1) == 1.0)
+
+    // Already within min_sep / penetrating.
+    let p_in = contact_move(point3(0.2, 0.2, 0.005), point3(0.2, 0.2, -1.0))
+    assert(ccd_point_tri(p_in, ta, tb, tc, 0.01) == 0.0)
+    assert(ccd_point_tri(contact_move(point3(0.2, 0.2, 0.0), point3(0.2, 0.2, 1.0)), ta, tb, tc, 0.0) == 0.0)
+
+    // Huge speed: 1000 m/s across 0.1 mm (1e-4 m) gap! True hit at t = 1e-7.
+    let p_fast = contact_move(point3(0.2, 0.2, 1.0e-4), point3(0.2, 0.2, 1.0e-4 - 1000.0))
+    let toi_fast = ccd_point_tri(p_fast, ta, tb, tc, 1.0e-5)
+    assert(toi_fast > 0.0 && toi_fast < 9.0e-8)
+    assert_ccd_safe_samples(p_fast, ta, tb, tc, 1.0e-5, toi_fast, false, 200)
+
+    // Grazing vertex-on-edge and vertex-on-vertex.
+    let p_edge = contact_move(point3(0.5, 0.0, 0.1), point3(0.5, 0.0, -0.1))
+    let toi_edge = ccd_point_tri(p_edge, ta, tb, tc, 0.001)
+    assert(toi_edge < 0.5)
+    assert_ccd_safe_samples(p_edge, ta, tb, tc, 0.001, toi_edge, false, 200)
+
+    let p_vert = contact_move(point3(0.0, 0.0, 0.1), point3(0.0, 0.0, -0.1))
+    let toi_vert = ccd_point_tri(p_vert, ta, tb, tc, 0.001)
+    assert(toi_vert < 0.5)
+    assert_ccd_safe_samples(p_vert, ta, tb, tc, 0.001, toi_vert, false, 200)
+
+    // Parallel sliding above triangle (certified by separating plane -> 1.0).
+    let p_slide = contact_move(point3(-10.0, 0.2, 0.05), point3(10.0, 0.2, 0.05))
+    assert(ccd_point_tri(p_slide, ta, tb, tc, 0.01) == 1.0)
+
+    // Edge-edge: head-on crossing, rotating, parallel crossing, and huge speed.
+    let e0 = contact_move(point3(-1.0, 0.0, 0.5), point3(-1.0, 0.0, -0.5))
+    let e1 = contact_move(point3(1.0, 0.0, 0.5), point3(1.0, 0.0, -0.5))
+    let f0 = contact_move_static(point3(0.0, -1.0, 0.0))
+    let f1 = contact_move_static(point3(0.0, 1.0, 0.0))
+    let toi_ee = ccd_edge_edge(e0, e1, f0, f1, 0.01)
+    assert(toi_ee > 0.4 && toi_ee < 0.49)
+    assert_ccd_safe_samples(e0, e1, f0, f1, 0.01, toi_ee, true, 200)
+
+    // Rotating edge-edge sweeping across each other.
+    let r0 = contact_move(point3(-1.0, -0.5, 0.2), point3(0.5, 1.0, -0.2))
+    let r1 = contact_move(point3(1.0, 0.5, 0.2), point3(-0.5, -1.0, -0.2))
+    let toi_rot = ccd_edge_edge(r0, r1, f0, f1, 0.005)
+    assert(toi_rot < 0.5)
+    assert_ccd_safe_samples(r0, r1, f0, f1, 0.005, toi_rot, true, 250)
+
+    // Parallel edge-edge crossing.
+    let pe0 = contact_move(point3(-1.0, 0.0, 0.2), point3(-1.0, 0.0, -0.2))
+    let pe1 = contact_move(point3(1.0, 0.0, 0.2), point3(1.0, 0.0, -0.2))
+    let pf0 = contact_move_static(point3(-0.5, 0.0, 0.0))
+    let pf1 = contact_move_static(point3(0.5, 0.0, 0.0))
+    let toi_par = ccd_edge_edge(pe0, pe1, pf0, pf1, 0.002)
+    assert(toi_par < 0.5)
+    assert_ccd_safe_samples(pe0, pe1, pf0, pf1, 0.002, toi_par, true, 200)
+
+    // Huge-speed edge-edge: 1000 m/s across 0.1 mm gap.
+    let fe0 = contact_move(point3(-1.0, 0.0, 1.0e-4), point3(-1.0, 0.0, 1.0e-4 - 1000.0))
+    let fe1 = contact_move(point3(1.0, 0.0, 1.0e-4), point3(1.0, 0.0, 1.0e-4 - 1000.0))
+    let toi_fee = ccd_edge_edge(fe0, fe1, f0, f1, 1.0e-5)
+    assert(toi_fee > 0.0 && toi_fee < 9.0e-8)
+    assert_ccd_safe_samples(fe0, fe1, f0, f1, 1.0e-5, toi_fee, true, 200)
+}
+
+test "bloodshot.contact: CCD zero missed crossings across 256 seeded random pairs" {
+    let rng: u64 = 0x9E37_79B9_7F4A_7C15u64
+    let pt_hits: u64 = 0
+    let ee_hits: u64 = 0
+    for i in 0..128u64 {
+        let min_sep = if (i % 4) == 0 { 0.0 } else { 0.005 }
+        let m0 = contact_move(next_rand_vec(mut rng, 0.6), next_rand_vec(mut rng, 0.6))
+        let m1 = contact_move(next_rand_vec(mut rng, 0.6), next_rand_vec(mut rng, 0.6))
+        let m2 = contact_move(next_rand_vec(mut rng, 0.6), next_rand_vec(mut rng, 0.6))
+        let m3 = contact_move(next_rand_vec(mut rng, 0.6), next_rand_vec(mut rng, 0.6))
+
+        let toi_pt = ccd_point_tri(m0, m1, m2, m3, min_sep)
+        if toi_pt < 1.0 { pt_hits += 1 }
+        assert_ccd_safe_samples(m0, m1, m2, m3, min_sep, toi_pt, false, 128)
+
+        let toi_ee = ccd_edge_edge(m0, m1, m2, m3, min_sep)
+        if toi_ee < 1.0 { ee_hits += 1 }
+        assert_ccd_safe_samples(m0, m1, m2, m3, min_sep, toi_ee, true, 128)
+    }
+    // Sanity check that the random suite actually exercised blocking collisions.
+    assert(pt_hits > 0 && ee_hits > 0)
+}

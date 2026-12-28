@@ -1,0 +1,494 @@
+/// Compact, deterministic, refittable `f64` AABB bounding-volume hierarchy
+/// (`ContactBvh`) for static and swept triangle-mesh contact broadphase.
+///
+/// Nodes are stored in depth-first pre-order with skip links (`2 * n - 1` nodes
+/// for `n >= 1` leaves; left child is always `k + 1`, right child is `node.right`,
+/// and `node.skip` points immediately past the subtree). Splitting always takes
+/// the median along the longest centroid-extent axis with a deterministic
+/// `(coord, item_id)` tie-breaker, so depth is `O(log n)` even on degenerate or
+/// coincident meshes.
+///
+/// Bottom-up `bvh_refit_*` updates all boxes in place in a single reverse pass
+/// with zero heap allocations. `bvh_query_aabb` is stackless; `bvh_query_pair`
+/// and `bvh_query_self` are iterative over a caller-owned `Vec<ContactPair>`
+/// stack and perform zero heap allocations once `stack` and `out` are warm.
+///
+/// Attribution (MIT License elected from dual `MIT OR Apache-2.0`):
+/// The depth-first skip-link median-split layout and reverse-pass refit are
+/// adapted from `voyager-so/physika` `cloth/src/near.h` (`Box`, `Tree`, commit
+/// `8afe8689e6494778b46c5f6d72001c03178362d1`), Copyright (c) 2026 Nullframe, Inc.
+namespace bloodshot
+
+priv const CONTACT_AABB_INF: f64 = 1.0e300
+
+/// Axis-aligned bounding box in `f64` (48 bytes, `Copy`).
+@derive(Copy)
+priv struct ContactAabb {
+    priv lo: space3d.Vec3
+    priv hi: space3d.Vec3
+}
+
+/// Indexed triangle (12 bytes, `Copy`).
+@derive(Copy)
+priv struct ContactTri {
+    priv a: u32
+    priv b: u32
+    priv c: u32
+}
+
+/// Pair of primitive or node indices (8 bytes, `Copy`).
+@derive(Copy)
+priv struct ContactPair {
+    priv a: u32
+    priv b: u32
+}
+
+/// Flat depth-first BVH node with skip link (16 bytes, `Copy`).
+@derive(Copy)
+priv struct ContactBvhNode {
+    priv skip: u32
+    priv right: u32
+    priv item: u32
+    priv is_leaf: bool
+}
+
+@derive(Copy)
+priv struct BvhBuildSpan {
+    priv start: u64
+    priv end: u64
+    priv node_idx: u64
+}
+
+/// Deterministic, refittable flat binary AABB BVH (`2 * n - 1` nodes for `n >= 1`).
+priv struct ContactBvh {
+    priv nodes: Vec<ContactBvhNode>
+    priv boxes: Vec<ContactAabb>
+    priv leaf_count: u64
+}
+
+/// Empty (inverted) AABB; merging it with any box yields that box unchanged.
+@inline
+priv fn contact_aabb_empty() -> ContactAabb {
+    ContactAabb {
+        lo: space3d.Vec3.new(CONTACT_AABB_INF, CONTACT_AABB_INF, CONTACT_AABB_INF),
+        hi: space3d.Vec3.new(-CONTACT_AABB_INF, -CONTACT_AABB_INF, -CONTACT_AABB_INF),
+    }
+}
+
+/// Expand `b` symmetrically by `max(margin, 0.0)` on every axis.
+@inline
+priv fn contact_aabb_expand(b: ContactAabb, margin: f64) -> ContactAabb {
+    let r = if std.f64.is_finite(margin) && margin > 0.0 { margin } else { 0.0 }
+    ContactAabb {
+        lo: space3d.Vec3.new(b.lo.x - r, b.lo.y - r, b.lo.z - r),
+        hi: space3d.Vec3.new(b.hi.x + r, b.hi.y + r, b.hi.z + r),
+    }
+}
+
+/// Smallest AABB enclosing both `a` and `b`.
+@inline
+priv fn contact_aabb_merge(a: ContactAabb, b: ContactAabb) -> ContactAabb {
+    ContactAabb {
+        lo: space3d.Vec3.new(
+            std.f64.min(a.lo.x, b.lo.x),
+            std.f64.min(a.lo.y, b.lo.y),
+            std.f64.min(a.lo.z, b.lo.z),
+        ),
+        hi: space3d.Vec3.new(
+            std.f64.max(a.hi.x, b.hi.x),
+            std.f64.max(a.hi.y, b.hi.y),
+            std.f64.max(a.hi.z, b.hi.z),
+        ),
+    }
+}
+
+/// True iff closed boxes `a` and `b` overlap (returns `false` for empty or NaN boxes).
+@inline
+priv fn contact_aabb_overlaps(a: ContactAabb, b: ContactAabb) -> bool {
+    a.lo.x <= b.hi.x && b.lo.x <= a.hi.x
+        && a.lo.y <= b.hi.y && b.lo.y <= a.hi.y
+        && a.lo.z <= b.hi.z && b.lo.z <= a.hi.z
+}
+
+/// AABB of a single triangle inflated by `max(margin, 0.0)`.
+@inline
+priv fn contact_aabb_from_tri(
+    a: space3d.Vec3,
+    b: space3d.Vec3,
+    c: space3d.Vec3,
+    margin: f64,
+) -> ContactAabb {
+    if !a.finite() || !b.finite() || !c.finite() { return contact_aabb_empty() }
+    let raw = ContactAabb {
+        lo: space3d.Vec3.new(
+            std.f64.min(a.x, std.f64.min(b.x, c.x)),
+            std.f64.min(a.y, std.f64.min(b.y, c.y)),
+            std.f64.min(a.z, std.f64.min(b.z, c.z)),
+        ),
+        hi: space3d.Vec3.new(
+            std.f64.max(a.x, std.f64.max(b.x, c.x)),
+            std.f64.max(a.y, std.f64.max(b.y, c.y)),
+            std.f64.max(a.z, std.f64.max(b.z, c.z)),
+        ),
+    }
+    contact_aabb_expand(raw, margin)
+}
+
+/// AABB of an indexed triangle in `pos`, or empty if any index is out of range.
+@inline
+priv fn contact_aabb_indexed_tri(pos: [space3d.Vec3], t: ContactTri, margin: f64) -> ContactAabb {
+    let n = pos.len()
+    if t.a.to_u64() >= n || t.b.to_u64() >= n || t.c.to_u64() >= n {
+        return contact_aabb_empty()
+    }
+    contact_aabb_from_tri(pos[t.a.to_u64()], pos[t.b.to_u64()], pos[t.c.to_u64()], margin)
+}
+
+/// Swept AABB of an indexed triangle moving linearly from `pos0` to `pos1`, inflated by `margin`.
+@inline
+priv fn contact_aabb_swept_tri(
+    pos0: [space3d.Vec3],
+    pos1: [space3d.Vec3],
+    t: ContactTri,
+    margin: f64,
+) -> ContactAabb {
+    let b0 = contact_aabb_indexed_tri(pos0, t, 0.0)
+    let b1 = contact_aabb_indexed_tri(pos1, t, 0.0)
+    contact_aabb_expand(contact_aabb_merge(b0, b1), margin)
+}
+
+/// True iff `t0` and `t1` share at least one vertex index.
+@inline
+priv fn contact_tris_share_vertex(t0: ContactTri, t1: ContactTri) -> bool {
+    t0.a == t1.a || t0.a == t1.b || t0.a == t1.c
+        || t0.b == t1.a || t0.b == t1.b || t0.b == t1.c
+        || t0.c == t1.a || t0.c == t1.b || t0.c == t1.c
+}
+
+@inline
+priv fn centroid_axis(p: space3d.Vec3, axis: u32) -> f64 {
+    let v = if axis == 0u32 { p.x } else if axis == 1u32 { p.y } else { p.z }
+    if std.f64.is_finite(v) { v } else { 0.0 }
+}
+
+/// Strict total order on `(centroid[id][axis], id)` for deterministic partitioning.
+@inline
+priv fn compare_centroid_less(centroids: [space3d.Vec3], axis: u32, id_a: u32, id_b: u32) -> bool {
+    let ua = centroid_axis(centroids[id_a.to_u64()], axis)
+    let ub = centroid_axis(centroids[id_b.to_u64()], axis)
+    if ua != ub { ua < ub } else { id_a < id_b }
+}
+
+/// Deterministic in-place quickselect placing the `(target - start)`-th element of
+/// `ids[start..end]` at `ids[target]` with all smaller elements to its left.
+priv fn partition_centroid_median(
+    mut ids: Vec<u32>,
+    centroids: [space3d.Vec3],
+    start: u64,
+    end: u64,
+    target: u64,
+    axis: u32,
+) {
+    if end <= start + 1 { return }
+    let lo = start
+    let hi = end - 1
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let pivot = ids[mid]
+        // Move pivot to hi for clean Lomuto/Hoare-style strict partition.
+        ids[mid] = ids[hi]
+        ids[hi] = pivot
+        let store = lo
+        for i in lo..hi {
+            if compare_centroid_less(centroids, axis, ids[i], pivot) {
+                let tmp = ids[store]
+                ids[store] = ids[i]
+                ids[i] = tmp
+                store += 1
+            }
+        }
+        ids[hi] = ids[store]
+        ids[store] = pivot
+        if store == target { return }
+        if store < target { lo = store + 1 } else { hi = store - 1 }
+    }
+}
+
+/// Choose the longest axis of the centroid bounding box over `ids[start..end]`.
+priv fn longest_centroid_axis(ids: [u32], centroids: [space3d.Vec3], start: u64, end: u64) -> u32 {
+    let lo_x = CONTACT_AABB_INF
+    let lo_y = CONTACT_AABB_INF
+    let lo_z = CONTACT_AABB_INF
+    let hi_x = -CONTACT_AABB_INF
+    let hi_y = -CONTACT_AABB_INF
+    let hi_z = -CONTACT_AABB_INF
+    for i in start..end {
+        let c = centroids[ids[i].to_u64()]
+        let cx = if std.f64.is_finite(c.x) { c.x } else { 0.0 }
+        let cy = if std.f64.is_finite(c.y) { c.y } else { 0.0 }
+        let cz = if std.f64.is_finite(c.z) { c.z } else { 0.0 }
+        if cx < lo_x { lo_x = cx }
+        if cy < lo_y { lo_y = cy }
+        if cz < lo_z { lo_z = cz }
+        if cx > hi_x { hi_x = cx }
+        if cy > hi_y { hi_y = cy }
+        if cz > hi_z { hi_z = cz }
+    }
+    let sx = hi_x - lo_x
+    let sy = hi_y - lo_y
+    let sz = hi_z - lo_z
+    if sx >= sy && sx >= sz { 0u32 } else if sy >= sz { 1u32 } else { 2u32 }
+}
+
+/// Build a `ContactBvh` from per-primitive leaf AABBs.
+priv fn bvh_build_boxes(leaf_boxes: [ContactAabb]) -> ContactBvh {
+    let n = leaf_boxes.len()
+    if n == 0 {
+        return ContactBvh { nodes: [], boxes: [], leaf_count: 0 }
+    }
+    let centroids: Vec<space3d.Vec3> = Vec.with_capacity(n)
+    let ids: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let b = leaf_boxes[i]
+        let cx = 0.5 * (b.lo.x + b.hi.x)
+        let cy = 0.5 * (b.lo.y + b.hi.y)
+        let cz = 0.5 * (b.lo.z + b.hi.z)
+        centroids.push(space3d.Vec3.new(cx, cy, cz))
+        ids.push(i.to_u32())
+    }
+    let node_count = 2 * n - 1
+    let empty_node = ContactBvhNode { skip: 0u32, right: 0u32, item: 0u32, is_leaf: false }
+    let nodes = Vec.filled(node_count, empty_node)
+    let boxes = Vec.filled(node_count, contact_aabb_empty())
+    let work: Vec<BvhBuildSpan> = Vec.with_capacity(64)
+    work.push(BvhBuildSpan { start: 0, end: n, node_idx: 0 })
+    while !work.is_empty() {
+        let span = work.pop() catch { NotFound => break }
+        let count = span.end - span.start
+        let k = span.node_idx
+        if count == 1 {
+            nodes[k] = ContactBvhNode {
+                skip: (k + 1).to_u32(),
+                right: 0u32,
+                item: ids[span.start],
+                is_leaf: true,
+            }
+            continue
+        }
+        let axis = longest_centroid_axis(ids, centroids, span.start, span.end)
+        let mid = span.start + count / 2
+        partition_centroid_median(mut ids, centroids, span.start, span.end, mid, axis)
+        let left_count = mid - span.start
+        let right_idx = k + 2 * left_count
+        let skip_idx = k + 2 * count - 1
+        nodes[k] = ContactBvhNode {
+            skip: skip_idx.to_u32(),
+            right: right_idx.to_u32(),
+            item: 0u32,
+            is_leaf: false,
+        }
+        work.push(BvhBuildSpan { start: mid, end: span.end, node_idx: right_idx })
+        work.push(BvhBuildSpan { start: span.start, end: mid, node_idx: k + 1 })
+    }
+    let tree = ContactBvh { nodes, boxes, leaf_count: n }
+    bvh_refit_boxes(mut tree, leaf_boxes)
+    tree
+}
+
+/// Build a `ContactBvh` from static indexed triangles inflated by `margin`.
+priv fn bvh_build_tris(pos: [space3d.Vec3], tris: [ContactTri], margin: f64) -> ContactBvh {
+    let leaves: Vec<ContactAabb> = Vec.with_capacity(tris.len())
+    for i in 0..tris.len() {
+        leaves.push(contact_aabb_indexed_tri(pos, tris[i], margin))
+    }
+    bvh_build_boxes(leaves)
+}
+
+/// Build a `ContactBvh` from swept indexed triangles (`pos0 -> pos1`) inflated by `margin`.
+priv fn bvh_build_swept_tris(
+    pos0: [space3d.Vec3],
+    pos1: [space3d.Vec3],
+    tris: [ContactTri],
+    margin: f64,
+) -> ContactBvh {
+    let leaves: Vec<ContactAabb> = Vec.with_capacity(tris.len())
+    for i in 0..tris.len() {
+        leaves.push(contact_aabb_swept_tri(pos0, pos1, tris[i], margin))
+    }
+    bvh_build_boxes(leaves)
+}
+
+/// Zero-allocation in-place bottom-up refit from per-primitive leaf AABBs.
+/// No-op if `leaf_boxes.len() != tree.leaf_count`.
+priv fn bvh_refit_boxes(mut tree: ContactBvh, leaf_boxes: [ContactAabb]) {
+    if leaf_boxes.len() != tree.leaf_count || tree.nodes.is_empty() { return }
+    let k = tree.nodes.len()
+    while k > 0 {
+        k -= 1
+        let node = tree.nodes[k]
+        if node.is_leaf {
+            tree.boxes[k] = leaf_boxes[node.item.to_u64()]
+        } else {
+            tree.boxes[k] = contact_aabb_merge(tree.boxes[k + 1], tree.boxes[node.right.to_u64()])
+        }
+    }
+}
+
+/// Zero-allocation in-place bottom-up refit from static indexed triangles inflated by `margin`.
+/// No-op if `tris.len() != tree.leaf_count`.
+priv fn bvh_refit_tris(
+    mut tree: ContactBvh,
+    pos: [space3d.Vec3],
+    tris: [ContactTri],
+    margin: f64,
+) {
+    if tris.len() != tree.leaf_count || tree.nodes.is_empty() { return }
+    let k = tree.nodes.len()
+    while k > 0 {
+        k -= 1
+        let node = tree.nodes[k]
+        if node.is_leaf {
+            tree.boxes[k] = contact_aabb_indexed_tri(pos, tris[node.item.to_u64()], margin)
+        } else {
+            tree.boxes[k] = contact_aabb_merge(tree.boxes[k + 1], tree.boxes[node.right.to_u64()])
+        }
+    }
+}
+
+/// Zero-allocation in-place bottom-up refit from swept indexed triangles (`pos0 -> pos1`)
+/// inflated by `margin`. No-op if `tris.len() != tree.leaf_count`.
+priv fn bvh_refit_swept_tris(
+    mut tree: ContactBvh,
+    pos0: [space3d.Vec3],
+    pos1: [space3d.Vec3],
+    tris: [ContactTri],
+    margin: f64,
+) {
+    if tris.len() != tree.leaf_count || tree.nodes.is_empty() { return }
+    let k = tree.nodes.len()
+    while k > 0 {
+        k -= 1
+        let node = tree.nodes[k]
+        if node.is_leaf {
+            tree.boxes[k] = contact_aabb_swept_tri(pos0, pos1, tris[node.item.to_u64()], margin)
+        } else {
+            tree.boxes[k] = contact_aabb_merge(tree.boxes[k + 1], tree.boxes[node.right.to_u64()])
+        }
+    }
+}
+
+/// Stackless query collecting all leaf item indices whose AABB overlaps `target`,
+/// in deterministic DFS order. Clears `out` first (zero allocs when warm).
+priv fn bvh_query_aabb(tree: ContactBvh, target: ContactAabb, mut out: Vec<u32>) {
+    out.clear()
+    let n = tree.nodes.len()
+    let k: u64 = 0
+    while k < n {
+        let node = tree.nodes[k]
+        if !contact_aabb_overlaps(target, tree.boxes[k]) {
+            k = node.skip.to_u64()
+        } else {
+            if node.is_leaf { out.push(node.item) }
+            k += 1
+        }
+    }
+}
+
+/// Iterative dual-tree query collecting all overlapping `(item_a, item_b)` pairs
+/// between `tree_a` and `tree_b` in deterministic order. Uses caller-owned
+/// `stack` and `out` (zero heap allocations when warm).
+priv fn bvh_query_pair(
+    tree_a: ContactBvh,
+    tree_b: ContactBvh,
+    mut stack: Vec<ContactPair>,
+    mut out: Vec<ContactPair>,
+) {
+    stack.clear()
+    out.clear()
+    if tree_a.nodes.is_empty() || tree_b.nodes.is_empty() { return }
+    stack.push(ContactPair { a: 0u32, b: 0u32 })
+    while !stack.is_empty() {
+        let cur = stack.pop() catch { NotFound => break }
+        let ka = cur.a.to_u64()
+        let kb = cur.b.to_u64()
+        if !contact_aabb_overlaps(tree_a.boxes[ka], tree_b.boxes[kb]) { continue }
+        let na = tree_a.nodes[ka]
+        let nb = tree_b.nodes[kb]
+        if na.is_leaf && nb.is_leaf {
+            out.push(ContactPair { a: na.item, b: nb.item })
+        } else if na.is_leaf || (!nb.is_leaf && (nb.skip - cur.b) > (na.skip - cur.a)) {
+            stack.push(ContactPair { a: cur.a, b: nb.right })
+            stack.push(ContactPair { a: cur.a, b: cur.b + 1u32 })
+        } else {
+            stack.push(ContactPair { a: na.right, b: cur.b })
+            stack.push(ContactPair { a: cur.a + 1u32, b: cur.b })
+        }
+    }
+}
+
+/// Iterative self-overlap query collecting every overlapping leaf pair `(i, j)`
+/// with `i < j` in deterministic order. When `skip_tris` is non-empty (matching
+/// `tree.leaf_count`), pairs sharing any vertex index are omitted.
+priv fn bvh_query_self_impl(
+    tree: ContactBvh,
+    skip_tris: [ContactTri],
+    mut stack: Vec<ContactPair>,
+    mut out: Vec<ContactPair>,
+) {
+    stack.clear()
+    out.clear()
+    if tree.leaf_count < 2 { return }
+    let filter_adj = skip_tris.len() == tree.leaf_count
+    stack.push(ContactPair { a: 0u32, b: 0u32 })
+    while !stack.is_empty() {
+        let cur = stack.pop() catch { NotFound => break }
+        let ka = cur.a.to_u64()
+        let kb = cur.b.to_u64()
+        let na = tree.nodes[ka]
+        if cur.a == cur.b {
+            if na.is_leaf { continue }
+            let left = cur.a + 1u32
+            let right = na.right
+            stack.push(ContactPair { a: right, b: right })
+            stack.push(ContactPair { a: left, b: right })
+            stack.push(ContactPair { a: left, b: left })
+            continue
+        }
+        if !contact_aabb_overlaps(tree.boxes[ka], tree.boxes[kb]) { continue }
+        let nb = tree.nodes[kb]
+        if na.is_leaf && nb.is_leaf {
+            let (i, j) = if na.item < nb.item { (na.item, nb.item) } else { (nb.item, na.item) }
+            if !filter_adj || !contact_tris_share_vertex(skip_tris[i.to_u64()], skip_tris[j.to_u64()]) {
+                out.push(ContactPair { a: i, b: j })
+            }
+        } else if na.is_leaf || (!nb.is_leaf && (nb.skip - cur.b) > (na.skip - cur.a)) {
+            stack.push(ContactPair { a: cur.a, b: nb.right })
+            stack.push(ContactPair { a: cur.a, b: cur.b + 1u32 })
+        } else {
+            stack.push(ContactPair { a: na.right, b: cur.b })
+            stack.push(ContactPair { a: cur.a + 1u32, b: cur.b })
+        }
+    }
+}
+
+/// Iterative self-overlap query returning all overlapping `(i, j)` with `i < j`
+/// in deterministic order (zero heap allocations when `stack` and `out` are warm).
+priv fn bvh_query_self(
+    tree: ContactBvh,
+    mut stack: Vec<ContactPair>,
+    mut out: Vec<ContactPair>,
+) {
+    let empty: [ContactTri; 0] = []
+    bvh_query_self_impl(tree, empty, mut stack, mut out)
+}
+
+/// Iterative self-overlap query returning all overlapping non-adjacent triangle
+/// pairs `(i, j)` with `i < j` (skipping pairs that share a vertex index).
+priv fn bvh_query_self_tris(
+    tree: ContactBvh,
+    tris: [ContactTri],
+    mut stack: Vec<ContactPair>,
+    mut out: Vec<ContactPair>,
+) {
+    bvh_query_self_impl(tree, tris, mut stack, mut out)
+}

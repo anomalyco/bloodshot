@@ -1,0 +1,490 @@
+/// Degenerate-safe `f64` point-triangle and edge-edge closest-point distances
+/// and conservative continuous collision detection (CCD) via swept-AABB reject,
+/// separating-plane certification, and Additive CCD (ACCD, Li et al. 2021).
+///
+/// Guarantee: for finite inputs with `d(0) > min_sep` (beyond the `f64` rounding
+/// margin), `ccd_point_tri` and `ccd_edge_edge` return `toi in [0.0, 1.0]` such
+/// that `d(t) > min_sep` for every `t in [0, toi]`, and `0.0` whenever the pair
+/// starts at or within `min_sep` (plus rounding margin) or any input is non-finite.
+/// Zero heap allocations and 100% deterministic.
+///
+/// Attribution (MIT License elected from dual `MIT OR Apache-2.0`):
+/// Closest-point Voronoi checks and linear separating-plane certification are
+/// adapted in part from `voyager-so/physika` `cloth/src/near.h` (commit
+/// `8afe8689e6494778b46c5f6d72001c03178362d1`), Copyright (c) 2026 Nullframe, Inc.,
+/// alongside Ericson (2004) and C-IPC Additive CCD (Li et al., SIGGRAPH 2021).
+namespace bloodshot
+
+/// C-IPC Additive CCD conservative gap fraction `eta`.
+priv const ACCD_ETA: f64 = 0.1
+/// Maximum ACCD advancement steps before returning the last certified safe `t`.
+priv const ACCD_MAX_ITERS: u32 = 8192u32
+/// Check separating-plane early-out to `t = 1` every `N` ACCD iterations.
+priv const ACCD_PLANE_STRIDE: u32 = 16u32
+/// Relative `f64` rounding-margin multiplier (64 * 2^-52 ~= 1.42e-14).
+priv const ACCD_ROUND_ULPS: f64 = 64.0
+/// Degenerate triangle area-squared threshold relative to `|ab|^2 * |ac|^2`.
+priv const TRI_DEGEN_REL: f64 = 1.0e-24
+/// Nearly-parallel edge threshold relative to `|d1|^2 * |d2|^2`.
+priv const EDGE_PARALLEL_REL: f64 = 1.0e-12
+
+/// Linearly moving vertex `x(t) = x0 + (x1 - x0) * t` for `t in [0, 1]` (48 bytes, `Copy`).
+@derive(Copy)
+priv struct ContactMove {
+    priv x0: space3d.Vec3
+    priv x1: space3d.Vec3
+}
+
+/// Closest-point distance and barycentric weights (48 bytes, `Copy`).
+/// - Point-triangle: `w0 = 1`, `(w1, w2, w3)` are weights on `(a, b, c)`.
+/// - Edge-edge: `(w0, w1) = (1 - u, u)` on `(p, q)`, `(w2, w3) = (1 - v, v)` on `(r, s)`.
+@derive(Copy)
+priv struct ContactClosest {
+    priv dist: f64
+    priv dist_sq: f64
+    priv w0: f64
+    priv w1: f64
+    priv w2: f64
+    priv w3: f64
+}
+
+@inline
+priv fn contact_move(x0: space3d.Vec3, x1: space3d.Vec3) -> ContactMove {
+    ContactMove { x0, x1 }
+}
+
+@inline
+priv fn contact_move_static(x: space3d.Vec3) -> ContactMove {
+    ContactMove { x0: x, x1: x }
+}
+
+@inline
+priv fn vector_max_abs(v: space3d.Vec3) -> f64 {
+    std.f64.max(std.f64.abs(v.x), std.f64.max(std.f64.abs(v.y), std.f64.abs(v.z)))
+}
+
+/// Overflow-safe Euclidean norm of `v`.
+@inline
+priv fn vector_norm(v: space3d.Vec3) -> f64 {
+    let k = vector_max_abs(v)
+    if !(k > 0.0) { return 0.0 }
+    if k > 1.0e-140 && k < 1.0e140 {
+        return std.f64.sqrt(v.dot(v))
+    }
+    let u = space3d.Vec3.new(v.x / k, v.y / k, v.z / k)
+    k * std.f64.sqrt(u.dot(u))
+}
+
+/// Closest parameter `t in [0, 1]` and squared distance from `p` to segment `[a, b]`.
+@inline
+priv fn closest_point_seg(p: space3d.Vec3, a: space3d.Vec3, b: space3d.Vec3) -> (f64, f64) {
+    let e = b.sub(a)
+    let ap = p.sub(a)
+    let len_sq = e.dot(e)
+    let t = if len_sq > 0.0 { std.f64.clamp(ap.dot(e) / len_sq, 0.0, 1.0) } else { 0.0 }
+    let diff = ap.sub(e.scaled(t))
+    (t, diff.dot(diff))
+}
+
+@inline
+priv fn point_tri_result(
+    ap: space3d.Vec3,
+    ab: space3d.Vec3,
+    ac: space3d.Vec3,
+    w1: f64,
+    w2: f64,
+    w3: f64,
+) -> ContactClosest {
+    let diff = ap.sub(ab.scaled(w2)).sub(ac.scaled(w3))
+    let dist_sq = diff.dot(diff)
+    ContactClosest { dist: std.f64.sqrt(dist_sq), dist_sq, w0: 1.0, w1, w2, w3 }
+}
+
+/// Fallback closest point on the three edges of a degenerate or nearly-degenerate triangle.
+priv fn closest_point_tri_edges(
+    p: space3d.Vec3,
+    a: space3d.Vec3,
+    b: space3d.Vec3,
+    c: space3d.Vec3,
+) -> ContactClosest {
+    let (t0, d0) = closest_point_seg(p, a, b)
+    let (t1, d1) = closest_point_seg(p, b, c)
+    let (t2, d2) = closest_point_seg(p, c, a)
+    if d0 <= d1 && d0 <= d2 {
+        ContactClosest { dist: std.f64.sqrt(d0), dist_sq: d0, w0: 1.0, w1: 1.0 - t0, w2: t0, w3: 0.0 }
+    } else if d1 <= d2 {
+        ContactClosest { dist: std.f64.sqrt(d1), dist_sq: d1, w0: 1.0, w1: 0.0, w2: 1.0 - t1, w3: t1 }
+    } else {
+        ContactClosest { dist: std.f64.sqrt(d2), dist_sq: d2, w0: 1.0, w1: t2, w2: 0.0, w3: 1.0 - t2 }
+    }
+}
+
+/// Exact `f64` closest point from `p` to closed triangle `(a, b, c)`.
+/// Handles zero-area, collinear, and coincident-vertex triangles cleanly.
+priv fn closest_point_tri(
+    p: space3d.Vec3,
+    a: space3d.Vec3,
+    b: space3d.Vec3,
+    c: space3d.Vec3,
+) -> ContactClosest {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let l1 = ab.dot(ab)
+    let l2 = ac.dot(ac)
+    let cr = ab.cross(ac)
+    let cross_sq = cr.dot(cr)
+    if !(l1 > 0.0) || !(l2 > 0.0) || !(cross_sq > TRI_DEGEN_REL * l1 * l2) {
+        return closest_point_tri_edges(p, a, b, c)
+    }
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return point_tri_result(ap, ab, ac, 1.0, 0.0, 0.0)
+    }
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 {
+        return point_tri_result(ap, ab, ac, 0.0, 1.0, 0.0)
+    }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let denom = d1 - d3
+        let v = if denom > 0.0 { d1 / denom } else { 0.0 }
+        return point_tri_result(ap, ab, ac, 1.0 - v, v, 0.0)
+    }
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 {
+        return point_tri_result(ap, ab, ac, 0.0, 0.0, 1.0)
+    }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let denom = d2 - d6
+        let w = if denom > 0.0 { d2 / denom } else { 0.0 }
+        return point_tri_result(ap, ab, ac, 1.0 - w, 0.0, w)
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let denom = (d4 - d3) + (d5 - d6)
+        let w = if denom > 0.0 { (d4 - d3) / denom } else { 0.0 }
+        return point_tri_result(ap, ab, ac, 0.0, 1.0 - w, w)
+    }
+    let sum = va + vb + vc
+    if !(sum > 0.0) || !std.f64.is_finite(sum) {
+        return closest_point_tri_edges(p, a, b, c)
+    }
+    let inv = 1.0 / sum
+    let v = std.f64.clamp(vb * inv, 0.0, 1.0)
+    let w = std.f64.clamp(vc * inv, 0.0, 1.0 - v)
+    point_tri_result(ap, ab, ac, 1.0 - v - w, v, w)
+}
+
+@inline
+priv fn edge_edge_result(
+    o: space3d.Vec3,
+    d1: space3d.Vec3,
+    d2: space3d.Vec3,
+    u: f64,
+    v: f64,
+) -> ContactClosest {
+    let diff = o.add(d1.scaled(u)).sub(d2.scaled(v))
+    let dist_sq = diff.dot(diff)
+    ContactClosest {
+        dist: std.f64.sqrt(dist_sq),
+        dist_sq,
+        w0: 1.0 - u,
+        w1: u,
+        w2: 1.0 - v,
+        w3: v,
+    }
+}
+
+/// Exact `f64` closest points between closed segments `[p, q]` and `[r, s]`.
+/// Handles parallel, nearly-parallel, and zero-length edges cleanly.
+priv fn closest_edge_edge(
+    p: space3d.Vec3,
+    q: space3d.Vec3,
+    r: space3d.Vec3,
+    s: space3d.Vec3,
+) -> ContactClosest {
+    let d1 = q.sub(p)
+    let d2 = s.sub(r)
+    let o = p.sub(r)
+    let a = d1.dot(d1)
+    let e = d2.dot(d2)
+    let f = d2.dot(o)
+    if !(a > 0.0) && !(e > 0.0) {
+        return edge_edge_result(o, d1, d2, 0.0, 0.0)
+    }
+    if !(a > 0.0) {
+        return edge_edge_result(o, d1, d2, 0.0, std.f64.clamp(f / e, 0.0, 1.0))
+    }
+    let c = d1.dot(o)
+    if !(e > 0.0) {
+        return edge_edge_result(o, d1, d2, std.f64.clamp(-c / a, 0.0, 1.0), 0.0)
+    }
+    let b = d1.dot(d2)
+    let cr = d1.cross(d2)
+    let den = cr.dot(cr)
+    let near_parallel = !(den > EDGE_PARALLEL_REL * a * e)
+    let u = if den > TRI_DEGEN_REL * a * e {
+        std.f64.clamp((b * f - c * e) / den, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let v = (b * u + f) / e
+    if v < 0.0 {
+        v = 0.0
+        u = std.f64.clamp(-c / a, 0.0, 1.0)
+    } else if v > 1.0 {
+        v = 1.0
+        u = std.f64.clamp((b - c) / a, 0.0, 1.0)
+    }
+    let best = edge_edge_result(o, d1, d2, u, v)
+    if !near_parallel { return best }
+    // For parallel or nearly-parallel segments, also check all 4 endpoint-to-segment pairs
+    // so rounding in `(b * f - c * e) / den` can never overestimate the minimum distance.
+    let (vp, dp) = closest_point_seg(p, r, s)
+    if dp < best.dist_sq { best = edge_edge_result(o, d1, d2, 0.0, vp) }
+    let (vq, dq) = closest_point_seg(q, r, s)
+    if dq < best.dist_sq { best = edge_edge_result(o, d1, d2, 1.0, vq) }
+    let (ur, dr) = closest_point_seg(r, p, q)
+    if dr < best.dist_sq { best = edge_edge_result(o, d1, d2, ur, 0.0) }
+    let (us, ds) = closest_point_seg(s, p, q)
+    if ds < best.dist_sq { best = edge_edge_result(o, d1, d2, us, 1.0) }
+    best
+}
+
+/// Evaluate distance and unit direction (from group B to group A) at `pts`.
+priv fn evaluate_pair_closest(pts: [space3d.Vec3; 4], is_edge_edge: bool) -> (f64, space3d.Vec3) {
+    if is_edge_edge {
+        let cl = closest_edge_edge(pts[0], pts[1], pts[2], pts[3])
+        let diff = pts[0].sub(pts[2])
+            .add(pts[1].sub(pts[0]).scaled(cl.w1))
+            .sub(pts[3].sub(pts[2]).scaled(cl.w3))
+        (cl.dist, diff.unit())
+    } else {
+        let cl = closest_point_tri(pts[0], pts[1], pts[2], pts[3])
+        let diff = pts[0].sub(pts[1])
+            .sub(pts[2].sub(pts[1]).scaled(cl.w2))
+            .sub(pts[3].sub(pts[1]).scaled(cl.w3))
+        (cl.dist, diff.unit())
+    }
+}
+
+@inline
+priv fn sample_pair_at(
+    x0: [space3d.Vec3; 4],
+    vel: [space3d.Vec3; 4],
+    t: f64,
+) -> [space3d.Vec3; 4] {
+    [
+        x0[0].add(vel[0].scaled(t)),
+        x0[1].add(vel[1].scaled(t)),
+        x0[2].add(vel[2].scaled(t)),
+        x0[3].add(vel[3].scaled(t)),
+    ]
+}
+
+/// True iff swept AABBs of group A (`0..split`) and group B (`split..4`) overlap
+/// when separated by `pad` (evaluated in the `x0[0]`-shifted, `dv` relative frame).
+priv fn swept_bounds_overlap(
+    x0: [space3d.Vec3; 4],
+    dv: [space3d.Vec3; 4],
+    split: u64,
+    pad: f64,
+) -> bool {
+    let a_lo = space3d.Vec3.new(1.0e300, 1.0e300, 1.0e300)
+    let a_hi = space3d.Vec3.new(-1.0e300, -1.0e300, -1.0e300)
+    let b_lo = space3d.Vec3.new(1.0e300, 1.0e300, 1.0e300)
+    let b_hi = space3d.Vec3.new(-1.0e300, -1.0e300, -1.0e300)
+    for j in 0..4u64 {
+        let p0 = x0[j]
+        let p1 = p0.add(dv[j])
+        let lx = std.f64.min(p0.x, p1.x)
+        let ly = std.f64.min(p0.y, p1.y)
+        let lz = std.f64.min(p0.z, p1.z)
+        let hx = std.f64.max(p0.x, p1.x)
+        let hy = std.f64.max(p0.y, p1.y)
+        let hz = std.f64.max(p0.z, p1.z)
+        if j < split {
+            a_lo = space3d.Vec3.new(std.f64.min(a_lo.x, lx), std.f64.min(a_lo.y, ly), std.f64.min(a_lo.z, lz))
+            a_hi = space3d.Vec3.new(std.f64.max(a_hi.x, hx), std.f64.max(a_hi.y, hy), std.f64.max(a_hi.z, hz))
+        } else {
+            b_lo = space3d.Vec3.new(std.f64.min(b_lo.x, lx), std.f64.min(b_lo.y, ly), std.f64.min(b_lo.z, lz))
+            b_hi = space3d.Vec3.new(std.f64.max(b_hi.x, hx), std.f64.max(b_hi.y, hy), std.f64.max(b_hi.z, hz))
+        }
+    }
+    a_lo.x - pad <= b_hi.x && b_lo.x - pad <= a_hi.x
+        && a_lo.y - pad <= b_hi.y && b_lo.y - pad <= a_hi.y
+        && a_lo.z - pad <= b_hi.z && b_lo.z - pad <= a_hi.z
+}
+
+/// True iff plane normal `n` separates group A (`0..split`) above group B (`split..4`)
+/// by strictly more than `margin` (accounting for `||n||` rounding) at `pts`.
+priv fn plane_separates_at(
+    pts: [space3d.Vec3; 4],
+    origin: space3d.Vec3,
+    n: space3d.Vec3,
+    split: u64,
+    req: f64,
+) -> bool {
+    let lo_a = 1.0e300
+    let hi_b = -1.0e300
+    for j in 0..4u64 {
+        let proj = n.dot(pts[j].sub(origin))
+        if j < split {
+            if proj < lo_a { lo_a = proj }
+        } else {
+            if proj > hi_b { hi_b = proj }
+        }
+    }
+    lo_a - hi_b > req
+}
+
+/// Certify by linearity that a fixed plane with normal `n` keeps group A and group B
+/// strictly more than `min_sep` apart across the entire interval `[t0, t1]`.
+priv fn separating_plane_holds(
+    pts0: [space3d.Vec3; 4],
+    pts1: [space3d.Vec3; 4],
+    n: space3d.Vec3,
+    split: u64,
+    min_sep: f64,
+    eps_r: f64,
+) -> bool {
+    let n_len = vector_norm(n)
+    if !(n_len > 0.5) || !std.f64.is_finite(n_len) { return false }
+    let req = (min_sep + 4.0 * eps_r) * (n_len + 8.0 * std.f64.EPSILON)
+    let origin = pts0[0]
+    plane_separates_at(pts0, origin, n, split, req)
+        && plane_separates_at(pts1, origin, n, split, req)
+}
+
+/// Shared conservative CCD driver for point-triangle (`is_edge_edge = false`)
+/// and edge-edge (`is_edge_edge = true`).
+priv fn additive_ccd_pair(
+    m0: ContactMove,
+    m1: ContactMove,
+    m2: ContactMove,
+    m3: ContactMove,
+    raw_min_sep: f64,
+    is_edge_edge: bool,
+) -> f64 {
+    if !m0.x0.finite() || !m0.x1.finite() || !m1.x0.finite() || !m1.x1.finite()
+        || !m2.x0.finite() || !m2.x1.finite() || !m3.x0.finite() || !m3.x1.finite()
+        || !std.f64.is_finite(raw_min_sep) {
+        return 0.0
+    }
+    let min_sep = if raw_min_sep > 0.0 { raw_min_sep } else { 0.0 }
+    let x0: [space3d.Vec3; 4] = [m0.x0, m1.x0, m2.x0, m3.x0]
+    let x1: [space3d.Vec3; 4] = [m0.x1, m1.x1, m2.x1, m3.x1]
+    let vel: [space3d.Vec3; 4] = [
+        m0.x1.sub(m0.x0),
+        m1.x1.sub(m1.x0),
+        m2.x1.sub(m2.x0),
+        m3.x1.sub(m3.x0),
+    ]
+    let scale = min_sep
+    for j in 0..4u64 {
+        scale = std.f64.max(scale, vector_max_abs(x0[j]))
+        scale = std.f64.max(scale, vector_max_abs(x1[j]))
+        scale = std.f64.max(scale, vector_max_abs(vel[j]))
+    }
+    let eps_r = ACCD_ROUND_ULPS * std.f64.EPSILON * scale
+    let safe_sep = min_sep + eps_r
+    let (d0, n0) = evaluate_pair_closest(x0, is_edge_edge)
+    if !(d0 > safe_sep) || !std.f64.is_finite(d0) { return 0.0 }
+
+    // Subtract mean displacement for Galilean-invariant relative closing speed.
+    let mean_v = vel[0].add(vel[1]).add(vel[2]).add(vel[3]).scaled(0.25)
+    let dv: [space3d.Vec3; 4] = [
+        vel[0].sub(mean_v),
+        vel[1].sub(mean_v),
+        vel[2].sub(mean_v),
+        vel[3].sub(mean_v),
+    ]
+    let split: u64 = if is_edge_edge { 2 } else { 1 }
+    let max_a = 0.0
+    let max_b = 0.0
+    for j in 0..4u64 {
+        let spd = vector_norm(dv[j])
+        if j < split {
+            if spd > max_a { max_a = spd }
+        } else {
+            if spd > max_b { max_b = spd }
+        }
+    }
+    let raw_lp = max_a + max_b
+    if !(raw_lp > 0.0) { return 1.0 }
+    if !std.f64.is_finite(raw_lp) { return 0.0 }
+    let l_p = raw_lp * (1.0 + 16.0 * std.f64.EPSILON) + eps_r
+
+    // Fast reject 1: relative-frame swept AABB.
+    if !swept_bounds_overlap(x0, dv, split, min_sep + 4.0 * eps_r) { return 1.0 }
+    // Fast reject 2: single separating plane from t = 0 or t = 0.5.
+    if separating_plane_holds(x0, x1, n0, split, min_sep, eps_r) { return 1.0 }
+    let x_mid = sample_pair_at(x0, vel, 0.5)
+    let (_, n_mid) = evaluate_pair_closest(x_mid, is_edge_edge)
+    if separating_plane_holds(x0, x1, n_mid, split, min_sep, eps_r) { return 1.0 }
+
+    // Additive CCD (Li et al. 2021): advance by (1 - eta) * (d - safe_sep) / l_p.
+    let gap = ACCD_ETA * (d0 - safe_sep)
+    let t = 0.0
+    let d = d0
+    let n_cur = n0
+    let pts_cur = x0
+    let iter: u32 = 0u32
+    while iter < ACCD_MAX_ITERS {
+        let slack = d - safe_sep
+        if !(slack > 0.0) { return t }
+        if (1.0 - t) * l_p < slack { return 1.0 }
+        if iter > 0u32 && slack <= gap { return t }
+        if iter > 0u32 && (iter % ACCD_PLANE_STRIDE) == 0u32 {
+            if separating_plane_holds(pts_cur, x1, n_cur, split, min_sep, eps_r) {
+                return 1.0
+            }
+        }
+        let dt = (1.0 - ACCD_ETA) * slack / l_p
+        if !(dt > 0.0) { return t }
+        let t_next = t + dt
+        if t_next == t || (t_next - t) * l_p >= slack { return t }
+        if t_next >= 1.0 { return 1.0 }
+        t = t_next
+        pts_cur = sample_pair_at(x0, vel, t)
+        let (dn, nn) = evaluate_pair_closest(pts_cur, is_edge_edge)
+        if !std.f64.is_finite(dn) { return t }
+        d = dn
+        n_cur = nn
+        iter += 1u32
+    }
+    t
+}
+
+/// Conservative point-triangle CCD returning `toi in [0.0, 1.0]` such that
+/// `dist(p(t), tri(a(t), b(t), c(t))) > min_sep` for all `t in [0, toi]`.
+/// Returns `0.0` if already at or within `min_sep` (plus `f64` rounding margin).
+priv fn ccd_point_tri(
+    p: ContactMove,
+    a: ContactMove,
+    b: ContactMove,
+    c: ContactMove,
+    min_sep: f64,
+) -> f64 {
+    additive_ccd_pair(p, a, b, c, min_sep, false)
+}
+
+/// Conservative edge-edge CCD returning `toi in [0.0, 1.0]` such that
+/// `dist(seg(p(t), q(t)), seg(r(t), s(t))) > min_sep` for all `t in [0, toi]`.
+/// Returns `0.0` if already at or within `min_sep` (plus `f64` rounding margin).
+priv fn ccd_edge_edge(
+    p: ContactMove,
+    q: ContactMove,
+    r: ContactMove,
+    s: ContactMove,
+    min_sep: f64,
+) -> f64 {
+    additive_ccd_pair(p, q, r, s, min_sep, true)
+}
