@@ -1,0 +1,361 @@
+/// Motion-safe, zero-ghost-trail `--mode contrast` pass for `image flash-limit`.
+///
+/// Unlike `--mode blend`, this pass never reads or copies pixels from the previous frame.
+/// Instead, it enforces `gen_up <= max_per_sec` and `red_up <= max_per_sec` on every
+/// `PictureQaScanner` cell (which guarantees `min(up, dn) <= max_per_sec` for all future
+/// dark or neutral frames, even when a bright object vacates a pixel immediately).
+/// Offending upward transitions are damped on the current frame alone via:
+/// - a C1-continuous, monotonic linear-luminance soft-knee highlight ceiling (leaving
+///   dark pixels below the knee completely untouched, so vacated backgrounds have zero
+///   ghost trail), and
+/// - a luminance-preserving, continuous red-excess attenuation toward each pixel's own
+///   achromatic luminance (leaving pixels with `R <= G + B` untouched).
+/// Both attenuation fields are feathered outward with `feather_attenuation_mask` and
+/// decayed with a smooth per-cell exponential release envelope to avoid pumping.
+/// All items are `priv` in `namespace bloodshot`.
+namespace bloodshot
+
+priv const FLASH_LIMIT_ENV_RELEASE_S: f64 = 0.12
+priv const FLASH_LIMIT_ENV_FLOOR: f32 = 1.0e-3f32
+priv const FLASH_LIMIT_CONTRAST_BISECT_STEPS: u64 = 10u64
+priv const FLASH_LIMIT_KNEE_FRAC: f64 = 0.25
+
+/// C1-continuous, strictly monotonic soft-knee highlight ceiling in linear luminance.
+/// `atten = 0` is the exact identity; `atten = 1` maps everything to `0`; for `atten` in
+/// `(0, 1)`, output is strictly bounded by `cap = 1 - atten` and equals `y` for `y <= knee`.
+@inline
+priv fn FlashLimiter.soft_knee_luma(y: f64, atten: f64) -> f64 {
+    if !std.f64.is_finite(y) || y <= 0.0 { return 0.0 }
+    if atten <= 0.0 { return y }
+    if atten >= 1.0 { return 0.0 }
+    let cap = 1.0 - atten
+    let knee_w = std.f64.min(FLASH_LIMIT_KNEE_FRAC * cap, atten)
+    let knee = cap - knee_w
+    if y <= knee { return y }
+    if knee_w <= 1.0e-12 { return cap }
+    let t = y - knee
+    knee + knee_w * t / (t + knee_w)
+}
+
+/// Applies current-frame-only highlight compression followed by luminance-preserving
+/// red-excess attenuation in linear RGB. Returns `(r, g, b, changed)`.
+@inline
+priv fn FlashLimiter.compress_pixel_linear(
+    r: f64, g: f64, b: f64, luma_atten: f64, red_atten: f64,
+) -> (f64, f64, f64, bool) {
+    let nr = r
+    let ng = g
+    let nb = b
+    let changed = false
+    if luma_atten > 0.0 {
+        let y = 0.2126 * nr + 0.7152 * ng + 0.0722 * nb
+        if y > 0.0 {
+            let y_out = FlashLimiter.soft_knee_luma(y, luma_atten)
+            if y_out < y {
+                let scale = y_out / y
+                nr = nr * scale
+                ng = ng * scale
+                nb = nb * scale
+                changed = true
+            }
+        }
+    }
+    if red_atten > 0.0 {
+        let excess = nr - ng - nb
+        if excess > 0.0 {
+            let yr = 0.2126 * nr + 0.7152 * ng + 0.0722 * nb
+            let denom = excess + yr
+            if denom > 0.0 {
+                let k = std.num.clamp<f64>(red_atten, 0.0, 1.0)
+                let t = k * excess / denom
+                nr = nr + t * (yr - nr)
+                ng = ng + t * (yr - ng)
+                nb = nb + t * (yr - nb)
+                changed = true
+            }
+        }
+    }
+    (nr, ng, nb, changed)
+}
+
+/// Returns `(gen_over, red_over)` when `rgb` would trigger an upward transition pushing
+/// the cell's 1-second upward transition count above `th.max_per_sec`.
+priv fn FlashLimiter.would_exceed_up(
+    base: QaCellState, rgb: FlashCellRgb, th: FlashLimitThresholds,
+) -> (bool, bool) {
+    let st = base
+    let lum = 0.2126f32 * rgb.r + 0.7152f32 * rgb.g + 0.0722f32 * rgb.b
+    let sum = rgb.r + rgb.g + rgb.b
+    let sat = sum > 0.0f32 && (rgb.r / sum) >= th.red_ratio_min
+    let rv_raw = (rgb.r - rgb.g - rgb.b) * 320.0f32
+    let rv = if rv_raw > 0.0f32 { rv_raw } else { 0.0f32 }
+    let l_bit = step_luma_hyst(mut st, lum, th.delta_l, th.dark_max)
+    let r_bit = step_red_hyst(mut st, rv, sat, th.red_delta_min)
+    let gen_over = (l_bit & FLASH_BIT_GEN_UP) != 0u8 && (st.gen_up.to_u32() + 1u32) > th.max_per_sec
+    let red_over = (r_bit & FLASH_BIT_RED_UP) != 0u8 && (st.red_up.to_u32() + 1u32) > th.max_per_sec
+    (gen_over, red_over)
+}
+
+priv fn FlashLimiter.cell_mean_compressed(
+    sc: PictureQaScanner, rgb: [u8], gx: u64, gy: u64, luma_a: f32, red_a: f32,
+) -> FlashCellRgb {
+    let wu = sc.width.to_u64()
+    let (x0, y0, x1, y1) = flash_cell_rect(sc, gx, gy)
+    let la = luma_a.to_f64()
+    let ra = red_a.to_f64()
+    let sr: f64 = 0.0
+    let sg: f64 = 0.0
+    let sb: f64 = 0.0
+    for py in y0..y1 {
+        let row = py * wu
+        for px in x0..x1 {
+            let off = (row + px) * 3u64
+            let lr = sc.lut[rgb[off].to_u64()].to_f64()
+            let lg = sc.lut[rgb[off + 1u64].to_u64()].to_f64()
+            let lb = sc.lut[rgb[off + 2u64].to_u64()].to_f64()
+            let (nr, ng, nb, _) = FlashLimiter.compress_pixel_linear(lr, lg, lb, la, ra)
+            sr += nr; sg += ng; sb += nb
+        }
+    }
+    let inv = 1.0 / ((x1 - x0) * (y1 - y0)).to_f64()
+    FlashCellRgb { r: (sr * inv).to_f32(), g: (sg * inv).to_f32(), b: (sb * inv).to_f32() }
+}
+
+priv fn FlashLimiter.solve_contrast_luma(
+    sc: PictureQaScanner, rgb: [u8], gx: u64, gy: u64, target_l: f32,
+) -> f32 {
+    let cap_hi = std.num.clamp<f32>(target_l, 0.0f32, 1.0f32)
+    let hi: f32 = 1.0f32 - cap_hi
+    if hi <= 0.0f32 { return 0.0f32 }
+    let lo: f32 = 0.0f32
+    for _ in 0..FLASH_LIMIT_CONTRAST_BISECT_STEPS {
+        let mid = 0.5f32 * (lo + hi)
+        let mean = FlashLimiter.cell_mean_compressed(sc, rgb, gx, gy, mid, 0.0f32)
+        let lum = 0.2126f32 * mean.r + 0.7152f32 * mean.g + 0.0722f32 * mean.b
+        if lum <= target_l { hi = mid } else { lo = mid }
+    }
+    hi
+}
+
+priv fn FlashLimiter.solve_contrast_red(
+    sc: PictureQaScanner, rgb: [u8], gx: u64, gy: u64,
+    base: QaCellState, luma_a: f32, safe_th: FlashLimitThresholds,
+) -> f32 {
+    let lo: f32 = 0.0f32
+    let hi: f32 = 1.0f32
+    for _ in 0..FLASH_LIMIT_CONTRAST_BISECT_STEPS {
+        let mid = 0.5f32 * (lo + hi)
+        let mean = FlashLimiter.cell_mean_compressed(sc, rgb, gx, gy, luma_a, mid)
+        let (_, red_over) = FlashLimiter.would_exceed_up(base, mean, safe_th)
+        if red_over { lo = mid } else { hi = mid }
+    }
+    hi
+}
+
+priv fn FlashLimitPixels.compress_rgba8(
+    curr: [u8], luma_mask: [f32], red_mask: [f32], lut: [f32],
+) -> (Vec<u8>, u64) {
+    let n = curr.len() / 4u64
+    let has_l = !luma_mask.is_empty()
+    let has_r = !red_mask.is_empty()
+    let out: Vec<u8> = Vec.filled(n * 4u64, 0u8)
+    let modified: u64 = 0u64
+    for p in 0..n {
+        let o = p * 4u64
+        let cr = curr[o]
+        let cg = curr[o + 1u64]
+        let cb = curr[o + 2u64]
+        out[o + 3u64] = curr[o + 3u64]
+        let lm = if has_l { luma_mask[p] } else { 0.0f32 }
+        let rm = if has_r { red_mask[p] } else { 0.0f32 }
+        if (lm <= 0.0f32 && rm <= 0.0f32) || (cr == 0u8 && cg == 0u8 && cb == 0u8) {
+            out[o] = cr; out[o + 1u64] = cg; out[o + 2u64] = cb
+            continue
+        }
+        let lr = lut[cr.to_u64()].to_f64()
+        let lg = lut[cg.to_u64()].to_f64()
+        let lb = lut[cb.to_u64()].to_f64()
+        let (nr_l, ng_l, nb_l, changed) = FlashLimiter.compress_pixel_linear(lr, lg, lb, lm.to_f64(), rm.to_f64())
+        if !changed {
+            out[o] = cr; out[o + 1u64] = cg; out[o + 2u64] = cb
+            continue
+        }
+        let nr = df_lin_to_srgb_u8(nr_l)
+        let ng = df_lin_to_srgb_u8(ng_l)
+        let nb = df_lin_to_srgb_u8(nb_l)
+        out[o] = nr; out[o + 1u64] = ng; out[o + 2u64] = nb
+        if nr != cr || ng != cg || nb != cb { modified += 1u64 }
+    }
+    (out, modified)
+}
+
+priv fn FlashLimitPixels.compress_rgba16(
+    curr: [u16], luma_mask: [f32], red_mask: [f32],
+) -> (Vec<u16>, u64) {
+    let n = curr.len() / 4u64
+    let has_l = !luma_mask.is_empty()
+    let has_r = !red_mask.is_empty()
+    let out: Vec<u16> = Vec.filled(n * 4u64, 0u16)
+    let modified: u64 = 0u64
+    for p in 0..n {
+        let o = p * 4u64
+        let cr = curr[o]
+        let cg = curr[o + 1u64]
+        let cb = curr[o + 2u64]
+        out[o + 3u64] = curr[o + 3u64]
+        let lm = if has_l { luma_mask[p] } else { 0.0f32 }
+        let rm = if has_r { red_mask[p] } else { 0.0f32 }
+        if (lm <= 0.0f32 && rm <= 0.0f32) || (cr == 0u16 && cg == 0u16 && cb == 0u16) {
+            out[o] = cr; out[o + 1u64] = cg; out[o + 2u64] = cb
+            continue
+        }
+        let lr = srgb_u16_to_linear(cr)
+        let lg = srgb_u16_to_linear(cg)
+        let lb = srgb_u16_to_linear(cb)
+        let (nr_l, ng_l, nb_l, changed) = FlashLimiter.compress_pixel_linear(lr, lg, lb, lm.to_f64(), rm.to_f64())
+        if !changed {
+            out[o] = cr; out[o + 1u64] = cg; out[o + 2u64] = cb
+            continue
+        }
+        let nr = linear_to_srgb_u16(nr_l)
+        let ng = linear_to_srgb_u16(ng_l)
+        let nb = linear_to_srgb_u16(nb_l)
+        out[o] = nr; out[o + 1u64] = ng; out[o + 2u64] = nb
+        if nr != cr || ng != cg || nb != cb { modified += 1u64 }
+    }
+    (out, modified)
+}
+
+priv fn FlashLimitPixels.compress_current(
+    curr: FlashLimitPixels, luma_mask: [f32], red_mask: [f32], lut: [f32],
+) -> FlashLimitStep {
+    match curr {
+        .Rgba8 { data } => {
+            let (out, modified) = FlashLimitPixels.compress_rgba8(data.view_of(), luma_mask, red_mask, lut)
+            FlashLimitStep { pixels: .Rgba8 { data: move out }, modified_pixels: modified }
+        }
+        .Rgba16 { data } => {
+            let (out, modified) = FlashLimitPixels.compress_rgba16(data.view_of(), luma_mask, red_mask)
+            FlashLimitStep { pixels: .Rgba16 { data: move out }, modified_pixels: modified }
+        }
+    }
+}
+
+priv fn build_contrast_mask(
+    lim: FlashLimiter, active: bool, cell_m: [f32],
+) -> Vec<f32> {
+    if !active { return [] }
+    let raw = flash_rasterize_cells(lim.after_sc, cell_m)
+    feather_attenuation_mask(raw.view_of(), lim.width.to_u64(), lim.height.to_u64(), lim.feather_px)
+}
+
+priv fn step_flash_limiter_contrast(
+    mut lim: FlashLimiter, move curr: FlashLimitPixels, curr_rgb8: [u8],
+) -> FlashLimitStep {
+    if !lim.has_shot_frame {
+        lim.after_sc.push_rgb(curr_rgb8)
+        flash_absorb_peaks(mut lim.after_peaks, lim.after_sc)
+        lim.has_shot_frame = true
+        return FlashLimitStep { pixels: move curr, modified_pixels: 0u64 }
+    }
+
+    let pixel_count = lim.width.to_u64() * lim.height.to_u64()
+    let gw = lim.after_sc.gw
+    let gh = lim.after_sc.gh
+    let cells = gw * gh
+    let exact_th = flash_exact_thresholds(lim)
+    let safe_th = flash_safe_thresholds(lim)
+    let decay = std.f64.exp(-1.0 / (lim.fps * FLASH_LIMIT_ENV_RELEASE_S)).to_f32()
+    let cell_l: Vec<f32> = Vec.filled(cells, 0.0f32)
+    let cell_r: Vec<f32> = Vec.filled(cells, 0.0f32)
+    let any_l = false
+    let any_r = false
+
+    for gy in 0..gh {
+        let row = gy * gw
+        for gx in 0..gw {
+            let c = row + gx
+            let dl = lim.env_luma[c] * decay
+            let dr = lim.env_red[c] * decay
+            let lv = if dl >= FLASH_LIMIT_ENV_FLOOR { dl } else { 0.0f32 }
+            let rv = if dr >= FLASH_LIMIT_ENV_FLOOR { dr } else { 0.0f32 }
+            let base = flash_evicted_state(lim.after_sc, c)
+            let mean = flash_cell_mean_rgb(lim.after_sc, curr_rgb8, gx, gy)
+            let (gen_over, red_over) = FlashLimiter.would_exceed_up(base, mean, exact_th)
+            if gen_over {
+                let target_l = base.l_min + safe_th.delta_l
+                let need_l = FlashLimiter.solve_contrast_luma(lim.after_sc, curr_rgb8, gx, gy, target_l)
+                if need_l > lv { lv = need_l }
+            }
+            if red_over {
+                let need_r = FlashLimiter.solve_contrast_red(lim.after_sc, curr_rgb8, gx, gy, base, lv, safe_th)
+                if need_r > rv { rv = need_r }
+            }
+            cell_l[c] = lv
+            cell_r[c] = rv
+            if lv > 0.0f32 { any_l = true }
+            if rv > 0.0f32 { any_r = true }
+        }
+    }
+
+    if !any_l && !any_r {
+        lim.env_luma = move cell_l
+        lim.env_red = move cell_r
+        lim.after_sc.push_rgb(curr_rgb8)
+        flash_absorb_peaks(mut lim.after_peaks, lim.after_sc)
+        return FlashLimitStep { pixels: move curr, modified_pixels: 0u64 }
+    }
+
+    let forced_l: Vec<bool> = Vec.filled(cells, false)
+    let forced_r: Vec<bool> = Vec.filled(cells, false)
+    let luma_mask: Vec<f32> = []
+    let red_mask: Vec<f32> = []
+    let best = FlashLimitStep { pixels: clone_flash_pixels(curr), modified_pixels: 0u64 }
+    let best_rgb8: Vec<u8> = []
+    for pass in 0..=FLASH_LIMIT_REFINE_PASSES {
+        if pass < FLASH_LIMIT_REFINE_PASSES {
+            luma_mask = build_contrast_mask(lim, any_l, cell_l.view_of())
+            red_mask = build_contrast_mask(lim, any_r, cell_r.view_of())
+        } else {
+            if any_l {
+                if luma_mask.is_empty() { luma_mask = Vec.filled(pixel_count, 0.0f32) }
+                flash_force_cells(lim.after_sc, forced_l.view_of(), mut luma_mask)
+            }
+            if any_r {
+                if red_mask.is_empty() { red_mask = Vec.filled(pixel_count, 0.0f32) }
+                flash_force_cells(lim.after_sc, forced_r.view_of(), mut red_mask)
+            }
+        }
+        best = FlashLimitPixels.compress_current(curr, luma_mask.view_of(), red_mask.view_of(), lim.after_sc.lut.view_of())
+        best_rgb8 = flash_pixels_to_rgb8(best.pixels, pixel_count)
+        let still_viol = false
+        let last_soft = pass + 1u64 >= FLASH_LIMIT_REFINE_PASSES
+        for gy in 0..gh {
+            let row = gy * gw
+            for gx in 0..gw {
+                let c = row + gx
+                let base = flash_evicted_state(lim.after_sc, c)
+                let mean = flash_cell_mean_rgb(lim.after_sc, best_rgb8.view_of(), gx, gy)
+                let (gen_over, red_over) = FlashLimiter.would_exceed_up(base, mean, exact_th)
+                if gen_over {
+                    still_viol = true; forced_l[c] = true; any_l = true
+                    let floor_l = 1.0f32 - std.num.clamp<f32>(base.l_min, 0.0f32, 1.0f32)
+                    let bumped = std.f32.min(1.0f32, std.f32.max(cell_l[c] + 0.15f32, floor_l))
+                    cell_l[c] = if last_soft { 1.0f32 } else { bumped }
+                }
+                if red_over {
+                    still_viol = true; forced_r[c] = true; any_r = true
+                    let bumped = std.f32.min(1.0f32, std.f32.max(cell_r[c] + 0.35f32, 0.85f32))
+                    cell_r[c] = if last_soft { 1.0f32 } else { bumped }
+                }
+            }
+        }
+        if !still_viol { break }
+    }
+
+    lim.env_luma = move cell_l
+    lim.env_red = move cell_r
+    lim.after_sc.push_rgb(best_rgb8.view_of())
+    flash_absorb_peaks(mut lim.after_peaks, lim.after_sc)
+    best
+}
