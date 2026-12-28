@@ -361,13 +361,148 @@ priv fn audio_copy_stage_path(path: str, fmt: Format, role: str) -> str {
     "$path.bloodshot-$role-tmp$ext"
 }
 
+@derive(Copy)
+priv struct MediaStreamProbe {
+    priv has_stream: bool
+    priv duration_ns: Option<u64>
+    priv packets: Option<u64>
+}
+
+/// Parses an `ffprobe` decimal-seconds duration into nanoseconds, ignoring `N/A` and invalid values.
+priv fn parse_probe_duration_ns(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "N/A" { return .None }
+    let secs = std.num.parse_f64(trimmed) ?? -1.0
+    if !(secs >= 0.0 && std.f64.is_finite(secs) && secs < 10_000_000_000.0) { return .None }
+    .Some((secs * 1_000_000_000.0 + 0.5).to_u64())
+}
+
+/// Parses `ffprobe -of default` output for one selected stream, falling back to `format.duration`
+/// when a container (such as WebM/MKV) omits `stream.duration`.
+priv fn parse_media_probe_output(text: str) -> MediaStreamProbe {
+    let has_stream = false
+    let in_stream = false
+    let in_format = false
+    let stream_dur: Option<u64> = .None
+    let format_dur: Option<u64> = .None
+    let packets: Option<u64> = .None
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln == "[STREAM]" {
+            in_stream = true
+            in_format = false
+            continue
+        }
+        if ln == "[FORMAT]" {
+            in_stream = false
+            in_format = true
+            continue
+        }
+        if ln == "[/STREAM]" || ln == "[/FORMAT]" {
+            in_stream = false
+            in_format = false
+            continue
+        }
+        if in_stream && ln.starts_with("codec_type=") {
+            has_stream = true
+        } else if in_stream && ln.starts_with("duration=") {
+            stream_dur = parse_probe_duration_ns(ln[9..ln.len()].clone())
+        } else if in_stream && ln.starts_with("nb_read_packets=") {
+            let raw_pkts = ln[16..ln.len()].clone()
+            packets = try { Option.Some(std.num.parse_u64(raw_pkts)?) } catch {
+                std.Overflow { .. } | std.Malformed { .. } => Option.None
+            }
+        } else if in_format && ln.starts_with("duration=") {
+            format_dur = parse_probe_duration_ns(ln[9..ln.len()].clone())
+        }
+    }
+    let duration_ns: Option<u64> = if stream_dur is .Some(sd) && sd > 0 {
+        .Some(sd)
+    } else if format_dur is .Some(fd) && fd > 0 {
+        .Some(fd)
+    } else {
+        stream_dur
+    }
+    MediaStreamProbe { has_stream, duration_ns, packets }
+}
+
+/// Probes one stream (`v:0` or `a:0`) via `ffprobe`; returns `.None` if `ffprobe` is unavailable or fails.
+priv fn probe_media_stream(
+    path: str,
+    selector: str,
+    count_packets: bool,
+) -> Option<MediaStreamProbe> needs { std.sys.Process } {
+    let cmd = std.sys.command("ffprobe")
+    let args: Vec<str> = ["-v", "error", "-select_streams", selector.clone()]
+    if count_packets {
+        args.push("-count_packets")
+        args.push("-show_entries")
+        args.push("stream=codec_type,duration,nb_read_packets:format=duration")
+    } else {
+        args.push("-show_entries")
+        args.push("stream=codec_type,duration:format=duration")
+    }
+    args.push("-of"); args.push("default")
+    args.push(path.clone())
+    cmd.args = args
+    cmd.stdout = std.sys.Stream.Capture {}
+    cmd.stderr = std.sys.Stream.Capture {}
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) { return .None }
+    .Some(parse_media_probe_output(ran.stdout))
+}
+
+/// Returns the `-t` cap to place on the audio input when remaining audio exceeds the video
+/// duration (or when audio duration is unknown), leaving shorter or equal audio untouched.
+priv fn audio_copy_limit_ns(
+    video_dur_ns: Option<u64>,
+    audio_dur_ns: Option<u64>,
+    audio_skip_ns: u64,
+) -> Option<u64> {
+    let .Some(vdur) = video_dur_ns else { return .None }
+    if vdur == 0 { return .None }
+    if audio_dur_ns is .Some(adur) {
+        let remaining = if adur > audio_skip_ns { adur - audio_skip_ns } else { 0u64 }
+        if remaining <= vdur { return .None }
+    }
+    .Some(vdur)
+}
+
+/// Verifies that the remuxed file retains a video stream with all packets from `video_path`.
+priv fn verify_remuxed_video(
+    mux_tmp: str,
+    out_path: str,
+    expected: Option<MediaStreamProbe>,
+) needs { std.sys.Process } fails { Error } {
+    let .Some(src) = expected else { return }
+    if !src.has_stream { return }
+    let .Some(dst) = probe_media_stream(mux_tmp, "v:0", true) else {
+        fail err(ErrorKind.Encode, "ffmpeg --audio-copy remux could not be probed for '$out_path'")
+    }
+    if !dst.has_stream {
+        fail err(ErrorKind.Encode, "ffmpeg --audio-copy remux produced no video stream for '$out_path'")
+    }
+    if src.packets is .Some(want) && want > 0 {
+        let got = dst.packets ?? 0u64
+        if got < want {
+            fail err(ErrorKind.Encode, "ffmpeg --audio-copy remux dropped video packets ($got of $want) for '$out_path'")
+        }
+    }
+}
+
 /// Builds the FFmpeg stream-copy remux command attaching `audio_path` untouched to `video_path`.
+/// Never passes `-shortest`: any `audio_limit_ns` caps only the audio input via `-t` so shorter
+/// audio never truncates or drops rendered video frames.
 priv fn build_audio_copy_cmd(
     video_path: str,
     audio_path: str,
     out_path: str,
     fmt: Format,
     audio_skip_ns: u64,
+    audio_limit_ns: Option<u64>,
 ) -> std.sys.Command {
     let cmd = std.sys.command("ffmpeg")
     let args: Vec<str> = [
@@ -378,11 +513,14 @@ priv fn build_audio_copy_cmd(
         args.push("-ss")
         args.push(format_ns_sec(audio_skip_ns))
     }
+    if audio_limit_ns is .Some(limit_ns) && limit_ns > 0 {
+        args.push("-t")
+        args.push(format_ns_sec(limit_ns))
+    }
     args.push("-i"); args.push(audio_path.clone())
     args.push("-map"); args.push("0:v:0")
     args.push("-map"); args.push("1:a:0")
     args.push("-c"); args.push("copy")
-    args.push("-shortest")
     if !(fmt is Format.WebmVp9 | Format.Gif) {
         args.push("-movflags"); args.push("+faststart")
     }
@@ -394,7 +532,8 @@ priv fn build_audio_copy_cmd(
 }
 
 /// Stream-copies `video_path` (0:v:0) and `audio_path` (1:a:0) into a sibling temp file,
-/// atomically renames it over `out_path`, and removes the staged `video_path` on either outcome.
+/// verifies the video stream survived intact, atomically renames it over `out_path`, and removes
+/// the staged `video_path` (and any leftover temp mux file) on either outcome.
 priv fn mux_audio_copy(
     video_path: str,
     audio_path: str,
@@ -402,34 +541,47 @@ priv fn mux_audio_copy(
     fmt: Format,
     audio_skip_ns: u64,
 ) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    defer { std.sys.Fs.remove(video_path) ?? () }
     if fmt is Format.Gif {
-        std.sys.Fs.remove(video_path) ?? ()
         fail err(ErrorKind.Cli, "--audio-copy is not supported for GIF output")
     }
+    let video_probe = probe_media_stream(video_path, "v:0", true)
+    let audio_probe = probe_media_stream(audio_path, "a:0", false)
+    if audio_probe is .Some(ap) {
+        if !ap.has_stream {
+            fail err(ErrorKind.Encode, "--audio-copy: '$audio_path' has no audio stream")
+        }
+        if audio_skip_ns > 0 && ap.duration_ns is .Some(adur) && audio_skip_ns >= adur {
+            let end_s = format_ns_sec(adur)
+            let skip_s = format_ns_sec(audio_skip_ns)
+            fail err(
+                ErrorKind.Encode,
+                "--audio-copy: '$audio_path' ends at ${end_s}s, at or before start offset ${skip_s}s (no audio remains to copy)",
+            )
+        }
+    }
+    let video_dur_ns: Option<u64> = if video_probe is .Some(vp) { vp.duration_ns } else { .None }
+    let audio_dur_ns: Option<u64> = if audio_probe is .Some(ap) { ap.duration_ns } else { .None }
+    let audio_limit_ns = audio_copy_limit_ns(video_dur_ns, audio_dur_ns, audio_skip_ns)
     let mux_tmp = audio_copy_stage_path(out_path, fmt, "mux")
-    let cmd = build_audio_copy_cmd(video_path, audio_path, mux_tmp, fmt, audio_skip_ns)
+    defer { std.sys.Fs.remove(mux_tmp) ?? () }
+    let cmd = build_audio_copy_cmd(video_path, audio_path, mux_tmp, fmt, audio_skip_ns, audio_limit_ns)
     let ran = try { std.sys.Process.run_status(cmd)? } catch {
         std.sys.IoError { .. } => {
-            std.sys.Fs.remove(mux_tmp) ?? ()
-            std.sys.Fs.remove(video_path) ?? ()
             fail err(ErrorKind.Encode, "failed to run ffmpeg for --audio-copy on '$out_path'")
         }
     }
     if !(ran.status is std.sys.Exit.Code { code: 0u8 }) {
-        std.sys.Fs.remove(mux_tmp) ?? ()
-        std.sys.Fs.remove(video_path) ?? ()
         let tail = ffmpeg_stderr_tail(ran.stderr)
         let detail = if tail.len() > 0 { ": $tail" } else { "" }
         fail err(ErrorKind.Encode, "ffmpeg --audio-copy remux failed for '$out_path'$detail")
     }
+    verify_remuxed_video(mux_tmp, out_path, video_probe)?
     try { std.sys.Fs.rename(mux_tmp, out_path)? } catch {
         std.sys.IoError { .. } => {
-            std.sys.Fs.remove(mux_tmp) ?? ()
-            std.sys.Fs.remove(video_path) ?? ()
             fail err(ErrorKind.Io, "failed to rename '$mux_tmp' -> '$out_path'")
         }
     }
-    std.sys.Fs.remove(video_path) ?? ()
 }
 
 test "bloodshot.encode: MediaFoundation uses quality mode when bitrate is unset" {
