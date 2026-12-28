@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Independent runtime probe for a box-carry GLB. Reads only the asset.
+// Independent runtime probe for a box-carry GLB. Reads the asset and any companion .motion.
 //   node scripts/performance/verify.mjs [--tol 0.006] paths...
 // Half-open contact intervals [a,b): integer a..b-1 are locked; a halfway
 // sample is checked only when both neighbours are locked (no edge transition).
@@ -328,7 +328,7 @@ async function inspect(file, tol) {
       asset.clips.push(report)
     }
 
-    if (!spec || !contacts || !Number.isInteger(fps) || fps <= 0) {
+    if (!spec || !contacts || typeof contacts !== 'object' || Array.isArray(contacts) || !Number.isInteger(fps) || fps <= 0) {
       clipFail('extras', 'animation needs fps, spec and contacts')
       finish()
       continue
@@ -355,12 +355,69 @@ async function inspect(file, tol) {
       clipFail('duration', 'duration must be (N-1)/fps', {duration: round(clip.duration), expected: round((N - 1) / fps)})
     }
     const runs = {}
-    for (const key of ['left', 'right', 'grip']) {
+    const flags = new Uint8Array(N)
+    let contactsValid = true
+    for (const [bit, key] of ['left', 'right', 'grip'].entries()) {
       const value = contacts[key]
       const ok = Array.isArray(value) && value.every((run) => Array.isArray(run) && run.length === 2 &&
         Number.isInteger(run[0]) && Number.isInteger(run[1]) && run[0] >= 0 && run[0] < run[1] && run[1] <= N)
-      if (!ok) clipFail('contacts_' + key, 'contacts must be [a,b) inside 0..' + N)
-      runs[key] = ok ? value : []
+      if (!ok) {
+        clipFail('contacts_' + key, 'contacts must be [a,b) inside 0..' + N)
+        runs[key] = []
+        contactsValid = false
+        continue
+      }
+      const mask = 1 << bit
+      let overlap = false
+      for (const [a, b] of value) {
+        for (let f = a; f < b; f++) {
+          if (flags[f] & mask) overlap = true
+          flags[f] |= mask
+        }
+      }
+      if (overlap) {
+        clipFail('contacts_' + key, 'contact intervals must not overlap')
+        contactsValid = false
+      } else if (key !== 'grip' && !value.length) {
+        clipFail('contacts_' + key, 'no ' + key + ' foot contact interval')
+        contactsValid = false
+      }
+      runs[key] = value
+    }
+    if (contactsValid) {
+      const unsupported = flags.findIndex((flag) => !(flag & 3))
+      if (unsupported >= 0) {
+        clipFail('contacts_support', 'no planted foot at frame ' + unsupported, {frame: unsupported})
+      }
+      const ext = path.extname(file)
+      const companion = (ext ? file.slice(0, -ext.length) : file) + '.motion'
+      if (gltf.animations.length === 1 && fs.existsSync(companion)) {
+        try {
+          const [header, ...rows] = fs.readFileSync(companion, 'utf8').trim().split('\n')
+          const [version, count, rate, joints] = header.split(' ')
+          if (version !== 'motion1' || Number(count) !== N || rows.length !== N ||
+              Number(joints) !== NAMES.length || Number(rate) !== fps) {
+            clipFail('contacts_motion', 'companion motion header does not match clip')
+          } else {
+            for (let f = 0; f < N; f++) {
+              const parts = rows[f].trim().split(/\s+/)
+              const nativeFlag = Number(parts[0])
+              if (parts.length !== NAMES.length * 3 + 1 || !Number.isInteger(nativeFlag) || nativeFlag < 0) {
+                clipFail('contacts_motion', 'invalid companion motion row at frame ' + f, {frame: f})
+                break
+              }
+              if (nativeFlag !== flags[f]) {
+                clipFail('contacts_motion', 'contact mismatch with companion motion at frame ' + f, {
+                  frame: f, expected: nativeFlag, actual: flags[f],
+                })
+                break
+              }
+            }
+          }
+        } catch (err) {
+          clipFail('contacts_motion', 'could not read companion motion: ' + (err.message || err))
+        }
+      }
     }
     if ((raw.samplers || []).some((sampler) => sampler.interpolation === 'STEP')) {
       clipFail('interpolation', 'STEP interpolation cannot be sampled halfway')
