@@ -535,6 +535,7 @@ static bool receiver(const World *w,unsigned id,V start,V axis,float reach,float
   *out=(SkinPoint){start-axis*h.t,n,g};
   return true;
 }
+#include "subsurface_walk.h"
 V pt_diffuse(const World *w,unsigned id,float time,float width,Net n,unsigned key,
              Surface *s,Lobes *l) {
   unsigned salt=n.seed+key+0x9e3779b9u*n.sample;
@@ -554,10 +555,29 @@ V pt_diffuse(const World *w,unsigned id,float time,float width,Net n,unsigned ke
   }
   // Parameterize the three mean free paths by the same stratified
   // radius. The second projection below measures the tissue thickness.
-  // Random-Walk SSS tags (lamp.z < 0) fall back to Christensen-Burley on Linux CPU.
   float mm=l->m->close_z.w;
   V d=peak(l->m->media.xyz)>0 ? vmax((mm>0 ? mm : 1.f)*l->m->media.xyz,rgb(1.e-5f))
                               : vmax(mm*v3(2.353f,.879f,.666f)/(3.5f+100*pow3(vabs(s->base-.33f),4)),rgb(1.e-20f));
+  if (l->m->lamp.z<=-1.f) {
+    float g=bound(-l->m->lamp.z-2.f,-0.9f,0.9f);
+    V u3=v3(draw(n,key+10),uniform(salt^0xa14159e3u),uniform(salt^0x4da7bdbbu));
+    V gain=rgb(0);
+    SkinPoint at=tissue_random_walk(w,id,s,d,g,time,width,u3,&gain);
+    if (peak(gain)<=0.f) return rgb(0);
+    // Random-walk SSS already includes mapped pigment via single-scattering albedo.
+    l->kd=rgb(s->ao);
+    l->diffuse_rough=0.f;
+    l->fuzz_weight=0.f;
+    l->pf=0.f;
+    s->p=at.p; s->geometric=at.g;
+    l->coat_frame=s->coat_frame=l->frame=s->frame=basis(at.n);
+    if (l->coat>0) { l->kd=pt_probe_albedo(l); l->substrate=rgb(1); }
+    l->coat_view=l->view=v3(0,0,1);
+    l->ps=0;
+    l->pc=0;
+    l->coat=0;
+    return gain/(1-spec);
+  }
   float u=draw(n,key+10),a=3*peak(d),k=.82f;
   float tail=(1-u)*(1+k*u),r=-a*logf(tail);
   float dr=a*(1-k+2*k*u)/tail;

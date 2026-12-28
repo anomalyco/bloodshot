@@ -339,7 +339,10 @@ static inline __attribute__((always_inline)) V path(
       Ray contact={offset(s.p,s.geometric),dir};
       if (found(pt_hit(w,contact,time,Shadow,0,w->contact_range))) l.kd*=1-w->contact_loss;
     }
-    if ((m->close_z.w>0 || peak(m->media.xyz)>0) && s.front) weight*=pt_diffuse(w,h.id,time,width,n,key,&s,&l);
+    if ((m->close_z.w>0 || peak(m->media.xyz)>0) && s.front) {
+      weight*=pt_diffuse(w,h.id,time,width,n,key,&s,&l);
+      if (m->lamp.z<=-1.f && !(peak(weight)>0.f)) break;
+    }
     float water=0;
     V water_n=m->scatter.w ? s.coat_frame.z : s.geometric;
     if (s.water>0) {
