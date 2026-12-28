@@ -435,7 +435,8 @@ static inline __attribute__((always_inline)) V path(
 static inline __attribute__((always_inline)) void pixels(void *ptr,unsigned y,bool simple) {
   Exposure *e=ptr;
   const float *c=e->world->c;
-  for (unsigned x=0;x<e->width;x++) {
+  unsigned x0=e->roi_x,x1=x0+e->roi_w;
+  for (unsigned x=x0;x<x1;x++) {
     unsigned pixel=y*e->width+x;
     Net n={hash32(pixel+(uint32_t)c[BS_CAM_SAMPLE_TICK]*0x9e3779b9u),0,(e->control&White)!=0};
     const float *bg=e->backdrop ? e->backdrop+4*pixel : NULL;
@@ -565,14 +566,15 @@ static inline __attribute__((always_inline)) void pixels(void *ptr,unsigned y,bo
     }
   }
 }
-static void direct_row(void *ptr,unsigned y) { pixels(ptr,y,true); }
-static void row(void *ptr,unsigned y) { pixels(ptr,y,false); }
+static void direct_row(void *ptr,unsigned y) { Exposure *e=ptr; pixels(e,e->roi_y+y,true); }
+static void row(void *ptr,unsigned y) { Exposure *e=ptr; pixels(e,e->roi_y+y,false); }
 const char *pt_raw(Scene *s,Exposure *e) {
   bool dispatched=false;
   e->has_glossy=false;
   e->has_matte=false;
   e->has_groups=false;
   const char *err=pt_gpu(s,e,&dispatched);
+  if (dispatched) plate_roi_reset(e);
   if (!err && !dispatched) {
     if (!(e->control&Generic)) pt_specialize(e->world);
     err=pt_bake(e);
@@ -581,7 +583,8 @@ const char *pt_raw(Scene *s,Exposure *e) {
     bool simple=!err && !(e->control&Generic) && w->c[BS_CAM_BOUNCES]==1 && !w->glass && !w->fire &&
                 !e->di && !e->grid && !w->panes && !w->mediums && !w->stellar && !haze(w->c);
     if (!err) {
-      bs_rows(e->height,simple ? direct_row : row,e);
+      if (e->cropped) plate_clear_roi(e);
+      bs_rows(e->roi_h,simple ? direct_row : row,e);
       if (e->glossy) e->has_glossy=true;
       if (e->matte) e->has_matte=true;
       if (e->groups) e->has_groups=true;
@@ -604,7 +607,7 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   World world;
   const char *error=pt_world(&world,s,c);
   size_t n=(size_t)w*h;
-  Exposure e={.world=&world,.width=w,.height=h,.control=s->control,.backdrop=backdrop};
+  Exposure e={.world=&world,.width=w,.height=h,.roi_w=w,.roi_h=h,.control=s->control,.backdrop=backdrop};
   V4 *tmp=NULL;
   PlateScratch *ps=NULL;
   bool owned=true;
@@ -655,6 +658,7 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   pt_init_samples();
   s->stellar=world.stellar && !c[BS_CAM_DENOISE_PASSES];
   e.lens=pt_lens(c,0);
+  plate_resolve_roi(&e,&world,c);
   error=c[BS_CAM_HISTORY_COUNT] ? pt_temporal(s,&e,tmp) : pt_raw(s,&e);
   if (error) goto done;
   uint32_t tick=(uint32_t)c[BS_CAM_SAMPLE_TICK];

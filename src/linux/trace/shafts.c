@@ -7,7 +7,7 @@ typedef struct {
   Exposure *e;
   Lens lens;
   V4 *fog;
-  unsigned w,h;
+  unsigned w,h,vx0,vy0,vx1,vy1;
 } Fog;
 static inline float fract(float x) { return x-floorf(x); }
 static float phase(float mu,float g) {
@@ -77,10 +77,11 @@ static V scatter(const World *w,Ray ray,Chord chord,unsigned seed) {
   }
   return sum;
 }
-static void shoot(void *ptr,unsigned y) {
+static void shoot(void *ptr,unsigned row_idx) {
   Fog *f=ptr;
+  unsigned y=f->vy0+row_idx;
   const World *w=f->e->world;
-  for (unsigned x=0;x<f->w;x++) {
+  for (unsigned x=f->vx0;x<f->vx1;x++) {
     unsigned i=y*f->w+x;
     Ray r={f->lens.eye,unit(axis_ray(f->lens,x*2+.5f,y*2+.5f,f->e->width,f->e->height))};
     Hit h=pt_hit(w,r,.5f,Primary,0,w->c[BS_CAM_AIR_DISTANCE]);
@@ -91,11 +92,12 @@ static void shoot(void *ptr,unsigned y) {
     f->fog[i]=(V4){v.x,v.y,v.z,h.t};
   }
 }
-static void composite(void *ptr,unsigned y) {
+static void composite(void *ptr,unsigned row_idx) {
   Fog *f=ptr;
   Exposure *e=f->e;
+  unsigned y=e->roi_y+row_idx;
   const float *c=e->world->c;
-  for (unsigned x=0;x<e->width;x++) {
+  for (unsigned x=e->roi_x;x<e->roi_x+e->roi_w;x++) {
     V sum=rgb(0);
     float mass=0;
     if (!c[BS_CAM_AIR_BILATERAL]) sum=f->fog[f->w*(y/2)+x/2].xyz;
@@ -131,10 +133,13 @@ const char *pt_shafts(Exposure *e) {
     active|=w->objects[w->lights[j]].m.lamp.x>0;
   if (!active) return NULL;
   Fog fog={.e=e,.lens=pt_lens(w->c,.5f),.w=(e->width+1)/2,.h=(e->height+1)/2};
-  fog.fog=malloc(sizeof(V4)*fog.w*fog.h);
+  fog.vx0=e->roi_x/2; fog.vy0=e->roi_y/2;
+  fog.vx1=(e->roi_x+e->roi_w+1)/2; if (fog.vx1>fog.w) fog.vx1=fog.w;
+  fog.vy1=(e->roi_y+e->roi_h+1)/2; if (fog.vy1>fog.h) fog.vy1=fog.h;
+  fog.fog=e->cropped ? calloc((size_t)fog.w*fog.h,sizeof(V4)) : malloc(sizeof(V4)*fog.w*fog.h);
   if (!fog.fog) return "cannot allocate air scattering pass";
-  bs_rows(fog.h,shoot,&fog);
-  bs_rows(e->height,composite,&fog);
+  bs_rows(fog.vy1-fog.vy0,shoot,&fog);
+  bs_rows(e->roi_h,composite,&fog);
   free(fog.fog);
   return NULL;
 }

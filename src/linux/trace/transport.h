@@ -93,7 +93,8 @@ typedef struct {
   V volume,sky,transmittance;
 } PtMedia;
 typedef struct {
-  unsigned width,height,control;
+  unsigned width,height,roi_x,roi_y,roi_w,roi_h,control;
+  bool cropped;
   World *world;
   Lens lens;
   const float *backdrop;

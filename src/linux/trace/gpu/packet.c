@@ -82,6 +82,9 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   if (w->mediums) return "Scene3D Medium3D is unsupported on wgpu";
   if (w->alpha) return "Scene3D alpha_map is unsupported on wgpu";
   if (w->holdout) return "Scene3D holdout is unsupported on wgpu";
+  if (w->dome && w->c[BS_CAM_HDRI_SOURCE]>0.f &&
+      w->c[BS_CAM_HDRI_SOURCE]!=floorf(w->c[BS_CAM_HDRI_SOURCE]))
+    return "Scene3D Environment3D.linear_filter is unsupported on wgpu";
   if (e->groups) return "Scene3D light-group AOVs are unsupported on wgpu";
   if (e->matte) {
     // Under auto/unset, fall back to CPU so matte is written instead of skipped;

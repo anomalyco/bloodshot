@@ -78,3 +78,55 @@ static void *plate_grow(void *cur,size_t *cap,size_t bytes) {
   }
   return cur;
 }
+
+typedef struct { uint32_t x,y,w,h; } PtRegion;
+static _Thread_local PtRegion g_trace_region;
+void pt_set_region(uint32_t x,uint32_t y,uint32_t w,uint32_t h) {
+  g_trace_region=(w>0u && h>0u) ? (PtRegion){x,y,w,h} : (PtRegion){0u,0u,0u,0u};
+}
+static inline void plate_roi_reset(Exposure *e) {
+  e->roi_x=0; e->roi_y=0; e->roi_w=e->width; e->roi_h=e->height; e->cropped=false;
+}
+// Match MetalRT's resolve_trace_roi: keep camera projection and per-pixel RNG
+// keys full-frame, expand by the exact spatial-filter/bilateral-air halo, and
+// fall back to full frame for temporal, photon-caustic, or out-of-bounds rects.
+static inline void plate_resolve_roi(Exposure *e,const World *world,const float *c) {
+  plate_roi_reset(e);
+  uint32_t w=e->width,h=e->height;
+  if (c[BS_CAM_HISTORY_COUNT] || (c[BS_CAM_PHOTONS]>0.f && world->glass) ||
+      !g_trace_region.w || !g_trace_region.h ||
+      g_trace_region.x>=w || g_trace_region.y>=h) return;
+  uint32_t cx=g_trace_region.x,cy=g_trace_region.y;
+  uint32_t cw=g_trace_region.w<w-cx ? g_trace_region.w : w-cx;
+  uint32_t ch=g_trace_region.h<h-cy ? g_trace_region.h : h-cy;
+  if (!cx && !cy && cw==w && ch==h) return;
+  uint32_t halo=0u;
+  unsigned passes=(unsigned)c[BS_CAM_DENOISE_PASSES];
+  if (passes>0u) {
+    unsigned p=passes<6u ? passes : 6u;
+    uint32_t ah=2u*((1u<<p)-1u);
+    if (c[BS_CAM_IN_COVERAGE_FILTER]>0.f && ah<4u) ah=4u;
+    halo=ah;
+  }
+  if (c[BS_CAM_AIR_SIGMA_S]>0.f && c[BS_CAM_AIR_BILATERAL]>0.f && halo<8u) halo=8u;
+  uint32_t x0=cx>halo ? cx-halo : 0u;
+  uint32_t y0=cy>halo ? cy-halo : 0u;
+  uint64_t x1=(uint64_t)cx+cw+halo,y1=(uint64_t)cy+ch+halo;
+  if (x1>w) x1=w;
+  if (y1>h) y1=h;
+  if (!x0 && !y0 && x1==w && y1==h) return;
+  e->roi_x=x0; e->roi_y=y0; e->roi_w=(unsigned)(x1-x0); e->roi_h=(unsigned)(y1-y0);
+  e->cropped=true;
+}
+static inline void plate_clear_roi(Exposure *e) {
+  size_t n=(size_t)e->width*e->height;
+  memset(e->output,0,n*sizeof(V4));
+  if (e->glossy) memset(e->glossy,0,n*sizeof(V4));
+  if (e->guide) {
+    memset(e->guide,0,n*sizeof(Guide));
+    for (size_t j=0;j<n;j++) e->guide[j].id=UINT32_MAX;
+  }
+  if (e->media) memset(e->media,0,n*sizeof(PtMedia));
+  if (e->matte) memset(e->matte,0,n*sizeof(V));
+  if (e->groups) memset(e->groups,0,n*sizeof(PtLightGroups));
+}

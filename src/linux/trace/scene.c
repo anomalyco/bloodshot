@@ -8,6 +8,9 @@
 static bool integer(float x,float a,float b) {
   return x>=a && x<=b && x==floorf(x);
 }
+static bool hdri_source_valid(float x) {
+  return integer(x,-2,2048) || (x>=1.5f && x<=2048.5f && x-floorf(x)==.5f);
+}
 static bool all_finite(const float *p,size_t n) {
   for (size_t j=0;j<n;j++)
     if (!isfinite(p[j])) return false;
@@ -124,7 +127,7 @@ const char *pt_camera(const float *p) {
       p[BS_CAM_AIR_SIGMA_S]<0 || p[BS_CAM_AIR_SIGMA_A]<0 || fabsf(p[BS_CAM_AIR_G])>=1 ||
       p[BS_CAM_AIR_DISTANCE]<=0 || !integer(p[BS_CAM_AIR_STEPS],1,256) ||
       p[BS_CAM_AIR_VARIATION]<0 || p[BS_CAM_AIR_VARIATION]>1 || p[BS_CAM_AIR_FREQUENCY]<=0 ||
-      !integer(p[BS_CAM_HDRI_SOURCE],-2,2048) || p[BS_CAM_HDRI_STRENGTH]<0 || p[BS_CAM_HDRI_PROB]<=0 || p[BS_CAM_HDRI_PROB]>=1 ||
+      !hdri_source_valid(p[BS_CAM_HDRI_SOURCE]) || p[BS_CAM_HDRI_STRENGTH]<0 || p[BS_CAM_HDRI_PROB]<=0 || p[BS_CAM_HDRI_PROB]>=1 ||
       !integer(p[BS_CAM_DI_CANDIDATES],0,64) || !integer(p[BS_CAM_DI_NEIGHBOURS],0,8) || !integer(p[BS_CAM_PHOTONS],0,1<<23))
     return "invalid Scene3D camera or trace settings";
   if (!integer(p[BS_CAM_SAMPLE_TICK],0,16777215) || !integer(p[BS_CAM_EDGE_BUDGET],0,1024) ||

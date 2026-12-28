@@ -78,8 +78,11 @@ uint64_t bloodshot_canvas_mediums(const uint32_t *mediums, uint64_t nmed) {
 uint32_t bloodshot_scene3d_outline(uint32_t, uint32_t, uint32_t, uint8_t *, size_t) { return 0u; }
 
 uint32_t bloodshot_viewer_slice(uint32_t) { return 0u; }
-// Region-render scissor is a MetalRT optimization; other hosts render the full frame and slice.
-void bloodshot_pathtrace_region(uint32_t, uint32_t, uint32_t, uint32_t) {}
+// Sets the active full-frame physical-pixel trace scissor (0 width/height clears it).
+// Honored by the Linux/Windows CPU tracer; wgpu renders the full frame and slices.
+void bloodshot_pathtrace_region(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+  pt_set_region(x, y, w, h);
+}
 // Single-pixel CPU light-attribution probe shared by Linux and Windows.
 uint64_t bloodshot_pathtrace_pick(
     const float *v, uint64_t nv, const uint32_t *i, uint64_t ni,

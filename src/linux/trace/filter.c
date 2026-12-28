@@ -213,9 +213,9 @@ static __attribute__((always_inline)) inline void smooth_pixel(Filter *f,unsigne
     else { f->to[p]=dout; f->gto[p]=gout; }
   } else f->to[p]=dout;
 }
-static void smooth_row(void *ptr,unsigned y) {
+static void smooth_row(void *ptr,unsigned row_idx) {
   Filter *f=ptr;
-  unsigned width=f->e->width;
+  unsigned y=f->e->roi_y+row_idx,width=f->e->width;
   const Guide *g=f->e->guide+y*width;
   const float *c=f->e->world->c;
   bool last_cov=!c[BS_CAM_HISTORY_COUNT] && f->last && c[BS_CAM_IN_COVERAGE_FILTER]>0;
@@ -223,7 +223,8 @@ static void smooth_row(void *ptr,unsigned y) {
   float lr=c[BS_CAM_CLOSE_TAN_HALF_FOV]>0 ? .5f*(c[BS_CAM_LENS_RADIUS]+c[BS_CAM_CLOSE_LENS_RADIUS]) : c[BS_CAM_LENS_RADIUS];
   float pupil=(last_cov && slope>0 && !(f->e->control&Wide)) ? lr*f->e->height/(2*slope) : 0;
   float inv_focus=c[BS_CAM_CLOSE_TAN_HALF_FOV]>0 ? .5f*(1/c[BS_CAM_FOCUS]+1/c[BS_CAM_CLOSE_FOCUS]) : 1/c[BS_CAM_FOCUS];
-  for (unsigned x=0;x<width;x++) {
+  unsigned x0=f->e->roi_x,x1=x0+f->e->roi_w;
+  for (unsigned x=x0;x<x1;x++) {
     if (g[x].id==UINT32_MAX-1) { smooth_pixel(f,y,x,true,1.f); continue; }
     if (pupil>0 && g[x].id!=UINT32_MAX) {
       float blur=smooth(.45f,2.4f,pupil*fabsf(1/hi(.0001f,g[x].z)-inv_focus));
@@ -236,11 +237,12 @@ void pt_filter(const Exposure *e,V4 *tmp) {
   size_t n=(size_t)e->width*e->height;
   unsigned passes=(unsigned)e->world->c[BS_CAM_DENOISE_PASSES];
   bool split=e->has_glossy && e->glossy!=NULL;
+  if (e->cropped) memset(tmp,0,(split ? 2u : 1u)*n*sizeof(V4));
   V4 *from=e->output,*to=tmp;
   V4 *gfrom=split ? e->glossy : NULL,*gto=split ? tmp+n : NULL;
   for (unsigned j=0;j<passes;j++) {
     Filter f={e,from,gfrom,to,gto,j,j+1==passes};
-    bs_rows(e->height,smooth_row,&f);
+    bs_rows(e->roi_h,smooth_row,&f);
     to=from; from=from==tmp ? e->output : tmp;
     if (split) { gto=gfrom; gfrom=gfrom==tmp+n ? e->glossy : tmp+n; }
   }
