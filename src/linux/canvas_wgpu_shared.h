@@ -247,6 +247,26 @@ static inline const char *bs_canvas_parse_grade(
   return NULL;
 }
 
+static inline const char *bs_canvas_parse_grade_print(
+    const float *grade, uint64_t ng, float cinema[BS_PRINT_SLOTS],
+    bool *want_grade) {
+  if (!grade || (ng != (uint64_t)BS_CINEMA_SLOTS &&
+                 ng != (uint64_t)BS_PRINT_SLOTS))
+    return "invalid grade";
+  const char *err = bs_canvas_parse_grade(grade, (uint64_t)BS_CINEMA_SLOTS,
+                                          cinema, want_grade);
+  if (err) return err;
+  if (ng == (uint64_t)BS_PRINT_SLOTS) {
+    for (uint64_t j = (uint64_t)BS_CINEMA_SLOTS;
+         j < (uint64_t)BS_PRINT_SLOTS; j++) {
+      if (!isfinite(grade[j]))
+        return "non-finite grade";
+      cinema[j] = grade[j];
+    }
+  }
+  return NULL;
+}
+
 static inline bool bs_canvas_validate_stamps(const float *p, uint64_t n,
                                              uint32_t count, char *err,
                                              size_t err_cap) {

@@ -1,6 +1,7 @@
 // Dual-Kawase in scene light. Half size to 1/128; independent response in
 // alpha for halation, so increasing anamorphic spread doesn't stretch film.
 #include "negative.h"
+#include "../gpu/color_transfer_abi.h"
 
 enum { BLOOM_SLAB_CAP = 1u << 20 }; // 16 MiB (covers 4K internal pyramid levels 1..6)
 static _Thread_local V4 *bloom_slab;
@@ -357,11 +358,39 @@ static void psf_expand_h(Raster dst, Raster src, Raster detail, float mix_y, flo
   }
 }
 
+#include "print_optics.h"
+
 uint64_t bloodshot_optics_linear(float *rgba, uint64_t len, uint32_t w, uint32_t h,
                                  const float *params, uint64_t count) {
   if (!rgba || !w || !h || w > 16384u || h > 16384u || len != (uint64_t)w * h * 4u ||
-      !params || count != (uint64_t)BS_CINEMA_SLOTS ||
-      !(params[BS_CINEMA_OPTICAL_ENABLED] > 0.5f) ||
+      !params || (count != (uint64_t)BS_CINEMA_SLOTS && count != (uint64_t)BS_PRINT_SLOTS))
+    return 0u;
+  if (count == (uint64_t)BS_PRINT_SLOTS) {
+    if (!(print_clamp_pos(params[BS_PRINT_CA], BS_CINEMA_CA_DEVICE_MAX) > 0.f ||
+          print_clamp_pos(params[BS_PRINT_HALATION], BS_CINEMA_HALATION_MAX) > 0.f ||
+          print_clamp_pos(params[BS_PRINT_DIFFRACTION], BS_CINEMA_STAR_MAX) > 0.f))
+      return 1u;
+    size_t n = (size_t)w * (size_t)h;
+    V4 *src_buf = malloc(n * sizeof(V4));
+    if (!src_buf) return 0u;
+    for (size_t i = 0; i < n; ++i)
+      src_buf[i] = (V4){ rgba[4 * i], rgba[4 * i + 1], rgba[4 * i + 2], rgba[4 * i + 3] };
+    Raster out = {0};
+    bool ok = bs_print_linear(&out, (Raster){ src_buf, w, h }, params);
+    free(src_buf);
+    if (!ok) return 0u;
+    if (out.px) {
+      for (size_t i = 0; i < n; ++i) {
+        rgba[4 * i] = out.px[i].x;
+        rgba[4 * i + 1] = out.px[i].y;
+        rgba[4 * i + 2] = out.px[i].z;
+        rgba[4 * i + 3] = out.px[i].w;
+      }
+      free(out.px);
+    }
+    return 1u;
+  }
+  if (!(params[BS_CINEMA_OPTICAL_ENABLED] > 0.5f) ||
       !(params[BS_CINEMA_OPTICAL_VEILING] > 0.0f && params[BS_CINEMA_OPTICAL_VEILING] <= 1.0f) ||
       !(params[BS_CINEMA_OPTICAL_WING_POWER] >= BS_CINEMA_OPTICAL_WING_MIN &&
         params[BS_CINEMA_OPTICAL_WING_POWER] <= BS_CINEMA_OPTICAL_WING_MAX) ||

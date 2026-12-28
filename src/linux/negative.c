@@ -391,26 +391,48 @@ static void develop(void *ptr,unsigned y) {
 }
 // The last ink consumer has now read sample. Reuse it for display light;
 // leave the full shutter integral untouched for EXR and float readback.
-const char *bs_develop(Negative *film,const float *g,uint32_t seed) {
+static const char *develop_plate(Negative *film,const float *g,bool has_print,uint32_t seed) {
   if (!film || !g || !film->sum.px || !film->sum.w || !film->sum.h || !film->sample.px ||
       film->sum.w!=film->sample.w || film->sum.h!=film->sample.h ||
       film->sum.w>(1u<<30) || film->sum.h>(1u<<30))
     return "invalid Scene3D plate";
-  Raster p=film->sum;
+  Raster p=film->sum,printed={0};
+  float prefix[BS_CINEMA_SLOTS];
+  // The linear negative gets one dispersion, one halation and one set of spikes.
+  if (has_print && (g[BS_PRINT_CA]>0.f || g[BS_PRINT_HALATION]>0.f || g[BS_PRINT_DIFFRACTION]>0.f)) {
+    memcpy(prefix,g,sizeof prefix);
+    if (g[BS_PRINT_CA]>0.f) prefix[BS_CINEMA_CA]=0.f;
+    if (g[BS_PRINT_HALATION]>0.f) prefix[BS_CINEMA_HALATION]=0.f;
+    if (g[BS_PRINT_DIFFRACTION]>0.f) prefix[BS_CINEMA_STAR]=0.f;
+    if (!bs_print_linear(&printed,p,g)) return "cannot allocate print optics";
+    if (printed.px) p=printed;
+    g=prefix;
+  }
   Print f={.src=p,.dst=film->sample,.g=g,.falloff=1.f/sqrtf(1.f-fminf(BS_CINEMA_VIGNETTE_MAX,fmaxf(0.f,g[BS_CINEMA_VIGNETTE])))-1.f,
            .contrast=g[BS_CINEMA_CONTRAST]>0 ?
                fminf(BS_CINEMA_CONTRAST_MAX,fmaxf(BS_CINEMA_CONTRAST_MIN,g[BS_CINEMA_CONTRAST])) : 1.f,.seed=seed};
-  if ((g[BS_CINEMA_BLOOM]>0 || g[BS_CINEMA_HALATION]>0) && !glow(&f)) return "cannot allocate bloom optics";
+  if ((g[BS_CINEMA_BLOOM]>0 || g[BS_CINEMA_HALATION]>0) && !glow(&f)) {
+    free(printed.px);
+    return "cannot allocate bloom optics";
+  }
   float star=g[BS_CINEMA_STAR]>=0.f ? fminf(BS_CINEMA_STAR_MAX,g[BS_CINEMA_STAR]) : fmaxf(0.f,g[BS_CINEMA_BLOOM]);
   if ((g[BS_CINEMA_PYRAMID]>=1 || star>0.f) && (star>0.f || g[BS_CINEMA_VEIL]>0 || g[BS_CINEMA_COATING]>0) &&
       !bs_stop(&f.aperture,p,g,film->stellar)) {
     free(f.light.px);
+    free(printed.px);
     return "cannot allocate aperture";
   }
   bs_rows(p.h,develop,&f);
   free(f.aperture.spread.px);
   free(f.light.px);
+  free(printed.px);
   return NULL;
+}
+const char *bs_develop(Negative *film,const float *g,uint32_t seed) {
+  return develop_plate(film,g,false,seed);
+}
+const char *bs_develop_print(Negative *film,const float *g,uint32_t seed) {
+  return develop_plate(film,g,true,seed);
 }
 const char *bs_expose(Negative *film,unsigned w,unsigned h,unsigned flags,float weight,
                       const float *backdrop) {

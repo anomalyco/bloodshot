@@ -37,4 +37,5 @@ V bs_diffraction(const Stop *s,float u,float v,const float *g);
 const char *bs_expose(Negative *film,unsigned w,unsigned h,unsigned flags,float weight,
                       const float *backdrop);
 const char *bs_develop(Negative *film,const float *grade,uint32_t seed);
+const char *bs_develop_print(Negative *film,const float *grade,uint32_t seed);
 #pragma GCC visibility pop
