@@ -398,6 +398,25 @@ static bool decode(Movie *m, unsigned i) {
   m->last=i;
   return true;
 }
+static int sws_colorspace(enum AVColorSpace space) {
+  switch (space) {
+  case AVCOL_SPC_BT709:
+    return SWS_CS_ITU709;
+  case AVCOL_SPC_FCC:
+    return SWS_CS_FCC;
+  case AVCOL_SPC_BT470BG:
+    return SWS_CS_ITU601;
+  case AVCOL_SPC_SMPTE170M:
+    return SWS_CS_SMPTE170M;
+  case AVCOL_SPC_SMPTE240M:
+    return SWS_CS_SMPTE240M;
+  case AVCOL_SPC_BT2020_NCL:
+  case AVCOL_SPC_BT2020_CL:
+    return SWS_CS_BT2020;
+  default:
+    return SWS_CS_DEFAULT;
+  }
+}
 static bool convert(Movie *m,uint8_t *pixels) {
   AVFrame *f=m->frame;
   m->convert =
@@ -405,11 +424,17 @@ static bool convert(Movie *m,uint8_t *pixels) {
                            AV_PIX_FMT_BGRA, SWS_BILINEAR, NULL, NULL, NULL);
   if (!m->convert)
     return false;
-  const int *coeff = sws_getCoefficients(
-      f->colorspace == AVCOL_SPC_BT709 ? SWS_CS_ITU709 : SWS_CS_DEFAULT);
-  sws_setColorspaceDetails(m->convert, coeff,
-                           f->color_range == AVCOL_RANGE_JPEG, coeff, 1, 0,
-                           65536, 65536);
+  const AVCodecParameters *par =
+      m->input ? m->input->streams[m->stream]->codecpar : NULL;
+  enum AVColorSpace space = f->colorspace;
+  if (space == AVCOL_SPC_UNSPECIFIED && par)
+    space = par->color_space;
+  enum AVColorRange range = f->color_range;
+  if (range == AVCOL_RANGE_UNSPECIFIED && par)
+    range = par->color_range;
+  const int *coeff = sws_getCoefficients(sws_colorspace(space));
+  sws_setColorspaceDetails(m->convert, coeff, range == AVCOL_RANGE_JPEG, coeff,
+                           1, 0, 65536, 65536);
   uint8_t *dst[4] = {pixels};
   int stride[4] = {m->w * 4};
   if (sws_scale(m->convert, (const uint8_t *const *)f->data, f->linesize, 0,
