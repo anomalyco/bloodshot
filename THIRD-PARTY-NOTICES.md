@@ -33,9 +33,15 @@ License: **Apache License, Version 2.0** (reproduced verbatim below from the ups
 The analytic Henyey–Greenstein + Draine approximate Mie scattering phase function for water droplets (fog, clouds, and steam) in `src/mac/shaders/pathtrace_aether_trace_phase.metal.inc` (`ae_hg_draine_params`, `ae_eval_draine_norm`, `ae_sample_draine_cos`; also referenced in `src/mac/shaders/pathtrace_aether_sim.metal.inc`) is adapted from Jendersie and d'Eon (2023), SIGGRAPH 2023 Talks.
 License: **MIT License** (reproduced below).
 
-## AVBD Self-Contact Landing Brake and Adaptive Barrier Hardening (`src/sim/avbd/barrier.blood`, `src/sim/avbd/self_contact.blood`)
+## Physika Deformable Simulation Adaptations (`voyager-so/physika`)
 
-The closed-form `C^1` landing-brake potential (`brake_energy`, `brake_deriv`, `brake_hess`), its critical-damping scaling, and the `u < 0.1` adaptive barrier hardening ratio (`barrier_deriv(u) / barrier_deriv(0.2)`) in `src/sim/avbd/barrier.blood` (invoked by `src/sim/avbd/self_contact.blood`) are adapted from `cloth/src/solver.cpp` in [`voyager-so/physika`](https://github.com/voyager-so/physika/tree/8afe8689e6494778b46c5f6d72001c03178362d1/cloth) (commit `8afe8689e6494778b46c5f6d72001c03178362d1`). Upstream `cloth/` is dual-licensed under `MIT OR Apache-2.0`; Bloodshot elects the **MIT License** (reproduced verbatim below from `cloth/LICENSE-MIT` at that commit):
+The following files adapt algorithms or curated reference tables from [`voyager-so/physika`](https://github.com/voyager-so/physika/tree/8afe8689e6494778b46c5f6d72001c03178362d1) (commit `8afe8689e6494778b46c5f6d72001c03178362d1`, strictly from `cloth/` and `engine/`):
+
+- `src/sim/avbd/barrier.blood` and `src/sim/avbd/self_contact.blood`: the closed-form `C^1` landing-brake potential (`brake_energy`, `brake_deriv`, `brake_hess`), its critical-damping scaling, and the `u < 0.1` adaptive barrier hardening ratio (`barrier_deriv(u) / barrier_deriv(0.2)`), adapted from `cloth/src/solver.cpp`.
+- `src/sim/xpbd/presets.blood`: curated measured SI `ClothMaterial` (`cotton`, `jersey`) and keratin `RodMaterial` fibre reference table values, adapted from `cloth/` (with the underlying published sources cited on each preset).
+- `src/sim/xpbd/plastic.blood`: the `C = F^T F` elastic certification bound, deviatoric log-strain (Hencky) tetrahedral plasticity return map, and post-rounding binary32 rest-metric determinant guard, adapted from `engine/solvers/deformable/solid_plastic.h`.
+
+Upstream `cloth/` and `engine/` are dual-licensed under `MIT OR Apache-2.0`; Bloodshot elects the **MIT License** (reproduced verbatim below from `cloth/LICENSE-MIT` and `engine/LICENSE-MIT` at that commit):
 
 ```text
 MIT License

@@ -1,0 +1,309 @@
+/// Opt-in, volume-preserving, deviatoric log-strain (Hencky) tetrahedral
+/// plasticity for `XpbdWorld` softbodies.
+///
+/// Updates each yielding tetrahedron's inverse rest-shape matrix via
+/// `D_m^-1 <- D_m^-1 * V * diag(exp(-delta)) * V^T` (determinant 1, so
+/// `rest_vol` and lumped vertex masses stay unchanged), then synchronizes
+/// incident `XpbdDist.rest_len` edge constraints to the mean rest edge length
+/// of their incident plastic tetrahedra so edge, Stable Neo-Hookean deviatoric,
+/// and hydrostatic volume constraints agree on the deformed rest shape.
+///
+/// The `C = F^T F` elastic certification bound, deviatoric Hencky return map,
+/// and post-rounding binary32 determinant guard are adapted from
+/// `engine/solvers/deformable/solid_plastic.h` in `voyager-so/physika`
+/// `engine/` (commit `8afe8689`, dual-licensed MIT OR Apache-2.0; MIT elected,
+/// Copyright (c) 2026 Nullframe, Inc.). Singular value decomposition reuses
+/// `tensor3_svd` from `src/sim/mpm/svd3.blood`.
+namespace bloodshot
+
+/// Minimum positive singular value accepted for log-strain flow.
+priv const PLASTIC_MIN_SIGMA: f64 = 1.0e-6
+/// Maximum allowed relative drift in `6 * rest_vol * det(D_m^-1)` after `f32` rounding.
+priv const PLASTIC_VOL_TOL: f64 = 0.005
+/// Bit masks for the 6 oriented tet edges `(0,1), (0,2), (0,3), (1,2), (1,3), (2,3)`.
+priv const TET_EDGE_BITS: [u8; 6] = [1u8, 2u8, 4u8, 8u8, 16u8, 32u8]
+
+/// True iff `mat` enables finite, strictly positive tetrahedral plasticity.
+@inline
+priv fn softbody_plastic_enabled(mat: SoftbodyMaterial) -> bool {
+    std.f32.is_finite(mat.plastic_yield) && mat.plastic_yield > 0.0
+        && std.f32.is_finite(mat.plastic_creep) && mat.plastic_creep > 0.0
+        && std.f32.is_finite(mat.plastic_max) && mat.plastic_max > 0.0
+}
+
+@inline
+priv fn widen_v3(v: V3) -> MpmVec3d {
+    vec3d_new(v.x.to_f64(), v.y.to_f64(), v.z.to_f64())
+}
+
+/// Conservative SVD-free certificate that `F` lies strictly inside the yield
+/// surface. For `C = F^T F` with eigenvalues `a, b, c`, `18 * equiv^2` equals
+/// `sum_{i<j} ln(a/b)^2 <= tr(C) * tr(adj C) / det(C) - 9` because `|x| <= |sinh(x)|`.
+@inline
+priv fn certified_elastic(f: MpmMat3, yield_strain: f64) -> bool {
+    let c0 = vec3d_new(f.m00, f.m10, f.m20)
+    let c1 = vec3d_new(f.m01, f.m11, f.m21)
+    let c2 = vec3d_new(f.m02, f.m12, f.m22)
+    let a = vec3d_dot(c0, c0)
+    let b = vec3d_dot(c1, c1)
+    let c = vec3d_dot(c2, c2)
+    let x = vec3d_dot(c0, c1)
+    let y = vec3d_dot(c0, c2)
+    let z = vec3d_dot(c1, c2)
+    let trace = a + b + c
+    let adj = a * b + b * c + c * a - x * x - y * y - z * z
+    let det_c = a * (b * c - z * z) + x * (2.0 * y * z - c * x) - b * y * y
+    let bound = 9.0 + 18.0 * yield_strain * yield_strain - 1.0e-10
+    det_c > 0.01 * trace * trace * trace && trace * adj < bound * det_c
+}
+
+/// Substep-independent exponential creep fraction `1 - exp(-rate * h)` in `[0, 1]`.
+@inline
+priv fn creep_fraction(rate: f32, h: f32) -> f64 {
+    let x = rate.to_f64() * h.to_f64()
+    if !(x > 0.0) || !std.f64.is_finite(x) {
+        return if x > 0.0 { 1.0 } else { 0.0 }
+    }
+    if x < 1.0e-4 {
+        x * (1.0 - 0.5 * x)
+    } else if x > 40.0 {
+        1.0
+    } else {
+        1.0 - std.f64.exp(-x)
+    }
+}
+
+/// Advance one tetrahedron's inverse rest metric `D_m^-1` and accumulated
+/// equivalent plastic strain over substep `h`. Returns `true` iff `t` changed.
+/// Inverted, degenerate, or non-finite states are left untouched.
+priv fn flow_tet_metric(
+    mut t: XpbdTet, p0: V3, p1: V3, p2: V3, p3: V3, mut tp: XpbdTetPlastic, h: f32,
+) -> bool {
+    if !(t.rest_vol > 1.0e-15) || !std.f32.is_finite(t.rest_vol) { return false }
+    if !(h > 0.0) || !std.f32.is_finite(h) { return false }
+    if !(tp.yield_strain > 0.0) || !std.f32.is_finite(tp.yield_strain) { return false }
+    if !(tp.creep > 0.0) || !std.f32.is_finite(tp.creep) { return false }
+    if !(tp.max_strain > 0.0) || !std.f32.is_finite(tp.max_strain) { return false }
+    if !std.f32.is_finite(tp.accumulated) { return false }
+    let acc = std.f64.max(tp.accumulated.to_f64(), 0.0)
+    let remaining = tp.max_strain.to_f64() - acc
+    if !(remaining > 0.0) || !std.f64.is_finite(remaining) { return false }
+
+    let d0_p = widen_v3(p0)
+    let ds = tensor3_from_cols(
+        vec3d_sub(widen_v3(p1), d0_p),
+        vec3d_sub(widen_v3(p2), d0_p),
+        vec3d_sub(widen_v3(p3), d0_p),
+    )
+    let dm_inv = tensor3_from_cols(widen_v3(t.q0), widen_v3(t.q1), widen_v3(t.q2))
+    if !tensor3_is_finite(ds) || !tensor3_is_finite(dm_inv) { return false }
+
+    let f = tensor3_mul(ds, dm_inv)
+    if !tensor3_is_finite(f) { return false }
+    let det_f = tensor3_det(f)
+    if !(det_f > 0.0) || !std.f64.is_finite(det_f) { return false }
+
+    let limit = tp.yield_strain.to_f64()
+    if certified_elastic(f, limit) { return false }
+
+    let svd = tensor3_svd(f)
+    if !std.f64.is_finite(svd.s0) || !std.f64.is_finite(svd.s1) || !std.f64.is_finite(svd.s2) {
+        return false
+    }
+    if !(svd.s0 > PLASTIC_MIN_SIGMA) || !(svd.s1 > PLASTIC_MIN_SIGMA) || !(svd.s2 > PLASTIC_MIN_SIGMA) {
+        return false
+    }
+
+    let l0 = std.f64.ln(svd.s0)
+    let l1 = std.f64.ln(svd.s1)
+    let l2 = std.f64.ln(svd.s2)
+    let mean = (l0 + l1 + l2) * (1.0 / 3.0)
+    let e0 = l0 - mean
+    let e1 = l1 - mean
+    let e2 = l2 - mean
+    let equiv = std.f64.sqrt((2.0 / 3.0) * (e0 * e0 + e1 * e1 + e2 * e2))
+    if !std.f64.is_finite(equiv) || !(equiv > limit) { return false }
+
+    let frac = creep_fraction(tp.creep, h)
+    let delta = std.f64.min((equiv - limit) * frac, remaining)
+    if !(delta > 0.0) || !std.f64.is_finite(delta) { return false }
+
+    let k = -delta / equiv
+    let s0 = std.f64.exp(k * e0)
+    let s1 = std.f64.exp(k * e1)
+    let s2 = std.f64.exp(k * e2)
+    if !std.f64.is_finite(s0) || !std.f64.is_finite(s1) || !std.f64.is_finite(s2) { return false }
+
+    // D_m^-1 <- D_m^-1 * V * diag(exp(-delta * e / equiv)) * V^T (det = 1).
+    let corr = tensor3_recompose_sym(svd.v, s0, s1, s2)
+    let next = tensor3_mul(dm_inv, corr)
+    if !tensor3_is_finite(next) { return false }
+
+    let nq0 = v3(next.m00.to_f32(), next.m10.to_f32(), next.m20.to_f32())
+    let nq1 = v3(next.m01.to_f32(), next.m11.to_f32(), next.m21.to_f32())
+    let nq2 = v3(next.m02.to_f32(), next.m12.to_f32(), next.m22.to_f32())
+    if !vector_finite(nq0) || !vector_finite(nq1) || !vector_finite(nq2) { return false }
+
+    // Verify the rounded binary32 rest metric keeps positive orientation and volume precision.
+    let rounded = tensor3_from_cols(widen_v3(nq0), widen_v3(nq1), widen_v3(nq2))
+    let vol_ratio = 6.0 * t.rest_vol.to_f64() * tensor3_det(rounded)
+    if !std.f64.is_finite(vol_ratio) || !(std.f64.abs(vol_ratio - 1.0) < PLASTIC_VOL_TOL) {
+        return false
+    }
+
+    t.q0 = nq0
+    t.q1 = nq1
+    t.q2 = nq2
+    let next_acc = std.f64.min(acc + delta, tp.max_strain.to_f64()).to_f32()
+    tp.accumulated = if next_acc > tp.max_strain { tp.max_strain } else { next_acc }
+    true
+}
+
+/// Invert `D_m^-1` into `D_m = [e1, e2, e3]` and return the 6 rest edge lengths
+/// ordered `(0,1), (0,2), (0,3), (1,2), (1,3), (2,3)`.
+priv fn rest_edge_lengths(t: XpbdTet) -> Option<[f64; 6]> {
+    let q0 = widen_v3(t.q0)
+    let q1 = widen_v3(t.q1)
+    let q2 = widen_v3(t.q2)
+    let c12 = vec3d_cross(q1, q2)
+    let det_q = vec3d_dot(q0, c12)
+    if !(det_q > 1.0e-30) || !std.f64.is_finite(det_q) { return .None }
+    let inv_det = 1.0 / det_q
+    let r0 = vec3d_scale(c12, inv_det)
+    let r1 = vec3d_scale(vec3d_cross(q2, q0), inv_det)
+    let r2 = vec3d_scale(vec3d_cross(q0, q1), inv_det)
+    let e1 = vec3d_new(r0.x, r1.x, r2.x)
+    let e2 = vec3d_new(r0.y, r1.y, r2.y)
+    let e3 = vec3d_new(r0.z, r1.z, r2.z)
+    let lens: [f64; 6] = [
+        vec3d_norm(e1),
+        vec3d_norm(e2),
+        vec3d_norm(e3),
+        vec3d_norm(vec3d_sub(e2, e1)),
+        vec3d_norm(vec3d_sub(e3, e1)),
+        vec3d_norm(vec3d_sub(e3, e2)),
+    ]
+    for k in 0..6 {
+        if !std.f64.is_finite(lens[k]) || !(lens[k] > 0.0) { return .None }
+    }
+    .Some(lens)
+}
+
+/// Ensure edge-averaging scratch buffers match `w.dists.len()`, keeping warm
+/// steps allocation-free even when plastic flow first begins on a later frame.
+priv fn ensure_edge_scratch(mut sc: XpbdScratch, nd: u64) {
+    if sc.plastic_edge_sum.len() != nd {
+        fill_scratch_vec(mut sc.plastic_edge_sum, nd, 0.0)
+    }
+    if sc.plastic_edge_cnt.len() != nd {
+        fill_scratch_vec(mut sc.plastic_edge_cnt, nd, 0u32)
+    }
+    if sc.plastic_edge_dirty.len() != nd {
+        fill_scratch_vec(mut sc.plastic_edge_dirty, nd, false)
+    }
+}
+
+/// Average updated rest edge lengths across all plastic tets incident to each
+/// dirty edge, then clear every touched scratch slot back to zero.
+priv fn sync_plastic_edges(mut w: XpbdWorld, mut sc: XpbdScratch) {
+    let nd = w.dists.len()
+    let np = w.tet_plastic.len()
+    for pi in 0..np {
+        let tp = w.tet_plastic[pi]
+        let touches_dirty = for k in 0..6 {
+            if (tp.edge_mask & TET_EDGE_BITS[k]) == 0u8 { continue }
+            let ei = tp.edges[k].to_u64()
+            if ei < nd && sc.plastic_edge_dirty[ei] { break true }
+        } else {
+            false
+        }
+        if !touches_dirty { continue }
+        let .Some(lens) = rest_edge_lengths(w.tets[tp.tet.to_u64()]) else { continue }
+        for k in 0..6 {
+            if (tp.edge_mask & TET_EDGE_BITS[k]) == 0u8 { continue }
+            let ei = tp.edges[k].to_u64()
+            if ei < nd && sc.plastic_edge_dirty[ei] {
+                sc.plastic_edge_sum[ei] += lens[k]
+                sc.plastic_edge_cnt[ei] += 1u32
+            }
+        }
+    }
+    for pi in 0..np {
+        let tp = w.tet_plastic[pi]
+        for k in 0..6 {
+            if (tp.edge_mask & TET_EDGE_BITS[k]) == 0u8 { continue }
+            let ei = tp.edges[k].to_u64()
+            if ei >= nd || !sc.plastic_edge_dirty[ei] { continue }
+            let cnt = sc.plastic_edge_cnt[ei]
+            if cnt > 0u32 {
+                let avg = (sc.plastic_edge_sum[ei] / cnt.to_f64()).to_f32()
+                if avg > 1.0e-7 && std.f32.is_finite(avg) {
+                    w.dists[ei].rest_len = avg
+                }
+            }
+            sc.plastic_edge_sum[ei] = 0.0
+            sc.plastic_edge_cnt[ei] = 0u32
+            sc.plastic_edge_dirty[ei] = false
+        }
+    }
+}
+
+/// Apply one substep of deviatoric log-strain plasticity to all plastic-enabled
+/// tetrahedra using the finalized post-contact particle positions.
+priv fn apply_xpbd_tet_plasticity(mut w: XpbdWorld, h: f32, mut sc: XpbdScratch) {
+    let np = w.tet_plastic.len()
+    if np == 0 { return }
+    let nd = w.dists.len()
+    ensure_edge_scratch(mut sc, nd)
+    let any_flowed = false
+    for pi in 0..np {
+        let tp = w.tet_plastic[pi]
+        let ti = tp.tet.to_u64()
+        if ti >= w.tets.len() { continue }
+        let t = w.tets[ti]
+        let p0 = w.particles[t.i0.to_u64()].pos
+        let p1 = w.particles[t.i1.to_u64()].pos
+        let p2 = w.particles[t.i2.to_u64()].pos
+        let p3 = w.particles[t.i3.to_u64()].pos
+        if !flow_tet_metric(mut t, p0, p1, p2, p3, mut tp, h) { continue }
+        w.tets[ti] = t
+        w.tet_plastic[pi] = tp
+        any_flowed = true
+        for k in 0..6 {
+            if (tp.edge_mask & TET_EDGE_BITS[k]) == 0u8 { continue }
+            let ei = tp.edges[k].to_u64()
+            if ei < nd { sc.plastic_edge_dirty[ei] = true }
+        }
+    }
+    if any_flowed { sync_plastic_edges(mut w, mut sc) }
+}
+
+/// Register plasticity state for an already-oriented `XpbdTet` using the
+/// edge-key-to-`w.dists` index map built by `add_softbody_box`.
+priv fn record_plastic_tet(
+    mut w: XpbdWorld, tet_idx: u32, mat: SoftbodyMaterial, edge_slots: Map<u64, u32>,
+) {
+    let t = w.tets[tet_idx.to_u64()]
+    let pairs: [(u32, u32); 6] = [
+        (t.i0, t.i1), (t.i0, t.i2), (t.i0, t.i3),
+        (t.i1, t.i2), (t.i1, t.i3), (t.i2, t.i3),
+    ]
+    let edges: [u32; 6] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let mask: u8 = 0u8
+    for k in 0..6 {
+        let (ea, eb) = pairs[k]
+        if edge_slots.lookup(xpbd_edge_key(ea, eb)) is .Some(slot) {
+            edges[k] = slot
+            mask = mask | TET_EDGE_BITS[k]
+        }
+    }
+    w.tet_plastic.push(XpbdTetPlastic {
+        tet: tet_idx,
+        yield_strain: mat.plastic_yield,
+        creep: mat.plastic_creep,
+        max_strain: mat.plastic_max,
+        accumulated: 0.0,
+        edges,
+        edge_mask: mask,
+    })
+}
