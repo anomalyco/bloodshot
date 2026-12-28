@@ -293,3 +293,116 @@ fn dielectric(c:f32,eta:f32,ct:f32)->f32 {
     if(ct<=0.) {return 1.;}
     return .5*(sq((eta*c-ct)/(eta*c+ct))+sq((eta*ct-c)/(eta*ct+c)));
 }
+struct RoughDiel { ok:bool, transmit:bool, tir:bool, dir:vec3f, scale:vec3f, }
+// Isotropic GGX VNDF rough dielectric scatter (mirrors bsdf.c:pt_rough_dielectric).
+fn roughDielectric(id:u32,s:Surface,inDir:vec3f,eta:f32,trRough:f32,depth:u32,
+                   u0:f32,u1:f32,u2:f32)->RoughDiel {
+    let alpha=max(1.e-4,trRough*trRough);
+    let a=vec2f(alpha);
+    let v=-inDir;
+    let lv=v*s.axes;
+    if(lv.z<=1.e-6) {return RoughDiel();}
+    let lh=normalSample(lv,a,disk(u0,saturate(u1)));
+    let h=unit(s.axes*lh);
+    var vh=dot(v,h);
+    if(vh<=1.e-6) {return RoughDiel();}
+    vh=min(vh,1.);
+    let ct=sqrt(saturate(1.-eta*eta*(1.-vh*vh)));
+    let frRaw=dielectric(vh,eta,ct);
+    var rho=vec3f(1.);
+    if(ct>0.) {
+        rho=vec3f(frRaw);
+        if(objects[id].film.x>0.) {rho=reflectance(id,select(ct,vh,s.front));}
+    }
+    let fr=clamp((rho.x+rho.y+rho.z)*(1./3.),0.,1.);
+    var p=select(fr,max(fr,.15),depth<4u);
+    var isTir=false;
+    if(fr<=1.e-6) {p=0.;}
+    else if(fr>=1.-1.e-6 || ct<=0.) {p=1.;isTir=ct<=0.;}
+    let doReflect=p>=1. || (p>0. && u2<p);
+    var outDir=vec3f(0.);
+    var scale=vec3f(0.);
+    if(doReflect) {
+        outDir=unit(reflect(inDir,h));
+        let loV=outDir*s.axes;
+        if(loV.z<=0. || dot(outDir,s.geometric)<=0.) {return RoughDiel();}
+        scale=(rho/p)*smith(loV,a);
+    } else {
+        outDir=unit(eta*inDir+(eta*vh-ct)*h);
+        let loV=outDir*s.axes;
+        if(loV.z>=0. || dot(outDir,s.geometric)>=0. || dot(outDir,-h)<=0.) {return RoughDiel();}
+        scale=((vec3f(1.)-rho)/max(1.-p,1.e-6))*smith(vec3f(loV.x,loV.y,-loV.z),a);
+    }
+    if(!(peak(scale)>0.)) {return RoughDiel();}
+    return RoughDiel(true,!doReflect,isTir,outDir,scale);
+}
+// 8-slot equal-priority nested dielectric stack (mirrors mat_ext.h for prio == 0;
+// non-zero dielectric_priority lives in MatExt and routes to the CPU tracer).
+struct MediumStack { id:array<u32,8>, n:u32, }
+fn mediumTop(st:ptr<function,MediumStack>)->u32 {
+    if((*st).n==0u) {return none;}
+    return (*st).id[(*st).n-1u];
+}
+fn mediumHas(st:ptr<function,MediumStack>,obj:u32)->bool {
+    var i=(*st).n;
+    while(i>0u) {
+        i--;
+        if((*st).id[i]==obj) {return true;}
+    }
+    return false;
+}
+fn mediumPush(st:ptr<function,MediumStack>,obj:u32) {
+    if(mediumHas(st,obj)) {return;}
+    let n=(*st).n;
+    if(n<8u) {(*st).id[n]=obj;(*st).n=n+1u;}
+    else {(*st).id[7u]=obj;}
+}
+fn mediumRemove(st:ptr<function,MediumStack>,obj:u32) {
+    let n=(*st).n;
+    var i=n;
+    while(i>0u) {
+        i--;
+        if((*st).id[i]==obj) {
+            for(var j=i;j+1u<n;j++) {(*st).id[j]=(*st).id[j+1u];}
+            (*st).n=n-1u;
+            return;
+        }
+    }
+}
+fn mediumAfterRemove(st:ptr<function,MediumStack>,obj:u32)->u32 {
+    let n=(*st).n;
+    var i=n;
+    while(i>0u) {
+        i--;
+        if((*st).id[i]==obj) {
+            if(i+1u==n) {
+                if(n>=2u) {return (*st).id[n-2u];}
+                return none;
+            }
+            return (*st).id[n-1u];
+        }
+    }
+    return mediumTop(st);
+}
+fn mediumStep(st:ptr<function,MediumStack>,obj:u32,entering:bool)->u32 {
+    if(entering) {mediumPush(st,obj);} else {mediumRemove(st,obj);}
+    return mediumTop(st);
+}
+fn mediumIor(obj:u32,lambda:f32)->f32 {
+    let m=objects[obj];
+    if(m.optic.z>0. && lambda>0.) {return m.medium.w+m.optic.z*(1./sq(lambda)-1./sq(.5876));}
+    return m.medium.w;
+}
+fn mediumEta(st:ptr<function,MediumStack>,hitId:u32,ior:f32,entering:bool,lambda:f32)->f32 {
+    let cur=mediumTop(st);
+    if(entering) {
+        if(cur==none) {return 1./ior;}
+        let nFrom=mediumIor(cur,lambda);
+        return select(nFrom/ior,1.,nFrom==ior);
+    }
+    let outer=mediumAfterRemove(st,hitId);
+    if(outer==none) {return ior;}
+    if(cur!=none && cur==outer && cur!=hitId) {return 1.;}
+    let nTo=mediumIor(outer,lambda);
+    return select(ior/nTo,1.,ior==nTo);
+}

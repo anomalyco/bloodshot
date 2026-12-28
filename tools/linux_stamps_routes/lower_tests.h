@@ -226,5 +226,39 @@ static void run_stamp_lower_tests(void) {
         assert(strcmp(err.msg, "unexpected storage binding") == 0);
     }
 
+    // Helper `device (uchar4|half4) &` parameters lower to `abiPixels` indices
+    // and kernel call sites pass `uint(idx)` instead of an unpacked rvalue.
+    {
+        const char *src = PRE
+            "inline void write_px(device uchar4 &dst, float3 c) {\n"
+            "    float4 d = float4(dst.bgra) / 255.0f;\n"
+            "    dst = uchar4(float4(c + d.rgb, 1.0f));\n"
+            "}\n"
+            "kernel void k(device uchar4 *img [[buffer(0)]], constant BmCustomUni &u [[buffer(1)]], "
+            "uint2 gid [[thread_position_in_grid]]) {\n"
+            "    uint idx = gid.x;\n"
+            "    write_px(img[idx], float3(1.0f));\n"
+            "}\n";
+        BsStampPlan plan = {0};
+        BsErr err = {0};
+        assert(bs_stamp_plan(src, strlen(src), "k", "", 0, false, false, false, false, false, &plan, &err));
+        assert(plan.len == 1);
+        const char *hlsl = plan.items[0].hlsl;
+        assert(strstr(hlsl, "inline void write_px(uint dst, float3 c)") != NULL);
+        assert(strstr(hlsl, "abiRGBA(abiPixels[dst]).bgra") != NULL);
+        assert(strstr(hlsl, "abiPixels[dst]=abiPack(uint4(") != NULL);
+        assert(strstr(hlsl, "write_px(uint(idx), float3(1.0f));") != NULL);
+        bs_stamp_plan_free(&plan);
+
+        // Reject passing a non-destination argument to a device pixel reference.
+        const char *bad = PRE
+            "inline void write_px(device uchar4 &dst) { dst = uchar4(0); }\n"
+            "kernel void k(device uchar4 *img [[buffer(0)]], constant BmCustomUni &u [[buffer(1)]], "
+            "uint2 gid [[thread_position_in_grid]]) { uchar4 v = uchar4(0); write_px(v); }\n";
+        err = (BsErr){0};
+        assert(!bs_stamp_plan(bad, strlen(bad), "k", "", 0, false, false, false, false, false, &plan, &err));
+        assert(strcmp(err.msg, "device pixel reference requires destination subscript") == 0);
+    }
+
     #undef PRE
 }

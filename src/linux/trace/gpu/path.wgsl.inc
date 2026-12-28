@@ -41,13 +41,15 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
     var mask=1u;
     var start=0.;
     var inside=none;
+    var media=MediumStack();
+    var thinCross=0u;
     var lambda=0.;
     var caustic=false;
     var receiver=false;
     var fogPath=true;
     var fogDist=0.;
     var fogOp=0.;
-    let maxDepth=u32(cam.quality.y);
+    var maxDepth=u32(cam.quality.y);
     for(var depth=0u;depth<=maxDepth;depth++) {
         let terminal=depth==maxDepth;
         let key=depth*12u;
@@ -208,6 +210,12 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
         var frame=lens0.axes;
         if(depth>0u) {frame=basis(r.d);}
         var s=surface(hit,r,time,width,frame,depth==0u && mask==1u,depth<2u);
+        if(hasGlass && m.medium.w>1. && m.media.w==0. && !s.front && media.n>0u && media.id[media.n-1u]!=hit.id) {
+            inside=mediumStep(&media,hit.id,false);
+            if(thinCross<16u) {thinCross++;maxDepth++;}
+            r=Ray(offset(s.point,-s.geometric),r.d);
+            continue;
+        }
         if(m.medium.w<=1. && !(hasFiber && s.strand.y!=0.)) {
             let vn=validReflection(s.geometric,-r.d,s.axes[2]);
             s.axes=tangent(vn,s.axes[0],s.axes[1]);
@@ -241,7 +249,7 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
         // integrate.c. An unconditioned re-test can kill *all* dark paths.
         var residual=draw(n,key+11u);
         let clear=select(0.,m.lamp.w,hasGlass && m.medium.w>1.);
-        let glass=hasGlass && m.medium.w>1. && (inside!=none || residual<clear);
+        let glass=hasGlass && m.medium.w>1. && (clear>=1. || (!s.front && inside!=none) || mediumHas(&media,hit.id) || residual<clear);
         if(depth==0u) {
             sample.normalZ=vec4f(s.axes[2],sample.normalZ.w);
             var ga=s.base;
@@ -301,37 +309,60 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
                 }
                 ior+=m.optic.z*(1./sq(lambda)-1./sq(.5876));
             }
-            let eta=select(ior,1./ior,s.front);
-            let ci=saturate(-dot(s.axes[2],r.d));
-            let ct=sqrt(saturate(1.-eta*eta*(1.-ci*ci)));
-            let bare=dielectric(ci,eta,ct);
-            var rho=vec3f(bare);
-            if(ct>0. && m.film.x>0.) {rho=reflectance(hit.id,select(ct,ci,s.front));}
-            let f=(rho.x+rho.y+rho.z)/3.;
-            var d=reflect(r.d,s.axes[2]);
-            var chance=f;
-            if(ct>0. && inside==none && depth+1u<maxDepth && depth<4u) {
-                let q=offset(s.point,s.geometric);
-                let light=glint(Ray(q,d),time,n,depth,bounce,width,spread);
-                if(light.w!=0.) {
-                    sample.light+=weight*rho*light.xyz;
-                    chance=0.;
+            let eta=mediumEta(&media,hit.id,ior,s.front,lambda);
+            let trRough=select(0.,m.lamp.y,m.finish.w==0.);
+            var d=r.d;
+            var transmit=false;
+            var tir=false;
+            if(trRough>0.) {
+                let rd=roughDielectric(hit.id,s,r.d,eta,trRough,depth,
+                                       draw(n,key+8u),draw(n,key+9u),draw(n,key+7u));
+                if(!rd.ok) {break;}
+                weight*=rd.scale;
+                if(!(peak(weight)>0.)) {break;}
+                d=rd.dir;transmit=rd.transmit;tir=rd.tir;
+                if(transmit) {
+                    if(spectral) {var hero=vec3f(0);hero[band]=3.;weight*=hero;}
+                    inside=mediumStep(&media,hit.id,s.front);
+                    spread*=eta;caustic=true;
+                }
+                let trAlpha=max(1.e-4,trRough*trRough);
+                spread=max(spread,trAlpha);
+                if(fg>0.) {minAlpha=filterGlossyAlpha(minAlpha,trAlpha,fg);}
+            } else {
+                let ci=saturate(-dot(s.axes[2],r.d));
+                let ct=sqrt(saturate(1.-eta*eta*(1.-ci*ci)));
+                let bare=dielectric(ci,eta,ct);
+                var rho=vec3f(bare);
+                if(ct>0. && m.film.x>0.) {rho=reflectance(hit.id,select(ct,ci,s.front));}
+                let f=(rho.x+rho.y+rho.z)/3.;
+                d=reflect(r.d,s.axes[2]);
+                tir=!(ct>0.);
+                var chance=f;
+                if(ct>0. && inside==none && depth+1u<maxDepth && depth<4u) {
+                    let q=offset(s.point,s.geometric);
+                    let light=glint(Ray(q,d),time,n,depth,bounce,width,spread);
+                    if(light.w!=0.) {
+                        sample.light+=weight*rho*light.xyz;
+                        chance=0.;
+                    }
+                }
+                transmit=ct>0. && draw(n,key+7u)>=chance;
+                if(transmit) {
+                    weight*=(1.-rho)/(1.-chance);
+                    d=unit(eta*r.d+(eta*ci-ct)*s.axes[2]);
+                    if(spectral) {var hero=vec3f(0);hero[band]=3.;weight*=hero;}
+                    inside=mediumStep(&media,hit.id,s.front);
+                    spread*=eta;caustic=true;
+                } else if(ct>0.) {
+                    weight*=rho/chance;
                 }
             }
-            let transmit=ct>0. && draw(n,key+7u)>=chance;
             if(transmit) {
-                weight*=(1.-rho)/(1.-chance);
-                d=unit(eta*r.d+(eta*ci-ct)*s.axes[2]);
-                if(spectral) {
-                    var hero=vec3f(0);
-                    hero[band]=3.;
-                    weight*=hero;
-                }
-                inside=select(none,hit.id,s.front);
-                spread*=eta;caustic=true;
+                if(abs(eta-1.)<1.e-4 && thinCross<16u) {thinCross++;maxDepth++;}
             } else {
                 if(spectral) {lambda=0.;}
-                if(ct>0.) {weight*=rho/chance;receiver=false;}
+                if(!tir) {receiver=false;}
                 mask=bounce;
                 lastGloss=vec3f(1);
             }

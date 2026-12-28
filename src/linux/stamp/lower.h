@@ -470,10 +470,65 @@ static inline bool bs_lower_literals_and_types(const char *s, size_t n, BsBuf *o
   return true;
 }
 
-static inline bool bs_stamp_lower(const char *src, size_t len,
-                                  const char *out_name, const char *out_ty,
-                                  const char *snap_name, const char *snap_ty,
-                                  BsBuf *out, BsErr *err) {
+// Rewrite destination-pixel arguments `out[idx]` to `uint(idx)` at calls to
+// helpers whose `device (uchar4|half4) &` parameters were lowered to indices.
+static inline bool bs_lower_ref_calls(const char *s, size_t n, const char *out_name,
+                                      const BsMap *ref_fns, BsBuf *out, BsErr *err) {
+  size_t onl = strlen(out_name);
+  for (size_t i = 0; i < n;) {
+    if (!bs_is_word(s[i])) { bs_buf_push(out, s[i++]); continue; }
+    size_t we = bs_skip_word(s, n, i);
+    size_t lp = bs_skip_ws(s, n, we);
+    const BsMapEntry *fe = (lp < n && s[lp] == '(' && (i == 0 || s[i - 1] != '.'))
+                               ? bs_map_get(ref_fns, s + i, we - i)
+                               : NULL;
+    if (!fe) { bs_buf_add(out, s + i, we - i); i = we; continue; }
+    size_t rp = 0;
+    if (!bs_close_delim(s, n, lp, '(', ')', &rp, err)) return false;
+    uint32_t mask = (uint32_t)strtoul(fe->val, NULL, 10);
+    bs_buf_add(out, s + i, lp + 1 - i);
+    size_t a0 = lp + 1;
+    unsigned k = 0;
+    while (a0 <= rp) {
+      size_t a1 = a0;
+      int depth = 0;
+      while (a1 < rp) {
+        char c = s[a1];
+        if (c == '(' || c == '[' || c == '{') depth++;
+        else if ((c == ')' || c == ']' || c == '}') && depth > 0) depth--;
+        else if (c == ',' && depth == 0) break;
+        a1++;
+      }
+      if (k > 0) bs_buf_push(out, ',');
+      if (k < 32u && (mask & (1u << k))) {
+        size_t t0 = a0, t1 = a1;
+        bs_trim(s, &t0, &t1);
+        size_t bl = (t1 - t0 > onl && !memcmp(s + t0, out_name, onl) &&
+                     !bs_is_word(s[t0 + onl]))
+                        ? bs_skip_ws(s, t1, t0 + onl)
+                        : t1;
+        size_t br = 0;
+        if (bl >= t1 || s[bl] != '[' || !bs_close_delim(s, t1, bl, '[', ']', &br, err) ||
+            br + 1 != t1)
+          return bs_err_fmt(err, "device pixel reference requires destination subscript");
+        bs_buf_addf(out, "uint(%.*s)", (int)(br - (bl + 1)), s + bl + 1);
+      } else {
+        bs_buf_add(out, s + a0, a1 - a0);
+      }
+      if (a1 >= rp) break;
+      a0 = a1 + 1;
+      k++;
+    }
+    bs_buf_push(out, ')');
+    i = rp + 1;
+  }
+  return !out->oom || bs_err_oom(err);
+}
+
+static inline bool bs_stamp_lower_refs(const char *src, size_t len,
+                                       const char *out_name, const char *out_ty,
+                                       const char *snap_name, const char *snap_ty,
+                                       const BsMap *ref_fns, BsBuf *out, BsErr *err) {
   BsBuf a = {0}, b = {0};
   BsMap kinds = {0};
   bool ok = false;
@@ -489,6 +544,11 @@ static inline bool bs_stamp_lower(const char *src, size_t len,
     if (!bs_lower_output_writes(bs_buf_cstr(&a), a.len, out_name, &b, err)) goto done;
     bs_buf_swap(&a, &b);
     bs_buf_clear(&b);
+    if (ref_fns && ref_fns->len) {
+      if (!bs_lower_ref_calls(bs_buf_cstr(&a), a.len, out_name, ref_fns, &b, err)) goto done;
+      bs_buf_swap(&a, &b);
+      bs_buf_clear(&b);
+    }
     if (!bs_map_set(&kinds, out_name, strlen(out_name), "destination", 11)) {
       bs_err_oom(err);
       goto done;
@@ -503,6 +563,129 @@ done:
   bs_buf_free(&a);
   bs_buf_free(&b);
   bs_map_free(&kinds);
+  return ok;
+}
+
+static inline bool bs_stamp_lower(const char *src, size_t len,
+                                  const char *out_name, const char *out_ty,
+                                  const char *snap_name, const char *snap_ty,
+                                  BsBuf *out, BsErr *err) {
+  return bs_stamp_lower_refs(src, len, out_name, out_ty, snap_name, snap_ty, NULL, out, err);
+}
+
+static inline bool bs_match_device_ref_param(const char *s, size_t lo, size_t hi,
+                                             size_t *ns_out, size_t *ne_out,
+                                             const char **ty_out) {
+  bs_trim(s, &lo, &hi);
+  if (!bs_match_kw(s, hi, lo, "device")) return false;
+  size_t ts = bs_skip_ws(s, hi, lo + 6);
+  if (ts == lo + 6) return false;
+  size_t te = bs_skip_word(s, hi, ts);
+  const char *ty = bs_eq(s + ts, te - ts, "uchar4") ? "uchar4"
+                 : bs_eq(s + ts, te - ts, "half4") ? "half4" : NULL;
+  if (!ty) return false;
+  size_t amp = bs_skip_ws(s, hi, te);
+  if (amp >= hi || s[amp] != '&') return false;
+  size_t ns = bs_skip_ws(s, hi, amp + 1);
+  size_t ne = bs_skip_word(s, hi, ns);
+  if (ne == ns || bs_skip_ws(s, hi, ne) != hi) return false;
+  *ns_out = ns; *ne_out = ne; *ty_out = ty;
+  return true;
+}
+
+static inline bool bs_rewrite_ref_uses(const char *s, size_t n, const BsMap *refs,
+                                       bool allow_assign, BsBuf *out, BsErr *err) {
+  for (size_t i = 0; i < n;) {
+    if (!bs_is_word(s[i])) { bs_buf_push(out, s[i++]); continue; }
+    size_t we = bs_skip_word(s, n, i);
+    if ((i == 0 || s[i - 1] != '.') && bs_map_get(refs, s + i, we - i)) {
+      size_t eq = bs_skip_ws(s, n, we);
+      if (allow_assign && eq < n && s[eq] == '=' && (eq + 1 >= n || s[eq + 1] != '=')) {
+        size_t rs = bs_skip_ws(s, n, eq + 1);
+        size_t semi = rs;
+        while (semi < n && s[semi] != ';') semi++;
+        if (semi < n && semi > rs) {
+          bs_buf_addf(out, "abiPixels[%.*s]=abiPack(", (int)(we - i), s + i);
+          if (!bs_rewrite_ref_uses(s + rs, semi - rs, refs, false, out, err)) return false;
+          bs_buf_adds(out, ");");
+          i = semi + 1;
+          continue;
+        }
+      }
+      bs_buf_addf(out, "abiRGBA(abiPixels[%.*s])", (int)(we - i), s + i);
+      i = we;
+      continue;
+    }
+    bs_buf_add(out, s + i, we - i);
+    i = we;
+  }
+  return !out->oom || bs_err_oom(err);
+}
+
+// Lower helper `device (uchar4|half4) &p` parameters to `uint p` indices into
+// `abiPixels` so reads unpack via `abiRGBA` and writes pack via `abiPack`.
+static inline bool bs_lower_helper_refs(const char *s, size_t n, size_t lb,
+                                        BsMap *ref_fns, BsBuf *out, BsErr *err) {
+  size_t lp = 0;
+  while (lp < lb && s[lp] != '(') lp++;
+  size_t rp = lb;
+  while (rp > lp && s[rp - 1] != ')') rp--;
+  if (lp >= lb || rp <= lp) return bs_buf_add(out, s, n) || bs_err_oom(err);
+  rp--;
+  size_t fe = lp;
+  while (fe > 0 && bs_is_space(s[fe - 1])) fe--;
+  size_t fs = fe;
+  while (fs > 0 && bs_is_word(s[fs - 1])) fs--;
+
+  BsMap refs = {0};
+  BsBuf head = {0};
+  uint32_t mask = 0;
+  bool ok = false;
+  bs_buf_add(&head, s, lp + 1);
+  size_t p0 = lp + 1;
+  unsigned k = 0;
+  while (p0 <= rp) {
+    size_t p1 = p0;
+    int depth = 0;
+    while (p1 < rp) {
+      char c = s[p1];
+      if (c == '(' || c == '[' || c == '<') depth++;
+      else if ((c == ')' || c == ']' || c == '>') && depth > 0) depth--;
+      else if (c == ',' && depth == 0) break;
+      p1++;
+    }
+    if (k > 0) bs_buf_push(&head, ',');
+    size_t ns = 0, ne = 0;
+    const char *ty = NULL;
+    if (k < 32u && bs_match_device_ref_param(s, p0, p1, &ns, &ne, &ty)) {
+      if (!bs_map_set(&refs, s + ns, ne - ns, ty, strlen(ty))) { bs_err_oom(err); goto done; }
+      mask |= 1u << k;
+      bs_buf_addf(&head, "uint %.*s", (int)(ne - ns), s + ns);
+    } else {
+      bs_buf_add(&head, s + p0, p1 - p0);
+    }
+    if (p1 >= rp) break;
+    p0 = p1 + 1;
+    k++;
+  }
+  if (!mask) {
+    ok = bs_buf_add(out, s, n) || bs_err_oom(err);
+    goto done;
+  }
+  if (ref_fns && fe > fs) {
+    char mbuf[16];
+    int ml = snprintf(mbuf, sizeof mbuf, "%u", mask);
+    if (ml <= 0 || !bs_map_set(ref_fns, s + fs, fe - fs, mbuf, (size_t)ml)) {
+      bs_err_oom(err);
+      goto done;
+    }
+  }
+  bs_buf_add(&head, s + rp, lb + 1 - rp);
+  if (head.oom || !bs_buf_add(out, bs_buf_cstr(&head), head.len)) { bs_err_oom(err); goto done; }
+  ok = bs_rewrite_ref_uses(s + lb + 1, n - (lb + 1), &refs, true, out, err);
+done:
+  bs_buf_free(&head);
+  bs_map_free(&refs);
   return ok;
 }
 
@@ -531,7 +714,8 @@ static inline bool bs_match_helper_head(const char *s, size_t n, size_t pos, siz
   return true;
 }
 
-static inline bool bs_stamp_helpers(const char *s, size_t n, BsBuf *out, BsErr *err) {
+static inline bool bs_stamp_helpers_refs(const char *s, size_t n, BsMap *ref_fns,
+                                         BsBuf *out, BsErr *err) {
   size_t i = 0;
   for (size_t pos = 0; pos < n; pos++) {
     if (pos != 0 && s[pos - 1] != '\n') continue;
@@ -541,9 +725,17 @@ static inline bool bs_stamp_helpers(const char *s, size_t n, BsBuf *out, BsErr *
     if (!bs_stamp_lower(s + i, pos - i, NULL, NULL, NULL, NULL, out, err)) return false;
     size_t rb = 0;
     if (!bs_close_delim(s, n, lb, '{', '}', &rb, err)) return false;
-    if (!bs_stamp_lower(s + pos, rb + 1 - pos, NULL, NULL, NULL, NULL, out, err)) return false;
+    BsBuf rewritten = {0};
+    bool ok = bs_lower_helper_refs(s + pos, rb + 1 - pos, lb - pos, ref_fns, &rewritten, err) &&
+              bs_stamp_lower(bs_buf_cstr(&rewritten), rewritten.len, NULL, NULL, NULL, NULL, out, err);
+    bs_buf_free(&rewritten);
+    if (!ok) return false;
     i = rb + 1;
     pos = rb;
   }
   return bs_stamp_lower(s + i, n - i, NULL, NULL, NULL, NULL, out, err);
+}
+
+static inline bool bs_stamp_helpers(const char *s, size_t n, BsBuf *out, BsErr *err) {
+  return bs_stamp_helpers_refs(s, n, NULL, out, err);
 }
