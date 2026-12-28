@@ -33,6 +33,22 @@ License: **Apache License, Version 2.0** (reproduced verbatim below from the ups
 The analytic Henyey–Greenstein + Draine approximate Mie scattering phase function for water droplets (fog, clouds, and steam) in `src/mac/shaders/pathtrace_aether_trace_phase.metal.inc` (`ae_hg_draine_params`, `ae_eval_draine_norm`, `ae_sample_draine_cos`; also referenced in `src/mac/shaders/pathtrace_aether_sim.metal.inc`) is adapted from Jendersie and d'Eon (2023), SIGGRAPH 2023 Talks.
 License: **MIT License** (reproduced below).
 
+## AVBD Self-Contact Landing Brake and Adaptive Barrier Hardening (`src/sim/avbd/barrier.blood`, `src/sim/avbd/self_contact.blood`)
+
+The closed-form `C^1` landing-brake potential (`brake_energy`, `brake_deriv`, `brake_hess`), its critical-damping scaling, and the `u < 0.1` adaptive barrier hardening ratio (`barrier_deriv(u) / barrier_deriv(0.2)`) in `src/sim/avbd/barrier.blood` (invoked by `src/sim/avbd/self_contact.blood`) are adapted from `cloth/src/solver.cpp` in [`voyager-so/physika`](https://github.com/voyager-so/physika/tree/8afe8689e6494778b46c5f6d72001c03178362d1/cloth) (commit `8afe8689e6494778b46c5f6d72001c03178362d1`). Upstream `cloth/` is dual-licensed under `MIT OR Apache-2.0`; Bloodshot elects the **MIT License** (reproduced verbatim below from `cloth/LICENSE-MIT` at that commit):
+
+```text
+MIT License
+
+Copyright (c) 2026 Nullframe, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
 ---
 
 ## SIL Open Font License, Version 1.1
