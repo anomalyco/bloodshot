@@ -498,7 +498,7 @@ Defects are caught at the cheapest layer that can see them:
    0 `advice`; only `unwired_export` within the ratchet cap is allowed), and
    `tools/lexicon.blood --check` enforces banned suffixes, `.None` variants, zero `pub` items in
    `*_tests.blood`, plural test-file naming, no `foo/foo.blood`, and the studio folder-breadth cap
-   (`≤ 25` non-test `.blood` files per folder; `src/` max is 22, in `src/sim/fluid`).
+   (`≤ 25` non-test `.blood` files per folder; `src/` max is 23, in `src/sim/fluid`).
 6. **File sizes and hygiene:** engine `.blood` files under 750 non-test lines and 800 total;
    every `.c`, `.m`, and `.h` in `src/mac/`, `src/linux/`, `src/win/`, and `src/gpu/` at most 750
    lines; every non-vendor `src/**/*.inc` at most 750 lines; every `src/mac/*.m` and non-vendor
