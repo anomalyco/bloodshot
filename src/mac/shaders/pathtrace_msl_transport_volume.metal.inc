@@ -328,7 +328,10 @@ inline ray cross_null_medium(device const Object *objects,
 // Walk one heterogeneous-medium interval [t0, t0 + segLen] along `r`, adding
 // emission and (at most one) NEE sample, and scattering if delta tracking stops.
 // Returns 0 = transmitted, 1 = scattered (continue path loop), 2 = terminated (break).
-inline int eval_hetero_segment(
+// Keep the heterogeneous volume walk outside path()'s live state. Inlining it
+// can drop individual color channels across a whole SIMD group on Apple M5
+// (matching path() in pathtrace_msl_transport.metal.inc and coronal_radiance()).
+__attribute__((noinline)) int eval_hetero_segment(
     World scene, device const Object *objects, device const MapBank &bank, constant Camera &cam,
     constant TraceExtra &extra, Dome env, device const float *cdf, ThermalGrid hot, constant CryoSet &cold,
     uint medInst, device const HeteroMedium &hm, float t0, float segLen, float gone,
