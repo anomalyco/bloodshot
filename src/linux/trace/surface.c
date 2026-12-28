@@ -78,7 +78,9 @@ static bool eligible(const World *w,const Object *o) {
 }
 void pt_specialize(World *w) {
   pt_packs(w);
-  w->softboxes=w->light_count && !w->panes && !w->mediums && !w->dome && !w->fire && !haze(w->c);
+  bool clear_shadow=w->glass && !w->dispersion && w->c[BS_CAM_DENOISE_PASSES]>0 && w->c[BS_CAM_HISTORY_COUNT]==0 &&
+      w->c[BS_CAM_FIREFLY_LIMIT]>0 && w->c[BS_CAM_PHOTONS]==0 && w->c[BS_CAM_BOUNCES]>=4;
+  w->softboxes=w->light_count && !w->panes && !clear_shadow && !w->mediums && !w->dome && !w->fire && !haze(w->c);
   for (unsigned i=0;i<w->light_count;i++) {
     const Material *m=&w->objects[w->lights[i]].m;
     if (m->finish.w>2 || pt_lamp_ignore(m)) w->softboxes=false;
@@ -198,7 +200,8 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
     V g=dot(t->g,r.d)>0 ? -t->g : t->g;
     Axes ff=front ? t->front : t->back;
     const BsMatExt *fext=(o->ext && (o->ext->sheer || o->ext->fiber_tt)) ? o->ext : NULL;
-    return (Surface){ff,ff,r.o+r.d*h.t,t->a+h.u*t->ab+h.v*t->ac,
+    V local=t->a+h.u*t->ab+h.v*t->ac;
+    return (Surface){ff,ff,point(o->open,local),local,
       g,clip(m->base.xyz),m->emit.xyz,m->base.w,m->optic.y,0.f,m->emit.w,0,1.f,width,front,
       front ? t->front.z : t->back.z,{1,0},{0,0},0.f,0.f,0.f,rgb(1.f),m->finish.x,NULL,fext,{0}};
   }
@@ -214,7 +217,8 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
   if (o->canopy) t.st.y=.5f;
   V2 st=t.st+h.u*t.u+h.v*t.v;
   Axes f=tangent(n,t.tx,t.ty);
-  Surface s={f,f,r.o+r.d*h.t,t.a+h.u*t.ab+h.v*t.ac,g,m->base.xyz,m->emit.xyz,m->base.w,m->optic.y,0.f,m->emit.w,0,1.f,width,front,n,
+  V local=t.a+h.u*t.ab+h.v*t.ac;
+  Surface s={f,f,point(pose,local),local,g,m->base.xyz,m->emit.xyz,m->base.w,m->optic.y,0.f,m->emit.w,0,1.f,width,front,n,
       {1,0},{0,0},0.f,0.f,m->base.w,rgb(1.f),m->finish.x,NULL,NULL,{0}};
   Domain d={};
   float paint_dr=0.f,paint_dm=0.f;

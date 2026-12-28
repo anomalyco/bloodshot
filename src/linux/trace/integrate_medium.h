@@ -68,6 +68,14 @@ static inline bool pt_step_medium(
   return true;
 }
 
+typedef struct {
+  Ray r;
+  V weight;
+  float width;
+  uint32_t mask;
+  bool active;
+} PtGlassSplit;
+
 // Evaluate a thin-wall, rough (GGX VNDF), or smooth dielectric boundary.
 // Returns true to continue tracing `r`, or false to terminate the path.
 static inline bool pt_step_glass(
@@ -76,36 +84,59 @@ static inline bool pt_step_glass(
     unsigned *thin_cross,unsigned *limit,uint32_t bounce,float width,float fg,
     PtMediumStack *media,const Material **inside,Ray *r,V *weight,V *sum,
     float *lambda,float *spread,float *min_alpha,unsigned *mask,
-    V *last_gloss,bool *receiver,bool *caustic,float *pdf,
-    bool *guide_chain,bool *guide_skip,PtLightGroups *lg) {
+    V *last_gloss,bool *receiver,bool *caustic,float *pdf,float hit_t,float *last_dist,
+    bool *guide_chain,bool *guide_skip,PtLightGroups *lg,PtGlassSplit *gsplit) {
   const Material *m=&o->m;
   if (m->finish.w==BS_DRAW_INSTANCE && m->media.w>0) {
     float eta=1/eff_ior,ci=sat(fabsf(dot(r->d,s->frame.z))),ct_raw;
     float sw=m->surface.z;
     if (hit_eb&(1u<<BS_MAT_EXT_SPECULAR_WEIGHT))
       sw=pt_mask_apply1(w->maps,o->ext->slots[BS_MAT_EXT_SPECULAR_WEIGHT],sw,s->mask);
-    float R=fresnel(ci,eta,&ct_raw)*sat(sw),ct=hi(ct_raw,.1f);
+    float bare=fresnel(ci,eta,&ct_raw),ct=hi(ct_raw,.1f);
+    V R=(m->film.x>0 ? pt_film(m,ci) : rgb(bare))*sat(sw);
     V T=exp3(-m->medium.xyz*(m->media.w/ct));
-    V denom=vmax(rgb(1)-rgb(R*R)*(T*T),rgb(1.e-6f));
-    V r_slab=rgb(R)+rgb(sq(1-R)*R)*(T*T)/denom;
-    V t_slab=rgb(sq(1-R))*T/denom;
-    float p=peak(r_slab)<=0.f ? 0.f : bound(peak(r_slab)/hi(peak(r_slab)+peak(t_slab),1.e-6f),.05f,.95f);
-    bool transmit=draw(n,key+7)>=p;
+    V omR=rgb(1)-R;
+    V denom=vmax(rgb(1)-(R*R)*(T*T),rgb(1.e-6f));
+    V r_slab=R+(omR*omR*R)*(T*T)/denom;
+    V t_slab=(omR*omR)*T/denom;
+    V refl=reflect(r->d,s->frame.z),light;
+    bool skip_photon=*receiver && w->c[BS_CAM_PHOTONS]>0;
+    if (!*inside && !skip_photon && depth+1<*limit && depth<4 && peak(r_slab)>1.e-7f &&
+        pt_glint(w,(Ray){offset(s->p,s->geometric),refl},time,n,depth,bounce,width,*spread,&light,
+                 lg,lg ? *weight*r_slab : rgb(0))) {
+      *sum+=*weight*r_slab*light;
+      r_slab=rgb(0);
+    }
+    if (gsplit && !gsplit->active && !depth && depth+1<*limit && w->c[BS_CAM_SPLIT_GLASS]>0 &&
+        m->close_y.w==0 && peak(r_slab)>1.e-4f) {
+      *gsplit=(PtGlassSplit){{offset(s->p,s->geometric),refl},*weight*r_slab,width,bounce,true};
+      r_slab=rgb(0);
+    }
+    float rr=peak(r_slab),tt=peak(t_slab),rt=rr+tt;
+    if (rt<=1.e-12f) return false;
+    bool transmit=rr==0.f || (tt>0.f && draw(n,key+7)*rt>=rr);
     V d=r->d;
     if (transmit) {
-      *weight*=t_slab/(1-p);
-      *caustic=true;
+      *weight*=(t_slab/tt)*rt;
+      bool cs=(((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT)!=0u) ||
+              (w->glass && !w->dispersion && w->c[BS_CAM_DENOISE_PASSES]>0 &&
+               w->c[BS_CAM_HISTORY_COUNT]==0 && w->c[BS_CAM_FIREFLY_LIMIT]>0 &&
+               w->c[BS_CAM_PHOTONS]==0 && w->c[BS_CAM_BOUNCES]>=4 && m->optic.z==0);
+      if (cs && *pdf>0.f) *last_dist+=hit_t;
+      else { if (!cs) *caustic=true; *pdf=0; *last_dist=0.f; }
+      if (*thin_cross<16u) { ++(*thin_cross); ++(*limit); }
     } else {
-      *weight*=r_slab/p;
-      d=reflect(r->d,s->frame.z);
+      *weight*=(r_slab/rr)*rt;
+      d=refl;
       *mask=bounce;
       *last_gloss=rgb(1);
-      *receiver=false;
+      if (w->c[BS_CAM_PHOTONS]>0) *caustic=*caustic || *receiver;
+      else *receiver=false;
       if (*guide_chain) *guide_skip=true;
       *guide_chain=false;
+      *pdf=0; *last_dist=0.f;
     }
     *r=(Ray){offset(s->p,transmit ? -s->geometric : s->geometric),d};
-    *pdf=0;
     return true;
   }
   float ior=eff_ior;

@@ -209,7 +209,8 @@ fn surface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool,allowPom:boo
     let n=select(-surf.normal,surf.normal,front);
     let g=select(surf.g,-surf.g,dot(surf.g,r.d)>0.);
     let f=faceAxes(surf,n);
-    var s=Surface(r.o+r.d*h.t,f,f,g,m.base.xyz,m.emit.xyz,m.base.w,m.optic.y,m.emit.w,front,0.,1.,width,n,vec2f(1,0),vec2f(0));
+    let lp=(1.-q.x-q.y)*p+q.x*position(b,delta,time)+q.y*position(c,delta,time);
+    var s=Surface(pose0.origin+pose0.axis*lp,f,f,g,m.base.xyz,m.emit.xyz,m.base.w,m.optic.y,m.emit.w,front,0.,1.,width,n,vec2f(1,0),vec2f(0));
     let painted=hasPaint && (m.span&BS_SPAN_PAINT)!=0u;
     var domain:Domain;
     var source:vec3f;

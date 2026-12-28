@@ -179,6 +179,7 @@ static inline void triangles(const World *w,const Object *o,const Mesh *m,uint32
   Visit stack[TreeDepth+1];
   unsigned top=1;
   stack[0]=(Visit){0,root};
+  Shear sh=shear_ray(r);
   const float *v=m->posed ? m->posed : bank->vertices+8*span.start;
   while (top) {
     Visit job=stack[--top];
@@ -188,19 +189,11 @@ static inline void triangles(const World *w,const Object *o,const Mesh *m,uint32
     for (unsigned j=0;j<n->count;j++) {
       unsigned tri=tree->order[n->start+j];
       const uint32_t *ix=bank->indices+span.index+3*tri;
-      V a=vertex(v+8*ix[0],span.count,time);
-      V ab=vertex(v+8*ix[1],span.count,time)-a;
-      V ac=vertex(v+8*ix[2],span.count,time)-a;
-      V p=cross(r.d,ac),q=r.o-a;
-      float det=dot(ab,p);
-      if (fabsf(det)<1.e-28f) continue;
-      float inv=1/det,u=dot(q,p)*inv;
-      if (u<0 || u>1) continue;
-      V k=cross(q,ab);
-      float b=dot(r.d,k)*inv;
-      if (b<0 || u+b>1) continue;
-      float t=dot(ac,k)*inv;
-      if (!(t>start && t<=h->t)) continue;
+      V v0=vertex(v+8*ix[0],span.count,time);
+      V v1=vertex(v+8*ix[1],span.count,time);
+      V v2=vertex(v+8*ix[2],span.count,time);
+      float t,u,b;
+      if (!tri_hit_wt(sh,v0,v1,v2,start,h->t,&t,&u,&b)) continue;
       if (t==h->t && (id>h->id || (id==h->id && tri>=h->tri))) continue;
       if (abind!=0.f && !alpha_covered(w,o,v,ix,id,tri,u,b,abind,rkey)) continue;
       *h=(Hit){t,u,b,id,tri};

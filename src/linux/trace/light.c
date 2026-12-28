@@ -422,10 +422,10 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
       if (++trans_hits>8) return rgb(0);
       float f0=sq((m->medium.w-1)/(m->medium.w+1));
       if (m->media.w>0) {
-        float R=f0*sat(m->surface.z);
+        V R=(m->film.x>0 ? pt_film(m,1.f) : rgb(f0))*sat(m->surface.z);
         V T=exp3(-m->medium.xyz*m->media.w);
-        float omR=1-R;
-        tau*=(rgb(omR*omR)*T/vmax(rgb(1)-rgb(R*R)*(T*T),rgb(1.e-6f)))*m->lamp.w;
+        V omR=rgb(1)-R;
+        tau*=((omR*omR)*T/vmax(rgb(1)-(R*R)*(T*T),rgb(1.e-6f)))*m->lamp.w;
       } else {
         Surface sf=pt_surface(w,h,(Ray){p,d},time,0,(Axes){0},false,false);
         float omc=1-sat(fabsf(dot(d,sf.geometric)));
@@ -459,12 +459,11 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
       float f0=sq((m->medium.w-1)/(m->medium.w+1));
       if (m->finish.w==BS_DRAW_INSTANCE && m->media.w>0) {
         if (m->lamp.w<=0) return rgb(0);
-        // Normal-incidence two-interface Fabry-Perot slab, matching Metal visibility()
-        // and Linux integrate.c's bare-dielectric thin-wall model (Linux CPU lacks thin-film AR).
-        float R=f0*sat(m->surface.z);
+        // Normal-incidence two-interface Fabry-Perot slab, matching Metal visibility().
+        V R=(m->film.x>0 ? pt_film(m,1.f) : rgb(f0))*sat(m->surface.z);
         V T=exp3(-m->medium.xyz*m->media.w);
-        float omR=1-R;
-        tau*=(rgb(omR*omR)*T/vmax(rgb(1)-rgb(R*R)*(T*T),rgb(1.e-6f)))*m->lamp.w;
+        V omR=rgb(1)-R;
+        tau*=((omR*omR)*T/vmax(rgb(1)-(R*R)*(T*T),rgb(1.e-6f)))*m->lamp.w;
       } else {
         tau*=1-f0;
         bool front=pt_surface(w,h,(Ray){p,d},time,0,(Axes){0},false,false).front;

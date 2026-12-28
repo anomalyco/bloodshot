@@ -14,18 +14,67 @@ static inline Slabs slabs(Ray r,float start) {
   V inv=1.f/((vabs(r.d)>1.e-30f) ? r.d : rgb(1.e-30f));
   return (Slabs){r.o,inv,start};
 }
+// Conservative slab exit factor (1 + 2*gamma(3), Ize 2013) so rounding at
+// large ray distances never drops a box containing a hit triangle.
+static const float SlabGuard=1.0000004f;
 static inline float entry(Slabs r,const Node *n,float end) {
   V a=(load3(n->x)-r.o)*r.inv, b=(load3(n->y)-r.o)*r.inv;
   float near=hi(r.start,peak(vmin(a,b)));
   float far=lo(end,-peak(-vmax(a,b)));
-  return near<=far ? near : INFINITY;
+  return near<=far*SlabGuard ? near : INFINITY;
+}
+
+// Woop, Benthin & Wald (2013) watertight ray-triangle shear frame. Canonical
+// endpoint ordering keeps shared edges strictly antisymmetric even under FMA,
+// with a double-precision fallback on exact float32 cancellation.
+typedef struct {
+  V o;
+  unsigned kx,ky,kz;
+  float sx,sy,sz;
+} Shear;
+static inline Shear shear_ray(Ray r) {
+  V ad=vabs(r.d);
+  unsigned kz=(ad.x>=ad.y && ad.x>=ad.z) ? 0u : (ad.y>=ad.z ? 1u : 2u);
+  unsigned kx=kz==2u ? 0u : kz+1u,ky=kx==2u ? 0u : kx+1u;
+  float dz=r.d[kz];
+  if (dz<0.f) { unsigned tmp=kx; kx=ky; ky=tmp; }
+  float sz=dz!=0.f ? 1.f/dz : 0.f;
+  return (Shear){r.o,kx,ky,kz,r.d[kx]*sz,r.d[ky]*sz,sz};
+}
+static inline float wt_edge(float px,float py,float qx,float qy) {
+  // Guard identical endpoints: FMA contraction of x*y - y*x can be nonzero.
+  if (px==qx && py==qy) return 0.f;
+  bool flip=(px>qx) || (px==qx && py>qy);
+  float ax=flip ? qx : px,ay=flip ? qy : py,bx=flip ? px : qx,by=flip ? py : qy;
+  float e=ax*by-ay*bx;
+  if (e==0.f)
+    e=(float)((double)ax*(double)by-(double)ay*(double)bx);
+  return flip ? -e : e;
+}
+static inline bool tri_hit_wt(Shear sh,V v0,V v1,V v2,float start,float tmax,
+                              float *t_out,float *u_out,float *v_out) {
+  if (!(sh.sz!=0.f && isfinite(sh.sz))) return false;
+  V a=v0-sh.o,b=v1-sh.o,c=v2-sh.o;
+  float ax=a[sh.kx]-sh.sx*a[sh.kz],ay=a[sh.ky]-sh.sy*a[sh.kz];
+  float bx=b[sh.kx]-sh.sx*b[sh.kz],by=b[sh.ky]-sh.sy*b[sh.kz];
+  float cx=c[sh.kx]-sh.sx*c[sh.kz],cy=c[sh.ky]-sh.sy*c[sh.kz];
+  float u0=wt_edge(cx,cy,bx,by);
+  float u1=wt_edge(ax,ay,cx,cy);
+  float u2=wt_edge(bx,by,ax,ay);
+  if ((u0<0.f || u1<0.f || u2<0.f) && (u0>0.f || u1>0.f || u2>0.f)) return false;
+  float det=u0+u1+u2;
+  if (det==0.f) return false;
+  float t=(u0*(sh.sz*a[sh.kz])+u1*(sh.sz*b[sh.kz])+u2*(sh.sz*c[sh.kz]))/det;
+  if (!(t>start && t<=tmax)) return false;
+  *t_out=t; *u_out=u1/det; *v_out=u2/det;
+  return true;
 }
 
 typedef struct { V4 x,y,z; } Vx4;
 typedef int I4 __attribute__((ext_vector_type(4)));
 typedef bool Bits4 __attribute__((ext_vector_type(4)));
 typedef struct {
-  Vx4 a,ab,ac;
+  Vx4 a,b,c;
   uint32_t tri[4];
 } Set;
 typedef struct { unsigned first,count; } Child;
@@ -63,10 +112,9 @@ static Child pack(Packed *p,const Tree *tree,const Bank *bank,Span span,unsigned
         unsigned id=tree->order[n->start+j],lane=j%4;
         const uint32_t *ix=bank->indices+span.index+3*id;
         Set *s=p->leaf+first+j/4;
-        V a=load3(v+8*ix[0]);
-        put(&s->a,lane,a);
-        put(&s->ab,lane,load3(v+8*ix[1])-a);
-        put(&s->ac,lane,load3(v+8*ix[2])-a);
+        put(&s->a,lane,load3(v+8*ix[0]));
+        put(&s->b,lane,load3(v+8*ix[1]));
+        put(&s->c,lane,load3(v+8*ix[2]));
         s->tri[lane]=id;
       }
     }
@@ -133,31 +181,46 @@ void pt_packs(World *w) {
 static inline unsigned mask4(I4 valid) {
   return __builtin_bit_cast(unsigned char,__builtin_convertvector(valid,Bits4))&15;
 }
-static inline Vx4 replicate(V v) { return (Vx4){(V4)v.x,(V4)v.y,(V4)v.z}; }
-static inline Vx4 cross4(Vx4 a,Vx4 b) {
-  return (Vx4){a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x};
+static inline V4 axis4(Vx4 v,unsigned k) { return k==0u ? v.x : (k==1u ? v.y : v.z); }
+static inline V4 wt_edge4(V4 px,V4 py,V4 qx,V4 qy) {
+  // Guard identical endpoints (including inactive zeroed lanes): FMA
+  // contraction of x*y - y*x yields a nonzero rounding residual.
+  I4 diff=(px!=qx)|(py!=qy);
+  I4 flip=(px>qx)|((px==qx)&(py>qy));
+  V4 ax=flip ? qx : px,ay=flip ? qy : py,bx=flip ? px : qx,by=flip ? py : qy;
+  V4 e=ax*by-ay*bx;
+  unsigned z=mask4((e==0.f)&diff);
+  while (z) {
+    unsigned i=__builtin_ctz(z);
+    z&=z-1;
+    e[i]=(float)((double)ax[i]*(double)by[i]-(double)ay[i]*(double)bx[i]);
+  }
+  return diff ? (flip ? -e : e) : (V4)0.f;
 }
-static inline V4 dot4(Vx4 a,Vx4 b) {
-  V4 x=a.x*b.x,y=a.y*b.y,z=a.z*b.z;
-  return x+y+z;
-}
-static inline bool four(const Set *s,unsigned n,Ray r,float start,
+static inline bool four(const Set *s,unsigned n,Shear sh,float start,
                         unsigned id,Hit *h,bool any) {
-  Vx4 d=replicate(r.d);
+  if (!(sh.sz!=0.f && isfinite(sh.sz))) return false;
+  float ox=sh.o[sh.kx],oy=sh.o[sh.ky],oz=sh.o[sh.kz];
   for (unsigned j=0;j<n;j++,s++) {
-    Vx4 z=cross4(d,s->ac),q={r.o.x-s->a.x,r.o.y-s->a.y,r.o.z-s->a.z};
-    V4 det=dot4(s->ab,z);
-    I4 valid=__builtin_elementwise_abs(det)>=1.e-28f;
-    V4 inv=1/(valid ? det : (V4)1),u=dot4(q,z)*inv;
-    Vx4 k=cross4(q,s->ab);
-    V4 b=dot4(d,k)*inv,t=dot4(s->ac,k)*inv;
-    valid&=(u>=0)&(b>=0)&(u+b<=1)&(t>start)&(t<=h->t);
+    V4 az=axis4(s->a,sh.kz)-oz,bz=axis4(s->b,sh.kz)-oz,cz=axis4(s->c,sh.kz)-oz;
+    V4 ax=(axis4(s->a,sh.kx)-ox)-sh.sx*az,ay=(axis4(s->a,sh.ky)-oy)-sh.sy*az;
+    V4 bx=(axis4(s->b,sh.kx)-ox)-sh.sx*bz,by=(axis4(s->b,sh.ky)-oy)-sh.sy*bz;
+    V4 cx=(axis4(s->c,sh.kx)-ox)-sh.sx*cz,cy=(axis4(s->c,sh.ky)-oy)-sh.sy*cz;
+    V4 u0=wt_edge4(cx,cy,bx,by);
+    V4 u1=wt_edge4(ax,ay,cx,cy);
+    V4 u2=wt_edge4(bx,by,ax,ay);
+    V4 det=u0+u1+u2;
+    I4 valid=(((u0>=0.f)&(u1>=0.f)&(u2>=0.f))|((u0<=0.f)&(u1<=0.f)&(u2<=0.f)))&(det!=0.f);
+    if (!mask4(valid)) continue;
+    V4 denom=valid ? det : (V4)1.f;
+    V4 t=(u0*(sh.sz*az)+u1*(sh.sz*bz)+u2*(sh.sz*cz))/denom;
+    valid&=(t>start)&(t<=h->t);
     unsigned lanes=mask4(valid);
     while (lanes) {
       unsigned i=__builtin_ctz(lanes),tri=s->tri[i];
       lanes&=lanes-1;
       if (t[i]>h->t || (t[i]==h->t && (id>h->id || (id==h->id && tri>=h->tri)))) continue;
-      *h=(Hit){t[i],u[i],b[i],id,tri};
+      *h=(Hit){t[i],u1[i]/denom[i],u2[i]/denom[i],id,tri};
       if (any) return true;
     }
   }
@@ -186,7 +249,7 @@ static inline unsigned push4(const Tree *tree,const Quad *q,Job *jobs,unsigned n
   Vx4 a=slabs4(q->min,s),b=slabs4(q->max,s);
   V4 t=near4(a,b,s.start);
   V4 end=-near4((Vx4){-a.x,-a.y,-a.z},(Vx4){-b.x,-b.y,-b.z},-limit);
-  unsigned lanes=mask4(t<=end)&q->mask;
+  unsigned lanes=mask4(t<=end*SlabGuard)&q->mask;
   if (!(lanes&(lanes-1))) {
     if (lanes) {
       unsigned i=__builtin_ctz(lanes);
@@ -213,6 +276,7 @@ static inline unsigned push4(const Tree *tree,const Quad *q,Job *jobs,unsigned n
 }
 static inline void walk4(const Tree *tree,const Packed *p,Ray r,Slabs s,
                          unsigned id,Hit *h,bool any) {
+  Shear sh=shear_ray(r);
   Job jobs[QuadDepth];
   unsigned n=1;
   jobs[0]=(Job){p->root,s.start};
@@ -221,7 +285,7 @@ static inline void walk4(const Tree *tree,const Packed *p,Ray r,Slabs s,
     if (job.entry>h->t) continue;
     Child l=job.link;
     if (l.count) {
-      if (four(p->leaf+l.first,l.count,r,s.start,id,h,any)) return;
+      if (four(p->leaf+l.first,l.count,sh,s.start,id,h,any)) return;
       continue;
     }
     n=push4(tree,p->nodes+l.first,jobs,n,s,h->t);

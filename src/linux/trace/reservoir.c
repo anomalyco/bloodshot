@@ -93,9 +93,11 @@ V pt_reuse(const Exposure *e,unsigned pixel,const Surface *s,const Lobes *l,floa
   // Give a fixed guide field finite total influence as SPP rises, without
   // consulting radiance, the selected light or any future sample budget.
   float round=n.sample/e->fields;
-  float reuse=1/(1+sq(hi(0,round-1)*.5f));
+  float decay=1/(1+sq(hi(0,round-1)*.5f));
   // Deterministic cutoff independent of radiance/samples: preserves unbiasedness.
-  if (reuse<1.e-4f) extras=0;
+  if (decay<1.e-4f) extras=0;
+  // Weight seeded reservoirs by their candidate count M against the M=1 fresh draw.
+  float reuse=decay*w->c[BS_CAM_DI_CANDIDATES];
   unsigned code=extras ? support(s,l) : 0;
   float count=0,extra=0;
   for (unsigned j=0;j<=extras;j++) {

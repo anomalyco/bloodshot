@@ -57,7 +57,18 @@ static inline __attribute__((always_inline)) V path(
   PtMedPath mp={&r,&mask,&weight,&sum,&width,&spread,&min_alpha,&last_gloss,&pdf,&last_dist,
                 &fire_share,&last_lt_pos,&last_lt_n,&receiver,&caustic,&fog_path,&guide_chain,
                 &med_scatters,&limit,&fog_op,eye,lg,0.f,false};
-  for (unsigned depth=0;depth<=limit;depth++) {
+  PtGlassSplit gsplit={0};
+  for (unsigned branch=0;branch<2;branch++) {
+  if (branch) {
+    if (simple || !gsplit.active) break;
+    r=gsplit.r; weight=gsplit.weight; mask=gsplit.mask; width=gsplit.width;
+    spread=2*lens.slope/e->height; min_alpha=0; pdf=0; lambda=0; start=0;
+    last_gloss=rgb(1); fire_share=rgb(1); last_dist=0.f; fog_dist=0.f; fog_op=0.f;
+    inside=NULL; media=(PtMediumStack){0}; thin_cross=0; sheer_skip=0; med_scatters=0;
+    receiver=false; caustic=false; fog_path=false; guide_chain=false;
+    limit=(unsigned)c[BS_CAM_BOUNCES]; n.seed^=0x5bd1e995u;
+  }
+  for (unsigned depth=branch;depth<=limit;depth++) {
     bool terminal=depth==limit;
     unsigned key=depth*BounceDims;
     Hit h=pt_hit(w,r,time,mask,start,FLT_MAX);
@@ -106,7 +117,7 @@ static inline __attribute__((always_inline)) V path(
     if (first_surf) {
       if (g->id!=PaneImage) g->id=h.id;
       g->z=(sheer_z+h.t)*dot(r.d,lens.fwd);
-    } else if (depth==sheer_skip+1) g->second=h.t;
+    } else if (!branch && depth==sheer_skip+1) g->second=h.t;
     if (inside) {
       int32_t top=(!simple && w->mediums) ? pt_medium_top(&media) : -1;
       const BsMedium3D *hm=top>=0 ? pt_medium_of_obj(w,&w->objects[top]) : NULL;
@@ -302,7 +313,8 @@ static inline __attribute__((always_inline)) V path(
       bool guide_skip=false;
       if (!pt_step_glass(w,o,&s,h.id,hit_prio,hit_eb,eff_ior,time,n,key,depth,&thin_cross,&limit,bounce,
                          width,fg,&media,&inside,&r,&weight,&sum,&lambda,&spread,&min_alpha,
-                         &mask,&last_gloss,&receiver,&caustic,&pdf,&guide_chain,&guide_skip,lg))
+                         &mask,&last_gloss,&receiver,&caustic,&pdf,h.t,&last_dist,&guide_chain,&guide_skip,lg,
+                         (!simple && !branch) ? &gsplit : NULL))
         break;
       if (guide_skip) g->id=PaneImage;
       continue;
@@ -411,6 +423,7 @@ static inline __attribute__((always_inline)) V path(
       r=(Ray){pt_fiber_origin(&s,d),d};
       start=pt_fiber_exit(w,&s,m,r,time,FLT_MAX,mask);
     } else r=(Ray){offset(s.p,back ? -s.geometric : s.geometric),d};
+  }
   }
   if (split) {
     V d=diff+(sum-sum_after_0)*diff_part;
