@@ -1,0 +1,360 @@
+/// `--audio-copy` validation, stream probing, and FFmpeg remux helpers for `--render`.
+namespace bloodshot
+
+/// Validates `--audio-copy` flag combinations and checks that the source file exists before rendering.
+priv fn validate_audio_copy(
+    audio_copy: Option<str>,
+    no_audio: bool,
+    audio_out: Option<str>,
+    has_render: bool,
+) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let .Some(path) = audio_copy else { return .None }
+    if no_audio {
+        fail err(ErrorKind.Cli, "--audio-copy cannot be combined with --no-audio")
+    }
+    if audio_out is .Some(_) {
+        fail err(ErrorKind.Cli, "--audio-copy cannot be combined with --audio-out")
+    }
+    if !has_render {
+        fail err(ErrorKind.Cli, "--audio-copy requires --render")
+    }
+    if path.len() == 0 {
+        fail err(ErrorKind.Cli, "--audio-copy requires a non-empty file path")
+    }
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Cli, "--audio-copy: cannot access '$path'")
+    }
+    if !exists {
+        fail err(ErrorKind.Cli, "--audio-copy: file not found: '$path'")
+    }
+    .Some(path.clone())
+}
+
+/// Returns a sibling temporary path preserving the container extension for `--audio-copy` staging.
+priv fn audio_copy_stage_path(path: str, fmt: Format, role: str) -> str {
+    let ext = match fmt {
+        Format.Mp4H264 | Format.Mp4Hevc | Format.Mp4Hevc10 | Format.Mp4Av1 => ".mp4"
+        Format.MovProRes4444 | Format.MovLosslessRgb | Format.MovLosslessRgb16 => ".mov"
+        Format.WebmVp9 => ".webm"
+        Format.Gif => ".gif"
+    }
+    "$path.bloodshot-$role-tmp$ext"
+}
+
+priv struct MediaStreamProbe {
+    priv has_stream: bool
+    priv codec_name: Option<str>
+    priv sample_rate: Option<u64>
+    priv duration_ns: Option<u64>
+    priv packets: Option<u64>
+}
+
+/// Parses an `ffprobe` decimal-seconds duration into nanoseconds, ignoring `N/A` and invalid values.
+priv fn parse_probe_duration_ns(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "N/A" { return .None }
+    let secs = std.num.parse_f64(trimmed) ?? -1.0
+    if !(secs >= 0.0 && std.f64.is_finite(secs) && secs < 10_000_000_000.0) { return .None }
+    .Some((secs * 1_000_000_000.0 + 0.5).to_u64())
+}
+
+/// Parses `ffprobe -of default` output for one selected stream, falling back to `format.duration`
+/// when a container (such as WebM/MKV) omits `stream.duration`.
+priv fn parse_media_probe_output(text: str) -> MediaStreamProbe {
+    let has_stream = false
+    let in_stream = false
+    let in_format = false
+    let codec_name: Option<str> = .None
+    let sample_rate: Option<u64> = .None
+    let stream_dur: Option<u64> = .None
+    let format_dur: Option<u64> = .None
+    let packets: Option<u64> = .None
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln == "[STREAM]" {
+            in_stream = true
+            in_format = false
+            continue
+        }
+        if ln == "[FORMAT]" {
+            in_stream = false
+            in_format = true
+            continue
+        }
+        if ln == "[/STREAM]" || ln == "[/FORMAT]" {
+            in_stream = false
+            in_format = false
+            continue
+        }
+        if in_stream && ln.starts_with("codec_type=") {
+            has_stream = true
+        } else if in_stream && ln.starts_with("codec_name=") {
+            let raw_codec = ln[11..ln.len()].trim()
+            if !raw_codec.is_empty() && raw_codec != "N/A" {
+                codec_name = .Some(raw_codec)
+            }
+        } else if in_stream && ln.starts_with("sample_rate=") {
+            let raw_sr = ln[12..ln.len()].trim()
+            sample_rate = try { Option.Some(std.num.parse_u64(raw_sr)?) } catch {
+                std.Overflow { .. } | std.Malformed { .. } => Option.None
+            }
+        } else if in_stream && ln.starts_with("duration=") {
+            stream_dur = parse_probe_duration_ns(ln[9..ln.len()].clone())
+        } else if in_stream && ln.starts_with("nb_read_packets=") {
+            let raw_pkts = ln[16..ln.len()].clone()
+            packets = try { Option.Some(std.num.parse_u64(raw_pkts)?) } catch {
+                std.Overflow { .. } | std.Malformed { .. } => Option.None
+            }
+        } else if in_format && ln.starts_with("duration=") {
+            format_dur = parse_probe_duration_ns(ln[9..ln.len()].clone())
+        }
+    }
+    let duration_ns: Option<u64> = if stream_dur is .Some(sd) && sd > 0 {
+        .Some(sd)
+    } else if format_dur is .Some(fd) && fd > 0 {
+        .Some(fd)
+    } else {
+        stream_dur
+    }
+    MediaStreamProbe { has_stream, codec_name, sample_rate, duration_ns, packets }
+}
+
+/// Probes one stream (`v:0` or `a:0`) via `ffprobe`; returns `.None` if `ffprobe` is unavailable or fails.
+priv fn probe_media_stream(
+    path: str,
+    selector: str,
+    count_packets: bool,
+) -> Option<MediaStreamProbe> needs { std.sys.Process } {
+    let cmd = std.sys.command("ffprobe")
+    let args: Vec<str> = ["-v", "error", "-select_streams", selector.clone()]
+    if count_packets {
+        args.push("-count_packets")
+        args.push("-show_entries")
+        args.push("stream=codec_type,codec_name,sample_rate,duration,nb_read_packets:format=duration")
+    } else {
+        args.push("-show_entries")
+        args.push("stream=codec_type,codec_name,sample_rate,duration:format=duration")
+    }
+    args.push("-of"); args.push("default")
+    args.push(path.clone())
+    cmd.args = args
+    cmd.stdout = std.sys.Stream.Capture {}
+    cmd.stderr = std.sys.Stream.Capture {}
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) { return .None }
+    .Some(parse_media_probe_output(ran.stdout))
+}
+
+/// Whether `codec` is an uncompressed interleaved PCM codec that FFmpeg can losslessly
+/// re-packetize on exact sample boundaries (excluding framed/planar/decode-only variants).
+priv fn is_uncompressed_pcm_codec(codec: str) -> bool {
+    match codec {
+        "pcm_s8" | "pcm_u8"
+        | "pcm_s16le" | "pcm_s16be" | "pcm_u16le" | "pcm_u16be"
+        | "pcm_s24le" | "pcm_s24be" | "pcm_u24le" | "pcm_u24be"
+        | "pcm_s32le" | "pcm_s32be" | "pcm_u32le" | "pcm_u32be"
+        | "pcm_s64le" | "pcm_s64be"
+        | "pcm_f32le" | "pcm_f32be" | "pcm_f64le" | "pcm_f64be"
+        | "pcm_alaw" | "pcm_mulaw" => true
+        _ => false
+    }
+}
+
+/// Returns the duration cap to place on the audio input when remaining audio exceeds the video
+/// duration (or when audio duration is unknown), leaving shorter or equal audio untouched.
+priv fn audio_copy_limit_ns(
+    video_dur_ns: Option<u64>,
+    audio_dur_ns: Option<u64>,
+    audio_skip_ns: u64,
+) -> Option<u64> {
+    let .Some(vdur) = video_dur_ns else { return .None }
+    if vdur == 0 { return .None }
+    if audio_dur_ns is .Some(adur) {
+        let remaining = if adur > audio_skip_ns { adur - audio_skip_ns } else { 0u64 }
+        if remaining <= vdur { return .None }
+    }
+    .Some(vdur)
+}
+
+/// Verifies that the remuxed file retains a video stream with all packets from `video_path`.
+priv fn verify_remuxed_video(
+    mux_tmp: str,
+    out_path: str,
+    expected: Option<MediaStreamProbe>,
+) needs { std.sys.Process } fails { Error } {
+    let .Some(src) = expected else { return }
+    if !src.has_stream { return }
+    let .Some(dst) = probe_media_stream(mux_tmp, "v:0", true) else {
+        fail err(ErrorKind.Encode, "ffmpeg --audio-copy remux could not be probed for '$out_path'")
+    }
+    if !dst.has_stream {
+        fail err(ErrorKind.Encode, "ffmpeg --audio-copy remux produced no video stream for '$out_path'")
+    }
+    if src.packets is .Some(want) && want > 0 {
+        let got = dst.packets ?? 0u64
+        if got < want {
+            fail err(ErrorKind.Encode, "ffmpeg --audio-copy remux dropped video packets ($got of $want) for '$out_path'")
+        }
+    }
+}
+
+/// Emits a single stderr warning when a compressed stream-copied audio track overhangs the
+/// target video duration by more than 1 ms because stream copy stops on a packet boundary.
+priv fn warn_audio_copy_overhang(
+    mux_tmp: str,
+    limit_ns: u64,
+    audio_codec: Option<str>,
+) needs { std.sys.Process, std.sys.Stdio } {
+    let .Some(dst) = probe_media_stream(mux_tmp, "a:0", false) else { return }
+    let .Some(remuxed_ns) = dst.duration_ns else { return }
+    if remuxed_ns <= limit_ns + 1_000_000u64 { return }
+    let over_ms_x10 = (remuxed_ns - limit_ns + 50_000u64) / 100_000u64
+    let label = match audio_codec {
+        .Some(name) => name.clone()
+        .None => "compressed"
+    }
+    std.sys.Stdio.eprintln(
+        "warning: --audio-copy: $label stream copy stops on a packet boundary; audio is ${over_ms_x10 / 10}.${over_ms_x10 % 10} ms longer than video",
+    )
+}
+
+/// Builds the sample-exact `atrim` / `asetpts` filter for losslessly trimming uncompressed PCM.
+priv fn build_pcm_trim_filter(limit_ns: Option<u64>, sample_rate: Option<u64>) -> str {
+    let .Some(ns) = limit_ns else { return "asetpts=PTS-STARTPTS" }
+    if sample_rate is .Some(sr) && sr > 0 && sr <= 10_000_000u64 {
+        let samples = audio.ns_to_frame(ns, sr.to_u32())
+        return "atrim=end_sample=$samples,asetpts=PTS-STARTPTS"
+    }
+    "atrim=end=${format_ns_sec(ns)},asetpts=PTS-STARTPTS"
+}
+
+/// Builds the FFmpeg remux command attaching `audio_path` to `video_path`.
+/// Never passes `-shortest` so shorter audio never truncates or drops rendered video frames.
+/// Compressed streams (and untrimmed PCM) stay on `-c copy`; trimmed uncompressed PCM is
+/// re-packetized losslessly with `-c:v copy -c:a <codec>` and `atrim` so trailing demuxer
+/// packets (for example 4,096-sample WAV reads) cannot leak audio past `--to`.
+priv fn build_audio_copy_cmd(
+    video_path: str,
+    audio_path: str,
+    out_path: str,
+    fmt: Format,
+    audio_skip_ns: u64,
+    audio_limit_ns: Option<u64>,
+    audio_codec: Option<str>,
+    audio_sample_rate: Option<u64>,
+) -> std.sys.Command {
+    let limit_ns: Option<u64> = if audio_limit_ns is .Some(ns) && ns > 0 { .Some(ns) } else { .None }
+    let trimming = audio_skip_ns > 0 || limit_ns is .Some(_)
+    let pcm_codec: Option<str> = match audio_codec {
+        .Some(name) => if trimming && is_uncompressed_pcm_codec(name) { .Some(name.clone()) } else { .None }
+        .None => .None
+    }
+    let cmd = std.sys.command("ffmpeg")
+    let args: Vec<str> = [
+        "-nostdin", "-y", "-loglevel", "error",
+        "-i", video_path.clone(),
+    ]
+    if audio_skip_ns > 0 {
+        args.push("-ss")
+        args.push(format_ns_sec(audio_skip_ns))
+    }
+    // Omit input -t when re-packetizing PCM: atrim terminates immediately at the exact sample
+    // boundary and avoids rounding down a sample on the demuxer side.
+    if pcm_codec is .None && limit_ns is .Some(ns) {
+        args.push("-t")
+        args.push(format_ns_sec(ns))
+    }
+    args.push("-i"); args.push(audio_path.clone())
+    args.push("-map"); args.push("0:v:0")
+    args.push("-map"); args.push("1:a:0")
+    if pcm_codec is .Some(codec) {
+        args.push("-c:v"); args.push("copy")
+        args.push("-af"); args.push(build_pcm_trim_filter(limit_ns, audio_sample_rate))
+        args.push("-c:a"); args.push(codec)
+    } else {
+        args.push("-c"); args.push("copy")
+    }
+    if !(fmt is Format.WebmVp9 | Format.Gif) {
+        args.push("-movflags"); args.push("+faststart")
+    }
+    args.push(out_path.clone())
+    cmd.args = args
+    cmd.stdout = std.sys.Stream.Null {}
+    cmd.stderr = std.sys.Stream.Capture {}
+    cmd
+}
+
+/// Stream-copies `video_path` (0:v:0) and `audio_path` (1:a:0) into a sibling temp file
+/// (losslessly re-packetizing trimmed uncompressed PCM to exact sample boundaries), verifies
+/// the video stream survived intact, atomically renames it over `out_path`, and removes the
+/// staged `video_path` (and any leftover temp mux file) on either outcome.
+priv fn mux_audio_copy(
+    video_path: str,
+    audio_path: str,
+    out_path: str,
+    fmt: Format,
+    audio_skip_ns: u64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+    defer { std.sys.Fs.remove(video_path) ?? () }
+    if fmt is Format.Gif {
+        fail err(ErrorKind.Cli, "--audio-copy is not supported for GIF output")
+    }
+    let video_probe = probe_media_stream(video_path, "v:0", true)
+    let audio_probe = probe_media_stream(audio_path, "a:0", false)
+    let audio_dur_ns: Option<u64> = .None
+    let audio_codec: Option<str> = .None
+    let audio_sample_rate: Option<u64> = .None
+    if audio_probe is .Some(ap) {
+        if !ap.has_stream {
+            fail err(ErrorKind.Encode, "--audio-copy: '$audio_path' has no audio stream")
+        }
+        if audio_skip_ns > 0 && ap.duration_ns is .Some(adur) && audio_skip_ns >= adur {
+            let end_s = format_ns_sec(adur)
+            let skip_s = format_ns_sec(audio_skip_ns)
+            fail err(
+                ErrorKind.Encode,
+                "--audio-copy: '$audio_path' ends at ${end_s}s, at or before start offset ${skip_s}s (no audio remains to copy)",
+            )
+        }
+        audio_dur_ns = ap.duration_ns
+        audio_codec = match ap.codec_name {
+            .Some(name) => .Some(name.clone())
+            .None => .None
+        }
+        audio_sample_rate = ap.sample_rate
+    }
+    let video_dur_ns: Option<u64> = if video_probe is .Some(vp) { vp.duration_ns } else { .None }
+    let audio_limit_ns = audio_copy_limit_ns(video_dur_ns, audio_dur_ns, audio_skip_ns)
+    let is_pcm = match audio_codec {
+        .Some(name) => is_uncompressed_pcm_codec(name)
+        .None => false
+    }
+    let mux_tmp = audio_copy_stage_path(out_path, fmt, "mux")
+    defer { std.sys.Fs.remove(mux_tmp) ?? () }
+    let cmd = build_audio_copy_cmd(
+        video_path, audio_path, mux_tmp, fmt, audio_skip_ns, audio_limit_ns,
+        audio_codec, audio_sample_rate,
+    )
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => {
+            fail err(ErrorKind.Encode, "failed to run ffmpeg for --audio-copy on '$out_path'")
+        }
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) {
+        let tail = ffmpeg_stderr_tail(ran.stderr)
+        let detail = if tail.len() > 0 { ": $tail" } else { "" }
+        fail err(ErrorKind.Encode, "ffmpeg --audio-copy remux failed for '$out_path'$detail")
+    }
+    verify_remuxed_video(mux_tmp, out_path, video_probe)?
+    if !is_pcm && audio_limit_ns is .Some(limit_ns) && limit_ns > 0 {
+        warn_audio_copy_overhang(mux_tmp, limit_ns, audio_codec)
+    }
+    try { std.sys.Fs.rename(mux_tmp, out_path)? } catch {
+        std.sys.IoError { .. } => {
+            fail err(ErrorKind.Io, "failed to rename '$mux_tmp' -> '$out_path'")
+        }
+    }
+}
