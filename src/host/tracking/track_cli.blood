@@ -23,7 +23,7 @@ priv struct TrackCli {
     wall: Option<str>
     @cli.Command(long: "mask", help: "Local v1 JSON file of include and subtract polygons in source pixels")
     mask: Option<str>
-    @cli.Command(long: "recover", help: "Homography only: verify against the reference and require two consecutive matches to recover")
+    @cli.Command(long: "recover", help: "Homography only: verify against the reference and require two consecutive matches to recover (min ROI max(96, 22*ceil(max(W,H)/256)) px per side; 330x330 at 4K)")
     recover: bool
     @cli.Command(long: "adaptive", help: "Homography only: follow a textured surface with alternate reference frames")
     adaptive: bool
@@ -89,10 +89,95 @@ priv fn track_model(name: str) -> TrackModel fails { Error } {
     fail err(ErrorKind.Cli, "invalid_model")
 }
 
-priv fn track_roi(raw: str) -> TrackRegion fails { Error } {
-    if raw.contains("@") { fail err(ErrorKind.Cli, "invalid_roi") }
+priv struct TrackCliError {
+    kind: ErrorKind
+    code: str
+    message: Option<str> = .None
+    min_width: Option<u64> = .None
+    min_height: Option<u64> = .None
+}
+
+priv fn record_track_error(mut failure: Option<TrackCliError>, move te: TrackCliError) -> Error {
+    let out = err(te.kind, te.code)
+    failure = .Some(move te)
+    out
+}
+
+priv fn format_track_error(e: TrackCliError) -> str {
+    let out = "{\"error\":${std.json.encode(e.code)}"
+    if e.message is .Some(msg) { out.push(",\"message\":${std.json.encode(msg)}") }
+    if e.min_width is .Some(mw) { out.push(",\"min_width\":$mw") }
+    if e.min_height is .Some(mh) { out.push(",\"min_height\":$mh") }
+    out.push("}\n")
+    out
+}
+
+priv fn track_min_roi_error(label: str, roi: TrackRegion, min_side: u64, w: u64, h: u64) -> TrackCliError {
+    TrackCliError {
+        kind: .Cli
+        code: "invalid_roi"
+        message: .Some("$label requires ROI at least ${min_side}x${min_side} px for ${w}x${h} frame (got ${roi.width}x${roi.height})")
+        min_width: .Some(min_side)
+        min_height: .Some(min_side)
+    }
+}
+
+priv fn validate_track_roi(opts: TrackCli, roi: TrackRegion, mode: TrackMode, w: u64, h: u64) -> Option<TrackCliError> {
+    if !roi.fits(w, h) {
+        let msg = if roi.width == 0 || roi.height == 0 {
+            "ROI ${roi.width}x${roi.height} must have positive width and height for ${w}x${h} frame"
+        } else {
+            "ROI ${roi.x},${roi.y},${roi.width},${roi.height} extends outside ${w}x${h} frame"
+        }
+        return .Some(TrackCliError { kind: .Cli, code: "roi_out_of_bounds", message: .Some(msg) })
+    }
+    if opts.adaptive {
+        if roi.width < 64 || roi.height < 64 {
+            return .Some(track_min_roi_error("--adaptive", roi, 64, w, h))
+        }
+        if w < 96 || h < 96 || w * h > 16_777_216 {
+            return .Some(TrackCliError { kind: .Io, code: "unsupported_dimensions" })
+        }
+    }
+    if opts.recover {
+        let min_roi = recovery_min_roi(w, h)
+        if roi.width < min_roi || roi.height < min_roi {
+            return .Some(track_min_roi_error("--recover", roi, min_roi, w, h))
+        }
+    }
+    if mode is .Surface { axis, wall } {
+        if w * h > 16_777_216 {
+            return .Some(TrackCliError { kind: .Io, code: "unsupported_dimensions" })
+        }
+        // Surface spans end on a pixel center, unlike a half-open search box.
+        let span = if wall.is_some() { axis - 1 } else { 128u64 }
+        if roi.width < span || roi.height < span {
+            return .Some(track_min_roi_error("--model ${opts.model}", roi, span, w, h))
+        }
+        if roi.x + roi.width >= w || roi.y + roi.height >= h {
+            let msg = "--model ${opts.model} requires ROI corner (${roi.x + roi.width},${roi.y + roi.height}) inside ${w}x${h} frame pixel centers"
+            return .Some(TrackCliError { kind: .Cli, code: "roi_out_of_bounds", message: .Some(msg) })
+        }
+    }
+    .None
+}
+
+priv fn track_roi(raw: str, mut failure: Option<TrackCliError>) -> TrackRegion fails { Error } {
+    if raw.contains("@") {
+        fail record_track_error(mut failure, TrackCliError {
+            kind: .Cli, code: "invalid_roi",
+            message: .Some("ROI must be x,y,w,h without an @time suffix"),
+        })
+    }
     let crop = try { parse_crop_spec(raw, "0", Fps(1u32))? } catch {
-        Error { .. } => fail err(ErrorKind.Cli, "invalid_roi")
+        Error { detail, .. } => {
+            let msg = if detail.contains("requires w > 0 and h > 0") {
+                "ROI width and height must be greater than 0"
+            } else {
+                "ROI must be four non-negative integers x,y,w,h with positive width and height"
+            }
+            fail record_track_error(mut failure, TrackCliError { kind: .Cli, code: "invalid_roi", message: .Some(msg) })
+        }
     }
     TrackRegion { x: crop.x, y: crop.y, width: crop.width, height: crop.height }
 }
@@ -337,24 +422,12 @@ pub fn TrackReader.next_frame(mut reader: TrackReader, w: u64, h: u64, mut gray:
 }
 
 priv fn track_stream(
-    mut reader: TrackReader, opts: TrackCli, roi: TrackRegion, mode: TrackMode
+    mut reader: TrackReader, opts: TrackCli, roi: TrackRegion, mode: TrackMode,
+    mut failure: Option<TrackCliError>,
 ) -> str needs { std.os.Libc, std.sys.Fs, Host } fails { Error } {
     let (w, h) = track_header(mut reader)?
-    if !roi.fits(w, h) { fail err(ErrorKind.Cli, "roi_out_of_bounds") }
-    if opts.adaptive {
-        if roi.width < 64 || roi.height < 64 { fail err(ErrorKind.Cli, "invalid_roi") }
-        if w < 96 || h < 96 || w * h > 16_777_216 { fail err(ErrorKind.Io, "unsupported_dimensions") }
-    }
-    if opts.recover {
-        let min_roi = recovery_min_roi(w, h)
-        if roi.width < min_roi || roi.height < min_roi { fail err(ErrorKind.Cli, "invalid_roi") }
-    }
-    if mode is .Surface { axis, wall } {
-        if w * h > 16_777_216 { fail err(ErrorKind.Io, "unsupported_dimensions") }
-        // Surface spans end on a pixel center, unlike a half-open search box.
-        let span = if wall.is_some() { axis - 1 } else { 128u64 }
-        if roi.width < span || roi.height < span { fail err(ErrorKind.Cli, "invalid_roi") }
-        if roi.x + roi.width >= w || roi.y + roi.height >= h { fail err(ErrorKind.Cli, "roi_out_of_bounds") }
+    if validate_track_roi(opts, roi, mode, w, h) is .Some(te) {
+        fail record_track_error(mut failure, move te)
     }
     let hero = opts.reference ?? opts.start
     let count = hero - opts.start
@@ -421,21 +494,21 @@ priv fn track_anchors(mut reader: TrackReader, opts: TrackCli, roi: TrackRegion,
 
 /// Publish only after EOF and a clean exit. On early rejection, abort and reap
 /// the child even if it is still blocked writing a large frame to the pipe.
-priv fn track_clip(opts: TrackCli) -> str needs { Host, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.ProcSys } fails { Error } {
+priv fn track_clip(opts: TrackCli, mut failure: Option<TrackCliError>) -> str needs { Host, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.ProcSys } fails { Error } {
     if opts.start >= opts.end || opts.end > 2_147_483_647 || opts.end - opts.start > 100_000 {
         fail err(ErrorKind.Cli, "invalid_range")
     }
     let hero = opts.reference ?? opts.start
     if hero < opts.start || hero >= opts.end { fail err(ErrorKind.Cli, "invalid_reference") }
     if hero - opts.start > 256 { fail err(ErrorKind.Cli, "reference_budget_exceeded") }
-    let roi = track_roi(opts.roi)?
+    let roi = track_roi(opts.roi, mut failure)?
     let mode = track_mode(opts)?
     let path = track_local_file(opts.input)?
     if std.os.target_os() == 2u8 {
         let opened = Host.track_open(path, opts.start, opts.end)
         if opened == 0 { fail err(ErrorKind.Io, "ffmpeg_unavailable") }
         let stream = TrackReader { fd: -1 }
-        let parsed = try track_stream(mut stream, opts, roi, mode)
+        let parsed = try track_stream(mut stream, opts, roi, mode, mut failure)
         let complete = Host.track_close(if stream.eof { 1u64 } else { 0u64 })
         match parsed {
             Result.Err(e) => fail e
@@ -456,7 +529,7 @@ priv fn track_clip(opts: TrackCli) -> str needs { Host, std.sys.Fs, std.sys.Proc
     }
     std.sys.close_raw(pair.write)
     let reader = TrackReader { fd: pair.read }
-    let result = try track_stream(mut reader, opts, roi, mode)
+    let result = try track_stream(mut reader, opts, roi, mode, mut failure)
     std.sys.close_raw(pair.read)
     if reader.eof {
         let output = try { child.close()? } catch {
@@ -491,11 +564,16 @@ pub fn run_track_cli_args(args: Vec<str>) -> u8 needs { Host, std.sys.Fs, std.sy
             code
         }
         Result.Ok(opts) => {
-            let result = try track_clip(opts)
+            let failure: Option<TrackCliError> = .None
+            let result = try track_clip(opts, mut failure)
             match result {
                 Result.Ok(json) => if bloodshot.write_stdout(json) { 0u8 } else { 1u8 }
                 Result.Err(e) => {
-                    let _ = bloodshot.write_stdout("{\"error\":${std.json.encode(e.detail)}}\n")
+                    let line = match failure {
+                        .Some(te) if te.code == e.detail => format_track_error(te)
+                        _ => "{\"error\":${std.json.encode(e.detail)}}\n"
+                    }
+                    let _ = bloodshot.write_stdout(line)
                     if e.kind is .Cli { 2u8 } else { 1u8 }
                 }
             }
@@ -562,20 +640,70 @@ test "track: --recover rejects ROIs below its minimum size with invalid_roi" {
             wall: .None, mask: .None, recover: true, adaptive: false,
         }
         let mode = TrackMode.Anchor { model: .Homography }
+        let f_small: Option<TrackCliError> = .None
         let r_small = track_fixture(b"P5\n320 240\n255\n")?
-        let small = try track_stream(mut r_small, opts, TrackRegion { x: 0, y: 0, width: 95, height: 95 }, mode)
+        let small = try track_stream(mut r_small, opts, TrackRegion { x: 0, y: 0, width: 95, height: 95 }, mode, mut f_small)
         track_fixture_close(r_small.fd)
         assert small.err() is .Some(e) && e.detail == "invalid_roi"
+        assert f_small is .Some(te) && te.min_width is .Some(96) && te.min_height is .Some(96)
 
+        let f_hd: Option<TrackCliError> = .None
         let r_hd = track_fixture(b"P5\n1920 1080\n255\n")?
-        let hd = try track_stream(mut r_hd, opts, TrackRegion { x: 0, y: 0, width: 175, height: 175 }, mode)
+        let hd = try track_stream(mut r_hd, opts, TrackRegion { x: 0, y: 0, width: 175, height: 175 }, mode, mut f_hd)
         track_fixture_close(r_hd.fd)
         assert hd.err() is .Some(e) && e.detail == "invalid_roi"
+        assert f_hd is .Some(te) && te.min_width is .Some(176) && te.min_height is .Some(176)
+
+        let f_uhd: Option<TrackCliError> = .None
+        let r_uhd = track_fixture(b"P5\n3840 2160\n255\n")?
+        let uhd = try track_stream(mut r_uhd, opts, TrackRegion { x: 1240, y: 1430, width: 525, height: 215 }, mode, mut f_uhd)
+        track_fixture_close(r_uhd.fd)
+        assert uhd.err() is .Some(e) && e.detail == "invalid_roi"
+        let .Some(uhd_err) = f_uhd else { assert false; return }
+        let uhd_json = format_track_error(uhd_err)
+        assert uhd_json == "{\"error\":\"invalid_roi\",\"message\":\"--recover requires ROI at least 330x330 px for 3840x2160 frame (got 525x215)\",\"min_width\":330,\"min_height\":330}\n"
 
         // Exactly at the minimum (96x96 on 128x128) passes the ROI gate and reaches pixel reading.
+        let f_ok: Option<TrackCliError> = .None
         let r_ok = track_fixture(b"P5\n128 128\n255\n")?
-        let ok = try track_stream(mut r_ok, opts, TrackRegion { x: 0, y: 0, width: 96, height: 96 }, mode)
+        let ok = try track_stream(mut r_ok, opts, TrackRegion { x: 0, y: 0, width: 96, height: 96 }, mode, mut f_ok)
         track_fixture_close(r_ok.fd)
         assert ok.err() is .Some(e) && e.detail == "short_frame"
     }
+}
+
+test "track: ROI validation reports clear reasons while keeping error codes stable" {
+    let base = TrackCli {
+        input: "clip.mp4", start: 0, end: 2, reference: .None,
+        roi: "0,0,10,10", model: "homography", grid: .None,
+        wall: .None, mask: .None, recover: false, adaptive: true,
+    }
+    let anchor = TrackMode.Anchor { model: .Homography }
+    let adapt = validate_track_roi(base, TrackRegion { x: 0, y: 0, width: 63, height: 80 }, anchor, 320, 240)
+    assert adapt is .Some(te) && te.code == "invalid_roi" && te.min_width is .Some(64) && te.min_height is .Some(64)
+
+    let oob = validate_track_roi(base, TrackRegion { x: 300, y: 0, width: 64, height: 64 }, anchor, 320, 240)
+    assert oob is .Some(te) && te.code == "roi_out_of_bounds" && te.message is .Some(m) && m.contains("320x240")
+
+    let surf_opts = TrackCli { model: "surface", adaptive: false, ..base }
+    let surf = validate_track_roi(surf_opts, TrackRegion { x: 0, y: 0, width: 100, height: 128 }, .Surface { axis: 9, wall: .None }, 320, 240)
+    assert surf is .Some(te) && te.code == "invalid_roi" && te.min_width is .Some(128) && te.min_height is .Some(128)
+
+    let surf_edge = validate_track_roi(surf_opts, TrackRegion { x: 192, y: 0, width: 128, height: 128 }, .Surface { axis: 9, wall: .None }, 320, 240)
+    assert surf_edge is .Some(te) && te.code == "roi_out_of_bounds" && te.message is .Some(m) && m.contains("pixel centers")
+
+    let f_zero: Option<TrackCliError> = .None
+    let zero = try track_roi("10,20,0,50", mut f_zero)
+    assert zero.err() is .Some(e) && e.detail == "invalid_roi"
+    assert f_zero is .Some(te) && te.message is .Some(m) && m.contains("greater than 0")
+
+    let f_at: Option<TrackCliError> = .None
+    let at_res = try track_roi("10,20,30,40@1s", mut f_at)
+    assert at_res.err() is .Some(e) && e.detail == "invalid_roi"
+    assert f_at is .Some(te) && te.message is .Some(m) && m.contains("@time")
+
+    let f_bad: Option<TrackCliError> = .None
+    let bad = try track_roi("10,20,30", mut f_bad)
+    assert bad.err() is .Some(e) && e.detail == "invalid_roi"
+    assert f_bad is .Some(te) && te.message is .Some(m) && m.contains("x,y,w,h")
 }
