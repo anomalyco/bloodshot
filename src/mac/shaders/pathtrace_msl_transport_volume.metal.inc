@@ -65,29 +65,6 @@ inline float3 fiber_guide_normal(constant Camera &cam, float time, float3 dir, f
 }
 // Distance haze over the eye's straight line, `gone` metres of it already behind the ray and `ahead`
 // to go: taken out of the light still to come, added to what the eye already has.
-inline float3 fog_horizon_sky(constant Camera &cam, Dome env, device const float *cdf, float3 dir) {
-    float3 hd=float3(dir.x,max(dir.y,0.f),dir.z);
-    float hl=length(hd);
-    hd=hl>1e-6f ? hd/hl : float3(0.f,1.f,0.f);
-    float3 sky=sky_radiance(cam,hd);
-    if (!has_dome || cam.env.w==0) return sky;
-    if (dir.y<0.f && hl>1e-6f) {
-        float sp=min(-dir.y*1.8f,0.36f);
-        if (sp>=1e-4f) {
-            // Smooth HDRI horizon azimuthally below y=0 so cloud edges do not extrude as vertical curtains.
-            const float wt[5]={0.06f,0.24f,0.40f,0.24f,0.06f};
-            float step=sp*0.5f;
-            float3 acc=float3(0.f);
-            for (int i=0;i<5;++i) {
-                float a=float(i-2)*step, ca=cos(a), sa=sin(a);
-                float3 rd=float3(hd.x*ca-hd.z*sa,0.f,hd.x*sa+hd.z*ca);
-                acc+=wt[i]*env_miss(env,cdf,cam,rd,0.f);
-            }
-            return sky+acc;
-        }
-    }
-    return sky+env_miss(env,cdf,cam,hd,0.f);
-}
 void veil(constant TraceExtra &extra,device const Object *objects,uint lights,ray r,float gone,float ahead,bool seen,
           thread float3 &weight,thread Light &result,thread EyeSample &eye,thread PrimaryRay &eyeRay,
           float priorDist,thread float &fogOp,bool eyeSeg,thread LightGroups *lg,

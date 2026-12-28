@@ -205,7 +205,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
 #endif
                 (write_volume && primary && !surfDepth) ? &eye.volume : nullptr,
                 write_primary && primary && !surfDepth ? &eyeRay.transmission : nullptr,
-                (has_local_light && extra.fog0.x>0.f) ? &extra : nullptr,hazy ? aired : fogDist,fogOp);
+                (has_local_light && extra.fog0.x>0.f) ? &extra : nullptr,hazy ? aired : fogDist,fogOp,env,cdf);
             if (write_light_groups) lg_add(lg,0u,(result.glossy+glint)-prevPane);
             if (!wasRefl && reflectedPane) { last_gloss=float3(1.f); guideChain=false; }
 #if !BS_SURFACE_ONLY

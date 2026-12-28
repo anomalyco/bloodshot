@@ -539,7 +539,8 @@ void mist_segment(device const Object *objects,float2 fields,ray r,float end,flo
                   thread float3 &weight,thread float3 &volume,
                   constant float4 *excl=nullptr,uint exclCount=0u,
                   constant TraceExtra *fogExtra=nullptr,uint lightCount=0u,
-                  float fogDist=0.f,float fogOp=0.f) {
+                  float fogDist=0.f,float fogOp=0.f,
+                  float3 skyHaze=float3(0.f),float skyBlend=0.f) {
     float3 tau=0, source=0;
     for (uint j=0;j<uint(fields.y);++j) {
         device const Object &o=objects[uint(fields.x)+j];
@@ -550,7 +551,7 @@ void mist_segment(device const Object *objects,float2 fields,ray r,float end,flo
         // front-fog, mist, and back-fog compositing without double-counting fog.
         if (fogExtra && fogExtra->fog0.x>0.f && peak(optical)>0.f) {
             float fop=0.f;
-            float3 fin=analytic_fog(*fogExtra,objects,lightCount,r.origin,r.direction,tMid,fop,fogDist,fogOp);
+            float3 fin=analytic_fog(*fogExtra,objects,lightCount,r.origin,r.direction,tMid,fop,fogDist,fogOp,skyHaze,skyBlend);
             if (fop>0.f) src=mix(src,fin,fop);
         }
         tau+=optical;

@@ -144,6 +144,32 @@ struct PaneSplit {
     bool rough;
 };
 
+float3 sky_radiance(constant Camera &cam, float3 dir);
+float3 env_miss(texture2d<half,access::sample> image, device const float *cdf, constant Camera &cam, float3 d, float pdf);
+inline float3 fog_horizon_sky(constant Camera &cam, texture2d<half,access::sample> env, device const float *cdf, float3 dir) {
+    float3 hd=float3(dir.x,max(dir.y,0.f),dir.z);
+    float hl=length(hd);
+    hd=hl>1e-6f ? hd/hl : float3(0.f,1.f,0.f);
+    float3 sky=sky_radiance(cam,hd);
+    if (!has_dome || cam.env.w==0) return sky;
+    if (dir.y<0.f && hl>1e-6f) {
+        float sp=min(-dir.y*1.8f,0.36f);
+        if (sp>=1e-4f) {
+            // Smooth HDRI horizon azimuthally below y=0 so cloud edges do not extrude as vertical curtains.
+            const float wt[5]={0.06f,0.24f,0.40f,0.24f,0.06f};
+            float step=sp*0.5f;
+            float3 acc=float3(0.f);
+            for (int i=0;i<5;++i) {
+                float a=float(i-2)*step, ca=cos(a), sa=sin(a);
+                float3 rd=float3(hd.x*ca-hd.z*sa,0.f,hd.x*sa+hd.z*ca);
+                acc+=wt[i]*env_miss(env,cdf,cam,rd,0.f);
+            }
+            return sky+acc;
+        }
+    }
+    return sky+env_miss(env,cdf,cam,hd,0.f);
+}
+
 void pass_panes(World scene,device const Object *objects,TieTable order,thread ray &r,thread PathHit &hit,
                 uint depth,thread uint &mask,float time,Net net,uint seed,uint s,thread float3 &weight,thread float &pdf,
                 device const MapBank &bank,constant Camera &cam,
@@ -157,19 +183,22 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
                 thread PaneSplit *splits,thread uint &splitCount,thread float4 *volHit = nullptr,
                 thread AeMemo *memo = nullptr,thread float3 *eyeVolume = nullptr,
                 thread float *transmission = nullptr,
-                constant TraceExtra *fogExtra = nullptr,float fogDist = 0.f,float fogOp = 0.f) {
+                constant TraceExtra *fogExtra = nullptr,float fogDist = 0.f,float fogOp = 0.f,
+                texture2d<half,access::sample> env = {},device const float *cdf = nullptr) {
     float walked=0;
     [[unroll(1)]] for (uint i=0;i<32;++i) {
         float end=hit.instance_id==~0u ? INFINITY : hit.distance;
         float3 before=volume;
         if (has_local_light && fields.y>0 && (!depth || (depth==1 && pdf==0))) {
             float u=nested(net.c,seed+0x391b31u+i*7177u,s).x;
+            float sb=(fogExtra && fogExtra->fog0.x>0.f) ? fogExtra->fog3.y : 0.f;
+            float3 sh=sb>0.f ? fog_horizon_sky(cam,env,cdf,r.direction) : float3(0.f);
 #if !BS_SURFACE_ONLY
             mist_segment(objects,fields,r,end,time,u,weight,volume,aether.excl,uint(aether.gndRad.w),
-                         fogExtra,uint(cam.limits.y),fogDist+walked,fogOp);
+                         fogExtra,uint(cam.limits.y),fogDist+walked,fogOp,sh,sb);
 #else
             mist_segment(objects,fields,r,end,time,u,weight,volume,nullptr,0u,
-                         fogExtra,uint(cam.limits.y),fogDist+walked,fogOp);
+                         fogExtra,uint(cam.limits.y),fogDist+walked,fogOp,sh,sb);
 #endif
         }
         bool atPane = hit.instance_id!=~0u && objects[hit.instance_id].finish.w==-4.f;
