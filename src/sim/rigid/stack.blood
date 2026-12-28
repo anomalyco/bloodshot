@@ -1,0 +1,282 @@
+/// Adaptive stack-depth velocity iteration budget, thin-sheet iteration floor,
+/// and surface-speed convergence early-out for `RigidWorld`.
+///
+/// Reuses `RigidScratch` buffers so warm substeps perform zero heap allocations.
+///
+/// Attribution (MIT License elected from dual `MIT OR Apache-2.0`):
+/// The `layers^2 * min(1, dt * sqrt(|g| / (0.001 * h)))` stack budget, the
+/// `|dv|^2 + r^2 * |dw|^2 <= (0.0005 * |g| * dt)^2` surface-speed convergence
+/// criterion, and the thin-sheet 20-iteration floor (`max_extent > 50 * inner`)
+/// are adapted from `voyager-so/physika` (`engine/solvers/rigid/stack.h` and
+/// `engine/solvers/rigid/iterations.h`, commit `8afe8689e6494778b46c5f6d72001c03178362d1`).
+///
+/// MIT License — Copyright (c) 2026 Nullframe, Inc.
+/// Permission is hereby granted, free of charge, to any person obtaining a copy
+/// of this software and associated documentation files (the "Software"), to deal
+/// in the Software without restriction, including without limitation the rights
+/// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+/// copies of the Software, and to permit persons to whom the Software is
+/// furnished to do so, subject to the following conditions: the above copyright
+/// notice and this permission notice shall be included in all copies or
+/// substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS",
+/// WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+/// TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+/// NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+/// FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+/// TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR
+/// THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+namespace bloodshot
+
+priv const MAX_ADAPTIVE_VEL_ITERS: u32 = 96u32
+priv const THIN_SHEET_VEL_ITERS: u32 = 20u32
+priv const THIN_SHEET_RATIO: f32 = 50.0f32
+priv const MIN_STACK_BOOST_LAYERS: u32 = 4u32
+priv const MAX_SUPPORT_PASSES: u64 = 64u64
+priv const SUPPORT_NORMAL_COS: f32 = 0.5f32
+priv const CONVERGENCE_GRAVITY_FRAC: f32 = 0.0005f32
+priv const GRAVITY_ACTIVE_EPS: f32 = 1.0e-6f32
+
+@inline
+priv fn is_awake_dynamic(b: RigidBodyState) -> bool {
+    !b.is_static && !b.sleeping
+}
+
+priv fn collider_is_thin(shape: ColliderShape, hulls: Vec<ConvexHull>) -> bool {
+    match shape {
+        .Obb { half } => {
+            let hx = std.f32.abs(half.x)
+            let hy = std.f32.abs(half.y)
+            let hz = std.f32.abs(half.z)
+            let hi = std.num.max<f32>(hx, std.num.max<f32>(hy, hz))
+            let lo = std.num.min<f32>(hx, std.num.min<f32>(hy, hz))
+            lo > 0.0f32 && hi > THIN_SHEET_RATIO * lo
+        }
+        .Capsule { radius, half_height } => {
+            let r = std.f32.abs(radius)
+            let hi = std.f32.abs(half_height) + r
+            r > 0.0f32 && hi > THIN_SHEET_RATIO * r
+        }
+        .Convex { hull } => {
+            let idx = hull.to_u64()
+            if idx >= hulls.len() { return false }
+            let ext = hulls[idx].local_max.sub(hulls[idx].local_min).mul(0.5f32)
+            let hi = std.num.max<f32>(ext.x, std.num.max<f32>(ext.y, ext.z))
+            let lo = std.num.min<f32>(ext.x, std.num.min<f32>(ext.y, ext.z))
+            lo > 0.0f32 && hi > THIN_SHEET_RATIO * lo
+        }
+        .Sphere { radius } => { let _ = radius; false }
+    }
+}
+
+priv fn has_thin_collider(b: RigidBodyState, hulls: Vec<ConvexHull>) -> bool {
+    for c in b.colliders {
+        if collider_is_thin(c.shape, hulls) { return true }
+    }
+    false
+}
+
+@inline
+priv fn push_unique_edge(mut edges: Vec<(u32, u32)>, lower: u32, upper: u32) {
+    let n = edges.len()
+    if n > 0 {
+        let (pl, pu) = edges[n - 1]
+        if pl == lower && pu == upper { return }
+    }
+    edges.push((lower, upper))
+}
+
+/// Record one directed support relation `lower -> upper` along `up`.
+/// Requiring `upper` to sit strictly above `lower` along `up` keeps the support
+/// graph acyclic even for wedged or compound bodies.
+priv fn record_support_link(
+    bodies: Vec<RigidBodyState>,
+    lower_opt: Option<u32>,
+    upper: u32,
+    up: V3,
+    mut depth: Vec<u32>,
+    mut edges: Vec<(u32, u32)>,
+) {
+    let ui = upper.to_u64()
+    if !is_awake_dynamic(bodies[ui]) { return }
+    match lower_opt {
+        .None => {
+            if depth[ui] == 0u32 { depth[ui] = 1u32 }
+        }
+        .Some(lower) => {
+            let li = lower.to_u64()
+            if !is_awake_dynamic(bodies[li]) {
+                if depth[ui] == 0u32 { depth[ui] = 1u32 }
+            } else if bodies[ui].pos.sub(bodies[li].pos).dot(up) > 0.0f32 {
+                push_unique_edge(mut edges, lower, upper)
+            }
+        }
+    }
+}
+
+/// Compute the velocity-iteration ceiling for one substep from the grounded
+/// contact support-graph depth along `-gravity` and any thin-sheet colliders.
+/// Always returns at least `max(cfg.velocity_iters, 1)` and leaves zero-gravity
+/// scenes at their configured count.
+priv fn velocity_iter_budget(
+    bodies: Vec<RigidBodyState>,
+    hulls: Vec<ConvexHull>,
+    contacts: Vec<ContactConstraint>,
+    cfg: RigidConfig,
+    dt: f32,
+    mut depth: Vec<u32>,
+    mut edges: Vec<(u32, u32)>,
+) -> u32 {
+    let base = std.num.max<u32>(cfg.velocity_iters, 1u32)
+    if contacts.is_empty() || !(dt > 0.0f32) || !std.f32.is_finite(dt) { return base }
+    let g_len = cfg.gravity.length()
+    if !(g_len > GRAVITY_ACTIVE_EPS) || !std.f32.is_finite(g_len) { return base }
+
+    let nb = bodies.len()
+    let up = cfg.gravity.mul(-1.0f32 / g_len)
+    depth.clear()
+    for _ in 0..nb { depth.push(0u32) }
+    edges.clear()
+
+    let floor_iters = base
+    for i in 0..contacts.len() {
+        let a = contacts[i].body_a
+        let b_opt = contacts[i].body_b
+        if floor_iters < THIN_SHEET_VEL_ITERS {
+            let ai = a.to_u64()
+            if is_awake_dynamic(bodies[ai]) && has_thin_collider(bodies[ai], hulls) {
+                floor_iters = THIN_SHEET_VEL_ITERS
+            } else if b_opt is .Some(b) && is_awake_dynamic(bodies[b.to_u64()]) &&
+                has_thin_collider(bodies[b.to_u64()], hulls) {
+                floor_iters = THIN_SHEET_VEL_ITERS
+            }
+        }
+        // ContactConstraint.normal points from B (or static world) toward A.
+        let nd = contacts[i].normal.dot(up)
+        if nd > SUPPORT_NORMAL_COS {
+            record_support_link(bodies, b_opt, a, up, mut depth, mut edges)
+        } else if nd < -SUPPORT_NORMAL_COS && b_opt is .Some(b) {
+            record_support_link(bodies, .Some(a), b, up, mut depth, mut edges)
+        }
+    }
+
+    if floor_iters >= MAX_ADAPTIVE_VEL_ITERS || edges.is_empty() { return floor_iters }
+
+    let max_depth: u32 = 1u32
+    let pass_cap = std.num.min<u64>(nb, MAX_SUPPORT_PASSES)
+    for _ in 0..pass_cap {
+        let changed = false
+        for ei in 0..edges.len() {
+            let (lo, hi) = edges[ei]
+            let dl = depth[lo.to_u64()]
+            let hi_i = hi.to_u64()
+            if dl > 0u32 && dl + 1u32 > depth[hi_i] {
+                let next = dl + 1u32
+                depth[hi_i] = next
+                if next > max_depth { max_depth = next }
+                changed = true
+            }
+        }
+        if !changed || max_depth >= MAX_SUPPORT_PASSES.to_u32() { break }
+    }
+    if max_depth < MIN_STACK_BOOST_LAYERS { return floor_iters }
+
+    let ax = std.f32.abs(up.x)
+    let ay = std.f32.abs(up.y)
+    let az = std.f32.abs(up.z)
+    let sum_h = 0.0f32
+    let supported: u64 = 0
+    for i in 0..nb {
+        if depth[i] == 0u32 { continue }
+        let ext = bodies[i].aabb.max.sub(bodies[i].aabb.min)
+        sum_h += ext.x * ax + ext.y * ay + ext.z * az
+        supported += 1
+    }
+    if supported == 0 { return floor_iters }
+    let mean_h = std.num.max<f32>(sum_h / supported.to_f32(), 1.0e-3f32)
+    let frac = std.num.min<f32>(1.0f32, dt * std.f32.sqrt(g_len / (0.001f32 * mean_h)))
+    let lf = max_depth.to_f32()
+    let raw = std.f32.ceil(lf * lf * frac)
+    let boosted = if std.f32.is_finite(raw) && raw < MAX_ADAPTIVE_VEL_ITERS.to_f32() {
+        raw.to_u32()
+    } else {
+        MAX_ADAPTIVE_VEL_ITERS
+    }
+    std.num.max<u32>(floor_iters, boosted)
+}
+
+/// Squared surface-speed convergence tolerance `(0.0005 * |g| * dt)^2`.
+/// Returns `.None` in zero gravity so momentum-conservation solves run their
+/// full configured iteration count.
+@inline
+priv fn convergence_tol_sq(gravity: V3, dt: f32) -> Option<f32> {
+    if !(dt > 0.0f32) || !std.f32.is_finite(dt) { return .None }
+    let g_len = gravity.length()
+    if !(g_len > GRAVITY_ACTIVE_EPS) || !std.f32.is_finite(g_len) { return .None }
+    let tol = CONVERGENCE_GRAVITY_FRAC * g_len * dt
+    let tol_sq = tol * tol
+    if tol_sq > 0.0f32 && std.f32.is_finite(tol_sq) { .Some(tol_sq) } else { .None }
+}
+
+/// Populate per-body squared bounding radii (from COM) and size velocity
+/// snapshot buffers without allocating once warmed.
+priv fn prepare_convergence_buffers(
+    bodies: Vec<RigidBodyState>,
+    mut radius_sq: Vec<f32>,
+    mut prev_vel: Vec<V3>,
+    mut prev_omega: Vec<V3>,
+) {
+    let nb = bodies.len()
+    let zero = v3(0.0, 0.0, 0.0)
+    radius_sq.clear()
+    prev_vel.clear()
+    prev_omega.clear()
+    for i in 0..nb {
+        prev_vel.push(zero)
+        prev_omega.push(zero)
+        if !is_awake_dynamic(bodies[i]) {
+            radius_sq.push(0.0f32)
+            continue
+        }
+        let ext = bodies[i].aabb.max.sub(bodies[i].aabb.min).mul(0.5f32)
+        let ctr = bodies[i].aabb.min.add(bodies[i].aabb.max).mul(0.5f32).sub(bodies[i].pos)
+        let rx = ext.x + std.f32.abs(ctr.x)
+        let ry = ext.y + std.f32.abs(ctr.y)
+        let rz = ext.z + std.f32.abs(ctr.z)
+        let r2 = rx * rx + ry * ry + rz * rz
+        // Colliderless jointed bodies still report angular velocity changes.
+        radius_sq.push(if r2 > 0.0f32 && std.f32.is_finite(r2) { r2 } else { 1.0f32 })
+    }
+}
+
+@inline
+priv fn capture_body_velocities(
+    bodies: Vec<RigidBodyState>,
+    mut prev_vel: Vec<V3>,
+    mut prev_omega: Vec<V3>,
+) {
+    for i in 0..bodies.len() {
+        if !is_awake_dynamic(bodies[i]) { continue }
+        prev_vel[i] = bodies[i].vel
+        prev_omega[i] = bodies[i].omega
+    }
+}
+
+/// True when every awake dynamic body changed surface speed by at most `sqrt(tol_sq)`
+/// across the preceding velocity iteration (contacts, joints, and glue bonds combined).
+@inline
+priv fn velocities_converged(
+    bodies: Vec<RigidBodyState>,
+    radius_sq: Vec<f32>,
+    prev_vel: Vec<V3>,
+    prev_omega: Vec<V3>,
+    tol_sq: f32,
+) -> bool {
+    for i in 0..bodies.len() {
+        if !is_awake_dynamic(bodies[i]) { continue }
+        let dv = bodies[i].vel.sub(prev_vel[i])
+        let dw = bodies[i].omega.sub(prev_omega[i])
+        let delta_sq = dv.dot(dv) + radius_sq[i] * dw.dot(dw)
+        if !(delta_sq <= tol_sq) { return false }
+    }
+    true
+}

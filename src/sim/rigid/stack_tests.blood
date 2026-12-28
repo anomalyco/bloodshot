@@ -1,0 +1,151 @@
+/// Hermetic tests for adaptive stack-depth velocity iteration budgeting,
+/// thin-sheet iteration flooring, surface-speed convergence early-out,
+/// zero-gravity preservation, zero warm-step allocations, and determinism.
+namespace bloodshot
+
+priv fn build_box_column(count: u64, half: V3, cfg: RigidConfig, with_floor: bool) -> (RigidWorld, Vec<u32>) {
+    let w = RigidWorld.new(cfg)
+    if with_floor {
+        w.push_plane(StaticPlane { normal: v3(0.0, 1.0, 0.0), offset: 0.0, surface: .Concrete })
+    }
+    let h = half.y * 2.0f32
+    let ids = Vec.with_capacity<u32>(count)
+    for i in 0..count {
+        let y = half.y + i.to_f32() * h
+        ids.push(w.push_body(BodySpec {
+            position: v3(0.0, y, 0.0)
+            mass: 5.0
+            colliders: [RigidCollider { shape: .Obb { half }, surface: .Concrete }]
+        }))
+    }
+    (move w, move ids)
+}
+
+test "bloodshot.rigid: 15-box stack gets adaptive budget, sleeps flat, and stays bit-exact" {
+    let cfg = RigidConfig {
+        substep_hz: 240
+        velocity_iters: 12
+        position_iters: 4
+        sleep_enabled: true
+        min_event_impulse: 1.0e9
+        min_event_slip: 1.0e9
+    }
+    let half = v3(0.5, 0.25, 0.5)
+    let (w, ids) = build_box_column(15, half, cfg, true)
+    let sub_dt = 1.0f32 / 240.0f32
+    let max_budget: u32 = 0u32
+    let max_sag = 0.0f32
+    let peak_tilt = 0.0f32
+    let up = v3(0.0, 1.0, 0.0)
+
+    // 3.0 s at 240 Hz (720 substeps).
+    for _ in 0u64..720u64 {
+        w.step(sub_dt)
+        if w.scratch.last_vel_budget > max_budget { max_budget = w.scratch.last_vel_budget }
+        for i in 0u64..15u64 {
+            let p = w.pose(ids[i])
+            assert pose_is_finite(p)
+            let sag = (0.25f32 + i.to_f32() * 0.5f32) - p.position.y
+            if sag > max_sag { max_sag = sag }
+            let tilt = body_tilt_deg(p.rotation, up)
+            if tilt > peak_tilt { peak_tilt = tilt }
+        }
+    }
+    assert max_budget > 12u32 && max_budget <= MAX_ADAPTIVE_VEL_ITERS
+    assert max_sag < 0.02f32
+    assert peak_tilt < 1.0f32
+    for i in 0u64..15u64 {
+        assert w.is_sleeping(ids[i])
+    }
+    // Once every body sleeps there are no active constraints, so 0 velocity sweeps run.
+    assert w.scratch.last_vel_iters == 0u32
+
+    // Bit-identical replay across an independent run.
+    let (w2, _) = build_box_column(15, half, cfg, true)
+    for _ in 0u64..720u64 { w2.step(sub_dt) }
+    assert hash_rigid_poses(w, 15u32) == hash_rigid_poses(w2, 15u32)
+}
+
+test "bloodshot.rigid: 10-box awake stack warms to zero heap allocations" {
+    let cfg = RigidConfig {
+        substep_hz: 240
+        velocity_iters: 12
+        position_iters: 4
+        sleep_enabled: false
+        min_event_impulse: 1.0e9
+        min_event_slip: 1.0e9
+    }
+    let (w, ids) = build_box_column(10, v3(0.5, 0.25, 0.5), cfg, true)
+    let sub_dt = 1.0f32 / 240.0f32
+    for _ in 0u64..12u64 { w.step(sub_dt) }
+    assert w.scratch.last_vel_budget > 12u32 && w.scratch.last_vel_budget <= MAX_ADAPTIVE_VEL_ITERS
+
+    let a0 = std.perf.heap_allocs()
+    for _ in 0u64..20u64 { w.step(sub_dt) }
+    let warm_allocs = std.perf.heap_allocs() - a0
+    assert warm_allocs == 0u64
+    for i in 0u64..10u64 { assert pose_is_finite(w.pose(ids[i])) }
+}
+
+test "bloodshot.rigid: single resting box keeps base budget and exits velocity loop early" {
+    let cfg = RigidConfig {
+        substep_hz: 240
+        velocity_iters: 12
+        position_iters: 4
+        sleep_enabled: false
+        min_event_impulse: 1.0e9
+        min_event_slip: 1.0e9
+    }
+    let (w, ids) = build_box_column(1, v3(0.25, 0.25, 0.25), cfg, true)
+    let sub_dt = 1.0f32 / 240.0f32
+    let saw_early_out = false
+    for _ in 0u64..120u64 {
+        w.step(sub_dt)
+        assert w.scratch.last_vel_budget == 12u32
+        assert w.scratch.last_vel_iters >= 2u32
+        if w.scratch.last_vel_iters < 12u32 { saw_early_out = true }
+    }
+    assert saw_early_out
+    let p = w.pose(ids[0])
+    assert std.f32.abs(p.position.y - 0.25f32) < 0.005f32
+    assert p.velocity.length() < 0.05f32
+}
+
+test "bloodshot.rigid: thin-sheet floor, high caller budget, ungrounded column, and zero-g invariants" {
+    let sub_dt = 1.0f32 / 240.0f32
+
+    // 1. Thin sheet (0.5 / 0.005 = 100 > 50) floors velocity budget at 20.
+    let wt = RigidWorld.new(RigidConfig { substep_hz: 240, velocity_iters: 12, sleep_enabled: false })
+    wt.push_plane(StaticPlane { surface: .Concrete })
+    let _ = wt.push_body(make_box_body(v3(0.0, 0.005, 0.0), v3(0.5, 0.005, 0.5), 2.0, .Steel))
+    wt.step(sub_dt)
+    assert wt.scratch.last_vel_budget == THIN_SHEET_VEL_ITERS
+
+    // 2. Caller velocity_iters above MAX_ADAPTIVE_VEL_ITERS is never clamped down.
+    let (wh, _) = build_box_column(
+        6, v3(0.5, 0.25, 0.5),
+        RigidConfig { substep_hz: 240, velocity_iters: 120, sleep_enabled: false },
+        true,
+    )
+    wh.step(sub_dt)
+    assert wh.scratch.last_vel_budget == 120u32
+
+    // 3. Ungrounded (free-falling) 6-box column has no static support, so no stack boost.
+    let (wf, _) = build_box_column(
+        6, v3(0.5, 0.25, 0.5),
+        RigidConfig { substep_hz: 240, velocity_iters: 12, sleep_enabled: false },
+        false,
+    )
+    wf.step(sub_dt)
+    assert wf.scratch.last_vel_budget <= 12u32
+
+    // 4. Zero-gravity skips both adaptive boost and convergence early-out.
+    let (wz, _) = build_box_column(
+        6, v3(0.5, 0.25, 0.5),
+        RigidConfig { gravity: v3(0.0, 0.0, 0.0), substep_hz: 240, velocity_iters: 12, sleep_enabled: false },
+        true,
+    )
+    wz.step(sub_dt)
+    assert wz.scratch.last_vel_budget == 12u32
+    assert wz.scratch.last_vel_iters == 12u32
+}
