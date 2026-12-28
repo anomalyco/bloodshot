@@ -37,13 +37,13 @@ core  <  scene  <  verify  <  host  <  leaf
 | | `src/scene/`, `src/scene/assembly/`, `src/scene/camera/` | `Scene3D` and ABI packets, lighting/daylight/IES, budgets, `bloodshot.shot` 3D assembly DSL, and 3D cameras |
 | | `src/character/rig/`, `src/character/solve/`, `src/character/motion/`, `src/character/mesh/`, `src/character/eval/` | 2D/3D rigs, visemes, skeletal solvers, locomotion/dynamics, skinning/BVH, and evaluation benchmarks |
 | | `src/sim/fracture/`, `src/sim/pyro/`, `src/sim/organic/`, `src/stage/layer/` | Fracture/glass-chip, plume/cryo/ember/discharge, and groom/growth geometry/descriptors (referenced by `src/scene/`), plus plain-data `LayerTransform`/`LAYER_MAX`/`LensCard` specs |
-| `scene` | `src/sim/`, `src/sim/fluid/`, `src/sim/liquid/`, `src/sim/waves/`, `src/sim/mpm/`, `src/sim/river/`, `src/sim/particles/`, `src/sim/rigid/`, `src/sim/deform/`, `src/sim/xpbd/` | Cloth/terrain/sand slopes/surface marks, fluid/splash/wet-film, narrow-band APIC 3D liquid, FFT ocean/iWave/rivulets, unified MLS-MPM (sand/snow/mud/elastic), river/watershed, stateless particles and dust billows, rigid-body/vehicle, plastic-yield crumple, and unified small-steps XPBD (cloth/softbody/rod) solvers |
+| `scene` | `src/sim/`, `src/sim/fluid/`, `src/sim/impact/`, `src/sim/liquid/`, `src/sim/waves/`, `src/sim/mpm/`, `src/sim/river/`, `src/sim/particles/`, `src/sim/rigid/`, `src/sim/deform/`, `src/sim/xpbd/` | Cloth/terrain/sand slopes/surface marks, fluid/wet-film, splash-impact crown, narrow-band APIC 3D liquid, FFT ocean/iWave/rivulets, unified MLS-MPM (sand/snow/mud/elastic), river/watershed, stateless particles and dust billows, rigid-body/vehicle, plastic-yield crumple, and unified small-steps XPBD (cloth/softbody/rod) solvers |
 | | `src/stage/`, `src/stage/camera/`, `src/stage/text/`, `src/stage/shape/` | `Stage`, `Scene`, frame evaluation, 2.5D `CameraRig`/`LensPose`, typography and metrics, and vector shapes |
 | | `src/stage/effects/`, `src/stage/transitions/`, `src/stage/kit/`, `src/stage/comp/`, `src/stage/tracking/` | Layer effects, transitions/impulses, screen-life kit (including `audio_draw`), compositions, and CPU tracking |
 | | `src/audio/`, `src/edit/` | WAV/BS.1770-4 facade (`pkg/audio`), `SampleKit`, `MixGraph`, `Ensemble`, analysis, and NLE edit sequences |
 | `verify` | `src/verify/`, `src/verify/measure/`, `src/verify/picture/`, `src/verify/audio/`, `src/verify/scene/` | Picture/temporal rules, reference comparison and AOV metrics, flash/flicker/seam QA, audio QA, and 3D clearance/fluid gates |
 | `host` | `src/host/ffi/`, `src/host/capture/`, `src/host/encode/`, `src/host/io/`, `src/host/viewer/` | `Host` FFI, capture/shutter loop, streaming encoders, asset/audio/EXR/PBR-cache I/O, and interactive preview/viewer |
-| | `src/host/commands/`, `src/host/measure/`, `src/host/qa/`, `src/host/character/`, `src/host/tracking/`, `src/host/tests/` | Film CLI/params, measure/probe and QA CLIs, performance and tracking hosts, and host/GPU/path-tracer tests |
+| | `src/host/commands/`, `src/host/measure/`, `src/host/image/`, `src/host/qa/`, `src/host/character/`, `src/host/tracking/`, `src/host/tests/` | Film CLI/params, measure/probe, image/flash-limit, and QA CLIs, performance and tracking hosts, and host/GPU/path-tracer tests |
 | | `src/project/doc/`, `src/project/schema/`, `src/project/ops/`, `src/project/render/`, `src/project/media/`, `src/project/plate/` | Project documents/JSON/manifests, schema contract, edit ops, render/pack/scopes, media/loudness, and stream-plate/EXR |
 | | `src/project/text/`, `src/project/tracking/`, `src/project/cleanup/`, `src/project/host/`, `src/project/cli/` | Captions/typography/SVG, pin/stabilize/surface tracking, clone/occlude/qualify, Metal project host, and `project` CLI |
 | `leaf` | `src/examples/*/`, `src/cli/`, `src/bloodshot_tests.blood` | Films, standalone CLI entry points, and cross-cutting tests |
@@ -498,7 +498,7 @@ Defects are caught at the cheapest layer that can see them:
    0 `advice`; only `unwired_export` within the ratchet cap is allowed), and
    `tools/lexicon.blood --check` enforces banned suffixes, `.None` variants, zero `pub` items in
    `*_tests.blood`, plural test-file naming, no `foo/foo.blood`, and the studio folder-breadth cap
-   (`≤ 25` non-test `.blood` files per folder; `src/` max is 23, in `src/sim/fluid`).
+   (`≤ 25` non-test `.blood` files per folder; `src/` max is 21, in `src/host/viewer`).
 6. **File sizes and hygiene:** engine `.blood` files under 750 non-test lines and 800 total;
    every `.c`, `.m`, and `.h` in `src/mac/`, `src/linux/`, `src/win/`, and `src/gpu/` at most 750
    lines; every non-vendor `src/**/*.inc` at most 750 lines; every `src/mac/*.m` and non-vendor

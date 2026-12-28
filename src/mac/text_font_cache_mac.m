@@ -8,6 +8,7 @@
 #error "text_font_cache_mac.m requires -fobjc-arc"
 #endif
 
+#import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreText/CoreText.h>
 #import <Foundation/Foundation.h>
@@ -90,33 +91,38 @@ static CTFontRef with_weight(CTFontRef base, CGFloat pt, uint8_t w) {
     return base;
 }
 
-// Exact replica of `with_tabular_digits` in `pkg/ui/mac/metal_mac.m:331-354`.
+// Exact replica of `with_tabular_digits` in `pkg/ui/mac/metal_mac.m`:
+// monospaced/tabular lining figures plus case-sensitive layout so ':' sits at digit height.
 static CTFontRef with_tabular_digits(CTFontRef base, CGFloat pt) {
     if (!base) return NULL;
-    int ftype = 6;
-    int fsel = 0;
-    CFNumberRef fn_type = CFNumberCreate(NULL, kCFNumberIntType, &ftype);
-    CFNumberRef fn_sel = CFNumberCreate(NULL, kCFNumberIntType, &fsel);
-    const void *fkeys[2] = { kCTFontFeatureTypeIdentifierKey, kCTFontFeatureSelectorIdentifierKey };
-    const void *fvals[2] = { fn_type, fn_sel };
-    CFDictionaryRef feat = CFDictionaryCreate(
-        NULL, fkeys, fvals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
-    );
-    const void *farr_vals[1] = { feat };
-    CFArrayRef farr = CFArrayCreate(NULL, farr_vals, 1, &kCFTypeArrayCallBacks);
+    static const int types[2] = { kNumberSpacingType, kCaseSensitiveLayoutType };
+    static const int sels[2]  = { kMonospacedNumbersSelector, kCaseSensitiveLayoutOnSelector };
+    CFMutableArrayRef farr = CFArrayCreateMutable(NULL, 2, &kCFTypeArrayCallBacks);
+    for (int i = 0; i < 2 && farr; i++) {
+        int ftype = types[i];
+        int fsel = sels[i];
+        CFNumberRef fn_type = CFNumberCreate(NULL, kCFNumberIntType, &ftype);
+        CFNumberRef fn_sel = CFNumberCreate(NULL, kCFNumberIntType, &fsel);
+        const void *fkeys[2] = { kCTFontFeatureTypeIdentifierKey, kCTFontFeatureSelectorIdentifierKey };
+        const void *fvals[2] = { fn_type, fn_sel };
+        CFDictionaryRef feat = (fn_type && fn_sel)
+            ? CFDictionaryCreate(NULL, fkeys, fvals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)
+            : NULL;
+        if (feat) CFArrayAppendValue(farr, feat);
+        if (feat) CFRelease(feat);
+        if (fn_sel) CFRelease(fn_sel);
+        if (fn_type) CFRelease(fn_type);
+    }
     const void *akeys[1] = { kCTFontFeatureSettingsAttribute };
     const void *avals[1] = { farr };
-    CFDictionaryRef attrs = CFDictionaryCreate(
-        NULL, akeys, avals, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
-    );
-    CTFontDescriptorRef desc = CTFontDescriptorCreateWithAttributes(attrs);
+    CFDictionaryRef attrs = farr
+        ? CFDictionaryCreate(NULL, akeys, avals, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)
+        : NULL;
+    CTFontDescriptorRef desc = attrs ? CTFontDescriptorCreateWithAttributes(attrs) : NULL;
     CTFontRef tab = desc ? CTFontCreateCopyWithAttributes(base, pt, NULL, desc) : NULL;
     if (desc) CFRelease(desc);
-    CFRelease(attrs);
-    CFRelease(farr);
-    CFRelease(feat);
-    CFRelease(fn_sel);
-    CFRelease(fn_type);
+    if (attrs) CFRelease(attrs);
+    if (farr) CFRelease(farr);
     if (tab) {
         CFRelease(base);
         return tab;
@@ -185,7 +191,14 @@ CTFontRef bs_tm_get_font_locked(uint16_t size_milli, uint8_t face) {
     if (base) {
         // User-registered slot takes priority, matching `metal_mac.m:357-362`.
     } else if (face == BS_FACE_MONO) {
-        base = CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, pt, NULL);
+        // monospacedSystemFontOfSize:weight: resolves to SF Mono (.AppleSystemUIFontMonospaced-Regular),
+        // matching `pkg/ui/mac/metal_mac.m`. CoreText's fixed-pitch UI font resolves to Menlo on macOS,
+        // so keep it only as a fallback.
+        @autoreleasepool {
+            NSFont *mono = [NSFont monospacedSystemFontOfSize:pt weight:NSFontWeightRegular];
+            if (mono) base = (__bridge_retained CTFontRef)mono;
+        }
+        if (!base) base = CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, pt, NULL);
         if (!base) base = CTFontCreateWithName(CFSTR("Menlo-Regular"), pt, NULL);
     } else if (face == BS_FACE_LIGHT) {
         base = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, pt, NULL);
