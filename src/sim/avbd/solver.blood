@@ -3,14 +3,14 @@
 /// SIGGRAPH 2025). Cloth construction lives in `builders.blood`.
 namespace bloodshot
 
-priv const AVBD_DEFORM_DAMP_RATE: f64 = 4.0
-
 /// Create an empty deterministic CPU AVBD cloth world.
 pub fn AvbdWorld.new(config: AvbdConfig) -> AvbdWorld {
     let cfg = AvbdConfig {
         substeps: std.num.max<u32>(config.substeps, 1u32),
         iterations: std.num.max<u32>(config.iterations, 1u32),
         damping: if std.f32.is_finite(config.damping) { std.num.max<f32>(config.damping, 0.0) } else { 0.0 },
+        bend_friction_share: if std.f32.is_finite(config.bend_friction_share) { clamp_f32(config.bend_friction_share, 0.0, 1.0) } else { 0.0 },
+        deform_damping: if std.f32.is_finite(config.deform_damping) { std.f32.max(config.deform_damping, 0.0) } else { 0.0 },
         air_density: if std.f32.is_finite(config.air_density) { std.num.max<f32>(config.air_density, 0.0) } else { 0.0 },
         alpha: clamp_f32(if std.f32.is_finite(config.alpha) { config.alpha } else { 0.95 }, 0.0, 1.0),
         beta: if config.beta >= 0.0 && std.f32.is_finite(config.beta) { config.beta } else { 1.0e6 },
@@ -107,7 +107,11 @@ priv fn AvbdWorld.apply_aero(mut w: AvbdWorld, mut sc: AvbdScratch, h: f64) {
         let vd = vt.scaled(1.0 / speed)
         let cos_a = n.dot(vd)
         if cos_a < 0.0 { n = n.scaled(-1.0); cos_a = -cos_a }
-        let cv = 0.5 * rho * bm.drag * area * (cos_a + 0.05) * speed * third
+        // Project the plate onto the flow and the pressure back onto
+        // velocity. Retain 5% skin drag only on the tangential component.
+        // The opposite normal projected perpendicular to velocity gives
+        // lift towards the low edge, independent of triangle winding.
+        let cv = 0.5 * rho * bm.drag * area * (0.05 + 0.95 * cos_a * cos_a) * speed * third
         let li = if bm.lift > 0.0 {
             f64vec_add_scaled(n, vd, -cos_a).scaled(-0.5 * rho * speed * speed * bm.lift * area * cos_a * h * third)
         } else {
@@ -140,82 +144,53 @@ priv fn AvbdWorld.apply_aero(mut w: AvbdWorld, mut sc: AvbdScratch, h: f64) {
     }
 }
 
-/// Müller et al. 2007 (§3.5) rigid-mode-preserving velocity damping for cloth
-/// bodies: damps only non-rigid deformation velocity `v_i - (v_cm + omega x r_i)`
-/// so 1g free-fall, rigid incline sliding, and rigid rotation are untouched.
-/// Gated on `w.cfg.damping > 0.0`; stateless and allocation-free.
-priv fn AvbdWorld.damp_cloth_deformation(mut w: AvbdWorld, h: f64, rate: f64) {
-    if !(w.cfg.damping > 0.0) || !(rate > 0.0) || !(h > 0.0) { return }
-    let k = 1.0 - std.f64.exp(-rate * h)
-    if !(k > 0.0) || !std.f64.is_finite(k) { return }
-    let np = w.pos.len()
+/// Müller et al. 2007 §3.5: project onto the mass-weighted deformation
+/// velocity u = v - v_cm - omega x r. Translation and spin do no work.
+/// Approximate sliding by a single mode per cloth body. The hinge work W
+/// gives a secant damping rate W/(h * sum(m * |u|²)). Backward Euler
+/// attenuates u by 1/(1 + h * rate): no reversal, and loss bounded by W.
+priv fn AvbdWorld.damp_cloth_deformation(mut w: AvbdWorld, sc: AvbdScratch, h: f64) {
+    let rate = w.cfg.deform_damping.to_f64()
+    let share = w.cfg.bend_friction_share.to_f64()
+    if !(rate > 0.0 || share > 0.0) { return }
+    let decay = std.f64.exp(-rate * h)
     for bi in 0..w.bodies.len() {
+        let work = if share > 0.0 { share * sc.bend_work[bi] } else { 0.0 }
+        if !(rate > 0.0 || work > 0.0) { continue }
         let bm = w.bodies[bi]
         let lo = bm.first_vertex.to_u64()
-        let hi = std.num.min<u64>(lo + bm.vertex_count.to_u64(), np)
-        let (sm, cx, cy, cz, vx, vy, vz) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
-        let cnt: u64 = 0
+        let hi = std.num.min<u64>(lo + bm.vertex_count.to_u64(), w.pos.len())
+        let (sm, center, linear) = (0.0f64, f64vec_zero(), f64vec_zero())
         for i in lo..hi {
             let m = w.mass[i]
-            if !(m > 0.0) { continue }
-            let (p, v) = (w.pos[i], w.vel[i])
             sm += m
-            cx += m * p.x; cy += m * p.y; cz += m * p.z
-            vx += m * v.x; vy += m * v.y; vz += m * v.z
-            cnt += 1
+            center = f64vec_add_scaled(center, w.pos[i], m)
+            linear = f64vec_add_scaled(linear, w.vel[i], m)
         }
-        if cnt < 3 || !(sm > 1.0e-20) { continue }
-        let inv_m = 1.0 / sm
-        cx *= inv_m; cy *= inv_m; cz *= inv_m
-        vx *= inv_m; vy *= inv_m; vz *= inv_m
-
-        let (lx, ly, lz) = (0.0f64, 0.0f64, 0.0f64)
-        let (i00, i01, i02, i11, i12, i22) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+        if !(sm > 1.0e-20) { continue }
+        center = center.scaled(1.0 / sm)
+        linear = linear.scaled(1.0 / sm)
+        let inertia = sym3d_diag(0.0)
+        let angular = f64vec_zero()
         for i in lo..hi {
             let m = w.mass[i]
-            if !(m > 0.0) { continue }
-            let (p, v) = (w.pos[i], w.vel[i])
-            let (rx, ry, rz) = (p.x - cx, p.y - cy, p.z - cz)
-            lx += m * (ry * v.z - rz * v.y)
-            ly += m * (rz * v.x - rx * v.z)
-            lz += m * (rx * v.y - ry * v.x)
-            i00 += m * (ry * ry + rz * rz)
-            i11 += m * (rx * rx + rz * rz)
-            i22 += m * (rx * rx + ry * ry)
-            i01 -= m * rx * ry; i02 -= m * rx * rz; i12 -= m * ry * rz
+            let r = w.pos[i].sub(center)
+            angular = f64vec_add_scaled(angular, r.cross(w.vel[i]), m)
+            sym3d_add_diag(mut inertia, m * f64vec_len2(r))
+            sym3d_add_outer(mut inertia, r, -m)
         }
-        let tr = i00 + i11 + i22
-        let (ox, oy, oz) = if tr > 1.0e-24 {
-            let reg = 1.0e-6 * tr
-            let (a00, a11, a22) = (i00 + reg, i11 + reg, i22 + reg)
-            let c00 = a11 * a22 - i12 * i12
-            let c01 = i02 * i12 - i01 * a22
-            let c02 = i01 * i12 - i02 * a11
-            let c11 = a00 * a22 - i02 * i02
-            let c12 = i01 * i02 - a00 * i12
-            let c22 = a00 * a11 - i01 * i01
-            let det = a00 * c00 + i01 * c01 + i02 * c02
-            if det > 1.0e-36 && std.f64.is_finite(det) {
-                let id = 1.0 / det
-                ((c00 * lx + c01 * ly + c02 * lz) * id,
-                 (c01 * lx + c11 * ly + c12 * lz) * id,
-                 (c02 * lx + c12 * ly + c22 * lz) * id)
-            } else { (0.0f64, 0.0f64, 0.0f64) }
-        } else { (0.0f64, 0.0f64, 0.0f64) }
-        if !std.f64.is_finite(ox + oy + oz) { continue }
-
+        let omega = sym3d_solve_ldlt(inertia, angular)
+        let norm2 = 0.0f64
+        for i in lo..hi {
+            let u = w.vel[i].sub(linear).sub(omega.cross(w.pos[i].sub(center)))
+            norm2 += w.mass[i] * f64vec_len2(u)
+        }
+        if !(norm2 > 1.0e-24) { continue }
+        let k = 1.0 - decay / (1.0 + work / norm2)
         for i in lo..hi {
             if !(w.mass[i] > 0.0) { continue }
-            let (p, v) = (w.pos[i], w.vel[i])
-            let (rx, ry, rz) = (p.x - cx, p.y - cy, p.z - cz)
-            let rvx = vx + (oy * rz - oz * ry)
-            let rvy = vy + (oz * rx - ox * rz)
-            let rvz = vz + (ox * ry - oy * rx)
-            let nv = space3d.Vec3 {
-                x: v.x + k * (rvx - v.x),
-                y: v.y + k * (rvy - v.y),
-                z: v.z + k * (rvz - v.z),
-            }
+            let rigid = linear.add(omega.cross(w.pos[i].sub(center)))
+            let nv = f64vec_add_scaled(w.vel[i], rigid.sub(w.vel[i]), k)
             if nv.finite() { w.vel[i] = nv }
         }
     }
@@ -331,7 +306,6 @@ priv fn AvbdWorld.run_substeps(
         // acceleration warm-start measures the previous substep's true solve.
         for i in 0..np { sc.prev[i] = w.vel[i] }
         w.apply_aero(mut sc, h)
-        w.damp_cloth_deformation(h, AVBD_DEFORM_DAMP_RATE)
 
         for ti in 0..nt {
             let t = w.tris[ti]
@@ -355,11 +329,8 @@ priv fn AvbdWorld.run_substeps(
             ) ?? w.bend_state[bi].rest_angle
         }
 
-        // Mark directly supported vertices (active solid, tri-solid, or OGC self duals)
-        // for per-vertex adaptive acceleration, and compute a uniform COM acceleration
-        // factor per anchored body so hanging skirts do not suffer a full g*h^2 drop
-        // every substep while adjacent non-contact vertices never get mismatched s in [0, 1].
-        // Completely free-falling bodies keep s = 1 so stiff membranes never coast.
+        // Full gravitational acceleration for unanchored bodies. On a
+        // supported sheet this only seeds the solve, never the inertia target.
         let has_prev = w.substep_count > 0u64
         w.prepare_accel_warmstart(mut sc, has_prev, g, g2, inv_h)
         let max_disp: f64 = 0.0
@@ -418,7 +389,7 @@ priv fn AvbdWorld.run_substeps(
 
         commit_tri_solid_duals(mut w, sc)
         if use_self { commit_self_duals(mut w, sc) }
-        commit_bend_history(mut w, h)
+        commit_bend_history(mut w, mut sc, h)
         for i in 0..np {
             if !(w.mass[i] > 0.0) {
                 w.prev_vel[i] = f64vec_zero(); w.vel[i] = f64vec_zero(); continue
@@ -437,6 +408,7 @@ priv fn AvbdWorld.run_substeps(
             w.vel[i] = v_new
         }
         if use_self { clamp_self_rebound(mut w, sc) }
+        w.damp_cloth_deformation(sc, h)
         w.time_s += h
         w.substep_count += 1u64
     }
@@ -529,7 +501,8 @@ priv fn AvbdWorld.mark_grounded_bodies(w: AvbdWorld, mut sc: AvbdScratch, includ
 /// static equilibrium against a stationary collider: propagates grounding across
 /// active inter-body OGC contacts and damps an island only when every body in it
 /// satisfies `rms < 1 mm/s`, `max_v < 10 mm/s`, no pin moved, and every vertex
-/// drifting `< 2.0 mm/s * dt` across the full step.
+/// drifting `< 2.0 mm/s * dt` across the full step. Check entry speed too:
+/// a fold that just reached a turning point must finish its swing.
 priv fn AvbdWorld.damp_resting_cloth(mut w: AvbdWorld, dt: f64, mut sc: AvbdScratch) {
     let (np, nb) = (w.pos.len(), w.bodies.len())
     let disp_lim = 0.002 * dt
@@ -540,6 +513,7 @@ priv fn AvbdWorld.damp_resting_cloth(mut w: AvbdWorld, dt: f64, mut sc: AvbdScra
         let bm = w.bodies[bi]
         let lo = bm.first_vertex.to_u64()
         let hi = std.num.min<u64>(lo + bm.vertex_count.to_u64(), np)
+        if sc.body_start_speed2[bi] >= 4.0e-6 { continue }
         let (max_v2, sum_v2, max_d2, cnt, pin_moved) = (0.0f64, 0.0f64, 0.0f64, 0u64, false)
         for i in lo..hi {
             let d2 = f64vec_len2(w.pos[i].sub(sc.step_start[i]))
@@ -623,8 +597,12 @@ pub fn AvbdWorld.step(mut w: AvbdWorld, dt: f32) -> XpbdStats {
     if can_rest {
         let np = w.pos.len()
         fill_scratch_vec(mut sc.step_start, np, f64vec_zero())
-        for i in 0..np { sc.step_start[i] = w.pos[i] }
-        fill_scratch_vec(mut sc.body_touched, w.bodies.len(), false)
+        fill_scratch_vec(mut sc.body_start_speed2, w.bodies.len(), 0.0)
+        for i in 0..np {
+            sc.step_start[i] = w.pos[i]
+            let bi = w.vert_body[i].to_u64()
+            sc.body_start_speed2[bi] = std.f64.max(sc.body_start_speed2[bi], f64vec_len2(w.vel[i]))
+        }
     }
     let dt_d = dt.to_f64()
     let (solid_hits, self_hits) = w.run_substeps(mut sc, dt_d, substeps)
