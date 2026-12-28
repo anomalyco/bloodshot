@@ -291,3 +291,152 @@ test "sheet.cli: video --count and --frames extract >100 frames in exact order" 
         sheet_test_assert_tiles(out_f, 20, px, want_f.view_of())?
     }
 }
+
+test "sheet.cli: bounded select batch args and ffprobe count parsers" {
+    // Single frame and sparse frames stop decoding via trim=end_frame and -frames:v.
+    let r0 = sheet_select_runs([0u64])
+    assert sheet_select_batch_filter(r0.view_of(), 0, r0.len()) == "trim=end_frame=1,select='eq(n\\,0)'"
+    assert sheet_select_batch_count(r0.view_of(), 0, r0.len()) == .Some(1u64)
+
+    let r3 = sheet_select_runs([0u64, 15u64, 30u64])
+    assert sheet_select_batch_filter(r3.view_of(), 0, r3.len())
+        == "trim=end_frame=31,select='eq(n\\,0)+(eq(n\\,15)+eq(n\\,30))'"
+    let a3 = sheet_select_batch_args("in.mp4", "out_%06d.png", r3.view_of(), 0, r3.len())
+    assert a3 == [
+        "-nostdin", "-y", "-loglevel", "error",
+        "-i", "in.mp4",
+        "-vf", "trim=end_frame=31,select='eq(n\\,0)+(eq(n\\,15)+eq(n\\,30))'",
+        "-frames:v", "3",
+        "-fps_mode", "passthrough", "out_%06d.png",
+    ]
+
+    // Contiguous run sums exact frame count.
+    let rm = sheet_select_runs([5u64, 6u64, 7u64, 10u64])
+    assert sheet_select_batch_count(rm.view_of(), 0, rm.len()) == .Some(4u64)
+    assert sheet_select_batch_filter(rm.view_of(), 0, rm.len())
+        == "trim=end_frame=11,select='between(n\\,5\\,7)+eq(n\\,10)'"
+
+    // INT64_MAX boundary: max representable index keeps trim; above it omits trim without overflow.
+    let r_ok: [(u64, u64); 1] = [(SHEET_TRIM_MAX_INDEX, SHEET_TRIM_MAX_INDEX)]
+    assert sheet_select_batch_filter(r_ok, 0, 1)
+        == "trim=end_frame=${SHEET_TRIM_MAX_INDEX + 1},select='eq(n\\,$SHEET_TRIM_MAX_INDEX)'"
+    let r_hi: [(u64, u64); 1] = [(SHEET_TRIM_MAX_INDEX + 1, SHEET_TRIM_MAX_INDEX + 1)]
+    assert sheet_select_batch_filter(r_hi, 0, 1) == "select='eq(n\\,${SHEET_TRIM_MAX_INDEX + 1})'"
+    let r_max: [(u64, u64); 1] = [(std.u64.MAX, std.u64.MAX)]
+    let a_max = sheet_select_batch_args("in.mp4", "o.png", r_max, 0, 1)
+    assert a_max[7] == "select='eq(n\\,${std.u64.MAX})'"
+    assert a_max[8] == "-frames:v" && a_max[9] == "1"
+
+    // Overflowing synthetic run omits -frames:v; empty slice omits both trim and -frames:v.
+    let r_full: [(u64, u64); 1] = [(0u64, std.u64.MAX)]
+    assert sheet_select_batch_count(r_full, 0, 1) == .None
+    let a_full = sheet_select_batch_args("in.mp4", "o.png", r_full, 0, 1)
+    assert a_full[8] == "-fps_mode"
+    assert sheet_select_batch_count(r0.view_of(), 0, 0) == .Some(0u64)
+    let a_empty = sheet_select_batch_args("in.mp4", "o.png", r0.view_of(), 0, 0)
+    assert a_empty[7] == "select=''" && a_empty[8] == "-fps_mode"
+
+    // Packet-flag counter accepts only clean K/_ packets and rejects D, C, unknown, or empty.
+    assert sheet_parse_packet_flags_count("K__\n___\n___\n") == .Some(3u64)
+    assert sheet_parse_packet_flags_count("K_\r\n\r\n__\r\n") == .Some(2u64)
+    assert sheet_parse_packet_flags_count("") == .None
+    assert sheet_parse_packet_flags_count("  \n\t\n") == .None
+    assert sheet_parse_packet_flags_count("KD_\n___\n") == .None
+    assert sheet_parse_packet_flags_count("K__\n_D_\n") == .None
+    assert sheet_parse_packet_flags_count("K__\n__C\n") == .None
+    assert sheet_parse_packet_flags_count("K__\n_X_\n") == .None
+
+    // nb_read_frames parser handles valid counts, N/A, 0, and missing keys.
+    assert sheet_parse_read_frames("nb_read_frames=105\n") == .Some(105u64)
+    assert sheet_parse_read_frames("nb_read_frames=N/A\n") == .None
+    assert sheet_parse_read_frames("nb_read_frames=0\n") == .None
+    assert sheet_parse_read_frames("") == .None
+}
+
+test "sheet.cli: --count on containers without nb_frames extracts only picked PNGs" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("sheet-fmp4")
+        let root = "target/sheet-fmp4-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 12-frame 4x4 lossless RGB24 clip; frame k encodes k in R and 77 in B.
+        let total: u64 = 12
+        let px: u64 = 4
+        let raw: Vec<u8> = Vec.with_capacity(total * px * px * 3)
+        for k in 0..total {
+            for _p in 0..(px * px) {
+                raw.push(k.to_u8())
+                raw.push(0u8)
+                raw.push(77u8)
+            }
+        }
+        let raw_path = std.path.join_in(flavor, root, "frames.rgb")
+        std.sys.Fs.write(raw_path, raw)?
+
+        let mov = std.path.join_in(flavor, root, "clip.mov")
+        let frag = std.path.join_in(flavor, root, "frag.mov")
+        let mkv = std.path.join_in(flavor, root, "clip.mkv")
+        sheet_run_ffmpeg([
+            "-nostdin", "-y", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "4x4", "-r", "30",
+            "-i", raw_path, "-c:v", "png", mov.clone(),
+        ], mov)?
+        sheet_run_ffmpeg([
+            "-nostdin", "-y", "-loglevel", "error",
+            "-i", mov.clone(), "-c", "copy",
+            "-movflags", "frag_keyframe+empty_moov+default_base_moof", frag.clone(),
+        ], frag)?
+        sheet_run_ffmpeg([
+            "-nostdin", "-y", "-loglevel", "error",
+            "-i", mov.clone(), "-c", "copy", mkv.clone(),
+        ], mkv)?
+
+        // Both fragmented MOV and MKV omit stream.nb_frames yet count to 12 and write only 3 PNGs.
+        let (frag_nb, _) = sheet_probe_video(frag)
+        let (mkv_nb, _) = sheet_probe_video(mkv)
+        assert frag_nb == 0 && mkv_nb == 0
+        assert sheet_count_video_frames(frag) == total
+        assert sheet_count_video_frames(mkv) == total
+
+        let tmp_frag = std.path.join_in(flavor, root, "tmp_frag")
+        std.sys.Fs.make_dir_all(tmp_frag)?
+        let items = sheet_extract_video(frag, tmp_frag, SheetSelect.Count { count: 3 })?
+        assert items.len() == 3
+        assert sheet_collect_dir(tmp_frag)?.len() == 3
+
+        // Final contact sheets are byte-identical across regular MOV, fragmented MOV, and MKV.
+        let out_mov = std.path.join_in(flavor, root, "mov.png")
+        let out_frag = std.path.join_in(flavor, root, "frag.png")
+        let out_mkv = std.path.join_in(flavor, root, "mkv.png")
+        assert run_sheet_args(["--in", mov.clone(), "--count", "3", "--cols", "3", "--gap", "0", "--out", out_mov.clone()]) == 0u8
+        assert run_sheet_args(["--in", frag.clone(), "--count", "3", "--cols", "3", "--gap", "0", "--out", out_frag.clone()]) == 0u8
+        assert run_sheet_args(["--in", mkv.clone(), "--count", "3", "--cols", "3", "--gap", "0", "--out", out_mkv.clone()]) == 0u8
+        let b_mov = std.sys.Fs.read(out_mov)?
+        assert std.sys.Fs.read(out_frag)? == b_mov
+        assert std.sys.Fs.read(out_mkv)? == b_mov
+
+        // Out-of-range explicit index still reports the exact CLI error and exit code 2.
+        let out_oor = std.path.join_in(flavor, root, "oor.png")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_sheet_args(["--in", mov.clone(), "--frames", "0,2,999", "--out", out_oor]) == 2u8
+        let err_txt = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err_txt.contains("yielded 2 of 3 requested frames (index out of range)")
+
+        // Edit-list preroll (discard-flagged packets) falls back to exact -count_frames.
+        let gop = std.path.join_in(flavor, root, "gop.mp4")
+        let elst = std.path.join_in(flavor, root, "elst.mp4")
+        sheet_run_ffmpeg([
+            "-nostdin", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=32x32:rate=30:duration=1",
+            "-c:v", "mpeg4", "-g", "30", "-bf", "0", "-pix_fmt", "yuv420p", gop.clone(),
+        ], gop)?
+        sheet_run_ffmpeg([
+            "-nostdin", "-y", "-loglevel", "error",
+            "-ss", "0.2", "-i", gop.clone(), "-c", "copy",
+            "-avoid_negative_ts", "disabled", elst.clone(),
+        ], elst)?
+        assert sheet_count_video_frames(elst) == 24
+    }
+}
