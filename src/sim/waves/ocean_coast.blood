@@ -1,0 +1,609 @@
+/// Shoreline-SDF and bathymetry-aware coastal ocean, lacy surf foam,
+/// shallow-water modulation, and stateless wind-blown spindrift surf mist.
+///
+/// Pure, deterministic, SI-unit (`m`, `s`, `rad`, right-handed Y-up, mean sea
+/// level `y = 0`). `OceanCoast.from_bed` computes an exact anisotropic 2D
+/// Euclidean distance transform (Felzenszwalb & Huttenlocher 2012) seeded at
+/// sub-cell linear zero crossings of `bed_y = 0`. When `OceanConfig.loop_period_s`
+/// is set, surf surge and mist lifetimes quantize to divide the period evenly.
+namespace bloodshot
+
+priv const OCEAN_COAST_MAX_DIM: u32 = 2048u32
+priv const OCEAN_COAST_MAX_PUFFS: u32 = 256u32
+priv const OCEAN_COAST_FAR_SDF: f32 = 1.0e6f32
+priv const OCEAN_COAST_EDT_INF: f64 = 1.0e18
+priv const OCEAN_COAST_EDT_ZINF: f64 = 1.0e300
+
+/// Bathymetry grid placement, shoaling, damping, and surf-foam parameters
+/// for `OceanCoast.from_bed` (SI units, right-handed Y-up, sea level `y = 0`).
+///
+/// `origin_x`/`origin_z` place cell `(0, 0)` over `width_m x depth_m` (`> 0`);
+/// outside the grid `bed_y` blends smoothly to `-open_depth_m` (`> 0`).
+/// `shoal_depth_m > 0`, `shoal_gain` in `[1, 3]`, `damp_dist_m >= 0`, `min_amp` in `[0, 1]`,
+/// `runup_m >= 0`, `surf_width_m >= 0`, `contact_width_m >= 0`, `surf_rings >= 0`,
+/// `surf_period_s > 0` (quantized to divide `loop_period_s` when looping),
+/// `surf_strength` in `[0, 2]`, `break_ratio > 0`, `exposure_bias` in `[0, 1]`, `foam_warp_m >= 0`.
+pub struct OceanCoastSpec {
+    pub origin_x: f32 = -50.0
+    pub origin_z: f32 = -50.0
+    pub width_m: f32 = 100.0
+    pub depth_m: f32 = 100.0
+    pub open_depth_m: f32 = 30.0
+    pub shoal_depth_m: f32 = 8.0
+    pub shoal_gain: f32 = 1.25
+    pub damp_dist_m: f32 = 1.5
+    pub min_amp: f32 = 0.25
+    pub runup_m: f32 = 0.25
+    pub surf_width_m: f32 = 6.0
+    pub contact_width_m: f32 = 1.4
+    pub surf_rings: f32 = 2.0
+    pub surf_period_s: f32 = 4.5
+    pub surf_strength: f32 = 0.9
+    pub break_ratio: f32 = 0.65
+    pub exposure_bias: f32 = 0.35
+    pub foam_warp_m: f32 = 2.5
+    pub seed: u32 = 1u32
+}
+
+/// Interpolated bathymetry and shoreline signed distance at one world XZ point (16 bytes, `Copy`).
+/// `bed_y >= 0` is emergent land; `sdf_m > 0` in water and `<= 0` on land; normal points land -> water.
+@derive(Copy)
+pub struct OceanCoastSample {
+    pub bed_y: f32
+    pub sdf_m: f32
+    pub normal_x: f32
+    pub normal_z: f32
+}
+
+/// Baked bathymetry, exact anisotropic shoreline SDF, and outward gradient field.
+pub struct OceanCoast {
+    priv spec: OceanCoastSpec
+    priv nx: u64, priv nz: u64, priv dx: f32, priv dz: f32
+    priv bed: Vec<f32>, priv sdf: Vec<f32>, priv grad_x: Vec<f32>, priv grad_z: Vec<f32>
+    priv has_land: bool
+    priv noise_a: Noise, priv noise_b: Noise, priv noise_c: Noise
+}
+
+/// Bundled camera, foam, and underwater optics options for `Ocean.bake_coastal_view`.
+pub struct OceanViewOptions {
+    pub view: OceanView
+    pub foam: OceanFoam = OceanFoam {}
+    pub optics: OceanOptics = OceanOptics {}
+}
+
+/// Parameters for `Ocean.surf_mist` wind-blown spindrift `Mist3D` puffs above crashing surf.
+///
+/// `max_puffs <= 256`; `band_m`, `spacing_m`, `radius_m`, `height_m`, `life_s > 0`
+/// (`life_s` quantizes to divide `loop_period_s` when looping); `rise_m`, `drift_scale`,
+/// `extinction`, `shutter_s >= 0`; `source >= 0`; `folds` and `min_exposure` in `[0, 1]`.
+pub struct OceanMistSpec {
+    pub max_puffs: u32 = 24u32
+    pub band_m: f32 = 4.0
+    pub spacing_m: f32 = 5.0
+    pub radius_m: f32 = 3.2
+    pub height_m: f32 = 1.8
+    pub rise_m: f32 = 1.6
+    pub drift_scale: f32 = 0.25
+    pub life_s: f32 = 3.5
+    pub extinction: f32 = 0.08
+    pub source: V3 = V3 { x: 0.45, y: 0.55, z: 0.62 }
+    pub folds: f32 = 0.55
+    pub shutter_s: f32 = 0.0
+    pub min_exposure: f32 = 0.0
+    pub seed: u64 = 1u64
+}
+
+/// One positioned, motion-blurred spindrift `Mist3D` puff returned by `Ocean.surf_mist`.
+pub struct OceanMistPuff { pub pose: Transform3D, pub mist: Mist3D }
+
+@derive(Copy)
+priv struct OceanCoastCtx {
+    priv active: bool = false, priv cos_p: f32 = 1.0, priv sin_p: f32 = 0.0, priv phase: f32 = 0.0
+    priv wind_x: f32 = 1.0, priv wind_z: f32 = 0.0, priv k_surge: f32 = 1.0, priv hs_m: f32 = 1.0
+}
+
+@derive(Copy)
+priv struct OceanCoastSurf {
+    priv fresh: f32 = 0.0, priv aged: f32 = 0.0, priv air: f32 = 0.0
+    priv wash_x: f64 = 0.0, priv wash_z: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct CoastMistSite {
+    priv x: f32, priv z: f32, priv facing: f32, priv score: f32, priv key: u64
+}
+
+@overflow(wrap)
+@inline priv fn OceanCoast.mix_seed(base: u32, salt: u32) -> u32 {
+    (base ^ salt) * 0x9e3779b1u32 + salt
+}
+
+/// Zero-allocation placeholder coast passed when `use_coast` is false.
+priv fn ocean_coast_empty() -> OceanCoast {
+    OceanCoast {
+        spec: OceanCoastSpec {}, nx: 0u64, nz: 0u64, dx: 1.0, dz: 1.0,
+        bed: [], sdf: [], grad_x: [], grad_z: [], has_land: false,
+        noise_a: Noise { seed: 0u32 }, noise_b: Noise { seed: 0u32 }, noise_c: Noise { seed: 0u32 },
+    }
+}
+
+priv fn OceanCoastSpec.validate(s: OceanCoastSpec) fails { Error } {
+    if !std.f32.is_finite(s.origin_x) || !std.f32.is_finite(s.origin_z)
+        || !std.f32.is_finite(s.width_m) || s.width_m <= 0.0
+        || !std.f32.is_finite(s.depth_m) || s.depth_m <= 0.0
+        || !std.f32.is_finite(s.open_depth_m) || s.open_depth_m <= 0.0 {
+        fail err(ErrorKind.Verify, "OceanCoast.from_bed: invalid origin, width_m, depth_m, or open_depth_m")
+    }
+    if !std.f32.is_finite(s.shoal_depth_m) || s.shoal_depth_m <= 0.0
+        || !std.f32.is_finite(s.shoal_gain) || s.shoal_gain < 1.0 || s.shoal_gain > 3.0
+        || !std.f32.is_finite(s.damp_dist_m) || s.damp_dist_m < 0.0
+        || !std.f32.is_finite(s.min_amp) || s.min_amp < 0.0 || s.min_amp > 1.0
+        || !std.f32.is_finite(s.runup_m) || s.runup_m < 0.0 {
+        fail err(ErrorKind.Verify, "OceanCoast.from_bed: invalid shoaling, damping, min_amp, or runup_m")
+    }
+    if !std.f32.is_finite(s.surf_width_m) || s.surf_width_m < 0.0
+        || !std.f32.is_finite(s.contact_width_m) || s.contact_width_m < 0.0
+        || !std.f32.is_finite(s.surf_rings) || s.surf_rings < 0.0
+        || !std.f32.is_finite(s.surf_period_s) || s.surf_period_s <= 0.0
+        || !std.f32.is_finite(s.surf_strength) || s.surf_strength < 0.0 || s.surf_strength > 2.0
+        || !std.f32.is_finite(s.break_ratio) || s.break_ratio <= 0.0
+        || !std.f32.is_finite(s.exposure_bias) || s.exposure_bias < 0.0 || s.exposure_bias > 1.0
+        || !std.f32.is_finite(s.foam_warp_m) || s.foam_warp_m < 0.0 {
+        fail err(ErrorKind.Verify, "OceanCoast.from_bed: invalid surf, break_ratio, exposure_bias, or foam_warp_m")
+    }
+}
+
+priv fn OceanMistSpec.validate(s: OceanMistSpec) fails { Error } {
+    if s.max_puffs > OCEAN_COAST_MAX_PUFFS
+        || !std.f32.is_finite(s.band_m) || s.band_m <= 0.0
+        || !std.f32.is_finite(s.spacing_m) || s.spacing_m <= 0.0
+        || !std.f32.is_finite(s.radius_m) || s.radius_m <= 0.0
+        || !std.f32.is_finite(s.height_m) || s.height_m <= 0.0
+        || !std.f32.is_finite(s.life_s) || s.life_s <= 0.0 {
+        fail err(ErrorKind.Verify, "Ocean.surf_mist: invalid max_puffs, band_m, spacing_m, radius_m, height_m, or life_s")
+    }
+    if !std.f32.is_finite(s.rise_m) || s.rise_m < 0.0
+        || !std.f32.is_finite(s.drift_scale) || s.drift_scale < 0.0
+        || !std.f32.is_finite(s.extinction) || s.extinction < 0.0
+        || !std.f32.is_finite(s.source.x) || !std.f32.is_finite(s.source.y) || !std.f32.is_finite(s.source.z)
+        || s.source.x < 0.0 || s.source.y < 0.0 || s.source.z < 0.0
+        || !std.f32.is_finite(s.folds) || s.folds < 0.0 || s.folds > 1.0
+        || !std.f32.is_finite(s.shutter_s) || s.shutter_s < 0.0
+        || !std.f32.is_finite(s.min_exposure) || s.min_exposure < 0.0 || s.min_exposure > 1.0 {
+        fail err(ErrorKind.Verify, "Ocean.surf_mist: invalid rise_m, drift_scale, extinction, source, folds, shutter_s, or min_exposure")
+    }
+}
+
+// ── Exact anisotropic 2D Euclidean Distance Transform (FH12) ────────────────
+
+priv fn OceanCoast.edt_1d(f: [f64], step: f64, mut v: Vec<u64>, mut z: Vec<f64>, mut out: Vec<f64>) {
+    let (n, s2, k) = (f.len, step * step, 0u64)
+    v[0] = 0u64
+    z[0] = -OCEAN_COAST_EDT_ZINF
+    z[1] = OCEAN_COAST_EDT_ZINF
+    for q in 1u64..n {
+        let (qf, fq, s, searching) = (q.to_f64(), f[q], 0.0f64, true)
+        while searching {
+            let p = v[k]
+            let pf = p.to_f64()
+            s = 0.5 * ((qf + pf) + (fq - f[p]) / (s2 * (qf - pf)))
+            if s <= z[k] && k > 0u64 { k -= 1u64 } else { searching = false }
+        }
+        if s <= z[0] {
+            v[0] = q
+            z[0] = -OCEAN_COAST_EDT_ZINF
+            z[1] = OCEAN_COAST_EDT_ZINF
+            k = 0u64
+        } else {
+            k += 1u64
+            v[k] = q
+            z[k] = s
+            z[k + 1u64] = OCEAN_COAST_EDT_ZINF
+        }
+    }
+    k = 0u64
+    for q in 0u64..n {
+        let qf = q.to_f64()
+        while z[k + 1u64] < qf { k += 1u64 }
+        let p = v[k]
+        let diff = qf - p.to_f64()
+        out[q] = f[p] + s2 * diff * diff
+    }
+}
+
+@inline priv fn OceanCoast.zero_frac(a: f32, b: f32) -> f64 {
+    let (aa, ab) = (std.f64.abs(a.to_f64()), std.f64.abs(b.to_f64()))
+    if aa + ab > 1.0e-15 { aa / (aa + ab) } else { 0.0 }
+}
+
+@inline priv fn OceanCoast.edge_cross(b0: f32, b1: f32, step: f64, best: f64, near: bool) -> (f64, bool) {
+    if (b1 >= 0.0) == (b0 >= 0.0) { return (best, near) }
+    let t = OceanCoast.zero_frac(b0, b1)
+    (std.f64.min(best, t * step), near || t <= 0.5)
+}
+
+/// Seed sub-cell shoreline distances along 4-neighbor sign changes and run 2D FH12 EDT.
+priv fn OceanCoast.build_sdf(bed: [f32], nx: u64, nz: u64, dx: f64, dz: f64) -> Vec<f32> {
+    let total = nx * nz
+    let seed_d2 = Vec.filled<f64>(total, OCEAN_COAST_EDT_INF)
+    let bound_d = Vec.filled<f64>(total, OCEAN_COAST_EDT_INF)
+    for iz in 0u64..nz {
+        let row = iz * nx
+        for ix in 0u64..nx {
+            let idx = row + ix
+            let b0 = bed[idx]
+            let (bx, near_x) = if ix > 0u64 { OceanCoast.edge_cross(b0, bed[idx - 1u64], dx, OCEAN_COAST_EDT_INF, false) } else { (OCEAN_COAST_EDT_INF, false) }
+            let (bx2, nx2) = if ix + 1u64 < nx { OceanCoast.edge_cross(b0, bed[idx + 1u64], dx, bx, near_x) } else { (bx, near_x) }
+            let (bz, near_z) = if iz > 0u64 { OceanCoast.edge_cross(b0, bed[idx - nx], dz, OCEAN_COAST_EDT_INF, false) } else { (OCEAN_COAST_EDT_INF, false) }
+            let (bz2, nz2) = if iz + 1u64 < nz { OceanCoast.edge_cross(b0, bed[idx + nx], dz, bz, near_z) } else { (bz, near_z) }
+            let (has_x, has_z) = (bx2 < OCEAN_COAST_EDT_INF, bz2 < OCEAN_COAST_EDT_INF)
+            if has_x || has_z {
+                let d = if has_x && has_z && bx2 > 1.0e-12 && bz2 > 1.0e-12 {
+                    1.0 / std.f64.sqrt(1.0 / (bx2 * bx2) + 1.0 / (bz2 * bz2))
+                } else { std.f64.min(bx2, bz2) }
+                bound_d[idx] = d
+                // Seed only the closer side of each crossing to avoid quadrature bias > 0.5 cell.
+                if nx2 || nz2 { seed_d2[idx] = d * d }
+            }
+        }
+    }
+    let tmp = Vec.filled<f64>(total, OCEAN_COAST_EDT_INF)
+    let max_n = std.num.max<u64>(nx, nz)
+    let (v, z) = (Vec.filled<u64>(max_n, 0u64), Vec.filled<f64>(max_n + 1u64, 0.0))
+    let (line_in, line_out) = (Vec.filled<f64>(nx, 0.0), Vec.filled<f64>(nx, 0.0))
+    for iz in 0u64..nz {
+        let row = iz * nx
+        for ix in 0u64..nx { line_in[ix] = seed_d2[row + ix] }
+        OceanCoast.edt_1d(line_in.view_of(), dx, mut v, mut z, mut line_out)
+        for ix in 0u64..nx { tmp[row + ix] = line_out[ix] }
+    }
+    let (col_in, col_out) = (Vec.filled<f64>(nz, 0.0), Vec.filled<f64>(nz, 0.0))
+    let sdf = Vec.filled<f32>(total, 0.0)
+    for ix in 0u64..nx {
+        for iz in 0u64..nz { col_in[iz] = tmp[iz * nx + ix] }
+        OceanCoast.edt_1d(col_in.view_of(), dz, mut v, mut z, mut col_out)
+        for iz in 0u64..nz {
+            let idx = iz * nx + ix
+            let d = std.f64.min(std.f64.sqrt(std.f64.max(0.0, col_out[iz])), bound_d[idx]).to_f32()
+            sdf[idx] = if bed[idx] >= 0.0 { -d } else { d }
+        }
+    }
+    sdf
+}
+
+priv fn OceanCoast.build_grad(sdf: [f32], nx: u64, nz: u64, dx: f32, dz: f32) -> (Vec<f32>, Vec<f32>) {
+    let total = nx * nz
+    let (gx, gz) = (Vec.filled<f32>(total, 0.0), Vec.filled<f32>(total, 0.0))
+    for iz in 0u64..nz {
+        let z0 = if iz > 0u64 { iz - 1u64 } else { 0u64 }
+        let z1 = if iz + 1u64 < nz { iz + 1u64 } else { nz - 1u64 }
+        let (inv_dz, row) = (1.0 / (dz * (z1 - z0).to_f32()), iz * nx)
+        for ix in 0u64..nx {
+            let x0 = if ix > 0u64 { ix - 1u64 } else { 0u64 }
+            let x1 = if ix + 1u64 < nx { ix + 1u64 } else { nx - 1u64 }
+            let dfx = (sdf[row + x1] - sdf[row + x0]) / (dx * (x1 - x0).to_f32())
+            let dfz = (sdf[z1 * nx + ix] - sdf[z0 * nx + ix]) * inv_dz
+            let len = std.f32.sqrt(dfx * dfx + dfz * dfz)
+            if std.f32.is_finite(len) && len > 1.0e-8 {
+                gx[row + ix] = dfx / len
+                gz[row + ix] = dfz / len
+            }
+        }
+    }
+    (gx, gz)
+}
+
+/// Build a baked `OceanCoast` from a seabed elevation grid `bed_y` (metres; `>= 0` land, `< 0` water).
+/// Requires `2 <= w, h <= 2048`, `data.len() == w * h`, all elevations finite, and valid `spec`.
+pub fn OceanCoast.from_bed(bed_y: Field2D, spec: OceanCoastSpec) -> OceanCoast fails { Error } {
+    spec.validate()?
+    if bed_y.w < 2u32 || bed_y.h < 2u32 || bed_y.w > OCEAN_COAST_MAX_DIM || bed_y.h > OCEAN_COAST_MAX_DIM {
+        fail err(ErrorKind.Verify, "OceanCoast.from_bed: bed_y dimensions must be in 2..=2048")
+    }
+    let (nx, nz) = (bed_y.w.to_u64(), bed_y.h.to_u64())
+    let total = nx * nz
+    if bed_y.data.len() != total {
+        fail err(ErrorKind.Verify, "OceanCoast.from_bed: bed_y.data length does not match w * h")
+    }
+    let bed = Vec.with_capacity<f32>(total)
+    let (has_land, has_water) = (false, false)
+    for v in bed_y.data.view_of() {
+        if !std.f32.is_finite(v) {
+            fail err(ErrorKind.Verify, "OceanCoast.from_bed: bed_y contains non-finite elevation")
+        }
+        if v >= 0.0 { has_land = true } else { has_water = true }
+        bed.push(v)
+    }
+    let (dx_d, dz_d) = (spec.width_m.to_f64() / (nx - 1u64).to_f64(), spec.depth_m.to_f64() / (nz - 1u64).to_f64())
+    let (dx, dz) = (dx_d.to_f32(), dz_d.to_f32())
+    let (sdf, grad_x, grad_z) = if has_land && has_water {
+        let s = OceanCoast.build_sdf(bed.view_of(), nx, nz, dx_d, dz_d)
+        let (gx, gz) = OceanCoast.build_grad(s.view_of(), nx, nz, dx, dz)
+        (s, gx, gz)
+    } else {
+        let fill = if has_land { -OCEAN_COAST_FAR_SDF } else { OCEAN_COAST_FAR_SDF }
+        (Vec.filled<f32>(total, fill), Vec.filled<f32>(total, 0.0), Vec.filled<f32>(total, 0.0))
+    }
+    let s0 = spec.seed
+    OceanCoast {
+        spec: OceanCoastSpec { ..spec }, nx, nz, dx, dz, bed, sdf, grad_x, grad_z, has_land,
+        noise_a: Noise { seed: OceanCoast.mix_seed(s0, 0x51a7_c3e1u32) },
+        noise_b: Noise { seed: OceanCoast.mix_seed(s0, 0x7b3d_91f5u32) },
+        noise_c: Noise { seed: OceanCoast.mix_seed(s0, 0x9e53_2d17u32) },
+    }
+}
+
+/// Bilinearly sample bathymetry, shoreline SDF, and outward shoreline normal at world `(x, z)`.
+/// Outside the grid, `sdf_m` grows by the Euclidean distance past the border (when `sdf_m > 0`)
+/// and `bed_y` blends smoothly to `-open_depth_m`.
+pub fn OceanCoast.sample(c: OceanCoast, x: f32, z: f32) -> OceanCoastSample {
+    if c.nx < 2u64 || c.nz < 2u64 || !std.f32.is_finite(x) || !std.f32.is_finite(z) {
+        return OceanCoastSample { bed_y: -c.spec.open_depth_m, sdf_m: OCEAN_COAST_FAR_SDF, normal_x: 0.0, normal_z: 0.0 }
+    }
+    let (ox, oz) = (c.spec.origin_x, c.spec.origin_z)
+    let (cx, cz) = (std.f32.clamp(x, ox, ox + c.spec.width_m), std.f32.clamp(z, oz, oz + c.spec.depth_m))
+    let (ex, ez) = (x - cx, z - cz)
+    let out_d = std.f32.sqrt(ex * ex + ez * ez)
+    let fx_all = std.f32.clamp((cx - ox) / c.dx, 0.0, (c.nx - 1u64).to_f32())
+    let fz_all = std.f32.clamp((cz - oz) / c.dz, 0.0, (c.nz - 1u64).to_f32())
+    let (ix0, iz0) = (std.num.min<u64>(fx_all.to_u64(), c.nx - 2u64), std.num.min<u64>(fz_all.to_u64(), c.nz - 2u64))
+    let (fx, fz) = (fx_all - ix0.to_f32(), fz_all - iz0.to_f32())
+    let (r0, r1) = (iz0 * c.nx + ix0, (iz0 + 1u64) * c.nx + ix0)
+    let (w00, w10, w01, w11) = ((1.0 - fx) * (1.0 - fz), fx * (1.0 - fz), (1.0 - fx) * fz, fx * fz)
+    let bed_y = c.bed[r0] * w00 + c.bed[r0 + 1u64] * w10 + c.bed[r1] * w01 + c.bed[r1 + 1u64] * w11
+    let sdf_m = c.sdf[r0] * w00 + c.sdf[r0 + 1u64] * w10 + c.sdf[r1] * w01 + c.sdf[r1 + 1u64] * w11
+    let gx = c.grad_x[r0] * w00 + c.grad_x[r0 + 1u64] * w10 + c.grad_x[r1] * w01 + c.grad_x[r1 + 1u64] * w11
+    let gz = c.grad_z[r0] * w00 + c.grad_z[r0 + 1u64] * w10 + c.grad_z[r1] * w01 + c.grad_z[r1 + 1u64] * w11
+    if out_d > 0.0 {
+        let margin = std.f32.max(std.f32.min(10.0, 0.1 * std.f32.max(c.spec.width_m, c.spec.depth_m)), 1.0e-3)
+        let blend = ocean_foam_smooth01(0.0, margin, out_d)
+        bed_y = bed_y + (-c.spec.open_depth_m - bed_y) * blend
+        if sdf_m > 0.0 {
+            sdf_m = sdf_m + out_d
+            if c.has_land {
+                gx = gx + (ex / out_d - gx) * blend
+                gz = gz + (ez / out_d - gz) * blend
+            }
+        }
+    }
+    let gl = std.f32.sqrt(gx * gx + gz * gz)
+    let (nx, nz): (f32, f32) = if std.f32.is_finite(gl) && gl > 1.0e-6 { (gx / gl, gz / gl) } else { (0.0f32, 0.0f32) }
+    OceanCoastSample { bed_y, sdf_m, normal_x: nx, normal_z: nz }
+}
+
+// ── Loop-safe coastal wave modulation & lacy surf foam ──────────────────────
+
+@inline priv fn ocean_coast_loop_clock(t: f64, period_s: f32, loop_period: Option<f32>) -> (f64, f64, f64) {
+    let want = period_s.to_f64()
+    if loop_period is .Some(lp) {
+        if std.f32.is_finite(lp) && lp > 0.0 {
+            let p = lp.to_f64()
+            let cycles = std.f64.max(1.0, std.f64.round(p / want))
+            let tw0 = t - std.f64.floor(t / p) * p
+            return (if tw0 >= p { 0.0 } else { tw0 }, p / cycles, cycles / p)
+        }
+    }
+    (t, want, 1.0 / want)
+}
+
+priv fn ocean_coast_ctx(o: Ocean, coast: OceanCoast, t: f64, hs_m: f32) -> OceanCoastCtx {
+    let (tw, _eff, inv_p) = ocean_coast_loop_clock(t, coast.spec.surf_period_s, o.loop_period_s)
+    let u = tw * inv_p
+    let ph = (u - std.f64.floor(u)) * std.f64.TAU
+    let wd = if std.f32.is_finite(o.wind_dir_rad) { o.wind_dir_rad.to_f64() } else { 0.0 }
+    OceanCoastCtx {
+        active: true,
+        cos_p: std.f64.cos(ph).to_f32(), sin_p: std.f64.sin(ph).to_f32(), phase: ph.to_f32(),
+        wind_x: std.f64.cos(wd).to_f32(), wind_z: std.f64.sin(wd).to_f32(),
+        k_surge: std.f32.TAU / std.f32.max(coast.spec.surf_width_m * 0.9, 1.5),
+        hs_m,
+    }
+}
+
+/// Apply shoaling, shoreline chop damping, and incoming surging run-up to one LEAN sample.
+@inline priv fn ocean_coast_modulate(
+    c: OceanCoast, ctx: OceanCoastCtx, x: f64, z: f64, ls: OceanLeanSample,
+) -> OceanLeanSample {
+    let (xf, zf) = (x.to_f32(), z.to_f32())
+    let cs = c.sample(xf, zf)
+    let d0 = std.f32.max(0.0, -cs.bed_y)
+    let damp = if cs.sdf_m <= 0.0 { 0.0 }
+        else if c.spec.damp_dist_m > 0.0 { ocean_foam_smooth01(0.0, c.spec.damp_dist_m, cs.sdf_m) }
+        else { 1.0 }
+    let shoal_gate = if c.has_land { damp } else { 1.0 }
+    let shoal = if d0 > 0.0 && d0 < c.spec.shoal_depth_m && c.spec.shoal_gain > 1.0 {
+        let peak = 0.35 * c.spec.shoal_depth_m
+        let bell = if d0 <= peak { ocean_foam_smooth01(0.0, peak, d0) } else { 1.0 - ocean_foam_smooth01(peak, c.spec.shoal_depth_m, d0) }
+        1.0 + (c.spec.shoal_gain - 1.0) * bell * shoal_gate
+    } else { 1.0 }
+    let v_scale = shoal * (c.spec.min_amp + (1.0 - c.spec.min_amp) * damp)
+    let (dy, sx, sz) = (ls.dy * v_scale, ls.sx * v_scale, ls.sz * v_scale)
+    if c.has_land && c.spec.runup_m > 0.0 {
+        let (d_pos, decay_m) = (std.f32.max(0.0, cs.sdf_m), std.f32.max(c.spec.surf_width_m * 0.55, 0.5))
+        if d_pos < decay_m * 8.0 {
+            let env = std.f32.exp(-d_pos / decay_m)
+            let arg = ctx.k_surge * d_pos + c.noise_a.perlin2(xf * 0.09, zf * 0.09).value * 1.4
+            let (ca, sa) = (std.f32.cos(arg), std.f32.sin(arg))
+            let (sw, cw) = (ctx.sin_p * ca + ctx.cos_p * sa, ctx.cos_p * ca - ctx.sin_p * sa)
+            dy += c.spec.runup_m * env * sw
+            if cs.sdf_m > 0.0 {
+                let d_surge = c.spec.runup_m * env * (ctx.k_surge * cw - sw / decay_m)
+                sx += d_surge * cs.normal_x
+                sz += d_surge * cs.normal_z
+            }
+        }
+    }
+    OceanLeanSample {
+        dx: ls.dx * damp, dy, dz: ls.dz * damp, sx, sz,
+        dxx: ls.dxx * damp, dzz: ls.dzz * damp, dxz: ls.dxz * damp,
+        var_x: ls.var_x, var_z: ls.var_z,
+    }
+}
+
+/// Evaluate live-waterline contact foam, warped surging/receding surf rings,
+/// shore-normal drainage streaks, depth-limited reef breaking, and submerged aeration.
+@inline priv fn ocean_coast_eval_surf(
+    c: OceanCoast, ctx: OceanCoastCtx, wx: f32, wy: f32, wz: f32,
+) -> OceanCoastSurf {
+    if c.spec.surf_strength <= 0.0 { return OceanCoastSurf {} }
+    let cs = c.sample(wx, wz)
+    let (clearance, d_eff) = (std.f32.max(0.0, wy - cs.bed_y), std.f32.max(0.0, cs.sdf_m))
+    let max_exp = 1.0 + c.spec.exposure_bias * 0.5
+    let max_reach = std.f32.max(c.spec.surf_width_m, c.spec.contact_width_m) * max_exp + c.spec.foam_warp_m * 1.5 + 2.0
+    let reef_near = wy > 0.0 && clearance < (wy * 1.8) / c.spec.break_ratio
+    let contact_near = clearance * 1.6 < c.spec.contact_width_m * max_exp + c.spec.foam_warp_m
+    if (!c.has_land || d_eff > max_reach) && !reef_near && !contact_near { return OceanCoastSurf {} }
+
+    let facing = ui.clamp01(0.5 + 0.5 * (-(cs.normal_x * ctx.wind_x + cs.normal_z * ctx.wind_z)))
+    let exp_mul = 1.0 - c.spec.exposure_bias * 0.45 + c.spec.exposure_bias * 0.90 * facing
+    let (ox, oz) = (ctx.cos_p * 0.35, ctx.sin_p * 0.35)
+    let (pn, pt) = if cs.normal_x * cs.normal_x + cs.normal_z * cs.normal_z > 1.0e-4 {
+        (wx * cs.normal_x + wz * cs.normal_z, -wx * cs.normal_z + wz * cs.normal_x)
+    } else { (wx, wz) }
+    let w1 = c.noise_a.perlin2(wx * 0.17 + ox, wz * 0.17 + oz).value
+    let w2 = c.noise_b.perlin2(wx * 0.46 - oz * 0.6, wz * 0.46 + ox * 0.6).value
+    let (warp, warp_fine) = (c.spec.foam_warp_m * (0.68 * w1 + 0.32 * w2), c.spec.foam_warp_m * w2)
+    let fine_break = 0.78 + 0.22 * (0.5 + 0.5 * c.noise_c.perlin2(wx * 1.35 + ox, wz * 1.35 - oz).value)
+
+    let contact_d = if c.has_land { std.f32.min(d_eff, clearance * 1.6) } else { clearance * 1.6 }
+    let cw = c.spec.contact_width_m * exp_mul
+    let contact = if cw > 1.0e-4 { 1.0 - ocean_foam_smooth01(0.0, cw, std.f32.max(0.0, contact_d + 0.35 * warp_fine)) } else { 0.0 }
+    let (contact_lip, contact_tail) = (contact * contact * 0.95 * fine_break, contact * 0.78)
+
+    let (env, ring_fresh, ring_aged, patch): (f32, f32, f32, f32) = if c.has_land && c.spec.surf_width_m > 1.0e-4 {
+        let (w_surf, d_surf) = (c.spec.surf_width_m * exp_mul, std.f32.max(0.0, d_eff + warp))
+        let ev = std.f32.pow(1.0 - ocean_foam_smooth01(0.0, w_surf, d_surf), 1.05)
+        let cyc = ctx.phase / std.f32.TAU
+        let band = if c.spec.surf_rings > 1.0e-4 {
+            let ru = (d_surf / w_surf) * c.spec.surf_rings + cyc + 0.22 * w1
+            let rf = ru - std.f32.floor(ru)
+            let trail = std.f32.exp(-std.f32.max(0.0, rf - 0.14) * 2.3) * (1.0 - ocean_foam_smooth01(0.78, 1.0, rf))
+            ocean_foam_smooth01(0.0, 0.14, rf) * trail
+        } else { 0.72 }
+        let rec_u = (d_surf / w_surf) * std.f32.max(c.spec.surf_rings * 0.75, 0.5) - cyc + 0.31 * w2
+        let rrf = rec_u - std.f32.floor(rec_u)
+        let rec_band = ocean_foam_smooth01(0.0, 0.22, rrf) * (1.0 - ocean_foam_smooth01(0.22, 0.95, rrf))
+        let pa = 0.28 + 0.72 * ui.clamp01(0.55 + 0.65 * c.noise_b.perlin2(wx * 0.29 + 7.1, wz * 0.29 - 4.3).value)
+        let streak = 0.45 + 0.55 * ui.clamp01(0.5 + 0.75 * c.noise_c.perlin2(pn * 0.28 + ox * 0.4, pt * 0.85 + oz * 0.4).value)
+        let crest = ui.clamp01(0.5 + 0.5 * (wy / std.f32.max(ctx.hs_m * 0.35, 0.25)))
+        let ridge = ev * band * pa * (0.58 + 0.42 * streak)
+        (ev, ridge * (0.52 + 0.56 * crest), ev * (0.52 * band + 0.56 * rec_band + 0.34) * pa * streak * (1.0 - 0.20 * crest), pa)
+    } else { (0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+
+    let reef = if clearance > 0.05 && wy > 0.0 {
+        let ratio = (wy * 1.8) / std.f32.max(clearance, 0.35)
+        if ratio > c.spec.break_ratio { ocean_foam_smooth01(c.spec.break_ratio, c.spec.break_ratio * 2.2, ratio) * 0.85 } else { 0.0 }
+    } else { 0.0 }
+
+    let strength = c.spec.surf_strength * (0.75 + 0.25 * exp_mul)
+    let fresh = std.f32.min(0.95, std.f32.max(std.f32.max(contact_lip, ring_fresh), reef * fine_break) * strength)
+    let aged = std.f32.min(0.90, std.f32.max(contact_tail, ring_aged) * strength)
+    let air_raw = std.f32.max(std.f32.max(fresh, aged * 0.85), std.f32.max(env * 0.55 * patch, reef * 0.9))
+    let wash = (0.25 * std.f32.min(1.0, env) * ctx.sin_p).to_f64()
+    OceanCoastSurf {
+        fresh, aged, air: ui.clamp01(air_raw * std.f32.min(strength, 1.4)),
+        wash_x: wash * cs.normal_x.to_f64(), wash_z: wash * cs.normal_z.to_f64(),
+    }
+}
+
+/// Bake a view-dependent projected-grid coastal ocean mesh and matched shading maps at `t_s`.
+/// Deterministic and bit-identical for any `std.tasks.Tasks` worker count.
+pub fn Ocean.bake_coastal_view(
+    o: Ocean, t_s: f32, coast: OceanCoast, options: OceanViewOptions,
+) -> OceanViewBake needs { std.tasks.Tasks } fails { Error } {
+    ocean_bake_view_impl(o, t_s, options.view, options.foam, options.optics, coast, true)?
+}
+
+// ── Stateless, loop-safe spindrift surf mist ────────────────────────────────
+
+priv fn OceanCoast.select_mist_sites(coast: OceanCoast, spec: OceanMistSpec, wx: f32, wz: f32) -> Vec<CoastMistSite> {
+    let cands: Vec<CoastMistSite> = []
+    for iz in 0u64..coast.nz {
+        let row = iz * coast.nx
+        for ix in 0u64..coast.nx {
+            let idx = row + ix
+            let d = coast.sdf[idx]
+            if d <= 0.0 || d > spec.band_m { continue }
+            let facing = ui.clamp01(0.5 + 0.5 * (-(coast.grad_x[idx] * wx + coast.grad_z[idx] * wz)))
+            if facing < spec.min_exposure { continue }
+            let key = std.hash.mix64(spec.seed ^ std.hash.mix64((iz << 32u64) | ix))
+            let jitter = ((key >> 40u64) & 0xFF_FFFFu64).to_f32() * OCEAN_SPRAY_INV_U24
+            cands.push(CoastMistSite {
+                x: coast.spec.origin_x + ix.to_f32() * coast.dx,
+                z: coast.spec.origin_z + iz.to_f32() * coast.dz,
+                facing, score: facing * 0.75 + jitter * 0.25, key,
+            })
+        }
+    }
+    cands.sort_by { a, b =>
+        if a.score > b.score { Ordering.Less }
+        else if a.score < b.score { Ordering.Greater }
+        else if a.key < b.key { Ordering.Less }
+        else if a.key > b.key { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    let (cap, min_d2) = (spec.max_puffs.to_u64(), spec.spacing_m * spec.spacing_m)
+    let chosen = Vec.with_capacity<CoastMistSite>(std.num.min<u64>(cap, cands.len()))
+    for cand in cands.view_of() {
+        if chosen.len() >= cap { break }
+        let ok = for prev in chosen.view_of() {
+            let (dx, dz) = (cand.x - prev.x, cand.z - prev.z)
+            if dx * dx + dz * dz < min_d2 { break false }
+        } else { true }
+        if ok { chosen.push(cand) }
+    }
+    chosen
+}
+
+/// Generate deterministic, stateless, loop-safe wind-blown `Mist3D` spindrift puffs above surf.
+/// Sites depend only on `coast`, wind direction, and `spec` (never `t_s`) so puffs never pop.
+pub fn Ocean.surf_mist(
+    o: Ocean, t_s: f32, coast: OceanCoast, spec: OceanMistSpec,
+) -> Vec<OceanMistPuff> fails { Error } {
+    spec.validate()?
+    if !coast.has_land || coast.nx < 2u64 || coast.nz < 2u64 || spec.max_puffs == 0u32 || spec.extinction == 0.0 {
+        return []
+    }
+    let wd = if std.f32.is_finite(o.wind_dir_rad) { o.wind_dir_rad.to_f64() } else { 0.0 }
+    let (wx, wz) = (std.f64.cos(wd).to_f32(), std.f64.sin(wd).to_f32())
+    let chosen = coast.select_mist_sites(spec, wx, wz)
+    if chosen.is_empty() { return [] }
+
+    let t_raw = if std.f32.is_finite(t_s) { t_s.to_f64() } else { 0.0 }
+    let (t_w, eff_life, inv_life) = ocean_coast_loop_clock(t_raw, spec.life_s, o.loop_period_s)
+    let life_f = eff_life.to_f32()
+    let frame = o.evaluate(t_w.to_f32())
+    let hs_ref = std.f32.max(ocean_sig_wave_height(o).to_f32() * 0.35, 0.25)
+    let drift_v = std.f32.max(0.0, o.wind_speed) * spec.drift_scale
+    let (x_axis, y_axis) = (v3(wx, 0.0, wz), v3(0.0, 1.0, 0.0))
+    let z_axis = x_axis.cross(y_axis)
+
+    let out = Vec.with_capacity<OceanMistPuff>(chosen.len())
+    for site in chosen.view_of() {
+        let ph_h = std.hash.mix64(site.key ^ 0x517c_c1b7_2722_0a95u64)
+        let u_raw = t_w * inv_life + ((ph_h >> 40u64) & 0xFF_FFFFu64).to_f64() / 16777216.0
+        let u = (u_raw - std.f64.floor(u_raw)).to_f32()
+        let s_env = std.f32.sin(std.f32.PI * u)
+        let wy = frame.sample(site.x, site.z).disp.y
+        let surge = 0.45 + 0.55 * ui.clamp01(0.5 + 0.5 * (wy / hs_ref))
+        let exp_mul = 1.0 - coast.spec.exposure_bias * 0.45 + coast.spec.exposure_bias * 0.90 * site.facing
+        let ext = spec.extinction * s_env * s_env * surge * exp_mul
+        if !std.f32.is_finite(ext) || ext < 1.0e-4 { continue }
+        let (age, sqrt_u, grow) = (u * life_f, std.f32.sqrt(std.f32.max(u, 0.0)), 0.65 + 0.90 * u)
+        let origin = v3(
+            site.x + wx * drift_v * age,
+            std.f32.max(0.0, wy) + 0.35 * spec.height_m + spec.rise_m * sqrt_u,
+            site.z + wz * drift_v * age,
+        )
+        let (rx, ry, rz) = (spec.radius_m * grow * 1.4, spec.height_m * (0.75 + 0.55 * sqrt_u), spec.radius_m * grow)
+        let vy = spec.rise_m / (2.0 * std.f32.max(sqrt_u, 0.15) * life_f)
+        let pose = Transform3D { x: x_axis.mul(rx), y: y_axis.mul(ry), z: z_axis.mul(rz), origin }
+        let mist = Mist3D {
+            extinction: v3(ext, ext, ext), source: spec.source,
+            travel: v3(wx * drift_v, vy, wz * drift_v).mul(spec.shutter_s),
+            roll: u * 1.6, folds: spec.folds, seed: site.key,
+        }
+        out.push(OceanMistPuff { pose, mist })
+    }
+    out
+}
