@@ -1,5 +1,5 @@
-/// Bounded `ffmpeg` batch-selection arguments and zero-PNG `ffprobe` frame-count
-/// fallback for `src/host/measure/sheet_cli.blood`.
+/// Bounded `ffmpeg` batch-selection arguments, SDR PNG color-tag normalization,
+/// and zero-PNG `ffprobe` frame-count fallback for `src/host/measure/sheet_cli.blood`.
 namespace bloodshot
 
 /// Largest 0-based frame index whose exclusive `trim=end_frame` (`idx + 1`) stays
@@ -8,6 +8,85 @@ priv const SHEET_TRIM_MAX_INDEX: u64 = 9_223_372_036_854_775_805u64
 
 /// Largest `-frames:v` count that stays strictly below `INT64_MAX`.
 priv const SHEET_FRAMES_MAX_COUNT: u64 = 9_223_372_036_854_775_806u64
+
+/// Tags decoded full-range `rgb24` SDR frames as sRGB so FFmpeg emits a PNG `sRGB`
+/// chunk instead of carrying a video's `bt709` transfer tag into `cICP`/`gAMA`.
+/// Without this, macOS ImageIO converts extracted BT.709 PNGs into `kCGColorSpaceSRGB`
+/// on load and darkens shadows relative to the raw decoded RGB.
+priv const SHEET_SRGB_PNG_TAG: str =
+    "format=rgb24,setparams=range=full:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=gbr"
+
+priv fn sheet_is_sdr_transfer(trc: str) -> bool {
+    trc == "bt709"
+        || trc == "smpte170m"
+        || trc == "smpte240m"
+        || trc == "bt470m"
+        || trc == "bt470bg"
+        || trc == "iec61966-2-1"
+        || trc == "unknown"
+        || trc == "N/A"
+        || trc.len() == 0
+}
+
+priv fn sheet_is_rgb_stream(color_space: str, pix_fmt: str) -> bool {
+    color_space == "gbr"
+        || pix_fmt.contains("rgb")
+        || pix_fmt.contains("bgr")
+        || pix_fmt.contains("gbr")
+}
+
+/// Parses `ffprobe -of default=noprint_wrappers=1` stream color fields into the
+/// `-vf` suffix that keeps extracted SDR PNGs pixel-exact against raw decoded
+/// `rgb24`. Leaves HDR (`smpte2084`, `arib-std-b67`) and other non-SDR transfers
+/// untouched by returning `""`.
+priv fn sheet_parse_video_color_filter(raw: str) -> str {
+    let trc: str = ""
+    let range: str = ""
+    let space: str = ""
+    let pix_fmt: str = ""
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.starts_with("color_transfer=") {
+            trc = ln[15..ln.len()].clone()
+        } else if ln.starts_with("color_range=") {
+            range = ln[12..ln.len()].clone()
+        } else if ln.starts_with("color_space=") {
+            space = ln[12..ln.len()].clone()
+        } else if ln.starts_with("pix_fmt=") {
+            pix_fmt = ln[8..ln.len()].clone()
+        }
+    }
+    if !sheet_is_sdr_transfer(trc) { return "" }
+    if sheet_is_rgb_stream(space, pix_fmt) { return SHEET_SRGB_PNG_TAG.clone() }
+    if range == "pc" || pix_fmt.starts_with("yuvj") {
+        return "scale=in_range=pc:out_range=pc,$SHEET_SRGB_PNG_TAG"
+    }
+    "scale=in_range=tv:out_range=pc,$SHEET_SRGB_PNG_TAG"
+}
+
+/// Joins two optional FFmpeg filtergraph segments with `,`.
+priv fn sheet_append_filter(base: str, extra: str) -> str {
+    if extra.len() == 0 { return base.clone() }
+    if base.len() == 0 { return extra.clone() }
+    "$base,$extra"
+}
+
+/// Builds the `ffmpeg` argv for extracting PNGs with an optional `-vf` chain.
+priv fn sheet_extract_video_args(video: str, pattern: str, vf: str) -> Vec<str> {
+    let args: Vec<str> = [
+        "-nostdin", "-y", "-loglevel", "error",
+        "-i", video.clone(),
+    ]
+    if vf.len() > 0 {
+        args.push("-vf")
+        args.push(vf.clone())
+    }
+    args.push("-fps_mode")
+    args.push("passthrough")
+    args.push(pattern.clone())
+    args
+}
 
 /// Sums the frame count covered by inclusive `(lo, hi)` runs in `runs[start..end]`,
 /// returning `.None` on inverted runs or overflow past `SHEET_FRAMES_MAX_COUNT`.
@@ -41,9 +120,10 @@ priv fn sheet_select_batch_filter(runs: [(u64, u64)], start: u64, end: u64) -> s
 
 /// Builds the `ffmpeg` argv for extracting one batch of `runs[start..end]` as PNGs.
 priv fn sheet_select_batch_args(
-    video: str, pattern: str, runs: [(u64, u64)], start: u64, end: u64,
+    video: str, pattern: str, runs: [(u64, u64)], start: u64, end: u64, color_vf: str,
 ) -> Vec<str> {
-    let vf = sheet_select_batch_filter(runs, start, end)
+    let sel_vf = sheet_select_batch_filter(runs, start, end)
+    let vf = sheet_append_filter(sel_vf, color_vf)
     let args: Vec<str> = [
         "-nostdin", "-y", "-loglevel", "error",
         "-i", video.clone(), "-vf", move vf,
@@ -100,6 +180,33 @@ priv fn sheet_run_ffprobe(args: Vec<str>) -> Option<(str, str)> needs { std.sys.
     }
     if !(ran.status is std.sys.Exit.Code { code: 0u8 }) { return .None }
     .Some((ran.stdout, ran.stderr))
+}
+
+/// Probes `(nb_frames, fps, color_vf)` in one `ffprobe` call; returns `(0, 0.0, "")`
+/// when `ffprobe` is unavailable or fails.
+priv fn sheet_probe_video_stream(path: str) -> (u64, f64, str) needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=nb_frames,avg_frame_rate,color_transfer,color_range,color_space,pix_fmt",
+        "-of", "default=noprint_wrappers=1", path.clone(),
+    ]
+    let txt = match sheet_run_ffprobe(args) {
+        .Some((stdout, _)) => stdout
+        .None => return (0, 0.0, "")
+    }
+    let frames: u64 = 0
+    let fps = 0.0
+    let lines = txt.lines()
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.starts_with("nb_frames=") {
+            frames = std.num.parse_u64(ln[10..ln.len()].clone()) ?? 0
+        } else if ln.starts_with("avg_frame_rate=") {
+            fps = sheet_parse_rate(ln[15..ln.len()].clone())
+        }
+    }
+    let color_vf = sheet_parse_video_color_filter(txt)
+    (frames, fps, move color_vf)
 }
 
 /// Counts video frames without writing temporary PNGs when a container omits
