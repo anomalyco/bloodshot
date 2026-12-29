@@ -26,6 +26,8 @@ bool pt_material_validate(const Material *m, char *reason, size_t cap) {
   if (!integer(m->close_y.w,0,5))
     return mat_fail(reason,cap,"reflection_set=%g out of integer [0, 5]",m->close_y.w);
   if (kind==BS_DRAW_CRYO) return mat_fail(reason,cap,"Scene3D cryo fields require the Metal backend");
+  if (kind==BS_DRAW_PLUME && m->detail.x==BS_PLUME_EXT)
+    return mat_fail(reason,cap,"Scene3D plume extended shape/look fields require the Metal backend");
   if (kind==BS_DRAW_MIST) {
     if (m->cone.y!=sat(m->cone.y))
       return mat_fail(reason,cap,"mist folds=%g out of [0, 1]",m->cone.y);

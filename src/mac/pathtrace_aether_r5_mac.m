@@ -228,7 +228,8 @@ bool bs_aether_r5_solve(id<MTLCommandBuffer> cb, const BsAetherR5Spec *sp, char 
                NULL, 0, NULL, 0, nil, NULL, 0, R5_TEX(g_coef[l - 1], g_coef[l]));
     }
     simd_float3 w0 = simd_clamp(au->albedo.xyz, simd_make_float3(0,0,0), simd_make_float3(0.999f,0.999f,0.999f));
-    if (w0.x + w0.y + w0.z < 1e-4f) w0 = simd_make_float3(0.92f, 0.93f, 0.95f);
+    if (au->ext.meta.x <= 0.5f && ((unsigned)au->mode.y & BsPlumeSteamOnly) != 0u && w0.x + w0.y + w0.z < 1e-4f)
+        w0 = simd_make_float3(0.92f, 0.93f, 0.95f);
     // meta = (omega, g1, coupled, level); meta.z stays 0 here (coupled mode uses 1),
     // and coarse levels (meta.w > 0) solve signed defect corrections.
     R5DiffUni du0 = { simd_make_float4(0), simd_make_float4(0), simd_make_float4(0),

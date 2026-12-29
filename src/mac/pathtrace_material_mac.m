@@ -25,6 +25,109 @@ static bool bs_mat_fail(char *reason, size_t cap, const char *fmt, ...) {
     return false;
 }
 
+static inline float bs_nz(float x) { return x == 0.0f ? 0.0f : x; }
+static inline simd_float4 bs_nz4(simd_float4 v) {
+    return simd_make_float4(bs_nz(v.x), bs_nz(v.y), bs_nz(v.z), bs_nz(v.w));
+}
+
+BsPlumeExt bs_plume_ext_default(void) {
+    return (BsPlumeExt){
+        .meta   = simd_make_float4(0.0f, 0.0f, 0.0f, 0.0f),
+        .shape0 = simd_make_float4(0.0f, 0.0f, 0.0f, 1.0f),
+        .shape1 = simd_make_float4(0.0f, 0.044f, 0.0f, 0.0f),
+        .shape2 = simd_make_float4(0.0f, 1.0f, 0.0f, 0.0f),
+        .shape3 = simd_make_float4(1.0f, 0.0f, 1.0f, 1.0f),
+        .shape4 = simd_make_float4(0.0f, 0.0f, 0.0f, 0.0f),
+        .look0  = simd_make_float4(0.0f, 0.5f, 1.0f, 0.0f),
+        .look1  = simd_make_float4(0.0f, 1.0f, 1.0f, 1.0f),
+        .look2  = simd_make_float4(0.0f, 0.0f, 0.0f, 0.0f),
+        .look3  = simd_make_float4(1.0f, 1.0f, 0.0f, 1.0f),
+        .look4  = simd_make_float4(1.0f, 1.0f, 1.0f, 0.0f),
+    };
+}
+
+bool bs_plume_ext_validate(const BsObject *o, BsPlumeExt *out, char *reason, size_t cap) {
+    const float *raw = (const float *)o;
+    for (int j = 0; j < BS_DRAW_WORDS; ++j) {
+        if (!isfinite(raw[j]))
+            return bs_mat_fail(reason, cap, "non-finite plume extension slot %d", j);
+    }
+    if (raw[BS_PEXT_VERSION] != (float)BS_PLUME_EXT_VERSION)
+        return bs_mat_fail(reason, cap, "unsupported plume extension version=%g", raw[BS_PEXT_VERSION]);
+    if (raw[BS_PEXT_RESERVED_46] != 0.0f)
+        return bs_mat_fail(reason, cap, "plume extension reserved slot 46 must be 0");
+    static const struct { uint8_t slot; float lo, hi; const char *name; } ranges[] = {
+        { BS_PEXT_SOURCE_NOISE,           0.0f,   1.0f,  "shape.source_noise" },
+        { BS_PEXT_PUFF_FREQ_HZ,          -1.0f,  20.0f,  "shape.puff_freq_hz" },
+        { BS_PEXT_PREMIX,                 0.0f,   1.0f,  "shape.premix" },
+        { BS_PEXT_BUOYANCY,              -2.0f,  10.0f,  "shape.buoyancy" },
+        { BS_PEXT_SMOKE_WEIGHT,           0.0f,   5.0f,  "shape.smoke_weight" },
+        { BS_PEXT_DISSIPATION,            0.0f,  10.0f,  "shape.dissipation" },
+        { BS_PEXT_EVAPORATION,            0.0f,   5.0f,  "shape.evaporation" },
+        { BS_PEXT_DISTURBANCE,            0.0f,   2.0f,  "shape.disturbance" },
+        { BS_PEXT_SHREDDING,              0.0f,   2.0f,  "shape.shredding" },
+        { BS_PEXT_VORTICITY,              0.0f,   3.0f,  "shape.vorticity" },
+        { BS_PEXT_BAROCLINIC,             0.0f,   2.0f,  "shape.baroclinic" },
+        { BS_PEXT_FLAME_LIFESPAN_S,       0.0f,  10.0f,  "shape.flame_lifespan_s" },
+        { BS_PEXT_COOLING_RATE,           0.0f,  10.0f,  "shape.cooling_rate" },
+        { BS_PEXT_RAD_COOLING,            0.0f,   5.0f,  "shape.rad_cooling" },
+        { BS_PEXT_SOOT_YIELD,             0.0f,   5.0f,  "shape.soot_yield" },
+        { BS_PEXT_CURL_SCALE,             0.0f,   2.0f,  "shape.curl_scale" },
+        { BS_PEXT_REST_PERIOD_S,          0.0f,   4.0f,  "shape.rest_period_s" },
+        { BS_PEXT_COLD_BUOYANCY,         -2.0f,   5.0f,  "shape.cold_buoyancy" },
+        { BS_PEXT_DETAIL_AMP,             0.0f,   2.0f,  "look.detail_amp" },
+        { BS_PEXT_DETAIL_SCALE,           0.1f,   8.0f,  "look.detail_scale" },
+        { BS_PEXT_STRAIN_MAX,             0.0f,  12.0f,  "look.strain_max" },
+        { BS_PEXT_DENSITY_TOE,            0.0f,   0.95f, "look.density_toe" },
+        { BS_PEXT_DENSITY_GAMMA,          0.2f,   4.0f,  "look.density_gamma" },
+        { BS_PEXT_SHADOW_DENSITY,         0.05f,  8.0f,  "look.shadow_density" },
+        { BS_PEXT_ANISOTROPY_BACK,       -0.95f,  0.0f,  "look.anisotropy_back" },
+        { BS_PEXT_BACK_WEIGHT,            0.0f,   1.0f,  "look.back_weight" },
+        { BS_PEXT_MULTI_SCATTER,          0.0f,   2.0f,  "look.multi_scatter" },
+        { BS_PEXT_EMIT_TOE,               0.0f,   0.95f, "look.emit_toe" },
+        { BS_PEXT_EMIT_GAMMA,             0.2f,   4.0f,  "look.emit_gamma" },
+        { BS_PEXT_SOOT_MASK_FIRE,         0.0f,   1.0f,  "look.soot_mask_fire" },
+        { BS_PEXT_FIRE_SCATTER_SCALE,     0.0f,   4.0f,  "look.fire_scatter_scale" },
+        { BS_PEXT_FIRE_SCATTER_TIGHTNESS, 0.2f,   8.0f,  "look.fire_scatter_tightness" },
+        { BS_PEXT_LIGHT_SCALE,            0.0f,  16.0f,  "look.light_scale" },
+        { BS_PEXT_CORE_WEIGHT,            0.0f,   2.0f,  "look.core_weight" },
+        { BS_PEXT_SOOT_ALPHA,             0.0f,   3.0f,  "look.soot_alpha" },
+    };
+    for (size_t i = 0; i < sizeof(ranges) / sizeof(ranges[0]); ++i) {
+        float v = raw[ranges[i].slot];
+        if (!bs_in(v, ranges[i].lo, ranges[i].hi))
+            return bs_mat_fail(reason, cap, "plume %s=%g out of [%g, %g]",
+                               ranges[i].name, v, ranges[i].lo, ranges[i].hi);
+    }
+    if (!bs_integer(raw[BS_PEXT_DETAIL], 0.0f, (float)BS_PLUME_DETAIL_MAX))
+        return bs_mat_fail(reason, cap, "plume look.detail=%g out of integer [0, %d]",
+                           raw[BS_PEXT_DETAIL], BS_PLUME_DETAIL_MAX);
+    float dToe = raw[BS_PEXT_DENSITY_TOE], dCeil = raw[BS_PEXT_DENSITY_CEIL];
+    if (!(dCeil > 0.0f && dCeil <= 4.0f && dCeil > dToe))
+        return bs_mat_fail(reason, cap, "plume look.density_ceil=%g must be in (0, 4] and > density_toe=%g",
+                           dCeil, dToe);
+    float eToe = raw[BS_PEXT_EMIT_TOE], eCeil = raw[BS_PEXT_EMIT_CEIL];
+    if (!(eCeil > 0.0f && eCeil <= 2.0f && eCeil > eToe))
+        return bs_mat_fail(reason, cap, "plume look.emit_ceil=%g must be in (0, 2] and > emit_toe=%g",
+                           eCeil, eToe);
+    if (out) {
+        *out = (BsPlumeExt){
+            .meta   = simd_make_float4(1.0f, (float)BS_PLUME_EXT_VERSION, 0.0f, 0.0f),
+            .shape0 = bs_nz4(o->maps),
+            .shape1 = bs_nz4(o->cone),
+            .shape2 = bs_nz4(o->lamp),
+            .shape3 = bs_nz4(o->media),
+            .shape4 = simd_make_float4(bs_nz(o->pbr.x), bs_nz(o->pbr.y), 0.0f, 0.0f),
+            .look0  = bs_nz4(o->scatter),
+            .look1  = bs_nz4(o->fuzz),
+            .look2  = bs_nz4(o->surface),
+            .look3  = bs_nz4(o->aux_maps),
+            .look4  = bs_nz4(o->spec_tint),
+        };
+    }
+    return true;
+}
+
 bool bs_material_validate(const BsObject *o, char *reason, size_t cap) {
     const float kind = o->finish.w;
     if (!bs_integer(kind, BS_DRAW_KIND_MIN, BS_DRAW_KIND_MAX))
@@ -37,6 +140,8 @@ bool bs_material_validate(const BsObject *o, char *reason, size_t cap) {
     if (!bs_integer(o->closeY.w, 0, 5))
         return bs_mat_fail(reason, cap, "reflection_set=%g out of integer [0, 5]", o->closeY.w);
     if (kind == BS_DRAW_CRYO) return bs_cryo_validate(o, reason, cap);
+    if (kind == BS_DRAW_PLUME && o->detail.x == BS_PLUME_EXT)
+        return bs_plume_ext_validate(o, NULL, reason, cap);
     if (kind == -8) {
         if (!bs_in(o->cone.y, 0, 1))
             return bs_mat_fail(reason, cap, "mist folds=%g out of [0, 1]", o->cone.y);

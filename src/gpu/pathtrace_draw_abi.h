@@ -170,10 +170,91 @@ enum BsDrawPlumeSlot {
 // Steam box: center 12, half sizes 16, medium/absorber coefficients 72/73.
 // Exclude box: affine pose 0..15, local half sizes 16..18, outer feather 72,
 //   solver-side solid flag 73 (0/1), linear velocity 88..90, angular velocity 92..94.
+// Plume ext (-4): optional companion record emitted immediately after its owning
+//   BS_DRAW_PLUME only when PlumeShape3D or PlumeLook3D differs from defaults.
+//   Slot 36 = BS_PLUME_EXT (-4), slot 37 = BS_PLUME_EXT_VERSION (1).
+//   Slots 0..35, 38..39, 46..71 retain neutral defaults (slot 47 = 1.0 normal_y_sign).
+//   Shape (solver-affecting, hashed into fluid-sim checkpoint key; 18 floats):
+//     40..43 (maps)   = shape0: source_noise, puff_freq_hz, premix, buoyancy
+//     72..75 (cone)   = shape1: smoke_weight, dissipation, evaporation, disturbance
+//     76..79 (lamp)   = shape2: shredding, vorticity, baroclinic, flame_lifespan_s
+//     80..83 (media)  = shape3: cooling_rate, rad_cooling, soot_yield, curl_scale
+//     44..45 (pbr.xy) = shape4.xy: rest_period_s, cold_buoyancy (46 reserved = 0)
+//   Look (refine/shading-only, excluded from fluid-sim checkpoint key; 20 floats):
+//     84..87 (scatter)   = look0: detail (0..4), detail_amp, detail_scale, strain_max
+//     88..91 (fuzz)      = look1: density_toe, density_ceil, density_gamma, shadow_density
+//     92..95 (surface)   = look2: anisotropy_back, back_weight, multi_scatter, emit_toe
+//     96..99 (aux_maps)  = look3: emit_ceil, emit_gamma, soot_mask_fire, fire_scatter_scale
+//     100..103 (spec_tint) = look4: fire_scatter_tightness, light_scale, core_weight, soot_alpha
 enum {
     BS_PLUME_EXHAUST = -1, BS_PLUME_STEAM_BOX = -2, BS_PLUME_EXCLUDE_BOX = -3,
+    BS_PLUME_EXT = -4,
+    BS_PLUME_EXT_VERSION = 1,
     BS_EXHAUST_MAX = 4, BS_STEAM_BOX_MAX = 8, BS_EXCLUDE_BOX_MAX = 16,
     BS_PLUME_MAX = 16,
+};
+
+enum BsPlumeDetailMode {
+    BS_PLUME_DETAIL_AUTO = 0,
+    BS_PLUME_DETAIL_LAMINAR = 1,
+    BS_PLUME_DETAIL_WISPY = 2,
+    BS_PLUME_DETAIL_BILLOW = 3,
+    BS_PLUME_DETAIL_DIFFUSE = 4,
+    BS_PLUME_DETAIL_MAX = 4,
+};
+
+// Named float-slot indices inside a BS_PLUME_EXT (-4) companion record.
+enum BsPlumeExtSlot {
+    BS_PEXT_VERSION = 37,
+    // shape0 (maps, 40..43)
+    BS_PEXT_SOURCE_NOISE = 40,
+    BS_PEXT_PUFF_FREQ_HZ = 41,
+    BS_PEXT_PREMIX = 42,
+    BS_PEXT_BUOYANCY = 43,
+    // shape4.xy (pbr.xy, 44..45; 46 reserved = 0, 47 = 1.0 normal_y_sign)
+    BS_PEXT_REST_PERIOD_S = 44,
+    BS_PEXT_COLD_BUOYANCY = 45,
+    BS_PEXT_RESERVED_46 = 46,
+    // shape1 (cone, 72..75)
+    BS_PEXT_SMOKE_WEIGHT = 72,
+    BS_PEXT_DISSIPATION = 73,
+    BS_PEXT_EVAPORATION = 74,
+    BS_PEXT_DISTURBANCE = 75,
+    // shape2 (lamp, 76..79)
+    BS_PEXT_SHREDDING = 76,
+    BS_PEXT_VORTICITY = 77,
+    BS_PEXT_BAROCLINIC = 78,
+    BS_PEXT_FLAME_LIFESPAN_S = 79,
+    // shape3 (media, 80..83)
+    BS_PEXT_COOLING_RATE = 80,
+    BS_PEXT_RAD_COOLING = 81,
+    BS_PEXT_SOOT_YIELD = 82,
+    BS_PEXT_CURL_SCALE = 83,
+    // look0 (scatter, 84..87)
+    BS_PEXT_DETAIL = 84,
+    BS_PEXT_DETAIL_AMP = 85,
+    BS_PEXT_DETAIL_SCALE = 86,
+    BS_PEXT_STRAIN_MAX = 87,
+    // look1 (fuzz, 88..91)
+    BS_PEXT_DENSITY_TOE = 88,
+    BS_PEXT_DENSITY_CEIL = 89,
+    BS_PEXT_DENSITY_GAMMA = 90,
+    BS_PEXT_SHADOW_DENSITY = 91,
+    // look2 (surface, 92..95)
+    BS_PEXT_ANISOTROPY_BACK = 92,
+    BS_PEXT_BACK_WEIGHT = 93,
+    BS_PEXT_MULTI_SCATTER = 94,
+    BS_PEXT_EMIT_TOE = 95,
+    // look3 (aux_maps, 96..99)
+    BS_PEXT_EMIT_CEIL = 96,
+    BS_PEXT_EMIT_GAMMA = 97,
+    BS_PEXT_SOOT_MASK_FIRE = 98,
+    BS_PEXT_FIRE_SCATTER_SCALE = 99,
+    // look4 (spec_tint, 100..103)
+    BS_PEXT_FIRE_SCATTER_TIGHTNESS = 100,
+    BS_PEXT_LIGHT_SCALE = 101,
+    BS_PEXT_CORE_WEIGHT = 102,
+    BS_PEXT_SOOT_ALPHA = 103,
 };
 
 enum BsPlumeSolverFlag {

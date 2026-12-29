@@ -211,7 +211,7 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
     float openDn = exp(-0.42f * cov.y);
 
     float3 w0 = clamp(au.albedo.rgb, float3(0.0f), float3(0.999f));
-    if (dot(w0, float3(1.0f)) < 1e-4f) w0 = float3(0.92f, 0.93f, 0.95f);
+    if (au.ext.meta.x <= 0.5f && (uint(au.mode.y) & 32u) != 0u && dot(w0, float3(1.0f)) < 1e-4f) w0 = float3(0.92f, 0.93f, 0.95f);
     const float3 luma = float3(0.2126f, 0.7152f, 0.0722f);
     bool steamOnly = (uint(au.mode.y) & 32u) != 0u;
     int mode = int(au.mode.x + 0.5f);
@@ -349,7 +349,7 @@ kernel void ae_multi_cascade(constant FireBox &s [[buffer(0)]], constant AetherU
     float3 uv = (float3(i) + 0.5f) / float3(d);
     float cell = ae_density_unit(au)*s.span.y / s.grid.y;
     float3 w0 = clamp(au.albedo.rgb, float3(0.0f), float3(0.999f));
-    if (dot(w0, float3(1.0f)) < 1e-4f) w0 = float3(0.92f, 0.93f, 0.95f);
+    if (au.ext.meta.x <= 0.5f && (uint(au.mode.y) & 32u) != 0u && dot(w0, float3(1.0f)) < 1e-4f) w0 = float3(0.92f, 0.93f, 0.95f);
     int mode = int(au.mode.x + 0.5f);
     float4 m0 = float4(shL0.read(i));
     float4 d0 = float4(shDir.read(i));

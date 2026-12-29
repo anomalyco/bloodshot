@@ -12,15 +12,16 @@ struct AetherUni {
     float4 mode, albedo, optics, sunDir, sunRad, skyRad, gndRad, pt0Pos, pt0Flux, pt1Pos, pt1Flux;
     float4 micro;
     float4 excl[64];
+    PlumeExt ext;
 };
-static_assert(sizeof(AetherUni) == 1216 && alignof(AetherUni) == 16 &&
+static_assert(sizeof(AetherUni) == 1392 && alignof(AetherUni) == 16 &&
               __builtin_offsetof(AetherUni, mode) == 0 && __builtin_offsetof(AetherUni, albedo) == 16 &&
               __builtin_offsetof(AetherUni, optics) == 32 && __builtin_offsetof(AetherUni, sunDir) == 48 &&
               __builtin_offsetof(AetherUni, sunRad) == 64 && __builtin_offsetof(AetherUni, skyRad) == 80 &&
               __builtin_offsetof(AetherUni, gndRad) == 96 && __builtin_offsetof(AetherUni, pt0Pos) == 112 &&
               __builtin_offsetof(AetherUni, pt0Flux) == 128 && __builtin_offsetof(AetherUni, pt1Pos) == 144 &&
               __builtin_offsetof(AetherUni, pt1Flux) == 160 && __builtin_offsetof(AetherUni, micro) == 176 &&
-              __builtin_offsetof(AetherUni, excl) == 192,
+              __builtin_offsetof(AetherUni, excl) == 192 && __builtin_offsetof(AetherUni, ext) == 1216,
               "AetherUni ABI");
 
 inline float ae_exclude_mask(constant float4 *excl, uint count, float3 p) {
@@ -145,7 +146,13 @@ kernel void ae_diverge_open(constant FireBox &s [[buffer(0)]], constant MgLevel 
     float expansion = 0.0f;
     if (ml.meta.w <= 0.5f) {
         bool combDiv = (uint(s.solver.x + 0.5f) & 2048u) != 0u;
-        expansion = ((combDiv ? 0.038f : 0.023f) + 0.028f * max(s.lo.w, 0.0f)) * voxel(gas, i).z;
+        // 0.5 * div is h * (nabla . u) in m/s per cell; scale thermal expansion
+        // linearly with cell size below the 2 cm reference cell so macro flames
+        // (e.g. 1 mm candle cells) keep bounded physical divergence (s^-1) while
+        // meter-scale grids (h >= 0.02 m) stay bit-identical.
+        float hCell = s.span.y / max(s.grid.y, 1.0f);
+        float hScale = min(hCell * 50.0f, 1.0f);
+        expansion = ((combDiv ? 0.038f : 0.023f) + 0.028f * max(s.lo.w, 0.0f)) * hScale * voxel(gas, i).z;
         if (s.streams.x > 0) {
             expansion += 1.238f * s.power.w * voxel(pulse, i).x * (s.span.y / s.grid.y) / max(0.051f, s.tip.w);
         } else if (s.power.w > 0 && s.clock.x < 0.121f) {

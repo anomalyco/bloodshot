@@ -15,6 +15,7 @@ typedef struct {
     BsFireJet jets[BS_BURST_STREAMS];
     simd_float4 trail; // start, duration, radius, extinction
     simd_float4 solver; // flags, render mode, coupled lighting endpoint and order
+    BsPlumeExt ext;     // unpacked BS_PLUME_EXT (defaults with meta.x == 0 when absent)
 } BsFireBox;
 
 static_assert(sizeof(BsFireLight) == 48 && alignof(BsFireLight) == 16 &&
@@ -25,7 +26,7 @@ static_assert(sizeof(BsFireJet) == 48 && alignof(BsFireJet) == 16 &&
               offsetof(BsFireJet, reach) == 0 && offsetof(BsFireJet, bow) == 16 &&
               offsetof(BsFireJet, shape) == 32,
               "BsFireJet must match MSL FireJet in pathtrace_fluid_mac.m");
-static_assert(sizeof(BsFireBox) == 2112 && alignof(BsFireBox) == 16 &&
+static_assert(sizeof(BsFireBox) == 2288 && sizeof(BsFireBox) < 4096 && alignof(BsFireBox) == 16 &&
               offsetof(BsFireBox, lo) == 0 && offsetof(BsFireBox, span) == 16 &&
               offsetof(BsFireBox, grid) == 32 && offsetof(BsFireBox, tip) == 48 &&
               offsetof(BsFireBox, jet) == 64 && offsetof(BsFireBox, chemistry) == 80 &&
@@ -33,7 +34,8 @@ static_assert(sizeof(BsFireBox) == 2112 && alignof(BsFireBox) == 16 &&
               offsetof(BsFireBox, sky) == 128 && offsetof(BsFireBox, lights) == 144 &&
               offsetof(BsFireBox, streams) == 528 && offsetof(BsFireBox, jets) == 544 &&
               offsetof(BsFireBox, trail) == 2080 &&
-              offsetof(BsFireBox, solver) == 2096,
+              offsetof(BsFireBox, solver) == 2096 &&
+              offsetof(BsFireBox, ext) == 2112,
               "BsFireBox must match MSL FireBox in pathtrace_fluid_mac.m");
 
 // Opaque mid-shutter obstacles for secondary packet flights.

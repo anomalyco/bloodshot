@@ -50,6 +50,21 @@ inline CoalLight coal_pick_ris(device const CoalLight *lights, uint n, float3 po
 }
 
 // Shared volume packet and grid samplers for steam, droplets and light connections.
+struct PlumeExt {
+    float4 meta;   // has_ext (0/1), version (0 or 1), 0, 0
+    float4 shape0; // source_noise, puff_freq_hz, premix, buoyancy
+    float4 shape1; // smoke_weight, dissipation, evaporation, disturbance
+    float4 shape2; // shredding, vorticity, baroclinic, flame_lifespan_s
+    float4 shape3; // cooling_rate, rad_cooling, soot_yield, curl_scale
+    float4 shape4; // rest_period_s, cold_buoyancy, 0, 0
+    float4 look0;  // detail (0..4), detail_amp, detail_scale, strain_max
+    float4 look1;  // density_toe, density_ceil, density_gamma, shadow_density
+    float4 look2;  // anisotropy_back, back_weight, multi_scatter, emit_toe
+    float4 look3;  // emit_ceil, emit_gamma, soot_mask_fire, fire_scatter_scale
+    float4 look4;  // fire_scatter_tightness, light_scale, core_weight, soot_alpha
+};
+static_assert(sizeof(PlumeExt) == 176 && alignof(PlumeExt) == 16, "PlumeExt ABI");
+
 struct AetherUni {
     float4 mode;    // render_mode, solver_flags, max_bounces, majorant_max
     float4 albedo;  // spectral omega0 rgb, hg anisotropy g
@@ -64,8 +79,10 @@ struct AetherUni {
     float4 pt1Flux; // secondary point light flux rgb, pad
     float4 micro;   // shutter ticks (open/close), rest radius (0 disables), Worley offset
     float4 excl[64]; // up to 16 OBBs: 3 inv-rot rows (xyz, -dot(r,c)), (half_xyz, feather)
+    PlumeExt ext;    // unpacked BS_PLUME_EXT (defaults with meta.x == 0 when absent)
 };
-static_assert(sizeof(AetherUni) == 1216 && __builtin_offsetof(AetherUni, excl) == 192, "AetherUni ABI");
+static_assert(sizeof(AetherUni) == 1392 && __builtin_offsetof(AetherUni, excl) == 192 &&
+              __builtin_offsetof(AetherUni, ext) == 1216, "AetherUni ABI");
 
 constant uint kPlumeMax = 16u;
 constant uint kPlumeTexPerSlot = 8u;
@@ -94,14 +111,16 @@ struct PlumeGpuDesc {
     float4 activeCenter; // conservative nonempty AABB center xyz, 1 if nonempty else 0
     float4 activeExtent; // conservative nonempty AABB half-size xyz, 0
     float4 micro;        // shutter ticks (open/close), rest radius (0 disables), Worley offset
+    PlumeExt ext;        // unpacked BS_PLUME_EXT (defaults with meta.x == 0 when absent)
 };
-static_assert(sizeof(PlumeGpuDesc) == 272 && alignof(PlumeGpuDesc) == 16, "PlumeGpuDesc ABI");
+static_assert(sizeof(PlumeGpuDesc) == 448 && alignof(PlumeGpuDesc) == 16 &&
+              __builtin_offsetof(PlumeGpuDesc, ext) == 272, "PlumeGpuDesc ABI");
 
 struct PlumeTable {
     uint4 header;    // x = count (0..16), y = emitCount, z = pad, w = pad
     PlumeGpuDesc slot[16];
 };
-static_assert(sizeof(PlumeTable) == 16 + 16 * 272, "PlumeTable ABI");
+static_assert(sizeof(PlumeTable) == 16 + 16 * 448, "PlumeTable ABI");
 
 // Compact lighting/optics slice shared by single-plume and multi-plume trackers
 // so callers never copy the 1 KB scene-wide exclusion-box array by value.

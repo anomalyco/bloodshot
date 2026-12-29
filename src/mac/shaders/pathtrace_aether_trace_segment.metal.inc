@@ -7,7 +7,7 @@ void thermal_segment(World scene, device const Object *objects, device const Map
     uint pc = has_thermal ? plume_count(bank) : 0u;
     if (pc > 1u) {
         thermal_segment_multi(scene, objects, bank, q, map, soot, sootDir, au, cam, r, end, time, u, seed,
-                              power, radiance, pitch, volHit);
+                              power, radiance, pitch, volHit, mx.lut);
         return;
     }
     if ((uint(au.mode.y)&64u)!=0u) {
@@ -78,7 +78,7 @@ void thermal_segment(World scene, device const Object *objects, device const Map
     }
 
     float3 w0 = clamp(au.albedo.rgb, float3(0.0f), float3(0.999f));
-    if (dot(w0, float3(1.0f)) < 1e-4f) w0 = float3(0.92f, 0.93f, 0.95f);
+    if (au.ext.meta.x <= 0.5f && (uint(au.mode.y) & 32u) != 0u && dot(w0, float3(1.0f)) < 1e-4f) w0 = float3(0.92f, 0.93f, 0.95f);
     constexpr sampler haze(coord::normalized, address::clamp_to_edge, filter::linear);
     uint rng = seed ^ uint(u * 4294967295.0f) ^ 0x9e3779b9u;
     if (rng == 0u) rng = 1u;
@@ -176,6 +176,13 @@ void thermal_segment(World scene, device const Object *objects, device const Map
         t = gas ? min(range.x,q.span.x) : q.span.x;
         stop = max(stop,q.span.y);
     }
+    // Per-ray step cap for optically thin close-range plumes (matching
+    // thermal_segment_multi). The first half marches at full silhouette
+    // resolution; past halfway, floorDs widens smoothly across the remaining
+    // chord so every occupied brick finishes cleanly without truncating the
+    // far side of the flame.
+    const int rayCap = primary ? 384 : 192;
+    int raySteps = 0;
     [[unroll(1)]] for (int iter = 0; iter < maxIter && t < stop && T > cut; ++iter) {
         bool inside = gas && t>=range.x && t<range.y;
         float tMin = min(tMax.x, min(tMax.y, tMax.z));
@@ -186,7 +193,7 @@ void thermal_segment(World scene, device const Object *objects, device const Map
             float tc = occupied ? t : max(t,q.span.x);
             float until = occupied ? tNext : min(tNext,q.span.y);
             float uj = u;
-            int budget = droplets ? 384 : 96;
+            int budget = droplets ? 384 : min(96, max(rayCap - raySteps, 1));
             [[unroll(1)]] for (int sub = 0; sub < budget && tc < until && T > cut; ++sub) {
                 bool hi = occupied && eye36 && T>=.12f;
                 float wish = cell2*mix(.36f,1.25f,1.f-smoothstep(.02f,.45f,T));
@@ -194,14 +201,19 @@ void thermal_segment(World scene, device const Object *objects, device const Map
                 if (has36) wish = !eye36 ? 1.25f*cell2 :
                     hi ? (priorQ<.001f ? .56f*cell2 : priorQ>.85f ? .36f*cell2 : edgeDs) :
                          (T>.02f ? .78f : 1.25f)*cell2;
-                // Reserve enough distance per step to finish a diagonal brick within the cap.
-                float floorDs = has36 ? (until-tc)/float(budget-sub) : 0.f;
+                // Reserve enough distance per step to finish the brick (and, past
+                // half the per-ray cap, the remaining plume chord) without truncation.
+                float floorDs = (until-tc)/float(budget-sub);
                 if (droplets) {
                     // Spend the first half freely on thin filaments, even
                     // when the next cold box is many diameters away.
                     floorDs = sub<budget/2 ? max(1e-8f,tc*1.2e-7f) : (until-tc)/float(budget-sub);
                     wish = cryo_step(q,r.origin+r.direction*tc,q.width+tc*pitch,occupied ? wish : until-tc);
+                } else if (raySteps >= rayCap / 2) {
+                    float remSpan = max(range.y - tc, until - tc);
+                    floorDs = max(floorDs, remSpan / float(max(rayCap - raySteps, 1)));
                 }
+                floorDs = min(floorDs, until - tc);
                 float ds = min(until-tc,max(wish,floorDs));
                 uj = fract(uj+.754877666f);
                 float jit = .25f+.5f*uj;
@@ -479,6 +491,7 @@ void thermal_segment(World scene, device const Object *objects, device const Map
                     T *= tr;
                 }
                 tc += ds;
+                if (!droplets) ++raySteps;
             }
         }
         t = tNext;

@@ -14,6 +14,23 @@ enum {
     BsMaxHistory = BS_CAM_MAX_HISTORY
 };
 typedef id<MTLAccelerationStructure> BsAccel;
+// Unpacked BS_PLUME_EXT (-4) payload shared by BsFireBox, BsAetherUni, and
+// BsPlumeGpuDesc. Mirrors MSL PlumeExt (176 bytes, 16-byte aligned).
+typedef struct {
+    simd_float4 meta;   // has_ext (0/1), version (0 or BS_PLUME_EXT_VERSION), 0, 0
+    simd_float4 shape0; // source_noise, puff_freq_hz, premix, buoyancy
+    simd_float4 shape1; // smoke_weight, dissipation, evaporation, disturbance
+    simd_float4 shape2; // shredding, vorticity, baroclinic, flame_lifespan_s
+    simd_float4 shape3; // cooling_rate, rad_cooling, soot_yield, curl_scale
+    simd_float4 shape4; // rest_period_s, cold_buoyancy, 0, 0
+    simd_float4 look0;  // detail (0..4), detail_amp, detail_scale, strain_max
+    simd_float4 look1;  // density_toe, density_ceil, density_gamma, shadow_density
+    simd_float4 look2;  // anisotropy_back, back_weight, multi_scatter, emit_toe
+    simd_float4 look3;  // emit_ceil, emit_gamma, soot_mask_fire, fire_scatter_scale
+    simd_float4 look4;  // fire_scatter_tightness, light_scale, core_weight, soot_alpha
+} BsPlumeExt;
+static_assert(sizeof(BsPlumeExt) == 176 && alignof(BsPlumeExt) == 16,
+              "BsPlumeExt must match MSL PlumeExt");
 typedef struct {
     simd_float4 mode;    // render_mode, solver_flags, max_bounces, majorant_max
     simd_float4 albedo;  // spectral omega0 rgb, hg anisotropy g
@@ -28,8 +45,9 @@ typedef struct {
     simd_float4 pt1Flux; // secondary point/fire light flux rgb, pad
     simd_float4 micro;   // shutter ticks (open/close), rest radius (0 disables), Worley offset
     simd_float4 excl[BS_EXCLUDE_BOX_MAX * 4]; // 16 OBBs: 3 inv-rot rows (xyz, -dot(r,c)), (half_xyz, feather)
+    BsPlumeExt ext;      // unpacked BS_PLUME_EXT (defaults with meta.x == 0 when absent)
 } BsAetherUni;
-static_assert(sizeof(BsAetherUni) == 1216 && sizeof(BsAetherUni) < 4096,
+static_assert(sizeof(BsAetherUni) == 1392 && sizeof(BsAetherUni) < 4096,
               "BsAetherUni must match both Metal libraries");
 
 // Per-plume GPU descriptor bound via MapBank when a frame contains 2..BS_PLUME_MAX plumes.
@@ -71,14 +89,15 @@ typedef struct {
     simd_float4 activeCenter; // conservative nonempty AABB center xyz, 1 if nonempty else 0
     simd_float4 activeExtent; // conservative nonempty AABB half-size xyz, 0
     simd_float4 micro;        // shutter ticks (open/close), rest radius (0 disables), Worley offset
+    BsPlumeExt ext;           // unpacked BS_PLUME_EXT (defaults with meta.x == 0 when absent)
 } BsPlumeGpuDesc;
-static_assert(sizeof(BsPlumeGpuDesc) == 272 && alignof(BsPlumeGpuDesc) == 16,
+static_assert(sizeof(BsPlumeGpuDesc) == 448 && alignof(BsPlumeGpuDesc) == 16,
               "BsPlumeGpuDesc must match MSL PlumeGpuDesc");
 typedef struct {
     simd_uint4 header;    // x = count (0..16), y = emitCount, z = pad, w = pad
     BsPlumeGpuDesc slot[BS_PLUME_MAX];
 } BsPlumeTable;
-static_assert(sizeof(BsPlumeTable) == 16 + BS_PLUME_MAX * 272,
+static_assert(sizeof(BsPlumeTable) == 16 + BS_PLUME_MAX * 448,
               "BsPlumeTable must match MSL PlumeTable");
 
 // One bit per field in a ray's intersection mask. Matches CryoSet in Metal.
@@ -422,6 +441,8 @@ NSString *bs_trace_pyro(void);
 NSString *bs_trace_aether(void);
 NSString *bs_trace_cryo(void);
 bool bs_cryo_validate(const BsObject *o, char *why, size_t cap);
+BsPlumeExt bs_plume_ext_default(void);
+bool bs_plume_ext_validate(const BsObject *o, BsPlumeExt *out, char *why, size_t cap);
 bool bs_cryo_add(BsCryoSet *set, const BsObject *o, NSUInteger index, char *err, size_t cap);
 BsAccel bs_trace_build(id<MTLCommandBuffer> cb,MTLAccelerationStructureDescriptor *desc,
                        char *err,size_t cap);

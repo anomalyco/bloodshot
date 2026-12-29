@@ -6,13 +6,29 @@ using namespace metal;
 // final field stays on the solid: preheat, total burn, burn rate, age.
 struct FireLight { float4 center, axis, flux; };
 struct FireJet { float4 reach, bow, shape; };
+struct PlumeExt {
+    float4 meta;   // has_ext (0/1), version (0 or 1), 0, 0
+    float4 shape0; // source_noise, puff_freq_hz, premix, buoyancy
+    float4 shape1; // smoke_weight, dissipation, evaporation, disturbance
+    float4 shape2; // shredding, vorticity, baroclinic, flame_lifespan_s
+    float4 shape3; // cooling_rate, rad_cooling, soot_yield, curl_scale
+    float4 shape4; // rest_period_s, cold_buoyancy, 0, 0
+    float4 look0;  // detail (0..4), detail_amp, detail_scale, strain_max
+    float4 look1;  // density_toe, density_ceil, density_gamma, shadow_density
+    float4 look2;  // anisotropy_back, back_weight, multi_scatter, emit_toe
+    float4 look3;  // emit_ceil, emit_gamma, soot_mask_fire, fire_scatter_scale
+    float4 look4;  // fire_scatter_tightness, light_scale, core_weight, soot_alpha
+};
+static_assert(sizeof(PlumeExt) == 176 && alignof(PlumeExt) == 16, "PlumeExt ABI");
 struct FireBox {
     float4 lo, span, grid, tip, jet, chemistry, power, clock, sky; // span.w: source breakup
     FireLight lights[8];
     float4 streams; FireJet jets[32];
     float4 trail;
     float4 solver; // x = BS_PLUME_* bitmask, y = render mode, z/w reserved
+    PlumeExt ext;
 };
+static_assert(sizeof(FireBox) == 2288 && __builtin_offsetof(FireBox, ext) == 2112, "FireBox ABI");
 using Grid=texture3d<half,access::sample>;
 using Output=texture3d<half,access::write>;
 using Skin=texture3d<float,access::read>;

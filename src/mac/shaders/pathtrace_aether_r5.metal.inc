@@ -85,7 +85,7 @@ kernel void ae_r5_init(constant FireBox &s [[buffer(0)]], constant AetherUni &au
     float maxD = length(s.span.xyz);
     float trS = (au.sunDir.w > 0.5f) ? exp(-ae_cone_tau(dMip, s, wp, normalize(au.sunDir.xyz), maxD)) : 0.0f;
     float3 w0 = clamp(au.albedo.rgb, float3(0.0f), float3(0.999f));
-    if (dot(w0, float3(1.0f)) < 1e-4f) w0 = float3(0.92f, 0.93f, 0.95f);
+    if (au.ext.meta.x <= 0.5f && (uint(au.mode.y) & 32u) != 0u && dot(w0, float3(1.0f)) < 1e-4f) w0 = float3(0.92f, 0.93f, 0.95f);
     float cell = s.span.y / s.grid.y;
     float3 pE = float3(0.0f);
     for (uint j = 0; j < 8u; j++) {
@@ -203,7 +203,7 @@ kernel void ae_r5_setup(constant FireBox &s [[buffer(0)]], constant AetherUni &a
     }
     openSky *= 0.125f;
     float3 w0 = clamp(au.albedo.rgb, float3(0.0f), float3(0.999f));
-    if (dot(w0, float3(1.0f)) < 1e-4f) w0 = float3(0.92f, 0.93f, 0.95f);
+    if (au.ext.meta.x <= 0.5f && (uint(au.mode.y) & 32u) != 0u && dot(w0, float3(1.0f)) < 1e-4f) w0 = float3(0.92f, 0.93f, 0.95f);
     float wM = max(w0.x, max(w0.y, w0.z)), g1 = clamp(au.skyRad.w, -0.95f, 0.98f);
     float sig = c.x, sig_tr = max(sig * (1.0f - wM * g1), 1e-4f);
     float D = min(1.0f / (3.0f * sig_tr), 1.5f * hMin);

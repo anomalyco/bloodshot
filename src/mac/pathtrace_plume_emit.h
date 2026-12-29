@@ -252,6 +252,7 @@ static void fill_aether_uni(BsAetherUni *u,const BsTrace *frame,const BsObject *
     float curlDetail=source->scatter.z, dropletUm=source->scatter.w;
     bool impact=(sflags & BsPlumeImpact)!=0;
     memset(u, 0, sizeof(*u));
+    u->ext = box->ext;
     u->mode = simd_make_float4((float)rmode, (float)sflags, (float)BsAetherMaxBounces, 1.0f);
     u->albedo = source->media;
     u->optics = simd_make_float4(dropletUm, curlDetail, fmaxf(source->cone.z, 1.0f), age);
