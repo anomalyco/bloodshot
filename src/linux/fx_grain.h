@@ -38,19 +38,32 @@ typedef struct {
   Pixel *dst;
   RGB freq;
   float dx,dy;
-  unsigned seed,count;
-  bool warp,transparent;
+  float p0,p1,s0,s1;
+  unsigned seed,count,ramp_mode;
+  bool warp,transparent,smooth;
 } Turbulence;
+static float ramp_strength(const Turbulence *u, float coord) {
+  float t=clamp_value((coord-u->p0)/(u->p1-u->p0),0.f,1.f);
+  if (u->smooth) t=t*t*(3.f-2.f*t);
+  return u->s0*(1.f-t)+u->s1*t;
+}
 static void apply_noise(void *ctx, unsigned y) {
   const Turbulence *u=ctx;
   Plane a=u->a;
   for (int x=0; x<a.w; ++x) {
+    int i=y*a.w+x;
+    float strength=1.f;
+    if (u->warp && u->ramp_mode) {
+      strength=ramp_strength(u, u->ramp_mode==2u ? x+.5f : y+.5f);
+      if (strength==0.f) { u->dst[i]=a.v[i]; continue; }
+    }
     RGB pos=u->freq*(RGB){x+.5f,y+.5f,1};
     float s=u->dx ? fbm(pos,u->seed,u->count) : 0;
-    int i=y*a.w+x;
     if (u->warp) {
       float t=u->dy ? fbm(pos,u->seed^0x68bc21eb,u->count) : 0;
-      float px=x+u->dx*s,py=y+u->dy*t;
+      float ox=u->dx*s, oy=u->dy*t;
+      if (u->ramp_mode && strength!=1.f) { ox*=strength; oy*=strength; }
+      float px=x+ox, py=y+oy;
       if (!u->transparent) {
         px=clamp_value(px,0,a.w-1);
         py=clamp_value(py,0,a.h-1);
@@ -64,11 +77,29 @@ static void apply_noise(void *ctx, unsigned y) {
 }
 static bool turbulence(Plane a, Pixel *tmp, const float *p) {
   bool warp=p[0]==7;
-  Turbulence job={a,tmp,{1/clamp_value(p[1],1,65536),1/clamp_value(p[2],1,65536),
-                        clamp_value(p[3],-65536,65536)},
-                  warp ? clamp_value(p[7],-8192,8192) : unit(p[7]),
-                  warp ? clamp_value(p[8],-8192,8192) : 0,
-                  word(p+4),(unsigned)clamp_value(p[6],0,8),warp,p[9]!=0};
+  Turbulence job={.a=a,.dst=tmp,
+                  .freq={1/clamp_value(p[1],1,65536),1/clamp_value(p[2],1,65536),
+                         clamp_value(p[3],-65536,65536)},
+                  .dx=warp ? clamp_value(p[7],-8192,8192) : unit(p[7]),
+                  .dy=warp ? clamp_value(p[8],-8192,8192) : 0,
+                  .seed=word(p+4),.count=(unsigned)clamp_value(p[6],0,8),
+                  .warp=warp,.transparent=p[9]!=0};
+  if (warp && job.count && (job.dx || job.dy)) {
+    unsigned mode=p[10]==1.f ? 1u : (p[10]==2.f ? 2u : 0u);
+    if (mode && isfinite(p[11]) && isfinite(p[12])) {
+      float p0=clamp_value(p[11],-65536.f,65536.f);
+      float p1=clamp_value(p[12],-65536.f,65536.f);
+      float s0=isfinite(p[13]) ? clamp_value(p[13],0.f,1.f) : 0.f;
+      float s1=isfinite(p[14]) ? clamp_value(p[14],0.f,1.f) : 0.f;
+      if (fabsf(p1-p0)>1e-6f && !(s0==1.f && s1==1.f)) {
+        if (s0==0.f && s1==0.f) return true;
+        job.ramp_mode=mode;
+        job.p0=p0; job.p1=p1;
+        job.s0=s0; job.s1=s1;
+        job.smooth=p[15]!=0.f;
+      }
+    }
+  }
   if (job.count && (job.dx || job.dy)) {
     bs_rows(a.h, apply_noise, &job);
     if (warp) memcpy(a.v,tmp,a.w*a.h*sizeof(Pixel));

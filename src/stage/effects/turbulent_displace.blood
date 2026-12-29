@@ -1,23 +1,86 @@
 /// A signed two-axis pull warp in layer texture pixels. The horizontal field
 /// uses the same fBm as Fractal Noise, the vertical one uses seed ^ 0x68bc21eb.
-/// Each output texel bilinearly samples (x,y) + (dx_px * Nx, dy_px * Ny).
+/// Each output texel bilinearly samples (x,y) + strength * (dx_px * Nx, dy_px * Ny).
 /// Sample premultiplied linear RGBA together so the mask follows the image.
 /// Edge extends the nearest texel or samples transparent black outside the layer.
+///
+/// An optional `DisplaceRamp` scales the displacement offset vector `(dx, dy)`
+/// (not output opacity) along X or Y in layer texture pixels, where the top-left
+/// pixel centre is `(0.5, 0.5)`. Callers authoring in logical points multiply
+/// `start_px` and `end_px` by `st.output.scale.factor().to_f32()`, matching
+/// `NoiseField.scale_x_px`, `dx_px`, and `Mask`.
+///
+/// Wire layout (tag 7, 16 words):
+/// - `0`: `7.0`
+/// - `1..=6`: `NoiseField.pack`
+/// - `7..=8`: `dx_px`, `dy_px` in `[-8192, 8192]`
+/// - `9`: edge (`0.0` clamp, `1.0` transparent)
+/// - `10`: ramp mode (`0.0` off, `1.0` Y, `2.0` X)
+/// - `11..=12`: `start_px`, `end_px` in `[-65536, 65536]`
+/// - `13..=14`: `start_strength`, `end_strength` in `[0, 1]`
+/// - `15`: curve (`0.0` linear, `1.0` Hermite smoothstep)
 namespace bloodshot.gpu
+
+/// Axis along which a `DisplaceRamp` evaluates pixel-centre coordinates.
+@derive(Copy, Eq, Show)
+pub enum DisplaceAxis { Y, X }
+
+/// Opt-in scalar strength ramp for `LayerEffect.turbulent_displace`.
+///
+/// When `start_px` and `end_px` coincide (within `1e-6` px), either endpoint is
+/// non-finite, or both strengths equal `1.0`, the ramp stays disabled (`words[10..16]`
+/// remain `0.0`) so output is bit-identical to an unramped warp.
+@derive(Copy, Eq, Show)
+pub struct DisplaceRamp {
+    pub axis: DisplaceAxis = DisplaceAxis.Y
+    pub start_px: f32 = 0.0
+    pub end_px: f32 = 0.0
+    pub start_strength: f32 = 1.0
+    pub end_strength: f32 = 1.0
+    pub smooth: bool = false
+}
 
 @inline @budget(max_heap_allocs: 0)
 priv fn displace_amount(x: f32) -> f32 {
     if std.f32.is_finite(x) { std.num.clamp<f32>(x, -8192.0, 8192.0) } else { 0.0 }
 }
 
-/// Non-finite components become zero. A zero vector or zero octaves skips the pass.
-pub fn LayerEffect.turbulent_displace(field: NoiseField, dx_px: f32, dy_px: f32, edge: BlurEdge) -> LayerEffect {
+@inline @budget(max_heap_allocs: 0)
+priv fn clamp_ramp_strength(x: f32) -> f32 {
+    if std.f32.is_finite(x) { ui.clamp01(x) } else { 0.0 }
+}
+
+/// Non-finite displacement components and ramp strengths become zero. A zero
+/// vector, zero octaves, or an active all-zero ramp skips the pass.
+pub fn LayerEffect.turbulent_displace(
+    field: NoiseField,
+    dx_px: f32,
+    dy_px: f32,
+    edge: BlurEdge,
+    ramp: Option<DisplaceRamp> = .None,
+) -> LayerEffect {
     let fx = LayerEffect {}
     fx.words[0] = 7.0
     field.pack(mut fx)
     fx.words[7] = displace_amount(dx_px)
     fx.words[8] = displace_amount(dy_px)
     fx.words[9] = if edge == BlurEdge.Transparent { 1.0 } else { 0.0 }
+    if ramp is .Some(r) {
+        if std.f32.is_finite(r.start_px) && std.f32.is_finite(r.end_px) {
+            let p0 = std.num.clamp<f32>(r.start_px, -65536.0, 65536.0)
+            let p1 = std.num.clamp<f32>(r.end_px, -65536.0, 65536.0)
+            let s0 = clamp_ramp_strength(r.start_strength)
+            let s1 = clamp_ramp_strength(r.end_strength)
+            if (p1 - p0).abs() > 1.0e-6 && !(s0 == 1.0 && s1 == 1.0) {
+                fx.words[10] = if r.axis == DisplaceAxis.X { 2.0 } else { 1.0 }
+                fx.words[11] = p0
+                fx.words[12] = p1
+                fx.words[13] = s0
+                fx.words[14] = s1
+                fx.words[15] = if r.smooth { 1.0 } else { 0.0 }
+            }
+        }
+    }
     fx
 }
 
@@ -33,4 +96,42 @@ test "bloodshot.gpu: turbulent displacement carries a signed vector and the same
     assert off.words[7] == 0.0 && off.words[8] == 0.0 && off.words[9] == 0.0
     let large = LayerEffect.turbulent_displace(field, 1.0e30, -1.0e30, .Clamp)
     assert large.words[7] == 8192.0 && large.words[8] == -8192.0
+}
+
+test "bloodshot.gpu: turbulent displacement ramp packs into words 10..16 and keeps identity zero" {
+    let field = NoiseField { scale_x_px: 64.0, scale_y_px: 32.0, seed: 6u32, octaves: 2u32 }
+    let base = LayerEffect.turbulent_displace(field, 12.0, -4.0, .Transparent)
+
+    // Default, unit-strength, degenerate, and non-finite-endpoint ramps stay bit-identical.
+    let disabled: [DisplaceRamp; 6] = [
+        DisplaceRamp {},
+        DisplaceRamp { start_px: 10.0, end_px: 100.0, start_strength: 1.0, end_strength: 1.0 },
+        DisplaceRamp { start_px: 50.0, end_px: 50.0, start_strength: 0.0, end_strength: 1.0 },
+        DisplaceRamp { start_px: 0.0, end_px: 5.0e-7, start_strength: 0.0, end_strength: 1.0 },
+        DisplaceRamp { start_px: std.f32.NAN, end_px: 100.0, start_strength: 0.0, end_strength: 1.0 },
+        DisplaceRamp { start_px: 0.0, end_px: std.f32.INFINITY, start_strength: 0.0, end_strength: 1.0 },
+    ]
+    for r in disabled {
+        let fx = LayerEffect.turbulent_displace(field, 12.0, -4.0, .Transparent, .Some(r))
+        for i in 0..16 { assert fx.words[i] == base.words[i] }
+    }
+
+    let vert = LayerEffect.turbulent_displace(field, 12.0, -4.0, .Transparent, .Some(DisplaceRamp {
+        axis: .Y, start_px: 16.5, end_px: 120.25, start_strength: 0.0, end_strength: 0.75, smooth: false,
+    }))
+    assert vert.words[10] == 1.0 && vert.words[11] == 16.5 && vert.words[12] == 120.25
+    assert vert.words[13] == 0.0 && vert.words[14] == 0.75 && vert.words[15] == 0.0
+
+    let horiz = LayerEffect.turbulent_displace(field, 12.0, -4.0, .Clamp, .Some(DisplaceRamp {
+        axis: .X, start_px: -1.0e9, end_px: 1.0e9, start_strength: 2.5, end_strength: -0.5, smooth: true,
+    }))
+    assert horiz.words[10] == 2.0 && horiz.words[11] == -65536.0 && horiz.words[12] == 65536.0
+    assert horiz.words[13] == 1.0 && horiz.words[14] == 0.0 && horiz.words[15] == 1.0
+
+    // Non-finite strengths clamp to zero without producing NaN words.
+    let bad_s = LayerEffect.turbulent_displace(field, 12.0, -4.0, .Clamp, .Some(DisplaceRamp {
+        axis: .Y, start_px: 0.0, end_px: 64.0, start_strength: std.f32.NAN, end_strength: std.f32.INFINITY,
+    }))
+    assert bad_s.words[10] == 1.0 && bad_s.words[13] == 0.0 && bad_s.words[14] == 0.0
+    for i in 0..16 { assert std.f32.is_finite(bad_s.words[i]) }
 }
