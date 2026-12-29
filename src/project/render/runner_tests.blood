@@ -63,7 +63,7 @@ test "project.render: selects filter_complex file flag from FFmpeg help output" 
 }
 
 test "project.render: spills oversized filter_complex graphs and cleans up temp dirs" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture } {
         let root = "target/bloodshot_filter_complex_spill"
         std.sys.Fs.remove_tree(root) ?? ()
         std.sys.Fs.make_dir_all(root)?
@@ -105,7 +105,7 @@ test "project.render: spills oversized filter_complex graphs and cleans up temp 
             "-progress", "pipe:1", "-f", "lavfi", "-i", "color=c=black:s=16x16:r=10:d=0.1",
             "-filter_complex", huge, "-map", "[v]", "-frames:v", "1", "-f", "null", "-",
         ]
-        let ok = run_ffmpeg_with_spilled_graph(ok_args.view_of(), 1, root)?
+        let ok = run_ffmpeg_with_spilled_graph(ok_args.view_of(), 1, root, false)?
         assert !ok.spawn_failed && ok.status == 0 && ok.frames == 1
         assert std.sys.Fs.list(root)?.len() == 0u64
 
@@ -120,8 +120,161 @@ test "project.render: spills oversized filter_complex graphs and cleans up temp 
             "-f", "lavfi", "-i", "color=c=black:s=16x16:r=10:d=0.1",
             "-filter_complex", bad_graph, "-map", "[v]", "-f", "null", "-",
         ]
-        let bad = run_ffmpeg_with_spilled_graph(bad_args.view_of(), 1, root)?
+        let bad = run_ffmpeg_with_spilled_graph(bad_args.view_of(), 1, root, false)?
         assert !bad.spawn_failed && bad.status != 0
         assert std.sys.Fs.list(root)?.len() == 0u64
+    }
+}
+
+/// Records every `eprintln` line to `log_path` and creates `ack_path` as soon as `trigger` arrives,
+/// allowing a child process to block until the parent has actually emitted its progress line.
+priv layer ProgressAckStdio(ack_path: str, log_path: str, trigger: str): std.sys.Stdio needs { std.sys.Fs } {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(_b: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(_b: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(s: str) {
+        let prev = std.sys.Fs.read_text(log_path) ?? ""
+        std.sys.Fs.write_atomic(log_path, "${prev}${s}\n") ?? ()
+        if s == trigger {
+            std.sys.Fs.write_atomic(ack_path, "ok\n") ?? ()
+        }
+    }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+test "project.render: ffmpeg progress lines stream before child exit" {
+    if std.os.windows() { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = "target/bloodshot_live_progress_ffmpeg"
+        std.sys.Fs.remove_tree(root) ?? ()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let ack = "${root}/ack"
+        let log = "${root}/stderr.log"
+        let trigger = "{\"event\":\"progress\",\"done\":2,\"total\":10}"
+        let script = r#"printf 'frame=2\nprogress=continue\n'; i=0; while [ ! -f "$1" ]; do i=$((i + 1)); [ "$i" -ge 500 ] && exit 42; sleep 0.01; done; printf 'frame=2\nframe=5\nframe=10\nprogress=end\n'"#
+        let args: Vec<str> = ["/bin/sh", "-c", script, "sh", ack.clone()]
+        provide { ProgressAckStdio(ack.clone(), log.clone(), trigger) } {
+            let outcome = proj_rf_run_outcome(args.view_of(), 10, true)
+            assert !outcome.spawn_failed
+            assert outcome.status == 0
+            assert outcome.frames == 10
+            assert outcome.progress_done.len() == 2u64
+            proj_rf_finish_run(outcome, 10, true)?
+        }
+        let emitted = std.sys.Fs.read_text(log)?
+        let expected = "{\"event\":\"progress\",\"done\":2,\"total\":10}\n{\"event\":\"progress\",\"done\":5,\"total\":10}\n{\"event\":\"progress\",\"done\":10,\"total\":10}\n"
+        assert emitted == expected
+    }
+}
+
+test "project.render: native render progress lines stream from stderr before child exit" {
+    if std.os.windows() { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = "target/bloodshot_live_progress_native"
+        std.sys.Fs.remove_tree(root) ?? ()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let ack = "${root}/ack"
+        let log = "${root}/stderr.log"
+        let trigger = "{\"event\":\"progress\",\"done\":2,\"total\":10}"
+        let script = r#"printf 'render: frame 2/10 (20%%)\n' >&2; i=0; while [ ! -f "$1" ]; do i=$((i + 1)); [ "$i" -ge 500 ] && exit 42; sleep 0.01; done; printf 'render: frame 6/10 (60%%)\r\nrender: frame 10/10 (100%%)\ntrailing-note' >&2"#
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", script, "sh", ack.clone()]
+        provide { ProgressAckStdio(ack.clone(), log.clone(), trigger) } {
+            let ran = stream_native_render(cmd, 0, 10, false, true)?
+            assert proj_runner_exit_code(ran.status) == 0
+            assert ran.lines.len() == 4u64
+            assert ran.lines[3] == "trailing-note"
+        }
+        let emitted = std.sys.Fs.read_text(log)?
+        let expected = "{\"event\":\"progress\",\"done\":2,\"total\":10}\n{\"event\":\"progress\",\"done\":6,\"total\":10}\n"
+        assert emitted == expected
+    }
+}
+
+test "project.render: native render aborts on invalid frame-hash receipt" {
+    if std.os.windows() { return }
+    provide { std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", "printf 'frame-format bogus\\n' >&2; exec sleep 5"]
+        let got_invalid = try {
+            let _ = stream_native_render(cmd, 0, 2, true, false)?
+            false
+        } catch {
+            ProjError { code, field, .. } => code == "invalid" && field == "frame-hashes",
+        }
+        assert got_invalid
+    }
+}
+
+test "project.render: merged line streaming enforces timeouts and output bounds" {
+    if std.os.windows() { return }
+    provide { std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        // Timeout budget expires while waiting for child output, and abort reaps the group.
+        let slow = std.sys.command("/bin/sh")
+        slow.args = ["-c", "sleep 10"]
+        slow.timeout_ns = 100_000_000u64
+        let slow_child = spawn_merged_child(slow)?
+        let slow_reader = new_child_line_buffer("/bin/sh")
+        let timed_out = try {
+            let _ = read_merged_child_line(mut slow_child, mut slow_reader)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is std.sys.IoKind.TimedOut,
+        }
+        slow_child.abort()
+        assert timed_out
+
+        // Timeout budget also applies when stdout/stderr close early and the child lingers.
+        let linger = std.sys.command("/bin/sh")
+        linger.args = ["-c", "exec >/dev/null 2>&1; sleep 10"]
+        linger.timeout_ns = 100_000_000u64
+        let linger_failed = try {
+            let _ = stream_native_render(linger, 0, 1, false, false)?
+            false
+        } catch {
+            ProjError { .. } => true,
+        }
+        assert linger_failed
+
+        // Per-line cap rejects an oversized line without a newline with EFBIG.
+        let long_cmd = std.sys.command("/bin/sh")
+        long_cmd.args = ["-c", "printf '0123456789abcdef\\n'"]
+        let long_child = spawn_merged_child(long_cmd)?
+        let long_reader = new_child_line_buffer_limited("/bin/sh", 1024u64, 8u64)
+        let line_too_big = try {
+            let _ = read_merged_child_line(mut long_child, mut long_reader)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Other { code } && code == std.os.EFBIG,
+        }
+        long_child.abort()
+        assert line_too_big
+
+        // Total-bytes cap rejects streams past max_bytes with EFBIG.
+        let burst_cmd = std.sys.command("/bin/sh")
+        burst_cmd.args = ["-c", "printf 'aaaa\\nbbbb\\ncccc\\n'"]
+        let burst_child = spawn_merged_child(burst_cmd)?
+        let burst_reader = new_child_line_buffer_limited("/bin/sh", 10u64, 64u64)
+        let total_too_big = try {
+            while read_merged_child_line(mut burst_child, mut burst_reader)? is .Some(_) {}
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Other { code } && code == std.os.EFBIG,
+        }
+        burst_child.abort()
+        assert total_too_big
+
+        // FFmpeg diagnostic tail keeps only the last 16 lines.
+        let diag_script = r#"i=1; while [ "$i" -le 20 ]; do printf 'err %d\n' "$i" >&2; i=$((i + 1)); done; exit 1"#
+        let diag_args: Vec<str> = ["/bin/sh", "-c", diag_script]
+        let diag = proj_rf_run_outcome(diag_args.view_of(), 1, false)
+        assert !diag.spawn_failed && diag.status == 1
+        let diag_lines = diag.detail.lines()
+        assert diag_lines.len() == 16u64
+        assert diag_lines[0] == "err 5" && diag_lines[15] == "err 20"
     }
 }

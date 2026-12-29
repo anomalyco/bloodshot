@@ -73,6 +73,99 @@ priv fn proj_runner_run_bytes(args: [str], limit: u64, timeout_ns: u64) -> std.s
     }
 }
 
+/// Maximum bytes retained for a single streamed child output line (1 MiB).
+priv const MERGED_LINE_MAX_BYTES: u64 = 1_048_576u64
+
+/// Buffered chunk cursor for reading complete, bounded lines from a streaming `std.sys.IoChild`.
+priv struct ChildLineBuffer {
+    priv chunk: std.bytes.Bytes
+    priv cursor: u64
+    priv seen: u64
+    priv max_bytes: u64
+    priv max_line_bytes: u64
+    priv program: str
+}
+
+priv fn new_child_line_buffer_limited(program: str, max_bytes: u64, max_line_bytes: u64) -> ChildLineBuffer {
+    ChildLineBuffer {
+        chunk: std.bytes.Bytes.new(),
+        cursor: 0u64,
+        seen: 0u64,
+        max_bytes: max_bytes,
+        max_line_bytes: max_line_bytes,
+        program: program.clone(),
+    }
+}
+
+priv fn new_child_line_buffer(program: str) -> ChildLineBuffer {
+    new_child_line_buffer_limited(program, std.sys.MAX_CAPTURE_BYTES, MERGED_LINE_MAX_BYTES)
+}
+
+/// Spawns `cmd` with null stdin and stderr merged into a streaming stdout pipe.
+/// Unbudgeted runs stay in the caller's process group so terminal Ctrl-C reaches the child.
+priv fn spawn_merged_child(cmd: std.sys.Command) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .MergeStdout,
+        own_group: cmd.timeout_ns > 0u64,
+        reset_sigpipe: true,
+    }
+    std.sys.spawn_io(cmd, opts)?
+}
+
+priv fn decode_merged_line(bytes: [u8], had_lf: bool) -> str {
+    let end = if had_lf && bytes.len() > 0u64 && bytes[bytes.len() - 1u64] == '\r' {
+        bytes.len() - 1u64
+    } else {
+        bytes.len()
+    }
+    std.text.from_utf8_lossy(bytes[0..end])
+}
+
+/// Reads the next LF- or CRLF-terminated line from `child`'s stdout, returning `.None` at EOF.
+/// A trailing partial line without a newline is returned once before `.None`.
+/// Fails with `EFBIG` if total read bytes exceed `max_bytes` or a single line exceeds `max_line_bytes`,
+/// and with `IoKind.TimedOut` if the child's `cmd.timeout_ns` budget expires.
+priv fn read_merged_child_line(mut child: std.sys.IoChild, mut reader: ChildLineBuffer) -> Option<str>
+    fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.new()
+    loop {
+        if reader.cursor >= reader.chunk.len() {
+            reader.chunk.clear()
+            reader.cursor = 0u64
+            let count = child.read_stdout_some(mut reader.chunk)?
+            if count == 0u64 {
+                if line.len() == 0u64 { return .None }
+                return .Some(decode_merged_line(line.view_of(), false))
+            }
+            if reader.seen > reader.max_bytes || count > reader.max_bytes - reader.seen {
+                fail std.sys.io_of(std.os.EFBIG, reader.program)
+            }
+            reader.seen += count
+        }
+        let start = reader.cursor
+        let (idx, found_lf, too_long) = {
+            let view = reader.chunk.view_of()
+            let i = start
+            while i < view.len() && view[i] != '\n' { i += 1u64 }
+            let span = i - start
+            let overflow = line.len() > reader.max_line_bytes || span > reader.max_line_bytes - line.len()
+            if !overflow && span > 0u64 { line.push_bytes(view[start..i]) }
+            (i, i < view.len(), overflow)
+        }
+        if too_long {
+            fail std.sys.io_of(std.os.EFBIG, reader.program)
+        }
+        if found_lf {
+            reader.cursor = idx + 1u64
+            return .Some(decode_merged_line(line.view_of(), true))
+        }
+        reader.cursor = idx
+    }
+}
+
 /// Writes UTF-8 text with LF endings so JSON stays byte-identical across checkouts.
 priv fn proj_runner_write_text(path: str, text: str) needs { std.sys.Fs } fails { ProjError } {
     let payload = std.bytes.Bytes.with_capacity(text.len())

@@ -465,42 +465,40 @@ priv fn proj_rf_diag_detail(lines: [str]) -> str {
     out.to_str() ?? ""
 }
 
-/// Run one child with merged stdout/stderr and collect `_run`'s progress and diagnostics.
-priv fn proj_rf_run_outcome(args: [str], total: i64) -> ProjRfRunOutcome needs { std.sys.Process } {
+priv fn ffmpeg_io_failure(kind: std.sys.IoKind, path: str) -> ProjRfRunOutcome {
+    let fb = "${kind.message()}: '${path}'"
+    ProjRfRunOutcome {
+        spawn_failed: true, spawn_message: "ffmpeg: ${proj_io_errno_message(kind, path, fb)}",
+        status: 0, frames: 0, needs_canvas: false, detail: "", progress_done: [],
+    }
+}
+
+/// Run one child with merged stdout/stderr, streaming progress lines live and collecting diagnostics.
+priv fn proj_rf_run_outcome(args: [str], total: i64, progress: bool) -> ProjRfRunOutcome
+    needs { std.sys.Process, std.sys.Stdio } {
     let program = if args.len() > 0 { args[0].clone() } else { "ffmpeg" }
     let cmd = std.sys.command(program)
     let rest: Vec<str> = Vec.with_capacity(if args.len() > 1 { args.len() - 1u64 } else { 0u64 })
     for i in 1..args.len() { rest.push(args[i].clone()) }
     cmd.args = rest
     cmd.stderr = std.sys.Stream.MergeStdout
-    let spawn_failed = false
-    let spawn_message = ""
-    let status: i64 = 0
-    let out_text = ""
-    try {
-        let ran = std.sys.Process.run_status(cmd)?
-        status = proj_rf_exit_code(ran.status)
-        out_text = ran.stdout
-    } catch {
-        std.sys.IoError { kind, path } => {
-            spawn_failed = true
-            let fb = "${kind.message()}: '${path}'"
-            spawn_message = "ffmpeg: ${proj_io_errno_message(kind, path, fb)}"
-        }
+    let child = try { spawn_merged_child(cmd)? } catch {
+        std.sys.IoError { kind, path } => return ffmpeg_io_failure(kind, path)
     }
-    if spawn_failed {
-        return ProjRfRunOutcome {
-            spawn_failed: true, spawn_message: spawn_message, status: 0, frames: 0,
-            needs_canvas: false, detail: "", progress_done: [],
-        }
-    }
+    let reader = new_child_line_buffer(program)
     let frames: i64 = 0
     let needs_canvas = false
     let diagnostics: Vec<str> = []
     let progress_done: Vec<i64> = []
-    let lines = out_text.lines()
-    for li in 0..lines.len() {
-        let line = lines[li]
+    let read_err: Option<(std.sys.IoKind, str)> = .None
+    loop {
+        let next = try { read_merged_child_line(mut child, mut reader)? } catch {
+            std.sys.IoError { kind, path } => {
+                read_err = .Some((kind, path))
+                break
+            }
+        }
+        let .Some(line) = next else { break }
         if line.starts_with("[crop@full_canvas ") { needs_canvas = true }
         let stripped = line.trim()
         let eq = stripped.find_byte_in(0, stripped.len(), '=')
@@ -509,12 +507,29 @@ priv fn proj_rf_run_outcome(args: [str], total: i64) -> ProjRfRunOutcome needs {
         let value = if has_sep { stripped[eq + 1..stripped.len()].clone() } else { "" }
         let vtrim = value.trim()
         if key == "frame" && proj_rf_parse_digits(vtrim) is .Some(done) {
-            if frames < done && done < total { progress_done.push(done) }
+            if frames < done && done < total {
+                progress_done.push(done)
+                if progress { proj_rf_emit_progress(done, total) }
+            }
             frames = done
         } else if !has_sep || !proj_rf_is_identifier(key) {
-            diagnostics.push(stripped.clone())
+            if diagnostics.len() >= 16u64 {
+                let n = diagnostics.len()
+                for di in 1..n { diagnostics[di - 1] = diagnostics[di].clone() }
+                diagnostics[n - 1] = stripped.clone()
+            } else {
+                diagnostics.push(stripped.clone())
+            }
         }
     }
+    if read_err is .Some((kind, path)) {
+        child.abort()
+        return ffmpeg_io_failure(kind, path)
+    }
+    let exit = try { child.wait()? } catch {
+        std.sys.IoError { kind, path } => return ffmpeg_io_failure(kind, path)
+    }
+    let status = proj_rf_exit_code(exit)
     let detail = proj_rf_diag_detail(diagnostics.view_of())
     ProjRfRunOutcome {
         spawn_failed: false, spawn_message: "", status: status, frames: frames,
@@ -527,13 +542,9 @@ priv fn proj_rf_emit_progress(done: i64, total: i64) needs { std.sys.Stdio } {
 }
 
 /// `_run`'s error and progress completion rules for a finished child.
+/// Intermediate progress lines are emitted live inside `proj_rf_run_outcome`.
 priv fn proj_rf_finish_run(outcome: ProjRfRunOutcome, total: i64, progress: bool)
     needs { std.sys.Stdio } fails { ProjError } {
-    if progress {
-        for i in 0..outcome.progress_done.len() {
-            proj_rf_emit_progress(outcome.progress_done[i], total)
-        }
-    }
     if outcome.spawn_failed { fail proj_failed(outcome.spawn_message) }
     if outcome.status != 0 {
         if outcome.needs_canvas && outcome.frames == 0 { fail proj_failed(outcome.detail) }
@@ -635,19 +646,19 @@ priv fn spill_filter_complex_args(args: [str], stage_parent: str) -> (Vec<str>, 
 }
 
 /// Runs FFmpeg after spilling any oversized `-filter_complex` argument, always removing the temp dir.
-priv fn run_ffmpeg_with_spilled_graph(args: [str], total: i64, stage_parent: str) -> ProjRfRunOutcome
-    needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
+priv fn run_ffmpeg_with_spilled_graph(args: [str], total: i64, stage_parent: str, progress: bool)
+    -> ProjRfRunOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ProjError } {
     let (prepared, temp_dir) = spill_filter_complex_args(args, stage_parent)?
     defer {
         if temp_dir is .Some(d) { std.sys.Fs.remove_tree(d) ?? () }
     }
-    proj_rf_run_outcome(prepared.view_of(), total)
+    proj_rf_run_outcome(prepared.view_of(), total, progress)
 }
 
 /// Runs FFmpeg for callers such as `mux.blood` that only need completion or failure.
 priv fn proj_rf_run(args: [str], total: i64, progress: bool, stage_parent: str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ProjError } {
-    let outcome = run_ffmpeg_with_spilled_graph(args, total, stage_parent)?
+    let outcome = run_ffmpeg_with_spilled_graph(args, total, stage_parent, progress)?
     proj_rf_finish_run(outcome, total, progress)?
 }
 

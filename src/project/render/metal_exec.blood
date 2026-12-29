@@ -38,16 +38,84 @@ priv fn proj_metal_sibling(out: str, name: str) -> str {
     std.path.join_in(std.path.host_flavor(), dir, name)
 }
 
-/// Runs a runner command with stderr merged into stdout.
-priv fn proj_metal_run_merged(args: [str]) -> std.sys.Output
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ProjError } {
-    let cmd = proj_runner_command(args)
+/// Collected result of streaming a native renderer child to completion.
+priv struct NativeRenderStream {
+    pub status: std.sys.Exit
+    pub pixels: str
+    pub hashes: Vec<str>
+    pub lines: Vec<str>
+}
+
+/// Runs a native renderer command with stderr merged into stdout, emitting progress lines as
+/// they arrive and aborting the child on the first malformed frame-hash receipt or pipe error.
+priv fn stream_native_render(cmd: std.sys.Command, start: i64, end: i64, frame_hashes: bool,
+    progress: bool) -> NativeRenderStream
+    needs { std.sys.Process, std.sys.Stdio } fails { ProjError } {
     let program = cmd.program.clone()
-    cmd.stderr = std.sys.Stream.MergeStdout
-    cmd.timeout_ns = 0u64
-    try { std.sys.Process.run_status(cmd)? } catch {
+    let child = try { spawn_merged_child(cmd)? } catch {
         std.sys.IoError { .. } => fail proj_failed("cannot run $program")
     }
+    let reader = new_child_line_buffer(program)
+    let hashes: Vec<str> = []
+    let pixels = "bgra8"
+    let lines: Vec<str> = []
+    let total = end - start
+    let stream_err: Option<ProjError> = .None
+    loop {
+        let next = try { read_merged_child_line(mut child, mut reader)? } catch {
+            std.sys.IoError { .. } => {
+                stream_err = .Some(proj_failed("cannot run $program"))
+                break
+            }
+        }
+        let .Some(line) = next else { break }
+        if frame_hashes && line.starts_with("frame-format ") {
+            if proj_metal_frame_format(line) is .Some(p) && hashes.len() == 0u64 {
+                pixels = p.clone()
+            } else {
+                stream_err = .Some(proj_problem("invalid", "frame-hashes", "invalid native frame format"))
+                break
+            }
+            continue
+        }
+        if frame_hashes && line.starts_with("frame-sha256 ") {
+            if proj_metal_parse_hash_line(line) is .Some(pair) {
+                let (n, tok) = pair
+                let idx = start + hashes.len().to_i64()
+                if n == idx && idx < end && (hashes.len() > 0u64 || tok != "repeat") {
+                    if tok == "repeat" {
+                        hashes.push(hashes[hashes.len() - 1u64].clone())
+                    } else {
+                        hashes.push(tok.clone())
+                    }
+                } else {
+                    stream_err = .Some(proj_problem("invalid", "frame-hashes", "invalid encoder frame receipt"))
+                    break
+                }
+            } else {
+                stream_err = .Some(proj_problem("invalid", "frame-hashes", "invalid encoder frame receipt"))
+                break
+            }
+            continue
+        }
+        if !proj_metal_is_backtrace(line) {
+            let stripped = proj_metal_strip(line)
+            proj_metal_tail_push(mut lines, stripped)
+        }
+        if progress {
+            if proj_metal_progress_frame(line) is .Some(n) {
+                if 0 < n && n < total { proj_metal_emit_progress(n, total) }
+            }
+        }
+    }
+    if stream_err is .Some(problem) {
+        child.abort()
+        fail problem
+    }
+    let status = try { child.wait()? } catch {
+        std.sys.IoError { .. } => fail proj_failed("cannot run $program")
+    }
+    NativeRenderStream { status: status, pixels: pixels, hashes: hashes, lines: lines }
 }
 
 /// `frame-format (bgra8|nv12|p010|ayuv64)` after trimming.
@@ -241,52 +309,10 @@ priv fn proj_metal_render_pins(project: PJson, media: [ProjMediaMetadata], child
             fail proj_delegate("live stream-plate/take render bridge")
         }
     }
-    let ran = proj_metal_run_merged(["_project-render", plan_path.clone(), pictures.clone()])?
-    let hashes: Vec<str> = []
-    let pixels = "bgra8"
-    let lines: Vec<str> = []
     let total = end - start
-    let raw_lines = ran.stdout.lines()
-    for li in 0..raw_lines.len() {
-        let line = raw_lines[li]
-        if frame_hashes && line.starts_with("frame-format ") {
-            let frame_fmt = proj_metal_frame_format(line)
-            if frame_fmt is .Some(p) {
-                proj_require(hashes.len() == 0u64, "frame-hashes", "invalid native frame format")?
-                pixels = p.clone()
-            } else {
-                fail proj_problem("invalid", "frame-hashes", "invalid native frame format")
-            }
-            continue
-        }
-        if frame_hashes && line.starts_with("frame-sha256 ") {
-            let parsed = proj_metal_parse_hash_line(line)
-            if parsed is .Some(pair) {
-                let (n, tok) = pair
-                let idx = start + hashes.len().to_i64()
-                proj_require(n == idx && idx < end && (hashes.len() > 0u64 || tok != "repeat"),
-                             "frame-hashes", "invalid encoder frame receipt")?
-                if tok == "repeat" {
-                    hashes.push(hashes[hashes.len() - 1u64].clone())
-                } else {
-                    hashes.push(tok.clone())
-                }
-            } else {
-                fail proj_problem("invalid", "frame-hashes", "invalid encoder frame receipt")
-            }
-            continue
-        }
-        if !proj_metal_is_backtrace(line) {
-            let stripped = proj_metal_strip(line)
-            proj_metal_tail_push(mut lines, stripped)
-        }
-        if progress {
-            if proj_metal_progress_frame(line) is .Some(n) {
-                if 0 < n && n < total { proj_metal_emit_progress(n, total) }
-            }
-        }
-    }
-    if proj_runner_exit_code(ran.status) != 0 {
+    let cmd = proj_runner_command(["_project-render", plan_path.clone(), pictures.clone()])
+    let NativeRenderStream { status, pixels, hashes, lines } = stream_native_render(cmd, start, end, frame_hashes, progress)?
+    if proj_runner_exit_code(status) != 0 {
         let joined = proj_rf_join(lines.view_of(), "\n")
         let msg = if joined.len() == 0 { "Metal render failed" } else { joined }
         fail proj_problem("metal_render", "render", msg)
