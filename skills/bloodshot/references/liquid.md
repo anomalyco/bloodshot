@@ -47,7 +47,7 @@ Expect an empty mesh at 0.2 and a connected patch later. Skip empty meshes. Bake
 
 ## Surface arbitrary SI particles
 
-For general Y-up SI-unit particle sets at any world offset or scale, use [surface_liquid](../../../src/sim/fluid/surface_aniso.blood) (or `surface_liquid_par` under `std.tasks.Tasks`, bit-identical to serial) instead of the legacy fixed-box `liquid_motion`. It builds sparse `8^3` bricks over `SdfGrid` with Yu-Turk anisotropic kernels (`SurfaceMode.Anisotropic`) or fast `SurfaceMode.ZhuBridson` drafts, applies volume-preserving Taubin smoothing and 8-corner trilinear gradient normals ([surface_filter.blood](../../../src/sim/fluid/surface_filter.blood)), interpolates 1:1 `velocities` for deformation motion blur, and routes particles with fewer than `isolated_neighbors` neighbors into `droplets` (pack them with `surf.to_sphere_cloud()` instead of meshing icospheres).
+For general Y-up SI-unit particle sets at any world offset or scale, use [surface_liquid](../../../src/sim/fluid/surface_aniso.blood) (or `surface_liquid_par` under `std.tasks.Tasks`, bit-identical to serial) instead of the legacy fixed-box `liquid_motion`. It builds sparse `8^3` bricks over `SdfGrid` with Yu-Turk anisotropic kernels (`SurfaceMode.Anisotropic`) or fast `SurfaceMode.ZhuBridson` drafts, applies volume-preserving Taubin smoothing and 8-corner trilinear gradient normals ([surface_filter.blood](../../../src/sim/fluid/surface_filter.blood)), interpolates 1:1 `velocities` for deformation motion blur, and routes particles with fewer than `isolated_neighbors` neighbors into `droplets` (pack them with `surf.to_sphere_cloud()` for static spheres, or `surf.to_sphere_cloud_shutter(shutter_s)` to store full-shutter displacement `velocity * shutter_s` for motion blur; negative/non-finite `shutter_s` clamps to `0.0` leaving the sidecar empty, and non-finite or overflowing displacements zero out to static spheres).
 
 ```blood
 let surf = bloodshot.surface_liquid(particles.view_of(), bloodshot.LiquidSurfaceOptions {
@@ -60,7 +60,7 @@ let water = bloodshot.LiquidPreset.water()
 let meniscus = bloodshot.MeniscusOptions.from_contact_angle(
     water.capillary_length(9.81), water.contact_angle_rad,
 )
-let spray = surf.to_sphere_cloud()
+let spray = surf.to_sphere_cloud_shutter(1.0 / 120.0) // or surf.to_sphere_cloud() when static
 let mesh = move surf.mesh
 bloodshot.apply_meniscus(mut mesh, glass_wall_sdf, meniscus)
 let mat = water.material()
