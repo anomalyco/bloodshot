@@ -1,0 +1,346 @@
+/// Public simulation mesh, clearance, and motion QA checks with a deterministic
+/// single-line RFC 8259 JSON receipt (`SimQaReport.to_json`).
+///
+/// Wraps `clearance3d` / `clearance3d_pair` BVH clearance and `check_vertex_motion`
+/// together with `src/sim/contact/`'s exact `orient3d_sos` triangle-triangle
+/// crossing extraction (`tangle_extract_self`, `tangle_extract_pair`) on
+/// canonically welded vertex IDs so unwelded flat-shaded meshes do not report
+/// false self-crossings along shared seams. All quantities use SI units (m, s, m/s).
+namespace bloodshot
+
+/// Thresholds and toggles for `check_sim_mesh` and `check_sim_clearance` (16 B, `Copy`).
+@derive(Copy)
+pub struct SimQaLimits {
+    /// Maximum allowed edge-length stretch ratio `|e_curr| / |e_rest|`.
+    pub max_stretch: f32 = 4.0
+    /// Maximum allowed per-vertex speed `|curr - prev| / dt` (m/s).
+    pub max_speed_mps: f32 = 100.0
+    /// Minimum allowed signed surface gap between `mesh` and `collider` (m).
+    pub min_gap_m: f32 = 0.0
+    /// When `true`, triangle-triangle crossings are still counted but do not fail `ok`.
+    pub allow_crossings: bool = false
+    /// When `true`, vertices unreferenced by any valid triangle do not fail `ok`.
+    pub allow_orphans: bool = true
+}
+
+/// Primary verdict code on `SimQaReport`, ranked by severity when classifying or merging.
+@derive(Copy, Eq, Show)
+pub enum SimQaCode {
+    Ok
+    NonFinite
+    TopologyMismatch
+    Unsolved
+    Crossed
+    Through
+    Gap
+    Stretch
+    Speed
+    Orphan
+}
+
+/// Compact simulation QA summary and receipt payload (`<= 64` B, `Copy`).
+/// `min_gap_m` is `+inf` when no collider clearance was evaluated (`null` in JSON).
+@derive(Copy)
+pub struct SimQaReport {
+    pub ok: bool = true
+    pub code: SimQaCode = .Ok
+    pub non_finite: u32 = 0u32
+    pub orphan_verts: u32 = 0u32
+    pub crossed: u32 = 0u32
+    pub through: u32 = 0u32
+    pub min_gap_m: f32 = std.f32.INFINITY
+    pub max_stretch: f32 = 0.0
+    pub max_speed_mps: f32 = 0.0
+    pub unsolved: bool = false
+    pub parted: u32 = 0u32
+}
+
+priv fn SimQaCode.rank(c: SimQaCode) -> u32 {
+    match c {
+        .Ok => 0u32, .Orphan => 1u32, .Speed => 2u32, .Stretch => 3u32, .Gap => 4u32,
+        .Through => 5u32, .Crossed => 6u32, .Unsolved => 7u32,
+        .TopologyMismatch => 8u32, .NonFinite => 9u32,
+    }
+}
+
+priv fn SimQaCode.slug(c: SimQaCode) -> str {
+    match c {
+        .Ok => "ok", .NonFinite => "non_finite", .TopologyMismatch => "topology_mismatch",
+        .Unsolved => "unsolved", .Crossed => "crossed", .Through => "through",
+        .Gap => "gap", .Stretch => "stretch", .Speed => "speed", .Orphan => "orphan",
+    }
+}
+
+priv fn SimQaCode.message(c: SimQaCode) -> str {
+    match c {
+        .Ok => "Simulation mesh and clearance checks passed."
+        .NonFinite => "Non-finite coordinate, timestep, or limit encountered."
+        .TopologyMismatch => "Vertex count differs across rest, prev, and curr meshes."
+        .Unsolved => "Solver reported an unconverged or clamped step."
+        .Crossed => "Exact triangle-triangle crossings detected."
+        .Through => "Vertices lie strictly inside the opposing mesh."
+        .Gap => "Signed clearance dropped below min_gap_m."
+        .Stretch => "Edge stretch ratio exceeded max_stretch."
+        .Speed => "Vertex speed exceeded max_speed_mps."
+        .Orphan => "Vertices are not referenced by any valid triangle."
+    }
+}
+
+priv fn SimQaCode.fix(c: SimQaCode) -> str {
+    match c {
+        .Ok => ""
+        .NonFinite => "Check inputs for NaN/Inf, lower dt, or raise substeps and damping."
+        .TopologyMismatch => "Pass rest, prev, and curr poses with identical vertex counts."
+        .Unsolved => "Raise solver iterations or substeps, or relax stiffness and speed_tol."
+        .Crossed => "Resolve initial overlap (e.g. untangle), enable self-collision, or raise substeps."
+        .Through => "Start with positive clearance, increase collider margin, or raise substeps/CCD."
+        .Gap => "Increase rest separation, contact margin, or solver iterations, or lower min_gap_m."
+        .Stretch => "Lower stretch compliance, raise substeps/iterations, or check pinned targets."
+        .Speed => "Reduce dt, raise substeps, check for initial overlap pops, or clamp max_speed."
+        .Orphan => "Remove unreferenced vertices from the mesh or set allow_orphans: true."
+    }
+}
+
+@inline
+priv fn simqa_sat_u32(n: u64) -> u32 {
+    if n > std.u32.MAX.to_u64() { std.u32.MAX } else { n.to_u32() }
+}
+
+@inline
+priv fn simqa_add_u32(a: u32, b: u32) -> u32 { simqa_sat_u32(a.to_u64() + b.to_u64()) }
+
+@inline
+priv fn simqa_min_f32(a: f32, b: f32) -> f32 {
+    if std.f32.is_nan(a) { b } else if std.f32.is_nan(b) { a } else if a < b { a } else { b }
+}
+
+@inline
+priv fn simqa_max_f32(a: f32, b: f32) -> f32 {
+    if std.f32.is_nan(a) { b } else if std.f32.is_nan(b) { a } else if a > b { a } else { b }
+}
+
+@inline
+priv fn simqa_worse_code(a: SimQaCode, b: SimQaCode) -> SimQaCode {
+    if a.rank() >= b.rank() { a } else { b }
+}
+
+priv fn simqa_json_f32(v: f32) -> str {
+    if !std.f32.is_finite(v) { return "null" }
+    let clean: f32 = if v == 0.0 { 0.0 } else { v }
+    std.json.encode(clean)
+}
+
+priv fn simqa_count_non_finite(pts: [V3]) -> u32 {
+    let bad: u64 = 0
+    for i in 0..pts.len() { if !cl_v3_finite(pts[i]) { bad += 1 } }
+    simqa_sat_u32(bad)
+}
+
+priv fn simqa_count_non_finite_poses(rest: [V3], prev: [V3], curr: [V3]) -> u32 {
+    let bad: u64 = 0
+    for i in 0..curr.len() {
+        if !cl_v3_finite(curr[i]) || !cl_v3_finite(prev[i]) || !cl_v3_finite(rest[i]) { bad += 1 }
+    }
+    simqa_sat_u32(bad)
+}
+
+priv fn simqa_count_orphans(mesh: Mesh3D) -> u32 {
+    let nv = mesh.positions.len()
+    if nv == 0 { return 0u32 }
+    let used: Vec<bool> = Vec.filled(nv, false)
+    for t in 0..(mesh.indices.len() / 3) {
+        let i0 = mesh.indices[t * 3].to_u64()
+        let i1 = mesh.indices[t * 3 + 1].to_u64()
+        let i2 = mesh.indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        used[i0] = true; used[i1] = true; used[i2] = true
+    }
+    let orphans: u64 = 0
+    for i in 0..nv { if !used[i] { orphans += 1 } }
+    simqa_sat_u32(orphans)
+}
+
+@inline
+priv fn simqa_edge_len_f64(a: V3, b: V3) -> f64 {
+    let dx = b.x.to_f64() - a.x.to_f64()
+    let dy = b.y.to_f64() - a.y.to_f64()
+    let dz = b.z.to_f64() - a.z.to_f64()
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+@inline
+priv fn simqa_edge_stretch(rest: [V3], curr: [V3], ia: u64, ib: u64, best: f64) -> f64 {
+    let ra = rest[ia]; let rb = rest[ib]; let ca = curr[ia]; let cb = curr[ib]
+    if !cl_v3_finite(ra) || !cl_v3_finite(rb) || !cl_v3_finite(ca) || !cl_v3_finite(cb) { return best }
+    let rest_len = simqa_edge_len_f64(ra, rb)
+    if !(rest_len > 0.0) { return best }
+    let ratio = simqa_edge_len_f64(ca, cb) / rest_len
+    if ratio > best { ratio } else { best }
+}
+
+priv fn simqa_max_stretch(rest: Mesh3D, curr: Mesh3D) -> f32 {
+    let nv = curr.positions.len()
+    let rp = rest.positions.view_of(); let cp = curr.positions.view_of()
+    let best: f64 = 0.0
+    for t in 0..(curr.indices.len() / 3) {
+        let i0 = curr.indices[t * 3].to_u64()
+        let i1 = curr.indices[t * 3 + 1].to_u64()
+        let i2 = curr.indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        best = simqa_edge_stretch(rp, cp, i0, i1, best)
+        best = simqa_edge_stretch(rp, cp, i1, i2, best)
+        best = simqa_edge_stretch(rp, cp, i2, i0, best)
+    }
+    best.to_f32()
+}
+
+/// Converts `mesh` into canonical welded `f64` positions and non-degenerate
+/// `ContactTri` indices using `clearance3d`'s `assign_welded_ids`.
+priv fn simqa_welded_contact(mesh: Mesh3D) -> (Vec<space3d.Vec3>, Vec<ContactTri>) {
+    let nv = mesh.positions.len(); let nt = mesh.indices.len() / 3
+    if nv == 0 || nt == 0 { return ([], []) }
+    let (ids, unique) = assign_welded_ids(mesh.positions.view_of())
+    if unique == 0u32 { return ([], []) }
+    let pos: Vec<space3d.Vec3> = Vec.filled(unique.to_u64(), space3d.Vec3.new(0.0, 0.0, 0.0))
+    for i in 0..nv {
+        let p = mesh.positions[i]
+        if cl_v3_finite(p) { pos[ids[i].to_u64()] = v3_to_space3d(p) }
+    }
+    let tris: Vec<ContactTri> = Vec.with_capacity(nt)
+    for t in 0..nt {
+        let i0 = mesh.indices[t * 3].to_u64()
+        let i1 = mesh.indices[t * 3 + 1].to_u64()
+        let i2 = mesh.indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        if !cl_v3_finite(mesh.positions[i0]) || !cl_v3_finite(mesh.positions[i1])
+            || !cl_v3_finite(mesh.positions[i2]) { continue }
+        let a = ids[i0]; let b = ids[i1]; let c = ids[i2]
+        if a == b || b == c || c == a { continue }
+        tris.push(ContactTri { a, b, c })
+    }
+    (pos, tris)
+}
+
+priv fn simqa_self_crossings(mesh: Mesh3D) -> u32 {
+    let (pos, tris) = simqa_welded_contact(mesh)
+    if tris.len() < 2 { return 0u32 }
+    let sc = tangle_scratch_new()
+    simqa_sat_u32(tangle_extract_self(pos.view_of(), tris.view_of(), mut sc))
+}
+
+priv fn simqa_pair_crossings(mesh: Mesh3D, collider: Mesh3D) -> u32 {
+    let (pos_a, tris_a) = simqa_welded_contact(mesh)
+    if tris_a.is_empty() { return 0u32 }
+    let (pos_b, tris_b) = simqa_welded_contact(collider)
+    if tris_b.is_empty() || pos_a.len() + pos_b.len() > std.u32.MAX.to_u64() { return 0u32 }
+    let sc = tangle_scratch_new()
+    simqa_sat_u32(tangle_extract_pair(pos_a.view_of(), tris_a.view_of(), pos_b.view_of(), tris_b.view_of(), mut sc))
+}
+
+/// Checks a simulated `Mesh3D` pose against `rest` and `prev` for finite
+/// coordinates, matching vertex counts, orphan vertices, edge-length stretch
+/// (skipping zero-length rest edges), peak vertex speed (`dt <= 0` is treated
+/// as static `0.0` m/s), and exact `orient3d_sos` self-crossings.
+pub fn check_sim_mesh(
+    rest: Mesh3D, prev: Mesh3D, curr: Mesh3D, dt: f32, limits: SimQaLimits,
+) -> SimQaReport {
+    let nv = curr.positions.len()
+    let len_ok = rest.positions.len() == nv && prev.positions.len() == nv
+    let non_finite = if len_ok {
+        simqa_count_non_finite_poses(rest.positions.view_of(), prev.positions.view_of(), curr.positions.view_of())
+    } else {
+        simqa_count_non_finite(curr.positions.view_of())
+    }
+    let dt_finite = std.f32.is_finite(dt)
+    let limits_ok = !std.f32.is_nan(limits.max_stretch) && !std.f32.is_nan(limits.max_speed_mps)
+    let orphan_verts = simqa_count_orphans(curr)
+    let max_stretch: f32 = if len_ok { simqa_max_stretch(rest, curr) } else { 0.0 }
+    let max_speed_mps: f32 = if len_ok && dt_finite && dt > 0.0 {
+        let lim = MotionLimits { dt_s: dt, max_speed: limits.max_speed_mps, max_accel: std.f32.INFINITY }
+        check_vertex_motion(prev.positions.view_of(), curr.positions.view_of(), curr.positions.view_of(), lim).max_speed
+    } else {
+        0.0
+    }
+    let crossed = simqa_self_crossings(curr)
+    let code: SimQaCode = if non_finite > 0u32 || !dt_finite || !limits_ok { .NonFinite }
+        else if !len_ok { .TopologyMismatch }
+        else if crossed > 0u32 && !limits.allow_crossings { .Crossed }
+        else if !std.f32.is_finite(max_stretch) || max_stretch > limits.max_stretch { .Stretch }
+        else if !std.f32.is_finite(max_speed_mps) || max_speed_mps > limits.max_speed_mps { .Speed }
+        else if orphan_verts > 0u32 && !limits.allow_orphans { .Orphan }
+        else { .Ok }
+    SimQaReport {
+        ok: code == .Ok, code, non_finite, orphan_verts, crossed, max_stretch, max_speed_mps,
+    }
+}
+
+/// Checks world-space clearance, exact `orient3d_sos` triangle-triangle
+/// crossings, and interior (`through`) vertex counts between `mesh` and
+/// `collider`, reusing `check_mesh_clearance` and `tangle_extract_pair`.
+pub fn check_sim_clearance(mesh: Mesh3D, collider: Mesh3D, limits: SimQaLimits) -> SimQaReport {
+    let non_finite = simqa_add_u32(
+        simqa_count_non_finite(mesh.positions.view_of()),
+        simqa_count_non_finite(collider.positions.view_of()),
+    )
+    let gap_finite = std.f32.is_finite(limits.min_gap_m)
+    let cl = check_mesh_clearance(mesh, Transform3D {}, collider, Transform3D {}, limits.min_gap_m)
+    let through = simqa_sat_u32(cl.penetrating_verts)
+    let crossed = if cl.min_dist <= 0.0 { simqa_pair_crossings(mesh, collider) } else { 0u32 }
+    let code: SimQaCode = if non_finite > 0u32 || !gap_finite { .NonFinite }
+        else if crossed > 0u32 && !limits.allow_crossings { .Crossed }
+        else if through > 0u32 { .Through }
+        else if !cl.ok { .Gap }
+        else { .Ok }
+    SimQaReport { ok: code == .Ok, code, non_finite, crossed, through, min_gap_m: cl.min_dist }
+}
+
+/// Combines two reports (for example `check_sim_mesh` and `check_sim_clearance`,
+/// or checks across multiple colliders), keeping the highest-severity `code`.
+pub fn SimQaReport.merge(a: SimQaReport, b: SimQaReport) -> SimQaReport {
+    let code = simqa_worse_code(a.code, b.code)
+    SimQaReport {
+        ok: a.ok && b.ok && code == .Ok,
+        code,
+        non_finite: simqa_add_u32(a.non_finite, b.non_finite),
+        orphan_verts: simqa_add_u32(a.orphan_verts, b.orphan_verts),
+        crossed: simqa_add_u32(a.crossed, b.crossed),
+        through: simqa_add_u32(a.through, b.through),
+        min_gap_m: simqa_min_f32(a.min_gap_m, b.min_gap_m),
+        max_stretch: simqa_max_f32(a.max_stretch, b.max_stretch),
+        max_speed_mps: simqa_max_f32(a.max_speed_mps, b.max_speed_mps),
+        unsolved: a.unsolved || b.unsolved,
+        parted: simqa_add_u32(a.parted, b.parted),
+    }
+}
+
+/// Folds per-step solver status (`unsolved` and broken-seam/bond count `parted`,
+/// e.g. from `AvbdStepReport` or `SolidStepReport`) into `r`.
+pub fn SimQaReport.with_step(r: SimQaReport, unsolved: bool, parted: u32) -> SimQaReport {
+    let code = simqa_worse_code(r.code, if unsolved { .Unsolved } else { .Ok })
+    SimQaReport {
+        ok: r.ok && !unsolved && code == .Ok,
+        code,
+        non_finite: r.non_finite, orphan_verts: r.orphan_verts,
+        crossed: r.crossed, through: r.through,
+        min_gap_m: r.min_gap_m, max_stretch: r.max_stretch, max_speed_mps: r.max_speed_mps,
+        unsolved: r.unsolved || unsolved,
+        parted: simqa_add_u32(r.parted, parted),
+    }
+}
+
+/// Formats `r` as a deterministic, compact, single-line RFC 8259 JSON receipt.
+/// Non-finite floats are emitted as `null` (never bare `NaN` or `Infinity`).
+pub fn SimQaReport.to_json(r: SimQaReport, module: str, steps: u32) -> str {
+    let s: str = "{\"ok\":${r.ok},\"code\":${std.json.encode(r.code.slug())}"
+    s.push(",\"module\":${std.json.encode(module)}")
+    s.push(",\"message\":${std.json.encode(r.code.message())}")
+    s.push(",\"fix\":${std.json.encode(r.code.fix())}")
+    s.push(",\"steps\":$steps,\"unsolved\":${r.unsolved}")
+    s.push(",\"non_finite\":${r.non_finite},\"orphan_verts\":${r.orphan_verts}")
+    s.push(",\"crossed\":${r.crossed},\"through\":${r.through}")
+    s.push(",\"min_gap_m\":${simqa_json_f32(r.min_gap_m)}")
+    s.push(",\"max_stretch\":${simqa_json_f32(r.max_stretch)}")
+    s.push(",\"max_speed_mps\":${simqa_json_f32(r.max_speed_mps)}")
+    s.push(",\"parted\":${r.parted}}")
+    s
+}
