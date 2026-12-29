@@ -1,0 +1,565 @@
+/// Shared, zero-allocation substep pose interpolation for kinematic analytic
+/// colliders across `AvbdWorld`, `XpbdWorld`, `HairWorld`, `SolidWorld`,
+/// `MpmWorld`, and `LiquidWorld`.
+///
+/// Each world keeps its committed start-of-step pose in `prev_colliders`
+/// (allocated alongside `colliders` on `push_collider` / `decode_state`, never
+/// inside `set_collider` or `step`). Repeated `set_collider` calls before a
+/// `step` keep `prev_colliders` intact; changing a collider's shape variant
+/// snaps `prev_colliders[i]` to the new collider. On substep `sub` of `n`,
+/// `alpha = (sub + 1) / n`, snapping to the exact target on the final substep
+/// and leaving stationary colliders and `n == 1` bit-identical. Explicit caller
+/// velocities and material coefficients are always taken from the target.
+namespace bloodshot
+
+@inline
+priv fn colstep_f32_lerp(a: f32, b: f32, alpha: f64) -> f32 {
+    if a.to_bits() == b.to_bits() { return b }
+    let r = (a.to_f64() + (b.to_f64() - a.to_f64()) * alpha).to_f32()
+    if std.f32.is_finite(r) { r } else { b }
+}
+
+@inline
+priv fn colstep_f64_lerp(a: f64, b: f64, alpha: f64) -> f64 {
+    if a.to_bits() == b.to_bits() { return b }
+    let r = a + (b - a) * alpha
+    if std.f64.is_finite(r) { r } else { b }
+}
+
+@inline
+priv fn colstep_v3_bits_eq(a: V3, b: V3) -> bool {
+    a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits() && a.z.to_bits() == b.z.to_bits()
+}
+
+@inline
+priv fn colstep_v3d_bits_eq(a: space3d.Vec3, b: space3d.Vec3) -> bool {
+    a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits() && a.z.to_bits() == b.z.to_bits()
+}
+
+@inline
+priv fn colstep_quat_bits_eq(a: RigidQuat, b: RigidQuat) -> bool {
+    a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits() &&
+        a.z.to_bits() == b.z.to_bits() && a.w.to_bits() == b.w.to_bits()
+}
+
+@inline
+priv fn colstep_v3_lerp(a: V3, b: V3, alpha: f64) -> V3 {
+    if colstep_v3_bits_eq(a, b) { return b }
+    v3(
+        colstep_f32_lerp(a.x, b.x, alpha),
+        colstep_f32_lerp(a.y, b.y, alpha),
+        colstep_f32_lerp(a.z, b.z, alpha),
+    )
+}
+
+@inline
+priv fn colstep_v3d_lerp(a: space3d.Vec3, b: space3d.Vec3, alpha: f64) -> space3d.Vec3 {
+    if colstep_v3d_bits_eq(a, b) { return b }
+    space3d.Vec3.new(
+        colstep_f64_lerp(a.x, b.x, alpha),
+        colstep_f64_lerp(a.y, b.y, alpha),
+        colstep_f64_lerp(a.z, b.z, alpha),
+    )
+}
+
+/// Normalized linear interpolation for unit plane normals (`f64`), falling back
+/// to `b` on degenerate inputs or an exact 180-degree midpoint cancellation.
+@inline
+priv fn colstep_normal_f64(a: space3d.Vec3, b: space3d.Vec3, alpha: f64) -> space3d.Vec3 {
+    if colstep_v3d_bits_eq(a, b) { return b }
+    let na = a.unit()
+    let nb = b.unit()
+    if !(na.dot(na) > 0.5) || !(nb.dot(nb) > 0.5) { return b }
+    let m = na.add(nb.sub(na).scaled(alpha))
+    let m2 = m.dot(m)
+    if !std.f64.is_finite(m2) || !(m2 > 1.0e-16) { return b }
+    let u = m.scaled(1.0 / std.f64.sqrt(m2))
+    if u.finite() { u } else { b }
+}
+
+/// Normalized linear interpolation for plane normals (`f32`), falling back to
+/// `b` on degenerate inputs or an exact 180-degree midpoint cancellation.
+@inline
+priv fn colstep_normal_f32(a: V3, b: V3, alpha: f64) -> V3 {
+    if colstep_v3_bits_eq(a, b) { return b }
+    let u = colstep_normal_f64(f64vec_from_v3(a), f64vec_from_v3(b), alpha)
+    let out = v3(u.x.to_f32(), u.y.to_f32(), u.z.to_f32())
+    if vector_finite(out) && out.dot(out) > 1.0e-12 { out } else { b }
+}
+
+/// Shortest-arc quaternion interpolation preserving bit-identity when unchanged.
+@inline
+priv fn colstep_quat_interp(a: RigidQuat, b: RigidQuat, alpha: f64) -> RigidQuat {
+    if colstep_quat_bits_eq(a, b) { return b }
+    let q = RigidQuat.slerp(a, b, alpha.to_f32())
+    if std.f32.is_finite(q.x) && std.f32.is_finite(q.y) &&
+       std.f32.is_finite(q.z) && std.f32.is_finite(q.w) {
+        q
+    } else {
+        b
+    }
+}
+
+// --- XpbdShape / XpbdCollider (shared by AvbdWorld and XpbdWorld) ---
+
+@inline
+priv fn colstep_xpbd_shape_kind(s: XpbdShape) -> u8 {
+    match s {
+        .Box { .. } => 0u8
+        .Sphere { .. } => 1u8
+        .Cylinder { .. } => 2u8
+        .Capsule { .. } => 3u8
+        .Plane { .. } => 4u8
+    }
+}
+
+@inline
+priv fn colstep_xpbd_same_kind(a: XpbdShape, b: XpbdShape) -> bool {
+    colstep_xpbd_shape_kind(a) == colstep_xpbd_shape_kind(b)
+}
+
+priv fn colstep_xpbd_shape_eq(a: XpbdShape, b: XpbdShape) -> bool {
+    match a {
+        .Box { half: ha } => {
+            if b is .Box { half: hb } { colstep_v3_bits_eq(ha, hb) } else { false }
+        }
+        .Sphere { radius: ra } => {
+            if b is .Sphere { radius: rb } { ra.to_bits() == rb.to_bits() } else { false }
+        }
+        .Cylinder { radius: ra, half_height: ha } => {
+            if b is .Cylinder { radius: rb, half_height: hb } {
+                ra.to_bits() == rb.to_bits() && ha.to_bits() == hb.to_bits()
+            } else { false }
+        }
+        .Capsule { radius: ra, half_height: ha } => {
+            if b is .Capsule { radius: rb, half_height: hb } {
+                ra.to_bits() == rb.to_bits() && ha.to_bits() == hb.to_bits()
+            } else { false }
+        }
+        .Plane { normal: na, offset: oa } => {
+            if b is .Plane { normal: nb, offset: ob } {
+                colstep_v3_bits_eq(na, nb) && oa.to_bits() == ob.to_bits()
+            } else { false }
+        }
+    }
+}
+
+priv fn colstep_xpbd_shape_interp(a: XpbdShape, b: XpbdShape, alpha: f64) -> XpbdShape {
+    match a {
+        .Box { half: ha } => {
+            if b is .Box { half: hb } { .Box { half: colstep_v3_lerp(ha, hb, alpha) } } else { b }
+        }
+        .Sphere { radius: ra } => {
+            if b is .Sphere { radius: rb } { .Sphere { radius: colstep_f32_lerp(ra, rb, alpha) } } else { b }
+        }
+        .Cylinder { radius: ra, half_height: ha } => {
+            if b is .Cylinder { radius: rb, half_height: hb } {
+                .Cylinder { radius: colstep_f32_lerp(ra, rb, alpha), half_height: colstep_f32_lerp(ha, hb, alpha) }
+            } else { b }
+        }
+        .Capsule { radius: ra, half_height: ha } => {
+            if b is .Capsule { radius: rb, half_height: hb } {
+                .Capsule { radius: colstep_f32_lerp(ra, rb, alpha), half_height: colstep_f32_lerp(ha, hb, alpha) }
+            } else { b }
+        }
+        .Plane { normal: na, offset: oa } => {
+            if b is .Plane { normal: nb, offset: ob } {
+                .Plane { normal: colstep_normal_f32(na, nb, alpha), offset: colstep_f32_lerp(oa, ob, alpha) }
+            } else { b }
+        }
+    }
+}
+
+@inline
+priv fn colstep_xpbd_pose_eq(a: XpbdCollider, b: XpbdCollider) -> bool {
+    colstep_v3_bits_eq(a.position, b.position) &&
+        colstep_quat_bits_eq(a.rotation, b.rotation) &&
+        colstep_xpbd_shape_eq(a.shape, b.shape)
+}
+
+priv fn colstep_xpbd_at(prev: XpbdCollider, curr: XpbdCollider, sub: u32, substeps: u32) -> XpbdCollider {
+    if sub + 1u32 >= substeps || colstep_xpbd_pose_eq(prev, curr) || !colstep_xpbd_same_kind(prev.shape, curr.shape) {
+        return clone_xpbd_collider(curr)
+    }
+    let alpha = (sub + 1u32).to_f64() / substeps.to_f64()
+    XpbdCollider {
+        id: curr.id,
+        shape: colstep_xpbd_shape_interp(prev.shape, curr.shape, alpha),
+        position: colstep_v3_lerp(prev.position, curr.position, alpha),
+        rotation: colstep_quat_interp(prev.rotation, curr.rotation, alpha),
+        linear_vel: curr.linear_vel,
+        angular_vel: curr.angular_vel,
+        friction: curr.friction,
+        static_friction: curr.static_friction,
+        restitution: curr.restitution,
+    }
+}
+
+priv fn colstep_xpbd_begin(
+    prev: [XpbdCollider], curr: [XpbdCollider], mut target: Vec<XpbdCollider>,
+) -> bool {
+    let n = curr.len()
+    if n == 0 || prev.len() != n || target.len() != n { return false }
+    let moved = false
+    for i in 0..n {
+        target[i] = clone_xpbd_collider(curr[i])
+        if !colstep_xpbd_pose_eq(prev[i], curr[i]) { moved = true }
+    }
+    moved
+}
+
+priv fn colstep_xpbd_apply(
+    prev: [XpbdCollider], target: [XpbdCollider], mut active: Vec<XpbdCollider>,
+    sub: u32, substeps: u32,
+) {
+    let n = active.len()
+    if prev.len() != n || target.len() != n { return }
+    for i in 0..n {
+        if !colstep_xpbd_pose_eq(prev[i], target[i]) {
+            active[i] = colstep_xpbd_at(prev[i], target[i], sub, substeps)
+        }
+    }
+}
+
+priv fn colstep_xpbd_commit(mut prev: Vec<XpbdCollider>, curr: [XpbdCollider]) {
+    let n = curr.len()
+    if prev.len() != n { return }
+    for i in 0..n {
+        if !colstep_xpbd_pose_eq(prev[i], curr[i]) {
+            prev[i] = clone_xpbd_collider(curr[i])
+        }
+    }
+}
+
+// --- HairCollider (HairWorld / HairGroomSim) ---
+
+@inline
+priv fn colstep_hair_clone(c: HairCollider) -> HairCollider {
+    HairCollider { kind: c.kind, a: c.a, b: c.b, radius: c.radius, velocity: c.velocity, friction: c.friction }
+}
+
+@inline
+priv fn colstep_hair_pose_eq(a: HairCollider, b: HairCollider) -> bool {
+    a.kind == b.kind &&
+        colstep_v3d_bits_eq(a.a, b.a) &&
+        colstep_v3d_bits_eq(a.b, b.b) &&
+        a.radius.to_bits() == b.radius.to_bits()
+}
+
+priv fn colstep_hair_at(prev: HairCollider, curr: HairCollider, sub: u32, substeps: u32) -> HairCollider {
+    if sub + 1u32 >= substeps || prev.kind != curr.kind || colstep_hair_pose_eq(prev, curr) {
+        return colstep_hair_clone(curr)
+    }
+    let alpha = (sub + 1u32).to_f64() / substeps.to_f64()
+    let a = colstep_v3d_lerp(prev.a, curr.a, alpha)
+    let b = match curr.kind {
+        .Plane => colstep_normal_f64(prev.b, curr.b, alpha)
+        .Capsule => colstep_v3d_lerp(prev.b, curr.b, alpha)
+        .Sphere => curr.b
+    }
+    let radius = match curr.kind {
+        .Plane => curr.radius
+        .Sphere => colstep_f64_lerp(prev.radius, curr.radius, alpha)
+        .Capsule => colstep_f64_lerp(prev.radius, curr.radius, alpha)
+    }
+    HairCollider { kind: curr.kind, a, b, radius, velocity: curr.velocity, friction: curr.friction }
+}
+
+priv fn colstep_hair_sync_init(mut sim: HairGroomSim) {
+    let n = sim.colliders.len()
+    sim.prev_colliders.clear()
+    sim.target_colliders.clear()
+    sim.prev_colliders.reserve(n)
+    sim.target_colliders.reserve(n)
+    for i in 0..n {
+        sim.prev_colliders.push(colstep_hair_clone(sim.colliders[i]))
+        sim.target_colliders.push(colstep_hair_clone(sim.colliders[i]))
+    }
+}
+
+priv fn colstep_hair_begin(
+    prev: [HairCollider], curr: [HairCollider], mut target: Vec<HairCollider>,
+) -> bool {
+    let n = curr.len()
+    if n == 0 || prev.len() != n || target.len() != n { return false }
+    let moved = false
+    for i in 0..n {
+        target[i] = colstep_hair_clone(curr[i])
+        if !colstep_hair_pose_eq(prev[i], curr[i]) { moved = true }
+    }
+    moved
+}
+
+priv fn colstep_hair_apply(
+    prev: [HairCollider], target: [HairCollider], mut active: Vec<HairCollider>,
+    sub: u32, substeps: u32,
+) {
+    let n = active.len()
+    if prev.len() != n || target.len() != n { return }
+    for i in 0..n {
+        if !colstep_hair_pose_eq(prev[i], target[i]) {
+            active[i] = colstep_hair_at(prev[i], target[i], sub, substeps)
+        }
+    }
+}
+
+priv fn colstep_hair_commit(mut prev: Vec<HairCollider>, curr: [HairCollider]) {
+    let n = curr.len()
+    if prev.len() != n { return }
+    for i in 0..n {
+        if !colstep_hair_pose_eq(prev[i], curr[i]) {
+            prev[i] = colstep_hair_clone(curr[i])
+        }
+    }
+}
+
+// --- FcmCollider (SolidWorld / FcmSim) ---
+
+@inline
+priv fn colstep_fcm_clone(c: FcmCollider) -> FcmCollider {
+    FcmCollider { kind: c.kind, a: c.a, b: c.b, radius: c.radius, velocity: c.velocity, friction: c.friction }
+}
+
+priv fn colstep_fcm_clone_vec(src: [FcmCollider]) -> Vec<FcmCollider> {
+    let out = Vec.with_capacity<FcmCollider>(src.len())
+    for i in 0..src.len() { out.push(colstep_fcm_clone(src[i])) }
+    out
+}
+
+@inline
+priv fn colstep_fcm_pose_eq(a: FcmCollider, b: FcmCollider) -> bool {
+    a.kind == b.kind &&
+        colstep_v3d_bits_eq(a.a, b.a) &&
+        colstep_v3d_bits_eq(a.b, b.b) &&
+        a.radius.to_bits() == b.radius.to_bits()
+}
+
+priv fn colstep_fcm_at(prev: FcmCollider, curr: FcmCollider, sub: u64, substeps: u64) -> FcmCollider {
+    if sub + 1 >= substeps || prev.kind != curr.kind || colstep_fcm_pose_eq(prev, curr) {
+        return colstep_fcm_clone(curr)
+    }
+    let alpha = (sub + 1).to_f64() / substeps.to_f64()
+    let a = colstep_v3d_lerp(prev.a, curr.a, alpha)
+    let b = match curr.kind {
+        .Plane => colstep_normal_f64(prev.b, curr.b, alpha)
+        .Capsule => colstep_v3d_lerp(prev.b, curr.b, alpha)
+        .Sphere => curr.b
+    }
+    let radius = match curr.kind {
+        .Plane => curr.radius
+        .Sphere => colstep_f64_lerp(prev.radius, curr.radius, alpha)
+        .Capsule => colstep_f64_lerp(prev.radius, curr.radius, alpha)
+    }
+    FcmCollider { kind: curr.kind, a, b, radius, velocity: curr.velocity, friction: curr.friction }
+}
+
+priv fn colstep_fcm_begin(
+    prev: [FcmCollider], curr: [FcmCollider], mut target: Vec<FcmCollider>,
+) -> bool {
+    let n = curr.len()
+    if n == 0 || prev.len() != n || target.len() != n { return false }
+    let moved = false
+    for i in 0..n {
+        target[i] = colstep_fcm_clone(curr[i])
+        if !colstep_fcm_pose_eq(prev[i], curr[i]) { moved = true }
+    }
+    moved
+}
+
+priv fn colstep_fcm_apply(
+    prev: [FcmCollider], target: [FcmCollider], mut active: Vec<FcmCollider>,
+    sub: u64, substeps: u64,
+) {
+    let n = active.len()
+    if prev.len() != n || target.len() != n { return }
+    for i in 0..n {
+        if !colstep_fcm_pose_eq(prev[i], target[i]) {
+            active[i] = colstep_fcm_at(prev[i], target[i], sub, substeps)
+        }
+    }
+}
+
+priv fn colstep_fcm_commit(mut prev: Vec<FcmCollider>, curr: [FcmCollider]) {
+    let n = curr.len()
+    if prev.len() != n { return }
+    for i in 0..n {
+        if !colstep_fcm_pose_eq(prev[i], curr[i]) {
+            prev[i] = colstep_fcm_clone(curr[i])
+        }
+    }
+}
+
+// --- LiquidShape / MpmCollider / LiquidCollider ---
+
+@inline
+priv fn colstep_liquid_shape_kind(s: LiquidShape) -> u8 {
+    match s {
+        .Box { .. } => 0u8
+        .Sphere { .. } => 1u8
+        .Cylinder { .. } => 2u8
+        .HollowCylinder { .. } => 3u8
+        .Plane { .. } => 4u8
+        .Sdf { .. } => 5u8
+    }
+}
+
+@inline
+priv fn colstep_liquid_shape_same_kind(a: LiquidShape, b: LiquidShape) -> bool {
+    colstep_liquid_shape_kind(a) == colstep_liquid_shape_kind(b)
+}
+
+priv fn colstep_liquid_shape_eq(a: LiquidShape, b: LiquidShape) -> bool {
+    match a {
+        .Box { half: ha } => {
+            if b is .Box { half: hb } { colstep_v3_bits_eq(ha, hb) } else { false }
+        }
+        .Sphere { radius: ra } => {
+            if b is .Sphere { radius: rb } { ra.to_bits() == rb.to_bits() } else { false }
+        }
+        .Cylinder { radius: ra, half_height: ha } => {
+            if b is .Cylinder { radius: rb, half_height: hb } {
+                ra.to_bits() == rb.to_bits() && ha.to_bits() == hb.to_bits()
+            } else { false }
+        }
+        .HollowCylinder { inner_radius: ia, wall: wa, height: ha, floor_thickness: fa } => {
+            if b is .HollowCylinder { inner_radius: ib, wall: wb, height: hb, floor_thickness: fb } {
+                ia.to_bits() == ib.to_bits() && wa.to_bits() == wb.to_bits() &&
+                    ha.to_bits() == hb.to_bits() && fa.to_bits() == fb.to_bits()
+            } else { false }
+        }
+        .Plane { normal: na, offset: oa } => {
+            if b is .Plane { normal: nb, offset: ob } {
+                colstep_v3_bits_eq(na, nb) && oa.to_bits() == ob.to_bits()
+            } else { false }
+        }
+        .Sdf { .. } => b is .Sdf { .. }
+    }
+}
+
+priv fn colstep_liquid_shape_interp(a: LiquidShape, b: LiquidShape, alpha: f64) -> LiquidShape {
+    match a {
+        .Box { half: ha } => {
+            if b is .Box { half: hb } { .Box { half: colstep_v3_lerp(ha, hb, alpha) } } else { b }
+        }
+        .Sphere { radius: ra } => {
+            if b is .Sphere { radius: rb } { .Sphere { radius: colstep_f32_lerp(ra, rb, alpha) } } else { b }
+        }
+        .Cylinder { radius: ra, half_height: ha } => {
+            if b is .Cylinder { radius: rb, half_height: hb } {
+                .Cylinder { radius: colstep_f32_lerp(ra, rb, alpha), half_height: colstep_f32_lerp(ha, hb, alpha) }
+            } else { b }
+        }
+        .HollowCylinder { inner_radius: ia, wall: wa, height: ha, floor_thickness: fa } => {
+            if b is .HollowCylinder { inner_radius: ib, wall: wb, height: hb, floor_thickness: fb } {
+                .HollowCylinder {
+                    inner_radius: colstep_f32_lerp(ia, ib, alpha),
+                    wall: colstep_f32_lerp(wa, wb, alpha),
+                    height: colstep_f32_lerp(ha, hb, alpha),
+                    floor_thickness: colstep_f32_lerp(fa, fb, alpha),
+                }
+            } else { b }
+        }
+        .Plane { normal: na, offset: oa } => {
+            if b is .Plane { normal: nb, offset: ob } {
+                .Plane { normal: colstep_normal_f32(na, nb, alpha), offset: colstep_f32_lerp(oa, ob, alpha) }
+            } else { b }
+        }
+        .Sdf { .. } => b
+    }
+}
+
+@inline
+priv fn colstep_mpm_pose_eq(a: MpmCollider, b: MpmCollider) -> bool {
+    colstep_v3_bits_eq(a.position, b.position) &&
+        colstep_quat_bits_eq(a.rotation, b.rotation) &&
+        colstep_liquid_shape_eq(a.shape, b.shape)
+}
+
+priv fn colstep_mpm_begin(
+    prev: [MpmCollider], curr: [MpmCollider], mut target: Vec<MpmCollider>,
+) -> bool {
+    let n = curr.len()
+    if n == 0 || prev.len() != n || target.len() != n { return false }
+    let moved = false
+    for i in 0..n {
+        target[i] = curr[i].clone()
+        if !colstep_mpm_pose_eq(prev[i], curr[i]) { moved = true }
+    }
+    moved
+}
+
+priv fn colstep_mpm_apply(
+    prev: [MpmCollider], target: [MpmCollider], mut active: Vec<MpmCollider>,
+    sub: u64, substeps: u64,
+) {
+    let n = active.len()
+    if prev.len() != n || target.len() != n { return }
+    let is_last = sub + 1 >= substeps
+    let alpha = if is_last { 1.0 } else { (sub + 1).to_f64() / substeps.to_f64() }
+    for i in 0..n {
+        if colstep_mpm_pose_eq(prev[i], target[i]) { continue }
+        let c = target[i].clone()
+        if !is_last && colstep_liquid_shape_same_kind(prev[i].shape, c.shape) {
+            c.shape = colstep_liquid_shape_interp(prev[i].shape, c.shape, alpha)
+            c.position = colstep_v3_lerp(prev[i].position, c.position, alpha)
+            c.rotation = colstep_quat_interp(prev[i].rotation, c.rotation, alpha)
+        }
+        active[i] = move c
+    }
+}
+
+priv fn colstep_mpm_commit(mut prev: Vec<MpmCollider>, curr: [MpmCollider]) {
+    let n = curr.len()
+    if prev.len() != n { return }
+    for i in 0..n {
+        if !colstep_mpm_pose_eq(prev[i], curr[i]) { prev[i] = curr[i].clone() }
+    }
+}
+
+@inline
+priv fn colstep_liquid_pose_eq(a: LiquidCollider, b: LiquidCollider) -> bool {
+    colstep_v3_bits_eq(a.position, b.position) &&
+        colstep_quat_bits_eq(a.rotation, b.rotation) &&
+        colstep_liquid_shape_eq(a.shape, b.shape)
+}
+
+priv fn colstep_liquid_begin(
+    prev: [LiquidCollider], curr: [LiquidCollider], mut target: Vec<LiquidCollider>,
+) -> bool {
+    let n = curr.len()
+    if n == 0 || prev.len() != n || target.len() != n { return false }
+    let moved = false
+    for i in 0..n {
+        target[i] = curr[i].clone()
+        if !colstep_liquid_pose_eq(prev[i], curr[i]) { moved = true }
+    }
+    moved
+}
+
+priv fn colstep_liquid_apply(
+    prev: [LiquidCollider], target: [LiquidCollider], mut active: Vec<LiquidCollider>,
+    sub: u64, substeps: u64,
+) {
+    let n = active.len()
+    if prev.len() != n || target.len() != n { return }
+    let is_last = sub + 1 >= substeps
+    let alpha = if is_last { 1.0 } else { (sub + 1).to_f64() / substeps.to_f64() }
+    for i in 0..n {
+        if colstep_liquid_pose_eq(prev[i], target[i]) { continue }
+        let c = target[i].clone()
+        if !is_last && colstep_liquid_shape_same_kind(prev[i].shape, c.shape) {
+            c.shape = colstep_liquid_shape_interp(prev[i].shape, c.shape, alpha)
+            c.position = colstep_v3_lerp(prev[i].position, c.position, alpha)
+            c.rotation = colstep_quat_interp(prev[i].rotation, c.rotation, alpha)
+        }
+        active[i] = move c
+    }
+}
+
+priv fn colstep_liquid_commit(mut prev: Vec<LiquidCollider>, curr: [LiquidCollider]) {
+    let n = curr.len()
+    if prev.len() != n { return }
+    for i in 0..n {
+        if !colstep_liquid_pose_eq(prev[i], curr[i]) { prev[i] = curr[i].clone() }
+    }
+}
