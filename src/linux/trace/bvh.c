@@ -14,14 +14,22 @@ static inline uint32_t ray_cov_key(Ray r) {
   uint32_t vz=cov_bits(r.o.z)*0xc2b2ae35u^cov_bits(r.d.z)*0x369dea0fu;
   return cov_key^hash32(vx^vy^vz);
 }
-static inline bool alpha_covered(const World *w,const Object *o,const float *v,const uint32_t *ix,
-                                 uint32_t id,uint32_t tri,float u,float b,float binding,uint32_t rkey) {
+static inline bool alpha_covered(const World *w,const Object *o,const float *v,uint32_t tag,
+                                 const uint32_t *ix,uint32_t id,uint32_t tri,float u,float b,
+                                 float binding,uint32_t rkey) {
   const float *v0=v+8ull*ix[0],*v1=v+8ull*ix[1],*v2=v+8ull*ix[2];
   V2 a={v0[6],v0[7]};
   V2 uv=a+((V2){v1[6],v1[7]}-a)*u+((V2){v2[6],v2[7]}-a)*b;
   float sc=o->m.maps.w;
   V2 st={bound(uv.x*sc,-1.e30f,1.e30f),bound(-uv.y*sc+1.f,-1.e30f,1.e30f)};
   float alpha=sat(pt_tex_level(w->maps,binding,st,0.f));
+  if (tag&PaintBit) {
+    size_t off=8ull*pose_vertices(tag);
+    float a0=bs_paint_vertex_alpha(v0[off+7]);
+    float a1=bs_paint_vertex_alpha(v1[off+7]);
+    float a2=bs_paint_vertex_alpha(v2[off+7]);
+    alpha*=sat(a0+u*(a1-a0)+b*(a2-a0));
+  }
   if (o->m.optic.w>0.f) return alpha>=o->m.optic.w;
   return alpha>uniform(rkey^hash32(id+0x1cc3u)^hash32(tri+0x2351u));
 }
@@ -195,7 +203,7 @@ static inline void triangles(const World *w,const Object *o,const Mesh *m,uint32
       float t,u,b;
       if (!tri_hit_wt(sh,v0,v1,v2,start,h->t,&t,&u,&b)) continue;
       if (t==h->t && (id>h->id || (id==h->id && tri>=h->tri))) continue;
-      if (abind!=0.f && !alpha_covered(w,o,v,ix,id,tri,u,b,abind,rkey)) continue;
+      if (abind!=0.f && !alpha_covered(w,o,v,span.count,ix,id,tri,u,b,abind,rkey)) continue;
       *h=(Hit){t,u,b,id,tri};
       if (any) return;
     }

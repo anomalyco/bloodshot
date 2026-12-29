@@ -9,10 +9,17 @@ namespace bloodshot
 priv enum GlbAlphaMode { Opaque, Mask, Blend }
 
 @derive(Copy)
+priv struct GlbVertexAlpha {
+    uniform: f32 = 1.0
+    varying: bool = false
+}
+
+@derive(Copy)
 priv struct GlbAlphaSpec {
     mode: GlbAlphaMode
     cutoff: f32
     base_alpha: f32
+    vertex_alpha: GlbVertexAlpha
     albedo_map: Map3D
     source: Option<u64>
 }
@@ -408,54 +415,105 @@ priv fn inspect_source_png(
     decode_png_channel(files[fi].bytes.view_of(), want_green, scale)?
 }
 
+/// Classifies a primitive's `COLOR_0` `VEC4` alpha stream for `MASK`/`BLEND`
+/// materials (§3.7.2.1 / §3.9.4). `OPAQUE` (and unknown modes, rejected by
+/// `parse_alpha_mode`) skip scanning here; `glb_tint` still validates `[0, 1]`.
+priv fn scan_vertex_alpha(
+    doc: GlbRoot, bin: [u8], files: [GltfFile], bufs: GltfBuffers,
+    color_acc: Option<u64>, mode: Option<str>,
+) -> GlbVertexAlpha fails { Error } {
+    let .Some(name) = mode else { return GlbVertexAlpha {} }
+    if name != "MASK" && name != "BLEND" { return GlbVertexAlpha {} }
+    let .Some(k) = color_acc else { return GlbVertexAlpha {} }
+    let s = glb_stream(doc, k, "COLOR_0", bufs)?
+    if s.channels < 4u64 { return GlbVertexAlpha {} }
+    let data = gltfuri_buffer_bytes(bufs, bin, files, s.buffer)
+    let first = glb_float(data, s.start + 3u64 * s.bytes, s.bytes)?
+    if !glb_unit(first) { fail err(ErrorKind.Io, "glTF: COLOR_0 outside [0,1]") }
+    if first == 0.0f32 { first = 0.0f32 }
+    let varying = false
+    for i in 1..s.count {
+        let a = glb_float(data, s.start + i * s.step + 3u64 * s.bytes, s.bytes)?
+        if !glb_unit(a) { fail err(ErrorKind.Io, "glTF: COLOR_0 outside [0,1]") }
+        if a != first { varying = true }
+    }
+    if varying { GlbVertexAlpha { uniform: 1.0f32, varying: true } } else { GlbVertexAlpha { uniform: first, varying: false } }
+}
+
+/// Encodes validated per-vertex `COLOR_0.a` into `Paint3D` word 7 as `2.0 + alpha`
+/// (with `metallic_delta == 0`; see `bs_paint_word7_valid` in `pathtrace_draw_abi.h`).
+priv fn stamp_primitive_alpha(
+    doc: GlbRoot, bin: [u8], files: [GltfFile], bufs: GltfBuffers,
+    prim: GlbPrimitive, id: MeshId, mut staging: Geometry3D,
+) fails { Error } {
+    let .Some(ck) = prim.attributes.COLOR_0 else { return }
+    let rgb = glb_stream(doc, ck, "COLOR_0", bufs)?
+    let rgb_b = gltfuri_buffer_bytes(bufs, bin, files, rgb.buffer)
+    let sk = id.index.to_u64() * 4u64
+    let start = staging.spans[sk].to_u64()
+    let count = (staging.spans[sk + 1u64] & SPAN_COUNT_MASK).to_u64()
+    let paint_base = (start + count) * 8u64
+    if prim.attributes.NORMAL is .None && prim.indices is .Some(ik) {
+        let ix = glb_stream(doc, ik, "SCALAR", bufs)?
+        let ix_b = gltfuri_buffer_bytes(bufs, bin, files, ix.buffer)
+        for i in 0..ix.count {
+            let vi = glb_uint(ix_b, ix.start + i * ix.step, ix.bytes)
+            let a = glb_float(rgb_b, rgb.start + vi * rgb.step + 3u64 * rgb.bytes, rgb.bytes)?
+            staging.vertices[paint_base + i * 8u64 + 7u64] = 2.0f32 + a
+        }
+        return
+    }
+    for i in 0..count {
+        let a = glb_float(rgb_b, rgb.start + i * rgb.step + 3u64 * rgb.bytes, rgb.bytes)?
+        staging.vertices[paint_base + i * 8u64 + 7u64] = 2.0f32 + a
+    }
+}
+
+priv fn load_cached_alpha_map(
+    doc: GlbRoot, bin: [u8], files: [GltfFile], bufs: GltfBuffers,
+    source: u64, scale: f32, mut staging: Geometry3D, mut cache: GlbMapCache,
+) -> Map3D fails { Error } {
+    let key = (source << 32u64) | canonical_f32_bits(scale).to_u64()
+    if cache.alpha.get_cloned(key) is .Some(hit) { return hit }
+    let m = if inspect_source_png(doc, bin, files, bufs, source, false, scale)? is .Some(ex) {
+        staging.scalar_image16(ex.width, ex.height, ex.r16.view_of())?
+    } else {
+        Map3D {}
+    }
+    cache.alpha.insert(key, m)
+    m
+}
+
 priv fn resolve_alpha_coverage(
     doc: GlbRoot, bin: [u8], files: [GltfFile], bufs: GltfBuffers,
     spec: GlbAlphaSpec, mut staging: Geometry3D, mut cache: GlbMapCache,
 ) -> (Map3D, f32) fails { Error } {
     if spec.mode == .Opaque { return (Map3D {}, 0.0f32) }
+    let varying = spec.vertex_alpha.varying
+    let base_alpha = if varying { spec.base_alpha } else { spec.base_alpha * spec.vertex_alpha.uniform }
     if spec.mode == .Mask {
         if spec.cutoff == 0.0f32 { return (Map3D {}, 0.0f32) }
-        if spec.cutoff > 1.0f32 || spec.base_alpha < spec.cutoff {
+        if spec.cutoff > 1.0f32 || base_alpha < spec.cutoff {
             return (store_scalar_alpha(0.0f32, mut staging, mut cache)?, 1.0f32)
         }
-        let .Some(source) = spec.source else { return (Map3D {}, 0.0f32) }
-        let key = (source << 32u64) | canonical_f32_bits(1.0f32).to_u64()
-        let base = if cache.alpha.get_cloned(key) is .Some(hit) {
-            hit
-        } else {
-            let m = if inspect_source_png(doc, bin, files, bufs, source, false, 1.0f32)? is .Some(ex) {
-                staging.scalar_image16(ex.width, ex.height, ex.r16.view_of())?
-            } else {
-                Map3D {}
-            }
-            cache.alpha.insert(key, m)
-            m
+        let eff = std.num.clamp<f64>(spec.cutoff.to_f64() / base_alpha.to_f64(), 0.0, 1.0).to_f32()
+        if spec.source is .Some(source) {
+            let base = load_cached_alpha_map(doc, bin, files, bufs, source, 1.0f32, mut staging, mut cache)?
+            if base.index != 0u32 { return (apply_map_wrap(base, spec.albedo_map), eff) }
         }
-        if base.index == 0u32 { return (Map3D {}, 0.0f32) }
-        let eff = std.num.clamp<f64>(spec.cutoff.to_f64() / spec.base_alpha.to_f64(), 0.0, 1.0).to_f32()
-        return (apply_map_wrap(base, spec.albedo_map), eff)
+        if varying { return (store_scalar_alpha(1.0f32, mut staging, mut cache)?, eff) }
+        return (Map3D {}, 0.0f32)
     }
-    // BLEND: stochastic coverage (`alpha_cutoff == 0.0`) using `tex.a * base_alpha`.
-    if spec.base_alpha <= 0.0f32 {
+    // BLEND: stochastic coverage (`alpha_cutoff == 0.0`) using `tex.a * base_alpha * vertex.a`.
+    if base_alpha <= 0.0f32 {
         return (store_scalar_alpha(0.0f32, mut staging, mut cache)?, 1.0f32)
     }
     if spec.source is .Some(source) {
-        let key = (source << 32u64) | canonical_f32_bits(spec.base_alpha).to_u64()
-        let base = if cache.alpha.get_cloned(key) is .Some(hit) {
-            hit
-        } else {
-            let m = if inspect_source_png(doc, bin, files, bufs, source, false, spec.base_alpha)? is .Some(ex) {
-                staging.scalar_image16(ex.width, ex.height, ex.r16.view_of())?
-            } else {
-                Map3D {}
-            }
-            cache.alpha.insert(key, m)
-            m
-        }
+        let base = load_cached_alpha_map(doc, bin, files, bufs, source, base_alpha, mut staging, mut cache)?
         if base.index != 0u32 { return (apply_map_wrap(base, spec.albedo_map), 0.0f32) }
     }
-    if spec.base_alpha >= 1.0f32 { return (Map3D {}, 0.0f32) }
-    (store_scalar_alpha(spec.base_alpha, mut staging, mut cache)?, 0.0f32)
+    if !varying && base_alpha >= 1.0f32 { return (Map3D {}, 0.0f32) }
+    (store_scalar_alpha(base_alpha, mut staging, mut cache)?, 0.0f32)
 }
 
 /// Resolves `KHR_materials_clearcoat.clearcoatRoughnessTexture` (spec: `.g` channel)

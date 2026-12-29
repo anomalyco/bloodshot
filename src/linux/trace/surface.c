@@ -239,7 +239,10 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
     d.ab=load3(b+offset+3)-d.p; d.ac=load3(c+offset+3)-d.p;
     d.p+=h.u*d.ab+h.v*d.ac;
     paint_dr=a[offset+6]+h.u*(b[offset+6]-a[offset+6])+h.v*(c[offset+6]-a[offset+6]);
-    paint_dm=a[offset+7]+h.u*(b[offset+7]-a[offset+7])+h.v*(c[offset+7]-a[offset+7]);
+    float m0=bs_paint_metallic_delta(a[offset+7]);
+    float m1=bs_paint_metallic_delta(b[offset+7]);
+    float m2=bs_paint_metallic_delta(c[offset+7]);
+    paint_dm=m0+h.u*(m1-m0)+h.v*(m2-m0);
   }
   if (m->finish.w==-1 && !m->maps.x) s.base*=st.x;
   // The projected stratum belongs only to the measured image: leave

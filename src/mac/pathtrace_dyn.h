@@ -377,7 +377,7 @@ static bool dyn_paint_ok(const float *paint, NSUInteger n) {
         for (NSUInteger c = 0; c < 3; ++c)
             if (!(paint[8*j + c] >= 0.f && paint[8*j + c] <= 1.f)) return false;
         if (!(paint[8*j + 6] >= -1.f && paint[8*j + 6] <= 1.f) ||
-            !(paint[8*j + 7] >= -1.f && paint[8*j + 7] <= 1.f)) return false;
+            !bs_paint_word7_valid(paint[8*j + 7])) return false;
     }
     return true;
 }

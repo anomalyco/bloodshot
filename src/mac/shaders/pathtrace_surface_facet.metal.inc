@@ -157,7 +157,10 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
         device const Vertex *paint=mesh+offset;
         Vertex u=paint[ix[0]], v=paint[ix[1]], w=paint[ix[2]];
         base*=float3(u.p)+(float3(v.p)-float3(u.p))*bc.x+(float3(w.p)-float3(u.p))*bc.y;
-        paintDelta=u.uv+(v.uv-u.uv)*bc.x+(w.uv-u.uv)*bc.y;
+        float2 du0=float2(u.uv.x,paint_metallic_delta(u.uv.y));
+        float2 dv0=float2(v.uv.x,paint_metallic_delta(v.uv.y));
+        float2 dw0=float2(w.uv.x,paint_metallic_delta(w.uv.y));
+        paintDelta=du0+(dv0-du0)*bc.x+(dw0-du0)*bc.y;
         if (has_procedural && (o.finish.y>0 || o.detail.w>0 || (has_mat_ext && (extBits & kExtWear)))) {
             float3 du=float3(v.n)-float3(u.n), dv=float3(w.n)-float3(u.n);
             source=float3(u.n)+du*bc.x+dv*bc.y;

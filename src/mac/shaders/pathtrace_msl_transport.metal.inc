@@ -627,12 +627,8 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         // averages only the clean background behind them; foliage at alpha >= 0.35 is untouched.
         if (has_alpha && primary && !surfDepth && !sphereHit && !spatial_filter(cam) && !temporal_filter(cam) &&
             o.optic.w==0.f && alpha_binding(o)!=0u) {
-            device const uint *atri=indices+o.span.z+3*hit.primitive_id;
-            device const Vertex *amesh=vertices+o.span.x;
-            float2 auv=amesh[atri[0]].uv+(amesh[atri[1]].uv-amesh[atri[0]].uv)*hit.triangle_barycentric_coord.x+
-                       (amesh[atri[2]].uv-amesh[atri[0]].uv)*hit.triangle_barycentric_coord.y;
-            MapUV ast={image_uv(auv,o.maps.w),float2(0),float2(0)};
-            if (saturate(image_map(bank,float(alpha_binding(o)),ast,false).r)<0.35f) {
+            if (sample_coverage_alpha(vertices,indices,bank,o,alpha_binding(o),
+                                      hit.primitive_id,hit.triangle_barycentric_coord)<0.35f) {
                 guideSkip=true;
                 guideChain=false;
                 writeGuide=false;

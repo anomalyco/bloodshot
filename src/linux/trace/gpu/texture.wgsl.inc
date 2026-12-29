@@ -231,7 +231,10 @@ fn surface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool,allowPom:boo
         domain.du=vec3f(y.a.w,y.b.xy)-source;
         domain.dv=vec3f(z.a.w,z.b.xy)-source;
         source+=q.x*domain.du+q.y*domain.dv;
-        paintDelta=x.b.zw+q.x*(y.b.zw-x.b.zw)+q.y*(z.b.zw-x.b.zw);
+        let dx=vec2f(x.b.z,select(x.b.w,0.,x.b.w>=2.));
+        let dy=vec2f(y.b.z,select(y.b.w,0.,y.b.w>=2.));
+        let dz=vec2f(z.b.z,select(z.b.w,0.,z.b.w>=2.));
+        paintDelta=dx+q.x*(dy-dx)+q.y*(dz-dx);
     }
     let leaf=hasFire && m.closeX.w==4. && m.finish.w==0.;
     let coord=select(st,vec2f(st.x,.5),leaf)+q.x*u+q.y*v;

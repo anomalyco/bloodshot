@@ -64,6 +64,19 @@ static inline bool bs_sss_random_walk_valid(float lamp_z) {
     return lamp_z >= -2.9f && lamp_z <= -1.1f;
 }
 
+// Paint3D word 7 (metallic_delta) holds [-1, 1] on ordinary painted meshes.
+// Values in [2.0, 3.0] encode per-vertex coverage alpha as (2.0 + alpha) with
+// metallic_delta == 0 (glTF 2.0 VEC4 COLOR_0 on MASK/BLEND primitives).
+static inline bool bs_paint_word7_valid(float w7) {
+    return (w7 >= -1.f && w7 <= 1.f) || (w7 >= 2.f && w7 <= 3.f);
+}
+static inline float bs_paint_vertex_alpha(float w7) {
+    return w7 >= 2.f ? (w7 - 2.f) : 1.f;
+}
+static inline float bs_paint_metallic_delta(float w7) {
+    return w7 >= 2.f ? 0.f : w7;
+}
+
 // Draw-record kind stored in slot BS_DRAW_KIND_SLOT (row 7 / finish.w).
 // Negative tags are special non-emitting geometry or field handles; zero is an
 // ordinary surface instance; positive tags are sampled emitters.

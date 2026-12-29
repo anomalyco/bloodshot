@@ -57,17 +57,39 @@ Coverage ray_coverage(Coverage c,ray r) {
     return c;
 }
 
-// Use the same V flip, UV scale and sampler as a linear data map. Each
-// triangle gets one stable draw per ray, independent of traversal order.
-bool covered(Coverage c,device const Object &o,uint primitive,float2 bc) {
-    uint binding=alpha_binding(o);
-    if (!binding) return true;
-    device const uint *tri=c.indices+o.span.z+3*primitive;
-    device const Vertex *mesh=c.vertices+o.span.x;
+// Paint3D word 7 (uv.y) stores metallic_delta in [-1, 1], or 2 + alpha in
+// [2, 3] for per-vertex coverage alpha (metallic_delta == 0); see
+// bs_paint_word7_valid in pathtrace_draw_abi.h.
+inline float paint_vertex_alpha(float w7) { return w7>=2.f ? (w7-2.f) : 1.f; }
+inline float paint_metallic_delta(float w7) { return w7>=2.f ? 0.f : w7; }
+
+// Use the same V flip, UV scale and sampler as a linear data map, multiplied
+// by barycentric per-vertex coverage alpha when present on a painted mesh.
+inline float sample_coverage_alpha(device const Vertex *vertices,device const uint *indices,
+                                   device const MapBank &bank,device const Object &o,
+                                   uint binding,uint primitive,float2 bc) {
+    device const uint *tri=indices+o.span.z+3*primitive;
+    device const Vertex *mesh=vertices+o.span.x;
     float2 a=mesh[tri[0]].uv;
     float2 uv=a+(mesh[tri[1]].uv-a)*bc.x+(mesh[tri[2]].uv-a)*bc.y;
     MapUV st={image_uv(uv,o.maps.w),float2(0),float2(0)};
-    float alpha=saturate(image_map(*c.bank,float(binding),st,false).r);
+    float alpha=saturate(image_map(bank,float(binding),st,false).r);
+    if ((o.span.y&kBsPaint)!=0u) {
+        uint offset=(o.span.y&kBsCountMask)*((o.span.y&kBsTwoPoses)!=0u ? 2u : 1u);
+        device const Vertex *paint=mesh+offset;
+        float a0=paint_vertex_alpha(paint[tri[0]].uv.y);
+        float a1=paint_vertex_alpha(paint[tri[1]].uv.y);
+        float a2=paint_vertex_alpha(paint[tri[2]].uv.y);
+        alpha*=saturate(a0+(a1-a0)*bc.x+(a2-a0)*bc.y);
+    }
+    return alpha;
+}
+
+// Each triangle gets one stable draw per ray, independent of traversal order.
+bool covered(Coverage c,device const Object &o,uint primitive,float2 bc) {
+    uint binding=alpha_binding(o);
+    if (!binding) return true;
+    float alpha=sample_coverage_alpha(c.vertices,c.indices,*c.bank,o,binding,primitive,bc);
     if (o.optic.w>0) return alpha>=o.optic.w;
     return alpha>uniform01(c.key^hash32(o.label.x+0x1cc3u)^hash32(primitive+0x2351u));
 }
