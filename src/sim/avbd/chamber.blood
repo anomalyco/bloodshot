@@ -50,13 +50,28 @@ priv struct AvbdChamber {
     priv rest_vol: f64
 }
 
-/// Per-substep reusable scratch state for one chamber (48 bytes, `Copy`).
+/// Per-substep reusable scratch state for one chamber (56 bytes, `Copy`).
 @derive(Copy)
 priv struct AvbdChamberWork {
     priv vol: f64 = 0.0
     priv free_area: f64 = 0.0
+    priv hydro_scale: f64 = 1.0
     priv top: space3d.Vec3 = space3d.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     priv has_top: bool = false
+}
+
+/// Active inertial mass of vertex `i` (shell plus lumped chamber fill; `0` when pinned).
+@inline
+priv fn vertex_total_mass(w: AvbdWorld, sc: AvbdScratch, i: u64) -> f64 {
+    let m = w.mass[i]
+    if !(m > 0.0) || sc.fill_mass.is_empty() { m } else { m + sc.fill_mass[i] }
+}
+
+/// Unpinned rest inertial mass of vertex `i` (shell plus lumped chamber fill).
+@inline
+priv fn vertex_rest_total_mass(w: AvbdWorld, sc: AvbdScratch, i: u64) -> f64 {
+    let m = w.rest_mass[i]
+    if sc.fill_mass.is_empty() { m } else { m + sc.fill_mass[i] }
 }
 
 /// Clamp and sanitize user-supplied chamber parameters so every field is finite
@@ -241,6 +256,87 @@ priv fn eval_chamber_gas(spec: AvbdChamberSpec, rest_vol: f64, vol: f64) -> (f64
     }
 }
 
+/// Distribute each liquid-filled chamber's start-of-substep mass
+/// `rho_f * max(V, 0)` across its shell vertices weighted by rest triangle area
+/// (zero warm heap allocs; leaves `sc.fill_mass` empty when all chambers have
+/// `fill_density == 0` so unfilled worlds stay bit-identical).
+priv fn prepare_chamber_fill_mass(w: AvbdWorld, mut sc: AvbdScratch) {
+    let nc = w.chambers.len()
+    let any_fill = for ci in 0..nc {
+        if w.chambers[ci].spec.fill_density > 0.0 { break true }
+    } else { false }
+    if !any_fill { sc.fill_mass.clear(); return }
+    fill_scratch_vec(mut sc.body_chamber, w.bodies.len(), .None)
+    fill_scratch_vec(mut sc.chamber_work, nc, AvbdChamberWork {})
+    fill_scratch_vec(mut sc.chamber_anchor, nc, f64vec_zero())
+    fill_scratch_vec(mut sc.chamber_seen, nc, false)
+    fill_scratch_vec(mut sc.fill_mass, w.pos.len(), 0.0)
+    for ci in 0..nc {
+        let ch = w.chambers[ci]
+        if ch.spec.fill_density > 0.0 { sc.body_chamber[ch.body.to_u64()] = .Some(ci.to_u32()) }
+    }
+    for ti in 0..w.tris.len() {
+        let t = w.tris[ti]
+        let .Some(ci_u32) = sc.body_chamber[t.body.to_u64()] else { continue }
+        let ci = ci_u32.to_u64()
+        let xa = w.pos[t.a.to_u64()]
+        if !sc.chamber_seen[ci] {
+            sc.chamber_anchor[ci] = xa
+            sc.chamber_seen[ci] = true
+        }
+        let o = sc.chamber_anchor[ci]
+        let pa = xa.sub(o)
+        let pb = w.pos[t.b.to_u64()].sub(o)
+        let pc = w.pos[t.c.to_u64()].sub(o)
+        sc.chamber_work[ci].vol += pa.dot(pb.cross(pc))
+        if t.area > 0.0 && std.f64.is_finite(t.area) {
+            sc.chamber_work[ci].free_area += t.area
+        }
+    }
+    // Store lumped fill mass per unit rest area in `work.vol` for the scatter pass.
+    for ci in 0..nc {
+        let ch = w.chambers[ci]
+        let vol = sc.chamber_work[ci].vol * (ch.sign / 6.0)
+        let rest_area = sc.chamber_work[ci].free_area
+        let m_per_area = if vol > 0.0 && rest_area > 0.0 && std.f64.is_finite(vol) && std.f64.is_finite(rest_area) {
+            (ch.spec.fill_density.to_f64() * vol) / rest_area
+        } else {
+            0.0
+        }
+        sc.chamber_work[ci].vol = if std.f64.is_finite(m_per_area) && m_per_area > 0.0 { m_per_area } else { 0.0 }
+    }
+    for ti in 0..w.tris.len() {
+        let t = w.tris[ti]
+        let .Some(ci_u32) = sc.body_chamber[t.body.to_u64()] else { continue }
+        let m_per_area = sc.chamber_work[ci_u32.to_u64()].vol
+        if !(m_per_area > 0.0) || !(t.area > 0.0) || !std.f64.is_finite(t.area) { continue }
+        let dm = t.area * m_per_area / 3.0
+        if !std.f64.is_finite(dm) { continue }
+        sc.fill_mass[t.a.to_u64()] += dm
+        sc.fill_mass[t.b.to_u64()] += dm
+        sc.fill_mass[t.c.to_u64()] += dm
+    }
+}
+
+/// Proper-acceleration fraction `1 - s` in `[0, 1]` for chamber hydrostatic
+/// pressure: `0` in unanchored free fall (weightless interior; full liquid
+/// weight stays in the inertial target via `sc.fill_mass`), `1` at static rest
+/// on a support or pin (or when `sc.body_accel_s` is absent in unit tests).
+@inline
+priv fn chamber_hydro_scale(w: AvbdWorld, sc: AvbdScratch, bi: u64) -> f64 {
+    if bi >= sc.body_accel_s.len() { return 1.0 }
+    if bi < sc.body_touched.len() && sc.body_touched[bi] && sc.vert_in_contact.len() == w.pos.len() {
+        let bm = w.bodies[bi]
+        let lo = bm.first_vertex.to_u64()
+        let hi = std.num.min<u64>(lo + bm.vertex_count.to_u64(), w.pos.len())
+        let has_free_air = for i in lo..hi {
+            if w.mass[i] > 0.0 && !sc.vert_in_contact[i] { break true }
+        } else { false }
+        if !has_free_air { return 1.0 }
+    }
+    1.0 - std.f64.clamp(sc.body_accel_s[bi], 0.0, 1.0)
+}
+
 /// Populate per-substep chamber lookup tables and hydrostatic `top` reference
 /// points from start-of-substep positions `sc.prev` (zero warm heap allocs).
 priv fn prepare_chamber_substep(w: AvbdWorld, mut sc: AvbdScratch, grav: space3d.Vec3) {
@@ -252,8 +348,13 @@ priv fn prepare_chamber_substep(w: AvbdWorld, mut sc: AvbdScratch, grav: space3d
     let any_fill = false
     for ci in 0..nc {
         let ch = w.chambers[ci]
-        sc.body_chamber[ch.body.to_u64()] = .Some(ci.to_u32())
-        if ch.spec.fill_density > 0.0 { any_fill = true }
+        let bi = ch.body.to_u64()
+        sc.body_chamber[bi] = .Some(ci.to_u32())
+        if ch.spec.fill_density > 0.0 {
+            let hs = chamber_hydro_scale(w, sc, bi)
+            sc.chamber_work[ci].hydro_scale = hs
+            if hs > 0.0 { any_fill = true }
+        }
     }
     if !any_fill || !grav.finite() || !(f64vec_len2(grav) > 1.0e-24) { return }
     // Anchor the `dot(x - anchor, g)` comparison so `top` is invariant to
@@ -262,7 +363,7 @@ priv fn prepare_chamber_substep(w: AvbdWorld, mut sc: AvbdScratch, grav: space3d
         let t = w.tris[ti]
         let .Some(ci_u32) = sc.body_chamber[t.body.to_u64()] else { continue }
         let ci = ci_u32.to_u64()
-        if !(w.chambers[ci].spec.fill_density > 0.0) { continue }
+        if !(w.chambers[ci].spec.fill_density > 0.0) || !(sc.chamber_work[ci].hydro_scale > 0.0) { continue }
         for vi in [t.a.to_u64(), t.b.to_u64(), t.c.to_u64()] {
             let p = sc.prev[vi]
             if !p.finite() { continue }
@@ -330,6 +431,25 @@ priv fn accum_chamber_vertex(
     w: AvbdWorld, sc: AvbdScratch, i: u64,
     mut grad: space3d.Vec3, mut hess: Sym3d,
 ) {
+    accum_chamber_vertex_impl(w, sc, i, false, mut grad, mut hess)
+}
+
+/// Solver-facing chamber accumulation: cancels the `hydro_scale * m_fill_i * g`
+/// weight already carried by `sc.inertia[i]` (both BDF1 and BDF2) so the net
+/// gravitational force is `(m_shell + rho_f * V) * g` without double-counting.
+@inline
+priv fn accum_chamber_vertex_solve(
+    w: AvbdWorld, sc: AvbdScratch, i: u64,
+    mut grad: space3d.Vec3, mut hess: Sym3d,
+) {
+    accum_chamber_vertex_impl(w, sc, i, true, mut grad, mut hess)
+}
+
+@inline
+priv fn accum_chamber_vertex_impl(
+    w: AvbdWorld, sc: AvbdScratch, i: u64, cancel_fill_grav: bool,
+    mut grad: space3d.Vec3, mut hess: Sym3d,
+) {
     let bi = w.vert_body[i].to_u64()
     if bi >= sc.body_chamber.len() { return }
     let .Some(ci_u32) = sc.body_chamber[bi] else { return }
@@ -337,7 +457,7 @@ priv fn accum_chamber_vertex(
     let ch = w.chambers[ci]
     let work = sc.chamber_work[ci]
     let pi = w.pos[i]
-    let has_fill = ch.spec.fill_density > 0.0 && work.has_top
+    let has_fill = ch.spec.fill_density > 0.0 && work.has_top && work.hydro_scale > 0.0
     let grav = if has_fill { f64vec_from_v3(w.cfg.gravity) } else { f64vec_zero() }
     let top = work.top
     let p0 = if has_fill { pi.sub(top) } else { f64vec_zero() }
@@ -389,8 +509,11 @@ priv fn accum_chamber_vertex(
         }
     }
     if has_fill && fill_sum.finite() {
-        let rho_f = ch.spec.fill_density.to_f64()
+        let rho_f = ch.spec.fill_density.to_f64() * work.hydro_scale
         grad = f64vec_add_scaled(grad, fill_sum, -(ch.sign * rho_f / 24.0))
+        if cancel_fill_grav && !sc.fill_mass.is_empty() && sc.fill_mass[i] > 0.0 {
+            grad = f64vec_add_scaled(grad, grav, sc.fill_mass[i] * work.hydro_scale)
+        }
         let g_len = f64vec_len(grav)
         if gi_len > 1.0e-18 && g_len > 1.0e-18 {
             // Exact PSD projection of -(rho_f / 4) * (g_i g^T + g g_i^T).
