@@ -1,8 +1,8 @@
 /// Pure-Blood 3D mesh clearance, signed-distance, and vertex-motion QA.
 ///
 /// Builds a flat-array median-split triangle BVH (`TriBvh3D`) over a transformed `Mesh3D` with
-/// exact Ericson point-to-triangle squared distance (evaluated in `f64`) and a 3-ray parity
-/// majority-vote sign estimate for closed meshes. Also checks per-vertex speed and acceleration
+/// exact Ericson point-to-triangle squared distance (evaluated in `f64`) and exact single-segment
+/// `orient3d_sos` parity containment with canonical welded vertex IDs for closed meshes. Also checks per-vertex speed and acceleration
 /// across three consecutive poses (`check_vertex_motion`) to catch single-frame pops or jumps.
 ///
 /// Functions are `priv` (visible across `namespace bloodshot`) to stay within `unwired_cap` until wired into the CLI.
@@ -10,7 +10,6 @@ namespace bloodshot
 
 priv const CL_LEAF_MAX: u64 = 4
 priv const CL_SURF_EPS: f32 = 1.0e-6f32
-priv const CL_RAY_EPS: f64 = 1.0e-12
 
 /// Flat BVH node. `count > 0` denotes a leaf over `tri_order[left_or_first .. left_or_first + count]`;
 /// `count == 0` denotes an internal node whose children sit at `left_or_first` and `left_or_first + 1`.
@@ -45,6 +44,10 @@ pub struct TriBvh3D {
     priv v0: Vec<V3>
     priv v1: Vec<V3>
     priv v2: Vec<V3>
+    priv id0: Vec<u32>
+    priv id1: Vec<u32>
+    priv id2: Vec<u32>
+    priv unique_verts: u32
     priv tri_order: Vec<u32>
     priv nodes: Vec<ClBvhNode>
 }
@@ -92,8 +95,6 @@ priv struct ClPartition { start: u64, end: u64, k: u64, axis: u64 }
 
 @derive(Copy)
 priv struct ClSpan { start: u64, end: u64 }
-
-priv struct ClRay { ox: f64, oy: f64, oz: f64, dx: f64, dy: f64, dz: f64, idx: f64, idy: f64, idz: f64 }
 
 @derive(Copy)
 priv struct MotionLimits { dt_s: f32, max_speed: f32, max_accel: f32 }
@@ -160,6 +161,59 @@ priv fn cl_range_bounds(v0: [V3], v1: [V3], v2: [V3], order: [u32], span: ClSpan
     (mnx, mny, mnz, mxx, mxy, mxz)
 }
 
+@inline @budget(max_heap_allocs: 0)
+priv fn v3_lex_less(a: V3, b: V3) -> bool {
+    if a.x != b.x { return a.x < b.x }
+    if a.y != b.y { return a.y < b.y }
+    a.z < b.z
+}
+
+priv fn sift_down_v3(mut order: Vec<u32>, world: [V3], start: u64, count: u64) {
+    let root = start
+    while root * 2 + 1 < count {
+        let child = root * 2 + 1
+        let best = root
+        if v3_lex_less(world[order[best].to_u64()], world[order[child].to_u64()]) { best = child }
+        if child + 1 < count && v3_lex_less(world[order[best].to_u64()], world[order[child + 1].to_u64()]) {
+            best = child + 1
+        }
+        if best == root { return }
+        let tmp = order[root]
+        order[root] = order[best]
+        order[best] = tmp
+        root = best
+    }
+}
+
+/// Assigns one deterministic SoS vertex ID in `0..unique` per distinct finite world-space
+/// position (merging `-0.0` and `+0.0`) so unwelded duplicate vertices share one ID.
+priv fn assign_welded_ids(world: [V3]) -> (Vec<u32>, u32) {
+    let nv = world.len()
+    let ids: Vec<u32> = Vec.with_capacity(nv)
+    let order: Vec<u32> = Vec.with_capacity(nv)
+    for i in 0..nv {
+        ids.push(0u32)
+        if cl_v3_finite(world[i]) { order.push(i.to_u32()) }
+    }
+    let m = order.len()
+    if m == 0 { return (ids, 0u32) }
+    let h = m / 2
+    while h > 0 { h -= 1; sift_down_v3(mut order, world, h, m) }
+    let end = m
+    while end > 1 {
+        end -= 1
+        let tmp = order[0]; order[0] = order[end]; order[end] = tmp
+        sift_down_v3(mut order, world, 0, end)
+    }
+    let next_id: u32 = 1u32
+    ids[order[0].to_u64()] = 0u32
+    for k in 1..m {
+        if v3_lex_less(world[order[k - 1].to_u64()], world[order[k].to_u64()]) { next_id += 1u32 }
+        ids[order[k].to_u64()] = next_id - 1u32
+    }
+    (ids, next_id)
+}
+
 /// Builds a flat-array median-split BVH over `mesh` transformed into world space by `xf`.
 /// Out-of-bounds indices and triangles with non-finite transformed vertices are skipped.
 priv fn TriBvh3D.build(mesh: Mesh3D, xf: Transform3D) -> TriBvh3D {
@@ -168,8 +222,19 @@ priv fn TriBvh3D.build(mesh: Mesh3D, xf: Transform3D) -> TriBvh3D {
     let v0: Vec<V3> = Vec.with_capacity(n_raw)
     let v1: Vec<V3> = Vec.with_capacity(n_raw)
     let v2: Vec<V3> = Vec.with_capacity(n_raw)
+    let id0: Vec<u32> = Vec.with_capacity(n_raw)
+    let id1: Vec<u32> = Vec.with_capacity(n_raw)
+    let id2: Vec<u32> = Vec.with_capacity(n_raw)
     let centroids: Vec<V3> = Vec.with_capacity(n_raw)
     let tri_order: Vec<u32> = Vec.with_capacity(n_raw)
+    let nodes: Vec<ClBvhNode> = []
+    if nv == 0 || n_raw == 0 {
+        return TriBvh3D { v0, v1, v2, id0, id1, id2, unique_verts: 0u32, tri_order, nodes }
+    }
+
+    let world: Vec<V3> = Vec.with_capacity(nv)
+    for i in 0..nv { world.push(xf.point(mesh.positions[i])) }
+    let (vert_ids, unique_verts) = assign_welded_ids(world.view_of())
 
     let inv3: f32 = 1.0f32 / 3.0f32
     for t in 0..n_raw {
@@ -177,22 +242,18 @@ priv fn TriBvh3D.build(mesh: Mesh3D, xf: Transform3D) -> TriBvh3D {
         let i1 = mesh.indices[t * 3 + 1].to_u64()
         let i2 = mesh.indices[t * 3 + 2].to_u64()
         if i0 >= nv || i1 >= nv || i2 >= nv { continue }
-        let a = xf.point(mesh.positions[i0])
-        let b = xf.point(mesh.positions[i1])
-        let c = xf.point(mesh.positions[i2])
+        let a = world[i0]; let b = world[i1]; let c = world[i2]
         if !cl_v3_finite(a) || !cl_v3_finite(b) || !cl_v3_finite(c) { continue }
         let idx = v0.len().to_u32()
-        v0.push(a)
-        v1.push(b)
-        v2.push(c)
+        v0.push(a); v1.push(b); v2.push(c)
+        id0.push(vert_ids[i0]); id1.push(vert_ids[i1]); id2.push(vert_ids[i2])
         centroids.push(v3((a.x + b.x + c.x) * inv3, (a.y + b.y + c.y) * inv3, (a.z + b.z + c.z) * inv3))
         tri_order.push(idx)
     }
 
     let nt = v0.len()
-    let nodes: Vec<ClBvhNode> = []
     if nt == 0 {
-        return TriBvh3D { v0, v1, v2, tri_order, nodes }
+        return TriBvh3D { v0, v1, v2, id0, id1, id2, unique_verts: 0u32, tri_order, nodes }
     }
 
     nodes.reserve(nt * 2)
@@ -254,7 +315,7 @@ priv fn TriBvh3D.build(mesh: Mesh3D, xf: Transform3D) -> TriBvh3D {
         stack.push(ClBuildTask { node_idx: left_idx, start, end: mid })
     }
 
-    TriBvh3D { v0, v1, v2, tri_order, nodes }
+    TriBvh3D { v0, v1, v2, id0, id1, id2, unique_verts, tri_order, nodes }
 }
 
 /// Exact squared distance from `p` to AABB `n` in `f64`.
@@ -383,57 +444,47 @@ priv fn cl_closest(bvh: TriBvh3D, p: V3) -> ClClosest {
 }
 
 @inline @budget(max_heap_allocs: 0)
-priv fn cl_ray_aabb(n: ClBvhNode, r: ClRay) -> bool {
-    let tx0 = (n.min_x.to_f64() - r.ox) * r.idx
-    let tx1 = (n.max_x.to_f64() - r.ox) * r.idx
-    let tmin = std.f64.min(tx0, tx1)
-    let tmax = std.f64.max(tx0, tx1)
-    let ty0 = (n.min_y.to_f64() - r.oy) * r.idy
-    let ty1 = (n.max_y.to_f64() - r.oy) * r.idy
-    tmin = std.f64.max(tmin, std.f64.min(ty0, ty1))
-    tmax = std.f64.min(tmax, std.f64.max(ty0, ty1))
-    let tz0 = (n.min_z.to_f64() - r.oz) * r.idz
-    let tz1 = (n.max_z.to_f64() - r.oz) * r.idz
-    tmin = std.f64.max(tmin, std.f64.min(tz0, tz1))
-    tmax = std.f64.min(tmax, std.f64.max(tz0, tz1))
-    tmax >= std.f64.max(tmin, 0.0)
+priv fn v3_to_space3d(p: V3) -> space3d.Vec3 {
+    space3d.Vec3.new(p.x.to_f64(), p.y.to_f64(), p.z.to_f64())
 }
 
-/// Möller-Trumbore ray-triangle hit test for `t > 0` (double-sided).
-@budget(max_heap_allocs: 0)
-priv fn cl_ray_tri_hit(r: ClRay, a: V3, b: V3, c: V3) -> bool {
-    let e1x = b.x.to_f64() - a.x.to_f64()
-    let e1y = b.y.to_f64() - a.y.to_f64()
-    let e1z = b.z.to_f64() - a.z.to_f64()
-    let e2x = c.x.to_f64() - a.x.to_f64()
-    let e2y = c.y.to_f64() - a.y.to_f64()
-    let e2z = c.z.to_f64() - a.z.to_f64()
-    let hx = r.dy * e2z - r.dz * e2y
-    let hy = r.dz * e2x - r.dx * e2z
-    let hz = r.dx * e2y - r.dy * e2x
-    let det = e1x * hx + e1y * hy + e1z * hz
-    if det.abs() < CL_RAY_EPS { return false }
-    let inv = 1.0 / det
-    let sx = r.ox - a.x.to_f64()
-    let sy = r.oy - a.y.to_f64()
-    let sz = r.oz - a.z.to_f64()
-    let u = inv * (sx * hx + sy * hy + sz * hz)
-    if u < 0.0 || u > 1.0 { return false }
-    let qx = sy * e1z - sz * e1y
-    let qy = sz * e1x - sx * e1z
-    let qz = sx * e1y - sy * e1x
-    let v = inv * (r.dx * qx + r.dy * qy + r.dz * qz)
-    if v < 0.0 || u + v > 1.0 { return false }
-    let t = inv * (e2x * qx + e2y * qy + e2z * qz)
-    t > CL_RAY_EPS
+/// Exact inclusive IEEE-754 AABB test for the `+X` segment from `p` (no rounding or division).
+/// Inclusive bounds retain grazing triangles so SoS perturbation decides every tie consistently.
+@inline @budget(max_heap_allocs: 0)
+priv fn aabb_hits_plus_x(n: ClBvhNode, p: V3) -> bool {
+    n.max_x >= p.x && p.y >= n.min_y && p.y <= n.max_y && p.z >= n.min_z && p.z <= n.max_z
 }
 
-priv fn cl_ray_parity_odd(bvh: TriBvh3D, p: V3, dx: f64, dy: f64, dz: f64) -> bool {
-    if bvh.nodes.len() == 0 { return false }
-    let ray = ClRay {
-        ox: p.x.to_f64(), oy: p.y.to_f64(), oz: p.z.to_f64(),
-        dx, dy, dz, idx: 1.0 / dx, idy: 1.0 / dy, idz: 1.0 / dz,
-    }
+/// Exact SoS-perturbed crossing test of bounded segment `(p, ip)-(q, iq)` against triangle `tu`.
+priv fn plus_x_crosses_sos(
+    bvh: TriBvh3D, tu: u64, p: space3d.Vec3, q: space3d.Vec3, ip: u32, iq: u32,
+) -> bool {
+    let ia = bvh.id0[tu]; let ib = bvh.id1[tu]; let ic = bvh.id2[tu]
+    if ia == ib || ib == ic || ic == ia { return false }
+    let a = v3_to_space3d(bvh.v0[tu])
+    let b = v3_to_space3d(bvh.v1[tu])
+    let c = v3_to_space3d(bvh.v2[tu])
+    let sp = orient3d_sos(a, b, c, p, ia, ib, ic, ip)
+    let sq = orient3d_sos(a, b, c, q, ia, ib, ic, iq)
+    if sp == 0 || sq == 0 || sp == sq { return false }
+    let s0 = orient3d_sos(p, q, a, b, ip, iq, ia, ib)
+    if s0 == 0 { return false }
+    let s1 = orient3d_sos(p, q, b, c, ip, iq, ib, ic)
+    if s1 != s0 { return false }
+    orient3d_sos(p, q, c, a, ip, iq, ic, ia) == s0
+}
+
+/// Exact point-in-closed-mesh parity via one bounded `+X` segment ending strictly past
+/// `root.max_x`, using `orient3d_sos` on canonical welded vertex IDs so rays grazing shared
+/// edges or vertices are counted consistently regardless of triangle winding.
+priv fn point_inside_sos(bvh: TriBvh3D, p: V3) -> bool {
+    if bvh.nodes.len() == 0 || bvh.unique_verts >= 0xFFFF_FFFEu32 { return false }
+    let mx = bvh.nodes[0].max_x.to_f64()
+    let qx = mx + std.f64.max(1.0, std.f64.abs(mx) * 0.5)
+    let p64 = v3_to_space3d(p)
+    let q64 = space3d.Vec3.new(qx, p64.y, p64.z)
+    let ip = bvh.unique_verts
+    let iq = ip + 1u32
     let stack: [u32; 64] = [0u32; 64]
     let sp: u64 = 1
     stack[0] = 0u32
@@ -441,15 +492,17 @@ priv fn cl_ray_parity_odd(bvh: TriBvh3D, p: V3, dx: f64, dy: f64, dz: f64) -> bo
     while sp > 0 {
         sp -= 1
         let node = bvh.nodes[stack[sp].to_u64()]
-        if !cl_ray_aabb(node, ray) { continue }
+        if !aabb_hits_plus_x(node, p) { continue }
         if node.count > 0u32 {
             let first = node.left_or_first.to_u64()
             let last = first + node.count.to_u64()
             for i in first..last {
                 let tu = bvh.tri_order[i].to_u64()
-                if cl_ray_tri_hit(ray, bvh.v0[tu], bvh.v1[tu], bvh.v2[tu]) {
-                    hits += 1
-                }
+                let a = bvh.v0[tu]; let b = bvh.v1[tu]; let c = bvh.v2[tu]
+                if a.x < p.x && b.x < p.x && c.x < p.x { continue }
+                if (a.y < p.y && b.y < p.y && c.y < p.y) || (a.y > p.y && b.y > p.y && c.y > p.y) { continue }
+                if (a.z < p.z && b.z < p.z && c.z < p.z) || (a.z > p.z && b.z > p.z && c.z > p.z) { continue }
+                if plus_x_crosses_sos(bvh, tu, p64, q64, ip, iq) { hits += 1 }
             }
         } else {
             let li = node.left_or_first
@@ -470,8 +523,8 @@ priv fn TriBvh3D.distance_sq(bvh: TriBvh3D, p: V3) -> f32 {
 }
 
 /// Signed distance from `p` to a closed mesh `bvh` (negative inside, `0` on surface, positive outside).
-/// Uses a 3-ray parity majority vote along slightly tilted non-axis-aligned directions so shared
-/// edges and axis-aligned box diagonals cannot flip the sign, regardless of triangle winding.
+/// Uses exact single-segment `+X` `orient3d_sos` parity on canonical welded vertex IDs so shared
+/// edges, vertices, and diagonals cannot flip the sign, regardless of triangle winding.
 priv fn TriBvh3D.signed_distance(bvh: TriBvh3D, p: V3) -> f32 {
     if bvh.nodes.len() == 0 || !cl_v3_finite(p) { return std.f32.INFINITY }
     let d = std.f64.sqrt(cl_closest(bvh, p).dist_sq).to_f32()
@@ -482,11 +535,7 @@ priv fn TriBvh3D.signed_distance(bvh: TriBvh3D, p: V3) -> f32 {
        p.z < root.min_z || p.z > root.max_z {
         return d
     }
-    let votes: u64 = 0
-    if cl_ray_parity_odd(bvh, p, 1.0, 0.0013719, 0.0029173) { votes += 1 }
-    if cl_ray_parity_odd(bvh, p, 0.0023311, 1.0, 0.0017923) { votes += 1 }
-    if cl_ray_parity_odd(bvh, p, 0.0019377, 0.0027119, 1.0) { votes += 1 }
-    if votes >= 2 { -d } else { d }
+    if point_inside_sos(bvh, p) { -d } else { d }
 }
 
 /// Checks clearance and interpenetration between two transformed meshes `a` and `b`.
