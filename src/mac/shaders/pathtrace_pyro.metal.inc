@@ -136,11 +136,14 @@ inline float2 ae_box_chord(float3 center, float3 extent, float3 p, float3 d, flo
 inline float3 ae_box_uv(float3 center, float3 extent, float3 p) {
     return .5f + .5f * (p - center) / extent;
 }
-// Matches AirBox3D.feather in pathtrace_air_medium.metal.inc: smoothstep over
-// the outer feather fraction of each half-width across all 6 domain faces.
+// Matches AirBox3D.feather in pathtrace_air_medium.metal.inc on +-X, +-Z, and
+// +Y, while keeping the -Y floor face unfeathered (1.0) so grounded flames and
+// plumes do not fade out above the floor or logs.
 inline float ae_box_feather(float3 uvp, float feather) {
     if (!(feather > 0.f)) return 1.f;
-    float3 rim = 1.f - abs(2.f * uvp - 1.f);
+    float3 rim = float3(1.f - abs(2.f * uvp.x - 1.f),
+                        2.f * (1.f - uvp.y),
+                        1.f - abs(2.f * uvp.z - 1.f));
     float3 f = smoothstep(float3(0.f), float3(feather), rim);
     return f.x * f.y * f.z;
 }
@@ -324,7 +327,7 @@ inline float thermal_shadow_all(device const MapBank &bank, ThermalGrid hot, con
                                 float3 p, float3 d, float end, float time, float u,
                                 constant float4 *excl = nullptr, uint exclCount = 0u, bool staticVol = false) {
     uint n = plume_count(bank);
-    if (n <= 1u) return thermal_shadow(hot, cam, p, d, end, time, u, excl, exclCount, staticVol);
+    if (n == 0u) return thermal_shadow(hot, cam, p, d, end, time, u, excl, exclCount, staticVol);
     device const PlumeTable *tbl = plume_table(bank);
     float tr = 1.f;
     [[unroll(1)]] for (uint i = 0u; i < n; ++i) {

@@ -29,19 +29,24 @@ static bool distill_one(BsTrace *frame,const BsObject *source,NSUInteger srcIdx,
     float pitch=source->finish.y, curlDetail=source->scatter.z;
     bool impact=(sflags & BsPlumeImpact)!=0;
     simd_float3 center, half;
-    if (hasAirBox) {
-        center=simd_make_float3(c[BS_CAM_AIR_BOX_X],c[BS_CAM_AIR_BOX_Y],c[BS_CAM_AIR_BOX_Z]);
-        half=simd_make_float3(c[BS_CAM_AIR_BOX_HX],c[BS_CAM_AIR_BOX_HY],c[BS_CAM_AIR_BOX_HZ]);
-    } else {
-        vent_domain_box(source,&center,&half);
-        if (sourceCount==1u || pi==0u) vent_domain(c,source);
+    float feather=0.f;
+    bool hasOwnBox=resolve_plume_domain(source,c,hasAirBox,&center,&half,&feather);
+    if (!hasOwnBox && !hasAirBox && (sourceCount==1u || pi==0u)) {
+        vent_domain(c,source);
+    } else if (hasOwnBox && sourceCount==1u && coupled) {
+        // Coupled transport reads the single-plume camera box rather than PlumeTable.
+        for (int j=0;j<3;++j) {
+            c[BS_CAM_AIR_BOX_X+j]=center[j];
+            c[BS_CAM_AIR_BOX_HX+j]=half[j];
+        }
+        c[BS_CAM_AIR_BOX_FEATHER]=feather;
+        if (!hasAirBox) c[BS_CAM_AIR_BOX_ENABLED]=-1.f;
     }
     BsFireBox box={0};
     box.span=simd_make_float4(2*half.x,2*half.y,2*half.z,source->detail.y);
     box.lo=simd_make_float4(center.x-half.x,center.y-half.y,center.z-half.z,source->surface.x);
     float scale=resolution/simd_reduce_max(box.span.xyz);
     box.grid=simd_make_float4(cells(box.span.x,scale),cells(box.span.y,scale),cells(box.span.z,scale),1.f/BsPlumeTickHz);
-    if ((resolution>320.f || coupled) && !dense_safe(&box,sflags,BsPlumeAnchors,err,cap)) return false;
     box.tip=simd_make_float4(source->origin.xyz,source->x.x*.5f);
     box.jet=source->base;
     box.chemistry=simd_make_float4(source->cone.x,source->cone.z,source->lamp.x,source->cone.w);
@@ -110,7 +115,7 @@ static bool distill_one(BsTrace *frame,const BsObject *source,NSUInteger srcIdx,
     // on coupled/impact plumes (or when multiple plumes share scratch).
     const unsigned need36 = BsPlumeFlowMap | BsPlumeWorleyCauli |
                             BsPlumeScaleInvariant | BsPlumeSteamOnly;
-    if (sourceCount==1u && !coupled && !impact && rmode==2 && (sflags & need36)==need36 && curlDetail>0.55f) {
+    if (sourceCount==1u && !hasOwnBox && !coupled && !impact && rmode==2 && (sflags & need36)==need36 && curlDetail>0.55f) {
         bs_plume_capture_steam_scratch(frame->steam);
         sl->aetherUni.micro=simd_make_float4(fmaxf(0.f,age)/box.grid.w,
             fmaxf(0.f,age+shutter)/box.grid.w, fmaxf(box.tip.w,4.f*box.span.y/box.grid.y),
@@ -124,7 +129,7 @@ static bool distill_one(BsTrace *frame,const BsObject *source,NSUInteger srcIdx,
         .hot=sl->volume, .soot=(sourceCount==1u && frame->soot) ? frame->soot : sl->scatter,
         .embers=sl->lights, .center=center, .extent=half,
         .activeCenter=center, .activeExtent=half, .nonempty=true,
-        .feather=(hasAirBox && c[BS_CAM_AIR_BOX_ENABLED]>0.f) ? c[BS_CAM_AIR_BOX_FEATHER] : 0.f,
+        .feather=feather,
     };
     if (rmode>0) {
         id<MTLTexture> sDir=nil, maj=nil; float mm=1.0f;
@@ -297,6 +302,20 @@ bool bs_trace_distill(BsTrace *frame,id<MTLBuffer> vertices,id<MTLBuffer> indice
         bs_err_set(err,cap,"Scene3D coupled transport (exhaust, steam box, vapor, or D3 impact) supports one plume per frame");
         return false;
     }
+    uint64_t totalBytes=0;
+    bool checkDense=(sourceCount>1u);
+    for (uint32_t pi=0;pi<sourceCount;++pi) {
+        simd_float3 ctr, hlf; float fth=0.f;
+        resolve_plume_domain(sources[pi],c,hasAirBox,&ctr,&hlf,&fth);
+        simd_float3 span=2.f*hlf;
+        float resP=sources[pi]->detail.x;
+        float sc=resP/simd_reduce_max(span);
+        simd_float3 g=simd_make_float3(cells(span.x,sc),cells(span.y,sc),cells(span.z,sc));
+        uint64_t b=plume_vram_bytes(g,sflags[pi],BsPlumeAnchors);
+        totalBytes=(b>UINT64_MAX-totalBytes) ? UINT64_MAX : (totalBytes+b);
+        if (resP>320.f || coupled[pi]) checkDense=true;
+    }
+    if (checkDense && !dense_safe(totalBytes,err,cap)) return false;
     if (!bs_plume_ready(err,cap)) return false;
     BsPlumeResult res[BS_PLUME_MAX]={0};
     for (uint32_t pi=0;pi<sourceCount;++pi) {
@@ -335,7 +354,8 @@ bool bs_trace_distill(BsTrace *frame,id<MTLBuffer> vertices,id<MTLBuffer> indice
             memcpy(frame->aether.excl,fields.excl,sizeof(fields.excl));
         }
     }
-    if (sourceCount>1u && !publish_multi_plumes(res,sourceCount,err,cap)) return false;
+    bool useTable=(sourceCount>1u) || (sources[0]->aux_maps.w==1.f && !coupled[0]);
+    if (useTable && !publish_multi_plumes(res,sourceCount,err,cap)) return false;
     return true;
 }
 

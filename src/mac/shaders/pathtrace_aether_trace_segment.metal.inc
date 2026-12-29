@@ -4,7 +4,7 @@ void thermal_segment(World scene, device const Object *objects, device const Map
                      constant AetherUni &au, constant Camera &cam, ray r, float end, float time, float u,
                      uint seed, thread float3 &power, thread float3 &radiance,
                      AeMaps mx, float pitch, thread float4 *volHit = nullptr) {
-    if (has_thermal && plume_count(bank) > 1u) {
+    if (has_thermal && plume_count(bank) > 0u) {
         thermal_segment_multi(scene, objects, bank, q, map, soot, sootDir, au, cam, r, end, time, u, seed,
                               power, radiance, pitch, volHit);
         return;

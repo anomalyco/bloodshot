@@ -140,6 +140,15 @@ enum BsDrawPlumeSlot {
     BS_PLUME_EXPANSION = 92,
     BS_PLUME_FLAME_TEMP_K = 93,
     BS_PLUME_CHEMILUMINESCENCE = 94,
+    // Slot 95 (surface.w) is reserved for viscosity.
+    BS_PLUME_BOUNDS_X = 96,
+    BS_PLUME_BOUNDS_Y = 97,
+    BS_PLUME_BOUNDS_Z = 98,
+    BS_PLUME_BOUNDS_ENABLED = 99,
+    BS_PLUME_BOUNDS_HX = 100,
+    BS_PLUME_BOUNDS_HY = 101,
+    BS_PLUME_BOUNDS_HZ = 102,
+    BS_PLUME_BOUNDS_FEATHER = 103,
 };
 
 // Hidden BS_DRAW_PLUME subrecords. Resolution is otherwise positive.
