@@ -73,3 +73,254 @@ test "bloodshot.runner: pre-render verify gate matches adaptive shutter tap budg
         assert hits.items.len() == 1 && hits.items[0].detail.contains("already at max shutter_samples=16")
     }
 }
+
+@derive(Copy)
+priv struct CountedShutterRig {
+    priv panel: MeshId
+    priv mode: u8 // 0 = 3D, 1 = 3D then 2D, 2 = 2D then 3D, 3 = 2D
+    priv split_ns: u64 = 0
+    priv speed_px_s: f32 = 2400.0
+}
+
+impl Painter for CountedShutterRig {
+    fn draw(rig: CountedShutterRig, s: Sample, mut st: Stage, mut v: ui.View<PreviewMsg>) {
+        // auto_glide is false in these scenes, so Stage.probe_evals tracks exact Painter.draw calls.
+        st.probe_evals += 1
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+        let use_3d = match rig.mode {
+            0u8 => true
+            1u8 => s.t_ns < rig.split_ns
+            2u8 => s.t_ns >= rig.split_ns
+            _ => false
+        }
+        let t = secs(s.t_ns)
+        if use_3d {
+            let open = Camera3D {
+                eye: v3(t * 0.5, 0.0, 3.0), target: v3(0.0, 0.0, 0.0),
+                focus_distance: 3.0, fov_y_deg: 36.0,
+            }
+            let close = Camera3D { eye: v3(t * 0.5 + st.shutter_s * 0.5, 0.0, 3.0), ..open }
+            st.scene3d.begin_shutter(open, close, Trace3D {
+                sample_key: .Some(1u64 + s.frame), spp: 1u32, bounces: 1u32, denoise_passes: 0u32,
+            })
+            st.scene3d.instance(
+                rig.panel, Transform3D.at(v3(0.0, 0.0, -1.0)).scaled(2.0, 2.0, 1.0),
+                Material3D { emission: v3(0.2 + t, 0.4, 0.7) },
+            )
+        }
+        let x = 4.0f32 + t * rig.speed_px_s
+        st.under.push(ui.engine.quad(
+            ui.Rect.new(x, 8.0, 8.0, 8.0), ui.Rect.zero(), ui.engine.QUAD_RECT, 0u32,
+            0.0, 0.0, ui.Color.from_rgb(0xffffffu32, 1.0), ui.Color.clear(), 0.0, 0.0, 0.0, 1.0,
+        ))
+    }
+}
+
+priv fn count_session_draws(
+    scene: Scene<CountedShutterRig>, spec: CanvasSpec, out_path: str,
+    start_frame: u64, end_frame: u64, blur: BlurConfig,
+) -> (u64, u64, u64) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ui.WindowHost, Host, TextHost
+} fails { Error } {
+    let opts = RenderOptions { verify_before_render: false, check_lufs: false, log_progress: false }
+    let sess = RenderSession.open(scene, spec, out_path, start_frame, end_frame, opts, false)?
+    let failed: Option<Error> = try {
+        sess.render_range(scene, start_frame, end_frame, blur)?
+        .None
+    } catch { e => .Some(e) }
+    if failed is .Some(e) {
+        sess.abort()
+        fail e
+    }
+    let eval_draws = sess.eval.stage.probe_evals
+    let probe_draws = sess.probe.stage.probe_evals
+    let stats = sess.close()?
+    (eval_draws, probe_draws, stats.total_subsamples)
+}
+
+test "bloodshot.shutter: Auto draws Scene3D once per frame with identical output" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio,
+        ui.WindowHost, Host, TextHost } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let spec = CanvasSpec {
+            width_px: EvenPx(32u32), height_px: EvenPx(32u32), scale: .OneX,
+            shutter_samples: SubSamples(1u8), shutter_deg: ShutterDeg(180u16),
+            ..CanvasSpec.hd1080p60()
+        }
+        let sc = Scene<CountedShutterRig> {
+            title: "Auto3DSingleDraw", spec, duration_ns: NS_PER_S,
+            rig: CountedShutterRig { panel, mode: 0u8 },
+            geometry: move g, tl: CompiledTimeline.empty(NS_PER_S), audio: [],
+        }
+        let (pid, nonce) = std.sys.Fs.temp_seed("shutter-auto-3d")
+        let root = "target/shutter-auto-3d-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false } }
+
+        let fixed_one = BlurConfig { mode: .Fixed { samples: SubSamples(1u8) } }
+        let auto_blur = BlurConfig { mode: .Auto }
+        let (fe, fp, fs) = count_session_draws(sc, spec, "$root/fixed.mp4", 0, 6, fixed_one)?
+        assert fe + fp == 6u64 && fs == 6u64
+
+        let (ae, ap, asub) = count_session_draws(sc, spec, "$root/auto.mp4", 0, 6, auto_blur)?
+        let auto_total = ae + ap
+        assert auto_total == 6u64
+        assert ap == 0u64 && asub == 6u64
+
+        // Mid-film single frame (frame 10 at 60 fps) also draws once at frame center.
+        let (m_e, m_p, m_s) = count_session_draws(sc, spec, "$root/f10.mp4", 10, 11, auto_blur)?
+        assert m_e == 1u64 && m_p == 0u64 && m_s == 1u64
+
+        // SceneReader output is byte-identical between Auto and Fixed(1), including custom capture_view.
+        let nbytes = spec.frame_bytes()
+        let buf_a = std.buf.filled<u8>(nbytes, 0u8)
+        let buf_f = std.buf.filled<u8>(nbytes, 0u8)
+        let reader = SceneReader.open(sc, spec)?
+        let view = CameraView3D { distance: 1.5, lift: 0.25 }
+        let rerr: Option<Error> = try {
+            for f in [0u64, 10u64] {
+                let sa = std.buf.slice_mut<u8>(mut buf_a, 0, nbytes)
+                let sf = std.buf.slice_mut<u8>(mut buf_f, 0, nbytes)
+                reader.read_view(sc, f, auto_blur, view, mut sa)?
+                reader.read_view(sc, f, fixed_one, view, mut sf)?
+                assert std.bytes.eq(std.buf.slice<u8>(buf_a, 0, nbytes), std.buf.slice<u8>(buf_f, 0, nbytes))
+            }
+            .None
+        } catch { e => .Some(e) }
+        reader.close()
+        if rerr is .Some(e) { fail e }
+    }
+}
+
+priv fn assert_auto_eval_parity(
+    scene: Scene<CountedShutterRig>, spec: CanvasSpec, frames: u64, total: u64,
+) -> (u64, u64) {
+    let eval = EvalHarness.for_spec(scene.tl, spec)
+    let probe = AdaptiveProbe.new(scene.tl, spec)
+    let ref_probe = AdaptiveProbe.new(scene.tl, spec)
+    let blur = BlurConfig { mode: .Auto }
+    for f in 0..frames {
+        let t_ns = frame_to_ns(f, spec.fps)
+        let (got, ready) = provide { NoHostPlace } {
+            resolve_frame_samples_eval_with(scene, spec, blur, f, t_ns, total, SfText {}, mut eval, mut probe)
+        }
+        let want = choose_adaptive_samples(scene, spec, f, total, SfText {}, mut ref_probe)
+        assert got == want
+        if got > 1u8 { assert !ready }
+    }
+    (eval.stage.probe_evals + probe.stage.probe_evals, ref_probe.stage.probe_evals)
+}
+
+test "bloodshot.shutter: Auto eval reuse preserves 2D parity, draw counts, and 3D transitions" {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let spec = CanvasSpec {
+        width_px: EvenPx(256u32), height_px: EvenPx(64u32), scale: .OneX,
+        shutter_samples: SubSamples(1u8), shutter_deg: ShutterDeg(180u16),
+        ..CanvasSpec.hd1080p60()
+    }
+    let total = 60u64
+    let blur = BlurConfig { mode: .Auto }
+
+    // Static 2D: identical sample counts, frame 0 reuses center eval (10 probe+eval draws, 0 extra render draw).
+    let still_2d = Scene<CountedShutterRig> {
+        title: "still2d", spec, duration_ns: NS_PER_S,
+        rig: CountedShutterRig { panel, mode: 3u8, speed_px_s: 0.0 },
+        tl: CompiledTimeline.empty(NS_PER_S), audio: [],
+    }
+    let ev_s = EvalHarness.for_spec(still_2d.tl, spec)
+    let pr_s = AdaptiveProbe.new(still_2d.tl, spec)
+    let (n0, r0) = provide { NoHostPlace } {
+        resolve_frame_samples_eval_with(still_2d, spec, blur, 0, 0, total, SfText {}, mut ev_s, mut pr_s)
+    }
+    assert n0 == 1u8 && r0 && ev_s.stage.probe_evals == 1u64 && pr_s.stage.probe_evals == 9u64
+    let (still_got, still_ref) = assert_auto_eval_parity(still_2d, spec, 6, total)
+    assert still_got == still_ref
+
+    // Fast 2D: identical sample counts and +0 extra probe draws (sequential and isolated unclipped frame 10).
+    let fast_2d = Scene<CountedShutterRig> {
+        title: "fast2d", spec, duration_ns: NS_PER_S,
+        rig: CountedShutterRig { panel, mode: 3u8, speed_px_s: 2400.0 },
+        tl: CompiledTimeline.empty(NS_PER_S), audio: [],
+    }
+    let (fast_got, fast_ref) = assert_auto_eval_parity(fast_2d, spec, 6, total)
+    assert fast_got == fast_ref
+    let ev_10 = EvalHarness.for_spec(fast_2d.tl, spec)
+    let pr_10 = AdaptiveProbe.new(fast_2d.tl, spec)
+    let ref_10 = AdaptiveProbe.new(fast_2d.tl, spec)
+    let (n10, r10) = provide { NoHostPlace } {
+        resolve_frame_samples_eval_with(fast_2d, spec, blur, 10, frame_to_ns(10, spec.fps), total, SfText {}, mut ev_10, mut pr_10)
+    }
+    assert n10 == choose_adaptive_samples(fast_2d, spec, 10, total, SfText {}, mut ref_10) && !r10
+    assert ev_10.stage.probe_evals + pr_10.stage.probe_evals == ref_10.stage.probe_evals
+
+    // 3D -> 2D and 2D -> 3D transitions, with and without a declared cut at frame 3.
+    let split = frame_to_ns(3, spec.fps)
+    for mode in [1u8, 2u8] {
+        let sc_uncut = Scene<CountedShutterRig> {
+            title: "tr-uncut", spec, duration_ns: NS_PER_S,
+            rig: CountedShutterRig { panel, mode, split_ns: split },
+            geometry: g.clone(), tl: CompiledTimeline.empty(NS_PER_S), audio: [],
+        }
+        let sc_cut = Scene<CountedShutterRig> {
+            title: "tr-cut", spec, duration_ns: NS_PER_S,
+            rig: CountedShutterRig { panel, mode, split_ns: split },
+            geometry: g.clone(), tl: CompiledTimeline.empty(NS_PER_S), audio: [], cuts: [split],
+        }
+        let _ = assert_auto_eval_parity(sc_uncut, spec, 6, total)
+        let _ = assert_auto_eval_parity(sc_cut, spec, 6, total)
+    }
+
+    // Undeclared mid-shutter 3D at t_open with 2D at center_ns still yields 1 tap and reuses eval.
+    let t4 = frame_to_ns(4, spec.fps)
+    let sc_mid = Scene<CountedShutterRig> {
+        title: "mid-shutter", spec, duration_ns: NS_PER_S,
+        rig: CountedShutterRig { panel, mode: 1u8, split_ns: t4 - ms(1) },
+        geometry: g.clone(), tl: CompiledTimeline.empty(NS_PER_S), audio: [],
+    }
+    let ev_m = EvalHarness.for_spec(sc_mid.tl, spec)
+    let pr_m = AdaptiveProbe.new(sc_mid.tl, spec)
+    let ref_m = AdaptiveProbe.new(sc_mid.tl, spec)
+    let (nm, rm) = provide { NoHostPlace } {
+        resolve_frame_samples_eval_with(sc_mid, spec, blur, 4, t4, total, SfText {}, mut ev_m, mut pr_m)
+    }
+    assert nm == 1u8 && rm && choose_adaptive_samples(sc_mid, spec, 4, total, SfText {}, mut ref_m) == 1u8
+
+    // Sub-frame query (render_crop path): Scene3D draws once; fast 2D matches choose_adaptive_samples_at.
+    let sc_3d = Scene<CountedShutterRig> {
+        title: "sub3d", spec, duration_ns: NS_PER_S,
+        rig: CountedShutterRig { panel, mode: 0u8 },
+        geometry: g.clone(), tl: CompiledTimeline.empty(NS_PER_S), audio: [],
+    }
+    let t_sub = ms(55)
+    let f_sub = ns_to_frame(t_sub, spec.fps)
+    let ev_sub = EvalHarness.for_spec(sc_3d.tl, spec)
+    let pr_sub = AdaptiveProbe.new(sc_3d.tl, spec)
+    let (ns3, rs3) = provide { NoHostPlace } {
+        resolve_frame_samples_eval_with(sc_3d, spec, blur, f_sub, t_sub, total, SfText {}, mut ev_sub, mut pr_sub)
+    }
+    assert ns3 == 1u8 && rs3 && ev_sub.stage.probe_evals == 1u64 && pr_sub.stage.probe_evals == 0u64
+
+    let ev_sub2 = EvalHarness.for_spec(fast_2d.tl, spec)
+    let pr_sub2 = AdaptiveProbe.new(fast_2d.tl, spec)
+    let ref_sub2 = AdaptiveProbe.new(fast_2d.tl, spec)
+    let (ns2, rs2) = provide { NoHostPlace } {
+        resolve_frame_samples_eval_with(fast_2d, spec, blur, f_sub, t_sub, total, SfText {}, mut ev_sub2, mut pr_sub2)
+    }
+    assert ns2 == choose_adaptive_samples_at(fast_2d, spec, t_sub, total, SfText {}, mut ref_sub2) && !rs2
+    assert ev_sub2.stage.probe_evals + pr_sub2.stage.probe_evals == ref_sub2.stage.probe_evals
+
+    // auto_glide stays on the standard path so the renderer runs its 10-frame lookahead.
+    let sc_glide = Scene<CountedShutterRig> {
+        title: "glide3d", spec, duration_ns: NS_PER_S,
+        rig: CountedShutterRig { panel, mode: 0u8 },
+        geometry: move g, tl: CompiledTimeline.empty(NS_PER_S), audio: [], auto_glide: true,
+    }
+    let ev_g = EvalHarness.for_spec(sc_glide.tl, spec)
+    let pr_g = AdaptiveProbe.new(sc_glide.tl, spec)
+    let (ng, rg) = provide { NoHostPlace } {
+        resolve_frame_samples_eval_with(sc_glide, spec, blur, 0, 0, total, SfText {}, mut ev_g, mut pr_g)
+    }
+    assert ng == 1u8 && !rg
+}
