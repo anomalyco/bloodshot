@@ -528,7 +528,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         }
 #endif
         bool subject=!surfDepth || (eyeChain && o.finish.w!=-6);
-        if (o.pbr.y>0 || (has_thermal && o.closeX.w==4)) {
+        if (o.pbr.y>0 || (has_thermal && o.closeX.w==4) || (has_glass && o.finish.w==0 && o.medium.w>1 && o.media.w>0 && any(o.emit.rgb>0))) {
             // A visible emissive texel is deterministic, even when the
             // illumination of the supporting surface is very noisy.
             if (subject && studio_mis && protect) glint+=weight*surf.emission;

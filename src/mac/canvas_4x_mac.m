@@ -77,6 +77,12 @@ bool bs_canvas_4x_bind_video(uint64_t handle, uint64_t slot, CVPixelBufferRef pi
         ui_metal_set_external(m, (uint32_t)slot, ExternalSource_PixelBuffer, pixels, flags);
 }
 
+bool bs_canvas_4x_bind_texture(uint64_t handle, uint64_t slot, id<MTLTexture> tex, uint32_t flags) {
+    UI_HOST_BORROW(UiMetal, m, &g_4x, handle);
+    return m && slot != 0 && slot <= UI_MAX_EXTERNAL && tex &&
+        ui_metal_set_external(m, (uint32_t)slot, ExternalSource_MetalTexture, (__bridge void *)tex, flags);
+}
+
 // Save flat stills directly, avoiding the post-pass canvas and a second full-size surface.
 BLOODSHOT_EXPORT uint64_t bloodshot_canvas_4x_png(uint64_t handle, const uint8_t *path, uint64_t len) {
     UI_HOST_BORROW(UiMetal, m, &g_4x, handle);
@@ -143,6 +149,11 @@ BLOODSHOT_EXPORT void bloodshot_canvas_4x_flush(
             g_replay = (BsReplay){ .owner = handle };
         }
         if (!(nq | nt | ni | nr | ns | nm | nc) && bs_cv_try_empty_scene3d_base_locked()) {
+            pthread_mutex_unlock(&bs_cv_mu);
+            return;
+        }
+        if (!(nt | ni | nr | ns | nc) && nm == 1 && images && (!nq || quads) &&
+            bs_cv_try_deep_video_sync_locked(quads, nq, images)) {
             pthread_mutex_unlock(&bs_cv_mu);
             return;
         }

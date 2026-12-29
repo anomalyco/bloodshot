@@ -109,7 +109,7 @@ kernel void ae_bake_worley(texture3d<float, access::write> dst [[texture(0)]], u
     dst.write(float4(clamp(f1, 0.0f, 1.0f), clamp(f2 - f1, 0.0f, 1.0f), 0.0f, 1.0f), i);
 }
 
-// 1. Open-boundary velocity clamp & 4-level Geometric V-Cycle Multigrid
+// 1. Open-boundary velocity clamp & up-to-7-level Geometric V-Cycle Multigrid
 inline float3 ae_walls(float3 v, uint3 i, uint3 d, bool open, bool capTop = false) {
     if (open) {
         if (i.y == 0u || (capTop && i.y + 1u == d.y)) v.y = max(v.y, 0.0f); // solid floor; optional no-downdraft top
@@ -124,7 +124,7 @@ inline float ae_samp_u(Grid u, Skin shape, int3 q, int3 dd, float own, int ax, b
     return voxel(u, uint3(q))[ax];
 }
 inline float ae_samp_p(texture3d<float, access::read> p, Skin shape, int3 q, int3 dd, float own, bool open) {
-    if (any(q < 0) || any(q >= dd)) return (open && q.y >= 0) ? 0.0f : own;
+    if (any(q < 0) || any(q >= dd)) return (open && q.y >= 0) ? -own : own;
     if (shape.read(uint3(q)).x > 0.99f) return own;
     return p.read(uint3(q)).x;
 }
@@ -142,17 +142,20 @@ kernel void ae_diverge_open(constant FireBox &s [[buffer(0)]], constant MgLevel 
     float div = (ae_samp_u(u, shape, ii + int3(1,0,0), dd, v.x, 0, open) - ae_samp_u(u, shape, ii + int3(-1,0,0), dd, v.x, 0, open))
               + (ae_samp_u(u, shape, ii + int3(0,1,0), dd, v.y, 1, open) - ae_samp_u(u, shape, ii + int3(0,-1,0), dd, v.y, 1, open))
               + (ae_samp_u(u, shape, ii + int3(0,0,1), dd, v.z, 2, open) - ae_samp_u(u, shape, ii + int3(0,0,-1), dd, v.z, 2, open));
-    bool combDiv = (uint(s.solver.x + 0.5f) & 2048u) != 0u;
-    float expansion = ((combDiv ? 0.038f : 0.023f) + 0.028f * max(s.lo.w, 0.0f)) * voxel(gas, i).z;
-    if (ml.meta.w <= 0.5f && s.streams.x > 0) {
-        expansion += 1.238f * s.power.w * voxel(pulse, i).x * (s.span.y / s.grid.y) / max(0.051f, s.tip.w);
-    } else if (ml.meta.w <= 0.5f && s.power.w > 0 && s.clock.x < 0.121f) {
-        float3 pos = s.lo.xyz + s.span.xyz * ((float3(i) + 0.5f) / s.grid.xyz);
-        float size = s.tip.w + (0.53f + 0.49f * s.span.w) * s.power.w * s.clock.x;
-        float len = length(pos - s.tip.xyz);
-        float fall = 1.0f - smoothstep(0.18f, 1.0f, len / max(size, 1e-4f));
-        float drive = 1.0f - smoothstep(0.021f, 0.12f, s.clock.x);
-        expansion += 1.61f * s.power.w * drive * fall * (s.span.y / s.grid.y) / max(size, 1e-4f);
+    float expansion = 0.0f;
+    if (ml.meta.w <= 0.5f) {
+        bool combDiv = (uint(s.solver.x + 0.5f) & 2048u) != 0u;
+        expansion = ((combDiv ? 0.038f : 0.023f) + 0.028f * max(s.lo.w, 0.0f)) * voxel(gas, i).z;
+        if (s.streams.x > 0) {
+            expansion += 1.238f * s.power.w * voxel(pulse, i).x * (s.span.y / s.grid.y) / max(0.051f, s.tip.w);
+        } else if (s.power.w > 0 && s.clock.x < 0.121f) {
+            float3 pos = s.lo.xyz + s.span.xyz * ((float3(i) + 0.5f) / s.grid.xyz);
+            float size = s.tip.w + (0.53f + 0.49f * s.span.w) * s.power.w * s.clock.x;
+            float len = length(pos - s.tip.xyz);
+            float fall = 1.0f - smoothstep(0.18f, 1.0f, len / max(size, 1e-4f));
+            float drive = 1.0f - smoothstep(0.021f, 0.12f, s.clock.x);
+            expansion += 1.61f * s.power.w * drive * fall * (s.span.y / s.grid.y) / max(size, 1e-4f);
+        }
     }
     rhs.write(float4(0.5f * div - expansion, 0, 0, 0), i);
     p.write(float4(0), i);
@@ -180,9 +183,11 @@ kernel void ae_solid_down(texture3d<float, access::read> src [[texture(0)]],
     dst.write(float4(s >= 5.0f ? 1.0f : 0.0f, 0, 0, 0), i);
 }
 
-// Tag: 0 = fluid, 1 = solid/Neumann boundary, 2 = Dirichlet p=0 open face.
-inline float ae_mg_nb(float v, uchar tag, float own) {
-    return (tag == 0u) ? v : ((tag == 2u) ? 0.0f : own);
+// Tag: 0 = fluid, 1 = solid/Neumann boundary, 2 = Dirichlet p=0 open face (ghost = -own).
+// Placing p=0 on the cell face (diag += 2) keeps the boundary location invariant across MG levels.
+inline void ae_mg_accum(float v, uchar tag, thread float &sumF, thread float &diag) {
+    if (tag == 0u) { sumF += v; diag += 1.0f; }
+    else if (tag == 2u) { diag += 2.0f; }
 }
 
 // Dispatched with uniform 4x4x4 threadgroups; cooperatively stages a 6x6x6 tile (+1 halo).
@@ -218,11 +223,14 @@ kernel void ae_mg_smooth(constant MgLevel &ml [[buffer(0)]],
     if (any(int3(i) >= d)) return;
     uint c = (lid.z + 1u) * 36u + (lid.y + 1u) * 6u + (lid.x + 1u);
     if (ts[c] != 0u) { dst.write(float4(0), i); return; }
-    float own = tp[c];
-    float sum = ae_mg_nb(tp[c - 1u], ts[c - 1u], own) + ae_mg_nb(tp[c + 1u], ts[c + 1u], own)
-              + ae_mg_nb(tp[c - 6u], ts[c - 6u], own) + ae_mg_nb(tp[c + 6u], ts[c + 6u], own)
-              + ae_mg_nb(tp[c - 36u], ts[c - 36u], own) + ae_mg_nb(tp[c + 36u], ts[c + 36u], own);
-    float jac = (sum - rhs.read(i).x) * (1.0f / 6.0f);
+    float own = tp[c], sumF = 0.0f, diag = 0.0f;
+    ae_mg_accum(tp[c - 1u], ts[c - 1u], sumF, diag);
+    ae_mg_accum(tp[c + 1u], ts[c + 1u], sumF, diag);
+    ae_mg_accum(tp[c - 6u], ts[c - 6u], sumF, diag);
+    ae_mg_accum(tp[c + 6u], ts[c + 6u], sumF, diag);
+    ae_mg_accum(tp[c - 36u], ts[c - 36u], sumF, diag);
+    ae_mg_accum(tp[c + 36u], ts[c + 36u], sumF, diag);
+    float jac = (diag > 0.0f) ? ((sumF - rhs.read(i).x) / diag) : 0.0f;
     dst.write(float4(mix(own, jac, ml.meta.y), 0, 0, 0), i);
 }
 
@@ -267,12 +275,15 @@ kernel void ae_mg_restrict(constant MgLevel &ml [[buffer(0)]],
         uint3 lt = lid * 2u + 1u + uint3(x, y, z);
         uint c = lt.z * 100u + lt.y * 10u + lt.x;
         if (any(int3(q) >= fd) || ts[c] != 0u) continue;
-        float own = tp[c];
-        float sum = ae_mg_nb(tp[c - 1u], ts[c - 1u], own) + ae_mg_nb(tp[c + 1u], ts[c + 1u], own)
-                  + ae_mg_nb(tp[c - 10u], ts[c - 10u], own) + ae_mg_nb(tp[c + 10u], ts[c + 10u], own)
-                  + ae_mg_nb(tp[c - 100u], ts[c - 100u], own) + ae_mg_nb(tp[c + 100u], ts[c + 100u], own);
-        // Residual for (sum - 6*p) = rhs -> res = rhs - (sum - 6*p)
-        acc += rhs.read(q).x - (sum - 6.0f * own);
+        float own = tp[c], sumF = 0.0f, diag = 0.0f;
+        ae_mg_accum(tp[c - 1u], ts[c - 1u], sumF, diag);
+        ae_mg_accum(tp[c + 1u], ts[c + 1u], sumF, diag);
+        ae_mg_accum(tp[c - 10u], ts[c - 10u], sumF, diag);
+        ae_mg_accum(tp[c + 10u], ts[c + 10u], sumF, diag);
+        ae_mg_accum(tp[c - 100u], ts[c - 100u], sumF, diag);
+        ae_mg_accum(tp[c + 100u], ts[c + 100u], sumF, diag);
+        // Residual for (sumF - diag*p) = rhs -> res = rhs - (sumF - diag*p)
+        acc += rhs.read(q).x - (sumF - diag * own);
         cnt += 1.0f;
     }
     // Classic 4x h^2 geometric scaling when restricting discrete Laplacian from h to 2h!
@@ -285,13 +296,49 @@ kernel void ae_mg_prolong(constant MgLevel &ml [[buffer(0)]],
                           texture3d<float, access::read> fP [[texture(1)]],
                           texture3d<float, access::read> sol [[texture(2)]],
                           texture3d<float, access::write> dst [[texture(3)]],
+                          texture3d<float, access::sample> cSol [[texture(4)]],
                           uint3 i [[thread_position_in_grid]]) {
     uint3 fd = ml.dim.xyz;
     if (any(i >= fd)) return;
     if (sol.read(i).x > 0.5f) { dst.write(float4(0), i); return; }
-    float3 uv = (float3(i) + 0.5f) / float3(fd);
+    uint3 cd = uint3(cP.get_width(), cP.get_height(), cP.get_depth());
+    bool open = ml.meta.x > 0.5f;
+    // Align fine cells 2*ic and 2*ic+1 with coarse cell ic (exact even for odd fd).
+    float3 uv = (float3(i) + 0.5f) / (2.0f * float3(cd));
     constexpr sampler sl(coord::normalized, address::clamp_to_edge, filter::linear);
-    float corr = cP.sample(sl, uv, level(0.0f)).x;
+    float corr = 0.0f;
+    if (cSol.sample(sl, uv, level(0.0f)).x <= 0.0f) {
+        corr = cP.sample(sl, uv, level(0.0f)).x;
+        if (open) {
+            // Antisymmetric ghost p_c[-1] = -p_c[0]: 0.75*p_c[0] + 0.25*(-p_c[0]) = 0.5*p_c[0].
+            if (i.x == 0u || i.x + 1u == 2u * cd.x) corr *= 0.5f;
+            if (i.y + 1u == 2u * cd.y) corr *= 0.5f;
+            if (i.z == 0u || i.z + 1u == 2u * cd.z) corr *= 0.5f;
+        }
+    } else {
+        // Solid-adjacent cell: renormalize trilinear weights over coarse fluid neighbors only.
+        float3 g = (float3(i) + 0.5f) * 0.5f - 0.5f;
+        int3 b = int3(floor(g)), icd = int3(cd);
+        float3 f = g - float3(b);
+        float wsum = 0.0f;
+        for (int dz = 0; dz < 2; ++dz)
+        for (int dy = 0; dy < 2; ++dy)
+        for (int dx = 0; dx < 2; ++dx) {
+            int3 q = b + int3(dx, dy, dz);
+            float sgn = 1.0f;
+            if (open) {
+                if (q.x < 0 || q.x >= icd.x) sgn = -sgn;
+                if (q.y >= icd.y) sgn = -sgn;
+                if (q.z < 0 || q.z >= icd.z) sgn = -sgn;
+            }
+            uint3 qc = uint3(clamp(q, int3(0), icd - 1));
+            if (cSol.read(qc).x > 0.5f) continue;
+            float wt = (dx ? f.x : 1.0f - f.x) * (dy ? f.y : 1.0f - f.y) * (dz ? f.z : 1.0f - f.z);
+            corr += wt * sgn * cP.read(qc).x;
+            wsum += wt;
+        }
+        corr = (wsum > 0.0f) ? (corr / wsum) : 0.0f;
+    }
     dst.write(float4(fP.read(i).x + corr, 0, 0, 0), i);
 }
 

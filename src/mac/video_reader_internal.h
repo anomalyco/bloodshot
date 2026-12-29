@@ -1,5 +1,6 @@
 #pragma once
 #import <AVFoundation/AVFoundation.h>
+#import <Metal/Metal.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <os/lock.h>
 #include <stdatomic.h>
@@ -54,17 +55,23 @@ __attribute__((visibility("hidden")))
     AVSampleBufferGenerator *generator;
     AVSampleBufferRequest *request;
     VTDecompressionSessionRef decoder;
+    CMVideoFormatDescriptionRef format;
+    OSType decode_format;
+    id<MTLTexture> deep_tex;
+    uint32_t deep_index, deep_orientation, deep_flags;
     uint32_t position, run_start, next, last;
     BsVideoImage images[BS_VIDEO_WINDOW];
     uint32_t used;
     atomic_int decode_error;
     bool failed;
-    bool has_alpha, premultiplied, has_inter, gbr_444;
+    bool has_alpha, premultiplied, has_inter, gbr_444, deep_capable, linear_transfer;
 }
 @end
 
 // --- video_reader_index_mac.m
 bool bs_video_fail(const char *message);
 bool bs_video_status(const char *what, OSStatus status);
+OSStatus bs_video_create_decoder(BsVideoReader *r, OSType pixel_format,
+                                 VTDecompressionOutputCallback output_cb, VTDecompressionSessionRef *out);
 bool bs_video_open(BsVideoReader *r, const uint8_t *path, uint64_t len, uint64_t *meta,
                    bool probe, VTDecompressionOutputCallback output_cb);

@@ -31,6 +31,7 @@
         VTPixelRotationSessionInvalidate(rotation);
         CFRelease(rotation);
     }
+    if (format) CFRelease(format);
     free(frames);
 }
 @end
@@ -73,8 +74,9 @@ BLOODSHOT_EXPORT void bloodshot_video_preview_cache(uint32_t enabled) {
 static size_t video_surface_bytes(CVPixelBufferRef pixels) {
     IOSurfaceRef surface = CVPixelBufferGetIOSurface(pixels);
     size_t stride = CVPixelBufferGetBytesPerRow(pixels), height = CVPixelBufferGetHeight(pixels);
+    size_t bpp = CVPixelBufferGetPixelFormatType(pixels) == kCVPixelFormatType_64RGBALE ? 8u : 4u;
     if (!surface || !height || !stride || stride > BS_BACK_BYTES / height ||
-        CVPixelBufferGetWidth(pixels) > stride / 4) return SIZE_MAX;
+        CVPixelBufferGetWidth(pixels) > stride / bpp) return SIZE_MAX;
     size_t bytes = IOSurfaceGetAllocSize(surface);
     if (!bytes) return SIZE_MAX;
     bytes = MAX(bytes, MAX(stride * height, CVPixelBufferGetDataSize(pixels)));
@@ -345,6 +347,46 @@ static bool copy_bgra(BsVideoReader *r, CVPixelBufferRef pixels, uint8_t *out) {
     return src || bs_video_fail("decoded video has no pixels");
 }
 
+// Switch a >8-bit reader between 32BGRA (8-bit canvases and frame_bgra) and 64RGBALE
+// (active deep canvas). 8-bit sources and 8-bit-only callers never recreate the session.
+static bool video_set_deep(BsVideoReader *r, uint64_t handle, bool want_deep) {
+    if (r->take || r->gbr_444 || !r->format) return true;
+    OSType target = (want_deep && r->deep_capable) ? kCVPixelFormatType_64RGBALE : kCVPixelFormatType_32BGRA;
+    if (r->decode_format == target) return true;
+    VTDecompressionSessionRef next = NULL;
+    OSStatus status = bs_video_create_decoder(r, target, video_output, &next);
+    if (status) {
+        if (target == kCVPixelFormatType_64RGBALE) {
+            r->deep_capable = false;
+            return true;
+        }
+        return bs_video_status("could not create video decoder", status);
+    }
+    if (r->decoder) {
+        VTDecompressionSessionInvalidate(r->decoder);
+        CFRelease(r->decoder);
+    }
+    r->decoder = next;
+    for (uint32_t i = 0; i < r->used; ++i) CVPixelBufferRelease(r->images[i].pixels);
+    r->used = 0;
+    CVPixelBufferRelease(r->rotated);
+    r->rotated = NULL;
+    CVPixelBufferPoolRelease(r->pool);
+    r->pool = NULL;
+    if (r->rotation) {
+        VTPixelRotationSessionInvalidate(r->rotation);
+        CFRelease(r->rotation);
+        r->rotation = NULL;
+    }
+    r->deep_tex = nil;
+    r->run_start = r->next = 0;
+    r->last = UINT32_MAX;
+    atomic_store(&r->decode_error, noErr);
+    r->decode_format = target;
+    video_forget(handle);
+    return true;
+}
+
 // Look up under the table lock, then retain and serialize only this source during decode.
 static pthread_mutex_t g_video_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct {
@@ -425,6 +467,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_video_frame_bgra_slice(uint64_t handle, uint
         @synchronized (r) {
             if (r->failed) return bs_video_fail("video decoder previously failed");
             @try {
+                if (!video_set_deep(r, handle, false)) return 0;
                 uint32_t index = frame_at(r, t_ns);
                 CVPixelBufferRef pixels = video_pixels(r, index, NULL);
                 if (pixels) return copy_bgra(r, pixels, out) ? index + 1 : 0;
@@ -467,8 +510,9 @@ static bool video_rotation_open(BsVideoReader *r) {
         CFRelease(session);
         return bs_video_status("could not configure video rotation or reflection", status);
     }
+    OSType fmt = r->decode_format == kCVPixelFormatType_64RGBALE ? kCVPixelFormatType_64RGBALE : kCVPixelFormatType_32BGRA;
     NSDictionary *attrs = @{
-        (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (NSString *)kCVPixelBufferPixelFormatTypeKey: @(fmt),
         (NSString *)kCVPixelBufferWidthKey: @(r->display_width),
         (NSString *)kCVPixelBufferHeightKey: @(r->display_height),
         (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
@@ -503,7 +547,8 @@ static CVPixelBufferRef video_plate_pixels(BsVideoReader *r, uint32_t index, uin
         r->failed = true;
         return NULL;
     }
-    if (CVPixelBufferGetPixelFormatType(pixels) != kCVPixelFormatType_32BGRA ||
+    OSType expected = r->decode_format == kCVPixelFormatType_64RGBALE ? kCVPixelFormatType_64RGBALE : kCVPixelFormatType_32BGRA;
+    if (CVPixelBufferGetPixelFormatType(pixels) != expected ||
         CVPixelBufferGetWidth(pixels) != r->width || CVPixelBufferGetHeight(pixels) != r->height) {
         bs_video_fail("unexpected video pixel format or dimensions");
         return NULL;
@@ -537,6 +582,36 @@ static CVPixelBufferRef video_plate_pixels(BsVideoReader *r, uint32_t index, uin
     return dst;
 }
 
+static bool video_bind_deep(BsVideoReader *r, CVPixelBufferRef pixels, uint32_t index, uint32_t orientation,
+                            uint32_t flags, uint64_t ui_host, uint64_t target_4x, uint64_t slot) {
+    if (!slot || slot > UI_MAX_EXTERNAL)
+        return bs_video_fail("could not bind video IOSurface to Metal image slot");
+    uint32_t lin_flags = 0;
+    if (r->has_alpha) lin_flags |= BS_FILM_VIDEO_ALPHA;
+    if (flags & UI_EXT_PREMULTIPLIED) lin_flags |= BS_FILM_VIDEO_PREMUL;
+    CFTypeRef tf = CVBufferCopyAttachment(pixels, kCVImageBufferTransferFunctionKey, NULL);
+    bool linear = tf ? CFEqual(tf, kCVImageBufferTransferFunction_Linear) : r->linear_transfer;
+    if (tf) CFRelease(tf);
+    if (linear) lin_flags |= BS_FILM_VIDEO_LINEAR;
+    id<MTLTexture> tex = r->deep_tex;
+    if (!tex || r->deep_index != index || r->deep_orientation != orientation || r->deep_flags != lin_flags) {
+        char err[BS_ERR_CAP] = {0};
+        tex = bs_film_video_linearize(pixels, lin_flags, err, sizeof(err));
+        if (!tex) return bs_video_fail(err[0] ? err : "failed linearizing deep video frame");
+        r->deep_tex = tex;
+        r->deep_index = index;
+        r->deep_orientation = orientation;
+        r->deep_flags = lin_flags;
+    }
+    bool bound = target_4x
+        ? bs_canvas_4x_bind_texture(target_4x, slot, tex, UI_EXT_PREMULTIPLIED)
+        : blood_mac_set_external_texture(ui_host, slot, ExternalSource_MetalTexture,
+                                         (uintptr_t)(__bridge void *)tex, UI_EXT_PREMULTIPLIED);
+    if (!bound) return bs_video_fail("could not bind video IOSurface to Metal image slot");
+    bs_film_video_set_bound((uint32_t)slot, tex);
+    return true;
+}
+
 // The UI host wraps the pixel buffer's IOSurface in an sRGB Metal texture, retaining both
 // through the command buffer's lifetime. No pixel lock, CPU copy or raw pointer in Blood.
 BLOODSHOT_EXPORT uint64_t bloodshot_video_bind(
@@ -548,6 +623,11 @@ BLOODSHOT_EXPORT uint64_t bloodshot_video_bind(
         @synchronized (r) {
             if (r->failed) return bs_video_fail("video decoder previously failed");
             @try {
+                const bool deep_canvas = bs_canvas_deep_active();
+                if (!video_set_deep(r, handle, deep_canvas)) {
+                    video_forget(handle);
+                    return 0;
+                }
                 uint32_t flags = 0;
                 uint32_t index = frame_at(r, t_ns);
                 BsVideoBackstep *back = r->take ? NULL : video_back_step(r, handle, index);
@@ -556,6 +636,9 @@ BLOODSHOT_EXPORT uint64_t bloodshot_video_bind(
                     video_forget(handle);
                     return 0;
                 }
+                if (CVPixelBufferGetPixelFormatType(pixels) == kCVPixelFormatType_64RGBALE)
+                    return video_bind_deep(r, pixels, index, orientation, flags, ui_host, target_4x, slot) ? 1 : 0;
+                if (deep_canvas && slot && slot <= UI_MAX_EXTERNAL) bs_film_video_set_bound((uint32_t)slot, nil);
                 // Handles can overlap numerically. Never retry in the other registry.
                 bool bound = target_4x
                     ? bs_canvas_4x_bind_video(target_4x, slot, pixels, flags)

@@ -338,6 +338,48 @@ static bool video_is_h264_gbr8(CMVideoFormatDescriptionRef format) {
     return saw_sps;
 }
 
+// True when a track carries more than 8 bits per component and should decode to
+// 16-bit 64RGBALE when bound onto a deep (float) canvas.
+static bool video_is_deep(CMVideoFormatDescriptionRef format) {
+    CFPropertyListRef bpc_ref = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_BitsPerComponent);
+    if (bpc_ref && CFGetTypeID(bpc_ref) == CFNumberGetTypeID()) {
+        int bpc = 0;
+        if (CFNumberGetValue((CFNumberRef)bpc_ref, kCFNumberIntType, &bpc) && bpc > 0)
+            return bpc > 8;
+    }
+    // QuickTime reserves depths 33..40 for 1..8-bit grayscale; 48+ is 16-bit RGB/RGBA.
+    CFPropertyListRef depth_ref = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_Depth);
+    if (depth_ref && CFGetTypeID(depth_ref) == CFNumberGetTypeID()) {
+        int depth = 0;
+        if (CFNumberGetValue((CFNumberRef)depth_ref, kCFNumberIntType, &depth) && depth >= 48)
+            return true;
+    }
+    switch (CMFormatDescriptionGetMediaSubType(format)) {
+    case kCMVideoCodecType_AppleProRes4444:
+    case kCMVideoCodecType_AppleProRes4444XQ:
+    case kCMVideoCodecType_AppleProRes422HQ:
+    case kCMVideoCodecType_AppleProRes422:
+    case kCMVideoCodecType_AppleProRes422LT:
+    case kCMVideoCodecType_AppleProRes422Proxy:
+        return true;
+    default:
+        return false;
+    }
+}
+
+OSStatus bs_video_create_decoder(BsVideoReader *r, OSType pixel_format,
+                                 VTDecompressionOutputCallback output_cb, VTDecompressionSessionRef *out) {
+    NSDictionary *spec = @{ (NSString *)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES };
+    NSDictionary *output = @{
+        (NSString *)kCVPixelBufferPixelFormatTypeKey: @(pixel_format),
+        (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        (NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
+    };
+    VTDecompressionOutputCallbackRecord callback = { output_cb, (__bridge void *)r };
+    return VTDecompressionSessionCreate(NULL, r->format, (__bridge CFDictionaryRef)spec,
+                                        (__bridge CFDictionaryRef)output, &callback, out);
+}
+
 bool bs_video_open(BsVideoReader *r, const uint8_t *path, uint64_t len, uint64_t *meta,
                    bool probe, VTDecompressionOutputCallback output_cb) {
     if (!path || !len || len > UINT32_MAX || memchr(path, 0, len))
@@ -406,17 +448,13 @@ bool bs_video_open(BsVideoReader *r, const uint8_t *path, uint64_t len, uint64_t
         CVReturn pool_status = CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)bgra_attrs, &r->gbr_pool);
         if (pool_status) return bs_video_status("could not create RGB video buffer pool", pool_status);
     }
-    OSType decode_format = r->gbr_444 ? kCVPixelFormatType_444YpCbCr8BiPlanarFullRange : kCVPixelFormatType_32BGRA;
-    NSDictionary *spec = @{ (NSString *)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES };
-    NSDictionary *output = @{
-        (NSString *)kCVPixelBufferPixelFormatTypeKey: @(decode_format),
-        (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
-        (NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
-    };
+    r->format = (CMVideoFormatDescriptionRef)CFRetain(format);
+    r->deep_capable = !r->gbr_444 && video_is_deep(format);
+    CFPropertyListRef tf = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_TransferFunction);
+    r->linear_transfer = tf && CFEqual(tf, kCMFormatDescriptionTransferFunction_Linear);
+    r->decode_format = r->gbr_444 ? kCVPixelFormatType_444YpCbCr8BiPlanarFullRange : kCVPixelFormatType_32BGRA;
     atomic_init(&r->decode_error, noErr);
-    VTDecompressionOutputCallbackRecord callback = { output_cb, (__bridge void *)r };
-    OSStatus status = VTDecompressionSessionCreate(NULL, format, (__bridge CFDictionaryRef)spec,
-        (__bridge CFDictionaryRef)output, &callback, &r->decoder);
+    OSStatus status = bs_video_create_decoder(r, r->decode_format, output_cb, &r->decoder);
     if (status) return bs_video_status("could not create video decoder", status);
     meta[0] = r->width;
     meta[1] = r->height;
