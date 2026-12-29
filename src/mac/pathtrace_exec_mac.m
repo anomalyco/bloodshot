@@ -47,39 +47,6 @@ BLOODSHOT_EXPORT void bloodshot_pathtrace_region(uint32_t x, uint32_t y, uint32_
 }
 BsTraceRegion bs_trace_region(void) { return g_traceRegion; }
 
-static BsTraceRegion resolve_trace_roi(const BsTrace *frame, uint32_t w, uint32_t h,
-                                       bool temporal, bool oidn, unsigned passes,
-                                       bool bilateral, bool *outCropped) {
-    const BsTraceRegion full = { 0u, 0u, w, h };
-    *outCropped = false;
-    const uint32_t scale = frame->detail2x ? 2u : 1u;
-    if (temporal || frame->viewerBatch || g_traceRegion.w == 0u || g_traceRegion.h == 0u ||
-        g_traceRegion.x >= w/scale || g_traceRegion.y >= h/scale)
-        return full;
-    const uint32_t cx = g_traceRegion.x * scale, cy = g_traceRegion.y * scale;
-    const uint32_t cw = MIN(g_traceRegion.w, (w - cx)/scale) * scale;
-    const uint32_t ch = MIN(g_traceRegion.h, (h - cy)/scale) * scale;
-    if (cx == 0u && cy == 0u && cw == w && ch == h) return full;
-    const float *c = frame->camera;
-    const bool adaptive = c[BS_CAM_ADAPTIVE_ERROR] > 0.0f && c[BS_CAM_MIN_SPP] < c[BS_CAM_SPP];
-    uint32_t halo = 0u;
-    if (oidn) halo = MAX(halo, 16u);
-    if (passes > 0u && !oidn) {
-        const uint32_t rad = frame->studioMIS ? 4u : 2u;
-        const uint32_t ah = MIN(128u, rad * ((1u << MIN(passes, 6u)) - 1u));
-        halo = MAX(halo, frame->coverageFilter > 0.0f ? MAX(ah, 4u) : ah);
-    }
-    if (frame->postHalo > 0u) halo = MAX(halo, frame->postHalo * scale);
-    if (bilateral) halo = MAX(halo, 8u);
-    if (adaptive) halo += 2u; // 3x3 dilation in adapt_step (also protects denoiser halo edge)
-    const uint32_t x0 = cx > halo ? cx - halo : 0u;
-    const uint32_t y0 = cy > halo ? cy - halo : 0u;
-    const uint32_t x1 = (uint32_t)MIN((uint64_t)w, (uint64_t)cx + cw + halo);
-    const uint32_t y1 = (uint32_t)MIN((uint64_t)h, (uint64_t)cy + ch + halo);
-    if (x0 == 0u && y0 == 0u && x1 == w && y1 == h) return full;
-    *outCropped = true;
-    return (BsTraceRegion){ x0, y0, x1 - x0, y1 - y0 };
-}
 
 static inline bool error(char *err, size_t cap, const char *msg) { return bs_trace_err(err, cap, msg); }
 
@@ -181,6 +148,46 @@ BLOODSHOT_EXPORT uint32_t bloodshot_viewer_slice(uint32_t enabled) {
 #include "pathtrace_strips.h"
 #include "pathtrace_bands.h"
 static_assert(EmptyPrefixBytes >= AdaptStateBytes, "empty prefix placeholder must fit AdaptState");
+
+static BsTraceRegion resolve_trace_roi(const BsTrace *frame, uint32_t w, uint32_t h,
+                                       bool temporal, bool oidn, unsigned passes,
+                                       bool bilateral, bool *outCropped) {
+    const BsTraceRegion full = { 0u, 0u, w, h };
+    *outCropped = false;
+    const uint32_t scale = frame->detail2x ? 2u : 1u;
+    if (temporal || frame->viewerBatch || g_traceRegion.w == 0u || g_traceRegion.h == 0u ||
+        g_traceRegion.x >= w/scale || g_traceRegion.y >= h/scale)
+        return full;
+    const uint32_t cx = g_traceRegion.x * scale, cy = g_traceRegion.y * scale;
+    const uint32_t cw = MIN(g_traceRegion.w, (w - cx)/scale) * scale;
+    const uint32_t ch = MIN(g_traceRegion.h, (h - cy)/scale) * scale;
+    if (cx == 0u && cy == 0u && cw == w && ch == h) return full;
+    const float *c = frame->camera;
+    const bool adaptive = c[BS_CAM_ADAPTIVE_ERROR] > 0.0f && c[BS_CAM_MIN_SPP] < c[BS_CAM_SPP];
+    uint32_t halo = 0u;
+    if (oidn) halo = MAX(halo, 16u);
+    if (passes > 0u && !oidn) {
+        const uint32_t rad = frame->studioMIS ? 4u : 2u;
+        const uint32_t ah = MIN(128u, rad * ((1u << MIN(passes, 6u)) - 1u));
+        halo = MAX(halo, frame->coverageFilter > 0.0f ? MAX(ah, 4u) : ah);
+    }
+    if (frame->postHalo > 0u) halo = MAX(halo, frame->postHalo * scale);
+    if (bilateral) halo = MAX(halo, 8u);
+    if (adaptive && bs_trace_lanes(frame) == 4u && c[BS_CAM_HISTORY_COUNT] == 0.0f) {
+        // Each non-final adapt_step 3x3 window can propagate a crop-edge decision 1 px inward.
+        uint32_t ws[AdaptMaxWaves], we[AdaptMaxWaves];
+        const uint32_t nw = adapt_build_waves((uint32_t)c[BS_CAM_SPP], (uint32_t)c[BS_CAM_MIN_SPP], ws, we);
+        if (nw > 1u) halo += nw - 1u;
+    }
+    if (frame->detail2x && (halo & 1u)) ++halo;
+    const uint32_t x0 = cx > halo ? cx - halo : 0u;
+    const uint32_t y0 = cy > halo ? cy - halo : 0u;
+    const uint32_t x1 = (uint32_t)MIN((uint64_t)w, (uint64_t)cx + cw + halo);
+    const uint32_t y1 = (uint32_t)MIN((uint64_t)h, (uint64_t)cy + ch + halo);
+    if (x0 == 0u && y0 == 0u && x1 == w && y1 == h) return full;
+    *outCropped = true;
+    return (BsTraceRegion){ x0, y0, x1 - x0, y1 - y0 };
+}
 
 // Each group is exactly one Apple SIMD group. Reuse allocation, never
 // history: iteration zero does not read the preceding exposure.

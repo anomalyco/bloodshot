@@ -237,7 +237,7 @@ typedef struct {
 } BsStripGrid;
 
 static BsStripGrid trace_strip_dims(id<MTLDevice> dev, const BsTrace *frame, bool volume,
-                                    unsigned lanes, uint32_t rw) {
+                                    unsigned lanes, uint32_t rw, uint32_t fullW) {
     const float *c = frame->camera;
     BsStripGrid g = {0};
     uint64_t rays = volume ? (uint64_t)c[BS_CAM_AIR_STEPS] * MAX(1u,(uint32_t)c[BS_CAM_GPU_LIGHT_COUNT])
@@ -258,8 +258,9 @@ static BsStripGrid trace_strip_dims(id<MTLDevice> dev, const BsTrace *frame, boo
     if (!volume && g.hardwareRT && pixels > MaxHwStripPixels) pixels = MaxHwStripPixels;
     if (g.adaptWave && g.numWaves > 1u && pixels > AdaptMaxPixels) pixels = AdaptMaxPixels;
     if (frame->viewerBatch && viewerInterruptible) pixels = MIN(pixels, 256u << 10);
-    g.cols = pixels >= rw ? rw : ((uint32_t)MAX(32ull, pixels) & ~31u);
-    g.rows = (uint32_t)MAX(1ull, pixels / MAX(1u, rw));
+    const uint32_t gw = (g.adaptWave && g.numWaves > 1u) ? fullW : rw;
+    g.cols = pixels >= gw ? gw : ((uint32_t)MAX(32ull, pixels) & ~31u);
+    g.rows = (uint32_t)MAX(1ull, pixels / MAX(1u, gw));
     if (g.rows >= 8u) g.rows &= ~7u;
     return g;
 }
@@ -391,14 +392,17 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
         }
     }
     const bool cropped = rx > 0u || ry > 0u || rw < w || rh < h;
-    const BsStripGrid sg = trace_strip_dims(cb.device, frame, volume, lanes, rw);
+    const BsStripGrid sg = trace_strip_dims(cb.device, frame, volume, lanes, rw, w);
     const bool adaptWave = sg.adaptWave;
     const uint32_t numWaves = sg.numWaves, cols = sg.cols, rows = sg.rows;
     const uint32_t *waveStart = sg.waveStart, *waveEnd = sg.waveEnd;
     const uint64_t adaptCbCap = sg.hardwareRT ? MIN(sg.budget, (uint64_t)AdaptCbRays) : sg.budget;
     const bool interruptible = frame->viewerBatch && viewerInterruptible;
     if (!volume && !adaptWave && g_strips.adaptCap > 0) adapt_release_scratch();
-    const bool tiled = cols<rw || rows<rh;
+    // Multi-wave adapt_step clamps its 3x3 window to each tile; align crop splits to (0, 0).
+    const bool alignGrid = adaptWave && numWaves > 1u;
+    const bool tiled = (alignGrid ? cols - (rx % cols) : cols) < rw ||
+                       (alignGrid ? rows - (ry % rows) : rows) < rh;
     const char *syncEnv = getenv("BLOODSHOT_SYNC_STRIPS");
     auto traceExtra = frame->extra;
     static_assert(sizeof(traceExtra) == 128, "TraceExtra ABI");
@@ -431,8 +435,10 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
     MTLRegion ringTile[StripRing] = {};
     NSUInteger head = 0, pending = 0;
     bool didSplitAdapt = false;
-    for (uint32_t y=ry;y<ry+rh;y+=rows)
-        for (uint32_t x=rx;x<rx+rw;x+=cols) {
+    for (uint32_t y = ry, ny; y < ry + rh; y = ny) {
+        ny = y + MIN(alignGrid ? rows - (y % rows) : rows, ry + rh - y);
+        for (uint32_t x = rx, nx; x < rx + rw; x = nx) {
+        nx = x + MIN(alignGrid ? cols - (x % cols) : cols, rx + rw - x);
         if (tiled && pending==depth) {
             id<MTLCommandBuffer> doneCb = ringCb[head];
             MTLRegion doneTile = ringTile[head];
@@ -459,7 +465,7 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
         }
         const NSUInteger slot = (head+pending)%depth;
         const NSUInteger markSlot = tiled ? slot : (StripRing + singleIdx);
-        MTLRegion tile = MTLRegionMake2D(x-origin.x,y-origin.y,MIN(cols,rx+rw-x),MIN(rows,ry+rh-y));
+        MTLRegion tile = MTLRegionMake2D(x-origin.x,y-origin.y,nx-x,ny-y);
         if (!strip_mark(cb,dst,tile,markSlot,false,err,cap)) goto fail;
         id<MTLComputeCommandEncoder> ce = open_trace_encoder(
             cb, what, pipeline, program, tree, frame, &traceExtra, dst, backdrop,
@@ -608,6 +614,7 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
                 prevSubCb = nil;
                 if (!bs_metal_wait(waitCb, "Scene3D adaptive slice", err, cap)) goto fail;
             }
+        }
         }
     }
     const MTLRegion fullTile = MTLRegionMake2D(rx - origin.x, ry - origin.y, rw, rh);
