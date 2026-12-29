@@ -1,0 +1,630 @@
+/// Exact `orient3d` + SoS intersection-contour extraction, global intersection
+/// analysis (GIA) + contour-minimization cloth untangling, and closing-jaw pinch
+/// detection in pure `f64`.
+///
+/// All items are `priv` in `namespace bloodshot`. Broadphase reuses `ContactBvh`;
+/// narrowphase uses `orient3d_sos` and `triangles_cross_sos`. Warm calls perform
+/// zero heap allocations via caller-owned `TangleScratch` and in-place heapsort,
+/// and are 100% deterministic.
+///
+/// References: Baraff, Witkin & Kass (2003), "Untangling Cloth", ACM TOG;
+/// Volino & Magnenat-Thalmann (2006), "Resolving Surface Collisions through
+/// Intersection Contour Minimization", ACM TOG.
+///
+/// Attribution (MIT License elected from dual `MIT OR Apache-2.0`):
+/// Cut representation, grazing-angle damping (`calm`), exact endpoint derivative
+/// (`pull`), and alternating-projection pinch feasibility are adapted from
+/// `voyager-so/physika` `cloth/src/tangle.h` and `cloth/src/solver.cpp`
+/// (commit `8afe8689e6494778b46c5f6d72001c03178362d1`),
+/// Copyright (c) 2026 Nullframe, Inc.
+namespace bloodshot
+
+priv const TANGLE_CALM_CAP: f64 = 30.0
+priv const TANGLE_COPLANAR_REL: f64 = 1.0e-15
+priv const TANGLE_NORM_EPS: f64 = 1.0e-15
+priv const TANGLE_CONTOUR_BLEND: f64 = 0.25
+priv const TANGLE_PINCH_ITERS: u32 = 50u32
+
+/// Endpoint of a triangle-triangle intersection segment: edge `(verts[0], verts[1])`
+/// piercing triangle `(verts[2..5])`, or shared corner `verts[0]` when `is_shared`.
+/// In pair mode, mesh A uses IDs `0..na` and mesh B uses `na..na + nb`.
+priv struct TangleCut {
+    priv verts: [u32; 5], priv weights: [f64; 5],
+    priv point: space3d.Vec3, priv edge_vec: space3d.Vec3, priv scaled_normal: space3d.Vec3,
+    priv is_shared: bool, priv edge_on_b: bool,
+}
+
+/// Intersection-contour segment shared by two crossing triangles `(tri_a, tri_b)`.
+priv struct TangleSegment { priv tri_a: u32, priv tri_b: u32, priv c0: TangleCut, priv c1: TangleCut, priv length: f64 }
+
+/// Solver parameters for `tangle_resolve_self` and `tangle_resolve_pair`.
+@derive(Copy)
+priv struct TangleConfig { priv max_iters: u32, priv clearance: f64, priv max_step: f64, priv step_gain: f64 }
+
+/// Summary returned by `tangle_resolve_self` and `tangle_resolve_pair`.
+@derive(Copy)
+priv struct TangleReport { priv initial_crossings: u64, priv final_crossings: u64, priv iters: u32, priv max_disp: f64 }
+
+/// One kinematic/solid contact constraint acting on a cloth vertex.
+@derive(Copy)
+priv struct PinchContact { priv vert: u32, priv normal: space3d.Vec3, priv gap: f64, priv body_id: u32 }
+
+/// Per-vertex closing-jaw pinch diagnosis.
+priv struct PinchState {
+    priv pinched: bool, priv min_dot: f64, priv worst_overlap: f64,
+    priv normal_a: space3d.Vec3, priv normal_b: space3d.Vec3,
+    priv contact_a: u32, priv contact_b: u32,
+}
+
+@derive(Copy)
+priv struct TangleRegion {
+    priv count: u32, priv pinned: u32, priv free: u32, priv boundary: u32,
+    priv esc_sum: space3d.Vec3, priv esc_cnt: u32,
+}
+
+/// Reusable, caller-owned scratch storage for zero-warm-alloc untangling.
+priv struct TangleScratch {
+    priv bvh_a: ContactBvh, priv bvh_b: ContactBvh,
+    priv stack: Vec<ContactPair>, priv pairs: Vec<ContactPair>,
+    priv segments: Vec<TangleSegment>, priv pierced_edges: Vec<u64>, priv edge_keys: Vec<u64>,
+    priv is_boundary: Vec<bool>, priv parent: Vec<u32>, priv regions: Vec<TangleRegion>,
+    priv disp_sum: Vec<space3d.Vec3>, priv disp_cnt: Vec<u32>, priv grad: Vec<space3d.Vec3>,
+}
+
+@inline
+priv fn tangle_normalize(v: space3d.Vec3) -> (space3d.Vec3, f64) {
+    let len = meshcol_norm(v)
+    if len > TANGLE_NORM_EPS && std.f64.is_finite(len) { (v.scaled(1.0 / len), len) } else { (meshcol_zero(), 0.0) }
+}
+
+@inline
+priv fn tangle_config(max_iters: u32, clearance: f64, max_step: f64) -> TangleConfig {
+    let cl = if std.f64.is_finite(clearance) && clearance > 0.0 { clearance } else { 1.0e-4 }
+    let ms = if std.f64.is_finite(max_step) && max_step > 0.0 { max_step } else { 0.0 }
+    TangleConfig { max_iters, clearance: cl, max_step: ms, step_gain: 1.0 }
+}
+
+@inline
+priv fn tangle_pinch_clear() -> PinchState {
+    let z = meshcol_zero()
+    PinchState { pinched: false, min_dot: 1.0, worst_overlap: 0.0, normal_a: z, normal_b: z, contact_a: 0u32, contact_b: 0u32 }
+}
+
+priv fn tangle_scratch_new() -> TangleScratch {
+    TangleScratch {
+        bvh_a: ContactBvh { nodes: [], boxes: [], leaf_count: 0 },
+        bvh_b: ContactBvh { nodes: [], boxes: [], leaf_count: 0 },
+        stack: [], pairs: [], segments: [], pierced_edges: [], edge_keys: [],
+        is_boundary: [], parent: [], regions: [], disp_sum: [], disp_cnt: [], grad: [],
+    }
+}
+
+/// Force a fresh BVH topology build on the next `tangle_resolve_*` call.
+priv fn tangle_scratch_reset_bvh(mut sc: TangleScratch) { sc.bvh_a.leaf_count = 0; sc.bvh_b.leaf_count = 0 }
+
+priv fn tangle_sift_u64(mut a: Vec<u64>, start: u64, end: u64) {
+    let root = start
+    while root * 2 + 1 < end {
+        let child = root * 2 + 1
+        let best = if a[root] < a[child] { child } else { root }
+        if child + 1 < end && a[best] < a[child + 1] { best = child + 1 }
+        if best == root { return }
+        let tmp = a[root]; a[root] = a[best]; a[best] = tmp
+        root = best
+    }
+}
+
+/// Deterministic, zero-allocation in-place heapsort for `Vec<u64>`.
+priv fn tangle_heapsort_u64(mut a: Vec<u64>) {
+    let n = a.len()
+    if n < 2 { return }
+    let start = n / 2
+    while start > 0 { start -= 1; tangle_sift_u64(mut a, start, n) }
+    let end = n
+    while end > 1 { end -= 1; let tmp = a[0]; a[0] = a[end]; a[end] = tmp; tangle_sift_u64(mut a, 0, end) }
+}
+
+@inline
+priv fn tangle_contains_u64(sorted: [u64], key: u64) -> bool {
+    let lo: u64 = 0; let hi = sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let v = sorted[mid]
+        if v == key { return true }
+        if v < key { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+@inline
+priv fn tangle_cut_dup(c: TangleCut) -> TangleCut {
+    TangleCut {
+        verts: c.verts, weights: c.weights, point: c.point, edge_vec: c.edge_vec,
+        scaled_normal: c.scaled_normal, is_shared: c.is_shared, edge_on_b: c.edge_on_b,
+    }
+}
+
+/// Grazing-angle damping factor in `(0, 1]` bounding `|dx_cut / dx_vert| <= 30`.
+@inline
+priv fn tangle_cut_calm(c: TangleCut) -> f64 {
+    if c.is_shared { return 1.0 }
+    let l = std.f64.sqrt(c.edge_vec.dot(c.edge_vec) * c.scaled_normal.dot(c.scaled_normal))
+    if !std.f64.is_finite(l) { 0.0 } else if l > TANGLE_CALM_CAP { TANGLE_CALM_CAP / l } else { 1.0 }
+}
+
+/// Exact derivative `d(b . c.point) / d(x_{c.verts[j]})` for `j in 0..5`.
+@inline
+priv fn tangle_cut_pull(c: TangleCut, j: u64, b: space3d.Vec3) -> space3d.Vec3 {
+    if c.is_shared { return if j == 0 { b } else { meshcol_zero() } }
+    let t = c.scaled_normal.scaled(c.edge_vec.dot(b))
+    if j < 2 { b.sub(t).scaled(c.weights[j]) } else { t.scaled(c.weights[j]) }
+}
+
+/// Exact SoS-perturbed segment `(p, ip)-(q, iq)` vs triangle `(a, ia), (b, ib), (c, ic)`.
+priv fn tangle_seg_tri_sos_pts(p: space3d.Vec3, q: space3d.Vec3, a: space3d.Vec3, b: space3d.Vec3, c: space3d.Vec3, ids: [u32; 5]) -> bool {
+    if !p.finite() || !q.finite() || !a.finite() || !b.finite() || !c.finite() { return false }
+    let sp = orient3d_sos(a, b, c, p, ids[2], ids[3], ids[4], ids[0])
+    let sq = orient3d_sos(a, b, c, q, ids[2], ids[3], ids[4], ids[1])
+    if sp == 0 || sq == 0 || sp == sq { return false }
+    let s0 = orient3d_sos(p, q, a, b, ids[0], ids[1], ids[2], ids[3])
+    if s0 == 0 { return false }
+    orient3d_sos(p, q, b, c, ids[0], ids[1], ids[3], ids[4]) == s0
+        && orient3d_sos(p, q, c, a, ids[0], ids[1], ids[4], ids[2]) == s0
+}
+
+/// Compute piercing point, barycentrics, and `n / (n . u)` for a certified crossing.
+/// For `o + s u = v e + w f`, `n = e x f`, `k = n . u`, `cr = o x u`:
+/// `v = -(f . cr) / k` and `w = (e . cr) / k`.
+priv fn tangle_make_cut(
+    p: space3d.Vec3, q_pt: space3d.Vec3, a: space3d.Vec3, b: space3d.Vec3, c: space3d.Vec3,
+    ids: [u32; 5], edge_on_b: bool,
+) -> TangleCut {
+    let u = q_pt.sub(p); let e = b.sub(a); let f = c.sub(a)
+    let n = e.cross(f); let o = p.sub(a); let k = n.dot(u)
+    if std.f64.abs(k) <= TANGLE_COPLANAR_REL * meshcol_norm(n) * meshcol_norm(u) || !std.f64.is_finite(k) {
+        let mid = p.add(u.scaled(0.5))
+        let cp = closest_point_tri(mid, a, b, c)
+        return TangleCut {
+            verts: ids, weights: [0.5, 0.5, cp.w1, cp.w2, cp.w3],
+            point: mid, edge_vec: u, scaled_normal: meshcol_zero(), is_shared: false, edge_on_b,
+        }
+    }
+    let inv_k = 1.0 / k
+    let s = std.f64.clamp(-n.dot(o) * inv_k, 0.0, 1.0)
+    let cr = o.cross(u)
+    let v = std.f64.clamp(-f.dot(cr) * inv_k, 0.0, 1.0)
+    let w = std.f64.clamp(e.dot(cr) * inv_k, 0.0, 1.0 - v)
+    TangleCut {
+        verts: ids, weights: [1.0 - s, s, 1.0 - v - w, v, w],
+        point: p.add(u.scaled(s)), edge_vec: u, scaled_normal: n.scaled(inv_k),
+        is_shared: false, edge_on_b,
+    }
+}
+
+/// Extract the exact SoS intersection segment between two disjoint-ID triangles.
+priv fn tangle_cut_pair_tris(
+    pos_a: [space3d.Vec3], ta: ContactTri, pos_b: [space3d.Vec3], tb: ContactTri,
+    off_b: u32, tri_a_idx: u32, tri_b_idx: u32,
+) -> Option<TangleSegment> {
+    if !meshcol_tri_valid(ta, pos_a.len()) || !meshcol_tri_valid(tb, pos_b.len()) { return .None }
+    let pa: [space3d.Vec3; 3] = [pos_a[ta.a.to_u64()], pos_a[ta.b.to_u64()], pos_a[ta.c.to_u64()]]
+    let pb: [space3d.Vec3; 3] = [pos_b[tb.a.to_u64()], pos_b[tb.b.to_u64()], pos_b[tb.c.to_u64()]]
+    let ia: [u32; 3] = [ta.a, ta.b, ta.c]
+    let ib: [u32; 3] = [tb.a + off_b, tb.b + off_b, tb.c + off_b]
+    let c0: Option<TangleCut> = .None; let c1: Option<TangleCut> = .None
+    let found: u64 = 0
+    for side in 0..2u64 {
+        let on_b = side == 1
+        let ep = if on_b { pb } else { pa }; let ei = if on_b { ib } else { ia }
+        let tp = if on_b { pa } else { pb }; let ti = if on_b { ia } else { ib }
+        for j in 0..3u64 {
+            if found >= 2 { break }
+            let k = (j + 1) % 3
+            let (e0, e1) = if ei[j] < ei[k] { (j, k) } else { (k, j) }
+            let ids: [u32; 5] = [ei[e0], ei[e1], ti[0], ti[1], ti[2]]
+            if tangle_seg_tri_sos_pts(ep[e0], ep[e1], tp[0], tp[1], tp[2], ids) {
+                let cut = tangle_make_cut(ep[e0], ep[e1], tp[0], tp[1], tp[2], ids, on_b)
+                if found == 0 { c0 = .Some(move cut) } else { c1 = .Some(move cut) }
+                found += 1
+            }
+        }
+    }
+    let .Some(first) = move c0 else { return .None }
+    let (second, len) = match move c1 {
+        .Some(s) => { let l = meshcol_norm(s.point.sub(first.point)); (move s, l) }
+        .None => (tangle_cut_dup(first), 0.0f64)
+    }
+    .Some(TangleSegment { tri_a: tri_a_idx, tri_b: tri_b_idx, c0: move first, c1: move second, length: len })
+}
+
+priv fn tangle_sync_bvh(mut tree: ContactBvh, pos: [space3d.Vec3], tris: [ContactTri]) {
+    if tree.leaf_count == tris.len() && (!tris.is_empty() || tree.nodes.is_empty()) { bvh_refit_tris(mut tree, pos, tris, 0.0) }
+    else { tree = bvh_build_tris(pos, tris, 0.0) }
+}
+
+/// Extract all non-adjacent self-intersection contour segments into `sc.segments`.
+priv fn tangle_extract_self(pos: [space3d.Vec3], tris: [ContactTri], mut sc: TangleScratch) -> u64 {
+    sc.segments.clear()
+    if pos.is_empty() || tris.len() < 2 { return 0 }
+    tangle_sync_bvh(mut sc.bvh_a, pos, tris)
+    bvh_query_self_tris(sc.bvh_a, tris, mut sc.stack, mut sc.pairs)
+    for i in 0..sc.pairs.len() {
+        let pr = sc.pairs[i]
+        let ta = tris[pr.a.to_u64()]; let tb = tris[pr.b.to_u64()]
+        if !triangles_cross_sos(pos, ta, tb) { continue }
+        let .Some(seg) = tangle_cut_pair_tris(pos, ta, pos, tb, 0u32, pr.a, pr.b) else { continue }
+        sc.segments.push(move seg)
+    }
+    sc.segments.len()
+}
+
+/// Extract all mesh-A vs mesh-B intersection contour segments into `sc.segments`.
+priv fn tangle_extract_pair(pos_a: [space3d.Vec3], tris_a: [ContactTri], pos_b: [space3d.Vec3], tris_b: [ContactTri], mut sc: TangleScratch) -> u64 {
+    sc.segments.clear()
+    if pos_a.is_empty() || pos_b.is_empty() || tris_a.is_empty() || tris_b.is_empty() { return 0 }
+    tangle_sync_bvh(mut sc.bvh_a, pos_a, tris_a)
+    tangle_sync_bvh(mut sc.bvh_b, pos_b, tris_b)
+    bvh_query_pair(sc.bvh_a, sc.bvh_b, mut sc.stack, mut sc.pairs)
+    let off_b = pos_a.len().to_u32()
+    for i in 0..sc.pairs.len() {
+        let pr = sc.pairs[i]
+        let .Some(seg) = tangle_cut_pair_tris(pos_a, tris_a[pr.a.to_u64()], pos_b, tris_b[pr.b.to_u64()], off_b, pr.a, pr.b) else { continue }
+        sc.segments.push(move seg)
+    }
+    sc.segments.len()
+}
+
+/// Accumulate the Volino & Magnenat-Thalmann (2006) contour-length gradient
+/// `grad(sum |c1 - c0|)` into `grad` (cleared to `total_verts`).
+priv fn tangle_contour_gradient(segments: [TangleSegment], total_verts: u64, mut grad: Vec<space3d.Vec3>) {
+    grad.clear(); let z = meshcol_zero(); for _ in 0..total_verts { grad.push(z) }
+    for i in 0..segments.len() {
+        let (dir, len) = tangle_normalize(segments[i].c1.point.sub(segments[i].c0.point))
+        if !(len > 0.0) { continue }
+        let calm = std.f64.min(tangle_cut_calm(segments[i].c0), tangle_cut_calm(segments[i].c1))
+        if !(calm > 0.0) { continue }
+        let b = dir.scaled(calm)
+        for j in 0..5u64 {
+            let v1 = segments[i].c1.verts[j].to_u64(); let v0 = segments[i].c0.verts[j].to_u64()
+            if v1 < total_verts { grad[v1] = grad[v1].add(tangle_cut_pull(segments[i].c1, j, b)) }
+            if v0 < total_verts { grad[v0] = grad[v0].sub(tangle_cut_pull(segments[i].c0, j, b)) }
+        }
+    }
+}
+
+priv fn tangle_push_tri_edges(tris: [ContactTri], n_local: u64, off: u32, mut keys: Vec<u64>) {
+    for i in 0..tris.len() {
+        let t = tris[i]
+        if !meshcol_tri_valid(t, n_local) { continue }
+        keys.push(meshcol_edge_key(t.a + off, t.b + off))
+        keys.push(meshcol_edge_key(t.b + off, t.c + off))
+        keys.push(meshcol_edge_key(t.c + off, t.a + off))
+    }
+}
+
+priv fn tangle_mark_boundary(tris_a: [ContactTri], na: u64, tris_b: [ContactTri], nb: u64, mut sc: TangleScratch) {
+    let total = na + nb
+    sc.is_boundary.clear(); for _ in 0..total { sc.is_boundary.push(false) }
+    sc.edge_keys.clear()
+    tangle_push_tri_edges(tris_a, na, 0u32, mut sc.edge_keys)
+    if nb > 0 { tangle_push_tri_edges(tris_b, nb, na.to_u32(), mut sc.edge_keys) }
+    tangle_heapsort_u64(mut sc.edge_keys)
+    let m = sc.edge_keys.len(); let i: u64 = 0
+    while i < m {
+        let key = sc.edge_keys[i]; let j = i + 1
+        while j < m && sc.edge_keys[j] == key { j += 1 }
+        if j - i == 1 {
+            let u = key >> 32; let v = key & 0xFFFF_FFFFu64
+            if u < total { sc.is_boundary[u] = true }
+            if v < total { sc.is_boundary[v] = true }
+        }
+        i = j
+    }
+}
+
+@inline
+priv fn tangle_uf_find(mut parent: Vec<u32>, x: u32) -> u32 {
+    let r = x
+    while parent[r.to_u64()] != r { r = parent[r.to_u64()] }
+    let cur = x
+    while cur != r { let nxt = parent[cur.to_u64()]; parent[cur.to_u64()] = r; cur = nxt }
+    r
+}
+
+@inline
+priv fn tangle_uf_union(mut parent: Vec<u32>, a: u32, b: u32) {
+    let ra = tangle_uf_find(mut parent, a); let rb = tangle_uf_find(mut parent, b)
+    if ra < rb { parent[rb.to_u64()] = ra } else if rb < ra { parent[ra.to_u64()] = rb }
+}
+
+priv fn tangle_union_non_pierced(tris: [ContactTri], n_local: u64, off: u32, pierced: [u64], mut parent: Vec<u32>) {
+    for i in 0..tris.len() {
+        let t = tris[i]
+        if !meshcol_tri_valid(t, n_local) { continue }
+        let a = t.a + off; let b = t.b + off; let c = t.c + off
+        if !tangle_contains_u64(pierced, meshcol_edge_key(a, b)) { tangle_uf_union(mut parent, a, b) }
+        if !tangle_contains_u64(pierced, meshcol_edge_key(b, c)) { tangle_uf_union(mut parent, b, c) }
+        if !tangle_contains_u64(pierced, meshcol_edge_key(c, a)) { tangle_uf_union(mut parent, c, a) }
+    }
+}
+
+@inline
+priv fn tangle_unified_pos(pos_a: [space3d.Vec3], pos_b: [space3d.Vec3], id: u32) -> space3d.Vec3 {
+    let i = id.to_u64()
+    if i < pos_a.len() { pos_a[i] } else { pos_b[i - pos_a.len()] }
+}
+
+@inline
+priv fn tangle_unified_invm(im_a: [f64], im_b: [f64], id: u32) -> f64 {
+    let i = id.to_u64()
+    let w = if i < im_a.len() { im_a[i] } else { im_b[i - im_a.len()] }
+    if std.f64.is_finite(w) && w > 0.0 { w } else { 0.0 }
+}
+
+priv fn tangle_build_regions(tris_a: [ContactTri], im_a: [f64], tris_b: [ContactTri], im_b: [f64], mut sc: TangleScratch) {
+    let na = im_a.len(); let nb = im_b.len(); let total = na + nb
+    sc.pierced_edges.clear()
+    for i in 0..sc.segments.len() {
+        if !sc.segments[i].c0.is_shared { sc.pierced_edges.push(meshcol_edge_key(sc.segments[i].c0.verts[0], sc.segments[i].c0.verts[1])) }
+        if !sc.segments[i].c1.is_shared { sc.pierced_edges.push(meshcol_edge_key(sc.segments[i].c1.verts[0], sc.segments[i].c1.verts[1])) }
+    }
+    tangle_heapsort_u64(mut sc.pierced_edges)
+    sc.parent.clear(); sc.regions.clear()
+    let empty_r = TangleRegion { count: 0u32, pinned: 0u32, free: 0u32, boundary: 0u32, esc_sum: meshcol_zero(), esc_cnt: 0u32 }
+    for i in 0..total { sc.parent.push(i.to_u32()); sc.regions.push(empty_r) }
+    tangle_union_non_pierced(tris_a, na, 0u32, sc.pierced_edges, mut sc.parent)
+    if nb > 0 { tangle_union_non_pierced(tris_b, nb, na.to_u32(), sc.pierced_edges, mut sc.parent) }
+    for i in 0..total {
+        let r = tangle_uf_find(mut sc.parent, i.to_u32()).to_u64()
+        let reg = sc.regions[r]
+        reg.count += 1u32
+        if tangle_unified_invm(im_a, im_b, i.to_u32()) > 0.0 { reg.free += 1u32 } else { reg.pinned += 1u32 }
+        if sc.is_boundary[i] { reg.boundary += 1u32 }
+        sc.regions[r] = reg
+    }
+}
+
+@inline
+priv fn tangle_region_intrudes(a: TangleRegion, b: TangleRegion, r0: u64, r1: u64) -> bool {
+    if a.free == 0u32 && b.free > 0u32 { return false }
+    if b.free == 0u32 && a.free > 0u32 { return true }
+    if a.pinned != b.pinned { return a.pinned < b.pinned }
+    let in_a = a.boundary == 0u32; let in_b = b.boundary == 0u32
+    if in_a != in_b { return in_a }
+    if a.count != b.count { return a.count < b.count }
+    r0 > r1
+}
+
+priv fn tangle_accum_cut_escape(
+    cut: TangleCut, pos_a: [space3d.Vec3], im_a: [f64],
+    pos_b: [space3d.Vec3], im_b: [f64], clearance: f64, mut sc: TangleScratch,
+) {
+    if cut.is_shared { return }
+    let e0 = cut.verts[0]; let e1 = cut.verts[1]
+    let t0 = cut.verts[2]; let t1 = cut.verts[3]; let t2 = cut.verts[4]
+    let x0 = tangle_unified_pos(pos_a, pos_b, e0); let x1 = tangle_unified_pos(pos_a, pos_b, e1)
+    let a = tangle_unified_pos(pos_a, pos_b, t0); let b = tangle_unified_pos(pos_a, pos_b, t1); let c = tangle_unified_pos(pos_a, pos_b, t2)
+    let (nt, nt_len) = tangle_normalize(b.sub(a).cross(c.sub(a)))
+    let r0 = sc.parent[e0.to_u64()].to_u64(); let r1 = sc.parent[e1.to_u64()].to_u64()
+    let pick0 = if r0 != r1 {
+        tangle_region_intrudes(sc.regions[r0], sc.regions[r1], r0, r1)
+    } else {
+        let w0 = tangle_unified_invm(im_a, im_b, e0); let w1 = tangle_unified_invm(im_a, im_b, e1)
+        if w0 == 0.0 && w1 > 0.0 { false }
+        else if w1 == 0.0 && w0 > 0.0 { true }
+        else {
+            let d0 = std.f64.abs(x0.sub(cut.point).dot(nt))
+            let d1 = std.f64.abs(x1.sub(cut.point).dot(nt))
+            if d0 != d1 { d0 < d1 } else { e0 > e1 }
+        }
+    }
+    let (v_in, x_in, x_out, r_in) = if pick0 { (e0, x0, x1, r0) } else { (e1, x1, x0, r1) }
+    let n_esc = if nt_len > 0.0 {
+        if orient3d_sos(a, b, c, x_in, t0, t1, t2, v_in) < 0 { nt } else { nt.scaled(-1.0) }
+    } else {
+        let (ed, el) = tangle_normalize(x_out.sub(x_in))
+        if el > 0.0 { ed } else { space3d.Vec3.new(0.0, 1.0, 0.0) }
+    }
+    let depth = std.f64.max(0.0, cut.point.sub(x_in).dot(n_esc)) + clearance
+    let w_in = tangle_unified_invm(im_a, im_b, v_in)
+    let tv: [u32; 3] = [t0, t1, t2]
+    let tw: [f64; 3] = [tangle_unified_invm(im_a, im_b, t0), tangle_unified_invm(im_a, im_b, t1), tangle_unified_invm(im_a, im_b, t2)]
+    let tb: [f64; 3] = [cut.weights[2], cut.weights[3], cut.weights[4]]
+    let w_sum = w_in + tb[0] * tb[0] * tw[0] + tb[1] * tb[1] * tw[1] + tb[2] * tb[2] * tw[2]
+    if !(w_sum > 0.0) { return }
+    let lam = depth / w_sum
+    if w_in > 0.0 {
+        let dv = n_esc.scaled(lam * w_in); let vi = v_in.to_u64()
+        sc.disp_sum[vi] = sc.disp_sum[vi].add(dv); sc.disp_cnt[vi] += 1u32
+        if r0 != r1 { let reg = sc.regions[r_in]; reg.esc_sum = reg.esc_sum.add(dv); reg.esc_cnt += 1u32; sc.regions[r_in] = reg }
+    }
+    for k in 0..3u64 {
+        if tw[k] > 0.0 && tb[k] > 0.0 {
+            let ti = tv[k].to_u64()
+            sc.disp_sum[ti] = sc.disp_sum[ti].sub(n_esc.scaled(lam * tb[k] * tw[k]))
+            sc.disp_cnt[ti] += 1u32
+        }
+    }
+}
+
+priv fn tangle_apply_slice(mut pos: Vec<space3d.Vec3>, im: [f64], off: u64, cfg: TangleConfig, sc: TangleScratch) -> f64 {
+    let max_d = 0.0
+    let gain = if std.f64.is_finite(cfg.step_gain) && cfg.step_gain > 0.0 { cfg.step_gain } else { 1.0 }
+    let c_cap = TANGLE_CONTOUR_BLEND * cfg.max_step
+    for i in 0..pos.len() {
+        let w = im[i]
+        if !(w > 0.0) || !std.f64.is_finite(w) { continue }
+        let gi = off + i; let delta = meshcol_zero()
+        if sc.disp_cnt[gi] > 0u32 {
+            delta = sc.disp_sum[gi].scaled(gain / sc.disp_cnt[gi].to_f64())
+        } else {
+            let reg = sc.regions[sc.parent[gi].to_u64()]
+            if reg.esc_cnt > 0u32 { delta = reg.esc_sum.scaled(gain / reg.esc_cnt.to_f64()) }
+        }
+        let (gd, gl) = tangle_normalize(sc.grad[gi])
+        if gl > 0.0 && c_cap > 0.0 {
+            delta = delta.sub(gd.scaled(std.f64.min(c_cap, gl * std.f64.min(cfg.clearance, c_cap))))
+        }
+        let (dd, dl) = tangle_normalize(delta)
+        if !(dl > 0.0) { continue }
+        let used = if dl > cfg.max_step { cfg.max_step } else { dl }
+        let next = pos[i].add(dd.scaled(used))
+        if next.finite() { pos[i] = next; if used > max_d { max_d = used } }
+    }
+    max_d
+}
+
+priv fn tangle_compute_step(
+    pos_a: [space3d.Vec3], im_a: [f64], tris_a: [ContactTri],
+    pos_b: [space3d.Vec3], im_b: [f64], tris_b: [ContactTri],
+    clearance: f64, mut sc: TangleScratch,
+) {
+    let total = pos_a.len() + pos_b.len(); let z = meshcol_zero()
+    tangle_build_regions(tris_a, im_a, tris_b, im_b, mut sc)
+    sc.disp_sum.clear(); sc.disp_cnt.clear()
+    for _ in 0..total { sc.disp_sum.push(z); sc.disp_cnt.push(0u32) }
+    tangle_contour_gradient(sc.segments, total, mut sc.grad)
+    for i in 0..sc.segments.len() {
+        let c0 = tangle_cut_dup(sc.segments[i].c0)
+        let c1 = tangle_cut_dup(sc.segments[i].c1)
+        let slen = sc.segments[i].length
+        tangle_accum_cut_escape(c0, pos_a, im_a, pos_b, im_b, clearance, mut sc)
+        if slen > 0.0 || c1.verts[0] != c0.verts[0] || c1.verts[1] != c0.verts[1] {
+            tangle_accum_cut_escape(c1, pos_a, im_a, pos_b, im_b, clearance, mut sc)
+        }
+    }
+}
+
+/// Iteratively resolve non-adjacent self-intersections in `(pos, tris)`.
+/// Pinned vertices (`inv_mass <= 0`) are never modified; clean meshes return bit-identical.
+priv fn tangle_resolve_self(
+    mut pos: Vec<space3d.Vec3>, inv_mass: [f64], tris: [ContactTri],
+    cfg: TangleConfig, mut sc: TangleScratch,
+) -> TangleReport {
+    if pos.is_empty() || inv_mass.len() != pos.len() || tris.len() < 2 {
+        return TangleReport { initial_crossings: 0, final_crossings: 0, iters: 0u32, max_disp: 0.0 }
+    }
+    let cur = tangle_extract_self(pos, tris, mut sc); let initial = cur
+    if cur == 0 || cfg.max_iters == 0u32 || !(cfg.max_step > 0.0) {
+        return TangleReport { initial_crossings: initial, final_crossings: cur, iters: 0u32, max_disp: 0.0 }
+    }
+    let ep: [space3d.Vec3; 0] = []; let ei: [f64; 0] = []; let et: [ContactTri; 0] = []
+    let cl = if std.f64.is_finite(cfg.clearance) && cfg.clearance > 0.0 { cfg.clearance } else { 1.0e-4 }
+    tangle_mark_boundary(tris, pos.len(), et, 0, mut sc)
+    let iters: u32 = 0u32; let max_disp = 0.0
+    while cur > 0 && iters < cfg.max_iters {
+        tangle_compute_step(pos, inv_mass, tris, ep, ei, et, cl, mut sc)
+        let d = tangle_apply_slice(mut pos, inv_mass, 0, cfg, sc)
+        iters += 1u32; if d > max_disp { max_disp = d }; if !(d > 0.0) { break }
+        cur = tangle_extract_self(pos, tris, mut sc)
+    }
+    TangleReport { initial_crossings: initial, final_crossings: cur, iters, max_disp }
+}
+
+/// Iteratively resolve intersections between mesh A and mesh B.
+/// Pinned/kinematic vertices (`inv_mass <= 0`) are never modified.
+priv fn tangle_resolve_pair(
+    mut pos_a: Vec<space3d.Vec3>, inv_mass_a: [f64], tris_a: [ContactTri],
+    mut pos_b: Vec<space3d.Vec3>, inv_mass_b: [f64], tris_b: [ContactTri],
+    cfg: TangleConfig, mut sc: TangleScratch,
+) -> TangleReport {
+    if pos_a.is_empty() || pos_b.is_empty() || inv_mass_a.len() != pos_a.len()
+        || inv_mass_b.len() != pos_b.len() || tris_a.is_empty() || tris_b.is_empty() {
+        return TangleReport { initial_crossings: 0, final_crossings: 0, iters: 0u32, max_disp: 0.0 }
+    }
+    let cur = tangle_extract_pair(pos_a, tris_a, pos_b, tris_b, mut sc); let initial = cur
+    if cur == 0 || cfg.max_iters == 0u32 || !(cfg.max_step > 0.0) {
+        return TangleReport { initial_crossings: initial, final_crossings: cur, iters: 0u32, max_disp: 0.0 }
+    }
+    let cl = if std.f64.is_finite(cfg.clearance) && cfg.clearance > 0.0 { cfg.clearance } else { 1.0e-4 }
+    let na = pos_a.len()
+    tangle_mark_boundary(tris_a, na, tris_b, pos_b.len(), mut sc)
+    let iters: u32 = 0u32; let max_disp = 0.0
+    while cur > 0 && iters < cfg.max_iters {
+        tangle_compute_step(pos_a, inv_mass_a, tris_a, pos_b, inv_mass_b, tris_b, cl, mut sc)
+        let d = std.f64.max(tangle_apply_slice(mut pos_a, inv_mass_a, 0, cfg, sc), tangle_apply_slice(mut pos_b, inv_mass_b, na, cfg, sc))
+        iters += 1u32; if d > max_disp { max_disp = d }; if !(d > 0.0) { break }
+        cur = tangle_extract_pair(pos_a, tris_a, pos_b, tris_b, mut sc)
+    }
+    TangleReport { initial_crossings: initial, final_crossings: cur, iters, max_disp }
+}
+
+@inline
+priv fn tangle_pinch_consider(mut best: PinchState, ca: PinchContact, cb: PinchContact, ia: u32, ib: u32, thresh: f64) {
+    if !std.f64.is_finite(ca.gap) || !std.f64.is_finite(cb.gap) { return }
+    let (na, la) = tangle_normalize(ca.normal); let (nb, lb) = tangle_normalize(cb.normal)
+    if !(la > 0.0) || !(lb > 0.0) { return }
+    let d = na.dot(nb); let sum_gap = ca.gap + cb.gap
+    if d < -thresh && sum_gap < 0.0 && (!best.pinched || -sum_gap > best.worst_overlap) {
+        best = PinchState { pinched: true, min_dot: d, worst_overlap: -sum_gap, normal_a: na, normal_b: nb, contact_a: ia, contact_b: ib }
+    }
+}
+
+/// Evaluate closing-jaw pinch on contacts belonging to a single vertex.
+priv fn tangle_detect_pinch_vertex(contacts: [PinchContact], cos_thresh: f64) -> PinchState {
+    let best = tangle_pinch_clear()
+    let thresh = if std.f64.is_finite(cos_thresh) { std.f64.clamp(cos_thresh, 0.0, 1.0) } else { 0.5 }
+    for i in 0..contacts.len() {
+        for j in (i + 1)..contacts.len() {
+            tangle_pinch_consider(mut best, contacts[i], contacts[j], i.to_u32(), j.to_u32(), thresh)
+        }
+    }
+    best
+}
+
+/// Batch closing-jaw pinch detector across `vert_count` vertices (zero heap allocs when warm).
+priv fn tangle_detect_pinch(
+    contacts: [PinchContact], vert_count: u64, cos_thresh: f64,
+    mut order: Vec<u64>, mut out: Vec<PinchState>,
+) -> u64 {
+    out.clear(); order.clear()
+    for _ in 0..vert_count { out.push(tangle_pinch_clear()) }
+    for i in 0..contacts.len() {
+        let v = contacts[i].vert.to_u64()
+        if v < vert_count { order.push((v << 32) | i) }
+    }
+    tangle_heapsort_u64(mut order)
+    let thresh = if std.f64.is_finite(cos_thresh) { std.f64.clamp(cos_thresh, 0.0, 1.0) } else { 0.5 }
+    let pinched_count: u64 = 0; let m = order.len(); let i: u64 = 0
+    while i < m {
+        let v = order[i] >> 32; let end = i + 1
+        while end < m && (order[end] >> 32) == v { end += 1 }
+        let best = tangle_pinch_clear()
+        for a in i..end {
+            let ia = order[a] & 0xFFFF_FFFFu64
+            for b in (a + 1)..end {
+                let ib = order[b] & 0xFFFF_FFFFu64
+                tangle_pinch_consider(mut best, contacts[ia], contacts[ib], ia.to_u32(), ib.to_u32(), thresh)
+            }
+        }
+        if best.pinched { out[v] = move best; pinched_count += 1 }
+        i = end
+    }
+    pinched_count
+}
+
+/// Alternating-projection half-space feasibility test (`solver.cpp` `squeezed()`):
+/// returns `true` iff a shift `|dx| <= max_shift` clears all contacts within `-tol`.
+priv fn tangle_pinch_feasible(contacts: [PinchContact], max_shift: f64, tol: f64) -> bool {
+    let cap = if std.f64.is_finite(max_shift) && max_shift >= 0.0 { max_shift } else { 0.0 }
+    let eps = if std.f64.is_finite(tol) && tol >= 0.0 { tol } else { 0.0 }
+    let shift = meshcol_zero()
+    for _ in 0..TANGLE_PINCH_ITERS {
+        let moved = false
+        for i in 0..contacts.len() {
+            let c = contacts[i]; if !std.f64.is_finite(c.gap) { continue }
+            let (n, nl) = tangle_normalize(c.normal); if !(nl > 0.0) { continue }
+            let g = c.gap + n.dot(shift)
+            if g < 0.0 { shift = shift.sub(n.scaled(g)); moved = true }
+        }
+        if !moved { break }
+        let (sd, sl) = tangle_normalize(shift)
+        if sl > cap { shift = sd.scaled(cap) }
+    }
+    for i in 0..contacts.len() {
+        let c = contacts[i]; if !std.f64.is_finite(c.gap) { continue }
+        let (n, nl) = tangle_normalize(c.normal)
+        if nl > 0.0 && c.gap + n.dot(shift) < -eps { return false }
+    }
+    true
+}

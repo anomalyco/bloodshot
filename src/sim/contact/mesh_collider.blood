@@ -1,0 +1,429 @@
+/// Deforming kinematic triangle-mesh collider (`MeshCollider`) in pure `f64`,
+/// reusing `ContactBvh` for zero-allocation swept-AABB refits, closest-point
+/// queries, and cloth-vs-mesh swept-triangle CCD broadphase.
+///
+/// Closed meshes compute exact inside/outside signs on faces, sharp convex and
+/// concave edges, and corners using angle-weighted pseudonormals (Baerentzen &
+/// Aanaes 2005, IEEE TVCG 11(3):243-253): unit face normal in a face interior,
+/// normalized sum of incident unit face normals on an edge, and interior-angle-
+/// weighted sum of incident unit face normals (`atan2(|u x v|, u . v)`) at a
+/// vertex.
+///
+/// All items are `priv` in `namespace bloodshot`. `meshcol_update`,
+/// `meshcol_query_point`, `meshcol_query_point_at`, and
+/// `meshcol_query_swept_tris` perform zero heap allocations once warm and are
+/// 100% deterministic.
+///
+/// Attribution (MIT License elected from dual `MIT OR Apache-2.0`):
+/// Deforming kinematic surface-collider framing and swept-AABB BVH refit are
+/// adapted in part from `voyager-so/physika` `cloth/src/shell.h` and
+/// `cloth/src/near.h` (commit `8afe8689e6494778b46c5f6d72001c03178362d1`),
+/// Copyright (c) 2026 Nullframe, Inc.
+namespace bloodshot
+
+priv const MESHCOL_BARY_EPS: f64 = 1.0e-12
+priv const MESHCOL_NORM_EPS: f64 = 1.0e-15
+priv const MESHCOL_NO_EDGE: u32 = 0xFFFF_FFFFu32
+priv const MESHCOL_DIST_CAP: f64 = 1.0e150
+
+/// Normal / sign convention for `MeshCollider` point queries.
+@derive(Copy, Eq)
+priv enum MeshColSide {
+    /// Closed outward-oriented mesh: `signed_dist < 0` inside via pseudonormal.
+    ClosedSigned,
+    /// Oriented open shell: `signed_dist < 0` behind the oriented pseudonormal.
+    OneSided,
+    /// Unoriented open sheet: `signed_dist >= 0`, `normal` points toward query point.
+    TwoSided,
+}
+
+/// Closest-point query result on a `MeshCollider`.
+priv struct MeshColHit {
+    priv tri: u32
+    priv point: space3d.Vec3
+    priv bary: [f64; 3]
+    priv dist: f64
+    priv signed_dist: f64
+    priv normal: space3d.Vec3
+    priv pseudo_normal: space3d.Vec3
+    priv velocity: space3d.Vec3
+    priv inside: bool
+}
+
+@derive(Copy)
+priv struct MeshColStackEntry {
+    priv node: u32
+    priv dist_sq: f64
+}
+
+@derive(Copy)
+priv struct MeshColEdgeRef {
+    priv key: u64
+    priv tri: u32
+    priv slot: u32
+}
+
+/// Caller-owned reusable scratch buffers for zero-warm-alloc `MeshCollider` queries.
+priv struct MeshColScratch {
+    priv node_stack: Vec<MeshColStackEntry>
+    priv pair_stack: Vec<ContactPair>
+    priv hits: Vec<u32>
+}
+
+/// Deforming kinematic triangle-mesh collider with cached pseudonormals and swept BVH.
+priv struct MeshCollider {
+    priv prev_pos: Vec<space3d.Vec3>
+    priv curr_pos: Vec<space3d.Vec3>
+    priv tris: Vec<ContactTri>
+    priv tri_edges: Vec<[u32; 3]>
+    priv face_normals: Vec<space3d.Vec3>
+    priv edge_normals: Vec<space3d.Vec3>
+    priv vert_normals: Vec<space3d.Vec3>
+    priv bvh: ContactBvh
+    priv side: MeshColSide
+    priv margin: f64
+}
+
+@inline
+priv fn meshcol_zero() -> space3d.Vec3 { space3d.Vec3.new(0.0, 0.0, 0.0) }
+
+@inline
+priv fn meshcol_norm(v: space3d.Vec3) -> f64 {
+    let m = std.f64.max(std.f64.abs(v.x), std.f64.max(std.f64.abs(v.y), std.f64.abs(v.z)))
+    if !(m > 0.0) || !std.f64.is_finite(m) { return 0.0 }
+    if m > 1.0e-140 && m < 1.0e140 { return std.f64.sqrt(v.dot(v)) }
+    let u = space3d.Vec3.new(v.x / m, v.y / m, v.z / m)
+    m * std.f64.sqrt(u.dot(u))
+}
+
+@inline
+priv fn meshcol_unit(v: space3d.Vec3) -> space3d.Vec3 {
+    let len = meshcol_norm(v)
+    if len > MESHCOL_NORM_EPS && std.f64.is_finite(len) { v.scaled(1.0 / len) } else { meshcol_zero() }
+}
+
+@inline
+priv fn meshcol_edge_key(u: u32, v: u32) -> u64 {
+    let (lo, hi) = if u < v { (u, v) } else { (v, u) }
+    (lo.to_u64() << 32) | hi.to_u64()
+}
+
+@inline
+priv fn meshcol_tri_valid(t: ContactTri, n: u64) -> bool {
+    t.a != t.b && t.b != t.c && t.c != t.a
+        && t.a.to_u64() < n && t.b.to_u64() < n && t.c.to_u64() < n
+}
+
+/// Interior angle in `[0, pi]` between vectors `u` and `v` via `atan2(|u x v|, u . v)`.
+@inline
+priv fn meshcol_corner_angle(u: space3d.Vec3, v: space3d.Vec3) -> f64 {
+    let s = meshcol_norm(u.cross(v))
+    let c = u.dot(v)
+    if !(s > 0.0) && c == 0.0 { return 0.0 }
+    let ang = std.f64.atan2(s, c)
+    if std.f64.is_finite(ang) && ang > 0.0 { ang } else { 0.0 }
+}
+
+/// Squared Euclidean distance from `p` to closed AABB `b` (`CONTACT_AABB_INF` if empty/NaN).
+@inline
+priv fn meshcol_aabb_dist_sq(b: ContactAabb, p: space3d.Vec3) -> f64 {
+    if !(b.lo.x <= b.hi.x && b.lo.y <= b.hi.y && b.lo.z <= b.hi.z) {
+        return CONTACT_AABB_INF
+    }
+    let dx = if p.x < b.lo.x { b.lo.x - p.x } else if p.x > b.hi.x { p.x - b.hi.x } else { 0.0 }
+    let dy = if p.y < b.lo.y { b.lo.y - p.y } else if p.y > b.hi.y { p.y - b.hi.y } else { 0.0 }
+    let dz = if p.z < b.lo.z { b.lo.z - p.z } else if p.z > b.hi.z { p.z - b.hi.z } else { 0.0 }
+    let d2 = dx * dx + dy * dy + dz * dz
+    if std.f64.is_finite(d2) { d2 } else { CONTACT_AABB_INF }
+}
+
+priv fn meshcol_scratch_new() -> MeshColScratch {
+    MeshColScratch { node_stack: [], pair_stack: [], hits: [] }
+}
+
+priv fn meshcol_scratch_with_capacity(node_cap: u64, pair_cap: u64) -> MeshColScratch {
+    MeshColScratch {
+        node_stack: Vec.with_capacity(node_cap),
+        pair_stack: Vec.with_capacity(pair_cap),
+        hits: Vec.with_capacity(pair_cap),
+    }
+}
+
+/// Recompute face, edge, and angle-weighted vertex pseudonormals in place (zero allocs).
+priv fn meshcol_recompute_normals(mut col: MeshCollider) {
+    let nv = col.curr_pos.len()
+    let nt = col.tris.len()
+    let ne = col.edge_normals.len()
+    let z = meshcol_zero()
+    for i in 0..nv { col.vert_normals[i] = z }
+    for i in 0..ne { col.edge_normals[i] = z }
+    for i in 0..nt {
+        let t = col.tris[i]
+        if !meshcol_tri_valid(t, nv) { col.face_normals[i] = z; continue }
+        let ia = t.a.to_u64(); let ib = t.b.to_u64(); let ic = t.c.to_u64()
+        let a = col.curr_pos[ia]; let b = col.curr_pos[ib]; let c = col.curr_pos[ic]
+        if !a.finite() || !b.finite() || !c.finite() { col.face_normals[i] = z; continue }
+        let ab = b.sub(a)
+        let ac = c.sub(a)
+        let nf = meshcol_unit(ab.cross(ac))
+        col.face_normals[i] = nf
+        if nf.x == 0.0 && nf.y == 0.0 && nf.z == 0.0 { continue }
+        let ang_a = meshcol_corner_angle(ab, ac)
+        let ang_b = meshcol_corner_angle(a.sub(b), c.sub(b))
+        let ang_c = meshcol_corner_angle(a.sub(c), b.sub(c))
+        col.vert_normals[ia] = col.vert_normals[ia].add(nf.scaled(ang_a))
+        col.vert_normals[ib] = col.vert_normals[ib].add(nf.scaled(ang_b))
+        col.vert_normals[ic] = col.vert_normals[ic].add(nf.scaled(ang_c))
+        let te = col.tri_edges[i]
+        for k in 0..3u64 {
+            let ei = te[k]
+            if ei != MESHCOL_NO_EDGE {
+                let idx = ei.to_u64()
+                col.edge_normals[idx] = col.edge_normals[idx].add(nf)
+            }
+        }
+    }
+    for i in 0..nv { col.vert_normals[i] = meshcol_unit(col.vert_normals[i]) }
+    for i in 0..ne { col.edge_normals[i] = meshcol_unit(col.edge_normals[i]) }
+}
+
+/// Build the deterministic unique undirected edge table once at construction time.
+priv fn meshcol_build_edges(tris: [ContactTri], nv: u64) -> (Vec<[u32; 3]>, u64) {
+    let nt = tris.len()
+    let tri_edges = Vec.filled(nt, [MESHCOL_NO_EDGE, MESHCOL_NO_EDGE, MESHCOL_NO_EDGE])
+    let refs: Vec<MeshColEdgeRef> = Vec.with_capacity(nt * 3)
+    for i in 0..nt {
+        let t = tris[i]
+        if !meshcol_tri_valid(t, nv) { continue }
+        let ti = i.to_u32()
+        refs.push(MeshColEdgeRef { key: meshcol_edge_key(t.a, t.b), tri: ti, slot: 0u32 })
+        refs.push(MeshColEdgeRef { key: meshcol_edge_key(t.b, t.c), tri: ti, slot: 1u32 })
+        refs.push(MeshColEdgeRef { key: meshcol_edge_key(t.c, t.a), tri: ti, slot: 2u32 })
+    }
+    refs.sort_by { x, y =>
+        if x.key < y.key { .Less }
+        else if x.key > y.key { .Greater }
+        else if x.tri < y.tri { .Less }
+        else if x.tri > y.tri { .Greater }
+        else if x.slot < y.slot { .Less }
+        else if x.slot > y.slot { .Greater }
+        else { .Equal }
+    }
+    let count: u64 = 0; let i: u64 = 0; let m = refs.len()
+    while i < m {
+        let key = refs[i].key
+        let eid = count.to_u32()
+        while i < m && refs[i].key == key {
+            let r = refs[i]
+            let row = tri_edges[r.tri.to_u64()]
+            row[r.slot.to_u64()] = eid
+            tri_edges[r.tri.to_u64()] = row
+            i += 1
+        }
+        count += 1
+    }
+    (tri_edges, count)
+}
+
+/// Build a `MeshCollider` at rest pose `pos` (`prev_pos == curr_pos == pos`).
+priv fn meshcol_build(
+    pos: [space3d.Vec3], tris: [ContactTri], side: MeshColSide, margin: f64,
+) -> MeshCollider {
+    let m = if std.f64.is_finite(margin) && margin > 0.0 { margin } else { 0.0 }
+    let nv = pos.len(); let nt = tris.len()
+    let prev_pos = pos.to_vec()
+    let curr_pos = pos.to_vec()
+    let tris_owned = tris.to_vec()
+    let (tri_edges, ne) = meshcol_build_edges(tris_owned, nv)
+    let z = meshcol_zero()
+    let bvh = bvh_build_tris(curr_pos, tris_owned, m)
+    let col = MeshCollider {
+        prev_pos, curr_pos, tris: tris_owned, tri_edges,
+        face_normals: Vec.filled(nt, z),
+        edge_normals: Vec.filled(ne, z),
+        vert_normals: Vec.filled(nv, z),
+        bvh, side, margin: m,
+    }
+    meshcol_recompute_normals(mut col)
+    col
+}
+
+/// Advance the collider to `next_pos` with zero heap allocations: shifts
+/// `curr_pos -> prev_pos`, stores `next_pos -> curr_pos`, recomputes
+/// pseudonormals, and refits the swept-AABB `ContactBvh` inflated by `margin`.
+/// Returns `false` and leaves `col` untouched on length mismatch or non-finite input.
+priv fn meshcol_update(mut col: MeshCollider, next_pos: [space3d.Vec3], margin: f64) -> bool {
+    let nv = col.curr_pos.len()
+    if next_pos.len() != nv { return false }
+    for i in 0..nv {
+        if !next_pos[i].finite() { return false }
+    }
+    let m = if std.f64.is_finite(margin) && margin > 0.0 { margin } else { 0.0 }
+    for i in 0..nv {
+        col.prev_pos[i] = col.curr_pos[i]
+        col.curr_pos[i] = next_pos[i]
+    }
+    col.margin = m
+    meshcol_recompute_normals(mut col)
+    bvh_refit_swept_tris(mut col.bvh, col.prev_pos, col.curr_pos, col.tris, m)
+    true
+}
+
+/// Linearly interpolated vertex position `x(alpha) = prev + (curr - prev) * clamp(alpha, 0, 1)`.
+@inline
+priv fn meshcol_vertex_pos(col: MeshCollider, idx: u32, alpha: f64) -> space3d.Vec3 {
+    let i = idx.to_u64()
+    if i >= col.curr_pos.len() { return meshcol_zero() }
+    let t = if std.f64.is_finite(alpha) { std.f64.clamp(alpha, 0.0, 1.0) } else { 1.0 }
+    let p0 = col.prev_pos[i]
+    p0.add(col.curr_pos[i].sub(p0).scaled(t))
+}
+
+/// Vertex velocity `(curr - prev) / dt`, or zero when `dt` is invalid or `idx` is OOB.
+@inline
+priv fn meshcol_vertex_vel(col: MeshCollider, idx: u32, dt: f64) -> space3d.Vec3 {
+    let i = idx.to_u64()
+    if i >= col.curr_pos.len() || !(dt > 0.0) || !std.f64.is_finite(dt) { return meshcol_zero() }
+    let v = col.curr_pos[i].sub(col.prev_pos[i]).scaled(1.0 / dt)
+    if v.finite() { v } else { meshcol_zero() }
+}
+
+/// Select the Baerentzen & Aanaes (2005) pseudonormal for the active Voronoi feature.
+@inline
+priv fn meshcol_feature_normal(col: MeshCollider, tri_idx: u64, w1: f64, w2: f64, w3: f64) -> space3d.Vec3 {
+    let t = col.tris[tri_idx]
+    let te = col.tri_edges[tri_idx]
+    let eps = MESHCOL_BARY_EPS
+    if w2 <= eps && w3 <= eps { return col.vert_normals[t.a.to_u64()] }
+    if w1 <= eps && w3 <= eps { return col.vert_normals[t.b.to_u64()] }
+    if w1 <= eps && w2 <= eps { return col.vert_normals[t.c.to_u64()] }
+    if w3 <= eps && te[0] != MESHCOL_NO_EDGE { return col.edge_normals[te[0].to_u64()] }
+    if w1 <= eps && te[1] != MESHCOL_NO_EDGE { return col.edge_normals[te[1].to_u64()] }
+    if w2 <= eps && te[2] != MESHCOL_NO_EDGE { return col.edge_normals[te[2].to_u64()] }
+    col.face_normals[tri_idx]
+}
+
+/// Closest-point query at interpolated pose `alpha in [0, 1]` within `max_dist`.
+/// Because `col.bvh` encloses the swept `[prev_pos, curr_pos]` interval, it
+/// safely bounds every `alpha in [0, 1]`. Zero heap allocations when `scratch` is warm.
+priv fn meshcol_query_point_at(
+    col: MeshCollider, p: space3d.Vec3, max_dist: f64, alpha: f64, dt: f64,
+    mut scratch: MeshColScratch,
+) -> Option<MeshColHit> {
+    scratch.node_stack.clear()
+    if !p.finite() || !(max_dist >= 0.0) || col.bvh.nodes.is_empty() || col.tris.is_empty() {
+        return .None
+    }
+    let t_alpha = if std.f64.is_finite(alpha) { std.f64.clamp(alpha, 0.0, 1.0) } else { 1.0 }
+    let best_d2 = if max_dist >= MESHCOL_DIST_CAP { CONTACT_AABB_INF } else { max_dist * max_dist }
+    let root_d2 = meshcol_aabb_dist_sq(col.bvh.boxes[0], p)
+    if root_d2 > best_d2 { return .None }
+    let nv = col.curr_pos.len()
+    let has_hit = false
+    let best_tri: u32 = 0u32
+    let best_cp = ContactClosest { dist: 0.0, dist_sq: CONTACT_AABB_INF, w0: 1.0, w1: 1.0, w2: 0.0, w3: 0.0 }
+    let best_pt = meshcol_zero()
+    let best_fn = meshcol_zero()
+    scratch.node_stack.push(MeshColStackEntry { node: 0u32, dist_sq: root_d2 })
+    while !scratch.node_stack.is_empty() {
+        let cur = scratch.node_stack.pop() catch { NotFound => break }
+        if cur.dist_sq > best_d2 { continue }
+        let node = col.bvh.nodes[cur.node.to_u64()]
+        if !node.is_leaf {
+            let left = cur.node + 1u32
+            let right = node.right
+            let dl = meshcol_aabb_dist_sq(col.bvh.boxes[left.to_u64()], p)
+            let dr = meshcol_aabb_dist_sq(col.bvh.boxes[right.to_u64()], p)
+            if dl <= dr {
+                if dr <= best_d2 { scratch.node_stack.push(MeshColStackEntry { node: right, dist_sq: dr }) }
+                if dl <= best_d2 { scratch.node_stack.push(MeshColStackEntry { node: left, dist_sq: dl }) }
+            } else {
+                if dl <= best_d2 { scratch.node_stack.push(MeshColStackEntry { node: left, dist_sq: dl }) }
+                if dr <= best_d2 { scratch.node_stack.push(MeshColStackEntry { node: right, dist_sq: dr }) }
+            }
+            continue
+        }
+        let ti = node.item
+        let tri = col.tris[ti.to_u64()]
+        if !meshcol_tri_valid(tri, nv) { continue }
+        let a = if t_alpha == 1.0 { col.curr_pos[tri.a.to_u64()] } else { meshcol_vertex_pos(col, tri.a, t_alpha) }
+        let b = if t_alpha == 1.0 { col.curr_pos[tri.b.to_u64()] } else { meshcol_vertex_pos(col, tri.b, t_alpha) }
+        let c = if t_alpha == 1.0 { col.curr_pos[tri.c.to_u64()] } else { meshcol_vertex_pos(col, tri.c, t_alpha) }
+        if !a.finite() || !b.finite() || !c.finite() { continue }
+        let cp = closest_point_tri(p, a, b, c)
+        if !std.f64.is_finite(cp.dist_sq) { continue }
+        let better = if !has_hit { cp.dist_sq <= best_d2 } else { cp.dist_sq < best_d2 || (cp.dist_sq == best_d2 && ti < best_tri) }
+        if better {
+            has_hit = true
+            best_d2 = cp.dist_sq
+            best_tri = ti
+            best_cp = cp
+            best_pt = a.scaled(cp.w1).add(b.scaled(cp.w2)).add(c.scaled(cp.w3))
+            if t_alpha < 1.0 { best_fn = meshcol_unit(b.sub(a).cross(c.sub(a))) }
+        }
+    }
+    if !has_hit { return .None }
+    let w1 = best_cp.w1; let w2 = best_cp.w2; let w3 = best_cp.w3
+    let in_face = w1 > MESHCOL_BARY_EPS && w2 > MESHCOL_BARY_EPS && w3 > MESHCOL_BARY_EPS
+    let pseudo = if t_alpha < 1.0 && in_face {
+        best_fn
+    } else {
+        meshcol_feature_normal(col, best_tri.to_u64(), w1, w2, w3)
+    }
+    let diff = p.sub(best_pt)
+    let dist = best_cp.dist
+    let (signed_dist, normal, inside) = match col.side {
+        .TwoSided => {
+            let n = if dist > MESHCOL_NORM_EPS { diff.scaled(1.0 / dist) } else { pseudo }
+            (dist, n, false)
+        }
+        .ClosedSigned | .OneSided => {
+            let is_in = diff.dot(pseudo) < 0.0
+            let sgn = if is_in { -1.0 } else { 1.0 }
+            let n = if dist > MESHCOL_NORM_EPS { diff.scaled(sgn / dist) } else { pseudo }
+            (sgn * dist, n, is_in)
+        }
+    }
+    let tri = col.tris[best_tri.to_u64()]
+    let vel = meshcol_vertex_vel(col, tri.a, dt).scaled(w1)
+        .add(meshcol_vertex_vel(col, tri.b, dt).scaled(w2))
+        .add(meshcol_vertex_vel(col, tri.c, dt).scaled(w3))
+    .Some(MeshColHit {
+        tri: best_tri, point: best_pt, bary: [w1, w2, w3],
+        dist, signed_dist, normal, pseudo_normal: pseudo, velocity: vel, inside,
+    })
+}
+
+/// Closest-point query against `col.curr_pos` within `max_dist` (zero allocs when warm).
+@inline
+priv fn meshcol_query_point(
+    col: MeshCollider, p: space3d.Vec3, max_dist: f64, dt: f64, mut scratch: MeshColScratch,
+) -> Option<MeshColHit> {
+    meshcol_query_point_at(col, p, max_dist, 1.0, dt, mut scratch)
+}
+
+/// Dual-tree swept-AABB query returning candidate `(cloth_tri, collider_tri)`
+/// pairs between a caller-built swept `cloth_bvh` and `col.bvh` (zero allocs when warm).
+priv fn meshcol_query_swept_tris(
+    col: MeshCollider, cloth_bvh: ContactBvh, mut scratch: MeshColScratch, mut out: Vec<ContactPair>,
+) {
+    bvh_query_pair(cloth_bvh, col.bvh, mut scratch.pair_stack, mut out)
+}
+
+/// Swept-AABB query for a cloth triangle slice moving linearly `pos0 -> pos1`
+/// (inflated by `margin`) against `col.bvh`, without requiring a cloth BVH.
+priv fn meshcol_query_swept_tri_list(
+    col: MeshCollider, pos0: [space3d.Vec3], pos1: [space3d.Vec3], tris: [ContactTri],
+    margin: f64, mut scratch: MeshColScratch, mut out: Vec<ContactPair>,
+) {
+    out.clear()
+    if col.bvh.nodes.is_empty() || tris.is_empty() { return }
+    for i in 0..tris.len() {
+        let box = contact_aabb_swept_tri(pos0, pos1, tris[i], margin)
+        bvh_query_aabb(col.bvh, box, mut scratch.hits)
+        let ci = i.to_u32()
+        for j in 0..scratch.hits.len() {
+            out.push(ContactPair { a: ci, b: scratch.hits[j] })
+        }
+    }
+}
