@@ -329,12 +329,7 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
     id<MTLTexture> guideOutput = frame->primary;
     if (frame->detail2x) {
         plate = &detailPlate;
-        if (backdrop && !(backdrop = detail_backdrop(cb, backdrop, w, h, err, cap))) return false;
-        if (guideOutput) {
-            frame->primary = bs_metal_texture(MTLPixelFormatRG32Float, w, h,
-                                               MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, 1);
-            if (!frame->primary) return error(err, cap, "Scene3D 2x primary allocation failed");
-        }
+        if (!detail_prepare(cb, frame, &backdrop, guideOutput != nil, warm, w, h, err, cap)) return false;
     }
     const float *c = frame->camera;
     unsigned moving = bs_traversal(frame);
@@ -491,6 +486,7 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
         id<MTLBlitCommandEncoder> clr = bs_metal_blit(cb, "Scene3D clear crop plate", err, cap);
         if (!clr) return false;
         [clr fillBuffer:plate->buf range:NSMakeRange(0, (NSUInteger)plate->bpr * h) value:0];
+        if (frame->detail2x && frame->primary) detail_clear_primary(clr, plate, frame->primary, w, h);
         [clr endEncoding];
     }
     id<MTLTexture> raw=passes || post ? radiance[0] : plate->tex;
@@ -598,7 +594,8 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
     return !aov.mask || bs_trace_aov_write(&aov,(uint32_t)c[BS_CAM_SAMPLE_TICK],err,cap);
 }
 
-static bool finish_trace(BsTrace *frame, bool ok) {
+static bool finish_trace(BsTrace *frame, id<MTLTexture> primary, bool ok) {
+    frame->primary = primary;
     if (!ok) {
         (void)bs_trace_oidn_finish(NULL, 0u);
         viewerIdW = viewerIdH = 0;
@@ -615,13 +612,14 @@ static bool finish_trace(BsTrace *frame, bool ok) {
 bool bs_trace_render(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate, id<MTLTexture> backdrop,
                      uint32_t w, uint32_t h, char *err, size_t cap) {
     sync_bank();
+    id<MTLTexture> primary = frame->primary;
     if (frame->detail2x) {
         if (w > 8192 || h > 8192)
-            return finish_trace(frame,error(err,cap,"Scene3D trace detail 2 exceeds Metal's 16384 pixel limit (maximum output 8192 per axis)"));
+            return finish_trace(frame,primary,error(err,cap,"Scene3D trace detail 2 exceeds Metal's 16384 pixel limit (maximum output 8192 per axis)"));
         w *= 2;
         h *= 2;
-    } else if (detailPlate.buf) {
-        detailPlate = (BsSharedTex){0};
+    } else {
+        detail_release();
     }
     if (frame->mergeCount) {
         const char *skip = backdrop ? "backdrop"
@@ -631,21 +629,21 @@ bool bs_trace_render(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate
             : frame->spheres.totalCount ? "spheres"
             : NULL;
         if (!skip)
-            return finish_trace(frame, bs_trace_render_merge(cb, frame, plate, &features, w, h, err, cap));
+            return finish_trace(frame, primary, bs_trace_render_merge(cb, frame, plate, &features, w, h, err, cap));
         if (getenv("BLOODSHOT_GPU_INFO") != NULL)
             fprintf(stderr, "trace: merge f%u skipped (%s)\n",
                     (unsigned)frame->camera[BS_CAM_SAMPLE_TICK], skip);
     }
     bool temporal=frame->camera[BS_CAM_HISTORY_COUNT]>0;
     if (temporal && frame->camera[BS_CAM_DENOISE_PASSES]>0 && !bs_history_setup(&features,w,h,frame,err,cap))
-        return finish_trace(frame, false);
+        return finish_trace(frame, primary, false);
     if (!temporal) {
         bool ok = bs_trace_render_exposure(cb,frame,plate,backdrop,false,NULL,w,h,err,cap);
         if (ok && frame->viewerBatch) viewerCount = frame->viewerStart + (uint32_t)frame->camera[BS_CAM_SPP];
-        return finish_trace(frame, ok);
+        return finish_trace(frame, primary, ok);
     }
-    if (backdrop) return finish_trace(frame, error(err,cap,"temporal Scene3D needs a dome instead of a separate animated backdrop"));
-    return finish_trace(frame, bs_trace_render_history(cb, frame, plate, w, h, err, cap));
+    if (backdrop) return finish_trace(frame, primary, error(err,cap,"temporal Scene3D needs a dome instead of a separate animated backdrop"));
+    return finish_trace(frame, primary, bs_trace_render_history(cb, frame, plate, w, h, err, cap));
 }
 
 static uint32_t viewer_outline_paint(uint32_t draw_index, uint32_t w, uint32_t h,

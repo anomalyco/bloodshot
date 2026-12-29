@@ -1,0 +1,153 @@
+/// Verify 2x Scene3D backdrop and primary texture reuse across exposures,
+/// backdrop toggles, resizes, cropped regions, and 2x/1x transitions.
+namespace bloodshot
+
+priv const DETAIL_REUSE_MSL: str = "
+kernel void sky(device half4 *img [[buffer(0)]], constant BmCustomUni &u [[buffer(1)]],
+                uint2 p [[thread_position_in_grid]]) {
+    img[p.y*u.stride+p.x] = half4(u.params[0] + 2.0f*float(p.x&1u), 0.0f, 0.0f, 1.0f);
+}
+kernel void probe(device half4 *img [[buffer(0)]], constant BmCustomUni &u [[buffer(1)]],
+                  const device half4 *src [[buffer(2)]], texture2d<float,access::read> rays [[texture(10)]],
+                  uint2 p [[thread_position_in_grid]]) {
+    uint i = p.y*u.stride+p.x;
+    float2 ray = rays.read(p).rg;
+    img[i] = half4(ray.x==1e30f ? 12.f : min(ray.x, 11.f), ray.y, src[i].r, 1.f);
+}"
+
+@derive(Copy)
+priv struct DetailReuseRig {
+    priv box: MeshId
+    priv sky: bloodshot.gpu.ShaderId
+    priv post: bloodshot.gpu.ShaderId
+    priv backdrop: bool = true
+    priv sky_red: f32 = 4.0
+    priv box_x: f32 = -1.75
+}
+
+impl Painter for DetailReuseRig {
+    fn draw(r: DetailReuseRig, _sample: Sample, mut stage: Stage, mut view: ui.View<PreviewMsg>) {
+        view.stack("detail_reuse", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+        let params = bloodshot.gpu.CustomParams.zero().set(0, r.sky_red)
+        if r.backdrop { stage.full_frame(r.sky.stamp(params), 0.0) }
+        stage.full_frame(r.post.stamp(params), 0.0)
+        let cam = Camera3D { eye: v3(0.0, 1.5, 5.5), target: v3(0.0, 1.5, 0.0), fov_y_deg: 36.0, focus_distance: 5.5 }
+        stage.scene3d.begin(cam, Trace3D {
+            sample_key: .Some(29u64), spp: 4u32, bounces: 1u32, exposure: 0.5, environment: v3(2.0, 0.0, 0.0)
+        })
+        stage.scene3d.instance(r.box, Transform3D.at(v3(r.box_x, 1.5, 0.0)), Material3D { emission: v3(12.0, 0.0, 0.0) })
+        stage.set_cinema_grade(bloodshot.gpu.CinemaGrade.studio_neutral())
+    }
+}
+
+priv fn detail_reuse_scene(w: u32, h: u32, trace_detail: u32) -> (Scene<DetailReuseRig>, CanvasSpec) fails { Error } {
+    let g = Geometry3D {}
+    let box = g.add(Mesh3D.slab(v3(1.0, 1.5, 0.4), 0.0))
+    let shaders = bloodshot.gpu.ShaderTable {}
+    let sky = shaders.add(bloodshot.gpu.CustomShaderSpec { id: 0u32, name: "sky", entry: "sky", msl: DETAIL_REUSE_MSL })?
+    let post = shaders.add(bloodshot.gpu.CustomShaderSpec { id: 0u32, name: "probe", entry: "probe", msl: DETAIL_REUSE_MSL })?
+    let spec = CanvasSpec {
+        trace_detail, width_px: EvenPx(w), height_px: EvenPx(h), scale: .OneX,
+        shutter_samples: SubSamples(1u8), ..CanvasSpec.hd1080p60()
+    }
+    let scene = Scene<DetailReuseRig> {
+        title: "Detail reuse", rig: DetailReuseRig { box, sky, post }, geometry: move g, shaders: move shaders,
+        spec, duration_ns: NS_PER_S, tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: NS_PER_S }, audio: []
+    }
+    (scene, spec)
+}
+
+priv fn detail_reuse_capture(
+    mut reader: SceneReader, scene: Scene<DetailReuseRig>, spec: CanvasSpec, tag: str,
+) -> Vec<f32> needs { Host, ui.WindowHost, std.sys.Fs, std.sys.Env } fails { Error } {
+    let blur = BlurConfig { mode: .Fixed { samples: spec.shutter_samples }, kernel: .Hann, dither: false }
+    let pixels = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+    let out = std.buf.slice_mut<u8>(mut pixels, 0, spec.frame_bytes())
+    let (pid, nonce) = std.sys.Fs.temp_seed("detail_reuse")
+    let path = std.path.join_in(std.path.host_flavor(), std.sys.Fs.resolve("target") ?? "target", "detail-reuse-${pid}-${nonce}-${tag}.exr")
+    defer { std.sys.Fs.remove(path) ?? () }
+    reader.read_negative(scene, 0, blur, mut out, path)?
+    let img = decode_exr_rgba(path)?
+    img.rgba
+}
+
+priv fn detail_reuse_run() needs { Host, ui.WindowHost, std.sys.Fs, std.sys.Env } fails { Error } {
+    let (scene, spec) = detail_reuse_scene(90u32, 48u32, 2u32)?
+    let reader = SceneReader.open(scene, spec)?
+    let baseline: Vec<f32> = []
+    let first_err: Option<Error> = try {
+        // Frame 0: baseline (backdrop on, sky_red=4, box on left).
+        let f0 = detail_reuse_capture(mut reader, scene, spec, "f0")?
+        // Frame 1: different backdrop and moved box (populates cached 2x textures with new values).
+        scene.rig.sky_red = 10.0
+        scene.rig.box_x = 1.75
+        let f1 = detail_reuse_capture(mut reader, scene, spec, "f1")?
+        let left = 4u64 * (24 * 90 + 20)
+        let right = 4u64 * (24 * 90 + 70)
+        assert f0[left] > 5.5 && f0[left] < 5.7 && f0[right] == 12.0 && f0[right + 2] == 2.0
+        assert f1[left] == 12.0 && f1[left + 2] == 5.0 && f1[right] > 5.5 && f1[right] < 5.7
+        // Frame 2: replay baseline -> bit-identical (no stale backdrop or primary).
+        scene.rig.sky_red = 4.0
+        scene.rig.box_x = -1.75
+        let f2 = detail_reuse_capture(mut reader, scene, spec, "f2")?
+        assert count_diff_bits(f0, f2) == 0
+        // Frame 3: toggle backdrop off -> falls back to environment (2.0 * 0.5 = 1.0).
+        scene.rig.backdrop = false
+        let f3 = detail_reuse_capture(mut reader, scene, spec, "f3")?
+        assert f3[right] == 12.0 && f3[right + 2] == 1.0
+        // Frame 4: toggle backdrop back on -> bit-identical to baseline.
+        scene.rig.backdrop = true
+        let f4 = detail_reuse_capture(mut reader, scene, spec, "f4")?
+        assert count_diff_bits(f0, f4) == 0
+        // Frame 5: cropped ROI after full frame -> inside matches, outside primary is cleared to (0, 0).
+        defer Host.pathtrace_region(0u32, 0u32, 0u32, 0u32)
+        Host.pathtrace_region(12u32, 16u32, 20u32, 16u32)
+        let crop = detail_reuse_capture(mut reader, scene, spec, "crop")?
+        cp_assert_roi_exact(f0, crop, 90u32, CpRoi { x: 12, y: 16, w: 20, h: 16 })
+        assert crop[0] == 0.0 && crop[1] == 0.0 && crop[right] == 0.0 && crop[right + 1] == 0.0
+        Host.pathtrace_region(0u32, 0u32, 0u32, 0u32)
+        baseline = move f0
+        .None
+    } catch { e => .Some(e) }
+    reader.close()
+    if first_err is .Some(e) { fail e }
+
+    // Resize to 64x32 at 2x, then drop to 1x (releases cached 2x textures), then return to 90x48 at 2x.
+    let (small_scene, small_spec) = detail_reuse_scene(64u32, 32u32, 2u32)?
+    let small_reader = SceneReader.open(small_scene, small_spec)?
+    let small_err: Option<Error> = try {
+        let s0 = detail_reuse_capture(mut small_reader, small_scene, small_spec, "s0")?
+        let s1 = detail_reuse_capture(mut small_reader, small_scene, small_spec, "s1")?
+        assert s0.len() == 64 * 32 * 4 && count_diff_bits(s0, s1) == 0
+        .None
+    } catch { e => .Some(e) }
+    small_reader.close()
+    if small_err is .Some(e) { fail e }
+
+    let (one_scene, one_spec) = detail_reuse_scene(64u32, 32u32, 1u32)?
+    let one_reader = SceneReader.open(one_scene, one_spec)?
+    let one_err: Option<Error> = try {
+        let o0 = detail_reuse_capture(mut one_reader, one_scene, one_spec, "o0")?
+        assert o0.len() == 64 * 32 * 4
+        .None
+    } catch { e => .Some(e) }
+    one_reader.close()
+    if one_err is .Some(e) { fail e }
+
+    let (back_scene, back_spec) = detail_reuse_scene(90u32, 48u32, 2u32)?
+    let back_reader = SceneReader.open(back_scene, back_spec)?
+    let back_err: Option<Error> = try {
+        let b0 = detail_reuse_capture(mut back_reader, back_scene, back_spec, "b0")?
+        assert count_diff_bits(baseline, b0) == 0
+        .None
+    } catch { e => .Some(e) }
+    back_reader.close()
+    if back_err is .Some(e) { fail e }
+}
+
+test "bloodshot.gpu: 2x reuses backdrop and primary textures deterministically across toggles, crop and resize" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, ui.WindowHost, std.sys.SystemFs, std.sys.SystemEnv } {
+        detail_reuse_run()?
+    }
+}

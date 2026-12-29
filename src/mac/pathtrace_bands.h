@@ -146,7 +146,7 @@ static bool ensure_band_scratch(BsTrace *frame, const BsBandPlan *plan, unsigned
     const bool needGuides = passes > 0u || generic;
     const uint32_t gw = needGuides ? sw : 1u, gh = needGuides ? sh : 1u;
 
-    if (detailPlate.buf) detailPlate = (BsSharedTex){0};
+    detail_release();
     fog = nil; fogTmp = nil; focused = nil;
     reservoirs = nil; diGuide = nil;
     if (!hasFront) glints = nil;
