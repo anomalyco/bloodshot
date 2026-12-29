@@ -288,3 +288,202 @@ test "bloodshot.gpu: static Groom3D BLAS compaction shrinks dense static grooms 
         assert m1[17] == m0[17]
     }
 }
+
+priv extern service LinuxBvhStatsHost {
+    @target(os: "linux")
+    fn stats(mut out: [u64]) -> u64 = "bloodshot_trace_bvh_stats"
+}
+
+priv fn read_linux_bvh_stats() -> (u64, u64) needs { LinuxBvhStatsHost } {
+    let out: [u64; 2] = [0u64; 2]
+    assert LinuxBvhStatsHost.stats(mut out) == 1u64
+    (out[0], out[1])
+}
+
+priv fn assert_pixels_identical(a: [f32], b: [f32]) {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert std.f32.is_finite(a[i])
+        assert a[i].to_bits() == b[i].to_bits()
+    }
+}
+
+priv fn evict_linux_bvh_bank() needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let p = g.add(Mesh3D.octahedron(0.1))
+    let s = Scene3D {}
+    s.begin(bc_cam(), Trace3D { sample_key: .Some(1u64), spp: 1u32, bounces: 1u32, denoise_passes: 0u32 })
+    s.instance(p, Transform3D {}, Material3D { emission: v3(0.1, 0.1, 0.1) })
+    let _ = trace_size(g, s, 4u32, 4u32)?
+}
+
+priv fn build_sphere_cylinder_bank(sphere: Mesh3D, segs: u64, cyl_first: bool) -> (Geometry3D, MeshId, MeshId, MeshId) {
+    let g = Geometry3D {}
+    let cyl_mesh = Mesh3D.cylinder(0.35, 1.0, segs, true)
+    if cyl_first {
+        let cyl = g.add(move cyl_mesh)
+        let sph = g.add(sphere.clone())
+        let panel = g.add(Mesh3D.panel())
+        return (move g, sph, cyl, panel)
+    }
+    let panel = g.add(Mesh3D.panel())
+    let sph = g.add(sphere.clone())
+    let cyl = g.add(move cyl_mesh)
+    (move g, sph, cyl, panel)
+}
+
+priv fn trace_sphere_cylinder(g: Geometry3D, sph: MeshId, cyl: MeshId, panel: MeshId, key: u64) -> Vec<f32> needs { Host } fails { Error } {
+    let s = Scene3D {}
+    s.begin(bc_cam(), Trace3D {
+        sample_key: .Some(key), spp: 2u32, bounces: 2u32, denoise_passes: 0u32
+        environment: v3(0.04, 0.05, 0.07), firefly_limit: 0.0
+    })
+    s.directional(panel, v3(-0.35, -0.45, -0.82), 0.5, v3(3.0, 2.8, 2.5))
+    s.instance(sph, Transform3D.at(v3(-0.5, 0.0, 0.0)), Material3D { albedo: v3(0.72, 0.58, 0.44), roughness: 0.4 })
+    s.instance(cyl, Transform3D.at(v3(0.55, 0.0, 0.0)), Material3D { albedo: v3(0.3, 0.6, 0.8), roughness: 0.3 })
+    trace_size(g, s, 24u32, 24u32)?
+}
+
+priv fn build_painted_bank(sphere: Mesh3D, paint_r: f32) -> (Geometry3D, MeshId, MeshId, MeshId) fails { Error } {
+    let g = Geometry3D {}
+    let quad = Mesh3D.panel()
+    let m = Mesh3D {}
+    for i in 0..6u64 {
+        let j = quad.indices[i].to_u64()
+        m.vertex(quad.positions[j].mul(1.2), quad.normals[j], quad.uvs[j].u, quad.uvs[j].v)
+    }
+    m.triangle(0, 1, 2)
+    m.triangle(3, 4, 5)
+    let c = Paint3D.srgb(200u8, 120u8, 60u8, v3(0.0, 0.0, 1.0))
+    // Place the painted mesh first so edits go through the full-bank replacement path.
+    let wall = g.painted_mesh(move m, [c, c, c, c, c, c])?
+    g.vertices[8 * 6] = paint_r
+    let sph = g.add(sphere.clone())
+    let panel = g.add(Mesh3D.panel())
+    (move g, wall, sph, panel)
+}
+
+test "bloodshot.gpu: linux per-mesh BVH reuse survives topology changes and reorders with exact parity" {
+    if std.os.target_os() != 0u8 { return }
+    provide { Host, LinuxBvhStatsHost } {
+        let sphere = Mesh3D.sphere(0.6, 2u64)
+
+        // 1. Cylinder-last and cylinder-first: grow (12 -> 13) and shrink (13 -> 9).
+        for order in 0..2u64 {
+            let cyl_first = order == 1u64
+            evict_linux_bvh_bank()?
+            let (g0, s0, c0, p0) = build_sphere_cylinder_bank(sphere, 12u64, cyl_first)
+            let (b0, r0) = read_linux_bvh_stats()
+            let _ = trace_sphere_cylinder(g0, s0, c0, p0, 20u64)?
+            let (b1, r1) = read_linux_bvh_stats()
+            assert b1 - b0 == 3u64 && r1 - r0 == 0u64
+
+            let (g1, s1, c1, p1) = build_sphere_cylinder_bank(sphere, 13u64, cyl_first)
+            let grow_warm = trace_sphere_cylinder(g1, s1, c1, p1, 21u64)?
+            let (b2, r2) = read_linux_bvh_stats()
+            assert b2 - b1 == 1u64 && r2 - r1 == 2u64
+
+            let (g2, s2, c2, p2) = build_sphere_cylinder_bank(sphere, 9u64, cyl_first)
+            let shrink_warm = trace_sphere_cylinder(g2, s2, c2, p2, 22u64)?
+            let (b3, r3) = read_linux_bvh_stats()
+            assert b3 - b2 == 1u64 && r3 - r2 == 2u64
+
+            // Compare both cached frames against fresh (evicted) renders bit-for-bit.
+            evict_linux_bvh_bank()?
+            let grow_fresh = trace_sphere_cylinder(g1, s1, c1, p1, 21u64)?
+            assert_pixels_identical(grow_warm.view_of(), grow_fresh.view_of())
+
+            evict_linux_bvh_bank()?
+            let shrink_fresh = trace_sphere_cylinder(g2, s2, c2, p2, 22u64)?
+            assert_pixels_identical(shrink_warm.view_of(), shrink_fresh.view_of())
+        }
+
+        // 2. Reorder: cylinder-first(9) -> cylinder-last(9) reuses all three meshes (0 builds).
+        evict_linux_bvh_bank()?
+        let (gf, sf, cf, pf) = build_sphere_cylinder_bank(sphere, 9u64, true)
+        let _ = trace_sphere_cylinder(gf, sf, cf, pf, 30u64)?
+        let (gl, sl, cl, pl) = build_sphere_cylinder_bank(sphere, 9u64, false)
+        let (sb0, sr0) = read_linux_bvh_stats()
+        let swap_warm = trace_sphere_cylinder(gl, sl, cl, pl, 31u64)?
+        let (sb1, sr1) = read_linux_bvh_stats()
+        assert sb1 - sb0 == 0u64 && sr1 - sr0 == 3u64
+        evict_linux_bvh_bank()?
+        let swap_fresh = trace_sphere_cylinder(gl, sl, cl, pl, 31u64)?
+        assert_pixels_identical(swap_warm.view_of(), swap_fresh.view_of())
+
+        // 3. Single-element mutations on the non-final sphere (pos, normal, UV, index) rebuild only it.
+        for kind in 0..4u64 {
+            evict_linux_bvh_bank()?
+            let (gb, sbm, cbm, pbm) = build_sphere_cylinder_bank(sphere, 10u64, true)
+            let _ = trace_sphere_cylinder(gb, sbm, cbm, pbm, 40u64)?
+            let sph_v = 8u64 * gb.spans[4].to_u64()
+            let sph_i = gb.spans[6].to_u64()
+            // Mutate an interior vertex/index away from the sampled bucket-hash offsets.
+            if kind == 0u64 { gb.vertices[sph_v + 8u64 * 17u64] += 0.25 }
+            else if kind == 1u64 { gb.vertices[sph_v + 8u64 * 17u64 + 3u64] = -gb.vertices[sph_v + 8u64 * 17u64 + 3u64] }
+            else if kind == 2u64 { gb.vertices[sph_v + 8u64 * 17u64 + 6u64] += 0.125 }
+            else {
+                let tmp = gb.indices[sph_i + 15u64]
+                gb.indices[sph_i + 15u64] = gb.indices[sph_i + 16u64]
+                gb.indices[sph_i + 16u64] = tmp
+            }
+            let (mb0, mr0) = read_linux_bvh_stats()
+            let mut_warm = trace_sphere_cylinder(gb, sbm, cbm, pbm, 41u64 + kind)?
+            let (mb1, mr1) = read_linux_bvh_stats()
+            assert mb1 - mb0 == 1u64 && mr1 - mr0 == 2u64
+            evict_linux_bvh_bank()?
+            let mut_fresh = trace_sphere_cylinder(gb, sbm, cbm, pbm, 41u64 + kind)?
+            assert_pixels_identical(mut_warm.view_of(), mut_fresh.view_of())
+        }
+
+        // 4. Single paint-value mutation on a non-final painted mesh rebuilds only it.
+        evict_linux_bvh_bank()?
+        let (pg0, pw0, ps0, pp0) = build_painted_bank(sphere, 0.8)?
+        let _ = trace_sphere_cylinder(pg0, ps0, pw0, pp0, 50u64)?
+        let (pg1, pw1, ps1, pp1) = build_painted_bank(sphere, 0.1)?
+        let (pb0, pr0) = read_linux_bvh_stats()
+        let paint_warm = trace_sphere_cylinder(pg1, ps1, pw1, pp1, 51u64)?
+        let (pb1, pr1) = read_linux_bvh_stats()
+        assert pb1 - pb0 == 1u64 && pr1 - pr0 == 2u64
+        evict_linux_bvh_bank()?
+        let paint_fresh = trace_sphere_cylinder(pg1, ps1, pw1, pp1, 51u64)?
+        assert_pixels_identical(paint_warm.view_of(), paint_fresh.view_of())
+
+        // 5. Validation failure leaves the resident bank intact without stealing donated trees.
+        evict_linux_bvh_bank()?
+        let (vg, vs, vc, vp) = build_sphere_cylinder_bank(sphere, 10u64, true)
+        let valid_px = trace_sphere_cylinder(vg, vs, vc, vp, 60u64)?
+        let (bad_g, bad_s, bad_c, bad_p) = build_sphere_cylinder_bank(sphere, 11u64, true)
+        bad_g.indices[0] = 999999u32
+        let (eb0, er0) = read_linux_bvh_stats()
+        let failed = try {
+            let _ = trace_sphere_cylinder(bad_g, bad_s, bad_c, bad_p, 61u64)?
+            false
+        } catch { Error { .. } => true }
+        assert failed
+        let (eb1, er1) = read_linux_bvh_stats()
+        assert eb1 == eb0 && er1 == er0
+        let replay_px = trace_sphere_cylinder(vg, vs, vc, vp, 60u64)?
+        let (eb2, er2) = read_linux_bvh_stats()
+        assert eb2 == eb0 && er2 == er0
+        assert_pixels_identical(valid_px.view_of(), replay_px.view_of())
+
+        // 6. Duplicate mesh copies move each old BVH at most once (no aliasing or double-free).
+        evict_linux_bvh_bank()?
+        let dg0 = Geometry3D {}
+        let dp0 = dg0.add(Mesh3D.panel())
+        let ds0 = dg0.add(sphere.clone())
+        let _ = bc_trace_mesh(dg0, ds0, dp0, 70u64, 16u32, 16u32)?
+        let dg1 = Geometry3D {}
+        let dp1 = dg1.add(Mesh3D.panel())
+        let ds1 = dg1.add(sphere.clone())
+        let ds2 = dg1.add(sphere.clone())
+        let (db0, dr0) = read_linux_bvh_stats()
+        let dup_warm = trace_sphere_cylinder(dg1, ds1, ds2, dp1, 71u64)?
+        let (db1, dr1) = read_linux_bvh_stats()
+        assert db1 - db0 == 1u64 && dr1 - dr0 == 2u64
+        evict_linux_bvh_bank()?
+        let dup_fresh = trace_sphere_cylinder(dg1, ds1, ds2, dp1, 71u64)?
+        assert_pixels_identical(dup_warm.view_of(), dup_fresh.view_of())
+    }
+}
