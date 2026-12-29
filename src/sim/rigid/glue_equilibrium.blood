@@ -1,0 +1,620 @@
+/// Pure-`f64` 6x6 block-LDL^T static equilibrium solver with unilateral
+/// Coulomb-cone support balancing for glued rigid-body fracture assemblies.
+///
+/// Each free shard carries a 6-DOF small-displacement twist `u = (d, theta)`
+/// about its stiffness-weighted joint centroid. Intact bonds contribute
+/// frame-invariant axial/shear and bend/twist blocks `B(r)^T K_e B(r)`,
+/// factored via deterministic minimum-degree 6x6 block-LDL^T static
+/// condensation with pivot-level Tikhonov pinning for singular/ungrounded
+/// modes. Unilateral supports `f_j in K_j` (`f_n >= 0`, `|f_t| <= mu * f_n`)
+/// are solved against the single augmented factorization `K + rho * J^T J`
+/// via primal-dual Douglas-Rachford/ADMM splitting (the two-operator case of
+/// Davis-Yin splitting, with optional linear compliance `c_j >= 0`) and exact
+/// Euclidean Moreau projection onto each Coulomb cone. All buffers live in
+/// `GlueEqScratch` for zero warm-step heap allocations and determinism.
+///
+/// Attribution (MIT License elected from dual `MIT OR Apache-2.0`):
+/// Adapted from `voyager-so/physika` `engine/solvers/fracture/equilibrium.h`
+/// and `engine/solvers/fracture/glue.cpp`
+/// (commit `8afe8689e6494778b46c5f6d72001c03178362d1`),
+/// Copyright (c) 2026 Nullframe, Inc.
+namespace bloodshot
+
+priv const GLUEEQ_ZERO_EPS: f64 = 1.0e-30
+priv const GLUEEQ_SCALE_FLOOR: f64 = 1.0e-12
+
+/// One rigid shard in a glued assembly (SI units: m, kg, N, N*m).
+priv struct GlueEqBody {
+    priv com: space3d.Vec3 = space3d.Vec3 {}, priv mass: f64 = 1.0
+    priv force: space3d.Vec3 = space3d.Vec3 {}, priv torque: space3d.Vec3 = space3d.Vec3 {}
+    priv grounded: bool = false
+}
+
+/// One 6-DOF elastic glue bond connecting `a` to `b` (or static ground when `.None`).
+priv struct GlueEqBond {
+    priv a: u32 = 0u32, priv b: Option<u32> = .None, priv intact: bool = true
+    priv anchor: space3d.Vec3 = space3d.Vec3 {}
+    /// World-space normal pointing from `a` toward `b` (normalized internally).
+    priv normal: space3d.Vec3 = space3d.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    priv k_axial: f64 = 1.0e6, priv k_shear: f64 = 1.0e6
+    priv k_bend: f64 = 1.0e6, priv k_twist: f64 = 1.0e6
+    priv tensile_limit: f64 = 1.0e12, priv compressive_limit: f64 = 1.0e12
+    priv shear_limit: f64 = 1.0e12, priv bend_limit: f64 = 1.0e12, priv twist_limit: f64 = 1.0e12
+}
+
+/// One unilateral ground/support contact (`normal` points into `body`, `f . n >= 0`).
+priv struct GlueEqSupport {
+    priv body: u32 = 0u32
+    priv point: space3d.Vec3 = space3d.Vec3 {}
+    priv normal: space3d.Vec3 = space3d.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    priv friction: f64 = 0.0, priv compliance: f64 = 0.0
+}
+
+/// Per-solve options for `glueeq_solve`.
+@derive(Copy)
+priv struct GlueEqOptions {
+    priv max_iters: u32 = 512u32, priv tolerance: f64 = 1.0e-10, priv pivot_rel: f64 = 1.0e-12
+    priv support_penalty: Option<f64> = .None, priv relaxation: f64 = 1.0
+}
+
+/// Solved internal wrench (exerted by `a` on `b` at `anchor`) and utilization.
+priv struct GlueEqBondResult {
+    priv force: space3d.Vec3 = space3d.Vec3 {}, priv torque: space3d.Vec3 = space3d.Vec3 {}
+    priv tension: f64 = 0.0, priv compression: f64 = 0.0, priv shear: f64 = 0.0
+    priv bend: f64 = 0.0, priv twist: f64 = 0.0, priv ratio: f64 = 0.0, priv broken: bool = false
+}
+
+/// Summary of one `glueeq_solve` call.
+@derive(Copy)
+priv struct GlueEqReport {
+    priv converged: bool = false, priv iters: u32 = 0u32
+    priv max_residual: f64 = 0.0, priv max_ratio: f64 = 0.0
+    priv broken_count: u32 = 0u32, priv regularized_pivots: u32 = 0u32
+}
+
+@derive(Copy)
+priv struct GlueEqVec6 { priv v: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+
+priv struct GlueEqMat6 {
+    priv m: [f64; 36] = [
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ]
+}
+
+@derive(Copy)
+priv struct GlueEqRow { priv node: u32 = 0u32, priv link_begin: u32 = 0u32, priv link_end: u32 = 0u32 }
+
+@derive(Copy)
+priv struct GlueEqStiff { priv ax: f64 = 0.0, priv sh: f64 = 0.0, priv bd: f64 = 0.0, priv tw: f64 = 0.0 }
+
+priv struct GlueEqSupState {
+    priv free_idx: Option<u32> = .None
+    priv arm: space3d.Vec3 = space3d.Vec3 {}, priv normal: space3d.Vec3 = space3d.Vec3 {}
+    priv mu: f64 = 0.0, priv comp: f64 = 0.0
+    priv force: space3d.Vec3 = space3d.Vec3 {}, priv rhs: space3d.Vec3 = space3d.Vec3 {}
+}
+
+/// Reusable working buffers for `glueeq_solve` (zero heap allocations once warmed).
+priv struct GlueEqScratch {
+    priv body_to_free: Vec<Option<u32>> = [], priv free_to_body: Vec<u32> = []
+    priv ref_pts: Vec<space3d.Vec3> = [], priv ref_weights: Vec<f64> = []
+    priv diag: Vec<GlueEqMat6> = [], priv head: Vec<Option<u32>> = []
+    priv deg: Vec<u32> = [], priv alive: Vec<bool> = []
+    priv edge_col: Vec<u32> = [], priv edge_next: Vec<Option<u32>> = [], priv edge_mat: Vec<GlueEqMat6> = []
+    priv star_col: Vec<u32> = [], priv star_mat: Vec<GlueEqMat6> = []
+    priv rows: Vec<GlueEqRow> = [], priv row_inv: Vec<GlueEqMat6> = []
+    priv link_col: Vec<u32> = [], priv link_mat: Vec<GlueEqMat6> = []
+    priv ext_load: Vec<GlueEqVec6> = [], priv disp: Vec<GlueEqVec6> = [], priv resid: Vec<GlueEqVec6> = []
+    priv sups: Vec<GlueEqSupState> = []
+}
+
+@inline priv fn glueeq_vec3_finite(v: space3d.Vec3) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z)
+}
+@inline priv fn glueeq_vec3_len(v: space3d.Vec3) -> f64 { std.f64.sqrt(v.dot(v)) }
+
+@inline priv fn glueeq_sanitize_vec3(v: space3d.Vec3, mut invalid: bool) -> space3d.Vec3 {
+    if glueeq_vec3_finite(v) { return v }
+    invalid = true; space3d.Vec3 {}
+}
+@inline priv fn glueeq_sanitize_unit(v: space3d.Vec3, mut invalid: bool) -> space3d.Vec3 {
+    if !glueeq_vec3_finite(v) { invalid = true; return space3d.Vec3.new(0.0, 1.0, 0.0) }
+    let n2 = v.dot(v)
+    if !(n2 > GLUEEQ_ZERO_EPS) || !std.f64.is_finite(n2) { return space3d.Vec3.new(0.0, 1.0, 0.0) }
+    v.scaled(1.0 / std.f64.sqrt(n2))
+}
+@inline priv fn glueeq_sanitize_nonneg(x: f64, mut invalid: bool) -> f64 {
+    if !std.f64.is_finite(x) { invalid = true; return 0.0 }
+    if x > 0.0 { x } else { 0.0 }
+}
+
+@inline priv fn glueeq_bond_stiff(b: GlueEqBond, mut invalid: bool) -> GlueEqStiff {
+    GlueEqStiff {
+        ax: glueeq_sanitize_nonneg(b.k_axial, mut invalid),
+        sh: glueeq_sanitize_nonneg(b.k_shear, mut invalid),
+        bd: glueeq_sanitize_nonneg(b.k_bend, mut invalid),
+        tw: glueeq_sanitize_nonneg(b.k_twist, mut invalid),
+    }
+}
+
+@inline priv fn glueeq_bond_endpoints(nb: u64, b: GlueEqBond, map: [Option<u32>]) -> Option<(Option<u32>, Option<u32>)> {
+    if !b.intact || b.a.to_u64() >= nb { return .None }
+    let fa = map[b.a.to_u64()]
+    let fb: Option<u32> = match b.b {
+        .None => .None
+        .Some(bi) => {
+            if bi.to_u64() >= nb || bi == b.a { return .None }
+            map[bi.to_u64()]
+        }
+    }
+    if fa is .None && fb is .None { return .None }
+    .Some((fa, fb))
+}
+
+@inline priv fn glueeq_mat_add_mul(mut dst: GlueEqMat6, a: GlueEqMat6, b: GlueEqMat6, sign: f64, trans_a: bool) {
+    for i in 0..6u64 {
+        let ib = i * 6
+        for k in 0..6u64 {
+            let s = sign * (if trans_a { a.m[k * 6 + i] } else { a.m[ib + k] })
+            if s == 0.0 { continue }
+            let kb = k * 6
+            for j in 0..6u64 { dst.m[ib + j] += s * b.m[kb + j] }
+        }
+    }
+}
+
+@inline priv fn glueeq_mat_mul_vec(a: GlueEqMat6, x: GlueEqVec6) -> GlueEqVec6 {
+    let out = GlueEqVec6 {}
+    for i in 0..6u64 {
+        let ib = i * 6
+        let sum = 0.0
+        for j in 0..6u64 { sum += a.m[ib + j] * x.v[j] }
+        out.v[i] = sum
+    }
+    out
+}
+
+/// Lever-arm map `B(r)` taking `(d, theta)` to `(d + theta x r, theta)` at `ref + r`.
+@inline priv fn glueeq_arm_matrix(r: space3d.Vec3) -> GlueEqMat6 {
+    let b = GlueEqMat6 {}
+    for i in 0..6u64 { b.m[i * 6 + i] = 1.0 }
+    b.m[4] = r.z; b.m[5] = -r.y; b.m[9] = -r.z
+    b.m[11] = r.x; b.m[15] = r.y; b.m[16] = -r.x
+    b
+}
+
+/// Compute `B(r)^T * K_e` for a frame-invariant axial/shear + bend/twist bond.
+priv fn glueeq_arm_t_stiff(b: GlueEqMat6, n: space3d.Vec3, ks: GlueEqStiff) -> GlueEqMat6 {
+    let ke = GlueEqMat6 {}
+    let nv: [f64; 3] = [n.x, n.y, n.z]
+    let dl = ks.ax - ks.sh
+    let da = ks.tw - ks.bd
+    for i in 0..3u64 {
+        ke.m[i * 6 + i] = ks.sh
+        ke.m[(i + 3) * 6 + (i + 3)] = ks.bd
+        for j in 0..3u64 {
+            let nn = nv[i] * nv[j]
+            ke.m[i * 6 + j] += dl * nn
+            ke.m[(i + 3) * 6 + (j + 3)] += da * nn
+        }
+    }
+    let out = GlueEqMat6 {}
+    glueeq_mat_add_mul(mut out, b, ke, 1.0, true)
+    out
+}
+
+/// Invert a symmetric PSD 6x6 block via Gauss-Jordan, pinning any Schur-complement
+/// pivot at or below `pivot_rel * ref_s` with a scaled diagonal shift.
+priv fn glueeq_block_invert(src: GlueEqMat6, ref_lin: f64, ref_ang: f64, pivot_rel: f64, mut reg_count: u32) -> GlueEqMat6 {
+    let a = src
+    let inv = GlueEqMat6 {}
+    for i in 0..36u64 { if !std.f64.is_finite(a.m[i]) { reg_count += 6u32; return inv } }
+    for i in 0..6u64 { inv.m[i * 6 + i] = 1.0 }
+    for k in 0..6u64 {
+        let ref_s = if k < 3 { ref_lin } else { ref_ang }
+        let piv = a.m[k * 6 + k]
+        if !std.f64.is_finite(piv) || !(piv > pivot_rel * ref_s) {
+            piv = std.f64.max(ref_s, 1.0); a.m[k * 6 + k] = piv; reg_count += 1u32
+        }
+        let scale = 1.0 / piv
+        let kb = k * 6
+        for j in 0..6u64 { a.m[kb + j] *= scale; inv.m[kb + j] *= scale }
+        for i in 0..6u64 {
+            if i == k { continue }
+            let ib = i * 6
+            let v = a.m[ib + k]
+            if v == 0.0 { continue }
+            for j in 0..6u64 { a.m[ib + j] -= v * a.m[kb + j]; inv.m[ib + j] -= v * inv.m[kb + j] }
+        }
+    }
+    inv
+}
+
+priv fn glueeq_graph_add_offdiag(mut sc: GlueEqScratch, row: u64, col: u32, move delta: GlueEqMat6) {
+    let cur = sc.head[row]
+    while cur is .Some(ei) {
+        let idx = ei.to_u64()
+        if sc.edge_col[idx] == col {
+            for k in 0..36u64 { sc.edge_mat[idx].m[k] += delta.m[k] }
+            return
+        }
+        cur = sc.edge_next[idx]
+    }
+    let new_idx = sc.edge_col.len().to_u32()
+    sc.edge_col.push(col); sc.edge_next.push(sc.head[row]); sc.edge_mat.push(move delta)
+    sc.head[row] = .Some(new_idx); sc.deg[row] += 1u32
+}
+
+priv fn glueeq_collect_star(mut sc: GlueEqScratch, node: u64) {
+    sc.star_col.clear(); sc.star_mat.clear()
+    let cur = sc.head[node]
+    while cur is .Some(ei) {
+        let idx = ei.to_u64()
+        let c = sc.edge_col[idx]
+        if sc.alive[c.to_u64()] {
+            sc.star_col.push(c)
+            sc.star_mat.push(GlueEqMat6 { m: sc.edge_mat[idx].m })
+        }
+        cur = sc.edge_next[idx]
+    }
+    for i in 1..sc.star_col.len() {
+        let kc = sc.star_col[i]
+        let km = GlueEqMat6 { m: sc.star_mat[i].m }
+        let j = i
+        while j > 0 && sc.star_col[j - 1] > kc {
+            sc.star_col[j] = sc.star_col[j - 1]
+            sc.star_mat[j] = GlueEqMat6 { m: sc.star_mat[j - 1].m }
+            j -= 1
+        }
+        sc.star_col[j] = kc; sc.star_mat[j] = km
+    }
+}
+
+/// Deterministic minimum-degree 6x6 block-LDL^T factorization (ties break to lowest index).
+priv fn glueeq_factor(mut sc: GlueEqScratch, n: u64, pivot_rel: f64) -> u32 {
+    let ref_lin = GLUEEQ_SCALE_FLOOR
+    let ref_ang = GLUEEQ_SCALE_FLOOR
+    for i in 0..n {
+        for d in 0..3u64 {
+            ref_lin = std.f64.max(ref_lin, std.f64.abs(sc.diag[i].m[d * 6 + d]))
+            ref_ang = std.f64.max(ref_ang, std.f64.abs(sc.diag[i].m[(d + 3) * 6 + d + 3]))
+        }
+    }
+    sc.rows.clear(); sc.row_inv.clear(); sc.link_col.clear(); sc.link_mat.clear()
+    let reg_count: u32 = 0u32
+    for _ in 0..n {
+        let best: Option<u64> = .None
+        let best_deg: u32 = std.u32.MAX
+        for i in 0..n {
+            if sc.alive[i] && sc.deg[i] < best_deg {
+                best_deg = sc.deg[i]
+                best = .Some(i)
+            }
+        }
+        let .Some(piv) = best else { break }
+        sc.alive[piv] = false
+        glueeq_collect_star(mut sc, piv)
+        sc.head[piv] = .None
+        sc.deg[piv] = 0u32
+        let inv = glueeq_block_invert(sc.diag[piv], ref_lin, ref_ang, pivot_rel, mut reg_count)
+        let begin = sc.link_col.len().to_u32()
+        let slen = sc.star_col.len()
+        for a in 0..slen {
+            let j = sc.star_col[a]
+            let ji = j.to_u64()
+            let w = GlueEqMat6 {}
+            glueeq_mat_add_mul(mut w, inv, sc.star_mat[a], -1.0, false)
+            if sc.deg[ji] > 0u32 { sc.deg[ji] -= 1u32 }
+            glueeq_mat_add_mul(mut sc.diag[ji], w, sc.star_mat[a], 1.0, true)
+            for b in 0..slen {
+                if b == a { continue }
+                let fill = GlueEqMat6 {}
+                glueeq_mat_add_mul(mut fill, w, sc.star_mat[b], 1.0, true)
+                glueeq_graph_add_offdiag(mut sc, ji, sc.star_col[b], move fill)
+            }
+            sc.link_col.push(j); sc.link_mat.push(move w)
+        }
+        sc.rows.push(GlueEqRow { node: piv.to_u32(), link_begin: begin, link_end: sc.link_col.len().to_u32() })
+        sc.row_inv.push(move inv)
+    }
+    reg_count
+}
+
+priv fn glueeq_backsolve(mut sc: GlueEqScratch) {
+    let nr = sc.rows.len()
+    for ri in 0..nr {
+        let row = sc.rows[ri]
+        let ni = row.node.to_u64()
+        let v = sc.disp[ni]
+        for k in row.link_begin.to_u64()..row.link_end.to_u64() {
+            let ci = sc.link_col[k].to_u64()
+            for i in 0..6u64 {
+                let vi = v.v[i]
+                if vi == 0.0 { continue }
+                let ib = i * 6
+                for j in 0..6u64 { sc.disp[ci].v[j] += vi * sc.link_mat[k].m[ib + j] }
+            }
+        }
+        sc.disp[ni] = glueeq_mat_mul_vec(sc.row_inv[ri], v)
+    }
+    let step = nr
+    while step > 0 {
+        step -= 1
+        let row = sc.rows[step]
+        let ni = row.node.to_u64()
+        for k in row.link_begin.to_u64()..row.link_end.to_u64() {
+            let y = glueeq_mat_mul_vec(sc.link_mat[k], sc.disp[sc.link_col[k].to_u64()])
+            for j in 0..6u64 { sc.disp[ni].v[j] += y.v[j] }
+        }
+    }
+}
+
+/// Exact Euclidean projection onto `{ f : f.n >= 0, |f_t| <= mu * f.n }`.
+@inline priv fn glueeq_project_cone(v: space3d.Vec3, n: space3d.Vec3, mu: f64) -> space3d.Vec3 {
+    let fn_val = v.dot(n)
+    let t = v.sub(n.scaled(fn_val))
+    let ft = glueeq_vec3_len(t)
+    if fn_val >= 0.0 && ft <= mu * fn_val { return v }
+    let pressure = (fn_val + mu * ft) / (1.0 + mu * mu)
+    if !(pressure > 0.0) { return space3d.Vec3 {} }
+    if ft > GLUEEQ_ZERO_EPS && mu > 0.0 { n.add(t.scaled(mu / ft)).scaled(pressure) } else { n.scaled(pressure) }
+}
+
+@inline priv fn glueeq_disp_at(u: GlueEqVec6, r: space3d.Vec3) -> space3d.Vec3 {
+    space3d.Vec3.new(u.v[0], u.v[1], u.v[2]).add(space3d.Vec3.new(u.v[3], u.v[4], u.v[5]).cross(r))
+}
+
+@inline priv fn glueeq_endpoint_disp(sc: GlueEqScratch, f: Option<u32>, anc: space3d.Vec3) -> (space3d.Vec3, space3d.Vec3, space3d.Vec3) {
+    let .Some(idx) = f else { return (space3d.Vec3 {}, space3d.Vec3 {}, space3d.Vec3 {}) }
+    let r = anc.sub(sc.ref_pts[idx.to_u64()])
+    let u = sc.disp[idx.to_u64()]
+    (glueeq_disp_at(u, r), space3d.Vec3.new(u.v[3], u.v[4], u.v[5]), r)
+}
+
+@inline priv fn glueeq_add_wrench(mut dst: GlueEqVec6, f: space3d.Vec3, m: space3d.Vec3, r: space3d.Vec3, sign: f64) {
+    let t = m.add(r.cross(f))
+    dst.v[0] += sign * f.x; dst.v[1] += sign * f.y; dst.v[2] += sign * f.z
+    dst.v[3] += sign * t.x; dst.v[4] += sign * t.y; dst.v[5] += sign * t.z
+}
+
+priv fn glueeq_stamp_side(mut sc: GlueEqScratch, ia: u32, other: Option<u32>, anc: space3d.Vec3, nrm: space3d.Vec3, ks: GlueEqStiff) {
+    let ba = glueeq_arm_matrix(anc.sub(sc.ref_pts[ia.to_u64()]))
+    let ta = glueeq_arm_t_stiff(ba, nrm, ks)
+    glueeq_mat_add_mul(mut sc.diag[ia.to_u64()], ta, ba, 1.0, false)
+    if other is .Some(ib) {
+        let bb = glueeq_arm_matrix(anc.sub(sc.ref_pts[ib.to_u64()]))
+        let off = GlueEqMat6 {}
+        glueeq_mat_add_mul(mut off, ta, bb, -1.0, false)
+        glueeq_graph_add_offdiag(mut sc, ia.to_u64(), ib, move off)
+    }
+}
+
+priv fn glueeq_assemble_bonds(nb: u64, bonds: [GlueEqBond], mut sc: GlueEqScratch, mut invalid: bool) -> (f64, u64) {
+    let k_sum = 0.0
+    let k_cnt: u64 = 0
+    for i in 0..bonds.len() {
+        let .Some((fa, fb)) = glueeq_bond_endpoints(nb, bonds[i], sc.body_to_free) else { continue }
+        let ks = glueeq_bond_stiff(bonds[i], mut invalid)
+        if ks.ax == 0.0 && ks.sh == 0.0 && ks.bd == 0.0 && ks.tw == 0.0 { continue }
+        let anc = glueeq_sanitize_vec3(bonds[i].anchor, mut invalid)
+        let nrm = glueeq_sanitize_unit(bonds[i].normal, mut invalid)
+        k_sum += 0.5 * (ks.ax + ks.sh)
+        k_cnt += 1
+        if fa is .Some(ia) { glueeq_stamp_side(mut sc, ia, fb, anc, nrm, ks) }
+        if fb is .Some(ib) { glueeq_stamp_side(mut sc, ib, fa, anc, nrm, ks) }
+    }
+    (k_sum, k_cnt)
+}
+
+priv fn glueeq_prepare_supports(nb: u64, supports: [GlueEqSupport], rho: f64, mut sc: GlueEqScratch, mut invalid: bool) -> u64 {
+    sc.sups.clear()
+    let active: u64 = 0
+    let ks = GlueEqStiff { ax: rho, sh: rho, bd: 0.0, tw: 0.0 }
+    for j in 0..supports.len() {
+        let bi = supports[j].body.to_u64()
+        let fi: Option<u32> = if bi < nb { sc.body_to_free[bi] } else { .None }
+        let pt = glueeq_sanitize_vec3(supports[j].point, mut invalid)
+        let nrm = glueeq_sanitize_unit(supports[j].normal, mut invalid)
+        let mu = glueeq_sanitize_nonneg(supports[j].friction, mut invalid)
+        let comp = glueeq_sanitize_nonneg(supports[j].compliance, mut invalid)
+        let arm = match fi {
+            .None => space3d.Vec3 {}
+            .Some(idx) => {
+                glueeq_stamp_side(mut sc, idx, .None, pt, nrm, ks)
+                active += 1
+                pt.sub(sc.ref_pts[idx.to_u64()])
+            }
+        }
+        sc.sups.push(GlueEqSupState { free_idx: fi, arm, normal: nrm, mu, comp })
+    }
+    active
+}
+
+@inline priv fn glueeq_ratio_term(val: f64, limit: f64, mut invalid: bool) -> f64 {
+    if !std.f64.is_finite(limit) { invalid = true; return 0.0 }
+    if limit > 0.0 { val / limit } else { 0.0 }
+}
+
+priv fn glueeq_extract_bonds(nb: u64, bonds: [GlueEqBond], mut sc: GlueEqScratch, mut out: Vec<GlueEqBondResult>, mut invalid: bool) -> (f64, u32) {
+    out.clear()
+    let max_ratio = 0.0
+    let broken_count: u32 = 0u32
+    for i in 0..bonds.len() {
+        let .Some((fa, fb)) = glueeq_bond_endpoints(nb, bonds[i], sc.body_to_free) else {
+            out.push(GlueEqBondResult {})
+            continue
+        }
+        let anc = glueeq_sanitize_vec3(bonds[i].anchor, mut invalid)
+        let nrm = glueeq_sanitize_unit(bonds[i].normal, mut invalid)
+        let ks = glueeq_bond_stiff(bonds[i], mut invalid)
+        let (da, tha, ra) = glueeq_endpoint_disp(sc, fa, anc)
+        let (db, thb, rb) = glueeq_endpoint_disp(sc, fb, anc)
+        let dd = da.sub(db)
+        let dt = tha.sub(thb)
+        let ddn = dd.dot(nrm)
+        let dtn = dt.dot(nrm)
+        let force = nrm.scaled(ks.ax * ddn).add(dd.sub(nrm.scaled(ddn)).scaled(ks.sh))
+        let torque = nrm.scaled(ks.tw * dtn).add(dt.sub(nrm.scaled(dtn)).scaled(ks.bd))
+        if fa is .Some(ia) { glueeq_add_wrench(mut sc.resid[ia.to_u64()], force, torque, ra, -1.0) }
+        if fb is .Some(ib) { glueeq_add_wrench(mut sc.resid[ib.to_u64()], force, torque, rb, 1.0) }
+
+        let axial = force.dot(nrm)
+        let tension = if axial < 0.0 { -axial } else { 0.0 }
+        let compression = if axial > 0.0 { axial } else { 0.0 }
+        let shear = glueeq_vec3_len(force.sub(nrm.scaled(axial)))
+        let tw_s = torque.dot(nrm)
+        let twist = std.f64.abs(tw_s)
+        let bend = glueeq_vec3_len(torque.sub(nrm.scaled(tw_s)))
+        let r_t = glueeq_ratio_term(tension, bonds[i].tensile_limit, mut invalid)
+        let r_c = glueeq_ratio_term(compression, bonds[i].compressive_limit, mut invalid)
+        let r_s = glueeq_ratio_term(shear, bonds[i].shear_limit, mut invalid)
+        let r_b = glueeq_ratio_term(bend, bonds[i].bend_limit, mut invalid)
+        let r_w = glueeq_ratio_term(twist, bonds[i].twist_limit, mut invalid)
+        let ratio = std.f64.max(r_t, std.f64.max(r_c, std.f64.max(r_s, std.f64.max(r_b, r_w))))
+        let broken = ratio >= 1.0
+        if ratio > max_ratio { max_ratio = ratio }
+        if broken { broken_count += 1u32 }
+        out.push(GlueEqBondResult { force, torque, tension, compression, shear, bend, twist, ratio, broken })
+    }
+    (max_ratio, broken_count)
+}
+
+priv fn glueeq_solve_supports(mut sc: GlueEqScratch, nf: u64, rho: f64, alpha: f64, abs_tol: f64, max_iters: u32) -> (u32, bool) {
+    let ns = sc.sups.len()
+    let iters: u32 = 0u32
+    for it in 0..max_iters.to_u64() {
+        iters = (it + 1).to_u32()
+        for fi in 0..nf { sc.disp[fi] = sc.ext_load[fi] }
+        for j in 0..ns {
+            if sc.sups[j].free_idx is .Some(idx) {
+                glueeq_add_wrench(mut sc.disp[idx.to_u64()], sc.sups[j].rhs, space3d.Vec3 {}, sc.sups[j].arm, 1.0)
+            }
+        }
+        glueeq_backsolve(mut sc)
+        let max_step = 0.0
+        for j in 0..ns {
+            let .Some(idx) = sc.sups[j].free_idx else { continue }
+            let ju = glueeq_disp_at(sc.disp[idx.to_u64()], sc.sups[j].arm)
+            let f_old = sc.sups[j].force
+            let v = f_old.sub(ju.scaled(rho))
+            let f_new = glueeq_project_cone(v, sc.sups[j].normal, sc.sups[j].mu).scaled(1.0 / (1.0 + rho * sc.sups[j].comp))
+            let rhs_target = f_new.scaled(2.0).sub(v)
+            let rhs_old = sc.sups[j].rhs
+            max_step = std.f64.max(max_step, std.f64.max(glueeq_vec3_len(f_new.sub(f_old)), glueeq_vec3_len(rhs_target.sub(rhs_old))))
+            sc.sups[j].force = f_new
+            sc.sups[j].rhs = rhs_old.add(rhs_target.sub(rhs_old).scaled(alpha))
+        }
+        if max_step <= abs_tol { return (iters, true) }
+    }
+    (iters, false)
+}
+
+/// Solve static equilibrium for a glued rigid-body assembly with optional
+/// unilateral Coulomb-cone supports (zero heap allocations once warmed).
+priv fn glueeq_solve(
+    bodies: [GlueEqBody], bonds: [GlueEqBond], supports: [GlueEqSupport], options: GlueEqOptions,
+    mut sc: GlueEqScratch, mut out_bonds: Vec<GlueEqBondResult>, mut out_supports: Vec<space3d.Vec3>,
+) -> GlueEqReport {
+    let invalid = false
+    let nb = bodies.len()
+    sc.body_to_free.clear()
+    sc.free_to_body.clear()
+    for i in 0..nb {
+        let _ = glueeq_sanitize_nonneg(bodies[i].mass, mut invalid)
+        if bodies[i].grounded { sc.body_to_free.push(.None) } else {
+            sc.body_to_free.push(.Some(sc.free_to_body.len().to_u32()))
+            sc.free_to_body.push(i.to_u32())
+        }
+    }
+    let nf = sc.free_to_body.len()
+    if nf == 0 {
+        out_bonds.clear()
+        for _ in 0..bonds.len() { out_bonds.push(GlueEqBondResult {}) }
+        out_supports.clear()
+        for _ in 0..supports.len() { out_supports.push(space3d.Vec3 {}) }
+        return GlueEqReport { converged: !invalid }
+    }
+
+    // Shift each free node's reference point to its stiffness-weighted joint centroid.
+    sc.ref_pts.clear()
+    sc.ref_weights.clear()
+    for _ in 0..nf {
+        sc.ref_pts.push(space3d.Vec3 {})
+        sc.ref_weights.push(0.0)
+    }
+    for i in 0..bonds.len() {
+        let .Some((fa, fb)) = glueeq_bond_endpoints(nb, bonds[i], sc.body_to_free) else { continue }
+        let ks = glueeq_bond_stiff(bonds[i], mut invalid)
+        let w = std.f64.max(ks.ax, ks.sh)
+        if !(w > 0.0) { continue }
+        let anc = glueeq_sanitize_vec3(bonds[i].anchor, mut invalid)
+        if fa is .Some(ia) {
+            sc.ref_pts[ia.to_u64()] = sc.ref_pts[ia.to_u64()].add(anc.scaled(w))
+            sc.ref_weights[ia.to_u64()] += w
+        }
+        if fb is .Some(ib) {
+            sc.ref_pts[ib.to_u64()] = sc.ref_pts[ib.to_u64()].add(anc.scaled(w))
+            sc.ref_weights[ib.to_u64()] += w
+        }
+    }
+
+    sc.diag.clear(); sc.head.clear(); sc.deg.clear(); sc.alive.clear()
+    sc.edge_col.clear(); sc.edge_next.clear(); sc.edge_mat.clear()
+    sc.ext_load.clear(); sc.disp.clear(); sc.resid.clear()
+    let load_scale = 0.0
+    for fi in 0..nf {
+        let bi = sc.free_to_body[fi].to_u64()
+        let com = glueeq_sanitize_vec3(bodies[bi].com, mut invalid)
+        let ref_p = if sc.ref_weights[fi] > 0.0 { sc.ref_pts[fi].scaled(1.0 / sc.ref_weights[fi]) } else { com }
+        sc.ref_pts[fi] = ref_p
+        let f = glueeq_sanitize_vec3(bodies[bi].force, mut invalid)
+        let m = glueeq_sanitize_vec3(bodies[bi].torque, mut invalid)
+        let lw = GlueEqVec6 {}
+        glueeq_add_wrench(mut lw, f, m, com.sub(ref_p), 1.0)
+        for d in 0..6u64 { load_scale = std.f64.max(load_scale, std.f64.abs(lw.v[d])) }
+        sc.ext_load.push(lw); sc.disp.push(lw); sc.resid.push(lw)
+        sc.diag.push(GlueEqMat6 {}); sc.head.push(.None); sc.deg.push(0u32); sc.alive.push(true)
+    }
+
+    let (k_sum, k_cnt) = glueeq_assemble_bonds(nb, bonds, mut sc, mut invalid)
+    let auto_rho = if k_cnt > 0 && k_sum > 0.0 { (k_sum / k_cnt.to_f64()) / std.f64.max(1.0, nf.to_f64()) } else { 1.0 }
+    let rho = match options.support_penalty {
+        .Some(p) => if std.f64.is_finite(p) && p > 0.0 { p } else { auto_rho }
+        .None => auto_rho
+    }
+    let active_sup = glueeq_prepare_supports(nb, supports, rho, mut sc, mut invalid)
+    let piv_rel = if std.f64.is_finite(options.pivot_rel) && options.pivot_rel > 0.0 { options.pivot_rel } else { 1.0e-12 }
+    let tol_rel = if std.f64.is_finite(options.tolerance) && options.tolerance > 0.0 { options.tolerance } else { 1.0e-10 }
+    let alpha = if std.f64.is_finite(options.relaxation) && options.relaxation > 0.0 && options.relaxation < 2.0 { options.relaxation } else { 1.0 }
+    let reg_pivots = glueeq_factor(mut sc, nf, piv_rel)
+
+    let scale_ref = std.f64.max(load_scale, 1.0)
+    let abs_tol = tol_rel * scale_ref
+    let (iters, sup_ok) = if active_sup == 0 {
+        glueeq_backsolve(mut sc)
+        (1u32, true)
+    } else {
+        glueeq_solve_supports(mut sc, nf, rho, alpha, abs_tol, options.max_iters)
+    }
+
+    out_supports.clear()
+    for j in 0..sc.sups.len() {
+        let f = sc.sups[j].force
+        out_supports.push(f)
+        if sc.sups[j].free_idx is .Some(idx) {
+            glueeq_add_wrench(mut sc.resid[idx.to_u64()], f, space3d.Vec3 {}, sc.sups[j].arm, 1.0)
+        }
+    }
+    let (max_ratio, broken_count) = glueeq_extract_bonds(nb, bonds, mut sc, mut out_bonds, mut invalid)
+    let max_res = 0.0
+    for fi in 0..nf {
+        for d in 0..6u64 {
+            let rv = std.f64.abs(sc.resid[fi].v[d])
+            if !std.f64.is_finite(rv) { invalid = true } else if rv > max_res { max_res = rv }
+        }
+    }
+    let converged = !invalid && sup_ok && max_res <= std.f64.max(abs_tol * 16.0, 1.0e-9 * scale_ref)
+    GlueEqReport { converged, iters, max_residual: max_res, max_ratio, broken_count, regularized_pivots: reg_pivots }
+}
