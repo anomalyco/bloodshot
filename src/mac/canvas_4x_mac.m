@@ -73,7 +73,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_4x_image(
 
 bool bs_canvas_4x_bind_video(uint64_t handle, uint64_t slot, CVPixelBufferRef pixels, uint32_t flags) {
     UI_HOST_BORROW(UiMetal, m, &g_4x, handle);
-    return m && slot <= UI_MAX_EXTERNAL &&
+    return m && slot != 0 && slot <= UI_MAX_EXTERNAL && pixels &&
         ui_metal_set_external(m, (uint32_t)slot, ExternalSource_PixelBuffer, pixels, flags);
 }
 
@@ -141,6 +141,10 @@ BLOODSHOT_EXPORT void bloodshot_canvas_4x_flush(
                 return;
             }
             g_replay = (BsReplay){ .owner = handle };
+        }
+        if (!(nq | nt | ni | nr | ns | nm | nc) && bs_cv_try_empty_scene3d_base_locked()) {
+            pthread_mutex_unlock(&bs_cv_mu);
+            return;
         }
         const size_t sizes[BS_KEY_PARTS] = {sizeof(sizes), nq * sizeof(*quads), nt * sizeof(*tris),
             nr * sizeof(*runs), len, ns * sizeof(*strokes), nm * sizeof(*images), nc * sizeof(*clips)};

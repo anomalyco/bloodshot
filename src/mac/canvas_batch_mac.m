@@ -317,23 +317,27 @@ static id<MTLTexture> cv_child_picture(const QuadInst *quads, uint64_t nq, const
 
 // A Scene3D base pass with no 2D UI primitives or particles only needs a transparent
 // overlay. Encode it directly on the canvas queue so pkg/ui never opens a Metal raster
-// render pass just to clear the offscreen target to zero.
-static void cv_flush_empty_scene3d_base_locked(void) {
-    if (!bs_cv_submit_locked()) return;
+// render pass just to clear the offscreen target to zero. Returns true when consumed,
+// including on failure so a failed pass is never hidden by a fallback UI draw.
+bool bs_cv_try_empty_scene3d_base_locked(void) {
+    if (g_cv.mode != BS_CV_BASE || g_cv.trace.count == 0 || g_cv.particles.count) return false;
+    g_cv.mode = BS_CV_IDLE;
+    if (!bs_cv_submit_locked()) return true;
     id<MTLCommandBuffer> cb = [bs_metal_queue() commandBuffer];
     if (!cb) {
         bs_cv_fail("GPU canvas command buffer unavailable");
         g_cv.step_ok = false;
-        return;
+        return true;
     }
     if (!bs_cv_encode_flush(cb, BS_CV_BASE, nil)) {
         bs_cv_fail("GPU canvas base encode failed");
         g_cv.step_ok = false;
-        return;
+        return true;
     }
     char err[BS_ERR_CAP];
     g_cv.step_ok = bs_metal_finish(cb, "GPU canvas flush failed", err, sizeof(err));
     if (!g_cv.step_ok) bs_cv_fail(err);
+    return true;
 }
 
 // Return zero only to request a synchronous UI draw. A failed batch is consumed:
@@ -346,16 +350,14 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_try_batch(const QuadInst *quads, uint
     bool handled = true;
     @autoreleasepool {
         const bool bad_slices = (nq && !quads) || (nt && !tris) || (nm && !images) || (nk && !picture);
-        const bool empty_scene3d_base = !bad_slices && g_cv.mode == BS_CV_BASE && g_cv.trace.count > 0 &&
-            !nq && !nt && !nm && !other && !g_cv.particles.count;
         id<MTLTexture> child = !bad_slices && nm == 1 && !nt && !other && nk == 3 && !picture[0] && !picture[1]
             ? cv_child_picture(quads, nq, images, picture[2]) : nil;
         const bool native = child || (!bad_slices && cv_batchable(quads, nq, tris, nt, other));
         const bool still = native && nm == 1 && !nt && !g_cv.particles.count && g_cv.mode == BS_CV_LAYER &&
             bs_still_only(images, quads, nq, picture, nk);
         const BsStillRaster *hit = still ? bs_still_lookup(&g_replay.stills, images, picture) : NULL;
-        if (empty_scene3d_base) {
-            cv_flush_empty_scene3d_base_locked();
+        if (!bad_slices && !nq && !nt && !nm && !other && bs_cv_try_empty_scene3d_base_locked()) {
+            // Consumed directly on the canvas queue (g_cv.mode is already BS_CV_IDLE).
         } else if (!native || (nm && !hit && !child)) {
             if (bad_slices) bs_err_set(bs_cv_err, sizeof(bs_cv_err), "invalid GPU canvas batch slice");
             // The UI uses its own queue. Finish our writes before its hook reads them.

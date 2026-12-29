@@ -515,6 +515,7 @@ void bs_canvas_post_pass(void *ctx, void *mtl_device, void *mtl_cmd_buf, void *m
 
 id<MTLCommandBuffer> bs_cv_take_batch_locked(void);
 bool bs_cv_submit_locked(void);
+bool bs_cv_try_empty_scene3d_base_locked(void);
 void bs_cv_discard_locked(void);
 void bs_cv_reset_replay(bool release);
 void bs_cv_replay_owner(uint64_t host, uint32_t width, uint32_t height, uint32_t tails);
