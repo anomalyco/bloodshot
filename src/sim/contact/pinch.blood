@@ -1,0 +1,154 @@
+/// Exact, deterministic, zero-allocation 3D minimum-norm half-space feasibility
+/// solver backing `tangle_pinch_feasible`.
+///
+/// Decides whether `P intersect B(0, max_shift)` is non-empty for
+/// `P = { x in R^3 : n_i . x + gap_i >= -tol }` (with unit-normalized finite
+/// normals and finite gaps) via incremental 3D minimum-Euclidean-norm projection
+/// (Seidel-style 3D -> 2D plane -> 1D line QP). Every returned witness is
+/// verified directly against all constraints and `|x| <= max_shift`.
+namespace bloodshot
+
+priv const PINCH_F64_EPS: f64 = 2.220446049250313e-16
+priv const PINCH_PARALLEL_EPS: f64 = 1.0e-14
+
+@inline
+priv fn pinch_plane(c: PinchContact, slack: f64) -> Option<(space3d.Vec3, f64)> {
+    if !std.f64.is_finite(c.gap) { return .None }
+    let (n, nl) = tangle_normalize(c.normal)
+    if !(nl > 0.0) { return .None }
+    let b = -c.gap - slack
+    if !std.f64.is_finite(b) { return .None }
+    .Some((n, b))
+}
+
+@inline
+priv fn pinch_round_tol(scale: f64, factor: f64) -> f64 {
+    factor * PINCH_F64_EPS * (1.0 + scale)
+}
+
+/// Strict direct verification of candidate `x` against `|x| <= cap` and every valid contact.
+priv fn pinch_verify(contacts: [PinchContact], x: space3d.Vec3, cap: f64, eps: f64) -> bool {
+    if !x.finite() || !(meshcol_norm(x) <= cap) { return false }
+    for i in 0..contacts.len() {
+        let c = contacts[i]
+        if !std.f64.is_finite(c.gap) { continue }
+        let (n, nl) = tangle_normalize(c.normal)
+        if !(nl > 0.0) { continue }
+        if !(c.gap + n.dot(x) >= -eps) { return false }
+    }
+    true
+}
+
+/// Level 1: minimize `|x|^2` on line `n_i . x = b_i, n_j . x = b_j` subject to
+/// `contacts[0..j]` and `|x| <= cap`.
+priv fn pinch_solve_line(
+    contacts: [PinchContact], j: u64,
+    ni: space3d.Vec3, bi: f64, nj: space3d.Vec3, bj: f64,
+    cur_x: space3d.Vec3, slack: f64, cap: f64,
+) -> Option<space3d.Vec3> {
+    let c = ni.cross(nj)
+    let c_len = meshcol_norm(c)
+    if c_len <= PINCH_PARALLEL_EPS {
+        let par_tol = pinch_round_tol(cap + std.f64.abs(bi) + std.f64.abs(bj), 64.0)
+        return if nj.dot(cur_x) >= bj - par_tol { .Some(cur_x) } else { .None }
+    }
+    let d = c.scaled(1.0 / c_len)
+    // Cancellation-free minimum-norm point on the intersection line (`x0` orthogonal to `d`).
+    let num = nj.cross(d).scaled(bi).add(d.cross(ni).scaled(bj))
+    let x0 = num.scaled(1.0 / c_len)
+    if !x0.finite() { return .None }
+
+    let r_tol = pinch_round_tol(cap, 64.0)
+    let x0_norm = meshcol_norm(x0)
+    if x0_norm > cap + r_tol { return .None }
+    let rem = (cap - x0_norm) * (cap + x0_norm)
+    let t_max = if rem > 0.0 && std.f64.is_finite(rem) { std.f64.sqrt(rem) } else { 0.0 }
+    let t_lo = -t_max
+    let t_hi = t_max
+
+    for m in 0..j {
+        if pinch_plane(contacts[m], slack) is .Some((nm, bm)) {
+            let a = nm.dot(d)
+            let rhs = bm - nm.dot(x0)
+            if std.f64.abs(a) <= PINCH_PARALLEL_EPS {
+                if rhs > pinch_round_tol(cap + std.f64.abs(bm), 64.0) { return .None }
+                continue
+            }
+            let bound = rhs / a
+            if !std.f64.is_finite(bound) { return .None }
+            if a > 0.0 {
+                t_lo = std.f64.max(t_lo, bound)
+            } else {
+                t_hi = std.f64.min(t_hi, bound)
+            }
+            if t_lo > t_hi + r_tol { return .None }
+        }
+    }
+    if t_lo > t_hi {
+        let tm = 0.5 * (t_lo + t_hi)
+        t_lo = tm
+        t_hi = tm
+    }
+    let t = std.f64.clamp(0.0, t_lo, t_hi)
+    let out = x0.add(d.scaled(t))
+    if out.finite() { .Some(out) } else { .None }
+}
+
+/// Level 2: minimize `|x|^2` on plane `n_i . x = b_i` subject to `contacts[0..i]` and `|x| <= cap`.
+priv fn pinch_solve_plane(
+    contacts: [PinchContact], i: u64, ni: space3d.Vec3, bi: f64, slack: f64, cap: f64,
+) -> Option<space3d.Vec3> {
+    if std.f64.abs(bi) > cap + pinch_round_tol(cap, 64.0) { return .None }
+    let x = ni.scaled(bi)
+    for j in 0..i {
+        if pinch_plane(contacts[j], slack) is .Some((nj, bj)) {
+            let step_tol = pinch_round_tol(cap + std.f64.abs(bj), 16.0)
+            if nj.dot(x) < bj - step_tol {
+                match pinch_solve_line(contacts, j, ni, bi, nj, bj, x, slack, cap) {
+                    .Some(nx) => x = nx
+                    .None => return .None
+                }
+            }
+        }
+    }
+    .Some(x)
+}
+
+/// Level 3: incremental minimum-norm point in `{ x : n_i . x >= -gap_i - slack } intersect B(0, cap)`.
+priv fn pinch_min_norm(contacts: [PinchContact], slack: f64, cap: f64) -> Option<space3d.Vec3> {
+    let x = meshcol_zero()
+    for i in 0..contacts.len() {
+        if pinch_plane(contacts[i], slack) is .Some((ni, bi)) {
+            let step_tol = pinch_round_tol(cap + std.f64.abs(bi), 16.0)
+            if ni.dot(x) < bi - step_tol {
+                match pinch_solve_plane(contacts, i, ni, bi, slack, cap) {
+                    .Some(nx) => x = nx
+                    .None => return .None
+                }
+            }
+        }
+    }
+    .Some(x)
+}
+
+priv fn pinch_try_slack(contacts: [PinchContact], slack: f64, cap: f64, eps: f64) -> bool {
+    if pinch_min_norm(contacts, slack, cap) is .Some(x) {
+        return pinch_verify(contacts, x, cap, eps)
+    }
+    false
+}
+
+/// Returns `true` iff a shift `|dx| <= max_shift` clears all valid contacts within `-tol`.
+priv fn pinch_halfspaces_feasible(contacts: [PinchContact], max_shift: f64, tol: f64) -> bool {
+    let cap = if std.f64.is_finite(max_shift) && max_shift >= 0.0 { max_shift } else { 0.0 }
+    let eps = if std.f64.is_finite(tol) && tol >= 0.0 { tol } else { 0.0 }
+    if pinch_verify(contacts, meshcol_zero(), cap, eps) { return true }
+    if cap == 0.0 { return false }
+    if pinch_try_slack(contacts, 0.0, cap, eps) { return true }
+    if eps > 0.0 {
+        if pinch_try_slack(contacts, eps, cap, eps) { return true }
+        let margin = std.f64.min(0.5 * eps, pinch_round_tol(cap, 64.0))
+        return pinch_try_slack(contacts, eps - margin, cap, eps)
+    }
+    pinch_try_slack(contacts, -pinch_round_tol(cap, 64.0), cap, 0.0)
+}
