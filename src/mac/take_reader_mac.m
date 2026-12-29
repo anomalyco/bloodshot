@@ -5,6 +5,8 @@
 
 @implementation BsTakeReader {
     uint32_t _slot, _width, _height;
+    uint32_t _pool_width, _pool_height;
+    CVPixelBufferPoolRef _pool;
     CVPixelBufferRef _last;
 }
 
@@ -25,20 +27,43 @@
 }
 
 // No picture cache here: a seek to the same frame can carry a different pose.
-// Each successful request gets a new surface. A pending GPU submission retains
-// its previous one independently, just as it does with a VideoToolbox frame.
+// Each successful request acquires a pooled surface; a pending GPU submission
+// retains its previous buffer independently so the pool cannot recycle it early.
+// Callers serialize per-reader access via @synchronized(r) in video_reader_mac.m.
 - (CVPixelBufferRef)picture:(uint32_t)index {
+    if (!_width || !_height || (size_t)_width > SIZE_MAX / 4u) return NULL;
+    const size_t row_bytes = (size_t)4u * (size_t)_width;
+    if (!_pool || _pool_width != _width || _pool_height != _height) {
+        if (_pool) {
+            CVPixelBufferPoolFlush(_pool, kCVPixelBufferPoolFlushExcessBuffers);
+            CVPixelBufferPoolRelease(_pool);
+            _pool = NULL;
+        }
+        NSDictionary *attrs = @{
+            (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+            (NSString *)kCVPixelBufferWidthKey: @(_width),
+            (NSString *)kCVPixelBufferHeightKey: @(_height),
+            (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+            (NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
+        };
+        CVReturn st = CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)attrs, &_pool);
+        if (st != kCVReturnSuccess || !_pool) {
+            _pool = NULL;
+            _pool_width = _pool_height = 0;
+            return NULL;
+        }
+        _pool_width = _width;
+        _pool_height = _height;
+    }
     CVPixelBufferRef pixels = NULL;
-    NSDictionary *attrs = @{ (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
-                             (id)kCVPixelBufferMetalCompatibilityKey: @YES };
-    if (CVPixelBufferCreate(NULL, _width, _height, kCVPixelFormatType_32BGRA,
-                            (__bridge CFDictionaryRef)attrs, &pixels)) return NULL;
+    if (CVPixelBufferPoolCreatePixelBuffer(NULL, _pool, &pixels) != kCVReturnSuccess || !pixels)
+        return NULL;
     bool ok = false;
-    if (!CVPixelBufferLockBaseAddress(pixels, 0)) {
+    if (CVPixelBufferLockBaseAddress(pixels, 0) == kCVReturnSuccess) {
         uint8_t *row = CVPixelBufferGetBaseAddress(pixels);
         const size_t stride = CVPixelBufferGetBytesPerRow(pixels);
-        const size_t size = 4u * _width;
-        ok = bs_take_picture(_slot, index, row, stride, size, _height);
+        if (row && stride >= row_bytes)
+            ok = bs_take_picture(_slot, index, row, stride, row_bytes, _height);
         CVPixelBufferUnlockBaseAddress(pixels, 0);
     }
     if (!ok) {
@@ -52,6 +77,10 @@
 
 - (void)dealloc {
     CVPixelBufferRelease(_last);
+    if (_pool) {
+        CVPixelBufferPoolFlush(_pool, kCVPixelBufferPoolFlushExcessBuffers);
+        CVPixelBufferPoolRelease(_pool);
+    }
 }
 @end
 
