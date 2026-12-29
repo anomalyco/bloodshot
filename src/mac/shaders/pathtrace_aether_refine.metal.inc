@@ -15,7 +15,7 @@ inline float ae_bspline_y(Grid tex, float3 uv) { return ae_sim_bspline4(tex, uv)
 inline float ae_qy(Grid q0, Grid q1, float3 uv, float t) { return mix(ae_bspline_y(q0, uv), ae_bspline_y(q1, uv), t); }
 
 // Returns (strain fade in [0, 1], Gershgorin upper bound on max singular value >= 1).
-inline float2 ae_strain_info(Grid rTex, float3 uv, float3 h, float3 span) {
+inline float2 ae_strain_info(Grid rTex, float3 uv, float3 h, float3 span, float maxB = 64.0f) {
     float3 dx = (field(rTex, uv + float3(h.x,0,0)).xyz - field(rTex, uv - float3(h.x,0,0)).xyz) / (2.0f * h.x * span.x);
     float3 dy = (field(rTex, uv + float3(0,h.y,0)).xyz - field(rTex, uv - float3(0,h.y,0)).xyz) / (2.0f * h.y * span.y);
     float3 dz = (field(rTex, uv + float3(0,0,h.z)).xyz - field(rTex, uv - float3(0,0,h.z)).xyz) / (2.0f * h.z * span.z);
@@ -30,7 +30,12 @@ inline float2 ae_strain_info(Grid rTex, float3 uv, float3 h, float3 span) {
     if (!isfinite(f2) || !isfinite(bMax)) return float2(0.0f, 64.0f);
     // Fade heavily stretched/sheared rest-map regions smoothly so billows and ribbons do not streak.
     float fade = mix(0.25f, 1.0f, 1.0f - smoothstep(2.5f, 16.0f, sqrt(max(f2, 0.0f))));
-    return float2(fade, sqrt(clamp(bMax, 1.0f, 64.0f)));
+    return float2(fade, sqrt(clamp(bMax, 1.0f, maxB)));
+}
+inline float ae_stretch_fade(float stretch, float sMax) {
+    float hi = max(sMax, 1e-3f);
+    float lo = min(1.0f, hi * 0.5f);
+    return 1.0f - smoothstep(lo, hi, stretch);
 }
 inline float ae_strain_fade(Grid rTex, float3 uv, float3 h, float3 span) { return ae_strain_info(rTex, uv, h, span).x; }
 inline float ae_yz_max(Grid q0, Grid q1, float3 uv) {
@@ -89,6 +94,220 @@ inline float ae36_qy_lin(Grid q0, Grid q1, Grid qMix, float3 uv, float t, bool u
     return useMix ? field(qMix,uv).y : mix(field(q0,uv).y, field(q1,uv).y, t);
 }
 
+// Zero-mean pyroclastic octave: rounded inverted-Worley dome (1 - (F1/0.82)^2, LUT mean 0.5527)
+// blended with |ae_grain3| billow (mean 0.524). Both have smooth convex peaks and sharp C0 valleys.
+inline float ae_billow_oct(texture3d<float, access::sample> worley, bool hasWorley,
+                           float3 p, float cell, float off, thread float &f21) {
+    float bAbs = min(abs(ae_grain3(p * (0.85f / cell) + off * 19.3f)) * 1.85f, 1.0f) - 0.524f;
+    if (!hasWorley) { f21 = 1.0f; return bAbs; }
+    float2 c = worley.sample(ae_wrap, p * (0.125f / cell) + off).rg;
+    f21 = c.y;
+    float f = min(c.x * 1.2195122f, 1.0f);
+    float wDome = (1.0f - f * f) - 0.5527f;
+    return 0.68f * (wDome * 1.35f) + 0.32f * bAbs;
+}
+
+// Dual-rest strain-clamped, stretch-aware Nyquist-faded scalar blend with optional
+// un-stretched isotropic fallback (zero-mean input => zero volume breathing across resets).
+inline float ae_dual_blend(float vA, float vB, float vIso, float w, float dr2, float cell,
+                           float wA, float wB, float nyqIso, float isoGain) {
+    float wa = w * wA, wb = (1.0f - w) * wB;
+    float ws = wa + wb;
+    float adv = 0.0f;
+    if (ws > 1e-5f) {
+        float wS = wa / ws;
+        adv = mix(vB, vA, wS) * ae_vp_gain(dr2, cell, wS);
+    }
+    // Smoothly vanishes at w=0 for A and w=1 for B so register resets never pop.
+    float conf = saturate(wA * smoothstep(0.0f, 0.25f, w) + wB * smoothstep(0.0f, 0.25f, 1.0f - w));
+    float iso = vIso * (nyqIso * isoGain);
+    if (isoGain <= 0.0f) return adv * conf;
+    float vpI = rsqrt(max(conf * conf + (1.0f - conf) * (1.0f - conf), 0.5f));
+    return (conf * adv + (1.0f - conf) * iso) * vpI;
+}
+
+inline float ae_dual_grain(float3 xA, float3 xB, float3 xIso, float w, float dr2, float cell,
+                           float h2, float sA, float sB, float sMax, float off, float isoGain) {
+    float fA = ae_stretch_fade(sA, sMax) * smoothstep(2.0f * h2 * sA, 3.6f * h2 * sA, cell);
+    float fB = ae_stretch_fade(sB, sMax) * smoothstep(2.0f * h2 * sB, 3.6f * h2 * sB, cell);
+    float nI = (isoGain > 0.0f) ? smoothstep(2.0f * h2, 3.6f * h2, cell) : 0.0f;
+    if (max(max(fA, fB), nI) <= 0.005f) return 0.0f;
+    float invC = 1.0f / max(cell, 1e-5f);
+    float3 o = float3(off * 17.3f, off * 31.7f, off * 11.9f);
+    float vA = (fA > 0.005f) ? ae_grain3(xA * invC + o) : 0.0f;
+    float vB = (fB > 0.005f) ? ae_grain3(xB * invC + o) : 0.0f;
+    float vI = (nI > 0.005f && min(fA, fB) < 0.99f) ? ae_grain3(xIso * invC + o) : 0.0f;
+    return ae_dual_blend(vA, vB, vI, w, dr2, cell, fA, fB, nI, isoGain);
+}
+
+inline float3 ae_style_grad(Grid q0, Grid q1, Grid qMix, float3 uv, float3 du, float3 span,
+                            float ct, bool useMix, thread float &nbSum) {
+    float rxp = ae36_qy_lin(q0,q1,qMix,uv+float3(du.x,0,0),ct,useMix);
+    float rxm = ae36_qy_lin(q0,q1,qMix,uv-float3(du.x,0,0),ct,useMix);
+    float ryp = ae36_qy_lin(q0,q1,qMix,uv+float3(0,du.y,0),ct,useMix);
+    float rym = ae36_qy_lin(q0,q1,qMix,uv-float3(0,du.y,0),ct,useMix);
+    float rzp = ae36_qy_lin(q0,q1,qMix,uv+float3(0,0,du.z),ct,useMix);
+    float rzm = ae36_qy_lin(q0,q1,qMix,uv-float3(0,0,du.z),ct,useMix);
+    nbSum = rxp + rxm + ryp + rym + rzp + rzm;
+    return -float3(rxp - rxm, ryp - rym, rzp - rzm) / max(2.0f * du * span, float3(1e-6f));
+}
+
+// Non-Auto PlumeDetail3D smoke refinement (1=Laminar, 2=Wispy, 3=Billow, 4=Diffuse).
+// Returns (refined_rho, shading_crease). Never carves F2-F1 holes in Billow/Diffuse/Laminar.
+inline float2 ae_refine_style(uint mode, float amp, float scale, float sMaxIn,
+                              constant FireBox &s, Grid q0, Grid q1, Grid qMix, bool useMix,
+                              texture3d<float, access::sample> worley,
+                              float3 uv, float3 h, float h2, float R, float3 pW, float3 jetDir, float jetLen,
+                              float3 rA, float3 rB, float w, float dr2, float sA, float sB,
+                              float3 uvShift, float seedO, bool hasRemap) {
+    float ct = s.clock.y;
+    float3 span = s.span.xyz;
+    float invS = 1.0f / scale;
+    float rho0 = max(0.0f, ae36_qy(q0, q1, qMix, uv, ct, useMix));
+    if (amp <= 1e-5f) return float2(rho0, 1.0f);
+    float3 xA = pW + rA, xB = pW + rB;
+    // Spatially uniform bulk-rise translation keeps J == I (strictly isotropic fallback).
+    float3 xIso = (pW - s.tip.xyz) - jetDir * (0.35f * jetLen * s.clock.x);
+    const float3x3 rot = float3x3(float3(0.80f, 0.60f, 0.0f),
+                                  float3(-0.36f, 0.48f, 0.80f),
+                                  float3(0.48f, -0.64f, 0.60f));
+    if (mode == 1u) {
+        // Laminar: silky C2 B-spline surface with ultra-gentle low-frequency ribbon sway only.
+        float sMax = (sMaxIn > 0.0f) ? sMaxIn : 4.0f;
+        float cell = max(2.2f * R * invS, 6.0f * h2);
+        float nx = ae_dual_grain(xA, xB, xIso, w, dr2, cell, h2, sA, sB, sMax, seedO + 0.11f, 0.0f);
+        float nz = ae_dual_grain(xA, xB, xIso, w, dr2, cell, h2, sA, sB, sMax, seedO + 0.47f, 0.0f);
+        float3 sway = float3(nx, 0.0f, nz);
+        sway -= jetDir * dot(sway, jetDir);
+        float3 uvL = clamp(uv - sway * (0.045f * R * amp) / span, 0.0f, 1.0f);
+        return float2(max(0.0f, ae36_qy(q0, q1, qMix, uvL, ct, useMix)), 1.0f);
+    }
+    if (mode == 2u) {
+        // Wispy: flow-stretched, domain-warped filaments with gentle multiplicative erosion.
+        float sMax = (sMaxIn > 0.0f) ? sMaxIn : 6.0f;
+        float3 pA = xA - jetDir * (dot(xA - s.tip.xyz, jetDir) * 0.55f);
+        float3 pB = xB - jetDir * (dot(xB - s.tip.xyz, jetDir) * 0.55f);
+        float3 pI = xIso - jetDir * (dot(xIso, jetDir) * 0.55f);
+        float c0 = max(1.15f * R * invS, 2.5f * h2);
+        float3 wp = float3(
+            ae_dual_grain(pA, pB, pI, w, dr2, c0, h2, sA, sB, sMax, seedO + 0.17f, 0.45f),
+            ae_dual_grain(pA, pB, pI, w, dr2, c0, h2, sA, sB, sMax, seedO + 0.53f, 0.45f),
+            ae_dual_grain(pA, pB, pI, w, dr2, c0, h2, sA, sB, sMax, seedO + 0.89f, 0.45f));
+        float3 dWarp = wp * min(0.68f * R * amp, span.y * 0.13f);
+        float3 uvD = clamp(uv - uvShift * min(amp * 1.35f, 1.35f) - dWarp / span, 0.0f, 1.0f);
+        float rhoD = max(0.0f, ae36_qy(q0, q1, qMix, uvD, ct, useMix));
+        float3 qA = pA + dWarp * 1.65f, qB = pB + dWarp * 1.65f, qI = pI + dWarp * 1.65f;
+        float fil = 0.0f;
+        const float kw[3] = { 0.48f, 0.33f, 0.19f };
+        float ck = 0.72f * R * invS;
+        for (int k = 0; k < 3; ++k) {
+            float g = ae_dual_grain(qA, qB, qI, w, dr2, ck, h2, sA, sB, sMax * (1.0f - 0.08f * float(k)),
+                                    seedO + 0.23f + 0.31f * float(k), 0.45f);
+            // Blend smooth fBm with delicate ridged filaments (1 - |g|, centered at mean ~0.30).
+            float ridge = (0.30f - abs(g)) * 2.2f;
+            fil += kw[k] * mix(g * 2.0f, ridge, 0.58f);
+            qA = rot * qA; qB = rot * qB; qI = rot * qI;
+            ck *= 0.48f;
+        }
+        float skin = 1.0f - smoothstep(0.08f, 1.15f, rhoD);
+        float a = min(amp * 1.55f, 2.4f);
+        float gain = clamp(1.0f + a * fil * (0.75f + 1.15f * skin), 0.08f, 1.75f);
+        float erode = a * 0.20f * max(0.0f, -fil) * (0.28f + 0.72f * skin);
+        return float2(max(0.0f, rhoD * gain - erode), 1.0f);
+    }
+    if (mode == 4u) {
+        // Diffuse: soft, puffy, low-contrast isotropic fBm with zero sharp creases or carving.
+        float sMax = (sMaxIn > 0.0f) ? sMaxIn : 3.0f;
+        float nb1 = 0.0f;
+        float3 gr = ae_style_grad(q0, q1, qMix, uv, h * 1.5f, span, ct, useMix, nb1);
+        float gl = length(gr);
+        float3 nOut = (gl > 1e-5f) ? (gr / gl) : float3(0.0f, 1.0f, 0.0f);
+        float3 qA = xA, qB = xB, qI = xIso;
+        float fbm = 0.0f, ck = 1.25f * R * invS;
+        const float kw[3] = { 0.56f, 0.30f, 0.14f };
+        for (int k = 0; k < 3; ++k) {
+            fbm += kw[k] * ae_dual_grain(qA, qB, qI, w, dr2, ck, h2, sA, sB,
+                                         sMax * (1.05f - 0.12f * float(k)),
+                                         seedO + 0.13f + 0.29f * float(k), 0.65f);
+            qA = rot * qA; qB = rot * qB; qI = rot * qI;
+            ck *= 0.50f;
+        }
+        float disp = clamp(fbm * 2.1f, -0.85f, 0.85f) * min(0.34f * R * amp, span.y * 0.11f);
+        float sh = smoothstep(0.0005f, 0.06f, max(rho0, 0.16f * nb1)) * (1.0f - smoothstep(0.75f, 1.6f, rho0));
+        float3 uvD = clamp(uv - (nOut * disp) / span, 0.0f, 1.0f);
+        float rhoD = max(0.0f, ae36_qy(q0, q1, qMix, uvD, ct, useMix));
+        float rhoC = mix(rho0, rhoD, sh);
+        float skin = 1.0f - smoothstep(0.15f, 1.05f, rhoC);
+        rhoC *= clamp(1.0f + 0.34f * min(amp, 1.8f) * fbm * (0.25f + 0.75f * skin), 0.52f, 1.38f);
+        return float2(max(0.0f, rhoC), 1.0f);
+    }
+    // Billow (3): outward normal-directed pyroclastic cauliflower (|fBm| + inverted Worley dome).
+    // Zero swirling domain warp, zero uvShift curl, zero interior erosion or F2-F1 hole carving.
+    float sMax = (sMaxIn > 0.0f) ? sMaxIn : 2.2f;
+    bool hasW = !is_null_texture(worley);
+    float billowA = min(0.76f * R * amp, min(1.00f * R, span.y * 0.15f));
+    float nb1 = 0.0f, nb2 = 0.0f;
+    float3 gr1 = ae_style_grad(q0, q1, qMix, uv, h, span, ct, useMix, nb1);
+    float3 hW = clamp(float3(0.48f * max(billowA, 2.0f * h2)) / span, h, 4.0f * h);
+    float3 gr2 = ae_style_grad(q0, q1, qMix, uv, hW, span, ct, useMix, nb2);
+    float3 gr = gr1 * 0.35f + gr2 * 0.65f;
+    float gl = length(gr);
+    float3 nOut = (gl > 1e-5f) ? (gr / gl) : float3(0.0f, 1.0f, 0.0f);
+    // Hierarchical cauliflower cascade: primary domes dominate, daughter puffs bud cleanly on top.
+    const float cells[4] = { 1.05f, 0.48f, 0.22f, 0.105f };
+    const float kw[4]    = { 0.40f, 0.32f, 0.20f, 0.08f };
+    const float sMul[4]  = { 1.25f, 1.00f, 0.85f, 0.75f };
+    const float offs[4]  = { 0.0f,  0.19f, 0.31f, 0.71f };
+    const float isoG[4]  = { 0.85f, 0.82f, 0.75f, 0.60f };
+    float3 qA = xA, qB = xB, qI = xIso;
+    float mSum = 0.0f, seamMin = 1.0f;
+    for (int k = 0; k < 4; ++k) {
+        float ck = cells[k] * R * invS;
+        float sm = sMax * sMul[k];
+        float fA = ae_stretch_fade(sA, sm) * smoothstep(2.0f * h2 * sA, 3.6f * h2 * sA, ck);
+        float fB = ae_stretch_fade(sB, sm) * smoothstep(2.0f * h2 * sB, 3.6f * h2 * sB, ck);
+        float nI = smoothstep(2.0f * h2, 3.6f * h2, ck);
+        if (max(max(fA, fB), nI) > 0.005f) {
+            float eA = 1.0f, eB = 1.0f, eI = 1.0f;
+            float of = seedO + offs[k];
+            float vA = (fA > 0.005f) ? ae_billow_oct(worley, hasW, qA, ck, of, eA) : 0.0f;
+            float vB = (fB > 0.005f) ? ae_billow_oct(worley, hasW, qB, ck, of, eB) : 0.0f;
+            float conf = saturate(fA * smoothstep(0.0f, 0.25f, w) + fB * smoothstep(0.0f, 0.25f, 1.0f - w));
+            float vI = (nI > 0.005f && conf < 0.99f) ? ae_billow_oct(worley, hasW, qI, ck, of, eI) : 0.0f;
+            mSum += kw[k] * ae_dual_blend(vA, vB, vI, w, dr2, ck, fA, fB, nI, isoG[k]);
+            if (k < 3) {
+                float wa = w * fA, wb = (1.0f - w) * fB;
+                float eAdv = (wa + wb > 1e-5f) ? mix(eB, eA, wa / (wa + wb)) : 1.0f;
+                float eMix = mix(mix(1.0f, eI, nI), eAdv, conf);
+                seamMin = min(seamMin, eMix + 0.06f * float(k));
+            }
+        }
+        qA = rot * qA; qB = rot * qB; qI = rot * qI;
+    }
+    // Positive disp samples inward (pushing convex domes outward); negative disp pinches sharp C0 creases.
+    float disp = clamp((mSum * 2.55f + 0.16f) * billowA, -0.55f * billowA, 0.80f * billowA);
+    float qmCore = 1.0f - exp(-rho0 * s.chemistry.y * min(R, 6.0f * h2));
+    float gradSkin = smoothstep(0.008f, 0.085f, max(length(gr1), length(gr2)) * (2.0f * h2));
+    float coreKeep = max(1.0f - smoothstep(0.88f, 0.995f, qmCore), 0.92f * gradSkin);
+    float sh = smoothstep(0.0005f, 0.035f, max(rho0, 0.20f * max(nb1, nb2))) * coreKeep;
+    float3 uvD = clamp(uv - (nOut * disp) / span, 0.0f, 1.0f);
+    float rhoD = max(0.0f, ae36_qy(q0, q1, qMix, uvD, ct, useMix));
+    float rhoC = mix(rho0, rhoD, sh);
+    // Gentle shell-only relief boost; strictly 1.0 in the dense core and never erodes near zero.
+    float shell = (1.0f - smoothstep(0.35f, 0.95f, rhoC)) * sh;
+    rhoC *= clamp(1.0f + 0.65f * min(amp, 1.6f) * shell * mSum, 0.68f, 1.38f);
+    if (!hasRemap && rhoC > 0.0f) {
+        // Firm up only the faintest outer halo so default Billow reads crisp and solid.
+        float er = smoothstep(0.015f, 0.095f, rhoC);
+        float lift = 0.26f * er * (1.0f - smoothstep(0.0f, 0.55f, rhoC));
+        rhoC = mix(rhoC, er * (rhoC + lift), saturate(amp * 0.90f) * 0.80f);
+    }
+    // Shading-only crease occlusion (written to image.r on steamOnly; never removes density).
+    float seamVal = 1.0f - smoothstep(0.01f, 0.16f, seamMin);
+    float crease = 1.0f - 0.42f * saturate(amp * 0.95f) * max(sh, shell) * seamVal;
+    return float2(max(0.0f, rhoC), crease);
+}
+
 kernel void ae_refine(constant FireBox &s [[buffer(0)]], constant AetherUni &au [[buffer(1)]],
                       Grid u0 [[texture(0)]], Grid u1 [[texture(1)]],
                       Grid q0 [[texture(2)]], Grid q1 [[texture(3)]], Output image [[texture(4)]],
@@ -105,20 +324,43 @@ kernel void ae_refine(constant FireBox &s [[buffer(0)]], constant AetherUni &au 
     float4 gas = mix(field(q0, uv), field(q1, uv), s.clock.y);
     float detailK = clamp(au.optics.y, 0.0f, 3.0f);
     uint mFlags = uint(au.mode.y);
-    bool doCauli = (detailK > 0.01f && (mFlags & 8u) != 0u);
+    uint detailMode = uint(au.ext.look0.x + 0.5f);
+    float detailAmp = clamp(au.ext.look0.y, 0.0f, 2.0f);
+    float detailScale = clamp(au.ext.look0.z, 0.1f, 8.0f);
+    float strainMaxIn = max(au.ext.look0.w, 0.0f);
+    bool isAuto = (detailMode == 0u);
+    bool doCauli = isAuto && (detailK > 0.01f && (mFlags & 8u) != 0u);
+    bool doStyle = !isAuto;
     bool doWave = ((mFlags & 1024u) != 0u) && !is_null_texture(wavelet);
     bool doComb = (mFlags & 2048u) != 0u;
     float3 h = 1.0f / s.grid.xyz;
     float R = max(s.tip.w, s.span.y / s.grid.y * 4.0f);
     float turbGate = smoothstep(0.0f, 0.25f, s.jet.w);
-    bool runWave = doWave && turbGate > 0.0f;
+    bool runWave = doWave && turbGate > 0.0f && (isAuto || detailMode == 2u || (mFlags & 32u) == 0u);
     if (gas.y + gas.z < 0.0001f) {
-        if (!doCauli && !runWave) { image.write(half4(0), dst); return; }
-        float3 pu = min(0.55f * R * max(min(detailK, 1.9f), runWave ? 0.9f : 0.0f), s.span.y * 0.14f) / s.span.xyz;
-        float nb = max(max(ae_yz_max(q0, q1, uv + float3(pu.x,0,0)), ae_yz_max(q0, q1, uv - float3(pu.x,0,0))),
-                       max(max(ae_yz_max(q0, q1, uv + float3(0,pu.y,0)), ae_yz_max(q0, q1, uv - float3(0,pu.y,0))),
-                           max(ae_yz_max(q0, q1, uv + float3(0,0,pu.z)), ae_yz_max(q0, q1, uv - float3(0,0,pu.z)))));
-        if (nb < 0.00015f) { image.write(half4(0), dst); return; }
+        if (isAuto) {
+            if (!doCauli && !runWave) { image.write(half4(0), dst); return; }
+            float3 pu = min(0.55f * R * max(min(detailK, 1.9f), runWave ? 0.9f : 0.0f), s.span.y * 0.14f) / s.span.xyz;
+            float nb = max(max(ae_yz_max(q0, q1, uv + float3(pu.x,0,0)), ae_yz_max(q0, q1, uv - float3(pu.x,0,0))),
+                           max(max(ae_yz_max(q0, q1, uv + float3(0,pu.y,0)), ae_yz_max(q0, q1, uv - float3(0,pu.y,0))),
+                               max(ae_yz_max(q0, q1, uv + float3(0,0,pu.z)), ae_yz_max(q0, q1, uv - float3(0,0,pu.z)))));
+            if (nb < 0.00015f) { image.write(half4(0), dst); return; }
+        } else {
+            float reach = (detailMode == 3u) ? min(0.66f * R * detailAmp, min(0.88f * R, s.span.y * 0.15f))
+                        : (detailMode == 2u) ? min(0.68f * R * max(detailAmp, 0.35f), s.span.y * 0.15f)
+                        : (detailMode == 4u) ? min(0.32f * R * detailAmp, s.span.y * 0.11f)
+                                             : 0.05f * R * detailAmp;
+            if (runWave && detailMode != 1u) reach = max(reach, min(0.32f * R, s.span.y * 0.14f));
+            float3 pu = max(float3(reach) / s.span.xyz, 1.5f * h);
+            float3 ph = 0.5f * pu;
+            float nb = max(max(ae_yz_max(q0, q1, uv + float3(pu.x,0,0)), ae_yz_max(q0, q1, uv - float3(pu.x,0,0))),
+                           max(max(ae_yz_max(q0, q1, uv + float3(0,pu.y,0)), ae_yz_max(q0, q1, uv - float3(0,pu.y,0))),
+                               max(ae_yz_max(q0, q1, uv + float3(0,0,pu.z)), ae_yz_max(q0, q1, uv - float3(0,0,pu.z)))));
+            nb = max(nb, max(max(ae_yz_max(q0, q1, uv + float3(ph.x,0,0)), ae_yz_max(q0, q1, uv - float3(ph.x,0,0))),
+                             max(max(ae_yz_max(q0, q1, uv + float3(0,ph.y,0)), ae_yz_max(q0, q1, uv - float3(0,ph.y,0))),
+                                 max(ae_yz_max(q0, q1, uv + float3(0,0,ph.z)), ae_yz_max(q0, q1, uv - float3(0,0,ph.z))))));
+            if (nb < 0.00015f) { image.write(half4(0), dst); return; }
+        }
     }
 
     bool steamOnly = (mFlags & 32u) != 0u;
@@ -137,7 +379,7 @@ kernel void ae_refine(constant FireBox &s [[buffer(0)]], constant AetherUni &au 
     float w = 0.0f, dr2 = 0.0f;
     float3 rA = float3(0.0f), rB = float3(0.0f);
     float2 strainA = float2(1.0f), strainB = float2(1.0f);
-    if (runWave || doCauli) {
+    if (runWave || doCauli || (doStyle && detailAmp > 1e-5f)) {
         uint per = ((mFlags & 4u) != 0u) ? 144u : 24u;
         uint halfPer = per >> 1u;
         float phase = s.clock.x / s.grid.w;
@@ -148,8 +390,9 @@ kernel void ae_refine(constant FireBox &s [[buffer(0)]], constant AetherUni &au 
         rB = ae_safe_rest(mix(field(b0, uv).xyz, field(b1, uv).xyz, (step == halfPer) ? 0.0f : s.clock.y), rLim);
         float3 dr = rA - rB;
         dr2 = dot(dr, dr);
-        strainA = ae_strain_info((step == 0u) ? a0 : a1, uv, h, s.span.xyz);
-        strainB = ae_strain_info((step == halfPer) ? b0 : b1, uv, h, s.span.xyz);
+        float maxB = (isAuto && strainMaxIn == 0.0f) ? 64.0f : 4096.0f;
+        strainA = ae_strain_info((step == 0u) ? a0 : a1, uv, h, s.span.xyz, maxB);
+        strainB = ae_strain_info((step == halfPer) ? b0 : b1, uv, h, s.span.xyz, maxB);
     }
     if (runWave) {
         float4 me = py_missing_energy_flow(u0, u1, uv, s.clock.y, h, s.jet.xyz);
@@ -181,6 +424,7 @@ kernel void ae_refine(constant FireBox &s [[buffer(0)]], constant AetherUni &au 
         // Softly cap displacement so high curl_detail wrinkles ribbons instead of tearing them into dots.
         float eEff = mix(min(eAmp, 1.45f), 0.34f + 0.78f * min(eAmp, 1.30f), flameMask);
         float3 dispW = curlD * (mix(0.13f, 0.16f, flameMask) * R * min(wk, mix(2.0f, 1.85f, flameMask)) * eEff);
+        if (detailMode == 1u) dispW *= mix(0.0f, 0.15f * min(detailAmp, 1.0f), flameMask);
         float dLen = length(dispW);
         float dCap = mix(0.32f, 0.30f, flameMask) * R;
         if (dLen > 1e-6f) dispW *= dCap / (dCap + dLen);
@@ -205,9 +449,19 @@ kernel void ae_refine(constant FireBox &s [[buffer(0)]], constant AetherUni &au 
     // gate off both active fuel and glowing-hot soot so flame rims never get dusty holes.
     float heatGate = doComb ? (1.0f - smoothstep(0.58f, 0.92f, heat)) : 1.0f;
     float smokeGate = steamOnly ? 1.0f : ((1.0f - smoothstep(0.05f, 0.35f, fuel)) * heatGate);
-    if (runWave && smokeGate > 0.001f) {
+    float dToe = au.ext.look1.x, dCeil = au.ext.look1.y, dGamma = au.ext.look1.z;
+    bool hasRemap = (dToe != 0.0f || dCeil != 1.0f || dGamma != 1.0f);
+    if (isAuto && runWave && smokeGate > 0.001f) {
         float rhoMod = max(0.0f, rhoFlame * clamp(1.0f + 0.34f * wk * wScalar, 0.25f, 1.85f));
         rho = mix(rhoFlame, rhoMod, smokeGate);
+    }
+    if (doStyle && smokeGate > 0.001f) {
+        bool useMix = au.micro.z > 0.f && !is_null_texture(qMix);
+        float2 sr = ae_refine_style(detailMode, detailAmp, detailScale, strainMaxIn,
+                                    s, q0, q1, qMix, useMix, worley, uv, h, h2, R, pW, jetDir, jetLen,
+                                    rA, rB, w, dr2, strainA.y, strainB.y, uvShift, seedO, hasRemap);
+        rho = mix(rhoFlame, sr.x, smokeGate);
+        crease = mix(1.0f, sr.y, smokeGate);
     }
     if (doCauli && smokeGate > 0.001f) {
         float rhoBase = rho;
@@ -219,6 +473,13 @@ kernel void ae_refine(constant FireBox &s [[buffer(0)]], constant AetherUni &au 
         float sfBw = (sfB > 0.0f) ? mix(0.54f, 1.0f, saturate((sfB - 0.25f) * (1.0f / 0.75f))) : 0.0f;
         float sfAf = (sfA > 0.0f) ? mix(0.42f, 1.0f, saturate((sfA - 0.25f) * (1.0f / 0.75f))) : 0.0f;
         float sfBf = (sfB > 0.0f) ? mix(0.42f, 1.0f, saturate((sfB - 0.25f) * (1.0f / 0.75f))) : 0.0f;
+        if (strainMaxIn > 0.0f) {
+            sfAw = ae_stretch_fade(strainA.y, strainMaxIn);
+            sfBw = ae_stretch_fade(strainB.y, strainMaxIn);
+            sfAf = ae_stretch_fade(strainA.y, strainMaxIn * 0.85f);
+            sfBf = ae_stretch_fade(strainB.y, strainMaxIn * 0.85f);
+            wS = (w * sfAw) / max(w * sfAw + (1.0f - w) * sfBw, 1e-4f);
+        }
         // The 64^3 Worley LUT holds 8^3 cells (1 cell = lam * 0.125); cascade cleanly to Nyquist.
         float cell0 = 1.45f * R, cell1 = 0.58f * R, cell2 = 0.26f * R, cell3 = 0.12f * R;
         float nyq0 = smoothstep(2.0f * h2, 3.4f * h2, cell0);
@@ -363,6 +624,13 @@ kernel void ae_refine(constant FireBox &s [[buffer(0)]], constant AetherUni &au 
         crease = 1.0f - crW * seamVal;
     }
 
+    float rhoPreRemap = rho;
+    if (hasRemap) {
+        float u = saturate((rho - dToe) / max(dCeil - dToe, 1e-4f));
+        float rhoR = (u > 0.0f) ? ((dGamma == 1.0f) ? u : powr(u, dGamma)) : 0.0f;
+        // Gate onto cool smoke so density_toe never strips active flame/hot-soot extinction.
+        rho = mix(rho, rhoR, smokeGate);
+    }
     float keep = (au.gndRad.w > 0.0f) ? ae_exclude_mask(au.excl, uint(au.gndRad.w), pW) : 1.0f;
     float sigma_t = rho * s.chemistry.y * keep;
     if (steamOnly) {
@@ -388,5 +656,7 @@ kernel void ae_refine(constant FireBox &s [[buffer(0)]], constant AetherUni &au 
             sigma_t += reaction * 0.45f * s.chemistry.y * keep;
         }
     }
+    if (hasRemap && (em.x + em.y + em.z) > 1e-5f && sigma_t < 2e-4f)
+        sigma_t = max(sigma_t, min(rhoPreRemap * s.chemistry.y * keep, 2e-4f));
     image.write(half4(min(float4(em / py_em_scale(s), sigma_t), 65000.0f)), dst);
 }

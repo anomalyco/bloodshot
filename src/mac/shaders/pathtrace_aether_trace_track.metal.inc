@@ -40,7 +40,8 @@ inline float3 ae_density_grad(ThermalGrid map, float3 uvp, float3 uvH, float3 in
 // Fast 3D Amanatides-Woo DDA ratio tracking through the 8^3 super-voxel majorant grid!
 inline float ae_ratio_tr_box(ThermalGrid map, ThermalGrid maj, float3 boxC, float3 boxE,
                              float3 p, float3 d, float maxDist, float time, thread uint &rng, bool staticVol = false,
-                             float feather = 0.0f, constant float4 *excl = nullptr, uint exclCount = 0u) {
+                             float feather = 0.0f, constant float4 *excl = nullptr, uint exclCount = 0u,
+                             float shadowDens = 1.0f) {
     float2 rngT = ae_box_chord(boxC, boxE, p, d, maxDist);
     if (rngT.y <= rngT.x) return 1.0f;
     float3 span = 2.0f * boxE;
@@ -60,10 +61,11 @@ inline float ae_ratio_tr_box(ThermalGrid map, ThermalGrid maj, float3 boxC, floa
     float t = rngT.x;
     for (int iter = 0; iter < maxIter && t < rngT.y && T > 0.002f; ++iter) {
         float tNext = min(rngT.y, min(tMax.x, min(tMax.y, tMax.z)));
-        float smaj = float(maj.read(uint3(cell)).x);
+        float smaj = float(maj.read(uint3(cell)).x) * shadowDens;
         if (smaj > 1e-5f) {
             float tc = t;
-            for (int k = 0; k < 24; ++k) {
+            int kMax = (shadowDens > 1.0f) ? min(int(ceil(24.0f * shadowDens)), 96) : 24;
+            for (int k = 0; k < kMax; ++k) {
                 tc -= log(max(1e-6f, 1.0f - ae_u01(rng))) / smaj;
                 if (tc >= tNext) break;
                 float3 wp = p + d * tc;
@@ -71,7 +73,7 @@ inline float ae_ratio_tr_box(ThermalGrid map, ThermalGrid maj, float3 boxC, floa
                 float keep = (feather > 0.0f) ? ae_box_feather(uvp, feather) : 1.0f;
                 if (exclCount > 0u && keep > 0.0f) keep *= volume_exclude_mask(excl, exclCount, wp);
                 if (keep <= 0.0f) continue;
-                float sig = ae_thermal_at(map, uvp, time, staticVol).a * keep;
+                float sig = ae_thermal_at(map, uvp, time, staticVol).a * keep * shadowDens;
                 T *= clamp(1.0f - sig / smaj, 0.0f, 1.0f);
                 if (T < 0.002f) return 0.0f;
             }
@@ -87,22 +89,23 @@ inline float ae_ratio_tr_box(ThermalGrid map, ThermalGrid maj, float3 boxC, floa
 
 inline float ae_ratio_tr(ThermalGrid map, ThermalGrid maj, constant Camera &cam,
                          float3 p, float3 d, float maxDist, float time, thread uint &rng, bool staticVol = false,
-                         constant float4 *excl = nullptr, uint exclCount = 0u) {
+                         constant float4 *excl = nullptr, uint exclCount = 0u, float shadowDens = 1.0f) {
     float feather = cam.aerosol.w > 0.f ? cam.extent.w : 0.f;
     return ae_ratio_tr_box(map, maj, cam.aerosol.xyz, cam.extent.xyz, p, d, maxDist, time, rng, staticVol,
-                           feather, excl, exclCount);
+                           feather, excl, exclCount, shadowDens);
 }
 
 // Next-Event Estimation at a volume scatter vertex (directional sun + sky + top-2 point lights).
 inline float3 ae_nee_box(ThermalGrid map, ThermalGrid maj, float3 boxC, float3 boxE, AeLightUni au,
                          AePhase phase, float3 p, float3 rd, float time, float relax, thread uint &rng, bool staticVol,
-                         float feather = 0.0f, constant float4 *excl = nullptr, uint exclCount = 0u) {
+                         float feather = 0.0f, constant float4 *excl = nullptr, uint exclCount = 0u,
+                         float shadowDens = 1.0f) {
     float3 sum = float3(0.0f);
     if (au.sunDir.w > 0.5f) {
         float3 sd = au.sunDir.xyz;
         float ph = ae_phase_eval_p(dot(rd, sd), phase, relax);
         if (ph > 1e-6f) {
-            float tr = ae_ratio_tr_box(map, maj, boxC, boxE, p, sd, INFINITY, time, rng, staticVol, feather, excl, exclCount);
+            float tr = ae_ratio_tr_box(map, maj, boxC, boxE, p, sd, INFINITY, time, rng, staticVol, feather, excl, exclCount, shadowDens);
             sum += au.sunRad.rgb * (ph * tr);
         }
     }
@@ -112,7 +115,7 @@ inline float3 ae_nee_box(ThermalGrid map, ThermalGrid maj, float3 boxC, float3 b
         float invD = rsqrt(max(d2, 1e-6f));
         float3 ld = dl * invD;
         float dist = max(d2, 1e-6f) * invD;
-        float tr = ae_ratio_tr_box(map, maj, boxC, boxE, p, ld, dist, time, rng, staticVol, feather, excl, exclCount);
+        float tr = ae_ratio_tr_box(map, maj, boxC, boxE, p, ld, dist, time, rng, staticVol, feather, excl, exclCount, shadowDens);
         sum += au.pt0Flux.rgb * (min(ae_phase_eval_p(dot(rd, ld), phase, relax), 2.5f) * tr / (d2 + max(au.pt0Pos.w, 0.25f)));
     }
     if (au.pt1Pos.w > 0.0f) {
@@ -121,12 +124,12 @@ inline float3 ae_nee_box(ThermalGrid map, ThermalGrid maj, float3 boxC, float3 b
         float invD = rsqrt(max(d2, 1e-6f));
         float3 ld = dl * invD;
         float dist = max(d2, 1e-6f) * invD;
-        float tr = ae_ratio_tr_box(map, maj, boxC, boxE, p, ld, dist, time, rng, staticVol, feather, excl, exclCount);
+        float tr = ae_ratio_tr_box(map, maj, boxC, boxE, p, ld, dist, time, rng, staticVol, feather, excl, exclCount, shadowDens);
         sum += au.pt1Flux.rgb * (min(ae_phase_eval_p(dot(rd, ld), phase, relax), 2.5f) * tr / (d2 + max(au.pt1Pos.w, 0.25f)));
     }
     // Single unbiased phase-weighted / uniform-sphere sky + ground sample (exact 1/(4*pi) pdf, zero pole bias!)
     float3 ambD = ae_scatter_dir(float3(0, 1, 0), 2.0f * ae_u01(rng) - 1.0f, 2.0f * pi * ae_u01(rng));
-    float trA = ae_ratio_tr_box(map, maj, boxC, boxE, p, ambD, INFINITY, time, rng, staticVol, feather, excl, exclCount);
+    float trA = ae_ratio_tr_box(map, maj, boxC, boxE, p, ambD, INFINITY, time, rng, staticVol, feather, excl, exclCount, shadowDens);
     float3 ambC = (ambD.y >= 0.0f) ? au.skyRad.rgb : au.gndRad.rgb;
     sum += ambC * (ae_phase_eval_p(dot(rd, ambD), phase, relax) * trA * 4.0f * pi);
     return sum;
@@ -135,7 +138,7 @@ inline float3 ae_nee(ThermalGrid map, ThermalGrid maj, constant Camera &cam, con
                      AePhase phase, float3 p, float3 rd, float time, float relax, thread uint &rng, bool staticVol) {
     float feather = cam.aerosol.w > 0.f ? cam.extent.w : 0.f;
     return ae_nee_box(map, maj, cam.aerosol.xyz, cam.extent.xyz, ae_light_from_uni(au),
-                      phase, p, rd, time, relax, rng, staticVol, feather, au.excl, min(uint(au.gndRad.w), 16u));
+                      phase, p, rd, time, relax, rng, staticVol, feather, au.excl, min(uint(au.gndRad.w), 16u), au.ext.look1.w);
 }
 
 // Delta tracking through the 8^3 super-voxel majorant grid; returns true if real scatter occurred at tHit.
@@ -220,10 +223,14 @@ inline float ae_fine_g3(float3 p) {
 }
 // Nyquist-faded world-space billow skin for non-combusting smoke/steam without ae36.
 // Squaring g doubles spatial frequency, so each octave fades across fp / ell in [0.25, 0.50].
-inline float ae_skin_noise(float sigma, float3 wp, float cell2, float fp, float curlDetail, float age) {
+inline float ae_skin_noise(float sigma, float3 wp, float cell2, float fp, float curlDetail, float age,
+                           float4 look0 = float4(0.0f, 0.5f, 1.0f, 0.0f)) {
+    uint dm = uint(look0.x + 0.5f);
+    if (dm == 1u) return sigma;
     float skin = (1.0f - smoothstep(0.20f, 3.2f, sigma)) * smoothstep(0.002f, 0.10f, sigma);
     if (skin <= 0.005f) return sigma;
-    float baseScale = max(cell2 * 2.2f, 0.01f);
+    float invS = (dm == 0u) ? 1.0f : (1.0f / clamp(look0.z, 0.1f, 8.0f));
+    float baseScale = max(cell2 * 2.2f * invS, 0.01f);
     float f1 = 1.0f - smoothstep(0.25f, 0.50f, fp / baseScale);
     if (f1 <= 1e-4f) return sigma;
     float3 mp = wp / baseScale + float3(0.0f, -age * 0.28f, 0.0f);
@@ -233,6 +240,14 @@ inline float ae_skin_noise(float sigma, float3 wp, float cell2, float fp, float 
     if (f2 > 1e-4f) {
         float g2 = ae_fine_g3(mp * 2.07f + 5.7f);
         d0 += (0.68f - g2 * g2) * (0.32f * f2);
+    }
+    if (dm != 0u) {
+        float amp = clamp(look0.y, 0.0f, 2.0f);
+        if (amp <= 1e-5f) return sigma;
+        float m = (d0 - 0.50f * (0.68f * f1 + 0.32f * f2)) * skin * amp;
+        if (dm == 3u) return sigma * clamp(1.0f + m * 0.45f, 0.74f, 1.30f);
+        if (dm == 4u) return sigma * clamp(1.0f + m * 0.26f, 0.82f, 1.18f);
+        return max(0.0f, sigma * clamp(1.0f + m * 0.75f, 0.30f, 1.55f) - max(0.0f, -m) * 0.08f);
     }
     float grit = saturate((curlDetail - 1.6f) / 1.4f);
     if (grit > 0.001f) {
@@ -278,7 +293,7 @@ inline float4 ae_hot_dir_grad(ThermalGrid sootDir, float3 uvp, float3 boxE, floa
     return float4((dl > 1e-5f) ? (dir / dl) : fb, max(coh, 0.35f));
 }
 inline float ae_fine_dtau_box(ThermalGrid map, float3 boxC, float3 boxE, float3 p, float3 dir, float sig0, float cell2, float time,
-    bool staticVol = false) {
+    bool staticVol = false, float shadowDens = 1.0f) {
     float2 ch = ae_box_chord(boxC, boxE, p, dir, cell2 * 10.5f);
     float L = max(0.0f, ch.y - max(0.0f, ch.x));
     if (L < cell2 * 0.25f) return 0.0f;
@@ -293,7 +308,8 @@ inline float ae_fine_dtau_box(ThermalGrid map, float3 boxC, float3 boxE, float3 
         sigEnd = s;
     }
     float tauC = 0.5f * (sig0 + sigEnd) * L;
-    return clamp(tauF - tauC, -0.7f, 1.6f);
+    float hi = (shadowDens == 1.0f) ? 1.6f : (1.6f * max(1.0f, min(shadowDens, 3.0f)));
+    return clamp((tauF - tauC) * shadowDens, -0.7f, hi);
 }
 inline float ae_fine_dtau(ThermalGrid map, constant Camera &cam, float3 p, float3 dir, float sig0, float cell2, float time,
     bool staticVol = false) {
@@ -320,9 +336,9 @@ inline float2 ae36_cell(AeLut lut, float3 p) {
                   smoothstep(.22f,.59f,v.x)*(1.f-smoothstep(.012f,.14f,v.y)));
 }
 inline float2 ae36_band(AeLut lut, float3 a, float3 b, float2 foot,
-                        float ell, float off, float w, float dr2) {
+                        float ell, float off, float w, float dr2, float2 sf = float2(1.f)) {
     // Fade each band at its own Nyquist limit, including local stretch.
-    float2 f = 1.f-smoothstep(float2(.26f),float2(.50f),foot/ell);
+    float2 f = (1.f-smoothstep(float2(.26f),float2(.50f),foot/ell))*sf;
     if (max(f.x,f.y)<=0.f) return float2(0.f);
     float2 A = ae36_cell(lut,a*(.125f/ell)+off);
     float2 B = ae36_cell(lut,b*(.125f/ell)+off);
@@ -330,29 +346,64 @@ inline float2 ae36_band(AeLut lut, float3 a, float3 b, float2 foot,
     float vp = rsqrt(max(.5f,1.f-2.f*w*(1.f-w)*(1.f-c)));
     return mix(f.y*B,f.x*A,w)*float2(vp,1.f);
 }
+inline float ae36_strength(float curlDetail, float4 look0) {
+    uint dm = uint(look0.x + .5f);
+    if (dm == 0u) return saturate((curlDetail - .55f) / 1.30f);
+    if (dm == 1u) return 0.f;
+    return saturate(look0.y * .90f);
+}
 // x = extinction, y = seam weight, z = shell weight.
 inline float3 ae36_field(AeMaps m, float3 p, float3 uv, float4 clk, float seedO,
-                         float h, float footprint, float raw, float strength) {
+                         float h, float footprint, float raw, float strength,
+                         float4 look0 = float4(0.f, .5f, 1.f, 0.f)) {
+    uint dm = uint(look0.x + .5f);
+    if (dm == 1u) return float3(raw,0,0);
     float q = raw*h;
     float skin = smoothstep(.0008f,.014f,q)*(1.f-smoothstep(.30f,.85f,q))*strength;
-    if (skin<.001f || footprint>=.25f*clk.w) return float3(raw,0,0);
+    float baseW = (dm == 0u) ? clk.w : (clk.w / clamp(look0.z, .1f, 8.f));
+    if (skin<.001f || footprint>=.25f*baseW) return float3(raw,0,0);
     float4 a = mix(float4(m.ao.sample(ae36_clamp,uv,level(0.f))),
                    float4(m.ac.sample(ae36_clamp,uv,level(0.f))),clk.x);
     float4 b = mix(float4(m.bo.sample(ae36_clamp,uv,level(0.f))),
                    float4(m.bc.sample(ae36_clamp,uv,level(0.f))),clk.y);
-    float2 fp = footprint*max(float2(a.w,b.w),float2(1.f));
-    if (min(fp.x,fp.y)>=.25f*clk.w) return float3(raw,0,0);
+    float2 st = max(float2(a.w,b.w),float2(1.f));
+    float2 fp = footprint*st;
+    if (min(fp.x,fp.y)>=.25f*baseW) return float3(raw,0,0);
+    float2 sf = float2(1.f);
+    if (dm != 0u || look0.w > 0.f) {
+        float sMax = (look0.w > 0.f) ? look0.w : (dm == 2u ? 6.f : (dm == 3u ? 2.2f : 3.f));
+        float hi = max(sMax, 1e-3f), lo = min(1.f, hi * .5f);
+        sf = 1.f - smoothstep(float2(lo), float2(hi), st);
+        if (max(sf.x, sf.y) <= 0.f) return float3(raw,0,0);
+    }
     float3 dr = a.xyz-b.xyz;
     float dr2 = dot(dr,dr);
     const float3x3 R = float3x3(float3(.80f,.60f,0),float3(-.36f,.48f,.80f),float3(.48f,-.64f,.60f));
     float3 A = R*(p+a.xyz), B = R*(p+b.xyz);
-    float2 g = .49f*ae36_band(m.lut,A,B,fp,.500f*clk.w,seedO+.41f,clk.z,dr2);
+    float2 g = .49f*ae36_band(m.lut,A,B,fp,.500f*baseW,seedO+.41f,clk.z,dr2,sf);
     A=R*A; B=R*B;
-    g += .32f*ae36_band(m.lut,A,B,fp,.261f*clk.w,seedO+.63f,clk.z,dr2);
-    A=R*A; B=R*B;
-    g += .19f*ae36_band(m.lut,A,B,fp,.136f*clk.w,seedO+.87f,clk.z,dr2);
+    g += .32f*ae36_band(m.lut,A,B,fp,.261f*baseW,seedO+.63f,clk.z,dr2,sf);
+    if (dm != 4u) {
+        A=R*A; B=R*B;
+        g += .19f*ae36_band(m.lut,A,B,fp,.136f*baseW,seedO+.87f,clk.z,dr2,sf);
+    }
     float z = (q-.070f)/(q+.070f), d = 1.65f*g.x;
     float shift = .5f*(smoothstep(-.46f,.46f,z+d)-smoothstep(-.46f,.46f,z-d));
+    if (dm == 3u) {
+        // Billow: subtle convex micro-billow on the outer rim; never shred or punch holes.
+        float gain = clamp(1.f+skin*(.55f*g.x+.45f*shift),.68f,1.45f);
+        return float3(raw*gain,skin*g.y*1.15f,skin);
+    }
+    if (dm == 4u) {
+        // Diffuse: soft low-contrast puffiness, zero sharp cellular creases.
+        float gain = clamp(1.f+skin*(.30f*g.x),.78f,1.22f);
+        return float3(raw*gain,0.f,skin*.5f);
+    }
+    if (dm == 2u) {
+        // Wispy: feathery rim modulation without tearing to static.
+        float gain = clamp(1.f+skin*(1.10f*g.x+.75f*shift),.25f,1.75f);
+        return float3(raw*gain,skin*g.y*.35f,skin);
+    }
     float gain = clamp(1.f+skin*(1.55f*g.x+1.10f*shift),.07f,2.15f);
     return float3(raw*gain,skin*g.y,skin);
 }
@@ -360,16 +411,18 @@ inline float3 ae36_field(AeMaps m, float3 p, float3 uv, float4 clk, float seedO,
 // advected ae36 shell sample. Returns (multiScale, directScale).
 inline float2 ae36_micro_mod(AeMaps m, ThermalGrid map, float3 boxC, float3 boxE,
         float4 clk, float seedO, float3 p, float3 d, float time, float h, float fp,
-        float raw, float3 v, float strength, float hot) {
+        float raw, float3 v, float strength, float hot,
+        float4 look0 = float4(0.f, .5f, 1.f, 0.f), float shadowDens = 1.f) {
     if (v.z < .001f) return float2(1.f);
     float e = clamp(1.12f*fp,.16f*h,.42f*h);
     float3 p1 = p+e*d, u1 = ae_box_uv(boxC,boxE,p1);
     float r1 = all(u1>=0.f) && all(u1<=1.f) ? thermal_at(map,u1,time).a : 0.f;
-    float s1 = ae36_field(m,p1,u1,clk,seedO,h,fp,r1,strength).x;
+    float s1 = ae36_field(m,p1,u1,clk,seedO,h,fp,r1,strength,look0).x;
     float D = v.z*(v.x-s1)/(v.x+s1+.014f/h);
     // The cone already integrates macro extinction. Shadow only the residual.
-    float residual = .5f*e*((v.x-raw)+(s1-r1));
-    float shadow = exp(-clamp(residual+.36f*max(-D,0.f),-.20f,.78f));
+    float residual = .5f*e*((v.x-raw)+(s1-r1))*shadowDens;
+    float shHi = (shadowDens == 1.f) ? .78f : (.78f*max(1.f,min(shadowDens,2.5f)));
+    float shadow = exp(-clamp(residual+.36f*max(-D,0.f)*shadowDens,-.20f,shHi));
     float multi = (1.f-.21f*v.y)*(1.f+mix(.42f,.20f,hot)*D);
     float direct = (1.f-.12f*v.y)*clamp(1.f+.93f*D,.36f,1.75f)*shadow;
     return float2(multi, direct);
@@ -395,7 +448,7 @@ inline float3 ae36_shade(AeMaps m, ThermalGrid map, float3 boxC, float3 boxE, Ae
     float3 d = mix(float3(0,1,0),key,hot);
     float d2 = dot(d,d);
     d = d2>1e-5f ? d*rsqrt(max(d2,1e-5f)) : float3(0,1,0);
-    float2 mm = ae36_micro_mod(m,map,boxC,boxE,clk,au.micro.w,p,d,time,h,fp,raw,v,strength,hot);
+    float2 mm = ae36_micro_mod(m,map,boxC,boxE,clk,au.micro.w,p,d,time,h,fp,raw,v,strength,hot,au.ext.look0,au.ext.look1.w);
     return M*mm.x+H*mm.y;
 }
 inline float3 ae36_guide(ThermalGrid map, float3 u, float3 du, float3 h, float time, float3 fallback) {
@@ -412,7 +465,8 @@ inline float3 ae36_guide(ThermalGrid map, float3 u, float3 du, float3 h, float t
 inline void ae_walk_box(ThermalGrid map, ThermalGrid maj, float3 boxC, float3 boxE, AeLightUni au,
                         AePhase phase, float3 w0, ray r, float end, float time, thread uint &rng, int first,
                         bool staticVol, thread float3 &power, thread float3 &radiance,
-                        float feather = 0.0f, constant float4 *excl = nullptr, uint exclCount = 0u) {
+                        float feather = 0.0f, constant float4 *excl = nullptr, uint exclCount = 0u,
+                        float shadowDens = 1.0f) {
     int maxB = clamp(int(au.mode.z + 0.5f), 1, 256);
     float3 rp = r.origin, rd = r.direction;
     float rEnd = end;
@@ -434,7 +488,7 @@ inline void ae_walk_box(ThermalGrid map, ThermalGrid maj, float3 boxC, float3 bo
         // Relax the phase anisotropy after four scatters.
         float relax = clamp(float(max(b - 3, 0)) / 6.0f, 0.0f, 0.85f);
         float3 nee = ae_nee_box(map, maj, boxC, boxE, au, phase, xp, rd, time, relax, rng, staticVol,
-                                feather, excl, exclCount);
+                                feather, excl, exclCount, shadowDens);
         radiance += thru * w0 * nee;
         thru *= w0;
         // Russian roulette after bounce 4
@@ -456,7 +510,7 @@ inline void ae_walk(ThermalGrid map, ThermalGrid maj, constant Camera &cam, cons
     float feather = cam.aerosol.w > 0.f ? cam.extent.w : 0.f;
     ae_walk_box(map, maj, cam.aerosol.xyz, cam.extent.xyz, ae_light_from_uni(au),
                 phase, w0, r, end, time, rng, first, staticVol, power, radiance,
-                feather, au.excl, min(uint(au.gndRad.w), 16u));
+                feather, au.excl, min(uint(au.gndRad.w), 16u), au.ext.look1.w);
 }
 
 inline float3 ae_hybrid_residual(ThermalGrid soot, ThermalGrid sootDir, float3 uvp, float3 rd) {

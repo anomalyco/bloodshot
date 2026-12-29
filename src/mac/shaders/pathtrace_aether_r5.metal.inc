@@ -39,7 +39,7 @@ inline float r5_samp_dr(float xi, float g, float a) {
     return ((as_type<uint>(mu) & 0x7f800000u) != 0x7f800000u) ? clamp(mu, -1.0f, 1.0f) : r5_samp_hg(xi, g);
 }
 
-inline float r5_sig_tau(Grid sigL, float3 uv0, float3 duv, float ds0, float maxD) {
+inline float r5_sig_tau(Grid sigL, float3 uv0, float3 duv, float ds0, float maxD, float shadowDens = 1.0f) {
     float t = 0.0f, ds = ds0, tau = 0.0f;
     for (int k = 0; k < 32 && t < maxD && tau < 28.0f; ++k) {
         float st = min(ds, maxD - t);
@@ -47,7 +47,7 @@ inline float r5_sig_tau(Grid sigL, float3 uv0, float3 duv, float ds0, float maxD
         if (any(uv < 0.0f) || any(uv > 1.0f)) break;
         float4 v = float4(sigL.sample(ae_zero, uv, level(0.0f)));
         if (v.z > 0.5f) return 36.0f;
-        tau += v.x * st;
+        tau += (v.x * shadowDens) * st;
         t += st; ds *= 1.12f;
     }
     return tau;
@@ -199,7 +199,7 @@ kernel void ae_r5_setup(constant FireBox &s [[buffer(0)]], constant AetherUni &a
         float y = 1.0f - (float(m) + 0.5f) * 0.25f;
         float r = sqrt(max(0.0f, 1.0f - y*y)), th = 2.39996323f * float(m) + uo * 6.283185f;
         float cth, sth = sincos(th, cth);
-        openSky += exp(-r5_sig_tau(sigL, uv, float3(cth*r, y, sth*r) * invSpan, ds0, maxD));
+        openSky += exp(-r5_sig_tau(sigL, uv, float3(cth*r, y, sth*r) * invSpan, ds0, maxD, au.ext.look1.w));
     }
     openSky *= 0.125f;
     float3 w0 = clamp(au.albedo.rgb, float3(0.0f), float3(0.999f));

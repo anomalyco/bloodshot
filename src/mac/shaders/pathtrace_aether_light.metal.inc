@@ -152,6 +152,7 @@ inline float ae_cone_tau(Grid dMip, constant FireBox &s, float3 p, float3 dir, f
     float3 uv0 = (p - s.lo.xyz) * invSpan;
     float3 duv = dir * invSpan;
     float off = 0.0f, ds = cell * 0.75f, tau = 0.0f;
+    float shadowDens = s.ext.look1.w;
     // ds / cell = 0.75 * 1.24^j, so log2(ds / cell) advances linearly except on a clipped final step.
     float lodRun = -0.415037513f; // log2(0.75)
     for (int j = 0; j < 30 && off < maxDist && tau < tauCap; j++) {
@@ -172,7 +173,7 @@ inline float ae_cone_tau(Grid dMip, constant FireBox &s, float3 p, float3 dir, f
                     float(dMip.sample(ae_zero, uB, level(0.0f)).w) > 0.5f) return 128.0f;
             }
         }
-        tau += float(dm.x) * step;
+        tau += (float(dm.x) * shadowDens) * step;
         off += step;
         ds *= 1.24f;
         lodRun += 0.310340106f; // log2(1.24)
@@ -207,6 +208,7 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
                  + float(dMip.sample(ae_zero, uv - float3(r / s.span.x, 0, 0), level(lv)).x);
         cov.z += r * (sd * 0.25f);
     }
+    cov *= au.ext.look1.w;
     float openSky = clamp(exp(-0.34f * cov.x) * 0.62f + exp(-0.30f * cov.z) * 0.38f, 0.0f, 1.0f);
     float openDn = exp(-0.42f * cov.y);
 
