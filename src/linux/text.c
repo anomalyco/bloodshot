@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <fontconfig/fontconfig.h>
+#include <fribidi/fribidi.h>
 #include <hb-ft.h>
 #include FT_TRUETYPE_TABLES_H
 #include <math.h>
@@ -367,59 +368,52 @@ static hb_direction_t run_direction(const uint8_t *s, int lo, int hi,
   return fallback;
 }
 
-static float shape(const uint8_t *s, uint64_t n, float size, uint32_t i,
-                   float *ink, float *offsets, uint64_t cap, bool *oom) {
-  FT_Face primary = bs_linux_face(i, size);
-  if (!primary || !s || !n || n > 1048576)
-    return 0;
-  int len = (int)n;
-  for (int j = 0; j < len;) {
-    UChar32 cp;
-    U8_NEXT(s, j, len, cp);
-    if (cp < 0)
-      return 0;
-  }
-  hb_buffer_t *b = hb_buffer_create();
-  if (!b || !hb_buffer_allocation_successful(b)) {
-    if (b)
-      hb_buffer_destroy(b);
-    if (oom)
-      *oom = true;
-    return 0;
-  }
-  hb_unicode_funcs_t *uf = hb_unicode_funcs_get_default();
-  hb_direction_t dir = run_direction(s, 0, len, uf, HB_DIRECTION_LTR);
-  bool rtl = HB_DIRECTION_IS_BACKWARD(dir);
-  double pt = (double)bs_text_bucket(size);
-  double x = 0, l = INFINITY, r = -INFINITY, t = -INFINITY, bot = INFINITY;
-  int cursor = rtl ? len : 0;
+static bool shape_span(const uint8_t *s, int len, int lo, int hi, bool rtl,
+                       FT_Face primary, uint32_t i, float size, double pt,
+                       hb_buffer_t *b, hb_unicode_funcs_t *uf, double *x,
+                       double bounds[4], float *offsets, uint64_t cap) {
+  int cursor = rtl ? hi : lo;
   // Shape and consume each same-face sub-run immediately: bs_run_face caches
   // a single thread-local fallback face and frees the previous one on miss.
-  while (rtl ? cursor > 0 : cursor < len) {
+  while (rtl ? cursor > lo : cursor < hi) {
     uint32_t lead;
     int sub_lo, sub_hi;
     if (rtl) {
       sub_hi = cursor;
-      sub_lo = prev_cluster(s, len, cursor, uf, &lead);
+      sub_lo = prev_cluster(s, hi, cursor, uf, &lead);
+      if (sub_lo < lo) {
+        int probe = lo;
+        UChar32 c;
+        U8_NEXT(s, probe, hi, c);
+        lead = (uint32_t)c;
+        sub_lo = lo;
+      }
     } else {
       sub_lo = cursor;
-      sub_hi = next_cluster(s, len, cursor, uf, &lead);
+      sub_hi = next_cluster(s, hi, cursor, uf, &lead);
     }
     bool primary_run = bs_keep_primary(primary, i, lead);
     FT_Face f = primary_run ? primary : bs_run_face(primary, i, lead, size);
     if (rtl) {
-      while (sub_lo > 0) {
+      while (sub_lo > lo) {
         uint32_t cp;
-        int base = prev_cluster(s, len, sub_lo, uf, &cp);
+        int base = prev_cluster(s, hi, sub_lo, uf, &cp);
+        if (base < lo) {
+          int probe = lo;
+          UChar32 c;
+          U8_NEXT(s, probe, hi, c);
+          cp = (uint32_t)c;
+          base = lo;
+        }
         if (!bs_same_subrun(primary, f, primary_run, i, cp))
           break;
         sub_lo = base;
       }
       cursor = sub_lo;
     } else {
-      while (sub_hi < len) {
+      while (sub_hi < hi) {
         uint32_t cp;
-        int end = next_cluster(s, len, sub_hi, uf, &cp);
+        int end = next_cluster(s, hi, sub_hi, uf, &cp);
         if (!bs_same_subrun(primary, f, primary_run, i, cp))
           break;
         sub_hi = end;
@@ -430,22 +424,15 @@ static float shape(const uint8_t *s, uint64_t n, float size, uint32_t i,
       continue;
     hb_buffer_reset(b);
     hb_buffer_add_utf8(b, (const char *)s, len, sub_lo, sub_hi - sub_lo);
-    if (!hb_buffer_allocation_successful(b)) {
-      hb_buffer_destroy(b);
-      if (oom)
-        *oom = true;
-      return 0;
-    }
-    hb_buffer_set_direction(b, run_direction(s, sub_lo, sub_hi, uf, dir));
+    if (!hb_buffer_allocation_successful(b))
+      return false;
+    hb_buffer_set_direction(b, rtl ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
     hb_font_t *font = bs_font(f);
     double scale = pt / f->units_per_EM;
     bs_shape(font, b, i);
     if (!hb_buffer_allocation_successful(b)) {
       hb_font_destroy(font);
-      hb_buffer_destroy(b);
-      if (oom)
-        *oom = true;
-      return 0;
+      return false;
     }
     unsigned count;
     hb_glyph_info_t *info = hb_buffer_get_glyph_infos(b, &count);
@@ -453,14 +440,14 @@ static float shape(const uint8_t *s, uint64_t n, float size, uint32_t i,
     bool sub_rtl = HB_DIRECTION_IS_BACKWARD(hb_buffer_get_direction(b));
     for (unsigned k = 0; k < count; k++) {
       hb_glyph_extents_t box;
-      if (ink && hb_font_get_glyph_extents(font, info[k].codepoint, &box) &&
+      if (bounds && hb_font_get_glyph_extents(font, info[k].codepoint, &box) &&
           box.width && box.height) {
-        double a = x + (box.x_bearing + pos[k].x_offset) * scale,
+        double a = *x + (box.x_bearing + pos[k].x_offset) * scale,
                y = (box.y_bearing + pos[k].y_offset) * scale;
-        l = fmin(l, a);
-        r = fmax(r, a + box.width * scale);
-        t = fmax(t, y);
-        bot = fmin(bot, y + box.height * scale);
+        bounds[0] = fmin(bounds[0], a);
+        bounds[1] = fmax(bounds[1], a + box.width * scale);
+        bounds[2] = fmax(bounds[2], y);
+        bounds[3] = fmin(bounds[3], y + box.height * scale);
       }
       double width = pos[k].x_advance * scale;
       if (offsets && (!k || info[k - 1].cluster != info[k].cluster)) {
@@ -474,19 +461,62 @@ static float shape(const uint8_t *s, uint64_t n, float size, uint32_t i,
                                : (next < count ? info[next].cluster
                                                : (unsigned)sub_hi);
         for (unsigned j = info[k].cluster; j < end && j < cap; j++)
-          offsets[j] = sub_rtl ? x + adv : x;
+          offsets[j] = sub_rtl ? *x + adv : *x;
       }
-      x += width;
+      *x += width;
     }
     hb_font_destroy(font);
   }
-  if (ink && isfinite(l)) {
-    ink[0] = l;
-    ink[1] = bot;
-    ink[2] = r - l;
-    ink[3] = t - bot;
+  return true;
+}
+
+#include "text_bidi.h"
+
+static float shape(const uint8_t *s, uint64_t n, float size, uint32_t i,
+                   float *ink, float *offsets, uint64_t cap, bool *oom) {
+  FT_Face primary = bs_linux_face(i, size);
+  if (!primary || !s || !n || n > 1048576)
+    return 0;
+  int len = (int)n;
+  bool has_bidi = false;
+  for (int j = 0; j < len;) {
+    UChar32 cp;
+    U8_NEXT(s, j, len, cp);
+    if (cp < 0)
+      return 0;
+    if (!has_bidi && bs_needs_bidi_cp((uint32_t)cp))
+      has_bidi = true;
   }
+  hb_buffer_t *b = hb_buffer_create();
+  if (!b || !hb_buffer_allocation_successful(b)) {
+    if (b)
+      hb_buffer_destroy(b);
+    if (oom)
+      *oom = true;
+    return 0;
+  }
+  hb_unicode_funcs_t *uf = hb_unicode_funcs_get_default();
+  double pt = (double)bs_text_bucket(size);
+  double x = 0;
+  double bounds[4] = {INFINITY, -INFINITY, -INFINITY, INFINITY};
+  double *bp = ink ? bounds : NULL;
+  bool ok = has_bidi
+                ? bs_shape_bidi(s, len, primary, i, size, pt, b, uf, &x, bp,
+                                offsets, cap)
+                : shape_span(s, len, 0, len, false, primary, i, size, pt, b, uf,
+                             &x, bp, offsets, cap);
   hb_buffer_destroy(b);
+  if (!ok) {
+    if (oom)
+      *oom = true;
+    return 0;
+  }
+  if (ink && isfinite(bounds[0])) {
+    ink[0] = bounds[0];
+    ink[1] = bounds[3];
+    ink[2] = bounds[1] - bounds[0];
+    ink[3] = bounds[2] - bounds[3];
+  }
   return x;
 }
 

@@ -66,13 +66,109 @@ priv fn prepend_transparent_clear(mut quads: Vec<ui.engine.QuadInst>, w: f32, h:
     quads[0] = clear
 }
 
-priv fn CaptureShell.flush_pass(mut sh: CaptureShell, spec: CanvasSpec, bytes: [u8]) -> u64 needs { ui.WindowHost, Host } {
-    let _ = resolve_window_images(mut sh.mips, mut sh.window, sh.target_4x, spec.scale.factor().to_f32())
-    // Windows headless D3D12 has no post-pass clear hook and clears to opaque dark gray.
-    // Use `spec` logical points rather than the window size because 4x keeps a 1x1 host window.
-    if std.os.target_os() == 2u8 {
-        prepend_transparent_clear(mut sh.window.core.fb.quads, spec.logical_w(), spec.logical_h())
+/// Quick UTF-8 gate: every codepoint >= U+0580 (all RTL, Arabic-Indic, and BiDi
+/// control scalars start at U+0590) begins with a byte >= 0xD6.
+priv fn slice_may_need_bidi(bytes: [u8], off: u64, len: u64) -> bool {
+    for i in off..(off + len) {
+        if bytes[i] >= 0xD6u8 { return true }
     }
+    false
+}
+
+/// On Linux, `pkg/ui`'s HarfBuzz shaper guesses one direction for an entire `TextRun`
+/// without UAX #9 BiDi splitting. Split mixed-direction single-line runs into
+/// visual-order sub-runs via FriBidi; pure-LTR passes return `.None` with zero allocations.
+priv fn split_linux_bidi_runs(
+    runs: [ui.engine.TextRun], bytes: [u8], scale: f32,
+) -> Option<(Vec<ui.engine.TextRun>, Vec<u8>)> needs { Host } {
+    if !(std.os.target() is .Linux) { return .None }
+    let any = for i in 0..runs.len {
+        let tr = runs[i]
+        let off = tr.byte_off.to_u64()
+        let len = tr.byte_len.to_u64()
+        if tr.size_milli != 0u16 && len > 0 && len <= 65536 && tr.rgba[3] != 0u8
+            && off <= bytes.len && len <= bytes.len - off && slice_may_need_bidi(bytes, off, len) {
+            break true
+        }
+    } else { false }
+    if !any { return .None }
+    let changed = false
+    let out_runs: Vec<ui.engine.TextRun> = []
+    let out_bytes: Vec<u8> = []
+    let banded_mask = ui.engine.RUN_BANDED | ui.engine.RUN_CLIP_INDEX
+    for i in 0..runs.len {
+        let tr = runs[i]
+        let off = tr.byte_off.to_u64()
+        let len = tr.byte_len.to_u64()
+        let r = std.simd.f32x4.to_array(tr.rect)
+        let zoom_x = 1.0f32
+        let zoom_y = 1.0f32
+        if (tr.align & banded_mask) == banded_mask {
+            let c = std.simd.f32x4.to_array(tr.clip)
+            if std.f32.is_finite(c[2]) && c[2] > 0.0 { zoom_x = c[2] }
+            zoom_y = if std.f32.is_finite(c[3]) && c[3] > 0.0 { c[3] } else { zoom_x }
+        }
+        let size_pt = tr.size_milli.to_f32() / 16.0
+        let nat_h = r[3] / zoom_y
+        let eligible = tr.size_milli != 0u16 && len > 0 && len <= 65536 && tr.rgba[3] != 0u8
+            && off <= bytes.len && len <= bytes.len - off
+            && std.f32.is_finite(r[0]) && std.f32.is_finite(r[2]) && r[2] > 1.0 && r[3] > 1.0
+            && !ui.engine.text_run_is_wrapped(tr.align, size_pt, nat_h)
+            && slice_may_need_bidi(bytes, off, len)
+        let count = 0u64
+        if eligible {
+            provide { Arena } {
+                let spans = std.slice.new<u32>(len * 2, 0u32)
+                let xs = std.slice.new<f32>(len + 1, 0.0)
+                let rewritten = std.slice.new<u8>(len * 4, 0u8)
+                if std.os.target() is .Linux {
+                    count = Host.text_bidi_runs(
+                        bytes[off..(off + len)], tr.size_milli.to_u32(), tr.face.to_u32(),
+                        scale, mut spans, mut xs, mut rewritten,
+                    )
+                }
+                if count > 0 {
+                    if !changed {
+                        out_runs.reserve(runs.len + count)
+                        for j in 0..i { out_runs.push(runs[j]) }
+                        out_bytes.reserve(bytes.len + len * 2)
+                        for j in 0..bytes.len { out_bytes.push(bytes[j]) }
+                        changed = true
+                    }
+                    let nat_x = r[0] / zoom_x
+                    let nat_w = r[2] / zoom_x
+                    let total_w = xs[count]
+                    let al = tr.align & 3u8
+                    let ox = nat_x + if al == 1u8 && total_w < nat_w {
+                        (nat_w - total_w) * 0.5
+                    } else if al == 2u8 && total_w < nat_w {
+                        nat_w - total_w
+                    } else { 0.0 }
+                    for k in 0..count {
+                        let sub_off = spans[k * 2].to_u64()
+                        let sub_len = spans[k * 2 + 1].to_u64()
+                        let sx = ox + xs[k]
+                        let rem_w = (nat_x + nat_w) - sx
+                        let new_off = out_bytes.len()
+                        if rem_w <= 1.0 || sub_len == 0 || new_off > std.u32.MAX.to_u64() - sub_len {
+                            continue
+                        }
+                        for b in sub_off..(sub_off + sub_len) { out_bytes.push(rewritten[b]) }
+                        out_runs.push(ui.engine.TextRun {
+                            rect: std.simd.f32x4.from_array([sx * zoom_x, r[1], rem_w * zoom_x, r[3]])
+                            byte_off: new_off.to_u32(), byte_len: sub_len.to_u32()
+                            align: tr.align & 0xFCu8, ..tr
+                        })
+                    }
+                }
+            }
+        }
+        if count == 0 && changed { out_runs.push(tr) }
+    }
+    if changed { .Some((move out_runs, move out_bytes)) } else { .None }
+}
+
+priv fn CaptureShell.flush_pass_raw(mut sh: CaptureShell, bytes: [u8]) -> u64 needs { ui.WindowHost, Host } {
     if sh.target_4x == 0 {
         return sh.window.flush_offscreen(bytes, ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }, false)
     }
@@ -88,6 +184,26 @@ priv fn CaptureShell.flush_pass(mut sh: CaptureShell, spec: CanvasSpec, bytes: [
         sh.window.core.fb.clips.view_of(),
     )
     1u64
+}
+
+priv fn CaptureShell.flush_pass(mut sh: CaptureShell, spec: CanvasSpec, bytes: [u8]) -> u64 needs { ui.WindowHost, Host } {
+    let scale = spec.scale.factor().to_f32()
+    let _ = resolve_window_images(mut sh.mips, mut sh.window, sh.target_4x, scale)
+    // Windows headless D3D12 has no post-pass clear hook and clears to opaque dark gray.
+    // Use `spec` logical points rather than the window size because 4x keeps a 1x1 host window.
+    if std.os.target_os() == 2u8 {
+        prepend_transparent_clear(mut sh.window.core.fb.quads, spec.logical_w(), spec.logical_h())
+    }
+    if std.os.target() is .Linux {
+        if split_linux_bidi_runs(sh.window.core.fb.runs.view_of(), bytes, scale) is .Some((bidi_runs, bidi_bytes)) {
+            let saved = sh.window.core.fb.runs.clone()
+            sh.window.core.fb.runs = move bidi_runs
+            let us = sh.flush_pass_raw(bidi_bytes.view_of())
+            sh.window.core.fb.runs = move saved
+            return us
+        }
+    }
+    sh.flush_pass_raw(bytes)
 }
 
 // Only armed canvas passes can be batched. Flat PNGs need the window's own render target.
