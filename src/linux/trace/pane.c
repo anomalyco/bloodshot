@@ -23,15 +23,17 @@ static V dust(const World *w,V p,V n,float thick,float time,float a,float b) {
     const Object *o=w->objects+w->lights[j];
     const Material *m=&o->m;
     if (m->lamp.x<=0 || m->finish.w==4 || m->finish.w==6) continue;
-    V at=m->origin.xyz+(a-.5f)*m->x.xyz+(b-.5f)*m->y.xyz;
+    bool point=m->finish.w==8;
+    V at=point ? m->origin.xyz : m->origin.xyz+(a-.5f)*m->x.xyz+(b-.5f)*m->y.xyz;
     V start=dot(at-p,n)>0 ? offset(p,n) : offset(p-thick*n,-n);
     V delta=at-start;
-    float length=norm(delta);
-    if (length<=1.e-6f) continue;
+    float d2=dot(delta,delta);
+    if (d2<=1.e-12f) continue;
+    float length=sqrtf(d2);
     V d=delta/length;
-    float omega=lo(TAU,fabsf(dot(m->z.xyz,d))*o->area/sq(length));
-    V light=pt_emitted(w,o,at,-d);
-    if (peak(light)>0) sum+=pt_visibility_from(w,start,d,length,time,0,pt_lamp_ignore(m))*light*(omega*m->lamp.x);
+    V flux=point ? pt_point_flux(w->maps,m,-d,d2)
+                 : pt_emitted(w,o,at,-d)*lo(TAU,fabsf(dot(m->z.xyz,d))*o->area/d2);
+    if (peak(flux)>0) sum+=pt_visibility_from(w,start,d,length,time,0,pt_lamp_ignore(m))*flux*m->lamp.x;
   }
   return sum*(.25f/PI);
 }

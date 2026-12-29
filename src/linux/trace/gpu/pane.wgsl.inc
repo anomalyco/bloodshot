@@ -131,15 +131,19 @@ fn dust(p:vec3f,n:vec3f,thick:f32,time:f32,u:vec2f)->vec3f {
         let id=objects[j].light;
         let m=objects[id];
         if(m.lamp.x<=0. || m.finish.w==4. || m.finish.w==6.) {continue;}
-        let at=m.offset.xyz+(u.x-.5)*m.x.xyz+(u.y-.5)*m.y.xyz;
+        let isPoint=m.finish.w==8.;
+        var at=m.offset.xyz;
+        if(!isPoint) {at+=(u.x-.5)*m.x.xyz+(u.y-.5)*m.y.xyz;}
         let start=select(offset(p-thick*n,-n),offset(p,n),dot(at-p,n)>0.);
         let delta=at-start;
-        let dist=length(delta);
-        if(dist<=1.e-6) {continue;}
+        let d2=dot(delta,delta);
+        if(d2<=1.e-12) {continue;}
+        let dist=sqrt(d2);
         let d=delta/dist;
-        let omega=min(tau,abs(dot(m.z.xyz,d))*m.nx.w/sq(dist));
-        let light=emitted(id,at,-d);
-        if(peak(light)>0.) {sum+=visibilityFrom(Ray(start,d),dist,time,0.,lampIgnore(m))*light*(omega*m.lamp.x);}
+        var flux=vec3f(0);
+        if(isPoint) {flux=pointFlux(m,-d,d2);}
+        else {flux=emitted(id,at,-d)*min(tau,abs(dot(m.z.xyz,d))*m.nx.w/d2);}
+        if(peak(flux)>0.) {sum+=visibilityFrom(Ray(start,d),dist,time,0.,lampIgnore(m))*flux*m.lamp.x;}
     }
     return sum*(.25/pi);
 }
