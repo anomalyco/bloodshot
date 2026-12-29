@@ -31,6 +31,7 @@
 
 #include "media_shared.h"
 #include "png_check.h"
+#include "jpeg_check.h"
 #include "../linux/linear_seq.h"
 
 _Thread_local BsMediaErrorSlot bs_media_error_slot;
@@ -318,6 +319,10 @@ uint64_t bloodshot_image_open_slice(const uint8_t *path, uint64_t len,
       free(file);
       return bs_media_error("invalid, truncated or oversized PNG");
     }
+  } else if (bs_is_jpeg(file, size) &&
+             !bs_jpeg_valid(file, size, 0x7FFFFFFFu, BS_IMAGE_MAX_PIXELS)) {
+    free(file);
+    return bs_media_error("invalid, truncated or oversized JPEG");
   }
   IWICImagingFactory *f = bs_wic();
   if (!f) {

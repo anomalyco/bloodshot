@@ -14,6 +14,7 @@
 #include <windows.h>
 #include <wincodec.h>
 #include "../../win/png_check.h"
+#include "../../win/jpeg_check.h"
 #else
 #include <libavcodec/avcodec.h>
 #include <libswscale/swscale.h>
@@ -131,6 +132,8 @@ static uint32_t *decode_view(const uint8_t *data,int len,unsigned *w,unsigned *h
   if (!is_png && !is_jpeg) return NULL;
   if (is_png && (!png_complete(data,(size_t)len) ||
                  !bs_png_valid(data,(size_t)len,BS_MAP_MAX_DIM,BS_MAP_MAX_TEXELS)))
+    return NULL;
+  if (is_jpeg && !bs_jpeg_valid(data,(size_t)len,BS_MAP_MAX_DIM,BS_MAP_MAX_TEXELS))
     return NULL;
   HRESULT co=CoInitializeEx(NULL,COINIT_MULTITHREADED);
   bool uninit=SUCCEEDED(co);
