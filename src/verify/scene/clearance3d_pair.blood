@@ -296,11 +296,12 @@ priv fn ClearancePairState.prune_limit_sq(st: ClearancePairState, eps_sq: f64) -
     }
 }
 
-/// Traces `seg` through `target`, sorts all triangle hit parameters in `[0, 1]`, and probes
-/// `cl_signed_distance` at the midpoint of every chord longer than `CL_SURF_EPS`.
-priv fn ClearancePairState.probe_edge_chords(mut st: ClearancePairState, target: TriBvh3D, seg: ClearanceSegment) {
-    let pad = CL_SURF_EPS.to_f64()
-    st.hits.clear()
+priv const CL_INTERIOR_PROBE_MAX: u64 = 128
+
+/// Appends all non-coplanar hit parameters `t in [0, 1]` of `seg` against `target` to `st.hits`.
+priv fn ClearancePairState.append_segment_hits(
+    mut st: ClearancePairState, target: TriBvh3D, seg: ClearanceSegment, pad: f64,
+) {
     st.seg_stack.clear()
     st.seg_stack.push(0u32)
 
@@ -323,6 +324,14 @@ priv fn ClearancePairState.probe_edge_chords(mut st: ClearancePairState, target:
             st.seg_stack.push(li)
         }
     }
+}
+
+/// Traces `seg` through `target`, sorts all triangle hit parameters in `[0, 1]`, and probes
+/// `cl_signed_distance` at the midpoint of every chord longer than `CL_SURF_EPS`.
+priv fn ClearancePairState.probe_edge_chords(mut st: ClearancePairState, target: TriBvh3D, seg: ClearanceSegment) {
+    let pad = CL_SURF_EPS.to_f64()
+    st.hits.clear()
+    st.append_segment_hits(target, seg, pad)
 
     if st.hits.len() < 2 { return }
     st.sort_hits()
@@ -442,6 +451,126 @@ priv fn ClearancePairState.probe_overlap_center(mut st: ClearancePairState, bvh_
     st.record_dist(cl_max_f32(sa, sb), q)
 }
 
+/// Fires a two-sided normal chord through `tri`'s centroid (covering both `-n` and `+n` so
+/// inverted winding works identically), splits it at hits on both `src` and `other`, and records
+/// any sub-chord midpoint strictly inside both closed meshes.
+priv fn ClearancePairState.probe_shared_normal_chords(
+    mut st: ClearancePairState, src: TriBvh3D, other: TriBvh3D, tri: ClearanceTri, span: f64,
+) {
+    let ax = tri.a.x.to_f64(); let ay = tri.a.y.to_f64(); let az = tri.a.z.to_f64()
+    let bx = tri.b.x.to_f64(); let by = tri.b.y.to_f64(); let bz = tri.b.z.to_f64()
+    let cx0 = tri.c.x.to_f64(); let cy0 = tri.c.y.to_f64(); let cz0 = tri.c.z.to_f64()
+    let e1x = bx - ax; let e1y = by - ay; let e1z = bz - az
+    let e2x = cx0 - ax; let e2y = cy0 - ay; let e2z = cz0 - az
+    let rx = e1y * e2z - e1z * e2y
+    let ry = e1z * e2x - e1x * e2z
+    let rz = e1x * e2y - e1y * e2x
+    let n_len = std.f64.sqrt(rx * rx + ry * ry + rz * rz)
+    if !(n_len > 0.0) || !std.f64.is_finite(n_len) { return }
+    let nx = rx / n_len; let ny = ry / n_len; let nz = rz / n_len
+    let mx = (ax + bx + cx0) / 3.0; let my = (ay + by + cy0) / 3.0; let mz = (az + bz + cz0) / 3.0
+    let p0 = v3((mx - nx * span).to_f32(), (my - ny * span).to_f32(), (mz - nz * span).to_f32())
+    let p1 = v3((mx + nx * span).to_f32(), (my + ny * span).to_f32(), (mz + nz * span).to_f32())
+    if !cl_v3_finite(p0) || !cl_v3_finite(p1) { return }
+
+    let seg = ClearanceSegment { p0, p1 }
+    let pad = CL_SURF_EPS.to_f64()
+    st.hits.clear()
+    st.append_segment_hits(src, seg, pad)
+    st.append_segment_hits(other, seg, pad)
+    if st.hits.len() < 2 { return }
+    st.sort_hits()
+
+    let p0x = p0.x.to_f64(); let p0y = p0.y.to_f64(); let p0z = p0.z.to_f64()
+    let dx = p1.x.to_f64() - p0x; let dy = p1.y.to_f64() - p0y; let dz = p1.z.to_f64() - p0z
+    let seg_len = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    for k in 0..(st.hits.len() - 1) {
+        let t0 = st.hits[k]
+        let t1 = st.hits[k + 1]
+        if (t1 - t0) * seg_len <= 2.0 * pad { continue }
+        let tm = 0.5 * (t0 + t1)
+        let mid = v3((p0x + tm * dx).to_f32(), (p0y + tm * dy).to_f32(), (p0z + tm * dz).to_f32())
+        let sa = cl_signed_distance(src, mid)
+        if sa >= -CL_SURF_EPS { continue }
+        let sb = cl_signed_distance(other, mid)
+        if sb >= -CL_SURF_EPS { continue }
+        st.record_dist(cl_max_f32(sa, sb), mid)
+    }
+}
+
+/// Probes a bounded, deterministic set of `src` triangles whose centroids touch `other`'s boundary
+/// inside `overlap`, catching coincident hollow/concave closed meshes whose AABB center is empty.
+priv fn ClearancePairState.probe_coincident_from(
+    mut st: ClearancePairState, src: TriBvh3D, other: TriBvh3D, overlap: ClBvhNode,
+) {
+    let pad = 2.0 * CL_SURF_EPS.to_f64()
+    let pad_sq = pad * pad
+    let r = src.nodes[0]
+    let dx = r.max_x.to_f64() - r.min_x.to_f64()
+    let dy = r.max_y.to_f64() - r.min_y.to_f64()
+    let dz = r.max_z.to_f64() - r.min_z.to_f64()
+    let span = std.f64.sqrt(dx * dx + dy * dy + dz * dz) * 1.05 + 8.0 * CL_SURF_EPS.to_f64()
+    if !std.f64.is_finite(span) || !(span > 0.0) { return }
+
+    let cands: Vec<u32> = []
+    let inv3: f32 = 1.0f32 / 3.0f32
+    st.seg_stack.clear()
+    st.seg_stack.push(0u32)
+    while st.seg_stack.len() > 0 {
+        let ni = st.seg_stack.pop() catch { NotFound => break }
+        let node = src.nodes[ni.to_u64()]
+        if aabb_pair_dist_sq(node, overlap) > pad_sq { continue }
+        if node.count > 0u32 {
+            let first = node.left_or_first.to_u64()
+            let last = first + node.count.to_u64()
+            for i in first..last {
+                let ti = src.tri_order[i]
+                let tri = triangle_of_bvh(src, ti.to_u64())
+                let c = v3(
+                    (tri.a.x + tri.b.x + tri.c.x) * inv3,
+                    (tri.a.y + tri.b.y + tri.c.y) * inv3,
+                    (tri.a.z + tri.b.z + tri.c.z) * inv3,
+                )
+                if !cl_v3_finite(c) { continue }
+                if cl_aabb_dist_sq(overlap, c.x.to_f64(), c.y.to_f64(), c.z.to_f64()) > pad_sq { continue }
+                if cl_closest(other, c).dist_sq <= pad_sq { cands.push(ti) }
+            }
+        } else {
+            let li = node.left_or_first
+            st.seg_stack.push(li + 1u32)
+            st.seg_stack.push(li)
+        }
+    }
+
+    let n = cands.len()
+    if n == 0 { return }
+    let limit = if n <= CL_INTERIOR_PROBE_MAX { n } else { CL_INTERIOR_PROBE_MAX }
+    for k in 0..limit {
+        let idx = if n <= CL_INTERIOR_PROBE_MAX { k } else { (k * n) / limit }
+        st.probe_shared_normal_chords(src, other, triangle_of_bvh(src, cands[idx].to_u64()), span)
+    }
+}
+
+priv fn ClearancePairState.probe_coincident_interior(mut st: ClearancePairState, bvh_a: TriBvh3D, bvh_b: TriBvh3D) {
+    let ra = bvh_a.nodes[0]
+    let rb = bvh_b.nodes[0]
+    let mnx = cl_max_f32(ra.min_x, rb.min_x)
+    let mny = cl_max_f32(ra.min_y, rb.min_y)
+    let mnz = cl_max_f32(ra.min_z, rb.min_z)
+    let mxx = cl_min_f32(ra.max_x, rb.max_x)
+    let mxy = cl_min_f32(ra.max_y, rb.max_y)
+    let mxz = cl_min_f32(ra.max_z, rb.max_z)
+    let min_span = 2.0f32 * CL_SURF_EPS
+    if mxx - mnx <= min_span || mxy - mny <= min_span || mxz - mnz <= min_span { return }
+    let overlap = ClBvhNode {
+        min_x: mnx, min_y: mny, min_z: mnz,
+        max_x: mxx, max_y: mxy, max_z: mxz,
+        left_or_first: 0u32, count: 0u32,
+    }
+    st.probe_coincident_from(bvh_a, bvh_b, overlap)
+    st.probe_coincident_from(bvh_b, bvh_a, overlap)
+}
+
 @inline
 priv fn should_visit_pair(d2: f64, limit_sq: f64, eps_sq: f64) -> bool {
     d2 <= eps_sq || d2 < limit_sq
@@ -501,6 +630,9 @@ priv fn refine_pair_clearance(bvh_a: TriBvh3D, bvh_b: TriBvh3D, init_dist: f32, 
     }
 
     st.probe_overlap_center(bvh_a, bvh_b)
+    if !st.saw_strict_pierce && st.min_dist >= -CL_SURF_EPS && st.min_dist <= CL_SURF_EPS {
+        st.probe_coincident_interior(bvh_a, bvh_b)
+    }
     if st.saw_strict_pierce && st.min_dist >= 0.0 {
         st.min_dist = -2.0f32 * CL_SURF_EPS
         st.worst_pt = st.pierce_pt
