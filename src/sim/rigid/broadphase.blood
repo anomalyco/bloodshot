@@ -59,6 +59,11 @@ priv struct RigidScratch {
     priv geq_supports: Vec<GlueEqSupport> = []
     priv geq_out_bonds: Vec<GlueEqBondResult> = []
     priv geq_out_supports: Vec<space3d.Vec3> = []
+    priv wake_queue: Vec<u32> = []
+    priv wake_seeded: Vec<bool> = []
+    priv wake_head: Vec<Option<u32>> = []
+    priv wake_next: Vec<Option<u32>> = []
+    priv wake_to: Vec<u32> = []
 }
 
 /// Collect all overlapping body pairs `(a, b)` with `a < b` where at least one
@@ -89,24 +94,7 @@ priv fn broadphase_sap_pairs(
         return
     }
 
-    // Choose sweep axis with maximum centroid variance in f64 (tie-break X < Y < Z).
-    let sx = 0.0; let sy = 0.0; let sz = 0.0
-    let sxx = 0.0; let syy = 0.0; let szz = 0.0
-    let inv_n = 1.0 / n.to_f64()
-    for i in 0..n {
-        let b = bodies[i].aabb
-        let cx = 0.5 * (b.min.x.to_f64() + b.max.x.to_f64())
-        let cy = 0.5 * (b.min.y.to_f64() + b.max.y.to_f64())
-        let cz = 0.5 * (b.min.z.to_f64() + b.max.z.to_f64())
-        if std.f64.is_finite(cx) && std.f64.is_finite(cy) && std.f64.is_finite(cz) {
-            sx += cx; sy += cy; sz += cz
-            sxx += cx * cx; syy += cy * cy; szz += cz * cz
-        }
-    }
-    let vx = sxx - sx * sx * inv_n
-    let vy = syy - sy * sy * inv_n
-    let vz = szz - sz * sz * inv_n
-    let axis: u64 = if vx >= vy && vx >= vz { 0 } else if vy >= vz { 1 } else { 2 }
+    let axis = select_variance_axis(bodies)
 
     entries.clear()
     entries.reserve(n)
@@ -153,4 +141,284 @@ priv fn broadphase_sap_pairs(
         let hi = (k & 0xffff_ffffu64).to_u32()
         out.push((lo, hi))
     }
+}
+
+/// Choose the sweep axis with maximum AABB centroid variance in f64 (tie-break X < Y < Z).
+priv fn select_variance_axis(bodies: Vec<RigidBodyState>) -> u64 {
+    let n = bodies.len()
+    if n == 0 { return 0 }
+    let sx = 0.0; let sy = 0.0; let sz = 0.0
+    let sxx = 0.0; let syy = 0.0; let szz = 0.0
+    let inv_n = 1.0 / n.to_f64()
+    for i in 0..n {
+        let b = bodies[i].aabb
+        let cx = 0.5 * (b.min.x.to_f64() + b.max.x.to_f64())
+        let cy = 0.5 * (b.min.y.to_f64() + b.max.y.to_f64())
+        let cz = 0.5 * (b.min.z.to_f64() + b.max.z.to_f64())
+        if std.f64.is_finite(cx) && std.f64.is_finite(cy) && std.f64.is_finite(cz) {
+            sx += cx; sy += cy; sz += cz
+            sxx += cx * cx; syy += cy * cy; szz += cz * cz
+        }
+    }
+    let vx = sxx - sx * sx * inv_n
+    let vy = syy - sy * sy * inv_n
+    let vz = szz - sz * sz * inv_n
+    if vx >= vy && vx >= vz { 0 } else if vy >= vz { 1 } else { 2 }
+}
+
+/// Wake a sleeping dynamic body and queue it for transitive island propagation.
+@inline
+priv fn enqueue_body_wake(mut bodies: Vec<RigidBodyState>, mut queue: Vec<u32>, body: u32) {
+    let bi = body.to_u64()
+    if bi < bodies.len() && !bodies[bi].is_static && bodies[bi].sleeping {
+        bodies[bi].sleeping = false
+        bodies[bi].sleep_timer = 0.0f32
+        queue.push(body)
+    }
+}
+
+/// Wake a dynamic body (or reset its sleep timer if already awake) and queue it
+/// as a seed so sleeping bodies resting on or attached to it also wake.
+@inline
+priv fn enqueue_island_seed(mut bodies: Vec<RigidBodyState>, mut queue: Vec<u32>, body: u32) {
+    let bi = body.to_u64()
+    if bi < bodies.len() && !bodies[bi].is_static {
+        bodies[bi].sleeping = false
+        bodies[bi].sleep_timer = 0.0f32
+        queue.push(body)
+    }
+}
+
+@inline
+priv fn push_undirected_edge(
+    mut head: Vec<Option<u32>>,
+    mut next: Vec<Option<u32>>,
+    mut to: Vec<u32>,
+    a: u32,
+    b: u32,
+) {
+    let ai = a.to_u64()
+    let bi = b.to_u64()
+    let ea = to.len().to_u32()
+    to.push(b)
+    next.push(head[ai])
+    head[ai] = .Some(ea)
+    let eb = to.len().to_u32()
+    to.push(a)
+    next.push(head[bi])
+    head[bi] = .Some(eb)
+}
+
+/// Transitively wake every sleeping dynamic body reachable from `sc.wake_queue`
+/// through unbroken joints, unbroken glue bonds, or expanded pre-integration AABB
+/// overlap (never bridging through static bodies). Runs in O(V + E) BFS after one
+/// SAP sweep over seeded and sleeping dynamic bodies; O(1) when the queue is empty.
+priv fn propagate_sleeping_island_wake(mut w: RigidWorld, mut sc: RigidScratch) {
+    if sc.wake_queue.is_empty() { return }
+    let nb = w.bodies.len()
+    let has_sleeping = for i in 0..nb {
+        if !w.bodies[i].is_static && w.bodies[i].sleeping {
+            break true
+        }
+    } else { false }
+    if !has_sleeping {
+        sc.wake_queue.clear()
+        return
+    }
+
+    sc.wake_seeded.clear()
+    sc.wake_seeded.reserve(nb)
+    sc.wake_head.clear()
+    sc.wake_head.reserve(nb)
+    for _ in 0..nb {
+        sc.wake_seeded.push(false)
+        sc.wake_head.push(.None)
+    }
+    sc.wake_next.clear()
+    sc.wake_to.clear()
+    for i in 0..sc.wake_queue.len() {
+        let bi = sc.wake_queue[i].to_u64()
+        if bi < nb && !w.bodies[bi].is_static {
+            sc.wake_seeded[bi] = true
+        }
+    }
+
+    for ji in 0..w.joints.len() {
+        if w.joints[ji].broken { continue }
+        if w.joints[ji].spec.body_b is .Some(jb) {
+            let ja = w.joints[ji].spec.body_a
+            let ai = ja.to_u64()
+            let bi = jb.to_u64()
+            if w.bodies[ai].is_static || w.bodies[bi].is_static { continue }
+            let a_sl = w.bodies[ai].sleeping
+            let b_sl = w.bodies[bi].sleeping
+            if (a_sl || sc.wake_seeded[ai]) && (b_sl || sc.wake_seeded[bi]) && (a_sl || b_sl) {
+                push_undirected_edge(mut sc.wake_head, mut sc.wake_next, mut sc.wake_to, ja, jb)
+            }
+        }
+    }
+
+    for gi in 0..w.glue_bonds.len() {
+        if w.glue_bonds[gi].broken { continue }
+        let ga = w.glue_bonds[gi].a
+        let gb = w.glue_bonds[gi].b
+        let ai = ga.to_u64()
+        let bi = gb.to_u64()
+        if w.bodies[ai].is_static || w.bodies[bi].is_static { continue }
+        let a_sl = w.bodies[ai].sleeping
+        let b_sl = w.bodies[bi].sleeping
+        if (a_sl || sc.wake_seeded[ai]) && (b_sl || sc.wake_seeded[bi]) && (a_sl || b_sl) {
+            push_undirected_edge(mut sc.wake_head, mut sc.wake_next, mut sc.wake_to, ga, gb)
+        }
+    }
+
+    // Expanded-AABB sweep catches sleeping-sleeping stacks, start_sleeping bodies,
+    // and kissing contacts (penetration near zero) regardless of relative velocity.
+    let margin = std.num.max<f32>(w.config.slop * 2.0f32, 0.004f32)
+    let axis = select_variance_axis(w.bodies)
+    let entries = std.mem.replace(mut sc.sap_entries, [])
+    entries.clear()
+    for i in 0..nb {
+        if w.bodies[i].is_static || w.bodies[i].colliders.is_empty() { continue }
+        let sl = w.bodies[i].sleeping
+        if !sl && !sc.wake_seeded[i] { continue }
+        let b = w.bodies[i].aabb
+        let lo = vector_axis(b.min, axis)
+        let hi = vector_axis(b.max, axis)
+        if !std.f32.is_finite(lo) || !std.f32.is_finite(hi) { continue }
+        entries.push(SapEntry { body: i.to_u32(), min_v: lo, max_v: hi + margin, idle: sl })
+    }
+    entries.sort_by { a, b =>
+        if a.min_v < b.min_v { .Less }
+        else if a.min_v > b.min_v { .Greater }
+        else if a.body < b.body { .Less }
+        else if a.body > b.body { .Greater }
+        else { .Equal }
+    }
+    let m = entries.len()
+    for i in 0..m {
+        let ei = entries[i]
+        let aa = bounds_expanded(w.bodies[ei.body.to_u64()].aabb, margin)
+        for j in (i + 1)..m {
+            let ej = entries[j]
+            if ej.min_v > ei.max_v { break }
+            if !ei.idle && !ej.idle { continue }
+            if world_pair_ignored(w, ei.body, ej.body) { continue }
+            if bounds_overlaps(aa, w.bodies[ej.body.to_u64()].aabb) {
+                push_undirected_edge(mut sc.wake_head, mut sc.wake_next, mut sc.wake_to, ei.body, ej.body)
+            }
+        }
+    }
+    sc.sap_entries = move entries
+
+    let qi: u64 = 0
+    while qi < sc.wake_queue.len() {
+        let u = sc.wake_queue[qi].to_u64()
+        qi += 1
+        if u >= nb { continue }
+        let cur = sc.wake_head[u]
+        sc.wake_head[u] = .None
+        while cur is .Some(ei) {
+            let e = ei.to_u64()
+            let v = sc.wake_to[e]
+            let vi = v.to_u64()
+            if !w.bodies[vi].is_static && w.bodies[vi].sleeping {
+                w.bodies[vi].sleeping = false
+                w.bodies[vi].sleep_timer = 0.0f32
+                sc.wake_queue.push(v)
+            }
+            cur = sc.wake_next[e]
+        }
+    }
+    sc.wake_queue.clear()
+}
+
+/// Seed and transitively wake sleeping dynamic bodies joined to an awake dynamic
+/// partner by an unbroken joint or glue bond, plus any previously queued seeds.
+priv fn seed_constraint_partner_wakes(mut w: RigidWorld, mut sc: RigidScratch) {
+    for ji in 0..w.joints.len() {
+        if w.joints[ji].broken { continue }
+        if w.joints[ji].spec.body_b is .Some(jb) {
+            let ja = w.joints[ji].spec.body_a
+            let ai = ja.to_u64()
+            let bi = jb.to_u64()
+            if w.bodies[ai].is_static || w.bodies[bi].is_static { continue }
+            if w.bodies[ai].sleeping != w.bodies[bi].sleeping {
+                enqueue_body_wake(mut w.bodies, mut sc.wake_queue, ja)
+                enqueue_body_wake(mut w.bodies, mut sc.wake_queue, jb)
+            }
+        }
+    }
+    for gi in 0..w.glue_bonds.len() {
+        if w.glue_bonds[gi].broken { continue }
+        let ga = w.glue_bonds[gi].a
+        let gb = w.glue_bonds[gi].b
+        let ai = ga.to_u64()
+        let bi = gb.to_u64()
+        if w.bodies[ai].is_static || w.bodies[bi].is_static { continue }
+        if w.bodies[ai].sleeping != w.bodies[bi].sleeping {
+            enqueue_body_wake(mut w.bodies, mut sc.wake_queue, ga)
+            enqueue_body_wake(mut w.bodies, mut sc.wake_queue, gb)
+        }
+    }
+    propagate_sleeping_island_wake(mut w, mut sc)
+}
+
+/// Wake sleeping islands connected to newly broken joints/glue bonds or to awake
+/// contact partners that either exceeded the wake band during the velocity solve
+/// or are about to separate in pose integration.
+priv fn propagate_post_solve_wakes(
+    mut w: RigidWorld,
+    mut sc: RigidScratch,
+    dt: f32,
+    breaks_before: u64,
+    glue_breaks_before: u64,
+) {
+    for i in breaks_before..w.breaks.len() {
+        let ba = w.breaks[i].body_a
+        let bb = w.breaks[i].body_b
+        enqueue_island_seed(mut w.bodies, mut sc.wake_queue, ba)
+        if bb is .Some(b) {
+            enqueue_island_seed(mut w.bodies, mut sc.wake_queue, b)
+        }
+    }
+    for i in glue_breaks_before..w.glue_breaks.len() {
+        let ga = w.glue_breaks[i].a
+        let gb = w.glue_breaks[i].b
+        enqueue_island_seed(mut w.bodies, mut sc.wake_queue, ga)
+        enqueue_island_seed(mut w.bodies, mut sc.wake_queue, gb)
+    }
+    for i in 0..sc.constraints.len() {
+        let c_b = sc.constraints[i].body_b
+        if c_b is .Some(bb) {
+            let ba = sc.constraints[i].body_a
+            let ai = ba.to_u64()
+            let bi = bb.to_u64()
+            if w.bodies[ai].is_static || w.bodies[bi].is_static { continue }
+            if w.bodies[ai].sleeping == w.bodies[bi].sleeping { continue }
+            let cn = sc.constraints[i].normal
+            let (awake_i, sleep_u, n_to_sleep) = if w.bodies[ai].sleeping {
+                (bi, ba, cn)
+            } else {
+                (ai, bb, cn.mul(-1.0f32))
+            }
+            if body_can_wake_partner(w.bodies[awake_i]) {
+                enqueue_body_wake(mut w.bodies, mut sc.wake_queue, sleep_u)
+                continue
+            }
+            let r = sc.constraints[i].point.sub(w.bodies[awake_i].pos)
+            let lin_v = w.bodies[awake_i].vel.add(w.bodies[awake_i].pseudo_vel)
+            let ang_v = w.bodies[awake_i].omega.add(w.bodies[awake_i].pseudo_omega)
+            let lin_disp = lin_v.mul(dt).add(w.bodies[awake_i].delta_pos)
+            let disp = lin_disp.add(ang_v.mul(dt).add(w.bodies[awake_i].delta_rot).cross(r))
+            let sep = -disp.dot(n_to_sleep)
+            let ab_box = w.bodies[awake_i].aabb
+            let shifted = RigidAabb { min: ab_box.min.add(lin_disp), max: ab_box.max.add(lin_disp) }
+            if (sep > sc.constraints[i].penetration && sep > 1.0e-6f32) ||
+                !bounds_overlaps(shifted, w.bodies[sleep_u.to_u64()].aabb) {
+                enqueue_body_wake(mut w.bodies, mut sc.wake_queue, sleep_u)
+            }
+        }
+    }
+    propagate_sleeping_island_wake(mut w, mut sc)
 }
