@@ -1,0 +1,183 @@
+/// Regression tests for `VideoSource.open` and `Host.video_probe` on fragmented MP4/MOV files.
+namespace bloodshot
+
+priv fn encode_fragment_control_mp4(raw_path: str, out_path: str, bframes: str)
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    assert run_ffmpeg_ok([
+        "-nostdin", "-y", "-v", "error",
+        "-f", "rawvideo", "-pix_fmt", "gray", "-s", "128x64", "-framerate", "25",
+        "-i", raw_path.clone(),
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "10",
+        "-g", "6", "-sc_threshold", "0", "-bf", bframes.clone(),
+        "-movflags", "+faststart", out_path.clone(),
+    ])?
+}
+
+priv fn remux_fragmented(src_path: str, out_path: str, movflags: str)
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    assert run_ffmpeg_ok([
+        "-nostdin", "-y", "-v", "error",
+        "-i", src_path.clone(),
+        "-c", "copy", "-movflags", movflags.clone(),
+        out_path.clone(),
+    ])?
+}
+
+priv fn assert_matches_control(control_path: str, frag_path: str, expected_count: u64)
+    needs { Host } fails { Error } {
+    let control = VideoSource.open(control_path)?
+    defer control.close()
+    let frag = VideoSource.open(frag_path)?
+    defer frag.close()
+
+    assert frag.info.width == control.info.width && frag.info.height == control.info.height
+    assert frag.info.frame_count == expected_count
+    assert frag.info.frame_count == control.info.frame_count
+    assert frag.info.duration_ns == control.info.duration_ns
+    assert frag.info.fps_num == 25 && frag.info.fps_den == 1
+    assert !frag.info.variable_rate
+
+    let ctrl_starts_buf: buf<u64> = std.buf.filled<u64>(expected_count, 0)
+    let ctrl_starts = std.buf.slice_mut<u64>(mut ctrl_starts_buf, 0, expected_count)
+    let frag_starts_buf: buf<u64> = std.buf.filled<u64>(expected_count, 0)
+    let frag_starts = std.buf.slice_mut<u64>(mut frag_starts_buf, 0, expected_count)
+    assert Host.video_starts(control.handle, mut ctrl_starts) == expected_count
+    assert Host.video_starts(frag.handle, mut frag_starts) == expected_count
+    for i in 0..expected_count {
+        assert frag_starts[i] == ctrl_starts[i]
+    }
+
+    let n = frag.info.frame_bytes()
+    let ctrl_px_buf: buf<u8> = std.buf.filled<u8>(n, 0u8)
+    let ctrl_px = std.buf.slice_mut<u8>(mut ctrl_px_buf, 0, n)
+    let frag_px_buf: buf<u8> = std.buf.filled<u8>(n, 0u8)
+    let frag_px = std.buf.slice_mut<u8>(mut frag_px_buf, 0, n)
+
+    // Visit frames out of order, including frames right before each 6-frame GOP boundary
+    // (4, 5, 10, 11) where positive CTTS offsets make PTS >= the next keyframe's DTS.
+    let order: [u64; 10] = [expected_count - 1, 5, 0, 4, 17, 10, 23, 11, 12, 0]
+    for idx in order {
+        let t = frag_starts[idx]
+        assert control.frame_bgra(t, mut ctrl_px)? == idx
+        assert frag.frame_bgra(t, mut frag_px)? == idx
+        assert picture_number(frag_px) == idx
+        assert frag_px == ctrl_px
+    }
+
+    // Past-end time holds the final frame.
+    assert frag.frame_bgra(frag.info.duration_ns, mut frag_px)? == expected_count - 1
+    assert picture_number(frag_px) == expected_count - 1
+}
+
+priv fn assert_video_rejected(path: str) needs { Host } {
+    let rejected = try {
+        let unexpected = VideoSource.open(path)?
+        unexpected.close()
+        false
+    } catch {
+        Error { kind, detail } =>
+            kind == ErrorKind.Io && detail.contains("cannot index local MOV or MP4 video")
+    }
+    assert rejected
+}
+
+test "video: fragmented MP4 and MOV open, probe, seek across GOPs, and match normal MP4 pixels" {
+    // Covers the shared libavformat reader in src/linux/video.c (Linux and Windows).
+    if std.os.target_os() != 0u8 && std.os.target_os() != 2u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("video-frag-mp4")
+        let root = "target/video_frag_mp4_${pid}_${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let count = 24u64
+        let raw = "$root/frames.gray"
+        write_numbered_gray_frames(raw, count)?
+
+        let normal = "$root/normal.mp4"
+        encode_fragment_control_mp4(raw, normal, "0")?
+
+        let variants: [(str, str); 5] = [
+            ("$root/empty.mp4", "+frag_keyframe+empty_moov"),
+            ("$root/defbase.mp4", "+frag_keyframe+empty_moov+default_base_moof"),
+            ("$root/defbase.mov", "+frag_keyframe+empty_moov+default_base_moof"),
+            ("$root/separate.mp4", "+frag_keyframe+empty_moov+separate_moof"),
+            ("$root/no_empty.mp4", "+frag_keyframe"),
+        ]
+        for (out, flags) in variants {
+            remux_fragmented(normal, out, flags)?
+            assert_matches_control(normal, out, count)?
+        }
+
+        // Host.video_probe (used by project picture timelines) returns the full timeline.
+        let words = count + 1
+        let timeline_buf: buf<u64> = std.buf.filled<u64>(words, 0)
+        let timeline = std.buf.slice_mut<u64>(mut timeline_buf, 0, words)
+        assert Host.video_probe("$root/defbase.mp4", mut timeline) == count
+        assert timeline[0] == count * NS_PER_S / 25u64
+        assert timeline[1] == 0
+        assert timeline[count] == (count - 1) * NS_PER_S / 25u64
+
+        // B-frames: both positive CTTS offsets (default) and negative_cts_offsets, plus DASH/sidx.
+        let normal_bf = "$root/normal_bf2.mp4"
+        encode_fragment_control_mp4(raw, normal_bf, "2")?
+        let bf_variants: [(str, str); 3] = [
+            ("$root/bf2_defbase.mp4", "+frag_keyframe+empty_moov+default_base_moof"),
+            ("$root/bf2_neg.mp4", "+frag_keyframe+empty_moov+default_base_moof+negative_cts_offsets"),
+            ("$root/bf2_dash.mp4", "+dash"),
+        ]
+        for (out, flags) in bf_variants {
+            remux_fragmented(normal_bf, out, flags)?
+            assert_matches_control(normal_bf, out, count)?
+        }
+    }
+}
+
+test "video: corrupt, zero-fragment, and truncated fragmented MP4s are rejected" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 2u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("video-frag-bad")
+        let root = "target/video_frag_bad_${pid}_${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let raw = "$root/frames.gray"
+        write_numbered_gray_frames(raw, 12)?
+        let normal = "$root/normal.mp4"
+        encode_fragment_control_mp4(raw, normal, "0")?
+
+        // skip_trailer omits mfra so stripping the last 32 bytes always cuts into the final mdat.
+        let frag = "$root/frag.mp4"
+        remux_fragmented(normal, frag, "+frag_keyframe+empty_moov+default_base_moof+skip_trailer")?
+        let frag_bytes = std.sys.Fs.read(frag)?
+        assert frag_bytes.len() > 64
+
+        let trunc_frag = "$root/trunc_frag.mp4"
+        let cut = frag_bytes.clone()
+        cut.truncate(cut.len() - 32)
+        std.sys.Fs.write(trunc_frag, cut)?
+        assert_video_rejected(trunc_frag)
+
+        // Truncate right before the first moof box to leave an empty_moov with zero fragments.
+        let moof_tag = std.bytes.find(frag_bytes, 0, frag_bytes.len(), "moof")
+        assert moof_tag >= 4
+        let hdr_only = "$root/empty_only.mp4"
+        let hdr = frag_bytes.clone()
+        hdr.truncate(moof_tag - 4)
+        std.sys.Fs.write(hdr_only, hdr)?
+        assert_video_rejected(hdr_only)
+
+        // Truncated non-fragmented MP4 and garbage bytes remain rejected.
+        let normal_bytes = std.sys.Fs.read(normal)?
+        assert normal_bytes.len() > 64
+        let trunc_normal = "$root/trunc_normal.mp4"
+        normal_bytes.truncate(normal_bytes.len() - 32)
+        std.sys.Fs.write(trunc_normal, normal_bytes)?
+        assert_video_rejected(trunc_normal)
+
+        let corrupt = "$root/corrupt.mp4"
+        let junk: Vec<u8> = [0x6eu8, 0x6fu8, 0x74u8, 0x20u8, 0x6du8, 0x70u8, 0x34u8]
+        std.sys.Fs.write(corrupt, junk)?
+        assert_video_rejected(corrupt)
+    }
+}

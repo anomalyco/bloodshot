@@ -33,7 +33,7 @@ extern uint64_t bloodshot_canvas_4x_image(uint64_t, uint32_t,
                                              uint32_t, uint32_t);
 enum { SLOTS = 32, MAX_PICTURES = 1 << 24 };
 typedef struct {
-  int64_t pts;
+  int64_t pts, seek_ts;
   uint64_t ns;
 } Stamp;
 typedef struct {
@@ -139,7 +139,7 @@ static bool open_take(Movie *m, const char *path, uint64_t *meta) {
   m->index = calloc(m->count, sizeof(*m->index));
   if (!m->index) return false;
   for (unsigned i=0;i<m->count;i++)
-    m->index[i] = (Stamp){i, i*UINT64_C(1000000000)/meta[2]};
+    m->index[i] = (Stamp){.pts = i, .seek_ts = i, .ns = i*UINT64_C(1000000000)/meta[2]};
   return true;
 }
 
@@ -277,17 +277,20 @@ static bool open_movie(Movie *m, const char *path, uint64_t *meta) {
       m->w * m->h > 8192 * 4320 || s->time_base.num <= 0 ||
       s->time_base.den <= 0 ||
       (s->duration < 0 && s->duration != AV_NOPTS_VALUE) ||
-      s->nb_frames <= 0 || s->nb_frames > MAX_PICTURES)
+      s->nb_frames < 0 || s->nb_frames > MAX_PICTURES)
     return false;
   // After mov_fix_index applies an edit list (elst), the stream index holds the
   // exact packets av_read_frame emits (including AV_PKT_FLAG_DISCARD pre-roll
   // and post-roll, excluding whole trimmed GOPs), while s->nb_frames keeps the
-  // raw stsz count. Fall back to s->nb_frames only when no index was built.
+  // raw stsz count. Fragmented MP4/MOV files (empty_moov / moof+trun) leave
+  // s->nb_frames at 0 (or at only the initial moov count) and may append index
+  // entries lazily as av_read_frame parses later fragments (e.g. with sidx).
   int nidx = avformat_index_get_entries_count(s);
-  uint64_t expected = nidx > 0 ? (uint64_t)nidx : (uint64_t)s->nb_frames;
-  if (expected > MAX_PICTURES)
+  uint64_t initial = nidx > 0 ? (uint64_t)nidx : (uint64_t)s->nb_frames;
+  if (initial > MAX_PICTURES)
     return false;
-  m->index = calloc(expected, sizeof(Stamp));
+  uint64_t cap = initial > 0 ? initial : 64;
+  m->index = calloc(cap, sizeof(Stamp));
   m->packet = av_packet_alloc();
   m->frame = av_frame_alloc();
   m->decoder = avcodec_alloc_context3(codec);
@@ -306,9 +309,9 @@ static bool open_movie(Movie *m, const char *path, uint64_t *meta) {
   while ((result = av_read_frame(m->input, m->packet)) >= 0) {
     AVPacket *pkt = m->packet;
     if (pkt->stream_index == m->stream) {
-      if (read >= expected || pkt->pts == AV_NOPTS_VALUE ||
+      if (read >= MAX_PICTURES || pkt->pts == AV_NOPTS_VALUE ||
           pkt->flags & AV_PKT_FLAG_CORRUPT || pkt->pos < 0 ||
-          (uint64_t)pkt->size > file_size ||
+          pkt->size < 0 || (uint64_t)pkt->size > file_size ||
           (uint64_t)pkt->pos > file_size - (uint64_t)pkt->size)
         return false;
       read++;
@@ -319,16 +322,31 @@ static bool open_movie(Movie *m, const char *path, uint64_t *meta) {
       // and feeds any preceding sync sample.
       if (!(pkt->flags & AV_PKT_FLAG_DISCARD)) {
         if (!has_key) return false;
+        if (m->count == cap) {
+          if (cap >= MAX_PICTURES) return false;
+          uint64_t next = cap <= MAX_PICTURES / 2 ? cap * 2 : MAX_PICTURES;
+          Stamp *grown = realloc(m->index, next * sizeof(Stamp));
+          if (!grown) return false;
+          m->index = grown;
+          cap = next;
+        }
         if (!m->count || pkt->pts > max_pts) {
           max_pts = pkt->pts;
           max_pts_dur = pkt->duration;
         }
-        m->index[m->count++].pts = pkt->pts;
+        int64_t seek_ts = pkt->dts != AV_NOPTS_VALUE && pkt->dts < pkt->pts
+                              ? pkt->dts
+                              : pkt->pts;
+        m->index[m->count++] =
+            (Stamp){.pts = pkt->pts, .seek_ts = seek_ts, .ns = 0};
       }
     }
     av_packet_unref(pkt);
   }
-  if (result != AVERROR_EOF || read != expected || !m->count)
+  int final_nidx = avformat_index_get_entries_count(s);
+  uint64_t expected =
+      final_nidx > 0 ? (uint64_t)final_nidx : (uint64_t)s->nb_frames;
+  if (result != AVERROR_EOF || !m->count || read != expected)
     return false;
   qsort(m->index, m->count, sizeof(Stamp), order);
   bool variable = false;
@@ -434,7 +452,11 @@ static bool decode(Movie *m, unsigned i) {
     return true;
   int64_t pts = m->index[i].pts;
   if (m->last < 0 || m->last > i || i > m->last + 16) {
-    if (av_seek_frame(m->input, m->stream, pts, AVSEEK_FLAG_BACKWARD) < 0)
+    // libavformat's MOV demuxer searches its seek index by DTS. Fragmented
+    // B-frame MP4s without an edit list keep positive CTTS offsets (PTS > DTS),
+    // so seeking by PTS can overshoot onto the next GOP's keyframe.
+    if (av_seek_frame(m->input, m->stream, m->index[i].seek_ts,
+                      AVSEEK_FLAG_BACKWARD) < 0)
       return false;
     // Finish an in-progress EOF drain before flushing (and drop any lingering
     // output after) so a stale buffered HEVC frame cannot outlive a seek.
