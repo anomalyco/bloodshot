@@ -1,0 +1,234 @@
+/// Hermetic GPU regression tests for multi-plume 3D scratch pooling, per-slot
+/// cached multigrid solids, static-shutter (`shutter_s == 0`) half-volume copy,
+/// `FlowMap` overlapping-shutter hold and periodic checkpoint replay, and
+/// standalone `wavelet_turb` / `combustion` routing in `BsPlumeAetherSimMask`.
+namespace bloodshot
+
+priv fn plp_assert_finite_nonneg(img: [f32]) {
+    for x in img { assert std.f32.is_finite(x) && x >= 0.0f32 }
+}
+
+priv fn plp_assert_bits_eq(a: [f32], b: [f32]) {
+    assert a.len() == b.len()
+    for i in 0..a.len() { assert a[i].to_bits() == b[i].to_bits() }
+}
+
+priv fn plp_rgb_sum(img: [f32]) -> f64 {
+    let s = 0.0f64
+    for i in 0..img.len() {
+        if i % 4 != 3 { s += img[i].to_f64() }
+    }
+    s
+}
+
+priv fn plp_l1_diff(a: [f32], b: [f32]) -> f64 {
+    assert a.len() == b.len()
+    let s = 0.0f64
+    for i in 0..a.len() {
+        if i % 4 != 3 { s += std.f32.abs(a[i] - b[i]).to_f64() }
+    }
+    s
+}
+
+priv fn plp_reset_cache() needs { Host } fails { Error } {
+    // Upload a distinct geometry bank (panel + 2 slabs) to trigger bs_fire_forget().
+    let g = Geometry3D {}
+    let _ = g.add(Mesh3D.panel())
+    let slab = g.add(Mesh3D.slab(v3(0.5, 0.1, 0.5), 0.0))
+    let _ = g.add(Mesh3D.slab(v3(0.25, 0.1, 0.25), 0.0))
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 1.0, 4.0), target: v3(0.0, 0.0, 0.0), fov_y_deg: 30.0, focus_distance: 4.0 }
+    s.begin(cam, Trace3D { sample_key: .Some(1u64), spp: 1u32, bounces: 1u32, denoise_passes: 0u32 })
+    s.instance(slab, Transform3D.at(v3(0.0, 0.0, 0.0)), Material3D { albedo: v3(0.4, 0.4, 0.4), roughness: 0.9 })
+    let _ = trace_size(g, s, 4u32, 4u32)?
+}
+
+priv fn plp_render_mixed4(age_s: f32, shutter_s: f32, key: u64) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let floor = g.add(Mesh3D.slab(v3(12.0, 0.1, 12.0), 0.0))
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 1.2, 5.8), target: v3(0.0, 1.2, 0.0), fov_y_deg: 34.0, focus_distance: 5.8 }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(key), spp: 2u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0
+        environment: v3(0.01, 0.01, 0.02)
+        air: Air3D {
+            bounds: .Some(AirBox3D { center: v3(0.0, 1.2, 0.0), half_size: v3(1.8, 1.2, 1.2), feather: 0.05 })
+            sigma_s: 0.0, steps: 4u32
+        }
+    })
+    s.instance(floor, Transform3D.at(v3(0.0, -0.05, 0.0)), Material3D {
+        albedo: v3(0.08, 0.08, 0.08), roughness: 0.9, fire: .Obstacle
+    })
+    s.directional(panel, v3(-0.3, -0.4, -0.86).unit(), 1.0, v3(8.0, 8.0, 8.0))
+    let xs: [f32] = [-1.2, -0.4, 0.4, 1.2]
+    let rs: [u32] = [24u32, 32u32, 40u32, 48u32]
+    for i in 0..4u64 {
+        s.plume(panel, Plume3D {
+            resolution: rs[i], seed: 301u64 + i, shutter_s
+            ..Plume3D.fire(v3(xs[i], 0.25, 0.0), 0.30, 1.5, age_s)
+        })
+    }
+    trace_size(g, s, 32u32, 16u32)?
+}
+
+priv fn plp_render_one(gas: Plume3D, key: u64) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 1.2, 4.5), target: v3(0.0, 1.2, 0.0), fov_y_deg: 36.0, focus_distance: 4.5 }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(key), spp: 2u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0
+        environment: v3(0.01, 0.01, 0.02)
+        air: Air3D {
+            bounds: .Some(AirBox3D { center: v3(0.0, 1.3, 0.0), half_size: v3(1.3, 1.3, 1.3), feather: 0.05 })
+            sigma_s: 0.0, steps: 4u32
+        }
+    })
+    s.directional(panel, v3(-0.3, -0.4, -0.86).unit(), 1.0, v3(10.0, 10.0, 10.0))
+    s.plume(panel, gas)
+    trace_size(g, s, 24u32, 24u32)?
+}
+
+priv fn plp_fire(age_s: f32, shutter_s: f32, res: u32, seed: u64) -> Plume3D {
+    Plume3D {
+        resolution: res, seed, shutter_s
+        ..Plume3D.fire(v3(0.0, 0.25, 0.0), 0.36, 1.7, age_s)
+    }
+}
+
+test "bloodshot.pyro: mixed-res 4-plume scratch pool and static shutter are bit-identical" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        plp_reset_cache()?
+        let _ = plp_render_mixed4(6.0f32 / 60.0f32, 0.0f32, 10u64)?
+        let _ = plp_render_mixed4(7.0f32 / 60.0f32, 0.0f32, 11u64)?
+        let _ = plp_render_mixed4(8.0f32 / 60.0f32, 0.0f32, 12u64)?
+        let seq9 = plp_render_mixed4(9.0f32 / 60.0f32, 0.0f32, 13u64)?
+        // Repeat the same static-shutter frame with warm pooled scratch.
+        let rep9 = plp_render_mixed4(9.0f32 / 60.0f32, 0.0f32, 13u64)?
+        plp_assert_finite_nonneg(seq9.view_of())
+        assert plp_rgb_sum(seq9.view_of()) > 1.0
+        plp_assert_bits_eq(seq9.view_of(), rep9.view_of())
+
+        // Compare against a fresh-from-tick-0 render after clearing all pools and slots.
+        plp_reset_cache()?
+        let fresh9 = plp_render_mixed4(9.0f32 / 60.0f32, 0.0f32, 13u64)?
+        plp_assert_bits_eq(seq9.view_of(), fresh9.view_of())
+
+        // Legacy SingleScatter static shutter (blits t=0 half of refine_fire output).
+        let leg = Plume3D {
+            base: v3(0.0, 0.25, 0.0), radius: 0.36, height: 1.5, age_s: 0.25, shutter_s: 0.0
+            radiance: v3(20.0, 4.0, 0.5), soot: 2.0, resolution: 32u32, seed: 41u64, render: .SingleScatter
+        }
+        plp_reset_cache()?
+        let la = plp_render_one(leg, 21u64)?
+        let lb = plp_render_one(leg, 21u64)?
+        plp_assert_finite_nonneg(la.view_of())
+        assert plp_rgb_sum(la.view_of()) > 0.5
+        plp_assert_bits_eq(la.view_of(), lb.view_of())
+
+        // Single-plume ae36 micro-rest capture with shutter_s == 0 stays deterministic.
+        let ae36 = Plume3D {
+            base: v3(0.0, 0.25, 0.0), radius: 0.36, height: 1.5, age_s: 0.25, shutter_s: 0.0
+            velocity: v3(0.0, 2.0, 0.0), radiance: v3(0.0, 0.0, 0.0), soot: 3.5, resolution: 24u32
+            seed: 43u64, albedo: v3(0.9, 0.9, 0.9), curl_detail: 0.9, render: .MipSH
+            solver: PlumeSolver3D {
+                open_bounds: true, multigrid: true, flow_map: true
+                worley_cauli: true, scale_invariant: true, steam_only: true
+            }
+        }
+        plp_reset_cache()?
+        let ma = plp_render_one(ae36, 22u64)?
+        let mb = plp_render_one(ae36, 22u64)?
+        plp_assert_finite_nonneg(ma.view_of())
+        plp_assert_bits_eq(ma.view_of(), mb.view_of())
+    }
+}
+
+test "bloodshot.pyro: FlowMap overlapping shutter and backward seek match fresh tick-0" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        // At 60 fps in f32, f=16 with shutter=1/60 ends at tick 18 while f=17 starts at tick 17
+        // (and f=18 -> f=19 likewise overlaps). Verify hold restore matches fresh tick-0.
+        let sh60 = 1.0f32 / 60.0f32
+        plp_reset_cache()?
+        let _ = plp_render_one(plp_fire(15.0f32 / 60.0f32, sh60, 32u32, 71u64), 115u64)?
+        let _ = plp_render_one(plp_fire(16.0f32 / 60.0f32, sh60, 32u32, 71u64), 116u64)?
+        let s17 = plp_render_one(plp_fire(17.0f32 / 60.0f32, sh60, 32u32, 71u64), 117u64)?
+        // Re-render f=17 immediately to exercise the exact zero-step (target == holdTick) restore.
+        let s17_rep = plp_render_one(plp_fire(17.0f32 / 60.0f32, sh60, 32u32, 71u64), 117u64)?
+        let _ = plp_render_one(plp_fire(18.0f32 / 60.0f32, sh60, 32u32, 71u64), 118u64)?
+        let s19 = plp_render_one(plp_fire(19.0f32 / 60.0f32, sh60, 32u32, 71u64), 119u64)?
+        plp_assert_bits_eq(s17.view_of(), s17_rep.view_of())
+
+        plp_reset_cache()?
+        let f17 = plp_render_one(plp_fire(17.0f32 / 60.0f32, sh60, 32u32, 71u64), 117u64)?
+        plp_reset_cache()?
+        let f19 = plp_render_one(plp_fire(19.0f32 / 60.0f32, sh60, 32u32, 71u64), 119u64)?
+        plp_assert_bits_eq(s17.view_of(), f17.view_of())
+        plp_assert_bits_eq(s19.view_of(), f19.view_of())
+
+        // Cross both periodic FlowMap anchors (ticks 48 and 96), then seek backward.
+        plp_reset_cache()?
+        let _ = plp_render_one(plp_fire(100.0f32 / 60.0f32, 0.0f32, 24u32, 73u64), 200u64)?
+        let b98 = plp_render_one(plp_fire(98.0f32 / 60.0f32, sh60, 24u32, 73u64), 201u64)?
+        let b52 = plp_render_one(plp_fire(52.0f32 / 60.0f32, sh60, 24u32, 73u64), 202u64)?
+        let b20 = plp_render_one(plp_fire(20.0f32 / 60.0f32, 0.0f32, 24u32, 73u64), 203u64)?
+
+        plp_reset_cache()?
+        let r98 = plp_render_one(plp_fire(98.0f32 / 60.0f32, sh60, 24u32, 73u64), 201u64)?
+        plp_reset_cache()?
+        let r52 = plp_render_one(plp_fire(52.0f32 / 60.0f32, sh60, 24u32, 73u64), 202u64)?
+        plp_reset_cache()?
+        let r20 = plp_render_one(plp_fire(20.0f32 / 60.0f32, 0.0f32, 24u32, 73u64), 203u64)?
+        plp_assert_bits_eq(b98.view_of(), r98.view_of())
+        plp_assert_bits_eq(b52.view_of(), r52.view_of())
+        plp_assert_bits_eq(b20.view_of(), r20.view_of())
+    }
+}
+
+test "bloodshot.pyro: standalone wavelet_turb and combustion route through Aether solver" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let base_p = Plume3D {
+            base: v3(0.0, 0.25, 0.0), radius: 0.36, height: 1.6, age_s: 0.45, shutter_s: 0.0
+            velocity: v3(0.0, 2.4, 0.0), radiance: v3(28.0, 12.0, 2.0), soot: 3.0
+            turbulence: 0.8, resolution: 32u32, seed: 89u64, albedo: v3(0.6, 0.55, 0.5)
+            render: .MipSH, solver: PlumeSolver3D {}
+        }
+        let wave_p = Plume3D {
+            curl_detail: 1.2, solver: PlumeSolver3D { wavelet_turb: true }
+            ..base_p
+        }
+        let comb_p = Plume3D {
+            flame_temp_k: 3400.0, solver: PlumeSolver3D { combustion: true }
+            ..base_p
+        }
+        plp_reset_cache()?
+        let b0 = plp_render_one(base_p, 301u64)?
+        let w0 = plp_render_one(wave_p, 301u64)?
+        let w1 = plp_render_one(wave_p, 301u64)?
+        let c0 = plp_render_one(comb_p, 301u64)?
+        let c1 = plp_render_one(comb_p, 301u64)?
+        plp_assert_finite_nonneg(b0.view_of())
+        plp_assert_finite_nonneg(w0.view_of())
+        plp_assert_finite_nonneg(c0.view_of())
+        plp_assert_bits_eq(w0.view_of(), w1.view_of())
+        plp_assert_bits_eq(c0.view_of(), c1.view_of())
+        assert plp_rgb_sum(w0.view_of()) > 0.5
+        assert plp_rgb_sum(c0.view_of()) > 0.5
+        assert plp_l1_diff(b0.view_of(), w0.view_of()) > 0.01
+        assert plp_l1_diff(b0.view_of(), c0.view_of()) > 0.01
+
+        // Even with curl_detail == 0, standalone wavelet_turb selects Aether's R32F solver
+        // rather than silently falling back to the legacy R16F 12-Jacobi path.
+        let wave_zero = Plume3D {
+            curl_detail: 0.0, solver: PlumeSolver3D { wavelet_turb: true }
+            ..base_p
+        }
+        let wz = plp_render_one(wave_zero, 301u64)?
+        plp_assert_finite_nonneg(wz.view_of())
+        assert plp_l1_diff(b0.view_of(), wz.view_of()) > 0.0
+    }
+}

@@ -2,7 +2,7 @@
 // open outflow boundaries, staggered dual-register backward flow maps, Worley-cauliflower
 // refinement, 8-mip density pyramid + 8^3 super-voxel majorant, and Spectral Mip-SH-Diffusion.
 // Compiled with: -std=c23 -fobjc-arc -Wall -Wextra -Werror
-#import "plume_internal.h"
+#import "pathtrace_aether_pool.h"
 #include <math.h>
 #include <string.h>
 
@@ -46,16 +46,20 @@ typedef struct {
     bool worleyBuilt, waveletBuilt;
 } BsAetherState;
 static BsAetherState g_ae = { .solidSlot = -1 };
+static BsTex3Pool g_aePool = {
+    .tag = "aether", .maxEntries = 160u, .maxBytesCap = 1536ull << 20, .minBytesFloor = 256ull << 20, .wsDiv = 16u
+};
 
-// Per-plume persistent flow-map registers and ray-traced output grids.
+// Per-plume persistent flow-map registers, cached static MG solids, and output grids.
 typedef struct {
     id<MTLTexture> snapF[2], snapG[2], dGas[2][2], dFlow[2][2], texA[2], texB[2];
-    id<MTLTexture> maj, outDir;
+    id<MTLTexture> mgSol[MgLevels], maj, outDir;
+    BsAetherFmSnap fmSnap[BsAetherFmSnapCount];
     id<MTLBuffer> majBounds;
     float majMax;
-    bool fmDirty, init, majBoundsValid;
+    bool fmDirty, init, majBoundsValid, solidBuilt;
     uint32_t fmFlip;
-    int texStep;
+    int texStep, solidLevels;
 } BsAetherSlot;
 static BsAetherSlot g_aeSlots[BS_PLUME_MAX];
 static unsigned g_aeActive = 0;
@@ -111,12 +115,16 @@ static void ae_coupled_forget(void);
 
 void bs_aether_select_slot(unsigned slot) {
     g_aeActive = slot < BS_PLUME_MAX ? slot : 0u;
+    BsAetherSlot *s = &g_aeSlots[g_aeActive];
+    for (int l = 0; l < MgLevels; ++l) g_ae.mgSol[l] = s->mgSol[l];
+    g_ae.solidSlot = s->solidBuilt ? (int)g_aeActive : -1;
     bs_aether_r5_select_slot(g_aeActive);
 }
 
 void bs_aether_forget_slot(unsigned slot) {
     if (slot >= BS_PLUME_MAX) return;
     g_aeSlots[slot] = (BsAetherSlot){ .majMax = 1.0f, .fmDirty = true, .init = true, .texStep = -1 };
+    if (g_aeActive == slot) for (int l = 0; l < MgLevels; ++l) g_ae.mgSol[l] = nil;
     if (g_ae.solidSlot == (int)slot) g_ae.solidSlot = -1;
     bs_aether_r5_forget_slot(slot);
 }
@@ -129,43 +137,24 @@ void bs_aether_forget(void) {
     for (unsigned s = 0; s < BS_PLUME_MAX; ++s)
         g_aeSlots[s] = (BsAetherSlot){ .majMax = 1.0f, .fmDirty = true, .init = true, .texStep = -1 };
     g_ae.curlTmp = nil; g_ae.arU1 = nil; g_ae.arU2 = nil; g_ae.gasTmp = nil; g_ae.dynShape = nil;
-    g_ae.dMip = nil;
-    g_ae.shL0 = nil;
-    g_ae.shDir = nil;
+    g_ae.dMip = nil; g_ae.shL0 = nil; g_ae.shDir = nil;
     g_ae.worley = nil; g_ae.wavelet = nil;
     g_ae.solidSlot = -1;
     g_ae.worleyBuilt = false; g_ae.waveletBuilt = false;
     ae_coupled_forget();
+    bs_tex3_pool_clear(&g_aePool);
     bs_aether_r5_forget();
 }
 
 static bool ae_tex(id<MTLTexture> __strong *out, NSUInteger w, NSUInteger h, NSUInteger d,
                    MTLPixelFormat fmt, NSUInteger mips) {
-    if (w < 1) w = 1;
-    if (h < 1) h = 1;
-    if (d < 1) d = 1;
-    id<MTLTexture> t = *out;
-    if (t && t.width == w && t.height == h && t.depth == d && t.pixelFormat == fmt && t.mipmapLevelCount == mips)
-        return true;
-    MTLTextureDescriptor *desc = [MTLTextureDescriptor new];
-    desc.textureType = MTLTextureType3D;
-    desc.pixelFormat = fmt;
-    desc.width = w;
-    desc.height = h;
-    desc.depth = d;
-    desc.mipmapLevelCount = mips;
-    desc.storageMode = MTLStorageModePrivate;
-    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    *out = [bs_metal_device() newTextureWithDescriptor:desc];
-    return *out != nil;
+    return bs_tex3_pool_acquire(&g_aePool, out, w, h, d, fmt, mips,
+                                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
 }
 
 static bool ae_tex_r(id<MTLTexture> __strong *out, NSUInteger w, NSUInteger h, NSUInteger d,
                      MTLPixelFormat fmt, NSUInteger mips, bool *changed) {
-    id<MTLTexture> prev = *out;
-    if (!ae_tex(out, w, h, d, fmt, mips)) return false;
-    if (*out != prev) *changed = true;
-    return true;
+    return bs_tex3_ensure_private(out, w, h, d, fmt, mips, changed);
 }
 
 static NSUInteger ae_mips_for(NSUInteger w, NSUInteger h, NSUInteger d) {
@@ -257,6 +246,7 @@ bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, un
     }
     NSUInteger w = (NSUInteger)box->grid.x, h = (NSUInteger)box->grid.y, d = (NSUInteger)box->grid.z;
     bool solChanged = false, fmChanged = false, majChanged = false, worleyChanged = false, waveChanged = false;
+    BsAetherSlot *sl = ae_slot();
     if (!(flags & BsPlumeImpact) && ((flags & BsPlumeAetherSimMask) || hasMoving || hasSettle)) {
         NSUInteger lw = w, lh = h, ld = d;
         int levels = (flags & BsPlumeMultigrid) ? MgLevels : 1;
@@ -264,19 +254,15 @@ bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, un
             if (!ae_tex(&g_ae.mgP[l][0], lw, lh, ld, MTLPixelFormatR32Float, 1) ||
                 !ae_tex(&g_ae.mgP[l][1], lw, lh, ld, MTLPixelFormatR32Float, 1) ||
                 !ae_tex(&g_ae.mgRhs[l], lw, lh, ld, MTLPixelFormatR32Float, 1) ||
-                !ae_tex_r(&g_ae.mgSol[l], lw, lh, ld, MTLPixelFormatR32Float, 1, &solChanged))
+                !ae_tex_r(&sl->mgSol[l], lw, lh, ld, MTLPixelFormatR32Float, 1, &solChanged))
                 goto oom;
-            lw = (lw + 1) >> 1;
-            lh = (lh + 1) >> 1;
-            ld = (ld + 1) >> 1;
+            g_ae.mgSol[l] = sl->mgSol[l];
+            lw = (lw + 1) >> 1; lh = (lh + 1) >> 1; ld = (ld + 1) >> 1;
         }
-        if (solChanged) {
-            g_ae.solidSlot = -1;
-            for (int l = levels; l < MgLevels; ++l)
-                g_ae.mgSol[l] = nil;
-        }
+        for (int l = levels; l < MgLevels; ++l) { sl->mgSol[l] = nil; g_ae.mgSol[l] = nil; }
+        if (solChanged || sl->solidLevels != levels) { sl->solidBuilt = false; sl->solidLevels = levels; }
+        g_ae.solidSlot = sl->solidBuilt ? (int)g_aeActive : -1;
     }
-    BsAetherSlot *sl = ae_slot();
     if (!(flags & BsPlumeImpact) && (flags & BsPlumeFlowMap)) {
         for (int k = 0; k < 2; ++k) {
             if (!ae_tex_r(&sl->snapF[k], w, h, d, MTLPixelFormatRGBA16Float, 1, &fmChanged) ||
@@ -290,9 +276,8 @@ bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, un
                 goto oom;
         }
         if (fmChanged) {
-            sl->fmDirty = true;
-            sl->fmFlip = 0;
-            sl->texStep = -1;
+            sl->fmDirty = true; sl->fmFlip = 0; sl->texStep = -1;
+            for (unsigned k = 0; k < BsAetherFmSnapCount; ++k) sl->fmSnap[k] = (BsAetherFmSnap){0};
         }
     }
     if (!(flags & BsPlumeImpact) && ((flags & BsPlumeScaleInvariant) || hasMoving || hasSettle)) {
@@ -316,7 +301,7 @@ bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, un
             ((!(flags & BsPlumeCoupled) || mode == 2) &&
              (!ae_tex(&g_ae.shL0, w, h, d, MTLPixelFormatRGBA16Float, mips) ||
               !ae_tex(&g_ae.shDir, w, h, d, MTLPixelFormatRGBA16Float, mips))) ||
-            !ae_tex(&sl->outDir, w, h, d, MTLPixelFormatRGBA16Float, 1) ||
+            !ae_tex_r(&sl->outDir, w, h, d, MTLPixelFormatRGBA16Float, 1, NULL) ||
             (!(flags & BsPlumeCoupled) && !ae_tex_r(&g_ae.worley, 64, 64, 64, MTLPixelFormatRG8Unorm, 1, &worleyChanged)))
             goto oom;
         if (!bs_shared_buf_ensure(&sl->majBounds, 6 * sizeof(uint32_t))) goto oom;
@@ -341,13 +326,36 @@ oom:
 void bs_aether_reset_flowmap(id<MTLCommandBuffer> cb, const BsFireBox *box) {
     (void)cb; (void)box;
     BsAetherSlot *sl = ae_slot();
-    sl->fmDirty = true;
-    sl->fmFlip = 0;
-    sl->texStep = -1;
+    sl->fmDirty = true; sl->fmFlip = 0; sl->texStep = -1;
+}
+
+bool bs_aether_fm_save(id<MTLCommandBuffer> cb, unsigned snapIdx, int tick, bool bothTex, char *err, size_t cap) {
+    BsAetherSlot *sl = ae_slot();
+    if (snapIdx >= BsAetherFmSnapCount || !sl->snapF[0] || sl->fmDirty || tick < 1) {
+        bs_err_set(err, cap, "AetherVol: invalid flow-map checkpoint save");
+        return false;
+    }
+    return bs_aether_fm_snap_save(cb, &sl->fmSnap[snapIdx], sl->snapF, sl->snapG, sl->dGas, sl->dFlow,
+                                  sl->texA, sl->texB, sl->fmFlip & 1u, tick, bothTex, err, cap);
+}
+
+bool bs_aether_fm_restore(id<MTLCommandBuffer> cb, unsigned snapIdx, int tick, bool bothTex, char *err, size_t cap) {
+    BsAetherSlot *sl = ae_slot();
+    if (snapIdx >= BsAetherFmSnapCount || !sl->snapF[0] || tick < 1) {
+        bs_err_set(err, cap, "AetherVol: invalid flow-map checkpoint restore");
+        return false;
+    }
+    if (!bs_aether_fm_snap_restore(cb, &sl->fmSnap[snapIdx], sl->snapF, sl->snapG, sl->dGas, sl->dFlow,
+                                   sl->texA, sl->texB, tick, bothTex, err, cap)) return false;
+    sl->fmDirty = false; sl->fmFlip = 0u; sl->texStep = tick;
+    return true;
 }
 
 static bool ae_ensure_solids(id<MTLCommandBuffer> cb, id<MTLTexture> shape, char *err, size_t cap) {
-    if (g_ae.solidSlot == (int)g_aeActive) return true;
+    BsAetherSlot *as = ae_slot();
+    bool isDyn = (shape == g_ae.dynShape);
+    if (!isDyn && g_ae.solidSlot == (int)g_aeActive && as->solidBuilt) return true;
+    as->solidBuilt = false; g_ae.solidSlot = -1;
     id<MTLTexture> s0 = g_ae.mgSol[0];
     if (!ae_dispatch(cb, &(BsAeDispatchSpec){
             .pass = AeSolidInit, .w = s0.width, .h = s0.height, .d = s0.depth,
@@ -360,7 +368,8 @@ static bool ae_ensure_solids(id<MTLCommandBuffer> cb, id<MTLTexture> shape, char
                 .texList = @[g_ae.mgSol[l - 1], sl],
             }, err, cap)) return false;
     }
-    g_ae.solidSlot = (int)g_aeActive;
+    as->solidBuilt = !isDyn;
+    g_ae.solidSlot = isDyn ? -1 : (int)g_aeActive;
     return true;
 }
 

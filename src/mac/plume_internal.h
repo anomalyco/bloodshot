@@ -75,7 +75,11 @@ enum {
     BsPlumeWaveletTurb = BS_PLUME_WAVELET_TURB,
     BsPlumeCombustion = BS_PLUME_COMBUSTION,
     BsPlumeAetherSimMask = BS_PLUME_OPEN_BOUNDS | BS_PLUME_MULTIGRID | BS_PLUME_FLOW_MAP |
-                           BS_PLUME_SCALE_INVARIANT | BS_PLUME_STEAM_ONLY | BS_PLUME_ADVECT_REFLECT,
+                           BS_PLUME_SCALE_INVARIANT | BS_PLUME_STEAM_ONLY | BS_PLUME_ADVECT_REFLECT |
+                           BS_PLUME_WAVELET_TURB | BS_PLUME_COMBUSTION,
+    BsPlumeFmAnchors = 2,
+    BsAetherFmHoldIdx = BsPlumeFmAnchors,
+    BsAetherFmSnapCount = BsPlumeFmAnchors + 1,
     BsReferenceBounces = 256,
     BsAetherMaxBounces = 64,
 };
@@ -91,6 +95,8 @@ void bs_aether_select_slot(unsigned slot);
 bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, unsigned mode,
                     bool hasMoving, bool hasSettle, char *err, size_t cap);
 void bs_aether_reset_flowmap(id<MTLCommandBuffer> cb, const BsFireBox *box);
+bool bs_aether_fm_save(id<MTLCommandBuffer> cb, unsigned snapIdx, int tick, bool bothTex, char *err, size_t cap);
+bool bs_aether_fm_restore(id<MTLCommandBuffer> cb, unsigned snapIdx, int tick, bool bothTex, char *err, size_t cap);
 typedef struct {
     const BsFireBox *box;
     int step;

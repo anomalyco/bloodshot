@@ -18,8 +18,8 @@ typedef struct {
     int solved;
     unsigned solverFlags, renderMode;
     BsAetherUni aetherUni;
-    BsPlumeState state[2], anchor[BsPlumeAnchors];
-    int keyTick[BsPlumeAnchors];
+    BsPlumeState state[2], anchor[BsPlumeAnchors], hold[2];
+    int keyTick[BsPlumeAnchors], holdTick;
     uint64_t lastUsed;
     bool usedThisFrame;
 } BsPlumeSlot;

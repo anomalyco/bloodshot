@@ -2,6 +2,7 @@
 // playback rate. All state is under the canvas lock. Checkpoints accelerate
 // random access; the canonical input is still geometry + recipe + time.
 #import "pathtrace_plume_slots.h"
+#import "pathtrace_aether_pool.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +17,9 @@ static BsMetalDigest g_fireDigest;
 // Shared single-solve scratch textures (plumes integrate sequentially and finish
 // before the next slot begins; only single-plume ae36 retains spin..movingGas).
 static id<MTLTexture> g_advection, g_movingGas, g_spin, g_provisional, g_pressure[2], g_rhs;
+static BsTex3Pool g_plumePool = {
+    .tag = "fluid", .maxEntries = 56u, .maxBytesCap = 768ull << 20, .minBytesFloor = 128ull << 20, .wsDiv = 32u
+};
 typedef BsPlumeState State;
 
 // Evaluate each trajectory once per solver step. A head is swept between
@@ -67,6 +71,7 @@ static void init_slots_once(void) {
     if (g_slotsInit) return;
     for (unsigned s=0;s<BS_PLUME_MAX;++s) {
         g_slots[s].solved=-1;
+        g_slots[s].holdTick=-1;
         for (int i=0;i<Anchors;++i) g_slots[s].keyTick[i]=-1;
     }
     g_slotsInit=true;
@@ -84,6 +89,8 @@ void bs_plume_slot_forget(unsigned idx) {
     sl->meshVel=nil;
     sl->moving.meta=simd_make_uint4(0,0,0,0);
     sl->solved=-1;
+    sl->holdTick=-1;
+    sl->hold[0]=(State){0}; sl->hold[1]=(State){0};
     for (int i=0;i<Anchors;++i) sl->keyTick[i]=-1;
     bs_aether_forget_slot(idx);
 }
@@ -95,9 +102,14 @@ void bs_fire_forget(void) {
         g_slots[s].meshVel=nil;
         g_slots[s].moving.meta=simd_make_uint4(0,0,0,0);
         g_slots[s].solved=-1;
+        g_slots[s].holdTick=-1;
+        g_slots[s].hold[0]=(State){0}; g_slots[s].hold[1]=(State){0};
         g_slots[s].usedThisFrame=false;
         for (int i=0;i<Anchors;++i) g_slots[s].keyTick[i]=-1;
     }
+    g_advection=nil; g_movingGas=nil; g_spin=nil; g_provisional=nil;
+    g_rhs=nil; g_pressure[0]=nil; g_pressure[1]=nil;
+    bs_tex3_pool_clear(&g_plumePool);
     g_slotsInit=true;
     bs_aether_forget();
 }
@@ -133,18 +145,22 @@ bool bs_plume_ready(char *err,size_t cap) {
 }
 
 static bool image(id<MTLTexture> __strong *out,MTLSize n,MTLPixelFormat format) {
+    id<MTLDevice> dev=bs_metal_device();
+    if (!dev) return false;
     id<MTLTexture> t=*out;
-    if (t && t.width==n.width && t.height==n.height && t.depth==n.depth) return true;
+    if (t && t.device==dev && t.pixelFormat==format &&
+        t.width==n.width && t.height==n.height && t.depth==n.depth) return true;
     bool upload=format==MTLPixelFormatRGBA32Float;
     MTLTextureDescriptor *d=[MTLTextureDescriptor new];
     d.textureType=MTLTextureType3D;
     d.pixelFormat=format;
     d.usage=upload ? MTLTextureUsageShaderRead : MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite;
     d.storageMode=upload ? MTLStorageModeShared : MTLStorageModePrivate;
+    d.hazardTrackingMode=MTLHazardTrackingModeTracked;
     d.width=n.width;
     d.height=n.height;
     d.depth=n.depth;
-    *out=[bs_metal_device() newTextureWithDescriptor:d];
+    *out=[dev newTextureWithDescriptor:d];
     return *out!=nil;
 }
 
@@ -161,14 +177,19 @@ MTLSize bs_plume_cell_count(const BsFireBox *s) {
     return MTLSizeMake(s->grid.x,s->grid.y,s->grid.z);
 }
 
+static bool scratch_image(id<MTLTexture> __strong *out,MTLSize n,MTLPixelFormat format) {
+    return bs_tex3_pool_acquire(&g_plumePool,out,n.width,n.height,n.depth,format,1u,
+                                MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite);
+}
+
 bool bs_plume_ensure_scratch(MTLSize n,char *err,size_t cap) {
-    if (image(&g_advection,n,MTLPixelFormatRGBA16Float) &&
-        image(&g_movingGas,n,MTLPixelFormatRGBA16Float) &&
-        image(&g_spin,n,MTLPixelFormatRGBA16Float) &&
-        image(&g_provisional,n,MTLPixelFormatRGBA16Float) &&
-        image(&g_rhs,n,MTLPixelFormatR16Float) &&
-        image(&g_pressure[0],n,MTLPixelFormatR16Float) &&
-        image(&g_pressure[1],n,MTLPixelFormatR16Float))
+    if (scratch_image(&g_advection,n,MTLPixelFormatRGBA16Float) &&
+        scratch_image(&g_movingGas,n,MTLPixelFormatRGBA16Float) &&
+        scratch_image(&g_spin,n,MTLPixelFormatRGBA16Float) &&
+        scratch_image(&g_provisional,n,MTLPixelFormatRGBA16Float) &&
+        scratch_image(&g_rhs,n,MTLPixelFormatR16Float) &&
+        scratch_image(&g_pressure[0],n,MTLPixelFormatR16Float) &&
+        scratch_image(&g_pressure[1],n,MTLPixelFormatR16Float))
         return true;
     bs_err_set(err,cap,"Scene3D fluid scratch allocation failed");
     return false;
@@ -235,39 +256,107 @@ static bool snapshot(id<MTLCommandBuffer> cb,const BsFireBox *s,State *a,State *
     return true;
 }
 
-static bool advance(BsPlumeSlot *sl,BsFireBox box,int target,char *err,size_t cap) {
-    if (sl->solved==target) return true;
-    // Reconstruct both endpoints of the containing interval. A snapshot
-    // of the upper endpoint alone is insufficient for fractional times.
-    int from=sl->solved<target ? sl->solved : -1;
-    int best=-1;
-    if (!(sl->solverFlags & BsPlumeFlowMap)) {
-        for (int j=0;j<Anchors;++j) {
-            if (sl->keyTick[j]>from && sl->keyTick[j]<target) { from=sl->keyTick[j]; best=j; }
-        }
+enum { PlumeMaxInflight = 4 };
+typedef struct {
+    id<MTLCommandBuffer> cb[PlumeMaxInflight];
+    const char *label[PlumeMaxInflight];
+    unsigned count;
+    int curSolved, pendingHold, pendingAnchor[Anchors];
+    bool dirtySolved;
+} BsPlumePipe;
+
+static bool pipe_pop(BsPlumePipe *p,char *err,size_t cap) {
+    id<MTLCommandBuffer> first=p->cb[0];
+    const char *lbl=p->label[0];
+    for (unsigned i=1;i<p->count;++i) { p->cb[i-1]=p->cb[i]; p->label[i-1]=p->label[i]; }
+    --p->count;
+    p->cb[p->count]=nil; p->label[p->count]=NULL;
+    return bs_metal_wait(first,lbl,err,cap);
+}
+
+static bool pipe_submit(BsPlumePipe *p,id<MTLCommandBuffer> cb,const char *label,char *err,size_t cap) {
+    if (!cb) { bs_err_set(err,cap,"Scene3D fluid command buffer allocation failed"); return false; }
+    if (p->count>=PlumeMaxInflight && !pipe_pop(p,err,cap)) return false;
+    [cb commit];
+    p->cb[p->count]=cb;
+    p->label[p->count]=label;
+    ++p->count;
+    return true;
+}
+
+static bool pipe_drain(BsPlumePipe *p,char *err,size_t cap) {
+    bool ok=true;
+    while (p->count>0) {
+        if (!pipe_pop(p,ok ? err : NULL,ok ? cap : 0u)) ok=false;
     }
-    if (best>=0 || from<0) {
-        id<MTLCommandBuffer> cb=[bs_metal_queue() commandBuffer];
-        if (best>=0) {
-            if (!snapshot(cb,&box,&sl->anchor[best],&sl->state[from&1],err,cap)) return false;
+    return ok;
+}
+
+static bool copy_volume_half(id<MTLCommandBuffer> cb,id<MTLTexture> vol,char *err,size_t cap) {
+    NSUInteger halfD=vol.depth/2;
+    id<MTLBlitCommandEncoder> bl=bs_metal_blit(cb,"Scene3D static shutter copy",err,cap);
+    if (!bl) return false;
+    [bl copyFromTexture:vol sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+             sourceSize:MTLSizeMake(vol.width,vol.height,halfD)
+              toTexture:vol destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,halfD)];
+    [bl endEncoding];
+    return true;
+}
+
+static bool advance(BsPlumeSlot *sl,BsFireBox box,int target,BsPlumePipe *pipe,char *err,size_t cap) {
+    if (pipe->curSolved==target) return true;
+    // Reconstruct both endpoints of the containing interval. A periodic snapshot
+    // of the upper endpoint alone is insufficient for fractional times; the
+    // 1-slot FlowMap pre-shutter-close hold stores both [k-1, k] endpoints.
+    bool isFm=(sl->solverFlags & BsPlumeFlowMap)!=0;
+    int nAnchors=isFm ? BsPlumeFmAnchors : Anchors;
+    int from=pipe->curSolved<target ? pipe->curSolved : -1;
+    int best=-1;
+    bool useHold=false;
+    if (isFm && sl->holdTick>=1 && sl->holdTick<=target && sl->holdTick>from) {
+        from=sl->holdTick;
+        useHold=true;
+    }
+    for (int j=0;j<nAnchors;++j) {
+        if (sl->keyTick[j]>from && sl->keyTick[j]<target) { from=sl->keyTick[j]; best=j; useHold=false; }
+    }
+    id<MTLCommandBuffer> restoreCb=nil;
+    if (useHold || best>=0 || from<0) {
+        restoreCb=[bs_metal_queue() commandBuffer];
+        if (useHold) {
+            bool needBoth=(from==target);
+            if (!snapshot(restoreCb,&box,&sl->hold[from&1],&sl->state[from&1],err,cap)) return false;
+            if (needBoth && !snapshot(restoreCb,&box,&sl->hold[1-(from&1)],&sl->state[1-(from&1)],err,cap)) return false;
+            if (!bs_aether_fm_restore(restoreCb,BsAetherFmHoldIdx,from,needBoth,err,cap)) return false;
+        } else if (best>=0) {
+            if (!snapshot(restoreCb,&box,&sl->anchor[best],&sl->state[from&1],err,cap)) return false;
+            if (isFm && !bs_aether_fm_restore(restoreCb,(unsigned)best,from,false,err,cap)) return false;
         } else {
             from=0;
             for (int j=0;j<2;++j) {
                 State *a=sl->state+j;
-                if (!run(cb,sl,Clear,&box,@[a->flow,a->gas,a->skin,a->restA,a->restB,a->ash],err,cap)) return false;
+                if (!run(restoreCb,sl,Clear,&box,@[a->flow,a->gas,a->skin,a->restA,a->restB,a->ash],err,cap)) return false;
             }
+            if (isFm) bs_aether_reset_flowmap(restoreCb,&box);
         }
         sl->solved=-1;
-        if (!bs_metal_finish(cb,"Scene3D fluid restore",err,cap)) return false;
+        pipe->dirtySolved=true;
+        if (from==target) {
+            if (!pipe_submit(pipe,restoreCb,"Scene3D fluid restore",err,cap)) return false;
+            pipe->curSolved=target;
+            return true;
+        }
     }
-    // Bound submissions on a long cold seek. History is published only
-    // after its GPU commands complete; any error invalidates the entire tape.
+    // Bound each command buffer to 8 steps on a long cold seek to stay clear of
+    // GPU watchdogs, while pipelining up to PlumeMaxInflight buffers. History is
+    // published only after all committed buffers complete in bs_plume_expose.
+    float maxDim=simd_reduce_max(box.grid.xyz);
+    bool allowCkpt=isFm ? (maxDim<=176.f) : (!(sl->solverFlags & BsPlumeCoupled) || maxDim<=176.f);
     BsFireBox recipe=box;
     while (from<target) @autoreleasepool {
         int stop=MIN(from+8,target);
-        int pending[Anchors];
-        for (int j=0;j<Anchors;++j) pending[j]=-1;
-        id<MTLCommandBuffer> cb=[bs_metal_queue() commandBuffer];
+        id<MTLCommandBuffer> cb=restoreCb ? restoreCb : [bs_metal_queue() commandBuffer];
+        restoreCb=nil;
         for (int step=from+1;step<=stop;++step) {
             State *a=sl->state+((step-1)&1), *b=sl->state+(step&1);
             box.clock.x=step*box.grid.w;
@@ -279,7 +368,7 @@ static bool advance(BsPlumeSlot *sl,BsFireBox box,int target,char *err,size_t ca
                 if ((sl->solverFlags & BsPlumeSteamOnly) && simd_reduce_max(simBox.power.xyz) <= 0.f) {
                     simBox.power.xyz = simd_make_float3(1.f, 1.f, 1.f);
                 }
-                if (!(sl->solverFlags & BsPlumeFlowMap)) {
+                if (!isFm) {
                     if (!run(cb,sl,Predict,&simBox,@[a->flow,a->gas,g_advection,g_movingGas,g_spin,
                                                      a->restA,a->restB,b->restA,b->restB],err,cap)) return false;
                 }
@@ -302,52 +391,77 @@ static bool advance(BsPlumeSlot *sl,BsFireBox box,int target,char *err,size_t ca
                     if (!run(cb,sl,Poisson,&box,@[g_pressure[p&1],g_rhs,sl->shape,g_pressure[1-(p&1)]],err,cap)) return false;
                 if (!run(cb,sl,Project,&box,@[g_provisional,g_pressure[Sweeps&1],sl->shape,b->flow],err,cap)) return false;
             }
-            if (!(step%Period) && !(sl->solverFlags & BsPlumeFlowMap) &&
-                (!(sl->solverFlags & BsPlumeCoupled) || simd_reduce_max(box.grid.xyz)<=176.f)) {
-                int j=(step/Period)%Anchors;
+            if (!(step%Period) && allowCkpt) {
+                int j=(step/Period)%nAnchors;
                 if (!snapshot(cb,&box,b,sl->anchor+j,err,cap)) return false;
-                pending[j]=step;
+                if (isFm && !bs_aether_fm_save(cb,(unsigned)j,step,false,err,cap)) return false;
+                sl->keyTick[j]=-1;
+                pipe->pendingAnchor[j]=step;
             }
         }
         // Invalidate destinations before committing so a mid-buffer GPU error
         // cannot leave stale state or anchor ticks pointing at partial writes.
         sl->solved=-1;
-        for (int j=0;j<Anchors;++j)
-            if (pending[j]>=0) sl->keyTick[j]=-1;
-        if (!bs_metal_finish(cb,"Scene3D fluid integration",err,cap)) return false;
-        for (int j=0;j<Anchors;++j)
-            if (pending[j]>=0) sl->keyTick[j]=pending[j];
+        pipe->dirtySolved=true;
+        if (!pipe_submit(pipe,cb,"Scene3D fluid integration",err,cap)) return false;
         from=stop;
-        sl->solved=stop;
     }
-    sl->solved=target;
+    pipe->curSolved=target;
     return true;
 }
 
 bool bs_plume_expose(BsTrace *frame,BsPlumeSlot *sl,bool updateLeaves,id<MTLBuffer> vertices,id<MTLBuffer> indices,
                    BsFireBox box,float age,float shutter,char *err,size_t cap) {
     bool impact=(sl->solverFlags & BsPlumeImpact)!=0;
+    bool coupled=(sl->solverFlags & BsPlumeCoupled)!=0;
+    bool isFm=(sl->solverFlags & BsPlumeFlowMap)!=0;
+    bool logGpu=getenv("BLOODSHOT_GPU_INFO") && (impact || sl->renderMode==BS_PLUME_RENDER_NEUMANN_P1);
+    // A cold optical-only vent samples an analytic field. Keep a
+    // clear state for refinement without advancing a dummy fire.
+    bool ventOnly=box.streams.w>0 && !box.chemistry.y && !simd_reduce_max(box.power) && !(sl->solverFlags & BsPlumeSteamOnly);
+    bool freezeTick=impact || ventOnly || (sl->aetherUni.micro.y>0 && coupled);
+    float hz=box.streams.x>0 ? (float)(2*TickHz) : (float)TickHz;
+    float whens[2]={ fmaxf(0.f,age), fmaxf(0.f,age+shutter) };
+    float ticks[2]={ freezeTick ? 0.f : whens[0]*hz, freezeTick ? 0.f : whens[1]*hz };
+    int ends[2]={ (int)ceilf(ticks[0]), (int)ceilf(ticks[1]) };
+    bool sameEndpoint=!impact && whens[0]==whens[1];
+    float maxDim=simd_reduce_max(box.grid.xyz);
+    bool saveHold=!impact && isFm && ends[1]>ends[0] && ends[0]>=1 &&
+                  maxDim<=256.f && (!coupled || maxDim<=176.f);
+
+    BsPlumePipe pipe={ .curSolved=sl->solved, .pendingHold=-1 };
+    for (int j=0;j<Anchors;++j) pipe.pendingAnchor[j]=-1;
+    id<MTLCommandBuffer> sharedCb=nil;
+
     for (int t=impact ? 1 : 0;t<2;++t) {
-        float when=fmaxf(0.f,age+t*shutter);
-        // A cold optical-only vent samples an analytic field. Keep a
-        // clear state for refinement without advancing a dummy fire.
-        bool ventOnly=box.streams.w>0 && !box.chemistry.y && !simd_reduce_max(box.power) && !(sl->solverFlags & BsPlumeSteamOnly);
-        float tick=(impact || ventOnly || (sl->aetherUni.micro.y>0 && (sl->solverFlags & BsPlumeCoupled))) ? 0.f
-            : when*(box.streams.x>0 ? 2*TickHz : TickHz);
-        int end=(int)ceilf(tick);
-        if (!impact && !advance(sl,box,end,err,cap)) return false;
+        float when=whens[t], tick=ticks[t];
+        int end=ends[t];
+        if (!impact && !advance(sl,box,end,&pipe,err,cap)) goto fail;
         box.clock=simd_make_float4(when,1.f+tick-end,t,box.streams.w>0 ? bs_plume_vent_drag : 0);
         State *b=sl->state+(end&1), *a=sl->state+(1-(end&1));
-        id<MTLCommandBuffer> cb=[bs_metal_queue() commandBuffer];
+        id<MTLCommandBuffer> cb=sharedCb ? sharedCb : [bs_metal_queue() commandBuffer];
+        sharedCb=nil;
+        if (t==0 && saveHold && sl->holdTick!=end) {
+            if (!snapshot(cb,&box,&sl->state[0],&sl->hold[0],err,cap) ||
+                !snapshot(cb,&box,&sl->state[1],&sl->hold[1],err,cap) ||
+                !bs_aether_fm_save(cb,BsAetherFmHoldIdx,end,true,err,cap)) goto fail;
+            sl->holdTick=-1;
+            pipe.pendingHold=end;
+        }
+        bool needAe36=(sl->renderMode>0 && !coupled && sl->aetherUni.micro.z>0.f);
         if (impact) {
             a=b;
-            if (!bs_aether_clear_fuel(cb,b->skin,err,cap)) return false;
+            if (!bs_aether_clear_fuel(cb,b->skin,err,cap)) goto fail;
             if (sl->aetherUni.micro.x>0 && sl->renderMode!=2) {
                 if (err && cap) err[0]='\0';
                 frame->plumeWalls=bs_plume_walls(cb,frame,&box,vertices.contents,indices.contents,err,cap);
-                if (!frame->plumeWalls) { if (err && cap && !err[0]) bs_err_set(err,cap,"D3 optical geometry allocation failed"); return false; }
+                if (!frame->plumeWalls) { if (err && cap && !err[0]) bs_err_set(err,cap,"D3 optical geometry allocation failed"); goto fail; }
             }
-            if (!bs_impact_light_field(cb,&box,age,sl->aetherUni.optics.x,sl->volume,err,cap)) return false;
+            if (!bs_impact_light_field(cb,&box,age,sl->aetherUni.optics.x,sl->volume,err,cap)) goto fail;
+        } else if (t==1 && sameEndpoint && !needAe36) {
+            // Downstream mip, cluster, and thermal_at readers still sample both z-halves;
+            // blit the identical t=0 half instead of rerunning 2x refinement.
+            if (!copy_volume_half(cb,sl->volume,err,cap)) goto fail;
         } else if (sl->renderMode > 0) {
             if (!bs_aether_shade(cb, &(BsAetherShadeSpec){
                     .frame = frame, .box = &box, .au = &sl->aetherUni, .shape = sl->shape,
@@ -355,40 +469,56 @@ bool bs_plume_expose(BsTrace *frame,BsPlumeSlot *sl,bool updateLeaves,id<MTLBuff
                     .restA0 = a->restA, .restB0 = a->restB, .restA1 = b->restA, .restB1 = b->restB,
                     .bodyA = a->skin, .bodyB = b->skin, .volume = sl->volume, .scatter = sl->scatter,
                     .lights = sl->lights, .halfIdx = t, .doLight = false,
-                }, err, cap)) return false;
+                }, err, cap)) goto fail;
         } else {
             if (!run(cb,sl,Refine,&box,@[a->flow,b->flow,a->gas,b->gas,sl->volume,
-                                         a->restA,a->restB,b->restA,b->restB],err,cap)) return false;
+                                         a->restA,a->restB,b->restA,b->restB],err,cap)) goto fail;
         }
         if (updateLeaves && !bs_fire_leaves(cb,frame,vertices,&box,a->skin,b->skin,
-                                            impact?a->skin:a->ash,impact?b->skin:b->ash,err,cap)) return false;
+                                            impact?a->skin:a->ash,impact?b->skin:b->ash,err,cap)) goto fail;
         if (t) {
             bool steamOnly = (sl->renderMode > 0) && ((sl->solverFlags & BsPlumeSteamOnly) != 0);
             if (!steamOnly) {
                 if (!run(cb,sl,Cluster,&box,@[sl->volume],err,cap) ||
                     !run(cb,sl,Prefix,&box,@[],err,cap) ||
-                    !run(cb,sl,Gather,&box,@[],err,cap)) return false;
+                    !run(cb,sl,Gather,&box,@[],err,cap)) goto fail;
             }
             if (sl->renderMode > 0) {
                 if (!bs_aether_shade(cb, &(BsAetherShadeSpec){
                         .frame = frame, .box = &box, .au = &sl->aetherUni, .shape = sl->shape,
                         .bodyA = a->skin, .bodyB = b->skin, .volume = sl->volume, .scatter = sl->scatter,
                         .lights = sl->lights, .halfIdx = t, .doLight = true,
-                    }, err, cap)) return false;
-                if (steamOnly && (sl->renderMode == 2 || sl->renderMode == BS_PLUME_RENDER_NEUMANN_P1 ||
-                                  (sl->solverFlags & BsPlumeCoupled))) {
-                    if (!run(cb,sl,Prefix,&box,@[],err,cap) || !run(cb,sl,Gather,&box,@[],err,cap)) return false;
+                    }, err, cap)) goto fail;
+                if (steamOnly && (sl->renderMode == 2 || sl->renderMode == BS_PLUME_RENDER_NEUMANN_P1 || coupled)) {
+                    if (!run(cb,sl,Prefix,&box,@[],err,cap) || !run(cb,sl,Gather,&box,@[],err,cap)) goto fail;
                 }
             } else {
-                if (!run(cb,sl,Illuminate,&box,@[a->gas,b->gas,a->skin,b->skin,sl->scatter,sl->volume],err,cap)) return false;
+                if (!run(cb,sl,Illuminate,&box,@[a->gas,b->gas,a->skin,b->skin,sl->scatter,sl->volume],err,cap)) goto fail;
             }
         }
-        if (!bs_metal_finish(cb,"Scene3D fire radiance",err,cap)) return false;
-        if (getenv("BLOODSHOT_GPU_INFO") && (impact || sl->renderMode==BS_PLUME_RENDER_NEUMANN_P1))
-            fprintf(stderr,"Aether endpoint %d GPU %.3f ms, Metal %llu bytes\n",t,
-                    1000.*(cb.GPUEndTime-cb.GPUStartTime),(unsigned long long)bs_metal_device().currentAllocatedSize);
+        if (t==0 && !impact && ends[0]==ends[1] && !logGpu) {
+            sharedCb=cb;
+        } else {
+            if (!pipe_submit(&pipe,cb,"Scene3D fire radiance",err,cap)) goto fail;
+            if (logGpu) {
+                if (!pipe_drain(&pipe,err,cap)) goto fail;
+                fprintf(stderr,"Aether endpoint %d GPU %.3f ms, Metal %llu bytes\n",t,
+                        1000.*(cb.GPUEndTime-cb.GPUStartTime),(unsigned long long)bs_metal_device().currentAllocatedSize);
+            }
+        }
     }
+    // Drain every committed buffer before returning so majBounds CPU readback
+    // and published checkpoint ticks only observe completed GPU work.
+    if (!pipe_drain(&pipe,err,cap)) goto fail;
+    if (pipe.dirtySolved) sl->solved=pipe.curSolved;
+    for (int j=0;j<Anchors;++j)
+        if (pipe.pendingAnchor[j]>=0) sl->keyTick[j]=pipe.pendingAnchor[j];
+    if (pipe.pendingHold>=0) sl->holdTick=pipe.pendingHold;
     return true;
+fail:
+    (void)pipe_drain(&pipe,NULL,0u);
+    sl->solved=-1;
+    return false;
 }
 
 BsPlumeSlot *bs_plume_acquire_slot(NSData *key,unsigned sflags,unsigned *outIdx,bool *hit) {
