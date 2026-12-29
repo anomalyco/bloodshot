@@ -7,7 +7,11 @@
 /// Aanaes 2005, IEEE TVCG 11(3):243-253): unit face normal in a face interior,
 /// normalized sum of incident unit face normals on an edge, and interior-angle-
 /// weighted sum of incident unit face normals (`atan2(|u x v|, u . v)`) at a
-/// vertex.
+/// vertex. Coincident rest-pose vertices (with `-0.0` normalized to `+0.0`,
+/// such as UV-seam or hard-normal splits) are welded into a canonical
+/// representative solely for pseudonormal and adjacency accumulation;
+/// `prev_pos`, `curr_pos`, `tris`, and `vert_normals` stay 1-to-1 with raw
+/// vertex indices.
 ///
 /// All items are `priv` in `namespace bloodshot`. `meshcol_update`,
 /// `meshcol_query_point`, `meshcol_query_point_at`, and
@@ -63,6 +67,14 @@ priv struct MeshColEdgeRef {
     priv slot: u32
 }
 
+@derive(Copy)
+priv struct MeshColWeldKey {
+    priv bx: u64
+    priv by: u64
+    priv bz: u64
+    priv idx: u32
+}
+
 /// Caller-owned reusable scratch buffers for zero-warm-alloc `MeshCollider` queries.
 priv struct MeshColScratch {
     priv node_stack: Vec<MeshColStackEntry>
@@ -75,6 +87,7 @@ priv struct MeshCollider {
     priv prev_pos: Vec<space3d.Vec3>
     priv curr_pos: Vec<space3d.Vec3>
     priv tris: Vec<ContactTri>
+    priv weld_rep: Vec<u32> = []
     priv tri_edges: Vec<[u32; 3]>
     priv edge_tri_off: Vec<u32> = []
     priv edge_tri_idx: Vec<u32> = []
@@ -104,6 +117,12 @@ priv fn meshcol_norm(v: space3d.Vec3) -> f64 {
 priv fn meshcol_unit(v: space3d.Vec3) -> space3d.Vec3 {
     let len = meshcol_norm(v)
     if len > MESHCOL_NORM_EPS && std.f64.is_finite(len) { v.scaled(1.0 / len) } else { meshcol_zero() }
+}
+
+@inline
+priv fn meshcol_canon_bits(x: f64) -> u64 {
+    let c = if x == 0.0 { 0.0 } else { x }
+    c.to_bits()
 }
 
 @inline
@@ -165,6 +184,10 @@ priv fn meshcol_recompute_normals(mut col: MeshCollider) {
         let t = col.tris[i]
         if !meshcol_tri_valid(t, nv) { col.face_normals[i] = z; continue }
         let ia = t.a.to_u64(); let ib = t.b.to_u64(); let ic = t.c.to_u64()
+        let ra = col.weld_rep[ia].to_u64()
+        let rb = col.weld_rep[ib].to_u64()
+        let rc = col.weld_rep[ic].to_u64()
+        if ra == rb || rb == rc || rc == ra { col.face_normals[i] = z; continue }
         let a = col.curr_pos[ia]; let b = col.curr_pos[ib]; let c = col.curr_pos[ic]
         if !a.finite() || !b.finite() || !c.finite() { col.face_normals[i] = z; continue }
         let ab = b.sub(a)
@@ -175,9 +198,9 @@ priv fn meshcol_recompute_normals(mut col: MeshCollider) {
         let ang_a = meshcol_corner_angle(ab, ac)
         let ang_b = meshcol_corner_angle(a.sub(b), c.sub(b))
         let ang_c = meshcol_corner_angle(a.sub(c), b.sub(c))
-        col.vert_normals[ia] = col.vert_normals[ia].add(nf.scaled(ang_a))
-        col.vert_normals[ib] = col.vert_normals[ib].add(nf.scaled(ang_b))
-        col.vert_normals[ic] = col.vert_normals[ic].add(nf.scaled(ang_c))
+        col.vert_normals[ra] = col.vert_normals[ra].add(nf.scaled(ang_a))
+        col.vert_normals[rb] = col.vert_normals[rb].add(nf.scaled(ang_b))
+        col.vert_normals[rc] = col.vert_normals[rc].add(nf.scaled(ang_c))
         let te = col.tri_edges[i]
         for k in 0..3u64 {
             let ei = te[k]
@@ -187,22 +210,75 @@ priv fn meshcol_recompute_normals(mut col: MeshCollider) {
             }
         }
     }
-    for i in 0..nv { col.vert_normals[i] = meshcol_unit(col.vert_normals[i]) }
+    // weld_rep[i] <= i always, so each representative is normalized before its seam copies read it.
+    for i in 0..nv {
+        let r = col.weld_rep[i].to_u64()
+        col.vert_normals[i] = if r == i { meshcol_unit(col.vert_normals[i]) } else { col.vert_normals[r] }
+    }
     for i in 0..ne { col.edge_normals[i] = meshcol_unit(col.edge_normals[i]) }
 }
 
+/// Map each vertex to the smallest-index vertex with the exact same finite rest
+/// position (`-0.0` normalized to `+0.0`). Non-finite vertices stay self-mapped.
+priv fn meshcol_build_weld_rep(pos: [space3d.Vec3]) -> Vec<u32> {
+    let nv = pos.len()
+    let rep: Vec<u32> = Vec.with_capacity(nv)
+    for i in 0..nv { rep.push(i.to_u32()) }
+    if nv <= 1 { return rep }
+    let keys: Vec<MeshColWeldKey> = Vec.with_capacity(nv)
+    for i in 0..nv {
+        let p = pos[i]
+        if !p.finite() { continue }
+        keys.push(MeshColWeldKey {
+            bx: meshcol_canon_bits(p.x),
+            by: meshcol_canon_bits(p.y),
+            bz: meshcol_canon_bits(p.z),
+            idx: i.to_u32(),
+        })
+    }
+    keys.sort_by { x, y =>
+        if x.bx < y.bx { .Less }
+        else if x.bx > y.bx { .Greater }
+        else if x.by < y.by { .Less }
+        else if x.by > y.by { .Greater }
+        else if x.bz < y.bz { .Less }
+        else if x.bz > y.bz { .Greater }
+        else if x.idx < y.idx { .Less }
+        else if x.idx > y.idx { .Greater }
+        else { .Equal }
+    }
+    let m = keys.len()
+    let i: u64 = 0
+    while i < m {
+        let first = keys[i]
+        i += 1
+        while i < m && keys[i].bx == first.bx && keys[i].by == first.by && keys[i].bz == first.bz {
+            rep[keys[i].idx.to_u64()] = first.idx
+            i += 1
+        }
+    }
+    rep
+}
+
 /// Build the deterministic unique undirected edge table and edge-to-triangle CSR once at build time.
-priv fn meshcol_build_edges(tris: [ContactTri], nv: u64) -> (Vec<[u32; 3]>, u64, Vec<u32>, Vec<u32>) {
+/// Edges are keyed by welded vertex representatives; triangles degenerate after welding are skipped.
+priv fn meshcol_build_edges(
+    tris: [ContactTri], weld_rep: [u32], nv: u64,
+) -> (Vec<[u32; 3]>, u64, Vec<u32>, Vec<u32>) {
     let nt = tris.len()
     let tri_edges = Vec.filled(nt, [MESHCOL_NO_EDGE, MESHCOL_NO_EDGE, MESHCOL_NO_EDGE])
     let refs: Vec<MeshColEdgeRef> = Vec.with_capacity(nt * 3)
     for i in 0..nt {
         let t = tris[i]
         if !meshcol_tri_valid(t, nv) { continue }
+        let ra = weld_rep[t.a.to_u64()]
+        let rb = weld_rep[t.b.to_u64()]
+        let rc = weld_rep[t.c.to_u64()]
+        if ra == rb || rb == rc || rc == ra { continue }
         let ti = i.to_u32()
-        refs.push(MeshColEdgeRef { key: meshcol_edge_key(t.a, t.b), tri: ti, slot: 0u32 })
-        refs.push(MeshColEdgeRef { key: meshcol_edge_key(t.b, t.c), tri: ti, slot: 1u32 })
-        refs.push(MeshColEdgeRef { key: meshcol_edge_key(t.c, t.a), tri: ti, slot: 2u32 })
+        refs.push(MeshColEdgeRef { key: meshcol_edge_key(ra, rb), tri: ti, slot: 0u32 })
+        refs.push(MeshColEdgeRef { key: meshcol_edge_key(rb, rc), tri: ti, slot: 1u32 })
+        refs.push(MeshColEdgeRef { key: meshcol_edge_key(rc, ra), tri: ti, slot: 2u32 })
     }
     refs.sort_by { x, y =>
         if x.key < y.key { .Less }
@@ -235,16 +311,20 @@ priv fn meshcol_build_edges(tris: [ContactTri], nv: u64) -> (Vec<[u32; 3]>, u64,
     (tri_edges, count, edge_tri_off, edge_tri_idx)
 }
 
-/// Build the deterministic vertex-to-triangle CSR (ascending triangle index per vertex).
-priv fn meshcol_build_vert_tris(tris: [ContactTri], nv: u64) -> (Vec<u32>, Vec<u32>) {
+/// Build the deterministic vertex-to-triangle CSR (ascending triangle index per welded representative).
+priv fn meshcol_build_vert_tris(tris: [ContactTri], weld_rep: [u32], nv: u64) -> (Vec<u32>, Vec<u32>) {
     let counts = Vec.filled(nv, 0u32)
     let nt = tris.len()
     for i in 0..nt {
         let t = tris[i]
         if !meshcol_tri_valid(t, nv) { continue }
-        counts[t.a.to_u64()] += 1u32
-        counts[t.b.to_u64()] += 1u32
-        counts[t.c.to_u64()] += 1u32
+        let ra = weld_rep[t.a.to_u64()].to_u64()
+        let rb = weld_rep[t.b.to_u64()].to_u64()
+        let rc = weld_rep[t.c.to_u64()].to_u64()
+        if ra == rb || rb == rc || rc == ra { continue }
+        counts[ra] += 1u32
+        counts[rb] += 1u32
+        counts[rc] += 1u32
     }
     let off = Vec.filled(nv + 1, 0u32)
     let total: u64 = 0
@@ -258,10 +338,14 @@ priv fn meshcol_build_vert_tris(tris: [ContactTri], nv: u64) -> (Vec<u32>, Vec<u
     for i in 0..nt {
         let t = tris[i]
         if !meshcol_tri_valid(t, nv) { continue }
+        let ra = weld_rep[t.a.to_u64()].to_u64()
+        let rb = weld_rep[t.b.to_u64()].to_u64()
+        let rc = weld_rep[t.c.to_u64()].to_u64()
+        if ra == rb || rb == rc || rc == ra { continue }
         let ti = i.to_u32()
-        let ia = t.a.to_u64(); idx[cursor[ia].to_u64()] = ti; cursor[ia] += 1u32
-        let ib = t.b.to_u64(); idx[cursor[ib].to_u64()] = ti; cursor[ib] += 1u32
-        let ic = t.c.to_u64(); idx[cursor[ic].to_u64()] = ti; cursor[ic] += 1u32
+        idx[cursor[ra].to_u64()] = ti; cursor[ra] += 1u32
+        idx[cursor[rb].to_u64()] = ti; cursor[rb] += 1u32
+        idx[cursor[rc].to_u64()] = ti; cursor[rc] += 1u32
     }
     (off, idx)
 }
@@ -275,12 +359,13 @@ priv fn meshcol_build(
     let prev_pos = pos.to_vec()
     let curr_pos = pos.to_vec()
     let tris_owned = tris.to_vec()
-    let (tri_edges, ne, edge_tri_off, edge_tri_idx) = meshcol_build_edges(tris_owned, nv)
-    let (vert_tri_off, vert_tri_idx) = meshcol_build_vert_tris(tris_owned, nv)
+    let weld_rep = meshcol_build_weld_rep(curr_pos)
+    let (tri_edges, ne, edge_tri_off, edge_tri_idx) = meshcol_build_edges(tris_owned, weld_rep, nv)
+    let (vert_tri_off, vert_tri_idx) = meshcol_build_vert_tris(tris_owned, weld_rep, nv)
     let z = meshcol_zero()
     let bvh = bvh_build_tris(curr_pos, tris_owned, m)
     let col = MeshCollider {
-        prev_pos, curr_pos, tris: tris_owned, tri_edges,
+        prev_pos, curr_pos, tris: tris_owned, weld_rep, tri_edges,
         edge_tri_off, edge_tri_idx, vert_tri_off, vert_tri_idx,
         face_normals: Vec.filled(nt, z),
         edge_normals: Vec.filled(ne, z),
@@ -372,11 +457,14 @@ priv fn meshcol_edge_normal_at(col: MeshCollider, edge_idx: u64, alpha: f64) -> 
 }
 
 priv fn meshcol_vert_normal_at(col: MeshCollider, vert: u32, alpha: f64) -> space3d.Vec3 {
-    let vi = vert.to_u64()
+    let raw = vert.to_u64()
+    let nv = col.curr_pos.len()
+    if raw >= nv || raw >= col.weld_rep.len() { return meshcol_zero() }
+    let rep = col.weld_rep[raw]
+    let vi = rep.to_u64()
     if vi + 1 >= col.vert_tri_off.len() { return meshcol_zero() }
     let lo = col.vert_tri_off[vi].to_u64()
     let hi = col.vert_tri_off[vi + 1].to_u64()
-    let nv = col.curr_pos.len()
     let sum = meshcol_zero()
     for k in lo..hi {
         let t = col.tris[col.vert_tri_idx[k].to_u64()]
@@ -389,8 +477,8 @@ priv fn meshcol_vert_normal_at(col: MeshCollider, vert: u32, alpha: f64) -> spac
         let ac = c.sub(a)
         let nf = meshcol_unit(ab.cross(ac))
         if nf.x == 0.0 && nf.y == 0.0 && nf.z == 0.0 { continue }
-        let ang = if t.a == vert { meshcol_corner_angle(ab, ac) }
-                  else if t.b == vert { meshcol_corner_angle(a.sub(b), c.sub(b)) }
+        let ang = if col.weld_rep[t.a.to_u64()] == rep { meshcol_corner_angle(ab, ac) }
+                  else if col.weld_rep[t.b.to_u64()] == rep { meshcol_corner_angle(a.sub(b), c.sub(b)) }
                   else { meshcol_corner_angle(a.sub(c), b.sub(c)) }
         sum = sum.add(nf.scaled(ang))
     }
