@@ -90,7 +90,7 @@ static bool video_index(BsVideoReader *r, AVAssetTrack *track, AVSampleCursor *f
         if (!CMTIME_IS_NUMERIC(pts) || pts.timescale != scale || scale <= 0)
             return bs_video_fail("invalid video presentation timestamp");
         frames[i] = (BsVideoFrame){ .pts = pts.value, .decode = i,
-            .sync = cursor.currentSampleSyncInfo.sampleIsFullSync ? i : UINT32_MAX };
+            .sync = (r->is_png || cursor.currentSampleSyncInfo.sampleIsFullSync) ? i : UINT32_MAX };
     }
 
     // A CRA can precede leading B pictures in decode order but follow them on screen.
@@ -416,15 +416,22 @@ bool bs_video_open(BsVideoReader *r, const uint8_t *path, uint64_t len, uint64_t
     if (dispatch_semaphore_wait(loaded, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC)))
         return bs_video_fail("timed out loading video tracks");
     if (!track) return bs_video_fail(bs_ns_error_text(@"no readable video track", load_error).UTF8String);
-    if (!track.isDecodable || !track.canProvideSampleCursors || track.formatDescriptions.count != 1)
+    if (!track.canProvideSampleCursors || track.formatDescriptions.count != 1)
+        return bs_video_fail("unsupported video codec, container or format change");
+    CMVideoFormatDescriptionRef format = (__bridge CMVideoFormatDescriptionRef)track.formatDescriptions.firstObject;
+    // macOS reports isDecodable == NO for 'png '-in-MOV; decode its self-contained
+    // all-intra PNG samples directly via ImageIO instead of VideoToolbox.
+    bool is_png = CMFormatDescriptionGetMediaSubType(format) == BS_VIDEO_CODEC_PNG;
+    if (!track.isDecodable && !is_png)
         return bs_video_fail("unsupported video codec, container or format change");
 
     AVSampleCursor *first = [track makeSampleCursorAtFirstSampleInDecodeOrder];
     if (!first) return bs_video_fail("empty video sample table");
-    CMVideoFormatDescriptionRef format = (__bridge CMVideoFormatDescriptionRef)track.formatDescriptions.firstObject;
     CMVideoDimensions size = CMVideoFormatDescriptionGetDimensions(format);
-    if (size.width <= 0 || size.height <= 0 || size.width > 16384 || size.height > 16384)
+    if (size.width <= 0 || size.height <= 0 || size.width > 16384 || size.height > 16384 ||
+        (is_png && (uint64_t)size.width * (uint64_t)size.height > BS_VIDEO_PNG_MAX_PIXELS))
         return bs_video_fail("video dimensions out of supported range");
+    r->is_png = is_png;
     uint32_t limit = probe ? BS_VIDEO_PROBE_SAMPLES : BS_VIDEO_MAX_SAMPLES;
     if (!video_index(r, track, first, attrs.fileSize, limit, meta)) return false;
     if (probe) return true;
@@ -448,21 +455,37 @@ bool bs_video_open(BsVideoReader *r, const uint8_t *path, uint64_t len, uint64_t
         CVReturn pool_status = CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)bgra_attrs, &r->gbr_pool);
         if (pool_status) return bs_video_status("could not create RGB video buffer pool", pool_status);
     }
+    bool png_deep = false, png_alpha = false;
+    if (is_png) {
+        // Muxers often record Depth = 24 and omit alpha metadata on rgb48be/rgba64be
+        // PNG-in-MOV tracks, so inspect the first sample's IHDR and tRNS chunks.
+        NSError *png_error = nil;
+        CMSampleBufferRef sample = [r->generator createSampleBufferForRequest:r->request error:&png_error];
+        if (!sample || !CMSampleBufferDataIsReady(sample) || CMSampleBufferGetNumSamples(sample) != 1) {
+            if (sample) CFRelease(sample);
+            return bs_video_fail(bs_ns_error_text(@"could not read PNG video sample", png_error).UTF8String);
+        }
+        bool ok = bs_video_png_probe(sample, r->width, r->height, &png_deep, &png_alpha);
+        CFRelease(sample);
+        if (!ok) return false;
+    }
     r->format = (CMVideoFormatDescriptionRef)CFRetain(format);
-    r->deep_capable = !r->gbr_444 && video_is_deep(format);
+    r->deep_capable = !r->gbr_444 && (video_is_deep(format) || png_deep);
     CFPropertyListRef tf = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_TransferFunction);
     r->linear_transfer = tf && CFEqual(tf, kCMFormatDescriptionTransferFunction_Linear);
     r->decode_format = r->gbr_444 ? kCVPixelFormatType_444YpCbCr8BiPlanarFullRange : kCVPixelFormatType_32BGRA;
     atomic_init(&r->decode_error, noErr);
-    OSStatus status = bs_video_create_decoder(r, r->decode_format, output_cb, &r->decoder);
-    if (status) return bs_video_status("could not create video decoder", status);
+    if (!is_png) {
+        OSStatus status = bs_video_create_decoder(r, r->decode_format, output_cb, &r->decoder);
+        if (status) return bs_video_status("could not create video decoder", status);
+    }
     meta[0] = r->width;
     meta[1] = r->height;
     meta[6] = kCVPixelFormatType_32BGRA;
-    meta[7] = [track hasMediaCharacteristic:AVMediaCharacteristicContainsAlphaChannel];
+    meta[7] = png_alpha || [track hasMediaCharacteristic:AVMediaCharacteristicContainsAlphaChannel];
     r->has_alpha = meta[7] != 0;
     CFPropertyListRef alpha = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_AlphaChannelMode);
-    r->premultiplied = !alpha || CFEqual(alpha, kCMFormatDescriptionAlphaChannelMode_PremultipliedAlpha);
+    r->premultiplied = !is_png && (!alpha || CFEqual(alpha, kCMFormatDescriptionAlphaChannelMode_PremultipliedAlpha));
     meta[8] = CMFormatDescriptionGetMediaSubType(format);
     r->orientation = video_orientation(track.preferredTransform);
     if (r->orientation != BS_VIDEO_UNSUPPORTED) {

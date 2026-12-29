@@ -8,6 +8,8 @@
 #define BS_VIDEO_SLOTS 32u
 #define BS_VIDEO_MAX_SAMPLES (1u << 24)
 #define BS_VIDEO_PROBE_SAMPLES (1u << 20)
+#define BS_VIDEO_CODEC_PNG 0x706e6720u // 'png '
+#define BS_VIDEO_PNG_MAX_PIXELS (64u * 1024u * 1024u)
 #define BS_VIDEO_BATCH 4u
 #define BS_VIDEO_WINDOW (16u + BS_VIDEO_BATCH) // AVC/HEVC reorder depth plus read-ahead
 
@@ -45,6 +47,7 @@ __attribute__((visibility("hidden")))
     VTPixelRotationSessionRef rotation;
     CVPixelBufferPoolRef pool;
     CVPixelBufferPoolRef gbr_pool;
+    CVPixelBufferPoolRef png_pool;
     os_unfair_lock gbr_lock;
     NSDictionary *pool_limits;
     CVPixelBufferRef rotated;
@@ -64,7 +67,7 @@ __attribute__((visibility("hidden")))
     uint32_t used;
     atomic_int decode_error;
     bool failed;
-    bool has_alpha, premultiplied, has_inter, gbr_444, deep_capable, linear_transfer;
+    bool has_alpha, premultiplied, has_inter, gbr_444, is_png, deep_capable, linear_transfer;
 }
 @end
 
@@ -75,3 +78,7 @@ OSStatus bs_video_create_decoder(BsVideoReader *r, OSType pixel_format,
                                  VTDecompressionOutputCallback output_cb, VTDecompressionSessionRef *out);
 bool bs_video_open(BsVideoReader *r, const uint8_t *path, uint64_t len, uint64_t *meta,
                    bool probe, VTDecompressionOutputCallback output_cb);
+
+// --- video_reader_png.h (compiled in video_reader_mac.m)
+bool bs_video_png_probe(CMSampleBufferRef sample, uint32_t width, uint32_t height,
+                        bool *out_deep, bool *out_alpha);

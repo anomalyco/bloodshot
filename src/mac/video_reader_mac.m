@@ -3,6 +3,7 @@
 // presentation index decides which CVPixelBuffer to return. Metal receives the original
 // IOSurface unless an oriented plate needs a pooled VideoToolbox rotation.
 #import "video_reader_internal.h"
+#import "video_reader_png.h"
 #import <IOSurface/IOSurface.h>
 
 #import "media_shared.h"
@@ -27,6 +28,7 @@
     CVPixelBufferRelease(rotated);
     CVPixelBufferPoolRelease(pool);
     CVPixelBufferPoolRelease(gbr_pool);
+    CVPixelBufferPoolRelease(png_pool);
     if (rotation) {
         VTPixelRotationSessionInvalidate(rotation);
         CFRelease(rotation);
@@ -249,6 +251,15 @@ static bool video_submit(BsVideoReader *r, uint32_t decode, int64_t wanted, BsVi
         if (sample) CFRelease(sample);
         return bs_video_fail(bs_ns_error_text(@"could not read video sample", error).UTF8String);
     }
+    if (r->is_png) {
+        CVPixelBufferRef px = image ? bs_video_png_decode(r, sample) : NULL;
+        CFRelease(sample);
+        if (!image) return true;
+        if (!px) return false;
+        if (!image->allowance || video_surface_bytes(px) <= image->allowance) image->pixels = px;
+        else CVPixelBufferRelease(px);
+        return true;
+    }
     OSStatus status = VTDecompressionSessionDecodeFrame(r->decoder, sample, flags, image, NULL);
     CFRelease(sample);
     if (status) return bs_video_status("could not submit video sample", status);
@@ -284,7 +295,7 @@ static CVPixelBufferRef video_pixels(BsVideoReader *r, uint32_t index, BsVideoBa
     }
     if (restart) r->run_start = r->next = frame.sync;
     uint32_t limit = frame.decode + 1;
-    if (sequential && !restart && limit < r->next + BS_VIDEO_BATCH)
+    if (!r->is_png && sequential && !restart && limit < r->next + BS_VIDEO_BATCH)
         limit = MIN(r->samples, r->next + BS_VIDEO_BATCH);
 
     // Leave room for the requested picture and its neighbor. The remaining indices
@@ -313,8 +324,10 @@ static CVPixelBufferRef video_pixels(BsVideoReader *r, uint32_t index, BsVideoBa
             }
         }
     } @finally {
-        OSStatus status = VTDecompressionSessionWaitForAsynchronousFrames(r->decoder);
-        if (status) atomic_store(&r->decode_error, status);
+        if (r->decoder) {
+            OSStatus status = VTDecompressionSessionWaitForAsynchronousFrames(r->decoder);
+            if (status) atomic_store(&r->decode_error, status);
+        }
     }
     if (!submitted) return NULL;
     OSStatus status = atomic_load(&r->decode_error);
@@ -353,20 +366,25 @@ static bool video_set_deep(BsVideoReader *r, uint64_t handle, bool want_deep) {
     if (r->take || r->gbr_444 || !r->format) return true;
     OSType target = (want_deep && r->deep_capable) ? kCVPixelFormatType_64RGBALE : kCVPixelFormatType_32BGRA;
     if (r->decode_format == target) return true;
-    VTDecompressionSessionRef next = NULL;
-    OSStatus status = bs_video_create_decoder(r, target, video_output, &next);
-    if (status) {
-        if (target == kCVPixelFormatType_64RGBALE) {
-            r->deep_capable = false;
-            return true;
+    if (r->is_png) {
+        CVPixelBufferPoolRelease(r->png_pool);
+        r->png_pool = NULL;
+    } else {
+        VTDecompressionSessionRef next = NULL;
+        OSStatus status = bs_video_create_decoder(r, target, video_output, &next);
+        if (status) {
+            if (target == kCVPixelFormatType_64RGBALE) {
+                r->deep_capable = false;
+                return true;
+            }
+            return bs_video_status("could not create video decoder", status);
         }
-        return bs_video_status("could not create video decoder", status);
+        if (r->decoder) {
+            VTDecompressionSessionInvalidate(r->decoder);
+            CFRelease(r->decoder);
+        }
+        r->decoder = next;
     }
-    if (r->decoder) {
-        VTDecompressionSessionInvalidate(r->decoder);
-        CFRelease(r->decoder);
-    }
-    r->decoder = next;
     for (uint32_t i = 0; i < r->used; ++i) CVPixelBufferRelease(r->images[i].pixels);
     r->used = 0;
     CVPixelBufferRelease(r->rotated);
