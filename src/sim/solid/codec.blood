@@ -14,7 +14,8 @@
 /// All items are `priv` in `namespace bloodshot`.
 namespace bloodshot
 
-priv const FCMCODEC_VERSION: u32 = 1u32
+priv const FCMCODEC_BASE_VERSION: u32 = 1u32
+priv const FCMCODEC_VERSION: u32 = 2u32
 priv const FCMCODEC_MAX_NODES: u64 = 8_000_000
 priv const FCMCODEC_MAX_CELLS: u64 = 2_000_000
 priv const FCMCODEC_INV_MASS_TOL: f64 = 1.0e-12
@@ -214,16 +215,18 @@ priv fn fcmcodec_put_mesh_colliders(mut b: std.bytes.Bytes, cols: [FcmMeshCollid
             b.push_u32_le(t.b)
             b.push_u32_le(t.c)
         }
+        for vi in 0..nv { b.push_u32_le(e.col.weld_rep[vi]) }
     }
 }
 
-/// Encode the complete deterministic state of `sim` into a v1 binary payload.
+/// Encode the complete deterministic state of `sim` into a binary payload
+/// (v2 with rest-pose `weld_rep` when mesh colliders are present, v1 otherwise).
 priv fn fcmcodec_encode(sim: FcmSim) -> Vec<u8> {
     let m = sim.mesh
     let mesh_bytes: u64 = 0
     for i in 0..sim.mesh_colliders.len() {
         let c = sim.mesh_colliders[i].col
-        mesh_bytes += FCMCODEC_MESH_HDR_BYTES + c.curr_pos.len() * 48 + c.tris.len() * 12
+        mesh_bytes += FCMCODEC_MESH_HDR_BYTES + c.curr_pos.len() * 52 + c.tris.len() * 12
     }
     let est = FCMCODEC_HEADER_BYTES +
         8 + m.nodes.len() * FCMCODEC_NODE_BYTES +
@@ -232,8 +235,9 @@ priv fn fcmcodec_encode(sim: FcmSim) -> Vec<u8> {
         8 + sim.colliders.len() * FCMCODEC_COL_BYTES +
         8 + mesh_bytes
     let b = std.bytes.Bytes.with_capacity(est)
+    let ver = if sim.mesh_colliders.is_empty() { FCMCODEC_BASE_VERSION } else { FCMCODEC_VERSION }
     b.push_bytes(b"BSFCM001")
-    b.push_u32_le(FCMCODEC_VERSION)
+    b.push_u32_le(ver)
     fcmcodec_put_vec3(mut b, m.origin)
     fcmcodec_put_f64(mut b, m.cell_size)
     b.push_u32_le(m.dims[0])
@@ -429,9 +433,11 @@ priv fn fcmcodec_read_mesh_colliders(
     mut r: FcmCodecReader,
     data: [u8],
     mut scratch: MeshColScratch,
+    has_weld: bool,
 ) -> Vec<FcmMeshCollider> fails { Error } {
     let nm = r.read_count(data, FCMMESH_MAX_COLLIDERS, FCMCODEC_MESH_HDR_BYTES)?
     let out = Vec.with_capacity<FcmMeshCollider>(nm)
+    let vert_stride: u64 = if has_weld { 52 } else { 48 }
     for _ in 0..nm {
         let tag = r.read_u8(data)?
         let side = if tag == 0u8 { MeshColSide.ClosedSigned }
@@ -443,7 +449,7 @@ priv fn fcmcodec_read_mesh_colliders(
         if side == .TwoSided && !(margin > 0.0) {
             fail err(ErrorKind.InvalidInput, "fcm decode: TwoSided mesh collider requires margin > 0")
         }
-        let nv = r.read_count(data, FCMMESH_MAX_VERTS, 48)?
+        let nv = r.read_count(data, FCMMESH_MAX_VERTS, vert_stride)?
         if nv < 3 {
             fail err(ErrorKind.InvalidInput, "fcm decode: mesh collider has fewer than 3 vertices")
         }
@@ -472,7 +478,24 @@ priv fn fcmcodec_read_mesh_colliders(
             }
             tris.push(tri)
         }
-        let col = meshcol_build(prev_pos, tris, side, margin)
+        let weld_rep = if has_weld {
+            if nv > (data.len() - r.off) / 4 {
+                fail err(ErrorKind.InvalidInput, "fcm decode: truncated mesh collider weld map")
+            }
+            let rep = Vec.with_capacity<u32>(nv)
+            for vi in 0..nv {
+                let v = r.read_u32(data)?
+                let ri = v.to_u64()
+                if ri > vi || (ri < vi && rep[ri] != v) {
+                    fail err(ErrorKind.InvalidInput, "fcm decode: invalid mesh collider weld representative")
+                }
+                rep.push(v)
+            }
+            rep
+        } else {
+            meshcol_build_weld_rep(prev_pos.view_of())
+        }
+        let col = avbd_restore_mesh_collider(move prev_pos, move tris, move weld_rep, side, margin)
         if moved && !meshcol_update(mut col, curr_pos, margin) {
             fail err(ErrorKind.InvalidInput, "fcm decode: failed to apply mesh collider pose")
         }
@@ -482,7 +505,7 @@ priv fn fcmcodec_read_mesh_colliders(
     out
 }
 
-/// Decode and strictly validate a v1 checkpoint produced by `fcmcodec_encode`,
+/// Decode and strictly validate a v1/v2 checkpoint produced by `fcmcodec_encode`,
 /// rebuilding `FcmLame`, node-to-cell CSR, `FcmScratch`, `MeshCollider` BVHs,
 /// and query scratch for bit-identical resume.
 priv fn fcmcodec_decode(data: [u8]) -> FcmSim fails { Error } {
@@ -496,7 +519,7 @@ priv fn fcmcodec_decode(data: [u8]) -> FcmSim fails { Error } {
     }
     r.off = 8
     let ver = r.read_u32(data)?
-    if ver != FCMCODEC_VERSION {
+    if ver < FCMCODEC_BASE_VERSION || ver > FCMCODEC_VERSION {
         fail err(ErrorKind.InvalidInput, "fcm decode: unsupported checkpoint version")
     }
     let origin = r.read_vec3(data)?
@@ -526,7 +549,7 @@ priv fn fcmcodec_decode(data: [u8]) -> FcmSim fails { Error } {
     let prev_colliders = colstep_fcm_clone_vec(colliders)
     let target_colliders = colstep_fcm_clone_vec(colliders)
     let mesh_scratch = meshcol_scratch_new()
-    let mesh_colliders = fcmcodec_read_mesh_colliders(mut r, data, mut mesh_scratch)?
+    let mesh_colliders = fcmcodec_read_mesh_colliders(mut r, data, mut mesh_scratch, ver >= FCMCODEC_VERSION)?
     if r.off != data.len() {
         fail err(ErrorKind.InvalidInput, "fcm decode: trailing bytes")
     }

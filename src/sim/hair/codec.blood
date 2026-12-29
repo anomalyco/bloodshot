@@ -13,7 +13,8 @@
 /// All items are `priv` in `namespace bloodshot`.
 namespace bloodshot
 
-priv const HAIRCODEC_VERSION: u32 = 1u32
+priv const HAIRCODEC_BASE_VERSION: u32 = 1u32
+priv const HAIRCODEC_VERSION: u32 = 2u32
 priv const HAIRCODEC_MAX_STRANDS: u64 = 1_000_000
 priv const HAIRCODEC_MAX_NODES: u64 = 16_000_000
 priv const HAIRCODEC_MAX_COLLIDERS: u64 = 65_536
@@ -223,10 +224,12 @@ priv fn haircodec_put_mesh_colliders(mut b: std.bytes.Bytes, cols: [HairMeshColl
             b.push_u32_le(t.b)
             b.push_u32_le(t.c)
         }
+        for vi in 0..nv { b.push_u32_le(e.col.weld_rep[vi]) }
     }
 }
 
-/// Encode the complete deterministic state of `sim` into a v1 binary payload.
+/// Encode the complete deterministic state of `sim` into a binary payload
+/// (v2 with rest-pose `weld_rep` when mesh colliders are present, v1 otherwise).
 priv fn haircodec_encode(sim: HairGroomSim) -> Vec<u8> {
     let n_nodes = sim.store.x.len()
     let has_cal = n_nodes > 0 &&
@@ -235,7 +238,7 @@ priv fn haircodec_encode(sim: HairGroomSim) -> Vec<u8> {
     let mesh_bytes: u64 = 0
     for i in 0..sim.mesh_colliders.len() {
         let c = sim.mesh_colliders[i].col
-        mesh_bytes += HAIRCODEC_MESH_HDR_BYTES + c.curr_pos.len() * 48 + c.tris.len() * 12
+        mesh_bytes += HAIRCODEC_MESH_HDR_BYTES + c.curr_pos.len() * 52 + c.tris.len() * 12
     }
     let cal_bytes = if has_cal { 1 + 8 + n_nodes * 8 } else { 1 }
     let est = 12 + 8 + sim.strands.len() * HAIRCODEC_STRAND_BYTES +
@@ -244,8 +247,9 @@ priv fn haircodec_encode(sim: HairGroomSim) -> Vec<u8> {
         8 + sim.colliders.len() * HAIRCODEC_COL_BYTES +
         8 + mesh_bytes
     let b = std.bytes.Bytes.with_capacity(est)
+    let ver = if sim.mesh_colliders.is_empty() { HAIRCODEC_BASE_VERSION } else { HAIRCODEC_VERSION }
     b.push_bytes(b"BSHAIR01")
-    b.push_u32_le(HAIRCODEC_VERSION)
+    b.push_u32_le(ver)
     b.push_u64_le(sim.strands.len())
     for i in 0..sim.strands.len() {
         haircodec_put_strand(mut b, sim.strands[i])
@@ -437,9 +441,11 @@ priv fn haircodec_read_mesh_colliders(
     data: [u8],
     mut out: Vec<HairMeshCollider>,
     mut scratch: MeshColScratch,
+    has_weld: bool,
 ) fails { Error } {
     let nm = r.read_count(data, HAIRMESH_MAX_COLLIDERS, HAIRCODEC_MESH_HDR_BYTES)?
     out.reserve(nm)
+    let vert_stride: u64 = if has_weld { 52 } else { 48 }
     for _ in 0..nm {
         let tag = r.read_u8(data)?
         let side = if tag == 0u8 { MeshColSide.ClosedSigned }
@@ -448,7 +454,7 @@ priv fn haircodec_read_mesh_colliders(
             else { fail err(ErrorKind.InvalidInput, "hair decode: unknown mesh collider side") }
         let friction = r.read_nonneg(data)?
         let margin = r.read_nonneg(data)?
-        let nv = r.read_count(data, HAIRMESH_MAX_VERTS, 48)?
+        let nv = r.read_count(data, HAIRMESH_MAX_VERTS, vert_stride)?
         if nv < 3 {
             fail err(ErrorKind.InvalidInput, "hair decode: mesh collider has fewer than 3 vertices")
         }
@@ -478,7 +484,24 @@ priv fn haircodec_read_mesh_colliders(
             }
             tris.push(tri)
         }
-        let col = meshcol_build(prev_pos, tris, side, margin)
+        let weld_rep = if has_weld {
+            if nv > (data.len() - r.off) / 4 {
+                fail err(ErrorKind.InvalidInput, "hair decode: truncated mesh collider weld map")
+            }
+            let rep = Vec.with_capacity<u32>(nv)
+            for vi in 0..nv {
+                let v = r.read_u32(data)?
+                let ri = v.to_u64()
+                if ri > vi || (ri < vi && rep[ri] != v) {
+                    fail err(ErrorKind.InvalidInput, "hair decode: invalid mesh collider weld representative")
+                }
+                rep.push(v)
+            }
+            rep
+        } else {
+            meshcol_build_weld_rep(prev_pos.view_of())
+        }
+        let col = avbd_restore_mesh_collider(move prev_pos, move tris, move weld_rep, side, margin)
         if moved && !meshcol_update(mut col, curr_pos, margin) {
             fail err(ErrorKind.InvalidInput, "hair decode: failed to apply mesh collider pose")
         }
@@ -487,7 +510,7 @@ priv fn haircodec_read_mesh_colliders(
     }
 }
 
-/// Decode and strictly validate a v1 checkpoint produced by `haircodec_encode`,
+/// Decode and strictly validate a v1/v2 checkpoint produced by `haircodec_encode`,
 /// rebuilding strand scratch, `MeshCollider` BVHs, and query scratch for
 /// bit-identical resume.
 priv fn haircodec_decode(data: [u8]) -> HairGroomSim fails { Error } {
@@ -501,7 +524,7 @@ priv fn haircodec_decode(data: [u8]) -> HairGroomSim fails { Error } {
     }
     r.off = 8
     let ver = r.read_u32(data)?
-    if ver != HAIRCODEC_VERSION {
+    if ver < HAIRCODEC_BASE_VERSION || ver > HAIRCODEC_VERSION {
         fail err(ErrorKind.InvalidInput, "hair decode: unsupported checkpoint version")
     }
     let sim = groomsim_new()
@@ -519,7 +542,7 @@ priv fn haircodec_decode(data: [u8]) -> HairGroomSim fails { Error } {
     haircodec_read_volume_cal(mut r, data, expected_nodes, mut sim.volume)?
     haircodec_read_colliders(mut r, data, mut sim.colliders)?
     colstep_hair_sync_init(mut sim)
-    haircodec_read_mesh_colliders(mut r, data, mut sim.mesh_colliders, mut sim.mesh_scratch)?
+    haircodec_read_mesh_colliders(mut r, data, mut sim.mesh_colliders, mut sim.mesh_scratch, ver >= HAIRCODEC_VERSION)?
     if r.off != data.len() {
         fail err(ErrorKind.InvalidInput, "hair decode: trailing bytes")
     }
