@@ -174,6 +174,87 @@ priv fn sec_pool4(x: [f64]) -> Vec<f64> {
     out
 }
 
+@budget(max_heap_allocs: 0)
+priv fn sec_floor_div4(x: i64) -> i64 {
+    if x >= 0 { x / 4 } else { -((-x + 3) / 4) }
+}
+
+/// Finds `(best_lag, best_v)` maximizing `sec_xcorr_at(rv, gv, lag)` over `[-max_lag, max_lag]`
+/// for non-negative envelopes, breaking exact ties toward the smallest `lag`.
+///
+/// When `max_lag > 128`, 4-bin sum pooling gives an exact upper bound: for `lag = 4 * cl + d`
+/// (`cl = floor(lag / 4)`, `d in 0..=3`), every product in `sec_xcorr_at(rv, gv, lag)` is a
+/// non-negative term of `cc[cl]` (`d == 0`) or `cc[cl] + cc[cl + 1]` (`d in 1..=3`), so neither
+/// a split peak nor an earlier tie can be pruned.
+priv fn sec_best_xcorr_lag(rv: [f64], gv: [f64], max_lag: i64) -> (i64, f64) {
+    let best_lag: i64 = -max_lag
+    let best_v: f64 = 0.0
+    if max_lag <= 128 {
+        let lag = -max_lag
+        while lag <= max_lag {
+            let v = sec_xcorr_at(rv, gv, lag)
+            if v > best_v { best_v = v; best_lag = lag }
+            lag += 1
+        }
+        return (best_lag, best_v)
+    }
+
+    let rc = sec_pool4(rv)
+    let gc = sec_pool4(gv)
+    let rcv = rc.view_of()
+    let gcv = gc.view_of()
+    let c_lo = sec_floor_div4(-max_lag)
+    let c_hi = sec_floor_div4(max_lag)
+    let cc: Vec<f64> = Vec.filled((c_hi - c_lo + 2).to_u64(), 0.0)
+    let best_c: i64 = c_lo
+    let best_cv: f64 = -1.0
+    let cl = c_lo
+    while cl <= c_hi + 1 {
+        let v = sec_xcorr_at(rcv, gcv, cl)
+        cc[(cl - c_lo).to_u64()] = v
+        if cl <= c_hi && v > best_cv { best_cv = v; best_c = cl }
+        cl += 1
+    }
+
+    // Seed from the strongest coarse block so the upper bound prunes most remaining blocks.
+    let seed_lo = std.num.max<i64>(-max_lag, best_c * 4)
+    let seed_hi = std.num.min<i64>(max_lag, best_c * 4 + 3)
+    let s_lag = seed_lo
+    while s_lag <= seed_hi {
+        let v = sec_xcorr_at(rv, gv, s_lag)
+        if v > best_v || (v == best_v && s_lag < best_lag) { best_v = v; best_lag = s_lag }
+        s_lag += 1
+    }
+
+    // Rounding slack keeps floating-point summation order from pruning a true peak or tie.
+    let slack: f64 = 1.0 + 1.0e-9
+    cl = c_lo
+    while cl <= c_hi {
+        if cl != best_c {
+            let idx = (cl - c_lo).to_u64()
+            let c0 = cc[idx]
+            let raw_ub = c0 + cc[idx + 1]
+            if raw_ub > 0.0 && raw_ub * slack + 1.0e-30 >= best_v {
+                let base = cl * 4
+                if base >= -max_lag && base <= max_lag && c0 > 0.0 && c0 * slack + 1.0e-30 >= best_v {
+                    let v = sec_xcorr_at(rv, gv, base)
+                    if v > best_v || (v == best_v && base < best_lag) { best_v = v; best_lag = base }
+                }
+                let lo = std.num.max<i64>(-max_lag, base + 1)
+                let hi = std.num.min<i64>(max_lag, base + 3)
+                let lag = lo
+                while lag <= hi {
+                    let v = sec_xcorr_at(rv, gv, lag)
+                    if v > best_v || (v == best_v && lag < best_lag) { best_v = v; best_lag = lag }
+                    lag += 1
+                }
+            }
+        }
+        cl += 1
+    }
+    (best_lag, best_v)
+}
+
 /// Estimates the onset-alignment offset in milliseconds between `ref_mono` and `got_mono` using
 /// onset-envelope cross-correlation within `[-max_lag_ms, +max_lag_ms]`. Positive means `got_mono`
 /// arrives later than `ref_mono` (`got[t + offset] ≈ ref[t]`). Returns `0.0` on silence or invalid args.
@@ -185,7 +266,6 @@ pub fn find_onset_offset_ms(ref_mono: [f32], got_mono: [f32], sample_rate: u32, 
     // ~0.5 ms hop (24 samples at 48 kHz) gives sub-millisecond accuracy after parabolic refinement.
     let hop = std.num.max<u64>(1, sr.to_u64() / 2000)
     let bin_ms = (hop.to_f64() * 1000.0) / sr.to_f64()
-    let max_lag = std.num.max<i64>(1, std.f64.floor(max_lag_ms / bin_ms + 0.5).to_i64())
 
     let re = sec_onset_env(ref_mono, hop, sr)
     let ge = sec_onset_env(got_mono, hop, sr)
@@ -198,34 +278,17 @@ pub fn find_onset_offset_ms(ref_mono: [f32], got_mono: [f32], sample_rate: u32, 
     for i in 0..gv.len { eg += gv[i] * gv[i] }
     if !(er > 1.0e-18) || !(eg > 1.0e-18) { return 0.0 }
 
-    let search_lo = -max_lag
-    let search_hi = max_lag
-    if max_lag > 128 {
-        let rc = sec_pool4(rv)
-        let gc = sec_pool4(gv)
-        let rcv = rc.view_of()
-        let gcv = gc.view_of()
-        let c_max = (max_lag + 3) / 4
-        let best_c: i64 = 0
-        let best_cv: f64 = -1.0
-        let cl = -c_max
-        while cl <= c_max {
-            let v = sec_xcorr_at(rcv, gcv, cl)
-            if v > best_cv { best_cv = v; best_c = cl }
-            cl += 1
-        }
-        search_lo = std.num.max<i64>(-max_lag, best_c * 4 - 8)
-        search_hi = std.num.min<i64>(max_lag, best_c * 4 + 8)
+    // Clamp in f64 before converting to i64 so huge max_lag_ms cannot overflow; capping at
+    // max(rv.len, gv.len) preserves parabolic refinement at the outermost overlapping bin.
+    let lag_cap = std.num.max<u64>(rv.len, gv.len)
+    let raw_lag = std.f64.floor(max_lag_ms / bin_ms + 0.5)
+    let max_lag = if raw_lag >= lag_cap.to_f64() {
+        lag_cap.to_i64()
+    } else {
+        std.num.max<i64>(1, raw_lag.to_i64())
     }
 
-    let best_lag: i64 = 0
-    let best_v: f64 = -1.0
-    let lag = search_lo
-    while lag <= search_hi {
-        let v = sec_xcorr_at(rv, gv, lag)
-        if v > best_v { best_v = v; best_lag = lag }
-        lag += 1
-    }
+    let (best_lag, best_v) = sec_best_xcorr_lag(rv, gv, max_lag)
     if !(best_v > 0.0) { return 0.0 }
 
     let delta: f64 = if best_lag > -max_lag && best_lag < max_lag {
@@ -290,4 +353,141 @@ test "audio.sections: find_onset_offset_ms recovers +25 ms and -12 ms shifts wit
     let d_neg = find_onset_offset_ms(ref_m.view_of(), got_neg.view_of(), sr, 100.0)
     assert (d_pos - 25.0).abs() < 1.0
     assert (d_neg - (-12.0)).abs() < 1.0
+}
+
+priv fn sec_test_decoy_pair(shift_bins: u64) -> (Vec<f32>, Vec<f32>) {
+    let hop: u64 = 24 // 0.5 ms at 48 kHz
+    let frames: u64 = 36000 // 1500 bins = 750 ms
+    let ref_m: Vec<f32> = Vec.filled(frames, 0.0)
+    let got_m: Vec<f32> = Vec.filled(frames, 0.0)
+    // Two reference pulses at mod-4 phases 1 and 2 so each sits wholly in one 4-bin pool.
+    // A shift of 4*q + 2 splits both shifted pulses across adjacent coarse bins (0.75/0.25).
+    let b1: u64 = 401
+    let b2: u64 = 802
+    let qd: u64 = (shift_bins - 2) / 4 - 10
+    let d1: u64 = (100 + qd) * 4 + 2
+    let d2: u64 = (200 + qd) * 4 + 1
+    for j in 0..hop {
+        ref_m[b1 * hop + j] = 1.0
+        ref_m[b2 * hop + j] = 1.0
+        got_m[(b1 + shift_bins) * hop + j] = 1.0
+        got_m[(b2 + shift_bins) * hop + j] = 1.0
+        // Slightly jittered decoy 20 ms earlier merges into one 4-bin pool and beats the split peak.
+        got_m[d1 * hop + j] = 0.7
+        got_m[d2 * hop + j] = 0.7
+    }
+    (ref_m, got_m)
+}
+
+priv fn sec_test_exhaustive_offset_ms(ref_mono: [f32], got_mono: [f32], sr: u32, max_lag: i64) -> f64 {
+    let hop = std.num.max<u64>(1, sr.to_u64() / 2000)
+    let bin_ms = (hop.to_f64() * 1000.0) / sr.to_f64()
+    let re = sec_onset_env(ref_mono, hop, sr)
+    let ge = sec_onset_env(got_mono, hop, sr)
+    let rv = re.view_of()
+    let gv = ge.view_of()
+    let er: f64 = 0.0
+    let eg: f64 = 0.0
+    for i in 0..rv.len { er += rv[i] * rv[i] }
+    for i in 0..gv.len { eg += gv[i] * gv[i] }
+    if !(er > 1.0e-18) || !(eg > 1.0e-18) { return 0.0 }
+    let best_lag: i64 = 0
+    let best_v: f64 = -1.0
+    let lag = -max_lag
+    while lag <= max_lag {
+        let v = sec_xcorr_at(rv, gv, lag)
+        if v > best_v { best_v = v; best_lag = lag }
+        lag += 1
+    }
+    if !(best_v > 0.0) { return 0.0 }
+    let delta: f64 = if best_lag > -max_lag && best_lag < max_lag {
+        let a = sec_xcorr_at(rv, gv, best_lag - 1)
+        let c = sec_xcorr_at(rv, gv, best_lag + 1)
+        let denom = a - 2.0 * best_v + c
+        if denom < -1.0e-18 { audio.clamp_f64(0.5 * (a - c) / denom, -0.5, 0.5) } else { 0.0 }
+    } else { 0.0 }
+    (best_lag.to_f64() + delta) * bin_ms
+}
+
+test "audio.sections: find_onset_offset_ms ignores 4-bin pooled decoy at +77 and -77 ms" {
+    let sr = 48000u32
+    let (ref_m, got_m) = sec_test_decoy_pair(154) // +77 ms
+    let d_fwd = find_onset_offset_ms(ref_m.view_of(), got_m.view_of(), sr, 100.0)
+    let d_rev = find_onset_offset_ms(got_m.view_of(), ref_m.view_of(), sr, 100.0)
+    assert (d_fwd - 77.0).abs() < 1.0
+    assert (d_rev - (-77.0)).abs() < 1.0
+    assert d_fwd == sec_test_exhaustive_offset_ms(ref_m.view_of(), got_m.view_of(), sr, 200)
+    assert d_rev == sec_test_exhaustive_offset_ms(got_m.view_of(), ref_m.view_of(), sr, 200)
+}
+
+test "audio.sections: find_onset_offset_ms agrees across 64.0 and 64.5 ms coarse threshold" {
+    let sr = 48000u32
+    let (ref_m, got_m) = sec_test_decoy_pair(98) // +49 ms
+    let d_64 = find_onset_offset_ms(ref_m.view_of(), got_m.view_of(), sr, 64.0)
+    let d_645 = find_onset_offset_ms(ref_m.view_of(), got_m.view_of(), sr, 64.5)
+    assert (d_64 - 49.0).abs() < 1.0
+    assert (d_645 - 49.0).abs() < 1.0
+    assert d_64 == d_645
+}
+
+test "audio.sections: find_onset_offset_ms matches exhaustive search on seeded pulses" {
+    let sr = 48000u32
+    let hop: u64 = 24
+    let lags: [i64; 5] = [128, 129, 130, 131, 250]
+    let state: u64 = 0x1234_5678
+    // Sparse (trial 0..2) and dense (trial 2..4) seeded pulse trains, with unequal lengths.
+    for trial in 0..4 {
+        let r_bins: u64 = 260 + trial * 3
+        let g_bins: u64 = 268 + trial * 5
+        let ref_m: Vec<f32> = Vec.filled(r_bins * hop, 0.0)
+        let got_m: Vec<f32> = Vec.filled(g_bins * hop, 0.0)
+        let density: u64 = if trial < 2 { 6 } else { 35 }
+        for b in 0..r_bins {
+            state = (state * 1664525 + 1013904223) % 4294967296
+            if (state % 100) < density {
+                let amp = (0.2 + 0.8 * ((state / 100) % 1000).to_f64() / 1000.0).to_f32()
+                for j in 0..hop { ref_m[b * hop + j] = amp }
+            }
+        }
+        for b in 0..g_bins {
+            state = (state * 1664525 + 1013904223) % 4294967296
+            if (state % 100) < density {
+                let amp = (0.2 + 0.8 * ((state / 100) % 1000).to_f64() / 1000.0).to_f32()
+                for j in 0..hop { got_m[b * hop + j] = amp }
+            }
+        }
+        for li in 0..5 {
+            let ml = lags[li]
+            let ml_ms = ml.to_f64() * 0.5
+            let got_fwd = find_onset_offset_ms(ref_m.view_of(), got_m.view_of(), sr, ml_ms)
+            let exp_fwd = sec_test_exhaustive_offset_ms(ref_m.view_of(), got_m.view_of(), sr, ml)
+            assert got_fwd == exp_fwd
+            let got_rev = find_onset_offset_ms(got_m.view_of(), ref_m.view_of(), sr, ml_ms)
+            let exp_rev = sec_test_exhaustive_offset_ms(got_m.view_of(), ref_m.view_of(), sr, ml)
+            assert got_rev == exp_rev
+        }
+    }
+}
+
+test "audio.sections: find_onset_offset_ms breaks ties toward smallest lag and clamps huge lag" {
+    // +152 is wholly inside one 4-bin pool (seeded first); -154 splits across two pools
+    // and achieves the exact same fine correlation, so -154 must win.
+    let tie_r: Vec<f64> = Vec.filled(400, 0.0)
+    let tie_g: Vec<f64> = Vec.filled(400, 0.0)
+    tie_r[200] = 0.25; tie_r[201] = 0.5; tie_r[202] = 0.25
+    tie_g[46] = 0.25; tie_g[47] = 0.5; tie_g[48] = 0.25
+    tie_g[352] = 0.25; tie_g[353] = 0.5; tie_g[354] = 0.25
+    let (tie_lag, tie_v) = sec_best_xcorr_lag(tie_r.view_of(), tie_g.view_of(), 200)
+    assert tie_lag == -154
+    assert tie_v == sec_xcorr_at(tie_r.view_of(), tie_g.view_of(), 152)
+
+    // Disjoint onsets beyond max_lag return (-max_lag, 0.0) and 0.0 ms.
+    let (zero_lag, zero_v) = sec_best_xcorr_lag(tie_r.view_of(), tie_g.view_of(), 140)
+    assert zero_lag == -140 && zero_v == 0.0
+
+    // Huge max_lag_ms must clamp cleanly without f64 -> i64 overflow.
+    let sr = 48000u32
+    let (ref_h, got_h) = sec_test_decoy_pair(154)
+    let d_huge = find_onset_offset_ms(ref_h.view_of(), got_h.view_of(), sr, 1.0e30)
+    assert (d_huge - 77.0).abs() < 1.0
 }
