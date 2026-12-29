@@ -117,6 +117,11 @@ static void cv_encode_rgba16_rows(uint8_t *out, const uint8_t *base, NSUInteger 
     }
 }
 
+// Reused across synchronous RGBA16 readbacks under bs_cv_mu; strictly capped at 8 MiB.
+// cv_negative_locked stays uncached because canvas_mac.m has no close export and a
+// full-frame RGBA32F shutter buffer is 32 MiB at 1080p (127 MiB at 4K).
+static id<MTLBuffer> g_rgba16_stage = nil;
+
 static bool cv_read_rgba16_locked(uint8_t *out, uint64_t len, uint32_t w, uint32_t h) {
     char *err = bs_cv_err;
     const size_t cap = sizeof(bs_cv_err);
@@ -151,8 +156,17 @@ static bool cv_read_rgba16_locked(uint8_t *out, uint64_t len, uint32_t w, uint32
     const NSUInteger max_stage_bytes = 8u * 1024u * 1024u;
     const NSUInteger fit_rows = max_stage_bytes / stride;
     const uint32_t chunk_rows = fit_rows == 0u ? 1u : (fit_rows < (NSUInteger)h ? (uint32_t)fit_rows : h);
-    id<MTLBuffer> stage = [bs_metal_device() newBufferWithLength:stride * (NSUInteger)chunk_rows
-                                                         options:MTLResourceStorageModeShared];
+    const NSUInteger stage_bytes = stride * (NSUInteger)chunk_rows;
+    id<MTLDevice> dev = bs_metal_device();
+    id<MTLBuffer> stage = nil;
+    if (dev && stage_bytes <= max_stage_bytes) {
+        // bs_shared_buf_ensure allocates exact length (no doubling) and clears on OOM,
+        // but does not check device identity.
+        if (g_rgba16_stage && g_rgba16_stage.device != dev) g_rgba16_stage = nil;
+        if (bs_shared_buf_ensure(&g_rgba16_stage, (uint64_t)stage_bytes)) stage = g_rgba16_stage;
+    } else if (dev) {
+        stage = [dev newBufferWithLength:stage_bytes options:MTLResourceStorageModeShared];
+    }
     if (!stage) {
         bs_cv_fail("cannot allocate 16-bit float canvas readback");
         return false;
