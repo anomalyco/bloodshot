@@ -24,7 +24,7 @@ Every pillar is validated before playback and sampled deterministically as a pur
 ## 2. Ten Authoring Rules
 
 1. **One lifecycle; effects at the edges.**
-   - *Live `0.1.x`:* Build `Scene<Rig>` and launch via `run_cli`, `run_scene_cli`, or `run_parametric_cli` inside `provide { bloodshot.FilmHost }`. Never touch `std.sys.Fs` or `write_wav_i16` in `draw`. Films with synthesized audio still write their mastered WAV via `write_wav_i16` before `run_scene_cli` to populate `Scene.audio` (see `src/examples/flagship/copper_relay.blood`).
+   - *Live `0.1.x`:* Build `Scene<Rig>` and launch via `run_cli`, `run_scene_cli`, or `run_parametric_cli` inside `provide { bloodshot.FilmHost }`. Never touch `std.sys.Fs` or `write_wav_i16` in `draw`. Films with synthesized audio still write their mastered WAV via `write_wav_i16` before `run_scene_cli` to populate `Scene.audio`, guarded by `FilmCli.uses_audio()` so silent commands skip synthesis (see `src/examples/flagship/copper_relay.blood`).
    - *Target `0.2`:* `Film.run` builds a pure `Film<P>` from `Assets` descriptors (including `AudioSource.Mix`); `Host` loads, deduplicates, caches, and bounces audio so `build` performs zero I/O.
 2. **Total, infallible `draw`.**
    - *Live `0.1.x`:* `Painter.draw(rig: Self, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>)` never fails, carries cross-frame state, or reads wall-clock/unseeded RNG. Validate invariants at build time (`fails { Error }`); run pre-render QA with `bloodshot.verify`.
@@ -65,9 +65,9 @@ Every pillar is validated before playback and sampled deterministically as a pur
 
 | Gate | Status | What it enforces |
 |---|---|---|
-| `blood-lint.json` | Live (default CI) | `{"lexicon": true, "allow": [], "affine": ["bloodshot.Coupled", "bloodshot.Hooked"]}` (`affine` skips `unmarked_copy` on those two types). `0` warnings, `0` `advice`, and `0` errors except `unwired_export` up to `unwired_cap = 1555` (`scripts/lib/checks.sh`). |
+| `blood-lint.json` | Live (default CI) | `{"lexicon": true, "allow": [], "affine": ["bloodshot.Coupled", "bloodshot.Hooked"]}` (`affine` skips `unmarked_copy` on those two types). `0` warnings, `0` `advice`, and `0` errors except `unwired_export` up to `unwired_cap` in `scripts/lib/checks.sh`. |
 | `tools/lexicon.blood --check` | Live (default CI) | Rules 1–10: `banned_suffix` (`Opts`, `Cfg`, `Ctx`, `Ctrl`, `Err`, `Problem`, `Mgr`, `Manager`, `Helper`, `Util`, `Info`, `Bank`, `V2`–`V4`), `none_variant`, `leaked_test_pub`, `trailing_semi`, `folder_breadth` (`src/` only, `≤ 25` non-test `.blood` files), `same_name_file` (`src/` only, no `foo/foo.blood`), `misnamed_test` (no `*_tests_*.blood`), `banned_codename` (`MotionHost`, `MotionCli`, `MotionVerdict`, `Aether`, `Bisque`, `Kite`, `Marrow`), `pub_fn_budget` (no `@budget(...)` on `pub fn`; `709 → 0`), `default_const` (no `pub`/`priv`/bare `const DEFAULT_*`). |
-| `tools/lexicon.blood --strict` | Opt-in (not in default CI) | Adds `deep_nesting` (indent `> 32`), `file_prefix` (2–4 letter `priv fn` prefixes appearing `≥ 3` times per file, plus `*3D` `pub` type suffixes), and exact `V3`. |
+| `tools/lexicon.blood --strict` | Opt-in (not in default CI) | Adds `deep_nesting` (indent `≥ 32`, max 31 leading spaces), `file_prefix` (2–4 letter `priv fn` prefixes appearing `≥ 3` times per file, plus `*3D` `pub` type suffixes), and exact `V3`. |
 | `./scripts/bloodshot dag` | Live (default CI) | 5-batch DAG `core < scene < verify < host < leaf`, tests included. |
 | `./scripts/bloodshot static` | Live (no compiler / `pkg/`) | Examples layout, `ARCHITECTURE.md` batch-docs parity, file-size budgets (incl. `scripts/**/*.sh` `≤ 750` lines), native `c_sources`/export parity, and hygiene guards. |
 | Pure-Blood gate | Live (default CI) | Rejects foreign scripting files, shebangs, and inline scripts across `src/`, `tools/`, `scripts/`, and `.github/workflows/`. |

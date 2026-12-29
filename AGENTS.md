@@ -35,7 +35,7 @@ Layout: the engine (`src/` minus `src/examples/`), native platform hosts (`src/m
   in `src/package.blood`; macOS Obj-C compiles under `-std=c23 -fobjc-arc -Wall -Wextra -Werror`
   and exports only `bloodshot_*` symbols.
 - **Lint is clean.** `blood-lint.json` is `{"lexicon": true, "allow": [], "affine": ["bloodshot.Coupled", "bloodshot.Hooked"]}` — 0 warnings and 0
-  `advice`; only `unwired_export` (up to `unwired_cap = 1555` in `scripts/lib/checks.sh`) is allowed. Every `catch`
+  `advice`; only `unwired_export` (up to `unwired_cap` in `scripts/lib/checks.sh`) is allowed. Every `catch`
   names and reports or re-fails the expected error; duplicate owners with `.clone()` or hand them
   over with `move`.
 - **Tests are hermetic.** Write generated fixtures under `target/`. `target/`, `pkg/`, and
@@ -71,7 +71,7 @@ Bloodshot follows [Blood's normative style guide](https://github.com/anomalyco/b
 - **Modern Blood syntax.** Explicit `pub`/`priv` on every item and field; `let` (never `let mut`); no trailing `;`; `.len()`; leading-dot variants (`.Some(x)`); `key: value` attributes; `..base` updates; brace closures (`{ x => ... }`) and `A -> B` borrowed callbacks vs `fn(A) -> B` code pointers; prefer scoped trailing-brace closures over new manual `begin`/`end` pairs (in `0.1.x`, call live `Stage.layer_begin`/`layer_end` and `Stage.bleed_begin`/`bleed_end`; scoped `s.layer(t) { mut l => ... }` is planned for `0.2`); `@derive(Copy)` strictly `≤ 64` B; `@budget(...)` only on `priv` test helpers, never on `pub fn` (default-enforced by `pub_fn_budget`, `709 → 0`).
 - **No file-scope prefixes.** Never write 2–4 letter `priv fn` prefixes (`proj_`, `perf_`, `wc_`, `vu_`) on new code. In Blood `0.0.23`, `priv fn Type.method` is file-local, so share cross-file internal helpers inside the parent `namespace` as clearly named free `priv fn`s (or `pub fn Type.method` on a `priv` type), or move standalone sub-APIs to their owning child namespace.
 - **Folder breadth & nesting.** The studio folder hierarchy is live under `src/` (currently max **20** non-test `.blood` files per folder; 0 folders > 20). Aim for **~15** non-test `.blood` files per folder; **hard cap 25** enforced on `src/` (warn > 20). Max nesting depth **3** under `src/` (e.g. `src/sim/fluid/`). Never add `util/`, `misc/`, `helpers/`, `common/`, or `foo/foo.blood`. Every test file ends in plural `*_tests.blood` (never `*_tests_*.blood`) and exports **zero** `pub` items.
-- **CI enforcement (live and enforced).** `blood-lint.json` is `{"lexicon": true, "allow": [], "affine": ["bloodshot.Coupled", "bloodshot.Hooked"]}` (0 warnings and 0 `advice` beyond `unwired_export`, capped at `1555`), `tools/lexicon.blood --check` enforces banned suffixes, retired `pub` codenames (`banned_codename`), `.None` variants, zero `pub` test exports, trailing semicolons, plural `*_tests.blood` naming, zero `@budget(...)` on `pub fn` (`pub_fn_budget`), and (in `src/`) no `foo/foo.blood` and the `≤ 25` folder-breadth cap (with `--strict` adding `deep_nesting` — down to `2` from `147`, `file_prefix` incl. `*3D`, and exact `V3`), `./scripts/bloodshot dag` enforces the 5-batch DAG, and the pure-Blood gate above rejects foreign scripts. See [docs/GLOSSARY.md](docs/GLOSSARY.md#7-ci-lint-gate-specification).
+- **CI enforcement (live and enforced).** `blood-lint.json` is `{"lexicon": true, "allow": [], "affine": ["bloodshot.Coupled", "bloodshot.Hooked"]}` (0 warnings and 0 `advice` beyond `unwired_export`, capped by `unwired_cap` in `scripts/lib/checks.sh`), `tools/lexicon.blood --check` enforces banned suffixes, retired `pub` codenames (`banned_codename`), `.None` variants, zero `pub` test exports, trailing semicolons, plural `*_tests.blood` naming, zero `@budget(...)` on `pub fn` (`pub_fn_budget`), no `DEFAULT_*` constants (`default_const`), and (in `src/`) no `foo/foo.blood` and the `≤ 25` folder-breadth cap (with `--strict` adding `deep_nesting` — down to `2` from `147`, `file_prefix` incl. `*3D`, and exact `V3`), `./scripts/bloodshot dag` enforces the 5-batch DAG, and the pure-Blood gate above rejects foreign scripts. See [docs/GLOSSARY.md](docs/GLOSSARY.md#7-ci-lint-gate-specification).
 
 ## Making or changing a film
 
@@ -81,7 +81,7 @@ Bloodshot follows [Blood's normative style guide](https://github.com/anomalyco/b
 2. Run `./scripts/bloodshot verify <film>` until it prints `CLEAN`. Fix the scene, not the thresholds.
 3. Inspect `./scripts/bloodshot beats <film>` or `strip <film>` beside your reference before rendering.
    To render selected shuttered frames in one bake, run `./target/<film> --stills <dir> --at f0,f12,...`
-   (writes `<dir>/fN.png`; optional `--json`, `--views`, `--negative`).
+   (writes `<dir>/fN.png`; optional `--json`, `--views`, `--negative`, `--resume`, `--loop`).
 4. Run `./scripts/bloodshot render <film>` for 1080p60 only once stills match; check motion and sound.
 
 ## Cinema craft

@@ -30,8 +30,8 @@ any frame across machines in any order and get the same pixels and audio.
   fibers, physical cameras (depth of field and shutter motion blur), AgX/OCIO film-stock
   grading, and optional Open Image Denoise.
 - **Simulation & FX.** Fluids, splashes, shallow water and wet films, fire and smoke plumes,
-  fracture, hair grooming, procedural trees and foliage, particles, electrical arcs, and
-  character rigging with lip-sync visemes.
+  cloth, soft and rigid bodies, fracture, hair grooming and dynamics, procedural trees and
+  foliage, particles, electrical arcs, and character rigging with lip-sync visemes.
 - **2D motion & compositing.** Kinetic typography, isolated layers, masks, mattes,
   planar and point tracking, custom GPU shaders, and linear EXR plates.
 - **Editing & delivery.** Multi-track timeline and `project` CLI with cuts, speed ramps,
@@ -97,7 +97,7 @@ Then run:
 ./target/celadon --still target/cup.png --at f57
 ```
 
-This builds [Celadon](src/examples/flagship/celadon.blood) — a 160-line 3D path-traced
+This builds [Celadon](src/examples/flagship/celadon.blood) — a 193-line 3D path-traced
 study of a turned ceramic cup with depth of field, live `--set` parameters, and GLB
 export — and renders a single 1080p frame to `target/cup.png`. Run
 `./scripts/bloodshot render celadon` for the full 2-second 1080p60 film, or

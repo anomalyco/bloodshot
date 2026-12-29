@@ -37,11 +37,11 @@ core  <  scene  <  verify  <  host  <  leaf
 | | `src/scene/`, `src/scene/assembly/`, `src/scene/camera/` | `Scene3D` and ABI packets, lighting/daylight/IES, budgets, `bloodshot.shot` 3D assembly DSL, and 3D cameras |
 | | `src/character/rig/`, `src/character/solve/`, `src/character/motion/`, `src/character/mesh/`, `src/character/eval/` | 2D/3D rigs, visemes, skeletal solvers, locomotion/dynamics, skinning/BVH, and evaluation benchmarks |
 | | `src/sim/fracture/`, `src/sim/pyro/`, `src/sim/organic/`, `src/stage/layer/` | Fracture/glass-chip, plume/cryo/ember/discharge, and groom/growth geometry/descriptors (referenced by `src/scene/`), plus plain-data `LayerTransform`/`LAYER_MAX`/`LensCard` specs |
-| `scene` | `src/sim/`, `src/sim/fluid/`, `src/sim/impact/`, `src/sim/liquid/`, `src/sim/waves/`, `src/sim/mpm/`, `src/sim/river/`, `src/sim/sand/`, `src/sim/particles/`, `src/sim/rigid/`, `src/sim/deform/`, `src/sim/xpbd/`, `src/sim/avbd/`, `src/sim/contact/`, `src/sim/hair/`, `src/sim/solid/` | Cloth/terrain/sand slopes/surface marks, fluid/wet-film, splash-impact crown, narrow-band APIC 3D liquid, FFT ocean/iWave/rivulets, unified MLS-MPM (sand/snow/mud/elastic), river/watershed, stateless particles and dust billows, rigid-body/vehicle, plastic-yield crumple, unified small-steps XPBD (cloth/softbody/rod), and coupled CPU AVBD cloth solvers |
+| `scene` | `src/sim/`, `src/sim/fluid/`, `src/sim/impact/`, `src/sim/liquid/`, `src/sim/waves/`, `src/sim/mpm/`, `src/sim/river/`, `src/sim/sand/`, `src/sim/particles/`, `src/sim/rigid/`, `src/sim/deform/`, `src/sim/xpbd/`, `src/sim/avbd/`, `src/sim/contact/`, `src/sim/hair/`, `src/sim/solid/` | Cloth/terrain/sand slopes/surface marks, fluid/wet-film, splash-impact crown, narrow-band APIC 3D liquid, FFT ocean/iWave/rivulets, unified MLS-MPM (sand/snow/mud/elastic), river/watershed, stateless particles and dust billows, rigid-body/vehicle, plastic-yield crumple, unified small-steps XPBD (cloth/softbody/rod), coupled CPU AVBD cloth (`AvbdWorld`), shared exact-predicate/BVH/CCD contact and mesh colliders, implicit Cosserat hair (`HairWorld`), and Cartesian FCM soft-body (`SolidWorld`) solvers |
 | | `src/stage/`, `src/stage/camera/`, `src/stage/text/`, `src/stage/shape/` | `Stage`, `Scene`, frame evaluation, 2.5D `CameraRig`/`LensPose`, typography and metrics, and vector shapes |
 | | `src/stage/effects/`, `src/stage/transitions/`, `src/stage/kit/`, `src/stage/comp/`, `src/stage/tracking/` | Layer effects, transitions/impulses, screen-life kit (including `audio_draw`), compositions, and CPU tracking |
 | | `src/audio/`, `src/edit/` | WAV/BS.1770-4 facade (`pkg/audio`), `SampleKit`, `MixGraph`, `Ensemble`, analysis, and NLE edit sequences |
-| `verify` | `src/verify/`, `src/verify/measure/`, `src/verify/picture/`, `src/verify/audio/`, `src/verify/scene/` | Picture/temporal rules, reference comparison and AOV metrics, flash/flicker/seam QA, audio QA, and 3D clearance/fluid gates |
+| `verify` | `src/verify/`, `src/verify/measure/`, `src/verify/picture/`, `src/verify/audio/`, `src/verify/scene/` | Picture/temporal rules, reference comparison and AOV metrics, flash/flicker/seam QA, audio QA, and 3D clearance, simulation QA (`SimQaReport`), and fluid gates |
 | `host` | `src/host/ffi/`, `src/host/capture/`, `src/host/encode/`, `src/host/io/`, `src/host/viewer/`, `src/host/worker/` | `Host` FFI, capture/shutter loop, streaming encoders, asset/audio/EXR/PBR-cache I/O, interactive preview/viewer, and viewer worker/IPC |
 | | `src/host/commands/`, `src/host/measure/`, `src/host/image/`, `src/host/qa/`, `src/host/character/`, `src/host/tracking/`, `src/host/tests/` | Film CLI/params, measure/probe, image/flash-limit, and QA CLIs, performance and tracking hosts, and host/GPU/path-tracer tests |
 | | `src/project/doc/`, `src/project/schema/`, `src/project/ops/`, `src/project/render/`, `src/project/media/`, `src/project/plate/` | Project documents/JSON/manifests, schema contract, edit ops, render/pack/scopes, media/loudness, and stream-plate/EXR |
@@ -140,11 +140,12 @@ Encoder                                   AVAssetWriter (H.264, HEVC, ProRes 444
   pass also exposes a standalone BGRA8 entry point for GPU tests. `canvas_mac.m` retains each
   submitted command buffer, waits at the pass boundary, and rejects reads while pending so a UI
   flush timeout can never return the previous frame.
-- **Deep project canvas.** `CanvasSpec.deep` (`canvas_film_mac.m`, enabled for JSON projects)
-  keeps linear RGBA16F through layers, groups, adjustments, and the shutter, then rounds once
-  with sub-code noise into `BsOutput`: 10-bit 4:2:0 (HEVC), 8-bit 4:2:0 (H.264), 16-bit 4:4:4:4
-  (ProRes), or BGRA8 (stills, previews, FFmpeg). Films keep the 8-bit canvas because MacroLens
-  and CinemaGrade target it; a deep canvas refuses them.
+- **Deep float canvas.** `CanvasSpec.deep` (`canvas_film_mac.m`, enabled for JSON projects and
+  opt-in for films) keeps linear RGBA16F through layers, groups, adjustments, `MacroLens`, the
+  shutter, and `CinemaGrade`, then rounds once with sub-code noise into `BsOutput`: 10-bit 4:2:0
+  (HEVC), 8-bit 4:2:0 (H.264), 16-bit 4:4:4:4 (ProRes), or BGRA8 (previews, FFmpeg); `--still`,
+  single-view `--stills`, and full-frame `1x` `--crop` write 16-bit straight-alpha sRGB RGBA PNGs
+  (failing closed on readback error).
 - **Linear light and fast paths.** Beams, layer blurs, bokeh, shutter, and bloom add in linear
   light before sRGB encoding. A frame with no stamp, layer, lens, or grade is one copy;
   `CinemaGrade.none()` skips the pass; a pre-comp layer with no visible ink is never flushed.
@@ -202,12 +203,18 @@ Encoder                                   AVAssetWriter (H.264, HEVC, ProRes 444
   flags, order, and hashes on the same backend and inputs. Read clocks separately: the compiler
   block reports reuse or Blood `load`/`build` profiles, `elapsed_ms` times proof development, and
   `--stills DIR --at ... --json` reports reader open, per-picture read (eval, GPU, readback, EXR)
-  and PNG write, plus `outside_reader_ms` (scene prep, start, exit).
+  and PNG write, plus `outside_reader_ms` (scene prep, start, exit). On macOS, multi-frame 8-bit
+  `--stills` PNG batches encode in parallel through a bounded GCD queue (`src/mac/image_png_mac.m`,
+  up to 4 workers and 64 MiB in flight, atomic temp-and-rename). `--stills --resume` clears a
+  sibling `.resume.json` when `--crop`, `--strip`, or `--session` writes a matching
+  `f<digits>.{png,exr}` (including ASCII case variants on case-insensitive volumes).
 - **Still hints and incremental takes.** `FilmCli.still_frames(fps, duration_ns)` returns
   ordered picks (with duplicates) for native-rate `--stills`, exact `--still`, or
   `--match-render`; `last_still` gives the largest pick for causal simulations. Subframes,
   changed cadences, verify, and export take the full path, and neither hint includes neighbor
-  shutter taps or retimed clocks. `FilmParams.take_frame` is a coverage hint (never a physics
+  shutter taps or retimed clocks. `FilmCli.uses_audio()` reports whether a request reads or writes
+  audio (true for bare `--lint` and `--audio-out`, false for silent still/crop/layout/probe runs)
+  so films can skip temp WAV synthesis. `FilmParams.take_frame` is a coverage hint (never a physics
   control) so a live take can lazily extend independent meshes during record/reuse while `draw`
   sees only immutable mesh IDs; causal surfaces still advance in order, and batch runs release
   their solver before opening the reader.
@@ -271,12 +278,21 @@ Encoder                                   AVAssetWriter (H.264, HEVC, ProRes 444
 - **Geometry and assets.** Build `Scene.geometry` once (`Y` up; a panel spans one unit in XY; see
   `skills/bloodshot/examples/celadon.blood`). `Geometry3D.add` returns a `MeshId` (storage, not
   an actor) for primitives or `Mesh3D.obj(text)?` (convex faces, optional per-corner UVs and
-  normals). `Geometry3D.image` packs RGBA8 into an immutable bank; `Map3D` is a 1-based ID with
-  per-axis wrap modes (albedo/emission sRGB; tangent normals, roughness, metalness, masks
-  linear). `Geometry3D.glb(bytes)` loads local meshes/materials; `glb_scene(bytes)` and
-  `gltf_scene(json, uri, bin)` compose parent transforms, preserve node/primitive indices, share
-  storage across identical accessor sets, and stage each referenced PNG/JPEG buffer view once
-  (`TEXCOORD_0`, ImageIO decode at upload, `OPAQUE` only; transmission is separate). `COLOR_0`
+  normals); `Geometry3D.mesh(id)` unpacks a banked triangle mesh back into an owned `Mesh3D`
+  (pose 0 for two-pose meshes, omitting trailing `Paint3D`). `Geometry3D.image` packs RGBA8 into
+  an immutable bank; `Map3D` is a 1-based ID with per-axis wrap modes (albedo/emission sRGB;
+  tangent normals, roughness, metalness, masks linear). `Geometry3D.glb(bytes)` loads local
+  meshes/materials; `glb_scene(bytes)`, `gltf_scene(json, uri, bin)`, and
+  `gltf_scene_files(json, files)` (`GltfFile`, multiple buffers, inline `data:` base64 URIs, and
+  percent-decoded relative URIs with no I/O) compose parent transforms, preserve node/primitive
+  indices, share storage across identical accessor sets, ignore unknown 4-byte-aligned trailing
+  GLB chunks, and stage each referenced PNG/JPEG once (`load_gltf_file(mut g, path)` in
+  `src/host/viewer/viewer_glb.blood` reads `.glb`/`.gltf` and confines external files to the
+  `.gltf` parent directory). Import reads `TEXCOORD_0` (with `KHR_texture_transform`),
+  `alphaMode` `OPAQUE`/`MASK`/`BLEND` (extracting `baseColorTexture.a` and packed PNG
+  `clearcoatRoughnessTexture.g` into cached linear `R16Unorm` maps), `transmission_roughness`
+  (from `roughnessFactor` when `transmissionFactor > 0`), and `KHR_materials_dispersion`
+  (`abbe = 20 / d`). `COLOR_0`
   is a linear tint; optional `_GENERATED` is float `VEC3` (defaults to `POSITION`). G/B multiply
   roughness/metalness; normal scale adjusts XY for UV conversion. `painted_mesh` and
   `painted_shutter_mesh` attach per-vertex `Paint3D` (linear `tint` + rest-domain 3D `source`;
@@ -350,12 +366,15 @@ Encoder                                   AVAssetWriter (H.264, HEVC, ProRes 444
   subtracts the affine endpoint trend, and corrects the exponential with a sampled-pivot
   U-statistic (first two orders share three pivots; higher products use independent combs; short
   thin-air rays use fewer taps and weighted roulette sharing order per stratum, never rotations).
-  Uniform media use Beer directly. Corona emission keeps clipped asinh quadrature;
+  Uniform media use Beer directly. The post-denoise half-resolution `Air3D` scatter pass uses
+  bounded `[0, 1]` stratified transmittance and drops non-finite or negative RGB strata, while
+  multi-spp transport and chart measurements stay unbiased. Corona emission keeps clipped asinh quadrature;
   `Corona3D.extinction` opts into attenuation along the visible column and photosphere rays.
 - **Reconstruction and temporal shots.** `pathtrace_resolve_mac.m` filters demodulated diffuse
   and glossy light separately and restores albedo once (`denoise_passes` 0–6, default 0; `phi_n`,
   `phi_z`; stopped at instance/material ID seams; glossy taps bounded by a GGX cone at the
-  secondary hit), then composites photons and half-res air.
+  secondary hit), then composites photons and half-res air. Primary `Plume3D` transmittance
+  smoothly blends denoiser guide albedo, normal, and depth across both surface hits and sky misses.
   `Trace3D.temporal = .Some(Temporal3D { frame })` uses one spatial pass plus up to 12 prior
   exposures (absolute pose frame including holds; keep draw order stable).
   `src/host/ffi/history3d.blood` walks back to a cut or reset; `pathtrace_history_mac.m` caches raw
@@ -494,17 +513,18 @@ Defects are caught at the cheapest layer that can see them:
 2. **Load and type-check** the workspace (`blood load .`, `blood check src/`, and `blood check tools/`).
 3. **Batch docs parity:** every `src/package.blood` batch entry is named in this file.
 4. **DAG:** zero backward edges across batches, tests included.
-5. **Lint & lexicon:** `blood-lint.json` enforces `{"lexicon": true, "allow": [], "affine": ["bloodshot.Coupled", "bloodshot.Hooked"]}` (0 warnings,
-   0 `advice`; only `unwired_export` up to `unwired_cap = 1572` is allowed), and
-   `tools/lexicon.blood --check` enforces banned suffixes, retired `pub` codenames (`banned_codename`),
+5. **Lint:** `blood-lint.json` enforces `{"lexicon": true, "allow": [], "affine": ["bloodshot.Coupled", "bloodshot.Hooked"]}` (0 warnings,
+   0 `advice`; only `unwired_export` up to `unwired_cap` in `scripts/lib/checks.sh` is allowed).
+6. **Zero Python:** `tools/python_files.blood` rejects any Python file, Python shebang, or inline
+   Python in `src/`, `tools/`, `scripts/`, and `.github/workflows/` (0 Python files in the repo).
+7. **Lexicon:** `tools/lexicon.blood --check` enforces banned suffixes, retired `pub` codenames (`banned_codename`),
    `.None` variants, zero `pub` items in `*_tests.blood`, trailing semicolons, plural test-file naming,
+   zero `@budget(...)` on `pub fn` (`pub_fn_budget`), no `DEFAULT_*` constants (`default_const`),
    and (in `src/`) no `foo/foo.blood` and the studio folder-breadth cap (`≤ 25` non-test `.blood` files per folder; `src/` max is 20).
-6. **File sizes and hygiene:** engine and `tools/` `.blood` files under 750 non-test lines and 800 total;
+8. **File sizes and hygiene:** engine and `tools/` `.blood` files under 750 non-test lines and 800 total;
    every `.c`, `.m`, and `.h` in `src/mac/`, `src/linux/`, `src/win/`, `src/gpu/`, top-level `src/*.h`, and non-vendor `tools/` at most 750
    lines; every non-vendor `src/**/*.inc`, `tools/**/*.inc`, and `scripts/**/*.sh` at most 750 lines; every `src/mac/*.m` and non-vendor
    `src/{linux,win,gpu}/**/*.c` listed in `c_sources` (macOS Obj-C compiled with warnings fatal and
    `BLOODSHOT_EXPORT` matching macOS externs 1:1); plus shader/traversal hygiene guards.
-7. **Zero Python:** `tools/python_files.blood` rejects any Python file, Python shebang, or inline
-   Python in `src/`, `tools/`, `scripts/`, and `.github/workflows/` (0 Python files in the repo).
-8. **Tests:** every Blood `test` block under `src/` and `tools/`, plus standalone tool checks
+9. **Tests:** every Blood `test` block under `src/` and `tools/`, plus standalone tool checks
    (`tools/frames`, `tools/shot`, `tools/transport`, and on non-Windows `tools/farm` and `tools/linux_stamps_routes`).
