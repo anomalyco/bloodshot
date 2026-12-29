@@ -1,0 +1,353 @@
+/// Opt-in garment-panel sewing seams, breakable vertex-to-vertex tethers and
+/// bilateral struts, and force-based sequential seam ripping for `AvbdWorld`.
+///
+/// The `C^1` Huber pull-force cap and its quadratic secant majorizer
+/// (`stiff = max_force / z`), the PSD-projected bilateral strut Hessian
+/// (`across = max(0, f / l)`), and single-most-overloaded sequential seam
+/// ripping (Rots 2001 sequentially linear analysis) are adapted from
+/// `cloth/src/part.h` and `cloth/src/solver.cpp` in `voyager-so/physika`
+/// (commit `8afe8689`, dual-licensed MIT OR Apache-2.0; MIT elected,
+/// Copyright (c) 2026 Nullframe, Inc.).
+///
+/// Worlds with no stitches take an immediate no-op path with zero heap
+/// allocations and remain bit-identical to unstitched worlds. All quantities
+/// use SI units (m, kg, s, N).
+namespace bloodshot
+
+priv const AVBDSEAM_MAX_REST_LEN: f32 = 1.0e3
+priv const AVBDSEAM_MAX_STIFFNESS: f32 = 1.0e8
+priv const AVBDSEAM_MAX_FORCE: f32 = 1.0e8
+priv const AVBDSEAM_MIN_LEN: f64 = 1.0e-15
+
+/// Declarative descriptor for a vertex-to-vertex sewing stitch, tension-only
+/// tether, or bilateral strut in `AvbdWorld` (20 bytes, `Copy`).
+@derive(Copy)
+pub struct AvbdStitchSpec {
+    /// Target distance between endpoints (m). `0.0` pulls two vertices together
+    /// as a sewing seam; `> 0.0` acts as a tether or strut. Sanitized to `[0, 1e3]`.
+    pub rest_len: f32 = 0.0
+    /// Axial spring stiffness `k` (N/m). Sanitized to `[0, 1e8]`.
+    pub stiffness: f32 = 500.0
+    /// Optional `C^1` Huber pull-force cap (N) while cinching across a wide
+    /// initial gap (`0.0` = uncapped). Prevents launching distant flat panels
+    /// on the first frame. Sanitized to `[0, 1e8]`.
+    pub max_force: f32 = 0.0
+    /// Tensile break threshold (N; `<= 0.0` = unbreakable). Sanitized to `[0, 1e8]`.
+    pub break_force: f32 = 0.0
+    /// `false` = tension-only stitch or tether (active only when
+    /// `|x_b - x_a| > rest_len`); `true` = bilateral strut resisting both
+    /// tension and compression.
+    pub two_way: bool = false
+}
+
+/// Persistent stitch record with intrusive per-vertex adjacency links
+/// (`<= 64` bytes, `Copy`).
+@derive(Copy)
+priv struct AvbdStitch {
+    priv a: u32
+    priv b: u32
+    priv spec: AvbdStitchSpec
+    priv next_a: Option<u32>
+    priv next_b: Option<u32>
+    priv broken: bool
+}
+
+/// Clamp and sanitize user-supplied stitch parameters so every field is finite,
+/// non-negative, and within solver bounds.
+@inline
+priv fn avbdseam_sanitize_spec(spec: AvbdStitchSpec) -> AvbdStitchSpec {
+    let rest_len = if std.f32.is_finite(spec.rest_len) && spec.rest_len > 0.0 {
+        std.f32.min(spec.rest_len, AVBDSEAM_MAX_REST_LEN)
+    } else {
+        0.0
+    }
+    let stiffness = if std.f32.is_finite(spec.stiffness) && spec.stiffness > 0.0 {
+        std.f32.min(spec.stiffness, AVBDSEAM_MAX_STIFFNESS)
+    } else {
+        0.0
+    }
+    let max_force = if std.f32.is_finite(spec.max_force) && spec.max_force > 0.0 {
+        std.f32.min(spec.max_force, AVBDSEAM_MAX_FORCE)
+    } else {
+        0.0
+    }
+    let break_force = if std.f32.is_finite(spec.break_force) && spec.break_force > 0.0 {
+        std.f32.min(spec.break_force, AVBDSEAM_MAX_FORCE)
+    } else {
+        0.0
+    }
+    AvbdStitchSpec { rest_len, stiffness, max_force, break_force, two_way: spec.two_way }
+}
+
+/// True when a decoded `AvbdStitchSpec` lies within sanitized bounds.
+@inline
+priv fn avbdseam_spec_valid(spec: AvbdStitchSpec) -> bool {
+    std.f32.is_finite(spec.rest_len)
+        && spec.rest_len >= 0.0
+        && spec.rest_len <= AVBDSEAM_MAX_REST_LEN
+        && std.f32.is_finite(spec.stiffness)
+        && spec.stiffness >= 0.0
+        && spec.stiffness <= AVBDSEAM_MAX_STIFFNESS
+        && std.f32.is_finite(spec.max_force)
+        && spec.max_force >= 0.0
+        && spec.max_force <= AVBDSEAM_MAX_FORCE
+        && std.f32.is_finite(spec.break_force)
+        && spec.break_force >= 0.0
+        && spec.break_force <= AVBDSEAM_MAX_FORCE
+}
+
+/// Append a validated stitch and prepend it to both endpoints' intrusive
+/// adjacency lists in `O(1)` amortized time.
+priv fn avbdseam_link(
+    mut w: AvbdWorld, a: u32, b: u32, spec: AvbdStitchSpec, broken: bool,
+) -> u32 {
+    let np = w.pos.len()
+    if w.stitch_head.len() < np {
+        w.stitch_head.reserve(np - w.stitch_head.len())
+        while w.stitch_head.len() < np {
+            w.stitch_head.push(.None)
+        }
+    }
+    let ia = a.to_u64()
+    let ib = b.to_u64()
+    let id = w.stitches.len().to_u32()
+    let next_a = w.stitch_head[ia]
+    let next_b = w.stitch_head[ib]
+    w.stitches.push(AvbdStitch { a, b, spec, next_a, next_b, broken })
+    w.stitch_head[ia] = .Some(id)
+    w.stitch_head[ib] = .Some(id)
+    id
+}
+
+/// Attach a sewing stitch, tension-only tether, or bilateral strut between
+/// distinct vertices `a` and `b` and return its stitch ID.
+///
+/// Fails with `ErrorKind.InvalidInput` when `a == b`, either vertex index is
+/// out of range, or the stitch table has reached its checkpoint limit.
+/// Non-finite or out-of-range fields in `spec` are sanitized deterministically.
+pub fn AvbdWorld.push_stitch(
+    mut w: AvbdWorld, a: u32, b: u32, spec: AvbdStitchSpec,
+) -> u32 fails { Error } {
+    let np = w.pos.len()
+    if a == b {
+        fail err(ErrorKind.InvalidInput, "avbd stitch: endpoints must be distinct")
+    }
+    if a.to_u64() >= np || b.to_u64() >= np {
+        fail err(ErrorKind.InvalidInput, "avbd stitch: vertex index out of range")
+    }
+    if w.stitches.len() >= AVBD_STATE_MAX_ITEMS {
+        fail err(ErrorKind.InvalidInput, "avbd stitch: stitch count limit reached")
+    }
+    avbdseam_link(mut w, a, b, avbdseam_sanitize_spec(spec), false)
+}
+
+/// Update the parameters of an existing stitch (for animating `rest_len`
+/// cinching, `stiffness`, `max_force`, or `break_force`). Out-of-range IDs are
+/// ignored, and an already-broken stitch is never resurrected.
+pub fn AvbdWorld.set_stitch(mut w: AvbdWorld, id: u32, spec: AvbdStitchSpec) {
+    let idx = id.to_u64()
+    if idx >= w.stitches.len() { return }
+    w.stitches[idx].spec = avbdseam_sanitize_spec(spec)
+}
+
+/// Return `true` when stitch `id` has broken or `id` is out of range.
+pub fn AvbdWorld.stitch_broken(w: AvbdWorld, id: u32) -> bool {
+    let idx = id.to_u64()
+    if idx >= w.stitches.len() { return true }
+    w.stitches[idx].broken
+}
+
+/// True when vertices `i` and `j` share an intact close stitch whose `rest_len`
+/// does not exceed `radius[i] + radius[j]`, preventing OGC self-contact from
+/// fighting a closed or closing sewing seam.
+@inline
+priv fn avbdseam_pair_sewn(w: AvbdWorld, i: u64, j: u64) -> bool {
+    let nh = w.stitch_head.len()
+    if i >= nh || j >= nh { return false }
+    let iu = i.to_u32()
+    let ju = j.to_u32()
+    let sep = w.radius[i] + w.radius[j]
+    let cur = w.stitch_head[i]
+    loop {
+        let .Some(sid) = cur else { break }
+        let st = w.stitches[sid.to_u64()]
+        let is_a = st.a == iu
+        let other = if is_a { st.b } else { st.a }
+        cur = if is_a { st.next_a } else { st.next_b }
+        if !st.broken && other == ju && st.spec.rest_len.to_f64() <= sep {
+            return true
+        }
+    }
+    false
+}
+
+/// Accumulate one intact stitch's exact `C^1` energy gradient and PSD `3x3`
+/// diagonal Hessian block for endpoint `pi` paired with `pj`.
+@inline
+priv fn avbdseam_accum_one(
+    spec: AvbdStitchSpec, pi: space3d.Vec3, pj: space3d.Vec3,
+    mut grad: space3d.Vec3, mut hess: Sym3d,
+) {
+    let k = spec.stiffness.to_f64()
+    if !(k > 0.0) { return }
+    let dv = pi.sub(pj)
+    let l2 = f64vec_len2(dv)
+    if !dv.finite() || !std.f64.is_finite(l2) { return }
+    let l = std.f64.sqrt(l2)
+    let r = spec.rest_len.to_f64()
+    let f_max = spec.max_force.to_f64()
+
+    // Zero-rest-length sewing seam: E = 0.5 * k * |dv|^2 (and Huber above
+    // `f_max / k`), completely free of any 0/0 singularity at `pi == pj`.
+    if !(r > 0.0) {
+        if !(f_max > 0.0) || k * l <= f_max {
+            grad = f64vec_add_scaled(grad, dv, k)
+            sym3d_add_diag(mut hess, k)
+            return
+        }
+        if !(l > AVBDSEAM_MIN_LEN) { return }
+        let sec = f_max / l
+        grad = f64vec_add_scaled(grad, dv, sec)
+        sym3d_add_diag(mut hess, sec)
+        return
+    }
+
+    if !(l > AVBDSEAM_MIN_LEN) { return }
+    let z = l - r
+    if z <= 0.0 && !spec.two_way { return }
+    let (f, stiff) = if z > 0.0 && f_max > 0.0 && k * z > f_max {
+        // Exact quadratic majorizer of the Huber tail anchored at `z = 0`.
+        (f_max, f_max / z)
+    } else {
+        (k * z, k)
+    }
+    let inv_l = 1.0 / l
+    let u = dv.scaled(inv_l)
+    // Drop the negative transverse eigenvalue `f / l` under compression so the
+    // 3x3 block stays strictly positive semidefinite.
+    let across = if f > 0.0 { f * inv_l } else { 0.0 }
+    grad = f64vec_add_scaled(grad, u, f)
+    if across > 0.0 { sym3d_add_diag(mut hess, across) }
+    sym3d_add_outer(mut hess, u, stiff - across)
+}
+
+/// Accumulate all intact stitches incident on vertex `i` in `O(degree)` time
+/// with zero heap allocations.
+@inline
+priv fn avbdseam_accum_vertex(
+    w: AvbdWorld, i: u64, mut grad: space3d.Vec3, mut hess: Sym3d,
+) {
+    if i >= w.stitch_head.len() { return }
+    let iu = i.to_u32()
+    let pi = w.pos[i]
+    let cur = w.stitch_head[i]
+    loop {
+        let .Some(sid) = cur else { break }
+        let st = w.stitches[sid.to_u64()]
+        let is_a = st.a == iu
+        let other = if is_a { st.b } else { st.a }
+        cur = if is_a { st.next_a } else { st.next_b }
+        if !st.broken {
+            avbdseam_accum_one(st.spec, pi, w.pos[other.to_u64()], mut grad, mut hess)
+        }
+    }
+}
+
+/// Current tensile force (N, `>= 0`) carried by stitch `st` at `w.pos`.
+@inline
+priv fn avbdseam_tensile_force(w: AvbdWorld, st: AvbdStitch) -> f64 {
+    let k = st.spec.stiffness.to_f64()
+    if st.broken || !(k > 0.0) { return 0.0 }
+    let l = f64vec_len(w.pos[st.b.to_u64()].sub(w.pos[st.a.to_u64()]))
+    if !std.f64.is_finite(l) { return 0.0 }
+    let z = l - st.spec.rest_len.to_f64()
+    if !(z > 0.0) { return 0.0 }
+    let f_raw = k * z
+    let f_max = st.spec.max_force.to_f64()
+    if f_max > 0.0 && f_raw > f_max { f_max } else { f_raw }
+}
+
+/// Break at most one intact stitch per substep: the one with the highest
+/// overload ratio `f_t / break_force > 1`, breaking ties deterministically on
+/// the lowest stitch ID. Resets BDF2 history on both endpoints so the snap
+/// falls back to BDF1 without ringing. Returns `1` if a stitch broke, else `0`.
+priv fn avbdseam_rip_substep(mut w: AvbdWorld) -> u32 {
+    let best_idx: Option<u64> = .None
+    let best_ratio: f64 = 1.0
+    for si in 0..w.stitches.len() {
+        let st = w.stitches[si]
+        if st.broken || !(st.spec.break_force > 0.0) { continue }
+        let bf = st.spec.break_force.to_f64()
+        let f_t = avbdseam_tensile_force(w, st)
+        if !(f_t > bf) { continue }
+        let ratio = f_t / bf
+        if std.f64.is_finite(ratio) && ratio > best_ratio {
+            best_ratio = ratio
+            best_idx = .Some(si)
+        }
+    }
+    let .Some(bi) = best_idx else { return 0u32 }
+    w.stitches[bi].broken = true
+    let st = w.stitches[bi]
+    reset_bdf2_vertex(mut w, st.a.to_u64())
+    reset_bdf2_vertex(mut w, st.b.to_u64())
+    1u32
+}
+
+/// Propagate grounding (and, when `include_quiet`, coupled-island rest
+/// eligibility) across intact inter-body stitches to a fixed point with zero
+/// heap allocations.
+priv fn avbdseam_propagate_islands(w: AvbdWorld, mut sc: AvbdScratch, include_quiet: bool) {
+    let nb = w.bodies.len()
+    if nb < 2 || w.stitches.is_empty() { return }
+    for _ in 0..nb {
+        let changed = false
+        for si in 0..w.stitches.len() {
+            let st = w.stitches[si]
+            if st.broken || !(st.spec.stiffness > 0.0) { continue }
+            let ba = w.vert_body[st.a.to_u64()].to_u64()
+            let bb = w.vert_body[st.b.to_u64()].to_u64()
+            if ba == bb { continue }
+            if sc.body_touched[ba] != sc.body_touched[bb] {
+                sc.body_touched[ba] = true; sc.body_touched[bb] = true; changed = true
+            }
+            if include_quiet && sc.body_quiet[ba] != sc.body_quiet[bb] {
+                sc.body_quiet[ba] = false; sc.body_quiet[bb] = false; changed = true
+            }
+            if include_quiet && sc.body_snap[ba] != sc.body_snap[bb] {
+                sc.body_snap[ba] = false; sc.body_snap[bb] = false; changed = true
+            }
+        }
+        if !changed { break }
+    }
+}
+
+/// Append the v8 stitch section (`8 + 26 * n` bytes) to an AVBD checkpoint.
+priv fn avbdseam_encode(w: AvbdWorld, mut b: std.bytes.Bytes) {
+    b.push_u64_le(w.stitches.len())
+    for si in 0..w.stitches.len() {
+        let st = w.stitches[si]
+        b.push_u32_le(st.a)
+        b.push_u32_le(st.b)
+        encode_f32_le(mut b, st.spec.rest_len)
+        encode_f32_le(mut b, st.spec.stiffness)
+        encode_f32_le(mut b, st.spec.max_force)
+        encode_f32_le(mut b, st.spec.break_force)
+        encode_bool_u8(mut b, st.spec.two_way)
+        encode_bool_u8(mut b, st.broken)
+    }
+}
+
+/// Validate and append one decoded v8 stitch record, preserving insertion
+/// order in the per-vertex adjacency lists for bit-exact resume.
+priv fn avbdseam_push_decoded(
+    mut w: AvbdWorld, np: u64, a: u32, b: u32, spec: AvbdStitchSpec, broken: bool,
+) fails { Error } {
+    if a == b || a.to_u64() >= np || b.to_u64() >= np {
+        fail err(ErrorKind.Io, "avbd decode: invalid stitch endpoints")
+    }
+    if !avbdseam_spec_valid(spec) {
+        fail err(ErrorKind.Io, "avbd decode: invalid stitch spec")
+    }
+    let _ = avbdseam_link(mut w, a, b, spec, broken)
+}
