@@ -18,7 +18,7 @@ static bool all_finite(const float *p,size_t n) {
 }
 static bool paint_valid(const float *paint,uint32_t n) {
   for (uint32_t j=0;j<n;j++) {
-    const float *p=paint+8*j;
+    const float *p=paint+8ull*j;
     if (!(p[0]>=0.f && p[0]<=1.f && p[1]>=0.f && p[1]<=1.f && p[2]>=0.f && p[2]<=1.f)) return false;
     if (!(p[6]>=-1.f && p[6]<=1.f && bs_paint_word7_valid(p[7]))) return false;
   }
@@ -33,6 +33,7 @@ static void clear(Bank *b) {
   free(b->indices);
   free(b->meshes);
 }
+#include "dyn_patch.h"
 static const char *geometry(Bank *b,Input in,const Patch *pose) {
   if (!in.v || !in.i || !in.s || !in.nv || !in.ni || !in.ns || in.nv%8 || in.ns%4 ||
       in.nv>UINT32_MAX || in.ni>UINT32_MAX || in.ns>UINT32_MAX)
@@ -41,34 +42,53 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
   const uint32_t *s=in.s;
   uint64_t cut=8ull*s[ns-4];
   if (cut>=nv) return "invalid Scene3D final mesh";
-  const float *tail=pose ? pose->data : in.v+cut;
-  bool disjoint=8ull*bank_vertices(s[ns-3])==nv-cut;
-  if (pose) {
-    if ((s[ns-3]&(MotionBit|PaintBit|GroomBit)) || !tail || last!=pose->mesh ||
-        pose->n!=nv-cut || !disjoint)
-      return "sampled pose must replace the entire final mesh";
-    if (pose->n>8ull*BS_DYN_MESH_MAX_VERTS || s[ns-1]>BS_DYN_MESH_MAX_INDICES)
-      return "sampled pose exceeds vertex or triangle limit";
-  }
-  bool same=b->nv==nv && b->ni==ni && b->ns==ns && !memcmp(b->spans,s,4ull*ns) &&
-            !memcmp(b->indices,in.i,4ull*ni) && !memcmp(b->vertices,in.v,4*cut);
-  if (disjoint) for (size_t k=0;k<ns-4;k+=4) {
-    uint64_t count=bank_vertices(s[k+1]);
-    if (s[k]+count>cut/8) disjoint=false;
-  }
-  if (pose && !disjoint) return "overlapping Scene3D sampled mesh";
-  if (same && !memcmp(b->vertices+cut,tail,4*(nv-cut))) return NULL;
-  if ((!same && !all_finite(in.v,cut)) || !all_finite(tail,nv-cut)) return "non-finite Scene3D vertex";
-  if (same && disjoint && !(s[ns-3]&GroomBit)) {
-    if ((s[ns-3]&PaintBit) && !paint_valid(tail+8*pose_vertices(s[ns-3]),s[ns-3]&CountMask))
-      return "Scene3D paint outside [0,1]";
-    Mesh m={.span=b->meshes[last].span};
-    if (!pt_mesh(&m,tail,in.i)) return "cannot rebuild Scene3D pose";
-    pt_free_tree(&b->meshes[last].tree);
-    b->meshes[last]=m;
-    memcpy(b->vertices+cut,tail,4*(nv-cut));
-    b->version++;
-    return NULL;
+  bool multi=pose && pose->mesh==PatchMultiTag;
+  PatchRec recs[BS_DYN_MESH_MAX_PER_FRAME];
+  uint32_t nrec=0;
+  const float *tail=NULL;
+  if (multi) {
+    if (8ull*bank_vertices(s[ns-3])>nv-cut) return "invalid Scene3D final mesh";
+    const char *perr=parse_multi_patch(pose,s,ns,nv,recs,&nrec);
+    if (perr) return perr;
+    bool contiguous=false;
+    if ((perr=multi_patch_layout(s,ns,nv,recs,nrec,&contiguous))) return perr;
+    bool same_layout=b->meshes && b->nv==nv && b->ni==ni && b->ns==ns &&
+                     !memcmp(b->spans,s,4ull*ns) && !memcmp(b->indices,in.i,4ull*ni);
+    if (same_layout && contiguous) {
+      bool handled=false;
+      perr=update_multi_in_place(b,in,recs,nrec,&handled);
+      if (perr || handled) return perr;
+    }
+  } else {
+    tail=pose ? pose->data : in.v+cut;
+    bool disjoint=8ull*bank_vertices(s[ns-3])==nv-cut;
+    if (pose) {
+      if ((s[ns-3]&(MotionBit|PaintBit|GroomBit)) || !tail || last!=pose->mesh ||
+          pose->n!=nv-cut || !disjoint)
+        return "sampled pose must replace the entire final mesh";
+      if (pose->n>8ull*BS_DYN_MESH_MAX_VERTS || s[ns-1]>BS_DYN_MESH_MAX_INDICES)
+        return "sampled pose exceeds vertex or triangle limit";
+    }
+    bool same=b->nv==nv && b->ni==ni && b->ns==ns && !memcmp(b->spans,s,4ull*ns) &&
+              !memcmp(b->indices,in.i,4ull*ni) && !memcmp(b->vertices,in.v,4*cut);
+    if (disjoint) for (size_t k=0;k<ns-4;k+=4) {
+      uint64_t count=bank_vertices(s[k+1]);
+      if (s[k]+count>cut/8) disjoint=false;
+    }
+    if (pose && !disjoint) return "overlapping Scene3D sampled mesh";
+    if (same && !memcmp(b->vertices+cut,tail,4*(nv-cut))) return NULL;
+    if ((!same && !all_finite(in.v,cut)) || !all_finite(tail,nv-cut)) return "non-finite Scene3D vertex";
+    if (same && disjoint && !(s[ns-3]&GroomBit)) {
+      if ((s[ns-3]&PaintBit) && !paint_valid(tail+8*pose_vertices(s[ns-3]),s[ns-3]&CountMask))
+        return "Scene3D paint outside [0,1]";
+      Mesh m={.span=b->meshes[last].span};
+      if (!pt_mesh(&m,tail,in.i)) return "cannot rebuild Scene3D pose";
+      pt_free_tree(&b->meshes[last].tree);
+      b->meshes[last]=m;
+      memcpy(b->vertices+cut,tail,4*(nv-cut));
+      b->version++;
+      return NULL;
+    }
   }
   Bank next={.nv=nv,.packed_nv=nv,.ni=ni,.ns=ns,.version=b->version+1,.prefix=b->version+1};
   next.vertices=malloc(nv*4ull);
@@ -76,8 +96,15 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
   next.spans=malloc(ns*4ull);
   next.meshes=calloc(ns/4,sizeof(Mesh));
   if (!next.vertices || !next.indices || !next.spans || !next.meshes) goto oom;
-  memcpy(next.vertices,in.v,4*cut);
-  memcpy(next.vertices+cut,tail,4*(nv-cut));
+  if (multi) {
+    memcpy(next.vertices,in.v,nv*4ull);
+    for (uint32_t r=0;r<nrec;r++)
+      memcpy(next.vertices+8ull*s[4ull*recs[r].mesh],recs[r].data,4ull*recs[r].words);
+    if (!all_finite(next.vertices,nv)) { clear(&next); return "non-finite Scene3D vertex"; }
+  } else {
+    memcpy(next.vertices,in.v,4*cut);
+    memcpy(next.vertices+cut,tail,4*(nv-cut));
+  }
   memcpy(next.indices,in.i,ni*4ull);
   memcpy(next.spans,in.s,ns*4ull);
   for (size_t k=0;k<ns;k+=4) {
@@ -164,7 +191,9 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
   unsigned stride=in.np/records;
   if (in.np%records || stride<CameraWords+DrawWords || (stride-CameraWords)%DrawWords)
     return "inconsistent Scene3D exposure sizes";
-  if (pose && (p[BS_CAM_HISTORY_COUNT] || p[BS_CAM_CLOSE_TAN_HALF_FOV] || p[BS_CAM_HISTORY_EXTRA]))
+  bool multi_pose=pose && pose->mesh==PatchMultiTag;
+  if (pose && (pose->mesh==PatchWindowTag || p[BS_CAM_HISTORY_COUNT] || p[BS_CAM_HISTORY_EXTRA] ||
+               (!multi_pose && p[BS_CAM_CLOSE_TAN_HALF_FOV])))
     return "sampled mesh needs a single spatial pose";
   const char *err=geometry(&s->bank,in,pose);
   if (err) return err;
@@ -187,7 +216,7 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
         if (c[BS_CAM_HISTORY_COUNT] || c[BS_CAM_DI_CANDIDATES] || p[BS_CAM_HISTORY_EXTRA])
           return "grooms require spatial paths without guide reuse";
       }
-      if (pose && q[BS_DRAW_MOTION_SLOT]) return "cannot combine sampled and moving poses";
+      if (pose && !multi_pose && q[BS_DRAW_MOTION_SLOT]) return "cannot combine sampled and moving poses";
       Material m;
       memcpy(&m,q,sizeof m);
       Material mv=m;
