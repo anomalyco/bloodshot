@@ -23,6 +23,7 @@ uint64_t bs_linux_error(const char *);
 #include <cairo/cairo.h>
 #include <libexif/exif-data.h>
 #include <math.h>
+#include "jpeg_read.h"
 
 static uint64_t store(uint8_t *pixels, uint32_t w, uint32_t h, uint64_t *meta) {
   for (unsigned i = 0; i < 64; i++) {
@@ -90,23 +91,35 @@ uint64_t bloodshot_image_open_slice(const uint8_t *path, uint64_t len,
   }
   size_t size = st.st_size;
   uint8_t *data = malloc(size);
-  unsigned turn =
-      data && fread(data, 1, size, file) == size ? orientation(data, size) : 0;
+  const bool read_ok = data && fread(data, 1, size, file) == size;
   fclose(file);
   png_image im = {.version = PNG_IMAGE_VERSION};
   uint8_t *pixels = NULL, *rot = NULL;
-  if (!turn || turn > 8 || !png_image_begin_read_from_memory(&im, data, size))
-    goto bad;
-  im.format = PNG_FORMAT_RGBA;
-  // Treat untagged 16-bit PNGs (no sRGB/gAMA chunk) as sRGB, matching macOS
-  // ImageIO and Windows WIC; explicit sRGB and gAMA chunks stay respected.
-  im.flags |= PNG_IMAGE_FLAG_16BIT_sRGB;
-  unsigned w = im.width, h = im.height;
-  if (!w || !h || (uint64_t)w * h > 33554432)
-    goto bad;
-  pixels = malloc(4ull * w * h);
-  if (!pixels || !png_image_finish_read(&im, NULL, pixels, 0, NULL))
-    goto bad;
+  unsigned w = 0, h = 0, turn = 0;
+  const bool is_jpeg = read_ok && bs_is_jpeg(data, size);
+  if (is_jpeg) {
+    turn = bs_jpeg_orientation(data, size);
+    if (!turn || turn > 8)
+      goto bad;
+    pixels = bs_jpeg_decode_rgba(data, size, 33554432u, &w, &h);
+    if (!pixels)
+      goto bad;
+  } else {
+    turn = read_ok ? orientation(data, size) : 0;
+    if (!turn || turn > 8 || !png_image_begin_read_from_memory(&im, data, size))
+      goto bad;
+    im.format = PNG_FORMAT_RGBA;
+    // Treat untagged 16-bit PNGs (no sRGB/gAMA chunk) as sRGB, matching macOS
+    // ImageIO and Windows WIC; explicit sRGB and gAMA chunks stay respected.
+    im.flags |= PNG_IMAGE_FLAG_16BIT_sRGB;
+    w = im.width;
+    h = im.height;
+    if (!w || !h || (uint64_t)w * h > 33554432)
+      goto bad;
+    pixels = malloc(4ull * w * h);
+    if (!pixels || !png_image_finish_read(&im, NULL, pixels, 0, NULL))
+      goto bad;
+  }
   if (turn != 1) {
     rot = malloc(4ull * w * h);
     if (!rot)
@@ -129,7 +142,8 @@ uint64_t bloodshot_image_open_slice(const uint8_t *path, uint64_t len,
 bad:
   bs_err_set(error, sizeof error,
              im.message[0] ? im.message
-                           : "invalid, truncated or oversized PNG");
+             : is_jpeg     ? "invalid, truncated or oversized JPEG"
+                           : "invalid, truncated or oversized PNG or JPEG");
   free(data);
   free(pixels);
   png_image_free(&im);

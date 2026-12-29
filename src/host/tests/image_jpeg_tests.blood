@@ -1,0 +1,283 @@
+/// Hermetic regression tests for JPEG decoding through `decode_image_rgba` and its CLI callers
+/// (`image probe`/`crop`/`grid`, `sheet --in`, `qa --frames`, and `project still` uploads).
+namespace bloodshot
+
+// 16x8 1-component baseline grayscale JPEG (SOF0, left 8x8 = 32, right 8x8 = 224).
+priv const JPEG_GRAY_16X8_B64: str =
+    "/9j/4AAQSkZJRgABAQAAAAAAAAD/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAALCAAIABABAREA/8QAFQABAQAAAAAAAAAAAAAAAAAACgv/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAA/AB/rAD//2Q=="
+
+// 16x8 4:4:4 progressive JPEG (SOF2, left 8x8 = red, right 8x8 = blue).
+priv const JPEG_PROGRESSIVE_16X8_B64: str =
+    "/9j/4AAQSkZJRgABAQAAAAAAAAD/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/2wBDAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wgARCAAIABADAREAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACP/EABYBAQEBAAAAAAAAAAAAAAAAAAoICf/aAAwDAQACEAMQAAABF8p7+ENVBr//xAAUEAEAAAAAAAAAAAAAAAAAAAAQ/9oACAEBAAEFAj//xAAUEQEAAAAAAAAAAAAAAAAAAAAQ/9oACAEDAQE/AT//xAAUEQEAAAAAAAAAAAAAAAAAAAAQ/9oACAECAQE/AT//xAAUEAEAAAAAAAAAAAAAAAAAAAAQ/9oACAEBAAY/Aj//xAAUEAEAAAAAAAAAAAAAAAAAAAAQ/9oACAEBAAE/IT//2gAMAwEAAgADAAAAEAP/xAAUEQEAAAAAAAAAAAAAAAAAAAAQ/9oACAEDAQE/ED//xAAUEQEAAAAAAAAAAAAAAAAAAAAQ/9oACAECAQE/ED//xAAUEAEAAAAAAAAAAAAAAAAAAAAQ/9oACAEBAAE/ED//2Q=="
+
+priv fn decode_base64_fixture(encoded: str) -> Vec<u8> fails { std.Malformed } {
+    let raw = std.buf.new<u8>()
+    let n = std.enc.base64_decode(encoded, std.enc.Base64.Standard, mut raw)?
+    let out: Vec<u8> = Vec.with_capacity(n)
+    out.push_bytes(std.buf.slice<u8>(raw, 0, n))
+    out
+}
+
+priv fn splice_jpeg_exif_orientation(jpeg: [u8], orientation: u8) -> Vec<u8> {
+    // APP1 segment: FF E1, length 0x0022 (34), "Exif\0\0", big-endian TIFF IFD0 with tag 0x0112.
+    let app1: [u8; 36] = [
+        0xFFu8, 0xE1u8, 0x00u8, 0x22u8,
+        0x45u8, 0x78u8, 0x69u8, 0x66u8, 0x00u8, 0x00u8,
+        0x4Du8, 0x4Du8, 0x00u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8, 0x08u8,
+        0x00u8, 0x01u8,
+        0x01u8, 0x12u8, 0x00u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x00u8, orientation, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let out: Vec<u8> = Vec.with_capacity(jpeg.len() + 36u64)
+    out.push_bytes(jpeg[0..2])
+    out.push_bytes(app1)
+    out.push_bytes(jpeg[2..jpeg.len()])
+    out
+}
+
+priv fn assert_pixel_near(img: DecodedImage, x: u64, y: u64, r: i32, g: i32, b: i32, tol: i32) {
+    let off = (y * img.width.to_u64() + x) * 4u64
+    let pr = img.rgba[off].to_i32()
+    let pg = img.rgba[off + 1u64].to_i32()
+    let pb = img.rgba[off + 2u64].to_i32()
+    let pa = img.rgba[off + 3u64]
+    assert (pr - r).abs() <= tol
+    assert (pg - g).abs() <= tol
+    assert (pb - b).abs() <= tol
+    assert pa == 255u8
+}
+
+priv fn assert_all_opaque(img: DecodedImage) {
+    let count = img.width.to_u64() * img.height.to_u64()
+    assert img.rgba.len() == count * 4u64
+    for i in 0..count {
+        assert img.rgba[i * 4u64 + 3u64] == 255u8
+    }
+}
+
+priv fn assert_decode_rejected(path: str) needs { Host } {
+    let rejected = try {
+        let _ = decode_image_rgba(path)?
+        false
+    } catch {
+        Error { kind, .. } => kind == ErrorKind.Io
+    }
+    assert rejected
+}
+
+priv fn write_color_patch_raw_rgb(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // 7 vertical 16x16 patches (112x16 total, aligned to 16x16 4:2:0 MCUs):
+    // black, dark gray (32), light gray (224), white, red, green, blue.
+    // Checking 32 and 224 alongside 0 and 255 catches both washed-out and crushed range bugs.
+    let width = 112u64
+    let height = 16u64
+    let raw: Vec<u8> = Vec.with_capacity(width * height * 3u64)
+    for _ in 0..height {
+        for x in 0..width {
+            let patch = x / 16u64
+            let (r, g, b) = if patch == 0u64 {
+                (0u8, 0u8, 0u8)
+            } else if patch == 1u64 {
+                (32u8, 32u8, 32u8)
+            } else if patch == 2u64 {
+                (224u8, 224u8, 224u8)
+            } else if patch == 3u64 {
+                (255u8, 255u8, 255u8)
+            } else if patch == 4u64 {
+                (255u8, 0u8, 0u8)
+            } else if patch == 5u64 {
+                (0u8, 255u8, 0u8)
+            } else {
+                (0u8, 0u8, 255u8)
+            }
+            raw.push(r)
+            raw.push(g)
+            raw.push(b)
+        }
+    }
+    std.sys.Fs.write(path, raw)?
+}
+
+priv fn encode_patch_jpeg(raw_path: str, pix_fmt: str, out_path: str)
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let vf = "scale=in_range=pc:out_range=pc:out_color_matrix=bt601,format=$pix_fmt"
+    assert run_ffmpeg_ok([
+        "-nostdin", "-y", "-v", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "112x16",
+        "-i", raw_path.clone(),
+        "-frames:v", "1",
+        "-vf", vf,
+        "-q:v", "1",
+        "-f", "image2", "-c:v", "mjpeg",
+        out_path.clone(),
+    ])?
+}
+
+test "media: decode_image_rgba decodes grayscale, progressive, and EXIF-oriented JPEGs and rejects bad inputs" {
+    provide { std.sys.SystemFs, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("media-jpeg")
+        let root = "target/media-jpeg-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let gray_bytes = decode_base64_fixture(JPEG_GRAY_16X8_B64)?
+        let gray_path = "$root/gray.jpg"
+        std.sys.Fs.write(gray_path, gray_bytes)?
+        let gray = decode_image_rgba(gray_path)?
+        assert gray.width == 16u32 && gray.height == 8u32
+        assert_all_opaque(gray)
+        if std.os.target_os() == 0u8 {
+            assert_pixel_near(gray, 2u64, 4u64, 32, 32, 32, 2)
+            assert_pixel_near(gray, 12u64, 4u64, 224, 224, 224, 2)
+        } else {
+            assert gray.rgba[0] == gray.rgba[1] && gray.rgba[1] == gray.rgba[2]
+            assert gray.rgba[0] < 80u8
+            let right_off = (4u64 * 16u64 + 12u64) * 4u64
+            assert gray.rgba[right_off] > 180u8
+        }
+
+        let prog_bytes = decode_base64_fixture(JPEG_PROGRESSIVE_16X8_B64)?
+        let prog_path = "$root/prog.jpg"
+        std.sys.Fs.write(prog_path, prog_bytes)?
+        let prog = decode_image_rgba(prog_path)?
+        assert prog.width == 16u32 && prog.height == 8u32
+        assert_all_opaque(prog)
+        assert_pixel_near(prog, 2u64, 4u64, 255, 0, 0, 6)
+        assert_pixel_near(prog, 12u64, 4u64, 0, 0, 255, 6)
+
+        // EXIF orientation 6 rotates 16x8 (red left, blue right) 90 deg CW to 8x16 (red top, blue bottom).
+        let rot_bytes = splice_jpeg_exif_orientation(prog_bytes.view_of(), 6u8)
+        let rot_path = "$root/rot6.jpg"
+        std.sys.Fs.write(rot_path, rot_bytes)?
+        let rot = decode_image_rgba(rot_path)?
+        assert rot.width == 8u32 && rot.height == 16u32
+        assert_all_opaque(rot)
+        assert_pixel_near(rot, 4u64, 2u64, 255, 0, 0, 6)
+        assert_pixel_near(rot, 4u64, 12u64, 0, 0, 255, 6)
+
+        // Missing EOI (truncated by 2 bytes) and half-truncated JPEG fail cleanly.
+        let no_eoi = prog_bytes.clone()
+        no_eoi.truncate(prog_bytes.len() - 2u64)
+        let no_eoi_path = "$root/no_eoi.jpg"
+        std.sys.Fs.write(no_eoi_path, no_eoi)?
+        assert_decode_rejected(no_eoi_path)
+
+        let half = prog_bytes.clone()
+        half.truncate(prog_bytes.len() / 2u64)
+        let half_path = "$root/half.jpg"
+        std.sys.Fs.write(half_path, half)?
+        assert_decode_rejected(half_path)
+
+        // Empty SOI+EOI without any scan and arbitrary non-image bytes fail cleanly.
+        let empty_path = "$root/empty.jpg"
+        std.sys.Fs.write(empty_path, [0xFFu8, 0xD8u8, 0xFFu8, 0xD9u8])?
+        assert_decode_rejected(empty_path)
+
+        let garbage_path = "$root/garbage.jpg"
+        std.sys.Fs.write(garbage_path, [0x6Eu8, 0x6Fu8, 0x74u8, 0x20u8, 0x61u8, 0x6Eu8, 0x20u8, 0x69u8, 0x6Du8, 0x61u8, 0x67u8, 0x65u8])?
+        assert_decode_rejected(garbage_path)
+
+        if std.os.target_os() == 0u8 {
+            // Out-of-range EXIF orientation is rejected just like PNG in src/linux/image.c.
+            let bad_orient = splice_jpeg_exif_orientation(prog_bytes.view_of(), 9u8)
+            let bad_orient_path = "$root/bad_orient.jpg"
+            std.sys.Fs.write(bad_orient_path, bad_orient)?
+            assert_decode_rejected(bad_orient_path)
+        }
+    }
+}
+
+test "media: Linux decodes full-range BT.601 4:2:0, 4:2:2, and 4:4:4 JPEGs and rejects truncated scans" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("media-jpeg-yuv")
+        let root = "target/media-jpeg-yuv-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let raw_path = "$root/patches.rgb"
+        write_color_patch_raw_rgb(raw_path)?
+
+        let fmts: [str; 3] = ["yuvj420p", "yuvj422p", "yuvj444p"]
+        for i in 0..3 {
+            let fmt = fmts[i]
+            let jpg_path = "$root/patches_${fmt}.jpg"
+            encode_patch_jpeg(raw_path, fmt, jpg_path)?
+            let img = decode_image_rgba(jpg_path)?
+            assert img.width == 112u32 && img.height == 16u32
+            assert_all_opaque(img)
+            assert_pixel_near(img, 8u64, 8u64, 0, 0, 0, 4)
+            assert_pixel_near(img, 24u64, 8u64, 32, 32, 32, 5)
+            assert_pixel_near(img, 40u64, 8u64, 224, 224, 224, 5)
+            assert_pixel_near(img, 56u64, 8u64, 255, 255, 255, 4)
+            assert_pixel_near(img, 72u64, 8u64, 255, 0, 0, 8)
+            assert_pixel_near(img, 88u64, 8u64, 0, 255, 0, 8)
+            assert_pixel_near(img, 104u64, 8u64, 0, 0, 255, 8)
+
+        }
+
+        // Truncated baseline scan with a forged trailing EOI marker must still be rejected.
+        let src_bytes = std.sys.Fs.read("$root/patches_yuvj420p.jpg")?
+        let corrupt = src_bytes.clone()
+        corrupt.truncate(src_bytes.len() - 40u64)
+        corrupt.push(0xFFu8)
+        corrupt.push(0xD9u8)
+        let corrupt_path = "$root/corrupt_eoi.jpg"
+        std.sys.Fs.write(corrupt_path, corrupt)?
+        assert_decode_rejected(corrupt_path)
+    }
+}
+
+test "image/sheet/qa: CLI commands accept JPEG inputs" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("cli-jpeg")
+        let root = "target/cli-jpeg-${pid}-${nonce}"
+        let frames = "$root/frames"
+        std.sys.Fs.make_dir_all(frames)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let prog_bytes = decode_base64_fixture(JPEG_PROGRESSIVE_16X8_B64)?
+        let f0 = "$frames/01.jpg"
+        let f1 = "$frames/02.jpeg"
+        std.sys.Fs.write(f0, prog_bytes)?
+        std.sys.Fs.write(f1, prog_bytes)?
+
+        // `image probe`
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_image_subcommand(["probe", f0.clone(), "--json"], 0)? == 0u8
+        let probe_out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let probe_json = std.json.decode<std.json.Value>(probe_out)?
+        assert probe_json is std.json.Value.Object { .. }
+
+        // `image crop`
+        let crop_out = "$root/crop.png"
+        assert run_image_subcommand(["crop", f0.clone(), "--rect", "0,0,8,8", "--out", crop_out.clone()], 0)? == 0u8
+        let cropped = load_rgb_image(crop_out)?
+        assert cropped.width == 8u32 && cropped.height == 8u32
+        assert cropped.rgb[0] >= 249u8 && cropped.rgb[1] <= 6u8 && cropped.rgb[2] <= 6u8
+
+        // `image grid`
+        let grid_out = "$root/grid.png"
+        assert run_image_subcommand(["grid", f0.clone(), "--step", "4", "--major", "8", "--out", grid_out.clone()], 0)? == 0u8
+        let gridded = load_rgb_image(grid_out)?
+        assert gridded.width == 16u32 && gridded.height == 8u32
+
+        // `sheet --in frames`
+        let sheet_out = "$root/sheet.png"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_sheet_args(["--in", frames.clone(), "--cols", "2", "--out", sheet_out.clone()]) == 0u8
+        let sheet = load_rgb_image(sheet_out)?
+        assert sheet.width > 0u32 && sheet.height > 0u32
+
+        // `qa --frames frames`
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_qa_args(["--frames", frames, "--fps", "24", "--json"]) == 0u8
+        let qa_out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let qa_json = std.json.decode<std.json.Value>(qa_out)?
+        assert qa_json.get("passed")? == std.json.Value.Bool { value: true }
+    }
+}
