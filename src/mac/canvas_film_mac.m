@@ -35,6 +35,8 @@ static bool film_pass(id<MTLCommandBuffer> cb, unsigned kernel, id<MTLTexture> s
     id<MTLComputePipelineState> pipe = film_pipeline(kernel, err, cap);
     id<MTLComputeCommandEncoder> ce = pipe ? bs_metal_compute(cb, "float canvas", err, cap) : nil;
     if (!ce) return false;
+    if (kernel == FILM_LOAD && src.buffer)
+        [ce memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
     [ce setComputePipelineState:pipe];
     [ce setTexture:src atIndex:0];
     [ce setTexture:dst atIndex:1];
@@ -72,7 +74,9 @@ static bool film_decode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTextu
     }
     u.origin[0] = (uint32_t)region.origin.x;
     u.origin[1] = (uint32_t)region.origin.y;
-    id<MTLTexture> codes = [src newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
+    id<MTLTexture> codes = src.pixelFormat == MTLPixelFormatBGRA8Unorm
+        ? src
+        : [src newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
     if (!codes) {
         bs_err_set(err, cap, "failed viewing an 8-bit raster's codes");
         return false;
@@ -81,6 +85,7 @@ static bool film_decode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTextu
 }
 
 bool bs_film_load(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> src, char *err, size_t cap) {
+    if (src == cv->frame.srgb) src = cv->frame.unorm;
     return film_decode(cb, src, cv->film, MTLRegionMake2D(0, 0, cv->width, cv->height), err, cap);
 }
 

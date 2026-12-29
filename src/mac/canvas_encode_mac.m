@@ -29,6 +29,20 @@ static bool cv_blit(id<MTLCommandBuffer> cb, id<MTLTexture> from, id<MTLTexture>
     return true;
 }
 
+// Zeroes the shared BGRA8 backing buffer with a blit so an empty base overlay never starts a
+// raster render pass (and never retains ink from an earlier frame).
+static bool cv_clear_frame(id<MTLCommandBuffer> cb, const BsDualTex *t, uint32_t h) {
+    char err[BS_ERR_CAP];
+    id<MTLBlitCommandEncoder> blit = bs_metal_blit(cb, "GPU canvas clear", err, sizeof(err));
+    if (!blit) {
+        bs_cv_fail(err);
+        return false;
+    }
+    [blit fillBuffer:t->buf range:NSMakeRange(0, t->bpr * (NSUInteger)h) value:0];
+    [blit endEncoding];
+    return true;
+}
+
 // Snapshot before any post work. A failed optional allocation just disables reuse.
 static bool cv_record_locked(id<MTLCommandBuffer> cb, id<MTLTexture> src) {
     BsRaster *r = g_replay.record;
@@ -209,7 +223,7 @@ static bool cv_denoise_plate(id<MTLCommandBuffer> cb, id<MTLTexture> tex, uint32
 }
 
 bool bs_cv_encode_flush(id<MTLCommandBuffer> cb, uint32_t mode, id<MTLTexture> src) {
-    if (g_cv.particles.count && !bs_particles_encode(&g_cv.particles, cb, src, g_cv.scale, bs_cv_err, sizeof(bs_cv_err))) return false;
+    if (g_cv.particles.count && (!src || !bs_particles_encode(&g_cv.particles, cb, src, g_cv.scale, bs_cv_err, sizeof(bs_cv_err)))) return false;
     switch (mode) {
     case BS_CV_BASE: {
         BsLinearStamps plate, post;
@@ -302,14 +316,15 @@ bool bs_cv_encode_flush(id<MTLCommandBuffer> cb, uint32_t mode, id<MTLTexture> s
         if (cards && !bs_cards_encode(cb, &g_cv.cards, g_cv.exposure.plate.tex,
                                       bs_cv_err, sizeof(bs_cv_err))) return false;
         const MTLRegion all = MTLRegionMake2D(0, 0, g_cv.width, g_cv.height);
+        if (!src && !cv_clear_frame(cb, &g_cv.frame, g_cv.height)) return false;
         if (g_cv.sh_count == 0u) {
             if (g_cv.is_final && !g_cv.deep) return bs_cv_encode_tails(cb, src, nil);
-            if (!g_cv.deep && !cv_blit(cb, src, g_cv.frame.srgb, all)) return false;
+            if (!g_cv.deep && src && !cv_blit(cb, src, g_cv.frame.srgb, all)) return false;
         } else {
-            if (!cv_blit(cb, src, g_cv.frame.srgb, all) || !cv_encode_shader(cb, &g_cv.frame)) return false;
+            if ((src && !cv_blit(cb, src, g_cv.frame.srgb, all)) || !cv_encode_shader(cb, &g_cv.frame)) return false;
             src = g_cv.frame.srgb;
         }
-        if (g_cv.deep && !bs_film_load(&g_cv, cb, src, bs_cv_err, sizeof(bs_cv_err))) return false;
+        if (g_cv.deep && !bs_film_load(&g_cv, cb, src ?: g_cv.frame.unorm, bs_cv_err, sizeof(bs_cv_err))) return false;
         break;
     }
     case BS_CV_LAYER: {
