@@ -6,6 +6,11 @@
 #include "../reservoir.h"
 #include "../probes.h"
 #include <stdio.h>
+#ifdef _WIN32
+#include "../../../win/compat.h"
+#else
+#include <pthread.h>
+#endif
 
 // Reserve data[0..FuzzWords) for the 32x32x3 LTC sheen LUT so fuzz.wgsl.inc
 // reads the bound table via indexAt() instead of a 12 KiB WGSL const array.
@@ -308,64 +313,219 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
   b->bank_version=bank->version;
   return NULL;
 }
+enum { AtlasSlots=4 };
+typedef struct {
+  uint64_t stamp;
+  size_t first;
+  uint32_t width,height,levels;
+} AtlasEntry;
+typedef struct {
+  const TraceBuffers *owner;
+  const void *backing;
+  uint64_t maps_version,used_tick;
+  AtlasEntry *roles;
+  unsigned role_count;
+  AtlasEntry sky;
+  size_t sentinel;
+  bool paged,valid;
+} AtlasSnap;
+typedef struct {
+  uint64_t tick;
+  AtlasSnap slots[AtlasSlots];
+} AtlasCache;
+static pthread_once_t atlas_once=PTHREAD_ONCE_INIT;
+static pthread_key_t atlas_key;
+static bool atlas_key_ok;
+static void atlas_cache_drop(void *ptr) {
+  AtlasCache *c=ptr;
+  if (!c) return;
+  for (unsigned i=0;i<AtlasSlots;i++) free(c->slots[i].roles);
+  free(c);
+}
+static void atlas_init_key(void) {
+  atlas_key_ok=pthread_key_create(&atlas_key,atlas_cache_drop)==0;
+}
+// Per-thread LRU keyed by TraceBuffers (kept out of packet.h) and validated
+// against non-zero b->maps_version so dispatch.c's error reset or a fresh
+// zeroed TraceBuffers always forces a full upload.
+static AtlasSnap *atlas_snap_get(const TraceBuffers *b) {
+  pthread_once(&atlas_once,atlas_init_key);
+  if (!atlas_key_ok) return NULL;
+  AtlasCache *c=pthread_getspecific(atlas_key);
+  if (!c) {
+    c=calloc(1,sizeof *c);
+    if (!c) return NULL;
+    if (pthread_setspecific(atlas_key,c)!=0) { free(c); return NULL; }
+  }
+  AtlasSnap *pick=c->slots;
+  for (unsigned i=0;i<AtlasSlots;i++) {
+    AtlasSnap *s=c->slots+i;
+    if (s->owner==b) { pick=s; break; }
+    if (s->used_tick<pick->used_tick) pick=s;
+  }
+  if (pick->owner!=b) { pick->valid=false; pick->owner=b; }
+  pick->used_tick=++c->tick;
+  return pick;
+}
+static bool atlas_same(const AtlasEntry *a,const AtlasEntry *b) {
+  return a->stamp && a->stamp==b->stamp && a->first==b->first &&
+         a->width==b->width && a->height==b->height && a->levels==b->levels;
+}
+typedef struct {
+  Compute *g;
+  Table *table;
+  V4 *buf;
+  size_t window,start,filled;
+} AtlasStage;
+static void stage_flush(AtlasStage *s) {
+  if (!s->filled) return;
+  pt_write(s->g,s->table,s->start*sizeof(V4),s->buf,s->filled*sizeof(V4));
+  s->start+=s->filled;
+  s->filled=0;
+}
+static void stage_seek(AtlasStage *s,size_t pos) {
+  if (s->filled && s->start+s->filled==pos) return;
+  stage_flush(s);
+  s->start=pos;
+}
 static const char *atlas(Compute *g,TraceBuffers *b,const World *w,const Layout *plan) {
   const Dome *sky=w->dome;
   const Maps *m=w->maps;
-  if (b->maps_version==m->version && b->sky==(sky ? sky->source : 0) &&
-      plan->paged==(b->atlas.view!=NULL)) return NULL;
-  b->maps_version=0;
+  uint64_t sky_stamp=sky ? sky->stamp : 0;
   Table *table=&b->atlas;
-  if (!pt_reserve(g,table,plan->paged,plan->texels*sizeof(V4))) return "cannot reserve Scene3D atlas";
-  // A single longitude-latitude image can already be hundreds of MiB;
-  // consume each mip directly, retaining only a bounded transfer window.
-  size_t window=1u<<20;
-  if (plan->texels<window) window=plan->texels;
-  V4 *buf=calloc(window,sizeof(V4));
-  if (!buf) return "cannot stage Scene3D textures";
-  size_t first=2*m->used;
-  for (unsigned j=0;j<2*m->used;j++) {
+  const void *backing=plan->paged ? (const void *)table->view : (const void *)table->buffer.handle;
+  AtlasSnap *snap=atlas_snap_get(b);
+  bool snap_ok=snap && snap->valid && b->maps_version!=0 &&
+               snap->maps_version==b->maps_version && snap->paged==plan->paged &&
+               backing!=NULL && snap->backing==backing;
+  if (b->maps_version==m->version && b->sky==(sky ? sky->source : 0) &&
+      plan->paged==(table->view!=NULL) &&
+      (!snap || (snap_ok && snap->sky.stamp==sky_stamp))) return NULL;
+  size_t need=plan->texels*sizeof(V4);
+  // Check reuse before pt_reserve so a freed-and-reallocated handle at the
+  // same address can never pass as the previous GPU allocation.
+  bool kept=table->capacity>=need && plan->paged==(table->view!=NULL);
+  bool incremental=snap_ok && kept;
+  b->maps_version=0;
+  if (snap) snap->valid=false;
+  if (!pt_reserve(g,table,plan->paged,need)) return "cannot reserve Scene3D atlas";
+  unsigned roles=2*m->used;
+  AtlasEntry *next=roles ? malloc((size_t)roles*sizeof(AtlasEntry)) : NULL;
+  if (roles && !next) return "cannot stage Scene3D textures";
+  size_t first=roles;
+  for (unsigned j=0;j<roles;j++) {
     const Mips *p=bound_role(m,j);
+    next[j]=(AtlasEntry){p->stamp,first,p->width,p->height,p->levels};
     unsigned x=p->width,y=p->height;
-    // The first texel can be beyond 2^24. Descriptors are raw uint4;
-    // converting this offset to float rounds into a neighbouring image.
-    uint32_t header[4]={x,y,first,p->levels};
-    memcpy(buf+j,header,sizeof header);
     for (unsigned k=0;k<p->levels;k++) {
       first+=(size_t)x*y;
       x=(x+1)/2; y=(y+1)/2;
     }
   }
-  size_t start=0,filled=2*m->used;
-  for (unsigned j=0;j<=2*m->used;j++) {
-    const Mips *p=j<2*m->used ? bound_role(m,j) : NULL;
-    unsigned x=p ? p->width : sky ? sky->width : 0;
-    unsigned y=p ? p->height : sky ? sky->height : 0;
-    unsigned levels=p ? p->levels : sky!=NULL;
-    for (unsigned k=0;k<levels;k++) {
-      const V *in=p ? p->pixels[k] : sky->pixels;
-      size_t i=0;
-      while (i<x*y) {
-        size_t n=window-filled;
-        if (n>x*y-i) n=x*y-i;
-        if (p) {
-          for (size_t q=0;q<n;q++)
-            buf[filled+q]=(V4){in[i+q].x,in[i+q].y,in[i+q].z,0};
-        } else {
-          for (size_t q=0;q<n;q++)
-            buf[filled+q]=(V4){in[i+q].x,in[i+q].y,in[i+q].z,sky->cdf[i+q]};
-        }
-        filled+=n; i+=n;
-        if (filled==window) {
-          pt_write(g,table,start*sizeof(V4),buf,filled*sizeof(V4));
-          start+=filled; filled=0;
-        }
+  AtlasEntry next_sky={sky_stamp,first,sky ? sky->width : 0,sky ? sky->height : 0,sky ? 1u : 0u};
+  size_t sky_texels=sky ? (size_t)sky->width*sky->height : 0;
+  size_t sentinel=first+sky_texels;
+  bool hdr_dirty=!incremental || snap->role_count!=roles;
+  if (!hdr_dirty) {
+    for (unsigned j=0;j<roles;j++) {
+      const AtlasEntry *a=&snap->roles[j],*c=&next[j];
+      if (a->width!=c->width || a->height!=c->height ||
+          a->first!=c->first || a->levels!=c->levels) {
+        hdr_dirty=true;
+        break;
       }
-      x=(x+1)/2; y=(y+1)/2;
     }
   }
-  buf[filled++]=(V4){0,0,0,1};
-  pt_write(g,table,start*sizeof(V4),buf,filled*sizeof(V4));
-  free(buf);
+  bool sky_dirty=sky_texels && (!incremental || !atlas_same(&snap->sky,&next_sky));
+  bool sent_dirty=!incremental || snap->sentinel!=sentinel;
+  size_t run=hdr_dirty ? roles : 0,max_span=run;
+  for (unsigned j=0;j<roles;j++) {
+    size_t len=(j+1<roles ? next[j+1].first : next_sky.first)-next[j].first;
+    if (!len) continue;
+    bool dirty=!incremental || j>=snap->role_count || !atlas_same(&snap->roles[j],&next[j]);
+    run=dirty ? run+len : 0;
+    if (run>max_span) max_span=run;
+  }
+  if (sky_texels) {
+    run=sky_dirty ? run+sky_texels : 0;
+    if (run>max_span) max_span=run;
+  }
+  if (sent_dirty) {
+    run+=1;
+    if (run>max_span) max_span=run;
+  }
+  if (max_span) {
+    // A single longitude-latitude image can already be hundreds of MiB;
+    // consume each dirty mip directly within a bounded transfer window,
+    // sized down to the largest contiguous dirty span for small updates.
+    size_t window=1u<<20;
+    if (max_span<window) window=max_span;
+    V4 *buf=malloc(window*sizeof(V4));
+    if (!buf) { free(next); return "cannot stage Scene3D textures"; }
+    AtlasStage st={g,table,buf,window,0,0};
+    if (hdr_dirty && roles) {
+      stage_seek(&st,0);
+      for (unsigned j=0;j<roles;j++) {
+        // The first texel can be beyond 2^24. Descriptors are raw uint4;
+        // converting this offset to float rounds into a neighbouring image.
+        uint32_t header[4]={next[j].width,next[j].height,(uint32_t)next[j].first,next[j].levels};
+        memcpy(st.buf+st.filled++,header,sizeof header);
+        if (st.filled==st.window) stage_flush(&st);
+      }
+    }
+    for (unsigned j=0;j<=roles;j++) {
+      const Mips *p=NULL;
+      if (j<roles) {
+        if (!next[j].levels || (incremental && j<snap->role_count && atlas_same(&snap->roles[j],&next[j])))
+          continue;
+        p=bound_role(m,j);
+        stage_seek(&st,next[j].first);
+      } else {
+        if (!sky_dirty) continue;
+        stage_seek(&st,next_sky.first);
+      }
+      unsigned x=p ? p->width : sky->width;
+      unsigned y=p ? p->height : sky->height;
+      unsigned levels=p ? p->levels : 1u;
+      for (unsigned k=0;k<levels;k++) {
+        const V *in=p ? p->pixels[k] : sky->pixels;
+        size_t count=(size_t)x*y,i=0;
+        while (i<count) {
+          size_t n=st.window-st.filled;
+          if (n>count-i) n=count-i;
+          if (p) {
+            for (size_t q=0;q<n;q++)
+              st.buf[st.filled+q]=(V4){in[i+q].x,in[i+q].y,in[i+q].z,0};
+          } else {
+            for (size_t q=0;q<n;q++)
+              st.buf[st.filled+q]=(V4){in[i+q].x,in[i+q].y,in[i+q].z,sky->cdf[i+q]};
+          }
+          st.filled+=n; i+=n;
+          if (st.filled==st.window) stage_flush(&st);
+        }
+        x=(x+1)/2; y=(y+1)/2;
+      }
+    }
+    if (sent_dirty) {
+      stage_seek(&st,sentinel);
+      st.buf[st.filled++]=(V4){0,0,0,1};
+    }
+    stage_flush(&st);
+    free(buf);
+  }
+  if (snap) {
+    free(snap->roles);
+    snap->roles=next;
+    snap->role_count=roles;
+    snap->sky=next_sky;
+    snap->sentinel=sentinel;
+    snap->backing=plan->paged ? (const void *)table->view : (const void *)table->buffer.handle;
+    snap->maps_version=m->version;
+    snap->paged=plan->paged;
+    snap->valid=true;
+  } else {
+    free(next);
+  }
   b->maps_version=m->version;
   b->sky=sky ? sky->source : 0;
   return NULL;

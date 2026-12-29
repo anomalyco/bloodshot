@@ -89,7 +89,8 @@ const char *pt_maps(Maps **slot,const uint32_t *p,uint32_t n) {
     if (!m->bytes || !m->images) { dispose(m); return "Scene3D image bank allocation failed"; }
     memcpy(m->bytes,p,4ull*n);
     for (uint64_t i=0;i<n;) {
-      m->images[m->used++].record=m->bytes+i;
+      unsigned idx=m->used++;
+      m->images[idx].record=m->bytes+i;
       uint32_t raw=p[i];
       bool wide=(raw&BS_MAP_WIDE_FLAGS)!=0, r16=(raw&BS_MAP_R16_BIT)!=0, vol3d=(raw&BS_MAP_VOL3D_BIT)!=0;
       uint64_t w=raw&~(uint32_t)BS_MAP_FLAGS_MASK,h=p[i+1];
@@ -99,11 +100,25 @@ const char *pt_maps(Maps **slot,const uint32_t *p,uint32_t n) {
         uint64_t vx=w*(h&BS_VOL3D_HEIGHT_MASK)*((h>>BS_VOL3D_DEPTH_SHIFT)&BS_VOL3D_DEPTH_MASK);
         step=(h&BS_VOL3D_F16_BIT) ? 2*vx : vx;
       } else step=wide ? 2*w*h : r16 ? (w*h+1)/2 : w*h;
+      // Preserve decoded mip chains (and their stamps) for byte-identical
+      // records at the same slot across Geometry3D rewind/replace.
+      if (old && idx<old->used) {
+        const uint32_t *orec=old->images[idx].record;
+        const uint32_t *oend=idx+1<old->used ? old->images[idx+1].record : old->bytes+old->n;
+        if ((uint64_t)(oend-orec)==2+step && !memcmp(orec,p+i,4ull*(2+step))) {
+          m->images[idx].role[0]=old->images[idx].role[0];
+          m->images[idx].role[1]=old->images[idx].role[1];
+          old->images[idx].role[0]=old->images[idx].role[1]=(Mips){0};
+          if (old->dome.source==(int)(idx+1)) { m->dome=old->dome; old->dome=(Dome){0}; }
+        }
+      }
       i+=2+step;
     }
   }
+  if (old && old->dome.source<0) { m->dome=old->dome; old->dome=(Dome){0}; }
   m->n=n;
   m->version=old ? old->version+1 : 1;
+  m->next_stamp=old ? old->next_stamp : 0;
   dispose(old);
   *slot=m;
   return NULL;
@@ -472,6 +487,7 @@ static const char *bind(Maps *m,float ref,bool color,bool current) {
     reduce(from,to,w,h);
     w=nw; h=nh;
   }
+  p.stamp=++m->next_stamp;
   *dst=p;
   return NULL;
 }

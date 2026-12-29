@@ -3,6 +3,7 @@
 
 typedef struct {
   unsigned width,height,levels;
+  uint64_t stamp; // monotonic non-zero generation per decoded mip chain
   V *pixels[15];
   float *alpha[15]; // NULL when every texel is opaque (1.0); always linear
 } Mips;
@@ -16,6 +17,7 @@ struct Dome {
   uint32_t width,height;
   V *pixels;
   double *cdf;
+  uint64_t stamp; // monotonic non-zero generation per built dome
 };
 typedef struct {
   const uint32_t *data; // points into Maps.bytes (record + 2)
@@ -27,7 +29,7 @@ typedef struct {
   bool f16;
 } PtVol3D;
 struct Maps {
-  uint64_t version;
+  uint64_t version,next_stamp;
   uint32_t *bytes,n,used;
   Image *images;
   Dome dome;

@@ -123,7 +123,7 @@ const char *pt_dome(World *w) {
     for (unsigned y=0;y<=ny;y++)
       row_cdf[y]=cdf[(size_t)y*nx];
     free(sky->pixels); free(sky->cdf);
-    *sky=(Dome){mode,nx,ny,pixels,cdf};
+    *sky=(Dome){mode,nx,ny,pixels,cdf,++maps->next_stamp};
   }
   if (c[BS_CAM_HDRI_STRENGTH]>0 && sky->cdf[sky->width*sky->height]>0) {
     w->dome=sky;
