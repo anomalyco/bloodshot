@@ -325,7 +325,8 @@ kernel void ae_bake_wavelet(texture3d<half, access::write> dst [[texture(0)]],
 
 // Local missing-band kinetic energy estimate (Kim et al. 2008, Eq. 5-6) from
 // the 3D discrete high-pass velocity residual u - avg6(u) plus shear magnitude.
-inline float py_missing_energy(Grid u0, Grid u1, float3 uv, float ct, float3 h, float3 jet) {
+// Returns (smoothed local velocity xyz, normalized missing-energy amplitude w).
+inline float4 py_missing_energy_flow(Grid u0, Grid u1, float3 uv, float ct, float3 h, float3 jet) {
     float3 uc = mix(field(u0, uv).xyz, field(u1, uv).xyz, ct);
     float3 xp = mix(field(u0, uv + float3(h.x, 0, 0)).xyz, field(u1, uv + float3(h.x, 0, 0)).xyz, ct);
     float3 xm = mix(field(u0, uv - float3(h.x, 0, 0)).xyz, field(u1, uv - float3(h.x, 0, 0)).xyz, ct);
@@ -333,39 +334,63 @@ inline float py_missing_energy(Grid u0, Grid u1, float3 uv, float ct, float3 h, 
     float3 ym = mix(field(u0, uv - float3(0, h.y, 0)).xyz, field(u1, uv - float3(0, h.y, 0)).xyz, ct);
     float3 zp = mix(field(u0, uv + float3(0, 0, h.z)).xyz, field(u1, uv + float3(0, 0, h.z)).xyz, ct);
     float3 zm = mix(field(u0, uv - float3(0, 0, h.z)).xyz, field(u1, uv - float3(0, 0, h.z)).xyz, ct);
-    float3 hp = uc - (xp + xm + yp + ym + zp + zm) * (1.0f / 6.0f);
+    float3 avg6 = (xp + xm + yp + ym + zp + zm) * (1.0f / 6.0f);
+    float3 hp = uc - avg6;
     float3 dx = xp - xm, dy = yp - ym, dz = zp - zm;
     float eBand = 0.5f * dot(hp, hp) + 0.035f * (dot(dx, dx) + dot(dy, dy) + dot(dz, dz));
     float eRef = max(0.06f, 0.14f * dot(jet, jet));
-    return clamp(sqrt(max(eBand, 0.0f) / eRef), 0.0f, 2.2f);
+    return float4(0.5f * (uc + avg6), clamp(sqrt(max(eBand, 0.0f) / eRef), 0.0f, 2.2f));
 }
 
-// 4 Kolmogorov-weighted (2^(-5/6 * k)) octaves of advected 3D wavelet curl (xyz) + scalar (w),
-// with Nyquist fade against the 2x refined voxel pitch h2 so sub-voxel bands never speckle.
+inline float py_missing_energy(Grid u0, Grid u1, float3 uv, float ct, float3 h, float3 jet) {
+    return py_missing_energy_flow(u0, u1, uv, ct, h, jet).w;
+}
+
+// 4-octave advected 3D wavelet curl (xyz) + scalar (w) with per-register Jacobian
+// strain fade and stretch-aware Nyquist fade against the 2x refined voxel pitch h2.
+// Smoke keeps Kolmogorov weights (2^(-5/6 * k)); flames use a steeper decay and wider
+// Nyquist guard so curl displacement wrinkles sheets into silky, non-folding ribbons.
+// lowScalar receives only the smooth, well-resolved 1st octave for gentle flame undulation.
 inline float4 py_wavelet_eval(texture3d<half, access::sample> wt, float3 xA, float3 xB,
                               float w, float dr2, float baseLam, float h2, float seedO,
-                              float flameStretch, float3 jetDir) {
+                              float flameStretch, float3 jetDir,
+                              float2 strainA, float2 strainB, thread float &lowScalar) {
     const float3x3 rot = float3x3(float3(0.80f, 0.60f, 0.0f),
                                   float3(-0.36f, 0.48f, 0.80f),
                                   float3(0.48f, -0.64f, 0.60f));
-    const float kw[4] = { 1.0f, 0.5612f, 0.3150f, 0.1768f };
+    const float kwSmoke[4] = { 1.0f, 0.5612f, 0.3150f, 0.1768f };
+    const float kwFlame[4] = { 1.0f, 0.52f, 0.24f, 0.09f };
     // Stretch along the jet axis for sinuous licking flame tongues; keep smoke rolls isotropic.
     // Exact identity with (1, invStretch, 1) when jetDir == (0, 1, 0).
-    float compress = 1.0f - mix(0.92f, 0.46f, flameStretch);
+    float compress = 1.0f - mix(0.92f, 0.30f, flameStretch);
     float invLam = 1.0f / max(baseLam, 1e-3f);
     // Tile holds 8 smooth cycles, so 1 wave = baseLam * 0.125.
     float3 pA = (xA - jetDir * (dot(xA, jetDir) * compress)) * invLam + seedO;
     float3 pB = (xB - jetDir * (dot(xB, jetDir) * compress)) * invLam + seedO;
+    float nyqLo = mix(2.2f, 3.2f, flameStretch);
+    float nyqHi = mix(4.6f, 6.4f, flameStretch);
+    // strain = (fade in [0, 1], max singular-value stretch >= 1).
+    float stMix = mix(0.30f, 0.62f, flameStretch);
+    float h2A = h2 * mix(1.0f, min(strainA.y, 3.5f), stMix);
+    float h2B = h2 * mix(1.0f, min(strainB.y, 3.5f), stMix);
+    // Prefer the fresher, less-strained rest register mid-cycle; stays 0 at w=0 and 1 at w=1.
+    float wS = (w * strainA.x) / max(w * strainA.x + (1.0f - w) * strainB.x, 1e-4f);
     float4 acc = float4(0.0f);
+    lowScalar = 0.0f;
     float wave = baseLam * 0.125f;
     for (int k = 0; k < 4; ++k) {
-        float nyq = smoothstep(2.2f * h2, 4.8f * h2, wave);
-        if (nyq > 0.005f) {
-            float4 sA = float4(wt.sample(py_wrap, pA, level(0.0f)));
-            float4 sB = float4(wt.sample(py_wrap, pB, level(0.0f)));
+        float nA = smoothstep(nyqLo * h2A, nyqHi * h2A, wave) * strainA.x;
+        float nB = smoothstep(nyqLo * h2B, nyqHi * h2B, wave) * strainB.x;
+        if (max(nA, nB) > 0.005f) {
+            float4 sA = (nA > 0.005f) ? float4(wt.sample(py_wrap, pA, level(0.0f))) * nA : float4(0.0f);
+            float4 sB = (nB > 0.005f) ? float4(wt.sample(py_wrap, pB, level(0.0f))) * nB : float4(0.0f);
             float corr = exp(-2.8f * dr2 / max(wave * wave, 1e-10f));
-            float vp = rsqrt(max(w * w + (1.0f - w) * (1.0f - w) + 2.0f * w * (1.0f - w) * corr, 0.25f));
-            acc += mix(sB, sA, w) * (kw[k] * vp * nyq);
+            float vp = rsqrt(max(wS * wS + (1.0f - wS) * (1.0f - wS) + 2.0f * wS * (1.0f - wS) * corr, 0.25f));
+            float4 m = mix(sB, sA, wS) * vp;
+            acc += m * mix(kwSmoke[k], kwFlame[k], flameStretch);
+            if (k == 0) {
+                lowScalar = m.w * smoothstep(6.0f * h2, 10.0f * h2, wave);
+            }
         }
         pA = (rot * pA) * 2.03f + 0.173f;
         pB = (rot * pB) * 2.03f + 0.173f;
@@ -451,24 +476,25 @@ inline float4 py_combustion_emit(constant FireBox &s, float4 gasW, float heat, f
     float vapor = gasW.x;
     float fuel = gasW.z;
     float o2def = gasW.w;
-    // Scale wavelet perturbation strictly by turb so turbulence == 0 stays laminar.
-    float ws = clamp(wScalar, -1.2f, 1.2f) * turb;
+    // wScalar is strictly the smooth, low-frequency 1st wavelet octave; scale by turb so
+    // turbulence == 0 stays laminar, and use it only for gentle ribbon-brightness undulation
+    // (never additive shifts into Z/fuel/heat thresholds, which shred flame edges into specks).
+    float ws = clamp(wScalar, -1.0f, 1.0f) * turb;
 
-    // Wrinkled mixture fraction Z (0 = ambient oxidizer, 1 = rich fuel stream)
-    // and crisp Gaussian reaction sheet around the stoichiometric surface Z_st.
-    float Z = saturate(0.56f * vapor + 0.32f * o2def + 0.50f * fuel + 0.24f * ws);
+    // Smooth curl-warped mixture fraction Z (0 = ambient oxidizer, 1 = rich fuel stream)
+    // and continuous Gaussian reaction sheet around the stoichiometric surface Z_st.
+    float Z = saturate(0.56f * vapor + 0.32f * o2def + 0.50f * fuel);
     const float zSt = 0.44f;
     float dz = Z - zSt;
-    float sheetEnv = exp(-54.0f * dz * dz);
-    float activeFuel = smoothstep(0.09f, 0.34f, fuel + 0.09f * ws * saturate(fuel * 3.5f));
-    float ignited = smoothstep(0.38f, 0.78f, heat + 0.16f * ws);
+    float sheetEnv = exp(-56.0f * dz * dz);
+    float activeFuel = smoothstep(0.08f, 0.27f, fuel);
+    float ignited = smoothstep(0.42f, 0.72f, heat);
     float sheet = sheetEnv * activeFuel * ignited;
 
     // Thin luminous soot mantle just on the fuel-rich side of Z_st + compact incandescent core.
     float dzRich = Z - 0.58f;
-    float mantle = exp(-28.0f * dzRich * dzRich) * activeFuel * smoothstep(0.54f, 1.04f, heat + 0.16f * ws);
-    float core = smoothstep(0.40f, 0.84f, fuel + 0.10f * ws)
-               * smoothstep(0.72f, 1.32f, heat + 0.14f * ws);
+    float mantle = exp(-34.0f * dzRich * dzRich) * activeFuel * smoothstep(0.56f, 0.96f, heat);
+    float core = smoothstep(0.40f, 0.84f, fuel) * smoothstep(0.72f, 1.32f, heat);
 
     // Smooth exponential soot-inception delay at the lean fresh-fuel base when chemiluminescence is on
     // (no hard horizontal cutoff; outer lean rim rises gracefully around the emerging amber core).
@@ -480,19 +506,19 @@ inline float4 py_combustion_emit(constant FireBox &s, float4 gasW, float heat, f
     // Kirchhoff-coupled nascent soot absorption: emission and added extinction share sigma_a.
     float sootScale = max(0.28f * s.chemistry.y, 0.25f);
     float nascent = (0.30f + 0.70f * saturate(rho * 1.15f + 0.35f * fuel)) * sootDelay;
-    float flameAbs = (sheet * 1.55f + mantle * 0.65f + core * 2.55f) * nascent;
+    float ribbonMod = 1.0f + 0.22f * ws;
+    float flameAbs = (sheet * 1.65f + mantle * 0.68f + core * 2.55f) * nascent * ribbonMod;
     float extraSig = flameAbs * (0.24f * sootScale);
     float kirchhoff = extraSig / (0.24f * (0.35f + 0.65f * sootScale));
 
     // Glowing hot-soot transition right above peeling flame tips (deep amber -> crimson -> dark soot).
     float sootAbs = saturate(rho * 0.80f) * (1.0f - 0.60f * core) * sootDelay;
-    float emberSoot = sootAbs * smoothstep(0.62f, 1.18f, heat + 0.16f * ws)
-                    * clamp(0.78f + 0.45f * ws, 0.10f, 1.40f);
+    float emberSoot = sootAbs * smoothstep(0.66f, 1.14f, heat) * (0.82f + 0.14f * ws);
 
     // Core reaches full peakK without requiring sheetEnv == 1; cool detached puffs stay crimson/dark.
     float hSat = saturate(heat * 0.68f);
     float tFlame = saturate(0.04f + 0.46f * hSat + 0.28f * saturate(fuel * 1.15f)
-                            + 0.30f * core + 0.18f * sheetEnv * hSat + 0.12f * ws);
+                            + 0.30f * core + 0.18f * sheetEnv * hSat + 0.04f * ws);
     float kFlame = mix(1150.0f, peakK, tFlame * tFlame * (1.30f - 0.30f * tFlame));
     float kSoot = mix(1000.0f, min(1580.0f, peakK), saturate((heat - 0.58f) * 1.25f));
     float3 em = s.power.xyz * (py_planck_flame(kFlame, log2YRef) * (kirchhoff * 5.2f)
