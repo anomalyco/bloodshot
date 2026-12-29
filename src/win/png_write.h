@@ -72,13 +72,14 @@ static uint8_t win_unpremul_u8(uint8_t c, uint8_t a) {
 }
 // A straight-alpha 8-bit RGBA PNG with stored (uncompressed) deflate blocks, so
 // saving a still needs no zlib header on Windows (matching windows-c-syntax).
-// Rows come from the resolved premultiplied BGRA8UnormSrgb texture.
-static bool win_png(const char *path, const uint8_t *bgra, uint32_t w,
-                    uint32_t h) {
+// When is_bgra is true, rows are premultiplied BGRA8UnormSrgb; otherwise rows
+// are already straight-alpha sRGB RGBA8. Zero-alpha RGB is always cleared.
+static bool win_png_pixels(const char *path, const uint8_t *px, uint32_t w,
+                           uint32_t h, bool is_bgra) {
   // PNG limits both IHDR dimensions and single-chunk lengths to 2^31 - 1.
   // Validate all sizes before opening the file so bad inputs never truncate it.
   const uint32_t png_max = 0x7FFFFFFFu;
-  if (!path || !bgra || !w || !h || w > png_max || h > png_max)
+  if (!path || !px || !w || !h || w > png_max || h > png_max)
     return false;
   if ((size_t)w > (SIZE_MAX - 1u) / 4u)
     return false;
@@ -133,19 +134,23 @@ static bool win_png(const char *path, const uint8_t *bgra, uint32_t w,
     for (uint32_t filled = 0; filled < take;) {
       if (at == 0) {
         row[0] = 0;
-        const uint8_t *src_row = bgra + (size_t)y * row_bytes;
+        const uint8_t *src_row = px + (size_t)y * row_bytes;
         for (uint32_t x = 0; x < w; x++) {
           size_t off = (size_t)x * 4u;
           const uint8_t *p = src_row + off;
           uint8_t a = p[3];
-          if (a == 255u) {
-            row[1u + off] = p[2];
-            row[2u + off] = p[1];
-            row[3u + off] = p[0];
-          } else if (a == 0u) {
+          if (a == 0u) {
             row[1u + off] = 0u;
             row[2u + off] = 0u;
             row[3u + off] = 0u;
+          } else if (!is_bgra) {
+            row[1u + off] = p[0];
+            row[2u + off] = p[1];
+            row[3u + off] = p[2];
+          } else if (a == 255u) {
+            row[1u + off] = p[2];
+            row[2u + off] = p[1];
+            row[3u + off] = p[0];
           } else {
             row[1u + off] = win_unpremul_u8(p[2], a);
             row[2u + off] = win_unpremul_u8(p[1], a);
@@ -189,5 +194,9 @@ static bool win_png(const char *path, const uint8_t *bgra, uint32_t w,
   if (!ok)
     DeleteFileW(wpath);
   return ok;
+}
+static inline bool win_png(const char *path, const uint8_t *bgra, uint32_t w,
+                           uint32_t h) {
+  return win_png_pixels(path, bgra, w, h, true);
 }
 #endif

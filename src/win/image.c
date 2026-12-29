@@ -645,6 +645,36 @@ void bloodshot_image_close(uint64_t id) {
   }
 }
 
+#include "png_write.h"
+
+// Writes premultiplied BGRA8 (is_bgra == 1, unpremultiplied in linear light) or
+// straight-alpha RGBA8 (is_bgra == 0) directly as a straight-alpha sRGB PNG,
+// bypassing pkg/ui's D3D12 screenshot writer (which omits unpremultiplication).
+// Returns 1 on success, 0 on invalid input or write failure.
+uint64_t bloodshot_image_write_png_slice(
+    const uint8_t *path_ptr, uint64_t path_len,
+    const uint8_t *px_ptr, uint64_t px_len,
+    uint64_t width, uint64_t height,
+    uint32_t is_bgra) {
+  if (!path_ptr || !path_len || path_len >= BS_MEDIA_PATH_MAX ||
+      memchr(path_ptr, 0, (size_t)path_len))
+    return 0;
+  if (!px_ptr || !width || !height || width > 0x7FFFFFFFu ||
+      height > 0x7FFFFFFFu || is_bgra > 1u)
+    return 0;
+  if (width > (uint64_t)(SIZE_MAX / 4u) ||
+      height > (uint64_t)(SIZE_MAX / (size_t)(width * 4u)) ||
+      px_len < width * height * 4u)
+    return 0;
+  char utf8[BS_MEDIA_PATH_MAX];
+  memcpy(utf8, path_ptr, (size_t)path_len);
+  utf8[path_len] = '\0';
+  return win_png_pixels(utf8, px_ptr, (uint32_t)width, (uint32_t)height,
+                        is_bgra != 0u)
+             ? 1u
+             : 0u;
+}
+
 uint64_t bloodshot_encoder_sha256(uint64_t handle, const uint8_t *bgra,
                                      uint64_t length, uint8_t *hex,
                                      uint64_t capacity) {

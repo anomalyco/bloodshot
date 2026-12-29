@@ -133,4 +133,12 @@ uint64_t bloodshot_image_png_queue_submit(
 }
 uint64_t bloodshot_image_png_queue_reap(uint64_t, uint32_t) { return 0; }
 void bloodshot_image_png_queue_close(uint64_t) {}
+#else
+// Linux keeps the headless ui.Window PNG path (and image_png_queue_* for batches);
+// return 2 so callers fall back cleanly.
+uint64_t bloodshot_image_write_png_slice(
+    const uint8_t *, uint64_t, const uint8_t *, uint64_t,
+    uint64_t, uint64_t, uint32_t) {
+  return 2;
+}
 #endif

@@ -303,11 +303,21 @@ uint64_t bloodshot_canvas_4x_png(uint64_t id, const uint8_t *path,
   memcpy(name, path, n);
   name[n] = 0;
   // The D3D12 target does not hold the wgpu post passes; save the resolved
-  // texture only when a 4x post pass has finished. An unarmed target still
-  // saves raw through the UI renderer.
+  // texture only when a 4x post pass has finished. For an unarmed target, read
+  // back tight premultiplied BGRA8 and encode via win_png so translucent pixels
+  // are unpremultiplied in linear light (ui_gpu_save_png only swizzles BGRA).
   if (frame.high && frame.finished)
     return win_save_png(name);
-  return ui_gpu_save_png(high, name) ? 1 : 0;
+  uint64_t dims = ui_gpu_read_pixels(high, NULL, 0);
+  uint32_t w = (uint32_t)(dims >> 32), h = (uint32_t)(dims & 0xFFFFFFFFu);
+  if (!w || !h || (uint64_t)w * h > (uint64_t)SIZE_MAX / 4u)
+    return 0;
+  uint64_t total = 4ull * w * h;
+  uint8_t *px = malloc((size_t)total);
+  bool ok = px && ui_gpu_read_pixels(high, px, total) == total &&
+            win_png(name, px, w, h);
+  free(px);
+  return ok ? 1 : 0;
 }
 void bloodshot_canvas_4x_flush(uint64_t id, const QuadInst *quads,
                                uint64_t nq, const void *tris, uint64_t nt,
