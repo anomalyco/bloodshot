@@ -295,3 +295,122 @@ test "bloodshot.gpu: deep rgb16.mov BT.709 round-trip preserves linear light and
     assert (mid_srgb - want_srgb).abs() < 0.001 && (mid_untagged - want_srgb).abs() < 0.001
     assert (mid_lin - 32768.0 / 65535.0).abs() < 0.001
 }
+
+@derive(Copy)
+priv struct PngMovDualRig {
+    priv plate: VideoPlate
+    priv t_left: u64
+    priv t_right: u64
+    priv w_pt: f32
+    priv h_pt: f32
+    priv layered: bool
+}
+
+impl Painter for PngMovDualRig {
+    fn draw(rig: PngMovDualRig, _sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            let left = ui.Rect.new(0.0, 0.0, rig.w_pt, rig.h_pt)
+            let right = ui.Rect.new(rig.w_pt, 0.0, rig.w_pt, rig.h_pt)
+            if rig.layered {
+                stage.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+                stage.video(rig.plate, rig.t_left, left, 1.0)
+                stage.layer_end(v)
+                stage.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+                stage.video(rig.plate, rig.t_right, right, 1.0)
+                stage.layer_end(v)
+            } else {
+                stage.video(rig.plate, rig.t_left, left, 1.0)
+                stage.video(rig.plate, rig.t_right, right, 1.0)
+            }
+        }
+    }
+}
+
+test "bloodshot.gpu: deep video ring renders 8+ frames and dual same-frame binds without aliasing" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, ui.WindowHost, Host } {
+        if !pngmov_has_ffmpeg() { return }
+        let (pid, nonce) = std.sys.Fs.temp_seed("video-png-mov-ring")
+        let root = "target/video-png-mov-ring-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let w = 32u32; let h = 16u32; let frames = 10u64
+        let raw: Vec<u8> = Vec.with_capacity(frames * w.to_u64() * h.to_u64() * 6u64)
+        for f in 0u64..frames {
+            let r = ((f + 1u64) * 5500u64).to_u16()
+            let g = ((frames - f) * 5500u64).to_u16()
+            for _ in 0u64..(w.to_u64() * h.to_u64()) {
+                raw.push((r >> 8).to_u8()); raw.push((r & 0xFFu16).to_u8())
+                raw.push((g >> 8).to_u8()); raw.push((g & 0xFFu16).to_u8())
+                raw.push(0u8); raw.push(0u8)
+            }
+        }
+        let raw_path = "$root/seq.rgb48be"; let mov_path = "$root/seq.rgb16.mov"
+        std.sys.Fs.write(raw_path, raw)?
+        pngmov_encode(raw_path, "rgb48be", "32x16", mov_path)?
+
+        let source = VideoSource.open(mov_path)?
+        defer source.close()
+        let starts_buf: buf<u64> = std.buf.filled<u64>(frames, 0u64)
+        let starts = std.buf.slice_mut<u64>(mut starts_buf, 0, frames)
+        assert Host.video_starts(source.handle, mut starts) == frames
+
+        // 1. Cycle through 10 distinct frames (past the 3-slot ring) plus a held repeat.
+        let rig = DeepVideoPlateRig {
+            plate: source.plate(), w_pt: w.to_f32(), h_pt: h.to_f32(),
+            in_layer: false, overlay: false, graded: false, alpha: 1.0, clip_w: 0.0,
+        }
+        let sc = make_video_ramp_scene(rig, w, h, BackingScale.OneX, true)
+        let center = (8u64 * w.to_u64() + 16u64) * 4u64
+        let prev_r = 0u16; let prev_g = 65535u16
+        for f in 0u64..frames {
+            let out = "$root/f$f.png"
+            render_still(sc, sc.spec, starts[f], out)?
+            let smp = decode_rgba16_png_samples(std.sys.Fs.read(out)?.view_of(), w, h)?
+            assert smp[center] > prev_r && smp[center + 1u64] < prev_g
+            prev_r = smp[center]; prev_g = smp[center + 1u64]
+        }
+        render_still(sc, sc.spec, starts[frames - 1u64], "$root/held.png")?
+        let held = decode_rgba16_png_samples(std.sys.Fs.read("$root/held.png")?.view_of(), w, h)?
+        assert held[center] == prev_r && held[center + 1u64] == prev_g
+
+        // 2. Bind two distinct timestamps of the same reader in one frame (deep-layer and flat UI paths).
+        let dual_w = w * 2u32
+        let dual_spec = CanvasSpec {
+            width_px: EvenPx(dual_w), height_px: EvenPx(h), fps: Fps(30u32), scale: BackingScale.OneX,
+            deep: true, ..CanvasSpec.hd1080p60()
+        }
+        let lp = (8u64 * dual_w.to_u64() + 16u64) * 4u64
+        let rp = (8u64 * dual_w.to_u64() + 48u64) * 4u64
+        for layered in [true, false] {
+            for (li, ri) in [(0u64, 9u64), (8u64, 1u64)] {
+                let drig = PngMovDualRig {
+                    plate: source.plate(), t_left: starts[li], t_right: starts[ri],
+                    w_pt: w.to_f32(), h_pt: h.to_f32(), layered,
+                }
+                let dsc = Scene<PngMovDualRig> {
+                    title: "PngMovDual", spec: dual_spec, duration_ns: ms(100),
+                    rig: drig, tl: CompiledTimeline.empty(ms(100)), audio: [],
+                }
+                let out = "$root/dual-${li}-${ri}.png"
+                render_still(dsc, dsc.spec, 0u64, out)?
+                let smp = decode_rgba16_png_samples(std.sys.Fs.read(out)?.view_of(), dual_w, h)?
+                if li < ri {
+                    assert smp[lp] < smp[rp] && smp[lp + 1u64] > smp[rp + 1u64]
+                } else {
+                    assert smp[lp] > smp[rp] && smp[lp + 1u64] < smp[rp + 1u64]
+                }
+            }
+        }
+
+        // 3. Switching 64RGBALE -> 32BGRA clears the ring; switching back stays accurate.
+        let bgra = std.buf.filled<u8>(source.info.frame_bytes(), 0u8)
+        let sl = std.buf.slice_mut<u8>(mut bgra, 0, source.info.frame_bytes())
+        assert source.frame_bgra(starts[0], mut sl)? == 0u64
+        render_still(sc, sc.spec, starts[5], "$root/after.png")?
+        let after = decode_rgba16_png_samples(std.sys.Fs.read("$root/after.png")?.view_of(), w, h)?
+        let ref5 = decode_rgba16_png_samples(std.sys.Fs.read("$root/f5.png")?.view_of(), w, h)?
+        assert after[center] == ref5[center] && after[center + 1u64] == ref5[center + 1u64]
+    }
+}

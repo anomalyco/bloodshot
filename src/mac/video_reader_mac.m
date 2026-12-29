@@ -29,6 +29,7 @@
     CVPixelBufferPoolRelease(pool);
     CVPixelBufferPoolRelease(gbr_pool);
     CVPixelBufferPoolRelease(png_pool);
+    for (uint32_t i = 0; i < BS_VIDEO_DEEP_RING; ++i) deep_ring[i] = nil;
     if (rotation) {
         VTPixelRotationSessionInvalidate(rotation);
         CFRelease(rotation);
@@ -396,7 +397,8 @@ static bool video_set_deep(BsVideoReader *r, uint64_t handle, bool want_deep) {
         CFRelease(r->rotation);
         r->rotation = NULL;
     }
-    r->deep_tex = nil;
+    for (uint32_t i = 0; i < BS_VIDEO_DEEP_RING; ++i) r->deep_ring[i] = nil;
+    r->deep_cur = r->deep_next = 0;
     r->run_start = r->next = 0;
     r->last = UINT32_MAX;
     atomic_store(&r->decode_error, noErr);
@@ -616,12 +618,18 @@ static bool video_bind_deep(BsVideoReader *r, CVPixelBufferRef pixels, uint32_t 
     if (tf) CFRelease(tf);
     if (linear) lin_flags |= BS_FILM_VIDEO_LINEAR;
     else if (bt709) lin_flags |= BS_FILM_VIDEO_BT709;
-    id<MTLTexture> tex = r->deep_tex;
-    if (!tex || r->deep_index != index || r->deep_orientation != orientation || r->deep_flags != lin_flags) {
+    const bool hit = r->deep_cur < BS_VIDEO_DEEP_RING && r->deep_ring[r->deep_cur] &&
+        r->deep_index == index && r->deep_orientation == orientation && r->deep_flags == lin_flags;
+    id<MTLTexture> tex = hit ? r->deep_ring[r->deep_cur] : nil;
+    if (!tex) {
         char err[BS_ERR_CAP] = {0};
-        tex = bs_film_video_linearize(pixels, lin_flags, err, sizeof(err));
-        if (!tex) return bs_video_fail(err[0] ? err : "failed linearizing deep video frame");
-        r->deep_tex = tex;
+        tex = bs_film_video_linearize(pixels, lin_flags, r->deep_ring, BS_VIDEO_DEEP_RING,
+                                      &r->deep_next, err, sizeof(err));
+        if (!tex) {
+            r->deep_cur = BS_VIDEO_DEEP_RING;
+            return bs_video_fail(err[0] ? err : "failed linearizing deep video frame");
+        }
+        r->deep_cur = (r->deep_next + BS_VIDEO_DEEP_RING - 1u) % BS_VIDEO_DEEP_RING;
         r->deep_index = index;
         r->deep_orientation = orientation;
         r->deep_flags = lin_flags;

@@ -343,7 +343,11 @@ bool bs_canvas_deep_active(void);
 void bs_film_video_clear_bound(void);
 void bs_film_video_set_bound(uint32_t slot, id<MTLTexture> tex);
 id<MTLTexture> bs_film_video_bound_tex(uint32_t slot);
-id<MTLTexture> bs_film_video_linearize(CVPixelBufferRef pixels, uint32_t flags, char *err, size_t cap);
+// When `ring` is non-NULL (caller holds the reader lock), reuses an exclusively owned, unbound
+// matching slot or stores a fresh texture in `ring`, advancing `*ring_next` past the chosen slot.
+id<MTLTexture> bs_film_video_linearize(CVPixelBufferRef pixels, uint32_t flags,
+                                       id<MTLTexture> __strong *ring, uint32_t ring_len,
+                                       uint32_t *ring_next, char *err, size_t cap);
 bool bs_film_sample_plate(const BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> src,
                           id<MTLTexture> dst, const struct ImageInst *image, char *err, size_t cap);
 void bs_exr_plate_clear_bound(void);

@@ -137,7 +137,58 @@ id<MTLTexture> bs_film_video_bound_tex(uint32_t slot) {
     return g_video_bound_tex[slot - 1u];
 }
 
-id<MTLTexture> bs_film_video_linearize(CVPixelBufferRef pixels, uint32_t flags, char *err, size_t cap) {
+static bool film_video_is_bound_locked(__unsafe_unretained id<MTLTexture> tex) {
+    for (size_t i = 0; i < UI_MAX_EXTERNAL; ++i) {
+        __unsafe_unretained id<MTLTexture> bound = g_video_bound_tex[i];
+        if (bound == tex) return true;
+    }
+    return false;
+}
+
+// Reuses a ring slot only when it matches, is absent from g_video_bound_tex, and is solely owned
+// by the ring (retain count 1: no in-flight command buffer or pkg/ui external retain).
+// Lock order: caller's @synchronized(reader) -> bs_cv_mu.
+static id<MTLTexture> film_video_acquire_dst(id<MTLDevice> dev, uint32_t w, uint32_t h,
+                                             id<MTLTexture> __strong *ring, uint32_t ring_len,
+                                             uint32_t *ring_next) {
+    const MTLPixelFormat fmt = MTLPixelFormatRGBA16Float;
+    const MTLTextureUsage usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    const bool pooled = ring && ring_len && ring_next;
+    if (pooled) {
+        const uint32_t start = *ring_next % ring_len;
+        pthread_mutex_lock(&bs_cv_mu);
+        for (uint32_t k = 0; k < ring_len; ++k) {
+            const uint32_t i = (start + k) % ring_len;
+            // __unsafe_unretained avoids an ARC retain inflating CFGetRetainCount.
+            __unsafe_unretained id<MTLTexture> cand = ring[i];
+            if (!cand || cand.device != dev || cand.pixelFormat != fmt ||
+                cand.width != w || cand.height != h || (cand.usage & usage) != usage) continue;
+            if (film_video_is_bound_locked(cand)) continue;
+            if (CFGetRetainCount((__bridge CFTypeRef)cand) != 1) continue;
+            id<MTLTexture> hit = ring[i];
+            pthread_mutex_unlock(&bs_cv_mu);
+            *ring_next = (i + 1u) % ring_len;
+            return hit;
+        }
+        pthread_mutex_unlock(&bs_cv_mu);
+    }
+    id<MTLTexture> fresh = bs_metal_texture(fmt, w, h, usage, 1u);
+    if (fresh && pooled) {
+        const uint32_t start = *ring_next % ring_len;
+        uint32_t slot = start;
+        for (uint32_t k = 0; k < ring_len; ++k) {
+            const uint32_t i = (start + k) % ring_len;
+            if (!ring[i]) { slot = i; break; }
+        }
+        ring[slot] = fresh;
+        *ring_next = (slot + 1u) % ring_len;
+    }
+    return fresh;
+}
+
+id<MTLTexture> bs_film_video_linearize(CVPixelBufferRef pixels, uint32_t flags,
+                                       id<MTLTexture> __strong *ring, uint32_t ring_len,
+                                       uint32_t *ring_next, char *err, size_t cap) {
     id<MTLDevice> dev = bs_metal_device();
     IOSurfaceRef surf = pixels ? CVPixelBufferGetIOSurface(pixels) : NULL;
     if (!dev || !surf || CVPixelBufferGetPixelFormatType(pixels) != kCVPixelFormatType_64RGBALE) {
@@ -149,21 +200,20 @@ id<MTLTexture> bs_film_video_linearize(CVPixelBufferRef pixels, uint32_t flags, 
         bs_err_set(err, cap, "deep video frame dimensions out of range");
         return nil;
     }
+    pthread_mutex_lock(&bs_cv_mu);
+    id<MTLComputePipelineState> pipe = film_pipeline(FILM_LINEARIZE, err, cap);
+    pthread_mutex_unlock(&bs_cv_mu);
+    if (!pipe) return nil;
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Unorm
                                                                                 width:w height:h mipmapped:NO];
     td.usage = MTLTextureUsageShaderRead;
     td.storageMode = MTLStorageModeShared;
     id<MTLTexture> src = [dev newTextureWithDescriptor:td iosurface:surf plane:0];
-    id<MTLTexture> dst = src ? bs_metal_texture(MTLPixelFormatRGBA16Float, (uint32_t)w, (uint32_t)h,
-                                                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, 1u) : nil;
+    id<MTLTexture> dst = src ? film_video_acquire_dst(dev, (uint32_t)w, (uint32_t)h, ring, ring_len, ring_next) : nil;
     if (!dst) {
         bs_err_set(err, cap, "failed allocating RGBA16Float video plate texture");
         return nil;
     }
-    pthread_mutex_lock(&bs_cv_mu);
-    id<MTLComputePipelineState> pipe = film_pipeline(FILM_LINEARIZE, err, cap);
-    pthread_mutex_unlock(&bs_cv_mu);
-    if (!pipe) return nil;
     id<MTLCommandBuffer> cb = [bs_metal_queue() commandBuffer];
     id<MTLComputeCommandEncoder> ce = cb ? bs_metal_compute(cb, "deep video linearize", err, cap) : nil;
     if (!ce) return nil;
