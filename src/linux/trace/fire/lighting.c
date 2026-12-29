@@ -142,7 +142,8 @@ static void illuminate(void *ptr,unsigned z) {
             continue;
           }
           float mu=-dot(o->open.b.z,d)/dist;
-          float beam=o->m.finish.w==5 ? hi(mu,0)*smooth(o->m.cone.y,o->m.cone.x,mu) : 1;
+          float beam=o->m.finish.w==5 ? hi(mu,0)*smooth(o->m.cone.y,o->m.cone.x,mu)
+                    : (o->m.finish.w==2 && o->m.cone.x>0 ? hi(mu,0) : 1);
           if (beam>0) {
             float vis=f->slope ? vent_transmission(f,q,d) : shadow_len(s,q,d,d2>=1.e-9f ? dist : sqrtf(d2));
             light+=o->m.emit.xyz*(o->m.lamp.x*o->area*beam/(d2+o->area))*vis*strength;

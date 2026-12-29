@@ -96,7 +96,7 @@ kernel void ae_r5_init(constant FireBox &s [[buffer(0)]], constant AetherUni &au
         float3 ldir = dl / dist;
         float area = q.center.w, mu = -dot(q.axis.xyz, ldir);
         float beam = (q.axis.w < 0.0f) ? 1.0f : smoothstep(q.axis.w, q.flux.w, mu);
-        if (area > 0.0f && q.axis.w >= 0.0f) beam *= max(mu, 0.0f);
+        if (area > 0.0f && (q.axis.w >= 0.0f || q.axis.w < -1.5f)) beam *= max(mu, 0.0f);
         if (beam <= 0.0f) continue;
         float soft = max(abs(area), cell * cell * 4.0f);
         float gain = (area < 0.0f) ? (beam / (d2 + soft)) : (area * beam / (d2 + soft));

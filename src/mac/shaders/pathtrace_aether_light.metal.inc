@@ -247,7 +247,7 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
         float3 ld = dl / dist;
         float area = q.center.w, mu = -dot(q.axis.xyz, ld);
         float beam = (q.axis.w < 0.0f) ? 1.0f : smoothstep(q.axis.w, q.flux.w, mu);
-        if (area > 0.0f && q.axis.w >= 0.0f) beam *= max(mu, 0.0f);
+        if (area > 0.0f && (q.axis.w >= 0.0f || q.axis.w < -1.5f)) beam *= max(mu, 0.0f);
         if (beam <= 0.0f) continue;
         float soft = max(abs(area), cell * cell * 4.0f);
         float gain = (area < 0.0f) ? (beam / (d2 + soft)) : (area * beam / (d2 + soft));
@@ -320,8 +320,8 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
         shL0.write(half4(half3(min(coolSub, float3(16000.0f)) * W), half(W)), i);
         shDir.write(half4(half3(min(hotS, float3(16000.0f)) * W), half(tHot)), i);
     } else {
-        L1 += float3(0, 0.5f, 0) * dot(au.skyRad.rgb * w0 * openSky * 6.2831853f, luma)
-            - float3(0, 0.5f, 0) * dot(au.gndRad.rgb * w0 * openDn * 6.2831853f, luma);
+        L1 += float3(0, 0.5f, 0) * (dot(au.skyRad.rgb * w0 * openSky * 6.2831853f, luma) * invEm)
+            - float3(0, 0.5f, 0) * (dot(au.gndRad.rgb * w0 * openDn * 6.2831853f, luma) * invEm);
         shL0.write(half4(half3(min(cool + hotS, float3(16000.0f)) * W), half(W)), i);
         shDir.write(half4(half3(clamp(L1 * (W / 12.5663706f), float3(-16000.0f), float3(16000.0f))), half(openSky)), i);
     }

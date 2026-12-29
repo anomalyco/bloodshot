@@ -210,11 +210,14 @@ static void collect_plume_key_and_lights(const BsTrace *frame,const BsObject *ob
             // A negative area identifies an ideal point and carries
             // its squared falloff radius instead of an aperture.
             bool point=o->finish.w==BS_DRAW_POINT_LIGHT,cone=point || o->finish.w==BS_DRAW_SPOT;
+            bool oneSided=o->finish.w==BS_DRAW_STUDIO_LIGHT && o->cone.x>0;
             BsFireLight src={
                 // Floor point-light softening2 to a normal float so 0, -0, or FTZ subnormals
                 // never negate to -0.0f and hit the center.w == 0 end-of-list sentinel.
                 .center=simd_make_float4(o->origin.xyz,point ? -fmaxf(o->cone.z,1e-12f) : o->nx.w),
-                .axis=simd_make_float4(o->z.xyz,cone ? o->cone.y : -1),
+                // axis.w = -2 marks a one-sided studio panel (area > 0) within the 48-byte
+                // BsFireLight ABI, avoiding smoothstep(0, 0, mu) and point-light collisions.
+                .axis=simd_make_float4(o->z.xyz,cone ? o->cone.y : (oneSided ? -2.f : -1.f)),
                 .flux=simd_make_float4(o->emit.xyz*o->lamp.x,cone ? o->cone.x : -1)
             };
             simd_float3 cl=simd_clamp(o->origin.xyz,box->lo.xyz,box->lo.xyz+box->span.xyz);
