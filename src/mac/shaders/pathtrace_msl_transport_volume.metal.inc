@@ -63,6 +63,33 @@ inline float3 fiber_guide_normal(constant Camera &cam, float time, float3 dir, f
     float2 a=float2(dot(t,lens.right),-dot(t,lens.up));
     return float3(float2(a.x*a.x-a.y*a.y,2*a.x*a.y)/max(.01f,dot(a,a)),-2.f);
 }
+// Blend the primary denoiser guide continuously toward the plume guide by
+// primary plume transmittance so occluded surface edges do not imprint through
+// smoke. Aether only writes volHit above 0.25 opacity, so ramp its normal and
+// depth in smoothly over [0.25, 0.50] to avoid a step contour.
+inline void blend_plume_guide(thread Guide &guide, float4 volHit, float volTr, float3 viewN) {
+    float tr = saturate(volTr);
+    float op = 1.0f - tr;
+    if (!(op > 0.0f)) return;
+    bool hasHit = volHit.w > 0.0f && all((as_type<uint4>(volHit) & 0x7fffffffu) < 0x7f800000u);
+    float hitW = hasHit ? smoothstep(0.25f, 0.50f, op) : 0.0f;
+    float3 volN = viewN;
+    if (hitW > 0.0f) {
+        float3 vn = mix(viewN, volHit.xyz, hitW);
+        float vl2 = dot(vn, vn);
+        if (vl2 > 1.0e-8f) volN = vn * rsqrt(vl2);
+    }
+    guide.albedo = mix(float3(1.0f), guide.albedo, tr);
+    bool hadN = dot(guide.normal, guide.normal) > 1.0e-8f;
+    float3 bn = mix(volN, guide.normal, tr);
+    if (hadN) {
+        float bl2 = dot(bn, bn);
+        guide.normal = bl2 > 1.0e-8f ? bn * rsqrt(bl2) : volN;
+    } else {
+        guide.normal = bn;
+    }
+    if (hitW > 0.0f) guide.depth = mix(guide.depth, volHit.w, hitW * op);
+}
 // Distance haze over the eye's straight line, `gone` metres of it already behind the ray and `ahead`
 // to go: taken out of the light still to come, added to what the eye already has.
 void veil(constant TraceExtra &extra,device const Object *objects,uint lights,ray r,float gone,float ahead,bool seen,

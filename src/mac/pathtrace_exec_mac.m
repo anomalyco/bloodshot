@@ -537,7 +537,7 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
         if (c[BS_CAM_ADAPTIVE_ERROR] > 0) minSpp = fminf(minSpp, c[BS_CAM_MIN_SPP]);
         if (!(cb = bs_trace_oidn_frame(cb, s0, s1, sg, albedo, guide,
         air ? radiance[passes % 2] : plate->tex, roi.x, roi.y, roi.w, roi.h,
-        frame->mediums.lit, minSpp >= 2.0f, err, cap)))
+        frame->mediums.lit || frame->plume != nil, minSpp >= 2.0f, err, cap)))
             return false;
     } else if (passes > 0u) {
         id<MTLTexture> finalDst = !post ? plate->tex : radiance[passes % 2u];

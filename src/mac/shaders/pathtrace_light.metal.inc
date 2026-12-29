@@ -184,7 +184,8 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
                 thread AeMemo *memo = nullptr,thread float3 *eyeVolume = nullptr,
                 thread float *transmission = nullptr,
                 constant TraceExtra *fogExtra = nullptr,float fogDist = 0.f,float fogOp = 0.f,
-                texture2d<half,access::sample> env = {},device const float *cdf = nullptr) {
+                texture2d<half,access::sample> env = {},device const float *cdf = nullptr,
+                thread float *volTr = nullptr) {
     float walked=0;
     [[unroll(1)]] for (uint i=0;i<32;++i) {
         float end=hit.instance_id==~0u ? INFINITY : hit.distance;
@@ -208,6 +209,7 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
         CryoRay q = {};
         if (has_cryo && scatter) q=cryo_ray(cold,r,end,pitch,width+walked*pitch);
         if (thermal || q.mask) {
+            float preVol = (volTr && !depth) ? lum(weight) : 0.f;
             float u=nested(net.c,seed+0x882du+i*5963u,s).w;
             uint vseed = seed ^ (s * 0x85ebca6bu) ^ (i * 0x27d4eb2fu) ^ 0x517cc1b7u;
             // A whole-steam memo cannot represent the order or attenuated
@@ -240,6 +242,7 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
                                 weight,reflected,mx,pitch);
                 volume+=mirrorShare*reflected;
             } else weight*=thermal_shadow_all(bank,hot,cam,r.origin,r.direction,end,time,u);
+            if (preVol > 1.e-8f) { float postVol = lum(weight); if (postVol < preVol) *volTr *= saturate(postVol / preVol); }
         }
         if (has_cryo && !scatter) weight*=exp(-cryo_tau(cold,r.origin,r.direction,end));
 #endif

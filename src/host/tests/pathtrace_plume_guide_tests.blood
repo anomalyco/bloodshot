@@ -1,0 +1,211 @@
+/// Hermetic MetalRT regression tests for blending primary denoiser guide AOVs
+/// (albedo, normal, depth) continuously by primary Plume3D transmittance, and
+/// setting OIDN's mist flag (aux=prefilter) when a Plume3D is active.
+namespace bloodshot
+
+priv const PLMGUIDE_W: u32 = 48u32
+priv const PLMGUIDE_H: u32 = 48u32
+
+priv struct PlmguideRole { role: str, dir: str = "", denoise: str = "", gpu_info: bool = false }
+
+priv fn plmguide_rm_dir(path: str) -> bool needs { std.os.Libc } {
+    try { std.os.remove_all(path)?; true } catch { std.os.Errno { .. } => false }
+}
+
+priv fn plmguide_finite(v: f32) -> bool { (std.f32.to_bits(v) & 0x7f80_0000u32) != 0x7f80_0000u32 }
+
+priv fn plmguide_px(img: DecodedExr, x: u32, y: u32) -> [f32; 4] {
+    let o = (y.to_u64() * img.width.to_u64() + x.to_u64()) * 4u64
+    [img.rgba[o], img.rgba[o + 1u64], img.rgba[o + 2u64], img.rgba[o + 3u64]]
+}
+
+priv fn plmguide_luma(p: [f32; 4]) -> f32 { 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2] }
+
+priv fn plmguide_write_f32s(path: str, vals: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<u8> = []
+    for i in 0..vals.len {
+        let bits = std.f32.to_bits(vals[i])
+        for s in 0..4u32 { out.push(((bits >> (s * 8u32)) & 0xffu32).to_u8()) }
+    }
+    std.sys.Fs.write(path, out)?
+}
+
+priv fn plmguide_scene(with_wall: bool, with_plume: bool, passes: u32) -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let wall = g.add(Mesh3D.slab(v3(4.0, 6.0, 0.1), 0.0))
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 1.4, 5.2), target: v3(0.0, 1.4, 0.0), fov_y_deg: 38.0, focus_distance: 5.2 }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(0u64), spp: 4u32, bounces: 2u32, denoise_passes: passes, firefly_limit: 0.0
+        environment: v3(0.08, 0.10, 0.14)
+        air: Air3D {
+            bounds: .Some(AirBox3D { center: v3(0.0, 1.5, 0.0), half_size: v3(1.5, 1.5, 1.5), feather: 0.1 })
+            sigma_s: 0.0, steps: 4u32
+        }
+    })
+    if with_wall {
+        // Two-tone V-corner behind the plume box: sharp albedo and normal step at x = 0.
+        s.instance(wall, Transform3D.at(v3(-1.65, 1.5, -2.6)).yaw(0.5), Material3D { albedo: v3(0.9, 0.05, 0.05), roughness: 0.8 })
+        s.instance(wall, Transform3D.at(v3(1.65, 1.5, -2.6)).yaw(-0.5), Material3D { albedo: v3(0.05, 0.05, 0.9), roughness: 0.8 })
+    }
+    s.directional(panel, v3(-0.6, -0.5, -0.62).unit(), 1.0, v3(10.0, 10.0, 10.0))
+    if with_plume {
+        s.plume(panel, Plume3D {
+            base: v3(0.0, 0.35, 0.0), radius: 0.55, height: 1.8, age_s: 0.75, duration_s: 0.0
+            velocity: v3(0.0, 2.0, 0.0), radiance: v3(0.0, 0.0, 0.0), soot: 14.0, resolution: 48u32, seed: 23u64
+            albedo: v3(0.85, 0.85, 0.85), anisotropy: 0.2
+            solver: PlumeSolver3D { open_bounds: true, multigrid: true }, render: .MipSH
+        })
+    }
+    (move g, move s)
+}
+
+priv fn plmguide_spawn(exe: str, spec: PlmguideRole) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = [
+        "-u", "BLOODSHOT_AOV_DIR", "-u", "BLOODSHOT_AOV",
+        "-u", "BLOODSHOT_DENOISE", "-u", "BLOODSHOT_DENOISE_AUX", "-u", "BLOODSHOT_GPU_INFO",
+        "BLOODSHOT_PLMGUIDE_ROLE=${spec.role}",
+    ]
+    if spec.dir.len > 0 {
+        cmd.args.push("BLOODSHOT_AOV_DIR=${spec.dir}")
+        cmd.args.push("BLOODSHOT_AOV=albedo,normal,depth,transmittance")
+    }
+    if spec.denoise.len > 0 { cmd.args.push("BLOODSHOT_DENOISE=${spec.denoise}") }
+    if spec.gpu_info { cmd.args.push("BLOODSHOT_GPU_INFO=1") }
+    cmd.args.push(exe.clone())
+    let i = 0u64
+    loop {
+        match std.sys.Env.arg(i) {
+            .Some(a) => { cmd.args.push(a); i += 1u64 }
+            .None => break
+        }
+    }
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        let m = "role ${spec.role} failed: stdout=${out.stdout} stderr=${out.stderr}"
+        std.sys.Stdio.eprintln("PLMGUIDE_FAIL: $m")
+        fail err(ErrorKind.Host, m)
+    }
+    out.stderr
+}
+
+priv fn plmguide_run_child(role: str) -> bool needs { Host, std.sys.Fs, std.sys.Env } fails { Error, std.sys.IoError } {
+    let (with_wall, with_plume, passes) =
+        if role == "wall_plume" || role == "oidn_plume" { (true, true, 0u32) }
+        else if role == "sky_plume" { (false, true, 0u32) }
+        else if role == "wall_only" || role == "oidn_wall" { (true, false, 0u32) }
+        else if role == "wall_plume_atrous" { (true, true, 2u32) }
+        else { return false }
+    let (g, s) = plmguide_scene(with_wall, with_plume, passes)
+    let px = trace_size(g, s, PLMGUIDE_W, PLMGUIDE_H)?
+    for v in px.view_of() {
+        if !plmguide_finite(v) || v < 0.0 { fail err(ErrorKind.Host, "non-finite/neg beauty in $role: $v") }
+    }
+    if role == "wall_only" {
+        let save = std.sys.Env.var("BLOODSHOT_PLMGUIDE_SAVE_WALL") ?? ""
+        if save.len > 0 { plmguide_write_f32s(save, px.view_of())? }
+    }
+    true
+}
+
+priv fn plmguide_has_oidn() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let env = std.sys.Env.var("BLOODSHOT_OIDN_LIB") ?? ""
+    if env.len > 0 && (std.sys.Fs.exists(env) ?? false) { return true }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len > 0 && (std.sys.Fs.exists("$home/.local/opt/oidn/lib/libOpenImageDenoise.dylib") ?? false) { return true }
+    std.sys.Fs.exists("/opt/homebrew/opt/open-image-denoise/lib/libOpenImageDenoise.dylib") ?? false
+}
+
+test "bloodshot.gpu: primary Plume3D transmittance blends denoiser guide AOVs smoothly and sets OIDN mist" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.os.Libc } {
+        let role = std.sys.Env.var("BLOODSHOT_PLMGUIDE_ROLE") ?? ""
+        if role.len > 0 {
+            if !plmguide_run_child(role)? { fail err(ErrorKind.Host, "unknown role $role") }
+            return
+        }
+        let d_wp = "target/plmguide_wp"
+        let d_sp = "target/plmguide_sp"
+        let d_wo = "target/plmguide_wo"
+        std.sys.Fs.make_dir_all("target") ?? ()
+        defer { let _ = plmguide_rm_dir(d_wp); let _ = plmguide_rm_dir(d_sp); let _ = plmguide_rm_dir(d_wo) }
+        let _ = plmguide_rm_dir(d_wp); let _ = plmguide_rm_dir(d_sp); let _ = plmguide_rm_dir(d_wo)
+
+        let exe = std.sys.Process.self_path()?
+        let _ = plmguide_spawn(exe, PlmguideRole { role: "wall_plume", dir: d_wp.clone() })?
+        let _ = plmguide_spawn(exe, PlmguideRole { role: "sky_plume", dir: d_sp.clone() })?
+        let _ = plmguide_spawn(exe, PlmguideRole { role: "wall_only", dir: d_wo.clone() })?
+        let _ = plmguide_spawn(exe, PlmguideRole { role: "wall_plume_atrous" })?
+
+        let wp_a = decode_exr_rgba("$d_wp/f0_albedo.exr")?
+        let wp_n = decode_exr_rgba("$d_wp/f0_normal.exr")?
+        let wp_d = decode_exr_rgba("$d_wp/f0_depth.exr")?
+        let wp_t = decode_exr_rgba("$d_wp/f0_transmittance.exr")?
+        let sp_a = decode_exr_rgba("$d_sp/f0_albedo.exr")?
+        let sp_n = decode_exr_rgba("$d_sp/f0_normal.exr")?
+        let sp_d = decode_exr_rgba("$d_sp/f0_depth.exr")?
+        let sp_t = decode_exr_rgba("$d_sp/f0_transmittance.exr")?
+        let wo_a = decode_exr_rgba("$d_wo/f0_albedo.exr")?
+        let wo_n = decode_exr_rgba("$d_wo/f0_normal.exr")?
+
+        let (op_l, op_r, semi, cliff_band, clear_px) = (0u32, 0u32, 0u32, 0u32, 0u32)
+        let (max_op_alb, max_op_nrm, max_semi_alb, max_sky_cliff, max_clear, min_tr) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        for y in 0u32..PLMGUIDE_H {
+            for x in 0u32..PLMGUIDE_W {
+                let (wa, wn, wd, wt) = (plmguide_px(wp_a, x, y), plmguide_px(wp_n, x, y), plmguide_px(wp_d, x, y), plmguide_px(wp_t, x, y))
+                let (sa, sn, sd, st) = (plmguide_px(sp_a, x, y), plmguide_px(sp_n, x, y), plmguide_px(sp_d, x, y), plmguide_px(sp_t, x, y))
+                let (oa, on) = (plmguide_px(wo_a, x, y), plmguide_px(wo_n, x, y))
+                for c in 0u64..3u64 {
+                    assert plmguide_finite(wa[c]) && plmguide_finite(wn[c]) && plmguide_finite(wt[c])
+                    assert plmguide_finite(sa[c]) && plmguide_finite(sn[c]) && plmguide_finite(st[c])
+                }
+                assert plmguide_finite(wd[0]) && plmguide_finite(sd[0])
+                let tr = plmguide_luma(wt)
+                if tr < min_tr { min_tr = tr }
+                if tr < 0.05 {
+                    if x < 22u32 { op_l += 1u32 }
+                    if x > 25u32 { op_r += 1u32 }
+                    let da = std.f32.max((wa[0] - sa[0]).abs(), std.f32.max((wa[1] - sa[1]).abs(), (wa[2] - sa[2]).abs()))
+                    let dn = ((wn[0] - sn[0]) * (wn[0] - sn[0]) + (wn[1] - sn[1]) * (wn[1] - sn[1]) + (wn[2] - sn[2]) * (wn[2] - sn[2])).sqrt()
+                    max_op_alb = std.f32.max(max_op_alb, da)
+                    max_op_nrm = std.f32.max(max_op_nrm, dn)
+                } else if tr <= 0.95 && (x < 22u32 || x > 25u32) {
+                    semi += 1u32
+                    for c in 0u64..3u64 {
+                        max_semi_alb = std.f32.max(max_semi_alb, (wa[c] - (1.0 + (oa[c] - 1.0) * tr)).abs())
+                    }
+                } else if tr >= 0.9999 {
+                    clear_px += 1u32
+                    for c in 0u64..3u64 {
+                        max_clear = std.f32.max(max_clear, std.f32.max((wa[c] - oa[c]).abs(), (wn[c] - on[c]).abs()))
+                    }
+                }
+                let str_v = plmguide_luma(st)
+                if str_v >= 0.55 && str_v <= 0.90 {
+                    cliff_band += 1u32
+                    let slen = (sn[0] * sn[0] + sn[1] * sn[1] + sn[2] * sn[2]).sqrt()
+                    max_sky_cliff = std.f32.max(max_sky_cliff, (slen - (1.0 - str_v)).abs())
+                }
+            }
+        }
+        let oidn_ok = true
+        let oidn_note = "skipped"
+        if plmguide_has_oidn() {
+            let err_p = plmguide_spawn(exe, PlmguideRole { role: "oidn_plume", denoise: "oidn", gpu_info: true })?
+            let err_w = plmguide_spawn(exe, PlmguideRole { role: "oidn_wall", denoise: "oidn", gpu_info: true })?
+            let p_ok = err_p.contains("aux=prefilter")
+            let w_ok = err_w.contains("aux=clean")
+            oidn_ok = p_ok && w_ok
+            oidn_note = "plume_prefilter=$p_ok wall_clean=$w_ok"
+        }
+        let msg = "min_tr=$min_tr op_l=$op_l op_r=$op_r semi=$semi cliff=$cliff_band clear=$clear_px max_op_alb=$max_op_alb max_op_nrm=$max_op_nrm max_semi_alb=$max_semi_alb max_sky_cliff=$max_sky_cliff max_clear=$max_clear oidn=($oidn_note)"
+        let stats_path = std.sys.Env.var("BLOODSHOT_PLMGUIDE_STATS") ?? ""
+        if stats_path.len > 0 { std.sys.Fs.write(stats_path, std.bytes.of_str(msg))? }
+        assert op_l >= 8u32 && op_r >= 8u32 && semi >= 16u32 && cliff_band >= 8u32 && clear_px >= 64u32
+        assert max_op_alb < 0.07 && max_op_nrm < 0.12 && max_semi_alb < 0.06 && max_sky_cliff < 0.10 && max_clear < 0.002
+        assert oidn_ok
+    }
+}
