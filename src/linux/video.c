@@ -186,16 +186,24 @@ static int64_t rate_step_ticks(AVRational rate, AVRational tb) {
 }
 
 // FFmpeg's MOV demuxer derives s->duration from DTS (stts), which can lag the
-// final PTS when a VFR stream with B-frames ends on a wide step. Keep
-// s->duration verbatim whenever it already clears the last visible frame;
-// otherwise derive the presentation end from the last frame's packet duration
-// (falling back to single-stream container duration, previous step, or stream
-// frame rate only when the packet duration is unknown).
+// final PTS when a VFR stream with B-frames ends on a wide step. On fragmented
+// files with sidx, it also sets s->duration to earliest_presentation_time plus
+// subsegment durations, leaving a positive initial PTS in the duration after
+// open_movie rebases timestamps to index[0].pts. Keep s->duration verbatim when
+// it clears the last visible frame (and, for fragmented streams starting above
+// PTS 0, does not exceed the rebased packet presentation end); otherwise derive
+// the presentation end from the last frame's packet duration (falling back to
+// single-stream container duration, previous step, or stream frame rate only
+// when the packet duration is unknown).
 static bool resolve_duration(const Movie *m, const AVStream *s,
-                             int64_t last_pkt_dur, int64_t *dur_ticks,
-                             uint64_t *dur_ns) {
+                             int64_t last_pkt_dur, bool fragmented,
+                             int64_t *dur_ticks, uint64_t *dur_ns) {
   uint64_t last_ns = m->index[m->count - 1].ns;
-  if (s->duration > 0) {
+  int64_t last_span = m->index[m->count - 1].pts - m->index[0].pts;
+  bool sidx_shifted = fragmented && m->index[0].pts > 0 && last_pkt_dur > 0 &&
+                      last_pkt_dur <= INT64_MAX - last_span &&
+                      s->duration > last_span + last_pkt_dur;
+  if (s->duration > 0 && !sidx_shifted) {
     uint64_t ns = 0;
     if (!ticks_to_ns(s->duration, s->time_base, &ns))
       return false;
@@ -205,7 +213,6 @@ static bool resolve_duration(const Movie *m, const AVStream *s,
       return true;
     }
   }
-  int64_t last_span = m->index[m->count - 1].pts - m->index[0].pts;
   int64_t tail = last_pkt_dur > 0 ? last_pkt_dur : 0;
   if (tail <= 0 && m->input->nb_streams == 1 && m->input->duration > 0) {
     int64_t fmt_ticks = 0;
@@ -362,7 +369,9 @@ static bool open_movie(Movie *m, const char *path, uint64_t *meta) {
       variable = true;
   }
   int64_t dur_ticks = 0;
-  if (!resolve_duration(m, s, max_pts_dur, &dur_ticks, &m->duration))
+  bool fragmented = read > (uint64_t)s->nb_frames;
+  if (!resolve_duration(m, s, max_pts_dur, fragmented, &dur_ticks,
+                        &m->duration))
     return false;
   int num, den;
   int64_t ticks = variable || m->count == 1 ? dur_ticks
