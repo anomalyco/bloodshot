@@ -246,40 +246,78 @@ inline float3 py_wn_hash3(int3 c, uint mask, uint salt) {
     return float3(k >> 8u) * 0x1p-23f - 1.0f;
 }
 
-// Periodic C2 quintic-interpolated 3D value noise on a power-of-two lattice.
-inline float3 py_wn_smooth(float3 uvw, uint period, uint salt) {
-    float3 p = uvw * float(period);
+// Cook & DeRose (2005) same-seed quadratic B-spline wavelet band: B = R - up(down(R))
+// on a periodic 8^3 lattice R (exact zero DC and first vanishing moment, zero phase shift).
+inline float3 py_wn_down(int3 j, uint salt) {
+    const float w4[4] = { 0.125f, 0.375f, 0.375f, 0.125f };
+    float3 acc = float3(0.0f);
+    for (int dz = 0; dz < 4; ++dz)
+    for (int dy = 0; dy < 4; ++dy)
+    for (int dx = 0; dx < 4; ++dx) {
+        acc += py_wn_hash3(2 * j - 1 + int3(dx, dy, dz), 7u, salt) * (w4[dx] * w4[dy] * w4[dz]);
+    }
+    return acc;
+}
+
+inline float3 py_wn_cell(int3 c, threadgroup const float3 *down, uint salt) {
+    int3 u = c & 7;
+    int3 j = u >> 1;
+    int3 odd = u & 1;
+    int3 o0 = odd - 1;
+    float3 w0 = select(float3(0.25f), float3(0.75f), odd != 0);
+    float3 up = float3(0.0f);
+    for (int kz = 0; kz < 2; ++kz) {
+        uint z = uint(j.z + o0.z + kz) & 3u;
+        float wz = (kz == 0) ? w0.z : (1.0f - w0.z);
+        for (int ky = 0; ky < 2; ++ky) {
+            uint y = uint(j.y + o0.y + ky) & 3u;
+            float wyz = wz * ((ky == 0) ? w0.y : (1.0f - w0.y));
+            for (int kx = 0; kx < 2; ++kx) {
+                uint x = uint(j.x + o0.x + kx) & 3u;
+                float wx = (kx == 0) ? w0.x : (1.0f - w0.x);
+                up += down[(z * 4u + y) * 4u + x] * (wx * wyz);
+            }
+        }
+    }
+    return py_wn_hash3(u, 7u, salt) - up;
+}
+
+// Periodic C2 quintic interpolation of the zero-mean 8^3 wavelet band (8 texels/cell in 64^3).
+inline float3 py_wn_band(float3 uvw, threadgroup const float3 *down) {
+    const uint salt = 0x9e3779b9u;
+    float3 p = uvw * 8.0f;
     int3 i = int3(floor(p));
     float3 f = p - float3(i);
     float3 w = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
-    uint m = period - 1u;
-    float3 c000 = py_wn_hash3(i + int3(0,0,0), m, salt), c100 = py_wn_hash3(i + int3(1,0,0), m, salt);
-    float3 c010 = py_wn_hash3(i + int3(0,1,0), m, salt), c110 = py_wn_hash3(i + int3(1,1,0), m, salt);
-    float3 c001 = py_wn_hash3(i + int3(0,0,1), m, salt), c101 = py_wn_hash3(i + int3(1,0,1), m, salt);
-    float3 c011 = py_wn_hash3(i + int3(0,1,1), m, salt), c111 = py_wn_hash3(i + int3(1,1,1), m, salt);
+    float3 c000 = py_wn_cell(i + int3(0,0,0), down, salt), c100 = py_wn_cell(i + int3(1,0,0), down, salt);
+    float3 c010 = py_wn_cell(i + int3(0,1,0), down, salt), c110 = py_wn_cell(i + int3(1,1,0), down, salt);
+    float3 c001 = py_wn_cell(i + int3(0,0,1), down, salt), c101 = py_wn_cell(i + int3(1,0,1), down, salt);
+    float3 c011 = py_wn_cell(i + int3(0,1,1), down, salt), c111 = py_wn_cell(i + int3(1,1,1), down, salt);
     float3 x00 = mix(c000, c100, w.x), x10 = mix(c010, c110, w.x);
     float3 x01 = mix(c001, c101, w.x), x11 = mix(c011, c111, w.x);
     return mix(mix(x00, x10, w.y), mix(x01, x11, w.y), w.z);
 }
 
-// Single-octave band-limited potential (8 cycles/tile minus 4-cycle residual,
-// 8 texels per wave so trilinear sampling and curl are silky-smooth with zero confetti).
-inline float3 py_wn_band(float3 uvw) {
-    return py_wn_smooth(uvw, 8u, 0x9e3779b9u) - 0.55f * py_wn_smooth(uvw, 4u, 0x517cc1b7u);
-}
-
 // Bakes divergence-free curl (RGB) + scalar band-limited wavelet noise (A) once at init.
 kernel void ae_bake_wavelet(texture3d<half, access::write> dst [[texture(0)]],
-                            uint3 i [[thread_position_in_grid]]) {
+                            uint3 i [[thread_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint3 tptg [[threads_per_threadgroup]]) {
+    threadgroup float3 down[64];
+    uint tcount = max(tptg.x * tptg.y * tptg.z, 1u);
+    for (uint idx = tid; idx < 64u; idx += tcount) {
+        down[idx] = py_wn_down(int3(int(idx & 3u), int((idx >> 2u) & 3u), int(idx >> 4u)), 0x9e3779b9u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (any(i >= 64u)) return;
     float3 uvw = (float3(i) + 0.5f) * (1.0f / 64.0f);
     const float e = 1.0f / 64.0f;
-    float3 px = py_wn_band(uvw + float3(e, 0, 0)) - py_wn_band(uvw - float3(e, 0, 0));
-    float3 py = py_wn_band(uvw + float3(0, e, 0)) - py_wn_band(uvw - float3(0, e, 0));
-    float3 pz = py_wn_band(uvw + float3(0, 0, e)) - py_wn_band(uvw - float3(0, 0, e));
-    // Scale to ~unit RMS divergence-free curl and ~[-1, 1] scalar.
-    float3 curl = float3(py.z - pz.y, pz.x - px.z, px.y - py.x) * 1.45f;
-    float sc = py_wn_band(uvw).x * 1.15f;
+    float3 px = py_wn_band(uvw + float3(e, 0, 0), down) - py_wn_band(uvw - float3(e, 0, 0), down);
+    float3 py = py_wn_band(uvw + float3(0, e, 0), down) - py_wn_band(uvw - float3(0, e, 0), down);
+    float3 pz = py_wn_band(uvw + float3(0, 0, e), down) - py_wn_band(uvw - float3(0, 0, e), down);
+    // Variance-matched divergence-free curl and zero-mean ~[-1, 1] scalar for the Kolmogorov cascade.
+    float3 curl = float3(py.z - pz.y, pz.x - px.z, px.y - py.x) * 1.55f;
+    float sc = py_wn_band(uvw, down).x * 1.35f;
     dst.write(half4(clamp(float4(curl, sc), float4(-2.5f), float4(2.5f))), i);
 }
 
@@ -297,7 +335,7 @@ inline float py_missing_energy(Grid u0, Grid u1, float3 uv, float ct, float3 h, 
     float3 dx = xp - xm, dy = yp - ym, dz = zp - zm;
     float eBand = 0.5f * dot(hp, hp) + 0.035f * (dot(dx, dx) + dot(dy, dy) + dot(dz, dz));
     float eRef = max(0.06f, 0.14f * dot(jet, jet));
-    return clamp(sqrt(eBand / eRef), 0.18f, 2.2f);
+    return clamp(sqrt(max(eBand, 0.0f) / eRef), 0.0f, 2.2f);
 }
 
 // 4 Kolmogorov-weighted (2^(-5/6 * k)) octaves of advected 3D wavelet curl (xyz) + scalar (w),
@@ -320,7 +358,7 @@ inline float4 py_wavelet_eval(texture3d<half, access::sample> wt, float3 xA, flo
         if (nyq > 0.005f) {
             float4 sA = float4(wt.sample(py_wrap, pA, level(0.0f)));
             float4 sB = float4(wt.sample(py_wrap, pB, level(0.0f)));
-            float corr = exp(-2.8f * dr2 / max(wave * wave, 1e-4f));
+            float corr = exp(-2.8f * dr2 / max(wave * wave, 1e-10f));
             float vp = rsqrt(max(w * w + (1.0f - w) * (1.0f - w) + 2.0f * w * (1.0f - w) * corr, 0.25f));
             acc += mix(sB, sA, w) * (kw[k] * vp * nyq);
         }
