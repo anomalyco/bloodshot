@@ -1,0 +1,485 @@
+/// Deforming kinematic triangle-mesh colliders and `Groom3D` guide-strand
+/// import/export bridge for `HairGroomSim`.
+///
+/// Reuses `MeshCollider` (`src/sim/contact/mesh_collider.blood`) for swept-AABB
+/// BVH refits, angle-weighted pseudonormal signed distances, and interpolated
+/// moving-surface velocities. When `sim.mesh_colliders` is empty, stepping is
+/// an immediate no-op with zero scratch allocated and bit-identical output.
+///
+/// All items are `priv` in `namespace bloodshot`. `groomsim_set_mesh_collider`,
+/// `hairmesh_apply_contacts`, `hairmesh_advance_prev`, and
+/// `groomsim_write_groom3d` perform zero heap allocations once warm and are
+/// 100% deterministic.
+namespace bloodshot
+
+priv const HAIRMESH_MAX_VERTS: u64 = 4_000_000
+priv const HAIRMESH_MAX_TRIS: u64 = 8_000_000
+priv const HAIRMESH_MAX_COLLIDERS: u64 = 4_096
+priv const HAIRMESH_MIN_TAPER_SCALE: f64 = 0.05
+
+/// One deforming kinematic triangle-mesh collider attached to `HairGroomSim`.
+priv struct HairMeshCollider {
+    priv col: MeshCollider
+    priv friction: f64 = 0.3
+}
+
+/// Ensure `scratch.node_stack` can traverse a BVH of `node_count` nodes without
+/// reallocating during `meshcol_query_point_at`.
+priv fn hairmesh_ensure_scratch(mut scratch: MeshColScratch, node_count: u64) {
+    if node_count == 0 { return }
+    scratch.node_stack.clear()
+    scratch.node_stack.reserve(node_count)
+}
+
+/// Validate and attach a deforming kinematic `Mesh3D` collider to `sim`.
+/// `friction` and `margin` must be finite and non-negative; `margin` inflates
+/// both the swept BVH and the hair-surface clearance distance.
+/// Returns the new collider index (`0..`).
+priv fn groomsim_push_mesh_collider(
+    mut sim: HairGroomSim,
+    mesh: Mesh3D,
+    friction: f64,
+    margin: f64,
+    side: MeshColSide,
+) -> u32 fails { Error } {
+    if sim.mesh_colliders.len() >= HAIRMESH_MAX_COLLIDERS {
+        fail err(ErrorKind.InvalidInput, "hair mesh collider: collider limit exceeded")
+    }
+    if !std.f64.is_finite(friction) || friction < 0.0 {
+        fail err(ErrorKind.InvalidInput, "hair mesh collider: friction must be finite and >= 0")
+    }
+    if !std.f64.is_finite(margin) || margin < 0.0 {
+        fail err(ErrorKind.InvalidInput, "hair mesh collider: margin must be finite and >= 0")
+    }
+    let nv = mesh.positions.len()
+    let ni = mesh.indices.len()
+    if nv < 3 || ni < 3 || ni % 3 != 0 {
+        fail err(ErrorKind.InvalidInput, "hair mesh collider: mesh must have at least one triangle")
+    }
+    let nt = ni / 3
+    if nv > HAIRMESH_MAX_VERTS || nt > HAIRMESH_MAX_TRIS {
+        fail err(ErrorKind.InvalidInput, "hair mesh collider: mesh exceeds vertex or triangle cap")
+    }
+    for i in 0..nv {
+        let p = mesh.positions[i]
+        if !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) || !std.f32.is_finite(p.z) {
+            fail err(ErrorKind.InvalidInput, "hair mesh collider: non-finite vertex position")
+        }
+    }
+    for t in 0..nt {
+        let base = t * 3
+        let tri = ContactTri {
+            a: mesh.indices[base],
+            b: mesh.indices[base + 1],
+            c: mesh.indices[base + 2],
+        }
+        if !meshcol_tri_valid(tri, nv) {
+            fail err(ErrorKind.InvalidInput, "hair mesh collider: invalid or degenerate triangle index")
+        }
+    }
+    let pos = Vec.with_capacity<space3d.Vec3>(nv)
+    for i in 0..nv {
+        let p = mesh.positions[i]
+        pos.push(space3d.Vec3.new(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()))
+    }
+    let tris = Vec.with_capacity<ContactTri>(nt)
+    for t in 0..nt {
+        let base = t * 3
+        tris.push(ContactTri {
+            a: mesh.indices[base],
+            b: mesh.indices[base + 1],
+            c: mesh.indices[base + 2],
+        })
+    }
+    let col = meshcol_build(pos, tris, side, margin)
+    let node_count = col.bvh.nodes.len()
+    hairmesh_ensure_scratch(mut sim.mesh_scratch, node_count)
+    let id = sim.mesh_colliders.len().to_u32()
+    sim.mesh_colliders.push(HairMeshCollider { col: move col, friction })
+    id
+}
+
+/// Update kinematic mesh collider `id` to its end-of-frame vertex positions
+/// with zero heap allocations (`curr -> prev`, `positions -> curr`, refit BVH).
+/// Returns `false` and leaves `sim` untouched on out-of-range `id`, vertex
+/// count mismatch, or any non-finite coordinate.
+priv fn groomsim_set_mesh_collider(
+    mut sim: HairGroomSim,
+    id: u32,
+    positions: [space3d.Vec3],
+) -> bool {
+    let idx = id.to_u64()
+    if idx >= sim.mesh_colliders.len() { return false }
+    let margin = sim.mesh_colliders[idx].col.margin
+    meshcol_update(mut sim.mesh_colliders[idx].col, positions, margin)
+}
+
+/// Advance `prev_pos = curr_pos` at the end of a step so a stopped kinematic
+/// mesh stops injecting stale surface velocity on subsequent frames. Refits the
+/// BVH only for colliders that actually moved (zero heap allocations).
+priv fn hairmesh_advance_prev(mut colliders: Vec<HairMeshCollider>) {
+    for ci in 0..colliders.len() {
+        let nv = colliders[ci].col.curr_pos.len()
+        let moved = false
+        for i in 0..nv {
+            let p0 = colliders[ci].col.prev_pos[i]
+            let p1 = colliders[ci].col.curr_pos[i]
+            if p0.x != p1.x || p0.y != p1.y || p0.z != p1.z {
+                colliders[ci].col.prev_pos[i] = p1
+                moved = true
+            }
+        }
+        if moved {
+            let m = colliders[ci].col.margin
+            bvh_refit_swept_tris(
+                mut colliders[ci].col.bvh,
+                colliders[ci].col.prev_pos,
+                colliders[ci].col.curr_pos,
+                colliders[ci].col.tris,
+                m,
+            )
+        }
+    }
+}
+
+/// Accumulate one quadrature sample's implicit linearized plane penalty and
+/// Coulomb friction against a single `HairMeshCollider` (zero heap allocs).
+priv fn hairmesh_apply_sample(
+    mut st: HairStrandStore,
+    entry: HairMeshCollider,
+    mut scratch: MeshColScratch,
+    prev: u64,
+    idx: u64,
+    has_prev: bool,
+    t: f64,
+    x: space3d.Vec3,
+    o: space3d.Vec3,
+    kn: f64,
+    base_keep: f64,
+    out_step: f64,
+    alpha: f64,
+    h: f64,
+    frame_dt: f64,
+) {
+    if entry.col.bvh.nodes.is_empty() { return }
+    let keep = base_keep + entry.col.margin
+    let root_d2 = meshcol_aabb_dist_sq(entry.col.bvh.boxes[0], x)
+    if root_d2 > keep * keep { return }
+    let max_dist = match entry.col.side {
+        .ClosedSigned => if root_d2 == 0.0 { MESHCOL_DIST_CAP } else { keep },
+        .OneSided => keep + std.f64.max(out_step, entry.col.margin),
+        .TwoSided => keep,
+    }
+    let hit = match meshcol_query_point_at(entry.col, x, max_dist, alpha, frame_dt, mut scratch) {
+        .Some(v) => v,
+        .None => { return }
+    }
+    let d_now = hit.signed_dist
+    if !(d_now < keep) { return }
+    let out_n = hit.normal
+    if !out_n.finite() || out_n.dot(out_n) < 0.25 { return }
+    let was = o.add(hit.velocity.scaled(h))
+    let d_was = was.sub(hit.point).dot(out_n)
+    let deep = std.f64.min(keep, d_was + out_step) - d_now
+    if !(deep > 0.0) { return }
+    let n_force = kn * deep
+    let u = x.sub(was)
+    let ut = u.sub(out_n.scaled(u.dot(out_n)))
+    let mu = entry.friction
+    let kt = std.f64.min(kn, mu * n_force / (std.f64.sqrt(ut.dot(ut)) + 1.0e-9))
+    let f = out_n.scaled(n_force).sub(ut.scaled(kt))
+    let k_mat = hairsym_add(hairsym_diag(kt), hairsym_outer(out_n, kn - kt))
+    st.force[idx] = st.force[idx].add(f.scaled(t))
+    st.firm[idx] = hairsym_add(st.firm[idx], hairsym_scaled(k_mat, t))
+    let one_t = 1.0 - t
+    if has_prev && one_t > 0.0 {
+        st.force[prev] = st.force[prev].add(f.scaled(one_t))
+        st.firm[prev] = hairsym_add(st.firm[prev], hairsym_scaled(k_mat, one_t))
+    }
+}
+
+/// Accumulate implicit linearized mesh-collider penalty forces and Coulomb
+/// friction (relative to the interpolated moving surface velocity) for one
+/// strand, sampling `t = 0.5` and `t = 1.0` per segment. Zero heap allocations
+/// once colliders are registered via `groomsim_push_mesh_collider`.
+priv fn hairmesh_apply_contacts(
+    mut st: HairStrandStore,
+    meta: HairStrandMeta,
+    colliders: [HairMeshCollider],
+    mut scratch: MeshColScratch,
+    alpha: f64,
+    h: f64,
+    frame_dt: f64,
+    options: HairStepOptions,
+) {
+    if colliders.is_empty() || meta.count < 2 { return }
+    let gap = if std.f64.is_finite(options.contact_gap_m) && options.contact_gap_m >= 0.0 {
+        options.contact_gap_m
+    } else {
+        0.001
+    }
+    let k_scale = if std.f64.is_finite(options.contact_stiffness_scale) && options.contact_stiffness_scale > 0.0 {
+        options.contact_stiffness_scale
+    } else {
+        40.0
+    }
+    let exit_v = if std.f64.is_finite(options.max_exit_speed) && options.max_exit_speed > 0.0 {
+        options.max_exit_speed
+    } else {
+        1.0
+    }
+    let base_keep = gap + fibre_collision_radius(meta.fibre)
+    let out_step = exit_v * h
+    let per = 1.0 / (h * h)
+    let inv_samples = 1.0 / HAIR_CONTACT_SAMPLES.to_f64()
+    let base = meta.base
+    for j in 1..meta.count {
+        let idx = base + j
+        let prev = idx - 1
+        let xa = st.x[prev]
+        let xb = st.x[idx]
+        let oa = st.old_x[prev]
+        let ob = st.old_x[idx]
+        let kn = k_scale * st.seg_mass[idx] * inv_samples * per
+        for k in 0..HAIR_CONTACT_SAMPLES {
+            let t = (k + 1).to_f64() * inv_samples
+            let one_t = 1.0 - t
+            let x = xa.scaled(one_t).add(xb.scaled(t))
+            let o = oa.scaled(one_t).add(ob.scaled(t))
+            for ci in 0..colliders.len() {
+                hairmesh_apply_sample(
+                    mut st, colliders[ci], mut scratch, prev, idx, j > 1,
+                    t, x, o, kn, base_keep, out_step, alpha, h, frame_dt,
+                )
+            }
+        }
+    }
+}
+
+@inline priv fn hairmesh_guide_stride(knots: u64) -> u64 {
+    8 + 20 * knots + (if knots % 2 == 1 { 4 } else { 0 })
+}
+
+@inline priv fn hairmesh_tape_vec_len(tape: [f32], off: u64) -> f64 {
+    let x = tape[off].to_f64()
+    let y = tape[off + 1].to_f64()
+    let z = tape[off + 2].to_f64()
+    std.f64.sqrt(x * x + y * y + z * z)
+}
+
+/// Validate a single `Groom3D` guide record at `off` and return its knot count.
+priv fn hairmesh_validate_guide(tape: [f32], off: u64) -> u64 fails { Error } {
+    if tape.len() - off < 8 {
+        fail err(ErrorKind.InvalidInput, "hair groom3d: truncated guide header")
+    }
+    let kf = tape[off]
+    let cf = tape[off + 1]
+    let radius = tape[off + 2]
+    let clump = tape[off + 3]
+    let frizz = tape[off + 4]
+    let flyaways = tape[off + 5]
+    let taper = tape[off + 6]
+    let trim = tape[off + 7]
+    if !(kf >= 2.0 && kf <= 4096.0 && std.f32.floor(kf) == kf) ||
+       !(cf >= 1.0 && cf <= 1048576.0 && std.f32.floor(cf) == cf) {
+        fail err(ErrorKind.InvalidInput, "hair groom3d: invalid guide knot or child count")
+    }
+    if !std.f32.is_finite(radius + clump + frizz + flyaways + taper + trim) ||
+       radius <= 0.0 || clump < 0.0 || clump > 1.0 || frizz < 0.0 || frizz > 1.0 ||
+       flyaways < 0.0 || flyaways > 1.0 || taper < 0.0 || taper > 1.0 ||
+       trim < 0.0 || trim > 0.5 {
+        fail err(ErrorKind.InvalidInput, "hair groom3d: invalid guide header parameters")
+    }
+    let knots = kf.to_u64()
+    let stride = hairmesh_guide_stride(knots)
+    if tape.len() - off < stride {
+        fail err(ErrorKind.InvalidInput, "hair groom3d: truncated guide knot tape")
+    }
+    for j in 0..knots {
+        let ko = off + 8 + 20 * j
+        for c in 0..20u64 {
+            if !std.f32.is_finite(tape[ko + c]) {
+                fail err(ErrorKind.InvalidInput, "hair groom3d: non-finite knot value")
+            }
+        }
+        if j > 0 && (tape[ko + 3] < tape[ko - 17] || tape[ko + 13] < tape[ko - 7]) {
+            fail err(ErrorKind.InvalidInput, "hair groom3d: knot v must be non-decreasing")
+        }
+    }
+    let first_ko = off + 8
+    let last_ko = off + 8 + 20 * (knots - 1)
+    if tape[last_ko + 3] <= tape[first_ko + 3] || tape[last_ko + 13] <= tape[first_ko + 13] {
+        fail err(ErrorKind.InvalidInput, "hair groom3d: zero-length knot v range")
+    }
+    knots
+}
+
+/// Validate the full `Groom3D` guide tape without allocating.
+priv fn hairmesh_validate_groom_tape(groom: Groom3D) fails { Error } {
+    if groom.seeds.is_empty() {
+        if !groom.tape.is_empty() {
+            fail err(ErrorKind.InvalidInput, "hair groom3d: non-empty tape with zero seeds")
+        }
+        return
+    }
+    if groom.tape.is_empty() || groom.tape.len() % 8 != 0 {
+        fail err(ErrorKind.InvalidInput, "hair groom3d: empty or misaligned guide tape")
+    }
+    let off: u64 = 0
+    for _ in 0..groom.seeds.len() {
+        let knots = hairmesh_validate_guide(groom.tape, off)?
+        off += hairmesh_guide_stride(knots)
+    }
+    if off != groom.tape.len() {
+        fail err(ErrorKind.InvalidInput, "hair groom3d: trailing guide tape data")
+    }
+}
+
+/// Append every guide in `groom` (from its shutter-open knots) into `sim` as a
+/// simulated Cosserat strand, scaling `base_spec.stands_for` by each guide's
+/// child `count` and applying its `taper` fraction to the segment thickness
+/// multipliers. Validates the entire tape before mutating `sim`. Returns the
+/// index of the first appended strand (`sim.strands.len()` prior to loading).
+priv fn groomsim_load_groom3d(
+    mut sim: HairGroomSim,
+    groom: Groom3D,
+    base_spec: HairStrandSpec,
+) -> u64 fails { Error } {
+    hairmesh_validate_groom_tape(groom)?
+    let first = sim.strands.len()
+    let pts: Vec<space3d.Vec3> = []
+    let thick: Vec<f64> = []
+    let mult_base = hairvol_nonneg(base_spec.stands_for, 1.0e9)
+    let off: u64 = 0
+    for _ in 0..groom.seeds.len() {
+        let knots = groom.tape[off].to_u64()
+        let count_f = groom.tape[off + 1].to_f64()
+        let taper = groom.tape[off + 6].to_f64()
+        let v0 = groom.tape[off + 11].to_f64()
+        let v1 = groom.tape[off + 8 + 20 * (knots - 1) + 3].to_f64()
+        let inv_dv = 1.0 / (v1 - v0)
+        pts.clear()
+        thick.clear()
+        for j in 0..knots {
+            let ko = off + 8 + 20 * j
+            pts.push(space3d.Vec3.new(
+                groom.tape[ko].to_f64(),
+                groom.tape[ko + 1].to_f64(),
+                groom.tape[ko + 2].to_f64(),
+            ))
+            let t_scale = if taper > 0.0 {
+                let u = std.f64.clamp((groom.tape[ko + 3].to_f64() - v0) * inv_dv, 0.0, 1.0)
+                let start = 1.0 - taper
+                if u > start {
+                    std.f64.clamp((1.0 - u) / taper, HAIRMESH_MIN_TAPER_SCALE, 1.0)
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            }
+            thick.push(t_scale)
+        }
+        let spec = HairStrandSpec {
+            fibre: base_spec.fibre.clone(),
+            hold: base_spec.hold,
+            hold_limit_scale: base_spec.hold_limit_scale,
+            stay_stiffness: base_spec.stay_stiffness,
+            stands_for: hairvol_nonneg(count_f * mult_base, 1.0e9),
+            gravity_at_rest: base_spec.gravity_at_rest,
+        }
+        let added = groomsim_add_strand_tapered(mut sim, pts, thick, spec)
+        if added is .None {
+            fail err(ErrorKind.InvalidInput, "hair groom3d: failed to append guide strand")
+        }
+        off += hairmesh_guide_stride(knots)
+    }
+    first
+}
+
+@inline priv fn hairmesh_write_knot_pose(
+    mut tape: Vec<f32>,
+    ko: u64,
+    center: space3d.Vec3,
+    ax_x: space3d.Vec3,
+    ax_y: space3d.Vec3,
+    rn: f64,
+    rb: f64,
+) {
+    tape[ko] = center.x.to_f32()
+    tape[ko + 1] = center.y.to_f32()
+    tape[ko + 2] = center.z.to_f32()
+    // `tape[ko + 3]` (`v`) is intentionally preserved bit-for-bit.
+    tape[ko + 4] = (ax_x.x * rn).to_f32()
+    tape[ko + 5] = (ax_x.y * rn).to_f32()
+    tape[ko + 6] = (ax_x.z * rn).to_f32()
+    tape[ko + 7] = (ax_y.x * rb).to_f32()
+    tape[ko + 8] = (ax_y.y * rb).to_f32()
+    tape[ko + 9] = (ax_y.z * rb).to_f32()
+}
+
+/// Write deformed simulated guide poses from `sim` (starting at `first_strand`)
+/// back into `groom` in place with zero heap allocations. Preserves `bounds`,
+/// `breakup`, `strand_dye`, `seeds`, `strands`, `segments`, every guide header
+/// (`count`, `radius`, `clump`, `frizz`, `flyaways`, `taper`, `trim`), every
+/// knot's `v` coordinate, and each knot's elliptical `|side_n|` / `|side_b|`
+/// radii (re-oriented onto the simulated Cosserat frame). Shutter-close centers
+/// are extrapolated by `v * shutter_s`. Validates atomically before writing.
+priv fn groomsim_write_groom3d(
+    sim: HairGroomSim,
+    first_strand: u64,
+    shutter_s: f32,
+    mut groom: Groom3D,
+) fails { Error } {
+    if !std.f32.is_finite(shutter_s) {
+        fail err(ErrorKind.InvalidInput, "hair groom3d: non-finite shutter_s")
+    }
+    hairmesh_validate_groom_tape(groom)?
+    let ng = groom.seeds.len()
+    if first_strand > sim.strands.len() || ng > sim.strands.len() - first_strand {
+        fail err(ErrorKind.InvalidInput, "hair groom3d: strand range out of bounds")
+    }
+    let sh = shutter_s.to_f64()
+    let off: u64 = 0
+    for gi in 0..ng {
+        let knots = groom.tape[off].to_u64()
+        let m = sim.strands[first_strand + gi]
+        if m.count != knots {
+            fail err(ErrorKind.InvalidInput, "hair groom3d: guide knot count mismatch")
+        }
+        for j in 0..knots {
+            let idx = m.base + j
+            let p0 = sim.store.x[idx]
+            let p1 = p0.add(sim.store.v[idx].scaled(sh))
+            let q = sim.store.q[idx]
+            if !p0.finite() || !p1.finite() || !hairquat_finite(q) ||
+               !std.f32.is_finite(p0.x.to_f32()) || !std.f32.is_finite(p0.y.to_f32()) ||
+               !std.f32.is_finite(p0.z.to_f32()) || !std.f32.is_finite(p1.x.to_f32()) ||
+               !std.f32.is_finite(p1.y.to_f32()) || !std.f32.is_finite(p1.z.to_f32()) {
+                fail err(ErrorKind.InvalidInput, "hair groom3d: non-finite simulated knot pose")
+            }
+        }
+        off += hairmesh_guide_stride(knots)
+    }
+    off = 0
+    for gi in 0..ng {
+        let knots = groom.tape[off].to_u64()
+        let m = sim.strands[first_strand + gi]
+        for j in 0..knots {
+            let idx = m.base + j
+            let ko = off + 8 + 20 * j
+            let p0 = sim.store.x[idx]
+            let p1 = p0.add(sim.store.v[idx].scaled(sh))
+            let q = sim.store.q[idx]
+            let ax_x = hairquat_axis_x(q)
+            let ax_y = hairquat_axis_y(q)
+            let rn0 = hairmesh_tape_vec_len(groom.tape, ko + 4)
+            let rb0 = hairmesh_tape_vec_len(groom.tape, ko + 7)
+            let rn1 = hairmesh_tape_vec_len(groom.tape, ko + 14)
+            let rb1 = hairmesh_tape_vec_len(groom.tape, ko + 17)
+            hairmesh_write_knot_pose(mut groom.tape, ko, p0, ax_x, ax_y, rn0, rb0)
+            hairmesh_write_knot_pose(mut groom.tape, ko + 10, p1, ax_x, ax_y, rn1, rb1)
+        }
+        off += hairmesh_guide_stride(knots)
+    }
+}

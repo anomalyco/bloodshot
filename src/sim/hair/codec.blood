@@ -1,0 +1,527 @@
+/// Bit-exact, versioned little-endian binary checkpoint/resume codec for
+/// `HairGroomSim` (all strands, persistent SoA node state, rest Darboux
+/// curvatures and sag-free preload, static/dynamic tension `pull`, spin
+/// predictor, root poses, `stands_for`, calibrated Eulerian volume-grid rest
+/// occupancy, analytic colliders, and deforming `MeshCollider`s).
+///
+/// Matches `src/sim/avbd/codec.blood` framing (`BSHAIR01` magic + `u32` LE
+/// version) and validates every header, count cap, byte bound, finiteness,
+/// unit quaternion, positive length/mass/rigidity, enum tag, and triangle index
+/// with `ErrorKind.InvalidInput`. Quaternions are never re-normalized on decode
+/// so resumed simulations stay bit-identical.
+///
+/// All items are `priv` in `namespace bloodshot`.
+namespace bloodshot
+
+priv const HAIRCODEC_VERSION: u32 = 1u32
+priv const HAIRCODEC_MAX_STRANDS: u64 = 1_000_000
+priv const HAIRCODEC_MAX_NODES: u64 = 16_000_000
+priv const HAIRCODEC_MAX_COLLIDERS: u64 = 65_536
+priv const HAIRCODEC_QUAT_TOL: f64 = 1.0e-4
+
+// Exact encoded byte sizes for overflow-safe remaining-byte checks.
+priv const HAIRCODEC_STRAND_BYTES: u64 = 288
+priv const HAIRCODEC_NODE_BYTES: u64 = 248
+priv const HAIRCODEC_COL_BYTES: u64 = 89
+priv const HAIRCODEC_MESH_HDR_BYTES: u64 = 33
+
+@derive(Copy)
+priv struct HairCodecReader {
+    priv off: u64 = 0
+}
+
+@inline priv fn HairCodecReader.need(r: HairCodecReader, data: [u8], n: u64) fails { Error } {
+    if n > data.len() || r.off > data.len() - n {
+        fail err(ErrorKind.InvalidInput, "hair decode: truncated checkpoint buffer")
+    }
+}
+
+@inline priv fn HairCodecReader.read_u8(mut r: HairCodecReader, data: [u8]) -> u8 fails { Error } {
+    r.need(data, 1)?
+    let v = data[r.off]
+    r.off += 1
+    v
+}
+
+@inline priv fn HairCodecReader.read_u32(mut r: HairCodecReader, data: [u8]) -> u32 fails { Error } {
+    r.need(data, 4)?
+    let v = std.bytes.load_u32_le(data, r.off)
+    r.off += 4
+    v
+}
+
+@inline priv fn HairCodecReader.read_u64(mut r: HairCodecReader, data: [u8]) -> u64 fails { Error } {
+    r.need(data, 8)?
+    let v = std.bytes.load_u64_le(data, r.off)
+    r.off += 8
+    v
+}
+
+@inline priv fn HairCodecReader.read_count(
+    mut r: HairCodecReader,
+    data: [u8],
+    cap: u64,
+    min_item_bytes: u64,
+) -> u64 fails { Error } {
+    let n = r.read_u64(data)?
+    let rem = data.len() - r.off
+    if n > cap || (min_item_bytes > 0 && n > rem / min_item_bytes) {
+        fail err(ErrorKind.InvalidInput, "hair decode: section count out of bounds")
+    }
+    n
+}
+
+@inline priv fn HairCodecReader.read_f64(mut r: HairCodecReader, data: [u8]) -> f64 fails { Error } {
+    let v = std.f64.from_bits(r.read_u64(data)?)
+    if !std.f64.is_finite(v) {
+        fail err(ErrorKind.InvalidInput, "hair decode: non-finite scalar")
+    }
+    v
+}
+
+@inline priv fn HairCodecReader.read_pos(mut r: HairCodecReader, data: [u8]) -> f64 fails { Error } {
+    let v = r.read_f64(data)?
+    if !(v > 0.0) {
+        fail err(ErrorKind.InvalidInput, "hair decode: expected positive scalar")
+    }
+    v
+}
+
+@inline priv fn HairCodecReader.read_nonneg(mut r: HairCodecReader, data: [u8]) -> f64 fails { Error } {
+    let v = r.read_f64(data)?
+    if !(v >= 0.0) {
+        fail err(ErrorKind.InvalidInput, "hair decode: expected non-negative scalar")
+    }
+    v
+}
+
+@inline priv fn HairCodecReader.read_vec3(mut r: HairCodecReader, data: [u8]) -> space3d.Vec3 fails { Error } {
+    let x = r.read_f64(data)?
+    let y = r.read_f64(data)?
+    let z = r.read_f64(data)?
+    space3d.Vec3 { x, y, z }
+}
+
+@inline priv fn HairCodecReader.read_unit_quat(mut r: HairCodecReader, data: [u8]) -> HairQuat fails { Error } {
+    let x = r.read_f64(data)?
+    let y = r.read_f64(data)?
+    let z = r.read_f64(data)?
+    let w = r.read_f64(data)?
+    let q = HairQuat { x, y, z, w }
+    let n2 = hairquat_dot(q, q)
+    if !std.f64.is_finite(n2) || std.f64.abs(n2 - 1.0) > HAIRCODEC_QUAT_TOL {
+        fail err(ErrorKind.InvalidInput, "hair decode: non-unit quaternion")
+    }
+    q
+}
+
+@inline priv fn haircodec_put_f64(mut b: std.bytes.Bytes, v: f64) {
+    b.push_u64_le(v.to_bits())
+}
+
+@inline priv fn haircodec_put_vec3(mut b: std.bytes.Bytes, v: space3d.Vec3) {
+    b.push_u64_le(v.x.to_bits())
+    b.push_u64_le(v.y.to_bits())
+    b.push_u64_le(v.z.to_bits())
+}
+
+@inline priv fn haircodec_put_quat(mut b: std.bytes.Bytes, q: HairQuat) {
+    b.push_u64_le(q.x.to_bits())
+    b.push_u64_le(q.y.to_bits())
+    b.push_u64_le(q.z.to_bits())
+    b.push_u64_le(q.w.to_bits())
+}
+
+priv fn haircodec_put_strand(mut b: std.bytes.Bytes, m: HairStrandMeta) {
+    b.push_u64_le(m.base)
+    b.push_u64_le(m.count)
+    haircodec_put_f64(mut b, m.total_length)
+    haircodec_put_f64(mut b, m.stands_for)
+    let f = m.fibre
+    haircodec_put_f64(mut b, f.radius_a)
+    haircodec_put_f64(mut b, f.radius_b)
+    haircodec_put_f64(mut b, f.linear_density)
+    haircodec_put_f64(mut b, f.ea)
+    haircodec_put_f64(mut b, f.ei1)
+    haircodec_put_f64(mut b, f.ei2)
+    haircodec_put_f64(mut b, f.gj)
+    haircodec_put_f64(mut b, f.damping_s)
+    haircodec_put_f64(mut b, f.air_drag)
+    haircodec_put_f64(mut b, f.axial_drag_ratio)
+    haircodec_put_f64(mut b, f.friction)
+    haircodec_put_quat(mut b, m.skin_q0)
+    haircodec_put_vec3(mut b, m.rest_root)
+    haircodec_put_vec3(mut b, m.root0)
+    haircodec_put_vec3(mut b, m.root1)
+    haircodec_put_quat(mut b, m.turn0)
+    haircodec_put_quat(mut b, m.turn1)
+}
+
+priv fn haircodec_put_nodes(mut b: std.bytes.Bytes, st: HairStrandStore) {
+    let n = st.x.len()
+    b.push_u64_le(n)
+    for i in 0..n {
+        haircodec_put_f64(mut b, st.length[i])
+        haircodec_put_f64(mut b, st.seg_mass[i])
+        haircodec_put_f64(mut b, st.mass[i])
+        haircodec_put_f64(mut b, st.ea[i])
+        haircodec_put_f64(mut b, st.ei1[i])
+        haircodec_put_f64(mut b, st.ei2[i])
+        haircodec_put_f64(mut b, st.gj[i])
+        haircodec_put_f64(mut b, st.stay[i])
+        haircodec_put_vec3(mut b, st.rest_curl[i])
+        haircodec_put_vec3(mut b, st.home[i])
+        haircodec_put_vec3(mut b, st.x[i])
+        haircodec_put_vec3(mut b, st.v[i])
+        haircodec_put_vec3(mut b, st.pull[i])
+        haircodec_put_quat(mut b, st.q[i])
+        haircodec_put_quat(mut b, st.spin[i])
+    }
+}
+
+priv fn haircodec_put_colliders(mut b: std.bytes.Bytes, cols: [HairCollider]) {
+    b.push_u64_le(cols.len())
+    for i in 0..cols.len() {
+        let c = cols[i]
+        let tag = match c.kind {
+            .Sphere => 0u8,
+            .Capsule => 1u8,
+            .Plane => 2u8,
+        }
+        b.push_byte(tag)
+        haircodec_put_vec3(mut b, c.a)
+        haircodec_put_vec3(mut b, c.b)
+        haircodec_put_f64(mut b, c.radius)
+        haircodec_put_vec3(mut b, c.velocity)
+        haircodec_put_f64(mut b, c.friction)
+    }
+}
+
+priv fn haircodec_put_mesh_colliders(mut b: std.bytes.Bytes, cols: [HairMeshCollider]) {
+    b.push_u64_le(cols.len())
+    for i in 0..cols.len() {
+        let e = cols[i]
+        let tag = match e.col.side {
+            .ClosedSigned => 0u8,
+            .OneSided => 1u8,
+            .TwoSided => 2u8,
+        }
+        b.push_byte(tag)
+        haircodec_put_f64(mut b, e.friction)
+        haircodec_put_f64(mut b, e.col.margin)
+        let nv = e.col.curr_pos.len()
+        b.push_u64_le(nv)
+        for vi in 0..nv { haircodec_put_vec3(mut b, e.col.prev_pos[vi]) }
+        for vi in 0..nv { haircodec_put_vec3(mut b, e.col.curr_pos[vi]) }
+        let nt = e.col.tris.len()
+        b.push_u64_le(nt)
+        for ti in 0..nt {
+            let t = e.col.tris[ti]
+            b.push_u32_le(t.a)
+            b.push_u32_le(t.b)
+            b.push_u32_le(t.c)
+        }
+    }
+}
+
+/// Encode the complete deterministic state of `sim` into a v1 binary payload.
+priv fn haircodec_encode(sim: HairGroomSim) -> Vec<u8> {
+    let n_nodes = sim.store.x.len()
+    let has_cal = n_nodes > 0 &&
+        sim.volume.calibrated_nodes == n_nodes &&
+        sim.volume.seg_usual.len() == n_nodes
+    let mesh_bytes: u64 = 0
+    for i in 0..sim.mesh_colliders.len() {
+        let c = sim.mesh_colliders[i].col
+        mesh_bytes += HAIRCODEC_MESH_HDR_BYTES + c.curr_pos.len() * 48 + c.tris.len() * 12
+    }
+    let cal_bytes = if has_cal { 1 + 8 + n_nodes * 8 } else { 1 }
+    let est = 12 + 8 + sim.strands.len() * HAIRCODEC_STRAND_BYTES +
+        8 + n_nodes * HAIRCODEC_NODE_BYTES +
+        cal_bytes +
+        8 + sim.colliders.len() * HAIRCODEC_COL_BYTES +
+        8 + mesh_bytes
+    let b = std.bytes.Bytes.with_capacity(est)
+    b.push_bytes(b"BSHAIR01")
+    b.push_u32_le(HAIRCODEC_VERSION)
+    b.push_u64_le(sim.strands.len())
+    for i in 0..sim.strands.len() {
+        haircodec_put_strand(mut b, sim.strands[i])
+    }
+    haircodec_put_nodes(mut b, sim.store)
+    if has_cal {
+        b.push_byte(1u8)
+        haircodec_put_f64(mut b, sim.volume.calibrated_common)
+        for i in 0..n_nodes { haircodec_put_f64(mut b, sim.volume.seg_usual[i]) }
+    } else {
+        b.push_byte(0u8)
+    }
+    haircodec_put_colliders(mut b, sim.colliders)
+    haircodec_put_mesh_colliders(mut b, sim.mesh_colliders)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn haircodec_read_strand(
+    mut r: HairCodecReader,
+    data: [u8],
+    expected_base: u64,
+) -> HairStrandMeta fails { Error } {
+    let base = r.read_u64(data)?
+    let count = r.read_u64(data)?
+    if base != expected_base || count < 2 || count > HAIRCODEC_MAX_NODES - expected_base {
+        fail err(ErrorKind.InvalidInput, "hair decode: invalid strand slice bounds")
+    }
+    let total_length = r.read_pos(data)?
+    let stands_for = r.read_nonneg(data)?
+    let fibre = HairFibre {
+        radius_a: r.read_pos(data)?,
+        radius_b: r.read_pos(data)?,
+        linear_density: r.read_pos(data)?,
+        ea: r.read_pos(data)?,
+        ei1: r.read_pos(data)?,
+        ei2: r.read_pos(data)?,
+        gj: r.read_pos(data)?,
+        damping_s: r.read_nonneg(data)?,
+        air_drag: r.read_nonneg(data)?,
+        axial_drag_ratio: r.read_nonneg(data)?,
+        friction: r.read_nonneg(data)?,
+    }
+    let skin_q0 = r.read_unit_quat(data)?
+    let rest_root = r.read_vec3(data)?
+    let root0 = r.read_vec3(data)?
+    let root1 = r.read_vec3(data)?
+    let turn0 = r.read_unit_quat(data)?
+    let turn1 = r.read_unit_quat(data)?
+    HairStrandMeta {
+        base, count, total_length, stands_for, fibre,
+        skin_q0, rest_root, root0, root1, turn0, turn1,
+    }
+}
+
+priv fn haircodec_read_nodes(
+    mut r: HairCodecReader,
+    data: [u8],
+    strands: [HairStrandMeta],
+    expected_nodes: u64,
+    mut st: HairStrandStore,
+) fails { Error } {
+    let n = r.read_count(data, HAIRCODEC_MAX_NODES, HAIRCODEC_NODE_BYTES)?
+    if n != expected_nodes {
+        fail err(ErrorKind.InvalidInput, "hair decode: node count does not match strands")
+    }
+    st.length.reserve(n); st.seg_mass.reserve(n); st.mass.reserve(n)
+    st.ea.reserve(n); st.ei1.reserve(n); st.ei2.reserve(n); st.gj.reserve(n)
+    st.stay.reserve(n); st.rest_curl.reserve(n); st.was_curl.reserve(n)
+    st.home.reserve(n); st.x.reserve(n); st.old_x.reserve(n); st.v.reserve(n)
+    st.q.reserve(n); st.spin.reserve(n); st.pull.reserve(n)
+    st.target.reserve(n); st.force.reserve(n); st.firm.reserve(n)
+    let si: u64 = 0
+    for i in 0..n {
+        while si + 1 < strands.len() && i >= strands[si].base + strands[si].count {
+            si += 1
+        }
+        let is_root = i == strands[si].base
+        let length = r.read_nonneg(data)?
+        let seg_mass = r.read_nonneg(data)?
+        if is_root {
+            if length != 0.0 || seg_mass != 0.0 {
+                fail err(ErrorKind.InvalidInput, "hair decode: root node must have zero segment length and mass")
+            }
+        } else if !(length >= HAIR_MIN_SEG_LEN_M) || !(seg_mass > 0.0) {
+            fail err(ErrorKind.InvalidInput, "hair decode: segment length or mass out of range")
+        }
+        let mass = r.read_pos(data)?
+        let ea = r.read_pos(data)?
+        let ei1 = r.read_pos(data)?
+        let ei2 = r.read_pos(data)?
+        let gj = r.read_pos(data)?
+        let stay = r.read_nonneg(data)?
+        let rest_curl = r.read_vec3(data)?
+        let home = r.read_vec3(data)?
+        let x = r.read_vec3(data)?
+        let v = r.read_vec3(data)?
+        let pull = r.read_vec3(data)?
+        let q = r.read_unit_quat(data)?
+        let spin = r.read_unit_quat(data)?
+        st.length.push(length)
+        st.seg_mass.push(seg_mass)
+        st.mass.push(mass)
+        st.ea.push(ea)
+        st.ei1.push(ei1)
+        st.ei2.push(ei2)
+        st.gj.push(gj)
+        st.stay.push(stay)
+        st.rest_curl.push(rest_curl)
+        st.was_curl.push(space3d.Vec3 {})
+        st.home.push(home)
+        st.x.push(x)
+        st.old_x.push(x)
+        st.v.push(v)
+        st.q.push(q)
+        st.spin.push(spin)
+        st.pull.push(pull)
+        st.target.push(x)
+        st.force.push(space3d.Vec3 {})
+        st.firm.push(hairsym_zero())
+    }
+}
+
+priv fn haircodec_read_volume_cal(
+    mut r: HairCodecReader,
+    data: [u8],
+    n_nodes: u64,
+    mut vol: HairVolumeGrid,
+) fails { Error } {
+    let flag = r.read_u8(data)?
+    if flag == 0u8 { return }
+    if flag != 1u8 {
+        fail err(ErrorKind.InvalidInput, "hair decode: invalid volume calibration flag")
+    }
+    if n_nodes == 0 {
+        fail err(ErrorKind.InvalidInput, "hair decode: volume calibration on empty groom")
+    }
+    let common = r.read_pos(data)?
+    if common > 1.0 {
+        fail err(ErrorKind.InvalidInput, "hair decode: calibrated_common out of range")
+    }
+    if n_nodes > (data.len() - r.off) / 8 {
+        fail err(ErrorKind.InvalidInput, "hair decode: truncated volume calibration")
+    }
+    vol.seg_usual.reserve(n_nodes)
+    for _ in 0..n_nodes {
+        let u = r.read_pos(data)?
+        if u > 1.0 {
+            fail err(ErrorKind.InvalidInput, "hair decode: calibrated seg_usual out of range")
+        }
+        vol.seg_usual.push(u)
+    }
+    vol.calibrated_common = common
+    vol.calibrated_nodes = n_nodes
+}
+
+priv fn haircodec_read_colliders(
+    mut r: HairCodecReader,
+    data: [u8],
+    mut out: Vec<HairCollider>,
+) fails { Error } {
+    let nc = r.read_count(data, HAIRCODEC_MAX_COLLIDERS, HAIRCODEC_COL_BYTES)?
+    out.reserve(nc)
+    for _ in 0..nc {
+        let tag = r.read_u8(data)?
+        let kind = if tag == 0u8 { HairColliderKind.Sphere }
+            else if tag == 1u8 { HairColliderKind.Capsule }
+            else if tag == 2u8 { HairColliderKind.Plane }
+            else { fail err(ErrorKind.InvalidInput, "hair decode: unknown collider kind") }
+        let a = r.read_vec3(data)?
+        let b = r.read_vec3(data)?
+        if kind == .Plane {
+            let n2 = b.dot(b)
+            if !std.f64.is_finite(n2) || std.f64.abs(n2 - 1.0) > HAIRCODEC_QUAT_TOL {
+                fail err(ErrorKind.InvalidInput, "hair decode: non-unit plane normal")
+            }
+        }
+        let radius = r.read_nonneg(data)?
+        let velocity = r.read_vec3(data)?
+        let friction = r.read_f64(data)?
+        if friction < 0.0 && friction != -1.0 {
+            fail err(ErrorKind.InvalidInput, "hair decode: invalid collider friction")
+        }
+        out.push(HairCollider { kind, a, b, radius, velocity, friction })
+    }
+}
+
+priv fn haircodec_read_mesh_colliders(
+    mut r: HairCodecReader,
+    data: [u8],
+    mut out: Vec<HairMeshCollider>,
+    mut scratch: MeshColScratch,
+) fails { Error } {
+    let nm = r.read_count(data, HAIRMESH_MAX_COLLIDERS, HAIRCODEC_MESH_HDR_BYTES)?
+    out.reserve(nm)
+    for _ in 0..nm {
+        let tag = r.read_u8(data)?
+        let side = if tag == 0u8 { MeshColSide.ClosedSigned }
+            else if tag == 1u8 { MeshColSide.OneSided }
+            else if tag == 2u8 { MeshColSide.TwoSided }
+            else { fail err(ErrorKind.InvalidInput, "hair decode: unknown mesh collider side") }
+        let friction = r.read_nonneg(data)?
+        let margin = r.read_nonneg(data)?
+        let nv = r.read_count(data, HAIRMESH_MAX_VERTS, 48)?
+        if nv < 3 {
+            fail err(ErrorKind.InvalidInput, "hair decode: mesh collider has fewer than 3 vertices")
+        }
+        let prev_pos = Vec.with_capacity<space3d.Vec3>(nv)
+        for _ in 0..nv { prev_pos.push(r.read_vec3(data)?) }
+        let curr_pos = Vec.with_capacity<space3d.Vec3>(nv)
+        let moved = false
+        for vi in 0..nv {
+            let p = r.read_vec3(data)?
+            let p0 = prev_pos[vi]
+            if p.x != p0.x || p.y != p0.y || p.z != p0.z { moved = true }
+            curr_pos.push(p)
+        }
+        let nt = r.read_count(data, HAIRMESH_MAX_TRIS, 12)?
+        if nt < 1 {
+            fail err(ErrorKind.InvalidInput, "hair decode: mesh collider has zero triangles")
+        }
+        let tris = Vec.with_capacity<ContactTri>(nt)
+        for _ in 0..nt {
+            let tri = ContactTri {
+                a: r.read_u32(data)?,
+                b: r.read_u32(data)?,
+                c: r.read_u32(data)?,
+            }
+            if !meshcol_tri_valid(tri, nv) {
+                fail err(ErrorKind.InvalidInput, "hair decode: invalid mesh collider triangle index")
+            }
+            tris.push(tri)
+        }
+        let col = meshcol_build(prev_pos, tris, side, margin)
+        if moved && !meshcol_update(mut col, curr_pos, margin) {
+            fail err(ErrorKind.InvalidInput, "hair decode: failed to apply mesh collider pose")
+        }
+        hairmesh_ensure_scratch(mut scratch, col.bvh.nodes.len())
+        out.push(HairMeshCollider { col: move col, friction })
+    }
+}
+
+/// Decode and strictly validate a v1 checkpoint produced by `haircodec_encode`,
+/// rebuilding strand scratch, `MeshCollider` BVHs, and query scratch for
+/// bit-identical resume.
+priv fn haircodec_decode(data: [u8]) -> HairGroomSim fails { Error } {
+    let r = HairCodecReader { off: 0 }
+    r.need(data, 8)?
+    let magic = b"BSHAIR01"
+    for i in 0..8u64 {
+        if data[i] != magic[i] {
+            fail err(ErrorKind.InvalidInput, "hair decode: bad magic header")
+        }
+    }
+    r.off = 8
+    let ver = r.read_u32(data)?
+    if ver != HAIRCODEC_VERSION {
+        fail err(ErrorKind.InvalidInput, "hair decode: unsupported checkpoint version")
+    }
+    let sim = groomsim_new()
+    let ns = r.read_count(data, HAIRCODEC_MAX_STRANDS, HAIRCODEC_STRAND_BYTES)?
+    sim.strands.reserve(ns)
+    let expected_nodes: u64 = 0
+    let max_count: u64 = 0
+    for _ in 0..ns {
+        let m = haircodec_read_strand(mut r, data, expected_nodes)?
+        expected_nodes += m.count
+        if m.count > max_count { max_count = m.count }
+        sim.strands.push(m)
+    }
+    haircodec_read_nodes(mut r, data, sim.strands, expected_nodes, mut sim.store)?
+    haircodec_read_volume_cal(mut r, data, expected_nodes, mut sim.volume)?
+    haircodec_read_colliders(mut r, data, mut sim.colliders)?
+    haircodec_read_mesh_colliders(mut r, data, mut sim.mesh_colliders, mut sim.mesh_scratch)?
+    if r.off != data.len() {
+        fail err(ErrorKind.InvalidInput, "hair decode: trailing bytes")
+    }
+    if max_count > 0 {
+        strand_scratch_ensure(mut sim.scratch, max_count)
+    }
+    sim
+}
