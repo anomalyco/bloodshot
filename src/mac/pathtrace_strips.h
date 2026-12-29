@@ -247,11 +247,14 @@ static BsStripGrid trace_strip_dims(id<MTLDevice> dev, const BsTrace *frame, boo
     // plus shadow queries for the star and optional second disk. Never drop a sample.
     if (!g.hardwareRT && !volume && !c[BS_CAM_HISTORY_COUNT] && c[BS_CAM_GPU_OCCULTER_AA]>0)
         rays = MAX(64ull,rays) * (c[BS_CAM_GPU_SUN_INDEX]>0 ? 3u : 2u);
-    g.budget = g.hardwareRT ? 128u << 20 : (frame->deforming ? 256u << 10 : 2u << 20);
-    if (!g.hardwareRT && (c[BS_CAM_AIR_BOX_ENABLED]>0 || frame->plume)) g.budget=MIN(g.budget,512u<<10);
-    if (frame->groomIndices) g.budget=g.hardwareRT ? 4u<<20 : 64u<<10;
     g.adaptWave = !volume && lanes == 4u && c[BS_CAM_HISTORY_COUNT] == 0 &&
                   c[BS_CAM_ADAPTIVE_ERROR] > 0 && c[BS_CAM_MIN_SPP] < c[BS_CAM_SPP];
+    // Keep 128M for volume (no MaxHwStripPixels cap) and multi-wave adaptive (3x3
+    // window clamps to strip tiles); restore 512M on fixed/scalar paths for high-spp occupancy.
+    const uint64_t hwBudget = (!volume && !g.adaptWave) ? (512u << 20) : (128u << 20);
+    g.budget = g.hardwareRT ? hwBudget : (frame->deforming ? 256u << 10 : 2u << 20);
+    if (!g.hardwareRT && (c[BS_CAM_AIR_BOX_ENABLED]>0 || frame->plume)) g.budget=MIN(g.budget,512u<<10);
+    if (frame->groomIndices) g.budget=g.hardwareRT ? 4u<<20 : 64u<<10;
     if (g.adaptWave)
         g.numWaves = adapt_build_waves((uint32_t)c[BS_CAM_SPP], (uint32_t)c[BS_CAM_MIN_SPP], g.waveStart, g.waveEnd);
     uint64_t pixels = MAX(1ull, g.budget / MAX(rays, 1ull));
