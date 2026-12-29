@@ -30,6 +30,7 @@
 #include <wchar.h>
 
 #include "media_shared.h"
+#include "png_check.h"
 #include "../linux/linear_seq.h"
 
 _Thread_local BsMediaErrorSlot bs_media_error_slot;
@@ -312,7 +313,8 @@ uint64_t bloodshot_image_open_slice(const uint8_t *path, uint64_t len,
   unsigned png_turn = 0;
   if (bs_is_png(file, size)) {
     png_turn = bs_png_orientation(file, size);
-    if (!png_turn || png_turn > 8) {
+    if (!png_turn || png_turn > 8 ||
+        !bs_png_valid(file, size, 0x7FFFFFFFu, BS_IMAGE_MAX_PIXELS)) {
       free(file);
       return bs_media_error("invalid, truncated or oversized PNG");
     }

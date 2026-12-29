@@ -1,0 +1,408 @@
+/// Hermetic C23 regression test for src/win/png_check.h (Windows WIC PNG validator).
+namespace tools.win_png_check
+
+priv fn push_chunk(mut out: std.bytes.Bytes, tag: [u8; 4], payload: [u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(tag)
+    out.push_bytes(payload)
+    let crc = std.hash.crc32_from(std.hash.crc32(tag), payload)
+    out.push_u32_be(crc)
+}
+
+priv fn ihdr_bytes(w: u32, h: u32, bd: u8, ct: u8, comp: u8, filt: u8, inter: u8) -> [u8; 13] {
+    [
+        ((w >> 24) & 0xFFu32).to_u8(), ((w >> 16) & 0xFFu32).to_u8(),
+        ((w >> 8) & 0xFFu32).to_u8(), (w & 0xFFu32).to_u8(),
+        ((h >> 24) & 0xFFu32).to_u8(), ((h >> 16) & 0xFFu32).to_u8(),
+        ((h >> 8) & 0xFFu32).to_u8(), (h & 0xFFu32).to_u8(),
+        bd, ct, comp, filt, inter,
+    ]
+}
+
+priv fn build_png(ihdr: [u8], plte: Option<[u8]>, idats: [Vec<u8>], with_iend: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    push_chunk(mut out, [73u8, 72u8, 68u8, 82u8], ihdr)
+    if plte is .Some(p) {
+        push_chunk(mut out, [80u8, 76u8, 84u8, 69u8], p)
+    }
+    for idat in idats {
+        push_chunk(mut out, [73u8, 68u8, 65u8, 84u8], idat.view_of())
+    }
+    if with_iend {
+        let empty: [u8; 0] = []
+        push_chunk(mut out, [73u8, 69u8, 78u8, 68u8], empty)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn adler32(data: [u8]) -> u32 {
+    let s1 = 1u32
+    let s2 = 0u32
+    for b in data {
+        s1 = (s1 + b.to_u32()) % 65521u32
+        s2 = (s2 + s1) % 65521u32
+    }
+    (s2 << 16) | s1
+}
+
+priv fn zlib_stored(raw: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0x78u8, 0x01u8])
+    let n = raw.len().to_u32()
+    let nn = n ^ 0xFFFFu32
+    out.push_bytes([
+        1u8,
+        (n & 0xFFu32).to_u8(), ((n >> 8) & 0xFFu32).to_u8(),
+        (nn & 0xFFu32).to_u8(), ((nn >> 8) & 0xFFu32).to_u8(),
+    ])
+    out.push_bytes(raw)
+    out.push_u32_be(adler32(raw))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn adam7_raw(w: u64, h: u64, bpp: u64, bad_last_filter: bool) -> Vec<u8> {
+    let x0: [u64; 7] = [0, 4, 0, 2, 0, 1, 0]
+    let dx: [u64; 7] = [8, 8, 4, 4, 2, 2, 1]
+    let y0: [u64; 7] = [0, 0, 4, 0, 2, 0, 1]
+    let dy: [u64; 7] = [8, 8, 8, 4, 4, 2, 2]
+    let out: Vec<u8> = []
+    let last_filter_ix = 0u64
+    for p in 0u64..7u64 {
+        if w <= x0[p] || h <= y0[p] { continue }
+        let pw = (w - x0[p] + dx[p] - 1u64) / dx[p]
+        let ph = (h - y0[p] + dy[p] - 1u64) / dy[p]
+        let rb = (pw * bpp + 7u64) / 8u64
+        for r in 0u64..ph {
+            last_filter_ix = out.len()
+            out.push(((p + r) % 5u64).to_u8())
+            for c in 0u64..rb {
+                out.push(((p * 37u64 + r * 13u64 + c * 7u64) % 256u64).to_u8())
+            }
+        }
+    }
+    if bad_last_filter { out[last_filter_ix] = 5u8 }
+    out
+}
+
+priv fn write_case(
+    root: str, mut manifest: str, name: str, expect_ok: bool,
+    max_dim: u32, max_px: u64, bytes: [u8],
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$root/$name.png"
+    std.sys.Fs.write(path, bytes.to_vec())?
+    let flag = if expect_ok { "1" } else { "0" }
+    manifest.push("$flag $max_dim $max_px $path\n")
+}
+
+priv fn harness_source() -> str {
+    let s = ""
+    s.push("#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n")
+    s.push("#include \"src/win/png_check.h\"\n")
+    s.push("static int check_one(int want, uint32_t md, uint64_t mp, const char *path) {\n")
+    s.push("  FILE *f = fopen(path, \"rb\");\n")
+    s.push("  if (!f) { fprintf(stderr, \"open failed: %s\\n\", path); return 1; }\n")
+    s.push("  if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 1; }\n")
+    s.push("  long sz = ftell(f);\n")
+    s.push("  if (sz < 0) { fclose(f); return 1; }\n")
+    s.push("  rewind(f);\n")
+    s.push("  uint8_t *buf = (uint8_t *)malloc(sz > 0 ? (size_t)sz : 1u);\n")
+    s.push("  if (!buf) { fclose(f); return 1; }\n")
+    s.push("  size_t got = sz > 0 ? fread(buf, 1, (size_t)sz, f) : 0u;\n")
+    s.push("  fclose(f);\n")
+    s.push("  if (got != (size_t)sz) { free(buf); return 1; }\n")
+    s.push("  int ok = bs_png_valid(buf, got, md, mp) ? 1 : 0;\n")
+    s.push("  free(buf);\n")
+    s.push("  if (ok != want) {\n")
+    s.push("    fprintf(stderr, \"mismatch for %s: got %d want %d\\n\", path, ok, want);\n")
+    s.push("    return 1;\n")
+    s.push("  }\n")
+    s.push("  return 0;\n")
+    s.push("}\n")
+    s.push("static int check_huff_edges(void) {\n")
+    s.push("  BsPngHuff h;\n")
+    s.push("  uint8_t over[3] = {1, 1, 1};\n")
+    s.push("  uint8_t inc[3] = {2, 2, 0};\n")
+    s.push("  uint8_t single[2] = {1, 0};\n")
+    s.push("  uint8_t empty[2] = {0, 0};\n")
+    s.push("  if (bs_png_huff_build(&h, over, 3u, false)) return 1;\n")
+    s.push("  if (bs_png_huff_build(&h, inc, 3u, false)) return 1;\n")
+    s.push("  if (bs_png_huff_build(&h, empty, 2u, false)) return 1;\n")
+    s.push("  if (!bs_png_huff_build(&h, empty, 2u, true)) return 1;\n")
+    s.push("  if (!bs_png_huff_build(&h, single, 2u, false)) return 1;\n")
+    s.push("  if (bs_png_valid(NULL, 0, 0, 0)) return 1;\n")
+    s.push("  return 0;\n")
+    s.push("}\n")
+    s.push("int main(int argc, char **argv) {\n")
+    s.push("  if (argc != 2) return 2;\n")
+    s.push("  if (check_huff_edges() != 0) { fprintf(stderr, \"huff edge failed\\n\"); return 1; }\n")
+    s.push("  FILE *m = fopen(argv[1], \"r\");\n")
+    s.push("  if (!m) return 2;\n")
+    s.push("  int want = 0, count = 0;\n")
+    s.push("  unsigned long md = 0;\n")
+    s.push("  unsigned long long mp = 0;\n")
+    s.push("  char path[1024];\n")
+    s.push("  while (fscanf(m, \"%d %lu %llu %1023s\", &want, &md, &mp, path) == 4) {\n")
+    s.push("    if (check_one(want, (uint32_t)md, (uint64_t)mp, path) != 0) { fclose(m); return 1; }\n")
+    s.push("    count++;\n")
+    s.push("  }\n")
+    s.push("  fclose(m);\n")
+    s.push("  if (count < 40) { fprintf(stderr, \"too few cases: %d\\n\", count); return 1; }\n")
+    s.push("  return 0;\n")
+    s.push("}\n")
+    move s
+}
+
+test "tools.win_png_check: accepts valid PNGs and rejects corrupt or truncated streams" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let maps_c = std.sys.Fs.read_text("src/linux/trace/maps.c")?
+        assert maps_c.contains("#include \"../../win/png_check.h\"")
+        assert maps_c.contains("bs_png_valid(data,(size_t)len,BS_MAP_MAX_DIM,BS_MAP_MAX_TEXELS)")
+        let img_c = std.sys.Fs.read_text("src/win/image.c")?
+        assert img_c.contains("#include \"png_check.h\"")
+        assert img_c.contains("bs_png_valid(file, size, 0x7FFFFFFFu, BS_IMAGE_MAX_PIXELS)")
+
+        let (pid, nonce) = std.sys.Fs.temp_seed("win-png-check")
+        let root = "target/win-png-check-${pid}-${nonce}"
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        std.sys.Fs.make_dir_all(root)?
+
+        let manifest = ""
+        let raw2x2: [u8; 18] = [
+            0u8, 220u8, 40u8, 10u8, 255u8, 10u8, 200u8, 40u8, 255u8,
+            0u8, 40u8, 10u8, 220u8, 255u8, 128u8, 128u8, 128u8, 255u8,
+        ]
+        let ih2 = ihdr_bytes(2u32, 2u32, 8u8, 6u8, 0u8, 0u8, 0u8)
+        let z_def = std.compress.deflate.deflate_zlib(raw2x2)
+        let z_store = zlib_stored(raw2x2)
+
+        // Valid: default deflate, stored (BTYPE=0), fixed (BTYPE=1) 1x1 gray [0, 0], dynamic (BTYPE=2).
+        write_case(root, mut manifest, "ok_def", true, 0u32, 0u64,
+            build_png(ih2, .None, [z_def.clone()], true).view_of())?
+        write_case(root, mut manifest, "ok_stored", true, 0u32, 0u64,
+            build_png(ih2, .None, [z_store.clone()], true).view_of())?
+        // Hand-encoded RFC 1951 BFINAL=1, BTYPE=1 (fixed Huffman) for [0x00, 0x00] (1x1 gray8).
+        // lit 0 = 00110000 (8b MSB-first -> 00001100 LSB-first = 0x0C), EOB 256 = 0000000 (7b).
+        // bits: 011 (3b) | 00001100 (8b) | 00001100 (8b) | 0000000 (7b) = 26b -> 0x63, 0x60, 0x00, 0x00.
+        // Adler-32([0, 0]) = (2 << 16) | 1 = 0x00020001.
+        let z_fixed: Vec<u8> = [0x78u8, 0x9Cu8, 0x63u8, 0x60u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8, 0x01u8]
+        let ih1g = ihdr_bytes(1u32, 1u32, 8u8, 0u8, 0u8, 0u8, 0u8)
+        write_case(root, mut manifest, "ok_fixed", true, 0u32, 0u64,
+            build_png(ih1g, .None, [z_fixed], true).view_of())?
+
+        // Larger 64x32 RGBA8 exercising dynamic Huffman, back-references, and all 5 filter bytes (0..4).
+        let big: Vec<u8> = []
+        for r in 0u64..32u64 {
+            big.push((r % 5u64).to_u8())
+            for c in 0u64..(64u64 * 4u64) {
+                big.push(((r * 11u64 + (c % 17u64) * 19u64) % 256u64).to_u8())
+            }
+        }
+        let z_big = std.compress.deflate.deflate_zlib_level(big.view_of(), 6u8)
+        write_case(root, mut manifest, "ok_dynamic", true, 64u32, 2048u64,
+            build_png(ihdr_bytes(64u32, 32u32, 8u8, 6u8, 0u8, 0u8, 0u8), .None, [z_big.clone()], true).view_of())?
+        // Same valid PNG rejected when exceeding caller's max_dim or max_pixels.
+        write_case(root, mut manifest, "bad_max_dim", false, 32u32, 0u64,
+            build_png(ihdr_bytes(64u32, 32u32, 8u8, 6u8, 0u8, 0u8, 0u8), .None, [z_big.clone()], true).view_of())?
+        write_case(root, mut manifest, "bad_max_px", false, 0u32, 2047u64,
+            build_png(ihdr_bytes(64u32, 32u32, 8u8, 6u8, 0u8, 0u8, 0u8), .None, [z_big], true).view_of())?
+
+        // Valid: multi-IDAT including leading/middle/trailing empty IDAT and 1-byte splits.
+        let splits: Vec<Vec<u8>> = [[]]
+        for i in 0u64..z_def.len() {
+            splits.push([z_def[i]])
+            if i == 3u64 { splits.push([]) }
+        }
+        splits.push([])
+        write_case(root, mut manifest, "ok_multi_idat", true, 0u32, 0u64,
+            build_png(ih2, .None, splits.view_of(), true).view_of())?
+
+        // Valid: 16-bit RGBA, 16-bit gray, gray+alpha, RGB, 1/2/4-bit gray, 1/8-bit palette.
+        let r16: [u8; 9] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+        write_case(root, mut manifest, "ok_rgba16", true, 0u32, 0u64,
+            build_png(ihdr_bytes(1u32, 1u32, 16u8, 6u8, 0u8, 0u8, 0u8), .None, [std.compress.deflate.deflate_zlib(r16)], true).view_of())?
+        write_case(root, mut manifest, "ok_gray16", true, 0u32, 0u64,
+            build_png(ihdr_bytes(1u32, 1u32, 16u8, 0u8, 0u8, 0u8, 0u8), .None, [zlib_stored([0u8, 0x12u8, 0x34u8])], true).view_of())?
+        write_case(root, mut manifest, "ok_ga8", true, 0u32, 0u64,
+            build_png(ihdr_bytes(1u32, 1u32, 8u8, 4u8, 0u8, 0u8, 0u8), .None, [zlib_stored([0u8, 90u8, 200u8])], true).view_of())?
+        write_case(root, mut manifest, "ok_rgb8", true, 0u32, 0u64,
+            build_png(ihdr_bytes(1u32, 1u32, 8u8, 2u8, 0u8, 0u8, 0u8), .None, [zlib_stored([0u8, 10u8, 20u8, 30u8])], true).view_of())?
+        write_case(root, mut manifest, "ok_gray1", true, 0u32, 0u64,
+            build_png(ihdr_bytes(5u32, 1u32, 1u8, 0u8, 0u8, 0u8, 0u8), .None, [zlib_stored([0u8, 0xA8u8])], true).view_of())?
+        write_case(root, mut manifest, "ok_gray2", true, 0u32, 0u64,
+            build_png(ihdr_bytes(3u32, 1u32, 2u8, 0u8, 0u8, 0u8, 0u8), .None, [zlib_stored([0u8, 0xE4u8])], true).view_of())?
+        write_case(root, mut manifest, "ok_gray4", true, 0u32, 0u64,
+            build_png(ihdr_bytes(3u32, 1u32, 4u8, 0u8, 0u8, 0u8, 0u8), .None, [zlib_stored([0u8, 0x12u8, 0x30u8])], true).view_of())?
+        let pal2: [u8; 6] = [0u8, 0u8, 0u8, 255u8, 128u8, 0u8]
+        write_case(root, mut manifest, "ok_pal1", true, 0u32, 0u64,
+            build_png(ihdr_bytes(2u32, 1u32, 1u8, 3u8, 0u8, 0u8, 0u8), .Some(pal2), [zlib_stored([0u8, 0x40u8])], true).view_of())?
+        write_case(root, mut manifest, "ok_pal8", true, 0u32, 0u64,
+            build_png(ihdr_bytes(2u32, 1u32, 8u8, 3u8, 0u8, 0u8, 0u8), .Some(pal2), [zlib_stored([0u8, 0u8, 1u8])], true).view_of())?
+
+        // Valid: Adam7 interlaced (1x1, 3x5, 9x9 RGBA8) + invalid Adam7 filter byte.
+        for (aw, ah) in [(1u64, 1u64), (3u64, 5u64), (9u64, 9u64)] {
+            let ar = adam7_raw(aw, ah, 32u64, false)
+            let az = std.compress.deflate.deflate_zlib(ar.view_of())
+            write_case(root, mut manifest, "ok_adam7_${aw}x${ah}", true, 0u32, 0u64,
+                build_png(ihdr_bytes(aw.to_u32(), ah.to_u32(), 8u8, 6u8, 0u8, 0u8, 1u8), .None, [az], true).view_of())?
+        }
+        let ar_bad = adam7_raw(9u64, 9u64, 32u64, true)
+        write_case(root, mut manifest, "bad_adam7_filter", false, 0u32, 0u64,
+            build_png(ihdr_bytes(9u32, 9u32, 8u8, 6u8, 0u8, 0u8, 1u8), .None, [std.compress.deflate.deflate_zlib(ar_bad.view_of())], true).view_of())?
+
+        // Valid: ancillary chunk with bad CRC is tolerated (matching libpng).
+        let anc = std.bytes.Bytes.new()
+        anc.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+        push_chunk(mut anc, [73u8, 72u8, 68u8, 82u8], ih2)
+        anc.push_u32_be(1u32)
+        anc.push_bytes([116u8, 69u8, 88u8, 116u8, 65u8, 0u8, 0u8, 0u8, 0u8])
+        push_chunk(mut anc, [73u8, 68u8, 65u8, 84u8], z_def.view_of())
+        let empty: [u8; 0] = []
+        push_chunk(mut anc, [73u8, 69u8, 78u8, 68u8], empty)
+        write_case(root, mut manifest, "ok_ancillary_crc", true, 0u32, 0u64, anc.view_of())?
+
+        // Exact 3 damaged PNGs from src/host/tests/image_embedded_tests.blood (#799).
+        let bad_idat: Vec<u8> = [0x78u8, 0x9Cu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+        write_case(root, mut manifest, "bad_799_corrupt", false, 0u32, 0u64,
+            build_png(ih2, .None, [bad_idat], true).view_of())?
+        write_case(root, mut manifest, "bad_799_trunc_idat", false, 0u32, 0u64,
+            build_png(ih2, .None, [z_def.view_of()[0..4].to_vec()], true).view_of())?
+        write_case(root, mut manifest, "bad_799_no_iend", false, 0u32, 0u64,
+            build_png(ih2, .None, [z_def.clone()], false).view_of())?
+
+        // Bad signature, missing/short IHDR, zero dim, bad ct/bd, bad comp/filt/inter, PLTE errors.
+        let bad_sig = build_png(ih2, .None, [z_def.clone()], true)
+        bad_sig[0] = 0u8
+        write_case(root, mut manifest, "bad_sig", false, 0u32, 0u64, bad_sig.view_of())?
+        write_case(root, mut manifest, "bad_ihdr_len", false, 0u32, 0u64,
+            build_png(ih2[0..12], .None, [z_def.clone()], true).view_of())?
+        write_case(root, mut manifest, "bad_zero_w", false, 0u32, 0u64,
+            build_png(ihdr_bytes(0u32, 2u32, 8u8, 6u8, 0u8, 0u8, 0u8), .None, [z_def.clone()], true).view_of())?
+        write_case(root, mut manifest, "bad_ct_bd", false, 0u32, 0u64,
+            build_png(ihdr_bytes(2u32, 2u32, 4u8, 6u8, 0u8, 0u8, 0u8), .None, [z_def.clone()], true).view_of())?
+        write_case(root, mut manifest, "bad_comp", false, 0u32, 0u64,
+            build_png(ihdr_bytes(2u32, 2u32, 8u8, 6u8, 1u8, 0u8, 0u8), .None, [z_def.clone()], true).view_of())?
+        write_case(root, mut manifest, "bad_filt_method", false, 0u32, 0u64,
+            build_png(ihdr_bytes(2u32, 2u32, 8u8, 6u8, 0u8, 1u8, 0u8), .None, [z_def.clone()], true).view_of())?
+        write_case(root, mut manifest, "bad_inter", false, 0u32, 0u64,
+            build_png(ihdr_bytes(2u32, 2u32, 8u8, 6u8, 0u8, 0u8, 2u8), .None, [z_def.clone()], true).view_of())?
+        write_case(root, mut manifest, "bad_no_plte", false, 0u32, 0u64,
+            build_png(ihdr_bytes(2u32, 1u32, 8u8, 3u8, 0u8, 0u8, 0u8), .None, [zlib_stored([0u8, 0u8, 0u8])], true).view_of())?
+        write_case(root, mut manifest, "bad_gray_plte", false, 0u32, 0u64,
+            build_png(ih1g, .Some(pal2), [zlib_stored([0u8, 0u8])], true).view_of())?
+        write_case(root, mut manifest, "bad_no_idat", false, 0u32, 0u64,
+            build_png(ih2, .None, [], true).view_of())?
+
+        // Non-consecutive IDAT and nonzero-length IEND.
+        let nonc = std.bytes.Bytes.new()
+        nonc.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+        push_chunk(mut nonc, [73u8, 72u8, 68u8, 82u8], ih2)
+        push_chunk(mut nonc, [73u8, 68u8, 65u8, 84u8], z_def.view_of()[0..4])
+        push_chunk(mut nonc, [116u8, 69u8, 88u8, 116u8], [65u8])
+        push_chunk(mut nonc, [73u8, 68u8, 65u8, 84u8], z_def.view_of()[4..])
+        push_chunk(mut nonc, [73u8, 69u8, 78u8, 68u8], empty)
+        write_case(root, mut manifest, "bad_nonconsec_idat", false, 0u32, 0u64, nonc.view_of())?
+
+        let iend1 = std.bytes.Bytes.new()
+        iend1.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+        push_chunk(mut iend1, [73u8, 72u8, 68u8, 82u8], ih2)
+        push_chunk(mut iend1, [73u8, 68u8, 65u8, 84u8], z_def.view_of())
+        push_chunk(mut iend1, [73u8, 69u8, 78u8, 68u8], [0u8])
+        write_case(root, mut manifest, "bad_iend_len", false, 0u32, 0u64, iend1.view_of())?
+
+        // Bad critical-chunk CRCs (IHDR, IDAT, IEND).
+        let bad_ihdr_crc = build_png(ih2, .None, [z_def.clone()], true)
+        bad_ihdr_crc[32] = bad_ihdr_crc[32] ^ 1u8
+        write_case(root, mut manifest, "bad_ihdr_crc", false, 0u32, 0u64, bad_ihdr_crc.view_of())?
+        let bad_idat_crc = build_png(ih2, .None, [z_def.clone()], true)
+        let ic = bad_idat_crc.len() - 13u64
+        bad_idat_crc[ic] = bad_idat_crc[ic] ^ 1u8
+        write_case(root, mut manifest, "bad_idat_crc", false, 0u32, 0u64, bad_idat_crc.view_of())?
+        let bad_iend_crc = build_png(ih2, .None, [z_def.clone()], true)
+        let ec = bad_iend_crc.len() - 1u64
+        bad_iend_crc[ec] = bad_iend_crc[ec] ^ 1u8
+        write_case(root, mut manifest, "bad_iend_crc", false, 0u32, 0u64, bad_iend_crc.view_of())?
+
+        // Bad zlib header (FCHECK, CINFO=8, FDICT=1), bad NLEN, BTYPE=3, dist past output,
+        // bad/truncated Adler-32, bad filter byte, 1-byte-short, 1-byte-long.
+        let z_fcheck = z_store.clone()
+        z_fcheck[1] = z_fcheck[1] ^ 1u8
+        write_case(root, mut manifest, "bad_zlib_fcheck", false, 0u32, 0u64,
+            build_png(ih2, .None, [z_fcheck], true).view_of())?
+        let z_cinfo = z_store.clone()
+        z_cinfo[0] = 0x88u8
+        z_cinfo[1] = (31u32 - ((0x8800u32) % 31u32)).to_u8()
+        write_case(root, mut manifest, "bad_zlib_cinfo", false, 0u32, 0u64,
+            build_png(ih2, .None, [z_cinfo], true).view_of())?
+        let z_fdict = z_store.clone()
+        z_fdict[0] = 0x78u8
+        z_fdict[1] = 0xBBu8 // (0x78BB) % 31 == 0, FDICT (0x20) set
+        write_case(root, mut manifest, "bad_zlib_fdict", false, 0u32, 0u64,
+            build_png(ih2, .None, [z_fdict], true).view_of())?
+        let z_nlen = z_store.clone()
+        z_nlen[5] = z_nlen[5] ^ 1u8
+        write_case(root, mut manifest, "bad_stored_nlen", false, 0u32, 0u64,
+            build_png(ih2, .None, [z_nlen], true).view_of())?
+        let z_bt3: Vec<u8> = [0x78u8, 0x9Cu8, 0x07u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+        write_case(root, mut manifest, "bad_btype3", false, 0u32, 0u64,
+            build_png(ih1g, .None, [z_bt3], true).view_of())?
+        // Fixed Huffman: BFINAL=1, BTYPE=1 (011), sym 257 = 0000001 (7b MSB -> 1000000 LSB), dist 0 (00000) at total=0.
+        let z_dist: Vec<u8> = [0x78u8, 0x9Cu8, 0x03u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+        write_case(root, mut manifest, "bad_dist_oob", false, 0u32, 0u64,
+            build_png(ih2, .None, [z_dist], true).view_of())?
+        let z_adler = z_store.clone()
+        let al = z_adler.len() - 1u64
+        z_adler[al] = z_adler[al] ^ 1u8
+        write_case(root, mut manifest, "bad_adler", false, 0u32, 0u64,
+            build_png(ih2, .None, [z_adler], true).view_of())?
+        write_case(root, mut manifest, "bad_adler_trunc", false, 0u32, 0u64,
+            build_png(ih2, .None, [z_store.view_of()[0..(z_store.len() - 1u64)].to_vec()], true).view_of())?
+        let raw_filt = raw2x2.to_vec()
+        raw_filt[9] = 5u8
+        write_case(root, mut manifest, "bad_row_filter", false, 0u32, 0u64,
+            build_png(ih2, .None, [zlib_stored(raw_filt.view_of())], true).view_of())?
+        write_case(root, mut manifest, "bad_short", false, 0u32, 0u64,
+            build_png(ih2, .None, [zlib_stored(raw2x2[0..17])], true).view_of())?
+        let raw_long = raw2x2.to_vec()
+        raw_long.push(0u8)
+        write_case(root, mut manifest, "bad_long", false, 0u32, 0u64,
+            build_png(ih2, .None, [zlib_stored(raw_long.view_of())], true).view_of())?
+
+        // All real repo PNG assets under assets/pictures/.
+        let pics = std.sys.Fs.list("assets/pictures")?
+        let pic_count = 0u64
+        for entry in pics {
+            if entry.name.ends_with(".png") {
+                manifest.push("1 0 0 assets/pictures/${entry.name}\n")
+                pic_count += 1u64
+            }
+        }
+        assert pic_count > 0u64
+
+        let manifest_path = "$root/manifest.txt"
+        let src = "$root/harness.c"
+        let bin = "$root/harness${std.os.os_names(std.os.target()).exe_suffix}"
+        std.sys.write_text(manifest_path, manifest)?
+        std.sys.write_text(src, harness_source())?
+
+        let cc_bin = match std.sys.Env.var("BLOOD_CC") {
+            .Some(v) if v.len() > 0 => v
+            _ => "clang"
+        }
+        let cc = std.sys.command(cc_bin)
+        cc.args = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-I."]
+        if std.os.target() is .Windows {
+            cc.args.push("-D_CRT_SECURE_NO_WARNINGS")
+        }
+        cc.args.push(src)
+        cc.args.push("-o")
+        cc.args.push(bin.clone())
+        let built = std.sys.Process.run_status(cc)?
+        assert built.stderr == "" && built.status == (std.sys.Exit.Code { code: 0 })
+
+        let run = std.sys.command(bin)
+        run.args = [manifest_path]
+        let ran = std.sys.Process.run_status(run)?
+        assert ran.stderr == "" && ran.status == (std.sys.Exit.Code { code: 0 })
+    }
+}
