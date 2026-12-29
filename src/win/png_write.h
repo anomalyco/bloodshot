@@ -2,7 +2,9 @@
 // Avoids a zlib dependency when saving resolved stills; static helpers only.
 #pragma once
 #ifdef _WIN32
+#include "../gpu/color_transfer_abi.h"
 #include "media_shared.h"
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,9 +42,37 @@ static bool win_chunk(FILE *f, const char *type, const uint8_t *data,
   return win_be32(f, n) && win_put(f, type, 4) && win_put(f, data, n) &&
          win_be32(f, crc);
 }
+// The resolved BGRA8UnormSrgb canvas stores sRGB(linear * alpha). Undo the
+// transfer before dividing by alpha, clamp to [0, 1], and re-encode straight
+// sRGB (matching src/mac/avwriter_mac.m and src/host/capture/capture_png.blood).
+static uint8_t win_unpremul_u8(uint8_t c, uint8_t a) {
+  if (a == 255u)
+    return c;
+  if (a == 0u || c == 0u)
+    return 0u;
+  const double s = (double)c / 255.0;
+  const double premul =
+      s <= BS_SRGB_SIG_KNEE
+          ? s / BS_SRGB_SLOPE
+          : pow((s + BS_SRGB_OFFSET) / BS_SRGB_SCALE, BS_SRGB_GAMMA);
+  const double lin = premul / ((double)a / 255.0);
+  if (lin >= 1.0)
+    return 255u;
+  if (!(lin > 0.0))
+    return 0u;
+  const double e =
+      lin <= BS_SRGB_LIN_KNEE
+          ? lin * BS_SRGB_SLOPE
+          : BS_SRGB_SCALE * pow(lin, 1.0 / BS_SRGB_GAMMA) - BS_SRGB_OFFSET;
+  if (e >= 1.0)
+    return 255u;
+  if (!(e > 0.0))
+    return 0u;
+  return (uint8_t)(e * 255.0 + 0.5);
+}
 // A straight-alpha 8-bit RGBA PNG with stored (uncompressed) deflate blocks, so
 // saving a still needs no zlib header on Windows (matching windows-c-syntax).
-// Rows come from the resolved texture.
+// Rows come from the resolved premultiplied BGRA8UnormSrgb texture.
 static bool win_png(const char *path, const uint8_t *bgra, uint32_t w,
                     uint32_t h) {
   // PNG limits both IHDR dimensions and single-chunk lengths to 2^31 - 1.
@@ -107,10 +137,21 @@ static bool win_png(const char *path, const uint8_t *bgra, uint32_t w,
         for (uint32_t x = 0; x < w; x++) {
           size_t off = (size_t)x * 4u;
           const uint8_t *p = src_row + off;
-          row[1u + off] = p[2];
-          row[2u + off] = p[1];
-          row[3u + off] = p[0];
-          row[4u + off] = p[3];
+          uint8_t a = p[3];
+          if (a == 255u) {
+            row[1u + off] = p[2];
+            row[2u + off] = p[1];
+            row[3u + off] = p[0];
+          } else if (a == 0u) {
+            row[1u + off] = 0u;
+            row[2u + off] = 0u;
+            row[3u + off] = 0u;
+          } else {
+            row[1u + off] = win_unpremul_u8(p[2], a);
+            row[2u + off] = win_unpremul_u8(p[1], a);
+            row[3u + off] = win_unpremul_u8(p[0], a);
+          }
+          row[4u + off] = a;
         }
       }
       size_t rem = row_size - at;
