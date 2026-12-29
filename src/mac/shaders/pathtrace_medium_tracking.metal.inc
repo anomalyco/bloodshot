@@ -80,13 +80,18 @@ inline MediumDDA medium_dda(device const MapBank &bank, device const HeteroMediu
 // Consume one exponential variate in optical depth. A face crossing costs
 // neither a collision from max_steps nor a random draw. Crossing tied axes
 // together handles edges and corners without a world-space epsilon.
-inline bool medium_collision(thread MediumDDA &d, device const MapBank &bank, device const HeteroMedium &m,
-                             float reach, float floorRate, bool emission, thread uint &key) {
+// Always inline into hetero_transmittance so MediumDDA stays in SSA registers
+// instead of passing a 112-byte thread-stack alloca across a helper call.
+__attribute__((always_inline)) inline bool medium_collision(
+    thread MediumDDA &d, device const MapBank &bank, device const HeteroMedium &m,
+    float reach, float floorRate, bool emission, thread uint &key) {
     key = hash32(key + 0x9e3779b9u);
-    float tau = -log(1.f - (float(key >> 9) + .5f) * 0x1p-23f);
-    while (tau >= (d.end - d.t) * d.rate) {
-        if (d.end >= reach) return false;
-        tau = max(0.f, tau - (d.end - d.t) * d.rate);
+    float tau = -precise::log(1.f - (float(key >> 9) + .5f) * 0x1p-23f);
+    for (;;) {
+        float span = (d.end - d.t) * d.rate;
+        if (d.rate > 0.f && tau < span) break;
+        if (!(d.end < reach)) return false;
+        tau = max(0.f, tau - span);
         d.t = d.end;
         uint3 c = uint3(d.cell);
         float4 upper = float4(bank.volumeBounds[m.meta.x][(c.z * d.dims.y + c.y) * d.dims.x + c.x]);
@@ -104,21 +109,29 @@ inline bool medium_collision(thread MediumDDA &d, device const MapBank &bank, de
         if (emission && upper.z * mask > 0.f) rate = max(rate, d.budget);
         d.rate = rate > 0.f ? max(min(rate, global), floorRate) : 0.f;
 
-        float edge = min(d.next.x, min(d.next.y, d.next.z));
-        d.end = min(edge, reach);
+        float edge = reach;
+        if (d.next.x < edge) edge = d.next.x;
+        if (d.next.y < edge) edge = d.next.y;
+        if (d.next.z < edge) edge = d.next.z;
+        d.end = edge;
         bool3 crossFace = d.next <= d.end;
         d.cell += select(int3(0), d.stride, crossFace);
         d.next = select(d.next, d.next + d.delta, crossFace);
         d.next = select(d.next, float3(INFINITY), d.cell == d.last);
     }
-    d.t = min(d.end, d.t + tau / d.rate);
+    if (!(d.rate > 0.f)) return false;
+    float nextT = d.t + tau / d.rate;
+    d.t = nextT < d.end ? nextT : d.end;
     return d.t < reach;
 }
 
-inline float3 hetero_transmittance(device const MapBank &bank, device const HeteroMedium &m,
-                                   device const Object &o, float time, float3 origin, float3 dir,
-                                   float dist, uint key) {
-    if (dist <= 0.f) return float3(1.f);
+// Keep the brick-DDA ratio-tracking walk outside visibility_skipped()'s
+// ray-query loop (where software BVH lowering expands intersection_query into
+// the caller's stack frame) so analytic OBB and TLAS-hull paths share one body.
+__attribute__((noinline)) float3 hetero_transmittance(
+    device const MapBank &bank, device const HeteroMedium &m,
+    device const Object &o, float time, float3 origin, float3 dir, float dist, uint key) {
+    if (!(dist > 0.f)) return float3(1.f);
     float3 lo, ld;
     hetero_to_local_ray(o, time, origin, dir, lo, ld);
     float3 tr = float3(1.f);
