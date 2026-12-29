@@ -476,6 +476,9 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 }
                 flux=screen ? screen_flux(o,hit,vertices,indices,bank,r.direction,width+spread*hit.distance,time) :
                               emitted(o,pos,-r.direction,bank,spread);
+#if SPECIALIZE
+                if (sphereHit) flux*=sphere_tint(scene.spheres,hit.primitive_id);
+#endif
             }
             float ss=lamp_specular_scale(o);
             float ds=lamp_diffuse_scale(o);

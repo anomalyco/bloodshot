@@ -259,7 +259,7 @@ static inline Surface sphere_surface(device const Object &o, device const MapBan
             1.0f,
             n,
             o.emit.w,
-            o.emit.rgb,
+            o.emit.rgb * tint,
             pitch,
             n,
             float2(1.0f, 0.0f),
@@ -302,7 +302,7 @@ static inline Surface sphere_surface(device const Object &o, device const MapBan
     float rough = o.base.w;
     float coatRough = o.optic.y;
     float metallic = o.emit.w;
-    float3 emission = o.emit.rgb;
+    float3 emission = o.emit.rgb * tint;
     float ao = 1.0f;
     float2 tissue = float2(1.0f, 0.0f);
 

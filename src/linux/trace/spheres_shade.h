@@ -158,6 +158,7 @@ static inline V sp_tint(const PtSpheres *sp, uint32_t prim) {
             (float)((bits >> 8u) & 0xFFu),
             (float)((bits >> 16u) & 0xFFu)) * (1.f / 255.f);
 }
+V pt_sphere_tint(const PtSpheres *sp, uint32_t prim) { return sp_tint(sp, prim); }
 
 static inline V sp_quat_rot(V4 q, V v) {
   const V t = 2.f * cross(q.xyz, v);
@@ -192,7 +193,7 @@ Surface pt_sphere_surface(const World *w, Hit h, Ray r, float time,
   if (!sp->has_rot && !any_map && !ext_bits) {
     const Axes f = basis(n);
     return (Surface){
-      f, f, pos, local, n, clip(m->base.xyz * tint), m->emit.xyz,
+      f, f, pos, local, n, clip(m->base.xyz * tint), m->emit.xyz * tint,
       sat(m->base.w), sat(m->optic.y), 0.f, m->emit.w, sat(m->x.w), 1.f,
       width, front, n, {1.f, 0.f}, {0.f, 0.f}, 0.f, 0.f, 0.f, rgb(1.f),
       m->finish.x, keep_ext ? w->maps : NULL, keep_ext ? ext : NULL, {0}, 0.f
@@ -228,7 +229,7 @@ Surface pt_sphere_surface(const World *w, Hit h, Ray r, float time,
   float rough = m->base.w;
   float coat_rough = m->optic.y;
   float metallic = m->emit.w;
-  V emission = m->emit.xyz;
+  V emission = m->emit.xyz * tint;
   float ao = 1.f;
   V2 tissue = {1.f, 0.f};
   PtMaskCoord mc = {0};

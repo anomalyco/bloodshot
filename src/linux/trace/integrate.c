@@ -195,6 +195,7 @@ static inline __attribute__((always_inline)) V path(
         if (eye && !depth && mask==Primary) eye->transmittance*=ct;
       }
       V flux=pt_emitted(w,o,r.o+h.t*r.d,-r.d);
+      if (pt_is_sphere_hit(w,h.id)) flux*=pt_sphere_tint(w->spheres,h.tri);
       float ss=pt_lamp_specular_scale(m),ds=pt_lamp_diffuse_scale(m);
       if (ss<1.f || ds<1.f) flux*=rgb(ds)+(ss-ds)*last_gloss;
       V emitted=weight*flux*ratio;

@@ -235,6 +235,7 @@ void pt_spheres_attach(World *w,const Scene *s,bool *sweep);
 void pt_spheres_hit(const struct PtSpheres *sp,uint32_t obj_base,Ray r,float time,
                     uint32_t mask,float start,Hit *h,bool any);
 V pt_sphere_hit_frame(const struct PtSpheres *sp,uint32_t prim,float time,V fallback,V *pos);
+V pt_sphere_tint(const struct PtSpheres *sp,uint32_t prim);
 const char *pt_reveal_pending(const float *p,uint64_t n);
 void pt_reveal_clear_pending(void);
 void pt_reveal_reset(Scene *s);
