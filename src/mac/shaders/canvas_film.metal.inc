@@ -88,3 +88,51 @@ kernel void film_444(texture2d<float, access::read> src [[texture(0)]],
     float3 code = float3(16.0f + 219.0f * v.x, 128.0f + 224.0f * v.yz) * (256.0f / 65535.0f);
     dst.write(float4(c.a, code), p);
 }
+
+// Converts a decoded 16-bit RGBA16Unorm video frame (64RGBALE) into linear,
+// premultiplied RGBA16Float. Bit 0 of `flags`: already premultiplied;
+// bit 1: source RGB is already linear (skip IEC 61966-2-1 sRGB EOTF);
+// bit 2: source carries an alpha channel (otherwise force alpha = 1).
+kernel void film_linearize(texture2d<float, access::read> src [[texture(0)]],
+                           texture2d<float, access::write> dst [[texture(1)]],
+                           constant uint &flags [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
+    float4 c = src.read(p);
+    float a = (flags & 4u) != 0u ? saturate(c.a) : 1.0f;
+    float3 rgb = (flags & 2u) != 0u ? c.rgb : sf_to_lin(saturate(c.rgb));
+    if ((flags & 1u) == 0u) rgb *= a;
+    dst.write(float4(rgb, a), p);
+}
+
+// Samples a linear, premultiplied RGBA16Float external plate into a canvas-sized
+// float target, matching pkg/ui's image_fs (rect and clip in logical points,
+// linear clamp-to-edge sampling, premultiplied tint, zero outside rect or clip).
+struct FilmPlate {
+    float4 rect;
+    float4 clip;
+    float4 uv;
+    float4 tint;
+    float inv_scale;
+    float pad[3];
+};
+kernel void film_plate(texture2d<float, access::sample> src [[texture(0)]],
+                       texture2d<float, access::write> dst [[texture(1)]],
+                       constant FilmPlate &u [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
+    float2 pt = (float2(p) + 0.5f) * u.inv_scale;
+    bool outside = !(u.rect.z > 0.0f) || !(u.rect.w > 0.0f) ||
+                   pt.x < u.rect.x || pt.x >= u.rect.x + u.rect.z ||
+                   pt.y < u.rect.y || pt.y >= u.rect.y + u.rect.w;
+    if (!outside && any(u.clip != 0.0f)) {
+        outside = !(u.clip.z > 0.0f) || !(u.clip.w > 0.0f) ||
+                  pt.x < u.clip.x || pt.x >= u.clip.x + u.clip.z ||
+                  pt.y < u.clip.y || pt.y >= u.clip.y + u.clip.w;
+    }
+    if (outside) {
+        dst.write(float4(0.0f), p);
+        return;
+    }
+    float2 t = (pt - u.rect.xy) / u.rect.zw;
+    float2 uv = mix(u.uv.xy, u.uv.zw, t);
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float4 col = src.sample(s, uv) * u.tint;
+    dst.write(col.a <= 0.0005f ? float4(0.0f) : col, p);
+}

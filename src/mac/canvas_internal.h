@@ -51,6 +51,7 @@ enum {
 
 // Draw in UI order on a fresh, transparent target. Geometry is borrowed only until return.
 struct QuadInst;
+struct ImageInst;
 struct TriInst;
 enum { BS_UI_OVERLAY = 4 }; // ui.QUAD_OVERLAY, also used by triangles
 bool bs_batch_raster(id<MTLCommandBuffer> cb, id<MTLTexture> target,
@@ -259,6 +260,7 @@ typedef struct {
     BsAvTarget av;                 // av.dst nil: the frame stays on the canvas
     uint64_t av_handle;
     bool deep;                     // the picture so far is `film`, not `frame`
+    bool deep_active;              // true only between canvas_begin(deep) and end_frame
     bool blur_on;
     float blur_weight;
     uint32_t blur_flags;           // BS_BLUR_*
@@ -335,6 +337,14 @@ bool bs_film_load(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> src, cha
 bool bs_film_layer(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> src, char *err, size_t cap);
 bool bs_film_tails(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> hud, char *err, size_t cap);
 id<MTLTexture> bs_film_finished(const BsCanvas *cv);
+enum { BS_FILM_VIDEO_PREMUL = 1u, BS_FILM_VIDEO_LINEAR = 2u, BS_FILM_VIDEO_ALPHA = 4u };
+bool bs_canvas_deep_active(void);
+void bs_film_video_clear_bound(void);
+void bs_film_video_set_bound(uint32_t slot, id<MTLTexture> tex);
+id<MTLTexture> bs_film_video_bound_tex(uint32_t slot);
+id<MTLTexture> bs_film_video_linearize(CVPixelBufferRef pixels, uint32_t flags, char *err, size_t cap);
+bool bs_film_sample_plate(const BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> src,
+                          id<MTLTexture> dst, const struct ImageInst *image, char *err, size_t cap);
 void bs_exr_plate_clear_bound(void);
 id<MTLTexture> bs_exr_plate_bound_tex(uint32_t slot);
 bool bs_exr_plate_expose(id<MTLCommandBuffer> cb, BsExposure *e, uint64_t handle, uint64_t picture,
@@ -516,12 +526,14 @@ void bs_canvas_post_pass(void *ctx, void *mtl_device, void *mtl_cmd_buf, void *m
 id<MTLCommandBuffer> bs_cv_take_batch_locked(void);
 bool bs_cv_submit_locked(void);
 bool bs_cv_try_empty_scene3d_base_locked(void);
+bool bs_cv_try_deep_video_sync_locked(const struct QuadInst *quads, uint64_t nq, const struct ImageInst *image);
 void bs_cv_discard_locked(void);
 void bs_cv_reset_replay(bool release);
 void bs_cv_replay_owner(uint64_t host, uint32_t width, uint32_t height, uint32_t tails);
 
 // The native 4x renderer has its own handle table, independent of WindowShell.
 bool bs_canvas_4x_bind_video(uint64_t handle, uint64_t slot, CVPixelBufferRef pixels, uint32_t flags);
+bool bs_canvas_4x_bind_texture(uint64_t handle, uint64_t slot, id<MTLTexture> tex, uint32_t flags);
 
 // Stages a fresh IOSurface-backed pixel buffer from `av_handle`'s pool as the next frame and
 // yields its planes as writable textures, so the canvas renders into VideoToolbox memory. False,

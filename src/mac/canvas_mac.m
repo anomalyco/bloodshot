@@ -68,6 +68,7 @@ void bs_cv_end_frame_locked(bool ok) {
     g_cv.mattes.count = 0;  // also called by begin, including after an aborted sample
     g_cv.linear_receipt = false;
     g_cv.av_linear_receipt = false;
+    g_cv.deep_active = false;
     g_cv.mode = BS_CV_IDLE;
 }
 
@@ -96,10 +97,12 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_begin(uint64_t av_handle, uint32_t bl
         g_cv.cards = (BsCards){0};
         g_cv.exr_handle = 0;
         bs_exr_plate_clear_bound();
+        bs_film_video_clear_bound();
         g_cv.blur_on = blur_on != 0u;
         g_cv.blur_weight = blur_weight;
         g_cv.blur_flags = blur_flags;
         g_cv.deep = deep;
+        g_cv.deep_active = deep && !torn;
         ok = !torn;
         if (ok && av_handle != 0uLL && (ok = bs_av_stage_target(av_handle, &g_cv.av, bs_cv_err, sizeof(bs_cv_err)))) {
             g_cv.av_handle = av_handle;
