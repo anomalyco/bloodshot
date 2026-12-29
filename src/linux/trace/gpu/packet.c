@@ -5,6 +5,7 @@
 #include "../fuzz.h"
 #include "../reservoir.h"
 #include "../probes.h"
+#include <stdio.h>
 
 // Reserve data[0..FuzzWords) for the 32x32x3 LTC sheen LUT so fuzz.wgsl.inc
 // reads the bound table via indexAt() instead of a 12 KiB WGSL const array.
@@ -55,12 +56,53 @@ static void append(Stream *s,const Tree *tree,const Bank *bank,const Span *span)
   for (size_t j=first;j<s->nn;j++)
     if (s->nodes[j].count==s->base+s->nn) s->nodes[j].count=UINT32_MAX;
 }
+static size_t sat_add_sz(size_t a,uint64_t b) {
+  return b>(uint64_t)(SIZE_MAX-a) ? SIZE_MAX : a+(size_t)b;
+}
 // Each binary SAH has (nodes + 1) / 2 leaves, each with one length word.
 static void size_mesh(Layout *p,const Mesh *m) {
-  p->nodes+=m->tree.used;
-  p->words+=(m->tree.used+1ull)/2+4ull*(m->span.length/3);
+  p->nodes=sat_add_sz(p->nodes,m->tree.used);
+  p->words=sat_add_sz(p->words,((uint64_t)m->tree.used+1ull)/2+4ull*(m->span.length/3));
 }
-static size_t aligned(size_t n) { return (n+3)&~(size_t)3; }
+static size_t aligned(size_t n) { return n>SIZE_MAX-3 ? SIZE_MAX : (n+3)&~(size_t)3; }
+static _Thread_local char layout_err[256];
+static uint64_t page_rows(uint64_t texels) {
+  return texels ? (texels-1u)/(uint64_t)PageWidth+1u : 0u;
+}
+static uint64_t texels_mib_ceil(uint64_t texels) {
+  // 1 MiB = 65536 uint4 (16-byte) texels.
+  return texels ? (texels-1u)/65536u+1u : 0u;
+}
+static uint32_t table_max_rows(void) {
+  uint32_t rows=bs_compute_max_texture_2d();
+  if (rows<(uint32_t)MaxPages) rows=(uint32_t)MaxPages;
+  // Keep every table within the 2 GiB total budget (16384 rows of 8192 uint4)
+  // and well inside u32 WGSL texel/word addressing in pages.wgsl.inc.
+  if (rows>2u*(uint32_t)MaxPages) rows=2u*(uint32_t)MaxPages;
+  return rows;
+}
+static const char *table_overflow(const char *name,uint64_t texels,uint32_t max_rows) {
+  uint64_t limit_texels=(uint64_t)PageWidth*max_rows;
+  snprintf(layout_err,sizeof layout_err,
+           "Scene3D %s table exceeds wgpu limit: needs %llu rows of %u uint4 texels "
+           "(%llu texels, %llu MiB); limit is %u rows (%llu texels, %llu MiB)",
+           name,(unsigned long long)page_rows(texels),(unsigned)PageWidth,
+           (unsigned long long)texels,(unsigned long long)texels_mib_ceil(texels),
+           (unsigned)max_rows,(unsigned long long)limit_texels,
+           (unsigned long long)(limit_texels/65536u));
+  return layout_err;
+}
+static const char *budget_overflow(uint64_t n,uint64_t i,uint64_t v,uint64_t t,uint64_t budget) {
+  uint64_t total=n+i+v+t;
+  snprintf(layout_err,sizeof layout_err,
+           "Scene3D tables exceed a 2 GiB wgpu budget: need %llu uint4 texels (%llu MiB: "
+           "nodes %llu, indices %llu, vertices %llu, atlas %llu MiB); limit is %llu MiB",
+           (unsigned long long)total,(unsigned long long)texels_mib_ceil(total),
+           (unsigned long long)texels_mib_ceil(n),(unsigned long long)texels_mib_ceil(i),
+           (unsigned long long)texels_mib_ceil(v),(unsigned long long)texels_mib_ceil(t),
+           (unsigned long long)(budget/65536u));
+  return layout_err;
+}
 static size_t tile_bytes(const Exposure *e,unsigned rows) {
   Batch t={.origin=lo(6,e->height-rows),.rows=rows};
   return pt_tile(e,&t);
@@ -120,30 +162,47 @@ const char *pt_layout(const Exposure *e,Layout *p) {
     const Mesh *m=w->objects[j].canopy;
     if (!m) continue;
     size_mesh(p,m);
-    p->vertices+=2ull*(m->span.count&CountMask);
+    p->vertices=sat_add_sz(p->vertices,2ull*(m->span.count&CountMask));
   }
-  p->nodes+=w->tree.used;
-  p->words=aligned(p->words+w->count+(w->tree.used+1ull)/2);
+  p->nodes=sat_add_sz(p->nodes,w->tree.used);
+  p->words=aligned(sat_add_sz(p->words,(uint64_t)w->count+((uint64_t)w->tree.used+1ull)/2));
   const Maps *m=w->maps;
-  p->sky=2*m->used;
+  p->sky=sat_add_sz(0,2ull*m->used);
   for (unsigned j=0;j<2*m->used;j++) {
     const Mips *img=bound_role(m,j);
     unsigned x=img->width,y=img->height;
     for (unsigned k=0;k<img->levels;k++) {
-      p->sky+=(size_t)x*y;
+      p->sky=sat_add_sz(p->sky,(uint64_t)x*y);
       x=(x+1)/2; y=(y+1)/2;
     }
   }
-  p->texels=p->sky+1+(w->dome ? (size_t)w->dome->width*w->dome->height : 0);
+  p->texels=sat_add_sz(p->sky,1u);
+  if (w->dome) p->texels=sat_add_sz(p->texels,(uint64_t)w->dome->width*w->dome->height);
   // When any immutable table or geometry stream would exceed a storage
   // binding, address all four as unfiltered, byte-preserving texture pages.
-  size_t limit=PageWidth*(size_t)MaxPages;
-  if (p->nodes>limit/2 || p->words>limit*4 || p->vertices>limit/2 ||
-      p->texels>limit) return "Scene3D table exceeds 8192^2 uint4 pages";
-  size_t n=p->nodes*2,i=p->words/4,v=p->vertices*2,t=p->texels;
-  if (n+i+v+t>2*limit) return "Scene3D tables exceed a 2 GiB wgpu budget";
-  limit=BS_STORAGE_LIMIT/16;
-  p->paged=n>limit || i>limit || v>limit || t>limit;
+  // Keep row width fixed at PageWidth (8192) so pages.wgsl.inc indexing
+  // (i & 8191u, i >> 13u) is unchanged; only query the device limit when a
+  // table exceeds the portable 8192-row baseline.
+  uint64_t n=(uint64_t)p->nodes>UINT64_MAX/2 ? UINT64_MAX : (uint64_t)p->nodes*2u;
+  uint64_t i=p->words ? ((uint64_t)p->words-1u)/4u+1u : 0u;
+  uint64_t v=(uint64_t)p->vertices>UINT64_MAX/2 ? UINT64_MAX : (uint64_t)p->vertices*2u;
+  uint64_t t=(uint64_t)p->texels;
+  const struct { const char *name; uint64_t texels; } tables[4]={
+    {"nodes",n},{"indices",i},{"vertices",v},{"atlas",t},
+  };
+  uint64_t base_limit=(uint64_t)PageWidth*(uint64_t)MaxPages;
+  uint64_t budget=2ull*base_limit;
+  uint32_t max_rows=(uint32_t)MaxPages;
+  for (unsigned k=0;k<4;k++) {
+    if (tables[k].texels>base_limit) { max_rows=table_max_rows(); break; }
+  }
+  uint64_t limit=(uint64_t)PageWidth*max_rows;
+  for (unsigned k=0;k<4;k++)
+    if (tables[k].texels>limit)
+      return table_overflow(tables[k].name,tables[k].texels,max_rows);
+  if (n+i+v+t>budget) return budget_overflow(n,i,v,t,budget);
+  uint64_t storage_limit=BS_STORAGE_LIMIT/16;
+  p->paged=n>storage_limit || i>storage_limit || v>storage_limit || t>storage_limit;
   // A wide strip can spend more space on halos than on the image. Find
   // an admissible number of rows before committing to a device exposure.
   p->rows=262144/e->width;
@@ -158,9 +217,10 @@ const char *pt_layout(const Exposure *e,Layout *p) {
 // For a small final mesh (<= 512 triangles), leave enough room for a sampled
 // pose's SAH to split differently on every tap without reallocating. Larger
 // final meshes grow via the capacity check in hierarchy().
-static size_t with_slack(size_t size,size_t extra,bool paged) {
-  size_t limit=paged ? (size_t)PageWidth*MaxPages*16 : BS_STORAGE_LIMIT;
-  return size<=limit-extra ? size+extra : limit;
+static size_t with_slack(size_t size,size_t extra,bool paged,uint32_t max_rows) {
+  size_t limit=paged ? (size_t)PageWidth*max_rows*16 : BS_STORAGE_LIMIT;
+  if (size>=limit) return size;
+  return extra<=limit-size ? size+extra : limit;
 }
 static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Layout *p,
                              DrawPacket *draws,Batch *batch) {
@@ -184,8 +244,9 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
     size_t n=last->span.length/3;
     if (n && n<=512 && meshes>1) {
       size_t extra=2*n-1-last->tree.used;
-      nodes=with_slack(nodes,extra*sizeof(Node),p->paged);
-      words=with_slack(words,aligned(extra/2)*4,p->paged);
+      uint32_t max_rows=p->paged ? table_max_rows() : (uint32_t)MaxPages;
+      nodes=with_slack(nodes,extra*sizeof(Node),p->paged,max_rows);
+      words=with_slack(words,aligned(extra/2)*4,p->paged,max_rows);
     }
     if (!pt_reserve(g,&b->nodes,p->paged,nodes) || !pt_reserve(g,&b->indices,p->paged,words) ||
         !pt_reserve(g,&b->vertices,p->paged,vertices)) return "cannot reserve Scene3D geometry";
