@@ -147,6 +147,11 @@ static inline V offset(V p, V n) {
   }
   return p;
 }
+// Keep the ray origin past a large triangle's float32 rounding bound (|v| >> |p|).
+static inline V offset_err(V p, V n, float err) {
+  V q = offset(p, n);
+  return dot(q - p, n) >= err ? q : offset(p + n * err, n);
+}
 static inline float srgb_decode(float x) {
   return x <= .04045f ? x/12.92f : powf((x+.055f)/1.055f,2.4f);
 }

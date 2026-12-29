@@ -203,11 +203,11 @@ struct Split { total:vec3f, diff:vec3f, }
 struct Candidate { p:vec3f, d:vec3f, flux:vec3f, diff:vec3f, distance:f32, star:u32, skip:u32, misW:f32, diffW:f32, }
 fn importance(flux:vec3f)->f32 {return (flux.x+flux.y+flux.z)*(1./3.);}
 fn evaluateCandidate(s:Surface,l:Closure,u:vec3f,last:bool,pilot:bool)->Candidate {
-    var p=offset(s.point,s.geometric);
+    var p=surfOffset(s,s.geometric);
     if(hasFiber && l.fiber) {p=s.point;}
     var light=propose(p,u.x,u.y,u.z,last,pilot);
     if(l.through>0. && dot(light.d,s.axes[2])<0.) {
-        p=offset(s.point,-s.geometric);
+        p=surfOffset(s,-s.geometric);
         light=propose(p,u.x,u.y,u.z,last,pilot);
     }
     if(light.pdf<=0. || peak(light.power)<=0.) {return Candidate();}

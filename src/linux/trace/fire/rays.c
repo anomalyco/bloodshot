@@ -67,7 +67,7 @@ V pt_thermal(const World *w,const Surface *s,const Lobes *l,V view,Net n,unsigne
   V2 point=disk(draw(n,dim+2),q.radius2*draw(n,dim+1));
   d+=point.x*frame.x+point.y*frame.y;
   V p=l->fiber ? pt_fiber_origin(s,d) :
-    offset(s->p,l->through && dot(d,s->frame.z)<0 ? -s->geometric : s->geometric);
+    pt_offset(s,l->through && dot(d,s->frame.z)<0 ? -s->geometric : s->geometric);
   d+=s->p-p;
   float d2=dot(d,d),length=sqrtf(d2);
   if (d2<1.e-10f) return rgb(0);

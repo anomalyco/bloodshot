@@ -189,6 +189,13 @@ static inline float normal_variance(float nlen,float strength,float aa) {
   // The last term is the length lost to 16-bit rounding of a unit normal.
   return 2.f*aa*sq(strength)*hi(0.f,(1.f-nlen)/hi(nlen,.05f)-3.e-5f);
 }
+// World-space normal error bound for barycentric reconstruction and plane-t on
+// large triangles whose vertices sit far from the hit point (32 * 2^-24 = 2^-19).
+static inline float tri_pos_err(Axes b,V a,V ab,V ac,V g) {
+  V span=vmax(vabs(a),vmax(vabs(a+ab),vabs(a+ac)));
+  V werr=vabs(b.x)*span.x+vabs(b.y)*span.y+vabs(b.z)*span.z;
+  return 0x1p-19f*dot(vabs(g),werr);
+}
 Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes frame,bool raster,bool allow_pom,float yarn) {
   (void)yarn;
   if (pt_is_sphere_hit(w,h.id)) return pt_sphere_surface(w,h,r,time,width,frame,raster);
@@ -203,7 +210,8 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
     V local=t->a+h.u*t->ab+h.v*t->ac;
     return (Surface){ff,ff,point(o->open,local),local,
       g,clip(m->base.xyz),m->emit.xyz,m->base.w,m->optic.y,0.f,m->emit.w,0,1.f,width,front,
-      front ? t->front.z : t->back.z,{1,0},{0,0},0.f,0.f,0.f,rgb(1.f),m->finish.x,NULL,fext,{0}};
+      front ? t->front.z : t->back.z,{1,0},{0,0},0.f,0.f,0.f,rgb(1.f),m->finish.x,NULL,fext,{0},
+      tri_pos_err(o->open.b,t->a,t->ab,t->ac,g)};
   }
   Face hit=face(w,h,time);
   const float *a=hit.a,*b=hit.b,*c=hit.c;
@@ -219,7 +227,8 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
   Axes f=tangent(n,t.tx,t.ty);
   V local=t.a+h.u*t.ab+h.v*t.ac;
   Surface s={f,f,point(pose,local),local,g,m->base.xyz,m->emit.xyz,m->base.w,m->optic.y,0.f,m->emit.w,0,1.f,width,front,n,
-      {1,0},{0,0},0.f,0.f,m->base.w,rgb(1.f),m->finish.x,NULL,NULL,{0}};
+      {1,0},{0,0},0.f,0.f,m->base.w,rgb(1.f),m->finish.x,NULL,NULL,{0},
+      tri_pos_err(pose.b,t.a,t.ab,t.ac,g)};
   Domain d={};
   float paint_dr=0.f,paint_dm=0.f;
   if (span.count&PaintBit) {

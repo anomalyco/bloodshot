@@ -244,7 +244,7 @@ void pt_weather_ao(const World *w, const BsMatExt *ext, Surface *s,
                    float time, Net n, unsigned key, unsigned depth) {
   const float ao_str = ext->ao[3], ao_rad = ext->weather_params[0];
   const unsigned rays = depth == 0u ? 2u : 1u;
-  const V org = offset(s->p, s->geometric);
+  const V org = pt_offset(s, s->geometric);
   const Axes b = basis(s->geometric);
   const unsigned rkey = n.seed + key + 0x9e3779b9u * n.sample;
   float hits = 0.f;

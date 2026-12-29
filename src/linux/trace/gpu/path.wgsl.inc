@@ -230,7 +230,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
         if(hasGlass && m.medium.w>1. && m.media.w==0. && !s.front && media.n>0u && media.id[media.n-1u]!=hit.id) {
             inside=mediumStep(&media,hit.id,false);
             if(thinCross<16u) {thinCross++;maxDepth++;}
-            r=Ray(offset(s.point,-s.geometric),r.d);
+            r=Ray(surfOffset(s,-s.geometric),r.d);
             continue;
         }
         if(m.medium.w<=1. && !(hasFiber && s.strand.y!=0.)) {
@@ -304,11 +304,11 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 let refl=reflect(r.d,s.axes[2]);
                 let skipPhoton=receiver && cam.reuse.z>0.;
                 if(inside==none && !skipPhoton && depth+1u<maxDepth && depth<4u && peak(rSlab)>1.e-7) {
-                    let light=glint(Ray(offset(s.point,s.geometric),refl),time,n,depth,bounce,width,spread);
+                    let light=glint(Ray(surfOffset(s,s.geometric),refl),time,n,depth,bounce,width,spread);
                     if(light.w!=0.) {sample.light+=weight*rSlab*light.xyz;rSlab=vec3f(0);}
                 }
                 if(branch==0u && !splitActive && depth==0u && depth+1u<maxDepth && cam.shutter.z>0. && m.closeY.w==0. && peak(rSlab)>1.e-4) {
-                    splitRay=Ray(offset(s.point,s.geometric),refl);splitWeight=weight*rSlab;
+                    splitRay=Ray(surfOffset(s,s.geometric),refl);splitWeight=weight*rSlab;
                     splitWidth=width;splitMask=bounce;splitActive=true;rSlab=vec3f(0);
                 }
                 let rr=peak(rSlab);let tt=peak(tSlab);let rt=rr+tt;
@@ -329,7 +329,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                     if(cam.reuse.z>0.) {caustic=caustic || receiver;} else {receiver=false;}
                     pdf=0.;lastDist=0.;
                 }
-                r=Ray(offset(s.point,select(s.geometric,-s.geometric,transmit)),d);
+                r=Ray(surfOffset(s,select(s.geometric,-s.geometric,transmit)),d);
                 continue;
             }
             var ior=m.medium.w;
@@ -373,7 +373,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 tir=!(ct>0.);
                 var chance=f;
                 if(ct>0. && inside==none && depth+1u<maxDepth && depth<4u) {
-                    let q=offset(s.point,s.geometric);
+                    let q=surfOffset(s,s.geometric);
                     let light=glint(Ray(q,d),time,n,depth,bounce,width,spread);
                     if(light.w!=0.) {
                         sample.light+=weight*rho*light.xyz;
@@ -399,7 +399,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 mask=bounce;
                 lastGloss=vec3f(1);
             }
-            r=Ray(offset(s.point,select(s.geometric,-s.geometric,transmit)),d);
+            r=Ray(surfOffset(s,select(s.geometric,-s.geometric,transmit)),d);
             pdf=0.;
             continue;
         }
@@ -415,7 +415,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
             let probe=Net(n.seed+0x7ebf5b1du,n.sample);
             let radial=draw(probe,1u);
             let dir=basis(s.geometric)*vec3f(disk(draw(probe,0u),radial),sqrt(1.-radial));
-            let contact=Ray(offset(s.point,s.geometric),dir);
+            let contact=Ray(surfOffset(s,s.geometric),dir);
             if(intersect(contact,time,2u,cam.contactRange).id!=none) {l.kd*=1.-cam.contactLoss;}
         }
         if(hasSkin && (m.closeZ.w>0. || any(m.media.xyz>vec3f(0))) && s.front && s.metal<1.) {
@@ -497,7 +497,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
             let chance=min(.95,max(water,.56*s.water));
             if(residual<chance) {
                 weight*=water/chance;
-                r=Ray(offset(s.point,s.geometric),reflect(r.d,waterN));
+                r=Ray(surfOffset(s,s.geometric),reflect(r.d,waterN));
                 lastGloss=vec3f(1);
                 pdf=0.;
                 continue;
@@ -537,7 +537,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
         if(hasFiber && l.fiber) {
             r=Ray(fiberOrigin(s,d),d);
             start=fiberExit(s,l.id,r,time,far,mask);
-        } else {r=Ray(offset(s.point,select(s.geometric,-s.geometric,back)),d);}
+        } else {r=Ray(surfOffset(s,select(s.geometric,-s.geometric,back)),d);}
     }
     }
     if(split) {

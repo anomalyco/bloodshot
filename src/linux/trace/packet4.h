@@ -28,7 +28,7 @@ static inline float entry(Slabs r,const Node *n,float end) {
 // endpoint ordering keeps shared edges strictly antisymmetric even under FMA,
 // with a double-precision fallback on exact float32 cancellation.
 typedef struct {
-  V o;
+  V o,d;
   unsigned kx,ky,kz;
   float sx,sy,sz;
 } Shear;
@@ -39,7 +39,21 @@ static inline Shear shear_ray(Ray r) {
   float dz=r.d[kz];
   if (dz<0.f) { unsigned tmp=kx; kx=ky; ky=tmp; }
   float sz=dz!=0.f ? 1.f/dz : 0.f;
-  return (Shear){r.o,kx,ky,kz,r.d[kx]*sz,r.d[ky]*sz,sz};
+  return (Shear){r.o,r.d,kx,ky,kz,r.d[kx]*sz,r.d[ky]*sz,sz};
+}
+// Plane-equation hit distance from the two shortest edges (anchored at their
+// shared vertex). Avoids catastrophic cancellation in Woop's sheared-z sum on
+// wide or high-aspect-ratio triangles while keeping Woop's watertight edges.
+static inline float tri_plane_t(V d,V v0,V v1,V v2,V a,V b,V c,float fallback) {
+  V e0=v1-v0,e1=v2-v1,e2=v0-v2;
+  float l0=dot(e0,e0),l1=dot(e1,e1),l2=dot(e2,e2);
+  V ng,p;
+  if (l0>=l1 && l0>=l2) { ng=cross(e1,e2); p=c; }
+  else if (l1>=l2) { ng=cross(e2,e0); p=a; }
+  else { ng=cross(e0,e1); p=b; }
+  float dn=dot(d,ng),num=dot(p,ng);
+  if (fabsf(dn)>=1.e-30f && fabsf(dn)<1.e30f && fabsf(num)<1.e30f) return num/dn;
+  return fallback;
 }
 static inline float wt_edge(float px,float py,float qx,float qy) {
   // Guard identical endpoints: FMA contraction of x*y - y*x can be nonzero.
@@ -64,7 +78,8 @@ static inline bool tri_hit_wt(Shear sh,V v0,V v1,V v2,float start,float tmax,
   if ((u0<0.f || u1<0.f || u2<0.f) && (u0>0.f || u1>0.f || u2>0.f)) return false;
   float det=u0+u1+u2;
   if (det==0.f) return false;
-  float t=(u0*(sh.sz*a[sh.kz])+u1*(sh.sz*b[sh.kz])+u2*(sh.sz*c[sh.kz]))/det;
+  float tw=(u0*(sh.sz*a[sh.kz])+u1*(sh.sz*b[sh.kz])+u2*(sh.sz*c[sh.kz]))/det;
+  float t=tri_plane_t(sh.d,v0,v1,v2,a,b,c,tw);
   if (!(t>start && t<=tmax)) return false;
   *t_out=t; *u_out=u1/det; *v_out=u2/det;
   return true;
@@ -211,16 +226,18 @@ static inline bool four(const Set *s,unsigned n,Shear sh,float start,
     V4 u2=wt_edge4(bx,by,ax,ay);
     V4 det=u0+u1+u2;
     I4 valid=(((u0>=0.f)&(u1>=0.f)&(u2>=0.f))|((u0<=0.f)&(u1<=0.f)&(u2<=0.f)))&(det!=0.f);
-    if (!mask4(valid)) continue;
-    V4 denom=valid ? det : (V4)1.f;
-    V4 t=(u0*(sh.sz*az)+u1*(sh.sz*bz)+u2*(sh.sz*cz))/denom;
-    valid&=(t>start)&(t<=h->t);
     unsigned lanes=mask4(valid);
     while (lanes) {
       unsigned i=__builtin_ctz(lanes),tri=s->tri[i];
       lanes&=lanes-1;
-      if (t[i]>h->t || (t[i]==h->t && (id>h->id || (id==h->id && tri>=h->tri)))) continue;
-      *h=(Hit){t[i],u1[i]/denom[i],u2[i]/denom[i],id,tri};
+      V v0=v3(s->a.x[i],s->a.y[i],s->a.z[i]);
+      V v1=v3(s->b.x[i],s->b.y[i],s->b.z[i]);
+      V v2=v3(s->c.x[i],s->c.y[i],s->c.z[i]);
+      float tw=(u0[i]*(sh.sz*az[i])+u1[i]*(sh.sz*bz[i])+u2[i]*(sh.sz*cz[i]))/det[i];
+      float ti=tri_plane_t(sh.d,v0,v1,v2,v0-sh.o,v1-sh.o,v2-sh.o,tw);
+      if (!(ti>start && ti<=h->t)) continue;
+      if (ti==h->t && (id>h->id || (id==h->id && tri>=h->tri))) continue;
+      *h=(Hit){ti,u1[i]/det[i],u2[i]/det[i],id,tri};
       if (any) return true;
     }
   }

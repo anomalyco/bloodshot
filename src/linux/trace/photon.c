@@ -138,7 +138,7 @@ static void trace_photon(Focus *f,unsigned id,unsigned key,float time,float spre
         pt_medium_false_boundary(&media,(int32_t)h.id,prio,s.front)) {
       inside=pt_medium_step(w->objects,&media,(int32_t)h.id,prio,s.front);
       if (skips<16u) { ++skips; ++limit; }
-      ray=(Ray){offset(s.p,-s.geometric),ray.d};
+      ray=(Ray){pt_offset(&s,-s.geometric),ray.d};
       continue;
     }
     if (!solid || m->lamp.w<=0) {
@@ -162,11 +162,11 @@ static void trace_photon(Focus *f,unsigned id,unsigned key,float time,float spre
       float choice=uniform(key+depth*0x27d4eb2du+31u);
       if (rr>0.f && (tt<=0.f || choice*sum<rr)) {
         flux*=(r_slab/rr)*sum;
-        ray=(Ray){offset(s.p,s.geometric),reflect(ray.d,s.frame.z)};
+        ray=(Ray){pt_offset(&s,s.geometric),reflect(ray.d,s.frame.z)};
         through=true;
       } else {
         flux*=(t_slab/tt)*sum;
-        ray=(Ray){offset(s.p,-s.geometric),ray.d};
+        ray=(Ray){pt_offset(&s,-s.geometric),ray.d};
         if (!trans_shadow) through=true;
         if (skips<16u) { ++skips; ++limit; }
       }
@@ -191,10 +191,10 @@ static void trace_photon(Focus *f,unsigned id,unsigned key,float time,float spre
     float ci=sat(-dot(s.frame.z,ray.d)),ct;
     float loss=fresnel(ci,eta,&ct);
     bool is_cover=m->finish.w==BS_DRAW_PANE || m->finish.w==BS_DRAW_OPTICAL_SHELL;
-    if (ct<=0) ray=(Ray){offset(s.p,s.geometric),reflect(ray.d,s.frame.z)};
+    if (ct<=0) ray=(Ray){pt_offset(&s,s.geometric),reflect(ray.d,s.frame.z)};
     else {
       flux*=(1-loss)*(s.front ? m->lamp.w : 1);
-      ray=(Ray){offset(s.p,-s.geometric),unit(eta*ray.d+(eta*ci-ct)*s.frame.z)};
+      ray=(Ray){pt_offset(&s,-s.geometric),unit(eta*ray.d+(eta*ci-ct)*s.frame.z)};
       // visibility() already transmits panes, optical shells, and
       // transparent_shadows dielectrics along straight shadow rays.
       if (!is_cover && !trans_shadow) through=true;

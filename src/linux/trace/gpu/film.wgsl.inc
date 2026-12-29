@@ -85,6 +85,11 @@ fn offset(p:vec3f,n:vec3f)->vec3f {
     let bumped=bitcast<vec3f>(bitcast<vec3i>(p)+select(delta,-delta,p<vec3f(0)));
     return select(bumped,p+n/65536.,abs(p)<vec3f(.03125));
 }
+fn offsetErr(p:vec3f,n:vec3f,err:f32)->vec3f {
+    let q=offset(p,n);
+    if(dot(q-p,n)>=err) {return q;}
+    return offset(p+n*err,n);
+}
 fn right(f:vec3f,roll:f32)->vec3f {
     let axis=vec3f(-f.z,0,f.x);
     let r=select(vec3f(1,0,0),unit(axis),dot(axis,axis)>1.e-12);

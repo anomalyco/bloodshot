@@ -102,14 +102,14 @@ static inline bool pt_step_glass(
     V refl=reflect(r->d,s->frame.z),light;
     bool skip_photon=*receiver && w->c[BS_CAM_PHOTONS]>0;
     if (!*inside && !skip_photon && depth+1<*limit && depth<4 && peak(r_slab)>1.e-7f &&
-        pt_glint(w,(Ray){offset(s->p,s->geometric),refl},time,n,depth,bounce,width,*spread,&light,
+        pt_glint(w,(Ray){pt_offset(s,s->geometric),refl},time,n,depth,bounce,width,*spread,&light,
                  lg,lg ? *weight*r_slab : rgb(0))) {
       *sum+=*weight*r_slab*light;
       r_slab=rgb(0);
     }
     if (gsplit && !gsplit->active && !depth && depth+1<*limit && w->c[BS_CAM_SPLIT_GLASS]>0 &&
         m->close_y.w==0 && peak(r_slab)>1.e-4f) {
-      *gsplit=(PtGlassSplit){{offset(s->p,s->geometric),refl},*weight*r_slab,width,bounce,true};
+      *gsplit=(PtGlassSplit){{pt_offset(s,s->geometric),refl},*weight*r_slab,width,bounce,true};
       r_slab=rgb(0);
     }
     float rr=peak(r_slab),tt=peak(t_slab),rt=rr+tt;
@@ -136,7 +136,7 @@ static inline bool pt_step_glass(
       *guide_chain=false;
       *pdf=0; *last_dist=0.f;
     }
-    *r=(Ray){offset(s->p,transmit ? -s->geometric : s->geometric),d};
+    *r=(Ray){pt_offset(s,transmit ? -s->geometric : s->geometric),d};
     return true;
   }
   float ior=eff_ior;
@@ -187,7 +187,7 @@ static inline bool pt_step_glass(
       float chance=f;
       V light;
       if (!*inside && depth+1<*limit && depth<4 &&
-          pt_glint(w,(Ray){offset(s->p,s->geometric),d},time,n,depth,bounce,width,*spread,&light,
+          pt_glint(w,(Ray){pt_offset(s,s->geometric),d},time,n,depth,bounce,width,*spread,&light,
                    lg,lg ? *weight*rho : rgb(0))) {
         *sum+=*weight*rho*light;
         chance=0;
@@ -217,7 +217,7 @@ static inline bool pt_step_glass(
     if (!tir) { *receiver=false; if (*guide_chain) *guide_skip=true; }
     *guide_chain=false;
   }
-  *r=(Ray){offset(s->p,transmit ? -s->geometric : s->geometric),d};
+  *r=(Ray){pt_offset(s,transmit ? -s->geometric : s->geometric),d};
   *pdf=0;
   return true;
 }

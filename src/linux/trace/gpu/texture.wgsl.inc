@@ -145,8 +145,9 @@ fn pomUv(index:f32,heightScale:f32,uvIn:UV,ab:vec3f,ac:vec3f,du:vec2f,dv:vec2f,
 }
 struct Surface {
     point:vec3f, axes:mat3x3f, coatAxes:mat3x3f, geometric:vec3f, base:vec3f, emission:vec3f,
-    rough:f32, coatRough:f32, metal:f32, front:bool, water:f32, ao:f32, footprint:f32, level:vec3f, tissue:vec2f, strand:vec2f,
+    rough:f32, coatRough:f32, metal:f32, front:bool, water:f32, ao:f32, footprint:f32, level:vec3f, tissue:vec2f, strand:vec2f, err:f32,
 }
+fn surfOffset(s:Surface,n:vec3f)->vec3f {return offsetErr(s.point,n,s.err);}
 fn tangent(n:vec3f,t:vec3f,b:vec3f)->mat3x3f {
     let v=t-n*dot(n,t);
     let x=select(unit(v),basis(n)[0],dot(v,v)<1.e-16);
@@ -209,8 +210,12 @@ fn surface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool,allowPom:boo
     let n=select(-surf.normal,surf.normal,front);
     let g=select(surf.g,-surf.g,dot(surf.g,r.d)>0.);
     let f=faceAxes(surf,n);
-    let lp=(1.-q.x-q.y)*p+q.x*position(b,delta,time)+q.y*position(c,delta,time);
-    var s=Surface(pose0.origin+pose0.axis*lp,f,f,g,m.base.xyz,m.emit.xyz,m.base.w,m.optic.y,m.emit.w,front,0.,1.,width,n,vec2f(1,0),vec2f(0));
+    let pb=position(b,delta,time);let pc=position(c,delta,time);
+    let lp=(1.-q.x-q.y)*p+q.x*pb+q.y*pc;
+    let span=max(abs(p),max(abs(pb),abs(pc)));
+    let werr=abs(pose0.axis[0])*span.x+abs(pose0.axis[1])*span.y+abs(pose0.axis[2])*span.z;
+    let err=dot(abs(g),werr)/524288.;
+    var s=Surface(pose0.origin+pose0.axis*lp,f,f,g,m.base.xyz,m.emit.xyz,m.base.w,m.optic.y,m.emit.w,front,0.,1.,width,n,vec2f(1,0),vec2f(0),err);
     let painted=hasPaint && (m.span&BS_SPAN_PAINT)!=0u;
     var domain:Domain;
     var source:vec3f;
@@ -465,7 +470,7 @@ fn tissueRandomWalk(id:u32,s:Surface,d:vec3f,g:f32,time:f32,width:f32,u:vec3f)->
           ^ hash32(bitcast<u32>(u.y)^0x9e3779b9u)
           ^ hash32(bitcast<u32>(u.z)^0x85ebca6bu);
     let inN=-axis;
-    var pos=offset(s.point,inN);
+    var pos=surfOffset(s,inN);
     let eb=basis(inN);
     let ur=rwRand(&rng)*.9999;
     let uphi=rwRand(&rng);

@@ -66,7 +66,7 @@ static inline bool pick_receives(const Lobes *l, V dir) {
 
 static inline V pick_light_origin(const Surface *s, const Lobes *l, V origin, V dir) {
   if (l->fiber) return pt_fiber_origin(s, dir);
-  if (l->through > 0.f && dot(l->frame.z, dir) < 0.f) return offset(s->p, -s->geometric);
+  if (l->through > 0.f && dot(l->frame.z, dir) < 0.f) return pt_offset(s, -s->geometric);
   return origin;
 }
 
@@ -470,7 +470,7 @@ const char *pt_pick(Scene *s, const uint32_t *ext_of_draw, uint64_t neod,
   const V n = surf.frame.z;
   const V refl = unit(reflect(d, n));
   const Lobes m = pt_finish(&o->m, &surf, v);
-  const V origin = m.fiber ? pos : offset(pos, surf.geometric);
+  const V origin = m.fiber ? pos : offset_err(pos, surf.geometric, surf.err);
   const uint32_t refl_mask = reflection_mask(&o->m);
 
   Hit rh = pt_hit(&world, (Ray){origin, refl}, time, refl_mask, 0.f, FLT_MAX);

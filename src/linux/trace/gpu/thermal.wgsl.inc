@@ -87,7 +87,7 @@ fn thermal(s:Surface,l:Closure,view:vec3f,n:Net,key:u32,time:f32,last:bool)->Spl
     let point=disk(draw(n,dim+2u),q.w*draw(n,dim+1u));
     d+=point.x*frame[0]+point.y*frame[1];
     let back=l.through>0. && dot(d,s.axes[2])<0.;
-    var p=offset(s.point,select(s.geometric,-s.geometric,back));
+    var p=surfOffset(s,select(s.geometric,-s.geometric,back));
     if(hasFiber && l.fiber) {p=fiberOrigin(s,d);}
     d+=s.point-p;
     let d2=dot(d,d);let dist=sqrt(d2);

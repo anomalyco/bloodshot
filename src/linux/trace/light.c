@@ -500,12 +500,12 @@ static inline __attribute__((always_inline)) Candidate select_light(
     bool panels,const World *w,const Surface *s,const Lobes *l,V u,bool last,bool seed) {
   // Keep one light-tree query point across translucent-sheet flips so NEE and
   // BSDF-hit MIS evaluate the exact same selection PMF.
-  V lt_p=l->fiber ? s->p : offset(s->p,s->geometric);
+  V lt_p=l->fiber ? s->p : pt_offset(s,s->geometric);
   V lt_n=w->light_tree ? pt_light_tree_normal(l) : rgb(0);
   V p=lt_p;
   Source light=source(panels,w,p,lt_p,lt_n,u,last,seed);
   if (l->through && dot(l->frame.z,light.direction)<0) {
-    p=offset(s->p,-s->geometric);
+    p=pt_offset(s,-s->geometric);
     light=source(panels,w,p,lt_p,lt_n,u,last,seed);
   }
   if (!(light.pdf>0) || peak(light.radiance)<=0) return (Candidate){0};

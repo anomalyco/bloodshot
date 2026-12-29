@@ -19,7 +19,9 @@ typedef struct {
   const Maps *maps;
   const BsMatExt *ext;
   PtMaskCoord mask;
+  float err;
 } Surface;
+static inline V pt_offset(const Surface *s,V n) { return offset_err(s->p,n,s->err); }
 #define RibbonRadius 1.e-30f
 static inline V pt_fiber_origin(const Surface *s,V d) {
   float bias=0x1p-20f*hi(1,peak(vabs(s->p)));
