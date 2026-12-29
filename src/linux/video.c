@@ -28,6 +28,7 @@ extern uint64_t blood_linux_image(uint64_t, uint64_t, const uint8_t *, uint64_t,
 #endif
 #include "../gpu/color_transfer_abi.h"
 #include "../take_ipc.h"
+#include "video_bind_cache.h"
 #include "video_color.h"
 extern uint64_t bloodshot_canvas_4x_image(uint64_t, uint32_t,
                                              const uint8_t *, uint64_t,
@@ -51,7 +52,9 @@ typedef struct {
   struct SwsContext *convert;
   bool drain, inter, reversing, bad_trc;
   Stamp *index;
-  uint8_t *pixels;
+  uint8_t *pixels, *rgba;
+  uint64_t reader_id, next_gen, frame_gen, rgba_gen;
+  uint32_t rgba_turn;
   int64_t last, seen;
 } Movie;
 static _Thread_local Movie movies[SLOTS];
@@ -69,6 +72,7 @@ static Movie *lookup(uint64_t id) {
 }
 static void release(Movie *m) {
   if (m->id && ring.owner==m->id) back_reset();
+  if (m->reader_id) bs_video_bind_invalidate_reader(m->reader_id);
   av_frame_free(&m->frame);
   av_packet_free(&m->packet);
   avcodec_free_context(&m->decoder);
@@ -82,6 +86,7 @@ static void release(Movie *m) {
 #endif
   sws_freeContext(m->convert);
   free(m->index);
+  free(m->rgba);
   av_free(m->pixels);
   *m = (Movie){0};
 }
@@ -415,6 +420,7 @@ uint64_t bloodshot_video_open_slice(const uint8_t *path, uint64_t len,
       return bs_linux_error("cannot index local MOV or MP4 video");
     }
     m->id = ++serial * SLOTS + i;
+    m->reader_id = bs_video_next_reader_id();
     return m->id;
   }
   return bs_linux_error("movie slot limit");
@@ -479,6 +485,7 @@ static bool decode(Movie *m, unsigned i) {
     m->drain = false;
   }
   m->last = -1;
+  m->frame_gen = 0;
   AVFrame *f = m->frame;
   for (;;) {
     int status = avcodec_receive_frame(m->decoder, f);
@@ -523,6 +530,7 @@ static bool decode(Movie *m, unsigned i) {
     return false;
   if (!convert(m,m->pixels)) return false;
   m->last=i;
+  m->frame_gen=++m->next_gen;
   return true;
 }
 static int sws_colorspace(enum AVColorSpace space) {
@@ -588,13 +596,13 @@ static Picture present(Movie *m,unsigned i) {
     size_t row = 4u*m->w;
     if (!m->pixels) m->pixels = av_malloc(row*m->h);
     if (!bs_take_picture(m->take-1,i,m->pixels,row,row,m->h)) return (Picture){0};
-    return (Picture){m->pixels,i+1,false};
+    return (Picture){m->pixels,0,i+1,false};
   }
   const Picture *p=back_step(m,i);
   if (p) {m->seen=i; return *p;}
   if (!decode(m,i)) return (Picture){0};
   m->seen=i;
-  return (Picture){m->pixels,i+1,associated(m)};
+  return (Picture){m->pixels,m->frame_gen,i+1,associated(m)};
 }
 uint64_t bloodshot_video_frame_bgra_slice(uint64_t id, uint64_t ns,
                                              uint8_t *dst, uint64_t n) {
@@ -625,47 +633,45 @@ uint64_t bloodshot_video_bind(uint64_t id, uint64_t ns, uint64_t host,
         ? "unsupported video color transfer; convert or tone-map to BT.709 first"
         : "failed decoding movie picture");
   unsigned w = turn & 1 ? m->h : m->w, h = turn & 1 ? m->w : m->h;
-  uint8_t *rgba = malloc(w * h * 4);
-  if (!rgba)
-    return 0;
-  for (unsigned y = 0; y < m->h; y++)
-    for (unsigned x = 0; x < m->w; x++) {
-      unsigned u = x, v = y;
-      switch (turn & 3) {
-      case 1:
-        u = w - 1 - y;
-        v = x;
-        break;
-      case 2:
-        u = w - 1 - x;
-        v = h - 1 - y;
-        break;
-      case 3:
-        u = y;
-        v = h - 1 - x;
-        break;
-      }
-      if (turn & 4)
-        u = w - 1 - u;
-      uint8_t *p = pic.pixels + 4 * (y * m->w + x), *q = rgba + 4 * (v * w + u);
-      q[0] = p[2];
-      q[1] = p[1];
-      q[2] = p[0];
-      q[3] = p[3];
-      // Convert associated ProRes only when flagged; the UI expects straight
-      // sRGB.
-      if (p[3] && p[3] != 255 && pic.associated) {
-        for (unsigned k = 0; k < 3; k++) {
-          float v = q[k] / 255.f;
-          float l = bs_srgb_to_lin(v) * 255 / p[3];
-          q[k] = lroundf(255 * bs_lin_to_srgb(l));
+  const bool is_high = high != 0;
+  const uint64_t target = is_high ? high : host;
+  const uint32_t s = (uint32_t)slot;
+  uint64_t hit = bs_video_bind_lookup(is_high, target, s, m->reader_id, pic.gen, turn, w, h);
+  if (hit)
+    return hit;
+  const size_t bytes = (size_t)w * h * 4u;
+  if (!(pic.gen && m->rgba && m->rgba_gen == pic.gen && m->rgba_turn == turn)) {
+    if (!m->rgba && !(m->rgba = malloc(bytes)))
+      return 0;
+    for (unsigned y = 0; y < m->h; y++)
+      for (unsigned x = 0; x < m->w; x++) {
+        unsigned u = x, v = y;
+        switch (turn & 3) {
+        case 1: u = w - 1 - y; v = x; break;
+        case 2: u = w - 1 - x; v = h - 1 - y; break;
+        case 3: u = y; v = h - 1 - x; break;
+        }
+        if (turn & 4) u = w - 1 - u;
+        uint8_t *p = pic.pixels + 4 * (y * m->w + x), *q = m->rgba + 4 * (v * w + u);
+        q[0] = p[2]; q[1] = p[1]; q[2] = p[0]; q[3] = p[3];
+        // Convert associated ProRes only when flagged; the UI expects straight sRGB.
+        if (p[3] && p[3] != 255 && pic.associated) {
+          for (unsigned k = 0; k < 3; k++) {
+            float l = bs_srgb_to_lin(q[k] / 255.f) * 255 / p[3];
+            q[k] = lroundf(255 * bs_lin_to_srgb(l));
+          }
         }
       }
-    }
-  uint64_t ok =
-      high ? bloodshot_canvas_4x_image(high, 0x80000000u | slot, rgba,
-                                          w * h * 4, w, h)
-           : bs_host_image(host, 0x80000000u | slot, rgba, w * h * 4, w, h);
-  free(rgba);
+    m->rgba_gen = pic.gen;
+    m->rgba_turn = turn;
+  }
+  uint64_t token = bs_video_bind_begin(is_high, target, s);
+  uint64_t ok = is_high
+      ? bloodshot_canvas_4x_image(high, 0x80000000u | s, m->rgba, bytes, w, h)
+      : bs_host_image(host, 0x80000000u | s, m->rgba, bytes, w, h);
+  if (ok && pic.gen)
+    bs_video_bind_record(is_high, target, s, token, m->reader_id, pic.gen, turn, w, h, ok);
+  else
+    bs_video_bind_invalidate_slot(is_high, target, s);
   return ok;
 }

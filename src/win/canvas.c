@@ -272,8 +272,11 @@ uint64_t bloodshot_canvas_4x_open(uint32_t w, uint32_t h) {
   frame.ready = frame.finished = false;
   return ++generation;
 }
+extern void bs_video_bind_invalidate_slot(bool, uint64_t, uint32_t);
+extern void bs_video_bind_invalidate_high(uint64_t);
 void bloodshot_canvas_4x_close(uint64_t id) {
   if (high && id == generation) {
+    bs_video_bind_invalidate_high(id);
     ui_gpu_destroy(high);
     high = NULL;
   }
@@ -287,10 +290,12 @@ uint64_t bloodshot_canvas_4x_font(uint64_t id, uint32_t slot,
 uint64_t bloodshot_canvas_4x_image(uint64_t id, uint32_t slot,
                                    const uint8_t *rgba, uint64_t len,
                                    uint32_t w, uint32_t h) {
-  if (slot & UI_IMAGE_EXTERNAL)
+  if (slot & UI_IMAGE_EXTERNAL) {
+    bs_video_bind_invalidate_slot(true, id, slot & ~UI_IMAGE_EXTERNAL);
     return high && id == generation && w <= UINT32_MAX / 4u &&
            ui_gpu_upload_external_pixels(high, slot & ~UI_IMAGE_EXTERNAL, rgba,
                                          len, w, h, w * 4u, 0);
+  }
   return high && id == generation &&
          ui_gpu_upload_image(high, slot, rgba, len, w, h);
 }

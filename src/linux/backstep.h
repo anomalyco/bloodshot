@@ -5,6 +5,7 @@
 enum { BackMax=32, BackBytes=256*1024*1024 };
 typedef struct {
   uint8_t *pixels;
+  uint64_t gen;
   unsigned plus_one;
   bool associated;
 } Picture;
@@ -30,6 +31,7 @@ static Picture *storage(unsigned frame) {
   Picture *p=ring.slots+frame%ring.count;
   if (!p->pixels) p->pixels=av_malloc(ring.size);
   p->plus_one=0;
+  p->gen=0;
   return p->pixels ? p : NULL;
 }
 static bool associated(const Movie *m) {
@@ -73,6 +75,7 @@ static const Picture *back_step(Movie *m,unsigned i) {
     Picture *p=storage(prev);
     if (p) {
       memcpy(p->pixels,m->pixels,m->w*m->h*4);
+      p->gen=m->frame_gen;
       p->plus_one=prev+1;
       p->associated=associated(m);
     }
@@ -96,6 +99,7 @@ static void prefetch(Movie *m,unsigned target) {
   if (lo==target || m->index[lo].pts!=pts || ring.slots[lo%ring.count].plus_one==lo+1) return;
   Picture *p=storage(lo);
   if (p && convert(m,p->pixels)) {
+    p->gen=++m->next_gen;
     p->plus_one=lo+1;
     p->associated=associated(m);
   }

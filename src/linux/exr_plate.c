@@ -22,6 +22,7 @@ extern uint64_t blood_linux_image(uint64_t, uint64_t, const uint8_t *, uint64_t,
 #define bs_host_image blood_linux_image
 #endif
 extern uint64_t bloodshot_canvas_4x_image(uint64_t, uint32_t, const uint8_t *, uint64_t, uint32_t, uint32_t);
+extern void bs_video_bind_invalidate_slot(bool, uint64_t, uint32_t);
 
 #pragma GCC visibility push(hidden)
 bool bs_exr_plate_backdrop(uint64_t handle, uint64_t picture, float gain,
@@ -119,8 +120,10 @@ uint64_t bloodshot_exr_plate_bind(
         rgba[4 * i + 3] = ep_u8(a);
     }
     bs_ep_unlock();
+    bs_video_bind_invalidate_slot(high != 0, high ? high : host, (uint32_t)slot);
     uint64_t ok = high ? bloodshot_canvas_4x_image(high, 0x80000000u | (uint32_t)slot, rgba, n * 4u, w, h)
                        : bs_host_image(host, 0x80000000u | (uint32_t)slot, rgba, n * 4u, w, h);
+    bs_video_bind_invalidate_slot(high != 0, high ? high : host, (uint32_t)slot);
     free(rgba);
     return ok;
 }
