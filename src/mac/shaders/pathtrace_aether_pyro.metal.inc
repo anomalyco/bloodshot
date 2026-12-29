@@ -559,7 +559,10 @@ inline float4 py_combustion_emit(constant FireBox &s, float4 gasW, float heat, f
     if (sootMask > 0.0f) {
         // Density-based emissive masking: thick cooler soot pockets quench
         // overlapping emission while thin or hottest core crevices stay bright.
-        float occ = exp(-3.2f * max(rho, 0.0f) * (1.0f - 0.55f * core));
+        // Soft-saturate pre-remap rho (solver clamps at 6) so high soot_yield keeps hot cores lit.
+        float rhoP = max(rho, 0.0f);
+        float rhoN = rhoP / (1.0f + rhoP);
+        float occ = exp(-3.2f * rhoN * (1.0f - 0.55f * core));
         em *= mix(1.0f, occ, sootMask);
     }
 

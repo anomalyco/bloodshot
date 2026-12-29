@@ -121,6 +121,13 @@ struct AeMemo {
     bool clip, valid;
 };
 
+#if !BS_SURFACE_ONLY
+inline bool ae_memo_eligible(constant AetherUni &au) {
+    return au.micro.z > 0.f ||
+           (int(au.mode.x + 0.5f) == 2 && (uint(au.mode.y) & (32u | 64u | 256u)) == 32u &&
+            au.ext.look0.x > 0.5f);
+}
+#endif
 inline bool ae36_near(float3 o, float3 d, float t, float angle) {
     float3 delta = o + t*d;
     return dot(delta,delta) <= sq(angle*t);
@@ -215,7 +222,7 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
             uint vseed = seed ^ (s * 0x85ebca6bu) ^ (i * 0x27d4eb2fu) ^ 0x517cc1b7u;
             // A whole-steam memo cannot represent the order or attenuated
             // sources along a cold chord. Misses still take the original path.
-            if (!q.mask && !depth && !i && memo!=nullptr && volHit!=nullptr && (uint(aether.mode.y)&64u)==0u && plume_count(bank)<=1u && aether.micro.z>0.f && !atPane) {
+            if (!q.mask && !depth && !i && memo!=nullptr && volHit!=nullptr && (uint(aether.mode.y)&64u)==0u && plume_count(bank)<=1u && ae_memo_eligible(aether) && !atPane) {
                 float2 chord;
                 if (plume_count(bank) == 1u) {
                     device const PlumeGpuDesc &pd0 = plume_table(bank)->slot[0];

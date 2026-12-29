@@ -150,6 +150,12 @@ static bool distill_one(BsTrace *frame,const BsObject *source,const BsPlumeExt *
             (float)((unsigned)box.chemistry.w % 257u)*.137f);
     } else {
         bs_plume_release_rest36(sl);
+        if (!coupled && !(sflags&BsPlumeImpact) && rmode==2u && (sflags&BsPlumeSteamOnly) &&
+            ext->look0.x>0.5f) {
+            // Populate shutter tick bounds for primary-ray AeMemo reuse while keeping micro.z == 0.
+            sl->aetherUni.micro=simd_make_float4(fmaxf(0.f,age)/box.grid.w,
+                fmaxf(0.f,age+shutter)/box.grid.w, 0.f, 0.f);
+        }
     }
     if (!bs_plume_expose(frame,sl,pi==0u,vertices,indices,box,age,shutter,err,cap)) {
         bs_plume_slot_forget(slotIdx);

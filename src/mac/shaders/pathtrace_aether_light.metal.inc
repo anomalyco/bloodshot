@@ -145,14 +145,14 @@ kernel void ae_build_majorant(Grid dMip [[texture(0)]], texture3d<half, access::
 
 // 6. Source-Separated Hot/Cold Spectral Mip-SH-Diffusion (R2) & R1/R4 Prepass
 inline float ae_cone_tau(Grid dMip, constant FireBox &s, float3 p, float3 dir, float maxDist,
-                         float tauCap = 56.0f, bool blockSolid = false) {
+                         float tauCap = 56.0f, bool blockSolid = false, bool applyShadowDens = true) {
     float cell = s.span.y / s.grid.y;
     float invCell = s.grid.y / s.span.y;
     float3 invSpan = 1.0f / s.span.xyz;
     float3 uv0 = (p - s.lo.xyz) * invSpan;
     float3 duv = dir * invSpan;
     float off = 0.0f, ds = cell * 0.75f, tau = 0.0f;
-    float shadowDens = s.ext.look1.w;
+    float shadowDens = applyShadowDens ? s.ext.look1.w : 1.0f;
     // ds / cell = 0.75 * 1.24^j, so log2(ds / cell) advances linearly except on a clipped final step.
     float lodRun = -0.415037513f; // log2(0.75)
     for (int j = 0; j < 30 && off < maxDist && tau < tauCap; j++) {
@@ -309,7 +309,8 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
             if (ey <= max(1e-6f, 2e-4f * (sumT + dot(fwdL, luma)))) continue;
             float dist = sqrt(max(d2, 1e-6f));
             float3 ld = dl / dist;
-            float tauC = ae_cone_tau(dMip, s, p, ld, dist, coalCapEff, blockSolid);
+            // Internal firelight uses fire_scatter_tightness alone, decoupled from external shadow_density.
+            float tauC = ae_cone_tau(dMip, s, p, ld, dist, coalCapEff, blockSolid, false);
             // Preserve ae_cone_tau's exact 128.0 solid-obstacle sentinel when fsTight < 1.
             if (fsTight != 1.0f && tauC != 128.0f) tauC *= fsTight;
             float trC = (tauC < 18.0f) ? exp(-tauC) : 0.0f;

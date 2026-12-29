@@ -114,7 +114,8 @@ kernel void ae_r5_init(constant FireBox &s [[buffer(0)]], constant AetherUni &au
             if (src.power.w < 1e-5f) continue;
             float3 dl = src.center.xyz - wp;
             float d2 = dot(dl, dl), dist = sqrt(max(d2, 1e-6f));
-            float tauC = ae_cone_tau(dMip, s, wp, dl / dist, dist, coalCap);
+            // Internal firelight uses fire_scatter_tightness alone, decoupled from external shadow_density.
+            float tauC = ae_cone_tau(dMip, s, wp, dl / dist, dist, coalCap, false, false);
             if (fsTight != 1.0f) tauC *= fsTight;
             float trC = exp(-tauC);
             if (fsScale != 1.0f) trC *= fsScale;

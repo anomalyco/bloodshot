@@ -419,7 +419,7 @@ kernel void react_fire(constant FireBox &s [[buffer(0)]],Grid wind [[texture(0)]
             temp=min(2.20f,temp+1.75f*mass)*exp(-dt*linCool/cLife);
             float t3=temp*temp*temp;
             temp/=1.f+dt*(0.14f*t3)/cLife;
-            if (radCool>0.f) temp/=1.f+dt*radCool*(temp*temp*temp);
+            if (radCool>0.f) temp/=1.f+dt*radCool*(temp*temp*temp)/cLife;
             float remaining=mixgas.z*exp(-dt*(1.35f+1.45f*oxygen)/cLife);
             hot=max(remaining,saturate(mass/(dt*3.10f)));
             float o2Use=(premix>0.f) ? (.85f*(1.f-.85f*premix)*mass) : (.85f*mass);
@@ -436,7 +436,7 @@ kernel void react_fire(constant FireBox &s [[buffer(0)]],Grid wind [[texture(0)]
             float linCool=(1.21f+.68f*temp);
             if (coolK!=1.f) linCool*=coolK;
             temp=min(1.46f,temp+1.22f*mass)*exp(-dt*linCool/life);
-            if (radCool>0.f) temp/=1.f+dt*radCool*(temp*temp*temp);
+            if (radCool>0.f) temp/=1.f+dt*radCool*(temp*temp*temp)/life;
             float remaining=mixgas.z*exp(-dt*(2.41f+2.45f*oxygen)/life);
             hot=max(remaining,saturate(mass/(dt*4.16f)));
             float o2Use=(premix>0.f) ? (.941f*(1.f-.85f*premix)*mass) : (.941f*mass);

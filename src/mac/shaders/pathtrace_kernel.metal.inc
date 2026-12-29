@@ -270,7 +270,7 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
 #if !BS_SURFACE_ONLY
     AeMaps mx = {ao,bo,ac,bc,lut,flux36,env};
     AeMemo eyeMemo = {};
-    bool useMemo = has_thermal && (uint(aether.mode.y) & 64u) == 0u && plume_count(bank) <= 1u && aether.micro.z > 0.f && count >= ae36Reps && (count % ae36Reps) == 0u
+    bool useMemo = has_thermal && (uint(aether.mode.y) & 64u) == 0u && plume_count(bank) <= 1u && ae_memo_eligible(aether) && count >= ae36Reps && (count % ae36Reps) == 0u
         && (sample_lanes == 1u || ordered) && !temporal && !extraPass && !studio_mis && !orbit
         && !has_stars && !has_panes && !has_dispersion && !has_adaptive && cam.limits.z <= 0.f;
 #else

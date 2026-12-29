@@ -150,7 +150,7 @@ For free flight `p(t) = p₀ + v₀t + ½gt²`. A sphere dropped from rest with 
 | `baroclinic` | `0.0` | `[0, 2]` | Interface-only baroclinic torque strength |
 | `flame_lifespan_s` | `0.0` | `[0, 10]` | Explicit flame lifespan in s (`0` = auto from `height`) |
 | `cooling_rate` | `1.0` | `[0, 10]` | Temperature cooling-rate multiplier |
-| `rad_cooling` | `0.0` | `[0, 5]` | Extra radiative `T^4` cooling rate |
+| `rad_cooling` | `0.0` | `[0, 5]` | Extra radiative `T^4` cooling rate, normalized by flame lifespan |
 | `soot_yield` | `1.0` | `[0, 5]` | Smoke-from-flame soot yield multiplier |
 | `curl_scale` | `1.0` | `[0, 2]` | Solver curl-noise force multiplier (`0` disables solver curl force) |
 | `rest_period_s` | `0.0` | `[0, 4]` | Dual rest-map reset period in s (`0` = auto) |
@@ -176,7 +176,7 @@ For free flight `p(t) = p₀ + v₀t + ½gt²`. A sphere dropped from rest with 
 | `emit_gamma` | `f32` | `1.0` | `[0.2, 4.0]` | Flame emission remap gamma exponent |
 | `soot_mask_fire` | `f32` | `0.0` | `[0, 1]` | Density-based emissive soot masking |
 | `fire_scatter_scale` | `f32` | `1.0` | `[0, 4]` | Local fire-to-smoke in-scatter strength multiplier |
-| `fire_scatter_tightness` | `f32` | `1.0` | `[0.2, 8.0]` | Attenuation/steepness of local fire-to-smoke in-scatter |
+| `fire_scatter_tightness` | `f32` | `1.0` | `[0.2, 8.0]` | Attenuation/steepness of local fire-to-smoke in-scatter (decoupled from `shadow_density`) |
 | `light_scale` | `f32` | `1.0` | `[0, 16]` | Scene-lighting multiplier decoupled from camera-facing `radiance` |
 | `core_weight` | `f32` | `1.0` | `[0, 2]` | Solid core emission multiplier relative to thin flame-sheet emission |
 | `soot_alpha` | `f32` | `0.0` | `[0, 3]` | Hottel-Broughton soot spectral exponent override (`0` = LUT default `1.39`) |
