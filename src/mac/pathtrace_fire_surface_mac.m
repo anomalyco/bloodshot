@@ -2,6 +2,7 @@
 // weighted arrival solve runs on that skin only. It cannot cross an empty
 // gap: detached islands catch only if the moving gas subsequently heats them.
 #import "plume_internal.h"
+#import "pathtrace_fire_voxel.h"
 #include <math.h>
 #include <stdlib.h>
 #pragma GCC visibility push(hidden)
@@ -95,15 +96,11 @@ static void fronts(Bed *b,const BsFireBox *box) {
 static simd_float3 world_point_open(const BsObject *o, const float *p) {
     return o->origin.xyz+p[0]*o->x.xyz+p[1]*o->y.xyz+p[2]*o->z.xyz;
 }
-static simd_float3 world_point_close(const BsObject *o, const float *p) {
-    return o->closeOrigin.xyz+p[0]*o->closeX.xyz+p[1]*o->closeY.xyz+p[2]*o->closeZ.xyz;
-}
 static simd_float3 cell_point(const BsObject *o, const float *p,simd_float3 lo,simd_float3 pitch) {
     return (world_point_open(o,p)-lo)/pitch;
 }
 
-static void stamp(Bed *b,simd_float3 a,simd_float3 c,simd_float3 d,unsigned kind,
-                  bool hasVel,simd_float3 va,simd_float3 vc,simd_float3 vd) {
+static void stamp_fuel(Bed *b,simd_float3 a,simd_float3 c,simd_float3 d,unsigned kind) {
     simd_float3 u=c-a,v=d-a;
     float area=.5f*simd_length(simd_cross(u,v));
     if (!(area>0)) return;
@@ -116,13 +113,7 @@ static void stamp(Bed *b,simd_float3 a,simd_float3 c,simd_float3 d,unsigned kind
         simd_float3 p=a+u*fi+v*fj;
         if (!(simd_reduce_min(p)>=0 && p.x<b->n.x && p.y<b->n.y && p.z<b->n.z)) continue;
         uint32_t k=location(b,simd_make_uint3(p.x,p.y,p.z));
-        if (kind==1) {
-            b->cells[k].x=1;
-            if (hasVel && b->vel) {
-                simd_float3 vp=va*(1.f-fi-fj)+vc*fi+vd*fj;
-                b->vel[k]=simd_make_float4(vp,1.f);
-            }
-        } else if (kind==2) b->cells[k].y=fminf(1,b->cells[k].y+weight);
+        if (kind==2) b->cells[k].y=fminf(1,b->cells[k].y+weight);
         else b->cells[k].z=fminf(1,b->cells[k].z+weight);
     }
 }
@@ -190,27 +181,21 @@ bool bs_fire_surface(id<MTLTexture> shape, id<MTLTexture> __strong *outMeshVel,
         }
         const float *v=vertices+8ul*o->span.x;
         const uint32_t *ix=indices+o->span.z;
-        NSUInteger vstep=(o->span.y&BsTwoPoses) ? 8ul*(o->span.y&BsCountMask) : 0;
-        BsPose mid=moving ? bs_midpose(o) : (BsPose){0};
-        for (NSUInteger j=0;j<o->span.w;j+=3) {
-            simd_float3 p[3], pv[3]={0};
-            for (int m=0;m<3;++m) {
-                const float *va=v+8ul*ix[j+m];
-                if (moving) {
-                    const float *vb=va+vstep;
-                    simd_float3 w0=world_point_open(o,va);
-                    simd_float3 w1=world_point_close(o,vb);
-                    simd_float3 wm=mid.columns[3].xyz;
-                    for (int t=0;t<3;++t) wm+=.5f*(va[t]+vb[t])*mid.columns[t].xyz;
-                    p[m]=(wm-box->lo.xyz)/b.pitch;
-                    pv[m]=(w1-w0)/dtPose;
-                } else {
-                    p[m]=cell_point(o,va,box->lo.xyz,b.pitch);
-                }
+        if (kind==1u) {
+            BsPose mid=moving ? bs_midpose(o) : (BsPose){0};
+            BsFireVoxelGrid vg={.cells=b.cells,.vel=b.vel,.n=b.n,.lo=box->lo.xyz,.pitch=b.pitch};
+            if (!bs_fire_voxelize_obstacle(&vg,o,v,ix,moving,mid,dtPose,err,cap)) {
+                ok=false; break;
             }
-            stamp(&b,p[0],p[1],p[2],kind,moving,pv[0],pv[1],pv[2]);
+            if (moving) anyMoving=true;
+            continue;
         }
-        if (moving) anyMoving=true;
+        for (NSUInteger j=0;j<o->span.w;j+=3) {
+            simd_float3 p[3];
+            for (int m=0;m<3;++m)
+                p[m]=cell_point(o,v+8ul*ix[j+m],box->lo.xyz,b.pitch);
+            stamp_fuel(&b,p[0],p[1],p[2],kind);
+        }
     }
     if (ok) {
         fronts(&b,box);
