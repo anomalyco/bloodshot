@@ -1,0 +1,307 @@
+/// Hermetic regression tests for premultiplied-linear RGBA downsampling in `draw_image_ss16` and
+/// `Stage.image` across `OneX`, `Retina2x`, and `FourX` backing scales and partial opacity.
+namespace bloodshot
+
+@derive(Copy)
+priv struct DownscaleWitness {
+    alpha: f32
+    use_ss16: bool
+    layered: bool
+    size_pt: f32
+    bg_rgb: u32
+}
+
+impl Painter for DownscaleWitness {
+    fn draw(r: DownscaleWitness, _s: Sample, mut st: Stage, mut v: ui.View<PreviewMsg>) {
+        let root_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(r.bg_rgb, 1.0)) })
+        let root = v.open_stack("ds-root", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        if r.layered {
+            st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+        }
+        let rect = ui.Rect.new(0.0, 0.0, r.size_pt, r.size_pt)
+        if r.use_ss16 {
+            draw_image_ss16(mut st, 1u32, rect, r.alpha)
+        } else {
+            st.image(1u32, rect, r.alpha)
+        }
+        if r.layered {
+            st.layer_end(v)
+        }
+        v.end(move root)
+    }
+}
+
+priv fn rrect_sdf(px: f32, py: f32, cx: f32, cy: f32, half: f32, rad: f32) -> f32 {
+    let qx = (px - cx).abs() - (half - rad)
+    let qy = (py - cy).abs() - (half - rad)
+    let ox = std.num.max<f32>(qx, 0.0)
+    let oy = std.num.max<f32>(qy, 0.0)
+    let outside = (ox * ox + oy * oy).sqrt()
+    let inside = std.num.min<f32>(std.num.max<f32>(qx, qy), 0.0)
+    outside + inside - rad
+}
+
+priv fn synth_interior_lin(x: u64, y: u64) -> (f32, f32, f32) {
+    // High-frequency patterns (periods 4, 6, 8 px) plus a bright rim and colored accent band.
+    if y >= 250 && y < 330 && x >= 260 && x < 764 {
+        return (0.12, 0.42, 0.88)
+    }
+    if y >= 370 && y < 650 && x >= 250 && x < 410 {
+        let hi = ((x / 2) % 2) == 0
+        let v: f32 = if hi { 0.92 } else { 0.06 }
+        return (v, v, v)
+    }
+    if y >= 370 && y < 650 && x >= 430 && x < 590 {
+        let hi = ((x / 3) % 2) == 0
+        let v: f32 = if hi { 0.92 } else { 0.06 }
+        return (v, v, v)
+    }
+    if y >= 370 && y < 650 && x >= 610 && x < 770 {
+        let hi = (((x / 4) + (y / 4)) % 2) == 0
+        let v: f32 = if hi { 0.92 } else { 0.06 }
+        return (v, v, v)
+    }
+    (0.90, 0.91, 0.93)
+}
+
+/// Builds a 1024x1024 straight-alpha sRGB RGBA8 test image: a soft-edged anti-aliased rounded
+/// square with fine high-frequency detail, a smooth translucent drop shadow, and a translucent
+/// outer border band (`0 < src_a < 1`).
+priv fn make_synth_rgba(side: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(side * side * 4, 0u8)
+    for y in 0..side {
+        let py = y.to_f32() + 0.5
+        for x in 0..side {
+            let px = x.to_f32() + 0.5
+            let d_sq = rrect_sdf(px, py, 512.0, 492.0, 320.0, 112.0)
+            let d_sh = rrect_sdf(px, py, 512.0, 520.0, 324.0, 116.0)
+            let sh_a = if d_sh < 140.0 { 0.48 * (-std.num.max<f32>(d_sh, 0.0) / 44.0).exp() } else { 0.0 }
+            let sq_a = ui.clamp01(0.5 - d_sq / 2.0)
+            let (ir, ig, ib) = synth_interior_lin(x, y)
+            let out_a = sq_a + sh_a * (1.0 - sq_a)
+            let idx = (y * side + x) * 4
+            if out_a <= 0.0005 { continue }
+            let pm_r = ir * sq_a
+            let pm_g = ig * sq_a
+            let pm_b = ib * sq_a
+            out[idx] = ui.linear_to_srgb_u8(pm_r / out_a)
+            out[idx + 1] = ui.linear_to_srgb_u8(pm_g / out_a)
+            out[idx + 2] = ui.linear_to_srgb_u8(pm_b / out_a)
+            out[idx + 3] = (ui.clamp01(out_a) * 255.0 + 0.5).to_u8()
+        }
+    }
+    out
+}
+
+/// Exact premultiplied-linear box/area downsample of straight-alpha sRGB `src` (`sw x sw`) to
+/// `dw x dw`, composited in linear light over `bg` at `alpha`, encoded as opaque sRGB RGBA8.
+priv fn ref_composite_rgba(src: [u8], sw: u64, dw: u64, alpha: f32, bg: ui.Color) -> (Vec<u8>, Vec<f32>) {
+    let lut: Vec<f32> = Vec.filled<f32>(256, 0.0)
+    for i in 0..256u64 { lut[i] = ui.srgb_u8_to_linear(i.to_u8()) }
+    let out: Vec<u8> = Vec.filled<u8>(dw * dw * 4, 255u8)
+    let out_a: Vec<f32> = Vec.filled<f32>(dw * dw, 0.0)
+    let scale = sw.to_f32() / dw.to_f32()
+    for dy in 0..dw {
+        let y0 = dy.to_f32() * scale
+        let y1 = (dy + 1).to_f32() * scale
+        for dx in 0..dw {
+            let x0 = dx.to_f32() * scale
+            let x1 = (dx + 1).to_f32() * scale
+            let (pr, pg, pb, pa) = ref_box_pixel(src, lut.view_of(), sw, x0, x1, y0, y1)
+            let oa = pa * alpha
+            let inv = 1.0 - oa
+            let idx = (dy * dw + dx) * 4
+            out[idx] = ui.linear_to_srgb_u8(pr * alpha + bg.r * inv)
+            out[idx + 1] = ui.linear_to_srgb_u8(pg * alpha + bg.g * inv)
+            out[idx + 2] = ui.linear_to_srgb_u8(pb * alpha + bg.b * inv)
+            out_a[dy * dw + dx] = pa
+        }
+    }
+    (out, out_a)
+}
+
+priv fn ref_box_pixel(src: [u8], lut: [f32], sw: u64, x0: f32, x1: f32, y0: f32, y1: f32) -> (f32, f32, f32, f32) {
+    let ix0 = x0.floor().to_u64()
+    let ix1 = std.num.min<u64>(sw, x1.ceil().to_u64())
+    let iy0 = y0.floor().to_u64()
+    let iy1 = std.num.min<u64>(sw, y1.ceil().to_u64())
+    let sr: f32 = 0.0
+    let sg: f32 = 0.0
+    let sb: f32 = 0.0
+    let sa: f32 = 0.0
+    let sw_sum: f32 = 0.0
+    for sy in iy0..iy1 {
+        let wy = std.num.min<f32>(y1, (sy + 1).to_f32()) - std.num.max<f32>(y0, sy.to_f32())
+        if wy <= 0.0 { continue }
+        for sx in ix0..ix1 {
+            let wx = std.num.min<f32>(x1, (sx + 1).to_f32()) - std.num.max<f32>(x0, sx.to_f32())
+            if wx <= 0.0 { continue }
+            let w = wx * wy
+            let p = (sy * sw + sx) * 4
+            let a = src[p + 3].to_f32() / 255.0
+            sr += w * lut[src[p].to_u64()] * a
+            sg += w * lut[src[p + 1].to_u64()] * a
+            sb += w * lut[src[p + 2].to_u64()] * a
+            sa += w * a
+            sw_sum += w
+        }
+    }
+    if sw_sum <= 0.0 { return (0.0, 0.0, 0.0, 0.0) }
+    let inv = 1.0 / sw_sum
+    (sr * inv, sg * inv, sb * inv, sa * inv)
+}
+
+@derive(Copy)
+priv struct DiffStats {
+    mae: f32
+    max_err: u32
+    shadow_mae: f32
+    shadow_max: u32
+}
+
+priv fn compare_rgba(got: [u8], want: [u8], src_a: [f32], n: u64) -> DiffStats {
+    let sum: f32 = 0.0
+    let max_e: u32 = 0u32
+    let sh_sum: f32 = 0.0
+    let sh_cnt: u64 = 0
+    let sh_max: u32 = 0u32
+    for i in 0..n {
+        let p = i * 4
+        let is_soft = src_a[i] > 0.05 && src_a[i] < 0.90
+        for c in 0..3u64 {
+            let g = got[p + c].to_u32()
+            let w = want[p + c].to_u32()
+            let d = if g >= w { g - w } else { w - g }
+            sum += d.to_f32()
+            if d > max_e { max_e = d }
+            if is_soft {
+                sh_sum += d.to_f32()
+                if d > sh_max { sh_max = d }
+            }
+        }
+        if is_soft { sh_cnt += 3 }
+    }
+    let sh_mae = if sh_cnt > 0 { sh_sum / sh_cnt.to_f32() } else { 0.0 }
+    DiffStats { mae: sum / (n * 3).to_f32(), max_err: max_e, shadow_mae: sh_mae, shadow_max: sh_max }
+}
+
+priv fn downscale_scene(img_path: str, scale: BackingScale, rig: DownscaleWitness) -> Scene<DownscaleWitness> {
+    let spec = CanvasSpec {
+        width_px: EvenPx(168u32), height_px: EvenPx(168u32), scale,
+        ..CanvasSpec.hd1080p60()
+    }
+    Scene<DownscaleWitness> {
+        title: "DownscaleRgba", spec, duration_ns: NS_PER_S, rig,
+        tl: CompiledTimeline.empty(NS_PER_S), audio: [],
+        images: [ImageSpec { slot: 1u32, path: img_path.clone() }],
+    }
+}
+
+test "bloodshot.capture: draw_image_ss16 and Stage.image match premultiplied-linear RGBA downscale" {
+    provide { std.sys.SystemFs, ui.WindowHost, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("bs-downscale-rgba")
+        let root = "target/bs-downscale-rgba-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false } }
+
+        let src_path = "$root/src.png"
+        let synth = make_synth_rgba(1024)
+        std.sys.Fs.write(src_path, bloodshot.measure.encode_png_rgba(1024u32, 1024u32, synth.view_of()))?
+        // Decode through the same host path so the reference matches the exact uploaded RGBA8 bytes.
+        let dec_src = decode_image_rgba(src_path)?
+        let bg_rgb: u32 = 0xbabcc2u32
+        let bg = ui.Color.from_rgb(bg_rgb, 1.0)
+        let (ref_100, src_a) = ref_composite_rgba(dec_src.rgba.view_of(), 1024, 168, 1.0, bg)
+        let (ref_035, _) = ref_composite_rgba(dec_src.rgba.view_of(), 1024, 168, 0.35, bg)
+        let n = 168u64 * 168u64
+
+        let p_ss100 = "$root/ss16_100.png"
+        let sc_ss100 = downscale_scene(src_path, .OneX, DownscaleWitness { alpha: 1.0, use_ss16: true, layered: false, size_pt: 168.0, bg_rgb })
+        render_still(sc_ss100, sc_ss100.spec, 0, p_ss100)?
+        let d_ss100 = compare_rgba(decode_image_rgba(p_ss100)?.rgba.view_of(), ref_100.view_of(), src_a.view_of(), n)
+
+        let p_ss035 = "$root/ss16_035.png"
+        let sc_ss035 = downscale_scene(src_path, .OneX, DownscaleWitness { alpha: 0.35, use_ss16: true, layered: false, size_pt: 168.0, bg_rgb })
+        render_still(sc_ss035, sc_ss035.spec, 0, p_ss035)?
+        let d_ss035 = compare_rgba(decode_image_rgba(p_ss035)?.rgba.view_of(), ref_035.view_of(), src_a.view_of(), n)
+
+        let p_im100 = "$root/img_100.png"
+        let sc_im100 = downscale_scene(src_path, .OneX, DownscaleWitness { alpha: 1.0, use_ss16: false, layered: false, size_pt: 168.0, bg_rgb })
+        render_still(sc_im100, sc_im100.spec, 0, p_im100)?
+        let d_im100 = compare_rgba(decode_image_rgba(p_im100)?.rgba.view_of(), ref_100.view_of(), src_a.view_of(), n)
+
+        // Retina2x (84 pt -> 168 px), FourX (42 pt -> 168 px), and layered GPU-canvas flush_canvas path.
+        let p_2x = "$root/ss16_2x.png"
+        let sc_2x = downscale_scene(src_path, .Retina2x, DownscaleWitness { alpha: 1.0, use_ss16: true, layered: false, size_pt: 84.0, bg_rgb })
+        render_still(sc_2x, sc_2x.spec, 0, p_2x)?
+        let d_2x = compare_rgba(decode_image_rgba(p_2x)?.rgba.view_of(), ref_100.view_of(), src_a.view_of(), n)
+
+        let p_4x = "$root/ss16_4x.png"
+        let sc_4x = downscale_scene(src_path, .FourX, DownscaleWitness { alpha: 1.0, use_ss16: true, layered: false, size_pt: 42.0, bg_rgb })
+        render_still(sc_4x, sc_4x.spec, 0, p_4x)?
+        let d_4x = compare_rgba(decode_image_rgba(p_4x)?.rgba.view_of(), ref_100.view_of(), src_a.view_of(), n)
+
+        let p_lay = "$root/ss16_lay.png"
+        let sc_lay = downscale_scene(src_path, .OneX, DownscaleWitness { alpha: 0.35, use_ss16: true, layered: true, size_pt: 168.0, bg_rgb })
+        render_still(sc_lay, sc_lay.spec, 0, p_lay)?
+        let d_lay = compare_rgba(decode_image_rgba(p_lay)?.rgba.view_of(), ref_035.view_of(), src_a.view_of(), n)
+
+        assert d_ss100.mae <= 1.0 && d_ss100.max_err <= 4u32 && d_ss100.shadow_max <= 3u32
+        assert d_ss035.mae <= 1.0 && d_ss035.max_err <= 4u32 && d_ss035.shadow_max <= 3u32
+        assert d_im100.mae <= 1.0 && d_im100.max_err <= 4u32 && d_im100.shadow_max <= 3u32
+        assert d_2x.mae <= 1.0 && d_2x.max_err <= 4u32
+        assert d_4x.mae <= 1.0 && d_4x.max_err <= 4u32
+        assert d_lay.mae <= 1.5 && d_lay.max_err <= 6u32
+    }
+}
+test "bloodshot.capture: mip cache target dims, clear-texel bleed, and slot recycling" {
+    let lut = build_srgb_lut()
+
+    // Clear-texel bleed copies visible neighbor RGB without changing any alpha byte.
+    let px: Vec<u8> = [
+        255u8, 0u8, 0u8, 255u8,
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+    ]
+    bleed_clear_rgb(mut px, 2, 2, lut.view_of())
+    assert px[0] == 255u8 && px[3] == 255u8
+    assert px[4] == 255u8 && px[5] == 0u8 && px[6] == 0u8 && px[7] == 0u8
+    assert px[12] == 255u8 && px[15] == 0u8
+
+    // Premultiplied-linear 2x1 -> 1x1 of opaque white and transparent black stays pure white at a=0.5.
+    let pair: [u8; 8] = [255u8, 255u8, 255u8, 255u8, 0u8, 0u8, 0u8, 0u8]
+    let half = downsample_rgba_area(pair, 2, 1, 1, 1, lut.view_of())
+    assert half[0] == 255u8 && half[1] == 255u8 && half[2] == 255u8
+    assert half[3] >= 127u8 && half[3] <= 128u8
+
+    // target_dims_for respects scale, 1:1/magnification, sub-rect UV, anisotropy, and non-finite inputs.
+    let id = ui.ImageId { raw: 1u32 }
+    let im = ui.engine.image_inst(ui.Rect.new(0.0, 0.0, 168.0, 168.0), ui.Rect.zero(), id, 0u32, 1.0)
+    assert target_dims_for(im, 1024u32, 1024u32, 1.0) == .Some((168u32, 168u32))
+    assert target_dims_for(im, 1024u32, 1024u32, 2.0) == .Some((336u32, 336u32))
+    assert target_dims_for(im, 1024u32, 1024u32, 4.0) == .Some((672u32, 672u32))
+    assert target_dims_for(im, 168u32, 168u32, 1.0).is_none()
+    assert target_dims_for(im, 100u32, 100u32, 1.0).is_none()
+    assert target_dims_for(im, 1024u32, 100u32, 1.0) == .Some((168u32, 100u32))
+    assert target_dims_for(im, 1024u32, 1024u32, std.f32.NAN).is_none()
+    let sub = ui.engine.ImageInst { uv: std.simd.f32x4.from_array([0.0, 0.0, 0.5, 0.5]), ..im }
+    assert target_dims_for(sub, 1024u32, 1024u32, 1.0) == .Some((336u32, 336u32))
+    let bad = ui.engine.image_inst(ui.Rect.new(0.0, 0.0, std.f32.INFINITY, 10.0), ui.Rect.zero(), id, 0u32, 1.0)
+    assert target_dims_for(bad, 1024u32, 1024u32, 1.0).is_none()
+
+    // Slot allocator skips reserved slots and stays inside 66..=256 (leaving 1..=64 and 65 free).
+    let cache = ImageMipCache { reserved: [256u32, 254u32] }
+    assert alloc_mip_slot(mut cache) == .Some(255u32)
+    assert alloc_mip_slot(mut cache) == .Some(253u32)
+    cache.next_slot = MIP_SLOT_MIN
+    assert alloc_mip_slot(mut cache) == .Some(MIP_SLOT_MIN)
+    assert alloc_mip_slot(mut cache).is_none()
+
+    // LRU victim selection never evicts an entry already used in the active pass epoch.
+    cache.epoch = 5
+    cache.entries.push(MipEntry { src_slot: 1u32, width: 10u32, height: 10u32, gpu_slot: 255u32, last_use: 1, pass_epoch: 5, recycled: false })
+    cache.entries.push(MipEntry { src_slot: 1u32, width: 20u32, height: 20u32, gpu_slot: 253u32, last_use: 3, pass_epoch: 4, recycled: false })
+    cache.entries.push(MipEntry { src_slot: 1u32, width: 30u32, height: 30u32, gpu_slot: 252u32, last_use: 2, pass_epoch: 4, recycled: false })
+    assert pick_mip_victim(cache) == .Some(2u64)
+}

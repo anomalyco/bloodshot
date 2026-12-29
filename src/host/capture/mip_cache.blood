@@ -1,0 +1,364 @@
+/// Scene image upload and lazy premultiplied-linear RGBA downsampling cache for `CaptureShell` and
+/// the live preview. Upstream `pkg/ui` stores uploaded images in 1-mip straight-alpha
+/// `RGBA8Unorm_sRGB` textures and samples mip 0 bilinearly before multiplying `c.rgb * c.a`, so
+/// large downscales alias and clear-texel black RGB fringes edges. Resampling oversized draws once
+/// per `(slot, dst_w_px, dst_h_px)` in premultiplied linear space keeps `Stage.image` and
+/// `draw_image_ss16` single-pass, linear for `0 < src_a < 1` and `alpha` fades, and exact across
+/// `OneX`, `Retina2x`, and `FourX` without changing `pkg/ui` or `t_ns -> Frame` purity.
+namespace bloodshot
+
+/// `ImageSpec` reserves slots `1..=64`; `65` stays free for `PreviewPost`'s auto-allocated slot.
+/// `pkg/ui` exposes `MAX_IMAGES = 256` on macOS, Linux, and Windows.
+priv const MIP_SLOT_MIN: u32 = 66u32
+priv const MIP_SLOT_MAX: u32 = 256u32
+
+priv struct MipSource {
+    slot: u32
+    width: u32
+    height: u32
+    rgba: Vec<u8>
+}
+
+@derive(Copy)
+priv struct MipEntry {
+    src_slot: u32
+    width: u32
+    height: u32
+    gpu_slot: u32
+    last_use: u64
+    pass_epoch: u64
+    recycled: bool
+}
+
+priv struct ImageMipCache {
+    sources: Vec<MipSource> = []
+    entries: Vec<MipEntry> = []
+    reserved: Vec<u32> = []
+    next_slot: u32 = MIP_SLOT_MAX
+    clock: u64 = 0
+    epoch: u64 = 0
+    srgb_lut: Vec<f32> = []
+}
+
+priv fn build_srgb_lut() -> Vec<f32> {
+    let lut: Vec<f32> = Vec.filled<f32>(256, 0.0)
+    for i in 0..256u64 {
+        lut[i] = ui.srgb_u8_to_linear(i.to_u8())
+    }
+    lut
+}
+
+priv fn neighbor_rgb_avg(rgba: [u8], w: u64, h: u64, x: u64, y: u64, lut: [f32]) -> Option<(u8, u8, u8)> {
+    let y0 = if y > 0 { y - 1 } else { 0 }
+    let y1 = std.num.min<u64>(h, y + 2)
+    let x0 = if x > 0 { x - 1 } else { 0 }
+    let x1 = std.num.min<u64>(w, x + 2)
+    let sr: f32 = 0.0
+    let sg: f32 = 0.0
+    let sb: f32 = 0.0
+    let sa: f32 = 0.0
+    for ny in y0..y1 {
+        for nx in x0..x1 {
+            let q = (ny * w + nx) * 4
+            let a_u8 = rgba[q + 3]
+            if a_u8 == 0u8 { continue }
+            let a = a_u8.to_f32()
+            sr += lut[rgba[q].to_u64()] * a
+            sg += lut[rgba[q + 1].to_u64()] * a
+            sb += lut[rgba[q + 2].to_u64()] * a
+            sa += a
+        }
+    }
+    if sa <= 0.0 { return .None }
+    let inv = 1.0 / sa
+    .Some((
+        ui.linear_to_srgb_u8(sr * inv),
+        ui.linear_to_srgb_u8(sg * inv),
+        ui.linear_to_srgb_u8(sb * inv),
+    ))
+}
+
+/// Copies the alpha-weighted linear RGB of 8-connected visible neighbors into `alpha == 0` texels
+/// (leaving every alpha byte unchanged) so straight-alpha bilinear sampling never fringes toward black.
+priv fn bleed_clear_rgb(mut rgba: Vec<u8>, w: u64, h: u64, lut: [f32]) {
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 { return }
+    for y in 0..h {
+        for x in 0..w {
+            let p = (y * w + x) * 4
+            if rgba[p + 3] != 0u8 { continue }
+            let .Some((r, g, b)) = neighbor_rgb_avg(rgba.view_of(), w, h, x, y, lut) else { continue }
+            rgba[p] = r
+            rgba[p + 1] = g
+            rgba[p + 2] = b
+        }
+    }
+}
+
+priv fn horiz_area_row(src: [u8], sw: u64, sy: u64, dw: u64, lut: [f32], mut row_pm: Vec<f32>) {
+    let row_off = sy * sw * 4
+    let scale_x = sw.to_f32() / dw.to_f32()
+    for dx in 0..dw {
+        let x0 = dx.to_f32() * scale_x
+        let x1 = (dx + 1).to_f32() * scale_x
+        let ix0 = x0.floor().to_u64()
+        let ix1 = std.num.min<u64>(sw, x1.ceil().to_u64())
+        let sr: f32 = 0.0
+        let sg: f32 = 0.0
+        let sb: f32 = 0.0
+        let sa: f32 = 0.0
+        let sw_sum: f32 = 0.0
+        for sx in ix0..ix1 {
+            let wx = std.num.min<f32>(x1, (sx + 1).to_f32()) - std.num.max<f32>(x0, sx.to_f32())
+            if wx <= 0.0 { continue }
+            let p = row_off + sx * 4
+            let a = src[p + 3].to_f32() / 255.0
+            let wa = wx * a
+            sr += wa * lut[src[p].to_u64()]
+            sg += wa * lut[src[p + 1].to_u64()]
+            sb += wa * lut[src[p + 2].to_u64()]
+            sa += wa
+            sw_sum += wx
+        }
+        let o = dx * 4
+        let inv = if sw_sum > 0.0 { 1.0 / sw_sum } else { 0.0 }
+        row_pm[o] = sr * inv
+        row_pm[o + 1] = sg * inv
+        row_pm[o + 2] = sb * inv
+        row_pm[o + 3] = sa * inv
+    }
+}
+
+priv fn write_unpremul_row(acc: [f32], inv_wy: f32, dw: u64, dy: u64, mut out: Vec<u8>) {
+    let dst_off = dy * dw * 4
+    for dx in 0..dw {
+        let o = dx * 4
+        let a = ui.clamp01(acc[o + 3] * inv_wy)
+        let a_u8 = (a * 255.0 + 0.5).to_u8()
+        let p = dst_off + o
+        if a_u8 == 0u8 || a <= 0.0 {
+            out[p] = 0u8
+            out[p + 1] = 0u8
+            out[p + 2] = 0u8
+            out[p + 3] = 0u8
+            continue
+        }
+        let inv_a = inv_wy / a
+        out[p] = ui.linear_to_srgb_u8(acc[o] * inv_a)
+        out[p + 1] = ui.linear_to_srgb_u8(acc[o + 1] * inv_a)
+        out[p + 2] = ui.linear_to_srgb_u8(acc[o + 2] * inv_a)
+        out[p + 3] = a_u8
+    }
+}
+
+/// Exact separable premultiplied-linear area-average downsample from `sw x sh` to `dw x dh`
+/// (`1 <= dw <= sw`, `1 <= dh <= sh`), streaming one cached horizontal row so scratch stays `O(dw)`.
+priv fn downsample_rgba_area(src: [u8], sw: u64, sh: u64, dw: u64, dh: u64, lut: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(dw * dh * 4, 0u8)
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 { return out }
+    let row_pm: Vec<f32> = Vec.filled<f32>(dw * 4, 0.0)
+    let acc: Vec<f32> = Vec.filled<f32>(dw * 4, 0.0)
+    let cached_sy: u64 = std.u64.MAX
+    let scale_y = sh.to_f32() / dh.to_f32()
+    for dy in 0..dh {
+        for k in 0..(dw * 4) { acc[k] = 0.0 }
+        let y0 = dy.to_f32() * scale_y
+        let y1 = (dy + 1).to_f32() * scale_y
+        let iy0 = y0.floor().to_u64()
+        let iy1 = std.num.min<u64>(sh, y1.ceil().to_u64())
+        let wy_sum: f32 = 0.0
+        for sy in iy0..iy1 {
+            let wy = std.num.min<f32>(y1, (sy + 1).to_f32()) - std.num.max<f32>(y0, sy.to_f32())
+            if wy <= 0.0 { continue }
+            if sy != cached_sy {
+                horiz_area_row(src, sw, sy, dw, lut, mut row_pm)
+                cached_sy = sy
+            }
+            for k in 0..(dw * 4) { acc[k] += wy * row_pm[k] }
+            wy_sum += wy
+        }
+        let inv_wy = if wy_sum > 0.0 { 1.0 / wy_sum } else { 0.0 }
+        write_unpremul_row(acc.view_of(), inv_wy, dw, dy, mut out)
+    }
+    bleed_clear_rgb(mut out, dw, dh, lut)
+    out
+}
+
+priv fn clamp_target_dim(full: f32, limit: u32) -> u32 {
+    if !(full < limit.to_f32()) { return limit }
+    if full < 1.0 { return 1u32 }
+    let rounded = (full + 0.5).floor().to_u32()
+    std.num.min<u32>(limit, std.num.max<u32>(1u32, rounded))
+}
+
+/// Returns the full-texture device-pixel size `(tw, th)` when `im` minifies a `sw x sh` source at
+/// `scale` pixels per point, or `.None` when the draw is 1:1, magnified, or degenerate.
+priv fn target_dims_for(im: ui.engine.ImageInst, sw: u32, sh: u32, scale: f32) -> Option<(u32, u32)> {
+    if sw <= 1u32 && sh <= 1u32 { return .None }
+    if !(scale > 0.0) || !scale.is_finite() { return .None }
+    let r = std.simd.f32x4.to_array(im.rect)
+    let uv = std.simd.f32x4.to_array(im.uv)
+    if !(r[2] > 0.0) || !(r[3] > 0.0) || !r[2].is_finite() || !r[3].is_finite() { return .None }
+    let du = (uv[2] - uv[0]).abs()
+    let dv = (uv[3] - uv[1]).abs()
+    if !(du > 0.001) || !(dv > 0.001) || !du.is_finite() || !dv.is_finite() { return .None }
+    let full_w = r[2] * scale / du
+    let full_h = r[3] * scale / dv
+    if !full_w.is_finite() || !full_h.is_finite() { return .None }
+    let tw = clamp_target_dim(full_w, sw)
+    let th = clamp_target_dim(full_h, sh)
+    if tw >= sw && th >= sh { return .None }
+    .Some((tw, th))
+}
+
+priv fn upload_rgba_slot(
+    mut win: ui.Window, target_4x: u64, slot: u32, rgba: [u8], w: u32, h: u32,
+) -> bool needs { ui.WindowHost, Host } {
+    if target_4x != 0 {
+        Host.canvas_4x_image(target_4x, slot, rgba, w, h) != 0
+    } else {
+        !win.replace_image(ui.ImageId { raw: slot }, rgba, w.to_u64(), h.to_u64()).is_none()
+    }
+}
+
+priv fn ImageMipCache.is_reserved(cache: ImageMipCache, slot: u32) -> bool {
+    for i in 0..cache.reserved.len() {
+        if cache.reserved[i] == slot { return true }
+    }
+    false
+}
+
+priv fn ImageMipCache.find_source(cache: ImageMipCache, slot: u32) -> Option<u64> {
+    for i in 0..cache.sources.len() {
+        if cache.sources[i].slot == slot { return .Some(i) }
+    }
+    .None
+}
+
+priv fn alloc_mip_slot(mut cache: ImageMipCache) -> Option<u32> {
+    while cache.next_slot >= MIP_SLOT_MIN {
+        let cand = cache.next_slot
+        cache.next_slot -= 1u32
+        if !cache.is_reserved(cand) { return .Some(cand) }
+    }
+    .None
+}
+
+priv fn pick_mip_victim(cache: ImageMipCache) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_use: u64 = std.u64.MAX
+    for i in 0..cache.entries.len() {
+        let e = cache.entries[i]
+        if e.pass_epoch == cache.epoch { continue }
+        if best.is_none() || e.last_use < best_use {
+            best = .Some(i)
+            best_use = e.last_use
+        }
+    }
+    best
+}
+
+priv fn ImageMipCache.acquire_slot(
+    mut cache: ImageMipCache, mut win: ui.Window, target_4x: u64, src_ix: u64, tw: u32, th: u32,
+) -> Option<(u32, bool)> needs { ui.WindowHost, Host } {
+    let src_slot = cache.sources[src_ix].slot
+    cache.clock += 1
+    for i in 0..cache.entries.len() {
+        let e = cache.entries[i]
+        if e.src_slot == src_slot && e.width == tw && e.height == th {
+            cache.entries[i] = MipEntry { last_use: cache.clock, pass_epoch: cache.epoch, ..e }
+            return .Some((e.gpu_slot, e.recycled))
+        }
+    }
+    let fresh = alloc_mip_slot(mut cache)
+    let victim_ix: Option<u64> = if fresh.is_some() { .None } else { pick_mip_victim(cache) }
+    let (gpu_slot, recycled) = match fresh {
+        .Some(s) => (s, false)
+        .None => {
+            let .Some(vi) = victim_ix else { return .None }
+            (cache.entries[vi].gpu_slot, true)
+        }
+    }
+    let sw = cache.sources[src_ix].width.to_u64()
+    let sh = cache.sources[src_ix].height.to_u64()
+    let scaled = downsample_rgba_area(
+        cache.sources[src_ix].rgba.view_of(), sw, sh, tw.to_u64(), th.to_u64(), cache.srgb_lut.view_of(),
+    )
+    if !upload_rgba_slot(mut win, target_4x, gpu_slot, scaled.view_of(), tw, th) {
+        return .None
+    }
+    let entry = MipEntry {
+        src_slot, width: tw, height: th, gpu_slot,
+        last_use: cache.clock, pass_epoch: cache.epoch, recycled,
+    }
+    match victim_ix {
+        .Some(vi) => { cache.entries[vi] = entry }
+        .None => { cache.entries.push(entry) }
+    }
+    .Some((gpu_slot, recycled))
+}
+
+/// Rewrites minified `Scene.images` instances in `win.core.fb.images` to cached premultiplied-linear
+/// downsampled slots for `scale` pixels per point. Returns true when any draw uses an LRU-recycled
+/// slot so callers bypass the static-slot still replay cache.
+priv fn resolve_window_images(
+    mut cache: ImageMipCache, mut win: ui.Window, target_4x: u64, scale: f32,
+) -> bool needs { ui.WindowHost, Host } {
+    if cache.sources.len() == 0 || win.core.fb.images.len() == 0 || !(scale > 0.0) { return false }
+    cache.epoch += 1
+    let any_recycled = false
+    let n = win.core.fb.images.len()
+    for i in 0..n {
+        let im = win.core.fb.images[i]
+        if im.image == 0u32 || (im.image & ui.IMAGE_EXTERNAL) != 0u32 { continue }
+        let .Some(src_ix) = cache.find_source(im.image) else { continue }
+        let sw = cache.sources[src_ix].width
+        let sh = cache.sources[src_ix].height
+        let .Some((tw, th)) = target_dims_for(im, sw, sh, scale) else { continue }
+        let .Some((gpu_slot, rec)) = cache.acquire_slot(mut win, target_4x, src_ix, tw, th) else { continue }
+        win.core.fb.images[i] = ui.engine.ImageInst { image: gpu_slot, ..im }
+        if rec { any_recycled = true }
+    }
+    any_recycled
+}
+
+/// Uploads every scene image into its slot and returns its lazy premultiplied-linear downscale
+/// cache. An image that fails to decode or upload fails the render: a film never ships with a
+/// silently missing texture.
+priv fn apply_scene_images(
+    mut sh: ui.Window, images: [ImageSpec],
+) -> ImageMipCache needs { ui.WindowHost, Host } fails { Error } {
+    upload_scene_images(mut sh, 0, images)?
+}
+
+priv fn upload_scene_images(
+    mut sh: ui.Window, target_4x: u64, images: [ImageSpec],
+) -> ImageMipCache needs { ui.WindowHost, Host } fails { Error } {
+    let cache = ImageMipCache {}
+    if images.len == 0 { return cache }
+    cache.srgb_lut = build_srgb_lut()
+    for i in 0..images.len {
+        let spec = images[i]
+        if spec.slot == 0u32 || spec.path.len == 0 { continue }
+        let is_symbol = spec.symbol.is_some()
+        let dec = match spec.symbol {
+            Option.Some(sym) => decode_sf_symbol(spec.path, sym)?
+            Option.None => decode_image_rgba(spec.path)?
+        }
+        let w = dec.width
+        let h = dec.height
+        let rgba = move dec.rgba
+        if !is_symbol {
+            bleed_clear_rgb(mut rgba, w.to_u64(), h.to_u64(), cache.srgb_lut.view_of())
+        }
+        if !upload_rgba_slot(mut sh, target_4x, spec.slot, rgba.view_of(), w, h) {
+            fail err(ErrorKind.Host, "failed to upload image '${spec.path}' (${w}x${h}) into slot ${spec.slot}")
+        }
+        if !cache.is_reserved(spec.slot) { cache.reserved.push(spec.slot) }
+        let src = MipSource { slot: spec.slot, width: w, height: h, rgba: move rgba }
+        match cache.find_source(spec.slot) {
+            .Some(ix) => { cache.sources[ix] = move src }
+            .None => { cache.sources.push(move src) }
+        }
+    }
+    cache
+}
