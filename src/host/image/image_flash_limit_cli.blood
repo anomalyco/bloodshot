@@ -1,8 +1,9 @@
 /// `bloodshot image flash-limit` CLI subcommand and 8-bit/16-bit PNG sequence I/O.
 ///
 /// Streams a sorted directory of PNG frames through `FlashLimiter` (`flash_limit.blood`). Clean
-/// frames are copied byte-for-byte; modified 8-bit frames are saved via `save_rgba_png` and
-/// modified 16-bit frames via `write_rgba16_png`. All items are `priv` in `namespace bloodshot`.
+/// frames are copied byte-for-byte; modified frames preserve each input PNG's RGB/RGBA channel
+/// layout and 8-bit/16-bit depth (`save_rgb_png`/`save_rgba_png` and
+/// `write_rgb16_png`/`write_rgba16_png`). All items are `priv` in `namespace bloodshot`.
 namespace bloodshot
 
 priv const FLASH_LIMIT_MAX_FEATHER_PX: u32 = 512u32
@@ -44,15 +45,24 @@ priv struct FlashLimitReport {
     priv after: FlashLimitPeaks
 }
 
+/// Output PNG channel layout preserved from each input frame's `IHDR` color type.
+@derive(Copy, Eq)
+priv enum FlashLimitPngLayout {
+    Rgb
+    Rgba
+}
+
 /// One loaded PNG frame alongside its untouched source bytes for zero-touch copying.
 priv struct FlashLimitFrame {
     priv width: u32
     priv height: u32
+    priv layout: FlashLimitPngLayout
     priv pixels: FlashLimitPixels
     priv raw_bytes: Vec<u8>
 }
 
-priv fn FlashLimitFrame.probe_png16(bytes: [u8]) -> Option<(u32, u32, u8)> {
+/// Reads `(width, height, bit_depth, color_type, interlace)` from a PNG `IHDR` header.
+priv fn FlashLimitFrame.probe_png_ihdr(bytes: [u8]) -> Option<(u32, u32, u8, u8, u8)> {
     if bytes.len() < PNG_MIN_BYTES { return .None }
     let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
     for i in 0..8u64 {
@@ -60,13 +70,40 @@ priv fn FlashLimitFrame.probe_png16(bytes: [u8]) -> Option<(u32, u32, u8)> {
     }
     if read_png_be32(bytes, 8u64) != 13u32 { return .None }
     if !chunk_tag_is(bytes, 12u64, 'I', 'H', 'D', 'R') { return .None }
+    if bytes[26u64] != 0u8 || bytes[27u64] != 0u8 { return .None }
     let w = read_png_be32(bytes, 16u64)
     let h = read_png_be32(bytes, 20u64)
-    let depth = bytes[24u64]
-    let color = bytes[25u64]
-    if depth != 16u8 || (color != 2u8 && color != 6u8) { return .None }
-    if bytes[26u64] != 0u8 || bytes[27u64] != 0u8 || bytes[28u64] != 0u8 { return .None }
-    .Some((w, h, color))
+    .Some((w, h, bytes[24u64], bytes[25u64], bytes[28u64]))
+}
+
+/// Returns `true` when a PNG carries a `tRNS` chunk before its first `IDAT` chunk.
+priv fn FlashLimitFrame.has_png_trns(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    let pos: u64 = 33u64
+    while pos < n {
+        if n - pos < 12u64 { return false }
+        let clen = read_png_be32(bytes, pos).to_u64()
+        if clen > n - pos - 12u64 { return false }
+        let tag_at = pos + 4u64
+        if chunk_tag_is(bytes, tag_at, 't', 'R', 'N', 'S') { return true }
+        if chunk_tag_is(bytes, tag_at, 'I', 'D', 'A', 'T') || chunk_tag_is(bytes, tag_at, 'I', 'E', 'N', 'D') {
+            return false
+        }
+        pos = pos + 12u64 + clen
+    }
+    false
+}
+
+priv fn FlashLimitFrame.rgba16_to_rgb16(rgba: [u16], pixels: u64) -> Vec<u16> {
+    let rgb: Vec<u16> = Vec.filled(pixels * 3u64, 0u16)
+    for i in 0..pixels {
+        let so = i * 4u64
+        let doff = i * 3u64
+        rgb[doff] = rgba[so]
+        rgb[doff + 1u64] = rgba[so + 1u64]
+        rgb[doff + 2u64] = rgba[so + 2u64]
+    }
+    rgb
 }
 
 priv fn unfilter_png_row(
@@ -167,24 +204,35 @@ priv fn load_flash_limit_frame(path: str) -> FlashLimitFrame
     let raw_bytes = try { std.sys.Fs.read(path)? } catch {
         std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot read frame '$path'")
     }
-    if FlashLimitFrame.probe_png16(raw_bytes.view_of()) is .Some(dims) {
-        let samples = FlashLimitFrame.decode_png16(raw_bytes.view_of(), dims, path)?
-        return FlashLimitFrame {
-            width: dims.0, height: dims.1,
-            pixels: .Rgba16 { data: move samples },
-            raw_bytes: move raw_bytes,
+    let ihdr = FlashLimitFrame.probe_png_ihdr(raw_bytes.view_of())
+    if ihdr is .Some(hdr) {
+        let (w, h, depth, color, interlace) = hdr
+        if depth == 16u8 && (color == 2u8 || color == 6u8) && interlace == 0u8 {
+            let samples = FlashLimitFrame.decode_png16(raw_bytes.view_of(), (w, h, color), path)?
+            let layout = if color == 2u8 { FlashLimitPngLayout.Rgb } else { FlashLimitPngLayout.Rgba }
+            return FlashLimitFrame {
+                width: w, height: h, layout,
+                pixels: .Rgba16 { data: move samples },
+                raw_bytes: move raw_bytes,
+            }
         }
+    }
+    let layout = if ihdr is .Some(hdr) && hdr.3 == 2u8 && !FlashLimitFrame.has_png_trns(raw_bytes.view_of()) {
+        FlashLimitPngLayout.Rgb
+    } else {
+        FlashLimitPngLayout.Rgba
     }
     let dec = decode_image_rgba(path)?
     FlashLimitFrame {
-        width: dec.width, height: dec.height,
+        width: dec.width, height: dec.height, layout,
         pixels: .Rgba8 { data: move dec.rgba },
         raw_bytes: move raw_bytes,
     }
 }
 
 priv fn FlashLimitFrame.write_output(
-    out_path: str, width: u32, height: u32, step: FlashLimitStep, raw_bytes: Vec<u8>,
+    out_path: str, width: u32, height: u32, layout: FlashLimitPngLayout,
+    step: FlashLimitStep, raw_bytes: Vec<u8>,
 ) needs { std.sys.Fs } fails { Error } {
     if step.modified_pixels == 0u64 {
         try { std.sys.Fs.write(out_path, raw_bytes)? } catch {
@@ -192,9 +240,22 @@ priv fn FlashLimitFrame.write_output(
         }
         return
     }
+    let pixels = width.to_u64() * height.to_u64()
     match step.pixels {
-        .Rgba8 { data } => save_rgba_png(out_path, width, height, data)?
-        .Rgba16 { data } => write_rgba16_png(data.view_of(), width, height, out_path)?
+        .Rgba8 { data } => match layout {
+            .Rgb => {
+                let rgb = rgba8_to_rgb8(data.view_of(), pixels)
+                save_rgb_png(out_path, bloodshot.measure.RgbImage { width, height, rgb: move rgb })?
+            }
+            .Rgba => save_rgba_png(out_path, width, height, data)?
+        }
+        .Rgba16 { data } => match layout {
+            .Rgb => {
+                let rgb = FlashLimitFrame.rgba16_to_rgb16(data.view_of(), pixels)
+                write_rgb16_png(rgb.view_of(), width, height, out_path)?
+            }
+            .Rgba => write_rgba16_png(data.view_of(), width, height, out_path)?
+        }
     }
 }
 
@@ -362,7 +423,7 @@ priv fn run_image_flash_limit(args: Vec<str>, start: u64) -> u8
     if !options.dry_run {
         if options.out_dir is .Some(od) {
             let out_path = std.path.join_in(flavor, od, names[0])
-            FlashLimitFrame.write_output(out_path, width, height, first_step, first.raw_bytes)?
+            FlashLimitFrame.write_output(out_path, width, height, first.layout, first_step, first.raw_bytes)?
         }
     }
 
@@ -381,7 +442,7 @@ priv fn run_image_flash_limit(args: Vec<str>, start: u64) -> u8
         if !options.dry_run {
             if options.out_dir is .Some(od) {
                 let out_path = std.path.join_in(flavor, od, names[t])
-                FlashLimitFrame.write_output(out_path, width, height, step, frame.raw_bytes)?
+                FlashLimitFrame.write_output(out_path, width, height, frame.layout, step, frame.raw_bytes)?
             }
         }
     }
