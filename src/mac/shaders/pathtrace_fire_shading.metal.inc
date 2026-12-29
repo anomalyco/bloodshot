@@ -410,8 +410,14 @@ kernel void illuminate_fire(constant FireBox &s [[buffer(0)]],device const CoalL
             if (area>0 && (q.axis.w>=0 || q.axis.w<-1.5f)) beam*=max(mu,0.f);
             if (beam>0) {
                 float vis=s.streams.w>0 ? vent_t(image,s,uv,d) : smoke_t(gas1,s,uv,d);
+                float kScat=mix(.0194f,.0337f,s.span.w);
+                if (s.ext.look2.z>0.f && vis>0.f) {
+                    float bw=.5f*clamp(12.566371f*kScat,0.f,.99f);
+                    float v1=sqrt(vis),v2=sqrt(v1),v3=sqrt(v2);
+                    vis+=min(s.ext.look2.z,2.f)*(bw*v1+(bw*bw)*v2+(bw*bw*bw)*v3);
+                }
                 float gain=area<0 ? beam/(dot(d,d)-area) : area*beam/(dot(d,d)+area);
-                light+=q.flux.xyz*gain*vis*mix(.0194f,.0337f,s.span.w);
+                light+=q.flux.xyz*gain*vis*kScat;
             }
         }
         float fsScale=s.ext.look3.w;

@@ -65,7 +65,7 @@ inline half4 ae36_pack(Grid l, Grid r, uint3 i, uint3 last, float t, float R, fl
     float stretch = isfinite(bMax) ? sqrt(clamp(bMax, 1.f, 4096.f)) : 64.f;
     return half4(half3(u),half(stretch));
 }
-kernel void ae36_capture(constant FireBox &s [[buffer(0)]],
+kernel void ae36_capture(constant FireBox &s [[buffer(0)]], constant uint &restPer [[buffer(1)]],
         Grid a0 [[texture(0)]], Grid b0 [[texture(1)]],
         Grid a1 [[texture(2)]], Grid b1 [[texture(3)]],
         Output a [[texture(4)]], Output b [[texture(5)]],
@@ -75,9 +75,10 @@ kernel void ae36_capture(constant FireBox &s [[buffer(0)]],
     float3 h = s.span.xyz/s.grid.xyz;
     float R = max(s.tip.w,4.f*h.y);
     // Hold a resetting register on its left endpoint until its weight reaches zero.
-    uint k = uint(max(0.f,round(s.clock.x/s.grid.w-s.clock.y+1.f)))%144u;
-    a.write(ae36_pack(a0,a1,i,d-1u,k==0u  ? 0.f:s.clock.y,R,h),i);
-    b.write(ae36_pack(b0,b1,i,d-1u,k==72u ? 0.f:s.clock.y,R,h),i);
+    uint per = (restPer >= 8u) ? (restPer & ~1u) : 144u;
+    uint k = uint(max(0.f,round(s.clock.x/s.grid.w-s.clock.y+1.f)))%per;
+    a.write(ae36_pack(a0,a1,i,d-1u,k==0u ? 0.f:s.clock.y,R,h),i);
+    b.write(ae36_pack(b0,b1,i,d-1u,k==(per>>1u) ? 0.f:s.clock.y,R,h),i);
 }
 
 // Temporal mixing commutes with the spline. Keep the two original grids for the
@@ -380,7 +381,7 @@ kernel void ae_refine(constant FireBox &s [[buffer(0)]], constant AetherUni &au 
     float3 rA = float3(0.0f), rB = float3(0.0f);
     float2 strainA = float2(1.0f), strainB = float2(1.0f);
     if (runWave || doCauli || (doStyle && detailAmp > 1e-5f)) {
-        uint per = ((mFlags & 4u) != 0u) ? 144u : 24u;
+        uint per = ((mFlags & 4u) != 0u) ? ((au.ext.meta.z >= 8.0f) ? (uint(au.ext.meta.z) & ~1u) : 144u) : 24u;
         uint halfPer = per >> 1u;
         float phase = s.clock.x / s.grid.w;
         uint step = uint(max(0.0f, round(phase - s.clock.y + 1.0f))) % per;

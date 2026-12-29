@@ -206,11 +206,21 @@ inline float ae_sample_draine_cos(float xi, float g, float a) {
     return ((as_type<uint>(mu) & 0x7f800000u) != 0x7f800000u) ? clamp(mu, -1.0f, 1.0f) : ae_sample_hg_cos(xi, g);
 }
 struct AePhase {
-    float gh, gd, a, wd, dNorm, g;
+    float gh, gd, a, wd, dNorm, g, gBack, wBack;
     bool useHgd;
 };
-inline AePhase ae_phase_prep(float g_in, float d_um) {
-    AePhase ph = { 0, 0, 0, 0, 0, clamp(g_in, -0.95f, 0.95f), d_um >= 2.0f };
+// Select a canonical 5 um water-droplet HG+Draine fit (Jendersie & d'Eon 2023)
+// for high-albedo steam_only plumes with multi_scatter > 0 when neither an
+// explicit droplet_um nor an explicit backward HG lobe is set; dark cold soot
+// keeps its authored HG anisotropy.
+inline float ae_steam_droplet_um(float d_um, float3 w0, float4 look2, bool steamOnly) {
+    if (d_um >= 2.0f || !steamOnly || !(look2.z > 0.0f) || look2.y > 0.0f) return d_um;
+    return (dot(w0, float3(0.2126f, 0.7152f, 0.0722f)) >= 0.5f) ? 5.0f : d_um;
+}
+inline AePhase ae_phase_prep(float g_in, float d_um, float g_back = 0.0f, float w_back = 0.0f) {
+    float wb = (w_back > 0.0f) ? clamp(w_back, 0.0f, 1.0f) : 0.0f;
+    float gb = (wb > 0.0f) ? clamp(g_back, -0.95f, 0.0f) : 0.0f;
+    AePhase ph = { 0, 0, 0, 0, 0, clamp(g_in, -0.95f, 0.95f), gb, wb, d_um >= 2.0f };
     if (ph.useHgd) {
         ae_hg_draine_params(d_um, ph.gh, ph.gd, ph.a, ph.wd);
         float g2 = ph.gd * ph.gd;
@@ -218,21 +228,26 @@ inline AePhase ae_phase_prep(float g_in, float d_um) {
     }
     return ph;
 }
+inline AePhase ae_phase_for(float g_in, float d_um, float3 w0, float4 look2, uint sflags) {
+    float dEff = ae_steam_droplet_um(d_um, w0, look2, (sflags & 32u) != 0u);
+    return ae_phase_prep(g_in, dEff, look2.x, look2.y);
+}
 inline float ae_phase_eval_p(float mu, AePhase ph, float relax) {
     if (relax >= 0.99f) return 0.25f / pi;
     float p = ph.useHgd ? ((1.0f - ph.wd) * ae_hg(mu, ph.gh) + ph.wd * ae_eval_draine_norm(mu, ph.gd, ph.a, ph.dNorm))
                         : ae_hg(mu, ph.g);
+    if (ph.wBack > 0.0f) p = mix(p, ae_hg(mu, ph.gBack), ph.wBack);
     return mix(p, 0.25f / pi, relax);
 }
 inline float ae_phase_eval(float mu, float g_in, float d_um, float relax) {
     return ae_phase_eval_p(mu, ae_phase_prep(g_in, d_um), relax);
 }
 // Energy-conserving MipSH phase: keeps Jendersie & d'Eon (2023) HG+Draine for water
-// droplets (d_um >= 2), and uses a first-moment-preserving dual-lobe HG (crisp forward
-// silver-lining plus a subtle backscatter lobe) for forward-scattering smoke and dust.
+// droplets (d_um >= 2), honors explicit dual-lobe HG when back_weight > 0, and
+// otherwise uses the legacy first-moment-preserving dual-lobe HG for g > 0.05.
 inline float ae_mipsh_phase(float mu, AePhase ph, float relax) {
     if (relax >= 0.99f) return 0.25f / pi;
-    if (ph.useHgd || ph.g <= 0.05f) return ae_phase_eval_p(mu, ph, relax);
+    if (ph.useHgd || ph.wBack > 0.0f || ph.g <= 0.05f) return ae_phase_eval_p(mu, ph, relax);
     float s = smoothstep(0.05f, 0.45f, ph.g);
     float wBack = 0.18f * s;
     float gBack = -0.28f * s;
@@ -244,7 +259,10 @@ inline float ae_mipsh_phase(float mu, AePhase ph, float relax) {
 // normalized by sum(b^k) so it integrates to 1 over the sphere.
 inline float ae_wrenninge_phase(float mu, AePhase ph) {
     float g0 = ph.useHgd ? mix(ph.gh, ph.gd, ph.wd) : ph.g;
-    return (4.0f * ae_hg(mu, g0 * 0.50f) + 2.0f * ae_hg(mu, g0 * 0.25f) + ae_hg(mu, g0 * 0.125f)) * (1.0f / 7.0f);
+    float pf = (4.0f * ae_hg(mu, g0 * 0.50f) + 2.0f * ae_hg(mu, g0 * 0.25f) + ae_hg(mu, g0 * 0.125f)) * (1.0f / 7.0f);
+    if (ph.wBack <= 0.0f) return pf;
+    float pb = (4.0f * ae_hg(mu, ph.gBack * 0.50f) + 2.0f * ae_hg(mu, ph.gBack * 0.25f) + ae_hg(mu, ph.gBack * 0.125f)) * (1.0f / 7.0f);
+    return mix(pf, pb, ph.wBack);
 }
 // Schneider (2015) Beer-powder crevice contrast: deepens front- and 3/4-lit billow
 // edges while keeping backlit silver-lining (mu > 0.35) and thin wisps intact.
@@ -266,6 +284,8 @@ inline float3 ae_phase_sample_p(float3 d, AePhase ph, float relax, thread uint &
     float mu;
     if (u3 < relax) {
         mu = 2.0f * u1 - 1.0f;
+    } else if (ph.wBack > 0.0f && ae_u01(rng) < ph.wBack) {
+        mu = ae_sample_hg_cos(u1, ph.gBack);
     } else if (ph.useHgd) {
         float uc = ae_u01(rng);
         mu = (uc < ph.wd) ? ae_sample_draine_cos(u1, ph.gd, ph.a) : ae_sample_hg_cos(u1, ph.gh);
@@ -279,11 +299,17 @@ inline float3 ae_phase_sample_p(float3 d, AePhase ph, float relax, thread uint &
 // moment exactly. A droplet diameter instead fits the two water lobes,
 // preserving the Draine first moment E[mu (1 + a mu²)] / E[1 + a mu²].
 inline float3 ae_lobes(AetherUni au) {
-    if (au.optics.x>=2) {
+    float dEff = ae_steam_droplet_um(au.optics.x, au.albedo.rgb, au.ext.look2, (uint(au.mode.y) & 32u) != 0u);
+    if (dEff>=2) {
         float h,d,a,w;
-        ae_hg_draine_params(au.optics.x,h,d,a,w);
+        ae_hg_draine_params(dEff,h,d,a,w);
         float m=d*(1.f+a*(3.f+2.f*d*d)/5.f)/(1.f+a*(1.f+2.f*d*d)/3.f);
         return float3(h,m,w);
+    }
+    if (au.ext.look2.y > 0.0f) {
+        return float3(clamp(au.albedo.w, -0.95f, 0.95f),
+                      clamp(au.ext.look2.x, -0.95f, 0.0f),
+                      clamp(au.ext.look2.y, 0.0f, 1.0f));
     }
     float g=au.albedo.w;
     float delta=copysign(min(.07f,min(abs(g)*.25f,.98f-abs(g))),g);

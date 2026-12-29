@@ -58,7 +58,7 @@ inline void ae_eval_plume_sample(device const MapBank &bank, device const PlumeG
         mx36 = AeMaps{bank.plumeTex[base + 4u], bank.plumeTex[base + 5u],
                       bank.plumeTex[base + 6u], bank.plumeTex[base + 7u], lut, {}, {}};
         detail36 = ae36_strength(pd.optics.y, pd.ext.look0) * smoothstep(0.12f, 0.23f, T);
-        clk = ae36_clock(pd.micro, time, hWorld.y);
+        clk = ae36_clock(pd.micro, time, hWorld.y, pd.ext.meta.z);
         v36 = ae36_field(mx36, wp, uvp, clk, pd.micro.w, cell2, fp, raw, detail36, pd.ext.look0);
         cv.a = v36.x;
     }
@@ -71,7 +71,7 @@ inline void ae_eval_plume_sample(device const MapBank &bank, device const PlumeG
     if (cv.a <= 1e-4f && (steamOnly || peak(cv.rgb) <= 0.f)) return;
     float3 w0 = clamp(pd.albedo.rgb, float3(0.0f), float3(0.999f));
     if (pd.ext.meta.x <= 0.5f && steamOnly && dot(w0, float3(1.0f)) < 1e-4f) w0 = float3(0.92f, 0.93f, 0.95f);
-    AePhase phase = ae_phase_prep(pd.albedo.w, pd.optics.x);
+    AePhase phase = ae_phase_for(pd.albedo.w, pd.optics.x, w0, pd.ext.look2, sflags);
     float3 l0 = float3(0.0f), N = -rd;
     if (cv.a > 1e-4f && (mode == 3 || mode == 4)) {
         ThermalGrid maj = bank.plumeTex[base + 3u];

@@ -321,13 +321,20 @@ inline float ae_fine_dtau(ThermalGrid map, constant Camera &cam, float3 p, float
 constexpr sampler ae36_clamp(coord::normalized,address::clamp_to_edge,filter::linear);
 constexpr sampler ae36_wrap(coord::normalized,address::repeat,filter::linear);
 
-inline float4 ae36_clock(float4 m, float time, float hy) {
+inline float4 ae36_clock(float4 m, float time, float hy, float restPer = 0.f) {
     float t = mix(m.x,m.y,time);
     // A reset cuts interpolation only for the register whose weight vanishes.
-    float ta = ceil(m.x/144.f)==ceil(m.y/144.f) ? time : (ceil(t/144.f)==ceil(m.x/144.f) ? 0.f:1.f);
-    float tb = ceil((m.x-72.f)/144.f)==ceil((m.y-72.f)/144.f) ? time :
-               (ceil((t-72.f)/144.f)==ceil((m.x-72.f)/144.f) ? 0.f:1.f);
-    return float4(ta,tb,.5f-.5f*cos(t*(2.f*pi/144.f)),max(.22f*m.z,3.6f*hy));
+    if (!(restPer >= 8.f)) {
+        float ta = ceil(m.x/144.f)==ceil(m.y/144.f) ? time : (ceil(t/144.f)==ceil(m.x/144.f) ? 0.f:1.f);
+        float tb = ceil((m.x-72.f)/144.f)==ceil((m.y-72.f)/144.f) ? time :
+                   (ceil((t-72.f)/144.f)==ceil((m.x-72.f)/144.f) ? 0.f:1.f);
+        return float4(ta,tb,.5f-.5f*cos(t*(2.f*pi/144.f)),max(.22f*m.z,3.6f*hy));
+    }
+    float per = restPer, halfP = 0.5f * per;
+    float ta = ceil(m.x/per)==ceil(m.y/per) ? time : (ceil(t/per)==ceil(m.x/per) ? 0.f:1.f);
+    float tb = ceil((m.x-halfP)/per)==ceil((m.y-halfP)/per) ? time :
+               (ceil((t-halfP)/per)==ceil((m.x-halfP)/per) ? 0.f:1.f);
+    return float4(ta,tb,.5f-.5f*cos(t*(2.f*pi/per)),max(.22f*m.z,3.6f*hy));
 }
 inline float2 ae36_cell(AeLut lut, float3 p) {
     // Center F1 at its LUT mean; small F2-F1 marks a crease between cells.
@@ -434,7 +441,9 @@ inline float3 ae36_shade(AeMaps m, ThermalGrid map, float3 boxC, float3 boxE, Ae
     float3 j = f.xyz/max(f.w,1e-5f);
     float j2 = dot(j,j);
     float3 key = j*rsqrt(max(j2,1e-9f));
-    AePhase ph = ae_phase_prep(au.albedo.w, au.optics.x);
+    float3 w0 = clamp(au.albedo.rgb, float3(0.0f), float3(0.999f));
+    if (au.ext.meta.x <= 0.5f && (uint(au.mode.y) & 32u) != 0u && dot(w0, float3(1.0f)) < 1e-4f) w0 = float3(0.92f, 0.93f, 0.95f);
+    AePhase ph = ae_phase_for(au.albedo.w, au.optics.x, w0, au.ext.look2, uint(au.mode.y));
     float mu = dot(rd, key);
     float phase = clamp(4.f*pi*ae_mipsh_phase(mu, ph, .08f), .28f, 10.f);
     float dir = smoothstep(.025f,.48f,j2);
@@ -466,7 +475,7 @@ inline void ae_walk_box(ThermalGrid map, ThermalGrid maj, float3 boxC, float3 bo
                         AePhase phase, float3 w0, ray r, float end, float time, thread uint &rng, int first,
                         bool staticVol, thread float3 &power, thread float3 &radiance,
                         float feather = 0.0f, constant float4 *excl = nullptr, uint exclCount = 0u,
-                        float shadowDens = 1.0f) {
+                        float shadowDens = 1.0f, float lightScale = 1.0f) {
     int maxB = clamp(int(au.mode.z + 0.5f), 1, 256);
     float3 rp = r.origin, rd = r.direction;
     float rEnd = end;
@@ -483,6 +492,7 @@ inline void ae_walk_box(ThermalGrid map, ThermalGrid maj, float3 boxC, float3 bo
         float3 xp = rp + rd * tHit;
         if (cell.a > 1e-5f && (uint(au.mode.y) & 32u) == 0u) {
             float emS = ((uint(au.mode.y) & 64u) == 0u && au.pt0Flux.w > 1.0f) ? au.pt0Flux.w : 1.0f;
+            if (b == 0 && lightScale != 1.0f) emS *= lightScale;
             radiance += thru * (cell.rgb * emS / cell.a);
         }
         // Relax the phase anisotropy after four scatters.

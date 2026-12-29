@@ -20,7 +20,7 @@ static_assert(sizeof(R5DiffUni) == 112 && alignof(R5DiffUni) == 16 &&
 static id<MTLComputePipelineState> g_r5[R5Count];
 typedef struct {
     id<MTLTexture> outOrd, lut;
-    float lutDroplet, lutG, lutG1;
+    float lutDroplet, lutG, lutGBack, lutWBack, lutG1;
     bool lutValid;
 } BsR5Slot;
 static id<MTLTexture> g_sigL, g_ptsE1, g_e2, g_e3, g_e4, g_sky;
@@ -100,17 +100,23 @@ static double r5_draine_d(double u, double g, double a) {
     return ((1.0 - g * g) * (1.0 + a * u * u)) / (4.0 * (1.0 + a * (1.0 + 2.0 * g * g) / 3.0) * M_PI * d * sqrt(d));
 }
 
-static bool r5_ensure_lut(float dropletUm, float gIn, float *outG1, char *err, size_t cap) {
+static bool r5_ensure_lut(float dropletUm, float gIn, float gBackIn, float wBackIn,
+                          float *outG1, char *err, size_t cap) {
+    float wbF = (wBackIn > 0.0f) ? fminf(wBackIn, 1.0f) : 0.0f;
+    float gbF = (wbF > 0.0f) ? fmaxf(-0.95f, fminf(0.0f, gBackIn)) : 0.0f;
     BsR5Slot *sl = &g_r5Slots[g_r5Active];
-    if (sl->lut && sl->lutValid && fabsf(dropletUm - sl->lutDroplet) < 1e-4f && fabsf(gIn - sl->lutG) < 1e-4f) {
+    if (sl->lut && sl->lutValid && fabsf(dropletUm - sl->lutDroplet) < 1e-4f &&
+        fabsf(gIn - sl->lutG) < 1e-4f && fabsf(gbF - sl->lutGBack) < 1e-4f &&
+        fabsf(wbF - sl->lutWBack) < 1e-4f) {
         *outG1 = sl->lutG1;
         return true;
     }
     double aL[R5LMax + 1] = {0};
+    double wb = (double)wbF, gb = (double)gbF;
     if (dropletUm < 2.0f) {
         double g = fmax(-0.95, fmin(0.95, (double)gIn));
         for (int l = 0; l <= R5LMax; ++l)
-            aL[l] = pow(g, l);
+            aL[l] = (wb > 0.0) ? ((1.0 - wb) * pow(g, l) + wb * pow(gb, l)) : pow(g, l);
     } else {
         double d = fmax(2.0, fmin(200.0, (double)dropletUm));
         double gh = fmax(0.05, fmin(0.992, exp(-0.0990567 / (d - 1.67154))));
@@ -131,8 +137,10 @@ static bool r5_ensure_lut(float dropletUm, float gIn, float *outG1, char *err, s
                 p1 = pl;
             }
         }
-        for (int l = 0; l <= R5LMax; ++l)
-            aL[l] = (1.0 - wd) * pow(gh, l) + wd * (dL[l] / fmax(dL[0], 1e-12));
+        for (int l = 0; l <= R5LMax; ++l) {
+            double hgd = (1.0 - wd) * pow(gh, l) + wd * (dL[l] / fmax(dL[0], 1e-12));
+            aL[l] = (wb > 0.0) ? ((1.0 - wb) * hgd + wb * pow(gb, l)) : hgd;
+        }
     }
     float lut[R5LutW * 4];
     double a1 = aL[1], a1_2 = a1 * a1, a1_3 = a1_2 * a1, a1_4 = a1_2 * a1_2;
@@ -163,6 +171,8 @@ static bool r5_ensure_lut(float dropletUm, float gIn, float *outG1, char *err, s
     [sl->lut replaceRegion:MTLRegionMake1D(0, R5LutW) mipmapLevel:0 withBytes:lut bytesPerRow:R5LutW * 16];
     sl->lutDroplet = dropletUm;
     sl->lutG = gIn;
+    sl->lutGBack = gbF;
+    sl->lutWBack = wbF;
     sl->lutG1 = (float)aL[1];
     sl->lutValid = true;
     *outG1 = sl->lutG1;
@@ -209,8 +219,16 @@ oom:
 bool bs_aether_r5_solve(id<MTLCommandBuffer> cb, const BsAetherR5Spec *sp, char *err, size_t cap) {
     const BsFireBox *box = sp->box;
     BsAetherUni *au = sp->au;
+    simd_float3 w0p = simd_clamp(au->albedo.xyz, simd_make_float3(0,0,0), simd_make_float3(0.999f,0.999f,0.999f));
+    bool steamOnly = ((unsigned)au->mode.y & BsPlumeSteamOnly) != 0u;
+    if (au->ext.meta.x <= 0.5f && steamOnly && w0p.x + w0p.y + w0p.z < 1e-4f)
+        w0p = simd_make_float3(0.92f, 0.93f, 0.95f);
+    float dEff = au->optics.x;
+    if (dEff < 2.0f && steamOnly && au->ext.look2.z > 0.0f && !(au->ext.look2.y > 0.0f) &&
+        (0.2126f * w0p.x + 0.7152f * w0p.y + 0.0722f * w0p.z) >= 0.5f)
+        dEff = 5.0f;
     float g1 = 0.0f;
-    if (!r5_ensure_lut(au->optics.x, au->albedo.w, &g1, err, cap)) return false;
+    if (!r5_ensure_lut(dEff, au->albedo.w, au->ext.look2.x, au->ext.look2.y, &g1, err, cap)) return false;
     au->skyRad.w = g1;
     id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "AetherVol R5", err, cap);
     if (!ce) return false;

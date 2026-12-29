@@ -85,12 +85,12 @@ void thermal_segment(World scene, device const Object *objects, device const Map
     if (rng == 0u) rng = 1u;
 
     bool staticVol = au.sunRad.w > 0.5f;
-    AePhase phase = ae_phase_prep(au.albedo.w, au.optics.x);
+    AePhase phase = ae_phase_for(au.albedo.w, au.optics.x, w0, au.ext.look2, uint(au.mode.y));
 
     uint exclN = min(uint(au.gndRad.w), 16u);
     if (!cold && mode == 3) {
         ae_walk_box(map,maj,boxC,boxE,ae_light_from_uni(au),phase,w0,r,end,time,rng,0,staticVol,
-                    power,radiance,feather,au.excl,exclN,au.ext.look1.w);
+                    power,radiance,feather,au.excl,exclN,au.ext.look1.w,sceneLight ? au.ext.look4.y : 1.0f);
         return;
     }
 
@@ -166,7 +166,7 @@ void thermal_segment(World scene, device const Object *objects, device const Map
     bool eye36 = has36 && volHit!=nullptr;
     float cut = has36 ? (eye36 ? .001f:.004f) : .0005f;
     float strength = ae36_strength(au.optics.y, au.ext.look0);
-    float4 clk = eye36 ? ae36_clock(au.micro,time,hWorld.y) : float4(0.f);
+    float4 clk = eye36 ? ae36_clock(au.micro,time,hWorld.y,au.ext.meta.z) : float4(0.f);
     float priorQ = 0.f;
     bool gotN = false, split36 = false;
     float3 guideN = -r.direction;

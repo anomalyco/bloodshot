@@ -58,7 +58,7 @@ kernel void ae_coupled_refine(constant FireBox &s [[buffer(0)]],constant AetherU
             float pitch=max(h.x*s.span.x,max(h.y*s.span.y,h.z*s.span.z));
             float scale=max(.35f*s.tip.w,2*pitch);
             float edge=saturate(length(d)/(2*rho+.01f))*exp(-rho*s.chemistry.y*pitch);
-            uint period=(uint(au.mode.y)&4u) ? 144u : 24u;
+            uint period=(uint(au.mode.y)&4u) ? ((au.ext.meta.z>=8.f) ? (uint(au.ext.meta.z)&~1u) : 144u) : 24u;
             float ticks=s.clock.x/s.grid.w;
             uint step=uint(max(0.f,round(ticks-s.clock.y+1)))%period;
             float w=.5f-.5f*cos(2*pi*ticks/float(period));
@@ -181,6 +181,18 @@ inline float ae_cone_tau(Grid dMip, constant FireBox &s, float3 p, float3 dir, f
     return tau;
 }
 
+// Wrenninge, Kulla & Lundqvist (2013) higher-order scattering octaves (k = 1..3,
+// a = 0.5, b = 0.5) reusing the already-marched shadow optical depth tau.
+// Weighted by (b * w0)^k so high-albedo steam glows deep inside while low-albedo
+// soot stays dark; tau >= 120 excludes ae_cone_tau's 128.0 solid-obstacle sentinel.
+inline float3 ae_wrenninge_octaves(float tau, float3 w0, float ms) {
+    if (!(ms > 0.0f) || !(tau < 120.0f)) return float3(0.0f);
+    float t = max(tau, 0.0f);
+    float3 bw = 0.5f * w0;
+    float3 bw2 = bw * bw;
+    return (bw * exp(-t * 0.5f) + bw2 * exp(-t * 0.25f) + (bw2 * bw) * exp(-t * 0.125f)) * ms;
+}
+
 kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni &au [[buffer(1)]],
                           device const CoalLight *lights [[buffer(2)]],
                           Grid dMip [[texture(0)]], Output shL0 [[texture(1)]], Output shDir [[texture(2)]],
@@ -224,7 +236,11 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
     float3 w4 = (w0 * w0) * (w0 * w0);
 
     bool blockSolid = (uint(au.mode.y) & 64u) == 0u;
-    float extCap = (mode == 2) ? 24.0f : 18.0f;
+    float ms = (au.ext.look2.z > 0.0f) ? min(au.ext.look2.z, 2.0f) : 0.0f;
+    // MipSH cascades shL0 across 6 octaves in ae_multi_cascade, so temper its
+    // injected Wrenninge gain slightly to stay luminous without washing flat.
+    float msGain = (mode == 2) ? (ms * 0.65f) : ms;
+    float extCap = (ms > 0.0f) ? 56.0f : ((mode == 2) ? 24.0f : 18.0f);
     float coalCap = (mode == 2) ? 36.0f : 18.0f;
 
     if (au.sunDir.w > 0.5f) {
@@ -239,6 +255,7 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
             float trFwd = max(exp(-tauS * 0.30f) - tr, 0.0f) * 0.16f;
             fwdL += au.sunRad.rgb * (w4 * trFwd);
         }
+        if (msGain > 0.0f && tauS < 120.0f) fwdL += e * ae_wrenninge_octaves(tauS, w0, msGain);
         sumE += ey; sumT += ey * tr;
     }
     for (uint j = 0; j < 8u; j++) {
@@ -263,6 +280,7 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
             float trFwd = max(exp(-tauL * 0.30f) - trL, 0.0f) * 0.16f;
             fwdL += q.flux.xyz * (gain * w4 * trFwd);
         }
+        if (msGain > 0.0f && tauL < 120.0f) fwdL += e * ae_wrenninge_octaves(tauL, w0, msGain);
         sumE += ey; sumT += ey * trL;
     }
     float fsScale = au.ext.look3.w;
@@ -331,7 +349,8 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
     } else {
         L1 += float3(0, 0.5f, 0) * (dot(au.skyRad.rgb * w0 * openSky * 6.2831853f, luma) * invEm)
             - float3(0, 0.5f, 0) * (dot(au.gndRad.rgb * w0 * openDn * 6.2831853f, luma) * invEm);
-        shL0.write(half4(half3(min(cool + hotS, float3(16000.0f)) * W), half(W)), i);
+        float3 l0Out = (ms > 0.0f) ? (cool + hotS + fwdL * (1.0f / 12.5663706f)) : (cool + hotS);
+        shL0.write(half4(half3(min(l0Out, float3(16000.0f)) * W), half(W)), i);
         shDir.write(half4(half3(clamp(L1 * (W / 12.5663706f), float3(-16000.0f), float3(16000.0f))), half(openSky)), i);
     }
 }

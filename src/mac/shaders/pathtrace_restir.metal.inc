@@ -448,7 +448,7 @@ float thermal_cone(Lobes m,float3 v,float3 l) {
 Response fire_sample(World scene,device const Object *objects,device const MapBank &bank,
                         constant Camera &cam,ThermalGrid hot,constant CryoSet &cold,device const CoalLight *lights,
                         float3 pos,float3 v,Lobes m,float3 u,float time,uint2 seed,bool last,
-                        constant float4 *excl=nullptr,uint exclCount=0u,bool staticVol=false,uint countHint=0u) {
+                        constant float4 *excl=nullptr,uint exclCount=0u,bool staticVol=false,uint countHint=0u,float shadowDens=1.f) {
     Response none={float3(0),float3(0),0};
     uint nCoal=countHint>0u ? countHint : coal_count(hot);
     CoalLight glow=coal_pick_ris(lights,nCoal,pos,u.x,hash32(seed.x^0x51f2b3c7u)^seed.y);
@@ -469,7 +469,7 @@ Response fire_sample(World scene,device const Object *objects,device const MapBa
     float3 filter=visibility(scene,objects,bank,start,l,d,time,fiber_exit(scene,objects,m,start,l,d,time,2u),0u,
         has_glass && has_filter && spatial_filter(cam) && winsorize(cam) && !has_dispersion && !has_photons && uint(cam.quality.y)>=4u);
     if (peak(filter)<=0) return none;
-    float through=thermal_shadow_all(bank,hot,cam,start,l,d,time,uniform01(seed.x),excl,exclCount,staticVol);
+    float through=thermal_shadow_all(bank,hot,cam,start,l,d,time,uniform01(seed.x),excl,exclCount,staticVol,shadowDens);
     if (has_cryo) through*=exp(-cryo_tau(cold,start,l,d));
     float3 flux=filter*glow.power.xyz*through*transmittance(cam,start,l,d,seed)/(d2+radius2);
     Response f=evaluate(m,v,l);
@@ -482,12 +482,12 @@ Response fire_sample(World scene,device const Object *objects,device const MapBa
 Response fire_incident(World scene,device const Object *objects,device const MapBank &bank,
                         constant Camera &cam,ThermalGrid hot,constant CryoSet &cold,device const CoalLight *lights,
                         float3 pos,float3 v,Lobes m,float3 u,float time,uint2 seed,bool last,uint strata,
-                        constant float4 *excl=nullptr,uint exclCount=0u,bool staticVol=false) {
+                        constant float4 *excl=nullptr,uint exclCount=0u,bool staticVol=false,float shadowDens=1.f) {
     Response sum={float3(0),float3(0),0};
     uint count=max(strata,1u);
     [[unroll(1)]] for (uint j=0;j<count;++j) {
         float3 s=float3((u.x+float(j))/float(count),fract(u.yz+float(j)*float2(.618034f,.414214f)));
-        Response f=fire_sample(scene,objects,bank,cam,hot,cold,lights,pos,v,m,s,time,seed+17u*j,last,excl,exclCount,staticVol);
+        Response f=fire_sample(scene,objects,bank,cam,hot,cold,lights,pos,v,m,s,time,seed+17u*j,last,excl,exclCount,staticVol,0u,shadowDens);
         sum.diffuse+=f.diffuse;
         sum.gloss+=f.gloss;
     }
@@ -567,7 +567,7 @@ Response direct_light(World scene,device const Object *objects,device const MapB
                       texture2d<float,access::read> samples,texture2d<half,access::read> guides,
                       thread uint &outGroup
 #if !BS_SURFACE_ONLY
-                      ,ThermalGrid hot,constant CryoSet &cold,constant float4 *excl=nullptr,uint exclCount=0u,bool staticVol=false
+                      ,ThermalGrid hot,constant CryoSet &cold,constant float4 *excl=nullptr,uint exclCount=0u,bool staticVol=false,float shadowDens=1.f
 #endif
                       ) {
     Direct pick;
@@ -623,7 +623,7 @@ Response direct_light(World scene,device const Object *objects,device const MapB
     }
 #if !BS_SURFACE_ONLY
     if (has_thermal && !is_null_texture(hot))
-        filter*=thermal_shadow_all(bank,hot,cam,pos,pick.dir,pick.distance,time,uniform01(airKey.x^0x13af7u),excl,exclCount,staticVol);
+        filter*=thermal_shadow_all(bank,hot,cam,pos,pick.dir,pick.distance,time,uniform01(airKey.x^0x13af7u),excl,exclCount,staticVol,shadowDens);
     if (has_cryo) filter*=exp(-cryo_tau(cold,pos,pick.dir,pick.distance));
 #endif
     if (write_light_groups) outGroup=pick.group;

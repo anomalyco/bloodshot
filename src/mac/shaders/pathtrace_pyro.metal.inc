@@ -51,7 +51,7 @@ inline CoalLight coal_pick_ris(device const CoalLight *lights, uint n, float3 po
 
 // Shared volume packet and grid samplers for steam, droplets and light connections.
 struct PlumeExt {
-    float4 meta;   // has_ext (0/1), version (0 or 1), 0, 0
+    float4 meta;   // has_ext (0/1), version (0 or 1), host rest_period ticks (0 = 144), 0
     float4 shape0; // source_noise, puff_freq_hz, premix, buoyancy
     float4 shape1; // smoke_weight, dissipation, evaporation, disturbance
     float4 shape2; // shredding, vorticity, baroclinic, flame_lifespan_s
@@ -248,11 +248,14 @@ inline float thermal_alpha_at(ThermalGrid map, float3 uv, float time, bool stati
 }
 
 float thermal_shadow(ThermalGrid map, constant Camera &cam, float3 p, float3 d, float end, float time, float u,
-                     constant float4 *excl = nullptr, uint exclCount = 0u, bool staticVol = false) {
+                     constant float4 *excl = nullptr, uint exclCount = 0u, bool staticVol = false,
+                     float shadowDens = 1.f) {
+    if (shadowDens <= 0.f) return 1;
     float2 range = air_chord(cam, p, d, end);
     if (range.y <= range.x) return 1;
     float feather = cam.aerosol.w > 0.f ? cam.extent.w : 0.f;
     float step = (range.y - range.x) / 36;
+    float sStep = (shadowDens == 1.f) ? step : (step * shadowDens);
     float t0 = range.x + step * u;
     float3 a = grid_uv(cam, p + d * t0);
     float3 delta = .5f * step * d / cam.extent.xyz;
@@ -263,16 +266,18 @@ float thermal_shadow(ThermalGrid map, constant Camera &cam, float3 p, float3 d, 
         if (keep > 0.f) {
             float3 uv = a + float(i) * delta;
             mass += thermal_alpha_at(map, uv, time, staticVol) * ae_box_feather(uv, feather) * keep;
-            if (mass * step > 12.f) return 0;
+            if (mass * sStep > 12.f) return 0;
         }
     }
-    return exp(-mass * step);
+    return exp(-mass * sStep);
 }
 
 inline float thermal_shadow_box(ThermalGrid map, ThermalGrid maj, bool hasMaj, device const PlumeGpuDesc &pd,
                                 float3 p, float3 d, float end, float time, float u,
                                 constant float4 *excl = nullptr, uint exclCount = 0u) {
     if (pd.activeCenter.w <= 0.5f) return 1.f;
+    float shadowDens = pd.ext.look1.w;
+    if (shadowDens <= 0.f) return 1.f;
     float2 range = ae_box_chord(pd.activeCenter.xyz, pd.activeExtent.xyz, p, d, end);
     if (range.y <= range.x) return 1.f;
     float3 center = pd.center.xyz, extent = pd.extent.xyz;
@@ -280,6 +285,7 @@ inline float thermal_shadow_box(ThermalGrid map, ThermalGrid maj, bool hasMaj, d
     bool staticVol = pd.sunRad.w > 0.5f;
     bool useExcl = excl != nullptr && exclCount > 0u;
     float step = (range.y - range.x) / 36.f;
+    float sStep = (shadowDens == 1.f) ? step : (step * shadowDens);
     float uc = clamp(u, 0.f, 0.99999994f);
     // Amanatides-Woo DDA over the 8^3 majorant grid (which spans both shutter
     // endpoints plus a 2-voxel halo), skipping empty bricks while preserving
@@ -310,7 +316,7 @@ inline float thermal_shadow_box(ThermalGrid map, ThermalGrid maj, bool hasMaj, d
                             float keep = useExcl ? volume_exclude_mask(excl, exclCount, wp) : 1.f;
                             if (keep > 0.f) {
                                 float3 uv = ae_box_uv(center, extent, wp);
-                                tau += thermal_alpha_at(map, uv, time, staticVol) * ae_box_feather(uv, feather) * keep * step;
+                                tau += thermal_alpha_at(map, uv, time, staticVol) * ae_box_feather(uv, feather) * keep * sStep;
                                 if (tau > 12.f) return 0.f;
                             }
                         }
@@ -338,17 +344,18 @@ inline float thermal_shadow_box(ThermalGrid map, ThermalGrid maj, bool hasMaj, d
         if (keep > 0.f) {
             float3 uv = a + float(i) * delta;
             mass += thermal_alpha_at(map, uv, time, staticVol) * ae_box_feather(uv, feather) * keep;
-            if (mass * step > 12.f) return 0.f;
+            if (mass * sStep > 12.f) return 0.f;
         }
     }
-    return exp(-mass * step);
+    return exp(-mass * sStep);
 }
 
 inline float thermal_shadow_all(device const MapBank &bank, ThermalGrid hot, constant Camera &cam,
                                 float3 p, float3 d, float end, float time, float u,
-                                constant float4 *excl = nullptr, uint exclCount = 0u, bool staticVol = false) {
+                                constant float4 *excl = nullptr, uint exclCount = 0u, bool staticVol = false,
+                                float shadowDens = 1.f) {
     uint n = plume_count(bank);
-    if (n == 0u) return thermal_shadow(hot, cam, p, d, end, time, u, excl, exclCount, staticVol);
+    if (n == 0u) return thermal_shadow(hot, cam, p, d, end, time, u, excl, exclCount, staticVol, shadowDens);
     device const PlumeTable *tbl = plume_table(bank);
     float tr = 1.f;
     [[unroll(1)]] for (uint i = 0u; i < n; ++i) {

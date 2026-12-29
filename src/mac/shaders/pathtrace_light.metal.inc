@@ -254,7 +254,7 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
                 thermal_segment(scene,objects,bank,q,hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,cam,r,end,time,u,vseed,
                                 weight,reflected,mx,pitch,nullptr,true);
                 volume+=mirrorShare*reflected;
-            } else weight*=thermal_shadow_all(bank,hot,cam,r.origin,r.direction,end,time,u);
+            } else weight*=thermal_shadow_all(bank,hot,cam,r.origin,r.direction,end,time,u,nullptr,0u,false,aether.ext.look1.w);
             if (preVol > 1.e-8f) { float postVol = lum(weight); if (postVol < preVol) *volTr *= saturate(postVol / preVol); }
         }
         if (has_cryo && !scatter) weight*=exp(-cryo_tau(cold,r.origin,r.direction,end));

@@ -17,7 +17,7 @@ typedef id<MTLAccelerationStructure> BsAccel;
 // Unpacked BS_PLUME_EXT (-4) payload shared by BsFireBox, BsAetherUni, and
 // BsPlumeGpuDesc. Mirrors MSL PlumeExt (176 bytes, 16-byte aligned).
 typedef struct {
-    simd_float4 meta;   // has_ext (0/1), version (0 or BS_PLUME_EXT_VERSION), 0, 0
+    simd_float4 meta;   // has_ext (0/1), version (0 or BS_PLUME_EXT_VERSION), host rest_period ticks (0 = 144), 0
     simd_float4 shape0; // source_noise, puff_freq_hz, premix, buoyancy
     simd_float4 shape1; // smoke_weight, dissipation, evaporation, disturbance
     simd_float4 shape2; // shredding, vorticity, baroclinic, flame_lifespan_s

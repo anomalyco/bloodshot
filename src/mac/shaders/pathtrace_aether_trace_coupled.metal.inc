@@ -156,7 +156,7 @@ float3 ae_cold_column(World scene,device const Object *obj,device const MapBank 
             float dist=length(v);
             if (dist<=0) continue;
             float3 d=v/dist;
-            float tr=thermal_shadow(map,cam,p,d,dist,time,.5f)*exp(-ae_ex_tau(obj,au,p,d,dist,time));
+            float tr=thermal_shadow(map,cam,p,d,dist,time,.5f,nullptr,0u,false,au.ext.look1.w)*exp(-ae_ex_tau(obj,au,p,d,dist,time));
             if (tr<=0) continue;
             E*=visibility(scene,obj,bank,p,d,dist,time,0,0,false);
             L+=E*(tr*cryo_phase(dot(rd,d),g,cryo_tau(set,p,d,dist))/(dist*dist));

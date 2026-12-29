@@ -142,7 +142,14 @@ kernel void ae_r5_gather(constant FireBox &s [[buffer(0)]], constant AetherUni &
     float3 ref = abs(kSun.y) < 0.95f ? float3(0,1,0) : float3(1,0,0);
     float3 tx = normalize(cross(ref, kSun)), ty = cross(kSun, tx);
     float g1 = clamp(au.skyRad.w, -0.95f, 0.98f);
+    float wb = (orderK == 2 && au.ext.look2.y > 0.0f) ? clamp(au.ext.look2.y, 0.0f, 1.0f) : 0.0f;
+    float gb = (wb > 0.0f) ? clamp(au.ext.look2.x, -0.95f, 0.0f) : 0.0f;
     float d_um = au.optics.x;
+    if (orderK == 2 && d_um < 2.0f && (uint(au.mode.y) & 32u) != 0u && au.ext.look2.z > 0.0f && wb == 0.0f) {
+        float3 w0p = clamp(au.albedo.rgb, float3(0.0f), float3(0.999f));
+        if (au.ext.meta.x <= 0.5f && dot(w0p, float3(1.0f)) < 1e-4f) w0p = float3(0.92f, 0.93f, 0.95f);
+        if (dot(w0p, float3(0.2126f, 0.7152f, 0.0722f)) >= 0.5f) d_um = 5.0f;
+    }
     float gh=0, gd=0, a=0, wd=0;
     bool useHgd = (orderK == 2 && d_um >= 2.0f);
     if (useHgd) r5_hgd(d_um, gh, gd, a, wd);
@@ -157,7 +164,15 @@ kernel void ae_r5_gather(constant FireBox &s [[buffer(0)]], constant AetherUni &
         float xi1 = (float(m) + fract(u1o + 0.618033989f * float(m))) / float(M);
         float xi2 = fract(u2o + 0.754877666f * float(m));
         float xi3 = fract(u1o * 0.5f + 0.569840291f * float(m));
-        float mu = useHgd ? ((xi3 < wd) ? r5_samp_dr(xi1, gd, a) : r5_samp_hg(xi1, gh)) : r5_samp_hg(xi1, gCone);
+        float mu;
+        if (wb > 0.0f && xi3 < wb) {
+            mu = r5_samp_hg(xi1, gb);
+        } else if (useHgd) {
+            float xh = (wb > 0.0f) ? ((xi3 - wb) / max(1.0f - wb, 1e-6f)) : xi3;
+            mu = (xh < wd) ? r5_samp_dr(xi1, gd, a) : r5_samp_hg(xi1, gh);
+        } else {
+            mu = r5_samp_hg(xi1, gCone);
+        }
         float st = sqrt(max(0.0f, 1.0f - mu*mu)), phi = 6.2831853f * xi2;
         float cp, sp = sincos(phi, cp);
         float3 march = -normalize(tx*(st*cp) + ty*(st*sp) + kSun*mu);
