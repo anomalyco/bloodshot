@@ -1,0 +1,528 @@
+/// Hermetic unit and geometry tests for `src/sim/solid/` (exact and fast
+/// hierarchical generalized winding numbers, open-mesh boundary-loop `lids`
+/// capping, Cartesian FCM hex-cell embedding, volume convergence, lumped nodal
+/// mass, virtual-node splitting, affine/rigid trilinear skinning exactness,
+/// zero warm-step heap allocations, bit-exact determinism, and degenerate/NaN/
+/// cell-cap safety). Zero `pub` exports.
+namespace bloodshot
+
+@inline priv fn solidtest_pt(x: f64, y: f64, z: f64) -> space3d.Vec3 {
+    space3d.Vec3.new(x, y, z)
+}
+
+@inline priv fn solidtest_tri(a: u32, b: u32, c: u32) -> ContactTri {
+    ContactTri { a, b, c }
+}
+
+@inline priv fn solidtest_dist(a: space3d.Vec3, b: space3d.Vec3) -> f64 {
+    let d = a.sub(b)
+    std.f64.sqrt(d.dot(d))
+}
+
+@overflow(wrap)
+priv fn solidtest_rand(mut state: u64) -> f64 {
+    let x = state
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    state = x
+    let bits = (x * 0x2545_F491_4F6C_DD1Du64) >> 11
+    (bits.to_f64() * (1.0 / 9007199254740992.0)) * 2.0 - 1.0
+}
+
+/// Append an outward-oriented (CCW) axis-aligned box `[lo, hi]` (8 verts, 12 tris).
+priv fn solidtest_push_box(
+    mut pos: Vec<space3d.Vec3>,
+    mut tris: Vec<ContactTri>,
+    lo: space3d.Vec3,
+    hi: space3d.Vec3,
+) {
+    let b = pos.len().to_u32()
+    pos.push(solidtest_pt(lo.x, lo.y, lo.z))
+    pos.push(solidtest_pt(hi.x, lo.y, lo.z))
+    pos.push(solidtest_pt(hi.x, hi.y, lo.z))
+    pos.push(solidtest_pt(lo.x, hi.y, lo.z))
+    pos.push(solidtest_pt(lo.x, lo.y, hi.z))
+    pos.push(solidtest_pt(hi.x, lo.y, hi.z))
+    pos.push(solidtest_pt(hi.x, hi.y, hi.z))
+    pos.push(solidtest_pt(lo.x, hi.y, hi.z))
+    // -Z, +Z, -Y, +Y, -X, +X (all outward CCW)
+    tris.push(solidtest_tri(b + 0, b + 2, b + 1))
+    tris.push(solidtest_tri(b + 0, b + 3, b + 2))
+    tris.push(solidtest_tri(b + 4, b + 5, b + 6))
+    tris.push(solidtest_tri(b + 4, b + 6, b + 7))
+    tris.push(solidtest_tri(b + 0, b + 1, b + 5))
+    tris.push(solidtest_tri(b + 0, b + 5, b + 4))
+    tris.push(solidtest_tri(b + 2, b + 3, b + 7))
+    tris.push(solidtest_tri(b + 2, b + 7, b + 6))
+    tris.push(solidtest_tri(b + 0, b + 4, b + 7))
+    tris.push(solidtest_tri(b + 0, b + 7, b + 3))
+    tris.push(solidtest_tri(b + 1, b + 2, b + 6))
+    tris.push(solidtest_tri(b + 1, b + 6, b + 5))
+}
+
+priv fn solidtest_unit_cube() -> (Vec<space3d.Vec3>, Vec<ContactTri>) {
+    let pos: Vec<space3d.Vec3> = Vec.new()
+    let tris: Vec<ContactTri> = Vec.new()
+    solidtest_push_box(mut pos, mut tris, solidtest_pt(0.0, 0.0, 0.0), solidtest_pt(1.0, 1.0, 1.0))
+    (pos, tris)
+}
+
+priv fn solidtest_invert(tris: [ContactTri]) -> Vec<ContactTri> {
+    let out: Vec<ContactTri> = Vec.with_capacity(tris.len())
+    for i in 0..tris.len() {
+        out.push(solidtest_tri(tris[i].a, tris[i].c, tris[i].b))
+    }
+    out
+}
+
+priv fn solidtest_midpoint(
+    mut pos: Vec<space3d.Vec3>,
+    mut cache: Map<u64, u32>,
+    a: u32,
+    b: u32,
+    radius: f64,
+) -> u32 {
+    let (lo, hi) = if a < b { (a.to_u64(), b.to_u64()) } else { (b.to_u64(), a.to_u64()) }
+    let key = (lo << 32) | hi
+    if cache.lookup(key) is .Some(idx) { return idx }
+    let mid = pos[a.to_u64()].add(pos[b.to_u64()])
+    let len = std.f64.sqrt(mid.dot(mid))
+    let idx = pos.len().to_u32()
+    pos.push(mid.scaled(radius / len))
+    cache.insert(key, idx)
+    idx
+}
+
+/// Build an outward-oriented subdivided icosphere centered at the origin.
+priv fn solidtest_icosphere(radius: f64, subdivs: u64) -> (Vec<space3d.Vec3>, Vec<ContactTri>) {
+    let phi = 0.5 * (1.0 + std.f64.sqrt(5.0))
+    let inv = radius / std.f64.sqrt(1.0 + phi * phi)
+    let raw: [(f64, f64, f64); 12] = [
+        (-1.0, phi, 0.0), (1.0, phi, 0.0), (-1.0, -phi, 0.0), (1.0, -phi, 0.0),
+        (0.0, -1.0, phi), (0.0, 1.0, phi), (0.0, -1.0, -phi), (0.0, 1.0, -phi),
+        (phi, 0.0, -1.0), (phi, 0.0, 1.0), (-phi, 0.0, -1.0), (-phi, 0.0, 1.0),
+    ]
+    let pos: Vec<space3d.Vec3> = Vec.with_capacity(12)
+    for i in 0..12u64 {
+        let (x, y, z) = raw[i]
+        pos.push(solidtest_pt(x * inv, y * inv, z * inv))
+    }
+    let tris: Vec<ContactTri> = [
+        solidtest_tri(0, 11, 5), solidtest_tri(0, 5, 1), solidtest_tri(0, 1, 7), solidtest_tri(0, 7, 10), solidtest_tri(0, 10, 11),
+        solidtest_tri(1, 5, 9), solidtest_tri(5, 11, 4), solidtest_tri(11, 10, 2), solidtest_tri(10, 7, 6), solidtest_tri(7, 1, 8),
+        solidtest_tri(3, 9, 4), solidtest_tri(3, 4, 2), solidtest_tri(3, 2, 6), solidtest_tri(3, 6, 8), solidtest_tri(3, 8, 9),
+        solidtest_tri(4, 9, 5), solidtest_tri(2, 4, 11), solidtest_tri(6, 2, 10), solidtest_tri(8, 6, 7), solidtest_tri(9, 8, 1),
+    ]
+    for _ in 0..subdivs {
+        let cache = Map.new<u64, u32>()
+        let next: Vec<ContactTri> = Vec.with_capacity(tris.len() * 4)
+        for i in 0..tris.len() {
+            let t = tris[i]
+            let ab = solidtest_midpoint(mut pos, mut cache, t.a, t.b, radius)
+            let bc = solidtest_midpoint(mut pos, mut cache, t.b, t.c, radius)
+            let ca = solidtest_midpoint(mut pos, mut cache, t.c, t.a, radius)
+            next.push(solidtest_tri(t.a, ab, ca))
+            next.push(solidtest_tri(t.b, bc, ab))
+            next.push(solidtest_tri(t.c, ca, bc))
+            next.push(solidtest_tri(ab, bc, ca))
+        }
+        tris = move next
+    }
+    (pos, tris)
+}
+
+/// Build a closed, watertight concave L-shaped prism in `[0, 2] x [0, 2] x [0, 1]`
+/// with the `[1, 2] x [1, 2] x [0, 1]` quadrant notched out (volume = 3.0).
+priv fn solidtest_l_prism() -> (Vec<space3d.Vec3>, Vec<ContactTri>) {
+    // 6-vertex CCW polygon in XY, extruded from z = 0 (0..6) to z = 1 (6..12).
+    let xy: [(f64, f64); 6] = [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.0), (1.0, 2.0), (0.0, 2.0)]
+    let pos: Vec<space3d.Vec3> = Vec.with_capacity(12)
+    for i in 0..6u64 {
+        let (x, y) = xy[i]
+        pos.push(solidtest_pt(x, y, 0.0))
+    }
+    for i in 0..6u64 {
+        let (x, y) = xy[i]
+        pos.push(solidtest_pt(x, y, 1.0))
+    }
+    let tris: Vec<ContactTri> = Vec.new()
+    // Bottom (z = 0, normal -Z) and top (z = 1, normal +Z) fanned from reflex vertex 3.
+    let cap = [(3u32, 0u32, 1u32), (3u32, 1u32, 2u32), (3u32, 4u32, 5u32), (3u32, 5u32, 0u32)]
+    for i in 0..4u64 {
+        let (a, b, c) = cap[i]
+        tris.push(solidtest_tri(a, c, b))
+        tris.push(solidtest_tri(a + 6, b + 6, c + 6))
+    }
+    for i in 0..6u64 {
+        let a = i.to_u32()
+        let b = ((i + 1) % 6).to_u32()
+        tris.push(solidtest_tri(a, b, b + 6))
+        tris.push(solidtest_tri(a, b + 6, a + 6))
+    }
+    (pos, tris)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn solidtest_warm_winding(tree: WindingTree, queries: [space3d.Vec3]) -> f64 {
+    let acc = 0.0
+    for i in 0..queries.len() {
+        acc += winding_eval(tree, queries[i])
+        if winding_is_inside(tree, queries[i]) { acc += 1.0 }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn solidtest_warm_skin(mesh: FcmMesh, node_pos: [space3d.Vec3], mut out: Vec<space3d.Vec3>) -> bool {
+    fcmgrid_skin(mesh, node_pos, mut out)
+}
+
+priv fn solidtest_affine(p: space3d.Vec3) -> space3d.Vec3 {
+    // Combined rotation + anisotropic scale + shear + large translation.
+    let c = std.f64.cos(0.73)
+    let s = std.f64.sin(0.73)
+    let sx = 1.35 * p.x + 0.42 * p.y - 0.19 * p.z
+    let sy = -0.15 * p.x + 0.82 * p.y + 0.31 * p.z
+    let sz = 0.27 * p.x - 0.11 * p.y + 1.18 * p.z
+    let rx = c * sx - s * sz
+    let rz = s * sx + c * sz
+    solidtest_pt(rx + 12.5, sy - 7.25, rz + 31.125)
+}
+
+priv fn solidtest_fcm_digest(mesh: FcmMesh) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    out.push(mesh.nodes.len())
+    out.push(mesh.cells.len())
+    out.push(mesh.component_count)
+    out.push(std.f64.to_bits(mesh.total_volume))
+    out.push(std.f64.to_bits(mesh.total_mass))
+    for i in 0..mesh.nodes.len() {
+        out.push(std.f64.to_bits(mesh.nodes[i].x))
+        out.push(std.f64.to_bits(mesh.nodes[i].y))
+        out.push(std.f64.to_bits(mesh.nodes[i].z))
+        out.push(std.f64.to_bits(mesh.node_mass[i]))
+    }
+    for i in 0..mesh.cells.len() {
+        let c = mesh.cells[i]
+        out.push(std.f64.to_bits(c.volume))
+        out.push(std.f64.to_bits(c.alpha))
+        out.push(mesh.cell_component[i].to_u64())
+        for k in 0..8u64 { out.push(c.corners[k].to_u64()) }
+    }
+    for i in 0..mesh.bindings.len() {
+        let b = mesh.bindings[i]
+        out.push(b.cell.to_u64())
+        out.push(std.f64.to_bits(b.uvw.x))
+        out.push(std.f64.to_bits(b.uvw.y))
+        out.push(std.f64.to_bits(b.uvw.z))
+    }
+    out
+}
+
+test "bloodshot.solid: winding number on cube, icosphere, inverted, concave L-prism, and 0 warm allocs" {
+    let (cpos, ctris) = solidtest_unit_cube()
+    assert(std.f64.abs(winding_signed_volume(cpos, ctris) - 1.0) < 1.0e-14)
+    let ctree = winding_build(cpos, ctris)
+    assert(!winding_is_inward(ctree))
+    assert(std.f64.abs(winding_eval_exact(cpos, ctris, solidtest_pt(0.5, 0.5, 0.5)) - 1.0) < 1.0e-14)
+    assert(std.f64.abs(winding_eval_exact(cpos, ctris, solidtest_pt(2.0, 0.5, 0.5))) < 1.0e-14)
+    assert(winding_is_inside(ctree, solidtest_pt(0.25, 0.7, 0.4)))
+    assert(!winding_is_inside(ctree, solidtest_pt(-0.1, 0.5, 0.5)))
+    assert(!winding_is_inside(ctree, solidtest_pt(10.0, 10.0, 10.0)))
+
+    // Inverted (inward-wound) cube -> w ≈ -1.0 inside, 0.0 outside.
+    let inv_tris = solidtest_invert(ctris)
+    let inv_tree = winding_build(cpos, inv_tris)
+    assert(winding_is_inward(inv_tree))
+    assert(std.f64.abs(winding_eval_exact(cpos, inv_tris, solidtest_pt(0.5, 0.5, 0.5)) + 1.0) < 1.0e-14)
+    assert(std.f64.abs(winding_eval(inv_tree, solidtest_pt(0.5, 0.5, 0.5)) + 1.0) < 1.0e-3)
+    assert(!winding_is_inside(inv_tree, solidtest_pt(0.5, 0.5, 0.5)))
+    assert(winding_is_inside_mode(inv_tree, solidtest_pt(0.5, 0.5, 0.5), .Inward))
+    assert(winding_is_inside_mode(inv_tree, solidtest_pt(0.5, 0.5, 0.5), .Either))
+    assert(winding_is_inside_auto(inv_tree, solidtest_pt(0.5, 0.5, 0.5)))
+    assert(!winding_is_inside_auto(inv_tree, solidtest_pt(1.5, 0.5, 0.5)))
+
+    // Subdivided icosphere (320 tris): fast BVH matches exact across 150 points (inside, near, far).
+    let (spos, stris) = solidtest_icosphere(1.0, 2)
+    assert(stris.len() == 320)
+    let stree = winding_build_with_beta(spos, stris, 2.5)
+    let rng: u64 = 0x9E37_79B9_7F4A_7C15u64
+    let queries: Vec<space3d.Vec3> = Vec.with_capacity(150)
+    let max_err_b25 = 0.0
+    let max_err_b20 = 0.0
+    for i in 0..150u64 {
+        let scale = if i < 50 { 0.85 } else if i < 100 { 1.4 } else { 8.0 }
+        let q = solidtest_pt(
+            solidtest_rand(mut rng) * scale,
+            solidtest_rand(mut rng) * scale,
+            solidtest_rand(mut rng) * scale,
+        )
+        queries.push(q)
+        let exact = winding_eval_exact(spos, stris, q)
+        let fast25 = winding_eval(stree, q)
+        let fast20 = winding_eval_beta(stree, q, 2.0)
+        let e25 = std.f64.abs(fast25 - exact)
+        let e20 = std.f64.abs(fast20 - exact)
+        if e25 > max_err_b25 { max_err_b25 = e25 }
+        if e20 > max_err_b20 { max_err_b20 = e20 }
+    }
+    let max_err_b30 = 0.0
+    let max_err_b40 = 0.0
+    for i in 0..queries.len() {
+        let exact = winding_eval_exact(spos, stris, queries[i])
+        let e30 = std.f64.abs(winding_eval_beta(stree, queries[i], 3.0) - exact)
+        let e40 = std.f64.abs(winding_eval_beta(stree, queries[i], 4.0) - exact)
+        if e30 > max_err_b30 { max_err_b30 = e30 }
+        if e40 > max_err_b40 { max_err_b40 = e40 }
+    }
+    assert(max_err_b20 < 5.0e-3)
+    assert(max_err_b25 < 1.0e-3)
+    assert(max_err_b30 < 5.0e-4)
+    assert(max_err_b40 < 1.0e-4)
+    assert(std.f64.abs(winding_eval(stree, solidtest_pt(0.0, 0.0, 0.0)) - 1.0) < 1.0e-3)
+    assert(std.f64.abs(winding_eval(stree, solidtest_pt(5.0, 0.0, 0.0))) < 1.0e-3)
+
+    // Zero warm-query heap allocations.
+    let warm_sum = solidtest_warm_winding(stree, queries)
+    assert(std.f64.is_finite(warm_sum) && warm_sum > 10.0)
+
+    // Concave L-shaped prism: inside both arms, strictly outside inside the notch.
+    let (lpos, ltris) = solidtest_l_prism()
+    assert(solidlid_boundary_edge_count(ltris) == 0)
+    assert(std.f64.abs(winding_signed_volume(lpos, ltris) - 3.0) < 1.0e-13)
+    let ltree = winding_build(lpos, ltris)
+    assert(winding_is_inside(ltree, solidtest_pt(0.5, 0.5, 0.5)))
+    assert(winding_is_inside(ltree, solidtest_pt(1.5, 0.5, 0.5)))
+    assert(winding_is_inside(ltree, solidtest_pt(0.5, 1.5, 0.5)))
+    assert(!winding_is_inside(ltree, solidtest_pt(1.5, 1.5, 0.5)))
+    assert(!winding_is_inside(ltree, solidtest_pt(1.05, 1.05, 0.5)))
+    assert(std.f64.abs(winding_eval_exact(lpos, ltris, solidtest_pt(1.5, 1.5, 0.5))) < 1.0e-13)
+}
+
+test "bloodshot.solid: open-mesh lids cap missing face and triangle into watertight 2-manifold" {
+    let (cpos, ctris) = solidtest_unit_cube()
+
+    // Already-closed cube gets 0 lid triangles and 0 added vertices.
+    let closed = solidlid_build(cpos, ctris, false)
+    assert(closed.lid_tri_count == 0)
+    assert(closed.lid_loop_count == 0)
+    assert(closed.pos.len() == cpos.len())
+    assert(std.f64.abs(closed.volume - 1.0) < 1.0e-14)
+    let (cb, cnm) = solidlid_edge_counts(closed.tris)
+    assert(cb == 0 && cnm == 0)
+
+    // Cube with 1 full face (+X = last 2 triangles) removed.
+    let open_face: Vec<ContactTri> = Vec.new()
+    for i in 0..10u64 { open_face.push(ctris[i]) }
+    assert(solidlid_boundary_edge_count(open_face) == 4)
+    let capped_face = solidlid_build(cpos, open_face, false)
+    // Caller's input buffers remain untouched.
+    assert(cpos.len() == 8 && open_face.len() == 10)
+    assert(capped_face.lid_loop_count == 1)
+    assert(capped_face.lid_tri_count == 4)
+    let (fb, fnm) = solidlid_edge_counts(capped_face.tris)
+    assert(fb == 0 && fnm == 0)
+    assert(std.f64.abs(capped_face.volume - 1.0) < 1.0e-14)
+    let ftree = winding_build(capped_face.pos, capped_face.tris)
+    assert(winding_is_inside(ftree, solidtest_pt(0.5, 0.5, 0.5)))
+    assert(winding_is_inside(ftree, solidtest_pt(0.95, 0.5, 0.5)))
+    assert(!winding_is_inside(ftree, solidtest_pt(1.05, 0.5, 0.5)))
+
+    // Cube with 1 single triangle removed.
+    let open_tri: Vec<ContactTri> = Vec.new()
+    for i in 0..11u64 { open_tri.push(ctris[i]) }
+    assert(solidlid_boundary_edge_count(open_tri) == 3)
+    let capped_tri = solidlid_cap(cpos, open_tri)
+    assert(capped_tri.lid_loop_count == 1)
+    assert(capped_tri.lid_tri_count == 3)
+    let (tb, tnm) = solidlid_edge_counts(capped_tri.tris)
+    assert(tb == 0 && tnm == 0)
+    assert(std.f64.abs(capped_tri.volume - 1.0) < 1.0e-14)
+
+    // Flat open quad is rejected when force_all == false (not a solid).
+    let flat_pos = [solidtest_pt(0.0, 0.0, 0.0), solidtest_pt(1.0, 0.0, 0.0), solidtest_pt(1.0, 1.0, 0.0), solidtest_pt(0.0, 1.0, 0.0)]
+    let flat_tris = [solidtest_tri(0, 1, 2), solidtest_tri(0, 2, 3)]
+    let flat_res = solidlid_build(flat_pos, flat_tris, false)
+    assert(flat_res.lid_tri_count == 0 && !flat_res.full[0] && !flat_res.full[1])
+
+    // Empty, degenerate, out-of-range, and NaN meshes stay safe.
+    let empty_pos: Vec<space3d.Vec3> = Vec.new()
+    let empty_tris: Vec<ContactTri> = Vec.new()
+    let empty_res = solidlid_cap(empty_pos, empty_tris)
+    assert(empty_res.lid_tri_count == 0 && empty_res.volume == 0.0)
+    let nan = 0.0 / 0.0
+    let bad_pos = [solidtest_pt(0.0, 0.0, 0.0), solidtest_pt(nan, 1.0, 0.0), solidtest_pt(0.0, 1.0, 0.0)]
+    let bad_tris = [solidtest_tri(0, 0, 1), solidtest_tri(0, 1, 2), solidtest_tri(0, 2, 99)]
+    let bad_res = solidlid_cap(bad_pos, bad_tris)
+    assert(bad_res.lid_tri_count == 0 && bad_res.volume == 0.0)
+}
+
+test "bloodshot.solid: FCM unit cube exact volume, sphere convergence, and lumped nodal mass" {
+    let (cpos, ctris) = solidtest_unit_cube()
+    let rho = 1150.0
+    let cube_opts = FcmOptions { cell_size: 0.5, density: rho }
+    let .Ok(cube) = (try fcmgrid_build(cpos, ctris, cube_opts)) else { assert(false); return }
+    assert(cube.cells.len() == 8)
+    assert(cube.nodes.len() == 27)
+    assert(cube.component_count == 1)
+    assert(std.f64.abs(cube.total_volume - 1.0) < 1.0e-14)
+    assert(std.f64.abs(cube.total_mass - rho * cube.total_volume) < 1.0e-11)
+    let msum = 0.0
+    for i in 0..cube.node_mass.len() {
+        let m = cube.node_mass[i]
+        assert(std.f64.is_finite(m) && m > 0.0)
+        msum += m
+    }
+    assert(std.f64.abs(msum - rho) < 1.0e-11)
+    for ci in 0..cube.cells.len() {
+        assert(std.f64.abs(cube.cells[ci].alpha - 1.0) < 1.0e-14)
+    }
+
+    // Open-top unit cube also embeds to exact volume 1.0 with cap_open = true.
+    let open_tris: Vec<ContactTri> = Vec.new()
+    for i in 0..10u64 { open_tris.push(ctris[i]) }
+    let .Ok(open_cube) = (try fcmgrid_build(cpos, open_tris, cube_opts)) else { assert(false); return }
+    assert(std.f64.abs(open_cube.total_volume - 1.0) < 1.0e-14)
+
+    // Subdivided icosphere (R = 0.5, subdiv 3 = 1280 tris): volume converges toward (4/3) pi R^3.
+    let r = 0.5
+    let (spos, stris) = solidtest_icosphere(r, 3)
+    let exact_sphere = (4.0 / 3.0) * std.f64.PI * r * r * r
+    let .Ok(m_coarse) = (try fcmgrid_build(spos, stris, FcmOptions { cell_size: 1.0, density: rho, alpha_min: 1.0e-3 })) else { assert(false); return }
+    let .Ok(m_mid) = (try fcmgrid_build(spos, stris, FcmOptions { cell_size: 0.5, density: rho, alpha_min: 1.0e-3 })) else { assert(false); return }
+    let .Ok(m_fine) = (try fcmgrid_build(spos, stris, FcmOptions { cell_size: 0.25, density: rho, alpha_min: 1.0e-3 })) else { assert(false); return }
+    let err_coarse = std.f64.abs(m_coarse.total_volume - exact_sphere) / exact_sphere
+    let err_mid = std.f64.abs(m_mid.total_volume - exact_sphere) / exact_sphere
+    let err_fine = std.f64.abs(m_fine.total_volume - exact_sphere) / exact_sphere
+    assert(err_fine < 0.03)
+    assert(err_fine < err_mid)
+    assert(err_mid < err_coarse)
+    // Verify alpha clamping and strictly positive lumped masses summing to rho * V_embedded.
+    for ci in 0..m_fine.cells.len() {
+        let a = m_fine.cells[ci].alpha
+        assert(a >= 1.0e-3 && a <= 1.0)
+    }
+    let sm = 0.0
+    for i in 0..m_fine.node_mass.len() {
+        let m = m_fine.node_mass[i]
+        assert(std.f64.is_finite(m) && m > 0.0)
+        sm += m
+    }
+    assert(std.f64.abs(sm - rho * m_fine.total_volume) < 1.0e-11)
+}
+
+test "bloodshot.solid: FCM virtual-node splitting separates disjoint slabs with gap < h" {
+    // Two disjoint slabs inside a SINGLE h = 1.0 Cartesian cell, separated by a
+    // narrow 0.04 gap (even narrower than one h/4 = 0.25 sub-voxel!).
+    let pos: Vec<space3d.Vec3> = Vec.new()
+    let tris: Vec<ContactTri> = Vec.new()
+    solidtest_push_box(mut pos, mut tris, solidtest_pt(0.0, 0.0, 0.0), solidtest_pt(0.48, 1.0, 1.0))
+    solidtest_push_box(mut pos, mut tris, solidtest_pt(0.52, 0.0, 0.0), solidtest_pt(1.0, 1.0, 1.0))
+    let .Ok(mesh) = (try fcmgrid_build(pos, tris, FcmOptions { cell_size: 1.0, density: 900.0 })) else { assert(false); return }
+    assert(mesh.dims[0] == 1 && mesh.dims[1] == 1 && mesh.dims[2] == 1)
+    assert(mesh.cells.len() == 2)
+    assert(mesh.nodes.len() == 16)
+    assert(mesh.component_count == 2)
+
+    let comp_a = mesh.cell_component[mesh.bindings[0].cell.to_u64()]
+    let comp_b = mesh.cell_component[mesh.bindings[8].cell.to_u64()]
+    assert(comp_a != comp_b)
+    for i in 0..8u64 {
+        assert(mesh.cell_component[mesh.bindings[i].cell.to_u64()] == comp_a)
+        assert(mesh.cell_component[mesh.bindings[8 + i].cell.to_u64()] == comp_b)
+    }
+
+    // Move only slab A's nodes by (+3.0, -2.0, +1.5); slab B must remain completely unmoved.
+    let deformed = mesh.nodes.clone()
+    let shift = solidtest_pt(3.0, -2.0, 1.5)
+    let moved_node = Vec.filled(mesh.nodes.len(), false)
+    for ci in 0..mesh.cells.len() {
+        if mesh.cell_component[ci] != comp_a { continue }
+        for k in 0..8u64 {
+            let ni = mesh.cells[ci].corners[k].to_u64()
+            if !moved_node[ni] {
+                deformed[ni] = deformed[ni].add(shift)
+                moved_node[ni] = true
+            }
+        }
+    }
+    let out = Vec.filled(pos.len(), solidtest_pt(0.0, 0.0, 0.0))
+    assert(solidtest_warm_skin(mesh, deformed, mut out))
+    for i in 0..8u64 {
+        assert(solidtest_dist(out[i], pos[i].add(shift)) < 1.0e-14)
+        assert(solidtest_dist(out[8 + i], pos[8 + i]) < 1.0e-14)
+    }
+}
+
+test "bloodshot.solid: FCM affine/rigid skinning exactness and 0 warm-step allocs" {
+    let (spos, stris) = solidtest_icosphere(0.6, 2)
+    let .Ok(mesh) = (try fcmgrid_build(spos, stris, FcmOptions { cell_size: 0.4, density: 1000.0 })) else { assert(false); return }
+    let deformed: Vec<space3d.Vec3> = Vec.with_capacity(mesh.nodes.len())
+    for i in 0..mesh.nodes.len() { deformed.push(solidtest_affine(mesh.nodes[i])) }
+    let out = Vec.filled(spos.len(), solidtest_pt(0.0, 0.0, 0.0))
+    assert(solidtest_warm_skin(mesh, deformed, mut out))
+    let max_err = 0.0
+    for i in 0..spos.len() {
+        let e = solidtest_dist(out[i], solidtest_affine(spos[i]))
+        if e > max_err { max_err = e }
+    }
+    assert(max_err < 1.0e-12)
+
+    // Short output buffer fails cleanly without allocating.
+    let short_out: Vec<space3d.Vec3> = Vec.new()
+    assert(!solidtest_warm_skin(mesh, deformed, mut short_out))
+}
+
+test "bloodshot.solid: FCM bit-exact determinism and empty/degenerate/NaN/tiny-h safety" {
+    let (spos, stris) = solidtest_icosphere(0.5, 1)
+    let opts = FcmOptions { cell_size: 0.35, density: 1000.0 }
+    let .Ok(a) = (try fcmgrid_build(spos, stris, opts)) else { assert(false); return }
+    let .Ok(b) = (try fcmgrid_build(spos, stris, opts)) else { assert(false); return }
+    let da = solidtest_fcm_digest(a)
+    let db = solidtest_fcm_digest(b)
+    assert(da.len() == db.len())
+    for i in 0..da.len() { assert(da[i] == db[i]) }
+
+    let (cpos, ctris) = solidtest_unit_cube()
+    let empty_p: Vec<space3d.Vec3> = Vec.new()
+    let empty_t: Vec<ContactTri> = Vec.new()
+    let r_empty = try fcmgrid_build(empty_p, empty_t, opts)
+    assert(r_empty is .Err(.EmptyMesh))
+
+    let r_bad_h = try fcmgrid_build(cpos, ctris, FcmOptions { cell_size: 0.0 })
+    assert(r_bad_h is .Err(.InvalidCellSize))
+    let r_neg_h = try fcmgrid_build(cpos, ctris, FcmOptions { cell_size: -0.5 })
+    assert(r_neg_h is .Err(.InvalidCellSize))
+    let r_bad_rho = try fcmgrid_build(cpos, ctris, FcmOptions { cell_size: 0.5, density: 0.0 })
+    assert(r_bad_rho is .Err(.InvalidDensity))
+
+    // Tiny h triggers CellCapExceeded cleanly without OOM.
+    let r_tiny = try fcmgrid_build(cpos, ctris, FcmOptions { cell_size: 1.0e-9, max_cells: 4096 })
+    assert(r_tiny is .Err(.CellCapExceeded))
+    let r_huge_cap = try fcmgrid_build(cpos, ctris, FcmOptions { cell_size: 1.0e-6, max_cells: 1_000_000_000 })
+    assert(r_huge_cap is .Err(.CellCapExceeded))
+
+    // NaN vertex and degenerate flat triangle.
+    let nan = 0.0 / 0.0
+    let nan_pos = cpos.clone()
+    nan_pos[0] = solidtest_pt(nan, 0.0, 0.0)
+    let r_nan = try fcmgrid_build(nan_pos, ctris, FcmOptions { cell_size: 0.5 })
+    assert(r_nan is .Err(.NonFiniteInput))
+
+    let flat_p = [solidtest_pt(0.0, 0.0, 0.0), solidtest_pt(1.0, 0.0, 0.0), solidtest_pt(0.0, 1.0, 0.0)]
+    let flat_t = [solidtest_tri(0, 1, 2)]
+    let r_flat = try fcmgrid_build(flat_p, flat_t, FcmOptions { cell_size: 0.5 })
+    assert(r_flat is .Err(.EmptyInterior))
+
+    let degen_t = [solidtest_tri(0, 0, 1)]
+    let r_degen = try fcmgrid_build(flat_p, degen_t, FcmOptions { cell_size: 0.5 })
+    assert(r_degen is .Err(.EmptyMesh))
+
+    // Winding on empty / NaN query stays finite 0.0.
+    let etree = winding_build(empty_p, empty_t)
+    assert(winding_eval(etree, solidtest_pt(0.0, 0.0, 0.0)) == 0.0)
+    let ctree = winding_build(cpos, ctris)
+    assert(winding_eval(ctree, solidtest_pt(nan, 0.0, 0.0)) == 0.0)
+    assert(!winding_is_inside(ctree, solidtest_pt(nan, 0.0, 0.0)))
+}

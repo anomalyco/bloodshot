@@ -1,0 +1,645 @@
+/// Open-mesh boundary-loop detection, consistent orientation, and centroid-fan
+/// hole capping (`SolidLids`) for volumetric embedding and winding queries.
+///
+/// Never mutates the caller's render mesh. Welds coincident vertices along
+/// non-manifold/open edges (within `1e-5` of the open-rim bounding-box extent),
+/// groups faces into 2-manifold edge-connected islands with consistent winding,
+/// fans each open boundary-edge component to its edge-length-weighted centroid
+/// (canceling every net directed boundary edge), and optionally classifies
+/// nearly-closed solids against flat sheets/shallow bowls via the mean
+/// generalized winding number halfway through (`enough = 0.78`, Jacobson,
+/// Kavan & Sorkine-Hornung 2013).
+///
+/// Attribution (MIT License elected from dual `MIT OR Apache-2.0`):
+/// Adapted from `voyager-so/physika` `cloth/src/lids.h` (`Lids`, commit
+/// `8afe8689e6494778b46c5f6d72001c03178362d1`), Copyright (c) 2026
+/// Nullframe, Inc.
+namespace bloodshot
+
+priv const SOLIDLID_ENOUGH_WINDING: f64 = 0.78
+priv const SOLIDLID_WELD_REL: f64 = 1.0e-5
+priv const SOLIDLID_AROUND_SAMPLES: u64 = 48
+priv const SOLIDLID_RAY_INF: f64 = 1.0e300
+
+/// Result of capping an input triangle mesh without modifying caller buffers.
+priv struct SolidLids {
+    priv pos: Vec<space3d.Vec3>
+    priv tris: Vec<ContactTri>
+    priv full: Vec<bool>
+    priv same: Vec<u32>
+    priv orig_tri_count: u64
+    priv lid_tri_count: u64
+    priv lid_loop_count: u64
+    priv volume: f64
+}
+
+@derive(Copy)
+priv struct SolidLidEdge { priv a: u32, priv b: u32, priv face: u32, priv corner: u32 }
+@derive(Copy)
+priv struct SolidLidProj { priv key: f64, priv idx: u32 }
+@derive(Copy)
+priv struct SolidLidTriKey { priv a: u32, priv b: u32, priv c: u32, priv face: u32 }
+@derive(Copy)
+priv struct SolidLidSide { priv a: u32, priv b: u32, priv dir: i32 }
+@derive(Copy)
+priv struct SolidLidRimPair { priv vert: u32, priv lid_vert: u32 }
+@derive(Copy)
+priv struct SolidLidAccum { priv sum: space3d.Vec3, priv total_len: f64, priv fallback: u32, priv lid_vert: u32 }
+
+priv struct SolidLidPart {
+    priv faces: Vec<u32>
+    priv lids: Vec<ContactTri>
+    priv rim: Vec<SolidLidRimPair>
+    priv loop_count: u64
+    priv room: f64
+    priv area: f64
+    priv full: bool
+}
+
+@inline priv fn solidlid_tri_corner(t: ContactTri, k: u64) -> u32 {
+    if k == 0 { t.a } else if k == 1 { t.b } else { t.c }
+}
+@inline priv fn solidlid_tri_slim(t: ContactTri) -> bool {
+    t.a == t.b || t.b == t.c || t.c == t.a
+}
+@inline priv fn solidlid_tri_runs(t: ContactTri, a: u32, b: u32) -> bool {
+    (t.a == a && t.b == b) || (t.b == a && t.c == b) || (t.c == a && t.a == b)
+}
+@inline priv fn solidlid_tri_flip(t: ContactTri) -> ContactTri {
+    ContactTri { a: t.a, b: t.c, c: t.b }
+}
+@inline priv fn solidlid_cmp_u32(a: u32, b: u32) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+@inline priv fn solidlid_tri_valid(pos: [space3d.Vec3], t: ContactTri) -> bool {
+    let n = pos.len()
+    let ia = t.a.to_u64()
+    let ib = t.b.to_u64()
+    let ic = t.c.to_u64()
+    if ia >= n || ib >= n || ic >= n || solidlid_tri_slim(t) { return false }
+    pos[ia].finite() && pos[ib].finite() && pos[ic].finite()
+}
+
+priv fn solidlid_find(mut root: Vec<u32>, start: u32) -> u32 {
+    let i = start
+    while root[i.to_u64()] != i {
+        let gp = root[root[i.to_u64()].to_u64()]
+        root[i.to_u64()] = gp
+        i = gp
+    }
+    i
+}
+
+@inline priv fn solidlid_union(mut root: Vec<u32>, a: u32, b: u32) {
+    let ra = solidlid_find(mut root, a)
+    let rb = solidlid_find(mut root, b)
+    if ra < rb { root[rb.to_u64()] = ra }
+    else if rb < ra { root[ra.to_u64()] = rb }
+}
+
+priv fn solidlid_collect_edges(tris: [ContactTri], include: [bool]) -> Vec<SolidLidEdge> {
+    let edges: Vec<SolidLidEdge> = Vec.with_capacity(tris.len() * 3)
+    for i in 0..tris.len() {
+        if !include[i] { continue }
+        let t = tris[i]
+        for k in 0..3u64 {
+            let u = solidlid_tri_corner(t, k)
+            let v = solidlid_tri_corner(t, (k + 1) % 3)
+            let (lo, hi) = if u < v { (u, v) } else { (v, u) }
+            edges.push(SolidLidEdge { a: lo, b: hi, face: i.to_u32(), corner: k.to_u32() })
+        }
+    }
+    edges.sort_by { p, q =>
+        let ca = solidlid_cmp_u32(p.a, q.a)
+        if ca != .Equal { return ca }
+        let cb = solidlid_cmp_u32(p.b, q.b)
+        if cb != .Equal { return cb }
+        let cf = solidlid_cmp_u32(p.face, q.face)
+        if cf != .Equal { return cf }
+        solidlid_cmp_u32(p.corner, q.corner)
+    }
+    edges
+}
+
+/// Count `(boundary, nonmanifold)` undirected edges (incidence `== 1` and `> 2`).
+priv fn solidlid_edge_counts(tris: [ContactTri]) -> (u64, u64) {
+    let include = Vec.filled(tris.len(), false)
+    for i in 0..tris.len() { include[i] = !solidlid_tri_slim(tris[i]) }
+    let edges = solidlid_collect_edges(tris, include)
+    let boundary: u64 = 0
+    let nonmanifold: u64 = 0
+    let i: u64 = 0
+    while i < edges.len() {
+        let j = i + 1
+        while j < edges.len() && edges[j].a == edges[i].a && edges[j].b == edges[i].b { j += 1 }
+        if j - i == 1 { boundary += 1 }
+        else if j - i > 2 { nonmanifold += 1 }
+        i = j
+    }
+    (boundary, nonmanifold)
+}
+
+@inline priv fn solidlid_boundary_edge_count(tris: [ContactTri]) -> u64 {
+    let (b, _) = solidlid_edge_counts(tris)
+    b
+}
+
+/// Weld coincident vertices lying on edges whose incidence count is not 2.
+priv fn solidlid_weld(pos: [space3d.Vec3], tris: [ContactTri], valid: [bool], mut same: Vec<u32>) {
+    let open = Vec.filled(pos.len(), false)
+    let edges = solidlid_collect_edges(tris, valid)
+    let i: u64 = 0
+    while i < edges.len() {
+        let j = i + 1
+        while j < edges.len() && edges[j].a == edges[i].a && edges[j].b == edges[i].b { j += 1 }
+        if j - i != 2 {
+            open[edges[i].a.to_u64()] = true
+            open[edges[i].b.to_u64()] = true
+        }
+        i = j
+    }
+    let skew = space3d.Vec3.new(0.3571, 0.4807, 0.8009)
+    let lo = space3d.Vec3.new(SOLIDLID_RAY_INF, SOLIDLID_RAY_INF, SOLIDLID_RAY_INF)
+    let hi = space3d.Vec3.new(-SOLIDLID_RAY_INF, -SOLIDLID_RAY_INF, -SOLIDLID_RAY_INF)
+    let at: Vec<SolidLidProj> = Vec.new()
+    for vi in 0..pos.len() {
+        if !open[vi] || !pos[vi].finite() { continue }
+        let p = pos[vi]
+        at.push(SolidLidProj { key: p.dot(skew), idx: vi.to_u32() })
+        lo = space3d.Vec3.new(std.f64.min(lo.x, p.x), std.f64.min(lo.y, p.y), std.f64.min(lo.z, p.z))
+        hi = space3d.Vec3.new(std.f64.max(hi.x, p.x), std.f64.max(hi.y, p.y), std.f64.max(hi.z, p.z))
+    }
+    if at.len() < 2 { return }
+    at.sort_by { p, q =>
+        if p.key < q.key { .Less } else if p.key > q.key { .Greater } else { solidlid_cmp_u32(p.idx, q.idx) }
+    }
+    let span = std.f64.max(0.0, std.f64.max(hi.x - lo.x, std.f64.max(hi.y - lo.y, hi.z - lo.z)))
+    let near = SOLIDLID_WELD_REL * span
+    let near2 = near * near
+    for ai in 0..at.len() {
+        let aj = ai + 1
+        while aj < at.len() && at[aj].key - at[ai].key <= near {
+            let d = pos[at[ai].idx.to_u64()].sub(pos[at[aj].idx.to_u64()])
+            if d.dot(d) <= near2 { solidlid_union(mut same, at[ai].idx, at[aj].idx) }
+            aj += 1
+        }
+    }
+    for vi in 0..same.len() { same[vi] = solidlid_find(mut same, vi.to_u32()) }
+}
+
+@inline priv fn solidlid_sorted_key(t: ContactTri, face: u32) -> SolidLidTriKey {
+    let (a0, b0) = if t.a > t.b { (t.b, t.a) } else { (t.a, t.b) }
+    let (b1, c1) = if b0 > t.c { (t.c, b0) } else { (b0, t.c) }
+    let (a2, b2) = if a0 > b1 { (b1, a0) } else { (a0, b1) }
+    SolidLidTriKey { a: a2, b: b2, c: c1, face }
+}
+
+/// Group welded, deduplicated faces into 2-manifold edge-connected islands
+/// and orient each island consistently with the majority of its input faces.
+priv fn solidlid_islands(
+    mut tris: Vec<ContactTri>,
+    valid: [bool],
+    same: [u32],
+    mut twin: Vec<Option<u32>>,
+) -> Vec<SolidLidPart> {
+    let m = tris.len()
+    let welded = Vec.filled(m, ContactTri { a: 0u32, b: 0u32, c: 0u32 })
+    let keys: Vec<SolidLidTriKey> = Vec.with_capacity(m)
+    for i in 0..m {
+        if !valid[i] { continue }
+        let r = tris[i]
+        let wt = ContactTri { a: same[r.a.to_u64()], b: same[r.b.to_u64()], c: same[r.c.to_u64()] }
+        welded[i] = wt
+        if !solidlid_tri_slim(wt) { keys.push(solidlid_sorted_key(wt, i.to_u32())) }
+    }
+    keys.sort_by { p, q =>
+        let ca = solidlid_cmp_u32(p.a, q.a)
+        if ca != .Equal { return ca }
+        let cb = solidlid_cmp_u32(p.b, q.b)
+        if cb != .Equal { return cb }
+        let cc = solidlid_cmp_u32(p.c, q.c)
+        if cc != .Equal { return cc }
+        solidlid_cmp_u32(p.face, q.face)
+    }
+    for i in 0..keys.len() {
+        let fi = keys[i].face
+        let dup = i > 0 && keys[i].a == keys[i - 1].a && keys[i].b == keys[i - 1].b && keys[i].c == keys[i - 1].c
+        twin[fi.to_u64()] = if dup { twin[keys[i - 1].face.to_u64()] } else { .Some(fi) }
+    }
+    let unique = Vec.filled(m, false)
+    for i in 0..m { unique[i] = twin[i] is .Some(f) && f.to_u64() == i }
+    let adj: Vec<Option<u32>> = Vec.filled(m * 3, .None)
+    let edges = solidlid_collect_edges(welded, unique)
+    let ei: u64 = 0
+    while ei < edges.len() {
+        let ej = ei + 1
+        while ej < edges.len() && edges[ej].a == edges[ei].a && edges[ej].b == edges[ei].b { ej += 1 }
+        if ej - ei == 2 {
+            let e0 = edges[ei]
+            let e1 = edges[ei + 1]
+            adj[e0.face.to_u64() * 3 + e0.corner.to_u64()] = .Some(e1.face)
+            adj[e1.face.to_u64() * 3 + e1.corner.to_u64()] = .Some(e0.face)
+        }
+        ei = ej
+    }
+    let owner: Vec<Option<u32>> = Vec.filled(m, .None)
+    let turn = Vec.filled(m, false)
+    let parts: Vec<SolidLidPart> = Vec.new()
+    for s in 0..m {
+        if !unique[s] || owner[s].is_some() { continue }
+        let pid = parts.len().to_u32()
+        let faces: Vec<u32> = [s.to_u32()]
+        owner[s] = .Some(pid)
+        let head: u64 = 0
+        while head < faces.len() {
+            let f = faces[head].to_u64()
+            head += 1
+            for k in 0..3u64 {
+                let .Some(g32) = adj[f * 3 + k] else { continue }
+                let g = g32.to_u64()
+                if owner[g].is_some() { continue }
+                owner[g] = .Some(pid)
+                let same_dir = solidlid_tri_runs(welded[g], solidlid_tri_corner(welded[f], k), solidlid_tri_corner(welded[f], (k + 1) % 3))
+                turn[g] = if same_dir { !turn[f] } else { turn[f] }
+                faces.push(g32)
+            }
+        }
+        let flipped: u64 = 0
+        for fi in 0..faces.len() { if turn[faces[fi].to_u64()] { flipped += 1 } }
+        if 2 * flipped > faces.len() {
+            for fi in 0..faces.len() {
+                let idx = faces[fi].to_u64()
+                turn[idx] = !turn[idx]
+            }
+        }
+        parts.push(SolidLidPart { faces, lids: Vec.new(), rim: Vec.new(), loop_count: 0, room: 0.0, area: 0.0, full: false })
+    }
+    for i in 0..m {
+        let .Some(f32) = twin[i] else { continue }
+        let f = f32.to_u64()
+        if f != i {
+            if owner[f] is .Some(pid) { parts[pid.to_u64()].faces.push(i.to_u32()) }
+            let same_dir = solidlid_tri_runs(welded[i], welded[f].a, welded[f].b)
+            turn[i] = if same_dir { turn[f] } else { !turn[f] }
+        }
+        if turn[i] { tris[i] = solidlid_tri_flip(tris[i]) }
+    }
+    parts
+}
+
+priv fn solidlid_emit_rim_fans(
+    mut lids: Vec<ContactTri>,
+    mut rim_out: Vec<SolidLidRimPair>,
+    mut pos: Vec<space3d.Vec3>,
+    rim: [SolidLidSide],
+) -> u64 {
+    let verts: Vec<u32> = Vec.with_capacity(rim.len() * 2)
+    for i in 0..rim.len() {
+        verts.push(rim[i].a)
+        verts.push(rim[i].b)
+    }
+    verts.sort()
+    let uniq: Vec<u32> = Vec.new()
+    let to_local = Map.new<u32, u32>()
+    for i in 0..verts.len() {
+        if i == 0 || verts[i] != verts[i - 1] {
+            to_local.insert(verts[i], uniq.len().to_u32())
+            uniq.push(verts[i])
+        }
+    }
+    let root: Vec<u32> = Vec.with_capacity(uniq.len())
+    for i in 0..uniq.len() { root.push(i.to_u32()) }
+    for i in 0..rim.len() {
+        let .Some(la) = to_local.lookup(rim[i].a) else { continue }
+        let .Some(lb) = to_local.lookup(rim[i].b) else { continue }
+        solidlid_union(mut root, la, lb)
+    }
+    let root_to_lid: Vec<Option<u32>> = Vec.filled(uniq.len(), .None)
+    let accums: Vec<SolidLidAccum> = Vec.new()
+    for i in 0..rim.len() {
+        let .Some(la) = to_local.lookup(rim[i].a) else { continue }
+        let r = solidlid_find(mut root, la).to_u64()
+        let lid_id = match root_to_lid[r] {
+            .Some(id) => id,
+            .None => {
+                let id = accums.len().to_u32()
+                root_to_lid[r] = .Some(id)
+                accums.push(SolidLidAccum { sum: space3d.Vec3.new(0.0, 0.0, 0.0), total_len: 0.0, fallback: rim[i].a, lid_vert: 0u32 })
+                id
+            },
+        }
+        let pa = pos[rim[i].a.to_u64()]
+        let pb = pos[rim[i].b.to_u64()]
+        let len = winding_vec_len(pb.sub(pa))
+        let q = accums[lid_id.to_u64()]
+        q.sum = q.sum.add(pa.add(pb).scaled(0.5 * len))
+        q.total_len += len
+        accums[lid_id.to_u64()] = q
+    }
+    for q in mut accums {
+        let center = if q.total_len > 0.0 && std.f64.is_finite(q.total_len) { q.sum.scaled(1.0 / q.total_len) } else { pos[q.fallback.to_u64()] }
+        q.lid_vert = pos.len().to_u32()
+        pos.push(center)
+    }
+    for i in 0..rim.len() {
+        let e = rim[i]
+        let .Some(la) = to_local.lookup(e.a) else { continue }
+        let .Some(lid_id) = root_to_lid[solidlid_find(mut root, la).to_u64()] else { continue }
+        let cv = accums[lid_id.to_u64()].lid_vert
+        let reps = if e.dir > 0 { e.dir.to_u64() } else { (-e.dir).to_u64() }
+        let tri = if e.dir > 0 { ContactTri { a: e.b, b: e.a, c: cv } } else { ContactTri { a: e.a, b: e.b, c: cv } }
+        for _ in 0..reps { lids.push(tri) }
+    }
+    for i in 0..uniq.len() {
+        if root_to_lid[solidlid_find(mut root, i.to_u32()).to_u64()] is .Some(lid_id) {
+            rim_out.push(SolidLidRimPair { vert: uniq[i], lid_vert: accums[lid_id.to_u64()].lid_vert })
+        }
+    }
+    accums.len()
+}
+
+priv fn solidlid_close_part(
+    mut parts: Vec<SolidLidPart>,
+    pi: u64,
+    mut pos: Vec<space3d.Vec3>,
+    tris: [ContactTri],
+    same: [u32],
+    twin: [Option<u32>],
+) {
+    let nf = parts[pi].faces.len()
+    let sides: Vec<SolidLidSide> = Vec.with_capacity(nf * 3)
+    for fi in 0..nf {
+        let f = parts[pi].faces[fi].to_u64()
+        if !(twin[f] is .Some(tf) && tf.to_u64() == f) { continue }
+        let t = tris[f]
+        for k in 0..3u64 {
+            let a = same[solidlid_tri_corner(t, k).to_u64()]
+            let b = same[solidlid_tri_corner(t, (k + 1) % 3).to_u64()]
+            if a < b { sides.push(SolidLidSide { a, b, dir: 1i32 }) }
+            else { sides.push(SolidLidSide { a: b, b: a, dir: -1i32 }) }
+        }
+    }
+    sides.sort_by { p, q =>
+        let ca = solidlid_cmp_u32(p.a, q.a)
+        if ca != .Equal { ca } else { solidlid_cmp_u32(p.b, q.b) }
+    }
+    let rim: Vec<SolidLidSide> = Vec.new()
+    let si: u64 = 0
+    while si < sides.len() {
+        let sj = si
+        let net: i32 = 0
+        while sj < sides.len() && sides[sj].a == sides[si].a && sides[sj].b == sides[si].b {
+            net += sides[sj].dir
+            sj += 1
+        }
+        if net != 0 { rim.push(SolidLidSide { a: sides[si].a, b: sides[si].b, dir: net }) }
+        si = sj
+    }
+    let lids: Vec<ContactTri> = Vec.new()
+    let rim_out: Vec<SolidLidRimPair> = Vec.new()
+    let loops: u64 = if rim.is_empty() { 0 } else { solidlid_emit_rim_fans(mut lids, mut rim_out, mut pos, rim) }
+    if nf == 0 { return }
+    let origin = pos[tris[parts[pi].faces[0].to_u64()].a.to_u64()]
+    let room = 0.0
+    let area = 0.0
+    for fi in 0..nf {
+        let f = parts[pi].faces[fi].to_u64()
+        if !(twin[f] is .Some(tf) && tf.to_u64() == f) { continue }
+        let t = tris[f]
+        let pa = pos[t.a.to_u64()]
+        let pb = pos[t.b.to_u64()]
+        let pc = pos[t.c.to_u64()]
+        room += pa.sub(origin).dot(pb.sub(origin).cross(pc.sub(origin))) / 6.0
+        area += 0.5 * winding_vec_len(pb.sub(pa).cross(pc.sub(pa)))
+    }
+    for li in 0..lids.len() {
+        let t = lids[li]
+        room += pos[t.a.to_u64()].sub(origin).dot(pos[t.b.to_u64()].sub(origin).cross(pos[t.c.to_u64()].sub(origin))) / 6.0
+    }
+    parts[pi].lids = move lids
+    parts[pi].rim = move rim_out
+    parts[pi].loop_count = loops
+    parts[pi].room = if std.f64.is_finite(room) { room } else { 0.0 }
+    parts[pi].area = if std.f64.is_finite(area) { area } else { 0.0 }
+}
+
+priv fn solidlid_flip_part(mut parts: Vec<SolidLidPart>, pi: u64, mut tris: Vec<ContactTri>) {
+    parts[pi].room = -parts[pi].room
+    for i in 0..parts[pi].faces.len() {
+        let f = parts[pi].faces[i].to_u64()
+        tris[f] = solidlid_tri_flip(tris[f])
+    }
+    for i in 0..parts[pi].lids.len() {
+        parts[pi].lids[i] = solidlid_tri_flip(parts[pi].lids[i])
+    }
+}
+
+priv fn solidlid_collect_matter(parts: [SolidLidPart], tris: [ContactTri], twin: [Option<u32>]) -> Vec<ContactTri> {
+    let out: Vec<ContactTri> = Vec.new()
+    for i in 0..parts.len() {
+        if !parts[i].full { continue }
+        for fi in 0..parts[i].faces.len() {
+            let f = parts[i].faces[fi].to_u64()
+            if twin[f] is .Some(tf) && tf.to_u64() == f { out.push(tris[f]) }
+        }
+        for j in 0..parts[i].lids.len() { out.push(parts[i].lids[j]) }
+    }
+    out
+}
+
+priv fn solidlid_ray_hit(pos: [space3d.Vec3], whole: [ContactTri], skip_idx: u64, from: space3d.Vec3, way: space3d.Vec3) -> f64 {
+    let least = SOLIDLID_RAY_INF
+    for oi in 0..whole.len() {
+        if oi == skip_idx { continue }
+        let o = whole[oi]
+        let p0 = pos[o.a.to_u64()]
+        let e = pos[o.b.to_u64()].sub(p0)
+        let g = pos[o.c.to_u64()].sub(p0)
+        let m = way.cross(g)
+        let d = e.dot(m)
+        if std.f64.abs(d) <= 1.0e-30 { continue }
+        let inv_d = 1.0 / d
+        let b = from.sub(p0)
+        let u = b.dot(m) * inv_d
+        if u < 0.0 || u > 1.0 { continue }
+        let q = b.cross(e)
+        let v = way.dot(q) * inv_d
+        if v < 0.0 || u + v > 1.0 { continue }
+        let s = g.dot(q) * inv_d
+        if s > 0.0 && s < least { least = s }
+    }
+    least
+}
+
+priv fn solidlid_around(part: SolidLidPart, pos: [space3d.Vec3], tris: [ContactTri], twin: [Option<u32>]) -> f64 {
+    if part.area <= 0.0 { return 0.0 }
+    let bare: Vec<ContactTri> = Vec.new()
+    for fi in 0..part.faces.len() {
+        let f = part.faces[fi].to_u64()
+        if twin[f] is .Some(tf) && tf.to_u64() == f { bare.push(tris[f]) }
+    }
+    if bare.is_empty() { return 0.0 }
+    let whole = bare.clone()
+    for i in 0..part.lids.len() { whole.push(part.lids[i]) }
+    let tree = winding_build(pos, bare)
+    let many_f = SOLIDLID_AROUND_SAMPLES.to_f64()
+    let area = 0.0
+    let sum = 0.0
+    let got: u64 = 0
+    for bi in 0..bare.len() {
+        let t = bare[bi]
+        let pa = pos[t.a.to_u64()]
+        let pb = pos[t.b.to_u64()]
+        let pc = pos[t.c.to_u64()]
+        let z = pb.sub(pa).cross(pc.sub(pa))
+        let len = winding_vec_len(z)
+        area += 0.5 * len
+        if len <= 0.0 || area / part.area * many_f < got.to_f64() + 0.5 { continue }
+        let from = pa.add(pb).add(pc).scaled(1.0 / 3.0)
+        let way = z.scaled(-1.0 / len)
+        let least = solidlid_ray_hit(pos, whole, bi, from, way)
+        let now = std.f64.floor(area / part.area * many_f + 0.5).to_u64()
+        if least < SOLIDLID_RAY_INF && now > got {
+            sum += (now - got).to_f64() * winding_eval(tree, from.add(way.scaled(0.5 * least)))
+        }
+        if now > got { got = now }
+    }
+    sum / many_f
+}
+
+priv fn solidlid_judge(
+    mut parts: Vec<SolidLidPart>,
+    pos: [space3d.Vec3],
+    mut tris: Vec<ContactTri>,
+    twin: [Option<u32>],
+    force_all: bool,
+) {
+    let sum = 0.0
+    for i in 0..parts.len() { sum += parts[i].room }
+    let back: Vec<u64> = Vec.new()
+    let open: Vec<u64> = Vec.new()
+    for i in 0..parts.len() {
+        let opposite = (parts[i].room < 0.0) != (sum < 0.0)
+        if parts[i].room < 0.0 { solidlid_flip_part(mut parts, i, mut tris) }
+        let has_vol = parts[i].room > 1.0e-6 * std.f64.pow(parts[i].area, 1.5)
+        let is_full = force_all || (has_vol && (parts[i].lids.is_empty()
+            || solidlid_around(parts[i], pos, tris, twin) > SOLIDLID_ENOUGH_WINDING))
+        parts[i].full = is_full
+        if opposite && is_full { back.push(i) }
+        if !is_full && !parts[i].rim.is_empty() { open.push(i) }
+    }
+    if !back.is_empty() {
+        for bi in 0..back.len() { parts[back[bi]].full = false }
+        let matter = solidlid_collect_matter(parts, tris, twin)
+        if !matter.is_empty() {
+            let tree = winding_build(pos, matter)
+            for bi in 0..back.len() {
+                let pi = back[bi]
+                let nf = parts[pi].faces.len()
+                let step = 1 + nf / 64
+                let inside = true
+                let fi: u64 = 0
+                while fi < nf && inside {
+                    inside = winding_eval(tree, pos[tris[parts[pi].faces[fi].to_u64()].a.to_u64()]) > 0.5
+                    fi += step
+                }
+                if inside { solidlid_flip_part(mut parts, pi, mut tris) }
+            }
+        }
+        for bi in 0..back.len() { parts[back[bi]].full = true }
+    }
+    if open.is_empty() { return }
+    let matter = solidlid_collect_matter(parts, tris, twin)
+    if matter.is_empty() { return }
+    let tree = winding_build(pos, matter)
+    for oi in 0..open.len() {
+        let pi = open[oi]
+        let nr = parts[pi].rim.len()
+        let step = 1 + nr / 64
+        let inside_cnt: u64 = 0
+        let total_cnt: u64 = 0
+        let ri: u64 = 0
+        while ri < nr {
+            let rp = parts[pi].rim[ri]
+            let pv = pos[rp.vert.to_u64()]
+            let probe = pv.add(pos[rp.lid_vert.to_u64()].sub(pv).scaled(0.02))
+            total_cnt += 1
+            if winding_eval(tree, probe) > 0.5 { inside_cnt += 1 }
+            ri += step
+        }
+        parts[pi].full = 4 * inside_cnt >= 3 * total_cnt
+    }
+}
+
+/// Build a capped, consistently oriented copy of `(rest, sheet)`.
+/// When `force_all` is `true`, every valid component is capped as a solid;
+/// when `false`, open sheets/shallow bowls below `0.78` mean winding stay uncapped.
+priv fn solidlid_build(rest: [space3d.Vec3], sheet: [ContactTri], force_all: bool) -> SolidLids {
+    let pos = rest.to_vec()
+    let tris = sheet.to_vec()
+    let orig_tri_count = sheet.len()
+    let full = Vec.filled(orig_tri_count, false)
+    let same: Vec<u32> = Vec.with_capacity(rest.len())
+    for i in 0..rest.len() { same.push(i.to_u32()) }
+    let valid = Vec.filled(orig_tri_count, false)
+    let any_valid = false
+    for i in 0..orig_tri_count {
+        valid[i] = solidlid_tri_valid(pos, tris[i])
+        if valid[i] { any_valid = true }
+    }
+    if !any_valid {
+        return SolidLids { pos, tris, full, same, orig_tri_count, lid_tri_count: 0, lid_loop_count: 0, volume: 0.0 }
+    }
+    solidlid_weld(pos, tris, valid, mut same)
+    let twin: Vec<Option<u32>> = Vec.filled(orig_tri_count, .None)
+    let parts = solidlid_islands(mut tris, valid, same, mut twin)
+    for i in 0..parts.len() { solidlid_close_part(mut parts, i, mut pos, tris, same, twin) }
+    solidlid_judge(mut parts, pos, mut tris, twin, force_all)
+    let volume = 0.0
+    let lid_tri_count: u64 = 0
+    let lid_loop_count: u64 = 0
+    for i in 0..parts.len() {
+        if !parts[i].full { continue }
+        volume += parts[i].room
+        for fi in 0..parts[i].faces.len() { full[parts[i].faces[fi].to_u64()] = true }
+        for li in 0..parts[i].lids.len() { tris.push(parts[i].lids[li]) }
+        lid_tri_count += parts[i].lids.len()
+        lid_loop_count += parts[i].loop_count
+    }
+    let on = Vec.filled(same.len(), false)
+    for t in 0..orig_tri_count {
+        if !full[t] { continue }
+        on[tris[t].a.to_u64()] = true
+        on[tris[t].b.to_u64()] = true
+        on[tris[t].c.to_u64()] = true
+    }
+    let first: Vec<Option<u32>> = Vec.filled(same.len(), .None)
+    for i in 0..same.len() {
+        if !on[i] {
+            same[i] = i.to_u32()
+            continue
+        }
+        let r = same[i].to_u64()
+        if first[r] is .Some(f) { same[i] = f }
+        else {
+            first[r] = .Some(i.to_u32())
+            same[i] = i.to_u32()
+        }
+    }
+    for t in 0..orig_tri_count {
+        if !full[t] { continue }
+        let tr = tris[t]
+        let (ia, ib, ic) = (tr.a.to_u64(), tr.b.to_u64(), tr.c.to_u64())
+        if !solidlid_tri_slim(tr) && (same[ia] == same[ib] || same[ib] == same[ic] || same[ic] == same[ia]) {
+            same[ia] = tr.a
+            same[ib] = tr.b
+            same[ic] = tr.c
+        }
+    }
+    SolidLids { pos, tris, full, same, orig_tri_count, lid_tri_count, lid_loop_count, volume }
+}
+
+/// Convenience wrapper capping all valid open boundary loops (`force_all = true`).
+@inline priv fn solidlid_cap(rest: [space3d.Vec3], sheet: [ContactTri]) -> SolidLids {
+    solidlid_build(rest, sheet, true)
+}

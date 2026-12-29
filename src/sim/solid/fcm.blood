@@ -1,0 +1,605 @@
+/// Cartesian Finite Cell Method (FCM) hex-cell embedding foundation (`FcmMesh`)
+/// with 4x4x4 sub-voxel quadrature, virtual-node splitting, lumped nodal mass,
+/// and zero-allocation trilinear surface-mesh skinning — no 3D tet mesher needed.
+///
+/// Uncut interior cells (no surface-triangle AABB overlap) receive exact 2x2x2
+/// Gauss-Legendre quadrature and `alpha = 1.0`. Cut boundary cells evaluate a
+/// 4x4x4 sub-voxel grid via `WindingTree` (`|w| >= 0.5`), split disconnected
+/// or skin-separated sub-voxel regions into distinct virtual-node hex cells
+/// (Molino, Bao & Fedkiw 2004; Parvizian, Duester & Rank 2007), and accumulate
+/// per-octant quadrature points (exact Gauss point when an octant is full,
+/// inside-sub-voxel centroid otherwise) with clamped stiffness fraction
+/// `alpha = clamp(volume / h^3, alpha_min, 1.0)`. Adjacent cells share face
+/// corners only where inside sub-voxels meet across the face without a skin
+/// triangle crossing between their centers.
+///
+/// Leaves the hyperelastic mean-dilatation Neo-Hookean energy, `C^1` `j < 0.01`
+/// inversion continuation, ghost penalty, and public API for the follow-up PR.
+///
+/// Attribution (MIT License elected from dual `MIT OR Apache-2.0`):
+/// The centered Cartesian grid, 4x4x4 sub-voxel octant quadrature, skin-cut
+/// virtual-node splitting, face-corner union-find, and inward-nudged trilinear
+/// skin binding are adapted from `voyager-so/physika` `cloth/src/solid.h`
+/// (`Fill`), and the trilinear quadrature-lumped nodal mass follows
+/// `cloth/src/inside.h` (`Inside::mass`), commit
+/// `8afe8689e6494778b46c5f6d72001c03178362d1`, Copyright (c) 2026 Nullframe, Inc.
+namespace bloodshot
+
+/// Hard ceiling on total Cartesian grid cells `nx * ny * nz` (prevents OOM on tiny `h`).
+priv const FCM_HARD_MAX_CELLS: u64 = 1_000_000
+priv const FCM_SUB_CUBED: u64 = 64
+/// `0.5 - 0.5 / sqrt(3)` and `0.5 + 0.5 / sqrt(3)` (2-point Gauss-Legendre on `[0, 1]`).
+priv const FCM_GAUSS_LO: f64 = 0.21132486540518713
+priv const FCM_GAUSS_HI: f64 = 0.7886751345948129
+priv const FCM_SEG_EPS: f64 = 1.0e-12
+
+/// Per-build configuration for `fcmgrid_build` (48 bytes, `Copy`).
+@derive(Copy)
+priv struct FcmOptions {
+    priv cell_size: f64 = 0.1, priv density: f64 = 1000.0, priv alpha_min: f64 = 1.0e-3,
+    priv winding_beta: f64 = 2.0, priv max_cells: u64 = 65536, priv cap_open: bool = true,
+}
+
+/// Failure reasons returned by `fcmgrid_build`.
+@derive(Copy, Eq)
+priv enum FcmError { EmptyMesh, NonFiniteInput, InvalidCellSize, InvalidDensity, CellCapExceeded, EmptyInterior }
+
+/// One of 8 per-cell quadrature points in local `[0, 1]^3` coordinates (32 bytes, `Copy`).
+@derive(Copy)
+priv struct FcmQuadPoint { priv uvw: space3d.Vec3, priv volume: f64 }
+
+/// One active (possibly virtual-node-split) Cartesian hex cell (64 bytes, `Copy`).
+/// Corner ordering is `x` fastest: `k = dx + 2*dy + 4*dz`.
+@derive(Copy)
+priv struct FcmCell {
+    priv volume: f64, priv alpha: f64, priv corners: [u32; 8],
+    priv ix: u32, priv iy: u32, priv iz: u32, priv is_cut: bool,
+}
+
+/// Trilinear binding of one render-mesh vertex to its owning `FcmCell` (32 bytes, `Copy`).
+/// `uvw` is intentionally unclamped so boundary vertices reproduce affine maps to `~1e-15`.
+@derive(Copy)
+priv struct FcmBinding { priv uvw: space3d.Vec3, priv cell: u32, priv valid: bool }
+
+@derive(Copy)
+priv struct FcmActiveCell { priv ix: u32, priv iy: u32, priv iz: u32, priv is_cut: bool }
+
+@derive(Copy)
+priv struct FcmGridSpec { priv origin: space3d.Vec3, priv h: f64, priv nx: u64, priv ny: u64, priv nz: u64 }
+
+/// Embedded Cartesian FCM hex mesh with quadrature, lumped masses, and skin bindings.
+priv struct FcmMesh {
+    priv origin: space3d.Vec3
+    priv cell_size: f64
+    priv dims: [u32; 3]
+    priv nodes: Vec<space3d.Vec3>
+    priv node_mass: Vec<f64>
+    priv cells: Vec<FcmCell>
+    /// Flat `8 * cells.len()` quadrature points (`8 * cell_idx + octant`).
+    priv quads: Vec<FcmQuadPoint>
+    /// Connected-component index per `FcmCell` (after virtual-node corner sharing).
+    priv cell_component: Vec<u32>
+    priv component_count: u64
+    /// One trilinear binding per input render-mesh vertex.
+    priv bindings: Vec<FcmBinding>
+    priv total_volume: f64
+    priv total_mass: f64
+    priv density: f64
+}
+
+/// Trilinear hex shape-function weights `N_k(u, v, w)` (`x` fastest).
+@inline priv fn fcmgrid_shape_weights(uvw: space3d.Vec3) -> [f64; 8] {
+    let (u1, v1, w1) = (uvw.x, uvw.y, uvw.z)
+    let (u0, v0, w0) = (1.0 - u1, 1.0 - v1, 1.0 - w1)
+    [
+        u0 * v0 * w0, u1 * v0 * w0, u0 * v1 * w0, u1 * v1 * w0,
+        u0 * v0 * w1, u1 * v0 * w1, u0 * v1 * w1, u1 * v1 * w1,
+    ]
+}
+
+@inline priv fn fcmgrid_gauss_uvw(oct: u64) -> space3d.Vec3 {
+    let gx = if (oct & 1) != 0 { FCM_GAUSS_HI } else { FCM_GAUSS_LO }
+    let gy = if (oct & 2) != 0 { FCM_GAUSS_HI } else { FCM_GAUSS_LO }
+    let gz = if (oct & 4) != 0 { FCM_GAUSS_HI } else { FCM_GAUSS_LO }
+    space3d.Vec3.new(gx, gy, gz)
+}
+
+@inline priv fn fcmgrid_cell_origin(g: FcmGridSpec, ix: u64, iy: u64, iz: u64) -> space3d.Vec3 {
+    space3d.Vec3.new(g.origin.x + ix.to_f64() * g.h, g.origin.y + iy.to_f64() * g.h, g.origin.z + iz.to_f64() * g.h)
+}
+
+@inline priv fn fcmgrid_sub_center(c_lo: space3d.Vec3, h: f64, k: u64) -> space3d.Vec3 {
+    let sx = (k & 3).to_f64() + 0.5
+    let sy = ((k >> 2) & 3).to_f64() + 0.5
+    let sz = ((k >> 4) & 3).to_f64() + 0.5
+    let s = h * 0.25
+    space3d.Vec3.new(c_lo.x + sx * s, c_lo.y + sy * s, c_lo.z + sz * s)
+}
+
+@inline priv fn fcmgrid_linear_idx(g: FcmGridSpec, ix: u64, iy: u64, iz: u64) -> u64 {
+    (iz * g.ny + iy) * g.nx + ix
+}
+
+/// Conservative Moller-Trumbore segment-triangle test on `[0, 1]` with `1e-12`
+/// edge tolerance so segments grazing shared coplanar diagonals are not missed.
+@inline priv fn fcmgrid_seg_hits_tri(p0: space3d.Vec3, p1: space3d.Vec3, a: space3d.Vec3, b: space3d.Vec3, c: space3d.Vec3) -> bool {
+    let dir = p1.sub(p0)
+    let e1 = b.sub(a)
+    let e2 = c.sub(a)
+    let pvec = dir.cross(e2)
+    let det = e1.dot(pvec)
+    if std.f64.abs(det) <= 1.0e-30 { return false }
+    let inv_det = 1.0 / det
+    let tvec = p0.sub(a)
+    let u = tvec.dot(pvec) * inv_det
+    if u < -FCM_SEG_EPS || u > 1.0 + FCM_SEG_EPS { return false }
+    let qvec = tvec.cross(e1)
+    let v = dir.dot(qvec) * inv_det
+    if v < -FCM_SEG_EPS || u + v > 1.0 + FCM_SEG_EPS { return false }
+    let t = e2.dot(qvec) * inv_det
+    t >= -FCM_SEG_EPS && t <= 1.0 + FCM_SEG_EPS
+}
+
+priv fn fcmgrid_seg_blocked_list(tree: WindingTree, hits: [u32], p0: space3d.Vec3, p1: space3d.Vec3) -> bool {
+    for i in 0..hits.len() {
+        let t = tree.tris[hits[i].to_u64()]
+        if fcmgrid_seg_hits_tri(p0, p1, tree.pos[t.a.to_u64()], tree.pos[t.b.to_u64()], tree.pos[t.c.to_u64()]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fcmgrid_seg_blocked_bvh(tree: WindingTree, p0: space3d.Vec3, p1: space3d.Vec3, pad: f64, mut scratch: Vec<u32>) -> bool {
+    let box_seg = ContactAabb {
+        lo: space3d.Vec3.new(std.f64.min(p0.x, p1.x) - pad, std.f64.min(p0.y, p1.y) - pad, std.f64.min(p0.z, p1.z) - pad),
+        hi: space3d.Vec3.new(std.f64.max(p0.x, p1.x) + pad, std.f64.max(p0.y, p1.y) + pad, std.f64.max(p0.z, p1.z) + pad),
+    }
+    bvh_query_aabb(tree.bvh, box_seg, mut scratch)
+    fcmgrid_seg_blocked_list(tree, scratch, p0, p1)
+}
+
+priv fn fcmgrid_axis_count(span: f64, h: f64, cap: u64) -> u64 fails { FcmError } {
+    if !std.f64.is_finite(span) || span < 0.0 { fail .NonFiniteInput }
+    let raw = std.f64.ceil(span / h - 1.0e-6)
+    if !std.f64.is_finite(raw) { fail .CellCapExceeded }
+    let nf = std.f64.max(1.0, raw)
+    if nf > cap.to_f64() { fail .CellCapExceeded }
+    nf.to_u64()
+}
+
+priv fn fcmgrid_compute_spec(pos: [space3d.Vec3], tris: [ContactTri], h: f64, cap: u64) -> FcmGridSpec fails { FcmError } {
+    let inf = 1.0e300
+    let lo = space3d.Vec3.new(inf, inf, inf)
+    let hi = space3d.Vec3.new(-inf, -inf, -inf)
+    let any = false
+    let n = pos.len()
+    for i in 0..tris.len() {
+        let t = tris[i]
+        let (ia, ib, ic) = (t.a.to_u64(), t.b.to_u64(), t.c.to_u64())
+        if ia >= n || ib >= n || ic >= n { continue }
+        let (pa, pb, pc) = (pos[ia], pos[ib], pos[ic])
+        if !pa.finite() || !pb.finite() || !pc.finite() { fail .NonFiniteInput }
+        if ia == ib || ib == ic || ic == ia { continue }
+        lo = space3d.Vec3.new(
+            std.f64.min(lo.x, std.f64.min(pa.x, std.f64.min(pb.x, pc.x))),
+            std.f64.min(lo.y, std.f64.min(pa.y, std.f64.min(pb.y, pc.y))),
+            std.f64.min(lo.z, std.f64.min(pa.z, std.f64.min(pb.z, pc.z))),
+        )
+        hi = space3d.Vec3.new(
+            std.f64.max(hi.x, std.f64.max(pa.x, std.f64.max(pb.x, pc.x))),
+            std.f64.max(hi.y, std.f64.max(pa.y, std.f64.max(pb.y, pc.y))),
+            std.f64.max(hi.z, std.f64.max(pa.z, std.f64.max(pb.z, pc.z))),
+        )
+        any = true
+    }
+    if !any { fail .EmptyMesh }
+    let nx = fcmgrid_axis_count(hi.x - lo.x, h, cap)?
+    let ny = fcmgrid_axis_count(hi.y - lo.y, h, cap)?
+    let nz = fcmgrid_axis_count(hi.z - lo.z, h, cap)?
+    if nx > cap / ny || nx * ny > cap / nz { fail .CellCapExceeded }
+    let origin = space3d.Vec3.new(
+        0.5 * (lo.x + hi.x) - 0.5 * nx.to_f64() * h,
+        0.5 * (lo.y + hi.y) - 0.5 * ny.to_f64() * h,
+        0.5 * (lo.z + hi.z) - 0.5 * nz.to_f64() * h,
+    )
+    if !origin.finite() { fail .NonFiniteInput }
+    FcmGridSpec { origin, h, nx, ny, nz }
+}
+
+/// Emit one full (uncut) interior cell with exact 2x2x2 Gauss-Legendre quadrature.
+priv fn fcmgrid_push_full_cell(ix: u32, iy: u32, iz: u32, h: f64, mut cells: Vec<FcmCell>, mut quads: Vec<FcmQuadPoint>) -> u32 {
+    let cid = cells.len().to_u32()
+    let h3 = h * h * h
+    let qv = h3 * 0.125
+    cells.push(FcmCell { volume: h3, alpha: 1.0, corners: [0u32; 8], ix, iy, iz, is_cut: false })
+    for q in 0..8u64 { quads.push(FcmQuadPoint { uvw: fcmgrid_gauss_uvw(q), volume: qv }) }
+    cid
+}
+
+/// Classify the 64 sub-voxels of a cut cell, split into 6-connected skin-separated
+/// virtual-node pieces, and append their `FcmCell` and 8 octant `FcmQuadPoint`s.
+priv fn fcmgrid_split_cut_cell(
+    tree: WindingTree, hits: [u32], c_lo: space3d.Vec3, coord: [u32; 3], h: f64, alpha_min: f64,
+    mut sub_piece: [Option<u32>; 64], mut cells: Vec<FcmCell>, mut quads: Vec<FcmQuadPoint>,
+) -> bool {
+    let inside = [false; 64]
+    let in_count: u64 = 0
+    for k in 0..FCM_SUB_CUBED {
+        let p = fcmgrid_sub_center(c_lo, h, k)
+        if winding_is_inside_mode(tree, p, .Either) {
+            inside[k] = true
+            in_count += 1
+        }
+    }
+    if in_count == 0 { return false }
+    // `cut[k]` bit `a` is set when a skin triangle blocks sub-voxel `k` -> `k + (1 << 2a)`.
+    let cut = [0u8; 64]
+    for k in 0..FCM_SUB_CUBED {
+        if !inside[k] { continue }
+        let p0 = fcmgrid_sub_center(c_lo, h, k)
+        let mask: u8 = 0
+        for a in 0..3u64 {
+            let step = 1u64 << (2 * a)
+            if ((k >> (2 * a)) & 3) < 3 && inside[k + step] {
+                let p1 = fcmgrid_sub_center(c_lo, h, k + step)
+                if fcmgrid_seg_blocked_list(tree, hits, p0, p1) {
+                    mask = mask | (1u8 << a.to_u8())
+                }
+            }
+        }
+        cut[k] = mask
+    }
+    let first_cell = cells.len()
+    let stack = [0u64; 64]
+    let h3 = h * h * h
+    let sub_vol = h3 / 64.0
+    for seed in 0..FCM_SUB_CUBED {
+        if !inside[seed] || sub_piece[seed].is_some() { continue }
+        let cid = cells.len().to_u32()
+        sub_piece[seed] = .Some(cid)
+        let top: u64 = 1
+        stack[0] = seed
+        let oct_cnt = [0u64; 8]
+        let oct_sum = [space3d.Vec3.new(0.0, 0.0, 0.0); 8]
+        while top > 0 {
+            top -= 1
+            let cur = stack[top]
+            let sx = cur & 3
+            let sy = (cur >> 2) & 3
+            let sz = (cur >> 4) & 3
+            let oct = (sx >> 1) + (sy >> 1) * 2 + (sz >> 1) * 4
+            oct_cnt[oct] += 1
+            let local = space3d.Vec3.new((sx.to_f64() + 0.5) * 0.25, (sy.to_f64() + 0.5) * 0.25, (sz.to_f64() + 0.5) * 0.25)
+            oct_sum[oct] = oct_sum[oct].add(local)
+            for a in 0..3u64 {
+                let c = (cur >> (2 * a)) & 3
+                let step = 1u64 << (2 * a)
+                let bit = 1u8 << a.to_u8()
+                if c > 0 && inside[cur - step] && sub_piece[cur - step].is_none() && (cut[cur - step] & bit) == 0 {
+                    sub_piece[cur - step] = .Some(cid)
+                    stack[top] = cur - step
+                    top += 1
+                }
+                if c < 3 && inside[cur + step] && sub_piece[cur + step].is_none() && (cut[cur] & bit) == 0 {
+                    sub_piece[cur + step] = .Some(cid)
+                    stack[top] = cur + step
+                    top += 1
+                }
+            }
+        }
+        let vol = 0.0
+        for q in 0..8u64 {
+            let cnt = oct_cnt[q]
+            if cnt == 8 {
+                let qv = h3 * 0.125
+                quads.push(FcmQuadPoint { uvw: fcmgrid_gauss_uvw(q), volume: qv })
+                vol += qv
+            } else if cnt > 0 {
+                let qv = cnt.to_f64() * sub_vol
+                quads.push(FcmQuadPoint { uvw: oct_sum[q].scaled(1.0 / cnt.to_f64()), volume: qv })
+                vol += qv
+            } else {
+                quads.push(FcmQuadPoint { uvw: fcmgrid_gauss_uvw(q), volume: 0.0 })
+            }
+        }
+        let is_cut = vol < h3 * (1.0 - 1.0e-12)
+        let alpha = std.f64.clamp(vol / h3, alpha_min, 1.0)
+        cells.push(FcmCell { volume: vol, alpha, corners: [0u32; 8], ix: coord[0], iy: coord[1], iz: coord[2], is_cut })
+    }
+    cells.len() > first_cell
+}
+
+/// Union shared face corners between adjacent active cells wherever facing
+/// inside sub-voxels are not separated by a skin triangle.
+priv fn fcmgrid_link_face(
+    g: FcmGridSpec, tree: WindingTree, ac0: FcmActiveCell, ai0: u64, ac1: FcmActiveCell, ai1: u64,
+    axis: u64, sub_owners: [Option<u32>], mut corner_root: Vec<u32>, mut cell_root: Vec<u32>, mut scratch: Vec<u32>,
+) {
+    let either_cut = ac0.is_cut || ac1.is_cut
+    let lo0 = fcmgrid_cell_origin(g, ac0.ix.to_u64(), ac0.iy.to_u64(), ac0.iz.to_u64())
+    let lo1 = fcmgrid_cell_origin(g, ac1.ix.to_u64(), ac1.iy.to_u64(), ac1.iz.to_u64())
+    let shift = 3u64 << (2 * axis)
+    let pad = g.h * 1.0e-9
+    let base0 = ai0 * FCM_SUB_CUBED
+    let base1 = ai1 * FCM_SUB_CUBED
+    for k in 0..FCM_SUB_CUBED {
+        if ((k >> (2 * axis)) & 3) != 3 { continue }
+        let k1 = k - shift
+        let .Some(p) = sub_owners[base0 + k] else { continue }
+        let .Some(q) = sub_owners[base1 + k1] else { continue }
+        if either_cut {
+            let p0 = fcmgrid_sub_center(lo0, g.h, k)
+            let p1 = fcmgrid_sub_center(lo1, g.h, k1)
+            if fcmgrid_seg_blocked_bvh(tree, p0, p1, pad, mut scratch) { continue }
+        }
+        solidlid_union(mut cell_root, p, q)
+        for j in 0..8u64 {
+            if ((j >> axis) & 1) == 0 { continue }
+            let j1 = j ^ (1u64 << axis)
+            solidlid_union(mut corner_root, p * 8u32 + j.to_u32(), q * 8u32 + j1.to_u32())
+        }
+    }
+}
+
+priv fn fcmgrid_build_nodes(
+    g: FcmGridSpec, tree: WindingTree, grid_to_active: [Option<u32>],
+    active: [FcmActiveCell], sub_owners: [Option<u32>], mut cells: Vec<FcmCell>,
+) -> (Vec<space3d.Vec3>, Vec<u32>, u64) {
+    let nc = cells.len()
+    let corner_root: Vec<u32> = Vec.with_capacity(nc * 8)
+    for i in 0..(nc * 8) { corner_root.push(i.to_u32()) }
+    let cell_root: Vec<u32> = Vec.with_capacity(nc)
+    for i in 0..nc { cell_root.push(i.to_u32()) }
+    let scratch: Vec<u32> = Vec.new()
+    for ai in 0..active.len() {
+        let ac = active[ai]
+        let (ix, iy, iz) = (ac.ix.to_u64(), ac.iy.to_u64(), ac.iz.to_u64())
+        let nbrs = [(ix + 1, iy, iz, 0u64), (ix, iy + 1, iz, 1u64), (ix, iy, iz + 1, 2u64)]
+        for nb in 0..3u64 {
+            let (nx, ny, nz, axis) = nbrs[nb]
+            if nx >= g.nx || ny >= g.ny || nz >= g.nz { continue }
+            let .Some(ni) = grid_to_active[fcmgrid_linear_idx(g, nx, ny, nz)] else { continue }
+            fcmgrid_link_face(g, tree, ac, ai, active[ni.to_u64()], ni.to_u64(), axis, sub_owners, mut corner_root, mut cell_root, mut scratch)
+        }
+    }
+    let slot_to_node: Vec<Option<u32>> = Vec.filled(nc * 8, .None)
+    let nodes: Vec<space3d.Vec3> = Vec.new()
+    for ci in 0..nc {
+        let cell = cells[ci]
+        let c_lo = fcmgrid_cell_origin(g, cell.ix.to_u64(), cell.iy.to_u64(), cell.iz.to_u64())
+        for k in 0..8u64 {
+            let r = solidlid_find(mut corner_root, (ci * 8 + k).to_u32()).to_u64()
+            let nid = match slot_to_node[r] {
+                .Some(id) => id,
+                .None => {
+                    let id = nodes.len().to_u32()
+                    slot_to_node[r] = .Some(id)
+                    nodes.push(space3d.Vec3.new(c_lo.x + (k & 1).to_f64() * g.h, c_lo.y + ((k >> 1) & 1).to_f64() * g.h, c_lo.z + ((k >> 2) & 1).to_f64() * g.h))
+                    id
+                },
+            }
+            cell.corners[k] = nid
+        }
+        cells[ci] = cell
+    }
+    let root_to_comp: Vec<Option<u32>> = Vec.filled(nc, .None)
+    let cell_comp = Vec.filled(nc, 0u32)
+    let comp_count: u64 = 0
+    for ci in 0..nc {
+        let r = solidlid_find(mut cell_root, ci.to_u32()).to_u64()
+        let comp = match root_to_comp[r] {
+            .Some(id) => id,
+            .None => {
+                let id = comp_count.to_u32()
+                root_to_comp[r] = .Some(id)
+                comp_count += 1
+                id
+            },
+        }
+        cell_comp[ci] = comp
+    }
+    (nodes, cell_comp, comp_count)
+}
+
+priv fn fcmgrid_vertex_normals(vert_count: u64, pos: [space3d.Vec3], tris: [ContactTri]) -> Vec<space3d.Vec3> {
+    let normals = Vec.filled(vert_count, space3d.Vec3.new(0.0, 0.0, 0.0))
+    let n = pos.len()
+    for i in 0..tris.len() {
+        let t = tris[i]
+        let (ia, ib, ic) = (t.a.to_u64(), t.b.to_u64(), t.c.to_u64())
+        if ia >= n || ib >= n || ic >= n || ia == ib || ib == ic || ic == ia { continue }
+        let cr = pos[ib].sub(pos[ia]).cross(pos[ic].sub(pos[ia]))
+        if !cr.finite() { continue }
+        if ia < vert_count { normals[ia] = normals[ia].add(cr) }
+        if ib < vert_count { normals[ib] = normals[ib].add(cr) }
+        if ic < vert_count { normals[ic] = normals[ic].add(cr) }
+    }
+    for i in 0..vert_count {
+        let len = winding_vec_len(normals[i])
+        if len > 0.0 && std.f64.is_finite(len) { normals[i] = normals[i].scaled(1.0 / len) }
+    }
+    normals
+}
+
+@inline priv fn fcmgrid_lookup_owner(g: FcmGridSpec, grid_to_active: [Option<u32>], sub_owners: [Option<u32>], sx: i64, sy: i64, sz: i64) -> Option<u32> {
+    if sx < 0 || sy < 0 || sz < 0 { return .None }
+    let (ux, uy, uz) = (sx.to_u64(), sy.to_u64(), sz.to_u64())
+    let (cx, cy, cz) = (ux >> 2, uy >> 2, uz >> 2)
+    if cx >= g.nx || cy >= g.ny || cz >= g.nz { return .None }
+    let .Some(ai) = grid_to_active[fcmgrid_linear_idx(g, cx, cy, cz)] else { return .None }
+    sub_owners[ai.to_u64() * FCM_SUB_CUBED + ((uz & 3) * 16 + (uy & 3) * 4 + (ux & 3))]
+}
+
+priv fn fcmgrid_bind_vertex(
+    g: FcmGridSpec, tree: WindingTree, grid_to_active: [Option<u32>], sub_owners: [Option<u32>],
+    cells: [FcmCell], nodes: [space3d.Vec3], p: space3d.Vec3, out_n: space3d.Vec3, mut scratch: Vec<u32>,
+) -> FcmBinding {
+    let sub_h = g.h * 0.25
+    let has_n = out_n.dot(out_n) > 0.5
+    let p_in = if has_n { p.sub(out_n.scaled(1.0e-5 * g.h)) } else { p }
+    let q_in = p.sub(g.origin).scaled(1.0 / sub_h).sub(out_n.scaled(0.5))
+    let in_range = q_in.finite()
+        && q_in.x >= -16.0 && q_in.x <= (g.nx * 4 + 16).to_f64()
+        && q_in.y >= -16.0 && q_in.y <= (g.ny * 4 + 16).to_f64()
+        && q_in.z >= -16.0 && q_in.z <= (g.nz * 4 + 16).to_f64()
+    let bx = if in_range { std.f64.floor(q_in.x).to_i64() } else { 0i64 }
+    let by = if in_range { std.f64.floor(q_in.y).to_i64() } else { 0i64 }
+    let bz = if in_range { std.f64.floor(q_in.z).to_i64() } else { 0i64 }
+    let pad = g.h * 1.0e-9
+    let best_clear: Option<u32> = .None
+    let best_clear_d2 = 1.0e300
+    let best_any: Option<u32> = .None
+    let best_any_d2 = 1.0e300
+    let far: i64 = 1
+    while in_range && far <= 8 && best_clear.is_none() {
+        for sz in (bz - far)..=(bz + far) {
+            for sy in (by - far)..=(by + far) {
+                for sx in (bx - far)..=(bx + far) {
+                    let .Some(cid) = fcmgrid_lookup_owner(g, grid_to_active, sub_owners, sx, sy, sz) else { continue }
+                    let sc = space3d.Vec3.new(g.origin.x + (sx.to_f64() + 0.5) * sub_h, g.origin.y + (sy.to_f64() + 0.5) * sub_h, g.origin.z + (sz.to_f64() + 0.5) * sub_h)
+                    let dq = space3d.Vec3.new(sx.to_f64() + 0.5 - q_in.x, sy.to_f64() + 0.5 - q_in.y, sz.to_f64() + 0.5 - q_in.z)
+                    let d2 = dq.dot(dq)
+                    if d2 < best_any_d2 {
+                        best_any_d2 = d2
+                        best_any = .Some(cid)
+                    }
+                    if has_n && d2 < best_clear_d2 && !fcmgrid_seg_blocked_bvh(tree, p_in, sc, pad, mut scratch) {
+                        best_clear_d2 = d2
+                        best_clear = .Some(cid)
+                    }
+                }
+            }
+        }
+        if !has_n && best_any.is_some() { break }
+        far *= 2
+    }
+    let chosen = if best_clear is .Some(c) { c } else if best_any is .Some(c) { c } else {
+        let pick = 0u32
+        let least = 1.0e300
+        for ci in 0..cells.len() {
+            let c0 = nodes[cells[ci].corners[0].to_u64()]
+            let mid = space3d.Vec3.new(c0.x + 0.5 * g.h, c0.y + 0.5 * g.h, c0.z + 0.5 * g.h)
+            let d = mid.sub(p)
+            let d2 = d.dot(d)
+            if d2 < least {
+                least = d2
+                pick = ci.to_u32()
+            }
+        }
+        pick
+    }
+    let c0 = nodes[cells[chosen.to_u64()].corners[0].to_u64()]
+    FcmBinding { uvw: p.sub(c0).scaled(1.0 / g.h), cell: chosen, valid: true }
+}
+
+/// Build a Cartesian FCM hex-cell embedding for `(rest, sheet)`.
+priv fn fcmgrid_build(rest: [space3d.Vec3], sheet: [ContactTri], options: FcmOptions) -> FcmMesh fails { FcmError } {
+    let h = options.cell_size
+    if !std.f64.is_finite(h) || h <= 0.0 { fail .InvalidCellSize }
+    let density = options.density
+    if !std.f64.is_finite(density) || density <= 0.0 { fail .InvalidDensity }
+    if rest.is_empty() || sheet.is_empty() { fail .EmptyMesh }
+    for i in 0..rest.len() { if !rest[i].finite() { fail .NonFiniteInput } }
+    let alpha_min = if std.f64.is_finite(options.alpha_min) { std.f64.clamp(options.alpha_min, 0.0, 1.0) } else { 1.0e-3 }
+    let cap = if options.max_cells == 0 { 1u64 } else if options.max_cells > FCM_HARD_MAX_CELLS { FCM_HARD_MAX_CELLS } else { options.max_cells }
+    let (work_pos, work_tris) = if options.cap_open {
+        let capped = solidlid_build(rest, sheet, true)
+        (move capped.pos, move capped.tris)
+    } else {
+        (rest.to_vec(), sheet.to_vec())
+    }
+    let g = fcmgrid_compute_spec(work_pos, work_tris, h, cap)?
+    let tree = winding_build_with_beta(work_pos, work_tris, options.winding_beta)
+    if tree.tris.is_empty() { fail .EmptyMesh }
+    let total_grid = g.nx * g.ny * g.nz
+    let grid_to_active: Vec<Option<u32>> = Vec.filled(total_grid, .None)
+    let active: Vec<FcmActiveCell> = Vec.new()
+    let sub_owners: Vec<Option<u32>> = Vec.new()
+    let cells: Vec<FcmCell> = Vec.new()
+    let quads: Vec<FcmQuadPoint> = Vec.new()
+    let hits: Vec<u32> = Vec.new()
+    let pad = h * 1.0e-9
+    for iz in 0..g.nz {
+        for iy in 0..g.ny {
+            for ix in 0..g.nx {
+                let c_lo = fcmgrid_cell_origin(g, ix, iy, iz)
+                let cell_box = ContactAabb {
+                    lo: space3d.Vec3.new(c_lo.x - pad, c_lo.y - pad, c_lo.z - pad),
+                    hi: space3d.Vec3.new(c_lo.x + h + pad, c_lo.y + h + pad, c_lo.z + h + pad),
+                }
+                bvh_query_aabb(tree.bvh, cell_box, mut hits)
+                if hits.is_empty() {
+                    let mid = space3d.Vec3.new(c_lo.x + 0.5 * h, c_lo.y + 0.5 * h, c_lo.z + 0.5 * h)
+                    if !winding_is_inside_mode(tree, mid, .Either) { continue }
+                    let cid = fcmgrid_push_full_cell(ix.to_u32(), iy.to_u32(), iz.to_u32(), h, mut cells, mut quads)
+                    grid_to_active[fcmgrid_linear_idx(g, ix, iy, iz)] = .Some(active.len().to_u32())
+                    active.push(FcmActiveCell { ix: ix.to_u32(), iy: iy.to_u32(), iz: iz.to_u32(), is_cut: false })
+                    for _ in 0..FCM_SUB_CUBED { sub_owners.push(.Some(cid)) }
+                    continue
+                }
+                let local: [Option<u32>; 64] = [.None; 64]
+                let coord = [ix.to_u32(), iy.to_u32(), iz.to_u32()]
+                if !fcmgrid_split_cut_cell(tree, hits, c_lo, coord, h, alpha_min, mut local, mut cells, mut quads) {
+                    continue
+                }
+                grid_to_active[fcmgrid_linear_idx(g, ix, iy, iz)] = .Some(active.len().to_u32())
+                active.push(FcmActiveCell { ix: ix.to_u32(), iy: iy.to_u32(), iz: iz.to_u32(), is_cut: true })
+                for k in 0..FCM_SUB_CUBED { sub_owners.push(local[k]) }
+            }
+        }
+    }
+    if cells.is_empty() { fail .EmptyInterior }
+    let (nodes, cell_component, component_count) = fcmgrid_build_nodes(g, tree, grid_to_active, active, sub_owners, mut cells)
+    let node_mass: Vec<f64> = Vec.filled(nodes.len(), 0.0)
+    let total_volume = 0.0
+    for ci in 0..cells.len() {
+        let cell = cells[ci]
+        total_volume += cell.volume
+        for q in 0..8u64 {
+            let qp = quads[ci * 8 + q]
+            if qp.volume <= 0.0 { continue }
+            let w = fcmgrid_shape_weights(qp.uvw)
+            let qm = density * qp.volume
+            for k in 0..8u64 { node_mass[cell.corners[k].to_u64()] += qm * w[k] }
+        }
+    }
+    let total_mass = 0.0
+    for i in 0..node_mass.len() { total_mass += node_mass[i] }
+    let normals = fcmgrid_vertex_normals(rest.len(), work_pos, work_tris)
+    let flip_n = !options.cap_open && winding_is_inward(tree)
+    let bindings: Vec<FcmBinding> = Vec.with_capacity(rest.len())
+    for i in 0..rest.len() {
+        let out_n = if flip_n { normals[i].scaled(-1.0) } else { normals[i] }
+        bindings.push(fcmgrid_bind_vertex(g, tree, grid_to_active, sub_owners, cells, nodes, rest[i], out_n, mut hits))
+    }
+    FcmMesh {
+        origin: g.origin, cell_size: h, dims: [g.nx.to_u32(), g.ny.to_u32(), g.nz.to_u32()],
+        nodes, node_mass, cells, quads, cell_component, component_count, bindings,
+        total_volume, total_mass, density,
+    }
+}
+
+/// Zero-allocation trilinear skinning of embedded render-mesh vertices from
+/// deformed FCM `node_pos` into pre-sized `out_pos`.
+/// Evaluates `x0 + sum_{k=1..8} w_k * (x_k - x0)` to preserve precision under
+/// large translations. Returns `false` without allocating if either slice is
+/// shorter than required.
+priv fn fcmgrid_skin(mesh: FcmMesh, node_pos: [space3d.Vec3], mut out_pos: Vec<space3d.Vec3>) -> bool {
+    let nv = mesh.bindings.len()
+    if node_pos.len() < mesh.nodes.len() || out_pos.len() < nv { return false }
+    for i in 0..nv {
+        let b = mesh.bindings[i]
+        if !b.valid { continue }
+        let c = mesh.cells[b.cell.to_u64()]
+        let w = fcmgrid_shape_weights(b.uvw)
+        let x0 = node_pos[c.corners[0].to_u64()]
+        let acc = space3d.Vec3.new(0.0, 0.0, 0.0)
+        for k in 1..8u64 {
+            let xk = node_pos[c.corners[k].to_u64()]
+            acc = acc.add(xk.sub(x0).scaled(w[k]))
+        }
+        out_pos[i] = x0.add(acc)
+    }
+    true
+}

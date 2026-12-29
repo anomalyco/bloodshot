@@ -1,0 +1,409 @@
+/// Exact signed solid-angle winding numbers and a fast, stackless,
+/// zero-allocation hierarchical dipole/quadrupole winding-number tree
+/// (`WindingTree`) over indexed `f64` triangle meshes.
+///
+/// Exact triangle evaluation uses Van Oosterom & Strackee (1983):
+///   `Omega = 2 * atan2(a . (b x c), |a||b||c| + (a.b)|c| + (b.c)|a| + (c.a)|b|)`
+/// where `a, b, c` are the triangle vertices relative to the query point `q`.
+/// An outward-oriented (CCW) closed surface yields `w = +1` inside and `0`
+/// outside; an inward-oriented closed surface yields `w = -1` inside.
+///
+/// Hierarchical evaluation follows Barill, Dickson, Schmidt, Levin & Jacobson
+/// (2018), "Fast Winding Numbers for Soups and Clouds", using the second-order
+/// Taylor expansion (dipole, first-order, and second-order area-normal moments,
+/// including exact per-triangle second moments) stored over a
+/// `ContactBvh` (depth-first pre-order with skip links). A cluster of radius
+/// `R` centered at its area-weighted centroid `p` is accepted when
+/// `|p - q| > beta * R`; otherwise traversal descends to exact leaf triangles.
+///
+/// Note on provenance: implemented from the two cited papers on top of
+/// `ContactBvh` (`src/sim/contact/bvh.blood`). In `voyager-so/physika`
+/// (commit `8afe8689e6494778b46c5f6d72001c03178362d1`, MIT elected from dual
+/// `MIT OR Apache-2.0`, Copyright (c) 2026 Nullframe, Inc.), `cloth/src/inside.h`
+/// holds the FCM hyperelastic energy and lumped-mass law rather than the
+/// winding-number tree.
+namespace bloodshot
+
+priv const WINDING_INV_4PI: f64 = 1.0 / (4.0 * std.f64.PI)
+priv const WINDING_STANDARD_BETA: f64 = 2.0
+priv const WINDING_MIN_BETA: f64 = 1.0
+priv const WINDING_INSIDE_THRESHOLD: f64 = 0.5
+
+/// Orientation policy for `winding_is_inside_mode`.
+@derive(Copy, Eq)
+priv enum WindingMode {
+    /// Outward-oriented (CCW) meshes: inside when `w >= 0.5`.
+    Outward,
+    /// Inward-oriented (CW) meshes: inside when `w <= -0.5`.
+    Inward,
+    /// Orientation-agnostic (and hollow-cavity safe): inside when `|w| >= 0.5`.
+    Either,
+}
+
+/// Per-BVH-node dipole cluster summary (64 bytes, `Copy`).
+@derive(Copy)
+priv struct WindingNode {
+    /// Area-weighted centroid of all triangles in the subtree.
+    priv center: space3d.Vec3
+    /// Sum of area-weighted outward normals `0.5 * (b - a) x (c - a)`.
+    priv dipole: space3d.Vec3
+    /// Sum of unsigned triangle areas in the subtree.
+    priv area: f64
+    /// Conservative bounding-sphere radius around `center`.
+    priv radius: f64
+}
+
+/// First- and second-order area-normal moments about a cluster's centroid
+/// (Barill et al. 2018, Eq. 8): `m_j = int n (x_j - c_j) dA` and
+/// `q_jk = int n (x_j - c_j)(x_k - c_k) dA`. Not `Copy` (216 bytes); borrowed
+/// by slice index for zero-allocation, zero-copy evaluation.
+priv struct WindingMoment {
+    priv mx: space3d.Vec3, priv my: space3d.Vec3, priv mz: space3d.Vec3,
+    priv qxx: space3d.Vec3, priv qyy: space3d.Vec3, priv qzz: space3d.Vec3,
+    priv qxy: space3d.Vec3, priv qyz: space3d.Vec3, priv qzx: space3d.Vec3,
+}
+
+/// Self-contained, deterministic, stackless fast winding-number tree.
+/// Stores only valid, finite, positive-area triangles so queries are safe
+/// and perform zero heap allocations.
+priv struct WindingTree {
+    priv bvh: ContactBvh
+    priv nodes: Vec<WindingNode>
+    priv moments: Vec<WindingMoment>
+    priv pos: Vec<space3d.Vec3>
+    priv tris: Vec<ContactTri>
+    priv beta: f64
+    priv signed_volume: f64
+}
+
+@inline
+priv fn winding_zero_moment() -> WindingMoment {
+    let z = space3d.Vec3.new(0.0, 0.0, 0.0)
+    WindingMoment { mx: z, my: z, mz: z, qxx: z, qyy: z, qzz: z, qxy: z, qyz: z, qzx: z }
+}
+
+/// Exact first (zero) and second area-normal moments of a flat triangle about its centroid.
+@inline
+priv fn winding_leaf_moment(dipole: space3d.Vec3, e0: space3d.Vec3, e1: space3d.Vec3, e2: space3d.Vec3) -> WindingMoment {
+    let z = space3d.Vec3.new(0.0, 0.0, 0.0)
+    let s = 1.0 / 12.0
+    let cxx = (e0.x * e0.x + e1.x * e1.x + e2.x * e2.x) * s
+    let cyy = (e0.y * e0.y + e1.y * e1.y + e2.y * e2.y) * s
+    let czz = (e0.z * e0.z + e1.z * e1.z + e2.z * e2.z) * s
+    let cxy = (e0.x * e0.y + e1.x * e1.y + e2.x * e2.y) * s
+    let cyz = (e0.y * e0.z + e1.y * e1.z + e2.y * e2.z) * s
+    let czx = (e0.z * e0.x + e1.z * e1.x + e2.z * e2.x) * s
+    WindingMoment {
+        mx: z, my: z, mz: z,
+        qxx: dipole.scaled(cxx), qyy: dipole.scaled(cyy), qzz: dipole.scaled(czz),
+        qxy: dipole.scaled(cxy), qyz: dipole.scaled(cyz), qzx: dipole.scaled(czx),
+    }
+}
+
+@inline
+priv fn winding_empty_node() -> WindingNode {
+    let z = space3d.Vec3.new(0.0, 0.0, 0.0)
+    WindingNode { center: z, dipole: z, area: 0.0, radius: 0.0 }
+}
+
+@inline
+priv fn winding_sanitize_beta(beta: f64) -> f64 {
+    if !std.f64.is_finite(beta) || beta <= 0.0 {
+        WINDING_STANDARD_BETA
+    } else if beta < WINDING_MIN_BETA {
+        WINDING_MIN_BETA
+    } else {
+        beta
+    }
+}
+
+@inline
+priv fn winding_vec_len(v: space3d.Vec3) -> f64 {
+    std.f64.sqrt(v.dot(v))
+}
+
+/// Exact distance from `center` to the farthest corner of `box`.
+@inline
+priv fn winding_box_radius(b: ContactAabb, center: space3d.Vec3) -> f64 {
+    let dx = std.f64.max(std.f64.abs(b.lo.x - center.x), std.f64.abs(b.hi.x - center.x))
+    let dy = std.f64.max(std.f64.abs(b.lo.y - center.y), std.f64.abs(b.hi.y - center.y))
+    let dz = std.f64.max(std.f64.abs(b.lo.z - center.z), std.f64.abs(b.hi.z - center.z))
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+/// Accumulate a child cluster's shifted moments (`d = child.center - parent.center`) into `dst`.
+@inline
+priv fn winding_accum_shifted(mut dst: WindingMoment, moments: [WindingMoment], idx: u64, dip: space3d.Vec3, d: space3d.Vec3) {
+    let mx = moments[idx].mx
+    let my = moments[idx].my
+    let mz = moments[idx].mz
+    dst.mx = dst.mx.add(mx).add(dip.scaled(d.x))
+    dst.my = dst.my.add(my).add(dip.scaled(d.y))
+    dst.mz = dst.mz.add(mz).add(dip.scaled(d.z))
+    dst.qxx = dst.qxx.add(moments[idx].qxx).add(mx.scaled(2.0 * d.x)).add(dip.scaled(d.x * d.x))
+    dst.qyy = dst.qyy.add(moments[idx].qyy).add(my.scaled(2.0 * d.y)).add(dip.scaled(d.y * d.y))
+    dst.qzz = dst.qzz.add(moments[idx].qzz).add(mz.scaled(2.0 * d.z)).add(dip.scaled(d.z * d.z))
+    dst.qxy = dst.qxy.add(moments[idx].qxy).add(mx.scaled(d.y)).add(my.scaled(d.x)).add(dip.scaled(d.x * d.y))
+    dst.qyz = dst.qyz.add(moments[idx].qyz).add(my.scaled(d.z)).add(mz.scaled(d.y)).add(dip.scaled(d.y * d.z))
+    dst.qzx = dst.qzx.add(moments[idx].qzx).add(mz.scaled(d.x)).add(mx.scaled(d.z)).add(dip.scaled(d.z * d.x))
+}
+
+/// Evaluate the second-order Barill et al. (2018) far-field solid-angle approximation.
+@inline
+priv fn winding_far_field(wn: WindingNode, moments: [WindingMoment], k: u64, r: space3d.Vec3, r2: f64) -> f64 {
+    let inv_r = 1.0 / std.f64.sqrt(r2)
+    let inv_r2 = inv_r * inv_r
+    let inv_r3 = inv_r2 * inv_r
+    let mx = moments[k].mx
+    let my = moments[k].my
+    let mz = moments[k].mz
+    let tr_m = mx.x + my.y + mz.z
+    let mr = mx.scaled(r.x).add(my.scaled(r.y)).add(mz.scaled(r.z))
+    let o1 = tr_m - 3.0 * r.dot(mr) * inv_r2
+    let qxx = moments[k].qxx
+    let qyy = moments[k].qyy
+    let qzz = moments[k].qzz
+    let qxy = moments[k].qxy
+    let qyz = moments[k].qyz
+    let qzx = moments[k].qzx
+    let ux = qxx.x + qxy.y + qzx.z
+    let uy = qxy.x + qyy.y + qyz.z
+    let uz = qzx.x + qyz.y + qzz.z
+    let v = qxx.add(qyy).add(qzz)
+    let lin_q = 2.0 * (ux * r.x + uy * r.y + uz * r.z) + v.dot(r)
+    let qr2 = qxx.scaled(r.x * r.x).add(qyy.scaled(r.y * r.y)).add(qzz.scaled(r.z * r.z))
+        .add(qxy.scaled(2.0 * r.x * r.y)).add(qyz.scaled(2.0 * r.y * r.z)).add(qzx.scaled(2.0 * r.z * r.x))
+    let o2 = (-1.5 * lin_q + 7.5 * r.dot(qr2) * inv_r2) * inv_r2
+    (wn.dipole.dot(r) + o1 + o2) * inv_r3
+}
+
+/// Exact signed solid angle (steradians, in `[-2*pi, 2*pi]`) subtended by
+/// oriented triangle `(v0, v1, v2)` at query point `q` (Van Oosterom & Strackee 1983).
+/// Returns `0.0` for non-finite inputs or when `q` lies on a vertex/edge.
+@inline
+priv fn winding_tri_solid_angle(
+    v0: space3d.Vec3,
+    v1: space3d.Vec3,
+    v2: space3d.Vec3,
+    q: space3d.Vec3,
+) -> f64 {
+    if !v0.finite() || !v1.finite() || !v2.finite() || !q.finite() { return 0.0 }
+    let a = v0.sub(q)
+    let b = v1.sub(q)
+    let c = v2.sub(q)
+    let la = winding_vec_len(a)
+    let lb = winding_vec_len(b)
+    let lc = winding_vec_len(c)
+    let num = a.dot(b.cross(c))
+    let den = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb
+    if !std.f64.is_finite(num) || !std.f64.is_finite(den) { return 0.0 }
+    if num == 0.0 && den == 0.0 { return 0.0 }
+    2.0 * std.f64.atan2(num, den)
+}
+
+/// Signed enclosed volume via the divergence theorem, anchored at the first
+/// valid triangle vertex for numerical stability far from the origin.
+/// Skips out-of-range, degenerate, or non-finite triangles.
+priv fn winding_signed_volume(pos: [space3d.Vec3], tris: [ContactTri]) -> f64 {
+    let n = pos.len()
+    let has_origin = false
+    let origin = space3d.Vec3.new(0.0, 0.0, 0.0)
+    let sum = 0.0
+    for i in 0..tris.len() {
+        let t = tris[i]
+        let ia = t.a.to_u64()
+        let ib = t.b.to_u64()
+        let ic = t.c.to_u64()
+        if ia >= n || ib >= n || ic >= n || ia == ib || ib == ic || ic == ia { continue }
+        let pa = pos[ia]
+        let pb = pos[ib]
+        let pc = pos[ic]
+        if !pa.finite() || !pb.finite() || !pc.finite() { continue }
+        if !has_origin {
+            origin = pa
+            has_origin = true
+        }
+        let a = pa.sub(origin)
+        let b = pb.sub(origin)
+        let c = pc.sub(origin)
+        let v = a.dot(b.cross(c))
+        if std.f64.is_finite(v) { sum += v }
+    }
+    sum / 6.0
+}
+
+/// Exact brute-force generalized winding number `sum(Omega_t) / (4 * pi)`.
+/// Performs zero heap allocations; skips invalid or non-finite triangles.
+priv fn winding_eval_exact(pos: [space3d.Vec3], tris: [ContactTri], q: space3d.Vec3) -> f64 {
+    if !q.finite() || tris.is_empty() || pos.is_empty() { return 0.0 }
+    let n = pos.len()
+    let omega = 0.0
+    for i in 0..tris.len() {
+        let t = tris[i]
+        let ia = t.a.to_u64()
+        let ib = t.b.to_u64()
+        let ic = t.c.to_u64()
+        if ia >= n || ib >= n || ic >= n || ia == ib || ib == ic || ic == ia { continue }
+        omega += winding_tri_solid_angle(pos[ia], pos[ib], pos[ic], q)
+    }
+    omega * WINDING_INV_4PI
+}
+
+/// Build a `WindingTree` with accuracy parameter `beta` (clamped to `>= 1.0`).
+priv fn winding_build_with_beta(
+    pos: [space3d.Vec3],
+    tris: [ContactTri],
+    beta: f64,
+) -> WindingTree {
+    let b = winding_sanitize_beta(beta)
+    let n = pos.len()
+    let clean_tris: Vec<ContactTri> = Vec.with_capacity(tris.len())
+    for i in 0..tris.len() {
+        let t = tris[i]
+        let ia = t.a.to_u64()
+        let ib = t.b.to_u64()
+        let ic = t.c.to_u64()
+        if ia >= n || ib >= n || ic >= n || ia == ib || ib == ic || ic == ia { continue }
+        let pa = pos[ia]
+        let pb = pos[ib]
+        let pc = pos[ic]
+        if !pa.finite() || !pb.finite() || !pc.finite() { continue }
+        let cr = pb.sub(pa).cross(pc.sub(pa))
+        let area2 = cr.dot(cr)
+        if std.f64.is_finite(area2) && area2 > 0.0 {
+            clean_tris.push(t)
+        }
+    }
+    let owned_pos = pos.to_vec()
+    let signed_volume = winding_signed_volume(owned_pos, clean_tris)
+    let bvh = bvh_build_tris(owned_pos, clean_tris, 0.0)
+    let node_count = bvh.nodes.len()
+    let nodes = Vec.filled(node_count, winding_empty_node())
+    let moments: Vec<WindingMoment> = Vec.with_capacity(node_count)
+    for _ in 0..node_count { moments.push(winding_zero_moment()) }
+    let k = node_count
+    while k > 0 {
+        k -= 1
+        let bn = bvh.nodes[k]
+        if bn.is_leaf {
+            let t = clean_tris[bn.item.to_u64()]
+            let pa = owned_pos[t.a.to_u64()]
+            let pb = owned_pos[t.b.to_u64()]
+            let pc = owned_pos[t.c.to_u64()]
+            let dipole = pb.sub(pa).cross(pc.sub(pa)).scaled(0.5)
+            let area = winding_vec_len(dipole)
+            let center = pa.add(pb).add(pc).scaled(1.0 / 3.0)
+            let e0 = pa.sub(center)
+            let e1 = pb.sub(center)
+            let e2 = pc.sub(center)
+            let radius = std.f64.max(winding_vec_len(e0), std.f64.max(winding_vec_len(e1), winding_vec_len(e2)))
+            nodes[k] = WindingNode { center, dipole, area, radius }
+            moments[k] = winding_leaf_moment(dipole, e0, e1, e2)
+        } else {
+            let li = k + 1
+            let ri = bn.right.to_u64()
+            let ln = nodes[li]
+            let rn = nodes[ri]
+            let area = ln.area + rn.area
+            if area <= 0.0 || !std.f64.is_finite(area) {
+                nodes[k] = winding_empty_node()
+                moments[k] = winding_zero_moment()
+                continue
+            }
+            let inv_a = 1.0 / area
+            let center = ln.center.scaled(ln.area * inv_a).add(rn.center.scaled(rn.area * inv_a))
+            let dipole = ln.dipole.add(rn.dipole)
+            let dl = ln.center.sub(center)
+            let dr = rn.center.sub(center)
+            let r_sphere = std.f64.max(ln.radius + winding_vec_len(dl), rn.radius + winding_vec_len(dr))
+            let r_box = winding_box_radius(bvh.boxes[k], center)
+            let radius = std.f64.min(r_sphere, r_box)
+            let acc = winding_zero_moment()
+            winding_accum_shifted(mut acc, moments, li, ln.dipole, dl)
+            winding_accum_shifted(mut acc, moments, ri, rn.dipole, dr)
+            nodes[k] = WindingNode { center, dipole, area, radius }
+            moments[k] = move acc
+        }
+    }
+    WindingTree { bvh, nodes, moments, pos: owned_pos, tris: clean_tris, beta: b, signed_volume }
+}
+
+/// Build a `WindingTree` with the standard Barill et al. (2018) threshold `beta = 2.0`.
+priv fn winding_build(pos: [space3d.Vec3], tris: [ContactTri]) -> WindingTree {
+    winding_build_with_beta(pos, tris, WINDING_STANDARD_BETA)
+}
+
+/// Stackless, zero-allocation fast winding-number evaluation with an explicit `beta`.
+priv fn winding_eval_beta(tree: WindingTree, q: space3d.Vec3, beta: f64) -> f64 {
+    if !q.finite() || tree.bvh.nodes.is_empty() { return 0.0 }
+    let b = winding_sanitize_beta(beta)
+    let n = tree.bvh.nodes.len()
+    let k: u64 = 0
+    let omega = 0.0
+    while k < n {
+        let bn = tree.bvh.nodes[k]
+        let wn = tree.nodes[k]
+        if wn.area <= 0.0 {
+            k = bn.skip.to_u64()
+            continue
+        }
+        if bn.is_leaf {
+            let t = tree.tris[bn.item.to_u64()]
+            omega += winding_tri_solid_angle(
+                tree.pos[t.a.to_u64()],
+                tree.pos[t.b.to_u64()],
+                tree.pos[t.c.to_u64()],
+                q,
+            )
+            k += 1
+            continue
+        }
+        let r = wn.center.sub(q)
+        let r2 = r.dot(r)
+        let thresh = b * wn.radius
+        if r2 > thresh * thresh && r2 > 0.0 {
+            let contrib = winding_far_field(wn, tree.moments, k, r, r2)
+            if std.f64.is_finite(contrib) { omega += contrib }
+            k = bn.skip.to_u64()
+        } else {
+            k += 1
+        }
+    }
+    omega * WINDING_INV_4PI
+}
+
+/// Stackless, zero-allocation fast winding-number evaluation using `tree.beta`.
+@inline
+priv fn winding_eval(tree: WindingTree, q: space3d.Vec3) -> f64 {
+    winding_eval_beta(tree, q, tree.beta)
+}
+
+/// True iff `q` is inside an outward-oriented (or open) mesh (`w >= 0.5`).
+@inline
+priv fn winding_is_inside(tree: WindingTree, q: space3d.Vec3) -> bool {
+    winding_eval(tree, q) >= WINDING_INSIDE_THRESHOLD
+}
+
+/// True iff `q` is inside according to `mode` (supports inward-wound and open meshes).
+@inline
+priv fn winding_is_inside_mode(tree: WindingTree, q: space3d.Vec3, mode: WindingMode) -> bool {
+    let w = winding_eval(tree, q)
+    match mode {
+        .Outward => w >= WINDING_INSIDE_THRESHOLD,
+        .Inward => w <= -WINDING_INSIDE_THRESHOLD,
+        .Either => std.f64.abs(w) >= WINDING_INSIDE_THRESHOLD,
+    }
+}
+
+/// True iff the mesh's net signed volume is negative (predominantly inward-wound).
+@inline
+priv fn winding_is_inward(tree: WindingTree) -> bool {
+    tree.signed_volume < 0.0
+}
+
+/// True iff `q` is inside, choosing `.Inward` when `tree.signed_volume < 0.0`.
+@inline
+priv fn winding_is_inside_auto(tree: WindingTree, q: space3d.Vec3) -> bool {
+    let mode: WindingMode = if tree.signed_volume < 0.0 { .Inward } else { .Outward }
+    winding_is_inside_mode(tree, q, mode)
+}
