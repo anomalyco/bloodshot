@@ -1,0 +1,375 @@
+/// Public deterministic CPU `HairWorld` API wrapping the implicit Cosserat
+/// discrete-elastic-rod groom solver, opt-in Van Wyk Eulerian volume coupling,
+/// analytic and deforming kinematic triangle-mesh colliders, `Groom3D` guide
+/// bridge, and `BSHAIR01` binary checkpoint codec.
+///
+/// All quantities use SI units in right-handed Y-up space (m, kg, s, N, rad).
+/// Every frame is deterministic in `f64`; `step`, `set_mesh_collider`,
+/// `set_roots_rigid`, and `write_groom` perform zero heap allocations once
+/// warm (and, when Eulerian volume coupling is active, once the grid capacity
+/// covers the active cell count).
+namespace bloodshot
+
+priv const HAIRWORLD_MIN_NORM_SQ: f64 = 1.0e-16
+priv const HAIRWORLD_DAMPING_S: f32 = 0.003
+priv const HAIRWORLD_CONTACT_GAP_M: f32 = 0.001
+
+/// Long-lived solver and environment configuration for `HairWorld` (64 bytes,
+/// `Copy`). Stored as `pub config` on `HairWorld` so callers can animate `wind`
+/// or `gravity` directly between steps. All Eulerian volume-coupling strengths
+/// default to `0.0` (disabled and bit-identical to standalone strands).
+@derive(Copy)
+pub struct HairConfig {
+    /// Body acceleration (m/s^2). Also used as the rest gravity for sag-free
+    /// `HairGroomSpec.hold` when `push_groom` is called.
+    pub gravity: V3 = V3 { x: 0.0, y: -9.81, z: 0.0 }
+    /// Ambient wind velocity (m/s).
+    pub wind: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Substeps per `HairWorld.step` call (clamped to `>= 1`).
+    pub substeps: u32 = 6u32
+    /// Maximum Newton rounds per strand per substep (clamped to `>= 1`).
+    pub iterations: u32 = 24u32
+    /// Extra clearance gap added to fibre radius for solid contacts (m).
+    pub contact_gap: f32 = 0.001
+    /// Multiplier on Van Wyk (1946) Eulerian fibre-mass pressure (`0.0` = off).
+    pub volume_scale: f32 = 0.0
+    /// Inter-strand Coulomb-like friction coefficient (`0.0` = off; `0.3` typical).
+    pub volume_friction: f32 = 0.0
+    /// Extra viscous velocity-coupling rate toward local mean hair speed (1/s).
+    pub volume_damping: f32 = 0.0
+    /// Cohesion / clumping acceleration scale (m/s^2; `0.0` = off; `2.0` typical).
+    pub cling: f32 = 0.0
+    /// Multiplier on air entrainment / wake sheltering (`0.0` = off; `1.0` full).
+    pub entrainment: f32 = 0.0
+    /// Explicit Eulerian volume cell size (m); `<= 0.0` derives it from root spacing.
+    pub cell_size: f32 = 0.0
+    /// Use per-segment rest occupancy captured by `HairWorld.calibrate_volume`.
+    pub use_calibrated_rest: bool = false
+}
+
+/// Declarative physical and styling descriptor for loading a `Groom3D` into
+/// `HairWorld` (52 bytes, `Copy`).
+@derive(Copy)
+pub struct HairGroomSpec {
+    /// Fibre cross-section and elastic moduli (for example `RodMaterial.human()`).
+    pub material: RodMaterial = RodMaterial {}
+    /// Kelvin-Voigt internal damping ratio (viscosity / stiffness, s).
+    pub damping_s: f32 = 0.003
+    /// Dimensionless multiplier on `material.drag` for Cox aerodynamic drag.
+    pub drag_scale: f32 = 1.0
+    /// Fraction in `[0, 1]` of gravity sag absorbed into rest curvature
+    /// (`0.0` = natural drape, `1.0` = sag-free styled hold).
+    pub hold: f32 = 0.0
+    /// Sag-free preload curvature cap in multiples of `1 / bending_length`.
+    pub hold_limit_scale: f32 = 3.0
+    /// Optional target-pose spring stiffness per unit mass (1/s^2).
+    pub stay: f32 = 0.0
+    /// Multiplier on each `Groom3D` guide's child `count` in the volume grid.
+    pub stands_for: f32 = 1.0
+}
+
+/// Deterministic multi-strand implicit Cosserat hair simulation world.
+pub struct HairWorld {
+    /// Live solver and environment configuration; mutate fields such as
+    /// `w.config.wind` between `step` calls to animate forces.
+    pub config: HairConfig
+    priv sim: HairGroomSim
+    priv mesh_update_buf: Vec<space3d.Vec3>
+}
+
+@inline
+priv fn HairWorld.v3_finite(v: V3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+@inline
+priv fn HairWorld.to_vec3(v: V3) -> space3d.Vec3 {
+    space3d.Vec3.new(v.x.to_f64(), v.y.to_f64(), v.z.to_f64())
+}
+
+@inline
+priv fn HairWorld.nonneg_f32(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) {
+        if v >= 0.0 { v } else { 0.0 }
+    } else {
+        fallback
+    }
+}
+
+priv fn HairWorld.sanitize_config(cfg: HairConfig) -> HairConfig {
+    let gravity = if HairWorld.v3_finite(cfg.gravity) { cfg.gravity } else { V3 { x: 0.0, y: -9.81, z: 0.0 } }
+    let wind = if HairWorld.v3_finite(cfg.wind) { cfg.wind } else { V3 { x: 0.0, y: 0.0, z: 0.0 } }
+    HairConfig {
+        gravity,
+        wind,
+        substeps: std.num.max<u32>(cfg.substeps, 1u32),
+        iterations: std.num.max<u32>(cfg.iterations, 1u32),
+        contact_gap: HairWorld.nonneg_f32(cfg.contact_gap, HAIRWORLD_CONTACT_GAP_M),
+        volume_scale: HairWorld.nonneg_f32(cfg.volume_scale, 0.0),
+        volume_friction: HairWorld.nonneg_f32(cfg.volume_friction, 0.0),
+        volume_damping: HairWorld.nonneg_f32(cfg.volume_damping, 0.0),
+        cling: HairWorld.nonneg_f32(cfg.cling, 0.0),
+        entrainment: HairWorld.nonneg_f32(cfg.entrainment, 0.0),
+        cell_size: HairWorld.nonneg_f32(cfg.cell_size, 0.0),
+        use_calibrated_rest: cfg.use_calibrated_rest,
+    }
+}
+
+priv fn HairWorld.volume_options(cfg: HairConfig) -> HairVolumeOptions {
+    let c = HairWorld.sanitize_config(cfg)
+    HairVolumeOptions {
+        pressure_scale: c.volume_scale.to_f64(),
+        friction: c.volume_friction.to_f64(),
+        cling: c.cling.to_f64(),
+        entrainment: c.entrainment.to_f64(),
+        damping_scale: c.volume_damping.to_f64(),
+        cell_size_m: c.cell_size.to_f64(),
+        use_calibrated_rest: c.use_calibrated_rest,
+    }
+}
+
+priv fn HairWorld.step_options(cfg: HairConfig) -> HairStepOptions {
+    let c = HairWorld.sanitize_config(cfg)
+    HairStepOptions {
+        substeps: c.substeps,
+        max_rounds: c.iterations,
+        contact_gap_m: c.contact_gap.to_f64(),
+        gravity: HairWorld.to_vec3(c.gravity),
+        wind: HairWorld.to_vec3(c.wind),
+        volume: HairWorld.volume_options(c),
+    }
+}
+
+@inline
+priv fn HairWorld.to_mesh_side(side: AvbdMeshSide) -> MeshColSide {
+    match side {
+        .Closed => .ClosedSigned,
+        .OneSided => .OneSided,
+        .TwoSided => .TwoSided,
+    }
+}
+
+@inline
+priv fn HairWorld.to_hair_quat(q: RigidQuat) -> HairQuat {
+    HairQuat { x: q.x.to_f64(), y: q.y.to_f64(), z: q.z.to_f64(), w: q.w.to_f64() }
+}
+
+priv fn HairWorld.convert_collider(collider: XpbdCollider) -> HairCollider fails { Error } {
+    if !HairWorld.v3_finite(collider.position) || !HairWorld.v3_finite(collider.linear_vel) {
+        fail err(ErrorKind.InvalidInput, "hair collider: non-finite position or velocity")
+    }
+    if !std.f32.is_finite(collider.friction) || collider.friction < 0.0 {
+        fail err(ErrorKind.InvalidInput, "hair collider: friction must be finite and >= 0")
+    }
+    let raw_q = HairWorld.to_hair_quat(collider.rotation)
+    if !hairquat_finite(raw_q) || !(hairquat_dot(raw_q, raw_q) > HAIRWORLD_MIN_NORM_SQ) {
+        fail err(ErrorKind.InvalidInput, "hair collider: invalid rotation quaternion")
+    }
+    let pos = HairWorld.to_vec3(collider.position)
+    let rot = hairquat_to_mat3(hairquat_unit(raw_q))
+    let base = match collider.shape {
+        .Sphere { radius } => {
+            if !std.f32.is_finite(radius) || !(radius > 0.0) {
+                fail err(ErrorKind.InvalidInput, "hair collider: sphere radius must be finite and > 0")
+            }
+            haircol_sphere(pos, radius.to_f64())
+        }
+        .Capsule { radius, half_height } => {
+            if !std.f32.is_finite(radius) || !(radius > 0.0) ||
+               !std.f32.is_finite(half_height) || half_height < 0.0 {
+                fail err(ErrorKind.InvalidInput, "hair collider: invalid capsule radius or half_height")
+            }
+            let axis = hairmat_mul_vec(rot, space3d.Vec3.new(0.0, 1.0, 0.0))
+            let hh = half_height.to_f64()
+            haircol_capsule(pos.sub(axis.scaled(hh)), pos.add(axis.scaled(hh)), radius.to_f64())
+        }
+        .Plane { normal, offset } => {
+            if !HairWorld.v3_finite(normal) || !std.f32.is_finite(offset) {
+                fail err(ErrorKind.InvalidInput, "hair collider: non-finite plane normal or offset")
+            }
+            let nl = HairWorld.to_vec3(normal)
+            let n2 = nl.dot(nl)
+            if !std.f64.is_finite(n2) || !(n2 > HAIRWORLD_MIN_NORM_SQ) {
+                fail err(ErrorKind.InvalidInput, "hair collider: zero-length plane normal")
+            }
+            let unit_local = nl.scaled(1.0 / std.f64.sqrt(n2))
+            let unit_world = hairmat_mul_vec(rot, unit_local)
+            let point = pos.add(unit_world.scaled(offset.to_f64()))
+            haircol_plane(point, unit_world)
+        }
+        .Box { .. } => {
+            fail err(ErrorKind.InvalidInput, "hair collider: Box is unsupported (use Sphere, Capsule, Plane, or push_mesh_collider)")
+        }
+        .Cylinder { .. } => {
+            fail err(ErrorKind.InvalidInput, "hair collider: Cylinder is unsupported (use Sphere, Capsule, Plane, or push_mesh_collider)")
+        }
+    }
+    let with_vel = haircol_with_velocity(base, HairWorld.to_vec3(collider.linear_vel))
+    haircol_with_friction(with_vel, collider.friction.to_f64())
+}
+
+/// Create an empty deterministic `HairWorld` with sanitized configuration.
+pub fn HairWorld.new(config: HairConfig) -> HairWorld {
+    HairWorld {
+        config: HairWorld.sanitize_config(config),
+        sim: groomsim_new(),
+        mesh_update_buf: [],
+    }
+}
+
+/// Append every guide in `groom` (from its shutter-open knots) as a simulated
+/// Cosserat strand, returning the index of the first appended strand for
+/// `HairWorld.write_groom`. Validates the entire guide tape before mutating `w`.
+/// Each guide's `count` scales `spec.stands_for` and its `taper` narrows the
+/// simulated fibre cross-section toward the tip.
+pub fn HairWorld.push_groom(
+    mut w: HairWorld,
+    groom: Groom3D,
+    spec: HairGroomSpec,
+) -> u32 fails { Error } {
+    let cur = w.sim.strands.len()
+    if cur > HAIRCODEC_MAX_STRANDS || groom.seeds.len() > HAIRCODEC_MAX_STRANDS - cur {
+        fail err(ErrorKind.InvalidInput, "hair world: strand limit exceeded")
+    }
+    let fibre = fibre_from_rod_material(spec.material)
+    fibre.damping_s = HairWorld.nonneg_f32(spec.damping_s, HAIRWORLD_DAMPING_S).to_f64()
+    let drag_scale = HairWorld.nonneg_f32(spec.drag_scale, 0.0).to_f64()
+    fibre.air_drag = fibre.air_drag * drag_scale
+    let clean_cfg = HairWorld.sanitize_config(w.config)
+    let base_spec = HairStrandSpec {
+        fibre,
+        hold: spec.hold.to_f64(),
+        hold_limit_scale: spec.hold_limit_scale.to_f64(),
+        stay_stiffness: spec.stay.to_f64(),
+        stands_for: spec.stands_for.to_f64(),
+        gravity_at_rest: HairWorld.to_vec3(clean_cfg.gravity),
+    }
+    let first = groomsim_load_groom3d(mut w.sim, groom, base_spec)?
+    first.to_u32()
+}
+
+/// Write deformed simulated guide poses starting at `first_strand` back into
+/// `groom` in place with zero heap allocations. Preserves all `Groom3D`
+/// metadata, guide headers, knot `v` coordinates, and elliptical `|side_n|` /
+/// `|side_b|` radii while re-orienting sections onto the simulated Cosserat
+/// frame. Shutter-close centers are extrapolated by `velocity * shutter_s`.
+pub fn HairWorld.write_groom(
+    w: HairWorld,
+    first_strand: u32,
+    shutter_s: f32,
+    mut groom: Groom3D,
+) fails { Error } {
+    groomsim_write_groom3d(w.sim, first_strand.to_u64(), shutter_s, mut groom)?
+}
+
+/// Append an analytic `Sphere`, `Capsule`, or `Plane` collider and return its
+/// slot ID. Rejects `Box`, `Cylinder`, and non-finite or degenerate parameters
+/// with `ErrorKind.InvalidInput`. `angular_vel`, `static_friction`, and
+/// `restitution` are unused by the implicit hair contact model.
+pub fn HairWorld.push_collider(mut w: HairWorld, collider: XpbdCollider) -> u32 fails { Error } {
+    if w.sim.colliders.len() >= HAIRCODEC_MAX_COLLIDERS {
+        fail err(ErrorKind.InvalidInput, "hair collider: collider limit exceeded")
+    }
+    let c = HairWorld.convert_collider(collider)?
+    groomsim_add_collider(mut w.sim, move c).to_u32()
+}
+
+/// Append a static or deforming kinematic triangle-mesh collider and return its
+/// slot ID. For `AvbdMeshSide.Closed`, pass a welded, outward-oriented closed
+/// mesh so angle-weighted pseudonormals are exact; vertices are never welded
+/// internally so `set_mesh_collider` matches `mesh.positions` 1-to-1.
+pub fn HairWorld.push_mesh_collider(
+    mut w: HairWorld,
+    mesh: Mesh3D,
+    spec: AvbdMeshColliderSpec,
+) -> u32 fails { Error } {
+    let id = groomsim_push_mesh_collider(
+        mut w.sim,
+        mesh,
+        spec.friction.to_f64(),
+        spec.margin.to_f64(),
+        HairWorld.to_mesh_side(spec.side),
+    )?
+    let nv = mesh.positions.len()
+    w.mesh_update_buf.clear()
+    if nv > 0 { w.mesh_update_buf.reserve(nv) }
+    id
+}
+
+/// Set the target end-of-step vertex positions for mesh collider `id`,
+/// interpolating linearly across substeps with surface velocity
+/// `(curr - prev) / dt`. Returns `false` and leaves state untouched on an
+/// invalid `id`, length mismatch, or non-finite coordinate. Zero heap
+/// allocations once the collider is registered (or decoded).
+pub fn HairWorld.set_mesh_collider(mut w: HairWorld, id: u32, positions: [V3]) -> bool {
+    let idx = id.to_u64()
+    if idx >= w.sim.mesh_colliders.len() { return false }
+    let nv = w.sim.mesh_colliders[idx].col.curr_pos.len()
+    if positions.len() != nv { return false }
+    for i in 0..nv {
+        if !HairWorld.v3_finite(positions[i]) { return false }
+    }
+    let buf = std.mem.replace(mut w.mesh_update_buf, [])
+    buf.clear()
+    for i in 0..nv { buf.push(HairWorld.to_vec3(positions[i])) }
+    let ok = groomsim_set_mesh_collider(mut w.sim, id, buf)
+    w.mesh_update_buf = move buf
+    ok
+}
+
+/// Move all strand roots rigidly from their rest roots around `pivot` at the
+/// end of the next `step`: `root = pivot + translation + rotation * (rest_root - pivot)`.
+/// Non-finite inputs or a zero-length `rotation` quaternion are ignored.
+pub fn HairWorld.set_roots_rigid(
+    mut w: HairWorld,
+    pivot: V3,
+    translation: V3,
+    rotation: RigidQuat,
+) {
+    let q = HairWorld.to_hair_quat(rotation)
+    if !hairquat_finite(q) || !(hairquat_dot(q, q) > HAIRWORLD_MIN_NORM_SQ) { return }
+    groomsim_set_roots_rigid(
+        mut w.sim,
+        HairWorld.to_vec3(pivot),
+        HairWorld.to_vec3(translation),
+        q,
+    )
+}
+
+/// Capture per-segment rest volume fraction from the current groom pose for use
+/// with `HairConfig.use_calibrated_rest` so styled hair does not puff outward
+/// under Van Wyk volume pressure on frame 0.
+pub fn HairWorld.calibrate_volume(mut w: HairWorld) {
+    let c = HairWorld.sanitize_config(w.config)
+    groomsim_calibrate_volume(mut w.sim, HairWorld.volume_options(c), c.contact_gap.to_f64())
+}
+
+/// Advance all strands by `dt` seconds. Non-finite or non-positive `dt` (or an
+/// empty world) is a safe no-op.
+pub fn HairWorld.step(mut w: HairWorld, dt: f32) {
+    let _ = groomsim_step(mut w.sim, dt.to_f64(), HairWorld.step_options(w.config))
+}
+
+/// Encode the complete deterministic simulation state (strands, SoA node state,
+/// sag-free rest curvatures, root poses, calibrated volume occupancy, and
+/// analytic and mesh colliders) as a versioned `BSHAIR01` binary payload.
+/// `w.config` is supplied again to `HairWorld.decode_state`.
+pub fn HairWorld.encode_state(w: HairWorld) -> Vec<u8> {
+    haircodec_encode(w.sim)
+}
+
+/// Decode and strictly validate a `BSHAIR01` checkpoint produced by
+/// `HairWorld.encode_state` for bit-exact resume, rebuilding strand scratch,
+/// mesh-collider BVHs, and reusable update scratch.
+pub fn HairWorld.decode_state(data: [u8], config: HairConfig) -> HairWorld fails { Error } {
+    let sim = haircodec_decode(data)?
+    let max_nv: u64 = 0
+    for i in 0..sim.mesh_colliders.len() {
+        max_nv = std.num.max<u64>(max_nv, sim.mesh_colliders[i].col.curr_pos.len())
+    }
+    HairWorld {
+        config: HairWorld.sanitize_config(config),
+        sim: move sim,
+        mesh_update_buf: Vec.with_capacity<space3d.Vec3>(max_nv),
+    }
+}
