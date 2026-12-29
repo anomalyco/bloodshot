@@ -196,3 +196,102 @@ test "bloodshot.gpu: rgb24, rgba64be straight alpha, and corrupt PNG-in-MOV samp
         assert (try { let v = VideoSource.open("$root/bad_iend.mov")?; v.close(); false } catch { Error { .. } => true })
     }
 }
+
+@derive(Copy)
+priv struct PngMovPatchRig { priv codes: [u8; 4] }
+
+impl Painter for PngMovPatchRig {
+    fn draw(rig: PngMovPatchRig, _sample: Sample, mut _stage: Stage, mut v: ui.View<PreviewMsg>) {
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            for i in 0u64..4u64 {
+                let c = rig.codes[i]; let tone = ui.Color.srgb(c, c, c, 1.0)
+                let _ = draw_panel(mut v, "p-$i", ui.Rect.new((i * 32u64).to_f32(), 0.0, 32.0, 16.0), PanelSpec { fill: tone })
+            }
+        }
+    }
+}
+
+priv fn pngmov_srgb_to_lin(v: f64) -> f64 {
+    if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+}
+
+priv fn pngmov_sample_deep(mov_path: str, png_path: str, w: u32, h: u32) -> Vec<u16>
+    needs { std.sys.Fs, ui.WindowHost, Host } fails { Error } {
+    let source = VideoSource.open(mov_path)?
+    defer source.close()
+    let rig = DeepVideoPlateRig {
+        plate: source.plate(), w_pt: w.to_f32(), h_pt: h.to_f32(),
+        in_layer: false, overlay: false, graded: false, alpha: 1.0, clip_w: 0.0,
+    }
+    let sc = make_video_ramp_scene(rig, w, h, BackingScale.OneX, true)
+    render_still(sc, sc.spec, 0u64, png_path)?
+    let bytes = try { std.sys.Fs.read(png_path)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to read '$png_path'")
+    }
+    decode_rgba16_png_samples(bytes.view_of(), w, h)?
+}
+
+test "bloodshot.gpu: deep rgb16.mov BT.709 round-trip preserves linear light and honors transfer tags" {
+    if std.os.target_os() != 1u8 { return }
+    let codes: [u8; 4] = [25u8, 118u8, 188u8, 243u8]
+    let got: [f64; 4] = [0.0; 4]; let want: [f64; 4] = [0.0; 4]
+    let mid_srgb = 0.0; let mid_untagged = 0.0; let mid_lin = 0.0; let skipped = false
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost, Host, TextHost } {
+        if !pngmov_has_ffmpeg() { skipped = true; return }
+        let (pid, nonce) = std.sys.Fs.temp_seed("video-png-mov-709")
+        let root = "target/video-png-mov-709-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 1. Render ungraded deep canvas patches (~0.01, 0.18, 0.50, 0.90 linear) to .rgb16.mov and re-import.
+        let w = 128u32; let h = 16u32
+        let spec = CanvasSpec {
+            width_px: EvenPx(w), height_px: EvenPx(h), fps: Fps(30u32), scale: BackingScale.OneX,
+            shutter_samples: SubSamples(1u8), shutter_deg: ShutterDeg(0u16), deep: true, ..CanvasSpec.hd1080p60()
+        }
+        let dur = frame_to_ns(4, spec.fps)
+        let src_scene = Scene<PngMovPatchRig> {
+            title: "PngMovPatch", spec, duration_ns: dur,
+            rig: PngMovPatchRig { codes }, tl: CompiledTimeline.empty(dur), audio: [],
+        }
+        let mov = "$root/patches.rgb16.mov"
+        let .Ok(req) = parse_request([
+            "--render", mov.clone(), "--backend", "ffmpeg", "--no-audio", "--loop", "--from", "f0", "--to", "f2",
+        ]) else { fail err(ErrorKind.Verify, "failed to parse render request") }
+        assert run_scene_cli(src_scene, move req) == 0u8
+        let smp = pngmov_sample_deep(mov, "$root/rt.png", w, h)?
+        for i in 0u64..4u64 {
+            want[i] = pngmov_srgb_to_lin(codes[i].to_f64() / 255.0)
+            got[i] = pngmov_srgb_to_lin(smp[(8u64 * w.to_u64() + i * 32u64 + 16u64) * 4u64].to_f64() / 65535.0)
+        }
+
+        // 2. sRGB-tagged, untagged, and linear-tagged 16-bit plates stay unchanged.
+        let raw_mid: Vec<u8> = Vec.with_capacity(16u64 * 16u64 * 6u64)
+        for _ in 0u64..(16u64 * 16u64 * 3u64) { raw_mid.push(0x80u8); raw_mid.push(0x00u8) }
+        let raw_path = "$root/mid.rgb48be"
+        std.sys.Fs.write(raw_path, raw_mid)?
+        pngmov_encode(raw_path, "rgb48be", "16x16", "$root/untagged.mov")?
+        for (name, trc) in [("srgb", "iec61966-2-1"), ("linear", "linear")] {
+            assert run_ffmpeg_ok([
+                "-nostdin", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb48be",
+                "-s", "16x16", "-r", "30", "-i", raw_path.clone(),
+                "-vf", "format=rgb48be,setparams=range=pc:color_primaries=bt709:color_trc=$trc:colorspace=gbr",
+                "-c:v", "png", "-pix_fmt", "rgb48be", "-color_range", "pc",
+                "-color_primaries", "bt709", "-color_trc", trc.clone(), "-colorspace", "rgb",
+                "-movflags", "+write_colr", "$root/$name.mov",
+            ])?
+        }
+        let c = (8u64 * 16u64 + 8u64) * 4u64
+        mid_untagged = pngmov_srgb_to_lin(pngmov_sample_deep("$root/untagged.mov", "$root/u.png", 16u32, 16u32)?[c].to_f64() / 65535.0)
+        mid_srgb = pngmov_srgb_to_lin(pngmov_sample_deep("$root/srgb.mov", "$root/s.png", 16u32, 16u32)?[c].to_f64() / 65535.0)
+        mid_lin = pngmov_srgb_to_lin(pngmov_sample_deep("$root/linear.mov", "$root/l.png", 16u32, 16u32)?[c].to_f64() / 65535.0)
+    }
+    if skipped { return }
+    provide { std.sys.SystemStdio } {
+        std.sys.Stdio.eprintln("video_png_mov_709: p0=${got[0]}/${want[0]} p1=${got[1]}/${want[1]} p2=${got[2]}/${want[2]} p3=${got[3]}/${want[3]} srgb=$mid_srgb untagged=$mid_untagged lin=$mid_lin")
+    }
+    for i in 0u64..4u64 { assert (got[i] - want[i]).abs() < 0.001 }
+    let want_srgb = pngmov_srgb_to_lin(32768.0 / 65535.0)
+    assert (mid_srgb - want_srgb).abs() < 0.001 && (mid_untagged - want_srgb).abs() < 0.001
+    assert (mid_lin - 32768.0 / 65535.0).abs() < 0.001
+}

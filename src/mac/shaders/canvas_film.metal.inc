@@ -89,16 +89,25 @@ kernel void film_444(texture2d<float, access::read> src [[texture(0)]],
     dst.write(float4(c.a, code), p);
 }
 
+// Exact inverse of film_to_709 (matching linear_camera.metal.inc).
+inline float3 film_from_709(float3 v) {
+    return select(powr((v + 0.099296827f) / 1.099296827f, float3(1.0f / 0.45f)),
+                  v / 4.5f, v < 0.081242858f);
+}
+
 // Converts a decoded 16-bit RGBA16Unorm video frame (64RGBALE) into linear,
 // premultiplied RGBA16Float. Bit 0 of `flags`: already premultiplied;
-// bit 1: source RGB is already linear (skip IEC 61966-2-1 sRGB EOTF);
-// bit 2: source carries an alpha channel (otherwise force alpha = 1).
+// bit 1: source RGB is already linear (skip EOTF);
+// bit 2: source carries an alpha channel (otherwise force alpha = 1);
+// bit 3: source RGB uses the Rec.709 OETF (otherwise IEC 61966-2-1 sRGB).
 kernel void film_linearize(texture2d<float, access::read> src [[texture(0)]],
                            texture2d<float, access::write> dst [[texture(1)]],
                            constant uint &flags [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
     float4 c = src.read(p);
     float a = (flags & 4u) != 0u ? saturate(c.a) : 1.0f;
-    float3 rgb = (flags & 2u) != 0u ? c.rgb : sf_to_lin(saturate(c.rgb));
+    float3 rgb = (flags & 2u) != 0u ? c.rgb
+               : (flags & 8u) != 0u ? film_from_709(saturate(c.rgb))
+                                    : sf_to_lin(saturate(c.rgb));
     if ((flags & 1u) == 0u) rgb *= a;
     dst.write(float4(rgb, a), p);
 }

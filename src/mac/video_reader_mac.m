@@ -608,9 +608,14 @@ static bool video_bind_deep(BsVideoReader *r, CVPixelBufferRef pixels, uint32_t 
     if (r->has_alpha) lin_flags |= BS_FILM_VIDEO_ALPHA;
     if (flags & UI_EXT_PREMULTIPLIED) lin_flags |= BS_FILM_VIDEO_PREMUL;
     CFTypeRef tf = CVBufferCopyAttachment(pixels, kCVImageBufferTransferFunctionKey, NULL);
+    CFTypeRef fmt_tf = (!tf && r->format)
+        ? CMFormatDescriptionGetExtension(r->format, kCMFormatDescriptionExtension_TransferFunction) : NULL;
     bool linear = tf ? CFEqual(tf, kCVImageBufferTransferFunction_Linear) : r->linear_transfer;
+    bool bt709 = tf ? CFEqual(tf, kCVImageBufferTransferFunction_ITU_R_709_2)
+                    : (fmt_tf && CFEqual(fmt_tf, kCMFormatDescriptionTransferFunction_ITU_R_709_2));
     if (tf) CFRelease(tf);
     if (linear) lin_flags |= BS_FILM_VIDEO_LINEAR;
+    else if (bt709) lin_flags |= BS_FILM_VIDEO_BT709;
     id<MTLTexture> tex = r->deep_tex;
     if (!tex || r->deep_index != index || r->deep_orientation != orientation || r->deep_flags != lin_flags) {
         char err[BS_ERR_CAP] = {0};
