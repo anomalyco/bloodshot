@@ -288,7 +288,9 @@ BLOODSHOT_EXPORT uint64_t bloodshot_av_open_with_bitrate(
     uint64_t audio_len
 ) {
     bs_av_set_error("");
-    const bool raw_capture = (codec_id == BS_AV_CAPTURE_RGB48 || codec_id == BS_AV_CAPTURE_YUV420P);
+    const bool raw_capture = (codec_id == BS_AV_CAPTURE_RGB48 ||
+                              codec_id == (BS_AV_CAPTURE_RGB48 | BS_AV_CODEC_DEEP) ||
+                              codec_id == BS_AV_CAPTURE_YUV420P);
     if (raw_capture && !path_len && !audio_len && !transparent && !video_bitrate_kbps) {
         if (!fps || width > 16384 || height > 16384) return 0;
         return bs_raw_capture_open(codec_id, (uint32_t)width, (uint32_t)height);

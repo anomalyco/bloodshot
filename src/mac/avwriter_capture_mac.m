@@ -31,6 +31,7 @@ typedef struct {
     id<MTLBuffer> pixels;
     size_t stride;
     bool captured;
+    bool deep;
 } RgbCapture;
 static RgbCapture rgb_slots[RGB_SLOTS];
 
@@ -73,7 +74,7 @@ static bool rgb_alloc(RgbCapture *c, uint32_t w, uint32_t h) {
     return c->signal != nil;
 }
 
-uint64_t bs_rgb16_open(uint32_t w, uint32_t h) {
+static uint64_t bs_rgb16_open(uint32_t w, uint32_t h, bool deep) {
     if (!w || !h || (w == 1 && h == 1) || w > 16384 || h > 16384 || (w > 16384/3 && h > 16384/3)) return 0;
     uint64_t handle = 0;
     pthread_mutex_lock(&bs_cv_mu);
@@ -82,6 +83,7 @@ uint64_t bs_rgb16_open(uint32_t w, uint32_t h) {
             RgbCapture *c = &rgb_slots[i];
             if (c->pixels) continue;
             if (rgb_alloc(c,w,h)) {
+                c->deep = deep;
                 c->generation = bs_handle_next_gen(c->generation);
                 handle = bs_handle_make(RGB_BASE+i,c->generation);
             } else *c = (RgbCapture){ .generation = c->generation };
@@ -102,7 +104,8 @@ bool bs_rgb16_close(uint64_t handle) {
 }
 
 uint64_t bs_raw_capture_open(uint64_t codec_id, uint32_t w, uint32_t h) {
-    if (codec_id == BS_AV_CAPTURE_RGB48) return bs_rgb16_open(w, h);
+    if (codec_id == BS_AV_CAPTURE_RGB48 || codec_id == (BS_AV_CAPTURE_RGB48 | BS_AV_CODEC_DEEP))
+        return bs_rgb16_open(w, h, (codec_id & BS_AV_CODEC_DEEP) != 0uLL);
     if (codec_id == BS_AV_CAPTURE_YUV420P) return bs_yuv420_open(w, h);
     return 0;
 }
@@ -134,6 +137,11 @@ static void rgb_bytes(const uint8_t *bgra, uint8_t *dst, size_t count) {
 static bool rgb_resolve(RgbCapture *c, const BsCanvas *cv) {
     const uint32_t w = (uint32_t)c->ui.width, h = (uint32_t)c->ui.height;
     if (cv->av.dst != c->ui || w != cv->width || h != cv->height) return false;
+    if (c->deep) {
+        // The float canvas already encoded linear light straight into c->signal (film_rgb48).
+        const bool emits = !cv->blur_on || (cv->blur_flags & BS_BLUR_LAST) != 0u;
+        return cv->deep && emits && cv->tails_done && cv->av.output == BS_OUT_RGB48 && cv->av.signal == c->signal;
+    }
     // Recover the original inputs, never the 8-bit display resolve. With
     // a shutter, both scene and title integral already live in HDR textures.
     id<MTLTexture> src = c->srgb, ink = nil;
@@ -183,7 +191,9 @@ static bool rgb_receipt(uint64_t handle, const uint8_t *bgra, uint64_t length,
     const size_t count = c ? c->ui.width*c->ui.height : 0;
     const bool payload = capacity == 64 + count*6;
     bool ok = false;
-    if (payload && count && bgra && length >= 4*count) {
+    if (c && c->deep && bgra && length > 0) {
+        bs_av_set_error("this encoder takes only frames from the float canvas");
+    } else if (payload && count && bgra && length >= 4*count) {
         rgb_bytes(bgra,out+64,count);
         ok = CC_SHA256(out+64,(CC_LONG)(6*count),digest) != NULL;
     } else if (c && c->captured && (capacity == 64 || payload)) {
@@ -223,6 +233,7 @@ static BsAvLayout av_layout(BsOutput output) {
             2u,
         };
     case BS_OUT_444_16: return (BsAvLayout){ kCVPixelFormatType_4444AYpCbCr16, { MTLPixelFormatRGBA16Unorm }, 8u };
+    case BS_OUT_RGB48:
     case BS_OUT_BGRA8: break;
     }
     return (BsAvLayout){ kCVPixelFormatType_32BGRA, { MTLPixelFormatBGRA8Unorm }, 4u };
@@ -264,6 +275,10 @@ bool bs_av_stage_target(uint64_t av_handle, BsAvTarget *target, char *err_buf, s
     if (rgb) {
         rgb->captured = false;
         target->dst = rgb->ui;
+        if (rgb->deep) {
+            target->output = BS_OUT_RGB48;
+            target->signal = rgb->signal;
+        }
         return true;
     }
     BsAvWriter *s = bs_av_slot_acquire(av_handle);

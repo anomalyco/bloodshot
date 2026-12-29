@@ -229,6 +229,7 @@ typedef struct {
 // Where a finished frame goes: planes over the encoder's own memory, in the layout it takes.
 typedef struct {
     id<MTLTexture> dst, chroma;    // chroma only for a two-plane layout
+    id<MTLTexture> signal;         // interleaved R16Unorm RGB48LE target for BS_OUT_RGB48
     id<MTLBuffer> yuv_buf;         // tightly packed planar YUV420P for the FFmpeg pipe
     uint32_t yuv_w, yuv_h, yuv_frame;
     BsOutput output;

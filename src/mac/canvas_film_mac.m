@@ -15,14 +15,14 @@
 // Past this line only a BLOODSHOT_EXPORT function is visible outside the linked image (err_shared.h).
 #pragma GCC visibility push(hidden)
 
-enum { FILM_LOAD, FILM_SUM, FILM_BGRA, FILM_420, FILM_444, FILM_KERNELS };
+enum { FILM_LOAD, FILM_SUM, FILM_BGRA, FILM_420, FILM_444, FILM_RGB48, FILM_KERNELS };
 
 // Serialized by the canvas lock.
 static id<MTLComputePipelineState> film_pipeline(unsigned kernel, char *err, size_t cap) {
     static const char k_msl[] = {
 #embed "shaders/canvas_film.metal.inc"
     };
-    static NSString *const names[FILM_KERNELS] = { @"film_load", @"film_sum", @"film_bgra", @"film_420", @"film_444" };
+    static NSString *const names[FILM_KERNELS] = { @"film_load", @"film_sum", @"film_bgra", @"film_420", @"film_444", @"film_rgb48" };
     static id<MTLComputePipelineState> pipes[FILM_KERNELS];
     static NSString *source;
     if (!source) source = [bs_metal_msl_common() stringByAppendingString:bs_embed_msl(k_msl, sizeof(k_msl))];
@@ -112,6 +112,12 @@ static bool film_output(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> sr
         const uint32_t straight = av->straight_alpha;
         return film_pass(cb, FILM_444, src, av->dst, nil, &straight, sizeof(straight), w, h, err, cap);
     }
+    case BS_OUT_RGB48:
+        if (!av->signal) {
+            bs_err_set(err, cap, "missing RGB48 signal texture for the float canvas");
+            return false;
+        }
+        return film_pass(cb, FILM_RGB48, src, av->signal, nil, NULL, 0u, w, h, err, cap);
     case BS_OUT_BGRA8: break;
     }
     // A child composition is laid on its parent as premultiplied ink. Any other reader may divide

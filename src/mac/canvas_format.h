@@ -21,6 +21,7 @@ typedef enum {
     BS_OUT_420_8,   // 8-bit video-range Y'CbCr 4:2:0 in two planes, for H.264
     BS_OUT_420_10,  // the same at 10 bits, in the high bits of 16, for HEVC Main10
     BS_OUT_444_16,  // 16-bit video-range A Y' Cb Cr, for ProRes 4444
+    BS_OUT_RGB48,   // 16-bit full-range Rec.709 RGB in R16Unorm, for FFmpeg
 } BsOutput;
 
 static inline MTLPixelFormat bs_canvas_format(BsCanvasRole role) {
