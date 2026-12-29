@@ -191,7 +191,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
             // The forward pass owns E→opaque→glass→tagged spot.
             if(receiver && caustic && inside==none &&
                ((m.finish.w==5. && m.lamp.z>0. && cam.reuse.z>0.) ||
-                (hasGlass && cam.quality.z>0. && cam.history.y==0. && cam.limits.x>0. &&
+                (hasGlass && lambda==0. && cam.quality.z>0. && cam.history.y==0. && cam.limits.x>0. &&
                  cam.reuse.z==0. && cam.quality.y>=4.))) {break;}
             var k=1.;
             if(pdf>0. && m.finish.w>0. && m.finish.w!=4.) {
@@ -199,7 +199,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 k=balance(pdf,panelPdf(hit.id,lr.d,hit.t+lastDist)*portalDensity(m,lr,hit.t+lastDist));
             }
             if(hasStar && m.finish.w==4.) {
-                let omega=tau*cap(m,m.offset.xyz-r.o);
+                let omega=tau*cap(m,m.offset.xyz-(r.o-r.d*lastDist));
                 if(pdf>0.) {k=balance(pdf,(1.-cam.envP)*m.ny.w/max(1.e-20,omega));}
                 if(depth==0u) {k*=m.base.x;}
                 let ct=coronaT(m,r,hit.t,hash32(n.seed+n.sample*53u+key)+4u);
@@ -228,7 +228,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
         if(depth>0u) {frame=basis(r.d);}
         var s=surface(hit,r,time,width,frame,depth==0u && mask==1u,depth<2u);
         if(hasGlass && m.medium.w>1. && m.media.w==0. && !s.front && media.n>0u && media.id[media.n-1u]!=hit.id) {
-            inside=mediumStep(&media,hit.id,false);
+            inside=mediumStep(&media,hit.id,false); if(pdf>0.) {lastDist+=hit.t;}
             if(thinCross<16u) {thinCross++;maxDepth++;}
             r=Ray(surfOffset(s,-s.geometric),r.d);
             continue;

@@ -187,7 +187,7 @@ static inline __attribute__((always_inline)) V path(
         ratio=mis(pdf,pt_light_pdf(w,o,lr,last_dist>0.f ? h.t+last_dist : h.t,last_lt_pos,last_lt_n));
       }
       if (m->finish.w==4) {
-        float omega=TAU*cap_height(m,m->origin.xyz-r.o);
+        float omega=TAU*cap_height(m,m->origin.xyz-(r.o-r.d*last_dist));
         if (pdf>0) ratio=mis(pdf,(1-w->env_p)*o->pmf/hi(1.e-20f,omega));
         if (!depth) ratio*=m->base.x;
         float ct=pt_coronal_T(m,r,h.t,hash32(n.seed+n.sample*53+key)+4);
