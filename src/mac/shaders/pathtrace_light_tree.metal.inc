@@ -1,5 +1,5 @@
 // Clean-room SAOH binary light-tree traversal (Conty Estevez & Kulla, HPG 2018).
-// Mirrors src/gpu/light_tree.h; bound via MapBank.lightTree (id 4270).
+// Mirrors src/gpu/light_tree.h; bound via MapBank.lightTree (id 4318).
 constant uint kLightTreeTwoSided = 1u << 0;
 constant uint kLightTreeOmni = 1u << 1;
 

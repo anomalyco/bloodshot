@@ -20,10 +20,10 @@ enum {
     FirstPlumeLut=FirstPlumeTex+PlumeTexSlots,
     LightTreeSlot=FirstPlumeLut+BS_PLUME_MAX,
 };
-static_assert(LightTreeSlot == 4270, "MapBank.lightTree id");
+static_assert(LightTreeSlot == 4318, "MapBank.lightTree id");
 // Append the per-volume buffers after the existing map layout.
 enum { FirstVolumeBounds=LightTreeSlot+1 };
-static_assert(FirstVolumeBounds == 4271, "MapBank.volumeBounds id");
+static_assert(FirstVolumeBounds == 4319, "MapBank.volumeBounds id");
 static const size_t kMaxPendingBytes = 128u << 20;
 static NSData *source;
 static uint64_t mapsGen;

@@ -10,7 +10,7 @@
 static id<MTLBuffer> g_plumeTableBuf, g_plumeEmbersBuf;
 
 typedef struct {
-    id<MTLTexture> hot, soot, sootDir, maj, r5Ord, r5Lut;
+    id<MTLTexture> hot, soot, sootDir, maj, r5Ord, r5Lut, rest36[4];
     id<MTLBuffer> embers;
     simd_float3 center, extent, activeCenter, activeExtent;
     float feather;
@@ -115,14 +115,26 @@ static bool distill_one(BsTrace *frame,const BsObject *source,NSUInteger srcIdx,
         return false;
     }
     // Coupled/D3 plumes store exhaust, steam-box and light counts in `micro` and
-    // skip allocating fluid scratch grids, so never enable ae36 micro-rest capture
-    // on coupled/impact plumes (or when multiple plumes share scratch).
-    const unsigned need36 = BsPlumeFlowMap | BsPlumeWorleyCauli | BsPlumeScaleInvariant;
-    if (sourceCount==1u && !coupled && !impact && rmode==2 && (sflags & need36)==need36 && curlDetail>0.55f) {
-        bs_plume_capture_steam_scratch(frame->steam);
+    // skip allocating fluid scratch grids, so never enable ae36 on coupled/impact
+    // plumes. Single-plume aliases shared scratch; multi-plume retains pooled
+    // per-slot coarse RGBA16F rest maps so subsequent solves cannot overwrite them.
+    bool want36=bs_plume_wants_ae36(sflags,rmode,coupled,curlDetail);
+    if (want36) {
+        if (sourceCount==1u) {
+            bs_plume_release_rest36(sl);
+            bs_plume_capture_steam_scratch(frame->steam);
+        } else {
+            bool sameEnd=fmaxf(0.f,age)==fmaxf(0.f,age+shutter);
+            if (!bs_plume_acquire_rest36(sl,bs_plume_cell_count(&box),sameEnd,frame->steam,err,cap)) {
+                bs_plume_slot_forget(slotIdx);
+                return false;
+            }
+        }
         sl->aetherUni.micro=simd_make_float4(fmaxf(0.f,age)/box.grid.w,
             fmaxf(0.f,age+shutter)/box.grid.w, fmaxf(box.tip.w,4.f*box.span.y/box.grid.y),
             (float)((unsigned)box.chemistry.w % 257u)*.137f);
+    } else {
+        bs_plume_release_rest36(sl);
     }
     if (!bs_plume_expose(frame,sl,pi==0u,vertices,indices,box,age,shutter,err,cap)) {
         bs_plume_slot_forget(slotIdx);
@@ -158,6 +170,8 @@ static bool distill_one(BsTrace *frame,const BsObject *source,NSUInteger srcIdx,
             id<MTLTexture> rOrd=nil, rLut=nil;
             bs_aether_r5_get_textures(&rOrd,&rLut);
             out->r5Ord=rOrd; out->r5Lut=rLut;
+        } else if (sourceCount>1u && want36 && sl->aetherUni.micro.z>0.f && frame->steam[4]) {
+            for (int k=0;k<4;++k) out->rest36[k]=frame->steam[k];
         }
         sl->aetherUni.mode.w=mm;
         out->uni=sl->aetherUni;
@@ -221,6 +235,13 @@ static bool publish_multi_plumes(const BsPlumeResult *res,uint32_t count,char *e
         if (r->sootDir) { tex3d[b+BsPlumeTexSootDir]=r->sootDir; flags|=BsPlumeFlagSootDir; }
         if (r->maj)     { tex3d[b+BsPlumeTexMaj]=r->maj;         flags|=BsPlumeFlagMaj; }
         if (r->r5Ord)   { tex3d[b+BsPlumeTexR5Ord]=r->r5Ord;     flags|=BsPlumeFlagR5Ord; }
+        else if (r->rest36[0] && r->rest36[1] && r->rest36[2] && r->rest36[3]) {
+            tex3d[b+BsPlumeTexAe36Ao]=r->rest36[0];
+            tex3d[b+BsPlumeTexAe36Bo]=r->rest36[1];
+            tex3d[b+BsPlumeTexAe36Ac]=r->rest36[2];
+            tex3d[b+BsPlumeTexAe36Bc]=r->rest36[3];
+            flags|=BsPlumeFlagAe36;
+        }
         if (r->r5Lut)   { lut1d[i]=r->r5Lut;                     flags|=BsPlumeFlagR5Lut; }
         if (r->hasEmbers && r->embers && r->emberCount>0) {
             flags|=BsPlumeFlagEmbers; eOff=off; eCnt=r->emberCount; off+=eCnt;
@@ -233,6 +254,7 @@ static bool publish_multi_plumes(const BsPlumeResult *res,uint32_t count,char *e
             .meta=simd_make_uint4(flags,eOff,eCnt,0),
             .activeCenter=simd_make_float4(r->activeCenter,r->nonempty ? 1.f : 0.f),
             .activeExtent=simd_make_float4(r->activeExtent,0.f),
+            .micro=r->uni.micro,
         };
     }
     bs_maps_set_plumes(g_plumeTableBuf,packedEmbers,count,tex3d,lut1d);
@@ -314,9 +336,10 @@ bool bs_trace_distill(BsTrace *frame,id<MTLBuffer> vertices,id<MTLBuffer> indice
         float resP=sources[pi]->detail.x;
         float sc=resP/simd_reduce_max(span);
         simd_float3 g=simd_make_float3(cells(span.x,sc),cells(span.y,sc),cells(span.z,sc));
-        uint64_t b=plume_vram_bytes(g,sflags[pi],BsPlumeAnchors);
+        bool retain36=(sourceCount>1u) && bs_plume_wants_ae36(sflags[pi],rmodes[pi],coupled[pi],sources[pi]->scatter.z);
+        uint64_t b=plume_vram_bytes(g,sflags[pi],BsPlumeAnchors,retain36);
         totalBytes=(b>UINT64_MAX-totalBytes) ? UINT64_MAX : (totalBytes+b);
-        if (resP>320.f || coupled[pi]) checkDense=true;
+        if (resP>176.f || sourceCount>1u || coupled[pi]) checkDense=true;
     }
     if (checkDense && !dense_safe(totalBytes,err,cap)) return false;
     if (!bs_plume_ready(err,cap)) return false;
@@ -371,8 +394,9 @@ void bs_fire_bind(id<MTLComputeCommandEncoder> ce,const BsTrace *frame) {
     bool fields=(!coupled && frame->plumeCount==1u && frame->aether.micro.z>0) ||
                 (coupled && rmode>=3u);
     bool fluxOnly=(!coupled && frame->plumeCount==1u && rmode==2u);
+    bool lutOnly=(!coupled && frame->plumeCount>1u && frame->steam[4]!=nil);
     for (NSUInteger k=0;k<6;++k)
-        [ce setTexture:(fields || (k==5 && fluxOnly)) ? frame->steam[k] : nil atIndex:22+k];
+        [ce setTexture:(fields || (k==5 && fluxOnly) || (k==4 && lutOnly)) ? frame->steam[k] : nil atIndex:22+k];
     if (frame->plume) {
         [ce setTexture:frame->soot atIndex:11];
         [ce setTexture:frame->plume atIndex:12];

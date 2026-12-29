@@ -11,7 +11,7 @@ static const float bs_plume_vent_drag = .216f;
 
 typedef struct { id<MTLTexture> flow, gas, skin, restA, restB, ash; } BsPlumeState;
 typedef struct {
-    id<MTLTexture> shape, meshVel, volume, scatter;
+    id<MTLTexture> shape, meshVel, volume, scatter, rest36[4];
     BsMovingObbSet moving;
     id<MTLBuffer> lights;
     NSData *identity;
@@ -34,6 +34,9 @@ MTLSize bs_plume_cell_count(const BsFireBox *s);
 bool bs_plume_ensure_scratch(MTLSize n, char *err, size_t cap);
 bool bs_plume_storage(BsPlumeSlot *sl, const BsFireBox *s, char *err, size_t cap);
 void bs_plume_capture_steam_scratch(id<MTLTexture> __strong out[6]);
+void bs_plume_release_rest36(BsPlumeSlot *sl);
+bool bs_plume_acquire_rest36(BsPlumeSlot *sl, MTLSize n, bool sameEndpoint,
+                             id<MTLTexture> __strong out[6], char *err, size_t cap);
 bool bs_plume_expose(BsTrace *frame, BsPlumeSlot *sl, bool updateLeaves,
                      id<MTLBuffer> vertices, id<MTLBuffer> indices,
                      BsFireBox box, float age, float shutter, char *err, size_t cap);

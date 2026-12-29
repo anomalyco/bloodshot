@@ -649,6 +649,9 @@ bool bs_aether_shade(id<MTLCommandBuffer> cb, const BsAetherShadeSpec *sp, char 
                 .pass = Ae36Prefilter, .w = w, .h = h, .d = d,
                 .texList = @[sp->scatter, sl->outDir, sl->maj, g_ae.shL0, g_ae.shDir],
             }, err, cap)) return false;
+        if (sp->copyPrefilter &&
+            (!ae_copy3(cb, g_ae.shL0, sp->scatter, err, cap) ||
+             !ae_copy3(cb, g_ae.shDir, sl->outDir, err, cap))) return false;
         frame->soot = g_ae.shL0;
         frame->sootDir = g_ae.shDir;
     }

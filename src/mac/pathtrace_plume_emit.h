@@ -136,13 +136,20 @@ static bool add_exclude_box(BsAetherUni *u,const BsObject *o,char *err,size_t ca
 // Fine shutter texture alone costs 128 B per simulation cell. Budget both
 // states, scratch, maps, multigrid levels and possible seek checkpoints
 // before allocating any one of them. The longest edge rounds up to four.
-static uint64_t plume_vram_bytes(simd_float3 grid,unsigned flags,unsigned anchors) {
+static inline bool bs_plume_wants_ae36(unsigned sflags,unsigned rmode,bool coupled,float curlDetail) {
+    const unsigned need36=BsPlumeFlowMap|BsPlumeWorleyCauli|BsPlumeScaleInvariant;
+    return !coupled && !(sflags&BsPlumeImpact) && rmode==2u && (sflags&need36)==need36 && curlDetail>0.55f;
+}
+
+static uint64_t plume_vram_bytes(simd_float3 grid,unsigned flags,unsigned anchors,bool retainAe36) {
     uint64_t count=(uint64_t)grid.x*(uint64_t)grid.y*(uint64_t)grid.z;
     bool checkpoints=!(flags&BsPlumeCoupled) || simd_reduce_max(grid)<=176.f;
     uint64_t perCell=((flags&BsPlumeFlowMap) || !checkpoints) ? 576u : (420u+anchors*48u);
     // Refined pair 128 B, shape + skin + receivers 40 B, majorants,
     // four directional orders, fluence and multigrid scratch.
     if ((flags&BsPlumeImpact) && !(flags&(BsPlumeFlowMap|BsPlumeScaleInvariant))) perCell=304u;
+    // Multi-plume ae36 retains up to four coarse RGBA16F rest maps (32 B/cell).
+    if (retainAe36) perCell+=32u;
     return (count>UINT64_MAX/perCell) ? UINT64_MAX : count*perCell;
 }
 

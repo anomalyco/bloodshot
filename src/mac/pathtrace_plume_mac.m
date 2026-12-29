@@ -91,6 +91,7 @@ void bs_plume_slot_forget(unsigned idx) {
     sl->solved=-1;
     sl->holdTick=-1;
     sl->hold[0]=(State){0}; sl->hold[1]=(State){0};
+    bs_plume_release_rest36(sl);
     for (int i=0;i<Anchors;++i) sl->keyTick[i]=-1;
     bs_aether_forget_slot(idx);
 }
@@ -104,6 +105,7 @@ void bs_fire_forget(void) {
         g_slots[s].solved=-1;
         g_slots[s].holdTick=-1;
         g_slots[s].hold[0]=(State){0}; g_slots[s].hold[1]=(State){0};
+        for (int k=0;k<4;++k) g_slots[s].rest36[k]=nil;
         g_slots[s].usedThisFrame=false;
         for (int i=0;i<Anchors;++i) g_slots[s].keyTick[i]=-1;
     }
@@ -180,6 +182,37 @@ MTLSize bs_plume_cell_count(const BsFireBox *s) {
 static bool scratch_image(id<MTLTexture> __strong *out,MTLSize n,MTLPixelFormat format) {
     return bs_tex3_pool_acquire(&g_plumePool,out,n.width,n.height,n.depth,format,1u,
                                 MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite);
+}
+
+void bs_plume_release_rest36(BsPlumeSlot *sl) {
+    for (int k=0;k<4;++k) {
+        if (!sl->rest36[k]) continue;
+        id<MTLTexture> t=sl->rest36[k];
+        sl->rest36[k]=nil;
+        bs_tex3_pool_park(&g_plumePool,t);
+    }
+}
+
+bool bs_plume_acquire_rest36(BsPlumeSlot *sl,MTLSize n,bool sameEndpoint,
+                             id<MTLTexture> __strong out[6],char *err,size_t cap) {
+    int need=sameEndpoint ? 2 : 4;
+    for (int k=need;k<4;++k) {
+        if (!sl->rest36[k]) continue;
+        id<MTLTexture> t=sl->rest36[k];
+        sl->rest36[k]=nil;
+        bs_tex3_pool_park(&g_plumePool,t);
+    }
+    for (int k=0;k<need;++k) {
+        if (!scratch_image(&sl->rest36[k],n,MTLPixelFormatRGBA16Float)) {
+            bs_plume_release_rest36(sl);
+            bs_err_set(err,cap,"Scene3D multi-plume ae36 rest-map allocation failed");
+            return false;
+        }
+    }
+    out[0]=sl->rest36[0]; out[1]=sl->rest36[1];
+    out[2]=sameEndpoint ? sl->rest36[0] : sl->rest36[2];
+    out[3]=sameEndpoint ? sl->rest36[1] : sl->rest36[3];
+    return true;
 }
 
 bool bs_plume_ensure_scratch(MTLSize n,char *err,size_t cap) {
@@ -490,6 +523,7 @@ bool bs_plume_expose(BsTrace *frame,BsPlumeSlot *sl,bool updateLeaves,id<MTLBuff
                         .frame = frame, .box = &box, .au = &sl->aetherUni, .shape = sl->shape,
                         .bodyA = a->skin, .bodyB = b->skin, .volume = sl->volume, .scatter = sl->scatter,
                         .lights = sl->lights, .halfIdx = t, .doLight = true,
+                        .copyPrefilter = (sl->rest36[0] != nil),
                     }, err, cap)) goto fail;
                 if (steamOnly && (sl->renderMode == 2 || sl->renderMode == BS_PLUME_RENDER_NEUMANN_P1 || coupled)) {
                     if (!run(cb,sl,Prefix,&box,@[],err,cap) || !run(cb,sl,Gather,&box,@[],err,cap)) goto fail;

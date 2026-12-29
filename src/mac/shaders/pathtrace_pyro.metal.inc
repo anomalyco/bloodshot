@@ -68,12 +68,13 @@ struct AetherUni {
 static_assert(sizeof(AetherUni) == 1216 && __builtin_offsetof(AetherUni, excl) == 192, "AetherUni ABI");
 
 constant uint kPlumeMax = 16u;
-constant uint kPlumeTexPerSlot = 5u;
+constant uint kPlumeTexPerSlot = 8u;
 constant uint kPlumeFlagSootDir = 1u << 0;
 constant uint kPlumeFlagMaj = 1u << 1;
 constant uint kPlumeFlagR5Ord = 1u << 2;
 constant uint kPlumeFlagR5Lut = 1u << 3;
 constant uint kPlumeFlagEmbers = 1u << 4;
+constant uint kPlumeFlagAe36 = 1u << 5;
 
 struct PlumeGpuDesc {
     float4 center;   // world box center xyz, 1
@@ -92,14 +93,15 @@ struct PlumeGpuDesc {
     uint4 meta;      // x = texFlags, y = emberOffset, z = emberCount, w = pad
     float4 activeCenter; // conservative nonempty AABB center xyz, 1 if nonempty else 0
     float4 activeExtent; // conservative nonempty AABB half-size xyz, 0
+    float4 micro;        // shutter ticks (open/close), rest radius (0 disables), Worley offset
 };
-static_assert(sizeof(PlumeGpuDesc) == 256 && alignof(PlumeGpuDesc) == 16, "PlumeGpuDesc ABI");
+static_assert(sizeof(PlumeGpuDesc) == 272 && alignof(PlumeGpuDesc) == 16, "PlumeGpuDesc ABI");
 
 struct PlumeTable {
     uint4 header;    // x = count (0..16), y = emitCount, z = pad, w = pad
     PlumeGpuDesc slot[16];
 };
-static_assert(sizeof(PlumeTable) == 16 + 16 * 256, "PlumeTable ABI");
+static_assert(sizeof(PlumeTable) == 16 + 16 * 272, "PlumeTable ABI");
 
 // Compact lighting/optics slice shared by single-plume and multi-plume trackers
 // so callers never copy the 1 KB scene-wide exclusion-box array by value.

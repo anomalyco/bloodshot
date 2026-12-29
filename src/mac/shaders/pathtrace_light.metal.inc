@@ -243,8 +243,12 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
                     }
                 }
             } else if (!depth || pdf==0) {
-                thermal_segment(scene,objects,bank,q,hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,cam,r,end,time,u,vseed,
-                                weight,volume,mx,pitch,(!depth && !i) ? volHit : nullptr);
+                if (has_thermal && plume_count(bank) > 1u)
+                    thermal_segment_multi(scene,objects,bank,q,hot,soot,sootDir,aether,cam,r,end,time,u,vseed,
+                                          weight,volume,pitch,(!depth && !i) ? volHit : nullptr,mx.lut);
+                else
+                    thermal_segment(scene,objects,bank,q,hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,cam,r,end,time,u,vseed,
+                                    weight,volume,mx,pitch,(!depth && !i) ? volHit : nullptr);
             } else if (any(mirrorShare>0)) {
                 float3 reflected=0;
                 thermal_segment(scene,objects,bank,q,hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,cam,r,end,time,u,vseed,

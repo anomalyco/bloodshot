@@ -40,12 +40,18 @@ enum {
     BsPlumeTexSootDir = 2,
     BsPlumeTexMaj = 3,
     BsPlumeTexR5Ord = 4,
-    BsPlumeTexPerSlot = 5,
+    // ae36 (rmode 2) and R5 (rmode 5) are mutually exclusive, so Ao aliases R5Ord.
+    BsPlumeTexAe36Ao = 4,
+    BsPlumeTexAe36Bo = 5,
+    BsPlumeTexAe36Ac = 6,
+    BsPlumeTexAe36Bc = 7,
+    BsPlumeTexPerSlot = 8,
     BsPlumeFlagSootDir = 1u << 0,
     BsPlumeFlagMaj = 1u << 1,
     BsPlumeFlagR5Ord = 1u << 2,
     BsPlumeFlagR5Lut = 1u << 3,
     BsPlumeFlagEmbers = 1u << 4,
+    BsPlumeFlagAe36 = 1u << 5,
 };
 typedef struct {
     simd_float4 center;   // world box center xyz, 1
@@ -64,14 +70,15 @@ typedef struct {
     simd_uint4 meta;      // x = texFlags, y = emberOffset (CoalLight), z = emberCount, w = pad
     simd_float4 activeCenter; // conservative nonempty AABB center xyz, 1 if nonempty else 0
     simd_float4 activeExtent; // conservative nonempty AABB half-size xyz, 0
+    simd_float4 micro;        // shutter ticks (open/close), rest radius (0 disables), Worley offset
 } BsPlumeGpuDesc;
-static_assert(sizeof(BsPlumeGpuDesc) == 256 && alignof(BsPlumeGpuDesc) == 16,
+static_assert(sizeof(BsPlumeGpuDesc) == 272 && alignof(BsPlumeGpuDesc) == 16,
               "BsPlumeGpuDesc must match MSL PlumeGpuDesc");
 typedef struct {
     simd_uint4 header;    // x = count (0..16), y = emitCount, z = pad, w = pad
     BsPlumeGpuDesc slot[BS_PLUME_MAX];
 } BsPlumeTable;
-static_assert(sizeof(BsPlumeTable) == 16 + BS_PLUME_MAX * 256,
+static_assert(sizeof(BsPlumeTable) == 16 + BS_PLUME_MAX * 272,
               "BsPlumeTable must match MSL PlumeTable");
 
 // One bit per field in a ray's intersection mask. Matches CryoSet in Metal.

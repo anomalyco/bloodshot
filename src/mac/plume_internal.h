@@ -122,6 +122,7 @@ typedef struct {
     id<MTLBuffer> lights;
     int halfIdx;
     bool doLight;
+    bool copyPrefilter;
 } BsAetherShadeSpec;
 
 typedef struct {
