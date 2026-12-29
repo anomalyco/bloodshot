@@ -20,7 +20,7 @@ enum { MgLevels = 7 };
 
 typedef struct {
     simd_uint4 dim, coarse;
-    simd_float4 meta;
+    simd_float4 meta, lim;
 } MgLevel;
 static_assert(sizeof(BsAetherUni) == 1392 && alignof(BsAetherUni) == 16 &&
               offsetof(BsAetherUni, mode) == 0 && offsetof(BsAetherUni, albedo) == 16 &&
@@ -31,9 +31,9 @@ static_assert(sizeof(BsAetherUni) == 1392 && alignof(BsAetherUni) == 16 &&
               offsetof(BsAetherUni, pt1Flux) == 160 && offsetof(BsAetherUni, micro) == 176 &&
               offsetof(BsAetherUni, excl) == 192 && offsetof(BsAetherUni, ext) == 1216,
               "BsAetherUni must match MSL AetherUni");
-static_assert(sizeof(MgLevel) == 48 && alignof(MgLevel) == 16 &&
+static_assert(sizeof(MgLevel) == 64 && alignof(MgLevel) == 16 &&
               offsetof(MgLevel, dim) == 0 && offsetof(MgLevel, coarse) == 16 &&
-              offsetof(MgLevel, meta) == 32,
+              offsetof(MgLevel, meta) == 32 && offsetof(MgLevel, lim) == 48,
               "MgLevel must match MSL MgLevel");
 
 // Shared pipelines and single-solve scratch (plumes integrate sequentially).
@@ -404,7 +404,8 @@ static bool ae_step_once(id<MTLCommandBuffer> cb, const BsAetherStepSpec *sp,
     MgLevel ml = {
         simd_make_uint4((uint32_t)w, (uint32_t)h, (uint32_t)d, (uint32_t)step),
         simd_make_uint4(0, 0, 0, 0),
-        simd_make_float4(open ? 1.0f : 0.0f, 6.0f / 7.0f, (flags & BsPlumeSteamOnly) ? 1.0f : 0.0f, 0.0f)
+        simd_make_float4(open ? 1.0f : 0.0f, 6.0f / 7.0f, (flags & BsPlumeSteamOnly) ? 1.0f : 0.0f, 0.0f),
+        simd_make_float4((float)w, (float)h, (float)d, 0.0f)
     };
     BsAetherSlot *sl = ae_slot();
     uint32_t tk = (uint32_t)step % 24u;

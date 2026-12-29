@@ -16,12 +16,16 @@ static bool ae_vcycle(id<MTLCommandBuffer> cb, bool open, char *err, size_t cap)
     id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "AetherVol MG", err, cap);
     if (!ce) return false;
     float openF = open ? 1.0f : 0.0f;
+    id<MTLTexture> base = g_ae.mgP[0][0];
+    simd_float3 n0 = simd_make_float3((float)base.width, (float)base.height, (float)base.depth);
     for (int l = 0; l < levels - 1; ++l) {
         id<MTLTexture> p0 = g_ae.mgP[l][0], pn = g_ae.mgP[l + 1][0];
+        float invH = 1.0f / (float)(1u << l);
         MgLevel ml = {
             simd_make_uint4((uint32_t)p0.width, (uint32_t)p0.height, (uint32_t)p0.depth, 0),
             simd_make_uint4((uint32_t)pn.width, (uint32_t)pn.height, (uint32_t)pn.depth, 0),
-            simd_make_float4(openF, kPre[0], 0.0f, 0.0f)
+            simd_make_float4(openF, kPre[0], 0.0f, 0.0f),
+            simd_make_float4(n0 * invH, 0.0f)
         };
         for (int s = 0; s < 2; ++s) {
             ml.meta.y = kPre[s];
@@ -38,7 +42,8 @@ static bool ae_vcycle(id<MTLCommandBuffer> cb, bool open, char *err, size_t cap)
     int c = levels - 1;
     MgLevel cm = {
         simd_make_uint4((uint32_t)g_ae.mgP[c][0].width, (uint32_t)g_ae.mgP[c][0].height, (uint32_t)g_ae.mgP[c][0].depth, 0),
-        simd_make_uint4(0, 0, 0, 0), simd_make_float4(openF, kCoarse[0], 0.0f, 0.0f)
+        simd_make_uint4(0, 0, 0, 0), simd_make_float4(openF, kCoarse[0], 0.0f, 0.0f),
+        simd_make_float4(n0 * (1.0f / (float)(1u << c)), 0.0f)
     };
     for (int s = 0; s < 16; ++s) {
         cm.meta.y = kCoarse[s & 3];
@@ -48,9 +53,11 @@ static bool ae_vcycle(id<MTLCommandBuffer> cb, bool open, char *err, size_t cap)
         });
     }
     for (int l = levels - 2; l >= 0; --l) {
+        float invH = 1.0f / (float)(1u << l);
         MgLevel ml = {
             simd_make_uint4((uint32_t)g_ae.mgP[l][0].width, (uint32_t)g_ae.mgP[l][0].height, (uint32_t)g_ae.mgP[l][0].depth, 0),
-            simd_make_uint4(0, 0, 0, 0), simd_make_float4(openF, kPost[0], 0.0f, 0.0f)
+            simd_make_uint4(0, 0, 0, 0), simd_make_float4(openF, kPost[0], 0.0f, 0.0f),
+            simd_make_float4(n0 * invH, 0.0f)
         };
         ae_enc_dispatch(ce, &(BsAeDispatchSpec){
             .pass = AeMgProlong, .w = ml.dim.x, .h = ml.dim.y, .d = ml.dim.z, .b0 = &ml, .l0 = sizeof(ml),
