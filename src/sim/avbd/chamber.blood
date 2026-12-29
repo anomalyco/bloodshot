@@ -1,0 +1,464 @@
+/// Opt-in ideal-gas and hydrostatic inflatable chambers for closed,
+/// consistently oriented `AvbdWorld` cloth meshes (pillows, cushions, balloons,
+/// airbags, and liquid-filled bladders).
+///
+/// The closed-shell half-edge check, isothermal ideal-gas potential
+/// `E(V) = (gas - p)(V - V0) - gas * V0 * ln(V / V0)`, divergence-theorem
+/// anchored signed volume, and hydrostatic liquid-filling potential
+/// `E_fill = -(sign * rho_f / 24) * sum (p0 . (p1 x p2)) * ((p0 + p1 + p2) . g)`
+/// are adapted from `cloth/src/solver.cpp` in `voyager-so/physika` (commit
+/// `8afe8689`, dual-licensed MIT OR Apache-2.0; MIT elected,
+/// Copyright (c) 2026 Nullframe, Inc.).
+///
+/// Below `V_min = 0.02 * V0`, the gas potential switches to a `C^2`-continuous
+/// convex quadratic continuation so crushed or inverted shells (`V <= 0`) stay
+/// finite and recover smoothly. All quantities use SI units (m, kg, s, Pa).
+namespace bloodshot
+
+priv const CHAMBER_MIN_VOL_RATIO: f64 = 0.02
+priv const CHAMBER_MIN_REST_VOL: f64 = 1.0e-15
+priv const CHAMBER_MAX_PRESSURE_PA: f32 = 1.0e8
+priv const CHAMBER_MAX_GAS_PA: f32 = 1.0e9
+priv const CHAMBER_MIN_TARGET_RATIO: f32 = 1.0e-4
+priv const CHAMBER_MAX_TARGET_RATIO: f32 = 1.0e4
+priv const CHAMBER_MAX_FILL_DENSITY: f32 = 1.0e6
+
+/// Declarative descriptor for an inflatable chamber on a closed AVBD cloth
+/// body (16 bytes, `Copy`).
+@derive(Copy)
+pub struct AvbdChamberSpec {
+    /// Gauge overpressure `p` (Pa; `> 0` inflates, `< 0` deflates/vacuum,
+    /// `0` = sealed neutral bag when `gas_pa > 0`).
+    pub pressure_pa: f32 = 0.0
+    /// Sealed isothermal ideal-gas modulus `p_0` (Pa; `0` = constant-pressure
+    /// open blower/gauge, `> 0` = sealed Boyle's-law chamber).
+    pub gas_pa: f32 = 101325.0
+    /// Target rest-volume multiplier `V0 = target_ratio * V_rest` (`1.0` keeps
+    /// the initial enclosed volume; `> 1` inflates, `< 1` deflates).
+    pub target_ratio: f32 = 1.0
+    /// Optional hydrostatic liquid filling density `rho_f` (kg/m^3; e.g.
+    /// `1000.0` for water, `0` disables hydrostatic weight and pressure).
+    pub fill_density: f32 = 0.0
+}
+
+/// Persistent chamber record attached to one closed cloth body (40 bytes, `Copy`).
+@derive(Copy)
+priv struct AvbdChamber {
+    priv body: u32
+    priv spec: AvbdChamberSpec
+    priv sign: f64
+    priv rest_vol: f64
+}
+
+/// Per-substep reusable scratch state for one chamber (48 bytes, `Copy`).
+@derive(Copy)
+priv struct AvbdChamberWork {
+    priv vol: f64 = 0.0
+    priv free_area: f64 = 0.0
+    priv top: space3d.Vec3 = space3d.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv has_top: bool = false
+}
+
+/// Clamp and sanitize user-supplied chamber parameters so every field is finite
+/// and physically admissible.
+@inline
+priv fn sanitize_chamber_spec(spec: AvbdChamberSpec) -> AvbdChamberSpec {
+    let pressure_pa = if std.f32.is_finite(spec.pressure_pa) {
+        clamp_f32(spec.pressure_pa, -CHAMBER_MAX_PRESSURE_PA, CHAMBER_MAX_PRESSURE_PA)
+    } else {
+        0.0
+    }
+    let gas_pa = if std.f32.is_finite(spec.gas_pa) && spec.gas_pa > 0.0 {
+        std.f32.min(spec.gas_pa, CHAMBER_MAX_GAS_PA)
+    } else {
+        0.0
+    }
+    let target_ratio = if std.f32.is_finite(spec.target_ratio) && spec.target_ratio > 0.0 {
+        clamp_f32(spec.target_ratio, CHAMBER_MIN_TARGET_RATIO, CHAMBER_MAX_TARGET_RATIO)
+    } else {
+        1.0
+    }
+    let fill_density = if std.f32.is_finite(spec.fill_density) && spec.fill_density > 0.0 {
+        std.f32.min(spec.fill_density, CHAMBER_MAX_FILL_DENSITY)
+    } else {
+        0.0
+    }
+    AvbdChamberSpec { pressure_pa, gas_pa, target_ratio, fill_density }
+}
+
+/// True when a decoded `AvbdChamberSpec` lies strictly within sanitized bounds.
+@inline
+priv fn chamber_spec_valid(spec: AvbdChamberSpec) -> bool {
+    std.f32.is_finite(spec.pressure_pa)
+        && spec.pressure_pa >= -CHAMBER_MAX_PRESSURE_PA
+        && spec.pressure_pa <= CHAMBER_MAX_PRESSURE_PA
+        && std.f32.is_finite(spec.gas_pa)
+        && spec.gas_pa >= 0.0
+        && spec.gas_pa <= CHAMBER_MAX_GAS_PA
+        && std.f32.is_finite(spec.target_ratio)
+        && spec.target_ratio >= CHAMBER_MIN_TARGET_RATIO
+        && spec.target_ratio <= CHAMBER_MAX_TARGET_RATIO
+        && std.f32.is_finite(spec.fill_density)
+        && spec.fill_density >= 0.0
+        && spec.fill_density <= CHAMBER_MAX_FILL_DENSITY
+}
+
+/// Verify that `body_id`'s triangles form a closed, consistently oriented
+/// 2-manifold shell (every directed half-edge appears once and has its twin).
+priv fn verify_closed_shell(w: AvbdWorld, body_id: u32, kind: ErrorKind) fails { Error } {
+    let directed = Set.new<u64>()
+    let tri_count: u64 = 0
+    for ti in 0..w.tris.len() {
+        let t = w.tris[ti]
+        if t.body != body_id { continue }
+        if t.a == t.b || t.b == t.c || t.c == t.a {
+            fail err(kind, "avbd chamber: cloth mesh contains a degenerate triangle")
+        }
+        for (u, v) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+            let key = (u.to_u64() << 32) | v.to_u64()
+            if !directed.insert(key) {
+                fail err(kind, "avbd chamber: cloth mesh is non-manifold or inconsistently oriented")
+            }
+        }
+        tri_count += 1
+    }
+    if tri_count < 4 {
+        fail err(kind, "avbd chamber: cloth mesh must have at least 4 triangles")
+    }
+    for key in directed.items_view() {
+        let u = key >> 32
+        let v = key & 0xFFFF_FFFFu64
+        if !directed.contains((v << 32) | u) {
+            fail err(kind, "avbd chamber: cloth mesh is open or inconsistently oriented")
+        }
+    }
+}
+
+/// Compute anchored raw signed volume and total surface area of `body_id` in
+/// `f64` (anchored at the first triangle's first vertex for translation
+/// invariance at large world coordinates). Zero heap allocations.
+priv fn measure_body_volume_and_area(w: AvbdWorld, body_id: u32) -> (f64, f64) {
+    let anchor = f64vec_zero()
+    let has_anchor = false
+    let vol6: f64 = 0.0
+    let area: f64 = 0.0
+    for ti in 0..w.tris.len() {
+        let t = w.tris[ti]
+        if t.body != body_id { continue }
+        let xa = w.pos[t.a.to_u64()]
+        if !has_anchor {
+            anchor = xa
+            has_anchor = true
+        }
+        let pa = xa.sub(anchor)
+        let pb = w.pos[t.b.to_u64()].sub(anchor)
+        let pc = w.pos[t.c.to_u64()].sub(anchor)
+        vol6 += pa.dot(pb.cross(pc))
+        area += 0.5 * f64vec_len(pb.sub(pa).cross(pc.sub(pa)))
+    }
+    (vol6 / 6.0, area)
+}
+
+/// Attach an inflatable chamber to a closed, consistently oriented cloth body
+/// and return its chamber slot index. Inverted (inward-wound) closed shells are
+/// oriented outward automatically; open, non-manifold, duplicate, or
+/// zero-volume bodies fail with `ErrorKind.InvalidInput`.
+pub fn AvbdWorld.push_chamber(
+    mut w: AvbdWorld, body: XpbdBody, spec: AvbdChamberSpec,
+) -> u32 fails { Error } {
+    let bi = body.id.to_u64()
+    if bi >= w.bodies.len() {
+        fail err(ErrorKind.InvalidInput, "avbd chamber: invalid cloth body handle")
+    }
+    let bm = w.bodies[bi]
+    if bm.first_vertex != body.first_vertex || bm.vertex_count != body.vertex_count {
+        fail err(ErrorKind.InvalidInput, "avbd chamber: stale cloth body handle")
+    }
+    for ci in 0..w.chambers.len() {
+        if w.chambers[ci].body == body.id {
+            fail err(ErrorKind.InvalidInput, "avbd chamber: body already has a chamber")
+        }
+    }
+    verify_closed_shell(w, body.id, ErrorKind.InvalidInput)?
+    let (raw_vol, area) = measure_body_volume_and_area(w, body.id)
+    if !std.f64.is_finite(raw_vol) || !std.f64.is_finite(area) || !(area > 0.0) {
+        fail err(ErrorKind.InvalidInput, "avbd chamber: cloth mesh has non-finite volume")
+    }
+    let abs_vol = std.f64.abs(raw_vol)
+    let min_vol = std.f64.max(CHAMBER_MIN_REST_VOL, 1.0e-12 * area * std.f64.sqrt(area))
+    if !(abs_vol > min_vol) {
+        fail err(ErrorKind.InvalidInput, "avbd chamber: cloth mesh encloses zero volume")
+    }
+    let sign = if raw_vol < 0.0 { -1.0 } else { 1.0 }
+    let id = w.chambers.len().to_u32()
+    w.chambers.push(AvbdChamber {
+        body: body.id,
+        spec: sanitize_chamber_spec(spec),
+        sign,
+        rest_vol: abs_vol,
+    })
+    id
+}
+
+/// Update the parameters of an existing chamber (for animating inflation,
+/// deflation, or filling). Out-of-range IDs are ignored.
+pub fn AvbdWorld.set_chamber(mut w: AvbdWorld, id: u32, spec: AvbdChamberSpec) {
+    let idx = id.to_u64()
+    if idx >= w.chambers.len() { return }
+    w.chambers[idx].spec = sanitize_chamber_spec(spec)
+}
+
+/// Return the current oriented enclosed volume (m^3) of chamber `id`, or `0.0`
+/// when `id` is out of range.
+pub fn AvbdWorld.chamber_volume(w: AvbdWorld, id: u32) -> f32 {
+    let idx = id.to_u64()
+    if idx >= w.chambers.len() { return 0.0 }
+    let ch = w.chambers[idx]
+    let (raw_vol, _) = measure_body_volume_and_area(w, ch.body)
+    let v = ch.sign * raw_vol
+    if std.f64.is_finite(v) { v.to_f32() } else { 0.0 }
+}
+
+/// Evaluate `(dE/dV, d^2E/dV^2)` for the isothermal ideal-gas chamber energy
+/// with `C^2`-continuous convex quadratic continuation below `0.02 * V0`.
+@inline
+priv fn eval_chamber_gas(spec: AvbdChamberSpec, rest_vol: f64, vol: f64) -> (f64, f64) {
+    let p = spec.pressure_pa.to_f64()
+    let gas = spec.gas_pa.to_f64()
+    if !(gas > 0.0) { return (-p, 0.0) }
+    let v0 = rest_vol * spec.target_ratio.to_f64()
+    if !(v0 > 0.0) || !std.f64.is_finite(v0) || !std.f64.is_finite(vol) {
+        return (-p, 0.0)
+    }
+    let v_min = std.f64.max(CHAMBER_MIN_VOL_RATIO * v0, 1.0e-18)
+    if vol >= v_min {
+        let all = gas * v0 / vol
+        ((gas - p) - all, all / vol)
+    } else {
+        let p_min = gas * v0 / v_min
+        let k_min = p_min / v_min
+        ((gas - p - p_min) + k_min * (vol - v_min), k_min)
+    }
+}
+
+/// Populate per-substep chamber lookup tables and hydrostatic `top` reference
+/// points from start-of-substep positions `sc.prev` (zero warm heap allocs).
+priv fn prepare_chamber_substep(w: AvbdWorld, mut sc: AvbdScratch, grav: space3d.Vec3) {
+    let nc = w.chambers.len()
+    fill_scratch_vec(mut sc.body_chamber, w.bodies.len(), .None)
+    fill_scratch_vec(mut sc.chamber_work, nc, AvbdChamberWork {})
+    fill_scratch_vec(mut sc.chamber_anchor, nc, f64vec_zero())
+    fill_scratch_vec(mut sc.chamber_seen, nc, false)
+    let any_fill = false
+    for ci in 0..nc {
+        let ch = w.chambers[ci]
+        sc.body_chamber[ch.body.to_u64()] = .Some(ci.to_u32())
+        if ch.spec.fill_density > 0.0 { any_fill = true }
+    }
+    if !any_fill || !grav.finite() || !(f64vec_len2(grav) > 1.0e-24) { return }
+    // Anchor the `dot(x - anchor, g)` comparison so `top` is invariant to
+    // large world translations. Reuse `work.vol` temporarily as `best_depth`.
+    for ti in 0..w.tris.len() {
+        let t = w.tris[ti]
+        let .Some(ci_u32) = sc.body_chamber[t.body.to_u64()] else { continue }
+        let ci = ci_u32.to_u64()
+        if !(w.chambers[ci].spec.fill_density > 0.0) { continue }
+        for vi in [t.a.to_u64(), t.b.to_u64(), t.c.to_u64()] {
+            let p = sc.prev[vi]
+            if !p.finite() { continue }
+            if !sc.chamber_work[ci].has_top {
+                sc.chamber_anchor[ci] = p
+                sc.chamber_work[ci].top = p
+                sc.chamber_work[ci].vol = 0.0
+                sc.chamber_work[ci].has_top = true
+            } else {
+                let d = p.sub(sc.chamber_anchor[ci]).dot(grav)
+                if d < sc.chamber_work[ci].vol {
+                    sc.chamber_work[ci].vol = d
+                    sc.chamber_work[ci].top = p
+                }
+            }
+        }
+    }
+}
+
+/// Recompute anchored signed volume and free-vertex surface area for every
+/// chamber at the start of a Gauss-Seidel sweep (zero heap allocations).
+priv fn refresh_chamber_volumes(w: AvbdWorld, mut sc: AvbdScratch) {
+    let nc = w.chambers.len()
+    for ci in 0..nc {
+        sc.chamber_work[ci].vol = 0.0
+        sc.chamber_work[ci].free_area = 0.0
+        sc.chamber_seen[ci] = false
+    }
+    for ti in 0..w.tris.len() {
+        let t = w.tris[ti]
+        let .Some(ci_u32) = sc.body_chamber[t.body.to_u64()] else { continue }
+        let ci = ci_u32.to_u64()
+        let (ia, ib, ic) = (t.a.to_u64(), t.b.to_u64(), t.c.to_u64())
+        let xa = w.pos[ia]
+        if !sc.chamber_seen[ci] {
+            sc.chamber_anchor[ci] = xa
+            sc.chamber_seen[ci] = true
+        }
+        let o = sc.chamber_anchor[ci]
+        let pa = xa.sub(o)
+        let pb = w.pos[ib].sub(o)
+        let pc = w.pos[ic].sub(o)
+        sc.chamber_work[ci].vol += pa.dot(pb.cross(pc))
+        let nf: f64 = (if w.mass[ia] > 0.0 { 1.0 } else { 0.0 })
+            + (if w.mass[ib] > 0.0 { 1.0 } else { 0.0 })
+            + (if w.mass[ic] > 0.0 { 1.0 } else { 0.0 })
+        if nf > 0.0 {
+            let area = 0.5 * f64vec_len(pb.sub(pa).cross(pc.sub(pa)))
+            if std.f64.is_finite(area) {
+                sc.chamber_work[ci].free_area += area * (nf / 3.0)
+            }
+        }
+    }
+    for ci in 0..nc {
+        sc.chamber_work[ci].vol *= w.chambers[ci].sign / 6.0
+    }
+}
+
+/// Accumulate ideal-gas and hydrostatic chamber gradient and PSD `3x3`
+/// diagonal Hessian block for vertex `i` using the sweep-start chamber volume
+/// and area-weighted Cauchy-Schwarz majorizer (uniform pressure across the
+/// sweep preserves linear momentum with zero sweep-order spike).
+@inline
+priv fn accum_chamber_vertex(
+    w: AvbdWorld, sc: AvbdScratch, i: u64,
+    mut grad: space3d.Vec3, mut hess: Sym3d,
+) {
+    let bi = w.vert_body[i].to_u64()
+    if bi >= sc.body_chamber.len() { return }
+    let .Some(ci_u32) = sc.body_chamber[bi] else { return }
+    let ci = ci_u32.to_u64()
+    let ch = w.chambers[ci]
+    let work = sc.chamber_work[ci]
+    let pi = w.pos[i]
+    let has_fill = ch.spec.fill_density > 0.0 && work.has_top
+    let grav = if has_fill { f64vec_from_v3(w.cfg.gravity) } else { f64vec_zero() }
+    let top = work.top
+    let p0 = if has_fill { pi.sub(top) } else { f64vec_zero() }
+    let area_sum = f64vec_zero()
+    let fill_sum = f64vec_zero()
+    let lo = w.vtri_offsets[i].to_u64()
+    let hi = w.vtri_offsets[i + 1].to_u64()
+    for k in lo..hi {
+        let inc = w.vtri_items[k]
+        let t = w.tris[inc.elem.to_u64()]
+        let (vj, vk) = if inc.slot == 0u32 {
+            (t.b.to_u64(), t.c.to_u64())
+        } else if inc.slot == 1u32 {
+            (t.c.to_u64(), t.a.to_u64())
+        } else {
+            (t.a.to_u64(), t.b.to_u64())
+        }
+        let pj = w.pos[vj]
+        let pk = w.pos[vk]
+        area_sum = area_sum.add(pj.sub(pi).cross(pk.sub(pi)))
+        if has_fill {
+            let qj = pj.sub(top)
+            let qk = pk.sub(top)
+            let cr = qj.cross(qk)
+            let deep = p0.add(qj).add(qk).dot(grav)
+            let room = p0.dot(cr)
+            fill_sum = f64vec_add_scaled(f64vec_add_scaled(fill_sum, cr, deep), grav, room)
+        }
+    }
+    let gi = area_sum.scaled(ch.sign / 6.0)
+    if !gi.finite() { return }
+    let gi_len = f64vec_len(gi)
+    let (e1, e2_raw) = eval_chamber_gas(ch.spec, ch.rest_vol, work.vol)
+    if std.f64.is_finite(e1) && e1 != 0.0 {
+        grad = f64vec_add_scaled(grad, gi, e1)
+    }
+    if e2_raw > 0.0 && gi_len > 1.0e-18 && std.f64.is_finite(e2_raw) {
+        // When deflating (e1 > 0), curvature increases as V shrinks; lift e2 to
+        // the exact secant slope toward V_eq = gas * V0 / (gas - p) (floored at
+        // V_min) so a single sweep never overshoots past equilibrium or V <= 0.
+        let e2 = chamber_safe_curvature(ch.spec, ch.rest_vol, work.vol, e1, e2_raw)
+        // Area-weighted Cauchy-Schwarz majorizer of the global rank-1 gas
+        // Hessian e''(V) * g g^T (since free_area >= sum_j |g_j|): gives the
+        // exact uniform-mode Newton step with zero sweep-order spike while
+        // leaving the tangent plane unpenalized and the fixed point unchanged.
+        let h_scale = e2 * (std.f64.max(work.free_area, gi_len) / gi_len)
+        if std.f64.is_finite(h_scale) {
+            sym3d_add_outer(mut hess, gi, h_scale)
+        }
+    }
+    if has_fill && fill_sum.finite() {
+        let rho_f = ch.spec.fill_density.to_f64()
+        grad = f64vec_add_scaled(grad, fill_sum, -(ch.sign * rho_f / 24.0))
+        let g_len = f64vec_len(grav)
+        if gi_len > 1.0e-18 && g_len > 1.0e-18 {
+            // Exact PSD projection of -(rho_f / 4) * (g_i g^T + g g_i^T).
+            let diff = gi.scaled(1.0 / gi_len).sub(grav.scaled(1.0 / g_len))
+            let hs = 0.125 * rho_f * gi_len * g_len
+            if std.f64.is_finite(hs) {
+                sym3d_add_outer(mut hess, diff, hs)
+            }
+        }
+    }
+}
+
+/// Return a non-overshooting curvature `>= e2` for the per-sweep gas majorizer.
+/// When expanding (`e1 <= 0`), `e''(V)` decreases with `V` so `e2` is already a
+/// global upper bound; when shrinking (`e1 > 0`), use the exact secant slope
+/// `gas * V0 / (V * max(V_eq, V_min))` to the 1D equilibrium volume.
+@inline
+priv fn chamber_safe_curvature(
+    spec: AvbdChamberSpec, rest_vol: f64, vol: f64, e1: f64, e2: f64,
+) -> f64 {
+    if !(e1 > 0.0) { return e2 }
+    let gas = spec.gas_pa.to_f64()
+    let denom = gas - spec.pressure_pa.to_f64()
+    let v0 = rest_vol * spec.target_ratio.to_f64()
+    let v_min = std.f64.max(CHAMBER_MIN_VOL_RATIO * v0, 1.0e-18)
+    if !(vol > v_min) || !(denom > 0.0) { return e2 }
+    let v_eq = std.f64.max(gas * v0 / denom, v_min)
+    let sec = gas * v0 / (vol * v_eq)
+    if std.f64.is_finite(sec) && sec > e2 { sec } else { e2 }
+}
+
+/// Append the v6 chamber section to an AVBD checkpoint buffer.
+priv fn encode_avbd_chambers(w: AvbdWorld, mut b: std.bytes.Bytes) {
+    b.push_u64_le(w.chambers.len())
+    for i in 0..w.chambers.len() {
+        let ch = w.chambers[i]
+        b.push_u32_le(ch.body)
+        encode_f32_le(mut b, ch.spec.pressure_pa)
+        encode_f32_le(mut b, ch.spec.gas_pa)
+        encode_f32_le(mut b, ch.spec.target_ratio)
+        encode_f32_le(mut b, ch.spec.fill_density)
+        b.push_u64_le(ch.sign.to_bits())
+        b.push_u64_le(ch.rest_vol.to_bits())
+    }
+}
+
+/// Validate and append one decoded v6 chamber record to `w`.
+priv fn push_decoded_chamber(
+    mut w: AvbdWorld, mut seen_body: Vec<bool>,
+    body: u32, spec: AvbdChamberSpec, sign: f64, rest_vol: f64,
+) fails { Error } {
+    let bi = body.to_u64()
+    if bi >= seen_body.len() {
+        fail err(ErrorKind.Io, "avbd decode: chamber body out of range")
+    }
+    if seen_body[bi] {
+        fail err(ErrorKind.Io, "avbd decode: duplicate chamber body")
+    }
+    if !chamber_spec_valid(spec) {
+        fail err(ErrorKind.Io, "avbd decode: invalid chamber spec")
+    }
+    if sign != 1.0 && sign != -1.0 {
+        fail err(ErrorKind.Io, "avbd decode: invalid chamber orientation sign")
+    }
+    if !std.f64.is_finite(rest_vol) || !(rest_vol > CHAMBER_MIN_REST_VOL) {
+        fail err(ErrorKind.Io, "avbd decode: invalid chamber rest volume")
+    }
+    verify_closed_shell(w, body, ErrorKind.Io)?
+    seen_body[bi] = true
+    w.chambers.push(AvbdChamber { body, spec, sign, rest_vol })
+}
