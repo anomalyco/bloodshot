@@ -171,7 +171,8 @@ static bool image_props_dims_ok(CFDictionaryRef props, size_t *out_w, size_t *ou
     return true;
 }
 
-static CGImageRef image_decode(CGImageSourceRef src, NSData *data, uint32_t *orientation, NSData **straight) {
+static CGImageRef image_decode(CGImageSourceRef src, NSData *data, uint32_t *orientation,
+                               NSData **straight, bool material) {
     NSString *type = (__bridge NSString *)CGImageSourceGetType(src);
     const bool png = [type isEqualToString:@"public.png"];
     const bool jpeg = [type isEqualToString:@"public.jpeg"];
@@ -195,7 +196,7 @@ static CGImageRef image_decode(CGImageSourceRef src, NSData *data, uint32_t *ori
         return NULL;
     }
 
-    if (png || jpeg) *orientation = [props[(NSString *)kCGImagePropertyOrientation] unsignedIntValue];
+    if (!material && (png || jpeg)) *orientation = [props[(NSString *)kCGImagePropertyOrientation] unsignedIntValue];
     NSDictionary *options = @{ (NSString *)kCGImageSourceShouldCacheImmediately: @YES };
     CGImageRef image = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)options);
     if (!image || CGImageGetWidth(image) != w || CGImageGetHeight(image) != h ||
@@ -212,17 +213,91 @@ static CGImageRef image_decode(CGImageSourceRef src, NSData *data, uint32_t *ori
             bs_media_set_error("invalid PNG pixel data");
             return NULL;
         }
-        if (straight && *orientation <= 1 && png_straight_srgb(image, props) &&
-            CGImageGetBytesPerRow(image) == w * 4 && pixels.length == w * h * 4) {
+        if (straight && (material || (*orientation <= 1 && png_straight_srgb(image, props) &&
+            CGImageGetBytesPerRow(image) == w * 4 && pixels.length == w * h * 4))) {
             *straight = pixels;
         }
     }
     return image;
 }
 
+// Copies raw encoded monochrome or RGB samples from `img`'s data provider into
+// straight-alpha RGBA8 with no colour-space conversion and no premultiplication,
+// preserving RGB even when alpha is 0 or 1 (required by OPAQUE glTF textures and
+// MASK/BLEND mip bleed). Returns false for layouts that need CoreGraphics.
+static bool material_copy_raw(CGImageRef img, NSData *provider, size_t w, size_t h, uint8_t *rgba) {
+    CGColorSpaceRef space = CGImageGetColorSpace(img);
+    if (!space || CGImageIsMask(img) || CGImageGetDecode(img)) return false;
+    const CGColorSpaceModel model = CGColorSpaceGetModel(space);
+    if (model != kCGColorSpaceModelMonochrome && model != kCGColorSpaceModelRGB) return false;
+
+    const uint32_t info = CGImageGetBitmapInfo(img);
+    if ((info & ~(uint32_t)(kCGBitmapAlphaInfoMask | kCGBitmapByteOrderMask)) != 0u) return false;
+    const uint32_t alpha = info & kCGBitmapAlphaInfoMask;
+    const uint32_t order = info & kCGBitmapByteOrderMask;
+    const size_t bpc = CGImageGetBitsPerComponent(img);
+    const size_t bpp = CGImageGetBitsPerPixel(img);
+    if (bpc != 8u && bpc != 16u) return false;
+
+    const bool has_alpha = (alpha == kCGImageAlphaLast);
+    const bool skip_last = (alpha == kCGImageAlphaNoneSkipLast);
+    if (!has_alpha && !skip_last && alpha != kCGImageAlphaNone) return false;
+    const size_t comps = (model == kCGColorSpaceModelMonochrome) ? 1u : 3u;
+    const size_t channels = comps + ((has_alpha || skip_last) ? 1u : 0u);
+    const size_t sample_bytes = bpc / 8u;
+    if (bpp != channels * bpc) return false;
+
+    bool little16 = false;
+    if (bpc == 8u) {
+        if (order != kCGBitmapByteOrderDefault &&
+            !(bpp == 32u && order == kCGImageByteOrder32Big)) return false;
+    } else if (order == kCGBitmapByteOrder16Little) {
+        little16 = true;
+    } else if (order != kCGBitmapByteOrderDefault && order != kCGBitmapByteOrder16Big) {
+        return false;
+    }
+
+    const size_t row_bytes = w * channels * sample_bytes;
+    const size_t bpr = CGImageGetBytesPerRow(img);
+    if (bpr < row_bytes || (h > 1u && bpr > (SIZE_MAX - row_bytes) / (h - 1u))) return false;
+    NSData *data = provider ?: CFBridgingRelease(CGDataProviderCopyData(CGImageGetDataProvider(img)));
+    if (!data || data.length < (h - 1u) * bpr + row_bytes) return false;
+
+    const uint8_t *src = data.bytes;
+    if (bpc == 8u && comps == 3u && has_alpha) {
+        for (size_t y = 0; y < h; y++) memcpy(rgba + y * w * 4u, src + y * bpr, w * 4u);
+        return true;
+    }
+    for (size_t y = 0; y < h; y++) {
+        const uint8_t *row = src + y * bpr;
+        uint8_t *dst = rgba + y * w * 4u;
+        for (size_t x = 0; x < w; x++) {
+            const uint8_t *p = row + x * channels * sample_bytes;
+            uint8_t v[4] = { 0u, 0u, 0u, 255u };
+            for (size_t c = 0; c < channels; c++) {
+                if (bpc == 8u) {
+                    v[c] = p[c];
+                } else {
+                    const uint16_t s = little16
+                        ? (uint16_t)(p[2u * c] | ((uint16_t)p[2u * c + 1u] << 8))
+                        : (uint16_t)(((uint16_t)p[2u * c] << 8) | p[2u * c + 1u]);
+                    v[c] = (uint8_t)(((uint32_t)s * 255u + 32767u) / 65535u);
+                }
+            }
+            dst[0] = v[0];
+            dst[1] = (comps == 1u) ? v[0] : v[1];
+            dst[2] = (comps == 1u) ? v[0] : v[2];
+            dst[3] = has_alpha ? v[comps] : 255u;
+            dst += 4u;
+        }
+    }
+    return true;
+}
+
 // For a display still, honor the tagged colour space and camera orientation.
-// GLB texels are numbers in the material slot's transfer function. Relabel
-// those RGB bytes without colour-converting them; Metal decodes sRGB once.
+// GLB texels are numbers in the material slot's transfer function. Preserve
+// raw monochrome/RGB bytes without colour-converting or premultiplying them;
+// Metal decodes sRGB once.
 // Consumes img in both cases.
 static uint8_t *image_pixels(CGImageRef img, uint32_t orientation, NSData *straight, bool material,
                              size_t *width, size_t *height) {
@@ -246,9 +321,13 @@ static uint8_t *image_pixels(CGImageRef img, uint32_t orientation, NSData *strai
         return NULL;
     }
 
+    if (material && material_copy_raw(img, straight, w, h, rgba)) {
+        CGImageRelease(img);
+        return rgba;
+    }
     // Drawing through a premultiplied RGBA8 context loses nearly all color at alpha 1.
     // Keep the provider's straight bytes, leaving fully transparent pixels black.
-    if (straight) {
+    if (!material && straight) {
         const uint8_t *pixels = straight.bytes;
         for (size_t i = 0; i < bytes_len; i += 4) {
             if (pixels[i + 3]) memcpy(rgba + i, pixels + i, 4);
@@ -257,8 +336,40 @@ static uint8_t *image_pixels(CGImageRef img, uint32_t orientation, NSData *strai
         return rgba;
     }
 
+    CGColorSpaceRef src_cs = CGImageGetColorSpace(img);
+    const CGColorSpaceModel model = src_cs ? CGColorSpaceGetModel(src_cs) : kCGColorSpaceModelUnknown;
+    const uint32_t alpha = CGImageGetBitmapInfo(img) & kCGBitmapAlphaInfoMask;
+    if (material && model == kCGColorSpaceModelMonochrome &&
+        (alpha == kCGImageAlphaNone || alpha == kCGImageAlphaNoneSkipLast || alpha == kCGImageAlphaNoneSkipFirst)) {
+        // Relabel and draw inside one DeviceGray space so fallback monochrome
+        // layouts (e.g. non-default decode arrays or sub-byte depths) skip gamma conversion.
+        CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
+        CGImageRef raw = gray ? CGImageCreateCopyWithColorSpace(img, gray) : NULL;
+        CGImageRelease(img);
+        CGContextRef gctx = raw ? CGBitmapContextCreate(rgba, w, h, 8, w, gray, (CGBitmapInfo)kCGImageAlphaNone) : NULL;
+        CGColorSpaceRelease(gray);
+        if (!gctx) {
+            CGImageRelease(raw);
+            free(rgba);
+            bs_media_set_error("invalid embedded grayscale texture");
+            return NULL;
+        }
+        CGContextSetBlendMode(gctx, kCGBlendModeCopy);
+        CGContextDrawImage(gctx, CGRectMake(0.0, 0.0, rawW, rawH), raw);
+        CGContextRelease(gctx);
+        CGImageRelease(raw);
+        for (size_t i = w * h; i-- > 0;) {
+            const uint8_t g = rgba[i];
+            rgba[4u * i] = g;
+            rgba[4u * i + 1u] = g;
+            rgba[4u * i + 2u] = g;
+            rgba[4u * i + 3u] = 255u;
+        }
+        return rgba;
+    }
+
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    if (material && CGColorSpaceGetModel(CGImageGetColorSpace(img)) == kCGColorSpaceModelRGB) {
+    if (material && model == kCGColorSpaceModelRGB) {
         CGImageRef raw = CGImageCreateCopyWithColorSpace(img, cs);
         CGImageRelease(img);
         if (!raw) {
@@ -306,23 +417,20 @@ static uint8_t *image_pixels(CGImageRef img, uint32_t orientation, NSData *strai
 
 uint8_t *bs_image_decode_embedded(const void *bytes, size_t length, size_t *w, size_t *h) {
     if (!bytes || !length || length > (size_t)INTPTR_MAX || !w || !h) return NULL;
-    CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, bytes, (CFIndex)length, kCFAllocatorNull);
-    if (!data) return NULL;
-    CGImageSourceRef src = CGImageSourceCreateWithData(data, NULL);
-    CFRelease(data);
-    if (!src) return NULL;
-    CFStringRef type = CGImageSourceGetType(src);
-    CGImageRef img = NULL;
-    if (type && (CFEqual(type, CFSTR("public.png")) || CFEqual(type, CFSTR("public.jpeg"))) &&
-        CGImageSourceGetStatus(src) == kCGImageStatusComplete && CGImageSourceGetCount(src) == 1) {
-        CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
-        const bool dims_ok = image_props_dims_ok(props, NULL, NULL);
-        if (props) CFRelease(props);
-        if (dims_ok) img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
-        else bs_media_set_error("embedded texture dimensions out of supported range");
+    @autoreleasepool {
+        CFDataRef cf = CFDataCreateWithBytesNoCopy(NULL, bytes, (CFIndex)length, kCFAllocatorNull);
+        if (!cf) return NULL;
+        NSData *data = CFBridgingRelease(cf);
+        CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+        if (!src) return NULL;
+        CFStringRef type = CGImageSourceGetType(src);
+        const bool allowed = type && (CFEqual(type, CFSTR("public.png")) || CFEqual(type, CFSTR("public.jpeg")));
+        uint32_t orientation = 1;
+        NSData *provider = nil;
+        CGImageRef img = allowed ? image_decode(src, data, &orientation, &provider, true) : NULL;
+        CFRelease(src);
+        return img ? image_pixels(img, 1, provider, true, w, h) : NULL;
     }
-    CFRelease(src);
-    return img ? image_pixels(img, 1, nil, true, w, h) : NULL;
 }
 
 BLOODSHOT_EXPORT uint64_t bloodshot_image_open_slice(
@@ -363,7 +471,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_image_open_slice(
         }
         uint32_t orientation = 1;
         NSData *straight = nil;
-        CGImageRef img = image_decode(src, data, &orientation, tagged_rgba8 ? &straight : NULL);
+        CGImageRef img = image_decode(src, data, &orientation, tagged_rgba8 ? &straight : NULL, false);
         CFRelease(src);
         if (!img) return 0uLL;
 
