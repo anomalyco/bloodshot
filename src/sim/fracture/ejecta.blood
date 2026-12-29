@@ -1,0 +1,582 @@
+/// Energy-budgeted impact cratering and momentum-verified fracture ejecta in `f64`.
+///
+/// Computes affordable crater radius, chip count, and new-surface fracture work
+/// `E_frac = G_c * A_new` without overspending available impact energy, then assigns
+/// initial linear and angular velocities to fractured child shards with exact linear
+/// and angular momentum conservation and a strict kinetic-energy ceiling. Warm calls
+/// reuse `EjectaScratch` (zero heap allocations) and a seeded `splitmix_word` stream.
+///
+/// Units: SI metres, kilograms, seconds, joules, pascals, radians; right-handed Y-up.
+///
+/// Attribution (MIT License elected from dual `MIT OR Apache-2.0`):
+/// Adapted from `voyager-so/physika` (`engine/solvers/fracture/cut.cpp` and
+/// `engine/solvers/rigid/impact.cpp`, commit `8afe8689e6494778b46c5f6d72001c03178362d1`).
+/// Copyright (c) 2026 Nullframe, Inc. (MIT License; see `THIRD-PARTY-NOTICES.md`).
+namespace bloodshot
+
+priv const EJECTA_MASS_FLOOR: f64 = 1.0e-30
+priv const EJECTA_MOMENTUM_TOL: f64 = 1.0e-4
+priv const EJECTA_INV_2_53: f64 = 1.0 / 9007199254740992.0
+priv const EJECTA_DET_TOL: f64 = 1.0e-12
+priv const EJECTA_EIG_TOL: f64 = 1.0e-12
+priv const EJECTA_JACOBI_SWEEPS: u64 = 12u64
+priv const CRATER_BULK_STRAIN_FACTOR: f64 = 0.05
+priv const CRATER_SKIN_AREA_FACTOR: f64 = 12.0
+priv const CRATER_MIN_RADIUS_SCALE: f64 = 1.4
+priv const CRATER_MAX_CHIPS_CAP: u64 = 24u64
+priv const CRATER_IMPULSE_RATE_HZ: f64 = 240.0
+priv const CRATER_PROP_FLOOR: f64 = 1.0e-20
+
+@inline priv fn ejecta_clamp_finite(x: f64, lo: f64, hi: f64, fb: f64) -> f64 {
+    if !std.f64.is_finite(x) { fb } else if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@inline priv fn ejecta_nonneg(x: f64) -> f64 { if std.f64.is_finite(x) && x > 0.0 { x } else { 0.0 } }
+@inline priv fn ejecta_finite_vec(v: SolidVec3) -> SolidVec3 { if dvec3_finite(v) { v } else { SolidVec3 {} } }
+
+@inline priv fn ejecta_cbrt(x: f64) -> f64 {
+    if !std.f64.is_finite(x) || x <= 0.0 { return 0.0 }
+    let r = std.f64.pow(x, 1.0 / 3.0)
+    if !std.f64.is_finite(r) || r <= 0.0 { return 0.0 }
+    (2.0 * r + (x / r) / r) / 3.0
+}
+
+@inline @overflow(wrap) priv fn ejecta_rand01(seed: u64, index: u64, lane: u64) -> f64 {
+    (std.rand.splitmix_word(seed, index * 8u64 + lane) >> 11u64).to_f64() * EJECTA_INV_2_53
+}
+
+@inline priv fn ejecta_safe_len(v: SolidVec3) -> f64 {
+    let s = std.f64.max(std.f64.abs(v.x), std.f64.max(std.f64.abs(v.y), std.f64.abs(v.z)))
+    if !std.f64.is_finite(s) || s == 0.0 { return 0.0 }
+    let (ix, iy, iz) = (v.x / s, v.y / s, v.z / s)
+    s * std.f64.sqrt(ix * ix + iy * iy + iz * iz)
+}
+
+@inline priv fn ejecta_safe_unit(v: SolidVec3, fallback: SolidVec3) -> SolidVec3 {
+    if !dvec3_finite(v) { return fallback }
+    let n = ejecta_safe_len(v)
+    if n > EJECTA_MASS_FLOOR && std.f64.is_finite(n) { dvec3_mul(v, 1.0 / n) } else { fallback }
+}
+
+/// Symmetric 3x3 world-space inertia tensor (kg*m^2), local to the `core` batch.
+@derive(Copy) priv struct EjectaSym3 {
+    priv xx: f64 = 0.0, priv yy: f64 = 0.0, priv zz: f64 = 0.0,
+    priv xy: f64 = 0.0, priv xz: f64 = 0.0, priv yz: f64 = 0.0,
+}
+
+@inline priv fn ejecta_sym3_diag(ix: f64, iy: f64, iz: f64) -> EjectaSym3 { EjectaSym3 { xx: ix, yy: iy, zz: iz } }
+@inline priv fn ejecta_sym3_iso(i: f64) -> EjectaSym3 { EjectaSym3 { xx: i, yy: i, zz: i } }
+
+@inline priv fn ejecta_sym3_finite(m: EjectaSym3) -> bool {
+    std.f64.is_finite(m.xx) && std.f64.is_finite(m.yy) && std.f64.is_finite(m.zz)
+        && std.f64.is_finite(m.xy) && std.f64.is_finite(m.xz) && std.f64.is_finite(m.yz)
+}
+
+@inline priv fn ejecta_sym3_add(a: EjectaSym3, b: EjectaSym3) -> EjectaSym3 {
+    EjectaSym3 { xx: a.xx + b.xx, yy: a.yy + b.yy, zz: a.zz + b.zz, xy: a.xy + b.xy, xz: a.xz + b.xz, yz: a.yz + b.yz }
+}
+
+@inline priv fn ejecta_sym3_parallel(mass: f64, r: SolidVec3) -> EjectaSym3 {
+    let (x2, y2, z2) = (r.x * r.x, r.y * r.y, r.z * r.z)
+    EjectaSym3 { xx: mass * (y2 + z2), yy: mass * (x2 + z2), zz: mass * (x2 + y2),
+        xy: -mass * r.x * r.y, xz: -mass * r.x * r.z, yz: -mass * r.y * r.z }
+}
+
+@inline priv fn ejecta_sym3_mul(m: EjectaSym3, v: SolidVec3) -> SolidVec3 {
+    SolidVec3 { x: m.xx * v.x + m.xy * v.y + m.xz * v.z,
+        y: m.xy * v.x + m.yy * v.y + m.yz * v.z, z: m.xz * v.x + m.yz * v.y + m.zz * v.z }
+}
+
+@inline priv fn ejecta_sym3_quad(m: EjectaSym3, v: SolidVec3) -> f64 { ejecta_nonneg(dvec3_dot(v, ejecta_sym3_mul(m, v))) }
+
+@inline priv fn ejecta_sym3_max_abs(m: EjectaSym3) -> f64 {
+    let d = std.f64.max(std.f64.abs(m.xx), std.f64.max(std.f64.abs(m.yy), std.f64.abs(m.zz)))
+    let o = std.f64.max(std.f64.abs(m.xy), std.f64.max(std.f64.abs(m.xz), std.f64.abs(m.yz)))
+    std.f64.max(d, o)
+}
+
+/// Ensures an inertia tensor is finite and PSD so rotational KE is never negative.
+priv fn ejecta_sym3_sanitize(m: EjectaSym3) -> EjectaSym3 {
+    if !ejecta_sym3_finite(m) { return EjectaSym3 {} }
+    let s = ejecta_sym3_max_abs(m)
+    if s <= EJECTA_MASS_FLOOR || !std.f64.is_finite(s) { return EjectaSym3 {} }
+    if m.xx < 0.0 || m.yy < 0.0 || m.zz < 0.0 { return ejecta_sym3_diag(ejecta_nonneg(m.xx), ejecta_nonneg(m.yy), ejecta_nonneg(m.zz)) }
+    let inv = 1.0 / s
+    let (sxx, syy, szz) = (m.xx * inv, m.yy * inv, m.zz * inv)
+    let (sxy, sxz, syz) = (m.xy * inv, m.xz * inv, m.yz * inv)
+    let (m01, m02, m12) = (sxx * syy - sxy * sxy, sxx * szz - sxz * sxz, syy * szz - syz * syz)
+    let det = sxx * m12 + sxy * (sxz * syz - sxy * szz) + sxz * (sxy * syz - sxz * syy)
+    if m01 >= -1.0e-12 && m02 >= -1.0e-12 && m12 >= -1.0e-12 && det >= -1.0e-12 { m }
+    else { ejecta_sym3_diag(m.xx, m.yy, m.zz) }
+}
+
+priv fn ejecta_jacobi_rotate(mut a: [f64; 9], mut v: [f64; 9], p: u64, q: u64, r: u64) {
+    let apq = a[p * 3u64 + q]
+    if std.f64.abs(apq) <= 1.0e-16 { return }
+    let (app, aqq) = (a[p * 3u64 + p], a[q * 3u64 + q])
+    let tau = (aqq - app) / (2.0 * apq)
+    let root = std.f64.sqrt(1.0 + tau * tau)
+    let t = if tau >= 0.0 { 1.0 / (tau + root) } else { -1.0 / (-tau + root) }
+    let c = 1.0 / std.f64.sqrt(1.0 + t * t)
+    let s = t * c
+    a[p * 3u64 + p] = app - t * apq
+    a[q * 3u64 + q] = aqq + t * apq
+    a[p * 3u64 + q] = 0.0
+    a[q * 3u64 + p] = 0.0
+    let (arp, arq) = (a[r * 3u64 + p], a[r * 3u64 + q])
+    let (nrp, nrq) = (c * arp - s * arq, s * arp + c * arq)
+    a[r * 3u64 + p] = nrp
+    a[p * 3u64 + r] = nrp
+    a[r * 3u64 + q] = nrq
+    a[q * 3u64 + r] = nrq
+    for k in 0u64..3u64 {
+        let (vkp, vkq) = (v[k * 3u64 + p], v[k * 3u64 + q])
+        v[k * 3u64 + p] = c * vkp - s * vkq
+        v[k * 3u64 + q] = s * vkp + c * vkq
+    }
+}
+
+priv fn ejecta_solve_jacobi(s: EjectaSym3, scale: f64, rhs: SolidVec3) -> SolidVec3 {
+    let a: [f64; 9] = [s.xx, s.xy, s.xz, s.xy, s.yy, s.yz, s.xz, s.yz, s.zz]
+    let v: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    for _ in 0u64..EJECTA_JACOBI_SWEEPS {
+        if std.f64.abs(a[1]) + std.f64.abs(a[2]) + std.f64.abs(a[5]) <= 1.0e-15 { break }
+        ejecta_jacobi_rotate(mut a, mut v, 0u64, 1u64, 2u64)
+        ejecta_jacobi_rotate(mut a, mut v, 0u64, 2u64, 1u64)
+        ejecta_jacobi_rotate(mut a, mut v, 1u64, 2u64, 0u64)
+    }
+    let max_lam = std.f64.max(a[0], std.f64.max(a[4], a[8]))
+    if max_lam <= EJECTA_EIG_TOL || !std.f64.is_finite(max_lam) { return SolidVec3 {} }
+    let cutoff = EJECTA_EIG_TOL * max_lam
+    let out = SolidVec3 {}
+    for k in 0u64..3u64 {
+        let lam = a[k * 3u64 + k]
+        if lam <= cutoff { continue }
+        let col = SolidVec3 { x: v[k], y: v[3u64 + k], z: v[6u64 + k] }
+        let coeff = dvec3_dot(col, rhs) / (lam * scale)
+        if std.f64.is_finite(coeff) { out = dvec3_add(out, dvec3_mul(col, coeff)) }
+    }
+    ejecta_finite_vec(out)
+}
+
+/// Solves `m * x = rhs` for a symmetric PSD 3x3 tensor via scaled cofactor inverse
+/// plus one iterative-refinement step, falling back to a truncated Jacobi pseudoinverse.
+priv fn ejecta_sym3_solve(m: EjectaSym3, rhs: SolidVec3) -> SolidVec3 {
+    if !ejecta_sym3_finite(m) || !dvec3_finite(rhs) { return SolidVec3 {} }
+    let scale = ejecta_sym3_max_abs(m)
+    if scale <= EJECTA_MASS_FLOOR || !std.f64.is_finite(scale) { return SolidVec3 {} }
+    let inv = 1.0 / scale
+    let s = EjectaSym3 { xx: m.xx * inv, yy: m.yy * inv, zz: m.zz * inv, xy: m.xy * inv, xz: m.xz * inv, yz: m.yz * inv }
+    let (c00, c01, c02) = (s.yy * s.zz - s.yz * s.yz, s.xz * s.yz - s.xy * s.zz, s.xy * s.yz - s.xz * s.yy)
+    let (c11, c12, c22) = (s.xx * s.zz - s.xz * s.xz, s.xy * s.xz - s.xx * s.yz, s.xx * s.yy - s.xy * s.xy)
+    let det = s.xx * c00 + s.xy * c01 + s.xz * c02
+    if det > EJECTA_DET_TOL && std.f64.is_finite(det) {
+        let adj = EjectaSym3 { xx: c00, yy: c11, zz: c22, xy: c01, xz: c02, yz: c12 }
+        let k = 1.0 / (det * scale)
+        let x0 = dvec3_mul(ejecta_sym3_mul(adj, rhs), k)
+        let res = dvec3_sub(rhs, ejecta_sym3_mul(m, x0))
+        let x1 = dvec3_add(x0, dvec3_mul(ejecta_sym3_mul(adj, res), k))
+        if dvec3_finite(x1) { return x1 }
+    }
+    ejecta_solve_jacobi(s, scale, rhs)
+}
+
+/// Material parameters governing impact cratering and fracture energy cost (SI).
+@derive(Copy) priv struct CraterMaterial {
+    priv toughness: f64 = 100.0, priv compressive_strength: f64 = 3.0e7,
+    priv tensile_strength: f64 = 3.0e6, priv density: f64 = 2400.0,
+    priv min_chip_size: f64 = 0.02, priv ejecta_fraction: f64 = 0.2,
+    priv restitution: f64 = 0.1, priv max_chips: u64 = 24u64,
+}
+
+/// Energy-budgeted crater sizing result.
+@derive(Copy) priv struct CraterPlan {
+    priv radius: f64 = 0.0, priv chip_count: u64 = 0u64, priv e_in: f64 = 0.0,
+    priv new_area: f64 = 0.0, priv e_frac: f64 = 0.0, priv e_kin_budget: f64 = 0.0,
+    priv budget_clamped: bool = false,
+}
+
+/// Pre-fracture parent rigid body (`mass <= 0`, non-finite, or `is_static` = grounded).
+priv struct EjectaParent {
+    priv mass: f64 = 0.0, priv com: SolidVec3 = SolidVec3 {},
+    priv vel: SolidVec3 = SolidVec3 {}, priv omega: SolidVec3 = SolidVec3 {},
+    priv inertia: EjectaSym3 = EjectaSym3 {}, priv is_static: bool = false,
+}
+
+/// Impact event driving cratering and ejecta velocity assignment.
+priv struct EjectaImpact {
+    priv point: SolidVec3 = SolidVec3 {},
+    priv normal: SolidVec3 = SolidVec3 { x: 0.0, y: 1.0, z: 0.0 },
+    priv energy: f64 = 0.0, priv impactor_mass: f64 = 0.0,
+    priv impactor_vel: SolidVec3 = SolidVec3 {}, priv impulse: SolidVec3 = SolidVec3 {},
+    priv new_area: f64 = 0.0, priv crater_radius: f64 = 0.0,
+    priv filter_by_crater: bool = false, priv cone_half_angle: f64 = 1.0471975511965976,
+    priv max_speed: f64 = 0.0, priv spin_weight: f64 = 0.25, priv seed: u64 = 1u64,
+}
+
+/// One fractured child shard (or surviving remainder when `is_remainder` is true).
+priv struct EjectaShard {
+    priv mass: f64 = 0.0, priv com: SolidVec3 = SolidVec3 {},
+    priv inertia: EjectaSym3 = EjectaSym3 {}, priv fresh_area: f64 = 0.0,
+    priv is_remainder: bool = false,
+}
+
+/// Assigned post-fracture linear and angular velocity for one shard.
+@derive(Copy) priv struct EjectaVelocity { priv vel: SolidVec3 = SolidVec3 {}, priv omega: SolidVec3 = SolidVec3 {} }
+
+/// Conservation and energy-budget diagnostics returned by `ejecta_solve`.
+/// `e_in = E_base + E_impact` (`E_base = 0` for a static parent); `e_out` is total
+/// post-fracture shard KE, with `e_out + e_frac <= e_in * (1 + 1e-12)`.
+priv struct EjectaReport {
+    priv accepted_shards: u64 = 0u64, priv e_in: f64 = 0.0, priv e_frac: f64 = 0.0,
+    priv e_out: f64 = 0.0, priv lin_mom_rel_err: f64 = 0.0, priv ang_mom_rel_err: f64 = 0.0,
+    priv budget_clamped: bool = false, priv crater_radius: f64 = 0.0,
+    priv recoil_impulse: SolidVec3 = SolidVec3 {}, priv recoil_ang_impulse: SolidVec3 = SolidVec3 {},
+    priv momentum_ok: bool = true,
+}
+
+/// Reusable workspace so warm `ejecta_solve` calls perform zero heap allocations.
+priv struct EjectaScratch {
+    priv dv: Vec<SolidVec3>, priv dw: Vec<SolidVec3>, priv arm: Vec<SolidVec3>,
+    priv active: Vec<bool>, priv mass: Vec<f64>, priv inertia: Vec<EjectaSym3>,
+    priv order: Vec<u64>,
+}
+
+priv fn ejecta_scratch_new() -> EjectaScratch { EjectaScratch { dv: [], dw: [], arm: [], active: [], mass: [], inertia: [], order: [] } }
+
+priv fn ejecta_scratch_with_cap(cap: u64) -> EjectaScratch {
+    EjectaScratch {
+        dv: Vec.with_capacity<SolidVec3>(cap), dw: Vec.with_capacity<SolidVec3>(cap),
+        arm: Vec.with_capacity<SolidVec3>(cap), active: Vec.with_capacity<bool>(cap),
+        mass: Vec.with_capacity<f64>(cap), inertia: Vec.with_capacity<EjectaSym3>(cap),
+        order: Vec.with_capacity<u64>(cap),
+    }
+}
+
+priv fn ejecta_scratch_reset(mut s: EjectaScratch, n: u64) {
+    s.dv.clear()
+    s.dw.clear()
+    s.arm.clear()
+    s.active.clear()
+    s.mass.clear()
+    s.inertia.clear()
+    s.order.clear()
+    for _ in 0u64..n {
+        s.dv.push(SolidVec3 {})
+        s.dw.push(SolidVec3 {})
+        s.arm.push(SolidVec3 {})
+        s.active.push(false)
+        s.mass.push(0.0)
+        s.inertia.push(EjectaSym3 {})
+    }
+}
+
+@inline priv fn ejecta_parent_is_static(p: EjectaParent) -> bool { p.is_static || !std.f64.is_finite(p.mass) || p.mass <= EJECTA_MASS_FLOOR }
+
+/// True when a strike exceeds both section-stress impulse and minimum-chip energy (`cut.cpp`).
+priv fn crater_fails(mat: CraterMaterial, volume: f64, impulse: f64, energy: f64, width: f64) -> bool {
+    if !std.f64.is_finite(volume) || !std.f64.is_finite(impulse) || !std.f64.is_finite(energy)
+        || !std.f64.is_finite(width) || !std.f64.is_finite(mat.min_chip_size) { return false }
+    if volume <= 0.0 || impulse <= 0.0 || energy <= 0.0 || width <= 0.0 || mat.min_chip_size <= 0.0 { return false }
+    let raw_s = if mat.tensile_strength > 0.0 && std.f64.is_finite(mat.tensile_strength) { mat.tensile_strength } else { ejecta_nonneg(mat.compressive_strength) }
+    let stress = std.f64.max(raw_s, CRATER_PROP_FLOOR)
+    let min_s = mat.min_chip_size
+    let floor_vol = min_s * min_s * min_s
+    let edge = std.f64.min(width, ejecta_cbrt(volume))
+    let min_e = ejecta_nonneg(mat.toughness) * min_s * min_s + CRATER_BULK_STRAIN_FACTOR * stress * floor_vol
+    volume >= 2.0 * floor_vol && impulse * CRATER_IMPULSE_RATE_HZ >= stress * edge * edge && energy > min_e
+}
+
+/// Available inelastic impact energy (J) from an impactor collision or `impact.energy`.
+priv fn crater_impact_energy(parent: EjectaParent, impact: EjectaImpact, mat: CraterMaterial) -> f64 {
+    if std.f64.is_finite(impact.impactor_mass) && impact.impactor_mass > EJECTA_MASS_FLOOR {
+        if !dvec3_finite(impact.impactor_vel) { return 0.0 }
+        let is_static = ejecta_parent_is_static(parent)
+        let mu = if is_static { impact.impactor_mass }
+            else { (impact.impactor_mass * parent.mass) / (impact.impactor_mass + parent.mass) }
+        let n = ejecta_safe_unit(impact.normal, SolidVec3 { y: 1.0 })
+        let v_pt = if is_static { SolidVec3 {} } else {
+            let r = dvec3_sub(ejecta_finite_vec(impact.point), ejecta_finite_vec(parent.com))
+            dvec3_add(ejecta_finite_vec(parent.vel), dvec3_cross(ejecta_finite_vec(parent.omega), r))
+        }
+        let v_close = -dvec3_dot(dvec3_sub(impact.impactor_vel, v_pt), n)
+        if !std.f64.is_finite(v_close) || v_close <= 0.0 { return 0.0 }
+        let e = ejecta_clamp_finite(mat.restitution, 0.0, 1.0, 0.0)
+        return ejecta_nonneg(0.5 * mu * (1.0 - e * e) * v_close * v_close)
+    }
+    ejecta_nonneg(impact.energy)
+}
+
+/// Computes an energy-budgeted crater radius, chip count, `E_frac = G_c * A_new`,
+/// and remaining ejecta kinetic energy budget without overspending `e_in_raw`.
+priv fn crater_plan(mat: CraterMaterial, e_in_raw: f64, requested_area: f64, max_span: f64) -> CraterPlan {
+    let e_in = ejecta_nonneg(e_in_raw)
+    let req_area = ejecta_nonneg(requested_area)
+    if e_in <= 0.0 { return CraterPlan { budget_clamped: req_area > 0.0 } }
+    let gc = ejecta_nonneg(mat.toughness)
+    let sigma = std.f64.max(ejecta_nonneg(mat.compressive_strength), CRATER_PROP_FLOOR)
+    let min_s = ejecta_clamp_finite(mat.min_chip_size, 1.0e-6, 1.0e6, 0.02)
+    let min_area = min_s * min_s
+    let floor_vol = min_area * min_s
+    let frac = ejecta_clamp_finite(mat.ejecta_fraction, 0.0, 1.0, 0.2)
+    if gc > 0.0 && e_in <= gc * min_area { return CraterPlan { e_in, budget_clamped: true } }
+    let area_cap = e_in / std.f64.max(gc, CRATER_PROP_FLOOR)
+    let skin = std.f64.sqrt(area_cap / (CRATER_SKIN_AREA_FACTOR * std.f64.PI))
+    let bulk = ejecta_cbrt(e_in / ((2.0 * std.f64.PI / 3.0) * CRATER_BULK_STRAIN_FACTOR * sigma))
+    let radius = std.f64.min(skin, bulk)
+    let clamped = radius < CRATER_MIN_RADIUS_SCALE * min_s
+    if std.f64.is_finite(max_span) && max_span > 0.0 && radius > max_span { radius = max_span }
+    let target_area = if req_area > 0.0 { req_area } else { 2.0 * std.f64.PI * radius * radius }
+    let e_req = gc * target_area
+    let (new_area, e_frac) = if e_req >= e_in {
+        if req_area > 0.0 && e_req > 0.0 && std.f64.is_finite(e_req) { radius = radius * std.f64.sqrt(ejecta_nonneg(e_in / e_req)) }
+        clamped = true
+        (if gc > 0.0 { e_in / gc } else { 0.0 }, e_in)
+    } else { (target_area, e_req) }
+    let rem = std.f64.max(0.0, e_in - e_frac)
+    let hemi_vol = (2.0 * std.f64.PI / 3.0) * radius * radius * radius
+    let chip_cap = std.num.min<u64>(mat.max_chips, CRATER_MAX_CHIPS_CAP)
+    let chip_count: u64 = 0u64
+    if rem > 0.0 && chip_cap > 0u64 && hemi_vol >= floor_vol && std.f64.is_finite(hemi_vol) {
+        let extent = ejecta_cbrt(hemi_vol)
+        let by_vol = std.f64.floor(hemi_vol / floor_vol)
+        let by_area = 2.0 + std.f64.floor(std.f64.sqrt(area_cap) / (2.0 * extent))
+        let count_f = std.f64.min(chip_cap.to_f64(), std.f64.min(by_vol, by_area))
+        if std.f64.is_finite(count_f) && count_f >= 1.0 { chip_count = count_f.to_u64() }
+    } else if rem <= 0.0 { clamped = true }
+    CraterPlan { radius, chip_count, e_in, new_area, e_frac, e_kin_budget: rem * frac, budget_clamped: clamped }
+}
+
+priv fn ejecta_select_shards(shards: [EjectaShard], impact: EjectaImpact, plan: CraterPlan, mut scratch: EjectaScratch) -> f64 {
+    let n = shards.len()
+    let pt = ejecta_finite_vec(impact.point)
+    let active_r = if std.f64.is_finite(impact.crater_radius) && impact.crater_radius > 0.0 { std.f64.min(impact.crater_radius, plan.radius) } else { plan.radius }
+    if plan.e_kin_budget <= 0.0 { return active_r }
+    if !impact.filter_by_crater {
+        for i in 0u64..n {
+            if scratch.mass[i] > EJECTA_MASS_FLOOR && !shards[i].is_remainder { scratch.active[i] = true }
+        }
+        return active_r
+    }
+    if active_r <= 0.0 || plan.chip_count == 0u64 { return active_r }
+    let r2 = active_r * active_r
+    scratch.order.clear()
+    for i in 0u64..n {
+        if scratch.mass[i] <= EJECTA_MASS_FLOOR || shards[i].is_remainder { continue }
+        let d2 = dvec3_len2(dvec3_sub(ejecta_finite_vec(shards[i].com), pt))
+        if std.f64.is_finite(d2) && d2 <= r2 { scratch.order.push(i) }
+    }
+    let m = scratch.order.len()
+    for i in 1u64..m {
+        let idx = scratch.order[i]
+        let di = dvec3_len2(dvec3_sub(ejecta_finite_vec(shards[idx].com), pt))
+        let j = i
+        while j > 0u64 {
+            let prev = scratch.order[j - 1u64]
+            let dp = dvec3_len2(dvec3_sub(ejecta_finite_vec(shards[prev].com), pt))
+            if dp < di || (dp == di && prev < idx) { break }
+            scratch.order[j] = prev
+            j -= 1u64
+        }
+        scratch.order[j] = idx
+    }
+    let keep = std.num.min<u64>(m, plan.chip_count)
+    for k in 0u64..keep { scratch.active[scratch.order[k]] = true }
+    active_r
+}
+
+priv fn ejecta_sample_burst(shards: [EjectaShard], impact: EjectaImpact, active_r: f64, is_static: bool, mut scratch: EjectaScratch) {
+    let n_hat = ejecta_safe_unit(impact.normal, SolidVec3 { y: 1.0 })
+    let (u_hat, v_hat) = dvec3_basis(n_hat)
+    let pt = ejecta_finite_vec(impact.point)
+    let half_a = ejecta_clamp_finite(impact.cone_half_angle, 1.0e-4, 0.5 * std.f64.PI - 1.0e-3, 1.0471975511965976)
+    let cos_min = std.f64.cos(half_a)
+    let spin_w = ejecta_clamp_finite(impact.spin_weight, 0.0, 10.0, 0.0)
+    for i in 0u64..shards.len() {
+        if !scratch.active[i] { continue }
+        let cos_t = cos_min + (1.0 - cos_min) * ejecta_rand01(impact.seed, i, 0u64)
+        let sin_t = std.f64.sqrt(std.f64.max(0.0, 1.0 - cos_t * cos_t))
+        let phi = std.f64.TAU * ejecta_rand01(impact.seed, i, 1u64)
+        let tang = dvec3_add(dvec3_mul(u_hat, std.f64.cos(phi)), dvec3_mul(v_hat, std.f64.sin(phi)))
+        let cone_dir = dvec3_add(dvec3_mul(n_hat, cos_t), dvec3_mul(tang, sin_t))
+        let delta = dvec3_sub(ejecta_finite_vec(shards[i].com), pt)
+        let dist = ejecta_safe_len(delta)
+        let radial = if dist > EJECTA_MASS_FLOOR { dvec3_mul(delta, 1.0 / dist) } else { SolidVec3 {} }
+        if is_static {
+            let rn = dvec3_dot(radial, n_hat)
+            if rn < 0.0 { radial = dvec3_sub(radial, dvec3_mul(n_hat, rn)) }
+        }
+        let falloff = if impact.filter_by_crater && active_r > EJECTA_MASS_FLOOR { 1.0 - 0.5 * std.f64.min(1.0, dist / active_r) } else { 1.0 }
+        let jitter = (0.7 + 0.6 * ejecta_rand01(impact.seed, i, 2u64)) * falloff
+        scratch.dv[i] = dvec3_mul(dvec3_add(cone_dir, radial), jitter)
+        let iner = scratch.inertia[i]
+        let tr = iner.xx + iner.yy + iner.zz
+        if spin_w > 0.0 && tr > EJECTA_MASS_FLOOR {
+            let ax = SolidVec3 { x: 2.0 * ejecta_rand01(impact.seed, i, 3u64) - 1.0,
+                y: 2.0 * ejecta_rand01(impact.seed, i, 4u64) - 1.0, z: 2.0 * ejecta_rand01(impact.seed, i, 5u64) - 1.0 }
+            let r_gyr = std.f64.max(std.f64.sqrt(tr / (3.0 * scratch.mass[i])), 1.0e-3)
+            scratch.dw[i] = dvec3_mul(ejecta_safe_unit(ax, SolidVec3 {}), spin_w * jitter / r_gyr)
+        }
+    }
+}
+
+/// Largest `s >= 0` satisfying `0.5 * a * s^2 + b * s <= budget`.
+@inline priv fn ejecta_solve_energy_scale(a: f64, b: f64, budget: f64) -> f64 {
+    if !std.f64.is_finite(a) || !std.f64.is_finite(b) || !std.f64.is_finite(budget) { return 0.0 }
+    if a <= EJECTA_MASS_FLOOR || budget <= 0.0 { return 0.0 }
+    let disc = b * b + 2.0 * a * budget
+    if !std.f64.is_finite(disc) || disc <= 0.0 { return 0.0 }
+    let root = std.f64.sqrt(disc)
+    ejecta_nonneg(if b >= 0.0 { (2.0 * budget) / (b + root) } else { (-b + root) / a })
+}
+
+priv fn ejecta_write_and_ke(scratch: EjectaScratch, v_base: SolidVec3, w_base: SolidVec3, scale: f64, mut out: Vec<EjectaVelocity>) -> f64 {
+    out.clear()
+    let sum: f64 = 0.0
+    for i in 0u64..scratch.mass.len() {
+        let v0 = dvec3_add(v_base, dvec3_cross(w_base, scratch.arm[i]))
+        let vel = dvec3_add(v0, dvec3_mul(scratch.dv[i], scale))
+        let omega = dvec3_add(w_base, dvec3_mul(scratch.dw[i], scale))
+        out.push(EjectaVelocity { vel, omega })
+        let m = scratch.mass[i]
+        if m > 0.0 { sum += m * dvec3_len2(vel) + ejecta_sym3_quad(scratch.inertia[i], omega) }
+    }
+    ejecta_nonneg(0.5 * sum)
+}
+
+priv struct EjectaMomentumRef {
+    priv ref_com: SolidVec3, priv p_target: SolidVec3, priv l_target: SolidVec3,
+    priv recoil_p: SolidVec3, priv recoil_l: SolidVec3,
+}
+
+priv fn ejecta_measure_momentum(shards: [EjectaShard], scratch: EjectaScratch, out: [EjectaVelocity], mr: EjectaMomentumRef) -> (f64, f64) {
+    let dp = dvec3_sub(mr.recoil_p, mr.p_target)
+    let dl = dvec3_sub(mr.recoil_l, mr.l_target)
+    let p_scale = ejecta_safe_len(mr.p_target) + ejecta_safe_len(mr.recoil_p)
+    let l_scale = ejecta_safe_len(mr.l_target) + ejecta_safe_len(mr.recoil_l)
+    for i in 0u64..out.len() {
+        let m = scratch.mass[i]
+        if m <= 0.0 { continue }
+        let p = dvec3_mul(out[i].vel, m)
+        let orb = dvec3_cross(dvec3_sub(ejecta_finite_vec(shards[i].com), mr.ref_com), p)
+        let loc = ejecta_sym3_mul(scratch.inertia[i], out[i].omega)
+        dp = dvec3_add(dp, p)
+        dl = dvec3_add(dvec3_add(dl, orb), loc)
+        p_scale += ejecta_safe_len(p)
+        l_scale += ejecta_safe_len(orb) + ejecta_safe_len(loc)
+    }
+    let lin_err = if p_scale > EJECTA_MASS_FLOOR { ejecta_safe_len(dp) / p_scale } else { 0.0 }
+    let ang_err = if l_scale > EJECTA_MASS_FLOOR { ejecta_safe_len(dl) / l_scale } else { 0.0 }
+    (lin_err, ang_err)
+}
+
+priv fn ejecta_project_zero_momentum(mut scratch: EjectaScratch, total_mass: f64, i_tot: EjectaSym3) {
+    let n = scratch.mass.len()
+    let (mean, torque) = (SolidVec3 {}, SolidVec3 {})
+    for i in 0u64..n {
+        let m = scratch.mass[i]
+        if m <= 0.0 { continue }
+        let dp = dvec3_mul(scratch.dv[i], m)
+        mean = dvec3_add(mean, dp)
+        torque = dvec3_add(dvec3_add(torque, dvec3_cross(scratch.arm[i], dp)), ejecta_sym3_mul(scratch.inertia[i], scratch.dw[i]))
+    }
+    mean = dvec3_mul(mean, 1.0 / total_mass)
+    let rot = ejecta_sym3_solve(i_tot, torque)
+    for i in 0u64..n {
+        if scratch.mass[i] <= 0.0 { continue }
+        scratch.dv[i] = dvec3_sub(dvec3_sub(scratch.dv[i], mean), dvec3_cross(rot, scratch.arm[i]))
+        scratch.dw[i] = dvec3_sub(scratch.dw[i], rot)
+    }
+}
+
+/// Assigns energy-budgeted, momentum-verified initial velocities to `shards`.
+/// Reuses `scratch` and `out` for zero heap allocations after warmup.
+priv fn ejecta_solve(
+    parent: EjectaParent, impact: EjectaImpact, mat: CraterMaterial,
+    shards: [EjectaShard], mut scratch: EjectaScratch, mut out: Vec<EjectaVelocity>,
+) -> EjectaReport {
+    let n = shards.len()
+    let e_imp = crater_impact_energy(parent, impact, mat)
+    let is_static = ejecta_parent_is_static(parent)
+    let ref_com = ejecta_finite_vec(parent.com)
+    ejecta_scratch_reset(mut scratch, n)
+    out.clear()
+    let (total_mass, shard_area, max_mass) = (0.0f64, 0.0f64, 0.0f64)
+    for i in 0u64..n {
+        let mi = ejecta_nonneg(shards[i].mass)
+        if mi > max_mass { max_mass = mi }
+        shard_area += ejecta_nonneg(shards[i].fresh_area)
+    }
+    let mass_floor = std.f64.max(EJECTA_MASS_FLOOR, max_mass * EJECTA_MASS_FLOOR)
+    let offset = SolidVec3 {}
+    for i in 0u64..n {
+        let mi = ejecta_nonneg(shards[i].mass)
+        if mi > mass_floor && dvec3_finite(shards[i].com) {
+            scratch.mass[i] = mi
+            scratch.inertia[i] = ejecta_sym3_sanitize(shards[i].inertia)
+            total_mass += mi
+            offset = dvec3_add(offset, dvec3_mul(dvec3_sub(shards[i].com, ref_com), mi))
+        }
+    }
+    let req_area = if std.f64.is_finite(impact.new_area) && impact.new_area > 0.0 { impact.new_area } else { shard_area }
+    let plan = crater_plan(mat, e_imp, req_area, 0.0)
+    if n == 0u64 || total_mass <= EJECTA_MASS_FLOOR || !std.f64.is_finite(total_mass) {
+        for _ in 0u64..n { out.push(EjectaVelocity {}) }
+        return EjectaReport { e_in: e_imp, e_frac: plan.e_frac, budget_clamped: plan.budget_clamped, crater_radius: plan.radius }
+    }
+    offset = dvec3_mul(offset, 1.0 / total_mass)
+    let i_tot = EjectaSym3 {}
+    for i in 0u64..n {
+        let a = dvec3_sub(dvec3_sub(ejecta_finite_vec(shards[i].com), ref_com), offset)
+        scratch.arm[i] = a
+        if scratch.mass[i] > 0.0 { i_tot = ejecta_sym3_add(ejecta_sym3_add(i_tot, scratch.inertia[i]), ejecta_sym3_parallel(scratch.mass[i], a)) }
+    }
+    let (p_target, l_target, v_base, w_base) = if is_static { (SolidVec3 {}, SolidVec3 {}, SolidVec3 {}, SolidVec3 {}) } else {
+        let (j_ext, pt) = (ejecta_finite_vec(impact.impulse), ejecta_finite_vec(impact.point))
+        let p_t = dvec3_add(dvec3_mul(ejecta_finite_vec(parent.vel), parent.mass), j_ext)
+        let l_p = ejecta_sym3_mul(ejecta_sym3_sanitize(parent.inertia), ejecta_finite_vec(parent.omega))
+        let l_t = dvec3_add(l_p, dvec3_cross(dvec3_sub(pt, ref_com), j_ext))
+        (p_t, l_t, dvec3_mul(p_t, 1.0 / total_mass), ejecta_sym3_solve(i_tot, dvec3_sub(l_t, dvec3_cross(offset, p_t))))
+    }
+    let active_r = ejecta_select_shards(shards, impact, plan, mut scratch)
+    ejecta_sample_burst(shards, impact, active_r, is_static, mut scratch)
+    if !is_static { ejecta_project_zero_momentum(mut scratch, total_mass, i_tot) }
+    let (a_coef, b_coef, e_base2, max_dv) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for i in 0u64..n {
+        let m = scratch.mass[i]
+        if m <= 0.0 { continue }
+        let v0 = dvec3_add(v_base, dvec3_cross(w_base, scratch.arm[i]))
+        let (dv, dw, iner) = (scratch.dv[i], scratch.dw[i], scratch.inertia[i])
+        e_base2 += m * dvec3_len2(v0) + ejecta_sym3_quad(iner, w_base)
+        a_coef += m * dvec3_len2(dv) + ejecta_sym3_quad(iner, dw)
+        b_coef += m * dvec3_dot(v0, dv) + dvec3_dot(w_base, ejecta_sym3_mul(iner, dw))
+        let spd = ejecta_safe_len(dv)
+        if spd > max_dv { max_dv = spd }
+    }
+    let e_in = ejecta_nonneg(0.5 * e_base2) + e_imp
+    let scale = ejecta_solve_energy_scale(a_coef, b_coef, plan.e_kin_budget)
+    if std.f64.is_finite(impact.max_speed) && impact.max_speed > 0.0 && max_dv > 0.0 && scale * max_dv > impact.max_speed { scale = impact.max_speed / max_dv }
+    let e_out = ejecta_write_and_ke(scratch, v_base, w_base, scale, mut out)
+    if scale > 0.0 && e_out + plan.e_frac > e_in * (1.0 + 1.0e-13) {
+        scale = scale * (1.0 - 1.0e-12)
+        e_out = ejecta_write_and_ke(scratch, v_base, w_base, scale, mut out)
+    }
+    let accepted: u64 = 0u64
+    let (recoil_p, recoil_l) = (SolidVec3 {}, SolidVec3 {})
+    for i in 0u64..n {
+        if scale > 0.0 && scratch.active[i] { accepted += 1u64 }
+        if is_static && scratch.mass[i] > 0.0 {
+            let p = dvec3_mul(out[i].vel, scratch.mass[i])
+            let r = dvec3_sub(ejecta_finite_vec(shards[i].com), ref_com)
+            recoil_p = dvec3_sub(recoil_p, p)
+            recoil_l = dvec3_sub(dvec3_sub(recoil_l, dvec3_cross(r, p)), ejecta_sym3_mul(scratch.inertia[i], out[i].omega))
+        }
+    }
+    let mr = EjectaMomentumRef { ref_com, p_target, l_target, recoil_p, recoil_l }
+    let (lin_err, ang_err) = ejecta_measure_momentum(shards, scratch, out.view_of(), mr)
+    let momentum_ok = std.f64.is_finite(lin_err) && std.f64.is_finite(ang_err)
+        && lin_err <= EJECTA_MOMENTUM_TOL && ang_err <= EJECTA_MOMENTUM_TOL
+    EjectaReport { accepted_shards: accepted, e_in, e_frac: plan.e_frac, e_out, lin_mom_rel_err: lin_err,
+        ang_mom_rel_err: ang_err, budget_clamped: plan.budget_clamped, crater_radius: plan.radius,
+        recoil_impulse: recoil_p, recoil_ang_impulse: recoil_l, momentum_ok }
+}
