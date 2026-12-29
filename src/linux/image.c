@@ -228,3 +228,407 @@ uint64_t bs_linux_error(const char *s) {
   bs_err_set(error, sizeof error, s);
   return 0;
 }
+
+// Bounded-concurrency, bounded-memory pthread PNG writer queue for multi-frame
+// 8-bit `--stills` batches on Linux (matching src/mac/image_png_mac.m), with
+// atomic temp-and-rename publication and byte-identical output to ui_gpu_save_png.
+#include "png_write.h"
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
+
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
+              "little-endian RGBA8/BGRA8 layout");
+
+enum {
+  BS_PNG_PATH_CAP = 4096u,
+  BS_PNG_QUEUE_SLOTS = 16u,
+  BS_PNG_MAX_WORKERS = 8u,
+};
+
+// Cap total in-flight owned RGBA8 pixel buffers across a batch queue so 4K/8K
+// exports do not spike RAM; a single frame larger than this cap still runs
+// alone when no other job is in flight so submission never deadlocks.
+static const size_t BS_PNG_MAX_IN_FLIGHT_BYTES = 64u * 1024u * 1024u;
+
+static bool validate_png_path(const uint8_t *ptr, uint64_t len) {
+  return ptr && len > 0u && len < BS_PNG_PATH_CAP && !memchr(ptr, 0, (size_t)len);
+}
+
+static bool validate_png_dims(const uint8_t *px_ptr, uint64_t px_len,
+                              uint64_t width, uint64_t height, uint32_t is_bgra,
+                              size_t *out_w, size_t *out_h, size_t *out_total) {
+  if (!px_ptr || width == 0u || height == 0u || is_bgra > 1u) return false;
+  if (width > 0x7FFFFFFFu || height > 0x7FFFFFFFu ||
+      width > (uint64_t)(SIZE_MAX / 4u))
+    return false;
+  const size_t w = (size_t)width, h = (size_t)height, bpr = w * 4u;
+  if (height > (uint64_t)(SIZE_MAX / bpr)) return false;
+  const size_t total = bpr * h;
+  if (px_len < (uint64_t)total) return false;
+  *out_w = w;
+  *out_h = h;
+  *out_total = total;
+  return true;
+}
+
+// Single-pass alpha check and copy into a malloc'd straight-alpha RGBA8 buffer,
+// zeroing RGB where a == 0. Returns 1 on success, 2 on 0 < a < 255, 0 on OOM.
+static uint64_t copy_binary_alpha_rgba(const uint8_t *px_ptr, size_t total,
+                                       uint32_t is_bgra, uint8_t **out_rgba) {
+  uint8_t *buf = malloc(total);
+  if (!buf) return 0uLL;
+  for (size_t i = 0u; i < total; i += 4u) {
+    uint32_t word;
+    memcpy(&word, px_ptr + i, sizeof word);
+    uint32_t out = 0u;
+    if (word < 0xff000000u) {
+      if (word >= 0x01000000u) {
+        free(buf);
+        return 2uLL;
+      }
+    } else if (is_bgra) {
+      out = (word & 0xff00ff00u) | ((word & 0x00ff0000u) >> 16) |
+            ((word & 0x000000ffu) << 16);
+    } else {
+      out = word;
+    }
+    memcpy(buf + i, &out, sizeof out);
+  }
+  *out_rgba = buf;
+  return 1uLL;
+}
+
+static uint64_t png_handle_make(uint32_t idx, uint64_t gen) {
+  return (gen << 8) | (uint64_t)(idx + 1u);
+}
+
+static bool png_handle_split(uint64_t h, uint32_t *out_idx, uint64_t *out_gen) {
+  const uint64_t low = h & 0xFFuLL, gen = h >> 8;
+  if (low == 0uLL || low > BS_PNG_QUEUE_SLOTS || gen == 0uLL) return false;
+  *out_idx = (uint32_t)(low - 1uLL);
+  *out_gen = gen;
+  return true;
+}
+
+static uint64_t png_handle_next_gen(uint64_t gen) {
+  const uint64_t n = (gen + 1uLL) & 0x00FFFFFFFFFFFFFFuLL;
+  return n ? n : 1uLL;
+}
+
+static size_t png_worker_budget(void) {
+  long detected = 0;
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  if (sched_getaffinity(0, sizeof set, &set) == 0) detected = CPU_COUNT(&set);
+  if (detected <= 0) detected = sysconf(_SC_NPROCESSORS_ONLN);
+  if (detected <= 1) return 1u;
+  return (size_t)detected > BS_PNG_MAX_WORKERS ? BS_PNG_MAX_WORKERS
+                                               : (size_t)detected;
+}
+
+typedef struct BsPngJob {
+  struct BsPngJob *next;
+  uint8_t *rgba;
+  char *tmp_path;
+  char *out_path; // Non-NULL while !done; freed under queue mutex on finish.
+  size_t w, h, total;
+  bool done;
+  uint64_t status; // 1 = ok, 2 = encode/write failed, 3 = rename failed.
+} BsPngJob;
+
+typedef struct {
+  pthread_mutex_t mu;
+  pthread_cond_t cv, work_cv;
+  pthread_t workers[BS_PNG_MAX_WORKERS];
+  size_t max_jobs, nworkers, idle_workers, pending_work;
+  size_t in_flight_jobs, in_flight_bytes;
+  bool closing;
+  uint32_t refs; // Guarded by g_png_queues_mu.
+  BsPngJob *head, *tail, *work_head;
+} BsPngQueue;
+
+static pthread_mutex_t g_png_queues_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+  bool in_use;
+  uint64_t gen;
+  BsPngQueue *queue;
+} g_png_queues[BS_PNG_QUEUE_SLOTS];
+
+static BsPngQueue *png_queue_retain(uint64_t handle) {
+  uint32_t idx = 0u;
+  uint64_t gen = 0u;
+  if (!png_handle_split(handle, &idx, &gen)) return NULL;
+  pthread_mutex_lock(&g_png_queues_mu);
+  BsPngQueue *q = NULL;
+  if (g_png_queues[idx].in_use && g_png_queues[idx].gen == gen) {
+    q = g_png_queues[idx].queue;
+    q->refs += 1u;
+  }
+  pthread_mutex_unlock(&g_png_queues_mu);
+  return q;
+}
+
+static void png_queue_release(BsPngQueue *q) {
+  pthread_mutex_lock(&g_png_queues_mu);
+  const bool destroy = (--q->refs == 0u);
+  pthread_mutex_unlock(&g_png_queues_mu);
+  if (!destroy) return;
+  for (BsPngJob *cur = q->head; cur;) {
+    BsPngJob *nx = cur->next;
+    free(cur->rgba);
+    free(cur->tmp_path);
+    free(cur->out_path);
+    free(cur);
+    cur = nx;
+  }
+  pthread_cond_destroy(&q->work_cv);
+  pthread_cond_destroy(&q->cv);
+  pthread_mutex_destroy(&q->mu);
+  free(q);
+}
+
+static bool png_queue_has_active_path_locked(const BsPngQueue *q,
+                                             const char *out_path) {
+  for (const BsPngJob *j = q->head; j; j = j->next)
+    if (!j->done && j->out_path && strcmp(j->out_path, out_path) == 0)
+      return true;
+  return false;
+}
+
+static bool png_queue_over_bytes_locked(const BsPngQueue *q, size_t total) {
+  if (q->in_flight_jobs == 0u) return false;
+  if (q->in_flight_bytes >= BS_PNG_MAX_IN_FLIGHT_BYTES) return true;
+  return total > BS_PNG_MAX_IN_FLIGHT_BYTES - q->in_flight_bytes;
+}
+
+static void png_queue_release_budget(BsPngQueue *q, size_t total) {
+  pthread_mutex_lock(&q->mu);
+  q->in_flight_jobs -= 1u;
+  q->in_flight_bytes -= total;
+  pthread_cond_broadcast(&q->cv);
+  pthread_mutex_unlock(&q->mu);
+}
+
+static char *dup_path_slice(const uint8_t *ptr, size_t len) {
+  char *copy = malloc(len + 1u);
+  if (!copy) return NULL;
+  memcpy(copy, ptr, len);
+  copy[len] = '\0';
+  return copy;
+}
+
+static void *png_queue_worker(void *arg) {
+  BsPngQueue *q = arg;
+  pthread_mutex_lock(&q->mu);
+  for (;;) {
+    while (!q->work_head && !q->closing) {
+      q->idle_workers += 1u;
+      pthread_cond_wait(&q->work_cv, &q->mu);
+      q->idle_workers -= 1u;
+    }
+    if (!q->work_head) break;
+    BsPngJob *job = q->work_head;
+    q->work_head = job->next;
+    q->pending_work -= 1u;
+    uint8_t *rgba = job->rgba;
+    char *tmp_path = job->tmp_path;
+    const char *out_path = job->out_path;
+    const size_t w = job->w, h = job->h, total = job->total;
+    job->rgba = NULL;
+    job->tmp_path = NULL;
+    pthread_mutex_unlock(&q->mu);
+
+    const bool encoded =
+        bs_encode_rgba_png_file(tmp_path, rgba, (uint32_t)w, (uint32_t)h);
+    free(rgba);
+    uint64_t status = 1uLL;
+    if (!encoded) {
+      (void)unlink(tmp_path);
+      status = 2uLL;
+    } else if (rename(tmp_path, out_path) != 0) {
+      (void)unlink(tmp_path);
+      status = 3uLL;
+    }
+    free(tmp_path);
+
+    pthread_mutex_lock(&q->mu);
+    free(job->out_path);
+    job->out_path = NULL;
+    job->status = status;
+    job->done = true;
+    q->in_flight_jobs -= 1u;
+    q->in_flight_bytes -= total;
+    pthread_cond_broadcast(&q->cv);
+  }
+  pthread_mutex_unlock(&q->mu);
+  return NULL;
+}
+
+uint64_t bloodshot_image_png_queue_open(void) {
+  BsPngQueue *q = calloc(1u, sizeof *q);
+  if (!q) return 0uLL;
+  if (pthread_mutex_init(&q->mu, NULL) != 0) { free(q); return 0uLL; }
+  if (pthread_cond_init(&q->cv, NULL) != 0) {
+    pthread_mutex_destroy(&q->mu);
+    free(q);
+    return 0uLL;
+  }
+  if (pthread_cond_init(&q->work_cv, NULL) != 0) {
+    pthread_cond_destroy(&q->cv);
+    pthread_mutex_destroy(&q->mu);
+    free(q);
+    return 0uLL;
+  }
+  q->max_jobs = png_worker_budget();
+  q->refs = 1u;
+
+  pthread_mutex_lock(&g_png_queues_mu);
+  uint64_t handle = 0uLL;
+  for (uint32_t i = 0u; i < BS_PNG_QUEUE_SLOTS; i++) {
+    if (!g_png_queues[i].in_use) {
+      const uint64_t gen = png_handle_next_gen(g_png_queues[i].gen);
+      g_png_queues[i].in_use = true;
+      g_png_queues[i].gen = gen;
+      g_png_queues[i].queue = q;
+      handle = png_handle_make(i, gen);
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_png_queues_mu);
+  if (handle == 0uLL) png_queue_release(q);
+  return handle;
+}
+
+uint64_t bloodshot_image_png_queue_submit(
+    uint64_t handle, const uint8_t *tmp_ptr, uint64_t tmp_len,
+    const uint8_t *out_ptr, uint64_t out_len, const uint8_t *px_ptr,
+    uint64_t px_len, uint64_t width, uint64_t height, uint32_t is_bgra) {
+  if (!validate_png_path(tmp_ptr, tmp_len) ||
+      !validate_png_path(out_ptr, out_len))
+    return 0uLL;
+  size_t w = 0u, h = 0u, total = 0u;
+  if (!validate_png_dims(px_ptr, px_len, width, height, is_bgra, &w, &h, &total))
+    return 0uLL;
+  BsPngQueue *q = png_queue_retain(handle);
+  if (!q) return 0uLL;
+
+  char out_buf[BS_PNG_PATH_CAP];
+  memcpy(out_buf, out_ptr, (size_t)out_len);
+  out_buf[out_len] = '\0';
+
+  pthread_mutex_lock(&q->mu);
+  while (!q->closing && (png_queue_has_active_path_locked(q, out_buf) ||
+                         q->in_flight_jobs >= q->max_jobs ||
+                         png_queue_over_bytes_locked(q, total)))
+    pthread_cond_wait(&q->cv, &q->mu);
+  if (q->closing) {
+    pthread_mutex_unlock(&q->mu);
+    png_queue_release(q);
+    return 0uLL;
+  }
+  q->in_flight_jobs += 1u;
+  q->in_flight_bytes += total;
+  pthread_mutex_unlock(&q->mu);
+
+  uint8_t *rgba = NULL;
+  const uint64_t prep = copy_binary_alpha_rgba(px_ptr, total, is_bgra, &rgba);
+  if (prep != 1uLL) {
+    png_queue_release_budget(q, total);
+    png_queue_release(q);
+    return prep;
+  }
+  char *tmp_copy = dup_path_slice(tmp_ptr, (size_t)tmp_len);
+  char *out_copy = dup_path_slice(out_ptr, (size_t)out_len);
+  BsPngJob *job = calloc(1u, sizeof *job);
+  if (!tmp_copy || !out_copy || !job) {
+    free(rgba); free(tmp_copy); free(out_copy); free(job);
+    png_queue_release_budget(q, total);
+    png_queue_release(q);
+    return 0uLL;
+  }
+  job->rgba = rgba;
+  job->tmp_path = tmp_copy;
+  job->out_path = out_copy;
+  job->w = w;
+  job->h = h;
+  job->total = total;
+
+  pthread_mutex_lock(&q->mu);
+  bool reject = q->closing;
+  if (!reject && q->idle_workers <= q->pending_work &&
+      q->nworkers < q->max_jobs) {
+    pthread_t th;
+    if (pthread_create(&th, NULL, png_queue_worker, q) == 0)
+      q->workers[q->nworkers++] = th;
+    else if (q->nworkers == 0u)
+      reject = true;
+    else
+      q->max_jobs = q->nworkers;
+  }
+  if (reject) {
+    q->in_flight_jobs -= 1u;
+    q->in_flight_bytes -= total;
+    pthread_cond_broadcast(&q->cv);
+    pthread_mutex_unlock(&q->mu);
+    free(rgba); free(tmp_copy); free(out_copy); free(job);
+    png_queue_release(q);
+    return 0uLL;
+  }
+  if (q->tail) q->tail->next = job;
+  else q->head = job;
+  q->tail = job;
+  if (!q->work_head) q->work_head = job;
+  q->pending_work += 1u;
+  pthread_cond_signal(&q->work_cv);
+  pthread_mutex_unlock(&q->mu);
+
+  png_queue_release(q);
+  return 1uLL;
+}
+
+uint64_t bloodshot_image_png_queue_reap(uint64_t handle, uint32_t wait) {
+  BsPngQueue *q = png_queue_retain(handle);
+  if (!q) return 0uLL;
+  pthread_mutex_lock(&q->mu);
+  while (q->head && !q->head->done && wait != 0u)
+    pthread_cond_wait(&q->cv, &q->mu);
+  if (!q->head || !q->head->done) {
+    pthread_mutex_unlock(&q->mu);
+    png_queue_release(q);
+    return 0uLL;
+  }
+  BsPngJob *job = q->head;
+  q->head = job->next;
+  if (!q->head) q->tail = NULL;
+  const uint64_t status = job->status;
+  pthread_mutex_unlock(&q->mu);
+  free(job->out_path);
+  free(job);
+  png_queue_release(q);
+  return status;
+}
+
+void bloodshot_image_png_queue_close(uint64_t handle) {
+  uint32_t idx = 0u;
+  uint64_t gen = 0u;
+  if (!png_handle_split(handle, &idx, &gen)) return;
+  pthread_mutex_lock(&g_png_queues_mu);
+  BsPngQueue *q = NULL;
+  if (g_png_queues[idx].in_use && g_png_queues[idx].gen == gen) {
+    q = g_png_queues[idx].queue;
+    g_png_queues[idx].in_use = false;
+    g_png_queues[idx].queue = NULL;
+  }
+  pthread_mutex_unlock(&g_png_queues_mu);
+  if (!q) return;
+  pthread_mutex_lock(&q->mu);
+  q->closing = true;
+  pthread_cond_broadcast(&q->work_cv);
+  pthread_cond_broadcast(&q->cv);
+  while (q->in_flight_jobs > 0u) pthread_cond_wait(&q->cv, &q->mu);
+  const size_t nw = q->nworkers;
+  pthread_mutex_unlock(&q->mu);
+  for (size_t i = 0u; i < nw; i++) (void)pthread_join(q->workers[i], NULL);
+  png_queue_release(q);
+}

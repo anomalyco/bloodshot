@@ -121,3 +121,16 @@ uint64_t bloodshot_liquid_surface(const float *, uint64_t, const uint32_t *, uin
 uint64_t bloodshot_liquid_surface_read(uint64_t, float *, uint64_t, uint32_t *, uint64_t) {
     return 0;
 }
+
+#ifdef _WIN32
+// Windows keeps the synchronous 8-bit PNG export path; open returns 0 so
+// PngBatchWriter falls back cleanly without a native queue.
+uint64_t bloodshot_image_png_queue_open(void) { return 0; }
+uint64_t bloodshot_image_png_queue_submit(
+    uint64_t, const uint8_t *, uint64_t, const uint8_t *, uint64_t,
+    const uint8_t *, uint64_t, uint64_t, uint64_t, uint32_t) {
+  return 0;
+}
+uint64_t bloodshot_image_png_queue_reap(uint64_t, uint32_t) { return 0; }
+void bloodshot_image_png_queue_close(uint64_t) {}
+#endif
