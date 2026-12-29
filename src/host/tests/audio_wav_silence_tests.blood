@@ -1,0 +1,246 @@
+/// Hermetic external-namespace regression tests for opt-in bit-zero silent
+/// windows on 16-bit PCM WAV encoding (`WavEncodeOptions`, `encode_wav_i16_with`,
+/// `write_wav_i16_with`) after `Track.master_loop` (#750).
+namespace bloodshot.audio_wav_silence_tests
+
+priv const HEADER_BYTES: u64 = 44u64
+
+priv fn count_nonzero_pcm_bytes(wav: [u8], start_frame: u64, end_frame: u64) -> u64 {
+    let count: u64 = 0u64
+    for fi in start_frame..end_frame {
+        let off = HEADER_BYTES + fi * 4
+        if wav[off] != 0u8 || wav[off + 1] != 0u8 || wav[off + 2] != 0u8 || wav[off + 3] != 0u8 {
+            count = count + 1
+        }
+    }
+    count
+}
+
+priv fn build_loop_track_with_silent_seam(sr: u32) -> audio.sfx.Track {
+    // 1.0 s loop: [0, 100 ms) silent head, [100, 150 ms) fade-in, [150, 450 ms) tone,
+    // [450, 500 ms) undeclared interior silence, [500, 850 ms) tone,
+    // [850, 900 ms) fade-out, [900, 1000 ms) silent tail.
+    let tr = audio.sfx.Track.new(bloodshot.sec(1.0), sr)
+    let frames = tr.frames()
+    let head = audio.ns_to_frame(bloodshot.ms(100), sr)
+    let fade_in_end = audio.ns_to_frame(bloodshot.ms(150), sr)
+    let gap_start = audio.ns_to_frame(bloodshot.ms(450), sr)
+    let gap_end = audio.ns_to_frame(bloodshot.ms(500), sr)
+    let fade_out_start = audio.ns_to_frame(bloodshot.ms(850), sr)
+    let tail = audio.ns_to_frame(bloodshot.ms(900), sr)
+    let w = std.f64.TAU * 440.0 / sr.to_f64()
+    for fi in 0..frames {
+        let env: f64 = if fi < head || fi >= tail || (fi >= gap_start && fi < gap_end) {
+            0.0
+        } else if fi < fade_in_end {
+            let u = (fi - head).to_f64() / (fade_in_end - head).to_f64()
+            0.5 * (1.0 - std.f64.cos(std.f64.PI * u))
+        } else if fi >= fade_out_start {
+            let u = (tail - fi).to_f64() / (tail - fade_out_start).to_f64()
+            0.5 * (1.0 - std.f64.cos(std.f64.PI * u))
+        } else {
+            1.0
+        }
+        let s = (0.35 * env * std.f64.sin(w * fi.to_f64())).to_f32()
+        tr.samples[fi * 2] = s
+        tr.samples[fi * 2 + 1] = -s
+    }
+    tr
+}
+
+test "audio.wav_silence: master_loop head and tail windows stay bit-zero after dither, default-off" {
+    let sr = 48000u32
+    let head = audio.ns_to_frame(bloodshot.ms(100), sr)
+    let gap_start = audio.ns_to_frame(bloodshot.ms(450), sr)
+    let gap_end = audio.ns_to_frame(bloodshot.ms(500), sr)
+    let tail = audio.ns_to_frame(bloodshot.ms(900), sr)
+
+    let tr = build_loop_track_with_silent_seam(sr)
+    let mastered = tr.master_loop(-16.5, -1.6, 150.0)
+    let frames = mastered.frames()
+    assert frames == 48000u64
+
+    // master_loop itself preserves exact float silence in the faded-to-zero seam.
+    for fi in 0..head {
+        assert mastered.samples[fi * 2] == 0.0 && mastered.samples[fi * 2 + 1] == 0.0
+    }
+    for fi in tail..frames {
+        assert mastered.samples[fi * 2] == 0.0 && mastered.samples[fi * 2 + 1] == 0.0
+    }
+
+    let plain = bloodshot.encode_wav_i16(mastered)?
+    assert plain.len() == HEADER_BYTES + frames * 4
+    // Baseline TPDF dither writes non-zero +-1 LSB samples into every silent section.
+    assert count_nonzero_pcm_bytes(plain.view_of(), 0, head) > 0
+    assert count_nonzero_pcm_bytes(plain.view_of(), gap_start, gap_end) > 0
+    assert count_nonzero_pcm_bytes(plain.view_of(), tail, frames) > 0
+
+    // Default options stay byte-identical to encode_wav_i16.
+    let default_wav = bloodshot.encode_wav_i16_with(mastered, bloodshot.WavEncodeOptions {})?
+    assert default_wav == plain
+
+    // Opt-in clears only the declared head and tail silent windows.
+    let opts = bloodshot.WavEncodeOptions {
+        silent_windows: [
+            bloodshot.Span.new(0, bloodshot.ms(100)),
+            bloodshot.Span.new(bloodshot.ms(900), bloodshot.ms(1000)),
+        ]
+    }
+    let clean = bloodshot.encode_wav_i16_with(mastered, opts)?
+    assert clean.len() == plain.len()
+
+    // Standard 16-bit stereo PCM RIFF/WAVE header is unchanged.
+    for i in 0..HEADER_BYTES { assert clean[i] == plain[i] }
+    assert clean[20] == 1u8 && clean[21] == 0u8
+    assert clean[22] == 2u8 && clean[23] == 0u8
+    assert clean[32] == 4u8 && clean[33] == 0u8
+    assert clean[34] == 16u8 && clean[35] == 0u8
+
+    // Declared head and tail seam windows are bit-exact zero PCM.
+    assert count_nonzero_pcm_bytes(clean.view_of(), 0, head) == 0
+    assert count_nonzero_pcm_bytes(clean.view_of(), tail, frames) == 0
+
+    // Every byte outside the declared windows (including the undeclared interior gap's
+    // TPDF dither and the active master's PRNG sequence) is completely unchanged.
+    let body_lo = HEADER_BYTES + head * 4
+    let body_hi = HEADER_BYTES + tail * 4
+    for i in body_lo..body_hi { assert clean[i] == plain[i] }
+    assert count_nonzero_pcm_bytes(clean.view_of(), gap_start, gap_end) > 0
+
+    // Decoded WAV remains loop-safe with an exact 0.0 wrap seam.
+    let decoded = bloodshot.decode_wav(clean.view_of())?
+    assert decoded.sample_rate == sr
+    assert decoded.frames() == frames
+    for fi in 0..head {
+        assert decoded.samples[fi * 2] == 0.0 && decoded.samples[fi * 2 + 1] == 0.0
+    }
+    for fi in tail..frames {
+        assert decoded.samples[fi * 2] == 0.0 && decoded.samples[fi * 2 + 1] == 0.0
+    }
+    let seam = bloodshot.check_audio_loop_seam(decoded.samples.view_of(), sr)
+    assert seam.ok
+    let qa_cfg = bloodshot.AudioQaConfig {
+        is_loop: true
+        max_seam_delta: 0.0
+        ..bloodshot.AudioQaConfig.default()
+    }
+    let qa = bloodshot.analyze_audio_qa(decoded, bloodshot.AudioGateConfig.default(), qa_cfg)
+    assert qa.seam_ok
+    assert qa.qa.seam_delta == 0.0
+}
+
+test "audio.wav_silence: preserves non-zero frames, handles -0.0, rates, bounds, and rejects NaN" {
+    let sr = 48000u32
+    let frames = 480u64 // 10 ms
+    let samples: Vec<f32> = Vec.filled(frames * 2, 0.0f32)
+    // Negative zero should still clear to 0x0000 inside a declared window.
+    for fi in 0..100 {
+        samples[fi * 2] = -0.0f32
+        samples[fi * 2 + 1] = -0.0f32
+    }
+    // Active frames inside the declared window must not be chopped.
+    samples[10 * 2] = 0.25f32
+    samples[10 * 2 + 1] = -0.25f32
+    samples[11 * 2] = 0.0f32
+    samples[11 * 2 + 1] = 0.05f32
+    samples[12 * 2] = -0.05f32
+    samples[12 * 2 + 1] = 0.0f32
+    // Unpaired trailing sample is ignored just like encode_wav_i16.
+    samples.push(0.5f32)
+
+    let buf = audio.Buffer { sample_rate: sr, samples }
+    let plain = bloodshot.encode_wav_i16(buf)?
+    let opts = bloodshot.WavEncodeOptions {
+        silent_windows: [
+            bloodshot.Span { start_ns: bloodshot.ms(5), end_ns: bloodshot.ms(2) }, // inverted
+            bloodshot.Span.impulse(bloodshot.ms(3)), // empty
+            bloodshot.Span.new(0, bloodshot.ms(2)), // [0, 96)
+            bloodshot.Span.new(bloodshot.ms(1), bloodshot.ms(2)), // overlapping
+            bloodshot.Span.new(bloodshot.ms(8), std.u64.MAX), // [384, 480) clamped past EOF
+            bloodshot.Span.new(bloodshot.sec(10.0), std.u64.MAX), // entirely past EOF
+        ]
+    }
+    let clean = bloodshot.encode_wav_i16_with(buf, opts)?
+    assert clean.len() == HEADER_BYTES + frames * 4
+    for fi in 0..96 {
+        let off = HEADER_BYTES + fi * 4
+        if fi == 10 || fi == 11 || fi == 12 {
+            for b in 0..4 { assert clean[off + b] == plain[off + b] }
+        } else {
+            for b in 0..4 { assert clean[off + b] == 0u8 }
+        }
+    }
+    // Middle [96, 384) stays untouched.
+    for i in (HEADER_BYTES + 96 * 4)..(HEADER_BYTES + 384 * 4) {
+        assert clean[i] == plain[i]
+    }
+    assert count_nonzero_pcm_bytes(clean.view_of(), 96, 384) > 0
+    // Tail [384, 480) is bit-zero.
+    assert count_nonzero_pcm_bytes(clean.view_of(), 384, frames) == 0
+
+    // Empty buffer stays a valid 44-byte WAV.
+    let empty = audio.Buffer.silent(sr, 0)
+    let empty_wav = bloodshot.encode_wav_i16_with(
+        empty,
+        bloodshot.WavEncodeOptions { silent_windows: [bloodshot.Span.new(0, bloodshot.ms(10))] },
+    )?
+    assert empty_wav == bloodshot.encode_wav_i16(empty)?
+
+    // sample_rate == 0 falls back to audio.SR (48 kHz), matching encode_wav_i16.
+    let zero_sr = audio.Buffer { sample_rate: 0u32, samples: Vec.filled(480 * 2, 0.0f32) }
+    let zero_sr_wav = bloodshot.encode_wav_i16_with(
+        zero_sr,
+        bloodshot.WavEncodeOptions { silent_windows: [bloodshot.Span.new(0, bloodshot.ms(5))] },
+    )?
+    let zero_sr_plain = bloodshot.encode_wav_i16(zero_sr)?
+    assert count_nonzero_pcm_bytes(zero_sr_wav.view_of(), 0, 240) == 0
+    for i in (HEADER_BYTES + 240 * 4)..zero_sr_wav.len() {
+        assert zero_sr_wav[i] == zero_sr_plain[i]
+    }
+
+    // Non-48 kHz sample rate maps nanoseconds on the buffer's own sample grid (24 kHz: 5 ms = 120).
+    let half_sr = audio.Buffer.silent(24000u32, 240)
+    let half_wav = bloodshot.encode_wav_i16_with(
+        half_sr,
+        bloodshot.WavEncodeOptions { silent_windows: [bloodshot.Span.new(0, bloodshot.ms(5))] },
+    )?
+    let half_plain = bloodshot.encode_wav_i16(half_sr)?
+    assert count_nonzero_pcm_bytes(half_wav.view_of(), 0, 120) == 0
+    assert count_nonzero_pcm_bytes(half_wav.view_of(), 120, 240) > 0
+    for i in (HEADER_BYTES + 120 * 4)..half_wav.len() {
+        assert half_wav[i] == half_plain[i]
+    }
+
+    // Non-finite samples inside a declared silent window are still rejected.
+    let nan_buf = audio.Buffer { sample_rate: sr, samples: [std.f32.NAN, 0.0f32] }
+    let inf_buf = audio.Buffer { sample_rate: sr, samples: [0.0f32, std.f32.INFINITY] }
+    let all_win = bloodshot.WavEncodeOptions {
+        silent_windows: [bloodshot.Span.new(0, bloodshot.ms(10))]
+    }
+    assert (try bloodshot.encode_wav_i16_with(nan_buf, all_win)) is .Err(_)
+    assert (try bloodshot.encode_wav_i16_with(inf_buf, all_win)) is .Err(_)
+}
+
+test "audio.wav_silence: write_wav_i16_with writes exact encoded bytes to disk" {
+    provide { std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("target") ?? ()
+        let path = "target/wav-silence-750.wav"
+        let sr = 48000u32
+        let tr = build_loop_track_with_silent_seam(sr)
+        let mastered = tr.master_loop(-16.5, -1.6, 100.0)
+        let opts = bloodshot.WavEncodeOptions {
+            silent_windows: [
+                bloodshot.Span.new(0, bloodshot.ms(100)),
+                bloodshot.Span.new(bloodshot.ms(900), bloodshot.ms(1000)),
+            ]
+        }
+        let expected = bloodshot.encode_wav_i16_with(mastered, opts)?
+        bloodshot.write_wav_i16_with(path, mastered, opts)?
+        let disk = std.sys.Fs.read(path)?
+        assert disk == expected
+        let decoded = bloodshot.read_wav(path)?
+        assert decoded.samples[0] == 0.0 && decoded.samples[1] == 0.0
+        let last = (decoded.frames() - 1) * 2
+        assert decoded.samples[last] == 0.0 && decoded.samples[last + 1] == 0.0
+    }
+}
