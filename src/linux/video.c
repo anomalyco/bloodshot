@@ -28,6 +28,7 @@ extern uint64_t blood_linux_image(uint64_t, uint64_t, const uint8_t *, uint64_t,
 #endif
 #include "../gpu/color_transfer_abi.h"
 #include "../take_ipc.h"
+#include "video_color.h"
 extern uint64_t bloodshot_canvas_4x_image(uint64_t, uint32_t,
                                              const uint8_t *, uint64_t,
                                              uint32_t, uint32_t);
@@ -48,7 +49,7 @@ typedef struct {
   AVFrame *frame;
   AVPacket *packet;
   struct SwsContext *convert;
-  bool drain, inter, reversing;
+  bool drain, inter, reversing, bad_trc;
   Stamp *index;
   uint8_t *pixels;
   int64_t last, seen;
@@ -554,10 +555,20 @@ static bool convert(Movie *m,uint8_t *pixels) {
                            1, 0, 65536, 65536);
   uint8_t *dst[4] = {pixels};
   int stride[4] = {m->w * 4};
+  enum AVColorTransferCharacteristic trc = f->color_trc;
+  if (trc == AVCOL_TRC_UNSPECIFIED && par)
+    trc = par->color_trc;
+  enum AVColorPrimaries prim = f->color_primaries;
+  if (prim == AVCOL_PRI_UNSPECIFIED && par)
+    prim = par->color_primaries;
+  m->bad_trc = !bs_video_trc_supported(trc);
+  if (m->bad_trc)
+    return false;
   if (sws_scale(m->convert, (const uint8_t *const *)f->data, f->linesize, 0,
                 m->h, dst, stride) != (int)m->h)
     return false;
-  return true;
+  return bs_video_bgra_to_bt709(pixels, (size_t)m->w * m->h, trc, prim,
+                                associated(m));
 }
 // m->last belongs to the forward decoder, not the most recent display.
 // A ring hit must not move its cursor or change its current AVFrame.
@@ -586,7 +597,9 @@ uint64_t bloodshot_video_frame_bgra_slice(uint64_t id, uint64_t ns,
   unsigned i = ordinal(m, ns);
   Picture pic=present(m,i);
   if (!pic.pixels)
-    return bs_linux_error("failed decoding movie picture");
+    return bs_linux_error(m->bad_trc
+        ? "unsupported video color transfer; convert or tone-map to BT.709 first"
+        : "failed decoding movie picture");
   memcpy(dst, pic.pixels, m->w * m->h * 4);
   return 1 + i;
 }
@@ -599,7 +612,9 @@ uint64_t bloodshot_video_bind(uint64_t id, uint64_t ns, uint64_t host,
     return bs_linux_error("invalid movie texture or orientation");
   Picture pic=present(m,ordinal(m,ns));
   if (!pic.pixels)
-    return bs_linux_error("failed decoding movie picture");
+    return bs_linux_error(m->bad_trc
+        ? "unsupported video color transfer; convert or tone-map to BT.709 first"
+        : "failed decoding movie picture");
   unsigned w = turn & 1 ? m->h : m->w, h = turn & 1 ? m->w : m->h;
   uint8_t *rgba = malloc(w * h * 4);
   if (!rgba)
