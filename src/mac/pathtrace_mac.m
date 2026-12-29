@@ -15,7 +15,7 @@ typedef BsObject Object;
 static id<MTLBuffer> vertices, indices;
 static NSArray<Accel> *meshes;
 static NSData *ranges, *slots, *meshMeta, *posedMask;
-static uint64_t geomGen, groomGen;
+static uint64_t geomGen, groomGen, indexGen, indexGenSeq;
 
 BsTraceBank bs_trace_bank(void) {
     return (BsTraceBank){ .vertices = vertices, .indices = indices, .meshes = meshes, .meshMeta = meshMeta, .ranges = ranges, .gen = geomGen, .groomGen = groomGen };
@@ -44,6 +44,7 @@ static void drop_bank_and_stamp(uint64_t stamp) {
     slots = nil;
     meshMeta = nil;
     posedMask = nil;
+    indexGen = 0;
     ++groomGen;
     bs_groom_forget();
     for (int j = 0; j < BsDynSlotCap; ++j)
@@ -147,7 +148,7 @@ static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUIntege
                 id<MTLBuffer> svb = dyn_stage_copy(sl, dev, src, words * 4);
                 if (err && cap) err[0] = '\0';
                 Accel blas = !svb ? nil : pr
-                    ? dyn_build_blas(cb, sl, svb, 0, n, indices, off, count, pair, v + firstW, src, i + off, isMulti, err, cap)
+                    ? dyn_build_blas(cb, sl, svb, 0, n, indices, off, count, pair, v + firstW, src, i + off, indexGen, isMulti, err, cap)
                     : bs_trace_blas(cb, svb, 0, n, indices, off, count, pair, err, cap);
                 if (!blas) {
                     drop_bank_and_stamp(stamp);
@@ -210,6 +211,7 @@ static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUIntege
     uint32_t *map = ids.mutableBytes;
     uint8_t *curMode = modeBuf.mutableBytes;
     if (growth) memcpy(map, slots.bytes, slots.length);
+    const uint64_t buildIdxGen = ++indexGenSeq;
     for (NSUInteger k = begin; k < ns; k += 4) {
         const uint32_t m = (uint32_t)(k / 4), tag = s[k + 1];
         const bool pair = (tag & BsTwoPoses) != 0;
@@ -237,7 +239,7 @@ static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUIntege
         BsDynSlot *sl = pr ? dyn_acquire(dev, m, n, count, pair, stamp) : NULL;
         if (err && cap) err[0] = '\0';
         Accel blas = pr ? dyn_build_blas(cb, sl, vb, first * 32, n, ib, off, count, pair,
-                                         v + first * 8, pr->data, i + off, isMulti, err, cap)
+                                         v + first * 8, pr->data, i + off, buildIdxGen, isMulti, err, cap)
                         : bs_trace_blas(cb, vb, first * 32, n, ib, off, count, pair, err, cap);
         if (!blas) { drop_bank_and_stamp(stamp); return (err && cap && err[0]) ? false : error(err, cap, "Scene3D BLAS build failed"); }
         metaOut[m] = bs_trace_mesh_meta(vbPtr + first * 8, n, i + off, count, pair);
@@ -254,6 +256,7 @@ static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUIntege
     slots = ids;
     vertices = vb;
     indices = ib;
+    indexGen = buildIdxGen;
     meshes = [list copy];
     ranges = [NSData dataWithBytes:s length:ns * 4];
     meshMeta = [metas copy]; posedMask = [modeBuf copy];

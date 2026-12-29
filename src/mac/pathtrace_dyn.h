@@ -12,8 +12,10 @@ static const NSUInteger kDynRefitMaxIndices = 1048576u * 3u;
 typedef struct {
     bool used, pair, hasBase;
     uint32_t mesh;
-    uint64_t n, count, tick, stamp;
+    uint64_t n, count, tick, stamp, idxGen, idxOff;
     uint8_t restDigest[CC_SHA256_DIGEST_LENGTH];
+    uint8_t idxDigest[CC_SHA256_DIGEST_LENGTH];
+    simd_float3 restMin, restMax;
     id<MTLDevice> dev;
     id<MTLBuffer> stageVb;
     Accel baseAccel, liveAccel;
@@ -37,7 +39,8 @@ static void dyn_clear(BsDynSlot *sl) {
     sl->baseAccel = nil;
     sl->liveAccel = nil;
     sl->dev = nil;
-    sl->used = sl->pair = sl->hasBase = false; sl->n = sl->count = sl->tick = sl->stamp = 0;
+    sl->used = sl->pair = sl->hasBase = false;
+    sl->n = sl->count = sl->tick = sl->stamp = sl->idxGen = sl->idxOff = 0;
 }
 
 static void dyn_evict_lru(uint64_t activeStamp, NSUInteger budget) {
@@ -61,6 +64,7 @@ static BsDynSlot *dyn_acquire(id<MTLDevice> dev, uint32_t mesh, NSUInteger n,
         if (sl->dev == dev && sl->mesh == mesh) {
             if (sl->n != n || sl->count != count || sl->pair != pair) {
                 sl->baseAccel = nil; sl->hasBase = false;
+                sl->idxGen = sl->idxOff = 0;
                 sl->n = n;
                 sl->count = count;
                 sl->pair = pair;
@@ -112,10 +116,12 @@ static bool dyn_bounds_ok(const float *v, NSUInteger verts, simd_float3 *loOut, 
     return axes >= 2;
 }
 
+// Non-zero idxGen asserts idxPtr[0..count) matches the immutable resident index
+// buffer at that generation and offset, so a matching slot skips hashing indices.
 static Accel dyn_build_blas(id<MTLCommandBuffer> cb, BsDynSlot *sl, id<MTLBuffer> vb, NSUInteger offset,
                             NSUInteger n, id<MTLBuffer> ib, NSUInteger off, NSUInteger count, bool pair,
-                            const float *restPtr, const float *posePtr, const uint32_t *idxPtr, bool allowRefit,
-                            char *err, size_t cap) {
+                            const float *restPtr, const float *posePtr, const uint32_t *idxPtr,
+                            uint64_t idxGen, bool allowRefit, char *err, size_t cap) {
     bool refitted = false;
     if (!allowRefit) {
         Accel a = bs_trace_blas_into(cb, vb, offset, n, ib, off, count, pair, bs_trace_blas_default_usage(pair), nil,
@@ -124,26 +130,54 @@ static Accel dyn_build_blas(id<MTLCommandBuffer> cb, BsDynSlot *sl, id<MTLBuffer
         return a;
     }
     const NSUInteger verts = pair ? n * 2u : n;
-    simd_float3 rmin, rmax, pmin, pmax;
-    bool wantRefit = sl && count >= kDynRefitMinIndices && n <= kDynRefitMaxVerts && count <= kDynRefitMaxIndices &&
-                     dyn_bounds_ok(restPtr, verts, &rmin, &rmax) && dyn_bounds_ok(posePtr, verts, &pmin, &pmax);
+    simd_float3 rmin = simd_make_float3(0.f), rmax = simd_make_float3(0.f);
+    simd_float3 pmin = simd_make_float3(0.f), pmax = simd_make_float3(0.f);
+    uint8_t rdig[CC_SHA256_DIGEST_LENGTH];
+    bool haveRdig = false, restSame = false;
+    bool wantRefit = sl && count >= kDynRefitMinIndices && n <= kDynRefitMaxVerts &&
+                     count <= kDynRefitMaxIndices && dyn_bounds_ok(posePtr, verts, &pmin, &pmax);
+    if (wantRefit) {
+        const NSUInteger vbytes = verts * 32u;
+        // Caller-supplied restPtr carries no generation token and the resident vertex
+        // buffer stores posed vertices, so keep hashing restPtr for soundness; when it
+        // matches the cached baseAccel, reuse the cached rest-pose bounds.
+        if (sl->hasBase && sl->baseAccel && CC_SHA256(restPtr, (CC_LONG)vbytes, rdig)) {
+            haveRdig = true;
+            restSame = memcmp(sl->restDigest, rdig, sizeof(rdig)) == 0;
+        }
+        if (restSame) {
+            rmin = sl->restMin; rmax = sl->restMax;
+        } else {
+            wantRefit = dyn_bounds_ok(restPtr, verts, &rmin, &rmax);
+        }
+    }
     if (wantRefit) {
         const float rd = simd_length(rmax - rmin), pd = simd_length(pmax - pmin);
         wantRefit = isfinite(rd) && isfinite(pd) && rd > 1e-6f && pd >= rd * 0.25f && pd <= rd * 4.0f;
     }
-    if (wantRefit) {
+    if (wantRefit && (haveRdig || CC_SHA256(restPtr, (CC_LONG)(verts * 32u), rdig))) {
         const MTLAccelerationStructureUsage u = MTLAccelerationStructureUsagePreferFastBuild | MTLAccelerationStructureUsageRefit;
         const NSUInteger vbytes = verts * 32u, ibytes = count * 4u;
-        uint8_t dig[CC_SHA256_DIGEST_LENGTH]; CC_SHA256_CTX ctx;
-        if (CC_SHA256_Init(&ctx) && CC_SHA256_Update(&ctx, restPtr, (CC_LONG)vbytes) &&
-            CC_SHA256_Update(&ctx, idxPtr, (CC_LONG)ibytes) && CC_SHA256_Final(dig, &ctx)) {
-            if (!sl->hasBase || !sl->baseAccel || memcmp(sl->restDigest, dig, sizeof(dig)) != 0) {
+        const bool idxGenHit = sl->hasBase && sl->baseAccel && idxGen != 0 &&
+                               sl->idxGen == idxGen && sl->idxOff == off;
+        uint8_t idig[CC_SHA256_DIGEST_LENGTH];
+        bool idxOk = idxGenHit, idxSame = idxGenHit;
+        if (!idxGenHit && CC_SHA256(idxPtr, (CC_LONG)ibytes, idig)) {
+            idxOk = true;
+            idxSame = sl->hasBase && sl->baseAccel && memcmp(sl->idxDigest, idig, sizeof(idig)) == 0;
+        }
+        if (idxOk) {
+            if (!restSame || !idxSame) {
                 id<MTLBuffer> restVb = shared(restPtr, vbytes); bool dummy = false;
                 if (!restVb || !bs_trace_blas_into(cb, restVb, 0, n, ib, off, count, pair, u, nil, &sl->baseAccel, NULL, &dummy, err, cap)) {
-                    sl->hasBase = false; return nil;
+                    sl->hasBase = false; sl->idxGen = 0; return nil;
                 }
-                memcpy(sl->restDigest, dig, sizeof(dig)); sl->hasBase = true;
+                memcpy(sl->restDigest, rdig, sizeof(rdig));
+                if (!idxGenHit) memcpy(sl->idxDigest, idig, sizeof(idig));
+                sl->restMin = rmin; sl->restMax = rmax;
+                sl->hasBase = true;
             }
+            sl->idxGen = idxGen; sl->idxOff = off;
             Accel live = bs_trace_blas_into(cb, vb, offset, n, ib, off, count, pair, u, sl->baseAccel, &sl->liveAccel, NULL, &refitted, err, cap);
             if (live) { if (refitted) ++g_dyn_refits; else ++g_dyn_rebuilds; }
             return live;
@@ -170,6 +204,8 @@ static bool parse_patch(const BsVertexPatch *pose, const uint32_t *s, NSUInteger
                         BsPatchRec *out, NSUInteger *outCount, bool *outMulti, char *err, size_t cap) {
     *outCount = 0; *outMulti = false;
     if (!pose) return true;
+    if (!s || !out || ns < 4 || ns % 4 || ns > UINT32_MAX || !nv || nv % 8)
+        return error(err, cap, "invalid Scene3D mesh range");
     const NSUInteger meshCount = ns / 4;
     if (pose->mesh != BsPatchMultiTag) {
         const NSUInteger last = ns - 4, cut = (NSUInteger)s[last] * 8;
@@ -201,14 +237,15 @@ static bool parse_patch(const BsVertexPatch *pose, const uint32_t *s, NSUInteger
             return error(err, cap, "invalid Scene3D dynamic mesh record");
         for (uint32_t q = 0; q < r; ++q)
             if (out[q].mesh == mid) return error(err, cap, "duplicate Scene3D dynamic mesh writer");
-        const uint32_t tag = s[4u * mid + 1u], icount = s[4u * mid + 3u];
+        const NSUInteger base = (NSUInteger)mid * 4u;
+        const uint32_t tag = s[base + 1u], icount = s[base + 3u];
         const bool pair = (tag & BsTwoPoses) != 0;
         const bool painted = (tag & BsPaint) != 0;
         if ((tag & BsGroom) || painted != ((rr & 1u) != 0) || pair != (poses == 2u) || (tag & BsCountMask) != vcount ||
             vcount == 0 || vcount > BsDynMaxVerts || icount == 0 || icount > BsDynMaxIndices || icount % 3u)
             return error(err, cap, "Scene3D dynamic mesh does not match bank layout");
         const uint64_t words = ((uint64_t)poses + (painted ? 1u : 0u)) * (uint64_t)vcount * 8u;
-        const NSUInteger firstW = (NSUInteger)s[4u * mid] * 8u;
+        const NSUInteger firstW = (NSUInteger)s[base] * 8u;
         if (words > pose->length - at || firstW > nv || words > nv - firstW)
             return error(err, cap, "Scene3D dynamic mesh payload out of range");
         out[r] = (BsPatchRec){ .mesh = mid, .data = pose->data + at, .words = (NSUInteger)words };
@@ -390,7 +427,7 @@ static bool dyn_apply_merge_patch(const BsVertexPatch *pose, NSData *rest, char 
         id<MTLBuffer> svb = dyn_stage_copy(sl, dev, recs[r].data, recs[r].words * 4);
         if (err && cap) err[0] = '\0';
         Accel blas = !svb ? nil : dyn_build_blas(cb, sl, svb, 0, n, indices, off, count, pair,
-                                                 restPtr, recs[r].data, idx + off, isMulti, err, cap);
+                                                 restPtr, recs[r].data, idx + off, indexGen, isMulti, err, cap);
         if (!blas) {
             if (svb && err && cap && err[0]) return false;
             return error(err, cap, svb ? "Scene3D BLAS build failed" : "Scene3D geometry allocation failed");
