@@ -301,7 +301,8 @@ kernel void react_fire(constant FireBox &s [[buffer(0)]],Grid wind [[texture(0)]
     // Match nozzle mass-flux to exit speed so fast jets do not suffer artificial lean blowoff.
     float fluxK=min(injRate/baseInj,6.f);
     float feed=max(pilot*fluxK,supply)+front*min(s.streams.x>0 ? 1.319f : 1.73f,burst*.288f);
-    v=mix(v,s.jet.xyz*(.39f+.61f*dry),1.f-exp(-injRate*pilot*dt));
+    float turbGate=smoothstep(0.f,.25f,s.jet.w);
+    v=mix(v,s.jet.xyz*mix(1.f,.39f+.61f*dry,turbGate),1.f-exp(-injRate*pilot*dt));
     float hot=0;
     if (cold) {
         smoke+=dt*8.4f*feed;

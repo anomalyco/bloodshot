@@ -93,7 +93,7 @@ void bs_aether_forget(void);
 void bs_aether_forget_slot(unsigned slot);
 void bs_aether_select_slot(unsigned slot);
 bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, unsigned mode,
-                    bool hasMoving, bool hasSettle, char *err, size_t cap);
+                    bool hasMoving, bool hasSettle, bool hasVisc, char *err, size_t cap);
 void bs_aether_reset_flowmap(id<MTLCommandBuffer> cb, const BsFireBox *box);
 bool bs_aether_fm_save(id<MTLCommandBuffer> cb, unsigned snapIdx, int tick, bool bothTex, char *err, size_t cap);
 bool bs_aether_fm_restore(id<MTLCommandBuffer> cb, unsigned snapIdx, int tick, bool bothTex, char *err, size_t cap);
@@ -108,6 +108,7 @@ typedef struct {
     id<MTLComputePipelineState> reactPipe;
     const BsMovingObbSet *moving;
     id<MTLTexture> meshVel;
+    float viscosity;
 } BsAetherStepSpec;
 
 typedef struct {

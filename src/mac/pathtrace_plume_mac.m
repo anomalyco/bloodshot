@@ -363,7 +363,8 @@ static bool advance(BsPlumeSlot *sl,BsFireBox box,int target,BsPlumePipe *pipe,c
             if (box.streams.x>0) sweep_streams(&box,recipe.jets);
             bool hasMov=(sl->meshVel!=nil || sl->moving.meta.x>0u);
             bool hasSettle=!(sl->solverFlags & BsPlumeCoupled) && box.solver.z>0.f;
-            if ((sl->solverFlags & BsPlumeAetherSimMask) || hasMov || hasSettle) {
+            bool hasVisc=!(sl->solverFlags & BsPlumeCoupled) && sl->viscosity>0.f;
+            if ((sl->solverFlags & BsPlumeAetherSimMask) || hasMov || hasSettle || hasVisc) {
                 BsFireBox simBox = box;
                 if ((sl->solverFlags & BsPlumeSteamOnly) && simd_reduce_max(simBox.power.xyz) <= 0.f) {
                     simBox.power.xyz = simd_make_float3(1.f, 1.f, 1.f);
@@ -380,6 +381,7 @@ static bool advance(BsPlumeSlot *sl,BsFireBox box,int target,BsPlumePipe *pipe,c
                         .prov = g_provisional, .p1 = g_pressure[1], .reactPipe = kernel[React],
                         .skinA = a->skin, .skinB = b->skin, .ashA = a->ash, .ashB = b->ash,
                         .moving = hasMov ? &sl->moving : NULL, .meshVel = sl->meshVel,
+                        .viscosity = hasVisc ? sl->viscosity : 0.f,
                     }, err, cap)) return false;
             } else {
                 if (!run(cb,sl,Predict,&box,@[a->flow,a->gas,g_advection,g_movingGas,g_spin,

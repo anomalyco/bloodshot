@@ -164,6 +164,41 @@ static bool ae_run_stokes_settle(id<MTLCommandBuffer> cb, const BsAetherStepSpec
     return true;
 }
 
+// Implicit damped-Jacobi kinematic-viscosity diffusion (I - nu * dt * laplacian) u = u*.
+// Uses an odd sweep count so the final result always lands in sp->prov or g_ae.curlTmp,
+// leaving g_ae.gasTmp free for ae_run_moving_solids without an extra blit copy.
+static bool ae_run_viscosity(id<MTLCommandBuffer> cb, const BsAetherStepSpec *sp,
+                             id<MTLTexture> __strong *uProv, bool open, char *err, size_t cap) {
+    const BsFireBox *box = sp->box;
+    NSUInteger w = (NSUInteger)box->grid.x, h = (NSUInteger)box->grid.y, d = (NSUInteger)box->grid.z;
+    double dt = (double)box->grid.w, nu = (double)sp->viscosity;
+    double hx = fmax((double)box->span.x / (double)w, 1e-6);
+    double hy = fmax((double)box->span.y / (double)h, 1e-6);
+    double hz = fmax((double)box->span.z / (double)d, 1e-6);
+    double ax = fmin(nu * dt / (hx * hx), 1e6);
+    double ay = fmin(nu * dt / (hy * hy), 1e6);
+    double az = fmin(nu * dt / (hz * hz), 1e6);
+    double aMax = fmax(ax, fmax(ay, az));
+    if (!(aMax > 0.0)) return true;
+    int sweeps = (aMax < 0.25) ? 3 : ((aMax < 2.0) ? 5 : 9);
+    simd_float4 meta = simd_make_float4((float)ax, (float)ay, (float)az, open ? 1.0f : 0.0f);
+    id<MTLTexture> uRhs = *uProv;
+    id<MTLTexture> buf[2] = { (uRhs == g_ae.curlTmp) ? sp->prov : g_ae.curlTmp, g_ae.gasTmp };
+    id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "AetherVol viscosity", err, cap);
+    if (!ce) return false;
+    for (int s = 0; s < sweeps; ++s) {
+        id<MTLTexture> uIn = (s == 0) ? uRhs : buf[(s - 1) & 1];
+        ae_enc_dispatch(ce, &(BsAeDispatchSpec){
+            .pass = AeViscDiffuse, .w = w, .h = h, .d = d,
+            .b0 = box, .l0 = sizeof(*box), .b1 = &meta, .l1 = sizeof(meta),
+            AE_TEX(uRhs, uIn, sp->shape, buf[s & 1]),
+        });
+    }
+    [ce endEncoding];
+    *uProv = buf[0];
+    return true;
+}
+
 static bool ae_run_moving_solids(id<MTLCommandBuffer> cb, const BsAetherStepSpec *sp,
                                  id<MTLTexture> __strong *uProv, id<MTLTexture> __strong *activeShape,
                                  char *err, size_t cap) {

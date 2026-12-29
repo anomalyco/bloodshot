@@ -14,7 +14,7 @@ enum {
     AeDirectL01, AeMultiCascade, AeClusterSteam, AeZero3, Ae36Capture, Ae36Prefilter, Ae36Blend,
     AeBakeWorley, AeCoupledRefine, AeCoupledInit, AeCoupledGather, AeCoupledSetup,
     AeDiffDown, AeDiffSmooth, AeDiffRestrict, AeDiffProlong, AeCoupledPhi, AeImpactMip, AeCoupledPack, AeExhaustWalk,
-    AeArAdvect, AeArMacCormack, AeArReflect, AeStokesSettle, AeMovingSolids, AeBakeWavelet, AePredictFire, AePipeCount
+    AeArAdvect, AeArMacCormack, AeArReflect, AeStokesSettle, AeViscDiffuse, AeMovingSolids, AeBakeWavelet, AePredictFire, AePipeCount
 };
 enum { MgLevels = 7 };
 
@@ -237,7 +237,7 @@ static bool ae_copy3(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture>
 }
 
 bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, unsigned mode,
-                    bool hasMoving, bool hasSettle, char *err, size_t cap) {
+                    bool hasMoving, bool hasSettle, bool hasVisc, char *err, size_t cap) {
     static NSString *const names[AePipeCount] = {
         @"ae_diverge_open", @"ae_solid_init", @"ae_solid_down", @"ae_mg_smooth", @"ae_mg_restrict",
         @"ae_mg_prolong", @"ae_project_open", @"ae_fm_predict", @"ae_fm_accum", @"ae_tex_rest", @"ae_curl_turb",
@@ -247,7 +247,7 @@ bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, un
         @"ae_coupled_setup", @"ae_coupled_down", @"ae_r5_smooth", @"ae_r5_restrict", @"ae_r5_prolong",
         @"ae_coupled_phi", @"ae_impact_mip", @"ae_coupled_pack", @"ae_exhaust_walk",
         @"ae_ar_advect", @"ae_ar_maccormack", @"ae_ar_reflect", @"ae_stokes_settle",
-        @"ae_apply_moving_solids", @"ae_bake_wavelet", @"predict_fire"
+        @"ae_visc_diffuse", @"ae_apply_moving_solids", @"ae_bake_wavelet", @"predict_fire"
     };
     if (!g_ae.pipes[AePredictFire] &&
         !bs_metal_archive_library_pipelines(lib, bs_plume_library_digest(), "aether",
@@ -257,7 +257,7 @@ bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, un
     NSUInteger w = (NSUInteger)box->grid.x, h = (NSUInteger)box->grid.y, d = (NSUInteger)box->grid.z;
     bool solChanged = false, fmChanged = false, majChanged = false, worleyChanged = false, waveChanged = false;
     BsAetherSlot *sl = ae_slot();
-    if (!(flags & BsPlumeImpact) && ((flags & BsPlumeAetherSimMask) || hasMoving || hasSettle)) {
+    if (!(flags & BsPlumeImpact) && ((flags & BsPlumeAetherSimMask) || hasMoving || hasSettle || hasVisc)) {
         NSUInteger lw = w, lh = h, ld = d;
         int levels = (flags & BsPlumeMultigrid) ? ae_mg_levels_for(w, h, d) : 1;
         for (int l = 0; l < levels; ++l) {
@@ -290,14 +290,14 @@ bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, un
             for (unsigned k = 0; k < BsAetherFmSnapCount; ++k) sl->fmSnap[k] = (BsAetherFmSnap){0};
         }
     }
-    if (!(flags & BsPlumeImpact) && ((flags & BsPlumeScaleInvariant) || hasMoving || hasSettle)) {
+    if (!(flags & BsPlumeImpact) && ((flags & BsPlumeScaleInvariant) || hasMoving || hasSettle || hasVisc)) {
         if (!ae_tex(&g_ae.curlTmp, w, h, d, MTLPixelFormatRGBA16Float, 1)) goto oom;
     }
     if (!(flags & BsPlumeImpact) && (flags & BsPlumeAdvectReflect)) {
         if (!ae_tex(&g_ae.arU1, w, h, d, MTLPixelFormatRGBA16Float, 1) ||
             !ae_tex(&g_ae.arU2, w, h, d, MTLPixelFormatRGBA16Float, 1)) goto oom;
     }
-    if (!(flags & BsPlumeImpact) && (hasMoving || hasSettle)) {
+    if (!(flags & BsPlumeImpact) && (hasMoving || hasSettle || hasVisc)) {
         if (!ae_tex(&g_ae.gasTmp, w, h, d, MTLPixelFormatRGBA16Float, 1)) goto oom;
     }
     if (!(flags & BsPlumeImpact) && hasMoving) {
@@ -478,6 +478,9 @@ static bool ae_step_once(id<MTLCommandBuffer> cb, const BsAetherStepSpec *sp,
     }
     if (!(flags & BsPlumeCoupled) && box->solver.z > 0.0f) {
         if (!ae_run_stokes_settle(cb, sp, &uProv, open, err, cap)) return false;
+    }
+    if (!(flags & BsPlumeCoupled) && sp->viscosity > 0.0f) {
+        if (!ae_run_viscosity(cb, sp, &uProv, open, err, cap)) return false;
     }
     id<MTLTexture> activeShape = sp->shape;
     bool hasMoving = (sp->meshVel != nil) || (sp->moving && sp->moving->meta.x > 0u);

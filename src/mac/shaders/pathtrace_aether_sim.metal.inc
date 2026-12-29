@@ -359,3 +359,40 @@ kernel void ae_project_open(constant FireBox &s [[buffer(0)]], constant MgLevel 
     wind.xyz = ae_walls(wind.xyz - 0.5f * grad, i, d, open, (uint(s.solver.x + 0.5f) & 2560u) != 0u);
     dst.write(half4(wind), i);
 }
+
+// Unconditionally stable damped-Jacobi sweep for implicit kinematic viscosity
+// (I - nu * dt * laplacian) u = u_rhs. meta = (alpha_x, alpha_y, alpha_z, open).
+// No-slip u = 0 on solid/closed faces (diag += 2 * alpha); zero-gradient on open faces.
+inline void ae_visc_accum(Grid uIn, Skin shape, int3 q, int3 dd, float a, bool open,
+                          thread float3 &sum, thread float &diag) {
+    if (any(q < 0) || any(q >= dd)) {
+        if (!(open && q.y >= 0)) diag += 2.0f * a;
+        return;
+    }
+    if (shape.read(uint3(q)).x > 0.99f) { diag += 2.0f * a; return; }
+    sum += a * voxel(uIn, uint3(q)).xyz;
+    diag += a;
+}
+
+kernel void ae_visc_diffuse(constant FireBox &s [[buffer(0)]], constant float4 &meta [[buffer(1)]],
+                            Grid uRhs [[texture(0)]], Grid uIn [[texture(1)]], Skin shape [[texture(2)]],
+                            Output uOut [[texture(3)]], uint3 i [[thread_position_in_grid]]) {
+    uint3 d = uint3(s.grid.xyz);
+    if (any(i >= d)) return;
+    if (shape.read(i).x > 0.99f) { uOut.write(half4(0.0h), i); return; }
+    bool open = meta.w > 0.5f;
+    int3 ii = int3(i), dd = int3(d);
+    float4 u0 = voxel(uRhs, i);
+    float3 sum = float3(0.0f);
+    float diag = 0.0f;
+    ae_visc_accum(uIn, shape, ii + int3(1, 0, 0), dd, meta.x, open, sum, diag);
+    ae_visc_accum(uIn, shape, ii + int3(-1, 0, 0), dd, meta.x, open, sum, diag);
+    ae_visc_accum(uIn, shape, ii + int3(0, 1, 0), dd, meta.y, open, sum, diag);
+    ae_visc_accum(uIn, shape, ii + int3(0, -1, 0), dd, meta.y, open, sum, diag);
+    ae_visc_accum(uIn, shape, ii + int3(0, 0, 1), dd, meta.z, open, sum, diag);
+    ae_visc_accum(uIn, shape, ii + int3(0, 0, -1), dd, meta.z, open, sum, diag);
+    float3 jac = (u0.xyz + sum) / (1.0f + diag);
+    float3 next = mix(voxel(uIn, i).xyz, jac, 6.0f / 7.0f);
+    next = ae_walls(next, i, d, open, (uint(s.solver.x + 0.5f) & 2560u) != 0u);
+    uOut.write(half4(float4(next, u0.w)), i);
+}

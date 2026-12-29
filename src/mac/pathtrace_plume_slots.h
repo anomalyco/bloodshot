@@ -17,6 +17,7 @@ typedef struct {
     NSData *identity;
     int solved;
     unsigned solverFlags, renderMode;
+    float viscosity;
     BsAetherUni aetherUni;
     BsPlumeState state[2], anchor[BsPlumeAnchors], hold[2];
     int keyTick[BsPlumeAnchors], holdTick;

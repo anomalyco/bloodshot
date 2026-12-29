@@ -389,6 +389,11 @@ static bool validate_plume(const BsObject *source,const BsAetherUni *fields,bool
         bs_err_set(err,cap,"Scene3D plume chemiluminescence must be finite and >= 0");
         return false;
     }
+    float visc=source->surface.w;
+    if (!isfinite(visc) || visc<0.f) {
+        bs_err_set(err,cap,"Scene3D plume viscosity must be finite and >= 0");
+        return false;
+    }
     if (!isfinite(dropletUm) || (dropletUm!=0.f && (dropletUm<2.f || dropletUm>200.f))) {
         bs_err_set(err,cap,"Scene3D plume droplet_um must be 0 or in [2, 200]");
         return false;

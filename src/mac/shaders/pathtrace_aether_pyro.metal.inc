@@ -343,16 +343,19 @@ inline float py_missing_energy(Grid u0, Grid u1, float3 uv, float ct, float3 h, 
 // 4 Kolmogorov-weighted (2^(-5/6 * k)) octaves of advected 3D wavelet curl (xyz) + scalar (w),
 // with Nyquist fade against the 2x refined voxel pitch h2 so sub-voxel bands never speckle.
 inline float4 py_wavelet_eval(texture3d<half, access::sample> wt, float3 xA, float3 xB,
-                              float w, float dr2, float baseLam, float h2, float seedO, float flameStretch) {
+                              float w, float dr2, float baseLam, float h2, float seedO,
+                              float flameStretch, float3 jetDir) {
     const float3x3 rot = float3x3(float3(0.80f, 0.60f, 0.0f),
                                   float3(-0.36f, 0.48f, 0.80f),
                                   float3(0.48f, -0.64f, 0.60f));
     const float kw[4] = { 1.0f, 0.5612f, 0.3150f, 0.1768f };
-    // Stretch along +Y for sinuous licking vertical flame tongues; keep smoke rolls isotropic.
-    float3 aniso = float3(1.0f, mix(0.92f, 0.46f, flameStretch), 1.0f);
+    // Stretch along the jet axis for sinuous licking flame tongues; keep smoke rolls isotropic.
+    // Exact identity with (1, invStretch, 1) when jetDir == (0, 1, 0).
+    float compress = 1.0f - mix(0.92f, 0.46f, flameStretch);
+    float invLam = 1.0f / max(baseLam, 1e-3f);
     // Tile holds 8 smooth cycles, so 1 wave = baseLam * 0.125.
-    float3 pA = (xA * aniso) / max(baseLam, 1e-3f) + seedO;
-    float3 pB = (xB * aniso) / max(baseLam, 1e-3f) + seedO;
+    float3 pA = (xA - jetDir * (dot(xA, jetDir) * compress)) * invLam + seedO;
+    float3 pB = (xB - jetDir * (dot(xB, jetDir) * compress)) * invLam + seedO;
     float4 acc = float4(0.0f);
     float wave = baseLam * 0.125f;
     for (int k = 0; k < 4; ++k) {

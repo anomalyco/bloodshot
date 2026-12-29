@@ -75,6 +75,8 @@ static bool distill_one(BsTrace *frame,const BsObject *source,NSUInteger srcIdx,
     dynamics.chemistry.y=0;
     dynamics.solver.w=0;
     NSMutableData *key=[NSMutableData dataWithBytes:&dynamics length:sizeof(dynamics)];
+    float visc=coupled ? 0.f : source->surface.w;
+    if (visc>0.f) [key appendBytes:&visc length:sizeof(visc)];
     BsMovingObbSet moving;
     collect_plume_key_and_lights(frame,objects,&box,age,shutter,&moving,key);
     bool hit=false;
@@ -82,6 +84,7 @@ static bool distill_one(BsTrace *frame,const BsObject *source,NSUInteger srcIdx,
     BsPlumeSlot *sl=bs_plume_acquire_slot(key,sflags,&slotIdx,&hit);
     sl->solverFlags=sflags;
     sl->renderMode=rmode;
+    sl->viscosity=visc;
     bs_aether_select_slot(slotIdx);
     sl->moving=moving;
     if (!hit) {
@@ -105,8 +108,9 @@ static bool distill_one(BsTrace *frame,const BsObject *source,NSUInteger srcIdx,
     fill_aether_uni(&sl->aetherUni,frame,source,&box,fields,sflags,rmode,coupled);
     bool hasMov=(sl->meshVel!=nil || sl->moving.meta.x>0u);
     bool hasSettle=!coupled && box.solver.z>0.f;
-    if ((sflags || rmode || hasMov || hasSettle) &&
-        !bs_aether_init(bs_plume_library(),&box,sflags,rmode,hasMov,hasSettle,err,cap)) {
+    bool hasVisc=visc>0.f;
+    if ((sflags || rmode || hasMov || hasSettle || hasVisc) &&
+        !bs_aether_init(bs_plume_library(),&box,sflags,rmode,hasMov,hasSettle,hasVisc,err,cap)) {
         bs_plume_slot_forget(slotIdx);
         return false;
     }

@@ -8,9 +8,13 @@ inline float4 ae_pullback_u(Grid rTex, Grid sF, Grid dF, float3 dc, float3 uvS, 
         (2.0f * h.z * span.z);
     float3x3 J = float3x3(float3(1,0,0) + dx, float3(0,1,0) + dy, float3(0,0,1) + dz);
     float det = determinant(J);
+    // Pure incompressible shear keeps det(J) == 1 while ||J||_F grows unboundedly;
+    // fade covector stretching smoothly under strong shear (e.g. fast jets near solids).
+    float jf2 = dot(J[0], J[0]) + dot(J[1], J[1]) + dot(J[2], J[2]);
     float4 sf = field(sF, uvS);
     float3 up = transpose(J) * sf.xyz;
-    float ok = (det > 0.28f && det < 3.5f && !rst) ? 0.82f : 0.0f;
+    float ok = (det > 0.28f && det < 3.5f && isfinite(jf2) && !rst)
+        ? (0.82f * (1.0f - smoothstep(6.0f, 14.0f, jf2))) : 0.0f;
     float4 df = rst ? float4(0.0f) : field(dF, dc);
     return float4(mix(sf.xyz, up, ok) + df.xyz, max(0.0f, sf.w + df.w));
 }
@@ -68,15 +72,16 @@ kernel void ae_fm_predict(constant FireBox &s [[buffer(0)]], constant MgLevel &m
     float w = 0.5f - 0.5f * cos(float(tick) * (6.28318530718f / 24.0f));
     float4 uFM = mix(uB, uA, w);
     float4 qFM = mix(gB, gA, w);
-    // Clamp against local neighborhood extrema and a continuous speed cap (no ringing or snap).
+    // Clamp both flow (velocity + temperature) and gas to the 8-corner donor extrema
+    // so CFL substepping cannot compound a per-step speed multiplier or inject a
+    // spurious velocity floor into quiescent/macro-scale flows.
     if (!all(isfinite(uFM))) uFM = uStd;
     if (!all(isfinite(qFM))) qFM = qStd;
-    float spd = length(uStd.xyz);
-    float cap = max(spd * 1.45f + 0.5f, 2.0f);
-    float fmSpd = length(uFM.xyz);
-    if (fmSpd > cap) uFM.xyz *= (cap / fmSpd);
-    uFM.w = max(0.0f, uFM.w);
-    if (!outDom) qFM = max(float4(0.0f), limited(gas, qFM, dc, float3(d)));
+    if (!outDom) {
+        uFM = limited(wind, uFM, dc, float3(d));
+        uFM.w = max(0.0f, uFM.w);
+        qFM = max(float4(0.0f), limited(gas, qFM, dc, float3(d)));
+    }
     uOut.write(half4(outDom ? uStd : mix(uStd, uFM, 0.78f)), i);
     qOut.write(half4(outDom ? float4(0.0f) : mix(qStd, qFM, 0.86f)), i);
 
@@ -102,14 +107,18 @@ kernel void ae_fm_accum(constant FireBox &s [[buffer(0)]], constant MgLevel &ml 
     float3 k = s.grid.w / s.span.xyz;
     float3 v0 = voxel(wind, i).xyz;
     float3 vm = field(wind, clamp(pos - 0.5f * k * v0, 0.0f, 1.0f)).xyz;
-    float3 dc = clamp(pos - k * vm, 0.0f, 1.0f);
+    float3 donor = pos - k * vm;
+    bool outDom = (ml.meta.x > 0.5f) && (any(donor < 0.0f) || any(donor > 1.0f));
+    float3 dc = clamp(donor, 0.0f, 1.0f);
     uint tick = uint(round(s.clock.x / s.grid.w)) % 24u;
     float4 dq = voxel(postQ, i) - voxel(advQ, i);
     float4 du = voxel(postU, i) - voxel(advU, i);
-    outDA.write(half4((tick == 0u ? float4(0.0f) : field(inDA, dc)) + dq), i);
-    outDB.write(half4((tick == 12u ? float4(0.0f) : field(inDB, dc)) + dq), i);
-    outFA.write(half4((tick == 0u ? float4(0.0f) : field(inFA, dc)) + du), i);
-    outFB.write(half4((tick == 12u ? float4(0.0f) : field(inFB, dc)) + du), i);
+    bool rstA = outDom || (tick == 0u);
+    bool rstB = outDom || (tick == 12u);
+    outDA.write(half4((rstA ? float4(0.0f) : field(inDA, dc)) + dq), i);
+    outDB.write(half4((rstB ? float4(0.0f) : field(inDB, dc)) + dq), i);
+    outFA.write(half4((rstA ? float4(0.0f) : field(inFA, dc)) + du), i);
+    outFB.write(half4((rstB ? float4(0.0f) : field(inFB, dc)) + du), i);
 }
 
 // Guard RGBA16F rest-map displacements only against non-finite values and fp16 overflow.
@@ -313,6 +322,8 @@ kernel void ae_refine(constant FireBox &s [[buffer(0)]], constant AetherUni &au 
     float4 gasW = gas;
     float3 uvShift = float3(0.0f);
     float crease = 1.0f;
+    float jetLen = length(s.jet.xyz);
+    float3 jetDir = (jetLen > 1e-5f) ? (s.jet.xyz / jetLen) : float3(0.0f, 1.0f, 0.0f);
     if (doWave) {
         uint per = ((mFlags & 4u) != 0u) ? 144u : 24u;
         float ph = s.clock.x / s.grid.w, ww = 0.5f - 0.5f * cos(ph * (6.28318530718f / float(per)));
@@ -326,7 +337,7 @@ kernel void ae_refine(constant FireBox &s [[buffer(0)]], constant AetherUni &au 
         float wk = (detailK > 0.01f ? min(detailK, 2.0f) : 1.0f) * (0.45f + 0.55f * s.jet.w) * turbGate;
         float4 wt = py_wavelet_eval(wavelet, pW + rA, pW + rB, ww, dot(rA - rB, rA - rB),
             max(1.15f * R, 8.0f * h2w) * 8.0f, h2w,
-            float(uint(s.chemistry.w) % 257u) * 0.137f, saturate(fuel * 1.6f));
+            float(uint(s.chemistry.w) % 257u) * 0.137f, saturate(fuel * 1.6f), jetDir);
         uvShift = (wt.xyz * (0.13f * R * wk * min(eAmp, 1.5f))) / s.span.xyz;
         float3 uvW = clamp(uv - uvShift, 0.0f, 1.0f);
         gasW = mix(field(q0, uvW), field(q1, uvW), s.clock.y);
@@ -464,7 +475,8 @@ kernel void ae_refine(constant FireBox &s [[buffer(0)]], constant AetherUni &au 
     float3 em = float3(0.0f);
     if (keep > 0.0f && (s.power.x + s.power.y + s.power.z) > 1e-4f) {
         if (doComb && (fuel > 0.004f || heat > 0.20f)) {
-            float hNorm = (s.lo.y + uv.y * s.span.y - s.tip.y) / max(s.chemistry.x, s.tip.w * 2.0f);
+            float3 worldPos = s.lo.xyz + uv * s.span.xyz;
+            float hNorm = dot(worldPos - s.tip.xyz, jetDir) / max(s.chemistry.x, s.tip.w * 2.0f);
             float4 ce = py_combustion_emit(s, float4(gasW.x, rho, fuel, gasW.w), heat, rho, wScalar, s.jet.w, au.pt1Flux.w, hNorm);
             em = ce.rgb * keep; sigma_t += ce.w * keep;
         } else if (!doComb && fuel > 0.008f) {
