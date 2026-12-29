@@ -28,6 +28,10 @@ pub struct GlueConfig {
     pub start_sleeping: bool = true
     /// Optional cap on how many bonds may snap in a single substep.
     pub max_breaks_per_substep: Option<u32> = .None
+    /// Evaluate quasi-static bond fracture with the 6-DOF static-equilibrium
+    /// solver (including unilateral Coulomb-friction support contacts) instead
+    /// of per-substep sequential-impulse loads.
+    pub static_equilibrium: bool = false
 }
 
 /// Emitted once when a `GlueGraph` bond exceeds its area-scaled impulse limit.
@@ -75,6 +79,7 @@ priv struct GlueBondState {
     priv shear_limit: f32
     priv torque_limit: f32
     priv max_breaks_cap: Option<u32>
+    priv static_eq: bool = false
     priv broken: bool = false
     priv peak_impulse: f32 = 0.0
     // Per-substep cached solver state.
@@ -135,6 +140,7 @@ priv fn glue_push_bonds(
             shear_limit: s_lim
             torque_limit: q_lim
             max_breaks_cap: config.max_breaks_per_substep
+            static_eq: config.static_equilibrium
         })
         pair_count_inc(mut w.joint_pair_counts, ba, bb)
         count += 1u32
@@ -364,13 +370,221 @@ priv fn solve_glue_position(bonds: Vec<GlueBondState>, mut bodies: Vec<RigidBody
     }
 }
 
+priv const GLUE_EQ_REST_LIN_SPEED_SQ: f32 = 0.25f32
+priv const GLUE_EQ_REST_ANG_SPEED_SQ: f32 = 1.0f32
+priv const GLUE_EQ_LIN_STIFF_PER_AREA: f64 = 1.0e6
+priv const GLUE_EQ_ANG_STIFF_PER_AREA: f64 = 5.0e5
+
+@inline priv fn body_is_quasi_static(b: RigidBodyState) -> bool {
+    if b.is_static || b.sleeping { return true }
+    b.vel.dot(b.vel) <= GLUE_EQ_REST_LIN_SPEED_SQ &&
+        b.omega.dot(b.omega) <= GLUE_EQ_REST_ANG_SPEED_SQ
+}
+
+@inline priv fn intern_equilibrium_body(
+    bi: u64,
+    bodies: Vec<RigidBodyState>,
+    gravity: V3,
+    mut body_map: Vec<Option<u32>>,
+    mut out: Vec<GlueEqBody>,
+) -> u32 {
+    if body_map[bi] is .Some(idx) { return idx }
+    let idx = out.len().to_u32()
+    let grounded = bodies[bi].is_static || bodies[bi].sleeping
+    let p = bodies[bi].pos
+    let m = if grounded { 0.0 } else { bodies[bi].mass.to_f64() }
+    let gs = bodies[bi].gravity_scale.to_f64()
+    let f = if grounded {
+        space3d.Vec3 {}
+    } else {
+        space3d.Vec3.new(
+            gravity.x.to_f64() * m * gs,
+            gravity.y.to_f64() * m * gs,
+            gravity.z.to_f64() * m * gs,
+        )
+    }
+    out.push(GlueEqBody {
+        com: space3d.Vec3.new(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()),
+        mass: if grounded { 1.0 } else { m },
+        force: f,
+        grounded,
+    })
+    body_map[bi] = .Some(idx)
+    idx
+}
+
+/// Mark every body reachable from a static body or a static/sleeping contact
+/// across active unbroken `static_eq` glue bonds so free-falling detached
+/// chunks do not contaminate the grounded equilibrium solve.
+priv fn mark_supported_shards(
+    bonds: Vec<GlueBondState>,
+    bodies: Vec<RigidBodyState>,
+    contacts: Vec<ContactConstraint>,
+    mut supported: Vec<bool>,
+) {
+    let nb = bodies.len()
+    supported.clear()
+    for i in 0..nb {
+        supported.push(bodies[i].is_static || bodies[i].sleeping)
+    }
+    for ci in 0..contacts.len() {
+        let ai = contacts[ci].body_a.to_u64()
+        let a_fixed = bodies[ai].is_static || bodies[ai].sleeping
+        match contacts[ci].body_b {
+            .None => { supported[ai] = true }
+            .Some(b) => {
+                let bi = b.to_u64()
+                let b_fixed = bodies[bi].is_static || bodies[bi].sleeping
+                if a_fixed { supported[bi] = true }
+                if b_fixed { supported[ai] = true }
+            }
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..bonds.len() {
+            if !bonds[i].active || bonds[i].broken || !bonds[i].static_eq { continue }
+            let ai = bonds[i].a.to_u64()
+            let bi = bonds[i].b.to_u64()
+            if supported[ai] && !supported[bi] { supported[bi] = true; changed = true }
+            else if supported[bi] && !supported[ai] { supported[ai] = true; changed = true }
+        }
+    }
+}
+
+/// Collect unilateral static/sleeping support contacts for the interned glued
+/// assembly. Returns `false` if an external awake dynamic body is impacting
+/// the assembly above the quasi-static speed threshold.
+priv fn collect_equilibrium_supports(
+    bodies: Vec<RigidBodyState>,
+    contacts: Vec<ContactConstraint>,
+    body_map: [Option<u32>],
+    mut out: Vec<GlueEqSupport>,
+) -> bool {
+    out.clear()
+    for ci in 0..contacts.len() {
+        let ai = contacts[ci].body_a.to_u64()
+        let b_opt = contacts[ci].body_b
+        let a_loc = body_map[ai]
+        let b_loc: Option<u32> = match b_opt { .Some(b) => body_map[b.to_u64()], .None => .None }
+        if a_loc.is_none() && b_loc.is_none() { continue }
+        let a_fixed = bodies[ai].is_static || bodies[ai].sleeping
+        let b_fixed = match b_opt {
+            .Some(b) => bodies[b.to_u64()].is_static || bodies[b.to_u64()].sleeping
+            .None => true
+        }
+        let pt = contacts[ci].point
+        let cn = contacts[ci].normal
+        let mu = std.f64.max(0.0, contacts[ci].mu_s.to_f64())
+        if a_loc is .Some(la) && !a_fixed && b_fixed {
+            out.push(GlueEqSupport {
+                body: la,
+                point: space3d.Vec3.new(pt.x.to_f64(), pt.y.to_f64(), pt.z.to_f64()),
+                normal: space3d.Vec3.new(cn.x.to_f64(), cn.y.to_f64(), cn.z.to_f64()),
+                friction: mu,
+            })
+        } else if b_loc is .Some(lb) && !b_fixed && a_fixed {
+            out.push(GlueEqSupport {
+                body: lb,
+                point: space3d.Vec3.new(pt.x.to_f64(), pt.y.to_f64(), pt.z.to_f64()),
+                normal: space3d.Vec3.new(-cn.x.to_f64(), -cn.y.to_f64(), -cn.z.to_f64()),
+                friction: mu,
+            })
+        } else if !a_fixed && !b_fixed && (a_loc.is_none() || b_loc.is_none()) {
+            let closing = -(contacts[ci].init_rel_vel.dot(cn))
+            if closing > 0.5f32 { return false }
+        }
+    }
+    true
+}
+
+/// Solve 6-DOF static equilibrium for all active, supported `static_eq` glue
+/// bonds, converting per-substep impulse limits to force/torque via `1 / dt`.
+/// Reuses `RigidScratch` buffers for zero warm-step heap allocations.
+priv fn evaluate_static_equilibrium(
+    bonds: Vec<GlueBondState>,
+    bodies: Vec<RigidBodyState>,
+    gravity: V3,
+    dt: f32,
+    mut sc: RigidScratch,
+) -> bool {
+    if !(dt > 0.0f32) || !std.f32.is_finite(dt) { return false }
+    let has_eq = for i in 0..bonds.len() {
+        if bonds[i].active && !bonds[i].broken && bonds[i].static_eq { break true }
+    } else { false }
+    if !has_eq { return false }
+
+    mark_supported_shards(bonds, bodies, sc.constraints, mut sc.geq_supported)
+    let nb = bodies.len()
+    sc.geq_body_map.clear()
+    for _ in 0..nb { sc.geq_body_map.push(.None) }
+    sc.geq_bond_map.clear()
+    for _ in 0..bonds.len() { sc.geq_bond_map.push(.None) }
+    sc.geq_bodies.clear()
+    sc.geq_bonds.clear()
+
+    let inv_dt = 1.0 / dt.to_f64()
+    for i in 0..bonds.len() {
+        if !bonds[i].active || bonds[i].broken || !bonds[i].static_eq { continue }
+        let ai = bonds[i].a.to_u64()
+        let bi = bonds[i].b.to_u64()
+        if !sc.geq_supported[ai] && !sc.geq_supported[bi] { continue }
+        let la = intern_equilibrium_body(ai, bodies, gravity, mut sc.geq_body_map, mut sc.geq_bodies)
+        let lb = intern_equilibrium_body(bi, bodies, gravity, mut sc.geq_body_map, mut sc.geq_bodies)
+        let anc = bodies[ai].pos.add(bonds[i].r_a)
+        let wn = vector_unit_or(bodies[ai].rot.rotate(bonds[i].normal_a), v3(0.0, 1.0, 0.0))
+        let safe_area = std.f64.max(bonds[i].area.to_f64(), 1.0e-6)
+        let k_lin = GLUE_EQ_LIN_STIFF_PER_AREA * safe_area
+        let k_ang = GLUE_EQ_ANG_STIFF_PER_AREA * safe_area
+        let q_lim = bonds[i].torque_limit.to_f64() * inv_dt
+        sc.geq_bond_map[i] = .Some(sc.geq_bonds.len().to_u32())
+        sc.geq_bonds.push(GlueEqBond {
+            a: la,
+            b: .Some(lb),
+            intact: true,
+            anchor: space3d.Vec3.new(anc.x.to_f64(), anc.y.to_f64(), anc.z.to_f64()),
+            normal: space3d.Vec3.new(wn.x.to_f64(), wn.y.to_f64(), wn.z.to_f64()),
+            k_axial: k_lin,
+            k_shear: k_lin,
+            k_bend: k_ang,
+            k_twist: k_ang,
+            tensile_limit: bonds[i].tensile_limit.to_f64() * inv_dt,
+            compressive_limit: bonds[i].compressive_limit.to_f64() * inv_dt,
+            shear_limit: bonds[i].shear_limit.to_f64() * inv_dt,
+            bend_limit: q_lim,
+            twist_limit: q_lim,
+        })
+    }
+    if sc.geq_bonds.is_empty() { return false }
+    if !collect_equilibrium_supports(bodies, sc.constraints, sc.geq_body_map, mut sc.geq_supports) {
+        return false
+    }
+    let opts = GlueEqOptions { max_iters: 512u32, tolerance: 1.0e-8 }
+    let rep = glueeq_solve(
+        sc.geq_bodies,
+        sc.geq_bonds,
+        sc.geq_supports,
+        opts,
+        mut sc.glue_eq,
+        mut sc.geq_out_bonds,
+        mut sc.geq_out_supports,
+    )
+    rep.converged && rep.regularized_pivots == 0u32
+}
+
 priv fn finalize_glue_bonds(
     mut bonds: Vec<GlueBondState>,
     bodies: Vec<RigidBodyState>,
     mut pair_counts: Map<u64, u32>,
+    gravity: V3,
+    dt: f32,
     t: f32,
+    mut sc: RigidScratch,
     mut breaks: Vec<GlueBreakEvent>,
 ) {
+    let use_eq = evaluate_static_equilibrium(bonds, bodies, gravity, dt, mut sc)
+    let dt64 = dt.to_f64()
     let snapped: u32 = 0
     for i in 0..bonds.len() {
         if !bonds[i].active || bonds[i].broken { continue }
@@ -378,24 +592,39 @@ priv fn finalize_glue_bonds(
             if snapped >= cap { continue }
         }
         let ai = bonds[i].a.to_u64()
+        let bi = bonds[i].b.to_u64()
         let wn = vector_unit_or(bodies[ai].rot.rotate(bonds[i].normal_a), v3(0.0, 1.0, 0.0))
-        let jl = bonds[i].accum_lin
-        let j_mag = jl.length()
-        if j_mag > bonds[i].peak_impulse { bonds[i].peak_impulse = j_mag }
-        // accum_lin is applied to A; positive along wn (A -> B) pulls A toward B (tension).
-        let jn = jl.dot(wn)
-        let j_shear = jl.sub(wn.mul(jn)).length()
-        let j_ang = bonds[i].accum_ang.length()
-        let over_tension = jn > bonds[i].tensile_limit
-        let over_comp = (-jn) > bonds[i].compressive_limit
-        let over_shear = j_shear > bonds[i].shear_limit
-        let over_torque = j_ang > bonds[i].torque_limit
-        if over_tension || over_comp || over_shear || over_torque {
+        let eq_idx: Option<u32> = if use_eq && bonds[i].static_eq &&
+            body_is_quasi_static(bodies[ai]) && body_is_quasi_static(bodies[bi]) {
+            sc.geq_bond_map[i]
+        } else {
+            .None
+        }
+        let (should_break, reported) = if eq_idx is .Some(ki) {
+            let k = ki.to_u64()
+            let f_imp = (glueeq_vec3_len(sc.geq_out_bonds[k].force) * dt64).to_f32()
+            let m_imp = (glueeq_vec3_len(sc.geq_out_bonds[k].torque) * dt64).to_f32()
+            if f_imp > bonds[i].peak_impulse { bonds[i].peak_impulse = f_imp }
+            (sc.geq_out_bonds[k].broken, std.num.max<f32>(f_imp, m_imp))
+        } else {
+            let jl = bonds[i].accum_lin
+            let j_mag = jl.length()
+            if j_mag > bonds[i].peak_impulse { bonds[i].peak_impulse = j_mag }
+            // accum_lin is applied to A; positive along wn (A -> B) pulls A toward B (tension).
+            let jn = jl.dot(wn)
+            let j_shear = jl.sub(wn.mul(jn)).length()
+            let j_ang = bonds[i].accum_ang.length()
+            let over = jn > bonds[i].tensile_limit ||
+                (-jn) > bonds[i].compressive_limit ||
+                j_shear > bonds[i].shear_limit ||
+                j_ang > bonds[i].torque_limit
+            (over, std.num.max<f32>(j_mag, j_ang))
+        }
+        if should_break {
             bonds[i].broken = true
             bonds[i].active = false
             pair_count_dec(mut pair_counts, bonds[i].a, bonds[i].b)
             let pos = bodies[ai].pos.add(bonds[i].r_a)
-            let reported = std.num.max<f32>(j_mag, j_ang)
             breaks.push(GlueBreakEvent {
                 a: bonds[i].a
                 b: bonds[i].b
