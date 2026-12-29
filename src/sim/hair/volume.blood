@@ -1,0 +1,473 @@
+/// Van Wyk (1946) Eulerian hair-hair volume-pressure grid, inter-strand
+/// Coulomb/viscous velocity coupling, `cling` cohesion (wet/styled clumping),
+/// and air entrainment (wake sheltering) for `src/sim/hair/`.
+///
+/// Each substep deposits segment volume fraction `phi` (weighted by guide
+/// multiplicity `stands_for` and tapered fibre cross-section), rest occupancy
+/// `usual`, momentum `phi * v`, and aligned tangent `phi * d` trilinearly into
+/// a bounded, world-snapped 3D AABB grid in deterministic `f64` order. A
+/// 27-cell `1-2-1` filter smooths the deposits before evaluating CFL-capped
+/// Van Wyk specific pressure `p / rho` (`C^1` onset at `phi = usual`, upper
+/// clamp `max_phi`), central-difference gradients, implicit backward-Euler
+/// `(slope, slow)` nodal couplings, and per-segment entrained air velocity.
+///
+/// Scratch buffers are reused in place (zero warm-step heap allocations within
+/// capacity) and bounded by a hard cell-count cap so runaway strands cannot OOM.
+///
+/// Attribution (MIT License elected from dual `MIT OR Apache-2.0`):
+/// Adapted from `voyager-so/physika` `cloth/src/hair/stages.h` and
+/// `cloth/src/hair/groomed.h` (commit `8afe8689e6494778b46c5f6d72001c03178362d1`),
+/// Copyright (c) 2026 Nullframe, Inc.
+namespace bloodshot
+
+priv const HAIRVOL_MAX_SPOTS_PER_SEG: u64 = 32
+priv const HAIRVOL_AIR_DENSITY: f64 = 1.2
+priv const HAIRVOL_AIR_MIX_LEN_M: f64 = 0.02
+priv const HAIRVOL_AIR_SPEED_FLOOR: f64 = 0.05
+priv const HAIRVOL_RUB_SPEED_FLOOR: f64 = 0.01
+priv const HAIRVOL_CLING_MIN_MU: f64 = 0.25
+priv const HAIRVOL_ONSET_WIDTH: f64 = 0.1
+priv const HAIRVOL_PRESS_DAMP: f64 = 0.25
+priv const HAIRVOL_MAX_FAST: f64 = 1.0e10
+priv const HAIRVOL_MAX_DRAG_RATE: f64 = 1.0e6
+priv const HAIRVOL_PHI_EPS: f64 = 1.0e-12
+
+/// Opt-in Eulerian hair-hair coupling parameters. All strengths default to
+/// `0.0` (disabled and bit-identical to the standalone strand solver).
+priv struct HairVolumeOptions {
+    /// Multiplier on Van Wyk (1946) fibre-mass pressure (`0.0` = off).
+    priv pressure_scale: f64 = 0.0
+    /// Inter-strand Coulomb-like friction coefficient (`0.0` = off; `0.3` typical).
+    priv friction: f64 = 0.0
+    /// Cohesion / clumping acceleration scale in m/s^2 (`0.0` = off; `2.0` typical).
+    priv cling: f64 = 0.0
+    /// Multiplier on air entrainment / wake sheltering (`0.0` = off; `1.0` full).
+    priv entrainment: f64 = 0.0
+    /// Extra viscous velocity-coupling rate toward local mean hair speed (1/s).
+    priv damping_scale: f64 = 0.0
+    /// Explicit cell size `dx` (m); `<= 0.0` chooses from root spacing.
+    priv cell_size_m: f64 = 0.0
+    /// Loose-packing reference volume fraction `phi_0` (`0.01` in `stages.h`).
+    priv rest_phi: f64 = 0.01
+    /// Upper volume-fraction clamp `phi_max` (random close packing of fibres).
+    priv max_phi: f64 = 0.65
+    /// Van Wyk compressibility constant `k_vw` (`0.01` in `stages.h:press`).
+    priv van_wyk_k: f64 = 0.01
+    /// Max pressure-wave travel in cells per substep (`0.5` in `stages.h`).
+    priv cfl_fraction: f64 = 0.5
+    /// Hard cap on total cells `nx * ny * nz` (clamped to `[64, 1_048_576]`).
+    priv max_cells: u64 = 262144
+    /// Hard cap on each grid axis (clamped to `[4, 256]`).
+    priv max_axis: u64 = 128
+    /// Use per-segment rest occupancy from `groomsim_calibrate_volume`.
+    priv use_calibrated_rest: bool = false
+}
+
+/// Sanitized scalar subset of `HairVolumeOptions` for one substep.
+priv struct HairVolParams {
+    priv pressure_scale: f64 = 0.0, priv friction: f64 = 0.0, priv cling: f64 = 0.0
+    priv entrainment: f64 = 0.0, priv damping_scale: f64 = 0.0
+    priv rest_phi: f64 = 0.01, priv max_phi: f64 = 0.65
+    priv van_wyk_k: f64 = 0.01, priv cfl: f64 = 0.5
+    priv max_cells: u64 = 262144, priv max_axis: u64 = 128
+    priv use_calibrated: bool = false
+}
+
+@inline priv fn hairvol_nonneg(v: f64, cap: f64) -> f64 {
+    if std.f64.is_finite(v) && v > 0.0 { std.f64.min(v, cap) } else { 0.0 }
+}
+@inline priv fn hairvol_is_active(opts: HairVolumeOptions) -> bool {
+    hairvol_nonneg(opts.pressure_scale, 1.0e6) > 0.0 ||
+        hairvol_nonneg(opts.friction, 1.0e3) > 0.0 ||
+        hairvol_nonneg(opts.cling, 1.0e5) > 0.0 ||
+        hairvol_nonneg(opts.entrainment, 1.0e3) > 0.0 ||
+        hairvol_nonneg(opts.damping_scale, HAIRVOL_MAX_DRAG_RATE) > 0.0
+}
+@inline priv fn hairvol_has_entrainment(opts: HairVolumeOptions) -> bool {
+    hairvol_nonneg(opts.entrainment, 1.0e3) > 0.0
+}
+
+priv fn hairvol_sanitize_params(opts: HairVolumeOptions, calibrated_ok: bool) -> HairVolParams {
+    let rest_phi = if std.f64.is_finite(opts.rest_phi) && opts.rest_phi > 1.0e-6 {
+        std.f64.min(opts.rest_phi, 0.9)
+    } else { 0.01 }
+    let max_phi = if std.f64.is_finite(opts.max_phi) && opts.max_phi > rest_phi {
+        std.f64.min(opts.max_phi, 0.95)
+    } else { std.f64.max(rest_phi, 0.65) }
+    let k_vw = if std.f64.is_finite(opts.van_wyk_k) && opts.van_wyk_k > 0.0 {
+        std.f64.min(opts.van_wyk_k, 100.0)
+    } else { 0.01 }
+    let cfl = if std.f64.is_finite(opts.cfl_fraction) && opts.cfl_fraction > 0.0 {
+        std.f64.clamp(opts.cfl_fraction, 1.0e-3, 1.0)
+    } else { 0.5 }
+    HairVolParams {
+        pressure_scale: hairvol_nonneg(opts.pressure_scale, 1.0e6),
+        friction: hairvol_nonneg(opts.friction, 1.0e3),
+        cling: hairvol_nonneg(opts.cling, 1.0e5),
+        entrainment: hairvol_nonneg(opts.entrainment, 1.0e3),
+        damping_scale: hairvol_nonneg(opts.damping_scale, HAIRVOL_MAX_DRAG_RATE),
+        rest_phi, max_phi, van_wyk_k: k_vw, cfl,
+        max_cells: std.num.clamp(opts.max_cells, HAIRVOL_MIN_CELLS, HAIRVOL_HARD_MAX_CELLS),
+        max_axis: std.num.clamp(opts.max_axis, HAIRVOL_MIN_AXIS, HAIRVOL_HARD_MAX_AXIS),
+        use_calibrated: opts.use_calibrated_rest && calibrated_ok,
+    }
+}
+
+@inline priv fn hairvol_fibre_area(f: HairFibre) -> f64 {
+    std.f64.PI * strand_sanitize_pos(f.radius_a, HAIR_MIN_RADIUS_M) *
+        strand_sanitize_pos(f.radius_b, HAIR_MIN_RADIUS_M)
+}
+@inline priv fn hairvol_fibre_density(f: HairFibre) -> f64 {
+    strand_sanitize_pos(strand_sanitize_pos(f.linear_density, 1.0e-18) / hairvol_fibre_area(f), 1.0)
+}
+@inline priv fn hairvol_fibre_fast(f: HairFibre) -> f64 {
+    std.f64.min(hairvol_nonneg(f.ea, 1.0e18) / strand_sanitize_pos(f.linear_density, 1.0e-18), HAIRVOL_MAX_FAST)
+}
+@inline priv fn hairvol_spot_count(seg_len: f64, dx: f64) -> u64 {
+    if !std.f64.is_finite(seg_len) || !(seg_len > 0.0) || !(dx > 0.0) { return 1 }
+    let ratio = seg_len / (1.2 * dx)
+    if !std.f64.is_finite(ratio) || ratio >= HAIRVOL_MAX_SPOTS_PER_SEG.to_f64() { return HAIRVOL_MAX_SPOTS_PER_SEG }
+    let c = std.f64.ceil(ratio)
+    if c <= 1.0 { 1 } else { c.to_u64() }
+}
+
+priv fn hairvol_splat_spot(
+    mut grid: HairVolumeGrid, x: space3d.Vec3, v: space3d.Vec3,
+    tangent: space3d.Vec3, room: f64, usual: f64,
+) {
+    if !(room > 0.0) || !std.f64.is_finite(room) { return }
+    let sc = match hairgrid_locate(grid, x) { .Some(s) => s, .None => { return } }
+    let vs = strand_sanitize_vec3(v)
+    let ts = strand_sanitize_vec3(tangent)
+    for e in 0..8u64 {
+        let r = room * hairgrid_corner_weight(sc, e)
+        if !(r > 0.0) { continue }
+        let ci = sc.base + hairgrid_corner_offset(grid, e)
+        let cur = grid.sums[ci]
+        let sgn = if cur.tx * ts.x + cur.ty * ts.y + cur.tz * ts.z < 0.0 { -1.0 } else { 1.0 }
+        grid.sums[ci] = HairVolSum {
+            phi: cur.phi + r, phi_usual: cur.phi_usual + r * usual,
+            mx: cur.mx + r * vs.x, my: cur.my + r * vs.y, mz: cur.mz + r * vs.z,
+            tx: cur.tx + r * ts.x * sgn, ty: cur.ty + r * ts.y * sgn, tz: cur.tz + r * ts.z * sgn,
+        }
+    }
+}
+
+/// Deposit all strand segments into `grid.sums` and compute volume-weighted `E / rho`.
+priv fn hairvol_splat_all(
+    mut grid: HairVolumeGrid, st: HairStrandStore,
+    strands: [HairStrandMeta], params: HairVolParams,
+) {
+    let inv_vol = 1.0 / (grid.dx * grid.dx * grid.dx)
+    if !std.f64.is_finite(inv_vol) { return }
+    let fast_num = 0.0
+    let fast_den = 0.0
+    for s in 0..strands.len() {
+        let m = strands[s]
+        let mult = hairvol_nonneg(m.stands_for, 1.0e9)
+        if m.count < 2 || !(mult > 0.0) { continue }
+        let rho = hairvol_fibre_density(m.fibre)
+        let f_fast = hairvol_fibre_fast(m.fibre)
+        for j in 1..m.count {
+            let idx = m.base + j
+            let prev = idx - 1
+            let seg_vol = mult * (st.seg_mass[idx] / rho)
+            if !std.f64.is_finite(seg_vol) || !(seg_vol > 0.0) { continue }
+            fast_num += seg_vol * f_fast
+            fast_den += seg_vol
+            let spots = hairvol_spot_count(st.length[idx], grid.dx)
+            let inv_sp = 1.0 / spots.to_f64()
+            let room = std.f64.min(seg_vol * inv_sp * inv_vol, 1.0e6)
+            let usual = if params.use_calibrated { grid.seg_usual[idx] } else { params.rest_phi }
+            let tang = hairquat_axis_z(st.q[idx])
+            for k in 0..spots {
+                let t = (k.to_f64() + 0.5) * inv_sp
+                let x = st.x[prev].scaled(1.0 - t).add(st.x[idx].scaled(t))
+                let v = st.v[prev].scaled(1.0 - t).add(st.v[idx].scaled(t))
+                hairvol_splat_spot(mut grid, x, v, tang, room, usual)
+            }
+        }
+    }
+    grid.fast = if fast_den > 0.0 && std.f64.is_finite(fast_num / fast_den) {
+        std.f64.min(fast_num / fast_den, HAIRVOL_MAX_FAST)
+    } else { 0.0 }
+    grid.common = if params.use_calibrated { grid.calibrated_common } else { params.rest_phi }
+}
+
+/// Van Wyk (1946) specific pressure `p / rho` (m^2/s^2), CFL-capped and `C^1` at `phi = usual`.
+priv fn hairvol_pressure(phi: f64, usual: f64, fast: f64, dx: f64, h: f64, params: HairVolParams) -> f64 {
+    if !(params.pressure_scale > 0.0) || !(phi > usual) || !(usual > 0.0) || !(h > 0.0) { return 0.0 }
+    let c2 = 3.0 * params.van_wyk_k * fast * phi * phi
+    let top = params.cfl * dx / h
+    let excess = phi / usual - 1.0
+    let smooth = excess * excess / (excess + HAIRVOL_ONSET_WIDTH)
+    let raw = params.pressure_scale * std.f64.min(c2, top * top) * smooth
+    let max_over = 2.0 * params.cfl * dx * dx / (h * h)
+    if std.f64.is_finite(raw) { std.f64.min(raw, max_over) } else { max_over }
+}
+
+/// 27-cell `1-2-1` binomial smoothing of `grid.sums` around `(i, j, k)`.
+priv fn hairvol_smooth_at(grid: HairVolumeGrid, i: u64, j: u64, k: u64) -> HairVolSum {
+    let acc = HairVolSum {}
+    let nx = grid.nx
+    let ny = grid.ny
+    let nz = grid.nz
+    for e in 0..27u64 {
+        let a = e % 3
+        let b = (e / 3) % 3
+        let d = e / 9
+        if (a == 0 && i == 0) || (a == 2 && i + 1 >= nx) { continue }
+        if (b == 0 && j == 0) || (b == 2 && j + 1 >= ny) { continue }
+        if (d == 0 && k == 0) || (d == 2 && k + 1 >= nz) { continue }
+        let w = (if a == 1 { 0.5 } else { 0.25 }) * (if b == 1 { 0.5 } else { 0.25 }) * (if d == 1 { 0.5 } else { 0.25 })
+        let s = grid.sums[(i + a - 1) + nx * ((j + b - 1) + ny * (k + d - 1))]
+        let sgn = if acc.tx * s.tx + acc.ty * s.ty + acc.tz * s.tz < 0.0 { -1.0 } else { 1.0 }
+        acc.phi += w * s.phi
+        acc.phi_usual += w * s.phi_usual
+        acc.mx += w * s.mx
+        acc.my += w * s.my
+        acc.mz += w * s.mz
+        acc.tx += w * s.tx * sgn
+        acc.ty += w * s.ty * sgn
+        acc.tz += w * s.tz * sgn
+    }
+    acc
+}
+
+/// Smooth moments, evaluate Van Wyk pressure (`settle`), and compute
+/// central-difference `-grad(p/rho)` and `+grad(phi)` (`push`).
+priv fn hairvol_solve_cells(mut grid: HairVolumeGrid, h: f64, params: HairVolParams) {
+    let nx = grid.nx
+    let ny = grid.ny
+    let nz = grid.nz
+    let nxy = nx * ny
+    let total = nxy * nz
+    let usual_floor = std.f64.max(0.2 * grid.common, 1.0e-9)
+    for c in 0..total {
+        let s = hairvol_smooth_at(grid, c % nx, (c / nx) % ny, c / nxy)
+        let phi_raw = if std.f64.is_finite(s.phi) && s.phi > 0.0 { s.phi } else { 0.0 }
+        let phi = std.f64.min(phi_raw, params.max_phi)
+        let inv_p = 1.0 / std.f64.max(phi_raw, HAIRVOL_PHI_EPS)
+        let usual = std.f64.max(s.phi_usual * inv_p, usual_floor)
+        let tr = space3d.Vec3.new(s.tx * inv_p, s.ty * inv_p, s.tz * inv_p)
+        let tl = std.f64.sqrt(tr.dot(tr))
+        let th = if tl > 1.0e-9 && std.f64.is_finite(tl) { tr.scaled(1.0 / tl) } else { space3d.Vec3 {} }
+        let over = hairvol_pressure(phi, usual, grid.fast, grid.dx, h, params)
+        grid.cells[c] = HairVolCell { vx: s.mx * inv_p, vy: s.my * inv_p, vz: s.mz * inv_p, phi, over }
+        grid.aux[c] = HairVolAux { tx: th.x, ty: th.y, tz: th.z, usual }
+    }
+    let half_inv = 0.5 / grid.dx
+    let max_acc = if h > 0.0 { params.cfl * grid.dx / (h * h) } else { 0.0 }
+    for c in 0..total {
+        let i = c % nx
+        let j = (c / nx) % ny
+        let k = c / nxy
+        if i == 0 || j == 0 || k == 0 || i + 1 >= nx || j + 1 >= ny || k + 1 >= nz { continue }
+        let p = space3d.Vec3.new(
+            -(grid.cells[c + 1].over - grid.cells[c - 1].over) * half_inv,
+            -(grid.cells[c + nx].over - grid.cells[c - nx].over) * half_inv,
+            -(grid.cells[c + nxy].over - grid.cells[c - nxy].over) * half_inv,
+        )
+        let pm = std.f64.sqrt(p.dot(p))
+        let pu = if !p.finite() { space3d.Vec3 {} } else if pm > max_acc && pm > 0.0 { p.scaled(max_acc / pm) } else { p }
+        grid.cells[c].px = pu.x
+        grid.cells[c].py = pu.y
+        grid.cells[c].pz = pu.z
+        grid.aux[c].gx = (grid.cells[c + 1].phi - grid.cells[c - 1].phi) * half_inv
+        grid.aux[c].gy = (grid.cells[c + nx].phi - grid.cells[c - nx].phi) * half_inv
+        grid.aux[c].gz = (grid.cells[c + nxy].phi - grid.cells[c - nxy].phi) * half_inv
+    }
+}
+
+/// Lateral cohesive acceleration toward higher smoothed `phi`, fading smoothly
+/// to zero at `phi >= usual` so locks never collapse past the packing floor.
+priv fn haircling_accel(
+    grad_phi: space3d.Vec3, tangent: space3d.Vec3,
+    phi: f64, usual: f64, dx: f64, h: f64, params: HairVolParams,
+) -> space3d.Vec3 {
+    if !(params.cling > 0.0) || !(phi > 0.0) || !(phi < usual) || !grad_phi.finite() { return space3d.Vec3 {} }
+    let u = phi / usual
+    let rem = 1.0 - u
+    let gate = std.f64.min(u / 0.05, 1.0) * rem * rem
+    let gp = grad_phi.sub(tangent.scaled(grad_phi.dot(tangent)))
+    let gm = std.f64.sqrt(gp.dot(gp))
+    if !(gm > 0.0) || !std.f64.is_finite(gm) { return space3d.Vec3 {} }
+    let mag = std.f64.min(params.cling * gate, 0.25 * dx / (h * h))
+    gp.scaled(mag / (gm + 0.25 * params.rest_phi / dx))
+}
+
+/// Sample the grid at one segment spot: `(force_rhs, drag_kg_s, local_wind)`.
+priv fn hairvol_eval_spot(
+    grid: HairVolumeGrid, x: space3d.Vec3, v: space3d.Vec3, tangent: space3d.Vec3,
+    m_spot: f64, air_per_area: f64, wind: space3d.Vec3, h: f64, params: HairVolParams,
+) -> (space3d.Vec3, f64, space3d.Vec3) {
+    let sc = match hairgrid_locate(grid, x) { .Some(s) => s, .None => { return (space3d.Vec3 {}, 0.0, wind) } }
+    let push = space3d.Vec3 {}
+    let mean_v = space3d.Vec3 {}
+    let g_phi = space3d.Vec3 {}
+    let phi = 0.0
+    let over = 0.0
+    let usual = 0.0
+    for e in 0..8u64 {
+        let w = hairgrid_corner_weight(sc, e)
+        let ci = sc.base + hairgrid_corner_offset(grid, e)
+        let cell = grid.cells[ci]
+        let ax = grid.aux[ci]
+        push = push.add(space3d.Vec3.new(cell.px, cell.py, cell.pz).scaled(w))
+        mean_v = mean_v.add(space3d.Vec3.new(cell.vx, cell.vy, cell.vz).scaled(w))
+        g_phi = g_phi.add(space3d.Vec3.new(ax.gx, ax.gy, ax.gz).scaled(w))
+        phi += cell.phi * w
+        over += cell.over * w
+        usual += ax.usual * w
+    }
+    let u_air = if params.entrainment > 0.0 && air_per_area > 0.0 && phi > 0.0 {
+        let diff = wind.sub(mean_v)
+        let held = params.entrainment * air_per_area * phi
+        let fresh = HAIRVOL_AIR_DENSITY * (std.f64.sqrt(diff.dot(diff)) + HAIRVOL_AIR_SPEED_FLOOR) / HAIRVOL_AIR_MIX_LEN_M
+        let denom = held + fresh
+        if std.f64.is_finite(denom) && denom > 0.0 {
+            mean_v.scaled(held).add(wind.scaled(fresh)).scaled(1.0 / denom)
+        } else { wind }
+    } else { wind }
+    let rel = strand_sanitize_vec3(v).sub(mean_v)
+    let phi_sat = std.f64.min(phi / params.rest_phi, 1.0)
+    let cling_mu = if params.cling > 0.0 { std.f64.max(params.friction, HAIRVOL_CLING_MIN_MU) } else { params.friction }
+    let rub = (params.friction * (over / grid.dx) + cling_mu * params.cling * phi_sat) /
+        (std.f64.sqrt(rel.dot(rel)) + HAIRVOL_RUB_SPEED_FLOOR)
+    let damp_p = if over > 0.0 { HAIRVOL_PRESS_DAMP * std.f64.sqrt(over) / grid.dx } else { 0.0 }
+    let rate = hairvol_nonneg(rub + damp_p + params.damping_scale * phi_sat, HAIRVOL_MAX_DRAG_RATE)
+    let acc = push.add(haircling_accel(g_phi, tangent, phi, std.f64.max(usual, 1.0e-9), grid.dx, h, params))
+    let rhs = acc.add(mean_v.scaled(rate)).scaled(m_spot)
+    let u_safe = strand_sanitize_vec3(u_air)
+    if !rhs.finite() { return (space3d.Vec3 {}, 0.0, u_safe) }
+    (rhs, m_spot * rate, u_safe)
+}
+
+/// Build the Eulerian grid from predicted substep poses and gather per-node
+/// `(node_slope, node_slow)` plus per-segment `seg_wind`.
+priv fn hairvol_build_and_gather(
+    mut grid: HairVolumeGrid, st: HairStrandStore,
+    strands: [HairStrandMeta], h: f64, options: HairStepOptions,
+) -> bool {
+    let n_nodes = st.x.len()
+    if strands.len() < 2 || n_nodes == 0 || !hairvol_is_active(options.volume) { return false }
+    let cal_ok = grid.calibrated_nodes == n_nodes && grid.seg_usual.len() == n_nodes
+    let params = hairvol_sanitize_params(options.volume, cal_ok)
+    if !hairgrid_configure(mut grid, st, strands, options.volume.cell_size_m, options.contact_gap_m, params) {
+        return false
+    }
+    hairgrid_ensure_nodes(mut grid, n_nodes)
+    let wind = strand_sanitize_vec3(options.wind)
+    for i in 0..n_nodes {
+        grid.node_slope[i] = space3d.Vec3 {}
+        grid.node_slow[i] = 0.0
+        grid.seg_wind[i] = wind
+    }
+    hairvol_splat_all(mut grid, st, strands, params)
+    hairvol_solve_cells(mut grid, h, params)
+    for s in 0..strands.len() {
+        let m = strands[s]
+        if m.count < 2 { continue }
+        let air_per_area = fibre_cox_normal_per_m(m.fibre) / hairvol_fibre_area(m.fibre)
+        for j in 1..m.count {
+            let idx = m.base + j
+            let prev = idx - 1
+            let spots = hairvol_spot_count(st.length[idx], grid.dx)
+            let inv_sp = 1.0 / spots.to_f64()
+            let m_spot = st.seg_mass[idx] * inv_sp
+            let tang = hairquat_axis_z(st.q[idx])
+            let w_sum = space3d.Vec3 {}
+            for k in 0..spots {
+                let t = (k.to_f64() + 0.5) * inv_sp
+                let one_t = 1.0 - t
+                let x = st.x[prev].scaled(one_t).add(st.x[idx].scaled(t))
+                let v = st.v[prev].scaled(one_t).add(st.v[idx].scaled(t))
+                let (rhs, dk, u_air) = hairvol_eval_spot(grid, x, v, tang, m_spot, air_per_area, wind, h, params)
+                grid.node_slope[idx] = grid.node_slope[idx].add(rhs.scaled(t))
+                grid.node_slow[idx] += dk * t
+                if j > 1 {
+                    grid.node_slope[prev] = grid.node_slope[prev].add(rhs.scaled(one_t))
+                    grid.node_slow[prev] += dk * one_t
+                }
+                w_sum = w_sum.add(u_air)
+            }
+            grid.seg_wind[idx] = w_sum.scaled(inv_sp)
+        }
+    }
+    true
+}
+
+/// Apply gathered volume, cling, and implicit friction forces, plus anisotropic
+/// Cox drag against entrained `seg_wind` when `use_entrainment` is `true`
+/// (paired with a zero-wind call to `strand_apply_stay_and_drag`).
+priv fn hairvol_apply_strand(
+    mut st: HairStrandStore, grid: HairVolumeGrid,
+    meta: HairStrandMeta, h: f64, use_entrainment: bool,
+) {
+    if meta.count < 2 { return }
+    let inv_h = 1.0 / h
+    let base = meta.base
+    for j in 1..meta.count {
+        let idx = base + j
+        let k_slow = grid.node_slow[idx] * inv_h
+        st.force[idx] = st.force[idx].add(grid.node_slope[idx]).sub(st.x[idx].sub(st.old_x[idx]).scaled(k_slow))
+        st.firm[idx] = hairsym_add(st.firm[idx], hairsym_diag(k_slow))
+    }
+    if !use_entrainment { return }
+    let c_norm_m = fibre_cox_normal_per_m(meta.fibre)
+    if !(c_norm_m > 0.0) { return }
+    let ratio = if std.f64.is_finite(meta.fibre.axial_drag_ratio) {
+        std.f64.clamp(meta.fibre.axial_drag_ratio, 0.0, 4.0)
+    } else { 0.5 }
+    for j in 1..meta.count {
+        let idx = base + j
+        let c_perp = 0.5 * c_norm_m * st.length[idx]
+        let d = hairquat_axis_z(st.q[idx])
+        let c_half = hairsym_add(hairsym_diag(c_perp), hairsym_outer(d, c_perp * (ratio - 1.0)))
+        let fw = hairsym_mul_vec(c_half, grid.seg_wind[idx])
+        st.force[idx] = st.force[idx].add(fw)
+        if j > 1 { st.force[idx - 1] = st.force[idx - 1].add(fw) }
+    }
+}
+
+/// Record each segment's current smoothed `phi` as its calibrated rest occupancy.
+priv fn hairvol_calibrate_rest(
+    mut grid: HairVolumeGrid, st: HairStrandStore, strands: [HairStrandMeta],
+    opts: HairVolumeOptions, contact_gap_m: f64,
+) {
+    let n_nodes = st.x.len()
+    if strands.len() < 2 || n_nodes == 0 { return }
+    let params = hairvol_sanitize_params(opts, false)
+    if !hairgrid_configure(mut grid, st, strands, opts.cell_size_m, contact_gap_m, params) { return }
+    hairvol_splat_all(mut grid, st, strands, params)
+    hairvol_solve_cells(mut grid, 0.0, params)
+    grid.seg_usual.clear()
+    grid.seg_usual.reserve(n_nodes)
+    for _ in 0..n_nodes { grid.seg_usual.push(params.rest_phi) }
+    let floor_u = 0.2 * params.rest_phi
+    let sum_u = 0.0
+    let cnt_u: u64 = 0
+    for s in 0..strands.len() {
+        let m = strands[s]
+        for j in 1..m.count {
+            let idx = m.base + j
+            let mid = st.x[idx - 1].add(st.x[idx]).scaled(0.5)
+            let phi = match hairgrid_locate(grid, mid) {
+                .Some(sc) => {
+                    let acc = 0.0
+                    for e in 0..8u64 {
+                        acc += grid.cells[sc.base + hairgrid_corner_offset(grid, e)].phi * hairgrid_corner_weight(sc, e)
+                    }
+                    acc
+                }
+                .None => 0.0,
+            }
+            let u = std.f64.clamp(phi, floor_u, params.max_phi)
+            grid.seg_usual[idx] = u
+            sum_u += u
+            cnt_u += 1
+        }
+    }
+    grid.calibrated_common = if cnt_u > 0 { std.f64.max(sum_u / cnt_u.to_f64(), floor_u) } else { params.rest_phi }
+    grid.calibrated_nodes = n_nodes
+}

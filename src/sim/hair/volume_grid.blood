@@ -1,0 +1,273 @@
+/// Bounded, reusable 3D Eulerian lattice storage and trilinear stencil helpers
+/// for `src/sim/hair/volume.blood`.
+///
+/// Buffers never shrink and are reused in place (zero warm-step heap allocations
+/// while active bounds stay within capacity). A hard cell-count cap and
+/// overflow-safe axis fitting ensure runaway or extreme-coordinate strands
+/// cannot OOM or overflow integer indexing.
+///
+/// Attribution (MIT License elected from dual `MIT OR Apache-2.0`):
+/// The padded world-snapped lattice layout, root-spacing cell-size heuristic,
+/// and 8-corner trilinear stencil are adapted from `voyager-so/physika`
+/// `cloth/src/hair/groomed.h` and `cloth/src/hair/stages.h` (commit
+/// `8afe8689e6494778b46c5f6d72001c03178362d1`),
+/// Copyright (c) 2026 Nullframe, Inc.
+namespace bloodshot
+
+priv const HAIRVOL_MIN_CELLS: u64 = 64
+priv const HAIRVOL_HARD_MAX_CELLS: u64 = 1048576
+priv const HAIRVOL_MIN_AXIS: u64 = 4
+priv const HAIRVOL_HARD_MAX_AXIS: u64 = 256
+priv const HAIRVOL_MIN_DX_M: f64 = 1.0e-4
+priv const HAIRVOL_MAX_DX_M: f64 = 1.0e3
+priv const HAIRVOL_SNAP_LIMIT: f64 = 1.0e7
+
+/// Raw trilinearly deposited cell sums (64 bytes, `Copy`).
+@derive(Copy)
+priv struct HairVolSum {
+    priv phi: f64 = 0.0, priv phi_usual: f64 = 0.0
+    priv mx: f64 = 0.0, priv my: f64 = 0.0, priv mz: f64 = 0.0
+    priv tx: f64 = 0.0, priv ty: f64 = 0.0, priv tz: f64 = 0.0
+}
+
+/// Smoothed pressure acceleration, mean velocity, `phi`, and `p / rho` (64 bytes).
+@derive(Copy)
+priv struct HairVolCell {
+    priv px: f64 = 0.0, priv py: f64 = 0.0, priv pz: f64 = 0.0
+    priv vx: f64 = 0.0, priv vy: f64 = 0.0, priv vz: f64 = 0.0
+    priv phi: f64 = 0.0, priv over: f64 = 0.0
+}
+
+/// Smoothed `grad(phi)`, mean unit tangent, and local `usual` (56 bytes).
+@derive(Copy)
+priv struct HairVolAux {
+    priv gx: f64 = 0.0, priv gy: f64 = 0.0, priv gz: f64 = 0.0
+    priv tx: f64 = 0.0, priv ty: f64 = 0.0, priv tz: f64 = 0.0
+    priv usual: f64 = 0.01
+}
+
+@derive(Copy)
+priv struct HairVolAxis { priv low: f64 = 0.0, priv count: u64 = 4 }
+
+@derive(Copy)
+priv struct HairVolStencil {
+    priv base: u64 = 0, priv fx: f64 = 0.0, priv fy: f64 = 0.0, priv fz: f64 = 0.0
+}
+
+/// Reusable Eulerian grid and per-node gather buffers owned by `HairGroomSim`.
+priv struct HairVolumeGrid {
+    priv nx: u64 = 0, priv ny: u64 = 0, priv nz: u64 = 0
+    priv low: space3d.Vec3 = space3d.Vec3 {}
+    priv dx: f64 = 0.01, priv common: f64 = 0.01, priv fast: f64 = 0.0
+    priv cached_spacing: f64 = 0.0, priv spacing_strands: u64 = 0
+    priv calibrated_nodes: u64 = 0, priv calibrated_common: f64 = 0.01
+    priv sums: Vec<HairVolSum> = []
+    priv cells: Vec<HairVolCell> = []
+    priv aux: Vec<HairVolAux> = []
+    priv node_slope: Vec<space3d.Vec3> = []
+    priv node_slow: Vec<f64> = []
+    priv seg_wind: Vec<space3d.Vec3> = []
+    priv seg_usual: Vec<f64> = []
+}
+
+/// Pre-size grid cell buffers (never shrinks; grows with 2x slack up to `cap`).
+priv fn hairgrid_ensure_cells(mut grid: HairVolumeGrid, needed: u64, cap: u64) {
+    let c = std.num.clamp(cap, HAIRVOL_MIN_CELLS, HAIRVOL_HARD_MAX_CELLS)
+    let want = std.num.min(needed, c)
+    if grid.sums.len() >= want { return }
+    let doubled = if want <= c / 2 { want * 2 } else { c }
+    let target = std.num.min(std.num.max(doubled, std.num.min(1024u64, c)), c)
+    let add = target - grid.sums.len()
+    grid.sums.reserve(add)
+    grid.cells.reserve(add)
+    grid.aux.reserve(add)
+    for _ in 0..add {
+        grid.sums.push(HairVolSum {})
+        grid.cells.push(HairVolCell {})
+        grid.aux.push(HairVolAux {})
+    }
+}
+
+/// Pre-size per-node gather buffers without shrinking existing capacity.
+priv fn hairgrid_ensure_nodes(mut grid: HairVolumeGrid, node_count: u64) {
+    if grid.node_slope.len() >= node_count { return }
+    let add = node_count - grid.node_slope.len()
+    grid.node_slope.reserve(add)
+    grid.node_slow.reserve(add)
+    grid.seg_wind.reserve(add)
+    for _ in 0..add {
+        grid.node_slope.push(space3d.Vec3 {})
+        grid.node_slow.push(0.0)
+        grid.seg_wind.push(space3d.Vec3 {})
+    }
+}
+
+/// Allocation-free mean nearest-root spacing (subsampled to `<= 128` roots, cached).
+priv fn hairgrid_root_spacing(mut grid: HairVolumeGrid, strands: [HairStrandMeta]) -> f64 {
+    let n = strands.len()
+    if n < 2 { return 0.01 }
+    if grid.spacing_strands == n && grid.cached_spacing > 0.0 { return grid.cached_spacing }
+    let stride = std.num.max(1u64, n / 128u64)
+    let sum = 0.0
+    let counted: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let ri = strands[i].rest_root
+        let best2 = 1.0e300
+        let j: u64 = 0
+        while j < n {
+            if j != i {
+                let d = strands[j].rest_root.sub(ri)
+                let d2 = d.dot(d)
+                if std.f64.is_finite(d2) && d2 < best2 { best2 = d2 }
+            }
+            j += stride
+        }
+        if best2 < 1.0e200 {
+            sum += std.f64.sqrt(best2)
+            counted += 1
+        }
+        i += stride
+    }
+    let sp = if counted > 0 { std.f64.clamp(sum / counted.to_f64(), HAIRVOL_MIN_DX_M, 1.0) } else { 0.01 }
+    grid.cached_spacing = sp
+    grid.spacing_strands = n
+    sp
+}
+
+/// Overflow-safe 1D axis covering `[lo, hi]` with 2-cell padding; snaps to `dx`
+/// when in range, otherwise centers an `axis_cap`-cell window on `center`.
+priv fn hairgrid_fit_axis(lo: f64, hi: f64, center: f64, dx: f64, axis_cap: u64) -> HairVolAxis {
+    let cap = std.num.max(axis_cap, HAIRVOL_MIN_AXIS)
+    let in_snap = std.f64.is_finite(hi - lo) &&
+        std.f64.abs(lo) <= HAIRVOL_SNAP_LIMIT * dx && std.f64.abs(hi) <= HAIRVOL_SNAP_LIMIT * dx
+    if in_snap {
+        let from_f = std.f64.floor(lo / dx) - 2.0
+        let count_f = (std.f64.ceil(hi / dx) + 2.0) - from_f + 1.0
+        if std.f64.is_finite(count_f) && count_f <= cap.to_f64() {
+            return HairVolAxis { low: from_f * dx, count: std.num.max(count_f.to_u64(), HAIRVOL_MIN_AXIS) }
+        }
+    }
+    let mid = if std.f64.is_finite(center) { center } else { 0.0 }
+    HairVolAxis { low: mid - 0.5 * (cap - 1).to_f64() * dx, count: cap }
+}
+
+@inline priv fn hairgrid_shrink_axis(ax: HairVolAxis, center: f64, dx: f64) -> HairVolAxis {
+    let next = std.num.max(HAIRVOL_MIN_AXIS, (ax.count * 3) / 4)
+    HairVolAxis { low: center - 0.5 * (next - 1).to_f64() * dx, count: next }
+}
+
+/// Shrink the largest axis until `nx * ny * nz <= max_cells` (overflow-safe).
+priv fn hairgrid_clamp_axes(
+    mut ax: HairVolAxis, mut ay: HairVolAxis, mut az: HairVolAxis,
+    center: space3d.Vec3, dx: f64, max_cells: u64,
+) {
+    for _ in 0..32u64 {
+        if ax.count * ay.count <= max_cells / az.count { return }
+        if ax.count >= ay.count && ax.count >= az.count && ax.count > HAIRVOL_MIN_AXIS {
+            ax = hairgrid_shrink_axis(ax, center.x, dx)
+        } else if ay.count >= az.count && ay.count > HAIRVOL_MIN_AXIS {
+            ay = hairgrid_shrink_axis(ay, center.y, dx)
+        } else if az.count > HAIRVOL_MIN_AXIS {
+            az = hairgrid_shrink_axis(az, center.z, dx)
+        } else { return }
+    }
+}
+
+/// Fit the bounded 3D lattice around all finite strand nodes and zero buffers.
+priv fn hairgrid_configure(
+    mut grid: HairVolumeGrid, st: HairStrandStore, strands: [HairStrandMeta],
+    cell_size_m: f64, contact_gap_m: f64, params: HairVolParams,
+) -> bool {
+    let lo = space3d.Vec3.new(1.0e300, 1.0e300, 1.0e300)
+    let hi = space3d.Vec3.new(-1.0e300, -1.0e300, -1.0e300)
+    let root_sum = space3d.Vec3 {}
+    let root_n: u64 = 0
+    let any = false
+    for s in 0..strands.len() {
+        let m = strands[s]
+        let r = st.x[m.base]
+        if r.finite() && std.f64.abs(r.x) < 1.0e100 && std.f64.abs(r.y) < 1.0e100 && std.f64.abs(r.z) < 1.0e100 {
+            root_sum = root_sum.add(r)
+            root_n += 1
+        }
+        for i in 0..m.count {
+            let p = st.x[m.base + i]
+            if !p.finite() { continue }
+            lo = space3d.Vec3.new(std.f64.min(lo.x, p.x), std.f64.min(lo.y, p.y), std.f64.min(lo.z, p.z))
+            hi = space3d.Vec3.new(std.f64.max(hi.x, p.x), std.f64.max(hi.y, p.y), std.f64.max(hi.z, p.z))
+            any = true
+        }
+    }
+    if !any { return false }
+    let mid_box = space3d.Vec3.new(lo.x + 0.5 * (hi.x - lo.x), lo.y + 0.5 * (hi.y - lo.y), lo.z + 0.5 * (hi.z - lo.z))
+    let center = if root_n > 0 { root_sum.scaled(1.0 / root_n.to_f64()) } else if mid_box.finite() { mid_box } else { space3d.Vec3 {} }
+    let gap = if std.f64.is_finite(contact_gap_m) && contact_gap_m > 0.0 { contact_gap_m } else { 0.001 }
+    let wide = std.f64.max(hi.x - lo.x, std.f64.max(hi.y - lo.y, hi.z - lo.z))
+    let dx = if std.f64.is_finite(cell_size_m) && cell_size_m > 0.0 {
+        std.f64.clamp(cell_size_m, HAIRVOL_MIN_DX_M, HAIRVOL_MAX_DX_M)
+    } else {
+        let sp = hairgrid_root_spacing(mut grid, strands)
+        let wide_dx = if std.f64.is_finite(wide) { std.f64.min(wide / 64.0, HAIRVOL_MAX_DX_M) } else { 0.01 }
+        std.f64.clamp(std.f64.max(std.f64.max(2.0 * sp, 4.0 * gap), wide_dx), HAIRVOL_MIN_DX_M, HAIRVOL_MAX_DX_M)
+    }
+    let ax = hairgrid_fit_axis(lo.x, hi.x, center.x, dx, params.max_axis)
+    let ay = hairgrid_fit_axis(lo.y, hi.y, center.y, dx, params.max_axis)
+    let az = hairgrid_fit_axis(lo.z, hi.z, center.z, dx, params.max_axis)
+    // Coarsen `dx` for moderately wide grooms over `max_cells`; runaway bounds window around roots.
+    let total_f = ax.count.to_f64() * ay.count.to_f64() * az.count.to_f64()
+    if total_f > params.max_cells.to_f64() && std.f64.is_finite(wide) && wide <= 256.0 * dx {
+        let dx2 = std.f64.clamp(dx * std.f64.cbrt(total_f / params.max_cells.to_f64()) * 1.05, dx, HAIRVOL_MAX_DX_M)
+        if dx2 > dx {
+            dx = dx2
+            ax = hairgrid_fit_axis(lo.x, hi.x, center.x, dx, params.max_axis)
+            ay = hairgrid_fit_axis(lo.y, hi.y, center.y, dx, params.max_axis)
+            az = hairgrid_fit_axis(lo.z, hi.z, center.z, dx, params.max_axis)
+        }
+    }
+    hairgrid_clamp_axes(mut ax, mut ay, mut az, center, dx, params.max_cells)
+    let total = ax.count * ay.count * az.count
+    if total > params.max_cells || !(dx > 0.0) { return false }
+    hairgrid_ensure_cells(mut grid, total, params.max_cells)
+    grid.nx = ax.count
+    grid.ny = ay.count
+    grid.nz = az.count
+    grid.low = space3d.Vec3.new(ax.low, ay.low, az.low)
+    grid.dx = dx
+    let z_sum = HairVolSum {}
+    let z_cell = HairVolCell {}
+    let z_aux = HairVolAux { usual: params.rest_phi }
+    for c in 0..total {
+        grid.sums[c] = z_sum
+        grid.cells[c] = z_cell
+        grid.aux[c] = z_aux
+    }
+    true
+}
+
+@inline priv fn hairgrid_locate(grid: HairVolumeGrid, x: space3d.Vec3) -> Option<HairVolStencil> {
+    if grid.nx < 4 || grid.ny < 4 || grid.nz < 4 { return .None }
+    let inv_dx = 1.0 / grid.dx
+    let yx = (x.x - grid.low.x) * inv_dx
+    let yy = (x.y - grid.low.y) * inv_dx
+    let yz = (x.z - grid.low.z) * inv_dx
+    if !(yx >= 1.0 && yy >= 1.0 && yz >= 1.0 &&
+        yx < (grid.nx - 2).to_f64() && yy < (grid.ny - 2).to_f64() && yz < (grid.nz - 2).to_f64()) {
+        return .None
+    }
+    let ix = std.f64.floor(yx).to_u64()
+    let iy = std.f64.floor(yy).to_u64()
+    let iz = std.f64.floor(yz).to_u64()
+    .Some(HairVolStencil {
+        base: ix + grid.nx * (iy + grid.ny * iz),
+        fx: yx - ix.to_f64(), fy: yy - iy.to_f64(), fz: yz - iz.to_f64(),
+    })
+}
+@inline priv fn hairgrid_corner_weight(sc: HairVolStencil, e: u64) -> f64 {
+    (if (e & 1) != 0 { sc.fx } else { 1.0 - sc.fx }) *
+        (if (e & 2) != 0 { sc.fy } else { 1.0 - sc.fy }) *
+        (if (e & 4) != 0 { sc.fz } else { 1.0 - sc.fz })
+}
+@inline priv fn hairgrid_corner_offset(grid: HairVolumeGrid, e: u64) -> u64 {
+    (e & 1) + grid.nx * (((e >> 1) & 1) + grid.ny * ((e >> 2) & 1))
+}

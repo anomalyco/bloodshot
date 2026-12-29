@@ -3,8 +3,10 @@
 /// sphere/capsule/plane collision with implicit linearized plane penalty and
 /// Coulomb friction, and `Groom3D`-compatible polyline/knot output.
 ///
-/// Leaves the Van Wyk Eulerian volume grid, hair-hair `cling`, air entrainment,
-/// and public `HairWorld` API for the follow-up PR.
+/// Supports opt-in Van Wyk Eulerian volume pressure, inter-strand friction,
+/// `cling` cohesion, and air entrainment via `volume.blood` (default-off and
+/// bit-identical when disabled). Leaves the public `HairWorld` API for a
+/// follow-up PR.
 ///
 /// Attribution (MIT License elected from dual `MIT OR Apache-2.0`):
 /// The multi-strand initialization, substep root interpolation, and implicit
@@ -105,6 +107,7 @@ priv struct HairStrandMeta {
     priv base: u64 = 0
     priv count: u64 = 0
     priv total_length: f64 = 0.0
+    priv stands_for: f64 = 1.0
     priv fibre: HairFibre = HairFibre {}
     priv skin_q0: HairQuat = HairQuat {}
     priv rest_root: space3d.Vec3 = space3d.Vec3 {}
@@ -130,6 +133,7 @@ priv struct HairGroomSim {
     priv store: HairStrandStore = HairStrandStore {}
     priv colliders: Vec<HairCollider> = []
     priv scratch: StrandScratch = StrandScratch {}
+    priv volume: HairVolumeGrid = HairVolumeGrid {}
     priv frame_tmp: Vec<HairQuat> = []
 }
 
@@ -234,6 +238,7 @@ priv fn groomsim_add_strand_tapered(
         base,
         count: n,
         total_length: total_len,
+        stands_for: hairvol_nonneg(spec.stands_for, 1.0e9),
         fibre: f,
         skin_q0: sim.frame_tmp[0],
         rest_root: p0,
@@ -367,20 +372,39 @@ priv fn groomsim_apply_contacts(
     }
 }
 
-/// Step one strand through a single substep of duration `h`.
-priv fn groomsim_step_strand(
+/// Pre-size the Eulerian volume grid and per-node gather buffers so subsequent
+/// volume-enabled `groomsim_step` calls make zero heap allocations while the
+/// active grid stays within `cells` (clamped to `HAIRVOL_HARD_MAX_CELLS`).
+priv fn groomsim_reserve_volume(mut sim: HairGroomSim, cells: u64) {
+    let cap = std.num.clamp(cells, HAIRVOL_MIN_CELLS, HAIRVOL_HARD_MAX_CELLS)
+    hairgrid_ensure_cells(mut sim.volume, cap, cap)
+    hairgrid_ensure_nodes(mut sim.volume, sim.store.x.len())
+}
+
+/// Calibrate per-segment rest volume fraction `usual` from the current pose for
+/// use with `HairVolumeOptions.use_calibrated_rest`.
+priv fn groomsim_calibrate_volume(
+    mut sim: HairGroomSim,
+    volume: HairVolumeOptions,
+    contact_gap_m: f64,
+) {
+    hairvol_calibrate_rest(mut sim.volume, sim.store, sim.strands, volume, contact_gap_m)
+}
+
+/// Run Newton rounds and finish one strand whose substep has already begun.
+priv fn groomsim_solve_strand(
     mut store: HairStrandStore,
     mut scratch: StrandScratch,
     colliders: [HairCollider],
+    volume: HairVolumeGrid,
+    vol_ready: bool,
     meta: HairStrandMeta,
-    alpha: f64,
+    root_pos: space3d.Vec3,
+    root_turn: HairQuat,
     h: f64,
     options: HairStepOptions,
     mut report: HairStepReport,
 ) {
-    let root_pos = meta.root0.scaled(1.0 - alpha).add(meta.root1.scaled(alpha))
-    let root_turn = hairquat_nlerp(meta.turn0, meta.turn1, alpha)
-    strand_begin_substep(mut store, meta.base, meta.count, root_pos, root_turn, meta.skin_q0, h, options.gravity)
     strand_scratch_reset_aitken(mut scratch, meta.count)
     let rounds = if options.max_rounds > 0u32 { options.max_rounds } else { 1u32 }
     let tol = if std.f64.is_finite(options.tolerance_m) && options.tolerance_m > 0.0 {
@@ -393,12 +417,17 @@ priv fn groomsim_step_strand(
     } else {
         1.0e3
     }
+    let use_ent = vol_ready && hairvol_has_entrainment(options.volume)
+    let base_wind = if use_ent { space3d.Vec3 {} } else { options.wind }
     let part = 0.0
     let last_move = 0.0
     for _ in 0..rounds {
         strand_apply_stay_and_drag(
-            mut store, meta.base, meta.count, root_pos, root_turn, h, meta.fibre, options.wind,
+            mut store, meta.base, meta.count, root_pos, root_turn, h, meta.fibre, base_wind,
         )
+        if vol_ready {
+            hairvol_apply_strand(mut store, volume, meta, h, use_ent)
+        }
         groomsim_apply_contacts(mut store, meta, colliders, h, options)
         let (mv, regs) = strand_sweep_newton(
             mut store, meta.base, meta.count, h, meta.fibre.damping_s,
@@ -416,8 +445,37 @@ priv fn groomsim_step_strand(
     }
 }
 
+/// Step all strands through one volume-coupled substep (`begin -> grid -> solve`).
+priv fn groomsim_substep_volume(
+    mut sim: HairGroomSim,
+    alpha: f64,
+    h: f64,
+    options: HairStepOptions,
+    mut report: HairStepReport,
+) {
+    let n_strands = sim.strands.len()
+    for s in 0..n_strands {
+        let meta = sim.strands[s]
+        let root_pos = meta.root0.scaled(1.0 - alpha).add(meta.root1.scaled(alpha))
+        let root_turn = hairquat_nlerp(meta.turn0, meta.turn1, alpha)
+        strand_begin_substep(mut sim.store, meta.base, meta.count, root_pos, root_turn, meta.skin_q0, h, options.gravity)
+    }
+    let vol_ready = hairvol_build_and_gather(mut sim.volume, sim.store, sim.strands, h, options)
+    for s in 0..n_strands {
+        let meta = sim.strands[s]
+        let root_pos = meta.root0.scaled(1.0 - alpha).add(meta.root1.scaled(alpha))
+        let root_turn = hairquat_nlerp(meta.turn0, meta.turn1, alpha)
+        groomsim_solve_strand(
+            mut sim.store, mut sim.scratch, sim.colliders, sim.volume, vol_ready,
+            meta, root_pos, root_turn, h, options, mut report,
+        )
+    }
+}
+
 /// Advance all strands by `dt` seconds. Zero heap allocations once strands are
-/// added. Non-finite or non-positive `dt` (or an empty groom) is a safe no-op.
+/// added (and, when `options.volume` is active, once the grid capacity covers
+/// the active cell count). Non-finite or non-positive `dt` (or an empty groom)
+/// is a safe no-op.
 priv fn groomsim_step(mut sim: HairGroomSim, dt: f64, options: HairStepOptions) -> HairStepReport {
     let report = HairStepReport {}
     if !std.f64.is_finite(dt) || !(dt > 0.0) || sim.strands.is_empty() {
@@ -429,13 +487,21 @@ priv fn groomsim_step(mut sim: HairGroomSim, dt: f64, options: HairStepOptions) 
     if !(h > 0.0) || !std.f64.is_finite(1.0 / (h * h)) { return report }
     report.substeps = subs
     let n_strands = sim.strands.len()
+    let use_vol = n_strands >= 2 && hairvol_is_active(options.volume)
     for sub in 0..subs {
         let alpha = (sub + 1u32).to_f64() * inv_subs
+        if use_vol {
+            groomsim_substep_volume(mut sim, alpha, h, options, mut report)
+            continue
+        }
         for s in 0..n_strands {
             let meta = sim.strands[s]
-            groomsim_step_strand(
-                mut sim.store, mut sim.scratch, sim.colliders,
-                meta, alpha, h, options, mut report,
+            let root_pos = meta.root0.scaled(1.0 - alpha).add(meta.root1.scaled(alpha))
+            let root_turn = hairquat_nlerp(meta.turn0, meta.turn1, alpha)
+            strand_begin_substep(mut sim.store, meta.base, meta.count, root_pos, root_turn, meta.skin_q0, h, options.gravity)
+            groomsim_solve_strand(
+                mut sim.store, mut sim.scratch, sim.colliders, sim.volume, false,
+                meta, root_pos, root_turn, h, options, mut report,
             )
         }
     }
