@@ -17,7 +17,8 @@ all pinned read-only from the upstream Blood toolchain snapshot, plus an Objecti
   EXR plates without crossing BGRA8. See [Linux support](docs/setup.md#linux-headless).
 - **Windows (`src/win/`):** mirrors the Linux host. `src/win/canvas.c` shares the CPU reference
   passes; `src/win/text.c`, `src/win/outline.c`, `src/win/image.c`, `src/win/custom.c`, and
-  `src/win/track.c` provide native DirectWrite, WIC, and Win32 implementations.
+  `src/win/track.c` provide native DirectWrite, WIC, and Win32 implementations (`src/win/png_check.h`
+  validates PNG chunks and IDAT deflate streams before WIC decode, also used in `src/linux/trace/maps.c` on Windows).
   `src/package.blood` lists the exact `c_sources` for each platform link.
 
 ## 1. The compile-time DAG
@@ -198,7 +199,8 @@ Encoder                                   AVAssetWriter (H.264, HEVC, ProRes 444
   build and declared env; the project stores only the pose, never an executable path).
   `src/project/media/take_player.blood` manages the producer channel across seeks and manifest reloads.
   `src/take_ipc.h` defines the exchange used by `src/mac/take_reader_mac.m` and
-  `src/linux/video.c` (also on Windows): preflight indexes integer presentation starts without
+  `src/linux/video.c` (also on Windows; `src/linux/video_bind_cache.h` caches the last uploaded
+  external image slot and per-reader RGBA buffer for non-live frames): preflight indexes integer presentation starts without
   spawning a producer; playback sends two native `u32`s (slot, picture) and receives tight BGRA8.
   A failed read retires the stream; both the composite and each take source report hashes. POSIX
   uses a private socket pair; Windows builds the player first and passes anonymous pipe handles
@@ -391,6 +393,11 @@ Encoder                                   AVAssetWriter (H.264, HEVC, ProRes 444
   bounded `[0, 1]` stratified transmittance and drops non-finite or negative RGB strata, while
   multi-spp transport and chart measurements stay unbiased. Corona emission keeps clipped asinh quadrature;
   `Corona3D.extinction` opts into attenuation along the visible column and photosphere rays.
+  Metal `Plume3D` volumetric transport (`pathtrace_aether_mac.m`, `pathtrace_aether_shade.h`,
+  `src/mac/shaders/pathtrace_aether_refine.metal.inc`) accepts an optional 104-float `BS_PLUME_EXT`
+  (`-4`, `src/gpu/pathtrace_draw_abi.h`) companion record when `PlumeShape3D` or `PlumeLook3D` is
+  non-default, hashing only `shape` into the fluid-sim checkpoint key so `look` edits reuse cached
+  solves (rejected on Linux/Windows in `src/linux/trace/scene_validate.h`).
 - **Reconstruction and temporal shots.** `pathtrace_resolve_mac.m` filters demodulated diffuse
   and glossy light separately and restores albedo once (`denoise_passes` 0–6, default 0; `phi_n`,
   `phi_z`; stopped at instance/material ID seams; glossy taps bounded by a GGX cone at the
