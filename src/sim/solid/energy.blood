@@ -1,0 +1,565 @@
+/// Mean-dilatation (F-bar / B-bar) hyperelastic Neo-Hookean energy, exact
+/// analytic nodal gradients, and PSD-projected 3x3-block cell Hessians for
+/// Cartesian Finite Cell Method (`FcmMesh`) Q1 hex elements.
+///
+/// Per-cell energy (Nagtegaal, Parks & Rice 1974; Simo, Taylor & Pister 1985):
+///   E = sum_q w_q * mu * ((|F_q|^2 - 3) / 2 + phi(j_q))
+///     + (V_all * lambda / 2) * (J_bar - 1)^2
+///     + sum_q w_q * (mu * damp / dt) * |E_G(F_q) - E_G(F0_q)|^2 + E_empty
+/// where `j_q = det(F_q)` and `J_bar = (sum_q w_q * j_q) / V_all` holds volume
+/// over the whole cell to eliminate volumetric locking on Q1 hexes at `nu = 0.49`.
+///
+/// `phi(j)` equals `-ln(j)` for `j >= 0.01` and continues as a `C^2` (hence `C^1`)
+/// strictly convex parabola below `j = 0.01`, so flattened and inverted cells
+/// (`j <= 0`) retain finite, strictly restoring gradients without `ln(<= 0)`.
+/// Cut cells (`V_all < h^3 * (1 - 1e-6)`) add an affine-invariant empty-octant
+/// stabilizer `E_empty` (in the spirit of ghost penalties, Burman 2010) that
+/// costs zero energy on any rigid or uniform affine deformation.
+///
+/// Attribution (MIT License elected from dual `MIT OR Apache-2.0`):
+/// Adapted from `voyager-so/physika` `cloth/src/inside.h` (`Inside`: `flat`,
+/// `rest`, `energy`, `look`, `row`, `eigen`, `raise`), commit
+/// `8afe8689e6494778b46c5f6d72001c03178362d1`, Copyright (c) 2026 Nullframe, Inc.
+/// (Pending consolidation into `THIRD-PARTY-NOTICES.md` alongside `lids.blood`
+/// and `fcm.blood`.)
+namespace bloodshot
+
+priv const FCM_J_MIN: f64 = 0.01
+priv const FCM_EMPTY_STAB: f64 = 0.01
+priv const FCM_FULL_FRAC: f64 = 1.0 - 1.0e-6
+priv const FCM_INV_SQRT2: f64 = 0.7071067811865476
+/// Upper-triangular 3x3 corner-pair blocks per 8-node hex cell (`8 * 9 / 2`).
+priv const FCM_CELL_BLOCKS: u64 = 36
+priv const FCM_MIN_YOUNG_PA: f64 = 1.0e-3
+/// Sanitized Poisson's ratio bounds, strictly inside `(-0.99, 0.499]`.
+priv const FCM_MIN_POISSON: f64 = -0.989999
+priv const FCM_MAX_POISSON: f64 = 0.499
+
+/// Isotropic hyperelastic material parameters in SI units (32 bytes, `Copy`).
+@derive(Copy)
+priv struct FcmMaterial {
+    priv young_pa: f64 = 1.0e5
+    priv poisson: f64 = 0.45
+    priv density: f64 = 1000.0
+    /// Kelvin-Voigt Green-strain damping time constant in seconds (`>= 0`).
+    priv damping: f64 = 0.0
+}
+
+/// Derived Lame and bulk moduli in SI units (40 bytes, `Copy`).
+@derive(Copy)
+priv struct FcmLame {
+    priv mu: f64, priv lambda: f64, priv kappa: f64, priv density: f64, priv damping: f64,
+}
+
+/// Row-major 3x3 `f64` matrix (`m[3 * r + c]`, 72 bytes, stack-only).
+priv struct FcmMat3 { priv m: [f64; 9] }
+
+/// Per-cell empty-octant affine-invariant stabilization basis (stack-only).
+priv struct FcmEmptyRest { priv active: bool, priv k: [f64; 8], priv mean: [space3d.Vec3; 8] }
+
+/// Sanitize `FcmMaterial` so non-finite or out-of-range values never produce NaN.
+@inline priv fn fcmat_sanitize(mat: FcmMaterial) -> FcmMaterial {
+    let e = if std.f64.is_finite(mat.young_pa) && mat.young_pa > 0.0 { std.f64.max(mat.young_pa, FCM_MIN_YOUNG_PA) } else { 1.0e5 }
+    let nu = if std.f64.is_finite(mat.poisson) { std.f64.clamp(mat.poisson, FCM_MIN_POISSON, FCM_MAX_POISSON) } else { 0.45 }
+    let rho = if std.f64.is_finite(mat.density) && mat.density > 0.0 { mat.density } else { 1000.0 }
+    let damp = if std.f64.is_finite(mat.damping) && mat.damping > 0.0 { mat.damping } else { 0.0 }
+    FcmMaterial { young_pa: e, poisson: nu, density: rho, damping: damp }
+}
+
+/// Compute Lame moduli (`mu`, `lambda`) and bulk modulus `kappa` from `mat`.
+@inline priv fn fcmat_lame(mat: FcmMaterial) -> FcmLame {
+    let s = fcmat_sanitize(mat)
+    let one_p = 1.0 + s.poisson
+    let one_m2 = 1.0 - 2.0 * s.poisson
+    let mu = s.young_pa / (2.0 * one_p)
+    let lambda = s.young_pa * s.poisson / (one_p * one_m2)
+    let kappa = s.young_pa / (3.0 * one_m2)
+    FcmLame { mu, lambda, kappa, density: s.density, damping: s.damping }
+}
+
+/// Upper-triangular packed index for corner pair `(a, b)` with `0 <= a <= b < 8`.
+@inline priv fn fcmat_tri_idx(a: u64, b: u64) -> u64 { a * 8 - (a * (a + 1)) / 2 + b }
+
+@inline priv fn fcmat_zero() -> FcmMat3 { FcmMat3 { m: [0.0; 9] } }
+
+@inline priv fn fcmat_zero8() -> [FcmMat3; 8] {
+    [fcmat_zero(), fcmat_zero(), fcmat_zero(), fcmat_zero(), fcmat_zero(), fcmat_zero(), fcmat_zero(), fcmat_zero()]
+}
+
+@inline priv fn fcmat_eye(s: f64) -> FcmMat3 {
+    FcmMat3 { m: [s, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, s] }
+}
+
+@inline priv fn fcmat_add(a: FcmMat3, b: FcmMat3) -> FcmMat3 {
+    let (x, y) = (a.m, b.m)
+    FcmMat3 { m: [x[0] + y[0], x[1] + y[1], x[2] + y[2], x[3] + y[3], x[4] + y[4], x[5] + y[5], x[6] + y[6], x[7] + y[7], x[8] + y[8]] }
+}
+
+@inline priv fn fcmat_scale(a: FcmMat3, s: f64) -> FcmMat3 {
+    let x = a.m
+    FcmMat3 { m: [x[0] * s, x[1] * s, x[2] * s, x[3] * s, x[4] * s, x[5] * s, x[6] * s, x[7] * s, x[8] * s] }
+}
+
+@inline priv fn fcmat_add_scaled(a: FcmMat3, b: FcmMat3, s: f64) -> FcmMat3 {
+    let (x, y) = (a.m, b.m)
+    FcmMat3 { m: [
+        x[0] + y[0] * s, x[1] + y[1] * s, x[2] + y[2] * s,
+        x[3] + y[3] * s, x[4] + y[4] * s, x[5] + y[5] * s,
+        x[6] + y[6] * s, x[7] + y[7] * s, x[8] + y[8] * s,
+    ] }
+}
+
+@inline priv fn fcmat_transpose(a: FcmMat3) -> FcmMat3 {
+    let m = a.m
+    FcmMat3 { m: [m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]] }
+}
+
+@inline priv fn fcmat_mul(a: FcmMat3, b: FcmMat3) -> FcmMat3 {
+    let (x, y) = (a.m, b.m)
+    FcmMat3 { m: [
+        x[0] * y[0] + x[1] * y[3] + x[2] * y[6], x[0] * y[1] + x[1] * y[4] + x[2] * y[7], x[0] * y[2] + x[1] * y[5] + x[2] * y[8],
+        x[3] * y[0] + x[4] * y[3] + x[5] * y[6], x[3] * y[1] + x[4] * y[4] + x[5] * y[7], x[3] * y[2] + x[4] * y[5] + x[5] * y[8],
+        x[6] * y[0] + x[7] * y[3] + x[8] * y[6], x[6] * y[1] + x[7] * y[4] + x[8] * y[7], x[6] * y[2] + x[7] * y[5] + x[8] * y[8],
+    ] }
+}
+
+@inline priv fn fcmat_mul_vec(a: FcmMat3, v: space3d.Vec3) -> space3d.Vec3 {
+    let m = a.m
+    space3d.Vec3.new(m[0] * v.x + m[1] * v.y + m[2] * v.z, m[3] * v.x + m[4] * v.y + m[5] * v.z, m[6] * v.x + m[7] * v.y + m[8] * v.z)
+}
+
+@inline priv fn fcmat_mul_t_vec(a: FcmMat3, v: space3d.Vec3) -> space3d.Vec3 {
+    let m = a.m
+    space3d.Vec3.new(m[0] * v.x + m[3] * v.y + m[6] * v.z, m[1] * v.x + m[4] * v.y + m[7] * v.z, m[2] * v.x + m[5] * v.y + m[8] * v.z)
+}
+
+@inline priv fn fcmat_outer(u: space3d.Vec3, v: space3d.Vec3) -> FcmMat3 {
+    FcmMat3 { m: [u.x * v.x, u.x * v.y, u.x * v.z, u.y * v.x, u.y * v.y, u.y * v.z, u.z * v.x, u.z * v.y, u.z * v.z] }
+}
+
+@inline priv fn fcmat_col(a: FcmMat3, c: u64) -> space3d.Vec3 {
+    space3d.Vec3.new(a.m[c], a.m[3 + c], a.m[6 + c])
+}
+
+@inline priv fn fcmat_frob_sq(a: FcmMat3) -> f64 {
+    let m = a.m
+    m[0] * m[0] + m[1] * m[1] + m[2] * m[2] + m[3] * m[3] + m[4] * m[4] + m[5] * m[5] + m[6] * m[6] + m[7] * m[7] + m[8] * m[8]
+}
+
+@inline priv fn fcmat_cofactor(f: FcmMat3) -> FcmMat3 {
+    let m = f.m
+    FcmMat3 { m: [
+        m[4] * m[8] - m[5] * m[7], m[5] * m[6] - m[3] * m[8], m[3] * m[7] - m[4] * m[6],
+        m[2] * m[7] - m[1] * m[8], m[0] * m[8] - m[2] * m[6], m[1] * m[6] - m[0] * m[7],
+        m[1] * m[5] - m[2] * m[4], m[2] * m[3] - m[0] * m[5], m[0] * m[4] - m[1] * m[3],
+    ] }
+}
+
+@inline priv fn fcmat_det_with_cof(f: FcmMat3, cof: FcmMat3) -> f64 {
+    f.m[0] * cof.m[0] + f.m[1] * cof.m[1] + f.m[2] * cof.m[2]
+}
+
+@inline priv fn fcmat_green_strain(f: FcmMat3) -> FcmMat3 {
+    fcmat_scale(fcmat_add(fcmat_mul(fcmat_transpose(f), f), fcmat_eye(-1.0)), 0.5)
+}
+
+/// Invert a symmetric positive-definite 3x3 block with safe diagonal fallback.
+priv fn fcmat_invert_spd3(a: FcmMat3) -> FcmMat3 {
+    let tr = a.m[0] + a.m[4] + a.m[8]
+    let cof = fcmat_cofactor(a)
+    let det = fcmat_det_with_cof(a, cof)
+    let scale = std.f64.max(tr * tr * tr, 1.0e-30)
+    if std.f64.is_finite(det) && det > 1.0e-18 * scale {
+        return fcmat_scale(fcmat_transpose(cof), 1.0 / det)
+    }
+    let reg = std.f64.max(std.f64.abs(tr) * 1.0e-6, 1.0e-12)
+    let b = fcmat_add(a, fcmat_eye(reg))
+    let bcof = fcmat_cofactor(b)
+    let bdet = fcmat_det_with_cof(b, bcof)
+    if std.f64.is_finite(bdet) && bdet > 0.0 {
+        return fcmat_scale(fcmat_transpose(bcof), 1.0 / bdet)
+    }
+    let d0 = if std.f64.is_finite(a.m[0]) && a.m[0] > 0.0 { 1.0 / a.m[0] } else { 1.0 }
+    let d1 = if std.f64.is_finite(a.m[4]) && a.m[4] > 0.0 { 1.0 / a.m[4] } else { 1.0 }
+    let d2 = if std.f64.is_finite(a.m[8]) && a.m[8] > 0.0 { 1.0 / a.m[8] } else { 1.0 }
+    FcmMat3 { m: [d0, 0.0, 0.0, 0.0, d1, 0.0, 0.0, 0.0, d2] }
+}
+
+/// `-ln(j)` with `C^2` (hence `C^1`) convex quadratic continuation below `FCM_J_MIN`.
+/// Returns `(value, d1, d2)`.
+@inline priv fn fcmat_log_barrier(j: f64) -> (f64, f64, f64) {
+    if !std.f64.is_finite(j) { return (1.0e300, 0.0, 0.0) }
+    let low = FCM_J_MIN
+    let d = std.f64.min(0.0, j - low)
+    let l = std.f64.max(j, low)
+    let inv_low = 1.0 / low
+    let inv_low2 = inv_low * inv_low
+    (-std.f64.ln(l) - d * inv_low + 0.5 * d * d * inv_low2, -1.0 / l + d * inv_low2, 1.0 / (l * l))
+}
+
+/// Trilinear hex shape-function gradient `grad N_k(u, v, w)` in rest space (`x` fastest).
+@inline priv fn fcmat_shape_grad(uvw: space3d.Vec3, inv_h: f64, k: u64) -> space3d.Vec3 {
+    let (bx, by, bz) = ((k & 1) != 0, (k & 2) != 0, (k & 4) != 0)
+    let x = if bx { uvw.x } else { 1.0 - uvw.x }
+    let y = if by { uvw.y } else { 1.0 - uvw.y }
+    let z = if bz { uvw.z } else { 1.0 - uvw.z }
+    let sx = if bx { inv_h } else { -inv_h }
+    let sy = if by { inv_h } else { -inv_h }
+    let sz = if bz { inv_h } else { -inv_h }
+    space3d.Vec3.new(sx * y * z, sy * x * z, sz * x * y)
+}
+
+@inline priv fn fcmat_shape_grads(uvw: space3d.Vec3, inv_h: f64) -> [space3d.Vec3; 8] {
+    let out = [space3d.Vec3.new(0.0, 0.0, 0.0); 8]
+    for k in 0..8u64 { out[k] = fcmat_shape_grad(uvw, inv_h, k) }
+    out
+}
+
+/// Deformation gradient `F = sum_k (x_k - x_0) (x) grad_k` (translation-accurate).
+@inline priv fn fcmat_deform_grad(corners: [u32; 8], grads: [space3d.Vec3; 8], pos: [space3d.Vec3]) -> FcmMat3 {
+    let x0 = pos[corners[0].to_u64()]
+    let f = fcmat_zero()
+    for k in 1..8u64 {
+        f = fcmat_add(f, fcmat_outer(pos[corners[k].to_u64()].sub(x0), grads[k]))
+    }
+    f
+}
+
+@inline priv fn fcmat_octant_mid(q: u64) -> space3d.Vec3 {
+    space3d.Vec3.new(
+        if (q & 1) != 0 { 0.75 } else { 0.25 },
+        if (q & 2) != 0 { 0.75 } else { 0.25 },
+        if (q & 4) != 0 { 0.75 } else { 0.25 },
+    )
+}
+
+/// Empty-octant affine-invariant stabilization weights and mean gradient for a cut cell.
+priv fn fcmat_empty_rest(quads: [FcmQuadPoint], qbase: u64, h: f64, all: f64) -> FcmEmptyRest {
+    let full = h * h * h * 0.125
+    let k = [0.0f64; 8]
+    let mean = [space3d.Vec3.new(0.0, 0.0, 0.0); 8]
+    if !(all > 0.0) || all > 8.0 * full * FCM_FULL_FRAC {
+        return FcmEmptyRest { active: false, k, mean }
+    }
+    let (inv_h, inv_all) = (1.0 / h, 1.0 / all)
+    for q in 0..8u64 {
+        let qp = quads[qbase + q]
+        k[q] = FCM_EMPTY_STAB * std.f64.max(0.0, full - qp.volume)
+        if qp.volume <= 0.0 { continue }
+        let w = qp.volume * inv_all
+        for a in 0..8u64 { mean[a] = mean[a].add(fcmat_shape_grad(qp.uvw, inv_h, a).scaled(w)) }
+    }
+    FcmEmptyRest { active: true, k, mean }
+}
+
+@inline priv fn fcmat_empty_slopes(rest: FcmEmptyRest, q: u64, inv_h: f64) -> [space3d.Vec3; 8] {
+    let mid = fcmat_octant_mid(q)
+    let out = [space3d.Vec3.new(0.0, 0.0, 0.0); 8]
+    for a in 0..8u64 { out[a] = fcmat_shape_grad(mid, inv_h, a).sub(rest.mean[a]) }
+    out
+}
+
+/// Symmetric 3x3 eigendecomposition via 12 cyclic Jacobi sweeps (Jacobi 1846).
+priv fn fcmat_sym_eigen3(init: FcmMat3) -> ([f64; 3], FcmMat3) {
+    let a = FcmMat3 { m: init.m }
+    let v = fcmat_eye(1.0)
+    for _ in 0..12u64 {
+        for p in 0..2u64 {
+            for q in (p + 1)..3u64 {
+                let b = a.m[3 * p + q]
+                if std.f64.abs(b) <= 1.0e-15 * (std.f64.abs(a.m[4 * p]) + std.f64.abs(a.m[4 * q])) { continue }
+                let tau = (a.m[4 * q] - a.m[4 * p]) / (2.0 * b)
+                let sgn = if tau < 0.0 { -1.0 } else { 1.0 }
+                let t = sgn / (std.f64.abs(tau) + std.f64.sqrt(1.0 + tau * tau))
+                let c = 1.0 / std.f64.sqrt(1.0 + t * t)
+                let s = t * c
+                let r = fcmat_eye(1.0)
+                r.m[4 * p] = c
+                r.m[4 * q] = c
+                r.m[3 * p + q] = s
+                r.m[3 * q + p] = -s
+                a = fcmat_mul(fcmat_transpose(r), fcmat_mul(a, r))
+                v = fcmat_mul(v, r)
+            }
+        }
+    }
+    ([a.m[0], a.m[4], a.m[8]], v)
+}
+
+@inline priv fn fcmat_safe_unit(v: space3d.Vec3, fallback: space3d.Vec3) -> space3d.Vec3 {
+    let n2 = v.dot(v)
+    if std.f64.is_finite(n2) && n2 > 0.0 {
+        let inv = 1.0 / std.f64.sqrt(n2)
+        if std.f64.is_finite(inv) { return v.scaled(inv) }
+    }
+    fallback
+}
+
+@inline priv fn fcmat_sort3_desc(s: [f64; 3]) -> [u64; 3] {
+    let (a, b, c) = (0u64, 1u64, 2u64)
+    if s[b] > s[a] { let t = a; a = b; b = t }
+    if s[c] > s[b] { let t = b; b = c; c = t }
+    if s[b] > s[a] { let t = a; a = b; b = t }
+    [a, b, c]
+}
+
+@inline priv fn fcmat_accum_lift_mode(
+    val: f64, weight: f64, e: FcmMat3, grads: [space3d.Vec3; 8], hbase: u64, mut hess: Vec<FcmMat3>,
+) {
+    if !(val < 0.0) { return }
+    let k = -val * weight
+    let eg = [space3d.Vec3.new(0.0, 0.0, 0.0); 8]
+    for a in 0..8u64 { eg[a] = fcmat_mul_vec(e, grads[a]) }
+    for a in 0..8u64 {
+        let ua = eg[a].scaled(k)
+        for b in a..8u64 {
+            let idx = hbase + fcmat_tri_idx(a, b)
+            hess[idx] = fcmat_add(hess[idx], fcmat_outer(ua, eg[b]))
+        }
+    }
+}
+
+/// Add the exact analytic 9x9 PSD lift so `mu/2 |F|^2 + press * det(F)` has no
+/// negative curvature along twist, flip, or principal-stretch modes.
+priv fn fcmat_add_psd_lift(
+    f: FcmMat3, mu: f64, press: f64, weight: f64,
+    grads: [space3d.Vec3; 8], hbase: u64, mut hess: Vec<FcmMat3>,
+) {
+    if !(weight > 0.0) { return }
+    let (s, v) = fcmat_sym_eigen3(fcmat_mul(fcmat_transpose(f), f))
+    let o = fcmat_sort3_desc(s)
+    let (b0, b1) = (fcmat_col(v, o[0]), fcmat_col(v, o[1]))
+    let b2 = b0.cross(b1)
+    let bv = [b0, b1, b2]
+    let w0 = std.f64.sqrt(std.f64.max(0.0, s[o[0]]))
+    let w1 = std.f64.sqrt(std.f64.max(0.0, s[o[1]]))
+    let (ex, ey) = (space3d.Vec3.new(1.0, 0.0, 0.0), space3d.Vec3.new(0.0, 1.0, 0.0))
+    let u0 = if w0 > 0.0 { fcmat_safe_unit(fcmat_mul_vec(f, b0), ex) } else { ex }
+    let raw1 = fcmat_mul_vec(f, b1)
+    let orth1 = raw1.sub(u0.scaled(raw1.dot(u0)))
+    let n1 = std.f64.sqrt(std.f64.max(0.0, orth1.dot(orth1)))
+    let u1_src = if !(w0 > 0.0) || n1 <= 1.0e-9 * w0 {
+        u0.cross(if std.f64.abs(u0.x) < 0.7 { ex } else { ey })
+    } else { orth1 }
+    let u1 = fcmat_safe_unit(u1_src, ey)
+    let u2 = u0.cross(u1)
+    let uv = [u0, u1, u2]
+    let w2 = u2.dot(fcmat_mul_vec(f, b2))
+    let w = [w0, w1, w2]
+    for i in 0..3u64 {
+        let (ia, ic) = ((i + 1) % 3, (i + 2) % 3)
+        let (p_ac, p_ca) = (fcmat_outer(uv[ia], bv[ic]), fcmat_outer(uv[ic], bv[ia]))
+        fcmat_accum_lift_mode(mu - press * w[i], weight, fcmat_scale(fcmat_add(p_ac, p_ca), FCM_INV_SQRT2), grads, hbase, mut hess)
+        fcmat_accum_lift_mode(mu + press * w[i], weight, fcmat_scale(fcmat_add_scaled(p_ac, p_ca, -1.0), FCM_INV_SQRT2), grads, hbase, mut hess)
+    }
+    let sm = FcmMat3 { m: [0.0, press * w2, press * w1, press * w2, 0.0, press * w0, press * w1, press * w0, 0.0] }
+    let (lam, ev) = fcmat_sym_eigen3(sm)
+    let (d0, d1, d2) = (fcmat_outer(u0, b0), fcmat_outer(u1, b1), fcmat_outer(u2, b2))
+    for i in 0..3u64 {
+        let em = fcmat_add_scaled(fcmat_add_scaled(fcmat_scale(d0, ev.m[i]), d1, ev.m[3 + i]), d2, ev.m[6 + i])
+        fcmat_accum_lift_mode(mu + lam[i], weight, em, grads, hbase, mut hess)
+    }
+}
+
+/// Evaluate total hyperelastic + viscous + empty-octant energy of one `FcmCell`.
+priv fn fcmat_cell_energy(
+    mesh: FcmMesh, ci: u64, lame: FcmLame, pos: [space3d.Vec3], pos0: [space3d.Vec3], dt: f64,
+) -> f64 {
+    let cell = mesh.cells[ci]
+    let (h, inv_h, qbase) = (mesh.cell_size, 1.0 / mesh.cell_size, ci * 8)
+    let use_damp = lame.damping > 0.0 && std.f64.is_finite(dt) && dt > 0.0
+    let damp_k = if use_damp { lame.mu * lame.damping / dt } else { 0.0 }
+    let (all, now, e) = (0.0f64, 0.0f64, 0.0f64)
+    for q in 0..8u64 {
+        let qp = mesh.quads[qbase + q]
+        if !(qp.volume > 0.0) { continue }
+        let grads = fcmat_shape_grads(qp.uvw, inv_h)
+        let f = fcmat_deform_grad(cell.corners, grads, pos)
+        let j = fcmat_det_with_cof(f, fcmat_cofactor(f))
+        let (phi, _, _) = fcmat_log_barrier(j)
+        all += qp.volume
+        now += qp.volume * j
+        e += qp.volume * lame.mu * (0.5 * (fcmat_frob_sq(f) - 3.0) + phi)
+        if use_damp {
+            let f0 = fcmat_deform_grad(cell.corners, grads, pos0)
+            let de = fcmat_add_scaled(fcmat_green_strain(f), fcmat_green_strain(f0), -1.0)
+            e += qp.volume * damp_k * fcmat_frob_sq(de)
+        }
+    }
+    if !(all > 0.0) { return 0.0 }
+    let rest = fcmat_empty_rest(mesh.quads, qbase, h, all)
+    if rest.active {
+        for q in 0..8u64 {
+            if !(rest.k[q] > 0.0) { continue }
+            let fe = fcmat_deform_grad(cell.corners, fcmat_empty_slopes(rest, q, inv_h), pos)
+            e += 0.5 * lame.mu * rest.k[q] * fcmat_frob_sq(fe)
+        }
+    }
+    let dj = now / all - 1.0
+    e + 0.5 * all * lame.lambda * dj * dj
+}
+
+/// Evaluate total hyperelastic + viscous + empty-octant energy across all cells.
+priv fn fcmat_total_energy(
+    mesh: FcmMesh, lame: FcmLame, pos: [space3d.Vec3], pos0: [space3d.Vec3], dt: f64,
+) -> f64 {
+    let total = 0.0
+    for ci in 0..mesh.cells.len() { total += fcmat_cell_energy(mesh, ci, lame, pos, pos0, dt) }
+    total
+}
+
+/// Compute `(min_j, max_j)` over all positive-volume quadrature points of `mesh`.
+priv fn fcmat_j_range(mesh: FcmMesh, pos: [space3d.Vec3]) -> (f64, f64) {
+    let inv_h = 1.0 / mesh.cell_size
+    let (min_j, max_j, any) = (1.0e300f64, -1.0e300f64, false)
+    for ci in 0..mesh.cells.len() {
+        let (corners, qbase) = (mesh.cells[ci].corners, ci * 8)
+        for q in 0..8u64 {
+            let qp = mesh.quads[qbase + q]
+            if !(qp.volume > 0.0) { continue }
+            let f = fcmat_deform_grad(corners, fcmat_shape_grads(qp.uvw, inv_h), pos)
+            let j = fcmat_det_with_cof(f, fcmat_cofactor(f))
+            if !std.f64.is_finite(j) { return (j, j) }
+            if j < min_j { min_j = j }
+            if j > max_j { max_j = j }
+            any = true
+        }
+    }
+    if any { (min_j, max_j) } else { (1.0, 1.0) }
+}
+
+/// Accumulate one quadrature point's 3x3-block Hessian (plus PSD lift when `safe > 0`).
+priv fn fcmat_accum_quad_hess(
+    f: FcmMat3, cof: FcmMat3, still: FcmMat3, grads: [space3d.Vec3; 8],
+    vol: f64, mu: f64, press: f64, steep: f64, visc: f64, safe: f64,
+    hbase: u64, mut hess: Vec<FcmMat3>,
+) {
+    let (use_damp, keep) = (visc > 0.0, 1.0 - safe)
+    let ff = if use_damp { fcmat_mul(f, fcmat_transpose(f)) } else { fcmat_zero() }
+    let z3 = space3d.Vec3.new(0.0, 0.0, 0.0)
+    let (cg, fg) = ([z3; 8], [z3; 8])
+    for a in 0..8u64 {
+        cg[a] = fcmat_mul_vec(cof, grads[a])
+        if use_damp { fg[a] = fcmat_mul_vec(f, grads[a]) }
+    }
+    let (neg_pv, half_vv) = (-press * vol, 0.5 * visc * vol)
+    for a in 0..8u64 {
+        let ga = grads[a]
+        let sa = if use_damp { fcmat_mul_vec(still, ga) } else { z3 }
+        let out_a = cg[a].scaled(steep)
+        for b in a..8u64 {
+            let gb = grads[b]
+            let gab = ga.dot(gb)
+            let sv = (mu * gab + (if use_damp { sa.dot(gb) * keep } else { 0.0 })) * vol
+            let t = fcmat_mul_vec(f, ga.cross(gb)).scaled(neg_pv)
+            let blk = FcmMat3 { m: [sv, -t.z, t.y, t.z, sv, -t.x, -t.y, t.x, sv] }
+            let sum = fcmat_add(blk, fcmat_outer(out_a, cg[b]))
+            if use_damp {
+                sum = fcmat_add_scaled(sum, fcmat_add(fcmat_scale(ff, gab), fcmat_outer(fg[b], fg[a])), half_vv)
+            }
+            let idx = hbase + fcmat_tri_idx(a, b)
+            hess[idx] = fcmat_add(hess[idx], sum)
+        }
+    }
+    if safe > 0.0 { fcmat_add_psd_lift(f, mu, press, safe * vol, grads, hbase, mut hess) }
+}
+
+/// Assemble one cell's energy, add its exact nodal gradient into `grad`, and
+/// (when `want_hess`) overwrite `hess[ci*36 .. (ci+1)*36]` with the upper-triangular
+/// 3x3-block cell Hessian. `safe = 1.0` projects out all negative curvature (PSD).
+priv fn fcmat_cell_assemble(
+    mesh: FcmMesh, ci: u64, lame: FcmLame, pos: [space3d.Vec3], pos0: [space3d.Vec3],
+    dt: f64, safe: f64, want_hess: bool, mut grad: Vec<space3d.Vec3>, mut hess: Vec<FcmMat3>,
+) -> f64 {
+    let cell = mesh.cells[ci]
+    let (h, inv_h, qbase, hbase) = (mesh.cell_size, 1.0 / mesh.cell_size, ci * 8, ci * FCM_CELL_BLOCKS)
+    let use_damp = lame.damping > 0.0 && std.f64.is_finite(dt) && dt > 0.0
+    let visc = if use_damp { 2.0 * lame.mu * lame.damping / dt } else { 0.0 }
+    let (fs, cofs, stills) = (fcmat_zero8(), fcmat_zero8(), fcmat_zero8())
+    let (press, steep) = ([0.0f64; 8], [0.0f64; 8])
+    let (all, now, e) = (0.0f64, 0.0f64, 0.0f64)
+    for q in 0..8u64 {
+        let qp = mesh.quads[qbase + q]
+        if !(qp.volume > 0.0) { continue }
+        let grads = fcmat_shape_grads(qp.uvw, inv_h)
+        let f = fcmat_deform_grad(cell.corners, grads, pos)
+        let cof = fcmat_cofactor(f)
+        let j = fcmat_det_with_cof(f, cof)
+        let (phi, d1, d2) = fcmat_log_barrier(j)
+        press[q] = lame.mu * d1
+        steep[q] = lame.mu * d2 * qp.volume
+        all += qp.volume
+        now += qp.volume * j
+        e += qp.volume * lame.mu * (0.5 * (fcmat_frob_sq(f) - 3.0) + phi)
+        if use_damp {
+            let f0 = fcmat_deform_grad(cell.corners, grads, pos0)
+            let de = fcmat_add_scaled(fcmat_green_strain(f), fcmat_green_strain(f0), -1.0)
+            e += qp.volume * 0.5 * visc * fcmat_frob_sq(de)
+            stills[q] = fcmat_scale(de, visc)
+        }
+        fs[q] = move f
+        cofs[q] = move cof
+    }
+    if !(all > 0.0) {
+        if want_hess { for k in 0..FCM_CELL_BLOCKS { hess[hbase + k] = fcmat_zero() } }
+        return 0.0
+    }
+    let dj = now / all - 1.0
+    let p_vol = lame.lambda * dj
+    e += 0.5 * all * lame.lambda * dj * dj
+    let z3 = space3d.Vec3.new(0.0, 0.0, 0.0)
+    let (grow, cg) = ([z3; 8], [z3; 8])
+    for q in 0..8u64 {
+        let qp = mesh.quads[qbase + q]
+        if !(qp.volume > 0.0) { continue }
+        let pq = press[q] + p_vol
+        press[q] = pq
+        let shear = if use_damp { fcmat_add(fcmat_scale(fs[q], lame.mu), fcmat_mul(fs[q], stills[q])) } else { fcmat_scale(fs[q], lame.mu) }
+        for a in 0..8u64 {
+            let b = fcmat_shape_grad(qp.uvw, inv_h, a).scaled(qp.volume)
+            let out = fcmat_mul_vec(cofs[q], b)
+            grow[a] = grow[a].add(out)
+            cg[a] = cg[a].add(fcmat_mul_vec(shear, b)).add(out.scaled(pq))
+        }
+    }
+    if want_hess {
+        let lam_h = if safe > 0.0 && lame.lambda < 0.0 { lame.lambda * (1.0 - safe) } else { lame.lambda }
+        let vol_k = lam_h / all
+        for a in 0..8u64 {
+            let ga = grow[a].scaled(vol_k)
+            for b in a..8u64 { hess[hbase + fcmat_tri_idx(a, b)] = fcmat_outer(ga, grow[b]) }
+        }
+        for q in 0..8u64 {
+            let qp = mesh.quads[qbase + q]
+            if !(qp.volume > 0.0) { continue }
+            fcmat_accum_quad_hess(
+                fs[q], cofs[q], stills[q], fcmat_shape_grads(qp.uvw, inv_h),
+                qp.volume, lame.mu, press[q], steep[q], visc, safe, hbase, mut hess,
+            )
+        }
+    }
+    let rest = fcmat_empty_rest(mesh.quads, qbase, h, all)
+    if rest.active {
+        for q in 0..8u64 {
+            let mk = lame.mu * rest.k[q]
+            if !(mk > 0.0) { continue }
+            let sl = fcmat_empty_slopes(rest, q, inv_h)
+            let fe = fcmat_deform_grad(cell.corners, sl, pos)
+            e += 0.5 * mk * fcmat_frob_sq(fe)
+            let fs_e = fcmat_scale(fe, mk)
+            for a in 0..8u64 { cg[a] = cg[a].add(fcmat_mul_vec(fs_e, sl[a])) }
+            if !want_hess { continue }
+            for a in 0..8u64 {
+                for b in a..8u64 {
+                    let idx = hbase + fcmat_tri_idx(a, b)
+                    hess[idx] = fcmat_add(hess[idx], fcmat_eye(mk * sl[a].dot(sl[b])))
+                }
+            }
+        }
+    }
+    for a in 0..8u64 {
+        let ni = cell.corners[a].to_u64()
+        grad[ni] = grad[ni].add(cg[a])
+    }
+    e
+}

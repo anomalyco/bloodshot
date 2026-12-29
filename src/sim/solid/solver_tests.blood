@@ -1,0 +1,629 @@
+/// Hermetic unit and physics tests for the Cartesian FCM hyperelastic solver
+/// (`energy.blood` and `solver.blood`): finite-difference gradient and Hessian
+/// checks, `C^1`/`C^2` continuation across `J = 0.01`, PSD projection, rigid-body
+/// invariance, Poisson's ratio and `nu = 0.49` cantilever anti-locking, extreme
+/// flattening and inversion recovery, open-mesh and cut-cell sphere drops,
+/// sphere/capsule colliders, Coulomb friction, virtual-node independence, zero
+/// warm-step heap allocations, bit-exact determinism, and `dt == 0`/NaN safety.
+/// Zero `pub` exports.
+namespace bloodshot
+
+@inline priv fn fcmtest_axis_vec(axis: u64, val: f64) -> space3d.Vec3 {
+    if axis == 0 { space3d.Vec3.new(val, 0.0, 0.0) }
+    else if axis == 1 { space3d.Vec3.new(0.0, val, 0.0) }
+    else { space3d.Vec3.new(0.0, 0.0, val) }
+}
+
+@inline priv fn fcmtest_comp(v: space3d.Vec3, axis: u64) -> f64 {
+    if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z }
+}
+
+priv fn fcmtest_grad_fd_rel_err(
+    mesh: FcmMesh, lame: FcmLame, pos: [space3d.Vec3], pos0: [space3d.Vec3], dt: f64, eps: f64,
+) -> f64 {
+    let nn = pos.len()
+    let grad = Vec.filled(nn, space3d.Vec3.new(0.0, 0.0, 0.0))
+    let hess: Vec<FcmMat3> = Vec.new()
+    let e_asm = 0.0
+    for ci in 0..mesh.cells.len() {
+        e_asm += fcmat_cell_assemble(mesh, ci, lame, pos, pos0, dt, 0.0, false, mut grad, mut hess)
+    }
+    let e_ref = fcmat_total_energy(mesh, lame, pos, pos0, dt)
+    let e_scale = std.f64.max(1.0, std.f64.abs(e_ref))
+    assert(std.f64.abs(e_asm - e_ref) <= 1.0e-12 * e_scale)
+    let work = pos.to_vec()
+    let (err2, norm2) = (0.0f64, 0.0f64)
+    for i in 0..nn {
+        let base = work[i]
+        for ax in 0..3u64 {
+            let dv = fcmtest_axis_vec(ax, eps)
+            work[i] = base.add(dv)
+            let ep = fcmat_total_energy(mesh, lame, work, pos0, dt)
+            work[i] = base.sub(dv)
+            let em = fcmat_total_energy(mesh, lame, work, pos0, dt)
+            work[i] = base
+            let fd = (ep - em) / (2.0 * eps)
+            let an = fcmtest_comp(grad[i], ax)
+            let diff = an - fd
+            err2 += diff * diff
+            norm2 += an * an + fd * fd
+        }
+    }
+    if norm2 <= 1.0e-30 { std.f64.sqrt(err2) } else { std.f64.sqrt(err2 / (0.5 * norm2)) }
+}
+
+priv fn fcmtest_apply_cell_hess(mesh: FcmMesh, hess: [FcmMat3], d: [space3d.Vec3]) -> Vec<space3d.Vec3> {
+    let out = Vec.filled(d.len(), space3d.Vec3.new(0.0, 0.0, 0.0))
+    for ci in 0..mesh.cells.len() {
+        let (corners, hbase) = (mesh.cells[ci].corners, ci * FCM_CELL_BLOCKS)
+        for a in 0..8u64 {
+            let ia = corners[a].to_u64()
+            out[ia] = out[ia].add(fcmat_mul_vec(hess[hbase + fcmat_tri_idx(a, a)], d[ia]))
+            for b in (a + 1)..8u64 {
+                let ib = corners[b].to_u64()
+                let blk = hess[hbase + fcmat_tri_idx(a, b)]
+                out[ia] = out[ia].add(fcmat_mul_vec(blk, d[ib]))
+                out[ib] = out[ib].add(fcmat_mul_t_vec(blk, d[ia]))
+            }
+        }
+    }
+    out
+}
+
+priv fn fcmtest_rotate_xyz(p: space3d.Vec3, ax: f64, ay: f64, az: f64) -> space3d.Vec3 {
+    let (cx, sx) = (std.f64.cos(ax), std.f64.sin(ax))
+    let (cy, sy) = (std.f64.cos(ay), std.f64.sin(ay))
+    let (cz, sz) = (std.f64.cos(az), std.f64.sin(az))
+    let (y1, z1) = (cx * p.y - sx * p.z, sx * p.y + cx * p.z)
+    let (x2, z2) = (cy * p.x + sy * z1, -sy * p.x + cy * z1)
+    let (x3, y3) = (cz * x2 - sz * y1, sz * x2 + cz * y1)
+    space3d.Vec3.new(x3, y3, z2)
+}
+
+priv fn fcmtest_all_finite(sim: FcmSim) -> bool {
+    for i in 0..sim.pos.len() {
+        if !sim.pos[i].finite() || !sim.vel[i].finite() { return false }
+    }
+    true
+}
+
+priv fn fcmtest_uniaxial_poisson(nu: f64, strain_y: f64) -> (f64, f64) {
+    let (cpos, ctris) = solidtest_unit_cube()
+    let .Ok(mesh) = (try fcmgrid_build(cpos, ctris, FcmOptions { cell_size: 0.5, density: 1000.0 })) else {
+        assert(false)
+        return (0.0, 0.0)
+    }
+    let mat = FcmMaterial { young_pa: 1.0e5, poisson: nu, density: 1000.0, damping: 0.0 }
+    let sim = fcmsim_new(move mesh, mat)
+    let scale_y = 1.0 + strain_y
+    for i in 0..sim.pos.len() {
+        let p = sim.pos[i]
+        let on_bot = p.y < 1.0e-6
+        let on_top = p.y > 1.0 - 1.0e-6
+        let on_x0 = p.x < 1.0e-6
+        let on_z0 = p.z < 1.0e-6
+        assert(fcmsim_set_node_pos(mut sim, i, space3d.Vec3.new(p.x, p.y * scale_y, p.z)))
+        // Frictionless symmetry/roller BCs: x=0 pins X, z=0 pins Z, y=0/1 pin Y.
+        assert(fcmsim_pin_axes(mut sim, i, on_x0, on_bot || on_top, on_z0))
+    }
+    let empty_cols: Vec<FcmCollider> = Vec.new()
+    let opts = FcmStepOptions {
+        gravity: space3d.Vec3.new(0.0, 0.0, 0.0),
+        substeps: 1, iterations: 24, pcg_iters: 300, pcg_tol: 1.0e-9,
+        speed_tol: 1.0e-7, damping: 20.0,
+    }
+    for _ in 0..15u64 {
+        let rep = fcmsim_step(mut sim, 0.1, empty_cols, opts)
+        assert(!rep.unsolved)
+    }
+    let (sum_x, sum_z, cnt_x, cnt_z) = (0.0f64, 0.0f64, 0u64, 0u64)
+    for i in 0..sim.pos.len() {
+        let r = sim.mesh.nodes[i]
+        if r.x > 1.0 - 1.0e-6 { sum_x += sim.pos[i].x; cnt_x += 1 }
+        if r.z > 1.0 - 1.0e-6 { sum_z += sim.pos[i].z; cnt_z += 1 }
+    }
+    let wx = sum_x / cnt_x.to_f64()
+    let wz = sum_z / cnt_z.to_f64()
+    let eps_lat = 0.5 * ((wx - 1.0) + (wz - 1.0))
+    let nu_eff = -eps_lat / strain_y
+    let vol_ratio = wx * scale_y * wz
+    (nu_eff, vol_ratio)
+}
+
+priv fn fcmtest_cantilever_sag(nu: f64, young_pa: f64) -> f64 {
+    let pos: Vec<space3d.Vec3> = Vec.new()
+    let tris: Vec<ContactTri> = Vec.new()
+    solidtest_push_box(mut pos, mut tris, solidtest_pt(0.0, 0.0, 0.0), solidtest_pt(1.0, 0.2, 0.2))
+    let .Ok(mesh) = (try fcmgrid_build(pos, tris, FcmOptions { cell_size: 0.1, density: 1000.0 })) else {
+        assert(false)
+        return 0.0
+    }
+    let mat = FcmMaterial { young_pa, poisson: nu, density: 1000.0, damping: 0.0 }
+    let sim = fcmsim_new(move mesh, mat)
+    for i in 0..sim.pos.len() {
+        if sim.mesh.nodes[i].x < 1.0e-6 { assert(fcmsim_pin(mut sim, i, true)) }
+    }
+    let empty_cols: Vec<FcmCollider> = Vec.new()
+    let opts = FcmStepOptions {
+        gravity: space3d.Vec3.new(0.0, -9.81, 0.0),
+        substeps: 1, iterations: 24, pcg_iters: 600, pcg_tol: 1.0e-7,
+        speed_tol: 1.0e-5, damping: 15.0,
+    }
+    for _ in 0..20u64 {
+        let rep = fcmsim_step(mut sim, 0.1, empty_cols, opts)
+        assert(fcmtest_all_finite(sim))
+        assert(rep.min_j > 0.5)
+    }
+    let (sum_dy, cnt) = (0.0f64, 0u64)
+    for i in 0..sim.pos.len() {
+        let r = sim.mesh.nodes[i]
+        if r.x > 1.0 - 1.0e-6 {
+            sum_dy += r.y - sim.pos[i].y
+            cnt += 1
+        }
+    }
+    sum_dy / cnt.to_f64()
+}
+
+priv fn fcmtest_sim_digest(sim: FcmSim, rep: FcmStepReport) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(sim.pos.len() * 6 + 6)
+    out.push(rep.substeps)
+    out.push(rep.iters)
+    out.push(std.f64.to_bits(rep.max_corr_mps))
+    out.push(std.f64.to_bits(rep.min_j))
+    out.push(std.f64.to_bits(rep.max_j))
+    out.push(if rep.unsolved { 1u64 } else { 0u64 })
+    for i in 0..sim.pos.len() {
+        out.push(std.f64.to_bits(sim.pos[i].x))
+        out.push(std.f64.to_bits(sim.pos[i].y))
+        out.push(std.f64.to_bits(sim.pos[i].z))
+        out.push(std.f64.to_bits(sim.vel[i].x))
+        out.push(std.f64.to_bits(sim.vel[i].y))
+        out.push(std.f64.to_bits(sim.vel[i].z))
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fcmtest_warm_step(
+    mut sim: FcmSim, dt: f64, colliders: [FcmCollider], opts: FcmStepOptions, mut skin: Vec<space3d.Vec3>,
+) -> (FcmStepReport, bool) {
+    let rep = fcmsim_step(mut sim, dt, colliders, opts)
+    let ok = fcmsim_skin(sim, mut skin)
+    (rep, ok)
+}
+
+test "bloodshot.solid: FCM energy FD gradient, FD Hessian, PSD lift, and C1/C2 barrier at J=0.01" {
+    // Material sanitization and Lame/bulk consistency.
+    let nan = 0.0 / 0.0
+    let s_hi = fcmat_sanitize(FcmMaterial { young_pa: -5.0, poisson: 0.9, density: 0.0, damping: -2.0 })
+    assert(s_hi.young_pa > 0.0 && s_hi.poisson == 0.499 && s_hi.density == 1000.0 && s_hi.damping == 0.0)
+    let s_lo = fcmat_sanitize(FcmMaterial { young_pa: nan, poisson: -1.5, density: nan, damping: nan })
+    assert(s_lo.poisson > -0.99 && s_lo.poisson < -0.98)
+    let l49 = fcmat_lame(FcmMaterial { young_pa: 1.0e5, poisson: 0.49, density: 1000.0, damping: 0.0 })
+    assert(std.f64.abs(l49.kappa - (l49.lambda + (2.0 / 3.0) * l49.mu)) < 1.0e-6)
+
+    // C^1 (and C^2) continuity of fcmat_log_barrier across J = 0.01.
+    let h_j = 1.0e-8
+    let (v0, d1_0, d2_0) = fcmat_log_barrier(0.01)
+    let (vm, d1_m, d2_m) = fcmat_log_barrier(0.01 - h_j)
+    let (vp, d1_p, d2_p) = fcmat_log_barrier(0.01 + h_j)
+    assert(std.f64.abs(vp - vm) < 1.0e-5)
+    assert(std.f64.abs(d1_p - d1_m) < 1.0e-3)
+    assert(std.f64.abs(d2_p - d2_m) < 0.1)
+    assert(std.f64.abs((vp - vm) / (2.0 * h_j) - d1_0) < 1.0e-5)
+    assert(std.f64.abs(v0 - (-std.f64.ln(0.01))) < 1.0e-14)
+    assert(std.f64.abs(d1_0 + 100.0) < 1.0e-12 && std.f64.abs(d2_0 - 10000.0) < 1.0e-9)
+    for j_bad in [0.0f64, -0.25f64, -2.0f64] {
+        let (vb, db1, db2) = fcmat_log_barrier(j_bad)
+        assert(std.f64.is_finite(vb) && std.f64.is_finite(db1) && db1 < -100.0 && db2 == 10000.0)
+    }
+
+    // Single-cell unit cube for clean FD checks across regimes.
+    let (cpos, ctris) = solidtest_unit_cube()
+    let .Ok(cube) = (try fcmgrid_build(cpos, ctris, FcmOptions { cell_size: 1.0, density: 1000.0 })) else {
+        assert(false); return
+    }
+    let rng: u64 = 0x1234_5678_9ABC_DEF0u64
+    let rest = cube.nodes.clone()
+
+    // 1) Normal J ~ 1 non-affine perturbation (nu = 0.30 and nu = 0.49, plus damping).
+    let p_norm = rest.clone()
+    for i in 0..p_norm.len() {
+        p_norm[i] = p_norm[i].add(solidtest_pt(
+            0.06 * solidtest_rand(mut rng), 0.06 * solidtest_rand(mut rng), 0.06 * solidtest_rand(mut rng),
+        ))
+    }
+    let l30 = fcmat_lame(FcmMaterial { young_pa: 2.0e4, poisson: 0.30, density: 1000.0, damping: 0.0 })
+    let l49_d = fcmat_lame(FcmMaterial { young_pa: 2.0e4, poisson: 0.49, density: 1000.0, damping: 0.02 })
+    let err_norm = fcmtest_grad_fd_rel_err(cube, l30, p_norm, rest, 0.01, 1.0e-6)
+    let err_49 = fcmtest_grad_fd_rel_err(cube, l49, p_norm, rest, 0.01, 1.0e-6)
+    let err_damp = fcmtest_grad_fd_rel_err(cube, l49_d, p_norm, rest, 0.01, 1.0e-6)
+    assert(err_norm < 1.0e-6)
+    assert(err_49 < 1.0e-6)
+    assert(err_damp < 1.0e-6)
+
+    // 2) Strongly sheared cell + non-affine twist.
+    let p_shear = rest.clone()
+    for i in 0..p_shear.len() {
+        let r = rest[i]
+        p_shear[i] = solidtest_pt(r.x + 0.65 * r.y - 0.2 * r.z, r.y * 0.85 + 0.1 * r.x * r.z, r.z + 0.35 * r.x)
+    }
+    let err_shear = fcmtest_grad_fd_rel_err(cube, l49, p_shear, rest, 0.01, 1.0e-6)
+    assert(err_shear < 1.0e-6)
+
+    // 3) Inverted cell (J < 0, deep in quadratic continuation region).
+    let p_inv = rest.clone()
+    for i in 0..p_inv.len() {
+        let r = rest[i]
+        p_inv[i] = solidtest_pt(r.x + 0.08 * r.z, -0.45 * r.y + 0.05 * r.x * r.z, r.z * 1.1)
+    }
+    let (j_lo, _) = fcmat_j_range(cube, p_inv)
+    assert(j_lo < -0.2)
+    let err_inv = fcmtest_grad_fd_rel_err(cube, l49, p_inv, rest, 0.01, 1.0e-6)
+    assert(err_inv < 1.0e-6)
+
+    // 4) Cut-cell mesh (icosphere in 2x2x2 cells) exercises empty-octant stabilization.
+    let (spos, stris) = solidtest_icosphere(0.45, 1)
+    let .Ok(smesh) = (try fcmgrid_build(spos, stris, FcmOptions { cell_size: 0.5, density: 1000.0 })) else {
+        assert(false); return
+    }
+    let p_cut = smesh.nodes.clone()
+    for i in 0..p_cut.len() {
+        p_cut[i] = p_cut[i].add(solidtest_pt(
+            0.04 * solidtest_rand(mut rng), 0.04 * solidtest_rand(mut rng), 0.04 * solidtest_rand(mut rng),
+        ))
+    }
+    let err_cut = fcmtest_grad_fd_rel_err(smesh, l49_d, p_cut, smesh.nodes, 0.01, 1.0e-6)
+    assert(err_cut < 1.0e-6)
+
+    // 5) Exact unprojected Hessian (safe = 0) vs directional FD of gradient (incl. damping & nu = 0.49).
+    let z3 = space3d.Vec3.new(0.0, 0.0, 0.0)
+    let g0 = Vec.filled(8, z3)
+    let h_exact = Vec.filled(FCM_CELL_BLOCKS, fcmat_zero())
+    let _ = fcmat_cell_assemble(cube, 0, l49_d, p_shear, rest, 0.01, 0.0, true, mut g0, mut h_exact)
+    let dir = Vec.filled(8, z3)
+    for i in 0..8u64 {
+        dir[i] = solidtest_pt(solidtest_rand(mut rng), solidtest_rand(mut rng), solidtest_rand(mut rng))
+    }
+    let hd = fcmtest_apply_cell_hess(cube, h_exact, dir)
+    let eps_h = 1.0e-6
+    let (pp, pm) = (p_shear.clone(), p_shear.clone())
+    for i in 0..8u64 { pp[i] = pp[i].add(dir[i].scaled(eps_h)); pm[i] = pm[i].sub(dir[i].scaled(eps_h)) }
+    let (gp, gm) = (Vec.filled(8, z3), Vec.filled(8, z3))
+    let dummy: Vec<FcmMat3> = Vec.new()
+    let _ = fcmat_cell_assemble(cube, 0, l49_d, pp, rest, 0.01, 0.0, false, mut gp, mut dummy)
+    let _ = fcmat_cell_assemble(cube, 0, l49_d, pm, rest, 0.01, 0.0, false, mut gm, mut dummy)
+    let (he2, hn2) = (0.0f64, 0.0f64)
+    for i in 0..8u64 {
+        let fd = gp[i].sub(gm[i]).scaled(0.5 / eps_h)
+        let df = hd[i].sub(fd)
+        he2 += df.dot(df)
+        hn2 += fd.dot(fd)
+    }
+    assert(std.f64.sqrt(he2 / hn2) < 1.0e-5)
+
+    // 6) PSD-projected Hessian (safe = 1) is PSD even on the inverted cell.
+    let g_inv = Vec.filled(8, z3)
+    let h_psd = Vec.filled(FCM_CELL_BLOCKS, fcmat_zero())
+    let _ = fcmat_cell_assemble(cube, 0, l49_d, p_inv, rest, 0.01, 1.0, true, mut g_inv, mut h_psd)
+    for _ in 0..24u64 {
+        for i in 0..8u64 {
+            dir[i] = solidtest_pt(solidtest_rand(mut rng), solidtest_rand(mut rng), solidtest_rand(mut rng))
+        }
+        let hpd = fcmtest_apply_cell_hess(cube, h_psd, dir)
+        let qf = fcmsim_dot(dir, hpd)
+        let dd = fcmsim_dot(dir, dir)
+        assert(qf >= -1.0e-6 * dd)
+    }
+}
+
+test "bloodshot.solid: FCM rigid-body invariance on full and cut cells" {
+    let (cpos, ctris) = solidtest_unit_cube()
+    let .Ok(cube) = (try fcmgrid_build(cpos, ctris, FcmOptions { cell_size: 0.5, density: 1000.0 })) else {
+        assert(false); return
+    }
+    let (spos, stris) = solidtest_icosphere(0.45, 1)
+    let .Ok(smesh) = (try fcmgrid_build(spos, stris, FcmOptions { cell_size: 0.5, density: 1000.0 })) else {
+        assert(false); return
+    }
+    let l_unit = fcmat_lame(FcmMaterial { young_pa: 1.0, poisson: 0.49, density: 1000.0, damping: 0.05 })
+    let l_stiff = fcmat_lame(FcmMaterial { young_pa: 1.0e5, poisson: 0.49, density: 1000.0, damping: 0.05 })
+    let shift = solidtest_pt(125.5, -64.25, 310.125)
+    let dummy: Vec<FcmMat3> = Vec.new()
+
+    // Exact rest and pure translation on 2x2x2 cube.
+    let p_tr = cube.nodes.clone()
+    for i in 0..p_tr.len() { p_tr[i] = p_tr[i].add(shift) }
+    assert(fcmat_total_energy(cube, l_stiff, cube.nodes, cube.nodes, 0.01) == 0.0)
+    assert(fcmat_total_energy(cube, l_stiff, p_tr, cube.nodes, 0.01) == 0.0)
+
+    // Arbitrary 3D rotation + translation on full cube and cut-cell icosphere.
+    let p_rot = cube.nodes.clone()
+    for i in 0..p_rot.len() { p_rot[i] = fcmtest_rotate_xyz(cube.nodes[i], 0.71, -1.13, 2.09).add(shift) }
+    let g_rot = Vec.filled(cube.nodes.len(), space3d.Vec3.new(0.0, 0.0, 0.0))
+    let e_rot = 0.0
+    for ci in 0..cube.cells.len() {
+        e_rot += fcmat_cell_assemble(cube, ci, l_unit, p_rot, cube.nodes, 0.01, 0.0, false, mut g_rot, mut dummy)
+    }
+    assert(std.f64.abs(e_rot) < 1.0e-12)
+    assert(std.f64.sqrt(fcmsim_dot(g_rot, g_rot)) < 1.0e-12)
+
+    let s_rot = smesh.nodes.clone()
+    for i in 0..s_rot.len() { s_rot[i] = fcmtest_rotate_xyz(smesh.nodes[i], -0.42, 0.88, 1.57).add(shift) }
+    let gs = Vec.filled(smesh.nodes.len(), space3d.Vec3.new(0.0, 0.0, 0.0))
+    let es = 0.0
+    for ci in 0..smesh.cells.len() {
+        es += fcmat_cell_assemble(smesh, ci, l_unit, s_rot, smesh.nodes, 0.01, 0.0, false, mut gs, mut dummy)
+    }
+    assert(std.f64.abs(es) < 1.0e-12)
+    assert(std.f64.sqrt(fcmsim_dot(gs, gs)) < 1.0e-12)
+}
+
+test "bloodshot.solid: FCM Poisson ratio and nu=0.49 cantilever anti-locking" {
+    let (nu00, vol00) = fcmtest_uniaxial_poisson(0.0, -0.02)
+    let (nu30, vol30) = fcmtest_uniaxial_poisson(0.30, -0.02)
+    let (nu49, vol49) = fcmtest_uniaxial_poisson(0.49, -0.02)
+    let (nu49_t, vol49_t) = fcmtest_uniaxial_poisson(0.49, 0.02)
+    assert(std.f64.abs(nu00 - 0.0) < 0.01)
+    assert(std.f64.abs(nu30 - 0.30) < 0.02)
+    assert(std.f64.abs(nu49 - 0.49) < 0.02)
+    assert(std.f64.abs(nu49_t - 0.49) < 0.02)
+    assert(std.f64.abs(vol49 - 1.0) < 1.0e-3)
+    assert(std.f64.abs(vol49_t - 1.0) < 1.0e-3)
+    assert(vol00 < vol30 && vol30 < vol49)
+
+    // Cantilever beam 1.0 x 0.2 x 0.2 (10x2x2 Q1 hexes), uniform self-weight.
+    // Euler-Bernoulli tip deflection: delta = 3 * rho * g * L^4 / (2 * E * H^2).
+    let young = 5.0e6
+    let delta_eb = (3.0 * 1000.0 * 9.81 * 1.0) / (2.0 * young * 0.2 * 0.2)
+    let sag_30 = fcmtest_cantilever_sag(0.30, young)
+    let sag_49 = fcmtest_cantilever_sag(0.49, young)
+    let ratio_49 = sag_49 / delta_eb
+    let ratio_30 = sag_30 / delta_eb
+    // Mean dilatation prevents volumetric locking (locked Q1 at nu=0.49 drops < 0.15 * EB).
+    assert(ratio_30 > 0.65 && ratio_30 < 1.20)
+    assert(ratio_49 > 0.65 && ratio_49 < 1.20)
+    assert(sag_49 / sag_30 > 0.75)
+}
+
+test "bloodshot.solid: FCM inversion recovery from 0.001x flatten and inverted layer" {
+    let (cpos, ctris) = solidtest_unit_cube()
+    let empty_cols: Vec<FcmCollider> = Vec.new()
+    let mat = FcmMaterial { young_pa: 5.0e4, poisson: 0.45, density: 1000.0, damping: 0.01 }
+    let opts = FcmStepOptions {
+        gravity: space3d.Vec3.new(0.0, 0.0, 0.0),
+        substeps: 2, iterations: 24, pcg_iters: 200, pcg_tol: 1.0e-6,
+        speed_tol: 1.0e-4, damping: 8.0,
+    }
+
+    // Case A: flattened to 0.001x height (J = 0.001 < 0.01).
+    let .Ok(m_flat) = (try fcmgrid_build(cpos, ctris, FcmOptions { cell_size: 0.5, density: 1000.0 })) else {
+        assert(false); return
+    }
+    let s_flat = fcmsim_new(move m_flat, mat)
+    for i in 0..s_flat.pos.len() {
+        let p = s_flat.pos[i]
+        assert(fcmsim_set_node_pos(mut s_flat, i, space3d.Vec3.new(p.x, p.y * 0.001, p.z)))
+    }
+    let (jf0, _) = fcmat_j_range(s_flat.mesh, s_flat.pos)
+    assert(jf0 < 0.002)
+    let jf_end = 0.0
+    for _ in 0..30u64 {
+        let rep = fcmsim_step(mut s_flat, 0.02, empty_cols, opts)
+        assert(fcmtest_all_finite(s_flat))
+        jf_end = rep.min_j
+    }
+    assert(jf_end > 0.9)
+
+    // Case B: top layer inverted past middle plane (y = 1.0 -> y = 0.2, J = -0.6 < 0).
+    let .Ok(m_inv) = (try fcmgrid_build(cpos, ctris, FcmOptions { cell_size: 0.5, density: 1000.0 })) else {
+        assert(false); return
+    }
+    let s_inv = fcmsim_new(move m_inv, mat)
+    for i in 0..s_inv.pos.len() {
+        let p = s_inv.pos[i]
+        if p.y > 1.0 - 1.0e-6 {
+            assert(fcmsim_set_node_pos(mut s_inv, i, space3d.Vec3.new(p.x, 0.2, p.z)))
+        }
+    }
+    let (ji0, _) = fcmat_j_range(s_inv.mesh, s_inv.pos)
+    assert(ji0 < -0.5)
+    let ji_end = 0.0
+    for _ in 0..30u64 {
+        let rep = fcmsim_step(mut s_inv, 0.02, empty_cols, opts)
+        assert(fcmtest_all_finite(s_inv))
+        ji_end = rep.min_j
+    }
+    assert(ji_end > 0.9)
+}
+
+test "bloodshot.solid: FCM open-mesh drop, cut-cell sphere drop, colliders, friction, and virtual nodes" {
+    let floor = [fcmsim_plane(solidtest_pt(0.0, 0.0, 0.0), solidtest_pt(0.0, 1.0, 0.0), 0.5)]
+    let drop_opts = FcmStepOptions {
+        gravity: space3d.Vec3.new(0.0, -9.81, 0.0),
+        substeps: 2, iterations: 16, pcg_iters: 160, pcg_tol: 1.0e-5,
+        speed_tol: 1.0e-3, damping: 2.0,
+    }
+
+    // 1) 1-face-open cube (auto-capped by lids.blood) dropped from y = 0.25 onto y = 0.
+    let (cpos0, ctris0) = solidtest_unit_cube()
+    let cpos = cpos0.clone()
+    for i in 0..cpos.len() { cpos[i] = cpos[i].add(solidtest_pt(0.0, 0.25, 0.0)) }
+    let open_tris: Vec<ContactTri> = Vec.new()
+    for i in 0..10u64 { open_tris.push(ctris0[i]) }
+    let .Ok(omesh) = (try fcmgrid_build(cpos, open_tris, FcmOptions { cell_size: 0.5, density: 1000.0 })) else {
+        assert(false); return
+    }
+    let osim = fcmsim_new(move omesh, FcmMaterial { young_pa: 4.0e4, poisson: 0.45, density: 1000.0, damping: 0.005 })
+    let oskin = Vec.filled(cpos.len(), solidtest_pt(0.0, 0.0, 0.0))
+    let (min_y_ever, min_h_ever, final_min_y) = (1.0e300f64, 1.0e300f64, 0.0f64)
+    for _ in 0..50u64 {
+        let _ = fcmsim_step(mut osim, 1.0 / 60.0, floor, drop_opts)
+        assert(fcmtest_all_finite(osim))
+        assert(fcmsim_skin(osim, mut oskin))
+        let (lo_y, hi_y) = (1.0e300f64, -1.0e300f64)
+        for i in 0..oskin.len() {
+            if oskin[i].y < lo_y { lo_y = oskin[i].y }
+            if oskin[i].y > hi_y { hi_y = oskin[i].y }
+        }
+        if lo_y < min_y_ever { min_y_ever = lo_y }
+        if hi_y - lo_y < min_h_ever { min_h_ever = hi_y - lo_y }
+        final_min_y = lo_y
+    }
+    assert(min_y_ever > -0.03)
+    assert(min_h_ever < 0.96)
+    assert(std.f64.abs(final_min_y) < 0.02)
+
+    // 2) Cut-cell icosphere (R = 0.4, h = 0.3) rests on its skinned surface, not outer hex corners.
+    let (spos0, stris) = solidtest_icosphere(0.4, 1)
+    let spos = spos0.clone()
+    for i in 0..spos.len() { spos[i] = spos[i].add(solidtest_pt(0.0, 0.55, 0.0)) }
+    let .Ok(smesh) = (try fcmgrid_build(spos, stris, FcmOptions { cell_size: 0.3, density: 1000.0 })) else {
+        assert(false); return
+    }
+    let ssim = fcmsim_new(move smesh, FcmMaterial { young_pa: 6.0e4, poisson: 0.45, density: 1000.0, damping: 0.005 })
+    let sskin = Vec.filled(spos.len(), solidtest_pt(0.0, 0.0, 0.0))
+    let (s_min_ever, s_final_min) = (1.0e300f64, 0.0f64)
+    for _ in 0..50u64 {
+        let _ = fcmsim_step(mut ssim, 1.0 / 60.0, floor, drop_opts)
+        assert(fcmtest_all_finite(ssim))
+        assert(fcmsim_skin(ssim, mut sskin))
+        let lo_y = 1.0e300
+        for i in 0..sskin.len() { if sskin[i].y < lo_y { lo_y = sskin[i].y } }
+        if lo_y < s_min_ever { s_min_ever = lo_y }
+        s_final_min = lo_y
+    }
+    assert(s_min_ever > -0.03)
+    assert(s_final_min > -0.02 && s_final_min < 0.025)
+
+    // 3) Coulomb friction: sliding cube slows much more with mu = 0.8 than mu = 0.0.
+    let slide_opts = FcmStepOptions { substeps: 1, iterations: 16, pcg_iters: 120, speed_tol: 1.0e-3, damping: 0.0 }
+    let .Ok(m_ice) = (try fcmgrid_build(cpos0, ctris0, FcmOptions { cell_size: 1.0, density: 1000.0 })) else { assert(false); return }
+    let .Ok(m_grip) = (try fcmgrid_build(cpos0, ctris0, FcmOptions { cell_size: 1.0, density: 1000.0 })) else { assert(false); return }
+    let s_ice = fcmsim_new(move m_ice, FcmMaterial { young_pa: 2.0e5, poisson: 0.3, density: 1000.0 })
+    let s_grip = fcmsim_new(move m_grip, FcmMaterial { young_pa: 2.0e5, poisson: 0.3, density: 1000.0 })
+    for i in 0..8u64 {
+        assert(fcmsim_set_node_vel(mut s_ice, i, solidtest_pt(2.0, 0.0, 0.0)))
+        assert(fcmsim_set_node_vel(mut s_grip, i, solidtest_pt(2.0, 0.0, 0.0)))
+    }
+    let f_ice = [fcmsim_plane(solidtest_pt(0.0, 0.0, 0.0), solidtest_pt(0.0, 1.0, 0.0), 0.0)]
+    let f_grip = [fcmsim_plane(solidtest_pt(0.0, 0.0, 0.0), solidtest_pt(0.0, 1.0, 0.0), 0.8)]
+    for _ in 0..20u64 {
+        let _ = fcmsim_step(mut s_ice, 1.0 / 60.0, f_ice, slide_opts)
+        let _ = fcmsim_step(mut s_grip, 1.0 / 60.0, f_grip, slide_opts)
+    }
+    let (vx_ice, vx_grip) = (0.0f64, 0.0f64)
+    for i in 0..8u64 { vx_ice += s_ice.vel[i].x * 0.125; vx_grip += s_grip.vel[i].x * 0.125 }
+    assert(vx_ice > 1.9 && vx_grip < 0.5)
+
+    // 4) Sphere and capsule colliders support a dropped small cube.
+    let bpos: Vec<space3d.Vec3> = Vec.new()
+    let btris: Vec<ContactTri> = Vec.new()
+    solidtest_push_box(mut bpos, mut btris, solidtest_pt(-0.2, 0.52, -0.2), solidtest_pt(0.2, 0.92, 0.2))
+    let .Ok(ms) = (try fcmgrid_build(bpos, btris, FcmOptions { cell_size: 0.4, density: 1000.0 })) else { assert(false); return }
+    let .Ok(mc) = (try fcmgrid_build(bpos, btris, FcmOptions { cell_size: 0.4, density: 1000.0 })) else { assert(false); return }
+    let ss = fcmsim_new(move ms, FcmMaterial { young_pa: 1.0e5, poisson: 0.35, density: 1000.0 })
+    let sc = fcmsim_new(move mc, FcmMaterial { young_pa: 1.0e5, poisson: 0.35, density: 1000.0 })
+    let col_s = [fcmsim_sphere(solidtest_pt(0.0, 0.0, 0.0), 0.5, 0.5)]
+    let col_c = [fcmsim_capsule(solidtest_pt(-1.0, 0.0, 0.0), solidtest_pt(1.0, 0.0, 0.0), 0.5, 0.5)]
+    for _ in 0..30u64 {
+        let _ = fcmsim_step(mut ss, 1.0 / 60.0, col_s, drop_opts)
+        let _ = fcmsim_step(mut sc, 1.0 / 60.0, col_c, drop_opts)
+    }
+    let (ys, yc) = (0.0f64, 0.0f64)
+    for i in 0..8u64 { ys += ss.pos[i].y * 0.125; yc += sc.pos[i].y * 0.125 }
+    assert(ys > 0.5 && yc > 0.5)
+
+    // 5) Two disjoint thin slabs inside one h = 1.0 cell stay mechanically independent.
+    let vpos: Vec<space3d.Vec3> = Vec.new()
+    let vtris: Vec<ContactTri> = Vec.new()
+    solidtest_push_box(mut vpos, mut vtris, solidtest_pt(0.0, 0.2, 0.0), solidtest_pt(0.48, 1.2, 1.0))
+    solidtest_push_box(mut vpos, mut vtris, solidtest_pt(0.52, 0.2, 0.0), solidtest_pt(1.0, 1.2, 1.0))
+    let .Ok(vmesh) = (try fcmgrid_build(vpos, vtris, FcmOptions { cell_size: 1.0, density: 900.0 })) else { assert(false); return }
+    assert(vmesh.component_count == 2)
+    let comp_a = vmesh.cell_component[vmesh.bindings[0].cell.to_u64()]
+    let vsim = fcmsim_new(move vmesh, FcmMaterial { young_pa: 8.0e4, poisson: 0.4, density: 900.0 })
+    for ci in 0..vsim.mesh.cells.len() {
+        let is_a = vsim.mesh.cell_component[ci] == comp_a
+        for k in 0..8u64 {
+            let ni = vsim.mesh.cells[ci].corners[k].to_u64()
+            if is_a { assert(fcmsim_pin(mut vsim, ni, true)) }
+            else { assert(fcmsim_set_node_vel(mut vsim, ni, solidtest_pt(1.5, 0.0, 0.0))) }
+        }
+    }
+    for _ in 0..25u64 {
+        let _ = fcmsim_step(mut vsim, 1.0 / 60.0, floor, drop_opts)
+        assert(fcmtest_all_finite(vsim))
+    }
+    let vskin = Vec.filled(vpos.len(), solidtest_pt(0.0, 0.0, 0.0))
+    assert(fcmsim_skin(vsim, mut vskin))
+    for i in 0..8u64 {
+        assert(solidtest_dist(vskin[i], vpos[i]) < 1.0e-14)
+        assert(vskin[8 + i].x > vpos[8 + i].x + 0.2)
+        assert(vskin[8 + i].y < vpos[8 + i].y - 0.1)
+    }
+}
+
+test "bloodshot.solid: FCM zero warm-step allocs, bit-exact determinism, and dt=0/NaN safety" {
+    let (cpos, ctris) = solidtest_unit_cube()
+    let mat = FcmMaterial { young_pa: 5.0e4, poisson: 0.45, density: 1000.0, damping: 0.005 }
+    let cols = [fcmsim_plane(solidtest_pt(0.0, 0.02, 0.0), solidtest_pt(0.0, 1.0, 0.0), 0.6)]
+    let opts = FcmStepOptions { substeps: 2, iterations: 12, pcg_iters: 100, speed_tol: 1.0e-4, damping: 1.0 }
+
+    let .Ok(ma) = (try fcmgrid_build(cpos, ctris, FcmOptions { cell_size: 0.5, density: 1000.0 })) else { assert(false); return }
+    let .Ok(mb) = (try fcmgrid_build(cpos, ctris, FcmOptions { cell_size: 0.5, density: 1000.0 })) else { assert(false); return }
+    let sa = fcmsim_new(move ma, mat)
+    let sb = fcmsim_new(move mb, mat)
+    assert(sa.node_cell_off.len() == sa.pos.len() + 1)
+    assert(sa.node_cell_at.len() == sa.mesh.cells.len() * 8)
+    for i in 0..sa.pos.len() {
+        assert(fcmsim_set_node_vel(mut sa, i, solidtest_pt(0.5, -1.0, 0.25)))
+        assert(fcmsim_set_node_vel(mut sb, i, solidtest_pt(0.5, -1.0, 0.25)))
+    }
+    let skin_a = Vec.filled(cpos.len(), solidtest_pt(0.0, 0.0, 0.0))
+    let skin_b = Vec.filled(cpos.len(), solidtest_pt(0.0, 0.0, 0.0))
+
+    // Warmup + zero-allocation warm steps (with active contact, friction, and skinning).
+    let _ = fcmsim_step(mut sa, 1.0 / 60.0, cols, opts)
+    let _ = fcmsim_step(mut sb, 1.0 / 60.0, cols, opts)
+    let (ra, oka) = fcmtest_warm_step(mut sa, 1.0 / 60.0, cols, opts, mut skin_a)
+    let (rb, okb) = fcmtest_warm_step(mut sb, 1.0 / 60.0, cols, opts, mut skin_b)
+    assert(oka && okb)
+    let da = fcmtest_sim_digest(sa, ra)
+    let db = fcmtest_sim_digest(sb, rb)
+    assert(da.len() == db.len())
+    for i in 0..da.len() { assert(da[i] == db[i]) }
+
+    // dt == 0, negative dt, and NaN dt are clean no-ops.
+    let nan = 0.0 / 0.0
+    let before = sa.pos.clone()
+    let r0 = fcmsim_step(mut sa, 0.0, cols, opts)
+    assert(r0.substeps == 0 && r0.iters == 0 && !r0.unsolved)
+    let rneg = fcmsim_step(mut sa, -0.01, cols, opts)
+    assert(rneg.substeps == 0 && rneg.unsolved)
+    let rnan = fcmsim_step(mut sa, nan, cols, opts)
+    assert(rnan.substeps == 0 && rnan.unsolved)
+    for i in 0..before.len() { assert(solidtest_dist(sa.pos[i], before[i]) == 0.0) }
+
+    // NaN options and NaN collider are sanitized safely; NaN setters rejected.
+    assert(!fcmsim_set_node_pos(mut sa, 0, solidtest_pt(nan, 0.0, 0.0)))
+    assert(!fcmsim_set_node_vel(mut sa, 0, solidtest_pt(0.0, nan, 0.0)))
+    assert(!fcmsim_set_node_pos(mut sa, 9999, solidtest_pt(0.0, 0.0, 0.0)))
+    assert(!fcmsim_pin(mut sa, 9999, true))
+    let bad_cols = [
+        fcmsim_sphere(solidtest_pt(nan, 0.0, 0.0), 1.0, nan),
+        fcmsim_capsule(solidtest_pt(0.0, 0.0, 0.0), solidtest_pt(nan, 1.0, 0.0), nan, -1.0),
+    ]
+    let bad_opts = FcmStepOptions {
+        gravity: solidtest_pt(nan, -9.81, 0.0), substeps: 0, iterations: 0,
+        pcg_iters: 0, pcg_tol: nan, speed_tol: nan, damping: nan, contact_stiffness: nan,
+    }
+    let _ = fcmsim_step(mut sa, 1.0 / 60.0, bad_cols, bad_opts)
+    assert(fcmtest_all_finite(sa))
+
+    // Directly corrupted non-finite state aborts immediately without propagating.
+    sa.pos[0] = solidtest_pt(nan, 0.0, 0.0)
+    let rbad = fcmsim_step(mut sa, 1.0 / 60.0, cols, opts)
+    assert(rbad.substeps == 0 && rbad.unsolved)
+}
