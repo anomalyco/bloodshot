@@ -241,7 +241,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 s.coatAxes=tangent(cvn,s.coatAxes[0],s.coatAxes[1]);
             } else {s.coatAxes=s.axes;}
         }
-        if(m.pbr.y!=0. || (hasFire && m.closeX.w==4. && m.finish.w==0.)) {
+        if(m.pbr.y!=0. || (hasFire && m.closeX.w==4. && m.finish.w==0.) || (hasGlass && m.finish.w==0. && m.medium.w>1. && m.media.w>0. && peak(m.emit.xyz)>0.)) {
             var em=s.emission;
             var ss=1.;
             var ds=1.;

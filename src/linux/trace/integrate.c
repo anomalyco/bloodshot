@@ -237,7 +237,7 @@ static inline __attribute__((always_inline)) V path(
         s.coat_frame.y=dot(cb,s.coat_frame.y)<0 ? -cb : cb;
       } else s.coat_frame=s.frame;
     }
-    if (m->pbr.y || o->canopy) {
+    if (m->pbr.y || o->canopy || (solid && m->finish.w==0 && m->media.w>0 && peak(m->emit.xyz)>0)) {
       V em=s.emission;
       float ss=1.f,ds=1.f;
       if (m->finish.w==-3) {
