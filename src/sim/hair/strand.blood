@@ -1,0 +1,610 @@
+/// Implicit Cosserat / discrete-elastic-rod hair-strand physics and flat SoA
+/// storage for `src/sim/hair/`.
+///
+/// Each strand of `n` points (`n - 1` segments) stores a root skin frame `q[0]`
+/// and per-segment quaternion frames `q[1..n]` whose third axis points along the
+/// segment. One Newton round solves the 6x6 saddle-point block-tridiagonal
+/// system for internal segment constraint forces `T_j` and world-space
+/// incremental rotations `phi_j` in pure `f64`, with:
+/// - elliptical cross-section bending/torsion `(EI_1, EI_2, GJ)` plus `EA`,
+/// - second-order Darboux-curvature Hessian SPD stabilization (needed near 90°),
+/// - axial-tension geometric stiffening,
+/// - Kelvin-Voigt internal damping (`loss / h`),
+/// - sag-free groom-hold rest-curvature preload (`J^T K (k - k0) / span = m`),
+/// - Cox (1970) slender-body anisotropic aerodynamic drag (`c_par = 0.5 c_perp`),
+/// - per-round rotation clamp, Aitken relaxation, and exact-inextensibility
+///   forward reconstruction `x_j = x_{j-1} + axis_z(q_j) * L_j`.
+///
+/// Attribution (MIT License elected from dual `MIT OR Apache-2.0`):
+/// Adapted from `voyager-so/physika` `cloth/src/hair/strand.h`,
+/// `cloth/src/hair/groom.h`, `cloth/src/hair/groomed.h`, and
+/// `cloth/src/hair/stages.h` (commit `8afe8689e6494778b46c5f6d72001c03178362d1`),
+/// Copyright (c) 2026 Nullframe, Inc.
+namespace bloodshot
+
+/// Nominal Cox slender-body normal drag per unit length for thin hair fibres
+/// at ~0.1-1 m/s in air (N*s/m^2, matching `groomed.h`).
+priv const HAIR_COX_NORMAL_NS_M2: f64 = 1.5e-4
+/// Minimum accepted fibre semi-axis (m) to keep `r^4` safely above underflow.
+priv const HAIR_MIN_RADIUS_M: f64 = 5.0e-8
+/// Minimum accepted segment length (m) to avoid zero-span joints.
+priv const HAIR_MIN_SEG_LEN_M: f64 = 1.0e-6
+/// Sentinel displacement returned when a Newton round becomes non-finite.
+priv const HAIR_DIVERGED_MOVE_M: f64 = 1.0e15
+
+@inline priv fn strand_sanitize_pos(v: f64, floor: f64) -> f64 {
+    if std.f64.is_finite(v) && v > floor { v } else { floor }
+}
+@inline priv fn strand_sanitize_vec3(v: space3d.Vec3) -> space3d.Vec3 {
+    if v.finite() { v } else { space3d.Vec3 {} }
+}
+
+/// Physical cross-section and material properties of a single hair fibre (SI).
+priv struct HairFibre {
+    /// Semi-axis along material director `d1` (m).
+    priv radius_a: f64 = 3.7e-5
+    /// Semi-axis along material director `d2` (m).
+    priv radius_b: f64 = 3.7e-5
+    /// Mass per unit length `rho * A` (kg/m).
+    priv linear_density: f64 = 5.677e-6
+    /// Axial rigidity `E * A` (N).
+    priv ea: f64 = 17.2
+    /// Flexural rigidity about `d1`: `E * pi * a * b^3 / 4` (N*m^2).
+    priv ei1: f64 = 5.888e-9
+    /// Flexural rigidity about `d2`: `E * pi * a^3 * b / 4` (N*m^2).
+    priv ei2: f64 = 5.888e-9
+    /// Saint-Venant torsional rigidity `G * pi * a^3 * b^3 / (a^2 + b^2)` (N*m^2).
+    priv gj: f64 = 4.206e-9
+    /// Kelvin-Voigt internal damping ratio (viscosity / stiffness, s).
+    priv damping_s: f64 = 0.003
+    /// Dimensionless multiplier on Cox aerodynamic drag.
+    priv air_drag: f64 = 1.0
+    /// Ratio `c_parallel / c_normal` (0.5 in Cox 1970 slender-body theory).
+    priv axial_drag_ratio: f64 = 0.5
+    /// Coulomb friction coefficient against solid colliders.
+    priv friction: f64 = 0.3
+}
+
+/// Build an isotropic elliptical-section fibre from SI parameters.
+priv fn fibre_elliptical(
+    radius_a_m: f64,
+    radius_b_m: f64,
+    young_pa: f64,
+    density: f64,
+    poisson: f64,
+) -> HairFibre {
+    let a = strand_sanitize_pos(radius_a_m, HAIR_MIN_RADIUS_M)
+    let b = strand_sanitize_pos(radius_b_m, HAIR_MIN_RADIUS_M)
+    let e = strand_sanitize_pos(young_pa, 1.0)
+    let rho = strand_sanitize_pos(density, 1.0)
+    let nu = if std.f64.is_finite(poisson) { std.f64.clamp(poisson, -0.4, 0.499) } else { 0.4 }
+    let g = e / (2.0 * (1.0 + nu))
+    let area = std.f64.PI * a * b
+    let a2 = a * a
+    let b2 = b * b
+    HairFibre {
+        radius_a: a,
+        radius_b: b,
+        linear_density: rho * area,
+        ea: e * area,
+        ei1: e * 0.25 * area * b2,
+        ei2: e * 0.25 * area * a2,
+        gj: g * area * a2 * b2 / (a2 + b2),
+    }
+}
+
+/// Build an isotropic circular-section fibre from SI parameters.
+@inline priv fn fibre_circular(radius_m: f64, young_pa: f64, density: f64, poisson: f64) -> HairFibre {
+    fibre_elliptical(radius_m, radius_m, young_pa, density, poisson)
+}
+
+/// Convert an existing `RodMaterial` (e.g. `RodMaterial.human()`) into a `HairFibre`.
+priv fn fibre_from_rod_material(mat: RodMaterial) -> HairFibre {
+    let r = strand_sanitize_pos(mat.radius.to_f64(), HAIR_MIN_RADIUS_M)
+    let ld = strand_sanitize_pos(mat.linear_density.to_f64(), 1.0e-18)
+    let sc = strand_sanitize_pos(mat.stretch_compliance.to_f64(), 1.0e-30)
+    let bc = strand_sanitize_pos(mat.bend_compliance.to_f64(), 1.0e-30)
+    let tc = strand_sanitize_pos(mat.twist_compliance.to_f64(), 1.0e-30)
+    let ei = 1.0 / bc
+    let drag = if std.f32.is_finite(mat.drag) && mat.drag >= 0.0 { mat.drag.to_f64() } else { 0.0 }
+    let mu = if std.f32.is_finite(mat.friction) && mat.friction >= 0.0 { mat.friction.to_f64() } else { 0.0 }
+    HairFibre {
+        radius_a: r, radius_b: r, linear_density: ld,
+        ea: 1.0 / sc, ei1: ei, ei2: ei, gj: 1.0 / tc,
+        air_drag: drag, friction: mu,
+    }
+}
+
+@inline priv fn fibre_collision_radius(f: HairFibre) -> f64 {
+    std.f64.max(f.radius_a, f.radius_b)
+}
+@inline priv fn fibre_cox_normal_per_m(f: HairFibre) -> f64 {
+    let d = if std.f64.is_finite(f.air_drag) && f.air_drag > 0.0 { f.air_drag } else { 0.0 }
+    d * HAIR_COX_NORMAL_NS_M2
+}
+
+/// Characteristic gravity bending length `cbrt(EI / (rho * A * g))` (m).
+priv fn fibre_bending_length(f: HairFibre, gravity_mag: f64) -> f64 {
+    if !std.f64.is_finite(gravity_mag) || !(gravity_mag > 0.0) { return 1.0 }
+    let ei = std.f64.min(f.ei1, f.ei2)
+    let w = f.linear_density * gravity_mag
+    if !(ei > 0.0) || !(w > 0.0) { return 1.0 }
+    std.f64.max(std.f64.cbrt(ei / w), 1.0e-6)
+}
+
+/// Per-strand authoring options supplied when adding a strand to a groom.
+priv struct HairStrandSpec {
+    priv fibre: HairFibre = HairFibre {}
+    /// Fraction in `[0, 1]` of gravity sag absorbed into the rest curvature.
+    priv hold: f64 = 0.0
+    /// Preload curvature cap in multiples of `1 / bending_length` (3.0 in `groomed.h`).
+    priv hold_limit_scale: f64 = 3.0
+    /// Optional target-pose spring stiffness per unit mass (1/s^2).
+    priv stay_stiffness: f64 = 0.0
+    /// Gravity vector assumed when computing the sag-free rest curvature (m/s^2).
+    priv gravity_at_rest: space3d.Vec3 = space3d.Vec3 { x: 0.0, y: -9.81, z: 0.0 }
+}
+
+/// Solver parameters for one `groomsim_step` call.
+priv struct HairStepOptions {
+    priv substeps: u32 = 6u32
+    priv max_rounds: u32 = 24u32
+    priv tolerance_m: f64 = 1.0e-6
+    priv max_turn_rad: f64 = 1.0
+    priv lost_limit_m: f64 = 1.0e3
+    priv contact_gap_m: f64 = 0.001
+    priv contact_stiffness_scale: f64 = 40.0
+    priv max_exit_speed: f64 = 1.0
+    priv reg_rel: f64 = 1.0e-9
+    priv gravity: space3d.Vec3 = space3d.Vec3 { x: 0.0, y: -9.81, z: 0.0 }
+    priv wind: space3d.Vec3 = space3d.Vec3 {}
+}
+
+/// Per-row scratch kept between the tip-to-root and root-to-tip sweeps.
+priv struct StrandRowWork {
+    priv inv: HairSaddle6Inv = HairSaddle6Inv {}
+    priv y_t: space3d.Vec3 = space3d.Vec3 {}
+    priv y_f: space3d.Vec3 = space3d.Vec3 {}
+    priv w_next: HairSym3 = HairSym3 {}
+    priv h_here: HairSym3 = HairSym3 {}
+    priv prev_f: space3d.Vec3 = space3d.Vec3 {}
+}
+
+/// Reusable caller-owned scratch for `strand_sweep_newton`.
+priv struct StrandScratch {
+    priv rows: Vec<StrandRowWork> = []
+}
+
+priv fn strand_scratch_ensure(mut s: StrandScratch, count: u64) {
+    if s.rows.len() < count {
+        let need = count - s.rows.len()
+        s.rows.reserve(need)
+        for _ in 0..need { s.rows.push(StrandRowWork {}) }
+    }
+}
+
+priv fn strand_scratch_reset_aitken(mut s: StrandScratch, count: u64) {
+    let n = std.num.min(count, s.rows.len())
+    for i in 0..n { s.rows[i].prev_f = space3d.Vec3 {} }
+}
+
+/// Flat SoA arrays holding all simulated hair nodes across one or more strands.
+/// Each strand occupies a contiguous range `[base, base + count)`.
+priv struct HairStrandStore {
+    priv length: Vec<f64> = []
+    priv seg_mass: Vec<f64> = []
+    priv mass: Vec<f64> = []
+    priv ea: Vec<f64> = []
+    priv ei1: Vec<f64> = []
+    priv ei2: Vec<f64> = []
+    priv gj: Vec<f64> = []
+    priv rest_curl: Vec<space3d.Vec3> = []
+    priv was_curl: Vec<space3d.Vec3> = []
+    priv home: Vec<space3d.Vec3> = []
+    priv stay: Vec<f64> = []
+    priv x: Vec<space3d.Vec3> = []
+    priv old_x: Vec<space3d.Vec3> = []
+    priv v: Vec<space3d.Vec3> = []
+    priv q: Vec<HairQuat> = []
+    priv spin: Vec<HairQuat> = []
+    priv pull: Vec<space3d.Vec3> = []
+    priv target: Vec<space3d.Vec3> = []
+    priv force: Vec<space3d.Vec3> = []
+    priv firm: Vec<HairSym3> = []
+}
+
+/// Compute sag-free rest Darboux curvatures `k0` and initial static tension
+/// `pull` on `[base, base + count)` by accumulating weight and moment from tip
+/// to root and solving `J^T K (k - k0) / span = m` (adapted from `groom.h`).
+priv fn strand_init_rest_and_pull(
+    mut st: HairStrandStore,
+    base: u64,
+    count: u64,
+    spec: HairStrandSpec,
+) {
+    if count < 2 { return }
+    let g = strand_sanitize_vec3(spec.gravity_at_rest)
+    let g_mag = std.f64.sqrt(g.dot(g))
+    let hold = if std.f64.is_finite(spec.hold) { std.f64.clamp(spec.hold, 0.0, 1.0) } else { 0.0 }
+    let lim_scale = if std.f64.is_finite(spec.hold_limit_scale) && spec.hold_limit_scale >= 0.0 {
+        spec.hold_limit_scale
+    } else {
+        0.0
+    }
+    let limit = lim_scale / fibre_bending_length(spec.fibre, g_mag)
+    let tens = space3d.Vec3 {}
+    let mom = space3d.Vec3 {}
+    let j = count - 1
+    while j > 0 {
+        let idx = base + j
+        let prev = idx - 1
+        tens = tens.add(g.scaled(st.mass[idx]))
+        st.pull[idx] = tens
+        mom = mom.add(st.x[idx].sub(st.x[prev]).cross(tens))
+        let la = if j > 1 { st.length[prev] } else { 0.0 }
+        let span = 0.5 * (la + st.length[idx])
+        let e1 = if j > 1 { 0.5 * (st.ei1[prev] + st.ei1[idx]) } else { st.ei1[idx] }
+        let e2 = if j > 1 { 0.5 * (st.ei2[prev] + st.ei2[idx]) } else { st.ei2[idx] }
+        let gj = if j > 1 { 0.5 * (st.gj[prev] + st.gj[idx]) } else { st.gj[idx] }
+        let k = hairquat_darboux_curl(st.q[prev], st.q[idx])
+        if hold > 0.0 && limit > 0.0 && span > 0.0 {
+            let t = k.scaled(0.5)
+            let m_loc = hairmat_mul_t_vec(hairquat_to_mat3(st.q[prev]), mom)
+            let jt = HairMat3 {
+                a: space3d.Vec3.new(1.0 + t.x * t.x, t.x * t.y - t.z, t.y + t.x * t.z),
+                b: space3d.Vec3.new(t.z + t.x * t.y, 1.0 + t.y * t.y, t.y * t.z - t.x),
+                c: space3d.Vec3.new(t.x * t.z - t.y, t.x + t.y * t.z, 1.0 + t.z * t.z),
+            }
+            let s = hairmat_solve(jt, m_loc)
+            let by = space3d.Vec3.new(s.x / e1, s.y / e2, s.z / gj).scaled(span * hold)
+            let sz = std.f64.sqrt(by.dot(by))
+            let most = limit * span
+            let scale = if sz > most && sz > 0.0 { most / sz } else { 1.0 }
+            st.rest_curl[prev] = k.sub(by.scaled(scale))
+        } else {
+            st.rest_curl[prev] = k
+        }
+        st.was_curl[prev] = k
+        j -= 1
+    }
+    st.rest_curl[base + count - 1] = space3d.Vec3 {}
+    st.was_curl[base + count - 1] = space3d.Vec3 {}
+}
+
+/// Start one substep: move the root to `(root_pos, root_turn * skin_q0)`, save
+/// `old_x` and `was_curl`, set inertial targets, and predict frames with `spin`.
+priv fn strand_begin_substep(
+    mut st: HairStrandStore,
+    base: u64,
+    count: u64,
+    root_pos: space3d.Vec3,
+    root_turn: HairQuat,
+    skin_q0: HairQuat,
+    h: f64,
+    gravity: space3d.Vec3,
+) {
+    if count < 2 { return }
+    let g = strand_sanitize_vec3(gravity)
+    let h2 = h * h
+    let last_q = st.q[base]
+    st.old_x[base] = st.x[base]
+    st.x[base] = root_pos
+    st.q[base] = hairquat_unit(hairquat_mul(root_turn, skin_q0))
+    let cur_x = root_pos
+    for i in 1..count {
+        let idx = base + i
+        let qi = st.q[idx]
+        st.was_curl[idx - 1] = hairquat_darboux_curl(last_q, qi)
+        last_q = qi
+        let was_x = st.x[idx]
+        st.old_x[idx] = was_x
+        st.target[idx] = was_x.add(st.v[idx].scaled(h)).add(g.scaled(h2))
+        let pred_q = hairquat_unit(hairquat_mul(st.spin[idx], qi))
+        // Keep the previous-substep frame in `spin` until `strand_finish_substep`.
+        st.spin[idx] = qi
+        st.q[idx] = pred_q
+        cur_x = cur_x.add(hairquat_axis_z(pred_q).scaled(st.length[idx]))
+        st.x[idx] = cur_x
+    }
+}
+
+/// Reset per-node external `(force, firm)` and accumulate the optional `stay`
+/// target spring plus Cox slender-body anisotropic aerodynamic drag at `x`.
+priv fn strand_apply_stay_and_drag(
+    mut st: HairStrandStore,
+    base: u64,
+    count: u64,
+    root_pos: space3d.Vec3,
+    root_turn: HairQuat,
+    h: f64,
+    fibre: HairFibre,
+    wind: space3d.Vec3,
+) {
+    if count < 2 { return }
+    let rot = hairquat_to_mat3(root_turn)
+    for i in 0..count {
+        let idx = base + i
+        if i > 0 && st.stay[idx] > 0.0 {
+            let ks = st.stay[idx] * st.mass[idx]
+            let goal = root_pos.add(hairmat_mul_vec(rot, st.home[idx]))
+            st.force[idx] = goal.sub(st.x[idx]).scaled(ks)
+            st.firm[idx] = hairsym_diag(ks)
+        } else {
+            st.force[idx] = space3d.Vec3 {}
+            st.firm[idx] = hairsym_zero()
+        }
+    }
+    let c_norm_m = fibre_cox_normal_per_m(fibre)
+    if !(c_norm_m > 0.0) { return }
+    let ratio = if std.f64.is_finite(fibre.axial_drag_ratio) {
+        std.f64.clamp(fibre.axial_drag_ratio, 0.0, 4.0)
+    } else {
+        0.5
+    }
+    let u_wind = strand_sanitize_vec3(wind)
+    let inv_h = 1.0 / h
+    for j in 1..count {
+        let idx = base + j
+        let c_perp = 0.5 * c_norm_m * st.length[idx]
+        let c_par = c_perp * ratio
+        let d = hairquat_axis_z(st.q[idx])
+        let c_half = hairsym_add(hairsym_diag(c_perp), hairsym_outer(d, c_par - c_perp))
+        let k_half = hairsym_scaled(c_half, inv_h)
+        let vb = st.x[idx].sub(st.old_x[idx]).scaled(inv_h)
+        st.force[idx] = st.force[idx].add(hairsym_mul_vec(c_half, u_wind.sub(vb)))
+        st.firm[idx] = hairsym_add(st.firm[idx], k_half)
+        if j > 1 {
+            let prev = idx - 1
+            let va = st.x[prev].sub(st.old_x[prev]).scaled(inv_h)
+            st.force[prev] = st.force[prev].add(hairsym_mul_vec(c_half, u_wind.sub(va)))
+            st.firm[prev] = hairsym_add(st.firm[prev], k_half)
+        }
+    }
+}
+
+/// Evaluate world-space bending/twist moment `M` and SPD-stabilized Hessian `H`
+/// of joint `j - 1` (between segment `j - 1` and segment `j`).
+priv fn strand_joint_moment_hess(
+    st: HairStrandStore,
+    base: u64,
+    j: u64,
+    slow: f64,
+) -> (space3d.Vec3, HairSym3) {
+    let idx = base + j
+    let prev = idx - 1
+    let qa = st.q[prev]
+    let qb = st.q[idx]
+    let la = if j > 1 { st.length[prev] } else { 0.0 }
+    let span = std.f64.max(0.5 * (la + st.length[idx]), HAIR_MIN_SEG_LEN_M)
+    let e1 = (if j > 1 { 0.5 * (st.ei1[prev] + st.ei1[idx]) } else { st.ei1[idx] }) / span
+    let e2 = (if j > 1 { 0.5 * (st.ei2[prev] + st.ei2[idx]) } else { st.ei2[idx] }) / span
+    let gj = (if j > 1 { 0.5 * (st.gj[prev] + st.gj[idx]) } else { st.gj[idx] }) / span
+    let k = hairquat_darboux_curl(qa, qb)
+    let t = k.scaled(0.5)
+    let dk = k.sub(st.rest_curl[prev]).add(k.sub(st.was_curl[prev]).scaled(slow))
+    let m0 = space3d.Vec3.new(dk.x * e1, dk.y * e2, dk.z * gj)
+    let m = m0.add(t.cross(m0)).add(t.scaled(t.dot(m0)))
+    let jac = HairMat3 {
+        a: space3d.Vec3.new(1.0 + t.x * t.x, t.z + t.x * t.y, t.x * t.z - t.y),
+        b: space3d.Vec3.new(t.x * t.y - t.z, 1.0 + t.y * t.y, t.x + t.y * t.z),
+        c: space3d.Vec3.new(t.y + t.x * t.z, t.y * t.z - t.x, 1.0 + t.z * t.z),
+    }
+    let firmer = 1.0 + slow
+    let k_mat = hairsym_diag3(e1 * firmer, e2 * firmer, gj * firmer)
+    let h_loc = hairmat_congruence(hairmat_transpose(jac), k_mat)
+    // Positive-semidefinite part of the second-order `(t m^T + m t^T) / 2` term
+    // so joints bent near 90 degrees do not oscillate between Newton rounds.
+    let t2 = t.dot(t)
+    let m2 = m.dot(m)
+    if t2 > 1.0e-30 && m2 > 1.0e-200 {
+        let tl = std.f64.sqrt(t2)
+        let ml = std.f64.sqrt(m2)
+        let sum = t.scaled(ml).add(m.scaled(tl))
+        h_loc = hairsym_add(h_loc, hairsym_outer(sum, 0.25 / (tl * ml)))
+    }
+    let rot = hairquat_to_mat3(qa)
+    (hairmat_mul_vec(rot, m), hairmat_congruence(rot, h_loc))
+}
+
+/// One damped-Newton 6x6 block-tridiagonal sweep on `[base, base + count)`.
+/// `part` holds the Aitken relaxation factor (`0.0` before the first round).
+/// Returns `(max_node_move_m, regularized_block_count)`. Zero heap allocations
+/// once `scratch` has been sized for `count`.
+priv fn strand_sweep_newton(
+    mut st: HairStrandStore,
+    base: u64,
+    count: u64,
+    h: f64,
+    loss_s: f64,
+    max_turn_rad: f64,
+    reg_rel: f64,
+    mut part: f64,
+    mut scratch: StrandScratch,
+) -> (f64, u64) {
+    if count < 2 { return (0.0, 0) }
+    strand_scratch_ensure(mut scratch, count)
+    let per = 1.0 / (h * h)
+    let slow = (if std.f64.is_finite(loss_s) && loss_s > 0.0 { loss_s } else { 0.0 }) / h
+    let turn_cap = if std.f64.is_finite(max_turn_rad) && max_turn_rad > 1.0e-4 { max_turn_rad } else { 1.0 }
+    let last = count - 1
+    let regs: u64 = 0
+
+    let tip = base + last
+    let m_tip = st.mass[tip] * per
+    let (w_next_init, reg_tip) = hairsym_inverse_spd(hairsym_add(hairsym_diag(m_tip), st.firm[tip]), reg_rel)
+    if reg_tip { regs += 1 }
+    let w_next = w_next_init
+    let move_next = hairsym_mul_vec(w_next, st.target[tip].sub(st.x[tip]).scaled(m_tip).add(st.force[tip]))
+    let h_here = hairsym_zero()
+    let m_here = space3d.Vec3 {}
+    let prev_inv = HairSaddle6Inv {}
+    let y_t = space3d.Vec3 {}
+    let y_f = space3d.Vec3 {}
+    let has_outer = false
+
+    // Tip-to-root block elimination.
+    let j = last
+    while j > 0 {
+        let idx = base + j
+        let w_cur = hairsym_zero()
+        let r_cur = space3d.Vec3 {}
+        if j > 1 {
+            let p_idx = idx - 1
+            let mp = st.mass[p_idx] * per
+            let (wi, rw) = hairsym_inverse_spd(hairsym_add(hairsym_diag(mp), st.firm[p_idx]), reg_rel)
+            if rw { regs += 1 }
+            w_cur = wi
+            r_cur = hairsym_mul_vec(wi, st.target[p_idx].sub(st.x[p_idx]).scaled(mp).add(st.force[p_idx]))
+        }
+        let (mom, hess) = strand_joint_moment_hess(st, base, j, slow)
+        let d = hairquat_axis_z(st.q[idx])
+        let lb = st.length[idx]
+        let tight = std.f64.max(st.pull[idx].dot(d), 0.0) * lb
+        let t_stiff = hairsym_scaled(hairsym_sub(hairsym_diag(1.0), hairsym_outer(d, 1.0)), tight)
+        let y_blk = hairsym_add(hairsym_add(hess, h_here), t_stiff)
+        let s_blk = hairsym_add(w_cur, w_next)
+        let b_blk = hairmat_skew_neg(d.scaled(lb))
+        let bt = move_next.sub(r_cur)
+        let bf = mom.sub(m_here)
+        if has_outer {
+            let ws = hairsym_to_mat3(w_next)
+            let hs = hairsym_to_mat3(h_here)
+            let wq = hairmat_sym_mul(w_next, prev_inv.q)
+            s_blk = hairsym_sub(s_blk, hairmat_congruence(ws, prev_inv.p))
+            b_blk = hairmat_add(b_blk, hairmat_mul_sym(wq, h_here))
+            y_blk = hairsym_sub(y_blk, hairmat_congruence(hs, prev_inv.n))
+            bt = bt.add(hairsym_mul_vec(w_next, y_t))
+            bf = bf.sub(hairsym_mul_vec(h_here, y_f))
+        }
+        let (inv, reg_b) = saddle6_invert(HairSaddle6 { s: s_blk, b: b_blk, y: y_blk }, reg_rel)
+        if reg_b { regs += 1 }
+        y_t = hairsym_mul_vec(inv.p, bt).add(hairmat_mul_vec(inv.q, bf))
+        y_f = hairmat_mul_t_vec(inv.q, bt).sub(hairsym_mul_vec(inv.n, bf))
+        let saved_f = scratch.rows[j].prev_f
+        prev_inv = inv.clone()
+        scratch.rows[j] = StrandRowWork { inv, y_t, y_f, w_next, h_here, prev_f: saved_f }
+        w_next = w_cur
+        h_here = hess
+        m_here = mom
+        move_next = r_cur
+        has_outer = true
+        j -= 1
+    }
+
+    // Root-to-tip back-substitution with per-segment rotation clamp and Aitken stats.
+    let u_t = space3d.Vec3 {}
+    let u_f = space3d.Vec3 {}
+    let wo = hairsym_zero()
+    let ho = hairsym_zero()
+    let turned = 0.0
+    let change = 0.0
+    for i in 1..count {
+        let row = scratch.rows[i]
+        let a = hairsym_mul_vec(wo, u_t)
+        let b = hairsym_mul_vec(ho, u_f)
+        let t_sol = row.y_t.add(hairsym_mul_vec(row.inv.p, a)).sub(hairmat_mul_vec(row.inv.q, b))
+        let f_sol = row.y_f.add(hairmat_mul_t_vec(row.inv.q, a)).add(hairsym_mul_vec(row.inv.n, b))
+        if !t_sol.finite() || !f_sol.finite() { return (HAIR_DIVERGED_MOVE_M, regs) }
+        st.pull[base + i] = t_sol
+        let big = std.f64.sqrt(f_sol.dot(f_sol))
+        let f = if big > turn_cap { f_sol.scaled(turn_cap / big) } else { f_sol }
+        let f0 = row.prev_f
+        let df = f.sub(f0)
+        turned -= f0.dot(df)
+        change += df.dot(df)
+        scratch.rows[i].prev_f = f
+        u_t = t_sol
+        u_f = f
+        wo = row.w_next
+        ho = row.h_here
+    }
+
+    // Aitken dynamic relaxation in `[0.1, 1.0]`.
+    if part > 0.0 && change > 1.0e-30 {
+        part = std.f64.clamp(part * turned / change, 0.1, 1.0)
+    } else {
+        part = 1.0
+    }
+
+    // Exact-inextensibility forward reconstruction from the clamped root.
+    let cur_x = st.x[base]
+    let far2 = 0.0
+    let all2 = 0.0
+    for i in 1..count {
+        let idx = base + i
+        let step_f = scratch.rows[i].prev_f.scaled(part)
+        let q_new = hairquat_unit(hairquat_mul(hairquat_cayley(step_f), st.q[idx]))
+        let x_new = cur_x.add(hairquat_axis_z(q_new).scaled(st.length[idx]))
+        if !x_new.finite() { return (HAIR_DIVERGED_MOVE_M, regs) }
+        let gone = x_new.sub(st.x[idx])
+        let d2 = gone.dot(gone)
+        far2 = std.f64.max(far2, d2)
+        all2 += d2
+        st.q[idx] = q_new
+        st.x[idx] = x_new
+        cur_x = x_new
+    }
+    if std.f64.is_finite(all2) && all2 < 1.0e30 {
+        (std.f64.sqrt(far2), regs)
+    } else {
+        (HAIR_DIVERGED_MOVE_M, regs)
+    }
+}
+
+/// Finish one substep: accept the converged pose or roll back to the previous
+/// substep's shape carried with the moved root, then update `v` and `spin`.
+/// Returns `true` if accepted, `false` if rolled back.
+priv fn strand_finish_substep(
+    mut st: HairStrandStore,
+    base: u64,
+    count: u64,
+    h: f64,
+    last_move: f64,
+    lost_limit_m: f64,
+) -> bool {
+    if count < 2 { return true }
+    let ok = std.f64.is_finite(last_move) && last_move < lost_limit_m
+    let inv_h = 1.0 / h
+    let cur_x = st.x[base]
+    for i in 1..count {
+        let idx = base + i
+        let q_prev = st.spin[idx]
+        let q_use = if ok && hairquat_finite(st.q[idx]) { st.q[idx] } else { q_prev }
+        if !ok { st.pull[idx] = space3d.Vec3 {} }
+        cur_x = cur_x.add(hairquat_axis_z(q_use).scaled(st.length[idx]))
+        st.q[idx] = q_use
+        st.x[idx] = cur_x
+    }
+    st.v[base] = st.x[base].sub(st.old_x[base]).scaled(inv_h)
+    for i in 1..count {
+        let idx = base + i
+        st.v[idx] = st.x[idx].sub(st.old_x[idx]).scaled(inv_h)
+        st.spin[idx] = hairquat_unit(hairquat_mul(st.q[idx], hairquat_conj(st.spin[idx])))
+    }
+    ok
+}
+
+/// Maximum relative segment-length error `max | |x_j - x_{j-1}| - L_j | / L_j`.
+priv fn strand_max_stretch(st: HairStrandStore, base: u64, count: u64) -> f64 {
+    let worst = 0.0
+    for i in 1..count {
+        let idx = base + i
+        let l0 = st.length[idx]
+        if !(l0 > 0.0) { continue }
+        let d = st.x[idx].sub(st.x[idx - 1])
+        let len = std.f64.sqrt(d.dot(d))
+        worst = std.f64.max(worst, std.f64.abs(len - l0) / l0)
+    }
+    worst
+}
+
+/// True when every position, velocity, frame, and internal force is finite.
+priv fn strand_all_finite(st: HairStrandStore, base: u64, count: u64) -> bool {
+    for i in 0..count {
+        let idx = base + i
+        if !st.x[idx].finite() || !st.v[idx].finite() || !hairquat_finite(st.q[idx]) || !st.pull[idx].finite() {
+            return false
+        }
+    }
+    true
+}

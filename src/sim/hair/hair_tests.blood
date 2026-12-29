@@ -1,0 +1,491 @@
+/// Hermetic unit and physics tests for `src/sim/hair/` (6x6 block-tridiagonal
+/// Thomas solver, SO(3)/Darboux frames, Euler-Bernoulli cantilever, helical
+/// curl/twist recovery, inextensibility, sag-free groom hold, Cox anisotropic
+/// drag, analytic sphere/capsule/plane contacts, zero warm-step allocations,
+/// bit-exact determinism, and degenerate-input safety). Zero `pub` exports.
+namespace bloodshot
+
+@inline priv fn hv(x: f64, y: f64, z: f64) -> space3d.Vec3 {
+    space3d.Vec3.new(x, y, z)
+}
+@inline priv fn dist3(a: space3d.Vec3, b: space3d.Vec3) -> f64 {
+    let d = a.sub(b)
+    std.f64.sqrt(d.dot(d))
+}
+
+@overflow(wrap)
+priv fn xorshift_hair(mut state: u64) -> f64 {
+    let x = state
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    state = x
+    let bits = (x * 0x2545_F491_4F6C_DD1Du64) >> 11
+    (bits.to_f64() * (1.0 / 9007199254740992.0)) * 2.0 - 1.0
+}
+
+priv fn build_hair_line(origin: space3d.Vec3, dir: space3d.Vec3, length: f64, segs: u64) -> Vec<space3d.Vec3> {
+    let pts = Vec.with_capacity<space3d.Vec3>(segs + 1)
+    let dl = length / segs.to_f64()
+    for i in 0..=segs {
+        pts.push(origin.add(dir.scaled(dl * i.to_f64())))
+    }
+    pts
+}
+
+priv fn build_hair_helix(radius: f64, pitch: f64, turns: f64, segs: u64) -> Vec<space3d.Vec3> {
+    let pts = Vec.with_capacity<space3d.Vec3>(segs + 1)
+    let total_ang = turns * 2.0 * std.f64.PI
+    for i in 0..=segs {
+        let u = i.to_f64() / segs.to_f64()
+        let th = u * total_ang
+        pts.push(hv(radius * std.f64.cos(th), -pitch * turns * u, radius * std.f64.sin(th)))
+    }
+    pts
+}
+
+priv fn build_hair_arch(length: f64, rise: f64, segs: u64) -> Vec<space3d.Vec3> {
+    let pts = Vec.with_capacity<space3d.Vec3>(segs + 1)
+    for i in 0..=segs {
+        let u = i.to_f64() / segs.to_f64()
+        let x = length * u
+        let y = rise * std.f64.sin(u * std.f64.PI * 0.85)
+        let z = 0.004 * u * u
+        pts.push(hv(x, y, z))
+    }
+    pts
+}
+
+priv fn tridiag_residual(
+    lower: [HairMat6],
+    diag: [HairMat6],
+    upper: [HairMat6],
+    rhs: [HairVec6],
+    x: [HairVec6],
+) -> f64 {
+    let n = diag.len()
+    let sum2 = 0.0
+    for i in 0..n {
+        let ax = block6_mul_vec(diag[i], x[i])
+        if i > 0 {
+            let lx = block6_mul_vec(lower[i], x[i - 1])
+            for c in 0..6u64 { ax.v[c] += lx.v[c] }
+        }
+        if i + 1 < n {
+            let ux = block6_mul_vec(upper[i], x[i + 1])
+            for c in 0..6u64 { ax.v[c] += ux.v[c] }
+        }
+        for c in 0..6u64 {
+            let e = ax.v[c] - rhs[i].v[c]
+            sum2 += e * e
+        }
+    }
+    std.f64.sqrt(sum2)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_groom_step(
+    mut sim: HairGroomSim,
+    dt: f64,
+    options: HairStepOptions,
+    mut pts32: Vec<V3>,
+    mut knots: Vec<HairKnot3D>,
+) -> HairStepReport {
+    let rep = groomsim_step(mut sim, dt, options)
+    groomsim_write_points_f32(sim, 0, mut pts32)
+    groomsim_write_knots(sim, 0, 0.002, 0.001, 0.0, mut knots)
+    rep
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_thomas_solve(
+    mut scratch: Block6Scratch,
+    lower: [HairMat6],
+    diag: [HairMat6],
+    upper: [HairMat6],
+    rhs: [HairVec6],
+    mut out: Vec<HairVec6>,
+) -> u64 {
+    block6_solve_tridiag(mut scratch, lower, diag, upper, rhs, 1.0e-9, mut out)
+}
+
+priv fn measure_cantilever_error(fibre: HairFibre, length: f64, segs: u64, substeps: u32, frames: u64) -> (f64, f64, f64) {
+    let sim = groomsim_new()
+    let pts = build_hair_line(hv(0.0, 0.0, 0.0), hv(1.0, 0.0, 0.0), length, segs)
+    let f = fibre
+    f.damping_s = 0.02
+    f.air_drag = 0.0
+    let id = groomsim_add_strand(mut sim, pts, HairStrandSpec { fibre: f.clone(), hold: 0.0 })
+    assert(id is .Some(_))
+    let g = 9.81
+    let opts = HairStepOptions {
+        substeps,
+        max_rounds: 24u32,
+        tolerance_m: 1.0e-10,
+        gravity: hv(0.0, -g, 0.0),
+    }
+    let dt = 1.0 / 60.0
+    for _ in 0..frames {
+        let rep = groomsim_step(mut sim, dt, opts)
+        assert(rep.rollbacks == 0)
+    }
+    assert(groomsim_all_finite(sim))
+    let tip = groomsim_point_at(sim, 0, segs)
+    let sag = -tip.y
+    let w = f.linear_density * g
+    let l2 = length * length
+    let exact = w * l2 * l2 / (8.0 * f.ei1)
+    let rel = std.f64.abs(sag - exact) / exact
+    (sag, exact, rel)
+}
+
+priv fn capture_hair_determinism_bits() -> Vec<u64> {
+    let sim = groomsim_new()
+    let f = fibre_from_rod_material(RodMaterial.human())
+    let arch = build_hair_arch(0.04, 0.008, 10)
+    let helix = build_hair_helix(0.008, 0.018, 1.5, 14)
+    let _ = groomsim_add_strand(mut sim, arch, HairStrandSpec { fibre: f.clone(), hold: 0.8 })
+    let _ = groomsim_add_strand(mut sim, helix, HairStrandSpec { fibre: f.clone(), hold: 0.0 })
+    let _ = groomsim_add_collider(mut sim, haircol_with_friction(haircol_sphere(hv(0.0, -0.05, 0.0), 0.035), 0.35))
+    let _ = groomsim_add_collider(mut sim, haircol_plane(hv(0.0, -0.09, 0.0), hv(0.0, 1.0, 0.0)))
+    let opts = HairStepOptions {
+        substeps: 4u32,
+        max_rounds: 20u32,
+        wind: hv(0.6, 0.1, -0.3),
+    }
+    for frame in 0..15u64 {
+        let ang = 0.08 * (frame + 1).to_f64()
+        groomsim_set_roots_rigid(mut sim, hv(0.0, 0.0, 0.0), hv(0.001 * ang, 0.0, 0.0), hairquat_exp(hv(0.0, ang, 0.0)))
+        let _ = groomsim_step(mut sim, 1.0 / 60.0, opts)
+    }
+    let bits: Vec<u64> = []
+    for s in 0..groomsim_strand_count(sim) {
+        for i in 0..groomsim_point_count(sim, s) {
+            let p = groomsim_point_at(sim, s, i)
+            let q = groomsim_frame_at(sim, s, i)
+            bits.push(std.f64.to_bits(p.x))
+            bits.push(std.f64.to_bits(p.y))
+            bits.push(std.f64.to_bits(p.z))
+            bits.push(std.f64.to_bits(q.x))
+            bits.push(std.f64.to_bits(q.y))
+            bits.push(std.f64.to_bits(q.z))
+            bits.push(std.f64.to_bits(q.w))
+        }
+    }
+    bits
+}
+
+test "bloodshot.hair: 6x6 block-tridiagonal Thomas residual, saddle scaling, and LM safety" {
+    let n: u64 = 12
+    let lower = Vec.filled(n, HairMat6 {})
+    let diag = Vec.filled(n, HairMat6 {})
+    let upper = Vec.filled(n, HairMat6 {})
+    let rhs = Vec.filled(n, HairVec6 {})
+    let out = Vec.filled(n, HairVec6 {})
+    let seed: u64 = 0xC055_E2A7_2026_0001u64
+    for i in 0..n {
+        for r in 0..6u64 {
+            rhs[i].v[r] = xorshift_hair(mut seed) * 3.0
+            for c in 0..6u64 {
+                diag[i].m[r * 6 + c] = xorshift_hair(mut seed) * 0.4
+                if i > 0 { lower[i].m[r * 6 + c] = xorshift_hair(mut seed) * 0.3 }
+                if i + 1 < n { upper[i].m[r * 6 + c] = xorshift_hair(mut seed) * 0.3 }
+            }
+            diag[i].m[r * 6 + r] += 8.0
+        }
+    }
+    let scratch = block6_scratch_new(n)
+    let regs = warm_thomas_solve(mut scratch, lower, diag, upper, rhs, mut out)
+    assert(regs == 0)
+    let res = tridiag_residual(lower, diag, upper, rhs, out)
+    assert(res < 1.0e-11)
+
+    // Near-singular / zero diagonal block must regularize and stay finite.
+    lower[4] = HairMat6 {}
+    diag[4] = HairMat6 {}
+    diag[4].m[0] = 1.0e-18
+    diag[7] = HairMat6 {}
+    diag[7].m[3] = std.f64.NAN
+    let regs_bad = warm_thomas_solve(mut scratch, lower, diag, upper, rhs, mut out)
+    assert(regs_bad >= 2)
+    for i in 0..n {
+        for c in 0..6u64 { assert(std.f64.is_finite(out[i].v[c])) }
+    }
+
+    // Structured 6x6 saddle-point inverse across an 11-decade keratin scale gap.
+    let s = HairSym3 { xx: 5.5e3, xy: 1.2e2, xz: -8.0e1, yy: 6.1e3, yz: 4.0e1, zz: 4.9e3 }
+    let b = hairmat_skew_neg(hv(0.008, -0.003, 0.005))
+    let y = HairSym3 { xx: 4.7e-7, xy: 2.0e-8, xz: -1.0e-8, yy: 5.2e-7, yz: 1.5e-8, zz: 3.4e-7 }
+    let (inv, was_reg) = saddle6_invert(HairSaddle6 { s, b: b.clone(), y }, 1.0e-9)
+    assert(!was_reg)
+    let bt = hv(1.2e-4, -3.4e-4, 2.1e-4)
+    let bf = hv(2.5e-9, -1.7e-9, 0.9e-9)
+    let ut = hairsym_mul_vec(inv.p, bt).add(hairmat_mul_vec(inv.q, bf))
+    let uf = hairmat_mul_t_vec(inv.q, bt).sub(hairsym_mul_vec(inv.n, bf))
+    let rt = hairsym_mul_vec(s, ut).add(hairmat_mul_vec(b, uf)).sub(bt)
+    let rf = hairmat_mul_t_vec(b, ut).sub(hairsym_mul_vec(y, uf)).sub(bf)
+    assert(std.f64.sqrt(rt.dot(rt)) < 1.0e-12 * std.f64.sqrt(bt.dot(bt)))
+    assert(std.f64.sqrt(rf.dot(rf)) < 1.0e-12 * std.f64.sqrt(bf.dot(bf)))
+
+    // SO(3) exp/log round-trip (small and large angles).
+    for w in [hv(1.0e-8, -2.0e-8, 0.5e-8), hv(0.7, -1.1, 0.4), hv(0.0, 2.5, 0.0)] {
+        let back = hairquat_log(hairquat_exp(w))
+        assert(dist3(w, back) < 1.0e-12)
+    }
+}
+
+test "bloodshot.hair: Euler-Bernoulli cantilever across fine, human, and coarse keratin at 1/60 s" {
+    // Real keratin r = 35 um, E = 3 GPa, rho = 1300 kg/m^3, single-substep dt = 1/60 s.
+    let f_mid = fibre_circular(35.0e-6, 3.0e9, 1300.0, 0.4)
+    let (sag_m, exact_m, rel_m) = measure_cantilever_error(f_mid, 0.024, 16, 1u32, 180)
+    assert(sag_m > 0.0 && exact_m > 0.0)
+    assert(rel_m < 0.015)
+
+    // Fine keratin preset (55 um diameter, 4 GPa, 1320 kg/m^3).
+    let f_fine = fibre_from_rod_material(RodMaterial.fine())
+    let (_, _, rel_f) = measure_cantilever_error(f_fine, 0.020, 16, 1u32, 180)
+    assert(rel_f < 0.015)
+
+    // Coarse keratin preset (100 um diameter, 4 GPa, 1320 kg/m^3).
+    let f_coarse = fibre_from_rod_material(RodMaterial.coarse())
+    let (_, _, rel_c) = measure_cantilever_error(f_coarse, 0.035, 16, 1u32, 180)
+    assert(rel_c < 0.015)
+
+    // Elliptical cross-section bends more in its thinner axis than its thicker axis.
+    let f_ell = fibre_elliptical(50.0e-6, 25.0e-6, 4.0e9, 1320.0, 0.4)
+    assert(f_ell.ei2 > f_ell.ei1 * 3.9 && f_ell.ei2 < f_ell.ei1 * 4.1)
+    let (sag_soft, _, _) = measure_cantilever_error(f_ell, 0.020, 12, 2u32, 120)
+    let f_ell_rot = fibre_elliptical(25.0e-6, 50.0e-6, 4.0e9, 1320.0, 0.4)
+    let (sag_stiff, _, _) = measure_cantilever_error(f_ell_rot, 0.020, 12, 2u32, 120)
+    // Along +X, Bishop frame has d2 = +Y so bending in -Y rotates about d1 = -Z (uses ei1).
+    assert(sag_soft > sag_stiff * 3.5)
+
+    // Long 15 cm keratin strand: unconditionally stable at single-substep dt = 1/60 s.
+    let sim = groomsim_new()
+    let long_pts = build_hair_line(hv(0.0, 0.0, 0.0), hv(1.0, 0.0, 0.0), 0.15, 16)
+    let _ = groomsim_add_strand(mut sim, long_pts, HairStrandSpec { fibre: f_mid, hold: 0.0 })
+    let opts = HairStepOptions { substeps: 1u32, max_rounds: 24u32, tolerance_m: 1.0e-6 }
+    for _ in 0..60u64 {
+        let rep = groomsim_step(mut sim, 1.0 / 60.0, opts)
+        assert(rep.rollbacks == 0)
+    }
+    assert(groomsim_all_finite(sim))
+    assert(groomsim_point_at(sim, 0, 16).y < -0.05)
+    assert(groomsim_max_stretch(sim) < 1.0e-12)
+}
+
+test "bloodshot.hair: helical curl retention, pull-release springback, and inextensibility" {
+    let f = fibre_circular(40.0e-6, 4.0e9, 1320.0, 0.4)
+    f.damping_s = 0.015
+    f.air_drag = 0.5
+    let segs: u64 = 20
+    let helix = build_hair_helix(0.008, 0.016, 1.5, segs)
+    let sim = groomsim_new()
+    let _ = groomsim_add_strand(mut sim, helix, HairStrandSpec { fibre: f.clone(), hold: 0.0, gravity_at_rest: hv(0.0, 0.0, 0.0) })
+    let rest_tip = groomsim_point_at(sim, 0, segs)
+
+    // Zero-gravity hold: helix retains its exact rest curl & twist.
+    let zero_g = HairStepOptions { substeps: 4u32, max_rounds: 24u32, tolerance_m: 1.0e-8, gravity: hv(0.0, 0.0, 0.0) }
+    for _ in 0..20u64 {
+        let _ = groomsim_step(mut sim, 1.0 / 60.0, zero_g)
+    }
+    assert(dist3(groomsim_point_at(sim, 0, segs), rest_tip) < 1.0e-9)
+
+    // Pull hard under 10x gravity: stretches out the coil without stretching segments.
+    let pull_g = HairStepOptions { substeps: 6u32, max_rounds: 24u32, tolerance_m: 1.0e-7, gravity: hv(0.0, -98.1, 0.0) }
+    let worst_stretch = 0.0
+    for _ in 0..30u64 {
+        let rep = groomsim_step(mut sim, 1.0 / 60.0, pull_g)
+        assert(rep.rollbacks == 0)
+        worst_stretch = std.f64.max(worst_stretch, groomsim_max_stretch(sim))
+    }
+    let pulled_tip = groomsim_point_at(sim, 0, segs)
+    assert(pulled_tip.y < rest_tip.y - 0.012)
+    assert(worst_stretch < 1.0e-12)
+
+    // Release back to zero-g: springs back cleanly toward the rest helix.
+    for _ in 0..180u64 {
+        let rep = groomsim_step(mut sim, 1.0 / 60.0, zero_g)
+        assert(rep.rollbacks == 0)
+        worst_stretch = std.f64.max(worst_stretch, groomsim_max_stretch(sim))
+    }
+    assert(groomsim_all_finite(sim))
+    assert(dist3(groomsim_point_at(sim, 0, segs), rest_tip) < 0.002)
+    assert(worst_stretch < 1.0e-12)
+}
+
+test "bloodshot.hair: sag-free groom hold stays parked at rest and swings on root motion" {
+    let f = fibre_from_rod_material(RodMaterial.human())
+    f.damping_s = 0.015
+    f.air_drag = 0.5
+    let segs: u64 = 12
+    let arch = build_hair_arch(0.035, 0.008, segs)
+    let sim = groomsim_new()
+    let _ = groomsim_add_strand(mut sim, arch, HairStrandSpec { fibre: f.clone(), hold: 1.0 })
+    let _ = groomsim_add_strand(mut sim, arch, HairStrandSpec { fibre: f.clone(), hold: 0.0 })
+    let rest_tip = groomsim_point_at(sim, 0, segs)
+    let opts = HairStepOptions { substeps: 4u32, max_rounds: 24u32, tolerance_m: 1.0e-9 }
+
+    // Parked under gravity: held strand stays at its sculpted pose; unheld strand sags.
+    for _ in 0..40u64 {
+        let rep = groomsim_step(mut sim, 1.0 / 60.0, opts)
+        assert(rep.rollbacks == 0)
+    }
+    let held_drift = dist3(groomsim_point_at(sim, 0, segs), rest_tip)
+    let unheld_sag = rest_tip.y - groomsim_point_at(sim, 1, segs).y
+    assert(held_drift < 1.0e-8)
+    assert(unheld_sag > 0.001)
+
+    // Quick root shift & return: held strand swings dynamically, then settles back.
+    let peak_swing = 0.0
+    for frame in 0..12u64 {
+        let u = (frame + 1).to_f64() / 12.0
+        let shift = hv(0.0, 0.015 * std.f64.sin(u * std.f64.PI), 0.0)
+        let turn = hairquat_exp(hv(0.0, 0.0, 0.35 * std.f64.sin(u * std.f64.PI)))
+        groomsim_set_root_pose(mut sim, 0, shift, turn)
+        let _ = groomsim_step(mut sim, 1.0 / 60.0, opts)
+        let rel = groomsim_point_at(sim, 0, segs).sub(shift)
+        peak_swing = std.f64.max(peak_swing, dist3(rel, rest_tip))
+    }
+    assert(peak_swing > 0.005)
+    groomsim_set_root_pose(mut sim, 0, hv(0.0, 0.0, 0.0), hairquat_identity())
+    for _ in 0..120u64 {
+        let _ = groomsim_step(mut sim, 1.0 / 60.0, opts)
+    }
+    assert(groomsim_all_finite(sim))
+    assert(dist3(groomsim_point_at(sim, 0, segs), rest_tip) < 5.0e-4)
+}
+
+test "bloodshot.hair: Cox anisotropic drag deflects cross-flow strictly more than axial flow" {
+    let f = fibre_from_rod_material(RodMaterial.human())
+    f.damping_s = 0.01
+    f.air_drag = 1.0
+    let segs: u64 = 12
+    let hang = build_hair_line(hv(0.0, 0.0, 0.0), hv(0.0, -1.0, 0.0), 0.08, segs)
+
+    let sim_cross = groomsim_new()
+    let _ = groomsim_add_strand(mut sim_cross, hang, HairStrandSpec { fibre: f.clone() })
+    let sim_axial = groomsim_new()
+    let _ = groomsim_add_strand(mut sim_axial, hang, HairStrandSpec { fibre: f.clone() })
+    let rest_tip = groomsim_point_at(sim_cross, 0, segs)
+
+    let opts_cross = HairStepOptions { substeps: 4u32, wind: hv(0.8, 0.0, 0.0) }
+    let opts_axial = HairStepOptions { substeps: 4u32, wind: hv(0.0, -0.8, 0.0) }
+    for _ in 0..90u64 {
+        let _ = groomsim_step(mut sim_cross, 1.0 / 60.0, opts_cross)
+        let _ = groomsim_step(mut sim_axial, 1.0 / 60.0, opts_axial)
+    }
+    let d_cross = dist3(groomsim_point_at(sim_cross, 0, segs), rest_tip)
+    let d_axial = dist3(groomsim_point_at(sim_axial, 0, segs), rest_tip)
+    assert(groomsim_point_at(sim_cross, 0, segs).x > 0.02)
+    assert(d_cross > d_axial * 100.0)
+    let v_tip = groomsim_velocity_at(sim_cross, 0, segs)
+    assert(std.f64.sqrt(v_tip.dot(v_tip)) < 0.05)
+
+    // Direct 2:1 anisotropy check on instantaneous drag force tensor at rest.
+    let probe = groomsim_new()
+    let _ = groomsim_add_strand(mut probe, hang, HairStrandSpec { fibre: f.clone() })
+    strand_apply_stay_and_drag(mut probe.store, 0, segs + 1, hv(0.0, 0.0, 0.0), hairquat_identity(), 0.01, f, hv(1.0, 0.0, 0.0))
+    let fx = probe.store.force[6].x
+    strand_apply_stay_and_drag(mut probe.store, 0, segs + 1, hv(0.0, 0.0, 0.0), hairquat_identity(), 0.01, f, hv(0.0, 1.0, 0.0))
+    let fy = probe.store.force[6].y
+    assert(fx > 0.0 && std.f64.abs(fx / fy - 2.0) < 1.0e-12)
+}
+
+test "bloodshot.hair: sphere, capsule, and plane collision drape plus fast head turn" {
+    let f = fibre_from_rod_material(RodMaterial.human())
+    f.damping_s = 0.01
+    let r_head = 0.09
+    let segs: u64 = 16
+    let sim = groomsim_new()
+    let strand_a = build_hair_line(hv(0.0, r_head + 0.002, 0.0), hv(1.0, 0.0, 0.0), 0.16, segs)
+    let strand_b = build_hair_line(hv(0.0, r_head + 0.002, 0.0), hv(-1.0, 0.0, 0.0), 0.16, segs)
+    let _ = groomsim_add_strand(mut sim, strand_a, HairStrandSpec { fibre: f.clone() })
+    let _ = groomsim_add_strand(mut sim, strand_b, HairStrandSpec { fibre: f.clone() })
+    let _ = groomsim_add_collider(mut sim, haircol_with_friction(haircol_sphere(hv(0.0, 0.0, 0.0), r_head), 0.3))
+    let _ = groomsim_add_collider(mut sim, haircol_capsule(hv(-0.18, -0.10, 0.0), hv(0.18, -0.10, 0.0), 0.03))
+    let floor_y = -0.02
+    let _ = groomsim_add_collider(mut sim, haircol_plane(hv(0.0, floor_y, 0.0), hv(0.0, 1.0, 0.0)))
+
+    let opts = HairStepOptions { substeps: 6u32, max_rounds: 24u32, contact_gap_m: 0.001 }
+    for _ in 0..90u64 {
+        let rep = groomsim_step(mut sim, 1.0 / 60.0, opts)
+        assert(rep.rollbacks == 0)
+    }
+    assert(groomsim_all_finite(sim))
+    for s in 0..2u64 {
+        for i in 1..=segs {
+            let p = groomsim_point_at(sim, s, i)
+            let r = std.f64.sqrt(p.dot(p))
+            assert(r >= r_head - 1.0e-5)
+            assert(p.y >= floor_y - 1.0e-5)
+        }
+    }
+
+    // Fast head turn (180 degrees in 0.2 s) stays finite and inextensible.
+    for frame in 0..12u64 {
+        let yaw = std.f64.PI * (frame + 1).to_f64() / 12.0
+        groomsim_set_roots_rigid(mut sim, hv(0.0, 0.0, 0.0), hv(0.0, 0.0, 0.0), hairquat_exp(hv(0.0, yaw, 0.0)))
+        let _ = groomsim_step(mut sim, 1.0 / 60.0, opts)
+    }
+    assert(groomsim_all_finite(sim))
+    assert(groomsim_max_stretch(sim) < 1.0e-12)
+}
+
+test "bloodshot.hair: zero warm-step allocs, determinism, Groom3D knots, and edge-case safety" {
+    // Empty, 1-point, non-finite, zero-dt, and NaN-wind safety.
+    let empty = groomsim_new()
+    let r0 = groomsim_step(mut empty, 1.0 / 60.0, HairStepOptions {})
+    assert(r0.substeps == 0u32 && r0.total_rounds == 0)
+    let no_pts: [space3d.Vec3; 0] = []
+    assert(groomsim_add_strand(mut empty, no_pts, HairStrandSpec {}) is .None)
+    assert(groomsim_add_strand(mut empty, [hv(0.0, 0.0, 0.0)], HairStrandSpec {}) is .None)
+    assert(groomsim_add_strand(mut empty, [hv(0.0, 0.0, 0.0), hv(std.f64.NAN, 0.0, 0.0)], HairStrandSpec {}) is .None)
+
+    // 1-segment strand with zero-dt, negative-dt, NaN-dt, and NaN/Inf wind.
+    let one = groomsim_new()
+    let f = fibre_from_rod_material(RodMaterial.human())
+    assert(groomsim_add_strand(mut one, [hv(0.0, 0.0, 0.0), hv(0.02, 0.0, 0.0)], HairStrandSpec { fibre: f.clone() }) is .Some(0))
+    assert(groomsim_step(mut one, 0.0, HairStepOptions {}).substeps == 0u32)
+    assert(groomsim_step(mut one, -0.01, HairStepOptions {}).substeps == 0u32)
+    assert(groomsim_step(mut one, std.f64.NAN, HairStepOptions {}).substeps == 0u32)
+    let bad_opts = HairStepOptions {
+        substeps: 2u32,
+        wind: hv(std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY),
+        gravity: hv(0.0, std.f64.NAN, 0.0),
+    }
+    let _ = groomsim_step(mut one, 1.0 / 60.0, bad_opts)
+    assert(groomsim_all_finite(one))
+    assert(groomsim_max_stretch(one) < 1.0e-12)
+
+    // Zero warm-step heap allocations (including collider contact and Groom3D output).
+    let sim = groomsim_new()
+    let segs: u64 = 10
+    let pts = build_hair_line(hv(0.0, 0.05, 0.0), hv(1.0, 0.0, 0.0), 0.08, segs)
+    let _ = groomsim_add_strand(mut sim, pts, HairStrandSpec { fibre: f.clone(), hold: 0.2 })
+    let cid = groomsim_add_collider(mut sim, haircol_sphere(hv(0.02, 0.0, 0.0), 0.04))
+    groomsim_set_collider(mut sim, cid, haircol_with_velocity(haircol_sphere(hv(0.02, 0.0, 0.0), 0.04), hv(0.0, 0.0, 0.0)))
+    let pts32 = Vec.with_capacity<V3>(segs + 1)
+    let pts64 = Vec.with_capacity<space3d.Vec3>(segs + 1)
+    let knots = Vec.with_capacity<HairKnot3D>(segs + 1)
+    let opts = HairStepOptions { substeps: 3u32, wind: hv(0.3, 0.0, 0.1) }
+    let _ = groomsim_step(mut sim, 1.0 / 60.0, opts)
+    let rep = warm_groom_step(mut sim, 1.0 / 60.0, opts, mut pts32, mut knots)
+    assert(rep.rollbacks == 0)
+    groomsim_write_points_f64(sim, 0, mut pts64)
+    assert(pts32.len() == segs + 1 && pts64.len() == segs + 1 && knots.len() == segs + 1)
+    assert(knots[0].v == 0.0 && knots[segs].v == 1.0)
+    for i in 1..=segs { assert(knots[i].v > knots[i - 1].v) }
+    let k1 = knots[1]
+    let cross_nb = k1.side_n.cross(k1.side_b)
+    let tz = hairquat_axis_z(groomsim_frame_at(sim, 0, 1))
+    let dot_t = cross_nb.x.to_f64() * tz.x + cross_nb.y.to_f64() * tz.y + cross_nb.z.to_f64() * tz.z
+    assert(dot_t > 0.0)
+    groomsim_clear_colliders(mut sim)
+
+    // Bit-exact determinism across two independent runs.
+    let a = capture_hair_determinism_bits()
+    let b = capture_hair_determinism_bits()
+    assert(a.len() == b.len() && a.len() > 0)
+    for i in 0..a.len() { assert(a[i] == b[i]) }
+}

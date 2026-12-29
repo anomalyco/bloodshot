@@ -1,0 +1,605 @@
+/// Pure-`f64` 3x3/6x6 linear algebra, `SO(3)` quaternion/Darboux frame helpers,
+/// structured 6x6 saddle-point block inversion, and a zero-allocation 6x6
+/// block-tridiagonal Thomas solver for `src/sim/hair/`.
+///
+/// The structured saddle-point inverse `[S, B; B^T, -Y]^{-1} = [P, Q; Q^T, -N]`
+/// rescales `S` and the Schur complement `Y + B^T S^{-1} B` independently so
+/// micrometre-scale keratin rods (where `S` and `Y` differ by ~10-12 orders of
+/// magnitude) retain full `f64` precision. Near-singular blocks fall back to
+/// Levenberg-Marquardt diagonal regularization.
+///
+/// Attribution (MIT License elected from dual `MIT OR Apache-2.0`):
+/// The symmetric 3x3, quaternion frame, Darboux `2 tan(theta/2)` curl,
+/// parallel-transport frame, and 6x6 saddle-point Schur-complement formulas are
+/// adapted from `voyager-so/physika` `cloth/src/hair/strand.h` and
+/// `cloth/src/hair/groom.h` (commit `8afe8689e6494778b46c5f6d72001c03178362d1`),
+/// Copyright (c) 2026 Nullframe, Inc.
+namespace bloodshot
+
+/// Minimum `|w|` denominator in `2 tan(theta / 2)` Darboux curvature to avoid
+/// division by zero near a 180-degree fold (matches `strand.h`).
+priv const HAIR_CURL_W_FLOOR: f64 = 1.0e-3
+/// Relative determinant floor (after max-entry scaling) before LM regularization.
+priv const HAIR_DET_REL_FLOOR: f64 = 1.0e-12
+/// Relative pivot floor (after row equilibration) in 6x6 partial-pivoted LU.
+priv const HAIR_PIVOT_REL_FLOOR: f64 = 1.0e-12
+
+/// Symmetric 3x3 `f64` matrix stored by its upper triangle.
+@derive(Copy)
+priv struct HairSym3 {
+    priv xx: f64 = 0.0, priv xy: f64 = 0.0, priv xz: f64 = 0.0
+    priv yy: f64 = 0.0, priv yz: f64 = 0.0, priv zz: f64 = 0.0
+}
+
+@inline priv fn hairsym_zero() -> HairSym3 { HairSym3 {} }
+@inline priv fn hairsym_diag(s: f64) -> HairSym3 {
+    HairSym3 { xx: s, xy: 0.0, xz: 0.0, yy: s, yz: 0.0, zz: s }
+}
+@inline priv fn hairsym_diag3(x: f64, y: f64, z: f64) -> HairSym3 {
+    HairSym3 { xx: x, xy: 0.0, xz: 0.0, yy: y, yz: 0.0, zz: z }
+}
+@inline priv fn hairsym_outer(a: space3d.Vec3, s: f64) -> HairSym3 {
+    HairSym3 {
+        xx: a.x * a.x * s, xy: a.x * a.y * s, xz: a.x * a.z * s,
+        yy: a.y * a.y * s, yz: a.y * a.z * s, zz: a.z * a.z * s,
+    }
+}
+@inline priv fn hairsym_add(a: HairSym3, b: HairSym3) -> HairSym3 {
+    HairSym3 {
+        xx: a.xx + b.xx, xy: a.xy + b.xy, xz: a.xz + b.xz,
+        yy: a.yy + b.yy, yz: a.yz + b.yz, zz: a.zz + b.zz,
+    }
+}
+@inline priv fn hairsym_sub(a: HairSym3, b: HairSym3) -> HairSym3 {
+    HairSym3 {
+        xx: a.xx - b.xx, xy: a.xy - b.xy, xz: a.xz - b.xz,
+        yy: a.yy - b.yy, yz: a.yz - b.yz, zz: a.zz - b.zz,
+    }
+}
+@inline priv fn hairsym_scaled(a: HairSym3, s: f64) -> HairSym3 {
+    HairSym3 {
+        xx: a.xx * s, xy: a.xy * s, xz: a.xz * s,
+        yy: a.yy * s, yz: a.yz * s, zz: a.zz * s,
+    }
+}
+@inline priv fn hairsym_mul_vec(m: HairSym3, v: space3d.Vec3) -> space3d.Vec3 {
+    space3d.Vec3.new(
+        m.xx * v.x + m.xy * v.y + m.xz * v.z,
+        m.xy * v.x + m.yy * v.y + m.yz * v.z,
+        m.xz * v.x + m.yz * v.y + m.zz * v.z,
+    )
+}
+@inline priv fn hairsym_finite(m: HairSym3) -> bool {
+    std.f64.is_finite(m.xx) && std.f64.is_finite(m.xy) && std.f64.is_finite(m.xz) &&
+        std.f64.is_finite(m.yy) && std.f64.is_finite(m.yz) && std.f64.is_finite(m.zz)
+}
+@inline priv fn hairsym_max_abs(m: HairSym3) -> f64 {
+    let a = std.f64.max(std.f64.abs(m.xx), std.f64.max(std.f64.abs(m.yy), std.f64.abs(m.zz)))
+    let b = std.f64.max(std.f64.abs(m.xy), std.f64.max(std.f64.abs(m.xz), std.f64.abs(m.yz)))
+    std.f64.max(a, b)
+}
+@inline priv fn hairsym_to_mat3(m: HairSym3) -> HairMat3 {
+    HairMat3 {
+        a: space3d.Vec3.new(m.xx, m.xy, m.xz),
+        b: space3d.Vec3.new(m.xy, m.yy, m.yz),
+        c: space3d.Vec3.new(m.xz, m.yz, m.zz),
+    }
+}
+
+/// Invert a symmetric 3x3 matrix with max-entry rescaling and SPD-preserving
+/// Levenberg-Marquardt diagonal fallback. Returns `(inverse, was_regularized)`.
+priv fn hairsym_inverse_spd(m: HairSym3, reg_rel: f64) -> (HairSym3, bool) {
+    if !hairsym_finite(m) { return (hairsym_diag(1.0), true) }
+    let scale = hairsym_max_abs(m)
+    if !(scale > 1.0e-300) {
+        let floor = if std.f64.is_finite(reg_rel) && reg_rel > 0.0 { reg_rel } else { 1.0e-9 }
+        return (hairsym_diag(1.0 / floor), true)
+    }
+    let inv_s = 1.0 / scale
+    let base = hairsym_scaled(m, inv_s)
+    let shift = 0.0
+    let step = if std.f64.is_finite(reg_rel) && reg_rel > 1.0e-12 { reg_rel } else { 1.0e-9 }
+    for attempt in 0..12u64 {
+        let a = if attempt == 0 { base } else { hairsym_add(base, hairsym_diag(shift)) }
+        let c00 = a.yy * a.zz - a.yz * a.yz
+        let c01 = a.xz * a.yz - a.xy * a.zz
+        let c02 = a.xy * a.yz - a.xz * a.yy
+        let det = a.xx * c00 + a.xy * c01 + a.xz * c02
+        let m2 = a.xx * a.yy - a.xy * a.xy
+        if a.xx > 0.0 && m2 > HAIR_DET_REL_FLOOR && det > HAIR_DET_REL_FLOOR {
+            let k = inv_s / det
+            let inv = HairSym3 {
+                xx: c00 * k, xy: c01 * k, xz: c02 * k,
+                yy: (a.xx * a.zz - a.xz * a.xz) * k,
+                yz: (a.xy * a.xz - a.xx * a.yz) * k,
+                zz: m2 * k,
+            }
+            if hairsym_finite(inv) { return (inv, attempt > 0) }
+        }
+        shift = if attempt == 0 { step } else { shift * 10.0 }
+    }
+    (hairsym_diag(inv_s), true)
+}
+
+/// Row-major 3x3 `f64` matrix.
+priv struct HairMat3 {
+    priv a: space3d.Vec3 = space3d.Vec3 {}
+    priv b: space3d.Vec3 = space3d.Vec3 {}
+    priv c: space3d.Vec3 = space3d.Vec3 {}
+}
+
+/// Returns `-[e]_x`, so `hairmat_mul_vec(hairmat_skew_neg(e), f) == f x e`.
+@inline priv fn hairmat_skew_neg(e: space3d.Vec3) -> HairMat3 {
+    HairMat3 {
+        a: space3d.Vec3.new(0.0, e.z, -e.y),
+        b: space3d.Vec3.new(-e.z, 0.0, e.x),
+        c: space3d.Vec3.new(e.y, -e.x, 0.0),
+    }
+}
+@inline priv fn hairmat_add(x: HairMat3, y: HairMat3) -> HairMat3 {
+    HairMat3 { a: x.a.add(y.a), b: x.b.add(y.b), c: x.c.add(y.c) }
+}
+@inline priv fn hairmat_transpose(m: HairMat3) -> HairMat3 {
+    HairMat3 {
+        a: space3d.Vec3.new(m.a.x, m.b.x, m.c.x),
+        b: space3d.Vec3.new(m.a.y, m.b.y, m.c.y),
+        c: space3d.Vec3.new(m.a.z, m.b.z, m.c.z),
+    }
+}
+@inline priv fn hairmat_mul_vec(m: HairMat3, v: space3d.Vec3) -> space3d.Vec3 {
+    space3d.Vec3.new(m.a.dot(v), m.b.dot(v), m.c.dot(v))
+}
+/// Computes `m^T * v`.
+@inline priv fn hairmat_mul_t_vec(m: HairMat3, v: space3d.Vec3) -> space3d.Vec3 {
+    m.a.scaled(v.x).add(m.b.scaled(v.y)).add(m.c.scaled(v.z))
+}
+/// Computes `s * m` for symmetric `s`.
+@inline priv fn hairmat_sym_mul(s: HairSym3, m: HairMat3) -> HairMat3 {
+    HairMat3 {
+        a: m.a.scaled(s.xx).add(m.b.scaled(s.xy)).add(m.c.scaled(s.xz)),
+        b: m.a.scaled(s.xy).add(m.b.scaled(s.yy)).add(m.c.scaled(s.yz)),
+        c: m.a.scaled(s.xz).add(m.b.scaled(s.yz)).add(m.c.scaled(s.zz)),
+    }
+}
+/// Computes `m * s` for symmetric `s`.
+@inline priv fn hairmat_mul_sym(m: HairMat3, s: HairSym3) -> HairMat3 {
+    HairMat3 { a: hairsym_mul_vec(s, m.a), b: hairsym_mul_vec(s, m.b), c: hairsym_mul_vec(s, m.c) }
+}
+/// Computes `m * s * m^T` as a symmetric 3x3 matrix.
+@inline priv fn hairmat_congruence(m: HairMat3, s: HairSym3) -> HairSym3 {
+    let sa = hairsym_mul_vec(s, m.a)
+    let sb = hairsym_mul_vec(s, m.b)
+    let sc = hairsym_mul_vec(s, m.c)
+    HairSym3 {
+        xx: m.a.dot(sa), xy: m.a.dot(sb), xz: m.a.dot(sc),
+        yy: m.b.dot(sb), yz: m.b.dot(sc), zz: m.c.dot(sc),
+    }
+}
+/// Symmetric part `0.5 * (a * b + (a * b)^T)`.
+@inline priv fn hairmat_sym_prod(a: HairMat3, b: HairMat3) -> HairSym3 {
+    let t = hairmat_transpose(b)
+    HairSym3 {
+        xx: a.a.dot(t.a),
+        xy: 0.5 * (a.a.dot(t.b) + a.b.dot(t.a)),
+        xz: 0.5 * (a.a.dot(t.c) + a.c.dot(t.a)),
+        yy: a.b.dot(t.b),
+        yz: 0.5 * (a.b.dot(t.c) + a.c.dot(t.b)),
+        zz: a.c.dot(t.c),
+    }
+}
+
+/// Solve `m * x = rhs` via Cramer's rule; returns zero if singular/non-finite.
+priv fn hairmat_solve(m: HairMat3, rhs: space3d.Vec3) -> space3d.Vec3 {
+    let bc = m.b.cross(m.c)
+    let ca = m.c.cross(m.a)
+    let ab = m.a.cross(m.b)
+    let det = m.a.dot(bc)
+    if !std.f64.is_finite(det) || std.f64.abs(det) < 1.0e-30 { return space3d.Vec3 {} }
+    let out = bc.scaled(rhs.x).add(ca.scaled(rhs.y)).add(ab.scaled(rhs.z)).scaled(1.0 / det)
+    if out.finite() { out } else { space3d.Vec3 {} }
+}
+
+/// Unit-quaternion orientation frame in Hamilton `(x, y, z, w)` convention.
+/// Its third axis `hairquat_axis_z` points along the hair segment toward the tip.
+@derive(Copy)
+priv struct HairQuat {
+    priv x: f64 = 0.0, priv y: f64 = 0.0, priv z: f64 = 0.0, priv w: f64 = 1.0
+}
+
+@inline priv fn hairquat_identity() -> HairQuat { HairQuat {} }
+@inline priv fn hairquat_finite(q: HairQuat) -> bool {
+    std.f64.is_finite(q.x) && std.f64.is_finite(q.y) &&
+        std.f64.is_finite(q.z) && std.f64.is_finite(q.w)
+}
+@inline priv fn hairquat_dot(a: HairQuat, b: HairQuat) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+}
+@inline priv fn hairquat_mul(a: HairQuat, b: HairQuat) -> HairQuat {
+    HairQuat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    }
+}
+@inline priv fn hairquat_conj(q: HairQuat) -> HairQuat {
+    HairQuat { x: -q.x, y: -q.y, z: -q.z, w: q.w }
+}
+@inline priv fn hairquat_unit(q: HairQuat) -> HairQuat {
+    if !hairquat_finite(q) { return HairQuat {} }
+    let n2 = hairquat_dot(q, q)
+    if !(n2 > 1.0e-300) { return HairQuat {} }
+    let s = 1.0 / std.f64.sqrt(n2)
+    HairQuat { x: q.x * s, y: q.y * s, z: q.z * s, w: q.w * s }
+}
+/// Shortest-hemisphere normalized linear interpolation.
+@inline priv fn hairquat_nlerp(a: HairQuat, b: HairQuat, t: f64) -> HairQuat {
+    let u = 1.0 - t
+    let s = if hairquat_dot(a, b) < 0.0 { -t } else { t }
+    hairquat_unit(HairQuat {
+        x: a.x * u + b.x * s, y: a.y * u + b.y * s,
+        z: a.z * u + b.z * s, w: a.w * u + b.w * s,
+    })
+}
+
+/// Exact `SO(3)` exponential map from rotation vector `w` (radians).
+priv fn hairquat_exp(w: space3d.Vec3) -> HairQuat {
+    if !w.finite() { return HairQuat {} }
+    let th2 = w.dot(w)
+    if th2 < 1.0e-12 {
+        let s = 0.5 - th2 * (1.0 / 48.0)
+        let c = 1.0 - th2 * 0.125
+        return hairquat_unit(HairQuat { x: w.x * s, y: w.y * s, z: w.z * s, w: c })
+    }
+    let th = std.f64.sqrt(th2)
+    let half = 0.5 * th
+    let s = std.f64.sin(half) / th
+    HairQuat { x: w.x * s, y: w.y * s, z: w.z * s, w: std.f64.cos(half) }
+}
+
+/// Exact `SO(3)` logarithm map returning a rotation vector with norm in `[0, pi]`.
+priv fn hairquat_log(q: HairQuat) -> space3d.Vec3 {
+    let u = hairquat_unit(q)
+    let sign = if u.w < 0.0 { -1.0 } else { 1.0 }
+    let vx = u.x * sign
+    let vy = u.y * sign
+    let vz = u.z * sign
+    let vw = u.w * sign
+    let vn2 = vx * vx + vy * vy + vz * vz
+    if vn2 < 1.0e-12 { return space3d.Vec3.new(vx * 2.0, vy * 2.0, vz * 2.0) }
+    let vn = std.f64.sqrt(vn2)
+    let k = 2.0 * std.f64.atan2(vn, vw) / vn
+    space3d.Vec3.new(vx * k, vy * k, vz * k)
+}
+
+/// Second-order Cayley turn `unit(0.5 * t, 1)` matching `strand.h`'s `turn`.
+@inline priv fn hairquat_cayley(t: space3d.Vec3) -> HairQuat {
+    hairquat_unit(HairQuat { x: 0.5 * t.x, y: 0.5 * t.y, z: 0.5 * t.z, w: 1.0 })
+}
+@inline priv fn hairquat_axis_x(q: HairQuat) -> space3d.Vec3 {
+    space3d.Vec3.new(
+        1.0 - 2.0 * (q.y * q.y + q.z * q.z),
+        2.0 * (q.x * q.y + q.w * q.z),
+        2.0 * (q.x * q.z - q.w * q.y),
+    )
+}
+@inline priv fn hairquat_axis_y(q: HairQuat) -> space3d.Vec3 {
+    space3d.Vec3.new(
+        2.0 * (q.x * q.y - q.w * q.z),
+        1.0 - 2.0 * (q.x * q.x + q.z * q.z),
+        2.0 * (q.y * q.z + q.w * q.x),
+    )
+}
+@inline priv fn hairquat_axis_z(q: HairQuat) -> space3d.Vec3 {
+    space3d.Vec3.new(
+        2.0 * (q.x * q.z + q.w * q.y),
+        2.0 * (q.y * q.z - q.w * q.x),
+        1.0 - 2.0 * (q.x * q.x + q.y * q.y),
+    )
+}
+/// Rows of the rotation matrix mapping frame-local vectors into world space.
+@inline priv fn hairquat_to_mat3(q: HairQuat) -> HairMat3 {
+    let x = hairquat_axis_x(q)
+    let y = hairquat_axis_y(q)
+    let z = hairquat_axis_z(q)
+    HairMat3 {
+        a: space3d.Vec3.new(x.x, y.x, z.x),
+        b: space3d.Vec3.new(x.y, y.y, z.y),
+        c: space3d.Vec3.new(x.z, y.z, z.z),
+    }
+}
+
+/// Smallest-arc turn taking unit `from` to unit `to`, composed before `prev`.
+priv fn hairquat_transport(from: space3d.Vec3, to: space3d.Vec3, prev: HairQuat) -> HairQuat {
+    let c = from.cross(to)
+    let w = 1.0 + from.dot(to)
+    if w < 1.0e-9 {
+        let ref = if std.f64.abs(from.x) < 0.7 {
+            space3d.Vec3.new(1.0, 0.0, 0.0)
+        } else {
+            space3d.Vec3.new(0.0, 1.0, 0.0)
+        }
+        let axis = from.cross(ref).unit()
+        return hairquat_unit(hairquat_mul(HairQuat { x: axis.x, y: axis.y, z: axis.z, w: 0.0 }, prev))
+    }
+    hairquat_unit(hairquat_mul(HairQuat { x: c.x, y: c.y, z: c.z, w }, prev))
+}
+
+/// Integrated Darboux curvature vector `2 tan(theta / 2) * axis` of the joint
+/// between frames `a` and `b`, expressed in frame `a` (and `b`).
+@inline priv fn hairquat_darboux_curl(a: HairQuat, b: HairQuat) -> space3d.Vec3 {
+    let r = hairquat_mul(hairquat_conj(a), b)
+    let denom = if r.w < 0.0 {
+        std.f64.min(r.w, -HAIR_CURL_W_FLOOR)
+    } else {
+        std.f64.max(r.w, HAIR_CURL_W_FLOOR)
+    }
+    let s = 2.0 / denom
+    space3d.Vec3.new(r.x * s, r.y * s, r.z * s)
+}
+
+/// Unit direction with `(0, 0, 1)` fallback for collapsed segments.
+@inline priv fn hairquat_dir_or_z(v: space3d.Vec3) -> space3d.Vec3 {
+    let u = v.unit()
+    if u.dot(u) > 0.5 { u } else { space3d.Vec3.new(0.0, 0.0, 1.0) }
+}
+
+/// Twist-free Bishop frames along `points` (`out` overwritten with `points.len()` frames).
+/// `out[0]` is the skin frame aligned with the first segment; `out[1] == out[0]`.
+priv fn hairquat_build_bishop(points: [space3d.Vec3], mut out: Vec<HairQuat>) {
+    out.clear()
+    let n = points.len()
+    if n == 0 { return }
+    if n == 1 { out.push(HairQuat {}); return }
+    let d = hairquat_dir_or_z(points[1].sub(points[0]))
+    let q0 = hairquat_transport(space3d.Vec3.new(0.0, 0.0, 1.0), d, HairQuat {})
+    out.push(q0)
+    out.push(q0)
+    let prev = q0
+    for i in 2..n {
+        let to = hairquat_dir_or_z(points[i].sub(points[i - 1]))
+        let qi = hairquat_transport(d, to, prev)
+        out.push(qi)
+        d = to
+        prev = qi
+    }
+}
+
+/// Structured symmetric 6x6 saddle-point block `[S, B; B^T, -Y]`.
+priv struct HairSaddle6 {
+    priv s: HairSym3 = HairSym3 {}
+    priv b: HairMat3 = HairMat3 {}
+    priv y: HairSym3 = HairSym3 {}
+}
+
+/// Inverse of `HairSaddle6` in the same layout `[P, Q; Q^T, -N]`.
+priv struct HairSaddle6Inv {
+    priv p: HairSym3 = HairSym3 {}
+    priv q: HairMat3 = HairMat3 {}
+    priv n: HairSym3 = HairSym3 {}
+}
+
+/// Invert `[S, B; B^T, -Y]` via independently scaled 3x3 Schur complement.
+priv fn saddle6_invert(blk: HairSaddle6, reg_rel: f64) -> (HairSaddle6Inv, bool) {
+    let (si, reg_s) = hairsym_inverse_spd(blk.s, reg_rel)
+    let sb = hairmat_sym_mul(si, blk.b)
+    let schur = hairsym_add(blk.y, hairmat_sym_prod(hairmat_transpose(blk.b), sb))
+    let (n, reg_n) = hairsym_inverse_spd(schur, reg_rel)
+    let q = hairmat_mul_sym(sb, n)
+    let p = hairsym_sub(si, hairmat_sym_prod(q, hairmat_transpose(sb)))
+    (HairSaddle6Inv { p, q, n }, reg_s || reg_n)
+}
+
+/// Dense 6-vector for the general 6x6 block-tridiagonal Thomas solver.
+@derive(Copy)
+priv struct HairVec6 {
+    priv v: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+}
+
+/// Dense row-major 6x6 matrix for the general block-tridiagonal Thomas solver.
+priv struct HairMat6 {
+    priv m: [f64; 36] = [
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ]
+}
+
+@inline priv fn block6_vec_sub(a: HairVec6, b: HairVec6) -> HairVec6 {
+    let out = HairVec6 {}
+    for i in 0..6u64 { out.v[i] = a.v[i] - b.v[i] }
+    out
+}
+@inline priv fn block6_mul_vec(a: HairMat6, x: HairVec6) -> HairVec6 {
+    let out = HairVec6 {}
+    for r in 0..6u64 {
+        let base = r * 6
+        let sum = 0.0
+        for c in 0..6u64 { sum += a.m[base + c] * x.v[c] }
+        out.v[r] = sum
+    }
+    out
+}
+
+/// Computes `a - b * c`.
+priv fn block6_sub_mul(a: HairMat6, b: HairMat6, c: HairMat6) -> HairMat6 {
+    let out = a
+    for r in 0..6u64 {
+        let rb = r * 6
+        for k in 0..6u64 {
+            let brk = b.m[rb + k]
+            let kb = k * 6
+            for col in 0..6u64 { out.m[rb + col] -= brk * c.m[kb + col] }
+        }
+    }
+    out
+}
+
+/// Attempt row-equilibrated partial-pivoted Gauss-Jordan solve of `a * [X | y] = [rhs_m | rhs_v]`.
+priv fn block6_try_solve_aug(
+    a: HairMat6,
+    rhs_m: HairMat6,
+    rhs_v: HairVec6,
+    has_mat: bool,
+    mut out_m: HairMat6,
+    mut out_v: HairVec6,
+) -> bool {
+    let w = a
+    let rm = rhs_m
+    let rv = rhs_v
+    let rscale: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for r in 0..6u64 {
+        let mx = 0.0
+        for c in 0..6u64 {
+            let val = w.m[r * 6 + c]
+            if !std.f64.is_finite(val) { return false }
+            mx = std.f64.max(mx, std.f64.abs(val))
+        }
+        if !(mx > 1.0e-300) { return false }
+        rscale[r] = mx
+    }
+    for k in 0..6u64 {
+        let piv = k
+        let best = std.f64.abs(w.m[k * 6 + k]) / rscale[k]
+        for r in (k + 1)..6u64 {
+            let score = std.f64.abs(w.m[r * 6 + k]) / rscale[r]
+            if score > best { best = score; piv = r }
+        }
+        if !(best > HAIR_PIVOT_REL_FLOOR) { return false }
+        if piv != k {
+            for c in k..6u64 {
+                let tmp = w.m[k * 6 + c]; w.m[k * 6 + c] = w.m[piv * 6 + c]; w.m[piv * 6 + c] = tmp
+            }
+            if has_mat {
+                for c in 0..6u64 {
+                    let tmp = rm.m[k * 6 + c]; rm.m[k * 6 + c] = rm.m[piv * 6 + c]; rm.m[piv * 6 + c] = tmp
+                }
+            }
+            let tv = rv.v[k]; rv.v[k] = rv.v[piv]; rv.v[piv] = tv
+            let ts = rscale[k]; rscale[k] = rscale[piv]; rscale[piv] = ts
+        }
+        let inv_p = 1.0 / w.m[k * 6 + k]
+        for c in (k + 1)..6u64 { w.m[k * 6 + c] *= inv_p }
+        if has_mat { for c in 0..6u64 { rm.m[k * 6 + c] *= inv_p } }
+        rv.v[k] *= inv_p
+        for r in 0..6u64 {
+            if r == k { continue }
+            let f = w.m[r * 6 + k]
+            if f == 0.0 { continue }
+            for c in (k + 1)..6u64 { w.m[r * 6 + c] -= f * w.m[k * 6 + c] }
+            if has_mat { for c in 0..6u64 { rm.m[r * 6 + c] -= f * rm.m[k * 6 + c] } }
+            rv.v[r] -= f * rv.v[k]
+        }
+    }
+    for r in 0..6u64 {
+        if !std.f64.is_finite(rv.v[r]) { return false }
+        if has_mat {
+            for c in 0..6u64 { if !std.f64.is_finite(rm.m[r * 6 + c]) { return false } }
+        }
+    }
+    out_m = rm
+    out_v = rv
+    true
+}
+
+/// Solve `a * [X | y] = [rhs_m | rhs_v]` with LM diagonal regularization fallback.
+/// Returns `true` if regularization was applied.
+priv fn block6_solve_aug_reg(
+    a: HairMat6,
+    rhs_m: HairMat6,
+    rhs_v: HairVec6,
+    has_mat: bool,
+    reg_rel: f64,
+    mut out_m: HairMat6,
+    mut out_v: HairVec6,
+) -> bool {
+    if block6_try_solve_aug(a, rhs_m, rhs_v, has_mat, mut out_m, mut out_v) { return false }
+    let scale = 0.0
+    let clean = a
+    for i in 0..36u64 {
+        let v = clean.m[i]
+        if std.f64.is_finite(v) { scale = std.f64.max(scale, std.f64.abs(v)) } else { clean.m[i] = 0.0 }
+    }
+    if !(scale > 1.0e-300) { scale = 1.0 }
+    let lam = (if std.f64.is_finite(reg_rel) && reg_rel > 1.0e-12 { reg_rel } else { 1.0e-9 }) * scale
+    for _ in 0..12u64 {
+        let shifted = clean
+        for d in 0..6u64 { shifted.m[d * 6 + d] += lam }
+        if block6_try_solve_aug(shifted, rhs_m, rhs_v, has_mat, mut out_m, mut out_v) { return true }
+        lam *= 10.0
+    }
+    let inv_s = 1.0 / scale
+    for r in 0..6u64 {
+        out_v.v[r] = if std.f64.is_finite(rhs_v.v[r]) { rhs_v.v[r] * inv_s } else { 0.0 }
+        if has_mat {
+            for c in 0..6u64 {
+                let v = rhs_m.m[r * 6 + c]
+                out_m.m[r * 6 + c] = if std.f64.is_finite(v) { v * inv_s } else { 0.0 }
+            }
+        }
+    }
+    true
+}
+
+/// Reusable caller-owned scratch for `block6_solve_tridiag`.
+priv struct Block6Scratch {
+    priv c_prime: Vec<HairMat6> = []
+    priv d_prime: Vec<HairVec6> = []
+}
+
+priv fn block6_scratch_new(n: u64) -> Block6Scratch {
+    Block6Scratch { c_prime: Vec.filled(n, HairMat6 {}), d_prime: Vec.filled(n, HairVec6 {}) }
+}
+
+priv fn block6_scratch_ensure(mut s: Block6Scratch, n: u64) {
+    if s.c_prime.len() < n {
+        let need = n - s.c_prime.len()
+        s.c_prime.reserve(need)
+        s.d_prime.reserve(need)
+        for _ in 0..need {
+            s.c_prime.push(HairMat6 {})
+            s.d_prime.push(HairVec6 {})
+        }
+    }
+}
+
+/// Zero-allocation (once sized) 6x6 block-tridiagonal Thomas solver for
+/// `lower[i] * x[i-1] + diag[i] * x[i] + upper[i] * x[i+1] = rhs[i]`.
+/// `lower[0]` and `upper[n-1]` are unused. `out` must have length `>= n` to stay
+/// allocation-free. Returns the number of blocks that needed LM regularization.
+priv fn block6_solve_tridiag(
+    mut s: Block6Scratch,
+    lower: [HairMat6],
+    diag: [HairMat6],
+    upper: [HairMat6],
+    rhs: [HairVec6],
+    reg_rel: f64,
+    mut out: Vec<HairVec6>,
+) -> u64 {
+    let n = diag.len()
+    if n == 0 || lower.len() < n || upper.len() < n || rhs.len() < n { return 0 }
+    block6_scratch_ensure(mut s, n)
+    if out.len() < n {
+        let need = n - out.len()
+        out.reserve(need)
+        for _ in 0..need { out.push(HairVec6 {}) }
+    }
+    let regs: u64 = 0
+    for i in 0..n {
+        let m = if i == 0 { diag[0] } else { block6_sub_mul(diag[i], lower[i], s.c_prime[i - 1]) }
+        let r = if i == 0 { rhs[0] } else { block6_vec_sub(rhs[i], block6_mul_vec(lower[i], s.d_prime[i - 1])) }
+        let has_u = i + 1 < n
+        let cp = HairMat6 {}
+        let dp = HairVec6 {}
+        if block6_solve_aug_reg(m, upper[i], r, has_u, reg_rel, mut cp, mut dp) { regs += 1 }
+        s.c_prime[i] = cp
+        s.d_prime[i] = dp
+    }
+    out[n - 1] = s.d_prime[n - 1]
+    let k = n - 1
+    while k > 0 {
+        k -= 1
+        out[k] = block6_vec_sub(s.d_prime[k], block6_mul_vec(s.c_prime[k], out[k + 1]))
+    }
+    regs
+}

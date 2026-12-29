@@ -1,0 +1,535 @@
+/// Multi-strand `HairGroomSim` container: flat CSR/SoA storage, reusable
+/// zero-allocation step scratch, moving-root kinematic updates, analytic
+/// sphere/capsule/plane collision with implicit linearized plane penalty and
+/// Coulomb friction, and `Groom3D`-compatible polyline/knot output.
+///
+/// Leaves the Van Wyk Eulerian volume grid, hair-hair `cling`, air entrainment,
+/// and public `HairWorld` API for the follow-up PR.
+///
+/// Attribution (MIT License elected from dual `MIT OR Apache-2.0`):
+/// The multi-strand initialization, substep root interpolation, and implicit
+/// linearized contact-plane penalty with Coulomb friction and exit-speed cap
+/// are adapted from `voyager-so/physika` `cloth/src/hair/groomed.h` and
+/// `cloth/src/hair/stages.h` (commit `8afe8689e6494778b46c5f6d72001c03178362d1`),
+/// Copyright (c) 2026 Nullframe, Inc.
+namespace bloodshot
+
+/// Number of quadrature samples per segment checked against analytic colliders
+/// (`t = 0.5` midpoint and `t = 1.0` distal endpoint).
+priv const HAIR_CONTACT_SAMPLES: u64 = 2
+
+/// Analytic solid collider shape for head, neck, shoulder, and floor contacts.
+@derive(Copy, Eq)
+priv enum HairColliderKind {
+    Sphere,
+    Capsule,
+    Plane,
+}
+
+/// Analytic collider in world space (SI units).
+/// - `Sphere`: center `a`, radius `radius`.
+/// - `Capsule`: segment `a..b`, radius `radius`.
+/// - `Plane`: point `a`, unit outward normal `b`.
+priv struct HairCollider {
+    priv kind: HairColliderKind = .Sphere
+    priv a: space3d.Vec3 = space3d.Vec3 {}
+    priv b: space3d.Vec3 = space3d.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    priv radius: f64 = 0.0
+    priv velocity: space3d.Vec3 = space3d.Vec3 {}
+    /// Negative uses the colliding strand's `HairFibre.friction`.
+    priv friction: f64 = -1.0
+}
+
+@inline priv fn haircol_sphere(center: space3d.Vec3, radius: f64) -> HairCollider {
+    let r = if std.f64.is_finite(radius) && radius > 0.0 { radius } else { 0.0 }
+    HairCollider { kind: .Sphere, a: center, radius: r }
+}
+@inline priv fn haircol_capsule(a: space3d.Vec3, b: space3d.Vec3, radius: f64) -> HairCollider {
+    let r = if std.f64.is_finite(radius) && radius > 0.0 { radius } else { 0.0 }
+    HairCollider { kind: .Capsule, a, b, radius: r }
+}
+@inline priv fn haircol_plane(point: space3d.Vec3, normal: space3d.Vec3) -> HairCollider {
+    let n = normal.unit()
+    let unit_n = if n.dot(n) > 0.5 { n } else { space3d.Vec3.new(0.0, 1.0, 0.0) }
+    HairCollider { kind: .Plane, a: point, b: unit_n }
+}
+@inline priv fn haircol_with_velocity(c: HairCollider, velocity: space3d.Vec3) -> HairCollider {
+    let out = c
+    out.velocity = strand_sanitize_vec3(velocity)
+    out
+}
+@inline priv fn haircol_with_friction(c: HairCollider, friction: f64) -> HairCollider {
+    let out = c
+    out.friction = if std.f64.is_finite(friction) && friction >= 0.0 { friction } else { -1.0 }
+    out
+}
+
+/// Closest surface plane for query point `p`: `(outward_normal, signed_dist, surface_point)`.
+/// Non-finite colliders return `signed_dist = 1.0e30` so they are safely skipped.
+priv fn haircol_query(c: HairCollider, p: space3d.Vec3) -> (space3d.Vec3, f64, space3d.Vec3) {
+    let up = space3d.Vec3.new(0.0, 1.0, 0.0)
+    if !p.finite() || !c.a.finite() { return (up, 1.0e30, p) }
+    match c.kind {
+        .Plane => {
+            if !c.b.finite() { return (up, 1.0e30, p) }
+            let d = p.sub(c.a).dot(c.b)
+            (c.b, d, p.sub(c.b.scaled(d)))
+        }
+        .Sphere => {
+            if !std.f64.is_finite(c.radius) { return (up, 1.0e30, p) }
+            let rel = p.sub(c.a)
+            let dist = std.f64.sqrt(rel.dot(rel))
+            let n = if dist > 1.0e-12 { rel.scaled(1.0 / dist) } else { up }
+            (n, dist - c.radius, c.a.add(n.scaled(c.radius)))
+        }
+        .Capsule => {
+            if !c.b.finite() || !std.f64.is_finite(c.radius) { return (up, 1.0e30, p) }
+            let ab = c.b.sub(c.a)
+            let ab2 = ab.dot(ab)
+            let t = if ab2 > 1.0e-24 {
+                std.f64.clamp(p.sub(c.a).dot(ab) / ab2, 0.0, 1.0)
+            } else {
+                0.0
+            }
+            let spine = c.a.add(ab.scaled(t))
+            let rel = p.sub(spine)
+            let dist = std.f64.sqrt(rel.dot(rel))
+            let n = if dist > 1.0e-12 { rel.scaled(1.0 / dist) } else { up }
+            (n, dist - c.radius, spine.add(n.scaled(c.radius)))
+        }
+    }
+}
+
+/// Per-strand metadata referencing a contiguous slice in `HairStrandStore`.
+priv struct HairStrandMeta {
+    priv base: u64 = 0
+    priv count: u64 = 0
+    priv total_length: f64 = 0.0
+    priv fibre: HairFibre = HairFibre {}
+    priv skin_q0: HairQuat = HairQuat {}
+    priv rest_root: space3d.Vec3 = space3d.Vec3 {}
+    priv root0: space3d.Vec3 = space3d.Vec3 {}
+    priv root1: space3d.Vec3 = space3d.Vec3 {}
+    priv turn0: HairQuat = HairQuat {}
+    priv turn1: HairQuat = HairQuat {}
+}
+
+/// Summary diagnostics produced by `groomsim_step`.
+@derive(Copy)
+priv struct HairStepReport {
+    priv substeps: u32 = 0u32
+    priv total_rounds: u64 = 0
+    priv max_residual_m: f64 = 0.0
+    priv rollbacks: u64 = 0
+    priv regularized_blocks: u64 = 0
+}
+
+/// Multi-strand implicit Cosserat hair simulation.
+priv struct HairGroomSim {
+    priv strands: Vec<HairStrandMeta> = []
+    priv store: HairStrandStore = HairStrandStore {}
+    priv colliders: Vec<HairCollider> = []
+    priv scratch: StrandScratch = StrandScratch {}
+    priv frame_tmp: Vec<HairQuat> = []
+}
+
+priv fn groomsim_new() -> HairGroomSim {
+    HairGroomSim {}
+}
+
+/// Append a strand with uniform cross-section. Returns `.None` if `points.len() < 2`
+/// or any point is non-finite.
+priv fn groomsim_add_strand(
+    mut sim: HairGroomSim,
+    points: [space3d.Vec3],
+    spec: HairStrandSpec,
+) -> Option<u64> {
+    let empty: [f64; 0] = []
+    groomsim_add_strand_tapered(mut sim, points, empty, spec)
+}
+
+/// Append a strand with optional per-point relative thickness multipliers
+/// (`thickness.len() == points.len()`, otherwise treated as `1.0`).
+/// Pre-sizes `scratch` so subsequent `groomsim_step` calls perform zero heap allocations.
+priv fn groomsim_add_strand_tapered(
+    mut sim: HairGroomSim,
+    points: [space3d.Vec3],
+    thickness: [f64],
+    spec: HairStrandSpec,
+) -> Option<u64> {
+    let n = points.len()
+    if n < 2 { return .None }
+    for i in 0..n {
+        if !points[i].finite() { return .None }
+    }
+    let has_thick = thickness.len() == n
+    hairquat_build_bishop(points, mut sim.frame_tmp)
+    let base = sim.store.x.len()
+    let f = spec.fibre
+    let stay_k = if std.f64.is_finite(spec.stay_stiffness) && spec.stay_stiffness > 0.0 {
+        spec.stay_stiffness
+    } else {
+        0.0
+    }
+    let p0 = points[0]
+    let cur_x = p0
+    let total_len = 0.0
+    for i in 0..n {
+        let len = 0.0
+        let sm = 0.0
+        let ea = f.ea
+        let e1 = f.ei1
+        let e2 = f.ei2
+        let gj = f.gj
+        if i > 0 {
+            let diff = points[i].sub(points[i - 1])
+            len = std.f64.max(std.f64.sqrt(diff.dot(diff)), HAIR_MIN_SEG_LEN_M)
+            let t = if has_thick {
+                let ta = strand_sanitize_pos(thickness[i - 1], 1.0e-3)
+                let tb = strand_sanitize_pos(thickness[i], 1.0e-3)
+                0.5 * (ta + tb)
+            } else {
+                1.0
+            }
+            let t2 = t * t
+            let t4 = t2 * t2
+            sm = f.linear_density * t2 * len
+            ea = f.ea * t2
+            e1 = f.ei1 * t4
+            e2 = f.ei2 * t4
+            gj = f.gj * t4
+            // Reconstruct exact frame-aligned rest points to eliminate roundoff drift.
+            cur_x = cur_x.add(hairquat_axis_z(sim.frame_tmp[i]).scaled(len))
+            total_len += len
+        }
+        sim.store.length.push(len)
+        sim.store.seg_mass.push(sm)
+        sim.store.mass.push(0.0)
+        sim.store.ea.push(ea)
+        sim.store.ei1.push(e1)
+        sim.store.ei2.push(e2)
+        sim.store.gj.push(gj)
+        sim.store.rest_curl.push(space3d.Vec3 {})
+        sim.store.was_curl.push(space3d.Vec3 {})
+        sim.store.home.push(cur_x.sub(p0))
+        sim.store.stay.push(stay_k)
+        sim.store.x.push(cur_x)
+        sim.store.old_x.push(cur_x)
+        sim.store.v.push(space3d.Vec3 {})
+        sim.store.q.push(sim.frame_tmp[i])
+        sim.store.spin.push(hairquat_identity())
+        sim.store.pull.push(space3d.Vec3 {})
+        sim.store.target.push(cur_x)
+        sim.store.force.push(space3d.Vec3 {})
+        sim.store.firm.push(hairsym_zero())
+    }
+    for i in 0..n {
+        let next_sm = if i + 1 < n { sim.store.seg_mass[base + i + 1] } else { 0.0 }
+        sim.store.mass[base + i] = 0.5 * (sim.store.seg_mass[base + i] + next_sm)
+    }
+    strand_init_rest_and_pull(mut sim.store, base, n, spec)
+    strand_scratch_ensure(mut sim.scratch, n)
+    let id = sim.strands.len()
+    sim.strands.push(HairStrandMeta {
+        base,
+        count: n,
+        total_length: total_len,
+        fibre: f,
+        skin_q0: sim.frame_tmp[0],
+        rest_root: p0,
+        root0: p0,
+        root1: p0,
+        turn0: hairquat_identity(),
+        turn1: hairquat_identity(),
+    })
+    .Some(id)
+}
+
+priv fn groomsim_add_collider(mut sim: HairGroomSim, move c: HairCollider) -> u64 {
+    let id = sim.colliders.len()
+    sim.colliders.push(move c)
+    id
+}
+
+priv fn groomsim_set_collider(mut sim: HairGroomSim, id: u64, move c: HairCollider) {
+    if id < sim.colliders.len() { sim.colliders[id] = move c }
+}
+
+priv fn groomsim_clear_colliders(mut sim: HairGroomSim) {
+    sim.colliders.clear()
+}
+
+/// Set the target kinematic root pose for `strand` at the end of the next step.
+/// `turn` is relative to the strand's initial rest orientation.
+priv fn groomsim_set_root_pose(
+    mut sim: HairGroomSim,
+    strand: u64,
+    pos: space3d.Vec3,
+    turn: HairQuat,
+) {
+    if strand >= sim.strands.len() || !pos.finite() || !hairquat_finite(turn) { return }
+    sim.strands[strand].root1 = pos
+    sim.strands[strand].turn1 = hairquat_unit(turn)
+}
+
+/// Move all strand roots rigidly from their rest roots around `pivot`:
+/// `root = pivot + translation + turn * (rest_root - pivot)`.
+priv fn groomsim_set_roots_rigid(
+    mut sim: HairGroomSim,
+    pivot: space3d.Vec3,
+    translation: space3d.Vec3,
+    turn: HairQuat,
+) {
+    if !pivot.finite() || !translation.finite() || !hairquat_finite(turn) { return }
+    let q = hairquat_unit(turn)
+    let rot = hairquat_to_mat3(q)
+    let origin = pivot.add(translation)
+    for m in mut sim.strands {
+        let rel = m.rest_root.sub(pivot)
+        m.root1 = origin.add(hairmat_mul_vec(rot, rel))
+        m.turn1 = q
+    }
+}
+
+/// Accumulate implicit linearized analytic-collider penalty forces and Coulomb
+/// friction into `st.force` and `st.firm` for one strand (adapted from
+/// `stages.h:weigh`).
+priv fn groomsim_apply_contacts(
+    mut st: HairStrandStore,
+    meta: HairStrandMeta,
+    colliders: [HairCollider],
+    h: f64,
+    options: HairStepOptions,
+) {
+    if colliders.is_empty() || meta.count < 2 { return }
+    let gap = if std.f64.is_finite(options.contact_gap_m) && options.contact_gap_m >= 0.0 {
+        options.contact_gap_m
+    } else {
+        0.001
+    }
+    let k_scale = if std.f64.is_finite(options.contact_stiffness_scale) && options.contact_stiffness_scale > 0.0 {
+        options.contact_stiffness_scale
+    } else {
+        40.0
+    }
+    let exit_v = if std.f64.is_finite(options.max_exit_speed) && options.max_exit_speed > 0.0 {
+        options.max_exit_speed
+    } else {
+        1.0
+    }
+    let keep = gap + fibre_collision_radius(meta.fibre)
+    let out_step = exit_v * h
+    let per = 1.0 / (h * h)
+    let inv_samples = 1.0 / HAIR_CONTACT_SAMPLES.to_f64()
+    let base = meta.base
+    let fibre_mu = if std.f64.is_finite(meta.fibre.friction) && meta.fibre.friction >= 0.0 {
+        meta.fibre.friction
+    } else {
+        0.0
+    }
+
+    for j in 1..meta.count {
+        let idx = base + j
+        let prev = idx - 1
+        let xa = st.x[prev]
+        let xb = st.x[idx]
+        let oa = st.old_x[prev]
+        let ob = st.old_x[idx]
+        let kn = k_scale * st.seg_mass[idx] * inv_samples * per
+        for k in 0..HAIR_CONTACT_SAMPLES {
+            let t = (k + 1).to_f64() * inv_samples
+            let one_t = 1.0 - t
+            let x = xa.scaled(one_t).add(xb.scaled(t))
+            let o = oa.scaled(one_t).add(ob.scaled(t))
+            for ci in 0..colliders.len() {
+                let col = colliders[ci]
+                let (out_n, d_now, on) = haircol_query(col, x)
+                if d_now >= keep { continue }
+                let was = o.add(col.velocity.scaled(h))
+                let d_was = was.sub(on).dot(out_n)
+                let deep = std.f64.min(keep, d_was + out_step) - d_now
+                if !(deep > 0.0) { continue }
+                let n_force = kn * deep
+                let u = x.sub(was)
+                let ut = u.sub(out_n.scaled(u.dot(out_n)))
+                let mu = if col.friction >= 0.0 { col.friction } else { fibre_mu }
+                let kt = std.f64.min(kn, mu * n_force / (std.f64.sqrt(ut.dot(ut)) + 1.0e-9))
+                let f = out_n.scaled(n_force).sub(ut.scaled(kt))
+                let k_mat = hairsym_add(hairsym_diag(kt), hairsym_outer(out_n, kn - kt))
+                st.force[idx] = st.force[idx].add(f.scaled(t))
+                st.firm[idx] = hairsym_add(st.firm[idx], hairsym_scaled(k_mat, t))
+                if j > 1 && one_t > 0.0 {
+                    st.force[prev] = st.force[prev].add(f.scaled(one_t))
+                    st.firm[prev] = hairsym_add(st.firm[prev], hairsym_scaled(k_mat, one_t))
+                }
+            }
+        }
+    }
+}
+
+/// Step one strand through a single substep of duration `h`.
+priv fn groomsim_step_strand(
+    mut store: HairStrandStore,
+    mut scratch: StrandScratch,
+    colliders: [HairCollider],
+    meta: HairStrandMeta,
+    alpha: f64,
+    h: f64,
+    options: HairStepOptions,
+    mut report: HairStepReport,
+) {
+    let root_pos = meta.root0.scaled(1.0 - alpha).add(meta.root1.scaled(alpha))
+    let root_turn = hairquat_nlerp(meta.turn0, meta.turn1, alpha)
+    strand_begin_substep(mut store, meta.base, meta.count, root_pos, root_turn, meta.skin_q0, h, options.gravity)
+    strand_scratch_reset_aitken(mut scratch, meta.count)
+    let rounds = if options.max_rounds > 0u32 { options.max_rounds } else { 1u32 }
+    let tol = if std.f64.is_finite(options.tolerance_m) && options.tolerance_m > 0.0 {
+        options.tolerance_m
+    } else {
+        1.0e-6
+    }
+    let lost = if std.f64.is_finite(options.lost_limit_m) && options.lost_limit_m > 0.0 {
+        options.lost_limit_m
+    } else {
+        1.0e3
+    }
+    let part = 0.0
+    let last_move = 0.0
+    for _ in 0..rounds {
+        strand_apply_stay_and_drag(
+            mut store, meta.base, meta.count, root_pos, root_turn, h, meta.fibre, options.wind,
+        )
+        groomsim_apply_contacts(mut store, meta, colliders, h, options)
+        let (mv, regs) = strand_sweep_newton(
+            mut store, meta.base, meta.count, h, meta.fibre.damping_s,
+            options.max_turn_rad, options.reg_rel, mut part, mut scratch,
+        )
+        last_move = mv
+        report.total_rounds += 1
+        report.regularized_blocks += regs
+        if mv <= tol || !(mv < 1.0e14) { break }
+    }
+    if !strand_finish_substep(mut store, meta.base, meta.count, h, last_move, lost) {
+        report.rollbacks += 1
+    } else if last_move > report.max_residual_m {
+        report.max_residual_m = last_move
+    }
+}
+
+/// Advance all strands by `dt` seconds. Zero heap allocations once strands are
+/// added. Non-finite or non-positive `dt` (or an empty groom) is a safe no-op.
+priv fn groomsim_step(mut sim: HairGroomSim, dt: f64, options: HairStepOptions) -> HairStepReport {
+    let report = HairStepReport {}
+    if !std.f64.is_finite(dt) || !(dt > 0.0) || sim.strands.is_empty() {
+        return report
+    }
+    let subs = if options.substeps > 0u32 { options.substeps } else { 1u32 }
+    let inv_subs = 1.0 / subs.to_f64()
+    let h = dt * inv_subs
+    if !(h > 0.0) || !std.f64.is_finite(1.0 / (h * h)) { return report }
+    report.substeps = subs
+    let n_strands = sim.strands.len()
+    for sub in 0..subs {
+        let alpha = (sub + 1u32).to_f64() * inv_subs
+        for s in 0..n_strands {
+            let meta = sim.strands[s]
+            groomsim_step_strand(
+                mut sim.store, mut sim.scratch, sim.colliders,
+                meta, alpha, h, options, mut report,
+            )
+        }
+    }
+    for s in 0..n_strands {
+        sim.strands[s].root0 = sim.strands[s].root1
+        sim.strands[s].turn0 = sim.strands[s].turn1
+    }
+    report
+}
+
+@inline priv fn groomsim_strand_count(sim: HairGroomSim) -> u64 { sim.strands.len() }
+@inline priv fn groomsim_point_count(sim: HairGroomSim, strand: u64) -> u64 {
+    if strand < sim.strands.len() { sim.strands[strand].count } else { 0 }
+}
+@inline priv fn groomsim_point_at(sim: HairGroomSim, strand: u64, i: u64) -> space3d.Vec3 {
+    sim.store.x[sim.strands[strand].base + i]
+}
+@inline priv fn groomsim_frame_at(sim: HairGroomSim, strand: u64, i: u64) -> HairQuat {
+    sim.store.q[sim.strands[strand].base + i]
+}
+@inline priv fn groomsim_velocity_at(sim: HairGroomSim, strand: u64, i: u64) -> space3d.Vec3 {
+    sim.store.v[sim.strands[strand].base + i]
+}
+
+/// Write `strand`'s `f64` world-space polyline into `out` (reusing capacity).
+priv fn groomsim_write_points_f64(sim: HairGroomSim, strand: u64, mut out: Vec<space3d.Vec3>) {
+    out.clear()
+    if strand >= sim.strands.len() { return }
+    let m = sim.strands[strand]
+    for i in 0..m.count { out.push(sim.store.x[m.base + i]) }
+}
+
+/// Write `strand`'s `f32` `V3` world-space polyline into `out` (reusing capacity).
+priv fn groomsim_write_points_f32(sim: HairGroomSim, strand: u64, mut out: Vec<V3>) {
+    out.clear()
+    if strand >= sim.strands.len() { return }
+    let m = sim.strands[strand]
+    for i in 0..m.count {
+        let p = sim.store.x[m.base + i]
+        out.push(V3 { x: p.x.to_f32(), y: p.y.to_f32(), z: p.z.to_f32() })
+    }
+}
+
+/// Write `Groom3D`-compatible `HairKnot3D` sections for `strand` using its
+/// simulated Cosserat material frame (`side_n x side_b` points down the strand)
+/// and rest arc-length parameter `v` in `[0, 1]`.
+priv fn groomsim_write_knots(
+    sim: HairGroomSim,
+    strand: u64,
+    spread_n: f32,
+    spread_b: f32,
+    shutter_s: f32,
+    mut out: Vec<HairKnot3D>,
+) {
+    out.clear()
+    if strand >= sim.strands.len() { return }
+    let m = sim.strands[strand]
+    let sn = if std.f32.is_finite(spread_n) && spread_n >= 0.0 { spread_n.to_f64() } else { 0.0 }
+    let sb = if std.f32.is_finite(spread_b) && spread_b >= 0.0 { spread_b.to_f64() } else { 0.0 }
+    let sh = if std.f32.is_finite(shutter_s) { shutter_s.to_f64() } else { 0.0 }
+    let inv_len = if m.total_length > 0.0 { 1.0 / m.total_length } else { 1.0 }
+    let arc = 0.0
+    for i in 0..m.count {
+        let idx = m.base + i
+        if i > 0 { arc += sim.store.length[idx] }
+        let p = sim.store.x[idx].add(sim.store.v[idx].scaled(sh))
+        let q = sim.store.q[idx]
+        let dn = hairquat_axis_x(q).scaled(sn)
+        let db = hairquat_axis_y(q).scaled(sb)
+        let u = if i + 1 == m.count { 1.0 } else { std.f64.clamp(arc * inv_len, 0.0, 1.0) }
+        out.push(HairKnot3D {
+            center: V3 { x: p.x.to_f32(), y: p.y.to_f32(), z: p.z.to_f32() },
+            side_n: V3 { x: dn.x.to_f32(), y: dn.y.to_f32(), z: dn.z.to_f32() },
+            side_b: V3 { x: db.x.to_f32(), y: db.y.to_f32(), z: db.z.to_f32() },
+            v: u.to_f32(),
+        })
+    }
+}
+
+/// Worst relative segment-length error across all strands.
+priv fn groomsim_max_stretch(sim: HairGroomSim) -> f64 {
+    let worst = 0.0
+    for s in 0..sim.strands.len() {
+        let m = sim.strands[s]
+        worst = std.f64.max(worst, strand_max_stretch(sim.store, m.base, m.count))
+    }
+    worst
+}
+
+/// True when every strand's positions, velocities, frames, and forces are finite.
+priv fn groomsim_all_finite(sim: HairGroomSim) -> bool {
+    for s in 0..sim.strands.len() {
+        let m = sim.strands[s]
+        if !strand_all_finite(sim.store, m.base, m.count) { return false }
+    }
+    true
+}
