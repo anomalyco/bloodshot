@@ -576,7 +576,10 @@ kernel void ae_refine(constant FireBox &s [[buffer(0)]], constant AetherUni &au 
     float3 em = float3(0.0f);
     if (keep > 0.0f && (s.power.x + s.power.y + s.power.z) > 1e-4f) {
         if (doComb && (fuel > 0.004f || heat > 0.20f)) {
-            float hNorm = dot(pW - s.tip.xyz, jetDir) / max(s.chemistry.x, s.tip.w * 2.0f);
+            // Cap CH*/C2* cup length to 7x emitter radius so fast high-aspect jets keep
+            // their deep-blue base cone locked to the nozzle instead of tinting mid-jet.
+            float chemiLen = max(min(s.chemistry.x, s.tip.w * 7.0f), s.tip.w * 2.0f);
+            float hNorm = dot(pW - s.tip.xyz, jetDir) / chemiLen;
             // Feed smooth, curl-warped, pre-Worley density and low-frequency scalar into emission.
             float4 ce = py_combustion_emit(s, float4(gasW.x, rhoFlame, fuel, gasW.w), heat, rhoFlame, wLowScalar, s.jet.w, au.pt1Flux.w, hNorm);
             em = ce.rgb * keep; sigma_t += ce.w * keep;

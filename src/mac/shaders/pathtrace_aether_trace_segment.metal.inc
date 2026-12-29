@@ -93,6 +93,8 @@ void thermal_segment(World scene, device const Object *objects, device const Map
         return;
     }
 
+    float emScale = ((uint(au.mode.y) & 96u) == 0u && au.pt0Flux.w > 1.0f) ? au.pt0Flux.w : 1.0f;
+
     // R4 uses delta tracking for the first event, then a directional SH residual.
     if (!cold && mode == 4) {
         float tHit; float4 cell;
@@ -101,20 +103,19 @@ void thermal_segment(World scene, device const Object *objects, device const Map
             return; // ray passed cleanly through volume!
         }
         float3 xp = r.origin + r.direction * tHit;
-        if (cell.a > 1e-5f && (uint(au.mode.y) & 32u) == 0u) radiance += power * (cell.rgb / cell.a);
+        if (cell.a > 1e-5f && (uint(au.mode.y) & 32u) == 0u) radiance += power * (cell.rgb * emScale / cell.a);
         // Exact unbiased 1st-bounce NEE with HG-Draine Mie phase & ratio-tracking shadows
         float3 s1 = ae_nee_box(map, maj, boxC, boxE, ae_light_from_uni(au), phase, xp, r.direction, time, 0.0f,
                                rng, staticVol, feather, au.excl, exclN);
         radiance += power * w0 * s1;
         // Zero-noise directional L0 + L1 multi-scattering residual (bounces 2..inf)
-        radiance += power * ae_hybrid_residual(soot,sootDir,ae_box_uv(boxC,boxE,xp),r.direction);
+        radiance += power * ae_hybrid_residual(soot,sootDir,ae_box_uv(boxC,boxE,xp),r.direction) * emScale;
         power = float3(0.0f);
         return;
     }
 
     // Amanatides-Woo traversal of occupied thermal bricks and clipped cold fields.
     bool steamOnly = grid && (uint(au.mode.y) & 32u) != 0u;
-    float emScale = ((uint(au.mode.y) & 96u) == 0u && au.pt0Flux.w > 1.0f) ? au.pt0Flux.w : 1.0f;
     float3 span = gas ? 2.0f * boxE : float3(1);
     float3 cells = gas ? float3(map.get_width(), map.get_height(), map.get_depth() / 2) : float3(1);
     int3 md = grid ? int3(maj.get_width(),maj.get_height(),maj.get_depth()) : int3(ceil(cells/8.f));

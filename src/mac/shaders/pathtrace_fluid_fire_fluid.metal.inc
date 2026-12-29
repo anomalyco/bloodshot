@@ -321,6 +321,15 @@ kernel void react_fire(constant FireBox &s [[buffer(0)]],Grid wind [[texture(0)]
             // Exothermic release + semi-implicit Stefan-Boltzmann T^4 radiative cooling
             // (dT/dt = -k*T^4 => T^{n+1} = T^n / (1 + k*dt*(T^n)^3), unconditionally >= 0).
             float cLife=clamp(s.chemistry.x/max(jetSpd*0.58f,0.25f),0.22f,6.f);
+            if (s.chemistry.x<0.25f) {
+                // Macro flames accelerate under 14.8 m/s^2 buoyancy to sqrt(2*g*h) well
+                // before 0.22 s; scale residence time by buoyant rise speed and blend
+                // smoothly into the standard formula at 0.25 m (uniform, bit-identical for h >= 0.25 m).
+                float h=max(s.chemistry.x,1e-4f);
+                float uBuoy=sqrt(29.6f*h)*0.28f;
+                float cSmall=clamp(h/max(max(jetSpd*0.58f,uBuoy),0.25f),0.035f,6.f);
+                cLife=mix(cSmall,cLife,smoothstep(0.10f,0.25f,h));
+            }
             temp=min(2.20f,temp+1.75f*mass)*exp(-dt*(0.62f+0.28f*temp)/cLife);
             float t3=temp*temp*temp;
             temp/=1.f+dt*(0.14f*t3)/cLife;
