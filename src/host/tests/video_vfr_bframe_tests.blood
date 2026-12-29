@@ -1,0 +1,131 @@
+/// Regression tests for `VideoSource.open` on VFR B-frame MP4s ending on a wide PTS step.
+namespace bloodshot
+
+priv fn write_numbered_gray_frames(path: str, count: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let width = 128u64
+    let height = 64u64
+    let raw: Vec<u8> = Vec.with_capacity(count * width * height)
+    for f in 0..count {
+        let body: u8 = if (f & 1) == 1 { 150u8 } else { 90u8 }
+        for y in 0..height {
+            for x in 0..width {
+                let v: u8 = if y < 16 {
+                    if ((f >> (x / 16)) & 1) == 1 { 255u8 } else { 0u8 }
+                } else {
+                    body
+                }
+                raw.push(v)
+            }
+        }
+    }
+    std.sys.Fs.write(path, raw)?
+}
+
+priv fn encode_wide_tail_mp4(raw_path: str, out_path: str, vfr: bool, bframes: str)
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    if vfr {
+        // 10 fast 25 fps opening frames (0..0.36 s), then frames spaced 0.6 s (15 ticks) apart
+        // with no trailing short frames so DTS-derived s->duration lags the final PTS under B-frames.
+        assert run_ffmpeg_ok([
+            "-nostdin", "-y", "-v", "error",
+            "-f", "rawvideo", "-pix_fmt", "gray", "-s", "128x64", "-framerate", "25",
+            "-i", raw_path.clone(),
+            "-vf", "setpts='if(lt(N,10),N,10+(N-10)*15)'",
+            "-fps_mode", "vfr",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "10",
+            "-g", "30", "-sc_threshold", "0", "-bf", bframes.clone(),
+            "-movflags", "+faststart", out_path.clone(),
+        ])?
+    } else {
+        assert run_ffmpeg_ok([
+            "-nostdin", "-y", "-v", "error",
+            "-f", "rawvideo", "-pix_fmt", "gray", "-s", "128x64", "-framerate", "25",
+            "-i", raw_path.clone(),
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "10",
+            "-g", "30", "-sc_threshold", "0", "-bf", bframes.clone(),
+            "-movflags", "+faststart", out_path.clone(),
+        ])?
+    }
+}
+
+priv fn assert_wide_tail_clip(
+    path: str, expected_count: u64, expected_vfr: bool, expected_last_ns: u64,
+) -> VideoMetadata needs { Host } fails { Error } {
+    let video = VideoSource.open(path)?
+    defer video.close()
+    let info = video.info
+    assert info.width == 128u32 && info.height == 64u32
+    assert info.frame_count == expected_count
+    assert info.variable_rate == expected_vfr
+    assert info.fps_num > 0 && info.fps_den > 0
+
+    let starts_buf: buf<u64> = std.buf.filled<u64>(expected_count, 0)
+    let starts = std.buf.slice_mut<u64>(mut starts_buf, 0, expected_count)
+    assert Host.video_starts(video.handle, mut starts) == expected_count
+    assert starts[0] == 0
+    for i in 1..expected_count {
+        assert starts[i] > starts[i - 1]
+    }
+    let last_idx = expected_count - 1
+    let last_start_ns = starts[last_idx]
+    assert last_start_ns == expected_last_ns
+    assert info.duration_ns > last_start_ns
+
+    let n = info.frame_bytes()
+    let storage: buf<u8> = std.buf.filled<u8>(n, 0u8)
+    let pixels = std.buf.slice_mut<u8>(mut storage, 0, n)
+
+    // Seek directly to the last frame, past the end, to the penultimate frame, and back to 0.
+    assert video.frame_bgra(last_start_ns, mut pixels)? == last_idx
+    assert picture_number(pixels) == last_idx
+    assert video.frame_bgra(info.duration_ns, mut pixels)? == last_idx
+    assert picture_number(pixels) == last_idx
+    assert video.frame_bgra(last_start_ns - 1, mut pixels)? == last_idx - 1
+    assert picture_number(pixels) == last_idx - 1
+    assert video.frame_bgra(0, mut pixels)? == 0
+    assert picture_number(pixels) == 0
+    info
+}
+
+test "video: VFR libx264 B-frame MP4 ending on a wide 0.6 s step opens and decodes its last frame" {
+    // Covers the shared libavformat reader in src/linux/video.c (Linux and Windows).
+    if std.os.target_os() != 0u8 && std.os.target_os() != 2u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("video-vfr-bf")
+        let root = "target/video_vfr_bf_${pid}_${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let raw20 = "$root/frames20.gray"
+        write_numbered_gray_frames(raw20, 20)?
+        let last20_ns = (10u64 + 9u64 * 15u64) * NS_PER_S / 25u64 // 5.80 s
+
+        // Control: VFR without B-frames (s->duration already clears the final PTS).
+        let vfr_bf0 = "$root/vfr_bf0.mp4"
+        encode_wide_tail_mp4(raw20, vfr_bf0, true, "0")?
+        let bf0_info = assert_wide_tail_clip(vfr_bf0, 20, true, last20_ns)?
+
+        // Control: CFR with B-frames (20 frames @ 25 fps = 0.80 s exact).
+        let cfr_bf2 = "$root/cfr_bf2.mp4"
+        encode_wide_tail_mp4(raw20, cfr_bf2, false, "2")?
+        let cfr_info = assert_wide_tail_clip(cfr_bf2, 20, false, 19u64 * NS_PER_S / 25u64)?
+        assert cfr_info.duration_ns == 20u64 * NS_PER_S / 25u64
+        assert cfr_info.fps_num == 25 && cfr_info.fps_den == 1
+
+        // Regression: VFR with -bf 2 ending directly on a 0.6 s step (20 frames).
+        let vfr_bf2 = "$root/vfr_bf2.mp4"
+        encode_wide_tail_mp4(raw20, vfr_bf2, true, "2")?
+        let bf2_info = assert_wide_tail_clip(vfr_bf2, 20, true, last20_ns)?
+        assert bf2_info.duration_ns == bf0_info.duration_ns
+        assert bf2_info.fps_num == bf0_info.fps_num && bf2_info.fps_den == bf0_info.fps_den
+
+        // Regression: 21 frames so a B-frame follows the max-PTS frame in decode order.
+        let raw21 = "$root/frames21.gray"
+        write_numbered_gray_frames(raw21, 21)?
+        let vfr_bf2_21 = "$root/vfr_bf2_21.mp4"
+        encode_wide_tail_mp4(raw21, vfr_bf2_21, true, "2")?
+        let last21_ns = (10u64 + 10u64 * 15u64) * NS_PER_S / 25u64 // 6.40 s
+        let _ = assert_wide_tail_clip(vfr_bf2_21, 21, true, last21_ns)?
+    }
+}
