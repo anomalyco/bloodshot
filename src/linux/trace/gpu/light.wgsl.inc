@@ -236,18 +236,14 @@ fn connect(pick:Candidate,scale:f32,time:f32,key:u32,s:Surface,l:Closure)->Split
     let ray=Ray(pick.p,pick.d);
     var start=0.;
     if(hasFiber && l.fiber) {start=fiberExit(s,l.id,ray,time,pick.distance,2u);}
-    var vis=vec3f(1);
-    var skipped=false;
-    if(hasStar && pick.star!=none) {
-        let h=traverse(ray,time,nearestShadow,start,far);
-        if(h.id!=pick.star) {return Split();}
-        vis*=coronaT(objects[pick.star],ray,h.t,key+4u);
-    } else {
-        let hit=visibilitySkipped(ray,pick.distance,time,start,pick.skip);
-        vis=hit.xyz;
-        skipped=hit.w>0.;
-    }
+    let hit=visibilitySkipped(ray,pick.distance,time,start,pick.skip,select(none,pick.star,hasStar));
+    var vis=hit.tau;
+    let skipped=hit.skipped;
     if(peak(vis)<=0.) {return Split();}
+    if(hasStar && pick.star!=none) {
+        vis*=coronaT(objects[pick.star],ray,hit.t,key+4u);
+        if(peak(vis)<=0.) {return Split();}
+    }
     var flux=pick.flux;
     var diff=pick.diff;
     // A BSDF continuation ray stops on an ignored shadow_group occluder, so NEE owns the full weight.

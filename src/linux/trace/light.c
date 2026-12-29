@@ -350,8 +350,9 @@ V pt_visibility(const World *w,V p,V d,float length,float time) {
   return pt_visibility_from(w,p,d,length,time,0,0);
 }
 static V visibility_skipped(const World *w,V p,V d,float length,float time,float start,
-                            unsigned ignore,uint32_t within,uint32_t seed,bool *skipped) {
-  float end=endpoint(length);
+                            unsigned ignore,uint32_t within,uint32_t seed,
+                            const Object *star,bool *skipped,float *hit_t) {
+  float end=star ? FLT_MAX : endpoint(length);
   bool clear_shadow=w->glass && !w->dispersion && w->c[BS_CAM_DENOISE_PASSES]>0 && w->c[BS_CAM_HISTORY_COUNT]==0 &&
       w->c[BS_CAM_FIREFLY_LIMIT]>0 && w->c[BS_CAM_PHOTONS]==0 && w->c[BS_CAM_BOUNCES]>=4;
   const bool has_med=w->mediums!=NULL;
@@ -368,12 +369,16 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
   V tau=rgb(1);
   unsigned trans_hits=0;
   for (unsigned k=0;k<32;k++) {
-    Hit h=pt_hit(w,(Ray){p,d},time,(ignore || clear_shadow || w->med_tlas_nulls) ? NearestShadow : Shadow,start,end);
+    Hit h=pt_hit(w,(Ray){p,d},time,(star || ignore || clear_shadow || w->med_tlas_nulls) ? NearestShadow : Shadow,start,end);
     if (!found(h))
-      return has_med ? tau*pt_medium_last_stretch(w,&media,p,d,seg_start,end,time,k,seed) : tau;
+      return star ? rgb(0) : (has_med ? tau*pt_medium_last_stretch(w,&media,p,d,seg_start,end,time,k,seed) : tau);
     if (w->med_tlas_nulls && !pt_is_sphere_hit(w,h.id) && w->objects[h.id].null_med)
       pt_null_medium_shadow_solid(w,p,d,start,end,time,ignore,&h);
     const Object *o=w->objects+h.id;
+    if (star && o==star && !pt_is_sphere_hit(w,h.id)) {
+      if (hit_t) *hit_t=h.t;
+      return has_med ? tau*pt_medium_last_stretch(w,&media,p,d,seg_start,h.t,time,k,seed) : tau;
+    }
     const Material *m=&o->m;
     if (ignore && !m->finish.w && (((unsigned)m->origin.w>>1)&255u)==ignore) {
       // A source inside its own housing still sees every other caster.
@@ -469,16 +474,16 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
     } else return rgb(0);
     start=h.t+hi(0x1p-19f,h.t*0x1p-18f);
     if (start>=end)
-      return has_med ? tau*pt_medium_last_stretch(w,&media,p,d,seg_start,end,time,k,seed) : tau;
+      return star ? rgb(0) : (has_med ? tau*pt_medium_last_stretch(w,&media,p,d,seg_start,end,time,k,seed) : tau);
   }
   return rgb(0);
 }
 V pt_visibility_med(const World *w,V p,V d,float length,float time,float start,
                     unsigned ignore,uint32_t within,uint32_t seed,bool *skipped) {
-  return visibility_skipped(w,p,d,length,time,start,ignore,within,seed,skipped);
+  return visibility_skipped(w,p,d,length,time,start,ignore,within,seed,NULL,skipped,NULL);
 }
 V pt_visibility_from(const World *w,V p,V d,float length,float time,float start,unsigned ignore) {
-  return visibility_skipped(w,p,d,length,time,start,ignore,0u,0u,NULL);
+  return visibility_skipped(w,p,d,length,time,start,ignore,0u,0u,NULL,NULL,NULL);
 }
 static inline Source source(bool panels,const World *w,V p,V lt_p,V lt_n,V u,bool last,bool seed) {
   if (panels) {
@@ -545,11 +550,13 @@ V pt_connect(const World *w,Candidate pick,float scale,float time,unsigned seed,
   Ray r={pick.origin,pick.dir};
   float start=l->fiber ? pt_fiber_exit(w,s,l->m,r,time,pick.distance,Shadow) : 0;
   bool skipped=false;
+  float star_t=pick.distance;
+  v=visibility_skipped(w,pick.origin,pick.dir,pick.distance,time,start,pick.ignore,0u,seed,
+                       pick.star,&skipped,&star_t);
   if (pick.star) {
-    Hit hit=pt_hit(w,r,time,NearestShadow,start,FLT_MAX);
-    if (!found(hit) || w->objects+hit.id!=pick.star) return rgb(0);
-    v=rgb(pt_coronal_T(&pick.star->m,r,hit.t,seed+4));
-  } else v=visibility_skipped(w,pick.origin,pick.dir,pick.distance,time,start,pick.ignore,0u,seed,&skipped);
+    if (peak(v)<=0) return rgb(0);
+    v*=pt_coronal_T(&pick.star->m,r,star_t,seed+4);
+  }
   // A BSDF continuation ray stops on an ignored shadow_group occluder, so NEE owns the full weight.
   if (skipped && peak(v)>0) {
     if (pick.diff_w==pick.mis_w) {

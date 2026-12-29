@@ -175,9 +175,26 @@ __attribute__((noinline)) float cloth_sheer_hit_tau(device const Object &o,devic
 }
 
 float3 visibility_skipped(World scene,device const Object *objects,device const MapBank &bank,float3 p,float3 d,float dist,
-                          float time,float start,uint ignore,bool clear_shadow,thread bool &skipped) {
+                          float time,float start,uint ignore,bool clear_shadow,int star,
+                          thread bool &skipped,thread float &hitDist) {
+    const bool toStar=has_stars && star>=0;
     if (!has_panes && !has_null_medium_tlas && !ignore && !clear_shadow &&
         (!has_hetero_medium || scene.coverage.within==0u)) {
+        if (toStar) {
+            Query test;
+            test.assume_geometry_type(geometry_type::triangle);
+            auto hit=visible_hit(test,ray(p,d,start,INFINITY),scene,2u,time);
+            if (hit.type==intersection_type::none || hit.instance_id!=uint(star)) return float3(0);
+#if SPECIALIZE
+            if (has_spheres && sphere_occluded(scene.spheres,ray(p,d,start,hit.distance),2u,time)) return float3(0);
+#endif
+            hitDist=hit.distance;
+#if !BS_SURFACE_ONLY
+            if (has_hetero_medium && analytic_null_media(bank))
+                return analytic_null_media_tau(scene,objects,bank,p,d,start,hit.distance,time,0u);
+#endif
+            return float3(1);
+        }
         if (occluded(scene,p,d,dist,time,start)) return float3(0);
 #if !BS_SURFACE_ONLY
         if (has_hetero_medium && analytic_null_media(bank))
@@ -188,7 +205,7 @@ float3 visibility_skipped(World scene,device const Object *objects,device const 
     Query test;
     test.assume_geometry_type(geometry_type::triangle);
     float3 tau=1;
-    float end=before_light(dist);
+    float end=toStar ? INFINITY : before_light(dist);
     MediumStack media=medium_empty();
     if (has_hetero_medium && scene.coverage.within>0u) {
         uint box=scene.coverage.within-1u;
@@ -216,7 +233,7 @@ float3 visibility_skipped(World scene,device const Object *objects,device const 
             }
         }
 #endif
-        if (inst==~0u) return tau*last_stretch(scene,objects,bank,media,p,d,segStart,end,time,i);
+        if (inst==~0u) return toStar ? float3(0) : tau*last_stretch(scene,objects,bank,media,p,d,segStart,end,time,i);
 #if !BS_SURFACE_ONLY
         if (has_null_medium_tlas && !isSphere && is_null_medium(bank,objects[inst])) {
             float eps=max(0x1p-19f,hdist*0x1p-18f);
@@ -228,12 +245,16 @@ float3 visibility_skipped(World scene,device const Object *objects,device const 
             }
         }
 #endif
+        if (toStar && !isSphere && inst==uint(star)) {
+            hitDist=hdist;
+            return tau*last_stretch(scene,objects,bank,media,p,d,segStart,hdist,time,i);
+        }
         device const Object &o=objects[inst];
         uchar hitPrio=obj_dielectric_priority(bank,o);
         if (ignore && o.finish.w==0 && ((uint(o.origin.w)>>1u)&255u)==ignore) {
             skipped=true;
             start=past_pane(hdist);
-            if (start>=end) return tau*last_stretch(scene,objects,bank,media,p,d,segStart,end,time,i);
+            if (start>=end) return toStar ? float3(0) : tau*last_stretch(scene,objects,bank,media,p,d,segStart,end,time,i);
             continue;
         }
         if (o.finish.w==-6) {
@@ -350,12 +371,13 @@ float3 visibility_skipped(World scene,device const Object *objects,device const 
             if (peak(tau)<1e-6f) return 0;
         } else return 0;
         start=past_pane(hdist);
-        if (start>=end) return tau*last_stretch(scene,objects,bank,media,p,d,segStart,end,time,i);
+        if (start>=end) return toStar ? float3(0) : tau*last_stretch(scene,objects,bank,media,p,d,segStart,end,time,i);
     }
     return 0;
 }
 float3 visibility(World scene,device const Object *objects,device const MapBank &bank,float3 p,float3 d,float dist,
                   float time,float start=0,uint ignore=0,bool clear_shadow=false) {
     bool skipped=false;
-    return visibility_skipped(scene,objects,bank,p,d,dist,time,start,ignore,clear_shadow,skipped);
+    float hitDist=dist;
+    return visibility_skipped(scene,objects,bank,p,d,dist,time,start,ignore,clear_shadow,-1,skipped,hitDist);
 }

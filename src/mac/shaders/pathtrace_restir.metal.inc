@@ -606,20 +606,12 @@ Response direct_light(World scene,device const Object *objects,device const MapB
     pos=light_origin(m,pos,pick.dir);
     float3 bundle=1;
     float first=fiber_bundle_exit(scene,objects,m,pos,pick.dir,pick.distance,time,2u,bundle);
-    float corona=1;
-    if (pick.star>=0) {
-        Query test;
-        test.assume_geometry_type(geometry_type::triangle);
-        auto hit=visible_hit(test,ray(pos,pick.dir,first,INFINITY),scene,2u,time);
-        if (hit.type==intersection_type::none || hit.instance_id!=uint(pick.star)) return none;
-#if SPECIALIZE
-        if (has_spheres && sphere_occluded(scene.spheres,ray(pos,pick.dir,first,hit.distance),2u,time)) return none;
-#endif
-        corona=photosphere_T(objects[pick.star],cam,pos,pick.dir,hit.distance,airKey+4);
-    }
     bool skipped=false;
-    float3 filter=pick.star>=0 ? float3(1) : visibility_skipped(scene,objects,bank,pos,pick.dir,pick.distance,time,first,pick.ignore,clear_shadows(cam),skipped);
+    float starDist=pick.distance;
+    float3 filter=visibility_skipped(scene,objects,bank,pos,pick.dir,pick.distance,time,first,pick.ignore,
+                                     clear_shadows(cam),has_stars ? pick.star : -1,skipped,starDist);
     if (peak(filter)==0) return none;
+    float corona=(has_stars && pick.star>=0) ? photosphere_T(objects[pick.star],cam,pos,pick.dir,starDist,airKey+4) : 1.f;
     // A BSDF continuation ray stops on an ignored shadow_group occluder, so NEE owns the full weight.
     if (skipped && !pick.alone) {
         if (pick.diff_w>1e-12f) pick.f.diffuse/=pick.diff_w;
