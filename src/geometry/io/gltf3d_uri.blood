@@ -1,0 +1,332 @@
+/// glTF 2.0 URI resolution (RFC 2397 `data:` base64 and percent-decoded relative
+/// paths), multi-buffer binding, image MIME/magic checks, and GLB chunk framing.
+/// Pure and filesystem-free; callers supply external bytes via `GltfFile`.
+namespace bloodshot
+
+priv const GLTF_IMAGE_MAX_BYTES: u64 = 268_435_456
+priv const GLTF_DATA_URI_MAX_BYTES: u64 = 268_435_456
+priv const GLTF_BUFFER_MAX_BYTES: u64 = 536_870_912
+priv const GLB_MAGIC: u32 = 0x46546c67u32
+priv const GLB_CHUNK_JSON: u32 = 0x4e4f534au32
+priv const GLB_CHUNK_BIN: u32 = 0x004e4942u32
+
+/// One caller-supplied external resource (`.bin` buffer or PNG/JPEG image) for
+/// `Geometry3D.gltf_scene_files`. `uri` may be the literal document URI or its
+/// percent-decoded relative path.
+pub struct GltfFile {
+    pub uri: str
+    pub bytes: Vec<u8>
+}
+
+@derive(Copy)
+priv enum GltfBufferRef { Primary, File { index: u64 }, Decoded { index: u64 } }
+
+priv struct GltfBuffers {
+    refs: Vec<GltfBufferRef> = []
+    lengths: Vec<u64> = []
+    decoded: Vec<Vec<u8>> = []
+}
+
+@derive(std.Json)
+priv struct GltfUriEntry { uri: Option<str> }
+@derive(std.Json)
+priv struct GltfUriManifest { buffers: Vec<GltfUriEntry> = [], images: Vec<GltfUriEntry> = [] }
+
+priv fn gltfuri_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn gltfuri_is_data(uri: str) -> bool {
+    uri.len() >= 5
+        && gltfuri_ascii_lower(uri.byte(0)) == 'd'
+        && gltfuri_ascii_lower(uri.byte(1)) == 'a'
+        && gltfuri_ascii_lower(uri.byte(2)) == 't'
+        && gltfuri_ascii_lower(uri.byte(3)) == 'a'
+        && uri.byte(4) == ':'
+}
+
+/// Decodes an RFC 2397 `data:<mediatype>;base64,<payload>` URI with strict
+/// RFC 4648 base64 validation and a pre-decode size ceiling.
+priv fn gltfuri_decode_data(uri: str, max_bytes: u64) -> (str, Vec<u8>) fails { Error } {
+    if !gltfuri_is_data(uri) { fail err(ErrorKind.Io, "glTF: expected data: URI") }
+    let comma = uri.find_from(",", 5) catch {
+        NotFound => fail err(ErrorKind.Io, "glTF: malformed data URI (missing comma)")
+    }
+    let header = uri[5..comma]
+    if header.len() < 7 || header.byte(header.len() - 7) != ';'
+        || !std.text.eq_ignore_ascii_case(header[header.len() - 6..header.len()], "base64") {
+        fail err(ErrorKind.Io, "glTF: data URI must specify ;base64 encoding")
+    }
+    let media = std.text.ascii_lower_str(header[0..header.len() - 7].clone())
+    if media.is_empty() { fail err(ErrorKind.Io, "glTF: data URI missing media type") }
+    let payload = uri[comma + 1..uri.len()]
+    if payload.len() > ((max_bytes + 2) / 3) * 4 {
+        fail err(ErrorKind.Io, "glTF: data URI exceeds size limit")
+    }
+    let decoded = try {
+        std.enc.base64_decode_vec_with(payload, std.enc.Base64.Standard, std.enc.Base64Mode.Strict)?
+    } catch {
+        std.Malformed { .. } => fail err(ErrorKind.Io, "glTF: invalid base64 in data URI")
+    }
+    if decoded.len() > max_bytes { fail err(ErrorKind.Io, "glTF: data URI exceeds size limit") }
+    (media, move decoded)
+}
+
+/// Percent-decodes and validates a relative glTF resource URI, returning a
+/// normalized forward-slash relative path strictly inside the document folder.
+priv fn gltfuri_decode_relative(uri: str) -> str fails { Error } {
+    if uri.is_empty() || uri.starts_with("/") || uri.contains("\\")
+        || uri.contains(":") || uri.contains("?") || uri.contains("#") {
+        fail err(ErrorKind.Io, "glTF: URI must be a plain relative path")
+    }
+    let raw = try { std.enc.percent_decode_bytes(uri)? } catch {
+        std.Malformed { .. } => fail err(ErrorKind.Io, "glTF: invalid percent-encoding in URI")
+    }
+    for b in raw {
+        if b < 0x20u8 || b == 0x7fu8 || b == '\\' || b == ':' {
+            fail err(ErrorKind.Io, "glTF: disallowed character in decoded URI")
+        }
+    }
+    let decoded = try { std.text.from_utf8(raw)? } catch {
+        std.Malformed { .. } => fail err(ErrorKind.Io, "glTF: decoded URI is not valid UTF-8")
+    }
+    if decoded.is_empty() || decoded.starts_with("/") || decoded.ends_with("/")
+        || std.path.has_win_prefix(decoded) {
+        fail err(ErrorKind.Io, "glTF: URI must be a relative file path")
+    }
+    let parts: Vec<str> = []
+    for seg in decoded.split("/") {
+        if seg.is_empty() || seg == ".." {
+            fail err(ErrorKind.Io, "glTF: URI path traversal or empty segment is not allowed")
+        }
+        if seg != "." { parts.push(seg.clone()) }
+    }
+    if parts.is_empty() { fail err(ErrorKind.Io, "glTF: URI must name a relative file") }
+    std.text.join(parts, "/")
+}
+
+priv fn gltfuri_find_file(files: [GltfFile], raw_uri: str, rel: str) -> Option<u64> {
+    for i in 0..files.len() { if files[i].uri == raw_uri { return .Some(i) } }
+    for i in 0..files.len() { if files[i].uri == rel { return .Some(i) } }
+    .None
+}
+
+priv fn gltfuri_single_primary(size: u64) -> GltfBuffers {
+    GltfBuffers { refs: [.Primary], lengths: [size], decoded: [] }
+}
+
+priv fn gltfuri_resolve_buffers(
+    doc: GlbRoot, has_primary: bool, primary_len: u64, files: [GltfFile],
+) -> GltfBuffers fails { Error } {
+    let out = GltfBuffers {}
+    for i in 0..doc.buffers.len() {
+        let b = doc.buffers[i]
+        let size = b.byteLength
+        let .Some(uri) = b.uri else {
+            if i != 0 || !has_primary { fail err(ErrorKind.Io, "glTF: missing buffer URI") }
+            if size > primary_len { fail err(ErrorKind.Io, "glTF: buffer byteLength exceeds BIN chunk") }
+            out.refs.push(.Primary); out.lengths.push(size); continue
+        }
+        if i == 0 && has_primary { fail err(ErrorKind.Io, "glTF: expected one embedded 2.0 buffer") }
+        if gltfuri_is_data(uri) {
+            let (media, decoded) = gltfuri_decode_data(uri, GLTF_DATA_URI_MAX_BYTES)?
+            if media != "application/octet-stream" && media != "application/gltf-buffer" {
+                fail err(ErrorKind.Io, "glTF: unsupported buffer data URI media type '$media'")
+            }
+            if size > decoded.len() { fail err(ErrorKind.Io, "glTF: data URI buffer is shorter than byteLength") }
+            let idx = out.decoded.len()
+            out.decoded.push(move decoded)
+            out.refs.push(.Decoded { index: idx }); out.lengths.push(size)
+        } else {
+            let rel = gltfuri_decode_relative(uri)?
+            let .Some(fi) = gltfuri_find_file(files, uri, rel) else {
+                fail err(ErrorKind.Io, "glTF: missing external buffer '$uri'")
+            }
+            if size > files[fi].bytes.len() {
+                fail err(ErrorKind.Io, "glTF: missing, mismatched or short external buffer")
+            }
+            out.refs.push(.File { index: fi }); out.lengths.push(size)
+        }
+    }
+    out
+}
+
+priv fn gltfuri_buffer_bytes(
+    bufs: GltfBuffers, bin: [u8], files: [GltfFile], index: u64,
+) -> [u8] from { bufs, bin, files } {
+    let size = bufs.lengths[index]
+    match bufs.refs[index] {
+        .Primary => bin[0..size],
+        .File { index: fi } => files[fi].bytes.view_of()[0..size],
+        .Decoded { index: di } => bufs.decoded[di].view_of()[0..size],
+    }
+}
+
+/// Validates glTF 2.0 §3.9.4 / §5.19 image source exclusivity across `images`.
+priv fn gltfuri_validate_images(images: [GlbImage]) fails { Error } {
+    for image in images {
+        let has_bv = image.bufferView.is_some()
+        let has_uri = image.uri.is_some()
+        if has_bv && has_uri { fail err(ErrorKind.Io, "glTF: image cannot specify both uri and bufferView") }
+        if !has_bv && !has_uri { fail err(ErrorKind.Io, "glTF: image must specify either uri or bufferView") }
+        if has_bv && image.mimeType.is_none() { fail err(ErrorKind.Io, "glTF: bufferView image requires mimeType") }
+    }
+}
+
+priv fn gltfuri_sniff_mime(data: [u8]) -> Option<str> {
+    if data.len() < 8 { return .None }
+    if std.bytes.load_u32_le(data, 0) == 0x474e5089u32 && std.bytes.load_u32_le(data, 4) == 0x0a1a0a0du32 {
+        return .Some("image/png")
+    }
+    if data[0] == 255u8 && data[1] == 216u8 && data[2] == 255u8 { return .Some("image/jpeg") }
+    .None
+}
+
+priv fn gltfuri_ext_mime(rel: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(rel)
+    if low.ends_with(".png") { return .Some("image/png") }
+    if low.ends_with(".jpg") || low.ends_with(".jpeg") { return .Some("image/jpeg") }
+    .None
+}
+
+priv fn gltfuri_store_image(data: [u8], expected_mime: str, mut staging: Geometry3D) -> Map3D fails { Error } {
+    if data.len() < 8 || data.len() > GLTF_IMAGE_MAX_BYTES { fail err(ErrorKind.Io, "glTF: invalid image size") }
+    let .Some(actual) = gltfuri_sniff_mime(data) else {
+        fail err(ErrorKind.Io, "glTF: expected PNG or JPEG with matching MIME type")
+    }
+    if actual != expected_mime { fail err(ErrorKind.Io, "glTF: expected PNG or JPEG with matching MIME type") }
+    staging.encoded_image(data)?
+}
+
+priv fn gltfuri_load_image(
+    doc: GlbRoot, bin: [u8], files: [GltfFile], bufs: GltfBuffers,
+    source: u64, mut staging: Geometry3D,
+) -> Map3D fails { Error } {
+    let image = doc.images[source]
+    if image.bufferView is .Some(bv_idx) {
+        if image.uri is .Some(_) { fail err(ErrorKind.Io, "glTF: image cannot specify both uri and bufferView") }
+        let .Some(mime) = image.mimeType else { fail err(ErrorKind.Io, "glTF: bufferView image requires mimeType") }
+        if bv_idx >= doc.bufferViews.len() { fail err(ErrorKind.Io, "glTF: image bufferView out of range") }
+        let v = doc.bufferViews[bv_idx]
+        if v.buffer >= bufs.lengths.len() || v.byteStride != 0
+            || v.byteLength < 8 || v.byteLength > GLTF_IMAGE_MAX_BYTES {
+            fail err(ErrorKind.Io, "glTF: invalid image view")
+        }
+        let buf = gltfuri_buffer_bytes(bufs, bin, files, v.buffer)
+        if v.byteOffset > buf.len() || v.byteLength > buf.len() - v.byteOffset {
+            fail err(ErrorKind.Io, "glTF: invalid image view")
+        }
+        return gltfuri_store_image(buf[v.byteOffset..v.byteOffset + v.byteLength], mime, mut staging)?
+    }
+    let .Some(uri) = image.uri else { fail err(ErrorKind.Io, "glTF: image must specify either uri or bufferView") }
+    if gltfuri_is_data(uri) {
+        let (media, decoded) = gltfuri_decode_data(uri, GLTF_IMAGE_MAX_BYTES)?
+        if media != "image/png" && media != "image/jpeg" {
+            fail err(ErrorKind.Io, "glTF: unsupported image data URI media type '$media'")
+        }
+        if image.mimeType is .Some(declared) && declared != media {
+            fail err(ErrorKind.Io, "glTF: image mimeType does not match data URI media type")
+        }
+        return gltfuri_store_image(decoded.view_of(), media, mut staging)?
+    }
+    let rel = gltfuri_decode_relative(uri)?
+    let .Some(fi) = gltfuri_find_file(files, uri, rel) else {
+        fail err(ErrorKind.Io, "glTF: missing external image '$uri'")
+    }
+    let data = files[fi].bytes.view_of()
+    let expected = if image.mimeType is .Some(declared) {
+        declared.clone()
+    } else if gltfuri_ext_mime(rel) is .Some(from_ext) {
+        from_ext
+    } else if gltfuri_sniff_mime(data) is .Some(from_magic) {
+        from_magic
+    } else {
+        fail err(ErrorKind.Io, "glTF: expected PNG or JPEG with matching MIME type")
+    }
+    gltfuri_store_image(data, expected, mut staging)?
+}
+
+/// Validates GLB 2.0 header and chunk layout (§5.1.2): `JSON` first, optional
+/// `BIN` second, and any number of unknown 4-byte-aligned trailing chunks.
+/// Returns `(json_end, has_bin, bin_start, bin_len)`.
+priv fn gltfuri_parse_glb_chunks(data: [u8]) -> (u64, bool, u64, u64) fails { Error } {
+    if data.len() < 20 || std.bytes.load_u32_le(data, 0) != GLB_MAGIC
+        || std.bytes.load_u32_le(data, 4) != 2u32
+        || std.bytes.load_u32_le(data, 8).to_u64() != data.len()
+        || std.bytes.load_u32_le(data, 16) != GLB_CHUNK_JSON {
+        fail err(ErrorKind.Io, "glTF: invalid GLB 2.0 header")
+    }
+    let json_len = std.bytes.load_u32_le(data, 12).to_u64()
+    if json_len % 4 != 0 || json_len > data.len() - 20 {
+        fail err(ErrorKind.Io, "glTF: invalid GLB JSON chunk size")
+    }
+    let json_end = 20 + json_len
+    let has_bin = false
+    let bin_start = json_end
+    let bin_len = 0u64
+    let cursor = json_end
+    if cursor < data.len() {
+        if data.len() - cursor < 8 { fail err(ErrorKind.Io, "glTF: truncated GLB chunk header") }
+        let c_len = std.bytes.load_u32_le(data, cursor).to_u64()
+        if std.bytes.load_u32_le(data, cursor + 4) == GLB_CHUNK_BIN {
+            if c_len % 4 != 0 || c_len > data.len() - (cursor + 8) {
+                fail err(ErrorKind.Io, "glTF: invalid BIN size")
+            }
+            has_bin = true; bin_start = cursor + 8; bin_len = c_len; cursor = bin_start + c_len
+        }
+    }
+    while cursor < data.len() {
+        if data.len() - cursor < 8 { fail err(ErrorKind.Io, "glTF: truncated trailing GLB chunk header") }
+        let t_len = std.bytes.load_u32_le(data, cursor).to_u64()
+        let t_type = std.bytes.load_u32_le(data, cursor + 4)
+        if t_type == GLB_CHUNK_JSON || t_type == GLB_CHUNK_BIN {
+            fail err(ErrorKind.Io, "glTF: unexpected duplicate or misplaced JSON/BIN chunk")
+        }
+        if t_len % 4 != 0 || t_len > data.len() - (cursor + 8) {
+            fail err(ErrorKind.Io, "glTF: invalid or truncated trailing GLB chunk")
+        }
+        cursor = cursor + 8 + t_len
+    }
+    (json_end, has_bin, bin_start, bin_len)
+}
+
+priv fn gltfuri_push_unique(mut out: Vec<(str, bool)>, rel: str, is_buffer: bool) {
+    for i in 0..out.len() {
+        if out[i].0 == rel {
+            if is_buffer && !out[i].1 { out[i] = (out[i].0.clone(), true) }
+            return
+        }
+    }
+    out.push((rel.clone(), is_buffer))
+}
+
+/// Collects deduplicated, percent-decoded relative URIs from `buffers` and
+/// `images` (skipping `data:` URIs). Each tuple is `(relative_path, is_buffer)`.
+priv fn gltfuri_collect_external(json: [u8]) -> Vec<(str, bool)> fails { Error } {
+    let manifest = try { std.json.decode_bytes<GltfUriManifest>(json)? } catch {
+        std.json.Bad { at, expected, .. } => fail err(ErrorKind.Io, "glTF: invalid JSON at byte $at (expected $expected)")
+    }
+    let out: Vec<(str, bool)> = []
+    for entry in manifest.buffers {
+        if entry.uri is .Some(uri) && !gltfuri_is_data(uri) {
+            gltfuri_push_unique(mut out, gltfuri_decode_relative(uri)?, true)
+        }
+    }
+    for entry in manifest.images {
+        if entry.uri is .Some(uri) && !gltfuri_is_data(uri) {
+            gltfuri_push_unique(mut out, gltfuri_decode_relative(uri)?, false)
+        }
+    }
+    out
+}
+
+/// Place the default scene of a `.gltf` document with caller-supplied external
+/// buffer and image files (plus any inline `data:` URIs). No file or network I/O.
+pub fn Geometry3D.gltf_scene_files(
+    mut g: Geometry3D, json: [u8], files: [GltfFile],
+) -> Vec<GlbInstance3D> fails { Error } {
+    let doc = gltf_json(json)?
+    let bufs = gltfuri_resolve_buffers(doc, false, 0, files)?
+    let empty: [u8; 0] = []
+    gltf_draws(mut g, doc, empty, files, bufs)?
+}

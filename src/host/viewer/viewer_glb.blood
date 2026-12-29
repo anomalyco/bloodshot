@@ -211,40 +211,58 @@ priv fn glb_compute_bounds(g: Geometry3D, instances: [GlbInstance3D]) -> (V3, f3
 }
 
 priv fn external_buffer_uri_allowed(uri: str) -> bool {
-    !uri.contains("..") && !uri.starts_with("/") && !uri.contains("\\")
-        && !uri.contains(":") && !std.path.has_win_prefix(uri)
+    try { let _ = gltfuri_decode_relative(uri)?; true } catch { Error { .. } => false }
+}
+
+priv fn read_confined_gltf_asset(base_dir: str, rel: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let candidate = vc_join(base_dir, rel)
+    let resolved = try { std.path.resolve(candidate)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "glTF: failed to read external asset '$rel'")
+    }
+    if !std.path.is_under_in(std.path.host_flavor(), resolved, base_dir) {
+        fail err(ErrorKind.Io, "glTF: external asset '$rel' escapes document directory")
+    }
+    let raw = try { std.sys.Fs.read_regular_bounded_nofollow(resolved, max_bytes)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "glTF: failed to read external asset '$rel'")
+    }
+    std.bytes.Bytes.into_vec(move raw)
 }
 
 priv fn glb_load_gltf_external(mut g: Geometry3D, path: str, data: [u8]) -> Vec<GlbInstance3D> needs { std.sys.Fs } fails { Error } {
-    let root = try { std.json.decode_bytes<std.json.Value>(data)? } catch {
-        std.json.Bad { at, expected, .. } => fail err(ErrorKind.Io, "glTF: invalid JSON at byte $at (expected $expected)")
+    let refs = gltfuri_collect_external(data)?
+    let files: Vec<GltfFile> = []
+    if refs.len() > 0 {
+        let parent = vj_parent_dir(path)
+        let base_dir = try { std.path.resolve(parent)? } catch {
+            std.sys.IoError { .. } => fail err(ErrorKind.Io, "glTF: failed to resolve base directory '$parent'")
+        }
+        for (rel, is_buffer) in refs {
+            let limit = if is_buffer { GLTF_BUFFER_MAX_BYTES } else { GLTF_IMAGE_MAX_BYTES }
+            let bytes = read_confined_gltf_asset(base_dir, rel, limit)?
+            files.push(GltfFile { uri: rel.clone(), bytes: move bytes })
+        }
     }
-    let uri = match vj_get(root, "buffers") {
-        .Some(std.json.Value.List { items }) => if items.len() > 0 { vj_str(items.get(0), "uri") ?? "" } else { "" }
-        _ => ""
-    }
-    if uri.len == 0 { fail err(ErrorKind.Io, "glTF: missing external buffer URI") }
-    if !external_buffer_uri_allowed(uri) {
-        fail err(ErrorKind.Io, "glTF: only relative sibling .bin buffers are supported")
-    }
-    let bin_path = vc_join(vj_parent_dir(path), uri)
-    let bin = try { std.sys.Fs.read(bin_path)? } catch {
-        std.sys.IoError { .. } => fail err(ErrorKind.Io, "glTF: failed to read buffer '$bin_path'")
-    }
-    g.gltf_scene(data, uri, bin.view_of())?
+    g.gltf_scene_files(data, files.view_of())?
 }
 
-/// Loads a `.glb` or `.gltf` file into an offscreen studio turntable scene.
-priv fn glb_viewer_load(mut gv: GlbViewer, path: str) needs { std.sys.Fs, ui.WindowHost, Host } fails { Error } {
+/// Loads a `.glb` or `.gltf` file (including inline `data:` URIs and
+/// percent-decoded relative buffer/image files confined to the `.gltf`'s
+/// parent directory) and places its default scene into `g`.
+pub fn load_gltf_file(mut g: Geometry3D, path: str) -> Vec<GlbInstance3D> needs { std.sys.Fs } fails { Error } {
     let data = try { std.sys.Fs.read(path)? } catch {
         std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to read GLB '$path'")
     }
-    let g = Geometry3D {}
-    let instances = if vj_ends_ci(path, ".gltf") {
+    if vj_ends_ci(path, ".gltf") {
         glb_load_gltf_external(mut g, path, data.view_of())?
     } else {
         g.glb_scene(data.view_of())?
     }
+}
+
+/// Loads a `.glb` or `.gltf` file into an offscreen studio turntable scene.
+priv fn glb_viewer_load(mut gv: GlbViewer, path: str) needs { std.sys.Fs, ui.WindowHost, Host } fails { Error } {
+    let g = Geometry3D {}
+    let instances = load_gltf_file(mut g, path)?
     let mesh_count = g.spans.len() / 4
     let tri_count = g.indices.len() / 3
     let (center, min_y, radius, hidden) = glb_compute_bounds(g, instances.view_of())
@@ -412,5 +430,72 @@ test "bloodshot.viewer_glb: root-level glTF sibling buffer path stays rooted" {
     } else {
         assert vj_parent_dir("/scene.gltf") == "/"
         assert vc_join(vj_parent_dir("/scene.gltf"), "mesh.bin") == "/mesh.bin"
+    }
+}
+
+test "bloodshot.viewer_glb: loads multi-file and data-URI glTF and rejects traversal and symlink escape" {
+    provide { std.sys.SystemFs } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("viewer-gltf")
+        let root = "target/viewer_gltf_${pid}_${nonce}"
+        let scene_dir = "$root/scene"
+        let tex_dir = "$scene_dir/textures"
+        let outside_dir = "$root/outside"
+        std.sys.Fs.make_dir_all(tex_dir)?
+        std.sys.Fs.make_dir_all(outside_dir)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let bin = std.bytes.Bytes.new()
+        for v in [
+            0.0f32, 0.0, 0.0, 0.0, 0.0,
+            1.0, 0.0, 0.0, 1.0, 0.0,
+            0.0, 1.0, 0.0, 0.0, 1.0,
+        ] { bin.push_u32_le(v.to_bits()) }
+        let bin_vec = std.bytes.Bytes.into_vec(move bin)
+        std.sys.Fs.write("$scene_dir/my mesh.bin", bin_vec)?
+
+        let png_hex = "89504e470d0a1a0a0000000d4948445200000002000000020802000000fdd49a7300000010494441"
+        png_hex.push("54789c63d832f11310314028003d1a08ddffd5400a0000000049454e44ae426082")
+        let png = std.enc.hex_decode_vec(png_hex)?
+        std.sys.Fs.write("$tex_dir/my tex.png", png)?
+        std.sys.Fs.write("$outside_dir/secret.png", png)?
+
+        let head = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":60,\"uri\":\""
+        let mid = "\"}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":60,\"byteStride\":20}],"
+        mid.push("\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},")
+        mid.push("{\"bufferView\":0,\"byteOffset\":12,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"}],")
+        mid.push("\"images\":[{\"uri\":\"")
+        let tail = "\"}],\"textures\":[{\"source\":0}],\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}}],"
+        tail.push("\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],")
+        tail.push("\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1},\"material\":0}]}]}")
+
+        let ok_path = "$scene_dir/model.gltf"
+        std.sys.write_text(ok_path, "${head}my%20mesh.bin${mid}textures/my%20tex.png${tail}")?
+        let g = Geometry3D {}
+        let draws = load_gltf_file(mut g, ok_path)?
+        assert draws.len() == 1 && g.map_count == 1u32 && draws[0].part.material.albedo_map.index == 1u32
+
+        let b64_bin = std.enc.base64_str(bin_vec.view_of(), std.enc.Base64.Standard)
+        let b64_png = std.enc.base64_str(png.view_of(), std.enc.Base64.Standard)
+        let data_path = "$scene_dir/embedded.gltf"
+        std.sys.write_text(data_path, "${head}data:application/octet-stream;base64,${b64_bin}${mid}data:image/png;base64,${b64_png}${tail}")?
+        let gd = Geometry3D {}
+        let d_draws = load_gltf_file(mut gd, data_path)?
+        assert d_draws.len() == 1 && gd.map_count == 1u32
+
+        let trav_path = "$scene_dir/trav.gltf"
+        std.sys.write_text(trav_path, "${head}my%20mesh.bin${mid}../outside/secret.png${tail}")?
+        let gt = Geometry3D {}
+        let trav_rejected = try { let _ = load_gltf_file(mut gt, trav_path)?; false } catch { Error { .. } => true }
+        assert trav_rejected && gt.spans.len() == 0 && gt.map_count == 0u32
+
+        if std.path.host_flavor() != std.path.PathFlavor.Windows {
+            let abs_secret = std.path.resolve("$outside_dir/secret.png")?
+            std.sys.Fs.symlink(abs_secret, "$tex_dir/escape.png")?
+            let sym_path = "$scene_dir/sym.gltf"
+            std.sys.write_text(sym_path, "${head}my%20mesh.bin${mid}textures/escape.png${tail}")?
+            let gs = Geometry3D {}
+            let sym_rejected = try { let _ = load_gltf_file(mut gs, sym_path)?; false } catch { Error { .. } => true }
+            assert sym_rejected && gs.spans.len() == 0 && gs.map_count == 0u32
+        }
     }
 }
