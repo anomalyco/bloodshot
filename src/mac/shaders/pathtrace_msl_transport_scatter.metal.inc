@@ -510,15 +510,19 @@
                 }
             } else if (!((uint(aether.mode.y) & 32u) != 0u && aether.mode.x > 0.5f && int(aether.mode.x + 0.5f) != 2 &&
                          int(aether.mode.x + 0.5f) != 5)) {
-                float3 z=nested(net.c,salt+0x46d2fu,s).xyz;
                 uint fFlags = uint(aether.mode.y);
-                uint fStrata = (fFlags & 64u) != 0u ? 8u : (((fFlags & 2048u) != 0u && !surfDepth) ? 4u : 1u);
-                Response f=fire_incident(scene,objects,bank,cam,hot,cold,embers,origin,v,m,z,time,airKey+43,last,fStrata,aether.excl,uint(aether.gndRad.w),aether.sunRad.w>0.5f);
-                if (!surfDepth) {
-                    result.diffuse+=weight*f.diffuse*(1-water);
-                    result.glossy+=weight*f.gloss*(1-water);
-                } else add_light(result,weight*(1-water)*(f.diffuse+f.gloss),diffuse_part);
-                lg_add(lg,0u,weight*(1-water)*(f.diffuse+f.gloss));
+                float lScale = ((fFlags & 32u) == 0u) ? aether.ext.look4.y : 1.f;
+                if (lScale > 0.f) {
+                    float3 z=nested(net.c,salt+0x46d2fu,s).xyz;
+                    uint fStrata = (fFlags & 64u) != 0u ? 8u : (((fFlags & 2048u) != 0u && !surfDepth) ? 4u : 1u);
+                    Response f=fire_incident(scene,objects,bank,cam,hot,cold,embers,origin,v,m,z,time,airKey+43,last,fStrata,aether.excl,uint(aether.gndRad.w),aether.sunRad.w>0.5f);
+                    if (lScale != 1.f) { f.diffuse *= lScale; f.gloss *= lScale; }
+                    if (!surfDepth) {
+                        result.diffuse+=weight*f.diffuse*(1-water);
+                        result.glossy+=weight*f.gloss*(1-water);
+                    } else add_light(result,weight*(1-water)*(f.diffuse+f.gloss),diffuse_part);
+                    lg_add(lg,0u,weight*(1-water)*(f.diffuse+f.gloss));
+                }
             }
         }
 #endif

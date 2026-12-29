@@ -3,11 +3,11 @@ void thermal_segment(World scene, device const Object *objects, device const Map
                      ThermalGrid r5Ord, texture1d<float,access::sample> r5Lut,
                      constant AetherUni &au, constant Camera &cam, ray r, float end, float time, float u,
                      uint seed, thread float3 &power, thread float3 &radiance,
-                     AeMaps mx, float pitch, thread float4 *volHit = nullptr) {
+                     AeMaps mx, float pitch, thread float4 *volHit = nullptr, bool sceneLight = false) {
     uint pc = has_thermal ? plume_count(bank) : 0u;
     if (pc > 1u) {
         thermal_segment_multi(scene, objects, bank, q, map, soot, sootDir, au, cam, r, end, time, u, seed,
-                              power, radiance, pitch, volHit, mx.lut);
+                              power, radiance, pitch, volHit, mx.lut, sceneLight);
         return;
     }
     if ((uint(au.mode.y)&64u)!=0u) {
@@ -62,6 +62,7 @@ void thermal_segment(World scene, device const Object *objects, device const Map
                 if (keep <= 0.f) continue;
             }
             float4 cell = thermal_at(map, pos, time);
+            if (sceneLight && au.ext.look4.y != 1.f) cell.xyz *= au.ext.look4.y;
             constexpr sampler haze(coord::normalized, address::clamp_to_edge, filter::linear);
             if (cell.w > .0001f) cell.xyz += float3(soot.sample(haze, pos, level(0.f)).xyz);
             if (au.pt0Flux.w > 1.f) cell.xyz *= au.pt0Flux.w;
@@ -103,7 +104,10 @@ void thermal_segment(World scene, device const Object *objects, device const Map
             return; // ray passed cleanly through volume!
         }
         float3 xp = r.origin + r.direction * tHit;
-        if (cell.a > 1e-5f && (uint(au.mode.y) & 32u) == 0u) radiance += power * (cell.rgb * emScale / cell.a);
+        if (cell.a > 1e-5f && (uint(au.mode.y) & 32u) == 0u) {
+            float emGain = (sceneLight && au.ext.look4.y != 1.0f) ? (emScale * au.ext.look4.y) : emScale;
+            radiance += power * (cell.rgb * emGain / cell.a);
+        }
         // Exact unbiased 1st-bounce NEE with HG-Draine Mie phase & ratio-tracking shadows
         float3 s1 = ae_nee_box(map, maj, boxC, boxE, ae_light_from_uni(au), phase, xp, r.direction, time, 0.0f,
                                rng, staticVol, feather, au.excl, exclN);
@@ -480,7 +484,8 @@ void thermal_segment(World scene, device const Object *objects, device const Map
                         light += wStep * l0;
                     } else {
                         float spanInt = (tau < 0.001f) ? ds * (1.0f - 0.5f * tau) : (absorb / cv.a);
-                        light += T * (l0 * absorb + cv.rgb * spanInt);
+                        float3 em = (sceneLight && au.ext.look4.y != 1.0f) ? (cv.rgb * au.ext.look4.y) : cv.rgb;
+                        light += T * (l0 * absorb + em * spanInt);
                     }
                     if (volHit != nullptr && wStep > 1e-4f) {
                         float tMid = tc + ds * (tau > 1e-3f ? (1.0f / tau - tr / max(absorb, 1e-6f)) : (0.5f - tau / 12.0f));

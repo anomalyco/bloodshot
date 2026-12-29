@@ -459,11 +459,31 @@ inline float3 py_planck_raw(float kelvin) {
 // Unit-luminance Hottel-Broughton Planckian chromaticity scaled by (Y / Y_ref)^0.88
 // so cool 1100-1450 K tips drop cleanly into deep crimson -> dark soot while hot
 // 2000-2400 K cores roll naturally to incandescent white-gold under AgX / agx_ocio.
-inline float3 py_planck_flame(float kelvin, float log2YRef) {
+inline float3 py_planck_flame(float kelvin, float log2YRef, float sootAlpha = 0.0f) {
     float4 p = py_planck_sample(kelvin);
     float dLog = min(p.w - log2YRef, 2.0f);
     if (dLog < -28.0f) return float3(0.0f);
-    return p.xyz * exp2(dLog * 0.88f);
+    float3 rgb = p.xyz;
+    if (sootAlpha > 0.0f) {
+        // py_planck_lut already bakes Hottel-Broughton (0.55 / lambda_um)^1.39;
+        // tilt by the delta exponent at Rec.709 dominant wavelengths (nm) and
+        // renormalize Rec.709 luminance around the 555 nm photopic peak.
+        float dAlpha = sootAlpha - 1.39f;
+        const float3 kRatio = float3(555.0f / 611.4f, 555.0f / 549.1f, 555.0f / 464.2f);
+        rgb *= powr(kRatio, float3(dAlpha));
+        float y = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+        if (y > 1e-6f) rgb *= (1.0f / y);
+    }
+    return rgb * exp2(dLog * 0.88f);
+}
+
+// Multiplicative emission-ramp gain for normalized intensity x in [0, 1].
+// Equals 1.0 continuously as (toe, ceil, gamma) -> (0, 1, 1) and 0.0 for x <= toe.
+inline float py_emit_gain(float x, float toe, float hi, float gamma) {
+    if (x <= toe || x <= 1e-5f) return 0.0f;
+    float u = saturate((x - toe) / max(hi - toe, 1e-4f));
+    if (gamma != 1.0f) u = powr(u, gamma);
+    return u / x;
 }
 
 // Thin stoichiometric flame sheet (Nguyen et al. 2002; Pegoraro & Parker 2006),
@@ -507,7 +527,9 @@ inline float4 py_combustion_emit(constant FireBox &s, float4 gasW, float heat, f
     float sootScale = max(0.28f * s.chemistry.y, 0.25f);
     float nascent = (0.30f + 0.70f * saturate(rho * 1.15f + 0.35f * fuel)) * sootDelay;
     float ribbonMod = 1.0f + 0.22f * ws;
-    float flameAbs = (sheet * 1.65f + mantle * 0.68f + core * 2.55f) * nascent * ribbonMod;
+    float coreW = s.ext.look4.z;
+    float coreEmit = (coreW == 1.0f) ? core : (core * coreW);
+    float flameAbs = (sheet * 1.65f + mantle * 0.68f + coreEmit * 2.55f) * nascent * ribbonMod;
     float extraSig = flameAbs * (0.24f * sootScale);
     float kirchhoff = extraSig / (0.24f * (0.35f + 0.65f * sootScale));
 
@@ -519,10 +541,27 @@ inline float4 py_combustion_emit(constant FireBox &s, float4 gasW, float heat, f
     float hSat = saturate(heat * 0.68f);
     float tFlame = saturate(0.04f + 0.46f * hSat + 0.28f * saturate(fuel * 1.15f)
                             + 0.30f * core + 0.18f * sheetEnv * hSat + 0.04f * ws);
-    float kFlame = mix(1150.0f, peakK, tFlame * tFlame * (1.30f - 0.30f * tFlame));
-    float kSoot = mix(1000.0f, min(1580.0f, peakK), saturate((heat - 0.58f) * 1.25f));
-    float3 em = s.power.xyz * (py_planck_flame(kFlame, log2YRef) * (kirchhoff * 5.2f)
-                             + py_planck_flame(kSoot, log2YRef) * (emberSoot * 0.55f));
+    float tCurve = tFlame * tFlame * (1.30f - 0.30f * tFlame);
+    float tSoot = saturate((heat - 0.58f) * 1.25f);
+    float emitToe = s.ext.look2.w, emitCeil = s.ext.look3.x, emitGamma = s.ext.look3.y;
+    if (emitToe != 0.0f || emitCeil != 1.0f || emitGamma != 1.0f) {
+        // Remap in the normalized [1150 K, peakK] curve coordinate so emit_toe in
+        // 0.25..0.40 cleanly trims the cool 1150-1500 K outer sheath while keeping the core.
+        kirchhoff *= py_emit_gain(tCurve, emitToe, emitCeil, emitGamma);
+        emberSoot *= py_emit_gain(min(tSoot, tCurve), emitToe, emitCeil, emitGamma);
+    }
+    float kFlame = mix(1150.0f, peakK, tCurve);
+    float kSoot = mix(1000.0f, min(1580.0f, peakK), tSoot);
+    float sootAlpha = s.ext.look4.w;
+    float3 em = s.power.xyz * (py_planck_flame(kFlame, log2YRef, sootAlpha) * (kirchhoff * 5.2f)
+                             + py_planck_flame(kSoot, log2YRef, sootAlpha) * (emberSoot * 0.55f));
+    float sootMask = s.ext.look3.z;
+    if (sootMask > 0.0f) {
+        // Density-based emissive masking: thick cooler soot pockets quench
+        // overlapping emission while thin or hottest core crevices stay bright.
+        float occ = exp(-3.2f * max(rho, 0.0f) * (1.0f - 0.55f * core));
+        em *= mix(1.0f, occ, sootMask);
+    }
 
     if (chemi > 0.0f) {
         // 1 nm CIE 1931 2-deg -> linear Rec.709 (luminance-preserving gamut compression):

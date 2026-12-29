@@ -511,7 +511,9 @@ Response fire_incident_multi(World scene,device const Object *objects,device con
     for (uint pi=0u;pi<pc;++pi) {
         device const PlumeGpuDesc &pd=pt->slot[pi];
         if ((pd.meta.x & kPlumeFlagEmbers)==0u || pd.meta.z==0u) continue;
+        float lScale=((uint(pd.mode.y)&32u)==0u) ? pd.ext.look4.y : 1.f;
         float power=base[pd.meta.y+pd.meta.z-1u].power.w;
+        if (lScale!=1.f) power*=lScale;
         if (!(power>0.f)) continue;
         float3 bc=pd.activeCenter.w>0.5f ? pd.activeCenter.xyz : pd.center.xyz;
         float3 be=pd.activeCenter.w>0.5f ? pd.activeExtent.xyz : pd.extent.xyz;
@@ -543,7 +545,9 @@ Response fire_incident_multi(World scene,device const Object *objects,device con
         float3 s=float3(uLocal,fract(u.yz+float(j)*float2(.618034f,.414214f)));
         Response f=fire_sample(scene,objects,bank,cam,bank.plumeTex[pi*kPlumeTexPerSlot],cold,
                                base+pd.meta.y,pos,v,m,s,time,seed+17u*j,last,excl,exclCount,false,pd.meta.z);
+        float lScale=((uint(pd.mode.y)&32u)==0u) ? pd.ext.look4.y : 1.f;
         float invPmf=sumW/span;
+        if (lScale!=1.f) invPmf*=lScale;
         sum.diffuse+=f.diffuse*invPmf;
         sum.gloss+=f.gloss*invPmf;
     }

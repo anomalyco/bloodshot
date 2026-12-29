@@ -5,7 +5,7 @@ inline void ae_eval_plume_sample(device const MapBank &bank, device const PlumeG
                                  float3 wp, float3 rd, float time, float keep, float T, float cell2,
                                  float fp, bool primary, AeLut lut, constant float4 *excl, uint exclCount,
                                  thread uint &rng, thread float &sigmaSum, thread float3 &srcSum,
-                                 thread float3 &nAcc) {
+                                 thread float3 &nAcc, bool sceneLight = false) {
     float3 boxC = pd.center.xyz, boxE = pd.extent.xyz;
     float3 uvp = ae_box_uv(boxC, boxE, wp);
     if (any(uvp < 0.f) || any(uvp > 1.f)) return;
@@ -29,6 +29,7 @@ inline void ae_eval_plume_sample(device const MapBank &bank, device const PlumeG
     float emScale = ((sflags & 96u) == 0u && pd.pt0Flux.w > 1.0f) ? pd.pt0Flux.w : 1.0f;
     if (!grid) {
         float4 cv = thermal_at(map, uvp, time);
+        if (sceneLight && pd.ext.look4.y != 1.f) cv.rgb *= pd.ext.look4.y;
         if (cv.a > 1e-4f) cv.rgb += float3(soot.sample(haze, uvp, level(0.f)).rgb);
         cv.rgb *= emScale;
         cv *= keep;
@@ -238,7 +239,8 @@ inline void ae_eval_plume_sample(device const MapBank &bank, device const PlumeG
     if (steamOnly && mode != 3 && mode != 4)
         l0 *= clamp(cv.r, mix(0.76f, 0.58f, saturate((pd.optics.y - 1.6f) / 1.4f)), 1.02f);
     sigmaSum += cv.a;
-    srcSum += cv.a * l0 + (steamOnly ? float3(0.0f) : cv.rgb);
+    float3 em = steamOnly ? float3(0.0f) : ((sceneLight && pd.ext.look4.y != 1.0f) ? (cv.rgb * pd.ext.look4.y) : cv.rgb);
+    srcSum += cv.a * l0 + em;
     nAcc += cv.a * N;
 }
 
@@ -249,7 +251,7 @@ void thermal_segment_multi(World scene, device const Object *objects, device con
                            ThermalGrid map0, ThermalGrid soot0, ThermalGrid sootDir0,
                            constant AetherUni &au, constant Camera &cam, ray r, float end, float time, float u,
                            uint seed, thread float3 &power, thread float3 &radiance,
-                           float pitch, thread float4 *volHit, AeLut lut = {}) {
+                           float pitch, thread float4 *volHit, AeLut lut = {}, bool sceneLight = false) {
     device const PlumeTable *tbl = plume_table(bank);
     uint count = min(tbl->header.x, kPlumeMax);
     float2 chords[16];
@@ -332,7 +334,7 @@ void thermal_segment_multi(World scene, device const Object *objects, device con
                     uint i = ctz(bits);
                     ae_eval_plume_sample(bank, tbl->slot[i], i, wp, r.direction, time, keep, T,
                                          cellSize[i], max(ds, tm * pitch), volHit != nullptr, lut,
-                                         au.excl, exclCount, rng, sigmaSum, srcSum, nAcc);
+                                         au.excl, exclCount, rng, sigmaSum, srcSum, nAcc, sceneLight);
                 }
             }
             priorQ = active ? sigmaSum * segCell : 0.0f;

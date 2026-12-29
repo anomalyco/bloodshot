@@ -263,13 +263,16 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
         }
         sumE += ey; sumT += ey * trL;
     }
-    if (!steamOnly && (s.power.x + s.power.y + s.power.z) > 1e-4f) {
+    float fsScale = au.ext.look3.w;
+    if (!steamOnly && fsScale > 0.0f && (s.power.x + s.power.y + s.power.z) > 1e-4f) {
         uint3 sz = uint3(s.grid.xyz) / 4u;
         uint3 tiles = (sz + 5u) / 6u;
         uint begin = sz.x * sz.y * sz.z;
         bool comb = (uint(au.mode.y) & 2048u) != 0u;
         float soft2 = comb ? max(cell * cell * 6.0f, 0.0012f * maxD * maxD)
                            : max(cell * cell * 18.0f, 0.004f * maxD * maxD);
+        float fsTight = au.ext.look4.x;
+        float coalCapEff = (fsTight == 1.0f) ? coalCap : min(coalCap / fsTight, 120.0f);
         // CoalLight.power is radiant intensity (integral of emission dV, W/sr);
         // the single 1/(4*pi) isotropic phase factor is applied to hotS/fwdL below.
         uint nTiles = tiles.x * tiles.y * tiles.z;
@@ -280,12 +283,15 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
             float d2 = dot(dl, dl);
             float invD2 = 1.0f / (d2 + src.center.w + soft2);
             float3 e = src.power.xyz * (w0 * invD2);
+            if (fsScale != 1.0f) e *= fsScale;
             float ey = dot(e, luma);
             // Prune negligible tiles before cone-marching (ey bounds both direct and fwdL since wSub <= w0).
             if (ey <= max(1e-6f, 2e-4f * (sumT + dot(fwdL, luma)))) continue;
             float dist = sqrt(max(d2, 1e-6f));
             float3 ld = dl / dist;
-            float tauC = ae_cone_tau(dMip, s, p, ld, dist, coalCap, blockSolid);
+            float tauC = ae_cone_tau(dMip, s, p, ld, dist, coalCapEff, blockSolid);
+            // Preserve ae_cone_tau's exact 128.0 solid-obstacle sentinel when fsTight < 1.
+            if (fsTight != 1.0f && tauC != 128.0f) tauC *= fsTight;
             float trC = (tauC < 18.0f) ? exp(-tauC) : 0.0f;
             hotL += e * trC; L1 += ld * (ey * trC);
             if (mode == 2 && tauC < 64.0f) {
@@ -297,7 +303,8 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
                 float3 trSub = max(exp(-tauC * k0) - trC, float3(0.0f)) * (comb ? 0.50f : 0.22f)
                              + max(exp(-tauC * k1) - trC, float3(0.0f)) * (comb ? 0.12f : 0.06f);
                 float3 wSub = comb ? (w0 * (0.32f + 0.68f * w0)) : (w0 * w0);
-                fwdL += src.power.xyz * (wSub * trSub * invD2);
+                float subGain = (fsScale == 1.0f) ? invD2 : (invD2 * fsScale);
+                fwdL += src.power.xyz * (wSub * trSub * subGain);
             }
             sumE += ey; sumT += ey * trC;
         }

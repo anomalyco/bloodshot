@@ -245,14 +245,14 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
             } else if (!depth || pdf==0) {
                 if (has_thermal && plume_count(bank) > 1u)
                     thermal_segment_multi(scene,objects,bank,q,hot,soot,sootDir,aether,cam,r,end,time,u,vseed,
-                                          weight,volume,pitch,(!depth && !i) ? volHit : nullptr,mx.lut);
+                                          weight,volume,pitch,(!depth && !i) ? volHit : nullptr,mx.lut,depth>0u);
                 else
                     thermal_segment(scene,objects,bank,q,hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,cam,r,end,time,u,vseed,
-                                    weight,volume,mx,pitch,(!depth && !i) ? volHit : nullptr);
+                                    weight,volume,mx,pitch,(!depth && !i) ? volHit : nullptr,depth>0u);
             } else if (any(mirrorShare>0)) {
                 float3 reflected=0;
                 thermal_segment(scene,objects,bank,q,hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,cam,r,end,time,u,vseed,
-                                weight,reflected,mx,pitch);
+                                weight,reflected,mx,pitch,nullptr,true);
                 volume+=mirrorShare*reflected;
             } else weight*=thermal_shadow_all(bank,hot,cam,r.origin,r.direction,end,time,u);
             if (preVol > 1.e-8f) { float postVol = lum(weight); if (postVol < preVol) *volTr *= saturate(postVol / preVol); }

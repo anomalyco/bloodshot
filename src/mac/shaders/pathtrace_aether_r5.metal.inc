@@ -102,16 +102,23 @@ kernel void ae_r5_init(constant FireBox &s [[buffer(0)]], constant AetherUni &au
         float gain = (area < 0.0f) ? (beam / (d2 + soft)) : (area * beam / (d2 + soft));
         pE += q.flux.xyz * (gain * exp(-ae_cone_tau(dMip, s, wp, ldir, dist)) * w0);
     }
-    if ((uint(au.mode.y) & 32u) == 0u && (s.power.x + s.power.y + s.power.z) > 1e-4f) {
+    float fsScale = au.ext.look3.w;
+    if ((uint(au.mode.y) & 32u) == 0u && fsScale > 0.0f && (s.power.x + s.power.y + s.power.z) > 1e-4f) {
         uint3 sz = uint3(s.grid.xyz) / 4u, tiles = (sz + 5u) / 6u;
         uint begin = sz.x * sz.y * sz.z;
         float soft2 = max(cell * cell * 18.0f, 0.004f * maxD * maxD);
+        float fsTight = au.ext.look4.x;
+        float coalCap = (fsTight == 1.0f) ? 56.0f : min(56.0f / fsTight, 120.0f);
         for (uint j = 0; j < tiles.x * tiles.y * tiles.z; j++) {
             CoalLight src = lights[begin + j];
             if (src.power.w < 1e-5f) continue;
             float3 dl = src.center.xyz - wp;
             float d2 = dot(dl, dl), dist = sqrt(max(d2, 1e-6f));
-            pE += src.power.xyz * (w0 * exp(-ae_cone_tau(dMip, s, wp, dl / dist, dist)) / (d2 + src.center.w + soft2));
+            float tauC = ae_cone_tau(dMip, s, wp, dl / dist, dist, coalCap);
+            if (fsTight != 1.0f) tauC *= fsTight;
+            float trC = exp(-tauC);
+            if (fsScale != 1.0f) trC *= fsScale;
+            pE += src.power.xyz * (w0 * trC / (d2 + src.center.w + soft2));
         }
     }
     sigL.write(half4(half(min(sig, 60000.0f)), half(trS), 0.0h, 1.0h), i);
