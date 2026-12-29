@@ -1,0 +1,556 @@
+/// Opt-in static and deforming kinematic triangle-mesh colliders, conservative
+/// CCD (point-triangle and edge-edge), closing-jaw pinch yielding, and exact
+/// initial-overlap untangling for `AvbdWorld`.
+///
+/// Reuses `src/sim/contact/{bvh,ccd,predicates,untangle,mesh_collider}.blood`
+/// and `contact.blood`'s coupled ALM normal + Coulomb-cone friction helpers.
+/// When `w.mesh_colliders` is empty, every solver hook is an immediate no-op
+/// with zero heap allocations and 100% bit-identical output.
+///
+/// All quantities use SI units in right-handed Y-up space (m, kg, s, N).
+namespace bloodshot
+
+priv const AVBDMC_MAX_FRICTION: f32 = 2.0
+priv const AVBDMC_MAX_MARGIN: f32 = 1.0
+priv const AVBDMC_PINCH_COS: f64 = 0.5
+priv const AVBDMC_PINCH_K_MULT: f64 = 4.0
+priv const AVBDMC_PINCH_K_CAP: f64 = 1.0e4
+priv const AVBDMC_MIN_SAFE_SEP: f64 = 1.0e-5
+priv const AVBDMC_BARY_INT: f64 = 0.999
+priv const AVBDMC_NORM_EPS: f64 = 1.0e-12
+priv const AVBDMC_FEAT_RESERVE_CAP: u64 = 4096
+
+/// Normal and inside/outside sign convention for an `AvbdWorld` mesh collider.
+@derive(Copy, Eq)
+pub enum AvbdMeshSide {
+    /// Closed outward-oriented mesh using angle-weighted pseudonormals.
+    Closed,
+    /// Oriented open shell (negative signed distance behind the oriented normal).
+    OneSided,
+    /// Unoriented open sheet (repels cloth from its approach side).
+    TwoSided,
+}
+
+/// Declarative descriptor for a static or deforming kinematic triangle-mesh
+/// collider in `AvbdWorld` (12 bytes, `Copy`).
+@derive(Copy)
+pub struct AvbdMeshColliderSpec {
+    /// Coulomb friction coefficient (sanitized to `[0, 2]`).
+    pub friction: f32 = 0.4
+    /// Extra outward surface offset in metres (sanitized to `[0, 1]`).
+    pub margin: f32 = 0.0
+    /// Surface orientation and inside/outside sign policy.
+    pub side: AvbdMeshSide = .Closed
+}
+
+/// Persistent kinematic triangle-mesh collider slot on `AvbdWorld`.
+priv struct AvbdMeshCollider {
+    priv col: MeshCollider
+    priv spec: AvbdMeshColliderSpec
+    priv moving: bool
+}
+
+/// Linearized end-of-substep contact plane (64 bytes, `Copy`).
+@derive(Copy)
+priv struct AvbdMeshPlane {
+    priv point: space3d.Vec3
+    priv normal: space3d.Vec3
+    priv offset: f64
+    priv active: bool
+}
+
+/// Barycentric cloth-edge or cloth-triangle feature contact against a mesh
+/// collider (56 bytes, `Copy`). Edge contacts store `c = b` and `bc = 0.0`.
+@derive(Copy)
+priv struct AvbdMeshFeat {
+    priv a: u32
+    priv b: u32
+    priv c: u32
+    priv mi: u32
+    priv ba: f64
+    priv bb: f64
+    priv bc: f64
+    priv offset: f64
+    priv mu: f64
+}
+
+/// Reusable per-substep scratch for mesh colliders (empty when unused; 0 warm allocs).
+priv struct AvbdMeshScratch {
+    priv query: MeshColScratch = MeshColScratch { node_stack: [], pair_stack: [], hits: [] }
+    priv update_buf: Vec<space3d.Vec3> = []
+    priv col_disp: Vec<f64> = []
+    priv planes: Vec<AvbdMeshPlane> = []
+    priv plane_vels: Vec<space3d.Vec3> = []
+    priv prev_pen_n: Vec<space3d.Vec3> = []
+    priv prev_pen_v: Vec<space3d.Vec3> = []
+    priv vert_pinched: Vec<bool> = []
+    priv pinch_k_cap: Vec<f64> = []
+    priv pinch_vel: Vec<space3d.Vec3> = []
+    priv pinch_speed_cap: Vec<f64> = []
+    priv pinch_buf: Vec<PinchContact> = []
+    priv feats: Vec<AvbdMeshFeat> = []
+    priv feat_planes: Vec<AvbdMeshPlane> = []
+    priv feat_vels: Vec<space3d.Vec3> = []
+    priv feat_duals: Vec<AvbdSolidDual> = []
+    priv feat_keys: Vec<u64> = []
+    priv fc_offsets: Vec<u32> = []
+    priv fc_cursor: Vec<u32> = []
+    priv fc_items: Vec<AvbdInc> = []
+}
+
+@inline
+priv fn avbdmc_empty_plane() -> AvbdMeshPlane {
+    AvbdMeshPlane { point: f64vec_zero(), normal: f64vec_zero(), offset: 0.0, active: false }
+}
+
+@inline
+priv fn avbdmc_sanitize_spec(spec: AvbdMeshColliderSpec) -> AvbdMeshColliderSpec {
+    let f = if std.f32.is_finite(spec.friction) { clamp_f32(spec.friction, 0.0, AVBDMC_MAX_FRICTION) } else { 0.4 }
+    let m = if std.f32.is_finite(spec.margin) { clamp_f32(spec.margin, 0.0, AVBDMC_MAX_MARGIN) } else { 0.0 }
+    AvbdMeshColliderSpec { friction: f, margin: m, side: spec.side }
+}
+
+@inline
+priv fn avbdmc_spec_valid(spec: AvbdMeshColliderSpec) -> bool {
+    std.f32.is_finite(spec.friction) && spec.friction >= 0.0 && spec.friction <= AVBDMC_MAX_FRICTION
+        && std.f32.is_finite(spec.margin) && spec.margin >= 0.0 && spec.margin <= AVBDMC_MAX_MARGIN
+}
+
+@inline
+priv fn avbdmc_to_col_side(side: AvbdMeshSide) -> MeshColSide {
+    match side { .Closed => .ClosedSigned, .OneSided => .OneSided, .TwoSided => .TwoSided }
+}
+
+@inline
+priv fn avbdmc_side_tag(side: AvbdMeshSide) -> u8 {
+    match side { .Closed => 0u8, .OneSided => 1u8, .TwoSided => 2u8 }
+}
+
+@inline
+priv fn avbdmc_side_from_tag(tag: u8) -> Option<AvbdMeshSide> {
+    if tag == 0u8 { .Some(.Closed) }
+    else if tag == 1u8 { .Some(.OneSided) }
+    else if tag == 2u8 { .Some(.TwoSided) }
+    else { .None }
+}
+
+@inline
+priv fn avbdmc_feat_key(mi: u64, kind: u64, elem: u64) -> u64 {
+    (mi << 36) | ((kind & 0xFu64) << 32) | (elem & 0xFFFF_FFFFu64)
+}
+
+@inline
+priv fn avbdmc_reserve_empty<T>(mut v: Vec<T>, cap: u64) {
+    v.clear()
+    if cap > 0 { v.reserve(cap) }
+}
+
+/// Pre-size reusable mesh-collider scratch buffers when colliders or cloth change.
+priv fn avbdmc_reserve_scratch(mut w: AvbdWorld) {
+    let nm = w.mesh_colliders.len()
+    if nm == 0 { return }
+    let (max_nv, max_nt, max_nodes) = (0u64, 0u64, 0u64)
+    for mi in 0..nm {
+        let c = w.mesh_colliders[mi].col
+        max_nv = std.num.max<u64>(max_nv, c.curr_pos.len())
+        max_nt = std.num.max<u64>(max_nt, c.tris.len())
+        max_nodes = std.num.max<u64>(max_nodes, c.bvh.nodes.len())
+    }
+    let np = w.pos.len()
+    let slots = np * nm
+    let fcap = std.num.min<u64>((w.edges.len() + w.tris.len()) * nm, AVBDMC_FEAT_RESERVE_CAP)
+    avbdmc_reserve_empty(mut w.scratch.mesh.query.node_stack, std.num.max<u64>(max_nodes, 64))
+    avbdmc_reserve_empty(mut w.scratch.mesh.query.hits, std.num.max<u64>(max_nt, 64))
+    avbdmc_reserve_empty(mut w.scratch.mesh.update_buf, max_nv)
+    avbdmc_reserve_empty(mut w.scratch.mesh.col_disp, nm)
+    avbdmc_reserve_empty(mut w.scratch.mesh.planes, slots)
+    avbdmc_reserve_empty(mut w.scratch.mesh.plane_vels, slots)
+    avbdmc_reserve_empty(mut w.scratch.mesh.prev_pen_n, np)
+    avbdmc_reserve_empty(mut w.scratch.mesh.prev_pen_v, np)
+    avbdmc_reserve_empty(mut w.scratch.mesh.vert_pinched, np)
+    avbdmc_reserve_empty(mut w.scratch.mesh.pinch_k_cap, np)
+    avbdmc_reserve_empty(mut w.scratch.mesh.pinch_vel, np)
+    avbdmc_reserve_empty(mut w.scratch.mesh.pinch_speed_cap, np)
+    avbdmc_reserve_empty(mut w.scratch.mesh.pinch_buf, w.colliders.len() + nm)
+    avbdmc_reserve_empty(mut w.scratch.mesh.feats, fcap)
+    avbdmc_reserve_empty(mut w.scratch.mesh.feat_planes, fcap)
+    avbdmc_reserve_empty(mut w.scratch.mesh.feat_vels, fcap)
+    avbdmc_reserve_empty(mut w.scratch.mesh.feat_duals, fcap)
+    avbdmc_reserve_empty(mut w.scratch.mesh.feat_keys, fcap)
+    avbdmc_reserve_empty(mut w.scratch.mesh.fc_offsets, np + 1)
+    avbdmc_reserve_empty(mut w.scratch.mesh.fc_cursor, np)
+    avbdmc_reserve_empty(mut w.scratch.mesh.fc_items, fcap * 3)
+    if w.mesh_feat_duals.len() < fcap { w.mesh_feat_duals.reserve(fcap - w.mesh_feat_duals.len()) }
+}
+
+/// Append a static or deforming kinematic triangle-mesh collider and return its
+/// slot ID. For `AvbdMeshSide.Closed`, pass a welded, outward-oriented closed
+/// mesh so shared-edge and vertex pseudonormals are exact; vertices are never
+/// welded internally so `set_mesh_collider` matches `mesh.positions` 1-to-1.
+pub fn AvbdWorld.push_mesh_collider(
+    mut w: AvbdWorld, mesh: Mesh3D, spec: AvbdMeshColliderSpec,
+) -> u32 fails { Error } {
+    let nv = mesh.positions.len()
+    let ni = mesh.indices.len()
+    if nv < 3 || nv > AVBD_STATE_MAX_ITEMS {
+        fail err(ErrorKind.InvalidInput, "avbd mesh collider: expected at least 3 vertices")
+    }
+    if ni == 0 || ni % 3 != 0 || ni / 3 > AVBD_STATE_MAX_ITEMS {
+        fail err(ErrorKind.InvalidInput, "avbd mesh collider: index count must be a non-zero multiple of 3")
+    }
+    let pos = Vec.with_capacity<space3d.Vec3>(nv)
+    for i in 0..nv {
+        let p = mesh.positions[i]
+        if !vector_finite(p) {
+            fail err(ErrorKind.InvalidInput, "avbd mesh collider: non-finite vertex position")
+        }
+        pos.push(f64vec_from_v3(p))
+    }
+    let nt = ni / 3
+    let tris = Vec.with_capacity<ContactTri>(nt)
+    for ti in 0..nt {
+        let t = ContactTri { a: mesh.indices[ti * 3], b: mesh.indices[ti * 3 + 1], c: mesh.indices[ti * 3 + 2] }
+        if !meshcol_tri_valid(t, nv) {
+            fail err(ErrorKind.InvalidInput, "avbd mesh collider: invalid or degenerate triangle index")
+        }
+        tris.push(t)
+    }
+    let clean = avbdmc_sanitize_spec(spec)
+    let col = meshcol_build(pos.view_of(), tris.view_of(), avbdmc_to_col_side(clean.side), clean.margin.to_f64())
+    let old_nm = w.mesh_colliders.len()
+    let slot = old_nm.to_u32()
+    w.mesh_colliders.push(AvbdMeshCollider { col: move col, spec: clean, moving: false })
+    let new_nm = old_nm + 1
+    let np = w.pos.len()
+    if np > 0 {
+        let next = Vec.filled<AvbdSolidDual>(np * new_nm, empty_solid_dual())
+        for i in 0..np {
+            for mi in 0..old_nm { next[i * new_nm + mi] = w.mesh_duals[i * old_nm + mi] }
+        }
+        w.mesh_duals = move next
+    }
+    avbdmc_reserve_scratch(mut w)
+    slot
+}
+
+/// Set the target vertex positions for mesh collider `id` on the next
+/// `AvbdWorld.step(dt)`, interpolating linearly across substeps with surface
+/// velocity `(curr - prev) / dt`. Returns `false` and leaves state untouched on
+/// an invalid `id`, length mismatch, or non-finite coordinate. Zero heap
+/// allocations once the collider is registered.
+pub fn AvbdWorld.set_mesh_collider(mut w: AvbdWorld, id: u32, positions: [V3]) -> bool {
+    let idx = id.to_u64()
+    if idx >= w.mesh_colliders.len() { return false }
+    let nv = w.mesh_colliders[idx].col.curr_pos.len()
+    if positions.len() != nv { return false }
+    for i in 0..nv {
+        if !vector_finite(positions[i]) { return false }
+    }
+    let buf = std.mem.replace(mut w.scratch.mesh.update_buf, [])
+    buf.clear()
+    for i in 0..nv { buf.push(f64vec_from_v3(positions[i])) }
+    let margin = w.mesh_colliders[idx].spec.margin.to_f64()
+    let ok = meshcol_update(mut w.mesh_colliders[idx].col, buf.view_of(), margin)
+    w.scratch.mesh.update_buf = move buf
+    if ok { w.mesh_colliders[idx].moving = true }
+    ok
+}
+
+/// Count exact `triangles_cross_sos` crossings across cloth-vs-mesh-collider
+/// pairs and non-adjacent cloth-vs-cloth triangle pairs.
+priv fn avbdmc_count_crossings(w: AvbdWorld, cloth_tris: [ContactTri], mut tsc: TangleScratch) -> u64 {
+    let total: u64 = 0
+    let np = w.pos.len()
+    if cloth_tris.len() >= 2 {
+        tangle_scratch_reset_bvh(mut tsc)
+        tangle_sync_bvh(mut tsc.bvh_a, w.pos.view_of(), cloth_tris)
+        bvh_query_self_tris(tsc.bvh_a, cloth_tris, mut tsc.stack, mut tsc.pairs)
+        for i in 0..tsc.pairs.len() {
+            let pr = tsc.pairs[i]
+            if triangles_cross_sos(w.pos.view_of(), cloth_tris[pr.a.to_u64()], cloth_tris[pr.b.to_u64()]) {
+                total += 1
+            }
+        }
+    }
+    if w.mesh_colliders.is_empty() { return total }
+    let combined: Vec<space3d.Vec3> = []
+    let off = np.to_u32()
+    for mi in 0..w.mesh_colliders.len() {
+        let col = w.mesh_colliders[mi].col
+        tangle_scratch_reset_bvh(mut tsc)
+        tangle_sync_bvh(mut tsc.bvh_a, w.pos.view_of(), cloth_tris)
+        tangle_sync_bvh(mut tsc.bvh_b, col.curr_pos.view_of(), col.tris.view_of())
+        bvh_query_pair(tsc.bvh_a, tsc.bvh_b, mut tsc.stack, mut tsc.pairs)
+        if tsc.pairs.is_empty() { continue }
+        combined.clear()
+        combined.reserve(np + col.curr_pos.len())
+        for i in 0..np { combined.push(w.pos[i]) }
+        for i in 0..col.curr_pos.len() { combined.push(col.curr_pos[i]) }
+        for i in 0..tsc.pairs.len() {
+            let pr = tsc.pairs[i]
+            let tb = col.tris[pr.b.to_u64()]
+            let shifted = ContactTri { a: tb.a + off, b: tb.b + off, c: tb.c + off }
+            if triangles_cross_sos(combined.view_of(), cloth_tris[pr.a.to_u64()], shifted) { total += 1 }
+        }
+    }
+    total
+}
+
+/// Resolve initial cloth-vs-mesh-collider and cloth-self intersections using
+/// exact SoS contour extraction and GIA untangling (colliders and pinned
+/// vertices stay fixed). Returns the remaining exact `triangles_cross_sos`
+/// crossing count (saturated to `u32`).
+pub fn AvbdWorld.untangle(mut w: AvbdWorld, max_iters: u32) -> u32 {
+    let (np, nt) = (w.pos.len(), w.tris.len())
+    if np == 0 || nt == 0 { return 0u32 }
+    let cloth_tris = Vec.with_capacity<ContactTri>(nt)
+    for i in 0..nt {
+        let t = w.tris[i]
+        cloth_tris.push(ContactTri { a: t.a, b: t.b, c: t.c })
+    }
+    let tsc = tangle_scratch_new()
+    if max_iters > 0u32 {
+        let cloth_im = Vec.with_capacity<f64>(np)
+        let max_r: f64 = 0.0
+        for i in 0..np {
+            let m = w.mass[i]
+            cloth_im.push(if m > 0.0 && std.f64.is_finite(m) { 1.0 / m } else { 0.0 })
+            if w.radius[i] > max_r { max_r = w.radius[i] }
+        }
+        let max_edge: f64 = 0.0
+        for i in 0..w.edges.len() {
+            if w.edges[i].rest_len > max_edge { max_edge = w.edges[i].rest_len }
+        }
+        let max_step = std.f64.max(0.05, 2.0 * max_edge)
+        let before = w.pos.clone()
+        let pos = std.mem.replace(mut w.pos, [])
+        for mi in 0..w.mesh_colliders.len() {
+            let col_pos = w.mesh_colliders[mi].col.curr_pos.clone()
+            let col_im = Vec.filled<f64>(col_pos.len(), 0.0)
+            let cl = std.f64.max(2.0 * max_r + w.mesh_colliders[mi].spec.margin.to_f64() + 1.0e-3, 2.0e-3)
+            let cfg = tangle_config(max_iters, cl, max_step)
+            tangle_scratch_reset_bvh(mut tsc)
+            let _ = tangle_resolve_pair(
+                mut pos, cloth_im.view_of(), cloth_tris.view_of(),
+                mut col_pos, col_im.view_of(), w.mesh_colliders[mi].col.tris.view_of(),
+                cfg, mut tsc,
+            )
+        }
+        if nt >= 2 {
+            let self_cfg = tangle_config(max_iters, std.f64.max(2.0 * max_r + 1.0e-3, 2.0e-3), max_step)
+            tangle_scratch_reset_bvh(mut tsc)
+            let _ = tangle_resolve_self(mut pos, cloth_im.view_of(), cloth_tris.view_of(), self_cfg, mut tsc)
+        }
+        w.pos = move pos
+        for i in 0..np {
+            let (a, b) = (before[i], w.pos[i])
+            if a.x != b.x || a.y != b.y || a.z != b.z { reset_bdf2_vertex(mut w, i) }
+        }
+    }
+    let rem = avbdmc_count_crossings(w, cloth_tris.view_of(), mut tsc)
+    if rem > std.u32.MAX.to_u64() { std.u32.MAX } else { rem.to_u32() }
+}
+
+@inline
+priv fn avbdmc_count_active_vertex(w: AvbdWorld, sc: AvbdScratch, i: u64) -> u32 {
+    let nm = w.mesh_colliders.len()
+    let (cnt, pi) = (0u32, w.pos[i])
+    for mi in 0..nm {
+        let slot = i * nm + mi
+        let pl = sc.mesh.planes[slot]
+        if !pl.active { continue }
+        let d = w.mesh_duals[slot]
+        if d.k_n * (pi.sub(pl.point).dot(pl.normal) - pl.offset) + d.lam_n < 0.0 { cnt += 1u32 }
+    }
+    for k in sc.mesh.fc_offsets[i].to_u64()..sc.mesh.fc_offsets[i + 1].to_u64() {
+        let fi = sc.mesh.fc_items[k].elem.to_u64()
+        let f = sc.mesh.feats[fi]; let pl = sc.mesh.feat_planes[fi]; let d = sc.mesh.feat_duals[fi]
+        let p = w.pos[f.a.to_u64()].scaled(f.ba).add(w.pos[f.b.to_u64()].scaled(f.bb)).add(w.pos[f.c.to_u64()].scaled(f.bc))
+        if d.k_n * (p.sub(pl.point).dot(pl.normal) - f.offset) + d.lam_n < 0.0 { cnt += 1u32 }
+    }
+    cnt
+}
+
+priv fn avbdmc_accum_vertex(
+    w: AvbdWorld, sc: AvbdScratch, i: u64, h: f64, mut grad: space3d.Vec3, mut hess: Sym3d,
+) -> u32 {
+    let nm = w.mesh_colliders.len()
+    let (hits, pi, pp, pf) = (0u32, w.pos[i], sc.prev[i], w.friction[i])
+    for mi in 0..nm {
+        let slot = i * nm + mi
+        let pl = sc.mesh.planes[slot]
+        if !pl.active { continue }
+        let cn = pi.sub(pl.point).dot(pl.normal) - pl.offset
+        let dual = w.mesh_duals[slot]
+        if !(dual.k_n * cn + dual.lam_n < 0.0) { continue }
+        let dx_rel = f64vec_add_scaled(pi.sub(pp), sc.mesh.plane_vels[slot], -h)
+        let mu = std.f64.sqrt(w.mesh_colliders[mi].spec.friction.to_f64() * pf)
+        if accum_coulomb_dual(dual, cn, pl.normal, dx_rel, 1.0, mu, mu, mut grad, mut hess) { hits += 1u32 }
+    }
+    for k in sc.mesh.fc_offsets[i].to_u64()..sc.mesh.fc_offsets[i + 1].to_u64() {
+        let inc = sc.mesh.fc_items[k]; let fi = inc.elem.to_u64()
+        let f = sc.mesh.feats[fi]; let pl = sc.mesh.feat_planes[fi]; let dual = sc.mesh.feat_duals[fi]
+        let bw = if inc.slot == 0u32 { f.ba } else if inc.slot == 1u32 { f.bb } else { f.bc }
+        if !(bw > 1.0e-6) { continue }
+        let (ia, ib, ic) = (f.a.to_u64(), f.b.to_u64(), f.c.to_u64())
+        let p = w.pos[ia].scaled(f.ba).add(w.pos[ib].scaled(f.bb)).add(w.pos[ic].scaled(f.bc))
+        let cn = p.sub(pl.point).dot(pl.normal) - f.offset
+        if !(dual.k_n * cn + dual.lam_n < 0.0) { continue }
+        let p0 = sc.prev[ia].scaled(f.ba).add(sc.prev[ib].scaled(f.bb)).add(sc.prev[ic].scaled(f.bc))
+        let dx_rel = f64vec_add_scaled(p.sub(p0), sc.mesh.feat_vels[fi], -h)
+        if accum_coulomb_dual(dual, cn, pl.normal, dx_rel, bw, f.mu, f.mu, mut grad, mut hess) { hits += 1u32 }
+    }
+    hits
+}
+
+priv fn avbdmc_update_duals(mut w: AvbdWorld, mut sc: AvbdScratch, h: f64, beta: f64) -> u32 {
+    let (nm, nc, active) = (w.mesh_colliders.len(), sc.frames.len(), 0u32)
+    for i in 0..w.pos.len() {
+        if !(w.mass[i] > 0.0) { continue }
+        let (pi, pp, pf, pinched) = (w.pos[i], sc.prev[i], w.friction[i], sc.mesh.vert_pinched[i])
+        if pinched {
+            let kc = sc.mesh.pinch_k_cap[i]
+            let soft = AvbdSolidDual { k_n: kc, lam_n: 0.0, k_t: 0.5 * kc, lam_t: f64vec_zero() }
+            for ci in 0..nc { if sc.vert_active_col[i * nc + ci] { w.solid_duals[i * nc + ci] = soft } }
+            for mi in 0..nm {
+                if sc.mesh.planes[i * nm + mi].active { w.mesh_duals[i * nm + mi] = soft; active += 1u32 }
+            }
+            sc.vert_in_contact[i] = true
+            continue
+        }
+        for mi in 0..nm {
+            let slot = i * nm + mi
+            let pl = sc.mesh.planes[slot]
+            if !pl.active { continue }
+            let cn = pi.sub(pl.point).dot(pl.normal) - pl.offset
+            let dx_rel = f64vec_add_scaled(pi.sub(pp), sc.mesh.plane_vels[slot], -h)
+            let mu = std.f64.sqrt(w.mesh_colliders[mi].spec.friction.to_f64() * pf)
+            let next = step_coulomb_dual(w.mesh_duals[slot], cn, pl.normal, dx_rel, mu, mu, beta)
+            if next.lam_n < 0.0 { active += 1u32; sc.vert_in_contact[i] = true }
+            w.mesh_duals[slot] = next
+        }
+    }
+    for k in 0..sc.mesh.feats.len() {
+        let f = sc.mesh.feats[k]; let pl = sc.mesh.feat_planes[k]
+        let (ia, ib, ic) = (f.a.to_u64(), f.b.to_u64(), f.c.to_u64())
+        let p = w.pos[ia].scaled(f.ba).add(w.pos[ib].scaled(f.bb)).add(w.pos[ic].scaled(f.bc))
+        let p0 = sc.prev[ia].scaled(f.ba).add(sc.prev[ib].scaled(f.bb)).add(sc.prev[ic].scaled(f.bc))
+        let dx_rel = f64vec_add_scaled(p.sub(p0), sc.mesh.feat_vels[k], -h)
+        let next = step_coulomb_dual(sc.mesh.feat_duals[k], p.sub(pl.point).dot(pl.normal) - f.offset, pl.normal, dx_rel, f.mu, f.mu, beta)
+        if next.lam_n < 0.0 {
+            active += 1u32; sc.vert_in_contact[ia] = true; sc.vert_in_contact[ib] = true
+            if f.bc > 0.0 { sc.vert_in_contact[ic] = true }
+        }
+        sc.mesh.feat_duals[k] = next
+    }
+    active
+}
+
+/// Clamp artificial outward rebound relative to moving mesh surfaces and keep
+/// pinched vertices bounded around the mean opposing-jaw velocity.
+priv fn avbdmc_post_velocity(mut w: AvbdWorld, sc: AvbdScratch, max_speed: f64) {
+    for i in 0..w.pos.len() {
+        if !(w.mass[i] > 0.0) { continue }
+        let v = w.vel[i]
+        if sc.mesh.vert_pinched[i] {
+            let v_ref = sc.mesh.pinch_vel[i]
+            let rel = v.sub(v_ref)
+            let cap = std.f64.min(sc.mesh.pinch_speed_cap[i], max_speed)
+            let r2 = f64vec_len2(rel)
+            if r2 > cap * cap && r2 > 0.0 { v = f64vec_add_scaled(v_ref, rel, cap / std.f64.sqrt(r2)) }
+            let s2 = f64vec_len2(v)
+            if !v.finite() { v = f64vec_zero() }
+            else if s2 > max_speed * max_speed { v = v.scaled(max_speed / std.f64.sqrt(s2)) }
+            w.vel[i] = v
+            continue
+        }
+        let pn = sc.mesh.prev_pen_n[i]
+        if f64vec_len2(pn) > 0.5 {
+            let pv = sc.mesh.prev_pen_v[i]
+            if w.prev_vel[i].sub(pv).dot(pn) <= 0.0 {
+                let vn = v.sub(pv).dot(pn)
+                if vn > 0.0 {
+                    let nv = f64vec_add_scaled(v, pn, -vn)
+                    if nv.finite() { w.vel[i] = nv }
+                }
+            }
+        }
+    }
+}
+
+/// Advance `prev_pos = curr_pos` on updated mesh colliders so a stopped
+/// kinematic mesh injects zero velocity on the next `AvbdWorld.step`.
+priv fn avbdmc_finish_step(mut w: AvbdWorld) {
+    for mi in 0..w.mesh_colliders.len() {
+        if !w.mesh_colliders[mi].moving { continue }
+        let nv = w.mesh_colliders[mi].col.curr_pos.len()
+        for i in 0..nv { w.mesh_colliders[mi].col.prev_pos[i] = w.mesh_colliders[mi].col.curr_pos[i] }
+        let m = w.mesh_colliders[mi].spec.margin.to_f64()
+        let bvh = std.mem.replace(mut w.mesh_colliders[mi].col.bvh, ContactBvh { nodes: [], boxes: [], leaf_count: 0 })
+        bvh_refit_tris(mut bvh, w.mesh_colliders[mi].col.curr_pos.view_of(), w.mesh_colliders[mi].col.tris.view_of(), m)
+        w.mesh_colliders[mi].col.bvh = move bvh
+        w.mesh_colliders[mi].moving = false
+    }
+}
+
+priv fn avbdmc_any_moving(w: AvbdWorld) -> bool {
+    for mi in 0..w.mesh_colliders.len() {
+        if w.mesh_colliders[mi].moving { return true }
+    }
+    false
+}
+
+priv fn avbdmc_mark_dual_verts(w: AvbdWorld, mut mask: Vec<bool>) {
+    let nm = w.mesh_colliders.len()
+    for i in 0..w.pos.len() {
+        if mask[i] { continue }
+        for mi in 0..nm { if w.mesh_duals[i * nm + mi].lam_n < 0.0 { mask[i] = true; break } }
+    }
+    for k in 0..w.mesh_feat_duals.len() {
+        let e = w.mesh_feat_duals[k]
+        if !(e.dual.lam_n < 0.0) { continue }
+        let (kind, idx) = ((e.key >> 32) & 0xFu64, e.key & 0xFFFF_FFFFu64)
+        if kind == 0 && idx < w.edges.len() {
+            mask[w.edges[idx].a.to_u64()] = true; mask[w.edges[idx].b.to_u64()] = true
+        } else if kind == 1 && idx < w.tris.len() {
+            let t = w.tris[idx]
+            mask[t.a.to_u64()] = true; mask[t.b.to_u64()] = true; mask[t.c.to_u64()] = true
+        }
+    }
+}
+
+priv fn avbdmc_mark_grounded(w: AvbdWorld, mut touched: Vec<bool>) {
+    let nm = w.mesh_colliders.len()
+    for i in 0..w.pos.len() {
+        let bi = w.vert_body[i].to_u64()
+        if touched[bi] { continue }
+        for mi in 0..nm { if w.mesh_duals[i * nm + mi].lam_n < 0.0 { touched[bi] = true; break } }
+    }
+    for k in 0..w.mesh_feat_duals.len() {
+        let e = w.mesh_feat_duals[k]
+        if !(e.dual.lam_n < 0.0) { continue }
+        let (kind, idx) = ((e.key >> 32) & 0xFu64, e.key & 0xFFFF_FFFFu64)
+        if kind == 0 && idx < w.edges.len() { touched[w.vert_body[w.edges[idx].a.to_u64()].to_u64()] = true }
+        else if kind == 1 && idx < w.tris.len() { touched[w.tris[idx].body.to_u64()] = true }
+    }
+}
+
+/// Fold exact end-of-step mesh-collider signed gaps into `AvbdStepReport.min_gap`.
+priv fn avbdmc_min_gap(w: AvbdWorld, mut sc: AvbdScratch, best_in: f64, seen_in: bool) -> (f64, bool) {
+    let (best, seen) = (best_in, seen_in)
+    for mi in 0..w.mesh_colliders.len() {
+        let cm = w.mesh_colliders[mi].spec.margin.to_f64()
+        for i in 0..w.pos.len() {
+            let .Some(h) = meshcol_query_point(w.mesh_colliders[mi].col, w.pos[i], MESHCOL_DIST_CAP, 0.0, mut sc.mesh.query) else { continue }
+            let gap = h.signed_dist - (w.radius[i] + cm)
+            if std.f64.is_finite(gap) && (!seen || gap < best) { best = gap; seen = true }
+        }
+    }
+    for k in 0..sc.mesh.feats.len() {
+        let f = sc.mesh.feats[k]; let pl = sc.mesh.feat_planes[k]
+        let p = w.pos[f.a.to_u64()].scaled(f.ba).add(w.pos[f.b.to_u64()].scaled(f.bb)).add(w.pos[f.c.to_u64()].scaled(f.bc))
+        let gap = p.sub(pl.point).dot(pl.normal) - f.offset
+        if std.f64.is_finite(gap) && (!seen || gap < best) { best = gap; seen = true }
+    }
+    (best, seen)
+}

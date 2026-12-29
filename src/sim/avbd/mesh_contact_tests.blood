@@ -1,0 +1,563 @@
+/// Hermetic unit tests for `AvbdWorld` static and deforming triangle-mesh
+/// colliders, conservative CCD, closing-jaw pinch yielding, `untangle`,
+/// zero warm-step heap allocations, and v7 checkpoint/resume.
+namespace bloodshot
+
+@budget(max_heap_allocs: 0)
+priv fn avbdmct_step_no_alloc(mut w: AvbdWorld, dt: f32) -> XpbdStats {
+    w.step(dt)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn avbdmct_set_and_step_no_alloc(mut w: AvbdWorld, id: u32, pos: [V3], dt: f32) -> bool {
+    let ok = w.set_mesh_collider(id, pos)
+    let _ = w.step(dt)
+    ok
+}
+
+priv fn avbdmct_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn avbdmct_world_finite(w: AvbdWorld) -> bool {
+    for i in 0..w.pos.len() {
+        if !w.pos[i].finite() || !w.vel[i].finite() { return false }
+    }
+    true
+}
+
+priv fn avbdmct_push_tri(mut m: Mesh3D, a: u32, b: u32, c: u32) {
+    m.indices.push(a); m.indices.push(b); m.indices.push(c)
+}
+
+/// Welded 8-vertex, 12-triangle outward-oriented axis-aligned box.
+priv fn avbdmct_box(lo: V3, hi: V3) -> Mesh3D {
+    let m = Mesh3D {}
+    m.positions = [
+        v3(lo.x, lo.y, lo.z), v3(hi.x, lo.y, lo.z), v3(hi.x, hi.y, lo.z), v3(lo.x, hi.y, lo.z),
+        v3(lo.x, lo.y, hi.z), v3(hi.x, lo.y, hi.z), v3(hi.x, hi.y, hi.z), v3(lo.x, hi.y, hi.z),
+    ]
+    avbdmct_push_tri(mut m, 0u32, 3u32, 2u32); avbdmct_push_tri(mut m, 0u32, 2u32, 1u32)
+    avbdmct_push_tri(mut m, 4u32, 5u32, 6u32); avbdmct_push_tri(mut m, 4u32, 6u32, 7u32)
+    avbdmct_push_tri(mut m, 0u32, 1u32, 5u32); avbdmct_push_tri(mut m, 0u32, 5u32, 4u32)
+    avbdmct_push_tri(mut m, 3u32, 7u32, 6u32); avbdmct_push_tri(mut m, 3u32, 6u32, 2u32)
+    avbdmct_push_tri(mut m, 0u32, 4u32, 7u32); avbdmct_push_tri(mut m, 0u32, 7u32, 3u32)
+    avbdmct_push_tri(mut m, 1u32, 2u32, 6u32); avbdmct_push_tri(mut m, 1u32, 6u32, 5u32)
+    m
+}
+
+/// Welded 12-vertex, 20-triangle outward-oriented concave L-block.
+/// Upper step: `x in [-0.25, 0]`, `y in [-0.15, 0.12]`.
+/// Lower step: `x in [0, 0.25]`, `y in [-0.15, 0.0]`.
+priv fn avbdmct_lblock(hz: f32) -> Mesh3D {
+    let m = Mesh3D {}
+    let xy: [(f32, f32); 6] = [
+        (-0.25, -0.15), (0.25, -0.15), (0.25, 0.0),
+        (0.0, 0.0), (0.0, 0.12), (-0.25, 0.12),
+    ]
+    for (x, y) in xy { m.positions.push(v3(x, y, -hz)) }
+    for (x, y) in xy { m.positions.push(v3(x, y, hz)) }
+    // Back (-Z) and front (+Z) caps.
+    for k in 1u32..5u32 {
+        avbdmct_push_tri(mut m, 0u32, k + 1u32, k)
+        avbdmct_push_tri(mut m, 6u32, 6u32 + k, 6u32 + k + 1u32)
+    }
+    // Outward side quads.
+    for k in 0u32..6u32 {
+        let kn = (k + 1u32) % 6u32
+        avbdmct_push_tri(mut m, k, kn, 6u32 + kn)
+        avbdmct_push_tri(mut m, k, 6u32 + kn, 6u32 + k)
+    }
+    m
+}
+
+/// Open horizontal quad at height `y` spanning `[-hx, hx] x [-hz, hz]`, normal `+Y`.
+priv fn avbdmct_quad(hx: f32, hz: f32, y: f32) -> Mesh3D {
+    let m = Mesh3D {}
+    m.positions = [v3(-hx, y, -hz), v3(-hx, y, hz), v3(hx, y, hz), v3(hx, y, -hz)]
+    avbdmct_push_tri(mut m, 0u32, 1u32, 2u32)
+    avbdmct_push_tri(mut m, 0u32, 2u32, 3u32)
+    m
+}
+
+priv fn avbdmct_shifted(base: [V3], delta: V3) -> Vec<V3> {
+    let out = Vec.with_capacity<V3>(base.len())
+    for i in 0..base.len() { out.push(base[i].add(delta)) }
+    out
+}
+
+/// Exact `triangles_cross_sos` count between all cloth triangles and all mesh colliders.
+priv fn avbdmct_collider_crossings(w: AvbdWorld) -> u64 {
+    let np = w.pos.len()
+    let off = np.to_u32()
+    let total: u64 = 0
+    for mi in 0..w.mesh_colliders.len() {
+        let col = w.mesh_colliders[mi].col
+        let combined = Vec.with_capacity<space3d.Vec3>(np + col.curr_pos.len())
+        for i in 0..np { combined.push(w.pos[i]) }
+        for i in 0..col.curr_pos.len() { combined.push(col.curr_pos[i]) }
+        for ti in 0..w.tris.len() {
+            let ct = w.tris[ti]
+            let ta = ContactTri { a: ct.a, b: ct.b, c: ct.c }
+            for ci in 0..col.tris.len() {
+                let mt = col.tris[ci]
+                let tb = ContactTri { a: mt.a + off, b: mt.b + off, c: mt.c + off }
+                if triangles_cross_sos(combined.view_of(), ta, tb) { total += 1 }
+            }
+        }
+    }
+    total
+}
+
+priv fn avbdmct_mean_pos(w: AvbdWorld) -> space3d.Vec3 {
+    let s = f64vec_zero()
+    let n = w.pos.len()
+    if n == 0 { return s }
+    for i in 0..n { s = s.add(w.pos[i]) }
+    s.scaled(1.0 / n.to_f64())
+}
+
+priv fn avbdmct_mean_vel(w: AvbdWorld) -> space3d.Vec3 {
+    let s = f64vec_zero()
+    let n = w.vel.len()
+    if n == 0 { return s }
+    for i in 0..n { s = s.add(w.vel[i]) }
+    s.scaled(1.0 / n.to_f64())
+}
+
+priv fn avbdmct_min_y(w: AvbdWorld) -> f64 {
+    let best = 1.0e30
+    for i in 0..w.pos.len() { if w.pos[i].y < best { best = w.pos[i].y } }
+    best
+}
+
+priv fn avbdmct_put_u32(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFFu32).to_u8()
+    buf[off + 2] = ((v >> 16) & 0xFFu32).to_u8()
+    buf[off + 3] = ((v >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn avbdmct_put_u64(mut buf: Vec<u8>, off: u64, v: u64) {
+    for k in 0..8u64 { buf[off + k] = ((v >> (k * 8)) & 0xFFu64).to_u8() }
+}
+
+test "bloodshot.avbd.mesh_contact: empty parity, spec size, and v4/v5/v6 codec unchanged" {
+    assert std.mem.size_of<AvbdMeshColliderSpec>() <= 24
+    let w4 = AvbdWorld.new(AvbdConfig { air_density: 0.0 })
+    let w4b = AvbdWorld.new(AvbdConfig { air_density: 0.0 })
+    let _ = w4.push_collider(XpbdCollider { shape: .Plane { normal: v3(0.0, 1.0, 0.0), offset: 0.0 } })
+    let _ = w4b.push_collider(XpbdCollider { shape: .Plane { normal: v3(0.0, 1.0, 0.0), offset: 0.0 } })
+    let spec = AvbdClothSpec {
+        shape: .Grid { spec: ClothGridSpec { center: v3(0.0, 0.02, 0.0), width: 0.2, depth: 0.2, cols: 3u32, rows: 3u32 } },
+    }
+    let _ = w4.push_cloth(spec)
+    let _ = w4b.push_cloth(AvbdClothSpec {
+        shape: .Grid { spec: ClothGridSpec { center: v3(0.0, 0.02, 0.0), width: 0.2, depth: 0.2, cols: 3u32, rows: 3u32 } },
+    })
+    for _ in 0..4u32 {
+        let _ = w4.step(1.0 / 60.0)
+        let _ = w4b.step(1.0 / 60.0)
+    }
+    assert w4.scratch.mesh.planes.is_empty()
+    assert w4.scratch.mesh.feats.is_empty()
+    assert w4.scratch.mesh.query.node_stack.is_empty()
+    let s4 = w4.encode_state()
+    assert std.bytes.load_u32_le(s4.view_of(), 8) == 4u32
+    assert avbdmct_bytes_eq(s4.view_of(), w4b.encode_state().view_of())
+
+    let w5 = AvbdWorld.new(AvbdConfig { bdf2: true, speed_tol: 1.0e-3, air_density: 0.0 })
+    let _ = w5.push_cloth(AvbdClothSpec {
+        shape: .Grid { spec: ClothGridSpec { width: 0.2, depth: 0.2, cols: 2u32, rows: 2u32 } },
+    })
+    let s5 = w5.encode_state()
+    assert std.bytes.load_u32_le(s5.view_of(), 8) == 5u32
+
+    let w6 = AvbdWorld.new(AvbdConfig { air_density: 0.0 })
+    let box_body = w6.push_cloth(AvbdClothSpec {
+        shape: .Mesh { mesh: avbdmct_box(v3(-0.1, -0.1, -0.1), v3(0.1, 0.1, 0.1)), vel: v3(0.0, 0.0, 0.0) },
+    })
+    let _ = w6.push_chamber(box_body, AvbdChamberSpec {}) catch { Error { .. } => { assert false; return } }
+    let s6 = w6.encode_state()
+    assert std.bytes.load_u32_le(s6.view_of(), 8) == 6u32
+    assert (try AvbdWorld.decode_state(s6.view_of())).is_ok()
+}
+
+test "bloodshot.avbd.mesh_contact: drape over closed cube and icosphere with 0 crossings" {
+    // 1. Sharp welded cube (collider pushed BEFORE cloth).
+    let wc = AvbdWorld.new(AvbdConfig { substeps: 8u32, iterations: 10u32, damping: 0.05, air_density: 0.0 })
+    let cube = avbdmct_box(v3(-0.12, -0.12, -0.12), v3(0.12, 0.12, 0.12))
+    let _ = wc.push_mesh_collider(cube, AvbdMeshColliderSpec { friction: 0.5, margin: 0.002, side: .Closed }) catch { Error { .. } => { assert false; return } }
+    let _ = wc.push_cloth(AvbdClothSpec {
+        shape: .Grid { spec: ClothGridSpec { center: v3(0.0, 0.16, 0.0), width: 0.44, depth: 0.44, cols: 10u32, rows: 10u32 } },
+        material: ClothMaterial { thickness: 0.004, ..ClothMaterial.cotton() },
+    })
+    for _ in 0..30u32 {
+        let _ = wc.step(1.0 / 60.0)
+        assert avbdmct_world_finite(wc)
+    }
+    assert avbdmct_collider_crossings(wc) == 0
+    // Center stays supported on top of cube (y >= 0.12), corners drape below top face.
+    let center_c = wc.pos[5 * 11 + 5]
+    assert center_c.y >= 0.12
+    assert avbdmct_min_y(wc) < 0.06
+    let rep_c = wc.last_report()
+    assert std.f32.is_finite(rep_c.min_gap) && rep_c.min_gap > -0.004 && rep_c.min_gap < 0.01
+
+    // 2. Curved icosphere (collider pushed AFTER cloth).
+    let ws = AvbdWorld.new(AvbdConfig { substeps: 8u32, iterations: 10u32, damping: 0.05, air_density: 0.0 })
+    let _ = ws.push_cloth(AvbdClothSpec {
+        shape: .Grid { spec: ClothGridSpec { center: v3(0.0, 0.18, 0.0), width: 0.42, depth: 0.42, cols: 10u32, rows: 10u32 } },
+        material: ClothMaterial { thickness: 0.004, ..ClothMaterial.silk() },
+    })
+    let ico = Mesh3D.icosphere(0.14, 1u32)
+    let _ = ws.push_mesh_collider(ico, AvbdMeshColliderSpec { friction: 0.45, margin: 0.002, side: .Closed }) catch { Error { .. } => { assert false; return } }
+    for _ in 0..30u32 {
+        let _ = ws.step(1.0 / 60.0)
+        assert avbdmct_world_finite(ws)
+    }
+    assert avbdmct_collider_crossings(ws) == 0
+    let center_s = ws.pos[5 * 11 + 5]
+    assert center_s.y > 0.10
+    assert avbdmct_min_y(ws) < 0.05
+    let rep_s = ws.last_report()
+    assert std.f32.is_finite(rep_s.min_gap) && rep_s.min_gap > -0.004 && rep_s.min_gap < 0.01
+}
+
+test "bloodshot.avbd.mesh_contact: drape over concave L-block with 0 crossings" {
+    let w = AvbdWorld.new(AvbdConfig { substeps: 8u32, iterations: 10u32, damping: 0.05, air_density: 0.0 })
+    let lb = avbdmct_lblock(0.22)
+    let id = w.push_mesh_collider(lb, AvbdMeshColliderSpec { friction: 0.5, margin: 0.002, side: .Closed }) catch { Error { .. } => { assert false; return } }
+    // Sanity-check Baerentzen-Aanaes pseudonormal sign in the concave notch and inside both arms.
+    let qsc = meshcol_scratch_new()
+    let .Some(h_notch) = meshcol_query_point(w.mesh_colliders[id.to_u64()].col, space3d.Vec3.new(0.06, 0.06, 0.0), 1.0, 0.0, mut qsc) else { assert false; return }
+    assert h_notch.signed_dist > 0.05 && !h_notch.inside
+    let .Some(h_in) = meshcol_query_point(w.mesh_colliders[id.to_u64()].col, space3d.Vec3.new(-0.1, 0.05, 0.0), 1.0, 0.0, mut qsc) else { assert false; return }
+    assert h_in.signed_dist < 0.0 && h_in.inside
+
+    let _ = w.push_cloth(AvbdClothSpec {
+        shape: .Grid { spec: ClothGridSpec { center: v3(0.0, 0.16, 0.0), width: 0.42, depth: 0.24, cols: 10u32, rows: 6u32 } },
+        material: ClothMaterial { thickness: 0.004, ..ClothMaterial.cotton() },
+    })
+    for _ in 0..32u32 {
+        let _ = w.step(1.0 / 60.0)
+        assert avbdmct_world_finite(w)
+    }
+    assert avbdmct_collider_crossings(w) == 0
+    // Left side stays above the upper step (y = 0.12); right side drops into the concave notch above y = 0.0.
+    let (left_y, right_y) = (w.pos[3 * 11 + 2].y, w.pos[3 * 11 + 9].y)
+    assert left_y >= 0.12
+    assert right_y < 0.08 && right_y >= 0.0
+    let rep = w.last_report()
+    assert std.f32.is_finite(rep.min_gap) && rep.min_gap > -0.004
+}
+
+test "bloodshot.avbd.mesh_contact: kinematic lift, Coulomb drag, stop, deform, and 5 m/s TwoSided CCD" {
+    let dt: f32 = 1.0 / 60.0
+    // 1. Sliding + lifting plate drags resting cloth via friction, then stops cleanly.
+    let w = AvbdWorld.new(AvbdConfig { substeps: 8u32, iterations: 10u32, damping: 0.02, air_density: 0.0 })
+    let base_q = avbdmct_quad(0.6, 0.6, 0.0)
+    let base_pos = base_q.positions.clone()
+    let qid = w.push_mesh_collider(base_q, AvbdMeshColliderSpec { friction: 0.9, margin: 0.0, side: .TwoSided }) catch { Error { .. } => { assert false; return } }
+    let _ = w.push_cloth(AvbdClothSpec {
+        shape: .Grid { spec: ClothGridSpec { center: v3(0.0, 0.004, 0.0), width: 0.2, depth: 0.2, cols: 4u32, rows: 4u32 } },
+        material: ClothMaterial { thickness: 0.004, friction: 0.9, ..ClothMaterial.cotton() },
+    })
+    for _ in 0..8u32 { let _ = w.step(dt) }
+    let p_start = avbdmct_mean_pos(w)
+    let (ox, oy) = (0.0f32, 0.0f32)
+    for _ in 0..12u32 {
+        ox += 0.3 * dt
+        oy += 0.2 * dt
+        let next = avbdmct_shifted(base_pos.view_of(), v3(ox, oy, 0.0))
+        assert w.set_mesh_collider(qid, next.view_of())
+        let _ = w.step(dt)
+        assert !w.mesh_colliders[qid.to_u64()].moving
+    }
+    let p_moved = avbdmct_mean_pos(w)
+    let v_moved = avbdmct_mean_vel(w)
+    assert p_moved.y >= oy.to_f64() && p_moved.y > p_start.y + 0.03
+    assert p_moved.x > p_start.x + 0.02
+    assert v_moved.x > 0.1
+    // Stop calling set_mesh_collider: prev_pos == curr_pos, so no stale velocity is injected
+    // and friction brings the cloth to rest on the stationary plate.
+    for i in 0..base_pos.len() {
+        let a = w.mesh_colliders[qid.to_u64()].col.prev_pos[i]
+        let b = w.mesh_colliders[qid.to_u64()].col.curr_pos[i]
+        assert a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits() && a.z.to_bits() == b.z.to_bits()
+    }
+    for _ in 0..15u32 { let _ = w.step(dt) }
+    let v_stopped = avbdmct_mean_vel(w)
+    assert std.f64.abs(v_stopped.x) < 0.02
+    assert std.f64.abs(v_stopped.y) < 0.05
+
+    // 2. Deforming 5-vertex tent mesh lifts cloth center smoothly with 0 crossings.
+    let wd = AvbdWorld.new(AvbdConfig { substeps: 8u32, iterations: 10u32, air_density: 0.0 })
+    let tent = Mesh3D {}
+    tent.positions = [v3(-0.3, 0.0, -0.3), v3(-0.3, 0.0, 0.3), v3(0.3, 0.0, 0.3), v3(0.3, 0.0, -0.3), v3(0.0, 0.0, 0.0)]
+    avbdmct_push_tri(mut tent, 0u32, 1u32, 4u32); avbdmct_push_tri(mut tent, 1u32, 2u32, 4u32)
+    avbdmct_push_tri(mut tent, 2u32, 3u32, 4u32); avbdmct_push_tri(mut tent, 3u32, 0u32, 4u32)
+    let tpos = tent.positions.clone()
+    let tid = wd.push_mesh_collider(tent, AvbdMeshColliderSpec { friction: 0.4, margin: 0.001, side: .TwoSided }) catch { Error { .. } => { assert false; return } }
+    let _ = wd.push_cloth(AvbdClothSpec {
+        shape: .Grid { spec: ClothGridSpec { center: v3(0.0, 0.006, 0.0), width: 0.24, depth: 0.24, cols: 6u32, rows: 6u32 } },
+        material: ClothMaterial { thickness: 0.004, ..ClothMaterial.cotton() },
+    })
+    for f in 1u32..=12u32 {
+        tpos[4] = v3(0.0, 0.005 * f.to_f32(), 0.0)
+        assert wd.set_mesh_collider(tid, tpos.view_of())
+        let _ = wd.step(dt)
+        assert avbdmct_world_finite(wd)
+    }
+    assert wd.pos[3 * 7 + 3].y >= 0.06
+    assert avbdmct_collider_crossings(wd) == 0
+
+    // 3. Fast 5 m/s rising thin/open TwoSided quad: zero tunneling!
+    let wf = AvbdWorld.new(AvbdConfig { substeps: 4u32, iterations: 8u32, air_density: 0.0 })
+    let fq = avbdmct_quad(0.5, 0.5, 0.0)
+    let fq_base = fq.positions.clone()
+    let fid = wf.push_mesh_collider(fq, AvbdMeshColliderSpec { friction: 0.3, margin: 0.0, side: .TwoSided }) catch { Error { .. } => { assert false; return } }
+    let _ = wf.push_cloth(AvbdClothSpec {
+        shape: .Grid { spec: ClothGridSpec { center: v3(0.0, 0.005, 0.0), width: 0.24, depth: 0.24, cols: 6u32, rows: 6u32 } },
+        material: ClothMaterial { thickness: 0.002, ..ClothMaterial.silk() },
+    })
+    let qy: f32 = 0.0
+    for _ in 0..8u32 {
+        qy += 5.0 * dt
+        let next = avbdmct_shifted(fq_base.view_of(), v3(0.0, qy, 0.0))
+        assert wf.set_mesh_collider(fid, next.view_of())
+        let _ = wf.step(dt)
+        assert avbdmct_world_finite(wf)
+        assert avbdmct_min_y(wf) > qy.to_f64()
+        assert avbdmct_collider_crossings(wf) == 0
+    }
+}
+
+test "bloodshot.avbd.mesh_contact: initial-overlap untangle recovers to 0 crossings and stays clean" {
+    let w = AvbdWorld.new(AvbdConfig { substeps: 8u32, iterations: 10u32, air_density: 0.0 })
+    let plate = avbdmct_quad(0.5, 0.5, 0.0)
+    let _ = w.push_mesh_collider(plate, AvbdMeshColliderSpec { friction: 0.4, margin: 0.001, side: .TwoSided }) catch { Error { .. } => { assert false; return } }
+    let _ = w.push_cloth(AvbdClothSpec {
+        shape: .Grid { spec: ClothGridSpec { center: v3(0.0, 0.03, 0.0), width: 0.3, depth: 0.3, cols: 6u32, rows: 6u32 } },
+        material: ClothMaterial { thickness: 0.003, ..ClothMaterial.cotton() },
+    })
+    // Poke interior vertices cleanly down through the horizontal plate at y = 0.
+    for r in 2u64..5u64 {
+        for c in 2u64..5u64 {
+            let idx = r * 7 + c
+            w.pos[idx] = space3d.Vec3.new(w.pos[idx].x, -0.025, w.pos[idx].z)
+        }
+    }
+    let before = w.untangle(0u32)
+    assert before > 0u32
+    let rem = w.untangle(64u32)
+    assert rem == 0u32
+    assert avbdmct_collider_crossings(w) == 0
+    assert avbdmct_min_y(w) > 0.0
+    for _ in 0..10u32 {
+        let _ = w.step(1.0 / 60.0)
+        assert avbdmct_world_finite(w)
+        assert avbdmct_collider_crossings(w) == 0
+    }
+}
+
+test "bloodshot.avbd.mesh_contact: closing-jaw pinch yields softly with bounded speed" {
+    let dt: f32 = 1.0 / 60.0
+    let w = AvbdWorld.new(AvbdConfig { substeps: 8u32, iterations: 10u32, air_density: 0.0 })
+    let bot = avbdmct_box(v3(-0.3, -0.06, -0.3), v3(0.3, -0.01, 0.3))
+    let top = avbdmct_box(v3(-0.3, 0.01, -0.3), v3(0.3, 0.06, 0.3))
+    let (bot0, top0) = (bot.positions.clone(), top.positions.clone())
+    let bid = w.push_mesh_collider(bot, AvbdMeshColliderSpec { friction: 0.5, margin: 0.002, side: .Closed }) catch { Error { .. } => { assert false; return } }
+    let tid = w.push_mesh_collider(top, AvbdMeshColliderSpec { friction: 0.5, margin: 0.002, side: .Closed }) catch { Error { .. } => { assert false; return } }
+    let _ = w.push_cloth(AvbdClothSpec {
+        shape: .Grid { spec: ClothGridSpec { center: v3(0.0, 0.0, 0.0), width: 0.2, depth: 0.2, cols: 5u32, rows: 5u32 } },
+        material: ClothMaterial { thickness: 0.004, ..ClothMaterial.cotton() },
+    })
+    let peak_speed: f32 = 0.0
+    // Close both jaws at 0.08 m/s each until they overlap by 12 mm (well past cloth thickness).
+    for f in 1u32..=12u32 {
+        let shift = 0.08 * dt * f.to_f32()
+        assert w.set_mesh_collider(bid, avbdmct_shifted(bot0.view_of(), v3(0.0, shift, 0.0)).view_of())
+        assert w.set_mesh_collider(tid, avbdmct_shifted(top0.view_of(), v3(0.0, -shift, 0.0)).view_of())
+        let st = w.step(dt)
+        assert avbdmct_world_finite(w)
+        if st.max_speed > peak_speed { peak_speed = st.max_speed }
+    }
+    // Hold pinched for several extra frames to ensure no ALM dual windup explosion.
+    for _ in 0..8u32 {
+        let st = w.step(dt)
+        assert avbdmct_world_finite(w)
+        if st.max_speed > peak_speed { peak_speed = st.max_speed }
+    }
+    assert peak_speed < 2.0
+    let mp = avbdmct_mean_pos(w)
+    assert std.f64.abs(mp.y) < 0.02
+
+    // Also test a mesh jaw closing onto an analytic XpbdShape.Plane floor.
+    let wp = AvbdWorld.new(AvbdConfig { substeps: 8u32, iterations: 10u32, air_density: 0.0 })
+    let _ = wp.push_collider(XpbdCollider { shape: .Plane { normal: v3(0.0, 1.0, 0.0), offset: 0.0 }, friction: 0.5 })
+    let jaw = avbdmct_box(v3(-0.3, 0.012, -0.3), v3(0.3, 0.062, 0.3))
+    let jaw0 = jaw.positions.clone()
+    let jid = wp.push_mesh_collider(jaw, AvbdMeshColliderSpec { friction: 0.5, margin: 0.002, side: .Closed }) catch { Error { .. } => { assert false; return } }
+    let _ = wp.push_cloth(AvbdClothSpec {
+        shape: .Grid { spec: ClothGridSpec { center: v3(0.0, 0.005, 0.0), width: 0.16, depth: 0.16, cols: 4u32, rows: 4u32 } },
+        material: ClothMaterial { thickness: 0.004, ..ClothMaterial.cotton() },
+    })
+    let peak_p: f32 = 0.0
+    for f in 1u32..=12u32 {
+        let shift = 0.09 * dt * f.to_f32()
+        assert wp.set_mesh_collider(jid, avbdmct_shifted(jaw0.view_of(), v3(0.0, -shift, 0.0)).view_of())
+        let st = wp.step(dt)
+        assert avbdmct_world_finite(wp)
+        if st.max_speed > peak_p { peak_p = st.max_speed }
+    }
+    assert peak_p < 2.0
+}
+
+test "bloodshot.avbd.mesh_contact: bdf2 + speed_tol, invalid inputs, and 0 warm-step allocs" {
+    // 1. BDF2 + speed_tol drops cleanly and demotes contact-touched vertices to stage 0.
+    let wb = AvbdWorld.new(AvbdConfig { substeps: 8u32, iterations: 12u32, bdf2: true, speed_tol: 1.0e-3, air_density: 0.0 })
+    let _ = wb.push_mesh_collider(avbdmct_box(v3(-0.3, -0.1, -0.3), v3(0.3, 0.0, 0.3)), AvbdMeshColliderSpec { friction: 0.4, margin: 0.001 }) catch { Error { .. } => { assert false; return } }
+    let _ = wb.push_cloth(AvbdClothSpec {
+        shape: .Grid { spec: ClothGridSpec { center: v3(0.0, 0.04, 0.0), width: 0.2, depth: 0.2, cols: 4u32, rows: 4u32 } },
+        material: ClothMaterial { thickness: 0.004, ..ClothMaterial.cotton() },
+    })
+    for _ in 0..18u32 {
+        let _ = wb.step(1.0 / 60.0)
+        assert avbdmct_world_finite(wb)
+    }
+    assert avbdmct_collider_crossings(wb) == 0
+    assert avbdmct_min_y(wb) >= 0.0
+    for i in 0..wb.pos.len() { assert wb.bdf2.stage[i] == 0u8 }
+
+    // 2. Invalid input rejection & spec sanitization.
+    let wi = AvbdWorld.new(AvbdConfig {})
+    assert (try wi.push_mesh_collider(Mesh3D {}, AvbdMeshColliderSpec {})).is_err()
+    let bad_idx_len = avbdmct_quad(0.2, 0.2, 0.0)
+    bad_idx_len.indices.push(0u32)
+    assert (try wi.push_mesh_collider(bad_idx_len, AvbdMeshColliderSpec {})).is_err()
+    let bad_oob = avbdmct_quad(0.2, 0.2, 0.0)
+    bad_oob.indices[0] = 99u32
+    assert (try wi.push_mesh_collider(bad_oob, AvbdMeshColliderSpec {})).is_err()
+    let bad_deg = avbdmct_quad(0.2, 0.2, 0.0)
+    bad_deg.indices[1] = bad_deg.indices[0]
+    assert (try wi.push_mesh_collider(bad_deg, AvbdMeshColliderSpec {})).is_err()
+    let bad_nan = avbdmct_quad(0.2, 0.2, 0.0)
+    bad_nan.positions[2] = v3(std.f32.NAN, 0.0, 0.0)
+    assert (try wi.push_mesh_collider(bad_nan, AvbdMeshColliderSpec {})).is_err()
+    let bad_inf = avbdmct_quad(0.2, 0.2, 0.0)
+    bad_inf.positions[1] = v3(0.0, std.f32.INFINITY, 0.0)
+    assert (try wi.push_mesh_collider(bad_inf, AvbdMeshColliderSpec {})).is_err()
+    assert wi.mesh_colliders.is_empty()
+
+    let ok_q = avbdmct_quad(0.2, 0.2, 0.0)
+    let ok_pos = ok_q.positions.clone()
+    let id = wi.push_mesh_collider(ok_q, AvbdMeshColliderSpec { friction: 99.0, margin: -5.0, side: .OneSided }) catch { Error { .. } => { assert false; return } }
+    assert wi.mesh_colliders[id.to_u64()].spec.friction == 2.0
+    assert wi.mesh_colliders[id.to_u64()].spec.margin == 0.0
+    let id2 = wi.push_mesh_collider(avbdmct_quad(0.2, 0.2, 0.5), AvbdMeshColliderSpec { friction: std.f32.NAN, margin: std.f32.NAN }) catch { Error { .. } => { assert false; return } }
+    assert wi.mesh_colliders[id2.to_u64()].spec.friction == 0.4
+    assert wi.mesh_colliders[id2.to_u64()].spec.margin == 0.0
+    // Reject bad id, length mismatch, NaN, and Inf without mutating state.
+    assert !wi.set_mesh_collider(99u32, ok_pos.view_of())
+    let short_pos: Vec<V3> = [v3(0.0, 1.0, 0.0), v3(1.0, 1.0, 0.0)]
+    assert !wi.set_mesh_collider(id, short_pos.view_of())
+    let nan_pos = ok_pos.clone(); nan_pos[0] = v3(0.0, std.f32.NAN, 0.0)
+    assert !wi.set_mesh_collider(id, nan_pos.view_of())
+    let inf_pos = ok_pos.clone(); inf_pos[3] = v3(0.0, -std.f32.INFINITY, 0.0)
+    assert !wi.set_mesh_collider(id, inf_pos.view_of())
+    assert !wi.mesh_colliders[id.to_u64()].moving
+    for i in 0..ok_pos.len() {
+        assert wi.mesh_colliders[id.to_u64()].col.curr_pos[i].y == 0.0
+    }
+
+    // 3. Zero warm-step heap allocations (both static step and kinematic set + step).
+    let wa = AvbdWorld.new(AvbdConfig { substeps: 4u32, iterations: 6u32, air_density: 0.0 })
+    let aq = avbdmct_box(v3(-0.15, -0.1, -0.15), v3(0.15, 0.0, 0.15))
+    let aq_base = aq.positions.clone()
+    let aid = wa.push_mesh_collider(aq, AvbdMeshColliderSpec { friction: 0.5, margin: 0.001, side: .Closed }) catch { Error { .. } => { assert false; return } }
+    let _ = wa.push_cloth(AvbdClothSpec {
+        shape: .Grid { spec: ClothGridSpec { center: v3(0.0, 0.006, 0.0), width: 0.36, depth: 0.36, cols: 6u32, rows: 6u32 } },
+        material: ClothMaterial { thickness: 0.004, ..ClothMaterial.cotton() },
+    })
+    for _ in 0..10u32 { let _ = wa.step(1.0 / 60.0) }
+    let st = avbdmct_step_no_alloc(mut wa, 1.0 / 60.0)
+    assert st.solid_contacts > 0u32
+    let shifted = avbdmct_shifted(aq_base.view_of(), v3(0.002, 0.001, 0.0))
+    assert avbdmct_set_and_step_no_alloc(mut wa, aid, shifted.view_of(), 1.0 / 60.0)
+}
+
+test "bloodshot.avbd.mesh_contact: determinism, bit-exact v7 checkpoint/resume, and corrupt v7 rejection" {
+    let dt: f32 = 1.0 / 60.0
+    let w1 = AvbdWorld.new(AvbdConfig { substeps: 6u32, iterations: 8u32, air_density: 0.0 })
+    let w2 = AvbdWorld.new(AvbdConfig { substeps: 6u32, iterations: 8u32, air_density: 0.0 })
+    let cube = avbdmct_box(v3(-0.1, -0.1, -0.1), v3(0.1, 0.0, 0.1))
+    let cbase = cube.positions.clone()
+    let id1 = w1.push_mesh_collider(cube, AvbdMeshColliderSpec { friction: 0.5, margin: 0.002, side: .Closed }) catch { Error { .. } => { assert false; return } }
+    let id2 = w2.push_mesh_collider(avbdmct_box(v3(-0.1, -0.1, -0.1), v3(0.1, 0.0, 0.1)), AvbdMeshColliderSpec { friction: 0.5, margin: 0.002, side: .Closed }) catch { Error { .. } => { assert false; return } }
+    let _ = w1.push_cloth(AvbdClothSpec {
+        shape: .Grid { spec: ClothGridSpec { center: v3(0.0, 0.01, 0.0), width: 0.3, depth: 0.3, cols: 6u32, rows: 6u32 } },
+        material: ClothMaterial { thickness: 0.004, ..ClothMaterial.cotton() },
+    })
+    let _ = w2.push_cloth(AvbdClothSpec {
+        shape: .Grid { spec: ClothGridSpec { center: v3(0.0, 0.01, 0.0), width: 0.3, depth: 0.3, cols: 6u32, rows: 6u32 } },
+        material: ClothMaterial { thickness: 0.004, ..ClothMaterial.cotton() },
+    })
+    for _ in 0..8u32 {
+        let _ = w1.step(dt)
+        let _ = w2.step(dt)
+    }
+    let snap_static = w1.encode_state()
+    assert std.bytes.load_u32_le(snap_static.view_of(), 8) == 7u32
+    assert avbdmct_bytes_eq(snap_static.view_of(), w2.encode_state().view_of())
+
+    // Also snapshot mid-update (moving == true) and verify bit-exact resume.
+    let next_p = avbdmct_shifted(cbase.view_of(), v3(0.003, 0.002, 0.0))
+    assert w1.set_mesh_collider(id1, next_p.view_of())
+    assert w2.set_mesh_collider(id2, next_p.view_of())
+    let snap_mov = w1.encode_state()
+    let resumed = AvbdWorld.decode_state(snap_mov.view_of()) catch { Error { .. } => { assert false; return } }
+    assert avbdmct_bytes_eq(snap_mov.view_of(), resumed.encode_state().view_of())
+    for _ in 0..5u32 {
+        let _ = w1.step(dt)
+        let _ = resumed.step(dt)
+    }
+    assert avbdmct_bytes_eq(w1.encode_state().view_of(), resumed.encode_state().view_of())
+
+    // Corrupt v7 rejections (using a minimal empty-cloth v7 payload for exact byte offsets).
+    let wm = AvbdWorld.new(AvbdConfig { air_density: 0.0 })
+    let _ = wm.push_mesh_collider(avbdmct_quad(0.2, 0.2, 0.0), AvbdMeshColliderSpec { friction: 0.5, margin: 0.01, side: .TwoSided }) catch { Error { .. } => { assert false; return } }
+    let sm = wm.encode_state()
+    assert std.bytes.load_u32_le(sm.view_of(), 8) == 7u32
+    assert (try AvbdWorld.decode_state(sm.view_of())).is_ok()
+    // Layout of v7 tail for 1 quad (nv=4, nt=2, np=0, n_md=0, n_mfd=0):
+    // 8 (n_mc) + 4 (fric) + 4 (margin) + 1 (side) + 1 (moving) + 8 (nv) + 4*24 (prev) + 4*24 (curr)
+    // + 8 (nt) + 2*12 (tris) + 8 (n_md) + 8 (n_mfd) = 266 bytes.
+    let mc_off = sm.len() - 266
+    let b3 = sm.clone(); b3[8] = 3u8
+    assert (try AvbdWorld.decode_state(b3.view_of())).is_err()
+    let b8 = sm.clone(); b8[8] = 8u8
+    assert (try AvbdWorld.decode_state(b8.view_of())).is_err()
+    let trunc = sm.slice(0, sm.len() - 1)
+    assert (try AvbdWorld.decode_state(trunc.view_of())).is_err()
+    let trail = sm.clone(); trail.push(0u8)
+    assert (try AvbdWorld.decode_state(trail.view_of())).is_err()
+    let bad_fric = sm.clone(); avbdmct_put_u32(mut bad_fric, mc_off + 8, 5.0f32.to_bits())
+    assert (try AvbdWorld.decode_state(bad_fric.view_of())).is_err()
+    let bad_marg = sm.clone(); avbdmct_put_u32(mut bad_marg, mc_off + 12, (-0.1f32).to_bits())
+    assert (try AvbdWorld.decode_state(bad_marg.view_of())).is_err()
+    let bad_side = sm.clone(); bad_side[mc_off + 16] = 9u8
+    assert (try AvbdWorld.decode_state(bad_side.view_of())).is_err()
+    let bad_mov = sm.clone(); bad_mov[mc_off + 17] = 2u8
+    assert (try AvbdWorld.decode_state(bad_mov.view_of())).is_err()
+    let bad_vtx = sm.clone(); avbdmct_put_u64(mut bad_vtx, mc_off + 26, std.f64.NAN.to_bits())
+    assert (try AvbdWorld.decode_state(bad_vtx.view_of())).is_err()
+    let bad_pose = sm.clone(); avbdmct_put_u64(mut bad_pose, mc_off + 26 + 96, 1.0f64.to_bits())
+    assert (try AvbdWorld.decode_state(bad_pose.view_of())).is_err()
+    let bad_tri = sm.clone(); avbdmct_put_u32(mut bad_tri, mc_off + 26 + 192 + 8, 99u32)
+    assert (try AvbdWorld.decode_state(bad_tri.view_of())).is_err()
+    let bad_md = sm.clone(); avbdmct_put_u64(mut bad_md, sm.len() - 16, 1u64)
+    assert (try AvbdWorld.decode_state(bad_md.view_of())).is_err()
+}

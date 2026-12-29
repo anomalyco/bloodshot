@@ -1,0 +1,499 @@
+/// Per-substep conservative CCD (point-triangle and edge-edge), barycentric
+/// sharp-edge/corner feature-contact collection, closing-jaw pinch detection,
+/// and post-solve anti-tunneling guard for `AvbdWorld` mesh colliders.
+///
+/// All items are `priv` in `namespace bloodshot`, deterministic in `f64`, and
+/// perform zero heap allocations once `AvbdMeshScratch` is warm.
+namespace bloodshot
+
+@inline
+priv fn avbdmc_lerp(a: space3d.Vec3, b: space3d.Vec3, t: f64) -> space3d.Vec3 {
+    f64vec_add_scaled(a, b.sub(a), t)
+}
+
+@inline
+priv fn avbdmc_swept_pt_aabb(p0: space3d.Vec3, p1: space3d.Vec3, pad: f64) -> ContactAabb {
+    ContactAabb {
+        lo: space3d.Vec3.new(std.f64.min(p0.x, p1.x) - pad, std.f64.min(p0.y, p1.y) - pad, std.f64.min(p0.z, p1.z) - pad),
+        hi: space3d.Vec3.new(std.f64.max(p0.x, p1.x) + pad, std.f64.max(p0.y, p1.y) + pad, std.f64.max(p0.z, p1.z) + pad),
+    }
+}
+
+@inline
+priv fn avbdmc_swept_seg_aabb(a0: space3d.Vec3, a1: space3d.Vec3, b0: space3d.Vec3, b1: space3d.Vec3, pad: f64) -> ContactAabb {
+    contact_aabb_merge(avbdmc_swept_pt_aabb(a0, a1, pad), avbdmc_swept_pt_aabb(b0, b1, pad))
+}
+
+@inline
+priv fn avbdmc_tri_at(col: MeshCollider, t: ContactTri, alpha: f64) -> (space3d.Vec3, space3d.Vec3, space3d.Vec3) {
+    (meshcol_vertex_pos(col, t.a, alpha), meshcol_vertex_pos(col, t.b, alpha), meshcol_vertex_pos(col, t.c, alpha))
+}
+
+@inline
+priv fn avbdmc_tri_vel(col: MeshCollider, t: ContactTri, w1: f64, w2: f64, w3: f64, dt: f64) -> space3d.Vec3 {
+    meshcol_vertex_vel(col, t.a, dt).scaled(w1)
+        .add(meshcol_vertex_vel(col, t.b, dt).scaled(w2))
+        .add(meshcol_vertex_vel(col, t.c, dt).scaled(w3))
+}
+
+@inline
+priv fn avbdmc_query_radius(col: MeshCollider, p: space3d.Vec3, search_r: f64) -> f64 {
+    if col.side == .ClosedSigned && !col.bvh.boxes.is_empty() && meshcol_aabb_dist_sq(col.bvh.boxes[0], p) == 0.0 {
+        MESHCOL_DIST_CAP
+    } else {
+        search_r
+    }
+}
+
+@inline
+priv fn avbdmc_approach_normal(
+    side: MeshColSide, diff: space3d.Vec3, dist: f64, pseudo: space3d.Vec3, rel_move: space3d.Vec3,
+) -> space3d.Vec3 {
+    let fb = if f64vec_len2(pseudo) > 0.5 { pseudo } else { space3d.Vec3.new(0.0, 1.0, 0.0) }
+    match side {
+        .TwoSided => {
+            if dist > AVBDMC_NORM_EPS { return diff.scaled(1.0 / dist) }
+            if rel_move.dot(fb) > 0.0 { fb.scaled(-1.0) } else { fb }
+        }
+        .ClosedSigned | .OneSided => {
+            if dist > AVBDMC_NORM_EPS {
+                let sgn = if diff.dot(fb) < 0.0 { -1.0 } else { 1.0 }
+                diff.scaled(sgn / dist)
+            } else { fb }
+        }
+    }
+}
+
+/// Find the earliest conservative `ccd_point_tri` impact for `p0 -> p1` against
+/// `col` moving `alpha0 -> alpha1`, returning `(plane_at_alpha1, vel, toi, d_prev)`.
+priv fn avbdmc_vertex_ccd(
+    col: MeshCollider, p0: space3d.Vec3, p1: space3d.Vec3,
+    alpha0: f64, alpha1: f64, dt: f64, offset: f64, mut qsc: MeshColScratch,
+) -> Option<(AvbdMeshPlane, space3d.Vec3, f64, f64)> {
+    bvh_query_aabb(col.bvh, avbdmc_swept_pt_aabb(p0, p1, offset), mut qsc.hits)
+    if qsc.hits.is_empty() { return .None }
+    let pm = contact_move(p0, p1)
+    let (found, best_toi, best_d, best_ti) = (false, 1.0f64, CONTACT_AABB_INF, 0u32)
+    for k in 0..qsc.hits.len() {
+        let ti = qsc.hits[k]
+        let t = col.tris[ti.to_u64()]
+        let (a0, b0, c0) = avbdmc_tri_at(col, t, alpha0)
+        let (a1, b1, c1) = avbdmc_tri_at(col, t, alpha1)
+        let toi = ccd_point_tri(pm, contact_move(a0, a1), contact_move(b0, b1), contact_move(c0, c1), offset)
+        if !(toi < 1.0) || (found && toi > best_toi) { continue }
+        let cp = closest_point_tri(avbdmc_lerp(p0, p1, toi), avbdmc_lerp(a0, a1, toi), avbdmc_lerp(b0, b1, toi), avbdmc_lerp(c0, c1, toi))
+        let better = !found || toi < best_toi || cp.dist < best_d || (cp.dist == best_d && ti < best_ti)
+        if better { found = true; best_toi = toi; best_d = cp.dist; best_ti = ti }
+    }
+    if !found { return .None }
+    let t = col.tris[best_ti.to_u64()]
+    let (a0, b0, c0) = avbdmc_tri_at(col, t, alpha0)
+    let (a1, b1, c1) = avbdmc_tri_at(col, t, alpha1)
+    let (at, bt, ct) = (avbdmc_lerp(a0, a1, best_toi), avbdmc_lerp(b0, b1, best_toi), avbdmc_lerp(c0, c1, best_toi))
+    let pt = avbdmc_lerp(p0, p1, best_toi)
+    let cp = closest_point_tri(pt, at, bt, ct)
+    let (w1, w2, w3) = (cp.w1, cp.w2, cp.w3)
+    let qt = at.scaled(w1).add(bt.scaled(w2)).add(ct.scaled(w3))
+    let q0 = a0.scaled(w1).add(b0.scaled(w2)).add(c0.scaled(w3))
+    let q1 = a1.scaled(w1).add(b1.scaled(w2)).add(c1.scaled(w3))
+    let in_face = w1 > MESHCOL_BARY_EPS && w2 > MESHCOL_BARY_EPS && w3 > MESHCOL_BARY_EPS
+    let pseudo = if in_face { meshcol_unit(bt.sub(at).cross(ct.sub(at))) }
+        else { meshcol_feature_normal(col, best_ti.to_u64(), w1, w2, w3) }
+    let rel = p1.sub(p0).sub(q1.sub(q0))
+    let n = avbdmc_approach_normal(col.side, pt.sub(qt), cp.dist, pseudo, rel)
+    if in_face {
+        let fn1 = meshcol_unit(b1.sub(a1).cross(c1.sub(a1)))
+        if f64vec_len2(fn1) > 0.5 { n = if fn1.dot(n) < 0.0 { fn1.scaled(-1.0) } else { fn1 } }
+    }
+    let vel = avbdmc_tri_vel(col, t, w1, w2, w3, dt)
+    let d_prev = p0.sub(q0).dot(n)
+    .Some((AvbdMeshPlane { point: q1, normal: n, offset, active: true }, vel, best_toi, d_prev))
+}
+
+/// Build the per-substep `(plane, vel, d_prev, d_min)` for one `(vertex, mesh_collider)` pair.
+priv fn avbdmc_build_vertex_plane(
+    col: MeshCollider, p0: space3d.Vec3, p1: space3d.Vec3,
+    alpha0: f64, alpha1: f64, dt: f64, offset: f64, search_r: f64,
+    mut qsc: MeshColScratch,
+) -> Option<(AvbdMeshPlane, space3d.Vec3, f64, f64)> {
+    let ccd = avbdmc_vertex_ccd(col, p0, p1, alpha0, alpha1, dt, offset, mut qsc)
+    let r1 = avbdmc_query_radius(col, p1, search_r)
+    let hit1 = meshcol_query_point_at(col, p1, r1, alpha1, dt, mut qsc)
+    if ccd is .Some((cp, cv, toi, dp)) {
+        // Keep the CCD plane whenever we crossed mid-substep or hit a TwoSided sheet,
+        // or when a thin closed/one-sided shell flipped the closest-point normal.
+        if col.side == .TwoSided || toi > 0.0 {
+            let dc = p1.sub(cp.point).dot(cp.normal)
+            return .Some((cp, cv, dp, std.f64.min(dp, dc)))
+        }
+        if hit1 is .Some(h1) && h1.normal.dot(cp.normal) > 0.0 && h1.signed_dist < search_r {
+            let pl = AvbdMeshPlane { point: h1.point, normal: h1.normal, offset, active: true }
+            return .Some((pl, h1.velocity, dp, std.f64.min(dp, h1.signed_dist)))
+        }
+        let dc = p1.sub(cp.point).dot(cp.normal)
+        return .Some((cp, cv, dp, std.f64.min(dp, dc)))
+    }
+    let .Some(h1) = hit1 else { return .None }
+    if !(h1.signed_dist < search_r) || f64vec_len2(h1.normal) < 0.5 { return .None }
+    let r0 = avbdmc_query_radius(col, p0, search_r)
+    let dp = match meshcol_query_point_at(col, p0, r0, alpha0, dt, mut qsc) {
+        .Some(h0) => h0.signed_dist,
+        .None => h1.signed_dist,
+    }
+    let pl = AvbdMeshPlane { point: h1.point, normal: h1.normal, offset, active: true }
+    .Some((pl, h1.velocity, dp, std.f64.min(dp, h1.signed_dist)))
+}
+
+/// Detect closing-jaw pinches across analytic solid + mesh colliders per vertex
+/// and softly cap opposing penalty stiffness while clearing ALM dual windup.
+priv fn avbdmc_detect_pinches(mut w: AvbdWorld, mut sc: AvbdScratch, inv_h2: f64) {
+    let (np, nc, nm) = (w.pos.len(), sc.frames.len(), w.mesh_colliders.len())
+    if nc + nm < 2 { return }
+    for i in 0..np {
+        let m = w.mass[i]
+        if !(m > 0.0) { continue }
+        sc.mesh.pinch_buf.clear()
+        let (pi, ri, iu) = (w.pos[i], w.radius[i], i.to_u32())
+        for ci in 0..nc {
+            if !sc.vert_active_col[i * nc + ci] { continue }
+            let (d, n) = solid_frame_sdf(sc.frames[ci], pi)
+            sc.mesh.pinch_buf.push(PinchContact { vert: iu, normal: n, gap: d - ri, body_id: ci.to_u32() })
+        }
+        for mi in 0..nm {
+            let pl = sc.mesh.planes[i * nm + mi]
+            if !pl.active { continue }
+            let gap = pi.sub(pl.point).dot(pl.normal) - pl.offset
+            sc.mesh.pinch_buf.push(PinchContact { vert: iu, normal: pl.normal, gap, body_id: (nc + mi).to_u32() })
+        }
+        if sc.mesh.pinch_buf.len() < 2 { continue }
+        let ps = tangle_detect_pinch_vertex(sc.mesh.pinch_buf.view_of(), AVBDMC_PINCH_COS)
+        if !ps.pinched { continue }
+        let k_cap = std.f64.clamp(AVBDMC_PINCH_K_MULT * m * inv_h2, AVBD_K_MIN, AVBDMC_PINCH_K_CAP)
+        sc.mesh.vert_pinched[i] = true
+        sc.mesh.pinch_k_cap[i] = k_cap
+        sc.vert_in_contact[i] = true
+        let (v_sum, cnt, max_sp) = (f64vec_zero(), 0u64, 0.0f64)
+        for ci in 0..nc {
+            let slot = i * nc + ci
+            if !sc.vert_active_col[slot] { continue }
+            let sv = solid_surface_vel(sc.frames[ci], pi)
+            v_sum = v_sum.add(sv); cnt += 1; max_sp = std.f64.max(max_sp, f64vec_len(sv))
+            w.solid_duals[slot] = AvbdSolidDual { k_n: k_cap, lam_n: 0.0, k_t: 0.5 * k_cap, lam_t: f64vec_zero() }
+        }
+        for mi in 0..nm {
+            let slot = i * nm + mi
+            if !sc.mesh.planes[slot].active { continue }
+            let sv = sc.mesh.plane_vels[slot]
+            v_sum = v_sum.add(sv); cnt += 1; max_sp = std.f64.max(max_sp, f64vec_len(sv))
+            w.mesh_duals[slot] = AvbdSolidDual { k_n: k_cap, lam_n: 0.0, k_t: 0.5 * k_cap, lam_t: f64vec_zero() }
+        }
+        sc.mesh.pinch_vel[i] = if cnt > 0 { v_sum.scaled(1.0 / cnt.to_f64()) } else { f64vec_zero() }
+        sc.mesh.pinch_speed_cap[i] = max_sp + 0.5
+    }
+}
+
+@inline
+priv fn avbdmc_push_feat(
+    mut sc: AvbdScratch, feat: AvbdMeshFeat, pl: AvbdMeshPlane, vel: space3d.Vec3,
+    key: u64, m_eff: f64, inv_h2: f64,
+) {
+    let k_init = std.f64.clamp(std.f64.max(AVBD_K_MIN, 80.0 * m_eff * inv_h2), AVBD_K_MIN, AVBD_K_MAX)
+    sc.mesh.feats.push(feat)
+    sc.mesh.feat_planes.push(pl)
+    sc.mesh.feat_vels.push(vel)
+    sc.mesh.feat_keys.push(key)
+    sc.mesh.feat_duals.push(AvbdSolidDual { k_n: k_init, lam_n: 0.0, k_t: k_init, lam_t: f64vec_zero() })
+}
+
+/// Best interior cloth-edge vs collider-edge contact for edge `ei` and collider `mi`.
+priv fn avbdmc_try_edge_feat(
+    w: AvbdWorld, mut sc: AvbdScratch, mi: u64, ei: u64,
+    alpha0: f64, alpha1: f64, dt: f64, inv_h2: f64, pad: f64,
+) {
+    let e = w.edges[ei]
+    let (ia, ib) = (e.a.to_u64(), e.b.to_u64())
+    if !(w.mass[ia] > 0.0 || w.mass[ib] > 0.0) { return }
+    if sc.mesh.vert_pinched[ia] || sc.mesh.vert_pinched[ib] { return }
+    let entry = w.mesh_colliders[mi]
+    let col = entry.col
+    let cm = entry.spec.margin.to_f64()
+    let max_off = std.f64.max(w.radius[ia], w.radius[ib]) + cm
+    let (p0, q0, p1, q1) = (sc.prev[ia], sc.prev[ib], w.pos[ia], w.pos[ib])
+    let reach = max_off + pad
+    bvh_query_aabb(col.bvh, avbdmc_swept_seg_aabb(p0, p1, q0, q1, reach), mut sc.mesh.query.hits)
+    if sc.mesh.query.hits.is_empty() { return }
+    let (found, best_toi, best_d, best_id) = (false, 1.0f64, reach, 0u64)
+    let (best_u, best_v, best_r, best_s, best_eid) = (0.0f64, 0.0f64, 0u32, 0u32, MESHCOL_NO_EDGE)
+    let (pm, qm) = (contact_move(p0, p1), contact_move(q0, q1))
+    for k in 0..sc.mesh.query.hits.len() {
+        let ti = sc.mesh.query.hits[k]
+        let t = col.tris[ti.to_u64()]
+        let te = col.tri_edges[ti.to_u64()]
+        let pairs: [(u32, u32, u32); 3] = [(t.a, t.b, te[0]), (t.b, t.c, te[1]), (t.c, t.a, te[2])]
+        for (ri, si, eid) in pairs {
+            let (r0, s0) = (meshcol_vertex_pos(col, ri, alpha0), meshcol_vertex_pos(col, si, alpha0))
+            let (r1, s1) = (meshcol_vertex_pos(col, ri, alpha1), meshcol_vertex_pos(col, si, alpha1))
+            let toi = ccd_edge_edge(pm, qm, contact_move(r0, r1), contact_move(s0, s1), max_off)
+            if found && toi > best_toi { continue }
+            let cp = if toi < 1.0 {
+                closest_edge_edge(avbdmc_lerp(p0, p1, toi), avbdmc_lerp(q0, q1, toi), avbdmc_lerp(r0, r1, toi), avbdmc_lerp(s0, s1, toi))
+            } else { closest_edge_edge(p1, q1, r1, s1) }
+            if cp.w0 >= AVBDMC_BARY_INT || cp.w1 >= AVBDMC_BARY_INT { continue }
+            if toi >= 1.0 && !(cp.dist < reach) { continue }
+            let id = meshcol_edge_key(ri, si)
+            if !found || toi < best_toi || cp.dist < best_d || (cp.dist == best_d && id < best_id) {
+                found = true; best_toi = toi; best_d = cp.dist; best_id = id
+                best_u = cp.w1; best_v = cp.w3; best_r = ri; best_s = si; best_eid = eid
+            }
+        }
+    }
+    if !found { return }
+    let (ba, bb) = (1.0 - best_u, best_u)
+    let off = ba * w.radius[ia] + bb * w.radius[ib] + cm
+    let qc1 = avbdmc_lerp(p1, q1, best_u)
+    let (pl, vel) = if col.side != .TwoSided && !(best_toi > 0.0 && best_toi < 1.0) {
+        let rq = avbdmc_query_radius(col, qc1, reach + 1.0e-4)
+        let .Some(h1) = meshcol_query_point_at(col, qc1, rq, alpha1, dt, mut sc.mesh.query) else { return }
+        if !(h1.signed_dist < off + pad) || f64vec_len2(h1.normal) < 0.5 { return }
+        let nm = w.mesh_colliders.len()
+        let (pa, pb) = (sc.mesh.planes[ia * nm + mi], sc.mesh.planes[ib * nm + mi])
+        let da = if pa.active { p1.sub(pa.point).dot(pa.normal) } else { CONTACT_AABB_INF }
+        let db = if pb.active { q1.sub(pb.point).dot(pb.normal) } else { CONTACT_AABB_INF }
+        if !(h1.signed_dist < std.f64.min(da, db) - 1.0e-6) { return }
+        (AvbdMeshPlane { point: h1.point, normal: h1.normal, offset: off, active: true }, h1.velocity)
+    } else {
+        let (r0, s0) = (meshcol_vertex_pos(col, best_r, alpha0), meshcol_vertex_pos(col, best_s, alpha0))
+        let (r1, s1) = (meshcol_vertex_pos(col, best_r, alpha1), meshcol_vertex_pos(col, best_s, alpha1))
+        let (rc0, rc1) = (avbdmc_lerp(r0, s0, best_v), avbdmc_lerp(r1, s1, best_v))
+        let qc0 = avbdmc_lerp(p0, q0, best_u)
+        let diff = avbdmc_lerp(qc0, qc1, best_toi).sub(avbdmc_lerp(rc0, rc1, best_toi))
+        let pseudo = if best_v <= MESHCOL_BARY_EPS { col.vert_normals[best_r.to_u64()] }
+            else if best_v >= 1.0 - MESHCOL_BARY_EPS { col.vert_normals[best_s.to_u64()] }
+            else if best_eid != MESHCOL_NO_EDGE { col.edge_normals[best_eid.to_u64()] }
+            else { col.vert_normals[best_r.to_u64()] }
+        let n = avbdmc_approach_normal(col.side, diff, f64vec_len(diff), pseudo, qc1.sub(qc0).sub(rc1.sub(rc0)))
+        let v = avbdmc_lerp(meshcol_vertex_vel(col, best_r, dt), meshcol_vertex_vel(col, best_s, dt), best_v)
+        (AvbdMeshPlane { point: rc1, normal: n, offset: off, active: true }, v)
+    }
+    let mu = std.f64.sqrt(entry.spec.friction.to_f64() * (ba * w.friction[ia] + bb * w.friction[ib]))
+    let feat = AvbdMeshFeat { a: e.a, b: e.b, c: e.b, mi: mi.to_u32(), ba, bb, bc: 0.0, offset: off, mu }
+    avbdmc_push_feat(mut sc, feat, pl, vel, avbdmc_feat_key(mi, 0, ei), 0.5 * (w.rest_mass[ia] + w.rest_mass[ib]), inv_h2)
+}
+
+/// Best interior collider-vertex vs cloth-triangle contact for tri `ti` and collider `mi`.
+priv fn avbdmc_try_tri_feat(
+    w: AvbdWorld, mut sc: AvbdScratch, mi: u64, ti: u64,
+    alpha0: f64, alpha1: f64, dt: f64, inv_h2: f64, pad: f64,
+) {
+    let ct = w.tris[ti]
+    let (ia, ib, ic) = (ct.a.to_u64(), ct.b.to_u64(), ct.c.to_u64())
+    if !(w.mass[ia] > 0.0 || w.mass[ib] > 0.0 || w.mass[ic] > 0.0) { return }
+    if sc.mesh.vert_pinched[ia] || sc.mesh.vert_pinched[ib] || sc.mesh.vert_pinched[ic] { return }
+    let entry = w.mesh_colliders[mi]
+    let col = entry.col
+    let cm = entry.spec.margin.to_f64()
+    let max_off = std.f64.max(w.radius[ia], std.f64.max(w.radius[ib], w.radius[ic])) + cm
+    let reach = max_off + pad
+    let box = contact_aabb_swept_tri(sc.prev.view_of(), w.pos.view_of(), ContactTri { a: ct.a, b: ct.b, c: ct.c }, reach)
+    bvh_query_aabb(col.bvh, box, mut sc.mesh.query.hits)
+    if sc.mesh.query.hits.is_empty() { return }
+    let (a0, b0, c0) = (sc.prev[ia], sc.prev[ib], sc.prev[ic])
+    let (a1, b1, c1) = (w.pos[ia], w.pos[ib], w.pos[ic])
+    let (am, bm, cmm) = (contact_move(a0, a1), contact_move(b0, b1), contact_move(c0, c1))
+    let (found, best_toi, best_d, best_cv) = (false, 1.0f64, reach, 0u32)
+    let (bw1, bw2, bw3) = (0.0f64, 0.0f64, 0.0f64)
+    for k in 0..sc.mesh.query.hits.len() {
+        let mt = col.tris[sc.mesh.query.hits[k].to_u64()]
+        for cv in [mt.a, mt.b, mt.c] {
+            let (v0, v1) = (meshcol_vertex_pos(col, cv, alpha0), meshcol_vertex_pos(col, cv, alpha1))
+            let toi = ccd_point_tri(contact_move(v0, v1), am, bm, cmm, max_off)
+            if found && toi > best_toi { continue }
+            let cp = if toi < 1.0 {
+                closest_point_tri(avbdmc_lerp(v0, v1, toi), avbdmc_lerp(a0, a1, toi), avbdmc_lerp(b0, b1, toi), avbdmc_lerp(c0, c1, toi))
+            } else { closest_point_tri(v1, a1, b1, c1) }
+            if cp.w1 >= AVBDMC_BARY_INT || cp.w2 >= AVBDMC_BARY_INT || cp.w3 >= AVBDMC_BARY_INT { continue }
+            if toi >= 1.0 && !(cp.dist < reach) { continue }
+            if !found || toi < best_toi || cp.dist < best_d || (cp.dist == best_d && cv < best_cv) {
+                found = true; best_toi = toi; best_d = cp.dist; best_cv = cv
+                bw1 = cp.w1; bw2 = cp.w2; bw3 = cp.w3
+            }
+        }
+    }
+    if !found { return }
+    let off = bw1 * w.radius[ia] + bw2 * w.radius[ib] + bw3 * w.radius[ic] + cm
+    let qc1 = a1.scaled(bw1).add(b1.scaled(bw2)).add(c1.scaled(bw3))
+    let (pl, vel) = if col.side != .TwoSided && !(best_toi > 0.0 && best_toi < 1.0) {
+        let rq = avbdmc_query_radius(col, qc1, reach + 1.0e-4)
+        let .Some(h1) = meshcol_query_point_at(col, qc1, rq, alpha1, dt, mut sc.mesh.query) else { return }
+        if !(h1.signed_dist < off + pad) || f64vec_len2(h1.normal) < 0.5 { return }
+        let nm = w.mesh_colliders.len()
+        let (pa, pb, pc) = (sc.mesh.planes[ia * nm + mi], sc.mesh.planes[ib * nm + mi], sc.mesh.planes[ic * nm + mi])
+        let da = if pa.active { a1.sub(pa.point).dot(pa.normal) } else { CONTACT_AABB_INF }
+        let db = if pb.active { b1.sub(pb.point).dot(pb.normal) } else { CONTACT_AABB_INF }
+        let dc = if pc.active { c1.sub(pc.point).dot(pc.normal) } else { CONTACT_AABB_INF }
+        if !(h1.signed_dist < std.f64.min(da, std.f64.min(db, dc)) - 1.0e-6) { return }
+        (AvbdMeshPlane { point: h1.point, normal: h1.normal, offset: off, active: true }, h1.velocity)
+    } else {
+        let (v0, v1) = (meshcol_vertex_pos(col, best_cv, alpha0), meshcol_vertex_pos(col, best_cv, alpha1))
+        let qc0 = a0.scaled(bw1).add(b0.scaled(bw2)).add(c0.scaled(bw3))
+        let diff = avbdmc_lerp(qc0, qc1, best_toi).sub(avbdmc_lerp(v0, v1, best_toi))
+        let n = avbdmc_approach_normal(col.side, diff, f64vec_len(diff), col.vert_normals[best_cv.to_u64()], qc1.sub(qc0).sub(v1.sub(v0)))
+        (AvbdMeshPlane { point: v1, normal: n, offset: off, active: true }, meshcol_vertex_vel(col, best_cv, dt))
+    }
+    let pf = bw1 * w.friction[ia] + bw2 * w.friction[ib] + bw3 * w.friction[ic]
+    let mu = std.f64.sqrt(entry.spec.friction.to_f64() * pf)
+    let feat = AvbdMeshFeat { a: ct.a, b: ct.b, c: ct.c, mi: mi.to_u32(), ba: bw1, bb: bw2, bc: bw3, offset: off, mu }
+    let m_eff = (w.rest_mass[ia] + w.rest_mass[ib] + w.rest_mass[ic]) / 3.0
+    avbdmc_push_feat(mut sc, feat, pl, vel, avbdmc_feat_key(mi, 1, ti), m_eff, inv_h2)
+}
+
+/// Prepare vertex and feature mesh-collider contacts, warm-start ALM duals,
+/// mark BDF2 contact-touched vertices, and detect closing-jaw pinches.
+priv fn avbdmc_prepare_substep(
+    mut w: AvbdWorld, mut sc: AvbdScratch, sub: u32, substeps: u32,
+    dt: f64, inv_h2: f64, alpha: f64, gamma: f64, max_disp: f64,
+) {
+    let (np, nm) = (w.pos.len(), w.mesh_colliders.len())
+    let inv_s = 1.0 / substeps.to_f64()
+    let (alpha0, alpha1) = (sub.to_f64() * inv_s, (sub + 1u32).to_f64() * inv_s)
+    fill_scratch_vec(mut sc.mesh.col_disp, nm, 0.0)
+    for mi in 0..nm {
+        if !w.mesh_colliders[mi].moving { continue }
+        let col = w.mesh_colliders[mi].col
+        let md2: f64 = 0.0
+        for vi in 0..col.curr_pos.len() {
+            let d2 = f64vec_len2(col.curr_pos[vi].sub(col.prev_pos[vi]))
+            if d2 > md2 { md2 = d2 }
+        }
+        sc.mesh.col_disp[mi] = std.f64.sqrt(md2) * inv_s
+    }
+    fill_scratch_vec(mut sc.mesh.planes, np * nm, avbdmc_empty_plane())
+    fill_scratch_vec(mut sc.mesh.plane_vels, np * nm, f64vec_zero())
+    fill_scratch_vec(mut sc.mesh.prev_pen_n, np, f64vec_zero())
+    fill_scratch_vec(mut sc.mesh.prev_pen_v, np, f64vec_zero())
+    fill_scratch_vec(mut sc.mesh.vert_pinched, np, false)
+    fill_scratch_vec(mut sc.mesh.pinch_k_cap, np, AVBD_K_MAX)
+    fill_scratch_vec(mut sc.mesh.pinch_vel, np, f64vec_zero())
+    fill_scratch_vec(mut sc.mesh.pinch_speed_cap, np, 0.0)
+    for i in 0..np {
+        let m = w.mass[i]
+        if !(m > 0.0) { continue }
+        let (p0, p1, ri) = (sc.prev[i], w.pos[i], w.radius[i])
+        let kf_n = std.f64.clamp(std.f64.max(AVBD_K_MIN, 400.0 * m * inv_h2), AVBD_K_MIN, AVBD_K_MAX)
+        let kf_t = std.f64.clamp(std.f64.max(AVBD_K_MIN, 100.0 * m * inv_h2), AVBD_K_MIN, AVBD_K_MAX)
+        for mi in 0..nm {
+            let slot = i * nm + mi
+            let off = ri + w.mesh_colliders[mi].spec.margin.to_f64()
+            let sr = off + std.f64.max(0.002, 2.0 * (max_disp + sc.mesh.col_disp[mi]) + 0.001)
+            let .Some((pl, vel, dp, dm)) = avbdmc_build_vertex_plane(w.mesh_colliders[mi].col, p0, p1, alpha0, alpha1, dt, off, sr, mut sc.mesh.query) else {
+                w.mesh_duals[slot] = empty_solid_dual(); continue
+            }
+            sc.mesh.planes[slot] = pl
+            sc.mesh.plane_vels[slot] = vel
+            if dp < off - 1.0e-7 && f64vec_len2(sc.mesh.prev_pen_n[i]) < 0.5 {
+                sc.mesh.prev_pen_n[i] = pl.normal; sc.mesh.prev_pen_v[i] = vel
+            }
+            let old = w.mesh_duals[slot]
+            let kn = std.f64.clamp(gamma * old.k_n, kf_n, AVBD_K_MAX)
+            let kt = std.f64.clamp(gamma * old.k_t, kf_t, AVBD_K_MAX)
+            let ln = if dp - off < 0.0005 { std.f64.min(alpha * old.lam_n, 0.0) } else { 0.0 }
+            let lt = if ln < 0.0 { f64vec_tangent(old.lam_t.scaled(alpha), pl.normal) } else { f64vec_zero() }
+            w.mesh_duals[slot] = AvbdSolidDual { k_n: kn, lam_n: ln, k_t: kt, lam_t: lt }
+            if dm - off < 1.0e-4 { sc.vert_in_contact[i] = true }
+        }
+    }
+    avbdmc_detect_pinches(mut w, mut sc, inv_h2)
+    sc.mesh.feats.clear(); sc.mesh.feat_planes.clear(); sc.mesh.feat_vels.clear()
+    sc.mesh.feat_duals.clear(); sc.mesh.feat_keys.clear()
+    for mi in 0..nm {
+        let pad = std.f64.max(0.001, max_disp + sc.mesh.col_disp[mi] + 0.0005)
+        for ei in 0..w.edges.len() { avbdmc_try_edge_feat(w, mut sc, mi, ei, alpha0, alpha1, dt, inv_h2, pad) }
+        for ti in 0..w.tris.len() { avbdmc_try_tri_feat(w, mut sc, mi, ti, alpha0, alpha1, dt, inv_h2, pad) }
+    }
+    let (n_old, oi) = (w.mesh_feat_duals.len(), 0u64)
+    let nf = sc.mesh.feats.len()
+    for k in 0..nf {
+        let f = sc.mesh.feats[k]; let pl = sc.mesh.feat_planes[k]
+        let (ia, ib, ic) = (f.a.to_u64(), f.b.to_u64(), f.c.to_u64())
+        let pc = w.pos[ia].scaled(f.ba).add(w.pos[ib].scaled(f.bb)).add(w.pos[ic].scaled(f.bc))
+        let key = sc.mesh.feat_keys[k]
+        while oi < n_old && w.mesh_feat_duals[oi].key < key { oi += 1 }
+        if oi < n_old && w.mesh_feat_duals[oi].key == key {
+            let old = w.mesh_feat_duals[oi].dual; let cur = sc.mesh.feat_duals[k]
+            let kn = std.f64.clamp(gamma * old.k_n, cur.k_n, AVBD_K_MAX)
+            let kt = std.f64.clamp(gamma * old.k_t, cur.k_t, AVBD_K_MAX)
+            let ln = if pc.sub(pl.point).dot(pl.normal) - f.offset < 0.0005 { std.f64.min(alpha * old.lam_n, 0.0) } else { 0.0 }
+            let lt = if ln < 0.0 { f64vec_tangent(old.lam_t.scaled(alpha), pl.normal) } else { f64vec_zero() }
+            sc.mesh.feat_duals[k] = AvbdSolidDual { k_n: kn, lam_n: ln, k_t: kt, lam_t: lt }
+        }
+        if pc.sub(pl.point).dot(pl.normal) - f.offset < 1.0e-4 {
+            sc.vert_in_contact[ia] = true; sc.vert_in_contact[ib] = true
+            if f.bc > 0.0 { sc.vert_in_contact[ic] = true }
+        }
+    }
+    fill_scratch_vec(mut sc.mesh.fc_offsets, np + 1, 0u32)
+    for k in 0..nf {
+        let f = sc.mesh.feats[k]
+        sc.mesh.fc_offsets[f.a.to_u64() + 1] += 1u32
+        sc.mesh.fc_offsets[f.b.to_u64() + 1] += 1u32
+        if f.bc > 0.0 { sc.mesh.fc_offsets[f.c.to_u64() + 1] += 1u32 }
+    }
+    for i in 0..np { sc.mesh.fc_offsets[i + 1] += sc.mesh.fc_offsets[i] }
+    fill_scratch_vec(mut sc.mesh.fc_cursor, np, 0u32)
+    for i in 0..np { sc.mesh.fc_cursor[i] = sc.mesh.fc_offsets[i] }
+    fill_scratch_vec(mut sc.mesh.fc_items, sc.mesh.fc_offsets[np].to_u64(), AvbdInc { elem: 0u32, slot: 0u32 })
+    for k in 0..nf {
+        let f = sc.mesh.feats[k]; let ku = k.to_u32()
+        for (vi, sl, bw) in [(f.a.to_u64(), 0u32, f.ba), (f.b.to_u64(), 1u32, f.bb), (f.c.to_u64(), 2u32, f.bc)] {
+            if sl == 2u32 && !(bw > 0.0) { continue }
+            sc.mesh.fc_items[sc.mesh.fc_cursor[vi].to_u64()] = AvbdInc { elem: ku, slot: sl }
+            sc.mesh.fc_cursor[vi] += 1u32
+        }
+    }
+}
+
+/// Commit persistent feature duals and run a conservative post-solve CCD guard
+/// on non-pinched vertices/features so extreme impacts never tunnel.
+priv fn avbdmc_enforce_ccd(mut w: AvbdWorld, mut sc: AvbdScratch, sub: u32, substeps: u32) {
+    w.mesh_feat_duals.clear()
+    for k in 0..sc.mesh.feats.len() {
+        let d = sc.mesh.feat_duals[k]
+        if d.lam_n < 0.0 { w.mesh_feat_duals.push(AvbdTriSolidEntry { key: sc.mesh.feat_keys[k], dual: d }) }
+    }
+    let (np, nm) = (w.pos.len(), w.mesh_colliders.len())
+    let inv_s = 1.0 / substeps.to_f64()
+    let (alpha0, alpha1) = (sub.to_f64() * inv_s, (sub + 1u32).to_f64() * inv_s)
+    for i in 0..np {
+        if !(w.mass[i] > 0.0) || sc.mesh.vert_pinched[i] { continue }
+        for mi in 0..nm {
+            let off = w.radius[i] + w.mesh_colliders[mi].spec.margin.to_f64()
+            let safe = std.f64.max(0.5 * off, AVBDMC_MIN_SAFE_SEP)
+            let pl = sc.mesh.planes[i * nm + mi]
+            if pl.active {
+                let d = w.pos[i].sub(pl.point).dot(pl.normal)
+                if d < safe { w.pos[i] = f64vec_add_scaled(w.pos[i], pl.normal, safe - d); sc.vert_in_contact[i] = true }
+            }
+            let pi_cur = w.pos[i]
+            if avbdmc_vertex_ccd(w.mesh_colliders[mi].col, sc.prev[i], pi_cur, alpha0, alpha1, 1.0, safe, mut sc.mesh.query) is .Some((cp, _, _, _)) {
+                let d = w.pos[i].sub(cp.point).dot(cp.normal)
+                if d < safe { w.pos[i] = f64vec_add_scaled(w.pos[i], cp.normal, safe - d); sc.vert_in_contact[i] = true }
+            }
+        }
+    }
+    for k in 0..sc.mesh.feats.len() {
+        let f = sc.mesh.feats[k]; let pl = sc.mesh.feat_planes[k]
+        let (ia, ib, ic) = (f.a.to_u64(), f.b.to_u64(), f.c.to_u64())
+        if sc.mesh.vert_pinched[ia] || sc.mesh.vert_pinched[ib] || (f.bc > 0.0 && sc.mesh.vert_pinched[ic]) { continue }
+        let safe = std.f64.max(0.5 * f.offset, AVBDMC_MIN_SAFE_SEP)
+        let p = w.pos[ia].scaled(f.ba).add(w.pos[ib].scaled(f.bb)).add(w.pos[ic].scaled(f.bc))
+        let d = p.sub(pl.point).dot(pl.normal)
+        if !(d < safe) { continue }
+        let (wa, wb, wc) = (if w.mass[ia] > 0.0 { f.ba } else { 0.0 }, if w.mass[ib] > 0.0 { f.bb } else { 0.0 }, if f.bc > 0.0 && w.mass[ic] > 0.0 { f.bc } else { 0.0 })
+        let den = wa * wa + wb * wb + wc * wc
+        if !(den > 1.0e-12) { continue }
+        let s = (safe - d) / den
+        if wa > 0.0 { w.pos[ia] = f64vec_add_scaled(w.pos[ia], pl.normal, s * wa); sc.vert_in_contact[ia] = true }
+        if wb > 0.0 { w.pos[ib] = f64vec_add_scaled(w.pos[ib], pl.normal, s * wb); sc.vert_in_contact[ib] = true }
+        if wc > 0.0 { w.pos[ic] = f64vec_add_scaled(w.pos[ic], pl.normal, s * wc); sc.vert_in_contact[ic] = true }
+    }
+}
