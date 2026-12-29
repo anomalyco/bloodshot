@@ -8,6 +8,7 @@ uint coal_count(texture3d<half> map) {
     return (map.get_width() / 8) * (map.get_height() / 8) * (map.get_depth() / 16);
 }
 CoalLight coal_pick(device const CoalLight *lights, uint n, float u) {
+    if (n == 0u) return CoalLight{float4(0), float4(0)};
     float total = lights[n - 1].power.w;
     if (!(total > 0)) return CoalLight{float4(0), float4(0)};
     uint lo = 0, hi = n - 1;
@@ -19,6 +20,33 @@ CoalLight coal_pick(device const CoalLight *lights, uint n, float u) {
     CoalLight pick = lights[lo];
     pick.power.xyz *= total / max(1e-20f, dot(pick.power.xyz, float3(1)));
     return pick;
+}
+// Unbiased 4-candidate stratified RIS (Talbot et al. 2005) over the global
+// power CDF with target p_hat(i) = power_i / (d_i^2 + r_i^2). Since
+// coal_pick already returns L_i / p(i) with p(i) = power_i / total, the
+// candidate weight simplifies to 1 / (d_i^2 + r_i^2) (strictly > 0 for every
+// nonzero emitter) and the unbiased estimator factor is wSum / (M * chosenW).
+inline CoalLight coal_pick_ris(device const CoalLight *lights, uint n, float3 pos, float u0, uint seed) {
+    if (n <= 1u) return coal_pick(lights, n, u0);
+    if (!(lights[n - 1u].power.w > 0.f)) return CoalLight{float4(0), float4(0)};
+    constexpr uint kM = 4u;
+    CoalLight chosen = CoalLight{float4(0), float4(0)};
+    float wSum = 0.f, chosenW = 0.f;
+    [[unroll]] for (uint k = 0u; k < kM; ++k) {
+        float uk = min((u0 + float(k)) * (1.f / float(kM)), 0.99999994f);
+        CoalLight c = coal_pick(lights, n, uk);
+        if (!(dot(c.power.xyz, float3(1.f)) > 0.f)) continue;
+        float3 off = c.center.xyz - pos;
+        float w = 1.f / max(dot(off, off) + max(c.center.w, 0.f), 1e-10f);
+        wSum += w;
+        if (chosenW == 0.f || uniform01(seed ^ (0x9e3779b9u * (k + 1u))) * wSum < w) {
+            chosen = c;
+            chosenW = w;
+        }
+    }
+    if (!(chosenW > 0.f)) return CoalLight{float4(0), float4(0)};
+    chosen.power.xyz *= wSum / (float(kM) * chosenW);
+    return chosen;
 }
 
 // Shared volume packet and grid samplers for steam, droplets and light connections.
@@ -185,51 +213,128 @@ inline float4 ae_bspline4(ThermalGrid tex, float3 uv) {
     return mix(mix(c00, c10, s1.y), mix(c01, c11, s1.y), s1.z);
 }
 
-float thermal_shadow(ThermalGrid map, constant Camera &cam, float3 p, float3 d, float end, float time, float u) {
+// Single-tap extinction read when both shutter halves are identical (shutter == 0),
+// preserving the D3 negative-alpha inverse-centimetre decode from thermal_at().
+inline float thermal_alpha_at(ThermalGrid map, float3 uv, float time, bool staticVol) {
+    if (!staticVol) return thermal_at(map, uv, time).a;
+    constexpr sampler sample_volume(coord::normalized, address::clamp_to_edge, filter::linear);
+    float dz = 1.f / float(map.get_depth());
+    float a = float(map.sample(sample_volume, float3(uv.xy, .5f * clamp(uv.z, dz, 1.f - dz)), level(0.f)).a);
+    return a < 0.f ? a * -1000.f : a;
+}
+
+float thermal_shadow(ThermalGrid map, constant Camera &cam, float3 p, float3 d, float end, float time, float u,
+                     constant float4 *excl = nullptr, uint exclCount = 0u, bool staticVol = false) {
     float2 range = air_chord(cam, p, d, end);
     if (range.y <= range.x) return 1;
     float feather = cam.aerosol.w > 0.f ? cam.extent.w : 0.f;
     float step = (range.y - range.x) / 36;
-    float3 a = grid_uv(cam, p + d * (range.x + step * u));
+    float t0 = range.x + step * u;
+    float3 a = grid_uv(cam, p + d * t0);
     float3 delta = .5f * step * d / cam.extent.xyz;
+    bool useExcl = excl != nullptr && exclCount > 0u;
     float mass = 0;
     [[unroll(1)]] for (int i = 0; i < 36; ++i) {
-        float3 uv = a + float(i) * delta;
-        mass += thermal_at(map, uv, time).a * ae_box_feather(uv, feather);
-        if (mass * step > 9.2f) return 0;
+        float keep = useExcl ? volume_exclude_mask(excl, exclCount, p + d * (t0 + float(i) * step)) : 1.f;
+        if (keep > 0.f) {
+            float3 uv = a + float(i) * delta;
+            mass += thermal_alpha_at(map, uv, time, staticVol) * ae_box_feather(uv, feather) * keep;
+            if (mass * step > 12.f) return 0;
+        }
     }
     return exp(-mass * step);
 }
 
-inline float thermal_shadow_box(ThermalGrid map, device const PlumeGpuDesc &pd,
-                                float3 p, float3 d, float end, float time, float u) {
+inline float thermal_shadow_box(ThermalGrid map, ThermalGrid maj, bool hasMaj, device const PlumeGpuDesc &pd,
+                                float3 p, float3 d, float end, float time, float u,
+                                constant float4 *excl = nullptr, uint exclCount = 0u) {
     if (pd.activeCenter.w <= 0.5f) return 1.f;
     float2 range = ae_box_chord(pd.activeCenter.xyz, pd.activeExtent.xyz, p, d, end);
     if (range.y <= range.x) return 1.f;
     float3 center = pd.center.xyz, extent = pd.extent.xyz;
     float feather = pd.extent.w;
+    bool staticVol = pd.sunRad.w > 0.5f;
+    bool useExcl = excl != nullptr && exclCount > 0u;
     float step = (range.y - range.x) / 36.f;
-    float3 a = ae_box_uv(center, extent, p + d * (range.x + step * u));
+    float uc = clamp(u, 0.f, 0.99999994f);
+    // Amanatides-Woo DDA over the 8^3 majorant grid (which spans both shutter
+    // endpoints plus a 2-voxel halo), skipping empty bricks while preserving
+    // the exact 36-step jittered quadrature points on occupied bricks.
+    if (hasMaj) {
+        int3 md = int3(maj.get_width(), maj.get_height(), maj.get_depth());
+        if (all(md > 0)) {
+            float3 u0 = clamp(ae_box_uv(center, extent, p + d * range.x), 1e-5f, 1.f - 1e-5f);
+            int3 cell = clamp(int3(u0 * float3(md)), int3(0), md - 1);
+            int3 cstep = select(int3(-1), int3(1), d >= 0.f);
+            float3 csz = (2.f * extent) / float3(md);
+            float3 nextB = (float3(cell) + select(float3(0.f), float3(1.f), d >= 0.f)) * csz + (center - extent);
+            float3 safeD = select(d, float3(1.f), abs(d) <= 1e-8f);
+            float3 tMax = select(float3(INFINITY), (nextB - p) / safeD, abs(d) > 1e-8f);
+            float3 tDelta = select(float3(INFINITY), abs(csz / safeD), abs(d) > 1e-8f);
+            int maxIter = md.x + md.y + md.z + 3;
+            float tau = 0.f, t = range.x;
+            uint i = 0u;
+            [[unroll(1)]] for (int iter = 0; iter < maxIter && t < range.y && i < 36u; ++iter) {
+                float tNext = min(range.y, min(tMax.x, min(tMax.y, tMax.z)));
+                float ts = range.x + (float(i) + uc) * step;
+                if (ts < tNext) {
+                    if (float(maj.read(uint3(cell)).x) > 1e-5f) {
+                        [[unroll(1)]] for (; i < 36u; ++i) {
+                            float ti = range.x + (float(i) + uc) * step;
+                            if (ti >= tNext) break;
+                            float3 wp = p + d * ti;
+                            float keep = useExcl ? volume_exclude_mask(excl, exclCount, wp) : 1.f;
+                            if (keep > 0.f) {
+                                float3 uv = ae_box_uv(center, extent, wp);
+                                tau += thermal_alpha_at(map, uv, time, staticVol) * ae_box_feather(uv, feather) * keep * step;
+                                if (tau > 12.f) return 0.f;
+                            }
+                        }
+                    } else {
+                        uint adv = uint((tNext - ts) / step);
+                        if (adv > 1u) i = min(36u, i + adv - 1u);
+                        while (i < 36u && range.x + (float(i) + uc) * step < tNext) ++i;
+                    }
+                }
+                t = max(t, tNext);
+                if (tMax.x <= tMax.y && tMax.x <= tMax.z) { tMax.x += tDelta.x; cell.x += cstep.x; }
+                else if (tMax.y <= tMax.z)                { tMax.y += tDelta.y; cell.y += cstep.y; }
+                else                                      { tMax.z += tDelta.z; cell.z += cstep.z; }
+                if (any(cell < 0) || any(cell >= md)) break;
+            }
+            return exp(-tau);
+        }
+    }
+    float t0 = range.x + step * uc;
+    float3 a = ae_box_uv(center, extent, p + d * t0);
     float3 delta = .5f * step * d / extent;
     float mass = 0.f;
     [[unroll(1)]] for (int i = 0; i < 36; ++i) {
-        float3 uv = a + float(i) * delta;
-        mass += thermal_at(map, uv, time).a * ae_box_feather(uv, feather);
-        if (mass * step > 9.2f) return 0.f;
+        float keep = useExcl ? volume_exclude_mask(excl, exclCount, p + d * (t0 + float(i) * step)) : 1.f;
+        if (keep > 0.f) {
+            float3 uv = a + float(i) * delta;
+            mass += thermal_alpha_at(map, uv, time, staticVol) * ae_box_feather(uv, feather) * keep;
+            if (mass * step > 12.f) return 0.f;
+        }
     }
     return exp(-mass * step);
 }
 
 inline float thermal_shadow_all(device const MapBank &bank, ThermalGrid hot, constant Camera &cam,
-                                float3 p, float3 d, float end, float time, float u) {
+                                float3 p, float3 d, float end, float time, float u,
+                                constant float4 *excl = nullptr, uint exclCount = 0u, bool staticVol = false) {
     uint n = plume_count(bank);
-    if (n <= 1u) return thermal_shadow(hot, cam, p, d, end, time, u);
+    if (n <= 1u) return thermal_shadow(hot, cam, p, d, end, time, u, excl, exclCount, staticVol);
     device const PlumeTable *tbl = plume_table(bank);
     float tr = 1.f;
     [[unroll(1)]] for (uint i = 0u; i < n; ++i) {
         device const PlumeGpuDesc &pd = tbl->slot[i];
-        tr *= thermal_shadow_box(bank.plumeTex[i * kPlumeTexPerSlot], pd, p, d, end, time, u);
-        if (tr < 1e-4f) return 0.f;
+        uint base = i * kPlumeTexPerSlot;
+        ThermalGrid map = bank.plumeTex[base];
+        bool hasMaj = int(pd.mode.x + 0.5f) != 0 && (pd.meta.x & kPlumeFlagMaj) != 0u;
+        ThermalGrid maj = hasMaj ? bank.plumeTex[base + 3u] : map;
+        tr *= thermal_shadow_box(map, maj, hasMaj, pd, p, d, end, time, u, excl, exclCount);
+        if (tr < 6e-6f) return 0.f;
     }
     return tr;
 }

@@ -447,9 +447,11 @@ float thermal_cone(Lobes m,float3 v,float3 l) {
 // query keeps each intervening branch and both sides of a pane.
 Response fire_sample(World scene,device const Object *objects,device const MapBank &bank,
                         constant Camera &cam,ThermalGrid hot,constant CryoSet &cold,device const CoalLight *lights,
-                        float3 pos,float3 v,Lobes m,float3 u,float time,uint2 seed,bool last) {
+                        float3 pos,float3 v,Lobes m,float3 u,float time,uint2 seed,bool last,
+                        constant float4 *excl=nullptr,uint exclCount=0u,bool staticVol=false,uint countHint=0u) {
     Response none={float3(0),float3(0),0};
-    CoalLight glow=coal_pick(lights,coal_count(hot),u.x);
+    uint nCoal=countHint>0u ? countHint : coal_count(hot);
+    CoalLight glow=coal_pick_ris(lights,nCoal,pos,u.x,hash32(seed.x^0x51f2b3c7u)^seed.y);
     if (peak(glow.power.xyz)<=0) return none;
     float3 offset=glow.center.xyz-pos;
     float radius2=glow.center.w;
@@ -467,7 +469,7 @@ Response fire_sample(World scene,device const Object *objects,device const MapBa
     float3 filter=visibility(scene,objects,bank,start,l,d,time,fiber_exit(scene,objects,m,start,l,d,time,2u),0u,
         has_glass && has_filter && spatial_filter(cam) && winsorize(cam) && !has_dispersion && !has_photons && uint(cam.quality.y)>=4u);
     if (peak(filter)<=0) return none;
-    float through=thermal_shadow_all(bank,hot,cam,start,l,d,time,uniform01(seed.x));
+    float through=thermal_shadow_all(bank,hot,cam,start,l,d,time,uniform01(seed.x),excl,exclCount,staticVol);
     if (has_cryo) through*=exp(-cryo_tau(cold,start,l,d));
     float3 flux=filter*glow.power.xyz*through*transmittance(cam,start,l,d,seed)/(d2+radius2);
     Response f=evaluate(m,v,l);
@@ -479,14 +481,71 @@ Response fire_sample(World scene,device const Object *objects,device const MapBa
 // inverse PDF. A common random rotation preserves each marginal.
 Response fire_incident(World scene,device const Object *objects,device const MapBank &bank,
                         constant Camera &cam,ThermalGrid hot,constant CryoSet &cold,device const CoalLight *lights,
-                        float3 pos,float3 v,Lobes m,float3 u,float time,uint2 seed,bool last,uint strata) {
+                        float3 pos,float3 v,Lobes m,float3 u,float time,uint2 seed,bool last,uint strata,
+                        constant float4 *excl=nullptr,uint exclCount=0u,bool staticVol=false) {
     Response sum={float3(0),float3(0),0};
     uint count=max(strata,1u);
     [[unroll(1)]] for (uint j=0;j<count;++j) {
         float3 s=float3((u.x+float(j))/float(count),fract(u.yz+float(j)*float2(.618034f,.414214f)));
-        Response f=fire_sample(scene,objects,bank,cam,hot,cold,lights,pos,v,m,s,time,seed+17u*j,last);
+        Response f=fire_sample(scene,objects,bank,cam,hot,cold,lights,pos,v,m,s,time,seed+17u*j,last,excl,exclCount,staticVol);
         sum.diffuse+=f.diffuse;
         sum.gloss+=f.gloss;
+    }
+    return Response{sum.diffuse/float(count),sum.gloss/float(count),0};
+}
+
+// Unbiased multi-plume importance sampling (Conty Estevez & Kulla 2018):
+// weight each emitting plume by total_power / (dist2_to_active_box + r^2)
+// and stratify all primary-hit strata across the combined plume CDF.
+Response fire_incident_multi(World scene,device const Object *objects,device const MapBank &bank,
+                             constant Camera &cam,device const PlumeTable *pt,uint pc,constant CryoSet &cold,
+                             float3 pos,float3 v,Lobes m,float3 u,float time,uint2 seed,bool last,bool primary,
+                             constant float4 *excl,uint exclCount) {
+    Response sum={float3(0),float3(0),0};
+    device const CoalLight *base=reinterpret_cast<device const CoalLight *>(bank.plumeEmbers);
+    float cdf[kPlumeMax];
+    uint idx[kPlumeMax];
+    uint nAct=0u;
+    float sumW=0.f;
+    bool anyComb=false;
+    for (uint pi=0u;pi<pc;++pi) {
+        device const PlumeGpuDesc &pd=pt->slot[pi];
+        if ((pd.meta.x & kPlumeFlagEmbers)==0u || pd.meta.z==0u) continue;
+        float power=base[pd.meta.y+pd.meta.z-1u].power.w;
+        if (!(power>0.f)) continue;
+        float3 bc=pd.activeCenter.w>0.5f ? pd.activeCenter.xyz : pd.center.xyz;
+        float3 be=pd.activeCenter.w>0.5f ? pd.activeExtent.xyz : pd.extent.xyz;
+        float3 dBox=max(abs(pos-bc)-be,float3(0.f));
+        float r2=max(dot(be,be)*(1.f/3.f),1e-4f);
+        float w=min(power/(dot(dBox,dBox)+r2),1e35f);
+        float next=sumW+w;
+        if (next>sumW) {
+            idx[nAct]=pi;
+            cdf[nAct]=next;
+            sumW=next;
+            ++nAct;
+            if ((uint(pd.mode.y)&2048u)!=0u) anyComb=true;
+        }
+    }
+    if (nAct==0u || !(sumW>0.f)) return sum;
+    uint count=(anyComb && primary) ? 4u : 1u;
+    [[unroll(1)]] for (uint j=0u;j<count;++j) {
+        float uj=min((u.x+float(j))/float(count),0.99999994f);
+        float target=uj*sumW;
+        uint a=0u;
+        while (a+1u<nAct && cdf[a]<=target) ++a;
+        float prev=a>0u ? cdf[a-1u] : 0.f;
+        float span=cdf[a]-prev;
+        float uLocal=(span>1e-3f*sumW) ? clamp((target-prev)/span,0.f,0.99999994f)
+                                       : uniform01(hash32(seed.x^0x85ebca6bu^(j*2654435761u)));
+        uint pi=idx[a];
+        device const PlumeGpuDesc &pd=pt->slot[pi];
+        float3 s=float3(uLocal,fract(u.yz+float(j)*float2(.618034f,.414214f)));
+        Response f=fire_sample(scene,objects,bank,cam,bank.plumeTex[pi*kPlumeTexPerSlot],cold,
+                               base+pd.meta.y,pos,v,m,s,time,seed+17u*j,last,excl,exclCount,false,pd.meta.z);
+        float invPmf=sumW/span;
+        sum.diffuse+=f.diffuse*invPmf;
+        sum.gloss+=f.gloss*invPmf;
     }
     return Response{sum.diffuse/float(count),sum.gloss/float(count),0};
 }
@@ -504,7 +563,7 @@ Response direct_light(World scene,device const Object *objects,device const MapB
                       texture2d<float,access::read> samples,texture2d<half,access::read> guides,
                       thread uint &outGroup
 #if !BS_SURFACE_ONLY
-                      ,ThermalGrid hot,constant CryoSet &cold
+                      ,ThermalGrid hot,constant CryoSet &cold,constant float4 *excl=nullptr,uint exclCount=0u,bool staticVol=false
 #endif
                       ) {
     Direct pick;
@@ -568,7 +627,7 @@ Response direct_light(World scene,device const Object *objects,device const MapB
     }
 #if !BS_SURFACE_ONLY
     if (has_thermal && !is_null_texture(hot))
-        filter*=thermal_shadow_all(bank,hot,cam,pos,pick.dir,pick.distance,time,uniform01(airKey.x^0x13af7u));
+        filter*=thermal_shadow_all(bank,hot,cam,pos,pick.dir,pick.distance,time,uniform01(airKey.x^0x13af7u),excl,exclCount,staticVol);
     if (has_cryo) filter*=exp(-cryo_tau(cold,pos,pick.dir,pick.distance));
 #endif
     if (write_light_groups) outGroup=pick.group;

@@ -234,7 +234,7 @@ static bool run(id<MTLCommandBuffer> cb,BsPlumeSlot *sl,int pass,const BsFireBox
         [ce setTexture:args[j] atIndex:j];
     MTLSize n=bs_plume_cell_count(s), group=MTLSizeMake(4,4,4);
     if (pass==Refine) n=MTLSizeMake(n.width*2,n.height*2,n.depth*2);
-    if (pass==Prefix) n=group=MTLSizeMake(1,1,1);
+    if (pass==Prefix) n=group=MTLSizeMake(MIN((NSUInteger)256,kernel[Prefix].maxTotalThreadsPerThreadgroup),1,1);
     if (pass==Gather) n=MTLSizeMake((n.width+23)/24,(n.height+23)/24,(n.depth+23)/24);
     [ce dispatchThreads:n threadsPerThreadgroup:group];
     [ce endEncoding];
