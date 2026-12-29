@@ -246,6 +246,39 @@ priv fn scale_bt709_suffix(item: ProjMediaMetadata) -> str {
     ":in_color_matrix=${in_mat}:in_range=${in_rng}:out_color_matrix=bt709:out_range=tv"
 }
 
+priv fn colorspace_primaries(raw: str) -> str {
+    match raw {
+        "bt709" | "bt470m" | "bt470bg" | "smpte170m" | "smpte240m" | "film"
+        | "bt2020" | "smpte428" | "smpte431" | "smpte432" | "jedec-p22" | "ebu3213" => raw.clone(),
+        _ => "bt709",
+    }
+}
+
+/// Build an FFmpeg `colorspace` filter converting supported non-BT.709 SDR transfers
+/// to BT.709 after `scale_bt709_suffix` normalizes matrix and range to limited BT.709.
+/// BT.709-curve and untagged inputs stay untouched; unsupported HDR/log transfers fail
+/// instead of being silently relabeled as BT.709.
+priv fn bt709_transfer_filter(item: ProjMediaMetadata) -> str fails { ProjError } {
+    if item.still { return "" }
+    let itrc = match item.color_transfer {
+        "" | "unknown" | "unspecified" | "bt709" | "smpte170m"
+        | "bt2020-10" | "bt2020-12" => return "",
+        "iec61966-2-1" | "srgb" => "iec61966-2-1",
+        "gamma22" | "bt470m" => "gamma22",
+        "gamma28" | "bt470bg" => "gamma28",
+        "smpte240m" => "smpte240m",
+        "linear" => "linear",
+        "iec61966-2-4" | "xvycc" => "iec61966-2-4",
+        _ => fail proj_problem(
+            "unsupported_color_transfer",
+            item.id,
+            "unsupported color_transfer '${item.color_transfer}' for BT.709 FFmpeg render; convert or tone-map to BT.709 first",
+        ),
+    }
+    let iprim = colorspace_primaries(item.color_primaries)
+    "colorspace=all=bt709:range=tv:ispace=bt709:irange=tv:iprimaries=${iprim}:itrc=${itrc}"
+}
+
 /// Integer pixel rect covered by the native engine's float32 fitted quad under
 /// the GPU top-left pixel-center rule (pixel `p` covered iff `e0 <= p + 0.5 < e1`).
 priv fn fitted_pixel_rect(clip: PJson, item: ProjMediaMetadata, size_w: i64, size_h: i64)
@@ -295,6 +328,9 @@ priv struct ProjRfVideoSpec {
     size_h: i64
     direct: bool
     color_suffix: str
+    transfer_filter: str
+    has_alpha: bool
+    pad_index: i64
 }
 
 /// Exact `render._video`: per-picture filter chain and optional overlay, or a direct base.
@@ -349,6 +385,14 @@ priv fn proj_rf_video(clip: PJson, spec: ProjRfVideoSpec, chroma: str,
         scale_out = "${scale_out}${spec.color_suffix}"
     }
     filters.push(scale_out)
+    let need_even = chroma == "444" && (has_aligned || fit == "stretch")
+    if spec.transfer_filter.len() > 0 && !spec.has_alpha {
+        if need_even {
+            filters.push("format=yuv444p|yuv444p10le|yuv444p12le,pad=ceil(iw/2)*2:ceil(ih/2)*2,${spec.transfer_filter},crop=${dw_s}:${dh_s}:0:0:exact=1")
+        } else {
+            filters.push(spec.transfer_filter.clone())
+        }
+    }
     if fit == "cover" {
         let origin = ""
         if has_aligned {
@@ -370,7 +414,19 @@ priv fn proj_rf_video(clip: PJson, spec: ProjRfVideoSpec, chroma: str,
         ])
         return (proj_rf_join(filters.view_of(), ","), .None)
     }
-    filters.push("format=yuva${chroma}p")
+    if spec.transfer_filter.len() > 0 && spec.has_alpha {
+        let t = spec.pad_index
+        let cw = if fit == "cover" { "${w_i}" } else { dw_s.clone() }
+        let ch = if fit == "cover" { "${h_i}" } else { dh_s.clone() }
+        let cs = if need_even {
+            "pad=ceil(iw/2)*2:ceil(ih/2)*2,${spec.transfer_filter},crop=${cw}:${ch}:0:0:exact=1"
+        } else {
+            spec.transfer_filter.clone()
+        }
+        filters.push("format=yuva${chroma}p,split[csc${t}][csa${t}];[csc${t}]format=yuv${chroma}p,${cs}[csy${t}];[csa${t}]alphaextract[csm${t}];[csy${t}][csm${t}]alphamerge,format=yuva${chroma}p")
+    } else {
+        filters.push("format=yuva${chroma}p")
+    }
     let opacity = pjson_py_num(pjson_get(clip, "opacity") ?? PJson.Int(1)) ?? 1.0
     if opacity != 1.0 {
         let opacity_s = proj_py_float(opacity)?
@@ -454,7 +510,9 @@ priv fn proj_rf_graph(project: PJson, media: [ProjMediaMetadata], start: i64, en
                 }
                 if quantized.lookup(vpath.clone()) ?? false { rounding = "near" }
             }
+            let has_alpha = proj_pm_alpha_pix(pjson_get_str(item.json, "pixel_format") ?? "")
             let direct = direct_base && video == "[base]" && begin == start && finish == end
+                && !has_alpha
                 && (pjson_get_str(item.json, "video_codec") ?? "") == "h264"
                 && !pjson_truthy(pjson_get(item.json, "rotation") ?? PJson.Null)
                 && chroma == "420"
@@ -463,10 +521,14 @@ priv fn proj_rf_graph(project: PJson, media: [ProjMediaMetadata], start: i64, en
             let aligned = proj_scene_aligned_fit(clip, item, width, height, 0.0)?
             let fit_rect = if aligned.is_some() { aligned } else { fitted_pixel_rect(clip, item, width, height) }
             let bias = if rounding == "near" { rat_zero() } else { media_pts_bias(item, rate, mut ms_quantized) }
+            let transfer_filter = bt709_transfer_filter(item)?
             let vspec = ProjRfVideoSpec {
                 rate: rate, speed: speed, source: pic_source, bias: bias, offset: begin - start,
                 length: finish - begin, size_w: width, size_h: height, direct: direct,
                 color_suffix: scale_bt709_suffix(item),
+                transfer_filter: transfer_filter,
+                has_alpha: has_alpha,
+                pad_index: index,
             }
             let (filters, overlay_opt) = proj_rf_video(clip, vspec, chroma, fit_rect, rounding)?
             if direct {
