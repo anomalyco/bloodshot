@@ -1,6 +1,7 @@
 // Native macOS bridge for the `bloodshot project` CLI: CoreText font catalog/lookup/fallback,
 // libicucore Unicode line/grapheme breaks & properties, CoreGraphics Rec.709 ICC & ImageIO JPEG,
 // and the shared POSIX anchored-directory / IPC / subprocess helpers from src/project_posix.h.
+#import <AppKit/AppKit.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreText/CoreText.h>
@@ -117,8 +118,19 @@ BLOODSHOT_EXPORT int32_t bloodshot_project_font_check_fallback(uint32_t mono, do
                                                                const uint8_t *text, uint64_t text_n) {
     char *s = bs_proj_cstr(text, text_n);
     if (!s) return -1;
-    CTFontUIFontType ui = mono ? kCTFontUIFontUserFixedPitch : kCTFontUIFontSystem;
-    CTFontRef base = CTFontCreateUIFontForLanguage(ui, (CGFloat)size, NULL);
+    CTFontRef base = NULL;
+    if (mono) {
+        // Match text_font_cache_mac.m and the renderer: monospacedSystemFontOfSize:weight:
+        // resolves to SF Mono (0.0 selects the default system size), while CoreText's
+        // kCTFontUIFontUserFixedPitch resolves to Menlo; keep it only as a fallback.
+        @autoreleasepool {
+            NSFont *mf = [NSFont monospacedSystemFontOfSize:(CGFloat)size weight:NSFontWeightRegular];
+            if (mf) base = (__bridge_retained CTFontRef)mf;
+        }
+        if (!base) base = CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, (CGFloat)size, NULL);
+    } else {
+        base = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, (CGFloat)size, NULL);
+    }
     CFStringRef str = CFStringCreateWithCString(NULL, s, kCFStringEncodingUTF8);
     free(s);
     if (!base || !str) {
