@@ -105,7 +105,7 @@ static bool cv_select_isolation(id<MTLCommandBuffer> cb, uint32_t group) {
 bool bs_cv_encode_tails(id<MTLCommandBuffer> cb, id<MTLTexture> base, id<MTLTexture> hud) {
     if (g_cv.isolation.active && !cv_select_isolation(cb, 0)) return false;
     if (g_cv.deep) {
-        g_cv.tails_done = bs_film_tails(&g_cv, cb, bs_cv_err, sizeof(bs_cv_err));
+        g_cv.tails_done = bs_film_tails(&g_cv, cb, hud, bs_cv_err, sizeof(bs_cv_err));
         return g_cv.tails_done;
     }
     const uint32_t w = g_cv.width, h = g_cv.height;

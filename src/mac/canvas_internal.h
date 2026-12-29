@@ -333,7 +333,7 @@ bool bs_isolation_select(BsCanvas *cv, uint32_t group, id<MTLCommandBuffer> cb, 
 bool bs_film_prepare(BsCanvas *cv, char *err, size_t cap);
 bool bs_film_load(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> src, char *err, size_t cap);
 bool bs_film_layer(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> src, char *err, size_t cap);
-bool bs_film_tails(BsCanvas *cv, id<MTLCommandBuffer> cb, char *err, size_t cap);
+bool bs_film_tails(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> hud, char *err, size_t cap);
 id<MTLTexture> bs_film_finished(const BsCanvas *cv);
 void bs_exr_plate_clear_bound(void);
 id<MTLTexture> bs_exr_plate_bound_tex(uint32_t slot);
@@ -389,6 +389,8 @@ typedef struct {
     float params[BS_LP_COUNT];
 } BsLensCache;
 
+// Encodes `MacroLens` onto `cb`, writing sRGB BGRA8 texels into `dst_unorm` (or unquantized,
+// unclamped linear RGBA when `dst_unorm` is RGBA16Float/RGBA32Float, for the float canvas).
 bool bs_lens_encode_tex(
     id<MTLCommandBuffer> cb,
     id<MTLTexture> src_srgb,
