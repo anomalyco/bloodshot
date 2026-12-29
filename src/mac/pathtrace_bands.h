@@ -1,6 +1,7 @@
-// Included by pathtrace_exec_mac.m. Bounds fixed-sample MetalRT scratch
+// Included by pathtrace_exec_mac.m. Bounds spatial-denoise MetalRT scratch
 // allocations to the active trace ROI (for --crop) and to horizontal bands
-// with exact spatial-denoise halo carry-over for frames larger than 1080p.
+// with exact halo carry-over (above 1080p for fixed-sample, 1080p+ for
+// multi-wave adaptive, aligned to adaptive strip boundaries).
 // Every pixel in the ROI is traced once using its full-frame coordinates,
 // camera projection, and RNG seed; output is bit-identical to full-frame.
 #pragma once
@@ -14,6 +15,7 @@ enum {
 
 typedef struct {
     bool compact;
+    bool traceAligned;
     BsTraceRegion roi;
     uint32_t halo;
     uint32_t coreRows;
@@ -44,7 +46,18 @@ static uint32_t atrous_exact_halo(const BsTrace *frame, unsigned passes) {
     return ah <= BsBandMaxHalo ? ah : UINT32_MAX;
 }
 
-static bool plan_trace_bands(const BsTrace *frame, uint32_t w, uint32_t h,
+static uint32_t align_adapt_band_rows(uint32_t target, uint32_t stripRows, uint32_t halo, bool even) {
+    uint64_t mult = MAX(1u, target / stripRows);
+    uint64_t step = mult * stripRows;
+    if (step <= halo) {
+        mult = (uint64_t)(halo / stripRows) + 1ull;
+        step = mult * stripRows;
+    }
+    if (even && (step & 1ull)) step *= 2ull;
+    return (uint32_t)MIN(step, (uint64_t)UINT32_MAX);
+}
+
+static bool plan_trace_bands(id<MTLDevice> dev, const BsTrace *frame, uint32_t w, uint32_t h,
                              BsTraceRegion roi, bool cropped, bool eligible,
                              unsigned passes, BsBandPlan *out, char *err, size_t cap) {
     *out = (BsBandPlan){
@@ -69,23 +82,37 @@ static bool plan_trace_bands(const BsTrace *frame, uint32_t w, uint32_t h,
     // Raw 1x non-generic traces write directly into output->tex with 1x1 unused guides.
     if (passes == 0u && !frame->detail2x && !generic) return true;
 
+    // Multi-wave adaptive sampling smooths error over a 3x3 window clamped to
+    // each strip tile, so align newly traced band slices to exact strip-row
+    // multiples to keep every stopping decision bit-identical to unbanded.
+    const BsStripGrid sg = trace_strip_dims(dev, frame, false, bs_trace_lanes(frame), roi.w);
+    const bool adaptMulti = sg.adaptWave && sg.numWaves > 1u;
     const uint64_t roiPx = (uint64_t)roi.w * (uint64_t)roi.h;
+    const bool autoBand = adaptMulti ? (roiPx >= BsBandTriggerPixels) : (roiPx > BsBandTriggerPixels);
     uint32_t coreRows = roi.h;
     if (overrideRows > 0u) {
-        coreRows = MIN(roi.h, overrideRows);
-    } else if (roiPx > BsBandTriggerPixels) {
+        const uint32_t req = adaptMulti ? align_adapt_band_rows(overrideRows, sg.rows, halo, frame->detail2x)
+                                        : overrideRows;
+        coreRows = MIN(roi.h, req);
+    } else if (autoBand) {
         uint32_t rows = BsBandDefaultRows;
         if ((uint64_t)roi.w * rows > BsBandMaxCorePixels)
             rows = (uint32_t)MAX(2ull, (uint64_t)BsBandMaxCorePixels / MAX(1u, roi.w));
-        if (rows >= 8u) rows &= ~7u;
-        else if (frame->detail2x) rows = MAX(2u, rows & ~1u);
-        if (rows + 2u * halo < roi.h) coreRows = rows;
+        if (adaptMulti) {
+            rows = align_adapt_band_rows(rows, sg.rows, halo, frame->detail2x);
+        } else if (rows >= 8u) {
+            rows &= ~7u;
+        } else if (frame->detail2x) {
+            rows = MAX(2u, rows & ~1u);
+        }
+        if ((uint64_t)rows + 2ull * halo < roi.h) coreRows = rows;
     }
     const uint32_t bands = (roi.h + coreRows - 1u) / coreRows;
     const bool wantCompact = cropped || bands > 1u || frame->detail2x;
     if (!wantCompact) return true;
 
     out->compact = true;
+    out->traceAligned = adaptMulti && bands > 1u;
     out->halo = halo;
     out->coreRows = coreRows;
     out->maxBh = (bands > 1u) ? (uint32_t)MIN((uint64_t)roi.h, (uint64_t)coreRows + 2ull * halo) : roi.h;
@@ -278,10 +305,19 @@ static id<MTLCommandBuffer> run_trace_bands(id<MTLCommandBuffer> cb, Accel tree,
     for (uint32_t b = 0u; b < plan->bands; ++b) {
         struct timespec bt0 = {0};
         if (gpuInfo && plan->bands > 1u) clock_gettime(CLOCK_MONOTONIC, &bt0);
-        const uint32_t cy0 = roi.y + b * plan->coreRows;
-        const uint32_t cy1 = MIN(roiEndY, cy0 + plan->coreRows);
-        const uint32_t by0 = (cy0 > roi.y + plan->halo) ? (cy0 - plan->halo) : roi.y;
-        const uint32_t by1 = (uint32_t)MIN((uint64_t)roiEndY, (uint64_t)cy1 + plan->halo);
+        uint32_t cy0, cy1, by0, by1;
+        if (plan->traceAligned) {
+            const uint32_t prevEnd = roi.y + b * plan->coreRows;
+            by1 = (uint32_t)MIN((uint64_t)roiEndY, (uint64_t)prevEnd + plan->coreRows);
+            cy0 = b == 0u ? roi.y : prevEnd - plan->halo;
+            cy1 = by1 == roiEndY ? roiEndY : by1 - plan->halo;
+            by0 = (cy0 > roi.y + plan->halo) ? (cy0 - plan->halo) : roi.y;
+        } else {
+            cy0 = roi.y + b * plan->coreRows;
+            cy1 = MIN(roiEndY, cy0 + plan->coreRows);
+            by0 = (cy0 > roi.y + plan->halo) ? (cy0 - plan->halo) : roi.y;
+            by1 = (uint32_t)MIN((uint64_t)roiEndY, (uint64_t)cy1 + plan->halo);
+        }
         const uint32_t bh = by1 - by0;
         const simd_uint2 origin = simd_make_uint2(roi.x, by0);
 

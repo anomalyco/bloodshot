@@ -399,12 +399,11 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
     }
     bool cropped = false;
     const BsTraceRegion roi = resolve_trace_roi(frame, w, h, temporal || merge, oidn, passes, bilateral, &cropped);
-    const bool adaptive = c[BS_CAM_ADAPTIVE_ERROR] > 0.0f && c[BS_CAM_MIN_SPP] < c[BS_CAM_SPP];
-    const bool bandEligible = !warm && !temporal && !merge && !oidn && !adaptive && !di && !post &&
+    const bool bandEligible = !warm && !temporal && !merge && !oidn && !di && !post &&
                               !aov.mask && !reveal && !frame->viewerBatch && !frame->viewerDraft &&
                               !wantIds && !guideOutput && !(frame->detail2x && backdrop);
     BsBandPlan bandPlan = {0};
-    if (!plan_trace_bands(frame, w, h, roi, cropped, bandEligible, passes, &bandPlan, err, cap))
+    if (!plan_trace_bands(cb.device, frame, w, h, roi, cropped, bandEligible, passes, &bandPlan, err, cap))
         return false;
     uint32_t aw = (w+1)/2, ah = (h+1)/2;
     if (bandPlan.compact) {

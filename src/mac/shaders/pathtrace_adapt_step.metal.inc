@@ -1,3 +1,5 @@
+struct AdaptGrid { uint2 start; uint2 origin; uint2 full; };
+
 kernel void adapt_step(texture2d<half, access::write> dst [[texture(0)]],
                        texture2d<half, access::write> geometry [[texture(1)]],
                        texture2d<half, access::write> albedo [[texture(2)]],
@@ -5,7 +7,7 @@ kernel void adapt_step(texture2d<half, access::write> dst [[texture(0)]],
                        texture2d<half, access::write> front [[texture(5)]],
                        texture2d<uint, access::write> labels [[texture(10)]],
                        texture2d<float, access::write> hitDistance [[texture(15)]],
-                       constant uint2 &start [[buffer(8)]],
+                       constant AdaptGrid &tg [[buffer(8)]],
                        device atomic_uint *queue [[buffer(16)]],
                        device uint2 *pending [[buffer(17)]],
                        device const AdaptState *adaptState [[buffer(25)]],
@@ -98,7 +100,7 @@ kernel void adapt_step(texture2d<half, access::write> dst [[texture(0)]],
     float3 tint = clamp(base.rgb, .015f, 65000.f);
     float expv = ap.exposure;
     float4 scale = float4(float3(expv), expv * expv);
-    uint2 p = start + grid;
+    uint2 p = (tg.start - tg.origin) + grid;
     if (needFilter) {
         if (needGlint) front.write(half4(clamp_plate(float4(st.glintW.xyz * (expv / float(count)), 0))), p);
         dst.write(half4(average(a * scale, float(count), tint)), p);
