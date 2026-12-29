@@ -139,6 +139,7 @@ enum BsDrawPlumeSlot {
     BS_PLUME_SETTLING_SPEED = 91,
     BS_PLUME_EXPANSION = 92,
     BS_PLUME_FLAME_TEMP_K = 93,
+    BS_PLUME_CHEMILUMINESCENCE = 94,
 };
 
 // Hidden BS_DRAW_PLUME subrecords. Resolution is otherwise positive.

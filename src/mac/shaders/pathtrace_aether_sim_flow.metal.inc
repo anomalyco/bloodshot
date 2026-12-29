@@ -464,7 +464,8 @@ kernel void ae_refine(constant FireBox &s [[buffer(0)]], constant AetherUni &au 
     float3 em = float3(0.0f);
     if (keep > 0.0f && (s.power.x + s.power.y + s.power.z) > 1e-4f) {
         if (doComb && (fuel > 0.004f || heat > 0.20f)) {
-            float4 ce = py_combustion_emit(s, float4(gasW.x, rho, fuel, gasW.w), heat, rho, wScalar, s.jet.w);
+            float hNorm = (s.lo.y + uv.y * s.span.y - s.tip.y) / max(s.chemistry.x, s.tip.w * 2.0f);
+            float4 ce = py_combustion_emit(s, float4(gasW.x, rho, fuel, gasW.w), heat, rho, wScalar, s.jet.w, au.pt1Flux.w, hNorm);
             em = ce.rgb * keep; sigma_t += ce.w * keep;
         } else if (!doComb && fuel > 0.008f) {
             float temp = clamp(0.18f + 0.48f * heat + 0.42f * fuel, 0.0f, 1.0f);

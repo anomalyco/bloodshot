@@ -295,6 +295,7 @@ static void fill_aether_uni(BsAetherUni *u,const BsTrace *frame,const BsObject *
         u->gndRad=simd_make_float4(zen,fields->gndRad.w);
     } else {
         u->pt0Flux.w = (box->sky.w > 1.0f) ? box->sky.w : 1.0f;
+        u->pt1Flux.w = source->surface.z;
         if (shutter == 0.0f) {
             // Both shutter halves of `volume` are identical; raymarch skips the second slice fetch.
             u->sunRad.w = 1.0f;
@@ -356,6 +357,11 @@ static bool validate_plume(const BsObject *source,const BsAetherUni *fields,bool
     }
     if (!isfinite(tempK) || (tempK!=0.f && (tempK<1200.f || tempK>8000.f))) {
         bs_err_set(err,cap,"Scene3D plume flame_temp_k must be 0 or in [1200, 8000]");
+        return false;
+    }
+    float chemi=source->surface.z;
+    if (!isfinite(chemi) || chemi<0.f) {
+        bs_err_set(err,cap,"Scene3D plume chemiluminescence must be finite and >= 0");
         return false;
     }
     if (!isfinite(dropletUm) || (dropletUm!=0.f && (dropletUm<2.f || dropletUm>200.f))) {

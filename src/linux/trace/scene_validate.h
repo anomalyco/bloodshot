@@ -177,7 +177,7 @@ bool pt_material_validate(const Material *m, char *reason, size_t cap) {
     if (m->detail.x==BS_PLUME_EXCLUDE_BOX)
       return mat_fail(reason,cap,"Scene3D volume exclusion boxes require the Metal backend");
     if (m->scatter.x!=0 || m->scatter.y!=0 || m->scatter.z!=0 || m->scatter.w!=0 ||
-        (m->detail.x>0 && (m->fuzz.w!=0 || m->surface.x!=0 || m->surface.y!=0)))
+        (m->detail.x>0 && (m->fuzz.w!=0 || m->surface.x!=0 || m->surface.y!=0 || m->surface.z!=0)))
       return mat_fail(reason,cap,"Scene3D plume extended solver/render/curl/droplet fields require the Metal backend");
     if (!finite3(m->media.xyz) || !isfinite(m->media.w) ||
         v_min3(m->media.xyz)<0.f || peak(m->media.xyz)>0.999f ||

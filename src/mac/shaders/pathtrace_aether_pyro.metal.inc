@@ -1,7 +1,9 @@
 // S-tier pyro extensions for AetherVol:
 //   - Zehnder, Narain & Thomaszewski (2018), TOG 37(4): Advection-Reflection
 //   - Kim, Thurey, James & Gross (2008), TOG 27(3): Energy-matched 3D Wavelet Turbulence
-//   - Wyman, Sloan & Shirley (2013), JCGT: CIE 1931 2-deg Planckian blackbody
+//   - Wyman, Sloan & Shirley (2013), JCGT: 5 nm CIE 1931 2-deg Planckian LUT
+//   - Hottel & Broughton (1932), Ind. Eng. Chem. Anal. Ed.: lambda^-1.39 soot emissivity
+//   - Nguyen, Fedkiw & Jensen (2002); Pegoraro & Parker (2006): thin flame sheets & CH/C2
 //   - Moving OBB/mesh obstacle velocity injection (v_solid = v + omega x r)
 //   - Downward Stokes settling for heavy dust, sand, and ash
 // Embedded before pathtrace_aether_sim.metal.inc (after pathtrace_fluid_fire_fluid.metal.inc).
@@ -369,77 +371,145 @@ inline float4 py_wavelet_eval(texture3d<half, access::sample> wt, float3 xA, flo
     return acc;
 }
 
-// --- 5. True HDR Planckian Blackbody (Wyman, Sloan & Shirley 2013 CIE 1931 2-deg) ---
-inline float3 py_cie_xyz(float nm) {
-    float x1 = (nm - 442.0f) * (nm < 442.0f ? 0.0624f : 0.0374f);
-    float x2 = (nm - 599.8f) * (nm < 599.8f ? 0.0264f : 0.0323f);
-    float x3 = (nm - 501.1f) * (nm < 501.1f ? 0.0490f : 0.0382f);
-    float y1 = (nm - 568.8f) * (nm < 568.8f ? 0.0213f : 0.0247f);
-    float y2 = (nm - 530.9f) * (nm < 530.9f ? 0.0613f : 0.0322f);
-    float z1 = (nm - 437.0f) * (nm < 437.0f ? 0.0845f : 0.0278f);
-    float z2 = (nm - 459.0f) * (nm < 459.0f ? 0.0385f : 0.0725f);
-    return float3(0.362f * exp(-0.5f * x1 * x1) + 1.056f * exp(-0.5f * x2 * x2) - 0.065f * exp(-0.5f * x3 * x3),
-                  0.821f * exp(-0.5f * y1 * y1) + 0.286f * exp(-0.5f * y2 * y2),
-                  1.217f * exp(-0.5f * z1 * z1) + 0.681f * exp(-0.5f * z2 * z2));
+// --- 5. 5 nm CIE 1931 2-deg Planckian + Hottel-Broughton Soot LUT ---
+// Precomputed in double precision over 380..780 nm (5 nm trapezoidal rule,
+// CODATA 2018 c2 = 14387.768775 um*K) using Wyman, Sloan & Shirley (2013)
+// CIE 1931 2-deg CMFs and Hottel & Broughton (1932) visible luminous-soot
+// emissivity (0.55 / lambda_um)^1.39, converted to linear Rec.709 (D65) with
+// luminance-preserving desaturation toward (Y, Y, Y) (no negative-channel clip).
+// Uniform in reciprocal temperature 1/T from 600 K (0) to 8000 K (63) so
+// log2(Y) is nearly affine (Wien's law); stores (r/Y, g/Y, b/Y, log2(Y)).
+constant float4 py_planck_lut[64] = {
+    float4(4.69470f, 0.00000f, 0.02641f, -49.4383f), float4(4.69478f, 0.00000f, 0.02618f, -48.6493f),
+    float4(4.69508f, 0.00000f, 0.02528f, -47.8587f), float4(4.69563f, 0.00000f, 0.02369f, -47.0668f),
+    float4(4.69641f, 0.00000f, 0.02139f, -46.2734f), float4(4.69743f, 0.00000f, 0.01837f, -45.4785f),
+    float4(4.69871f, 0.00000f, 0.01460f, -44.6822f), float4(4.70025f, 0.00000f, 0.01006f, -43.8843f),
+    float4(4.70206f, 0.00000f, 0.00473f, -43.0849f), float4(4.69886f, 0.00143f, 0.00000f, -42.2840f),
+    float4(4.67547f, 0.00838f, 0.00000f, -41.4815f), float4(4.64946f, 0.01611f, 0.00000f, -40.6774f),
+    float4(4.62085f, 0.02462f, 0.00000f, -39.8718f), float4(4.58962f, 0.03390f, 0.00000f, -39.0645f),
+    float4(4.55578f, 0.04396f, 0.00000f, -38.2555f), float4(4.51933f, 0.05480f, 0.00000f, -37.4449f),
+    float4(4.48030f, 0.06640f, 0.00000f, -36.6327f), float4(4.43869f, 0.07877f, 0.00000f, -35.8187f),
+    float4(4.39454f, 0.09189f, 0.00000f, -35.0030f), float4(4.34788f, 0.10576f, 0.00000f, -34.1855f),
+    float4(4.29874f, 0.12037f, 0.00000f, -33.3662f), float4(4.24716f, 0.13570f, 0.00000f, -32.5452f),
+    float4(4.19321f, 0.15174f, 0.00000f, -31.7223f), float4(4.13693f, 0.16847f, 0.00000f, -30.8976f),
+    float4(4.07838f, 0.18587f, 0.00000f, -30.0710f), float4(4.01765f, 0.20392f, 0.00000f, -29.2425f),
+    float4(3.95482f, 0.22260f, 0.00000f, -28.4120f), float4(3.88996f, 0.24188f, 0.00000f, -27.5796f),
+    float4(3.82318f, 0.26173f, 0.00000f, -26.7452f), float4(3.75458f, 0.28213f, 0.00000f, -25.9088f),
+    float4(3.68427f, 0.30303f, 0.00000f, -25.0704f), float4(3.61237f, 0.32440f, 0.00000f, -24.2299f),
+    float4(3.53901f, 0.34621f, 0.00000f, -23.3872f), float4(3.46433f, 0.36840f, 0.00000f, -22.5425f),
+    float4(3.38847f, 0.39095f, 0.00000f, -21.6956f), float4(3.31159f, 0.41381f, 0.00000f, -20.8464f),
+    float4(3.23385f, 0.43692f, 0.00000f, -19.9951f), float4(3.15540f, 0.46024f, 0.00000f, -19.1415f),
+    float4(3.07644f, 0.48371f, 0.00000f, -18.2856f), float4(2.99713f, 0.50728f, 0.00000f, -17.4273f),
+    float4(2.91767f, 0.53091f, 0.00000f, -16.5667f), float4(2.83824f, 0.55452f, 0.00000f, -15.7037f),
+    float4(2.75905f, 0.57806f, 0.00000f, -14.8383f), float4(2.68028f, 0.60147f, 0.00000f, -13.9704f),
+    float4(2.60215f, 0.62470f, 0.00000f, -13.1000f), float4(2.51535f, 0.64987f, 0.00624f, -12.2270f),
+    float4(2.41006f, 0.67911f, 0.02661f, -11.3515f), float4(2.30429f, 0.70814f, 0.05047f, -10.4734f),
+    float4(2.19822f, 0.73686f, 0.07837f, -9.5926f), float4(2.09204f, 0.76513f, 0.11091f, -8.7091f),
+    float4(1.98598f, 0.79284f, 0.14882f, -7.8228f), float4(1.88025f, 0.81981f, 0.19292f, -6.9338f),
+    float4(1.77510f, 0.84590f, 0.24414f, -6.0420f), float4(1.67079f, 0.87091f, 0.30354f, -5.1472f),
+    float4(1.56761f, 0.89463f, 0.37234f, -4.2494f), float4(1.46590f, 0.91684f, 0.45191f, -3.3487f),
+    float4(1.36600f, 0.93726f, 0.54379f, -2.4447f), float4(1.26834f, 0.95560f, 0.64967f, -1.5373f),
+    float4(1.17340f, 0.97153f, 0.77143f, -0.6263f), float4(1.08176f, 0.98468f, 0.91104f, 0.2889f),
+    float4(0.99408f, 0.99465f, 1.07045f, 1.2092f), float4(0.91118f, 1.00103f, 1.25137f, 2.1362f),
+    float4(0.83397f, 1.00343f, 1.45490f, 3.0732f), float4(0.76349f, 1.00158f, 1.68079f, 4.0262f)
+};
+
+inline float4 py_planck_sample(float kelvin) {
+    const float invLo = 1.0f / 600.0f;
+    const float invSpan = 63.0f / (1.0f / 600.0f - 1.0f / 8000.0f);
+    float K = clamp(kelvin, 600.0f, 8000.0f);
+    float u = clamp((invLo - 1.0f / K) * invSpan, 0.0f, 63.0f);
+    uint i0 = min(uint(u), 62u);
+    return mix(py_planck_lut[i0], py_planck_lut[i0 + 1u], u - float(i0));
 }
 
 inline float3 py_planck_raw(float kelvin) {
-    float K = clamp(kelvin, 650.0f, 12000.0f);
-    float3 xyz = float3(0.0f);
-    for (int j = 0; j < 9; ++j) {
-        float nm = 420.0f + float(j) * 32.5f;
-        float um = nm * 0.001f;
-        float um2 = um * um;
-        float um5 = um2 * um2 * um;
-        float ex = min(14387.77f / (um * K), 80.0f);
-        float b = 1.0f / (um5 * max(exp(ex) - 1.0f, 1e-6f));
-        xyz += b * py_cie_xyz(nm);
-    }
-    float3 rgb = float3( 3.2404542f * xyz.x - 1.5371385f * xyz.y - 0.4985314f * xyz.z,
-                        -0.9692660f * xyz.x + 1.8760108f * xyz.y + 0.0415560f * xyz.z,
-                         0.0556434f * xyz.x - 0.2040259f * xyz.y + 1.0572252f * xyz.z);
-    return max(rgb, float3(0.0f));
+    float4 p = py_planck_sample(kelvin);
+    return p.xyz * exp2(p.w);
 }
 
-// Exact Planckian chromaticity with cinema-range intensity scaling relative to peakK
-// so 1150 K crimson-rust soot -> 1750 K amber -> 2400 K gold -> peakK creamy white
-// all roll off smoothly inside AgX without clipping to flat lemon-yellow.
-inline float3 py_planck_flame(float kelvin, float peakK) {
-    const float3 luma = float3(0.2126f, 0.7152f, 0.0722f);
-    float3 raw = py_planck_raw(kelvin);
-    float y = dot(raw, luma);
-    if (y <= 1e-20f) return float3(0.0f);
-    float yRef = max(dot(py_planck_raw(peakK), luma), 1e-12f);
-    float3 chroma = raw / max(max(raw.r, raw.g), max(raw.b, 1e-20f));
-    float rel = pow(clamp(y / yRef, 0.0f, 4.0f), 0.46f);
-    return chroma * rel;
+// Unit-luminance Hottel-Broughton Planckian chromaticity scaled by (Y / Y_ref)^0.88
+// so cool 1100-1450 K tips drop cleanly into deep crimson -> dark soot while hot
+// 2000-2400 K cores roll naturally to incandescent white-gold under AgX / agx_ocio.
+inline float3 py_planck_flame(float kelvin, float log2YRef) {
+    float4 p = py_planck_sample(kelvin);
+    float dLog = min(p.w - log2YRef, 2.0f);
+    if (dLog < -28.0f) return float3(0.0f);
+    return p.xyz * exp2(dLog * 0.88f);
 }
 
-// Crisp flame -> glowing hot soot -> thick dark cooling smoke emission & optical depth.
+// Thin stoichiometric flame sheet (Nguyen et al. 2002; Pegoraro & Parker 2006),
+// Kirchhoff-coupled nascent soot absorption/emission (sigma_a * B(T)), and
+// opt-in lean-base CH* (431.4 nm) + C2* Swan (473.7, 516.5 nm) chemiluminescence.
 inline float4 py_combustion_emit(constant FireBox &s, float4 gasW, float heat, float rho,
-                                 float wScalar, float turb) {
+                                 float wScalar, float turb, float chemi, float hNorm) {
     float peakK = (s.solver.w >= 1200.0f) ? clamp(s.solver.w, 1200.0f, 8000.0f) : 3400.0f;
-    float fuel = gasW.z;
+    float log2YRef = py_planck_sample(peakK).w;
     float vapor = gasW.x;
+    float fuel = gasW.z;
     float o2def = gasW.w;
-    // Wrinkled stoichiometric reaction sheet + roaring incandescent core.
-    float phi = saturate(0.72f * vapor + 0.38f * o2def + 0.56f * fuel + 0.24f * turb * wScalar);
-    float r = 2.0f * phi - 1.0f;
-    float band = max(0.0f, 1.0f - r * r);
-    float ws = clamp(wScalar, -1.2f, 1.2f);
-    float sheet = smoothstep(0.04f, 0.38f, fuel * (0.45f + 0.90f * band) + 0.08f * turb * ws * saturate(fuel * 3.0f))
-                * smoothstep(0.18f, 0.62f, heat + 0.12f * ws * turb);
-    float core = smoothstep(0.28f, 0.85f, fuel) * smoothstep(0.62f, 1.35f, heat);
-    float flame = sheet * (0.48f + 1.25f * fuel) + core * 1.55f;
-    // Glowing hot-soot transition band right above the flame tips (deep amber -> crimson-rust).
-    float emberSoot = smoothstep(0.12f, 0.75f, rho) * smoothstep(0.30f, 0.88f, heat)
-                    * (1.0f - 0.60f * core) * clamp(0.72f + 0.38f * ws, 0.15f, 1.35f);
-    float tFlame = saturate(0.06f + 0.46f * saturate(heat * 0.62f) + 0.34f * saturate(fuel)
-                            + 0.24f * core + 0.10f * turb * ws);
-    float kFlame = mix(1300.0f, peakK, tFlame * tFlame * (1.30f - 0.30f * tFlame));
-    float kSoot = mix(1150.0f, min(1950.0f, peakK), saturate((heat - 0.28f) * 1.15f));
-    float3 em = s.power.xyz * (py_planck_flame(kFlame, peakK) * (flame * 4.8f)
-                             + py_planck_flame(kSoot, peakK) * (emberSoot * 0.85f));
-    float extraSig = (sheet * 0.32f + core * 0.22f) * max(0.28f * s.chemistry.y, 0.25f);
+    // Scale wavelet perturbation strictly by turb so turbulence == 0 stays laminar.
+    float ws = clamp(wScalar, -1.2f, 1.2f) * turb;
+
+    // Wrinkled mixture fraction Z (0 = ambient oxidizer, 1 = rich fuel stream)
+    // and crisp Gaussian reaction sheet around the stoichiometric surface Z_st.
+    float Z = saturate(0.56f * vapor + 0.32f * o2def + 0.50f * fuel + 0.24f * ws);
+    const float zSt = 0.44f;
+    float dz = Z - zSt;
+    float sheetEnv = exp(-54.0f * dz * dz);
+    float activeFuel = smoothstep(0.09f, 0.34f, fuel + 0.09f * ws * saturate(fuel * 3.5f));
+    float ignited = smoothstep(0.38f, 0.78f, heat + 0.16f * ws);
+    float sheet = sheetEnv * activeFuel * ignited;
+
+    // Thin luminous soot mantle just on the fuel-rich side of Z_st + compact incandescent core.
+    float dzRich = Z - 0.58f;
+    float mantle = exp(-28.0f * dzRich * dzRich) * activeFuel * smoothstep(0.54f, 1.04f, heat + 0.16f * ws);
+    float core = smoothstep(0.40f, 0.84f, fuel + 0.10f * ws)
+               * smoothstep(0.72f, 1.32f, heat + 0.14f * ws);
+
+    // Smooth exponential soot-inception delay at the lean fresh-fuel base when chemiluminescence is on
+    // (no hard horizontal cutoff; outer lean rim rises gracefully around the emerging amber core).
+    float lowSoot = exp(-1.25f * rho);
+    float hPos = max(hNorm, 0.0f);
+    float baseCup = exp(-hPos * (5.2f + 2.8f * Z));
+    float sootDelay = (chemi > 0.0f) ? (1.0f - 0.92f * saturate(chemi) * baseCup * lowSoot) : 1.0f;
+
+    // Kirchhoff-coupled nascent soot absorption: emission and added extinction share sigma_a.
+    float sootScale = max(0.28f * s.chemistry.y, 0.25f);
+    float nascent = (0.30f + 0.70f * saturate(rho * 1.15f + 0.35f * fuel)) * sootDelay;
+    float flameAbs = (sheet * 1.55f + mantle * 0.65f + core * 2.55f) * nascent;
+    float extraSig = flameAbs * (0.24f * sootScale);
+    float kirchhoff = extraSig / (0.24f * (0.35f + 0.65f * sootScale));
+
+    // Glowing hot-soot transition right above peeling flame tips (deep amber -> crimson -> dark soot).
+    float sootAbs = saturate(rho * 0.80f) * (1.0f - 0.60f * core) * sootDelay;
+    float emberSoot = sootAbs * smoothstep(0.62f, 1.18f, heat + 0.16f * ws)
+                    * clamp(0.78f + 0.45f * ws, 0.10f, 1.40f);
+
+    // Core reaches full peakK without requiring sheetEnv == 1; cool detached puffs stay crimson/dark.
+    float hSat = saturate(heat * 0.68f);
+    float tFlame = saturate(0.04f + 0.46f * hSat + 0.28f * saturate(fuel * 1.15f)
+                            + 0.30f * core + 0.18f * sheetEnv * hSat + 0.12f * ws);
+    float kFlame = mix(1150.0f, peakK, tFlame * tFlame * (1.30f - 0.30f * tFlame));
+    float kSoot = mix(1000.0f, min(1580.0f, peakK), saturate((heat - 0.58f) * 1.25f));
+    float3 em = s.power.xyz * (py_planck_flame(kFlame, log2YRef) * (kirchhoff * 5.2f)
+                             + py_planck_flame(kSoot, log2YRef) * (emberSoot * 0.55f));
+
+    if (chemi > 0.0f) {
+        // 1 nm CIE 1931 2-deg -> linear Rec.709 (luminance-preserving gamut compression):
+        // lean CH* 431.4 nm (1.0) + C2* Swan 473.7 nm (0.35..0.50) + 516.5 nm (0.12..0.25).
+        const float3 chLean = float3(0.0f, 0.0217f, 1.0f);
+        const float3 chSwan = float3(0.0f, 0.1741f, 1.0f);
+        float lean = 1.0f - smoothstep(0.28f, 0.82f, o2def);
+        float fresh = smoothstep(0.01f, 0.22f, vapor + 0.65f * fuel);
+        float dzLean = Z - 0.28f;
+        float rim = exp(-22.0f * dzLean * dzLean) + 0.30f * sheetEnv;
+        // Taper smoothly upward, lingering slightly higher along the thin lean outer rim.
+        float hEff = max(hNorm - 0.04f, 0.0f) * (3.6f + 2.6f * Z);
+        float baseMask = exp(-hEff * hEff * 0.95f - hEff * 0.65f);
+        float blueZone = fresh * lean * lowSoot * rim * baseMask * smoothstep(0.08f, 0.34f, heat);
+        float3 chemiRgb = mix(chLean, chSwan, saturate(Z * 2.2f));
+        em += s.power.xyz * chemiRgb * (chemi * blueZone * 2.2f);
+    }
     return float4(em, extraSig);
 }
