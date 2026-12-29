@@ -159,10 +159,11 @@ inline float3 medium_visibility(World scene,device const Object *objects,device 
                 uint inst=h.type==intersection_type::none ? ~0u : h.instance_id;
                 float hdist=h.type==intersection_type::none ? end : h.distance;
                 bool front=h.type==intersection_type::none ? true : h.triangle_front_facing;
+                bool isSphere=false;
 #if SPECIALIZE
                 if (has_spheres) {
                     SphereQueryHit sh=sphere_query_closest(scene.spheres,ray(p,d,0.f,hdist),2u,hdist,time);
-                    if (sh.hit) { inst=sh.instance_id; hdist=sh.distance; front=true; }
+                    if (sh.hit) { inst=sh.instance_id; hdist=sh.distance; front=true; isSphere=true; }
                 }
 #endif
                 uint skey=hash32(as_type<uint>(p.x)^(as_type<uint>(p.y)*0x9e3779b9u)^
@@ -170,7 +171,7 @@ inline float3 medium_visibility(World scene,device const Object *objects,device 
                 if (inst==~0u)
                     return end<.9e5f ? medium_transmittance_scaled(bank,*hm,bo,time,p,d,end,skey,scatterScale,rateMult)
                                      : float3(1.f);
-                if (is_null_medium(bank,objects[inst])) {
+                if (!isSphere && is_null_medium(bank,objects[inst])) {
                     float eps=max(0x1p-19f,hdist*0x1p-18f);
                     PathHit sh; bool sf=true;
                     if (null_medium_solid_hit(scene,objects,bank,p,d,max(0.f,hdist-eps),min(end,past_pane(hdist)),2u,time,sh,sf)) {
@@ -188,11 +189,14 @@ inline float3 medium_visibility(World scene,device const Object *objects,device 
                 }
                 device const Object &ho=objects[inst];
                 uchar hp=obj_dielectric_priority(bank,ho);
+                device const MatExt *se=(has_mat_ext && !isSphere && ho.finish.w==0 && ho.medium.w<=1.f)
+                    ? mat_ext_lookup(bank,ho.label.x) : nullptr;
                 bool passable=(ignore && ho.finish.w==0 && ((uint(ho.origin.w)>>1u)&255u)==ignore) ||
                     ho.finish.w==-6 || ho.finish.w==-4 ||
-                    (ho.finish.w==0 && ho.medium.w==1.f && medium_lookup(bank,ho.label.x)!=nullptr) ||
+                    (!isSphere && ho.finish.w==0 && ho.medium.w==1.f && medium_lookup(bank,ho.label.x)!=nullptr) ||
                     (has_transparent_shadows(ho) && obj_is_dielectric(ho,hp) && ho.lamp.w>0.f) ||
-                    (clear_shadow && obj_is_dielectric(ho,hp) && ho.optic.z==0);
+                    (clear_shadow && obj_is_dielectric(ho,hp) && ho.optic.z==0) ||
+                    (se && (se->sheer & 0xffffu)!=0u);
                 if (!passable) return float3(0.f);
             }
         }
