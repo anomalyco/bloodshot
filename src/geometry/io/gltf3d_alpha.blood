@@ -1,0 +1,480 @@
+/// glTF 2.0 alpha coverage (`OPAQUE`, `MASK`, `BLEND`, §3.9.4) and packed PNG
+/// channel extraction (`baseColorTexture.a`, `clearcoatRoughnessTexture.g`).
+/// Pure Blood (no `Host` capability); emits linear `R16Unorm` scalar maps so
+/// `Material3D.alpha_map` and `Material3D.coat_roughness_map` keep their
+/// existing linear-`.r` contract across Metal, CPU, and wgpu without ABI drift.
+namespace bloodshot
+
+@derive(Copy, Eq)
+priv enum GlbAlphaMode { Opaque, Mask, Blend }
+
+@derive(Copy)
+priv struct GlbAlphaSpec {
+    mode: GlbAlphaMode
+    cutoff: f32
+    base_alpha: f32
+    albedo_map: Map3D
+    source: Option<u64>
+}
+
+priv struct GlbMapCache {
+    images: Vec<Map3D>
+    green: Vec<Map3D>
+    alpha: Map<u64, Map3D>
+    scalars: Map<u32, Map3D>
+}
+
+priv fn init_map_cache(image_count: u64) -> GlbMapCache {
+    let images: Vec<Map3D> = Vec.with_capacity(image_count)
+    let green: Vec<Map3D> = Vec.with_capacity(image_count)
+    for _ in 0..image_count {
+        images.push(Map3D {})
+        green.push(Map3D {})
+    }
+    GlbMapCache { images, green, alpha: Map.new(), scalars: Map.new() }
+}
+
+@derive(Copy)
+priv struct PngHeader {
+    width: u32
+    height: u32
+    bit_depth: u8
+    color_type: u8
+    interlace: u8
+    channels: u64
+}
+
+priv struct PngChunks {
+    hdr: PngHeader
+    plte: Vec<u8>
+    trns: Vec<u8>
+    idat: Vec<u8>
+    has_trns: bool
+}
+
+@derive(Copy)
+priv struct PngPass {
+    x0: u64
+    y0: u64
+    dx: u64
+    dy: u64
+    pw: u64
+    ph: u64
+}
+
+priv struct PngExtract {
+    width: u32
+    height: u32
+    r16: Vec<u8>
+}
+
+priv fn parse_alpha_mode(mode: Option<str>, cutoff: f32) -> GlbAlphaMode fails { Error } {
+    if !std.f32.is_finite(cutoff) || cutoff < 0.0f32 {
+        fail err(ErrorKind.Io, "glTF: invalid alphaCutoff $cutoff")
+    }
+    let .Some(name) = mode else { return .Opaque }
+    match name {
+        "OPAQUE" => .Opaque
+        "MASK" => .Mask
+        "BLEND" => .Blend
+        _ => fail err(ErrorKind.Io, "glTF: unsupported alphaMode '$name'")
+    }
+}
+
+priv fn apply_map_wrap(base: Map3D, sampler_src: Map3D) -> Map3D {
+    Map3D { index: base.index, wrap_u: sampler_src.wrap_u, wrap_v: sampler_src.wrap_v }
+}
+
+priv fn store_scalar_alpha(value: f32, mut staging: Geometry3D, mut cache: GlbMapCache) -> Map3D fails { Error } {
+    let q = std.num.clamp<f64>(value.to_f64() * 65535.0 + 0.5, 0.0, 65535.0).to_u32()
+    if cache.scalars.get_cloned(q) is .Some(existing) { return existing }
+    let bytes: [u8; 2] = [(q & 255u32).to_u8(), ((q >> 8u32) & 255u32).to_u8()]
+    let map = staging.scalar_image16(1u32, 1u32, bytes)?
+    cache.scalars.insert(q, map)
+    map
+}
+
+priv fn load_be32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24u32) | (b[at + 1].to_u32() << 16u32) |
+    (b[at + 2].to_u32() << 8u32) | b[at + 3].to_u32()
+}
+
+priv fn load_be16(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 8u32) | b[at + 1].to_u32()
+}
+
+priv fn valid_png_channels(color_type: u8, bit_depth: u8) -> u64 {
+    let bd = bit_depth
+    if color_type == 0u8 && (bd == 1u8 || bd == 2u8 || bd == 4u8 || bd == 8u8 || bd == 16u8) { return 1u64 }
+    if color_type == 2u8 && (bd == 8u8 || bd == 16u8) { return 3u64 }
+    if color_type == 3u8 && (bd == 1u8 || bd == 2u8 || bd == 4u8 || bd == 8u8) { return 1u64 }
+    if color_type == 4u8 && (bd == 8u8 || bd == 16u8) { return 2u64 }
+    if color_type == 6u8 && (bd == 8u8 || bd == 16u8) { return 4u64 }
+    0u64
+}
+
+priv fn scan_png_chunks(data: [u8]) -> PngChunks fails { Error } {
+    if data.len() < 33 || load_be32(data, 8) != 13u32 || load_be32(data, 12) != 0x4948_4452u32 {
+        fail err(ErrorKind.Io, "glTF: invalid PNG IHDR chunk")
+    }
+    let w = load_be32(data, 16)
+    let h = load_be32(data, 20)
+    let bd = data[24]
+    let ct = data[25]
+    let comp = data[26]
+    let filt = data[27]
+    let interlace = data[28]
+    let channels = valid_png_channels(ct, bd)
+    if w == 0u32 || h == 0u32 || w > MAP_MAX_DIM || h > MAP_MAX_DIM ||
+        w.to_u64() * h.to_u64() > MAP_MAX_TEXELS || channels == 0u64 ||
+        comp != 0u8 || filt != 0u8 || interlace > 1u8 {
+        fail err(ErrorKind.Io, "glTF: unsupported or invalid PNG header")
+    }
+    let plte: Vec<u8> = []
+    let trns: Vec<u8> = []
+    let idat: Vec<u8> = []
+    let has_trns = false
+    let saw_iend = false
+    let pos = 33u64
+    while pos < data.len() {
+        if data.len() - pos < 12u64 { fail err(ErrorKind.Io, "glTF: truncated PNG chunk") }
+        let len = load_be32(data, pos).to_u64()
+        let tag = load_be32(data, pos + 4)
+        if len > data.len() - (pos + 12u64) { fail err(ErrorKind.Io, "glTF: truncated PNG chunk payload") }
+        let payload = data[(pos + 8)..(pos + 8 + len)]
+        if tag == 0x504C_5445u32 { // PLTE
+            if len == 0u64 || len % 3u64 != 0u64 || len > 768u64 {
+                fail err(ErrorKind.Io, "glTF: invalid PNG PLTE chunk")
+            }
+            plte.clear()
+            for byte in payload { plte.push(byte) }
+        } else if tag == 0x7452_4E53u32 { // tRNS
+            has_trns = true
+            trns.clear()
+            for byte in payload { trns.push(byte) }
+        } else if tag == 0x4944_4154u32 { // IDAT
+            idat.reserve(len)
+            for byte in payload { idat.push(byte) }
+        } else if tag == 0x4945_4E44u32 { // IEND
+            saw_iend = true
+            break
+        }
+        pos = pos + 12u64 + len
+    }
+    if !saw_iend || idat.len() == 0u64 { fail err(ErrorKind.Io, "glTF: incomplete PNG stream") }
+    let hdr = PngHeader { width: w, height: h, bit_depth: bd, color_type: ct, interlace, channels }
+    PngChunks { hdr, plte, trns, idat, has_trns }
+}
+
+priv fn palette_is_gray_rg(plte: [u8]) -> bool {
+    let n = plte.len() / 3u64
+    for i in 0..n {
+        if plte[i * 3] != plte[i * 3 + 1] { return false }
+    }
+    true
+}
+
+priv fn adam7_pass_dims(hdr: PngHeader, pass: u64) -> PngPass {
+    let w = hdr.width.to_u64()
+    let h = hdr.height.to_u64()
+    if hdr.interlace == 0u8 {
+        return PngPass { x0: 0, y0: 0, dx: 1, dy: 1, pw: w, ph: h }
+    }
+    let x0s: [u64; 7] = [0, 4, 0, 2, 0, 1, 0]
+    let y0s: [u64; 7] = [0, 0, 4, 0, 2, 0, 1]
+    let dxs: [u64; 7] = [8, 8, 4, 4, 2, 2, 1]
+    let dys: [u64; 7] = [8, 8, 8, 4, 4, 2, 2]
+    let x0 = x0s[pass]
+    let y0 = y0s[pass]
+    let dx = dxs[pass]
+    let dy = dys[pass]
+    let pw = if w > x0 { (w - x0 + dx - 1) / dx } else { 0u64 }
+    let ph = if h > y0 { (h - y0 + dy - 1) / dy } else { 0u64 }
+    PngPass { x0, y0, dx, dy, pw, ph }
+}
+
+priv fn expected_png_bytes(hdr: PngHeader) -> u64 {
+    let passes = if hdr.interlace == 0u8 { 1u64 } else { 7u64 }
+    let bits_per_px = hdr.channels * hdr.bit_depth.to_u64()
+    let total = 0u64
+    for p in 0..passes {
+        let d = adam7_pass_dims(hdr, p)
+        if d.pw > 0u64 && d.ph > 0u64 {
+            let row_bytes = (d.pw * bits_per_px + 7u64) / 8u64
+            total += d.ph * (row_bytes + 1u64)
+        }
+    }
+    total
+}
+
+priv fn paeth_byte(a: u8, b: u8, c: u8) -> u8 {
+    let ia = a.to_i32()
+    let ib = b.to_i32()
+    let ic = c.to_i32()
+    let p = ia + ib - ic
+    let pa = if p >= ia { p - ia } else { ia - p }
+    let pb = if p >= ib { p - ib } else { ib - p }
+    let pc = if p >= ic { p - ic } else { ic - p }
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+priv fn unfilter_scanline(filter: u8, src: [u8], prev: [u8], bpp: u64, mut curr: Vec<u8>) fails { Error } {
+    if filter > 4u8 { fail err(ErrorKind.Io, "glTF: invalid PNG scanline filter $filter") }
+    let n = src.len()
+    for i in 0..n {
+        let a = if i >= bpp { curr[i - bpp] } else { 0u8 }
+        let b = prev[i]
+        let c = if i >= bpp { prev[i - bpp] } else { 0u8 }
+        let pred = match filter {
+            0u8 => 0u8
+            1u8 => a
+            2u8 => b
+            3u8 => ((a.to_u32() + b.to_u32()) >> 1u32).to_u8()
+            _ => paeth_byte(a, b, c)
+        }
+        curr[i] = src[i].wrapping_add(pred)
+    }
+}
+
+priv fn unpack_sub_byte(row: [u8], x: u64, bit_depth: u8) -> u32 {
+    let bd = bit_depth.to_u64()
+    let per = 8u64 / bd
+    let shift = ((per - 1u64 - (x % per)) * bd).to_u32()
+    let mask = (1u32 << bit_depth.to_u32()) - 1u32
+    (row[x / per].to_u32() >> shift) & mask
+}
+
+priv fn scale_sample_u16(val: u32, bit_depth: u8) -> u32 {
+    match bit_depth {
+        16u8 => val
+        8u8 => val * 257u32
+        4u8 => val * 4369u32
+        2u8 => val * 21845u32
+        _ => if val != 0u32 { 65535u32 } else { 0u32 }
+    }
+}
+
+priv fn sample_alpha_u16(chunks: PngChunks, row: [u8], x: u64) -> u32 {
+    let ct = chunks.hdr.color_type
+    let bd = chunks.hdr.bit_depth
+    if ct == 6u8 {
+        return if bd == 16u8 { load_be16(row, x * 8 + 6) } else { row[x * 4 + 3].to_u32() * 257u32 }
+    }
+    if ct == 4u8 {
+        return if bd == 16u8 { load_be16(row, x * 4 + 2) } else { row[x * 2 + 1].to_u32() * 257u32 }
+    }
+    let trns = chunks.trns.view_of()
+    if ct == 3u8 {
+        let idx = (if bd == 8u8 { row[x].to_u32() } else { unpack_sub_byte(row, x, bd) }).to_u64()
+        return if idx < trns.len() { trns[idx].to_u32() * 257u32 } else { 65535u32 }
+    }
+    let mask = if bd == 16u8 { 65535u32 } else { (1u32 << bd.to_u32()) - 1u32 }
+    if ct == 0u8 {
+        if trns.len() < 2u64 { return 65535u32 }
+        let g = if bd == 16u8 { load_be16(row, x * 2) } else if bd == 8u8 { row[x].to_u32() } else { unpack_sub_byte(row, x, bd) }
+        return if g == (load_be16(trns, 0) & mask) { 0u32 } else { 65535u32 }
+    }
+    // color_type == 2 (RGB) with tRNS chroma key
+    if trns.len() < 6u64 { return 65535u32 }
+    let (r, g, b) = if bd == 16u8 {
+        (load_be16(row, x * 6), load_be16(row, x * 6 + 2), load_be16(row, x * 6 + 4))
+    } else {
+        (row[x * 3].to_u32(), row[x * 3 + 1].to_u32(), row[x * 3 + 2].to_u32())
+    }
+    let hit = r == (load_be16(trns, 0) & mask) && g == (load_be16(trns, 2) & mask) && b == (load_be16(trns, 4) & mask)
+    if hit { 0u32 } else { 65535u32 }
+}
+
+priv fn sample_green_u16(chunks: PngChunks, row: [u8], x: u64) -> (u32, bool) fails { Error } {
+    let ct = chunks.hdr.color_type
+    let bd = chunks.hdr.bit_depth
+    if ct == 3u8 {
+        let idx = (if bd == 8u8 { row[x].to_u32() } else { unpack_sub_byte(row, x, bd) }).to_u64()
+        if idx * 3 + 2 >= chunks.plte.len() { fail err(ErrorKind.Io, "glTF: PNG palette index out of range") }
+        let r = chunks.plte[idx * 3]
+        let g = chunks.plte[idx * 3 + 1]
+        return (g.to_u32() * 257u32, r != g)
+    }
+    let stride = chunks.hdr.channels * (if bd == 16u8 { 2u64 } else { 1u64 })
+    let off = x * stride
+    let (r, g) = if bd == 16u8 {
+        (load_be16(row, off), load_be16(row, off + 2))
+    } else {
+        (row[off].to_u32(), row[off + 1].to_u32())
+    }
+    (scale_sample_u16(g, bd), r != g)
+}
+
+priv fn write_pass_row(
+    chunks: PngChunks, pass: PngPass, py: u64, row: [u8], want_green: bool, scale: f64, mut r16: Vec<u8>,
+) -> bool fails { Error } {
+    let w = chunks.hdr.width.to_u64()
+    let dst_y = pass.y0 + py * pass.dy
+    let changed = false
+    for px in 0..pass.pw {
+        let q = 0u32
+        if want_green {
+            let (g16, diff) = sample_green_u16(chunks, row, px)?
+            q = g16
+            if diff { changed = true }
+        } else {
+            let a16 = sample_alpha_u16(chunks, row, px)
+            if a16 < 65535u32 { changed = true }
+            q = if scale < 1.0 {
+                std.num.clamp<f64>(a16.to_f64() * scale + 0.5, 0.0, 65535.0).to_u32()
+            } else {
+                a16
+            }
+        }
+        let dst = (dst_y * w + pass.x0 + px * pass.dx) * 2u64
+        r16[dst] = (q & 255u32).to_u8()
+        r16[dst + 1] = ((q >> 8u32) & 255u32).to_u8()
+    }
+    changed
+}
+
+/// Returns `.None` when `data` is not a PNG, when `want_green` is false and the
+/// PNG is uniformly opaque (`a == 1`), or when `want_green` is true and every
+/// texel satisfies `r == g` (so the caller can reuse the original map).
+priv fn decode_png_channel(data: [u8], want_green: bool, scale: f32) -> Option<PngExtract> fails { Error } {
+    if data.len() < 8 || std.bytes.load_u32_le(data, 0) != 0x474E_5089u32 ||
+        std.bytes.load_u32_le(data, 4) != 0x0A1A_0A0Du32 {
+        return .None
+    }
+    let chunks = scan_png_chunks(data)?
+    let hdr = chunks.hdr
+    let ct = hdr.color_type
+    if want_green {
+        if ct == 0u8 || ct == 4u8 { return .None }
+        if ct == 3u8 && chunks.plte.len() == 0u64 { fail err(ErrorKind.Io, "glTF: indexed PNG missing PLTE") }
+        if ct == 3u8 && palette_is_gray_rg(chunks.plte.view_of()) { return .None }
+    } else if (ct == 0u8 || ct == 2u8 || ct == 3u8) && !chunks.has_trns {
+        return .None
+    }
+    let expected = expected_png_bytes(hdr)
+    let opts = std.compress.deflate.Options { max_out: expected + 16u64, size_hint: expected }
+    let raw = try {
+        std.compress.deflate.inflate_zlib(chunks.idat.view_of(), opts)?
+    } catch {
+        _deflate_err => fail err(ErrorKind.Io, "glTF: failed to inflate PNG IDAT")
+    }
+    if raw.len() != expected { fail err(ErrorKind.Io, "glTF: PNG IDAT length mismatch") }
+    let bits_per_px = hdr.channels * hdr.bit_depth.to_u64()
+    let bpp = std.num.max<u64>(1u64, (bits_per_px + 7u64) / 8u64)
+    let r16 = Vec.filled<u8>(hdr.width.to_u64() * hdr.height.to_u64() * 2u64, 0u8)
+    let passes = if hdr.interlace == 0u8 { 1u64 } else { 7u64 }
+    let cursor = 0u64
+    let changed = false
+    let scale64 = scale.to_f64()
+    for p in 0..passes {
+        let pass = adam7_pass_dims(hdr, p)
+        if pass.pw == 0u64 || pass.ph == 0u64 { continue }
+        let row_bytes = (pass.pw * bits_per_px + 7u64) / 8u64
+        let prev = Vec.filled<u8>(row_bytes, 0u8)
+        let curr = Vec.filled<u8>(row_bytes, 0u8)
+        for py in 0..pass.ph {
+            let filter = raw[cursor]
+            let src = raw.view_of()[(cursor + 1)..(cursor + 1 + row_bytes)]
+            cursor += row_bytes + 1u64
+            unfilter_scanline(filter, src, prev.view_of(), bpp, mut curr)?
+            if write_pass_row(chunks, pass, py, curr.view_of(), want_green, scale64, mut r16)? {
+                changed = true
+            }
+            for i in 0..row_bytes { prev[i] = curr[i] }
+        }
+    }
+    if !changed { return .None }
+    .Some(PngExtract { width: hdr.width, height: hdr.height, r16 })
+}
+
+/// Inspects an image `source` that has already been validated and loaded by `glb_map`.
+priv fn inspect_source_png(
+    doc: GlbRoot, bin: [u8], files: [GltfFile], bufs: GltfBuffers,
+    source: u64, want_green: bool, scale: f32,
+) -> Option<PngExtract> fails { Error } {
+    let image = doc.images[source]
+    if image.bufferView is .Some(bv_idx) {
+        let v = doc.bufferViews[bv_idx]
+        let buf = gltfuri_buffer_bytes(bufs, bin, files, v.buffer)
+        return decode_png_channel(buf[v.byteOffset..(v.byteOffset + v.byteLength)], want_green, scale)?
+    }
+    let .Some(uri) = image.uri else { return .None }
+    if gltfuri_is_data(uri) {
+        let (_, decoded) = gltfuri_decode_data(uri, GLTF_IMAGE_MAX_BYTES)?
+        return decode_png_channel(decoded.view_of(), want_green, scale)?
+    }
+    let rel = gltfuri_decode_relative(uri)?
+    let .Some(fi) = gltfuri_find_file(files, uri, rel) else { return .None }
+    decode_png_channel(files[fi].bytes.view_of(), want_green, scale)?
+}
+
+priv fn resolve_alpha_coverage(
+    doc: GlbRoot, bin: [u8], files: [GltfFile], bufs: GltfBuffers,
+    spec: GlbAlphaSpec, mut staging: Geometry3D, mut cache: GlbMapCache,
+) -> (Map3D, f32) fails { Error } {
+    if spec.mode == .Opaque { return (Map3D {}, 0.0f32) }
+    if spec.mode == .Mask {
+        if spec.cutoff == 0.0f32 { return (Map3D {}, 0.0f32) }
+        if spec.cutoff > 1.0f32 || spec.base_alpha < spec.cutoff {
+            return (store_scalar_alpha(0.0f32, mut staging, mut cache)?, 1.0f32)
+        }
+        let .Some(source) = spec.source else { return (Map3D {}, 0.0f32) }
+        let key = (source << 32u64) | canonical_f32_bits(1.0f32).to_u64()
+        let base = if cache.alpha.get_cloned(key) is .Some(hit) {
+            hit
+        } else {
+            let m = if inspect_source_png(doc, bin, files, bufs, source, false, 1.0f32)? is .Some(ex) {
+                staging.scalar_image16(ex.width, ex.height, ex.r16.view_of())?
+            } else {
+                Map3D {}
+            }
+            cache.alpha.insert(key, m)
+            m
+        }
+        if base.index == 0u32 { return (Map3D {}, 0.0f32) }
+        let eff = std.num.clamp<f64>(spec.cutoff.to_f64() / spec.base_alpha.to_f64(), 0.0, 1.0).to_f32()
+        return (apply_map_wrap(base, spec.albedo_map), eff)
+    }
+    // BLEND: stochastic coverage (`alpha_cutoff == 0.0`) using `tex.a * base_alpha`.
+    if spec.base_alpha <= 0.0f32 {
+        return (store_scalar_alpha(0.0f32, mut staging, mut cache)?, 1.0f32)
+    }
+    if spec.source is .Some(source) {
+        let key = (source << 32u64) | canonical_f32_bits(spec.base_alpha).to_u64()
+        let base = if cache.alpha.get_cloned(key) is .Some(hit) {
+            hit
+        } else {
+            let m = if inspect_source_png(doc, bin, files, bufs, source, false, spec.base_alpha)? is .Some(ex) {
+                staging.scalar_image16(ex.width, ex.height, ex.r16.view_of())?
+            } else {
+                Map3D {}
+            }
+            cache.alpha.insert(key, m)
+            m
+        }
+        if base.index != 0u32 { return (apply_map_wrap(base, spec.albedo_map), 0.0f32) }
+    }
+    if spec.base_alpha >= 1.0f32 { return (Map3D {}, 0.0f32) }
+    (store_scalar_alpha(spec.base_alpha, mut staging, mut cache)?, 0.0f32)
+}
+
+/// Resolves `KHR_materials_clearcoat.clearcoatRoughnessTexture` (spec: `.g` channel)
+/// into `Material3D.coat_roughness_map` (linear `.r`). Packed PNGs with `r != g`
+/// extract `.g` into a cached `R16Unorm` map; grayscale PNGs and JPEGs reuse the
+/// original encoded image (core has no JPEG decoder, so packed RGB JPEGs keep `.r`).
+priv fn resolve_coat_roughness_map(
+    doc: GlbRoot, bin: [u8], files: [GltfFile], bufs: GltfBuffers,
+    info: Option<GlbTextureInfo>, mut staging: Geometry3D, mut cache: GlbMapCache,
+) -> Map3D fails { Error } {
+    let .Some(ref) = info else { return Map3D {} }
+    let base_map = glb_map(doc, bin, files, bufs, info, mut staging, mut cache)?
+    let source = doc.textures[ref.index].source
+    if cache.green[source].index != 0u32 { return apply_map_wrap(cache.green[source], base_map) }
+    let chosen = if inspect_source_png(doc, bin, files, bufs, source, true, 1.0f32)? is .Some(ex) {
+        staging.scalar_image16(ex.width, ex.height, ex.r16.view_of())?
+    } else {
+        Map3D { index: base_map.index }
+    }
+    cache.green[source] = chosen
+    apply_map_wrap(chosen, base_map)
+}
