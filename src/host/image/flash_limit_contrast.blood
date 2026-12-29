@@ -90,11 +90,10 @@ priv fn FlashLimiter.compress_pixel_linear(
     (nr, ng, nb, changed)
 }
 
-/// Returns `(gen_over, red_over)` when `rgb` would trigger an upward transition pushing
-/// the cell's 1-second upward transition count above `th.max_per_sec`.
-priv fn FlashLimiter.would_exceed_up(
+/// Returns `(gen_up, gen_over, red_over)` for `rgb` against `base` and `th`.
+priv fn FlashLimiter.classify_up(
     base: QaCellState, rgb: FlashCellRgb, th: FlashLimitThresholds,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     let st = base
     let lum = 0.2126f32 * rgb.r + 0.7152f32 * rgb.g + 0.0722f32 * rgb.b
     let sum = rgb.r + rgb.g + rgb.b
@@ -103,8 +102,18 @@ priv fn FlashLimiter.would_exceed_up(
     let rv = if rv_raw > 0.0f32 { rv_raw } else { 0.0f32 }
     let l_bit = step_luma_hyst(mut st, lum, th.delta_l, th.dark_max)
     let r_bit = step_red_hyst(mut st, rv, sat, th.red_delta_min)
-    let gen_over = (l_bit & FLASH_BIT_GEN_UP) != 0u8 && (st.gen_up.to_u32() + 1u32) > th.max_per_sec
+    let gen_up = (l_bit & FLASH_BIT_GEN_UP) != 0u8
+    let gen_over = gen_up && (st.gen_up.to_u32() + 1u32) > th.max_per_sec
     let red_over = (r_bit & FLASH_BIT_RED_UP) != 0u8 && (st.red_up.to_u32() + 1u32) > th.max_per_sec
+    (gen_up, gen_over, red_over)
+}
+
+/// Returns `(gen_over, red_over)` when `rgb` would trigger an upward transition pushing
+/// the cell's 1-second upward transition count above `th.max_per_sec`.
+priv fn FlashLimiter.would_exceed_up(
+    base: QaCellState, rgb: FlashCellRgb, th: FlashLimitThresholds,
+) -> (bool, bool) {
+    let (_, gen_over, red_over) = FlashLimiter.classify_up(base, rgb, th)
     (gen_over, red_over)
 }
 
@@ -296,12 +305,9 @@ priv fn FlashLimitPixels.compress_current(
 /// to stay on the dilated branch of `feather_attenuation_mask`), so the visible 10%-90% ramp spans
 /// roughly `feather_px` and at least a full analysis cell, preventing rectangular tile edges.
 /// Explicit `feather_px == 0` stays strictly unfeathered.
-priv fn build_contrast_mask(
-    lim: FlashLimiter, active: bool, cell_m: [f32],
-) -> Vec<f32> {
-    if !active { return [] }
-    let raw = flash_rasterize_cells(lim.after_sc, cell_m)
-    if lim.feather_px == 0u32 { return raw }
+/// Effective outward feather radius in pixels shared by `build_contrast_mask` and lookahead.
+priv fn contrast_effective_feather_px(lim: FlashLimiter) -> u64 {
+    if lim.feather_px == 0u32 { return 0u64 }
     let wu = lim.width.to_u64()
     let hu = lim.height.to_u64()
     let gw = lim.after_sc.gw
@@ -311,8 +317,17 @@ priv fn build_contrast_mask(
     let cell_span = std.num.max(cell_w, cell_h)
     let min_feather = std.num.max(2u64, cell_span * FLASH_LIMIT_CONTRAST_FEATHER_CELLS)
     let req_feather = lim.feather_px.to_u64() * 2u64
-    let eff = std.num.min(std.num.max(req_feather, min_feather), std.u32.MAX.to_u64())
-    feather_attenuation_mask(raw.view_of(), wu, hu, eff.to_u32())
+    std.num.min(std.num.max(req_feather, min_feather), std.u32.MAX.to_u64())
+}
+
+priv fn build_contrast_mask(
+    lim: FlashLimiter, active: bool, cell_m: [f32],
+) -> Vec<f32> {
+    if !active { return [] }
+    let raw = flash_rasterize_cells(lim.after_sc, cell_m)
+    let eff = contrast_effective_feather_px(lim)
+    if eff == 0u64 { return raw }
+    feather_attenuation_mask(raw.view_of(), lim.width.to_u64(), lim.height.to_u64(), eff.to_u32())
 }
 
 /// Solves minimal per-cell red attenuation against the actual feathered `luma_mask`, catching
@@ -356,11 +371,14 @@ priv fn FlashLimiter.solve_initial_red(
 /// `1.0`, which is still feathered smoothly by `build_contrast_mask` rather than stamped raw.
 priv fn FlashLimiter.refine_contrast_pass(
     sc: PictureQaScanner, curr_rgb8: [u8], best_rgb8: [u8], luma_mask: [f32],
+    allow_up: [bool], suppress_up: [bool],
     exact_th: FlashLimitThresholds, verify_th: FlashLimitThresholds, safe_th: FlashLimitThresholds,
     force_exact: bool, mut cell_l: Vec<f32>, mut cell_r: Vec<f32>,
 ) -> (bool, bool) {
     let gw = sc.gw
     let gh = sc.gh
+    let has_allow = !allow_up.is_empty()
+    let has_suppress = !suppress_up.is_empty()
     let luma_dirty = false
     let red_dirty = false
     for gy in 0..gh {
@@ -369,13 +387,17 @@ priv fn FlashLimiter.refine_contrast_pass(
             let c = row + gx
             let base = flash_evicted_state(sc, c)
             let mean = flash_cell_mean_rgb(sc, best_rgb8, gx, gy)
-            let (gen_exact, red_exact) = FlashLimiter.would_exceed_up(base, mean, exact_th)
-            let (gen_safe, red_safe) = FlashLimiter.would_exceed_up(base, mean, verify_th)
-            if gen_exact || gen_safe {
+            let (up_ex, gen_exact, red_exact) = FlashLimiter.classify_up(base, mean, exact_th)
+            let (up_sf, gen_safe, red_safe) = FlashLimiter.classify_up(base, mean, verify_th)
+            let allowed = has_allow && allow_up[c] && base.gen_dn.to_u32() <= exact_th.max_per_sec
+            let forced = has_suppress && suppress_up[c]
+            let need_ex = (gen_exact && !allowed) || (forced && up_ex)
+            let need_sf = (gen_safe && !allowed) || (forced && up_sf)
+            if need_ex || need_sf {
                 let target_l = base.l_min + safe_th.delta_l
                 let need_l = FlashLimiter.solve_contrast_luma(sc, curr_rgb8, gx, gy, target_l)
                 let bumped = std.f32.min(1.0f32, std.f32.max(need_l, cell_l[c] + FLASH_LIMIT_CONTRAST_REFINE_STEP))
-                cell_l[c] = if force_exact && gen_exact { 1.0f32 } else { bumped }
+                cell_l[c] = if force_exact && need_ex { 1.0f32 } else { bumped }
                 luma_dirty = true
             }
             if red_exact || red_safe {
@@ -392,6 +414,31 @@ priv fn FlashLimiter.refine_contrast_pass(
 priv fn step_flash_limiter_contrast(
     mut lim: FlashLimiter, move curr: FlashLimitPixels, curr_rgb8: [u8],
 ) -> FlashLimitStep {
+    let empty: [bool; 0] = []
+    FlashLimiter.step_contrast_planned(mut lim, move curr, curr_rgb8, empty, empty)
+}
+
+priv fn step_contrast_with_lookahead(
+    mut lim: FlashLimiter, mut la: FlashLookahead, frame_idx: u64,
+    move curr: FlashLimitPixels,
+) -> FlashLimitStep {
+    let pixel_count = lim.width.to_u64() * lim.height.to_u64()
+    let curr_rgb8 = flash_pixels_to_rgb8(curr, pixel_count)
+    lim.before_sc.push_rgb(curr_rgb8.view_of())
+    flash_absorb_peaks(mut lim.before_peaks, lim.before_sc)
+    let decision = plan_flash_lookahead_frame(mut la, lim, frame_idx)
+    let step = FlashLimiter.step_contrast_planned(
+        mut lim, move curr, curr_rgb8.view_of(),
+        decision.allow_up.view_of(), decision.suppress_up.view_of(),
+    )
+    record_flash_lookahead_outcome(mut la, lim, frame_idx, decision)
+    step
+}
+
+priv fn FlashLimiter.step_contrast_planned(
+    mut lim: FlashLimiter, move curr: FlashLimitPixels, curr_rgb8: [u8],
+    allow_up: [bool], suppress_up: [bool],
+) -> FlashLimitStep {
     if !lim.has_shot_frame {
         lim.after_sc.push_rgb(curr_rgb8)
         flash_absorb_peaks(mut lim.after_peaks, lim.after_sc)
@@ -403,6 +450,8 @@ priv fn step_flash_limiter_contrast(
     let gw = lim.after_sc.gw
     let gh = lim.after_sc.gh
     let cells = gw * gh
+    let has_allow = !allow_up.is_empty()
+    let has_suppress = !suppress_up.is_empty()
     let exact_th = flash_exact_thresholds(lim)
     let base_verify = flash_safe_thresholds(lim)
     let verify_th = FlashLimitThresholds {
@@ -428,8 +477,10 @@ priv fn step_flash_limiter_contrast(
             let rv = if dr >= FLASH_LIMIT_ENV_FLOOR { dr } else { 0.0f32 }
             let base = flash_evicted_state(lim.after_sc, c)
             let mean = flash_cell_mean_rgb(lim.after_sc, curr_rgb8, gx, gy)
-            let (gen_over, red_over) = FlashLimiter.would_exceed_up(base, mean, exact_th)
-            if gen_over {
+            let (gen_up, gen_over, red_over) = FlashLimiter.classify_up(base, mean, exact_th)
+            let allowed = has_allow && allow_up[c] && base.gen_dn.to_u32() <= exact_th.max_per_sec
+            let forced = has_suppress && suppress_up[c] && gen_up
+            if (gen_over && !allowed) || forced {
                 let target_l = base.l_min + safe_th.delta_l
                 let need_l = FlashLimiter.solve_contrast_luma(lim.after_sc, curr_rgb8, gx, gy, target_l)
                 if need_l > lv { lv = need_l }
@@ -478,6 +529,7 @@ priv fn step_flash_limiter_contrast(
         let force_exact = pass + 1u64 >= FLASH_LIMIT_REFINE_PASSES
         let (ld, rd) = FlashLimiter.refine_contrast_pass(
             lim.after_sc, curr_rgb8, best_rgb8.view_of(), luma_mask.view_of(),
+            allow_up, suppress_up,
             exact_th, verify_th, safe_th, force_exact, mut cell_l, mut cell_r,
         )
         if !ld && !rd { break }

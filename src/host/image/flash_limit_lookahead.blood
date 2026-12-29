@@ -1,0 +1,581 @@
+/// Bounded-memory sliding lookahead for offline `image flash-limit --mode contrast`.
+///
+/// Stores only compact `PictureQaScanner` cell-mean linear luminances (`f32`, at most `64x48`
+/// = 12 KiB/frame) for up to `2 * win_frames` frames ahead within the current shot (never
+/// full-resolution frames in RAM). At each frame `t`, anchored on the limiter's exact live
+/// `after_sc` hysteresis and 1-second ring buffer, it computes two strictly safe hints:
+/// 1. **Shortest-pulse suppression (`suppress_up`):** when a 1-second window will exceed
+///    `max_per_sec` opposing pairs (`min(gen_up, gen_dn) > max_per_sec`), prefers clamping a
+///    strictly shorter bright pulse that closes and returns dark (breaking equal-duration ties
+///    by suppressing the latest pulse so uniform strobes keep earlier frames byte-identical).
+/// 2. **Terminal upward allowance (`allow_up`):** allows the `(max_per_sec + 1)`-th `GEN_UP`
+///    through unclamped only when `gen_dn <= max_per_sec`, the cell has no `GEN_DN` (with
+///    `verify_th` headroom) before its oldest `GEN_UP` leaves the 1-second ring buffer (or the
+///    shot ends), and a conservative fixed-point check confirms no neighbor within the exact
+///    feathered attenuation halo can be newly luma-clamped in that interval.
+///
+/// Saturated-red limiting is never relaxed and stays strictly causal. All items are `priv` in
+/// `namespace bloodshot`.
+namespace bloodshot
+
+priv const FLASH_LOOKAHEAD_MAX_ITERS: u64 = 16u64
+
+/// Per-frame lookahead policy consumed by `step_contrast_with_lookahead`.
+priv struct FlashLookaheadDecision {
+    priv allow_up: Vec<bool>
+    priv suppress_up: Vec<bool>
+    priv cand_end: Vec<u64>
+}
+
+/// One simulated `GEN_UP` pulse inside a cell's 1-second lookahead horizon.
+@derive(Copy)
+priv struct LookaheadPulse {
+    priv start: u64
+    priv end: u64
+    priv dur: u64
+    priv closed: bool
+    priv returns_dark: bool
+    priv suppressed: bool
+}
+
+/// One tentative terminal `GEN_UP` subject to neighbor-halo revocation.
+@derive(Copy)
+priv struct TentativeTerminalUp {
+    priv cell: u64
+    priv start: u64
+    priv end: u64
+    priv l_min: f32
+    priv active: bool
+}
+
+/// Sliding `2 * win_frames` cell-luma ring buffer and per-shot lookahead state.
+priv struct FlashLookahead {
+    priv gw: u64
+    priv gh: u64
+    priv cells: u64
+    priv win_frames: u64
+    priv cap: u64
+    priv rx: u64
+    priv ry: u64
+    priv luma_ring: Vec<f32>
+    priv loaded_end: u64
+    priv shot_end: Option<u64>
+    priv suppress_until: Vec<u64>
+    priv protected_until: Vec<u64>
+}
+
+priv fn new_flash_lookahead(lim: FlashLimiter) -> FlashLookahead {
+    if lim.mode != .Contrast {
+        return FlashLookahead {
+            gw: 0u64, gh: 0u64, cells: 0u64, win_frames: 0u64, cap: 0u64, rx: 0u64, ry: 0u64,
+            luma_ring: [], loaded_end: 0u64, shot_end: .None,
+            suppress_until: [], protected_until: [],
+        }
+    }
+    let gw = lim.after_sc.gw
+    let gh = lim.after_sc.gh
+    let cells = gw * gh
+    let win_frames = lim.after_sc.win_frames
+    let cap = win_frames * 2u64
+    let eff = contrast_effective_feather_px(lim)
+    let (rx, ry) = if eff == 0u64 {
+        (0u64, 0u64)
+    } else {
+        let min_cw = std.num.max(1u64, lim.width.to_u64() / gw)
+        let min_ch = std.num.max(1u64, lim.height.to_u64() / gh)
+        (
+            std.num.min(gw, (eff + min_cw - 1u64) / min_cw),
+            std.num.min(gh, (eff + min_ch - 1u64) / min_ch),
+        )
+    }
+    FlashLookahead {
+        gw, gh, cells, win_frames, cap, rx, ry,
+        luma_ring: Vec.filled(cap * cells, 0.0f32),
+        loaded_end: 0u64,
+        shot_end: .None,
+        suppress_until: Vec.filled(cells, 0u64),
+        protected_until: Vec.filled(cells, 0u64),
+    }
+}
+
+priv fn reset_flash_lookahead(mut la: FlashLookahead, next_frame: u64) {
+    la.loaded_end = next_frame
+    la.shot_end = .None
+    for v in mut la.suppress_until { v = 0u64 }
+    for v in mut la.protected_until { v = 0u64 }
+}
+
+priv fn push_flash_lookahead_frame(
+    mut la: FlashLookahead, sc: PictureQaScanner, frame_idx: u64, pixels: FlashLimitPixels,
+) {
+    let pixel_count = sc.width.to_u64() * sc.height.to_u64()
+    let rgb8 = flash_pixels_to_rgb8(pixels, pixel_count)
+    let base = (frame_idx % la.cap) * la.cells
+    let gw = la.gw
+    for gy in 0..la.gh {
+        let row = gy * gw
+        for gx in 0..gw {
+            let m = flash_cell_mean_rgb(sc, rgb8.view_of(), gx, gy)
+            la.luma_ring[base + row + gx] = 0.2126f32 * m.r + 0.7152f32 * m.g + 0.0722f32 * m.b
+        }
+    }
+    if frame_idx + 1u64 > la.loaded_end { la.loaded_end = frame_idx + 1u64 }
+}
+
+@inline
+priv fn FlashLookahead.luma_at(la: FlashLookahead, frame_idx: u64, cell: u64) -> f32 {
+    la.luma_ring[(frame_idx % la.cap) * la.cells + cell]
+}
+
+@inline
+priv fn FlashLookahead.available_from(la: FlashLookahead, frame_idx: u64) -> u64 {
+    if la.loaded_end <= frame_idx { 0u64 } else { std.num.min(la.cap, la.loaded_end - frame_idx) }
+}
+
+@inline
+priv fn FlashLookahead.reaches_shot_end(la: FlashLookahead, frame_idx: u64, len: u64) -> bool {
+    match la.shot_end {
+        .Some(se) => frame_idx + len >= se
+        .None => false
+    }
+}
+
+/// O(gw * gh) separable L-infinity boolean dilation of `src[src_off .. src_off + gw*gh]`.
+priv fn FlashLookahead.dilate_grid(
+    src: [u8], src_off: u64, gw: u64, gh: u64, rx: u64, ry: u64,
+    mut tmp: Vec<u8>, mut dst: Vec<u8>, dst_off: u64,
+) {
+    for y in 0..gh {
+        let row = y * gw
+        let srow = src_off + row
+        let cnt: u64 = 0u64
+        let init_hi = std.num.min(gw, rx + 1u64)
+        for x in 0..init_hi {
+            if src[srow + x] != 0u8 { cnt += 1u64 }
+        }
+        for x in 0..gw {
+            tmp[row + x] = if cnt > 0u64 { 1u8 } else { 0u8 }
+            if x >= rx && src[srow + (x - rx)] != 0u8 { cnt -= 1u64 }
+            let add_x = x + rx + 1u64
+            if add_x < gw && src[srow + add_x] != 0u8 { cnt += 1u64 }
+        }
+    }
+    for x in 0..gw {
+        let cnt: u64 = 0u64
+        let init_hi = std.num.min(gh, ry + 1u64)
+        for y in 0..init_hi {
+            if tmp[y * gw + x] != 0u8 { cnt += 1u64 }
+        }
+        for y in 0..gh {
+            dst[dst_off + y * gw + x] = if cnt > 0u64 { 1u8 } else { 0u8 }
+            if y >= ry && tmp[(y - ry) * gw + x] != 0u8 { cnt -= 1u64 }
+            let add_y = y + ry + 1u64
+            if add_y < gh && tmp[add_y * gw + x] != 0u8 { cnt += 1u64 }
+        }
+    }
+}
+
+priv fn FlashLookahead.copy_cell_ring(sc: PictureQaScanner, cell: u64) -> Vec<u8> {
+    let wf = sc.win_frames
+    let cells = sc.gw * sc.gh
+    let ring: Vec<u8> = Vec.filled(wf, 0u8)
+    for s in 0..wf { ring[s] = sc.ring[s * cells + cell] }
+    ring
+}
+
+/// Returns the smallest offset `> j_up` at which evicting past `GEN_UP` slots brings `gu_after`
+/// back to `<= max_per_sec` (at most `j_up + wf`).
+priv fn FlashLookahead.deadline_offset(
+    ring: [u8], f0: u64, wf: u64, j_up: u64, gu_after: u32, max_per_sec: u32,
+) -> u64 {
+    let gu = gu_after
+    if gu <= max_per_sec { return j_up + 1u64 }
+    if max_per_sec == 0u32 { return j_up + wf }
+    for d in 1..wf {
+        let slot = (f0 + j_up + d) % wf
+        if (ring[slot] & FLASH_BIT_GEN_UP) != 0u8 {
+            gu -= 1u32
+            if gu <= max_per_sec { return j_up + d }
+        }
+    }
+    j_up + wf
+}
+
+/// Returns `true` when `cell` has no downward luminance drop reaching `verify_th` in
+/// `(j_up, check_end)`. When `ignore_dark_max` is set (an active decaying neighbor halo could
+/// push bright values below `dark_max`), any drop `>= verify_th.delta_l` is treated as unsafe.
+priv fn FlashLookahead.stays_bright(
+    la: FlashLookahead, frame_idx: u64, cell: u64, j_up: u64, check_end: u64,
+    verify_th: FlashLimitThresholds, ignore_dark_max: bool,
+) -> bool {
+    let l_max = la.luma_at(frame_idx + j_up, cell)
+    for j in (j_up + 1u64)..check_end {
+        let lj = la.luma_at(frame_idx + j, cell)
+        if lj > l_max {
+            l_max = lj
+        } else if l_max - lj >= verify_th.delta_l && (ignore_dark_max || lj < verify_th.dark_max) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn FlashLookahead.first_violation_offset(
+    init_st: QaCellState, past_ring: [u8], sim_bits: [u8], f0: u64, wf: u64, max_per_sec: u32,
+) -> Option<u64> {
+    let gu = init_st.gen_up.to_u32()
+    let gd = init_st.gen_dn.to_u32()
+    for j in 0..sim_bits.len() {
+        let old = if j < wf { past_ring[(f0 + j) % wf] } else { sim_bits[j - wf] }
+        if (old & FLASH_BIT_GEN_UP) != 0u8 { gu -= 1u32 }
+        if (old & FLASH_BIT_GEN_DN) != 0u8 { gd -= 1u32 }
+        let cur = sim_bits[j]
+        if (cur & FLASH_BIT_GEN_UP) != 0u8 { gu += 1u32 }
+        if (cur & FLASH_BIT_GEN_DN) != 0u8 { gd += 1u32 }
+        if std.num.min(gu, gd) > max_per_sec { return .Some(j) }
+    }
+    .None
+}
+
+/// If a `GEN_UP` starting at `frame_idx` on `cell` is a strictly shorter closed pulse in a
+/// violating 1-second window (and returns dark when it ends), returns `.Some(end_frame)`.
+priv fn FlashLookahead.pick_short_suppression(
+    la: FlashLookahead, sc: PictureQaScanner, frame_idx: u64, cell: u64,
+    exact_th: FlashLimitThresholds,
+) -> Option<u64> {
+    let wf = la.win_frames
+    let avail = la.available_from(frame_idx)
+    let sim_len = std.num.min(avail, wf)
+    if sim_len < 2u64 { return .None }
+    let at_end = la.reaches_shot_end(frame_idx, sim_len)
+    let f0 = sc.frames
+    let past_ring = FlashLookahead.copy_cell_ring(sc, cell)
+    let st = sc.cells[cell]
+    let sim_bits: Vec<u8> = Vec.filled(sim_len, 0u8)
+    let pulses: Vec<LookaheadPulse> = []
+    let open_idx: Option<u64> = .None
+    let open_lmin: f32 = 0.0f32
+    let any_viol = false
+
+    for j in 0..sim_len {
+        let old = past_ring[(f0 + j) % wf]
+        if old != 0u8 { subtract_flash_bits(mut st, old) }
+        let pre_lmin = st.l_min
+        let lum = la.luma_at(frame_idx + j, cell)
+        let bit = step_luma_hyst(mut st, lum, exact_th.delta_l, exact_th.dark_max)
+        sim_bits[j] = bit
+        if bit != 0u8 { increment_flash_bits(mut st, bit) }
+        if (bit & FLASH_BIT_GEN_UP) != 0u8 {
+            open_idx = .Some(pulses.len())
+            open_lmin = pre_lmin
+            pulses.push(LookaheadPulse {
+                start: j, end: sim_len, dur: 0u64,
+                closed: false, returns_dark: false, suppressed: false,
+            })
+        } else if (bit & FLASH_BIT_GEN_DN) != 0u8 && open_idx is .Some(oi) {
+            let p = pulses[oi]
+            pulses[oi] = LookaheadPulse {
+                end: j, dur: j - p.start, closed: true,
+                returns_dark: lum < open_lmin + exact_th.delta_l,
+                ..p
+            }
+            open_idx = .None
+        }
+        if std.num.min(st.gen_up.to_u32(), st.gen_dn.to_u32()) > exact_th.max_per_sec {
+            any_viol = true
+        }
+    }
+    if !any_viol || pulses.is_empty() || pulses[0].start != 0u64 { return .None }
+    if !pulses[0].closed || !pulses[0].returns_dark { return .None }
+    if open_idx is .Some(oi) {
+        let p = pulses[oi]
+        let dur = if at_end { sim_len - p.start } else { wf }
+        pulses[oi] = LookaheadPulse { end: sim_len, dur, ..p }
+    }
+
+    let init_st = sc.cells[cell]
+    let clear_up = 0xFFu8 ^ FLASH_BIT_GEN_UP
+    let clear_dn = 0xFFu8 ^ FLASH_BIT_GEN_DN
+    for _ in 0..pulses.len() {
+        let .Some(vj) = FlashLookahead.first_violation_offset(
+            init_st, past_ring.view_of(), sim_bits.view_of(), f0, wf, exact_th.max_per_sec,
+        ) else { break }
+        let best: Option<u64> = .None
+        for pi in 0..pulses.len() {
+            let p = pulses[pi]
+            if p.suppressed || p.start > vj || vj - p.start >= wf { continue }
+            let take = match best {
+                .None => true
+                .Some(bi) => p.dur < pulses[bi].dur || (p.dur == pulses[bi].dur && p.start > pulses[bi].start)
+            }
+            if take { best = .Some(pi) }
+        }
+        let .Some(bi) = best else { break }
+        if bi == 0u64 { return .Some(frame_idx + pulses[0].end) }
+        let bp = pulses[bi]
+        pulses[bi] = LookaheadPulse { suppressed: true, ..bp }
+        sim_bits[bp.start] = sim_bits[bp.start] & clear_up
+        if bp.closed { sim_bits[bp.end] = sim_bits[bp.end] & clear_dn }
+    }
+    .None
+}
+
+priv fn FlashLookahead.build_active_halo(
+    la: FlashLookahead, flags: [u8], any_set: bool,
+) -> Vec<u8> {
+    if !any_set { return [] }
+    let out: Vec<u8> = Vec.filled(la.cells, 0u8)
+    if la.rx == 0u64 && la.ry == 0u64 {
+        for i in 0..la.cells { out[i] = flags[i] }
+        return out
+    }
+    let tmp: Vec<u8> = Vec.filled(la.cells, 0u8)
+    FlashLookahead.dilate_grid(flags, 0u64, la.gw, la.gh, la.rx, la.ry, mut tmp, mut out, 0u64)
+    out
+}
+
+/// Simulates one cell across `0..sim_end`, recording mandatory clamps and tentative terminal UPs.
+priv fn FlashLookahead.simulate_cell_clamps(
+    la: FlashLookahead, sc: PictureQaScanner, frame_idx: u64, cell: u64,
+    sim_end: u64, at_end: bool, env_hit: bool,
+    exact_th: FlashLimitThresholds, verify_th: FlashLimitThresholds,
+    mut clamped: Vec<u8>, mut frame_has_clamp: Vec<bool>,
+    mut tentative: Vec<TentativeTerminalUp>,
+) -> (u32, bool) {
+    let wf = la.win_frames
+    let cells = la.cells
+    let f0 = sc.frames
+    let ring = FlashLookahead.copy_cell_ring(sc, cell)
+    let st = sc.cells[cell]
+    let peak_gu = st.gen_up.to_u32()
+    let any_c = false
+    for j in 0..sim_end {
+        let slot = (f0 + j) % wf
+        let old = ring[slot]
+        if old != 0u8 { subtract_flash_bits(mut st, old) }
+        let lum = la.luma_at(frame_idx + j, cell)
+        let st_ex = st
+        let l_ex = step_luma_hyst(mut st_ex, lum, exact_th.delta_l, exact_th.dark_max)
+        let st_vr = st
+        let l_vr = step_luma_hyst(mut st_vr, lum, verify_th.delta_l, verify_th.dark_max)
+        let up_ex = (l_ex & FLASH_BIT_GEN_UP) != 0u8
+        let up_vr = (l_vr & FLASH_BIT_GEN_UP) != 0u8
+        let forced = (frame_idx + j) < la.suppress_until[cell] && (up_ex || up_vr)
+        let gu_next = st.gen_up.to_u32() + 1u32
+        let over = (up_ex || up_vr) && gu_next > exact_th.max_per_sec
+        if forced {
+            clamped[j * cells + cell] = 1u8
+            frame_has_clamp[j] = true
+            any_c = true
+            ring[slot] = 0u8
+        } else if over {
+            let dl_off = FlashLookahead.deadline_offset(ring.view_of(), f0, wf, j, gu_next, exact_th.max_per_sec)
+            let covered = dl_off <= sim_end || at_end
+            let check_end = std.num.min(dl_off, sim_end)
+            let ok = st.gen_dn.to_u32() <= exact_th.max_per_sec
+                && covered
+                && FlashLookahead.stays_bright(la, frame_idx, cell, j, check_end, verify_th, env_hit)
+            if ok {
+                tentative.push(TentativeTerminalUp {
+                    cell, start: j, end: check_end, l_min: st.l_min, active: true,
+                })
+                st = st_ex
+                ring[slot] = l_ex
+                if l_ex != 0u8 { increment_flash_bits(mut st, l_ex) }
+            } else {
+                clamped[j * cells + cell] = 1u8
+                frame_has_clamp[j] = true
+                any_c = true
+                ring[slot] = 0u8
+            }
+        } else {
+            st = st_ex
+            ring[slot] = l_ex
+            if l_ex != 0u8 { increment_flash_bits(mut st, l_ex) }
+        }
+        if st.gen_up.to_u32() > peak_gu { peak_gu = st.gen_up.to_u32() }
+    }
+    (peak_gu, any_c)
+}
+
+/// Conservatively revokes any `allow_up[c]` whose `(0, cand_end[c])` interval could receive a
+/// new feathered luma-clamp halo (including transitive revocations and halo-bounce `GEN_UP`s).
+/// Fails closed (clears all `allow_up`) if the fixed point does not settle within the cap.
+priv fn FlashLookahead.filter_neighbor_halos(
+    la: FlashLookahead, sc: PictureQaScanner, frame_idx: u64,
+    env_halo: [u8], exact_th: FlashLimitThresholds, verify_th: FlashLimitThresholds,
+    mut allow_up: Vec<bool>,
+) {
+    let sim_end = la.available_from(frame_idx)
+    if sim_end <= 1u64 { return }
+    let at_end = la.reaches_shot_end(frame_idx, sim_end)
+    let cells = la.cells
+    let has_env = !env_halo.is_empty()
+    let clamped: Vec<u8> = Vec.filled(sim_end * cells, 0u8)
+    let frame_has_clamp: Vec<bool> = Vec.filled(sim_end, false)
+    let peak_gu: Vec<u32> = Vec.filled(cells, 0u32)
+    let tentative: Vec<TentativeTerminalUp> = []
+    let any_clamped = false
+
+    for c in 0..cells {
+        let eh = has_env && env_halo[c] != 0u8
+        let (pg, ac) = FlashLookahead.simulate_cell_clamps(
+            la, sc, frame_idx, c, sim_end, at_end, eh, exact_th, verify_th,
+            mut clamped, mut frame_has_clamp, mut tentative,
+        )
+        peak_gu[c] = pg
+        if ac { any_clamped = true }
+    }
+    if !any_clamped { return }
+
+    let halo: Vec<u8> = Vec.filled(sim_end * cells, 0u8)
+    let dirty = frame_has_clamp.clone()
+    let tmp: Vec<u8> = Vec.filled(cells, 0u8)
+    let hits: Vec<u32> = Vec.filled(cells, 0u32)
+    let settled = for _ in 0..FLASH_LOOKAHEAD_MAX_ITERS {
+        let changed = false
+        for v in mut hits { v = 0u32 }
+        for s in 0..sim_end {
+            let off = s * cells
+            if dirty[s] {
+                FlashLookahead.dilate_grid(
+                    clamped.view_of(), off, la.gw, la.gh, la.rx, la.ry, mut tmp, mut halo, off,
+                )
+                dirty[s] = false
+            }
+            if s + 1u64 >= sim_end { continue }
+            let next_off = (s + 1u64) * cells
+            let has_s = frame_has_clamp[s]
+            for m in 0..cells {
+                if has_s && halo[off + m] != 0u8 && la.luma_at(frame_idx + s, m) >= verify_th.delta_l {
+                    hits[m] += 1u32
+                }
+                if hits[m] > 0u32 && peak_gu[m] + hits[m] > exact_th.max_per_sec
+                    && clamped[next_off + m] == 0u8
+                    && la.luma_at(frame_idx + s + 1u64, m) >= verify_th.delta_l {
+                    clamped[next_off + m] = 1u8
+                    frame_has_clamp[s + 1u64] = true
+                    dirty[s + 1u64] = true
+                    changed = true
+                }
+            }
+        }
+        for ti in 0..tentative.len() {
+            let tu = tentative[ti]
+            if !tu.active { continue }
+            let revoked = for s in (tu.start + 1u64)..tu.end {
+                if frame_has_clamp[s] && halo[s * cells + tu.cell] != 0u8 {
+                    break true
+                }
+            } else { false }
+            if !revoked { continue }
+            tentative[ti] = TentativeTerminalUp { active: false, ..tu }
+            if tu.start == 0u64 { allow_up[tu.cell] = false }
+            for s in tu.start..tu.end {
+                if la.luma_at(frame_idx + s, tu.cell) - tu.l_min >= verify_th.delta_l
+                    && clamped[s * cells + tu.cell] == 0u8 {
+                    clamped[s * cells + tu.cell] = 1u8
+                    frame_has_clamp[s] = true
+                    dirty[s] = true
+                }
+            }
+            changed = true
+        }
+        if !changed { break true }
+    } else { false }
+    if !settled {
+        for v in mut allow_up { v = false }
+    }
+}
+
+priv fn plan_flash_lookahead_frame(
+    mut la: FlashLookahead, lim: FlashLimiter, frame_idx: u64,
+) -> FlashLookaheadDecision {
+    let cells = la.cells
+    let allow_up: Vec<bool> = Vec.filled(cells, false)
+    let suppress_up: Vec<bool> = Vec.filled(cells, false)
+    let cand_end: Vec<u64> = Vec.filled(cells, 0u64)
+    let avail = la.available_from(frame_idx)
+    if avail == 0u64 {
+        return FlashLookaheadDecision { allow_up, suppress_up, cand_end }
+    }
+
+    let sc = lim.after_sc
+    let exact_th = flash_exact_thresholds(lim)
+    let verify_th = flash_safe_thresholds(lim)
+    let wf = la.win_frames
+    let f0 = sc.frames
+
+    // Step 1: optional shortest-pulse suppression (never disturb a protected terminal neighbor).
+    let prot_flags: Vec<u8> = Vec.filled(cells, 0u8)
+    let any_prot = false
+    for c in 0..cells {
+        if frame_idx < la.protected_until[c] { prot_flags[c] = 1u8; any_prot = true }
+    }
+    let prot_halo = FlashLookahead.build_active_halo(la, prot_flags.view_of(), any_prot)
+    for c in 0..cells {
+        if frame_idx < la.suppress_until[c] {
+            suppress_up[c] = true
+            continue
+        }
+        if any_prot && prot_halo[c] != 0u8 { continue }
+        let base = flash_evicted_state(sc, c)
+        if base.gen_up.to_u32() >= exact_th.max_per_sec { continue }
+        let st = base
+        let bit = step_luma_hyst(mut st, la.luma_at(frame_idx, c), exact_th.delta_l, exact_th.dark_max)
+        if (bit & FLASH_BIT_GEN_UP) == 0u8 { continue }
+        if FlashLookahead.pick_short_suppression(la, sc, frame_idx, c, exact_th) is .Some(end_f) {
+            la.suppress_until[c] = end_f
+            suppress_up[c] = true
+        }
+    }
+
+    // Step 2: candidate terminal upward transitions (own-cell check, then neighbor-halo filter).
+    let env_flags: Vec<u8> = Vec.filled(cells, 0u8)
+    let any_env = false
+    for c in 0..cells {
+        if lim.env_luma[c] > 0.0f32 || suppress_up[c] { env_flags[c] = 1u8; any_env = true }
+    }
+    let env_halo = FlashLookahead.build_active_halo(la, env_flags.view_of(), any_env)
+    let at_end = la.reaches_shot_end(frame_idx, avail)
+    let any_cand = false
+    for c in 0..cells {
+        if suppress_up[c] { continue }
+        let base = flash_evicted_state(sc, c)
+        let gu_next = base.gen_up.to_u32() + 1u32
+        if gu_next <= exact_th.max_per_sec || base.gen_dn.to_u32() > exact_th.max_per_sec { continue }
+        let lum = la.luma_at(frame_idx, c)
+        let st_vr = base
+        let bit_vr = step_luma_hyst(mut st_vr, lum, verify_th.delta_l, verify_th.dark_max)
+        if (bit_vr & FLASH_BIT_GEN_UP) == 0u8 { continue }
+        let ring = FlashLookahead.copy_cell_ring(sc, c)
+        let dl_off = FlashLookahead.deadline_offset(ring.view_of(), f0, wf, 0u64, gu_next, exact_th.max_per_sec)
+        if dl_off > avail && !at_end { continue }
+        let check_end = std.num.min(dl_off, avail)
+        let eh = any_env && env_halo[c] != 0u8
+        if FlashLookahead.stays_bright(la, frame_idx, c, 0u64, check_end, verify_th, eh) {
+            allow_up[c] = true
+            cand_end[c] = check_end
+            any_cand = true
+        }
+    }
+
+    if any_cand && (la.rx > 0u64 || la.ry > 0u64) {
+        FlashLookahead.filter_neighbor_halos(
+            la, sc, frame_idx, env_halo.view_of(), exact_th, verify_th, mut allow_up,
+        )
+    }
+    FlashLookaheadDecision { allow_up, suppress_up, cand_end }
+}
+
+priv fn record_flash_lookahead_outcome(
+    mut la: FlashLookahead, lim: FlashLimiter, frame_idx: u64, decision: FlashLookaheadDecision,
+) {
+    let sc = lim.after_sc
+    for c in 0..la.cells {
+        if decision.allow_up[c] && sc.cells[c].gen_up.to_u32() > lim.max_per_sec {
+            let until = frame_idx + decision.cand_end[c]
+            if until > la.protected_until[c] { la.protected_until[c] = until }
+        }
+    }
+}
