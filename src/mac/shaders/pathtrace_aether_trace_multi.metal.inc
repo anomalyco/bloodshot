@@ -3,6 +3,7 @@
 // into the shared RTE step for overlapping multi-plume intervals.
 inline void ae_eval_plume_sample(device const MapBank &bank, device const PlumeGpuDesc &pd, uint idx,
                                  float3 wp, float3 rd, float time, float keep, float T, float cell2,
+                                 float fp, bool primary, constant float4 *excl, uint exclCount,
                                  thread uint &rng, thread float &sigmaSum, thread float3 &srcSum,
                                  thread float3 &nAcc) {
     float3 boxC = pd.center.xyz, boxE = pd.extent.xyz;
@@ -40,22 +41,11 @@ inline void ae_eval_plume_sample(device const MapBank &bank, device const PlumeG
     }
     bool staticVol = pd.sunRad.w > 0.5f;
     bool steamOnly = (sflags & 32u) != 0u;
+    bool comb = !steamOnly && (sflags & 2048u) != 0u;
     float4 cv = ae_thermal_at(map, uvp, time, staticVol);
-    if (cv.a > 1e-4f && (mode == 2 || mode == 5) && pd.optics.y > 0.5f && (sflags & 8u) != 0u) {
-        float skin = (1.0f - smoothstep(0.20f, 3.2f, cv.a)) * smoothstep(0.002f, 0.10f, cv.a);
-        if (skin > 0.005f) {
-            float3 mp = wp / max(cell2 * 2.2f, 0.01f) + float3(0.0f, -pd.optics.w * 0.28f, 0.0f);
-            float g1 = ae_fine_g3(mp), g2 = ae_fine_g3(mp * 2.07f + 5.7f);
-            float grit = saturate((pd.optics.y - 1.6f) / 1.4f);
-            float d0 = (0.68f - g1 * g1) * 0.68f + (0.68f - g2 * g2) * 0.32f;
-            if (grit > 0.001f) {
-                float g3 = ae_fine_g3(mp * 4.23f + 11.3f);
-                d0 = mix(d0, d0 * 0.72f + (0.55f - g3 * g3) * 0.48f, grit);
-            }
-            float micro = d0 * skin * min(pd.optics.y, mix(1.8f, 2.6f, grit));
-            cv.a = max(0.0f, cv.a * clamp(1.0f + micro * mix(0.42f, 0.78f, grit), mix(0.35f, 0.0f, grit), mix(1.38f, 1.65f, grit))
-                             - max(0.0f, -micro) * mix(0.12f, 0.32f, grit));
-        }
+    if (!comb && (steamOnly || peak(cv.rgb) <= 1e-4f) &&
+        cv.a > 1e-4f && (mode == 2 || mode == 5) && pd.optics.y > 0.5f && (sflags & 8u) != 0u) {
+        cv.a = ae_skin_noise(cv.a, wp, cell2, max(fp, cell2), pd.optics.y, pd.optics.w);
     }
     cv.a *= keep;
     if (!steamOnly) cv.rgb *= keep * emScale;
@@ -68,29 +58,35 @@ inline void ae_eval_plume_sample(device const MapBank &bank, device const PlumeG
     if (cv.a > 1e-4f && (mode == 3 || mode == 4)) {
         ThermalGrid maj = bank.plumeTex[base + 3u];
         AeLightUni lu = ae_light_from_desc(pd);
-        l0 = w0 * ae_nee_box(map, maj, boxC, boxE, lu, phase, wp, rd, time, 0.f, rng, staticVol);
+        l0 = w0 * ae_nee_box(map, maj, boxC, boxE, lu, phase, wp, rd, time, 0.f, rng, staticVol,
+                             pd.extent.w, excl, exclCount);
         if (mode == 4 && (tflags & kPlumeFlagSootDir) != 0u) {
             l0 += ae_hybrid_residual(soot, bank.plumeTex[base + 2u], uvp, rd) * emScale;
         } else if (mode == 3) {
             float3 thru = w0, sd = ae_phase_sample_p(rd, phase, 0.f, rng);
             ae_walk_box(map, maj, boxC, boxE, lu, phase, w0, ray(wp, sd, 0.f, INFINITY),
-                        INFINITY, time, rng, 1, staticVol, thru, l0);
+                        INFINITY, time, rng, 1, staticVol, thru, l0, pd.extent.w, excl, exclCount);
         }
     } else if (cv.a > 1e-4f && (tflags & kPlumeFlagSootDir) != 0u) {
         ThermalGrid sootDir = bank.plumeTex[base + 2u];
-        bool cubic = (mode == 2 || mode == 5);
+        bool hiShade = primary && T >= 0.05f;
+        bool cubic = (mode == 2 || mode == 5) && hiShade;
         float3 sRGB = (cubic ? ae_bspline4(soot, uvp).rgb : float3(soot.sample(haze, uvp, level(0.f)).rgb)) * emScale;
         float4 d4 = cubic ? ae_bspline4(sootDir, uvp) : float4(sootDir.sample(haze, uvp, level(0.f)));
         d4.rgb *= emScale;
         float invW = smoothstep(0.0f, 0.06f, d4.a) / max(d4.a, 1e-4f);
         float sunY = (pd.sunDir.w > 0.5f) ? dot(pd.sunRad.rgb, luma) : 0.0f;
         float sunPh = (pd.sunDir.w > 0.5f)
-            ? clamp(ae_phase_eval_p(dot(rd, pd.sunDir.xyz), phase, 0.10f) * 4.0f * pi, 0.28f, 9.0f) : 1.0f;
+            ? ((mode == 2)
+                ? clamp(ae_mipsh_phase(dot(rd, pd.sunDir.xyz), phase, 0.08f) * 4.0f * pi, 0.28f, 10.0f)
+                : clamp(ae_phase_eval_p(dot(rd, pd.sunDir.xyz), phase, 0.10f) * 4.0f * pi, 0.28f, 9.0f))
+            : 1.0f;
         float3 cells = float3(map.get_width(), map.get_height(), map.get_depth() / 2);
         float3 hWorld = (2.0f * boxE) / max(cells, float3(1.0f));
         float3 uvH = 1.0f / max(cells, float3(1.0f)), inv2H = 0.5f / hWorld;
         if (mode == 5 && (tflags & (kPlumeFlagR5Ord | kPlumeFlagR5Lut)) == (kPlumeFlagR5Ord | kPlumeFlagR5Lut)) {
-            float4 e4 = ae_bspline4(bank.plumeTex[base + 4u], uvp) * invW;
+            ThermalGrid r5t = bank.plumeTex[base + 4u];
+            float4 e4 = (cubic ? ae_bspline4(r5t, uvp) : float4(r5t.sample(haze, uvp, level(0.f)))) * invW;
             float3 phiSum = sRGB * invW, pE = d4.rgb * invW;
             float g1 = clamp(pd.skyRad.w, -0.95f, 0.98f);
             float3 sunLs = float3(0.0f), hotDir = float3(0.0f);
@@ -117,7 +113,7 @@ inline void ae_eval_plume_sample(device const MapBank &bank, device const PlumeG
             float3 hUnit = (hdl > 1e-5f) ? (hotDir / hdl) : float3(0, 1, 0);
             float pRes = ae_hg(dot(rd, hUnit), pow5(max(g1, 0.f)) * 0.80f);
             float fineMod = 1.0f;
-            if (T > 0.015f && cv.a > 0.02f) {
+            if (hiShade && cv.a > 0.02f) {
                 float3 g3 = -ae_density_grad(map, uvp, uvH, inv2H, time, staticVol);
                 float gl = metal::length(g3);
                 if (gl > 1e-5f) {
@@ -133,6 +129,7 @@ inline void ae_eval_plume_sample(device const MapBank &bank, device const PlumeG
             l0 = (sunLs + pE * phPts) * fineMod + w0 * phiSum * (mix(1.0f / (4.0f * pi), pRes, 0.28f) * hemi);
         } else if (mode == 2) {
             float3 lMulti = sRGB * invW, lDir = d4.rgb * invW;
+            float dirY = dot(lDir, luma), multiY = dot(lMulti, luma);
             float phSum = sunY * sunPh, eSum = sunY;
             float3 hotDir = (sunY > 0.0f) ? pd.sunDir.xyz * sunY : float3(0.0f);
             float4 pPos[2] = { pd.pt0Pos, pd.pt1Pos }, pFlx[2] = { pd.pt0Flux, pd.pt1Flux };
@@ -140,19 +137,32 @@ inline void ae_eval_plume_sample(device const MapBank &bank, device const PlumeG
                 float3 dl = pPos[k].xyz - wp; float d2 = dot(dl, dl);
                 float3 ld = dl * rsqrt(max(d2, 1e-6f));
                 float ep = dot(pFlx[k].rgb, luma) / (d2 + pPos[k].w);
-                float pp = clamp(ae_phase_eval_p(dot(rd, ld), phase, 0.14f) * 4.0f * pi, 0.30f, 8.5f);
+                float pp = clamp(ae_mipsh_phase(dot(rd, ld), phase, 0.12f) * 4.0f * pi, 0.28f, 9.0f);
                 phSum += ep * pp; eSum += ep; hotDir += ld * ep;
             }
-            float fireY = (!steamOnly && (sflags & 2048u) != 0u) ? dot(lDir, luma) * 4.0f : 0.0f;
-            if (fireY > 1e-5f) {
-                float3 fd = float3(boxC.x, boxC.y - 0.65f * boxE.y, boxC.z) - wp;
-                hotDir += fd * (rsqrt(max(dot(fd, fd), 1e-4f)) * fireY); eSum += fireY; phSum += fireY;
+            float extY = eSum;
+            float fireY = comb ? max(0.0f, dirY * 4.0f) : 0.0f;
+            if (fireY > 1e-6f) {
+                float3 fb = float3(pd.activeCenter.x, pd.activeCenter.y - 0.65f * pd.activeExtent.y, pd.activeCenter.z) - wp;
+                float4 fd = hiShade ? ae_hot_dir_grad(sootDir, uvp, boxE, fb)
+                                    : float4(fb * rsqrt(max(dot(fb, fb), 1e-4f)), 0.5f);
+                float fPh = clamp(ae_mipsh_phase(dot(rd, fd.xyz), phase, 0.25f) * 4.0f * pi, 0.30f, 6.0f);
+                hotDir += fd.xyz * (fireY * fd.w);
+                eSum += fireY;
+                phSum += fireY * mix(1.0f, fPh, fd.w);
             }
             float phHot = (eSum > 1e-6f) ? (phSum / eSum) : 1.0f;
             float hdl = metal::length(hotDir);
             float3 hUnit = (hdl > 1e-5f) ? (hotDir / hdl) : float3(0.0f, 1.0f, 0.0f);
-            float fineMod = 1.0f;
-            if (T > 0.015f && cv.a > 0.02f) {
+            float dirCoh = (eSum > 1e-6f) ? saturate(hdl / eSum) : 0.0f;
+            float hotVis = smoothstep(0.0f, 0.40f, dirY / max(dirY + multiY, 1e-5f));
+            float fireFrac = comb ? (smoothstep(0.0f, 0.85f, fireY / max(eSum, 1e-6f)) * hotVis) : 0.0f;
+            float muH = dot(rd, hUnit);
+            float powder = ae_powder(cv.a * cell2 * 4.0f, muH);
+            float mPhase = clamp(ae_wrenninge_phase(muH, phase) * 4.0f * pi, 0.55f, 2.8f);
+            lMulti *= mix(1.0f, mPhase, 0.35f * hotVis * dirCoh) * mix(1.0f, powder, 0.30f * hotVis * dirCoh);
+            float fineMod = mix(1.0f, powder, dirCoh);
+            if (hiShade && cv.a > 0.02f) {
                 float3 g3 = -ae_density_grad(map, uvp, uvH, inv2H, time, staticVol);
                 float gl = metal::length(g3);
                 if (gl > 1e-5f) {
@@ -160,13 +170,17 @@ inline void ae_eval_plume_sample(device const MapBank &bank, device const PlumeG
                     float nl = metal::length(nm);
                     if (nl > 1e-5f) N = nm / nl;
                 }
-                if (eSum > 1e-6f && dot(lDir, luma) > 1e-5f) {
+                if (eSum > 1e-6f && dirY > 1e-5f) {
                     float dTau = ae_fine_dtau_box(map, boxC, boxE, wp, hUnit, cv.a, cell2, time, staticVol);
-                    fineMod = (fireY > 1e-5f)
-                        ? exp(-dTau * 1.55f) * mix(0.42f, 1.48f, 0.5f + 0.5f * dot(N, hUnit))
-                        : exp(-dTau * 1.15f) * mix(0.70f, 1.28f, 0.5f + 0.5f * dot(N, hUnit));
+                    float ndh = 0.5f + 0.5f * dot(N, hUnit);
+                    float fExt = exp(-dTau * 1.15f) * mix(0.70f, 1.28f, ndh);
+                    float fFire = exp(-dTau * 1.55f) * mix(0.42f, 1.48f, ndh);
+                    fineMod *= mix(fExt, fFire, fireFrac);
                 }
-                lMulti *= (fireY > 1e-5f) ? mix(1.22f, 0.68f, 0.5f + 0.5f * N.y) : mix(0.82f, 1.14f, 0.5f + 0.5f * N.y);
+                float ny = 0.5f + 0.5f * N.y;
+                float warmM = comb ? smoothstep(0.18f, 0.65f, (lMulti.r - lMulti.b) / max(lMulti.r + lMulti.b, 1e-5f))
+                                     * (1.0f - saturate(extY / max(extY + multiY * 4.0f, 1e-5f))) : 0.0f;
+                lMulti *= mix(mix(0.82f, 1.14f, ny), mix(1.22f, 0.68f, ny), max(fireFrac, warmM));
             }
             l0 = lMulti + lDir * (phHot * fineMod);
         } else {
@@ -273,7 +287,8 @@ void thermal_segment_multi(World scene, device const Object *objects, device con
                 for (uint bits = active; bits; bits &= bits - 1u) {
                     uint i = ctz(bits);
                     ae_eval_plume_sample(bank, tbl->slot[i], i, wp, r.direction, time, keep, T,
-                                         cellSize[i], rng, sigmaSum, srcSum, nAcc);
+                                         cellSize[i], max(ds, tm * pitch), volHit != nullptr,
+                                         au.excl, exclCount, rng, sigmaSum, srcSum, nAcc);
                 }
             }
             if (inCold) {

@@ -76,7 +76,8 @@ void thermal_segment(World scene, device const Object *objects, device const Map
     // R4 uses delta tracking for the first event, then a directional SH residual.
     if (!cold && mode == 4) {
         float tHit; float4 cell;
-        if (!ae_delta_track(map, maj, cam, r.origin, r.direction, end, time, rng, tHit, cell, staticVol)) {
+        if (!ae_delta_track(map, maj, cam, r.origin, r.direction, end, time, rng, tHit, cell, staticVol,
+                            au.excl, min(uint(au.gndRad.w), 16u))) {
             return; // ray passed cleanly through volume!
         }
         float3 xp = r.origin + r.direction * tHit;
@@ -115,8 +116,13 @@ void thermal_segment(World scene, device const Object *objects, device const Map
     const float3 luma = float3(0.2126f, 0.7152f, 0.0722f);
     float3 light = float3(0.0f), nSum = float3(0.0f);
     float T = 1.0f, t = range.x, tSum = 0.0f, wSum = 0.0f;
-    float sunPh = (au.sunDir.w > 0.5f) ? clamp(ae_phase_eval_p(dot(r.direction, au.sunDir.xyz), phase, 0.10f) * 4.0f * pi, 0.28f, 9.0f)
+    float sunPh = (au.sunDir.w > 0.5f)
+        ? ((mode == 2)
+            ? clamp(ae_mipsh_phase(dot(r.direction, au.sunDir.xyz), phase, 0.08f) * 4.0f * pi, 0.28f, 10.0f)
+            : clamp(ae_phase_eval_p(dot(r.direction, au.sunDir.xyz), phase, 0.10f) * 4.0f * pi, 0.28f, 9.0f))
         : 1.0f;
+    bool primary = (volHit != nullptr);
+    bool comb = grid && !steamOnly && (uint(au.mode.y) & 2048u) != 0u;
     float sunY = (au.sunDir.w > 0.5f) ? dot(au.sunRad.rgb, luma) : 0.0f;
     float sunP1 = 0.0f;
     float4 sunPk = float4(0.0f);
@@ -210,22 +216,9 @@ void thermal_segment(World scene, device const Object *objects, device const Map
                     v = ae36_field(mx,wp,uvp,clk,au.micro.w,cell2,fp,raw,detail36);
                     cv.a = v.x;
                 }
-                if (!v36 && cv.a > 1e-4f && (mode == 2 || mode == 5) && au.optics.y > 0.5f && (uint(au.mode.y) & 8u) != 0u) {
-                    // Camera-T-independent smooth convex billow skin (1 - g^2 domes, zero spiky abs() fibers or voxel stairs!)
-                    float skin = (1.0f - smoothstep(0.20f, 3.2f, cv.a)) * smoothstep(0.002f, 0.10f, cv.a);
-                    if (skin > 0.005f) {
-                        float3 mp = wp / max(cell2 * 2.2f, 0.01f) + float3(0.0f, -au.optics.w * 0.28f, 0.0f);
-                        float g1 = ae_fine_g3(mp), g2 = ae_fine_g3(mp * 2.07f + 5.7f);
-                        float grit = saturate((au.optics.y - 1.6f) / 1.4f);
-                        float d0 = (0.68f - g1 * g1) * 0.68f + (0.68f - g2 * g2) * 0.32f;
-                        if (grit > 0.001f) {
-                            float g3 = ae_fine_g3(mp * 4.23f + 11.3f);
-                            d0 = mix(d0, d0 * 0.72f + (0.55f - g3 * g3) * 0.48f, grit);
-                        }
-                        float micro = d0 * skin * min(au.optics.y, mix(1.8f, 2.6f, grit));
-                        cv.a = max(0.0f, cv.a * clamp(1.0f + micro * mix(0.42f, 0.78f, grit), mix(0.35f, 0.0f, grit), mix(1.38f, 1.65f, grit))
-                                         - max(0.0f, -micro) * mix(0.12f, 0.32f, grit));
-                    }
+                if (!v36 && !comb && (steamOnly || peak(cv.rgb) <= 1e-4f) &&
+                    cv.a > 1e-4f && (mode == 2 || mode == 5) && au.optics.y > 0.5f && (uint(au.mode.y) & 8u) != 0u) {
+                    cv.a = ae_skin_noise(cv.a, wp, cell2, max(fp, cell2), au.optics.y, au.optics.w);
                 }
                 float keep = (occupied && feather > 0.f) ? ae_box_feather(uvp, feather) : 1.f;
                 if (au.gndRad.w > 0.0f && keep > 0.f && (cv.a > 0.0f || (!steamOnly && peak(cv.rgb) > 0.0f)))
@@ -249,14 +242,15 @@ void thermal_segment(World scene, device const Object *objects, device const Map
                             ae_walk(map,maj,cam,au,phase,w0,ray(wp,rd,0.f,INFINITY),INFINITY,time,rng,1,staticVol,thru,l0);
                         }
                     } else if (cv.a>1e-4f && !is_null_texture(sootDir)) {
-                        bool cubic = (mode==2 || mode==5) && (!v36 || (hi && !baked36));
+                        bool hiShade = primary && T >= 0.05f;
+                        bool cubic = (mode==2 || mode==5) && hiShade && (!v36 || (hi && !baked36));
                         float3 sRGB = (cubic ? ae_bspline4(soot,uvp).rgb : float3(soot.sample(haze,uvp,level(0.f)).rgb)) * emScale;
                         float4 d4 = cubic ? ae_bspline4(sootDir,uvp) : float4(sootDir.sample(haze,uvp,level(0.f)));
                         d4.rgb *= emScale;
                         float conf = smoothstep(0.0f, 0.06f, d4.a);
                         float invW = conf / max(d4.a, 1e-4f);
                         if (mode == 5 && !is_null_texture(r5Ord) && !is_null_texture(r5Lut)) {
-                            float4 e4 = ae_bspline4(r5Ord, uvp) * invW;
+                            float4 e4 = (cubic ? ae_bspline4(r5Ord, uvp) : float4(r5Ord.sample(haze, uvp, level(0.f)))) * invW;
                             float3 phiSum = sRGB * invW;
                             float3 pE = d4.rgb * invW;
                             float g1 = clamp(au.skyRad.w, -0.95f, 0.98f);
@@ -290,7 +284,7 @@ void thermal_segment(World scene, device const Object *objects, device const Map
                             float3 hUnit = (hdl > 1e-5f) ? (hotDir / hdl) : float3(0,1,0);
                             float pRes = ae_hg(dot(r.direction, hUnit), pow5(max(g1, 0.f)) * 0.80f);
                             float fineMod = 1.0f;
-                            if (T > 0.015f && cv.a > 0.02f) {
+                            if (hiShade && cv.a > 0.02f) {
                                 float3 g3 = -ae_density_grad(map, uvp, uvH, inv2H, time, staticVol);
                                 float gl = metal::length(g3);
                                 if (gl > 1e-5f) {
@@ -315,7 +309,8 @@ void thermal_segment(World scene, device const Object *objects, device const Map
                         } else if (mode == 2) {
                             float3 lMulti = sRGB * invW;
                             float3 lDir = d4.rgb * invW;
-                            // Per-source HG-Draine phase against hot lights only (never mixed with blue sky!)
+                            float dirY = dot(lDir, luma), multiY = dot(lMulti, luma);
+                            // Per-source dual-lobe HG / HG-Draine phase against hot lights only (never mixed with blue sky).
                             float phSum = sunY * sunPh, eSum = sunY;
                             float3 hotDir = (sunY > 0.0f) ? au.sunDir.xyz * sunY : float3(0.0f);
                             if (au.pt0Pos.w > 0.0f) {
@@ -323,31 +318,48 @@ void thermal_segment(World scene, device const Object *objects, device const Map
                                 float d2 = dot(dl, dl), invL = rsqrt(max(d2, 1e-6f));
                                 float3 ld = dl * invL;
                                 float ep = dot(au.pt0Flux.rgb, luma) / (d2 + au.pt0Pos.w);
-                                float pp = clamp(ae_phase_eval_p(dot(r.direction, ld), phase, 0.14f) * 4.0f * pi, 0.30f, 8.5f);
-                                phSum += ep * pp;
-                                eSum += ep;
-                                hotDir += ld * ep;
+                                float pp = clamp(ae_mipsh_phase(dot(r.direction, ld), phase, 0.12f) * 4.0f * pi, 0.28f, 9.0f);
+                                phSum += ep * pp; eSum += ep; hotDir += ld * ep;
                             }
                             if (au.pt1Pos.w > 0.0f) {
                                 float3 dl = au.pt1Pos.xyz - wp;
                                 float d2 = dot(dl, dl), invL = rsqrt(max(d2, 1e-6f));
                                 float3 ld = dl * invL;
                                 float ep = dot(au.pt1Flux.rgb, luma) / (d2 + au.pt1Pos.w);
-                                float pp = clamp(ae_phase_eval_p(dot(r.direction, ld), phase, 0.14f) * 4.0f * pi, 0.30f, 8.5f);
-                                phSum += ep * pp;
-                                eSum += ep;
-                                hotDir += ld * ep;
+                                float pp = clamp(ae_mipsh_phase(dot(r.direction, ld), phase, 0.12f) * 4.0f * pi, 0.28f, 9.0f);
+                                phSum += ep * pp; eSum += ep; hotDir += ld * ep;
                             }
-                            float fireY = (!steamOnly && (uint(au.mode.y) & 2048u) != 0u) ? dot(lDir, luma) * 4.0f : 0.0f;
-                            if (fireY > 1e-5f) {
-                                float3 fd = float3(cam.aerosol.x, cam.aerosol.y - 0.65f * cam.extent.y, cam.aerosol.z) - wp;
-                                hotDir += fd * (rsqrt(max(dot(fd, fd), 1e-4f)) * fireY); eSum += fireY; phSum += fireY;
+                            float extY = eSum;
+                            float fireY = comb ? max(0.0f, dirY * 4.0f) : 0.0f;
+                            if (fireY > 1e-6f) {
+                                float4 fd;
+                                if (!is_null_texture(mx.flux)) {
+                                    float4 fl = float4(mx.flux.sample(haze, uvp, level(0.0f)));
+                                    float3 j = fl.xyz / max(fl.w, 1e-5f);
+                                    float j2 = dot(j, j);
+                                    fd = float4(j2 > 1e-8f ? j * rsqrt(j2) : float3(0.0f, -1.0f, 0.0f),
+                                                smoothstep(0.01f, 0.40f, j2));
+                                } else {
+                                    fd = hiShade ? ae_hot_dir_grad(sootDir, uvp, cam.extent.xyz, float3(0.0f, -1.0f, 0.0f))
+                                                 : float4(0.0f, -1.0f, 0.0f, 0.35f);
+                                }
+                                float fPh = clamp(ae_mipsh_phase(dot(r.direction, fd.xyz), phase, 0.25f) * 4.0f * pi, 0.30f, 6.0f);
+                                hotDir += fd.xyz * (fireY * fd.w);
+                                eSum += fireY;
+                                phSum += fireY * mix(1.0f, fPh, fd.w);
                             }
                             float phHot = (eSum > 1e-6f) ? (phSum / eSum) : 1.0f;
                             float hdl = metal::length(hotDir);
                             float3 hUnit = (hdl > 1e-5f) ? (hotDir / hdl) : float3(0.0f, 1.0f, 0.0f);
-                            float fineMod = 1.0f;
-                            if (T > 0.015f && cv.a > 0.02f) {
+                            float dirCoh = (eSum > 1e-6f) ? saturate(hdl / eSum) : 0.0f;
+                            float hotVis = smoothstep(0.0f, 0.40f, dirY / max(dirY + multiY, 1e-5f));
+                            float fireFrac = comb ? (smoothstep(0.0f, 0.85f, fireY / max(eSum, 1e-6f)) * hotVis) : 0.0f;
+                            float muH = dot(r.direction, hUnit);
+                            float powder = ae_powder(cv.a * cell2 * 4.0f, muH);
+                            float mPhase = clamp(ae_wrenninge_phase(muH, phase) * 4.0f * pi, 0.55f, 2.8f);
+                            lMulti *= mix(1.0f, mPhase, 0.35f * hotVis * dirCoh) * mix(1.0f, powder, 0.30f * hotVis * dirCoh);
+                            float fineMod = mix(1.0f, powder, dirCoh);
+                            if (hiShade && cv.a > 0.02f) {
                                 // Central world-scaled 2x gradient (reliable outward normal)
                                 float3 g3 = -ae_density_grad(map, uvp, uvH, inv2H, time, staticVol);
                                 float gl = metal::length(g3);
@@ -357,14 +369,18 @@ void thermal_segment(World scene, device const Object *objects, device const Map
                                     float nl = metal::length(nm);
                                     if (nl > 1e-5f) N = nm / nl;
                                 }
-                                if (eSum > 1e-6f && dot(lDir, luma) > 1e-5f) {
+                                if (eSum > 1e-6f && dirY > 1e-5f) {
                                     float dTau = ae_fine_dtau(map, cam, wp, hUnit, cv.a, cell2, time, staticVol);
-                                    fineMod = (fireY > 1e-5f)
-                                        ? exp(-dTau * 1.55f) * mix(0.42f, 1.48f, 0.5f + 0.5f * dot(N, hUnit))
-                                        : exp(-dTau * 1.15f) * mix(0.70f, 1.28f, 0.5f + 0.5f * dot(N, hUnit));
+                                    float ndh = 0.5f + 0.5f * dot(N, hUnit);
+                                    float fExt = exp(-dTau * 1.15f) * mix(0.70f, 1.28f, ndh);
+                                    float fFire = exp(-dTau * 1.55f) * mix(0.42f, 1.48f, ndh);
+                                    fineMod *= mix(fExt, fFire, fireFrac);
                                 }
-                                // Sculptural tilt: underside-lit for combusting fire, sky-lit otherwise.
-                                lMulti *= (fireY > 1e-5f) ? mix(1.22f, 0.68f, 0.5f + 0.5f * N.y) : mix(0.82f, 1.14f, 0.5f + 0.5f * N.y);
+                                // Continuous sculptural tilt: underside-lit for warm firelight, sky-lit otherwise.
+                                float ny = 0.5f + 0.5f * N.y;
+                                float warmM = comb ? smoothstep(0.18f, 0.65f, (lMulti.r - lMulti.b) / max(lMulti.r + lMulti.b, 1e-5f))
+                                                     * (1.0f - saturate(extY / max(extY + multiY * 4.0f, 1e-5f))) : 0.0f;
+                                lMulti *= mix(mix(0.82f, 1.14f, ny), mix(1.22f, 0.68f, ny), max(fireFrac, warmM));
                             }
                             l0 = lMulti + lDir * (phHot * fineMod);
                         } else {

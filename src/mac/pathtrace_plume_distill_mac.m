@@ -347,8 +347,9 @@ void bs_fire_bind(id<MTLComputeCommandEncoder> ce,const BsTrace *frame) {
     unsigned rmode=(unsigned)(frame->aether.mode.x+0.5f);
     bool fields=(!coupled && frame->plumeCount==1u && frame->aether.micro.z>0) ||
                 (coupled && rmode>=3u);
+    bool fluxOnly=(!coupled && frame->plumeCount==1u && rmode==2u);
     for (NSUInteger k=0;k<6;++k)
-        [ce setTexture:fields ? frame->steam[k] : nil atIndex:22+k];
+        [ce setTexture:(fields || (k==5 && fluxOnly)) ? frame->steam[k] : nil atIndex:22+k];
     if (frame->plume) {
         [ce setTexture:frame->soot atIndex:11];
         [ce setTexture:frame->plume atIndex:12];

@@ -612,7 +612,7 @@ bool bs_aether_shade(id<MTLCommandBuffer> cb, const BsAetherShadeSpec *sp, char 
     uint32_t hz = (uint32_t)sp->halfIdx | (coupled ? (au->pt1Flux.w > 0 ? 6u : 2u) : 0u);
     if (!ae_dispatch(cb, &(BsAeDispatchSpec){
             .pass = AeBuildMip, .w = w, .h = h, .d = d, .b0 = &hz, .l0 = sizeof(hz),
-            .texList = @[sp->volume, g_ae.dMip],
+            AE_TEX(sp->volume, g_ae.dMip, sp->shape),
         }, err, cap)) return false;
     if (!ae_gen_mips(cb, g_ae.dMip, err, cap)) return false;
     uint32_t *mb = (uint32_t *)sl->majBounds.contents;
@@ -632,12 +632,15 @@ bool bs_aether_shade(id<MTLCommandBuffer> cb, const BsAetherShadeSpec *sp, char 
                 .bodyA = sp->bodyA, .bodyB = sp->bodyB, .scatter = sp->scatter, .outDir = sl->outDir,
             }, err, cap)) return false;
     } else if (mode == 1 || mode == 2 || mode == 4) {
-        NSArray<id<MTLTexture>> *ins = au->micro.z > 0.f
+        unsigned dflags = (unsigned)(au->mode.y + 0.5f);
+        bool wantFlux = au->micro.z > 0.f || (mode == 2 && (dflags & BsPlumeScaleInvariant) && g_ae.curlTmp);
+        NSArray<id<MTLTexture>> *ins = wantFlux
             ? @[g_ae.dMip, g_ae.shL0, g_ae.shDir, g_ae.curlTmp] : @[g_ae.dMip, g_ae.shL0, g_ae.shDir];
         if (!ae_dispatch(cb, &(BsAeDispatchSpec){
                 .pass = AeDirectL01, .w = w, .h = h, .d = d,
                 .b0 = box, .l0 = sizeof(*box), .b1 = au, .l1 = sizeof(*au), .b2 = sp->lights, .texList = ins,
             }, err, cap)) return false;
+        if (wantFlux) frame->steam[5] = g_ae.curlTmp;
         if (!ae_gen_mips(cb, g_ae.shL0, err, cap) || !ae_gen_mips(cb, g_ae.shDir, err, cap)) return false;
         if (!ae_dispatch(cb, &(BsAeDispatchSpec){
                 .pass = AeMultiCascade, .w = w, .h = h, .d = d,

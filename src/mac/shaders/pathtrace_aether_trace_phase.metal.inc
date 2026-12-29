@@ -227,6 +227,32 @@ inline float ae_phase_eval_p(float mu, AePhase ph, float relax) {
 inline float ae_phase_eval(float mu, float g_in, float d_um, float relax) {
     return ae_phase_eval_p(mu, ae_phase_prep(g_in, d_um), relax);
 }
+// Energy-conserving MipSH phase: keeps Jendersie & d'Eon (2023) HG+Draine for water
+// droplets (d_um >= 2), and uses a first-moment-preserving dual-lobe HG (crisp forward
+// silver-lining plus a subtle backscatter lobe) for forward-scattering smoke and dust.
+inline float ae_mipsh_phase(float mu, AePhase ph, float relax) {
+    if (relax >= 0.99f) return 0.25f / pi;
+    if (ph.useHgd || ph.g <= 0.05f) return ae_phase_eval_p(mu, ph, relax);
+    float s = smoothstep(0.05f, 0.45f, ph.g);
+    float wBack = 0.18f * s;
+    float gBack = -0.28f * s;
+    float gFwd = clamp((ph.g - wBack * gBack) / (1.0f - wBack), ph.g, max(ph.g, 0.84f));
+    float p = mix(ae_hg(mu, gFwd), ae_hg(mu, gBack), wBack);
+    return mix(p, 0.25f / pi, relax);
+}
+// Wrenninge (2013) multi-octave phase flattening (b = 0.5, c = 0.5, k = 1..3),
+// normalized by sum(b^k) so it integrates to 1 over the sphere.
+inline float ae_wrenninge_phase(float mu, AePhase ph) {
+    float g0 = ph.useHgd ? mix(ph.gh, ph.gd, ph.wd) : ph.g;
+    return (4.0f * ae_hg(mu, g0 * 0.50f) + 2.0f * ae_hg(mu, g0 * 0.25f) + ae_hg(mu, g0 * 0.125f)) * (1.0f / 7.0f);
+}
+// Schneider (2015) Beer-powder crevice contrast: deepens front- and 3/4-lit billow
+// edges while keeping backlit silver-lining (mu > 0.35) and thin wisps intact.
+inline float ae_powder(float tauLocal, float mu) {
+    float p = 1.0f - exp(-2.0f * max(tauLocal, 0.0f));
+    float frontLit = smoothstep(0.35f, -0.55f, mu);
+    return mix(1.0f, mix(0.68f, 1.14f, p), 0.78f * frontLit);
+}
 inline float3 ae_scatter_dir(float3 d, float mu, float phi) {
     float st = sqrt(max(0.0f, 1.0f - mu * mu));
     float3 ref = abs(d.y) < 0.95f ? float3(0, 1, 0) : float3(1, 0, 0);

@@ -82,6 +82,7 @@ kernel void ae_coupled_refine(constant FireBox &s [[buffer(0)]],constant AetherU
 
 // 5. Conservative Shutter-Span Density Mipmap + Halo Majorant Builder
 kernel void ae_build_density_mip(Grid volume [[texture(0)]], Output dMip [[texture(1)]],
+                                 Skin shape [[texture(2)]],
                                  constant uint &halfZ [[buffer(0)]], uint3 i [[thread_position_in_grid]]) {
     uint3 d = uint3(dMip.get_width(), dMip.get_height(), dMip.get_depth());
     if (any(i >= d)) return;
@@ -107,7 +108,10 @@ kernel void ae_build_density_mip(Grid volume [[texture(0)]], Output dMip [[textu
     // disocclusions. Static fields use z as a residual-tracking control.
     if (coupled && (halfZ&4u)) sum=close;
     float z=coupled && !(halfZ&4u) ? mn : open*.125f;
-    dMip.write(half4(half(sum * 0.125f), half(mx), half(z), half(medium*.125f)), i);
+    // Non-coupled plumes pack solid-obstacle occupancy in .w so ae_cone_tau blocks walls/eaves.
+    float wOut = coupled ? (medium * 0.125f)
+                         : ((!is_null_texture(shape) && shape.read(i).x > 0.99f) ? 1.0f : 0.0f);
+    dMip.write(half4(half(sum * 0.125f), half(mx), half(z), half(wOut)), i);
 }
 
 kernel void ae_build_majorant(Grid dMip [[texture(0)]], texture3d<half, access::write> maj [[texture(1)]],
@@ -140,7 +144,8 @@ kernel void ae_build_majorant(Grid dMip [[texture(0)]], texture3d<half, access::
 }
 
 // 6. Source-Separated Hot/Cold Spectral Mip-SH-Diffusion (R2) & R1/R4 Prepass
-inline float ae_cone_tau(Grid dMip, constant FireBox &s, float3 p, float3 dir, float maxDist) {
+inline float ae_cone_tau(Grid dMip, constant FireBox &s, float3 p, float3 dir, float maxDist,
+                         float tauCap = 56.0f, bool blockSolid = false) {
     float cell = s.span.y / s.grid.y;
     float invCell = s.grid.y / s.span.y;
     float3 invSpan = 1.0f / s.span.xyz;
@@ -149,12 +154,25 @@ inline float ae_cone_tau(Grid dMip, constant FireBox &s, float3 p, float3 dir, f
     float off = 0.0f, ds = cell * 0.75f, tau = 0.0f;
     // ds / cell = 0.75 * 1.24^j, so log2(ds / cell) advances linearly except on a clipped final step.
     float lodRun = -0.415037513f; // log2(0.75)
-    for (int j = 0; j < 30 && off < maxDist && tau < 56.0f; j++) {
+    for (int j = 0; j < 30 && off < maxDist && tau < tauCap; j++) {
         float step = min(ds, maxDist - off);
         float3 uv = uv0 + duv * (off + 0.5f * step);
         if (any(uv < 0.0f) || any(uv > 1.0f)) break;
         float lod = (step < ds) ? clamp(log2(max(step * invCell, 1.0f)), 0.0f, 6.0f) : clamp(lodRun, 0.0f, 6.0f);
-        tau += float(dMip.sample(ae_zero, uv, level(lod)).x) * step;
+        half4 dm = dMip.sample(ae_zero, uv, level(lod));
+        if (blockSolid && float(dm.w) > 0.01f) {
+            // Confirm against mip 0 along the ray so grazing a floor keeps open air lit
+            // while thin solid walls and eaves block direct and forward-scattered light.
+            float sOcc = (lod <= 0.25f) ? float(dm.w) : float(dMip.sample(ae_zero, uv, level(0.0f)).w);
+            if (sOcc > 0.5f || float(dm.w) > 0.85f) return 128.0f;
+            if (step > cell * 1.5f) {
+                float3 uA = uv0 + duv * (off + 0.25f * step);
+                float3 uB = uv0 + duv * (off + 0.75f * step);
+                if (float(dMip.sample(ae_zero, uA, level(0.0f)).w) > 0.5f ||
+                    float(dMip.sample(ae_zero, uB, level(0.0f)).w) > 0.5f) return 128.0f;
+            }
+        }
+        tau += float(dm.x) * step;
         off += step;
         ds *= 1.24f;
         lodRun += 0.310340106f; // log2(1.24)
@@ -174,7 +192,7 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
     if (sig < 1e-4f) {
         shL0.write(half4(0.0h), i);
         shDir.write(half4(0.0h), i);
-        if (au.micro.z > 0.f && !is_null_texture(flux36)) flux36.write(half4(0), i);
+        if (!is_null_texture(flux36)) flux36.write(half4(0.0h), i);
         return;
     }
     float cell = s.span.y / s.grid.y;
@@ -203,14 +221,18 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
     float sumE = 0.0f, sumT = 0.0f, maxD = length(s.span.xyz);
     float3 w4 = (w0 * w0) * (w0 * w0);
 
+    bool blockSolid = (uint(au.mode.y) & 64u) == 0u;
+    float extCap = (mode == 2) ? 24.0f : 18.0f;
+    float coalCap = (mode == 2) ? 36.0f : 18.0f;
+
     if (au.sunDir.w > 0.5f) {
         float3 sd = normalize(au.sunDir.xyz);
-        float tauS = ae_cone_tau(dMip, s, p, sd, maxD);
-        float tr = exp(-tauS);
+        float tauS = ae_cone_tau(dMip, s, p, sd, maxD, extCap, blockSolid);
+        float tr = (tauS < 18.0f) ? exp(-tauS) : 0.0f;
         float3 e = au.sunRad.rgb * w0;
         float ey = dot(e, luma);
         hotL += e * tr; L1 += sd * (ey * tr);
-        if (mode == 2) {
+        if (mode == 2 && tauS < 64.0f) {
             // Reduced-extinction similarity-theory forward-scatter lobe matching local lights.
             float trFwd = max(exp(-tauS * 0.30f) - tr, 0.0f) * 0.16f;
             fwdL += au.sunRad.rgb * (w4 * trFwd);
@@ -229,12 +251,12 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
         if (beam <= 0.0f) continue;
         float soft = max(abs(area), cell * cell * 4.0f);
         float gain = (area < 0.0f) ? (beam / (d2 + soft)) : (area * beam / (d2 + soft));
-        float tauL = ae_cone_tau(dMip, s, p, ld, dist);
-        float trL = exp(-tauL);
+        float tauL = ae_cone_tau(dMip, s, p, ld, dist, extCap, blockSolid);
+        float trL = (tauL < 18.0f) ? exp(-tauL) : 0.0f;
         float3 e = q.flux.xyz * (gain * w0);
         float ey = dot(e, luma);
         hotL += e * trL; L1 += ld * (ey * trL);
-        if (mode == 2) {
+        if (mode == 2 && tauL < 64.0f) {
             // Reduced-extinction similarity-theory forward-scatter lobe (g_eff ~ 0.74) for rich multi-meter subsurface glow
             float trFwd = max(exp(-tauL * 0.30f) - trL, 0.0f) * 0.16f;
             fwdL += q.flux.xyz * (gain * w4 * trFwd);
@@ -250,19 +272,23 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
                            : max(cell * cell * 18.0f, 0.004f * maxD * maxD);
         // CoalLight.power is radiant intensity (integral of emission dV, W/sr);
         // the single 1/(4*pi) isotropic phase factor is applied to hotS/fwdL below.
-        for (uint j = 0; j < tiles.x * tiles.y * tiles.z; j++) {
+        uint nTiles = tiles.x * tiles.y * tiles.z;
+        for (uint j = 0; j < nTiles; j++) {
             CoalLight src = lights[begin + j];
             if (src.power.w < 1e-5f) continue;
             float3 dl = src.center.xyz - p;
-            float d2 = dot(dl, dl), dist = sqrt(max(d2, 1e-6f));
-            float3 ld = dl / dist;
-            float tauC = ae_cone_tau(dMip, s, p, ld, dist);
-            float trC = exp(-tauC);
+            float d2 = dot(dl, dl);
             float invD2 = 1.0f / (d2 + src.center.w + soft2);
             float3 e = src.power.xyz * (w0 * invD2);
             float ey = dot(e, luma);
+            // Prune negligible tiles before cone-marching (ey bounds both direct and fwdL since wSub <= w0).
+            if (ey <= max(1e-6f, 2e-4f * (sumT + dot(fwdL, luma)))) continue;
+            float dist = sqrt(max(d2, 1e-6f));
+            float3 ld = dl / dist;
+            float tauC = ae_cone_tau(dMip, s, p, ld, dist, coalCap, blockSolid);
+            float trC = (tauC < 18.0f) ? exp(-tauC) : 0.0f;
             hotL += e * trC; L1 += ld * (ey * trC);
-            if (mode == 2) {
+            if (mode == 2 && tauC < 64.0f) {
                 // Multi-octave warm-shifted internal firelight scattering through dense soot.
                 float3 trSub = max(exp(-tauC * float3(0.28f, 0.36f, 0.48f)) - trC, float3(0.0f)) * (comb ? 0.55f : 0.22f)
                              + max(exp(-tauC * float3(0.11f, 0.16f, 0.26f)) - trC, float3(0.0f)) * (comb ? 0.20f : 0.06f);
@@ -272,6 +298,8 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
             sumE += ey; sumT += ey * trC;
         }
     }
+    // Normalize the first moment before invEm scaling so HDR fire keeps |j1| <= 1.
+    float3 j1 = L1 / max(sumT, 1e-5f);
     float invEm = (!steamOnly && s.sky.w > 1.0f) ? (1.0f / s.sky.w) : 1.0f;
     float3 cool = 0.5f * w0 * (au.skyRad.rgb * openSky + au.gndRad.rgb * openDn) * invEm;
     float3 hotS = hotL * (invEm / 12.5663706f);
@@ -280,9 +308,8 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
     float W = 1.0f - exp(-sig * cell);
     if (mode == 2) {
         // A first moment of attenuated light cancels out for opposed sources.
-        if (au.micro.z > 0.f && !is_null_texture(flux36)) {
-            float3 j = L1 / max(sumT, 1e-5f);
-            flux36.write(half4(half3(j * W), half(W)), i);
+        if (!is_null_texture(flux36)) {
+            flux36.write(half4(half3(j1 * W), half(W)), i);
         }
         float tHot = (sumE > 1e-6f) ? clamp(sumT / sumE, 0.0f, 1.0f) : 0.0f;
         float3 coolSub = cool + fwdL * (1.0f / 12.5663706f);
@@ -352,9 +379,8 @@ kernel void ae_multi_cascade(constant FireBox &s [[buffer(0)]], constant AetherU
         float tauHot = -log(max(d0.a, 1e-5f));
         float3 M = float3(0.0f);
         bool steamOnly = (uint(au.mode.y) & 32u) != 0u;
-        float barK = steamOnly ? 0.28f : 0.15f;
-        float barrier = au.micro.z > 0.f ? .44f * max(tauHot - 1.f, 0.f)
-                                        : barK * max(tauHot - 1.2f, 0.f);
+        float barK = steamOnly ? 0.34f : 0.40f;
+        float barrier = (au.micro.z > 0.f ? 0.44f : barK) * max(tauHot - 1.0f, 0.0f);
         float cell14 = cell * 1.4f;
         for (int k = 0; k < 6; k++) {
             float4 cM = float4(shL0.sample(ae_zero, uv, level(ae_casc_lods[k])));
@@ -364,12 +390,10 @@ kernel void ae_multi_cascade(constant FireBox &s [[buffer(0)]], constant AetherU
             float scW = 1.0f - exp(-float(dMip.sample(ae_zero, uv, level(ae_casc_lods[k])).x) * cell14 * ae_casc_fps[k]);
             float3 Ck = cM.rgb * invW;
             float Bk = exp(-barrier * ae_casc_barScale[k]);
-            if (au.micro.z > 0.f) {
-                // Forward-scattered light also travels in C. Block its warm component
-                // behind dense smoke while letting the ambient sky reach the core.
-                float warm = smoothstep(.10f, .55f, (Ck.r - Ck.b) / max(Ck.r + Ck.b, 1e-5f));
-                Ck *= mix(1.f, Bk, warm);
-            }
+            // Forward-scattered fire and sun light also travel in C. Block its warm
+            // component behind dense smoke while letting cool ambient sky reach the core.
+            float warm = smoothstep(0.10f, 0.55f, (Ck.r - Ck.b) / max(Ck.r + Ck.b, 1e-5f));
+            Ck *= mix(1.0f, Bk, warm);
             M += (Ck + Bk * hM) * (wPow[k] * scW);
         }
         // Store occupancy-premultiplied (C+M) in outSoot and direct hot H in outDir (denom W in outDir.a)
