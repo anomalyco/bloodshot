@@ -1,0 +1,686 @@
+/// Hermetic tests for `src/sim/solid/mesh_contact.blood` and
+/// `src/sim/solid/codec.blood`: default-off parity, invalid-input rejection,
+/// deforming `MeshCollider` squish without tunneling (closed box, icosphere,
+/// concave L-block, plus open-sheet modes), kinematic lift/drag Coulomb friction
+/// and stopped-collider velocity reset, `Mesh3D` round-trip (including open
+/// 1-face-removed cube and `binding.valid == false`), bit-exact 20-frame
+/// checkpoint/resume, corrupt-payload rejection, and zero warm-step heap allocs.
+/// Zero `pub` exports.
+namespace bloodshot
+
+@inline priv fn fcmcodectest_v3d(x: f64, y: f64, z: f64) -> space3d.Vec3 {
+    space3d.Vec3.new(x, y, z)
+}
+
+@inline priv fn fcmcodectest_push_quad(mut idx: Vec<u32>, a: u32, b: u32, c: u32, d: u32) {
+    idx.push(a); idx.push(b); idx.push(c)
+    idx.push(a); idx.push(c); idx.push(d)
+}
+
+/// Ensure a closed `Mesh3D` has outward-facing winding (positive signed volume).
+priv fn fcmcodectest_ensure_outward(mut m: Mesh3D) {
+    let vol6 = 0.0
+    let nt = m.indices.len() / 3
+    for t in 0..nt {
+        let pa = m.positions[m.indices[t * 3].to_u64()]
+        let pb = m.positions[m.indices[t * 3 + 1].to_u64()]
+        let pc = m.positions[m.indices[t * 3 + 2].to_u64()]
+        let a = fcmcodectest_v3d(pa.x.to_f64(), pa.y.to_f64(), pa.z.to_f64())
+        let b = fcmcodectest_v3d(pb.x.to_f64(), pb.y.to_f64(), pb.z.to_f64())
+        let c = fcmcodectest_v3d(pc.x.to_f64(), pc.y.to_f64(), pc.z.to_f64())
+        vol6 += a.dot(b.cross(c))
+    }
+    if vol6 < 0.0 {
+        for t in 0..nt {
+            let tmp = m.indices[t * 3 + 1]
+            m.indices[t * 3 + 1] = m.indices[t * 3 + 2]
+            m.indices[t * 3 + 2] = tmp
+        }
+    }
+}
+
+/// Outward-oriented axis-aligned closed box `[lo, hi]`.
+priv fn fcmcodectest_box_mesh(lo: V3, hi: V3) -> Mesh3D {
+    let positions: Vec<V3> = [
+        v3(lo.x, lo.y, lo.z), v3(hi.x, lo.y, lo.z), v3(hi.x, hi.y, lo.z), v3(lo.x, hi.y, lo.z),
+        v3(lo.x, lo.y, hi.z), v3(hi.x, lo.y, hi.z), v3(hi.x, hi.y, hi.z), v3(lo.x, hi.y, hi.z),
+    ]
+    let indices: Vec<u32> = Vec.with_capacity(36)
+    fcmcodectest_push_quad(mut indices, 0u32, 3u32, 2u32, 1u32) // -Z
+    fcmcodectest_push_quad(mut indices, 4u32, 5u32, 6u32, 7u32) // +Z
+    fcmcodectest_push_quad(mut indices, 0u32, 1u32, 5u32, 4u32) // -Y
+    fcmcodectest_push_quad(mut indices, 3u32, 7u32, 6u32, 2u32) // +Y
+    fcmcodectest_push_quad(mut indices, 0u32, 4u32, 7u32, 3u32) // -X
+    fcmcodectest_push_quad(mut indices, 1u32, 2u32, 6u32, 5u32) // +X
+    let m = Mesh3D { positions, indices }
+    fcmcodectest_ensure_outward(mut m)
+    m
+}
+
+priv fn fcmcodectest_midpoint_idx(mut pos: Vec<V3>, a: u32, b: u32) -> u32 {
+    let (pa, pb) = (pos[a.to_u64()], pos[b.to_u64()])
+    let m = v3(0.5 * (pa.x + pb.x), 0.5 * (pa.y + pb.y), 0.5 * (pa.z + pb.z))
+    for i in 0..pos.len() {
+        let q = pos[i]
+        if q.x == m.x && q.y == m.y && q.z == m.z { return i.to_u32() }
+    }
+    let id = pos.len().to_u32()
+    pos.push(m)
+    id
+}
+
+/// 1-to-4 midpoint-subdivided closed box (26 vertices covering corners, edge midpoints, face centers).
+priv fn fcmcodectest_subdiv_box(lo: V3, hi: V3) -> Mesh3D {
+    let base = fcmcodectest_box_mesh(lo, hi)
+    let pos = base.positions.clone()
+    let idx: Vec<u32> = Vec.with_capacity(base.indices.len() * 4)
+    for t in 0..(base.indices.len() / 3) {
+        let (a, b, c) = (base.indices[t * 3], base.indices[t * 3 + 1], base.indices[t * 3 + 2])
+        let ab = fcmcodectest_midpoint_idx(mut pos, a, b)
+        let bc = fcmcodectest_midpoint_idx(mut pos, b, c)
+        let ca = fcmcodectest_midpoint_idx(mut pos, c, a)
+        let ts: [u32; 12] = [a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca]
+        for k in 0..12u64 { idx.push(ts[k]) }
+    }
+    Mesh3D { positions: pos, indices: idx }
+}
+
+/// Outward-oriented closed icosphere centered at `center`.
+priv fn fcmcodectest_icosphere_mesh(center: V3, radius: f32, subdivs: u32) -> Mesh3D {
+    let m = Mesh3D.icosphere(radius, subdivs)
+    for i in 0..m.positions.len() {
+        m.positions[i] = m.positions[i].add(center)
+    }
+    fcmcodectest_ensure_outward(mut m)
+    m
+}
+
+/// Outward-oriented closed concave L-block extruded along `z in [-hz, hz]`.
+/// Upper step is `y = 0.40` on `x in [0, 0.20]`; lower shelf is `y = 0.15` on `x in [0.20, 0.60]`.
+priv fn fcmcodectest_lblock_mesh(hz: f32) -> Mesh3D {
+    let xy: [(f32, f32); 6] = [
+        (0.0, 0.0), (0.60, 0.0), (0.60, 0.15),
+        (0.20, 0.15), (0.20, 0.40), (0.0, 0.40),
+    ]
+    let positions: Vec<V3> = Vec.with_capacity(12)
+    for i in 0..6u64 {
+        let (x, y) = xy[i]
+        positions.push(v3(x, y, -hz))
+    }
+    for i in 0..6u64 {
+        let (x, y) = xy[i]
+        positions.push(v3(x, y, hz))
+    }
+    let indices: Vec<u32> = Vec.with_capacity(60)
+    let caps: [u32; 24] = [
+        0u32, 3u32, 1u32, 1u32, 3u32, 2u32, 0u32, 4u32, 3u32, 0u32, 5u32, 4u32,
+        6u32, 7u32, 9u32, 7u32, 8u32, 9u32, 6u32, 9u32, 10u32, 6u32, 10u32, 11u32,
+    ]
+    for i in 0..24u64 { indices.push(caps[i]) }
+    for i in 0..6u64 {
+        let a = i.to_u32()
+        let b = ((i + 1) % 6).to_u32()
+        fcmcodectest_push_quad(mut indices, a, b, b + 6u32, a + 6u32)
+    }
+    let m = Mesh3D { positions, indices }
+    fcmcodectest_ensure_outward(mut m)
+    m
+}
+
+priv fn fcmcodectest_mesh_pos_f64(m: Mesh3D) -> Vec<space3d.Vec3> {
+    let out = Vec.with_capacity<space3d.Vec3>(m.positions.len())
+    for i in 0..m.positions.len() {
+        let p = m.positions[i]
+        out.push(fcmcodectest_v3d(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()))
+    }
+    out
+}
+
+priv fn fcmcodectest_shift_pos(base: [space3d.Vec3], shift: space3d.Vec3, mut out: Vec<space3d.Vec3>) {
+    out.clear()
+    for i in 0..base.len() { out.push(base[i].add(shift)) }
+}
+
+priv fn fcmcodectest_com(sim: FcmSim) -> space3d.Vec3 {
+    let acc = fcmcodectest_v3d(0.0, 0.0, 0.0)
+    let mt = 0.0
+    for i in 0..sim.pos.len() {
+        let m = sim.mass[i]
+        acc = acc.add(sim.pos[i].scaled(m))
+        mt += m
+    }
+    if mt > 0.0 { acc.scaled(1.0 / mt) } else { acc }
+}
+
+priv fn fcmcodectest_com_vel(sim: FcmSim) -> space3d.Vec3 {
+    let acc = fcmcodectest_v3d(0.0, 0.0, 0.0)
+    let mt = 0.0
+    for i in 0..sim.vel.len() {
+        let m = sim.mass[i]
+        acc = acc.add(sim.vel[i].scaled(m))
+        mt += m
+    }
+    if mt > 0.0 { acc.scaled(1.0 / mt) } else { acc }
+}
+
+priv fn fcmcodectest_all_finite(sim: FcmSim) -> bool {
+    for i in 0..sim.pos.len() {
+        if !sim.pos[i].finite() || !sim.vel[i].finite() { return false }
+    }
+    true
+}
+
+priv fn fcmcodectest_min_signed_dist(sim: FcmSim, col_id: u32) -> f64 {
+    let col = sim.mesh_colliders[col_id.to_u64()].col
+    let scratch = meshcol_scratch_with_capacity(col.bvh.nodes.len(), 0)
+    let worst = 1.0e30
+    for i in 0..sim.mesh.bindings.len() {
+        let b = sim.mesh.bindings[i]
+        if !b.valid { continue }
+        let p = fcmsim_eval_binding(sim.mesh.cells[b.cell.to_u64()].corners, fcmgrid_shape_weights(b.uvw), sim.pos)
+        if meshcol_query_point(col, p, MESHCOL_DIST_CAP, 0.0, mut scratch) is .Some(h) {
+            if h.signed_dist < worst { worst = h.signed_dist }
+        }
+    }
+    worst
+}
+
+priv fn fcmcodectest_skin_extents(sim: FcmSim) -> (space3d.Vec3, space3d.Vec3) {
+    let lo = fcmcodectest_v3d(1.0e30, 1.0e30, 1.0e30)
+    let hi = fcmcodectest_v3d(-1.0e30, -1.0e30, -1.0e30)
+    for i in 0..sim.mesh.bindings.len() {
+        let b = sim.mesh.bindings[i]
+        if !b.valid { continue }
+        let p = fcmsim_eval_binding(sim.mesh.cells[b.cell.to_u64()].corners, fcmgrid_shape_weights(b.uvw), sim.pos)
+        lo = fcmcodectest_v3d(std.f64.min(lo.x, p.x), std.f64.min(lo.y, p.y), std.f64.min(lo.z, p.z))
+        hi = fcmcodectest_v3d(std.f64.max(hi.x, p.x), std.f64.max(hi.y, p.y), std.f64.max(hi.z, p.z))
+    }
+    (lo, hi)
+}
+
+priv fn fcmcodectest_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn fcmcodectest_assert_state_bits_eq(a: FcmSim, b: FcmSim) {
+    assert(a.pos.len() == b.pos.len())
+    for i in 0..a.pos.len() {
+        assert(fcmmesh_vec_bits_eq(a.pos[i], b.pos[i]))
+        assert(fcmmesh_vec_bits_eq(a.vel[i], b.vel[i]))
+        assert(a.mass[i].to_bits() == b.mass[i].to_bits())
+        assert(a.inv_mass[i].to_bits() == b.inv_mass[i].to_bits())
+        assert(a.pin_mask[i] == b.pin_mask[i])
+    }
+    assert(a.node_cell_off.len() == b.node_cell_off.len())
+    for i in 0..a.node_cell_off.len() { assert(a.node_cell_off[i] == b.node_cell_off[i]) }
+    assert(a.node_cell_at.len() == b.node_cell_at.len())
+    for i in 0..a.node_cell_at.len() { assert(a.node_cell_at[i] == b.node_cell_at[i]) }
+}
+
+priv fn fcmcodectest_decode_rejected(data: [u8]) -> bool {
+    try { let _ = fcmcodec_decode(data)?; false }
+        catch { Error { kind: ErrorKind.InvalidInput, .. } => true, Error { .. } => false }
+}
+
+priv fn fcmcodectest_push_mesh_rejected(
+    mut sim: FcmSim, mesh: Mesh3D, friction: f64, margin: f64, side: MeshColSide,
+) -> bool {
+    try { let _ = fcmsim_push_mesh_collider(mut sim, mesh, friction, margin, side)?; false }
+        catch { Error { kind: ErrorKind.InvalidInput, .. } => true, Error { .. } => false }
+}
+
+priv fn fcmcodectest_push_col_rejected(mut sim: FcmSim, move col: FcmCollider) -> bool {
+    try { let _ = fcmsim_push_collider(mut sim, move col)?; false }
+        catch { Error { kind: ErrorKind.InvalidInput, .. } => true, Error { .. } => false }
+}
+
+priv fn fcmcodectest_from_mesh_rejected(mesh: Mesh3D, opts: FcmOptions, mat: FcmMaterial) -> bool {
+    try { let _ = fcmsim_from_mesh3d(mesh, opts, mat)?; false }
+        catch { Error { kind: ErrorKind.InvalidInput, .. } => true, Error { .. } => false }
+}
+
+priv fn fcmcodectest_write_u64_le(mut buf: Vec<u8>, off: u64, val: u64) {
+    for k in 0..8u64 { buf[off + k] = ((val >> (k * 8)) & 0xFFu64).to_u8() }
+}
+
+priv fn fcmcodectest_write_u32_le(mut buf: Vec<u8>, off: u64, val: u32) {
+    for k in 0..4u64 { buf[off + k] = ((val >> (k * 8).to_u32()) & 0xFFu32).to_u8() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fcmcodectest_warm_mesh_step(
+    mut sim: FcmSim,
+    col_id: u32,
+    next_pos: [space3d.Vec3],
+    dt: f64,
+    colliders: [FcmCollider],
+    options: FcmStepOptions,
+    mut render_mesh: Mesh3D,
+) -> bool {
+    let ok_set = fcmsim_set_mesh_collider(mut sim, col_id, next_pos)
+    let _ = fcmsim_step(mut sim, dt, colliders, options)
+    let ok_write = fcmsim_write_mesh3d(sim, mut render_mesh)
+    ok_set && ok_write
+}
+
+priv fn fcmcodectest_build_rich_sim(base_slab: Mesh3D) -> (FcmSim, u32) fails { Error } {
+    let cube = fcmcodectest_box_mesh(v3(-0.10, 0.02, -0.10), v3(0.10, 0.22, 0.10))
+    let fopts = FcmOptions { cell_size: 0.10, density: 1000.0 }
+    let mat = FcmMaterial { young_pa: 3.0e4, poisson: 0.49, density: 1000.0, damping: 0.004 }
+    let sim = fcmsim_from_mesh3d(cube, fopts, mat)?
+    // Pin Z-axis on node 0 (roller BC) and mark one binding invalid to verify round-trip.
+    assert(fcmsim_pin_axes(mut sim, 0, false, false, true))
+    assert(fcmsim_pin(mut sim, sim.pos.len() - 1, true))
+    assert(fcmsim_pin(mut sim, sim.pos.len() - 1, false))
+    let b_last = sim.mesh.bindings[sim.mesh.bindings.len() - 1]
+    sim.mesh.bindings[sim.mesh.bindings.len() - 1] = FcmBinding { uvw: b_last.uvw, cell: 999u32, valid: false }
+    // Persistent analytic colliders (all three kinds).
+    let _ = fcmsim_push_collider(mut sim, fcmsim_plane(fcmcodectest_v3d(0.0, -0.25, 0.0), fcmcodectest_v3d(0.0, 1.0, 0.0), 0.3))?
+    let _ = fcmsim_push_collider(mut sim, fcmsim_sphere(fcmcodectest_v3d(0.18, 0.10, 0.0), 0.06, 0.4))?
+    let _ = fcmsim_push_collider(mut sim, fcmsim_capsule(fcmcodectest_v3d(-0.20, 0.08, -0.1), fcmcodectest_v3d(-0.20, 0.08, 0.1), 0.05, 0.5))?
+    let mid = fcmsim_push_mesh_collider(mut sim, base_slab, 0.6, 0.002, .ClosedSigned)?
+    (sim, mid)
+}
+
+priv fn fcmcodectest_step_rich_frame(
+    mut sim: FcmSim, mid: u32, base_pos: [space3d.Vec3], mut tmp: Vec<space3d.Vec3>,
+    frame: u64, step_cols: [FcmCollider], opts: FcmStepOptions,
+) {
+    let t = (frame + 1).to_f64() * (1.0 / 60.0)
+    let shift = fcmcodectest_v3d(0.04 * std.f64.sin(t * 6.0), 0.015 * std.f64.sin(t * 4.0), 0.0)
+    fcmcodectest_shift_pos(base_pos, shift, mut tmp)
+    assert(fcmsim_set_mesh_collider(mut sim, mid, tmp))
+    let _ = fcmsim_step(mut sim, 1.0 / 60.0, step_cols, opts)
+}
+
+test "bloodshot.solid: default-off mesh collider parity, zero scratch, and invalid-input rejection" {
+    let cube = fcmcodectest_box_mesh(v3(-0.1, 0.05, -0.1), v3(0.1, 0.25, 0.1))
+    let fopts = FcmOptions { cell_size: 0.1, density: 1000.0 }
+    let mat = FcmMaterial { young_pa: 4.0e4, poisson: 0.49, density: 1000.0, damping: 0.002 }
+    let sim_a = fcmsim_from_mesh3d(cube, fopts, mat)?
+    let sim_b = fcmsim_from_mesh3d(cube, fopts, mat)?
+    let sim_far = fcmsim_from_mesh3d(cube, fopts, mat)?
+    let far_box = fcmcodectest_box_mesh(v3(10.0, 10.0, 10.0), v3(11.0, 11.0, 11.0))
+    let far_id = fcmsim_push_mesh_collider(mut sim_far, far_box, 0.5, 0.002, .ClosedSigned)?
+    let floor = [fcmsim_plane(fcmcodectest_v3d(0.0, 0.0, 0.0), fcmcodectest_v3d(0.0, 1.0, 0.0), 0.4)]
+    let opts = FcmStepOptions { substeps: 2, iterations: 12, damping: 0.5 }
+    for _ in 0..10u64 {
+        let _ = fcmsim_step(mut sim_a, 1.0 / 60.0, floor, opts)
+        let _ = fcmsim_step(mut sim_b, 1.0 / 60.0, floor, opts)
+        let _ = fcmsim_step(mut sim_far, 1.0 / 60.0, floor, opts)
+    }
+    assert(sim_a.mesh_colliders.is_empty() && sim_a.colliders.is_empty())
+    assert(sim_a.mesh_scratch.node_stack.is_empty() && sim_a.mesh_scratch.pair_stack.is_empty() && sim_a.mesh_scratch.hits.is_empty())
+    fcmcodectest_assert_state_bits_eq(sim_a, sim_b)
+    fcmcodectest_assert_state_bits_eq(sim_a, sim_far)
+    assert(fcmcodectest_bytes_eq(fcmcodec_encode(sim_a), fcmcodec_encode(sim_b)))
+
+    // Invalid push_mesh_collider inputs.
+    let empty_m = Mesh3D {}
+    let bad_idx_len = Mesh3D { positions: [v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0)], indices: [0u32, 1u32, 2u32, 0u32] }
+    let bad_oob = Mesh3D { positions: [v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0)], indices: [0u32, 1u32, 9u32] }
+    let bad_deg = Mesh3D { positions: [v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0)], indices: [0u32, 1u32, 1u32] }
+    let bad_nan = Mesh3D { positions: [v3(std.f32.NAN, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0)], indices: [0u32, 1u32, 2u32] }
+    assert(fcmcodectest_push_mesh_rejected(mut sim_a, empty_m, 0.3, 0.0, .ClosedSigned))
+    assert(fcmcodectest_push_mesh_rejected(mut sim_a, bad_idx_len, 0.3, 0.0, .ClosedSigned))
+    assert(fcmcodectest_push_mesh_rejected(mut sim_a, bad_oob, 0.3, 0.0, .ClosedSigned))
+    assert(fcmcodectest_push_mesh_rejected(mut sim_a, bad_deg, 0.3, 0.0, .ClosedSigned))
+    assert(fcmcodectest_push_mesh_rejected(mut sim_a, bad_nan, 0.3, 0.0, .ClosedSigned))
+    assert(fcmcodectest_push_mesh_rejected(mut sim_a, far_box, -0.1, 0.0, .ClosedSigned))
+    assert(fcmcodectest_push_mesh_rejected(mut sim_a, far_box, std.f64.NAN, 0.0, .ClosedSigned))
+    assert(fcmcodectest_push_mesh_rejected(mut sim_a, far_box, 0.3, -0.01, .ClosedSigned))
+    assert(fcmcodectest_push_mesh_rejected(mut sim_a, far_box, 0.3, std.f64.INFINITY, .ClosedSigned))
+    assert(sim_a.mesh_colliders.is_empty())
+
+    // Invalid push_collider & from_mesh3d inputs.
+    assert(fcmcodectest_push_col_rejected(mut sim_a, FcmCollider { kind: .Plane, b: fcmcodectest_v3d(0.0, 2.0, 0.0) }))
+    assert(fcmcodectest_push_col_rejected(mut sim_a, FcmCollider { kind: .Sphere, radius: -1.0 }))
+    assert(fcmcodectest_push_col_rejected(mut sim_a, FcmCollider { kind: .Sphere, radius: 1.0, friction: -0.5 }))
+    assert(fcmcodectest_push_col_rejected(mut sim_a, FcmCollider { kind: .Sphere, a: fcmcodectest_v3d(std.f64.NAN, 0.0, 0.0), radius: 1.0 }))
+    assert(fcmcodectest_from_mesh_rejected(empty_m, fopts, mat))
+    assert(fcmcodectest_from_mesh_rejected(bad_nan, fopts, mat))
+    assert(fcmcodectest_from_mesh_rejected(cube, FcmOptions { cell_size: 0.0, density: 1000.0 }, mat))
+    assert(fcmcodectest_from_mesh_rejected(cube, FcmOptions { cell_size: 0.1, density: -1.0 }, mat))
+
+    // Invalid set_mesh_collider inputs leave collider untouched.
+    let far_pos = fcmcodectest_mesh_pos_f64(far_box)
+    let short_pos: [space3d.Vec3; 2] = [fcmcodectest_v3d(0.0, 0.0, 0.0), fcmcodectest_v3d(1.0, 0.0, 0.0)]
+    let nan_pos = far_pos.clone(); nan_pos[0] = fcmcodectest_v3d(std.f64.NAN, 0.0, 0.0)
+    assert(!fcmsim_set_mesh_collider(mut sim_far, 99u32, far_pos))
+    assert(!fcmsim_set_mesh_collider(mut sim_far, far_id, short_pos))
+    assert(!fcmsim_set_mesh_collider(mut sim_far, far_id, nan_pos))
+    assert(fcmmesh_vec_bits_eq(sim_far.mesh_colliders[0].col.curr_pos[0], far_pos[0]))
+}
+
+test "bloodshot.solid: nu=0.49 soft bodies squish onto box, icosphere, and concave L-block without tunneling" {
+    let no_cols: [FcmCollider; 0] = []
+    let soft_mat = FcmMaterial { young_pa: 1.8e4, poisson: 0.49, density: 1000.0, damping: 0.003 }
+    let opts = FcmStepOptions { substeps: 4, iterations: 24, pcg_iters: 240, damping: 0.5 }
+
+    // 1. Soft subdivided cube drops and squishes onto a closed box MeshCollider (lateral bulge at nu=0.49).
+    let cube = fcmcodectest_subdiv_box(v3(-0.10, 0.08, -0.10), v3(0.10, 0.28, 0.10))
+    let sim_box = fcmsim_from_mesh3d(cube, FcmOptions { cell_size: 0.10, density: 1000.0 }, soft_mat)?
+    let slab = fcmcodectest_box_mesh(v3(-0.4, -0.2, -0.4), v3(0.4, 0.0, 0.4))
+    let bid = fcmsim_push_mesh_collider(mut sim_box, slab, 0.3, 0.002, .ClosedSigned)?
+    let (lo0, hi0) = fcmcodectest_skin_extents(sim_box)
+    let (h0, w0) = (hi0.y - lo0.y, hi0.x - lo0.x)
+    let (min_h, max_w) = (h0, w0)
+    for _ in 0..20u64 {
+        let rep = fcmsim_step(mut sim_box, 1.0 / 60.0, no_cols, opts)
+        assert(rep.min_j > 0.0)
+        assert(fcmcodectest_min_signed_dist(sim_box, bid) > -0.015)
+        let (lo, hi) = fcmcodectest_skin_extents(sim_box)
+        if hi.y - lo.y < min_h { min_h = hi.y - lo.y }
+        if hi.x - lo.x > max_w { max_w = hi.x - lo.x }
+    }
+    assert(fcmcodectest_all_finite(sim_box))
+    assert(min_h < h0 * 0.96 && max_w > w0 * 1.01)
+    assert(fcmcodectest_com(sim_box).y > 0.06)
+
+    // 2. Soft icosphere drops onto a closed icosphere MeshCollider.
+    let ball = fcmcodectest_icosphere_mesh(v3(0.0, 0.16, 0.0), 0.10, 1u32)
+    let sim_ico = fcmsim_from_mesh3d(ball, FcmOptions { cell_size: 0.08, density: 1000.0 }, soft_mat)?
+    let dome = fcmcodectest_icosphere_mesh(v3(0.0, -0.25, 0.0), 0.25, 2u32)
+    let iid = fcmsim_push_mesh_collider(mut sim_ico, dome, 0.4, 0.002, .ClosedSigned)?
+    for _ in 0..18u64 {
+        let rep = fcmsim_step(mut sim_ico, 1.0 / 60.0, no_cols, opts)
+        assert(rep.min_j > 0.0)
+        assert(fcmcodectest_min_signed_dist(sim_ico, iid) > -0.015)
+    }
+    assert(fcmcodectest_all_finite(sim_ico))
+    assert(fcmcodectest_com(sim_ico).y > 0.04)
+
+    // 3. Soft cube drops into the concave pocket of an L-block (inside root AABB, above lower shelf y=0.15).
+    let lcube = fcmcodectest_subdiv_box(v3(0.24, 0.22, -0.08), v3(0.40, 0.38, 0.08))
+    let sim_l = fcmsim_from_mesh3d(lcube, FcmOptions { cell_size: 0.08, density: 1000.0 }, soft_mat)?
+    for i in 0..sim_l.vel.len() { assert(fcmsim_set_node_vel(mut sim_l, i, fcmcodectest_v3d(-0.35, 0.0, 0.0))) }
+    let lblock = fcmcodectest_lblock_mesh(0.30)
+    let lid = fcmsim_push_mesh_collider(mut sim_l, lblock, 0.4, 0.002, .ClosedSigned)?
+    for _ in 0..20u64 {
+        let rep = fcmsim_step(mut sim_l, 1.0 / 60.0, no_cols, opts)
+        assert(rep.min_j > 0.0)
+        assert(fcmcodectest_min_signed_dist(sim_l, lid) > -0.015)
+    }
+    assert(fcmcodectest_all_finite(sim_l))
+    let lcom = fcmcodectest_com(sim_l)
+    // Rests inside the concave pocket (above lower shelf 0.15, below upper step 0.40, right of wall 0.20).
+    assert(lcom.y > 0.19 && lcom.y < 0.30 && lcom.x > 0.25)
+
+    // 4. Open .OneSided and .TwoSided sheets catch a resting cube cleanly.
+    let sheet = Mesh3D {
+        positions: [v3(-0.4, 0.0, -0.4), v3(0.4, 0.0, -0.4), v3(0.4, 0.0, 0.4), v3(-0.4, 0.0, 0.4)],
+        indices: [0u32, 2u32, 1u32, 0u32, 3u32, 2u32], // +Y normal
+    }
+    let low_cube = fcmcodectest_subdiv_box(v3(-0.1, 0.005, -0.1), v3(0.1, 0.205, 0.1))
+    let sim_one = fcmsim_from_mesh3d(low_cube, FcmOptions { cell_size: 0.1, density: 1000.0 }, soft_mat)?
+    let _ = fcmsim_push_mesh_collider(mut sim_one, sheet, 0.2, 0.005, .OneSided)?
+    let sim_two = fcmsim_from_mesh3d(low_cube, FcmOptions { cell_size: 0.1, density: 1000.0 }, soft_mat)?
+    let _ = fcmsim_push_mesh_collider(mut sim_two, sheet, 0.2, 0.02, .TwoSided)?
+    for _ in 0..10u64 {
+        let _ = fcmsim_step(mut sim_one, 1.0 / 60.0, no_cols, opts)
+        let _ = fcmsim_step(mut sim_two, 1.0 / 60.0, no_cols, opts)
+    }
+    assert(fcmcodectest_com(sim_one).y > 0.08 && fcmcodectest_com(sim_two).y > 0.09)
+}
+
+test "bloodshot.solid: moving mesh collider lifts, drags via Coulomb friction, and stops cleanly" {
+    let no_cols: [FcmCollider; 0] = []
+    let mat = FcmMaterial { young_pa: 6.0e4, poisson: 0.45, density: 1000.0, damping: 0.01 }
+    let opts = FcmStepOptions { substeps: 2, iterations: 16, damping: 0.0 }
+    let cube = fcmcodectest_box_mesh(v3(-0.10, 0.0, -0.10), v3(0.10, 0.20, 0.10))
+    let slab = fcmcodectest_box_mesh(v3(-0.6, -0.2, -0.6), v3(0.6, 0.0, 0.6))
+    let base_pos = fcmcodectest_mesh_pos_f64(slab)
+    let tmp = Vec.with_capacity<space3d.Vec3>(base_pos.len())
+
+    let sim_grip = fcmsim_from_mesh3d(cube, FcmOptions { cell_size: 0.10, density: 1000.0 }, mat)?
+    let sim_slip = fcmsim_from_mesh3d(cube, FcmOptions { cell_size: 0.10, density: 1000.0 }, mat)?
+    let gid = fcmsim_push_mesh_collider(mut sim_grip, slab, 0.85, 0.002, .ClosedSigned)?
+    let sid = fcmsim_push_mesh_collider(mut sim_slip, slab, 0.0, 0.002, .ClosedSigned)?
+    let dt = 1.0 / 60.0
+
+    // Settle briefly onto the stationary slab.
+    for _ in 0..8u64 {
+        let _ = fcmsim_step(mut sim_grip, dt, no_cols, opts)
+        let _ = fcmsim_step(mut sim_slip, dt, no_cols, opts)
+    }
+    let y_rest = fcmcodectest_com(sim_grip).y
+    let x_rest = fcmcodectest_com(sim_grip).x
+
+    // Lift (+Y) and slide (+X) the slab for 15 frames.
+    let shift = fcmcodectest_v3d(0.0, 0.0, 0.0)
+    for f in 0..15u64 {
+        let t = (f + 1).to_f64() * dt
+        shift = fcmcodectest_v3d(0.40 * t, 0.20 * t, 0.0)
+        fcmcodectest_shift_pos(base_pos, shift, mut tmp)
+        assert(fcmsim_set_mesh_collider(mut sim_grip, gid, tmp))
+        assert(fcmsim_set_mesh_collider(mut sim_slip, sid, tmp))
+        let _ = fcmsim_step(mut sim_grip, dt, no_cols, opts)
+        let _ = fcmsim_step(mut sim_slip, dt, no_cols, opts)
+    }
+    let com_grip = fcmcodectest_com(sim_grip)
+    let com_slip = fcmcodectest_com(sim_slip)
+    let vx_moving = fcmcodectest_com_vel(sim_grip).x
+    // Both lifted ~0.05 m; high-friction body dragged strongly in +X while frictionless stays put.
+    assert(com_grip.y - y_rest > 0.035 && com_slip.y - y_rest > 0.035)
+    assert(com_grip.x - x_rest > 0.04 && vx_moving > 0.20)
+    assert(std.f64.abs(com_slip.x - x_rest) < 1.0e-3)
+
+    // End-of-step advanced prev_pos == curr_pos immediately.
+    let col_g = sim_grip.mesh_colliders[gid.to_u64()].col
+    for i in 0..col_g.curr_pos.len() {
+        assert(fcmmesh_vec_bits_eq(col_g.prev_pos[i], col_g.curr_pos[i]))
+    }
+
+    // Stop calling fcmsim_set_mesh_collider: friction against the stopped slab must brake the body.
+    for _ in 0..20u64 {
+        let _ = fcmsim_step(mut sim_grip, dt, no_cols, opts)
+    }
+    let vx_stopped = fcmcodectest_com_vel(sim_grip).x
+    assert(std.f64.abs(vx_stopped) < 0.05 && std.f64.abs(vx_stopped) < vx_moving * 0.25)
+    assert(fcmcodectest_all_finite(sim_grip) && fcmcodectest_all_finite(sim_slip))
+}
+
+test "bloodshot.solid: Mesh3D round-trip on open 1-face-removed cube and invalid binding preservation" {
+    let open_cube = fcmcodectest_box_mesh(v3(-0.1, 0.1, -0.1), v3(0.1, 0.3, 0.1))
+    // Remove the last face (2 triangles = 6 indices) to form an open 5-face box.
+    let keep_idx = open_cube.indices.len() - 6
+    let trimmed: Vec<u32> = Vec.with_capacity(keep_idx)
+    for i in 0..keep_idx { trimmed.push(open_cube.indices[i]) }
+    open_cube.indices = trimmed
+    for i in 0..open_cube.positions.len() {
+        open_cube.normals.push(v3(0.0, 1.0, 0.0))
+        open_cube.uvs.push(UV3D { u: i.to_f32() * 0.1, v: 0.5 })
+    }
+    let mat = FcmMaterial { young_pa: 3.0e4, poisson: 0.45, density: 1000.0, damping: 0.002 }
+    let sim = fcmsim_from_mesh3d(open_cube, FcmOptions { cell_size: 0.1, density: 1000.0, cap_open: true }, mat)?
+    assert(sim.mesh.bindings.len() == 8)
+
+    // Mark vertex 3 as invalid and plant a sentinel position in the target Mesh3D.
+    let b3 = sim.mesh.bindings[3]
+    sim.mesh.bindings[3] = FcmBinding { uvw: b3.uvw, cell: 9999u32, valid: false }
+    let out_mesh = open_cube.clone()
+    let sentinel = v3(42.25, -17.5, 99.75)
+    out_mesh.positions[3] = sentinel
+
+    let no_cols: [FcmCollider; 0] = []
+    let opts = FcmStepOptions { substeps: 1, iterations: 10 }
+    for _ in 0..6u64 { let _ = fcmsim_step(mut sim, 1.0 / 60.0, no_cols, opts) }
+
+    assert(fcmsim_write_mesh3d(sim, mut out_mesh))
+    let skin = Vec.filled(8u64, fcmcodectest_v3d(0.0, 0.0, 0.0))
+    assert(fcmsim_skin(sim, mut skin))
+    for i in 0..8u64 {
+        let p = out_mesh.positions[i]
+        if i == 3 {
+            assert(p.x.to_bits() == sentinel.x.to_bits() && p.y.to_bits() == sentinel.y.to_bits() && p.z.to_bits() == sentinel.z.to_bits())
+        } else {
+            assert(p.x.to_bits() == skin[i].x.to_f32().to_bits())
+            assert(p.y.to_bits() == skin[i].y.to_f32().to_bits())
+            assert(p.z.to_bits() == skin[i].z.to_f32().to_bits())
+            assert(p.y < open_cube.positions[i].y - 0.01)
+        }
+        assert(out_mesh.normals[i].y == 1.0 && out_mesh.uvs[i].v == 0.5)
+    }
+    assert(out_mesh.indices.len() == keep_idx)
+
+    // Atomic rejection on length mismatch and non-finite node position.
+    let wrong_len = Mesh3D { positions: [v3(0.0, 0.0, 0.0)] }
+    assert(!fcmsim_write_mesh3d(sim, mut wrong_len))
+    let saved0 = out_mesh.positions[0]
+    let saved_last = out_mesh.positions[7]
+    sim.pos[sim.pos.len() - 1] = fcmcodectest_v3d(std.f64.NAN, 0.0, 0.0)
+    assert(!fcmsim_write_mesh3d(sim, mut out_mesh))
+    assert(out_mesh.positions[0].x.to_bits() == saved0.x.to_bits() && out_mesh.positions[7].y.to_bits() == saved_last.y.to_bits())
+}
+
+test "bloodshot.solid: bit-exact 20-frame checkpoint/resume and pending mesh-collider motion" {
+    let slab = fcmcodectest_box_mesh(v3(-0.4, -0.2, -0.4), v3(0.4, 0.0, 0.4))
+    let base_pos = fcmcodectest_mesh_pos_f64(slab)
+    let tmp_a = Vec.with_capacity<space3d.Vec3>(base_pos.len())
+    let tmp_b = Vec.with_capacity<space3d.Vec3>(base_pos.len())
+    let (sim_a, mid_a) = fcmcodectest_build_rich_sim(slab)?
+    let (sim_b, mid_b) = fcmcodectest_build_rich_sim(slab)?
+    let step_cols = [fcmsim_plane(fcmcodectest_v3d(0.0, 0.0, -0.25), fcmcodectest_v3d(0.0, 0.0, 1.0), 0.2)]
+    let opts = FcmStepOptions { substeps: 2, iterations: 12, damping: 0.4 }
+
+    for f in 0..20u64 {
+        fcmcodectest_step_rich_frame(mut sim_a, mid_a, base_pos, mut tmp_a, f, step_cols, opts)
+    }
+    for f in 0..10u64 {
+        fcmcodectest_step_rich_frame(mut sim_b, mid_b, base_pos, mut tmp_b, f, step_cols, opts)
+    }
+    let snap = fcmcodec_encode(sim_b)
+    let sim_c = fcmcodec_decode(snap)?
+    assert(fcmcodectest_bytes_eq(fcmcodec_encode(sim_c), snap))
+    fcmcodectest_assert_state_bits_eq(sim_b, sim_c)
+    for f in 10..20u64 {
+        fcmcodectest_step_rich_frame(mut sim_c, mid_b, base_pos, mut tmp_b, f, step_cols, opts)
+    }
+    assert(fcmcodectest_all_finite(sim_a))
+    fcmcodectest_assert_state_bits_eq(sim_a, sim_c)
+    assert(fcmcodectest_bytes_eq(fcmcodec_encode(sim_a), fcmcodec_encode(sim_c)))
+
+    // Mid-frame pending mesh-collider motion (prev_pos != curr_pos) round-trips bit-exact.
+    fcmcodectest_shift_pos(base_pos, fcmcodectest_v3d(0.03, -0.01, 0.005), mut tmp_a)
+    assert(fcmsim_set_mesh_collider(mut sim_a, mid_a, tmp_a))
+    let pending = fcmcodec_encode(sim_a)
+    let sim_p = fcmcodec_decode(pending)?
+    assert(fcmcodectest_bytes_eq(fcmcodec_encode(sim_p), pending))
+    let _ = fcmsim_step(mut sim_a, 1.0 / 60.0, step_cols, opts)
+    let _ = fcmsim_step(mut sim_p, 1.0 / 60.0, step_cols, opts)
+    fcmcodectest_assert_state_bits_eq(sim_a, sim_p)
+}
+
+test "bloodshot.solid: codec rejects corrupt magic, version, truncation, trailing, NaN, OOB, and huge counts" {
+    let cube = fcmcodectest_box_mesh(v3(-0.1, 0.0, -0.1), v3(0.1, 0.2, 0.1))
+    let sim = fcmsim_from_mesh3d(cube, FcmOptions { cell_size: 0.2, density: 1000.0 }, FcmMaterial {})?
+    let _ = fcmsim_push_collider(mut sim, fcmsim_plane(fcmcodectest_v3d(0.0, 0.0, 0.0), fcmcodectest_v3d(0.0, 1.0, 0.0), 0.3))?
+    let slab = fcmcodectest_box_mesh(v3(-0.2, -0.2, -0.2), v3(0.2, 0.0, 0.2))
+    let _ = fcmsim_push_mesh_collider(mut sim, slab, 0.4, 0.001, .ClosedSigned)?
+    let (nn, nc, nb) = (sim.mesh.nodes.len(), sim.mesh.cells.len(), sim.mesh.bindings.len())
+    let valid = fcmcodec_encode(sim)
+    let nodes_off = FCMCODEC_HEADER_BYTES
+    let cells_off = nodes_off + 8 + nn * FCMCODEC_NODE_BYTES
+    let binds_off = cells_off + 8 + nc * FCMCODEC_CELL_BYTES
+    let cols_off = binds_off + 8 + nb * FCMCODEC_BIND_BYTES
+    let mc_off = cols_off + 8 + FCMCODEC_COL_BYTES
+    let expected_len = mc_off + 8 + FCMCODEC_MESH_HDR_BYTES + 8 * 48 + 12 * 12
+    assert(valid.len() == expected_len)
+    assert(!fcmcodectest_decode_rejected(valid))
+
+    // Empty, bad magic, bad version, trailing byte, and truncations across every section.
+    let empty: [u8; 0] = []
+    assert(fcmcodectest_decode_rejected(empty))
+    let bm = valid.clone(); bm[0] = 'X'; assert(fcmcodectest_decode_rejected(bm))
+    let bv0 = valid.clone(); fcmcodectest_write_u32_le(mut bv0, 8, 0u32); assert(fcmcodectest_decode_rejected(bv0))
+    let bv2 = valid.clone(); fcmcodectest_write_u32_le(mut bv2, 8, 2u32); assert(fcmcodectest_decode_rejected(bv2))
+    let btr = valid.clone(); btr.push(0u8); assert(fcmcodectest_decode_rejected(btr))
+    let cuts: [u64; 8] = [4, 11, 64, nodes_off + 4, cells_off + 4, binds_off + 4, cols_off + 4, valid.len() - 1]
+    for i in 0..cuts.len() { assert(fcmcodectest_decode_rejected(valid.slice(0, cuts[i]))) }
+
+    // Header scalars, NaN/Inf, invalid material, unpinned zero/inconsistent mass, and huge counts (no OOM).
+    let n0 = nodes_off + 8
+    let c0 = cells_off + 8
+    let b0 = binds_off + 8
+    let u64_cases: [(u64, u64); 18] = [
+        (12, std.f64.NAN.to_bits()), (36, 0.0f64.to_bits()), (36, (-0.1f64).to_bits()),
+        (36, std.f64.INFINITY.to_bits()), (56, 0u64), (56, nc + 1),
+        (80, 0.0f64.to_bits()), (88, 0.0f64.to_bits()), (96, 0.5f64.to_bits()),
+        (104, (-1.0f64).to_bits()), (nodes_off, std.u64.MAX), (n0 + 80, 0.0f64.to_bits()),
+        (n0 + 88, 12345.0f64.to_bits()), (cells_off, std.u64.MAX), (c0 + 8, 1.5f64.to_bits()),
+        (binds_off, std.u64.MAX), (cols_off, std.u64.MAX), (mc_off + 8 + 17, std.u64.MAX),
+    ]
+    for i in 0..u64_cases.len() {
+        let (off, val) = u64_cases[i]
+        let buf = valid.clone(); fcmcodectest_write_u64_le(mut buf, off, val)
+        assert(fcmcodectest_decode_rejected(buf))
+    }
+
+    // Overflowing dims, OOB corner/ix/component/binding cell, and OOB/degenerate mesh triangle.
+    let u32_cases: [(u64, u32); 6] = [
+        (44, 2_000_000u32),
+        (c0 + 16, nn.to_u32()),
+        (c0 + 48, 999u32),
+        (c0 + 61, 999u32),
+        (b0 + 24, nc.to_u32()),
+        (valid.len() - 4, 999u32),
+    ]
+    for i in 0..u32_cases.len() {
+        let (off, val) = u32_cases[i]
+        let buf = valid.clone(); fcmcodectest_write_u32_le(mut buf, off, val)
+        assert(fcmcodectest_decode_rejected(buf))
+    }
+    let bdeg = valid.clone()
+    let prev_b = std.bytes.load_u32_le(bdeg, valid.len() - 8)
+    fcmcodectest_write_u32_le(mut bdeg, valid.len() - 4, prev_b)
+    assert(fcmcodectest_decode_rejected(bdeg))
+
+    // Invalid byte tags (pin_mask, is_cut, binding.valid, collider kind, mesh side) & non-unit plane normal.
+    let u8_cases: [(u64, u8); 5] = [
+        (n0 + 96, 8u8), (c0 + 60, 2u8), (b0 + 28, 2u8), (cols_off + 8, 9u8), (mc_off + 8, 9u8),
+    ]
+    for i in 0..u8_cases.len() {
+        let (off, val) = u8_cases[i]
+        let buf = valid.clone(); buf[off] = val
+        assert(fcmcodectest_decode_rejected(buf))
+    }
+    let bpn = valid.clone(); fcmcodectest_write_u64_le(mut bpn, cols_off + 8 + 33, 2.0f64.to_bits())
+    assert(fcmcodectest_decode_rejected(bpn))
+}
+
+test "bloodshot.solid: zero warm-step heap allocations with active moving mesh contact and Mesh3D write" {
+    let cube = fcmcodectest_box_mesh(v3(-0.10, 0.002, -0.10), v3(0.10, 0.202, 0.10))
+    let render_mesh = cube.clone()
+    let mat = FcmMaterial { young_pa: 3.0e4, poisson: 0.49, density: 1000.0, damping: 0.01 }
+    let sim = fcmsim_from_mesh3d(cube, FcmOptions { cell_size: 0.10, density: 1000.0 }, mat)?
+    let slab = fcmcodectest_box_mesh(v3(-0.5, -0.2, -0.5), v3(0.5, 0.0, 0.5))
+    let base_pos = fcmcodectest_mesh_pos_f64(slab)
+    let next_pos = Vec.with_capacity<space3d.Vec3>(base_pos.len())
+    let cid = fcmsim_push_mesh_collider(mut sim, slab, 0.6, 0.003, .ClosedSigned)?
+    let no_cols: [FcmCollider; 0] = []
+    let opts = FcmStepOptions { substeps: 2, iterations: 12, damping: 2.0 }
+    let dt = 1.0 / 60.0
+
+    // Settle and warm up with active moving mesh contact.
+    for f in 0..4u64 {
+        let s = (f + 1).to_f64()
+        fcmcodectest_shift_pos(base_pos, fcmcodectest_v3d(0.002 * s, 0.002 * s, 0.0), mut next_pos)
+        assert(fcmsim_set_mesh_collider(mut sim, cid, next_pos))
+        let _ = fcmsim_step(mut sim, dt, no_cols, opts)
+    }
+    assert(fcmsim_write_mesh3d(sim, mut render_mesh))
+    assert(fcmcodectest_min_signed_dist(sim, cid) < 0.003)
+
+    // Strictly zero heap allocations across set + step (active mesh contact) + write.
+    let active_frames: u64 = 0
+    for f in 4..8u64 {
+        let s = (f + 1).to_f64()
+        fcmcodectest_shift_pos(base_pos, fcmcodectest_v3d(0.002 * s, 0.002 * s, 0.0), mut next_pos)
+        assert(fcmcodectest_warm_mesh_step(mut sim, cid, next_pos, dt, no_cols, opts, mut render_mesh))
+        if fcmcodectest_min_signed_dist(sim, cid) < 0.003 { active_frames += 1 }
+    }
+    assert(active_frames >= 2)
+    assert(fcmcodectest_all_finite(sim))
+}

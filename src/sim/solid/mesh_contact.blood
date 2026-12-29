@@ -1,0 +1,385 @@
+/// Deforming kinematic triangle-mesh colliders, persistent analytic collider
+/// registration, and `Mesh3D` import/export helpers for `FcmSim`.
+///
+/// Reuses `MeshCollider` (`src/sim/contact/mesh_collider.blood`) for swept-AABB
+/// BVH refits, angle-weighted pseudonormal signed distances, and interpolated
+/// moving-surface velocities. Contacts act on valid embedded surface bindings
+/// (`FcmMesh.bindings`) using the exact same unilateral quadratic normal penalty
+/// and convex `C^1` Huber-mollified lagged-normal Coulomb friction (frozen at
+/// `x_ref` per Newton iteration, relative to the moving collider surface
+/// velocity) as analytic `FcmCollider`s, scattered via `N^T g` and `N^T H N`.
+///
+/// When `sim.mesh_colliders` is empty, stepping is an immediate no-op with zero
+/// scratch allocated and bit-identical output. All items are `priv` in
+/// `namespace bloodshot`. `fcmsim_set_mesh_collider`, `fcmmesh_contact_energy`,
+/// `fcmmesh_assemble_contacts`, `fcmmesh_advance_prev`, and
+/// `fcmsim_write_mesh3d` perform zero heap allocations once warm and are 100%
+/// deterministic.
+namespace bloodshot
+
+priv const FCMMESH_MAX_VERTS: u64 = 4_000_000
+priv const FCMMESH_MAX_TRIS: u64 = 8_000_000
+priv const FCMMESH_MAX_COLLIDERS: u64 = 4_096
+priv const FCMMESH_MAX_ANALYTIC: u64 = 65_536
+priv const FCMMESH_NORM_TOL: f64 = 1.0e-4
+
+/// One deforming kinematic triangle-mesh collider attached to `FcmSim`.
+priv struct FcmMeshCollider {
+    priv col: MeshCollider
+    priv friction: f64 = 0.4
+}
+
+/// Ensure `scratch.node_stack` can traverse a BVH of `node_count` nodes without
+/// reallocating during `meshcol_query_point_at`.
+priv fn fcmmesh_ensure_scratch(mut scratch: MeshColScratch, node_count: u64) {
+    if node_count == 0 { return }
+    scratch.node_stack.clear()
+    scratch.node_stack.reserve(node_count)
+}
+
+/// Validate a `Mesh3D` and extract `f64` vertex positions and `ContactTri`s.
+priv fn fcmmesh_extract_mesh3d(mesh: Mesh3D) -> (Vec<space3d.Vec3>, Vec<ContactTri>) fails { Error } {
+    let nv = mesh.positions.len()
+    let ni = mesh.indices.len()
+    if nv < 3 || ni < 3 || ni % 3 != 0 {
+        fail err(ErrorKind.InvalidInput, "fcm mesh: mesh must have at least one triangle")
+    }
+    let nt = ni / 3
+    if nv > FCMMESH_MAX_VERTS || nt > FCMMESH_MAX_TRIS {
+        fail err(ErrorKind.InvalidInput, "fcm mesh: mesh exceeds vertex or triangle cap")
+    }
+    for i in 0..nv {
+        let p = mesh.positions[i]
+        if !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) || !std.f32.is_finite(p.z) {
+            fail err(ErrorKind.InvalidInput, "fcm mesh: non-finite vertex position")
+        }
+    }
+    for t in 0..nt {
+        let base = t * 3
+        let tri = ContactTri {
+            a: mesh.indices[base],
+            b: mesh.indices[base + 1],
+            c: mesh.indices[base + 2],
+        }
+        if !meshcol_tri_valid(tri, nv) {
+            fail err(ErrorKind.InvalidInput, "fcm mesh: invalid or degenerate triangle index")
+        }
+    }
+    let pos = Vec.with_capacity<space3d.Vec3>(nv)
+    for i in 0..nv {
+        let p = mesh.positions[i]
+        pos.push(space3d.Vec3.new(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()))
+    }
+    let tris = Vec.with_capacity<ContactTri>(nt)
+    for t in 0..nt {
+        let base = t * 3
+        tris.push(ContactTri {
+            a: mesh.indices[base],
+            b: mesh.indices[base + 1],
+            c: mesh.indices[base + 2],
+        })
+    }
+    (pos, tris)
+}
+
+/// Validate and attach a persistent analytic `FcmCollider` to `sim` (included
+/// in `fcmsim_step` alongside per-step `colliders` and saved by `fcmcodec_encode`).
+priv fn fcmsim_push_collider(mut sim: FcmSim, move col: FcmCollider) -> u32 fails { Error } {
+    if sim.colliders.len() >= FCMMESH_MAX_ANALYTIC {
+        fail err(ErrorKind.InvalidInput, "fcm collider: analytic collider limit exceeded")
+    }
+    if !col.a.finite() || !col.b.finite() || !col.velocity.finite() {
+        fail err(ErrorKind.InvalidInput, "fcm collider: non-finite vector field")
+    }
+    if !std.f64.is_finite(col.radius) || col.radius < 0.0 {
+        fail err(ErrorKind.InvalidInput, "fcm collider: radius must be finite and >= 0")
+    }
+    if !std.f64.is_finite(col.friction) || col.friction < 0.0 {
+        fail err(ErrorKind.InvalidInput, "fcm collider: friction must be finite and >= 0")
+    }
+    if col.kind == .Plane {
+        let n2 = col.b.dot(col.b)
+        if !std.f64.is_finite(n2) || std.f64.abs(n2 - 1.0) > FCMMESH_NORM_TOL {
+            fail err(ErrorKind.InvalidInput, "fcm collider: plane normal must be unit length")
+        }
+    }
+    let id = sim.colliders.len().to_u32()
+    sim.colliders.push(move col)
+    id
+}
+
+/// Validate and attach a deforming kinematic `Mesh3D` collider to `sim`.
+/// `friction` and `margin` must be finite and non-negative; `margin` inflates
+/// both the swept BVH and the surface clearance distance.
+/// Returns the new collider index (`0..`).
+priv fn fcmsim_push_mesh_collider(
+    mut sim: FcmSim,
+    mesh: Mesh3D,
+    friction: f64,
+    margin: f64,
+    side: MeshColSide,
+) -> u32 fails { Error } {
+    if sim.mesh_colliders.len() >= FCMMESH_MAX_COLLIDERS {
+        fail err(ErrorKind.InvalidInput, "fcm mesh collider: collider limit exceeded")
+    }
+    if !std.f64.is_finite(friction) || friction < 0.0 {
+        fail err(ErrorKind.InvalidInput, "fcm mesh collider: friction must be finite and >= 0")
+    }
+    if !std.f64.is_finite(margin) || margin < 0.0 {
+        fail err(ErrorKind.InvalidInput, "fcm mesh collider: margin must be finite and >= 0")
+    }
+    let (pos, tris) = fcmmesh_extract_mesh3d(mesh)?
+    let col = meshcol_build(pos, tris, side, margin)
+    let node_count = col.bvh.nodes.len()
+    fcmmesh_ensure_scratch(mut sim.mesh_scratch, node_count)
+    let id = sim.mesh_colliders.len().to_u32()
+    sim.mesh_colliders.push(FcmMeshCollider { col: move col, friction })
+    id
+}
+
+/// Update kinematic mesh collider `id` to its end-of-frame vertex positions
+/// with zero heap allocations (`curr -> prev`, `positions -> curr`, refit BVH).
+/// Returns `false` and leaves `sim` untouched on out-of-range `id`, vertex
+/// count mismatch, or any non-finite coordinate.
+priv fn fcmsim_set_mesh_collider(
+    mut sim: FcmSim,
+    id: u32,
+    positions: [space3d.Vec3],
+) -> bool {
+    let idx = id.to_u64()
+    if idx >= sim.mesh_colliders.len() { return false }
+    let margin = sim.mesh_colliders[idx].col.margin
+    meshcol_update(mut sim.mesh_colliders[idx].col, positions, margin)
+}
+
+/// Advance `prev_pos = curr_pos` at the end of a step so a stopped kinematic
+/// mesh stops injecting stale surface velocity on subsequent frames. Refits the
+/// BVH only for colliders that actually moved (zero heap allocations).
+priv fn fcmmesh_advance_prev(mut colliders: Vec<FcmMeshCollider>) {
+    for ci in 0..colliders.len() {
+        let nv = colliders[ci].col.curr_pos.len()
+        let moved = false
+        for i in 0..nv {
+            let p0 = colliders[ci].col.prev_pos[i]
+            let p1 = colliders[ci].col.curr_pos[i]
+            if p0.x != p1.x || p0.y != p1.y || p0.z != p1.z {
+                colliders[ci].col.prev_pos[i] = p1
+                moved = true
+            }
+        }
+        if moved {
+            let m = colliders[ci].col.margin
+            bvh_refit_swept_tris(
+                mut colliders[ci].col.bvh,
+                colliders[ci].col.prev_pos,
+                colliders[ci].col.curr_pos,
+                colliders[ci].col.tris,
+                m,
+            )
+        }
+    }
+}
+
+/// Query signed clearance `phi = signed_dist - margin`, outward unit normal,
+/// and interpolated surface velocity when `p` penetrates `col` (`phi < 0`).
+/// `.ClosedSigned` queries full depth (`MESHCOL_DIST_CAP`) whenever `p` lies
+/// inside the swept root AABB so deeply penetrated vertices never drop out.
+@inline priv fn fcmmesh_query_penetration(
+    col: MeshCollider,
+    p: space3d.Vec3,
+    cell_size: f64,
+    alpha: f64,
+    frame_dt: f64,
+    mut scratch: MeshColScratch,
+) -> Option<(f64, space3d.Vec3, space3d.Vec3)> {
+    if !p.finite() || col.bvh.nodes.is_empty() { return .None }
+    let keep = col.margin
+    let root_d2 = meshcol_aabb_dist_sq(col.bvh.boxes[0], p)
+    let max_dist = match col.side {
+        .ClosedSigned => {
+            if root_d2 == 0.0 { MESHCOL_DIST_CAP }
+            else if root_d2 <= keep * keep { keep }
+            else { return .None }
+        },
+        .OneSided => {
+            let reach = keep + std.f64.max(cell_size, keep)
+            if root_d2 > reach * reach { return .None }
+            reach
+        },
+        .TwoSided => {
+            if root_d2 > keep * keep { return .None }
+            keep
+        },
+    }
+    let .Some(hit) = meshcol_query_point_at(col, p, max_dist, alpha, frame_dt, mut scratch) else {
+        return .None
+    }
+    let phi = hit.signed_dist - keep
+    if !(phi < 0.0) { return .None }
+    let n = hit.normal
+    if !n.finite() || n.dot(n) < 0.25 { return .None }
+    .Some((phi, n, hit.velocity))
+}
+
+@inline priv fn fcmmesh_vec_bits_eq(a: space3d.Vec3, b: space3d.Vec3) -> bool {
+    a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits() && a.z.to_bits() == b.z.to_bits()
+}
+
+/// Per-point mesh-collider normal penalty + lagged-normal `C^1` Huber Coulomb
+/// friction (with `phi_ref`, `n_ref`, and moving surface velocity frozen at `p_ref`).
+priv fn fcmmesh_point_contact(
+    colliders: [FcmMeshCollider],
+    mut scratch: MeshColScratch,
+    cell_size: f64,
+    p: space3d.Vec3,
+    p0: space3d.Vec3,
+    p_ref: space3d.Vec3,
+    cp: FcmContactParams,
+    eps: f64,
+    want_derivs: bool,
+) -> FcmContactAccum {
+    let acc = FcmContactAccum {
+        e: 0.0, gp: space3d.Vec3.new(0.0, 0.0, 0.0), hp: fcmat_zero(), hit: false,
+    }
+    let same_ref = fcmmesh_vec_bits_eq(p, p_ref)
+    for ki in 0..colliders.len() {
+        let entry = colliders[ki]
+        let cur = fcmmesh_query_penetration(entry.col, p, cell_size, cp.alpha, cp.frame_dt, mut scratch)
+        if cur is .Some((phi, n, _)) {
+            fcmsim_accum_normal(phi, n, cp.k_c, want_derivs, mut acc)
+        }
+        let mu_f = fcmsim_sanitize_friction(entry.friction)
+        if !(mu_f > 0.0) { continue }
+        let ref_hit = if same_ref {
+            cur
+        } else {
+            fcmmesh_query_penetration(entry.col, p_ref, cell_size, cp.alpha, cp.frame_dt, mut scratch)
+        }
+        if ref_hit is .Some((phi_ref, n_ref, cvel)) {
+            fcmsim_accum_friction(phi_ref, n_ref, cvel, mu_f, p, p0, cp.h_dt, cp.k_c, eps, want_derivs, mut acc)
+        }
+    }
+    acc
+}
+
+/// Read-only mesh-collider contact + friction energy across all valid bindings.
+priv fn fcmmesh_contact_energy(
+    mesh: FcmMesh,
+    colliders: [FcmMeshCollider],
+    mut scratch: MeshColScratch,
+    pos: [space3d.Vec3],
+    pos0: [space3d.Vec3],
+    pos_ref: [space3d.Vec3],
+    cp: FcmContactParams,
+) -> f64 {
+    if colliders.is_empty() || !(cp.k_c > 0.0) { return 0.0 }
+    let eps = std.f64.max(FCM_FRICTION_EPS_V * cp.h_dt, 1.0e-9)
+    let h_cell = std.f64.max(mesh.cell_size, 1.0e-6)
+    let total = 0.0
+    for bi in 0..mesh.bindings.len() {
+        let bnd = mesh.bindings[bi]
+        if !bnd.valid { continue }
+        let corners = mesh.cells[bnd.cell.to_u64()].corners
+        let w = fcmgrid_shape_weights(bnd.uvw)
+        let acc = fcmmesh_point_contact(
+            colliders, mut scratch, h_cell,
+            fcmsim_eval_binding(corners, w, pos),
+            fcmsim_eval_binding(corners, w, pos0),
+            fcmsim_eval_binding(corners, w, pos_ref),
+            cp, eps, false,
+        )
+        total += acc.e
+    }
+    total
+}
+
+/// Assemble mesh-collider contact + friction energy, scattering `N^T g_p` and
+/// `N^T H_p N` into `sc.grad` and `sc.cell_hess` (zero heap allocations).
+priv fn fcmmesh_assemble_contacts(
+    mesh: FcmMesh,
+    colliders: [FcmMeshCollider],
+    mut scratch: MeshColScratch,
+    pos: [space3d.Vec3],
+    cp: FcmContactParams,
+    mut sc: FcmScratch,
+) -> f64 {
+    if colliders.is_empty() || !(cp.k_c > 0.0) { return 0.0 }
+    let eps = std.f64.max(FCM_FRICTION_EPS_V * cp.h_dt, 1.0e-9)
+    let h_cell = std.f64.max(mesh.cell_size, 1.0e-6)
+    let total = 0.0
+    for bi in 0..mesh.bindings.len() {
+        let bnd = mesh.bindings[bi]
+        if !bnd.valid { continue }
+        let ci = bnd.cell.to_u64()
+        let corners = mesh.cells[ci].corners
+        let w = fcmgrid_shape_weights(bnd.uvw)
+        let acc = fcmmesh_point_contact(
+            colliders, mut scratch, h_cell,
+            fcmsim_eval_binding(corners, w, pos),
+            fcmsim_eval_binding(corners, w, sc.x0),
+            fcmsim_eval_binding(corners, w, sc.x_ref),
+            cp, eps, true,
+        )
+        total += acc.e
+        if acc.hit { fcmsim_scatter_binding(ci, corners, w, acc.gp, acc.hp, mut sc) }
+    }
+    total
+}
+
+priv fn fcmmesh_map_build_error(e: FcmError) -> Error {
+    let msg = match e {
+        .EmptyMesh => "fcm mesh3d: empty or degenerate mesh",
+        .NonFiniteInput => "fcm mesh3d: non-finite vertex or grid origin",
+        .InvalidCellSize => "fcm mesh3d: cell_size must be finite and > 0",
+        .InvalidDensity => "fcm mesh3d: density must be finite and > 0",
+        .CellCapExceeded => "fcm mesh3d: grid exceeds max_cells cap",
+        .EmptyInterior => "fcm mesh3d: mesh has empty interior at requested cell_size",
+    }
+    err(ErrorKind.InvalidInput, msg)
+}
+
+/// Embed a `Mesh3D` (closed or open when `options.cap_open` is true) into a
+/// Cartesian `FcmMesh` and construct an `FcmSim` ready to step.
+priv fn fcmsim_from_mesh3d(
+    mesh: Mesh3D,
+    options: FcmOptions,
+    material: FcmMaterial,
+) -> FcmSim fails { Error } {
+    let (pos, tris) = fcmmesh_extract_mesh3d(mesh)?
+    let built = match try fcmgrid_build(pos, tris, options) {
+        .Ok(m) => m,
+        .Err(e) => { fail fcmmesh_map_build_error(e) },
+    }
+    fcmsim_new(move built, material)
+}
+
+/// Write deformed embedded vertex positions from `sim` back into `mesh.positions`
+/// in place with zero heap allocations. Vertices with `binding.valid == false`,
+/// as well as `normals`, `uvs`, and `indices`, are left untouched bit-for-bit.
+/// Validates atomically before mutating `mesh`; returns `false` on length
+/// mismatch, out-of-range binding cell, or non-finite `f64`/`f32` position.
+priv fn fcmsim_write_mesh3d(sim: FcmSim, mut mesh: Mesh3D) -> bool {
+    let nv = sim.mesh.bindings.len()
+    let nc = sim.mesh.cells.len()
+    if mesh.positions.len() != nv || sim.pos.len() < sim.mesh.nodes.len() { return false }
+    for i in 0..nv {
+        let b = sim.mesh.bindings[i]
+        if !b.valid { continue }
+        let ci = b.cell.to_u64()
+        if ci >= nc { return false }
+        let p = fcmsim_eval_binding(sim.mesh.cells[ci].corners, fcmgrid_shape_weights(b.uvw), sim.pos)
+        if !p.finite() ||
+           !std.f32.is_finite(p.x.to_f32()) ||
+           !std.f32.is_finite(p.y.to_f32()) ||
+           !std.f32.is_finite(p.z.to_f32()) {
+            return false
+        }
+    }
+    for i in 0..nv {
+        let b = sim.mesh.bindings[i]
+        if !b.valid { continue }
+        let p = fcmsim_eval_binding(sim.mesh.cells[b.cell.to_u64()].corners, fcmgrid_shape_weights(b.uvw), sim.pos)
+        mesh.positions[i] = v3(p.x.to_f32(), p.y.to_f32(), p.z.to_f32())
+    }
+    true
+}

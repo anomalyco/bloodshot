@@ -1,0 +1,533 @@
+/// Bit-exact, versioned little-endian binary checkpoint/resume codec for
+/// `FcmSim` (`FcmMesh` geometry, quadrature, `alpha`, `cell_component`, and
+/// bindings including `valid`; `FcmMaterial`; node `pos`, `vel`, `mass`,
+/// `inv_mass`, `pin_mask`; persistent analytic `FcmCollider`s; and deforming
+/// `FcmMeshCollider`s with both `prev_pos` and `curr_pos`).
+///
+/// Matches `src/sim/hair/codec.blood` framing (`BSFCM001` magic + `u32` LE
+/// version) and validates every header, overflow-safe count cap, byte bound,
+/// finiteness, positive `cell_size`/density/unpinned mass, enum/bool tag, and
+/// node/cell/component/triangle index with `ErrorKind.InvalidInput`. On decode,
+/// `FcmLame`, node-to-cell CSR adjacency, `FcmScratch`, `MeshCollider` BVHs,
+/// and `MeshColScratch` are rebuilt cleanly for bit-identical resume.
+///
+/// All items are `priv` in `namespace bloodshot`.
+namespace bloodshot
+
+priv const FCMCODEC_VERSION: u32 = 1u32
+priv const FCMCODEC_MAX_NODES: u64 = 8_000_000
+priv const FCMCODEC_MAX_CELLS: u64 = 2_000_000
+priv const FCMCODEC_INV_MASS_TOL: f64 = 1.0e-12
+
+// Exact encoded byte sizes for overflow-safe remaining-byte checks.
+// Header: magic(8) + ver(4) + mesh meta(76) + material(32) + sim.total_mass(8) = 128.
+priv const FCMCODEC_HEADER_BYTES: u64 = 128
+// Node: rest(24) + node_mass(8) + pos(24) + vel(24) + mass(8) + inv_mass(8) + pin_mask(1).
+priv const FCMCODEC_NODE_BYTES: u64 = 97
+// Cell: vol(8) + alpha(8) + corners(32) + ijk(12) + is_cut(1) + comp(4) + 8*quad(32).
+priv const FCMCODEC_CELL_BYTES: u64 = 321
+// Binding: uvw(24) + cell(4) + valid(1).
+priv const FCMCODEC_BIND_BYTES: u64 = 29
+// Analytic collider: tag(1) + a(24) + b(24) + radius(8) + vel(24) + friction(8).
+priv const FCMCODEC_COL_BYTES: u64 = 89
+// Mesh collider header: side(1) + friction(8) + margin(8) + nv(8) + nt(8).
+priv const FCMCODEC_MESH_HDR_BYTES: u64 = 33
+
+@derive(Copy)
+priv struct FcmCodecReader {
+    priv off: u64 = 0
+}
+
+@inline priv fn FcmCodecReader.need(r: FcmCodecReader, data: [u8], n: u64) fails { Error } {
+    if n > data.len() || r.off > data.len() - n {
+        fail err(ErrorKind.InvalidInput, "fcm decode: truncated checkpoint buffer")
+    }
+}
+
+@inline priv fn FcmCodecReader.read_u8(mut r: FcmCodecReader, data: [u8]) -> u8 fails { Error } {
+    r.need(data, 1)?
+    let v = data[r.off]
+    r.off += 1
+    v
+}
+
+@inline priv fn FcmCodecReader.read_bool(mut r: FcmCodecReader, data: [u8]) -> bool fails { Error } {
+    let v = r.read_u8(data)?
+    if v == 0u8 { false }
+    else if v == 1u8 { true }
+    else { fail err(ErrorKind.InvalidInput, "fcm decode: invalid boolean tag") }
+}
+
+@inline priv fn FcmCodecReader.read_u32(mut r: FcmCodecReader, data: [u8]) -> u32 fails { Error } {
+    r.need(data, 4)?
+    let v = std.bytes.load_u32_le(data, r.off)
+    r.off += 4
+    v
+}
+
+@inline priv fn FcmCodecReader.read_u64(mut r: FcmCodecReader, data: [u8]) -> u64 fails { Error } {
+    r.need(data, 8)?
+    let v = std.bytes.load_u64_le(data, r.off)
+    r.off += 8
+    v
+}
+
+@inline priv fn FcmCodecReader.read_count(
+    mut r: FcmCodecReader,
+    data: [u8],
+    cap: u64,
+    min_item_bytes: u64,
+) -> u64 fails { Error } {
+    let n = r.read_u64(data)?
+    let rem = data.len() - r.off
+    if n > cap || (min_item_bytes > 0 && n > rem / min_item_bytes) {
+        fail err(ErrorKind.InvalidInput, "fcm decode: section count out of bounds")
+    }
+    n
+}
+
+@inline priv fn FcmCodecReader.read_f64(mut r: FcmCodecReader, data: [u8]) -> f64 fails { Error } {
+    let v = std.f64.from_bits(r.read_u64(data)?)
+    if !std.f64.is_finite(v) {
+        fail err(ErrorKind.InvalidInput, "fcm decode: non-finite scalar")
+    }
+    v
+}
+
+@inline priv fn FcmCodecReader.read_pos(mut r: FcmCodecReader, data: [u8]) -> f64 fails { Error } {
+    let v = r.read_f64(data)?
+    if !(v > 0.0) {
+        fail err(ErrorKind.InvalidInput, "fcm decode: expected positive scalar")
+    }
+    v
+}
+
+@inline priv fn FcmCodecReader.read_nonneg(mut r: FcmCodecReader, data: [u8]) -> f64 fails { Error } {
+    let v = r.read_f64(data)?
+    if !(v >= 0.0) {
+        fail err(ErrorKind.InvalidInput, "fcm decode: expected non-negative scalar")
+    }
+    v
+}
+
+@inline priv fn FcmCodecReader.read_vec3(mut r: FcmCodecReader, data: [u8]) -> space3d.Vec3 fails { Error } {
+    let x = r.read_f64(data)?
+    let y = r.read_f64(data)?
+    let z = r.read_f64(data)?
+    space3d.Vec3 { x, y, z }
+}
+
+@inline priv fn fcmcodec_put_f64(mut b: std.bytes.Bytes, v: f64) {
+    b.push_u64_le(v.to_bits())
+}
+
+@inline priv fn fcmcodec_put_vec3(mut b: std.bytes.Bytes, v: space3d.Vec3) {
+    b.push_u64_le(v.x.to_bits())
+    b.push_u64_le(v.y.to_bits())
+    b.push_u64_le(v.z.to_bits())
+}
+
+priv fn fcmcodec_put_nodes(mut b: std.bytes.Bytes, sim: FcmSim) {
+    let nn = sim.mesh.nodes.len()
+    b.push_u64_le(nn)
+    for i in 0..nn {
+        fcmcodec_put_vec3(mut b, sim.mesh.nodes[i])
+        fcmcodec_put_f64(mut b, sim.mesh.node_mass[i])
+        fcmcodec_put_vec3(mut b, sim.pos[i])
+        fcmcodec_put_vec3(mut b, sim.vel[i])
+        fcmcodec_put_f64(mut b, sim.mass[i])
+        fcmcodec_put_f64(mut b, sim.inv_mass[i])
+        b.push_byte(sim.pin_mask[i])
+    }
+}
+
+priv fn fcmcodec_put_cells(mut b: std.bytes.Bytes, mesh: FcmMesh) {
+    let nc = mesh.cells.len()
+    b.push_u64_le(nc)
+    for ci in 0..nc {
+        let c = mesh.cells[ci]
+        fcmcodec_put_f64(mut b, c.volume)
+        fcmcodec_put_f64(mut b, c.alpha)
+        for k in 0..8u64 { b.push_u32_le(c.corners[k]) }
+        b.push_u32_le(c.ix)
+        b.push_u32_le(c.iy)
+        b.push_u32_le(c.iz)
+        b.push_byte(if c.is_cut { 1u8 } else { 0u8 })
+        b.push_u32_le(mesh.cell_component[ci])
+        for q in 0..8u64 {
+            let qp = mesh.quads[ci * 8 + q]
+            fcmcodec_put_vec3(mut b, qp.uvw)
+            fcmcodec_put_f64(mut b, qp.volume)
+        }
+    }
+}
+
+priv fn fcmcodec_put_bindings(mut b: std.bytes.Bytes, bindings: [FcmBinding]) {
+    b.push_u64_le(bindings.len())
+    for i in 0..bindings.len() {
+        let bnd = bindings[i]
+        fcmcodec_put_vec3(mut b, bnd.uvw)
+        b.push_u32_le(bnd.cell)
+        b.push_byte(if bnd.valid { 1u8 } else { 0u8 })
+    }
+}
+
+priv fn fcmcodec_put_colliders(mut b: std.bytes.Bytes, cols: [FcmCollider]) {
+    b.push_u64_le(cols.len())
+    for i in 0..cols.len() {
+        let c = cols[i]
+        let tag = match c.kind {
+            .Plane => 0u8,
+            .Sphere => 1u8,
+            .Capsule => 2u8,
+        }
+        b.push_byte(tag)
+        fcmcodec_put_vec3(mut b, c.a)
+        fcmcodec_put_vec3(mut b, c.b)
+        fcmcodec_put_f64(mut b, c.radius)
+        fcmcodec_put_vec3(mut b, c.velocity)
+        fcmcodec_put_f64(mut b, c.friction)
+    }
+}
+
+priv fn fcmcodec_put_mesh_colliders(mut b: std.bytes.Bytes, cols: [FcmMeshCollider]) {
+    b.push_u64_le(cols.len())
+    for i in 0..cols.len() {
+        let e = cols[i]
+        let tag = match e.col.side {
+            .ClosedSigned => 0u8,
+            .OneSided => 1u8,
+            .TwoSided => 2u8,
+        }
+        b.push_byte(tag)
+        fcmcodec_put_f64(mut b, e.friction)
+        fcmcodec_put_f64(mut b, e.col.margin)
+        let nv = e.col.curr_pos.len()
+        b.push_u64_le(nv)
+        for vi in 0..nv { fcmcodec_put_vec3(mut b, e.col.prev_pos[vi]) }
+        for vi in 0..nv { fcmcodec_put_vec3(mut b, e.col.curr_pos[vi]) }
+        let nt = e.col.tris.len()
+        b.push_u64_le(nt)
+        for ti in 0..nt {
+            let t = e.col.tris[ti]
+            b.push_u32_le(t.a)
+            b.push_u32_le(t.b)
+            b.push_u32_le(t.c)
+        }
+    }
+}
+
+/// Encode the complete deterministic state of `sim` into a v1 binary payload.
+priv fn fcmcodec_encode(sim: FcmSim) -> Vec<u8> {
+    let m = sim.mesh
+    let mesh_bytes: u64 = 0
+    for i in 0..sim.mesh_colliders.len() {
+        let c = sim.mesh_colliders[i].col
+        mesh_bytes += FCMCODEC_MESH_HDR_BYTES + c.curr_pos.len() * 48 + c.tris.len() * 12
+    }
+    let est = FCMCODEC_HEADER_BYTES +
+        8 + m.nodes.len() * FCMCODEC_NODE_BYTES +
+        8 + m.cells.len() * FCMCODEC_CELL_BYTES +
+        8 + m.bindings.len() * FCMCODEC_BIND_BYTES +
+        8 + sim.colliders.len() * FCMCODEC_COL_BYTES +
+        8 + mesh_bytes
+    let b = std.bytes.Bytes.with_capacity(est)
+    b.push_bytes(b"BSFCM001")
+    b.push_u32_le(FCMCODEC_VERSION)
+    fcmcodec_put_vec3(mut b, m.origin)
+    fcmcodec_put_f64(mut b, m.cell_size)
+    b.push_u32_le(m.dims[0])
+    b.push_u32_le(m.dims[1])
+    b.push_u32_le(m.dims[2])
+    b.push_u64_le(m.component_count)
+    fcmcodec_put_f64(mut b, m.total_volume)
+    fcmcodec_put_f64(mut b, m.total_mass)
+    fcmcodec_put_f64(mut b, m.density)
+    fcmcodec_put_f64(mut b, sim.material.young_pa)
+    fcmcodec_put_f64(mut b, sim.material.poisson)
+    fcmcodec_put_f64(mut b, sim.material.density)
+    fcmcodec_put_f64(mut b, sim.material.damping)
+    fcmcodec_put_f64(mut b, sim.total_mass)
+    fcmcodec_put_nodes(mut b, sim)
+    fcmcodec_put_cells(mut b, m)
+    fcmcodec_put_bindings(mut b, m.bindings)
+    fcmcodec_put_colliders(mut b, sim.colliders)
+    fcmcodec_put_mesh_colliders(mut b, sim.mesh_colliders)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv struct FcmCodecNodes {
+    priv rest: Vec<space3d.Vec3>
+    priv node_mass: Vec<f64>
+    priv pos: Vec<space3d.Vec3>
+    priv vel: Vec<space3d.Vec3>
+    priv mass: Vec<f64>
+    priv inv_mass: Vec<f64>
+    priv pin_mask: Vec<u8>
+}
+
+priv fn fcmcodec_read_material(mut r: FcmCodecReader, data: [u8]) -> (FcmMaterial, FcmLame) fails { Error } {
+    let young_pa = r.read_pos(data)?
+    if young_pa < FCM_MIN_YOUNG_PA {
+        fail err(ErrorKind.InvalidInput, "fcm decode: young_pa below minimum")
+    }
+    let poisson = r.read_f64(data)?
+    if poisson < FCM_MIN_POISSON || poisson > FCM_MAX_POISSON {
+        fail err(ErrorKind.InvalidInput, "fcm decode: poisson ratio out of range")
+    }
+    let density = r.read_pos(data)?
+    let damping = r.read_nonneg(data)?
+    let mat = FcmMaterial { young_pa, poisson, density, damping }
+    let lame = fcmat_lame(mat)
+    if !std.f64.is_finite(lame.mu) || !std.f64.is_finite(lame.lambda) || !std.f64.is_finite(lame.kappa) {
+        fail err(ErrorKind.InvalidInput, "fcm decode: non-finite derived Lame moduli")
+    }
+    (mat, lame)
+}
+
+priv fn fcmcodec_read_nodes(mut r: FcmCodecReader, data: [u8]) -> FcmCodecNodes fails { Error } {
+    let nn = r.read_count(data, FCMCODEC_MAX_NODES, FCMCODEC_NODE_BYTES)?
+    let out = FcmCodecNodes {
+        rest: Vec.with_capacity(nn), node_mass: Vec.with_capacity(nn),
+        pos: Vec.with_capacity(nn), vel: Vec.with_capacity(nn),
+        mass: Vec.with_capacity(nn), inv_mass: Vec.with_capacity(nn),
+        pin_mask: Vec.with_capacity(nn),
+    }
+    for _ in 0..nn {
+        let rp = r.read_vec3(data)?
+        let nm = r.read_nonneg(data)?
+        let p = r.read_vec3(data)?
+        let v = r.read_vec3(data)?
+        let m = r.read_nonneg(data)?
+        let im = r.read_nonneg(data)?
+        let pm = r.read_u8(data)?
+        if pm > FCM_PIN_ALL {
+            fail err(ErrorKind.InvalidInput, "fcm decode: invalid node pin_mask")
+        }
+        if pm == FCM_PIN_ALL {
+            if im != 0.0 {
+                fail err(ErrorKind.InvalidInput, "fcm decode: pinned node must have zero inv_mass")
+            }
+        } else {
+            if !(m > 0.0) || !(im > 0.0) {
+                fail err(ErrorKind.InvalidInput, "fcm decode: unpinned node requires positive mass and inv_mass")
+            }
+            let expected = 1.0 / m
+            if !std.f64.is_finite(expected) || std.f64.abs(im - expected) > FCMCODEC_INV_MASS_TOL * expected {
+                fail err(ErrorKind.InvalidInput, "fcm decode: inv_mass inconsistent with mass")
+            }
+        }
+        out.rest.push(rp)
+        out.node_mass.push(nm)
+        out.pos.push(p)
+        out.vel.push(v)
+        out.mass.push(m)
+        out.inv_mass.push(im)
+        out.pin_mask.push(pm)
+    }
+    out
+}
+
+priv fn fcmcodec_read_cells(
+    mut r: FcmCodecReader,
+    data: [u8],
+    nn: u64,
+    dims: [u32; 3],
+    component_count: u64,
+) -> (Vec<FcmCell>, Vec<FcmQuadPoint>, Vec<u32>) fails { Error } {
+    let nc = r.read_count(data, FCMCODEC_MAX_CELLS, FCMCODEC_CELL_BYTES)?
+    if nc == 0 {
+        if component_count != 0 {
+            fail err(ErrorKind.InvalidInput, "fcm decode: non-zero component_count on empty mesh")
+        }
+    } else if component_count == 0 || component_count > nc {
+        fail err(ErrorKind.InvalidInput, "fcm decode: component_count out of range")
+    }
+    let cells = Vec.with_capacity<FcmCell>(nc)
+    let quads = Vec.with_capacity<FcmQuadPoint>(nc * 8)
+    let comps = Vec.with_capacity<u32>(nc)
+    for _ in 0..nc {
+        let volume = r.read_pos(data)?
+        let alpha = r.read_nonneg(data)?
+        if alpha > 1.0 {
+            fail err(ErrorKind.InvalidInput, "fcm decode: cell alpha out of [0, 1]")
+        }
+        let corners = [0u32; 8]
+        for k in 0..8u64 {
+            let cid = r.read_u32(data)?
+            if cid.to_u64() >= nn {
+                fail err(ErrorKind.InvalidInput, "fcm decode: cell corner index out of bounds")
+            }
+            corners[k] = cid
+        }
+        let ix = r.read_u32(data)?
+        let iy = r.read_u32(data)?
+        let iz = r.read_u32(data)?
+        if ix >= dims[0] || iy >= dims[1] || iz >= dims[2] {
+            fail err(ErrorKind.InvalidInput, "fcm decode: cell grid coordinate out of bounds")
+        }
+        let is_cut = r.read_bool(data)?
+        let comp = r.read_u32(data)?
+        if comp.to_u64() >= component_count {
+            fail err(ErrorKind.InvalidInput, "fcm decode: cell component index out of bounds")
+        }
+        for _ in 0..8u64 {
+            let uvw = r.read_vec3(data)?
+            let qv = r.read_nonneg(data)?
+            quads.push(FcmQuadPoint { uvw, volume: qv })
+        }
+        cells.push(FcmCell { volume, alpha, corners, ix, iy, iz, is_cut })
+        comps.push(comp)
+    }
+    (cells, quads, comps)
+}
+
+priv fn fcmcodec_read_bindings(mut r: FcmCodecReader, data: [u8], nc: u64) -> Vec<FcmBinding> fails { Error } {
+    let nb = r.read_count(data, FCMMESH_MAX_VERTS, FCMCODEC_BIND_BYTES)?
+    let out = Vec.with_capacity<FcmBinding>(nb)
+    for _ in 0..nb {
+        let uvw = r.read_vec3(data)?
+        let cell = r.read_u32(data)?
+        let valid = r.read_bool(data)?
+        if valid && cell.to_u64() >= nc {
+            fail err(ErrorKind.InvalidInput, "fcm decode: binding cell index out of bounds")
+        }
+        out.push(FcmBinding { uvw, cell, valid })
+    }
+    out
+}
+
+priv fn fcmcodec_read_colliders(mut r: FcmCodecReader, data: [u8]) -> Vec<FcmCollider> fails { Error } {
+    let na = r.read_count(data, FCMMESH_MAX_ANALYTIC, FCMCODEC_COL_BYTES)?
+    let out = Vec.with_capacity<FcmCollider>(na)
+    for _ in 0..na {
+        let tag = r.read_u8(data)?
+        let kind = if tag == 0u8 { FcmColliderKind.Plane }
+            else if tag == 1u8 { FcmColliderKind.Sphere }
+            else if tag == 2u8 { FcmColliderKind.Capsule }
+            else { fail err(ErrorKind.InvalidInput, "fcm decode: unknown collider kind") }
+        let a = r.read_vec3(data)?
+        let b = r.read_vec3(data)?
+        if kind == .Plane {
+            let n2 = b.dot(b)
+            if !std.f64.is_finite(n2) || std.f64.abs(n2 - 1.0) > FCMMESH_NORM_TOL {
+                fail err(ErrorKind.InvalidInput, "fcm decode: non-unit plane normal")
+            }
+        }
+        let radius = r.read_nonneg(data)?
+        let velocity = r.read_vec3(data)?
+        let friction = r.read_nonneg(data)?
+        out.push(FcmCollider { kind, a, b, radius, velocity, friction })
+    }
+    out
+}
+
+priv fn fcmcodec_read_mesh_colliders(
+    mut r: FcmCodecReader,
+    data: [u8],
+    mut scratch: MeshColScratch,
+) -> Vec<FcmMeshCollider> fails { Error } {
+    let nm = r.read_count(data, FCMMESH_MAX_COLLIDERS, FCMCODEC_MESH_HDR_BYTES)?
+    let out = Vec.with_capacity<FcmMeshCollider>(nm)
+    for _ in 0..nm {
+        let tag = r.read_u8(data)?
+        let side = if tag == 0u8 { MeshColSide.ClosedSigned }
+            else if tag == 1u8 { MeshColSide.OneSided }
+            else if tag == 2u8 { MeshColSide.TwoSided }
+            else { fail err(ErrorKind.InvalidInput, "fcm decode: unknown mesh collider side") }
+        let friction = r.read_nonneg(data)?
+        let margin = r.read_nonneg(data)?
+        let nv = r.read_count(data, FCMMESH_MAX_VERTS, 48)?
+        if nv < 3 {
+            fail err(ErrorKind.InvalidInput, "fcm decode: mesh collider has fewer than 3 vertices")
+        }
+        let prev_pos = Vec.with_capacity<space3d.Vec3>(nv)
+        for _ in 0..nv { prev_pos.push(r.read_vec3(data)?) }
+        let curr_pos = Vec.with_capacity<space3d.Vec3>(nv)
+        let moved = false
+        for vi in 0..nv {
+            let p = r.read_vec3(data)?
+            if !fcmmesh_vec_bits_eq(p, prev_pos[vi]) { moved = true }
+            curr_pos.push(p)
+        }
+        let nt = r.read_count(data, FCMMESH_MAX_TRIS, 12)?
+        if nt < 1 {
+            fail err(ErrorKind.InvalidInput, "fcm decode: mesh collider has zero triangles")
+        }
+        let tris = Vec.with_capacity<ContactTri>(nt)
+        for _ in 0..nt {
+            let tri = ContactTri {
+                a: r.read_u32(data)?,
+                b: r.read_u32(data)?,
+                c: r.read_u32(data)?,
+            }
+            if !meshcol_tri_valid(tri, nv) {
+                fail err(ErrorKind.InvalidInput, "fcm decode: invalid mesh collider triangle index")
+            }
+            tris.push(tri)
+        }
+        let col = meshcol_build(prev_pos, tris, side, margin)
+        if moved && !meshcol_update(mut col, curr_pos, margin) {
+            fail err(ErrorKind.InvalidInput, "fcm decode: failed to apply mesh collider pose")
+        }
+        fcmmesh_ensure_scratch(mut scratch, col.bvh.nodes.len())
+        out.push(FcmMeshCollider { col: move col, friction })
+    }
+    out
+}
+
+/// Decode and strictly validate a v1 checkpoint produced by `fcmcodec_encode`,
+/// rebuilding `FcmLame`, node-to-cell CSR, `FcmScratch`, `MeshCollider` BVHs,
+/// and query scratch for bit-identical resume.
+priv fn fcmcodec_decode(data: [u8]) -> FcmSim fails { Error } {
+    let r = FcmCodecReader { off: 0 }
+    r.need(data, 8)?
+    let magic = b"BSFCM001"
+    for i in 0..8u64 {
+        if data[i] != magic[i] {
+            fail err(ErrorKind.InvalidInput, "fcm decode: bad magic header")
+        }
+    }
+    r.off = 8
+    let ver = r.read_u32(data)?
+    if ver != FCMCODEC_VERSION {
+        fail err(ErrorKind.InvalidInput, "fcm decode: unsupported checkpoint version")
+    }
+    let origin = r.read_vec3(data)?
+    let cell_size = r.read_pos(data)?
+    let dims = [r.read_u32(data)?, r.read_u32(data)?, r.read_u32(data)?]
+    let (dx, dy, dz) = (dims[0].to_u64(), dims[1].to_u64(), dims[2].to_u64())
+    if dx > 0 && dy > 0 && dz > 0 && (dx > FCM_HARD_MAX_CELLS / dy || dx * dy > FCM_HARD_MAX_CELLS / dz) {
+        fail err(ErrorKind.InvalidInput, "fcm decode: grid dims exceed cell cap")
+    }
+    let component_count = r.read_u64(data)?
+    let mesh_total_volume = r.read_nonneg(data)?
+    let mesh_total_mass = r.read_nonneg(data)?
+    let mesh_density = r.read_pos(data)?
+    let (material, lame) = fcmcodec_read_material(mut r, data)?
+    let total_mass = r.read_nonneg(data)?
+    let nd = fcmcodec_read_nodes(mut r, data)?
+    let nn = nd.rest.len()
+    let (cells, quads, cell_component) = fcmcodec_read_cells(mut r, data, nn, dims, component_count)?
+    let nc = cells.len()
+    let bindings = fcmcodec_read_bindings(mut r, data, nc)?
+    let colliders = fcmcodec_read_colliders(mut r, data)?
+    let mesh_scratch = meshcol_scratch_new()
+    let mesh_colliders = fcmcodec_read_mesh_colliders(mut r, data, mut mesh_scratch)?
+    if r.off != data.len() {
+        fail err(ErrorKind.InvalidInput, "fcm decode: trailing bytes")
+    }
+    let (node_cell_off, node_cell_at) = fcmsim_build_node_cell_csr(nn, cells)
+    let scratch = fcmsim_new_scratch(nn, nc)
+    let mesh = FcmMesh {
+        origin, cell_size, dims, nodes: move nd.rest, node_mass: move nd.node_mass,
+        cells, quads, cell_component, component_count, bindings,
+        total_volume: mesh_total_volume, total_mass: mesh_total_mass, density: mesh_density,
+    }
+    FcmSim {
+        mesh, material, lame, pos: move nd.pos, vel: move nd.vel,
+        mass: move nd.mass, inv_mass: move nd.inv_mass, pin_mask: move nd.pin_mask,
+        node_cell_off, node_cell_at, total_mass, scratch,
+        colliders, mesh_colliders, mesh_scratch,
+    }
+}

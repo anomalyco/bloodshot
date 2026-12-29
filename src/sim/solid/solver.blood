@@ -93,6 +93,13 @@ priv struct FcmScratch {
     priv cell_hess: Vec<FcmMat3>
 }
 
+/// Per-substep contact timing and penalty stiffness bundle (32 bytes, `Copy`).
+@derive(Copy)
+priv struct FcmContactParams { priv h_dt: f64, priv alpha: f64, priv frame_dt: f64, priv k_c: f64 }
+
+/// Stack-only accumulator for one embedded binding's contact energy, gradient, and Hessian.
+priv struct FcmContactAccum { priv e: f64, priv gp: space3d.Vec3, priv hp: FcmMat3, priv hit: bool }
+
 /// Stateful Cartesian FCM soft-body simulation wrapping an `FcmMesh`.
 priv struct FcmSim {
     priv mesh: FcmMesh
@@ -108,6 +115,9 @@ priv struct FcmSim {
     priv node_cell_at: Vec<u32>
     priv total_mass: f64
     priv scratch: FcmScratch
+    priv colliders: Vec<FcmCollider> = []
+    priv mesh_colliders: Vec<FcmMeshCollider> = []
+    priv mesh_scratch: MeshColScratch = MeshColScratch { node_stack: [], pair_stack: [], hits: [] }
 }
 
 @inline priv fn fcmsim_sanitize_friction(mu: f64) -> f64 {
@@ -140,26 +150,33 @@ priv fn fcmsim_new_scratch(nn: u64, nc: u64) -> FcmScratch {
     }
 }
 
-/// Construct an `FcmSim` with node-to-cell CSR adjacency, quadrature-lumped
-/// nodal masses scaled to `material.density`, and pre-allocated `FcmScratch`.
-priv fn fcmsim_new(move mesh: FcmMesh, material: FcmMaterial) -> FcmSim {
-    let mat = fcmat_sanitize(material)
-    let lame = fcmat_lame(mat)
-    let (nn, nc) = (mesh.nodes.len(), mesh.cells.len())
+/// Build node-to-cell CSR adjacency (`offsets`, `cell_idx * 8 + corner` entries).
+priv fn fcmsim_build_node_cell_csr(nn: u64, cells: [FcmCell]) -> (Vec<u32>, Vec<u32>) {
+    let nc = cells.len()
     let off = Vec.filled(nn + 1, 0u32)
     for ci in 0..nc {
-        for k in 0..8u64 { off[mesh.cells[ci].corners[k].to_u64() + 1] += 1u32 }
+        for k in 0..8u64 { off[cells[ci].corners[k].to_u64() + 1] += 1u32 }
     }
     for i in 0..nn { off[i + 1] += off[i] }
     let at = Vec.filled(off[nn].to_u64(), 0u32)
     let cursor = off.clone()
     for ci in 0..nc {
         for k in 0..8u64 {
-            let ni = mesh.cells[ci].corners[k].to_u64()
+            let ni = cells[ci].corners[k].to_u64()
             at[cursor[ni].to_u64()] = (ci * 8 + k).to_u32()
             cursor[ni] += 1u32
         }
     }
+    (off, at)
+}
+
+/// Construct an `FcmSim` with node-to-cell CSR adjacency, quadrature-lumped
+/// nodal masses scaled to `material.density`, and pre-allocated `FcmScratch`.
+priv fn fcmsim_new(move mesh: FcmMesh, material: FcmMaterial) -> FcmSim {
+    let mat = fcmat_sanitize(material)
+    let lame = fcmat_lame(mat)
+    let (nn, nc) = (mesh.nodes.len(), mesh.cells.len())
+    let (off, at) = fcmsim_build_node_cell_csr(nn, mesh.cells)
     let (mass, inv_mass, pin_mask) = (Vec.filled(nn, 0.0f64), Vec.filled(nn, 0.0f64), Vec.filled(nn, 0u8))
     let total_mass = 0.0
     for i in 0..nn {
@@ -299,56 +316,84 @@ priv fn fcmsim_auto_contact_k(sim: FcmSim, gravity: space3d.Vec3, override_k: f6
     std.f64.max(k_mat, k_grav)
 }
 
+/// Accumulate unilateral quadratic normal penalty (`phi < 0`) into `acc`.
+@inline priv fn fcmsim_accum_normal(
+    phi: f64, n: space3d.Vec3, k_c: f64, want_derivs: bool, mut acc: FcmContactAccum,
+) {
+    if !(phi < 0.0) { return }
+    let d = -phi
+    acc.e += 0.5 * k_c * d * d
+    if want_derivs {
+        acc.gp = acc.gp.add(n.scaled(-k_c * d))
+        acc.hp = fcmat_add_scaled(acc.hp, fcmat_outer(n, n), k_c)
+        acc.hit = true
+    }
+}
+
+/// Accumulate convex `C^1` Huber-mollified lagged-normal Coulomb friction (frozen at `x_ref`).
+priv fn fcmsim_accum_friction(
+    phi_ref: f64, n_ref: space3d.Vec3, cvel_raw: space3d.Vec3, mu_f: f64,
+    p: space3d.Vec3, p0: space3d.Vec3, h_dt: f64, k_c: f64, eps: f64,
+    want_derivs: bool, mut acc: FcmContactAccum,
+) {
+    if !(phi_ref < 0.0) { return }
+    let fn_mag = mu_f * k_c * (-phi_ref)
+    let cvel = if cvel_raw.finite() { cvel_raw } else { space3d.Vec3.new(0.0, 0.0, 0.0) }
+    let du = p.sub(p0).sub(cvel.scaled(h_dt))
+    let ut = du.sub(n_ref.scaled(du.dot(n_ref)))
+    let s2 = ut.dot(ut)
+    let s = std.f64.sqrt(s2)
+    if s < eps {
+        acc.e += fn_mag * 0.5 * s2 / eps
+        if want_derivs {
+            let kf = fn_mag / eps
+            acc.gp = acc.gp.add(ut.scaled(kf))
+            acc.hp = fcmat_add_scaled(acc.hp, fcmat_add_scaled(fcmat_eye(1.0), fcmat_outer(n_ref, n_ref), -1.0), kf)
+            acc.hit = true
+        }
+    } else {
+        acc.e += fn_mag * (s - 0.5 * eps)
+        if want_derivs {
+            let th = ut.scaled(1.0 / s)
+            acc.gp = acc.gp.add(th.scaled(fn_mag))
+            let pt = fcmat_add_scaled(fcmat_add_scaled(fcmat_eye(1.0), fcmat_outer(n_ref, n_ref), -1.0), fcmat_outer(th, th), -1.0)
+            acc.hp = fcmat_add_scaled(acc.hp, pt, fn_mag / s)
+            acc.hit = true
+        }
+    }
+}
+
+/// Scatter a binding's point gradient and Hessian via trilinear transpose `N^T g`, `N^T H N`.
+@inline priv fn fcmsim_scatter_binding(
+    ci: u64, corners: [u32; 8], w: [f64; 8], gp: space3d.Vec3, hp: FcmMat3, mut sc: FcmScratch,
+) {
+    let hbase = ci * FCM_CELL_BLOCKS
+    for a in 0..8u64 {
+        let (wa, ni) = (w[a], corners[a].to_u64())
+        sc.grad[ni] = sc.grad[ni].add(gp.scaled(wa))
+        for b in a..8u64 {
+            let idx = hbase + fcmat_tri_idx(a, b)
+            sc.cell_hess[idx] = fcmat_add_scaled(sc.cell_hess[idx], hp, wa * w[b])
+        }
+    }
+}
+
 /// Per-point normal penalty + lagged-normal `C^1` Huber Coulomb friction.
-/// Returns `(energy, grad_p, hess_p, active)`.
 priv fn fcmsim_point_contact(
     colliders: [FcmCollider], p: space3d.Vec3, p0: space3d.Vec3, p_ref: space3d.Vec3,
     h_dt: f64, k_c: f64, eps: f64, want_derivs: bool,
-) -> (f64, space3d.Vec3, FcmMat3, bool) {
-    let z3 = space3d.Vec3.new(0.0, 0.0, 0.0)
-    let (e, gp, hp, hit) = (0.0f64, z3, fcmat_zero(), false)
+) -> FcmContactAccum {
+    let acc = FcmContactAccum { e: 0.0, gp: space3d.Vec3.new(0.0, 0.0, 0.0), hp: fcmat_zero(), hit: false }
     for ki in 0..colliders.len() {
         let col = colliders[ki]
         let (phi, n) = fcmsim_collider_sdf(col, p)
-        if phi < 0.0 {
-            let d = -phi
-            e += 0.5 * k_c * d * d
-            if want_derivs {
-                gp = gp.add(n.scaled(-k_c * d))
-                hp = fcmat_add_scaled(hp, fcmat_outer(n, n), k_c)
-                hit = true
-            }
-        }
+        fcmsim_accum_normal(phi, n, k_c, want_derivs, mut acc)
         let mu_f = fcmsim_sanitize_friction(col.friction)
         if !(mu_f > 0.0) { continue }
         let (phi_ref, n_ref) = fcmsim_collider_sdf(col, p_ref)
-        if !(phi_ref < 0.0) { continue }
-        let fn_mag = mu_f * k_c * (-phi_ref)
-        let cvel = if col.velocity.finite() { col.velocity } else { z3 }
-        let du = p.sub(p0).sub(cvel.scaled(h_dt))
-        let ut = du.sub(n_ref.scaled(du.dot(n_ref)))
-        let s2 = ut.dot(ut)
-        let s = std.f64.sqrt(s2)
-        if s < eps {
-            e += fn_mag * 0.5 * s2 / eps
-            if want_derivs {
-                let kf = fn_mag / eps
-                gp = gp.add(ut.scaled(kf))
-                hp = fcmat_add_scaled(hp, fcmat_add_scaled(fcmat_eye(1.0), fcmat_outer(n_ref, n_ref), -1.0), kf)
-                hit = true
-            }
-        } else {
-            e += fn_mag * (s - 0.5 * eps)
-            if want_derivs {
-                let th = ut.scaled(1.0 / s)
-                gp = gp.add(th.scaled(fn_mag))
-                let pt = fcmat_add_scaled(fcmat_add_scaled(fcmat_eye(1.0), fcmat_outer(n_ref, n_ref), -1.0), fcmat_outer(th, th), -1.0)
-                hp = fcmat_add_scaled(hp, pt, fn_mag / s)
-                hit = true
-            }
-        }
+        fcmsim_accum_friction(phi_ref, n_ref, col.velocity, mu_f, p, p0, h_dt, k_c, eps, want_derivs, mut acc)
     }
-    (e, gp, hp, hit)
+    acc
 }
 
 /// Read-only contact + friction energy across all embedded surface bindings.
@@ -364,12 +409,11 @@ priv fn fcmsim_contact_energy(
         if !bnd.valid { continue }
         let corners = mesh.cells[bnd.cell.to_u64()].corners
         let w = fcmgrid_shape_weights(bnd.uvw)
-        let (e, _, _, _) = fcmsim_point_contact(
+        total += fcmsim_point_contact(
             colliders, fcmsim_eval_binding(corners, w, pos),
             fcmsim_eval_binding(corners, w, pos0), fcmsim_eval_binding(corners, w, pos_ref),
             h_dt, k_c, eps, false,
-        )
-        total += e
+        ).e
     }
     total
 }
@@ -388,22 +432,13 @@ priv fn fcmsim_assemble_contacts(
         let ci = bnd.cell.to_u64()
         let corners = mesh.cells[ci].corners
         let w = fcmgrid_shape_weights(bnd.uvw)
-        let (e, gp, hp, hit) = fcmsim_point_contact(
+        let acc = fcmsim_point_contact(
             colliders, fcmsim_eval_binding(corners, w, pos),
             fcmsim_eval_binding(corners, w, sc.x0), fcmsim_eval_binding(corners, w, sc.x_ref),
             h_dt, k_c, eps, true,
         )
-        total += e
-        if !hit { continue }
-        let hbase = ci * FCM_CELL_BLOCKS
-        for a in 0..8u64 {
-            let (wa, ni) = (w[a], corners[a].to_u64())
-            sc.grad[ni] = sc.grad[ni].add(gp.scaled(wa))
-            for b in a..8u64 {
-                let idx = hbase + fcmat_tri_idx(a, b)
-                sc.cell_hess[idx] = fcmat_add_scaled(sc.cell_hess[idx], hp, wa * w[b])
-            }
-        }
+        total += acc.e
+        if acc.hit { fcmsim_scatter_binding(ci, corners, w, acc.gp, acc.hp, mut sc) }
     }
     total
 }
@@ -411,7 +446,8 @@ priv fn fcmsim_assemble_contacts(
 /// Read-only evaluation of the full incremental potential `Psi(pos)`.
 priv fn fcmsim_potential(
     mesh: FcmMesh, lame: FcmLame, pin_mask: [u8], colliders: [FcmCollider],
-    pos: [space3d.Vec3], h_dt: f64, k_c: f64, sc: FcmScratch,
+    sim_colliders: [FcmCollider], mesh_colliders: [FcmMeshCollider], mut mesh_scratch: MeshColScratch,
+    pos: [space3d.Vec3], cp: FcmContactParams, sc: FcmScratch,
 ) -> f64 {
     let e = 0.0
     for i in 0..pos.len() {
@@ -419,16 +455,23 @@ priv fn fcmsim_potential(
         let d = fcmsim_mask_vec(pos[i].sub(sc.x_tilde[i]), pin_mask[i])
         e += 0.5 * sc.m_scale[i] * d.dot(d)
     }
-    e += fcmat_total_energy(mesh, lame, pos, sc.x0, h_dt)
+    e += fcmat_total_energy(mesh, lame, pos, sc.x0, cp.h_dt)
     if !std.f64.is_finite(e) { return 1.0e300 }
-    e += fcmsim_contact_energy(mesh, colliders, pos, sc.x0, sc.x_ref, h_dt, k_c)
+    e += fcmsim_contact_energy(mesh, colliders, pos, sc.x0, sc.x_ref, cp.h_dt, cp.k_c)
+    if !sim_colliders.is_empty() {
+        e += fcmsim_contact_energy(mesh, sim_colliders, pos, sc.x0, sc.x_ref, cp.h_dt, cp.k_c)
+    }
+    if !mesh_colliders.is_empty() {
+        e += fcmmesh_contact_energy(mesh, mesh_colliders, mut mesh_scratch, pos, sc.x0, sc.x_ref, cp)
+    }
     if std.f64.is_finite(e) { e } else { 1.0e300 }
 }
 
 /// Assemble `Psi(pos)`, masked `grad`, `cell_hess`, and inverted 3x3 `inv_diag`.
 priv fn fcmsim_assemble(
     mesh: FcmMesh, lame: FcmLame, pin_mask: [u8], colliders: [FcmCollider],
-    pos: [space3d.Vec3], h_dt: f64, k_c: f64, mut sc: FcmScratch,
+    sim_colliders: [FcmCollider], mesh_colliders: [FcmMeshCollider], mut mesh_scratch: MeshColScratch,
+    pos: [space3d.Vec3], cp: FcmContactParams, mut sc: FcmScratch,
 ) -> f64 {
     let nn = pos.len()
     let e = 0.0
@@ -440,9 +483,15 @@ priv fn fcmsim_assemble(
         sc.diag[i] = fcmat_eye(ms)
     }
     for ci in 0..mesh.cells.len() {
-        e += fcmat_cell_assemble(mesh, ci, lame, pos, sc.x0, h_dt, 1.0, true, mut sc.grad, mut sc.cell_hess)
+        e += fcmat_cell_assemble(mesh, ci, lame, pos, sc.x0, cp.h_dt, 1.0, true, mut sc.grad, mut sc.cell_hess)
     }
-    e += fcmsim_assemble_contacts(mesh, colliders, pos, h_dt, k_c, mut sc)
+    e += fcmsim_assemble_contacts(mesh, colliders, pos, cp.h_dt, cp.k_c, mut sc)
+    if !sim_colliders.is_empty() {
+        e += fcmsim_assemble_contacts(mesh, sim_colliders, pos, cp.h_dt, cp.k_c, mut sc)
+    }
+    if !mesh_colliders.is_empty() {
+        e += fcmmesh_assemble_contacts(mesh, mesh_colliders, mut mesh_scratch, pos, cp, mut sc)
+    }
     for ci in 0..mesh.cells.len() {
         let (corners, hbase) = (mesh.cells[ci].corners, ci * FCM_CELL_BLOCKS)
         for a in 0..8u64 {
@@ -522,12 +571,12 @@ priv fn fcmsim_solve_pcg(mesh: FcmMesh, pin_mask: [u8], max_iters: u64, tol: f64
     }
 }
 
-/// Run one implicit backward-Euler substep of length `h_dt`.
+/// Run one implicit backward-Euler substep of length `cp.h_dt`.
 priv fn fcmsim_substep(
-    mut sim: FcmSim, colliders: [FcmCollider], h_dt: f64, gravity: space3d.Vec3,
-    drag: f64, k_c: f64, max_newton: u64, pcg_iters: u64, pcg_tol: f64, speed_tol: f64,
+    mut sim: FcmSim, colliders: [FcmCollider], cp: FcmContactParams, gravity: space3d.Vec3,
+    drag: f64, max_newton: u64, pcg_iters: u64, pcg_tol: f64, speed_tol: f64,
 ) -> (u64, f64, bool) {
-    let nn = sim.pos.len()
+    let (nn, h_dt) = (sim.pos.len(), cp.h_dt)
     let (inv_h, drag_fac) = (1.0 / h_dt, 1.0 + drag * h_dt)
     let (inv_h2, inv_drag) = (inv_h * inv_h, 1.0 / drag_fac)
     for i in 0..nn {
@@ -540,7 +589,7 @@ priv fn fcmsim_substep(
         sim.scratch.m_scale[i] = sim.mass[i] * drag_fac * inv_h2
         sim.pos[i] = if xt.finite() { xt } else { x0 }
     }
-    if !(fcmsim_potential(sim.mesh, sim.lame, sim.pin_mask, colliders, sim.pos, h_dt, k_c, sim.scratch) < 1.0e299) {
+    if !(fcmsim_potential(sim.mesh, sim.lame, sim.pin_mask, colliders, sim.colliders, sim.mesh_colliders, mut sim.mesh_scratch, sim.pos, cp, sim.scratch) < 1.0e299) {
         for i in 0..nn { sim.pos[i] = sim.scratch.x0[i] }
     }
     let max_step_len = FCM_MAX_STEP_CELLS * std.f64.max(sim.mesh.cell_size, 1.0e-6)
@@ -548,7 +597,7 @@ priv fn fcmsim_substep(
     for _ in 0..max_newton {
         iters += 1
         for i in 0..nn { sim.scratch.x_ref[i] = sim.pos[i] }
-        let e0 = fcmsim_assemble(sim.mesh, sim.lame, sim.pin_mask, colliders, sim.pos, h_dt, k_c, mut sim.scratch)
+        let e0 = fcmsim_assemble(sim.mesh, sim.lame, sim.pin_mask, colliders, sim.colliders, sim.mesh_colliders, mut sim.mesh_scratch, sim.pos, cp, mut sim.scratch)
         if !std.f64.is_finite(e0) { break }
         if fcmsim_dot(sim.scratch.grad, sim.scratch.grad) == 0.0 {
             last_corr = 0.0
@@ -579,7 +628,7 @@ priv fn fcmsim_substep(
         let floor_tol = 1.0e-12 * std.f64.max(1.0, std.f64.abs(e0))
         let accepted = for _ in 0..FCM_MAX_LS {
             for i in 0..nn { sim.scratch.x_try[i] = sim.pos[i].add(sim.scratch.dx[i].scaled(alpha)) }
-            let e_try = fcmsim_potential(sim.mesh, sim.lame, sim.pin_mask, colliders, sim.scratch.x_try, h_dt, k_c, sim.scratch)
+            let e_try = fcmsim_potential(sim.mesh, sim.lame, sim.pin_mask, colliders, sim.colliders, sim.mesh_colliders, mut sim.mesh_scratch, sim.scratch.x_try, cp, sim.scratch)
             if e_try <= e0 + FCM_ARMIJO_C1 * alpha * slope || (alpha < 1.0e-4 && e_try <= e0 + floor_tol) {
                 for i in 0..nn { sim.pos[i] = sim.scratch.x_try[i] }
                 break true
@@ -625,14 +674,17 @@ priv fn fcmsim_step(
     let k_c = fcmsim_auto_contact_k(sim, gravity, options.contact_stiffness)
     let h_dt = dt / n_sub.to_f64()
     let (total_iters, max_corr, unsolved) = (0u64, 0.0f64, false)
-    for _ in 0..n_sub {
+    for sub in 0..n_sub {
+        let sub_alpha = if sub + 1 == n_sub { 1.0 } else { (sub + 1).to_f64() / n_sub.to_f64() }
+        let cp = FcmContactParams { h_dt, alpha: sub_alpha, frame_dt: dt, k_c }
         let (it, corr, ok) = fcmsim_substep(
-            mut sim, colliders, h_dt, gravity, drag, k_c, max_newton, pcg_iters, pcg_tol, speed_tol,
+            mut sim, colliders, cp, gravity, drag, max_newton, pcg_iters, pcg_tol, speed_tol,
         )
         total_iters += it
         if corr > max_corr { max_corr = corr }
         if !ok { unsolved = true }
     }
+    if !sim.mesh_colliders.is_empty() { fcmmesh_advance_prev(mut sim.mesh_colliders) }
     let (min_j, max_j) = fcmat_j_range(sim.mesh, sim.pos)
     FcmStepReport { substeps: n_sub, iters: total_iters, max_corr_mps: max_corr, min_j, max_j, unsolved }
 }
