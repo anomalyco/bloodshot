@@ -29,6 +29,20 @@ const lockedHalf = (runs, i) => {
   const before = runAt(runs, i)
   return before >= 0 && before === runAt(runs, i + 1)
 }
+// Merge adjacent, overlapping, and unsorted half-open [a, b) intervals after
+// validation so split spans of one uninterrupted contact do not reset anchors
+// or skip halfway samples.
+function coalesceRuns(runs) {
+  const sorted = runs.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1])
+  const merged = []
+  for (const [a, b] of sorted) {
+    if (b <= a) continue
+    const last = merged[merged.length - 1]
+    if (last && a <= last[1]) last[1] = Math.max(last[1], b)
+    else merged.push([a, b])
+  }
+  return merged
+}
 function parseArgs(argv) {
   const opts = {tol: DEFAULT_TOL, files: []}
   for (let i = 0; i < argv.length; i++) {
@@ -382,7 +396,7 @@ async function inspect(file, tol) {
         clipFail('contacts_' + key, 'no ' + key + ' foot contact interval')
         contactsValid = false
       }
-      runs[key] = value
+      runs[key] = coalesceRuns(value)
     }
     if (contactsValid) {
       const unsupported = flags.findIndex((flag) => !(flag & 3))
