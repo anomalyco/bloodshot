@@ -77,21 +77,18 @@ static uint64_t image_store_slot(uint8_t *rgba, size_t w, size_t h, uint64_t *me
 
 // ImageIO stops reading PNG metadata at IDAT. Some writers put eXIf between
 // IDAT and IEND. Move just that chunk (including its CRC) in memory for ImageIO.
-static NSData *png_metadata_first(NSData *data, bool *tagged_rgba8) {
+static NSData *png_metadata_first(NSData *data, bool *is_rgba8) {
     const uint8_t *bytes = data.bytes;
     if (data.length < 8 || memcmp(bytes, "\x89PNG\r\n\x1a\n", 8)) return data;
-    // ImageIO can expand indexed PNGs to RGBA and infer sRGB from gamma alone.
-    // Only consider a truecolor + alpha IHDR with an explicit color tag.
-    const bool rgba8 = data.length >= 26 && !memcmp(bytes + 12, "IHDR", 4) && bytes[24] == 8 && bytes[25] == 6;
+    // ImageIO can expand indexed PNGs to RGBA; only offer the direct straight-alpha
+    // copy path for a truecolor + alpha 8-bit IHDR (png_straight_srgb checks color space).
+    *is_rgba8 = data.length >= 26 && !memcmp(bytes + 12, "IHDR", 4) && bytes[24] == 8 && bytes[25] == 6;
     size_t first = 0;
     for (size_t pos = 8; pos + 12 <= data.length;) {
         uint32_t length;
         memcpy(&length, bytes + pos, 4);
         const size_t next = pos + 12 + CFSwapInt32BigToHost(length);
         if (next > data.length) return nil;
-        if (rgba8 && !first && (!memcmp(bytes + pos + 4, "sRGB", 4) || !memcmp(bytes + pos + 4, "iCCP", 4))) {
-            *tagged_rgba8 = true;
-        }
         if (!first && !memcmp(bytes + pos + 4, "IDAT", 4)) first = pos;
         if (first && !memcmp(bytes + pos + 4, "eXIf", 4)) {
             NSMutableData *ordered = [NSMutableData dataWithCapacity:data.length];
@@ -122,11 +119,13 @@ static CGAffineTransform image_transform(uint32_t orientation, CGFloat w, CGFloa
     }
 }
 
-// Check the actual decoded profile and packed RGBA byte order before copying provider bytes.
-static bool png_straight_srgb(CGImageRef image, NSDictionary *props) {
+// Check the decoded color space and packed RGBA byte order before copying provider bytes.
+// Untagged RGBA8 PNGs also resolve to kCGColorSpaceSRGB without kCGImagePropertyProfileName;
+// non-sRGB profiles (linear/custom gAMA, BT.709, Display P3) stay on the CGContext path.
+static bool png_straight_srgb(CGImageRef image) {
     CGColorSpaceRef space = CGImageGetColorSpace(image);
     CFStringRef name = space ? CGColorSpaceGetName(space) : NULL;
-    if (!props[(NSString *)kCGImagePropertyProfileName] || !name || !CFEqual(name, kCGColorSpaceSRGB)) return false;
+    if (!name || !CFEqual(name, kCGColorSpaceSRGB)) return false;
 
     const uint32_t layout = CGImageGetBitmapInfo(image);
     return CGImageGetBitsPerComponent(image) == 8 && CGImageGetBitsPerPixel(image) == 32 &&
@@ -213,7 +212,7 @@ static CGImageRef image_decode(CGImageSourceRef src, NSData *data, uint32_t *ori
             bs_media_set_error("invalid PNG pixel data");
             return NULL;
         }
-        if (straight && (material || (*orientation <= 1 && png_straight_srgb(image, props) &&
+        if (straight && (material || (*orientation <= 1 && png_straight_srgb(image) &&
             CGImageGetBytesPerRow(image) == w * 4 && pixels.length == w * h * 4))) {
             *straight = pixels;
         }
@@ -461,8 +460,8 @@ BLOODSHOT_EXPORT uint64_t bloodshot_image_open_slice(
             return 0uLL;
         }
         NSData *data = [NSData dataWithContentsOfFile:nsPath options:NSDataReadingMappedIfSafe error:NULL];
-        bool tagged_rgba8 = false;
-        if (data.length <= BS_IMAGE_FILE_BYTES) data = png_metadata_first(data, &tagged_rgba8);
+        bool is_rgba8 = false;
+        if (data.length <= BS_IMAGE_FILE_BYTES) data = png_metadata_first(data, &is_rgba8);
         CGImageSourceRef src = data.length && data.length <= BS_IMAGE_FILE_BYTES
             ? CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL) : NULL;
         if (!src) {
@@ -471,7 +470,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_image_open_slice(
         }
         uint32_t orientation = 1;
         NSData *straight = nil;
-        CGImageRef img = image_decode(src, data, &orientation, tagged_rgba8 ? &straight : NULL, false);
+        CGImageRef img = image_decode(src, data, &orientation, is_rgba8 ? &straight : NULL, false);
         CFRelease(src);
         if (!img) return 0uLL;
 
