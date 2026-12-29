@@ -58,6 +58,8 @@ priv struct FcmCell {
 
 /// Trilinear binding of one render-mesh vertex to its owning `FcmCell` (32 bytes, `Copy`).
 /// `uvw` is intentionally unclamped so boundary vertices reproduce affine maps to `~1e-15`.
+/// When `valid` is `false` (under-resolved disconnected island or orphan vertex), `uvw`
+/// holds the vertex's rest position so `fcmgrid_skin` keeps it stationary.
 @derive(Copy)
 priv struct FcmBinding { priv uvw: space3d.Vec3, priv cell: u32, priv valid: bool }
 
@@ -431,64 +433,116 @@ priv fn fcmgrid_vertex_normals(vert_count: u64, pos: [space3d.Vec3], tris: [Cont
     sub_owners[ai.to_u64() * FCM_SUB_CUBED + ((uz & 3) * 16 + (uy & 3) * 4 + (ux & 3))]
 }
 
+/// Average unit normals across welded boundary representatives so split-vertex
+/// corners nudge strictly inward instead of grazing an adjacent face.
+priv fn fcmgrid_weld_normals(same: [u32], mut normals: Vec<space3d.Vec3>) {
+    let n = normals.len()
+    let any = for i in 0..same.len() { if i < n && same[i].to_u64() != i { break true } } else { false }
+    if !any { return }
+    let acc = Vec.filled(n, space3d.Vec3.new(0.0, 0.0, 0.0))
+    for i in 0..n {
+        let r = if i < same.len() && same[i].to_u64() < n { same[i].to_u64() } else { i }
+        acc[r] = acc[r].add(normals[i])
+    }
+    for i in 0..n {
+        let r = if i < same.len() && same[i].to_u64() < n { same[i].to_u64() } else { i }
+        let len = winding_vec_len(acc[r])
+        if len > 0.0 && std.f64.is_finite(len) { normals[i] = acc[r].scaled(1.0 / len) }
+    }
+}
+
+/// Group render vertices into connected surface islands over shared valid
+/// triangle vertices and welded boundary representatives (`same`). Orphan
+/// vertices with zero incident valid triangles receive `.None`.
+priv fn fcmgrid_surface_islands(vert_count: u64, total_verts: u64, tris: [ContactTri], same: [u32]) -> (Vec<Option<u32>>, u64) {
+    let root: Vec<u32> = Vec.with_capacity(total_verts)
+    for i in 0..total_verts { root.push(i.to_u32()) }
+    let has_tri = Vec.filled(vert_count, false)
+    for i in 0..tris.len() {
+        let t = tris[i]
+        let (ia, ib, ic) = (t.a.to_u64(), t.b.to_u64(), t.c.to_u64())
+        if ia >= total_verts || ib >= total_verts || ic >= total_verts || ia == ib || ib == ic || ic == ia { continue }
+        if ia < vert_count { has_tri[ia] = true }
+        if ib < vert_count { has_tri[ib] = true }
+        if ic < vert_count { has_tri[ic] = true }
+        solidlid_union(mut root, t.a, t.b)
+        solidlid_union(mut root, t.b, t.c)
+    }
+    for i in 0..same.len() {
+        let r = same[i].to_u64()
+        if i < vert_count && r < vert_count && has_tri[i] && has_tri[r] { solidlid_union(mut root, i.to_u32(), same[i]) }
+    }
+    let root_to_id: Vec<Option<u32>> = Vec.filled(total_verts, .None)
+    let out: Vec<Option<u32>> = Vec.filled(vert_count, .None)
+    let count: u64 = 0
+    for i in 0..vert_count {
+        if !has_tri[i] { continue }
+        let r = solidlid_find(mut root, i.to_u32()).to_u64()
+        if root_to_id[r] is .Some(id) { out[i] = .Some(id); continue }
+        let id = count.to_u32(); root_to_id[r] = .Some(id); out[i] = .Some(id); count += 1
+    }
+    (out, count)
+}
+
+/// Nearest active cell belonging to an FCM component claimed by surface island `isl`.
+priv fn fcmgrid_nearest_island_cell(
+    h: f64, cells: [FcmCell], quads: [FcmQuadPoint], nodes: [space3d.Vec3],
+    cell_comp: [u32], island_comps: Map<u64, bool>, isl: u32, p: space3d.Vec3,
+) -> Option<u32> {
+    let pick: Option<u32> = .None
+    let least = 1.0e300
+    let hi = isl.to_u64() << 32
+    for ci in 0..cells.len() {
+        if island_comps.lookup(hi | cell_comp[ci].to_u64()).is_none() { continue }
+        let c0 = nodes[cells[ci].corners[0].to_u64()]
+        for q in 0..8u64 {
+            let qp = quads[ci * 8 + q]
+            if qp.volume <= 0.0 { continue }
+            let d = c0.add(qp.uvw.scaled(h)).sub(p)
+            let d2 = d.dot(d)
+            if d2 < least { least = d2; pick = .Some(ci.to_u32()) }
+        }
+    }
+    pick
+}
+
+/// Bind `p` to the nearest inside sub-voxel reachable from its inward-nudged
+/// point without crossing any skin triangle; returns `valid: false` (storing
+/// `p` in `uvw`) when no unobstructed sub-voxel exists within `2 * h`.
 priv fn fcmgrid_bind_vertex(
     g: FcmGridSpec, tree: WindingTree, grid_to_active: [Option<u32>], sub_owners: [Option<u32>],
     cells: [FcmCell], nodes: [space3d.Vec3], p: space3d.Vec3, out_n: space3d.Vec3, mut scratch: Vec<u32>,
 ) -> FcmBinding {
+    if out_n.dot(out_n) <= 0.5 { return FcmBinding { uvw: p, cell: 0u32, valid: false } }
     let sub_h = g.h * 0.25
-    let has_n = out_n.dot(out_n) > 0.5
-    let p_in = if has_n { p.sub(out_n.scaled(1.0e-5 * g.h)) } else { p }
+    let p_in = p.sub(out_n.scaled(1.0e-5 * g.h))
     let q_in = p.sub(g.origin).scaled(1.0 / sub_h).sub(out_n.scaled(0.5))
     let in_range = q_in.finite()
         && q_in.x >= -16.0 && q_in.x <= (g.nx * 4 + 16).to_f64()
         && q_in.y >= -16.0 && q_in.y <= (g.ny * 4 + 16).to_f64()
         && q_in.z >= -16.0 && q_in.z <= (g.nz * 4 + 16).to_f64()
-    let bx = if in_range { std.f64.floor(q_in.x).to_i64() } else { 0i64 }
-    let by = if in_range { std.f64.floor(q_in.y).to_i64() } else { 0i64 }
-    let bz = if in_range { std.f64.floor(q_in.z).to_i64() } else { 0i64 }
+    if !in_range { return FcmBinding { uvw: p, cell: 0u32, valid: false } }
+    let (bx, by, bz) = (std.f64.floor(q_in.x).to_i64(), std.f64.floor(q_in.y).to_i64(), std.f64.floor(q_in.z).to_i64())
     let pad = g.h * 1.0e-9
     let best_clear: Option<u32> = .None
     let best_clear_d2 = 1.0e300
-    let best_any: Option<u32> = .None
-    let best_any_d2 = 1.0e300
     let far: i64 = 1
-    while in_range && far <= 8 && best_clear.is_none() {
+    while far <= 8 && best_clear.is_none() {
         for sz in (bz - far)..=(bz + far) {
             for sy in (by - far)..=(by + far) {
                 for sx in (bx - far)..=(bx + far) {
                     let .Some(cid) = fcmgrid_lookup_owner(g, grid_to_active, sub_owners, sx, sy, sz) else { continue }
-                    let sc = space3d.Vec3.new(g.origin.x + (sx.to_f64() + 0.5) * sub_h, g.origin.y + (sy.to_f64() + 0.5) * sub_h, g.origin.z + (sz.to_f64() + 0.5) * sub_h)
                     let dq = space3d.Vec3.new(sx.to_f64() + 0.5 - q_in.x, sy.to_f64() + 0.5 - q_in.y, sz.to_f64() + 0.5 - q_in.z)
                     let d2 = dq.dot(dq)
-                    if d2 < best_any_d2 {
-                        best_any_d2 = d2
-                        best_any = .Some(cid)
-                    }
-                    if has_n && d2 < best_clear_d2 && !fcmgrid_seg_blocked_bvh(tree, p_in, sc, pad, mut scratch) {
-                        best_clear_d2 = d2
-                        best_clear = .Some(cid)
-                    }
+                    if d2 >= best_clear_d2 { continue }
+                    let sc = space3d.Vec3.new(g.origin.x + (sx.to_f64() + 0.5) * sub_h, g.origin.y + (sy.to_f64() + 0.5) * sub_h, g.origin.z + (sz.to_f64() + 0.5) * sub_h)
+                    if !fcmgrid_seg_blocked_bvh(tree, p_in, sc, pad, mut scratch) { best_clear_d2 = d2; best_clear = .Some(cid) }
                 }
             }
         }
-        if !has_n && best_any.is_some() { break }
         far *= 2
     }
-    let chosen = if best_clear is .Some(c) { c } else if best_any is .Some(c) { c } else {
-        let pick = 0u32
-        let least = 1.0e300
-        for ci in 0..cells.len() {
-            let c0 = nodes[cells[ci].corners[0].to_u64()]
-            let mid = space3d.Vec3.new(c0.x + 0.5 * g.h, c0.y + 0.5 * g.h, c0.z + 0.5 * g.h)
-            let d = mid.sub(p)
-            let d2 = d.dot(d)
-            if d2 < least {
-                least = d2
-                pick = ci.to_u32()
-            }
-        }
-        pick
-    }
+    let .Some(chosen) = best_clear else { return FcmBinding { uvw: p, cell: 0u32, valid: false } }
     let c0 = nodes[cells[chosen.to_u64()].corners[0].to_u64()]
     FcmBinding { uvw: p.sub(c0).scaled(1.0 / g.h), cell: chosen, valid: true }
 }
@@ -503,11 +557,16 @@ priv fn fcmgrid_build(rest: [space3d.Vec3], sheet: [ContactTri], options: FcmOpt
     for i in 0..rest.len() { if !rest[i].finite() { fail .NonFiniteInput } }
     let alpha_min = if std.f64.is_finite(options.alpha_min) { std.f64.clamp(options.alpha_min, 0.0, 1.0) } else { 1.0e-3 }
     let cap = if options.max_cells == 0 { 1u64 } else if options.max_cells > FCM_HARD_MAX_CELLS { FCM_HARD_MAX_CELLS } else { options.max_cells }
-    let (work_pos, work_tris) = if options.cap_open {
+    let (work_pos, work_tris, same) = if options.cap_open {
         let capped = solidlid_build(rest, sheet, true)
-        (move capped.pos, move capped.tris)
+        (move capped.pos, move capped.tris, move capped.same)
     } else {
-        (rest.to_vec(), sheet.to_vec())
+        let s: Vec<u32> = Vec.with_capacity(rest.len())
+        for i in 0..rest.len() { s.push(i.to_u32()) }
+        let valid = Vec.filled(sheet.len(), false)
+        for i in 0..sheet.len() { valid[i] = solidlid_tri_valid(rest, sheet[i]) }
+        solidlid_weld(rest, sheet, valid, mut s)
+        (rest.to_vec(), sheet.to_vec(), move s)
     }
     let g = fcmgrid_compute_spec(work_pos, work_tris, h, cap)?
     let tree = winding_build_with_beta(work_pos, work_tris, options.winding_beta)
@@ -567,11 +626,31 @@ priv fn fcmgrid_build(rest: [space3d.Vec3], sheet: [ContactTri], options: FcmOpt
     let total_mass = 0.0
     for i in 0..node_mass.len() { total_mass += node_mass[i] }
     let normals = fcmgrid_vertex_normals(rest.len(), work_pos, work_tris)
+    fcmgrid_weld_normals(same, mut normals)
+    let (vert_island, island_count) = fcmgrid_surface_islands(rest.len(), work_pos.len(), work_tris, same)
+    let island_resolved = Vec.filled(island_count, false)
+    let island_comps = Map.new<u64, bool>()
     let flip_n = !options.cap_open && winding_is_inward(tree)
     let bindings: Vec<FcmBinding> = Vec.with_capacity(rest.len())
     for i in 0..rest.len() {
+        let .Some(isl) = vert_island[i] else { bindings.push(FcmBinding { uvw: rest[i], cell: 0u32, valid: false }); continue }
         let out_n = if flip_n { normals[i].scaled(-1.0) } else { normals[i] }
-        bindings.push(fcmgrid_bind_vertex(g, tree, grid_to_active, sub_owners, cells, nodes, rest[i], out_n, mut hits))
+        let b = fcmgrid_bind_vertex(g, tree, grid_to_active, sub_owners, cells, nodes, rest[i], out_n, mut hits)
+        if b.valid {
+            island_resolved[isl.to_u64()] = true
+            island_comps.insert((isl.to_u64() << 32) | cell_component[b.cell.to_u64()].to_u64(), true)
+        }
+        bindings.push(b)
+    }
+    // Same-island fallback keeps thin features of a resolved body bound while
+    // leaving under-resolved disconnected islands and orphans unbound.
+    for i in 0..rest.len() {
+        if bindings[i].valid { continue }
+        let .Some(isl) = vert_island[i] else { continue }
+        if !island_resolved[isl.to_u64()] { continue }
+        let .Some(cid) = fcmgrid_nearest_island_cell(h, cells, quads, nodes, cell_component, island_comps, isl, rest[i]) else { continue }
+        let c0 = nodes[cells[cid.to_u64()].corners[0].to_u64()]
+        bindings[i] = FcmBinding { uvw: rest[i].sub(c0).scaled(1.0 / h), cell: cid, valid: true }
     }
     FcmMesh {
         origin: g.origin, cell_size: h, dims: [g.nx.to_u32(), g.ny.to_u32(), g.nz.to_u32()],
@@ -583,14 +662,15 @@ priv fn fcmgrid_build(rest: [space3d.Vec3], sheet: [ContactTri], options: FcmOpt
 /// Zero-allocation trilinear skinning of embedded render-mesh vertices from
 /// deformed FCM `node_pos` into pre-sized `out_pos`.
 /// Evaluates `x0 + sum_{k=1..8} w_k * (x_k - x0)` to preserve precision under
-/// large translations. Returns `false` without allocating if either slice is
+/// large translations. Unbound vertices (`!valid`) are written back at their
+/// stored rest position. Returns `false` without allocating if either slice is
 /// shorter than required.
 priv fn fcmgrid_skin(mesh: FcmMesh, node_pos: [space3d.Vec3], mut out_pos: Vec<space3d.Vec3>) -> bool {
     let nv = mesh.bindings.len()
     if node_pos.len() < mesh.nodes.len() || out_pos.len() < nv { return false }
     for i in 0..nv {
         let b = mesh.bindings[i]
-        if !b.valid { continue }
+        if !b.valid { out_pos[i] = b.uvw; continue }
         let c = mesh.cells[b.cell.to_u64()]
         let w = fcmgrid_shape_weights(b.uvw)
         let x0 = node_pos[c.corners[0].to_u64()]
