@@ -15,7 +15,7 @@ const NAMES = [
 ]
 const IDX = Object.fromEntries(NAMES.map((name, i) => [name, i]))
 
-function buildGlb({contacts, leftFootX, flipLeftHand = false, fps = 30}) {
+function buildGlb({contacts, leftFootX, flipLeftHand = false, fps = 30, spec, extraTris = []}) {
   const N = leftFootX.length
   const chunks = []
   const bufferViews = []
@@ -43,19 +43,39 @@ function buildGlb({contacts, leftFootX, flipLeftHand = false, fps = 30}) {
     return index
   }
 
-  // Three triangles (9 vertices): left sole at y=0, right sole at y=0, and Box spanning 0.2^3.
-  const positions = new Float32Array([
+  // Three base triangles (9 vertices): left sole at y=0, right sole at y=0, and Box spanning 0.2^3.
+  const posList = [
     0, 0, 0,  0.02, 0, 0,  0, 0, 0.02,
     0, 0, 0,  0.02, 0, 0,  0, 0, 0.02,
     -0.1, -0.1, -0.1,  0.1, 0.1, 0.1,  0.1, -0.1, -0.1,
-  ])
-  const joints = new Uint8Array([
+  ]
+  const jointList = [
     IDX.LeftFoot, 0, 0, 0,  IDX.LeftFoot, 0, 0, 0,  IDX.LeftFoot, 0, 0, 0,
     IDX.RightFoot, 0, 0, 0, IDX.RightFoot, 0, 0, 0, IDX.RightFoot, 0, 0, 0,
     IDX.Box, 0, 0, 0,       IDX.Box, 0, 0, 0,       IDX.Box, 0, 0, 0,
-  ])
-  const weights = new Float32Array(9 * 4)
-  for (let i = 0; i < 9; i++) weights[i * 4] = 1
+  ]
+  const weightList = []
+  for (let i = 0; i < 9; i++) weightList.push(1, 0, 0, 0)
+  for (const tri of extraTris) {
+    posList.push(0, tri.y, 0,  0.02, tri.y, 0,  0, tri.y, 0.02)
+    for (let k = 0; k < 3; k++) {
+      jointList.push(...tri.joints)
+      weightList.push(...tri.weights)
+    }
+  }
+  const vertCount = posList.length / 3
+  const positions = new Float32Array(posList)
+  const joints = new Uint8Array(jointList)
+  const weights = new Float32Array(weightList)
+  const pMin = [Infinity, Infinity, Infinity]
+  const pMax = [-Infinity, -Infinity, -Infinity]
+  for (let i = 0; i < vertCount; i++) {
+    for (let c = 0; c < 3; c++) {
+      const v = positions[i * 3 + c]
+      if (v < pMin[c]) pMin[c] = v
+      if (v > pMax[c]) pMax[c] = v
+    }
+  }
 
   const ibm = new Float32Array(NAMES.length * 16)
   for (let i = 0; i < NAMES.length; i++) {
@@ -65,13 +85,13 @@ function buildGlb({contacts, leftFootX, flipLeftHand = false, fps = 30}) {
     ibm[i * 16 + 15] = 1
   }
 
-  const posAcc = pushAccessor(positions, 5126, 9, 'VEC3', {
+  const posAcc = pushAccessor(positions, 5126, vertCount, 'VEC3', {
     target: 34962,
-    min: [-0.1, -0.1, -0.1],
-    max: [0.1, 0.1, 0.1],
+    min: pMin,
+    max: pMax,
   })
-  const jointAcc = pushAccessor(joints, 5121, 9, 'VEC4', {target: 34962})
-  const weightAcc = pushAccessor(weights, 5126, 9, 'VEC4', {target: 34962})
+  const jointAcc = pushAccessor(joints, 5121, vertCount, 'VEC4', {target: 34962})
+  const weightAcc = pushAccessor(weights, 5126, vertCount, 'VEC4', {target: 34962})
   const ibmAcc = pushAccessor(ibm, 5126, NAMES.length, 'MAT4')
 
   const times = new Float32Array(N)
@@ -134,7 +154,7 @@ function buildGlb({contacts, leftFootX, flipLeftHand = false, fps = 30}) {
       channels,
       extras: {
         fps,
-        spec: {name: 'carry', scale: 1, box_size: [0.2, 0.2, 0.2], distance: 0},
+        spec: spec ?? {name: 'carry', scale: 1, box_size: [0.2, 0.2, 0.2], distance: 0},
         contacts,
       },
     }],
@@ -268,6 +288,118 @@ test('checks halfway grip samples across adjacent split grip intervals', () => {
     assert.equal(split.status, 1)
     assert.deepEqual(split.codes, ['grip_half'])
     assert.equal(split.clip.metrics.grip_half_m, canonical.clip.metrics.grip_half_m)
+  } finally {
+    fs.rmSync(dir, {recursive: true, force: true})
+  }
+})
+
+function writeDirectMotion(file, leftFootX, flags, fps = 30) {
+  const lines = [`motion1 ${leftFootX.length} ${fps} ${NAMES.length}`]
+  for (let f = 0; f < leftFootX.length; f++) {
+    const row = [flags[f]]
+    for (const name of NAMES) {
+      if (name === 'LeftFoot') row.push(leftFootX[f], 0, 0)
+      else if (name === 'LeftHand') row.push(0.095, 0.1, -0.086)
+      else if (name === 'RightHand') row.push(-0.095, 0.1, -0.086)
+      else if (name === 'Box') row.push(0, 0.1, 0)
+      else row.push(0, 0, 0)
+    }
+    lines.push(row.join(' '))
+  }
+  fs.writeFileSync(file, lines.join('\n') + '\n')
+}
+
+function runDirectVerify(dir, name, {contacts, flags, extraTris = [], skin, args = []}) {
+  const leftFootX = flags.map(() => 0)
+  const file = path.join(dir, name + '.glb')
+  const spec = skin ? {mode: 'direct', skin} : {mode: 'direct'}
+  fs.writeFileSync(file, buildGlb({contacts, leftFootX, spec, extraTris}))
+  writeDirectMotion(path.join(dir, name + '.motion'), leftFootX, flags)
+  let stdout
+  let status = 0
+  try {
+    stdout = execFileSync(process.execPath, [VERIFY, ...args, file], {encoding: 'utf8'})
+  } catch (err) {
+    status = err.status
+    stdout = err.stdout
+  }
+  const report = JSON.parse(stdout)
+  const asset = report.assets[0]
+  assert.equal(asset.validator.errors, 0, JSON.stringify(asset.validator.messages))
+  return {status, asset, clip: asset.clips[0], codes: asset.failures.map((f) => f.code)}
+}
+
+test('direct verify checks blended and non-zero-slot planted sole vertices', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bs-verify-direct-'))
+  try {
+    const contacts = {left: [[0, 3]]}
+    const flags = [1, 1, 1]
+
+    // Clear controls at y = 0 pass with sole_gap_m = 0.
+    const rigidClear = runDirectVerify(dir, 'rigid_clear', {contacts, flags})
+    assert.equal(rigidClear.status, 0, JSON.stringify(rigidClear.asset.failures))
+    assert.equal(rigidClear.clip.sole_gap_m, 0)
+
+    const mixedClear = runDirectVerify(dir, 'mixed_clear', {
+      contacts, flags,
+      extraTris: [{y: 0, joints: [IDX.LeftFoot, IDX.LeftToeBase, 0, 0], weights: [0.98, 0.02, 0, 0]}],
+    })
+    assert.equal(mixedClear.status, 0, JSON.stringify(mixedClear.asset.failures))
+    assert.equal(mixedClear.clip.sole_gap_m, 0)
+
+    // Below-floor (-60 mm) rigid, blended Foot+ToeBase, and non-zero-slot foot vertices all reject.
+    const sunkCases = [
+      ['rigid_sunk', {y: -0.06, joints: [IDX.LeftFoot, 0, 0, 0], weights: [1, 0, 0, 0]}],
+      ['blended_98_2', {y: -0.06, joints: [IDX.LeftFoot, IDX.LeftToeBase, 0, 0], weights: [0.98, 0.02, 0, 0]}],
+      ['blended_slot1', {y: -0.06, joints: [IDX.LeftToeBase, IDX.LeftFoot, 0, 0], weights: [0.02, 0.98, 0, 0]}],
+      ['foot_slot2', {y: -0.06, joints: [0, 0, IDX.LeftFoot, 0], weights: [0, 0, 1, 0]}],
+      ['foot_slot3_leg', {y: -0.06, joints: [IDX.LeftLeg, 0, 0, IDX.LeftFoot], weights: [0.2, 0, 0, 0.8]}],
+    ]
+    for (const [label, tri] of sunkCases) {
+      const res = runDirectVerify(dir, label, {contacts, flags, extraTris: [tri]})
+      assert.equal(res.status, 1, `${label} should reject`)
+      assert.deepEqual(res.codes, ['direct'], label)
+      const match = res.asset.failures[0].message.match(/sole gap ([0-9.eE+-]+) m/)
+      assert.ok(match, `${label}: ${res.asset.failures[0].message}`)
+      assert.ok(Math.abs(Number(match[1]) - 0.06) < 1e-5, `${label}: ${match[1]}`)
+
+      const loose = runDirectVerify(dir, label + '_loose', {
+        contacts, flags, extraTris: [tri], args: ['--tol', '0.1'],
+      })
+      assert.equal(loose.status, 0, label)
+      assert.equal(loose.clip.sole_gap_m, 0.06, label)
+    }
+
+    // Shin-dominant (70% LeftLeg + 30% LeftFoot) vertex is not pulled into the planted sole.
+    const shin = runDirectVerify(dir, 'shin_dominant', {
+      contacts, flags,
+      extraTris: [{y: -0.06, joints: [IDX.LeftLeg, IDX.LeftFoot, 0, 0], weights: [0.7, 0.3, 0, 0]}],
+    })
+    assert.equal(shin.status, 0, JSON.stringify(shin.asset.failures))
+    assert.equal(shin.clip.sole_gap_m, 0)
+
+    // Toe-pad support includes blended toe-dominant vertices in non-zero slots,
+    // while a rigid boot without toe skin still passes without a toe_gap_m metric.
+    const padSunk = runDirectVerify(dir, 'pad_sunk', {
+      contacts: {left_pad: [[0, 3]]},
+      flags: [0, 0, 0],
+      skin: 'mannequin',
+      extraTris: [
+        {y: 0, joints: [IDX.LeftToeBase, 0, 0, 0], weights: [1, 0, 0, 0]},
+        {y: -0.06, joints: [IDX.LeftFoot, IDX.LeftToeBase, 0, 0], weights: [0.2, 0.8, 0, 0]},
+      ],
+    })
+    assert.equal(padSunk.status, 1)
+    assert.deepEqual(padSunk.codes, ['direct'])
+    const padMatch = padSunk.asset.failures[0].message.match(/toe gap ([0-9.eE+-]+) m/)
+    assert.ok(padMatch && Math.abs(Number(padMatch[1]) - 0.06) < 1e-5, padSunk.asset.failures[0].message)
+
+    const rigidBootPad = runDirectVerify(dir, 'rigid_boot_pad', {
+      contacts: {left_pad: [[0, 3]]},
+      flags: [0, 0, 0],
+    })
+    assert.equal(rigidBootPad.status, 0, JSON.stringify(rigidBootPad.asset.failures))
+    assert.equal(rigidBootPad.clip.toe_gap_m, undefined)
   } finally {
     fs.rmSync(dir, {recursive: true, force: true})
   }

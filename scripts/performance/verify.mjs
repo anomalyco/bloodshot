@@ -82,6 +82,25 @@ function jsonChunk(bytes) {
   throw new Error('GLB has no JSON chunk')
 }
 
+// Normalized share of a vertex's skinning weight assigned to `names` across all
+// influence slots (not only slot 0), matching the directed verifier's > 0.5 rule.
+function boneSetWeight(mesh, index, names) {
+  const {skinIndex, skinWeight} = mesh.geometry.attributes
+  if (!skinIndex || !skinWeight) return 0
+  const bones = mesh.skeleton.bones
+  const slots = Math.min(skinIndex.itemSize, skinWeight.itemSize)
+  let matched = 0
+  let total = 0
+  for (let k = 0; k < slots; k++) {
+    const w = skinWeight.getComponent(index, k)
+    if (!(w > 0)) continue
+    total += w
+    const bone = bones[skinIndex.getComponent(index, k)]
+    if (bone && names.has(bone.name)) matched += w
+  }
+  return total > 0 ? matched / total : 0
+}
+
 // A direct capture need not have any contacts. When it does, compare the
 // decoded plant intervals to the native mask and sample through each lock.
 function plantProbe(meshes, nodes, extras, count) {
@@ -103,12 +122,13 @@ function plantProbe(meshes, nodes, extras, count) {
       }
     }
     if (!contacts[side]?.length) continue
+    const target = bit < 2 ? FOOT[side] : new Set([joints[bit]])
     const vertices = []
     for (const mesh of meshes) {
-      const bone = mesh.skeleton.bones.indexOf(foot)
-      const {skinIndex,skinWeight} = mesh.geometry.attributes
-      for(let i=0;i<skinIndex.count;i++){
-        if (skinIndex.getX(i)===bone && skinWeight.getX(i)>.99) vertices.push([mesh,i])
+      const {skinIndex} = mesh.geometry.attributes
+      if (!skinIndex) continue
+      for (let i = 0; i < skinIndex.count; i++) {
+        if (boneSetWeight(mesh, i, target) > 0.5) vertices.push([mesh, i])
       }
     }
     // The built-in rigid boot has a toe node but no separate pad skin.
