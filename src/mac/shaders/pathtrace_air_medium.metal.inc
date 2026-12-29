@@ -170,37 +170,51 @@ inline float air_height_mean(float k,float y0,float y1) {
     if (y0<0.f) return s+(1.f-s)*air_exp_above_mean(k,0.f,y1);
     return s*air_exp_above_mean(k,y0,0.f)+(1.f-s);
 }
-float air_segment_ext(constant Camera &cam,constant TraceExtra &extra,float3 p,float3 d,float length,uint2 seed,uint taps) {
-    if (extra.air0.z==0.f && extra.air1.x==0.f && extra.air1.y==0.f)
-        return air_segment(cam,p,d,length,seed,taps);
+// Strictly bounded [0, 1] stratified transmittance for the 1-sample-per-texel
+// post-denoise scatter_air pass (where unbiased comb_transmission BK roulette
+// cannot be averaged across spp and would emit negative or >1 16x16 tiles) and
+// for extended Air3D modes. Multi-spp transport and measure_transport keep air_segment.
+float air_segment_bounded(constant Camera &cam,constant TraceExtra &extra,float3 p,float3 d,float length,uint2 seed,uint taps) {
     if (cam.aerosol.w>0) {
         float2 interval=air_chord(cam,p,d,length);
         p+=d*interval.x;
         length=interval.y-interval.x;
     }
-    if (length<=0) return 1;
+    if (!(length>0.f)) return 1.f;
     float tau=(cam.air.x+cam.air.y)*length;
-    if (tau<=0) return 1;
+    if (!(tau>0.f)) return 1.f;
+    tau=min(tau,1e12f);
     if (!cam.dust.y && !(cam.aerosol.w>0 && cam.extent.w>0)) {
         if (extra.air0.z>0.f)
             tau*=air_height_mean(extra.air0.z,p.y-extra.air0.w,p.y+d.y*length-extra.air0.w);
-        return exp(-max(0.f,tau));
+        return tau>88.f ? 0.f : exp(-max(0.f,tau));
     }
     uint M=max(taps,8u);
     float u=extra.air1.y>0.f ? 0.5f : uniform01(seed.x);
     float sum=0.f;
     [[unroll(1)]] for (uint i=0;i<M;++i)
         sum+=air_density_ext(cam,extra,p+d*(length*((float(i)+u)/float(M))));
-    return exp(-max(0.f,tau*(sum/float(M))));
+    if (!(sum>0.f)) return 1.f;
+    float od=tau*(sum/float(M));
+    return od>88.f ? 0.f : exp(-max(0.f,od));
+}
+float air_segment_ext(constant Camera &cam,constant TraceExtra &extra,float3 p,float3 d,float length,uint2 seed,uint taps) {
+    if (extra.air0.z==0.f && extra.air1.x==0.f && extra.air1.y==0.f)
+        return air_segment(cam,p,d,length,seed,taps);
+    return air_segment_bounded(cam,extra,p,d,length,seed,taps);
+}
+float air_transmittance_bounded(constant Camera &cam,constant TraceExtra &extra,float3 p,float3 d,float length,uint2 seed) {
+    if (!has_volumetrics || cam.air.x+cam.air.y==0) return 1.f;
+    float dist=min(length,cam.air.w);
+    float tau=dist*(cam.air.x+cam.air.y);
+    uint taps=uint(clamp(ceil(min(dist*cam.dust.z,22*tau*max(cam.dust.y,cam.extent.w))),2.f,8.f));
+    return air_segment_bounded(cam,extra,p,d,dist,seed,taps);
 }
 float air_transmittance_ext(constant Camera &cam,constant TraceExtra &extra,float3 p,float3 d,float length,uint2 seed) {
     if (!has_volumetrics || cam.air.x+cam.air.y==0) return 1;
     if (extra.air0.z==0.f && extra.air1.x==0.f && extra.air1.y==0.f)
         return transmittance(cam,p,d,length,seed);
-    float dist=min(length,cam.air.w);
-    float tau=dist*(cam.air.x+cam.air.y);
-    uint taps=uint(clamp(ceil(min(dist*cam.dust.z,22*tau*max(cam.dust.y,cam.extent.w))),2.f,8.f));
-    return air_segment_ext(cam,extra,p,d,dist,seed,taps);
+    return air_transmittance_bounded(cam,extra,p,d,length,seed);
 }
 // Backtrace a folded sheet in the local frame of a puff. Each planar
 // shear and each radius-dependent rotation has unit Jacobian. The three

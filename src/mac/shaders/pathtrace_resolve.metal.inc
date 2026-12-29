@@ -307,6 +307,15 @@ kernel void atrous(texture2d<half,access::read> src [[texture(0)]],
     }
 }
 
+// Bit-level finiteness stays intact under MTLMathModeFast (unlike isfinite()).
+// Zero all three channels on any NaN lane so a single bad channel cannot shift hue.
+inline bool air_fin1(float v) { return (as_type<uint>(v)&0x7fffffffu)<0x7f800000u; }
+inline float3 air_pos3(float3 v) {
+    uint3 b=as_type<uint3>(v);
+    if (any((b&0x7fffffffu)>0x7f800000u)) return float3(0.f);
+    return select(select(clamp(v,0.f,65000.f),float3(65000.f),b==0x7f800000u),float3(0.f),b>=0x80000000u);
+}
+
 // Cross-bilateral upsample. Air belongs in front of (and only up to)
 // the first interface. Never interpolate a long shaft through a foreground edge.
 kernel void composite_air(texture2d<half,access::read> src [[texture(0)]],
@@ -317,8 +326,10 @@ kernel void composite_air(texture2d<half,access::read> src [[texture(0)]],
                           texture2d<half,access::read_write> sky [[texture(5)]],
                           texture2d<half,access::read_write> transmission [[texture(6)]],
                           uint2 p [[thread_position_in_grid]]) {
+    if (p.x>=dst.get_width() || p.y>=dst.get_height()) return;
     int2 end=int2(fog.get_width()-1,fog.get_height()-1);
     float z=float(geo.read(p).w);
+    if (!air_fin1(z) || z<0.f) z=0.f;
     float invZ=1.f/max(.001f,.033f*z);
     float4 sum=0;
     float norm=0;
@@ -326,17 +337,22 @@ kernel void composite_air(texture2d<half,access::read> src [[texture(0)]],
     for (int x=-2;x<=2;++x) {
         uint2 q=uint2(clamp(int2(p/2u)+int2(x,y),int2(0),end));
         float depth=float(geo.read(2*q).w);
+        float4 s=float4(fog.read(q));
+        if (!air_fin1(depth) || !all((as_type<uint4>(s)&0x7fffffffu)<0x7f800000u)) continue;
         float2 d=float2(q)-.5f*float2(p);
         float w=exp2(-.34f*dot(d,d)-min(20.f,abs(z-depth)*invZ));
-        sum+=w*float4(fog.read(q));
+        sum+=w*s;
         norm+=w;
     }
-    float4 air=sum/norm;
-    if (!is_null_texture(volume)) volume.write(half4(half3(min(air.rgb+air.w*float3(volume.read(p).rgb),65000.f)),1),p);
-    if (!is_null_texture(sky)) sky.write(half4(half3(air.w*float3(sky.read(p).rgb)),1),p);
-    if (!is_null_texture(transmission)) transmission.write(half4(half3(air.w*float3(transmission.read(p).rgb)),1),p);
+    float4 air=norm>0.f ? sum/norm : float4(0.f,0.f,0.f,1.f);
+    air=float4(air_pos3(air.rgb),air_fin1(air.w) ? clamp(air.w,0.f,1.f) : 1.f);
+    if (!is_null_texture(volume)) volume.write(half4(half3(air_pos3(air.rgb+air.w*air_pos3(float3(volume.read(p).rgb)))),1),p);
+    if (!is_null_texture(sky)) sky.write(half4(half3(air_pos3(air.w*air_pos3(float3(sky.read(p).rgb)))),1),p);
+    if (!is_null_texture(transmission)) transmission.write(half4(half3(air_pos3(air.w*air_pos3(float3(transmission.read(p).rgb)))),1),p);
     float4 plate=float4(src.read(p));
-    dst.write(half4(min(float4(air.rgb+air.w*plate.rgb,plate.w),65000.f)),p);
+    float3 lit=air_pos3(air.rgb+air.w*air_pos3(plate.rgb));
+    float alpha=air_fin1(plate.w) ? clamp(plate.w,0.f,65000.f) : 0.f;
+    dst.write(half4(half3(lit),half(alpha)),p);
 }
 
 // Separable joint bilateral. Depth prevents a bright distant shaft leaking
@@ -346,17 +362,22 @@ kernel void soften_air(texture2d<half,access::read> src [[texture(0)]],
                        texture2d<half,access::read> geo [[texture(1)]],
                        texture2d<half,access::write> dst [[texture(2)]],
                        constant int2 &axis [[buffer(0)]],uint2 p [[thread_position_in_grid]]) {
+    if (p.x>=dst.get_width() || p.y>=dst.get_height()) return;
     int2 end=int2(src.get_width()-1,src.get_height()-1);
     float z=float(geo.read(2*p).w), tr=float(src.read(p).w);
+    if (!air_fin1(z) || z<0.f) z=0.f;
+    if (!air_fin1(tr)) tr=1.f;
     float4 sum=0;
     float norm=0;
     for (int i=-6;i<=6;++i) {
         uint2 q=uint2(clamp(int2(p)+i*axis,int2(0),end));
         float depth=float(geo.read(2*q).w);
         float4 s=float4(src.read(q));
+        if (!air_fin1(depth) || !all((as_type<uint4>(s)&0x7fffffffu)<0x7f800000u)) continue;
         float w=exp2(-.076f*i*i-min(32.f,abs(depth-z)/max(.0001f,.042f*z)+25*sq(s.w-tr)));
         sum+=w*s;
         norm+=w;
     }
-    dst.write(half4(sum/norm),p);
+    float4 out=norm>0.f ? sum/norm : float4(0.f,0.f,0.f,1.f);
+    dst.write(half4(half3(air_pos3(out.rgb)),half(air_fin1(out.w) ? clamp(out.w,0.f,1.f) : 1.f)),p);
 }

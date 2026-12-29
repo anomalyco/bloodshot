@@ -21,7 +21,7 @@ inline bool clip_lamp_cone(device const Object &lamp,float3 eye,float3 dir,threa
         if (hd>0.f) t0=max(t0,tc);
         else t1=min(t1,tc);
     }
-    if (t1<=t0) return false;
+    if (!finite1(t0) || !finite1(t1) || !(t1>t0)) return false;
     if (c>0.f) {
         float sO=sqrt(max(1e-8f,1.f-c*c));
         float3 apex=lamp.origin.xyz-axis*((isSpot ? rAp*c : rPt)/sO);
@@ -52,7 +52,7 @@ inline bool clip_lamp_cone(device const Object &lamp,float3 eye,float3 dir,threa
         }
         t1=t0+sHi;
         t0=t0+sLo;
-        if (t1<=t0) return false;
+        if (!finite1(t0) || !finite1(t1) || !(t1>t0)) return false;
     }
     return true;
 }
@@ -66,20 +66,27 @@ kernel void scatter_air(Tree tree [[buffer(0)]],device const Vertex *vertices [[
                         constant TraceExtra &extra [[buffer(13)]],
                         constant float4 &localLight [[buffer(15)]],uint2 p [[thread_position_in_grid]]) {
     p+=originPx;
+    if (p.x>=fog.get_width() || p.y>=fog.get_height()) return;
     Lens lens=lens_at(cam,.5f);
     float2 size=float2(geometry.get_width(),geometry.get_height());
     float3 dir=normalize(film_axis(lens,2*float2(p)+.5f,size));
     float depth=float(geometry.read(2*p).w);
-    float reach=min(cam.air.w,depth/dot(dir,lens.fwd));
+    float cosFwd=dot(dir,lens.fwd);
+    float reach=0.f;
+    if (finite1(cosFwd) && cosFwd>1e-6f) {
+        if (as_type<uint>(depth)==0x7f800000u) reach=cam.air.w;
+        else if (finite1(depth) && depth>0.f) reach=min(cam.air.w,depth/cosFwd);
+    }
     float2 interval=cam.aerosol.w>0 ? air_chord(cam,lens.eye,dir,reach) : float2(0,reach);
     float enter=interval.x, stop=interval.y;
-    if (stop<=enter) { fog.write(half4(0,0,0,1),p); return; }
+    if (!finite1(enter) || !finite1(stop) || !(stop>enter)) { fog.write(half4(0,0,0,1),p); return; }
     uint tick=uint(cam.temporal.x);
     uint seed=hash32(p.x+p.y*fog.get_width()+tick*0x9e3779b9u);
     float shift=(float(fast_key(mask,p,tick).x)+.5f)/256.f;
     uint n=uint(cam.dust.x);
     uint stratum=hash32((p.x>>3)+65537u*(p.y>>3)+tick*0x713937u);
-    float transmission=air_segment_ext(cam,extra,lens.eye,dir,stop,uint2(seed,stratum)^0xb74de39bu,8);
+    float transmission=air_segment_bounded(cam,extra,lens.eye,dir,stop,uint2(seed,stratum)^0xb74de39bu,8);
+    transmission=finite1(transmission) ? clamp(transmission,0.f,1.f) : 1.f;
     float3 sum=0;
     for (uint j=0;j<uint(cam.limits.y) && cam.air.x>0;++j) {
         device const Object &lamp=objects[j];
@@ -102,7 +109,8 @@ kernel void scatter_air(Tree tree [[buffer(0)]],device const Vertex *vertices [[
             if (angular) {
                 float a=tan(clamp(start+u*span,-1.57079f,1.57079f));
                 t=clamp(centre+D*a,t0,t1);
-                jac=span*D*(1+a*a);
+                float ac=(t-centre)/D;
+                jac=span*D*(1.f+ac*ac);
             }
             float3 pos=lens.eye+dir*t;
             float2 xy=fract(base+float(i)*float2(.754877666f,.569840296f));
@@ -140,19 +148,29 @@ kernel void scatter_air(Tree tree [[buffer(0)]],device const Vertex *vertices [[
                 flux*=mist_transmittance(objects,localLight.zw,ray(lens.eye,dir,0.f,t),t,.5f,uniform01(streams.x^0x51a7u));
                 if (peak(flux)<=0) continue;
             }
-            float eye=air_segment_ext(cam,extra,lens.eye,dir,t,streams,8);
+            float eye=air_segment_bounded(cam,extra,lens.eye,dir,t,streams,8);
             float mass=cam.air.x*air_density_ext(cam,extra,pos)*eye*jac/n;
             float mu=dot(l,dir);
             float ph=phase_hg(mu,cam.air.z);
             if (extra.air0.y>0.f) ph=mix(ph,phase_hg(mu,extra.air0.x),extra.air0.y);
-            float through=air_transmittance_ext(cam,extra,pos,l,dist,streams^0x36184du);
+            float through=air_transmittance_bounded(cam,extra,pos,l,dist,streams^0x36184du);
             float3 contrib=mass*ph*lamp.lamp.x*flux*through;
+            // Bit-level guard stays intact under MTLMathModeFast; drop the whole RGB
+            // stratum on any non-finite lane so a single bad channel cannot tint the pixel.
+            if (!all((as_type<uint3>(contrib)&0x7fffffffu)<0x7f800000u)) continue;
+            contrib=max(contrib,float3(0.f));
             if (extra.air1.y>0.f) {
-                float pk=peak(contrib)*float(n);
-                if (pk>extra.air1.y) contrib*=extra.air1.y/pk;
+                float cap=extra.air1.y/float(n);
+                float pk=peak(contrib);
+                if (pk>cap) contrib*=cap/pk;
             }
             sum+=contrib;
         }
     }
-    fog.write(half4(clamp(float4(sum*cam.quality.w,transmission),-65000.f,65000.f)),p);
+    float3 outRgb=sum*cam.quality.w;
+    uint3 ob=as_type<uint3>(outRgb);
+    bool anyNan=any((ob&0x7fffffffu)>0x7f800000u);
+    outRgb=anyNan ? float3(0.f)
+        : select(select(clamp(outRgb,0.f,65000.f),float3(65000.f),ob==0x7f800000u),float3(0.f),ob>=0x80000000u);
+    fog.write(half4(half3(outRgb),half(transmission)),p);
 }

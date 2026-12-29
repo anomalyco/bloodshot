@@ -1,0 +1,360 @@
+/// Hermetic MetalRT regression tests ensuring `Air3D` single scattering and
+/// compositing stay finite, non-negative, and free of saturated-channel
+/// outliers on a low-radiance neutral dark backdrop with grazing `Spot3D`
+/// lighting, moving camera, and a dynamically displaced dielectric pool.
+namespace bloodshot
+
+@derive(Copy)
+priv struct PoolWaveSource {
+    nx: u64
+    ny: u64
+    width: f32
+    depth: f32
+    amp: f32
+}
+
+impl PatchSource for PoolWaveSource {
+    fn sample_vertex(src: PoolWaveSource, i: u64, t_ns: u64) -> PatchVertex {
+        let ix = i % src.nx
+        let iy = i / src.nx
+        let u = ix.to_f32() / (src.nx - 1).to_f32()
+        let v = iy.to_f32() / (src.ny - 1).to_f32()
+        let t = t_ns.to_f64().to_f32() / NS_PER_S.to_f64().to_f32()
+        let x = (u - 0.5) * src.width
+        let z = (v - 0.5) * src.depth
+        let p0 = x * 2.7 + z * 1.3 + t * 4.1
+        let p1 = x * -1.9 + z * 3.1 - t * 2.9
+        let y = src.amp * (std.f32.sin(p0) + 0.5 * std.f32.cos(p1))
+        let dy_dx = src.amp * (2.7 * std.f32.cos(p0) + 0.95 * std.f32.sin(p1))
+        let dy_dz = src.amp * (1.3 * std.f32.cos(p0) - 1.55 * std.f32.sin(p1))
+        PatchVertex { point: v3(x, y, z), normal: v3(-dy_dx, 1.0, -dy_dz).unit() }
+    }
+}
+
+priv fn build_pool_grid(nx: u64, ny: u64, width: f32, depth: f32) -> Mesh3D {
+    let m = Mesh3D {}
+    for iy in 0..ny {
+        let v = iy.to_f32() / (ny - 1).to_f32()
+        let z = (v - 0.5) * depth
+        for ix in 0..nx {
+            let u = ix.to_f32() / (nx - 1).to_f32()
+            m.vertex(v3((u - 0.5) * width, 0.0, z), v3(0.0, 1.0, 0.0), u, v)
+        }
+    }
+    for iy in 0..(ny - 1) {
+        let row = iy * nx
+        for ix in 0..(nx - 1) {
+            let a = row + ix
+            let c = a + nx
+            m.triangle(a, c, c + 1)
+            m.triangle(a, c + 1, a + 1)
+        }
+    }
+    move m
+}
+
+@derive(Copy)
+priv struct OutlierReport {
+    nans: u64 = 0
+    infs: u64 = 0
+    negs: u64 = 0
+    min_v: f32 = 0.0
+    max_v: f32 = 0.0
+    max_gr: f32 = 0.0
+    max_green: f32 = 0.0
+    max_abs_gr: f32 = 0.0
+    max_abs_br: f32 = 0.0
+}
+
+priv fn record_channel(mut st: OutlierReport, v: f32) {
+    let bits = std.f32.to_bits(v) & 0x7fff_ffffu32
+    if bits > 0x7f80_0000u32 { st.nans += 1; return }
+    if bits == 0x7f80_0000u32 { st.infs += 1; return }
+    if v < 0.0 { st.negs += 1 }
+    if v < st.min_v { st.min_v = v }
+    if v > st.max_v { st.max_v = v }
+}
+
+priv fn record_chroma(mut st: OutlierReport, r: f32, g: f32, b: f32) {
+    let gr = g - r
+    let gn = std.f32.min(gr, g - b)
+    let agr = std.f32.abs(gr)
+    let abr = std.f32.abs(b - r)
+    if gr > st.max_gr { st.max_gr = gr }
+    if gn > st.max_green { st.max_green = gn }
+    if agr > st.max_abs_gr { st.max_abs_gr = agr }
+    if abr > st.max_abs_br { st.max_abs_br = abr }
+}
+
+priv fn scan_linear_outliers(px: [f32]) -> OutlierReport {
+    let st = OutlierReport { min_v: 1.0e30, max_v: -1.0e30 }
+    let count = px.len() / 4
+    for i in 0..count {
+        let o = i * 4
+        let r = px[o]
+        let g = px[o + 1]
+        let b = px[o + 2]
+        record_channel(mut st, r)
+        record_channel(mut st, g)
+        record_channel(mut st, b)
+        record_channel(mut st, px[o + 3])
+        if std.f32.is_finite(r) && std.f32.is_finite(g) && std.f32.is_finite(b) {
+            record_chroma(mut st, r, g, b)
+        }
+    }
+    st
+}
+
+priv fn read_u16_unit(raw: [u8], o: u64) -> f32 {
+    (raw[o].to_u32() | (raw[o + 1].to_u32() << 8)).to_f32() / 65535.0
+}
+
+priv fn scan_rgba16_outliers(raw: [u8]) -> OutlierReport {
+    let st = OutlierReport { min_v: 1.0, max_v: 0.0 }
+    let count = raw.len() / 8
+    for i in 0..count {
+        let o = i * 8
+        let r = read_u16_unit(raw, o)
+        let g = read_u16_unit(raw, o + 2)
+        let b = read_u16_unit(raw, o + 4)
+        if r < st.min_v { st.min_v = r }
+        if g > st.max_v { st.max_v = g }
+        record_chroma(mut st, r, g, b)
+    }
+    st
+}
+
+priv fn populate_haze_pool(
+    mut s: Scene3D, panel: MeshId, pool: DynamicMesh3D, src: PoolWaveSource,
+    frame: u64, q: Trace3D, spot_rad: f32,
+) {
+    let t = frame.to_f32() / 24.0
+    let c0 = Camera3D {
+        eye: v3(-0.6 + t * 0.8, 1.4, 5.2 - t * 0.4),
+        target: v3(0.0, 0.25, 0.0), fov_y_deg: 42.0, focus_distance: 5.2,
+    }
+    let c1 = Camera3D {
+        eye: v3(c0.eye.x + 0.08, c0.eye.y + 0.02, c0.eye.z - 0.04),
+        target: v3(0.03, 0.25, 0.0), fov_y_deg: 42.0, focus_distance: 5.2,
+    }
+    s.begin_shutter(c0, c1, q)
+    let cyc = Material3D { albedo: v3(0.02, 0.02, 0.02), roughness: 0.85, base_ior: 1.4 }
+    s.instance(panel, Transform3D.at(v3(0.0, 3.0, -4.5)).scaled(20.0, 12.0, 1.0), cyc.clone())
+    s.instance(panel, Transform3D {
+        x: v3(20.0, 0.0, 0.0), y: v3(0.0, 0.0, -20.0), z: v3(0.0, 1.0, 0.0),
+        origin: v3(0.0, -0.45, 0.0),
+    }, cyc.clone())
+    s.instance(panel, Transform3D {
+        x: v3(0.0, 0.0, 20.0), y: v3(0.0, 12.0, 0.0), z: v3(1.0, 0.0, 0.0),
+        origin: v3(-7.0, 3.0, 0.0),
+    }, cyc)
+    let water = Material3D { albedo: v3(1.0, 1.0, 1.0), roughness: 0.02, ior: 1.333, transmission: 1.0 }
+    let t0 = frame * (NS_PER_S / 24)
+    if pool.two_pose {
+        s.dynamic_shutter_instance(pool, src, DynamicShutterSpec { open_ns: t0, close_ns: t0 + NS_PER_S / 48 }, water)
+    } else {
+        s.dynamic_instance(pool, src, t0, Transform3D {}, water)
+    }
+    s.spot(panel, Spot3D {
+        center: v3(-2.6, 2.8, -1.2), aim: v3(0.2, 0.0, 0.1),
+        width: 0.25, height: 0.25,
+        radiance: v3(spot_rad, spot_rad, spot_rad),
+        inner_deg: 10.0, outer_deg: 24.0, scatter: 1.0,
+    })
+}
+
+priv struct HazeBackdropRig {
+    panel: MeshId
+    pool: Option<DynamicMesh3D>
+    src: PoolWaveSource
+    air: Air3D
+    grade: bloodshot.gpu.CinemaGrade
+    spot_rad: f32
+    two_lights: bool
+}
+
+impl Painter for HazeBackdropRig {
+    fn draw(r: HazeBackdropRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let f = sample.t_ns / (NS_PER_S / 60)
+        let q = Trace3D {
+            sample_key: .Some(f), spp: 4u32, bounces: 2u32,
+            denoise_passes: 4u32, air: r.air.clone(),
+        }
+        match r.pool {
+            .Some(pool) => {
+                populate_haze_pool(mut stage.scene3d, r.panel, pool, r.src, f, q, r.spot_rad)
+            }
+            .None => {
+                let c0 = Camera3D { eye: v3(0.0, 1.2, 5.0), target: v3(0.0, 0.5, 0.0), fov_y_deg: 42.0, focus_distance: 5.0 }
+                let c1 = Camera3D { eye: v3(0.05, 1.2, 4.98), target: v3(0.01, 0.5, 0.0), fov_y_deg: 42.0, focus_distance: 5.0 }
+                stage.scene3d.begin_shutter(c0, c1, q)
+                let cyc = Material3D { albedo: v3(0.02, 0.02, 0.02), roughness: 0.85, base_ior: 1.4 }
+                stage.scene3d.instance(r.panel, Transform3D.at(v3(0.0, 2.0, -5.0)).scaled(24.0, 14.0, 1.0), cyc)
+                let rad0 = if r.two_lights { v3(r.spot_rad, r.spot_rad * 0.7, r.spot_rad * 0.9) }
+                           else { v3(r.spot_rad, r.spot_rad, r.spot_rad) }
+                stage.scene3d.spot(r.panel, Spot3D {
+                    center: v3(-3.8, 3.8, -0.5), aim: v3(0.0, 0.0, 0.0),
+                    width: 0.25, height: 0.25, radiance: rad0,
+                    inner_deg: 12.0, outer_deg: 26.0, scatter: 1.0,
+                })
+                if r.two_lights {
+                    stage.scene3d.spot(r.panel, Spot3D {
+                        center: v3(-3.2, 3.8, -0.5), aim: v3(0.0, 0.0, 0.0),
+                        width: 0.25, height: 0.25,
+                        radiance: v3(r.spot_rad * 0.8, r.spot_rad, r.spot_rad * 0.8),
+                        inner_deg: 12.0, outer_deg: 26.0, scatter: 1.0,
+                    })
+                }
+            }
+        }
+        stage.set_cinema_grade(r.grade)
+    }
+}
+
+priv fn render_rgba16_report(
+    sc: Scene<HazeBackdropRig>, frame: u64,
+    mut sh: CaptureShell, mut eh: EvalHarness, mut lx: PostScratch,
+) -> OutlierReport needs { Host, ui.WindowHost } fails { Error } {
+    let spec = sc.spec
+    let w = 640u32
+    let h = 360u32
+    let n = SubSamples(1u8)
+    let blur = BlurConfig { mode: .Fixed { samples: n }, kernel: .Hann, dither: false }
+    let prev: Option<FrameHash> = .None
+    let _ = render_frame_gpu(sc, FrameRenderSpec { output: spec, frame, n_sub: n, blur }, mut sh, mut eh, mut lx, mut prev)?
+    let raw_len = w.to_u64() * h.to_u64() * 8u64
+    let raw = std.buf.filled<u8>(raw_len, 0u8)
+    let sl = std.buf.slice_mut<u8>(mut raw, 0, raw_len)
+    assert Host.canvas_read_rgba16(mut sl, w, h) == 1u64
+    scan_rgba16_outliers(std.buf.slice<u8>(raw, 0, raw_len))
+}
+
+priv fn assert_clean_linear(tag: str, st: OutlierReport, chroma_cap: f32) needs { std.sys.Stdio } {
+    if st.nans > 0 || st.infs > 0 || st.negs > 0 || st.max_abs_gr > chroma_cap || st.max_abs_br > chroma_cap {
+        std.sys.Stdio.eprintln("air outlier [$tag]: nan=${st.nans} inf=${st.infs} neg=${st.negs} min=${st.min_v} max=${st.max_v} |g-r|=${st.max_abs_gr} |b-r|=${st.max_abs_br}")
+    }
+    assert st.nans == 0 && st.infs == 0 && st.negs == 0
+    assert st.min_v >= 0.0 && st.max_v <= 65000.0
+    assert st.max_abs_gr <= chroma_cap && st.max_abs_br <= chroma_cap
+}
+
+test "bloodshot.gpu: heterogeneous Air3D over moving camera and dynamic dielectric pool stays finite and non-negative" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let oidn = (std.sys.Env.var("BLOODSHOT_DENOISE") ?? "") == "oidn"
+        let chroma_cap = if oidn { 0.05f32 } else { 1.0e-4f32 }
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let pool = g.add_dynamic_mesh(build_pool_grid(24, 24, 5.0, 5.0), false)?
+        let src = PoolWaveSource { nx: 24, ny: 24, width: 5.0, depth: 5.0, amp: 0.08 }
+
+        // Default Air3D (firefly_limit = None, height_falloff = 0, loop_hz = 0) across
+        // equiangular and bilateral modes, including dense heterogeneous and high-g dual-lobe haze.
+        let configs: [Air3D; 5] = [
+            Air3D { sigma_s: 0.8, sigma_a: 0.4, g: 0.9, distance: 30.0, steps: 16u32, variation: 1.0, frequency: 2.5, equiangular: true, bilateral: true },
+            Air3D { sigma_s: 0.8, sigma_a: 0.4, g: 0.9, distance: 30.0, steps: 16u32, variation: 1.0, frequency: 2.5, equiangular: true, bilateral: false },
+            Air3D { sigma_s: 0.8, sigma_a: 0.4, g: 0.9, distance: 30.0, steps: 16u32, variation: 1.0, frequency: 2.5, equiangular: false, bilateral: false },
+            Air3D { sigma_s: 2.5, sigma_a: 1.25, g: 0.9, distance: 30.0, steps: 16u32, variation: 1.0, frequency: 2.5, equiangular: false, bilateral: true },
+            Air3D { sigma_s: 0.35, sigma_a: 0.15, g: 0.96, lobe_g: 0.99, lobe_weight: 0.5, distance: 30.0, steps: 16u32, variation: 1.0, frequency: 3.0, equiangular: true, bilateral: true },
+        ]
+        for ci in 0..5 {
+            let s = Scene3D {}
+            let q = Trace3D {
+                sample_key: .Some(11u64), spp: 8u32, bounces: 3u32,
+                denoise_passes: 4u32, air: configs[ci].clone(),
+            }
+            populate_haze_pool(mut s, panel, pool, src, 1u64, q, 500000.0)
+            let px = trace_size(g, s, 256u32, 144u32)?
+            assert_clean_linear("cfg_${ci}", scan_linear_outliers(px.view_of()), chroma_cap)
+        }
+
+        // Adaptive multi-wave frame + bit-exact replay on the same sample_key.
+        let sa = Scene3D {}
+        let qa = Trace3D {
+            sample_key: .Some(19u64), spp: 32u32, min_spp: 8u32, adaptive_error: 0.02,
+            bounces: 3u32, denoise_passes: 4u32, air: configs[0].clone(),
+        }
+        populate_haze_pool(mut sa, panel, pool, src, 2u64, qa, 500000.0)
+        let pa = trace_size(g, sa, 160u32, 90u32)?
+        assert_clean_linear("adaptive", scan_linear_outliers(pa.view_of()), chroma_cap)
+        if !oidn {
+            let pb = trace_size(g, sa, 160u32, 90u32)?
+            for i in 0..pa.len() { assert pa[i].to_bits() == pb[i].to_bits() }
+        }
+    }
+}
+
+test "bloodshot.gpu: deep 16-bit Air3D suppresses negative-transmittance chroma outliers on dark backdrop" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, ui.WindowHost, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let oidn = (std.sys.Env.var("BLOODSHOT_DENOISE") ?? "") == "oidn"
+        let bank = Geometry3D {}
+        let panel = bank.add(Mesh3D.panel())
+        let pool = bank.add_dynamic_mesh(build_pool_grid(24, 24, 5.0, 5.0), true)?
+        let src = PoolWaveSource { nx: 24, ny: 24, width: 5.0, depth: 5.0, amp: 0.06 }
+        let spec = CanvasSpec {
+            width_px: EvenPx(640u32), height_px: EvenPx(360u32),
+            scale: BackingScale.OneX, shutter_deg: ShutterDeg(180u16),
+            shutter_samples: SubSamples(1u8), deep: true,
+            ..CanvasSpec.hd1080p60()
+        }
+        let sc = Scene<HazeBackdropRig> {
+            title: "AirOutlier16"
+            spec
+            duration_ns: NS_PER_S * 2
+            tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: NS_PER_S * 2 }
+            geometry: move bank
+            rig: HazeBackdropRig {
+                panel, pool: .None, src,
+                air: Air3D {
+                    sigma_s: 0.6, sigma_a: 0.2, g: 0.85, distance: 40.0, steps: 16u32,
+                    variation: 1.0, frequency: 2.0, equiangular: false, bilateral: false,
+                },
+                grade: bloodshot.gpu.CinemaGrade { agx_ocio: true, ca_px: 2.0, ..bloodshot.gpu.CinemaGrade.none() },
+                spot_rad: 5.0e6, two_lights: false,
+            }
+            audio: []
+        }
+        let sh = open_headless_for(sc.spec, sc.title, sc.fonts, sc.images)?
+        defer sh.close()
+        let eh = EvalHarness.new(sc)
+        let lx = PostScratch.new()
+
+        // 1. Off-screen neutral Spot3D (no pool), equiangular=false, bilateral=false, ca_px=2.0:
+        //    negative 16x16 comb_transmission blocks previously drove G - R up to ~0.39 in the upper left.
+        let worst_ca = 0.0f32
+        for f in 0u64..8u64 {
+            let st = render_rgba16_report(sc, f, mut sh, mut eh, mut lx)?
+            if st.max_gr > worst_ca { worst_ca = st.max_gr }
+        }
+        std.sys.Stdio.eprintln("air outlier 16-bit ca_px=2.0 worst g-r=$worst_ca")
+        assert worst_ca < 0.12
+
+        // 2. Two slightly tinted off-screen Spot3Ds, ca_px=0.0, bilateral=true, equiangular=false:
+        //    negative transmittance previously cancelled R/B into a saturated green outlier.
+        sc.rig.two_lights = true
+        sc.rig.air = Air3D {
+            sigma_s: 0.6, sigma_a: 0.2, g: 0.85, distance: 40.0, steps: 16u32,
+            variation: 1.0, frequency: 2.0, equiangular: false, bilateral: true,
+        }
+        sc.rig.grade = bloodshot.gpu.CinemaGrade { agx_ocio: false, ca_px: 0.0, ..bloodshot.gpu.CinemaGrade.none() }
+        let worst_green = 0.0f32
+        for f in 0u64..8u64 {
+            let st = render_rgba16_report(sc, f, mut sh, mut eh, mut lx)?
+            if st.max_green > worst_green { worst_green = st.max_green }
+        }
+        std.sys.Stdio.eprintln("air outlier 16-bit two-light worst min(g-r,g-b)=$worst_green")
+        assert worst_green < 0.03
+
+        // 3. Moving camera + 2-pose dynamic dielectric pool, neutral Spot3D, ca_px=0.0, agx_ocio=true.
+        sc.rig.two_lights = false
+        sc.rig.pool = .Some(pool)
+        sc.rig.spot_rad = 500000.0
+        sc.rig.grade = bloodshot.gpu.CinemaGrade { agx_ocio: true, ca_px: 0.0, ..bloodshot.gpu.CinemaGrade.none() }
+        let neutral_cap = if oidn { 0.02f32 } else { 0.002f32 }
+        for f in 0u64..3u64 {
+            let st = render_rgba16_report(sc, f * 3, mut sh, mut eh, mut lx)?
+            assert st.max_abs_gr <= neutral_cap && st.max_abs_br <= neutral_cap
+        }
+    }
+}
