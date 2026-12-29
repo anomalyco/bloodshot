@@ -1,0 +1,427 @@
+/// Public deterministic CPU `SolidWorld` API wrapping the Cartesian Finite Cell
+/// Method (FCM) hyperelastic soft-body solver, mean-dilatation (F-bar)
+/// Neo-Hookean energy, analytic and deforming kinematic triangle-mesh
+/// colliders, `Mesh3D` embedding/skinning bridge, and `BSFCM001` binary
+/// checkpoint codec.
+///
+/// All quantities use SI units in right-handed Y-up space (m, kg, s, N, Pa,
+/// rad). Every frame is deterministic in `f64`; `step`, `set_mesh_collider`,
+/// `pin_box`, and `write_mesh` perform zero heap allocations once warm.
+namespace bloodshot
+
+priv const SOLIDWORLD_MIN_NORM_SQ: f64 = 1.0e-16
+priv const SOLIDWORLD_SPEED_TOL: f32 = 1.0e-4
+priv const SOLIDWORLD_MIN_POISSON: f32 = -0.99
+priv const SOLIDWORLD_MAX_POISSON: f32 = 0.499
+
+/// Isotropic mean-dilatation Neo-Hookean material parameters in SI units
+/// (16 bytes, `Copy`).
+@derive(Copy)
+pub struct SolidMaterial {
+    /// Young's modulus (Pa). Must be finite and `> 0` (floored to `1.0e-3` Pa).
+    pub young_pa: f32 = 100000.0
+    /// Poisson's ratio in `(-0.99, 0.499]`. Mean-dilatation Q1 hexes avoid
+    /// volumetric locking near incompressibility (for example `0.49`).
+    pub poisson: f32 = 0.45
+    /// Mass density (kg/m^3). Must be finite and `> 0`.
+    pub density: f32 = 1000.0
+    /// Kelvin-Voigt Green-strain damping time constant (s, `>= 0`).
+    pub damping: f32 = 0.0
+}
+
+/// Declarative Cartesian FCM embedding descriptor for `SolidWorld.from_mesh`
+/// (32 bytes, `Copy`).
+@derive(Copy)
+pub struct SolidBuildSpec {
+    /// Cartesian hex cell edge length (m). Must be finite and `> 0`.
+    pub cell_size: f32 = 0.1
+    /// Upper bound on background grid cells (`0` maps to `1`; hard-capped at
+    /// `1_000_000`).
+    pub max_cells: u32 = 65536u32
+    /// Minimum cut-cell volume fraction in `[0, 1]` retained as an active cell.
+    pub alpha_min: f32 = 0.001
+    /// Automatically weld and cap open boundary loops before winding-number
+    /// inside/outside classification.
+    pub cap_open: bool = true
+    /// Isotropic hyperelastic material assigned to the embedded body.
+    pub material: SolidMaterial = SolidMaterial {}
+}
+
+/// Long-lived solver and environment configuration for `SolidWorld` (32 bytes,
+/// `Copy`). Stored as `pub config` on `SolidWorld` so callers can animate
+/// `gravity` or tune solver limits directly between steps.
+@derive(Copy)
+pub struct SolidConfig {
+    /// Body acceleration (m/s^2).
+    pub gravity: V3 = V3 { x: 0.0, y: -9.81, z: 0.0 }
+    /// Substeps per `SolidWorld.step` call (clamped to `1..=256`).
+    pub substeps: u32 = 1u32
+    /// Maximum Newton iterations per substep (clamped to `1..=256`).
+    pub iterations: u32 = 16u32
+    /// Nodal correction-speed stopping tolerance `|dx| / h` (m/s, `>= 0`).
+    pub speed_tol: f32 = 1.0e-4
+    /// Implicit mass-proportional drag rate (1/s, `>= 0`).
+    pub drag: f32 = 0.0
+    /// Per-vertex normal penalty stiffness (N/m); `<= 0.0` selects automatic
+    /// scaling from cell size, material, and gravity.
+    pub contact_stiffness: f32 = 0.0
+}
+
+/// Compact convergence and volume-ratio receipt from the most recent
+/// `SolidWorld.step` call (24 bytes, `Copy`).
+@derive(Copy)
+pub struct SolidStepReport {
+    /// Substeps executed during the step (`0` when `dt <= 0` or non-finite).
+    pub substeps: u32 = 0u32
+    /// Total Newton iterations executed across all substeps.
+    pub iters: u32 = 0u32
+    /// Peak final-iteration nodal correction speed `|dx| / h` (m/s) across
+    /// substeps.
+    pub max_corr_mps: f32 = 0.0
+    /// Minimum quadrature-point Jacobian determinant `det(F)` after the step.
+    pub min_j: f32 = 1.0
+    /// Maximum quadrature-point Jacobian determinant `det(F)` after the step.
+    pub max_j: f32 = 1.0
+    /// True when any substep failed to converge within `speed_tol` (or stalled
+    /// in line search), when `dt < 0` or non-finite, or when state was
+    /// non-finite.
+    pub unsolved: bool = false
+}
+
+/// Deterministic Cartesian FCM hyperelastic soft-body simulation world.
+pub struct SolidWorld {
+    /// Live solver and environment configuration; mutate fields such as
+    /// `w.config.gravity` between `step` calls to animate forces.
+    pub config: SolidConfig
+    priv sim: FcmSim
+    priv last_report: SolidStepReport
+    priv mesh_update_buf: Vec<space3d.Vec3>
+}
+
+@inline
+priv fn SolidWorld.v3_finite(v: V3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+@inline
+priv fn SolidWorld.to_vec3(v: V3) -> space3d.Vec3 {
+    space3d.Vec3.new(v.x.to_f64(), v.y.to_f64(), v.z.to_f64())
+}
+
+@inline
+priv fn SolidWorld.nonneg_f32(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) {
+        if v >= 0.0 { v } else { 0.0 }
+    } else {
+        fallback
+    }
+}
+
+@inline
+priv fn SolidWorld.rotate_vec(qv: space3d.Vec3, qw: f64, v: space3d.Vec3) -> space3d.Vec3 {
+    let t = qv.cross(v).scaled(2.0)
+    v.add(t.scaled(qw)).add(qv.cross(t))
+}
+
+priv fn SolidWorld.sanitize_config(config: SolidConfig) -> SolidConfig {
+    let gravity = if SolidWorld.v3_finite(config.gravity) {
+        config.gravity
+    } else {
+        V3 { x: 0.0, y: -9.81, z: 0.0 }
+    }
+    let substeps = std.num.min<u32>(std.num.max<u32>(config.substeps, 1u32), FCM_MAX_SUBSTEPS.to_u32())
+    let iterations = std.num.min<u32>(std.num.max<u32>(config.iterations, 1u32), FCM_MAX_NEWTON.to_u32())
+    SolidConfig {
+        gravity,
+        substeps,
+        iterations,
+        speed_tol: SolidWorld.nonneg_f32(config.speed_tol, SOLIDWORLD_SPEED_TOL),
+        drag: SolidWorld.nonneg_f32(config.drag, 0.0),
+        contact_stiffness: SolidWorld.nonneg_f32(config.contact_stiffness, 0.0),
+    }
+}
+
+priv fn SolidWorld.step_options(config: SolidConfig) -> FcmStepOptions {
+    let c = SolidWorld.sanitize_config(config)
+    FcmStepOptions {
+        gravity: SolidWorld.to_vec3(c.gravity),
+        substeps: c.substeps.to_u64(),
+        iterations: c.iterations.to_u64(),
+        speed_tol: c.speed_tol.to_f64(),
+        damping: c.drag.to_f64(),
+        contact_stiffness: c.contact_stiffness.to_f64(),
+    }
+}
+
+@inline
+priv fn SolidWorld.to_mesh_side(side: AvbdMeshSide) -> MeshColSide {
+    match side {
+        .Closed => .ClosedSigned,
+        .OneSided => .OneSided,
+        .TwoSided => .TwoSided,
+    }
+}
+
+priv fn SolidWorld.validate_build(build: SolidBuildSpec) -> (FcmOptions, FcmMaterial) fails { Error } {
+    if !std.f32.is_finite(build.cell_size) || !(build.cell_size > 0.0) {
+        fail err(ErrorKind.InvalidInput, "solid build: cell_size must be finite and > 0")
+    }
+    if !std.f32.is_finite(build.alpha_min) || build.alpha_min < 0.0 || build.alpha_min > 1.0 {
+        fail err(ErrorKind.InvalidInput, "solid build: alpha_min must be finite and in [0, 1]")
+    }
+    let m = build.material
+    if !std.f32.is_finite(m.young_pa) || !(m.young_pa > 0.0) {
+        fail err(ErrorKind.InvalidInput, "solid material: young_pa must be finite and > 0")
+    }
+    if !std.f32.is_finite(m.poisson) ||
+       !(m.poisson > SOLIDWORLD_MIN_POISSON) ||
+       m.poisson > SOLIDWORLD_MAX_POISSON {
+        fail err(ErrorKind.InvalidInput, "solid material: poisson must be finite and in (-0.99, 0.499]")
+    }
+    if !std.f32.is_finite(m.density) || !(m.density > 0.0) {
+        fail err(ErrorKind.InvalidInput, "solid material: density must be finite and > 0")
+    }
+    if !std.f32.is_finite(m.damping) || m.damping < 0.0 {
+        fail err(ErrorKind.InvalidInput, "solid material: damping must be finite and >= 0")
+    }
+    let density = m.density.to_f64()
+    let opts = FcmOptions {
+        cell_size: build.cell_size.to_f64(),
+        density,
+        alpha_min: build.alpha_min.to_f64(),
+        max_cells: build.max_cells.to_u64(),
+        cap_open: build.cap_open,
+    }
+    let mat = FcmMaterial {
+        young_pa: m.young_pa.to_f64(),
+        poisson: m.poisson.to_f64(),
+        density,
+        damping: m.damping.to_f64(),
+    }
+    (opts, mat)
+}
+
+priv fn SolidWorld.convert_collider(collider: XpbdCollider) -> FcmCollider fails { Error } {
+    if !SolidWorld.v3_finite(collider.position) || !SolidWorld.v3_finite(collider.linear_vel) {
+        fail err(ErrorKind.InvalidInput, "solid collider: non-finite position or velocity")
+    }
+    if !std.f32.is_finite(collider.friction) || collider.friction < 0.0 {
+        fail err(ErrorKind.InvalidInput, "solid collider: friction must be finite and >= 0")
+    }
+    let qx = collider.rotation.x.to_f64()
+    let qy = collider.rotation.y.to_f64()
+    let qz = collider.rotation.z.to_f64()
+    let qw = collider.rotation.w.to_f64()
+    let q2 = qx * qx + qy * qy + qz * qz + qw * qw
+    if !std.f64.is_finite(q2) || !(q2 > SOLIDWORLD_MIN_NORM_SQ) {
+        fail err(ErrorKind.InvalidInput, "solid collider: invalid rotation quaternion")
+    }
+    let inv_q = 1.0 / std.f64.sqrt(q2)
+    let qv = space3d.Vec3.new(qx * inv_q, qy * inv_q, qz * inv_q)
+    let uw = qw * inv_q
+    let pos = SolidWorld.to_vec3(collider.position)
+    let mu = collider.friction.to_f64()
+    let col = match collider.shape {
+        .Sphere { radius } => {
+            if !std.f32.is_finite(radius) || !(radius > 0.0) {
+                fail err(ErrorKind.InvalidInput, "solid collider: sphere radius must be finite and > 0")
+            }
+            fcmsim_sphere(pos, radius.to_f64(), mu)
+        }
+        .Capsule { radius, half_height } => {
+            if !std.f32.is_finite(radius) || !(radius > 0.0) ||
+               !std.f32.is_finite(half_height) || half_height < 0.0 {
+                fail err(ErrorKind.InvalidInput, "solid collider: invalid capsule radius or half_height")
+            }
+            let axis = SolidWorld.rotate_vec(qv, uw, space3d.Vec3.new(0.0, 1.0, 0.0))
+            let hh = half_height.to_f64()
+            fcmsim_capsule(pos.sub(axis.scaled(hh)), pos.add(axis.scaled(hh)), radius.to_f64(), mu)
+        }
+        .Plane { normal, offset } => {
+            if !SolidWorld.v3_finite(normal) || !std.f32.is_finite(offset) {
+                fail err(ErrorKind.InvalidInput, "solid collider: non-finite plane normal or offset")
+            }
+            let nl = SolidWorld.to_vec3(normal)
+            let n2 = nl.dot(nl)
+            if !std.f64.is_finite(n2) || !(n2 > SOLIDWORLD_MIN_NORM_SQ) {
+                fail err(ErrorKind.InvalidInput, "solid collider: zero-length plane normal")
+            }
+            let unit_local = nl.scaled(1.0 / std.f64.sqrt(n2))
+            let unit_world = SolidWorld.rotate_vec(qv, uw, unit_local)
+            let point = pos.add(unit_world.scaled(offset.to_f64()))
+            fcmsim_plane(point, unit_world, mu)
+        }
+        .Box { .. } => {
+            fail err(ErrorKind.InvalidInput, "solid collider: Box is unsupported (use Sphere, Capsule, Plane, or push_mesh_collider)")
+        }
+        .Cylinder { .. } => {
+            fail err(ErrorKind.InvalidInput, "solid collider: Cylinder is unsupported (use Sphere, Capsule, Plane, or push_mesh_collider)")
+        }
+    }
+    col.velocity = SolidWorld.to_vec3(collider.linear_vel)
+    col
+}
+
+/// Embed `mesh` (closed, or open when `build.cap_open` is `true`) into a
+/// Cartesian FCM hex grid without tetrahedral meshing and return a
+/// `SolidWorld` ready to step. Under-resolved disjoint surface islands remain
+/// unbound rather than snapping to a neighbor; inspect `unbound_count`.
+pub fn SolidWorld.from_mesh(
+    mesh: Mesh3D,
+    build: SolidBuildSpec,
+    config: SolidConfig,
+) -> SolidWorld fails { Error } {
+    let (opts, mat) = SolidWorld.validate_build(build)?
+    let sim = fcmsim_from_mesh3d(mesh, opts, mat)?
+    SolidWorld {
+        config: SolidWorld.sanitize_config(config),
+        sim: move sim,
+        last_report: SolidStepReport {},
+        mesh_update_buf: [],
+    }
+}
+
+/// Write deformed embedded vertex positions back into `mesh.positions` in place
+/// with zero heap allocations. Unbound vertices (`valid == false`), `normals`,
+/// `uvs`, and `indices` are left untouched bit-for-bit. Validates atomically
+/// before mutating `mesh` and fails with `ErrorKind.InvalidInput` on vertex
+/// count mismatch or non-finite output coordinates.
+pub fn SolidWorld.write_mesh(w: SolidWorld, mut mesh: Mesh3D) fails { Error } {
+    if !fcmsim_write_mesh3d(w.sim, mut mesh) {
+        fail err(ErrorKind.InvalidInput, "solid world: write_mesh vertex count mismatch or non-finite state")
+    }
+}
+
+/// Return the number of input render-mesh vertices left unbound (for example,
+/// orphan vertices or disjoint islands thinner than the `cell_size / 4`
+/// sub-voxel quadrature spacing).
+pub fn SolidWorld.unbound_count(w: SolidWorld) -> u32 {
+    let count: u32 = 0u32
+    for i in 0..w.sim.mesh.bindings.len() {
+        if !w.sim.mesh.bindings[i].valid { count += 1u32 }
+    }
+    count
+}
+
+/// Pin or unpin all FCM hex nodes whose current world-space position lies in
+/// the inclusive axis-aligned box `[min, max]`, returning the number of matched
+/// nodes. Non-finite or inverted bounds (`min > max` on any axis) are a safe
+/// no-op returning `0`. Zero-mass nodes always remain pinned.
+pub fn SolidWorld.pin_box(mut w: SolidWorld, min: V3, max: V3, pinned: bool) -> u32 {
+    if !SolidWorld.v3_finite(min) || !SolidWorld.v3_finite(max) { return 0u32 }
+    if min.x > max.x || min.y > max.y || min.z > max.z { return 0u32 }
+    let lo = SolidWorld.to_vec3(min)
+    let hi = SolidWorld.to_vec3(max)
+    let count: u32 = 0u32
+    for i in 0..w.sim.pos.len() {
+        let p = w.sim.pos[i]
+        if p.x >= lo.x && p.x <= hi.x &&
+           p.y >= lo.y && p.y <= hi.y &&
+           p.z >= lo.z && p.z <= hi.z {
+            if fcmsim_pin(mut w.sim, i, pinned) { count += 1u32 }
+        }
+    }
+    count
+}
+
+/// Append an analytic `Sphere`, `Capsule`, or `Plane` collider and return its
+/// slot ID. Rejects `Box`, `Cylinder`, and non-finite or degenerate parameters
+/// with `ErrorKind.InvalidInput`. `angular_vel`, `static_friction`, and
+/// `restitution` are unused by the implicit FCM penalty contact model.
+pub fn SolidWorld.push_collider(mut w: SolidWorld, collider: XpbdCollider) -> u32 fails { Error } {
+    let col = SolidWorld.convert_collider(collider)?
+    fcmsim_push_collider(mut w.sim, move col)?
+}
+
+/// Append a static or deforming kinematic triangle-mesh collider and return its
+/// slot ID. For `AvbdMeshSide.Closed`, pass a welded, outward-oriented closed
+/// mesh so angle-weighted pseudonormals are exact; vertices are never welded
+/// internally so `set_mesh_collider` matches `mesh.positions` 1-to-1.
+pub fn SolidWorld.push_mesh_collider(
+    mut w: SolidWorld,
+    mesh: Mesh3D,
+    spec: AvbdMeshColliderSpec,
+) -> u32 fails { Error } {
+    let id = fcmsim_push_mesh_collider(
+        mut w.sim,
+        mesh,
+        spec.friction.to_f64(),
+        spec.margin.to_f64(),
+        SolidWorld.to_mesh_side(spec.side),
+    )?
+    let nv = mesh.positions.len()
+    w.mesh_update_buf.clear()
+    if nv > 0 { w.mesh_update_buf.reserve(nv) }
+    id
+}
+
+/// Set the target end-of-step vertex positions for mesh collider `id`,
+/// interpolating linearly across substeps with surface velocity
+/// `(curr - prev) / dt`. Returns `false` and leaves state untouched on an
+/// invalid `id`, length mismatch, or non-finite coordinate. Zero heap
+/// allocations once the collider is registered (or decoded).
+pub fn SolidWorld.set_mesh_collider(mut w: SolidWorld, id: u32, positions: [V3]) -> bool {
+    let idx = id.to_u64()
+    if idx >= w.sim.mesh_colliders.len() { return false }
+    let nv = w.sim.mesh_colliders[idx].col.curr_pos.len()
+    if positions.len() != nv { return false }
+    for i in 0..nv {
+        if !SolidWorld.v3_finite(positions[i]) { return false }
+    }
+    let buf = std.mem.replace(mut w.mesh_update_buf, [])
+    buf.clear()
+    for i in 0..nv { buf.push(SolidWorld.to_vec3(positions[i])) }
+    let ok = fcmsim_set_mesh_collider(mut w.sim, id, buf)
+    w.mesh_update_buf = move buf
+    ok
+}
+
+/// Advance the soft body by `dt` seconds and record the convergence receipt in
+/// `last_report`. `dt == 0.0` is a safe no-op (`substeps == 0`,
+/// `unsolved == false`); negative or non-finite `dt` is a safe no-op with
+/// `substeps == 0` and `unsolved == true`.
+pub fn SolidWorld.step(mut w: SolidWorld, dt: f32) {
+    let empty: [FcmCollider] = []
+    let rep = fcmsim_step(mut w.sim, dt.to_f64(), empty, SolidWorld.step_options(w.config))
+    w.last_report = SolidStepReport {
+        substeps: rep.substeps.to_u32(),
+        iters: rep.iters.to_u32(),
+        max_corr_mps: rep.max_corr_mps.to_f32(),
+        min_j: rep.min_j.to_f32(),
+        max_j: rep.max_j.to_f32(),
+        unsolved: rep.unsolved,
+    }
+}
+
+/// Return the convergence and Jacobian-range receipt from the most recent
+/// `SolidWorld.step` call.
+pub fn SolidWorld.last_report(w: SolidWorld) -> SolidStepReport {
+    w.last_report
+}
+
+/// Encode the complete deterministic simulation state (FCM hex grid,
+/// quadrature, bindings including `valid`, material, nodal positions,
+/// velocities, masses, pin masks, and analytic and mesh colliders) as a
+/// versioned `BSFCM001` binary payload. `w.config` is supplied again to
+/// `SolidWorld.decode_state`.
+pub fn SolidWorld.encode_state(w: SolidWorld) -> Vec<u8> {
+    fcmcodec_encode(w.sim)
+}
+
+/// Decode and strictly validate a `BSFCM001` checkpoint produced by
+/// `SolidWorld.encode_state` for bit-exact resume, rebuilding Lame moduli,
+/// node-to-cell adjacency, solver scratch, mesh-collider BVHs, and reusable
+/// update scratch.
+pub fn SolidWorld.decode_state(data: [u8], config: SolidConfig) -> SolidWorld fails { Error } {
+    let sim = fcmcodec_decode(data)?
+    let max_nv: u64 = 0
+    for i in 0..sim.mesh_colliders.len() {
+        max_nv = std.num.max<u64>(max_nv, sim.mesh_colliders[i].col.curr_pos.len())
+    }
+    SolidWorld {
+        config: SolidWorld.sanitize_config(config),
+        sim: move sim,
+        last_report: SolidStepReport {},
+        mesh_update_buf: Vec.with_capacity<space3d.Vec3>(max_nv),
+    }
+}
