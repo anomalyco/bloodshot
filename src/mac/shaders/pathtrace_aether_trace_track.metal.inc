@@ -356,7 +356,25 @@ inline float3 ae36_field(AeMaps m, float3 p, float3 uv, float4 clk, float seedO,
     float gain = clamp(1.f+skin*(1.55f*g.x+1.10f*shift),.07f,2.15f);
     return float3(raw*gain,skin*g.y,skin);
 }
-inline float3 ae36_shade(AeMaps m, ThermalGrid map, constant Camera &cam, AetherUni au,
+// Directional micro-relief self-shadowing and Worley crease darkening for an
+// advected ae36 shell sample. Returns (multiScale, directScale).
+inline float2 ae36_micro_mod(AeMaps m, ThermalGrid map, float3 boxC, float3 boxE,
+        float4 clk, float seedO, float3 p, float3 d, float time, float h, float fp,
+        float raw, float3 v, float strength, float hot) {
+    if (v.z < .001f) return float2(1.f);
+    float e = clamp(1.12f*fp,.16f*h,.42f*h);
+    float3 p1 = p+e*d, u1 = ae_box_uv(boxC,boxE,p1);
+    float r1 = all(u1>=0.f) && all(u1<=1.f) ? thermal_at(map,u1,time).a : 0.f;
+    float s1 = ae36_field(m,p1,u1,clk,seedO,h,fp,r1,strength).x;
+    float D = v.z*(v.x-s1)/(v.x+s1+.014f/h);
+    // The cone already integrates macro extinction. Shadow only the residual.
+    float residual = .5f*e*((v.x-raw)+(s1-r1));
+    float shadow = exp(-clamp(residual+.36f*max(-D,0.f),-.20f,.78f));
+    float multi = (1.f-.21f*v.y)*(1.f+mix(.42f,.20f,hot)*D);
+    float direct = (1.f-.12f*v.y)*clamp(1.f+.93f*D,.36f,1.75f)*shadow;
+    return float2(multi, direct);
+}
+inline float3 ae36_shade(AeMaps m, ThermalGrid map, float3 boxC, float3 boxE, AetherUni au,
         float4 clk, float3 p, float3 uv, float3 rd, float time, float h, float fp,
         float raw, float3 v, float strength, float3 M, float3 H) {
     float4 f = float4(m.flux.sample(ae36_clamp,uv,level(0.f)));
@@ -377,17 +395,8 @@ inline float3 ae36_shade(AeMaps m, ThermalGrid map, constant Camera &cam, Aether
     float3 d = mix(float3(0,1,0),key,hot);
     float d2 = dot(d,d);
     d = d2>1e-5f ? d*rsqrt(max(d2,1e-5f)) : float3(0,1,0);
-    float e = clamp(1.12f*fp,.16f*h,.42f*h);
-    float3 p1 = p+e*d, u1 = grid_uv(cam,p1);
-    float r1 = all(u1>=0.f) && all(u1<=1.f) ? thermal_at(map,u1,time).a : 0.f;
-    float s1 = ae36_field(m,p1,u1,clk,au.micro.w,h,fp,r1,strength).x;
-    float D = v.z*(v.x-s1)/(v.x+s1+.014f/h);
-    // The cone already integrates macro extinction. Shadow only the residual.
-    float residual = .5f*e*((v.x-raw)+(s1-r1));
-    float shadow = exp(-clamp(residual+.36f*max(-D,0.f),-.20f,.78f));
-    float multi = (1.f-.21f*v.y)*(1.f+mix(.42f,.20f,hot)*D);
-    float direct = (1.f-.12f*v.y)*clamp(1.f+.93f*D,.36f,1.75f)*shadow;
-    return M*multi+H*direct;
+    float2 mm = ae36_micro_mod(m,map,boxC,boxE,clk,au.micro.w,p,d,time,h,fp,raw,v,strength,hot);
+    return M*mm.x+H*mm.y;
 }
 inline float3 ae36_guide(ThermalGrid map, float3 u, float3 du, float3 h, float time, float3 fallback) {
     float3 a=float3(1,-1,-1), b=float3(-1,-1,1), c=float3(-1,1,-1), d=float3(1,1,1);

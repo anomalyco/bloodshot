@@ -113,9 +113,8 @@ static bool distill_one(BsTrace *frame,const BsObject *source,NSUInteger srcIdx,
     // Coupled/D3 plumes store exhaust, steam-box and light counts in `micro` and
     // skip allocating fluid scratch grids, so never enable ae36 micro-rest capture
     // on coupled/impact plumes (or when multiple plumes share scratch).
-    const unsigned need36 = BsPlumeFlowMap | BsPlumeWorleyCauli |
-                            BsPlumeScaleInvariant | BsPlumeSteamOnly;
-    if (sourceCount==1u && !hasOwnBox && !coupled && !impact && rmode==2 && (sflags & need36)==need36 && curlDetail>0.55f) {
+    const unsigned need36 = BsPlumeFlowMap | BsPlumeWorleyCauli | BsPlumeScaleInvariant;
+    if (sourceCount==1u && !coupled && !impact && rmode==2 && (sflags & need36)==need36 && curlDetail>0.55f) {
         bs_plume_capture_steam_scratch(frame->steam);
         sl->aetherUni.micro=simd_make_float4(fmaxf(0.f,age)/box.grid.w,
             fmaxf(0.f,age+shutter)/box.grid.w, fmaxf(box.tip.w,4.f*box.span.y/box.grid.y),

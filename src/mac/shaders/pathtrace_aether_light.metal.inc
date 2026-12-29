@@ -290,9 +290,13 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
             hotL += e * trC; L1 += ld * (ey * trC);
             if (mode == 2 && tauC < 64.0f) {
                 // Multi-octave warm-shifted internal firelight scattering through dense soot.
-                float3 trSub = max(exp(-tauC * float3(0.28f, 0.36f, 0.48f)) - trC, float3(0.0f)) * (comb ? 0.55f : 0.22f)
-                             + max(exp(-tauC * float3(0.11f, 0.16f, 0.26f)) - trC, float3(0.0f)) * (comb ? 0.20f : 0.06f);
-                float3 wSub = comb ? (w0 * (0.50f + 0.50f * w0)) : (w0 * w0);
+                // Keep combusting soot attenuation and albedo scaling tight so thick dark
+                // plumes retain self-shadowed contrast instead of washing into a flat glow.
+                float3 k0 = comb ? float3(0.32f, 0.42f, 0.55f) : float3(0.28f, 0.36f, 0.48f);
+                float3 k1 = comb ? float3(0.16f, 0.23f, 0.35f) : float3(0.11f, 0.16f, 0.26f);
+                float3 trSub = max(exp(-tauC * k0) - trC, float3(0.0f)) * (comb ? 0.50f : 0.22f)
+                             + max(exp(-tauC * k1) - trC, float3(0.0f)) * (comb ? 0.12f : 0.06f);
+                float3 wSub = comb ? (w0 * (0.32f + 0.68f * w0)) : (w0 * w0);
                 fwdL += src.power.xyz * (wSub * trSub * invD2);
             }
             sumE += ey; sumT += ey * trC;
@@ -379,7 +383,7 @@ kernel void ae_multi_cascade(constant FireBox &s [[buffer(0)]], constant AetherU
         float tauHot = -log(max(d0.a, 1e-5f));
         float3 M = float3(0.0f);
         bool steamOnly = (uint(au.mode.y) & 32u) != 0u;
-        float barK = steamOnly ? 0.34f : 0.40f;
+        float barK = steamOnly ? 0.34f : 0.44f;
         float barrier = (au.micro.z > 0.f ? 0.44f : barK) * max(tauHot - 1.0f, 0.0f);
         float cell14 = cell * 1.4f;
         for (int k = 0; k < 6; k++) {

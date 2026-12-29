@@ -215,7 +215,15 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
             // A whole-steam memo cannot represent the order or attenuated
             // sources along a cold chord. Misses still take the original path.
             if (!q.mask && !depth && !i && memo!=nullptr && volHit!=nullptr && (uint(aether.mode.y)&64u)==0u && plume_count(bank)<=1u && aether.micro.z>0.f && !atPane) {
-                float2 chord = air_chord(cam,r.origin,r.direction,INFINITY);
+                float2 chord;
+                if (plume_count(bank) == 1u) {
+                    device const PlumeGpuDesc &pd0 = plume_table(bank)->slot[0];
+                    chord = pd0.activeCenter.w > 0.5f
+                        ? ae_box_chord(pd0.center.xyz, pd0.extent.xyz, r.origin, r.direction, INFINITY)
+                        : float2(0.f);
+                } else {
+                    chord = air_chord(cam, r.origin, r.direction, INFINITY);
+                }
                 float stop = min(end,chord.y);
                 if (stop>chord.x) {
                     bool clip = end<chord.y;

@@ -141,22 +141,27 @@ inline void ae_eval_plume_sample(device const MapBank &bank, device const PlumeG
                 phSum += ep * pp; eSum += ep; hotDir += ld * ep;
             }
             float extY = eSum;
-            float fireY = comb ? max(0.0f, dirY * 4.0f) : 0.0f;
+            float radToIrr = (4.0f * pi) / max(dot(w0, luma), 0.02f);
+            float warmD = comb ? smoothstep(0.20f, 0.60f, (lDir.r - lDir.b) / max(lDir.r + lDir.b, 1e-5f)) : 0.0f;
+            float3 fb = float3(pd.activeCenter.x, pd.activeCenter.y - 0.65f * pd.activeExtent.y, pd.activeCenter.z) - wp;
+            float fireY = comb ? (dirY * radToIrr * (extY > 1e-6f ? warmD : 1.0f)) : 0.0f;
             if (fireY > 1e-6f) {
-                float3 fb = float3(pd.activeCenter.x, pd.activeCenter.y - 0.65f * pd.activeExtent.y, pd.activeCenter.z) - wp;
                 float4 fd = hiShade ? ae_hot_dir_grad(sootDir, uvp, boxE, fb)
                                     : float4(fb * rsqrt(max(dot(fb, fb), 1e-4f)), 0.5f);
                 float fPh = clamp(ae_mipsh_phase(dot(rd, fd.xyz), phase, 0.25f) * 4.0f * pi, 0.30f, 6.0f);
-                hotDir += fd.xyz * (fireY * fd.w);
-                eSum += fireY;
-                phSum += fireY * mix(1.0f, fPh, fd.w);
+                // When direct radiance is strongly warm, external cool light is shadowed here;
+                // scale down unattenuated extY so firelight owns the sculpting direction.
+                float keepExt = 1.0f - 0.85f * warmD;
+                hotDir = hotDir * keepExt + fd.xyz * (fireY * fd.w);
+                eSum = eSum * keepExt + fireY;
+                phSum = phSum * keepExt + fireY * mix(1.0f, fPh, fd.w);
             }
             float phHot = (eSum > 1e-6f) ? (phSum / eSum) : 1.0f;
             float hdl = metal::length(hotDir);
             float3 hUnit = (hdl > 1e-5f) ? (hotDir / hdl) : float3(0.0f, 1.0f, 0.0f);
             float dirCoh = (eSum > 1e-6f) ? saturate(hdl / eSum) : 0.0f;
             float hotVis = smoothstep(0.0f, 0.40f, dirY / max(dirY + multiY, 1e-5f));
-            float fireFrac = comb ? (smoothstep(0.0f, 0.85f, fireY / max(eSum, 1e-6f)) * hotVis) : 0.0f;
+            float fireFrac = comb ? ((extY > 1e-6f ? warmD : 1.0f) * hotVis) : 0.0f;
             float muH = dot(rd, hUnit);
             float powder = ae_powder(cv.a * cell2 * 4.0f, muH);
             float mPhase = clamp(ae_wrenninge_phase(muH, phase) * 4.0f * pi, 0.55f, 2.8f);
@@ -166,21 +171,32 @@ inline void ae_eval_plume_sample(device const MapBank &bank, device const PlumeG
                 float3 g3 = -ae_density_grad(map, uvp, uvH, inv2H, time, staticVol);
                 float gl = metal::length(g3);
                 if (gl > 1e-5f) {
-                    float3 nm = mix(-rd, g3 / gl, smoothstep(0.04f, 0.85f, gl * cell2));
+                    float nRel = smoothstep(0.02f, 0.28f, (gl * cell2) / max(cv.a, 0.02f / cell2));
+                    float3 nm = mix(-rd, g3 / gl, nRel);
                     float nl = metal::length(nm);
                     if (nl > 1e-5f) N = nm / nl;
                 }
+                float dTau = 0.0f;
+                bool haveDTau = false;
                 if (eSum > 1e-6f && dirY > 1e-5f) {
-                    float dTau = ae_fine_dtau_box(map, boxC, boxE, wp, hUnit, cv.a, cell2, time, staticVol);
+                    dTau = ae_fine_dtau_box(map, boxC, boxE, wp, hUnit, cv.a, cell2, time, staticVol);
+                    haveDTau = true;
                     float ndh = 0.5f + 0.5f * dot(N, hUnit);
                     float fExt = exp(-dTau * 1.15f) * mix(0.70f, 1.28f, ndh);
                     float fFire = exp(-dTau * 1.55f) * mix(0.42f, 1.48f, ndh);
                     fineMod *= mix(fExt, fFire, fireFrac);
                 }
                 float ny = 0.5f + 0.5f * N.y;
-                float warmM = comb ? smoothstep(0.18f, 0.65f, (lMulti.r - lMulti.b) / max(lMulti.r + lMulti.b, 1e-5f))
-                                     * (1.0f - saturate(extY / max(extY + multiY * 4.0f, 1e-5f))) : 0.0f;
-                lMulti *= mix(mix(0.82f, 1.14f, ny), mix(1.22f, 0.68f, ny), max(fireFrac, warmM));
+                float warmM = comb ? smoothstep(0.18f, 0.65f, (lMulti.r - lMulti.b) / max(lMulti.r + lMulti.b, 1e-5f)) : 0.0f;
+                float mTilt = mix(mix(0.82f, 1.14f, ny), mix(1.22f, 0.68f, ny), fireFrac);
+                if (warmM > 0.02f) {
+                    bool reuseH = haveDTau && fireFrac > 0.25f;
+                    float3 mDir = reuseH ? hUnit : (fb * rsqrt(max(dot(fb, fb), 1e-4f)));
+                    float dTauM = reuseH ? dTau : ae_fine_dtau_box(map, boxC, boxE, wp, mDir, cv.a, cell2, time, staticVol);
+                    float mFire = exp(-dTauM * 0.70f) * mix(0.55f, 1.42f, 0.5f + 0.5f * dot(N, mDir));
+                    mTilt = mix(mTilt, mFire, warmM);
+                }
+                lMulti *= mTilt;
             }
             l0 = lMulti + lDir * (phHot * fineMod);
         } else {
@@ -261,9 +277,8 @@ void thermal_segment_multi(World scene, device const Object *objects, device con
         }
         if (tNext <= t) { t += max(1e-6f, abs(t) * 1e-6f); continue; }
         if (!active && !inCold) { t = tNext; continue; }
-        float segLen = tNext - t;
         uint maxSteps = inCold ? 384u : 256u;
-        float dsBase = max(active ? segCell * 0.75f : segLen, segLen / float(maxSteps));
+        float minStepK = (volHit != nullptr) ? 0.36f : 0.75f;
         float tc = t;
         uint sub = 0u;
         [[unroll(1)]] for (uint it = 0u; it < maxSteps + 256u && sub < maxSteps && tc < tNext && T > 0.0005f; ++it) {
@@ -271,12 +286,10 @@ void thermal_segment_multi(World scene, device const Object *objects, device con
                 float tSkip = ae_multi_empty_exit(bank, tbl, active, r.origin, r.direction, tc, tNext);
                 if (tSkip > tc) { tc = tSkip; continue; }
             }
-            float ds = min(tNext - tc, dsBase);
-            if (inCold) {
-                float cw = cryo_step(q, r.origin + r.direction * tc, q.width + tc * pitch, ds);
-                float floorDs = sub < maxSteps / 2u ? max(1e-8f, tc * 1.2e-7f) : (tNext - tc) / float(maxSteps - sub);
-                ds = min(tNext - tc, max(cw, floorDs));
-            }
+            float wish = active ? segCell * mix(minStepK, 1.25f, 1.0f - smoothstep(0.02f, 0.45f, T)) : (tNext - tc);
+            float floorDs = sub < maxSteps / 2u ? max(1e-8f, tc * 1.2e-7f) : (tNext - tc) / float(maxSteps - sub);
+            if (inCold) wish = cryo_step(q, r.origin + r.direction * tc, q.width + tc * pitch, wish);
+            float ds = min(tNext - tc, max(wish, floorDs));
             uj = fract(uj + 0.754877666f);
             float tm = tc + ds * (0.25f + 0.5f * uj);
             float3 wp = r.origin + r.direction * tm;
