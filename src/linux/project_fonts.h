@@ -125,11 +125,11 @@ static inline bool bs_proj_is_last_resort(const char *s) {
   static const char needle[] = "lastresort";
   const size_t nlen = sizeof(needle) - 1u;
   for (const char *p = s; *p; p++) {
-    if (*p == ' ') continue;
+    if (*p == ' ' || *p == '-' || *p == '_') continue;
     size_t k = 0u;
     const char *q = p;
     while (*q && k < nlen) {
-      if (*q == ' ') {
+      if (*q == ' ' || *q == '-' || *q == '_') {
         q++;
         continue;
       }
@@ -211,15 +211,21 @@ static inline int32_t bs_proj_open_fallback_face(FcConfig *cfg, FT_Library ft, c
   if (ferr != 0 || !face) return -1;
 
   const char *ft_ps = FT_Get_Postscript_Name(face);
-  if ((!had_fc_ps && (!ft_ps || !ft_ps[0])) || bs_proj_is_last_resort(ft_ps)) {
+  if ((!had_fc_ps && (!ft_ps || !ft_ps[0])) || bs_proj_is_last_resort(ft_ps) ||
+      bs_proj_is_last_resort(face->family_name)) {
+    FT_Done_Face(face);
+    return 1;
+  }
+  // FC_SCALABLE is only a preference in FcFontMatch; reject bitmap-only faces
+  // so coverage matches text.c and outline.c, which require scalable outlines.
+  if (!FT_IS_SCALABLE(face) || face->units_per_EM == 0) {
     FT_Done_Face(face);
     return 1;
   }
   double pt = size > 0.0 ? size : 16.0;
   if (pt < 1.0) pt = 1.0;
   if (pt > 1024.0) pt = 1024.0;
-  if (face->units_per_EM > 0 &&
-      FT_Set_Char_Size(face, 0, (FT_F26Dot6)lround(pt * 64.0), 72, 72) != 0) {
+  if (FT_Set_Char_Size(face, 0, (FT_F26Dot6)lround(pt * 64.0), 72, 72) != 0) {
     FT_Done_Face(face);
     return -1;
   }
