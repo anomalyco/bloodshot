@@ -44,6 +44,112 @@ priv fn write_bgra_png(spec: CanvasSpec, bgra: [u8], out_path: str) needs { std.
     write_rgba_png_window(rgba.view_of(), w, h, spec.theme, out_path)?
 }
 
+priv struct PendingPng {
+    tmp_path: str
+    out_path: str
+    timing_ix: u64
+    t_ns: u64
+}
+
+/// Bounded-concurrency 8-bit PNG writer for multi-frame `--stills` batches on macOS.
+/// Falls back to synchronous `write_bgra_png` on other platforms, single-frame batches,
+/// or when all native queue slots are busy; translucent frames (0 < a < 255) always
+/// fall back to `write_rgba_png_window` to preserve `preview_png_lut` rounding.
+priv struct PngBatchWriter {
+    handle: u64
+    pending: Vec<PendingPng>
+    head: u64
+}
+
+priv fn open_png_batch(parallel: bool) -> PngBatchWriter needs { Host } {
+    let handle = if parallel && std.os.target_os() == 1u8 {
+        Host.image_png_queue_open()
+    } else {
+        0u64
+    }
+    PngBatchWriter { handle, pending: [], head: 0u64 }
+}
+
+priv fn pending_png_matches(writer: PngBatchWriter, out_path: str) -> bool {
+    for i in writer.head..writer.pending.len() {
+        if writer.pending[i].out_path == out_path { return true }
+    }
+    false
+}
+
+/// Submits `bgra` for atomic PNG publication at `out_path`. Returns `true` when
+/// queued asynchronously (caller must reap via `reap_one`), or `false` when
+/// already written synchronously.
+priv fn submit_bgra_png(
+    mut writer: PngBatchWriter,
+    spec: CanvasSpec,
+    bgra: [u8],
+    out_path: str,
+    timing_ix: u64,
+    t_ns: u64,
+) -> bool needs { std.sys.Fs, ui.WindowHost, Host } fails { Error } {
+    if writer.handle != 0u64 && std.os.target_os() == 1u8 {
+        let w = spec.width_px.to_u64()
+        let h = spec.height_px.to_u64()
+        let tmp = staged_png_path(out_path, "PNG")?
+        let rc = Host.image_png_queue_submit(writer.handle, tmp, out_path, bgra, w, h, 1u32)
+        if rc == 1u64 {
+            writer.pending.push(PendingPng { tmp_path: move tmp, out_path: out_path.clone(), timing_ix, t_ns })
+            return true
+        }
+        if rc != 2u64 {
+            publish_staged_png(false, tmp, out_path, "PNG")?
+        }
+        let rgba = nearest_upscale_crop_bgra_to_rgba(bgra, w, 0, 0, w, h, 1)
+        write_rgba_png_window(rgba.view_of(), w, h, spec.theme, out_path)?
+        return false
+    }
+    write_bgra_png(spec, bgra, out_path)?
+    false
+}
+
+/// Reaps the oldest queued PNG job in FIFO order; returns `.None` when empty or
+/// (with `wait == false`) still in flight.
+priv fn reap_png_batch(mut writer: PngBatchWriter, wait: bool) -> Option<(PendingPng, u64)>
+    needs { Host } {
+    if writer.handle == 0u64 || writer.head >= writer.pending.len() || std.os.target_os() != 1u8 {
+        return .None
+    }
+    let status = Host.image_png_queue_reap(writer.handle, if wait { 1u32 } else { 0u32 })
+    if status == 0u64 { return .None }
+    let cur = writer.pending[writer.head]
+    let item = PendingPng {
+        tmp_path: cur.tmp_path.clone(),
+        out_path: cur.out_path.clone(),
+        timing_ix: cur.timing_ix,
+        t_ns: cur.t_ns,
+    }
+    writer.head += 1u64
+    if writer.head == writer.pending.len() {
+        writer.pending.clear()
+        writer.head = 0u64
+    }
+    .Some((item, status))
+}
+
+priv fn check_png_batch_status(item: PendingPng, status: u64) fails { Error } {
+    if status == 1u64 { return }
+    if status == 3u64 {
+        fail err(ErrorKind.Io, "failed to rename '${item.tmp_path}' -> '${item.out_path}'")
+    }
+    fail err(ErrorKind.Host, "failed to write PNG to '${item.out_path}'")
+}
+
+/// Drains all in-flight jobs and releases the native queue handle.
+priv fn close_png_batch(mut writer: PngBatchWriter) needs { Host } {
+    if writer.handle != 0u64 && std.os.target_os() == 1u8 {
+        Host.image_png_queue_close(writer.handle)
+        writer.handle = 0u64
+    }
+    writer.pending.clear()
+    writer.head = 0u64
+}
+
 /// Reads the finished float-canvas frame as 16-bit straight-alpha sRGB RGBA and writes it
 /// atomically to `out_path` when `spec.deep` is true. Returns `false` when `spec.deep` is false;
 /// fails closed if a deep-canvas readback returns an error.

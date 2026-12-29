@@ -4,6 +4,8 @@ namespace bloodshot
 
 /// Measured around the same reader used for delivery. Read time includes
 /// evaluation, rendering, readback and any requested EXR, not just GPU time.
+/// On macOS multi-frame 8-bit batches, `png_ns` is caller enqueue plus drain wait
+/// (wall-clock PNG time not overlapped with rendering).
 @derive(Copy, std.Json)
 priv struct StillTiming {
     frame:u64, t_ns:u64, read_ns:u64, png_ns:u64
@@ -143,6 +145,32 @@ priv fn still_uses_shutter(opts_cli: FilmCli) -> bool {
         || opts_cli.no_dither
 }
 
+priv fn drain_still_pngs(
+    mut batch: PngBatchWriter, wait: bool, json: bool, mut timings: Vec<StillTiming>,
+) needs { std.sys.Stdio, std.sys.Clock, Host } fails { Error } {
+    let first_err: Option<Error> = .None
+    loop {
+        let t0 = std.sys.Clock.now()
+        let .Some((item, status)) = reap_png_batch(mut batch, wait) else { break }
+        let waited = std.sys.Clock.now() - t0
+        if json && item.timing_ix < timings.len() {
+            let prev = timings[item.timing_ix]
+            timings[item.timing_ix] = StillTiming { png_ns: prev.png_ns + waited, ..prev }
+        }
+        let step_err: Option<Error> = try {
+            check_png_batch_status(item, status)?
+            if !json && first_err is .None {
+                println_out("stills: wrote ${item.out_path} at ${format_timecode(item.t_ns)}")?
+            }
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        if first_err is .None && step_err is .Some(e) { first_err = .Some(e) }
+    }
+    if first_err is .Some(e) { fail e }
+}
+
 priv fn run_cli_stills<Rig: Painter>(
     scene: Scene<Rig>, spec: CanvasSpec, blur: BlurConfig, shutter_ranges: [ShutterRange], opts_cli: FilmCli, dir: str,
 ) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.WindowHost, Host, TextHost } fails { Error } {
@@ -162,14 +190,18 @@ priv fn run_cli_stills<Rig: Painter>(
     let started = std.sys.Clock.now()
     let reader = SceneReader.open(scene, spec)?
     let opened = std.sys.Clock.now()
+    let batch = open_png_batch(frames.len() > 1)
     let problem: Option<Error> = try {
         let size = output.frame_bytes()
         let tile_size = if sheet.columns > 0 { spec.frame_bytes() } else { 0u64 }
         let tile = std.buf.filled<u8>(tile_size, 0u8)
         let pixels = std.buf.filled<u8>(size, 0u8)
         for frame in frames {
-            let before = std.sys.Clock.now()
             let path = "$dir/f$frame.png"
+            if pending_png_matches(batch, path) {
+                drain_still_pngs(mut batch, true, opts_cli.json, mut timings)?
+            }
+            let before = std.sys.Clock.now()
             if opts_cli.resume && stills_frame_ready(dir, frame, output, opts_cli.negative) {
                 if !opts_cli.json { println_out("stills: skipped $path (resumed)")? }
                 continue
@@ -189,18 +221,27 @@ priv fn run_cli_stills<Rig: Painter>(
                 std.sys.Stdio.eprintln("stills: frame $frame outlived the UI offscreen GPU wait and was drained to completion")
             }
             let ready = std.sys.Clock.now()
-            if !(sheet.columns == 0 && try_write_canvas_rgba16_png(output, path)?) {
-                write_bgra_png(output, std.buf.slice<u8>(pixels, 0, size), path)?
-            }
             let t_ns = frame_to_ns(frame, spec.fps)
+            let timing_ix = timings.len()
+            let queued = if sheet.columns == 0 && try_write_canvas_rgba16_png(output, path)? {
+                false
+            } else {
+                submit_bgra_png(mut batch, output, std.buf.slice<u8>(pixels, 0, size), path, timing_ix, t_ns)?
+            }
             if opts_cli.json {
                 timings.push(StillTiming { frame, t_ns, read_ns: ready - before, png_ns: std.sys.Clock.now() - ready })
-            } else { println_out("stills: wrote $path at ${format_timecode(t_ns)}")? }
+            } else if !queued {
+                drain_still_pngs(mut batch, true, false, mut timings)?
+                println_out("stills: wrote $path at ${format_timecode(t_ns)}")?
+            }
+            drain_still_pngs(mut batch, false, opts_cli.json, mut timings)?
         }
+        drain_still_pngs(mut batch, true, opts_cli.json, mut timings)?
         .None
     } catch {
         e => .Some(e)
     }
+    close_png_batch(mut batch)
     reader.close()
     if problem is .Some(failure) { fail failure }
     if opts_cli.json {
