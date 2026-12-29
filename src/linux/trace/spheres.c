@@ -472,7 +472,7 @@ void pt_spheres_attach(World *w, const Scene *s, bool *sweep) {
       if (o->m.medium.w == 1.f && o->m.media.w == 0.f) w->glass = true;
     }
     w->panes |= ((uint32_t)o->m.origin.w & BS_DRAW_TRANSPARENT_SHADOWS_BIT) != 0u;
-    w->dispersion |= o->m.optic.z > 0.f;
+    w->dispersion |= o->m.medium.w > 1.f && o->m.optic.z > 0.f;
   }
 }
 

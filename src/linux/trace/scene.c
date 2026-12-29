@@ -369,7 +369,7 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     w->panes|=kind==BS_DRAW_PANE || kind==BS_DRAW_OPTICAL_SHELL ||
               (kind==BS_DRAW_INSTANCE && ((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT)) ||
               (o->ext && (o->ext->sheer&BS_MAT_EXT_SHEER_COVER_MASK)!=0u);
-    w->dispersion|=m->optic.z>0;
+    w->dispersion|=m->medium.w>1.f && m->optic.z>0.f;
     if (kind>0 && peak(m->emit.xyz)>0) {
       o->area=norm(cross(m->x.xyz,m->y.xyz))*(kind==BS_DRAW_STAR ? PI : 1);
       float pmf=(float)sqrt((double)o->area*peak(m->emit.xyz));
