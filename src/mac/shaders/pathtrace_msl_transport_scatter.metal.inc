@@ -373,7 +373,10 @@
             guide.diffuse=m.kd;
             float nv=saturate(dot(v,n));
             float3 F=mix(m.f0,float3(1),m.tail*pow5(1-nv));
-            guide.specular=m.coat>0 ? mix(F,coat_fresnel(nv,o)+(1-coat_fresnel(nv,o))*F,m.coat) : F;
+            if (m.coat>0) {
+                float3 cf=has_mat_ext ? coat_fresnel_ext(nv,o,m.coat,m.coatParam.w,m.filmNm) : coat_fresnel(nv,o);
+                guide.specular=mix(F,cf+(1-cf)*F,m.coat);
+            } else guide.specular=F;
         }
         float3 origin=is_fiber(m) ? pos : ray_origin(pos,surf.geometric);
         if (has_local_light && localLight.x>0 && !surfDepth && primary && !is_fiber(m) && any(m.kd>0)) {

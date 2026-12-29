@@ -220,7 +220,7 @@ unsigned bs_trace_lanes(const BsTrace *frame) {
 static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEmit) {
     const float *c=frame->camera;
     const BsObject *list=frame->objects.contents;
-    bool glass=false, panes=false, coat=false, film=false, water=false, regolith=false, maps=false;
+    bool glass=false, panes=false, coat=false, film=false, anyFilmNm=false, water=false, regolith=false, maps=false;
     bool subsurface=false, fiber=false, alpha=false, holdout=false, fuzz=false, pom=false;
     bool standard=false, stars=false, corona=false, dispersion=false, medium=false, weather=false, procedural=false;
     const BsObject *spList=(const BsObject *)frame->spheres.objectsData.bytes;
@@ -245,6 +245,7 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
         medium|=(m->medium.w>1 || m->finish.w==BS_DRAW_STAR) && bs_scatter_rate(m)>0;
         water|=m->x.w>0;
         coat|=m->finish.x>0;
+        anyFilmNm|=m->film.x>0;
         film|=(m->finish.x>0 || m->medium.w>1) && m->film.x>0;
         maps|=simd_reduce_max(m->maps.xyz)>0 || simd_reduce_max(m->pbr.xyz)>0 || m->y.w>0 || m->scatter.w>0 ||
             (m->finish.w==BS_DRAW_INSTANCE && simd_reduce_max(m->aux_maps.xyz)>0);
@@ -260,7 +261,7 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
         maps|=pb!=0u || frame->matExt.woven;
         panes|=frame->matExt.hasSheer;
         coat|=(pb&BS_MAT_EXT_BIT_CLEARCOAT)!=0u;
-        film|=(pb&BS_MAT_EXT_BIT_FILM_THICKNESS_NM)!=0u;
+        film|=(pb&BS_MAT_EXT_BIT_FILM_THICKNESS_NM)!=0u || ((pb&BS_MAT_EXT_BIT_CLEARCOAT)!=0u && anyFilmNm);
         fuzz|=(pb&BS_MAT_EXT_BIT_FUZZ_WEIGHT)!=0u;
         pom|=(pb&BS_MAT_EXT_BIT_HEIGHT_SCALE)!=0u;
         weather|=(pb&BS_MAT_EXT_BIT_WEATHERING)!=0u || (frame->matExt.weatherUnion&BS_WEATHER_SURFACE_MASK)!=0u;

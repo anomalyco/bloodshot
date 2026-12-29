@@ -44,7 +44,10 @@ static inline void pick_eval_split(Lobes m, float3 v, float3 l,
             float3 hc = normalize(vc + lc);
             float2 a = float2(m.gloss);
             float dc = ndf(hc, a) * smith(vc, a) / (4.f * vc.z);
-            coat = dc * m.coat * coat_fresnel(saturate(dot(vc, hc)), *m.material) * smith(lc, a) * m.coatBoost;
+            float mu = saturate(dot(vc, hc));
+            float3 cf = has_mat_ext ? coat_fresnel_ext(mu, *m.material, m.coat, m.coatParam.w, m.filmNm)
+                                    : coat_fresnel(mu, *m.material);
+            coat = dc * m.coat * cf * smith(lc, a) * m.coatBoost;
             if (m.fuzzWeight > 0.f) coat *= (1.f - m.fuzzWeight * m.fuzzLtc.z);
         }
     }
