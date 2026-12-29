@@ -142,12 +142,13 @@ kernel void ae_tex_rest(constant FireBox &s [[buffer(0)]], constant MgLevel &ml 
     float3 donor = pos - k * vm;
     bool outDom = open && (any(donor < 0.0f) || any(donor > 1.0f));
     float3 dc = clamp(donor, 0.0f, 1.0f);
-    uint tick = ml.dim.w % 144u;
+    uint per = (ml.coarse.x >= 8u) ? (ml.coarse.x & ~1u) : 144u;
+    uint tick = ml.dim.w % per;
     float3 trace = (dc - pos) * s.span.xyz;
     float R = max(s.tip.w, 4.0f * (s.span.y / s.grid.y));
     float rLim = min(2048.0f * R, 32768.0f);
     float3 rA = outDom ? float3(0.0f) : ((tick == 0u) ? trace : trace + field(fromA, dc).xyz);
-    float3 rB = outDom ? float3(0.0f) : ((tick == 72u) ? trace : trace + field(fromB, dc).xyz);
+    float3 rB = outDom ? float3(0.0f) : ((tick == (per >> 1u)) ? trace : trace + field(fromB, dc).xyz);
     toA.write(half4(float4(ae_safe_rest(rA, rLim), 0.0f)), i);
     toB.write(half4(float4(ae_safe_rest(rB, rLim), 0.0f)), i);
 }
@@ -164,23 +165,34 @@ kernel void ae_curl_turb(constant FireBox &s [[buffer(0)]], constant MgLevel &ml
     float rho = g.y + g.z;
     if (rho > 0.004f) {
         float3 pos = s.lo.xyz + s.span.xyz * ((float3(i) + 0.5f) / s.grid.xyz);
-        // Scale-invariant frequency tied to emitter diameter (floored by 2 voxels for macro plumes).
-        float3 cellH = s.span.xyz / s.grid.xyz;
-        float hMax = max(cellH.x, max(cellH.y, cellH.z));
-        float invR = 1.0f / max(s.tip.w * 2.0f, max(2.0f * hMax, 1e-4f));
-        uint seed = uint(s.chemistry.w);
-        float3 seedOff = float3(fire_rand(seed ^ 0x9e3779b9u),
-                                fire_rand(seed ^ 0x85ebca6bu),
-                                fire_rand(seed ^ 0xc2b2ae35u)) * 64.0f;
-        float3 p = pos * (invR * 1.45f) + float3(0.0f, -s.clock.x * 0.65f, 0.0f) + seedOff;
-        float e = 0.12f;
-        // Divergence-free finite-difference curl of 2-octave trigonometric-free grain3 potential
-        float3 px = ae_curl_pot(p + float3(e,0,0)) - ae_curl_pot(p - float3(e,0,0));
-        float3 py = ae_curl_pot(p + float3(0,e,0)) - ae_curl_pot(p - float3(0,e,0));
-        float3 pz = ae_curl_pot(p + float3(0,0,e)) - ae_curl_pot(p - float3(0,0,e));
-        float3 curl = float3(py.z - pz.y, pz.x - px.z, px.y - py.x) / (2.0f * e);
-        float mask = smoothstep(0.01f, 0.28f, rho) * (1.25f - 0.55f * smoothstep(0.55f, 1.4f, rho));
-        w.xyz += curl * (s.grid.w * s.jet.w * (s.tip.w * 6.8f) * mask);
+        float curlScale = s.ext.shape3.w;
+        if (curlScale > 0.0f) {
+            // Scale-invariant frequency tied to emitter diameter (floored by 2 voxels for macro plumes).
+            float3 cellH = s.span.xyz / s.grid.xyz;
+            float hMax = max(cellH.x, max(cellH.y, cellH.z));
+            float invR = 1.0f / max(s.tip.w * 2.0f, max(2.0f * hMax, 1e-4f));
+            uint seed = uint(s.chemistry.w);
+            float3 seedOff = float3(fire_rand(seed ^ 0x9e3779b9u),
+                                    fire_rand(seed ^ 0x85ebca6bu),
+                                    fire_rand(seed ^ 0xc2b2ae35u)) * 64.0f;
+            float3 p = pos * (invR * 1.45f) + float3(0.0f, -s.clock.x * 0.65f, 0.0f) + seedOff;
+            float e = 0.12f;
+            // Divergence-free finite-difference curl of 2-octave trigonometric-free grain3 potential
+            float3 px = ae_curl_pot(p + float3(e,0,0)) - ae_curl_pot(p - float3(e,0,0));
+            float3 py = ae_curl_pot(p + float3(0,e,0)) - ae_curl_pot(p - float3(0,e,0));
+            float3 pz = ae_curl_pot(p + float3(0,0,e)) - ae_curl_pot(p - float3(0,0,e));
+            float3 curl = float3(py.z - pz.y, pz.x - px.z, px.y - py.x) / (2.0f * e);
+            float mask = smoothstep(0.01f, 0.28f, rho) * (1.25f - 0.55f * smoothstep(0.55f, 1.4f, rho));
+            if (curlScale == 1.0f) {
+                w.xyz += curl * (s.grid.w * s.jet.w * (s.tip.w * 6.8f) * mask);
+            } else {
+                // Bound linear-in-R acceleration on large plumes and clamp per-step impulse by CFL.
+                float accel = min(s.tip.w, 1.5f) * 6.8f * curlScale;
+                float hMin = max(min(cellH.x, min(cellH.y, cellH.z)), 1e-5f);
+                float dvCap = 0.5f * hMin / max(s.grid.w, 1e-5f);
+                w.xyz += fire_clamp_dv(curl * (s.grid.w * s.jet.w * accel * mask), dvCap);
+            }
+        }
         if (ml.meta.z > 0.5f) {
             // Ground-hugging cold-steam density current: suppress upward lift near actual grade (y=0) & spread laterally
             float R = max(s.tip.w, 0.25f);

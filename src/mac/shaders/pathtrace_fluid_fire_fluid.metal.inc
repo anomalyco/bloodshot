@@ -184,6 +184,23 @@ float jet_sweep(constant FireBox &s,float3 p,thread float3 &wind,thread float &s
     }
     return min(2.241f,load*(1.071f+coarse*.71f+fine*.455f));
 }
+// Effective log gas density for interface-only baroclinic torque (hot gas is
+// light; particulate smoke is slightly heavier unless cold_buoyancy lifts it).
+inline float fire_ln_rho(Grid u, Grid q, uint3 j, float sootK) {
+    float t = max(0.f, voxel(u, j).w);
+    float sm = max(0.f, voxel(q, j).y);
+    return log(max(0.15f, 1.f / (1.f + 1.8f * t) + sootK * sm));
+}
+inline float3 fire_noise3(float3 p) {
+    return float3(local_noise(p),
+                  local_noise(p + float3(17.3f, -5.7f, 9.1f)),
+                  local_noise(p + float3(-11.9f, 13.7f, -4.3f))) * 2.f - 1.f;
+}
+inline float3 fire_clamp_dv(float3 dv, float cap) {
+    if (!all(isfinite(dv))) return float3(0.f);
+    float l2 = dot(dv, dv);
+    return (l2 > cap * cap) ? (dv * (cap * rsqrt(l2))) : dv;
+}
 kernel void react_fire(constant FireBox &s [[buffer(0)]],Grid wind [[texture(0)]],Grid gas [[texture(1)]],
                        Grid body [[texture(2)]],Grid u [[texture(3)]],Grid q [[texture(4)]],
                        Grid spin [[texture(5)]],Skin skin [[texture(6)]],
@@ -312,71 +329,150 @@ kernel void react_fire(constant FireBox &s [[buffer(0)]],Grid wind [[texture(0)]
     ashOut.write(half4(ash),i);
     pilot*=1.f-.731f*s.span.w;
     float jetSpd=length(s.jet.xyz);
+    // Solver shaping reads strictly from s.ext.shape0..shape4 (never meta/look*,
+    // which are stripped from the fluid-sim checkpoint key).
+    float srcNoise=s.ext.shape0.x;
+    float puffHz=s.ext.shape0.y;
+    float premix=s.ext.shape0.z;
+    float buoyK=s.ext.shape0.w;
+    float turbGate=smoothstep(0.f,.25f,s.jet.w);
+    float3 jetTarget=s.jet.xyz*mix(1.f,.39f+.61f*dry,turbGate);
+    if (srcNoise>0.f && pilot>0.f) {
+        // Continuous animated 3D emitter breakup (active even when burst == 0).
+        float rSrc=max(s.tip.w,1e-4f);
+        float uSrc=max(jetSpd,comb ? sqrt(max(2.f*rSrc*9.81f,.04f)) : .25f);
+        float fSrc=clamp(uSrc/(2.f*rSrc),.25f,12.f);
+        float saltS=float(uint(s.chemistry.w)%131u)*.73f;
+        float3 qS=(delta/rSrc)*2.15f+float3(saltS,-age*fSrc*.85f,saltS*.57f);
+        float n0=local_noise(qS);
+        float n1=local_noise(qS.zxy*2.17f+float3(age*fSrc*.43f,-3.7f,1.9f));
+        float nSrc=.65f*n0+.35f*n1;
+        float env=smoothstep(.18f,.78f,nSrc)*1.85f;
+        pilot*=mix(1.f,env,srcNoise);
+        float3 jn=fire_noise3(qS+float3(11.3f,0.f,19.7f));
+        jetTarget=jetTarget*(1.f+.45f*srcNoise*(2.f*nSrc-1.f))
+                 +jn*(.18f*srcNoise*max(jetSpd,.1f*uSrc));
+    }
+    if (puffHz>0.f && pilot>0.f) {
+        pilot*=1.f+.25f*sin(6.2831853f*puffHz*age);
+    }
     float baseInj=comb ? 6.2f : 3.7f;
     float injRate=max(baseInj,.65f*jetSpd/max(s.tip.w,1e-3f));
     // Match nozzle mass-flux to exit speed so fast jets do not suffer artificial lean blowoff.
     float fluxK=min(injRate/baseInj,6.f);
     float feed=max(pilot*fluxK,supply)+front*min(s.streams.x>0 ? 1.319f : 1.73f,burst*.288f);
-    float turbGate=smoothstep(0.f,.25f,s.jet.w);
-    v=mix(v,s.jet.xyz*mix(1.f,.39f+.61f*dry,turbGate),1.f-exp(-injRate*pilot*dt));
+    v=mix(v,jetTarget,1.f-exp(-injRate*pilot*dt));
     float hot=0;
     if (cold) {
         smoke+=dt*8.4f*feed;
     } else {
         // Heat release has a finite residence time. Hot fuel entrains
         // fresh air at its skin; the rich centre can run short of oxygen.
+        float lifeSpec=s.ext.shape2.w;
+        float coolK=s.ext.shape3.x;
+        float radCool=s.ext.shape3.y;
+        float sootYield=s.ext.shape3.z;
+        float cLife=0.25f;
+        float macroK=1.f;
+        if (comb) {
+            if (lifeSpec>0.f) {
+                cLife=max(lifeSpec,0.01f);
+            } else {
+                cLife=clamp(s.chemistry.x/max(jetSpd*0.58f,0.25f),0.22f,6.f);
+                if (s.chemistry.x<0.25f) {
+                    // Macro flames accelerate under 14.8 m/s^2 buoyancy to sqrt(2*g*h) well
+                    // before 0.22 s; scale residence time by buoyant rise speed and blend
+                    // smoothly into the standard formula at 0.25 m (uniform, bit-identical for h >= 0.25 m).
+                    float h=max(s.chemistry.x,1e-4f);
+                    float uBuoy=sqrt(29.6f*h)*0.28f;
+                    float cSmall=clamp(h/max(max(jetSpd*0.58f,uBuoy),0.25f),0.035f,6.f);
+                    cLife=mix(cSmall,cLife,smoothstep(0.10f,0.25f,h));
+                }
+            }
+            // For tiny macro flames (cLife < 0.25 s), scale source heating, vapor decay,
+            // and O2-deficit relaxation with 1/cLife so the wick core stays hot and the
+            // unburned Z ~ 0.44 sheath does not linger. Exact 1.0 for cLife >= 0.25 s.
+            if (cLife<0.25f) macroK=min(0.25f/max(cLife,0.035f),8.f);
+        }
+        float macroDecay=(macroK>1.f) ? (1.f+4.f*(macroK-1.f)) : 1.f;
         vapor=min(1.72f,vapor+dt*12.68f*feed);
-        temp+=dt*7.87f*feed;
+        temp+=(macroK>1.f) ? (dt*(7.87f*macroK)*feed) : (dt*7.87f*feed);
         float ignited=smoothstep(.139f,.49f,temp+.442f*feed);
-        float rate=ignited*smoothstep(.088f,.846f,oxygen)*min(5.1f,12.35f*vapor);
+        float rate;
+        if (premix>0.f) {
+            float o2Eff=mix(oxygen,1.f,premix);
+            float burnBoost=1.f+.85f*premix;
+            rate=ignited*smoothstep(.088f,.846f,o2Eff)*min(5.1f*burnBoost,12.35f*burnBoost*vapor);
+        } else {
+            rate=ignited*smoothstep(.088f,.846f,oxygen)*min(5.1f,12.35f*vapor);
+        }
         float mass=min(vapor,rate*dt);
-        vapor=(vapor-mass)*exp(-.38f*dt);
+        vapor=(vapor-mass)*exp((macroK>1.f) ? (-.38f*macroDecay*dt) : (-.38f*dt));
         float rich=saturate(.91f*vapor+.74f*(1-oxygen));
-        float life=clamp(s.chemistry.x/max(jetSpd,1e-4f),.072f,5.f);
+        if (premix>0.f) rich*=1.f-.85f*premix;
+        float life=(lifeSpec>0.f) ? max(lifeSpec,0.01f) : clamp(s.chemistry.x/max(jetSpd,1e-4f),.072f,5.f);
         if (comb) {
             // Exothermic release + semi-implicit Stefan-Boltzmann T^4 radiative cooling
             // (dT/dt = -k*T^4 => T^{n+1} = T^n / (1 + k*dt*(T^n)^3), unconditionally >= 0).
-            float cLife=clamp(s.chemistry.x/max(jetSpd*0.58f,0.25f),0.22f,6.f);
-            if (s.chemistry.x<0.25f) {
-                // Macro flames accelerate under 14.8 m/s^2 buoyancy to sqrt(2*g*h) well
-                // before 0.22 s; scale residence time by buoyant rise speed and blend
-                // smoothly into the standard formula at 0.25 m (uniform, bit-identical for h >= 0.25 m).
-                float h=max(s.chemistry.x,1e-4f);
-                float uBuoy=sqrt(29.6f*h)*0.28f;
-                float cSmall=clamp(h/max(max(jetSpd*0.58f,uBuoy),0.25f),0.035f,6.f);
-                cLife=mix(cSmall,cLife,smoothstep(0.10f,0.25f,h));
-            }
-            temp=min(2.20f,temp+1.75f*mass)*exp(-dt*(0.62f+0.28f*temp)/cLife);
+            float linCool=(0.62f+0.28f*temp);
+            if (coolK!=1.f) linCool*=coolK;
+            temp=min(2.20f,temp+1.75f*mass)*exp(-dt*linCool/cLife);
             float t3=temp*temp*temp;
             temp/=1.f+dt*(0.14f*t3)/cLife;
+            if (radCool>0.f) temp/=1.f+dt*radCool*(temp*temp*temp);
             float remaining=mixgas.z*exp(-dt*(1.35f+1.45f*oxygen)/cLife);
             hot=max(remaining,saturate(mass/(dt*3.10f)));
-            oxygen=saturate(oxygen-.85f*mass+dt*(1-oxygen)*.68f);
-            smoke+=mass*(.88f+2.25f*rich);
+            float o2Use=(premix>0.f) ? (.85f*(1.f-.85f*premix)*mass) : (.85f*mass);
+            float o2Add=(macroK>1.f) ? ((1-oxygen)*min(dt*(.68f*macroDecay),1.f)) : (dt*(1-oxygen)*.68f);
+            oxygen=saturate(oxygen-o2Use+o2Add);
+            float sootBorn=mass*(.88f+2.25f*rich);
+            if (sootYield!=1.f || premix>0.f) sootBorn*=sootYield*(1.f-premix);
+            smoke+=sootBorn;
             smoke*=exp(-dt*0.28f*min(temp,1.2f)*oxygen);
-            v.y+=dt*(14.8f*min(1.75f,temp)-.06f*smoke);
+            float lift=14.8f*min(1.75f,temp);
+            if (buoyK!=1.f) lift*=buoyK;
+            v.y+=dt*(lift-.06f*smoke);
         } else {
-            temp=min(1.46f,temp+1.22f*mass)*exp(-dt*(1.21f+.68f*temp)/life);
+            float linCool=(1.21f+.68f*temp);
+            if (coolK!=1.f) linCool*=coolK;
+            temp=min(1.46f,temp+1.22f*mass)*exp(-dt*linCool/life);
+            if (radCool>0.f) temp/=1.f+dt*radCool*(temp*temp*temp);
             float remaining=mixgas.z*exp(-dt*(2.41f+2.45f*oxygen)/life);
             hot=max(remaining,saturate(mass/(dt*4.16f)));
-            oxygen=saturate(oxygen-.941f*mass+dt*(1-oxygen)*.482f);
-            smoke+=mass*(.184f+.613f*rich);
+            float o2Use=(premix>0.f) ? (.941f*(1.f-.85f*premix)*mass) : (.941f*mass);
+            oxygen=saturate(oxygen-o2Use+dt*(1-oxygen)*.482f);
+            float sootBorn=mass*(.184f+.613f*rich);
+            if (sootYield!=1.f || premix>0.f) sootBorn*=sootYield*(1.f-premix);
+            smoke+=sootBorn;
             smoke*=exp(-dt*.781f*temp*oxygen);
-            v.y+=dt*(8.82f*min(1.139f,temp)-.14f*smoke);
+            float lift=8.82f*min(1.139f,temp);
+            if (buoyK!=1.f) lift*=buoyK;
+            v.y+=dt*(lift-.14f*smoke);
         }
     }
-    float4 next=float4(vapor,min(6.f,smoke*exp(-.044f*dt)),hot,1-oxygen);
+    float smokeWeight=s.ext.shape1.x;
+    float coldBuoy=s.ext.shape4.y;
+    if ((smokeWeight!=0.f || coldBuoy!=0.f) && smoke>0.f) {
+        v.y+=dt*9.81f*(coldBuoy-smokeWeight)*min(smoke,4.f);
+    }
+    float smokeNext=smoke*exp(-s.ext.shape1.y*dt);
+    if (s.ext.shape1.z>0.f) smokeNext=max(0.f,smokeNext-s.ext.shape1.z*dt);
+    float4 next=float4(vapor,min(6.f,smokeNext),hot,1-oxygen);
     fuel.write(half4(next),i);
 
     // Curl confinement restores the small rolls lost to interpolation.
     // Disturbance acts on active gas, never on the quiescent box.
     Near n=nearby(i,s.grid.xyz);
-    float3 g=float3(voxel(spin,n.r).w-voxel(spin,n.l).w,
-                    voxel(spin,n.t).w-voxel(spin,n.b).w,
-                    voxel(spin,n.k).w-voxel(spin,n.f).w);
-    float3 axis=g*rsqrt(max(1e-7f,dot(g,g)));
-    float3 confinement=cross(axis,voxel(spin,i).xyz);
-    v+=dt*((17.46f+s.span.w*6.18f)*s.jet.w)*((aeFlags&16u) ? .82f : 1.f)*confinement;
+    float vortK=s.ext.shape2.y;
+    if (vortK>0.f) {
+        float3 g=float3(voxel(spin,n.r).w-voxel(spin,n.l).w,
+                        voxel(spin,n.t).w-voxel(spin,n.b).w,
+                        voxel(spin,n.k).w-voxel(spin,n.f).w);
+        float3 axis=g*rsqrt(max(1e-7f,dot(g,g)));
+        float3 confinement=cross(axis,voxel(spin,i).xyz);
+        float3 vc=dt*((17.46f+s.span.w*6.18f)*s.jet.w)*((aeFlags&16u) ? .82f : 1.f)*confinement;
+        v+=(vortK==1.f) ? vc : (vc*vortK);
+    }
     if ((aeFlags&16u) && s.jet.w>0.f) {
         // Emitter-lip Kelvin-Helmholtz shear & Strouhal puffing (Cetegen & Ahmed 1993):
         // entrains inward below the lip, rolls outward above, and drags the outer rim
@@ -391,10 +487,11 @@ kernel void react_fire(constant FireBox &s [[buffer(0)]],Grid wind [[texture(0)]
             float3 rad=delta-(axial*R)*jDir;
             float3 rHat=rad*rsqrt(max(1e-8f,dot(rad,rad)));
             float uRef=max(jetSpd,comb ? sqrt(max(2.f*R*9.81f,.04f)) : 0.f);
-            float fPuff=max(.35f*jetSpd/(2.f*R),comb ? 1.5f*rsqrt(max(2.f*R,.02f)) : 0.f);
+            float fPuff=(puffHz>0.f) ? puffHz : ((puffHz<0.f) ? 0.f :
+                max(.35f*jetSpd/(2.f*R),comb ? 1.5f*rsqrt(max(2.f*R,.02f)) : 0.f));
             float salt=float(uint(s.chemistry.w)%97u)*.37f;
             float az=local_noise(rHat*2.35f+float3(0.f,-age*fPuff*.65f,salt))-.5f;
-            float puff=.55f+.45f*sin(6.2831853f*fPuff*age+3.1f*az);
+            float puff=(puffHz<0.f) ? .55f : (.55f+.45f*sin(6.2831853f*fPuff*age+3.1f*az));
             float3 kh=(rHat*(axial-.12f)*1.15f-jDir*(.45f*(.55f+az)))*puff;
             float gain=1.f-exp(-dt*min(uRef/R,60.f));
             v+=kh*(.38f*s.jet.w*lip*uRef*gain);
@@ -433,6 +530,83 @@ kernel void react_fire(constant FireBox &s [[buffer(0)]],Grid wind [[texture(0)]
             v+=dt*s.jet.w*border*(shear*10.72f+fine*6.71f);
         }
         v+=dt*s.jet.w*(3.15f*eddy+2.27f*fine)*saturate(1.41f*hot+.21f*smoke);
+    }
+    float disturb=s.ext.shape1.w;
+    float shred=s.ext.shape2.x;
+    float baro=s.ext.shape2.z;
+    if (disturb>0.f || shred>0.f || baro>0.f) {
+        float3 cellH=s.span.xyz/max(s.grid.xyz,float3(1.f));
+        float hMin=max(min(cellH.x,min(cellH.y,cellH.z)),1e-5f);
+        float rRef=max(s.tip.w,2.f*hMin);
+        float vLen=length(v);
+        float uRef=max(vLen,max(jetSpd,comb ? sqrt(max(2.f*rRef*9.81f,1e-4f)) : .25f*rRef));
+        float freqRef=clamp(uRef/max(2.f*rRef,1e-4f),.5f,12.f);
+        float cflDv=.35f*hMin/max(dt,1e-5f);
+        if (disturb>0.f) {
+            // Edge-masked high-frequency disturbance: active on the plume boundary
+            // shell (0.02 < rho < 0.7 or steep |grad(rho)|), zero in empty air & deep core.
+            float rhoD=smoke+hot;
+            if (rhoD>.005f) {
+                float3 gRho=float3(voxel(q,n.r).y-voxel(q,n.l).y,
+                                   voxel(q,n.t).y-voxel(q,n.b).y,
+                                   voxel(q,n.k).y-voxel(q,n.f).y);
+                float shell=smoothstep(.015f,.08f,rhoD)*(1.f-smoothstep(.45f,.75f,rhoD));
+                float gShell=smoothstep(.01f,.18f,length(gRho))*smoothstep(.005f,.04f,rhoD);
+                float edgeM=max(shell,.65f*gShell);
+                if (edgeM>0.f) {
+                    float blockSz=max(.24f*rRef,2.2f*hMin);
+                    float tauP=clamp(blockSz/max(uRef,1e-3f),.03f,.20f);
+                    float pT=age/tauP, p0=floor(pT), pf=smoothstep(0.f,1.f,pT-p0);
+                    float saltD=float(uint(s.chemistry.w)%193u)*1.17f;
+                    float3 qD=p/blockSz+float3(saltD,-saltD*.61f,saltD*.37f);
+                    float3 h0=fire_noise3(qD+float3(0.f,p0*3.17f,p0*1.41f));
+                    float3 h1=fire_noise3(qD+float3(0.f,(p0+1.f)*3.17f,(p0+1.f)*1.41f));
+                    float3 hv=mix(h0,h1,pf);
+                    if (blockSz>=3.f*hMin) {
+                        float3 q2=qD.zxy*2.07f+float3(p0*1.93f,-4.1f,2.3f);
+                        hv=.68f*hv+.32f*mix(fire_noise3(q2),fire_noise3(q2+float3(1.93f,0.f,0.f)),pf);
+                    }
+                    float mSpd=.35f+.65f*saturate(vLen/max(.35f*uRef,1e-3f));
+                    float3 dv=hv*(dt*disturb*2.8f*uRef*freqRef*edgeM*mSpd);
+                    v+=fire_clamp_dv(dv,cflDv);
+                }
+            }
+        }
+        if (shred>0.f && temp>.01f) {
+            // Temperature-gradient shredding: pinches cool flanks inward (+grad T)
+            // and pushes hot cores slightly outward (-grad T) into licking tongues.
+            float3 dT=float3(voxel(u,n.r).w-voxel(u,n.l).w,
+                             voxel(u,n.t).w-voxel(u,n.b).w,
+                             voxel(u,n.k).w-voxel(u,n.f).w);
+            float3 gTn=(dT/(2.f*max(cellH,float3(1e-5f))))*rRef;
+            float gLen=length(gTn);
+            if (gLen>1e-4f) {
+                float sT=mix(1.f,-.55f,smoothstep(.30f,.85f,temp));
+                float tGate=smoothstep(.02f,.25f,temp)*min(temp,1.5f);
+                float gMag=min(gLen,4.f);
+                float amp=dt*shred*1.6f*uRef*min(freqRef,10.f)*sT*tGate*(gMag/(1.f+.35f*gMag));
+                v+=fire_clamp_dv((gTn/gLen)*amp,cflDv);
+            }
+        }
+        if (baro>0.f && (smoke+temp)>.005f) {
+            // Interface-only baroclinic torque: h^2 * curl(grad(ln rho_gas) x g),
+            // strictly zero in uniform interiors and empty air, rolling caps into lobes.
+            float sootK=(cold && coldBuoy>smokeWeight) ? -.25f : .35f;
+            int3 ii=int3(i), dd=int3(s.grid.xyz);
+            float lc=fire_ln_rho(u,q,i,sootK);
+            float dxx=fire_ln_rho(u,q,n.r,sootK)+fire_ln_rho(u,q,n.l,sootK)-2.f*lc;
+            float dzz=fire_ln_rho(u,q,n.k,sootK)+fire_ln_rho(u,q,n.f,sootK)-2.f*lc;
+            float dxy=.25f*(fire_ln_rho(u,q,bound(ii+int3(1,1,0),dd),sootK)
+                           -fire_ln_rho(u,q,bound(ii+int3(1,-1,0),dd),sootK)
+                           -fire_ln_rho(u,q,bound(ii+int3(-1,1,0),dd),sootK)
+                           +fire_ln_rho(u,q,bound(ii+int3(-1,-1,0),dd),sootK));
+            float dyz=.25f*(fire_ln_rho(u,q,bound(ii+int3(0,1,1),dd),sootK)
+                           -fire_ln_rho(u,q,bound(ii+int3(0,-1,1),dd),sootK)
+                           -fire_ln_rho(u,q,bound(ii+int3(0,1,-1),dd),sootK)
+                           +fire_ln_rho(u,q,bound(ii+int3(0,-1,-1),dd),sootK));
+            float3 dv=float3(-dxy,dxx+dzz,-dyz)*(dt*baro*3.5f*9.81f);
+            v+=fire_clamp_dv(dv,cflDv);
+        }
     }
     float baseDrag=advRef ? .08f : .296f;
     float capSpd=comb ? max(9.5f,1.35f*burst) : (advRef ? max(7.2f,1.25f*burst) : max(4.9f,1.12f*burst));

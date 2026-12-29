@@ -58,7 +58,7 @@ typedef struct {
     id<MTLBuffer> majBounds;
     float majMax;
     bool fmDirty, init, majBoundsValid, solidBuilt;
-    uint32_t fmFlip;
+    uint32_t fmFlip, texPeriod;
     int texStep, solidLevels;
 } BsAetherSlot;
 static BsAetherSlot g_aeSlots[BS_PLUME_MAX];
@@ -66,7 +66,7 @@ static unsigned g_aeActive = 0;
 
 static inline BsAetherSlot *ae_slot(void) {
     BsAetherSlot *s = &g_aeSlots[g_aeActive];
-    if (!s->init) { s->majMax = 1.0f; s->fmDirty = true; s->texStep = -1; s->init = true; }
+    if (!s->init) { s->majMax = 1.0f; s->fmDirty = true; s->texStep = -1; s->texPeriod = 144u; s->init = true; }
     return s;
 }
 
@@ -441,6 +441,7 @@ static bool ae_step_once(id<MTLCommandBuffer> cb, const BsAetherStepSpec *sp,
             }, err, cap)) return false;
         MgLevel tml = ml;
         tml.dim.w = (uint32_t)sm->texTick;
+        tml.coarse.x = sl->texPeriod ? sl->texPeriod : 144u;
         if (!ae_dispatch(cb, &(BsAeDispatchSpec){
                 .pass = AeTexRest, .w = w, .h = h, .d = d,
                 .b0 = box, .l0 = sizeof(*box), .b1 = &tml, .l1 = sizeof(tml),
@@ -509,10 +510,22 @@ static bool ae_step_once(id<MTLCommandBuffer> cb, const BsAetherStepSpec *sp,
     return true;
 }
 
+// Convert shape.rest_period_s into an even outer-tick cycle (>= 8) so staggered
+// A/B resets stay exact even during CFL substepping (0 = legacy 144 ticks).
+static inline uint32_t ae_tex_rest_period(const BsFireBox *box) {
+    float perS = box->ext.shape4.x;
+    if (!(perS > 0.0f) || !(box->grid.w > 0.0f)) return 144u;
+    float raw = roundf(perS / box->grid.w);
+    if (!isfinite(raw) || raw < 8.0f) return 8u;
+    if (raw > 4096.0f) return 4096u;
+    return ((uint32_t)raw + 1u) & ~1u;
+}
+
 bool bs_aether_step(id<MTLCommandBuffer> cb, const BsAetherStepSpec *sp, char *err, size_t cap) {
+    BsAetherSlot *sl = ae_slot();
+    sl->texPeriod = ae_tex_rest_period(sp->box);
     int n = ae_cfl_substeps(sp->box, sp->flags);
     if (n > 1) return ae_run_substeps(cb, sp, n, err, cap);
-    BsAetherSlot *sl = ae_slot();
     bool isFm = (sp->flags & BsPlumeFlowMap) != 0;
     int tr = (sp->step - 1) & 1, tw = sp->step & 1;
     BsAeSubMeta sm = {
