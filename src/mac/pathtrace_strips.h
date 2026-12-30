@@ -198,6 +198,8 @@ static BsStripGrid trace_strip_dims(id<MTLDevice> dev, const BsTrace *frame, boo
     return g;
 }
 
+#include "pathtrace_sample_pass.h"
+
 static id<MTLComputeCommandEncoder> open_trace_encoder(
     id<MTLCommandBuffer> cb, const char *what, id<MTLComputePipelineState> pipeline,
     BsTraceProgram *program, Accel tree, BsTrace *frame, const BsTraceExtra *traceExtra,
@@ -326,7 +328,10 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
         }
     }
     const bool cropped = rx > 0u || ry > 0u || rw < w || rh < h;
-    const BsStripGrid sg = trace_strip_dims(cb.device, frame, volume, lanes, rw, w);
+    BsStripGrid sg = trace_strip_dims(cb.device, frame, volume, lanes, rw, w);
+    BsSamplePass pass = {};
+    if (program.flatLoop && !sample_pass_init(&pass, cb.device, &sg, rw, rh, (uint32_t)c[BS_CAM_SPP],
+            (uint32_t)c[BS_CAM_BOUNCES], frame->groomIndices != nil, err, cap)) return nil;
     const bool adaptWave = sg.adaptWave;
     const uint32_t numWaves = sg.numWaves;
     const uint32_t *waveStart = sg.waveStart, *waveEnd = sg.waveEnd;
@@ -351,7 +356,7 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
     const bool canRetry = !frame->viewerBatch && !adaptWave;
     const bool isolateCb = canRetry && (syncStrips || sg.alphaCount >= 64u ||
                            (!sg.hardwareRT && sg.alphaCount > 0u) || pacer.simLeft > 0u);
-    const bool tiled = (alignGrid ? sg.cols - (rx % sg.cols) : pacer.cols) < rw ||
+    const bool tiled = pass.prefix || (alignGrid ? sg.cols - (rx % sg.cols) : pacer.cols) < rw ||
                        (alignGrid ? sg.rows - (ry % sg.rows) : pacer.rows) < rh || isolateCb;
     auto traceExtra = frame->extra;
     static_assert(sizeof(traceExtra) == 128, "TraceExtra ABI");
@@ -375,7 +380,9 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
     }
     uint64_t adaptWavePx[AdaptMaxWaves] = {}, adaptTotSamples = 0;
     const NSUInteger singleIdx = volume ? 1u : 0u;
-    NSUInteger depth = syncStrips ? 1 : StripRing;
+    // A failed pass can leave a partial prefix. Keep just one in flight
+    // so retry can replay both spatial children from sample zero.
+    NSUInteger depth = syncStrips || pass.prefix ? 1 : StripRing;
     if (interruptible) depth = MIN(depth, 2u);
     if (adaptWave && depth > AdaptRing) depth = AdaptRing;
     if (tiled && (uint64_t)pacer.cols * (uint64_t)pacer.rows >= HeavyStripPixels) depth = MIN(depth, 2u);
@@ -391,7 +398,7 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
     NSUInteger head = 0, pending = 0;
     bool didSplitAdapt = false;
     while (true) {
-        const bool hasMore = bs_strip_pacer_has_next(&pacer);
+        const bool hasMore = pass.start || bs_strip_pacer_has_next(&pacer);
         const NSUInteger maxFlight = pacer.throttled ? 1u : depth;
         if (tiled && pending > 0 && (!hasMore || pending >= maxFlight)) {
             id<MTLCommandBuffer> doneCb = ringCb[head];
@@ -422,6 +429,7 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
                         failed[nFailed++] = oRect;
                     }
                 }
+                pass.start = 0;
                 head = 0u;
                 for (NSUInteger fi = nFailed; fi > 0u; --fi)
                     if (!bs_strip_pacer_requeue_split(&pacer, failed[fi - 1u])) goto fail;
@@ -430,7 +438,7 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
                 usleep(BsPaceRetryUs);
                 continue;
             }
-            if (gpuMs > 0.0 && bs_strip_pacer_note_ms(&pacer, (uint64_t)doneRect.w * doneRect.h, gpuMs)) {
+            if (sample_pass_complete(&pass, &pacer, doneRect, gpuMs)) {
                 bs_strip_pace_record(&paceKey, pacer.maxPx);
                 usleep(BsPaceSlowUs);
             }
@@ -440,7 +448,7 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
             continue;
         }
         if (!hasMore) break;
-        const BsStripRect rect = bs_strip_pacer_next(&pacer);
+        const BsStripRect rect = pass.start ? pass.tile : bs_strip_pacer_next(&pacer);
         const uint32_t x = rect.x, y = rect.y, nx = rect.x + rect.w, ny = rect.y + rect.h;
         if (interruptible && tiled && !cb) {
             struct pollfd input = { .fd = 0, .events = POLLIN };
@@ -577,6 +585,7 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
                 }
             }
         } else {
+            if (pass.prefix) sample_pass_bind(&pass, ce, rect);
             MTLSize group=lanes==1 ? ((!volume && program.flatLoop) ? MTLSizeMake(8,4,1) : MTLSizeMake(16,8,1))
                                    : MTLSizeMake(32,2,1);
             NSUInteger span=tile.size.width;
@@ -647,7 +656,8 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
             fprintf(stderr, "trace: fixed %ux%u%s spp=%.0f lanes=%u trace_ms=%.1f\n",
                     w, h, regBuf, c[BS_CAM_SPP], lanes, ms);
         }
-        if (pacer.tiles > 1u || pacer.retries > 0u || pacer.shrinks > 0u)
+        if (pass.prefix) fprintf(stderr, "trace: sample passes=%u step=%u\n", pass.passes, pass.step);
+        if (pass.prefix || pacer.tiles > 1u || pacer.retries > 0u || pacer.shrinks > 0u)
             fprintf(stderr, "trace: pace tiles=%u shrinks=%u retries=%u max_cb_ms=%.2f min_tile=%ux%u\n",
                     pacer.tiles, pacer.shrinks, pacer.retries, pacer.maxCbMs, pacer.minW, pacer.minH);
     }

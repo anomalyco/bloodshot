@@ -117,7 +117,7 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
                         device uchar *adaptAlive [[buffer(29)]],
                         constant uint2 &batch [[buffer(7)]], device AdaptState *prefix [[buffer(30)]],
                         constant TraceGrid &tg [[buffer(8)]], uint2 grid [[thread_position_in_grid]],
-                        uint simdLane [[thread_index_in_simdgroup]]) {
+                        uint2 dispatchSize [[threads_per_grid]], uint simdLane [[thread_index_in_simdgroup]]) {
     uint2 start=tg.start, origin=tg.origin, full=tg.full;
     bool refine=studio_mis && cam.shutter.w>cam.quality.x;
     bool extraPass=refine && start.y==~0u;
@@ -283,7 +283,12 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
     if (batch.y) {
         useMemo=false;
         visit0=batch.x+shard;
-        count=batch.x+uint(cam.quality.x);
+        // Fixed surface passes use absolute [start,end) sample IDs and
+        // a tile-local prefix. Viewer batches keep their full-frame index.
+        if (flat_loop) {
+            pixel=grid.y*dispatchSize.x+grid.x;
+            count=batch.y;
+        } else count=batch.x+uint(cam.quality.x);
         if (batch.x && !shard) {
             AdaptState prev=prefix[pixel];
             a=prev.a; b=prev.b;
