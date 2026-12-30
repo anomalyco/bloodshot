@@ -1,211 +1,70 @@
 /// Optional deterministic OGC-style offset barrier and trust-region
 /// (`gamma_p = 0.45`, Chen et al. 2025) cloth-cloth self-contact for `AvbdWorld`:
-/// counting-sort spatial hash, canonical-order VV, VT, and IPC-mollified EE
-/// proximity, `C^2` log-barrier + ALM normal, and coupled Coulomb friction.
+/// canonical-order VV, VT, and IPC-mollified EE proximity, `C^2` log-barrier +
+/// ALM normal, and coupled Coulomb friction. Spatial-hash rebuilds and dual
+/// bookkeeping live in `self_contact_grid.blood`.
 namespace bloodshot
 
 priv const AVBD_MAX_TRI_CELLS: i64 = 256
-priv const AVBD_SELF_KEY_MASK: u64 = 0x3FFF_FFFFu64
 
 @inline
-priv fn encode_self_key(kind: u32, a: u64, b: u64) -> u64 {
-    ((kind.to_u64() & 0x3u64) << 60) | ((a & AVBD_SELF_KEY_MASK) << 30) | (b & AVBD_SELF_KEY_MASK)
+priv fn AvbdSelfContact.clamp01(x: f64) -> f64 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
 }
 
 @inline
-priv fn AvbdWorld.self_key_bodies(w: AvbdWorld, key: u64) -> Option<(u64, u64)> {
-    let kind = key >> 60
-    let ka = (key >> 30) & AVBD_SELF_KEY_MASK
-    let kb = key & AVBD_SELF_KEY_MASK
-    if kind == AVBD_SELF_VV.to_u64() {
-        if ka >= w.pos.len() || kb >= w.pos.len() { return .None }
-        .Some((w.vert_body[ka].to_u64(), w.vert_body[kb].to_u64()))
-    } else if kind == AVBD_SELF_VT.to_u64() {
-        if ka >= w.tris.len() || kb >= w.pos.len() { return .None }
-        .Some((w.tris[ka].body.to_u64(), w.vert_body[kb].to_u64()))
-    } else if kind == AVBD_SELF_EE.to_u64() {
-        if ka >= w.edges.len() || kb >= w.edges.len() { return .None }
-        let va = w.edges[ka].a.to_u64()
-        let vb = w.edges[kb].a.to_u64()
-        .Some((w.vert_body[va].to_u64(), w.vert_body[vb].to_u64()))
+priv fn AvbdSelfContact.f64_finite(x: f64) -> bool {
+    (std.f64.to_bits(x) & 0x7ff0_0000_0000_0000u64) != 0x7ff0_0000_0000_0000u64
+}
+
+@inline
+priv fn AvbdSelfContact.sort_cands(mut buf: Vec<u32>) {
+    let n = buf.len()
+    if n <= 1 { return }
+    if n <= 24 {
+        let s = buf.items.slice_mut(0, n)
+        for i in 1..n {
+            let key = s[i]
+            let j = i
+            while j > 0 && s[j - 1] > key {
+                s[j] = s[j - 1]
+                j -= 1
+            }
+            s[j] = key
+        }
     } else {
-        .None
-    }
-}
-
-/// Propagate grounding (and, when `include_quiet`, coupled-island rest eligibility)
-/// across active inter-body OGC self-contact duals to a fixed point with zero allocs.
-priv fn propagate_self_islands(w: AvbdWorld, mut sc: AvbdScratch, include_quiet: bool) {
-    let nb = w.bodies.len()
-    if nb < 2 || w.self_duals.is_empty() { return }
-    for _ in 0..nb {
-        let changed = false
-        for k in 0..w.self_duals.len() {
-            let e = w.self_duals[k]
-            if !(e.dual.lam_n < 0.0) { continue }
-            let .Some((ba, bb)) = w.self_key_bodies(e.key) else { continue }
-            if ba == bb { continue }
-            if sc.body_touched[ba] != sc.body_touched[bb] {
-                sc.body_touched[ba] = true; sc.body_touched[bb] = true; changed = true
-            }
-            if include_quiet {
-                if sc.body_quiet[ba] != sc.body_quiet[bb] {
-                    sc.body_quiet[ba] = false; sc.body_quiet[bb] = false; changed = true
-                }
-                if sc.body_snap[ba] != sc.body_snap[bb] {
-                    sc.body_snap[ba] = false; sc.body_snap[bb] = false; changed = true
-                }
-            }
-        }
-        if !changed { break }
-    }
-}
-
-/// Reduced (harmonic) effective mass of two contacting cloth primitives so a heavy
-/// lower sheet never inflates the initial penalty stiffness of a light upper sheet.
-@inline
-priv fn reduced_pair_mass(ma: f64, mb: f64) -> f64 {
-    if ma > 0.0 && mb > 0.0 { (ma * mb) / (ma + mb) }
-    else if ma > 0.0 { ma }
-    else { mb }
-}
-
-@inline
-priv fn initial_self_penalties(m_eff: f64, inv_h2: f64) -> (f64, f64) {
-    let base = m_eff * inv_h2
-    let kn = std.f64.clamp(20.0 * base, 1.0, AVBD_K_MAX)
-    let kt = std.f64.clamp(10.0 * base, 1.0, AVBD_K_MAX)
-    (kn, kt)
-}
-
-/// Mark all vertices referenced by active persistent OGC self-contact duals.
-priv fn mark_self_dual_verts(w: AvbdWorld, mut flags: Vec<bool>) {
-    for k in 0..w.self_duals.len() {
-        let e = w.self_duals[k]
-        if !(e.dual.lam_n < 0.0) { continue }
-        let kind = e.key >> 60
-        let ka = (e.key >> 30) & AVBD_SELF_KEY_MASK
-        let kb = e.key & AVBD_SELF_KEY_MASK
-        if kind == AVBD_SELF_VV.to_u64() {
-            if ka < flags.len() && kb < flags.len() { flags[ka] = true; flags[kb] = true }
-        } else if kind == AVBD_SELF_VT.to_u64() {
-            if ka < w.tris.len() && kb < flags.len() {
-                let t = w.tris[ka]
-                flags[t.a.to_u64()] = true; flags[t.b.to_u64()] = true; flags[t.c.to_u64()] = true
-                flags[kb] = true
-            }
-        } else if kind == AVBD_SELF_EE.to_u64() {
-            if ka < w.edges.len() && kb < w.edges.len() {
-                let (e0, e1) = (w.edges[ka], w.edges[kb])
-                flags[e0.a.to_u64()] = true; flags[e0.b.to_u64()] = true
-                flags[e1.a.to_u64()] = true; flags[e1.b.to_u64()] = true
-            }
-        }
+        buf.sort()
     }
 }
 
 @inline
-priv fn mark_self_contact_verts(c: AvbdSelfContact, mut flags: Vec<bool>) {
-    flags[c.i0.to_u64()] = true
-    flags[c.i1.to_u64()] = true
-    if c.kind != AVBD_SELF_VV {
-        flags[c.i2.to_u64()] = true
-        flags[c.i3.to_u64()] = true
-    }
-}
-
-priv fn selfgrid_finish(mut g: AvbdSelfGrid, n: u64, table_size: u64, inv_cell: f32) {
-    let mask = table_size - 1
-    let start: u32 = 0u32
-    for b in 0..table_size {
-        let c = g.counts[b]
-        g.counts[b] = start
-        start += c
-    }
-    g.counts[table_size] = start
-    fill_scratch_vec(mut g.cursor, table_size, 0u32)
-    for b in 0..table_size { g.cursor[b] = g.counts[b] }
-    fill_scratch_vec(mut g.entries, n, 0u32)
-    for i in 0..n {
-        let h = spatial_hash_cell(g.cx[i], g.cy[i], g.cz[i], mask)
-        g.entries[g.cursor[h].to_u64()] = i.to_u32()
-        g.cursor[h] += 1u32
-    }
-    g.mask = mask
-    g.inv_cell = inv_cell
-}
-
-priv fn selfgrid_rebuild_verts(mut g: AvbdSelfGrid, pts: [space3d.Vec3], cell: f32) {
-    let n = pts.len()
-    let inv_cell = 1.0 / std.num.max<f32>(cell, 1.0e-4)
-    let table_size: u64 = 64
-    while table_size < n * 2 && table_size < 65536 { table_size *= 2 }
-    let mask = table_size - 1
-    fill_scratch_vec(mut g.cx, n, 0i32)
-    fill_scratch_vec(mut g.cy, n, 0i32)
-    fill_scratch_vec(mut g.cz, n, 0i32)
-    fill_scratch_vec(mut g.counts, table_size + 1, 0u32)
-    for i in 0..n {
-        let p = pts[i]
-        let ix = spatial_cell_coord(p.x.to_f32(), inv_cell)
-        let iy = spatial_cell_coord(p.y.to_f32(), inv_cell)
-        let iz = spatial_cell_coord(p.z.to_f32(), inv_cell)
-        g.cx[i] = ix; g.cy[i] = iy; g.cz[i] = iz
-        g.counts[spatial_hash_cell(ix, iy, iz, mask)] += 1u32
-    }
-    selfgrid_finish(mut g, n, table_size, inv_cell)
-}
-
-priv fn selfgrid_rebuild_edges(mut g: AvbdSelfGrid, pts: [space3d.Vec3], edges: [AvbdEdge], cell: f32) {
-    let n = edges.len()
-    let inv_cell = 1.0 / std.num.max<f32>(cell, 1.0e-4)
-    let table_size: u64 = 64
-    while table_size < n * 2 && table_size < 65536 { table_size *= 2 }
-    let mask = table_size - 1
-    fill_scratch_vec(mut g.cx, n, 0i32)
-    fill_scratch_vec(mut g.cy, n, 0i32)
-    fill_scratch_vec(mut g.cz, n, 0i32)
-    fill_scratch_vec(mut g.counts, table_size + 1, 0u32)
-    for i in 0..n {
-        let e = edges[i]
-        let m = pts[e.a.to_u64()].add(pts[e.b.to_u64()]).scaled(0.5)
-        let ix = spatial_cell_coord(m.x.to_f32(), inv_cell)
-        let iy = spatial_cell_coord(m.y.to_f32(), inv_cell)
-        let iz = spatial_cell_coord(m.z.to_f32(), inv_cell)
-        g.cx[i] = ix; g.cy[i] = iy; g.cz[i] = iz
-        g.counts[spatial_hash_cell(ix, iy, iz, mask)] += 1u32
-    }
-    selfgrid_finish(mut g, n, table_size, inv_cell)
+priv fn AvbdSelfContact.axis_slop(lo: f64, hi: f64, pad: f64) -> f64 {
+    let al = if lo < 0.0 { -lo } else { lo }
+    let ah = if hi < 0.0 { -hi } else { hi }
+    let m = if al > ah { al } else { ah }
+    pad + 1.0e-12 * (1.0 + pad + m)
 }
 
 @inline
-priv fn selfgrid_append_cell(g: AvbdSelfGrid, ix: i32, iy: i32, iz: i32, min_id: u32, mut out: Vec<u32>) {
-    let h = spatial_hash_cell(ix, iy, iz, g.mask)
-    for k in g.counts[h].to_u64()..g.counts[h + 1].to_u64() {
-        let id = g.entries[k]
-        if id < min_id { continue }
-        let iu = id.to_u64()
-        if g.cx[iu] == ix && g.cy[iu] == iy && g.cz[iu] == iz { out.push(id) }
-    }
-}
-
 priv fn closest_segment_pair(
     p1: space3d.Vec3, q1: space3d.Vec3, p2: space3d.Vec3, q2: space3d.Vec3,
 ) -> (f64, f64) {
-    let d1 = q1.sub(p1)
-    let d2 = q2.sub(p2)
-    let r = p1.sub(p2)
-    let (a, e, f) = (f64vec_len2(d1), f64vec_len2(d2), d2.dot(r))
+    let d1x = q1.x - p1.x; let d1y = q1.y - p1.y; let d1z = q1.z - p1.z
+    let d2x = q2.x - p2.x; let d2y = q2.y - p2.y; let d2z = q2.z - p2.z
+    let rx = p1.x - p2.x; let ry = p1.y - p2.y; let rz = p1.z - p2.z
+    let a = d1x * d1x + d1y * d1y + d1z * d1z
+    let e = d2x * d2x + d2y * d2y + d2z * d2z
+    let f = d2x * rx + d2y * ry + d2z * rz
     if a <= 1.0e-18 && e <= 1.0e-18 { return (0.0, 0.0) }
-    if a <= 1.0e-18 { return (0.0, std.f64.clamp(f / e, 0.0, 1.0)) }
-    let c = d1.dot(r)
-    if e <= 1.0e-18 { return (std.f64.clamp(-c / a, 0.0, 1.0), 0.0) }
-    let b = d1.dot(d2)
+    if a <= 1.0e-18 { return (0.0, AvbdSelfContact.clamp01(f / e)) }
+    let c = d1x * rx + d1y * ry + d1z * rz
+    if e <= 1.0e-18 { return (AvbdSelfContact.clamp01(-c / a), 0.0) }
+    let b = d1x * d2x + d1y * d2y + d1z * d2z
     let denom = a * e - b * b
-    let s = if denom > 1.0e-18 { std.f64.clamp((b * f - c * e) / denom, 0.0, 1.0) } else { 0.0 }
+    let s = if denom > 1.0e-18 { AvbdSelfContact.clamp01((b * f - c * e) / denom) } else { 0.0 }
     let t_raw = (b * s + f) / e
-    if t_raw < 0.0 { (std.f64.clamp(-c / a, 0.0, 1.0), 0.0) }
-    else if t_raw > 1.0 { (std.f64.clamp((b - c) / a, 0.0, 1.0), 1.0) }
+    if t_raw < 0.0 { (AvbdSelfContact.clamp01(-c / a), 0.0) }
+    else if t_raw > 1.0 { (AvbdSelfContact.clamp01((b - c) / a), 1.0) }
     else { (s, t_raw) }
 }
 
@@ -219,9 +78,23 @@ priv fn tighten_ogc_trust(mut trust: Vec<f64>, idx: u64, d: f64) {
 
 @inline
 priv fn eval_self_diff(c: AvbdSelfContact, pts: [space3d.Vec3]) -> space3d.Vec3 {
-    let v = f64vec_add_scaled(pts[c.i0.to_u64()].scaled(c.w0.to_f64()), pts[c.i1.to_u64()], c.w1.to_f64())
-    if c.kind == AVBD_SELF_VV { return v }
-    f64vec_add_scaled(f64vec_add_scaled(v, pts[c.i2.to_u64()], c.w2.to_f64()), pts[c.i3.to_u64()], c.w3.to_f64())
+    let p0 = pts[c.i0.to_u64()]
+    let p1 = pts[c.i1.to_u64()]
+    let w0 = c.w0.to_f64()
+    let w1 = c.w1.to_f64()
+    let vx = p0.x * w0 + p1.x * w1
+    let vy = p0.y * w0 + p1.y * w1
+    let vz = p0.z * w0 + p1.z * w1
+    if c.kind == AVBD_SELF_VV { return space3d.Vec3 { x: vx, y: vy, z: vz } }
+    let p2 = pts[c.i2.to_u64()]
+    let p3 = pts[c.i3.to_u64()]
+    let w2 = c.w2.to_f64()
+    let w3 = c.w3.to_f64()
+    space3d.Vec3 {
+        x: (vx + p2.x * w2) + p3.x * w3,
+        y: (vy + p2.y * w2) + p3.y * w3,
+        z: (vz + p2.z * w2) + p3.z * w3,
+    }
 }
 
 @inline
@@ -236,14 +109,16 @@ priv fn AvbdWorld.emit_vv_candidates(
     w: AvbdWorld, mut sc: AvbdScratch, i: u64, d_pad: f64, inv_h2: f64, cfg_mu: f32,
 ) {
     let (pi, ri) = (sc.prev[i], w.radius[i])
+    let mi_pos = w.mass[i] > 0.0
     for k in 0..sc.cand_buf.len() {
         let j = sc.cand_buf[k].to_u64()
+        if !(mi_pos || w.mass[j] > 0.0) { continue }
         if neighbors_within_two_rings(w, i, j) { continue }
-        if !(w.mass[i] > 0.0 || w.mass[j] > 0.0) { continue }
         let h_sep = ri + w.radius[j]
         let lim = h_sep + d_pad
-        let dv = pi.sub(sc.prev[j])
-        let d2 = f64vec_len2(dv)
+        let pj = sc.prev[j]
+        let dv = space3d.Vec3 { x: pi.x - pj.x, y: pi.y - pj.y, z: pi.z - pj.z }
+        let d2 = dv.x * dv.x + dv.y * dv.y + dv.z * dv.z
         if !(d2 < lim * lim) { continue }
         let d = std.f64.sqrt(d2)
         tighten_ogc_trust(mut sc.trust_rad, i, d)
@@ -264,32 +139,93 @@ priv fn AvbdWorld.emit_vv_candidates(
     }
 }
 
+@overflow(wrap)
+priv fn AvbdWorld.collect_vv_self(
+    w: AvbdWorld, mut sc: AvbdScratch, d_pad: f64, inv_h2: f64, cfg_mu: f32,
+) {
+    let np = w.pos.len()
+    let rad = w.radius.view_of()
+    let mask = sc.self_grid.mask
+    for i in 0..np {
+        sc.cand_buf.clear()
+        {
+            let prev = sc.prev.view_of()
+            let counts = sc.self_grid.counts.view_of()
+            let entries = sc.self_grid.entries.view_of()
+            let (cx, cy, cz) = (sc.self_grid.cx.view_of(), sc.self_grid.cy.view_of(), sc.self_grid.cz.view_of())
+            let (ix, iy, iz) = (cx[i], cy[i], cz[i])
+            let (pi, ri) = (prev[i], rad[i])
+            let min_id = (i + 1).to_u32()
+            for dz in -1i32..=1i32 {
+                let qz = iz + dz
+                let hz = (qz.to_i64() + 2000000i64).to_u64() * 283923481u64
+                for dy in -1i32..=1i32 {
+                    let qy = iy + dy
+                    let hyz = ((qy.to_i64() + 2000000i64).to_u64() * 689287499u64) ^ hz
+                    for dx in -1i32..=1i32 {
+                        let qx = ix + dx
+                        let h = (((qx.to_i64() + 2000000i64).to_u64() * 92837111u64) ^ hyz) & mask
+                        for k in counts[h].to_u64()..counts[h + 1].to_u64() {
+                            let id = entries[k]
+                            if id < min_id { continue }
+                            let j = id.to_u64()
+                            if cx[j] != qx || cy[j] != qy || cz[j] != qz { continue }
+                            let pj = prev[j]
+                            let lim = ri + rad[j] + d_pad
+                            let dvx = pi.x - pj.x; let dvy = pi.y - pj.y; let dvz = pi.z - pj.z
+                            if dvx * dvx + dvy * dvy + dvz * dvz < lim * lim {
+                                sc.cand_buf.push(id)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !sc.cand_buf.is_empty() {
+            AvbdSelfContact.sort_cands(mut sc.cand_buf)
+            w.emit_vv_candidates(mut sc, i, d_pad, inv_h2, cfg_mu)
+        }
+    }
+}
+
 priv fn AvbdWorld.emit_vt_candidates(
     w: AvbdWorld, mut sc: AvbdScratch, ti: u64, t: AvbdTri, d_pad: f64, inv_h2: f64, cfg_mu: f32,
 ) {
     let (ia, ib, ic) = (t.a.to_u64(), t.b.to_u64(), t.c.to_u64())
     let (pa, pb, pc) = (sc.prev[ia], sc.prev[ib], sc.prev[ic])
-    let tri_n = f64vec_unit_or(pb.sub(pa).cross(pc.sub(pa)), space3d.Vec3.new(0.0, 1.0, 0.0))
+    let (ra, rb, rc) = (w.radius[ia], w.radius[ib], w.radius[ic])
+    let tri_dyn = w.mass[ia] > 0.0 || w.mass[ib] > 0.0 || w.mass[ic] > 0.0
     for k in 0..sc.cand_buf.len() {
         let iv = sc.cand_buf[k].to_u64()
+        if !(tri_dyn || w.mass[iv] > 0.0) { continue }
+        let pv = sc.prev[iv]
+        let (wa, wb, wc) = closest_bary_origin_f64(
+            space3d.Vec3 { x: pa.x - pv.x, y: pa.y - pv.y, z: pa.z - pv.z },
+            space3d.Vec3 { x: pb.x - pv.x, y: pb.y - pv.y, z: pb.z - pv.z },
+            space3d.Vec3 { x: pc.x - pv.x, y: pc.y - pv.y, z: pc.z - pv.z },
+        )
+        if wa > 0.999 || wb > 0.999 || wc > 0.999 { continue }
+        let qx = (pa.x * wa + pb.x * wb) + pc.x * wc
+        let qy = (pa.y * wa + pb.y * wb) + pc.y * wc
+        let qz = (pa.z * wa + pb.z * wb) + pc.z * wc
+        let h_sep = w.radius[iv] + wa * ra + wb * rb + wc * rc
+        let lim = h_sep + d_pad
+        let dv = space3d.Vec3 { x: pv.x - qx, y: pv.y - qy, z: pv.z - qz }
+        let d2 = dv.x * dv.x + dv.y * dv.y + dv.z * dv.z
+        if !(d2 < lim * lim) { continue }
         if neighbors_within_two_rings(w, iv, ia) || neighbors_within_two_rings(w, iv, ib)
             || neighbors_within_two_rings(w, iv, ic) { continue }
-        if !(w.mass[iv] > 0.0 || w.mass[ia] > 0.0 || w.mass[ib] > 0.0 || w.mass[ic] > 0.0) { continue }
-        let pv = sc.prev[iv]
-        let (wa, wb, wc) = closest_bary_origin_f64(pa.sub(pv), pb.sub(pv), pc.sub(pv))
-        if wa > 0.999 || wb > 0.999 || wc > 0.999 { continue }
-        let q = f64vec_add_scaled(f64vec_add_scaled(pa.scaled(wa), pb, wb), pc, wc)
-        let h_sep = w.radius[iv] + wa * w.radius[ia] + wb * w.radius[ib] + wc * w.radius[ic]
-        let lim = h_sep + d_pad
-        let dv = pv.sub(q)
-        let d2 = f64vec_len2(dv)
-        if !(d2 < lim * lim) { continue }
         let d = std.f64.sqrt(d2)
         tighten_ogc_trust(mut sc.trust_rad, iv, d)
         tighten_ogc_trust(mut sc.trust_rad, ia, d)
         tighten_ogc_trust(mut sc.trust_rad, ib, d)
         tighten_ogc_trust(mut sc.trust_rad, ic, d)
-        let n = if d > 1.0e-9 { dv.scaled(1.0 / d) } else { tri_n }
+        let n = if d > 1.0e-9 {
+            let inv_d = 1.0 / d
+            space3d.Vec3 { x: dv.x * inv_d, y: dv.y * inv_d, z: dv.z * inv_d }
+        } else {
+            f64vec_unit_or(pb.sub(pa).cross(pc.sub(pa)), space3d.Vec3.new(0.0, 1.0, 0.0))
+        }
         let ft = (wa * w.friction[ia] + wb * w.friction[ib] + wc * w.friction[ic]).to_f32()
         let mu = combine_self_friction(w.friction[iv].to_f32(), ft, cfg_mu)
         let mt = wa * vertex_total_mass(w, sc, ia) + wb * vertex_total_mass(w, sc, ib) + wc * vertex_total_mass(w, sc, ic)
@@ -307,6 +243,7 @@ priv fn AvbdWorld.emit_vt_candidates(
     }
 }
 
+@overflow(wrap)
 priv fn AvbdWorld.collect_vt_self(
     w: AvbdWorld, mut sc: AvbdScratch, max_r: f64, max_edge: f64, d_pad: f64, inv_h2: f64, cfg_mu: f32,
 ) {
@@ -318,32 +255,75 @@ priv fn AvbdWorld.collect_vt_self(
         selfgrid_rebuild_verts(mut sc.self_grid, sc.prev.view_of(), max_edge.to_f32())
     }
     let inv_c = sc.self_grid.inv_cell
-    for ti in 0..w.tris.len() {
-        let t = w.tris[ti]
+    let mask = sc.self_grid.mask
+    let tris = w.tris.view_of()
+    let rad = w.radius.view_of()
+    for ti in 0..tris.len() {
+        let t = tris[ti]
         let (ia, ib, ic) = (t.a.to_u64(), t.b.to_u64(), t.c.to_u64())
-        let (pa, pb, pc) = (sc.prev[ia], sc.prev[ib], sc.prev[ic])
-        let pad = max_r + std.f64.max(w.radius[ia], std.f64.max(w.radius[ib], w.radius[ic])) + d_pad
-        let x0 = spatial_cell_coord((std.f64.min(pa.x, std.f64.min(pb.x, pc.x)) - pad).to_f32(), inv_c)
-        let x1 = spatial_cell_coord((std.f64.max(pa.x, std.f64.max(pb.x, pc.x)) + pad).to_f32(), inv_c)
-        let y0 = spatial_cell_coord((std.f64.min(pa.y, std.f64.min(pb.y, pc.y)) - pad).to_f32(), inv_c)
-        let y1 = spatial_cell_coord((std.f64.max(pa.y, std.f64.max(pb.y, pc.y)) + pad).to_f32(), inv_c)
-        let z0 = spatial_cell_coord((std.f64.min(pa.z, std.f64.min(pb.z, pc.z)) - pad).to_f32(), inv_c)
-        let z1 = spatial_cell_coord((std.f64.max(pa.z, std.f64.max(pb.z, pc.z)) + pad).to_f32(), inv_c)
-        let cells = (x1 - x0 + 1).to_i64() * (y1 - y0 + 1).to_i64() * (z1 - z0 + 1).to_i64()
         sc.cand_buf.clear()
-        if cells <= AVBD_MAX_TRI_CELLS {
-            for iz in z0..=z1 {
-                for iy in y0..=y1 {
-                    for ix in x0..=x1 {
-                        selfgrid_append_cell(sc.self_grid, ix, iy, iz, 0u32, mut sc.cand_buf)
+        let need_sort = false
+        {
+            let prev = sc.prev.view_of()
+            let (pa, pb, pc) = (prev[ia], prev[ib], prev[ic])
+            let (ra, rb, rc) = (rad[ia], rad[ib], rad[ic])
+            let rbc = if rb > rc { rb } else { rc }
+            let pad = max_r + (if ra > rbc { ra } else { rbc }) + d_pad
+            let mnx = if pa.x < pb.x { if pa.x < pc.x { pa.x } else { pc.x } } else { if pb.x < pc.x { pb.x } else { pc.x } }
+            let mxx = if pa.x > pb.x { if pa.x > pc.x { pa.x } else { pc.x } } else { if pb.x > pc.x { pb.x } else { pc.x } }
+            let mny = if pa.y < pb.y { if pa.y < pc.y { pa.y } else { pc.y } } else { if pb.y < pc.y { pb.y } else { pc.y } }
+            let mxy = if pa.y > pb.y { if pa.y > pc.y { pa.y } else { pc.y } } else { if pb.y > pc.y { pb.y } else { pc.y } }
+            let mnz = if pa.z < pb.z { if pa.z < pc.z { pa.z } else { pc.z } } else { if pb.z < pc.z { pb.z } else { pc.z } }
+            let mxz = if pa.z > pb.z { if pa.z > pc.z { pa.z } else { pc.z } } else { if pb.z > pc.z { pb.z } else { pc.z } }
+            let x0 = spatial_cell_coord((mnx - pad).to_f32(), inv_c)
+            let x1 = spatial_cell_coord((mxx + pad).to_f32(), inv_c)
+            let y0 = spatial_cell_coord((mny - pad).to_f32(), inv_c)
+            let y1 = spatial_cell_coord((mxy + pad).to_f32(), inv_c)
+            let z0 = spatial_cell_coord((mnz - pad).to_f32(), inv_c)
+            let z1 = spatial_cell_coord((mxz + pad).to_f32(), inv_c)
+            let px = AvbdSelfContact.axis_slop(mnx, mxx, pad)
+            let py = AvbdSelfContact.axis_slop(mny, mxy, pad)
+            let pz = AvbdSelfContact.axis_slop(mnz, mxz, pad)
+            let (bx0, bx1) = (mnx - px, mxx + px)
+            let (by0, by1) = (mny - py, mxy + py)
+            let (bz0, bz1) = (mnz - pz, mxz + pz)
+            let cells = (x1 - x0 + 1).to_i64() * (y1 - y0 + 1).to_i64() * (z1 - z0 + 1).to_i64()
+            if cells <= AVBD_MAX_TRI_CELLS {
+                let counts = sc.self_grid.counts.view_of()
+                let entries = sc.self_grid.entries.view_of()
+                let (cx, cy, cz) = (sc.self_grid.cx.view_of(), sc.self_grid.cy.view_of(), sc.self_grid.cz.view_of())
+                for iz in z0..=z1 {
+                    let hz = (iz.to_i64() + 2000000i64).to_u64() * 283923481u64
+                    for iy in y0..=y1 {
+                        let hyz = ((iy.to_i64() + 2000000i64).to_u64() * 689287499u64) ^ hz
+                        for ix in x0..=x1 {
+                            let h = (((ix.to_i64() + 2000000i64).to_u64() * 92837111u64) ^ hyz) & mask
+                            for k in counts[h].to_u64()..counts[h + 1].to_u64() {
+                                let id = entries[k]
+                                if id == t.a || id == t.b || id == t.c { continue }
+                                let iv = id.to_u64()
+                                if cx[iv] != ix || cy[iv] != iy || cz[iv] != iz { continue }
+                                let pv = prev[iv]
+                                if pv.x < bx0 || pv.x > bx1 || pv.y < by0 || pv.y > by1 || pv.z < bz0 || pv.z > bz1 { continue }
+                                sc.cand_buf.push(id)
+                            }
+                        }
                     }
                 }
+                need_sort = true
+            } else {
+                for v in 0..np {
+                    if v == ia || v == ib || v == ic { continue }
+                    let pv = prev[v]
+                    if pv.x < bx0 || pv.x > bx1 || pv.y < by0 || pv.y > by1 || pv.z < bz0 || pv.z > bz1 { continue }
+                    sc.cand_buf.push(v.to_u32())
+                }
             }
-            if sc.cand_buf.len() > 1 { sc.cand_buf.sort() }
-        } else {
-            for v in 0..np { sc.cand_buf.push(v.to_u32()) }
         }
-        w.emit_vt_candidates(mut sc, ti, t, d_pad, inv_h2, cfg_mu)
+        if !sc.cand_buf.is_empty() {
+            if need_sort { AvbdSelfContact.sort_cands(mut sc.cand_buf) }
+            w.emit_vt_candidates(mut sc, ti, t, d_pad, inv_h2, cfg_mu)
+        }
     }
 }
 
@@ -353,27 +333,31 @@ priv fn AvbdWorld.emit_ee_candidates(
     let e0 = w.edges[e0i]
     let (ia, ib) = (e0.a.to_u64(), e0.b.to_u64())
     let (pa, pb) = (sc.prev[ia], sc.prev[ib])
-    let d0 = pb.sub(pa)
+    let (ra, rb) = (w.radius[ia], w.radius[ib])
+    let e0_dyn = w.mass[ia] > 0.0 || w.mass[ib] > 0.0
+    let d0 = space3d.Vec3 { x: pb.x - pa.x, y: pb.y - pa.y, z: pb.z - pa.z }
     for k in 0..sc.cand_buf.len() {
         let e1i = sc.cand_buf[k].to_u64()
         let e1 = w.edges[e1i]
         let (ic, id) = (e1.a.to_u64(), e1.b.to_u64())
-        if neighbors_within_two_rings(w, ia, ic) || neighbors_within_two_rings(w, ia, id)
-            || neighbors_within_two_rings(w, ib, ic) || neighbors_within_two_rings(w, ib, id) { continue }
-        if !(w.mass[ia] > 0.0 || w.mass[ib] > 0.0 || w.mass[ic] > 0.0 || w.mass[id] > 0.0) { continue }
+        if !(e0_dyn || w.mass[ic] > 0.0 || w.mass[id] > 0.0) { continue }
         let (pc, pd) = (sc.prev[ic], sc.prev[id])
         let (s, t) = closest_segment_pair(pa, pb, pc, pd)
         if s <= 1.0e-3 || s >= 0.999 || t <= 1.0e-3 || t >= 0.999 { continue }
-        let q0 = f64vec_add_scaled(pa.scaled(1.0 - s), pb, s)
-        let q1 = f64vec_add_scaled(pc.scaled(1.0 - t), pd, t)
-        let h_sep = (1.0 - s) * w.radius[ia] + s * w.radius[ib] + (1.0 - t) * w.radius[ic] + t * w.radius[id]
+        let oms = 1.0 - s
+        let omt = 1.0 - t
+        let q0x = pa.x * oms + pb.x * s; let q0y = pa.y * oms + pb.y * s; let q0z = pa.z * oms + pb.z * s
+        let q1x = pc.x * omt + pd.x * t; let q1y = pc.y * omt + pd.y * t; let q1z = pc.z * omt + pd.z * t
+        let h_sep = oms * ra + s * rb + omt * w.radius[ic] + t * w.radius[id]
         let lim = h_sep + d_pad
-        let dv = q0.sub(q1)
-        let d2 = f64vec_len2(dv)
+        let dv = space3d.Vec3 { x: q0x - q1x, y: q0y - q1y, z: q0z - q1z }
+        let d2 = dv.x * dv.x + dv.y * dv.y + dv.z * dv.z
         if !(d2 < lim * lim) { continue }
+        if neighbors_within_two_rings(w, ia, ic) || neighbors_within_two_rings(w, ia, id)
+            || neighbors_within_two_rings(w, ib, ic) || neighbors_within_two_rings(w, ib, id) { continue }
         let d = std.f64.sqrt(d2)
         let cr = d0.cross(pd.sub(pc))
-        let cr2 = f64vec_len2(cr)
+        let cr2 = cr.x * cr.x + cr.y * cr.y + cr.z * cr.z
         let eps_x = 1.0e-3 * e0.rest_len * e0.rest_len * e1.rest_len * e1.rest_len
         let moll = if eps_x > 1.0e-24 && cr2 < eps_x {
             let u = cr2 / eps_x
@@ -387,16 +371,16 @@ priv fn AvbdWorld.emit_ee_candidates(
         tighten_ogc_trust(mut sc.trust_rad, id, d)
         if !(moll > 1.0e-4) { continue }
         let n = f64vec_unit_or(dv, f64vec_unit_or(cr, space3d.Vec3.new(0.0, 1.0, 0.0)))
-        let f0 = ((1.0 - s) * w.friction[ia] + s * w.friction[ib]).to_f32()
-        let f1 = ((1.0 - t) * w.friction[ic] + t * w.friction[id]).to_f32()
+        let f0 = (oms * w.friction[ia] + s * w.friction[ib]).to_f32()
+        let f1 = (omt * w.friction[ic] + t * w.friction[id]).to_f32()
         let mu = combine_self_friction(f0, f1, cfg_mu)
-        let m0 = (1.0 - s) * vertex_total_mass(w, sc, ia) + s * vertex_total_mass(w, sc, ib)
-        let m1 = (1.0 - t) * vertex_total_mass(w, sc, ic) + t * vertex_total_mass(w, sc, id)
+        let m0 = oms * vertex_total_mass(w, sc, ia) + s * vertex_total_mass(w, sc, ib)
+        let m1 = omt * vertex_total_mass(w, sc, ic) + t * vertex_total_mass(w, sc, id)
         let m_eff = reduced_pair_mass(m0, m1)
         let (kn, kt) = initial_self_penalties(m_eff, inv_h2)
         sc.self_contacts.push(AvbdSelfContact {
             i0: e0.a, i1: e0.b, i2: e1.a, i3: e1.b,
-            w0: (1.0 - s).to_f32(), w1: s.to_f32(), w2: -(1.0 - t).to_f32(), w3: -t.to_f32(),
+            w0: oms.to_f32(), w1: s.to_f32(), w2: -omt.to_f32(), w3: -t.to_f32(),
             h_sep: h_sep.to_f32(), mu, moll: moll.to_f32(), kind: AVBD_SELF_EE, k_n: kn, lam_n: 0.0,
         })
         sc.self_contact_keys.push(encode_self_key(AVBD_SELF_EE, e0i, e1i))
@@ -406,6 +390,7 @@ priv fn AvbdWorld.emit_ee_candidates(
     }
 }
 
+@overflow(wrap)
 priv fn AvbdWorld.collect_ee_self(
     w: AvbdWorld, mut sc: AvbdScratch, max_r: f64, max_edge: f64, d_pad: f64, inv_h2: f64, cfg_mu: f32,
 ) {
@@ -413,19 +398,63 @@ priv fn AvbdWorld.collect_ee_self(
     if ne < 2 { return }
     let cell = (max_edge + 2.0 * max_r + d_pad).to_f32()
     selfgrid_rebuild_edges(mut sc.edge_grid, sc.prev.view_of(), w.edges.view_of(), cell)
+    let edges = w.edges.view_of()
+    let rad = w.radius.view_of()
+    let mask = sc.edge_grid.mask
     for e0i in 0..ne {
         sc.cand_buf.clear()
-        let (ix, iy, iz) = (sc.edge_grid.cx[e0i], sc.edge_grid.cy[e0i], sc.edge_grid.cz[e0i])
-        let min_id = (e0i + 1).to_u32()
-        for dz in -1i32..=1i32 {
-            for dy in -1i32..=1i32 {
-                for dx in -1i32..=1i32 {
-                    selfgrid_append_cell(sc.edge_grid, ix + dx, iy + dy, iz + dz, min_id, mut sc.cand_buf)
+        {
+            let prev = sc.prev.view_of()
+            let counts = sc.edge_grid.counts.view_of()
+            let entries = sc.edge_grid.entries.view_of()
+            let (cx, cy, cz) = (sc.edge_grid.cx.view_of(), sc.edge_grid.cy.view_of(), sc.edge_grid.cz.view_of())
+            let e0 = edges[e0i]
+            let (ia, ib) = (e0.a.to_u64(), e0.b.to_u64())
+            let (pa, pb) = (prev[ia], prev[ib])
+            let (ra, rb) = (rad[ia], rad[ib])
+            let pad = (if ra > rb { ra } else { rb }) + max_r + d_pad
+            let (mnx, mxx) = if pa.x < pb.x { (pa.x, pb.x) } else { (pb.x, pa.x) }
+            let (mny, mxy) = if pa.y < pb.y { (pa.y, pb.y) } else { (pb.y, pa.y) }
+            let (mnz, mxz) = if pa.z < pb.z { (pa.z, pb.z) } else { (pb.z, pa.z) }
+            let px = AvbdSelfContact.axis_slop(mnx, mxx, pad)
+            let py = AvbdSelfContact.axis_slop(mny, mxy, pad)
+            let pz = AvbdSelfContact.axis_slop(mnz, mxz, pad)
+            let (bx0, bx1) = (mnx - px, mxx + px)
+            let (by0, by1) = (mny - py, mxy + py)
+            let (bz0, bz1) = (mnz - pz, mxz + pz)
+            let (ix, iy, iz) = (cx[e0i], cy[e0i], cz[e0i])
+            let min_id = (e0i + 1).to_u32()
+            for dz in -1i32..=1i32 {
+                let qz = iz + dz
+                let hz = (qz.to_i64() + 2000000i64).to_u64() * 283923481u64
+                for dy in -1i32..=1i32 {
+                    let qy = iy + dy
+                    let hyz = ((qy.to_i64() + 2000000i64).to_u64() * 689287499u64) ^ hz
+                    for dx in -1i32..=1i32 {
+                        let qx = ix + dx
+                        let h = (((qx.to_i64() + 2000000i64).to_u64() * 92837111u64) ^ hyz) & mask
+                        for k in counts[h].to_u64()..counts[h + 1].to_u64() {
+                            let id = entries[k]
+                            if id < min_id { continue }
+                            let e1i = id.to_u64()
+                            if cx[e1i] != qx || cy[e1i] != qy || cz[e1i] != qz { continue }
+                            let e1 = edges[e1i]
+                            if e1.a == e0.a || e1.a == e0.b || e1.b == e0.a || e1.b == e0.b { continue }
+                            let pc = prev[e1.a.to_u64()]
+                            let pd = prev[e1.b.to_u64()]
+                            if (pc.x < bx0 && pd.x < bx0) || (pc.x > bx1 && pd.x > bx1) { continue }
+                            if (pc.y < by0 && pd.y < by0) || (pc.y > by1 && pd.y > by1) { continue }
+                            if (pc.z < bz0 && pd.z < bz0) || (pc.z > bz1 && pd.z > bz1) { continue }
+                            sc.cand_buf.push(id)
+                        }
+                    }
                 }
             }
         }
-        if sc.cand_buf.len() > 1 { sc.cand_buf.sort() }
-        w.emit_ee_candidates(mut sc, e0i, d_pad, inv_h2, cfg_mu)
+        if !sc.cand_buf.is_empty() {
+            AvbdSelfContact.sort_cands(mut sc.cand_buf)
+            w.emit_ee_candidates(mut sc, e0i, d_pad, inv_h2, cfg_mu)
+        }
     }
 }
 
@@ -459,24 +488,11 @@ priv fn prepare_self_contacts(
         let e = w.edges[i]
         let cur_len = f64vec_len(sc.prev[e.b.to_u64()].sub(sc.prev[e.a.to_u64()]))
         let el = std.f64.max(e.rest_len, cur_len)
-        if el > max_edge && std.f64.is_finite(el) { max_edge = el }
+        if el > max_edge && AvbdSelfContact.f64_finite(el) { max_edge = el }
     }
     selfgrid_rebuild_verts(mut sc.self_grid, sc.prev.view_of(), (2.0 * max_r + d_pad).to_f32())
     let cfg_mu = w.cfg.self_friction
-    for i in 0..np {
-        sc.cand_buf.clear()
-        let (ix, iy, iz) = (sc.self_grid.cx[i], sc.self_grid.cy[i], sc.self_grid.cz[i])
-        let min_id = (i + 1).to_u32()
-        for dz in -1i32..=1i32 {
-            for dy in -1i32..=1i32 {
-                for dx in -1i32..=1i32 {
-                    selfgrid_append_cell(sc.self_grid, ix + dx, iy + dy, iz + dz, min_id, mut sc.cand_buf)
-                }
-            }
-        }
-        if sc.cand_buf.len() > 1 { sc.cand_buf.sort() }
-        w.emit_vv_candidates(mut sc, i, d_pad, inv_h2, cfg_mu)
-    }
+    w.collect_vv_self(mut sc, d_pad, inv_h2, cfg_mu)
     w.collect_vt_self(mut sc, max_r, max_edge, d_pad, inv_h2, cfg_mu)
     w.collect_ee_self(mut sc, max_r, max_edge, d_pad, inv_h2, cfg_mu)
 
@@ -537,13 +553,20 @@ priv fn count_active_self_vertex(w: AvbdWorld, sc: AvbdScratch, i: u64) -> u32 {
     let lo = sc.sc_offsets[i].to_u64()
     let hi = sc.sc_offsets[i + 1].to_u64()
     if lo >= hi { return 0u32 }
+    let pos = w.pos.view_of()
+    let items = sc.sc_items.view_of()
+    let contacts = sc.self_contacts.view_of()
+    let normals = sc.self_normals.view_of()
     let cnt: u32 = 0u32
     for k in lo..hi {
-        let inc = sc.sc_items[k]
+        let inc = items[k]
         let si = inc.elem.to_u64()
-        let c = sc.self_contacts[si]
-        if std.f64.abs(self_slot_weight(c, inc.slot)) < 1.0e-6 { continue }
-        let cn = eval_self_diff(c, w.pos.view_of()).dot(sc.self_normals[si]) - c.h_sep.to_f64()
+        let c = contacts[si]
+        let wk = self_slot_weight(c, inc.slot)
+        if (if wk < 0.0 { -wk } else { wk }) < 1.0e-6 { continue }
+        let dv = eval_self_diff(c, pos)
+        let n = normals[si]
+        let cn = (dv.x * n.x + dv.y * n.y + dv.z * n.z) - c.h_sep.to_f64()
         if cn < 0.0 || c.k_n * c.moll.to_f64() * cn + c.lam_n < 0.0 { cnt += 1u32 }
     }
     cnt
@@ -558,31 +581,43 @@ priv fn accum_self_vertex(
     let lo = sc.sc_offsets[i].to_u64()
     let hi = sc.sc_offsets[i + 1].to_u64()
     if lo >= hi { return 0u32 }
+    let pos = w.pos.view_of()
+    let prev = sc.prev.view_of()
+    let items = sc.sc_items.view_of()
+    let contacts = sc.self_contacts.view_of()
+    let normals = sc.self_normals.view_of()
+    let k_ts = sc.self_k_t.view_of()
+    let lam_ts = sc.self_lam_t.view_of()
     let hits: u32 = 0u32
     for k in lo..hi {
-        let inc = sc.sc_items[k]
+        let inc = items[k]
         let si = inc.elem.to_u64()
-        let c = sc.self_contacts[si]
+        let c = contacts[si]
         let wk = self_slot_weight(c, inc.slot)
-        if std.f64.abs(wk) < 1.0e-6 { continue }
-        let n = sc.self_normals[si]
-        let dv = eval_self_diff(c, w.pos.view_of())
-        let d = dv.dot(n)
+        if (if wk < 0.0 { -wk } else { wk }) < 1.0e-6 { continue }
+        let n = normals[si]
+        let dv = eval_self_diff(c, pos)
+        let d = dv.x * n.x + dv.y * n.y + dv.z * n.z
         let h_sep = c.h_sep.to_f64()
         let moll = c.moll.to_f64()
         let cn = d - h_sep
+        let kn_m = c.k_n * moll
+        if !(cn < 0.0) && !(kn_m * cn + c.lam_n < 0.0) { continue }
         let dual = AvbdSolidDual {
-            k_n: c.k_n * moll, lam_n: c.lam_n,
-            k_t: sc.self_k_t[si] * moll, lam_t: sc.self_lam_t[si],
+            k_n: kn_m, lam_n: c.lam_n,
+            k_t: k_ts[si] * moll, lam_t: lam_ts[si],
         }
-        let dv_prev = eval_self_diff(c, sc.prev.view_of())
+        let dv_prev = eval_self_diff(c, prev)
         let mu = c.mu.to_f64()
-        let hit = accum_coulomb_dual(dual, cn, n, dv.sub(dv_prev), wk, mu, mu, mut grad, mut hess)
+        let dx_rel = space3d.Vec3 { x: dv.x - dv_prev.x, y: dv.y - dv_prev.y, z: dv.z - dv_prev.z }
+        let hit = accum_coulomb_dual(dual, cn, n, dx_rel, wk, mu, mu, mut grad, mut hess)
         if cn < 0.0 && h_sep > 1.0e-9 {
             let m_eff = contact_effective_mass(w, sc, c)
-            let (bp, bpp) = eval_self_barrier(d, dv_prev.dot(n), h_sep, c.k_n, moll, m_eff, inv_h)
-            if std.f64.is_finite(bp) && std.f64.is_finite(bpp) && bpp > 0.0 {
-                grad = f64vec_add_scaled(grad, n, wk * bp)
+            let dp = dv_prev.x * n.x + dv_prev.y * n.y + dv_prev.z * n.z
+            let (bp, bpp) = eval_self_barrier(d, dp, h_sep, c.k_n, moll, m_eff, inv_h)
+            if AvbdSelfContact.f64_finite(bp) && AvbdSelfContact.f64_finite(bpp) && bpp > 0.0 {
+                let s = wk * bp
+                grad = space3d.Vec3 { x: grad.x + n.x * s, y: grad.y + n.y * s, z: grad.z + n.z * s }
                 sym3d_add_outer(mut hess, n, wk * wk * bpp)
                 hit = true
             }
@@ -590,83 +625,4 @@ priv fn accum_self_vertex(
         if hit { hits += 1u32 }
     }
     hits
-}
-
-/// Update ALM duals for active self-contacts.
-priv fn update_self_duals(w: AvbdWorld, mut sc: AvbdScratch, beta: f64) -> u32 {
-    let active: u32 = 0u32
-    for si in 0..sc.self_contacts.len() {
-        let c = sc.self_contacts[si]
-        let n = sc.self_normals[si]
-        let dv = eval_self_diff(c, w.pos.view_of())
-        let dv_prev = eval_self_diff(c, sc.prev.view_of())
-        let mu = c.mu.to_f64()
-        let moll = c.moll.to_f64()
-        let cur = AvbdSolidDual {
-            k_n: c.k_n * moll, lam_n: c.lam_n,
-            k_t: sc.self_k_t[si] * moll, lam_t: sc.self_lam_t[si],
-        }
-        let next = step_coulomb_dual(cur, dv.dot(n) - c.h_sep.to_f64(), n, dv.sub(dv_prev), mu, mu, beta * moll)
-        if next.lam_n < 0.0 {
-            active += 1u32
-            mark_self_contact_verts(c, mut sc.vert_in_contact)
-        }
-        let inv_m = if moll > 1.0e-4 { 1.0 / moll } else { 1.0 }
-        sc.self_contacts[si].k_n = std.f64.min(AVBD_K_MAX, next.k_n * inv_m)
-        sc.self_contacts[si].lam_n = next.lam_n
-        sc.self_k_t[si] = std.f64.min(AVBD_K_MAX, next.k_t * inv_m)
-        sc.self_lam_t[si] = next.lam_t
-    }
-    active
-}
-
-/// Persist active OGC self-contact ALM duals in strictly sorted key order for the next substep.
-priv fn commit_self_duals(mut w: AvbdWorld, sc: AvbdScratch) {
-    w.self_duals.clear()
-    for si in 0..sc.self_contacts.len() {
-        let c = sc.self_contacts[si]
-        if c.lam_n < 0.0 {
-            let dual = AvbdSolidDual {
-                k_n: c.k_n, lam_n: c.lam_n, k_t: sc.self_k_t[si], lam_t: sc.self_lam_t[si],
-            }
-            w.self_duals.push(AvbdTriSolidEntry { key: sc.self_contact_keys[si], dual })
-        }
-    }
-}
-
-/// Remove spurious separating velocity created by projecting out a start-of-substep
-/// self-contact overlap (`d_prev < h_sep - 1e-7`), matching the solid-contact
-/// inelastic clamp while conserving linear momentum across two moving sheets.
-priv fn clamp_self_rebound(mut w: AvbdWorld, sc: AvbdScratch) {
-    for si in 0..sc.self_contacts.len() {
-        let c = sc.self_contacts[si]
-        let n = sc.self_normals[si]
-        let d_prev = eval_self_diff(c, sc.prev.view_of()).dot(n)
-        if !(d_prev < c.h_sep.to_f64() - 1.0e-7) { continue }
-        if eval_self_diff(c, w.prev_vel.view_of()).dot(n) > 0.0 { continue }
-        let vn_new = eval_self_diff(c, w.vel.view_of()).dot(n)
-        if !(vn_new > 0.0) { continue }
-        let count: u32 = if c.kind == AVBD_SELF_VV { 2u32 } else { 4u32 }
-        let ids: [u32; 4] = [c.i0, c.i1, c.i2, c.i3]
-        let m_eff = contact_effective_mass(w, sc, c)
-        if !(m_eff > 0.0) { continue }
-        let j = -vn_new * m_eff
-        for sl in 0u32..count {
-            let vi = ids[sl.to_u64()].to_u64()
-            let m = vertex_total_mass(w, sc, vi)
-            if m > 0.0 {
-                let nv = f64vec_add_scaled(w.vel[vi], n, j * self_slot_weight(c, sl) / m)
-                if nv.finite() { w.vel[vi] = nv }
-            }
-        }
-    }
-}
-
-/// Enforce the OGC per-vertex trust-region ball `||x_i - x_i^n|| <= gamma_p * d_min`.
-@inline
-priv fn clamp_ogc_trust(p: space3d.Vec3, p_prev: space3d.Vec3, rad: f64) -> space3d.Vec3 {
-    if !(rad < 1.0e8) { return p }
-    let d = p.sub(p_prev)
-    let l2 = f64vec_len2(d)
-    if l2 > rad * rad && l2 > 1.0e-24 { f64vec_add_scaled(p_prev, d, rad / std.f64.sqrt(l2)) } else { p }
 }
