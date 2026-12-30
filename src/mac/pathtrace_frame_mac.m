@@ -132,6 +132,7 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
     frame->deforming = false;
     frame->hasGroom = false;
     frame->groomStaticToken = 0;
+    frame->movingGroomIndexBytes = 0;
     const BsMeshMeta *metas = bank.meshMeta.bytes;
     const NSUInteger metaCount = bank.meshMeta.length / sizeof(BsMeshMeta);
     bool pyro=false,leaf=false,hasTwoPose=false;

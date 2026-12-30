@@ -299,6 +299,7 @@ bool bs_groom_expand(id<MTLCommandBuffer> cb,BsTrace *frame,id<MTLBuffer> vb,id<
                      NSArray<BsAccel> *meshes,char *err,size_t cap) {
     frame->groomIndices = nil;
     frame->groomStaticToken = 0;
+    frame->movingGroomIndexBytes = 0;
     if (!frame->hasGroom) { groom_motion_forget(); return true; }
     BsObject *objects = frame->objects.contents;
     const bool hasBurnPrefix = frame->burnVertices != nil || frame->burnMeshes != nil;
@@ -393,6 +394,7 @@ bool bs_groom_expand(id<MTLCommandBuffer> cb,BsTrace *frame,id<MTLBuffer> vb,id<
         frame->burnMeshes = liveCopy;
         frame->burnVertices = vertices;
         frame->groomIndices = indices;
+        frame->movingGroomIndexBytes = motionI * sizeof(uint32_t);
         if (motionCount == 0) frame->groomStaticToken = token;
         if (getenv("BLOODSHOT_GROOM_STATS"))
             fprintf(stderr, "groom: cache hit (%lu static instances, %lu VB+IB bytes)\n",
@@ -474,6 +476,7 @@ bool bs_groom_expand(id<MTLCommandBuffer> cb,BsTrace *frame,id<MTLBuffer> vb,id<
     frame->burnMeshes = liveCopy;
     frame->burnVertices = vertices;
     frame->groomIndices = indices;
+    frame->movingGroomIndexBytes = motionI * sizeof(uint32_t);
     if (wantCache) {
         const uint64_t token = groom_cache_store(
             cb.device, allStaticReady ? nil : cb, bank.groomGen, bank.gen,

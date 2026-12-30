@@ -2,9 +2,13 @@
 // Completion-tracked single-entry caches for Groom3D GPU resources:
 //   1. Static grooms: VB/IB and compacted single-pose BLASes across frames.
 //   2. Moving grooms: VB/IB, scratch, and 2-keyframe motion BLAS (which exceed
-//      pathtrace_blas_pool.h's 64/128 MiB caps), with bounded in-place BLAS
-//      refit across consecutive frames sharing guide topology and modest
-//      root/tip displacement.
+//      pathtrace_blas_pool.h's 64/128 MiB caps). By default every frame performs
+//      a full rebuild into the reused buffers so rendering stays bit-exact and
+//      strictly history-independent (t_ns -> Frame, matching pathtrace_dyn.h;
+//      Groom3D has no immutable rest-pose baseAccel). Setting
+//      BLOODSHOT_GROOM_REFIT=1 opts into bounded in-place BLAS refit across
+//      consecutive frames sharing guide topology and modest root/tip
+//      displacement (also disabled when BLOODSHOT_NO_BLAS_CACHE=1).
 #pragma once
 #import <CommonCrypto/CommonDigest.h>
 
@@ -139,6 +143,12 @@ void bs_groom_motion_stats(uint64_t *refits, uint64_t *slotBytes) {
 
 static inline bool groom_cache_disabled(void) {
     const char *v = getenv("BLOODSHOT_NO_BLAS_CACHE");
+    return v != NULL && v[0] != '\0' && strcmp(v, "0") != 0;
+}
+
+static inline bool groom_refit_enabled(void) {
+    if (groom_cache_disabled()) return false;
+    const char *v = getenv("BLOODSHOT_GROOM_REFIT");
     return v != NULL && v[0] != '\0' && strcmp(v, "0") != 0;
 }
 
@@ -418,7 +428,7 @@ static BsAccel groom_motion_build_one(id<MTLCommandBuffer> cb, const float *tape
                                       NSUInteger first, NSUInteger base, NSUInteger prefixBytes,
                                       simd_uint4 span, GroomSize s, char *err, size_t cap) {
     id<MTLDevice> dev = cb.device;
-    const bool wantRefit = s.indices >= kGroomRefitMinIndices;
+    const bool wantRefit = groom_refit_enabled() && s.indices >= kGroomRefitMinIndices;
     const MTLAccelerationStructureUsage usage = MTLAccelerationStructureUsagePreferFastBuild |
         (wantRefit ? MTLAccelerationStructureUsageRefit : MTLAccelerationStructureUsageNone);
     uint8_t digest[CC_SHA256_DIGEST_LENGTH] = {0};

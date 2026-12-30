@@ -231,8 +231,7 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
     const bool cropped = rx > 0u || ry > 0u || rw < w || rh < h;
     BsStripGrid sg = trace_strip_dims(cb.device, frame, volume, lanes, rw, w);
     BsSamplePass pass = {};
-    const bool denseMovingGroom = frame->groomIndices != nil && frame->deforming &&
-                                  frame->groomIndices.length >= (1u << 20);
+    const bool denseMovingGroom = !volume && frame->movingGroomIndexBytes >= (1u << 20);
     if (program.flatLoop && !sample_pass_init(&pass, cb.device, &sg, rw, rh, (uint32_t)c[BS_CAM_SPP],
             (uint32_t)c[BS_CAM_BOUNCES], frame->groomIndices != nil, denseMovingGroom, err, cap)) return nil;
     const bool adaptWave = sg.adaptWave;
@@ -257,7 +256,7 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
     const char *syncEnv = getenv("BLOODSHOT_SYNC_STRIPS");
     const bool syncStrips = syncEnv && syncEnv[0]!='\0' && strcmp(syncEnv,"0")!=0;
     const bool canRetry = !frame->viewerBatch && !adaptWave;
-    const bool isolateCb = canRetry && (syncStrips || sg.alphaCount >= 64u ||
+    const bool isolateCb = canRetry && (syncStrips || denseMovingGroom || sg.alphaCount >= 64u ||
                            (!sg.hardwareRT && sg.alphaCount > 0u) || pacer.simLeft > 0u);
     const bool tiled = pass.prefix || (alignGrid ? sg.cols - (rx % sg.cols) : pacer.cols) < rw ||
                        (alignGrid ? sg.rows - (ry % sg.rows) : pacer.rows) < rh || isolateCb;
