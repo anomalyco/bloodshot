@@ -12,7 +12,7 @@ struct Knot {
 };
 struct Bounds { float4 lo,hi,pad,lip; };
 struct Guide { float knots,count,radius,clump,frizz,fly,taper,trim; };
-struct Run { uint seed,first,base,total; };
+struct Run { uint record,seed,child,first,base; };
 
 float rnd(uint k) {
     k ^= k>>16;
@@ -32,7 +32,7 @@ float stop_at(float x,float edge,float c) {
 float gate(float x,float lo,float hi,float c) {
     return stop_at(-stop_at(-x,-lo,c),hi,c);
 }
-float3 press(float3 p,constant Bounds &b,float r) {
+float3 press(float3 p,device const Bounds &b,float r) {
     if (b.lo.w==0) return p;
     float3 lo=b.lo.xyz+r,hi=b.hi.xyz-r;
     p.x=gate(p.x,lo.x,hi.x,b.pad.x);
@@ -53,7 +53,7 @@ struct Point {
     float3 p;
     float r;
 };
-Point follicle(constant Guide &g,constant Bounds &box,device const Knot *keys,
+Point follicle(device const Guide &g,device const Bounds &box,device const Knot *keys,
                thread const Child &h,uint j) {
     uint end=uint(g.knots)-1;
     float first=keys[0].v,span=keys[2*end].v-first;
@@ -104,13 +104,18 @@ float3 unit_or(float3 v,float3 other) {
 // One thread owns an entire shaft. Transport its radial normal by the
 // shortest rotation from tangent to tangent. Duplicate the seam exactly:
 // UV increases around the circumference, then along the axis (frame.b).
-kernel void comb(constant Bounds &box [[buffer(0)]],constant Guide &g [[buffer(1)]],
-                 device const Knot *tape [[buffer(2)]],device Vertex *out [[buffer(3)]],
-                 device uint *ix [[buffer(4)]],constant Run &run [[buffer(5)]],
-                 constant uint &swatch [[buffer(6)]],
-                 uint2 tid [[thread_position_in_grid]]) {
-    uint id=tid.x;
-    device const Knot *keys=tape+tid.y;
+kernel void comb(device const Guide *records [[buffer(0)]],device const Run *runs [[buffer(1)]],
+                 constant uint2 &layout [[buffer(2)]],device Vertex *out [[buffer(3)]],
+                 device uint *ix [[buffer(4)]],uint2 groupId [[threadgroup_position_in_grid]],
+                 uint lane [[thread_index_in_threadgroup]]) {
+    Run run=runs[groupId.x];
+    device const Guide &g=records[run.record];
+    uint id=run.child+lane;
+    if (id>=uint(g.count)) return;
+    device const Bounds &box=*reinterpret_cast<device const Bounds *>(records);
+    device const Knot *tape=reinterpret_cast<device const Knot *>(&g+1);
+    device const Knot *keys=tape+groupId.y;
+    uint swatch=layout.y;
     uint seed=run.seed^(id*0x9e3779b9u);
     uint group=(run.seed+43281u)^((id/11u)*0x85ebca6bu);
     float2 tuft=disk(group);
@@ -161,8 +166,8 @@ kernel void comb(constant Bounds &box [[buffer(0)]],constant Guide &g [[buffer(1
             if (swatch) u=(floor(4096.f*tint)+.125f+.75f*u)/4096.f;
             else if (box.lip.w>0) u=.001f+.998f*tint+.0017f*(u-.5f);
             x.uv=float2(u,v);
-            out[base+k+tid.y*run.total]=x;
-            if (tid.y==0 && j+1<count && k<3) {
+            out[base+k+groupId.y*layout.x]=x;
+            if (groupId.y==0 && j+1<count && k<3) {
                 uint a=base+k;
                 ix[at++]=a;
                 ix[at++]=a+1;

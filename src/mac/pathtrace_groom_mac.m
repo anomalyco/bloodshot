@@ -73,13 +73,15 @@ bool bs_groom_is_static(const float *p,NSUInteger words,NSUInteger guides) {
     return p==end;
 }
 
-typedef struct { NSUInteger strands,vertices,indices; } GroomSize;
+enum { ChildrenPerGroup = 32 };
+typedef struct { NSUInteger strands,vertices,indices,groups; } GroomSize;
 static GroomSize measure(const float *tape,simd_uint4 span) {
     const float *p=tape+8ul*span.x+16;
     GroomSize s={0};
     for (NSUInteger j=0;j<span.w;++j) {
         NSUInteger knots=(NSUInteger)p[0], hairs=(NSUInteger)p[1];
         s.strands+=hairs;
+        s.groups+=(hairs+ChildrenPerGroup-1)/ChildrenPerGroup;
         s.vertices+=hairs*knots*4;
         s.indices+=hairs*(knots-1)*18;
         p+=stride(knots);
@@ -334,6 +336,10 @@ static bool groom_alloc_buffers(id<MTLDevice> dev, NSUInteger nv, NSUInteger ni,
     return true;
 }
 
+// One record per 32 children. Keep child ordinals local to each guide:
+// both the random streams and the topology must match separate dispatches.
+typedef struct { uint32_t record, seed, child, first, base; } GroomRun;
+
 static bool groom_comb_group(id<MTLCommandBuffer> cb, id<MTLComputePipelineState> comb,
                              id<MTLBuffer> vb, const float *tape, const uint32_t *seeds,
                              id<MTLBuffer> vertices, id<MTLBuffer> indices,
@@ -344,28 +350,31 @@ static bool groom_comb_group(id<MTLCommandBuffer> cb, id<MTLComputePipelineState
         if (insts[g].isStatic != wantStatic) continue;
         const simd_uint4 span = insts[g].span;
         const GroomSize s = insts[g].size;
+        id<MTLBuffer> runs = [cb.device newBufferWithLength:s.groups * sizeof(GroomRun)
+                                                   options:MTLResourceStorageModeShared];
+        if (!runs) { bs_err_set(err, cap, "Scene3D groom dispatch allocation failed"); return false; }
+        GroomRun *out = runs.contents;
+        GroomRun run = { .record = 2 }; // skip the 64-byte bounds
+        for (NSUInteger k = 0; k < span.w; ++k) {
+            const float *guide = tape + 8ul * ((NSUInteger)span.x + run.record);
+            const unsigned n = (unsigned)guide[0], count = (unsigned)guide[1];
+            run.seed = seeds[span.z + k];
+            for (run.child = 0; run.child < count; run.child += ChildrenPerGroup) *out++ = run;
+            run.first += 4 * n * count;
+            run.base += 18 * (n - 1) * count;
+            run.record += stride(n) / 8;
+        }
         id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "Scene3D comb fibres", err, cap);
         if (!ce) return false;
         [ce setComputePipelineState:comb];
         [ce setBuffer:vb offset:32ul * span.x atIndex:0];
+        [ce setBuffer:runs offset:0 atIndex:1];
+        const simd_uint2 layout = { (uint32_t)s.vertices, insts[g].swatch };
+        [ce setBytes:&layout length:sizeof(layout) atIndex:2];
         [ce setBuffer:vertices offset:32 * first atIndex:3];
         [ce setBuffer:indices offset:4 * base atIndex:4];
-        // A pigmented groom can encode one stable swatch per child in U.
-        uint32_t swatch = insts[g].swatch;
-        [ce setBytes:&swatch length:sizeof(swatch) atIndex:6];
-        NSUInteger at = 8ul * span.x + 16;
-        simd_uint4 run = {0, 0, 0, (uint32_t)s.vertices};
-        for (NSUInteger k = 0; k < span.w; ++k) {
-            unsigned n = (unsigned)tape[at], count = (unsigned)tape[at + 1];
-            run.x = seeds[span.z + k];
-            [ce setBuffer:vb offset:4 * at atIndex:1];
-            [ce setBuffer:vb offset:4 * at + 32 atIndex:2];
-            [ce setBytes:&run length:sizeof(run) atIndex:5];
-            [ce dispatchThreads:MTLSizeMake(count, poses, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            run.y += 4 * n * count;
-            run.z += 18 * (n - 1) * count;
-            at += stride(n);
-        }
+        [ce dispatchThreadgroups:MTLSizeMake(s.groups, poses, 1)
+           threadsPerThreadgroup:MTLSizeMake(ChildrenPerGroup, 1, 1)];
         [ce endEncoding];
         first += poses * s.vertices;
         base += s.indices;
