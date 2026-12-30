@@ -102,14 +102,184 @@ pub fn resolve_patch_rect(spec: PatchSpec, w: u32, h: u32) -> RectI {
     RectI { x0, y0, x1, y1 }
 }
 
-/// Bilinearly resizes `img` to `dst_w x dst_h` (exact clone when dimensions match).
-pub fn resize_rgb(img: RgbImage, dst_w: u32, dst_h: u32) -> RgbImage {
-    if img.width == dst_w && img.height == dst_h {
-        return RgbImage { width: img.width, height: img.height, rgb: img.rgb.clone() }
+/// Precomputed contiguous 1D resampling taps for one axis.
+priv struct AxisFilter {
+    starts: Vec<u64>
+    offsets: Vec<u64>
+    weights: Vec<f32>
+}
+
+priv fn build_axis_filter(src: u64, dst: u64) -> AxisFilter {
+    let starts: Vec<u64> = Vec.filled(dst, 0)
+    let offsets: Vec<u64> = Vec.filled(dst + 1, 0)
+    let weights: Vec<f32> = Vec.with_capacity(if dst < src { src + dst } else { dst * 2 })
+    let max_s = (src - 1).to_i64()
+    if dst == src {
+        for d in 0..dst {
+            starts[d] = d
+            offsets[d] = weights.len()
+            weights.push(1.0f32)
+        }
+    } else if dst < src {
+        // Exact coverage-weighted box filter so thin features never vanish between taps.
+        let scale = src.to_f64() / dst.to_f64()
+        let src_f = src.to_f64()
+        for d in 0..dst {
+            let s0 = d.to_f64() * scale
+            let s1 = if d + 1 == dst { src_f } else { (d + 1).to_f64() * scale }
+            let i0 = clamp_u32_i64(std.f64.floor(s0).to_i64(), 0i64, max_s).to_u64()
+            let i1_raw = clamp_u32_i64(std.f64.ceil(s1).to_i64(), 0i64, src.to_i64()).to_u64()
+            let i1 = if i1_raw > i0 { i1_raw } else { i0 + 1 }
+            let base = weights.len()
+            starts[d] = i0
+            offsets[d] = base
+            let sum: f64 = 0.0
+            for i in i0..i1 {
+                let lo = if s0 > i.to_f64() { s0 } else { i.to_f64() }
+                let hi = if s1 < (i + 1).to_f64() { s1 } else { (i + 1).to_f64() }
+                let cov = if hi > lo { hi - lo } else { 0.0 }
+                weights.push(cov.to_f32())
+                sum += cov
+            }
+            if sum > 0.0 {
+                let inv = (1.0 / sum).to_f32()
+                for k in base..weights.len() {
+                    weights[k] = weights[k] * inv
+                }
+            } else {
+                weights[base] = 1.0f32
+            }
+        }
+    } else {
+        let scale = src.to_f64() / dst.to_f64()
+        for d in 0..dst {
+            let fx = (d.to_f64() + 0.5) * scale - 0.5
+            let xi = std.f64.floor(fx).to_i64()
+            let t_raw = fx - xi.to_f64()
+            let t = if t_raw < 0.0 { 0.0 } else if t_raw > 1.0 { 1.0 } else { t_raw }
+            let x0 = clamp_u32_i64(xi, 0i64, max_s).to_u64()
+            let x1 = clamp_u32_i64(xi + 1i64, 0i64, max_s).to_u64()
+            starts[d] = x0
+            offsets[d] = weights.len()
+            if x0 == x1 {
+                weights.push(1.0f32)
+            } else {
+                weights.push((1.0 - t).to_f32())
+                weights.push(t.to_f32())
+            }
+        }
     }
-    if img.width == 0u32 || img.height == 0u32 || dst_w == 0u32 || dst_h == 0u32 {
-        return RgbImage { width: dst_w, height: dst_h, rgb: Vec.filled(dst_w.to_u64().wrapping_mul(dst_h.to_u64()).wrapping_mul(3), 0u8) }
+    offsets[dst] = weights.len()
+    AxisFilter { starts, offsets, weights }
+}
+
+/// Linear-light rounding thresholds halfway between consecutive sRGB bytes `k` and `k + 1`.
+priv fn build_srgb_midpoints() -> Vec<f32> {
+    let mid: Vec<f32> = Vec.filled(256, 2.0f32)
+    for k in 0..255 {
+        let s = (k.to_f64() + 0.5) / 255.0
+        let lin = if s <= 0.04045 { s / 12.92 } else { std.f64.pow((s + 0.055) / 1.055, 2.4) }
+        mid[k] = lin.to_f32()
     }
+    mid
+}
+
+/// Exact linear-to-sRGB byte encoding via 8 comparisons against `build_srgb_midpoints` (no `pow`).
+@inline
+priv fn linear_to_srgb_lut(v: f32, mid: [f32]) -> u8 {
+    if !(v > 0.0f32) { return 0u8 }
+    if v >= mid[254] { return 255u8 }
+    let lo: u64 = 0
+    if v >= mid[lo + 127] { lo += 128 }
+    if v >= mid[lo + 63] { lo += 64 }
+    if v >= mid[lo + 31] { lo += 32 }
+    if v >= mid[lo + 15] { lo += 16 }
+    if v >= mid[lo + 7] { lo += 8 }
+    if v >= mid[lo + 3] { lo += 4 }
+    if v >= mid[lo + 1] { lo += 2 }
+    if v >= mid[lo] { lo += 1 }
+    lo.to_u8()
+}
+
+priv fn resample_row_linear(rgb: [u8], sw: u64, sy: u64, xf: AxisFilter, mut dst: Vec<f32>) {
+    let row = sy.wrapping_mul(sw)
+    let dw = xf.starts.len()
+    for dx in 0..dw {
+        let s0 = xf.starts[dx]
+        let k0 = xf.offsets[dx]
+        let k1 = xf.offsets[dx + 1]
+        let r: f32 = 0.0f32
+        let g: f32 = 0.0f32
+        let b: f32 = 0.0f32
+        for k in k0..k1 {
+            let w = xf.weights[k]
+            let si = row.wrapping_add(s0 + (k - k0)).wrapping_mul(3)
+            r += ui.srgb_u8_to_linear(rgb[si]) * w
+            g += ui.srgb_u8_to_linear(rgb[si + 1]) * w
+            b += ui.srgb_u8_to_linear(rgb[si + 2]) * w
+        }
+        let o = dx.wrapping_mul(3)
+        dst[o] = r
+        dst[o + 1] = g
+        dst[o + 2] = b
+    }
+}
+
+priv fn accumulate_row(src: [f32], wy: f32, mut acc: Vec<f32>) {
+    for i in 0..acc.len() {
+        acc[i] = acc[i] + src[i] * wy
+    }
+}
+
+priv fn resize_rgb_linear(img: RgbImage, dst_w: u32, dst_h: u32) -> RgbImage {
+    let sw = img.width.to_u64()
+    let sh = img.height.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    let xf = build_axis_filter(sw, dw)
+    let yf = build_axis_filter(sh, dh)
+    let mid = build_srgb_midpoints()
+    let mid_v = mid.view_of()
+    let rgb = img.rgb.view_of()
+    let row_len = dw.wrapping_mul(3)
+    // Two-slot parity cache keeps consecutive shared boundary rows without a full-frame buffer.
+    let slot0: Vec<f32> = Vec.filled(row_len, 0.0f32)
+    let slot1: Vec<f32> = Vec.filled(row_len, 0.0f32)
+    let tag0: Option<u64> = .None
+    let tag1: Option<u64> = .None
+    let acc: Vec<f32> = Vec.filled(row_len, 0.0f32)
+    let out: Vec<u8> = Vec.filled(row_len.wrapping_mul(dh), 0u8)
+    for dy in 0..dh {
+        for i in 0..row_len { acc[i] = 0.0f32 }
+        let y0 = yf.starts[dy]
+        let k0 = yf.offsets[dy]
+        let k1 = yf.offsets[dy + 1]
+        for k in k0..k1 {
+            let sy = y0 + (k - k0)
+            let wy = yf.weights[k]
+            if (sy & 1) == 0 {
+                if !(tag0 == .Some(sy)) {
+                    resample_row_linear(rgb, sw, sy, xf, mut slot0)
+                    tag0 = .Some(sy)
+                }
+                accumulate_row(slot0.view_of(), wy, mut acc)
+            } else {
+                if !(tag1 == .Some(sy)) {
+                    resample_row_linear(rgb, sw, sy, xf, mut slot1)
+                    tag1 = .Some(sy)
+                }
+                accumulate_row(slot1.view_of(), wy, mut acc)
+            }
+        }
+        let dst_off = dy.wrapping_mul(row_len)
+        for i in 0..row_len {
+            out[dst_off + i] = linear_to_srgb_lut(acc[i], mid_v)
+        }
+    }
+    RgbImage { width: dst_w, height: dst_h, rgb: out }
+}
+
+priv fn resize_rgb_bilinear(img: RgbImage, dst_w: u32, dst_h: u32) -> RgbImage {
     let sw = img.width.to_u64()
     let sh = img.height.to_u64()
     let dw = dst_w.to_u64()
@@ -160,6 +330,23 @@ pub fn resize_rgb(img: RgbImage, dst_w: u32, dst_h: u32) -> RgbImage {
         }
     }
     RgbImage { width: dst_w, height: dst_h, rgb: out }
+}
+
+/// Resizes `img` to `dst_w x dst_h` (exact clone when dimensions match). Uses separable
+/// linear-light coverage-weighted area averaging on any shrinking axis (with bilinear taps on a
+/// growing axis for mixed resizes) and bilinear filtering for pure upscales.
+pub fn resize_rgb(img: RgbImage, dst_w: u32, dst_h: u32) -> RgbImage {
+    if img.width == dst_w && img.height == dst_h {
+        return RgbImage { width: img.width, height: img.height, rgb: img.rgb.clone() }
+    }
+    if img.width == 0u32 || img.height == 0u32 || dst_w == 0u32 || dst_h == 0u32 {
+        return RgbImage { width: dst_w, height: dst_h, rgb: Vec.filled(dst_w.to_u64().wrapping_mul(dst_h.to_u64()).wrapping_mul(3), 0u8) }
+    }
+    if dst_w < img.width || dst_h < img.height {
+        resize_rgb_linear(img, dst_w, dst_h)
+    } else {
+        resize_rgb_bilinear(img, dst_w, dst_h)
+    }
 }
 
 priv fn hist_quantile(h: [u64; 256], total: u64, num: u64, den: u64) -> u8 {
