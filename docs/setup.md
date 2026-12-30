@@ -69,10 +69,15 @@ Install Noto Sans, DejaVu Sans and Liberation Sans for the text fixtures.
 The launcher uses `scripts/fonts-linux.conf` unless `FONTCONFIG_FILE` is set.
 It also reads fonts from `$XDG_DATA_HOME/bloodshot/fonts`.
 
-For Linux source builds, the oldest verified FFmpeg series is 6.1 (Ubuntu
-24.04 LTS). ProRes `alpha_mode` metadata tagging and premultiplied-alpha
-detection require FFmpeg 8.1+. Prebuilt Linux releases still require the
+For Linux films built from source, the oldest verified FFmpeg version is
+6.1.1 (Ubuntu 24.04 LTS). The optional `bloodshot frames` tool requires
+FFmpeg 8+ (`libavfilter` 11+). Prebuilt Linux releases still target the
 FFmpeg 8 shared library ABI.
+
+Use FFmpeg 8.1+ for ProRes `alpha_mode` metadata tagging, premultiplied-alpha
+detection, and `--transparent` WebM VP9 or ProRes 4444 export from premultiplied
+frames. FFmpeg 6.1.1 lacks the `setparams=alpha_mode` and `scale=in_transfer`
+options used to convert those frames to straight alpha.
 
 The Wayland, XCB, and xkbcommon headers (`wayland-client.h`, `wayland-util.h`,
 `xcb/xcb.h`, `xkbcommon/xkbcommon.h`, and `xkbcommon/xkbcommon-keysyms.h`) are
