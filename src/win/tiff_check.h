@@ -16,7 +16,6 @@
 
 #define BS_TIFF_MAX_IFDS 256u
 #define BS_TIFF_CACHE_SLOTS 64u
-#define BS_TIFF_BASE_DECODED_CAP (256ull * 1024ull * 1024ull)
 
 typedef struct BsTiffField {
   const uint8_t *ptr;
@@ -39,8 +38,6 @@ typedef struct BsTiffCacheSlot {
 typedef struct BsTiffBudget {
   uint64_t scan_used;
   uint64_t scan_limit;
-  uint64_t decoded_used;
-  uint64_t decoded_limit;
   uint64_t chunks_used;
   uint64_t chunks_limit;
   BsTiffCacheSlot cache[BS_TIFF_CACHE_SLOTS];
@@ -122,9 +119,7 @@ static inline bool bs_tiff_read_scalar(const BsTiffField *f, bool le,
 static inline bool bs_tiff_packbits_valid(const uint8_t *p, size_t bc,
                                           bool rev, bool check_len,
                                           bool exact_bc,
-                                          uint64_t expected_bytes,
-                                          uint64_t max_decoded,
-                                          uint64_t *decoded_out) {
+                                          uint64_t expected_bytes) {
   size_t i = 0u;
   uint64_t out = 0u;
   while (i < bc) {
@@ -136,7 +131,7 @@ static inline bool bs_tiff_packbits_valid(const uint8_t *p, size_t bc,
       if (run > bc - i)
         return false;
       i += run;
-      if ((uint64_t)run > max_decoded - out ||
+      if (UINT64_MAX - out < (uint64_t)run ||
           (check_len && (uint64_t)run > expected_bytes - out))
         return false;
       out += (uint64_t)run;
@@ -145,16 +140,13 @@ static inline bool bs_tiff_packbits_valid(const uint8_t *p, size_t bc,
       if (i >= bc)
         return false;
       i++;
-      if (run > max_decoded - out ||
+      if (UINT64_MAX - out < run ||
           (check_len && run > expected_bytes - out))
         return false;
       out += run;
     }
   }
-  if (check_len && out != expected_bytes)
-    return false;
-  *decoded_out = out;
-  return true;
+  return !check_len || out == expected_bytes;
 }
 
 // Validates a TIFF 6.0 MSB-first LZW strip/tile (initial 9-bit codes, Clear 256,
@@ -162,9 +154,7 @@ static inline bool bs_tiff_packbits_valid(const uint8_t *p, size_t bc,
 // When lsb_first is true (FillOrder 2), each input byte is bit-reversed first.
 static inline bool bs_tiff_lzw_valid(const uint8_t *p, size_t bc,
                                      bool lsb_first, bool check_len,
-                                     uint64_t expected_bytes,
-                                     uint64_t max_decoded,
-                                     uint64_t *decoded_out) {
+                                     uint64_t expected_bytes) {
   if (bc < 2u)
     return false;
   uint8_t b0 = lsb_first ? bs_tiff_bitrev8(p[0]) : p[0];
@@ -194,12 +184,8 @@ static inline bool bs_tiff_lzw_valid(const uint8_t *p, size_t bc,
         prev_len = 0u;
         continue;
       }
-      if (code == 257u) {
-        if (check_len && decoded < expected_bytes)
-          return false;
-        *decoded_out = decoded;
-        return true;
-      }
+      if (code == 257u)
+        return !check_len || decoded >= expected_bytes;
       uint32_t cur_len = 0u;
       if (code < 256u) {
         cur_len = 1u;
@@ -210,7 +196,7 @@ static inline bool bs_tiff_lzw_valid(const uint8_t *p, size_t bc,
       } else {
         return false;
       }
-      if ((uint64_t)cur_len > max_decoded - decoded)
+      if (UINT64_MAX - decoded < (uint64_t)cur_len)
         return false;
       decoded += (uint64_t)cur_len;
       if (prev_len > 0u && next_code < 4096u) {
@@ -238,10 +224,14 @@ static inline bool bs_tiff_chunk_valid(const uint8_t *data, uint32_t off,
   if (compression == 8u || compression == 32946u) {
     if (bc < 6u)
       return false;
-    uint32_t cmf = (uint32_t)p[0];
-    uint32_t flg = (uint32_t)p[1];
-    return (cmf & 0x0Fu) == 8u && (cmf >> 4) <= 7u && (flg & 0x20u) == 0u &&
-           (((cmf << 8) | flg) % 31u) == 0u;
+    for (uint32_t pass = 0u; pass < (fill_order == 2u ? 2u : 1u); pass++) {
+      uint32_t cmf = (uint32_t)(pass ? bs_tiff_bitrev8(p[0]) : p[0]);
+      uint32_t flg = (uint32_t)(pass ? bs_tiff_bitrev8(p[1]) : p[1]);
+      if ((cmf & 0x0Fu) == 8u && (cmf >> 4) <= 7u && (flg & 0x20u) == 0u &&
+          (((cmf << 8) | flg) % 31u) == 0u)
+        return true;
+    }
+    return false;
   }
   if (compression == 7u) {
     if (bc < 4u || p[0] != 0xFFu || p[1] != 0xD8u)
@@ -265,26 +255,23 @@ static inline bool bs_tiff_chunk_valid(const uint8_t *data, uint32_t off,
   if ((uint64_t)bc > budget->scan_limit - budget->scan_used)
     return false;
   budget->scan_used += (uint64_t)bc;
-  uint64_t max_dec = budget->decoded_limit - budget->decoded_used;
-  uint64_t decoded = 0u;
   bool ok = false;
   if (compression == 5u) {
     ok = bs_tiff_lzw_valid(p, (size_t)bc, fill_order == 2u, check_len,
-                           expected_bytes, max_dec, &decoded);
+                           expected_bytes);
   } else {
     ok = bs_tiff_packbits_valid(p, (size_t)bc, false, check_len, exact_bc,
-                                expected_bytes, max_dec, &decoded);
+                                expected_bytes);
     if (!ok && fill_order == 2u) {
       if ((uint64_t)bc > budget->scan_limit - budget->scan_used)
         return false;
       budget->scan_used += (uint64_t)bc;
       ok = bs_tiff_packbits_valid(p, (size_t)bc, true, check_len, exact_bc,
-                                  expected_bytes, max_dec, &decoded);
+                                  expected_bytes);
     }
   }
   if (!ok)
     return false;
-  budget->decoded_used += decoded;
   *slot = (BsTiffCacheSlot){expected_bytes, off, bc, compression, fill_order,
                             check_len, exact_bc, true};
   return true;
@@ -520,15 +507,9 @@ static inline bool bs_tiff_valid(const uint8_t *data, size_t len,
   uint32_t ifd_off = bs_tiff_u32(data + 4u, le);
   uint32_t seen[BS_TIFF_MAX_IFDS];
   uint32_t count = 0u;
-  uint64_t dec_cap = BS_TIFF_BASE_DECODED_CAP;
-  if (max_pixels != 0u && max_pixels <= UINT64_MAX / 16u &&
-      max_pixels * 16u > dec_cap) {
-    dec_cap = max_pixels * 16u;
-  }
   BsTiffBudget budget = {0};
   budget.scan_limit =
       ((uint64_t)len > UINT64_MAX / 2u) ? UINT64_MAX : (uint64_t)len * 2u;
-  budget.decoded_limit = dec_cap;
   budget.chunks_limit = (uint64_t)len;
   while (ifd_off != 0u && count < BS_TIFF_MAX_IFDS) {
     for (uint32_t i = 0u; i < count; i++) {

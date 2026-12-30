@@ -314,11 +314,6 @@ list_examples() {
   fi
 }
 
-# Probe the exact headers gating UI_LINUX_HAS_SHELL and UI_LINUX_HAS_WAYLAND_PROTO
-# in pkg/ui/linux/ui_linux.h (which uses __has_include directly, not pkg-config).
-# Without them, pkg/ui/linux/shell_linux.c silently compiles a fail-closed stub
-# that breaks even headless renders, and Blood caches that C object across installs.
-# Prints one "<header>:<debian-pkg>" line per missing header.
 _bs_resolve_cc_cmd() {
   local raw="$1"; cc_cmd=()
   [[ -n "$raw" ]] || return 1
@@ -327,6 +322,11 @@ _bs_resolve_cc_cmd() {
   (( ${#cc_cmd[@]} > 0 )) && command -v "${cc_cmd[0]}" >/dev/null 2>&1
 }
 
+# Probe the exact headers gating UI_LINUX_HAS_SHELL and UI_LINUX_HAS_WAYLAND_PROTO
+# in pkg/ui/linux/ui_linux.h (which uses __has_include directly, not pkg-config).
+# Without them, pkg/ui/linux/shell_linux.c silently compiles a fail-closed stub
+# that breaks even headless renders, and Blood caches that C object across installs.
+# Prints one "<header>:<debian-pkg>" line per missing header.
 linux_missing_ui_headers() {
   local cc_bin="${BLOOD_CC:-${CC:-clang}}"
   [[ $# -gt 0 ]] && cc_bin="$1"
