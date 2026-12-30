@@ -376,7 +376,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 if(s.ao<1.) {ga*=mix(s.ao,1.,s.metal);}
                 if(hasFuzz && m.finish.w==0. && m.fuzz.w>0.) {
                     let ef=fuzzLtcLookup(max(1.e-5,saturate(dot(-r.d,s.axes[2]))),clamp(m.surface.x,.01,1.)).z;
-                    ga=mix(ga,saturate(m.fuzz.xyz),saturate(saturate(m.fuzz.w)*ef));
+                    ga=mix(ga,saturate(m.fuzz.xyz)*s.ao,saturate(saturate(m.fuzz.w)*ef));
                 }
                 if(hasGlass && !firstSurf && guideChain) {ga*=guideTint;}
             }

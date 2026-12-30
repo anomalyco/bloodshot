@@ -40,12 +40,18 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
     var pixel:Pixel;
     var gpix:Pixel;
     var mpix:Pixel;
-    // Pack the transmitted guide count (guide_n) in pixel.samples bits 16..31 on
-    // intermediate batches (pt_camera caps all sample budgets at 1024).
+    // Pack secondN (bits 11..20) and guideN (bits 21..30) above samples (bits 0..10)
+    // on intermediate batches; pt_camera caps budgets at 1024, so while
+    // cam.end < cam.count both counts are <= 1023.
     var guideN=0u;
+    var secondN=0u;
     if(cam.first!=0u || cam.history.y>0.) {
         pixel=pixels[i];
-        if(cam.first!=0u) {guideN=pixel.samples>>16u;pixel.samples&=0xffffu;}
+        if(cam.first!=0u) {
+            secondN=(pixel.samples>>11u)&1023u;
+            guideN=(pixel.samples>>21u)&1023u;
+            pixel.samples&=2047u;
+        }
     } else {
         pixel.samples=budget(p);
         if(hasStar && cam.stellar!=0u) {pixel.samples=limb(p,pixel.samples);}
@@ -62,7 +68,7 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
             pixel.tintRough=s.tintRough;
             pixel.id=s.id;
             pixel.second=s.second;
-            if(s.id!=paneImage) {guideN=1u;}
+            if(s.id!=paneImage) {guideN=1u;secondN=select(0u,1u,s.second>0.);}
         } else if(s.id!=paneImage) {
             if(s.id!=pixel.id) {pixel.id=none-1u;}
             if((cam.mode&0x10000u)!=0u) {
@@ -73,7 +79,8 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
                 pixel.normalZ+=(s.normalZ-pixel.normalZ)*inv;
                 pixel.tintRough+=(s.tintRough-pixel.tintRough)*inv;
                 if(s.second>0.) {
-                    pixel.second=select(pixel.second+(s.second-pixel.second)*inv,s.second,pixel.second<=0.);
+                    secondN+=1u;
+                    pixel.second=select(pixel.second+(s.second-pixel.second)*(1./f32(secondN)),s.second,secondN==1u);
                 }
             }
             if(pixel.id==none-1u) {pixel.tintRough=vec4f(1,1,1,pixel.tintRough.w);}
@@ -163,7 +170,7 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
             mpix.worst=vec4f(saturate(mv),0.);
         }
     }
-    if(cam.end!=cam.count) {pixel.samples|=guideN<<16u;}
+    if(cam.end!=cam.count) {pixel.samples|=(secondN<<11u)|(guideN<<21u);}
     pixels[i]=pixel;
     if(split) {pixels[i+strip]=gpix;}
     if(hasMedia || hasMatte) {pixels[i+moff]=mpix;}
