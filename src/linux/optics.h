@@ -50,23 +50,72 @@ static RGB grain_rgb(unsigned x, unsigned y, float w, float size_ref, float chro
   float wr = (1.f + .06f * chroma) * nrm, wg = (1.f - .08f * chroma) * nrm, wb = (1.f + .12f * chroma) * nrm;
   return (RGB){(luma + (r - luma) * chroma) * wr, (luma + (g - luma) * chroma) * wg, (luma + (b - luma) * chroma) * wb};
 }
-static float lattice(float u, float v, unsigned seed) {
-  int i = floorf(u), j = floorf(v);
-  float x = smooth(u - i, 1), y = smooth(v - j, 1);
-  i += 8192;
-  j += 8192;
-  return (1 - y) * ((1 - x) * noise(i, j, seed) + x * noise(i + 1, j, seed)) +
-         y * ((1 - x) * noise(i, j + 1, seed) + x * noise(i + 1, j + 1, seed));
-}
-static float tooth(float u, float v, unsigned seed) {
-  RGB c;
-  for (unsigned ch = 0; ch < 3; ch++) {
-    unsigned s = hash32(seed * 3 + ch + 1);
-    c[ch] = (lattice(u, v, s) +
-             .5f * lattice(2 * u + 7.31f, 2 * v + 7.31f, s ^ 0x68e31da4u)) /
-            1.5f;
+// Row-cached lattice state for both paper-tooth seeds (4 and 9) across RGB.
+// Preserves the exact bilinear summation order while hoisting row hashes and
+// shifting cached corner samples across adjacent pixels in the same cell.
+typedef struct {
+  unsigned hy0[6], hy1[6];
+  float n00[6], n10[6], n01[6], n11[6];
+  float y, omy;
+  int cur_i;
+  bool valid;
+} ToothOctave;
+static void tooth_octave_init(ToothOctave *o, float v, unsigned xor_mask) {
+  static const unsigned seeds[2] = {4u, 9u};
+  int j = v >= 0.f ? (int)v : (int)floorf(v);
+  o->y = smooth(v - (float)j, 1);
+  o->omy = 1.f - o->y;
+  unsigned ju = (unsigned)(j + 8192);
+  for (unsigned t = 0; t < 2; t++) {
+    for (unsigned ch = 0; ch < 3; ch++) {
+      unsigned k = t * 3u + ch;
+      unsigned s = hash32(seeds[t] * 3u + ch + 1u) ^ xor_mask;
+      o->hy0[k] = hash32(ju + s);
+      o->hy1[k] = hash32(ju + 1u + s);
+    }
   }
-  return .5f + (dot(c, (RGB){.2126, .7152, .0722}) - .5f) * .7f;
+  o->cur_i = 0;
+  o->valid = false;
+}
+static inline void tooth_octave_eval(ToothOctave *o, float u, float out[6]) {
+  int i = u >= 0.f ? (int)u : (int)floorf(u);
+  float x = smooth(u - (float)i, 1), omx = 1.f - x;
+  if (!o->valid || i != o->cur_i) {
+    unsigned iu = (unsigned)(i + 8192);
+    if (o->valid && i > o->cur_i && i - 1 == o->cur_i) {
+      for (unsigned k = 0; k < 6; k++) {
+        o->n00[k] = o->n10[k];
+        o->n01[k] = o->n11[k];
+        o->n10[k] = noise_row(iu + 1u, o->hy0[k]);
+        o->n11[k] = noise_row(iu + 1u, o->hy1[k]);
+      }
+    } else {
+      for (unsigned k = 0; k < 6; k++) {
+        o->n00[k] = noise_row(iu, o->hy0[k]);
+        o->n10[k] = noise_row(iu + 1u, o->hy0[k]);
+        o->n01[k] = noise_row(iu, o->hy1[k]);
+        o->n11[k] = noise_row(iu + 1u, o->hy1[k]);
+      }
+    }
+    o->cur_i = i;
+    o->valid = true;
+  }
+  const float y = o->y, omy = o->omy;
+  for (unsigned k = 0; k < 6; k++)
+    out[k] = omy * (omx * o->n00[k] + x * o->n10[k]) +
+             y * (omx * o->n01[k] + x * o->n11[k]);
+}
+static inline void tooth_pair(ToothOctave *o0, ToothOctave *o1, float u,
+                              float *t4, float *t9) {
+  float a0[6], a1[6];
+  tooth_octave_eval(o0, u, a0);
+  tooth_octave_eval(o1, 2.f * u + 7.31f, a1);
+  RGB c4 = {(a0[0] + .5f * a1[0]) / 1.5f, (a0[1] + .5f * a1[1]) / 1.5f,
+            (a0[2] + .5f * a1[2]) / 1.5f};
+  RGB c9 = {(a0[3] + .5f * a1[3]) / 1.5f, (a0[4] + .5f * a1[4]) / 1.5f,
+            (a0[5] + .5f * a1[5]) / 1.5f};
+  *t4 = .5f + (dot(c4, (RGB){.2126, .7152, .0722}) - .5f) * .7f;
+  *t9 = .5f + (dot(c9, (RGB){.2126, .7152, .0722}) - .5f) * .7f;
 }
 static inline Pixel edge(Plane p, float x, float y) {
   float mx = (float)(p.w - 1), my = (float)(p.h - 1);
@@ -182,7 +231,13 @@ static void cinema_row(void *ctx, unsigned y) {
   const float v = (fy + .5f) * j->inv_h, dy = v - .5f, dy2 = dy * dy;
   const float py_half = (fy + .5f) * .5f - .5f;
   const float py_qtr = (fy + .5f) * .25f - .5f;
-  const float tooth_scale = 459.f / (float)h, tooth_y = (fy + .5f) * tooth_scale;
+  const float tooth_scale = 459.f / (float)h;
+  ToothOctave tooth_o0, tooth_o1;
+  if (has_tooth) {
+    float tooth_y = (fy + .5f) * tooth_scale;
+    tooth_octave_init(&tooth_o0, tooth_y, 0u);
+    tooth_octave_init(&tooth_o1, 2.f * tooth_y + 7.31f, 0x68e31da4u);
+  }
   RGB amb_row = {0};
   if (has_amb) {
     float b = v - j->amb_v;
@@ -248,9 +303,10 @@ static void cinema_row(void *ctx, unsigned y) {
         c[k] = bs_lin_to_srgb(c[k] * gain2);
     }
     if (has_tooth) {
-      float a = (fx + .5f) * tooth_scale;
-      c *= 1.f - .24f * tooth_amt * (1.f - unit(4.f * tooth(a, tooth_y, 4) - 1.1f));
-      c += .025f * tooth_amt * unit(2.6f - 4.f * tooth(a, tooth_y, 9)) * (1.f - c);
+      float t4, t9;
+      tooth_pair(&tooth_o0, &tooth_o1, (fx + .5f) * tooth_scale, &t4, &t9);
+      c *= 1.f - .24f * tooth_amt * (1.f - unit(4.f * t4 - 1.1f));
+      c += .025f * tooth_amt * unit(2.6f - 4.f * t9) * (1.f - c);
     }
     if (has_grain) {
       float l = dot(c, (RGB){.2126f, .7152f, .0722f});
