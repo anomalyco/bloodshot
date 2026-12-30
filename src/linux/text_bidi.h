@@ -226,10 +226,59 @@ static float bs_ui_baseline_mid_px(FT_Face face, bool trim_cap) {
   return 0.5f * (asc - desc);
 }
 
-// Match pkg/ui/linux/text_linux.c's HarfBuzz + FreeType advance (in points)
-// for a sub-run already assigned to a single face.
-static float bs_ui_measure_face(hb_font_t *hb, hb_buffer_t *buf, float sc,
-                                const uint8_t *seg, int seg_len) {
+static FT_Face bs_ui_fc_open_family(const char *name, bool exact) {
+  FcPattern *pat = FcPatternCreate();
+  if (!pat)
+    return NULL;
+  FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)name);
+  FcPatternAddInteger(pat, FC_WEIGHT, FC_WEIGHT_REGULAR);
+  FcConfigSubstitute(NULL, pat, FcMatchPattern);
+  FcDefaultSubstitute(pat);
+  FcResult res = FcResultNoMatch;
+  FcPattern *m = FcFontMatch(NULL, pat, &res);
+  FcPatternDestroy(pat);
+  if (!m)
+    return NULL;
+  FT_Face face = NULL;
+  FcChar8 *file = NULL;
+  int index = 0;
+  if (FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch && file &&
+      (!exact || bs_ui_fc_name_matches(m, FC_FAMILY, name))) {
+    if (FcPatternGetInteger(m, FC_INDEX, 0, &index) != FcResultMatch)
+      index = 0;
+    if (FT_New_Face(lib, (const char *)file, index, &face) != 0)
+      face = NULL;
+  }
+  FcPatternDestroy(m);
+  return face;
+}
+
+// Mirror pkg/ui/linux/text_linux.c's single static fallback face (ui_text_create:
+// DejaVu Sans, else Noto Sans, else sans-serif) without clobbering bs_run_face's
+// thread-local fallback or faces[0]'s active char size.
+static FT_Face bs_ui_static_fallback(uint32_t px_q4) {
+  static _Thread_local FT_Face fb = NULL;
+  static _Thread_local bool ready = false;
+  if (!ready) {
+    ready = true;
+    if (init()) {
+      fb = bs_ui_fc_open_family("DejaVu Sans", true);
+      if (!fb)
+        fb = bs_ui_fc_open_family("Noto Sans", true);
+      if (!fb)
+        fb = bs_ui_fc_open_family("sans-serif", false);
+    }
+  }
+  if (!fb || FT_Set_Char_Size(fb, 0, (FT_F26Dot6)(px_q4 * 16u), 72, 72) != 0)
+    return NULL;
+  return fb;
+}
+
+// Match pkg/ui/linux/text_linux.c's HarfBuzz + FreeType advance (in points),
+// including its static fallback substitution for any glyph with gid == 0 (e.g.
+// pinned user faces >= 16 or sub-runs whose FC_CHARSET spec could not resolve).
+static float bs_ui_measure_face(hb_font_t *hb, hb_buffer_t *buf, uint32_t px_q4,
+                                float sc, const uint8_t *seg, int seg_len) {
   hb_buffer_clear_contents(buf);
   hb_buffer_add_utf8(buf, (const char *)seg, seg_len, 0, seg_len);
   hb_buffer_guess_segment_properties(buf);
@@ -237,10 +286,33 @@ static float bs_ui_measure_face(hb_font_t *hb, hb_buffer_t *buf, float sc,
   if (!hb_buffer_allocation_successful(buf))
     return -1.0f;
   unsigned count = 0;
+  const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(buf, &count);
   const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(buf, &count);
   float w_px = 0.0f;
-  for (unsigned k = 0; k < count; k++)
-    w_px += (float)pos[k].x_advance / 64.0f;
+  FT_Face fb = NULL;
+  bool fb_loaded = false;
+  for (unsigned k = 0; k < count; k++) {
+    float adv = (float)pos[k].x_advance / 64.0f;
+    if (info[k].codepoint == 0 && (int)info[k].cluster < seg_len) {
+      int at = (int)info[k].cluster;
+      UChar32 cp;
+      U8_NEXT(seg, at, seg_len, cp);
+      if (cp > 0) {
+        if (!fb_loaded) {
+          fb = bs_ui_static_fallback(px_q4);
+          fb_loaded = true;
+        }
+        if (fb) {
+          FT_UInt fg = FT_Get_Char_Index(fb, (FT_ULong)cp);
+          if (fg &&
+              FT_Load_Glyph(fb, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) ==
+                  0)
+            adv = (float)fb->glyph->advance.x / 64.0f;
+        }
+      }
+    }
+    w_px += adv;
+  }
   return w_px / sc;
 }
 
@@ -306,7 +378,7 @@ static bool bs_bidi_commit(BsBidiOut *o, const BsRunFace *rf, uint64_t start,
   if (seg_len <= 0)
     return true;
   const uint8_t *seg = o->bytes + start;
-  float adv = bs_ui_measure_face(rf->hb, o->buf, o->sc, seg, seg_len);
+  float adv = bs_ui_measure_face(rf->hb, o->buf, o->px_q4, o->sc, seg, seg_len);
   if (adv < 0.0f)
     return false;
   if (bs_utf8_is_space(seg, seg_len, o->uf)) {
