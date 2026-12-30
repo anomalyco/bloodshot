@@ -365,7 +365,14 @@ static bool build_inplace(Tree *t,Box *boxes,uint32_t n) {
       box=merge(box,ic.box[s]);
       c=merge(c,ic.c[s]);
     }
-    build_parallel(t,boxes,n,box,c);
+    bool active=false;
+    for (unsigned k=0;k<3;k++) {
+      float width=c.max[k]-c.min[k];
+      active|=(width>=1.e-25f) && isfinite(width);
+    }
+    // Skip scratch allocation and worker wakeups when all centroids coincide.
+    if (active) build_parallel(t,boxes,n,box,c);
+    else split(t,boxes,0,0,n,0,box,c);
   } else {
     for (unsigned j=0;j<n;j++)
       t->order[j]=j;
