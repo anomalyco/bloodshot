@@ -52,6 +52,7 @@ typedef struct {
   struct SwsContext *convert;
   bool drain, inter, reversing, bad_trc;
   Stamp *index;
+  char *path;
   uint8_t *pixels, *rgba;
   uint64_t reader_id, next_gen, frame_gen, rgba_gen;
   uint32_t rgba_turn;
@@ -86,6 +87,7 @@ static void release(Movie *m) {
 #endif
   sws_freeContext(m->convert);
   free(m->index);
+  free(m->path);
   free(m->rgba);
   av_free(m->pixels);
   *m = (Movie){0};
@@ -94,6 +96,14 @@ void bloodshot_video_close(uint64_t id) {
   Movie *m = lookup(id);
   if (m)
     release(m);
+}
+uint64_t bloodshot_video_slot_path(uint32_t slot, uint8_t *out, uint64_t cap) {
+  if (slot >= (uint32_t)SLOTS || !movies[slot].id || !movies[slot].path)
+    return 0;
+  size_t len = strlen(movies[slot].path);
+  if (len && out && cap >= (uint64_t)len)
+    memcpy(out, movies[slot].path, len);
+  return (uint64_t)len;
 }
 static int order(const void *a, const void *b) {
   int64_t x = ((const Stamp *)a)->pts, y = ((const Stamp *)b)->pts;
@@ -418,6 +428,14 @@ uint64_t bloodshot_video_open_slice(const uint8_t *path, uint64_t len,
     if (!open_movie(m, name, meta)) {
       release(m);
       return bs_linux_error("cannot index local MOV or MP4 video");
+    }
+    if (!m->take) {
+      m->path = malloc((size_t)len + 1);
+      if (!m->path) {
+        release(m);
+        return bs_linux_error("out of memory");
+      }
+      memcpy(m->path, name, (size_t)len + 1);
     }
     m->id = ++serial * SLOTS + i;
     m->reader_id = bs_video_next_reader_id();

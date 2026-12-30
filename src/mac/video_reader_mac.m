@@ -506,6 +506,16 @@ BLOODSHOT_EXPORT void bloodshot_video_close(uint64_t handle) {
     @autoreleasepool { (void)video_lookup(handle, true); }
 }
 
+BLOODSHOT_EXPORT uint64_t bloodshot_video_slot_path(uint32_t slot, uint8_t *out, uint64_t cap) {
+    if (slot >= BS_VIDEO_SLOTS) return 0;
+    @autoreleasepool {
+        pthread_mutex_lock(&g_video_mu);
+        BsVideoReader *r = g_video[slot].reader;
+        pthread_mutex_unlock(&g_video_mu);
+        return bs_video_copy_path(r, out, cap);
+    }
+}
+
 // The presentation index is immutable. Hashing a held picture needs neither a decode nor
 // a texture binding. Like frame_bgra, zero means an error and picture numbers start at one.
 BLOODSHOT_EXPORT uint64_t bloodshot_video_ordinal(uint64_t handle, uint64_t t_ns) {

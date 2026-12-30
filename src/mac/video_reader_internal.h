@@ -3,6 +3,7 @@
 #import <Metal/Metal.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <os/lock.h>
+#include <pthread.h>
 #include <stdatomic.h>
 
 #define BS_VIDEO_SLOTS 32u
@@ -56,6 +57,8 @@ __attribute__((visibility("hidden")))
     uint32_t samples, count;
     BsVideoFrame *frames;
     BsTakeReader *take;
+    NSString *source_path;
+    pthread_t owner;
     AVSampleBufferGenerator *generator;
     AVSampleBufferRequest *request;
     VTDecompressionSessionRef decoder;
@@ -80,6 +83,7 @@ OSStatus bs_video_create_decoder(BsVideoReader *r, OSType pixel_format,
                                  VTDecompressionOutputCallback output_cb, VTDecompressionSessionRef *out);
 bool bs_video_open(BsVideoReader *r, const uint8_t *path, uint64_t len, uint64_t *meta,
                    bool probe, VTDecompressionOutputCallback output_cb);
+uint64_t bs_video_copy_path(BsVideoReader *r, uint8_t *out, uint64_t cap);
 
 // --- video_reader_png.h (compiled in video_reader_mac.m)
 bool bs_video_png_probe(CMSampleBufferRef sample, uint32_t width, uint32_t height,

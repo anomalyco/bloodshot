@@ -496,7 +496,18 @@ bool bs_video_open(BsVideoReader *r, const uint8_t *path, uint64_t len, uint64_t
     meta[10] = r->display_width;
     meta[11] = r->display_height;
     meta[12] = r->orientation;
+    r->source_path = [name copy];
+    r->owner = pthread_self();
     return true;
+}
+
+uint64_t bs_video_copy_path(BsVideoReader *r, uint8_t *out, uint64_t cap) {
+    if (!r || !r->source_path || !pthread_equal(r->owner, pthread_self())) return 0;
+    const char *utf8 = r->source_path.UTF8String;
+    if (!utf8) return 0;
+    size_t len = strlen(utf8);
+    if (len && out && cap >= (uint64_t)len) memcpy(out, utf8, len);
+    return (uint64_t)len;
 }
 
 #pragma GCC visibility pop
