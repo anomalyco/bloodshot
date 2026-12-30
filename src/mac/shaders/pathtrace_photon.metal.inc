@@ -244,7 +244,7 @@ void trace_photon(World scene, constant Camera &cam, constant PhotonLaunch &laun
         scene.coverage.key = key + depth * 0x1323u;
         // Use shadow visibility (bit 1) so cast_shadow=false panel lights and
         // bounce cards/scrims (including reflection_set 0) do not block photons.
-        auto hit = visible_hit(test, ray(pos, d, 0.f, INFINITY), scene, 2u, time);
+        auto hit = forward_visible_hit(test, ray(pos, d, 0.f, INFINITY), scene, 2u, time);
         if (hit.type == intersection_type::none) return;
         device const Object &o = objects[hit.instance_id];
         if (o.finish.w > 0.f) return;
@@ -282,11 +282,11 @@ void trace_photon(World scene, constant Camera &cam, constant PhotonLaunch &laun
                 if (rr > 0.f && (tt <= 0.f || choice * sum < rr)) {
                     flux *= (rSlab / rr) * sum;
                     d = reflect(d, valid_reflection(s.geometric, -d, n));
-                    pos = ray_origin(pos, s.geometric);
+                    pos = ray_origin_err(pos, s.geometric, s.err);
                     through = true;
                 } else {
                     flux *= (tSlab / tt) * sum;
-                    pos = ray_origin(pos, -s.geometric);
+                    pos = ray_origin_err(pos, -s.geometric, s.err);
                     if (!has_transparent_shadows(o)) through = true;
                 }
                 continue;
@@ -301,7 +301,7 @@ void trace_photon(World scene, constant Camera &cam, constant PhotonLaunch &laun
                 if (s.entering) medium_push(media, hitId, hitPrio);
                 else medium_remove(media, hitId);
                 inside = medium_top(media);
-                pos = ray_origin(pos, -s.geometric);
+                pos = ray_origin_err(pos, -s.geometric, s.err);
                 continue;
             }
             if (lambda == 0.f && o.optic.z > 0.f) {
@@ -326,13 +326,13 @@ void trace_photon(World scene, constant Camera &cam, constant PhotonLaunch &laun
                 if (boundary.cos_t > 0.f) flux *= rho / max(fr, 1e-6f);
                 if (s.entering && !isCover) flux *= o.lamp.w;
                 d = reflect(d, valid_reflection(s.geometric, -d, n));
-                pos = ray_origin(pos, s.geometric);
+                pos = ray_origin_err(pos, s.geometric, s.err);
                 if (!isCover) through = true;
             } else {
                 flux *= (1.f - rho) / max(1.f - fr, 1e-6f);
                 if (s.entering) flux *= o.lamp.w;
                 d = normalize(eta * d + (eta * ci - boundary.cos_t) * n);
-                pos = ray_origin(pos, -s.geometric);
+                pos = ray_origin_err(pos, -s.geometric, s.err);
                 if (s.entering) medium_push(media, hitId, hitPrio);
                 else medium_remove(media, hitId);
                 inside = medium_top(media);

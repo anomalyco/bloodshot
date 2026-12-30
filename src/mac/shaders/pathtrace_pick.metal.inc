@@ -127,11 +127,11 @@ kernel void pick_pixel(Tree tree [[buffer(0)]],
     const float3 n = surf.frame.n;
     const float3 refl = normalize(reflect(d, n));
     const Lobes m = finish(surf, o, v, bank);
-    const float3 origin = is_fiber(m) ? pos : ray_origin(pos, surf.geometric);
+    const float3 origin = is_fiber(m) ? pos : ray_origin_err(pos, surf.geometric, surf.err);
     const uint reflMask = reflected_visibility(o);
 
     // Exact mirror reflection ray (sees camera-hidden studio lights, silks, bounce cards).
-    auto rh = visible_hit(q, ray(origin, refl, 0.f, INFINITY), scene, reflMask, time);
+    auto rh = forward_visible_hit(q, ray(origin, refl, 0.f, INFINITY), scene, reflMask, time);
     const bool rHit = rh.type == intersection_type::triangle;
     uint rFlags = 0u;
     uint rDrawId = ~0u;
@@ -356,7 +356,7 @@ kernel void pick_pixel(Tree tree [[buffer(0)]],
             if (fpdf <= 1e-12f) continue;
             float3 lo = light_origin(m, origin, wi);
             float start = fiber_exit(scene, objects, m, lo, wi, INFINITY, time, reflMask);
-            auto bh = visible_hit(q, ray(lo, wi, start, INFINITY), scene, reflMask, time);
+            auto bh = forward_visible_hit(q, ray(lo, wi, start, INFINITY), scene, reflMask, time);
             if (bh.type != intersection_type::triangle) {
                 float3 sky = sky_radiance(cam, wi);
                 if (hasDome) {
@@ -450,7 +450,7 @@ kernel void pick_pixel(Tree tree [[buffer(0)]],
                                               bw, cone_footprint(wi, bw), false);
                 if (peak(hs.emission) > 0.f) indirect += pick_fin3(thr * hs.emission);
                 Lobes hm = finish(hs, ho, -wi, bank);
-                float3 hOrig = is_fiber(hm) ? hp : ray_origin(hp, hs.geometric);
+                float3 hOrig = is_fiber(hm) ? hp : ray_origin_err(hp, hs.geometric, hs.err);
                 float3 u3 = pick_r3(s, seed ^ 0xa54ff53au);
                 Direct prop = proposal(objects, bank, cam, env, cdf, hOrig, -wi, hm, u3, true);
                 float3 pL = prop.f.diffuse + prop.f.gloss;

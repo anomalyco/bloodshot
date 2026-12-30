@@ -38,7 +38,21 @@ struct Surface {
     float3 swatch;   // the cloth's even colour over the colour of the yarn that was hit
     float weftShare; // 1 - warp coverage in (0, 1) for deterministic two-lobe weave, else 0
     float weftRough; // weft yarn roughness when weftShare > 0
+    float err;       // world-space normal rounding bound for wide triangles (0 for spheres/fibers)
 };
+// Keep a spawned ray origin past a wide triangle's float32 rounding bound (|v| >> |p|).
+inline float3 ray_origin_err(float3 p, float3 n, float err) {
+    float3 q = ray_origin(p, n);
+    return dot(q - p, n) >= err ? q : ray_origin(p + n * err, n);
+}
+// World-space normal error bound for barycentric reconstruction and plane-t on
+// large triangles whose vertices sit far from the hit point (32 * 2^-24 = 2^-19).
+// Matches tri_pos_err in src/linux/trace/surface.c; axis-aligned faces keep 0.
+inline float tri_pos_err(float3x3 basis, float3 p0, float3 p1, float3 p2, float3 g) {
+    float3 span = max(abs(p0), max(abs(p1), abs(p2)));
+    float3 werr = abs(basis[0]) * span.x + abs(basis[1]) * span.y + abs(basis[2]) * span.z;
+    return 0x1p-19f * dot(abs(g), werr);
+}
 // GGX slopes have variance alpha^2/2 per axis, so averaging away a slope
 // variance s2 leaves alpha^2 + 2*s2 (Olano and Baker, LEAN mapping).
 inline float widen_rough(float rough,float widen) { return sqrt(sqrt(min(1.f,sq(rough*rough)+widen))); }
@@ -105,6 +119,90 @@ inline float3 triangle_hit_pos(device const Object &o, device const Vertex *mesh
     if (o.closeOrigin.w>0) org=mix(org,o.closeOrigin.xyz,time);
 #endif
     return object_basis(o,time)*lp+org;
+}
+// MetalRT's fixed-function intersector can report a small positive distance for
+// a triangle at or behind the ray origin when the ray's dominant axis runs
+// along a wide, high-aspect-ratio triangle (sheared-z cancellation, e.g. a
+// 200 x 0.12 cyclorama strip). Verify the hit against the plane of the two
+// shortest edges anchored at their shared vertex (mirrors tri_plane_t in
+// src/linux/trace/packet4.h) without inflating the ray-origin offset.
+inline bool tri_hit_behind(device const Object &o, device const Vertex *vertices,
+                           device const uint *indices, uint prim,
+                           float3 origin, float3 dir, float time) {
+    if (!vertices || !indices) return false;
+    device const Vertex *mesh = vertices + o.span.x;
+    device const uint *ix = indices + o.span.z + 3u * prim;
+    float3 p0 = float3(mesh[ix[0]].p), p1 = float3(mesh[ix[1]].p), p2 = float3(mesh[ix[2]].p);
+#if MOVING == 2
+    if (o.span.y & kBsTwoPoses) {
+        device const Vertex *end = mesh + (o.span.y & kBsCountMask);
+        p0 = mix(p0, float3(end[ix[0]].p), time);
+        p1 = mix(p1, float3(end[ix[1]].p), time);
+        p2 = mix(p2, float3(end[ix[2]].p), time);
+    }
+#endif
+    float3x3 basis = object_basis(o, time);
+    float3 e0 = basis * (p1 - p0), e1 = basis * (p2 - p1), e2 = basis * (p0 - p2);
+    float l0 = dot(e0, e0), l1 = dot(e1, e1), l2 = dot(e2, e2);
+    float3 ng, ap;
+    if (l0 >= l1 && l0 >= l2) { ng = cross(e1, e2); ap = p2; }
+    else if (l1 >= l2) { ng = cross(e2, e0); ap = p0; }
+    else { ng = cross(e0, e1); ap = p1; }
+    float3 org = o.origin.xyz;
+#if MOVING
+    if (o.closeOrigin.w > 0) org = mix(org, o.closeOrigin.xyz, time);
+#endif
+    float3 rel = basis * ap + (org - origin);
+    float dn = dot(dir, ng), num = dot(rel, ng);
+    if (!(abs(dn) >= 1e-30f && abs(dn) < 1e30f && abs(num) < 1e30f)) return false;
+    return num == 0.f || (num < 0.f) != (dn < 0.f);
+}
+inline float next_ray_t(float t) {
+    return t < 0x1p-126f ? 0x1p-126f : as_type<float>(as_type<uint>(t) + 1u);
+}
+template <typename T, typename Q>
+inline auto forward_visible_hit(Q q, ray r, RayScene<T> s, uint mask, float time) {
+    auto h = visible_hit(q, r, s, mask, time);
+    [[unroll(1)]] for (uint k = 0u; k < 8u && h.type == intersection_type::triangle; ++k) {
+        if (!tri_hit_behind(s.objects[h.instance_id], s.coverage.vertices,
+                            s.coverage.indices, h.primitive_id,
+                            r.origin, r.direction, time)) break;
+        if (!(h.distance < r.max_distance)) { h.type = intersection_type::none; break; }
+        r.min_distance = next_ray_t(h.distance);
+        if (r.min_distance > r.max_distance) { h.type = intersection_type::none; break; }
+        h = visible_hit(q, r, s, mask, time);
+    }
+    return h;
+}
+// When an any-hit query returns a triangle behind the ray origin, re-query
+// closest-hit from the original min_distance so a real occluder closer than
+// the spurious hardware distance is never skipped.
+template <typename T, typename Q, typename H>
+inline bool confirm_any_hit(Q q, ray r, RayScene<T> s, uint mask, float time, H h) {
+    if (h.type == intersection_type::none) return false;
+    if (h.type != intersection_type::triangle ||
+        !tri_hit_behind(s.objects[h.instance_id], s.coverage.vertices,
+                        s.coverage.indices, h.primitive_id,
+                        r.origin, r.direction, time)) return true;
+    q.accept_any_intersection(false);
+    return forward_visible_hit(q, r, s, mask, time).type != intersection_type::none;
+}
+inline PathHit forward_first_hit(World world, device const Object *objects, TieTable order,
+                                 ray r, uint mask, float time) {
+    PathHit h = first_hit(world, objects, order, r, mask, time);
+    [[unroll(1)]] for (uint k = 0u; k < 8u && h.instance_id != ~0u; ++k) {
+#if SPECIALIZE
+        if (has_spheres && sphere_is_hit(world.spheres, h.instance_id)) break;
+#endif
+        if (!tri_hit_behind(objects[h.instance_id], world.coverage.vertices,
+                            world.coverage.indices, h.primitive_id,
+                            r.origin, r.direction, time)) break;
+        if (!(h.distance < r.max_distance)) return PathHit{~0u, 0, 0, float2(0)};
+        r.min_distance = next_ray_t(h.distance);
+        if (r.min_distance > r.max_distance) return PathHit{~0u, 0, 0, float2(0)};
+        h = first_hit(world, objects, order, r, mask, time);
+    }
+    return h;
 }
 #if MOVING == 2
 // A comb ring has three transported radial normals and a seam duplicate.

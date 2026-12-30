@@ -21,8 +21,8 @@
 #else
                 if (inside<0 && surfDepth<4 && depth+1<limit && peak(r_slab)>1e-7f && (!has_cryo || !cold.lo.w)) {
 #endif
-                    float3 start=ray_origin(pos,surf.geometric);
-                    PathHit spec=first_hit(scene,objects,order,ray(start,refl,0.f,INFINITY),reflection_mask,time);
+                    float3 start=ray_origin_err(pos,surf.geometric,surf.err);
+                    PathHit spec=forward_first_hit(scene,objects,order,ray(start,refl,0.f,INFINITY),reflection_mask,time);
                     uint lampId=spec.instance_id;
                     float reach=lampId==~0u ? INFINITY : spec.distance;
                     float3 toward=refl, cover=1;
@@ -89,7 +89,7 @@
                 }
                 if (primary && !surfDepth && split_glass(cam) && splitCount<2u && o.closeY.w==0 && peak(r_slab)>1e-4f) {
                     splits[splitCount++]=PaneSplit{
-                        ray_origin(pos,surf.geometric), refl, weight*r_slab,
+                        ray_origin_err(pos,surf.geometric,surf.err), refl, weight*r_slab,
                         eyeChain ? apparent : (aired+hit.distance), false
                     };
                     r_slab=0;
@@ -123,7 +123,7 @@
                     last_gloss=float3(1.f);
                     last_pdf=0; last_dist=0;
                 }
-                r=ray(ray_origin(pos,transmit ? -surf.geometric : surf.geometric),out,0.f,INFINITY);
+                r=ray(ray_origin_err(pos,transmit ? -surf.geometric : surf.geometric,surf.err),out,0.f,INFINITY);
                 BS_PATH_CONTINUE;
             }
             bool split=has_dispersion && o.optic.z>0 && lambda==0;
@@ -204,10 +204,10 @@
                 bool tryGlassNee=inside<0 && surfDepth<4 && surfDepth+1<uint(cam.quality.y) && (!has_cryo || !cold.lo.w);
 #endif
                 if (tryGlassNee && planar_lights && !split_glass(cam) && !has_motion)
-                    tryGlassNee=glass_nee_may_hit(objects,uint(cam.limits.y),ray_origin(pos,surf.geometric),out);
+                    tryGlassNee=glass_nee_may_hit(objects,uint(cam.limits.y),ray_origin_err(pos,surf.geometric,surf.err),out);
                 if (tryGlassNee) {
-                    float3 start=ray_origin(pos,surf.geometric);
-                    PathHit spec=first_hit(scene,objects,order,ray(start,out,0.f,INFINITY),reflection_mask,time);
+                    float3 start=ray_origin_err(pos,surf.geometric,surf.err);
+                    PathHit spec=forward_first_hit(scene,objects,order,ray(start,out,0.f,INFINITY),reflection_mask,time);
                     uint lampId=spec.instance_id;
                     float reach=lampId==~0u ? INFINITY : spec.distance;
                     float3 toward=out, cover=1;
@@ -295,7 +295,7 @@
                 }
                 if (!sphereHit && eyeChain && surfDepth==1 && hitId==inside && media.n==1 && depth+2<limit) {
                     RearPath branch;
-                    ray bounce=ray(ray_origin(pos,surf.geometric),out,0.f,INFINITY);
+                    ray bounce=ray(ray_origin_err(pos,surf.geometric,surf.err),out,0.f,INFINITY);
                     if (rear_light(scene,order,objects,vertices,indices,bank,cam,hit.instance_id,
                                    bounce,reflection_mask,time,width,spread,branch)) {
                         float3 mirror=weight*rho*branch.flux;
@@ -351,7 +351,7 @@
                 spread=max(spread,trAlpha);
                 if (filterGlossy>0.f) minAlpha=filter_glossy_alpha(minAlpha,trAlpha,filterGlossy);
             }
-            r=ray(ray_origin(pos,dot(n,out)<0 ? -surf.geometric : surf.geometric),out,0.f,INFINITY);
+            r=ray(ray_origin_err(pos,dot(n,out)<0 ? -surf.geometric : surf.geometric,surf.err),out,0.f,INFINITY);
             // A transmitted connection remains a proposal in the launch
             // direction. TIR and sampled reflections are distinct paths.
             if (!studio_mis || o.finish.w!=-6 || dot(n,out)>=0) { last_pdf=0; last_dist=0; }
@@ -378,7 +378,7 @@
                 guide.specular=mix(F,cf+(1-cf)*F,m.coat);
             } else guide.specular=F;
         }
-        float3 origin=is_fiber(m) ? pos : ray_origin(pos,surf.geometric);
+        float3 origin=is_fiber(m) ? pos : ray_origin_err(pos,surf.geometric,surf.err);
         if (has_local_light && localLight.x>0 && !surfDepth && primary && !is_fiber(m) && any(m.kd>0)) {
             float2 u=nested(net.c,salt+0x7ebf5b1du,s).xy;
             float2 disk=polar(u.x)*sqrt(u.y);
@@ -412,7 +412,7 @@
                 }
                 weight*=gain/(1-spec);
                 pos=at.p;
-                origin=ray_origin(pos,at.facet);
+                origin=ray_origin_err(pos,at.facet,surf.err);
                 n=at.n;
                 v=n;
                 float3 tangent=basis_x(n);

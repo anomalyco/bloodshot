@@ -132,7 +132,7 @@ SkinPoint tissue_random_walk(World scene, device const Object &o, device const V
 
     // Step strictly inside the entry facet and launch along a cosine-weighted
     // inward hemisphere (clamped slightly off exact grazing).
-    float3 pos = ray_origin(p, -axis);
+    float3 pos = ray_origin_err(p, -axis, surf.err);
     float3 in_n = -axis;
     float3 ex = basis_x(in_n);
     float ur = rw_rand(rng) * 0.9999f;

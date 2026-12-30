@@ -82,7 +82,7 @@ bool occluded(World scene, float3 origin, float3 d, float distance, float time, 
         if (null_medium_occluded(scene,shadow,2u,time)) return true;
     } else
 #endif
-    if (visible_hit(test,shadow,scene,2u,time).type != intersection_type::none) return true;
+    if (confirm_any_hit(test,shadow,scene,2u,time,visible_hit(test,shadow,scene,2u,time))) return true;
 #if SPECIALIZE
     if (has_spheres && sphere_occluded(scene.spheres,shadow,2u,time)) return true;
 #endif
@@ -183,7 +183,7 @@ float3 visibility_skipped(World scene,device const Object *objects,device const 
         if (toStar) {
             Query test;
             test.assume_geometry_type(geometry_type::triangle);
-            auto hit=visible_hit(test,ray(p,d,start,INFINITY),scene,2u,time);
+            auto hit=forward_visible_hit(test,ray(p,d,start,INFINITY),scene,2u,time);
             if (hit.type==intersection_type::none || hit.instance_id!=uint(star)) return float3(0);
 #if SPECIALIZE
             if (has_spheres && sphere_occluded(scene.spheres,ray(p,d,start,hit.distance),2u,time)) return float3(0);
@@ -214,7 +214,7 @@ float3 visibility_skipped(World scene,device const Object *objects,device const 
     float segStart=start;
     uint transHits=0u;
     [[unroll(1)]] for (uint i=0;i<32;++i) {
-        auto h=visible_hit(test,ray(p,d,start,end),scene,2u,time);
+        auto h=forward_visible_hit(test,ray(p,d,start,end),scene,2u,time);
         uint inst=h.type==intersection_type::none ? ~0u : h.instance_id;
         float hdist=h.type==intersection_type::none ? end : h.distance;
         bool front=h.type==intersection_type::none ? true : h.triangle_front_facing;

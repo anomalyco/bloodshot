@@ -84,7 +84,7 @@ kernel void bake_probes(Tree tree [[buffer(0)]],device const Vertex *vertices [[
         uint2 stream=uint2(seed,hash32(2*id+(k>>5)));
         float time=uniform01(seed);
         World scene={tree,objects,{vertices,indices,&bank,seed}};
-        auto hit=visible_hit(test,ray(origin,d,0.f,INFINITY),scene,7u,time);
+        auto hit=forward_visible_hit(test,ray(origin,d,0.f,INFINITY),scene,7u,time);
         float3 L=0;
         float dist=limit;
         if (hit.type==intersection_type::none) {
@@ -104,7 +104,7 @@ kernel void bake_probes(Tree tree [[buffer(0)]],device const Vertex *vertices [[
                 float3 rawPos=hit.type==intersection_type::triangle
                     ? triangle_hit_pos(o,mesh,tri,hit.triangle_barycentric_coord,time)
                     : origin+d*hit.distance;
-                float3 n=s.frame.n, p=ray_origin(rawPos,s.geometric);
+                float3 n=s.frame.n, p=ray_origin_err(rawPos,s.geometric,s.err);
                 if (o.pbr.y>0) L=s.emission;
                 Lobes m=finish(s,o,-d,bank);
                 m.kd=probe_albedo(m);
