@@ -1,8 +1,9 @@
 /// Opt-in delivered-audio track and duration check for `qa --video FILE --check-audio`.
 /// Probes `a:0` via `ffprobe`, decodes it to a temporary 32-bit float WAV via `ffmpeg` without
-/// sample-rate resampling, channel mixing, or loudness filtering (filling internal PTS gaps with
-/// silence), runs the existing audio QA pipeline, and checks decoded audio duration against the
-/// video track duration.
+/// sample-rate resampling or loudness filtering (filling internal PTS gaps with silence, and
+/// downmixing streams with more than 2 channels to float stereo for the stereo QA pipeline while
+/// preserving the delivered channel count), runs the existing audio QA pipeline, and checks decoded
+/// audio duration against the video track duration.
 /// All items stay `priv` inside `namespace bloodshot`.
 namespace bloodshot
 
@@ -171,18 +172,20 @@ priv fn resolve_stream_start_s(
     0.0
 }
 
-/// Parses `ffprobe -of default` stream entries and returns `audio_start_s - video_start_s` for the
-/// first audio stream (`a:0`) relative to the first non-attached-pic video stream (`V:0`).
-/// Missing or `N/A` start timestamps are treated as `0.0`.
-priv fn parse_av_start_offset_s(text: str) -> f64 {
+/// Parses `ffprobe -of default` stream entries and returns `(audio_start_s - video_start_s,
+/// audio_channels)` for the first audio stream (`a:0`) relative to the first non-attached-pic
+/// video stream (`V:0`). Missing or `N/A` start timestamps are treated as `0.0`.
+priv fn parse_av_stream_meta(text: str) -> (f64, Option<u32>) {
     let in_stream = false
     let codec_kind: str = ""
     let attached_pic = false
     let start_pts: Option<i64> = .None
     let time_base: Option<(f64, f64)> = .None
     let start_time: Option<f64> = .None
+    let stream_channels: Option<u32> = .None
     let video_start: Option<f64> = .None
     let audio_start: Option<f64> = .None
+    let audio_channels: Option<u32> = .None
     let lines = text.lines()
     for i in 0..lines.len() {
         let ln = lines[i].trim()
@@ -193,6 +196,7 @@ priv fn parse_av_start_offset_s(text: str) -> f64 {
             start_pts = .None
             time_base = .None
             start_time = .None
+            stream_channels = .None
             continue
         }
         if ln == "[/STREAM]" {
@@ -201,6 +205,7 @@ priv fn parse_av_start_offset_s(text: str) -> f64 {
                     video_start = .Some(resolve_stream_start_s(start_pts, time_base, start_time))
                 } else if codec_kind == "audio" && audio_start is .None {
                     audio_start = .Some(resolve_stream_start_s(start_pts, time_base, start_time))
+                    audio_channels = stream_channels
                 }
             }
             in_stream = false
@@ -209,6 +214,11 @@ priv fn parse_av_start_offset_s(text: str) -> f64 {
         if !in_stream { continue }
         if ln.starts_with("codec_type=") {
             codec_kind = ln[11..ln.len()].trim()
+        } else if ln.starts_with("channels=") {
+            if parse_probe_i64(ln[9..ln.len()]) is .Some(ch)
+                && ch > 0 && ch <= std.u32.MAX.to_i64() {
+                stream_channels = .Some(ch.to_u32())
+            }
         } else if ln.starts_with("start_pts=") {
             start_pts = parse_probe_i64(ln[10..ln.len()])
         } else if ln.starts_with("time_base=") {
@@ -219,15 +229,21 @@ priv fn parse_av_start_offset_s(text: str) -> f64 {
             attached_pic = ln[25..ln.len()].trim() == "1"
         }
     }
-    (audio_start ?? 0.0) - (video_start ?? 0.0)
+    ((audio_start ?? 0.0) - (video_start ?? 0.0), audio_channels)
 }
 
-/// Probes `audio_start_s - video_start_s` via `ffprobe` (positive when audio starts after picture).
-priv fn probe_av_start_offset_s(path: str) -> f64 needs { std.sys.Process } fails { Error } {
+/// Parses `ffprobe -of default` stream entries and returns `audio_start_s - video_start_s` for the
+/// first audio stream (`a:0`) relative to the first non-attached-pic video stream (`V:0`).
+priv fn parse_av_start_offset_s(text: str) -> f64 {
+    parse_av_stream_meta(text).0
+}
+
+/// Probes `(audio_start_s - video_start_s, audio_channels)` via `ffprobe`.
+priv fn probe_av_stream_meta(path: str) -> (f64, Option<u32>) needs { std.sys.Process } fails { Error } {
     let cmd = std.sys.command("ffprobe")
     cmd.args = [
         "-v", "error",
-        "-show_entries", "stream=codec_type,start_pts,time_base,start_time:stream_disposition=attached_pic",
+        "-show_entries", "stream=codec_type,channels,start_pts,time_base,start_time:stream_disposition=attached_pic",
         "-of", "default",
         path.clone(),
     ]
@@ -241,7 +257,32 @@ priv fn probe_av_start_offset_s(path: str) -> f64 needs { std.sys.Process } fail
     if !(ran.status is std.sys.Exit.Code { code: 0u8 }) {
         fail err(ErrorKind.Io, "failed to probe stream start timestamps of '$path' with ffprobe")
     }
-    parse_av_start_offset_s(ran.stdout)
+    parse_av_stream_meta(ran.stdout)
+}
+
+/// Probes `audio_start_s - video_start_s` via `ffprobe` (positive when audio starts after picture).
+priv fn probe_av_start_offset_s(path: str) -> f64 needs { std.sys.Process } fails { Error } {
+    probe_av_stream_meta(path)?.0
+}
+
+/// Decodes the temporary WAV into a stereo `audio.Buffer`, falling back to `audio.decode_wav_mono`
+/// if `ffprobe` omitted `channels` and the decoded WAV still carries more than 2 channels (e.g.
+/// `WAVE_FORMAT_EXTENSIBLE` surround).
+priv fn decode_delivered_wav(data: [u8], wav_channels: Option<u32>) -> audio.Buffer fails { Error } {
+    if wav_channels is .Some(ch) && ch > 2u32 {
+        let clip = try { audio.decode_wav_mono(data)? } catch {
+            audio.Error { detail } => fail err(ErrorKind.Audio, "invalid WAV: $detail")
+        }
+        let samples: Vec<f32> = Vec.with_capacity(clip.samples.len() * 2u64)
+        for i in 0..clip.samples.len() {
+            let v = clip.samples[i]
+            samples.push(v)
+            samples.push(v)
+        }
+        let sr = if clip.sample_rate == 0u32 { audio.SR } else { clip.sample_rate }
+        return audio.Buffer { sample_rate: sr, samples: move samples }
+    }
+    decode_wav(data)?
 }
 
 /// Aligns a decoded stereo `audio.Buffer` onto the picture-local timeline (`t = 0` at the first
@@ -319,20 +360,28 @@ priv fn apply_video_audio_check(
         ))
         return
     }
-    let offset_s = probe_av_start_offset_s(opts.video_path)?
+    let (offset_s, probed_channels) = probe_av_stream_meta(opts.video_path)?
+    let downmix = match probed_channels { .Some(ch) => ch > 2u32, .None => false }
 
     let tmp_dir = create_qa_audio_temp_dir()?
     defer { std.sys.Fs.remove_tree(tmp_dir) ?? () }
     let wav_path = std.path.join_in(std.path.host_flavor(), tmp_dir, "delivered.wav")
 
-    // Decode to 32-bit IEEE float WAV with no -ar or -ac so native sample rate, channel count, and
-    // any lossy-codec overshoots above 0 dBFS stay intact. Rebase PTS to STARTPTS (leaving leading
-    // start-PTS alignment solely to `align_audio_to_offset`, with no `first_pts=0` double-padding),
-    // clamp runaway forward jumps before `aresample` allocates silence (using `gt` so NOPTS/NaN
-    // passes through unchanged), and fill internal PTS gaps >= 1 ms with exact silence without
-    // soft time-stretching (`async=1`).
+    // Decode to 32-bit IEEE float WAV with no -ar so native sample rate and any lossy-codec
+    // overshoots above 0 dBFS stay intact. Mono and stereo stay unmixed; streams with > 2 channels
+    // (such as 5.1/7.1 AAC) downmix to float stereo for `audio.Buffer` while `video_audio.channels`
+    // retains the delivered channel count. Rebase PTS to STARTPTS (leaving leading start-PTS
+    // alignment solely to `align_audio_to_offset`, with no `first_pts=0` double-padding), clamp
+    // runaway forward jumps before `aresample` allocates silence (using `gt` so NOPTS/NaN passes
+    // through unchanged), and fill internal PTS gaps >= 1 ms with exact silence without soft
+    // time-stretching (`async=1`).
     let cap_s = ff(video_audio_decode_cap_s(pic.duration_s, offset_s), 3u32)
-    let af = "asetpts=if(gt(PTS-STARTPTS\\,${cap_s}/TB)\\,${cap_s}/TB\\,PTS-STARTPTS),aresample=async=1:min_hard_comp=0.001"
+    let base_af = "asetpts=if(gt(PTS-STARTPTS\\,${cap_s}/TB)\\,${cap_s}/TB\\,PTS-STARTPTS),aresample=async=1:min_hard_comp=0.001"
+    let af = if downmix {
+        "${base_af},aformat=sample_fmts=fltp:channel_layouts=stereo"
+    } else {
+        base_af
+    }
     let cmd = std.sys.command("ffmpeg")
     cmd.args = [
         "-nostdin", "-y", "-v", "error",
@@ -369,8 +418,9 @@ priv fn apply_video_audio_check(
             return
         }
     }
-    let channels = read_wav_channel_count(bytes.view_of())
-    let buf = try { decode_wav(bytes.view_of())? } catch {
+    let wav_channels = read_wav_channel_count(bytes.view_of())
+    let channels = if downmix { probed_channels } else { wav_channels }
+    let buf = try { decode_delivered_wav(bytes.view_of(), wav_channels)? } catch {
         e => {
             out.video_audio = .Some(failed_video_audio_report(
                 true, probe.codec_name, pic.duration_s, "unreadable decoded audio: ${e.detail}",
