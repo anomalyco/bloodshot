@@ -171,7 +171,9 @@ priv fn pb_spawn(exe: str, dir: str, role: str, band_rows: str, detail: str) -> 
         "-u", "BLOODSHOT_SPP", "-u", "BLOODSHOT_BOUNCES", "-u", "BLOODSHOT_ADAPTIVE_ERROR",
         "-u", "BLOODSHOT_DENOISE", "-u", "BLOODSHOT_AOV_DIR", "-u", "BLOODSHOT_AOV",
         "-u", "BLOODSHOT_TRACE_DETAIL", "-u", "BLOODSHOT_TRACE_BAND_ROWS",
-        "-u", "BLOODSHOT_NO_QUARTET", "BLOODSHOT_SYNC_STRIPS=0",
+        "-u", "BLOODSHOT_NO_QUARTET", "-u", "BLOODSHOT_TEST_STRIP_MAX_PX",
+        "-u", "BLOODSHOT_TEST_STRIP_PREEMPT", "-u", "BLOODSHOT_PACE_TEST_ROLE",
+        "BLOODSHOT_SYNC_STRIPS=0",
         "BLOODSHOT_GPU_INFO=1",
         "BLOODSHOT_BAND_TEST_ROLE=$role",
         "BLOODSHOT_BAND_TEST_DIR=$dir",
@@ -196,6 +198,7 @@ priv fn pb_spawn(exe: str, dir: str, role: str, band_rows: str, detail: str) -> 
 test "bloodshot.gpu: banded fixed-sample MetalRT scratch is bit-identical across seams, crop, and 2x detail" {
     if std.os.target_os() != 1u8 { return }
     provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if (std.sys.Env.var("BLOODSHOT_PACE_TEST_ROLE") ?? "").len() > 0 { return }
         let role = std.sys.Env.var("BLOODSHOT_BAND_TEST_ROLE") ?? ""
         if role.len() > 0 {
             let dir = std.sys.Env.var("BLOODSHOT_BAND_TEST_DIR") ?? ""
@@ -292,5 +295,288 @@ test "bloodshot.gpu: banded fixed-sample MetalRT scratch is bit-identical across
                      std.sys.Fs.read("$dir/ad_s_b16.bin")?.view_of(), "ad_s_b16")?
         pb_assert_roi_eq(ref_ad_s.view_of(), std.sys.Fs.read("$dir/ad_s_crop.bin")?.view_of(),
                          96u32, CpRoi { x: 19, y: 17, w: 45, h: 43 }, "ad_s_crop")?
+    }
+}
+
+priv const METAL_PACE_OBJC_HARNESS: str = """
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <assert.h>
+#include <string.h>
+#import "src/mac/pathtrace_strip_pace.h"
+
+int main(void) {
+    @autoreleasepool {
+        // Normal scenes and light Apple9+ alpha scenes keep full #813 budgets.
+        assert(bs_strip_alpha_budget(512u << 20, true, 0u) == (512u << 20));
+        assert(bs_strip_alpha_budget(512u << 20, true, 63u) == (512u << 20));
+        assert(bs_strip_alpha_budget(512u << 20, true, 64u) == (16u << 20));
+        assert(bs_strip_alpha_budget(512u << 20, true, 600u) == (4u << 20));
+        assert(bs_strip_alpha_budget(512u << 20, true, 3000u) == (1u << 20));
+        assert(bs_strip_alpha_budget(2u << 20, false, 0u) == (2u << 20));
+        assert(bs_strip_alpha_budget(2u << 20, false, 1u) == (512u << 10));
+        assert(bs_strip_alpha_budget(2u << 20, false, 100u) == (256u << 10));
+        assert(bs_strip_alpha_budget(2u << 20, false, 600u) == (128u << 10));
+        assert(bs_strip_alpha_budget(2u << 20, false, 3000u) == (64u << 10));
+        assert(bs_strip_alpha_budget(16u << 10, false, 100u) == (16u << 10));
+
+        // 2D tile shaping: full-width >= 8 rows, 16-px-aligned 2D tiles below.
+        uint32_t c = 0, r = 0;
+        bs_strip_shape_2d(100000ull, 1280u, 720u, &c, &r);
+        assert(c == 1280u && r == 72u);
+        bs_strip_shape_2d(2048ull, 1280u, 720u, &c, &r);
+        assert(c == 256u && r == 8u);
+        bs_strip_shape_2d(512ull, 1280u, 720u, &c, &r);
+        assert(c == 32u && r == 16u);
+        bs_strip_shape_2d(256ull, 1280u, 720u, &c, &r);
+        assert(c == 16u && r == 16u);
+        bs_strip_shape_2d(256ull, 1280u, 8u, &c, &r);
+        assert(c == 32u && r == 8u);
+
+        // Splitting preserves 16-px alignment on interior horizontal seams.
+        BsStripRect a, b;
+        assert(bs_strip_split((BsStripRect){0, 0, 20, 8}, &a, &b));
+        assert(a.w == 16u && b.x == 16u && b.w == 4u && a.h == 8u && b.h == 8u);
+        assert(bs_strip_split((BsStripRect){0, 0, 80, 8}, &a, &b));
+        assert(a.w == 32u && b.x == 32u && b.w == 48u);
+        assert(bs_strip_split((BsStripRect){0, 0, 16, 32}, &a, &b));
+        assert(a.h == 16u && b.y == 16u && b.h == 16u);
+        assert(!bs_strip_split((BsStripRect){0, 0, 16, 16}, &a, &b));
+        assert(!bs_strip_split((BsStripRect){0, 0, 16, 8}, &a, &b));
+
+        // Preemption classification: only transient timeout / interactivity.
+        NSError *eTo = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                           code:MTLCommandBufferErrorTimeout userInfo:nil];
+        NSError *eIa = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                           code:MTLCommandBufferErrorInternal
+                                       userInfo:@{ NSLocalizedDescriptionKey:
+            @"Impacting Interactivity (0000000e:kIOGPUCommandBufferCallbackErrorImpactingInteractivity)" }];
+        NSError *eIo = [NSError errorWithDomain:@"IOGPUCommandBufferErrorDomain" code:14
+                                       userInfo:@{ NSLocalizedDescriptionKey: @"kIOGPUCommandBufferCallbackErrorImpactingInteractivity" }];
+        NSError *eWrap = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                             code:MTLCommandBufferErrorInternal
+                                         userInfo:@{ NSUnderlyingErrorKey: eIo }];
+        NSError *eGen = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                            code:MTLCommandBufferErrorInternal
+                                        userInfo:@{ NSLocalizedDescriptionKey: @"Internal Error" }];
+        assert(bs_strip_error_is_preemption(eTo));
+        assert(bs_strip_error_is_preemption(eIa));
+        assert(bs_strip_error_is_preemption(eIo));
+        assert(bs_strip_error_is_preemption(eWrap));
+        assert(!bs_strip_error_is_preemption(eGen));
+        assert(!bs_strip_error_is_preemption(nil));
+        const NSInteger fatal[] = {
+            MTLCommandBufferErrorPageFault, MTLCommandBufferErrorAccessRevoked,
+            MTLCommandBufferErrorNotPermitted, MTLCommandBufferErrorOutOfMemory,
+            MTLCommandBufferErrorInvalidResource, MTLCommandBufferErrorMemoryless,
+            11, MTLCommandBufferErrorStackOverflow,
+        };
+        for (size_t i = 0; i < sizeof(fatal) / sizeof(fatal[0]); ++i) {
+            NSError *ef = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:fatal[i]
+                userInfo:@{ NSLocalizedDescriptionKey: @"Impacting Interactivity" }];
+            assert(!bs_strip_error_is_preemption(ef));
+        }
+
+        // Exact disjoint partition across mid-frame slow shrinks and retries.
+        unsetenv("BLOODSHOT_TEST_STRIP_MAX_PX");
+        unsetenv("BLOODSHOT_TEST_STRIP_PREEMPT");
+        const uint32_t W = 200u, H = 67u;
+        uint8_t seen[200u * 67u];
+        memset(seen, 0, sizeof(seen));
+        BsStripPacer p;
+        bs_strip_pacer_init(&p, 0u, 0u, W, H, W, 32u, 0u, false, 600u, false, 0ull);
+        assert(!bs_strip_pacer_note_ms(&p, 1000ull, 150.0));
+        assert(!p.throttled && p.shrinks == 0u);
+        uint32_t step = 0u, injected = 0u;
+        while (bs_strip_pacer_has_next(&p)) {
+            BsStripRect t = bs_strip_pacer_next(&p);
+            assert(t.w > 0u && t.h > 0u && t.x + t.w <= W && t.y + t.h <= H);
+            if (t.x + t.w < W) assert((t.w & 15u) == 0u);
+            if (injected < 3u && bs_strip_can_split(t) && (step == 0u || step == 1u || step >= 3u)) {
+                assert(bs_strip_pacer_requeue_split(&p, t));
+                ++injected;
+                ++step;
+                continue;
+            }
+            if (step == 2u) {
+                assert(bs_strip_pacer_note_ms(&p, (uint64_t)t.w * t.h, 300.0));
+            }
+            for (uint32_t y = t.y; y < t.y + t.h; ++y)
+                for (uint32_t x = t.x; x < t.x + t.w; ++x)
+                    ++seen[y * W + x];
+            ++step;
+        }
+        assert(injected == 3u && p.retries == 3u && p.throttled);
+        for (uint32_t i = 0u; i < W * H; ++i) assert(seen[i] == 1u);
+
+        // Proactive shrinking honors softMinPx and the single-thread latency floor.
+        BsStripPacer fp;
+        bs_strip_pacer_init(&fp, 0u, 0u, 1280u, 720u, 1280u, 64u, 0u, false, 600u, false, 0ull);
+        assert(bs_strip_pacer_note_ms(&fp, 81920ull, 600.0));
+        assert(fp.maxPx == 20480ull && fp.shrinks == 1u && !fp.atFloor);
+        // >=40% smaller tile saving <20% GPU time stops proactive shrinking.
+        assert(bs_strip_pacer_note_ms(&fp, 20480ull, 540.0));
+        assert(fp.atFloor && fp.maxPx == 20480ull && fp.shrinks == 1u);
+        // Without hitting the latency floor, shrinking still clamps at softMinPx (4096 on SW RT).
+        BsStripPacer sp;
+        bs_strip_pacer_init(&sp, 0u, 0u, 1280u, 720u, 1280u, 8u, 0u, false, 600u, false, 0ull);
+        assert(bs_strip_pacer_note_ms(&sp, 10240ull, 2000.0));
+        assert(sp.maxPx == BsPaceSoftMinSw);
+
+        // Memo is keyed to (geomGen, count, spp, bounces, volume) and monotonic-down.
+        BsStripPaceKey k1 = { 7ull, 600u, 8u, 3u, false };
+        BsStripPaceKey k2 = { 8ull, 600u, 8u, 3u, false };
+        assert(bs_strip_pace_lookup(&k1) == 0ull);
+        bs_strip_pace_record(&k1, 4096ull);
+        bs_strip_pace_record(&k1, 8192ull);
+        assert(bs_strip_pace_lookup(&k1) == 4096ull);
+        bs_strip_pace_record(&k1, 1024ull);
+        assert(bs_strip_pace_lookup(&k1) == 1024ull);
+        assert(bs_strip_pace_lookup(&k2) == 0ull);
+    }
+    return 0;
+}
+"""
+
+priv fn pb_alpha_stack(cards: u64, spp: u32, passes: u32) -> (Geometry3D, Scene3D) fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let tex: Vec<u8> = []
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            let r = if (x == 2u32 || x == 5u32) && y > 0u32 { 255u8 } else { 0u8 }
+            tex.push(r); tex.push(r); tex.push(r); tex.push(255u8)
+        }
+    }
+    let mask = g.image(8u32, 8u32, tex.view_of())?
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 45.0 },
+        Trace3D {
+            sample_key: .Some(841u64), spp, bounces: 3u32, denoise_passes: passes
+            firefly_limit: 0.0, environment: v3(0.12, 0.14, 0.18)
+        },
+    )
+    s.instance(panel, Transform3D.at(v3(0.0, 0.0, -1.0)).scaled(5.0, 4.0, 1.0),
+        Material3D { albedo: v3(0.6, 0.55, 0.5), roughness: 0.7 })
+    s.directional(panel, v3(-0.2, -0.3, -1.0), 0.02, v3(3.0, 2.8, 2.5))
+    s.softbox(panel, v3(0.7, 1.1, 2.4), v3(0.7, 0.0, 0.0), v3(0.0, 0.7, 0.0), v3(8.0, 7.5, 7.0))
+    let mat = Material3D {
+        albedo: v3(0.35, 0.22, 0.14), roughness: 0.45
+        alpha_map: Map3D { wrap_u: .Clamp, wrap_v: .Clamp, ..mask }, alpha_cutoff: 0.5
+    }
+    for i in 0..cards {
+        let z = -0.7 + (i.to_f32() / cards.to_f32()) * 1.4
+        let jx = ((i * 19u64) % 20u64).to_f32() * 0.01 - 0.1
+        s.instance(panel, Transform3D.at(v3(jx, 0.0, z)).scaled(2.8, 2.0, 1.0), mat.clone())
+    }
+    (move g, move s)
+}
+
+priv fn pb_pace_spawn(exe: str, dir: str, role: str, band_rows: str, max_px: str, preempt: str) -> str
+    needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = [
+        "-u", "BLOODSHOT_SPP", "-u", "BLOODSHOT_BOUNCES", "-u", "BLOODSHOT_ADAPTIVE_ERROR",
+        "-u", "BLOODSHOT_DENOISE", "-u", "BLOODSHOT_AOV_DIR", "-u", "BLOODSHOT_AOV",
+        "-u", "BLOODSHOT_TRACE_DETAIL", "-u", "BLOODSHOT_TRACE_BAND_ROWS",
+        "-u", "BLOODSHOT_NO_QUARTET", "-u", "BLOODSHOT_TEST_STRIP_MAX_PX",
+        "-u", "BLOODSHOT_TEST_STRIP_PREEMPT", "-u", "BLOODSHOT_BAND_TEST_ROLE",
+        "BLOODSHOT_SYNC_STRIPS=0", "BLOODSHOT_GPU_INFO=1",
+        "BLOODSHOT_PACE_TEST_ROLE=$role", "BLOODSHOT_PACE_TEST_DIR=$dir",
+    ]
+    if band_rows.len() > 0 { cmd.args.push("BLOODSHOT_TRACE_BAND_ROWS=$band_rows") }
+    if max_px.len() > 0 { cmd.args.push("BLOODSHOT_TEST_STRIP_MAX_PX=$max_px") }
+    if preempt.len() > 0 { cmd.args.push("BLOODSHOT_TEST_STRIP_PREEMPT=$preempt") }
+    cmd.args.push(exe.clone())
+    let i = 0u64
+    loop {
+        match std.sys.Env.arg(i) {
+            .Some(a) => { cmd.args.push(a); i += 1 }
+            .None => break
+        }
+    }
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        fail err(ErrorKind.Host, "pace test child '$role' failed: ${out.stdout} ${out.stderr}")
+    }
+    out.stderr
+}
+
+test "bloodshot.gpu: MetalRT 2D strip pacing and preemption retry are bit-identical and fail closed" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if (std.sys.Env.var("BLOODSHOT_BAND_TEST_ROLE") ?? "").len() > 0 { return }
+        let role = std.sys.Env.var("BLOODSHOT_PACE_TEST_ROLE") ?? ""
+        if role.len() > 0 {
+            let dir = std.sys.Env.var("BLOODSHOT_PACE_TEST_DIR") ?? ""
+            if role == "ref" || role == "2d" || role == "b8" || role == "retry" {
+                let (g, s) = pb_alpha_stack(32u64, 4u32, 0u32)?
+                let px = trace_size(g, s, 84u32, 48u32)?
+                pb_write_f32s("$dir/${role}.bin", px.view_of())?
+                return
+            }
+            if role == "q_ref" || role == "q_2d" {
+                let (g, s) = pb_alpha_stack(16u64, 16u32, 1u32)?
+                let px = trace_size(g, s, 84u32, 36u32)?
+                pb_write_f32s("$dir/${role}.bin", px.view_of())?
+                return
+            }
+            if role == "pf" || role == "exhaust" {
+                let (g, s) = pb_alpha_stack(8u64, 2u32, 0u32)?
+                let want = if role == "pf" { "Simulated page fault" } else { "Impacting Interactivity" }
+                let failed = try {
+                    let _ = trace_size(g, s, 32u32, 32u32)?
+                    false
+                } catch { Error { detail, .. } => detail.contains(want) }
+                assert failed
+                return
+            }
+            fail err(ErrorKind.Host, "unknown pace test role '$role'")
+        }
+
+        let (pid, nonce) = std.sys.Fs.temp_seed("pt-pace")
+        let dir = "target/pt-pace-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false } }
+
+        // Compile and run the standalone Obj-C23 pacing policy harness.
+        let src = "$dir/pace_harness.m"
+        let bin = "$dir/pace_harness"
+        std.sys.write_text(src, METAL_PACE_OBJC_HARNESS)?
+        let cc = std.sys.command("clang")
+        cc.args = ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-I.",
+                   "-framework", "Foundation", "-framework", "Metal", src, "-o", bin.clone()]
+        let cc_out = std.sys.Process.run_status(cc)?
+        assert cc_out.status is std.sys.Exit.Code { code: 0u8 }
+        let run_out = std.sys.Process.run_status(std.sys.command(bin))?
+        assert run_out.status is std.sys.Exit.Code { code: 0u8 }
+
+        // End-to-end GPU parity across 2D tiles, BAND_ROWS at passes=0, and simulated preemption retry.
+        let exe = std.sys.Process.self_path()?
+        let _ = pb_pace_spawn(exe, dir, "ref", "", "", "")?
+        let log_2d = pb_pace_spawn(exe, dir, "2d", "", "256", "")?
+        let log_b8 = pb_pace_spawn(exe, dir, "b8", "8", "", "")?
+        let log_retry = pb_pace_spawn(exe, dir, "retry", "", "", "3")?
+        assert log_2d.contains("trace: pace tiles=18 ")
+        assert log_b8.contains("trace: pace tiles=6 ")
+        assert log_retry.contains("retries=3 ")
+
+        let ref_bin = std.sys.Fs.read("$dir/ref.bin")?
+        pb_assert_eq(ref_bin.view_of(), std.sys.Fs.read("$dir/2d.bin")?.view_of(), "pace_2d")?
+        pb_assert_eq(ref_bin.view_of(), std.sys.Fs.read("$dir/b8.bin")?.view_of(), "pace_b8")?
+        pb_assert_eq(ref_bin.view_of(), std.sys.Fs.read("$dir/retry.bin")?.view_of(), "pace_retry")?
+
+        // Multi-lane quartet (lanes=4) across 16-px-aligned 2D tile seams on width 84.
+        let log_qr = pb_pace_spawn(exe, dir, "q_ref", "", "", "")?
+        let log_q2 = pb_pace_spawn(exe, dir, "q_2d", "", "256", "")?
+        assert log_qr.contains("lanes=4")
+        assert log_q2.contains("trace: pace tiles=18 ")
+        pb_assert_eq(std.sys.Fs.read("$dir/q_ref.bin")?.view_of(),
+                     std.sys.Fs.read("$dir/q_2d.bin")?.view_of(), "pace_q_2d")?
+
+        // Non-transient PageFault and exhausted 16x16 preemption retries fail closed.
+        let _ = pb_pace_spawn(exe, dir, "pf", "", "", "pagefault")?
+        let _ = pb_pace_spawn(exe, dir, "exhaust", "", "", "999")?
     }
 }

@@ -94,15 +94,60 @@ bool covered(Coverage c,device const Object &o,uint primitive,float2 bc) {
     return alpha>uniform01(c.key^hash32(o.label.x+0x1cc3u)^hash32(primitive+0x2351u));
 }
 
-// Auxiliary rays have no intersection function table. Advance by the
-// smallest representable distance so a rejected mask costs no pane or
-// bounce budget and cannot hide another layer immediately behind it.
-template <typename T, typename Q>
-auto visible_hit(Q q,ray r,RayScene<T> s,uint mask,float time) {
+// Auxiliary rays have no intersection function table. On non-motion trees,
+// walk one intersection_query so overlapping transparent alpha_map cards are
+// tested in a single O(N) traversal instead of restarting closest-hit BVH
+// traversal O(N^2) times (and stop immediately on the first covered hit for
+// shadow any-hit queries). Keep it out-of-line so software-BVH lowering does
+// not duplicate the query frame across every caller; !has_alpha eliminates it.
+__attribute__((noinline)) intersector<triangle_data,instancing>::result_type
+visible_hit_alpha(ray r,RayScene<instance_acceleration_structure> s,uint mask,bool any_hit) {
+    intersection_params params;
+    params.assume_geometry_type(geometry_type::triangle);
+    params.force_opacity(forced_opacity::non_opaque);
+    params.accept_any_intersection(any_hit);
+    intersection_query<triangle_data,instancing> iq(r,s.tree,mask,params);
+    Coverage cov=ray_coverage(s.coverage,r);
+    while (iq.next()) {
+        uint i=iq.get_candidate_instance_id();
+        uint p=iq.get_candidate_primitive_id();
+        float2 bc=iq.get_candidate_triangle_barycentric_coord();
+        if (covered(cov,s.objects[i],p,bc)) {
+            iq.commit_triangle_intersection();
+            if (any_hit) break;
+        }
+    }
+    intersector<triangle_data,instancing>::result_type out = {};
+    out.type=iq.get_committed_intersection_type();
+    if (out.type==intersection_type::triangle) {
+        out.distance=iq.get_committed_distance();
+        out.instance_id=iq.get_committed_instance_id();
+        out.primitive_id=iq.get_committed_primitive_id();
+        out.geometry_id=iq.get_committed_geometry_id();
+        out.triangle_barycentric_coord=iq.get_committed_triangle_barycentric_coord();
+        out.triangle_front_facing=iq.is_committed_triangle_front_facing();
+    }
+    return out;
+}
+
+inline auto visible_hit(intersector<triangle_data,instancing> q,ray r,
+                        RayScene<instance_acceleration_structure> s,uint mask,float time,
+                        bool any_hit=false) {
+    if (has_alpha) return visible_hit_alpha(r,s,mask,any_hit);
+    return intersect_ray(q,r,s.tree,mask,time);
+}
+
+#if MOVING
+// Metal's intersection_query does not accept motion tags; advance by the
+// smallest representable distance so a rejected mask costs no pane or bounce
+// budget and cannot hide another layer immediately behind it.
+inline auto visible_hit(Query q,ray r,RayScene<Tree> s,uint mask,float time,bool any_hit=false) {
+    (void)any_hit;
     auto hit=intersect_ray(q,r,s.tree,mask,time);
     if (has_alpha) {
+        Coverage cov=ray_coverage(s.coverage,r);
         while (hit.type==intersection_type::triangle &&
-               !covered(ray_coverage(s.coverage,r),s.objects[hit.instance_id],hit.primitive_id,hit.triangle_barycentric_coord)) {
+               !covered(cov,s.objects[hit.instance_id],hit.primitive_id,hit.triangle_barycentric_coord)) {
             r.min_distance=as_type<float>(as_type<uint>(abs(hit.distance))+1u);
             if (r.min_distance>r.max_distance) { hit.type=intersection_type::none; break; }
             hit=intersect_ray(q,r,s.tree,mask,time);
@@ -110,6 +155,7 @@ auto visible_hit(Q q,ray r,RayScene<T> s,uint mask,float time) {
     }
     return hit;
 }
+#endif
 
 uint ballot32(bool yes) { return uint(simd_vote::vote_t(simd_ballot(yes))); }
 struct PathHit {
