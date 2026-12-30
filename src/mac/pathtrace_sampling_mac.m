@@ -1,6 +1,7 @@
 // Immutable quasi-random tables, uploaded once per Metal device.
 #import "pathtrace_internal.h"
 #import "pathtrace_cache.h"
+#include <dispatch/dispatch.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -105,36 +106,60 @@ static void scatter(int *cost, int i, int sign) {
     }
 }
 
-static void train(uint32_t *keys) {
+static void train_bit(uint8_t *plane, unsigned bit) {
     int cost[Area];
-    for (unsigned bit=0;bit<32;++bit) {
-        unsigned flag=1u<<bit;
-        uint32_t state=mix32(33+bit);
-        memset(cost,0,sizeof(cost));
-        // Reversible mixing on fourteen bits gives exactly half coverage.
-        for (unsigned i=0;i<Area;++i) {
-            unsigned u=(i*(state|1u)+(state>>16))&(Area-1);
-            u^=u>>7;
-            u=(u*0x2c1bu)&(Area-1);
-            u^=u>>4;
-            u=(u*0x179du)&(Area-1);
-            if (((u^(u>>7))&1u)!=0) keys[i]|=flag;
-            scatter(cost,(int)i,(keys[i]&flag) ? 1 : -1);
-        }
-        for (unsigned k=0;k<Area*12;++k) {
-            state=state*1664525u+1013904223u;
-            int a=(int)((state>>2)&(Area-1)), b=(int)(state>>18);
-            if (!((keys[a]^keys[b])&flag)) continue;
-            int dx=abs((a&127)-(b&127)), dy=abs(a/Side-b/Side);
-            dx=MIN(dx,Side-dx); dy=MIN(dy,Side-dy);
-            int cross=(dx<=4 && dy<=4) ? corr[dx]*corr[dy] : 0;
-            int sign=(keys[a]&flag) ? 1 : -1;
-            if (sign*(cost[a]-cost[b])<=2*(corr[0]*corr[0]-cross)) continue;
-            keys[a]^=flag; keys[b]^=flag;
-            scatter(cost,a,-2*sign);
-            scatter(cost,b,2*sign);
-        }
+    uint32_t state=mix32(33+bit);
+    memset(cost,0,sizeof(cost));
+    // Reversible mixing on fourteen bits gives exactly half coverage.
+    for (unsigned i=0;i<Area;++i) {
+        unsigned u=(i*(state|1u)+(state>>16))&(Area-1);
+        u^=u>>7;
+        u=(u*0x2c1bu)&(Area-1);
+        u^=u>>4;
+        u=(u*0x179du)&(Area-1);
+        uint8_t on=(uint8_t)((u^(u>>7))&1u);
+        plane[i]=on;
+        scatter(cost,(int)i,on ? 1 : -1);
     }
+    for (unsigned k=0;k<Area*12;++k) {
+        state=state*1664525u+1013904223u;
+        int a=(int)((state>>2)&(Area-1)), b=(int)(state>>18);
+        if (plane[a]==plane[b]) continue;
+        int dx=abs((a&127)-(b&127)), dy=abs(a/Side-b/Side);
+        dx=MIN(dx,Side-dx); dy=MIN(dy,Side-dy);
+        int cross=(dx<=4 && dy<=4) ? corr[dx]*corr[dy] : 0;
+        int sign=plane[a] ? 1 : -1;
+        if (sign*(cost[a]-cost[b])<=2*(corr[0]*corr[0]-cross)) continue;
+        plane[a]^=1u; plane[b]^=1u;
+        scatter(cost,a,-2*sign);
+        scatter(cost,b,2*sign);
+    }
+}
+
+static void merge_bit(uint32_t *keys, const uint8_t *plane, unsigned bit) {
+    const uint32_t flag=1u<<bit;
+    for (unsigned i=0;i<Area;++i)
+        if (plane[i]) keys[i]|=flag;
+}
+
+static void train(uint32_t *keys) {
+    // Each bit plane uses an independent seed and cost grid; train all 32 in
+    // parallel and merge sequentially so keys[] stays bit-exact.
+    uint8_t *planes=malloc(32u*(size_t)Area);
+    if (!planes) {
+        uint8_t plane[Area];
+        for (unsigned bit=0;bit<32;++bit) {
+            train_bit(plane,bit);
+            merge_bit(keys,plane,bit);
+        }
+        return;
+    }
+    dispatch_apply(32,DISPATCH_APPLY_AUTO,^(size_t bit) {
+        train_bit(planes+bit*(size_t)Area,(unsigned)bit);
+    });
+    for (unsigned bit=0;bit<32;++bit)
+        merge_bit(keys,planes+(size_t)bit*(size_t)Area,bit);
+    free(planes);
 }
 static const char k_fast_msl[] = {
 #embed "shaders/pathtrace_sampling_fast.metal.inc"
