@@ -1,0 +1,216 @@
+/// Picture-cut detection and canonical cut merging for `project landmarks`.
+///
+/// Uses FFmpeg's RGB24 `select` scene-change score on the picture-relative
+/// microsecond clock so isoluminant color cuts are caught and timestamps stay
+/// exact across arbitrary container time bases.
+namespace bloodshot
+
+priv const LANDMARK_PICTURE_HZ: i64 = 1_000_000
+priv const LANDMARK_PICTURE_MAX_STDOUT: u64 = 16_777_216
+priv const LANDMARK_PICTURE_THRESHOLD: f64 = 0.3
+
+@derive(Copy)
+priv enum LandmarkCutKind {
+    Beat
+    Onset
+    Picture
+}
+
+@derive(Copy)
+priv struct LandmarkCut {
+    priv frame: i64
+    priv kind: LandmarkCutKind
+    priv strength: f64
+    priv raw_strength: f64
+}
+
+@derive(Copy)
+priv struct LandmarkOptions {
+    priv silence_dbfs: f64
+    priv min_silence_ms: i64
+    priv min_gap_ms: i64
+    priv picture_threshold: f64
+    priv limit: i64
+    priv has_audio: bool
+    priv has_video: bool
+}
+
+priv fn landmark_cut_kind_name(kind: LandmarkCutKind) -> str {
+    match kind {
+        .Beat => "beat",
+        .Onset => "onset",
+        .Picture => "picture",
+    }
+}
+
+priv fn landmark_cut_kind_rank(kind: LandmarkCutKind) -> i64 {
+    match kind {
+        .Beat => 0i64,
+        .Onset => 1i64,
+        .Picture => 2i64,
+    }
+}
+
+priv fn landmark_cut_is_audio(kind: LandmarkCutKind) -> bool {
+    !(kind is .Picture)
+}
+
+/// Parses the integer `pts:<ticks>` token from an FFmpeg `metadata=print` `frame:` line.
+priv fn parse_metadata_pts(line: str) -> Option<i64> {
+    let n = line.len()
+    let i = 0u64
+    while i < n {
+        while i < n && proj_lm_is_ws(line.byte(i)) { i += 1u64 }
+        let start = i
+        while i < n && !proj_lm_is_ws(line.byte(i)) { i += 1u64 }
+        let tok = line[start..i]
+        if tok.starts_with("pts:") {
+            let val = tok[4u64..tok.len()]
+            if val.len() == 0u64 { return .None }
+            return try { .Some(std.num.parse_i64(val)?) } catch {
+                std.Malformed { .. } | std.Overflow { .. } => .None
+            }
+        }
+    }
+    .None
+}
+
+/// Parses `metadata=print:key=lavfi.scene_score:file=-` output into microsecond candidates.
+priv fn parse_scene_score_metadata(text: str, threshold: f64) -> Vec<ProjLmCand> {
+    let prefix = "lavfi.scene_score="
+    let out: Vec<ProjLmCand> = []
+    let pending_pts: Option<i64> = .None
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("frame:") {
+            pending_pts = parse_metadata_pts(trimmed)
+        } else if trimmed.starts_with(prefix) {
+            let pts_opt = pending_pts
+            pending_pts = .None
+            let .Some(pts) = pts_opt else { continue }
+            if pts < 0i64 { continue }
+            let raw = trimmed[prefix.len()..trimmed.len()]
+            let score_opt: Option<f64> = try { .Some(std.num.parse_f64(raw)?) } catch {
+                std.Malformed { .. } => .None
+            }
+            let .Some(score) = score_opt else { continue }
+            if std.f64.is_finite(score) && score > threshold {
+                let clamped = if score > 1.0f64 { 1.0f64 } else { score }
+                out.push(ProjLmCand { sample: pts, strength: clamped })
+            }
+        }
+    }
+    out
+}
+
+/// Runs FFmpeg scene-change scoring over `[begin, finish]` seconds on the picture-relative clock.
+priv fn decode_picture_scene_scores(
+    path: str, begin: i64, finish: i64, origin: Rational, threshold: f64
+) -> Vec<ProjLmCand>
+    needs { std.sys.Process } fails { ProjError } {
+    let has_origin = rat_gt(origin, rat_zero())
+    let shift = if has_origin { "setpts=PTS-(${origin.num}/${origin.den})/TB," } else { "" }
+    let filters =
+        "settb=1/${LANDMARK_PICTURE_HZ},${shift}trim=start=${begin}:end=${finish},scale='min(iw,320)':'min(ih,320)',format=rgb24,select='gt(scene,${threshold})',metadata=print:key=lavfi.scene_score:file=-"
+    let cmd = std.sys.command("ffmpeg")
+    let args: Vec<str> = ["-nostdin", "-v", "error", "-xerror"]
+    if begin > 0i64 {
+        let seek_s = begin + rat_floor(origin)
+        if seek_s > 0i64 {
+            proj_rf_push_strs(mut args, ["-ss", "${seek_s}", "-noaccurate_seek"])
+        }
+    }
+    args.push("-copyts")
+    // Preserve raw container PTS when shifting by video_start so delayed streams do not double-shift.
+    if !has_origin { args.push("-start_at_zero") }
+    proj_rf_push_strs(mut args, [
+        "-protocol_whitelist", "file", "-i", path.clone(), "-map", "0:V:0",
+        "-vf", filters, "-fps_mode", "passthrough", "-an", "-f", "null", "-",
+    ])
+    cmd.args = args
+    cmd.timeout_ns = 60_000_000_000u64
+    let ran = try { std.sys.run_bytes(cmd, LANDMARK_PICTURE_MAX_STDOUT)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { fail proj_failed("[Errno 2] No such file or directory: 'ffmpeg'") }
+            fail proj_failed("cannot run ffmpeg")
+        }
+    }
+    if ran.timed_out { fail proj_failed("ffmpeg video analysis failed: timed out") }
+    let ok = ran.status is std.sys.Exit.Code { code: 0u8 }
+    if !ok {
+        let detail = landmarks_error_detail(ran.stderr.view_of())
+        fail proj_failed("ffmpeg video analysis failed: $detail")
+    }
+    let text = std.text.from_utf8_lossy(ran.stdout.view_of())
+    parse_scene_score_metadata(text, threshold)
+}
+
+/// Collapses nearby picture-cut candidates, snaps them to `rate`, and keeps `[start, end)`.
+priv fn select_picture_cuts(
+    mut cands: Vec<ProjLmCand>, rate: Rational, start: i64, end: i64, gap_us: i64
+) -> Vec<LandmarkCut> fails { ProjError } {
+    let selected = proj_lm_attacks(mut cands, 0i64, 9_223_372_036_854_775_807i64, gap_us)
+    let out: Vec<LandmarkCut> = []
+    let hz_r = rat_from_i64(LANDMARK_PICTURE_HZ)
+    for i in 0..selected.len() {
+        let at = selected[i]
+        let scaled = proj_lm_rdiv(proj_lm_rmul(rat_from_i64(at.t), rate)?, hz_r)?
+        let frame = rat_floor(proj_lm_radd(scaled, Rational { num: 1, den: 2 })?)
+        if start <= frame && frame < end {
+            out.push(LandmarkCut {
+                frame: frame,
+                kind: .Picture,
+                strength: at.strength,
+                raw_strength: at.strength,
+            })
+        }
+    }
+    out
+}
+
+priv fn compare_landmark_cut_time(a: LandmarkCut, b: LandmarkCut) -> Ordering {
+    if a.frame < b.frame { return Ordering.Less }
+    if a.frame > b.frame { return Ordering.Greater }
+    let ra = landmark_cut_kind_rank(a.kind)
+    let rb = landmark_cut_kind_rank(b.kind)
+    if ra < rb { Ordering.Less } else if ra > rb { Ordering.Greater } else { Ordering.Equal }
+}
+
+/// Keeps the `limit_u` strongest cuts (preserving simultaneous distinct kinds) in `(frame, kind)` order.
+priv fn encode_landmark_cuts(all_cuts: [LandmarkCut], rate: Rational, limit_u: u64)
+    -> (Vec<PJson>, u64) fails { ProjError } {
+    let all_audio = true
+    let order: Vec<u64> = []
+    for i in 0..all_cuts.len() {
+        if !landmark_cut_is_audio(all_cuts[i].kind) { all_audio = false }
+        order.push(i)
+    }
+    order.sort_by { a: u64, b: u64 =>
+        let ca = all_cuts[a]
+        let cb = all_cuts[b]
+        let sa = if all_audio { ca.raw_strength } else { ca.strength }
+        let sb = if all_audio { cb.raw_strength } else { cb.strength }
+        if sa > sb {
+            Ordering.Less
+        } else if sa < sb {
+            Ordering.Greater
+        } else {
+            compare_landmark_cut_time(ca, cb)
+        }
+    }
+    let take = if all_cuts.len() < limit_u { all_cuts.len() } else { limit_u }
+    let chosen: Vec<u64> = []
+    for i in 0..take { chosen.push(order[i]) }
+    chosen.sort_by { a: u64, b: u64 => compare_landmark_cut_time(all_cuts[a], all_cuts[b]) }
+    let cuts: Vec<PJson> = []
+    for i in 0..chosen.len() {
+        let c = all_cuts[chosen[i]]
+        let ce: Vec<PJsonEntry> = []
+        pjson_obj_push(mut ce, "frame", PJson.Int(c.frame))
+        pjson_obj_push(mut ce, "seconds", PJson.Float(rat_to_f64(proj_lm_rdiv(rat_from_i64(c.frame), rate)?)))
+        pjson_obj_push(mut ce, "kind", PJson.Str(landmark_cut_kind_name(c.kind)))
+        pjson_obj_push(mut ce, "strength", PJson.Float(proj_lm_round_nd(c.strength, 3u8)))
+        cuts.push(PJson.Obj(move ce))
+    }
+    (cuts, take)
+}

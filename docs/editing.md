@@ -56,6 +56,21 @@ bounded MAE and AAC peak tolerances on macOS for VideoToolbox chroma upsampling
 and AudioToolbox AAC rounding, and bounded caption-bar MAE against `magick` for
 native FreeType and CoreText rasterization).
 
+To find shot boundaries and audio cues on an editing frame grid, run `project landmarks`:
+
+```sh
+./scripts/bloodshot project landmarks cut.mp4 --rate 30
+```
+
+Each entry in `cuts` gives `frame`, `seconds`, `kind` and `strength`, ordered by
+`(frame, kind)`. Video streams report hard cuts as `"picture"` using FFmpeg's 0..1 RGB
+scene-change score (default `--picture-threshold 0.3`, range `0.01..0.99`). Audio streams
+report `"onset"` and `"beat"` normalized to the strongest onset in the requested range.
+Simultaneous audio and picture hits on the same frame are both kept with their distinct
+`kind` labels; `--min-gap-ms` collapses nearby hits within each modality separately.
+Audio-only inputs skip video analysis, and video-only inputs report picture cuts with
+`null` audio metrics and an empty `silences` list.
+
 ## Edit a take without rebuilding
 
 A film that declares `FilmParams` (`src/host/commands/params.blood`) owns its editable controls.
