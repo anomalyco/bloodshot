@@ -13,6 +13,7 @@
 
 #import <CommonCrypto/CommonDigest.h>
 
+#include <dispatch/dispatch.h>
 #include <math.h>
 #include <string.h>
 
@@ -218,34 +219,60 @@ static inline void bt709_ycc_cpu(const uint8_t *bgra, float *out_y, float *out_c
 }
 
 // Mirrors av_bgra_to_yuv420p for direct CPU-buffer Encoder.write_frame callers.
-static void bgra_to_yuv420p_cpu(const uint8_t *bgra, uint8_t *dst, uint32_t w, uint32_t h, uint32_t frame_ix) {
+// Keep yuv_noise_cpu and the 0.0f-seeded accumulation intact so FP contraction stays bit-exact.
+static void bgra_to_yuv420p_rows(const uint8_t *bgra, uint8_t *dst, uint32_t w, uint32_t h,
+                                 uint32_t frame_ix, uint32_t by0, uint32_t by1) {
     const uint32_t cw = w >> 1u;
     const uint32_t ch = h >> 1u;
-    const size_t y_bytes = (size_t)w * (size_t)h;
-    const size_t uv_bytes = (size_t)cw * (size_t)ch;
-    uint8_t *u_plane = dst + y_bytes;
-    uint8_t *v_plane = u_plane + uv_bytes;
-    for (uint32_t by = 0; by < ch; ++by) {
+    uint8_t *u_plane = dst + (size_t)w * (size_t)h;
+    uint8_t *v_plane = u_plane + (size_t)cw * (size_t)ch;
+    for (uint32_t by = by0; by < by1; ++by) {
+        const uint32_t py0 = by * 2u, py1 = py0 + 1u;
+        const uint8_t *row0 = bgra + (size_t)py0 * (size_t)w * 4u;
+        const uint8_t *row1 = bgra + (size_t)py1 * (size_t)w * 4u;
+        uint8_t *dy0 = dst + (size_t)py0 * w;
+        uint8_t *dy1 = dst + (size_t)py1 * w;
+        float yl, cbl0, crl0, cbl1, crl1;
+        bt709_ycc_cpu(row0, &yl, &cbl0, &crl0);
+        bt709_ycc_cpu(row1, &yl, &cbl1, &crl1);
+        const size_t cbase = (size_t)by * cw;
         for (uint32_t bx = 0; bx < cw; ++bx) {
             const uint32_t ox = bx * 2u;
-            const uint32_t lx = ox > 0u ? ox - 1u : 0u;
+            float y00, cb00, cr00, y01, cb01, cr01;
+            float y10, cb10, cr10, y11, cb11, cr11;
+            bt709_ycc_cpu(row0 + (size_t)ox * 4u, &y00, &cb00, &cr00);
+            bt709_ycc_cpu(row0 + (size_t)(ox + 1u) * 4u, &y01, &cb01, &cr01);
+            bt709_ycc_cpu(row1 + (size_t)ox * 4u, &y10, &cb10, &cr10);
+            bt709_ycc_cpu(row1 + (size_t)(ox + 1u) * 4u, &y11, &cb11, &cr11);
             float cb = 0.0f, cr = 0.0f;
-            for (uint32_t j = 0; j < 2u; ++j) {
-                const uint32_t py = by * 2u + j;
-                const uint8_t *row = bgra + (size_t)py * (size_t)w * 4u;
-                float yl, cbl, crl, y0, cb0, cr0, y1, cb1, cr1;
-                bt709_ycc_cpu(row + (size_t)lx * 4u, &yl, &cbl, &crl);
-                bt709_ycc_cpu(row + (size_t)ox * 4u, &y0, &cb0, &cr0);
-                bt709_ycc_cpu(row + (size_t)(ox + 1u) * 4u, &y1, &cb1, &cr1);
-                cb += 0.125f * cbl + 0.25f * cb0 + 0.125f * cb1;
-                cr += 0.125f * crl + 0.25f * cr0 + 0.125f * cr1;
-                dst[(size_t)py * w + ox] = yuv_code_cpu(16.0f + 219.0f * y0, yuv_noise_cpu(ox, py, frame_ix, 0u), 16.0f, 235.0f);
-                dst[(size_t)py * w + ox + 1u] = yuv_code_cpu(16.0f + 219.0f * y1, yuv_noise_cpu(ox + 1u, py, frame_ix, 0u), 16.0f, 235.0f);
-            }
-            const size_t cidx = (size_t)by * cw + bx;
-            u_plane[cidx] = yuv_code_cpu(128.0f + 224.0f * cb, yuv_noise_cpu(bx, by, frame_ix, 1u), 16.0f, 240.0f);
-            v_plane[cidx] = yuv_code_cpu(128.0f + 224.0f * cr, yuv_noise_cpu(bx, by, frame_ix, 2u), 16.0f, 240.0f);
+            cb += 0.125f * cbl0 + 0.25f * cb00 + 0.125f * cb01;
+            cr += 0.125f * crl0 + 0.25f * cr00 + 0.125f * cr01;
+            cb += 0.125f * cbl1 + 0.25f * cb10 + 0.125f * cb11;
+            cr += 0.125f * crl1 + 0.25f * cr10 + 0.125f * cr11;
+            cbl0 = cb01; crl0 = cr01;
+            cbl1 = cb11; crl1 = cr11;
+            dy0[ox] = yuv_code_cpu(16.0f + 219.0f * y00, yuv_noise_cpu(ox, py0, frame_ix, 0u), 16.0f, 235.0f);
+            dy0[ox + 1u] = yuv_code_cpu(16.0f + 219.0f * y01, yuv_noise_cpu(ox + 1u, py0, frame_ix, 0u), 16.0f, 235.0f);
+            dy1[ox] = yuv_code_cpu(16.0f + 219.0f * y10, yuv_noise_cpu(ox, py1, frame_ix, 0u), 16.0f, 235.0f);
+            dy1[ox + 1u] = yuv_code_cpu(16.0f + 219.0f * y11, yuv_noise_cpu(ox + 1u, py1, frame_ix, 0u), 16.0f, 235.0f);
+            u_plane[cbase + bx] = yuv_code_cpu(128.0f + 224.0f * cb, yuv_noise_cpu(bx, by, frame_ix, 1u), 16.0f, 240.0f);
+            v_plane[cbase + bx] = yuv_code_cpu(128.0f + 224.0f * cr, yuv_noise_cpu(bx, by, frame_ix, 2u), 16.0f, 240.0f);
         }
+    }
+}
+
+static void bgra_to_yuv420p_cpu(const uint8_t *bgra, uint8_t *dst, uint32_t w, uint32_t h, uint32_t frame_ix) {
+    const uint32_t ch = h >> 1u;
+    const uint32_t strip = 16u;
+    const size_t strips = ((size_t)ch + strip - 1u) / strip;
+    if (strips > 1u && (uint64_t)w * (uint64_t)h >= 65536u) {
+        dispatch_apply(strips, DISPATCH_APPLY_AUTO, ^(size_t s) {
+            const uint32_t by0 = (uint32_t)(s * strip);
+            const uint32_t by1 = by0 + strip < ch ? by0 + strip : ch;
+            bgra_to_yuv420p_rows(bgra, dst, w, h, frame_ix, by0, by1);
+        });
+    } else {
+        bgra_to_yuv420p_rows(bgra, dst, w, h, frame_ix, 0u, ch);
     }
 }
 
