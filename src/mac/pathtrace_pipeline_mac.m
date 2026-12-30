@@ -282,7 +282,9 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
     }
     bool active[]={
         c[BS_CAM_AIR_SIGMA_S]>0 || c[BS_CAM_AIR_SIGMA_A]>0,corona,c[BS_CAM_PHOTONS]>0,c[BS_CAM_PROBE_ITERS]>0,
-        glass,frame->transforms!=nil || c[BS_CAM_CLOSE_TAN_HALF_FOV]>0,regolith,water,coat,
+        // has_motion selects camera interpolation only. Moving instances
+        // and two-pose geometry have independent traversal and shader keys.
+        glass,c[BS_CAM_CLOSE_TAN_HALF_FOV]>0,regolith,water,coat,
         film,maps,dispersion,medium,weather,
         stars,c[BS_CAM_GPU_SUN_INDEX]>0,c[BS_CAM_HDRI_PROB]>0,c[BS_CAM_DI_CANDIDATES]>0,c[BS_CAM_HISTORY_COUNT]>0,
         c[BS_CAM_DENOISE_PASSES]>0,c[BS_CAM_ADAPTIVE_ERROR]>0 && c[BS_CAM_MIN_SPP]<c[BS_CAM_SPP],c[BS_CAM_FIREFLY_LIMIT]>0,procedural,

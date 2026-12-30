@@ -12,6 +12,13 @@ typedef BsObject Object;
 static inline id<MTLBuffer> shared(const void *src, NSUInteger n) { return bs_trace_shared(src, n); }
 static inline bool error(char *err, size_t cap, const char *msg) { return bs_trace_err(err, cap, msg); }
 
+// A fixed placement in a moving TLAS needs one key, even when its mesh
+// deforms. Two identical keys still cost an interpolation during traversal.
+static uint32_t transform_keys(float mode) {
+    if (mode == BS_MOTION_SRT) return BS_MOTION_SRT_KEYS;
+    return mode == BS_MOTION_STATIC ? 1u : 2u;
+}
+
 static double det3_d(simd_double3 x, simd_double3 y, simd_double3 z) {
     return simd_dot(x, simd_cross(y, z));
 }
@@ -192,9 +199,9 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
     bool moving = frame->deforming;
     NSUInteger totalKeys = 0;
     for (NSUInteger k=0;k<count;++k) {
-        float mm = p[BsCameraFloats+k*BsInstanceFloats+BsCloseOffset+15];
+        float mm = p[BsCameraFloats+k*BsInstanceFloats+BS_DRAW_MOTION_SLOT];
         moving |= mm > 0;
-        totalKeys += (mm == BS_MOTION_SRT) ? BS_MOTION_SRT_KEYS : 2u;
+        totalKeys += transform_keys(mm);
     }
     NSUInteger stride = moving ? sizeof(MTLAccelerationStructureMotionInstanceDescriptor)
                                : sizeof(MTLAccelerationStructureInstanceDescriptor);
@@ -309,7 +316,7 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
                 bs_maps_discard();
                 return error(err,cap,"singular Scene3D motion transform");
             }
-            uint32_t nkeys = isSrt ? BS_MOTION_SRT_KEYS : 2u;
+            uint32_t nkeys = transform_keys(o->closeOrigin.w);
             uint32_t keyStart = (uint32_t)nextKey;
             nextKey += nkeys;
             MTLAccelerationStructureMotionInstanceDescriptor *descs = frame->descriptors.contents;
@@ -329,9 +336,9 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
                     memcpy(&keys[keyStart+key].columns[3],&ko,3*sizeof(float));
                 }
             } else {
-                for (int key=0;key<2;++key)
+                for (uint32_t key=0;key<nkeys;++key)
                     for (int col=0;col<4;++col)
-                    memcpy(&keys[keyStart+(uint32_t)key].columns[col],data+key*BsCloseOffset+col*4,3*sizeof(float));
+                        memcpy(&keys[keyStart+key].columns[col],data+key*BsCloseOffset+col*4,3*sizeof(float));
             }
         }
     }
