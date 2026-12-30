@@ -8,9 +8,11 @@
         coatWiden = min(coatWiden, max(0.f, sq(sq(coatRough))-sq(sq(baseCoatRough))));
     }
     // At grazing incidence a bump may not flip a closed interface.
-    float slope = dot(delta,view);
-    if (slope < 0) delta *= min(1.f,.8f*dot(n,view)/(-slope));
-    f = reframe(f, normalize(n+delta));
+    if ((has_maps || has_procedural || has_weather || has_mat_ext || has_regolith || has_water) && any(delta != 0.f)) {
+        float slope = dot(delta,view);
+        if (slope < 0) delta *= min(1.f,.8f*dot(n,view)/(-slope));
+        f = reframe(f, normalize(n+delta));
+    }
     if (!(has_maps && o.scatter.w > 0)) coatFrame = f;
     if (has_mat_ext && weftShare>0.f) weftRough=saturate(weftRough+(rough-weaveRoughPre));
     return Surface{f,coatFrame,saturate(base),saturate(rough),saturate(coatRough),front,water,ao,level,metallic,emission,pitch,geometric,
