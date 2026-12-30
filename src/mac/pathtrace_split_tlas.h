@@ -97,6 +97,8 @@ static Accel build_exposure_tlas(id<MTLCommandBuffer> cb, BsTrace *frame, bool s
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
     if (staticTree) if (@available(macOS 26.0, *))
         desc.usage = MTLAccelerationStructureUsagePreferFastIntersection;
+#else
+    (void)staticTree;
 #endif
     Accel tree = bs_trace_build(cb, desc, err, cap);
     if (!tree && !(err && cap && err[0])) (void)error(err, cap, "Scene3D TLAS build failed");
