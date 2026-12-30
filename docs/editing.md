@@ -1,6 +1,7 @@
 # Editing and playback
 
 [Inspect a movie](#inspect-an-encoded-movie) ·
+[Extract audio](#extract-audio-to-wav) ·
 [Edit a take](#edit-a-take-without-rebuilding) ·
 [Cut a timeline](#cut-a-live-shot-into-a-timeline) ·
 [Live stream-plate clips](#live-stream-plate-clips-macos-and-linux)
@@ -74,6 +75,41 @@ scene-change score; ties break by `frame`, then `beat`, `onset`, `picture`), out
 kept entries in `(frame, kind)` order, and records the dropped count in `truncated.cuts`.
 Audio-only inputs skip video analysis, and video-only inputs report picture cuts with
 `null` audio metrics and an empty `silences` list.
+
+## Extract audio to WAV
+
+Extract the first audio stream from a movie or audio-only file to a 16-bit PCM WAV
+without creating a project or changing its level (also available in the standalone
+`bloodshot audio` binary):
+
+```sh
+./scripts/bloodshot audio talk.mp4 --from 60s --to 120s --rate 16000 --mono --out talk.wav
+```
+
+- **Range:** `--from` (inclusive, default `0s`) and `--to` (exclusive, default EOF,
+  clamped to EOF with `"clamped": true`) or `--duration` (mutually exclusive with
+  `--to`). Times require an explicit unit or clock format: `0`, `60s`, `1.5s`,
+  `1500ms`, `MM:SS[.frac]`, or `HH:MM:SS[.frac]`. Empty or past-EOF ranges fail
+  with exit code `2` without writing an output file.
+- **Rate and channels:** `--rate` accepts `8000..192000` Hz (default: source rate).
+  Pass `--channels 1..8`, `--mono`, or `--stereo` (default: source channel count).
+  No loudness normalization, gain, or limiter is applied (`"gain_db": 0`).
+- **JSON output:** prints one JSON object to stdout (and accepts `--json`) with
+  `status`, `input`, `out`, `format` (`"pcm_s16le"`), `bits_per_sample` (`16`),
+  `sample_rate`, `channels`, `samples` (frames per channel), `total_samples`
+  (`samples * channels`), `from_s`, `to_s`, `duration_s`, `range_s`, `clamped`,
+  `gain_db`, and `source` (`codec`, `sample_rate`, `channels`, `duration_s`).
+- **Safe output:** `-o`/`--out` must end in `.wav`. Output is staged in a private
+  sibling directory and published atomically under the parent directory lock.
+  Existing files are refused unless `--replace` is passed; symlinks (including
+  dangling ones), directories, non-regular files, and the input file itself
+  (including hard links) are always refused.
+- **Decoding:** uncompressed mono/stereo RIFF/WAVE inputs up to 256 MiB targeting
+  mono or stereo run directly in Blood (copying same-rate 16-bit PCM verbatim,
+  mixing stereo to mono as `0.5 * (L + R)`, and resampling with
+  `audio.PolyphaseResampler`). Movies, compressed audio, RF64, >2-channel
+  conversions, and larger WAVs stream through local `ffprobe` and `ffmpeg` with
+  `-protocol_whitelist file` and `-rf64 auto`.
 
 ## Edit a take without rebuilding
 
