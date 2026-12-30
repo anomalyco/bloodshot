@@ -2,11 +2,12 @@
 // D is the transpose of the clamped reconstruction filter U divided by four.
 // Carry D(1) in w, so expansion can normalize partial cells of an odd grid.
 #include "linear_optical.h"
+#include "rows.h"
 #include "trace/math3.h"
 #include <limits.h>
 #include <stdlib.h>
 
-enum { LEVELS = 10 };
+enum { LEVELS = 10, SCATTER_PAR_PIXELS = 16384u, REDUCE_BAND = 16, REDUCE_TILE = 128 };
 typedef struct {
   V4 *data;
   int w, h;
@@ -14,8 +15,6 @@ typedef struct {
 } Grid;
 struct ScatterField {
   Grid level[LEVELS];
-  V4 *line;
-  size_t line_cap;
 };
 
 static bool reserve_v4(V4 **buf, size_t *cap, size_t need) {
@@ -42,7 +41,6 @@ void bs_scatter_free(ScatterField *s) {
   if (!s) return;
   for (int i = 0; i < LEVELS; ++i)
     free(s->level[i].data);
-  free(s->line);
   free(s);
 }
 
@@ -92,37 +90,87 @@ static float tap(int k, int j, int n) {
   return h[k];
 }
 
-static void reduce(Grid dst, Grid src, OpticalGlow g, const BsHalf *frame, V4 *line) {
-  // Each source row visited once. Accumulate directly into up to three
-  // destination rows, not a full-size intermediate allocation.
-  memset(dst.data, 0, (size_t)dst.w*dst.h*sizeof(V4));
-  for (int y = 0; y < src.h; ++y) {
-    const V4 *row;
-    if (!src.data) {
-      for (int i = 0; i < src.w; ++i) {
-        V c = donor(read_rgb(frame + 4*((size_t)y*src.w+i)), g);
-        line[i] = (V4){c.x,c.y,c.z,1};
+typedef struct {
+  Grid dst, src;
+  OpticalGlow g;
+  const BsHalf *frame;
+  int band;
+} ReduceJob;
+
+// Each destination band [j0, j1) walks its contributing source rows in exact
+// ascending y order using fixed L1-resident horizontal stack tiles, so the
+// accumulation order is bit-identical to a single sequential pass.
+static void reduce_band(void *ctx, unsigned bi) {
+  const ReduceJob *jb = ctx;
+  const Grid dst = jb->dst, src = jb->src;
+  const int j0 = (int)bi * jb->band;
+  const int j1 = j0 + jb->band < dst.h ? j0 + jb->band : dst.h;
+  const int y0 = j0 > 0 ? 2 * j0 - 2 : 0;
+  const int64_t y1_ = 2 * (int64_t)j1 + 2;
+  const int y1 = y1_ < src.h ? (int)y1_ : src.h;
+  V4 row_buf[2 * REDUCE_TILE + 4];
+  V4 half_buf[REDUCE_TILE];
+  for (int i0 = 0; i0 < dst.w; i0 += REDUCE_TILE) {
+    const int i1 = i0 + REDUCE_TILE < dst.w ? i0 + REDUCE_TILE : dst.w;
+    const int nw = i1 - i0;
+    const int x0 = i0 > 0 ? 2 * i0 - 2 : 0;
+    const int64_t x1_ = 2 * (int64_t)i1 + 2;
+    const int x1 = x1_ < src.w ? (int)x1_ : src.w;
+    for (int j = j0; j < j1; ++j)
+      memset(dst.data + (size_t)j * dst.w + i0, 0, (size_t)nw * sizeof(V4));
+    for (int y = y0; y < y1; ++y) {
+      const V4 *row;
+      if (!src.data) {
+        const BsHalf *fp = jb->frame + 4 * ((size_t)y * src.w + x0);
+        for (int x = 0; x < x1 - x0; ++x, fp += 4) {
+          V c = donor(read_rgb(fp), jb->g);
+          row_buf[x] = (V4){c.x, c.y, c.z, 1};
+        }
+        row = row_buf;
+      } else {
+        row = src.data + (size_t)y * src.w + x0;
       }
-      row = line;
-    } else {
-      row = src.data + (size_t)y*src.w;
-    }
-    V4 *half = line + src.w;
-    for (int i = 0; i < dst.w; ++i) {
-      V4 v = 0;
-      for (int k = 0; k < 6; ++k) {
-        int x = 2*i + k - 2;
-        if (x >= 0 && x < src.w) v += row[x] * tap(k,i,dst.w);
+      for (int i = i0; i < i1; ++i) {
+        if (i > 0 && i + 1 < dst.w && 2 * (int64_t)i + 3 < src.w) {
+          const V4 *r = row + (2 * i - 2 - x0);
+          V4 v = 0;
+          v += r[0] * 1.f;
+          v += r[1] * 5.f;
+          v += r[2] * 10.f;
+          v += r[3] * 10.f;
+          v += r[4] * 5.f;
+          v += r[5] * 1.f;
+          half_buf[i - i0] = v;
+        } else {
+          V4 v = 0;
+          for (int k = 0; k < 6; ++k) {
+            int64_t x = 2 * (int64_t)i + k - 2;
+            if (x >= 0 && x < src.w) v += row[(int)x - x0] * tap(k, i, dst.w);
+          }
+          half_buf[i - i0] = v;
+        }
       }
-      half[i] = v;
+      int ja = y / 2 - 1, jz = y / 2 + 1;
+      if (ja < j0) ja = j0;
+      if (jz >= j1) jz = j1 - 1;
+      for (int j = ja; j <= jz; ++j) {
+        float f = tap(y - 2 * j + 2, j, dst.h) / 1024;
+        V4 *out = dst.data + (size_t)j * dst.w + i0;
+        for (int t = 0; t < nw; ++t)
+          out[t] += f * half_buf[t];
+      }
     }
-    for (int j = y/2-1; j <= y/2+1; ++j) {
-      if (j < 0 || j >= dst.h) continue;
-      float f = tap(y-2*j+2,j,dst.h) / 1024;
-      V4 *out = dst.data + (size_t)j*dst.w;
-      for (int i = 0; i < dst.w; ++i)
-        out[i] += f * half[i];
-    }
+  }
+}
+
+static void reduce(Grid dst, Grid src, OpticalGlow g, const BsHalf *frame) {
+  if ((uint64_t)src.w * (uint64_t)src.h >= SCATTER_PAR_PIXELS && dst.h > REDUCE_BAND && bs_rows_cpus() > 1u) {
+    ReduceJob jb = {dst, src, g, frame, REDUCE_BAND};
+    unsigned nbands = (unsigned)((dst.h + REDUCE_BAND - 1) / REDUCE_BAND);
+    bs_rows(nbands, reduce_band, &jb);
+  } else {
+    ReduceJob jb = {dst, src, g, frame, dst.h};
+    reduce_band(&jb, 0);
   }
 }
 
@@ -140,6 +188,31 @@ static V expand(Grid low, int x, int y) {
   return q / 256;
 }
 
+typedef struct { Grid dst, src; float wide; } UpsampleJob;
+static void upsample_row(void *ctx, unsigned uj) {
+  const UpsampleJob *jb = ctx;
+  const int j = (int)uj;
+  V4 *row = jb->dst.data + (size_t)j * jb->dst.w;
+  for (int i = 0; i < jb->dst.w; ++i) {
+    V v = row[i].xyz / row[i].w;
+    row[i].xyz = jb->wide ? mix(v, expand(jb->src, i, j), jb->wide) : v;
+  }
+}
+
+typedef struct { BsHalf *frame; Grid src; OpticalGlow g; V f; unsigned w; } FinishJob;
+static void finish_row(void *ctx, unsigned y) {
+  const FinishJob *jb = ctx;
+  const V f = jb->f;
+  BsHalf *p = jb->frame + 4 * ((size_t)y * jb->w);
+  for (unsigned x = 0; x < jb->w; ++x, p += 4) {
+    V c = read_rgb(p), dry = donor(c, jb->g), wet = expand(jb->src, (int)x, (int)y);
+    for (int k = 0; k < 3; ++k) {
+      if (f[k] > 0 && dry[k] != wet[k] && isfinite(c[k]))
+        p[k] = bs_half_from_float(bound(fmaf(f[k], wet[k], fmaf(-f[k], dry[k], c[k])), -65504, 65504));
+    }
+  }
+}
+
 bool bs_scatter(ScatterField **field, OpticalGlow g, unsigned w, unsigned h, BsHalf *frame) {
   if (!field || !bs_scatter_valid(g)) return false;
   if (!w || !h) return true;
@@ -154,7 +227,6 @@ bool bs_scatter(ScatterField **field, OpticalGlow g, unsigned w, unsigned h, BsH
   if (!*field) *field = calloc(1, sizeof(ScatterField));
   ScatterField *s = *field;
   if (!s) return false;
-  if (!reserve_v4(&s->line, &s->line_cap, 2*(size_t)w)) return false;
   double weight[LEVELS+1] = {};
   int n = profile(g.radius, limit, weight);
   Grid src = {NULL,(int)w,(int)h,0};
@@ -167,7 +239,7 @@ bool bs_scatter(ScatterField **field, OpticalGlow g, unsigned w, unsigned h, BsH
     }
     dst->w = lw;
     dst->h = lh;
-    reduce(*dst,src,g,frame,s->line);
+    reduce(*dst, src, g, frame);
     src = *dst;
   }
   // At each octave, mix with the normalized tail of all coarser lobes.
@@ -176,23 +248,17 @@ bool bs_scatter(ScatterField **field, OpticalGlow g, unsigned w, unsigned h, BsH
     Grid dst = s->level[l-1];
     float wide = tail / (tail+weight[l]);
     tail += weight[l];
-    for (int j = 0; j < dst.h; ++j)
-      for (int i = 0; i < dst.w; ++i) {
-      V4 *p = dst.data + (size_t)j*dst.w+i;
-      V v = p->xyz / p->w;
-      p->xyz = wide ? mix(v,expand(src,i,j),wide) : v;
-    }
+    UpsampleJob uj = {dst, src, wide};
+    if ((uint64_t)dst.w * (uint64_t)dst.h >= SCATTER_PAR_PIXELS)
+      bs_rows((unsigned)dst.h, upsample_row, &uj);
+    else
+      for (unsigned j = 0; j < (unsigned)dst.h; ++j) upsample_row(&uj, j);
     src = dst;
   }
-  V f = tint * (float)(g.strength*tail);
-  for (unsigned y = 0; y < h; ++y)
-    for (unsigned x = 0; x < w; ++x) {
-    BsHalf *p = frame + 4*((size_t)y*w+x);
-    V c = read_rgb(p), dry = donor(c,g), wet = expand(src,x,y);
-    for (int k = 0; k < 3; ++k) {
-      if (f[k] > 0 && dry[k] != wet[k] && isfinite(c[k]))
-        p[k] = bs_half_from_float(bound(fmaf(f[k],wet[k],fmaf(-f[k],dry[k],c[k])), -65504, 65504));
-    }
-  }
+  FinishJob fj = {frame, src, g, tint * (float)(g.strength*tail), w};
+  if ((uint64_t)w * (uint64_t)h >= SCATTER_PAR_PIXELS)
+    bs_rows(h, finish_row, &fj);
+  else
+    for (unsigned y = 0; y < h; ++y) finish_row(&fj, y);
   return true;
 }
