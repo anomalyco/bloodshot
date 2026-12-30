@@ -171,6 +171,22 @@ overlay resolution (`src/project/schema/overlay.blood`), the resident `TakeSourc
 `TakeFilm<Pose>` pipe (`src/host/io/take_source.blood`), and inline `motion.take/1` timeline
 playback (`src/project/media/live_take.blood`, below) run in Blood.
 
+## Match a project to a video
+
+```sh
+./scripts/bloodshot project init portrait.mp4 --match-source -o target/cut.json
+```
+
+`--match-source` uses the first video file's `project probe` values: `display_size`
+(including pixel aspect ratio and quarter-turn rotation) and `rate` (the average
+frame rate, including fractions such as `30000/1001`). Pass `--size 1080x1920` or
+`--rate 24` to override either setting independently. Without `--match-source`,
+the defaults remain 1920x1080 at 60 fps.
+
+Audio, stills, numbered sequences and nested compositions do not supply these
+settings. Matching requires a video file. Sequences default to the resulting
+project rate unless you pass `--source-rate`.
+
 ## Import a numbered image sequence
 
 To import a numbered PNG or JPEG sequence as one clip without a lossy intermediate encode,
