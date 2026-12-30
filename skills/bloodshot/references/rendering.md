@@ -2,6 +2,23 @@
 
 Measure a bright edge, a quiet shadow and the fastest move. Keep one fixed-budget reference. Compare the same frame and a short run of adjacent frames. A clean still can hide crawling noise.
 
+## Direct-light preview on wgpu
+
+For lighting and blocking on Windows or Linux, try these `Trace3D` settings with `BLOODSHOT_TRACE=wgpu`. Keep the shot's lights and environment. For unevenly lit scenes, compare `BLOODSHOT_LIGHT_TREE=1` with `auto` (see below).
+
+```blood
+let preview = Trace3D {
+    spp: 24u32, bounces: 1u32, denoise_passes: 1u32,
+    adaptive_error: 0.0, air: Air3D {}
+}
+```
+
+One bounce loses indirect fill and skips the [thin-glass reflection split](materials.md#clear-thin-glass-on-wgpu). `Air3D {}` removes air extinction and shafts. Restore depth and atmosphere before judging interiors. Time adjacent frames and cuts separately: a new shader variant can still pause for compilation.
+
+**Dark shadows shimmer at low spp?** Compare consecutive frames without temporal history. At the same sample cap, try `adaptive_error: 0.0` to prevent [early stopping](../../../src/linux/trace/gpu/trace.wgsl.inc) near `min_spp` (default 8); this can cost more samples. Compare two spatial passes with one (`denoise_passes: 1u32`) or zero for raw 8 spp blocking. Fewer passes can leave finer grain in place of moving blotches.
+
+For glossy floors, test `Trace3D.filter_glossy: 1.8` on a multi-bounce render (softens indirect highlights). For fine normal-map sparkle, try `Material3D.specular_aa: 0.8` (`0..1`); check for lost highlight detail. Raise spp if the shadow still crawls.
+
 ## Change one cost at a time
 
 After [installing Celadon](first-film.md#lesson-2-turn-a-rim-into-a-volume--scene3d), try these MetalRT exposures. Each environment assignment affects just that command.

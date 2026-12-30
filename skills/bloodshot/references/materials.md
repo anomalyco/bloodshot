@@ -27,6 +27,8 @@ The second result is a `PbrSwatch3D`. Keep it for `project_m` on a planar mesh b
 
 ## Choose the response
 
+Snow over a clear cockpit interior? Start with [thin glass on wgpu](#clear-thin-glass-on-wgpu).
+
 - **Ceramic:** start with [Celadon's](../examples/celadon.blood) `roughness: 0.4`, `clearcoat: 0.36`, `coat_roughness: 0.215`. A fired lip carries a narrower stripe than a raw foot. Test one lobe at a time.
 - **Brushed metal:** shape the reflected room, bevel the edge, then align signed `anisotropy` to the tangent (+) or bitangent (−). Break polished bands where hands touch.
 - **Fabric:** [Grain3D](../../../src/shading/materials/material3d.blood) has `Knit`, `WeavePlain`, `WeaveTwill`, **`WeaveSatin`** and `WeaveKilim`. These follow UVs. `texture_scale` counts loops or threads per UV unit. `texture_strength` defaults to **zero**. Try `grain: .WeaveSatin`, `texture_scale: 96.0`, `texture_strength: 0.6`. Check grazing light and seams as the cloth turns. Other grains: `Standard`, `Paper`, `Enamel`, `Pigment`, `Bark`, `Tarnish`, `Agate`.
@@ -69,9 +71,25 @@ let gpu_med = med.to_medium3d(vol_id, bounds)
 
 **Ripple a window.** [Scene3D.pane](../../../src/scene/scene3d.blood) takes a panel mesh and `Pane3D` with `center`, full edge vectors `u`, `v` and `thickness`. `Pane3D.slope_rms_deg` is RMS tilt per axis in **degrees**, 0–5, default 0. It spreads the reflection while the view through the pane stays sharp. Compare 0° and 1°. For smooth glass, try `Trace3D.split_glass: true`: the [front split](../../../src/mac/shaders/pathtrace_light.metal.inc) requires slope ≤0.002 radians (about 0.115°).
 
+### Clear thin glass on wgpu
+
+For a single thin canopy mesh, try these settings on the `Scene3D.instance` material and the shot's trace:
+
+```blood
+let canopy = Material3D {
+    ior: 1.5, thin_thickness: 0.004, transmission: 1.0,
+    roughness: 0.0, transparent_shadows: true
+}
+let trace = Trace3D { split_glass: true, bounces: 8u32 }
+```
+
+Keep `transmission: 1.0` for clear glass. At `0.94` some camera samples shade the base material, which can look like snow. Use `sigma_a` for tint through the wall. `transparent_shadows` lets direct light reach the interior.
+
+`split_glass` (default `false`) tackles a separate source of noise. The [wgpu tracer](../../../src/linux/trace/gpu/path.wgsl.inc) can trace both reflection and transmission at the first hit on a thin wall (`thin_thickness > 0`, `reflection_set: 0u32`, at least two bounces). It queues one extra ray only if the peak reflected weight remaining after the glint test exceeds `0.0001`. [Panes](../../../src/linux/trace/gpu/pane.wgsl.inc) and closed solids follow different paths. Check the reflection again after a [one-bounce preview](rendering.md#direct-light-preview-on-wgpu).
+
 ### Cover glass and watch crystals
 
-For a static closed clear cap (watch crystal, dial cover, dome), prefer [`Scene3D.optical_shell(mesh, pose, mat, thickness)`](../../../src/scene/scene3d.blood) over a solid `ior > 1` `Scene3D.instance`. Eye and bounce rays trace both faces, while panel lights trace through the interfaces to illuminate objects underneath (falling back to mean `thickness`). It requires `ior > 1`, `thickness > 0` and `transmission == 1.0`, and stores only scalar scattering. Pair it with `Trace3D.split_glass: true` to deterministically split the front specular and transmitted branches instead of stochastic Fresnel roulette, removing speckle on clear glass.
+For a static closed clear cap (watch crystal, dial cover, dome), prefer [`Scene3D.optical_shell(mesh, pose, mat, thickness)`](../../../src/scene/scene3d.blood) over a solid `ior > 1` `Scene3D.instance`. Eye and bounce rays trace both faces, while panel lights trace through the interfaces to illuminate objects underneath (falling back to mean `thickness`). It requires `ior > 1`, `thickness > 0` and `transmission == 1.0`, and stores only scalar scattering. Try `Trace3D.split_glass: true` for front reflections. On wgpu, a shell can still sample reflection or refraction stochastically.
 
 - **Local `+Z` axis in a `+Y`-up engine:** `optical_shell` expects the shell's axis along local `+Z`, whereas `Scene3D` and `Mesh3D.lathe` are `+Y`-up. Rotate a lathed mesh before upload with `mesh_transform(mut m, Transform3D {}.pitch(std.f32.PI * 0.5))` (maps `+Y` to `+Z`) and counter-rotate the instance pose with `.pitch(-std.f32.PI * 0.5)`.
 - **`dispersion` and `abbe` tradeoff:** set `Material3D.abbe` (physical Abbe number `V_d` at Fraunhofer F/d/C lines `0.4861 / 0.5876 / 0.6563 µm`, e.g. BK7 `64.2`, water `55.3`, flint `32.0`, dense flint `20.4`) to derive Cauchy `B = (ior - 1) / (abbe * (1/λ_F² - 1/λ_C²))` automatically, or set `Material3D.dispersion` (Cauchy B in µm², `0..0.1`) directly (`abbe > 0` overrides `dispersion`; `0.0` leaves it unchanged). Any positive Cauchy B switches refractive paths to 3-band spectral sampling (one band per sample on stills; a 3-lane packet under `Temporal3D`), disables the static studio MIS fast path, disables the non-dispersive caustic-path rejection and clear-shadow optimization, and disables adaptive early-stop on `split_glass`. Vulkan supports 3-band Cauchy `dispersion` on smooth and rough dielectrics (including nested dielectrics) and disables automatic clear shadows when active. Keep both at `0.0` on thin clear cover glass at low or medium spp; reserve them for thick prisms or crystals with a higher sample budget.
