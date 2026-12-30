@@ -188,7 +188,17 @@ lock_compiler() {
   fi
 }
 
+# Fail early with an actionable hint when a fresh clone or worktree has not
+# populated the gitignored upstream workspace packages under pkg/.
+require_pkg() {
+  if [[ ! -d "$ROOT/pkg/abi" ]]; then
+    echo "bloodshot: missing workspace packages (pkg/abi); run ./scripts/bloodshot setup first" >&2
+    exit 1
+  fi
+}
+
 ensure_loaded() {
+  require_pkg
   # Blood 0.0.23+ keeps the default workspace store in <cache>/v1/ws/<key>/f36/
   # and syncs it incrementally inside lint, test, map, check, and build.
   # (Do not run `load --stage-only` here: it refuses to replace an existing head

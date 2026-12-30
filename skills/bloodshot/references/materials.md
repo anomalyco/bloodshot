@@ -38,9 +38,17 @@ The second result is a `PbrSwatch3D`. Keep it for `project_m` on a planar mesh b
 - **Minimum roughness (MetalRT):** [GGX lobes](../../../src/mac/shaders/pathtrace_surface_lobes.metal.inc) clamp `alpha` to
   `>= 0.0004`, giving an effective isotropic floor of `sqrt(0.0004) = 0.02` on `roughness` and `coat_roughness` (except
   `roughness: 0` with `metallic: 0`, `clearcoat: 0`, `base_ior: 1`, which disables specular for pure Lambert).
-- **Emission (MetalRT):** an opaque surface (`ior <= 1`) with `emission > 0` and no `emissive_map` acts as a pure emitter and
+- **Clearcoat darkening (MetalRT and Linux/Windows CPU):** `clearcoat > 0` applies OpenPBR 1.0 internal-reflection
+  darkening (`coat_delta` in [pathtrace_openpbr.metal.inc](../../../src/mac/shaders/pathtrace_openpbr.metal.inc),
+  `return_path` in [bsdf.c](../../../src/linux/trace/bsdf.c)): trapped internal bounces scale the substrate by
+  `(1 - k) / (1 - k * base * coat_color²)`, blended with `1` by `clearcoat` alongside the coat's `(1 - R)` Fresnel
+  transmission. At the default `coat_ior: 1.5`, diffuse internal reflectance is `k_r ≈ 0.60`, so a bright diffuse base
+  (for example `albedo: 0.72` under `clearcoat: 0.5`) darkens noticeably compared with renderers such as Cycles
+  Principled BSDF that omit internal-reflection coat darkening. `Material3D` does not expose a `coat_darkening` field
+  yet, so darkening is always on at full strength (`1.0`, scaled by `clearcoat`).
+- **Emission (MetalRT and Linux/Windows CPU):** an opaque surface (`ior <= 1`) with `emission > 0` and no `emissive_map` acts as a pure emitter and
   stops the path without shading `albedo` (since `Material3D.albedo` defaults to `0.5`). Bind an `emissive_map` (even a `1×1`
-  white texel) to combine emission with BSDF shading; set `albedo: 0, base_ior: 1` for a mapped pure emitter. Thin-wall glass instances (`ior > 1`, `thin_thickness > 0`) add `Material3D.emission` directly alongside slab transmission even without an `emissive_map`.
+  white texel) to combine emission with BSDF shading; set `albedo: 0, base_ior: 1` for a mapped pure emitter. `verify` emits a non-fatal warning when unmapped opaque `emission > 0` is paired with a non-default surface. Thin-wall glass instances (`ior > 1`, `thin_thickness > 0`) add `Material3D.emission` directly alongside slab transmission even without an `emissive_map`.
 
 **Tint by distance.** On `Material3D`, absorption is `sigma_a` and scattering is `sigma_s`, both RGB per scene unit. [Extinction](../../../src/mac/shaders/pathtrace_msl_transport.metal.inc) is their sum. For pure absorption, a path of length d transmits `T = exp(−sigma_a × d)` per channel. To pass half the green through two units, set the green component to `−ln(0.5)/2 ≈ 0.347`. Account separately for reflections at the interfaces.
 

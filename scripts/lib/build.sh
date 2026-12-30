@@ -200,6 +200,7 @@ win_delayload_env() {
   fi
 }
 compile_example() (
+  if [[ "$cmd" != frames ]]; then require_pkg; fi
   cd "$ROOT"
   lock_compiler
   example_inputs
@@ -226,6 +227,7 @@ compile_example() (
 
 build_if_needed() {
   resolve_example "$1"
+  require_pkg
   if [[ -n "${2:-}" ]]; then
     EXAMPLE_BIN="$2/${EXAMPLE_NAME}${BIN_SUFFIX}"
   fi
@@ -254,6 +256,7 @@ build_tool() {
   if is_exec_file "$bin" && [[ ! "$ROOT/tools" -nt "$bin" ]] && ! inputs_changed "$bin" "${inputs[@]}"; then
     return 0
   fi
+  require_pkg
   (
     cd "$ROOT"
     lock_compiler
