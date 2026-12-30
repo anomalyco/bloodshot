@@ -35,36 +35,82 @@ priv fn sheet_is_rgb_stream(color_space: str, pix_fmt: str) -> bool {
         || pix_fmt.contains("gbr")
 }
 
-/// FFmpeg `scale` dimensions that expand non-square pixels to square display
-/// pixels (matching `media_display_size`, including after FFmpeg auto-rotation).
-priv const SHEET_SAR_SCALE_DIMS: str =
-    "w='if(gt(sar,1),trunc(iw*sar+0.5),iw)':h='if(gt(sar,0)*lt(sar,1),trunc(ih/sar+0.5),ih)'"
+/// Upper bound on any coded or SAR-expanded frame dimension before scaling.
+priv const SHEET_SAR_MAX_DIM: u64 = 65536u64
 
-/// Returns `true` when `ffprobe`'s `sample_aspect_ratio` is a valid positive
-/// non-square ratio (e.g. `64:45` or `10:11`). Square (`1:1`), unknown (`0:1`,
-/// `N/A`, empty), and malformed values return `false` so square-pixel streams
-/// keep their exact existing filtergraph.
-priv fn sheet_has_nonsquare_sar(raw: str) -> bool {
+/// Upper bound on reduced SAR numerator/denominator (matching `parse_aspect_ratio`).
+priv const SHEET_SAR_MAX_TERM: u64 = 1_000_000u64
+
+/// Parses `ffprobe`'s `sample_aspect_ratio` into a reduced non-square `(num, den)`.
+/// Square (`1:1`), unknown (`0:1`, `N/A`, empty), malformed, and extreme-term
+/// values return `.None` so square-pixel streams keep their exact filtergraph.
+priv fn sheet_parse_sar(raw: str) -> Option<(u64, u64)> {
     let t = raw.trim()
     let sep = t.find_byte_in(0, t.len(), ':')
     if sep >= t.len() { sep = t.find_byte_in(0, t.len(), '/') }
-    if sep == 0 || sep + 1 >= t.len() { return false }
-    let num = std.num.parse_u64(t[0..sep].clone()) ?? 0
-    let den = std.num.parse_u64(t[sep + 1..t.len()].clone()) ?? 0
-    num > 0 && den > 0 && num != den
+    if sep == 0 || sep + 1 >= t.len() { return .None }
+    let num0 = std.num.parse_u64(t[0..sep].clone()) ?? 0
+    let den0 = std.num.parse_u64(t[sep + 1..t.len()].clone()) ?? 0
+    if num0 == 0 || den0 == 0 || num0 == den0 { return .None }
+    let g = gcd_u64(num0, den0)
+    let num = num0 / g
+    let den = den0 / g
+    if num == den || num > SHEET_SAR_MAX_TERM || den > SHEET_SAR_MAX_TERM { return .None }
+    .Some((num, den))
+}
+
+/// Exact integer half-up `(dim * mul + div / 2) / div` with `u64` overflow and
+/// `1..=SHEET_SAR_MAX_DIM` bounds checks (matching `media_display_size`).
+priv fn sheet_scale_sar_dim(dim: u64, mul: u64, div: u64) -> Option<u64> {
+    if dim == 0 || mul == 0 || div == 0 || dim > SHEET_SAR_MAX_DIM { return .None }
+    let half = div / 2
+    if dim > (0xFFFF_FFFF_FFFF_FFFFu64 - half) / mul { return .None }
+    let scaled = (dim * mul + half) / div
+    if scaled == 0 || scaled > SHEET_SAR_MAX_DIM { return .None }
+    .Some(scaled)
+}
+
+/// Computes exact square-pixel display dimensions `(w, h)` for a non-square SAR,
+/// swapping axes when FFmpeg auto-rotates by a quarter turn (90 or 270 degrees).
+priv fn sheet_sar_display_size(
+    width: u64, height: u64, sar_num: u64, sar_den: u64, swap_axes: bool,
+) -> Option<(u64, u64)> {
+    if width == 0 || height == 0 || width > SHEET_SAR_MAX_DIM || height > SHEET_SAR_MAX_DIM {
+        return .None
+    }
+    if sar_num == 0 || sar_den == 0 || sar_num == sar_den { return .None }
+    let (dw, dh) = if sar_num > sar_den {
+        let .Some(sw) = sheet_scale_sar_dim(width, sar_num, sar_den) else { return .None }
+        (sw, height)
+    } else {
+        let .Some(sh) = sheet_scale_sar_dim(height, sar_den, sar_num) else { return .None }
+        (width, sh)
+    }
+    if swap_axes { .Some((dh, dw)) } else { .Some((dw, dh)) }
+}
+
+priv fn sheet_rotation_swaps_axes(raw: str) -> bool {
+    let t = raw.trim()
+    if t.len() == 0 { return false }
+    let deg = std.num.parse_i64(t) ?? return false
+    let r = ((deg % 360) + 360) % 360
+    r == 90 || r == 270
 }
 
 /// Parses `ffprobe -of default=noprint_wrappers=1` stream color and SAR fields
 /// into the `-vf` suffix that keeps extracted square-pixel SDR PNGs pixel-exact
-/// against raw decoded `rgb24` and expands anamorphic streams to square display
-/// pixels. Leaves square-pixel HDR (`smpte2084`, `arib-std-b67`) and other
-/// non-SDR transfers untouched by returning `""`.
+/// against raw decoded `rgb24` and expands anamorphic streams to exact integer
+/// half-up square display pixels. Leaves square-pixel HDR (`smpte2084`,
+/// `arib-std-b67`) and other non-SDR transfers untouched by returning `""`.
 priv fn sheet_parse_video_color_filter(raw: str) -> str {
     let trc: str = ""
     let range: str = ""
     let space: str = ""
     let pix_fmt: str = ""
     let sar: str = ""
+    let width: u64 = 0
+    let height: u64 = 0
+    let swap_axes = false
     let lines = raw.lines()
     for i in 0..lines.len() {
         let ln = lines[i].trim()
@@ -78,22 +124,33 @@ priv fn sheet_parse_video_color_filter(raw: str) -> str {
             pix_fmt = ln[8..ln.len()].clone()
         } else if ln.starts_with("sample_aspect_ratio=") {
             sar = ln[20..ln.len()].clone()
+        } else if ln.starts_with("width=") {
+            width = std.num.parse_u64(ln[6..ln.len()].clone()) ?? 0
+        } else if ln.starts_with("height=") {
+            height = std.num.parse_u64(ln[7..ln.len()].clone()) ?? 0
+        } else if ln.starts_with("rotation=") {
+            swap_axes = sheet_rotation_swaps_axes(ln[9..ln.len()])
         }
     }
-    let anamorphic = sheet_has_nonsquare_sar(sar)
+    let dims: Option<(u64, u64)> = match sheet_parse_sar(sar) {
+        .Some((num, den)) => sheet_sar_display_size(width, height, num, den, swap_axes)
+        .None => .None
+    }
     if !sheet_is_sdr_transfer(trc) {
-        return if anamorphic { "scale=$SHEET_SAR_SCALE_DIMS,setsar=1" } else { "" }
+        return match dims {
+            .Some((dw, dh)) => "scale=w=$dw:h=$dh,setsar=1"
+            .None => ""
+        }
     }
     if sheet_is_rgb_stream(space, pix_fmt) {
-        return if anamorphic {
-            "scale=$SHEET_SAR_SCALE_DIMS,setsar=1,$SHEET_SRGB_PNG_TAG"
-        } else {
-            SHEET_SRGB_PNG_TAG.clone()
+        return match dims {
+            .Some((dw, dh)) => "scale=w=$dw:h=$dh,setsar=1,$SHEET_SRGB_PNG_TAG"
+            .None => SHEET_SRGB_PNG_TAG.clone()
         }
     }
     let in_range = if range == "pc" || pix_fmt.starts_with("yuvj") { "pc" } else { "tv" }
-    if anamorphic {
-        return "scale=$SHEET_SAR_SCALE_DIMS:in_range=$in_range:out_range=pc,setsar=1,$SHEET_SRGB_PNG_TAG"
+    if dims is .Some((dw, dh)) {
+        return "scale=w=$dw:h=$dh:in_range=$in_range:out_range=pc,setsar=1,$SHEET_SRGB_PNG_TAG"
     }
     "scale=in_range=$in_range:out_range=pc,$SHEET_SRGB_PNG_TAG"
 }
@@ -220,8 +277,8 @@ priv fn sheet_run_ffprobe(args: Vec<str>) -> Option<(str, str)> needs { std.sys.
 priv fn sheet_probe_video_stream(path: str) -> (u64, f64, str) needs { std.sys.Process } {
     let args: Vec<str> = [
         "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=nb_frames,avg_frame_rate,sample_aspect_ratio,color_transfer,color_range,color_space,pix_fmt",
-        "-of", "default=noprint_wrappers=1", path.clone(),
+        "-show_entries", "stream=width,height,nb_frames,avg_frame_rate,sample_aspect_ratio,color_transfer,color_range,color_space,pix_fmt:stream_side_data=rotation",
+        "-of", "default=noprint_wrappers=1", "-i", path.clone(),
     ]
     let txt = match sheet_run_ffprobe(args) {
         .Some((stdout, _)) => stdout
@@ -251,7 +308,7 @@ priv fn sheet_count_video_frames(path: str) -> u64 needs { std.sys.Process } {
     let pkt_args: Vec<str> = [
         "-v", "error", "-select_streams", "v:0",
         "-show_packets", "-show_entries", "packet=flags",
-        "-of", "csv=p=0", path.clone(),
+        "-of", "csv=p=0", "-i", path.clone(),
     ]
     if sheet_run_ffprobe(pkt_args) is .Some((stdout, stderr)) {
         if stderr.trim().len() == 0 {
@@ -261,7 +318,7 @@ priv fn sheet_count_video_frames(path: str) -> u64 needs { std.sys.Process } {
     let frm_args: Vec<str> = [
         "-v", "error", "-select_streams", "v:0",
         "-count_frames", "-show_entries", "stream=nb_read_frames",
-        "-of", "default=noprint_wrappers=1", path.clone(),
+        "-of", "default=noprint_wrappers=1", "-i", path.clone(),
     ]
     if sheet_run_ffprobe(frm_args) is .Some((stdout, _)) {
         if sheet_parse_read_frames(stdout) is .Some(n) { return n }
