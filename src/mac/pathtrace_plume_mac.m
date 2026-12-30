@@ -248,20 +248,28 @@ bool bs_plume_storage(BsPlumeSlot *sl,const BsFireBox *s,char *err,size_t cap) {
     return false;
 }
 
-static bool run(id<MTLCommandBuffer> cb,BsPlumeSlot *sl,int pass,const BsFireBox *s,
-                NSArray<id<MTLTexture>> *args,char *err,size_t cap) {
-    id<MTLComputeCommandEncoder> ce=bs_metal_compute(cb,"Scene3D fluid step",err,cap);
-    if (!ce) return false;
+static void run_enc(id<MTLComputeCommandEncoder> ce,BsPlumeSlot *sl,int pass,const BsFireBox *s,
+                    id<MTLTexture> __unsafe_unretained const *args,NSUInteger nargs) {
     [ce setComputePipelineState:kernel[pass]];
     if (pass!=Clear) [ce setBytes:s length:sizeof(*s) atIndex:0];
     if (pass>=Cluster) [ce setBuffer:sl->lights offset:0 atIndex:1];
-    for (NSUInteger j=0;j<args.count;++j)
+    for (NSUInteger j=0;j<nargs;++j)
         [ce setTexture:args[j] atIndex:j];
     MTLSize n=bs_plume_cell_count(s), group=MTLSizeMake(4,4,4);
     if (pass==Refine) n=MTLSizeMake(n.width*2,n.height*2,n.depth*2);
     if (pass==Prefix) n=group=MTLSizeMake(MIN((NSUInteger)256,kernel[Prefix].maxTotalThreadsPerThreadgroup),1,1);
     if (pass==Gather) n=MTLSizeMake((n.width+23)/24,(n.height+23)/24,(n.depth+23)/24);
     [ce dispatchThreads:n threadsPerThreadgroup:group];
+}
+
+static bool run(id<MTLCommandBuffer> cb,BsPlumeSlot *sl,int pass,const BsFireBox *s,
+                NSArray<id<MTLTexture>> *args,char *err,size_t cap) {
+    id<MTLComputeCommandEncoder> ce=bs_metal_compute(cb,"Scene3D fluid step",err,cap);
+    if (!ce) return false;
+    id<MTLTexture> __unsafe_unretained buf[16];
+    NSUInteger nargs=MIN(args.count,(NSUInteger)16);
+    for (NSUInteger j=0;j<nargs;++j) buf[j]=args[j];
+    run_enc(ce,sl,pass,s,buf,nargs);
     [ce endEncoding];
     return true;
 }
@@ -382,6 +390,11 @@ static bool advance(BsPlumeSlot *sl,BsFireBox box,int target,BsPlumePipe *pipe,c
         int stop=MIN(from+8,target);
         id<MTLCommandBuffer> cb=restoreCb ? restoreCb : [bs_metal_queue() commandBuffer];
         restoreCb=nil;
+        // Reuse one serial compute encoder across consecutive fluid steps and
+        // all Poisson sweeps (all 3D textures are MTLHazardTrackingModeTracked);
+        // close before Aether passes or checkpoint blits.
+        id<MTLComputeCommandEncoder> stepCe=nil;
+        const MTLSize cells=bs_plume_cell_count(&box), cellGroup=MTLSizeMake(4,4,4);
         for (int step=from+1;step<=stop;++step) {
             State *a=sl->state+((step-1)&1), *b=sl->state+(step&1);
             box.clock.x=step*box.grid.w;
@@ -390,6 +403,7 @@ static bool advance(BsPlumeSlot *sl,BsFireBox box,int target,BsPlumePipe *pipe,c
             bool hasSettle=!(sl->solverFlags & BsPlumeCoupled) && box.solver.z>0.f;
             bool hasVisc=!(sl->solverFlags & BsPlumeCoupled) && sl->viscosity>0.f;
             if ((sl->solverFlags & BsPlumeAetherSimMask) || hasMov || hasSettle || hasVisc) {
+                if (stepCe) { [stepCe endEncoding]; stepCe=nil; }
                 BsFireBox simBox = box;
                 if ((sl->solverFlags & BsPlumeSteamOnly) && simd_reduce_max(simBox.power.xyz) <= 0.f) {
                     simBox.power.xyz = simd_make_float3(1.f, 1.f, 1.f);
@@ -409,16 +423,31 @@ static bool advance(BsPlumeSlot *sl,BsFireBox box,int target,BsPlumePipe *pipe,c
                         .viscosity = hasVisc ? sl->viscosity : 0.f,
                     }, err, cap)) return false;
             } else {
-                if (!run(cb,sl,Predict,&box,@[a->flow,a->gas,g_advection,g_movingGas,g_spin,
-                                              a->restA,a->restB,b->restA,b->restB],err,cap) ||
-                    !run(cb,sl,React,&box,@[a->flow,a->gas,a->skin,g_advection,g_movingGas,g_spin,sl->shape,
-                                            g_provisional,b->gas,b->skin,a->ash,b->ash,g_pressure[1]],err,cap) ||
-                    !run(cb,sl,Diverge,&box,@[g_provisional,b->gas,sl->shape,g_rhs,g_pressure[0],g_pressure[1]],err,cap)) return false;
-                for (int p=0;p<Sweeps;++p)
-                    if (!run(cb,sl,Poisson,&box,@[g_pressure[p&1],g_rhs,sl->shape,g_pressure[1-(p&1)]],err,cap)) return false;
-                if (!run(cb,sl,Project,&box,@[g_provisional,g_pressure[Sweeps&1],sl->shape,b->flow],err,cap)) return false;
+                if (!stepCe) {
+                    stepCe=bs_metal_compute(cb,"Scene3D fluid step",err,cap);
+                    if (!stepCe) return false;
+                }
+                id<MTLTexture> __unsafe_unretained pred[]={a->flow,a->gas,g_advection,g_movingGas,g_spin,
+                                                           a->restA,a->restB,b->restA,b->restB};
+                id<MTLTexture> __unsafe_unretained react[]={a->flow,a->gas,a->skin,g_advection,g_movingGas,g_spin,sl->shape,
+                                                            g_provisional,b->gas,b->skin,a->ash,b->ash,g_pressure[1]};
+                id<MTLTexture> __unsafe_unretained div[]={g_provisional,b->gas,sl->shape,g_rhs,g_pressure[0],g_pressure[1]};
+                run_enc(stepCe,sl,Predict,&box,pred,9);
+                run_enc(stepCe,sl,React,&box,react,13);
+                run_enc(stepCe,sl,Diverge,&box,div,6);
+                [stepCe setComputePipelineState:kernel[Poisson]];
+                [stepCe setTexture:g_rhs atIndex:1];
+                [stepCe setTexture:sl->shape atIndex:2];
+                for (int p=0;p<Sweeps;++p) {
+                    [stepCe setTexture:g_pressure[p&1] atIndex:0];
+                    [stepCe setTexture:g_pressure[1-(p&1)] atIndex:3];
+                    [stepCe dispatchThreads:cells threadsPerThreadgroup:cellGroup];
+                }
+                id<MTLTexture> __unsafe_unretained proj[]={g_provisional,g_pressure[Sweeps&1],sl->shape,b->flow};
+                run_enc(stepCe,sl,Project,&box,proj,4);
             }
             if (!(step%Period) && allowCkpt) {
+                if (stepCe) { [stepCe endEncoding]; stepCe=nil; }
                 int j=(step/Period)%nAnchors;
                 if (!snapshot(cb,&box,b,sl->anchor+j,err,cap)) return false;
                 if (isFm && !bs_aether_fm_save(cb,(unsigned)j,step,false,err,cap)) return false;
@@ -426,6 +455,7 @@ static bool advance(BsPlumeSlot *sl,BsFireBox box,int target,BsPlumePipe *pipe,c
                 pipe->pendingAnchor[j]=step;
             }
         }
+        if (stepCe) [stepCe endEncoding];
         // Invalidate destinations before committing so a mid-buffer GPU error
         // cannot leave stale state or anchor ticks pointing at partial writes.
         sl->solved=-1;
