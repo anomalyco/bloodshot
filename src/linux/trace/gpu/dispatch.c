@@ -130,8 +130,11 @@ static unsigned capability(const Exposure *e) {
   if (w->mists || w->contact_range || w->fog0.x>0.f) key|=LocalOn;
   if (c[BS_CAM_AIR_SIGMA_S] || c[BS_CAM_AIR_SIGMA_A]) key|=AirOn;
   for (unsigned j=0;j<w->count;j++) {
-    const Material *m=&w->objects[j].m;
-    if (w->bank->meshes[w->objects[j].mesh].span.count&PaintBit) key|=PaintOn;
+    const Object *o=&w->objects[j];
+    const Material *m=&o->m;
+    const BsMatExt *me=o->ext;
+    bool painted=((o->canopy ? o->canopy : &w->bank->meshes[o->mesh])->span.count&PaintBit)!=0u;
+    if (painted) key|=PaintOn;
     if (m->finish.w==BS_DRAW_FOG) continue;
     if (m->finish.w==BS_DRAW_PLUME) { key|=FireOn; continue; }
     if (m->finish.w==BS_DRAW_STAR) key|=StarOn;
@@ -150,7 +153,8 @@ static unsigned capability(const Exposure *e) {
     if (!m->finish.w && m->cone.w==6) key|=FiberOn;
     if (!m->finish.w && m->fuzz.w>0) key|=FuzzOn;
     if (!m->finish.w && m->aux_maps.z>0 && m->aux_maps.w>0) key|=PomOn;
-    if (!m->finish.w && (m->film.w!=1 || m->emit.w || m->base.w>0 || m->pbr.z!=0)) key|=GlossOn;
+    if (!m->finish.w && ((m->film.w!=1.f && m->surface.z>0.f) || m->emit.w ||
+                         m->pbr.x!=0.f || m->pbr.z!=0.f || painted || (me && me->present_bits))) key|=GlossOn;
     if (m->medium.w>1) key|=GlassOn;
     if (m->maps.x || m->maps.y || m->maps.z || m->pbr.x || m->pbr.y || m->pbr.z ||
         m->y.w || m->scatter.w ||
