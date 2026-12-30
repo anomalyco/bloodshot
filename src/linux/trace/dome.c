@@ -1,5 +1,6 @@
 // Same studio and daylight emitters as pathtrace_environment_mac.m.
 #include "maps.h"
+#include "../rows.h"
 
 // Smooth barn doors on an angular interval. The broad diffuser, dark ribs and
 // narrow luminous seams have distinct angular scales even at the closest focus.
@@ -72,10 +73,49 @@ static inline const float *dome_row_area(const Dome *d) {
 static inline const float *dome_row_cos(const Dome *d) {
   return dome_row_area(d)+d->height;
 }
-static V rgbe(uint32_t x) {
-  if (!(x>>24)) return rgb(0);
+static inline V rgbe_lut(uint32_t x,const float lut[256]) {
+  uint32_t e=x>>24;
+  if (!e) return rgb(0);
   V v=v3(x&255,(x>>8)&255,(x>>16)&255);
-  return vmin(rgb(65000),v*ldexpf(1.f,(int)(x>>24)-136));
+  return vmin(rgb(65000),v*lut[e]);
+}
+typedef struct {
+  const uint32_t *r;
+  const float *lut;
+  V *pixels;
+  double *cdf;
+  float *row_area,*row_cos;
+  unsigned nx,ny;
+  int mode;
+  double total;
+} DomeCtx;
+static void dome_bake_row(void *ptr,unsigned y) {
+  const DomeCtx *dc=ptr;
+  unsigned nx=dc->nx,ny=dc->ny;
+  float el=(.5f-(y+.5f)/ny)*PI,area=cell_area(nx,ny,y);
+  dc->row_area[y]=area;
+  dc->row_cos[y]=cosf(PI*y/ny);
+  unsigned base=y*nx;
+  if (dc->r) {
+    const uint32_t *src=dc->r+2+base;
+    for (unsigned x=0;x<nx;x++) {
+      V v=rgbe_lut(src[x],dc->lut);
+      dc->pixels[base+x]=v;
+      dc->cdf[base+x+1]=(double)lum(v)*area;
+    }
+  } else {
+    for (unsigned x=0;x<nx;x++) {
+      float az=(.5f-(x+.5f)/nx)*TAU;
+      V v=dc->mode==-1 ? studio(az,el) : day_sky(az,el);
+      dc->pixels[base+x]=v;
+      dc->cdf[base+x+1]=(double)lum(v)*area;
+    }
+  }
+}
+static void dome_norm_row(void *ptr,unsigned y) {
+  const DomeCtx *dc=ptr;
+  double *row=dc->cdf+(size_t)y*dc->nx+1,total=dc->total;
+  for (unsigned x=0;x<dc->nx;x++) row[x]/=total;
 }
 const char *pt_dome(World *w) {
   const float *c=w->c;
@@ -101,25 +141,27 @@ const char *pt_dome(World *w) {
     double *row_cdf=cdf+(size_t)count+1;
     float *row_area=(float *)(row_cdf+tail_d);
     float *row_cos=row_area+ny;
+    float exp_lut[256];
+    if (r) {
+      exp_lut[0]=0.f;
+      for (unsigned e=1;e<256;e++) exp_lut[e]=ldexpf(1.f,(int)e-136);
+    }
+    DomeCtx dc={r,exp_lut,pixels,cdf,row_area,row_cos,nx,ny,mode,0};
+    if (count>=65536u) bs_rows(ny,dome_bake_row,&dc);
+    else for (unsigned y=0;y<ny;y++) dome_bake_row(&dc,y);
+    // Keep the double prefix sum in exact scanline order for bit-exact CDFs.
     double total=0;
     cdf[0]=0;
-    for (unsigned y=0;y<ny;y++) {
-      float el=(.5f-(y+.5f)/ny)*PI, area=cell_area(nx,ny,y);
-      row_area[y]=area;
-      row_cos[y]=cosf(PI*y/ny);
-      for (unsigned x=0;x<nx;x++) {
-        unsigned i=y*nx+x;
-        float az=(.5f-(x+.5f)/nx)*TAU;
-        V v=r ? rgbe(r[2+i]) : mode==-1 ? studio(az,el) : day_sky(az,el);
-        pixels[i]=v;
-        total+=(double)lum(v)*area;
-        cdf[i+1]=total;
-      }
+    for (unsigned i=1;i<=count;i++) {
+      total+=cdf[i];
+      cdf[i]=total;
     }
     row_cos[ny]=cosf(PI*ny/ny);
-    if (total>0)
-      for (unsigned i=1;i<=count;i++)
-        cdf[i]/=total;
+    if (total>0) {
+      dc.total=total;
+      if (count>=65536u) bs_rows(ny,dome_norm_row,&dc);
+      else for (unsigned y=0;y<ny;y++) dome_norm_row(&dc,y);
+    }
     for (unsigned y=0;y<=ny;y++)
       row_cdf[y]=cdf[(size_t)y*nx];
     free(sky->pixels); free(sky->cdf);

@@ -34,7 +34,7 @@ static inline bool alpha_covered(const World *w,const Object *o,const float *v,u
   return alpha>uniform(rkey^hash32(id+0x1cc3u)^hash32(tri+0x2351u));
 }
 
-enum { Bins=12 };
+enum { Bins=12, ParMin=16384, ParSlices=32, MaxTasks=64 };
 typedef struct {
   Box bounds;
   unsigned n;
@@ -61,34 +61,13 @@ static inline void bounds_of(const Box *pb,unsigned n,Box *box_out,Box *c_out) {
   *box_out=box;
   *c_out=c;
 }
-// Partition `boxes` in place alongside `t->order` so every node does two
-// sequential streaming passes (fused 3-axis binning, then partition with
-// child-bounds accumulation) instead of five indirect gathers.
-static void split(Tree *t,Box *boxes,unsigned node,unsigned first,unsigned n,
-                  unsigned depth,Box box,Box c) {
-  Node *out=t->nodes+node;
-  // Expand conservatively even for a zero-width panel.
-  V pad=vmax(rgb(1.e-7f),vmax(vabs(box.min),vabs(box.max))*0x1p-20f);
-  V a=box.min-pad,b=box.max+pad;
-  *out=(Node){{a.x,a.y,a.z},first,{b.x,b.y,b.z},n};
-  if (n<=4 || depth==TreeDepth) return;
-  Box *pb=boxes+first;
-  uint32_t *ids=t->order+first;
-  bool active[3];
-  float sc[3]={0,0,0};
-  unsigned nactive=0;
-  Bin bins[3][Bins];
-  for (unsigned k=0;k<3;k++) {
-    float width=c.max[k]-c.min[k];
-    active[k]=(width>=1.e-25f) && isfinite(width);
-    if (active[k]) {
-      sc[k]=Bins/width;
-      nactive++;
+static inline void bin_range(const Box *pb,unsigned n,const bool active[3],const float sc[3],
+                             unsigned nactive,V cmin,Bin bins[3][Bins]) {
+  for (unsigned k=0;k<3;k++)
+    if (active[k])
       for (unsigned j=0;j<Bins;j++) bins[k][j]=(Bin){empty_box(),0};
-    }
-  }
   if (nactive==3) {
-    float bx=c.min.x,by=c.min.y,bz=c.min.z;
+    float bx=cmin.x,by=cmin.y,bz=cmin.z;
     float sx=sc[0],sy=sc[1],sz=sc[2];
     for (unsigned j=0;j<n;j++) {
       Box bb=pb[j];
@@ -105,12 +84,69 @@ static void split(Tree *t,Box *boxes,unsigned node,unsigned first,unsigned n,
       Box bb=pb[j];
       V ctr=bb.max+bb.min;
       for (unsigned k=0;k<3;k++) if (active[k]) {
-        Bin *q=bins[k]+bin_val(ctr[k],sc[k],c.min[k]);
+        Bin *q=bins[k]+bin_val(ctr[k],sc[k],cmin[k]);
         q->n++;
         q->bounds=merge(q->bounds,bb);
       }
     }
   }
+}
+typedef struct {
+  const Box *pb;
+  unsigned n,nactive;
+  bool active[3];
+  float sc[3];
+  V cmin;
+  Bin (*part)[3][Bins];
+} BinCtx;
+static void bin_slice(void *ptr,unsigned s) {
+  const BinCtx *bc=ptr;
+  unsigned a=(unsigned)((uint64_t)s*bc->n/ParSlices);
+  unsigned b=(unsigned)((uint64_t)(s+1)*bc->n/ParSlices);
+  bin_range(bc->pb+a,b-a,bc->active,bc->sc,bc->nactive,bc->cmin,bc->part[s]);
+}
+// Keep the ~54 KiB per-slice histogram out of recursive split()'s stack frame.
+static __attribute__((noinline)) void bin_parallel(
+    const Box *pb,unsigned n,const bool active[3],const float sc[3],
+    unsigned nactive,V cmin,Bin bins[3][Bins]) {
+  Bin part[ParSlices][3][Bins];
+  BinCtx bc={.pb=pb,.n=n,.nactive=nactive,.cmin=cmin,.part=part};
+  for (unsigned k=0;k<3;k++) { bc.active[k]=active[k]; bc.sc[k]=sc[k]; }
+  bs_rows(ParSlices,bin_slice,&bc);
+  // Reduce in slice order so even signed-zero ties match sequential binning.
+  for (unsigned k=0;k<3;k++) if (active[k]) {
+    for (unsigned j=0;j<Bins;j++) bins[k][j]=part[0][k][j];
+    for (unsigned s=1;s<ParSlices;s++)
+      for (unsigned j=0;j<Bins;j++) {
+        bins[k][j].n+=part[s][k][j].n;
+        bins[k][j].bounds=merge(bins[k][j].bounds,part[s][k][j].bounds);
+      }
+  }
+}
+// Partition `boxes` in place alongside `order` so every node does two
+// sequential streaming passes (fused 3-axis binning, then partition with
+// child-bounds accumulation) instead of five indirect gathers.
+static bool split_once(Box *boxes,uint32_t *order,unsigned first,unsigned n,unsigned depth,
+                       Box box,Box c,bool par_bin,Node *out,unsigned *mid_out,
+                       Box *lb_out,Box *lc_out,Box *rb_out,Box *rc_out) {
+  // Expand conservatively even for a zero-width panel.
+  V pad=vmax(rgb(1.e-7f),vmax(vabs(box.min),vabs(box.max))*0x1p-20f);
+  V a=box.min-pad,b=box.max+pad;
+  *out=(Node){{a.x,a.y,a.z},first,{b.x,b.y,b.z},n};
+  if (n<=4 || depth==TreeDepth) return false;
+  Box *pb=boxes+first;
+  uint32_t *ids=order+first;
+  bool active[3];
+  float sc[3]={0,0,0};
+  unsigned nactive=0;
+  for (unsigned k=0;k<3;k++) {
+    float width=c.max[k]-c.min[k];
+    active[k]=(width>=1.e-25f) && isfinite(width);
+    if (active[k]) { sc[k]=Bins/width; nactive++; }
+  }
+  Bin bins[3][Bins];
+  if (par_bin && n>=65536u && nactive) bin_parallel(pb,n,active,sc,nactive,c.min,bins);
+  else bin_range(pb,n,active,sc,nactive,c.min,bins);
   unsigned axis=0,cut=0;
   float best=FLT_MAX,scale=0;
   for (unsigned k=0;k<3;k++) {
@@ -134,7 +170,7 @@ static void split(Tree *t,Box *boxes,unsigned node,unsigned first,unsigned n,
       }
     }
   }
-  if (n<=12 && best>=area(box)*(n-1)) return;
+  if (n<=12 && best>=area(box)*(n-1)) return false;
   unsigned mid=0;
   Box lb=empty_box(),lc=empty_box(),rb=empty_box(),rc=empty_box();
   if (cut) {
@@ -159,11 +195,154 @@ static void split(Tree *t,Box *boxes,unsigned node,unsigned first,unsigned n,
     bounds_of(pb,mid,&lb,&lc);
     bounds_of(pb+mid,n-mid,&rb,&rc);
   }
+  *mid_out=mid; *lb_out=lb; *lc_out=lc; *rb_out=rb; *rc_out=rc;
+  return true;
+}
+static void split(Tree *t,Box *boxes,unsigned node,unsigned first,unsigned n,
+                  unsigned depth,Box box,Box c) {
+  unsigned mid=0;
+  Box lb,lc,rb,rc;
+  Node *out=t->nodes+node;
+  if (!split_once(boxes,t->order,first,n,depth,box,c,false,out,&mid,&lb,&lc,&rb,&rc)) return;
   out->count=0;
   out->start=t->used;
   t->used+=2;
   split(t,boxes,out->start,first,mid,depth+1,lb,lc);
   split(t,boxes,out->start+1,first+mid,n-mid,depth+1,rb,rc);
+}
+
+typedef struct {
+  Node node;
+  Box box,c,lb,lc,rb,rc;
+  unsigned first,n,depth,mid,left,right,dst_base,sub_used;
+  uint8_t kind; // 0=internal, 1=leaf, 2=task
+} Skel;
+typedef struct {
+  Box *boxes;
+  uint32_t *order;
+  Skel *skel;
+  const unsigned *list;
+  Node *scratch,*dst;
+} ParCtx;
+static void skel_split_lane(void *ptr,unsigned i) {
+  const ParCtx *pc=ptr;
+  Skel *s=pc->skel+pc->list[i];
+  if (!split_once(pc->boxes,pc->order,s->first,s->n,s->depth,s->box,s->c,false,
+                  &s->node,&s->mid,&s->lb,&s->lc,&s->rb,&s->rc))
+    s->kind=1;
+}
+static void subtree_lane(void *ptr,unsigned i) {
+  const ParCtx *pc=ptr;
+  Skel *s=pc->skel+pc->list[i];
+  Tree sub={.nodes=pc->scratch+2ull*s->first,.order=pc->order,.used=1};
+  split(&sub,pc->boxes,0,s->first,s->n,s->depth,s->box,s->c);
+  s->sub_used=sub.used;
+}
+static void relocate_lane(void *ptr,unsigned i) {
+  const ParCtx *pc=ptr;
+  const Skel *s=pc->skel+pc->list[i];
+  if (s->sub_used<=1) return;
+  const Node *src=pc->scratch+2ull*s->first+1;
+  Node *dst=pc->dst+s->dst_base;
+  uint32_t shift=s->dst_base-1,cnt=s->sub_used-1;
+  for (uint32_t j=0;j<cnt;j++) {
+    Node nd=src[j];
+    if (!nd.count) nd.start+=shift;
+    dst[j]=nd;
+  }
+}
+static void assign_skel(Tree *t,Skel *skel,const Node *scratch,unsigned si,unsigned dst) {
+  Skel *s=skel+si;
+  if (s->kind==2) {
+    Node root=scratch[2ull*s->first];
+    s->dst_base=t->used;
+    if (!root.count) root.start+=t->used-1;
+    t->nodes[dst]=root;
+    t->used+=s->sub_used-1;
+  } else if (s->kind==1) {
+    t->nodes[dst]=s->node;
+  } else {
+    unsigned pair=t->used;
+    t->used+=2;
+    s->node.count=0;
+    s->node.start=pair;
+    t->nodes[dst]=s->node;
+    assign_skel(t,skel,scratch,s->left,pair);
+    assign_skel(t,skel,scratch,s->right,pair+1);
+  }
+}
+// Expand the top of the tree breadth-first, build disjoint subtrees in parallel
+// into scratch (each [first, first+n) owns [2*first, 2*(first+n)-1)), then
+// splice them back in exact sequential DFS order for a byte-identical layout.
+static void build_parallel(Tree *t,Box *boxes,uint32_t n,Box box,Box c) {
+  Node *scratch=malloc((2ull*n-1)*sizeof(Node));
+  if (!scratch) { split(t,boxes,0,0,n,0,box,c); return; }
+  Skel skel[2*MaxTasks];
+  unsigned front[MaxTasks],next[MaxTasks],tasks[MaxTasks];
+  unsigned nskel=1,nf=1,ntasks=0;
+  unsigned target=n/32u;
+  if (target<4096u) target=4096u;
+  skel[0]=(Skel){.box=box,.c=c,.first=0,.n=n,.depth=0};
+  front[0]=0;
+  while (nf) {
+    unsigned run[MaxTasks],nr=0;
+    for (unsigned i=0;i<nf;i++) {
+      unsigned si=front[i];
+      Skel *s=skel+si;
+      if (s->n>target && s->depth<10u && ntasks+(nf-i)+2*nr<MaxTasks && nskel+2*(nr+1)<=2*MaxTasks)
+        run[nr++]=si;
+      else { s->kind=2; tasks[ntasks++]=si; }
+    }
+    if (!nr) break;
+    if (nr<=2) {
+      for (unsigned i=0;i<nr;i++) {
+        Skel *s=skel+run[i];
+        if (!split_once(boxes,t->order,s->first,s->n,s->depth,s->box,s->c,true,
+                        &s->node,&s->mid,&s->lb,&s->lc,&s->rb,&s->rc))
+          s->kind=1;
+      }
+    } else {
+      ParCtx pc={.boxes=boxes,.order=t->order,.skel=skel,.list=run};
+      bs_rows(nr,skel_split_lane,&pc);
+    }
+    unsigned nn=0;
+    for (unsigned i=0;i<nr;i++) {
+      Skel *s=skel+run[i];
+      if (s->kind==1) continue;
+      s->left=nskel++; s->right=nskel++;
+      skel[s->left]=(Skel){.box=s->lb,.c=s->lc,.first=s->first,.n=s->mid,.depth=s->depth+1};
+      skel[s->right]=(Skel){.box=s->rb,.c=s->rc,.first=s->first+s->mid,.n=s->n-s->mid,.depth=s->depth+1};
+      next[nn++]=s->left;
+      next[nn++]=s->right;
+    }
+    memcpy(front,next,nn*sizeof(unsigned));
+    nf=nn;
+  }
+  // Largest-first order keeps the tail balanced across workers.
+  for (unsigned i=1;i<ntasks;i++) {
+    unsigned key=tasks[i],kn=skel[key].n,j=i;
+    while (j && skel[tasks[j-1]].n<kn) { tasks[j]=tasks[j-1]; j--; }
+    tasks[j]=key;
+  }
+  ParCtx pc={.boxes=boxes,.order=t->order,.skel=skel,.list=tasks,.scratch=scratch,.dst=t->nodes};
+  bs_rows(ntasks,subtree_lane,&pc);
+  assign_skel(t,skel,scratch,0,0);
+  bs_rows(ntasks,relocate_lane,&pc);
+  free(scratch);
+}
+
+typedef struct {
+  const Box *boxes;
+  uint32_t *order;
+  uint32_t n;
+  Box box[ParSlices],c[ParSlices];
+} InitCtx;
+static void init_slice(void *ptr,unsigned s) {
+  InitCtx *ic=ptr;
+  unsigned a=(unsigned)((uint64_t)s*ic->n/ParSlices);
+  unsigned b=(unsigned)((uint64_t)(s+1)*ic->n/ParSlices);
+  for (unsigned j=a;j<b;j++) ic->order[j]=j;
+  bounds_of(ic->boxes+a,b-a,&ic->box[s],&ic->c[s]);
 }
 
 void pt_free_tree(Tree *t) {
@@ -177,11 +356,22 @@ static bool build_inplace(Tree *t,Box *boxes,uint32_t n) {
   *t=(Tree){.nodes=malloc((2ull*n-1)*sizeof(Node)),
             .order=malloc((size_t)n*4),.used=1};
   if (!t->nodes || !t->order) { pt_free_tree(t); return false; }
-  for (unsigned j=0;j<n;j++)
-    t->order[j]=j;
   Box box,c;
-  bounds_of(boxes,n,&box,&c);
-  split(t,boxes,0,0,n,0,box,c);
+  if (n>=ParMin && bs_rows_cpus()>1u) {
+    InitCtx ic={.boxes=boxes,.order=t->order,.n=n};
+    bs_rows(ParSlices,init_slice,&ic);
+    box=ic.box[0]; c=ic.c[0];
+    for (unsigned s=1;s<ParSlices;s++) {
+      box=merge(box,ic.box[s]);
+      c=merge(c,ic.c[s]);
+    }
+    build_parallel(t,boxes,n,box,c);
+  } else {
+    for (unsigned j=0;j<n;j++)
+      t->order[j]=j;
+    bounds_of(boxes,n,&box,&c);
+    split(t,boxes,0,0,n,0,box,c);
+  }
   return true;
 }
 bool pt_build(Tree *t,const Box *boxes,uint32_t n) {
@@ -195,24 +385,51 @@ bool pt_build(Tree *t,const Box *boxes,uint32_t n) {
   return ok;
 }
 
+typedef struct {
+  Span span;
+  const float *v;
+  const uint32_t *indices;
+  Box *boxes;
+  unsigned n;
+  bool flat[ParSlices];
+} MeshBoxCtx;
+static void mesh_box_range(Span s,const float *v,const uint32_t *indices,Box *boxes,
+                           unsigned a,unsigned b,bool *flat_io) {
+  bool flat=*flat_io;
+  for (unsigned i=a;i<b;i++) {
+    Box bx=empty_box();
+    for (unsigned j=0;j<3;j++) {
+      const float *p=v+8*indices[s.index+3*i+j];
+      bx=include(bx,load3(p));
+      if (flat && j) {
+        const float *q=v+8*indices[s.index+3*i];
+        flat=p[3]==q[3] && p[4]==q[4] && p[5]==q[5];
+      }
+      if (s.count & MotionBit) bx=include(bx,load3(p+8*(s.count & CountMask)));
+    }
+    boxes[i]=bx;
+  }
+  *flat_io=flat;
+}
+static void mesh_box_slice(void *ptr,unsigned s) {
+  MeshBoxCtx *mc=ptr;
+  unsigned a=(unsigned)((uint64_t)s*mc->n/ParSlices);
+  unsigned b=(unsigned)((uint64_t)(s+1)*mc->n/ParSlices);
+  mc->flat[s]=!(mc->span.count&MotionBit);
+  mesh_box_range(mc->span,mc->v,mc->indices,mc->boxes,a,b,&mc->flat[s]);
+}
 bool pt_mesh(Mesh *mesh,const float *v,const uint32_t *indices) {
   const Span s=mesh->span;
   unsigned n=s.length/3;
   Box *boxes=malloc(n*sizeof(Box));
   if (!boxes) return false;
   mesh->flat=!(s.count&MotionBit);
-  for (unsigned i=0;i<n;i++) {
-    Box b=empty_box();
-    for (unsigned j=0;j<3;j++) {
-      const float *p=v+8*indices[s.index+3*i+j];
-      b=include(b,load3(p));
-      if (mesh->flat && j) {
-        const float *q=v+8*indices[s.index+3*i];
-        mesh->flat=p[3]==q[3] && p[4]==q[4] && p[5]==q[5];
-      }
-      if (s.count & MotionBit) b=include(b,load3(p+8*(s.count & CountMask)));
-    }
-    boxes[i]=b;
+  if (n>=ParMin && bs_rows_cpus()>1u) {
+    MeshBoxCtx mc={.span=s,.v=v,.indices=indices,.boxes=boxes,.n=n};
+    bs_rows(ParSlices,mesh_box_slice,&mc);
+    for (unsigned k=0;k<ParSlices;k++) mesh->flat&=mc.flat[k];
+  } else {
+    mesh_box_range(s,v,indices,boxes,0,n,&mesh->flat);
   }
   bool ok=build_inplace(&mesh->tree,boxes,n);
   free(boxes);

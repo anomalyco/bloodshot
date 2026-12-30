@@ -137,6 +137,8 @@ static void pool_ensure(unsigned want) {
   }
 }
 
+unsigned bs_rows_cpus(void) { return cpu_budget(); }
+
 void bs_rows(unsigned count, RowFn fn, void *context) {
   if (!count) return;
   unsigned budget = cpu_budget();
