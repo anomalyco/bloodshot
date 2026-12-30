@@ -174,6 +174,22 @@ LightSample skyCellFrom(uint row, vec4 v, float cdfNext, vec3 dir) {
     return LightSample(dir, far, v.xyz * cam.env.y, pdf, false, 0u, 1.0);
 }
 
+// Evaluate HDRI dome radiance without MIS. Branch explicitly at the poles so
+// atan(0, 0) is never evaluated and (0, 1, 0) always selects zero azimuth.
+vec3 envRadiance(vec3 d) {
+    if (any(isnan(d)) || any(isinf(d))) return vec3(0.0);
+    float az = 0.0;
+    if (d.x != 0.0 || d.z != 0.0) az = atan(d.x, d.z);
+    float u = fract(0.5 + (cam.env.z - az) / tau);
+    float v = acos(clamp(d.y, -1.0, 1.0)) / pi;
+    if (skyLinear()) {
+        if (u >= 1.0) u = 0.0;
+        return skyBilinear(u, v) * cam.env.y;
+    }
+    uvec2 q = min(cam.skySize - uvec2(1u), uvec2(vec2(u, v) * vec2(cam.skySize)));
+    return skyTexel(q.y * cam.skySize.x + q.x).xyz * cam.env.y;
+}
+
 vec3 escaped(vec3 d, float pdf, uint back, bool terminal) {
     vec3 sky = vec3(0.0);
     bool useEnv = terminal || back == none;

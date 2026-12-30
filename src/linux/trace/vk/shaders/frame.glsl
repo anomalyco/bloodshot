@@ -26,6 +26,7 @@ layout(constant_id=23) const bool hasDetail=false;
 layout(constant_id=24) const bool hasMatte=false;
 layout(constant_id=25) const bool hasMedia=false;
 layout(constant_id=26) const bool hasRock=false;
+layout(constant_id=27) const bool hasFogAirExt=false;
 
 struct Object {
     vec4 x,y,z,offset,base,emit,medium,finish,optic,detail,maps,pbr,coat,film;

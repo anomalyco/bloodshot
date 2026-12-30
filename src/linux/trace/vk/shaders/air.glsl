@@ -120,3 +120,79 @@ float airAttenuation(vec3 p,vec3 d,float dist,uint seed) {
     uint n=uint(clamp(ceil(min(h.y*cam.dust.z,22.*depth*max(cam.dust.y,cam.extent.w))),2.,8.));
     return airComb(p+d*h.x,d*h.y,depth,seed,n);
 }
+float fogExtAt(uint i) { return uintBitsToFloat(cam.tree[cam.extBase-12u+i]); }
+vec4 fogExt3() { return vec4(fogExtAt(0u),fogExtAt(1u),fogExtAt(2u),fogExtAt(3u)); }
+vec2 fogExt4() { return vec2(fogExtAt(4u),fogExtAt(5u)); }
+vec4 airExt0() { return vec4(fogExtAt(6u),fogExtAt(7u),fogExtAt(8u),fogExtAt(9u)); }
+vec2 airExt1() { return vec2(fogExtAt(10u),fogExtAt(11u)); }
+vec4 loopPhaseWeights(float timeS,float loopHz) {
+    float period=1./loopHz,x=timeS*loopHz;
+    float u0=x-floor(x),u1=u0+.5;
+    u1-=floor(u1);
+    float s=sin(pi*u0),w0=s*s;
+    return vec4(u0*period,u1*period,w0,1.-w0);
+}
+float airBillowFbm(vec3 q,float t) {
+    vec3 b=airBillow(q,t);
+    return .59*ptNoise(b)+.275*ptNoise(b*2.71)+.135*ptNoise(b*6.31);
+}
+float airDensityWorld(vec3 p) {
+    if (!hasFogAirExt) return airDensity(p);
+    vec4 a0=airExt0(); vec2 a1=airExt1();
+    if (a0.z==0. && a1.x==0.) return airDensity(p);
+    float fade=1.;
+    if (cam.box.w>0. && cam.extent.w!=0.) fade=airRim(p);
+    if (a0.z>0.) {
+        float e=-a0.z*max(0.,p.y-a0.w);
+        if (e<-80.) return 0.;
+        fade*=exp(e);
+    }
+    if (cam.dust.y==0. || fade<=0.) return fade;
+    vec3 q=p*cam.dust.z;
+    float f;
+    if (a1.x>0.) {
+        vec4 lp=loopPhaseWeights(cam.dust.w,a1.x);
+        float n0=airBillowFbm(q,lp.x);
+        float n1=airBillowFbm(q+vec3(17.3,5.7,-11.9),lp.y);
+        f=saturate(.5+(lp.z*(n0-.5)+lp.w*(n1-.5))/sqrt(lp.z*lp.z+lp.w*lp.w));
+    } else {
+        f=airBillowFbm(q,cam.dust.w);
+    }
+    float smoke=.20+1.40*smoothstep(.26,.73,f)+.42*exp(-abs(f-.49)*24.);
+    return fade*mix(1.,smoke,cam.dust.y);
+}
+float airExpAboveMean(float k,float a,float b) {
+    float u0=-k*a,u1=-k*b,um=max(u0,u1);
+    if (um<-80.) return 0.;
+    float du=abs(u0-u1);
+    float phi=du<1.e-4 ? 1.-.5*du+du*du*(1./6.) : (1.-exp(-min(du,80.)))/du;
+    return exp(um)*phi;
+}
+float airHeightMean(float k,float y0,float y1) {
+    if (y0<=0. && y1<=0.) return 1.;
+    if (y0>=0. && y1>=0.) return airExpAboveMean(k,y0,y1);
+    float s=-y0/(y1-y0);
+    if (y0<0.) return s+(1.-s)*airExpAboveMean(k,0.,y1);
+    return s*airExpAboveMean(k,y0,0.)+(1.-s);
+}
+// Mirrors air.c:pt_air_world (called only on primary/bounce path segments in
+// integrate.glsl; shadow and pane rays keep airAttenuation/pt_air).
+float airAttenuationWorld(vec3 p,vec3 d,float dist,uint seed) {
+    if (!hasAir || cam.air.x+cam.air.y<=0.) return 1.;
+    if (!hasFogAirExt) return airAttenuation(p,d,dist,seed);
+    vec4 a0=airExt0(); vec2 a1=airExt1();
+    if (a0.z==0. && a1.x==0. && a1.y==0.) return airAttenuation(p,d,dist,seed);
+    vec2 h=airChord(p,d,dist);
+    if (!(h.y>0.)) return 1.;
+    float depth=(cam.air.x+cam.air.y)*h.y;
+    if (depth<=0.) return 1.;
+    vec3 start=p+d*h.x;
+    if (cam.dust.y==0. && !(cam.box.w>0. && cam.extent.w!=0.)) {
+        if (a0.z>0.) depth*=airHeightMean(a0.z,start.y-a0.w,start.y+d.y*h.y-a0.w);
+        return exp(-max(0.,depth));
+    }
+    float u=a1.y>0. ? .5 : number(hash32(seed)),sum=0.;
+    for (uint i=0u;i<8u;i++)
+        sum+=airDensityWorld(start+d*(h.y*((float(i)+u)/8.)));
+    return exp(-max(0.,depth*(sum/8.)));
+}

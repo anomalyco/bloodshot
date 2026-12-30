@@ -43,7 +43,8 @@ enum { Ring=8, Variants=8, BS_MAP_PLANES=16,
        TriOn=2048, SpecAaOn=4096, FuzzOn=8192, PomOn=16384, PrintOn=32768,
        CamMotionOn=65536, ScatterOn=131072, MistOn=262144,
        PrioOn=524288, AirOn=1048576, SkinOn=2097152, PaneOn=4194304, DetailOn=8388608,
-       MatteOn=16777216, MediaOn=33554432, RockOn=67108864, Specializations=27 };
+       MatteOn=16777216, MediaOn=33554432, RockOn=67108864, FogAirExtOn=134217728,
+       Specializations=28 };
 typedef struct {
   VkBuffer handle;
   VkDeviceMemory memory;

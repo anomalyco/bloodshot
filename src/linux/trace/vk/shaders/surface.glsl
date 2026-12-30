@@ -97,7 +97,7 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) 
         float wetRef=(hasDetail && (m.z.w>0. || m.x.w>0.)) ? m.y.w : 0.;
         float slopeRef=(hasRock && m.finish.w==-2.) ? m.lamp.y : 0.;
         float refs[11]=float[](m.maps.x,m.maps.y,m.maps.z,m.pbr.x,m.pbr.y,m.pbr.z,
-                              m.scatter.w,m.aux_maps.x,m.aux_maps.y,wetRef,slopeRef);
+                              m.scatter.w,inst ? m.aux_maps.x : 0.,inst ? m.aux_maps.y : 0.,wetRef,slopeRef);
         for (int i=0;i<11;i++) {
             if (refs[i]==0.) continue;
             vec2 ruv=(hasPom && (i==6 || i==7)) ? coatUv : uv,rdx=dx,rdy=dy;

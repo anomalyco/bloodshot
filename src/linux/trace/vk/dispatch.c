@@ -33,6 +33,11 @@ static bool world_has_mat_ext(const World *w,unsigned bits) {
   }
   return false;
 }
+enum { FogAirExtWords=12 };
+static bool has_fog_air_ext(const World *w) {
+  return w->fog3.x>0.f || w->fog3.y>0.f || w->fog3.z>0.f ||
+         w->air0.y>0.f || w->air0.z>0.f || w->air1.x>0.f || w->air1.y>0.f;
+}
 static size_t pixel_planes(const Exposure *e) {
   return (e->world->c[BS_CAM_DENOISE_PASSES]>0.f ? 2u : 1u)+((e->media || e->matte) ? 1u : 0u);
 }
@@ -53,9 +58,6 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   if (e->budget || c[BS_CAM_HISTORY_COUNT]) return "Vulkan does not support temporal history";
   if (w->spheres) return "Vulkan does not support SphereCloud3D";
   if (w->mediums) return "Vulkan does not support Medium3D";
-  if (w->fog3.x>0.f || w->fog3.y>0.f || w->fog3.z>0.f ||
-      w->air0.y>0.f || w->air0.z>0.f || w->air1.x>0.f || w->air1.y>0.f)
-    return "Vulkan does not support extended Fog or Air3D fields";
   if (e->groups) return "Vulkan does not support light-group AOVs";
   if (w->bank->grooms) return "Vulkan does not support grooms";
   if (w->bank->deform) return "Vulkan does not support motion blur";
@@ -69,6 +71,7 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   if (e->media) key|=MediaOn;
   if (c[BS_CAM_AIR_SIGMA_A] || c[BS_CAM_AIR_SIGMA_S]) key|=AirOn;
   if (w->fog0.x) key|=FogOn;
+  if (has_fog_air_ext(w)) key|=FogAirExtOn;
   if (w->mists) key|=MistOn;
   if (c[BS_CAM_CLOSE_TAN_HALF_FOV]) key|=CamMotionOn;
   if (w->glass) key|=GlassOn;
@@ -97,19 +100,17 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
     if (m->cone.w==6 && !m->finish.w) return "Vulkan does not support fiber shading";
     if (m->close_z.w || peak(m->media.xyz)>0) key|=SkinOn;
     if (m->finish.y || m->detail.w || m->x.w || m->z.w || m->y.w) key|=DetailOn;
-    if (m->finish.w && (m->aux_maps.x || m->aux_maps.y)) return "Vulkan requires auxiliary maps on ordinary instances";
     if (!m->finish.w && m->fuzz.w>0.f) key|=FuzzOn;
     if (!m->finish.w && m->aux_maps.z>0.f && m->aux_maps.w>0.f) key|=PomOn;
     if ((!m->finish.w || pt_is_holdout(m)) && m->lamp.x>0.f) key|=PrintOn;
     bool alpha=pt_alpha_binding(m)!=0.f;
-    if (alpha && m->finish.w) return "Vulkan requires alpha maps on ordinary instances";
     bool prio_diel=!m->finish.w && o->ext && o->ext->dielectric_priority>0u &&
                    m->medium.w==1.f && m->media.w==0.f;
     if ((m->medium.w>1 || prio_diel) && (peak(m->scatter.xyz)>0 || (!alpha && m->optic.w>0))) key|=ScatterOn;
     if (w->bank->meshes[o->mesh].span.count&PaintBit) key|=Painted|GlossOn;
     if (alpha) key|=MapsOn|AlphaOn;
     if (m->maps.x || m->maps.y || m->maps.z || m->pbr.x || m->pbr.y || m->pbr.z ||
-        m->scatter.w || m->aux_maps.x || m->aux_maps.y || m->y.w) key|=MapsOn;
+        m->scatter.w || (!m->finish.w && (m->aux_maps.x || m->aux_maps.y)) || m->y.w) key|=MapsOn;
     if (!m->finish.w && o->ext) {
       if ((o->ext->weather_flags&BS_WEATHER_TRIPLANAR) && o->ext->triplanar_scale>0.f) key|=TriOn;
       if (o->ext->specular_aa>0.f) key|=SpecAaOn;
@@ -122,7 +123,8 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   // The transport comparison mode asks for a single unspecialized path.
   // Keep shadow behavior, fog, and dispersion tied to the scene (DispersionOn
   // disables autoClearShadow), even on this variant.
-  // Keep MatteOn/MediaOn tied to e->matte/e->media so the optional AOV plane is always allocated.
+  // Keep MatteOn/MediaOn and FogAirExtOn tied to the exposure/scene so the
+  // optional AOV plane and 12-word Fog/Air3D prefix are always allocated.
   if (e->control&Generic) key|=MapsOn|GlossOn|GlassOn|CoatOn|SunOn|AlphaOn|Painted|HoldoutOn|TriOn|SpecAaOn|FuzzOn|PomOn|PrintOn|CamMotionOn|ScatterOn|MistOn|PrioOn|AirOn|SkinOn|PaneOn|DetailOn|RockOn;
   *bits=key;
   return NULL;
@@ -149,10 +151,14 @@ static const char *capacity(const Vulkan *v,const Exposure *e,unsigned bits) {
     lt=bs_light_tree_buffer_size(hdr->finite_count,hdr->light_count,hdr->distant_count,NULL,NULL);
   }
   size_t tail=lt ? lt : 16;
-  bool has_ext=world_has_mat_ext(w,bits);
+  bool has_fa=(bits&FogAirExtOn)!=0u;
+  size_t fa_bytes=has_fa ? (size_t)FogAirExtWords*4u : 0u;
+  bool has_ext=world_has_mat_ext(w,bits) || has_fa;
   size_t ext_bytes=has_ext ? (((size_t)w->count*12u+15u)&~(size_t)15u) : 0;
   if (limit<sizeof(Batch) || tail>limit-sizeof(Batch) ||
-      ext_bytes>limit-sizeof(Batch)-tail || (has_ext && tail/4>UINT32_MAX))
+      fa_bytes>limit-sizeof(Batch)-tail ||
+      ext_bytes>limit-sizeof(Batch)-tail-fa_bytes ||
+      (has_ext && (tail+fa_bytes)/4>UINT32_MAX))
     return "Vulkan light tree exceeds storage buffer range";
   return NULL;
 }
@@ -184,20 +190,23 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
   }
   // Keep cam.tree[] non-empty for std430 runtime-array binding and keep
   // DrawPacket staging 16-byte aligned (bs_light_tree_buffer_size is 64B-aligned).
-  // When active, append per-draw (triplanar_scale, specular_aa, prio|(matte_group<<8))
-  // triples after tail so ext_base = tail/4 is nonzero with no extra binding
-  // (DrawPacket.mask already carries raw Span.count flags on Vulkan).
+  // When active, store the 12 extended Fog/Air3D floats (fog3, fog4.xy, air0,
+  // air1.xy) immediately before ext_base, then per-draw (triplanar_scale,
+  // specular_aa, prio|(matte_group<<8)) triples so ext_base != 0 always implies
+  // w->count valid triples with no extra binding or Batch layout change.
   size_t tail=lt ? lt : 16;
-  bool has_ext=world_has_mat_ext(w,bits);
+  bool has_fa=(bits&FogAirExtOn)!=0u;
+  size_t fa_bytes=has_fa ? (size_t)FogAirExtWords*4u : 0u;
+  bool has_ext=world_has_mat_ext(w,bits) || has_fa;
   size_t ext_bytes=has_ext ? (((size_t)w->count*12u+15u)&~(size_t)15u) : 0;
-  size_t cam_bytes=sizeof(Batch)+tail+ext_bytes;
+  size_t cam_bytes=sizeof(Batch)+tail+fa_bytes+ext_bytes;
   Batch b={.width=e->width,.height=e->height,.mode=e->control|(e->guide ? 0x80000000u : 0u),.count=w->c[BS_CAM_SPP],
     .draws=w->count,.lights=w->light_count,.sky=v->atlas.offset,.light_tree=lt ? 1u : 0u,.env_p=w->env_p,
     .sw=w->dome ? w->dome->width : 1,.sh=w->dome ? w->dome->height : 1,
     .backdrop=e->backdrop ? 0 : UINT32_MAX,.panes=w->panes ? 1u : 0u,.map_pitch=w->map_pitch,.pilots=w->pilots,.mists=w->mists,
     .contact_range=w->contact_range,.contact_loss=w->contact_loss,
     .fog_sun_inscatter=w->fog_sun_inscatter,.fog_anisotropy=w->fog_anisotropy,
-    .ext_base=has_ext ? (uint32_t)(tail/4) : 0u,
+    .ext_base=has_ext ? (uint32_t)((tail+fa_bytes)/4) : 0u,
     .fog0=w->fog0,.fog1=w->fog1};
   memcpy(b.camera,w->c,sizeof b.camera);
   size_t bytes=w->count*sizeof(DrawPacket);
@@ -207,8 +216,13 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
   memcpy(v->frame.host,&b,sizeof b);
   if (lt) memcpy((char *)v->frame.host+sizeof b,w->light_tree,lt);
   else memset((char *)v->frame.host+sizeof b,0,16);
+  if (has_fa) {
+    const float fa[FogAirExtWords]={w->fog3.x,w->fog3.y,w->fog3.z,w->fog3.w,w->fog4.x,w->fog4.y,
+                                    w->air0.x,w->air0.y,w->air0.z,w->air0.w,w->air1.x,w->air1.y};
+    memcpy((char *)v->frame.host+sizeof b+tail,fa,sizeof fa);
+  }
   if (has_ext) {
-    char *dst=(char *)v->frame.host+sizeof b+tail;
+    char *dst=(char *)v->frame.host+sizeof b+tail+fa_bytes;
     for (unsigned j=0;j<w->count;j++) {
       const Object *o=w->objects+j;
       const BsMatExt *ext=o->m.finish.w==0.f ? o->ext : NULL;

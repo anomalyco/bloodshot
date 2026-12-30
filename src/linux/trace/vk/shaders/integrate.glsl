@@ -1,31 +1,3 @@
-// Height-exponential fog integrates over specular path length, respecting
-// the near cutoff and the maximum opacity across all segments.
-vec4 fog(Ray r,float t,float walked,float prior) {
-    float start=max(0.,cam.fog0.w-walked);
-    if (t<=start || prior>=cam.fog1.w) return vec4(0);
-    float optical=cam.fog0.x*(t-start),falloff=cam.fog0.y;
-    if (falloff>0.) {
-        float a=-falloff*(r.o.y+start*r.d.y-cam.fog0.z);
-        float b=-falloff*(r.o.y+t*r.d.y-cam.fog0.z);
-        float u=max(a,b),d=abs(a-b);
-        if (u< -80.) return vec4(0);
-        float phi=d<1.e-4 ? 1.-.5*d+d*d/6. : (1.-exp(-min(d,80.)))/d;
-        optical=u>80. ? far : optical*exp(u)*phi;
-    }
-    float opacity=min(1.-exp(-max(0.,optical)),(cam.fog1.w-prior)/max(1.e-6,1.-prior));
-    vec3 color=cam.fog1.xyz;
-    if (hasSun && cam.fogSunInscatter>0.) {
-        for (uint j=0u;j<cam.lights;j++) {
-            uint i=objects[j].light;
-            if (objects[i].finish.w!=6.) continue;
-            float g=cam.fogAnisotropy,mu=dot(r.d,unit(-objects[i].z.xyz));
-            float den=max(.0001,1.+g*g-2.*g*mu);
-            color+=objects[i].emit.xyz*(cam.fogSunInscatter*(1.-g*g)/(4.*pi*den*sqrt(den)));
-        }
-    }
-    return vec4(color,opacity);
-}
-
 // Local static Mist3D pockets (mirrors air.c:pt_mist; shares ptNoise in air.glsl).
 vec2 mistEddy(vec2 p,vec2 axis,float strength) {
     vec2 d=p-axis;
@@ -169,7 +141,7 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
             Ray r=p.ray;
             Hit hit=traceRay(r,p.mask,0.,far,0u,false);
             if (hasAir && p.inside==none)
-                p.weight*=airAttenuation(r.o,r.d,hit.t,hash32(n.seed+n.index*53u+key));
+                p.weight*=airAttenuationWorld(r.o,r.d,hit.t,hash32(n.seed+n.index*53u+key));
             if (hasPane && cam.panes!=0u) {
                 hit=walkPanes(hit,r,time,n,depth,p.spread,p.mask,p.weight,result.light,pdf,
                               p.inside==none,depth==0u ? 0. : walked,opacity,result.vol);
@@ -182,6 +154,18 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
             if (hasGlass && p.mask!=1u) guideChain=false;
             if (hasMedia && depth==0u && p.mask==1u) result.trans=p.weight;
             if (hit.id==none) {
+                if (hasFog && hasFogAirExt) {
+                    vec4 fm=fogMiss(r,depth==0u,terminal,fogPath,p.inside!=none,walked,opacity);
+                    if (fm.w>0.) {
+                        vec3 add=p.weight*(fm.w*fm.xyz);
+                        result.light+=add;
+                        p.weight*=1.-fm.w;
+                        if (hasMedia && depth==0u && p.mask==1u) {
+                            result.vol+=add;
+                            result.trans*=1.-fm.w;
+                        }
+                    }
+                }
                 uint back=depth==0u && cam.backdrop!=none ? pixel : none;
                 vec3 esc=p.weight*escaped(r.d,pdf,back,terminal);
                 result.light+=esc;
