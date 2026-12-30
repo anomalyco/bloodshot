@@ -183,9 +183,16 @@ as `shotA` and `shotB`, save this `edit.json` beside them:
   channels decode into associated RGBA16F.
 * `SessionInfo` (`0x8f`) replies may append an optional trailing `opt_str`
   `producer` label (up to 256 UTF-8 bytes, no ASCII control characters) after
-  `sequence_digest`; older replies without it remain valid. When present,
-  `stream_sources` receipts and full `project inspect` (when the matching
-  session is running and reachable) include `producer`.
+  `sequence_digest`; older replies without it remain valid. When non-empty,
+  `project render` receipts record it at `stream_sources.<id>.producer`, and
+  full `project inspect` (without `--compact` or `--at`) writes it at
+  `sources.<id>.stream_plate.producer`. Full `project inspect` probes each
+  distinct `session` once with a 1 s timeout, reusing that `SessionInfo`
+  reply (including failures) across sources sharing the session for that
+  `inspect` call only while still verifying session, file and scene identity
+  per source. The `producer` key is omitted when the reply omits it or leaves
+  it empty, or on `inspect` when the session is missing, unreachable, times
+  out, fails, or does not match that source (without failing `inspect`).
 * Live `stream_plate` sources carry picture only (`audio: false`). Put sound on
   its own audio media entry and track in `edit.json`, aligned to the clip's
   `at` frame.
