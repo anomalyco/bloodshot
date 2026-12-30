@@ -87,42 +87,54 @@ priv fn mc_resolve_roi(img: RgbImage, roi_opt: Option<RectI>) -> RectI fails { C
     r
 }
 
-/// Extracts ROI luminance into a flat `rw * rh` buffer and returns `(luma, hist, min_l, max_l)`.
-priv fn mc_extract_luma(img: RgbImage, roi: RectI) -> (Vec<f64>, [u64; 256], f64, f64) {
+/// Computes ROI luminance histogram and `(min_l, max_l)` directly from `img` without
+/// allocating a full `rw * rh` `f64` buffer.
+priv fn mc_luma_stats(img: RgbImage, roi: RectI) -> ([u64; 256], f64, f64) {
     let rw = (roi.x1 - roi.x0).to_u64()
     let rh = (roi.y1 - roi.y0).to_u64()
     let stride = img.width.to_u64()
-    let luma: Vec<f64> = Vec.with_capacity(rw * rh)
+    let src = img.rgb.view_of()
     let hist: [u64; 256] = [0u64; 256]
     let min_l: f64 = 255.0
     let max_l: f64 = 0.0
+    let row_bytes = rw * 3
     for ly in 0..rh {
-        let row_off = (roi.y0.to_u64() + ly) * stride + roi.x0.to_u64()
+        let src_off = ((roi.y0.to_u64() + ly) * stride + roi.x0.to_u64()) * 3
+        let srow = src[src_off..(src_off + row_bytes)]
         for lx in 0..rw {
-            let p = (row_off + lx) * 3
-            let y = luma_u8(img.rgb[p], img.rgb[p + 1], img.rgb[p + 2])
+            let p = lx * 3
+            let y = luma_u8(srow[p], srow[p + 1], srow[p + 2])
             if y < min_l { min_l = y }
             if y > max_l { max_l = y }
-            let bin = clamp_u8_f64(y).to_u64()
-            hist[bin] += 1
-            luma.push(y)
+            hist[clamp_u8_f64(y).to_u64()] += 1
         }
     }
-    (luma, hist, min_l, max_l)
+    (hist, min_l, max_l)
 }
 
 /// Median luminance (0..255) of the 1-pixel perimeter of the ROI.
-priv fn mc_border_median(luma: [f64], rw: u64, rh: u64) -> f64 {
+priv fn mc_border_median(img: RgbImage, roi: RectI) -> f64 {
+    let rw = (roi.x1 - roi.x0).to_u64()
+    let rh = (roi.y1 - roi.y0).to_u64()
+    let stride = img.width.to_u64()
+    let x0 = roi.x0.to_u64(); let y0 = roi.y0.to_u64()
+    let src = img.rgb.view_of()
     let hist: [u64; 256] = [0u64; 256]
     let count: u64 = 0
+    let top_off = (y0 * stride + x0) * 3
+    let bot_off = ((y0 + rh - 1) * stride + x0) * 3
     for x in 0..rw {
-        hist[clamp_u8_f64(luma[x]).to_u64()] += 1
-        hist[clamp_u8_f64(luma[(rh - 1) * rw + x]).to_u64()] += 1
+        let tp = top_off + x * 3
+        let bp = bot_off + x * 3
+        hist[clamp_u8_f64(luma_u8(src[tp], src[tp + 1], src[tp + 2])).to_u64()] += 1
+        hist[clamp_u8_f64(luma_u8(src[bp], src[bp + 1], src[bp + 2])).to_u64()] += 1
         count += 2
     }
     for y in 1..(rh - 1) {
-        hist[clamp_u8_f64(luma[y * rw]).to_u64()] += 1
-        hist[clamp_u8_f64(luma[y * rw + (rw - 1)]).to_u64()] += 1
+        let lp = ((y0 + y) * stride + x0) * 3
+        let rp = lp + (rw - 1) * 3
+        hist[clamp_u8_f64(luma_u8(src[lp], src[lp + 1], src[lp + 2])).to_u64()] += 1
+        hist[clamp_u8_f64(luma_u8(src[rp], src[rp + 1], src[rp + 2])).to_u64()] += 1
         count += 2
     }
     hist_pct(hist, count, 1, 2)
@@ -160,106 +172,114 @@ priv fn mc_otsu_threshold(hist: [u64; 256], total: u64) -> f64 {
     0.5 * (best_lo.to_f64() + best_hi.to_f64()) + 0.5
 }
 
-/// 4-connected BFS from the ROI perimeter marking every pixel where `grid[p] == target_val`.
-priv fn mc_flood_border(grid: [u8], rw: u64, rh: u64, target_val: u8) -> Vec<u8> {
-    let n = rw * rh
-    let seen: Vec<u8> = Vec.filled(n, 0u8)
-    let queue: Vec<u32> = []
-    for x in 0..rw {
-        let top = x
-        let bot = (rh - 1) * rw + x
-        if grid[top] == target_val && seen[top] == 0u8 {
-            seen[top] = 1u8
-            queue.push(top.to_u32())
+@derive(Copy)
+priv struct RowSpan { y: u32, x0: u32, x1: u32 }
+
+@inline
+priv fn recolor_row_spans(
+    mut mask: [u8], rw: u64, span: RowSpan, from_val: u8, to_val: u8, mut stack: Vec<RowSpan>,
+) -> u64 {
+    let row = span.y.to_u64() * rw
+    let x1 = span.x1.to_u64()
+    let x = span.x0.to_u64()
+    let added: u64 = 0
+    while x < x1 {
+        if mask[row + x] != from_val {
+            x += 1
+            continue
         }
-        if grid[bot] == target_val && seen[bot] == 0u8 {
-            seen[bot] = 1u8
-            queue.push(bot.to_u32())
+        let sx = x
+        while sx > 0 && mask[row + sx - 1] == from_val {
+            sx -= 1
+            mask[row + sx] = to_val
         }
+        let ex = x
+        while ex < rw && mask[row + ex] == from_val {
+            mask[row + ex] = to_val
+            ex += 1
+        }
+        added += ex - sx
+        stack.push(RowSpan { y: span.y, x0: sx.to_u32(), x1: ex.to_u32() })
+        x = ex + 1
     }
-    for y in 1..(rh - 1) {
-        let left = y * rw
-        let right = left + (rw - 1)
-        if grid[left] == target_val && seen[left] == 0u8 {
-            seen[left] = 1u8
-            queue.push(left.to_u32())
-        }
-        if grid[right] == target_val && seen[right] == 0u8 {
-            seen[right] = 1u8
-            queue.push(right.to_u32())
-        }
-    }
-    let head: u64 = 0
-    while head < queue.len() {
-        let idx = queue[head].to_u64()
-        head += 1
-        let x = idx % rw
-        let y = idx / rw
-        if x > 0 && grid[idx - 1] == target_val && seen[idx - 1] == 0u8 {
-            seen[idx - 1] = 1u8
-            queue.push((idx - 1).to_u32())
-        }
-        if x + 1 < rw && grid[idx + 1] == target_val && seen[idx + 1] == 0u8 {
-            seen[idx + 1] = 1u8
-            queue.push((idx + 1).to_u32())
-        }
-        if y > 0 && grid[idx - rw] == target_val && seen[idx - rw] == 0u8 {
-            seen[idx - rw] = 1u8
-            queue.push((idx - rw).to_u32())
-        }
-        if y + 1 < rh && grid[idx + rw] == target_val && seen[idx + rw] == 0u8 {
-            seen[idx + rw] = 1u8
-            queue.push((idx + rw).to_u32())
-        }
-    }
-    seen
+    added
 }
 
-/// Retains only the largest 4-connected `1u8` component in `mask`.
-priv fn mc_keep_largest(mut mask: Vec<u8>, rw: u64, rh: u64) -> u64 {
-    let n = rw * rh
-    let label: Vec<u32> = Vec.filled(n, 0u32)
-    let queue: Vec<u32> = []
-    let next_id: u32 = 0u32
-    let best_id: u32 = 0u32
-    let best_len: u64 = 0
-    for start in 0..n {
-        if mask[start] == 0u8 || label[start] != 0u32 { continue }
-        next_id += 1u32
-        queue.clear()
-        label[start] = next_id
-        queue.push(start.to_u32())
-        let head: u64 = 0
-        while head < queue.len() {
-            let idx = queue[head].to_u64()
-            head += 1
-            let x = idx % rw
-            let y = idx / rw
-            if x > 0 && mask[idx - 1] == 1u8 && label[idx - 1] == 0u32 {
-                label[idx - 1] = next_id
-                queue.push((idx - 1).to_u32())
-            }
-            if x + 1 < rw && mask[idx + 1] == 1u8 && label[idx + 1] == 0u32 {
-                label[idx + 1] = next_id
-                queue.push((idx + 1).to_u32())
-            }
-            if y > 0 && mask[idx - rw] == 1u8 && label[idx - rw] == 0u32 {
-                label[idx - rw] = next_id
-                queue.push((idx - rw).to_u32())
-            }
-            if y + 1 < rh && mask[idx + rw] == 1u8 && label[idx + rw] == 0u32 {
-                label[idx + rw] = next_id
-                queue.push((idx + rw).to_u32())
-            }
+priv fn flood_recolor(
+    mut mask: [u8], rw: u64, rh: u64, seed: RowSpan, from_val: u8, to_val: u8, mut stack: Vec<RowSpan>,
+) -> u64 {
+    stack.clear()
+    let dummy = RowSpan { y: 0u32, x0: 0u32, x1: 0u32 }
+    let rhu = rh.to_u32()
+    let count = recolor_row_spans(mut mask, rw, seed, from_val, to_val, mut stack)
+    while stack.len() > 0 {
+        let sp = stack.pop() ?? dummy
+        if sp.y > 0u32 {
+            count += recolor_row_spans(mut mask, rw, RowSpan { y: sp.y - 1u32, x0: sp.x0, x1: sp.x1 }, from_val, to_val, mut stack)
         }
-        if queue.len() > best_len {
-            best_len = queue.len()
-            best_id = next_id
+        if sp.y + 1u32 < rhu {
+            count += recolor_row_spans(mut mask, rw, RowSpan { y: sp.y + 1u32, x0: sp.x0, x1: sp.x1 }, from_val, to_val, mut stack)
         }
     }
-    if best_id == 0u32 { return 0 }
+    count
+}
+
+/// 4-connected in-place scanline flood-fill from the ROI perimeter recoloring `from_val` to `to_val`.
+priv fn mc_flood_border_in_place(mut mask: [u8], rw: u64, rh: u64, from_val: u8, to_val: u8) {
+    let stack: Vec<RowSpan> = Vec.with_capacity(rh * 2 + 4)
+    let rwu = rw.to_u32()
+    let _ = recolor_row_spans(mut mask, rw, RowSpan { y: 0u32, x0: 0u32, x1: rwu }, from_val, to_val, mut stack)
+    if rh > 1 {
+        let _ = recolor_row_spans(mut mask, rw, RowSpan { y: (rh - 1).to_u32(), x0: 0u32, x1: rwu }, from_val, to_val, mut stack)
+    }
+    for y in 1..(rh - 1) {
+        let yu = y.to_u32()
+        let _ = recolor_row_spans(mut mask, rw, RowSpan { y: yu, x0: 0u32, x1: 1u32 }, from_val, to_val, mut stack)
+        let _ = recolor_row_spans(mut mask, rw, RowSpan { y: yu, x0: rwu - 1u32, x1: rwu }, from_val, to_val, mut stack)
+    }
+    let dummy = RowSpan { y: 0u32, x0: 0u32, x1: 0u32 }
+    let rhu = rh.to_u32()
+    while stack.len() > 0 {
+        let sp = stack.pop() ?? dummy
+        if sp.y > 0u32 {
+            let _ = recolor_row_spans(mut mask, rw, RowSpan { y: sp.y - 1u32, x0: sp.x0, x1: sp.x1 }, from_val, to_val, mut stack)
+        }
+        if sp.y + 1u32 < rhu {
+            let _ = recolor_row_spans(mut mask, rw, RowSpan { y: sp.y + 1u32, x0: sp.x0, x1: sp.x1 }, from_val, to_val, mut stack)
+        }
+    }
+}
+
+/// Retains only the largest 4-connected `1u8` component in `mask` (earliest row-major start wins ties)
+/// in place without allocating a `u32` label raster.
+priv fn mc_keep_largest(mut mask: Vec<u8>, rw: u64, rh: u64) -> u64 {
+    let n = rw * rh
+    let mask_s = mask.items.slice_mut(0, n)
+    let stack: Vec<RowSpan> = Vec.with_capacity(rh + 4)
+    let comps: u64 = 0
+    let best_len: u64 = 0
+    let best_seed = RowSpan { y: 0u32, x0: 0u32, x1: 0u32 }
+    for sy in 0..rh {
+        let row = sy * rw
+        for sx in 0..rw {
+            if mask_s[row + sx] != 1u8 { continue }
+            comps += 1
+            let seed = RowSpan { y: sy.to_u32(), x0: sx.to_u32(), x1: (sx + 1).to_u32() }
+            let comp_len = flood_recolor(mut mask_s, rw, rh, seed, 1u8, 2u8, mut stack)
+            if comp_len > best_len {
+                best_len = comp_len
+                best_seed = seed
+            }
+        }
+    }
+    if comps == 0 { return 0 }
+    if comps == 1 {
+        for i in 0..n { mask_s[i] = mask_s[i] >> 1u8 }
+        return best_len
+    }
+    let _ = flood_recolor(mut mask_s, rw, rh, best_seed, 2u8, 3u8, mut stack)
     for i in 0..n {
-        mask[i] = if label[i] == best_id { 1u8 } else { 0u8 }
+        mask_s[i] = if mask_s[i] == 3u8 { 1u8 } else { 0u8 }
     }
     best_len
 }
@@ -272,7 +292,7 @@ priv struct McEllipseSpec { cx: f64, cy: f64, rx: f64, ry: f64 }
 
 /// Builds the hole-filled exterior background mask (`1u8` = outside the chosen contour).
 priv fn mc_segment_exterior(
-    luma: [f64], seg: McSegmentSpec, opts: ContourOptions,
+    img: RgbImage, roi: RectI, seg: McSegmentSpec, opts: ContourOptions,
 ) -> Vec<u8> fails { ContourError } {
     let n = seg.rw * seg.rh
     let fg_bright = if opts.interior {
@@ -281,23 +301,41 @@ priv fn mc_segment_exterior(
         let auto_bright = seg.border_luma <= seg.thr
         if opts.invert { !auto_bright } else { auto_bright }
     }
-    let mask: Vec<u8> = Vec.with_capacity(n)
-    for i in 0..n {
-        let is_fg = if fg_bright { luma[i] > seg.thr } else { luma[i] < seg.thr }
-        mask.push(if is_fg { 1u8 } else { 0u8 })
+    let mask: Vec<u8> = Vec.filled(n, 0u8)
+    let mask_s = mask.items.slice_mut(0, n)
+    let src = img.rgb.view_of()
+    let stride = img.width.to_u64()
+    let row_bytes = seg.rw * 3
+    for ly in 0..seg.rh {
+        let src_off = ((roi.y0.to_u64() + ly) * stride + roi.x0.to_u64()) * 3
+        let srow = src[src_off..(src_off + row_bytes)]
+        let d_off = ly * seg.rw
+        if fg_bright {
+            for lx in 0..seg.rw {
+                let p = lx * 3
+                if luma_u8(srow[p], srow[p + 1], srow[p + 2]) > seg.thr { mask_s[d_off + lx] = 1u8 }
+            }
+        } else {
+            for lx in 0..seg.rw {
+                let p = lx * 3
+                if luma_u8(srow[p], srow[p + 1], srow[p + 2]) < seg.thr { mask_s[d_off + lx] = 1u8 }
+            }
+        }
     }
     if opts.interior {
-        let touching = mc_flood_border(mask.view_of(), seg.rw, seg.rh, 1u8)
-        for i in 0..n {
-            if touching[i] == 1u8 { mask[i] = 0u8 }
-        }
+        let ms = mask.items.slice_mut(0, n)
+        mc_flood_border_in_place(mut ms, seg.rw, seg.rh, 1u8, 0u8)
     }
     let kept = mc_keep_largest(mut mask, seg.rw, seg.rh)
     if kept == 0 || kept == n {
         fail mc_err("no contour found in ROI")
     }
-    // Flood-fill background from the ROI border so any interior holes stay inside the contour.
-    mc_flood_border(mask.view_of(), seg.rw, seg.rh, 0u8)
+    // Flood-fill background from the ROI border in place (`0 -> 2`), then normalize `2 -> 1`, else `0`,
+    // so any interior holes stay inside the contour without allocating a second raster.
+    let ms = mask.items.slice_mut(0, n)
+    mc_flood_border_in_place(mut ms, seg.rw, seg.rh, 0u8, 2u8)
+    for i in 0..n { ms[i] = ms[i] >> 1u8 }
+    mask
 }
 
 @inline
@@ -314,12 +352,14 @@ priv fn mc_push_edge(mut out: Vec<EdgeSample>, px: f64, py: f64, ell: McEllipseS
 }
 
 /// Collects outer boundary edge midpoints (zero 0.5 px inward bias) in ROI-local coordinates.
-priv fn mc_collect_edges(outer_bg: [u8], rw: u64, rh: u64, ell: McEllipseSpec) -> Vec<EdgeSample> {
+priv fn mc_collect_edges(outer_bg: [u8], rw: u64, rh: u64, bounds: RectI, ell: McEllipseSpec) -> Vec<EdgeSample> {
     let out: Vec<EdgeSample> = []
-    for y in 0..rh {
+    let x0 = bounds.x0.to_u64(); let x1 = bounds.x1.to_u64()
+    let y0 = bounds.y0.to_u64(); let y1 = bounds.y1.to_u64()
+    for y in y0..y1 {
         let yf = y.to_f64()
         let row = y * rw
-        for x in 0..rw {
+        for x in x0..x1 {
             let idx = row + x
             if outer_bg[idx] != 0u8 { continue }
             let xf = x.to_f64()
@@ -434,21 +474,22 @@ pub fn fit_contour(img: RgbImage, options: ContourOptions) -> ContourFit fails {
     let roi = mc_resolve_roi(img, options.roi)?
     let rw = (roi.x1 - roi.x0).to_u64()
     let rh = (roi.y1 - roi.y0).to_u64()
-    let (luma, hist, min_l, max_l) = mc_extract_luma(img, roi)
     let thr = if options.threshold is .Some(t) {
         if !std.f64.is_finite(t) || t < 0.0 || t > 255.0 {
             fail mc_err("threshold must be within 0..255")
         }
         t
     } else {
+        let (hist, min_l, max_l) = mc_luma_stats(img, roi)
         if max_l - min_l < 1.0 {
             fail mc_err("flat image or ROI (no luminance contrast)")
         }
         mc_otsu_threshold(hist, rw * rh)
     }
-    let border_luma = mc_border_median(luma.view_of(), rw, rh)
-    let outer_bg = mc_segment_exterior(luma.view_of(), McSegmentSpec { rw, rh, thr, border_luma }, options)?
+    let border_luma = mc_border_median(img, roi)
+    let outer_bg = mc_segment_exterior(img, roi, McSegmentSpec { rw, rh, thr, border_luma }, options)?
 
+    let bg_v = outer_bg.view_of()
     let min_x = rw
     let min_y = rh
     let max_x: u64 = 0
@@ -456,14 +497,19 @@ pub fn fit_contour(img: RgbImage, options: ContourOptions) -> ContourFit fails {
     let area: u64 = 0
     for y in 0..rh {
         let row = y * rw
+        let brow = bg_v[row..(row + rw)]
+        let row_area: u64 = 0
         for x in 0..rw {
-            if outer_bg[row + x] == 0u8 {
+            if brow[x] == 0u8 {
                 if x < min_x { min_x = x }
                 if x > max_x { max_x = x }
-                if y < min_y { min_y = y }
-                if y > max_y { max_y = y }
-                area += 1
+                row_area += 1
             }
+        }
+        if row_area > 0 {
+            if y < min_y { min_y = y }
+            max_y = y
+            area += row_area
         }
     }
     if area == 0 || area == rw * rh {
@@ -481,7 +527,8 @@ pub fn fit_contour(img: RgbImage, options: ContourOptions) -> ContourFit fails {
         fail mc_err("degenerate contour (too small to fit)")
     }
 
-    let edges = mc_collect_edges(outer_bg.view_of(), rw, rh, McEllipseSpec { cx: lcx, cy: lcy, rx, ry })
+    let local_box = RectI { x0: min_x.to_u32(), y0: min_y.to_u32(), x1: (max_x + 1).to_u32(), y1: (max_y + 1).to_u32() }
+    let edges = mc_collect_edges(bg_v, rw, rh, local_box, McEllipseSpec { cx: lcx, cy: lcy, rx, ry })
     if edges.len() < 4 {
         fail mc_err("degenerate contour (fewer than 4 edge samples)")
     }
