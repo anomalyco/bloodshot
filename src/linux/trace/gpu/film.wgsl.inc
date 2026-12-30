@@ -7,7 +7,7 @@ struct Batch {
     lattice:vec4f, probes:vec4f, history:vec4f, bank:vec4f, box:vec4f, extent:vec4f,
     size:vec2u, top:u32, lights:u32,
     origin:u32, rows:u32, first:u32, end:u32,
-    skyOffset:u32, skySize:vec2u,
+    skyOffset:u32, lightTree:u32, skySize:vec2u,
     mode:u32, envP:f32, backdrop:u32, diBase:u32,
     diOrigin:u32, diRows:u32, diFields:u32, cells:u32, iteration:u32, panes:u32,
     stellar:u32, draws:u32, orbit:u32, count:u32,

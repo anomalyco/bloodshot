@@ -57,6 +57,8 @@ static const char kernels[]={
 ,
 #embed "aperture.wgsl.inc"
 ,
+#embed "light_tree.wgsl.inc"
+,
 #embed "light.wgsl.inc"
 ,
 #embed "thermal.wgsl.inc"

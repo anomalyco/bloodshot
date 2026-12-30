@@ -8,6 +8,32 @@ fn skyCell(i:u32,dir:vec3f)->Light {
     let area=(2.*tau/f32(cam.skySize.x))*sin(b)*sin(.5*a);
     return Light(dir,far,v.xyz*cam.env.y,cam.envP*(cell(i+1u).w-v.w)/area,false,none,0u,1.);
 }
+fn distantDisks(d:vec3f,pdf:f32)->vec3f {
+    var sum=vec3f(0);
+    if(cam.lightTree!=0u) {
+        let base=cam.lightTree;
+        let count=indexAt(base+3u);
+        let off=base+indexAt(base+6u);
+        for(var j=0u;j<count;j++) {
+            let o=objects[indexAt(off+2u*j)];
+            let k=o.cone.x;
+            if(o.finish.w==6. && k<1. && -dot(d,o.z.xyz)>=k) {
+                let p=(1.-cam.envP)*o.ny.w/(tau*(1.-k));
+                sum+=o.emit.xyz*(select(1.,balance(pdf,p),pdf>0.)/(pi*(1.-k)*(1.+k)));
+            }
+        }
+        return sum;
+    }
+    for(var j=0u;j<cam.lights;j++) {
+        let o=objects[objects[j].light];
+        let k=o.cone.x;
+        if(o.finish.w==6. && k<1. && -dot(d,o.z.xyz)>=k) {
+            let p=(1.-cam.envP)*o.ny.w/(tau*(1.-k));
+            sum+=o.emit.xyz*(select(1.,balance(pdf,p),pdf>0.)/(pi*(1.-k)*(1.+k)));
+        }
+    }
+    return sum;
+}
 fn escapeDirect(d:vec3f,pdf:f32)->vec3f {
     var sky=vec3f(0);
     if(cam.envP>0.) {
@@ -17,15 +43,7 @@ fn escapeDirect(d:vec3f,pdf:f32)->vec3f {
         let light=skyCell(q.y*cam.skySize.x+q.x,d);
         sky+=light.power*select(1.,balance(pdf,light.pdf),pdf>0.);
     }
-    for(var j=0u;j<cam.lights;j++) {
-        let o=objects[objects[j].light];
-        let k=o.cone.x;
-        if(o.finish.w==6. && k<1. && -dot(d,o.z.xyz)>=k) {
-            let p=(1.-cam.envP)*o.ny.w/(tau*(1.-k));
-            sky+=o.emit.xyz*(select(1.,balance(pdf,p),pdf>0.)/(pi*(1.-k)*(1.+k)));
-        }
-    }
-    return sky;
+    return sky+distantDisks(d,pdf);
 }
 fn escape(d:vec3f,pdf:f32,back:u32)->vec3f {
     var sky=cam.sky.xyz+cam.dome.xyz*pow(saturate(d.y),cam.dome.w);
@@ -37,15 +55,7 @@ fn escape(d:vec3f,pdf:f32,back:u32)->vec3f {
         let light=skyCell(q.y*cam.skySize.x+q.x,d);
         sky+=light.power*select(1.,balance(pdf,light.pdf),pdf>0.);
     }
-    for(var j=0u;j<cam.lights;j++) {
-        let o=objects[objects[j].light];
-        let k=o.cone.x;
-        if(o.finish.w==6. && k<1. && -dot(d,o.z.xyz)>=k) {
-            let p=(1.-cam.envP)*o.ny.w/(tau*(1.-k));
-            sky+=o.emit.xyz*(select(1.,balance(pdf,p),pdf>0.)/(pi*(1.-k)*(1.+k)));
-        }
-    }
-    return sky;
+    return sky+distantDisks(d,pdf);
 }
 fn studioBackface(m:Object,outgoing:vec3f)->bool {
     return (m.finish.w==2. || m.finish.w==-3.) && m.cone.x>0. && dot(m.z.xyz,outgoing)<=0.;
@@ -68,8 +78,8 @@ fn lampIgnore(m:Object)->u32 {
 }
 // Conservative, unbiased local importance picking for 2..16 lights. Mirrors
 // src/linux/trace/light_pick.h so away-facing spotlights, one-sided studio
-// panels, and distant high-power lamps cannot starve weak local lights. Above
-// smallLightPickMax, wgpu stays on the O(log N) global CDF.
+// panels, and distant high-power lamps cannot starve weak local lights. When
+// cam.lightTree != 0, the SAOH light tree (light_tree.wgsl.inc) runs instead.
 const smallLightPickMax: u32 = 16u;
 struct LightPick { id:u32, pmf:f32, }
 fn isFiniteF32(x:f32)->bool {return (bitcast<u32>(x)&0x7f800000u)!=0x7f800000u;}
@@ -301,10 +311,12 @@ fn smallLightPmf(targetId:u32,p:vec3f,n:vec3f)->f32 {
     return select(0.,out,out>0.);
 }
 fn finiteLightPmf(id:u32,ltP:vec3f,ltN:vec3f)->f32 {
+    if(cam.lightTree!=0u) {return ltPmf(id,ltP,ltN);}
     if(smallLightActive()) {return smallLightPmf(id,ltP,ltN);}
     return (1.-cam.envP)*objects[id].ny.w;
 }
 fn pickEmitter(ltP:vec3f,ltN:vec3f,choice:f32)->LightPick {
+    if(cam.lightTree!=0u) {return ltSample(ltP,ltN,choice);}
     if(smallLightActive()) {return smallLightSample(ltP,ltN,choice);}
     var low=0u;var high=cam.lights-1u;
     while(low<high) {
@@ -455,7 +467,7 @@ fn evaluateCandidate(s:Surface,l:Closure,u:vec3f,last:bool,pilot:bool)->Candidat
     // Keep one query point across translucent-sheet flips so NEE and BSDF-hit
     // MIS evaluate the exact same selection PMF.
     let ltP=select(surfOffset(s,s.geometric),s.point,hasFiber && l.fiber);
-    let ltN=select(vec3f(0),lightPickNormal(s,l),smallLightActive());
+    let ltN=select(vec3f(0),lightPickNormal(s,l),cam.lightTree!=0u || smallLightActive());
     var p=ltP;
     var light=propose(p,ltP,ltN,u.x,u.y,u.z,last,pilot);
     if(l.through>0. && dot(light.d,s.axes[2])<0.) {

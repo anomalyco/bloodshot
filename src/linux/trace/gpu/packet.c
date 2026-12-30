@@ -3,6 +3,7 @@
 // indices and the local triangle ID (the stable equal-t tie breaker).
 #include "packet.h"
 #include "../fuzz.h"
+#include "../../../gpu/light_tree.h"
 #include "../reservoir.h"
 #include "../probes.h"
 #include <stdio.h>
@@ -188,7 +189,12 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   p->nodes=sat_add_sz(p->nodes,w->tree.used);
   uint64_t tlas_words=w->tree.used ? (uint64_t)w->count+((uint64_t)w->tree.used+1ull)/2 : 0ull;
   uint64_t ext_words=has_ext ? 2ull*w->count : 0ull;
-  p->words=aligned(sat_add_sz(sat_add_sz(p->words,tlas_words),ext_words));
+  if (w->light_tree) {
+    const BsLightTreeHeader *hdr=(const BsLightTreeHeader *)w->light_tree;
+    size_t lt_bytes=bs_light_tree_buffer_size(hdr->finite_count,hdr->light_count,hdr->distant_count,NULL,NULL);
+    p->light_tree_words=lt_bytes/4u;
+  }
+  p->words=aligned(sat_add_sz(sat_add_sz(sat_add_sz(p->words,tlas_words),ext_words),p->light_tree_words));
   const Maps *m=w->maps;
   p->sky=sat_add_sz(0,2ull*m->used);
   for (unsigned j=0;j<2*m->used;j++) {
@@ -343,6 +349,12 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
       memcpy(s.words+s.nw++,&tri,sizeof tri);
       memcpy(s.words+s.nw++,&aa,sizeof aa);
     }
+  }
+  batch->light_tree=0;
+  if (p->light_tree_words) {
+    batch->light_tree=(uint32_t)(s.offset+s.nw);
+    memcpy(s.words+s.nw,w->light_tree,p->light_tree_words*4);
+    s.nw+=p->light_tree_words;
   }
   if (s.nn) pt_write(g,&b->nodes,s.base*sizeof(Node),s.nodes,s.nn*sizeof(Node));
   free(s.nodes);
@@ -581,6 +593,7 @@ const char *pt_pack(Compute *gpu,TraceBuffers *b,const World *w,const Layout *pl
   batch->fog_sun_inscatter=w->fog_sun_inscatter;
   batch->fog_anisotropy=w->fog_anisotropy;
   batch->ext_base=0;
+  batch->light_tree=0;
   batch->fog0=w->fog0;
   batch->fog1=w->fog1;
   batch->lights=w->light_count;
