@@ -168,12 +168,14 @@ priv fn exp_neg_rgb(tau: V3) -> V3 {
 }
 
 @inline
-priv fn sanitize_radiance(c: V3) -> V3 {
-    let r = if c.x > 0.0 && std.f32.is_finite(c.x) { std.f32.min(c.x, 65504.0) } else { 0.0 }
-    let g = if c.y > 0.0 && std.f32.is_finite(c.y) { std.f32.min(c.y, 65504.0) } else { 0.0 }
-    let b = if c.z > 0.0 && std.f32.is_finite(c.z) { std.f32.min(c.z, 65504.0) } else { 0.0 }
-    v3(r, g, b)
+priv fn sanitize_channel(x: f32) -> f32 {
+    if x > 0.0 && x < std.f32.INFINITY {
+        if x < 65504.0 { x } else { 65504.0 }
+    } else {
+        0.0
+    }
 }
+
 
 /// Distance from radius `r` along zenith cosine `mu` to outer sphere `radius` (`r <= radius`).
 @inline
@@ -350,25 +352,44 @@ priv fn SkyAtmosphere.transmittance(a: SkyAtmosphere, r: f32, mu: f32) -> V3 {
     )
 }
 
-/// Integrate in-scattered sky radiance and view-ray transmittance along unit ray `dir` (`dir.y >= 0`).
-priv fn SkyAtmosphere.scatter_sky(a: SkyAtmosphere, dir: V3) -> (V3, V3) {
+/// Per-step ray-march terms that depend only on view-ray zenith cosine `dir.y`.
+@derive(Copy)
+priv struct SkyRowStep {
+    priv tm: f32 = 0.0
+    priv rs: f32 = 0.0
+    priv rs2: f32 = 0.0
+    priv seg_r: f32 = 0.0
+    priv seg_m: f32 = 0.0
+    priv vr: f32 = 0.0
+    priv vg: f32 = 0.0
+    priv vb: f32 = 0.0
+    priv ty: f32 = 0.0
+    priv omty: f32 = 0.0
+    priv y0_off: u32 = 0u32
+    priv y1_off: u32 = 0u32
+}
+
+priv struct SkyRowMarch {
+    priv steps: [SkyRowStep; 10]
+    priv multi: V3
+    priv total_tr: V3
+}
+
+/// Precompute the azimuth-invariant 10-step march (densities, view transmittance,
+/// vertical LUT coordinates, multi-scattering, and total transmittance) for one `dir.y`.
+priv fn SkyAtmosphere.prepare_row(a: SkyAtmosphere, dir_y: f32) -> SkyRowMarch {
     let r0 = a.obs_r
-    let mu = std.f32.max(0.0, dir.y)
+    let mu = std.f32.max(0.0, dir_y)
     let t_max = sphere_exit_dist(r0, mu, SKY_ATMO_RADIUS_M)
-    let cos_sun = dir.dot(a.sun_dir)
-    let pr = rayleigh_phase(cos_sun)
-    let pm = henyey_greenstein(cos_sun, a.mie_g)
-    let steps: u64 = 10
     let inv_steps: f32 = 0.1
     let od_r: f32 = 0.0
     let od_m: f32 = 0.0
     let od_o: f32 = 0.0
-    let sum_r = v3(0.0, 0.0, 0.0)
-    let sum_m = v3(0.0, 0.0, 0.0)
     let sum_ms = v3(0.0, 0.0, 0.0)
     let prev_t: f32 = 0.0
-    let sun_y = a.sun_dir.y
-    for s in 0..steps {
+    let z = SkyRowStep {}
+    let steps: [SkyRowStep; 10] = [z, z, z, z, z, z, z, z, z, z]
+    for s in 0u64..10u64 {
         let s1 = (s + 1).to_f32() * inv_steps
         let next_t = s1 * s1 * t_max
         let dt = next_t - prev_t
@@ -390,29 +411,102 @@ priv fn SkyAtmosphere.scatter_sky(a: SkyAtmosphere, dir: V3) -> (V3, V3) {
             a.beta_r.y * mid_r + a.beta_m_e * mid_m + a.beta_o.y * mid_o,
             a.beta_r.z * mid_r + a.beta_m_e * mid_m + a.beta_o.z * mid_o,
         ))
-        // Local zenith cosine of the sun at sample point P = (0, r0, 0) + tm * dir.
-        let mu_s = (r0 * sun_y + tm * cos_sun) / rs
-        let sun_tr = a.transmittance(rs, mu_s)
-        let att = mul_rgb(view_tr, sun_tr)
-        sum_r = sum_r.add(att.mul(seg_r))
-        sum_m = sum_m.add(att.mul(seg_m))
         let ms_w = v3(
             a.beta_r.x * seg_r + a.beta_m_s * seg_m,
             a.beta_r.y * seg_r + a.beta_m_s * seg_m,
             a.beta_r.z * seg_r + a.beta_m_s * seg_m,
         )
         sum_ms = sum_ms.add(mul_rgb(view_tr, ms_w))
+        let h = std.f32.max(0.0, rs - SKY_EARTH_RADIUS_M)
+        let v = ui.clamp01(std.f32.sqrt(h / SKY_ATMO_HEIGHT_M))
+        let fy = v * SKY_LUT_H.to_f32() - 0.5
+        let y0 = std.f32.max(0.0, std.f32.floor(fy)).to_u64()
+        let y0c = if y0 >= SKY_LUT_H { SKY_LUT_H - 1 } else { y0 }
+        let y1c = if y0c + 1 < SKY_LUT_H { y0c + 1 } else { y0c }
+        let ty = ui.clamp01(fy - y0c.to_f32())
+        steps[s] = SkyRowStep {
+            tm, rs, rs2: rs * rs, seg_r, seg_m,
+            vr: view_tr.x, vg: view_tr.y, vb: view_tr.z,
+            ty, omty: 1.0 - ty,
+            y0_off: (y0c * SKY_LUT_W).to_u32(),
+            y1_off: (y1c * SKY_LUT_W).to_u32(),
+        }
     }
-    let ray_col = mul_rgb(sum_r, a.beta_r).mul(pr)
-    let mie_col = sum_m.mul(a.beta_m_s * pm)
-    let single = ray_col.add(mie_col).mul(SKY_SOLAR_IRRADIANCE)
     let multi = mul_rgb(sum_ms, a.multi_scatter)
     let total_tr = exp_neg_rgb(v3(
         a.beta_r.x * od_r + a.beta_m_e * od_m + a.beta_o.x * od_o,
         a.beta_r.y * od_r + a.beta_m_e * od_m + a.beta_o.y * od_o,
         a.beta_r.z * od_r + a.beta_m_e * od_m + a.beta_o.z * od_o,
     ))
-    (single.add(multi), total_tr)
+    SkyRowMarch { steps, multi, total_tr }
+}
+
+/// Evaluate in-scattered sky radiance for a precomputed elevation row at solar cosine `cos_sun`.
+@inline
+priv fn SkyAtmosphere.scatter_row(
+    a: SkyAtmosphere, march: SkyRowMarch, cos_sun: f32,
+    lut_r: [f32], lut_g: [f32], lut_b: [f32],
+) -> V3 {
+    let pr = rayleigh_phase(cos_sun)
+    let pm = henyey_greenstein(cos_sun, a.mie_g)
+    let r0_sun_y = a.obs_r * a.sun_dir.y
+    let earth_r2 = SKY_EARTH_RADIUS_M * SKY_EARTH_RADIUS_M
+    let sr_x: f32 = 0.0
+    let sr_y: f32 = 0.0
+    let sr_z: f32 = 0.0
+    let sm_x: f32 = 0.0
+    let sm_y: f32 = 0.0
+    let sm_z: f32 = 0.0
+    for s in 0u64..10u64 {
+        let st = march.steps[s]
+        // Local zenith cosine of the sun at sample point P = (0, r0, 0) + tm * dir.
+        let mu_s = (r0_sun_y + st.tm * cos_sun) / st.rs
+        if mu_s < SKY_LUT_MU_MIN { continue }
+        if mu_s < 0.0 && st.rs2 * (mu_s * mu_s - 1.0) + earth_r2 >= 0.0 { continue }
+        let ur = (mu_s - SKY_LUT_MU_MIN) / SKY_LUT_MU_SPAN
+        let u = if !(ur > 0.0) { 0.0 } else if ur >= 1.0 { 1.0 } else { ur }
+        let fx = u * 128.0 - 0.5
+        let x0 = if fx > 0.0 { fx.to_u64() } else { 0u64 }
+        let x0c = if x0 >= SKY_LUT_W { SKY_LUT_W - 1 } else { x0 }
+        let x1c = if x0c + 1 < SKY_LUT_W { x0c + 1 } else { x0c }
+        let txr = fx - x0c.to_f32()
+        let tx = if !(txr > 0.0) { 0.0 } else if txr >= 1.0 { 1.0 } else { txr }
+        let omtx = 1.0 - tx
+        let w00 = omtx * st.omty
+        let w10 = tx * st.omty
+        let w01 = omtx * st.ty
+        let w11 = tx * st.ty
+        let r0_off = st.y0_off.to_u64()
+        let r1_off = st.y1_off.to_u64()
+        let i00 = r0_off + x0c
+        let i10 = r0_off + x1c
+        let i01 = r1_off + x0c
+        let i11 = r1_off + x1c
+        let tr_x = lut_r[i00] * w00 + lut_r[i10] * w10 + lut_r[i01] * w01 + lut_r[i11] * w11
+        let tr_y = lut_g[i00] * w00 + lut_g[i10] * w10 + lut_g[i01] * w01 + lut_g[i11] * w11
+        let tr_z = lut_b[i00] * w00 + lut_b[i10] * w10 + lut_b[i01] * w01 + lut_b[i11] * w11
+        let ax = st.vr * tr_x
+        let ay = st.vg * tr_y
+        let az = st.vb * tr_z
+        sr_x += ax * st.seg_r
+        sr_y += ay * st.seg_r
+        sr_z += az * st.seg_r
+        sm_x += ax * st.seg_m
+        sm_y += ay * st.seg_m
+        sm_z += az * st.seg_m
+    }
+    let mie_k = a.beta_m_s * pm
+    let sx = (sr_x * a.beta_r.x * pr + sm_x * mie_k) * SKY_SOLAR_IRRADIANCE
+    let sy = (sr_y * a.beta_r.y * pr + sm_y * mie_k) * SKY_SOLAR_IRRADIANCE
+    let sz = (sr_z * a.beta_r.z * pr + sm_z * mie_k) * SKY_SOLAR_IRRADIANCE
+    v3(sx + march.multi.x, sy + march.multi.y, sz + march.multi.z)
+}
+
+/// Integrate in-scattered sky radiance and view-ray transmittance along unit ray `dir` (`dir.y >= 0`).
+priv fn SkyAtmosphere.scatter_sky(a: SkyAtmosphere, dir: V3) -> (V3, V3) {
+    let march = a.prepare_row(dir.y)
+    let col = a.scatter_row(march, dir.dot(a.sun_dir), a.lut_r.view_of(), a.lut_g.view_of(), a.lut_b.view_of())
+    (col, march.total_tr)
 }
 
 /// Bake a deterministic linear `f32` equirectangular HDR sky (`width x height`)
@@ -458,16 +552,34 @@ pub fn bake_physical_sky(width: u32, height: u32, options: PhysicalSkyOptions) -
     let cos_outer = std.f32.cos(sun_half_rad + feather_rad * 0.5)
     let sun_disc_gain = clamp_finite(options.sun_intensity, 0.0, 1000.0, 1.0) * SKY_SOLAR_IRRADIANCE * 24.0
 
+    let lut_r = atmo.lut_r.view_of()
+    let lut_g = atmo.lut_g.view_of()
+    let lut_b = atmo.lut_b.view_of()
+    let sy_v = sin_yaw.view_of()
+    let cy_v = cos_yaw.view_of()
+    let sun_x = atmo.sun_dir.x
+    let sun_y = atmo.sun_dir.y
+    let sun_z = atmo.sun_dir.z
+
     // Cache horizon ring for smooth aerial-perspective blending of the ground hemisphere.
     let horiz_r = Vec.with_capacity<f32>(w)
     let horiz_g = Vec.with_capacity<f32>(w)
     let horiz_b = Vec.with_capacity<f32>(w)
+    let horiz_march = atmo.prepare_row(0.0)
     for x in 0..w {
-        let (hc, _) = atmo.scatter_sky(v3(sin_yaw[x], 0.0, cos_yaw[x]))
+        let cs = sy_v[x] * sun_x + 0.0 * sun_y + cy_v[x] * sun_z
+        let hc = atmo.scatter_row(horiz_march, cs, lut_r, lut_g, lut_b)
         horiz_r.push(hc.x)
         horiz_g.push(hc.y)
         horiz_b.push(hc.z)
     }
+    let hr_v = horiz_r.view_of()
+    let hg_v = horiz_g.view_of()
+    let hb_v = horiz_b.view_of()
+    let out_r = out.r.view_of_mut()
+    let out_g = out.g.view_of_mut()
+    let out_b = out.b.view_of_mut()
+    let out_a = out.a.view_of_mut()
 
     for y in 0..h {
         let theta = (y.to_f64() + 0.5) * std.f64.PI / h.to_f64()
@@ -475,43 +587,43 @@ pub fn bake_physical_sky(width: u32, height: u32, options: PhysicalSkyOptions) -
         let dy = std.f64.cos(theta).to_f32()
         let row = y * w
         if dy >= 0.0 {
+            let march = atmo.prepare_row(dy)
+            let view_tr = march.total_tr
+            let dy_sun_y = dy * sun_y
             for x in 0..w {
-                let dir = v3(side * sin_yaw[x], dy, side * cos_yaw[x])
-                let (sky_col, view_tr) = atmo.scatter_sky(dir)
+                let dx = side * sy_v[x]
+                let dz = side * cy_v[x]
+                let cs = dx * sun_x + dy_sun_y + dz * sun_z
+                let sky_col = atmo.scatter_row(march, cs, lut_r, lut_g, lut_b)
                 let col = sky_col
                 let cloud_tr: f32 = 1.0
                 if has_clouds {
-                    let (cc, ct) = shade_cloud_field(clouds, dir, atmo.sun_dir, sky_col, cloud_sun_light, zenith_col, ground_lit)
+                    let (cc, ct) = shade_cloud_field(clouds, v3(dx, dy, dz), atmo.sun_dir, sky_col, cloud_sun_light, zenith_col, ground_lit)
                     col = cc
                     cloud_tr = ct
                 }
-                if options.sun_disc {
-                    let cs = dir.dot(atmo.sun_dir)
-                    if cs > cos_outer {
-                        let edge = smooth_ramp(cos_outer, cos_inner, cs)
-                        let u_disc = ui.clamp01((cs - cos_outer) / std.f32.max(1.0e-7, 1.0 - cos_outer))
-                        let limb = 0.6 + 0.4 * std.f32.sqrt(u_disc)
-                        col = col.add(view_tr.mul(edge * limb * cloud_tr * sun_disc_gain))
-                    }
+                if options.sun_disc && cs > cos_outer {
+                    let edge = smooth_ramp(cos_outer, cos_inner, cs)
+                    let u_disc = ui.clamp01((cs - cos_outer) / std.f32.max(1.0e-7, 1.0 - cos_outer))
+                    let limb = 0.6 + 0.4 * std.f32.sqrt(u_disc)
+                    col = col.add(view_tr.mul(edge * limb * cloud_tr * sun_disc_gain))
                 }
-                let final_c = sanitize_radiance(col.mul(exposure))
                 let idx = row + x
-                out.r[idx] = final_c.x
-                out.g[idx] = final_c.y
-                out.b[idx] = final_c.z
-                out.a[idx] = 1.0
+                out_r[idx] = sanitize_channel(col.x * exposure)
+                out_g[idx] = sanitize_channel(col.y * exposure)
+                out_b[idx] = sanitize_channel(col.z * exposure)
+                out_a[idx] = 1.0
             }
         } else {
             let haze = std.f32.exp(dy * 10.0)
             for x in 0..w {
-                let hc = v3(horiz_r[x], horiz_g[x], horiz_b[x])
+                let hc = v3(hr_v[x], hg_v[x], hb_v[x])
                 let col = V3.lerp(ground_lit, hc, haze)
-                let final_c = sanitize_radiance(col.mul(exposure))
                 let idx = row + x
-                out.r[idx] = final_c.x
-                out.g[idx] = final_c.y
-                out.b[idx] = final_c.z
-                out.a[idx] = 1.0
+                out_r[idx] = sanitize_channel(col.x * exposure)
+                out_g[idx] = sanitize_channel(col.y * exposure)
+                out_b[idx] = sanitize_channel(col.z * exposure)
+                out_a[idx] = 1.0
             }
         }
     }
