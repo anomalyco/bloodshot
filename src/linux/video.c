@@ -28,6 +28,7 @@ extern uint64_t blood_linux_image(uint64_t, uint64_t, const uint8_t *, uint64_t,
 #endif
 #include "../gpu/color_transfer_abi.h"
 #include "../take_ipc.h"
+#include "rows.h"
 #include "video_bind_cache.h"
 #include "video_color.h"
 extern uint64_t bloodshot_canvas_4x_image(uint64_t, uint32_t,
@@ -227,7 +228,8 @@ static bool open_movie(Movie *m, const char *path, uint64_t *meta) {
   if (!m->index || !m->packet || !m->decoder || !m->frame ||
       avcodec_parameters_to_context(m->decoder, p) < 0)
     return false;
-  m->decoder->thread_count = 2;
+  unsigned cpus = bs_rows_cpus();
+  m->decoder->thread_count = (int)(cpus > 8u ? 8u : cpus);
   if (avcodec_open2(m->decoder, codec, NULL) < 0)
     return false;
   for (unsigned i = 0; i < m->input->nb_streams; i++)
@@ -404,6 +406,7 @@ static bool decode(Movie *m, unsigned i) {
     if (m->drain)
       while (avcodec_receive_frame(m->decoder, m->frame) == 0)
         av_frame_unref(m->frame);
+    m->decoder->skip_frame = AVDISCARD_DEFAULT;
     avcodec_flush_buffers(m->decoder);
     while (avcodec_receive_frame(m->decoder, m->frame) == 0)
       av_frame_unref(m->frame);
@@ -433,6 +436,7 @@ static bool decode(Movie *m, unsigned i) {
       int ret = av_read_frame(m->input, p);
       if (ret == AVERROR_EOF) {
         m->drain = true;
+        m->decoder->skip_frame = AVDISCARD_DEFAULT;
         if (avcodec_send_packet(m->decoder, NULL) < 0)
           return false;
         break;
@@ -440,8 +444,15 @@ static bool decode(Movie *m, unsigned i) {
       if (ret < 0)
         return false;
       bool take = p->stream_index == m->stream;
-      if (take)
+      if (take) {
+        // Skip disposable non-reference frames strictly before the target PTS
+        // unless reverse-scrub prefetch wants to populate the backstep ring.
+        bool keep_all = ring.owner == m->id && ring.reverse && m->reversing;
+        m->decoder->skip_frame = (!keep_all && p->pts != AV_NOPTS_VALUE && p->pts < pts)
+            ? AVDISCARD_NONREF
+            : AVDISCARD_DEFAULT;
         ret = avcodec_send_packet(m->decoder, p);
+      }
       av_packet_unref(p);
       if (ret < 0)
         return false;
