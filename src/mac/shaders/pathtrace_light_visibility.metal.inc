@@ -82,7 +82,7 @@ bool occluded(World scene, float3 origin, float3 d, float distance, float time, 
         if (null_medium_occluded(scene,shadow,2u,time)) return true;
     } else
 #endif
-    if (confirm_any_hit(test,shadow,scene,2u,time,visible_hit(test,shadow,scene,2u,time))) return true;
+    if (confirm_any_hit(test,shadow,scene,2u,time,visible_hit(test,shadow,scene,2u,time,true))) return true;
 #if SPECIALIZE
     if (has_spheres && sphere_occluded(scene.spheres,shadow,2u,time)) return true;
 #endif

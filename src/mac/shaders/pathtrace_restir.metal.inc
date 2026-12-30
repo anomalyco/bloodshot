@@ -288,7 +288,7 @@ bool gradient_visible(Pinhole scene,float3 p,float3 l,float dist,int star) {
     PinholeQuery query;
     query.assume_geometry_type(geometry_type::triangle);
     query.accept_any_intersection(!has_alpha && star<0);
-    auto hit=visible_hit(query,ray(p,l,0.f,star<0 ? before_light(dist) : INFINITY),scene,2u,.5f);
+    auto hit=visible_hit(query,ray(p,l,0.f,star<0 ? before_light(dist) : INFINITY),scene,2u,.5f,star<0);
     if (star<0) return !confirm_any_hit(query,ray(p,l,0.f,before_light(dist)),scene,2u,.5f,hit);
     if (hit.type==intersection_type::triangle &&
         tri_hit_behind(scene.objects[hit.instance_id],scene.coverage.vertices,
