@@ -196,6 +196,52 @@ priv fn fq_clamp_idx(v: i64, limit: u64) -> u64 {
 @derive(Copy)
 priv struct FqLevel { w: u64, h: u64, radius: i64, prior_bw: u64, prior_bh: u64 }
 
+@derive(Copy)
+priv struct FlickerBlock { x0: u64, y0: u64, x1: u64, y1: u64, w: u64, h: u64 }
+
+/// Exact `SAD + pen` for one candidate `(dx, dy)`, aborting after any row that already cannot beat
+/// `best_cost` (strict `<`) or tie `upper` (inclusive `<=`, preserving raster-order tie-breaking).
+@inline @budget(max_heap_allocs: 0)
+priv fn flicker_block_cost(
+    a: [f32], b: [f32], blk: FlickerBlock, dx: i64, dy: i64, pen: f64, best_cost: f64, upper: f64,
+) -> f64 {
+    let w = blk.w
+    let h = blk.h
+    let ax0 = blk.x0.to_i64() - dx
+    let ax1 = blk.x1.to_i64() - dx
+    let ay0 = blk.y0.to_i64() - dy
+    let ay1 = blk.y1.to_i64() - dy
+    let sad: f64 = 0.0
+    if ax0 >= 0 && ax1 <= w.to_i64() && ay0 >= 0 && ay1 <= h.to_i64() {
+        let ax_base = ax0.to_u64()
+        let ay_base = ay0.to_u64()
+        let bw = blk.x1 - blk.x0
+        let bh = blk.y1 - blk.y0
+        for ry in 0..bh {
+            let br = (blk.y0 + ry) * w + blk.x0
+            let ar = (ay_base + ry) * w + ax_base
+            for rx in 0..bw {
+                sad += (b[br + rx] - a[ar + rx]).to_f64().abs()
+            }
+            let partial = sad + pen
+            if partial >= best_cost || partial > upper { return partial }
+        }
+        return sad + pen
+    }
+    for y in blk.y0..blk.y1 {
+        let ay = fq_clamp_idx(y.to_i64() - dy, h)
+        let br = y * w
+        let ar = ay * w
+        for x in blk.x0..blk.x1 {
+            let ax = fq_clamp_idx(x.to_i64() - dx, w)
+            sad += (b[br + x] - a[ar + ax]).to_f64().abs()
+        }
+        let partial = sad + pen
+        if partial >= best_cost || partial > upper { return partial }
+    }
+    sad + pen
+}
+
 priv fn fq_match_level(a: [f32], b: [f32], lvl: FqLevel, prior_xy: [i32]) -> (Vec<i32>, u64, u64) {
     let w = lvl.w
     let h = lvl.h
@@ -206,6 +252,7 @@ priv fn fq_match_level(a: [f32], b: [f32], lvl: FqLevel, prior_xy: [i32]) -> (Ve
     let bh = (h + FQ_BLOCK - 1) / FQ_BLOCK
     let flow: Vec<i32> = Vec.filled(bw * bh * 2, 0i32)
     let has_prior = prior_bw > 0 && prior_bh > 0 && prior_xy.len() == prior_bw * prior_bh * 2
+    let span = (2 * radius + 1).to_u64()
 
     for by in 0..bh {
         let y0 = by * FQ_BLOCK
@@ -222,29 +269,45 @@ priv fn fq_match_level(a: [f32], b: [f32], lvl: FqLevel, prior_xy: [i32]) -> (Ve
                 px0 = prior_xy[po].to_i64() * 2
                 py0 = prior_xy[po + 1].to_i64() * 2
             }
-            let best_cost = std.f64.INFINITY
+            let blk = FlickerBlock { x0, y0, x1, y1, w, h }
+            let inf = std.f64.INFINITY
+            // Seed a tight pruning bound from (0, 0) and the prior while keeping raster tie-breaking.
+            let has_zero = px0 >= -radius && px0 <= radius && py0 >= -radius && py0 <= radius
+            let zero_cost = inf
+            let upper = inf
+            if has_zero {
+                zero_cost = flicker_block_cost(a, b, blk, 0, 0, 0.0, inf, inf)
+                // Every nonzero (dx, dy) has pen > 0, so cost 0 at (0, 0) is uniquely optimal.
+                if zero_cost == 0.0 { continue }
+                upper = zero_cost
+            }
+            let has_center = px0 != 0 || py0 != 0
+            let center_cost = inf
+            if has_center {
+                let cpen = 1.0e-5 * (px0.to_f64().abs() + py0.to_f64().abs())
+                if cpen <= upper {
+                    center_cost = flicker_block_cost(a, b, blk, px0, py0, cpen, inf, upper)
+                    if center_cost < upper { upper = center_cost }
+                }
+            }
+            let best_cost = inf
             let best_dx = px0
             let best_dy = py0
-            let span = (2 * radius + 1).to_u64()
             for oy in 0..span {
-                let ddy = oy.to_i64() - radius
-                let dy = py0 + ddy
+                let dy = py0 + (oy.to_i64() - radius)
+                let dy_abs = dy.to_f64().abs()
                 for ox in 0..span {
-                    let ddx = ox.to_i64() - radius
-                    let dx = px0 + ddx
-                    let sad: f64 = 0.0
-                    for y in y0..y1 {
-                        let ay = fq_clamp_idx(y.to_i64() - dy, h)
-                        let br = y * w
-                        let ar = ay * w
-                        for x in x0..x1 {
-                            let ax = fq_clamp_idx(x.to_i64() - dx, w)
-                            sad += (b[br + x] - a[ar + ax]).to_f64().abs()
-                        }
+                    let dx = px0 + (ox.to_i64() - radius)
+                    let cost = if dx == 0 && dy == 0 {
+                        zero_cost
+                    } else if has_center && dx == px0 && dy == py0 {
+                        center_cost
+                    } else {
+                        // Tiny deterministic preference for smaller motion in flat/ambiguous blocks.
+                        let pen = 1.0e-5 * (dx.to_f64().abs() + dy_abs)
+                        if pen >= best_cost || pen > upper { continue }
+                        flicker_block_cost(a, b, blk, dx, dy, pen, best_cost, upper)
                     }
-                    // Tiny deterministic preference for smaller motion in flat/ambiguous blocks.
-                    let pen = 1.0e-5 * (dx.to_f64().abs() + dy.to_f64().abs())
-                    let cost = sad + pen
                     if cost < best_cost {
                         best_cost = cost
                         best_dx = dx
@@ -260,8 +323,8 @@ priv fn fq_match_level(a: [f32], b: [f32], lvl: FqLevel, prior_xy: [i32]) -> (Ve
     (flow, bw, bh)
 }
 
-/// Deterministic 3-level coarse-to-fine block-matching flow returning per-pixel `(dx, dy)` floats.
-priv fn fq_estimate_flow(a0: [f32], b0: [f32], w0: u64, h0: u64) -> Vec<f32> {
+/// Deterministic 3-level coarse-to-fine block-matching flow returning `(flow_xy, blocks_w)` per `8x8` block.
+priv fn fq_estimate_flow(a0: [f32], b0: [f32], w0: u64, h0: u64) -> (Vec<i32>, u64) {
     let (a1, w1, h1) = fq_downsample2(a0, w0, h0)
     let (b1, _, _) = fq_downsample2(b0, w0, h0)
     let (a2, w2, h2) = fq_downsample2(a1.view_of(), w1, h1)
@@ -273,21 +336,10 @@ priv fn fq_estimate_flow(a0: [f32], b0: [f32], w0: u64, h0: u64) -> Vec<f32> {
     let (f1, bw1, bh1) = fq_match_level(a1.view_of(), b1.view_of(), l1, f2.view_of())
     let l0 = FqLevel { w: w0, h: h0, radius: 2, prior_bw: bw1, prior_bh: bh1 }
     let (f0, bw0, _) = fq_match_level(a0, b0, l0, f1.view_of())
-
-    let out: Vec<f32> = Vec.with_capacity(w0 * h0 * 2)
-    for y in 0..h0 {
-        let by = y / FQ_BLOCK
-        for x in 0..w0 {
-            let bx = x / FQ_BLOCK
-            let fo = (by * bw0 + bx) * 2
-            out.push(f0[fo].to_f32())
-            out.push(f0[fo + 1].to_f32())
-        }
-    }
-    out
+    (f0, bw0)
 }
 
-@budget(max_heap_allocs: 0)
+@inline @budget(max_heap_allocs: 0)
 priv fn fq_sample_bilinear(img: [f32], w: u64, h: u64, x: f64, y: f64) -> f32 {
     let max_x = (w - 1).to_f64()
     let max_y = (h - 1).to_f64()
@@ -359,14 +411,32 @@ priv fn check_flicker_pair(
         }
     }
     if !used_ext {
-        let est = fq_estimate_flow(ay.view_of(), by.view_of(), wu, hu)
+        let (flow, bw0) = fq_estimate_flow(ay.view_of(), by.view_of(), wu, hu)
         for y in 0..hu {
-            for x in 0..wu {
-                let i = y * wu + x
-                let dx = est[i * 2].to_f64()
-                let dy = est[i * 2 + 1].to_f64()
-                let pred = fq_sample_bilinear(ay.view_of(), wu, hu, x.to_f64() - dx, y.to_f64() - dy)
-                comp.push(by[i] - pred)
+            let row = y * wu
+            let by_row = (y / FQ_BLOCK) * bw0
+            let yi = y.to_i64()
+            for bx in 0..bw0 {
+                let x0 = bx * FQ_BLOCK
+                let x1 = if x0 + FQ_BLOCK < wu { x0 + FQ_BLOCK } else { wu }
+                let fo = (by_row + bx) * 2
+                let dx = flow[fo].to_i64()
+                let dy = flow[fo + 1].to_i64()
+                let ay_row = fq_clamp_idx(yi - dy, hu) * wu
+                let ax0 = x0.to_i64() - dx
+                let ax1 = x1.to_i64() - dx
+                if ax0 >= 0 && ax1 <= wu.to_i64() {
+                    let ar = ay_row + ax0.to_u64()
+                    let br = row + x0
+                    for rx in 0..(x1 - x0) {
+                        comp.push(by[br + rx] - ay[ar + rx])
+                    }
+                } else {
+                    for x in x0..x1 {
+                        let ax = fq_clamp_idx(x.to_i64() - dx, wu)
+                        comp.push(by[row + x] - ay[ay_row + ax])
+                    }
+                }
             }
         }
     }

@@ -90,6 +90,62 @@ priv fn df_lin_to_srgb_u8(v: f64) -> u8 {
     std.f64.floor(std.num.clamp<f64>(s * 255.0 + 0.5, 0.0, 255.0)).to_u8()
 }
 
+priv const SRGB_HINT_BINS: u64 = 4096
+priv const SRGB_THRESH_GUARD: f64 = 1.0e-10
+
+/// Exact linear -> sRGB `u8` lookup using 255 midpoint thresholds and a 4096-bin hint table.
+/// Values inside `SRGB_THRESH_GUARD` of a midpoint fall back to `df_lin_to_srgb_u8` for exact rounding.
+priv struct DeflickerSrgbTable { thresholds: Vec<f64>, hint: Vec<u8> }
+
+priv fn deflicker_srgb_table() -> DeflickerSrgbTable {
+    let thresholds: Vec<f64> = Vec.with_capacity(255)
+    for k in 0..255u64 {
+        thresholds.push(bloodshot.color.Transfer.Srgb.decode((k.to_f64() + 0.5) / 255.0))
+    }
+    let hint: Vec<u8> = Vec.with_capacity(SRGB_HINT_BINS)
+    let k: u64 = 0
+    let inv_bins = 1.0 / SRGB_HINT_BINS.to_f64()
+    for b in 0..SRGB_HINT_BINS {
+        let lo = b.to_f64() * inv_bins
+        while k < 255 && lo > thresholds[k] + SRGB_THRESH_GUARD { k += 1 }
+        hint.push(k.to_u8())
+    }
+    DeflickerSrgbTable { thresholds: move thresholds, hint: move hint }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn deflicker_encode_u8(v: f64, tbl: DeflickerSrgbTable) -> u8 {
+    if !std.f64.is_finite(v) || v <= 0.0 { return 0u8 }
+    if v >= 1.0 { return 255u8 }
+    let bin = (v * 4096.0).to_u64()
+    let k = tbl.hint[bin].to_u64()
+    while k < 255 && v > tbl.thresholds[k] + SRGB_THRESH_GUARD { k += 1 }
+    if k < 255 && v >= tbl.thresholds[k] - SRGB_THRESH_GUARD {
+        return df_lin_to_srgb_u8(v)
+    }
+    k.to_u8()
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn deflicker_axis(coord: f64, len: u64) -> (u64, u64, f64) {
+    let max_c = (len - 1).to_f64()
+    let c = if coord <= 0.0 { 0.0 } else if coord >= max_c { max_c } else { coord }
+    let i0 = std.f64.floor(c).to_u64()
+    let i1 = if i0 + 1 < len { i0 + 1 } else { i0 }
+    (i0, i1, c - i0.to_f64())
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn deflicker_lerp_plane(img: [f32], r0: u64, r1: u64, x0: u64, x1: u64, fx: f64, fy: f64) -> f64 {
+    let v00 = img[r0 + x0].to_f64()
+    let v10 = img[r0 + x1].to_f64()
+    let v01 = img[r1 + x0].to_f64()
+    let v11 = img[r1 + x1].to_f64()
+    let top = v00 + (v10 - v00) * fx
+    let bot = v01 + (v11 - v01) * fx
+    (top + (bot - top) * fy).to_f32().to_f64()
+}
+
 @inline @budget(max_heap_allocs: 0)
 priv fn df_rgba_byte_len(width: u32, height: u32) -> Option<u64> {
     let wu = width.to_u64()
@@ -544,8 +600,29 @@ priv fn deflicker_window_rgba8(
     let g = se.grid
     let inv_s = 1.0 / g.scale.to_f64()
     let wu = q.width.to_u64()
+    let enc = deflicker_srgb_table()
+    let cur_r = cur_env.r.view_of()
+    let cur_g = cur_env.g.view_of()
+    let cur_b = cur_env.b.view_of()
+    let sm_r = se.r.view_of()
+    let sm_g = se.g.view_of()
+    let sm_b = se.b.view_of()
+    let roi_w = cs.x1 - cs.x0
+    let ux0: Vec<u64> = Vec.with_capacity(if has_smooth { roi_w } else { 0 })
+    let ux1: Vec<u64> = Vec.with_capacity(if has_smooth { roi_w } else { 0 })
+    let ufx: Vec<f64> = Vec.with_capacity(if has_smooth { roi_w } else { 0 })
+    if has_smooth {
+        for x in cs.x0..cs.x1 {
+            let (i0, i1, fx) = deflicker_axis(((x - g.px0).to_f64() + 0.5) * inv_s - 0.5, g.dw)
+            ux0.push(i0); ux1.push(i1); ufx.push(fx)
+        }
+    }
     for y in cs.y0..cs.y1 {
         let row = y * wu
+        let (r0, r1, fy) = if has_smooth {
+            let (j0, j1, f) = deflicker_axis(((y - g.py0).to_f64() + 0.5) * inv_s - 0.5, g.dh)
+            (j0 * g.dw, j1 * g.dw, f)
+        } else { (0u64, 0u64, 0.0f64) }
         for x in cs.x0..cs.x1 {
             let fw = df_feather_weight(x, y, cs)
             let ws = fw * cs.strength
@@ -556,14 +633,14 @@ priv fn deflicker_window_rgba8(
             let vg = lut[cur_rgba[off + 1].to_u64()].to_f64()
             let vb = lut[cur_rgba[off + 2].to_u64()].to_f64()
             if has_smooth && ws > 0.0 {
-                let u = ((x - g.px0).to_f64() + 0.5) * inv_s - 0.5
-                let v = ((y - g.py0).to_f64() + 0.5) * inv_s - 0.5
-                let cr = fq_sample_bilinear(cur_env.r.view_of(), g.dw, g.dh, u, v).to_f64()
-                let cg = fq_sample_bilinear(cur_env.g.view_of(), g.dw, g.dh, u, v).to_f64()
-                let cb = fq_sample_bilinear(cur_env.b.view_of(), g.dw, g.dh, u, v).to_f64()
-                let sr = fq_sample_bilinear(se.r.view_of(), g.dw, g.dh, u, v).to_f64()
-                let sg = fq_sample_bilinear(se.g.view_of(), g.dw, g.dh, u, v).to_f64()
-                let sb = fq_sample_bilinear(se.b.view_of(), g.dw, g.dh, u, v).to_f64()
+                let xi = x - cs.x0
+                let x0 = ux0[xi]; let x1 = ux1[xi]; let fx = ufx[xi]
+                let cr = deflicker_lerp_plane(cur_r, r0, r1, x0, x1, fx, fy)
+                let cg = deflicker_lerp_plane(cur_g, r0, r1, x0, x1, fx, fy)
+                let cb = deflicker_lerp_plane(cur_b, r0, r1, x0, x1, fx, fy)
+                let sr = deflicker_lerp_plane(sm_r, r0, r1, x0, x1, fx, fy)
+                let sg = deflicker_lerp_plane(sm_g, r0, r1, x0, x1, fx, fy)
+                let sb = deflicker_lerp_plane(sm_b, r0, r1, x0, x1, fx, fy)
                 vr = df_apply_gain(vr, cr, sr, ws, cs)
                 vg = df_apply_gain(vg, cg, sg, ws, cs)
                 vb = df_apply_gain(vb, cb, sb, ws, cs)
@@ -581,9 +658,9 @@ priv fn deflicker_window_rgba8(
                 vg += (ag - vg) * wb
                 vb += (ab - vb) * wb
             }
-            out[off] = df_lin_to_srgb_u8(vr)
-            out[off + 1] = df_lin_to_srgb_u8(vg)
-            out[off + 2] = df_lin_to_srgb_u8(vb)
+            out[off] = deflicker_encode_u8(vr, enc)
+            out[off + 1] = deflicker_encode_u8(vg, enc)
+            out[off + 2] = deflicker_encode_u8(vb, enc)
         }
     }
     out
