@@ -12,7 +12,7 @@ struct SkinPoint { float3 p, n, facet; };
 bool tissue_hit(World scene, device const Object &o, device const Vertex *mesh,
                 device const uint *ix, device const MapBank &bank,uint id,
                 float3 start,float3 axis,float distance,float time,float pitch,
-                float side,thread SkinPoint &out) {
+                float side,float metal_u,thread SkinPoint &out) {
 #if SPECIALIZE
     if (has_spheres && sphere_is_hit(scene.spheres, id)) {
         SphereQueryHit sh = sphere_query_closest(scene.spheres, ray(start, -axis, 0.f, distance), 2u, distance, time);
@@ -35,7 +35,8 @@ bool tissue_hit(World scene, device const Object &o, device const Vertex *mesh,
     float3 n=f.n;
     device const MatExt *ext=(has_mat_ext && o.finish.w==0) ? mat_ext_lookup(bank,o.label.x) : nullptr;
     bool hasSssMask=has_mat_ext && ext && (ext->present_bits & kExtSubsurface);
-    if (has_maps && (any(o.maps.yz>0) || hasSssMask)) {
+    bool hasMetalMap=o.emit.w>0.f && (o.pbr.x>0.f || o.pbr.z>0.f);
+    if (has_maps && (any(o.maps.yz>0) || hasSssMask || hasMetalMap)) {
         float3x3 basis=object_basis(o,time);
         float2 uv=f.a.uv+(f.b.uv-f.a.uv)*b.x+(f.c.uv-f.a.uv)*b.y;
         MapUV tex=map_uv(f.a,f.b,f.c,basis,uv,o.maps.w,-axis,cone_footprint(-axis,pitch));
@@ -47,6 +48,15 @@ bool tissue_hit(World scene, device const Object &o, device const Vertex *mesh,
             float invScale=1.f/max(max(length(basis[0]),length(basis[1])),max(length(basis[2]),1e-6f));
             if (mask_sample1(bank,ext->subsurface,MaskCoord{tex,lp,ln,pitch*invScale,o.maps.w})<.5f) return false;
         } else if (o.maps.z>0 && image_map(bank,o.maps.z,tex,false).g<.5f) return false;
+        // Gate remote exits by the OpenPBR dielectric fraction (1 - metallic);
+        // rejected probes fall back to local reflection at the entry point so
+        // partial-metal surfaces stay energy-conserving and conductors never bleed.
+        if (hasMetalMap) {
+            float metal=o.emit.w;
+            if (o.pbr.x>0.f) metal*=image_map(bank,o.pbr.x,tex,false).b;
+            if (o.pbr.z>0.f) metal*=image_map(bank,o.pbr.z,tex,false).r;
+            if (metal>=1.f || (metal>0.f && metal_u<metal)) return false;
+        }
         // Diffuse the irradiance caught by the relief here, not a smooth
         // sheet or the bump under the camera ray. Only the receiving cosine
         // tilts; the chord, projection Jacobian and ray offsets use facets.
@@ -250,8 +260,11 @@ SkinPoint tissue_sample(World scene, device const Object &o, device const Vertex
     // One tangent-plane chart, one orientation and a bounded slope. Project
     // only onto the same sheet. Missing mass goes back to local reflection
     // at silhouettes, masked contours and distances below ray precision.
+    bool hasMetalMap=has_maps && o.emit.w>0.f && (o.pbr.x>0.f || o.pbr.z>0.f);
+    uint metalKey=hasMetalMap ? (hash32(as_type<uint>(u.x)^0x9e3779b9u)^hash32(as_type<uint>(u.y)^0x85ebca6bu)) : 0u;
+    float metalU=hasMetalMap ? uniform01(metalKey) : 1.f;
     float radius=r, jacobian=1;
-    if (reach>minStep && tissue_hit(scene,o,mesh,ix,bank,id,start,axis,2*reach,time,surf.footprint,1,at)) {
+    if (reach>minStep && tissue_hit(scene,o,mesh,ix,bank,id,start,axis,2*reach,time,surf.footprint,1,metalU,at)) {
         radius=max(r,length(at.p-p));
         // Area PDF = |N0.N1|/(2 pi r dr/du). Profile uses the 3D chord.
         jacobian=r/(radius*abs(dot(axis,at.facet)));
@@ -263,7 +276,8 @@ SkinPoint tissue_sample(World scene, device const Object &o, device const Vertex
     if (thin>.15f) {
         SkinPoint back;
         float3 inside=ray_origin(at.p,-at.facet);
-        if (tissue_hit(scene,o,mesh,ix,bank,id,inside,at.facet,12*max(mm,peak(d)),time,surf.footprint,-1,back)) {
+        float backU=hasMetalMap ? uniform01(metalKey^0xc2b2ae35u) : 1.f;
+        if (tissue_hit(scene,o,mesh,ix,bank,id,inside,at.facet,12*max(mm,peak(d)),time,surf.footprint,-1,backU,back)) {
             float thickness=length(back.p-at.p);
             float3 transmission=.5f*thin*exp(-thickness/(3*d));
             float probability=peak(transmission);

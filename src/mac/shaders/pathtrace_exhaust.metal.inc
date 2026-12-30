@@ -56,9 +56,12 @@ inline float4 ae_incident(constant FireBox &s,constant AetherUni &au,device cons
         float3 d=v*rsqrt(d2);
         float mu=dot(-d,o.z.xyz);
         float g=sun ? 2/(1+o.cone.x) : point ? 1/(d2+o.cone.z) : o.nx.w*abs(mu)/d2;
-        if ((point && o.cone.y>=0) || o.finish.w==5) g*=smoothstep(o.cone.y,o.cone.x,mu);
-        if (point && o.lamp.y>0) g*=point_ies_gain(o,-d,bank);
-        if (o.finish.w==2 && o.cone.x>0 && mu<0) continue;
+        if (o.finish.w==5) g=mu>0 ? (o.nx.w*mu/d2)*spot_beam_gain(o,-d,bank) : 0;
+        else if (point && o.cone.y>=0) g*=smoothstep(o.cone.y,o.cone.x,mu);
+        if (point && o.lamp.y>0 && g>0) g*=point_ies_gain(o,-d,bank);
+        // Mean of the separable cos^2(pi*u)*cos^2(pi*v) window over [-0.5, 0.5]^2.
+        if (o.finish.w==3 || o.finish.w==7) g*=0.25f;
+        if (g<=0 || (o.finish.w==2 && o.cone.x>0 && mu<0)) continue;
         float tr=ae_direct_tr(s,au,obj,density,shape,p,d,sun ? INFINITY : sqrt(d2));
         ae_add_beam(o.emit.rgb*(o.lamp.x*g*tr),d,E,M);
     }

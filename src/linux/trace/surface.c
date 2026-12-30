@@ -520,7 +520,7 @@ float pt_sheer_hit_tau(const World *w,Hit h,uint32_t sheer,V dir,float time,V *g
 // blockers. The two surface points share pigment, but not light or relief.
 typedef struct { V p,n,g; } SkinPoint;
 static bool receiver(const World *w,unsigned id,V start,V axis,float reach,float time,
-                     float width,float side,SkinPoint *out) {
+                     float width,float side,float metal_u,SkinPoint *out) {
   Ray ray={start,-axis};
   Hit h=pt_hit(w,ray,time,NearestShadow,0,reach);
   if (h.id!=id) return false;
@@ -540,7 +540,8 @@ static bool receiver(const World *w,unsigned id,V start,V axis,float reach,float
   V g=dot(n,t.g)>0 ? t.g : -t.g;
   const BsMatExt *ext=m->finish.w==0 ? o->ext : NULL;
   bool has_sss_mask=ext && (ext->present_bits&(1u<<BS_MAT_EXT_SUBSURFACE));
-  if (m->maps.y || m->maps.z || has_sss_mask) {
+  bool has_metal_map=m->emit.w>0.f && (m->pbr.x || m->pbr.z);
+  if (m->maps.y || m->maps.z || has_sss_mask || has_metal_map) {
     V2 st=t.st+h.u*t.u+h.v*t.v;
     UV uv=footprint(st,t.u,t.v,t.edge,t.other,-axis,m->maps.w,width,basis(-axis));
     if (has_sss_mask) {
@@ -552,6 +553,14 @@ static bool receiver(const World *w,unsigned id,V start,V axis,float reach,float
       PtMaskCoord mc={uv.xy,uv.dx,uv.dy,lp,ln,width*inv_s,m->maps.w};
       if (pt_mask_sample1(w->maps,ext->slots[BS_MAT_EXT_SUBSURFACE],mc)<.5f) return false;
     } else if (m->maps.z && read_map(w,m->maps.z,false,uv).y<.5f) return false;
+    // Gate remote exits by the OpenPBR dielectric fraction (1 - metallic);
+    // rejected probes fall back to local reflection at the entry point.
+    if (has_metal_map) {
+      float metal=m->emit.w;
+      if (m->pbr.x) metal*=read_map(w,m->pbr.x,false,uv).z;
+      if (m->pbr.z) metal*=read_map(w,m->pbr.z,false,uv).x;
+      if (metal>=1.f || (metal>0.f && metal_u<metal)) return false;
+    }
     if (m->maps.y) {
       Axes b=tangent(n,t.tx,t.ty);
       V q=2*read_map(w,m->maps.y,false,uv)-1;
@@ -626,7 +635,9 @@ V pt_diffuse(const World *w,unsigned id,float time,float width,Net n,unsigned ke
   SkinPoint at={p,l->m->maps.y ? s->frame.z : s->level,axis};
   float reach=.44f*r,dist=r,jac=1;
   V start=p+mul(basis(axis),v3(xy.x,xy.y,reach));
-  if (reach>norm(offset(p,axis)-p) && receiver(w,id,start,axis,2*reach,time,width,1,&at)) {
+  bool has_metal_map=l->m->emit.w>0.f && (l->m->pbr.x || l->m->pbr.z);
+  float metal_u=has_metal_map ? uniform(salt^0x517cc1b7u) : 1.f;
+  if (reach>norm(offset(p,axis)-p) && receiver(w,id,start,axis,2*reach,time,width,1,metal_u,&at)) {
     dist=hi(r,norm(at.p-p));
     jac=r/(dist*fabsf(dot(axis,at.g)));
   }
@@ -635,7 +646,8 @@ V pt_diffuse(const World *w,unsigned id,float time,float width,Net n,unsigned ke
   if (s->tissue.y>.15f) {
     SkinPoint back;
     V inside=offset(at.p,-at.g);
-    if (receiver(w,id,inside,at.g,12*hi(mm,peak(d)),time,width,-1,&back)) {
+    float back_u=has_metal_map ? uniform(salt^0x27d4eb2fu) : 1.f;
+    if (receiver(w,id,inside,at.g,12*hi(mm,peak(d)),time,width,-1,back_u,&back)) {
       V share=.5f*s->tissue.y*exp3(-norm(at.p-back.p)/(3*d));
       float chance=peak(share);
       if (uniform(salt^0x4da7bdbbu)<chance) {
