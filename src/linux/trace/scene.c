@@ -24,14 +24,17 @@ static bool paint_valid(const float *paint,uint32_t n) {
   }
   return true;
 }
-static _Thread_local uint64_t bvh_built, bvh_reused;
 #ifndef _WIN32
+static _Thread_local uint64_t bvh_built, bvh_reused;
+static inline void bvh_stat_add(uint64_t b, uint64_t r) { bvh_built += b; bvh_reused += r; }
 uint64_t bloodshot_trace_bvh_stats(uint64_t *out, uint64_t len) {
   if (!out || len < 2) return 0;
   out[0] = bvh_built;
   out[1] = bvh_reused;
   return 1;
 }
+#else
+static inline void bvh_stat_add(uint64_t b, uint64_t r) { (void)b; (void)r; }
 #endif
 static void clear(Bank *b) {
   if (b->meshes)
@@ -210,7 +213,7 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
       b->meshes[last]=m;
       memcpy(b->vertices+cut,tail,4*(nv-cut));
       b->version++;
-      bvh_built++;
+      bvh_stat_add(1, 0);
       return NULL;
     }
   }
@@ -282,8 +285,7 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
     }
     free(donor);
   }
-  bvh_built+=built_now;
-  bvh_reused+=reused_now;
+  bvh_stat_add(built_now, reused_now);
   clear(b);
   *b=next;
   return NULL;
