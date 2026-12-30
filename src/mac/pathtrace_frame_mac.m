@@ -112,7 +112,9 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
     frame->deforming = false;
     frame->hasGroom = false;
     frame->groomStaticToken = 0;
-    bool pyro=false,leaf=false;
+    const BsMeshMeta *metas = bank.meshMeta.bytes;
+    const NSUInteger metaCount = bank.meshMeta.length / sizeof(BsMeshMeta);
+    bool pyro=false,leaf=false,hasTwoPose=false;
     NSUInteger pockets=0, solids=0;
     frame->localLight=(simd_float4){0};
     frame->extra.fog0=(simd_float4){0};
@@ -138,8 +140,11 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
             continue;
         }
         if (q[BS_DRAW_KIND_SLOT]!=BS_DRAW_FOG && q[BS_DRAW_MESH_SLOT]>=0 && q[BS_DRAW_MESH_SLOT]<meshCount &&
-            !bs_trace_is_field(q[BS_DRAW_KIND_SLOT], q[BS_DRAW_CTL_OFFSET+7]) && (s[4*(NSUInteger)q[BS_DRAW_MESH_SLOT]+1]&BsTwoPoses))
-            frame->deforming = true;
+            !bs_trace_is_field(q[BS_DRAW_KIND_SLOT], q[BS_DRAW_CTL_OFFSET+7]) && (s[4*(NSUInteger)q[BS_DRAW_MESH_SLOT]+1]&BsTwoPoses)) {
+            const NSUInteger mm = (NSUInteger)q[BS_DRAW_MESH_SLOT];
+            hasTwoPose = true;
+            if (mm >= metaCount || !metas[mm].staticPair) frame->deforming = true;
+        }
         if (q[BS_DRAW_KIND_SLOT]!=BS_DRAW_FOG && q[BS_DRAW_MESH_SLOT]>=0 && q[BS_DRAW_MESH_SLOT]<meshCount && (s[4*(NSUInteger)q[BS_DRAW_MESH_SLOT]+1]&BsGroom)) {
             if (q[BS_DRAW_KIND_SLOT]!=BS_DRAW_INSTANCE || q[BsCloseOffset+3]!=0)
                 return error(err,cap,"Scene3D groom requires a non-burning surface");
@@ -190,7 +195,7 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
     NSUInteger firstMist=count-pockets, nextMist=firstMist;
     frame->localLight.zw=simd_make_float2((float)firstMist,(float)pockets);
     frame->deforming |= pyro && leaf;
-    if (frame->deforming && (p[BS_CAM_HISTORY_COUNT] || p[BS_CAM_DI_CANDIDATES]))
+    if ((frame->deforming || hasTwoPose) && (p[BS_CAM_HISTORY_COUNT] || p[BS_CAM_DI_CANDIDATES]))
         return error(err,cap,"Scene3D shutter meshes need spatial paths without guide reuse");
     if (p[BS_CAM_BLADES]<0 || p[BS_CAM_BLADES]>64 || floorf(p[BS_CAM_BLADES])!=p[BS_CAM_BLADES] ||
         (p[BS_CAM_BLADES]>0 && p[BS_CAM_BLADES]<3))
@@ -346,8 +351,6 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
         }
     }
     if (!bs_maps_flush(err, cap)) return false;
-    const BsMeshMeta *metas = bank.meshMeta.bytes;
-    const NSUInteger metaCount = bank.meshMeta.length / sizeof(BsMeshMeta);
     frame->hasTies = bs_trace_has_ties(metas, metaCount, objects, count);
     if (p[BS_CAM_PHOTONS] > 0) {
         bs_photon_bounds(metas, metaCount, objects, count, moving,

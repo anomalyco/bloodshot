@@ -452,7 +452,7 @@ void bs_trace_accel_wait(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> c
 typedef struct {
     simd_float3 bmin, bmax, normal;
     float offset;
-    bool selfTies, isFlat;
+    bool selfTies, isFlat, staticPair;
 } BsMeshMeta;
 BsMeshMeta bs_trace_mesh_meta(const float *v, NSUInteger n, const uint32_t *idx, NSUInteger count, bool pair);
 bool bs_trace_has_ties(const BsMeshMeta *meta, NSUInteger meshCount, const BsObject *objects, NSUInteger count);

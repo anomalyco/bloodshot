@@ -185,19 +185,22 @@ static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUIntege
                 const NSUInteger off = s[4*m + 2], count = s[4*m + 3], words = bs_span_vertices(tag) * 8;
                 const BsPatchRec *pr = nrec ? find_patch(recs, nrec, m) : NULL;
                 const float *src = pr ? pr->data : v + firstW;
+                const bool staticPair = pair && !pr && memcmp(src, src + n * 8u, n * 32u) == 0;
+                const bool blasPair = pair && !staticPair;
                 BsDynSlot *sl = pr ? dyn_acquire(dev, m, n, count, pair, stamp) : NULL;
                 id<MTLBuffer> svb = update ? dyn_stage_copy(sl, dev, src, words * 4) : vertices;
                 const NSUInteger offset = update ? 0 : firstW * 4;
                 if (err && cap) err[0] = '\0';
                 Accel blas = !svb ? nil : pr
                     ? dyn_build_blas(cb, sl, svb, offset, n, indices, off, count, pair, v + firstW, src, i + off, indexGen, isMulti, err, cap)
-                    : bs_trace_blas(cb, svb, offset, n, indices, off, count, pair, err, cap);
+                    : bs_trace_blas(cb, svb, offset, n, indices, off, count, blasPair, err, cap);
                 if (!blas) {
                     drop_bank_and_stamp(stamp);
                     if (svb && err && cap && err[0]) return false;
                     return error(err, cap, svb ? "Scene3D BLAS build failed" : "Scene3D geometry allocation failed");
                 }
-                metaOut[m] = bs_trace_mesh_meta(src, n, i + off, count, pair);
+                metaOut[m] = bs_trace_mesh_meta(src, n, i + off, count, blasPair);
+                metaOut[m].staticPair = staticPair;
                 [list addObject:blas];
             }
             if (!bs_metal_finish(cb, "Scene3D geometry", err, cap)) { drop_bank_and_stamp(stamp); return false; }
@@ -279,13 +282,17 @@ static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUIntege
         if (map[m] == UINT32_MAX) continue;
         const BsPatchRec *pr = nrec ? find_patch(recs, nrec, m) : NULL;
         curMode[m] = pr ? (isMulti ? 2u : 1u) : 0u;
+        const float *src = vbPtr + first * 8;
+        const bool staticPair = pair && !pr && memcmp(src, src + n * 8u, n * 32u) == 0;
+        const bool blasPair = pair && !staticPair;
         BsDynSlot *sl = pr ? dyn_acquire(dev, m, n, count, pair, stamp) : NULL;
         if (err && cap) err[0] = '\0';
         Accel blas = pr ? dyn_build_blas(cb, sl, vb, first * 32, n, ib, off, count, pair,
                                          v + first * 8, pr->data, i + off, buildIdxGen, isMulti, err, cap)
-                        : bs_trace_blas(cb, vb, first * 32, n, ib, off, count, pair, err, cap);
+                        : bs_trace_blas(cb, vb, first * 32, n, ib, off, count, blasPair, err, cap);
         if (!blas) { drop_bank_and_stamp(stamp); return (err && cap && err[0]) ? false : error(err, cap, "Scene3D BLAS build failed"); }
-        metaOut[m] = bs_trace_mesh_meta(vbPtr + first * 8, n, i + off, count, pair);
+        metaOut[m] = bs_trace_mesh_meta(src, n, i + off, count, blasPair);
+        metaOut[m].staticPair = staticPair;
         [list addObject:blas];
     }
     if (!bs_metal_finish(cb, "Scene3D geometry", err, cap)) { drop_bank_and_stamp(stamp); return false; }
