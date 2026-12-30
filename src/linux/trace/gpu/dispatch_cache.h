@@ -9,7 +9,8 @@ enum { MapsOn=1, GlossOn=2, GlassOn=4, DetailOn=8, CoatOn=16, AirOn=32, DiOn=64,
        TriOn=65536, SpecAaOn=131072, AlphaOn=262144, DispersionOn=524288,
        HoldoutOn=1048576, EnvLinearOn=2097152, PrioOn=4194304,
        Paged=8388608, FireOn=16777216, MediaOn=33554432, MediumOn=67108864,
-       MedAnalyticOn=134217728, MedTlasOn=268435456, MedLitOn=536870912, Cache=12 };
+       MedAnalyticOn=134217728, MedTlasOn=268435456, MedLitOn=536870912,
+       MatteOn=1073741824, Cache=12 };
 typedef struct {
   uint64_t used;
   unsigned key;
@@ -160,6 +161,7 @@ static unsigned capability(const Exposure *e) {
   // Keep DispersionOn exact even for Generic: it disables autoClearShadow().
   if (e->control&Generic) key|=(Paged-1u)&~(unsigned)DispersionOn;
   if (e->media) key|=MediaOn;
+  if (e->matte) key|=MatteOn;
   if (w->mediums) {
     key|=MediumOn;
     if (w->med_analytic) key|=MedAnalyticOn;
@@ -194,6 +196,7 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
   if (!p->path || (seed && !p->seed) || (bake && !p->bake)) {
     const char *thermal=key&FireOn ? hearth : "const hasFire=false;fn sampleVolume(p:vec3f)->vec4f {return vec4f(0); }\n";
     const char *media_hdr=key&MediaOn ? "const hasMedia=true;\n" : "const hasMedia=false;\n";
+    const char *matte_hdr=key&MatteOn ? "const hasMatte=true;\n" : "const hasMatte=false;\n";
     const char *header=key&Paged ? pages : tables;
     const char *med=key&MediumOn ? medium_wgsl : medium_stub;
     size_t medlen=(key&MediumOn ? sizeof medium_wgsl : sizeof medium_stub);
@@ -208,8 +211,8 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
       if (mc<0 || (size_t)mc>=sizeof med_cfg) return NULL;
       mclen=(size_t)mc;
     }
-    size_t tlen=strlen(thermal),mlen=strlen(media_hdr),hlen=strlen(header);
-    char *source=malloc(1024+tlen+mlen+mclen+hlen+(sizeof kernels-1u)+medlen);
+    size_t tlen=strlen(thermal),mlen=strlen(media_hdr),mtlen=strlen(matte_hdr),hlen=strlen(header);
+    char *source=malloc(1024+tlen+mlen+mtlen+mclen+hlen+(sizeof kernels-1u)+medlen);
     if (!source) return NULL;
     int n=0;
     for (unsigned i=0;i<sizeof wgsl_flags/sizeof wgsl_flags[0];i++) {
@@ -222,6 +225,8 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
     pos+=tlen;
     memcpy(source+pos,media_hdr,mlen);
     pos+=mlen;
+    memcpy(source+pos,matte_hdr,mtlen);
+    pos+=mtlen;
     if (mclen) { memcpy(source+pos,med_cfg,mclen); pos+=mclen; }
     memcpy(source+pos,header,hlen);
     pos+=hlen;

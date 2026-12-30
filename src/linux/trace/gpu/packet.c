@@ -132,7 +132,7 @@ static bool mat_ext_unsupported(const BsMatExt *ext,bool visible,bool has_med) {
   // pt_mediums_attach clears mask on optically inactive ior==1 null-medium boxes;
   // active Medium3D runs on wgpu when w->mediums is attached. Guard any
   // still-visible medium_id without an attached Medium3D table defensively.
-  return ext && (ext->present_bits || ext->matte_group ||
+  return ext && (ext->present_bits ||
                  (ext->weather_flags&~(uint32_t)BS_WEATHER_TRIPLANAR) ||
                  (!has_med && visible && ext->medium_id) ||
                  ext->weave_warp || ext->weft_finish || ext->weft_anisotropy!=0.f ||
@@ -147,17 +147,10 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   const World *w=e->world;
   const Bank *bank=w->bank;
   if (w->spheres) return "Scene3D SphereCloud3D is unsupported on wgpu";
-  if (w->reveal) return "Scene3D PassReveal3D is unsupported on wgpu";
   if (w->fog3.x>0.f || w->fog3.y>0.f || w->fog3.z>0.f ||
       w->air0.y>0.f || w->air0.z>0.f || w->air1.x>0.f || w->air1.y>0.f)
     return "Scene3D extended Fog and Air3D fields are unsupported on wgpu";
   if (e->groups) return "Scene3D light-group AOVs are unsupported on wgpu";
-  if (e->matte) {
-    // Under auto/unset, fall back to CPU so matte is written instead of skipped;
-    // explicit BLOODSHOT_TRACE=wgpu still renders other AOVs and skips matte.
-    const char *mode=getenv("BLOODSHOT_TRACE");
-    if (!mode || strcmp(mode,"wgpu")) return "Scene3D matte AOV is unsupported on wgpu";
-  }
   bool has_ext=false;
   for (unsigned j=0;j<w->count;j++) {
     if (mat_ext_unsupported(w->objects[j].ext,w->objects[j].mask!=0u,w->mediums!=NULL))
@@ -622,7 +615,8 @@ const char *pt_pack(Compute *gpu,TraceBuffers *b,const World *w,const Layout *pl
     p->ny.xyz=o->dual.y; p->ny.w=o->pmf;
     p->nz.xyz=o->dual.z; p->nz.w=o->cdf;
     uint32_t prio=(o->ext && o->m.finish.w==0.f) ? (o->ext->dielectric_priority&0xffu) : 0u;
-    p->mask=(o->mask&0xffu)|(prio<<24u);
+    uint32_t matte=(o->ext && o->m.finish.w==0.f) ? (o->ext->matte_group&3u) : 0u;
+    p->mask=(o->mask&0xffu)|(matte<<16u)|(prio<<24u);
     uint32_t count=o->canopy ? o->canopy->span.count : w->bank->meshes[o->mesh].span.count;
     p->span=count;
     p->light=j<w->light_count || j>=w->count-w->mists ? w->lights[j] : 0;
