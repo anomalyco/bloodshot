@@ -69,6 +69,77 @@ static bool looks_like_isobmff(const char *path) {
     return false;
 }
 
+static uint32_t read_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static uint64_t read_be64(const uint8_t *p) {
+    return ((uint64_t)read_be32(p) << 32) | (uint64_t)read_be32(p + 4);
+}
+
+static bool read_at(FILE *fp, uint64_t off, uint8_t *buf, size_t n) {
+    if (off > (uint64_t)INT64_MAX) return false;
+    if (fseeko(fp, (off_t)off, SEEK_SET) != 0) return false;
+    return fread(buf, 1, n, fp) == n;
+}
+
+// Scan moov/trak/mdia/hdlr for a "soun" handler so audio tracks omitted by
+// AVURLAsset (such as MP3/MP2 inside MP4 mp4a+esds) are rejected instead of
+// silently treated as video-only movies. Unrelated boxes (such as mdat) are
+// skipped by seeking.
+static bool scan_isobmff_sound(FILE *fp, uint64_t off, uint64_t end,
+                               uint32_t depth, uint32_t *budget) {
+    static const char *const want[4] = {"moov", "trak", "mdia", "hdlr"};
+    if (depth >= 4) return false;
+    while (off < end && *budget > 0) {
+        uint64_t rem = end - off;
+        if (rem < 8) return false;
+        --(*budget);
+        uint8_t hdr[16];
+        if (!read_at(fp, off, hdr, 8)) return false;
+        uint32_t size32 = read_be32(hdr);
+        uint64_t hdr_len = 8;
+        uint64_t box_size = size32;
+        if (size32 == 1) {
+            if (rem < 16 || !read_at(fp, off + 8, hdr + 8, 8)) return false;
+            hdr_len = 16;
+            box_size = read_be64(hdr + 8);
+        } else if (size32 == 0) {
+            box_size = rem;
+        }
+        if (box_size < hdr_len || box_size > rem) return false;
+        if (memcmp(hdr + 4, want[depth], 4) == 0) {
+            uint64_t body = off + hdr_len;
+            uint64_t body_len = box_size - hdr_len;
+            if (depth == 3) {
+                uint8_t handler[4];
+                if (body_len >= 12 && read_at(fp, body + 8, handler, 4) &&
+                    memcmp(handler, "soun", 4) == 0) {
+                    return true;
+                }
+            } else if (scan_isobmff_sound(fp, body, off + box_size, depth + 1, budget)) {
+                return true;
+            }
+        }
+        off += box_size;
+    }
+    return false;
+}
+
+static bool isobmff_has_sound_track(const char *path) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+    bool found = false;
+    if (fseeko(fp, 0, SEEK_END) == 0) {
+        off_t len = ftello(fp);
+        uint32_t budget = 4096;
+        if (len > 0) found = scan_isobmff_sound(fp, 0, (uint64_t)len, 0, &budget);
+    }
+    fclose(fp);
+    return found;
+}
+
 static bool time_to_ticks_exact(CMTime t, int32_t scale, int64_t *out) {
     if (!CMTIME_IS_NUMERIC(t) || t.timescale <= 0 || scale <= 0) return false;
     __int128 num = (__int128)t.value * (__int128)scale;
@@ -352,6 +423,8 @@ static bool open_streams(BsFramesMovie *m, const char *path, bool sound) {
             if (!bs_frames_start_audio_reader(m)) {
                 return bs_frames_set_error("cannot open AAC decoder");
             }
+        } else if (isobmff_has_sound_track(path)) {
+            return bs_frames_set_error("expected AAC on its sample clock; use --no-audio or bloodshot review");
         }
     }
     m->finished_audio = (m->audio == nil);
