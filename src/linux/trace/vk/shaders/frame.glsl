@@ -27,6 +27,7 @@ layout(constant_id=24) const bool hasMatte=false;
 layout(constant_id=25) const bool hasMedia=false;
 layout(constant_id=26) const bool hasRock=false;
 layout(constant_id=27) const bool hasFogAirExt=false;
+layout(constant_id=28) const bool hasGroups=false;
 
 struct Object {
     vec4 x,y,z,offset,base,emit,medium,finish,optic,detail,maps,pbr,coat,film;
@@ -71,6 +72,15 @@ layout(binding=9) uniform sampler2D atlas;
 layout(push_constant) uniform Tile { uint origin,rows,first,end; } tile;
 
 const uint none=0xffffffffu,paneImage=0xfffffffdu;
+// Per-sample light-group accumulator (mirrors PtLightGroups / pt_light_group in
+// world.h); only accessed under hasGroups so specialization drops it when off.
+vec3 sampleGroups[8];
+uint lightGroup(Object m) {
+    return (m.finish.w>=0. || m.finish.w==-3.) ? ((uint(m.offset.w)>>10u)&7u) : 0u;
+}
+void lgAdd(uint group,vec3 power) {
+    if (hasGroups) sampleGroups[group&7u]+=power;
+}
 const float pi=3.141592653589793,tau=2.*pi,far=1.e30;
 struct Ray { vec3 o,d; };
 struct Hit { float t; vec2 uv; uint id,tri; };

@@ -143,11 +143,14 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
             if (hasAir && p.inside==none)
                 p.weight*=airAttenuationWorld(r.o,r.d,hit.t,hash32(n.seed+n.index*53u+key));
             if (hasPane && cam.panes!=0u) {
+                vec3 before=result.light;
                 hit=walkPanes(hit,r,time,n,depth,p.spread,p.mask,p.weight,result.light,pdf,
                               p.inside==none,depth==0u ? 0. : walked,opacity,result.vol);
+                if (hasGroups) lgAdd(0u,result.light-before);
             } else if (hasMist && cam.mists!=0u && p.inside==none && (depth==0u || (depth==1u && pdf==0.))) {
                 vec3 before=result.light;
                 applyMist(r,hit.t,n,0u,depth==0u ? 0. : walked,opacity,p.weight,result.light);
+                if (hasGroups) lgAdd(0u,result.light-before);
                 if (hasMedia && depth==0u && p.mask==1u) result.vol+=result.light-before;
             }
             if (hasPane && depth==0u && p.mask==4u) { result.id=paneImage; p.lastGloss=vec3(1); }
@@ -159,6 +162,7 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
                     if (fm.w>0.) {
                         vec3 add=p.weight*(fm.w*fm.xyz);
                         result.light+=add;
+                        if (hasGroups) lgAdd(0u,add);
                         p.weight*=1.-fm.w;
                         if (hasMedia && depth==0u && p.mask==1u) {
                             result.vol+=add;
@@ -167,7 +171,7 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
                     }
                 }
                 uint back=depth==0u && cam.backdrop!=none ? pixel : none;
-                vec3 esc=p.weight*escaped(r.d,pdf,back,terminal);
+                vec3 esc=p.weight*escaped(r.d,pdf,back,terminal,hasGroups,p.weight);
                 result.light+=esc;
                 if (hasMedia && depth==0u && p.mask==1u) result.sky=esc;
                 break;
@@ -190,7 +194,9 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
                     }
                     bg+=printNegative(ink)*(m.lamp.x/max(1.e-5,cam.quality.w));
                 }
-                result.light+=p.weight*bg;
+                vec3 hb=p.weight*bg;
+                result.light+=hb;
+                if (hasGroups) lgAdd(0u,hb);
                 break;
             }
             if (hasFog && (depth==0u || (!terminal && fogPath)) && p.inside==none) {
@@ -198,6 +204,7 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
                 if (haze.w>0.) {
                     vec3 add=p.weight*(haze.w*haze.xyz);
                     result.light+=add;
+                    if (hasGroups) lgAdd(0u,add);
                     p.weight*=1.-haze.w;
                     opacity=min(cam.fog1.w,opacity+(1.-opacity)*haze.w);
                     if (hasMedia && depth==0u && p.mask==1u) {
@@ -215,7 +222,9 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
                     vec3 sigmaT=sigmaA+sigmaS,trD=exp(-sigmaT*hit.t);
                     if (med.pbr.y==0. && peak(med.emit.xyz)>0.) {
                         vec3 integral=mix(vec3(hit.t),(1.-trD)/max(sigmaT,vec3(1.e-6)),greaterThan(sigmaT,vec3(1.e-6)));
-                        result.light+=p.weight*med.emit.xyz*integral;
+                        vec3 em=p.weight*med.emit.xyz*integral;
+                        result.light+=em;
+                        if (hasGroups) lgAdd(lightGroup(med),em);
                     }
                     if (terminal) p.weight*=trD;
                     else {
@@ -241,7 +250,9 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
                     vec3 att=exp(-sigmaA*flight);
                     if (med.pbr.y==0. && peak(med.emit.xyz)>0.) {
                         vec3 integral=mix(vec3(flight),(1.-att)/max(sigmaA,vec3(1.e-6)),greaterThan(sigmaA,vec3(1.e-6)));
-                        result.light+=p.weight*med.emit.xyz*integral;
+                        vec3 em=p.weight*med.emit.xyz*integral;
+                        result.light+=em;
+                        if (hasGroups) lgAdd(lightGroup(med),em);
                     }
                     p.weight*=att;
                 }
@@ -271,6 +282,7 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
                 if (ss<1. || ds<1.) flux*=mix(vec3(ds),vec3(ss),p.lastGloss);
                 vec3 value=p.weight*flux*mis;
                 result.light+=value;
+                if (hasGroups) lgAdd(lightGroup(m),value);
                 if (split && depth==1u && (ss<1. || ds<1.) && peak(diffPart)>0.) {
                     vec3 dp=(diffPart*ds)/max(diffPart*ds+(vec3(1)-diffPart)*ss,vec3(1.e-10));
                     result.diff+=value*dp;
@@ -302,6 +314,7 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
                 }
                 vec3 value=p.weight*em;
                 result.light+=value;
+                if (hasGroups) lgAdd(lightGroup(m),value);
                 if (split && depth==1u && (ss<1. || ds<1.) && peak(diffPart)>0.) {
                     vec3 dp=(diffPart*ds)/max(diffPart*ds+(vec3(1)-diffPart)*ss,vec3(1.e-10));
                     result.diff+=value*dp;
@@ -337,7 +350,9 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
                 if (depth==0u && hasPrint && m.finish.w==0. && m.lamp.x>0.) {
                     vec3 ink=m.cone.xyz;
                     if (hasMaps && m.maps.x!=0.) ink*=s.base/max(m.base.xyz,vec3(1.e-5));
-                    result.light+=printNegative(ink)*(m.lamp.x/max(1.e-5,cam.quality.w));
+                    vec3 stamp=printNegative(ink)*(m.lamp.x/max(1.e-5,cam.quality.w));
+                    result.light+=stamp;
+                    if (hasGroups) lgAdd(0u,stamp);
                     if (m.lamp.x>=1.) break;
                     p.weight*=1.-m.lamp.x;
                 }
@@ -360,7 +375,7 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
                     vec3 refl=reflect(r.d,sn);
                     vec3 radiance;
                     if (p.inside==none && depth+1u<maxDepth && depth<4u && peak(rSlab)>1.e-7 &&
-                        glint(Ray(surfOffset(s,s.geometric),refl),time,n,depth,bounce,width,p.spread,radiance)) {
+                        glint(Ray(surfOffset(s,s.geometric),refl),time,n,depth,bounce,width,p.spread,radiance,hasGroups ? p.weight*rSlab : vec3(0))) {
                         result.light+=p.weight*rSlab*radiance;
                         rSlab=vec3(0);
                     }
@@ -437,7 +452,7 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
                     float chance=(rho.x+rho.y+rho.z)/3.;
                     vec3 radiance;
                     if (ct>0. && p.inside==none && depth+1u<maxDepth && depth<4u &&
-                        glint(Ray(surfOffset(s,s.geometric),d),time,n,depth,bounce,width,p.spread,radiance)) {
+                        glint(Ray(surfOffset(s,s.geometric),d),time,n,depth,bounce,width,p.spread,radiance,hasGroups ? p.weight*rho : vec3(0))) {
                         result.light+=p.weight*rho*radiance;
                         chance=0.;
                     }
@@ -500,7 +515,9 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
             if (sources) {
                 Split sun=direct(s,l,n,key,last);
                 float dry=hasDetail ? 1.-water : 1.;
-                result.light+=p.weight*dry*sun.total;
+                vec3 add=p.weight*dry*sun.total;
+                result.light+=add;
+                if (hasGroups) lgAdd(sun.group,add);
                 if (primarySplit) result.diff+=p.weight*dry*sun.diff;
             }
             if (last) break;

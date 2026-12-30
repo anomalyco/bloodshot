@@ -25,22 +25,24 @@ vec3 paneDust(vec3 p,vec3 n,float thick,float a,float b) {
     }
     return sum*(.25/pi);
 }
-bool paneTerminal(Ray r,Hit h,bool sky,float width,out vec3 value) {
+bool paneTerminal(Ray r,Hit h,bool sky,float width,out vec3 value,bool track,vec3 lgScale) {
     value=vec3(0);
     if (h.id==none) {
         if (!sky) return false;
-        value=escaped(r.d,0.,none,false);
+        value=escaped(r.d,0.,none,false,track,lgScale);
         return true;
     }
     Object m=objects[h.id];
     if (hasMaps && m.finish.w==-3. && m.pbr.y!=0.) {
         value=studioBackface(m,-r.d) ? vec3(0)
               : surfaceAt(h,r,width,basis(r.d),false,false).emission*lampSpecScale(m);
+        if (hasGroups && track) lgAdd(lightGroup(m),lgScale*value);
         return true;
     }
     if (m.finish.w==4. || !(m.finish.w>0. || (m.medium.w<=1. && m.pbr.y==0. && peak(m.emit.xyz)>0.)))
         return false;
     value=emitted(h.id,r.o+r.d*h.t,-r.d)*lampSpecScale(m);
+    if (hasGroups && track) lgAdd(lightGroup(m),lgScale*value);
     return true;
 }
 bool paneLight(vec3 p,vec3 d,float time,float pitch,float walked,out vec3 value) {
@@ -49,7 +51,7 @@ bool paneLight(vec3 p,vec3 d,float time,float pitch,float walked,out vec3 value)
     Ray r=Ray(p,d);
     Hit h=traceRay(r,4u,0.,far,0u,false);
     if (hasFog && h.id!=none) return false;
-    if (!paneTerminal(r,h,true,pitch*(walked+h.t),value)) return false;
+    if (!paneTerminal(r,h,true,pitch*(walked+h.t),value,false,vec3(0))) return false;
     if (hasAir) value*=airAttenuation(p,d,h.t,hash32(uint(time*16777216.)));
     return true;
 }
@@ -142,7 +144,7 @@ Hit walkPanes(Hit h,inout Ray r,float time,Net n,uint depth,float pitch,
     }
     return h;
 }
-bool glint(Ray ray,float time,Net n,uint depth,uint mask,float width,float pitch,out vec3 color) {
+bool glint(Ray ray,float time,Net n,uint depth,uint mask,float width,float pitch,out vec3 color,vec3 lgScale) {
     color=vec3(0);
     if (hasMist && cam.mists!=0u) return false;
     Hit h=traceRay(ray,mask,0.,far,0u,false);
@@ -156,8 +158,9 @@ bool glint(Ray ray,float time,Net n,uint depth,uint mask,float width,float pitch
         h=walkPanes(h,ray,time,n,1u,pitch,mask,cover,unused,pdf,true,0.,0.,unusedVol);
     }
     if (hasFog && h.id!=none) return false;
-    if (!paneTerminal(ray,h,sky,width+pitch*h.t,color)) return false;
-    if (hasAir) cover*=airAttenuation(start.o,start.d,reach,hash32(n.seed+n.index*53u+(depth+1u)*12u));
+    if (hasAir && hasGroups) cover*=airAttenuation(start.o,start.d,reach,hash32(n.seed+n.index*53u+(depth+1u)*12u));
+    if (!paneTerminal(ray,h,sky,width+pitch*h.t,color,hasGroups,hasGroups ? lgScale*cover : vec3(0))) return false;
+    if (hasAir && !hasGroups) cover*=airAttenuation(start.o,start.d,reach,hash32(n.seed+n.index*53u+(depth+1u)*12u));
     color*=cover;
     return true;
 }

@@ -39,7 +39,8 @@ static bool has_fog_air_ext(const World *w) {
          w->air0.y>0.f || w->air0.z>0.f || w->air1.x>0.f || w->air1.y>0.f;
 }
 static size_t pixel_planes(const Exposure *e) {
-  return (e->world->c[BS_CAM_DENOISE_PASSES]>0.f ? 2u : 1u)+((e->media || e->matte) ? 1u : 0u);
+  return (e->world->c[BS_CAM_DENOISE_PASSES]>0.f ? 2u : 1u)+
+         ((e->media || e->matte) ? 1u : 0u)+(e->groups ? 1u : 0u);
 }
 static bool same_v3(V a,V b) { return a.x==b.x && a.y==b.y && a.z==b.z; }
 static bool static_regolith(const Object *o) {
@@ -58,7 +59,6 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   if (e->budget || c[BS_CAM_HISTORY_COUNT]) return "Vulkan does not support temporal history";
   if (w->spheres) return "Vulkan does not support SphereCloud3D";
   if (w->mediums) return "Vulkan does not support Medium3D";
-  if (e->groups) return "Vulkan does not support light-group AOVs";
   if (w->bank->grooms) return "Vulkan does not support grooms";
   if (w->bank->deform) return "Vulkan does not support motion blur";
   if (c[BS_CAM_DI_CANDIDATES]) return "Vulkan does not support reservoir reuse";
@@ -69,6 +69,7 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   unsigned key=0;
   if (e->matte) key|=MatteOn;
   if (e->media) key|=MediaOn;
+  if (e->groups) key|=GroupsOn;
   if (c[BS_CAM_AIR_SIGMA_A] || c[BS_CAM_AIR_SIGMA_S]) key|=AirOn;
   if (w->fog0.x) key|=FogOn;
   if (has_fog_air_ext(w)) key|=FogAirExtOn;
@@ -90,7 +91,7 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
       case BS_DRAW_SPOT: case BS_DRAW_POINT_LIGHT:
         if (m->lamp.y) key|=MapsOn;
         continue;
-      case BS_DRAW_PANE: key|=PaneOn; if (m->maps.z) key|=MapsOn; continue;
+      case BS_DRAW_PANE: key|=PaneOn; if (m->maps.z) key|=MapsOn; if (pt_alpha_binding(m)!=0.f) key|=MapsOn|AlphaOn; continue;
       case BS_DRAW_OPTICAL_SHELL: key|=PaneOn|GlassOn; break;
       case BS_DRAW_TERRAIN: key|=RockOn; break;
       case BS_DRAW_REGOLITH: key|=RockOn; if (m->lamp.y) key|=MapsOn; break;
@@ -123,8 +124,8 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   // The transport comparison mode asks for a single unspecialized path.
   // Keep shadow behavior, fog, and dispersion tied to the scene (DispersionOn
   // disables autoClearShadow), even on this variant.
-  // Keep MatteOn/MediaOn and FogAirExtOn tied to the exposure/scene so the
-  // optional AOV plane and 12-word Fog/Air3D prefix are always allocated.
+  // Keep MatteOn/MediaOn/GroupsOn and FogAirExtOn tied to the exposure/scene
+  // so the optional AOV planes and 12-word Fog/Air3D prefix are always allocated.
   if (e->control&Generic) key|=MapsOn|GlossOn|GlassOn|CoatOn|SunOn|AlphaOn|Painted|HoldoutOn|TriOn|SpecAaOn|FuzzOn|PomOn|PrintOn|CamMotionOn|ScatterOn|MistOn|PrioOn|AirOn|SkinOn|PaneOn|DetailOn|RockOn;
   *bits=key;
   return NULL;
@@ -139,7 +140,7 @@ static const char *capacity(const Vulkan *v,const Exposure *e,unsigned bits) {
   size_t limit=v->properties.limits.maxStorageBufferRange;
   if (v->maxAllocation<limit) limit=v->maxAllocation;
   size_t planes=pixel_planes(e);
-  if ((size_t)e->width*e->height>limit/(planes*sizeof(Pixel))) return "Vulkan frame exceeds storage buffer range";
+  if ((uint64_t)e->width*e->height>limit/(planes*sizeof(Pixel))) return "Vulkan frame exceeds storage buffer range";
   if (w->count>limit/sizeof(DrawPacket) || w->bank->ni>limit/4 || w->bank->packed_nv>limit/4)
     return "Vulkan scene exceeds storage buffer range";
   size_t sky=w->dome ? (size_t)w->dome->width*w->dome->height : 0;
@@ -256,7 +257,7 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
   bs_vk_barrier(v,BS_TRANSFER,VK_ACCESS_TRANSFER_WRITE_BIT,BS_COMPUTE,VK_ACCESS_SHADER_READ_BIT);
   BS_CHECK(bs_vk_buffer(v,&v->aux,(e->backdrop ? count : 1)*sizeof(V4),BS_STORAGE,true));
   if (e->backdrop) memcpy(v->aux.host,e->backdrop,count*sizeof(V4));
-  // Keep Pixel at 96 bytes: optional glossy lobe plane, then optional eye-media/matte plane.
+  // Keep Pixel at 96 bytes: optional glossy lobe, eye-media/matte, and light-group planes.
   size_t planes=pixel_planes(e);
   BS_CHECK(bs_vk_buffer(v,&v->pixels,count*planes*sizeof(Pixel),BS_STORAGE|VK_BUFFER_USAGE_TRANSFER_SRC_BIT,false));
   BS_CHECK(bs_vk_buffer(v,&v->read,read_bytes,VK_BUFFER_USAGE_TRANSFER_DST_BIT,true));
@@ -269,13 +270,15 @@ static const char *expose(Vulkan *v,VkDenoise *dn,Exposure *e,uint64_t owner,uns
   size_t n=(size_t)e->width*e->height;
   bool split=c[BS_CAM_DENOISE_PASSES]>0.f;
   bool media=e->media!=NULL,matte=e->matte!=NULL,aov_plane=media || matte;
-  size_t media_plane=split ? 2 : 1,planes=media_plane+(aov_plane ? 1 : 0);
+  bool groups=e->groups!=NULL;
+  size_t media_plane=split ? 2 : 1,group_plane=media_plane+(aov_plane ? 1 : 0);
+  size_t planes=group_plane+(groups ? 1 : 0);
   size_t raw_bytes=n*planes*sizeof(Pixel),plane_bytes=n*sizeof(V4);
   unsigned samples=c[BS_CAM_SPP],depth=c[BS_CAM_BOUNCES];
   unsigned denoise_passes=split ? (unsigned)c[BS_CAM_DENOISE_PASSES] : 0u;
   const char *aov_dir=getenv("BLOODSHOT_AOV_DIR");
   bool has_aov=aov_dir && aov_dir[0]!='\0';
-  bool keep_raw=has_aov || e->world->reveal || aov_plane;
+  bool keep_raw=has_aov || e->world->reveal || aov_plane || groups;
   VkPipeline p=NULL;
   BS_CHECK(bs_vk_pipeline(v,bits,&p));
   bool gpu_denoise=split && vk_denoise_eligible(v,e,samples);
@@ -362,8 +365,19 @@ static const char *expose(Vulkan *v,VkDenoise *dn,Exposure *e,uint64_t owner,uns
         if (media) e->media[i]=(PtMedia){mp->total.xyz,mp->normal_z.xyz,mp->tint_rough.xyz};
         if (matte) e->matte[i]=mp->worst.xyz;
       }
+      if (groups) {
+        static_assert(sizeof(Pixel)==PtLightGroupCount*3u*sizeof(float) &&
+                      offsetof(Pixel,id)==48 && offsetof(Pixel,samples)==52 &&
+                      offsetof(Pixel,second)==56 && offsetof(Pixel,third)==60 &&
+                      offsetof(Pixel,worst)==64 && offsetof(Pixel,next)==80);
+        float f[PtLightGroupCount*3];
+        memcpy(f,pixels+group_plane*n+i,sizeof f);
+        for (unsigned k=0;k<PtLightGroupCount;k++)
+          e->groups[i].g[k]=v3(f[3*k],f[3*k+1],f[3*k+2]);
+      }
     }
     if (matte) e->has_matte=true;
+    if (groups) e->has_groups=true;
     if (defer_out) {
       e->denoised_out=(const V4 *)dn->out_read.host;
       readback_bytes+=plane_bytes;

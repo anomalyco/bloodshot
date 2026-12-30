@@ -11,6 +11,7 @@ struct LightSample {
     bool delta;
     uint skip;
     float specularScale;
+    uint group;
 };
 
 struct Portal {
@@ -25,7 +26,7 @@ struct Portal {
 };
 
 LightSample emptyLight() {
-    return LightSample(vec3(0.0), 0.0, vec3(0.0), 0.0, false, 0u, 1.0);
+    return LightSample(vec3(0.0), 0.0, vec3(0.0), 0.0, false, 0u, 1.0, 0u);
 }
 
 // Match math3.h smooth(): avoid GLSL smoothstep UB when edge0 == edge1.
@@ -171,7 +172,7 @@ LightSample skyCellFrom(uint row, vec4 v, float cdfNext, vec3 dir) {
     float b = (float(row) + 0.5) * a;
     float area = (2.0 * tau / float(cam.skySize.x)) * sin(b) * sin(0.5 * a);
     float pdf = cam.envP * (cdfNext - v.w) / area;
-    return LightSample(dir, far, v.xyz * cam.env.y, pdf, false, 0u, 1.0);
+    return LightSample(dir, far, v.xyz * cam.env.y, pdf, false, 0u, 1.0, 0u);
 }
 
 // Evaluate HDRI dome radiance without MIS. Branch explicitly at the poles so
@@ -190,7 +191,7 @@ vec3 envRadiance(vec3 d) {
     return skyTexel(q.y * cam.skySize.x + q.x).xyz * cam.env.y;
 }
 
-vec3 escaped(vec3 d, float pdf, uint back, bool terminal) {
+vec3 escaped(vec3 d, float pdf, uint back, bool terminal, bool track, vec3 lgScale) {
     vec3 sky = vec3(0.0);
     bool useEnv = terminal || back == none;
     if (!terminal) {
@@ -222,6 +223,7 @@ vec3 escaped(vec3 d, float pdf, uint back, bool terminal) {
             sky += sv.xyz * cam.env.y;
         }
     }
+    if (hasGroups && track) lgAdd(0u, lgScale * sky);
     if (hasSun) {
         bool useTree = cam.lightTree != 0u;
         uint count = useTree ? cam.tree[3u] : cam.lights;
@@ -233,7 +235,9 @@ vec3 escaped(vec3 d, float pdf, uint back, bool terminal) {
             if (k < 1.0 && -dot(d, objects[id].z.xyz) >= k) {
                 float p = (1.0 - cam.envP) * objects[id].ny.w / (tau * (1.0 - k));
                 float w = pdf > 0.0 ? balance(pdf, p) : 1.0;
-                sky += objects[id].emit.xyz * (w / (pi * (1.0 - k) * (1.0 + k)));
+                vec3 part = objects[id].emit.xyz * (w / (pi * (1.0 - k) * (1.0 + k)));
+                sky += part;
+                if (hasGroups && track) lgAdd(lightGroup(objects[id]), lgScale * part);
             }
         }
     }
@@ -368,6 +372,7 @@ LightSample proposeLight(vec3 p, vec3 ltP, vec3 ltN, float a, float b, float u) 
     if (chosen.id == none) return emptyLight();
     Object m = objects[chosen.id];
     float pick = chosen.pmf;
+    uint grp = hasGroups ? lightGroup(m) : 0u;
     if (m.finish.w == 8.0) {
         vec3 to = m.offset.xyz - p;
         float d2 = dot(to, to);
@@ -399,15 +404,15 @@ LightSample proposeLight(vec3 p, vec3 ltP, vec3 ltN, float a, float b, float u) 
             dist = sqrt(d2);
             d = to / dist;
         }
-        return LightSample(d, dist, pointFlux(m, -d, d2) * gain, pick, true, uint(m.cone.w), m.lamp.w);
+        return LightSample(d, dist, pointFlux(m, -d, d2) * gain, pick, true, uint(m.cone.w), m.lamp.w, grp);
     }
     if (m.finish.w == 6.0) {
         float c = m.cone.x;
-        if (c >= 1.0) return LightSample(-m.z.xyz, far, m.emit.xyz, pick, true, 0u, 1.0);
+        if (c >= 1.0) return LightSample(-m.z.xyz, far, m.emit.xyz, pick, true, 0u, 1.0, grp);
         float z = 1.0 - a * (1.0 - c);
         vec3 d = basis(-m.z.xyz) * vec3(disk(b, max(0.0, 1.0 - z * z)), z);
         float pdf = 1.0 / (tau * (1.0 - c));
-        return LightSample(d, far, m.emit.xyz * (2.0 / (1.0 + c)) * pdf, pick * pdf, false, 0u, 1.0);
+        return LightSample(d, far, m.emit.xyz * (2.0 / (1.0 + c)) * pdf, pick * pdf, false, 0u, 1.0, grp);
     }
     vec4 pt = portalDraw(m, p, a, b);
     vec3 q = pt.xyz;
@@ -418,13 +423,13 @@ LightSample proposeLight(vec3 p, vec3 ltP, vec3 ltN, float a, float b, float u) 
     float pdf = uniformPanelPdf(m, pick, d, dist) * pt.w;
     if (pdf <= 0.0) return emptyLight();
     vec3 power = emittedObject(m, q, -d);
-    return LightSample(d, dist, power, pdf, lampHiddenField(m), lampIgnore(m), lampSpecScale(m));
+    return LightSample(d, dist, power, pdf, lampHiddenField(m), lampIgnore(m), lampSpecScale(m), grp);
 }
 
-struct Split { vec3 total, diff; };
+struct Split { vec3 total, diff; uint group; };
 
 Split direct(Surface s, Closure l, Net n, uint key, bool last) {
-    Split zero = Split(vec3(0.0), vec3(0.0));
+    Split zero = Split(vec3(0.0), vec3(0.0), 0u);
     if (cam.lights == 0u && cam.envP <= 0.0) return zero;
     vec3 u = vec3(draw(n, key + 5u), draw(n, key + 6u), draw(n, key + 7u));
     // Keep one query point across translucent-sheet flips so NEE and BSDF-hit
@@ -452,5 +457,5 @@ Split direct(Surface s, Closure l, Net n, uint key, bool last) {
     // A BSDF continuation ray stops on an ignored shadow_group occluder, so NEE owns the full weight.
     if (vis.w > 0.0 && w > 1.e-12 && w < 1.0) { flux /= w; diff /= w; }
     if (hasAir) vis.xyz *= airAttenuation(p, light.d, light.dist, hash32(n.seed + n.index * 53u + key + 5u));
-    return Split(vis.xyz * flux, vis.xyz * diff);
+    return Split(vis.xyz * flux, vis.xyz * diff, light.group);
 }
