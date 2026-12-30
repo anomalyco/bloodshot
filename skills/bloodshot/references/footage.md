@@ -30,6 +30,8 @@ The native binary (also built and invoked directly by `./scripts/bloodshot proje
 | Sound and color | `audio-keys`, `loudness`, `conform`, `scopes`, `holdout`, `match`, `qualify` |
 | Takes and delivery | `import-take`, `freeze`, `preview`, `still`, `render`, `package`, `verify-package` |
 
+Clip `gain_db` takes a number in `-120..36` or the same keyframe list as `transform` (`at`, `value`, optional `ease` / `bezier` / first-key `audio_range`), so `audio-keys --range 0 -12 --tag-range` can duck a music clip directly. Keys live on clip-local project frames (independent of `speed`), interpolate in dB per 48 kHz sample after retiming and before `fade_in`/`fade_out`, follow `trim`/`split`/`roll`/`slide`/`transition`, and accept `patch` (`gain_db[0].value`), `shift_keys`, `scale_keys`, `scale_values` (with `props: ["gain_db"]`), and `loudness --emit-ops`.
+
 ## Pin a logo to a plane
 
 On Metal, supply an unrotated `shot.mov` at 1920×1080, 60 fps, at least 120 pictures, plus `logo.png`. Identify a textured patch on picture 45. Change the rectangle to its **encoded** `x,y,width,height`. Tracking counts decoded pictures from zero; `--to` is exclusive. Use fresh output paths.

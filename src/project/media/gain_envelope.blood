@@ -1,0 +1,274 @@
+/// Sample-exact 48 kHz linear-gain envelopes for keyframed project `gain_db` curves.
+///
+/// Validates clip `gain_db` scalars and keyframe lists against the shared `-120..36` dB
+/// contract, detects constant spans to avoid unnecessary filter inputs, and streams mono
+/// `f32le` envelopes for FFmpeg `amultiply` so FFmpeg, native mux, EXR audio, and loudness
+/// metering all apply identical per-sample gain automation.
+namespace bloodshot
+
+priv const GAIN_DB_MIN: i64 = -120
+priv const GAIN_DB_MAX: i64 = 36
+priv const GAIN_ENV_CHUNK_SAMPLES: u64 = 16384u64
+
+@derive(Copy)
+priv enum GainEase {
+    Linear
+    Hold
+    Smooth
+    Bezier
+}
+
+@derive(Copy)
+priv struct GainEnvelopeKey {
+    priv abs_frame: i64
+    priv sample: Option<i64>
+    priv value_db: f64
+    priv ease: GainEase
+    priv x1: f32
+    priv y1: f32
+    priv x2: f32
+    priv y2: f32
+}
+
+priv struct GainEnvelopeSink {
+    priv stage_parent: str
+    priv dir: Option<str>
+    priv next_input: i64
+    priv count: u64
+    priv pending: Vec<str>
+}
+
+priv fn new_gain_envelope_sink(stage_parent: str) -> GainEnvelopeSink {
+    let parent = if stage_parent.len() == 0 { "." } else { stage_parent.clone() }
+    GainEnvelopeSink {
+        stage_parent: parent,
+        dir: .None,
+        next_input: 0,
+        count: 0u64,
+        pending: [],
+    }
+}
+
+priv fn set_gain_envelope_next_input(mut sink: GainEnvelopeSink, next_input: i64) {
+    sink.next_input = next_input
+}
+
+priv fn take_gain_envelope_pending(mut sink: GainEnvelopeSink) -> Vec<str> {
+    std.mem.take(mut sink.pending)
+}
+
+priv fn take_gain_envelope_dir(mut sink: GainEnvelopeSink) -> Option<str> {
+    let out = sink.dir.clone()
+    sink.dir = .None
+    out
+}
+
+priv fn cleanup_gain_envelope_sink(mut sink: GainEnvelopeSink) needs { std.sys.Fs } {
+    if take_gain_envelope_dir(mut sink) is .Some(d) {
+        std.sys.Fs.remove_tree(d) ?? ()
+    }
+}
+
+priv fn gain_envelope_input_args(path: str) -> Vec<str> {
+    [
+        "-f", "f32le", "-ar", "${PROJ_RF_HZ}", "-ac", "1",
+        "-protocol_whitelist", "file", "-i", path.clone(),
+    ]
+}
+
+/// Validates a clip `gain_db` scalar or keyframe list in `-120..36` dB.
+priv fn validate_gain_db(value: PJson, field: str) -> Vec<ProjCurveKey> fails { ProjError } {
+    proj_transform_keys_i(value, field, GAIN_DB_MIN, GAIN_DB_MAX)?
+}
+
+priv fn parse_gain_envelope_keys(value: PJson, clip_at: i64, rate: Rational) -> Vec<GainEnvelopeKey> {
+    let .Arr(items) = value else { return [] }
+    let out = Vec.with_capacity<GainEnvelopeKey>(items.len())
+    for i in 0..items.len() {
+        let key = items[i]
+        let local_at = pjson_get_i64(key, "at") ?? 0
+        let abs_frame = clip_at + local_at
+        let sample: Option<i64> = try {
+            .Some(proj_rf_sample(rate, abs_frame)?)
+        } catch {
+            ProjError { .. } => .None
+        }
+        let value_db = pjson_as_f64(pjson_get(key, "value") ?? PJson.Int(0)) ?? 0.0
+        let ease_s = pjson_get_str(key, "ease") ?? "linear"
+        let ease = if ease_s == "hold" {
+            GainEase.Hold
+        } else if ease_s == "smooth" {
+            GainEase.Smooth
+        } else if ease_s == "bezier" {
+            GainEase.Bezier
+        } else {
+            GainEase.Linear
+        }
+        let x1 = 0.0f32
+        let y1 = 0.0f32
+        let x2 = 0.0f32
+        let y2 = 0.0f32
+        if ease is .Bezier {
+            if pjson_get(key, "bezier") is .Some(pts) && pts is .Arr(arr) && arr.len() == 4 {
+                x1 = (pjson_as_f64(arr[0]) ?? 0.0).to_f32()
+                y1 = (pjson_as_f64(arr[1]) ?? 0.0).to_f32()
+                x2 = (pjson_as_f64(arr[2]) ?? 0.0).to_f32()
+                y2 = (pjson_as_f64(arr[3]) ?? 0.0).to_f32()
+            }
+        }
+        out.push(GainEnvelopeKey { abs_frame, sample, value_db, ease, x1, y1, x2, y2 })
+    }
+    out
+}
+
+priv fn gain_key_at_or_before(key: GainEnvelopeKey, sample: i64, ref_frame: i64) -> bool {
+    match key.sample {
+        .Some(ks) => ks <= sample
+        .None => key.abs_frame <= ref_frame
+    }
+}
+
+priv fn constant_gain_db_in_span(keys: [GainEnvelopeKey], lo_s: i64, hi_s: i64,
+    ref_frame: i64) -> Option<f64> {
+    let n = keys.len()
+    if n == 0 || hi_s <= lo_s { return .Some(0.0) }
+    if n == 1 { return .Some(keys[0].value_db) }
+    let last_s = hi_s - 1
+    if !gain_key_at_or_before(keys[0], last_s, ref_frame) {
+        return .Some(keys[0].value_db)
+    }
+    if gain_key_at_or_before(keys[n - 1], lo_s, ref_frame) {
+        return .Some(keys[n - 1].value_db)
+    }
+    let first_v = keys[0].value_db
+    let all_same = for i in 1..n {
+        if keys[i].value_db != first_v { break false }
+    } else { true }
+    if all_same { return .Some(first_v) }
+    let idx: u64 = 0
+    while idx + 1 < n && gain_key_at_or_before(keys[idx + 1], lo_s, ref_frame) {
+        idx += 1
+    }
+    if gain_key_at_or_before(keys[idx], lo_s, ref_frame) && idx + 1 < n
+        && !gain_key_at_or_before(keys[idx + 1], last_s, ref_frame) {
+        let ka = keys[idx]
+        let kb = keys[idx + 1]
+        if ka.ease is .Hold || ka.value_db == kb.value_db {
+            return .Some(ka.value_db)
+        }
+    }
+    .None
+}
+
+priv fn sample_gain_segment_db(ka: GainEnvelopeKey, kb: GainEnvelopeKey, sample: i64,
+    rate_f: f64) -> f64 {
+    if ka.ease is .Hold || ka.value_db == kb.value_db { return ka.value_db }
+    let u = if ka.sample is .Some(sa) && kb.sample is .Some(sb) {
+        if sample <= sa || sb <= sa { 0.0 }
+        else { (sample - sa).to_f64() / (sb - sa).to_f64() }
+    } else {
+        let frame = sample.to_f64() * rate_f / PROJ_RF_HZ.to_f64()
+        let span = kb.abs_frame.to_f64() - ka.abs_frame.to_f64()
+        if span <= 0.0 { 0.0 } else { clamp_unit_f64((frame - ka.abs_frame.to_f64()) / span) }
+    }
+    let eased = match ka.ease {
+        .Linear => u
+        .Hold => 0.0
+        .Smooth => {
+            if u <= 0.0 || u >= 1.0 { u } else { clamp_unit_f64(u * u * (3.0 - 2.0 * u)) }
+        }
+        .Bezier => {
+            if u <= 0.0 || u >= 1.0 {
+                u
+            } else {
+                let t = proj_pose_bezier_param(u, ka.x1.to_f64(), ka.x2.to_f64())
+                let y1 = ka.y1.to_f64()
+                let y2 = ka.y2.to_f64()
+                let cy = 3.0 * y1
+                let by = 3.0 * (y2 - y1) - cy
+                clamp_unit_f64((((1.0 - cy - by) * t + by) * t + cy) * t)
+            }
+        }
+    }
+    ka.value_db + eased * (kb.value_db - ka.value_db)
+}
+
+priv fn gain_db_to_linear_f32(db: f64) -> f32 {
+    if db == 0.0 { 1.0f32 } else { std.f64.pow(10.0, db / 20.0).to_f32() }
+}
+
+priv fn write_gain_envelope_file(path: str, keys: [GainEnvelopeKey], lo_s: i64, hi_s: i64,
+    ref_frame: i64, rate: Rational) needs { std.sys.Fs } fails { ProjError } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)? } catch {
+        std.sys.IoError { kind, .. } => {
+            fail proj_failed(proj_io_errno_message(kind, path, "cannot create gain envelope"))
+        }
+    }
+    defer std.sys.close_quiet(move fd)
+    let n = keys.len()
+    let rate_f = rat_to_f64(rate)
+    let idx: u64 = 0
+    let cur = lo_s
+    while cur < hi_s {
+        let rem = (hi_s - cur).to_u64()
+        let chunk = if rem < GAIN_ENV_CHUNK_SAMPLES { rem } else { GAIN_ENV_CHUNK_SAMPLES }
+        let buf = std.bytes.Bytes.with_capacity(chunk * 4u64)
+        for _ in 0..chunk {
+            let db = if !gain_key_at_or_before(keys[0], cur, ref_frame) {
+                keys[0].value_db
+            } else {
+                while idx + 1 < n && gain_key_at_or_before(keys[idx + 1], cur, ref_frame) {
+                    idx += 1
+                }
+                if idx + 1 >= n {
+                    keys[n - 1].value_db
+                } else {
+                    sample_gain_segment_db(keys[idx], keys[idx + 1], cur, rate_f)
+                }
+            }
+            buf.push_u32_le(gain_db_to_linear_f32(db).to_bits())
+            cur += 1
+        }
+        let raw = std.bytes.Bytes.into_vec(move buf)
+        try { std.sys.Fs.write_all(fd, raw.view_of())? } catch {
+            std.sys.IoError { kind, .. } => {
+                fail proj_failed(proj_io_errno_message(kind, path, "cannot write gain envelope"))
+            }
+        }
+    }
+}
+
+priv fn format_constant_gain_filter(db: f64) -> str fails { ProjError } {
+    if db == 0.0 { "" } else { "volume=${proj_py_float(db)?}dB" }
+}
+
+/// Returns an inline FFmpeg filter fragment applying `gain_val` over timeline samples
+/// `[lo_abs_s, hi_abs_s)`, or `""` when the gain is uniformly 0 dB.
+priv fn format_gain_segment_filter(gain_val: PJson, clip_at: i64, rate: Rational,
+    lo_abs_s: i64, hi_abs_s: i64, ref_frame: i64, mut sink: GainEnvelopeSink) -> str
+    needs { std.sys.Fs } fails { ProjError } {
+    if !pjson_is_arr(gain_val) {
+        return format_constant_gain_filter(pjson_py_num(gain_val) ?? 0.0)?
+    }
+    let keys = parse_gain_envelope_keys(gain_val, clip_at, rate)
+    if constant_gain_db_in_span(keys.view_of(), lo_abs_s, hi_abs_s, ref_frame) is .Some(db) {
+        return format_constant_gain_filter(db)?
+    }
+    let dir = match sink.dir {
+        .Some(d) => d.clone()
+        .None => {
+            let (pid, nonce): (i32, u64) = std.sys.Fs.temp_seed("gainenv")
+            let created = proj_sv_temp_dir(sink.stage_parent, pid, nonce)?
+            sink.dir = .Some(created.clone())
+            created
+        }
+    }
+    let id = sink.count
+    sink.count += 1u64
+    let path = std.path.join_in(std.path.host_flavor(), dir, "gain-${id}.f32")
+    write_gain_envelope_file(path, keys.view_of(), lo_abs_s, hi_abs_s, ref_frame, rate)?
+    let env_input = sink.next_input
+    sink.next_input += 1
+    sink.pending.push(path)
+    "anull[ga${id}];[${env_input}:a:0]pan=stereo|c0=c0|c1=c0,aformat=sample_fmts=fltp:channel_layouts=stereo[ge${id}];[ga${id}][ge${id}]amultiply,asettb=1/${PROJ_RF_HZ},asetpts=N"
+}

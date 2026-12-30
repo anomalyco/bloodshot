@@ -128,8 +128,13 @@ document intact. After the preview ends, render it:
 ./scripts/bloodshot project render target/wide.json --frame-hashes -o target/wide.mp4
 ```
 
-The live input supplies opaque pictures. Put sound on its own track. Use
-`./scripts/bloodshot project schema --section live_take` for the source fields.
+The live input supplies opaque pictures. Put sound on its own track. Clip
+`gain_db` accepts either a number in `-120..36` or a `transform.keys` list in
+clip-local project frames (`linear`, `hold`, `smooth`, or `bezier`, plus
+optional `audio_range` from `project audio-keys --tag-range`), interpolated in
+dB per 48 kHz sample after `speed`/`ramp` and before `fade_in`/`fade_out`. Use
+`./scripts/bloodshot project schema --section live_take` for the source fields
+and `--section audio_gain` for volume automation.
 
 ## Character animation
 

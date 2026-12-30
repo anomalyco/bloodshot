@@ -58,7 +58,12 @@ priv fn bounce_mux_pcm(doc: PJson, media: [ProjMediaMetadata], dir: str, tag: st
     start: i64, end: i64) -> (Vec<u8>, str)
     needs { std.sys.Fs, std.sys.Process } fails { ProjError, std.sys.IoError } {
     let stems = Map.new<str, str>()
-    let (mix_args, mix_label) = proj_mux_mix_build(doc, media, rat_from_i64(24), start, end, stems)?
+    let (mix_args, mix_label, env_dir) = proj_mux_mix_build(
+        doc, media, rat_from_i64(24), start, end, stems, dir,
+    )?
+    defer {
+        if env_dir is .Some(d) { std.sys.Fs.remove_tree(d) ?? () }
+    }
     let graph = mix_args[mix_args.len() - 1u64].clone()
     let pcm = "${dir}/${tag}.pcm"
     let args: Vec<str> = [
@@ -390,5 +395,232 @@ test "project.render_audio: offset 44.1kHz PCM MOV matches between full and rang
             let (mpart, _) = bounce_mux_pcm(doc, media.view_of(), dir, "mp_${sr}", 9, 32)?
             expect_slice_equal("offset ${sr} mux full vs [9,32)", mfull.view_of(), 18000u64, mpart.view_of(), 46000u64)?
         }
+    }
+}
+
+priv fn write_dc_wav(path: str, total_samples: u64, sample_val: i64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data_bytes = (total_samples * 4u64).to_u32()
+    let out = std.bytes.Bytes.with_capacity(44u64 + total_samples * 4u64)
+    out.push_str("RIFF")
+    out.push_u32_le(36u32 + data_bytes)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(2u16)
+    out.push_u32_le(48000u32)
+    out.push_u32_le(192000u32)
+    out.push_u16_le(4u16)
+    out.push_u16_le(16u16)
+    out.push_str("data")
+    out.push_u32_le(data_bytes)
+    let bits = (if sample_val < 0 { sample_val + 65536i64 } else { sample_val }).to_u16()
+    for _ in 0..total_samples {
+        out.push_u16_le(bits)
+        out.push_u16_le(bits)
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+}
+
+priv fn read_s16_left(pcm: [u8], pair: u64) -> i64 {
+    let raw = std.bytes.load_u16_le(pcm, pair * 4u64).to_i64()
+    if raw >= 32768 { raw - 65536 } else { raw }
+}
+
+test "project.render_audio: keyed gain_db renders exact eases, holds, ranges, and cleans temp dirs" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, Host } {
+        let dir = "target/bloodshot_gain_keys_771"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        // 1 s of constant +16000 DC at 48 kHz stereo (2000 samples per frame at 24 fps).
+        let wav = "${dir}/src.wav"
+        write_dc_wav(wav, 48000u64, 16000)?
+        let media: Vec<ProjMediaMetadata> = [proj_probe_file_media("s", wav)?]
+
+        // Single-key constant gain skips amultiply and uses volume=.
+        let doc_one = build_audio_doc(
+            r#"{"id":"a","src":"s","at":0,"in":0,"duration":8,"track":0,"gain_db":[{"at":3,"value":-6}]}"#
+        )?
+        let (one_pcm, one_graph) = bounce_mux_pcm(doc_one, media.view_of(), dir, "one", 0, 8)?
+        assert !one_graph.contains("amultiply") && one_graph.contains("volume=-6.0dB")
+        let want_m6 = std.f64.round_ties_even(16000.0 * std.f64.pow(10.0, -6.0 / 20.0)).to_i64()
+        assert (read_s16_left(one_pcm.view_of(), 100u64) - want_m6).abs() <= 2
+
+        // Hold step switches on the exact sample boundary (frame 4 = sample 8000).
+        let doc_hold = build_audio_doc(
+            r#"{"id":"a","src":"s","at":0,"in":0,"duration":8,"track":0,"gain_db":[{"at":0,"value":0,"ease":"hold"},{"at":4,"value":-12}]}"#
+        )?
+        let (hold_pcm, _) = bounce_mux_pcm(doc_hold, media.view_of(), dir, "hold", 0, 8)?
+        let want_m12 = std.f64.round_ties_even(16000.0 * std.f64.pow(10.0, -12.0 / 20.0)).to_i64()
+        assert (read_s16_left(hold_pcm.view_of(), 7999u64) - 16000).abs() <= 1
+        assert (read_s16_left(hold_pcm.view_of(), 8000u64) - want_m12).abs() <= 2
+
+        // Linear ramp in dB with endpoint holds: [0, 2) = 0 dB, [2, 6) = 0..-12 dB, [6, 8) = -12 dB.
+        let doc_lin = build_audio_doc(
+            r#"{"id":"a","src":"s","at":0,"in":0,"duration":8,"track":0,"gain_db":[{"at":2,"value":0},{"at":6,"value":-12}]}"#
+        )?
+        let (lin_mux, _) = bounce_mux_pcm(doc_lin, media.view_of(), dir, "lin_m", 0, 8)?
+        let lin_ff = render_prores_pcm(doc_lin, media.view_of(), dir, "lin_f", 0, 8)?
+        assert (read_s16_left(lin_mux.view_of(), 1000u64) - 16000).abs() <= 1
+        assert (read_s16_left(lin_mux.view_of(), 8000u64) - want_m6).abs() <= 2
+        assert (read_s16_left(lin_mux.view_of(), 14000u64) - want_m12).abs() <= 2
+        // FFmpeg ProRes render (via s24le -> s16le) matches mux mix within 1 LSB.
+        for s in [0u64, 4000u64, 8000u64, 12000u64, 15999u64] {
+            assert (read_s16_left(lin_ff.view_of(), s) - read_s16_left(lin_mux.view_of(), s)).abs() <= 1
+        }
+        // Range render [3, 7) matches full render [0, 8) byte-for-byte.
+        let (lin_part, _) = bounce_mux_pcm(doc_lin, media.view_of(), dir, "lin_mp", 3, 7)?
+        expect_slice_equal("linear gain mux full vs [3,7)", lin_mux.view_of(), 6000u64, lin_part.view_of(), 8000u64)?
+        let lin_ff_part = render_prores_pcm(doc_lin, media.view_of(), dir, "lin_fp", 3, 7)?
+        expect_slice_equal("linear gain ff full vs [3,7)", lin_ff.view_of(), 6000u64, lin_ff_part.view_of(), 8000u64)?
+
+        // Smooth ease at u=0.25 gives 0.15625 * -12 = -1.875 dB (louder than linear -3 dB).
+        let doc_smooth = build_audio_doc(
+            r#"{"id":"a","src":"s","at":0,"in":0,"duration":8,"track":0,"gain_db":[{"at":0,"value":0,"ease":"smooth"},{"at":8,"value":-12}]}"#
+        )?
+        let (sm_pcm, _) = bounce_mux_pcm(doc_smooth, media.view_of(), dir, "smooth", 0, 8)?
+        let want_sm = std.f64.round_ties_even(16000.0 * std.f64.pow(10.0, -1.875 / 20.0)).to_i64()
+        assert (read_s16_left(sm_pcm.view_of(), 4000u64) - want_sm).abs() <= 2
+
+        // Fast-out bezier [0.16, 1, 0.3, 1] drops well past -6 dB by the midpoint (sample 8000).
+        let doc_bez = build_audio_doc(
+            r#"{"id":"a","src":"s","at":0,"in":0,"duration":8,"track":0,"gain_db":[{"at":0,"value":0,"ease":"bezier","bezier":[0.16,1,0.3,1]},{"at":8,"value":-12}]}"#
+        )?
+        let (bez_pcm, _) = bounce_mux_pcm(doc_bez, media.view_of(), dir, "bez", 0, 8)?
+        assert read_s16_left(bez_pcm.view_of(), 8000u64) < want_m6 - 2000
+
+        // Extreme frame indices do not overflow sample conversion.
+        let doc_ext = build_audio_doc(
+            r#"{"id":"a","src":"s","at":0,"in":0,"duration":4,"track":0,"gain_db":[{"at":-9007199254740991,"value":-6},{"at":9007199254740991,"value":6}]}"#
+        )?
+        let (ext_pcm, _) = bounce_mux_pcm(doc_ext, media.view_of(), dir, "ext", 0, 4)?
+        assert (read_s16_left(ext_pcm.view_of(), 2000u64) - 16000).abs() <= 2
+
+        // Two keyed clips on separate tracks with delay and fade share no pad labels.
+        let doc_two = build_audio_doc(
+            r#"{"id":"a","src":"s","at":0,"in":0,"duration":8,"track":0,"fade_out":2,"gain_db":[{"at":0,"value":-6},{"at":8,"value":-12}]},{"id":"b","src":"s","at":2,"in":0,"duration":6,"track":1,"fade_in":2,"gain_db":[{"at":0,"value":-12},{"at":6,"value":-6}]}"#
+        )?
+        let two_ff = render_prores_pcm(doc_two, media.view_of(), dir, "two", 0, 8)?
+        assert two_ff.len() == 16000u64 * 4u64
+
+        // No temporary gain-envelope directories remain under dir.
+        let entries = std.sys.Fs.list(dir)?
+        for i in 0..entries.len() {
+            assert !entries[i].name.starts_with(".motion-")
+        }
+    }
+}
+
+test "project.render_audio: keyed gain_db survives split, speed, and joined retimed runs" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, Host } {
+        let dir = "target/bloodshot_gain_keys_split_771"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let wav = "${dir}/src.wav"
+        write_sine_wav_sr(wav, 48000u32, 48000u64, 440.0, 0.5)?
+        let media: Vec<ProjMediaMetadata> = [proj_probe_file_media("s", wav)?]
+
+        // Splitting a keyed 1x clip and a keyed 1/2x clip renders byte-identical to unsplit.
+        for sp in ["1", "1/2"] {
+            let whole = build_audio_doc(
+                "{\"id\":\"w\",\"src\":\"s\",\"at\":0,\"in\":0,\"duration\":8,\"track\":0,\"speed\":\"${sp}\",\"gain_db\":[{\"at\":0,\"value\":0,\"ease\":\"smooth\"},{\"at\":8,\"value\":-18}]}"
+            )?
+            let split = proj_ops_apply(
+                pjson_clone(whole),
+                proj_parse_json(r#"[{"op":"split","id":"w","at":4,"new_id":"w2"}]"#)?,
+                false,
+            )?
+            let (wp, _) = bounce_mux_pcm(whole, media.view_of(), dir, "w_${sp.len()}", 0, 8)?
+            let (sp_pcm, _) = bounce_mux_pcm(split, media.view_of(), dir, "s_${sp.len()}", 0, 8)?
+            expect_zero_changed("split keyed speed=${sp}", wp.view_of(), sp_pcm.view_of(), 0u64, 16000u64)?
+        }
+
+        // Editing adjacent b.gain_db from 0 to keyframes in a 1/2x run keeps clip a byte-identical.
+        let ca = r#"{"id":"a","src":"s","at":0,"in":0,"duration":4,"track":0,"speed":"1/2"}"#
+        let d0 = build_audio_doc("${ca},{\"id\":\"b\",\"src\":\"s\",\"at\":4,\"in\":2,\"duration\":4,\"track\":0,\"speed\":\"1/2\",\"gain_db\":0}")?
+        let dk = build_audio_doc("${ca},{\"id\":\"b\",\"src\":\"s\",\"at\":4,\"in\":2,\"duration\":4,\"track\":0,\"speed\":\"1/2\",\"gain_db\":[{\"at\":0,\"value\":0},{\"at\":4,\"value\":-24}]}")?
+        let (p0, _) = bounce_mux_pcm(d0, media.view_of(), dir, "j0", 0, 8)?
+        let (pk, _) = bounce_mux_pcm(dk, media.view_of(), dir, "jk", 0, 8)?
+        expect_zero_changed("joined 1/2x clip a vs keyed b", p0.view_of(), pk.view_of(), 0u64, 8000u64)?
+        assert peak_s16_abs(pk.view_of(), 14000u64, 2000u64) < peak_s16_abs(p0.view_of(), 14000u64, 2000u64) / 4
+
+        // Speed 2x still evaluates gain_db keys on clip-local project frames (post-retime).
+        let d2 = build_audio_doc(
+            r#"{"id":"a","src":"s","at":0,"in":0,"duration":8,"track":0,"speed":"2","gain_db":[{"at":0,"value":0,"ease":"hold"},{"at":4,"value":-24}]}"#
+        )?
+        let (p2, _) = bounce_mux_pcm(d2, media.view_of(), dir, "sp2", 0, 8)?
+        assert peak_s16_abs(p2.view_of(), 2000u64, 4000u64) > 10000
+        assert peak_s16_abs(p2.view_of(), 8000u64, 6000u64) < 2000
+    }
+}
+
+test "project.render_audio: audio-keys ducks music gain_db and loudness shifts keyed curves" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, Host } {
+        let dir = "target/bloodshot_gain_keys_duck_771"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        // Voice pulse in the middle [0.25s, 0.75s) of a 1 s clip; steady music tone for 1 s.
+        let voice = "${dir}/voice.wav"
+        let music = "${dir}/music.wav"
+        write_pulse_wav(voice, 48000u64, [(12000u64, 24000u64, 0.8)])?
+        write_sine_wav_sr(music, 48000u32, 48000u64, 440.0, 0.5)?
+
+        let ak_raw = proj_dispatch_audio_keys([
+            "audio-keys", voice, "--rate", "24", "--range", "0", "-18", "--tag-range",
+        ])?
+        let ak = proj_parse_json(ak_raw)?
+        let keys = pjson_get(ak, "keys") ?? PJson.Null
+        assert pjson_is_arr(keys) && pjson_arr_len(keys) >= 2u64
+
+        let doc0 = proj_parse_json(
+            r#"{"version":1,"rate":"24","size":[16,16],"media":{"m":"music.wav"},"clips":[{"id":"bed","src":"m","at":0,"in":0,"duration":24,"track":0}]}"#
+        )?
+        let fields: Vec<PJsonEntry> = []
+        pjson_obj_push(mut fields, "gain_db", pjson_clone(keys))
+        let op_e: Vec<PJsonEntry> = []
+        pjson_obj_push(mut op_e, "op", PJson.Str("set"))
+        pjson_obj_push(mut op_e, "id", PJson.Str("bed"))
+        pjson_obj_push(mut op_e, "fields", PJson.Obj(move fields))
+        let ducked = proj_ops_apply(doc0, PJson.Arr([PJson.Obj(move op_e)]), false)?
+        let val = proj_validate_doc(pjson_clone(ducked), dir, false)?
+        let (pcm, _) = bounce_mux_pcm(pjson_clone(ducked), val.media.view_of(), dir, "duck", 0, 24)?
+        let head_peak = peak_s16_abs(pcm.view_of(), 0u64, 8000u64)
+        let mid_peak = peak_s16_abs(pcm.view_of(), 20000u64, 8000u64)
+        assert head_peak > 14000 && mid_peak < head_peak / 4
+
+        // Loudness meters the ducked mix and --emit-ops shifts every key by the same delta.
+        let ld_args = ProjLdArgs {
+            start: "0", end: .None, target: -24.0, target_json: PJson.Int(-24),
+            ceiling: -1.0, ceiling_json: PJson.Int(-1), master_out: .None, emit_ops: false,
+        }
+        let report = proj_ld_loudness(pjson_clone(ducked), val.media.view_of(), ld_args, .None)?
+        assert pjson_get_str(report, "status") == .Some("ok")
+        let delta = pjson_as_f64(pjson_get(report, "gain_db") ?? PJson.Null) ?? 0.0
+        assert delta < -1.0
+
+        let emit_args = ProjLdArgs {
+            start: "0", end: .None, target: -24.0, target_json: PJson.Int(-24),
+            ceiling: -1.0, ceiling_json: PJson.Int(-1), master_out: .None, emit_ops: true,
+        }
+        let ops_obj = proj_ld_loudness(pjson_clone(ducked), val.media.view_of(), emit_args, .None)?
+        let ops = pjson_get(ops_obj, "ops") ?? PJson.Null
+        let shifted = proj_ops_apply(pjson_clone(ducked), ops, false)?
+        let _ = proj_validate_doc(pjson_clone(shifted), dir, false)?
+        let orig_keys = pjson_arr_items(keys)
+        let new_clip = pjson_arr_items(pjson_get(shifted, "clips") ?? PJson.Null)[0]
+        let new_keys = pjson_arr_items(pjson_get(new_clip, "gain_db") ?? PJson.Null)
+        assert new_keys.len() == orig_keys.len()
+        for i in 0..orig_keys.len() {
+            let ov = pjson_as_f64(pjson_get(orig_keys[i], "value") ?? PJson.Null) ?? 0.0
+            let nv = pjson_as_f64(pjson_get(new_keys[i], "value") ?? PJson.Null) ?? 0.0
+            assert std.f64.abs((nv - ov) - delta) < 1e-6
+        }
+        assert pjson_has(new_keys[0], "audio_range")
     }
 }
