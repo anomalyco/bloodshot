@@ -56,9 +56,23 @@ static inline bool bs_cache_disabled(void) {
     return v != NULL && v[0] != '\0' && strcmp(v, "0") != 0;
 }
 
+static inline bool bs_cache_dir_safe(const char *dir) {
+    struct stat st;
+    return dir && lstat(dir, &st) == 0 && S_ISDIR(st.st_mode) &&
+           st.st_uid == geteuid() && (st.st_mode & 0022) == 0;
+}
+
+static inline bool bs_cache_file_safe(const char *path) {
+    struct stat st;
+    return path && lstat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+           st.st_size > 0 && st.st_uid == geteuid() && (st.st_mode & 0022) == 0;
+}
+
 static inline bool bs_cache_mkdir_p(const char *dir) {
     struct stat st;
-    if (stat(dir, &st) == 0) return S_ISDIR(st.st_mode);
+    if (lstat(dir, &st) == 0) {
+        return S_ISDIR(st.st_mode) && st.st_uid == geteuid() && (st.st_mode & 0022) == 0;
+    }
     char buf[PATH_MAX];
     size_t len = strlen(dir);
     if (len == 0 || len >= sizeof(buf)) return false;
@@ -71,7 +85,7 @@ static inline bool bs_cache_mkdir_p(const char *dir) {
         }
     }
     if (mkdir(buf, 0700) != 0 && errno != EEXIST) return false;
-    return stat(buf, &st) == 0 && S_ISDIR(st.st_mode);
+    return bs_cache_dir_safe(buf);
 }
 
 static inline bool bs_cache_dir(char *out, size_t cap) {
@@ -145,12 +159,13 @@ static inline bool bs_cache_read(const char *kind, uint64_t magic, uint64_t vers
     char dir[PATH_MAX], path[PATH_MAX];
     if (!dst || !bs_cache_dir(dir, sizeof(dir))) return false;
     if (!bs_cache_path(path, sizeof(path), dir, kind, device_id, source_hash)) return false;
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) return false;
     struct stat st;
     bool ok = false;
     BsCacheHeader hdr;
     if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 &&
+        st.st_uid == geteuid() && (st.st_mode & 0022) == 0 &&
         (uint64_t)st.st_size == sizeof(BsCacheHeader) + (uint64_t)payload_bytes &&
         bs_cache_read_all(fd, &hdr, sizeof(hdr)) &&
         hdr.magic == magic && hdr.version == version &&

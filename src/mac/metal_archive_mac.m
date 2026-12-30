@@ -181,8 +181,7 @@ static bool archive_try_load(id<MTLDevice> device,
                              MTLPipelineOption pipe_opts,
                              id<MTLComputePipelineState> __strong *out,
                              MTLComputePipelineReflection *__strong *out_ref) {
-    struct stat st;
-    if (stat(dst, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return false;
+    if (!bs_cache_file_safe(dst)) return false;
     MTLBinaryArchiveDescriptor *ad = [MTLBinaryArchiveDescriptor new];
     ad.url = url;
     NSError *ignored = nil;
@@ -263,7 +262,7 @@ static int archive_lock_acquire(const char *dir, const char *lock_name) {
     char lockPath[PATH_MAX];
     int n = snprintf(lockPath, sizeof(lockPath), "%s/%s", dir, lock_name);
     if (n <= 0 || (size_t)n >= sizeof(lockPath)) return -1;
-    int fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    int fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return -1;
     while (flock(fd, LOCK_EX) != 0) {
         if (errno == EINTR) continue;
@@ -377,8 +376,7 @@ id<MTLLibrary> bs_metal_archive_open_library(id<MTLDevice> device, NSURL *url, d
     if (out_lib_ms) *out_lib_ms = 0.0;
     const char *dst = (device && url) ? url.fileSystemRepresentation : NULL;
     if (!dst) return nil;
-    struct stat st;
-    if (stat(dst, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return nil;
+    if (!bs_cache_file_safe(dst)) return nil;
     const bool measure = out_lib_ms && getenv("BLOODSHOT_GPU_INFO") != NULL;
     const uint64_t t0 = measure ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0u;
     NSError *ignored = nil;
@@ -508,8 +506,7 @@ static NSURL *render_archive_url(const char *kind, BsMetalDigest digest,
 static id<MTLRenderPipelineState> render_try_load(id<MTLDevice> device,
                                                   MTLRenderPipelineDescriptor *desc,
                                                   NSURL *url, const char *dst) {
-    struct stat st;
-    if (stat(dst, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return nil;
+    if (!bs_cache_file_safe(dst)) return nil;
     MTLBinaryArchiveDescriptor *ad = [MTLBinaryArchiveDescriptor new];
     ad.url = url;
     NSError *ignored = nil;
