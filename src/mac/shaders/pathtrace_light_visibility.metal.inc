@@ -178,7 +178,7 @@ float3 visibility_skipped(World scene,device const Object *objects,device const 
                           float time,float start,uint ignore,bool clear_shadow,int star,
                           thread bool &skipped,thread float &hitDist) {
     const bool toStar=has_stars && star>=0;
-    if (!has_panes && !has_null_medium_tlas && !ignore && !clear_shadow &&
+    if (!has_panes && !has_null_medium_tlas && (!has_shadow_groups || !ignore) && !clear_shadow &&
         (!has_hetero_medium || scene.coverage.within==0u)) {
         if (toStar) {
             Query test;

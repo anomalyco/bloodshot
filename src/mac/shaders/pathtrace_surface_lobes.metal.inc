@@ -47,7 +47,7 @@ Lobes finish(Surface s, device const Object &o,float3 view,device const MapBank 
     Lobes m;
     m.frame = s.frame;
     m.coatFrame = s.coatFrame;
-    m.through = o.finish.w==0 ? max(0.f, o.lamp.z) : 0.f;
+    m.through = has_diffuse_transmission && o.finish.w==0 ? max(0.f, o.lamp.z) : 0.f;
     m.facet = s.geometric;
     m.err = s.err;
     m.footprint=s.footprint;

@@ -47,7 +47,7 @@ inline float3x3 srt_eval(float4 q0,float4 q1,float3 s0,float3 s1,float t) {
 float3x3 object_basis(device const Object &o,float time) {
     float3x3 m=float3x3(o.x.xyz,o.y.xyz,o.z.xyz);
 #if MOVING
-    if (o.closeOrigin.w==3.f) {
+    if (has_srt && o.closeOrigin.w==3.f) {
         // Match the 9-keyframe (8-segment) piecewise-linear SLERP uploaded to MetalRT
         // so reconstructed hit positions and shading normals align with the TLAS.
         float3 s0,s1;
@@ -61,7 +61,7 @@ float3x3 object_basis(device const Object &o,float time) {
         float3x3 m1=srt_eval(q0,q1,s0,s1,float(k+1u)*.125f);
         return float3x3(mix(m0[0],m1[0],f),mix(m0[1],m1[1],f),mix(m0[2],m1[2],f));
     }
-    if (o.closeOrigin.w>0) {
+    if (has_instance_motion && o.closeOrigin.w>0) {
         m[0]=mix(m[0],o.closeX.xyz,time);
         m[1]=mix(m[1],o.closeY.xyz,time);
         m[2]=mix(m[2],o.closeZ.xyz,time);

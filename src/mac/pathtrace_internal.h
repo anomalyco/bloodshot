@@ -203,7 +203,7 @@ typedef struct {
     simd_float4 fuzz, surface, aux_maps, spec_tint;
     simd_float4 nx, ny, nz;  // inverse transpose; w = area, light selection PDF, CDF
     simd_uint4 span;
-    simd_uint4 label;        // stable draw ordinal, material fingerprint
+    simd_uint4 label;        // draw ordinal, material ID, then studio links or panel bounds
 } BsObject;
 static_assert(sizeof(BsObject) == BsInstanceFloats * sizeof(float) + 80 && sizeof(BsObject) == 496);
 
@@ -526,6 +526,7 @@ void bs_maps_set_mat_ext(id<MTLBuffer> buf);
 void bs_maps_set_mediums(id<MTLBuffer> buf);
 // True when the bound mediums buffer holds any ior == 1 instance.
 bool bs_maps_has_null_mediums(void);
+enum { BsSmallLightPickMax = 16, BsPanelLoopMax = 8 };
 void bs_maps_set_light_tree(id<MTLBuffer> buf);
 bool bs_trace_light_tree_prepare(BsTrace *frame, uint32_t lights, bool hasPower, char *err, size_t cap);
 // Mean linear red-channel transmittance of a Spot3D gobo binding (defined in pathtrace_light_mac.m).

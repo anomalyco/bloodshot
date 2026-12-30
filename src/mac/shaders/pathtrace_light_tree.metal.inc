@@ -241,12 +241,8 @@ inline float light_tree_pmf(device const MapBank &bank, float3 p, float3 n, uint
     return 0.f;
 }
 
-// Below BS_LIGHT_TREE_AUTO_MIN (16 finite lights, plus up to 1 distant sun),
-// evaluate exact per-emitter local importance directly so away-facing strong
-// spotlights and one-sided panels cannot starve weak local lights (and without
-// merged-cone bloat). Above this cap, forced-off BLOODSHOT_LIGHT_TREE=0 keeps
-// the O(log N) global CDF.
-constant uint kSmallLightPickMax = 16u;
+// Evaluate local importance directly for small sets without a tree. The
+// host supplies the same cap to the PSO key and the runtime fallback.
 
 inline bool is_distant_light(device const Object &lamp) {
     return lamp.finish.w == 4.f || lamp.finish.w == 6.f;
@@ -372,12 +368,14 @@ inline bool small_light_sample(device const Object *objects, uint count,
                                thread uint &outIdx, thread float &outPmf) {
     float distMass = 0.f, finMass = 0.f, wSumRaw = 0.f;
     uint active = 0u, lastActive = 0u;
+    float2 pair = 0.f;
     [[unroll(1)]] for (uint k = 0u; k < count; ++k) {
         float pmf = objects[k].ny.w;
         if (!(pmf > 0.f)) continue;
         if (is_distant_light(objects[k])) { distMass += pmf; continue; }
         finMass += pmf;
         float w = small_light_weight(objects[k], p, n);
+        if (count == 2u) pair[k] = w;
         if (w > 0.f) { wSumRaw += w; ++active; lastActive = k; }
     }
     float allMass = distMass + finMass;
@@ -408,6 +406,12 @@ inline bool small_light_sample(device const Object *objects, uint count,
     float floorW = 1e-6f * wSumRaw;
     float wSum = wSumRaw + float(active) * floorW;
     float target = uf * wSum, run = 0.f, chosenW = 0.f;
+    if (count == 2u) {
+        // Both lights are active. Reuse their evaluated weights in CDF order.
+        outIdx = target < pair.x + floorW ? 0u : 1u;
+        outPmf = finMass * ((pair[outIdx] + floorW) / wSum);
+        return outPmf > 0.f;
+    }
     uint chosen = lastActive;
     [[unroll(1)]] for (uint k = 0u; k < count; ++k) {
         if (!(objects[k].ny.w > 0.f) || is_distant_light(objects[k])) continue;
@@ -448,7 +452,7 @@ inline float small_light_pmf(device const Object *objects, uint count,
 inline float finite_light_pmf(device const MapBank &bank, device const Object *objects,
                               uint count, float3 p, float3 n, uint lightIdx) {
     if (use_light_tree(bank)) return light_tree_pmf(bank, p, n, lightIdx);
-    if (count > 1u && count <= kSmallLightPickMax)
+    if (has_small_light_pick && count > 1u && count <= kSmallLightPickMax)
         return small_light_pmf(objects, count, p, n, lightIdx);
     return objects[lightIdx].ny.w;
 }

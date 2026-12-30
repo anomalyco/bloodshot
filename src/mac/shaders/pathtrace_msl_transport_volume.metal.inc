@@ -151,6 +151,21 @@ void deposit(constant Camera &cam,Light value,thread float4 &a,thread float4 &b,
 // (planar_lights). Rejects only rays that cannot hit any emitter, keeping
 // the actual first_hit result bit-identical.
 inline bool glass_nee_may_hit(device const Object *objects, uint lightCount, float3 start, float3 dir) {
+    if (lightCount>kPanelLoopMax) {
+        float2 x=as_type<float2>(objects[0].label.zw);
+        float2 y=as_type<float2>(objects[1].label.zw);
+        float2 z=as_type<float2>(objects[2].label.zw);
+        float3 a=float3(x.x,y.x,z.x)-start, b=float3(x.y,y.y,z.y)-start;
+        float3 pad=1e-4f*max(float3(1.f),max(abs(a),abs(b)));
+        // A parallel slab can only enlarge the interval.
+        bool3 parallel=abs(dir)<1e-20f;
+        float3 inv=1.f/select(dir,float3(1.f),parallel);
+        a=(a-pad)*inv;
+        b=(b+pad)*inv;
+        float3 nearT=select(min(a,b),float3(-INFINITY),parallel);
+        float3 farT=select(max(a,b),float3(INFINITY),parallel);
+        return max(0.f,max(nearT.x,max(nearT.y,nearT.z)))<=min(farT.x,min(farT.y,farT.z));
+    }
     for (uint li=0; li<lightCount; ++li) {
         device const Object &lp=objects[li];
         float kw=lp.finish.w;
@@ -422,7 +437,7 @@ __attribute__((noinline)) int eval_hetero_segment(
     last_pdf = lit && !lobe.sealed ? phase_value(lobe, d) : 0.f; last_dist = 0;
     // Fire and cold jets are not sampled above, so the bounce still has to bring their light.
     if (last_pdf > 0.f) fireMirror = 1;
-    if (has_lights) { last_lt_pos = p; last_lt_n = 0; }
+    if (has_light_tree || has_small_light_pick) { last_lt_pos = p; last_lt_n = 0; }
     guideChain = false; fogPath = false;
     receiver = false; caustic = false;
     if (heteroScatters < hm.meta.z) { ++heteroScatters; ++limit; }

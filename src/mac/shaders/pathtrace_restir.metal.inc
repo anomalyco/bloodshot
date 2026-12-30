@@ -48,7 +48,7 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
         uint lightCount=uint(cam.limits.y);
         if (use_light_tree(bank)) {
             if (!light_tree_sample(bank,objects,pos,light_tree_normal(m),pick,j,p_sel)) return dark;
-        } else if (lightCount>1u && lightCount<=kSmallLightPickMax) {
+        } else if (has_small_light_pick && lightCount>1u && lightCount<=kSmallLightPickMax) {
             if (!small_light_sample(objects,lightCount,pos,light_tree_normal(m),pick,j,p_sel)) return dark;
         } else {
             uint lo=0, hi=lightCount-1;

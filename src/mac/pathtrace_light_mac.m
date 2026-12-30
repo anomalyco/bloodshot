@@ -211,6 +211,38 @@ static inline void lt_fill_finite(const BsObject *o, uint32_t idx, BsLightTreeIn
     else if (out->flux > 1e30f) out->flux = 1e30f;
 }
 
+// The global CDF already samples in proportion to sqrt(peak flux). When
+// similar panels look like one source from the camera target, descending
+// a tree per bounce buys little additional spatial discrimination. Keep
+// local importance for mixed rigs, widely separated lamps and large sets.
+static bool compact_panel_array(const BsObject *objects, uint32_t count, const float *camera) {
+    simd_float3 lo = simd_make_float3(INFINITY, INFINITY, INFINITY), hi = -lo;
+    float low = INFINITY, high = 0.f;
+    simd_float3 target = simd_make_float3(camera[BS_CAM_TARGET_X], camera[BS_CAM_TARGET_Y], camera[BS_CAM_TARGET_Z]);
+    simd_float3 axis = simd_normalize(objects[0].z.xyz);
+    for (uint32_t j = 0; j < count; ++j) {
+        const BsObject *o = objects + j;
+        if (o->finish.w != BS_DRAW_STUDIO_LIGHT || !(o->ny.w > 0.f) ||
+            (o->cone.x > 0.f) != (objects[0].cone.x > 0.f) ||
+            !(simd_dot(axis, simd_normalize(o->z.xyz)) > 0.95f)) return false;
+        float flux = o->nx.w * lt_emit_energy(o->emit.xyz);
+        // Even aligned panels can straddle a one-sided cutoff at grazing angles.
+        simd_float3 toward = simd_normalize(target - o->origin.xyz);
+        float facing = simd_dot(simd_normalize(o->z.xyz), toward);
+        if (!((o->cone.x > 0.f ? facing : fabsf(facing)) > 0.5f)) return false;
+        low = fminf(low, flux);
+        high = fmaxf(high, flux);
+        simd_float3 halfSize = 0.5f * (simd_abs(o->x.xyz) + simd_abs(o->y.xyz));
+        lo = simd_min(lo, o->origin.xyz - halfSize);
+        hi = simd_max(hi, o->origin.xyz + halfSize);
+    }
+    simd_float3 center = 0.5f * (lo + hi);
+    // One stop of flux variation, with the enclosing sphere subtending
+    // at most ~40 degrees (radius <= one third of the distance).
+    return low > 0.f && high <= 2.f * low &&
+           2.25f * simd_length_squared(hi - lo) <= simd_length_squared(center - target);
+}
+
 bool bs_trace_light_tree_prepare(BsTrace *frame, uint32_t lights, bool hasPower,
                                  char *err, size_t cap) {
     frame->lightTree = nil;
@@ -243,6 +275,8 @@ bool bs_trace_light_tree_prepare(BsTrace *frame, uint32_t lights, bool hasPower,
     }
     const uint32_t minFinite = (mode == BS_LIGHT_TREE_MODE_ON) ? 1u : BS_LIGHT_TREE_AUTO_MIN;
     if (finiteCount < minFinite || !(finSum > 0.0)) return true;
+    if (mode == BS_LIGHT_TREE_MODE_AUTO && lights > BsSmallLightPickMax && lights < 64u &&
+        finiteCount == lights && compact_panel_array(objects, lights, frame->camera)) return true;
 
     id<MTLDevice> dev = bs_metal_device();
     const size_t keyBytes = (size_t)lights * sizeof(BsObject);

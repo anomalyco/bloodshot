@@ -18,7 +18,9 @@ static const char *const names[] = {
     "has_filter", "has_adaptive", "has_knee", "has_procedural",
     "has_lights", "has_split", "has_bounces", "has_standard", "has_panes", "has_thermal",
     "has_subsurface", "has_fiber", "has_local_light", "has_alpha", "has_holdout", "has_cryo", "has_fuzz", "has_pom",
-        "has_mat_ext", "has_hetero_medium", "has_null_medium_tlas", "has_light_tree"
+    "has_mat_ext", "has_hetero_medium", "has_null_medium_tlas", "has_light_tree",
+    "has_small_light_pick", "has_thin_glass", "has_shadow_groups", "has_srt",
+    "has_instance_motion", "has_diffuse_transmission", "has_rough_glass"
 };
 enum {
     Fields = sizeof(names) / sizeof(names[0]),
@@ -135,6 +137,8 @@ NSString *bs_trace_constants(void) {
                      "constant uint kBsCountMask=0x%08xu;\n",
                      (unsigned)BS_SPAN_GROOM,(unsigned)BS_SPAN_PAINT,
                      (unsigned)BS_SPAN_MOVING,(unsigned)BS_SPAN_COUNT_MASK];
+    [s appendFormat:@"constant uint kSmallLightPickMax=%uu;\nconstant uint kPanelLoopMax=%uu;\n",
+                     (unsigned)BsSmallLightPickMax, (unsigned)BsPanelLoopMax];
     return s;
 }
 
@@ -222,12 +226,20 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
     const BsObject *list=frame->objects.contents;
     bool glass=false, panes=false, coat=false, film=false, anyFilmNm=false, water=false, regolith=false, maps=false;
     bool subsurface=false, fiber=false, alpha=false, holdout=false, fuzz=false, pom=false;
+    bool thinGlass=false, shadowGroups=false, srt=false, instanceMotion=false;
+    bool diffuseTransmission=false, roughGlass=false;
     bool standard=false, stars=false, corona=false, dispersion=false, medium=false, weather=false, procedural=false;
     const BsObject *spList=(const BsObject *)frame->spheres.objectsData.bytes;
     const NSUInteger totalObjs=frame->count+frame->spheres.cloudCount;
     for (NSUInteger i=0;i<totalObjs;++i) {
         const BsObject *m=i<frame->count ? list+i : spList+(i-frame->count);
         if (m->finish.w==BS_DRAW_LENS || m->finish.w==BS_DRAW_CRYO || m->finish.w==BS_DRAW_FOG) continue;
+        thinGlass|=m->finish.w==BS_DRAW_INSTANCE && m->media.w>0;
+        shadowGroups|=m->finish.w>0 && m->cone.w>0;
+        srt|=m->closeOrigin.w==BS_MOTION_SRT;
+        instanceMotion|=m->closeOrigin.w>0;
+        diffuseTransmission|=m->finish.w==BS_DRAW_INSTANCE && m->lamp.z>0;
+        roughGlass|=m->finish.w==BS_DRAW_INSTANCE && m->medium.w>1 && m->lamp.y>0;
         stars|=m->finish.w==BS_DRAW_STAR;
         corona|=m->finish.w==BS_DRAW_STAR && (simd_reduce_max(m->cone)>0 || m->optic.w>0);
         standard|=m->finish.w==BS_DRAW_INSTANCE;
@@ -275,7 +287,11 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
         stars,c[BS_CAM_GPU_SUN_INDEX]>0,c[BS_CAM_HDRI_PROB]>0,c[BS_CAM_DI_CANDIDATES]>0,c[BS_CAM_HISTORY_COUNT]>0,
         c[BS_CAM_DENOISE_PASSES]>0,c[BS_CAM_ADAPTIVE_ERROR]>0 && c[BS_CAM_MIN_SPP]<c[BS_CAM_SPP],c[BS_CAM_FIREFLY_LIMIT]>0,procedural,
         c[BS_CAM_GPU_LIGHT_COUNT]>0,c[BS_CAM_SPLIT_GLASS]>0,c[BS_CAM_BOUNCES]>1,standard,panes,frame->plume!=nil,subsurface,fiber,
-        frame->localLight.x>0 || frame->localLight.w>0 || frame->extra.fog0.x>0,alpha,holdout,frame->cryo.lo.w>0,fuzz,pom,matExt,frame->mediums.active,frame->mediums.tlasNulls,frame->lightTree!=nil
+        frame->localLight.x>0 || frame->localLight.w>0 || frame->extra.fog0.x>0,alpha,holdout,frame->cryo.lo.w>0,fuzz,pom,matExt,frame->mediums.active,frame->mediums.tlasNulls,frame->lightTree!=nil,
+        !frame->lightTree && c[BS_CAM_GPU_LIGHT_COUNT]>1 && c[BS_CAM_GPU_LIGHT_COUNT]<=BsSmallLightPickMax,
+        thinGlass, shadowGroups, srt, instanceMotion, diffuseTransmission || matExt,
+        // The dispatch may override filter_glossy after pipeline selection.
+        roughGlass || matExt || frame->extra.fog2.z>0 || getenv("BLOODSHOT_FILTER_GLOSSY")!=NULL
     };
     static_assert(sizeof(active)/sizeof(active[0])==Fields);
     bool sphereEmit=false;
@@ -428,7 +444,7 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
             mathMode=0;
             mathFP=1;
         }
-        // BsControlGeneric enables all 41 feature constants at once for parity
+        // BsControlGeneric enables all feature constants at once for parity
         // checks; size optimization avoids megakernel inlining/unrolling blowup
         // in MTLCompilerService while keeping specialized PSOs on default opt.
         if (generic) {

@@ -90,7 +90,7 @@ Facet surface_facet(device const Object &o, device const Vertex *mesh, device co
     float3 n = normalize(o.nx.xyz*l.x+o.ny.xyz*l.y+o.nz.xyz*l.z);
     float3x3 basis=object_basis(o,time);
 #if MOVING
-    if (o.closeOrigin.w>0) {
+    if (has_instance_motion && o.closeOrigin.w>0) {
         float3x3 cof=float3x3(cross(basis[1],basis[2]),cross(basis[2],basis[0]),cross(basis[0],basis[1]));
         n=normalize(cof*l)*copysign(1.f,dot(basis[0],cof[0]));
     }
@@ -116,7 +116,7 @@ inline float3 triangle_hit_pos(device const Object &o, device const Vertex *mesh
     float3 lp=(1.f-bc.x-bc.y)*p0+bc.x*p1+bc.y*p2;
     float3 org=o.origin.xyz;
 #if MOVING
-    if (o.closeOrigin.w>0) org=mix(org,o.closeOrigin.xyz,time);
+    if (has_instance_motion && o.closeOrigin.w>0) org=mix(org,o.closeOrigin.xyz,time);
 #endif
     return object_basis(o,time)*lp+org;
 }
@@ -150,7 +150,7 @@ inline bool tri_hit_behind(device const Object &o, device const Vertex *vertices
     else { ng = cross(e0, e1); ap = p1; }
     float3 org = o.origin.xyz;
 #if MOVING
-    if (o.closeOrigin.w > 0) org = mix(org, o.closeOrigin.xyz, time);
+    if (has_instance_motion && o.closeOrigin.w > 0) org = mix(org, o.closeOrigin.xyz, time);
 #endif
     float3 rel = basis * ap + (org - origin);
     float dn = dot(dir, ng), num = dot(rel, ng);
@@ -300,7 +300,7 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
             float3 lp=float3(a.p)+(float3(b.p)-float3(a.p))*bc.x+(float3(c.p)-float3(a.p))*bc.y;
             float3 org=o.origin.xyz;
 #if MOVING
-            if (o.closeOrigin.w>0) org=mix(org,o.closeOrigin.xyz,time);
+            if (has_instance_motion && o.closeOrigin.w>0) org=mix(org,o.closeOrigin.xyz,time);
 #endif
             triP=org+basis*lp;
         }

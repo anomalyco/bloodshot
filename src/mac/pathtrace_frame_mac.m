@@ -347,12 +347,20 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
         frame->sceneMin = frame->sceneMax = (simd_float3){0};
     }
     // Conservative check for the glass mirror-NEE analytic panel pre-test:
-    // every visible non-star emitter must be one of <= 8 static unit-square
-    // XY panels, with no screen cards or unregistered emissive meshes.
-    bool planarLights = !moving && lights <= 8 && metas != NULL;
+    // Every visible non-star emitter must be a static unit-square
+    // XY panel, with no screen cards or unregistered emissive meshes.
+    bool planarLights = metas != NULL;
     for (NSUInteger k = 0; planarLights && k < lights; ++k) {
         const Object *o = &objects[k];
         if (o->finish.w == BS_DRAW_STAR || bs_trace_is_field(o->finish.w, o->lamp.w)) continue;
+        // Motion elsewhere in the TLAS does not move this aperture. Require
+        // identical endpoints, including the implicit keys of static instances.
+        if (moving && ((o->span.y & BsTwoPoses) || o->closeOrigin.w != 0 ||
+            simd_any(o->origin.xyz != o->closeOrigin.xyz) || simd_any(o->x.xyz != o->closeX.xyz) ||
+            simd_any(o->y.xyz != o->closeY.xyz) || simd_any(o->z.xyz != o->closeZ.xyz))) {
+            planarLights = false;
+            break;
+        }
         uint32_t mi = (uint32_t)o->finish.z;
         if (mi >= metaCount) { planarLights = false; break; }
         const BsMeshMeta *mm = &metas[mi];
@@ -369,6 +377,28 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
                       o->base.x == 0.f && o->base.y == 0.f && o->base.z == 0.f;
         bool emissive = o->medium.w <= 1.f && o->pbr.y == 0.f && simd_reduce_max(o->emit.xyz) > 0.f;
         if (screen || emissive) planarLights = false;
+    }
+    // For larger rigs, one conservative box test replaces the per-aperture
+    // loop. Only finite stationary panels qualify. The two studio-list words
+    // of label are unused on positive-kind lights (only cards link lists).
+    if (planarLights && lights > BsPanelLoopMax) {
+        simd_float3 lo = simd_make_float3(INFINITY, INFINITY, INFINITY), hi = -lo;
+        for (NSUInteger k = 0; k < lights; ++k) {
+            const Object *o = objects + k;
+            if (o->finish.w != BS_DRAW_STUDIO_LIGHT && o->finish.w != BS_DRAW_SOFTBOX) {
+                planarLights = false;
+                break;
+            }
+            simd_float3 extent = 0.501f * (simd_abs(o->x.xyz) + simd_abs(o->y.xyz)) + 0.001f * simd_abs(o->z.xyz);
+            lo = simd_min(lo, o->origin.xyz - extent);
+            hi = simd_max(hi, o->origin.xyz + extent);
+        }
+        if (planarLights) {
+            for (int axis = 0; axis < 3; ++axis) {
+                simd_float2 interval = simd_make_float2(lo[axis], hi[axis]);
+                objects[axis].label.zw = __builtin_bit_cast(simd_uint2, interval);
+            }
+        }
     }
     frame->planarLightsOnly = planarLights;
     // Keep a single small directional sun from being starved by intense local or large distant emitters (unbiased: MIS uses ny.w).

@@ -2,7 +2,7 @@
         // Refraction must keep the incident path's visibility, even on exit.
         uint reflection_mask=reflected_visibility(o);
         if (glass) {
-            if (o.finish.w==0 && o.media.w>0) {
+            if (has_thin_glass && o.finish.w==0 && o.media.w>0) {
                 float eta=1.f/effIor;
                 float ci=saturate(abs(dot(r.direction,n)));
                 DielectricBoundary b=dielectric_boundary(ci,eta);
@@ -150,7 +150,7 @@
                 trRough=max(trRough,sqrt(minAlpha));
             float3 out;
             bool isTir=false;
-            if (trRough>0.f) {
+            if (has_rough_glass && trRough>0.f) {
                 float alpha=max(1e-4f,trRough*trRough);
                 float2 a=float2(alpha);
                 float3 lv=axes_local(surf.frame,v);
@@ -203,7 +203,7 @@
 #else
                 bool tryGlassNee=inside<0 && surfDepth<4 && surfDepth+1<uint(cam.quality.y) && (!has_cryo || !cold.lo.w);
 #endif
-                if (tryGlassNee && planar_lights && !split_glass(cam) && !has_motion)
+                if (tryGlassNee && planar_lights && !split_glass(cam))
                     tryGlassNee=glass_nee_may_hit(objects,uint(cam.limits.y),ray_origin_err(pos,surf.geometric,surf.err),out);
                 if (tryGlassNee) {
                     float3 start=ray_origin_err(pos,surf.geometric,surf.err);
@@ -346,7 +346,7 @@
                 last_gloss=float3(1.f);
                 if (split) lambda=0;
             }
-            if (trRough>0.f) {
+            if (has_rough_glass && trRough>0.f) {
                 float trAlpha=max(1e-4f,trRough*trRough);
                 spread=max(spread,trAlpha);
                 if (filterGlossy>0.f) minAlpha=filter_glossy_alpha(minAlpha,trAlpha,filterGlossy);
@@ -550,7 +550,7 @@
         if (!is_fiber(m) && (dot(refN,l)<=0 || (m.through==0 && dot(m.facet,l)<=0)) && (m.through==0 || bs.z<m.ps+m.pc)) break;
         Response f=evaluate(m,v,l);
         last_pdf=f.pdf; last_dist=0;
-        if (has_lights) { last_lt_pos=origin; last_lt_n=light_tree_normal(m); }
+        if (has_light_tree || has_small_light_pick) { last_lt_pos=origin; last_lt_n=light_tree_normal(m); }
         if (last_pdf<1e-9f) break;
         if (probeW>0.f) f.diffuse*=1.f-probeW;
         float3 total=f.diffuse+f.gloss;
