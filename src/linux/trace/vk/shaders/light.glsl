@@ -147,6 +147,25 @@ vec4 skyTexel(uint i) {
     return texelAt(cam.skyOffset + i);
 }
 
+bool skyLinear() {
+    return cam.env.x > 0.0 && cam.env.x != floor(cam.env.x);
+}
+
+// Match dome.c:dome_bilinear: repeat in longitude (u in [0, 1]), clamp in latitude (v).
+vec3 skyBilinear(float u, float v) {
+    float fw = float(cam.skySize.x), fh = float(cam.skySize.y);
+    float fx = u * fw - 0.5, fy = clamp(v * fh - 0.5, 0.0, fh - 1.0);
+    float ix = floor(fx), iy = floor(fy);
+    float tx = fx - ix, ty = fy - iy;
+    int ixi = int(ix);
+    uint x0 = ixi < 0 ? cam.skySize.x - 1u : uint(ixi) % cam.skySize.x;
+    uint x1 = x0 + 1u == cam.skySize.x ? 0u : x0 + 1u;
+    uint y0 = uint(iy), y1 = min(y0 + 1u, cam.skySize.y - 1u);
+    uint r0 = y0 * cam.skySize.x, r1 = y1 * cam.skySize.x;
+    return mix(mix(skyTexel(r0 + x0).xyz, skyTexel(r0 + x1).xyz, tx),
+               mix(skyTexel(r1 + x0).xyz, skyTexel(r1 + x1).xyz, tx), ty);
+}
+
 LightSample skyCellFrom(uint row, vec4 v, float cdfNext, vec3 dir) {
     float a = pi / float(cam.skySize.y);
     float b = (float(row) + 0.5) * a;
@@ -174,9 +193,12 @@ vec3 escaped(vec3 d, float pdf, uint back, bool terminal) {
         float az = (d.x == 0.0 && d.z == 0.0) ? 0.0 : atan(d.x, d.z);
         float u = fract(0.5 + (cam.env.z - az) / tau);
         float v = acos(clamp(d.y, -1.0, 1.0)) / pi;
+        bool lin = skyLinear();
+        if (lin && u >= 1.0) u = 0.0;
         uvec2 q = min(cam.skySize - uvec2(1u), uvec2(vec2(u, v) * vec2(cam.skySize)));
         uint idx = q.y * cam.skySize.x + q.x;
         vec4 sv = skyTexel(idx);
+        if (lin) sv.xyz = skyBilinear(u, v);
         if (pdf > 0.0) {
             LightSample env = skyCellFrom(q.y, sv, skyTexel(idx + 1u).w, d);
             sky += env.power * balance(pdf, env.pdf);
@@ -570,6 +592,9 @@ LightSample proposeLight(vec3 p, vec3 ltP, vec3 ltN, float a, float b, float u) 
         float y = float(row);
         float mu = mix(cos(k * y), cos(k * (y + 1.0)), b);
         float r = sqrt(saturate(1.0 - mu * mu));
+        if (skyLinear()) {
+            v.xyz = skyBilinear((float(col) + t) / float(nx), acos(clamp(mu, -1.0, 1.0)) / pi);
+        }
         return skyCellFrom(row, v, cdfNext, vec3(r * sin(phi), mu, r * cos(phi)));
     }
     if (cam.lights == 0u) return emptyLight();

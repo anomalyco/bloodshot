@@ -30,9 +30,6 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   if (w->fog3.x>0.f || w->fog3.y>0.f || w->fog3.z>0.f ||
       w->air0.y>0.f || w->air0.z>0.f || w->air1.x>0.f || w->air1.y>0.f)
     return "Vulkan does not support extended Fog or Air3D fields";
-  if (w->dome && c[BS_CAM_HDRI_SOURCE]>0.f &&
-      c[BS_CAM_HDRI_SOURCE]!=floorf(c[BS_CAM_HDRI_SOURCE]))
-    return "Vulkan does not support Environment3D.linear_filter";
   if (e->groups) return "Vulkan does not support light-group AOVs";
   if (e->matte) return "Vulkan does not support matte AOV";
   if (e->media) return "Vulkan does not support eye-media AOVs";
@@ -78,7 +75,6 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
     if (alpha && m->finish.w) return "Vulkan requires alpha maps on ordinary instances";
     if (m->medium.w>1 && (peak(m->scatter.xyz)>0 || (!alpha && m->optic.w>0)))
       return "Vulkan does not support glass volume scattering";
-    if (m->medium.w>1 && m->lamp.y>0) return "Vulkan does not support rough transmission";
     if (w->bank->meshes[o->mesh].span.count&PaintBit) {
       if (alpha) return "Vulkan does not support painted alpha cutouts";
       key|=Painted|GlossOn;

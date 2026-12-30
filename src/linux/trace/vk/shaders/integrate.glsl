@@ -227,27 +227,53 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
                     continue;
                 }
                 float eta=mediumEta(media,hit.id,m.medium.w,s.front);
-                float ci=saturate(-dot(sn,r.d));
-                float ct=sqrt(saturate(1.-eta*eta*(1.-ci*ci)));
-                vec3 rho=ct>0. && m.film.x>0. ? reflectance(hit.id,s.front ? ci : ct) : vec3(dielectric(ci,eta,ct));
-                vec3 d=reflect(r.d,sn);
-                float chance=(rho.x+rho.y+rho.z)/3.;
-                vec3 radiance;
-                if (ct>0. && p.inside==none && depth+1u<maxDepth && depth<4u &&
-                    glint(Ray(surfOffset(s,s.geometric),d),bounce,width,p.spread,radiance)) {
-                    result.light+=p.weight*rho*radiance;
-                    chance=0.;
+                float trRough=m.finish.w==0. ? m.lamp.y : 0.;
+                vec3 d=r.d;
+                bool transmit=false,tir=false;
+                if (trRough>0.) {
+                    RoughDiel rd=roughDielectric(hit.id,s,r.d,eta,trRough,depth,
+                                                 draw(n,key+8u),draw(n,key+9u),draw(n,key+7u));
+                    if (!rd.ok) break;
+                    p.weight*=rd.scale;
+                    if (!(peak(p.weight)>0.)) break;
+                    d=rd.dir; transmit=rd.transmit; tir=rd.tir;
+                    if (transmit) {
+                        p.inside=mediumStep(media,hit.id,s.front);
+                        p.spread*=eta;
+                        p.caustic=true;
+                    }
+                    float trAlpha=max(1.e-4,trRough*trRough);
+                    p.spread=max(p.spread,trAlpha);
+                    float fg=cam.tuning.w;
+                    if (fg>0.) minAlpha=max(minAlpha,saturate(trAlpha*(fg/(fg+1.))));
+                } else {
+                    float ci=saturate(-dot(sn,r.d));
+                    float ct=sqrt(saturate(1.-eta*eta*(1.-ci*ci)));
+                    vec3 rho=ct>0. && m.film.x>0. ? reflectance(hit.id,s.front ? ci : ct) : vec3(dielectric(ci,eta,ct));
+                    d=reflect(r.d,sn);
+                    tir=!(ct>0.);
+                    float chance=(rho.x+rho.y+rho.z)/3.;
+                    vec3 radiance;
+                    if (ct>0. && p.inside==none && depth+1u<maxDepth && depth<4u &&
+                        glint(Ray(surfOffset(s,s.geometric),d),bounce,width,p.spread,radiance)) {
+                        result.light+=p.weight*rho*radiance;
+                        chance=0.;
+                    }
+                    transmit=ct>0. && draw(n,key+7u)>=chance;
+                    if (transmit) {
+                        p.weight*=(1.-rho)/(1.-chance);
+                        d=unit(eta*r.d+(eta*ci-ct)*sn);
+                        p.inside=mediumStep(media,hit.id,s.front);
+                        p.spread*=eta;
+                        p.caustic=true;
+                    } else if (ct>0.) {
+                        p.weight*=rho/chance;
+                    }
                 }
-                bool transmit=ct>0. && draw(n,key+7u)>=chance;
                 if (transmit) {
-                    p.weight*=(1.-rho)/(1.-chance);
-                    d=unit(eta*r.d+(eta*ci-ct)*sn);
-                    p.inside=mediumStep(media,hit.id,s.front);
-                    p.spread*=eta;
-                    p.caustic=true;
                     if (abs(eta-1.)<1.e-4 && thinCross<16u) { thinCross++; maxDepth++; }
                 } else {
-                    if (ct>0.) { p.weight*=rho/chance; p.receiver=false; }
+                    if (!tir) p.receiver=false;
                     p.mask=bounce;
                     p.lastGloss=vec3(1);
                 }

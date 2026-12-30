@@ -463,3 +463,49 @@ float mediumEta(MediumStack st, uint hitId, float ior, bool entering) {
     float nTo = objects[outer].medium.w;
     return ior == nTo ? 1.0 : ior / nTo;
 }
+
+struct RoughDiel {
+    bool ok, transmit, tir;
+    vec3 dir, scale;
+};
+
+// Isotropic GGX VNDF rough dielectric scatter (mirrors bsdf.c:pt_rough_dielectric).
+RoughDiel roughDielectric(uint id, Surface s, vec3 inDir, float eta, float trRough,
+                          uint depth, float u0, float u1, float u2) {
+    RoughDiel miss = RoughDiel(false, false, false, vec3(0.0), vec3(0.0));
+    float alpha = max(1e-4, trRough * trRough);
+    vec2 a = vec2(alpha);
+    vec3 v = -inDir;
+    vec3 lv = v * s.axes;
+    if (lv.z <= 1e-6) return miss;
+    vec3 lh = normalSample(lv, a, disk(u0, saturate(u1)));
+    vec3 h = unit(s.axes * lh);
+    float vh = dot(v, h);
+    if (vh <= 1e-6) return miss;
+    vh = min(vh, 1.0);
+    float ct = sqrt(saturate(1.0 - eta * eta * (1.0 - vh * vh)));
+    vec3 rho = ct > 0.0
+        ? (objects[id].film.x > 0.0 ? reflectance(id, s.front ? vh : ct) : vec3(dielectric(vh, eta, ct)))
+        : vec3(1.0);
+    float fr = clamp((rho.x + rho.y + rho.z) * (1.0 / 3.0), 0.0, 1.0);
+    float p = depth < 4u ? max(fr, 0.15) : fr;
+    bool isTir = false;
+    if (fr <= 1e-6) p = 0.0;
+    else if (fr >= 1.0 - 1e-6 || ct <= 0.0) { p = 1.0; isTir = ct <= 0.0; }
+    bool doReflect = p >= 1.0 || (p > 0.0 && u2 < p);
+    vec3 outDir;
+    vec3 scale;
+    if (doReflect) {
+        outDir = unit(reflect(inDir, h));
+        vec3 loV = outDir * s.axes;
+        if (loV.z <= 0.0 || dot(outDir, s.geometric) <= 0.0) return miss;
+        scale = (rho / p) * smith(loV, a);
+    } else {
+        outDir = unit(eta * inDir + (eta * vh - ct) * h);
+        vec3 loV = outDir * s.axes;
+        if (loV.z >= 0.0 || dot(outDir, s.geometric) >= 0.0 || dot(outDir, -h) <= 0.0) return miss;
+        scale = ((vec3(1.0) - rho) / max(1.0 - p, 1e-6)) * smith(vec3(loV.x, loV.y, -loV.z), a);
+    }
+    if (!(peak(scale) > 0.0)) return miss;
+    return RoughDiel(true, !doReflect, isTir, outDir, scale);
+}
