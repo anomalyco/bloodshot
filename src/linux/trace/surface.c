@@ -523,15 +523,20 @@ static bool receiver(const World *w,unsigned id,V start,V axis,float reach,float
   Ray ray={start,-axis};
   Hit h=pt_hit(w,ray,time,NearestShadow,0,reach);
   if (h.id!=id) return false;
+  const Object *o=w->objects+id;
+  const Material *m=&o->m;
+  bool has_metal_map=m->emit.w>0.f && (m->pbr.x || m->pbr.z);
   if (pt_is_sphere_hit(w,id)) {
     V hp=start-axis*h.t;
     V n=pt_sphere_hit_frame(w->spheres,h.tri,time,axis,&hp);
     if (dot(n,axis)*side<.66f) return false;
+    if (has_metal_map) {
+      float metal=pt_sphere_surface(w,h,ray,time,width,basis(-axis),false).metal;
+      if (metal>=1.f || (metal>0.f && metal_u<metal)) return false;
+    }
     *out=(SkinPoint){hp,n,n};
     return true;
   }
-  const Object *o=w->objects+id;
-  const Material *m=&o->m;
   Face f=face(w,h,time);
   Triangle t=f.t;
   V n=f.normal;
@@ -539,7 +544,6 @@ static bool receiver(const World *w,unsigned id,V start,V axis,float reach,float
   V g=dot(n,t.g)>0 ? t.g : -t.g;
   const BsMatExt *ext=m->finish.w==0 ? o->ext : NULL;
   bool has_sss_mask=ext && (ext->present_bits&(1u<<BS_MAT_EXT_SUBSURFACE));
-  bool has_metal_map=m->emit.w>0.f && (m->pbr.x || m->pbr.z);
   if (m->maps.y || m->maps.z || has_sss_mask || has_metal_map) {
     V2 st=t.st+h.u*t.u+h.v*t.v;
     UV uv=footprint(st,t.u,t.v,t.edge,t.other,-axis,m->maps.w,width,basis(-axis));

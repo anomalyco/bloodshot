@@ -7,12 +7,16 @@ float3 tissue_radial(float r,float3 d) {
     return .25f*(t+t*t*t)/d;
 }
 struct SkinPoint { float3 p, n, facet; };
+inline bool tissue_metal_reject(float metal, float metal_u) {
+    return metal >= 1.f || (metal > 0.f && metal_u < metal);
+}
 // A unique first hit, never the nearest *matching* hit behind an obstruction.
 // Also check oriented normals and the linear tissue mask at the other end.
 bool tissue_hit(World scene, device const Object &o, device const Vertex *mesh,
                 device const uint *ix, device const MapBank &bank,uint id,
                 float3 start,float3 axis,float distance,float time,float pitch,
                 float side,float metal_u,thread SkinPoint &out) {
+    bool hasMetalMap=o.emit.w>0.f && (o.pbr.x>0.f || o.pbr.z>0.f);
 #if SPECIALIZE
     if (has_spheres && sphere_is_hit(scene.spheres, id)) {
         SphereQueryHit sh = sphere_query_closest(scene.spheres, ray(start, -axis, 0.f, distance), 2u, distance, time);
@@ -20,6 +24,11 @@ bool tissue_hit(World scene, device const Object &o, device const Vertex *mesh,
         float3 hp = start - sh.distance * axis;
         float3 n = sphere_hit_frame(scene.spheres, sh.primitive_id, time, axis, hp);
         if (dot(n, axis) * side < .66f) return false;
+        if (has_maps && hasMetalMap) {
+            float metal = sphere_surface(o, bank, scene.spheres, sh.primitive_id, n,
+                                         axis, pitch, cone_footprint(-axis, pitch)).metallic;
+            if (tissue_metal_reject(metal, metal_u)) return false;
+        }
         out = SkinPoint{hp, n, n};
         return true;
     }
@@ -35,7 +44,6 @@ bool tissue_hit(World scene, device const Object &o, device const Vertex *mesh,
     float3 n=f.n;
     device const MatExt *ext=(has_mat_ext && o.finish.w==0) ? mat_ext_lookup(bank,o.label.x) : nullptr;
     bool hasSssMask=has_mat_ext && ext && (ext->present_bits & kExtSubsurface);
-    bool hasMetalMap=o.emit.w>0.f && (o.pbr.x>0.f || o.pbr.z>0.f);
     if (has_maps && (any(o.maps.yz>0) || hasSssMask || hasMetalMap)) {
         float3x3 basis=object_basis(o,time);
         float2 uv=f.a.uv+(f.b.uv-f.a.uv)*b.x+(f.c.uv-f.a.uv)*b.y;
@@ -55,7 +63,7 @@ bool tissue_hit(World scene, device const Object &o, device const Vertex *mesh,
             float metal=o.emit.w;
             if (o.pbr.x>0.f) metal*=image_map(bank,o.pbr.x,tex,false).b;
             if (o.pbr.z>0.f) metal*=image_map(bank,o.pbr.z,tex,false).r;
-            if (metal>=1.f || (metal>0.f && metal_u<metal)) return false;
+            if (tissue_metal_reject(metal,metal_u)) return false;
         }
         // Diffuse the irradiance caught by the relief here, not a smooth
         // sheet or the bump under the camera ray. Only the receiving cosine
