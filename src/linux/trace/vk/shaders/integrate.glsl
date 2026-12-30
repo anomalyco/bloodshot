@@ -26,6 +26,84 @@ vec4 fog(Ray r,float t,float walked,float prior) {
     return vec4(color,opacity);
 }
 
+// Local static Mist3D pockets (mirrors transport.h:pt_noise and air.c:pt_mist).
+float mistNoise(vec3 p) {
+    vec3 a=floor(p),u=p-a;
+    u=u*u*(3.-2.*u);
+    ivec3 c=ivec3(clamp(a,vec3(-2.e9),vec3(2.e9)));
+    uint k=uint(c.x)+379u*uint(c.y)+104729u*uint(c.z);
+    vec4 lo=vec4(number(hash32(k)),number(hash32(k+1u)),number(hash32(k+379u)),number(hash32(k+380u)));
+    k+=104729u;
+    vec4 hi=vec4(number(hash32(k)),number(hash32(k+1u)),number(hash32(k+379u)),number(hash32(k+380u)));
+    vec4 q=lo+u.z*(hi-lo);
+    vec2 rows=q.xz+u.x*(q.yw-q.xz);
+    return mix(rows.x,rows.y,u.y);
+}
+vec2 mistEddy(vec2 p,vec2 axis,float strength) {
+    vec2 d=p-axis;
+    float a=strength/(.065+dot(d,d));
+    return axis+cos(a)*d+sin(a)*vec2(-d.y,d.x);
+}
+float mistFilament(vec3 q,float roll,float seed) {
+    float core=saturate(1.-dot(q,q)),a=seed+.47*roll;
+    vec3 b=vec3(q.xy,.033*q.z)+vec3(.018,-.035,.04)*roll;
+    vec2 curls=.012*vec2(mistNoise(121.*b+seed),mistNoise(139.*b-seed));
+    curls+=.032*vec2(mistNoise(29.*b+seed),mistNoise(31.*b-seed));
+    curls+=.085*vec2(mistNoise(9.*b+seed),mistNoise(11.*b-seed));
+    vec2 p=q.xy+.811*(curls-.063);
+    p+=.037*sin(11.*p.yx+cos(7.*p+seed)+a)+.008*sin(53.*p.yx+.12*q.z-a);
+    p.x+=.10*sin(6.*p.y+.086*q.z-a);
+    p.y+=.213*sin(5.*p.x+.108*q.z+seed)+.076*sin(10.*p.x+.38*q.z+a);
+    p=mistEddy(p,vec2(-.32,.055+.018*q.z),.327+.372*roll);
+    p=mistEddy(p,vec2(.31,-.053+.08*cos(2.*a)),-.363-.352*roll);
+    p+=.067*sin(15.*p.yx+1.7*sin(6.*p+.14*q.z)+a);
+    p=mistEddy(p,vec2(.19*cos(a),.103*sin(seed)),.125+.137*roll);
+    p+=.021*sin(49.*p.yx+1.36*cos(23.*p+seed)+a);
+    p+=.007*cos(119.*p.yx+.8*sin(47.*p+seed)+a);
+    float u=p.y+.04*sin(12.*p.x+seed)+.019*q.z,group=.5+.5*cos(10.*p.x+.39*q.z-a);
+    float edge=u-.017-.098*group,wisp=u+.064+.153*sin(6.23*p.x+.06*q.z+a);
+    float body=.187*exp2(-17.*sq(u))+.479*exp2(-115.*sq(u))+1.27*exp2(-1921.*sq(u))+2.98*exp2(-18300.*sq(u));
+    float fringe=1.36*exp2(-4600.*sq(edge))+1.23*exp2(-4190.*sq(wisp))+
+                 .91*exp2(-8230.*sq(wisp+.093*group))+.24*exp2(-115.*sq(wisp));
+    return core*(.001+body+fringe)*exp2(-2.26*sq(q.z));
+}
+vec2 mistColumn(Object o,Ray r,float end,float phase) {
+    mat3 dual=mat3(o.nx.xyz,o.ny.xyz,o.nz.xyz);
+    vec3 p=(r.o-o.offset.xyz)*dual,d=r.d*dual;
+    float inv=inversesqrt(max(dot(d,d),1.e-24));
+    d*=inv;
+    float t=dot(p,d);
+    vec3 h=p-d*t;
+    float k=1.-dot(h,h);
+    if (k<=0.) return vec2(0);
+    float rk=sqrt(k),a=max(-rk,t),b=end<far ? min(rk,t+end/inv) : rk;
+    if (b<=a) return vec2(0);
+    float tMid=max(0.,(.5*(a+b)-t)*inv);
+    float mid=sq(.5*(a+b)),v=sq(.5*(b-a));
+    float mass=sq(k-mid)+(2.*mid-2.*k/3.)*v+.2*v*v;
+    float span=(b-a)*inv;
+    if (o.cone.y==0.) return vec2(span*mass,tMid);
+    float seed=tau*fract(o.cone.z*.618034),sum=0.;
+    for (uint j=0u;j<24u;j++) sum+=mistFilament(h+d*mix(a,b,(float(j)+phase)/24.),o.cone.x,seed);
+    return vec2(span*mix(mass,sum/24.,o.cone.y),tMid);
+}
+void applyMist(Ray r,float end,Net n,float fogDist,float fogOp,inout vec3 weight,inout vec3 sum) {
+    float phase=draw(Net(n.seed+0x391b31u,n.index),0u);
+    vec3 optical=vec3(0),source=vec3(0);
+    for (uint j=0u;j<cam.mists;j++) {
+        Object o=objects[objects[cam.draws-1u-j].light];
+        vec2 col=mistColumn(o,r,end,fract(phase+.618034*float(j)));
+        vec3 depth=o.medium.xyz*col.x,src=o.base.xyz;
+        if (hasFog && peak(depth)>0.) {
+            vec4 f=fog(r,col.y,fogDist,fogOp);
+            if (f.w>0.) src=mix(src,f.xyz,f.w);
+        }
+        optical+=depth; source+=depth*src;
+    }
+    vec3 trans=exp(-optical);
+    sum+=weight*(1.-trans)*source/max(optical,vec3(1.e-10));
+    weight*=trans;
+}
 // Inverse legacy AgX view transform for straight print ink (mirrors
 // src/linux/trace/print.h and src/gpu/color_transfer_abi.h).
 vec3 agxSigmoid(vec3 x) {
@@ -63,6 +141,7 @@ struct Path {
 };
 
 bool glint(Ray ray,uint mask,float width,float pitch,out vec3 color) {
+    if (hasMist && cam.mists!=0u) return false;
     Hit h=traceRay(ray,mask,0.,far,0u,false);
     if (h.id==none) {
         if (cam.shutter.z==0.) return false;
@@ -86,13 +165,13 @@ bool autoClearShadow() {
            cam.reuse.z==0. && cam.quality.y>=4.;
 }
 
-Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
+Result integrate(Lens lens,vec2 pos,uint pixel,Net n0) {
     Net n=n0;
     Result result=Result(vec3(0),vec3(0),none,vec4(0,0,0,60000),vec4(1,1,1,-1),0.);
     bool split=cam.quality.z>0.;
     vec3 diffPart=vec3(0),sumAfter0=vec3(0);
-    float baseSpread=2.*cam.eye.w/float(cam.size.y);
-    Path p=Path(primary(axes,pos,n),1u,none,vec3(1),vec3(0),baseSpread,false,false);
+    float baseSpread=2.*lens.slope/float(cam.size.y);
+    Path p=Path(primary(lens,pos,n),1u,none,vec3(1),vec3(0),baseSpread,false,false);
     MediumStack media=emptyMedia();
     uint thinCross=0u,maxDepth=uint(cam.quality.y);
     float pdf=0.,lastDist=0.,width=0.,minAlpha=0.,walked=0.,opacity=0.,lambda=0.;
@@ -118,6 +197,8 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
             bool terminal=depth==maxDepth;
             Ray r=p.ray;
             Hit hit=traceRay(r,p.mask,0.,far,0u,false);
+            if (hasMist && cam.mists!=0u && p.inside==none && (depth==0u || (depth==1u && pdf==0.)))
+                applyMist(r,hit.t,n,depth==0u ? 0. : walked,opacity,p.weight,result.light);
             if (hit.id==none) {
                 uint back=depth==0u && cam.backdrop!=none ? pixel : none;
                 result.light+=p.weight*escaped(r.d,pdf,back,terminal);
@@ -125,7 +206,7 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
             }
             if (depth==0u) {
                 result.id=hit.id;
-                result.normalZ.w=hit.t*dot(r.d,axes[2]);
+                result.normalZ.w=hit.t*dot(r.d,lens.axes[2]);
             } else if (branch==0u && depth==1u) result.second=hit.t;
             Object m=objects[hit.id];
             if (hasHoldout && depth==0u && p.mask==1u && isHoldout(m)) {
@@ -134,7 +215,7 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
                     bg*=1.-m.lamp.x;
                     vec3 ink=m.cone.xyz;
                     if (hasMaps && m.maps.x>0.) {
-                        Surface hs=surfaceAt(hit,r,width+p.spread*hit.t,axes,true,false);
+                        Surface hs=surfaceAt(hit,r,width+p.spread*hit.t,lens.axes,true,false);
                         ink*=hs.base/max(m.base.xyz,vec3(1.e-5));
                     }
                     bg+=printNegative(ink)*(m.lamp.x/max(1.e-5,cam.quality.w));
@@ -150,13 +231,55 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
                 walked+=hit.t;
             }
             if (hasGlass && p.inside!=none) {
-                vec3 sigma=objects[p.inside].medium.xyz;
-                vec3 att=exp(-sigma*hit.t);
-                if (objects[p.inside].pbr.y==0.) {
-                    vec3 integral=mix(vec3(hit.t),(1.-att)/max(sigma,vec3(1.e-6)),greaterThan(sigma,vec3(1.e-6)));
-                    result.light+=p.weight*objects[p.inside].emit.xyz*integral;
+                Object med=objects[p.inside];
+                vec3 sigmaA=med.medium.xyz,sigmaS=med.scatter.xyz;
+                float flight=hit.t;
+                if (hasScatter && (sigmaS.x!=sigmaS.y || sigmaS.y!=sigmaS.z)) {
+                    vec3 sigmaT=sigmaA+sigmaS,trD=exp(-sigmaT*hit.t);
+                    if (med.pbr.y==0. && peak(med.emit.xyz)>0.) {
+                        vec3 integral=mix(vec3(hit.t),(1.-trD)/max(sigmaT,vec3(1.e-6)),greaterThan(sigmaT,vec3(1.e-6)));
+                        result.light+=p.weight*med.emit.xyz*integral;
+                    }
+                    if (terminal) p.weight*=trD;
+                    else {
+                        vec3 cw=max(p.weight,vec3(0));
+                        float wsum=cw.x+cw.y+cw.z;
+                        vec3 cc=wsum>1.e-12 ? cw/wsum : vec3(1./3.);
+                        float uCh=number(hash32((n.seed+key+0x9e3779b9u*n.index)^0x6b2f91d3u));
+                        float uT=clamp(draw(n,key+4u),1.e-6,1.-1.e-6);
+                        float stK=(uCh<cc.x || (cc.y<=0. && cc.z<=0.)) ? sigmaT.x :
+                                  ((uCh<cc.x+cc.y || cc.z<=0.) ? sigmaT.y : sigmaT.z);
+                        float t=stK>0. ? -log(uT)/stK : hit.t;
+                        if (t<hit.t) {
+                            flight=t;
+                            vec3 tr=exp(-sigmaT*t);
+                            p.weight*=(sigmaS*tr)/max(dot(cc,sigmaT*tr),1.e-20);
+                        } else p.weight*=trD/max(dot(cc,trD),1.e-20);
+                    }
+                } else {
+                    if (hasScatter) {
+                        float sr=(hasAlpha && alphaBinding(med)!=0.) ? peak(sigmaS) : med.optic.w;
+                        if (sr>0.) flight=min(flight,-log(draw(n,key+4u))/sr);
+                    }
+                    vec3 att=exp(-sigmaA*flight);
+                    if (med.pbr.y==0. && peak(med.emit.xyz)>0.) {
+                        vec3 integral=mix(vec3(flight),(1.-att)/max(sigmaA,vec3(1.e-6)),greaterThan(sigmaA,vec3(1.e-6)));
+                        result.light+=p.weight*med.emit.xyz*integral;
+                    }
+                    p.weight*=att;
                 }
-                p.weight*=att;
+                if (hasScatter && flight<hit.t) {
+                    float a=draw(n,key+8u),g=med.detail.z;
+                    float mu=abs(g)<.001 ? 2.*a-1. : (1.+g*g-sq((1.-g*g)/(1.-g+2.*g*a)))/(2.*g);
+                    vec3 dir=basis(r.d)*vec3(disk(draw(n,key+9u),saturate(1.-mu*mu)),mu);
+                    p.ray=Ray(r.o+flight*r.d,dir);
+                    width+=flight*p.spread; p.spread=max(p.spread,.35);
+                    float fg=cam.tuning.w;
+                    if (fg>0.) minAlpha=max(minAlpha,saturate(.35*(fg/(fg+1.))));
+                    p.lastGloss=vec3(0); p.receiver=false; fogPath=false;
+                    pdf=0.; lastDist=0.; lastLtPos=p.ray.o; lastLtN=vec3(0); p.mask=4u;
+                    continue;
+                }
             }
             if (m.finish.w>0. || (!terminal && m.medium.w<=1. && m.pbr.y==0. && peak(m.emit.xyz)>0.)) {
                 if (hasGlass && p.receiver && p.caustic && p.inside==none && autoClearShadow()) break;
@@ -179,7 +302,7 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
             }
             if (terminal) break;
             width+=p.spread*hit.t;
-            Surface s=surfaceAt(hit,r,width,depth==0u ? axes : basis(r.d),depth==0u && p.mask==1u,depth<2u);
+            Surface s=surfaceAt(hit,r,width,depth==0u ? lens.axes : basis(r.d),depth==0u && p.mask==1u,depth<2u);
             if (hasGlass && m.medium.w>1. && m.media.w==0. && !s.front &&
                 media.n>0u && media.id[media.n-1u]!=hit.id) {
                 p.inside=mediumStep(media,hit.id,false);

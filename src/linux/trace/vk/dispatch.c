@@ -48,16 +48,17 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   if (e->matte) return "Vulkan does not support matte AOV";
   if (e->media) return "Vulkan does not support eye-media AOVs";
   if (w->bank->grooms) return "Vulkan does not support grooms";
-  if (w->bank->deform || c[BS_CAM_CLOSE_TAN_HALF_FOV]) return "Vulkan does not support motion blur";
+  if (w->bank->deform) return "Vulkan does not support motion blur";
   if (c[BS_CAM_DI_CANDIDATES]) return "Vulkan does not support reservoir reuse";
   if (c[BS_CAM_PROBE_ITERS]) return "Vulkan does not support probe grids";
   if (c[BS_CAM_AIR_SIGMA_A] || c[BS_CAM_AIR_SIGMA_S]) return "Vulkan does not support participating air";
   if (c[BS_CAM_PHOTONS]) return "Vulkan does not support photon caustics";
   if (w->fire) return "Vulkan does not support plumes";
-  if (w->mists) return "Vulkan does not support mist";
   if (w->stellar) return "Vulkan does not support stars";
   unsigned key=0;
   if (w->fog0.x) key|=FogOn;
+  if (w->mists) key|=MistOn;
+  if (c[BS_CAM_CLOSE_TAN_HALF_FOV]) key|=CamMotionOn;
   if (w->glass) key|=GlassOn;
   if (w->holdout) key|=HoldoutOn;
   if (w->dispersion) key|=DispersionOn;
@@ -68,7 +69,7 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
     if (mat_ext_unsupported(o->ext,o->mask!=0u)) return "Vulkan does not support MatExt";
     if (o->moves || o->canopy) return "Vulkan does not support moving instances";
     switch ((int)m->finish.w) {
-      case BS_DRAW_FOG: case BS_DRAW_CONTACT_SHADOWS: continue;
+      case BS_DRAW_FOG: case BS_DRAW_MIST: case BS_DRAW_CONTACT_SHADOWS: continue;
       case BS_DRAW_DIRECTIONAL: key|=SunOn; continue;
       case BS_DRAW_SOFTBOX: case BS_DRAW_STUDIO_LIGHT: case BS_DRAW_SILK: case BS_DRAW_DIFFUSER: continue;
       case BS_DRAW_SPOT: case BS_DRAW_POINT_LIGHT:
@@ -89,8 +90,7 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
     if ((!m->finish.w || pt_is_holdout(m)) && m->lamp.x>0.f) key|=PrintOn;
     bool alpha=pt_alpha_binding(m)!=0.f;
     if (alpha && m->finish.w) return "Vulkan requires alpha maps on ordinary instances";
-    if (m->medium.w>1 && (peak(m->scatter.xyz)>0 || (!alpha && m->optic.w>0)))
-      return "Vulkan does not support glass volume scattering";
+    if (m->medium.w>1 && (peak(m->scatter.xyz)>0 || (!alpha && m->optic.w>0))) key|=ScatterOn;
     if (w->bank->meshes[o->mesh].span.count&PaintBit) key|=Painted|GlossOn;
     if (alpha) key|=MapsOn|AlphaOn;
     if (m->maps.x || m->maps.y || m->maps.z || m->pbr.x || m->pbr.y || m->pbr.z ||
@@ -106,7 +106,7 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   // The transport comparison mode asks for a single unspecialized path.
   // Keep shadow behavior, fog, and dispersion tied to the scene (DispersionOn
   // disables autoClearShadow), even on this variant.
-  if (e->control&Generic) key|=MapsOn|GlossOn|GlassOn|CoatOn|SunOn|AlphaOn|Painted|HoldoutOn|TriOn|SpecAaOn|FuzzOn|PomOn|PrintOn;
+  if (e->control&Generic) key|=MapsOn|GlossOn|GlassOn|CoatOn|SunOn|AlphaOn|Painted|HoldoutOn|TriOn|SpecAaOn|FuzzOn|PomOn|PrintOn|CamMotionOn|ScatterOn|MistOn;
   *bits=key;
   return NULL;
 }
@@ -176,7 +176,7 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
   Batch b={.width=e->width,.height=e->height,.mode=e->control,.count=w->c[BS_CAM_SPP],
     .draws=w->count,.lights=w->light_count,.sky=v->atlas.offset,.light_tree=lt ? 1u : 0u,.env_p=w->env_p,
     .sw=w->dome ? w->dome->width : 1,.sh=w->dome ? w->dome->height : 1,
-    .backdrop=e->backdrop ? 0 : UINT32_MAX,.map_pitch=w->map_pitch,.pilots=w->pilots,
+    .backdrop=e->backdrop ? 0 : UINT32_MAX,.map_pitch=w->map_pitch,.pilots=w->pilots,.mists=w->mists,
     .contact_range=w->contact_range,.contact_loss=w->contact_loss,
     .fog_sun_inscatter=w->fog_sun_inscatter,.fog_anisotropy=w->fog_anisotropy,
     .ext_base=has_ext ? (uint32_t)(tail/4) : 0u,
@@ -210,7 +210,7 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
     // Store the local index and vertex bases plus the raw
     // span flags in mask: traversal already uses the mask from the TLAS.
     DrawPacket d={.m=o->m,.mesh=s.index,.mask=s.count,.span=s.start,
-                  .light=j<w->light_count ? w->lights[j] : 0};
+                  .light=j<w->light_count || j>=w->count-w->mists ? w->lights[j] : 0};
     d.nx.xyz=o->dual.x; d.nx.w=o->area;
     d.ny.xyz=o->dual.y; d.ny.w=o->pmf;
     d.nz.xyz=o->dual.z; d.nz.w=o->cdf;

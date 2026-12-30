@@ -15,6 +15,9 @@ layout(constant_id=12) const bool hasSpecAa=false;
 layout(constant_id=13) const bool hasFuzz=false;
 layout(constant_id=14) const bool hasPom=false;
 layout(constant_id=15) const bool hasPrint=false;
+layout(constant_id=16) const bool hasCamMotion=false;
+layout(constant_id=17) const bool hasScatter=false;
+layout(constant_id=18) const bool hasMist=false;
 
 struct Object {
     vec4 x,y,z,offset,base,emit,medium,finish,optic,detail,maps,pbr,coat,film;
@@ -112,27 +115,46 @@ float draw(Net n,uint axis) {
     return number(bitfieldReverse(x));
 }
 vec2 disk(float a,float b) { return vec2(cos(tau*a),sin(tau*a))*sqrt(b); }
-mat3 cameraAxes() {
-    vec3 f=unit(cam.aim.xyz-cam.eye.xyz);
+struct Lens { vec3 eye; mat3 axes; float slope,focus,aperture; };
+vec3 cameraRight(vec3 f,float rollDeg) {
     vec3 r=vec3(-f.z,0,f.x);
     r=dot(r,r)>1.e-12 ? unit(r) : vec3(1,0,0);
-    float roll=radians(cam.bank.x);
-    r=cos(roll)*r-sin(roll)*cross(r,f);
-    return mat3(r,cross(r,f),f);
+    if (rollDeg==0.) return r;
+    float roll=radians(rollDeg);
+    return cos(roll)*r-sin(roll)*cross(r,f);
 }
-vec3 pinhole(mat3 axes,vec2 p) {
-    vec2 uv=(p*2.-vec2(cam.size))*vec2(1,-1)*cam.eye.w/float(cam.size.y);
-    return axes*vec3(uv,1);
+Lens lensAt(float time) {
+    float t=(hasCamMotion && cam.closeEye.w!=0.) ? time : 0.;
+    vec4 p=cam.eye+(cam.closeEye-cam.eye)*t;
+    vec4 q=cam.aim+(cam.closeAim-cam.aim)*t;
+    vec3 f=unit(q.xyz-p.xyz);
+    float spin=cam.bank.y-cam.bank.x;
+    float turns=spin/360.;
+    float wrap=sign(turns)*floor(abs(turns)+.5);
+    vec3 r=cameraRight(f,cam.bank.x+t*(spin-360.*wrap));
+    if (hasCamMotion && t>0.) {
+        vec3 a=unit(cam.aim.xyz-cam.eye.xyz);
+        if (max(abs(a.y),abs(f.y))>.997) {
+            vec3 b=unit(cam.closeAim.xyz-cam.closeEye.xyz);
+            vec3 h=mix(cameraRight(a,cam.bank.x),cameraRight(b,cam.bank.y),t);
+            if (dot(h,h)>1.e-9) r=unit(h-f*dot(h,f));
+        }
+    }
+    return Lens(p.xyz,mat3(r,cross(r,f),f),p.w,q.w,mix(cam.sky.w,cam.shutter.x,t));
 }
-Ray primary(mat3 axes,vec2 p,Net n) {
-    vec3 d=pinhole(axes,p+vec2(draw(n,0u),draw(n,1u)));
-    if (cam.sky.w<=0.) return Ray(cam.eye.xyz,unit(d));
+vec3 pinhole(Lens l,vec2 p) {
+    vec2 uv=(p*2.-vec2(cam.size))*vec2(1,-1)*l.slope/float(cam.size.y);
+    return l.axes*vec3(uv,1);
+}
+Ray primary(Lens l,vec2 p,Net n) {
+    vec3 d=pinhole(l,p+vec2(draw(n,0u),draw(n,1u)));
+    if (l.aperture<=0.) return Ray(l.eye,unit(d));
     float a=draw(n,2u),b=draw(n,3u),blades=cam.bank.z;
     vec2 q=disk(a,b);
     if (blades>=3.) {
         float k=a*blades,r=floor(k)/blades+cam.bank.w/360.;
         q=mix(disk(r,1.),disk(r+1./blades,1.),fract(k))*sqrt(b);
     }
-    vec3 delta=(axes[0]*q.x+axes[1]*q.y)*cam.sky.w;
-    return Ray(cam.eye.xyz+delta,unit(d*cam.aim.w-delta));
+    vec3 delta=(l.axes[0]*q.x+l.axes[1]*q.y)*l.aperture;
+    return Ray(l.eye+delta,unit(d*l.focus-delta));
 }
