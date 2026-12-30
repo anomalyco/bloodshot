@@ -143,6 +143,24 @@ float3 predict(GlossFit f,float4 l,float mass) {
     float3 z=float3(dot(a,mu),dot(cross(C[2],C[0]),mu),dot(cross(C[0],C[1]),mu))/det;
     return clamp(l.rgb-(f.yx*(1.f/mass)-outer3(l.rgb,mu))*z,f.low,f.high);
 }
+// Bit-level finiteness stays intact under MTLMathModeFast (unlike isfinite()).
+// Zero all three channels on any NaN lane, saturate +Inf to 65000, and scale
+// finite RGB uniformly when peak > 65000 so HDR hue stays intact (<= 65000 exact).
+inline bool air_fin1(float v) { return (as_type<uint>(v)&0x7fffffffu)<0x7f800000u; }
+inline float3 air_pos3(float3 v) {
+    uint3 b=as_type<uint3>(v);
+    if (any((b&0x7fffffffu)>0x7f800000u)) return float3(0.f);
+    bool3 posInf=(b==0x7f800000u);
+    float3 c=select(max(v,0.f),float3(0.f),b>=0x80000000u);
+    if (any(posInf)) return select(min(c,65000.f),float3(65000.f),posInf);
+    float hi=max(c.x,max(c.y,c.z));
+    return hi>65000.f ? min(c*(65000.f/hi),65000.f) : c;
+}
+inline float4 resolve_clamp(float4 v) {
+    uint bw=as_type<uint>(v.w);
+    float w=((bw&0x7fffffffu)>0x7f800000u || bw>=0x80000000u) ? 0.f : (bw==0x7f800000u ? 65000.f : min(v.w,65000.f));
+    return float4(air_pos3(v.rgb),w);
+}
 // Each channel carries its variance of the mean in alpha. The diffuse
 // lobe is demodulated by pigment once and restored at the final write.
 kernel void atrous(texture2d<half,access::read> src [[texture(0)]],
@@ -189,7 +207,7 @@ kernel void atrous(texture2d<half,access::read> src [[texture(0)]],
         float3 clean=aperture_filter(src,spec,albedo,p,lo,hi,light,blur,fiber ? g.xy : float2(0),
                                      a.rgb,fiber ? 0.f : settings[9]);
         float3 direct=hasFront ? float3(front.read(p).rgb) : float3(0);
-        dst.write(half4(min(float4(mix(light.rgb,clean,settings[6]*(fiber || edge || glass ? 1.f : blur))+direct,light.w),65000.f)),p);
+        dst.write(half4(resolve_clamp(float4(mix(light.rgb,clean,settings[6]*(fiber || edge || glass ? 1.f : blur))+direct,light.w))),p);
         return;
     }
     bool studio=settings[10]>0;
@@ -300,20 +318,11 @@ kernel void atrous(texture2d<half,access::read> src [[texture(0)]],
             }
             highlight=sum/mass;
         }
-        dst.write(half4(min(float4(a.rgb*diff.rgb+gloss.rgb+highlight,diff.w+gloss.w),65000.f)),p);
+        dst.write(half4(resolve_clamp(float4(a.rgb*diff.rgb+gloss.rgb+highlight,diff.w+gloss.w))),p);
     } else {
-        dst.write(half4(diff),p);
-        specOut.write(half4(gloss),p);
+        dst.write(half4(resolve_clamp(diff)),p);
+        specOut.write(half4(resolve_clamp(gloss)),p);
     }
-}
-
-// Bit-level finiteness stays intact under MTLMathModeFast (unlike isfinite()).
-// Zero all three channels on any NaN lane so a single bad channel cannot shift hue.
-inline bool air_fin1(float v) { return (as_type<uint>(v)&0x7fffffffu)<0x7f800000u; }
-inline float3 air_pos3(float3 v) {
-    uint3 b=as_type<uint3>(v);
-    if (any((b&0x7fffffffu)>0x7f800000u)) return float3(0.f);
-    return select(select(clamp(v,0.f,65000.f),float3(65000.f),b==0x7f800000u),float3(0.f),b>=0x80000000u);
 }
 
 // Cross-bilateral upsample. Air belongs in front of (and only up to)

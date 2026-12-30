@@ -25,10 +25,24 @@ static inline float sq(float x) { return x * x; }
 static inline float4 moment(float3 c) { return float4(c, dot(c, c) / 3); }
 #endif
 
+// Bit-level NaN/Inf check stays intact under MTLMathModeFast. Scale RGB
+// uniformly when peak > 65000 to preserve HDR hue; values <= 65000 stay exact.
 static inline float4 clamp_plate(float4 v) {
     uint4 bits = as_type<uint4>(v);
-    bool4 bad = (bits & 0x7fffffffu) > 0x7f800000u || bits == 0xff800000u;
-    return select(select(clamp(v, 0.f, 65000.f), float4(65000.f), bits == 0x7f800000u), float4(0.f), bad);
+    bool4 nan4 = (bits & 0x7fffffffu) > 0x7f800000u;
+    bool4 bad = nan4 || bits == 0xff800000u;
+    bool4 posInf = bits == 0x7f800000u;
+    float3 rgb = select(max(v.xyz, 0.f), float3(0.f), bad.xyz);
+    if (any(nan4.xyz)) {
+        rgb = float3(0.f);
+    } else if (any(posInf.xyz)) {
+        rgb = select(min(rgb, 65000.f), float3(65000.f), posInf.xyz);
+    } else {
+        float hi = max(rgb.x, max(rgb.y, rgb.z));
+        if (hi > 65000.f) rgb = min(rgb * (65000.f / hi), 65000.f);
+    }
+    float w = bad.w ? 0.f : (posInf.w ? 65000.f : clamp(v.w, 0.f, 65000.f));
+    return float4(rgb, w);
 }
 
 static inline void clamp_moment(thread float4 &m, float3 raw, float factor) {
