@@ -60,15 +60,19 @@ See the [command guides](README.md) for additional dependencies.
 
 The `linux-x86_64` compiler requires x86-64-v3 (AVX2/BMI2) and glibc 2.27+.
 Tested on Arch x86-64 with RADV and Mesa software Vulkan. Install the Vulkan
-driver, Clang with C23 `#embed`, `glslc`, util-linux, FFmpeg
-8.0+ with development headers and zscale (8.1+ for ProRes `alpha_mode`
-metadata tagging and premultiplied-alpha detection), Wayland/XCB and xkbcommon
+driver, Clang with C23 `#embed`, `glslc`, util-linux, FFmpeg with matching
+development headers and zscale, Wayland/XCB and xkbcommon
 development headers (on Debian/Ubuntu: `libwayland-dev`, `libxcb1-dev`,
 `libxkbcommon-dev`), Fontconfig,
 HarfBuzz, FreeType, FriBidi, ICU headers, GLU, cairo, libpng, libexif, and zlib.
 Install Noto Sans, DejaVu Sans and Liberation Sans for the text fixtures.
 The launcher uses `scripts/fonts-linux.conf` unless `FONTCONFIG_FILE` is set.
 It also reads fonts from `$XDG_DATA_HOME/bloodshot/fonts`.
+
+For Linux source builds, the oldest verified FFmpeg series is 6.1 (Ubuntu
+24.04 LTS). ProRes `alpha_mode` metadata tagging and premultiplied-alpha
+detection require FFmpeg 8.1+. Prebuilt Linux releases still require the
+FFmpeg 8 shared library ABI.
 
 The Wayland, XCB, and xkbcommon headers (`wayland-client.h`, `wayland-util.h`,
 `xcb/xcb.h`, `xkbcommon/xkbcommon.h`, and `xkbcommon/xkbcommon-keysyms.h`) are

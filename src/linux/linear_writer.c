@@ -186,7 +186,12 @@ void bs_master_close(LinearMovie *m) {
 
 // Retain the exclusive descriptor until drain. No reopen of a filename
 // by the muxer, no following links and no truncation of an existing stage.
+// FFmpeg 7 (libavformat 61) made the AVIO write buffer const.
+#if LIBAVFORMAT_VERSION_MAJOR >= 61
 static int send_bytes(void *opaque, const uint8_t *data, int len) {
+#else
+static int send_bytes(void *opaque, uint8_t *data, int len) {
+#endif
   LinearMovie *m = opaque;
   for (int at = 0; at < len;) {
 #if defined(_WIN32)
