@@ -126,30 +126,30 @@ priv fn eval_gain_keys_db(keys: [OrderedGainKey], t_ns: f64, mut cursor: u64) ->
     if k1.at_ns <= k0.at_ns {
         return k1.gain_db.to_f64()
     }
-    let span = (k1.at_ns - k0.at_ns).to_f64()
-    if !(span > 0.0) || !std.f64.is_finite(span) {
-        return k1.gain_db.to_f64()
-    }
-    let u = audio.clamp_f64((t_ns - t0) / span, 0.0, 1.0)
     let g0 = k0.gain_db.to_f64()
     let g1 = k1.gain_db.to_f64()
+    if g0 == g1 { return g0 + 0.0 }
+    let span = (k1.at_ns - k0.at_ns).to_f64()
+    if !(span > 0.0) || (span.to_bits() & CLIP_F64_EXP_MASK) == CLIP_F64_EXP_MASK {
+        return g1
+    }
+    let raw_u = (t_ns - t0) / span
+    let u = if raw_u < 0.0 { 0.0 } else if raw_u > 1.0 { 1.0 } else { raw_u }
     g0 + (g1 - g0) * u
 }
 
-@inline
-priv fn finite_pcm_sample(x: f32) -> f32 {
-    if std.f32.is_finite(x) { x } else { 0.0f32 }
-}
+priv const CLIP_F32_EXP_MASK: u32 = 0x7F80_0000u32
+priv const CLIP_F64_EXP_MASK: u64 = 0x7FF0_0000_0000_0000u64
 
 @inline
 priv fn combined_gain_linear(base_db: f64, offset_db: f64) -> f64 {
     let total_db = base_db + offset_db
-    if !std.f64.is_finite(total_db) || total_db <= SILENT_DBFS.to_f64() {
+    if (total_db.to_bits() & CLIP_F64_EXP_MASK) == CLIP_F64_EXP_MASK || total_db <= SILENT_DBFS.to_f64() {
         return 0.0
     }
     let clamped = if total_db > MAX_CLIP_GAIN_DB { MAX_CLIP_GAIN_DB } else { total_db }
     let g = audio.db_to_lin(clamped.to_f32()).to_f64()
-    if std.f64.is_finite(g) && g > 0.0 { g } else { 0.0 }
+    if (g.to_bits() & CLIP_F64_EXP_MASK) != CLIP_F64_EXP_MASK && g > 0.0 { g } else { 0.0 }
 }
 
 /// Additively mixes `clip` (decoded as `src`) into `dst`, which covers absolute
@@ -207,42 +207,134 @@ priv fn mix_clip_into_window(
     let (fi_len, fo_len) = scaled_fade_frames(clip.fade_in_ns, clip.fade_out_ns, dst_sr, region_dst_frames)
     let data = src.samples.view_of()
     let same_rate = span.src_sr == dst_sr
-    let rate = audio.PolyphaseResampler.new(span.src_sr, dst_sr)
     let base_db = clip.gain_db.to_f64()
     let sr_f = dst_sr.to_f64()
     let keys_view = sorted_keys.view_of()
     let cursor: u64 = 0u64
+    let has_cached = false
+    let cached_off_bits: u64 = 0u64
+    let cached_gain: f64 = 0.0
 
+    let fi_f = fi_len.to_f64()
+    let fo_f = fo_len.to_f64()
+    let fo_start = if fo_len < region_dst_frames { region_dst_frames - fo_len } else { 0u64 }
+
+    if same_rate && !has_keys {
+        let mid_start = std.num.min<u64>(i_end, std.num.max<u64>(i_start, fi_len))
+        let mid_end = std.num.max<u64>(mid_start, std.num.min<u64>(i_end, fo_start))
+        let spans: [(u64, u64); 2] = [(i_start, mid_start), (mid_end, i_end)]
+        for s in 0..2u64 {
+            let (lo, hi) = spans[s]
+            for i in lo..hi {
+                let env_in: f64 = if fi_len > 0u64 && i < fi_len { 0.5 - 0.5 * std.f64.cos(std.f64.PI * i.to_f64() / fi_f) } else { 1.0 }
+                let rem = region_dst_frames - 1u64 - i
+                let env_out: f64 = if fo_len > 0u64 && rem < fo_len { 0.5 - 0.5 * std.f64.cos(std.f64.PI * rem.to_f64() / fo_f) } else { 1.0 }
+                let g = static_gain * env_in * env_out
+                if !(g > 0.0) || (g.to_bits() & CLIP_F64_EXP_MASK) == CLIP_F64_EXP_MASK { continue }
+                let si = (span.first + i) * 2u64
+                let di = (dst_base + (i - i_start)) * 2u64
+                let sl = data[si]; let sr = data[si + 1u64]
+                let left = if (sl.to_bits() & CLIP_F32_EXP_MASK) != CLIP_F32_EXP_MASK { sl } else { 0.0f32 }
+                let right = if (sr.to_bits() & CLIP_F32_EXP_MASK) != CLIP_F32_EXP_MASK { sr } else { 0.0f32 }
+                let nl = dst[di] + (left.to_f64() * g).to_f32()
+                let nr = dst[di + 1u64] + (right.to_f64() * g).to_f32()
+                if (nl.to_bits() & CLIP_F32_EXP_MASK) != CLIP_F32_EXP_MASK { dst[di] = nl }
+                if (nr.to_bits() & CLIP_F32_EXP_MASK) != CLIP_F32_EXP_MASK { dst[di + 1u64] = nr }
+            }
+        }
+        let n_mid = (mid_end - mid_start) * 2u64
+        let s_off = (span.first + mid_start) * 2u64
+        let d_off = (dst_base + (mid_start - i_start)) * 2u64
+        let src_mid = data[s_off..(s_off + n_mid)]
+        for k in 0..n_mid {
+            let sv = src_mid[k]
+            let s = if (sv.to_bits() & CLIP_F32_EXP_MASK) != CLIP_F32_EXP_MASK { sv } else { 0.0f32 }
+            let nv = dst[d_off + k] + (s.to_f64() * static_gain).to_f32()
+            if (nv.to_bits() & CLIP_F32_EXP_MASK) != CLIP_F32_EXP_MASK { dst[d_off + k] = nv }
+        }
+        return
+    }
+
+    if same_rate {
+        let nk = keys_view.len
+        for i in i_start..i_end {
+            let t_ns = i.to_f64() * 1_000_000_000.0 / sr_f
+            while cursor + 1u64 < nk && keys_view[cursor + 1u64].at_ns.to_f64() <= t_ns {
+                cursor += 1u64
+            }
+            let k0 = keys_view[cursor]
+            let t0 = k0.at_ns.to_f64()
+            let off_db = if t_ns < t0 || cursor + 1u64 >= nk {
+                k0.gain_db.to_f64()
+            } else {
+                let k1 = keys_view[cursor + 1u64]
+                let g0 = k0.gain_db.to_f64()
+                let g1 = k1.gain_db.to_f64()
+                if k1.at_ns <= k0.at_ns { g1 }
+                else if g0 == g1 { g0 + 0.0 }
+                else {
+                    let ks = (k1.at_ns - k0.at_ns).to_f64()
+                    if !(ks > 0.0) || (ks.to_bits() & CLIP_F64_EXP_MASK) == CLIP_F64_EXP_MASK { g1 }
+                    else {
+                        let ru = (t_ns - t0) / ks
+                        let u = if ru < 0.0 { 0.0 } else if ru > 1.0 { 1.0 } else { ru }
+                        g0 + (g1 - g0) * u
+                    }
+                }
+            }
+            let off_bits = off_db.to_bits()
+            if !has_cached || off_bits != cached_off_bits {
+                cached_gain = combined_gain_linear(base_db, off_db)
+                cached_off_bits = off_bits
+                has_cached = true
+            }
+            let g = if i >= fi_len && i < fo_start {
+                cached_gain
+            } else {
+                let env_in: f64 = if fi_len > 0u64 && i < fi_len { 0.5 - 0.5 * std.f64.cos(std.f64.PI * i.to_f64() / fi_f) } else { 1.0 }
+                let rem = region_dst_frames - 1u64 - i
+                let env_out: f64 = if fo_len > 0u64 && rem < fo_len { 0.5 - 0.5 * std.f64.cos(std.f64.PI * rem.to_f64() / fo_f) } else { 1.0 }
+                cached_gain * env_in * env_out
+            }
+            if !(g > 0.0) || (g.to_bits() & CLIP_F64_EXP_MASK) == CLIP_F64_EXP_MASK { continue }
+            let si = (span.first + i) * 2u64
+            let di = (dst_base + (i - i_start)) * 2u64
+            let sl = data[si]; let sr = data[si + 1u64]
+            let left = if (sl.to_bits() & CLIP_F32_EXP_MASK) != CLIP_F32_EXP_MASK { sl } else { 0.0f32 }
+            let right = if (sr.to_bits() & CLIP_F32_EXP_MASK) != CLIP_F32_EXP_MASK { sr } else { 0.0f32 }
+            let nl = dst[di] + (left.to_f64() * g).to_f32()
+            let nr = dst[di + 1u64] + (right.to_f64() * g).to_f32()
+            if (nl.to_bits() & CLIP_F32_EXP_MASK) != CLIP_F32_EXP_MASK { dst[di] = nl }
+            if (nr.to_bits() & CLIP_F32_EXP_MASK) != CLIP_F32_EXP_MASK { dst[di + 1u64] = nr }
+        }
+        return
+    }
+
+    let rate = audio.PolyphaseResampler.new(span.src_sr, dst_sr)
     for i in i_start..i_end {
         let gain = if has_keys {
             let t_ns = i.to_f64() * 1_000_000_000.0 / sr_f
-            combined_gain_linear(base_db, eval_gain_keys_db(keys_view, t_ns, mut cursor))
+            let off_db = eval_gain_keys_db(keys_view, t_ns, mut cursor)
+            let off_bits = off_db.to_bits()
+            if !has_cached || off_bits != cached_off_bits {
+                cached_gain = combined_gain_linear(base_db, off_db)
+                cached_off_bits = off_bits
+                has_cached = true
+            }
+            cached_gain
         } else {
             static_gain
         }
-        let env_in: f64 = if fi_len > 0u64 && i < fi_len {
-            0.5 - 0.5 * std.f64.cos(std.f64.PI * i.to_f64() / fi_len.to_f64())
-        } else {
-            1.0
-        }
+        let env_in: f64 = if fi_len > 0u64 && i < fi_len { 0.5 - 0.5 * std.f64.cos(std.f64.PI * i.to_f64() / fi_f) } else { 1.0 }
         let rem = region_dst_frames - 1u64 - i
-        let env_out: f64 = if fo_len > 0u64 && rem < fo_len {
-            0.5 - 0.5 * std.f64.cos(std.f64.PI * rem.to_f64() / fo_len.to_f64())
-        } else {
-            1.0
-        }
+        let env_out: f64 = if fo_len > 0u64 && rem < fo_len { 0.5 - 0.5 * std.f64.cos(std.f64.PI * rem.to_f64() / fo_f) } else { 1.0 }
         let g = gain * env_in * env_out
-        if !(g > 0.0) || !std.f64.is_finite(g) { continue }
-        let (left, right) = if same_rate {
-            let si = (span.first + i) * 2u64
-            (finite_pcm_sample(data[si]), finite_pcm_sample(data[si + 1u64]))
-        } else {
-            rate.sample_stereo(data, span.first, span.end, i)
-        }
+        if !(g > 0.0) || (g.to_bits() & CLIP_F64_EXP_MASK) == CLIP_F64_EXP_MASK { continue }
+        let (left, right) = rate.sample_stereo(data, span.first, span.end, i)
         let di = (dst_base + (i - i_start)) * 2u64
-        let next_l = dst[di] + (left.to_f64() * g).to_f32()
-        let next_r = dst[di + 1u64] + (right.to_f64() * g).to_f32()
-        if std.f32.is_finite(next_l) { dst[di] = next_l }
-        if std.f32.is_finite(next_r) { dst[di + 1u64] = next_r }
+        let nl = dst[di] + (left.to_f64() * g).to_f32()
+        let nr = dst[di + 1u64] + (right.to_f64() * g).to_f32()
+        if (nl.to_bits() & CLIP_F32_EXP_MASK) != CLIP_F32_EXP_MASK { dst[di] = nl }
+        if (nr.to_bits() & CLIP_F32_EXP_MASK) != CLIP_F32_EXP_MASK { dst[di + 1u64] = nr }
     }
 }
