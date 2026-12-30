@@ -51,6 +51,11 @@ static id<MTLBuffer> volume_bounds(id<MTLCommandBuffer> cb, id<MTLTexture> tex, 
         };
         pipeline=bs_metal_compile_pipeline(bs_embed_msl(code,sizeof(code)),@"volume_bounds",err,cap);
         if (!pipeline) return nil;
+        if (pipeline.threadExecutionWidth!=32u) {
+            pipeline=nil;
+            bs_err_set(err,cap,"Scene3D volume bounds requires 32-wide simdgroups");
+            return nil;
+        }
     }
     const NSUInteger nx=(tex.width+7)/8, ny=(tex.height+7)/8, nz=(tex.depth+7)/8;
     id<MTLBuffer> bounds=[bs_metal_device() newBufferWithLength:nx*ny*nz*sizeof(simd_half4)
@@ -61,7 +66,7 @@ static id<MTLBuffer> volume_bounds(id<MTLCommandBuffer> cb, id<MTLTexture> tex, 
     [ce setComputePipelineState:pipeline];
     [ce setTexture:tex atIndex:0];
     [ce setBuffer:bounds offset:0 atIndex:0];
-    [ce dispatchThreads:MTLSizeMake(nx,ny,nz) threadsPerThreadgroup:MTLSizeMake(8,4,1)];
+    [ce dispatchThreadgroups:MTLSizeMake((nx+3)/4,ny,nz) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     [ce endEncoding];
     return bounds;
 }
