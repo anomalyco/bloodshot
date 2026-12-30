@@ -49,7 +49,7 @@ kernel void integrate_ggx(texture2d_array<half,access::write> lut [[texture(0)]]
 float2 directional_albedo(device const MapBank &bank,float3 v,float rough,float aniso) {
     constexpr sampler tap(coord::normalized, address::clamp_to_edge, filter::linear);
     float2 uv=(.5f+(elevations-1)*float2(sqrt(saturate(v.z)),rough))/elevations;
-    if (!aniso) return float2(bank.energy.sample(tap,uv,0,level(0)).rg);
+    if (!has_aniso || !aniso) return float2(bank.energy.sample(tap,uv,0,level(0)).rg);
     float aspect=sqrt(1-.92f*abs(aniso));
     float u=saturate((1-aspect)/(1-sqrt(.08f)))*(stretches-1);
     float t=saturate(sq(aniso<0 ? v.y : v.x)/max(1e-7f,dot(v.xy,v.xy)))*(headings-1);

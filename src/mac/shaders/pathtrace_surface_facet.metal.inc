@@ -43,7 +43,7 @@ struct Surface {
 // Keep a spawned ray origin past a wide triangle's float32 rounding bound (|v| >> |p|).
 inline float3 ray_origin_err(float3 p, float3 n, float err) {
     float3 q = ray_origin(p, n);
-    return dot(q - p, n) >= err ? q : ray_origin(p + n * err, n);
+    return (!has_wide_tri || dot(q - p, n) >= err) ? q : ray_origin(p + n * err, n);
 }
 // World-space normal error bound for barycentric reconstruction and plane-t on
 // large triangles whose vertices sit far from the hit point (32 * 2^-24 = 2^-19).
@@ -161,7 +161,7 @@ inline float next_ray_t(float t) {
     return t < 0x1p-126f ? 0x1p-126f : as_type<float>(as_type<uint>(t) + 1u);
 }
 inline bool may_be_behind(Coverage cov, float dist) {
-    return !(cov.behindBound > 0.f) || dist <= cov.behindBound;
+    return has_wide_tri && (!(cov.behindBound > 0.f) || dist <= cov.behindBound);
 }
 template <typename T, typename Q, typename H>
 inline H skip_behind_visible_hit(Q q, ray r, RayScene<T> s, uint mask, float time, H h) {

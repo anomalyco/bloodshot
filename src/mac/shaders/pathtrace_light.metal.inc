@@ -12,7 +12,7 @@ float3 emitted(device const Object &lamp, float3 p, float3 outgoing, device cons
         float beam = spot_beam_gain(lamp, outgoing, bank, angular);
         return beam > 0 ? lamp.emit.rgb*beam : 0;
     }
-    if (lamp.finish.w != 3 && lamp.finish.w != 7) return lamp.emit.rgb;
+    if (!has_soft_panels || (lamp.finish.w != 3 && lamp.finish.w != 7)) return lamp.emit.rgb;
     float3 d = p-lamp.origin.xyz;
     float2 uv = float2(dot(d,lamp.nx.xyz),dot(d,lamp.ny.xyz));
     float2 window = cos(clamp(uv,-.5f,.5f)*pi);

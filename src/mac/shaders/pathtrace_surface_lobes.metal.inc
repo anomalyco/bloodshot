@@ -84,11 +84,11 @@ Lobes finish(Surface s, device const Object &o,float3 view,device const MapBank 
     m.coat=has_coat && inst ? surface_coat(s,o) : 0.f;
     m.diffuseRough=has_diffuse_rough && inst ? saturate(o.surface.y) : 0.f;
     float sw=inst ? max(0.f,o.surface.z) : 1.f;
-    float3 st=inst ? saturate(o.spec_tint.xyz) : float3(1.f);
+    float3 st=(has_spec_tint && inst) ? saturate(o.spec_tint.xyz) : float3(1.f);
     float baseIor=o.film.w;
     float4 coatParam=o.coat;
     float filmNm=o.film.x;
-    float aniso=o.optic.x;
+    float aniso=has_aniso ? o.optic.x : 0.f;
     if (has_mat_ext && eb!=0u) {
         if (eb & kExtDiffRough) m.diffuseRough=saturate(mask_apply1(bank,ext->diffuse_roughness,m.diffuseRough,s.mask));
         if (eb & kExtSpecWeight) sw=max(0.f,mask_apply1(bank,ext->specular_weight,sw,s.mask));
@@ -122,7 +122,7 @@ Lobes finish(Surface s, device const Object &o,float3 view,device const MapBank 
     m.f0Diel=dielF0*wetScale;
     // OpenPBR specular_color tints the full dielectric Fresnel (F0 and F90):
     // f0Diel + (1 - f0Diel) * tailDiel * p5 == st * (d0 + (1 - d0) * tailS * p5).
-    m.tailDiel=all(st==float3(1.f)) ? float3(tailS)
+    m.tailDiel=(!has_spec_tint || all(st==float3(1.f))) ? float3(tailS)
         : (tailS*(1.f-d0))*st/max(float3(1.f)-m.f0Diel,float3(1e-6f));
     m.tail=mix(m.tailDiel,float3(1.f),s.metallic);
     m.f0 = mix(dielF0,s.base,s.metallic)*wetScale;
@@ -138,8 +138,8 @@ Lobes finish(Surface s, device const Object &o,float3 view,device const MapBank 
         }
     }
     m.kd = s.base*(1-s.metallic)*s.ao;
-    float aspect = sqrt(1-.92f*abs(aniso));
-    float2 axes = float2(1/aspect,aspect);
+    float aspect = has_aniso ? sqrt(1-.92f*abs(aniso)) : 1.f;
+    float2 axes = has_aniso ? float2(1/aspect,aspect) : float2(1.f);
     float coatRough=s.coatRough;
     // Widen waxy clearcoat over large ray footprints on thin foliage to prevent sparkle.
     if (m.coat>0 && m.through>0 && s.footprint>0) {
@@ -376,7 +376,7 @@ Response evaluate(Lobes m, float3 view, float3 light) {
     float nv=max(1e-5f,v.z), nl=saturate(l.z), vh=saturate(dot(v,h));
     if (!has_standard || (m.ps == 0 && m.pc == 0)) {
         if (has_standard && m.material->finish.w == 0) {
-            float3 pigment=m.diffuseRough>0.f ? eon_diffuse(m.kd,m.diffuseRough,l,v,nl,nv) : m.kd*(nl/pi);
+            float3 pigment=(has_diffuse_rough && m.diffuseRough>0.f) ? eon_diffuse(m.kd,m.diffuseRough,l,v,nl,nv) : m.kd*(nl/pi);
             if (!(has_fuzz && m.fuzzWeight>0.f))
                 return Response{pigment*(1-m.through),float3(0),(1-m.through)*nl/pi};
             float att=1.f-m.fuzzWeight*m.fuzzLtc.z;
@@ -419,7 +419,7 @@ Response evaluate(Lobes m, float3 view, float3 light) {
                 d = mix(d,dw,m.weftShare);
             }
         }
-        float3 baseDiff=m.diffuseRough>0.f
+        float3 baseDiff=(has_diffuse_rough && m.diffuseRough>0.f)
             ? eon_diffuse(m.kd,m.diffuseRough,l,v,nl,nv)*diffScale
             : m.kd*diffScale*(nl/pi);
         r = Response{baseDiff,gloss,pd*(1-m.through)*nl/pi+m.ps*d};
@@ -435,7 +435,7 @@ Response evaluate(Lobes m, float3 view, float3 light) {
             r.gloss=mix(r.gloss,float3(pile*nl/(4*(nl+nv-nl*nv))),w);
         }
     } else {
-        float3 baseDiff=m.diffuseRough>0.f ? eon_diffuse(m.kd,m.diffuseRough,l,v,nl,nv)*m.substrate : m.kd*m.substrate*(nl/pi);
+        float3 baseDiff=(has_diffuse_rough && m.diffuseRough>0.f) ? eon_diffuse(m.kd,m.diffuseRough,l,v,nl,nv)*m.substrate : m.kd*m.substrate*(nl/pi);
         r = Response{baseDiff,float3(0),(has_fuzz && m.pf>0.f ? pd : (1-m.pc))*(1-m.through)*nl/pi};
     }
     if (m.coat > 0) {

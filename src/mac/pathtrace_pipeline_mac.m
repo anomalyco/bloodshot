@@ -22,7 +22,9 @@ static const char *const names[] = {
     "has_small_light_pick", "has_thin_glass", "has_shadow_groups", "has_srt",
     "has_instance_motion", "has_diffuse_transmission", "has_rough_glass",
     "has_light_scale", "has_partial_metal", "has_spot_lights", "has_point_lights",
-    "has_dir_lights", "has_diffuse_rough", "has_multi_small_lights"
+    "has_dir_lights", "has_diffuse_rough", "has_multi_small_lights",
+    "has_wide_tri", "has_aniso", "has_spec_tint", "has_coat_tint",
+    "has_soft_panels", "has_one_sided_lights"
 };
 enum {
     Fields = sizeof(names) / sizeof(names[0]),
@@ -233,6 +235,7 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
     bool thinGlass=false, shadowGroups=false, srt=false, instanceMotion=false;
     bool diffuseTransmission=false, roughGlass=false;
     bool lightScale=false, partialMetal=false, spotLights=false, pointLights=false, dirLights=false, diffuseRough=false;
+    bool aniso=false, specTint=false, coatTint=false, softPanels=false, oneSidedLights=false;
     bool standard=false, stars=false, corona=false, dispersion=false, medium=false, weather=false, procedural=false;
     const BsObject *spList=(const BsObject *)frame->spheres.objectsData.bytes;
     const NSUInteger totalObjs=frame->count+frame->spheres.cloudCount;
@@ -256,6 +259,11 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
             dirLights|=kw==BS_DRAW_DIRECTIONAL;
             diffuseRough|=kw==BS_DRAW_INSTANCE && m->surface.y>0.f;
             partialMetal|=m->emit.w>0.f && m->emit.w<1.f;
+            aniso|=m->optic.x!=0.f;
+            specTint|=kw==BS_DRAW_INSTANCE && (m->spec_tint.x!=1.f || m->spec_tint.y!=1.f || m->spec_tint.z!=1.f);
+            coatTint|=m->finish.x>0.f && (m->coat.x!=1.f || m->coat.y!=1.f || m->coat.z!=1.f);
+            softPanels|=kw==BS_DRAW_DIFFUSER || kw==BS_DRAW_SILK;
+            oneSidedLights|=(kw==BS_DRAW_STUDIO_LIGHT || kw==BS_DRAW_BOUNCE_CARD) && m->cone.x>0.f;
         }
         stars|=m->finish.w==BS_DRAW_STAR;
         corona|=m->finish.w==BS_DRAW_STAR && (simd_reduce_max(m->cone)>0 || m->optic.w>0);
@@ -315,7 +323,12 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
         partialMetal || maps || procedural || weather || matExt,
         spotLights, pointLights, dirLights,
         diffuseRough || matExt,
-        !frame->lightTree && c[BS_CAM_GPU_LIGHT_COUNT]>2 && c[BS_CAM_GPU_LIGHT_COUNT]<=BsSmallLightPickMax
+        !frame->lightTree && c[BS_CAM_GPU_LIGHT_COUNT]>2 && c[BS_CAM_GPU_LIGHT_COUNT]<=BsSmallLightPickMax,
+        frame->hasWideTri,
+        aniso || matExt,
+        specTint || matExt,
+        coatTint || matExt,
+        softPanels, oneSidedLights
     };
     static_assert(sizeof(active)/sizeof(active[0])==Fields);
     bool sphereEmit=false;

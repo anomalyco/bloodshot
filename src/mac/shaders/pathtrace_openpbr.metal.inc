@@ -13,7 +13,7 @@ float hemispherical_R(float eta) {
     return max(0.f,log((10893.f*eta-1438.2f)/(-774.4f*eta*eta+10212.f*eta+1.f)));
 }
 float3 coat_path(float4 coat,float mu) {
-    if (all(coat.xyz==1)) return 1;
+    if (!has_coat_tint || all(coat.xyz==1)) return 1;
     return pow(coat.xyz,.5f/refracted_cosine(mu,coat.w));
 }
 // Eq. 135 for diffuse return, Eq. 138 for smooth specular return. Blend

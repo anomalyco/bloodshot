@@ -370,31 +370,50 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
                        fmaxf(fabsf(p[BS_CAM_CLOSE_EYE_Y]), fabsf(p[BS_CAM_CLOSE_EYE_Z]))));
         }
         bool bounded = metas != NULL;
+        bool wideTri = !bounded;
         for (NSUInteger k = 0; bounded && k < count; ++k) {
             const Object *o = &objects[k];
             if (bs_trace_is_field(o->finish.w, o->lamp.w)) continue;
             const uint32_t mi = (uint32_t)o->finish.z;
-            if (mi >= metaCount) { bounded = false; break; }
+            if (mi >= metaCount) { bounded = false; wideTri = true; break; }
             const BsMeshMeta *mm = &metas[mi];
             if (mm->bmin.x > mm->bmax.x) continue;
             const simd_float3 span = simd_max(simd_abs(mm->bmin), simd_abs(mm->bmax));
             const simd_float3 ext = simd_abs(o->x.xyz) * span.x + simd_abs(o->y.xyz) * span.y +
                                     simd_abs(o->z.xyz) * span.z;
+            const float maxExt = simd_reduce_max(ext);
+            if (maxExt > 4.f) wideTri = true;
+            else if (!wideTri) {
+                const simd_float3 half = 0.5f * (mm->bmax - mm->bmin);
+                const float hx = simd_length(o->x.xyz) * half.x;
+                const float hy = simd_length(o->y.xyz) * half.y;
+                const float hz = simd_length(o->z.xyz) * half.z;
+                const float hi = fmaxf(hx, fmaxf(hy, hz));
+                float lo = INFINITY;
+                if (hx > 0.f) lo = fminf(lo, hx);
+                if (hy > 0.f) lo = fminf(lo, hy);
+                if (hz > 0.f) lo = fminf(lo, hz);
+                if (isfinite(lo) && hi > 64.f * lo) wideTri = true;
+            }
             maxCoord = fmaxf(maxCoord, simd_reduce_max(simd_abs(o->origin.xyz) + ext));
             if (moving && o->closeOrigin.w > 0.f) {
                 if (o->closeOrigin.w == BS_MOTION_SRT) {
                     const float s0 = fmaxf(simd_length(o->x.xyz), fmaxf(simd_length(o->y.xyz), simd_length(o->z.xyz)));
                     const float s1 = fmaxf(simd_length(o->closeX.xyz), fmaxf(simd_length(o->closeY.xyz), simd_length(o->closeZ.xyz)));
                     const float r = simd_length(span) * fmaxf(s0, s1);
+                    if (r > 4.f) wideTri = true;
                     maxCoord = fmaxf(maxCoord, fmaxf(simd_reduce_max(simd_abs(o->origin.xyz)),
                                                      simd_reduce_max(simd_abs(o->closeOrigin.xyz))) + r);
                 } else {
                     const simd_float3 cext = simd_abs(o->closeX.xyz) * span.x + simd_abs(o->closeY.xyz) * span.y +
                                              simd_abs(o->closeZ.xyz) * span.z;
+                    if (simd_reduce_max(cext) > 4.f) wideTri = true;
                     maxCoord = fmaxf(maxCoord, simd_reduce_max(simd_abs(o->closeOrigin.xyz) + cext));
                 }
             }
         }
+        if (!isfinite(maxCoord) || maxCoord > 16.f) wideTri = true;
+        frame->hasWideTri = wideTri;
         const float bound = 0x1p-11f * fmaxf(maxCoord, 1.f);
         frame->extra.air1.z = (bounded && isfinite(bound) && bound > 0.f) ? bound : 0.f;
     }

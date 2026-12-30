@@ -165,7 +165,7 @@ typedef struct {
     bool viewerBatch, viewerDraft, viewerIds;
     bool deforming, hasGroom;
     uint64_t groomStaticToken;
-    bool hasTies, studioMIS, planarLightsOnly;
+    bool hasTies, studioMIS, planarLightsOnly, hasWideTri;
     unsigned aovMask;
     uint32_t postHalo; // extra border px for downstream bloom/halation/CA/optics when cropping
     float coverageFilter;

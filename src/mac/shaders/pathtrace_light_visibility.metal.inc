@@ -33,7 +33,7 @@ float3 stellar_flux(device const Object &lamp, float3 normal, float3 dir) {
 }
 // The cosine window on a silk falls to zero at both edges. A separable
 // tent has an analytic inverse and retains support over the entire panel.
-bool soft_panel(device const Object &o) { return o.finish.w==3 || o.finish.w==7; }
+bool soft_panel(device const Object &o) { return has_soft_panels && (o.finish.w==3 || o.finish.w==7); }
 float2 sample_panel(device const Object &o, float2 u) {
     if (!soft_panel(o)) return u-.5f;
     float2 v = u*2-1;
@@ -47,7 +47,7 @@ float panel_density(device const Object &o, float2 uv) {
 // One-sided studio_light (finish.w == 2) or scrim (finish.w == -3) with cone.x > 0 emits
 // only into its +z (+u x v) hemisphere. `outgoing` points from the lamp toward the receiver.
 bool studio_backface(device const Object &lamp, float3 outgoing) {
-    return (lamp.finish.w == 2 || lamp.finish.w == -3) && lamp.cone.x > 0 && dot(lamp.z.xyz, outgoing) <= 0;
+    return has_one_sided_lights && (lamp.finish.w == 2 || lamp.finish.w == -3) && lamp.cone.x > 0 && dot(lamp.z.xyz, outgoing) <= 0;
 }
 float lamp_specular_scale(device const Object &lamp) {
     if (!has_light_scale) return 1.f;
