@@ -57,15 +57,12 @@ static int profile(float radius, int limit, double *weights) {
     return levels;
 }
 
-static bool encode(id<MTLCommandBuffer> cb, id<MTLComputePipelineState> pipe, id<MTLTexture> src,
-                   id<MTLTexture> dst, Step step, char *err, size_t cap) {
-    id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "optical glow", err, cap);
-    if (!ce) return false;
-    [ce setComputePipelineState:pipe];
+static void encode_step(id<MTLComputeCommandEncoder> ce, id<MTLTexture> src,
+                        id<MTLTexture> dst, Step step) {
     [ce setTexture:src atIndex:0];
     [ce setTexture:dst atIndex:1];
     [ce setBytes:&step length:sizeof step atIndex:0];
-    return bs_metal_dispatch(ce, dst.width, dst.height);
+    [ce dispatchThreads:MTLSizeMake(dst.width, dst.height, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
 }
 
 bool bs_optical_encode(id<MTLCommandBuffer> cb, id<MTLTexture> frame, BsOpticalGlow g,
@@ -106,8 +103,6 @@ bool bs_optical_encode(id<MTLCommandBuffer> cb, id<MTLTexture> frame, BsOpticalG
         return false;
     }
 
-    Step step = {.threshold = g.threshold, .knee = g.knee};
-    id<MTLTexture> src = frame;
     for (int i = 0; i < levels; i++) {
         w = (w + 1) / 2;
         h = (h + 1) / 2;
@@ -118,24 +113,39 @@ bool bs_optical_encode(id<MTLCommandBuffer> cb, id<MTLTexture> frame, BsOpticalG
             bs_err_set(err, cap, "cannot allocate optical glow field");
             return false;
         }
+    }
+
+    // Keep the entire reduce/expand/scatter pyramid in one serial compute
+    // encoder; frame and field->level[] are tracked private textures.
+    id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "optical glow", err, cap);
+    if (!ce) return false;
+    Step step = {.threshold = g.threshold, .knee = g.knee};
+    id<MTLTexture> src = frame;
+    [ce setComputePipelineState:down];
+    for (int i = 0; i < levels; i++) {
+        id<MTLTexture> dst = field->level[i];
         step.flags = (i == 0 ? 1 : 0) | (i + 1 == levels ? 2 : 0);
-        if (!encode(cb, down, src, *dst, step, err, cap)) return false;
-        src = *dst;
+        encode_step(ce, src, dst, step);
+        src = dst;
     }
 
     // On the way up each level holds the normalized mixture of itself and
     // all coarser levels. Its unblurred data is no longer needed afterwards.
     double tail = weights[levels];
+    if (levels > 1) [ce setComputePipelineState:up];
     for (int i = levels - 1; i > 0; --i) {
         step.mixWide = (float)(tail / (weights[i] + tail));
         tail += weights[i];
         id<MTLTexture> dst = field->level[i - 1];
-        if (!encode(cb, up, src, dst, step, err, cap)) return false;
+        encode_step(ce, src, dst, step);
         src = dst;
     }
     // The identity component of a subpixel lobe cancels in (PSF - I).
     step.fraction = (simd_float4){g.tint[0], g.tint[1], g.tint[2], 0} * (float)(g.strength * tail);
-    return encode(cb, scatter, src, frame, step, err, cap);
+    [ce setComputePipelineState:scatter];
+    encode_step(ce, src, frame, step);
+    [ce endEncoding];
+    return true;
 }
 
 #pragma GCC visibility pop
