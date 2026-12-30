@@ -155,7 +155,8 @@ static void pick_eval_lights(const World *w, const Surface *surf, const Lobes *m
     }
 
     const bool is_delta = (kind == 8u) || (kind == 6u && lm->cone.x >= 1.f) || pt_lamp_hidden_field(lm);
-    const uint32_t ns = (kind == 8u || (kind == 6u && lm->cone.x >= 1.f)) ? 1u : PtPickLightSamples;
+    const bool point_delta = (kind == 8u && !(lm->lamp.z > 0.f));
+    const uint32_t ns = (point_delta || (kind == 6u && lm->cone.x >= 1.f)) ? 1u : PtPickLightSamples;
 
     V acc_diff = rgb(0.f), acc_spec = rgb(0.f), acc_coat = rgb(0.f);
     float unocc_lum = 0.f, vis_sum = 0.f;
@@ -191,12 +192,21 @@ static void pick_eval_lights(const World *w, const Surface *surf, const Lobes *m
           flux = pt_emitted(w, lamp, origin + l * dist, -l);
         } else if (kind == 8u) {
           V lo_p = pick_light_origin(surf, m, origin, lm->origin.xyz - origin);
-          V dd = lm->origin.xyz - lo_p;
-          float d2 = dot(dd, dd);
-          if (d2 <= 0.f) continue;
-          dist = sqrtf(d2);
-          l = dd / dist;
-          flux = pt_point_flux(w->maps, lm, -l, d2);
+          float d2 = 0.f, sgain = 1.f;
+          if (lm->lamp.z > 0.f) {
+            if (!pt_sample_point_sphere(lm, lo_p, u.x, u.y, &l, &dist, &d2, &sgain)) continue;
+            V lo_s = pick_light_origin(surf, m, origin, l);
+            if (lo_s.x != lo_p.x || lo_s.y != lo_p.y || lo_s.z != lo_p.z) {
+              if (!pt_sample_point_sphere(lm, lo_s, u.x, u.y, &l, &dist, &d2, &sgain)) continue;
+            }
+          } else {
+            V dd = lm->origin.xyz - lo_p;
+            d2 = dot(dd, dd);
+            if (d2 <= 0.f) continue;
+            dist = sqrtf(d2);
+            l = dd / dist;
+          }
+          flux = pt_point_flux(w->maps, lm, -l, d2) * sgain;
           spec_scale = lm->lamp.w;
           pl = 1.f;
           ignore = (unsigned)lm->cone.w;
