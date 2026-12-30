@@ -279,8 +279,8 @@ float3 visibility_skipped(World scene,device const Object *objects,device const 
             int cur=medium_top(media);
             if (cur>=0) tau*=shadow_segment_tau(objects[cur],bank,scene,p,d,segStart,hdist,time,i);
             else if (!front) tau*=shadow_segment_tau(o,bank,scene,p,d,segStart,hdist,time,i);
-            if (front) medium_push(media,int(inst),hitPrio);
-            else medium_remove(media,int(inst));
+            float eps=max(0x1p-19f,hdist*0x1p-18f);
+            cross_null_medium_shadow(objects,bank,inst,front,hitPrio,p,d,max(start,hdist-eps),min(end,past_pane(hdist)),time,ignore,media);
             segStart=hdist;
 #endif
         } else if (has_transparent_shadows(o) && obj_is_dielectric(o,hitPrio) && o.lamp.w>0.f) {
