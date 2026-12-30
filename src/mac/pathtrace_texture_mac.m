@@ -33,6 +33,7 @@ static const size_t kMaxPendingBytes = 128u << 20;
 static const size_t kMaxDecodeBatchBytes = 256u << 20;
 enum { kMaxDecodeBatch = 16 };
 static NSData *source;
+static id<MTLBuffer> sourceBuf;
 static uint64_t mapsGen;
 static uint32_t offsets[BS_MAP_MAX_COUNT], count;
 static id<MTLArgumentEncoder> layout;
@@ -332,7 +333,13 @@ bool bs_maps_prepare(const uint32_t *p,uint64_t n,char *err,size_t cap) {
         i+=2+words;
     }
     if (!setup(err,cap)) return false;
-    NSData *bytes=[NSData dataWithBytes:p length:n*4];
+    const size_t byteLen=(size_t)(n*4);
+    id<MTLDevice> dev=bs_metal_device();
+    id<MTLBuffer> buf=(byteLen>0 && byteLen<=dev.maxBufferLength)
+        ? [dev newBufferWithBytes:p length:byteLen options:MTLResourceStorageModeShared] : nil;
+    NSData *bytes=buf
+        ? [NSData dataWithBytesNoCopy:buf.contents length:byteLen freeWhenDone:NO]
+        : [NSData dataWithBytes:p length:byteLen];
     if (!bytes) return fail(err,cap,"Scene3D image bank allocation failed");
     bs_history_forget();
     for (uint32_t j=0;j<2*count;++j) {
@@ -352,6 +359,7 @@ bool bs_maps_prepare(const uint32_t *p,uint64_t n,char *err,size_t cap) {
     memcpy(offsets,starts,used*sizeof(uint32_t));
     count=used;
     source=bytes;
+    sourceBuf=buf;
     ++mapsGen;
     return true;
 }
@@ -374,8 +382,19 @@ bool bs_map_key(const uint32_t *record,uint64_t *outGen,uint32_t *outOffset) {
     return true;
 }
 
+// Reuse the shared map-bank MTLBuffer directly when the record payload meets
+// Metal's per-pixel sourceOffset alignment; otherwise allocate a staging copy.
+static id<MTLBuffer> map_staging_for(const uint32_t *payload,size_t bytes,size_t bpp,size_t *outOff) {
+    if (sourceBuf && source) {
+        const size_t off=(size_t)((uintptr_t)payload-(uintptr_t)source.bytes);
+        if ((off%bpp)==0u) { *outOff=off; return sourceBuf; }
+    }
+    *outOff=0;
+    return [bs_metal_device() newBufferWithBytes:payload length:bytes options:MTLResourceStorageModeShared];
+}
+
 static bool stage_texture(uint32_t slot,MTLTextureDescriptor *d,id<MTLBuffer> staging,
-                          size_t bpr,size_t bytes,size_t w,size_t h,size_t charge,
+                          size_t srcOff,size_t bpr,size_t bytes,size_t w,size_t h,size_t charge,
                           char *err,size_t cap) {
     d.usage=MTLTextureUsageShaderRead;
     d.storageMode=MTLStorageModePrivate;
@@ -386,7 +405,7 @@ static bool stage_texture(uint32_t slot,MTLTextureDescriptor *d,id<MTLBuffer> st
         pendingBlit=bs_metal_blit(pendingCb,"Scene3D image mip chain",err,cap);
         if (!pendingBlit) { pendingCb=nil; return false; }
     }
-    [pendingBlit copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:bpr
+    [pendingBlit copyFromBuffer:staging sourceOffset:srcOff sourceBytesPerRow:bpr
      sourceBytesPerImage:bytes sourceSize:MTLSizeMake(w,h,1)
                toTexture:image destinationSlice:0 destinationLevel:0
        destinationOrigin:MTLOriginMake(0,0,0)];
@@ -454,7 +473,7 @@ bool bs_maps_flush(char *err, size_t cap) {
                 const MTLPixelFormat fmt = role ? MTLPixelFormatRGBA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm;
                 MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
                                                                                              width:w height:h mipmapped:YES];
-                ok = stage_texture(2u * id0 + role, d, staging, bpr, bytes, w, h, charge, err, cap);
+                ok = stage_texture(2u * id0 + role, d, staging, 0, bpr, bytes, w, h, charge, err, cap);
                 charge = 0;
             }
         }
@@ -521,13 +540,17 @@ static bool upload(float binding,bool colour,char *err,size_t cap) {
                                                       MTLTextureSwizzleOne,MTLTextureSwizzleOne);
     else if (r16) d.swizzle=MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed,MTLTextureSwizzleRed,
                                                          MTLTextureSwizzleRed,MTLTextureSwizzleOne);
-    const size_t bpr=(wide ? 8u : r16 ? 2u : 4u)*w;
+    const size_t bpp=wide ? 8u : r16 ? 2u : 4u;
+    const size_t bpr=bpp*w;
     const size_t bytes=bpr*h;
-    if (pendingBytes > 0 && bytes > kMaxPendingBytes - MIN(pendingBytes, kMaxPendingBytes)) {
+    const bool direct=sourceBuf && source && (((size_t)((uintptr_t)(record+2)-(uintptr_t)source.bytes)%bpp)==0u);
+    if (!direct && pendingBytes > 0 && bytes > kMaxPendingBytes - MIN(pendingBytes, kMaxPendingBytes)) {
         if (!flush_staged(err,cap)) return false;
     }
-    id<MTLBuffer> staging=[bs_metal_device() newBufferWithBytes:record+2 length:bytes options:MTLResourceStorageModeShared];
-    return stage_texture(slot,d,staging,bpr,bytes,w,h,bytes,err,cap);
+    size_t srcOff=0;
+    id<MTLBuffer> staging=map_staging_for(record+2,bytes,bpp,&srcOff);
+    const size_t charge=(staging==sourceBuf) ? 0u : bytes;
+    return stage_texture(slot,d,staging,srcOff,bpr,bytes,w,h,charge,err,cap);
 }
 
 bool bs_maps_material(const BsObject *o,char *err,size_t cap) {

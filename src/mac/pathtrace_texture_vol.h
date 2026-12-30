@@ -93,7 +93,8 @@ bool bs_maps_upload_vol3d(uint32_t mapIndex, uint32_t *outSlot, uint8_t *outNonz
     } else {
         nzMask=map_scan_u8_nz(record+2,nx*ny*nz);
     }
-    const size_t bpr=(vf16 ? 8u : 4u)*nx;
+    const size_t bpp=vf16 ? 8u : 4u;
+    const size_t bpr=bpp*nx;
     const size_t bpi=bpr*ny;
     const size_t bytes=bpi*nz;
     id<MTLDevice> dev=bs_metal_device();
@@ -107,12 +108,13 @@ bool bs_maps_upload_vol3d(uint32_t mapIndex, uint32_t *outSlot, uint8_t *outNonz
     d.usage=MTLTextureUsageShaderRead;
     d.storageMode=MTLStorageModePrivate;
     id<MTLTexture> tex=[dev newTextureWithDescriptor:d];
-    id<MTLBuffer> staging=tex ? [dev newBufferWithBytes:record+2 length:bytes options:MTLResourceStorageModeShared] : nil;
+    size_t srcOff=0;
+    id<MTLBuffer> staging=tex ? map_staging_for(record+2,bytes,bpp,&srcOff) : nil;
     if (!tex || !staging) return fail(err,cap,"Scene3D 3D volume texture allocation failed");
     id<MTLCommandBuffer> cb=[bs_metal_queue() commandBuffer];
     id<MTLBlitCommandEncoder> blit=bs_metal_blit(cb,"Scene3D 3D volume upload",err,cap);
     if (!blit) return false;
-    [blit copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:bpr
+    [blit copyFromBuffer:staging sourceOffset:srcOff sourceBytesPerRow:bpr
      sourceBytesPerImage:bpi sourceSize:MTLSizeMake(nx,ny,nz)
                toTexture:tex destinationSlice:0 destinationLevel:0
        destinationOrigin:MTLOriginMake(0,0,0)];
