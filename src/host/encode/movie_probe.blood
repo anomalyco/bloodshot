@@ -1,9 +1,28 @@
-/// Strict `ffprobe` stream/packet inspection, compatibility checks, and trim/join planning
-/// for lossless `bloodshot movie` remuxing.
+/// Bounded `ffprobe` stream and packet-header inspection for lossless `bloodshot movie` remuxing.
+///
+/// Metadata JSON is captured with a strict 4 MiB limit via `std.sys.run_bytes`. Packet-header CSV
+/// rows are streamed line-by-line through `spawn_merged_child` and `read_merged_child_line` so
+/// neither the full output string nor a `lines()` vector is ever buffered, and the child is
+/// aborted immediately when a byte, line-length, packet-count, or timeout limit is exceeded.
 namespace bloodshot
 
 /// Timeout for metadata and packet-index `ffprobe` invocations (60 s).
 priv const MOVIE_PROBE_TIMEOUT_NS: u64 = 60_000_000_000u64
+
+/// Maximum bytes captured from `ffprobe` metadata JSON or `ffmpeg` diagnostics (4 MiB).
+priv const MOVIE_META_MAX_BYTES: u64 = 4_194_304u64
+
+/// Maximum total bytes streamed from `ffprobe -show_packets` per stream (128 MiB).
+priv const MOVIE_PACKET_CAPTURE_MAX_BYTES: u64 = 134_217_728u64
+
+/// Maximum bytes allowed in a single `ffprobe -show_packets` CSV line (4 KiB).
+priv const MOVIE_PACKET_LINE_MAX_BYTES: u64 = 4_096u64
+
+/// Maximum packet count accepted per stream (and per joined output stream).
+priv const MOVIE_MAX_PACKETS: u64 = 2_000_000u64
+
+/// Upper bound on initial `Vec<MoviePacket>` reservation from untrusted container headers.
+priv const MOVIE_INITIAL_RESERVE_CAP: u64 = 65_536u64
 
 /// Maximum A/V start or duration skew accepted when joining clips (50 ms = 1/20 s).
 priv const MOVIE_JOIN_MAX_AV_SKEW_DEN: i64 = 20
@@ -14,8 +33,21 @@ priv const MOVIE_VERIFY_MAX_SYNC_DRIFT_DEN: i64 = 40
 /// Maximum audio duration drift tolerated in a verified staged output (50 ms = 1/20 s).
 priv const MOVIE_VERIFY_MAX_AUDIO_DRIFT_DEN: i64 = 20
 
-/// Maximum `ffprobe` packet count accepted in memory (prevents unbounded allocations).
-priv const MOVIE_MAX_PACKETS: u64 = 2_000_000u64
+/// Stream selector for `probe_movie_packets`.
+@derive(Copy, Eq)
+priv enum MovieStreamKind {
+    Video
+    Audio
+}
+
+/// Resource bounds for a streaming `ffprobe -show_packets` invocation.
+@derive(Copy, Eq)
+priv struct MoviePacketLimits {
+    priv max_packets: u64
+    priv max_bytes: u64
+    priv max_line_bytes: u64
+    priv hint: Option<u64>
+}
 
 /// One demuxed packet timestamp/flag record in decode order.
 @derive(Copy, Eq)
@@ -30,6 +62,7 @@ priv struct MoviePacket {
 
 /// Strict snapshot of a movie's single non-attached-picture video stream.
 priv struct MovieVideoStream {
+    priv index: i64
     priv codec: str
     priv codec_tag: str
     priv profile: str
@@ -50,11 +83,13 @@ priv struct MovieVideoStream {
     priv avg_frame_rate: Rational
     priv start_pts: i64
     priv duration_ts: i64
+    priv nb_frames: Option<u64>
     priv extradata_hash: str
 }
 
 /// Strict snapshot of a movie's optional single audio stream.
 priv struct MovieAudioStream {
+    priv index: i64
     priv codec: str
     priv codec_tag: str
     priv profile: str
@@ -65,6 +100,7 @@ priv struct MovieAudioStream {
     priv time_base: Rational
     priv start_pts: i64
     priv duration_ts: i64
+    priv nb_frames: Option<u64>
     priv extradata_hash: str
 }
 
@@ -77,32 +113,13 @@ priv struct MovieProbe {
     priv audio: Option<MovieAudioStream>
 }
 
-/// Planned lossless trim window in decode order and exact seconds.
-priv struct MovieTrimPlan {
-    priv requested_from: Rational
-    priv requested_to: Option<Rational>
-    priv actual_from: Rational
-    priv actual_to: Rational
-    priv start_moved: bool
-    priv end_moved: bool
-    priv to_eof: bool
-    priv start_idx: u64
-    priv end_idx: u64
-    priv video_packets: u64
-    priv video_duration_ts: i64
-    priv video_duration: Rational
-    priv first_packet_size: i64
-    priv start_pts: i64
-}
-
-/// Planned lossless join summary and per-input audio preroll-drop flags.
-priv struct MovieJoinPlan {
-    priv total_video_packets: u64
-    priv total_video_duration_ts: i64
-    priv total_video_duration: Rational
-    priv expected_audio_packets: u64
-    priv dropped_audio_preroll: u64
-    priv strip_audio_preroll: Vec<bool>
+priv fn default_movie_packet_limits(max_packets: u64, hint: Option<u64>) -> MoviePacketLimits {
+    MoviePacketLimits {
+        max_packets: max_packets,
+        max_bytes: MOVIE_PACKET_CAPTURE_MAX_BYTES,
+        max_line_bytes: MOVIE_PACKET_LINE_MAX_BYTES,
+        hint: hint,
+    }
 }
 
 priv fn normalize_tag(raw: str) -> str {
@@ -155,8 +172,33 @@ priv fn parse_positive_rat_field(obj: PJson, key: str, field: str, label: str)
     r
 }
 
+priv fn parse_optional_nb_frames(stream: PJson, field: str, label: str)
+    -> Option<u64> fails { ProjError } {
+    let .Some(v) = pjson_get(stream, "nb_frames") else { return .None }
+    if pjson_is_null(v) { return .None }
+    if v is .Str(s) && (s.trim().len() == 0 || s.trim() == "N/A") { return .None }
+    let .Some(n) = proj_pm_json_int(v) else {
+        fail proj_problem("invalid", field, "$label has invalid nb_frames")
+    }
+    if n < 0 {
+        fail proj_problem("invalid", field, "$label has negative nb_frames ($n)")
+    }
+    .Some(n.to_u64())
+}
+
+priv fn parse_stream_index(stream: PJson, field: str, label: str) -> i64 fails { ProjError } {
+    let .Some(idx) = proj_pm_json_int(pjson_get(stream, "index") ?? PJson.Null) else {
+        fail proj_problem("invalid", field, "$label is missing stream index")
+    }
+    if idx < 0 {
+        fail proj_problem("invalid", field, "$label has negative stream index ($idx)")
+    }
+    idx
+}
+
 priv fn parse_movie_video_stream(stream: PJson, field: str, label: str)
     -> MovieVideoStream fails { ProjError } {
+    let index = parse_stream_index(stream, field, "$label video stream")?
     let codec = (pjson_get_str(stream, "codec_name") ?? "").clone()
     if !movie_video_codec_supported(codec) {
         fail proj_problem("unsupported_codec", field,
@@ -196,6 +238,7 @@ priv fn parse_movie_video_stream(stream: PJson, field: str, label: str)
     if duration_ts <= 0 {
         fail proj_problem("invalid", field, "$label video stream has non-positive duration_ts ($duration_ts)")
     }
+    let nb_frames = parse_optional_nb_frames(stream, field, "$label video stream")?
     let rotation = try { proj_cf_orientation(stream)? } catch {
         ProjError { message, .. } => {
             fail proj_problem("unsupported_transform", field, "$label video orientation: $message")
@@ -203,6 +246,7 @@ priv fn parse_movie_video_stream(stream: PJson, field: str, label: str)
     }
     let level = proj_pm_json_int(pjson_get(stream, "level") ?? PJson.Null) ?? 0
     MovieVideoStream {
+        index: index,
         codec: codec,
         codec_tag: codec_tag,
         profile: normalize_tag(pjson_get_str(stream, "profile") ?? ""),
@@ -223,12 +267,14 @@ priv fn parse_movie_video_stream(stream: PJson, field: str, label: str)
         avg_frame_rate: avg_rate,
         start_pts: start_pts,
         duration_ts: duration_ts,
+        nb_frames: nb_frames,
         extradata_hash: (pjson_get_str(stream, "extradata_hash") ?? "").clone(),
     }
 }
 
 priv fn parse_movie_audio_stream(stream: PJson, field: str, label: str)
     -> MovieAudioStream fails { ProjError } {
+    let index = parse_stream_index(stream, field, "$label audio stream")?
     let codec = (pjson_get_str(stream, "codec_name") ?? "").clone()
     if !movie_audio_codec_supported(codec) {
         fail proj_problem("unsupported_codec", field,
@@ -254,7 +300,9 @@ priv fn parse_movie_audio_stream(stream: PJson, field: str, label: str)
     if duration_ts <= 0 {
         fail proj_problem("invalid", field, "$label audio stream has non-positive duration_ts ($duration_ts)")
     }
+    let nb_frames = parse_optional_nb_frames(stream, field, "$label audio stream")?
     MovieAudioStream {
+        index: index,
         codec: codec,
         codec_tag: codec_tag,
         profile: normalize_tag(pjson_get_str(stream, "profile") ?? ""),
@@ -265,6 +313,7 @@ priv fn parse_movie_audio_stream(stream: PJson, field: str, label: str)
         time_base: tb,
         start_pts: start_pts,
         duration_ts: duration_ts,
+        nb_frames: nb_frames,
         extradata_hash: (pjson_get_str(stream, "extradata_hash") ?? "").clone(),
     }
 }
@@ -323,7 +372,12 @@ priv fn parse_movie_probe_json(path: str, data: PJson, field: str, label: str)
     }
 }
 
-/// Probes an MP4/MOV file's streams, container timing, rotation, and extradata SHA-256 hashes.
+priv fn movie_io_is_efbig(kind: std.sys.IoKind) -> bool {
+    kind is std.sys.IoKind.Other { code } && code == std.os.EFBIG
+}
+
+/// Probes an MP4/MOV file's streams, container timing, rotation, and extradata SHA-256 hashes
+/// with a strict `MOVIE_META_MAX_BYTES` capture limit.
 priv fn probe_movie_file(path: str, field: str, label: str) -> MovieProbe
     needs { std.sys.Process } fails { ProjError } {
     let suffix = proj_ascii_lower(proj_sv_suffix(path))
@@ -334,60 +388,161 @@ priv fn probe_movie_file(path: str, field: str, label: str) -> MovieProbe
     cmd.args = [
         "-v", "error", "-protocol_whitelist", "file", "-show_data_hash", "sha256",
         "-show_entries",
-        "stream=index,codec_type,codec_name,codec_tag_string,profile,level,pix_fmt,width,height,sample_aspect_ratio,field_order,color_range,color_space,color_primaries,color_transfer,r_frame_rate,avg_frame_rate,time_base,start_pts,duration_ts,sample_rate,channels,channel_layout,sample_fmt,extradata_hash:stream_disposition=attached_pic:stream_tags:stream_side_data=displaymatrix,rotation:format=format_name,start_time",
+        "stream=index,codec_type,codec_name,codec_tag_string,profile,level,pix_fmt,width,height,sample_aspect_ratio,field_order,color_range,color_space,color_primaries,color_transfer,r_frame_rate,avg_frame_rate,time_base,start_pts,duration_ts,nb_frames,sample_rate,channels,channel_layout,sample_fmt,extradata_hash:stream_disposition=attached_pic:stream_tags:stream_side_data=displaymatrix,rotation:format=format_name,start_time",
         "-of", "json", path.clone(),
     ]
     cmd.timeout_ns = MOVIE_PROBE_TIMEOUT_NS
-    let ran = try { std.sys.Process.run_status(cmd)? } catch {
-        std.sys.IoError { .. } => fail proj_failed("cannot run ffprobe (is FFmpeg installed on PATH?)")
+    let ran = try { std.sys.run_bytes(cmd, MOVIE_META_MAX_BYTES)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if movie_io_is_efbig(kind) {
+                fail proj_problem("limit_exceeded", field,
+                    "$label metadata probe exceeded ${MOVIE_META_MAX_BYTES}-byte limit")
+            }
+            if kind is std.sys.IoKind.TimedOut {
+                fail proj_problem("timeout", field, "ffprobe timed out while probing $label")
+            }
+            fail proj_failed("cannot run ffprobe (is FFmpeg installed on PATH?)")
+        }
     }
-    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) || ran.stderr.trim().len() > 0 {
-        let detail = ran.stderr.trim()
-        let msg = if detail.len() > 0 { "ffprobe failed for $label: $detail" } else { "ffprobe failed for $label" }
+    if ran.timed_out {
+        fail proj_problem("timeout", field, "ffprobe timed out while probing $label")
+    }
+    let stderr_s = std.text.from_utf8_lossy(ran.stderr.view_of()).trim()
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) || stderr_s.len() > 0 {
+        let msg = if stderr_s.len() > 0 { "ffprobe failed for $label: $stderr_s" } else { "ffprobe failed for $label" }
         fail proj_problem("invalid", field, msg)
     }
-    let data = try { proj_parse_json(ran.stdout)? } catch {
+    let stdout_s = try { std.text.from_utf8(ran.stdout)? } catch {
+        std.Malformed { .. } => fail proj_problem("invalid", field, "ffprobe returned non-UTF-8 JSON for $label")
+    }
+    let data = try { proj_parse_json(stdout_s)? } catch {
         ProjError { .. } => fail proj_problem("invalid", field, "ffprobe returned invalid JSON for $label")
     }
     parse_movie_probe_json(path, data, field, label)?
 }
 
-/// Parses `ffprobe -of csv=p=0` rows of `pts,dts,duration,size,flags` (ignoring any trailing
-/// side-data columns such as `Skip Samples,...`).
-priv fn parse_movie_packets_csv(text: str, field: str, label: str)
-    -> Vec<MoviePacket> fails { ProjError } {
-    let lines = text.lines()
-    let out: Vec<MoviePacket> = Vec.with_capacity(lines.len())
-    for i in 0..lines.len() {
-        let line = lines[i].trim()
-        if line.len() == 0 { continue }
-        if out.len() >= MOVIE_MAX_PACKETS {
-            fail proj_problem("invalid", field, "$label exceeds maximum supported packet count ($MOVIE_MAX_PACKETS)")
+/// Checks a stream's declared `nb_frames` against `max_packets` before spawning `-show_packets`.
+/// Skips uncompressed PCM because MP4/MOV `nb_frames` counts audio samples rather than packets.
+priv fn preflight_stream_packet_count(
+    nb_frames: Option<u64>, is_pcm: bool, max_packets: u64, field: str, label: str,
+) -> Option<u64> fails { ProjError } {
+    if is_pcm { return .None }
+    let .Some(count) = nb_frames else { return .None }
+    if count > max_packets {
+        fail proj_problem("limit_exceeded", field,
+            "$label declares $count packets, exceeding maximum supported packet count ($max_packets)")
+    }
+    .Some(count)
+}
+
+/// Adds `added` to `running`, failing closed with `limit_exceeded` on overflow or `> max_packets`.
+priv fn add_bounded_packet_count(running: u64, added: u64, max_packets: u64, label: str)
+    -> u64 fails { ProjError } {
+    let next = try { running.checked_add(added)? } catch {
+        std.Overflow {} => fail proj_problem("limit_exceeded", "input",
+            "$label packet count overflows maximum supported packet count ($max_packets)")
+    }
+    if next > max_packets {
+        fail proj_problem("limit_exceeded", "input",
+            "$label packet count ($next) exceeds maximum supported packet count ($max_packets)")
+    }
+    next
+}
+
+/// Preflights per-input and aggregate `nb_frames` across all join inputs (video and compressed
+/// audio) before spawning any `-show_packets` probe or creating a staging directory.
+priv fn preflight_join_header_counts(probes: [MovieProbe], max_packets: u64) fails { ProjError } {
+    let v_sum: u64 = 0u64
+    let a_sum: u64 = 0u64
+    for i in 0..probes.len() {
+        let label = "input ${i + 1u64}"
+        if preflight_stream_packet_count(
+            probes[i].video.nb_frames, false, max_packets, "input", "$label video",
+        )? is .Some(vc) {
+            v_sum = add_bounded_packet_count(v_sum, vc, max_packets, "joined video")?
         }
-        let cols = line.split(",")
-        if cols.len() < 5u64 {
-            fail proj_problem("invalid", field, "$label packet ${out.len()} has malformed CSV row")
+        if probes[i].audio is .Some(aud) {
+            let is_pcm = movie_audio_is_pcm(aud.codec)
+            if preflight_stream_packet_count(
+                aud.nb_frames, is_pcm, max_packets, "input", "$label audio",
+            )? is .Some(ac) {
+                a_sum = add_bounded_packet_count(a_sum, ac, max_packets, "joined audio")?
+            }
         }
-        let .Some(pts) = proj_pm_py_int_str(cols[0]) else {
-            fail proj_problem("invalid", field, "$label packet ${out.len()} is missing pts")
+    }
+}
+
+/// Parses one `pts,dts,duration,size,flags[,...]` CSV row without allocating a column vector.
+priv fn parse_movie_packet_row(line: str, row_idx: u64, field: str, label: str)
+    -> MoviePacket fails { ProjError } {
+    let n = line.len()
+    let c0 = line.find_byte_in(0u64, n, ',')
+    if c0 >= n { fail proj_problem("invalid", field, "$label packet $row_idx has malformed CSV row") }
+    let c1 = line.find_byte_in(c0 + 1u64, n, ',')
+    if c1 >= n { fail proj_problem("invalid", field, "$label packet $row_idx has malformed CSV row") }
+    let c2 = line.find_byte_in(c1 + 1u64, n, ',')
+    if c2 >= n { fail proj_problem("invalid", field, "$label packet $row_idx has malformed CSV row") }
+    let c3 = line.find_byte_in(c2 + 1u64, n, ',')
+    if c3 >= n { fail proj_problem("invalid", field, "$label packet $row_idx has malformed CSV row") }
+    let c4 = line.find_byte_in(c3 + 1u64, n, ',')
+    let .Some(pts) = proj_pm_py_int_str(line[0u64..c0]) else {
+        fail proj_problem("invalid", field, "$label packet $row_idx is missing pts")
+    }
+    let .Some(dts) = proj_pm_py_int_str(line[c0 + 1u64..c1]) else {
+        fail proj_problem("invalid", field, "$label packet $row_idx is missing dts")
+    }
+    let .Some(dur) = proj_pm_py_int_str(line[c1 + 1u64..c2]) else {
+        fail proj_problem("invalid", field, "$label packet $row_idx is missing duration")
+    }
+    let .Some(size) = proj_pm_py_int_str(line[c2 + 1u64..c3]) else {
+        fail proj_problem("invalid", field, "$label packet $row_idx is missing size")
+    }
+    if dur < 0 || size <= 0 {
+        fail proj_problem("invalid", field, "$label packet $row_idx has invalid duration/size")
+    }
+    let flags = line[c3 + 1u64..c4]
+    MoviePacket {
+        pts: pts, dts: dts, duration: dur, size: size,
+        key: flags.contains("K"), discard: flags.contains("D"),
+    }
+}
+
+priv fn bounded_packet_reserve(limits: MoviePacketLimits) -> u64 {
+    let .Some(h) = limits.hint else { return 0u64 }
+    let cap = if limits.max_packets < MOVIE_INITIAL_RESERVE_CAP {
+        limits.max_packets
+    } else {
+        MOVIE_INITIAL_RESERVE_CAP
+    }
+    if h < cap { h } else { cap }
+}
+
+/// Parses an in-memory `ffprobe -of csv=p=0` buffer while checking `max_bytes`, `max_line_bytes`,
+/// and `max_packets` before allocating or pushing (no `lines()` split or unbounded reserve).
+priv fn parse_movie_packets_csv_limited(
+    text: str, limits: MoviePacketLimits, field: str, label: str,
+) -> Vec<MoviePacket> fails { ProjError } {
+    if text.len() > limits.max_bytes {
+        fail proj_problem("limit_exceeded", field,
+            "$label packet probe output exceeded ${limits.max_bytes}-byte limit")
+    }
+    let out: Vec<MoviePacket> = Vec.with_capacity(bounded_packet_reserve(limits))
+    let n = text.len()
+    let start: u64 = 0u64
+    while start < n {
+        let nl = text.find_byte_in(start, n, '\n')
+        if nl - start > limits.max_line_bytes {
+            fail proj_problem("limit_exceeded", field,
+                "$label packet probe line exceeded ${limits.max_line_bytes}-byte limit")
         }
-        let .Some(dts) = proj_pm_py_int_str(cols[1]) else {
-            fail proj_problem("invalid", field, "$label packet ${out.len()} is missing dts")
+        let line = text[start..nl].trim()
+        start = if nl < n { nl + 1u64 } else { n }
+        if line.len() == 0u64 { continue }
+        if out.len() >= limits.max_packets {
+            fail proj_problem("limit_exceeded", field,
+                "$label exceeds maximum supported packet count (${limits.max_packets})")
         }
-        let .Some(dur) = proj_pm_py_int_str(cols[2]) else {
-            fail proj_problem("invalid", field, "$label packet ${out.len()} is missing duration")
-        }
-        let .Some(size) = proj_pm_py_int_str(cols[3]) else {
-            fail proj_problem("invalid", field, "$label packet ${out.len()} is missing size")
-        }
-        if dur < 0 || size <= 0 {
-            fail proj_problem("invalid", field, "$label packet ${out.len()} has invalid duration/size")
-        }
-        let flags = cols[4]
-        out.push(MoviePacket {
-            pts: pts, dts: dts, duration: dur, size: size,
-            key: flags.contains("K"), discard: flags.contains("D"),
-        })
+        out.push(parse_movie_packet_row(line, out.len(), field, label)?)
     }
     if out.len() == 0u64 {
         fail proj_problem("invalid", field, "$label contains no packets")
@@ -395,16 +550,11 @@ priv fn parse_movie_packets_csv(text: str, field: str, label: str)
     out
 }
 
-/// Stream selector for `probe_movie_packets`.
-@derive(Copy, Eq)
-priv enum MovieStreamKind {
-    Video
-    Audio
-}
-
-/// Reads all packet headers (without decoding) for the primary video or audio stream.
-priv fn probe_movie_packets(path: str, kind: MovieStreamKind, field: str, label: str)
-    -> Vec<MoviePacket> needs { std.sys.Process } fails { ProjError } {
+/// Streams packet headers (without decoding) for the primary video or audio stream, enforcing
+/// `limits` incrementally and aborting `ffprobe` on the first violation or error line.
+priv fn probe_movie_packets_limited(
+    path: str, kind: MovieStreamKind, limits: MoviePacketLimits, field: str, label: str,
+) -> Vec<MoviePacket> needs { std.sys.Process } fails { ProjError } {
     let stream_spec = match kind { .Video => "V:0", .Audio => "a:0" }
     let cmd = std.sys.command("ffprobe")
     cmd.args = [
@@ -414,13 +564,66 @@ priv fn probe_movie_packets(path: str, kind: MovieStreamKind, field: str, label:
         "-of", "csv=p=0", path.clone(),
     ]
     cmd.timeout_ns = MOVIE_PROBE_TIMEOUT_NS
-    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+    let child = try { spawn_merged_child(cmd)? } catch {
         std.sys.IoError { .. } => fail proj_failed("cannot run ffprobe to read $label packets")
     }
-    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) || ran.stderr.trim().len() > 0 {
+    let reader = new_child_line_buffer_limited("ffprobe", limits.max_bytes, limits.max_line_bytes)
+    let out: Vec<MoviePacket> = Vec.with_capacity(bounded_packet_reserve(limits))
+    let stream_err: Option<ProjError> = .None
+    loop {
+        let next = try { read_merged_child_line(mut child, mut reader)? } catch {
+            std.sys.IoError { kind: io_kind, .. } => {
+                if movie_io_is_efbig(io_kind) {
+                    stream_err = .Some(proj_problem("limit_exceeded", field,
+                        "$label packet probe output exceeded ${limits.max_bytes} bytes (or ${limits.max_line_bytes}-byte line limit)"))
+                } else if io_kind is std.sys.IoKind.TimedOut {
+                    stream_err = .Some(proj_problem("timeout", field,
+                        "ffprobe timed out while reading $label packets"))
+                } else {
+                    stream_err = .Some(proj_problem("invalid", field,
+                        "ffprobe failed while reading $label packets"))
+                }
+                break
+            }
+        }
+        let .Some(raw_line) = next else { break }
+        let line = raw_line.trim()
+        if line.len() == 0u64 { continue }
+        if out.len() >= limits.max_packets {
+            stream_err = .Some(proj_problem("limit_exceeded", field,
+                "$label exceeds maximum supported packet count (${limits.max_packets})"))
+            break
+        }
+        let pkt = try { parse_movie_packet_row(line, out.len(), field, label)? } catch {
+            ProjError { code, field: ef, message, extra } => {
+                stream_err = .Some(ProjError { code, field: ef, message, extra })
+                break
+            }
+        }
+        out.push(pkt)
+    }
+    if stream_err is .Some(problem) {
+        child.abort()
+        fail problem
+    }
+    let status = try { child.wait()? } catch {
+        std.sys.IoError { .. } => fail proj_problem("invalid", field, "ffprobe failed while reading $label packets")
+    }
+    if !(status is std.sys.Exit.Code { code: 0u8 }) {
         fail proj_problem("invalid", field, "ffprobe failed while reading $label packets")
     }
-    parse_movie_packets_csv(ran.stdout, field, label)?
+    if out.len() == 0u64 {
+        fail proj_problem("invalid", field, "$label contains no packets")
+    }
+    out
+}
+
+/// Reads all packet headers (without decoding) for the primary video or audio stream using
+/// default `MOVIE_MAX_PACKETS` and 128 MiB streaming bounds.
+priv fn probe_movie_packets(
+    path: str, kind: MovieStreamKind, hint: Option<u64>, field: str, label: str,
+) -> Vec<MoviePacket> needs { std.sys.Process } fails { ProjError } {
+    probe_movie_packets_limited(path, kind, default_movie_packet_limits(MOVIE_MAX_PACKETS, hint), field, label)?
 }
 
 priv fn ticks_to_seconds(ticks: i64, tb: Rational) -> Rational fails { ProjError } {
@@ -437,309 +640,4 @@ priv fn rat_abs_diff(a: Rational, b: Rational) -> Rational fails { ProjError } {
         RationalError { .. } => fail proj_problem("invalid", "timing", "timestamp difference overflow")
     }
     diff
-}
-
-/// Validates video packet timestamps (monotonic DTS, positive durations, no missing/duplicate PTS)
-/// and returns `(min_pts, max_end_pts)`.
-priv fn validate_video_packets(packets: [MoviePacket], field: str, label: str)
-    -> (i64, i64) fails { ProjError } {
-    if packets.len() == 0u64 {
-        fail proj_problem("invalid", field, "$label contains no video packets")
-    }
-    let min_pts = packets[0].pts
-    let max_end = packets[0].pts
-    for i in 0..packets.len() {
-        let p = packets[i]
-        if p.duration <= 0 {
-            fail proj_problem("invalid", field, "$label video packet $i has non-positive duration")
-        }
-        if i > 0u64 && p.dts <= packets[i - 1u64].dts {
-            fail proj_problem("invalid", field,
-                "$label video packet $i has non-monotonic DTS (${p.dts} <= ${packets[i - 1u64].dts})")
-        }
-        if p.pts < min_pts { min_pts = p.pts }
-        let end = try { p.pts.checked_add(p.duration)? } catch {
-            std.Overflow {} => fail proj_problem("invalid", field, "$label video packet $i PTS overflow")
-        }
-        if end > max_end { max_end = end }
-    }
-    (min_pts, max_end)
-}
-
-/// Computes the exact lossless trim plan over decode-order video packets.
-///
-/// - `actual_from` snaps back to the latest keyframe with `pts <= requested_from` (refused when
-///   `exact` is true and `actual_from != requested_from`).
-/// - Rejects open-GOP leading frames whose `pts < start_key.pts` after `start_idx` so no packet
-///   depends on a discarded earlier GOP.
-/// - For a bounded `--to`, picks the longest decode-order prefix `[start_idx, end_idx)` that is
-///   closed in presentation order (every later packet has `pts >= max_end_pts` of the prefix, so
-///   no B-frame gap is left and no kept B-frame misses its future reference) with
-///   `max_end_pts <= requested_to`. Refused when `exact` is true and `actual_to != requested_to`.
-priv fn plan_movie_trim(probe: MovieProbe, packets: [MoviePacket], spec: MovieTrimSpec)
-    -> MovieTrimPlan fails { ProjError } {
-    let tb = probe.video.time_base
-    let (min_pts, max_end_pts) = validate_video_packets(packets, "input", "input")?
-    let stream_start = ticks_to_seconds(min_pts, tb)?
-    let stream_end = ticks_to_seconds(max_end_pts, tb)?
-    if !rat_eq(stream_start, rat_zero()) {
-        fail proj_problem("invalid", "input",
-            "input video must start at PTS 0 for lossless trim (got $min_pts)")
-    }
-    if !rat_eq(probe.format_start, rat_zero()) {
-        fail proj_problem("invalid", "input",
-            "input container format.start_time must be 0 (got ${rat_to_str(probe.format_start)})")
-    }
-    if rat_ge(spec.from_s, stream_end) {
-        let end_fmt = format_seconds_us(stream_end, false)?
-        let from_fmt = format_seconds_us(spec.from_s, false)?
-        fail proj_problem("invalid", "from", "--from (${from_fmt}s) is at or past video end (${end_fmt}s)")
-    }
-    if spec.to_s is .Some(req_to) && rat_gt(req_to, stream_end) {
-        let end_fmt = format_seconds_us(stream_end, false)?
-        let to_fmt = format_seconds_us(req_to, false)?
-        fail proj_problem("invalid", "to", "--to (${to_fmt}s) is past video end (${end_fmt}s)")
-    }
-    let best_idx: Option<u64> = .None
-    let best_pts: i64 = 0
-    for i in 0..packets.len() {
-        let p = packets[i]
-        if !p.key { continue }
-        let p_sec = ticks_to_seconds(p.pts, tb)?
-        if rat_le(p_sec, spec.from_s) {
-            if best_idx.is_none() || p.pts > best_pts {
-                best_idx = .Some(i)
-                best_pts = p.pts
-            }
-        }
-    }
-    let .Some(start_idx) = best_idx else {
-        fail proj_problem("no_keyframe", "from", "no video keyframe exists at or before --from")
-    }
-    let actual_from = ticks_to_seconds(best_pts, tb)?
-    let start_moved = !rat_eq(actual_from, spec.from_s)
-    if start_moved && spec.exact {
-        let req_fmt = format_seconds_us(spec.from_s, false)?
-        let act_fmt = format_seconds_us(actual_from, false)?
-        fail proj_problem("inexact_cut", "from",
-            "--exact refused: --from ${req_fmt}s is not a keyframe (nearest preceding keyframe is ${act_fmt}s)")
-    }
-    // Reject open-GOP leading frames after start_idx that present before the keyframe.
-    for i in start_idx + 1u64..packets.len() {
-        if packets[i].pts < best_pts {
-            fail proj_problem("open_gop", "from",
-                "keyframe at PTS $best_pts has open-GOP leading frames (packet $i PTS ${packets[i].pts}); refusing lossy cut")
-        }
-    }
-    let to_eof = match spec.to_s {
-        .None => true,
-        .Some(req_to) => rat_eq(req_to, stream_end),
-    }
-    if to_eof {
-        let dur_ts = max_end_pts - best_pts
-        let dur_s = ticks_to_seconds(dur_ts, tb)?
-        return MovieTrimPlan {
-            requested_from: spec.from_s, requested_to: spec.to_s,
-            actual_from: actual_from, actual_to: stream_end,
-            start_moved: start_moved, end_moved: false, to_eof: true,
-            start_idx: start_idx, end_idx: packets.len(),
-            video_packets: packets.len() - start_idx,
-            video_duration_ts: dur_ts, video_duration: dur_s,
-            first_packet_size: packets[start_idx].size, start_pts: best_pts,
-        }
-    }
-    let .Some(req_to) = spec.to_s else {
-        fail proj_failed("unreachable missing --to")
-    }
-    // Precompute suffix minimum PTS so we can detect closed presentation-order cut points in O(n).
-    let n = packets.len()
-    let suffix_min: Vec<i64> = Vec.with_capacity(n)
-    for _ in 0..n { suffix_min.push(0) }
-    let cur_min = packets[n - 1u64].pts
-    let k = n
-    while k > 0u64 {
-        k -= 1u64
-        if packets[k].pts < cur_min { cur_min = packets[k].pts }
-        suffix_min[k] = cur_min
-    }
-    let prefix_max_end = best_pts
-    let best_end_idx: Option<u64> = .None
-    let best_end_pts: i64 = best_pts
-    for i in start_idx..n {
-        let p_end = packets[i].pts + packets[i].duration
-        if p_end > prefix_max_end { prefix_max_end = p_end }
-        let end_sec = ticks_to_seconds(prefix_max_end, tb)?
-        if rat_gt(end_sec, req_to) { break }
-        let next_i = i + 1u64
-        let closed = next_i == n || suffix_min[next_i] >= prefix_max_end
-        if closed {
-            best_end_idx = .Some(next_i)
-            best_end_pts = prefix_max_end
-        }
-    }
-    let .Some(end_idx) = best_end_idx else {
-        fail proj_problem("inexact_cut", "to",
-            "no cleanly decodable packet boundary fits between the start keyframe and --to")
-    }
-    let actual_to = ticks_to_seconds(best_end_pts, tb)?
-    let end_moved = !rat_eq(actual_to, req_to)
-    if end_moved && spec.exact {
-        let req_fmt = format_seconds_us(req_to, false)?
-        let act_fmt = format_seconds_us(actual_to, false)?
-        fail proj_problem("inexact_cut", "to",
-            "--exact refused: --to ${req_fmt}s is not on a clean packet boundary (nearest preceding is ${act_fmt}s)")
-    }
-    let dur_ts = best_end_pts - best_pts
-    let dur_s = ticks_to_seconds(dur_ts, tb)?
-    MovieTrimPlan {
-        requested_from: spec.from_s, requested_to: spec.to_s,
-        actual_from: actual_from, actual_to: actual_to,
-        start_moved: start_moved, end_moved: end_moved, to_eof: end_idx == n,
-        start_idx: start_idx, end_idx: end_idx,
-        video_packets: end_idx - start_idx,
-        video_duration_ts: dur_ts, video_duration: dur_s,
-        first_packet_size: packets[start_idx].size, start_pts: best_pts,
-    }
-}
-
-priv fn mismatch(index: u64, what: str, expected: str, actual: str) -> ProjError {
-    proj_problem("incompatible", what,
-        "input ${index + 1u64} differs in $what: expected '$expected', got '$actual'")
-}
-
-/// Verifies that `other` matches `base` across every stream property required for safe lossless
-/// packet concatenation, naming the first differing field.
-priv fn check_movie_join_compatible(base: MovieProbe, other: MovieProbe, index: u64)
-    fails { ProjError } {
-    let a = base.video
-    let b = other.video
-    if a.codec != b.codec { fail mismatch(index, "video codec", a.codec, b.codec) }
-    if a.codec_tag != b.codec_tag { fail mismatch(index, "video codec tag", a.codec_tag, b.codec_tag) }
-    if a.profile != b.profile { fail mismatch(index, "video profile", a.profile, b.profile) }
-    if a.level != b.level { fail mismatch(index, "video level", "${a.level}", "${b.level}") }
-    if a.width != b.width || a.height != b.height {
-        fail mismatch(index, "video size", "${a.width}x${a.height}", "${b.width}x${b.height}")
-    }
-    if a.sar_num != b.sar_num || a.sar_den != b.sar_den {
-        fail mismatch(index, "sample aspect ratio", "${a.sar_num}:${a.sar_den}", "${b.sar_num}:${b.sar_den}")
-    }
-    if a.pix_fmt != b.pix_fmt { fail mismatch(index, "pixel format", a.pix_fmt, b.pix_fmt) }
-    if a.field_order != b.field_order { fail mismatch(index, "field order", a.field_order, b.field_order) }
-    if a.color_range != b.color_range { fail mismatch(index, "color_range", a.color_range, b.color_range) }
-    if a.color_space != b.color_space { fail mismatch(index, "color_space", a.color_space, b.color_space) }
-    if a.color_primaries != b.color_primaries {
-        fail mismatch(index, "color_primaries", a.color_primaries, b.color_primaries)
-    }
-    if a.color_transfer != b.color_transfer {
-        fail mismatch(index, "color_transfer", a.color_transfer, b.color_transfer)
-    }
-    if a.rotation != b.rotation { fail mismatch(index, "rotation", "${a.rotation}", "${b.rotation}") }
-    if !rat_eq(a.r_frame_rate, b.r_frame_rate) {
-        fail mismatch(index, "frame rate", rat_to_str(a.r_frame_rate), rat_to_str(b.r_frame_rate))
-    }
-    if !rat_eq(a.time_base, b.time_base) {
-        fail mismatch(index, "video time_base", rat_to_str(a.time_base), rat_to_str(b.time_base))
-    }
-    if a.extradata_hash != b.extradata_hash {
-        fail mismatch(index, "video extradata", a.extradata_hash, b.extradata_hash)
-    }
-    match (base.audio, other.audio) {
-        (.None, .None) => {}
-        (.Some(_), .None) => fail mismatch(index, "audio stream", "present", "absent"),
-        (.None, .Some(_)) => fail mismatch(index, "audio stream", "absent", "present"),
-        (.Some(aa), .Some(ab)) => {
-            if aa.codec != ab.codec { fail mismatch(index, "audio codec", aa.codec, ab.codec) }
-            if aa.codec_tag != ab.codec_tag {
-                fail mismatch(index, "audio codec tag", aa.codec_tag, ab.codec_tag)
-            }
-            if aa.profile != ab.profile { fail mismatch(index, "audio profile", aa.profile, ab.profile) }
-            if aa.sample_fmt != ab.sample_fmt {
-                fail mismatch(index, "audio sample format", aa.sample_fmt, ab.sample_fmt)
-            }
-            if aa.sample_rate != ab.sample_rate {
-                fail mismatch(index, "audio sample rate", "${aa.sample_rate}", "${ab.sample_rate}")
-            }
-            if aa.channels != ab.channels {
-                fail mismatch(index, "audio channels", "${aa.channels}", "${ab.channels}")
-            }
-            if aa.channel_layout != ab.channel_layout {
-                fail mismatch(index, "audio channel layout", aa.channel_layout, ab.channel_layout)
-            }
-            if !rat_eq(aa.time_base, ab.time_base) {
-                fail mismatch(index, "audio time_base", rat_to_str(aa.time_base), rat_to_str(ab.time_base))
-            }
-            if aa.extradata_hash != ab.extradata_hash {
-                fail mismatch(index, "audio extradata", aa.extradata_hash, ab.extradata_hash)
-            }
-        }
-    }
-}
-
-/// Validates timing, keyframe start, and A/V alignment of one join input, returning
-/// `(video_packets, video_dur_ts, kept_audio_packets, dropped_preroll, strip_preroll)`.
-priv fn check_movie_join_input_timing(
-    probe: MovieProbe,
-    v_packets: [MoviePacket],
-    a_packets: Option<Vec<MoviePacket>>,
-    index: u64,
-) -> (u64, i64, u64, u64, bool) fails { ProjError } {
-    let label = "input ${index + 1u64}"
-    if !rat_eq(probe.format_start, rat_zero()) {
-        fail proj_problem("invalid", "timing",
-            "$label container format.start_time must be 0 (got ${rat_to_str(probe.format_start)})")
-    }
-    if probe.video.start_pts != 0 {
-        fail proj_problem("invalid", "timing",
-            "$label video start_pts must be 0 (got ${probe.video.start_pts})")
-    }
-    let (min_pts, max_end) = validate_video_packets(v_packets, "timing", label)?
-    if min_pts != 0 {
-        fail proj_problem("invalid", "timing", "$label first video PTS must be 0 (got $min_pts)")
-    }
-    if !v_packets[0].key {
-        fail proj_problem("invalid", "timing", "$label video must start on a keyframe")
-    }
-    let v_dur_s = ticks_to_seconds(max_end, probe.video.time_base)?
-    let .Some(aud) = probe.audio else {
-        return (v_packets.len(), max_end, 0u64, 0u64, false)
-    }
-    let .Some(ap) = a_packets else {
-        fail proj_failed("missing probed audio packets for $label")
-    }
-    if aud.start_pts != 0 {
-        fail proj_problem("invalid", "timing",
-            "$label audio start_pts must be 0 (got ${aud.start_pts})")
-    }
-    let a_dur_s = ticks_to_seconds(aud.duration_ts, aud.time_base)?
-    let .Some(max_skew) = proj_rf_rat_new_o(1, MOVIE_JOIN_MAX_AV_SKEW_DEN) else {
-        fail proj_failed("skew constant overflow")
-    }
-    let skew = rat_abs_diff(v_dur_s, a_dur_s)?
-    if rat_gt(skew, max_skew) {
-        let vf = format_seconds_us(v_dur_s, false)?
-        let af = format_seconds_us(a_dur_s, false)?
-        fail proj_problem("incompatible", "av_sync",
-            "$label audio duration (${af}s) and video duration (${vf}s) differ by more than 50 ms")
-    }
-    let preroll: u64 = 0u64
-    if index > 0u64 {
-        for i in 0..ap.len() {
-            let p = ap[i]
-            let end = try { p.pts.checked_add(p.duration)? } catch {
-                std.Overflow {} => fail proj_problem("invalid", "timing", "$label audio PTS overflow")
-            }
-            if end <= 0 {
-                if !p.discard {
-                    fail proj_problem("invalid", "timing",
-                        "$label has non-discard negative-PTS audio packet at ${p.pts}")
-                }
-                preroll += 1u64
-            }
-        }
-    }
-    let kept = ap.len() - preroll
-    if kept == 0u64 {
-        fail proj_problem("invalid", "timing", "$label has no audible audio packets")
-    }
-    (v_packets.len(), max_end, kept, preroll, preroll > 0u64)
 }
