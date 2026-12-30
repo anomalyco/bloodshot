@@ -60,19 +60,11 @@ priv struct MeshColStackEntry {
     priv dist_sq: f64
 }
 
-@derive(Copy)
+@derive(Copy, Eq, Ord)
 priv struct MeshColEdgeRef {
-    priv key: u64
+    priv hi: u32
     priv tri: u32
     priv slot: u32
-}
-
-@derive(Copy)
-priv struct MeshColWeldKey {
-    priv bx: u64
-    priv by: u64
-    priv bz: u64
-    priv idx: u32
 }
 
 /// Caller-owned reusable scratch buffers for zero-warm-alloc `MeshCollider` queries.
@@ -220,92 +212,125 @@ priv fn meshcol_recompute_normals(mut col: MeshCollider) {
 
 /// Map each vertex to the smallest-index vertex with the exact same finite rest
 /// position (`-0.0` normalized to `+0.0`). Non-finite vertices stay self-mapped.
+@overflow(wrap)
 priv fn meshcol_build_weld_rep(pos: [space3d.Vec3]) -> Vec<u32> {
     let nv = pos.len()
     let rep: Vec<u32> = Vec.with_capacity(nv)
     for i in 0..nv { rep.push(i.to_u32()) }
     if nv <= 1 { return rep }
-    let keys: Vec<MeshColWeldKey> = Vec.with_capacity(nv)
+    let cap = edge_bucket_cap(if nv > (1u64 << 27u64) { 1u64 << 28u64 } else { nv * 2 })
+    let mask = cap - 1
+    let head: Vec<Option<u32>> = Vec.filled(cap, .None)
+    let next: Vec<Option<u32>> = Vec.filled(nv, .None)
+    // Insert in ascending index order so each bucket holds only the smallest-index representative.
     for i in 0..nv {
         let p = pos[i]
         if !p.finite() { continue }
-        keys.push(MeshColWeldKey {
-            bx: meshcol_canon_bits(p.x),
-            by: meshcol_canon_bits(p.y),
-            bz: meshcol_canon_bits(p.z),
-            idx: i.to_u32(),
-        })
-    }
-    keys.sort_by { x, y =>
-        if x.bx < y.bx { .Less }
-        else if x.bx > y.bx { .Greater }
-        else if x.by < y.by { .Less }
-        else if x.by > y.by { .Greater }
-        else if x.bz < y.bz { .Less }
-        else if x.bz > y.bz { .Greater }
-        else if x.idx < y.idx { .Less }
-        else if x.idx > y.idx { .Greater }
-        else { .Equal }
-    }
-    let m = keys.len()
-    let i: u64 = 0
-    while i < m {
-        let first = keys[i]
-        i += 1
-        while i < m && keys[i].bx == first.bx && keys[i].by == first.by && keys[i].bz == first.bz {
-            rep[keys[i].idx.to_u64()] = first.idx
-            i += 1
+        let bx = meshcol_canon_bits(p.x)
+        let by = meshcol_canon_bits(p.y)
+        let bz = meshcol_canon_bits(p.z)
+        let h = (bx * 0x9e37_79b9_7f4a_7c15u64) ^ (by * 0xbf58_476d_1ce4_e5b9u64) ^ (bz * 0x94d0_49bb_1331_11ebu64)
+        let mix = (h ^ (h >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+        let slot = (mix ^ (mix >> 27u64)) & mask
+        let cur = head[slot]
+        let hit = false
+        while cur is .Some(j) {
+            let q = pos[j.to_u64()]
+            if meshcol_canon_bits(q.x) == bx && meshcol_canon_bits(q.y) == by && meshcol_canon_bits(q.z) == bz {
+                rep[i] = j; hit = true; break
+            }
+            cur = next[j.to_u64()]
         }
+        if !hit { next[i] = head[slot]; head[slot] = .Some(i.to_u32()) }
     }
     rep
 }
 
+@inline @overflow(wrap)
+priv fn MeshColEdgeRef.scatter(mut refs: [MeshColEdgeRef], mut cur: [u32], u: u32, v: u32, tri: u32, slot: u32) {
+    let (lo, hi) = if u < v { (u.to_u64(), v) } else { (v.to_u64(), u) }
+    let dst = cur[lo].to_u64()
+    cur[lo] += 1u32
+    refs[dst] = MeshColEdgeRef { hi, tri, slot }
+}
+
+@overflow(wrap)
+priv fn MeshColEdgeRef.sort_span(mut refs: [MeshColEdgeRef], lo: u64, hi: u64) {
+    let len = hi - lo
+    if len <= 1 { return }
+    if len <= 32 {
+        // Entries arrive in ascending `(tri, slot)` order; stable insertion sort on `hi` keeps it.
+        for i in (lo + 1)..hi {
+            let key = refs[i]
+            let j = i
+            while j > lo && refs[j - 1].hi > key.hi { refs[j] = refs[j - 1]; j -= 1 }
+            refs[j] = key
+        }
+        return
+    }
+    let tmp = Vec.with_capacity<MeshColEdgeRef>(len)
+    for i in lo..hi { tmp.push(refs[i]) }
+    tmp.sort()
+    for i in 0..len { refs[lo + i] = tmp[i] }
+}
+
 /// Build the deterministic unique undirected edge table and edge-to-triangle CSR once at build time.
 /// Edges are keyed by welded vertex representatives; triangles degenerate after welding are skipped.
+@overflow(wrap)
 priv fn meshcol_build_edges(
     tris: [ContactTri], weld_rep: [u32], nv: u64,
 ) -> (Vec<[u32; 3]>, u64, Vec<u32>, Vec<u32>) {
     let nt = tris.len()
     let tri_edges = Vec.filled(nt, [MESHCOL_NO_EDGE, MESHCOL_NO_EDGE, MESHCOL_NO_EDGE])
-    let refs: Vec<MeshColEdgeRef> = Vec.with_capacity(nt * 3)
+    let offsets = Vec.filled<u32>(nv + 1, 0u32)
+    let off = offsets.items.slice_mut(0, nv + 1)
     for i in 0..nt {
         let t = tris[i]
         if !meshcol_tri_valid(t, nv) { continue }
-        let ra = weld_rep[t.a.to_u64()]
-        let rb = weld_rep[t.b.to_u64()]
-        let rc = weld_rep[t.c.to_u64()]
+        let ra = weld_rep[t.a.to_u64()]; let rb = weld_rep[t.b.to_u64()]; let rc = weld_rep[t.c.to_u64()]
+        if ra == rb || rb == rc || rc == ra { continue }
+        off[(if ra < rb { ra } else { rb }).to_u64() + 1] += 1u32
+        off[(if rb < rc { rb } else { rc }).to_u64() + 1] += 1u32
+        off[(if rc < ra { rc } else { ra }).to_u64() + 1] += 1u32
+    }
+    for i in 0..nv { off[i + 1] += off[i] }
+    let m = off[nv].to_u64()
+    let cursor = Vec.with_capacity<u32>(nv)
+    for i in 0..nv { cursor.push(off[i]) }
+    let cur = cursor.items.slice_mut(0, nv)
+    let refs_buf = Vec.filled(m, MeshColEdgeRef { hi: 0u32, tri: 0u32, slot: 0u32 })
+    let refs = refs_buf.items.slice_mut(0, m)
+    for i in 0..nt {
+        let t = tris[i]
+        if !meshcol_tri_valid(t, nv) { continue }
+        let ra = weld_rep[t.a.to_u64()]; let rb = weld_rep[t.b.to_u64()]; let rc = weld_rep[t.c.to_u64()]
         if ra == rb || rb == rc || rc == ra { continue }
         let ti = i.to_u32()
-        refs.push(MeshColEdgeRef { key: meshcol_edge_key(ra, rb), tri: ti, slot: 0u32 })
-        refs.push(MeshColEdgeRef { key: meshcol_edge_key(rb, rc), tri: ti, slot: 1u32 })
-        refs.push(MeshColEdgeRef { key: meshcol_edge_key(rc, ra), tri: ti, slot: 2u32 })
+        MeshColEdgeRef.scatter(mut refs, mut cur, ra, rb, ti, 0u32)
+        MeshColEdgeRef.scatter(mut refs, mut cur, rb, rc, ti, 1u32)
+        MeshColEdgeRef.scatter(mut refs, mut cur, rc, ra, ti, 2u32)
     }
-    refs.sort_by { x, y =>
-        if x.key < y.key { .Less }
-        else if x.key > y.key { .Greater }
-        else if x.tri < y.tri { .Less }
-        else if x.tri > y.tri { .Greater }
-        else if x.slot < y.slot { .Less }
-        else if x.slot > y.slot { .Greater }
-        else { .Equal }
-    }
-    let m = refs.len()
-    let edge_tri_off: Vec<u32> = Vec.with_capacity(m + 1)
+    let edge_tri_off: Vec<u32> = Vec.with_capacity(m / 2 + 2)
     let edge_tri_idx: Vec<u32> = Vec.with_capacity(m)
-    let count: u64 = 0; let i: u64 = 0
-    while i < m {
-        let key = refs[i].key
-        let eid = count.to_u32()
-        edge_tri_off.push(edge_tri_idx.len().to_u32())
-        while i < m && refs[i].key == key {
-            let r = refs[i]
-            let row = tri_edges[r.tri.to_u64()]
-            row[r.slot.to_u64()] = eid
-            tri_edges[r.tri.to_u64()] = row
-            edge_tri_idx.push(r.tri)
-            i += 1
+    let te = tri_edges.items.slice_mut(0, nt)
+    let count: u64 = 0
+    for u in 0..nv {
+        let start = off[u].to_u64(); let end = off[u + 1].to_u64()
+        if start == end { continue }
+        MeshColEdgeRef.sort_span(mut refs, start, end)
+        let i = start
+        while i < end {
+            let hi = refs[i].hi
+            let eid = count.to_u32()
+            edge_tri_off.push(edge_tri_idx.len().to_u32())
+            while i < end && refs[i].hi == hi {
+                let r = refs[i]
+                te[r.tri.to_u64()][r.slot.to_u64()] = eid
+                edge_tri_idx.push(r.tri)
+                i += 1
+            }
+            count += 1
         }
-        count += 1
     }
     edge_tri_off.push(edge_tri_idx.len().to_u32())
     (tri_edges, count, edge_tri_off, edge_tri_idx)
