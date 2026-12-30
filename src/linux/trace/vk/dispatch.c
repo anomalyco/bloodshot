@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "denoise.h"
 #include "../../../gpu/light_tree.h"
 #include <stdio.h>
 #include <stdatomic.h>
@@ -116,7 +117,7 @@ static const char *capacity(const Vulkan *v,const Exposure *e) {
   return NULL;
 }
 
-static const char *frame(Vulkan *v,const Exposure *e,size_t count) {
+static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_bytes) {
   const World *w=e->world;
   if (!v->tables.handle) {
     size_t n;
@@ -175,29 +176,49 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count) {
   // Keep Pixel at 96 bytes: store the optional glossy lobe plane after the diffuse frame.
   size_t planes=w->c[BS_CAM_DENOISE_PASSES]>0.f ? 2 : 1;
   BS_CHECK(bs_vk_buffer(v,&v->pixels,count*planes*sizeof(Pixel),BS_STORAGE|VK_BUFFER_USAGE_TRANSFER_SRC_BIT,false));
-  BS_CHECK(bs_vk_buffer(v,&v->read,count*planes*sizeof(Pixel),VK_BUFFER_USAGE_TRANSFER_DST_BIT,true));
+  BS_CHECK(bs_vk_buffer(v,&v->read,read_bytes,VK_BUFFER_USAGE_TRANSFER_DST_BIT,true));
   bs_vk_bind(v);
   return NULL;
 }
 
-static const char *expose(Vulkan *v,Exposure *e,uint64_t owner,unsigned bits) {
+static const char *expose(Vulkan *v,VkDenoise *dn,Exposure *e,uint64_t owner,unsigned bits) {
   const float *c=e->world->c;
   size_t n=(size_t)e->width*e->height;
   bool split=c[BS_CAM_DENOISE_PASSES]>0.f;
   size_t planes=split ? 2 : 1;
+  size_t raw_bytes=n*planes*sizeof(Pixel),plane_bytes=n*sizeof(V4);
+  unsigned samples=c[BS_CAM_SPP],depth=c[BS_CAM_BOUNCES];
+  unsigned denoise_passes=split ? (unsigned)c[BS_CAM_DENOISE_PASSES] : 0u;
+  const char *aov_dir=getenv("BLOODSHOT_AOV_DIR");
+  bool has_aov=aov_dir && aov_dir[0]!='\0';
   VkPipeline p=NULL;
   BS_CHECK(bs_vk_pipeline(v,bits,&p));
+  bool gpu_denoise=split && vk_denoise_eligible(v,e,samples);
+  bool defer_out=gpu_denoise && has_aov;
+  if (gpu_denoise) {
+    const char *dn_err=vk_denoise_prepare(v,dn,n,denoise_passes,defer_out);
+    if (dn_err) {
+      // Cleanly fall back to full-frame readback and CPU pt_filter on OOM or limit errors.
+      vk_denoise_free(v,dn);
+      gpu_denoise=false;
+      defer_out=false;
+      if (getenv("BLOODSHOT_GPU_INFO"))
+        fprintf(stderr,"trace: vulkan denoiser falling back to CPU (%s)\n",dn_err);
+    }
+  }
+  bool need_host_raw=!gpu_denoise || has_aov;
+  size_t read_bytes=need_host_raw ? raw_bytes : plane_bytes;
   BS_CHECK(bs_vk_begin(v));
   unsigned built=0;
   BS_CHECK(bs_vk_geometry(v,e->world,owner,&built));
   BS_CHECK(bs_vk_atlas(v,e->world,owner));
-  BS_CHECK(frame(v,e,n));
+  BS_CHECK(frame(v,e,n,read_bytes));
+  if (gpu_denoise) vk_denoise_bind(v,dn);
   BS_CHECK(bs_vk_submit(v));
 
   // Bound the work per queue submission, not just per dispatch. Fences
   // throttle only when recycling command buffers. No pixels cross the bus
   // between sample batches, and the running sums retain Sobol order.
-  unsigned samples=c[BS_CAM_SPP],depth=c[BS_CAM_BOUNCES];
   unsigned paths=1048576/(depth+1);
   unsigned batch=paths/e->width;
   if (!batch) batch=1;
@@ -220,40 +241,61 @@ static const char *expose(Vulkan *v,Exposure *e,uint64_t owner,unsigned bits) {
       v->fn.CmdPushConstants(v->cmd,v->layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof t,&t);
       v->fn.CmdDispatch(v->cmd,(e->width+7)/8,(h+7)/8,1);
       if (y+h==e->height && t.end==samples) {
-        bs_vk_barrier(v,BS_COMPUTE,VK_ACCESS_SHADER_WRITE_BIT,BS_TRANSFER,VK_ACCESS_TRANSFER_READ_BIT);
-        VkBufferCopy copy={0,0,n*planes*sizeof(Pixel)};
-        v->fn.CmdCopyBuffer(v->cmd,v->pixels.handle,v->read.handle,1,&copy);
-        bs_vk_barrier(v,BS_TRANSFER,VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_READ_BIT);
+        if (gpu_denoise) {
+          vk_denoise_record(v,dn,e,denoise_passes,samples,need_host_raw,raw_bytes);
+        } else {
+          bs_vk_barrier(v,BS_COMPUTE,VK_ACCESS_SHADER_WRITE_BIT,BS_TRANSFER,VK_ACCESS_TRANSFER_READ_BIT);
+          VkBufferCopy copy={0,0,raw_bytes};
+          v->fn.CmdCopyBuffer(v->cmd,v->pixels.handle,v->read.handle,1,&copy);
+          bs_vk_barrier(v,BS_TRANSFER,VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_READ_BIT);
+        }
       }
       BS_CHECK(bs_vk_submit(v));
       submitted++;
     }
   }
   BS_VK(v->fn.WaitForFences(v->device,1,&v->fences[(v->submitted-1)%Ring],1,UINT64_MAX));
-  const Pixel *pixels=v->read.host;
-  for (size_t i=0;i<n;i++) {
-    const Pixel *r=pixels+i;
-    if (!r->samples || r->samples>samples || !finite3(r->total.xyz) || !isfinite(r->total.w))
-      return "Vulkan produced an invalid path sample";
-    if (split) {
-      const Pixel *g=pixels+n+i;
-      if (!finite3(g->total.xyz) || !isfinite(g->total.w))
+  size_t readback_bytes=0;
+  if (need_host_raw) {
+    readback_bytes+=raw_bytes;
+    const Pixel *pixels=v->read.host;
+    for (size_t i=0;i<n;i++) {
+      const Pixel *r=pixels+i;
+      if (!r->samples || r->samples>samples || !finite3(r->total.xyz) || !isfinite(r->total.w))
         return "Vulkan produced an invalid path sample";
-      if (e->glossy) { e->output[i]=r->total; e->glossy[i]=g->total; }
-      else e->output[i]=r->total+g->total;
-    } else e->output[i]=r->total;
-    if (e->guide) e->guide[i]=(Guide){.normal=r->normal_z.xyz,.tint=r->tint_rough.xyz,
-      .z=r->normal_z.w,.rough=r->tint_rough.w,.id=r->id,.second=r->second};
+      if (split) {
+        const Pixel *g=pixels+n+i;
+        if (!finite3(g->total.xyz) || !isfinite(g->total.w))
+          return "Vulkan produced an invalid path sample";
+        if (e->glossy) { e->output[i]=r->total; e->glossy[i]=g->total; }
+        else e->output[i]=r->total+g->total;
+      } else e->output[i]=r->total;
+      if (e->guide) e->guide[i]=(Guide){.normal=r->normal_z.xyz,.tint=r->tint_rough.xyz,
+        .z=r->normal_z.w,.rough=r->tint_rough.w,.id=r->id,.second=r->second};
+    }
+    if (defer_out) {
+      e->denoised_out=(const V4 *)dn->out_read.host;
+      readback_bytes+=plane_bytes;
+    }
+  } else {
+    const uint32_t *st=(const uint32_t *)dn->status.host;
+    if (st[0]!=UINT32_MAX) return "Vulkan produced an invalid path sample";
+    memcpy(e->output,v->read.host,plane_bytes);
+    e->denoised=true;
+    readback_bytes=plane_bytes+VkDenoiseStatusBytes;
   }
-  if (split && e->glossy) e->has_glossy=true;
-  if (getenv("BLOODSHOT_GPU_INFO"))
-    fprintf(stderr,"trace: vulkan %ux%u, %u spp, %u dispatches, %u BLAS built, variant=%u\n",
-            e->width,e->height,samples,submitted,built,bits);
+  if (split && e->glossy && !e->denoised) e->has_glossy=true;
+  if (getenv("BLOODSHOT_GPU_INFO")) {
+    const char *dn_mode=gpu_denoise ? "gpu" : (split ? "cpu" : "off");
+    fprintf(stderr,"trace: vulkan %ux%u, %u spp, %u dispatches, %u BLAS built, variant=%u, denoise=%s, readback=%zu B\n",
+            e->width,e->height,samples,submitted,built,bits,dn_mode,readback_bytes);
+  }
   return NULL;
 }
 
 typedef struct Thread {
   Vulkan vk;
+  VkDenoise denoise;
   const char *unavailable[2];
 #ifdef _WIN32
   struct Thread *next;
@@ -265,7 +307,7 @@ static bool ready;
 static atomic_uint_fast64_t serial=1;
 
 static void dispose(Thread *t) {
-  if (t) { bs_vk_close(&t->vk); free(t); }
+  if (t) { vk_denoise_free(&t->vk,&t->denoise); bs_vk_close(&t->vk); free(t); }
 }
 
 #ifdef _WIN32
@@ -318,8 +360,13 @@ const char *pt_vulkan(Scene *s,Exposure *e,bool force) {
   if (v->software && !force) return "software adapter";
   BS_CHECK(capacity(v,e));
   if (!s->vk_id) s->vk_id=atomic_fetch_add_explicit(&serial,1,memory_order_relaxed);
-  const char *error=expose(v,e,s->vk_id,bits);
+  const char *error=expose(v,&t->denoise,e,s->vk_id,bits);
   // Never reuse partially submitted work, failed uploads or a lost device.
-  if (error) bs_vk_close(v);
+  if (error) {
+    vk_denoise_free(v,&t->denoise);
+    bs_vk_close(v);
+    e->denoised=false;
+    e->denoised_out=NULL;
+  }
   return error;
 }

@@ -1,0 +1,327 @@
+#version 460
+// Edge-aware dual-lobe à trous in linear radiance, matching
+// src/linux/trace/filter.c (split = true) and gpu/denoise.wgsl.inc.
+// Pass 0 reads diffuse/glossy lobes directly from the full-frame Pixel buffer
+// (and records the first invalid sample into status); later passes ping-pong
+// between diff/gloss vec4 planes while reading guide fields from pixels[].
+
+struct Pixel {
+    vec4 total, normalZ, tintRough;
+    uint id, samples;
+    float second, third;
+    vec4 worst, next;
+};
+
+layout(push_constant) uniform DenoiseParams {
+    uint width, height, pass_idx, flags; // bit 0: last, bit 1: no_hist, bit 2: wide
+    float budget, coverage_in, phi_n2, phi_z_step;
+    float slope, pupil, inv_focus;
+    uint samples;
+} dp;
+
+layout(std430, binding = 0) readonly buffer RawPixels { Pixel pixels[]; };
+layout(std430, binding = 1) readonly buffer DiffIn { vec4 diff_in[]; };
+layout(std430, binding = 2) readonly buffer GlossIn { vec4 gloss_in[]; };
+layout(std430, binding = 3) writeonly buffer DiffOut { vec4 diff_out[]; };
+layout(std430, binding = 4) writeonly buffer GlossOut { vec4 gloss_out[]; };
+layout(std430, binding = 5) buffer Status {
+    uint bad_idx;
+    uint bad_samples;
+    uint pad0;
+    uint pad1;
+} status;
+
+shared vec4 tile_exp[196];
+shared float tile_l2[196];
+
+const uint id_none = 0xffffffffu;
+const uint id_mixed = 0xfffffffeu;
+const float kw[5] = float[5](1.0, 4.0, 6.0, 4.0, 1.0);
+
+float sq(float x) { return x * x; }
+float lum(vec3 v) { return dot(v, vec3(0.2126, 0.7152, 0.0722)); }
+bool finite1(float x) { return (floatBitsToUint(x) & 0x7fffffffu) < 0x7f800000u; }
+bool finite3(vec3 v) {
+    return all(lessThan(floatBitsToUint(v) & uvec3(0x7fffffffu), uvec3(0x7f800000u)));
+}
+
+vec4 read_diff(uint idx) {
+    return dp.pass_idx == 0u ? pixels[idx].total : diff_in[idx];
+}
+vec4 read_gloss(uint idx, uint plane) {
+    return dp.pass_idx == 0u ? pixels[plane + idx].total : gloss_in[idx];
+}
+vec4 exposed_at(uint idx, uint plane) {
+    return read_diff(idx) + read_gloss(idx, plane);
+}
+
+float patch_tile(int lx, int ly, int ox, int oy) {
+    float delta = 0.0;
+    float light = 0.0;
+    int cx = lx + 3;
+    int cy = ly + 3;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            if (x == 0 && y == 0) continue;
+            uint ai = uint((cy + y) * 14 + (cx + x));
+            uint bi = uint((cy + y + oy) * 14 + (cx + x + ox));
+            vec4 p = tile_exp[ai];
+            vec4 q = tile_exp[bi];
+            vec3 d = p.xyz - q.xyz;
+            delta += max(0.0, dot(d, d) - 3.0 * (p.w + q.w));
+            light += tile_l2[ai] + tile_l2[bi];
+        }
+    }
+    return 1.0 / (1.0 + sq(delta / (24.0 * sq(0.14) + 0.14 * light)));
+}
+
+float protect(vec4 center, bool edge, float rough, float budget) {
+    float power = dot(center.xyz, center.xyz) / 3.0;
+    float cv2 = (center.w + sq(0.28)) / (power + 1.e-5);
+    float signal = clamp(1.0 - 2.0 * cv2, 0.0, 1.0);
+    float keep = 0.375 * sq(signal);
+    if (edge) {
+        keep = sq(clamp(1.0 - 6.0 * cv2, 0.0, 1.0));
+    } else if (rough < 0.0) {
+        keep = max(0.56 * clamp(4.0 * power, 0.0, 1.0), 0.8 * signal);
+    }
+    return keep * clamp((budget - 1.0) / 3.0, 0.0, 1.0);
+}
+
+vec4 finish_lobe(vec4 center, vec3 sum, vec3 tint, float mass, float variance_in,
+                 float self_w, bool no_hist, bool edge, float coverage,
+                 float rough, float budget) {
+    if (!(mass > 0.0) || !finite3(sum) || !finite1(variance_in)) return center;
+    vec3 result = sum * tint / mass;
+    float variance = variance_in / sq(mass);
+    if (no_hist) {
+        float trust = protect(center, edge, rough, budget);
+        float filt = (edge ? coverage : 1.0) * (1.0 - trust);
+        if (filt < 1.0) {
+            result = center.xyz + (result - center.xyz) * filt;
+            float raw = 1.0 - filt;
+            variance = sq(filt) * variance + raw * (raw + 2.0 * filt * self_w / mass) * center.w;
+        }
+    }
+    if (!finite3(result) || !finite1(variance)) return center;
+    return vec4(result, variance);
+}
+
+layout(local_size_x = 8, local_size_y = 8) in;
+void main() {
+    bool last = (dp.flags & 1u) != 0u;
+    bool no_hist = (dp.flags & 2u) != 0u;
+    bool wide = (dp.flags & 4u) != 0u;
+    bool last_cov = no_hist && last && dp.coverage_in > 0.0;
+    int width = int(dp.width);
+    int height = int(dp.height);
+    uint plane = dp.width * dp.height;
+
+    if (last_cov) {
+        int base_x = int(gl_WorkGroupID.x * 8u) - 3;
+        int base_y = int(gl_WorkGroupID.y * 8u) - 3;
+        for (uint idx = gl_LocalInvocationIndex; idx < 196u; idx += 64u) {
+            int ty = int(idx / 14u);
+            int tx = int(idx % 14u);
+            uint gx = uint(clamp(base_x + tx, 0, width - 1));
+            uint gy = uint(clamp(base_y + ty, 0, height - 1));
+            vec4 v = exposed_at(gy * dp.width + gx, plane);
+            tile_exp[idx] = v;
+            tile_l2[idx] = dot(v.xyz, v.xyz);
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= dp.width || gid.y >= dp.height) return;
+    int x = int(gid.x);
+    int y = int(gid.y);
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    uint p = gid.y * dp.width + gid.x;
+
+    vec4 p_diff = read_diff(p);
+    vec4 p_gloss = read_gloss(p, plane);
+    if (dp.pass_idx == 0u) {
+        uint ns = pixels[p].samples;
+        if (ns == 0u || ns > dp.samples ||
+            !finite3(p_diff.xyz) || !finite1(p_diff.w) ||
+            !finite3(p_gloss.xyz) || !finite1(p_gloss.w)) {
+            if (atomicCompSwap(status.bad_idx, 0xffffffffu, p) == 0xffffffffu)
+                status.bad_samples = ns;
+        }
+    }
+
+    vec4 gnz = pixels[p].normalZ;
+    vec4 gtr = pixels[p].tintRough;
+    vec3 g_normal = gnz.xyz;
+    float g_z = gnz.w;
+    vec3 g_tint = gtr.xyz;
+    float g_rough = gtr.w;
+    uint g_id = pixels[p].id;
+    float g_sec = pixels[p].second;
+
+    bool edge = false;
+    float cov_scale = 1.0;
+    if (g_id == id_mixed) {
+        edge = true;
+    } else if (dp.pupil > 0.0 && g_id != id_none) {
+        float coc = dp.pupil * abs(1.0 / max(0.0001, g_z) - dp.inv_focus);
+        float t = clamp((coc - 0.45) / (2.4 - 0.45), 0.0, 1.0);
+        float blur = t * t * (3.0 - 2.0 * t);
+        if (blur > 0.0) {
+            edge = true;
+            cov_scale = blur;
+        }
+    }
+
+    float coverage = (no_hist && last) ? dp.coverage_in * cov_scale : 0.0;
+    if ((edge && coverage == 0.0) || (g_rough < 0.0 && dp.pass_idx >= 2u && coverage == 0.0)) {
+        if (last) {
+            diff_out[p] = p_diff + p_gloss;
+        } else {
+            diff_out[p] = p_diff;
+            gloss_out[p] = p_gloss;
+        }
+        return;
+    }
+
+    int step = int(1u << dp.pass_idx);
+    bool dual = !edge;
+    vec4 center = edge ? (p_diff + p_gloss) : p_diff;
+    vec4 gcenter = dual ? p_gloss : vec4(0.0);
+    int stride = edge ? 1 : step;
+    bool ring = edge && x >= 3 && x + 3 < width && y >= 3 && y + 3 < height;
+
+    vec3 sum = vec3(0.0);
+    vec3 gsum = vec3(0.0);
+    float mass = 0.0;
+    float variance = 0.0;
+    float self_w = 0.0;
+    float gmass = 0.0;
+    float gvar = 0.0;
+    float gself = 0.0;
+
+    vec3 gt = edge ? vec3(1.0) : max(g_tint, vec3(1.e-4));
+    vec3 ref_c = edge ? center.xyz : center.xyz / gt;
+    float clum = lum(center.xyz);
+    float cw = max(0.0, center.w);
+    float gclum = dual ? lum(gcenter.xyz) : 0.0;
+    float gcw = dual ? max(0.0, gcenter.w) : 0.0;
+    float cscale = edge ? 1.0 : max(0.01, lum(g_tint));
+    bool gloss_cap = no_hist && g_rough < 0.0;
+    float gcap_reach = (dual && gloss_cap) ? (0.08 + 2.0 * gclum + sqrt(gcw)) : 0.0;
+    float ring_v0 = ring ? sq(0.16 + 0.18 * clum) : 0.0;
+    bool lobe_ok = !edge && !wide && g_rough >= 0.0 && g_rough < 0.5;
+    float d2_unit = lobe_ok ? sq(float(step) * 2.0 * dp.slope * g_z / float(height)) : 0.0;
+    float r4 = lobe_ok ? sq(sq(g_rough)) : 0.0;
+
+    bool inner = x >= 2 * stride && x + 2 * stride < width &&
+                 y >= 2 * stride && y + 2 * stride < height;
+
+    for (int j = -2; j <= 2; j++) {
+        int b = y + j * stride;
+        if (!inner && (b < 0 || b >= height)) continue;
+        float kj = kw[j + 2];
+        uint row_off = uint(b) * dp.width;
+        for (int i = -2; i <= 2; i++) {
+            int a = x + i * stride;
+            if (!inner && (a < 0 || a >= width)) continue;
+            uint q = row_off + uint(a);
+            if (!edge && g_id != pixels[q].id) continue;
+            vec4 tap;
+            if (ring) {
+                tap = tile_exp[uint((ly + 3 + j) * 14 + (lx + 3 + i))];
+            } else if (edge) {
+                tap = exposed_at(q, plane);
+            } else {
+                tap = read_diff(q);
+            }
+            float k = kw[i + 2] * kj;
+            vec3 value = tap.xyz;
+            float lobe_w = 1.0;
+            if (!edge) {
+                if (lobe_ok) {
+                    float h_sec = pixels[q].second;
+                    float sec = g_sec > 0.0 ? (h_sec > 0.0 ? min(g_sec, h_sec) : g_sec) : h_sec;
+                    if (sec > 0.0) {
+                        float d2 = float(i * i + j * j) * d2_unit;
+                        float c2 = sq(sec) * r4;
+                        if (d2 > 19.0 * c2) {
+                            lobe_w = 0.0;
+                        } else {
+                            float lobe = 1.0 + d2 / max(1.e-12, c2);
+                            lobe_w = 1.0 / sq(lobe);
+                        }
+                    }
+                }
+                vec4 hnz = pixels[q].normalZ;
+                vec4 htr = pixels[q].tintRough;
+                vec3 dn = g_normal - hnz.xyz;
+                vec3 da = g_tint - htr.xyz;
+                float dz = abs(g_z - hnz.w) / max(0.0001, dp.phi_z_step * min(g_z, hnz.w));
+                k *= exp2(-dot(dn, dn) / dp.phi_n2 - dz - 5.0 * dot(da, da) - 3.0 * abs(g_rough - htr.w));
+                value /= max(htr.xyz, vec3(1.e-4));
+            }
+            if (finite3(tap.xyz) && finite1(tap.w)) {
+                float kd = k;
+                if (ring) {
+                    if (p != q) {
+                        vec3 d = tap.xyz - center.xyz;
+                        float v = ring_v0 + 9.0 * max(0.0, center.w + tap.w);
+                        float excess = max(0.0, dot(d, d) / (3.0 * v) - 1.0);
+                        kd *= patch_tile(lx, ly, i, j) / (1.0 + sq(excess));
+                    }
+                } else {
+                    float noise = sqrt(max(0.0, tap.w) + cw);
+                    vec3 dv = value - ref_c;
+                    float contrast = sqrt(dot(dv, dv) * (1.0 / 3.0)) * cscale;
+                    float guide = max(0.0, 0.5 * (clum + lum(tap.xyz)));
+                    float reach = 0.012 + 0.08 * guide + 2.35 * noise;
+                    if (edge) reach += 0.18;
+                    kd *= 1.0 / (1.0 + sq(contrast / reach));
+                }
+                if (kd > 0.0) {
+                    if (p == q) self_w = kd;
+                    sum += value * kd;
+                    mass += kd;
+                    variance += tap.w * kd * kd;
+                }
+            }
+            if (dual && lobe_w > 0.0) {
+                vec4 gtap = read_gloss(q, plane);
+                if (finite3(gtap.xyz) && finite1(gtap.w)) {
+                    float gnoise = sqrt(max(0.0, gtap.w) + gcw);
+                    vec3 gdv = gtap.xyz - gcenter.xyz;
+                    float gcontrast = sqrt(dot(gdv, gdv) * (1.0 / 3.0));
+                    float gguide = max(0.0, 0.5 * (gclum + lum(gtap.xyz)));
+                    float greach = 0.012 + 0.08 * gguide + 2.35 * gnoise;
+                    if (gloss_cap) greach = min(greach, gcap_reach);
+                    float kg = (k * lobe_w) / (1.0 + sq(gcontrast / greach));
+                    if (kg > 0.0) {
+                        if (p == q) gself = kg;
+                        gsum += gtap.xyz * kg;
+                        gmass += kg;
+                        gvar += gtap.w * kg * kg;
+                    }
+                }
+            }
+        }
+    }
+
+    vec4 dout = finish_lobe(center, sum, gt, mass, variance, self_w,
+                            no_hist, edge, coverage, g_rough, dp.budget);
+    if (dual) {
+        vec4 gout = finish_lobe(gcenter, gsum, vec3(1.0), gmass, gvar, gself,
+                                no_hist, false, 0.0, g_rough, dp.budget);
+        if (last) {
+            diff_out[p] = dout + gout;
+        } else {
+            diff_out[p] = dout;
+            gloss_out[p] = gout;
+        }
+    } else {
+        diff_out[p] = dout;
+    }
+}
