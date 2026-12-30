@@ -318,6 +318,10 @@
                 result.diffuse=0;
                 guide=Guide{float3(0),float3(0),0,0,guide.spectral,pane_image,0,guide.cover,guide.window,0,float3(0),float3(0)};
             } else if (guideSkip) {
+                if (has_panes && spatial_filter(cam)) {
+                    result.glossy+=result.diffuse;
+                    result.diffuse=0;
+                }
                 guide=Guide{float3(0),float3(0),0,0,guide.spectral,pane_image,0,guide.cover,guide.window,0,float3(0),float3(0)};
             }
             if (!(has_split && (has_panes || has_glass)) || splitCount==0) break;

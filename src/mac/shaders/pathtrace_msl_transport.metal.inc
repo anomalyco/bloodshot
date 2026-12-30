@@ -211,6 +211,11 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 (has_thermal && primary && !surfDepth) ? &volTr : nullptr);
             if (write_light_groups) lg_add(lg,0u,(result.glossy+glint)-prevPane);
             if (!wasRefl && reflectedPane) { last_gloss=float3(1.f); guideChain=false; }
+            if (has_panes && primary && !surfDepth && mask!=1u) {
+                last_gloss=float3(1.f);
+                guideChain=false;
+                if (!temporal_filter(cam)) guideSkip=true;
+            }
 #if !BS_SURFACE_ONLY
             if (has_panes && has_null_medium_tlas) resolve_null_medium_hit(scene,objects,order,vertices,indices,bank,r,mask,time,hit);
 #endif

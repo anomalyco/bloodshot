@@ -320,7 +320,10 @@
             if (has_mat_ext && !clear && hitExt && hitExt->weave_warp!=0u && any(surf.swatch>0.f)) ga*=surf.swatch;
             if (!clear && surfDepth>0u && guideChain && !spatial_filter(cam) && !temporal_filter(cam)) ga*=guideTint;
             guide.albedo=ga;
-            guide.depth=(eyeChain || guideChain) ? apparent : (aired+hit.distance);
+            // Keep the first-interface depth for scatter_air/soften_air/composite_air;
+            // path() already applies Air3D extinction on exterior surfDepth > 0 legs.
+            if (!surfDepth || !(has_volumetrics && cam.air.x+cam.air.y>0.f))
+                guide.depth=(eyeChain || guideChain) ? apparent : (aired+hit.distance);
             guide.rough=clear ? -.5f : surf.rough;
             guide.spectral=guide.spectral || (has_dispersion && glass && o.optic.z>0);
             guide.instance=hit.instance_id;
