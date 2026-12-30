@@ -6,6 +6,9 @@
 #define _GNU_SOURCE
 #include "../exr_plate_core.h"
 #include "../gpu/color_transfer_abi.h"
+#include "rows.h"
+
+enum { EP_PAR_PIXELS = 16384u };
 
 #if defined(_WIN32)
 #define bs_linux_error bs_media_error
@@ -24,6 +27,20 @@ extern uint64_t blood_linux_image(uint64_t, uint64_t, const uint8_t *, uint64_t,
 extern uint64_t bloodshot_canvas_4x_image(uint64_t, uint32_t, const uint8_t *, uint64_t, uint32_t, uint32_t);
 extern void bs_video_bind_invalidate_slot(bool, uint64_t, uint32_t);
 
+typedef struct {
+    const BsHalf *src;
+    float *buf;
+    uint32_t sw, sh, w, h;
+    float gain;
+} EpBackdropJob;
+
+static void ep_backdrop_row(void *ctx, unsigned y) {
+    const EpBackdropJob *j = ctx;
+    float *dst = j->buf + (size_t)y * j->w * 4u;
+    for (uint32_t x = 0; x < j->w; x++, dst += 4u)
+        bs_ep_sample_f32(j->src, j->sw, j->sh, x, y, j->w, j->h, j->gain, dst);
+}
+
 #pragma GCC visibility push(hidden)
 bool bs_exr_plate_backdrop(uint64_t handle, uint64_t picture, float gain,
                            uint32_t w, uint32_t h, float **out, char *err, size_t cap) {
@@ -33,17 +50,9 @@ bool bs_exr_plate_backdrop(uint64_t handle, uint64_t picture, float gain,
     if (!src) { bs_ep_unlock(); return false; }
     float *buf = *out ? *out : malloc((size_t)w * (size_t)h * 4u * sizeof(float));
     if (!buf) { bs_ep_unlock(); return bs_ep_fail(err, cap, "out of memory"); }
-    for (uint32_t y = 0; y < h; y++) {
-        for (uint32_t x = 0; x < w; x++) {
-            float v[4];
-            bs_ep_sample_f32(src, sw, sh, x, y, w, h, gain, v);
-            float *dst = buf + ((size_t)y * w + x) * 4u;
-            dst[0] = v[0];
-            dst[1] = v[1];
-            dst[2] = v[2];
-            dst[3] = v[3];
-        }
-    }
+    EpBackdropJob job = {src, buf, sw, sh, w, h, gain};
+    if ((uint64_t)w * h >= EP_PAR_PIXELS) bs_rows(h, ep_backdrop_row, &job);
+    else for (uint32_t y = 0; y < h; y++) ep_backdrop_row(&job, y);
     bs_ep_unlock();
     *out = buf;
     return true;
@@ -86,6 +95,40 @@ static uint8_t ep_u8(float v) {
     return (uint8_t)(v * 255.0f + 0.5f);
 }
 
+typedef struct {
+    const BsHalf *src;
+    uint8_t *rgba;
+    uint32_t w;
+} EpBindJob;
+
+static void ep_bind_row(void *ctx, unsigned y) {
+    const EpBindJob *j = ctx;
+    const BsHalf *s = j->src + (size_t)y * j->w * 4u;
+    uint8_t *d = j->rgba + (size_t)y * j->w * 4u;
+    for (uint32_t x = 0; x < j->w; x++, s += 4u, d += 4u) {
+        float r = bs_float_from_half(s[0]);
+        float g = bs_float_from_half(s[1]);
+        float b = bs_float_from_half(s[2]);
+        float a = bs_float_from_half(s[3]);
+        if (!isfinite(r)) r = 0.0f;
+        if (!isfinite(g)) g = 0.0f;
+        if (!isfinite(b)) b = 0.0f;
+        if (!isfinite(a) || a < 0.0f) a = 0.0f;
+        if (a > 1.0f) a = 1.0f;
+        if (a > 1e-6f && a < 1.0f) {
+            r /= a;
+            g /= a;
+            b /= a;
+        } else if (a <= 1e-6f) {
+            r = g = b = 0.0f;
+        }
+        d[0] = ep_u8(bs_lin_to_srgb(r));
+        d[1] = ep_u8(bs_lin_to_srgb(g));
+        d[2] = ep_u8(bs_lin_to_srgb(b));
+        d[3] = ep_u8(a);
+    }
+}
+
 uint64_t bloodshot_exr_plate_bind(
     uint64_t handle, uint64_t picture, uint64_t host, uint64_t high, uint64_t slot) {
     if ((!host && !high) || !slot || slot > 64)
@@ -98,27 +141,9 @@ uint64_t bloodshot_exr_plate_bind(
     uint8_t *rgba = malloc((size_t)w * (size_t)h * 4u);
     if (!rgba) { bs_ep_unlock(); return bs_linux_error("out of memory"); }
     size_t n = (size_t)w * (size_t)h;
-    for (size_t i = 0; i < n; i++) {
-        float r = bs_float_from_half(src[4 * i + 0]);
-        float g = bs_float_from_half(src[4 * i + 1]);
-        float b = bs_float_from_half(src[4 * i + 2]);
-        float a = bs_float_from_half(src[4 * i + 3]);
-        if (!isfinite(r)) r = 0.0f;
-        if (!isfinite(g)) g = 0.0f;
-        if (!isfinite(b)) b = 0.0f;
-        if (!isfinite(a) || a < 0.0f) a = 0.0f;
-        if (a > 1.0f) a = 1.0f;
-        if (a > 1e-6f && a < 1.0f) {
-          r /= a;
-          g /= a;
-          b /= a;
-        }
-        else if (a <= 1e-6f) { r = g = b = 0.0f; }
-        rgba[4 * i + 0] = ep_u8(bs_lin_to_srgb(r));
-        rgba[4 * i + 1] = ep_u8(bs_lin_to_srgb(g));
-        rgba[4 * i + 2] = ep_u8(bs_lin_to_srgb(b));
-        rgba[4 * i + 3] = ep_u8(a);
-    }
+    EpBindJob job = {src, rgba, w};
+    if ((uint64_t)w * h >= EP_PAR_PIXELS) bs_rows(h, ep_bind_row, &job);
+    else for (uint32_t y = 0; y < h; y++) ep_bind_row(&job, y);
     bs_ep_unlock();
     bs_video_bind_invalidate_slot(high != 0, high ? high : host, (uint32_t)slot);
     uint64_t ok = high ? bloodshot_canvas_4x_image(high, 0x80000000u | (uint32_t)slot, rgba, n * 4u, w, h)
