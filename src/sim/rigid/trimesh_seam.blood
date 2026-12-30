@@ -27,18 +27,25 @@ priv struct QuantVert {
     priv qx: i64
     priv qy: i64
     priv qz: i64
-    priv orig: u32
 }
 
 @derive(Copy)
 priv struct SeamHalfEdge {
-    priv lo: u32
     priv hi: u32
     priv tri: u32
     priv ia: u32
     priv ib: u32
     priv edge: u8
     priv fwd: bool
+}
+
+@inline @overflow(wrap)
+priv fn QuantVert.hash(qx: i64, qy: i64, qz: i64) -> u64 {
+    let h = (qx.to_u64() * 0x9e37_79b9_7f4a_7c15u64)
+        ^ (qy.to_u64() * 0xbf58_476d_1ce4_e5b9u64)
+        ^ (qz.to_u64() * 0x94d0_49bb_1331_11ebu64)
+    let mix = (h ^ (h >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    mix ^ (mix >> 27u64)
 }
 
 @inline
@@ -98,36 +105,37 @@ priv fn weld_seam_vertices(
         inv_cell = 1.0e15 / max_abs
     }
 
-    let qverts = Vec.with_capacity<QuantVert>(ref_count)
+    let cap = edge_bucket_cap(if ref_count > (1u64 << 27u64) { 1u64 << 28u64 } else { ref_count * 2 })
+    let mask = cap - 1
+    let head: Vec<Option<u32>> = Vec.filled(cap, .None)
+    let next: Vec<Option<u32>> = Vec.with_capacity(ref_count)
+    let reps = Vec.with_capacity<QuantVert>(ref_count)
+    let pos = positions.view_of()
     for vi in 0..nv {
         if !seen[vi] { continue }
-        let p = positions[vi]
-        qverts.push(QuantVert {
-            qx: quantize_weld_coord(p.x, inv_cell)
-            qy: quantize_weld_coord(p.y, inv_cell)
-            qz: quantize_weld_coord(p.z, inv_cell)
-            orig: vi.to_u32()
-        })
-    }
-    qverts.sort_by { a, b =>
-        if a.qx != b.qx { return if a.qx < b.qx { .Less } else { .Greater } }
-        if a.qy != b.qy { return if a.qy < b.qy { .Less } else { .Greater } }
-        if a.qz != b.qz { return if a.qz < b.qz { .Less } else { .Greater } }
-        if a.orig < b.orig { .Less } else if a.orig > b.orig { .Greater } else { .Equal }
-    }
-
-    let cur_id: u32 = 0u32
-    for i in 0..qverts.len() {
-        if i > 0 {
-            let prev = qverts[i - 1]
-            let cur = qverts[i]
-            if cur.qx != prev.qx || cur.qy != prev.qy || cur.qz != prev.qz {
-                cur_id += 1u32
-            }
+        let p = pos[vi]
+        let qx = quantize_weld_coord(p.x, inv_cell)
+        let qy = quantize_weld_coord(p.y, inv_cell)
+        let qz = quantize_weld_coord(p.z, inv_cell)
+        let slot = QuantVert.hash(qx, qy, qz) & mask
+        let cur = head[slot]
+        let found: Option<u32> = .None
+        while cur is .Some(id) {
+            let r = reps[id.to_u64()]
+            if r.qx == qx && r.qy == qy && r.qz == qz { found = .Some(id); break }
+            cur = next[id.to_u64()]
         }
-        out_ids[qverts[i].orig.to_u64()] = cur_id
+        if found is .Some(id) {
+            out_ids[vi] = id
+        } else {
+            let id = reps.len().to_u32()
+            next.push(head[slot])
+            head[slot] = .Some(id)
+            reps.push(QuantVert { qx, qy, qz })
+            out_ids[vi] = id
+        }
     }
-    cur_id.to_u64() + 1
+    reps.len()
 }
 
 /// True when the shared manifold edge `a -> b` (directed CCW on triangle 0 with
@@ -146,25 +154,52 @@ priv fn shared_edge_inactive(a: V3, b: V3, n0: V3, n1: V3) -> bool {
     dvec3_dot(dvec3_cross(dn0, dn1), de) < 0.0
 }
 
-@inline
-priv fn push_half_edge(
-    mut edges: Vec<SeamHalfEdge>,
-    weld_ids: Vec<u32>,
+@inline @overflow(wrap)
+priv fn SeamHalfEdge.scatter(
+    mut edges: [SeamHalfEdge],
+    mut cur: [u32],
+    wa: u32,
+    wb: u32,
     tri: u32,
     edge: u8,
     ia: u32,
     ib: u32,
 ) {
-    let wa = weld_ids[ia.to_u64()]
-    let wb = weld_ids[ib.to_u64()]
     if wa == wb { return }
     let fwd = wa < wb
-    let lo = if fwd { wa } else { wb }
+    let lo = (if fwd { wa } else { wb }).to_u64()
     let hi = if fwd { wb } else { wa }
-    edges.push(SeamHalfEdge { lo, hi, tri, ia, ib, edge, fwd })
+    let dst = cur[lo].to_u64()
+    cur[lo] += 1u32
+    edges[dst] = SeamHalfEdge { hi, tri, ia, ib, edge, fwd }
+}
+
+@overflow(wrap)
+priv fn SeamHalfEdge.sort_span(mut edges: [SeamHalfEdge], lo: u64, hi: u64) {
+    let len = hi - lo
+    if len <= 1 { return }
+    if len <= 32 {
+        // Entries arrive in ascending `(tri, edge)` order; stable insertion sort on `hi` keeps it.
+        for i in (lo + 1)..hi {
+            let key = edges[i]
+            let j = i
+            while j > lo && edges[j - 1].hi > key.hi { edges[j] = edges[j - 1]; j -= 1 }
+            edges[j] = key
+        }
+        return
+    }
+    let tmp = Vec.with_capacity<SeamHalfEdge>(len)
+    for i in lo..hi { tmp.push(edges[i]) }
+    tmp.sort_by { a, b =>
+        if a.hi != b.hi { return if a.hi < b.hi { .Less } else { .Greater } }
+        if a.tri != b.tri { return if a.tri < b.tri { .Less } else { .Greater } }
+        if a.edge < b.edge { .Less } else if a.edge > b.edge { .Greater } else { .Equal }
+    }
+    for i in 0..len { edges[lo + i] = tmp[i] }
 }
 
 /// Compute one `u8` active-edge/active-vertex mask per triangle in `indices`.
+@overflow(wrap)
 priv fn build_active_edge_masks(
     positions: Vec<V3>,
     indices: Vec<u32>,
@@ -174,71 +209,90 @@ priv fn build_active_edge_masks(
     if nt == 0 { return [] }
     let weld_ids = Vec.filled<u32>(positions.len(), 0u32)
     let nw = weld_seam_vertices(positions, indices, mut weld_ids)
+    let pos = positions.view_of()
+    let idx = indices.view_of()
+    let tn = tri_normals.view_of()
+    let wid = weld_ids.view_of()
 
-    let edges = Vec.with_capacity<SeamHalfEdge>(nt * 3)
+    // Two-pass CSR counting sort by `min(wa, wb)`, then per-vertex sort on `(hi, tri, edge)`.
+    let offsets = Vec.filled<u32>(nw + 1, 0u32)
+    let off = offsets.items.slice_mut(0, nw + 1)
     for t in 0..nt {
         let o = t * 3
-        let i0 = indices[o]
-        let i1 = indices[o + 1]
-        let i2 = indices[o + 2]
-        let tu = t.to_u32()
-        push_half_edge(mut edges, weld_ids, tu, 0u8, i0, i1)
-        push_half_edge(mut edges, weld_ids, tu, 1u8, i1, i2)
-        push_half_edge(mut edges, weld_ids, tu, 2u8, i2, i0)
+        let w0 = wid[idx[o].to_u64()]
+        let w1 = wid[idx[o + 1].to_u64()]
+        let w2 = wid[idx[o + 2].to_u64()]
+        if w0 != w1 { off[(if w0 < w1 { w0 } else { w1 }).to_u64() + 1] += 1u32 }
+        if w1 != w2 { off[(if w1 < w2 { w1 } else { w2 }).to_u64() + 1] += 1u32 }
+        if w2 != w0 { off[(if w2 < w0 { w2 } else { w0 }).to_u64() + 1] += 1u32 }
     }
-    edges.sort_by { a, b =>
-        if a.lo != b.lo { return if a.lo < b.lo { .Less } else { .Greater } }
-        if a.hi != b.hi { return if a.hi < b.hi { .Less } else { .Greater } }
-        if a.tri != b.tri { return if a.tri < b.tri { .Less } else { .Greater } }
-        if a.edge < b.edge { .Less } else if a.edge > b.edge { .Greater } else { .Equal }
+    for i in 0..nw { off[i + 1] += off[i] }
+    let ne = off[nw].to_u64()
+    let cursor = Vec.with_capacity<u32>(nw)
+    for i in 0..nw { cursor.push(off[i]) }
+    let cur = cursor.items.slice_mut(0, nw)
+    let blank = SeamHalfEdge { hi: 0u32, tri: 0u32, ia: 0u32, ib: 0u32, edge: 0u8, fwd: false }
+    let edges_buf = Vec.filled<SeamHalfEdge>(ne, blank)
+    let edges = edges_buf.items.slice_mut(0, ne)
+    for t in 0..nt {
+        let o = t * 3
+        let i0 = idx[o]; let i1 = idx[o + 1]; let i2 = idx[o + 2]
+        let w0 = wid[i0.to_u64()]; let w1 = wid[i1.to_u64()]; let w2 = wid[i2.to_u64()]
+        let tu = t.to_u32()
+        SeamHalfEdge.scatter(mut edges, mut cur, w0, w1, tu, 0u8, i0, i1)
+        SeamHalfEdge.scatter(mut edges, mut cur, w1, w2, tu, 1u8, i1, i2)
+        SeamHalfEdge.scatter(mut edges, mut cur, w2, w0, tu, 2u8, i2, i0)
     }
 
     let masks = Vec.filled<u8>(nt, TRI_EDGE_ALL)
-    let ne = edges.len()
-    let i: u64 = 0
-    while i < ne {
-        let lo = edges[i].lo
-        let hi = edges[i].hi
-        let j = i + 1
-        while j < ne && edges[j].lo == lo && edges[j].hi == hi {
-            j += 1
-        }
-        if j - i == 2 {
-            let h0 = edges[i]
-            let h1 = edges[i + 1]
-            let t0 = h0.tri.to_u64()
-            let t1 = h1.tri.to_u64()
-            if t0 != t1 && h0.fwd != h1.fwd {
-                let a = positions[h0.ia.to_u64()]
-                let b = positions[h0.ib.to_u64()]
-                if shared_edge_inactive(a, b, tri_normals[t0], tri_normals[t1]) {
-                    masks[t0] = masks[t0] & (TRI_EDGE_ALL ^ (1u8 << h0.edge))
-                    masks[t1] = masks[t1] & (TRI_EDGE_ALL ^ (1u8 << h1.edge))
+    let ms = masks.items.slice_mut(0, nt)
+    for u in 0..nw {
+        let start = off[u].to_u64(); let end = off[u + 1].to_u64()
+        if end - start < 2 { continue }
+        SeamHalfEdge.sort_span(mut edges, start, end)
+        let i = start
+        while i < end {
+            let hi = edges[i].hi
+            let j = i + 1
+            while j < end && edges[j].hi == hi { j += 1 }
+            if j - i == 2 {
+                let h0 = edges[i]
+                let h1 = edges[i + 1]
+                let t0 = h0.tri.to_u64()
+                let t1 = h1.tri.to_u64()
+                if t0 != t1 && h0.fwd != h1.fwd {
+                    let a = pos[h0.ia.to_u64()]
+                    let b = pos[h0.ib.to_u64()]
+                    if shared_edge_inactive(a, b, tn[t0], tn[t1]) {
+                        ms[t0] = ms[t0] & (TRI_EDGE_ALL ^ (1u8 << h0.edge))
+                        ms[t1] = ms[t1] & (TRI_EDGE_ALL ^ (1u8 << h1.edge))
+                    }
                 }
             }
+            i = j
         }
-        i = j
     }
 
     let vert_active = Vec.filled<bool>(nw, false)
+    let va = vert_active.items.slice_mut(0, nw)
     for t in 0..nt {
-        let m = masks[t]
+        let m = ms[t]
         if m == 0u8 { continue }
         let o = t * 3
-        let w0 = weld_ids[indices[o].to_u64()].to_u64()
-        let w1 = weld_ids[indices[o + 1].to_u64()].to_u64()
-        let w2 = weld_ids[indices[o + 2].to_u64()].to_u64()
-        if (m & 1u8) != 0u8 { vert_active[w0] = true; vert_active[w1] = true }
-        if (m & 2u8) != 0u8 { vert_active[w1] = true; vert_active[w2] = true }
-        if (m & 4u8) != 0u8 { vert_active[w2] = true; vert_active[w0] = true }
+        let w0 = wid[idx[o].to_u64()].to_u64()
+        let w1 = wid[idx[o + 1].to_u64()].to_u64()
+        let w2 = wid[idx[o + 2].to_u64()].to_u64()
+        if (m & 1u8) != 0u8 { va[w0] = true; va[w1] = true }
+        if (m & 2u8) != 0u8 { va[w1] = true; va[w2] = true }
+        if (m & 4u8) != 0u8 { va[w2] = true; va[w0] = true }
     }
     for t in 0..nt {
         let o = t * 3
-        let m = masks[t]
-        if vert_active[weld_ids[indices[o].to_u64()].to_u64()] { m = m | 8u8 }
-        if vert_active[weld_ids[indices[o + 1].to_u64()].to_u64()] { m = m | 16u8 }
-        if vert_active[weld_ids[indices[o + 2].to_u64()].to_u64()] { m = m | 32u8 }
-        masks[t] = m
+        let m = ms[t]
+        if va[wid[idx[o].to_u64()].to_u64()] { m = m | 8u8 }
+        if va[wid[idx[o + 1].to_u64()].to_u64()] { m = m | 16u8 }
+        if va[wid[idx[o + 2].to_u64()].to_u64()] { m = m | 32u8 }
+        ms[t] = m
     }
     masks
 }
@@ -371,4 +425,25 @@ priv fn hit_on_inactive_feature(
         return (mask & (1u8 << best_e)) == 0u8
     }
     !support_mask_active(a.dot(n), b.dot(n), c.dot(n), false, mask)
+}
+
+test "bloodshot.trimesh_seam: high-degree flat fan (>32) marks radial edges and hub inactive" {
+    let segs: u64 = 48
+    let pos = Vec.with_capacity<V3>(segs + 1)
+    pos.push(v3(0.0, 0.0, 0.0))
+    for i in 0..segs {
+        let ang = std.f32.TAU * i.to_f32() / segs.to_f32()
+        pos.push(v3(std.f32.cos(ang), 0.0, -std.f32.sin(ang)))
+    }
+    let idx = Vec.with_capacity<u32>(segs * 3)
+    let tn = Vec.filled<V3>(segs, v3(0.0, 1.0, 0.0))
+    for i in 0..segs {
+        idx.push(0u32)
+        idx.push((i + 1).to_u32())
+        idx.push(((i + 1) % segs + 1).to_u32())
+    }
+    let masks = build_active_edge_masks(pos, idx, tn)
+    assert(masks.len() == segs)
+    // Edge 1 (rim) and vertices 1, 2 (rim) stay active; radial edges 0, 2 and hub vertex 0 are inactive.
+    for m in masks.view_of() { assert(m == (2u8 | 16u8 | 32u8)) }
 }
