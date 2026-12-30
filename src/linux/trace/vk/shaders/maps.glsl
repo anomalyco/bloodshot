@@ -58,3 +58,53 @@ vec3 footprintMap(float ref,bool color,vec2 uv,vec2 dx,vec2 dy) {
         sum+=textureMap(ref,color,uv+axis*((float(i)+.5)/float(taps)-.5),lod);
     return sum/float(taps);
 }
+
+// World-space triplanar PBR sampling (mirrors src/linux/trace/mat_ext.h).
+vec2 imageUv(vec2 uv,float scale) {
+    return clamp(vec2(uv.x*scale,-uv.y*scale+1.),vec2(-1.e30),vec2(1.e30));
+}
+vec3 triWeights(vec3 n) {
+    vec3 w=abs(n); w*=w; w*=w;
+    float ws=w.x+w.y+w.z;
+    return ws>1.e-12 ? w/ws : vec3(0,0,1);
+}
+float triKept(vec3 n) {
+    vec3 w=triWeights(n);
+    return (w.x>1.e-4 ? w.x : 0.)+(w.y>1.e-4 ? w.y : 0.)+(w.z>1.e-4 ? w.z : 0.);
+}
+float triLod(float ref,bool color,float scale,float pitch) {
+    vec2 dims=metadata[mapHeader(ref,color)].xy;
+    return max(0.,log2(max(pitch*scale*max(dims.x,dims.y),1.e-6)));
+}
+vec3 triMap(float ref,vec3 wp,vec3 n,float scale,float pitch,bool color) {
+    vec3 w=triWeights(n);
+    vec3 sg=vec3(n.x<0. ? -1. : 1.,n.y<0. ? -1. : 1.,n.z<0. ? -1. : 1.);
+    float lod=triLod(ref,color,scale,pitch);
+    vec3 acc=vec3(0);
+    if (w.x>1.e-4) acc+=w.x*textureMap(ref,color,imageUv(vec2(-sg.x*wp.z,wp.y),scale),lod);
+    if (w.y>1.e-4) acc+=w.y*textureMap(ref,color,imageUv(vec2(wp.x,-sg.y*wp.z),scale),lod);
+    if (w.z>1.e-4) acc+=w.z*textureMap(ref,color,imageUv(vec2(sg.z*wp.x,wp.y),scale),lod);
+    return acc;
+}
+vec4 triNormalDelta(float ref,vec3 wp,vec3 n,float scale,float pitch,float flipY,float strength) {
+    vec3 w=triWeights(n);
+    vec3 sg=vec3(n.x<0. ? -1. : 1.,n.y<0. ? -1. : 1.,n.z<0. ? -1. : 1.);
+    float lod=triLod(ref,false,scale,pitch);
+    vec3 d=vec3(0); float lenAcc=0.;
+    if (w.x>1.e-4) {
+        vec3 tn=textureMap(ref,false,imageUv(vec2(-sg.x*wp.z,wp.y),scale),lod)*2.-1.;
+        vec2 sl=vec2(tn.x,tn.y*flipY)*(strength/max(.1,tn.z));
+        lenAcc+=w.x*length(tn); d+=w.x*vec3(0.,sl.y,-sg.x*sl.x);
+    }
+    if (w.y>1.e-4) {
+        vec3 tn=textureMap(ref,false,imageUv(vec2(wp.x,-sg.y*wp.z),scale),lod)*2.-1.;
+        vec2 sl=vec2(tn.x,tn.y*flipY)*(strength/max(.1,tn.z));
+        lenAcc+=w.y*length(tn); d+=w.y*vec3(sl.x,0.,-sg.y*sl.y);
+    }
+    if (w.z>1.e-4) {
+        vec3 tn=textureMap(ref,false,imageUv(vec2(sg.z*wp.x,wp.y),scale),lod)*2.-1.;
+        vec2 sl=vec2(tn.x,tn.y*flipY)*(strength/max(.1,tn.z));
+        lenAcc+=w.z*length(tn); d+=w.z*vec3(sg.z*sl.x,sl.y,0.);
+    }
+    return vec4(d-n*dot(n,d),lenAcc);
+}

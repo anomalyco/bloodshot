@@ -10,6 +10,8 @@ layout(constant_id=7) const bool clearShadows=false;
 layout(constant_id=8) const bool hasPaint=false;
 layout(constant_id=9) const bool hasHoldout=false;
 layout(constant_id=10) const bool hasDispersion=false;
+layout(constant_id=11) const bool hasTriplanar=false;
+layout(constant_id=12) const bool hasSpecAa=false;
 
 struct Object {
     vec4 x,y,z,offset,base,emit,medium,finish,optic,detail,maps,pbr,coat,film;
@@ -37,7 +39,8 @@ layout(std430,binding=0) readonly buffer Camera {
     vec4 domain;
     float mapPitch;
     uint pilots,mists;
-    float contactRange,contactLoss,fogSunInscatter,fogAnisotropy,fogPad;
+    float contactRange,contactLoss,fogSunInscatter,fogAnisotropy;
+    uint extBase;
     vec4 fog0,fog1;
     uint tree[];
 } cam;
@@ -60,7 +63,7 @@ struct Net { uint seed,index; };
 struct Surface {
     mat3 axes,coatAxes;
     vec3 point,geometric,base,emission;
-    float rough,coatRough,metal,ao,footprint,err;
+    float rough,coatRough,coatWiden,metal,ao,footprint,err;
     bool front;
 };
 float peak(vec3 v) { return max(v.x,max(v.y,v.z)); }

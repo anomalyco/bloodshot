@@ -9,12 +9,25 @@
 #include <pthread.h>
 #endif
 
-static bool mat_ext_active(const BsMatExt *ext,bool visible) {
-  return ext && (ext->present_bits || ext->matte_group || ext->weather_flags ||
+static bool mat_ext_unsupported(const BsMatExt *ext,bool visible) {
+  // World-space triplanar_scale (BS_WEATHER_TRIPLANAR) and specular_aa run on Vulkan.
+  return ext && (ext->present_bits || ext->matte_group ||
+                 (ext->weather_flags&~(uint32_t)BS_WEATHER_TRIPLANAR) ||
                  (visible && ext->medium_id) ||
-                 ext->triplanar_scale!=0.f || ext->dielectric_priority ||
+                 ext->dielectric_priority ||
                  ext->weave_warp || ext->weft_finish || ext->weft_anisotropy!=0.f ||
-                 ext->specular_aa!=0.f || ext->sheer || ext->fiber_tt || ext->fiber_tint);
+                 ext->sheer || ext->fiber_tt || ext->fiber_tint);
+}
+static bool mat_ext_vk(const Object *o) {
+  const BsMatExt *ext=o->m.finish.w==0.f ? o->ext : NULL;
+  return ext && (((ext->weather_flags&BS_WEATHER_TRIPLANAR) && ext->triplanar_scale>0.f) ||
+                 ext->specular_aa>0.f);
+}
+static bool world_has_mat_ext(const World *w,unsigned bits) {
+  if (!(bits&MapsOn) || !(bits&(TriOn|SpecAaOn))) return false;
+  for (unsigned j=0;j<w->count;j++)
+    if (mat_ext_vk(w->objects+j)) return true;
+  return false;
 }
 
 // Reject before looking up a device or touching the exposure. Every extra
@@ -51,7 +64,7 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   for (unsigned j=0;j<w->count;j++) {
     const Object *o=w->objects+j;
     const Material *m=&o->m;
-    if (mat_ext_active(o->ext,o->mask!=0u)) return "Vulkan does not support MatExt";
+    if (mat_ext_unsupported(o->ext,o->mask!=0u)) return "Vulkan does not support MatExt";
     if (o->moves || o->canopy) return "Vulkan does not support moving instances";
     switch ((int)m->finish.w) {
       case BS_DRAW_FOG: case BS_DRAW_CONTACT_SHADOWS: continue;
@@ -81,20 +94,25 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
     if (alpha) key|=MapsOn|AlphaOn;
     if (m->maps.x || m->maps.y || m->maps.z || m->pbr.x || m->pbr.y || m->pbr.z ||
         m->scatter.w || m->aux_maps.x || m->aux_maps.y) key|=MapsOn;
+    if (!m->finish.w && o->ext) {
+      if ((o->ext->weather_flags&BS_WEATHER_TRIPLANAR) && o->ext->triplanar_scale>0.f) key|=TriOn;
+      if (o->ext->specular_aa>0.f) key|=SpecAaOn;
+    }
     if (m->finish.x) key|=CoatOn;
     if (m->film.w!=1 || m->emit.w || m->finish.x || m->base.w>0 || m->pbr.x || m->pbr.z) key|=GlossOn;
   }
+  if (!(key&MapsOn)) key&=~(TriOn|SpecAaOn);
   // The transport comparison mode asks for a single unspecialized path.
   // Keep shadow behavior, fog, and dispersion tied to the scene (DispersionOn
   // disables autoClearShadow), even on this variant.
-  if (e->control&Generic) key|=MapsOn|GlossOn|GlassOn|CoatOn|SunOn|AlphaOn|Painted|HoldoutOn;
+  if (e->control&Generic) key|=MapsOn|GlossOn|GlassOn|CoatOn|SunOn|AlphaOn|Painted|HoldoutOn|TriOn|SpecAaOn;
   *bits=key;
   return NULL;
 }
 
 // Check descriptor ranges before compiling, uploading or submitting. Large
 // exposures can fall back without evicting the cached device and BLASes.
-static const char *capacity(const Vulkan *v,const Exposure *e) {
+static const char *capacity(const Vulkan *v,const Exposure *e,unsigned bits) {
   const World *w=e->world;
   if (w->count>v->limits.maxInstanceCount || w->count>0x1000000u)
     return "Vulkan scene exceeds instance limit";
@@ -107,16 +125,21 @@ static const char *capacity(const Vulkan *v,const Exposure *e) {
   size_t sky=w->dome ? (size_t)w->dome->width*w->dome->height : 0;
   if (BS_MAP_PLANES*2*w->maps->used+sky+1>limit/sizeof(V4))
     return "Vulkan lighting table exceeds storage buffer range";
+  size_t lt=0;
   if (w->light_tree) {
     const BsLightTreeHeader *hdr=(const BsLightTreeHeader *)w->light_tree;
-    size_t lt=bs_light_tree_buffer_size(hdr->finite_count,hdr->light_count,hdr->distant_count,NULL,NULL);
-    if (limit<sizeof(Batch) || lt>limit-sizeof(Batch))
-      return "Vulkan light tree exceeds storage buffer range";
+    lt=bs_light_tree_buffer_size(hdr->finite_count,hdr->light_count,hdr->distant_count,NULL,NULL);
   }
+  size_t tail=lt ? lt : 16;
+  bool has_ext=world_has_mat_ext(w,bits);
+  size_t ext_bytes=has_ext ? (((size_t)w->count*8u+15u)&~(size_t)15u) : 0;
+  if (limit<sizeof(Batch) || tail>limit-sizeof(Batch) ||
+      ext_bytes>limit-sizeof(Batch)-tail || (has_ext && tail/4>UINT32_MAX))
+    return "Vulkan light tree exceeds storage buffer range";
   return NULL;
 }
 
-static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_bytes) {
+static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_bytes,unsigned bits) {
   const World *w=e->world;
   if (!v->tables.handle) {
     size_t n;
@@ -137,13 +160,19 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
   }
   // Keep cam.tree[] non-empty for std430 runtime-array binding and keep
   // DrawPacket staging 16-byte aligned (bs_light_tree_buffer_size is 64B-aligned).
-  size_t cam_bytes=sizeof(Batch)+(lt ? lt : 16);
+  // When active, append per-draw (triplanar_scale, specular_aa) pairs after tail
+  // so ext_base = tail/4 is always nonzero and no extra binding is needed.
+  size_t tail=lt ? lt : 16;
+  bool has_ext=world_has_mat_ext(w,bits);
+  size_t ext_bytes=has_ext ? (((size_t)w->count*8u+15u)&~(size_t)15u) : 0;
+  size_t cam_bytes=sizeof(Batch)+tail+ext_bytes;
   Batch b={.width=e->width,.height=e->height,.mode=e->control,.count=w->c[BS_CAM_SPP],
     .draws=w->count,.lights=w->light_count,.sky=v->atlas.offset,.light_tree=lt ? 1u : 0u,.env_p=w->env_p,
     .sw=w->dome ? w->dome->width : 1,.sh=w->dome ? w->dome->height : 1,
     .backdrop=e->backdrop ? 0 : UINT32_MAX,.map_pitch=w->map_pitch,.pilots=w->pilots,
     .contact_range=w->contact_range,.contact_loss=w->contact_loss,
     .fog_sun_inscatter=w->fog_sun_inscatter,.fog_anisotropy=w->fog_anisotropy,
+    .ext_base=has_ext ? (uint32_t)(tail/4) : 0u,
     .fog0=w->fog0,.fog1=w->fog1};
   memcpy(b.camera,w->c,sizeof b.camera);
   size_t bytes=w->count*sizeof(DrawPacket);
@@ -153,6 +182,20 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
   memcpy(v->frame.host,&b,sizeof b);
   if (lt) memcpy((char *)v->frame.host+sizeof b,w->light_tree,lt);
   else memset((char *)v->frame.host+sizeof b,0,16);
+  if (has_ext) {
+    char *dst=(char *)v->frame.host+sizeof b+tail;
+    for (unsigned j=0;j<w->count;j++) {
+      const Object *o=w->objects+j;
+      const BsMatExt *ext=o->m.finish.w==0.f ? o->ext : NULL;
+      float pair[2]={
+        (ext && (ext->weather_flags&BS_WEATHER_TRIPLANAR)) ? ext->triplanar_scale : 0.f,
+        ext ? ext->specular_aa : 0.f,
+      };
+      memcpy(dst+(size_t)j*8u,pair,sizeof pair);
+    }
+    size_t used=(size_t)w->count*8u;
+    if (ext_bytes>used) memset(dst+used,0,ext_bytes-used);
+  }
   DrawPacket *objects=(DrawPacket *)((char *)v->frame.host+cam_bytes);
   for (unsigned j=0;j<w->count;j++) {
     const Object *o=w->objects+j;
@@ -211,7 +254,7 @@ static const char *expose(Vulkan *v,VkDenoise *dn,Exposure *e,uint64_t owner,uns
   unsigned built=0;
   BS_CHECK(bs_vk_geometry(v,e->world,owner,&built));
   BS_CHECK(bs_vk_atlas(v,e->world,owner));
-  BS_CHECK(frame(v,e,n,read_bytes));
+  BS_CHECK(frame(v,e,n,read_bytes,bits));
   if (gpu_denoise) vk_denoise_bind(v,dn);
   BS_CHECK(bs_vk_submit(v));
 
@@ -357,7 +400,7 @@ const char *pt_vulkan(Scene *s,Exposure *e,bool force) {
     }
   }
   if (v->software && !force) return "software adapter";
-  BS_CHECK(capacity(v,e));
+  BS_CHECK(capacity(v,e,bits));
   if (!s->vk_id) s->vk_id=atomic_fetch_add_explicit(&serial,1,memory_order_relaxed);
   const char *error=expose(v,&t->denoise,e,s->vk_id,bits);
   // Never reuse partially submitted work, failed uploads or a lost device.

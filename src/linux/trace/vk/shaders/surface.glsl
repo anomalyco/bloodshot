@@ -13,9 +13,14 @@ mat3 validReflection(vec3 g,vec3 v,mat3 f) {
     vec3 h=v+rn;
     return tangent(dot(h,h)>1.e-8 ? unit(h) : g,f[0],f[1]);
 }
-float roughVariance(vec3 normal,float strength) {
-    float n=length(normal);
-    return n>.05 && n<.999 ? (1.-n)/n*sq(min(strength,1.5)) : 0.;
+// Filtered normal-map variance-to-roughness (mirrors src/linux/trace/surface.c).
+float widenRough(float rough,float widen) { return sqrt(sqrt(min(1.,sq(rough*rough)+widen))); }
+vec2 normalVar(float nlen,float strength,float aa,float kept) {
+    if (hasSpecAa && aa>0.) {
+        float nl=nlen/kept;
+        return vec2(2.*aa*sq(strength)*max(0.,(1.-nl)/max(nl,.05)-3.e-5),1.);
+    }
+    return nlen>.05 && nlen<.999 ? vec2((1.-nlen)/nlen*sq(min(strength,1.5)),1.) : vec2(0);
 }
 Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster) {
     Object m=objects[h.id];
@@ -35,7 +40,7 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster) {
     vec3 span=max(abs(a.a.xyz),max(abs(b.a.xyz),abs(c.a.xyz)));
     vec3 werr=abs(tr[0])*span.x+abs(tr[1])*span.y+abs(tr[2])*span.z;
     float err=dot(abs(g),werr)/524288.;
-    Surface s=Surface(f,f,m.offset.xyz+tr*lp,g,m.base.xyz,m.emit.xyz,m.base.w,m.optic.y,m.emit.w,1.,width,err,front);
+    Surface s=Surface(f,f,m.offset.xyz+tr*lp,g,m.base.xyz,m.emit.xyz,m.base.w,m.optic.y,0.,m.emit.w,1.,width,err,front);
     vec2 paint=vec2(0);
     if (hasPaint && (m.mask&0x40000000u)!=0u) {
         uvec3 p=ix+(m.mask&0x1fffffffu);
@@ -48,7 +53,8 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster) {
         vec2 dz=vec2(z.b.z,z.b.w>=2. ? 0. : z.b.w);
         paint=dx+(dy-dx)*h.uv.x+(dz-dx)*h.uv.y;
     }
-    float variance=0.,coatVar=0.;
+    float variance=0.,coatVar=0.,aa=0.;
+    bool hasVar=false,hasCoatVar=false;
     if (hasMaps) {
         vec2 flip=vec2(1,-1)*m.maps.w;
         vec2 uv=(st+h.uv.x*u+h.uv.y*v)*flip+vec2(0,1);
@@ -58,13 +64,31 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster) {
         vec2 scale=flip*(abs(d)>1.e-24 ? pitch/d : 0.);
         vec2 dx=scale*(u*dot(x,frame[0])+v*dot(y,frame[0]));
         vec2 dy=scale*(u*dot(x,frame[1])+v*dot(y,frame[1]));
+        bool inst=m.finish.w==0.;
+        float triScale=0.;
+        if ((hasTriplanar || hasSpecAa) && inst && cam.extBase!=0u) {
+            uint slot=cam.extBase+2u*h.id;
+            if (hasTriplanar) triScale=uintBitsToFloat(cam.tree[slot]);
+            if (hasSpecAa) aa=uintBitsToFloat(cam.tree[slot+1u]);
+        }
+        bool useTri=hasTriplanar && triScale>0.;
+        float triK=(hasTriplanar && hasSpecAa && useTri && aa>0.) ? triKept(n) : 1.;
+        float flipY=(floatBitsToUint(m.pbr.w)&0x80000000u)!=0u ? -1. : 1.;
         // One anisotropic gather site bounds code size even when the
         // optimizer inlines the whole surface function.
         float refs[9]=float[](m.maps.x,m.maps.y,m.maps.z,m.pbr.x,m.pbr.y,m.pbr.z,
                              m.scatter.w,m.aux_maps.x,m.aux_maps.y);
         for (int i=0;i<9;i++) {
             if (refs[i]==0.) continue;
-            vec3 value=footprintMap(refs[i],i==0 || i==4,uv,dx,dy);
+            float strength=i==1 ? m.detail.y : (inst ? m.surface.w : 1.);
+            vec3 value=vec3(0);
+            vec4 triDelta=vec4(0);
+            if (hasTriplanar && useTri) {
+                if (i==1 || i==6) triDelta=triNormalDelta(refs[i],s.point,n,triScale,width,flipY,strength);
+                else value=triMap(refs[i],s.point,n,triScale,width,i==0 || i==4);
+            } else {
+                value=footprintMap(refs[i],i==0 || i==4,uv,dx,dy);
+            }
             if (i==0) s.base*=value;
             if (i==2) s.rough*=value.x;
             if (i==3) { s.rough*=value.y; s.metal*=value.z; }
@@ -73,16 +97,22 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster) {
             if (i==7) s.coatRough=saturate(s.coatRough*value.x);
             if (i==8) s.ao=mix(1.,saturate(value.x),saturate(m.spec_tint.w));
             if (i==1 || i==6) {
-                float strength=i==1 ? m.detail.y : (m.finish.w==0. ? m.surface.w : 1.);
-                vec3 delta=2.*value-1.;
-                vec3 bump=(f[0]*delta.x+f[1]*delta.y*sign(m.pbr.w))*(strength/max(.1,delta.z));
+                vec3 bump; float nlen;
+                if (hasTriplanar && useTri) { bump=triDelta.xyz; nlen=triDelta.w; }
+                else {
+                    vec3 delta=2.*value-1.; nlen=length(delta);
+                    bump=(f[0]*delta.x+f[1]*(delta.y*flipY))*(strength/max(.1,delta.z));
+                }
+                vec2 nv=normalVar(nlen,strength,aa,triK);
                 if (i==1) {
-                    variance=roughVariance(delta,strength);
-                    if (m.scatter.w==0.) coatVar=variance;
+                    if (nv.y>0.) {
+                        variance=nv.x; hasVar=true;
+                        if (!(m.scatter.w>0.)) { coatVar=nv.x; hasCoatVar=true; }
+                    }
                     vec3 tilted=unit(n+bump);
                     if (dot(tilted,r.d)<-1.e-5) s.axes=tangent(tilted,f[0],f[1]);
                 } else {
-                    coatVar=roughVariance(delta,strength);
+                    if (nv.y>0.) { coatVar=nv.x; hasCoatVar=true; }
                     float cs=dot(bump,-r.d);
                     if (cs<0.) bump*=min(1.,.8*dot(n,-r.d)/(-cs));
                     s.coatAxes=tangent(unit(n+bump),f[0],f[1]);
@@ -94,8 +124,15 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster) {
         s.rough=saturate(s.rough+paint.x);
         s.metal=saturate(s.metal+paint.y);
     }
-    if (variance>0.) s.rough=sqrt(saturate(sq(s.rough)+variance));
-    if (coatVar>0.) s.coatRough=sqrt(saturate(sq(s.coatRough)+coatVar));
+    float baseCoatRough=s.coatRough;
+    if (hasMaps && hasVar)
+        s.rough=(hasSpecAa && aa>0.) ? widenRough(s.rough,variance) : sqrt(saturate(sq(s.rough)+variance));
+    if (hasMaps && hasCoatVar) {
+        if (hasSpecAa && aa>0.) {
+            s.coatRough=widenRough(s.coatRough,coatVar);
+            if (!(m.scatter.w>0.)) s.coatWiden=sq(sq(s.coatRough))-sq(sq(baseCoatRough));
+        } else s.coatRough=sqrt(saturate(sq(s.coatRough)+coatVar));
+    }
     if (m.medium.w<=1.) {
         s.axes=validReflection(g,-r.d,s.axes);
         if (hasMaps && m.scatter.w>0.) s.coatAxes=validReflection(g,-r.d,s.coatAxes);

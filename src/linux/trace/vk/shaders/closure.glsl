@@ -208,7 +208,8 @@ Closure finish(uint id, Surface s, vec3 view) {
             }
             float q = n / objects[id].coat.w;
             f0 = mix(f0, sq((1.0 - q) / (1.0 + q)), l.coat);
-            alpha = sqrt(min(1.0, sq(alpha) + 2.0 * l.coat * sq(sq(coatRough))));
+            float coatAdd = hasSpecAa ? max(0.0, sq(sq(coatRough)) - s.coatWiden) : sq(sq(coatRough));
+            alpha = sqrt(min(1.0, sq(alpha) + 2.0 * l.coat * coatAdd));
             rough = sqrt(alpha);
         }
         vec3 st = inst ? saturate(objects[id].spec_tint.xyz) : vec3(1.0);
