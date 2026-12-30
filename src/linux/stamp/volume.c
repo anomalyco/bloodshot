@@ -33,6 +33,9 @@ static void release(Volume *v) {
   if (v->reduce) wgpuComputePipelineRelease(v->reduce);
   *v=(Volume){0};
 }
+#ifndef _WIN32
+static void volume_release_tls(void) { release(&active); }
+#endif
 static bool open_grid(Compute *g,Grid *out) {
   WGPUTextureDescriptor t=WGPU_TEXTURE_DESCRIPTOR_INIT;
   t.size=size; t.dimension=WGPUTextureDimension_3D;
@@ -67,6 +70,9 @@ bool stamp_volume_prepare(Compute *g,Work *args) {
     release(v);
     return stamp_error(g->error);
   }
+#ifndef _WIN32
+  bs_compute_on_release(volume_release_tls);
+#endif
   return true;
 }
 static WGPUBindGroupEntry bind(unsigned slot,WGPUTextureView view) {

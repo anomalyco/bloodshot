@@ -7,6 +7,11 @@ static const char mip_shader[]={
 #embed "mips.wgsl.inc"
 ,0};
 static _Thread_local WGPUComputePipeline mip;
+#ifndef _WIN32
+static void record_release_tls(void) {
+  if (mip) { wgpuComputePipelineRelease(mip); mip=NULL; }
+}
+#endif
 static unsigned half_dim(unsigned n) { return n>1 ? n/2 : 1; }
 static Plane plane(unsigned w,unsigned h,size_t *offset,unsigned layers,unsigned words,bool mips) {
   Plane p={w,h,*offset,layers<<8};
@@ -39,8 +44,13 @@ static bool pyramid(Compute *g,Storage *args,const Recording *r,Plane src) {
   if (count==1) return true;
   if (!count || count-1>sizeof tasks/sizeof *tasks) return stamp_error("field: invalid mip pyramid depth");
   unsigned levels=count-1;
-  if (!mip) mip=bs_wgsl(g,mip_shader,"mip");
-  if (!mip) return stamp_error(g->error);
+  if (!mip) {
+    mip=bs_wgsl(g,mip_shader,"mip");
+    if (!mip) return stamp_error(g->error);
+#ifndef _WIN32
+    bs_compute_on_release(record_release_tls);
+#endif
+  }
   for (unsigned i=0;i<levels;i++) {
     Plane dst={half_dim(src.w),half_dim(src.h),src.offset+2*src.w*src.h,0};
     tasks[i].a=src; tasks[i].b=dst;

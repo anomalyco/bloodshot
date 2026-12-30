@@ -41,6 +41,8 @@ static bool wait(Wait *w) {
   return w->ok && !is_lost(w->gpu);
 }
 #ifndef _WIN32
+#include <pthread.h>
+enum { MaxReleaseHooks=8 };
 typedef struct {
   Compute gpu;
   atomic_int lost; // 0 = live, 1 = recording message, 2 = latched
@@ -49,8 +51,13 @@ typedef struct {
   // internal errors only arrive through the uncaptured callback.
   atomic_int uncaptured; // 0 = none, 1 = recording message, 2 = latched
   char uncaptured_msg[sizeof ((Compute *)0)->error];
+  void (*on_release[MaxReleaseHooks])(void);
+  unsigned release_count;
 } ComputeSlot;
 static _Thread_local ComputeSlot tls_compute;
+static pthread_once_t compute_once=PTHREAD_ONCE_INIT;
+static pthread_key_t compute_key;
+static bool compute_key_ok;
 static bool is_lost(Compute *gpu) {
   if (gpu!=&tls_compute.gpu) return false;
   int st=atomic_load_explicit(&tls_compute.lost,memory_order_acquire);
@@ -126,12 +133,63 @@ static void uncaptured(WGPUDevice const *,WGPUErrorType type,WGPUStringView m,vo
   }
   atomic_store_explicit(&slot->uncaptured,2,memory_order_release);
 }
+// Drain in-flight work and release per-thread child handles (LIFO) before
+// destroying the device and instance so Vulkan driver background threads
+// (such as shader-cache writers) finish before process/DSO teardown.
+static void compute_shutdown_slot(ComputeSlot *slot) {
+  if (!slot) return;
+  Compute *g=&slot->gpu;
+  if (!g->device && !g->queue && !g->instance && !slot->release_count) return;
+  bool lost=is_lost(g);
+  if (g->device && !lost) {
+    wgpuDevicePoll(g->device,true,NULL);
+    if (g->instance) wgpuInstanceProcessEvents(g->instance);
+  }
+  unsigned n=slot->release_count;
+  slot->release_count=0;
+  while (n>0) {
+    void (*fn)(void)=slot->on_release[--n];
+    slot->on_release[n]=NULL;
+    if (fn) fn();
+  }
+  lost=lost || is_lost(g);
+  if (g->device && !lost) {
+    wgpuDevicePoll(g->device,true,NULL);
+    if (g->instance) wgpuInstanceProcessEvents(g->instance);
+  }
+  if (g->queue) { wgpuQueueRelease(g->queue); g->queue=NULL; }
+  if (g->device) {
+    WGPUDevice dev=g->device;
+    g->device=NULL;
+    if (!lost) wgpuDeviceDestroy(dev);
+    wgpuDeviceRelease(dev);
+  }
+  if (g->instance) {
+    WGPUInstance inst=g->instance;
+    g->instance=NULL;
+    wgpuInstanceProcessEvents(inst);
+    wgpuInstanceRelease(inst);
+  }
+  if (compute_key_ok && pthread_getspecific(compute_key)==slot)
+    pthread_setspecific(compute_key,NULL);
+}
+static void compute_tls_drop(void *ptr) { compute_shutdown_slot(ptr); }
+static void compute_atexit(void) { compute_shutdown_slot(&tls_compute); }
+static void compute_init_teardown(void) {
+  compute_key_ok=pthread_key_create(&compute_key,compute_tls_drop)==0;
+  atexit(compute_atexit);
+}
+void bs_compute_on_release(void (*fn)(void)) {
+  if (!fn) return;
+  for (unsigned i=0;i<tls_compute.release_count;i++)
+    if (tls_compute.on_release[i]==fn) return;
+  if (tls_compute.release_count<MaxReleaseHooks)
+    tls_compute.on_release[tls_compute.release_count++]=fn;
+}
 Compute *bs_compute(void) {
   Compute *g=&tls_compute.gpu;
   if (is_lost(g)) {
-    if (g->queue) { wgpuQueueRelease(g->queue); g->queue=NULL; }
-    if (g->device) { wgpuDeviceRelease(g->device); g->device=NULL; }
-    if (g->instance) { wgpuInstanceRelease(g->instance); g->instance=NULL; }
+    compute_shutdown_slot(&tls_compute);
     return g;
   }
   if (g->device) {
@@ -208,14 +266,22 @@ Compute *bs_compute(void) {
     }
   }
 done:
-  if (is_lost(g) && g->device) { wgpuDeviceRelease(g->device); g->device=NULL; }
+  if (is_lost(g)) {
+    if (g->queue) { wgpuQueueRelease(g->queue); g->queue=NULL; }
+    if (g->device) { wgpuDeviceRelease(g->device); g->device=NULL; }
+  }
   if (w.adapter) wgpuAdapterRelease(w.adapter);
   if (!g->device && g->instance) { wgpuInstanceRelease(g->instance); g->instance=NULL; }
+  if (g->device) {
+    pthread_once(&compute_once,compute_init_teardown);
+    if (compute_key_ok) pthread_setspecific(compute_key,&tls_compute);
+  }
   return g;
 }
 #else
 static bool is_lost(Compute *) { return false; }
 static bool take_uncaptured(Compute *) { return false; }
+void bs_compute_on_release(void (*)(void)) {}
 #endif
 uint32_t bs_compute_max_texture_2d(void) {
   Compute *g=bs_compute();

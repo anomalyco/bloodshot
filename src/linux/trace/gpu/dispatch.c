@@ -123,6 +123,49 @@ static SharedCache *cache_get(WGPUDevice device) {
   if (sc->device!=device) { cache_clear(sc); sc->device=device; }
   return sc;
 }
+#ifndef _WIN32
+typedef struct BufNode {
+  Scene *scene;
+  TraceBuffers *buf;
+  struct BufNode *next;
+} BufNode;
+static _Thread_local BufNode *tls_bufs;
+static void table_clear(Table *t) {
+  bs_release(&t->buffer);
+  if (t->view) wgpuTextureViewRelease(t->view);
+  if (t->texture) wgpuTextureRelease(t->texture);
+  *t=(Table){0};
+}
+static void trace_buffers_clear(TraceBuffers *b) {
+  if (!b) return;
+  if (b->volume.sampler) wgpuSamplerRelease(b->volume.sampler);
+  if (b->volume.view) wgpuTextureViewRelease(b->volume.view);
+  if (b->volume.texture) wgpuTextureRelease(b->volume.texture);
+  bs_release(&b->batch); bs_release(&b->objects);
+  bs_release(&b->result); bs_release(&b->read); bs_release(&b->aux);
+  table_clear(&b->nodes); table_clear(&b->indices);
+  table_clear(&b->vertices); table_clear(&b->atlas);
+  free(b->roots);
+  *b=(TraceBuffers){0};
+}
+static void dispatch_release_tls(void) {
+  while (tls_bufs) {
+    BufNode *n=tls_bufs;
+    tls_bufs=n->next;
+    trace_buffers_clear(n->buf);
+    if (n->scene && n->scene->device==n->buf) n->scene->device=NULL;
+    free(n->buf);
+    free(n);
+  }
+  if (cache_key_ok) {
+    SharedCache *sc=pthread_getspecific(cache_key);
+    if (sc) {
+      pthread_setspecific(cache_key,NULL);
+      cache_drop(sc);
+    }
+  }
+}
+#endif
 
 static unsigned capability(const Exposure *e) {
   const World *w=e->world;
@@ -611,8 +654,19 @@ const char *pt_gpu(Scene *s,Exposure *e,bool *active) {
     }
     if (!g->device) return g->error;
   }
+#ifndef _WIN32
+  bs_compute_on_release(dispatch_release_tls);
+#endif
   unsigned key=capability(e);
-  if (!s->device) s->device=calloc(1,sizeof(TraceBuffers));
+  if (!s->device) {
+    s->device=calloc(1,sizeof(TraceBuffers));
+#ifndef _WIN32
+    if (s->device) {
+      BufNode *node=malloc(sizeof *node);
+      if (node) { *node=(BufNode){.scene=s,.buf=s->device,.next=tls_bufs}; tls_bufs=node; }
+    }
+#endif
+  }
   if (layout.paged) key|=Paged;
   err=s->device ? trace(g,s->device,key,e,&layout,s->reveal.mode!=0u) : "cannot allocate wgpu path state";
   if (err && !force) {

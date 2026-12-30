@@ -19,10 +19,40 @@ typedef struct {
 #endif
 
 enum { MaxPrograms=64 };
+typedef struct { Storage pixels,read,args,source,plate,sum; } Batch;
 static _Thread_local struct {
   Program program;
   Revision map;
 } slots[MaxPrograms];
+static _Thread_local size_t retained;
+static _Thread_local Batch batch;
+#ifndef _WIN32
+static void custom_release_tls(void) {
+  bs_release(&batch.pixels); bs_release(&batch.read); bs_release(&batch.args);
+  bs_release(&batch.source); bs_release(&batch.plate); bs_release(&batch.sum);
+  for (unsigned i=0;i<MaxPrograms;i++) {
+    Program *p=&slots[i].program;
+    if (!p->spec.name) continue;
+    for (int j=0;j<Stages;j++)
+      if (p->kernels[j].pipe) wgpuComputePipelineRelease(p->kernels[j].pipe);
+    Recording *tape=p->tape;
+    if (tape) {
+      for (unsigned k=i;k<MaxPrograms;k++)
+        if (slots[k].program.tape==tape) slots[k].program.tape=NULL;
+      stamp_forget(tape);
+    }
+    bs_release(&p->look);
+    free((void *)p->spec.name);
+    free((void *)p->spec.src);
+    free((void *)p->spec.model);
+    free((void *)p->spec.path);
+    free((void *)p->spec.input);
+    free((void *)p->spec.look);
+    memset(&slots[i],0,sizeof slots[i]);
+  }
+  retained=0;
+}
+#endif
 static bool valid(const uint8_t *s,size_t n,size_t limit) { return n && n<=limit && s && !memchr(s,0,n); }
 static bool valid_clock(Clock c) {
   uint64_t n=(uint64_t)c.w*c.h;
@@ -85,7 +115,6 @@ static uint64_t register_view(Spec s) {
   Program p={.tape=tape};
   Compute *g=bs_compute();
   if (!g->device) return stamp_error(g->error);
-  static _Thread_local size_t retained;
   size_t bytes=s.ns+s.nn+s.nm+s.np+4*s.n+8*s.k;
   const size_t limit=512ull<<20;
   if (retained+bytes>limit) return stamp_error("stamp registration exceeds 512 MiB cache");
@@ -111,6 +140,9 @@ static uint64_t register_view(Spec s) {
   retained+=bytes;
   slots[i].program=p;
   slots[i].map=rev;
+#ifndef _WIN32
+  bs_compute_on_release(custom_release_tls);
+#endif
   if (getenv("BLOODSHOT_GPU_INFO")) fprintf(stderr,"stamp: %s, %s%s%s\n",p.spec.name,
       p.kernels[View].linear ? "linear" : "BGRA8",s.np ? ", data map" : "",tape ? ", shared recording" : "");
   return i+1;
@@ -144,7 +176,6 @@ uint64_t bloodshot_shader_is_linear(uint64_t handle) {
   return handle && handle<=MaxPrograms && slots[handle-1].program.kernels[View].linear;
 }
 
-typedef struct { Storage pixels,read,args,source,plate,sum; } Batch;
 static bool expose(Compute *g,Batch *b,Program *p,void *data,const float *plate,Uniform u) {
   Recording empty={0};
   const Recording *r=p->tape ? p->tape : &empty;
@@ -229,7 +260,6 @@ static bool expose(Compute *g,Batch *b,Program *p,void *data,const float *plate,
   return (bs_pop(g) && ok) || stamp_error(g->error);
 }
 static bool dispatch(void *data,bool linear,const float *plate,Uniform u,uint64_t handle) {
-  static _Thread_local Batch batch;
   if (!handle || handle>MaxPrograms || !slots[handle-1].program.kernels[View].pipe || !data ||
       !u.w || !u.h || u.w>8192 || u.h>8192 || u.w*u.h>33554432 || !(u.scale>0) || !isfinite(u.scale))
     return stamp_error("invalid stamp handle, scale or dimensions");

@@ -32,6 +32,7 @@ typedef struct {
 #define BS_STORAGE_MAX   ((1ull << 31) - 256ull)
 #pragma GCC visibility push(hidden)
 Compute *bs_compute(void);
+void bs_compute_on_release(void (*fn)(void));
 uint32_t bs_compute_max_texture_2d(void);
 uint64_t bs_compute_max_storage_bytes(void);
 WGPUComputePipeline bs_pipeline(Compute *gpu,const WGPUShaderModuleDescriptor *md,const char *entry);
