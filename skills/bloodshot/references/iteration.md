@@ -39,7 +39,7 @@ The CPU [scout](../../../src/host/capture/scout.blood) projects four points on t
 Use `verify` after source changes. Direct binaries skip the build check. Stills, sheets and layout dumps also bypass the video verification step.
 
 ```sh
-./target/copper_relay --size 960x540 --scale 1 \
+./target/copper_relay --layout-size \
   --stills target/near --at f89,f90,f94 --json
 ./target/celadon --size 480x270 --scale 1 \
   --stills target/angles --at f57 --views '0,30,60;0:15,30:15,60:15'
@@ -71,7 +71,7 @@ On macOS MetalRT and the Linux/Windows CPU tracer, `--pick x,y` (run directly on
 
 ## Spend time on the right pass
 
-- **Layout:** HD is 1920×1080 at 2×. `--size 960x540 --scale 1` preserves the point grid and original fps. A different aspect ratio changes the composition.
+- **Layout:** HD is 1920×1080 at 2×. `--layout-size` outputs one pixel per layout point from the film's resolved canvas (landscape, portrait or control-driven, across 1×/2×/4× backing scales) and keeps framing, fps, frame numbers, shutter and audio in a single launch. It runs after `--preset` and before explicit `--size`/`--scale`, and requires even integer point dimensions in `16..=7680` (otherwise pass `--size WxH --scale 1`). A different aspect ratio changes the composition.
 - **Pacing:** `--draft` defaults to 960×540, 30 fps, one tap, zero shutter angle and no audio. CPU verification stays on. `--previs` uses 12 fps, skips verification and omits sound. Frame numbers move with fps. Compare the same time in seconds.
 - **Look:** use [path overrides](rendering.md), then restore final settings. One outer shutter sample can still contain many path samples.
 - **Preparation:** [FilmCli.uses_audio](../../../src/host/commands/command.blood) lets a constructor skip an expensive score for silent requests. When rendering video in parallel chunks (`--chunk k/N` or `render_macs`), export the delivered 48 kHz stereo 16-bit PCM mix once with `./target/<film> --audio-out target/mix.wav` (no GPU host opened; cannot combine with `--no-audio`). Bake heavy procedural textures across cores with [Field2D.bake_par](../../../src/shading/texture/tex2d.blood) and [Color2D.bake_par](../../../src/shading/texture/tex2d_color.blood) (`PixelKernel` + `std.Shareable`). `FilmCli.still_frames` can bound a sparse bake. Include every shutter tap and neighboring probe. `last_still` bounds a causal recording only if source time increases monotonically. Fall back to full coverage on `.None`.

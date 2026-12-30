@@ -322,6 +322,7 @@ usage: bloodshot render <film> [out.mp4] [options]
   --from f34 --to f154          Exact half-open frame range (120 frames)
   --from 500ms --to 2.5s        Or use timestamps; bare numbers are milliseconds
   --fps 60 --size 1920x1080     Output rate and dimensions
+  --layout-size                 Render at 1 px per layout point (keeps framing, fps, shutter, audio)
   --shutter-samples auto        Or 1..16; --shutter-deg 0..360
   --shutter-range 0..60:8       Per-range [START, END) shutter taps (1..16); repeatable or comma-separated
   --set SPOT_IN=+500ms          Adjust a named cue. See bloodshot params <film>.

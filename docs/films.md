@@ -34,6 +34,7 @@ On macOS, the compiled film also accepts these commands:
 ```sh
 ./target/copper_relay --preview                    # interactive scrubber
 ./target/copper_relay --still frame.png --at 1.5s  # one sRGB still
+./target/copper_relay -o review.mp4 --layout-size  # 1 px/pt preview (keeps framing, fps, shutter, audio)
 ./target/copper_relay -o out.mp4 --preset master   # export presets: master, social-x, prores, ...
 ```
 
