@@ -132,7 +132,11 @@ The live input supplies opaque pictures. Put sound on its own track. Clip
 `gain_db` accepts either a number in `-120..36` or a `transform.keys` list in
 clip-local project frames (`linear`, `hold`, `smooth`, or `bezier`, plus
 optional `audio_range` from `project audio-keys --tag-range`), interpolated in
-dB per 48 kHz sample after `speed`/`ramp` and before `fade_in`/`fade_out`. Use
+dB per 48 kHz sample after `speed`/`ramp` and before `fade_in`/`fade_out`. Each
+render, mux, or loudness window allows up to 64 varying `gain_db` spans and 300
+envelope-seconds (57,600,000 bytes of temporary 48 kHz mono `f32le`; constant
+spans use no envelope file), and `project loudness --emit-ops` shifts every key
+value while retaining any first-key `audio_range` tag unchanged. Use
 `./scripts/bloodshot project schema --section live_take` for the source fields
 and `--section audio_gain` for volume automation.
 

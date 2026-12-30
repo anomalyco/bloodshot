@@ -9,6 +9,13 @@ namespace bloodshot
 priv const GAIN_DB_MIN: i64 = -120
 priv const GAIN_DB_MAX: i64 = 36
 priv const GAIN_ENV_CHUNK_SAMPLES: u64 = 16384u64
+/// Maximum varying `gain_db` envelope files (FFmpeg inputs) per render, mux, or loudness window.
+priv const GAIN_ENV_MAX_FILES: u64 = 64u64
+/// Maximum aggregate varying `gain_db` envelope duration per window (matches the 300 s
+/// `varispeed` work/decode and `audio-keys` windows).
+priv const GAIN_ENV_MAX_SECONDS: u64 = 300u64
+/// Maximum aggregate temporary mono `f32le` envelope bytes per window (57,600,000 bytes).
+priv const GAIN_ENV_MAX_BYTES: u64 = GAIN_ENV_MAX_SECONDS * 48_000u64 * 4u64
 
 @derive(Copy)
 priv enum GainEase {
@@ -35,6 +42,7 @@ priv struct GainEnvelopeSink {
     priv dir: Option<str>
     priv next_input: i64
     priv count: u64
+    priv bytes: u64
     priv pending: Vec<str>
 }
 
@@ -45,6 +53,7 @@ priv fn new_gain_envelope_sink(stage_parent: str) -> GainEnvelopeSink {
         dir: .None,
         next_input: 0,
         count: 0u64,
+        bytes: 0u64,
         pending: [],
     }
 }
@@ -160,12 +169,101 @@ priv fn constant_gain_db_in_span(keys: [GainEnvelopeKey], lo_s: i64, hi_s: i64,
     .None
 }
 
+/// Overflow-free `hi - lo` for signed sample indices (returns 0 when `hi <= lo`),
+/// keeping exact integer precision for nearby same-sign indices near `i64` extremes.
+priv fn sample_span_u64(lo: i64, hi: i64) -> u64 {
+    if hi <= lo { return 0u64 }
+    if hi >= 0 && lo < 0 {
+        hi.to_u64() + lo.unsigned_abs()
+    } else {
+        (hi - lo).to_u64()
+    }
+}
+
+priv fn reserve_gain_envelope_budget(mut files: u64, mut bytes: u64, samples: u64) fails { ProjError } {
+    if files >= GAIN_ENV_MAX_FILES {
+        fail proj_failed("gain_db: at most ${GAIN_ENV_MAX_FILES} varying gain_db spans per mix window")
+    }
+    let max_samples = GAIN_ENV_MAX_BYTES / 4u64
+    if samples > max_samples || samples * 4u64 > GAIN_ENV_MAX_BYTES - bytes {
+        fail proj_failed(
+            "gain_db: mix exceeds ${GAIN_ENV_MAX_SECONDS} envelope-seconds (${GAIN_ENV_MAX_BYTES} bytes) per window"
+        )
+    }
+    files += 1u64
+    bytes += samples * 4u64
+}
+
+/// Resolves active `(lo_abs_s, hi_abs_s, origin_at, gain_db)` segments for `clip` within `[begin, finish)`.
+priv fn clip_gain_segments(clip: PJson, rate: Rational, begin: i64, finish: i64,
+    begin_s: i64) -> Vec<(i64, i64, i64, PJson)> fails { ProjError } {
+    let items = pjson_arr_items(pjson_get(clip, "_gain_spans") ?? PJson.Null)
+    let clip_at = pjson_get_i64(clip, "at") ?? 0
+    let cur = clip_at
+    let segs: Vec<(i64, i64, i64, PJson)> = []
+    for k in 0..items.len() {
+        let row = pjson_arr_items(items[k])
+        let seg_end = pjson_as_i64(row[0]) ?? cur
+        let seg_at = if row.len() >= 3 { pjson_as_i64(row[2]) ?? cur } else { cur }
+        let lo_f = std.num.max(cur, begin)
+        let hi_f = std.num.min(seg_end, finish)
+        cur = seg_end
+        if lo_f >= hi_f { continue }
+        let lo_s = proj_rf_sample(rate, lo_f)?
+        let hi_s = proj_rf_sample(rate, hi_f)?
+        if hi_s > lo_s { segs.push((lo_s, hi_s, seg_at, pjson_clone(row[1]))) }
+    }
+    if segs.len() == 0 {
+        let finish_s = proj_rf_sample(rate, finish)?
+        if finish_s > begin_s {
+            segs.push((begin_s, finish_s, clip_at, pjson_get(clip, "gain_db") ?? PJson.Int(0)))
+        }
+    }
+    segs
+}
+
+/// Counts and enforces the aggregate varying `gain_db` envelope file and byte budget across
+/// `planned` clips in `[start, end)` before any temporary directories or files are created.
+priv fn plan_gain_envelope_budget(planned: [PJson], media: [ProjMediaMetadata], rate: Rational,
+    start: i64, end: i64) -> (u64, u64) fails { ProjError } {
+    let files: u64 = 0u64
+    let bytes: u64 = 0u64
+    for ci in 0..planned.len() {
+        let clip = planned[ci]
+        let at = pjson_get_i64(clip, "at") ?? 0
+        let clip_end = at + (pjson_get_i64(clip, "duration") ?? 0)
+        let begin = std.num.max(start, at)
+        let finish = std.num.min(end, clip_end)
+        if begin >= finish { continue }
+        let item = media[proj_media_index(media, pjson_get_str(clip, "src") ?? "") ?? 0]
+        if !item.audio || !pjson_truthy(pjson_get(clip, "audio") ?? PJson.Bool(true)) { continue }
+        if !pjson_has(clip, "_gain_spans") && !pjson_is_arr(pjson_get(clip, "gain_db") ?? PJson.Null) {
+            continue
+        }
+        let begin_s = proj_rf_sample(rate, begin)?
+        let segs = clip_gain_segments(clip, rate, begin, finish, begin_s)?
+        for si in 0..segs.len() {
+            let gain_val = segs[si].3
+            if !pjson_is_arr(gain_val) { continue }
+            let lo_s = segs[si].0
+            let hi_s = segs[si].1
+            let keys = parse_gain_envelope_keys(gain_val, segs[si].2, rate)
+            if constant_gain_db_in_span(keys.view_of(), lo_s, hi_s, begin).is_some() { continue }
+            reserve_gain_envelope_budget(mut files, mut bytes, sample_span_u64(lo_s, hi_s))?
+        }
+    }
+    (files, bytes)
+}
+
 priv fn sample_gain_segment_db(ka: GainEnvelopeKey, kb: GainEnvelopeKey, sample: i64,
     rate_f: f64) -> f64 {
     if ka.ease is .Hold || ka.value_db == kb.value_db { return ka.value_db }
     let u = if ka.sample is .Some(sa) && kb.sample is .Some(sb) {
         if sample <= sa || sb <= sa { 0.0 }
-        else { (sample - sa).to_f64() / (sb - sa).to_f64() }
+        else if sample >= sb { 1.0 }
+        else {
+            clamp_unit_f64(sample_span_u64(sa, sample).to_f64() / sample_span_u64(sa, sb).to_f64())
+        }
     } else {
         let frame = sample.to_f64() * rate_f / PROJ_RF_HZ.to_f64()
         let span = kb.abs_frame.to_f64() - ka.abs_frame.to_f64()
@@ -210,7 +308,7 @@ priv fn write_gain_envelope_file(path: str, keys: [GainEnvelopeKey], lo_s: i64, 
     let idx: u64 = 0
     let cur = lo_s
     while cur < hi_s {
-        let rem = (hi_s - cur).to_u64()
+        let rem = sample_span_u64(cur, hi_s)
         let chunk = if rem < GAIN_ENV_CHUNK_SAMPLES { rem } else { GAIN_ENV_CHUNK_SAMPLES }
         let buf = std.bytes.Bytes.with_capacity(chunk * 4u64)
         for _ in 0..chunk {
@@ -254,6 +352,8 @@ priv fn format_gain_segment_filter(gain_val: PJson, clip_at: i64, rate: Rational
     if constant_gain_db_in_span(keys.view_of(), lo_abs_s, hi_abs_s, ref_frame) is .Some(db) {
         return format_constant_gain_filter(db)?
     }
+    let id = sink.count
+    reserve_gain_envelope_budget(mut sink.count, mut sink.bytes, sample_span_u64(lo_abs_s, hi_abs_s))?
     let dir = match sink.dir {
         .Some(d) => d.clone()
         .None => {
@@ -263,8 +363,6 @@ priv fn format_gain_segment_filter(gain_val: PJson, clip_at: i64, rate: Rational
             created
         }
     }
-    let id = sink.count
-    sink.count += 1u64
     let path = std.path.join_in(std.path.host_flavor(), dir, "gain-${id}.f32")
     write_gain_envelope_file(path, keys.view_of(), lo_abs_s, hi_abs_s, ref_frame, rate)?
     let env_input = sink.next_input

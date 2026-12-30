@@ -1,0 +1,249 @@
+/// Hermetic regression tests for `gain_db` envelope overflow safety, budgets, cleanup,
+/// thread policy, and asymmetric stereo scaling.
+namespace bloodshot
+
+priv fn write_stereo_dc_wav(path: str, total_samples: u64, left: i64, right: i64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data_bytes = (total_samples * 4u64).to_u32()
+    let out = std.bytes.Bytes.with_capacity(44u64 + total_samples * 4u64)
+    out.push_str("RIFF")
+    out.push_u32_le(36u32 + data_bytes)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(2u16)
+    out.push_u32_le(48000u32)
+    out.push_u32_le(192000u32)
+    out.push_u16_le(4u16)
+    out.push_u16_le(16u16)
+    out.push_str("data")
+    out.push_u32_le(data_bytes)
+    let lbits = (if left < 0 { left + 65536i64 } else { left }).to_u16()
+    let rbits = (if right < 0 { right + 65536i64 } else { right }).to_u16()
+    for _ in 0..total_samples {
+        out.push_u16_le(lbits)
+        out.push_u16_le(rbits)
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+}
+
+priv fn read_s16_chan(pcm: [u8], pair: u64, chan: u64) -> i64 {
+    let raw = std.bytes.load_u16_le(pcm, pair * 4u64 + chan * 2u64).to_i64()
+    if raw >= 32768 { raw - 65536 } else { raw }
+}
+
+priv fn count_motion_dirs(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let count: u64 = 0u64
+    for i in 0..entries.len() {
+        if entries[i].name.starts_with(".motion-") { count += 1u64 }
+    }
+    count
+}
+
+priv fn build_many_keyed_doc(count: u64, dur: i64, gain_json: str, contiguous: bool) -> PJson
+    fails { ProjError } {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..count {
+        if i > 0u64 { buf.push_byte(',') }
+        let at = if contiguous { i.to_i64() * dur } else { 0i64 }
+        let cin = if contiguous { i.to_i64() * dur } else { 0i64 }
+        let track = if contiguous { 0i64 } else { i.to_i64() }
+        buf.push_str(
+            "{\"id\":\"c${i}\",\"src\":\"s\",\"at\":${at},\"in\":${cin},\"duration\":${dur},\"track\":${track},\"gain_db\":${gain_json}}"
+        )
+    }
+    build_audio_doc(buf.to_str() ?? "")?
+}
+
+priv fn linear_test_key(sample: i64, value_db: f64) -> GainEnvelopeKey {
+    GainEnvelopeKey {
+        abs_frame: 0, sample: .Some(sample), value_db, ease: GainEase.Linear,
+        x1: 0.0f32, y1: 0.0f32, x2: 0.0f32, y2: 0.0f32,
+    }
+}
+
+test "project.gain_envelope: safe sample differences avoid overflow and keep same-sign precision" {
+    assert sample_span_u64(std.i64.MIN, std.i64.MAX) == std.u64.MAX
+    assert sample_span_u64(5, 5) == 0u64
+    assert sample_span_u64(5, -5) == 0u64
+
+    // Nearby same-sign samples beyond 2^53 (ulp(8e18) == 1024) retain exact integer differences.
+    let hi_base = 8_000_000_000_000_000_000i64
+    let pos_mid = sample_gain_segment_db(
+        linear_test_key(hi_base, 0.0), linear_test_key(hi_base + 2000, -12.0), hi_base + 1000, 24.0,
+    )
+    assert pos_mid == -6.0
+    let lo_base = -8_000_000_000_000_002_000i64
+    let neg_q = sample_gain_segment_db(
+        linear_test_key(lo_base, 0.0), linear_test_key(lo_base + 2000, -12.0), lo_base + 500, 24.0,
+    )
+    assert neg_q == -3.0
+
+    // ±4e15 frames at 24 fps both convert to .Some(±8e18) samples whose difference exceeds i64::MAX.
+    let keys_json = proj_parse_json(
+        r#"[{"at":-4000000000000000,"value":-6},{"at":4000000000000000,"value":6}]"#
+    )?
+    let parsed = parse_gain_envelope_keys(keys_json, 0, rat_from_i64(24))
+    assert parsed.len() == 2u64
+    assert parsed[0].sample == .Some(-8_000_000_000_000_000_000i64)
+    assert parsed[1].sample == .Some(8_000_000_000_000_000_000i64)
+    assert sample_gain_segment_db(parsed[0], parsed[1], 0, 24.0) == 0.0
+
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, Host } {
+        let dir = "target/bloodshot_gain_env_overflow_771"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let wav = "${dir}/src.wav"
+        write_stereo_dc_wav(wav, 16000u64, 16000, 16000)?
+        let media: Vec<ProjMediaMetadata> = [proj_probe_file_media("s", wav)?]
+        let doc = build_audio_doc(
+            r#"{"id":"a","src":"s","at":0,"in":0,"duration":4,"track":0,"gain_db":[{"at":-4000000000000000,"value":-6},{"at":4000000000000000,"value":6}]}"#
+        )?
+        let (pcm, _) = bounce_mux_pcm(doc, media.view_of(), dir, "ext4e15", 0, 4)?
+        assert (read_s16_chan(pcm.view_of(), 0u64, 0u64) - 16000).abs() <= 2
+        assert (read_s16_chan(pcm.view_of(), 4000u64, 1u64) - 16000).abs() <= 2
+        assert count_motion_dirs(dir)? == 0u64
+    }
+}
+
+test "project.gain_envelope: asymmetric stereo scales left and right independently" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, Host } {
+        let dir = "target/bloodshot_gain_env_stereo_771"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let wav = "${dir}/src.wav"
+        write_stereo_dc_wav(wav, 24000u64, 16000, -8000)?
+        let media: Vec<ProjMediaMetadata> = [proj_probe_file_media("s", wav)?]
+        let doc = build_audio_doc(
+            r#"{"id":"a","src":"s","at":0,"in":0,"duration":8,"track":0,"gain_db":[{"at":0,"value":0},{"at":8,"value":-12}]}"#
+        )?
+        let (mux_pcm, _) = bounce_mux_pcm(doc, media.view_of(), dir, "st_m", 0, 8)?
+        let ff_pcm = render_prores_pcm(doc, media.view_of(), dir, "st_f", 0, 8)?
+        let g6 = std.f64.pow(10.0, -6.0 / 20.0)
+        let g12 = std.f64.pow(10.0, -12.0 / 20.0)
+        let wl6 = std.f64.round_ties_even(16000.0 * g6).to_i64()
+        let wr6 = std.f64.round_ties_even(-8000.0 * g6).to_i64()
+        let wl12 = std.f64.round_ties_even(16000.0 * g12).to_i64()
+        let wr12 = std.f64.round_ties_even(-8000.0 * g12).to_i64()
+        for pcm in [mux_pcm.view_of(), ff_pcm.view_of()] {
+            assert (read_s16_chan(pcm, 0u64, 0u64) - 16000).abs() <= 2
+            assert (read_s16_chan(pcm, 0u64, 1u64) - (-8000)).abs() <= 2
+            assert (read_s16_chan(pcm, 8000u64, 0u64) - wl6).abs() <= 2
+            assert (read_s16_chan(pcm, 8000u64, 1u64) - wr6).abs() <= 2
+            assert (read_s16_chan(pcm, 15999u64, 0u64) - wl12).abs() <= 3
+            assert (read_s16_chan(pcm, 15999u64, 1u64) - wr12).abs() <= 3
+        }
+        assert count_motion_dirs(dir)? == 0u64
+    }
+}
+
+test "project.gain_envelope: bounds files and bytes before writes and counts inputs in thread policy" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, Host } {
+        let dir = "target/bloodshot_gain_env_budget_771"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let wav = "${dir}/src.wav"
+        write_stereo_dc_wav(wav, 16000u64, 1000, 1000)?
+        let media: Vec<ProjMediaMetadata> = [proj_probe_file_media("s", wav)?]
+        let rate = rat_from_i64(24)
+        let ramp = r#"[{"at":0,"value":0},{"at":2,"value":-6}]"#
+        let flat = r#"[{"at":0,"value":-6},{"at":2,"value":-6}]"#
+
+        // Constant keyed spans consume no envelope budget.
+        let flat_doc = build_many_keyed_doc(70u64, 2, flat, false)?
+        let flat_plan = proj_rf_plan_clips(flat_doc, media.view_of(), true)
+        let (ff, fb) = plan_gain_envelope_budget(flat_plan.view_of(), media.view_of(), rate, 0, 2)?
+        assert ff == 0u64 && fb == 0u64
+
+        // Exactly 64 varying spans fit; 65 (separate tracks or one joined run) fail before writes.
+        let ok64 = build_many_keyed_doc(64u64, 2, ramp, false)?
+        let plan64 = proj_rf_plan_clips(ok64, media.view_of(), true)
+        let (f64_n, _) = plan_gain_envelope_budget(plan64.view_of(), media.view_of(), rate, 0, 2)?
+        assert f64_n == 64u64
+
+        // Use a nonexistent stage_parent so any write/mkdir attempt would fail with a different error.
+        let missing_stage = "${dir}/no_such_parent"
+        let stems = Map.new<str, str>()
+        let bad65 = build_many_keyed_doc(65u64, 2, ramp, false)?
+        let mux_res = try proj_mux_mix_build(pjson_clone(bad65), media.view_of(), rate, 0, 2, stems, missing_stage)
+        let .Err(mux_err) = mux_res else { fail proj_failed("expected 65-span mux rejection") }
+        assert mux_err.message.contains("at most 64 varying gain_db spans")
+
+        let ff_res = try build_ffmpeg_graph_with_envs(pjson_clone(bad65), media.view_of(), 0, 2, true, true, missing_stage)
+        let .Err(ff_err) = ff_res else { fail proj_failed("expected 65-span render rejection") }
+        assert ff_err.message.contains("at most 64 varying gain_db spans")
+
+        let joined65 = build_many_keyed_doc(65u64, 1, r#"[{"at":0,"value":0},{"at":1,"value":-6}]"#, true)?
+        let j_res = try proj_mux_mix_build(joined65, media.view_of(), rate, 0, 65, stems, missing_stage)
+        let .Err(j_err) = j_res else { fail proj_failed("expected 65-span joined rejection") }
+        assert j_err.message.contains("at most 64 varying gain_db spans")
+
+        // Byte budget: 300 s (7200 frames at 24 fps) fits; 7201 frames and 2x3601 fail before writes.
+        let ok300 = build_many_keyed_doc(1u64, 7200, r#"[{"at":0,"value":0},{"at":7200,"value":-6}]"#, false)?
+        let p300 = proj_rf_plan_clips(ok300, media.view_of(), true)
+        let (f300, b300) = plan_gain_envelope_budget(p300.view_of(), media.view_of(), rate, 0, 7200)?
+        assert f300 == 1u64 && b300 == GAIN_ENV_MAX_BYTES
+
+        let over_one = build_many_keyed_doc(1u64, 7201, r#"[{"at":0,"value":0},{"at":7201,"value":-6}]"#, false)?
+        let o1 = try build_ffmpeg_graph_with_envs(over_one, media.view_of(), 0, 7201, true, true, missing_stage)
+        let .Err(o1_err) = o1 else { fail proj_failed("expected byte-budget rejection") }
+        assert o1_err.message.contains("exceeds 300 envelope-seconds")
+
+        let over_two = build_many_keyed_doc(2u64, 3601, r#"[{"at":0,"value":0},{"at":3601,"value":-6}]"#, false)?
+        let o2 = try proj_mux_mix_build(pjson_clone(over_two), media.view_of(), rate, 0, 3601, stems, missing_stage)
+        let .Err(o2_err) = o2 else { fail proj_failed("expected aggregate byte-budget rejection") }
+        assert o2_err.message.contains("exceeds 300 envelope-seconds")
+
+        // Loudness shares the same budget check and leaves TMPDIR clean.
+        let tmp = "${dir}/tmp"
+        std.sys.Fs.make_dir_all(tmp)?
+        let tmp_patch = std.sys.EnvPatch.new().set("TMPDIR", tmp)?
+        provide { std.sys.Env.Overlay(move tmp_patch) } {
+            let ld_args = ProjLdArgs {
+                start: "0", end: .None, target: -16.0, target_json: PJson.Int(-16),
+                ceiling: -1.0, ceiling_json: PJson.Int(-1), master_out: .None, emit_ops: false,
+            }
+            let ld_res = try proj_ld_loudness(over_two, media.view_of(), ld_args, .None)
+            let .Err(ld_err) = ld_res else { fail proj_failed("expected loudness budget rejection") }
+            assert ld_err.message.contains("exceeds 300 envelope-seconds")
+            assert count_motion_dirs(tmp)? == 0u64
+
+            // Failed proj_mux_run cleans up its temporary gain-envelope directory.
+            let one_doc = build_many_keyed_doc(1u64, 2, ramp, false)?
+            let mr = try proj_mux_run(
+                one_doc, media.view_of(), "${dir}/missing.mov", "${dir}/out.mov", 0, 2, "prores", true,
+            )
+            assert mr.is_err()
+            assert count_motion_dirs(tmp)? == 0u64
+        }
+
+        // Thread policy counts envelope inputs: 7 clips + 7 envs = 14 (<16), 8 + 8 = 16 (>=16).
+        let d7 = build_many_keyed_doc(7u64, 2, ramp, false)?
+        let a7 = proj_rf_render_args(d7, media.view_of(), "${dir}/t7.mp4", 0, 2, "h264", true, 23, 0, true)?
+        assert !parity_has_arg(a7.view_of(), "-filter_complex_threads")
+        let d8 = build_many_keyed_doc(8u64, 2, ramp, false)?
+        let a8 = proj_rf_render_args(d8, media.view_of(), "${dir}/t8.mp4", 0, 2, "h264", true, 23, 0, true)?
+        assert parity_has_arg(a8.view_of(), "-filter_complex_threads")
+        assert count_motion_dirs(dir)? == 0u64
+
+        // Unsupported codec fails before creating envelopes; a single render attempt frees its env dir on return.
+        let d1 = build_many_keyed_doc(1u64, 2, ramp, false)?
+        let bad_codec = try build_ffmpeg_render_args_with_envs(
+            pjson_clone(d1), media.view_of(), "${dir}/bad.bin", 0, 2, "bogus", true, 0, 0, true, missing_stage,
+        )
+        let .Err(bc_err) = bad_codec else { fail proj_failed("expected bogus codec rejection") }
+        assert bc_err.message.contains("unsupported render codec")
+        let attempt = run_ffmpeg_render_attempt(
+            d1, media.view_of(), "${dir}/att.mov", 0, 2, "prores", true, 0, 0, true, false,
+        )?
+        assert attempt.status == 0
+        assert count_motion_dirs(dir)? == 0u64
+    }
+}

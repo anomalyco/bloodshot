@@ -30,7 +30,7 @@ The native binary (also built and invoked directly by `./scripts/bloodshot proje
 | Sound and color | `audio-keys`, `loudness`, `conform`, `scopes`, `holdout`, `match`, `qualify` |
 | Takes and delivery | `import-take`, `freeze`, `preview`, `still`, `render`, `package`, `verify-package` |
 
-Clip `gain_db` takes a number in `-120..36` or the same keyframe list as `transform` (`at`, `value`, optional `ease` / `bezier` / first-key `audio_range`), so `audio-keys --range 0 -12 --tag-range` can duck a music clip directly. Keys live on clip-local project frames (independent of `speed`), interpolate in dB per 48 kHz sample after retiming and before `fade_in`/`fade_out`, follow `trim`/`split`/`roll`/`slide`/`transition`, and accept `patch` (`gain_db[0].value`), `shift_keys`, `scale_keys`, `scale_values` (with `props: ["gain_db"]`), and `loudness --emit-ops`.
+Clip `gain_db` takes a number in `-120..36` or the same keyframe list as `transform` (`at`, `value`, optional `ease` / `bezier` / first-key `audio_range`), so `audio-keys --range 0 -12 --tag-range` can duck a music clip directly. Keys live on clip-local project frames (independent of `speed`), interpolate in dB per 48 kHz sample after retiming and before `fade_in`/`fade_out`, follow `trim`/`split`/`roll`/`slide`/`transition`, and accept `patch` (`gain_db[0].value`), `shift_keys`, `scale_keys`, `scale_values` (with `props: ["gain_db"]`), and `loudness --emit-ops` (which shifts every key value and retains the original first-key `audio_range` tag). Each render, mux, or loudness window is capped at 64 varying `gain_db` spans and 300 envelope-seconds (57,600,000 bytes of 48 kHz mono `f32le`); constant spans use no envelope file.
 
 ## Pin a logo to a plane
 
