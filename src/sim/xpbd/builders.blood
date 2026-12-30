@@ -7,8 +7,30 @@ priv struct XpbdEdgeRec {
     priv a: u32
     priv b: u32
     priv opp: u32
+    priv lo: u32
+    priv hi: u32
     priv area: f32
     priv paired: bool
+    priv next: Option<u32>
+}
+
+@inline @overflow(wrap)
+priv fn is_grid_shear_edge(grid_stride: Option<u32>, lo: u32, hi: u32) -> bool {
+    let .Some(s) = grid_stride else { return false }
+    let d = hi - lo
+    // When `cols == 1` (`s == 2`), `i01 - i10 == 1` matches horizontal edges,
+    // so distinguish `(2*iz + 1, 2*iz + 2)` from `(2*iz, 2*iz + 1)` by parity of `lo`.
+    d == s + 1u32 || (d == s - 1u32 && (s > 2u32 || (lo & 1u32) == 1u32))
+}
+
+@inline @overflow(wrap)
+priv fn kuhn_edge_bit(diff: u64, vx: u64, plane: u64) -> u8 {
+    if diff < plane {
+        if diff == 1 { 1u8 } else if diff == vx { 2u8 } else { 4u8 }
+    } else {
+        let d = diff - plane
+        if d == 0 { 8u8 } else if d == 1 { 16u8 } else if d == vx { 32u8 } else { 64u8 }
+    }
 }
 
 /// Add a rectangular cloth sheet with alternating checkerboard (union-jack)
@@ -23,7 +45,12 @@ pub fn XpbdWorld.add_cloth_grid(mut w: XpbdWorld, spec: ClothGridSpec, mat: Clot
     let depth = std.num.max<f32>(spec.depth, 1.0e-4)
     let stride = cols + 1
     let rot = spec.rotation.normalized()
+    let nv = (rows + 1) * stride
     let mesh = Mesh3D {}
+    mesh.positions.reserve(nv)
+    mesh.normals.reserve(nv)
+    mesh.uvs.reserve(nv)
+    mesh.indices.reserve(rows * cols * 6)
     let up = rot.rotate(v3(0.0, 1.0, 0.0))
 
     for iz in 0..=rows {
@@ -37,7 +64,6 @@ pub fn XpbdWorld.add_cloth_grid(mut w: XpbdWorld, spec: ClothGridSpec, mat: Clot
         }
     }
 
-    let shear_edges = Set.new<u64>()
     for iz in 0..rows {
         for ix in 0..cols {
             let i00 = iz * stride + ix
@@ -47,18 +73,16 @@ pub fn XpbdWorld.add_cloth_grid(mut w: XpbdWorld, spec: ClothGridSpec, mat: Clot
             if (ix + iz) % 2 == 0 {
                 mesh.triangle(i00, i01, i11)
                 mesh.triangle(i00, i11, i10)
-                let _ = shear_edges.insert(xpbd_edge_key(i00.to_u32(), i11.to_u32()))
             } else {
                 mesh.triangle(i00, i01, i10)
                 mesh.triangle(i10, i01, i11)
-                let _ = shear_edges.insert(xpbd_edge_key(i10.to_u32(), i01.to_u32()))
             }
         }
     }
 
     let shear_c = 0.5 * std.num.max<f32>(mat.shear_compliance, 0.0)
     let grid_mat = ClothMaterial { shear_compliance: shear_c, ..mat }
-    w.build_cloth(mesh, grid_mat, spec.velocity, shear_edges)
+    w.build_cloth(mesh, grid_mat, spec.velocity, .Some(stride.to_u32()))
 }
 
 /// Add an arbitrary indexed triangle-mesh cloth body (world-space positions).
@@ -68,13 +92,14 @@ pub fn XpbdWorld.add_cloth_grid(mut w: XpbdWorld, spec: ClothGridSpec, mat: Clot
 /// non-degenerate), and one signed dihedral bend constraint per shared interior edge.
 pub fn XpbdWorld.add_cloth_mesh(mut w: XpbdWorld, mesh: Mesh3D, mat: ClothMaterial) -> XpbdBody {
     let first = w.dists.len()
-    let body = w.build_cloth(mesh, mat, v3(0.0, 0.0, 0.0), Set.new<u64>())
+    let body = w.build_cloth(mesh, mat, v3(0.0, 0.0, 0.0), .None)
     apply_uv_weave(mut w, mesh, mat, first, body.first_vertex)
     body
 }
 
+@overflow(wrap)
 priv fn XpbdWorld.build_cloth(mut w: XpbdWorld, mesh: Mesh3D, mat: ClothMaterial,
-                              vel: V3, shear_edges: Set<u64>) -> XpbdBody {
+                              vel: V3, grid_stride: Option<u32>) -> XpbdBody {
     let body_id = w.bodies.len().to_u32()
     let first_v = w.particles.len().to_u32()
     let nv = mesh.positions.len()
@@ -108,6 +133,11 @@ priv fn XpbdWorld.build_cloth(mut w: XpbdWorld, mesh: Mesh3D, mat: ClothMaterial
         }
     }
 
+    let est_e = n_tri + n_tri / 2 + 4
+    w.particles.reserve(nv)
+    w.tris.reserve(n_tri)
+    w.dists.reserve(est_e)
+    w.bends.reserve(est_e)
     for i in 0..nv {
         let p = if vector_finite(mesh.positions[i]) { mesh.positions[i] } else { v3(0.0, 0.0, 0.0) }
         let uv = if i < mesh.uvs.len() { mesh.uvs[i] } else { UV3D { u: 0.0, v: 0.0 } }
@@ -119,13 +149,17 @@ priv fn XpbdWorld.build_cloth(mut w: XpbdWorld, mesh: Mesh3D, mat: ClothMaterial
         })
     }
 
-    let edge_map = Map.new<u64, u32>()
-    let edge_recs: Vec<XpbdEdgeRec> = []
-    let shear_dists: Vec<XpbdDist> = []
+    // Intrusive edge table bucketed by `min(lu, lv)`, spilling chains past
+    // `EDGE_CHAIN_CAP` into a lazy `(lo, hi)` hash table to stay O(1) on fan hubs.
+    let head: Vec<Option<u32>> = Vec.filled(nv, .None)
+    let spill: Vec<Option<u32>> = []
+    let edge_recs: Vec<XpbdEdgeRec> = Vec.with_capacity(est_e)
+    let shear_dists: Vec<XpbdDist> = Vec.with_capacity(if grid_stride is .Some(_) { n_tri / 2 } else { 0 })
+    let m_idx = mesh.indices.view_of()
     for ti in 0..n_tri {
-        let la = mesh.indices[ti * 3]
-        let lb = mesh.indices[ti * 3 + 1]
-        let lc = mesh.indices[ti * 3 + 2]
+        let la = m_idx[ti * 3]
+        let lb = m_idx[ti * 3 + 1]
+        let lc = m_idx[ti * 3 + 2]
         if la.to_u64() >= nv || lb.to_u64() >= nv || lc.to_u64() >= nv { continue }
         if la == lb || lb == lc || lc == la { continue }
         let ga = first_v + la
@@ -145,13 +179,35 @@ priv fn XpbdWorld.build_cloth(mut w: XpbdWorld, mesh: Mesh3D, mat: ClothMaterial
         ]
         for ei in 0..3 {
             let (eu, ev, eopp, lu, lv) = edges[ei]
-            let key = xpbd_edge_key(eu, ev)
-            match edge_map.lookup(key) {
+            let (lo, hi) = if lu < lv { (lu, lv) } else { (lv, lu) }
+            let lou = lo.to_u64()
+            let cur = head[lou]
+            let steps = 0u32
+            let found: Option<u32> = .None
+            while cur is .Some(ri) {
+                let r = edge_recs[ri.to_u64()]
+                if r.hi == hi { found = .Some(ri); break }
+                cur = r.next
+                steps += 1u32
+            }
+            let spilled = found is .None && steps >= EDGE_CHAIN_CAP
+            let slot = 0u64
+            if spilled {
+                if spill.is_empty() { spill = Vec.filled(edge_bucket_cap(n_tri * 2 + 4), .None) }
+                let h = (lou * 0x9e37_79b1u64) ^ (hi.to_u64() * 0x85eb_ca77u64)
+                slot = (h ^ (h >> 16u64)) & (spill.len() - 1)
+                let sc = spill[slot]
+                while sc is .Some(ri) {
+                    let r = edge_recs[ri.to_u64()]
+                    if r.lo == lo && r.hi == hi { found = .Some(ri); break }
+                    sc = r.next
+                }
+            }
+            match found {
                 .None => {
                     let rest = w.particles[eu.to_u64()].pos.distance(w.particles[ev.to_u64()].pos)
                     if rest > 1.0e-7 && std.f32.is_finite(rest) {
-                        let lkey = xpbd_edge_key(lu, lv)
-                        let is_shear = shear_edges.contains(lkey)
+                        let is_shear = is_grid_shear_edge(grid_stride, lo, hi)
                         let comp = if is_shear { shear_c } else { stretch_c }
                         let damp = if is_shear { shear_d } else { stretch_d }
                         let rec = XpbdDist {
@@ -163,8 +219,9 @@ priv fn XpbdWorld.build_cloth(mut w: XpbdWorld, mesh: Mesh3D, mat: ClothMaterial
                         if is_shear { shear_dists.push(rec) } else { w.dists.push(rec) }
                     }
                     let idx = edge_recs.len().to_u32()
-                    edge_recs.push(XpbdEdgeRec { a: eu, b: ev, opp: eopp, area, paired: false })
-                    edge_map.insert(key, idx)
+                    let prev = if spilled { spill[slot] } else { head[lou] }
+                    edge_recs.push(XpbdEdgeRec { a: eu, b: ev, opp: eopp, lo, hi, area, paired: false, next: prev })
+                    if spilled { spill[slot] = .Some(idx) } else { head[lou] = .Some(idx) }
                 }
                 .Some(idx) => {
                     let ri = idx.to_u64()
@@ -223,6 +280,7 @@ pub fn XpbdWorld.add_softbody_box(mut w: XpbdWorld, spec: SoftbodyBoxSpec, mat: 
     let surf_r = std.num.max<f32>(mat.thickness * 0.5, 0.0)
     let friction = std.num.max<f32>(mat.friction, 0.0)
     let density = std.num.max<f32>(mat.density, 1.0)
+    w.particles.reserve(nv)
 
     for iz in 0..vz {
         let fz = iz.to_f32() / nz.to_f32()
@@ -243,8 +301,14 @@ pub fn XpbdWorld.add_softbody_box(mut w: XpbdWorld, spec: SoftbodyBoxSpec, mat: 
         }
     }
 
+    let plane = vx * vy
+    let nc = nx * ny * nz
+    w.tets.reserve(nc * 6)
+    w.dists.reserve(nv * 7)
+    w.tris.reserve(4 * (nx * ny + nx * nz + ny * nz))
     let masses = Vec.filled<f32>(nv, 0.0)
-    let seen_edges = Set.new<u64>()
+    // Every Kuhn-tet edge has one of 7 strictly distinct positive offsets from `min(ea, eb)`.
+    let seen_bits = Vec.filled<u8>(nv, 0u8)
     let is_plastic = softbody_plastic_enabled(mat)
     let edge_slots = Map.new<u64, u32>()
     let edge_c = std.num.max<f32>(mat.edge_compliance, 0.0)
@@ -285,8 +349,11 @@ pub fn XpbdWorld.add_softbody_box(mut w: XpbdWorld, spec: SoftbodyBoxSpec, mat: 
                     ]
                     for pi in 0..6 {
                         let (ea, eb) = pairs[pi]
-                        let key = xpbd_edge_key(ea, eb)
-                        if !seen_edges.insert(key) { continue }
+                        let (lo_g, hi_g) = if ea < eb { (ea, eb) } else { (eb, ea) }
+                        let lo = (lo_g - first_v).to_u64()
+                        let bit = kuhn_edge_bit((hi_g - lo_g).to_u64(), vx, plane)
+                        if (seen_bits[lo] & bit) != 0u8 { continue }
+                        seen_bits[lo] = seen_bits[lo] | bit
                         let rest = w.particles[ea.to_u64()].pos.distance(w.particles[eb.to_u64()].pos)
                         if !(rest > 1.0e-7) { continue }
                         let dist_idx = w.dists.len().to_u32()
@@ -294,7 +361,7 @@ pub fn XpbdWorld.add_softbody_box(mut w: XpbdWorld, spec: SoftbodyBoxSpec, mat: 
                             a: ea, b: eb, rest_len: rest,
                             compliance: edge_c, damping: 0.0, tear_strain: 0.0, active: true,
                         })
-                        if is_plastic { edge_slots.insert(key, dist_idx) }
+                        if is_plastic { edge_slots.insert(xpbd_edge_key(ea, eb), dist_idx) }
                     }
                     if is_plastic && w.tets.len() > tet_before {
                         record_plastic_tet(mut w, tet_before.to_u32(), mat, edge_slots)
@@ -503,4 +570,24 @@ pub fn XpbdWorld.add_rod(mut w: XpbdWorld, points: [V3], mat: RodMaterial) -> Xp
     })
     w.topo_dirty = true
     XpbdBody { id: body_id, first_vertex: first_v, vertex_count: n.to_u32() }
+}
+
+test "bloodshot.xpbd.builders: cols=1 shear parity, fan-hub edge spill, and 1x1x1 Kuhn bitmask" {
+    let mat = ClothMaterial { stretch_compliance: 1.0e-5, shear_compliance: 4.0e-4 }
+    let wg = XpbdWorld.new(XpbdConfig {})
+    let _ = wg.add_cloth_grid(ClothGridSpec { cols: 1u32, rows: 4u32 }, mat)
+    // 1x4 grid: 5 horizontal + 8 vertical = 13 structural edges, then 4 alternating shear diagonals.
+    assert(wg.dists.len() == 17)
+    for i in 0..13 { assert(wg.dists[i].compliance == 1.0e-5) }
+    for i in 13..17 { assert(wg.dists[i].compliance == 2.0e-4) }
+
+    // 32-segment disc spills hub vertex 0 past EDGE_CHAIN_CAP while sharing all 32 radial hinges.
+    let wf = XpbdWorld.new(XpbdConfig {})
+    let _ = wf.add_cloth_mesh(Mesh3D.disc(1.0, 32), mat)
+    assert(wf.dists.len() == 64 && wf.bends.len() == 32)
+
+    // 1x1x1 softbody box (vx = vy = vz = 2): 6 Kuhn tets, 12 + 6 + 1 = 19 unique edges.
+    let ws = XpbdWorld.new(XpbdConfig {})
+    let _ = ws.add_softbody_box(SoftbodyBoxSpec { nx: 1u32, ny: 1u32, nz: 1u32 }, SoftbodyMaterial {})
+    assert(ws.tets.len() == 6 && ws.dists.len() == 19)
 }
