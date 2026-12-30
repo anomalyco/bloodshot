@@ -361,3 +361,111 @@ test "bloodshot.cli: --render refuses bad extension, preset mismatch, and opaque
         assert !std.sys.Fs.exists(enc_out)?
     }
 }
+
+priv fn generate_short_audio_movie(path: str, live: bool) needs { std.sys.Process } fails { std.sys.IoError } {
+    let gen = std.sys.command("ffmpeg")
+    let args: Vec<str> = [
+        "-nostdin", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=10:d=3",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.25",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k",
+    ]
+    if live {
+        args.push("-live")
+        args.push("1")
+    }
+    args.push(path.clone())
+    gen.args = args
+    gen.stdout = std.sys.Stream.Null {}
+    gen.stderr = std.sys.Stream.Capture {}
+    let ran = std.sys.Process.run_status(gen)?
+    assert ran.status is std.sys.Exit.Code { code: 0u8 }
+}
+
+test "bloodshot.encode: --audio-copy rejects past-end offset on MKV/MP4/MOV with longer video" {
+    assert parse_probe_duration_ns("00:00:00.271000000") is .Some(271_000_000u64)
+    assert parse_probe_duration_ns("01:02:03.5") is .Some(3_723_500_000_000u64)
+    assert parse_probe_duration_ns("00:99:00") is .None
+    let mkv_tagged = parse_media_probe_output(
+        "[STREAM]\ncodec_type=audio\ncodec_name=aac\nduration=N/A\nTAG:DURATION=00:00:00.271000000\n[/STREAM]\n[FORMAT]\nnb_streams=2\nduration=3.000000\n[/FORMAT]\n",
+    )
+    assert mkv_tagged.duration_ns is .Some(271_000_000u64)
+    let mkv_untagged = parse_media_probe_output(
+        "[STREAM]\ncodec_type=audio\ncodec_name=aac\nduration=N/A\n[/STREAM]\n[FORMAT]\nnb_streams=2\nduration=3.000000\n[/FORMAT]\n",
+    )
+    assert mkv_untagged.duration_ns is .None
+    let mka_single = parse_media_probe_output(
+        "[STREAM]\ncodec_type=audio\ncodec_name=aac\nduration=N/A\n[/STREAM]\n[FORMAT]\nnb_streams=1\nduration=0.250000\n[/FORMAT]\n",
+    )
+    assert mka_single.duration_ns is .Some(250_000_000u64)
+    let mkv_lower = parse_media_probe_output(
+        "[STREAM]\ncodec_type=audio\nduration=N/A\nTAG:duration=00:00:00.250000000\n[/STREAM]\n[FORMAT]\nnb_streams=2\nduration=3.000000\n[/FORMAT]\n",
+    )
+    assert mkv_lower.duration_ns is .Some(250_000_000u64)
+    assert !framehash_has_audio_frame("#format: frame checksums\n#stream#, dts, pts, duration, size, hash\n")
+    assert !framehash_has_audio_frame("0, 0, 0, 0, 0, deadbeef\n")
+    assert framehash_has_audio_frame("#tb 0: 1/48000\n0, 0, 0, 816, 1632, deadbeef\n")
+
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("audio-copy-mkv-past")
+        let root = "target/audio-copy-mkv-past-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let src_mkv = "$root/src.mkv"
+        let src_live_mkv = "$root/live.mkv"
+        let src_mp4 = "$root/src.mp4"
+        let src_mov = "$root/src.mov"
+        generate_short_audio_movie(src_mkv, false)?
+        generate_short_audio_movie(src_live_mkv, true)?
+        generate_short_audio_movie(src_mp4, false)?
+        generate_short_audio_movie(src_mov, false)?
+
+        let sources: Vec<(str, str)> = [
+            (src_mkv.clone(), "$root/past_mkv.mp4"),
+            (src_live_mkv, "$root/past_live_mkv.mp4"),
+            (src_mp4, "$root/past_mp4.mp4"),
+            (src_mov, "$root/past_mov.mp4"),
+        ]
+        for i in 0..sources.len() {
+            let src = sources[i].0.clone()
+            let out = sources[i].1.clone()
+            let .Ok(req) = parse_request([
+                "--render", out.clone(), "--audio-copy", src,
+                "--from", "f10", "--to", "f20",
+                "--backend", "ffmpeg", "--no-verify", "--shutter-samples", "1",
+            ]) else { assert false; return }
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_scene_cli(build_audio_copy_scene(20), move req) == 1u8
+            let err_text = std.sys.Stdio.Capture.stderr_text() ?? ""
+            assert err_text.contains("--audio-copy") && err_text.contains("no audio remains")
+            assert !std.sys.Fs.exists(out)?
+            assert !std.sys.Fs.exists(audio_copy_stage_path(out, Format.Mp4H264, "video"))?
+            assert !std.sys.Fs.exists(audio_copy_stage_path(out, Format.Mp4H264, "mux"))?
+        }
+
+        // Valid no-skip and in-range (0.1 s) controls on the same MKV still decode audio.
+        let out_noskip = "$root/noskip.mp4"
+        let .Ok(req_noskip) = parse_request([
+            "--render", out_noskip.clone(), "--audio-copy", src_mkv.clone(),
+            "--backend", "ffmpeg", "--no-verify", "--shutter-samples", "1",
+        ]) else { assert false; return }
+        assert run_scene_cli(build_audio_copy_scene(10), move req_noskip) == 0u8
+        let (noskip_bytes, _) = decode_audio_pcm_hash(out_noskip, "$root/noskip.pcm")?
+        assert noskip_bytes > 0u64
+
+        let out_inrange = "$root/inrange.mp4"
+        let .Ok(req_inrange) = parse_request([
+            "--render", out_inrange.clone(), "--audio-copy", src_mkv,
+            "--from", "f1", "--to", "f11",
+            "--backend", "ffmpeg", "--no-verify", "--shutter-samples", "1",
+        ]) else { assert false; return }
+        assert run_scene_cli(build_audio_copy_scene(20), move req_inrange) == 0u8
+        let (inrange_bytes, _) = decode_audio_pcm_hash(out_inrange, "$root/inrange.pcm")?
+        assert inrange_bytes > 0u64
+    }
+}

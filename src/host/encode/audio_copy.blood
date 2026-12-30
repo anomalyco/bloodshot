@@ -43,17 +43,24 @@ priv struct MediaStreamProbe {
     priv packets: Option<u64>
 }
 
-/// Parses an `ffprobe` decimal-seconds duration into nanoseconds, ignoring `N/A` and invalid values.
+/// Parses an `ffprobe` decimal-seconds duration or Matroska `HH:MM:SS.frac` tag into nanoseconds,
+/// ignoring `N/A` and invalid values.
 priv fn parse_probe_duration_ns(raw: str) -> Option<u64> {
     let trimmed = raw.trim()
     if trimmed.is_empty() || trimmed == "N/A" { return .None }
-    let secs = std.num.parse_f64(trimmed) ?? -1.0
+    let secs = if trimmed.contains(":") {
+        let .Some(r) = parse_mkv_duration_tag(trimmed) else { return .None }
+        rat_to_f64(r)
+    } else {
+        std.num.parse_f64(trimmed) ?? -1.0
+    }
     if !(secs >= 0.0 && std.f64.is_finite(secs) && secs < 10_000_000_000.0) { return .None }
     .Some((secs * 1_000_000_000.0 + 0.5).to_u64())
 }
 
-/// Parses `ffprobe -of default` output for one selected stream, falling back to `format.duration`
-/// when a container (such as WebM/MKV) omits `stream.duration`.
+/// Parses `ffprobe -of default` output for one selected stream. Uses `stream.duration`, then
+/// `TAG:DURATION` (Matroska/WebM), and falls back to `format.duration` only when the container is
+/// not known to hold multiple streams (so a longer video track never masks a shorter audio track).
 priv fn parse_media_probe_output(text: str) -> MediaStreamProbe {
     let has_stream = false
     let in_stream = false
@@ -61,7 +68,9 @@ priv fn parse_media_probe_output(text: str) -> MediaStreamProbe {
     let codec_name: Option<str> = .None
     let sample_rate: Option<u64> = .None
     let stream_dur: Option<u64> = .None
+    let tag_dur: Option<u64> = .None
     let format_dur: Option<u64> = .None
+    let nb_streams: Option<u64> = .None
     let packets: Option<u64> = .None
     let lines = text.lines()
     for i in 0..lines.len() {
@@ -95,6 +104,10 @@ priv fn parse_media_probe_output(text: str) -> MediaStreamProbe {
             }
         } else if in_stream && ln.starts_with("duration=") {
             stream_dur = parse_probe_duration_ns(ln[9..ln.len()].clone())
+        } else if in_stream && ln.starts_with("TAG:DURATION=") {
+            tag_dur = parse_probe_duration_ns(ln[13..ln.len()].clone())
+        } else if in_stream && ln.starts_with("TAG:duration=") && tag_dur is .None {
+            tag_dur = parse_probe_duration_ns(ln[13..ln.len()].clone())
         } else if in_stream && ln.starts_with("nb_read_packets=") {
             let raw_pkts = ln[16..ln.len()].clone()
             packets = try { Option.Some(std.num.parse_u64(raw_pkts)?) } catch {
@@ -102,14 +115,27 @@ priv fn parse_media_probe_output(text: str) -> MediaStreamProbe {
             }
         } else if in_format && ln.starts_with("duration=") {
             format_dur = parse_probe_duration_ns(ln[9..ln.len()].clone())
+        } else if in_format && ln.starts_with("nb_streams=") {
+            let raw_nb = ln[11..ln.len()].trim()
+            nb_streams = try { Option.Some(std.num.parse_u64(raw_nb)?) } catch {
+                std.Overflow { .. } | std.Malformed { .. } => Option.None
+            }
         }
+    }
+    let allow_format_fallback = match nb_streams {
+        .Some(n) => n <= 1u64
+        .None => true
     }
     let duration_ns: Option<u64> = if stream_dur is .Some(sd) && sd > 0 {
         .Some(sd)
-    } else if format_dur is .Some(fd) && fd > 0 {
+    } else if tag_dur is .Some(td) && td > 0 {
+        .Some(td)
+    } else if allow_format_fallback && format_dur is .Some(fd) && fd > 0 {
         .Some(fd)
-    } else {
+    } else if stream_dur is .Some(_) {
         stream_dur
+    } else {
+        tag_dur
     }
     MediaStreamProbe { has_stream, codec_name, sample_rate, duration_ns, packets }
 }
@@ -125,10 +151,10 @@ priv fn probe_media_stream(
     if count_packets {
         args.push("-count_packets")
         args.push("-show_entries")
-        args.push("stream=codec_type,codec_name,sample_rate,duration,nb_read_packets:format=duration")
+        args.push("stream=codec_type,codec_name,sample_rate,duration,nb_read_packets:stream_tags=DURATION,duration:format=duration,nb_streams")
     } else {
         args.push("-show_entries")
-        args.push("stream=codec_type,codec_name,sample_rate,duration:format=duration")
+        args.push("stream=codec_type,codec_name,sample_rate,duration:stream_tags=DURATION,duration:format=duration,nb_streams")
     }
     args.push("-of"); args.push("default")
     args.push(path.clone())
@@ -192,6 +218,73 @@ priv fn verify_remuxed_video(
         if got < want {
             fail err(ErrorKind.Encode, "ffmpeg --audio-copy remux dropped video packets ($got of $want) for '$out_path'")
         }
+    }
+}
+
+/// Returns true if `ffmpeg -f framehash` output contains at least one non-comment row with a
+/// positive decoded byte size (`stream, dts, pts, duration, size, hash`).
+priv fn framehash_has_audio_frame(text: str) -> bool {
+    for line in text.lines() {
+        let row = line.trim()
+        if row.is_empty() || row.starts_with("#") { continue }
+        let parts = row.split(",")
+        if parts.len() >= 5 {
+            let size = try { std.num.parse_u64(parts[4].trim())? } catch {
+                std.Overflow { .. } | std.Malformed { .. } => 0u64
+            }
+            if size > 0 { return true }
+        }
+    }
+    false
+}
+
+/// Returns whether `ffmpeg` decodes at least one non-empty audio frame from `0:a:0` at or after
+/// `skip_ns`, stopping after the first frame via the ASCII `framehash` muxer. Fails closed on error.
+priv fn has_decodable_audio_frame(
+    path: str,
+    skip_ns: u64,
+) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    let args: Vec<str> = ["-nostdin", "-v", "error"]
+    if skip_ns > 0 {
+        args.push("-ss")
+        args.push(format_ns_sec(skip_ns))
+    }
+    args.push("-i")
+    args.push(path.clone())
+    args.push("-map")
+    args.push("0:a:0")
+    args.push("-frames:a")
+    args.push("1")
+    args.push("-f")
+    args.push("framehash")
+    args.push("-")
+    cmd.args = args
+    cmd.stdout = std.sys.Stream.Capture {}
+    cmd.stderr = std.sys.Stream.Capture {}
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) { return false }
+    framehash_has_audio_frame(ran.stdout)
+}
+
+/// Verifies that a skipped remux retains at least one decodable audio frame before publishing.
+/// Stream-copying past an audio stream's end (or inside AAC priming) can otherwise keep pre-offset
+/// packets that an MP4 edit list trims to zero decodable samples.
+priv fn verify_remuxed_audio(
+    mux_tmp: str,
+    audio_path: str,
+    out_path: str,
+    audio_skip_ns: u64,
+) needs { std.sys.Process } fails { Error } {
+    if audio_skip_ns == 0 { return }
+    if !has_decodable_audio_frame(mux_tmp, 0u64) {
+        let skip_s = format_ns_sec(audio_skip_ns)
+        fail err(
+            ErrorKind.Encode,
+            "--audio-copy: '$audio_path' produced no decodable audio at or after start offset ${skip_s}s for '$out_path' (no audio remains to copy)",
+        )
     }
 }
 
@@ -320,6 +413,13 @@ priv fn mux_audio_copy(
         }
         audio_sample_rate = ap.sample_rate
     }
+    if audio_skip_ns > 0 && !has_decodable_audio_frame(audio_path, audio_skip_ns) {
+        let skip_s = format_ns_sec(audio_skip_ns)
+        fail err(
+            ErrorKind.Encode,
+            "--audio-copy: '$audio_path' has no decodable audio at or after start offset ${skip_s}s (no audio remains to copy)",
+        )
+    }
     let video_dur_ns: Option<u64> = if video_probe is .Some(vp) { vp.duration_ns } else { .None }
     let audio_limit_ns = audio_copy_limit_ns(video_dur_ns, audio_dur_ns, audio_skip_ns)
     let is_pcm = match audio_codec {
@@ -343,6 +443,7 @@ priv fn mux_audio_copy(
         fail err(ErrorKind.Encode, "ffmpeg --audio-copy remux failed for '$out_path'$detail")
     }
     verify_remuxed_video(mux_tmp, out_path, video_probe)?
+    verify_remuxed_audio(mux_tmp, audio_path, out_path, audio_skip_ns)?
     if !is_pcm && audio_limit_ns is .Some(limit_ns) && limit_ns > 0 {
         warn_audio_copy_overhang(mux_tmp, limit_ns, audio_codec)
     }
