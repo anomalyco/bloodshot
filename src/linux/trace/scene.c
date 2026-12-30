@@ -524,17 +524,19 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     bool panel_light=kind==BS_DRAW_SOFTBOX || kind==BS_DRAW_STUDIO_LIGHT ||
                      kind==BS_DRAW_DIFFUSER || kind==BS_DRAW_SILK;
     if (panel_light && m->cone.y>0.f) o->mask&=~(uint32_t)Shadow;
-    Box local=node_box(w->bank->meshes[o->mesh].tree.nodes[0]);
-    boxes[j]=box_transform(local,o->open);
-    if (o->moves) {
-      if (m->close_origin.w==BS_MOTION_SRT) {
-        for (int k=1;k<BS_MOTION_SRT_KEYS;k++) {
-          Box kb=box_transform(local,srt_pose_key(o->open,o->close,(float)k/(float)(BS_MOTION_SRT_KEYS-1)));
-          boxes[j]=include(include(boxes[j],kb.min),kb.max);
+    if (o->mask) {
+      Box local=node_box(w->bank->meshes[o->mesh].tree.nodes[0]);
+      boxes[j]=box_transform(local,o->open);
+      if (o->moves) {
+        if (m->close_origin.w==BS_MOTION_SRT) {
+          for (int k=1;k<BS_MOTION_SRT_KEYS;k++) {
+            Box kb=box_transform(local,srt_pose_key(o->open,o->close,(float)k/(float)(BS_MOTION_SRT_KEYS-1)));
+            boxes[j]=include(include(boxes[j],kb.min),kb.max);
+          }
+        } else {
+          Box end=box_transform(local,o->close);
+          boxes[j]=include(include(boxes[j],end.min),end.max);
         }
-      } else {
-        Box end=box_transform(local,o->close);
-        boxes[j]=include(include(boxes[j],end.min),end.max);
       }
     }
     if (kind==BS_DRAW_REGOLITH && m->medium.w<=1) w->orbit=o;
@@ -603,7 +605,24 @@ const char *pt_world(World *w,Scene *s,const float *c) {
       boxes[j]=box_transform(node_box(o->canopy->tree.nodes[0]),o->open);
     }
   }
-  if (!pt_build(&w->tree,boxes,count)) goto oom;
+  // Omit mask==0 handles (field lights, fog, mist, plumes, inactive or analytic
+  // null-medium boxes) so non-intersectable draws never enter the instance TLAS.
+  uint32_t active=0;
+  for (uint32_t j=0;j<count;j++) if (w->objects[j].mask) active++;
+  if (active==count) {
+    if (!pt_build(&w->tree,boxes,count)) goto oom;
+  } else if (active) {
+    uint32_t *ids=malloc((size_t)active*sizeof *ids);
+    if (!ids) goto oom;
+    for (uint32_t j=0,k=0;j<count;j++) if (w->objects[j].mask) {
+      boxes[k]=boxes[j];
+      ids[k++]=j;
+    }
+    bool ok=pt_build(&w->tree,boxes,active);
+    if (ok) for (uint32_t k=0;k<active;k++) w->tree.order[k]=ids[w->tree.order[k]];
+    free(ids);
+    if (!ok) goto oom;
+  }
   free(boxes);
   if (total>0 && !w->stellar && w->light_count>1) {
     unsigned sun=w->light_count,n_sun=0;

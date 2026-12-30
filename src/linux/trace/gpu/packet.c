@@ -170,7 +170,8 @@ const char *pt_layout(const Exposure *e,Layout *p) {
     p->vertices=sat_add_sz(p->vertices,2ull*(m->span.count&CountMask));
   }
   p->nodes=sat_add_sz(p->nodes,w->tree.used);
-  p->words=aligned(sat_add_sz(p->words,(uint64_t)w->count+((uint64_t)w->tree.used+1ull)/2));
+  uint64_t tlas_words=w->tree.used ? (uint64_t)w->count+((uint64_t)w->tree.used+1ull)/2 : 0ull;
+  p->words=aligned(sat_add_sz(p->words,tlas_words));
   const Maps *m=w->maps;
   p->sky=sat_add_sz(0,2ull*m->used);
   for (unsigned j=0;j<2*m->used;j++) {
@@ -231,7 +232,7 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
                              DrawPacket *draws,Batch *batch) {
   const Bank *bank=w->bank;
   size_t meshes=bank->ns/4;
-  size_t nodes=p->nodes*sizeof(Node),words=p->words*4,vertices=p->vertices*32;
+  size_t nodes=(p->nodes ? p->nodes : 1)*sizeof(Node),words=p->words*4,vertices=p->vertices*32;
   // Three residency states: exact bank, identical prefix (including
   // indices and mesh ranges) with new pose, or full replacement. The
   // prefix stamp is the version at its last change. The device may have
@@ -262,9 +263,10 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
     s.base=b->roots[first];
     s.offset=b->pose_word;
   }
-  s.nodes=malloc((p->nodes-s.base)*sizeof(Node));
-  s.words=calloc(p->words-s.offset,4);
-  if (!s.nodes || !s.words) {
+  size_t need_nodes=p->nodes-s.base,need_words=p->words-s.offset;
+  s.nodes=need_nodes ? malloc(need_nodes*sizeof(Node)) : NULL;
+  s.words=need_words ? calloc(need_words,4) : NULL;
+  if ((need_nodes && !s.nodes) || (need_words && !s.words)) {
     free(s.nodes);
     free(s.words);
     return "cannot pack Scene3D hierarchy";
@@ -304,11 +306,15 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
     pt_write(g,&b->vertices,next*32,mesh->posed,count*32);
     next+=count;
   }
-  batch->top=s.base+s.nn;
-  append(&s,&w->tree,bank,NULL);
-  pt_write(g,&b->nodes,s.base*sizeof(Node),s.nodes,s.nn*sizeof(Node));
+  if (w->tree.used) {
+    batch->top=s.base+s.nn;
+    append(&s,&w->tree,bank,NULL);
+  } else {
+    batch->top=UINT32_MAX;
+  }
+  if (s.nn) pt_write(g,&b->nodes,s.base*sizeof(Node),s.nodes,s.nn*sizeof(Node));
   free(s.nodes);
-  pt_write(g,&b->indices,s.offset*4,s.words,aligned(s.nw)*4);
+  if (s.nw) pt_write(g,&b->indices,s.offset*4,s.words,aligned(s.nw)*4);
   free(s.words);
   b->bank_version=bank->version;
   return NULL;
