@@ -206,35 +206,59 @@ priv struct SwapSpec {
     priv label: str
 }
 
-/// Swap `spec.staged` into `spec.dst`, moving any prior non-directory entry to `spec.backup`
-/// (inside a same-filesystem staging directory) so `rollback_bundle` can restore it on failure.
-priv fn swap_file_with_backup(spec: SwapSpec, mut rb: BundleRollback) -> Option<str> needs { std.sys.Fs } {
+/// Back up an existing regular file at `spec.dst` to `spec.backup` without moving `spec.dst`.
+/// Prefers a same-filesystem hard link (atomic, zero-copy, preserves exact inode and mode) and
+/// falls back to copying with mode restoration when hard links are unsupported.
+priv fn backup_existing_file(spec: SwapSpec, mode: u16) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let linked = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(spec.dst), std.path.OsPath.from_str(spec.backup))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if linked { return true }
+    let copied = try { let _ = std.sys.Fs.copy_file(spec.dst, spec.backup)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !copied { return false }
+    if apply_staged_regular_mode(spec.backup, mode & MODE_ALLOWED_MASK).is_some() {
+        let _ = try { std.sys.Fs.remove(spec.backup)?; true } catch { std.sys.IoError { .. } => false }
+        return false
+    }
+    true
+}
+
+/// Atomically replace `spec.dst` with `spec.staged` in a single `rename`, first backing up any
+/// existing regular file to `spec.backup` so `spec.dst` is never absent across a crash and
+/// `rollback_bundle` can restore it on a later failure.
+priv fn swap_file_with_backup(spec: SwapSpec, mut rb: BundleRollback) -> Option<str>
+    needs { std.sys.Fs, std.os.Libc } {
     let had_old = false
-    let is_dir = try {
-        let kind = std.sys.Fs.lstat(spec.dst)?.kind
+    let old_mode: u16 = 0u16
+    let is_regular = try {
+        let st = std.sys.Fs.lstat(spec.dst)?
         had_old = true
-        kind == std.sys.FileKind.Dir
+        old_mode = st.mode
+        st.kind == std.sys.FileKind.File
     } catch {
         std.sys.IoError { kind, .. } => {
             if kind is std.sys.IoKind.NotFound {
-                false
+                true
             } else {
                 return .Some("failed to inspect existing ${spec.label}")
             }
         }
     }
-    if is_dir {
-        return .Some("refusing directory at ${spec.label} destination")
+    if !is_regular {
+        return .Some("refusing non-regular file at ${spec.label} destination")
     }
-    if had_old {
-        try { std.sys.Fs.rename(spec.dst, spec.backup)? } catch {
-            std.sys.IoError { .. } => return .Some("failed to back up ${spec.label}")
-        }
+    if had_old && !backup_existing_file(spec, old_mode) {
+        return .Some("failed to back up ${spec.label}")
     }
     try { std.sys.Fs.rename(spec.staged, spec.dst)? } catch {
         std.sys.IoError { .. } => {
             if had_old {
-                let _ = try { std.sys.Fs.rename(spec.backup, spec.dst)?; true } catch {
+                let _ = try { std.sys.Fs.remove(spec.backup)?; true } catch {
                     std.sys.IoError { .. } => false
                 }
             }
@@ -246,28 +270,39 @@ priv fn swap_file_with_backup(spec: SwapSpec, mut rb: BundleRollback) -> Option<
     .None
 }
 
-/// Restore swapped files in reverse order, remove newly-added files, and drop backup dirs.
-priv fn rollback_bundle(rb: BundleRollback) needs { std.sys.Fs } {
+/// Restore swapped files in reverse order and remove newly-added files. Removes backup
+/// directories only when every restore succeeds; otherwise preserves them and returns an error
+/// naming the failed destinations and preserved backup directory paths.
+priv fn rollback_bundle(rb: BundleRollback) -> Option<str> needs { std.sys.Fs } {
+    let failed: Vec<str> = []
     let i = rb.entries.len()
     while i > 0 {
         i -= 1
         let entry = rb.entries[i]
-        match entry.backup {
-            .Some(bak) => {
-                let _ = try { std.sys.Fs.rename(bak, entry.dst)?; true } catch {
-                    std.sys.IoError { .. } => false
-                }
+        let ok = match entry.backup {
+            .Some(bak) => try { std.sys.Fs.rename(bak, entry.dst)?; true } catch {
+                std.sys.IoError { .. } => false
             }
-            .None => {
-                let _ = try { std.sys.Fs.remove(entry.dst)?; true } catch {
-                    std.sys.IoError { .. } => false
-                }
+            .None => try { std.sys.Fs.remove(entry.dst)?; true } catch {
+                std.sys.IoError { kind, .. } => kind is std.sys.IoKind.NotFound
             }
         }
+        if !ok {
+            failed.push(entry.dst.clone())
+        }
+    }
+    if !failed.is_empty() {
+        let targets = std.text.join(failed, ", ")
+        if rb.backup_dirs.is_empty() {
+            return .Some("rollback failed for $targets")
+        }
+        let dirs = std.text.join(rb.backup_dirs, ", ")
+        return .Some("rollback failed for $targets; backups preserved in $dirs")
     }
     for dir in rb.backup_dirs {
         remove_tree_quiet(dir)
     }
+    .None
 }
 
 /// Drop staged backup directories once the binary rename has succeeded.
@@ -278,8 +313,10 @@ priv fn commit_bundle(rb: BundleRollback) needs { std.sys.Fs } {
 }
 
 priv fn abort_bundle(rb: BundleRollback, reason: str) -> BundleInstall needs { std.sys.Fs } {
-    rollback_bundle(rb)
-    .Failed { reason: reason.clone() }
+    match rollback_bundle(rb) {
+        .Some(rb_err) => .Failed { reason: "$reason ($rb_err)" }
+        .None => .Failed { reason: reason.clone() }
+    }
 }
 
 /// Validate and atomically install extracted `lib/*.so*` files and `FFmpeg-LICENSE.txt`
@@ -452,7 +489,7 @@ test "bloodshot.cli: install_linux_bundle refreshes lib/ and FFmpeg-LICENSE.txt 
         let .Ok { rollback: rb_fail } = install_linux_bundle(src_root, custom, support, plan) else {
             assert false; return ()
         }
-        rollback_bundle(rb_fail)
+        assert rollback_bundle(rb_fail).is_none()
         assert std.sys.Fs.read_text(std.path.join(custom_lib, "libavutil.so.60"))? == "avutil-v1"
         assert !std.sys.Fs.exists(std.path.join(custom_lib, "libswscale.so.9"))?
         let .Ok { rollback: rb2 } = install_linux_bundle(src_root, custom, support, plan) else {
@@ -498,8 +535,9 @@ test "bloodshot.cli: install_linux_bundle refreshes lib/ and FFmpeg-LICENSE.txt 
     }
 }
 
-test "bloodshot.cli: swap_file_with_backup rolls back replaced and added files and commits cleanly" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+test "bloodshot.cli: swap_file_with_backup swaps atomically, rolls back, and keeps backups on restore failure" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         std.sys.Fs.make_dir_all("target")?
         let root = std.sys.Fs.resolve("target")?
         let .Some(dir) = make_temp_dir(root, ".bloodshot-rollback-test") else { assert false; return () }
@@ -510,8 +548,12 @@ test "bloodshot.cli: swap_file_with_backup rolls back replaced and added files a
         let existing = std.path.join(dst_dir, "liba.so.1")
         let added = std.path.join(dst_dir, "libb.so.1")
         let blocked = std.path.join(dst_dir, "libc.so.1")
+        let linked = std.path.join(dst_dir, "libd.so.1")
         std.sys.Fs.write_atomic(existing, "a-v1")?
+        assert apply_staged_mode(existing, EXE_MODE).is_none()
+        let orig_id = std.sys.Fs.lstat(existing)?.file_id()
         std.sys.Fs.make_dir_all(blocked)?
+        std.sys.Fs.symlink(existing, linked)?
 
         let .Some(stage) = make_temp_dir(dst_dir, ".bloodshot-update") else { assert false; return () }
         let rb = empty_bundle_rollback()
@@ -519,28 +561,46 @@ test "bloodshot.cli: swap_file_with_backup rolls back replaced and added files a
         let sa = std.path.join(stage, "liba.so.1")
         let sb = std.path.join(stage, "libb.so.1")
         let sc = std.path.join(stage, "libc.so.1")
+        let sd = std.path.join(stage, "libd.so.1")
         std.sys.Fs.write_atomic(sa, "a-v2")?
         std.sys.Fs.write_atomic(sb, "b-v2")?
         std.sys.Fs.write_atomic(sc, "c-v2")?
+        std.sys.Fs.write_atomic(sd, "d-v2")?
 
+        let bak_a = std.path.join(stage, "liba.so.1.bak")
         assert swap_file_with_backup(SwapSpec {
-            staged: sa, dst: existing.clone(), backup: std.path.join(stage, "liba.so.1.bak"), label: "liba",
+            staged: sa, dst: existing.clone(), backup: bak_a.clone(), label: "liba",
         }, mut rb).is_none()
+        assert std.sys.Fs.read_text(existing)? == "a-v2"
+        assert std.sys.Fs.read_text(bak_a)? == "a-v1"
+        assert std.sys.Fs.lstat(bak_a)?.file_id() == orig_id
+        let v2_id = std.sys.Fs.lstat(existing)?.file_id()
+
         assert swap_file_with_backup(SwapSpec {
             staged: sb, dst: added.clone(), backup: std.path.join(stage, "libb.so.1.bak"), label: "libb",
         }, mut rb).is_none()
-        // Directory at destination fails without touching it; missing staged file restores prior file.
+        // Directory or symlink at destination fails without touching it.
         assert swap_file_with_backup(SwapSpec {
             staged: sc, dst: blocked.clone(), backup: std.path.join(stage, "libc.so.1.bak"), label: "libc",
         }, mut rb).is_some()
         assert swap_file_with_backup(SwapSpec {
+            staged: sd, dst: linked.clone(), backup: std.path.join(stage, "libd.so.1.bak"), label: "libd",
+        }, mut rb).is_some()
+        assert std.sys.Fs.lstat(linked)?.kind != std.sys.FileKind.File
+        // Missing staged file leaves the live file and inode untouched and drops the unused backup.
+        let bak_unused = std.path.join(stage, "liba2.bak")
+        assert swap_file_with_backup(SwapSpec {
             staged: std.path.join(stage, "missing.so"), dst: existing.clone(),
-            backup: std.path.join(stage, "liba2.bak"), label: "liba",
+            backup: bak_unused.clone(), label: "liba",
         }, mut rb).is_some()
         assert std.sys.Fs.read_text(existing)? == "a-v2"
+        assert std.sys.Fs.lstat(existing)?.file_id() == v2_id
+        assert !std.sys.Fs.exists(bak_unused)?
 
-        rollback_bundle(rb)
+        assert rollback_bundle(rb).is_none()
         assert std.sys.Fs.read_text(existing)? == "a-v1"
+        assert std.sys.Fs.lstat(existing)?.file_id() == orig_id
+        assert (std.sys.Fs.lstat(existing)?.mode & MODE_PERM_MASK) == EXE_MODE
         assert !std.sys.Fs.exists(added)?
         assert std.sys.Fs.lstat(blocked)?.kind == std.sys.FileKind.Dir
         assert !std.sys.Fs.exists(stage)?
@@ -557,5 +617,26 @@ test "bloodshot.cli: swap_file_with_backup rolls back replaced and added files a
         commit_bundle(rb2)
         assert std.sys.Fs.read_text(existing)? == "a-v3"
         assert !std.sys.Fs.exists(stage2)?
+
+        // Failed rollback restore preserves the backup file and folder and reports its path.
+        let .Some(stage3) = make_temp_dir(dst_dir, ".bloodshot-update") else { assert false; return () }
+        let rb3 = empty_bundle_rollback()
+        rb3.backup_dirs.push(stage3.clone())
+        let sa3 = std.path.join(stage3, "liba.so.1")
+        let bak3 = std.path.join(stage3, "liba.so.1.bak")
+        std.sys.Fs.write_atomic(sa3, "a-v4")?
+        assert swap_file_with_backup(SwapSpec {
+            staged: sa3, dst: existing.clone(), backup: bak3.clone(), label: "liba",
+        }, mut rb3).is_none()
+        std.sys.Fs.remove(existing)?
+        std.sys.Fs.make_dir_all(existing)?
+        std.sys.Fs.write_atomic(std.path.join(existing, "keep"), "x")?
+        let .Failed { reason } = abort_bundle(rb3, "binary swap failed") else {
+            assert false; return ()
+        }
+        assert reason.contains("binary swap failed")
+        assert reason.contains(existing) && reason.contains(stage3)
+        assert std.sys.Fs.exists(stage3)?
+        assert std.sys.Fs.read_text(bak3)? == "a-v3"
     }
 }
