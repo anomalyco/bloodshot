@@ -12,13 +12,6 @@
 
 #pragma GCC visibility push(hidden)
 
-typedef struct PtMediums {
-  BsMedium3D *recs;
-  uint32_t count;
-  bool active, lit, bound;
-  uint64_t version;
-} PtMediums;
-
 static _Thread_local PtMediums *pending_med;
 static _Thread_local bool pending_set;
 static _Thread_local Scene *last_prepared;
@@ -335,11 +328,6 @@ const char *pt_mediums_stage(const uint32_t *mediums, uint64_t nmed) {
 
 uint64_t pt_mediums_version(const PtMediums *m) {
   return m ? m->version : 0ull;
-}
-
-const BsMedium3D *pt_mediums_recs(const PtMediums *m, uint32_t *count) {
-  if (count) *count = m ? m->count : 0u;
-  return m ? m->recs : NULL;
 }
 
 const BsMedium3D *pt_medium_of_obj(const World *w, const Object *o) {

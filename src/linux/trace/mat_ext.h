@@ -290,12 +290,12 @@ static inline V4 pt_rock_noise(V q) {
   V a = __builtin_elementwise_floor(q), f = q - a;
   V u = f * f * (3.f - 2.f * f), du = 6.f * f * (1.f - f);
   uint32_t k = (uint32_t)(int)a.x + 379u * (uint32_t)(int)a.y + 104729u * (uint32_t)(int)a.z;
-  V4 near = {pt_plasma_hash(k), pt_plasma_hash(k + 1u),
-             pt_plasma_hash(k + 379u), pt_plasma_hash(k + 380u)};
+  V4 z0 = {pt_plasma_hash(k), pt_plasma_hash(k + 1u),
+           pt_plasma_hash(k + 379u), pt_plasma_hash(k + 380u)};
   k += 104729u;
-  V4 far = {pt_plasma_hash(k), pt_plasma_hash(k + 1u),
-            pt_plasma_hash(k + 379u), pt_plasma_hash(k + 380u)};
-  V4 z = far - near, v = near + u.z * z;
+  V4 z1 = {pt_plasma_hash(k), pt_plasma_hash(k + 1u),
+           pt_plasma_hash(k + 379u), pt_plasma_hash(k + 380u)};
+  V4 z = z1 - z0, v = z0 + u.z * z;
   V2 row = v.xz + u.x * (v.yw - v.xz);
   V2 dz = z.xz + u.x * (z.yw - z.xz);
   return (V4){du.x * lerp(v.y - v.x, v.w - v.z, u.y),
@@ -309,12 +309,12 @@ static inline float pt_plasma_noise(V p) {
   V a = __builtin_elementwise_floor(p), f = p - a;
   f = f * f * (3.f - 2.f * f);
   uint32_t k = (uint32_t)(int)a.x + 379u * (uint32_t)(int)a.y + 104729u * (uint32_t)(int)a.z;
-  V4 near = {pt_plasma_hash(k), pt_plasma_hash(k + 1u),
-             pt_plasma_hash(k + 379u), pt_plasma_hash(k + 380u)};
+  V4 z0 = {pt_plasma_hash(k), pt_plasma_hash(k + 1u),
+           pt_plasma_hash(k + 379u), pt_plasma_hash(k + 380u)};
   k += 104729u;
-  V4 far = {pt_plasma_hash(k), pt_plasma_hash(k + 1u),
-            pt_plasma_hash(k + 379u), pt_plasma_hash(k + 380u)};
-  V4 v = near + f.z * (far - near);
+  V4 z1 = {pt_plasma_hash(k), pt_plasma_hash(k + 1u),
+           pt_plasma_hash(k + 379u), pt_plasma_hash(k + 380u)};
+  V4 v = z0 + f.z * (z1 - z0);
   V2 u = v.xz + f.x * (v.yw - v.xz);
   return lerp(u.x, u.y, f.y);
 }

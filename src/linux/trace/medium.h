@@ -4,6 +4,18 @@
 #pragma once
 #include "mat_ext.h"
 
+typedef struct PtMediums {
+  BsMedium3D *recs;
+  uint32_t count;
+  bool active, lit, bound;
+  uint64_t version;
+} PtMediums;
+
+static inline const BsMedium3D *pt_mediums_recs(const PtMediums *m, uint32_t *count) {
+  if (count) *count = m ? m->count : 0u;
+  return m ? m->recs : NULL;
+}
+
 typedef struct PtNullVol {
   V bmin, bmax;
   uint32_t inst, prio;
@@ -29,7 +41,6 @@ typedef struct {
 } PtMedPath;
 
 #pragma GCC visibility push(hidden)
-const BsMedium3D *pt_mediums_recs(const struct PtMediums *m, uint32_t *count);
 const BsMedium3D *pt_medium_of_obj(const World *w, const Object *o);
 float pt_medium_skin_frost(const World *w, const Object *o, V pos, V geo, float time);
 PtMediumStack pt_init_null_media(const World *w, V origin, uint32_t mask, float time);
