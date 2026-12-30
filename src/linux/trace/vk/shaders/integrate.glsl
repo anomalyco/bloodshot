@@ -55,7 +55,7 @@ bool glint(Ray ray,uint mask,float width,float pitch,out vec3 color) {
 }
 
 bool autoClearShadow() {
-    return cam.quality.z>0. && cam.history.y==0. && cam.limits.x>0. &&
+    return !hasDispersion && cam.quality.z>0. && cam.history.y==0. && cam.limits.x>0. &&
            cam.reuse.z==0. && cam.quality.y>=4.;
 }
 
@@ -68,7 +68,7 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
     Path p=Path(primary(axes,pos,n),1u,none,vec3(1),vec3(0),baseSpread,false,false);
     MediumStack media=emptyMedia();
     uint thinCross=0u,maxDepth=uint(cam.quality.y);
-    float pdf=0.,lastDist=0.,width=0.,minAlpha=0.,walked=0.,opacity=0.;
+    float pdf=0.,lastDist=0.,width=0.,minAlpha=0.,walked=0.,opacity=0.,lambda=0.;
     vec3 lastLtPos=vec3(0),lastLtN=vec3(0);
     bool fogPath=true;
     bool splitActive=false;
@@ -82,7 +82,7 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
             p=Path(splitRay,splitMask,none,splitWeight,vec3(1),baseSpread,false,false);
             media=emptyMedia();
             thinCross=0u; maxDepth=uint(cam.quality.y);
-            pdf=0.; lastDist=0.; width=splitWidth; minAlpha=0.; walked=0.; opacity=0.;
+            pdf=0.; lastDist=0.; width=splitWidth; minAlpha=0.; walked=0.; opacity=0.; lambda=0.;
             fogPath=false;
             n=Net(n0.seed^0x5bd1e995u,n0.index);
         }
@@ -100,6 +100,12 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
                 result.id=hit.id;
                 result.normalZ.w=hit.t*dot(r.d,axes[2]);
             } else if (branch==0u && depth==1u) result.second=hit.t;
+            Object m=objects[hit.id];
+            if (hasHoldout && depth==0u && p.mask==1u && isHoldout(m)) {
+                vec3 bg=cam.backdrop!=none ? aux[pixel].xyz : vec3(0);
+                result.light+=p.weight*bg;
+                break;
+            }
             if (hasFog && !terminal && fogPath && p.inside==none) {
                 vec4 haze=fog(r,hit.t,walked,opacity);
                 result.light+=p.weight*haze.xyz*haze.w;
@@ -116,7 +122,6 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
                 }
                 p.weight*=att;
             }
-            Object m=objects[hit.id];
             if (m.finish.w>0. || (!terminal && m.medium.w<=1. && m.pbr.y==0. && peak(m.emit.xyz)>0.)) {
                 if (hasGlass && p.receiver && p.caustic && p.inside==none && autoClearShadow()) break;
                 float mis=1.;
@@ -226,7 +231,17 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
                     p.ray=Ray(surfOffset(s,transmit ? -s.geometric : s.geometric),d);
                     continue;
                 }
-                float eta=mediumEta(media,hit.id,m.medium.w,s.front);
+                float ior=m.medium.w;
+                bool spectral=hasDispersion && m.optic.z>0. && lambda==0.;
+                uint band=(n.index+hash32(n.seed+31u)%3u)%3u;
+                if (hasDispersion && m.optic.z>0.) {
+                    if (spectral) {
+                        float u=number(hash32(n.seed+47u*(n.index/3u)));
+                        lambda=band==0u ? .600+.070*u : (band==1u ? .510+.090*u : .425+.085*u);
+                    }
+                    ior+=m.optic.z*(1./sq(lambda)-1./sq(.5876));
+                }
+                float eta=mediumEta(media,hit.id,ior,s.front,lambda);
                 float trRough=m.finish.w==0. ? m.lamp.y : 0.;
                 vec3 d=r.d;
                 bool transmit=false,tir=false;
@@ -238,6 +253,7 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
                     if (!(peak(p.weight)>0.)) break;
                     d=rd.dir; transmit=rd.transmit; tir=rd.tir;
                     if (transmit) {
+                        if (spectral) { vec3 hero=vec3(0); hero[band]=3.; p.weight*=hero; }
                         p.inside=mediumStep(media,hit.id,s.front);
                         p.spread*=eta;
                         p.caustic=true;
@@ -263,6 +279,7 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
                     if (transmit) {
                         p.weight*=(1.-rho)/(1.-chance);
                         d=unit(eta*r.d+(eta*ci-ct)*sn);
+                        if (spectral) { vec3 hero=vec3(0); hero[band]=3.; p.weight*=hero; }
                         p.inside=mediumStep(media,hit.id,s.front);
                         p.spread*=eta;
                         p.caustic=true;
@@ -273,6 +290,7 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
                 if (transmit) {
                     if (abs(eta-1.)<1.e-4 && thinCross<16u) { thinCross++; maxDepth++; }
                 } else {
+                    if (spectral) lambda=0.;
                     if (!tir) p.receiver=false;
                     p.mask=bounce;
                     p.lastGloss=vec3(1);

@@ -8,6 +8,8 @@ layout(constant_id=5) const bool hasAlpha=false;
 layout(constant_id=6) const bool hasFog=false;
 layout(constant_id=7) const bool clearShadows=false;
 layout(constant_id=8) const bool hasPaint=false;
+layout(constant_id=9) const bool hasHoldout=false;
+layout(constant_id=10) const bool hasDispersion=false;
 
 struct Object {
     vec4 x,y,z,offset,base,emit,medium,finish,optic,detail,maps,pbr,coat,film;

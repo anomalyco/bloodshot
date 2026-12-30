@@ -6,15 +6,27 @@ uvec3 corners(uint id,uint tri) {
     uint i=objects[id].mesh+3u*tri;
     return objects[id].span+uvec3(indices[i],indices[i+1u],indices[i+2u]);
 }
+// Mirrors pt_is_holdout() and pt_alpha_binding() in world.h (BS_DRAW_HOLDOUT_BIT = 65536).
+bool isHoldout(Object m) { return abs(m.pbr.w)>65536.; }
+float alphaBinding(Object m) {
+    float tag=abs(m.pbr.w)-1.;
+    return tag>=65536. ? tag-65536. : tag;
+}
 bool covered(uint id,uint tri,vec2 q,Ray r) {
     Object m=objects[id];
-    float bindingId=abs(m.pbr.w)-1.;
+    float bindingId=alphaBinding(m);
     if (!hasAlpha || bindingId==0.) return true;
     uvec3 ix=corners(id,tri);
     vec2 st=vertices[ix.x].b.zw;
     st+=(vertices[ix.y].b.zw-st)*q.x+(vertices[ix.z].b.zw-st)*q.y;
     vec2 uv=st*vec2(1,-1)*m.maps.w+vec2(0,1);
-    float alpha=textureMap(bindingId,false,uv,0.).r;
+    float alpha=saturate(textureMap(bindingId,false,uv,0.).r);
+    if (hasPaint && (m.mask&0x40000000u)!=0u) {
+        uvec3 p=ix+(m.mask&0x1fffffffu);
+        float w0=vertices[p.x].b.w,w1=vertices[p.y].b.w,w2=vertices[p.z].b.w;
+        float a0=w0>=2. ? w0-2. : 1.,a1=w1>=2. ? w1-2. : 1.,a2=w2>=2. ? w2-2. : 1.;
+        alpha*=saturate(a0+q.x*(a1-a0)+q.y*(a2-a0));
+    }
     if (m.optic.w>0.) return alpha>=m.optic.w;
     // Independent layers, invariant to traversal order. A probe and the
     // continuation of the same reflected ray must see the same coverage.
@@ -128,7 +140,7 @@ vec4 visibilitySkipped(Ray r,float dist,uint skip) {
     MediumStack media=emptyMedia();
     uint transHits=0u;
     float segStart=0.,start=0.;
-    bool automatic=hasGlass && cam.quality.z>0. && cam.history.y==0. &&
+    bool automatic=hasGlass && !hasDispersion && cam.quality.z>0. && cam.history.y==0. &&
                    cam.limits.x>0. && cam.reuse.z==0. && cam.quality.y>=4.;
     for (int k=0;k<32;k++) {
         Hit h=traceRaySkipped(r,2u,start,end,skip,false,skipped);
@@ -146,7 +158,7 @@ vec4 visibilitySkipped(Ray r,float dist,uint skip) {
                 bool front=dot(normalAt(m,a,b,c,h.uv,g),r.d)<=0.;
                 uint cur=mediumTop(media);
                 bool falseB=!front && media.n>0u && media.id[media.n-1u]!=h.id;
-                float eta=falseB ? 1. : mediumEta(media,h.id,m.medium.w,front);
+                float eta=falseB ? 1. : mediumEta(media,h.id,m.medium.w,front,0.);
                 if (abs(eta-1.)>=1.e-4) {
                     if (++transHits>8u) return vec4(0);
                     float f0=sq((eta-1.)/(eta+1.));

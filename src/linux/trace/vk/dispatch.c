@@ -26,7 +26,6 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   if (e->budget || c[BS_CAM_HISTORY_COUNT]) return "Vulkan does not support temporal history";
   if (w->spheres) return "Vulkan does not support SphereCloud3D";
   if (w->mediums) return "Vulkan does not support Medium3D";
-  if (w->holdout) return "Vulkan does not support holdout";
   if (w->reveal) return "Vulkan does not support PassReveal3D";
   if (w->fog3.x>0.f || w->fog3.y>0.f || w->fog3.z>0.f ||
       w->air0.y>0.f || w->air0.z>0.f || w->air1.x>0.f || w->air1.y>0.f)
@@ -43,10 +42,11 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   if (w->fire) return "Vulkan does not support plumes";
   if (w->mists) return "Vulkan does not support mist";
   if (w->stellar) return "Vulkan does not support stars";
-  if (w->dispersion) return "Vulkan does not support dispersion";
   unsigned key=0;
   if (w->fog0.x) key|=FogOn;
   if (w->glass) key|=GlassOn;
+  if (w->holdout) key|=HoldoutOn;
+  if (w->dispersion) key|=DispersionOn;
   if (w->panes || pt_clear_shadow(w)) key|=ClearShadow;
   for (unsigned j=0;j<w->count;j++) {
     const Object *o=w->objects+j;
@@ -68,7 +68,8 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
     if (m->cone.w==6 && !m->finish.w) return "Vulkan does not support fiber shading";
     if (m->close_z.w || peak(m->media.xyz)>0) return "Vulkan does not support subsurface scattering";
     if (m->fuzz.w) return "Vulkan does not support fuzz";
-    if (m->finish.y || m->detail.w || m->x.w || m->z.w || m->y.w || (!m->finish.w && m->lamp.x))
+    if (m->finish.y || m->detail.w || m->x.w || m->z.w || m->y.w ||
+        ((!m->finish.w || pt_is_holdout(m)) && m->lamp.x))
       return "Vulkan does not support procedural surface detail or print";
     if (m->finish.w && (m->aux_maps.x || m->aux_maps.y)) return "Vulkan requires auxiliary maps on ordinary instances";
     if (m->aux_maps.z && m->aux_maps.w) return "Vulkan does not support parallax occlusion";
@@ -76,10 +77,7 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
     if (alpha && m->finish.w) return "Vulkan requires alpha maps on ordinary instances";
     if (m->medium.w>1 && (peak(m->scatter.xyz)>0 || (!alpha && m->optic.w>0)))
       return "Vulkan does not support glass volume scattering";
-    if (w->bank->meshes[o->mesh].span.count&PaintBit) {
-      if (alpha) return "Vulkan does not support painted alpha cutouts";
-      key|=Painted|GlossOn;
-    }
+    if (w->bank->meshes[o->mesh].span.count&PaintBit) key|=Painted|GlossOn;
     if (alpha) key|=MapsOn|AlphaOn;
     if (m->maps.x || m->maps.y || m->maps.z || m->pbr.x || m->pbr.y || m->pbr.z ||
         m->scatter.w || m->aux_maps.x || m->aux_maps.y) key|=MapsOn;
@@ -87,8 +85,9 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
     if (m->film.w!=1 || m->emit.w || m->finish.x || m->base.w>0 || m->pbr.x || m->pbr.z) key|=GlossOn;
   }
   // The transport comparison mode asks for a single unspecialized path.
-  // Keep shadow behavior and fog tied to the scene, even on this variant.
-  if (e->control&Generic) key|=MapsOn|GlossOn|GlassOn|CoatOn|SunOn|AlphaOn|Painted;
+  // Keep shadow behavior, fog, and dispersion tied to the scene (DispersionOn
+  // disables autoClearShadow), even on this variant.
+  if (e->control&Generic) key|=MapsOn|GlossOn|GlassOn|CoatOn|SunOn|AlphaOn|Painted|HoldoutOn;
   *bits=key;
   return NULL;
 }

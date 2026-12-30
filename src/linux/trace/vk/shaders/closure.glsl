@@ -392,7 +392,7 @@ vec3 scatter(Closure l, Net n, uint key, float z, mat3 axes) {
     return axes * vec3(xy, side * sqrt(max(0.0, 1.0 - b)));
 }
 // 8-slot equal-priority nested dielectric stack (mirrors closure.wgsl.inc;
-// non-zero dielectric_priority and dispersion are gated out by vk_supports).
+// non-zero dielectric_priority is gated out by vk_supports).
 struct MediumStack {
     uint id[8];
     uint n;
@@ -450,17 +450,24 @@ uint mediumStep(inout MediumStack st, uint obj, bool entering) {
     return mediumTop(st);
 }
 
-float mediumEta(MediumStack st, uint hitId, float ior, bool entering) {
+float mediumIor(uint obj, float lambda) {
+    Object m = objects[obj];
+    if (hasDispersion && m.optic.z > 0.0 && lambda > 0.0)
+        return m.medium.w + m.optic.z * (1.0 / sq(lambda) - 1.0 / sq(0.5876));
+    return m.medium.w;
+}
+
+float mediumEta(MediumStack st, uint hitId, float ior, bool entering, float lambda) {
     uint cur = mediumTop(st);
     if (entering) {
         if (cur == none) return 1.0 / ior;
-        float nFrom = objects[cur].medium.w;
+        float nFrom = mediumIor(cur, lambda);
         return nFrom == ior ? 1.0 : nFrom / ior;
     }
     uint outer = mediumAfterRemove(st, hitId);
     if (outer == none) return ior;
     if (cur != none && cur == outer && cur != hitId) return 1.0;
-    float nTo = objects[outer].medium.w;
+    float nTo = mediumIor(outer, lambda);
     return ior == nTo ? 1.0 : ior / nTo;
 }
 
