@@ -87,7 +87,10 @@ static void lighting(const World *w,const Surface *s,const Material *m,V view,Ec
     {.92f,.5f},{.92f,.625f},{.92f,.75f},{.92f,.875f},
   };
   Source edge0=pt_propose(w,p,0.f,0.f,choose,false);
-  bool point_like=same_probe(center,edge0);
+  // Also test the 0.92 outer ring: a tiny soft directional light (e.g. 0.02 deg,
+  // cos = 1 - 2^-24) rounds u=0.5 back to the axis while u=0.92 stays off-axis.
+  bool point_like=same_probe(center,edge0) &&
+                  same_probe(edge0,pt_propose(w,p,.92f,0.f,choose,false));
   bool polar=!point_like && same_probe(edge0,pt_propose(w,p,0.f,.5f,choose,false));
   const float (*taps)[2]=polar ? polar_taps : rect_taps;
   unsigned n_taps=point_like ? 1u : 13u,vis_n=0;
@@ -98,12 +101,15 @@ static void lighting(const World *w,const Surface *s,const Material *m,V view,Ec
     Source t=k==0 ? (polar ? edge0 : center) : pt_propose(w,p,u,v,choose,false);
     float val=0;
     if (probe_visibility(w,s,&l,p,bp,t,u,v,choose,&val)) {
+      // Keep the exact center tap separate so a narrow translucent blocker
+      // cannot be diluted below the 0.12 threshold by the 13-tap mean.
+      if (k==0) b->visibility=val;
       vis_sum+=val;
       vis_n++;
       if (val>.5f) mask|=(uint16_t)(1u<<k);
     }
   }
-  if (vis_n) b->visibility=vis_sum/(float)vis_n;
+  if (vis_n) b->mean_vis=(uint8_t)(sat(vis_sum/(float)vis_n)*255.f+.5f);
   b->vis_mask=mask;
   if (center.delta && w->light_count==1) return;
   // Gauss-Legendre on the area light, stratified emitter selection. This
