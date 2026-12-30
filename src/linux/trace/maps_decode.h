@@ -3,23 +3,6 @@
 // unit is needed in src/package.blood. Every call uses local decoder state and
 // is safe to run concurrently from bs_rows workers.
 #pragma once
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <wincodec.h>
-#include "../../win/png_check.h"
-#include "../../win/jpeg_check.h"
-#else
-#include <libavcodec/avcodec.h>
-#include <libswscale/swscale.h>
-#include <png.h>
-#include <setjmp.h>
-#endif
 
 static bool png_complete(const uint8_t *d,size_t n) {
   if (n<20) return false;

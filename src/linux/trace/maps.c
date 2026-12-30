@@ -5,8 +5,25 @@
 #include "maps.h"
 #include "../../gpu/pathtrace_map_abi.h"
 #include "../rows.h"
-#include "maps_decode.h"
 #include <stdatomic.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <wincodec.h>
+#include "../../win/png_check.h"
+#include "../../win/jpeg_check.h"
+#else
+#include <libavcodec/avcodec.h>
+#include <libswscale/swscale.h>
+#include <png.h>
+#include <setjmp.h>
+#endif
+#include "maps_decode.h"
 static void drop(Mips *p) {
   for (unsigned j=0;j<p->levels;j++) {
     free(p->pixels[j]);
