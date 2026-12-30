@@ -301,9 +301,9 @@ BLOOD
 BLOOD
     scratch_cache_env="$scratch_cache"
     if [[ $WINDOWS == 1 ]]; then scratch_cache_env="$(cygpath -w "$scratch_cache")"; fi
-    (cd "$scratch" && BLOOD_CACHE_DIR="$scratch_cache_env" "$BLOOD" build bloodshot.golden_driver.main -o "$scratch/runner") >&2
+    (cd "$scratch" && unset BLOOD_DB && BLOOD_CACHE_DIR="$scratch_cache_env" "$BLOOD" build bloodshot.golden_driver.main -o "$scratch/runner") >&2
     [[ -f "$scratch/runner" ]] || mv "$scratch/runner$BIN_SUFFIX" "$scratch/runner"
-    reject_linux_ui_stub_bin "$scratch/runner" "golden_driver" || return 1
+    reject_linux_ui_stub_bin "$scratch/runner" "golden_driver" "./scripts/bloodshot golden" || return 1
     publish_build "$scratch/runner" "$runner" "$scratch/started" "${bloodshot_inputs[@]}" "$ROOT/scripts/bloodshot" "$ROOT/scripts/lib"
   fi
   echo "golden: 960x540 @ 1x; each 30px tile allows ±1 in RGBA means and standard deviations; repeats must match exactly"

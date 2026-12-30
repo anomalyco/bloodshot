@@ -76,22 +76,26 @@ required even for headless stills and renders (`BLOODSHOT_TRACE=cpu` included):
 `pkg/ui/linux/ui_linux.h` checks them with `__has_include` and otherwise
 compiles a fail-closed `WindowShell` stub. `./scripts/bloodshot setup`,
 `build` (and commands that build on demand, plus `golden`), `./scripts/view`,
-and `scripts/package-cli.sh` probe those headers with `CPATH` and
-`C_INCLUDE_PATH` cleared (matching `blood build`) and fail early when any are
-missing. Because Blood 0.0.23 does not invalidate cached `#b2-hdr4:` C depfile
-receipts when headers are newly installed under system include roots (deleting
-`~/.cache/blood/objs` alone does not clear them), rebuilding through
-`./scripts/bloodshot` or `./scripts/view` after installing the headers
-automatically detects and clears stale headerless `pkg/ui/linux` C objects,
-depfiles, and `finished/` receipts in this checkout's own workspace
-`k2-objects` directory, leaving `o*.o` Blood objects and other workspaces
-intact, and rebuilds any existing `target/<name>` binary that still embeds the
-stub. If you invoke `blood build` directly after an earlier headerless build,
-clear the workspace C object cache manually before rebuilding:
+and `scripts/package-cli.sh` probe those headers with ambient include-path
+variables (`CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`,
+`OBJC_INCLUDE_PATH`, `OBJCPLUS_INCLUDE_PATH`, and `CCC_OVERRIDE_OPTIONS`)
+cleared (matching `blood build`), fail early when any are missing, and reject
+any newly built binary that still links the headerless stub before replacing
+the previous output. Bloodshot does not modify compiler-owned caches; because
+Blood 0.0.23 does not invalidate cached `#b2-hdr4:` C depfile receipts when
+headers are newly installed under system include roots (deleting
+`~/.cache/blood/objs` alone does not clear them), if an earlier headerless
+build cached the stub, rebuild with a fresh `0700` `BLOOD_CACHE_DIR` outside
+the checkout and reuse it for subsequent builds:
 
 ```sh
-rm -rf "${BLOOD_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/blood}"/v1/ws/*/f*/k2-objects
+cache="$(mktemp -d "${TMPDIR:-/tmp}/bloodshot-cache.XXXXXX")"
+BLOOD_CACHE_DIR="$cache" ./scripts/bloodshot build <example>
 ```
+
+If `BLOOD_DB` is set, it overrides `BLOOD_CACHE_DIR`; unset it
+(`env -u BLOOD_DB BLOOD_CACHE_DIR="$cache" ...`) or point `BLOOD_DB` at a fresh
+store directory.
 
 Extract [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1)
 (`wgpu-linux-x86_64-release.zip`) so `include/webgpu/webgpu.h` and `lib/` sit

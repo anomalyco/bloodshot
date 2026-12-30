@@ -367,24 +367,23 @@ linux_missing_ui_headers() {
 
 _BS_LINUX_UI_STUB_MARKER='ui linux: built without Wayland/XCB/xkbcommon headers'
 
-# Match Blood's POSIX cache-root resolution (BLOOD_CACHE_DIR, then absolute
-# XDG_CACHE_HOME/blood, else HOME/.cache/blood).
-_bs_blood_cache_dir() {
-  if [[ -n "${BLOOD_CACHE_DIR:-}" ]]; then
-    printf '%s\n' "$BLOOD_CACHE_DIR"
-  elif [[ "${XDG_CACHE_HOME:-}" == /* ]]; then
-    printf '%s/blood\n' "$XDG_CACHE_HOME"
+_bs_linux_ui_recovery_hint() {
+  local rebuild_cmd="${1:-./scripts/bloodshot build <example>}"
+  if [[ -n "${BLOOD_DB:-}" ]]; then
+    printf 'BLOOD_DB is set (%s) and overrides BLOOD_CACHE_DIR; unset BLOOD_DB and rebuild with a fresh 0700 BLOOD_CACHE_DIR outside the checkout (or point BLOOD_DB at a fresh store directory):\n' "$BLOOD_DB" >&2
+    printf '  cache="$(mktemp -d "${TMPDIR:-/tmp}/bloodshot-cache.XXXXXX")"\n' >&2
+    printf '  env -u BLOOD_DB BLOOD_CACHE_DIR="$cache" %s\n' "$rebuild_cmd" >&2
   else
-    printf '%s/.cache/blood\n' "$HOME"
+    printf 'Rebuild with a fresh 0700 BLOOD_CACHE_DIR outside the checkout (and reuse it for subsequent builds):\n' >&2
+    printf '  cache="$(mktemp -d "${TMPDIR:-/tmp}/bloodshot-cache.XXXXXX")"\n' >&2
+    printf '  BLOOD_CACHE_DIR="$cache" %s\n' "$rebuild_cmd" >&2
   fi
 }
 
 _bs_linux_ui_headers_hint() {
-  local cache_dir
-  cache_dir="$(_bs_blood_cache_dir)"
   printf 'Debian/Ubuntu: sudo apt-get install -y %s\n' "$*" >&2
-  printf 'If you already built without these headers, ./scripts/bloodshot build clears this checkout'\''s stale C stub automatically, or clear cached C objects manually:\n' >&2
-  printf '  rm -rf "%s"/v1/ws/*/f*/k2-objects && ./scripts/bloodshot build <example>\n' "$cache_dir" >&2
+  printf 'If you already built without these headers, Blood may reuse the cached stub after installing them.\n' >&2
+  _bs_linux_ui_recovery_hint
 }
 
 require_linux_ui_headers() {
@@ -408,113 +407,28 @@ require_linux_ui_headers() {
   return 1
 }
 
-# True when a compiled Linux binary embeds shell_linux.c's UI_LINUX_HAS_SHELL == 0 stub.
-linux_bin_has_ui_stub() {
-  [[ $OSTYPE == linux* && -f "$ROOT/pkg/ui/linux/ui_linux.h" && -f "$1" ]] || return 1
-  LC_ALL=C grep -aFq -- "$_BS_LINUX_UI_STUB_MARKER" "$1" 2>/dev/null
-}
-
-# Refuse to publish a freshly built Linux binary that still linked the headerless
-# pkg/ui/linux stub (for example from a mismatched BLOOD_CC or an alternate cache root).
+# Refuse to publish a freshly built Linux binary that linked the headerless
+# pkg/ui/linux stub (for example from a stale compiler cache or mismatched BLOOD_CC).
+# Fails closed if the binary cannot be read or scanned.
 reject_linux_ui_stub_bin() {
-  local bin="$1" name="$2" cache_dir
-  linux_bin_has_ui_stub "$bin" || return 0
-  cache_dir="$(_bs_blood_cache_dir)"
-  printf 'bloodshot: %s still linked the headerless pkg/ui/linux stub even though the required headers are present.\n' "$name" >&2
-  printf 'Verify BLOOD_CC matches the compiler used by blood (CPATH and C_INCLUDE_PATH are ignored by blood build),\n' >&2
-  printf 'or clear cached C objects and rebuild:\n' >&2
-  printf '  rm -rf "%s"/v1/ws/*/f*/k2-objects && ./scripts/bloodshot build %s\n' "$cache_dir" "$name" >&2
-  return 1
-}
-
-# Print each existing k2-objects directory owned by this checkout (matched via
-# Blood's workspace origin file, or BLOOD_DB when set). Never prints another
-# checkout's workspace or shared host caches (objs/, k2-std/, v1/pkgs/).
-_bs_workspace_k2_objects_dirs() {
-  local d
-  if [[ -n "${BLOOD_DB:-}" ]]; then
-    d="$BLOOD_DB/k2-objects"
-    [[ -d "$d" && ! -L "$d" ]] && printf '%s\n' "$d"
-    return 0
-  fi
-  local cache_dir ws_root phys_root esc_root needle origin ws_dir
-  cache_dir="$(_bs_blood_cache_dir)"
-  ws_root="$cache_dir/v1/ws"
-  [[ -d "$ws_root" && ! -L "$ws_root" ]] || return 0
-  phys_root="$(cd -P "$ROOT" 2>/dev/null && pwd)" || return 0
-  esc_root="${phys_root//\\/\\\\}"
-  esc_root="${esc_root//\"/\\\"}"
-  needle="\"physical_path\":\"$esc_root\""
-  for origin in "$ws_root"/*/origin; do
-    [[ -f "$origin" && ! -L "$origin" ]] || continue
-    LC_ALL=C grep -Fq -- "$needle" "$origin" 2>/dev/null || continue
-    ws_dir="${origin%/origin}"
-    [[ -d "$ws_dir" && ! -L "$ws_dir" ]] || continue
-    for d in "$ws_dir"/f*/k2-objects; do
-      [[ -d "$d" && ! -L "$d" && ! -L "${d%/k2-objects}" ]] && printf '%s\n' "$d"
-    done
-  done
-  return 0
-}
-
-_bs_k2_objects_has_ui_stub() {
-  local objs="$1" f
-  local -a c_objs=() c_deps=()
-  for f in "$objs"/c*.o; do
-    [[ -f "$f" && ! -L "$f" && "${f##*/}" =~ ^c[0-9a-f]{64}\.o$ ]] && c_objs+=("$f")
-  done
-  if (( ${#c_objs[@]} > 0 )) && LC_ALL=C grep -aFq -- "$_BS_LINUX_UI_STUB_MARKER" "${c_objs[@]}" 2>/dev/null; then
-    return 0
-  fi
-  # Also inspect #b2-hdr4: depfile receipts and .o.d files in case c*.o was pruned
-  # while c*.d remained, or only wayland-util.h was absent for protocols_linux.c.
-  for f in "$objs"/c*.d; do
-    [[ -f "$f" && ! -L "$f" && "${f##*/}" =~ ^c[0-9a-f]{64}\.(d|o\.d)$ ]] && c_deps+=("$f")
-  done
-  if (( ${#c_deps[@]} > 0 )); then
-    while IFS= read -r f; do
-      [[ -n "$f" ]] || continue
-      if ! LC_ALL=C grep -Fq "wayland-client.h" "$f" 2>/dev/null ||
-         ! LC_ALL=C grep -Fq "xcb/xcb.h" "$f" 2>/dev/null ||
-         ! LC_ALL=C grep -Fq "xkbcommon/xkbcommon.h" "$f" 2>/dev/null ||
-         ! LC_ALL=C grep -Fq "xkbcommon/xkbcommon-keysyms.h" "$f" 2>/dev/null; then
-        return 0
-      fi
-    done < <(LC_ALL=C grep -Fl -- "pkg/ui/linux/shell_linux.c" "${c_deps[@]}" 2>/dev/null || true)
-    while IFS= read -r f; do
-      [[ -n "$f" ]] || continue
-      if ! LC_ALL=C grep -Fq "wayland-util.h" "$f" 2>/dev/null; then
-        return 0
-      fi
-    done < <(LC_ALL=C grep -Fl -- "pkg/ui/linux/protocols_linux.c" "${c_deps[@]}" 2>/dev/null || true)
-  fi
-  return 1
-}
-
-# Evict cached native C objects, depfile receipts, and finished-build receipts
-# (which carry NativeBuildProof) from this checkout's own k2-objects directory
-# when a prior headerless build cached pkg/ui/linux's fail-closed stub. Blood
-# 0.0.23 does not invalidate #b2-hdr4: receipts for headers newly installed
-# under undeclared system roots. Keeps Blood's o*.o LLVM objects warm and never
-# touches other workspaces or shared host caches. Call only after verifying the
-# headers are present and while holding lock_compiler.
-purge_stale_linux_ui_stub_cache() {
   [[ $OSTYPE == linux* && -f "$ROOT/pkg/ui/linux/ui_linux.h" ]] || return 0
-  local objs f removed
-  while IFS= read -r objs; do
-    [[ -n "$objs" ]] || continue
-    _bs_k2_objects_has_ui_stub "$objs" || continue
-    removed=0
-    for f in "$objs"/c*.o "$objs"/c*.d "$objs"/c*.o.rcpt; do
-      [[ -f "$f" && ! -L "$f" && "${f##*/}" =~ ^c[0-9a-f]{64}\.(o|d|o\.d|o\.rcpt)$ ]] || continue
-      rm -f -- "$f" && removed=$((removed + 1))
-    done
-    if [[ -d "$objs/finished" && ! -L "$objs/finished" ]]; then
-      rm -rf -- "$objs/finished"
-    fi
-    printf 'bloodshot: cleared stale headerless pkg/ui/linux C cache (%d files) in %s; rebuilding native window host\n' \
-      "$removed" "$objs" >&2
-  done < <(_bs_workspace_k2_objects_dirs)
+  local bin="$1" name="$2" rebuild_cmd="${3:-./scripts/bloodshot build $2}" rc=0
+  if [[ ! -f "$bin" || ! -r "$bin" ]]; then
+    printf 'bloodshot: cannot inspect built binary %s for the pkg/ui/linux stub\n' "$bin" >&2
+    return 1
+  fi
+  LC_ALL=C grep -aFq -- "$_BS_LINUX_UI_STUB_MARKER" "$bin" || rc=$?
+  if (( rc == 1 )); then
+    return 0
+  fi
+  if (( rc != 0 )); then
+    printf 'bloodshot: failed to inspect %s for the pkg/ui/linux stub (grep exit %d)\n' "$name" "$rc" >&2
+    return 1
+  fi
+  printf 'bloodshot: %s linked the headerless pkg/ui/linux stub even though the required headers are present.\n' "$name" >&2
+  printf 'Verify BLOOD_CC matches the compiler used by blood (CPATH and C_INCLUDE_PATH are ignored by blood build).\n' >&2
+  _bs_linux_ui_recovery_hint "$rebuild_cmd"
+  return 1
 }
 
 # Verify required Linux build compiler, headers, and wgpu-native library matching
@@ -624,13 +538,6 @@ check_linux_build_deps() {
     printf 'See docs/setup.md#linux-headless for install instructions.\n' >&2
     return 1
   fi
-  local objs
-  while IFS= read -r objs; do
-    [[ -n "$objs" ]] || continue
-    if _bs_k2_objects_has_ui_stub "$objs"; then
-      printf 'bloodshot setup: note — stale headerless pkg/ui/linux C cache detected in %s; the next ./scripts/bloodshot build will clear it automatically.\n' "$objs" >&2
-    fi
-  done < <(_bs_workspace_k2_objects_dirs)
   printf 'Linux build dependencies ready.\n' >&2
   return 0
 }

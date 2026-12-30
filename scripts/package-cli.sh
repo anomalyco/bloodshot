@@ -90,8 +90,9 @@ else
 fi
 
 if [[ "$TARGET" == linux-* ]]; then
-  # shellcheck source=scripts/lib/wgpu.sh
-  source "$ROOT/scripts/lib/wgpu.sh"
+  export BLOOD_BIN="$BLOOD"
+  # shellcheck source=scripts/lib/env.sh
+  source "$ROOT/scripts/lib/env.sh"
 fi
 
 CLI_SRC="$ROOT/src/cli/bloodshot.blood"
@@ -107,7 +108,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 if [[ "$TARGET" == linux-* ]]; then
-  (export BLOOD_BIN="$BLOOD"; source "$ROOT/scripts/lib/env.sh"; require_linux_ui_headers)
+  require_linux_ui_headers
 fi
 
 # Stamp version and release channel (check builds follow the dev feed).
@@ -339,20 +340,28 @@ if [[ "$TARGET" == "windows-x64" ]]; then
 fi
 
 [[ "$OUT" == /* ]] || OUT="${PWD%/}/$OUT"
+if [[ -d "$OUT" ]]; then
+  echo "package-cli.sh: cannot write binary $OUT: path is a directory" >&2
+  exit 1
+fi
 mkdir -p "$(dirname "$OUT")" "$ROOT/target"
+STAGE_DIR="$(mktemp -d "$(dirname "$OUT")/.package-cli.XXXXXX")"
+TMP_OUT="$STAGE_DIR/bloodshot"
+unset BLOOD_DB
 (
   cd "$ROOT"
   "$BLOOD" load .
-  "$BLOOD" build bloodshot.cli.main -o "$OUT" --frozen
+  "$BLOOD" build bloodshot.cli.main -o "$TMP_OUT" --frozen
 )
-chmod +x "$OUT"
+chmod +x "$TMP_OUT"
 if [[ "$TARGET" == linux-* ]]; then
-  (export BLOOD_BIN="$BLOOD"; source "$ROOT/scripts/lib/env.sh"; reject_linux_ui_stub_bin "$OUT" "bloodshot")
+  reject_linux_ui_stub_bin "$TMP_OUT" "bloodshot" "bash scripts/package-cli.sh --target $TARGET --version $VERSION --channel $CHANNEL --out <path>"
 fi
 
-got="$("$OUT" --version)"
+got="$("$TMP_OUT" --version)"
 [[ "$got" == "bloodshot $VERSION" ]] || {
   echo "package-cli.sh: expected 'bloodshot $VERSION', got '$got'" >&2
   exit 1
 }
+mv -f "$TMP_OUT" "$OUT"
 echo "Built $OUT ($got, channel=$STAMP_CHANNEL)"
