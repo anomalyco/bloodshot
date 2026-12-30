@@ -209,6 +209,7 @@ fn traverse(r:Ray,t:f32,mask:u32,start:f32,end:f32)->Hit {
             }
         }
     }
+    if(hasSpheres) {h=spheresHit(r,inv,t,mask,start,h);}
     return h;
 }
 fn intersect(r:Ray,t:f32,mask:u32,end:f32)->Hit {

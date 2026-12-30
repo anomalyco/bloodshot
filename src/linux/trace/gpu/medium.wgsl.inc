@@ -43,7 +43,7 @@ fn medAnalytic()->bool {return hasMedAnalytic;}
 fn medTlasNulls()->bool {return hasMedTlas;}
 fn medHasNulls()->bool {return hasMedAnalytic || hasMedTlas;}
 fn medNullCount()->u32 {return indexAt(medBase()+2u);}
-fn medObjWord(id:u32)->u32 {return indexAt(indexAt(medBase()+4u)+id);}
+fn medObjWord(id:u32)->u32 {if(hasSpheres && id>=cam.draws) {return 0u;} return indexAt(indexAt(medBase()+4u)+id);}
 fn medOfObj(id:u32)->u32 {return medObjWord(id)&0x7fffffffu;}
 fn medIsNull(id:u32)->bool {return (medObjWord(id)&0x80000000u)!=0u;}
 

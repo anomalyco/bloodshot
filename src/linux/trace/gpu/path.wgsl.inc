@@ -244,7 +244,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
             if(hasMedia) {sample.sky=weight*backing;}
             if(m.lamp.x>0.) {
                 var ink=m.cone.xyz;
-                if(hasMaps && m.maps.x>0.) {
+                if(hasMaps && m.maps.x>0. && !(hasSpheres && isSphereHit(hit.id))) {
                     let hs=surface(hit,r,time,width+spread*hit.t,lens0.axes,true,false);
                     ink*=hs.base/max(m.base.xyz,vec3f(1.e-5));
                 }
@@ -300,6 +300,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 if(hasMedia && depth==0u && mask==1u) {sample.trans*=ct;}
             }
             var flux=emitted(hit.id,r.o+r.d*hit.t,-r.d);
+            if(hasSpheres && isSphereHit(hit.id)) {flux*=sphereTint(hit.index);}
             let ss=lampSpecScale(m);
             let ds=lampDiffScale(m);
             if(ss<1. || ds<1.) {flux*=mix(vec3f(ds),vec3f(ss),lastGloss);}

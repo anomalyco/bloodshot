@@ -118,7 +118,7 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
             mpix.normalZ+=vec4f(finiteVec(s.sky),0.);
             mpix.tintRough+=vec4f(finiteVec(s.trans),0.);
         }
-        if(hasMatte && s.id<cam.draws) {
+        if(hasMatte && s.id<cam.draws+sphereCloudCount()) {
             let mg=(objects[s.id].mask>>16u)&3u;
             if(mg!=0u) {
                 mpix.worst+=vec4f(select(0.,1.,mg==1u),select(0.,1.,mg==2u),select(0.,1.,mg==3u),0.);

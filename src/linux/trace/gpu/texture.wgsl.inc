@@ -52,7 +52,7 @@ fn textureMap(index:f32,color:bool,uv:UV)->vec3f {
     }
     if(!ok || all(size==vec2u(1))) {return bitcast<vec4f>(texelAt(base)).xyz;}
     let dir=select(vec2f(xy,mean+halfD-diag.x),vec2f(mean+halfD-diag.y,xy),diag.x>diag.y);
-    let axis=dir*(major/(max(1.e-15,length(dir))*vec2f(size)));
+    let axis=dir*(major/(max(1.e-15,length(dir))*vec2f(info.xy)));
     let steps=u32(clamp(ceil(major/minor-.05),1.,16.));
     var sum=vec3f(0);
     for(var j=0u;j<steps;j++) {
@@ -257,6 +257,7 @@ fn faceAxes(f:Face,n:vec3f)->mat3x3f {
     return tangent(n,(f.edge*f.v.y-f.other*f.u.y)*select(1.,-1.,det<0.),(f.other*f.u.x-f.edge*f.v.x)*det);
 }
 fn surface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool,allowPom:bool)->Surface {
+    if(hasSpheres && isSphereHit(h.id)) {return sphereSurface(h,r,time,width,frame,raster);}
     let m=objects[h.id];
     let surf=face(h,time);
     let a=surf.a;
@@ -500,6 +501,7 @@ fn skinHit(id:u32,start:vec3f,axis:vec3f,reach:f32,time:f32,width:f32,side:f32)-
     var at:SkinPoint;
     let h=intersect(Ray(start,-axis),time,nearestShadow,reach);
     if(h.id!=id) {return at;}
+    if(hasSpheres && isSphereHit(id)) {return sphereSkinHit(h,start,axis,time,width,side);}
     let m=objects[id];let f=face(h,time);
     var n=f.normal;
     if(dot(n,axis)*side<.66 || abs(dot(f.g,axis))<.66) {return at;}
@@ -590,6 +592,7 @@ fn tissueRandomWalk(id:u32,s:Surface,d:vec3f,g:f32,time:f32,width:f32,u:vec3f)->
             if(!rwFinite3(throughput)) {break;}
             let gain=clamp(throughput,vec3f(0),vec3f(64.));
             let pExit=pos+dir*h.t;
+            if(hasSpheres && isSphereHit(id)) {return Diffusion(sphereRwExit(h,pExit,dir,time),gain);}
             let f=face(h,time);
             let facet=select(-f.g,f.g,dot(f.g,dir)>=0.);
             var n=select(-f.normal,f.normal,dot(f.normal,facet)>=0.);
