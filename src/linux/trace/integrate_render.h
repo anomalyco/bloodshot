@@ -2,6 +2,20 @@
 // integrate.c. Included solely by src/linux/trace/integrate.c after pixels().
 #pragma once
 
+// Split short, wide regions into horizontal spans so bs_rows (capped at 32
+// workers) does not leave cores idle on 1-row or few-row crops. Each pixel's
+// RNG and writes depend solely on (x, y), so output stays bit-exact.
+enum { PtSpanMinWidth=64u,PtSpanMaxRows=32u,PtSpanPixels=32u };
+typedef struct { Exposure *e; unsigned cols; bool simple; } PtSpanJob;
+static void trace_span(void *ptr,unsigned idx) {
+  const PtSpanJob *j=ptr;
+  Exposure *e=j->e;
+  unsigned y=e->roi_y+idx/j->cols,col=idx%j->cols;
+  unsigned x0=e->roi_x+col*PtSpanPixels,end=e->roi_x+e->roi_w;
+  unsigned x1=end-x0<PtSpanPixels ? end : x0+PtSpanPixels;
+  if (j->simple) direct_range(e,y,x0,x1); else full_range(e,y,x0,x1);
+}
+
 const char *pt_raw(Scene *s,Exposure *e) {
   bool dispatched=false;
   e->has_glossy=false;
@@ -18,7 +32,12 @@ const char *pt_raw(Scene *s,Exposure *e) {
                 !e->di && !e->grid && !w->panes && !w->mediums && !w->stellar && !haze(w->c);
     if (!err) {
       if (e->cropped) plate_clear_roi(e);
-      bs_rows(e->roi_h,simple ? direct_row : row,e);
+      if (e->roi_h>0u && e->roi_h<PtSpanMaxRows && e->roi_w>=PtSpanMinWidth) {
+        PtSpanJob job={e,(e->roi_w-1u)/PtSpanPixels+1u,simple};
+        bs_rows(e->roi_h*job.cols,trace_span,&job);
+      } else {
+        bs_rows(e->roi_h,simple ? direct_row : row,e);
+      }
       if (e->glossy) e->has_glossy=true;
       if (e->matte) e->has_matte=true;
       if (e->groups) e->has_groups=true;
