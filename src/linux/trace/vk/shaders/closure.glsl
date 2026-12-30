@@ -133,7 +133,7 @@ vec3 internalReturn(uint id, float mu, vec3 albedo, vec3 fraction) {
     float kr = 1.0 - (1.0 - hemi) / (n * n);
     float ks = dielectric(mu, 1.0 / n, transmitted(mu, n));
     vec3 k = kr + (ks - kr) * fraction;
-    return (1.0 - k) / max(vec3(1e-6), 1.0 - k * albedo * coat.xyz * coat.xyz);
+    return (1.0 - k) / max(vec3(1e-6), 1.0 - k * albedo * coat.xyz);
 }
 
 vec3 coatFinish(inout Closure l, float alpha, float coatRough, vec3 albedo) {

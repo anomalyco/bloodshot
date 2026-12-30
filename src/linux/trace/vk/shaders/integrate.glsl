@@ -100,6 +100,7 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n) {
     Result result=Result(vec3(0),none,vec4(0,0,0,60000),vec4(1,1,1,-1),0.);
     Path p=Path(primary(axes,pos,n),1u,none,vec3(1),vec3(0),2.*cam.eye.w/float(cam.size.y),false,false);
     float pdf=0.,width=0.,minAlpha=0.,walked=0.,opacity=0.;
+    vec3 lastLtPos=vec3(0),lastLtN=vec3(0);
     bool fogPath=true;
     uint limit=uint(cam.quality.y);
     for (uint depth=0u;depth<=limit;depth++) {
@@ -136,7 +137,7 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n) {
         if (m.finish.w>0. || (!terminal && m.medium.w<=1. && m.pbr.y==0. && peak(m.emit.xyz)>0.)) {
             if (hasGlass && p.receiver && p.caustic && p.inside==none &&
                 cam.quality.z>0. && cam.limits.x>0. && limit>=4u) break;
-            float mis=pdf>0. && m.finish.w>0. ? balance(pdf,lightPdf(hit.id,r,hit.t)) : 1.;
+            float mis=pdf>0. && m.finish.w>0. ? balance(pdf,lightPdf(hit.id,r,hit.t,lastLtPos,lastLtN)) : 1.;
             vec3 flux=emitted(hit.id,r.o+r.d*hit.t,-r.d);
             vec3 scale=mix(vec3(lampDiffScale(m)),vec3(lampSpecScale(m)),p.lastGloss);
             result.light+=p.weight*flux*scale*mis;
@@ -194,6 +195,7 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n) {
         Response f=evaluate(l,d,s.axes);
         pdf=f.pdf;
         if (!(pdf>1.e-9)) break;
+        if (cam.lights!=0u) { lastLtPos=offset(s.point,s.geometric); lastLtN=lightPickNormal(s,l); }
         vec3 total=f.matte+f.spec;
         p.lastGloss=f.spec/max(vec3(1.e-10),total);
         p.weight*=total/pdf;
