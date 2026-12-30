@@ -246,3 +246,478 @@ priv fn proj_rf_encoding(codec: str, audio: bool, quality: i64, keyframes: i64)
         ["-movie_timescale", "${PROJ_RF_HZ}", "-movflags", "+faststart+write_colr"])
     out
 }
+
+/// Verified single-clip video stream-copy plan for `project render --preserve-video`.
+priv struct PreserveVideoPlan {
+    priv source_path: str
+    priv codec: str
+    priv codec_tag: str
+    priv rate: Rational
+    priv time_base: Rational
+    priv timescale: i64
+    priv seconds: Rational
+}
+
+/// Strict `ffprobe` snapshot of a single non-attached-picture video stream and its container.
+priv struct PreserveVideoStreamProbe {
+    priv stream: PJson
+    priv format: PJson
+    priv start_pts: i64
+    priv codec_tag: str
+    priv field_order: str
+    priv time_base: Rational
+    priv nominal_rate: Rational
+}
+
+/// Output parameters for `run_preserve_video_mux`.
+priv struct PreserveVideoMuxSpec {
+    priv output: str
+    priv end: i64
+    priv audio: bool
+    priv progress: bool
+}
+
+priv fn preserve_video_error(message: str) -> ProjError {
+    proj_problem("invalid", "preserve-video", message)
+}
+
+priv fn format_name_is_mp4_or_mov(format_name: str) -> bool {
+    if format_name.len() == 0 { return false }
+    for part in format_name.split(",") {
+        let tok = part.trim()
+        if tok == "mov" || tok == "mp4" { return true }
+    }
+    false
+}
+
+priv fn is_mp4_or_mov_source(item: ProjMediaMetadata) -> bool {
+    let suffix = proj_ascii_lower(proj_sv_suffix(item.path))
+    (suffix == ".mp4" || suffix == ".mov") && format_name_is_mp4_or_mov(item.format_name)
+}
+
+priv fn check_preserve_video_doc_fields(doc: PJson) fails { ProjError } {
+    let allowed = [
+        "version", "rate", "size", "media", "clips",
+        "markers", "groups", "shutter_deg", "shutter_samples", "events",
+    ]
+    let .Obj(entries) = doc else {
+        fail preserve_video_error("expected a project object")
+    }
+    for i in 0..entries.len() {
+        let key = entries[i].key
+        if key == "optical_glow" {
+            fail preserve_video_error("optical_glow requires re-encoding video")
+        }
+        if !proj_slice_has(allowed, key) {
+            fail preserve_video_error("project field '$key' is not supported with --preserve-video")
+        }
+    }
+    if proj_uses_shutter(pjson_clone(doc)) {
+        fail preserve_video_error("shutter sampling requires re-encoding video")
+    }
+}
+
+priv fn check_preserve_video_clip(clip: PJson, size_w: i64, size_h: i64) fails { ProjError } {
+    let allowed = [
+        "id", "src", "at", "in", "duration", "track",
+        "clock", "speed", "audio", "video", "audio_offset_samples",
+        "gain_db", "fade_in", "fade_out", "opacity", "rect", "fit",
+        "effects", "transform", "blend", "pin", "parent", "matte",
+        "curve_handles",
+    ]
+    let .Obj(entries) = clip else {
+        fail preserve_video_error("expected a clip object")
+    }
+    for i in 0..entries.len() {
+        let key = entries[i].key
+        if key == "ramp" { fail preserve_video_error("speed ramps require re-encoding video") }
+        if key == "fit_align" { fail preserve_video_error("fit_align requires re-encoding video") }
+        if key == "matte_visible" { fail preserve_video_error("matte_visible requires re-encoding video") }
+        if !proj_slice_has(allowed, key) {
+            fail preserve_video_error("clip field '$key' is not supported with --preserve-video")
+        }
+    }
+    if !pjson_get_bool(clip, "video", true) {
+        fail preserve_video_error("clip video is disabled; output requires a rendered canvas")
+    }
+    let at = pjson_get_i64(clip, "at") ?? 0
+    if at != 0 {
+        fail preserve_video_error("clip must start at frame 0 (got $at)")
+    }
+    let cin = pjson_get_i64(clip, "in") ?? 0
+    if cin != 0 {
+        fail preserve_video_error("clip must be untrimmed with in=0 (got $cin)")
+    }
+    if (pjson_get_str(clip, "clock") ?? "time") != "time" {
+        fail preserve_video_error("picture clock requires re-encoding video")
+    }
+    let speed = proj_rf_speed(clip)?
+    if !rat_eq(speed, rat_one()) {
+        fail preserve_video_error("speed changes require re-encoding video")
+    }
+    if !pjson_eq_py(pjson_get(clip, "opacity") ?? PJson.Int(1), PJson.Int(1)) {
+        fail preserve_video_error("opacity must be 1 to preserve video")
+    }
+    if !proj_rf_rect_is_full(clip, size_w, size_h) {
+        fail preserve_video_error("clip rect must cover the full ${size_w}x${size_h} canvas")
+    }
+    if pjson_truthy(pjson_get(clip, "effects") ?? PJson.Null) {
+        fail preserve_video_error("clip effects require re-encoding video")
+    }
+    if pjson_truthy(pjson_get(clip, "transform") ?? PJson.Null) {
+        fail preserve_video_error("clip transform requires re-encoding video")
+    }
+    if (pjson_get_str(clip, "blend") ?? "normal") != "normal" {
+        fail preserve_video_error("non-normal blend mode requires re-encoding video")
+    }
+    if pjson_truthy(pjson_get(clip, "pin") ?? PJson.Null) {
+        fail preserve_video_error("clip pin requires re-encoding video")
+    }
+    if pjson_truthy(pjson_get(clip, "parent") ?? PJson.Null) {
+        fail preserve_video_error("clip parent requires re-encoding video")
+    }
+    if !pjson_is_null(pjson_get(clip, "matte") ?? PJson.Null) {
+        fail preserve_video_error("clip matte requires re-encoding video")
+    }
+    if proj_needs_metal(pjson_clone(clip))? {
+        fail preserve_video_error("clip requires compositing and cannot preserve video")
+    }
+}
+
+priv fn parse_preserve_video_probe(data: PJson, field: str, label: str) -> PreserveVideoStreamProbe
+    fails { ProjError } {
+    let .Arr(streams) = (pjson_get(data, "streams") ?? PJson.Null) else {
+        fail proj_problem("invalid", field, "ffprobe returned no $label video stream metadata")
+    }
+    if streams.len() != 1u64 {
+        fail proj_problem("invalid", field, "$label must contain exactly one video stream (got ${streams.len()})")
+    }
+    let stream = pjson_clone(streams[0])
+    let .Some(start_pts) = proj_pm_json_int(pjson_get(stream, "start_pts") ?? PJson.Null) else {
+        fail proj_problem("invalid", field, "$label video stream is missing start_pts")
+    }
+    let codec_tag = (pjson_get_str(stream, "codec_tag_string") ?? "").clone()
+    if codec_tag.len() == 0 {
+        fail proj_problem("invalid", field, "$label video stream is missing codec_tag_string")
+    }
+    let .Some(tb) = proj_pm_json_fraction(pjson_get(stream, "time_base") ?? PJson.Null) else {
+        fail proj_problem("invalid", field, "$label video stream is missing a valid time_base")
+    }
+    if !rat_gt(tb, rat_zero()) {
+        fail proj_problem("invalid", field, "$label video stream has non-positive time_base")
+    }
+    let .Some(nom) = proj_pm_json_fraction(pjson_get(stream, "r_frame_rate") ?? PJson.Null) else {
+        fail proj_problem("invalid", field, "$label video stream is missing a valid r_frame_rate")
+    }
+    if !rat_gt(nom, rat_zero()) {
+        fail proj_problem("invalid", field, "$label video stream has non-positive r_frame_rate")
+    }
+    let field_order = (pjson_get_str(stream, "field_order") ?? "").clone()
+    let format = pjson_get(data, "format") ?? PJson.Null
+    PreserveVideoStreamProbe {
+        stream: stream, format: format, start_pts: start_pts, codec_tag: codec_tag,
+        field_order: field_order, time_base: tb, nominal_rate: nom,
+    }
+}
+
+/// Probes a file's non-attached-picture video streams and container timing, failing closed on error.
+priv fn probe_preserve_video_stream(path: str, field: str, label: str) -> PreserveVideoStreamProbe
+    needs { std.sys.Process } fails { ProjError } {
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = [
+        "-v", "error", "-protocol_whitelist", "file", "-select_streams", "V",
+        "-show_entries",
+        "stream=start_pts,field_order,codec_tag_string,time_base,r_frame_rate:stream_tags:stream_side_data=displaymatrix,rotation:format=format_name,start_time",
+        "-of", "json", path.clone(),
+    ]
+    cmd.timeout_ns = 10_000_000_000u64
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail proj_problem("invalid", field, "cannot run ffprobe to verify $label video stream")
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) || ran.stderr.trim().len() > 0 {
+        fail proj_problem("invalid", field, "ffprobe could not verify $label video stream")
+    }
+    let data = try { proj_parse_json(ran.stdout)? } catch {
+        ProjError { .. } => fail proj_problem("invalid", field, "ffprobe returned invalid $label metadata JSON")
+    }
+    parse_preserve_video_probe(data, field, label)?
+}
+
+/// Enforces zero stream/container start, explicit progressive scan, MP4/MOV `format_name`, and
+/// identity orientation (no non-identity displaymatrix such as vflip, no non-zero `rotate` tag).
+priv fn check_preserve_video_source_probe(probed: PreserveVideoStreamProbe) fails { ProjError } {
+    if !format_name_is_mp4_or_mov(pjson_get_str(probed.format, "format_name") ?? "") {
+        fail preserve_video_error("source container must report an MP4 or MOV format_name")
+    }
+    let .Some(fmt_start) = proj_pm_json_fraction(pjson_get(probed.format, "start_time") ?? PJson.Null) else {
+        fail preserve_video_error("source container is missing a valid format.start_time")
+    }
+    if !rat_eq(fmt_start, rat_zero()) {
+        fail preserve_video_error("source container format.start_time must be 0 to preserve video timing")
+    }
+    if probed.start_pts != 0 {
+        fail preserve_video_error("source video must start at PTS 0 (got ${probed.start_pts})")
+    }
+    if probed.field_order != "progressive" {
+        fail preserve_video_error("source video must be explicitly progressive (got '${probed.field_order}')")
+    }
+    let turn = try { proj_cf_orientation(probed.stream)? } catch {
+        ProjError { message, .. } => {
+            fail preserve_video_error("source video orientation requires re-encoding: $message")
+        }
+    }
+    if turn != 0 {
+        fail preserve_video_error("rotated source video requires re-encoding")
+    }
+    if pjson_get(probed.stream, "side_data_list") is .Some(sdv) && sdv is .Arr(sds) {
+        for i in 0..sds.len() {
+            if pjson_get(sds[i], "rotation") is .Some(rv) {
+                let .Some(rf) = pjson_py_num(rv) else {
+                    fail preserve_video_error("source video has invalid rotation side data")
+                }
+                if rf != 0.0 { fail preserve_video_error("rotated source video requires re-encoding") }
+            }
+        }
+    }
+}
+
+priv fn check_preserve_video_timing(item: ProjMediaMetadata, rate: Rational, duration: i64)
+    -> (Rational, Rational) needs { std.sys.Process } fails { ProjError } {
+    let rate_s = rat_to_str(rate)
+    let .Some(src_rate) = proj_rf_rat_parse(item.rate) else {
+        fail preserve_video_error("source video rate '${item.rate}' is invalid")
+    }
+    if !rat_gt(src_rate, rat_zero()) || !rat_eq(src_rate, rate) {
+        fail preserve_video_error("source video rate ${item.rate} must match project rate $rate_s")
+    }
+    let nom_s = pjson_get_str(item.json, "nominal_rate") ?? ""
+    let .Some(nom_rate) = proj_rf_rat_parse(nom_s) else {
+        fail preserve_video_error("source video nominal rate '$nom_s' is invalid")
+    }
+    if !rat_gt(nom_rate, rat_zero()) || !rat_eq(nom_rate, rate) {
+        fail preserve_video_error("source video must be constant frame rate matching $rate_s (nominal $nom_s)")
+    }
+    let .Some(nf) = item.frames else {
+        fail preserve_video_error("source video is missing an exact frame count")
+    }
+    if nf <= 0 || duration != nf {
+        fail preserve_video_error("clip duration ($duration) must match full source frame count ($nf)")
+    }
+    let .Some(src_secs) = proj_rf_rat_parse(item.seconds) else {
+        fail preserve_video_error("source video duration '${item.seconds}' is invalid")
+    }
+    let .Some(want_secs) = proj_rf_rat_div_o(rat_from_i64(nf), rate) else {
+        fail preserve_video_error("source video duration overflow")
+    }
+    if !rat_eq(src_secs, want_secs) {
+        fail preserve_video_error("source video duration does not match $nf frames at $rate_s fps")
+    }
+    if rat_gt(media_video_start(item), rat_zero()) {
+        fail preserve_video_error("source video must start at timestamp 0")
+    }
+    let .Some(tb) = proj_rf_rat_parse(item.video_time_base) else {
+        fail preserve_video_error("source video is missing a valid time_base")
+    }
+    if tb.num != 1 || tb.den < 1 || tb.den > 2_147_483_647 {
+        fail preserve_video_error("unsupported source video time_base '${item.video_time_base}'")
+    }
+    let .Some(period) = proj_rf_rat_div_o(rat_one(), rate) else {
+        fail preserve_video_error("frame period overflow")
+    }
+    let .Some(step) = proj_rf_rat_div_o(period, tb) else {
+        fail preserve_video_error("frame step overflow")
+    }
+    if step.den != 1 || step.num < 1 {
+        fail preserve_video_error(
+            "source video time_base '${item.video_time_base}' cannot represent exact $rate_s fps frame steps",
+        )
+    }
+    if probe_whole_ms_pts_strict(item, rate)? {
+        fail preserve_video_error("source video has whole-millisecond quantized timestamps")
+    }
+    (tb, src_secs)
+}
+
+/// Validates that `doc` can be exported over `[start, end)` by stream-copying its single source
+/// clip's video packets and timing verbatim, failing closed before any output or staging is created.
+priv fn plan_preserve_video(doc: PJson, val: ProjValidated, start: i64, end: i64,
+    codec_arg: Option<str>) -> PreserveVideoPlan
+    needs { std.sys.Process } fails { ProjError } {
+    check_preserve_video_doc_fields(doc)?
+    if proj_cr_has_stream_plate(val.media.view_of()) {
+        fail preserve_video_error("live stream-plate sources are not supported with --preserve-video")
+    }
+    let clips = pjson_arr_items(pjson_get(doc, "clips") ?? PJson.Null)
+    if clips.len() != 1u64 {
+        fail preserve_video_error("--preserve-video requires a single clip (got ${clips.len()})")
+    }
+    let extent = proj_extent(pjson_clone(doc))
+    if start != 0 || end != extent {
+        fail preserve_video_error("--preserve-video requires the full timeline range [0,$extent), got [$start,$end)")
+    }
+    let clip = clips[0]
+    check_preserve_video_clip(clip, val.size_w, val.size_h)?
+    let src_id = pjson_get_str(clip, "src") ?? ""
+    let .Some(mi) = proj_media_index(val.media.view_of(), src_id) else {
+        fail preserve_video_error("unknown clip source '$src_id'")
+    }
+    let item = val.media[mi]
+    let is_special = item.still || item.is_generator || item.is_comp || item.is_lut
+        || pjson_has(item.json, "generator") || pjson_has(item.json, "comp")
+        || pjson_has(item.json, "take") || pjson_has(item.json, "stream_plate")
+        || pjson_truthy(pjson_get(item.json, "exr_sequence") ?? PJson.Null)
+    if !item.video || is_special || item.path.len() == 0 {
+        fail preserve_video_error("source must be a single encoded video file")
+    }
+    if !is_mp4_or_mov_source(item) {
+        fail preserve_video_error("source container must be MP4 or MOV")
+    }
+    let vcodec = pjson_get_str(item.json, "video_codec") ?? ""
+    if vcodec != "h264" && vcodec != "hevc" && vcodec != "prores" {
+        fail preserve_video_error("unsupported source video codec '$vcodec' (expected h264, hevc or prores)")
+    }
+    if codec_arg is .Some(cg) {
+        if cg != vcodec {
+            fail preserve_video_error("source video codec is '$vcodec'; cannot preserve video as --codec $cg")
+        }
+    }
+    if item.width != val.size_w || item.height != val.size_h {
+        fail preserve_video_error(
+            "source dimensions ${item.width}x${item.height} must match project size ${val.size_w}x${val.size_h}",
+        )
+    }
+    if item.sar_num <= 0 || item.sar_num != item.sar_den {
+        fail preserve_video_error(
+            "source sample aspect ratio ${item.sar_num}:${item.sar_den} must be 1:1",
+        )
+    }
+    let .Some(rot_f) = pjson_py_num(pjson_get(item.json, "rotation") ?? PJson.Int(0)) else {
+        fail preserve_video_error("source video has invalid rotation metadata")
+    }
+    if item.rotation != 0 || rot_f != 0.0 {
+        fail preserve_video_error("rotated source video requires re-encoding")
+    }
+    let pix = pjson_get_str(item.json, "pixel_format") ?? ""
+    if proj_pm_alpha_pix(pix) || pjson_truthy(pjson_get(item.json, "alpha_capable") ?? PJson.Null) {
+        fail preserve_video_error("source video with alpha requires compositing")
+    }
+    let want_pix = if vcodec == "prores" { "yuv422p10le" } else { "yuv420p" }
+    if pix != want_pix {
+        fail preserve_video_error("source pixel format '$pix' must be '$want_pix' to preserve video")
+    }
+    if item.color_range != "tv" || item.color_space != "bt709"
+        || item.color_primaries != "bt709" || item.color_transfer != "bt709" {
+        fail preserve_video_error(
+            "source video must carry explicit limited-range BT.709 tags (range=tv, space=bt709, primaries=bt709, transfer=bt709)",
+        )
+    }
+    let duration = pjson_get_i64(clip, "duration") ?? 0
+    let (tb, src_secs) = check_preserve_video_timing(item, val.rate, duration)?
+    if proj_pic_partial_tail(pjson_clone(clip), proj_media_clone(item), val.rate)? {
+        fail preserve_video_error("source video has a partial trailing frame and requires re-encoding")
+    }
+    let probed = probe_preserve_video_stream(item.path, "preserve-video", "source")?
+    check_preserve_video_source_probe(probed)?
+    if !rat_eq(probed.time_base, tb) || !rat_eq(probed.nominal_rate, val.rate) {
+        fail preserve_video_error("source video stream timing changed or does not match project rate")
+    }
+    PreserveVideoPlan {
+        source_path: item.path.clone(),
+        codec: vcodec.clone(),
+        codec_tag: probed.codec_tag.clone(),
+        rate: val.rate,
+        time_base: tb,
+        timescale: tb.den,
+        seconds: src_secs,
+    }
+}
+
+priv fn preserve_video_movie_timescale(rate: Rational) -> i64 {
+    if rate.num <= 0 { return PROJ_RF_HZ }
+    let g = gcd_i64(rate.num, PROJ_RF_HZ).to_i64()
+    let q = rate.num / g
+    if q > 2_147_483_647 / PROJ_RF_HZ { return PROJ_RF_HZ }
+    q * PROJ_RF_HZ
+}
+
+/// Stream-copies the single source clip's video packets and original track timescale while
+/// rendering the project's audio mix graph (including scalar and keyframed `gain_db`).
+priv fn run_preserve_video_mux(project: PJson, media: [ProjMediaMetadata], plan: PreserveVideoPlan,
+    spec: PreserveVideoMuxSpec)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ProjError } {
+    let rate = proj_rate_of(project)?
+    let video_abs = proj_sv_abs(plan.source_path)
+    let output_abs = proj_sv_abs(spec.output)
+    let stage_parent = proj_sv_parent(output_abs)
+    let args: Vec<str> = []
+    proj_rf_push_strs(mut args, [
+        "ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-xerror",
+        "-nostats", "-progress", "pipe:1", "-copyts", "-start_at_zero",
+        "-protocol_whitelist", "file", "-i", video_abs,
+    ])
+    let env_dir: Option<str> = .None
+    let mix = "[silence]"
+    if spec.audio {
+        let stems = Map.new<str, str>()
+        let (mix_inputs, mix_label, built_env) = proj_mux_mix_build(
+            project, media, rate, 0, spec.end, stems, stage_parent,
+        )?
+        proj_rf_push_strs(mut args, mix_inputs.view_of())
+        mix = move mix_label
+        env_dir = move built_env
+    }
+    defer {
+        if env_dir is .Some(d) { std.sys.Fs.remove_tree(d) ?? () }
+    }
+    proj_rf_push_strs(mut args, [
+        "-map", "0:V:0", "-c:v", "copy", "-video_track_timescale", "${plan.timescale}",
+    ])
+    if plan.codec == "hevc" && plan.codec_tag == "hvc1" {
+        proj_rf_push_strs(mut args, ["-tag:v", "hvc1"])
+    }
+    if spec.audio {
+        proj_rf_push_strs(mut args, ["-map", mix.clone()])
+        if plan.codec == "prores" {
+            proj_rf_push_strs(mut args, ["-c:a", "pcm_s24le"])
+        } else {
+            proj_rf_push_strs(mut args, ["-c:a", "aac", "-b:a", "256k"])
+        }
+    }
+    let movie_scale = preserve_video_movie_timescale(rate)
+    proj_rf_push_strs(mut args, [
+        "-map_metadata", "-1", "-map_chapters", "-1",
+        "-movie_timescale", "${movie_scale}",
+        "-movflags", "+faststart+write_colr", output_abs,
+    ])
+    proj_rf_run(args.view_of(), spec.end, spec.progress, stage_parent)?
+}
+
+priv fn check_preserve_video_staged_probe(info: ProjMediaMetadata,
+    staged: PreserveVideoStreamProbe, plan: PreserveVideoPlan, audio: bool) fails { ProjError } {
+    let vcodec = pjson_get_str(info.json, "video_codec") ?? ""
+    proj_require(vcodec == plan.codec && info.audio == audio, "out",
+        "preserved output streams differ from expected ${plan.codec}")?
+    proj_require(staged.start_pts == 0 && info.video_start.len() == 0, "out",
+        "preserved output video start_pts must be 0 (got ${staged.start_pts})")?
+    proj_require(staged.codec_tag == plan.codec_tag, "out",
+        "preserved output codec tag '${staged.codec_tag}' differs from source '${plan.codec_tag}'")?
+    proj_require(rat_eq(staged.nominal_rate, plan.rate), "out",
+        "preserved output nominal rate ${rat_to_str(staged.nominal_rate)} differs from ${rat_to_str(plan.rate)}")?
+    let .Some(info_tb) = proj_rf_rat_parse(info.video_time_base) else {
+        fail proj_problem("invalid", "out", "preserved output is missing a valid time_base")
+    }
+    proj_require(rat_eq(staged.time_base, plan.time_base) && rat_eq(info_tb, plan.time_base), "out",
+        "preserved output time_base ${rat_to_str(staged.time_base)} differs from source ${rat_to_str(plan.time_base)}")?
+    let .Some(info_secs) = proj_rf_rat_parse(info.seconds) else {
+        fail proj_problem("invalid", "out", "preserved output is missing a valid duration")
+    }
+    proj_require(rat_eq(info_secs, plan.seconds), "out",
+        "preserved output duration ${info.seconds} differs from source ${rat_to_str(plan.seconds)}")?
+}
+
+/// Checks the probed staged output before publishing to confirm stream-copy kept codec, tag, and timing.
+priv fn verify_preserve_video_output(staged_path: str, info: ProjMediaMetadata,
+    plan: PreserveVideoPlan, audio: bool) needs { std.sys.Process } fails { ProjError } {
+    let staged = probe_preserve_video_stream(staged_path, "out", "preserved output")?
+    check_preserve_video_staged_probe(info, staged, plan, audio)?
+}

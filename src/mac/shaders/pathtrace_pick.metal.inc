@@ -266,7 +266,12 @@ kernel void pick_pixel(Tree tree [[buffer(0)]],
                 } else {
                     float2 puv = sample_panel(lamp, u);
                     float3 pt = lamp.origin.xyz + puv.x * lamp.x.xyz + puv.y * lamp.y.xyz;
-                    float3 dd = pt - light_origin(m, origin, pt - origin);
+                    float3 src = light_origin(m, origin, pt - origin);
+                    // Offset the panel endpoint along its geometric normal toward src so
+                    // grazing shadow rays cannot self-intersect the tilted emitter under
+                    // 1-ULP instance-transform rounding (matching pathtrace_restir.metal.inc).
+                    float3 ln = normalize(cross(lamp.x.xyz, lamp.y.xyz));
+                    float3 dd = ray_origin(pt, dot(ln, src - pt) >= 0.f ? ln : -ln) - src;
                     float d2 = dot(dd, dd);
                     if (d2 <= 0.f) continue;
                     dist = sqrt(d2);

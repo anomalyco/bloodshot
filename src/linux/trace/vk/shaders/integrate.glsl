@@ -26,19 +26,7 @@ vec4 fog(Ray r,float t,float walked,float prior) {
     return vec4(color,opacity);
 }
 
-// Local static Mist3D pockets (mirrors transport.h:pt_noise and air.c:pt_mist).
-float mistNoise(vec3 p) {
-    vec3 a=floor(p),u=p-a;
-    u=u*u*(3.-2.*u);
-    ivec3 c=ivec3(clamp(a,vec3(-2.e9),vec3(2.e9)));
-    uint k=uint(c.x)+379u*uint(c.y)+104729u*uint(c.z);
-    vec4 lo=vec4(number(hash32(k)),number(hash32(k+1u)),number(hash32(k+379u)),number(hash32(k+380u)));
-    k+=104729u;
-    vec4 hi=vec4(number(hash32(k)),number(hash32(k+1u)),number(hash32(k+379u)),number(hash32(k+380u)));
-    vec4 q=lo+u.z*(hi-lo);
-    vec2 rows=q.xz+u.x*(q.yw-q.xz);
-    return mix(rows.x,rows.y,u.y);
-}
+// Local static Mist3D pockets (mirrors air.c:pt_mist; shares ptNoise in air.glsl).
 vec2 mistEddy(vec2 p,vec2 axis,float strength) {
     vec2 d=p-axis;
     float a=strength/(.065+dot(d,d));
@@ -47,9 +35,9 @@ vec2 mistEddy(vec2 p,vec2 axis,float strength) {
 float mistFilament(vec3 q,float roll,float seed) {
     float core=saturate(1.-dot(q,q)),a=seed+.47*roll;
     vec3 b=vec3(q.xy,.033*q.z)+vec3(.018,-.035,.04)*roll;
-    vec2 curls=.012*vec2(mistNoise(121.*b+seed),mistNoise(139.*b-seed));
-    curls+=.032*vec2(mistNoise(29.*b+seed),mistNoise(31.*b-seed));
-    curls+=.085*vec2(mistNoise(9.*b+seed),mistNoise(11.*b-seed));
+    vec2 curls=.012*vec2(ptNoise(121.*b+seed),ptNoise(139.*b-seed));
+    curls+=.032*vec2(ptNoise(29.*b+seed),ptNoise(31.*b-seed));
+    curls+=.085*vec2(ptNoise(9.*b+seed),ptNoise(11.*b-seed));
     vec2 p=q.xy+.811*(curls-.063);
     p+=.037*sin(11.*p.yx+cos(7.*p+seed)+a)+.008*sin(53.*p.yx+.12*q.z-a);
     p.x+=.10*sin(6.*p.y+.086*q.z-a);
@@ -87,8 +75,8 @@ vec2 mistColumn(Object o,Ray r,float end,float phase) {
     for (uint j=0u;j<24u;j++) sum+=mistFilament(h+d*mix(a,b,(float(j)+phase)/24.),o.cone.x,seed);
     return vec2(span*mix(mass,sum/24.,o.cone.y),tMid);
 }
-void applyMist(Ray r,float end,Net n,float fogDist,float fogOp,inout vec3 weight,inout vec3 sum) {
-    float phase=draw(Net(n.seed+0x391b31u,n.index),0u);
+void applyMist(Ray r,float end,Net n,uint turn,float fogDist,float fogOp,inout vec3 weight,inout vec3 sum) {
+    float phase=draw(Net(n.seed+0x391b31u+7177u*turn,n.index),0u);
     vec3 optical=vec3(0),source=vec3(0);
     for (uint j=0u;j<cam.mists;j++) {
         Object o=objects[objects[cam.draws-1u-j].light];
@@ -140,32 +128,14 @@ struct Path {
     bool receiver,caustic;
 };
 
-bool glint(Ray ray,uint mask,float width,float pitch,out vec3 color) {
-    if (hasMist && cam.mists!=0u) return false;
-    Hit h=traceRay(ray,mask,0.,far,0u,false);
-    if (h.id==none) {
-        if (cam.shutter.z==0.) return false;
-        color=escaped(ray.d,0.,none,false);
-        return true;
-    }
-    if (hasFog) return false;
-    Object m=objects[h.id];
-    if (hasMaps && m.finish.w==-3. && m.pbr.y!=0.) {
-        if (studioBackface(m,-ray.d)) color=vec3(0);
-        else color=surfaceAt(h,ray,width+pitch*h.t,basis(ray.d),false,false).emission*lampSpecScale(m);
-        return true;
-    }
-    if (m.finish.w==4. || (m.finish.w<=0. && (m.medium.w>1. || m.pbr.y!=0. || peak(m.emit.xyz)<=0.))) return false;
-    color=emitted(h.id,ray.o+h.t*ray.d,-ray.d)*lampSpecScale(m);
-    return true;
-}
+#include "pane.glsl"
 
 bool autoClearShadow() {
     return !hasDispersion && cam.quality.z>0. && cam.history.y==0. && cam.limits.x>0. &&
            cam.reuse.z==0. && cam.quality.y>=4.;
 }
 
-Result integrate(Lens lens,vec2 pos,uint pixel,Net n0) {
+Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
     Net n=n0;
     Result result=Result(vec3(0),vec3(0),none,vec4(0,0,0,60000),vec4(1,1,1,-1),0.);
     bool split=cam.quality.z>0.;
@@ -174,9 +144,10 @@ Result integrate(Lens lens,vec2 pos,uint pixel,Net n0) {
     Path p=Path(primary(lens,pos,n),1u,none,vec3(1),vec3(0),baseSpread,false,false);
     MediumStack media=emptyMedia();
     uint thinCross=0u,maxDepth=uint(cam.quality.y);
-    float pdf=0.,lastDist=0.,width=0.,minAlpha=0.,walked=0.,opacity=0.,lambda=0.;
-    vec3 lastLtPos=vec3(0),lastLtN=vec3(0);
-    bool fogPath=true;
+    float pdf=0.,lastDist=0.,width=0.,minAlpha=0.,walked=0.,opacity=0.,lambda=0.,apparent=0.;
+    vec3 lastLtPos=vec3(0),lastLtN=vec3(0),guideTint=vec3(1);
+    bool fogPath=true,keepGlassN=false;
+    bool guideChain=hasGlass && (cam.mode&0x80000000u)!=0u && !split;
     bool splitActive=false;
     Ray splitRay=p.ray;
     vec3 splitWeight=vec3(0);
@@ -189,7 +160,7 @@ Result integrate(Lens lens,vec2 pos,uint pixel,Net n0) {
             media=emptyMedia();
             thinCross=0u; maxDepth=uint(cam.quality.y);
             pdf=0.; lastDist=0.; width=splitWidth; minAlpha=0.; walked=0.; opacity=0.; lambda=0.;
-            fogPath=false;
+            fogPath=false; guideChain=false;
             n=Net(n0.seed^0x5bd1e995u,n0.index);
         }
         for (uint depth=branch;depth<=maxDepth;depth++) {
@@ -197,15 +168,24 @@ Result integrate(Lens lens,vec2 pos,uint pixel,Net n0) {
             bool terminal=depth==maxDepth;
             Ray r=p.ray;
             Hit hit=traceRay(r,p.mask,0.,far,0u,false);
-            if (hasMist && cam.mists!=0u && p.inside==none && (depth==0u || (depth==1u && pdf==0.)))
-                applyMist(r,hit.t,n,depth==0u ? 0. : walked,opacity,p.weight,result.light);
+            if (hasAir && p.inside==none)
+                p.weight*=airAttenuation(r.o,r.d,hit.t,hash32(n.seed+n.index*53u+key));
+            if (hasPane && cam.panes!=0u) {
+                hit=walkPanes(hit,r,time,n,depth,p.spread,p.mask,p.weight,result.light,pdf,
+                              p.inside==none,depth==0u ? 0. : walked,opacity);
+            } else if (hasMist && cam.mists!=0u && p.inside==none && (depth==0u || (depth==1u && pdf==0.))) {
+                applyMist(r,hit.t,n,0u,depth==0u ? 0. : walked,opacity,p.weight,result.light);
+            }
+            if (hasPane && depth==0u && p.mask==4u) { result.id=paneImage; p.lastGloss=vec3(1); }
+            if (hasGlass && p.mask!=1u) guideChain=false;
             if (hit.id==none) {
                 uint back=depth==0u && cam.backdrop!=none ? pixel : none;
                 result.light+=p.weight*escaped(r.d,pdf,back,terminal);
                 break;
             }
+            if (hasGlass && guideChain) apparent+=hit.t/(p.inside!=none ? objects[p.inside].medium.w : 1.);
             if (depth==0u) {
-                result.id=hit.id;
+                if (!hasPane || result.id!=paneImage) result.id=hit.id;
                 result.normalZ.w=hit.t*dot(r.d,lens.axes[2]);
             } else if (branch==0u && depth==1u) result.second=hit.t;
             Object m=objects[hit.id];
@@ -276,10 +256,11 @@ Result integrate(Lens lens,vec2 pos,uint pixel,Net n0) {
                     width+=flight*p.spread; p.spread=max(p.spread,.35);
                     float fg=cam.tuning.w;
                     if (fg>0.) minAlpha=max(minAlpha,saturate(.35*(fg/(fg+1.))));
-                    p.lastGloss=vec3(0); p.receiver=false; fogPath=false;
+                    p.lastGloss=vec3(0); p.receiver=false; fogPath=false; guideChain=false;
                     pdf=0.; lastDist=0.; lastLtPos=p.ray.o; lastLtN=vec3(0); p.mask=4u;
                     continue;
                 }
+                if (guideChain && peak(sigmaA)>0.) guideTint*=exp(-sigmaA*hit.t);
             }
             if (m.finish.w>0. || (!terminal && m.medium.w<=1. && m.pbr.y==0. && peak(m.emit.xyz)>0.)) {
                 if (hasGlass && p.receiver && p.caustic && p.inside==none && autoClearShadow()) break;
@@ -303,15 +284,16 @@ Result integrate(Lens lens,vec2 pos,uint pixel,Net n0) {
             if (terminal) break;
             width+=p.spread*hit.t;
             Surface s=surfaceAt(hit,r,width,depth==0u ? lens.axes : basis(r.d),depth==0u && p.mask==1u,depth<2u);
-            if (hasGlass && m.medium.w>1. && m.media.w==0. && !s.front &&
-                media.n>0u && media.id[media.n-1u]!=hit.id) {
-                p.inside=mediumStep(media,hit.id,false);
+            uint hitPrio=(hasGlass && hasPrio) ? objPrio(hit.id) : 0u;
+            bool solid=hasGlass && isDielectric(m,hitPrio);
+            if (solid && m.media.w==0. && mediumFalseBoundary(media,hit.id,hitPrio,s.front)) {
+                p.inside=mediumStep(media,hit.id,s.front);
                 if (pdf>0.) lastDist+=hit.t;
                 if (thinCross<16u) { thinCross++; maxDepth++; }
                 p.ray=Ray(surfOffset(s,-s.geometric),r.d);
                 continue;
             }
-            if (m.pbr.y!=0. || (hasGlass && m.finish.w==0. && m.medium.w>1. && m.media.w>0. && peak(m.emit.xyz)>0.)) {
+            if (m.pbr.y!=0. || (solid && m.finish.w==0. && m.media.w>0. && peak(m.emit.xyz)>0.)) {
                 vec3 em=s.emission;
                 float ss=1.,ds=1.;
                 if (m.finish.w==-3.) {
@@ -331,18 +313,31 @@ Result integrate(Lens lens,vec2 pos,uint pixel,Net n0) {
             }
             if (m.finish.w==-3. && m.pbr.y!=0.) break;
             float residual=draw(n,key+11u);
-            float clear=hasGlass && m.medium.w>1. ? m.lamp.w : 0.;
-            bool isGlass=hasGlass && m.medium.w>1. &&
+            float clear=solid ? m.lamp.w : 0.;
+            bool isGlass=solid &&
                          (clear>=1. || (!s.front && p.inside!=none) || mediumHas(media,hit.id) || residual<clear);
-            if (depth==0u) {
-                result.normalZ.xyz=s.axes[2];
+            bool glassBumped=false,smoothCover=false;
+            if (hasGlass && guideChain && solid && clear>=1.) {
+                float tr=m.finish.w==0. ? m.lamp.y : 0.;
+                glassBumped=(hasMaps && m.maps.y>0. && m.detail.y>0.) ||
+                            (hasDetail && (m.finish.y>0. || m.z.w>0.)) || tr>.06;
+                smoothCover=!glassBumped && (m.finish.w==0. || m.finish.w==-6.);
+            }
+            if (depth==0u || (hasGlass && guideChain && !smoothCover)) {
+                if (!keepGlassN) result.normalZ.xyz=s.axes[2];
+                if (depth==0u && glassBumped) keepGlassN=true;
+                if (depth>0u) {
+                    result.normalZ.w=apparent;
+                    if (result.id!=paneImage) result.id=hit.id;
+                }
                 vec3 tint=s.base*mix(s.ao,1.,s.metal);
                 if (hasFuzz && !isGlass && m.finish.w==0. && m.fuzz.w>0.) {
                     float ef=fuzzLtc(max(1.e-5,saturate(dot(-r.d,s.axes[2]))),clamp(m.surface.x,.01,1.)).z;
                     tint=mix(tint,saturate(m.fuzz.xyz)*s.ao,saturate(saturate(m.fuzz.w)*ef));
                 }
+                if (hasGlass && depth>0u && guideChain) tint*=guideTint;
                 result.tintRough=isGlass ? vec4(1,1,1,-.5) : vec4(max(tint,vec3(.002)),s.rough);
-                if (hasPrint && m.finish.w==0. && m.lamp.x>0.) {
+                if (depth==0u && hasPrint && m.finish.w==0. && m.lamp.x>0.) {
                     vec3 ink=m.cone.xyz;
                     if (hasMaps && m.maps.x!=0.) ink*=s.base/max(m.base.xyz,vec3(1.e-5));
                     result.light+=printNegative(ink)*(m.lamp.x/max(1.e-5,cam.quality.w));
@@ -350,6 +345,7 @@ Result integrate(Lens lens,vec2 pos,uint pixel,Net n0) {
                     p.weight*=1.-m.lamp.x;
                 }
             }
+            if (hasGlass && !smoothCover) guideChain=false;
             uint bounce=4u|(4u<<uint(m.closeY.w));
             if (isGlass) {
                 vec3 sn=s.axes[2];
@@ -367,7 +363,7 @@ Result integrate(Lens lens,vec2 pos,uint pixel,Net n0) {
                     vec3 refl=reflect(r.d,sn);
                     vec3 radiance;
                     if (p.inside==none && depth+1u<maxDepth && depth<4u && peak(rSlab)>1.e-7 &&
-                        glint(Ray(surfOffset(s,s.geometric),refl),bounce,width,p.spread,radiance)) {
+                        glint(Ray(surfOffset(s,s.geometric),refl),time,n,depth,bounce,width,p.spread,radiance)) {
                         result.light+=p.weight*rSlab*radiance;
                         rSlab=vec3(0);
                     }
@@ -396,6 +392,8 @@ Result integrate(Lens lens,vec2 pos,uint pixel,Net n0) {
                         p.mask=bounce;
                         p.lastGloss=vec3(1);
                         p.receiver=false;
+                        if (guideChain) result.id=paneImage;
+                        guideChain=false;
                         pdf=0.; lastDist=0.;
                     }
                     p.ray=Ray(surfOffset(s,transmit ? -s.geometric : s.geometric),d);
@@ -411,7 +409,7 @@ Result integrate(Lens lens,vec2 pos,uint pixel,Net n0) {
                     }
                     ior+=m.optic.z*(1./sq(lambda)-1./sq(.5876));
                 }
-                float eta=mediumEta(media,hit.id,ior,s.front,lambda);
+                float eta=mediumEta(media,hit.id,hitPrio,ior,s.front,lambda);
                 float trRough=m.finish.w==0. ? m.lamp.y : 0.;
                 vec3 d=r.d;
                 bool transmit=false,tir=false;
@@ -428,6 +426,7 @@ Result integrate(Lens lens,vec2 pos,uint pixel,Net n0) {
                         p.spread*=eta;
                         p.caustic=true;
                     }
+                    if (trRough>.06) guideChain=false;
                     float trAlpha=max(1.e-4,trRough*trRough);
                     p.spread=max(p.spread,trAlpha);
                     float fg=cam.tuning.w;
@@ -441,7 +440,7 @@ Result integrate(Lens lens,vec2 pos,uint pixel,Net n0) {
                     float chance=(rho.x+rho.y+rho.z)/3.;
                     vec3 radiance;
                     if (ct>0. && p.inside==none && depth+1u<maxDepth && depth<4u &&
-                        glint(Ray(surfOffset(s,s.geometric),d),bounce,width,p.spread,radiance)) {
+                        glint(Ray(surfOffset(s,s.geometric),d),time,n,depth,bounce,width,p.spread,radiance)) {
                         result.light+=p.weight*rho*radiance;
                         chance=0.;
                     }
@@ -461,7 +460,8 @@ Result integrate(Lens lens,vec2 pos,uint pixel,Net n0) {
                     if (abs(eta-1.)<1.e-4 && thinCross<16u) { thinCross++; maxDepth++; }
                 } else {
                     if (spectral) lambda=0.;
-                    if (!tir) p.receiver=false;
+                    if (!tir) { p.receiver=false; if (guideChain) result.id=paneImage; }
+                    guideChain=false;
                     p.mask=bounce;
                     p.lastGloss=vec3(1);
                 }
@@ -483,17 +483,42 @@ Result integrate(Lens lens,vec2 pos,uint pixel,Net n0) {
                 if (traceRay(Ray(surfOffset(s,s.geometric),d),2u,0.,cam.contactRange,0u,true).id!=none)
                     l.kd*=1.-cam.contactLoss;
             }
+            if (hasSkin && (m.closeZ.w>0. || peak(m.media.xyz)>0.) && s.front) {
+                p.weight*=applySubsurface(hit.id,width,n,key,s,l);
+                if (m.lamp.z<=-1. && !(peak(p.weight)>0.)) break;
+            }
             // If the last direct estimate competes with BSDF sampling,
             // trace that complementary ray all the way to a light or dome.
+            float water=0.;
+            vec3 waterN=s.geometric;
+            if (hasDetail && s.water>0.) {
+                if (hasMaps && m.scatter.w!=0.) waterN=s.coatAxes[2];
+                float ci=saturate(-dot(r.d,waterN)),eta=1./1.333;
+                float ct=sqrt(saturate(1.-eta*eta*(1.-ci*ci)));
+                water=s.water*dielectric(ci,eta,ct);
+            }
             bool sources=cam.lights!=0u || cam.envP>0.;
             bool last=depth+1u==maxDepth && !(depth>0u && sources && l.ps+l.pc>0.);
-            bool primarySplit=split && depth==0u;
+            bool primarySplit=split && depth==0u && (!hasPane || result.id!=paneImage);
             if (sources) {
                 Split sun=direct(s,l,n,key,last);
-                result.light+=p.weight*sun.total;
-                if (primarySplit) result.diff+=p.weight*sun.diff;
+                float dry=hasDetail ? 1.-water : 1.;
+                result.light+=p.weight*dry*sun.total;
+                if (primarySplit) result.diff+=p.weight*dry*sun.diff;
             }
             if (last) break;
+            if (hasDetail && water>0.) {
+                float wp=min(.95,max(water,.56*s.water));
+                if (residual<wp) {
+                    p.weight*=water/wp;
+                    p.ray=Ray(surfOffset(s,s.geometric),reflect(r.d,waterN));
+                    p.lastGloss=vec3(1);
+                    pdf=0.; lastDist=0.;
+                    continue;
+                }
+                residual=(residual-wp)/(1.-wp);
+                p.weight*=(1.-water)/(1.-wp);
+            }
             float z=draw(n,key+10u);
             vec3 d=scatter(l,n,key,z,s.axes);
             vec3 normal=hasCoat && z<l.pc ? s.coatAxes[2] : s.axes[2];

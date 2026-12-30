@@ -40,13 +40,18 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
     var pixel:Pixel;
     var gpix:Pixel;
     var mpix:Pixel;
-    if(cam.first!=0u || cam.history.y>0.) {pixel=pixels[i];}
-    else {
+    // Pack the transmitted guide count (guide_n) in pixel.samples bits 16..31 on
+    // intermediate batches (pt_camera caps all sample budgets at 1024).
+    var guideN=0u;
+    if(cam.first!=0u || cam.history.y>0.) {
+        pixel=pixels[i];
+        if(cam.first!=0u) {guideN=pixel.samples>>16u;pixel.samples&=0xffffu;}
+    } else {
         pixel.samples=budget(p);
         if(hasStar && cam.stellar!=0u) {pixel.samples=limb(p,pixel.samples);}
     }
     if(split && cam.first!=0u) {gpix=pixels[i+strip];}
-    if(hasMedia && cam.first!=0u) {mpix=pixels[i+moff];}
+    if((hasMedia || hasMatte) && cam.first!=0u) {mpix=pixels[i+moff];}
     let meter=hasStar && cam.stellar!=0u && cam.quality.z==0.;
     for(var j=cam.first;j<min(cam.end,pixel.samples);j++) {
         let n=Net(seed,j);
@@ -57,18 +62,21 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
             pixel.tintRough=s.tintRough;
             pixel.id=s.id;
             pixel.second=s.second;
-        } else if(s.id!=paneImage && s.id!=pixel.id) {
-            pixel.id=none-1u;
-            pixel.tintRough=vec4f(1,1,1,pixel.tintRough.w);
-        } else if(cam.quality.z>0. && cam.history.y==0. && s.id!=paneImage) {
-            // Online mean over the footprint, persistent across batches.
-            // As on the host, reflected pane rays hold the current mean.
-            let inv=1./f32(j+1u);
-            pixel.normalZ+=(s.normalZ-pixel.normalZ)*inv;
-            pixel.tintRough+=(s.tintRough-pixel.tintRough)*inv;
-            if(s.second>0.) {
-                pixel.second=select(pixel.second+(s.second-pixel.second)*inv,s.second,pixel.second<=0.);
+            if(s.id!=paneImage) {guideN=1u;}
+        } else if(s.id!=paneImage) {
+            if(s.id!=pixel.id) {pixel.id=none-1u;}
+            if((cam.mode&0x10000u)!=0u) {
+                // Online mean over transmitted samples of the footprint, persistent
+                // across batches; reflected pane/glass rays hold the current mean.
+                guideN+=1u;
+                let inv=1./f32(guideN);
+                pixel.normalZ+=(s.normalZ-pixel.normalZ)*inv;
+                pixel.tintRough+=(s.tintRough-pixel.tintRough)*inv;
+                if(s.second>0.) {
+                    pixel.second=select(pixel.second+(s.second-pixel.second)*inv,s.second,pixel.second<=0.);
+                }
             }
+            if(pixel.id==none-1u) {pixel.tintRough=vec4f(1,1,1,pixel.tintRough.w);}
         }
         if(cam.limits.x>0. && peak(s.light)>pixel.third) {
             var v=s.light;
@@ -91,6 +99,12 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
             mpix.total+=vec4f(finiteVec(s.vol),0.);
             mpix.normalZ+=vec4f(finiteVec(s.sky),0.);
             mpix.tintRough+=vec4f(finiteVec(s.trans),0.);
+        }
+        if(hasMatte && s.id<cam.draws) {
+            let mg=(objects[s.id].mask>>16u)&3u;
+            if(mg!=0u) {
+                mpix.worst+=vec4f(select(0.,1.,mg==1u),select(0.,1.,mg==2u),select(0.,1.,mg==3u),0.);
+            }
         }
         if(meter) {pixel.total+=vec4f(s.light,s.meter);}
         else if(split) {pixel.total+=moment(s.diff);gpix.total+=moment(s.light-s.diff);}
@@ -144,8 +158,13 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
             mpix.normalZ=vec4f(mpix.normalZ.xyz*scale,0.);
             mpix.tintRough=vec4f(saturate(mpix.tintRough.xyz/count),0.);
         }
+        if(hasMatte) {
+            let mv=select(mpix.worst.xyz/max(count,1.),vec3f(1.),mpix.worst.xyz==vec3f(count));
+            mpix.worst=vec4f(saturate(mv),0.);
+        }
     }
+    if(cam.end!=cam.count) {pixel.samples|=guideN<<16u;}
     pixels[i]=pixel;
     if(split) {pixels[i+strip]=gpix;}
-    if(hasMedia) {pixels[i+moff]=mpix;}
+    if(hasMedia || hasMatte) {pixels[i+moff]=mpix;}
 }

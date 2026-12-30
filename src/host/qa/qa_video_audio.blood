@@ -9,6 +9,10 @@ namespace bloodshot
 /// normal lossy codec priming/padding (e.g. 1-2 AAC 1024-sample frames) and frame-edge rounding.
 priv const VIDEO_AUDIO_TOLERANCE_MS: f64 = 100.0
 
+/// Upper bound on leading-silence frames prepended when aligning a delayed audio stream to picture
+/// time (128 MiB of stereo f32, ~349 s at 48 kHz), preventing OOM on corrupt container timestamps.
+priv const VIDEO_AUDIO_MAX_PAD_FRAMES: u64 = 16_777_216
+
 /// Picture timing and optional per-frame series carried from `execute_qa_checks` for `--check-audio`.
 priv struct QaPictureContext {
     priv duration_s: f64 = 0.0
@@ -108,8 +112,162 @@ priv fn duration_mismatch_reason(delta_ms: f64, tolerance_ms: f64) -> str {
     "decoded audio is ${mag} ms ${dir} than picture (tolerance ${tol} ms)"
 }
 
-/// Probes and decodes `opts.video_path`'s first audio stream (`0:a:0`), runs the standard audio QA
-/// pipeline when decodable, and records `out.video_audio`.
+priv fn parse_probe_time_base(raw: str) -> Option<(f64, f64)> {
+    let t = raw.trim()
+    if t.is_empty() || t == "N/A" { return .None }
+    let parts = t.split("/")
+    if parts.len() != 2 { return .None }
+    let num = try { std.num.parse_u64(parts[0].trim())? } catch {
+        std.Overflow { .. } | std.Malformed { .. } => return .None
+    }
+    let den = try { std.num.parse_u64(parts[1].trim())? } catch {
+        std.Overflow { .. } | std.Malformed { .. } => return .None
+    }
+    if num == 0u64 || den == 0u64 { return .None }
+    .Some((num.to_f64(), den.to_f64()))
+}
+
+priv fn parse_probe_i64(raw: str) -> Option<i64> {
+    let t = raw.trim()
+    if t.is_empty() || t == "N/A" { return .None }
+    try { .Some(std.num.parse_i64(t)?) } catch {
+        std.Overflow { .. } | std.Malformed { .. } => .None
+    }
+}
+
+priv fn parse_probe_f64(raw: str) -> Option<f64> {
+    let t = raw.trim()
+    if t.is_empty() || t == "N/A" { return .None }
+    let v = try { std.num.parse_f64(t)? } catch {
+        std.Malformed { .. } => return .None
+    }
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+priv fn resolve_stream_start_s(
+    start_pts: Option<i64>,
+    time_base: Option<(f64, f64)>,
+    start_time: Option<f64>,
+) -> f64 {
+    if start_pts is .Some(pts) && time_base is .Some((num, den)) {
+        let s = (pts.to_f64() * num) / den
+        if std.f64.is_finite(s) { return s }
+    }
+    if start_time is .Some(st) && std.f64.is_finite(st) { return st }
+    0.0
+}
+
+/// Parses `ffprobe -of default` stream entries and returns `audio_start_s - video_start_s` for the
+/// first audio stream (`a:0`) relative to the first non-attached-pic video stream (`V:0`).
+/// Missing or `N/A` start timestamps are treated as `0.0`.
+priv fn parse_av_start_offset_s(text: str) -> f64 {
+    let in_stream = false
+    let codec_kind: str = ""
+    let attached_pic = false
+    let start_pts: Option<i64> = .None
+    let time_base: Option<(f64, f64)> = .None
+    let start_time: Option<f64> = .None
+    let video_start: Option<f64> = .None
+    let audio_start: Option<f64> = .None
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln == "[STREAM]" {
+            in_stream = true
+            codec_kind = ""
+            attached_pic = false
+            start_pts = .None
+            time_base = .None
+            start_time = .None
+            continue
+        }
+        if ln == "[/STREAM]" {
+            if in_stream {
+                if codec_kind == "video" && !attached_pic && video_start is .None {
+                    video_start = .Some(resolve_stream_start_s(start_pts, time_base, start_time))
+                } else if codec_kind == "audio" && audio_start is .None {
+                    audio_start = .Some(resolve_stream_start_s(start_pts, time_base, start_time))
+                }
+            }
+            in_stream = false
+            continue
+        }
+        if !in_stream { continue }
+        if ln.starts_with("codec_type=") {
+            codec_kind = ln[11..ln.len()].trim()
+        } else if ln.starts_with("start_pts=") {
+            start_pts = parse_probe_i64(ln[10..ln.len()])
+        } else if ln.starts_with("time_base=") {
+            time_base = parse_probe_time_base(ln[10..ln.len()])
+        } else if ln.starts_with("start_time=") {
+            start_time = parse_probe_f64(ln[11..ln.len()])
+        } else if ln.starts_with("DISPOSITION:attached_pic=") {
+            attached_pic = ln[25..ln.len()].trim() == "1"
+        }
+    }
+    (audio_start ?? 0.0) - (video_start ?? 0.0)
+}
+
+/// Probes `audio_start_s - video_start_s` via `ffprobe` (positive when audio starts after picture).
+priv fn probe_av_start_offset_s(path: str) -> f64 needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = [
+        "-v", "error",
+        "-show_entries", "stream=codec_type,start_pts,time_base,start_time:stream_disposition=attached_pic",
+        "-of", "default",
+        path.clone(),
+    ]
+    cmd.stdout = std.sys.Stream.Capture {}
+    cmd.stderr = std.sys.Stream.Capture {}
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => {
+            fail err(ErrorKind.Io, "failed to probe stream start timestamps of '$path' with ffprobe")
+        }
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) {
+        fail err(ErrorKind.Io, "failed to probe stream start timestamps of '$path' with ffprobe")
+    }
+    parse_av_start_offset_s(ran.stdout)
+}
+
+/// Aligns a decoded stereo `audio.Buffer` onto the picture-local timeline (`t = 0` at the first
+/// video frame) by prepending exact digital silence for `offset_s > 0` or trimming leading samples
+/// for `offset_s < 0`. Returns `.None` when `offset_s` is non-finite or requires more than
+/// `VIDEO_AUDIO_MAX_PAD_FRAMES` of leading silence.
+priv fn align_audio_to_offset(move buf: audio.Buffer, sr: u32, offset_s: f64) -> Option<audio.Buffer> {
+    if !std.f64.is_finite(offset_s) || sr == 0u32 { return .None }
+    let shift_f = offset_s * sr.to_f64()
+    if !std.f64.is_finite(shift_f) { return .None }
+    let raw_frames = buf.frames()
+    if shift_f >= 0.0 {
+        let rounded = std.f64.floor(shift_f + 0.5)
+        if rounded <= 0.0 { return .Some(move buf) }
+        if rounded > VIDEO_AUDIO_MAX_PAD_FRAMES.to_f64() { return .None }
+        let pad_samples = rounded.to_u64() * 2u64
+        let raw_samples = raw_frames * 2u64
+        let samples: Vec<f32> = Vec.filled(pad_samples + raw_samples, 0.0)
+        for i in 0..raw_samples {
+            samples[pad_samples + i] = buf.samples[i]
+        }
+        return .Some(audio.Buffer { sample_rate: sr, samples: move samples })
+    }
+    let rounded = std.f64.floor((-shift_f) + 0.5)
+    if rounded <= 0.0 { return .Some(move buf) }
+    if rounded >= raw_frames.to_f64() {
+        return .Some(audio.Buffer { sample_rate: sr, samples: [] })
+    }
+    let drop_samples = rounded.to_u64() * 2u64
+    let keep_samples = raw_frames * 2u64 - drop_samples
+    let samples: Vec<f32> = Vec.with_capacity(keep_samples)
+    for i in 0..keep_samples {
+        samples.push(buf.samples[drop_samples + i])
+    }
+    .Some(audio.Buffer { sample_rate: sr, samples: move samples })
+}
+
+/// Probes and decodes `opts.video_path`'s first audio stream (`0:a:0`), aligns it to the first
+/// video stream's start PTS, runs the standard audio QA pipeline when decodable, and records
+/// `out.video_audio`.
 priv fn apply_video_audio_check(
     opts: QaCliOptions,
     pic: QaPictureContext,
@@ -124,6 +282,7 @@ priv fn apply_video_audio_check(
         ))
         return
     }
+    let offset_s = probe_av_start_offset_s(opts.video_path)?
 
     let tmp_dir = create_qa_audio_temp_dir()?
     defer { std.sys.Fs.remove_tree(tmp_dir) ?? () }
@@ -175,8 +334,8 @@ priv fn apply_video_audio_check(
         }
     }
     let sr = if buf.sample_rate == 0u32 { audio.SR } else { buf.sample_rate }
-    let frames = buf.frames()
-    if frames == 0 {
+    let raw_frames = buf.frames()
+    if raw_frames == 0 {
         out.video_audio = .Some(VideoAudioReport {
             passed: false,
             has_stream: true,
@@ -194,6 +353,52 @@ priv fn apply_video_audio_check(
         return
     }
 
+    let .Some(aligned) = align_audio_to_offset(move buf, sr, offset_s) else {
+        let end_s = offset_s + raw_frames.to_f64() / sr.to_f64()
+        let delta_ms = (end_s - pic.duration_s) * 1000.0
+        let msg = if !std.f64.is_finite(offset_s) {
+            "audio or video stream start PTS is non-finite"
+        } else if !std.f64.is_finite(delta_ms) || delta_ms.abs() > VIDEO_AUDIO_TOLERANCE_MS {
+            duration_mismatch_reason(delta_ms, VIDEO_AUDIO_TOLERANCE_MS)
+        } else {
+            "audio stream start offset (${ff(offset_s, 3u32)} s) exceeds alignment padding limit"
+        }
+        out.video_audio = .Some(VideoAudioReport {
+            passed: false,
+            has_stream: true,
+            codec: probe.codec_name.clone(),
+            sample_rate: .Some(sr),
+            channels,
+            frames: .Some(raw_frames),
+            picture_duration_s: pic.duration_s,
+            audio_duration_s: .Some(end_s),
+            delta_ms: .Some(delta_ms),
+            tolerance_ms: VIDEO_AUDIO_TOLERANCE_MS,
+            duration_ok: false,
+            error: .Some(msg),
+        })
+        return
+    }
+
+    let frames = aligned.frames()
+    if frames == 0 {
+        out.video_audio = .Some(VideoAudioReport {
+            passed: false,
+            has_stream: true,
+            codec: probe.codec_name.clone(),
+            sample_rate: .Some(sr),
+            channels,
+            frames: .Some(0u64),
+            picture_duration_s: pic.duration_s,
+            audio_duration_s: .Some(0.0),
+            delta_ms: .Some(-pic.duration_s * 1000.0),
+            tolerance_ms: VIDEO_AUDIO_TOLERANCE_MS,
+            duration_ok: false,
+            error: .Some("decoded audio stream ends before picture starts"),
+        })
+        return
+    }
+
     let audio_dur_s = frames.to_f64() / sr.to_f64()
     let delta_ms = (audio_dur_s - pic.duration_s) * 1000.0
     let duration_ok = std.f64.is_finite(delta_ms) && delta_ms.abs() <= VIDEO_AUDIO_TOLERANCE_MS
@@ -203,7 +408,7 @@ priv fn apply_video_audio_check(
         .Some(duration_mismatch_reason(delta_ms, VIDEO_AUDIO_TOLERANCE_MS))
     }
 
-    qa_run_audio_buffer(opts, buf, pic.lumas.view_of(), pic.fps, pic.starts_ns.view_of(), mut out)?
+    qa_run_audio_buffer(opts, aligned, pic.lumas.view_of(), pic.fps, pic.starts_ns.view_of(), mut out)?
     out.video_audio = .Some(VideoAudioReport {
         passed: duration_ok,
         has_stream: true,

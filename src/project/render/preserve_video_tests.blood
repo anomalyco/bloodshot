@@ -1,0 +1,781 @@
+/// Hermetic tests for `project render --preserve-video` packet/timing preservation and fail-closed checks.
+namespace bloodshot
+
+priv fn run_tool_stdout(program: str, args: [str]) -> str
+    needs { std.sys.Process } fails { ProjError } {
+    let cmd = std.sys.command(program)
+    let owned: Vec<str> = Vec.with_capacity(args.len())
+    for i in 0..args.len() { owned.push(args[i].clone()) }
+    cmd.args = owned
+    cmd.timeout_ns = 30_000_000_000u64
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail proj_failed("cannot run $program")
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) {
+        fail proj_failed("$program failed: ${ran.stderr.trim()}")
+    }
+    ran.stdout
+}
+
+/// Returns per-packet `pts,dts,duration,size,flags` CSV for the primary non-attached video stream.
+priv fn probe_video_packets_csv(path: str) -> str
+    needs { std.sys.Process } fails { ProjError } {
+    run_tool_stdout("ffprobe", [
+        "-v", "error", "-protocol_whitelist", "file",
+        "-select_streams", "V:0", "-show_packets",
+        "-show_entries", "packet=pts,dts,duration,size,flags",
+        "-of", "csv=p=0", path.clone(),
+    ])?
+}
+
+/// Returns `ffprobe` stream timing summary (`time_base,start_pts,duration_ts,nb_frames,avg_frame_rate,r_frame_rate`).
+priv fn probe_video_stream_timing(path: str) -> str
+    needs { std.sys.Process } fails { ProjError } {
+    run_tool_stdout("ffprobe", [
+        "-v", "error", "-protocol_whitelist", "file",
+        "-select_streams", "V:0",
+        "-show_entries", "stream=codec_name,time_base,start_pts,duration_ts,nb_frames,avg_frame_rate,r_frame_rate",
+        "-of", "csv=p=0", path.clone(),
+    ])?
+}
+
+/// Returns FFmpeg `framehash` over stream-copied video packets (includes per-packet DTS, PTS,
+/// duration, size, and SHA-256 of the raw compressed packet payload, without decoding).
+priv fn probe_video_packet_hashes(path: str) -> str
+    needs { std.sys.Process } fails { ProjError } {
+    run_tool_stdout("ffmpeg", [
+        "-hide_banner", "-nostdin", "-v", "error",
+        "-protocol_whitelist", "file", "-i", path.clone(),
+        "-map", "0:V:0", "-c", "copy",
+        "-f", "framehash", "-hash", "sha256", "-",
+    ])?
+}
+
+/// Returns FFmpeg `streamhash` over decoded video frames.
+priv fn probe_decoded_video_hash(path: str) -> str
+    needs { std.sys.Process } fails { ProjError } {
+    run_tool_stdout("ffmpeg", [
+        "-hide_banner", "-nostdin", "-v", "error",
+        "-protocol_whitelist", "file", "-i", path.clone(),
+        "-map", "0:V:0", "-f", "streamhash", "-hash", "sha256", "-",
+    ])?
+}
+
+priv fn decode_audio_s16le(path: str, pcm_path: str) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Process } fails { ProjError, std.sys.IoError } {
+    let _ = run_tool_stdout("ffmpeg", [
+        "-hide_banner", "-nostdin", "-v", "error", "-y",
+        "-protocol_whitelist", "file", "-i", path.clone(),
+        "-vn", "-f", "s16le", "-acodec", "pcm_s16le", pcm_path.clone(),
+    ])?
+    std.sys.Fs.read(pcm_path)?
+}
+
+priv fn pcm_bytes_match(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn count_nonempty_lines(text: str) -> u64 {
+    let n: u64 = 0
+    for line in text.split("\n") {
+        if line.trim().len() > 0 { n += 1 }
+    }
+    n
+}
+
+priv fn create_bt709_h264_fixture(path: str, rate: str, frames: i64, with_bframes: bool)
+    needs { std.sys.Process } fails { ProjError } {
+    let bf = if with_bframes { "2" } else { "0" }
+    let _ = run_tool_stdout("ffmpeg", [
+        "-hide_banner", "-nostdin", "-v", "error", "-y",
+        "-f", "lavfi", "-i", "testsrc2=s=64x64:r=${rate}:d=2",
+        "-f", "lavfi", "-i", "sine=f=440:r=48000:d=2",
+        "-frames:v", "${frames}",
+        "-vf", "format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+        "-c:v", "libx264", "-crf", "18", "-bf", bf, "-pix_fmt", "yuv420p",
+        "-color_range", "tv", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+        "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-shortest",
+        "-movflags", "+faststart+write_colr", path.clone(),
+    ])?
+}
+
+priv fn write_single_clip_doc(path: str, src_name: str, rate: str, w: i64, h: i64,
+    clip_json: str, doc_extra: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let extra = if doc_extra.len() > 0 { ",${doc_extra}" } else { "" }
+    let body = "{\"version\":1,\"rate\":\"${rate}\",\"size\":[${w},${h}],\"media\":{\"s\":\"${src_name}\"},\"clips\":[${clip_json}]${extra}}"
+    std.sys.Fs.write_atomic(path, body)?
+}
+
+priv fn assert_preserve_rejected(label: str, args: [str], out_path: str, want_substr: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Process, Host, TextHost }
+    fails { ProjError, std.sys.IoError } {
+    let (rc, stdout, stderr) = proj_test_capture(args)
+    if rc != 2u8 {
+        fail proj_failed("${label}: expected rc=2, got ${rc}; stdout=${stdout}; stderr=${stderr}")
+    }
+    if !stdout.contains("\"field\":\"preserve-video\"") {
+        fail proj_failed("${label}: expected field preserve-video; stdout=${stdout}")
+    }
+    if !stdout.contains(want_substr) {
+        fail proj_failed("${label}: expected '${want_substr}' in stdout=${stdout}")
+    }
+    if std.sys.Fs.exists(out_path)? {
+        fail proj_failed("${label}: output '${out_path}' must not be created on rejection")
+    }
+}
+
+priv fn assert_no_motion_temp_dirs(dir: str) needs { std.sys.Fs } fails { ProjError, std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    for i in 0..entries.len() {
+        if entries[i].name.starts_with(".motion-") {
+            fail proj_failed("leftover temp directory: ${entries[i].name}")
+        }
+    }
+}
+
+test "project.preserve_video: scalar and keyed gain_db keep exact H.264 packets, B-frame timing, and audio parity" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, Host, TextHost
+    } {
+        let dir = "target/bloodshot_preserve_video_h264"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let src = "${dir}/src.mp4"
+        create_bt709_h264_fixture(src, "24", 24, true)?
+        let src_pkts = probe_video_packets_csv(src)?
+        let src_timing = probe_video_stream_timing(src)?
+        let src_hashes = probe_video_packet_hashes(src)?
+        let src_decoded = probe_decoded_video_hash(src)?
+        assert count_nonempty_lines(src_pkts) == 24u64
+        // Confirm B-frames are actually present (first packet has negative DTS).
+        assert src_pkts.contains(",-")
+
+        // 1. Scalar gain_db = -6 via --engine auto (omitted --codec).
+        let scalar_doc = "${dir}/scalar.json"
+        write_single_clip_doc(
+            scalar_doc, "src.mp4", "24", 64, 64,
+            r#"{"id":"c1","src":"s","at":0,"in":0,"duration":24,"track":0,"gain_db":-6}"#,
+            "",
+        )?
+        let scalar_out = "${dir}/scalar_copy.mp4"
+        let (rc1, out1, err1) = proj_test_capture([
+            "render", scalar_doc.clone(), "--preserve-video", "-o", scalar_out.clone(),
+        ])
+        assert rc1 == 0u8 && err1.len() == 0
+        let rec1 = proj_parse_json(out1)?
+        assert pjson_get_bool(rec1, "preserve_video", false)
+        assert (pjson_get_str(rec1, "engine") ?? "") == "ffmpeg"
+        assert (pjson_get_str(rec1, "codec") ?? "") == "h264"
+        assert pjson_get_bool(rec1, "audio", false)
+        assert probe_video_stream_timing(scalar_out)? == src_timing
+        assert probe_video_packets_csv(scalar_out)? == src_pkts
+        assert probe_video_packet_hashes(scalar_out)? == src_hashes
+        assert probe_decoded_video_hash(scalar_out)? == src_decoded
+
+        // Compare decoded audio byte-for-byte against a normal FFmpeg project render.
+        let scalar_ref = "${dir}/scalar_ref.mp4"
+        let (rc_ref, out_ref, _) = proj_test_capture([
+            "render", scalar_doc.clone(), "--engine", "ffmpeg", "--codec", "h264", "-o", scalar_ref.clone(),
+        ])
+        assert rc_ref == 0u8
+        let rec_ref = proj_parse_json(out_ref)?
+        assert !pjson_has(rec_ref, "preserve_video")
+        // Normal render re-encodes video packets, proving --preserve-video avoids a generation.
+        assert probe_video_packet_hashes(scalar_ref)? != src_hashes
+        let pcm_copy = decode_audio_s16le(scalar_out, "${dir}/scalar_copy.pcm")?
+        let pcm_ref = decode_audio_s16le(scalar_ref, "${dir}/scalar_ref.pcm")?
+        assert pcm_copy.len() > 0u64 && pcm_bytes_match(pcm_copy.view_of(), pcm_ref.view_of())
+
+        // 2. Keyframed gain_db (ducking 0 -> -18 -> 0 dB) with explicit --engine ffmpeg --codec h264.
+        let keyed_doc = "${dir}/keyed.json"
+        write_single_clip_doc(
+            keyed_doc, "src.mp4", "24", 64, 64,
+            r#"{"id":"c1","src":"s","at":0,"in":0,"duration":24,"track":0,"gain_db":[{"at":0,"value":0},{"at":8,"value":-18,"ease":"hold"},{"at":16,"value":0,"ease":"linear"}]}"#,
+            "",
+        )?
+        let keyed_out = "${dir}/keyed_copy.mp4"
+        let (rc2, out2, err2) = proj_test_capture([
+            "render", keyed_doc.clone(), "--engine", "ffmpeg", "--codec", "h264",
+            "--preserve-video", "-o", keyed_out.clone(),
+        ])
+        assert rc2 == 0u8 && err2.len() == 0
+        let rec2 = proj_parse_json(out2)?
+        assert pjson_get_bool(rec2, "preserve_video", false)
+        assert probe_video_stream_timing(keyed_out)? == src_timing
+        assert probe_video_packets_csv(keyed_out)? == src_pkts
+        assert probe_video_packet_hashes(keyed_out)? == src_hashes
+        assert probe_decoded_video_hash(keyed_out)? == src_decoded
+
+        let keyed_ref = "${dir}/keyed_ref.mp4"
+        let (rc_kref, _, _) = proj_test_capture([
+            "render", keyed_doc.clone(), "--engine", "ffmpeg", "--codec", "h264", "-o", keyed_ref.clone(),
+        ])
+        assert rc_kref == 0u8
+        let kpcm_copy = decode_audio_s16le(keyed_out, "${dir}/keyed_copy.pcm")?
+        let kpcm_ref = decode_audio_s16le(keyed_ref, "${dir}/keyed_ref.pcm")?
+        assert kpcm_copy.len() > 0u64 && pcm_bytes_match(kpcm_copy.view_of(), kpcm_ref.view_of())
+        // Verify the keyed duck actually changed the audio relative to the flat -6 dB render.
+        assert !pcm_bytes_match(kpcm_copy.view_of(), pcm_copy.view_of())
+        let head_peak = peak_s16_abs(kpcm_copy.view_of(), 2000u64, 8000u64)
+        let mid_peak = peak_s16_abs(kpcm_copy.view_of(), 20000u64, 8000u64)
+        assert head_peak > mid_peak * 4
+
+        // 3. --no-audio also preserves exact video packets and omits audio.
+        let mute_out = "${dir}/mute_copy.mp4"
+        let (rc3, out3, err3) = proj_test_capture([
+            "render", scalar_doc, "--preserve-video", "--no-audio", "-o", mute_out.clone(),
+        ])
+        assert rc3 == 0u8 && err3.len() == 0
+        let rec3 = proj_parse_json(out3)?
+        assert !pjson_get_bool(rec3, "audio", true)
+        assert probe_video_packets_csv(mute_out)? == src_pkts
+        assert probe_video_packet_hashes(mute_out)? == src_hashes
+
+        assert_no_motion_temp_dirs(dir)?
+    }
+}
+
+test "project.preserve_video: ProRes MOV and fractional 24000/1001 H.264 preserve packets and timing" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, Host, TextHost
+    } {
+        let dir = "target/bloodshot_preserve_video_prores_ntsc"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        // ProRes 422 HQ MOV with omitted --codec selects prores and preserves packets + pcm_s24le audio.
+        let pr_src = "${dir}/src.mov"
+        let _ = run_tool_stdout("ffmpeg", [
+            "-hide_banner", "-nostdin", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=s=64x64:r=24:d=1",
+            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1",
+            "-frames:v", "12",
+            "-vf", "format=yuv422p10le,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+            "-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le",
+            "-color_range", "tv", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+            "-c:a", "pcm_s24le", "-ac", "2", "-shortest",
+            "-movflags", "+faststart+write_colr", pr_src.clone(),
+        ])?
+        let pr_doc = "${dir}/prores.json"
+        write_single_clip_doc(
+            pr_doc, "src.mov", "24", 64, 64,
+            r#"{"id":"c1","src":"s","at":0,"in":0,"duration":12,"track":0,"gain_db":-12}"#,
+            "",
+        )?
+        let pr_out = "${dir}/out.mov"
+        let (rc_p, out_p, err_p) = proj_test_capture([
+            "render", pr_doc.clone(), "--preserve-video", "-o", pr_out.clone(),
+        ])
+        assert rc_p == 0u8 && err_p.len() == 0
+        let rec_p = proj_parse_json(out_p)?
+        assert (pjson_get_str(rec_p, "codec") ?? "") == "prores"
+        let pr_acodec = run_tool_stdout("ffprobe", [
+            "-v", "error", "-protocol_whitelist", "file", "-select_streams", "a:0",
+            "-show_entries", "stream=codec_name", "-of", "csv=p=0", pr_out.clone(),
+        ])?
+        assert pr_acodec.trim() == "pcm_s24le"
+        assert probe_video_stream_timing(pr_out)? == probe_video_stream_timing(pr_src)?
+        assert probe_video_packets_csv(pr_out)? == probe_video_packets_csv(pr_src)?
+        assert probe_video_packet_hashes(pr_out)? == probe_video_packet_hashes(pr_src)?
+
+        // ProRes cannot be written to .mp4.
+        let pr_bad_mp4 = "${dir}/bad.mp4"
+        let (rc_pm, out_pm, _) = proj_test_capture([
+            "render", pr_doc, "--preserve-video", "-o", pr_bad_mp4.clone(),
+        ])
+        assert rc_pm == 2u8 && out_pm.contains("prores output must end in .mov")
+        assert !std.sys.Fs.exists(pr_bad_mp4)?
+
+        // Fractional 24000/1001 H.264 with B-frames.
+        let ntsc_src = "${dir}/ntsc.mp4"
+        create_bt709_h264_fixture(ntsc_src, "24000/1001", 24, true)?
+        let ntsc_doc = "${dir}/ntsc.json"
+        write_single_clip_doc(
+            ntsc_doc, "ntsc.mp4", "24000/1001", 64, 64,
+            r#"{"id":"c1","src":"s","at":0,"in":0,"duration":24,"track":0,"gain_db":-3}"#,
+            "",
+        )?
+        let ntsc_out = "${dir}/ntsc_out.mp4"
+        let (rc_n, _, err_n) = proj_test_capture([
+            "render", ntsc_doc, "--preserve-video", "-o", ntsc_out.clone(),
+        ])
+        assert rc_n == 0u8 && err_n.len() == 0
+        assert probe_video_stream_timing(ntsc_out)? == probe_video_stream_timing(ntsc_src)?
+        assert probe_video_packets_csv(ntsc_out)? == probe_video_packets_csv(ntsc_src)?
+        assert probe_video_packet_hashes(ntsc_out)? == probe_video_packet_hashes(ntsc_src)?
+
+        // HEVC (hvc1) MP4 when libx265 is compiled into FFmpeg.
+        let encoders = run_tool_stdout("ffmpeg", ["-hide_banner", "-nostdin", "-v", "error", "-encoders"])?
+        if encoders.contains("libx265") {
+            let hevc_src = "${dir}/hevc.mp4"
+            let _ = run_tool_stdout("ffmpeg", [
+                "-hide_banner", "-nostdin", "-v", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc2=s=64x64:r=24:d=1",
+                "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1",
+                "-frames:v", "12",
+                "-vf", "format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+                "-c:v", "libx265",
+                "-x265-params", "log-level=error:colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited",
+                "-tag:v", "hvc1", "-pix_fmt", "yuv420p",
+                "-color_range", "tv", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+                "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-shortest",
+                "-movflags", "+faststart+write_colr", hevc_src.clone(),
+            ])?
+            let hevc_doc = "${dir}/hevc.json"
+            write_single_clip_doc(
+                hevc_doc, "hevc.mp4", "24", 64, 64,
+                r#"{"id":"c1","src":"s","at":0,"in":0,"duration":12,"track":0,"gain_db":-6}"#,
+                "",
+            )?
+            let hevc_out = "${dir}/hevc_out.mp4"
+            let (rc_hv, out_hv, err_hv) = proj_test_capture([
+                "render", hevc_doc, "--preserve-video", "-o", hevc_out.clone(),
+            ])
+            assert rc_hv == 0u8 && err_hv.len() == 0
+            let rec_hv = proj_parse_json(out_hv)?
+            assert (pjson_get_str(rec_hv, "codec") ?? "") == "hevc"
+            let hv_tag = run_tool_stdout("ffprobe", [
+                "-v", "error", "-protocol_whitelist", "file", "-select_streams", "V:0",
+                "-show_entries", "stream=codec_tag_string", "-of", "csv=p=0", hevc_out.clone(),
+            ])?
+            assert hv_tag.trim() == "hvc1"
+            assert probe_video_stream_timing(hevc_out)? == probe_video_stream_timing(hevc_src)?
+            assert probe_video_packets_csv(hevc_out)? == probe_video_packets_csv(hevc_src)?
+            assert probe_video_packet_hashes(hevc_out)? == probe_video_packet_hashes(hevc_src)?
+        }
+    }
+}
+
+test "project.preserve_video: fails closed before export on incompatible edits, sources, and flags" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, Host, TextHost
+    } {
+        let dir = "target/bloodshot_preserve_video_neg"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let src = "${dir}/src.mp4"
+        create_bt709_h264_fixture(src, "24", 12, false)?
+        let base_doc = "${dir}/base.json"
+        write_single_clip_doc(
+            base_doc, "src.mp4", "24", 64, 64,
+            r#"{"id":"c1","src":"s","at":0,"in":0,"duration":12,"track":0,"gain_db":-6}"#,
+            "",
+        )?
+
+        // Output parent directory must not even be created when rejected.
+        let uncreated_parent = "${dir}/never_created"
+        let out_nope = "${uncreated_parent}/out.mp4"
+
+        // Incompatible CLI flags.
+        assert_preserve_rejected("quality",
+            ["render", base_doc.clone(), "--preserve-video", "--quality", "20", "-o", out_nope.clone()],
+            out_nope, "--quality")?
+        assert_preserve_rejected("keyframes",
+            ["render", base_doc.clone(), "--preserve-video", "--keyframes", "12", "-o", out_nope.clone()],
+            out_nope, "--keyframes")?
+        assert_preserve_rejected("draft",
+            ["render", base_doc.clone(), "--preserve-video", "--draft", "-o", out_nope.clone()],
+            out_nope, "--draft")?
+        assert_preserve_rejected("frame-hashes",
+            ["render", base_doc.clone(), "--preserve-video", "--frame-hashes", "-o", out_nope.clone()],
+            out_nope, "--frame-hashes")?
+        assert_preserve_rejected("transparent",
+            ["render", base_doc.clone(), "--preserve-video", "--transparent", "-o", out_nope.clone()],
+            out_nope, "--transparent")?
+        assert_preserve_rejected("proof-bg",
+            ["render", base_doc.clone(), "--preserve-video", "--proof-bg", "#112233", "-o", out_nope.clone()],
+            out_nope, "--proof-bg")?
+        assert_preserve_rejected("video-mbps",
+            ["render", base_doc.clone(), "--preserve-video", "--video-mbps", "4", "-o", out_nope.clone()],
+            out_nope, "--video-mbps")?
+        assert_preserve_rejected("engine-linear",
+            ["render", base_doc.clone(), "--preserve-video", "--engine", "linear", "-o", out_nope.clone()],
+            out_nope, "--engine auto or --engine ffmpeg")?
+        assert_preserve_rejected("codec-mismatch",
+            ["render", base_doc.clone(), "--preserve-video", "--codec", "hevc", "-o", out_nope.clone()],
+            out_nope, "cannot preserve video as --codec hevc")?
+        assert_preserve_rejected("codec-hw",
+            ["render", base_doc.clone(), "--preserve-video", "--codec", "h264_vaapi", "-o", out_nope.clone()],
+            out_nope, "does not re-encode")?
+        assert_preserve_rejected("subrange-from",
+            ["render", base_doc.clone(), "--preserve-video", "--from", "2", "-o", out_nope.clone()],
+            out_nope, "full timeline range")?
+        assert_preserve_rejected("subrange-to",
+            ["render", base_doc.clone(), "--preserve-video", "--to", "10", "-o", out_nope.clone()],
+            out_nope, "full timeline range")?
+
+        // `still` rejects --preserve-video as usage error.
+        let (rc_still, out_still, _) = proj_test_capture([
+            "still", base_doc.clone(), "--at", "0", "--preserve-video", "-o", "${dir}/s.png",
+        ])
+        assert rc_still == 2u8 && out_still.contains("unrecognized argument: --preserve-video")
+
+        // Incompatible timeline and clip picture edits.
+        let cases: [(str, str, i64, i64, str, str, str)] = [
+            ("two-clips", "24", 64, 64,
+                r#"{"id":"c1","src":"s","at":0,"in":0,"duration":6,"track":0},{"id":"c2","src":"s","at":6,"in":6,"duration":6,"track":0}"#,
+                "", "single clip"),
+            ("trim-in", "24", 64, 64,
+                r#"{"id":"c1","src":"s","at":0,"in":2,"duration":10,"track":0}"#,
+                "", "in=0"),
+            ("trim-out", "24", 64, 64,
+                r#"{"id":"c1","src":"s","at":0,"in":0,"duration":10,"track":0}"#,
+                "", "full source frame count"),
+            ("offset-at", "24", 64, 64,
+                r#"{"id":"c1","src":"s","at":2,"in":0,"duration":12,"track":0}"#,
+                "", "start at frame 0"),
+            ("video-off", "24", 64, 64,
+                r#"{"id":"c1","src":"s","at":0,"in":0,"duration":12,"track":0,"video":false}"#,
+                "", "video is disabled"),
+            ("opacity", "24", 64, 64,
+                r#"{"id":"c1","src":"s","at":0,"in":0,"duration":12,"track":0,"opacity":0.5}"#,
+                "", "opacity must be 1"),
+            ("rect", "24", 64, 64,
+                r#"{"id":"c1","src":"s","at":0,"in":0,"duration":12,"track":0,"rect":[0,0,32,32]}"#,
+                "", "clip rect"),
+            ("speed", "24", 64, 64,
+                r#"{"id":"c1","src":"s","at":0,"in":0,"duration":6,"track":0,"speed":"2"}"#,
+                "", "speed changes"),
+            ("effects", "24", 64, 64,
+                r#"{"id":"c1","src":"s","at":0,"in":0,"duration":12,"track":0,"effects":[{"type":"invert"}]}"#,
+                "", "clip effects"),
+            ("transform", "24", 64, 64,
+                r#"{"id":"c1","src":"s","at":0,"in":0,"duration":12,"track":0,"transform":{"opacity":0.5}}"#,
+                "", "clip transform"),
+            ("blend", "24", 64, 64,
+                r#"{"id":"c1","src":"s","at":0,"in":0,"duration":12,"track":0,"blend":"screen"}"#,
+                "", "blend mode"),
+            ("fit-align", "24", 64, 64,
+                r#"{"id":"c1","src":"s","at":0,"in":0,"duration":12,"track":0,"fit_align":[0,0]}"#,
+                "", "fit_align"),
+            ("size-mismatch", "24", 128, 128,
+                r#"{"id":"c1","src":"s","at":0,"in":0,"duration":12,"track":0}"#,
+                "", "dimensions"),
+            ("rate-mismatch", "30", 64, 64,
+                r#"{"id":"c1","src":"s","at":0,"in":0,"duration":12,"track":0}"#,
+                "", "must match project rate"),
+            ("shutter", "24", 64, 64,
+                r#"{"id":"c1","src":"s","at":0,"in":0,"duration":12,"track":0}"#,
+                r#""shutter_deg":180,"shutter_samples":4"#, "shutter sampling"),
+            ("optical-glow", "24", 64, 64,
+                r#"{"id":"c1","src":"s","at":0,"in":0,"duration":12,"track":0}"#,
+                r#""optical_glow":{"strength":0.25}"#, "optical_glow"),
+        ]
+        for i in 0..cases.len() {
+            let (label, rate, w, h, clips_json, extra, want) = cases[i]
+            let p = "${dir}/case_${label}.json"
+            write_single_clip_doc(p, "src.mp4", rate, w, h, clips_json, extra)?
+            assert_preserve_rejected(label,
+                ["render", p, "--preserve-video", "-o", out_nope.clone()],
+                out_nope, want)?
+        }
+
+        // Incompatible source properties: MKV, full-range color, non-square SAR, delayed start_pts,
+        // and non-integer frame-step time_base (1/1000 at 24 fps).
+        let mkv = "${dir}/src.mkv"
+        let _ = run_tool_stdout("ffmpeg", [
+            "-hide_banner", "-nostdin", "-v", "error", "-y",
+            "-i", src.clone(), "-c", "copy", mkv.clone(),
+        ])?
+        let mkv_doc = "${dir}/mkv.json"
+        write_single_clip_doc(mkv_doc, "src.mkv", "24", 64, 64,
+            r#"{"id":"c1","src":"s","at":0,"in":0,"duration":12,"track":0}"#, "")?
+        assert_preserve_rejected("mkv",
+            ["render", mkv_doc, "--preserve-video", "-o", out_nope.clone()],
+            out_nope, "MP4 or MOV")?
+
+        let pc = "${dir}/pc.mp4"
+        let _ = run_tool_stdout("ffmpeg", [
+            "-hide_banner", "-nostdin", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=s=64x64:r=24:d=1",
+            "-frames:v", "12",
+            "-vf", "format=yuv420p,setparams=range=pc:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+            "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-color_range", "pc", "-colorspace", "bt709", pc.clone(),
+        ])?
+        let pc_doc = "${dir}/pc.json"
+        write_single_clip_doc(pc_doc, "pc.mp4", "24", 64, 64,
+            r#"{"id":"c1","src":"s","at":0,"in":0,"duration":12,"track":0}"#, "")?
+        assert_preserve_rejected("full-range",
+            ["render", pc_doc, "--preserve-video", "-o", out_nope.clone()],
+            out_nope, "yuvj420p")?
+
+        let bt601 = "${dir}/bt601.mp4"
+        let _ = run_tool_stdout("ffmpeg", [
+            "-hide_banner", "-nostdin", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=s=64x64:r=24:d=1",
+            "-frames:v", "12",
+            "-vf", "format=yuv420p,setparams=range=tv:color_primaries=smpte170m:color_trc=smpte170m:colorspace=smpte170m",
+            "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-color_range", "tv", "-color_primaries", "smpte170m", "-color_trc", "smpte170m", "-colorspace", "smpte170m",
+            bt601.clone(),
+        ])?
+        let bt601_doc = "${dir}/bt601.json"
+        write_single_clip_doc(bt601_doc, "bt601.mp4", "24", 64, 64,
+            r#"{"id":"c1","src":"s","at":0,"in":0,"duration":12,"track":0}"#, "")?
+        assert_preserve_rejected("bt601",
+            ["render", bt601_doc, "--preserve-video", "-o", out_nope.clone()],
+            out_nope, "limited-range BT.709")?
+
+        let sar = "${dir}/sar.mp4"
+        let _ = run_tool_stdout("ffmpeg", [
+            "-hide_banner", "-nostdin", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=s=64x64:r=24:d=1",
+            "-frames:v", "12",
+            "-vf", "setsar=2/1,format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+            "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-color_range", "tv", "-colorspace", "bt709", sar.clone(),
+        ])?
+        let sar_doc = "${dir}/sar.json"
+        write_single_clip_doc(sar_doc, "sar.mp4", "24", 64, 64,
+            r#"{"id":"c1","src":"s","at":0,"in":0,"duration":12,"track":0}"#, "")?
+        assert_preserve_rejected("sar",
+            ["render", sar_doc, "--preserve-video", "-o", out_nope.clone()],
+            out_nope, "sample aspect ratio")?
+
+        let delayed = "${dir}/delayed.mp4"
+        let _ = run_tool_stdout("ffmpeg", [
+            "-hide_banner", "-nostdin", "-v", "error", "-y",
+            "-itsoffset", "0.25", "-i", src.clone(),
+            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1",
+            "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-shortest",
+            delayed.clone(),
+        ])?
+        let delayed_doc = "${dir}/delayed.json"
+        write_single_clip_doc(delayed_doc, "delayed.mp4", "24", 64, 64,
+            r#"{"id":"c1","src":"s","at":0,"in":0,"duration":12,"track":0}"#, "")?
+        assert_preserve_rejected("delayed-start",
+            ["render", delayed_doc, "--preserve-video", "-o", out_nope.clone()],
+            out_nope, "start at")?
+
+        let ms_mp4 = "${dir}/ms.mp4"
+        let _ = run_tool_stdout("ffmpeg", [
+            "-hide_banner", "-nostdin", "-v", "error", "-y",
+            "-i", mkv.clone(), "-c", "copy", "-video_track_timescale", "1000", ms_mp4.clone(),
+        ])?
+        let ms_doc = "${dir}/ms.json"
+        write_single_clip_doc(ms_doc, "ms.mp4", "24", 64, 64,
+            r#"{"id":"c1","src":"s","at":0,"in":0,"duration":12,"track":0}"#, "")?
+        assert_preserve_rejected("coarse-timebase",
+            ["render", ms_doc, "--preserve-video", "-o", out_nope.clone()],
+            out_nope, "time_base")?
+
+        // Genuine whole-ms remux into an integer-step 1/24000 time_base (passes all header checks).
+        let ms24k = "${dir}/ms24k.mp4"
+        let _ = run_tool_stdout("ffmpeg", [
+            "-hide_banner", "-nostdin", "-v", "error", "-y",
+            "-i", mkv, "-c", "copy", "-video_track_timescale", "24000", ms24k.clone(),
+        ])?
+        let ms24k_doc = "${dir}/ms24k.json"
+        write_single_clip_doc(ms24k_doc, "ms24k.mp4", "24", 64, 64,
+            r#"{"id":"c1","src":"s","at":0,"in":0,"duration":12,"track":0}"#, "")?
+        assert_preserve_rejected("whole-ms-remux",
+            ["render", ms24k_doc, "--preserve-video", "-o", out_nope.clone()],
+            out_nope, "whole-millisecond quantized timestamps")?
+
+        // Non-identity displaymatrix: vertical flip reports rotation=0.
+        let vflip = "${dir}/vflip.mp4"
+        let _ = run_tool_stdout("ffmpeg", [
+            "-hide_banner", "-nostdin", "-v", "error", "-y",
+            "-display_vflip", "-i", src.clone(), "-c", "copy", vflip.clone(),
+        ])?
+        let vflip_doc = "${dir}/vflip.json"
+        write_single_clip_doc(vflip_doc, "vflip.mp4", "24", 64, 64,
+            r#"{"id":"c1","src":"s","at":0,"in":0,"duration":12,"track":0}"#, "")?
+        assert_preserve_rejected("vflip",
+            ["render", vflip_doc.clone(), "--preserve-video", "-o", out_nope.clone()],
+            out_nope, "orientation")?
+
+        // Missing/unknown color primaries and transfer (even with range=tv, space=bt709).
+        let untagged = "${dir}/untagged.mp4"
+        let _ = run_tool_stdout("ffmpeg", [
+            "-hide_banner", "-nostdin", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=s=64x64:r=24:d=1",
+            "-frames:v", "12",
+            "-vf", "format=yuv420p,setparams=range=tv:color_primaries=unknown:color_trc=unknown:colorspace=bt709",
+            "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-color_range", "tv", "-colorspace", "bt709", untagged.clone(),
+        ])?
+        let untagged_doc = "${dir}/untagged.json"
+        write_single_clip_doc(untagged_doc, "untagged.mp4", "24", 64, 64,
+            r#"{"id":"c1","src":"s","at":0,"in":0,"duration":12,"track":0}"#, "")?
+        assert_preserve_rejected("unknown-color",
+            ["render", untagged_doc, "--preserve-video", "-o", out_nope.clone()],
+            out_nope, "explicit limited-range BT.709")?
+
+        // Confirm no output directory was created and existing output is untouched on both
+        // flag rejection and plan rejection with --replace.
+        assert !std.sys.Fs.exists(uncreated_parent)?
+        let existing = "${dir}/keep.mp4"
+        std.sys.Fs.write_atomic(existing, "sentinel")?
+        let (rc_keep, _, _) = proj_test_capture([
+            "render", base_doc, "--preserve-video", "--quality", "20", "--replace", "-o", existing.clone(),
+        ])
+        assert rc_keep == 2u8
+        assert std.sys.Fs.read_text(existing)? == "sentinel"
+        let (rc_plan_keep, out_plan_keep, _) = proj_test_capture([
+            "render", vflip_doc, "--preserve-video", "--replace", "-o", existing.clone(),
+        ])
+        assert rc_plan_keep == 2u8 && out_plan_keep.contains("\"field\":\"preserve-video\"")
+        assert std.sys.Fs.read_text(existing)? == "sentinel"
+
+        // Help and schema expose --preserve-video / preserve_video.
+        let (rc_h, out_h, _) = proj_test_capture(["render", "--help"])
+        assert rc_h == 0u8 && out_h.contains("--preserve-video")
+        let (rc_s, out_s, _) = proj_test_capture(["schema", "--section", "preserve_video"])
+        assert rc_s == 0u8 && out_s.contains("\"preserve_video\":{")
+    }
+}
+
+priv fn build_probe_meta(path: str, fmt: str, tb: str, frames: Option<i64>, json: PJson) -> ProjMediaMetadata {
+    ProjMediaMetadata {
+        id: "s", video: true, audio: false, still: false,
+        is_generator: false, is_comp: false, is_lut: false,
+        width: 64, height: 64, rotation: 0, frames: frames,
+        rate: "24/1", seconds: "1/2", path: path.clone(),
+        sha256: "", font_sha256: "", needs_layout: false, json: pjson_clone(json),
+        video_time_base: tb.clone(), format_name: fmt.clone(),
+        color_space: "bt709", color_range: "tv",
+        color_transfer: "bt709", color_primaries: "bt709",
+    }
+}
+
+priv fn expect_source_probe_err(raw: str, want: str) -> bool fails { ProjError } {
+    let data = proj_parse_json(raw)?
+    try {
+        let p = parse_preserve_video_probe(data, "preserve-video", "source")?
+        check_preserve_video_source_probe(p)?
+        false
+    } catch {
+        ProjError { field, message, .. } => field == "preserve-video" && message.contains(want),
+    }
+}
+
+priv fn expect_staged_probe_err(raw: str, info: ProjMediaMetadata, plan: PreserveVideoPlan,
+    want: str) -> bool fails { ProjError } {
+    let data = proj_parse_json(raw)?
+    try {
+        let p = parse_preserve_video_probe(data, "out", "preserved output")?
+        check_preserve_video_staged_probe(info, p, plan, false)?
+        false
+    } catch {
+        ProjError { field, message, .. } => field == "out" && message.contains(want),
+    }
+}
+
+test "project.preserve_video: strict probe, orientation, packet PTS, stream_plate, and staged checks" {
+    provide { std.sys.SystemProcess } {
+        let r24 = rat_from_i64(24)
+        let tb = rat_new(1, 12288)?
+        let meta_json = proj_parse_json(
+            r#"{"video_codec":"hevc","pixel_format":"yuv420p","nominal_rate":"24/1","rotation":0}"#
+        )?
+        // Missing format_name is rejected.
+        let no_fmt = build_probe_meta("clip.mp4", "", "1/12288", .Some(12), pjson_clone(meta_json))
+        assert !is_mp4_or_mov_source(no_fmt)
+        let ok_fmt = build_probe_meta("clip.mp4", "mov,mp4,m4a", "1/12288", .Some(12), pjson_clone(meta_json))
+        assert is_mp4_or_mov_source(ok_fmt)
+
+        // Identity displaymatrix + rotate=0 + format.start_time=0 passes.
+        let ok_raw = r#"{"streams":[{"start_pts":0,"codec_tag_string":"hvc1","field_order":"progressive","time_base":"1/12288","r_frame_rate":"24/1","tags":{"rotate":"0"},"side_data_list":[{"displaymatrix":"\n00000000: 65536 0 0\n00000001: 0 65536 0\n00000002: 0 0 1073741824\n","rotation":0}]}],"format":{"format_name":"mov,mp4","start_time":"0.000000"}}"#
+        let ok_probe = parse_preserve_video_probe(proj_parse_json(ok_raw)?, "preserve-video", "source")?
+        check_preserve_video_source_probe(ok_probe)?
+
+        // Source probe rejections: missing format_name, missing/non-zero format.start_time,
+        // unknown/missing field_order, legacy rotate tag (incl uppercase), and vflip displaymatrix.
+        assert expect_source_probe_err(
+            r#"{"streams":[{"start_pts":0,"codec_tag_string":"avc1","field_order":"progressive","time_base":"1/12288","r_frame_rate":"24/1"}],"format":{"start_time":"0.000000"}}"#,
+            "format_name")?
+        assert expect_source_probe_err(
+            r#"{"streams":[{"start_pts":0,"codec_tag_string":"avc1","field_order":"progressive","time_base":"1/12288","r_frame_rate":"24/1"}],"format":{"format_name":"mp4"}}"#,
+            "format.start_time")?
+        assert expect_source_probe_err(
+            r#"{"streams":[{"start_pts":0,"codec_tag_string":"avc1","field_order":"progressive","time_base":"1/12288","r_frame_rate":"24/1"}],"format":{"format_name":"mp4","start_time":"-0.021333"}}"#,
+            "format.start_time")?
+        assert expect_source_probe_err(
+            r#"{"streams":[{"start_pts":0,"codec_tag_string":"avc1","field_order":"unknown","time_base":"1/12288","r_frame_rate":"24/1"}],"format":{"format_name":"mp4","start_time":"0"}}"#,
+            "progressive")?
+        assert expect_source_probe_err(
+            r#"{"streams":[{"start_pts":0,"codec_tag_string":"avc1","time_base":"1/12288","r_frame_rate":"24/1"}],"format":{"format_name":"mp4","start_time":"0"}}"#,
+            "progressive")?
+        assert expect_source_probe_err(
+            r#"{"streams":[{"start_pts":0,"codec_tag_string":"avc1","field_order":"progressive","time_base":"1/12288","r_frame_rate":"24/1","tags":{"ROTATE":"90"}}],"format":{"format_name":"mp4","start_time":"0"}}"#,
+            "orientation")?
+        assert expect_source_probe_err(
+            r#"{"streams":[{"start_pts":0,"codec_tag_string":"avc1","field_order":"progressive","time_base":"1/12288","r_frame_rate":"24/1","side_data_list":[{"displaymatrix":"\n00000000: 65536 0 0\n00000001: 0 -65536 0\n00000002: 0 0 1073741824\n","rotation":0}]}],"format":{"format_name":"mp4","start_time":"0"}}"#,
+            "orientation")?
+
+        // Fallible V:0 packet probe rejects bad JSON, empty packets, missing pts, short packet list,
+        // and missing files, while has_whole_ms_pts preserves its false-on-error semantics.
+        for bad in ["{", r#"{}"#, r#"{"packets":[]}"#, r#"{"packets":[{"pts":0},{}]}"#, r#"{"packets":[{"pts":0}]}"#] {
+            let failed = try {
+                let _ = check_whole_ms_pts_payload(bad, 24, r24, .Some(2))?
+                false
+            } catch { ProjError { field, .. } => field == "preserve-video" }
+            assert failed
+        }
+        assert !check_whole_ms_pts_payload(r#"{"packets":[{"pts":0}]}"#, 24, r24, .Some(1))?
+        let missing = build_probe_meta("target/bloodshot_pv_does_not_exist.mp4", "mp4", "1/24000", .Some(12), pjson_clone(meta_json))
+        let strict_failed = try {
+            let _ = probe_whole_ms_pts_strict(missing, r24)?
+            false
+        } catch { ProjError { field, .. } => field == "preserve-video" }
+        assert strict_failed
+        assert !has_whole_ms_pts(missing, r24)
+
+        // Staged output verification checks present exact start_pts=0, codec_tag, nominal rate, rational time_base.
+        let plan = PreserveVideoPlan {
+            source_path: "clip.mp4", codec: "hevc", codec_tag: "hvc1",
+            rate: r24, time_base: tb, timescale: 12288, seconds: rat_new(1, 2)?,
+        }
+        let eq_tb = parse_preserve_video_probe(proj_parse_json(
+            r#"{"streams":[{"start_pts":0,"codec_tag_string":"hvc1","time_base":"2/24576","r_frame_rate":"48/2"}]}"#
+        )?, "out", "preserved output")?
+        check_preserve_video_staged_probe(ok_fmt, eq_tb, plan, false)?
+        assert expect_staged_probe_err(
+            r#"{"streams":[{"codec_tag_string":"hvc1","time_base":"1/12288","r_frame_rate":"24/1"}]}"#,
+            ok_fmt, plan, "start_pts")?
+        assert expect_staged_probe_err(
+            r#"{"streams":[{"start_pts":-512,"codec_tag_string":"hvc1","time_base":"1/12288","r_frame_rate":"24/1"}]}"#,
+            ok_fmt, plan, "start_pts")?
+        assert expect_staged_probe_err(
+            r#"{"streams":[{"start_pts":0,"codec_tag_string":"hev1","time_base":"1/12288","r_frame_rate":"24/1"}]}"#,
+            ok_fmt, plan, "codec tag")?
+        assert expect_staged_probe_err(
+            r#"{"streams":[{"start_pts":0,"codec_tag_string":"hvc1","time_base":"1/12288","r_frame_rate":"30/1"}]}"#,
+            ok_fmt, plan, "nominal rate")?
+        assert expect_staged_probe_err(
+            r#"{"streams":[{"start_pts":0,"codec_tag_string":"hvc1","time_base":"1/24000","r_frame_rate":"24/1"}]}"#,
+            ok_fmt, plan, "time_base")?
+
+        // Unused stream_plate in media is rejected consistently with --engine ffmpeg.
+        let sp_meta = build_probe_meta("", "", "", .None, proj_parse_json(r#"{"stream_plate":{}}"#)?)
+        sp_meta.id = "unused_sp"
+        let doc = proj_parse_json(
+            r#"{"version":1,"rate":"24","size":[64,64],"media":{"s":"clip.mp4"},"clips":[{"id":"c1","src":"s","at":0,"in":0,"duration":12,"track":0}]}"#
+        )?
+        let val = ProjValidated {
+            rate: r24, size_w: 64, size_h: 64, media: [ok_fmt, sp_meta],
+            children: [], needs_layout: false, pins: Map.new<str, PJson>(),
+        }
+        let sp_rejected = try {
+            let _ = plan_preserve_video(doc, val, 0, 12, .None)?
+            false
+        } catch {
+            ProjError { field, message, .. } => field == "preserve-video" && message.contains("stream-plate"),
+        }
+        assert sp_rejected
+    }
+}

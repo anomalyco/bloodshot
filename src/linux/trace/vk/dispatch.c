@@ -11,23 +11,25 @@
 #endif
 
 static bool mat_ext_unsupported(const BsMatExt *ext,bool visible) {
-  // World-space triplanar_scale (BS_WEATHER_TRIPLANAR) and specular_aa run on Vulkan.
+  // World-space triplanar_scale, specular_aa, and dielectric_priority run on Vulkan.
   return ext && (ext->present_bits || ext->matte_group ||
                  (ext->weather_flags&~(uint32_t)BS_WEATHER_TRIPLANAR) ||
                  (visible && ext->medium_id) ||
-                 ext->dielectric_priority ||
                  ext->weave_warp || ext->weft_finish || ext->weft_anisotropy!=0.f ||
                  ext->sheer || ext->fiber_tt || ext->fiber_tint);
 }
-static bool mat_ext_vk(const Object *o) {
-  const BsMatExt *ext=o->m.finish.w==0.f ? o->ext : NULL;
-  return ext && (((ext->weather_flags&BS_WEATHER_TRIPLANAR) && ext->triplanar_scale>0.f) ||
-                 ext->specular_aa>0.f);
-}
 static bool world_has_mat_ext(const World *w,unsigned bits) {
-  if (!(bits&MapsOn) || !(bits&(TriOn|SpecAaOn))) return false;
-  for (unsigned j=0;j<w->count;j++)
-    if (mat_ext_vk(w->objects+j)) return true;
+  bool want_map=(bits&MapsOn) && (bits&(TriOn|SpecAaOn));
+  bool want_prio=(bits&PrioOn)!=0u;
+  if (!want_map && !want_prio) return false;
+  for (unsigned j=0;j<w->count;j++) {
+    const Object *o=w->objects+j;
+    const BsMatExt *ext=o->m.finish.w==0.f ? o->ext : NULL;
+    if (!ext) continue;
+    if (want_prio && ext->dielectric_priority>0u) return true;
+    if (want_map && (((ext->weather_flags&BS_WEATHER_TRIPLANAR) && ext->triplanar_scale>0.f) ||
+                     ext->specular_aa>0.f)) return true;
+  }
   return false;
 }
 
@@ -40,7 +42,6 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   if (e->budget || c[BS_CAM_HISTORY_COUNT]) return "Vulkan does not support temporal history";
   if (w->spheres) return "Vulkan does not support SphereCloud3D";
   if (w->mediums) return "Vulkan does not support Medium3D";
-  if (w->reveal) return "Vulkan does not support PassReveal3D";
   if (w->fog3.x>0.f || w->fog3.y>0.f || w->fog3.z>0.f ||
       w->air0.y>0.f || w->air0.z>0.f || w->air1.x>0.f || w->air1.y>0.f)
     return "Vulkan does not support extended Fog or Air3D fields";
@@ -51,11 +52,11 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   if (w->bank->deform) return "Vulkan does not support motion blur";
   if (c[BS_CAM_DI_CANDIDATES]) return "Vulkan does not support reservoir reuse";
   if (c[BS_CAM_PROBE_ITERS]) return "Vulkan does not support probe grids";
-  if (c[BS_CAM_AIR_SIGMA_A] || c[BS_CAM_AIR_SIGMA_S]) return "Vulkan does not support participating air";
   if (c[BS_CAM_PHOTONS]) return "Vulkan does not support photon caustics";
   if (w->fire) return "Vulkan does not support plumes";
   if (w->stellar) return "Vulkan does not support stars";
   unsigned key=0;
+  if (c[BS_CAM_AIR_SIGMA_A] || c[BS_CAM_AIR_SIGMA_S]) key|=AirOn;
   if (w->fog0.x) key|=FogOn;
   if (w->mists) key|=MistOn;
   if (c[BS_CAM_CLOSE_TAN_HALF_FOV]) key|=CamMotionOn;
@@ -75,29 +76,32 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
       case BS_DRAW_SPOT: case BS_DRAW_POINT_LIGHT:
         if (m->lamp.y) key|=MapsOn;
         continue;
-      case BS_DRAW_PANE: case BS_DRAW_OPTICAL_SHELL: return "Vulkan does not support pane or shell optics";
+      case BS_DRAW_PANE: key|=PaneOn; if (m->maps.z) key|=MapsOn; continue;
+      case BS_DRAW_OPTICAL_SHELL: key|=PaneOn|GlassOn; break;
       case BS_DRAW_TERRAIN: case BS_DRAW_REGOLITH: return "Vulkan does not support terrain or regolith";
       case BS_DRAW_BOUNCE_CARD: case BS_DRAW_INSTANCE: break;
       default: return "Vulkan does not support this Scene3D draw kind";
     }
     if (m->cone.w==6 && !m->finish.w) return "Vulkan does not support fiber shading";
-    if (m->close_z.w || peak(m->media.xyz)>0) return "Vulkan does not support subsurface scattering";
-    if (m->finish.y || m->detail.w || m->x.w || m->z.w || m->y.w)
-      return "Vulkan does not support procedural surface detail";
+    if (m->close_z.w || peak(m->media.xyz)>0) key|=SkinOn;
+    if (m->finish.y || m->detail.w || m->x.w || m->z.w || m->y.w) key|=DetailOn;
     if (m->finish.w && (m->aux_maps.x || m->aux_maps.y)) return "Vulkan requires auxiliary maps on ordinary instances";
     if (!m->finish.w && m->fuzz.w>0.f) key|=FuzzOn;
     if (!m->finish.w && m->aux_maps.z>0.f && m->aux_maps.w>0.f) key|=PomOn;
     if ((!m->finish.w || pt_is_holdout(m)) && m->lamp.x>0.f) key|=PrintOn;
     bool alpha=pt_alpha_binding(m)!=0.f;
     if (alpha && m->finish.w) return "Vulkan requires alpha maps on ordinary instances";
-    if (m->medium.w>1 && (peak(m->scatter.xyz)>0 || (!alpha && m->optic.w>0))) key|=ScatterOn;
+    bool prio_diel=!m->finish.w && o->ext && o->ext->dielectric_priority>0u &&
+                   m->medium.w==1.f && m->media.w==0.f;
+    if ((m->medium.w>1 || prio_diel) && (peak(m->scatter.xyz)>0 || (!alpha && m->optic.w>0))) key|=ScatterOn;
     if (w->bank->meshes[o->mesh].span.count&PaintBit) key|=Painted|GlossOn;
     if (alpha) key|=MapsOn|AlphaOn;
     if (m->maps.x || m->maps.y || m->maps.z || m->pbr.x || m->pbr.y || m->pbr.z ||
-        m->scatter.w || m->aux_maps.x || m->aux_maps.y) key|=MapsOn;
+        m->scatter.w || m->aux_maps.x || m->aux_maps.y || m->y.w) key|=MapsOn;
     if (!m->finish.w && o->ext) {
       if ((o->ext->weather_flags&BS_WEATHER_TRIPLANAR) && o->ext->triplanar_scale>0.f) key|=TriOn;
       if (o->ext->specular_aa>0.f) key|=SpecAaOn;
+      if (o->ext->dielectric_priority>0u) { key|=PrioOn; if (prio_diel) key|=GlassOn; }
     }
     if (m->finish.x) key|=CoatOn;
     if (m->film.w!=1 || m->emit.w || m->finish.x || m->base.w>0 || m->pbr.x || m->pbr.z) key|=GlossOn;
@@ -106,7 +110,7 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   // The transport comparison mode asks for a single unspecialized path.
   // Keep shadow behavior, fog, and dispersion tied to the scene (DispersionOn
   // disables autoClearShadow), even on this variant.
-  if (e->control&Generic) key|=MapsOn|GlossOn|GlassOn|CoatOn|SunOn|AlphaOn|Painted|HoldoutOn|TriOn|SpecAaOn|FuzzOn|PomOn|PrintOn|CamMotionOn|ScatterOn|MistOn;
+  if (e->control&Generic) key|=MapsOn|GlossOn|GlassOn|CoatOn|SunOn|AlphaOn|Painted|HoldoutOn|TriOn|SpecAaOn|FuzzOn|PomOn|PrintOn|CamMotionOn|ScatterOn|MistOn|PrioOn|AirOn|SkinOn|PaneOn|DetailOn;
   *bits=key;
   return NULL;
 }
@@ -133,7 +137,7 @@ static const char *capacity(const Vulkan *v,const Exposure *e,unsigned bits) {
   }
   size_t tail=lt ? lt : 16;
   bool has_ext=world_has_mat_ext(w,bits);
-  size_t ext_bytes=has_ext ? (((size_t)w->count*8u+15u)&~(size_t)15u) : 0;
+  size_t ext_bytes=has_ext ? (((size_t)w->count*12u+15u)&~(size_t)15u) : 0;
   if (limit<sizeof(Batch) || tail>limit-sizeof(Batch) ||
       ext_bytes>limit-sizeof(Batch)-tail || (has_ext && tail/4>UINT32_MAX))
     return "Vulkan light tree exceeds storage buffer range";
@@ -167,16 +171,17 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
   }
   // Keep cam.tree[] non-empty for std430 runtime-array binding and keep
   // DrawPacket staging 16-byte aligned (bs_light_tree_buffer_size is 64B-aligned).
-  // When active, append per-draw (triplanar_scale, specular_aa) pairs after tail
-  // so ext_base = tail/4 is always nonzero and no extra binding is needed.
+  // When active, append per-draw (triplanar_scale, specular_aa, dielectric_priority)
+  // triples after tail so ext_base = tail/4 is nonzero with no extra binding
+  // (DrawPacket.mask already carries raw Span.count flags on Vulkan).
   size_t tail=lt ? lt : 16;
   bool has_ext=world_has_mat_ext(w,bits);
-  size_t ext_bytes=has_ext ? (((size_t)w->count*8u+15u)&~(size_t)15u) : 0;
+  size_t ext_bytes=has_ext ? (((size_t)w->count*12u+15u)&~(size_t)15u) : 0;
   size_t cam_bytes=sizeof(Batch)+tail+ext_bytes;
-  Batch b={.width=e->width,.height=e->height,.mode=e->control,.count=w->c[BS_CAM_SPP],
+  Batch b={.width=e->width,.height=e->height,.mode=e->control|(e->guide ? 0x80000000u : 0u),.count=w->c[BS_CAM_SPP],
     .draws=w->count,.lights=w->light_count,.sky=v->atlas.offset,.light_tree=lt ? 1u : 0u,.env_p=w->env_p,
     .sw=w->dome ? w->dome->width : 1,.sh=w->dome ? w->dome->height : 1,
-    .backdrop=e->backdrop ? 0 : UINT32_MAX,.map_pitch=w->map_pitch,.pilots=w->pilots,.mists=w->mists,
+    .backdrop=e->backdrop ? 0 : UINT32_MAX,.panes=w->panes ? 1u : 0u,.map_pitch=w->map_pitch,.pilots=w->pilots,.mists=w->mists,
     .contact_range=w->contact_range,.contact_loss=w->contact_loss,
     .fog_sun_inscatter=w->fog_sun_inscatter,.fog_anisotropy=w->fog_anisotropy,
     .ext_base=has_ext ? (uint32_t)(tail/4) : 0u,
@@ -194,13 +199,15 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
     for (unsigned j=0;j<w->count;j++) {
       const Object *o=w->objects+j;
       const BsMatExt *ext=o->m.finish.w==0.f ? o->ext : NULL;
-      float pair[2]={
-        (ext && (ext->weather_flags&BS_WEATHER_TRIPLANAR)) ? ext->triplanar_scale : 0.f,
-        ext ? ext->specular_aa : 0.f,
-      };
-      memcpy(dst+(size_t)j*8u,pair,sizeof pair);
+      float tri=(ext && (ext->weather_flags&BS_WEATHER_TRIPLANAR)) ? ext->triplanar_scale : 0.f;
+      float aa=ext ? ext->specular_aa : 0.f;
+      uint32_t prio=ext ? (ext->dielectric_priority&0xffu) : 0u;
+      char *slot=dst+(size_t)j*12u;
+      memcpy(slot,&tri,4);
+      memcpy(slot+4,&aa,4);
+      memcpy(slot+8,&prio,4);
     }
-    size_t used=(size_t)w->count*8u;
+    size_t used=(size_t)w->count*12u;
     if (ext_bytes>used) memset(dst+used,0,ext_bytes-used);
   }
   DrawPacket *objects=(DrawPacket *)((char *)v->frame.host+cam_bytes);
@@ -240,10 +247,11 @@ static const char *expose(Vulkan *v,VkDenoise *dn,Exposure *e,uint64_t owner,uns
   unsigned denoise_passes=split ? (unsigned)c[BS_CAM_DENOISE_PASSES] : 0u;
   const char *aov_dir=getenv("BLOODSHOT_AOV_DIR");
   bool has_aov=aov_dir && aov_dir[0]!='\0';
+  bool keep_raw=has_aov || e->world->reveal;
   VkPipeline p=NULL;
   BS_CHECK(bs_vk_pipeline(v,bits,&p));
   bool gpu_denoise=split && vk_denoise_eligible(v,e,samples);
-  bool defer_out=gpu_denoise && has_aov;
+  bool defer_out=gpu_denoise && keep_raw;
   if (gpu_denoise) {
     const char *dn_err=vk_denoise_prepare(v,dn,n,denoise_passes,defer_out);
     if (dn_err) {
@@ -255,7 +263,7 @@ static const char *expose(Vulkan *v,VkDenoise *dn,Exposure *e,uint64_t owner,uns
         fprintf(stderr,"trace: vulkan denoiser falling back to CPU (%s)\n",dn_err);
     }
   }
-  bool need_host_raw=!gpu_denoise || has_aov;
+  bool need_host_raw=!gpu_denoise || keep_raw;
   size_t read_bytes=need_host_raw ? raw_bytes : plane_bytes;
   BS_CHECK(bs_vk_begin(v));
   unsigned built=0;

@@ -22,10 +22,11 @@ bool tissue_hit(World scene, device const Object &o, device const Vertex *mesh,
         SphereQueryHit sh = sphere_query_closest(scene.spheres, ray(start, -axis, 0.f, distance), 2u, distance, time);
         if (!sh.hit || sh.instance_id != id) return false;
         float3 hp = start - sh.distance * axis;
-        float3 n = sphere_hit_frame(scene.spheres, sh.primitive_id, time, axis, hp);
+        float3 unitP = float3(0.f, 1.f, 0.f);
+        float3 n = sphere_hit_frame(scene.spheres, sh.primitive_id, time, axis, hp, unitP);
         if (dot(n, axis) * side < .66f) return false;
         if (has_maps && hasMetalMap) {
-            float metal = sphere_surface(o, bank, scene.spheres, sh.primitive_id, n,
+            float metal = sphere_surface(o, bank, scene.spheres, sh.primitive_id, n, unitP,
                                          axis, pitch, cone_footprint(-axis, pitch)).metallic;
             if (tissue_metal_reject(metal, metal_u)) return false;
         }

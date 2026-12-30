@@ -1,7 +1,7 @@
 // Next-event estimation, MIS, environment dome, and emitter evaluation.
 // Included in path.comp (GLSL 460). Parity with light.c, aperture.h, dome.c,
 // and gpu/{light,aperture,reuse}.wgsl.inc (stars, probes, reservoirs, fibers,
-// plumes, air, and optical panes are gated out by the caller).
+// plumes and optical panes are gated out by the caller).
 
 struct LightSample {
     vec3 d;
@@ -435,5 +435,6 @@ Split direct(Surface s, Closure l, Net n, uint key, bool last) {
     if (peak(vis.xyz) <= 0.0) return zero;
     // A BSDF continuation ray stops on an ignored shadow_group occluder, so NEE owns the full weight.
     if (vis.w > 0.0 && w > 1.e-12 && w < 1.0) { flux /= w; diff /= w; }
+    if (hasAir) vis.xyz *= airAttenuation(p, light.d, light.dist, hash32(n.seed + n.index * 53u + key + 5u));
     return Split(vis.xyz * flux, vis.xyz * diff);
 }

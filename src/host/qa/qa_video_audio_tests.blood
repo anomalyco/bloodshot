@@ -216,3 +216,220 @@ test "qa.video_audio: checks delivered AAC stream, durations, missing/silent tra
         }
     }
 }
+
+priv fn build_cue_burst_wav(sample_rate: u32, duration_s: f64, onset_s: f64, burst_s: f64) -> audio.Buffer {
+    let total = (duration_s * sample_rate.to_f64() + 0.5).to_u64()
+    let start = (onset_s * sample_rate.to_f64() + 0.5).to_u64()
+    let stop = std.num.min<u64>(total, ((onset_s + burst_s) * sample_rate.to_f64() + 0.5).to_u64())
+    let samples: Vec<f32> = Vec.filled(total * 2, 0.0)
+    let sr_f = sample_rate.to_f64()
+    for fi in start..stop {
+        let t = (fi - start).to_f64() / sr_f
+        let v = (0.5 * std.f64.sin(2.0 * std.f64.PI * 1000.0 * t)).to_f32()
+        samples[fi * 2] = v
+        samples[fi * 2 + 1] = v
+    }
+    audio.Buffer { sample_rate, samples: move samples }
+}
+
+priv fn mux_offset_mov(
+    video_in: str,
+    video_offset: str,
+    wav_in: str,
+    audio_offset: str,
+    out_path: str,
+    audio_codec: str,
+) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = ["-y", "-v", "error", "-nostdin"]
+    if video_offset.len() > 0 {
+        args.push("-itsoffset")
+        args.push(video_offset.clone())
+    }
+    args.push("-i")
+    args.push(video_in.clone())
+    if audio_offset.len() > 0 {
+        args.push("-itsoffset")
+        args.push(audio_offset.clone())
+    }
+    args.push("-i")
+    args.push(wav_in.clone())
+    args.push("-map"); args.push("0:v:0")
+    args.push("-map"); args.push("1:a:0")
+    args.push("-c:v"); args.push("copy")
+    args.push("-c:a"); args.push(audio_codec.clone())
+    if audio_codec == "aac" {
+        args.push("-b:a"); args.push("128k")
+    }
+    args.push(out_path.clone())
+    run_qa_ffmpeg(move args)?
+}
+
+test "qa.video_audio: honors muxed audio start PTS relative to video start PTS" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("qa-video-audio-pts")
+        let root = "target/qa-video-audio-pts-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        let src_dir = std.path.join_in(flavor, root, "src")
+        std.sys.Fs.make_dir_all(src_dir)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 40 CFR 32x16 frames @ 20 fps = 2.0 s, single luma step at frame 10 (t = 0.50 s).
+        let dark: Vec<u8> = Vec.filled(32 * 16 * 3, 32u8)
+        let bright: Vec<u8> = Vec.filled(32 * 16 * 3, 220u8)
+        for f in 0..40u64 {
+            let p = std.path.join_in(flavor, src_dir, write_padded_name("f", f))
+            let rgb = if f < 10u64 { dark.clone() } else { bright.clone() }
+            save_rgb_png(p, bloodshot.measure.RgbImage { width: 32u32, height: 16u32, rgb: move rgb })?
+        }
+        let in_pat = std.path.join_in(flavor, src_dir, "f%03d.png")
+        let vid_only = std.path.join_in(flavor, root, "video.mp4")
+        assert run_qa_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-framerate", "20", "-i", in_pat,
+            "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
+            vid_only.clone(),
+        ])?
+
+        // 2.0 s stereo WAV with a sharp 1 kHz burst at 0.50..0.60 s and bit-exact silence elsewhere.
+        let wav_cue = std.path.join_in(flavor, root, "cue.wav")
+        let cue_buf = build_cue_burst_wav(48000u32, 2.0, 0.5, 0.1)
+        let cue_bytes = encode_wav_i16_with(
+            cue_buf,
+            WavEncodeOptions { silent_windows: [Span.new(0, 2_000_000_000)] },
+        )?
+        std.sys.Fs.write(wav_cue, cue_bytes)?
+
+        let wav_tone = std.path.join_in(flavor, root, "tone.wav")
+        write_wav_i16(wav_tone, build_faded_tone(48000u32, 2.0, db_to_linear(-15.0)))?
+
+        let mov_aligned = std.path.join_in(flavor, root, "aligned.mov")
+        let mov_late = std.path.join_in(flavor, root, "late.mov")
+        let mov_early = std.path.join_in(flavor, root, "early.mov")
+        let mov_shared = std.path.join_in(flavor, root, "shared.mov")
+        let mp4_late_aac = std.path.join_in(flavor, root, "late_aac.mp4")
+        let mov_late_tone = std.path.join_in(flavor, root, "late_tone.mov")
+
+        assert mux_offset_mov(vid_only, "", wav_cue, "", mov_aligned, "pcm_s16le")?
+        assert mux_offset_mov(vid_only, "", wav_cue, "0.75", mov_late, "pcm_s16le")?
+        assert mux_offset_mov(vid_only, "0.25", wav_cue, "", mov_early, "pcm_s16le")?
+        assert mux_offset_mov(vid_only, "1.0", wav_cue, "1.0", mov_shared, "pcm_s16le")?
+        assert mux_offset_mov(vid_only, "", wav_cue, "0.75", mp4_late_aac, "aac")?
+        assert mux_offset_mov(vid_only, "", wav_tone, "0.75", mov_late_tone, "pcm_s16le")?
+
+        let cues_spec = "hit:0.5,late:1.25,early:0.25"
+
+        // (a) Aligned baseline: 2.0 s endpoint, cue lands at 500 ms.
+        let (_, out_aligned, _) = invoke_qa_cli([
+            "--video", mov_aligned, "--check-audio", "--cues", cues_spec.clone(), "--json",
+        ])
+        let ja = assert_no_nan_json(out_aligned)?
+        let va_a = ja.get("video_audio")?
+        assert va_a.get("duration_ok")? == std.json.Value.Bool { value: true }
+        assert (stream_json_f64(va_a.get("audio_duration_s")?) - 2.0).abs() < 0.01
+        let std.json.Value.List { items: cues_a } = ja.get("cues")? else { assert false; return }
+        assert (stream_json_f64(cues_a[0].get("audio_ms")?) - 500.0).abs() <= 15.0
+        assert stream_json_f64(cues_a[0].get("delta_ms")?).abs() <= 15.0
+
+        // (b) Audio delayed +750 ms: output differs, endpoint is 2.75 s (+750 ms), cue shifts to 1250 ms.
+        let (rc_late, out_late, _) = invoke_qa_cli([
+            "--video", mov_late, "--check-audio", "--cues", cues_spec.clone(), "--json",
+        ])
+        assert out_late != out_aligned
+        assert rc_late == 1u8
+        let jl = assert_no_nan_json(out_late)?
+        let va_l = jl.get("video_audio")?
+        assert va_l.get("passed")? == std.json.Value.Bool { value: false }
+        assert va_l.get("duration_ok")? == std.json.Value.Bool { value: false }
+        assert (stream_json_f64(va_l.get("audio_duration_s")?) - 2.75).abs() < 0.01
+        assert (stream_json_f64(va_l.get("delta_ms")?) - 750.0).abs() < 5.0
+        assert json_str_or_empty(va_l.get("error")?).contains("longer")
+        let std.json.Value.List { items: cues_l } = jl.get("cues")? else { assert false; return }
+        assert cues_l[0].get("delta_ms")? is std.json.Value.Null
+        assert stream_json_f64(cues_l[0].get("audio_onset")?) < 0.001
+        assert (stream_json_f64(cues_l[1].get("audio_ms")?) - 1250.0).abs() <= 15.0
+        assert stream_json_f64(cues_l[1].get("audio_onset")?) > 0.05
+
+        // (c) Audio 250 ms early relative to video (video starts at 0.25 s): endpoint 1.75 s, cue at 250 ms.
+        let (rc_early, out_early, _) = invoke_qa_cli([
+            "--video", mov_early, "--check-audio", "--cues", cues_spec.clone(), "--json",
+        ])
+        assert rc_early == 1u8
+        let je = assert_no_nan_json(out_early)?
+        let va_e = je.get("video_audio")?
+        assert va_e.get("passed")? == std.json.Value.Bool { value: false }
+        assert va_e.get("duration_ok")? == std.json.Value.Bool { value: false }
+        assert (stream_json_f64(va_e.get("audio_duration_s")?) - 1.75).abs() < 0.01
+        assert (stream_json_f64(va_e.get("delta_ms")?) + 250.0).abs() < 5.0
+        assert json_str_or_empty(va_e.get("error")?).contains("shorter")
+        let std.json.Value.List { items: cues_e } = je.get("cues")? else { assert false; return }
+        assert cues_e[0].get("delta_ms")? is std.json.Value.Null
+        assert (stream_json_f64(cues_e[2].get("audio_ms")?) - 250.0).abs() <= 15.0
+        assert stream_json_f64(cues_e[2].get("audio_onset")?) > 0.05
+
+        // (d) Both streams share a non-zero start PTS (1.0 s): relative offset is 0, stays aligned.
+        let (_, out_shared, _) = invoke_qa_cli([
+            "--video", mov_shared, "--check-audio", "--cues", cues_spec.clone(), "--json",
+        ])
+        let js = assert_no_nan_json(out_shared)?
+        let va_s = js.get("video_audio")?
+        assert va_s.get("passed")? == std.json.Value.Bool { value: true }
+        assert va_s.get("duration_ok")? == std.json.Value.Bool { value: true }
+        assert (stream_json_f64(va_s.get("audio_duration_s")?) - 2.0).abs() < 0.01
+        assert stream_json_f64(va_s.get("delta_ms")?).abs() < 5.0
+        let std.json.Value.List { items: cues_s } = js.get("cues")? else { assert false; return }
+        assert (stream_json_f64(cues_s[0].get("audio_ms")?) - 500.0).abs() <= 15.0
+        assert stream_json_f64(cues_s[0].get("delta_ms")?).abs() <= 15.0
+
+        // (e) Delayed AAC MP4 (+750 ms with encoder priming): endpoint ~2.75 s, cue ~1250 ms.
+        let (rc_aac, out_aac, _) = invoke_qa_cli([
+            "--video", mp4_late_aac, "--check-audio", "--cues", cues_spec, "--json",
+        ])
+        assert rc_aac == 1u8
+        let j_aac = assert_no_nan_json(out_aac)?
+        let va_aac = j_aac.get("video_audio")?
+        assert va_aac.get("duration_ok")? == std.json.Value.Bool { value: false }
+        assert (stream_json_f64(va_aac.get("audio_duration_s")?) - 2.75).abs() < 0.05
+        assert (stream_json_f64(va_aac.get("delta_ms")?) - 750.0).abs() < 50.0
+        let std.json.Value.List { items: cues_aac } = j_aac.get("cues")? else { assert false; return }
+        assert cues_aac[0].get("delta_ms")? is std.json.Value.Null
+        assert (stream_json_f64(cues_aac[1].get("audio_ms")?) - 1250.0).abs() <= 25.0
+        assert stream_json_f64(cues_aac[1].get("audio_onset")?) > 0.05
+
+        // (f) Leading silence from +750 ms delay does not trigger bogus LUFS, clipping, or DC failures.
+        let (rc_tone, out_tone, _) = invoke_qa_cli(["--video", mov_late_tone, "--check-audio", "--json"])
+        assert rc_tone == 1u8
+        let jt = assert_no_nan_json(out_tone)?
+        assert jt.get("audio")?.get("passed")? == std.json.Value.Bool { value: true }
+        let checks = jt.get("audio")?.get("checks")?
+        assert checks.get("lufs")? == std.json.Value.Bool { value: true }
+        assert checks.get("clipping")? == std.json.Value.Bool { value: true }
+        assert checks.get("dc")? == std.json.Value.Bool { value: true }
+        assert jt.get("video_audio")?.get("duration_ok")? == std.json.Value.Bool { value: false }
+        assert (stream_json_f64(jt.get("video_audio")?.get("delta_ms")?) - 750.0).abs() < 5.0
+    }
+}
+
+test "qa.video_audio: parses relative stream start PTS and bounds buffer alignment" {
+    // Missing or N/A timestamps default to 0.
+    let na = "[STREAM]\ncodec_type=video\nstart_pts=N/A\ntime_base=1/1000\nstart_time=N/A\n[/STREAM]\n[STREAM]\ncodec_type=audio\nstart_pts=N/A\nstart_time=N/A\n[/STREAM]\n"
+    assert parse_av_start_offset_s(na) == 0.0
+    assert parse_av_start_offset_s("") == 0.0
+
+    // Skips attached_pic cover art and prefers exact start_pts * time_base over rounded start_time.
+    let cover = "[STREAM]\ncodec_type=video\nstart_pts=9000\ntime_base=1/1000\nDISPOSITION:attached_pic=1\n[/STREAM]\n[STREAM]\ncodec_type=video\nstart_pts=2560\ntime_base=1/10240\nDISPOSITION:attached_pic=0\n[/STREAM]\n[STREAM]\ncodec_type=audio\nstart_pts=48000\ntime_base=1/48000\nstart_time=0.999000\n[/STREAM]\n"
+    assert (parse_av_start_offset_s(cover) - 0.75).abs() < 1.0e-12
+
+    // Falls back to signed start_time when start_pts is missing, and handles negative start_pts.
+    let fb = "[STREAM]\ncodec_type=video\nstart_time=1.000000\n[/STREAM]\n[STREAM]\ncodec_type=audio\nstart_time=0.750000\n[/STREAM]\n"
+    assert (parse_av_start_offset_s(fb) + 0.25).abs() < 1.0e-12
+    let neg = "[STREAM]\ncodec_type=video\nstart_pts=0\ntime_base=1/1000\n[/STREAM]\n[STREAM]\ncodec_type=audio\nstart_pts=-12000\ntime_base=1/48000\n[/STREAM]\n"
+    assert (parse_av_start_offset_s(neg) + 0.25).abs() < 1.0e-12
+
+    // Audio ending before picture start trims to 0 frames; huge positive offset returns .None.
+    let tiny = audio.Buffer { sample_rate: 1000u32, samples: Vec.filled(20, 0.5) }
+    let .Some(trimmed) = align_audio_to_offset(move tiny, 1000u32, -0.05) else { assert false; return }
+    assert trimmed.frames() == 0u64
+
+    let tiny2 = audio.Buffer { sample_rate: 48000u32, samples: Vec.filled(8, 0.25) }
+    assert align_audio_to_offset(move tiny2, 48000u32, 100_000.0) is .None
+}

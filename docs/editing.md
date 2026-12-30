@@ -159,6 +159,48 @@ value while retaining any first-key `audio_range` tag unchanged. Use
 `./scripts/bloodshot project schema --section live_take` for the source fields
 and `--section audio_gain` for volume automation.
 
+To export a single-clip audio edit (such as scalar or keyframed `gain_db`)
+without re-encoding the approved picture, pass `--preserve-video`:
+
+```sh
+./scripts/bloodshot project render cut.json --preserve-video -o out.mp4
+```
+
+`--preserve-video` stream-copies the source clip's video packets and original
+track timescale (`-c:v copy -video_track_timescale`) while running the normal
+48 kHz project audio mix (`aac` 256 kbps for H.264/HEVC, `pcm_s24le` for
+ProRes, or omitted with `--no-audio`). It is strictly opt-in and fails closed
+before creating any output or staging directory (field `preserve-video`) when
+new pictures or re-timing would be needed. Eligible projects have exactly one
+untrimmed clip covering the full timeline (`at: 0`, `in: 0`, `duration` equal
+to source frame count, full render range `[0, extent)`), `video: true`,
+`speed: 1`, `clock: "time"`, `opacity: 1`, full-canvas `rect`, `blend:
+"normal"`, no `ramp`, `effects`, `transform`, `pin`, `parent`, `matte`,
+`matte_visible`, `fit_align`, `optical_glow`, shutter sampling, or live
+`stream_plate` entries in `media` (even if unused; audio-only fields `gain_db`,
+`fade_in`, `fade_out`, `audio_offset_samples`, and `audio` are allowed). The
+source must be an MP4 or MOV (with an explicit `format_name` and
+`format.start_time` of 0) with one non-attached-picture, explicitly
+`progressive`, opaque, 1:1-SAR video stream with an identity display matrix (no
+rotation, mirror/flip, scale, shear, or translation) and no non-zero legacy
+`rotate` tag, explicit limited-range BT.709 tags (`color_range: tv`,
+`color_space: bt709`, `color_primaries: bt709`, `color_transfer: bt709`), in
+`h264`/`hevc` (`yuv420p`) or `prores` (`yuv422p10le`, `.mov` output), matching
+project size and constant frame rate (both `avg_frame_rate` and
+`r_frame_rate`), `start_pts` 0, exact `frames / rate` duration, a `1/N`
+`time_base` with integer ticks per frame, and no whole-millisecond quantized
+PTS (checked with a fallible `V:0` packet probe that rejects probe failures and
+missing `pts`). Use `--engine auto` or `--engine ffmpeg`, omit `--codec` or
+match the source codec (`h264`, `hevc`, or `prores`), and do not combine it
+with `--quality`, `--keyframes`, `--draft`, `--frame-hashes`, `--transparent`,
+`--proof-bg`, `--video-mbps`, `--max-bytes`, or `--audio-kbps`. The receipt
+adds `"preserve_video": true` after verifying the staged output's codec,
+`codec_tag_string`, present exact `start_pts` 0, nominal rate (`r_frame_rate`),
+rational `time_base`, and duration. Container metadata and chapters are
+still stripped (`-map_metadata -1 -map_chapters -1`), and CFR is checked from
+stream headers plus the whole-millisecond prefix probe rather than scanning
+every packet in advance. See `project schema --section preserve_video`.
+
 ## Character animation
 
 [Performance Studio](../scripts/performance/README.md) fits single-person movie observations directly

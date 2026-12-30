@@ -186,14 +186,17 @@ static inline float3 sphere_outward_normal(float4 sp, float3 pos, float3 fallbac
     return l2 > 0.0f ? dp * rsqrt(l2) : fallback;
 }
 
-// Returns the exact outward unit normal at shutter fraction `time` and
-// re-projects `pos` onto the analytic sphere/ellipsoid surface to avoid acne.
+// Returns the exact outward unit normal at shutter fraction `time`,
+// re-projects `pos` onto the analytic sphere/ellipsoid surface to avoid acne,
+// and writes the un-stretched unit-sphere point to `unitP`.
 static inline float3 sphere_hit_frame(SphereScene s, uint prim, float time,
-                                      float3 fallback, thread float3 &pos) {
+                                      float3 fallback, thread float3 &pos,
+                                      thread float3 &unitP) {
     float4 sp = s.spheres[prim];
     if ((s.header.flags & 2u) == 0u) {
         float3 n = sphere_outward_normal(sp, pos, fallback);
         pos = sp.xyz + n * sp.w;
+        unitP = n;
         return n;
     }
     uint eo = s.header.totalSpheres + prim * 2u;
@@ -203,6 +206,7 @@ static inline float3 sphere_hit_frame(SphereScene s, uint prim, float time,
     if (k == 1.0f) {
         float3 n = sphere_outward_normal(float4(center, sp.w), pos, fallback);
         pos = center + n * sp.w;
+        unitP = n;
         return n;
     }
     float3 u = s.spheres[eo + 1u].xyz;
@@ -215,10 +219,17 @@ static inline float3 sphere_hit_frame(SphereScene s, uint prim, float time,
     float qn_u = dot(qn, u);
     float3 qn_perp = qn - qn_u * u;
     pos = center + sp.w * (qn_perp + (qn_u * k) * u);
+    unitP = qn;
     // Outward normal is proportional to M^{-T} qn (axial component divided by k^2 from dp).
     float3 ng = qn_perp + (qn_u * inv_k) * u;
     float nl2 = dot(ng, ng);
     return nl2 > 0.0f ? ng * rsqrt(nl2) : fallback;
+}
+
+static inline float3 sphere_hit_frame(SphereScene s, uint prim, float time,
+                                      float3 fallback, thread float3 &pos) {
+    float3 unitP;
+    return sphere_hit_frame(s, prim, time, fallback, pos, unitP);
 }
 
 static inline float3 sphere_tint(SphereScene s, uint prim) {
@@ -238,7 +249,7 @@ static inline float3 sphere_quat_rot(float4 q, float3 v) {
 }
 
 static inline Surface sphere_surface(device const Object &o, device const MapBank &bank,
-                                     SphereScene s, uint prim, float3 outwardN,
+                                     SphereScene s, uint prim, float3 outwardN, float3 unitP,
                                      float3 view, float pitch, Footprint foot) {
     bool front = dot(outwardN, view) >= 0.0f;
     float3 n = front ? outwardN : -outwardN;
@@ -269,27 +280,41 @@ static inline Surface sphere_surface(device const Object &o, device const MapBan
         };
     }
 
-    // Map outward world normal into cloud-local space, then sphere-local space via conj(q).
+    // Map the un-stretched unit-sphere point (identical to outwardN when stretch == 1)
+    // into cloud-local space, then sphere-local space via conj(q), matching Mesh3D.sphere
+    // UVs while keeping the geometric normal for shading.
+    bool hasExt = (s.header.flags & 2u) != 0u;
+    uint eo = s.header.totalSpheres + prim * 2u;
+    float stretch = hasExt ? s.spheres[eo].w : 1.0f;
+    bool stretched = stretch != 1.0f;
     float invScale = rsqrt(max(dot(o.x.xyz, o.x.xyz), 1.0e-12f));
     float3 ux = o.x.xyz * invScale, uy = o.y.xyz * invScale, uz = o.z.xyz * invScale;
-    float3 nCloud = float3(dot(ux, outwardN), dot(uy, outwardN), dot(uz, outwardN));
+    float3 pCloud = float3(dot(ux, unitP), dot(uy, unitP), dot(uz, unitP));
     float4 q = float4(0.0f, 0.0f, 0.0f, 1.0f);
     if (hasRot) {
-        uint ro = s.header.totalSpheres * (((s.header.flags & 2u) != 0u) ? 3u : 1u) + prim;
+        uint ro = s.header.totalSpheres * (hasExt ? 3u : 1u) + prim;
         q = s.spheres[ro];
     }
-    float3 nl = hasRot ? sphere_quat_rot(float4(-q.xyz, q.w), nCloud) : nCloud;
+    float3 pl = hasRot ? sphere_quat_rot(float4(-q.xyz, q.w), pCloud) : pCloud;
 
     // Equirectangular frame matching Mesh3D.sphere (lathe): x = cos(a), z = -sin(a),
     // u = a / (2*pi) (+X -> 0, -Z -> 0.25, -X -> 0.5, +Z -> 0.75), v = 1 - acos(y) / pi.
-    float r2 = nl.x * nl.x + nl.z * nl.z;
+    float r2 = pl.x * pl.x + pl.z * pl.z;
     float sinTheta = sqrt(r2);
-    float3 tLocal = r2 > 1.0e-12f ? float3(nl.z, 0.0f, -nl.x) * (1.0f / sinTheta) : float3(1.0f, 0.0f, 0.0f);
-    float3 bLocal = cross(nl, tLocal);
+    float3 tLocal = r2 > 1.0e-12f ? float3(pl.z, 0.0f, -pl.x) * (1.0f / sinTheta) : float3(1.0f, 0.0f, 0.0f);
+    float3 bLocal = cross(pl, tLocal);
     float3 tCloud = hasRot ? sphere_quat_rot(q, tLocal) : tLocal;
     float3 bCloud = hasRot ? sphere_quat_rot(q, bLocal) : bLocal;
-    float3 tW = ux * tCloud.x + uy * tCloud.y + uz * tCloud.z;
-    float3 bW = ux * bCloud.x + uy * bCloud.y + uz * bCloud.z;
+    float3 tU = ux * tCloud.x + uy * tCloud.y + uz * tCloud.z;
+    float3 bU = ux * bCloud.x + uy * bCloud.y + uz * bCloud.z;
+    float3 tW = tU, bW = bU;
+    float3 stretchAxis = float3(0.0f, 1.0f, 0.0f);
+    if (stretched) {
+        stretchAxis = s.spheres[eo + 1u].xyz;
+        float ta = dot(tW, stretchAxis), ba = dot(bW, stretchAxis);
+        tW = (tW - ta * stretchAxis) + (ta * stretch) * stretchAxis;
+        bW = (bW - ba * stretchAxis) + (ba * stretch) * stretchAxis;
+    }
     tW -= n * dot(tW, n);
     float tl2 = dot(tW, tW);
     tW = tl2 > 1.0e-16f ? tW * rsqrt(tl2) : basis_x(n);
@@ -309,20 +334,29 @@ static inline Surface sphere_surface(device const Object &o, device const MapBan
     if (anyMap) {
         float u = 0.0f;
         if (r2 > 1.0e-12f) {
-            float phi = atan2(-nl.z, nl.x);
+            float phi = atan2(-pl.z, pl.x);
             u = phi * (0.5f / pi) + (phi < 0.0f ? 1.0f : 0.0f);
         }
-        float v = 1.0f - acos(clamp(nl.y, -1.0f, 1.0f)) * (1.0f / pi);
+        float v = 1.0f - acos(clamp(pl.y, -1.0f, 1.0f)) * (1.0f / pi);
         // Analytic tangent-plane UV differentials avoid the u = 0/1 wrap spike.
         float invNdv = 1.0f / max(dot(n, view), 0.1f);
         float3 dpx = foot.dx - view * (dot(foot.dx, n) * invNdv);
         float3 dpy = foot.dy - view * (dot(foot.dy, n) * invNdv);
+        float3 dt = tW, db = b;
+        if (stretched) {
+            float invK = 1.0f / stretch;
+            float xa = dot(dpx, stretchAxis), ya = dot(dpy, stretchAxis);
+            dpx = (dpx - xa * stretchAxis) + (xa * invK) * stretchAxis;
+            dpy = (dpy - ya * stretchAxis) + (ya * invK) * stretchAxis;
+            dt = tU;
+            db = bU;
+        }
         float invR = 1.0f / max(s.spheres[prim].w, 1.0e-6f);
         float duScale = invR / (2.0f * pi * max(sinTheta, 0.02f));
         float dvScale = invR * (1.0f / pi);
         float2 flipped = float2(1.0f, -1.0f) * o.maps.w;
-        float2 gx = float2(dot(dpx, tW) * duScale, dot(dpx, b) * dvScale);
-        float2 gy = float2(dot(dpy, tW) * duScale, dot(dpy, b) * dvScale);
+        float2 gx = float2(dot(dpx, dt) * duScale, dot(dpx, db) * dvScale);
+        float2 gy = float2(dot(dpy, dt) * duScale, dot(dpy, db) * dvScale);
         MapUV tex = {
             image_uv(float2(u, v), o.maps.w),
             clamp(flipped * gx, -1.0e4f, 1.0e4f),
