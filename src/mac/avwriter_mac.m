@@ -152,13 +152,27 @@ static uint64_t av_open_spec(const BsAvOpenSpec *spec) {
             comp[AVVideoAllowFrameReorderingKey] = spec->as_piece ? @NO : @YES;  // booleans: an int 0 is ignored
         }
 
+        // film_420, film_444, and BGRA8 encode IEC 61966-2-1 sRGB codes (not Rec.709 OETF).
+        // Tag >8-bit tracks (HEVC Main10, including preview pieces, and ProRes 4444) as
+        // IEC_sRGB so deep-canvas 64RGBALE readback (video_bind_deep) applies the sRGB EOTF
+        // instead of film_from_709. Keep 8-bit H.264/HEVC on ITU_R_709_2 for rolls join and
+        // 8-bit FFmpeg tag parity.
+        NSString *transfer = AVVideoTransferFunction_ITU_R_709_2;
+        bool srgb_transfer = false;
+        if (spec->output == BS_OUT_420_10 || is_prores) {
+            if (@available(macOS 15.0, *)) {
+                transfer = AVVideoTransferFunction_IEC_sRGB;
+                srgb_transfer = true;
+            }
+        }
+
         NSDictionary *vsettings = @{
             AVVideoCodecKey: codec,
             AVVideoWidthKey: @(spec->width),
             AVVideoHeightKey: @(spec->height),
             AVVideoColorPropertiesKey: @{
                 AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
-                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoTransferFunctionKey: transfer,
                 AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
             },
             AVVideoCompressionPropertiesKey: comp,
@@ -247,6 +261,7 @@ static uint64_t av_open_spec(const BsAvOpenSpec *spec) {
         s->height = spec->height;
         s->fps = spec->fps;
         s->straight_alpha = spec->transparent;
+        s->srgb_transfer = srgb_transfer;
         s->output = spec->output;
         s->io_queue = io_q;
         s->timeout_ns = timeout_ns;
@@ -463,10 +478,11 @@ const uint8_t *bs_av_straight_lut(void) {
     return lut;
 }
 
-void bs_av_attach_bt709(CVPixelBufferRef pb) {
+void bs_av_attach_bt709(CVPixelBufferRef pb, bool srgb_transfer) {
     CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
     CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey,
-                          kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+                          srgb_transfer ? kCVImageBufferTransferFunction_sRGB : kCVImageBufferTransferFunction_ITU_R_709_2,
+                          kCVAttachmentMode_ShouldPropagate);
     CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
 }
 
@@ -537,7 +553,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_av_write_frame(uint64_t handle, const uint8_
                 NSString *msg = [NSString stringWithFormat:@"CVPixelBufferUnlockBaseAddress failed (CVReturn=%d)", (int)ucvr];
                 bs_av_set_error(msg.UTF8String);
             } else if (valid) {
-                bs_av_attach_bt709(pb);
+                bs_av_attach_bt709(pb, s->srgb_transfer);
                 ok = bs_av_append_frame(s, pb, pts, @"AVAssetWriter appendPixelBuffer failed");
             }
         }

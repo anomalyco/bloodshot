@@ -75,6 +75,7 @@ typedef struct {
     uint32_t height;
     uint32_t fps;
     bool straight_alpha;  // explicit transparent ProRes 4444 only
+    bool srgb_transfer;   // >8-bit tracks tagged IEC_sRGB to match sRGB-encoded canvas samples
     BsOutput output;      // the layout of every pixel buffer
     int64_t frame_ix;
     bool failed;
@@ -148,8 +149,9 @@ void bs_av_set_error_ns(NSString *prefix, NSError *err);
 CVPixelBufferRef bs_av_alloc_pixel_buffer(BsAvWriter *s, bool mark_failed);
 // Indexed by (alpha << 8) | channel. The same 8-bit conversion for CPU frames and Metal capture.
 const uint8_t *bs_av_straight_lut(void);
-// Tags `pb` as BT.709 so the encoder converts sRGB BGRA to YCbCr without guessing.
-void bs_av_attach_bt709(CVPixelBufferRef pb);
+// Tags `pb` with BT.709 primaries and YCbCr matrix, plus IEC sRGB (when `srgb_transfer`) or
+// BT.709 transfer matching AVVideoColorPropertiesKey so the encoder does not guess or re-curve.
+void bs_av_attach_bt709(CVPixelBufferRef pb, bool srgb_transfer);
 // Waits until the video input takes another frame, muxing audio up to it meanwhile, and yields
 // that frame's presentation time. False (the writer marked failed) if it never becomes ready or
 // the audio mux fails.

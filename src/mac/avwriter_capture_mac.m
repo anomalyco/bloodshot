@@ -518,7 +518,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_av_commit_captured(uint64_t handle) {
         if (!bs_av_frame_ready(s, &pts)) {
             CVPixelBufferRelease(pb);
         } else {
-            bs_av_attach_bt709(pb);
+            bs_av_attach_bt709(pb, s->srgb_transfer);
             if (av_layout(s->output).plane[1] != MTLPixelFormatInvalid) {
                 CVBufferSetAttachment(pb, kCVImageBufferChromaLocationTopFieldKey,
                                       kCVImageBufferChromaLocation_Left, kCVAttachmentMode_ShouldPropagate);
