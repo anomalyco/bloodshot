@@ -6,6 +6,7 @@
 #include "packet.h"
 #include "tile_policy.h"
 #include "denoise.h"
+#include "shafts.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #ifdef _WIN32
@@ -83,6 +84,7 @@ typedef struct {
   Kernels cache[Cache];
   Storage tables;
   PtDenoise denoise;
+  PtShafts shafts;
 } SharedCache;
 static pthread_once_t cache_once=PTHREAD_ONCE_INIT;
 static pthread_key_t cache_key;
@@ -96,6 +98,7 @@ static void cache_clear(SharedCache *sc) {
   }
   bs_release(&sc->tables);
   pt_denoise_clear(&sc->denoise);
+  pt_shafts_clear(&sc->shafts);
   sc->device=NULL;
   sc->stamp=0;
 }
@@ -172,6 +175,8 @@ static unsigned capability(const Exposure *e) {
 }
 // A bounded LRU of entry points. A generic spatial PSO may include grid
 // and DI code but must never issue or compile these passes on an empty grid.
+static const char *const wgsl_flags[]={"Maps","Gloss","Glass","Detail","Coat","Air","DI","Grid","Pane","Star","Paint","Local",
+    "Skin","Fiber","Fuzz","Pom","Triplanar","SpecAa"};
 static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool bake) {
   Kernels *p=sc->cache;
   for (unsigned i=0;i<Cache;i++) {
@@ -187,8 +192,6 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
   }
   p->used=++sc->stamp;
   if (!p->path || (seed && !p->seed) || (bake && !p->bake)) {
-    static const char *const flags[]={"Maps","Gloss","Glass","Detail","Coat","Air","DI","Grid","Pane","Star","Paint","Local",
-        "Skin","Fiber","Fuzz","Pom","Triplanar","SpecAa"};
     const char *thermal=key&FireOn ? hearth : "const hasFire=false;fn sampleVolume(p:vec3f)->vec4f {return vec4f(0); }\n";
     const char *media_hdr=key&MediaOn ? "const hasMedia=true;\n" : "const hasMedia=false;\n";
     const char *header=key&Paged ? pages : tables;
@@ -196,8 +199,8 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
     char *source=malloc(512+tlen+mlen+hlen+sizeof kernels);
     if (!source) return NULL;
     int n=0;
-    for (unsigned i=0;i<sizeof flags/sizeof flags[0];i++) {
-      int written=snprintf(source+n,512-n,"const has%s=%s;\n",flags[i],key&(1u<<i) ? "true" : "false");
+    for (unsigned i=0;i<sizeof wgsl_flags/sizeof wgsl_flags[0];i++) {
+      int written=snprintf(source+n,512-n,"const has%s=%s;\n",wgsl_flags[i],key&(1u<<i) ? "true" : "false");
       if (written<0 || n+written>=512) { free(source); return NULL; }
       n+=written;
     }
@@ -321,6 +324,9 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
   uint32_t ubo_align=have_limits ? limits.minUniformBufferOffsetAlignment : 0u;
   unsigned denoise_passes=(unsigned)c[BS_CAM_DENOISE_PASSES];
   bool gpu_denoise=split && pt_denoise_eligible(e,count,&limits,have_limits);
+  unsigned shaft_lamps=pt_shafts_active_lamps(w);
+  bool gpu_shafts=shaft_lamps>0u && pt_shafts_eligible(e,&limits,have_limits,layout->paged);
+  bool shafts_in_place=gpu_shafts && gpu_denoise && !media;
   const char *aov_dir=getenv("BLOODSHOT_AOV_DIR");
   bool has_aov=aov_dir && aov_dir[0]!='\0';
   // Keep raw strip readback only when AOVs, PassReveal3D, media, or CPU
@@ -329,12 +335,20 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
   bool defer_out=gpu_denoise && has_aov;
   size_t n=(size_t)max_rows*e->width*planes*sizeof(Pixel);
   size_t frame_bytes=(size_t)e->width*e->height*sizeof(V4);
-  size_t read_bytes=need_host_raw ? (gpu_denoise && frame_bytes>n ? frame_bytes : n) : frame_bytes;
+  size_t read_bytes=need_host_raw ? ((gpu_denoise || gpu_shafts) && frame_bytes>n ? frame_bytes : n) : frame_bytes;
   if (!bs_reserve(g,&b->result,n,WGPUBufferUsage_Storage|WGPUBufferUsage_CopySrc|WGPUBufferUsage_CopyDst) ||
       !bs_reserve(g,&b->read,read_bytes,WGPUBufferUsage_MapRead|WGPUBufferUsage_CopyDst))
     return "cannot allocate wgpu path pixels";
   if (gpu_denoise) {
     err=pt_denoise_prepare(g,&sc->denoise,e,denoise_passes,ubo_align,defer_out);
+    if (err) return err;
+  }
+  PtShaftsPipe *shaft_pipe=NULL;
+  if (gpu_shafts) {
+    unsigned skey=(key&(MapsOn|GlassOn|PaneOn|LocalOn|Paged))|AirOn;
+    err=pt_shafts_prepare(g,&sc->shafts,e,shafts_in_place,skey,wgsl_flags,
+                          sizeof wgsl_flags/sizeof wgsl_flags[0],
+                          layout->paged ? pages : tables,kernels,sizeof kernels-1u,&shaft_pipe);
     if (err) return err;
   }
   size_t batch_stride=pt_batch_stride(sizeof(Batch),ubo_align);
@@ -505,27 +519,41 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
     }
     if (!err) {
       V4 *dst=defer_out ? sc->denoise.deferred : e->output;
-      err=pt_denoise_run(g,&sc->denoise,b->read,e,denoise_passes,ubo_align,dst);
-      if (!err) {
+      err=pt_denoise_run(g,&sc->denoise,b->read,e,denoise_passes,ubo_align,shafts_in_place ? NULL : dst);
+      if (!err && !shafts_in_place) {
         readback_bytes+=frame_bytes;
         if (defer_out) e->denoised_out=dst;
         else e->denoised=true;
       }
     }
   }
+  if (!err && gpu_shafts) {
+    Storage target=shafts_in_place ? sc->denoise.diff[denoise_passes&1u] : sc->shafts.out;
+    V4 *sdst=shafts_in_place ? (defer_out ? sc->denoise.deferred : e->output) : sc->shafts.deferred;
+    err=pt_shafts_run(g,&sc->shafts,shaft_pipe,b,&packet,e,layout->paged,shaft_lamps,target,shafts_in_place,sdst);
+    if (!err) {
+      readback_bytes+=frame_bytes;
+      if (shafts_in_place) {
+        if (defer_out) e->denoised_out=sdst;
+        else e->denoised=true;
+        e->shafts_done=true;
+      } else e->shafts_out=sdst;
+    }
+  }
   if (!err && split && e->glossy && !e->denoised) e->has_glossy=true;
   if (!err && getenv("BLOODSHOT_GPU_INFO")) {
     size_t table=b->nodes.capacity+b->indices.capacity+b->vertices.capacity+b->atlas.capacity;
     size_t allocated=sc->tables.size+b->batch.size+b->objects.size+b->result.size+b->read.size+b->aux.size+
-                     pt_denoise_bytes(&sc->denoise);
+                     pt_denoise_bytes(&sc->denoise)+pt_shafts_bytes(&sc->shafts);
     const Volume *v=&b->volume;
     size_t volume=8ull*v->width*v->height*v->depth;
     const char *dn_mode=gpu_denoise ? "gpu" : (split ? "cpu" : "off");
+    const char *sh_mode=gpu_shafts ? "gpu" : (shaft_lamps ? "cpu" : "off");
     fprintf(stderr,"trace: wgpu %ux%u, %u spp, %u strips, %u batches (rows %u..%u, spp %u..%u, peak %.1f ms), "
-            "variant=%u, DI=%u grids=%u, denoise=%s, readback=%zu B, buffers=%zu B, pages=%zu B, volume=%zu B, "
+            "variant=%u, DI=%u grids=%u, denoise=%s, readback=%zu B, shafts=%s, buffers=%zu B, pages=%zu B, volume=%zu B, "
             "geometry write=%zu B, atlas write=%zu B\n",
             e->width,e->height,count,strips,batches,seen_min_rows,seen_max_rows,seen_min_spp,seen_max_spp,peak_ms,
-            key,packet.di_fields,passes,dn_mode,readback_bytes,allocated+(layout->paged ? 0 : table),
+            key,packet.di_fields,passes,dn_mode,readback_bytes,sh_mode,allocated+(layout->paged ? 0 : table),
             layout->paged ? table : 0,volume,
             b->vertices.written+b->nodes.written+b->indices.written,b->atlas.written);
   }
@@ -552,6 +580,8 @@ const char *pt_gpu(Scene *s,Exposure *e,bool *active) {
   *active=false;
   e->denoised=false;
   e->denoised_out=NULL;
+  e->shafts_done=false;
+  e->shafts_out=NULL;
   if (mode && !strcmp(mode,"cpu")) return NULL;
   bool force=mode && !strcmp(mode,"wgpu");
   bool vulkan=mode && !strcmp(mode,"vulkan");
@@ -586,6 +616,8 @@ const char *pt_gpu(Scene *s,Exposure *e,bool *active) {
   if (layout.paged) key|=Paged;
   err=s->device ? trace(g,s->device,key,e,&layout,s->reveal.mode!=0u) : "cannot allocate wgpu path state";
   if (err && !force) {
+    e->denoised=false; e->denoised_out=NULL;
+    e->shafts_done=false; e->shafts_out=NULL;
     note_cpu_fallback(err,g->error);
     return NULL;
   }

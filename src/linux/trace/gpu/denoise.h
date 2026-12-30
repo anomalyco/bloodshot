@@ -249,7 +249,14 @@ static const char *pt_denoise_run(Compute *g, PtDenoise *dn, Storage staging,
     ok = bs_dispatch(g, enc, dn->atrous, args, 8u, nx, ny, 1u);
   }
   size_t plane = (size_t)e->width * e->height * sizeof(V4);
-  if (ok) ok = bs_read(g, enc, dn->diff[passes & 1u], staging, dst, plane);
+  if (ok) {
+    if (dst) ok = bs_read(g, enc, dn->diff[passes & 1u], staging, dst, plane);
+    else {
+      WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
+      ok = cb != NULL;
+      if (ok) { wgpuQueueSubmit(g->queue, 1, &cb); wgpuCommandBufferRelease(cb); }
+    }
+  }
   if (enc) wgpuCommandEncoderRelease(enc);
   if (!bs_pop(g) || !ok) return PT_WGPU_DISPATCH_FAILED;
   return NULL;

@@ -131,8 +131,8 @@ typedef struct {
   const float *backdrop;
   V4 *output;
   V4 *glossy;
-  bool has_glossy,denoised;
-  const V4 *denoised_out;
+  bool has_glossy,denoised,shafts_done;
+  const V4 *denoised_out,*shafts_out;
   Guide *guide;
   PtMedia *media;
   V *matte;

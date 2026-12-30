@@ -194,6 +194,16 @@ static void composite(void *ptr,unsigned row_idx) {
   }
 }
 const char *pt_shafts(Exposure *e) {
+  if (e->shafts_done) return NULL;
+  if (e->shafts_out) {
+    size_t n=(size_t)e->width*e->height;
+    for (size_t i=0;i<n;i++) {
+      V add=e->shafts_out[i].xyz;
+      e->output[i].xyz+=add;
+      if (e->media) e->media[i].volume+=add;
+    }
+    return NULL;
+  }
   const World *w=e->world;
   if (!w->c[BS_CAM_AIR_SIGMA_S]) return NULL;
   bool active=false;

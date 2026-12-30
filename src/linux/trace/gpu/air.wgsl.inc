@@ -41,6 +41,7 @@ fn volumeDensity(p:vec3f,stellar:bool)->f32 {
     if(stellar) {return (.5+noise(6.7*p))/sq(max(1.,dot(p,p)));}
     var fade=1.;
     if(cam.box.w>0. && cam.extent.w>0.) {fade=rim(p);}
+    if(cam.dust.y==0. || fade==0.) {return fade;}
     let q=billow(p*cam.dust.z,cam.dust.w);
     let f=dot(vec3f(.59,.275,.135),.5+vec3f(relief(q).w,relief(2.71*q).w,relief(6.31*q).w));
     let smoke=.20+1.40*smoothstep(.26,.73,f)+.42*exp(-abs(f-.49)*24.);
