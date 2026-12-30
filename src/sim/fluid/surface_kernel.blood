@@ -34,7 +34,8 @@ priv fn particle_cell_hash(x: i64, y: i64, z: i64) -> u64 {
 
 @inline
 priv fn cell_coord(val: f64, inv_cell: f64) -> i64 {
-    let scaled = std.num.clamp<f64>(std.f64.floor(val * inv_cell), -4.0e18, 4.0e18)
+    let fl = std.f64.floor(val * inv_cell)
+    let scaled = if fl < -4.0e18 { -4.0e18 } else if fl > 4.0e18 { 4.0e18 } else { fl }
     scaled.to_i64()
 }
 
@@ -81,6 +82,106 @@ priv fn build_particle_hash_into(points: [V3], cell_size: f32, mut out: Particle
         out.buckets[slot] = i.to_u32()
         out.cells.push(c)
     }
+}
+
+/// Compact 16-byte bounding sphere for fast `eval_aniso` rejection (4 per cache line).
+@derive(Copy)
+priv struct AnisoBound {
+    priv cx: f32 = 0.0
+    priv cy: f32 = 0.0
+    priv cz: f32 = 0.0
+    priv r2_max: f32 = 0.0
+}
+
+/// Symmetric anisotropic matrix `G_i` and scalar weight (28 B), loaded only on sphere hit.
+@derive(Copy)
+priv struct AnisoMat {
+    priv g00: f32 = 0.0
+    priv g01: f32 = 0.0
+    priv g02: f32 = 0.0
+    priv g11: f32 = 0.0
+    priv g12: f32 = 0.0
+    priv g22: f32 = 0.0
+    priv weight: f32 = 0.0
+}
+
+/// Dense CSR cell index for `LiquidField.eval_aniso` when the occupied cell bbox is compact.
+/// Preserves `ParticleHash`'s exact reverse-insertion order per cell so `f64` sums are bit-exact,
+/// and lays out adjacent `x` cells contiguously so a `3x3x3` query becomes at most 9 flat runs.
+priv struct AnisoCellGrid {
+    priv dense: bool = false
+    priv min_x: i64 = 0
+    priv min_y: i64 = 0
+    priv min_z: i64 = 0
+    priv gx: u64 = 0
+    priv gy: u64 = 0
+    priv gz: u64 = 0
+    priv starts: Vec<u32> = []
+    priv bounds: Vec<AnisoBound> = []
+    priv mats: Vec<AnisoMat> = []
+}
+
+priv const ANISO_DENSE_MAX_CELLS: u64 = 262_144
+
+@overflow(wrap)
+priv fn build_aniso_cell_grid(kernels: [AnisoKernel], r_maxs: [f32], hash: ParticleHash) -> AnisoCellGrid {
+    let n = kernels.len
+    if n == 0 { return AnisoCellGrid {} }
+    let cells = hash.cells.view_of()
+    let c0 = cells[0]
+    let (min_x, max_x) = (c0.x, c0.x)
+    let (min_y, max_y) = (c0.y, c0.y)
+    let (min_z, max_z) = (c0.z, c0.z)
+    for i in 1..n {
+        let c = cells[i]
+        if c.x < min_x { min_x = c.x } else if c.x > max_x { max_x = c.x }
+        if c.y < min_y { min_y = c.y } else if c.y > max_y { max_y = c.y }
+        if c.z < min_z { min_z = c.z } else if c.z > max_z { max_z = c.z }
+    }
+    let dx = (max_x - min_x).to_u64()
+    let dy = (max_y - min_y).to_u64()
+    let dz = (max_z - min_z).to_u64()
+    if max_x < min_x || max_y < min_y || max_z < min_z { return AnisoCellGrid {} }
+    if dx >= ANISO_DENSE_MAX_CELLS || dy >= ANISO_DENSE_MAX_CELLS || dz >= ANISO_DENSE_MAX_CELLS {
+        return AnisoCellGrid {}
+    }
+    let (gx, gy, gz) = (dx + 1, dy + 1, dz + 1)
+    if gx > ANISO_DENSE_MAX_CELLS / gy { return AnisoCellGrid {} }
+    let gxy = gx * gy
+    if gxy > ANISO_DENSE_MAX_CELLS / gz { return AnisoCellGrid {} }
+    let total = gxy * gz
+    let starts = Vec.filled<u32>(total + 1, 0u32)
+    let ss = starts.items.slice_mut(0, total + 1)
+    for i in 0..n {
+        let c = cells[i]
+        let ci = (c.z - min_z).to_u64() * gxy + (c.y - min_y).to_u64() * gx + (c.x - min_x).to_u64()
+        ss[ci + 1] += 1u32
+    }
+    for ci in 0..total { ss[ci + 1] += ss[ci] }
+    let cursor = Vec.filled<u32>(total, 0u32)
+    let cs = cursor.items.slice_mut(0, total)
+    for ci in 0..total { cs[ci] = ss[ci] }
+    let bounds = Vec.filled<AnisoBound>(n, AnisoBound {})
+    let mats = Vec.filled<AnisoMat>(n, AnisoMat {})
+    let bs = bounds.items.slice_mut(0, n)
+    let ms = mats.items.slice_mut(0, n)
+    // Reverse order matches ParticleHash's prepend chain so summation order is unchanged.
+    for step in 0..n {
+        let i = n - 1 - step
+        let c = cells[i]
+        let ci = (c.z - min_z).to_u64() * gxy + (c.y - min_y).to_u64() * gx + (c.x - min_x).to_u64()
+        let dst = cs[ci].to_u64()
+        cs[ci] += 1u32
+        let k = kernels[i]
+        // Conservative relative margin (~16k ULPs) covers f64 -> f32 rounding of G_i and r_max.
+        let rb = r_maxs[i] * 1.002f32
+        let r2_max = if rb < 1.0e18f32 { rb * rb } else { std.f32.INFINITY }
+        bs[dst] = AnisoBound { cx: k.center.x, cy: k.center.y, cz: k.center.z, r2_max }
+        ms[dst] = AnisoMat {
+            g00: k.g00, g01: k.g01, g02: k.g02, g11: k.g11, g12: k.g12, g22: k.g22, weight: k.weight,
+        }
+    }
+    AnisoCellGrid { dense: true, min_x, min_y, min_z, gx, gy, gz, starts, bounds, mats }
 }
 
 priv fn build_particle_hash(points: [V3], cell_size: f32) -> ParticleHash {

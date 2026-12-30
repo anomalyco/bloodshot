@@ -215,6 +215,119 @@ pub fn recompute_gradient_normals<F: SdfField>(mut mesh: Mesh3D, field: F, step:
     }
 }
 
+@inline
+priv fn aniso_corner_contrib(m: AnisoMat, dx: f32, dy: f32, dz: f32) -> f64 {
+    let qx = m.g00 * dx + m.g01 * dy + m.g02 * dz
+    let qy = m.g01 * dx + m.g11 * dy + m.g12 * dz
+    let qz = m.g02 * dx + m.g12 * dy + m.g22 * dz
+    let q2 = qx * qx + qy * qy + qz * qz
+    if q2 < 1.0 {
+        let u = (1.0 - q2).to_f64()
+        m.weight.to_f64() * u * u * u
+    } else {
+        0.0
+    }
+}
+
+/// Bit-exact 8-corner finite-difference normal pass for a dense `AnisoCellGrid`.
+/// When all 8 corners `(p ± h)` share one hash cell, visits the 3x3x3 CSR runs once
+/// and rejects each particle against the `[p - h, p + h]` cube before evaluating `G_i`.
+@overflow(wrap)
+priv fn recompute_aniso_gradient_normals(mut mesh: Mesh3D, field: LiquidField, step: f32) {
+    let nv = mesh.positions.len()
+    if nv == 0 { return }
+    let h = if std.f32.is_finite(step) && step > 1.0e-7 { 0.5 * step } else { 5.0e-5 }
+    let inv = 1.0 / (8.0 * h.to_f64())
+    let fallback = area_weighted_normals(mesh.positions.view_of(), mesh.indices.view_of())
+    if mesh.normals.len() != nv {
+        mesh.normals = Vec.filled<V3>(nv, v3(0.0, 1.0, 0.0))
+    }
+    let (gx_n, gy_n, gz_n) = (field.grid.gx, field.grid.gy, field.grid.gz)
+    let (gxi, gyi, gzi) = (gx_n.to_i64(), gy_n.to_i64(), gz_n.to_i64())
+    let gxy = gx_n * gy_n
+    let (starts, bounds, mats) = (field.grid.starts.view_of(), field.grid.bounds.view_of(), field.grid.mats.view_of())
+    let iso64 = field.iso.to_f64()
+    let pos_v = mesh.positions.view_of()
+    let fb_v = fallback.view_of()
+    let norms = mesh.normals.items.slice_mut(0, nv)
+    for i in 0..nv {
+        let p = pos_v[i]
+        let (xm, xp) = (p.x - h, p.x + h)
+        let (ym, yp) = (p.y - h, p.y + h)
+        let (zm, zp) = (p.z - h, p.z + h)
+        let c0 = particle_hash_cell(field.hash, V3 { x: xm, y: ym, z: zm })
+        let c1 = particle_hash_cell(field.hash, V3 { x: xp, y: yp, z: zp })
+        let (f000, f100, f010, f110, f001, f101, f011, f111) = if c0 == c1 {
+            let (rx0, ry0, rz0) = (c0.x - field.grid.min_x - 1, c0.y - field.grid.min_y - 1, c0.z - field.grid.min_z - 1)
+            let (rx1, ry1, rz1) = (rx0 + 2, ry0 + 2, rz0 + 2)
+            let (s000, s100, s010, s110) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+            let (s001, s101, s011, s111) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+            if !(rx1 < 0 || rx0 >= gxi || ry1 < 0 || ry0 >= gyi || rz1 < 0 || rz0 >= gzi) {
+                let x0 = (if rx0 < 0 { 0i64 } else { rx0 }).to_u64()
+                let x1 = (if rx1 >= gxi { gxi - 1 } else { rx1 }).to_u64()
+                let y0 = (if ry0 < 0 { 0i64 } else { ry0 }).to_u64()
+                let y1 = (if ry1 >= gyi { gyi - 1 } else { ry1 }).to_u64()
+                let z0 = (if rz0 < 0 { 0i64 } else { rz0 }).to_u64()
+                let z1 = (if rz1 >= gzi { gzi - 1 } else { rz1 }).to_u64()
+                for cz in z0..=z1 {
+                    let z_off = cz * gxy
+                    for cy in y0..=y1 {
+                        let row = z_off + cy * gx_n
+                        let lo = starts[row + x0].to_u64()
+                        let hi = starts[row + x1 + 1].to_u64()
+                        let (bs, ms) = (bounds[lo..hi], mats[lo..hi])
+                        for j in 0..bs.len {
+                            let b = bs[j]
+                            let qdx = if b.cx < xm { xm - b.cx } else if b.cx > xp { b.cx - xp } else { 0.0 }
+                            let qdy = if b.cy < ym { ym - b.cy } else if b.cy > yp { b.cy - yp } else { 0.0 }
+                            let qdz = if b.cz < zm { zm - b.cz } else if b.cz > zp { b.cz - zp } else { 0.0 }
+                            if qdx * qdx + qdy * qdy + qdz * qdz >= b.r2_max { continue }
+                            let m = ms[j]
+                            let (dxm, dxp) = (xm - b.cx, xp - b.cx)
+                            let (dym, dyp) = (ym - b.cy, yp - b.cy)
+                            let (dzm, dzp) = (zm - b.cz, zp - b.cz)
+                            s000 += aniso_corner_contrib(m, dxm, dym, dzm)
+                            s100 += aniso_corner_contrib(m, dxp, dym, dzm)
+                            s010 += aniso_corner_contrib(m, dxm, dyp, dzm)
+                            s110 += aniso_corner_contrib(m, dxp, dyp, dzm)
+                            s001 += aniso_corner_contrib(m, dxm, dym, dzp)
+                            s101 += aniso_corner_contrib(m, dxp, dym, dzp)
+                            s011 += aniso_corner_contrib(m, dxm, dyp, dzp)
+                            s111 += aniso_corner_contrib(m, dxp, dyp, dzp)
+                        }
+                    }
+                }
+            }
+            (
+                (iso64 - s000).to_f32().to_f64(), (iso64 - s100).to_f32().to_f64(),
+                (iso64 - s010).to_f32().to_f64(), (iso64 - s110).to_f32().to_f64(),
+                (iso64 - s001).to_f32().to_f64(), (iso64 - s101).to_f32().to_f64(),
+                (iso64 - s011).to_f32().to_f64(), (iso64 - s111).to_f32().to_f64(),
+            )
+        } else {
+            (
+                field.dist(V3 { x: xm, y: ym, z: zm }).to_f64(),
+                field.dist(V3 { x: xp, y: ym, z: zm }).to_f64(),
+                field.dist(V3 { x: xm, y: yp, z: zm }).to_f64(),
+                field.dist(V3 { x: xp, y: yp, z: zm }).to_f64(),
+                field.dist(V3 { x: xm, y: ym, z: zp }).to_f64(),
+                field.dist(V3 { x: xp, y: ym, z: zp }).to_f64(),
+                field.dist(V3 { x: xm, y: yp, z: zp }).to_f64(),
+                field.dist(V3 { x: xp, y: yp, z: zp }).to_f64(),
+            )
+        }
+        let gx = ((f100 + f110 + f101 + f111) - (f000 + f010 + f001 + f011)) * inv
+        let gy = ((f010 + f110 + f011 + f111) - (f000 + f100 + f001 + f101)) * inv
+        let gz = ((f001 + f101 + f011 + f111) - (f000 + f100 + f010 + f110)) * inv
+        let len = std.f64.sqrt(gx * gx + gy * gy + gz * gz)
+        if std.f64.is_finite(len) && len >= 1.0e-8 {
+            norms[i] = V3 { x: (gx / len).to_f32(), y: (gy / len).to_f32(), z: (gz / len).to_f32() }
+        } else {
+            norms[i] = fb_v[i]
+        }
+    }
+}
+
 /// Displace upward-facing free-surface vertices near a solid boundary `wall`
 /// (an `SdfField`, negative inside the solid, positive in the fluid) by
 /// `height * exp(-max(0, d) / width)` along `options.up`. Vertices farther than
