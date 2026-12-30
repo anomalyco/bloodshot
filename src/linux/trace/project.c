@@ -65,7 +65,8 @@ static bool visible(const Merge *m,Match a,unsigned p) {
   Echo b=m->prior->echo[p];
   if (g.id!=a.g.id || b.target!=a.echo.target || b.kind!=a.echo.kind ||
       fabsf(g.rough-a.g.rough)>.08f || dot(g.normal,a.expected)<.975f ||
-      fabsf(b.visibility-a.echo.visibility)>.12f || peak(vabs(a.g.tint-g.tint))>.18f) return false;
+      b.vis_mask!=a.echo.vis_mask || fabsf(b.visibility-a.echo.visibility)>.12f ||
+      peak(vabs(a.g.tint-g.tint))>.18f) return false;
   if (b.kind==Diffuse) {
     float size=m->prior->lens.slope*2/m->e->height;
     float tilt=hi(.1f,fabsf(dot(g.normal,m->prior->lens.fwd)));

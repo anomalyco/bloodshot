@@ -38,6 +38,28 @@ static void reflected(const World *w,Ray r,Surface s,Guide *g,Echo *b) {
   b->target=h.id;
   b->local=project(dual(pose.b),ray.o+ray.d*h.t-pose.o);
 }
+static bool same_probe(Source a,Source b) {
+  return a.ignore==b.ignore && a.length==b.length &&
+         a.direction.x==b.direction.x && a.direction.y==b.direction.y &&
+         a.direction.z==b.direction.z;
+}
+static bool probe_visibility(const World *w,const Surface *s,const Lobes *l,
+                             V p,V bp,Source t,float u,float v,float choose,float *out) {
+  if (t.pdf<=0) return false;
+  float nd=dot(s->frame.z,t.direction);
+  if (nd>0) {
+    *out=lum(pt_visibility_from(w,p,t.direction,t.length,.5f,0,t.ignore));
+    return true;
+  }
+  if (l->through>0 && nd<0) {
+    Source back=pt_propose(w,bp,u,v,choose,false);
+    if (back.pdf>0 && dot(s->frame.z,back.direction)<0) {
+      *out=lum(pt_visibility_from(w,bp,back.direction,back.length,.5f,0,back.ignore));
+      return true;
+    }
+  }
+  return false;
+}
 // Matched first-bounce lighting probe. Re-evaluate a fixed quadrature in
 // the same light coordinates every tick. Only the change of this proxy is
 // used; the absolute radiance and all fine detail come from the path samples.
@@ -45,19 +67,44 @@ static void lighting(const World *w,const Surface *s,const Material *m,V view,Ec
   if (!w->light_count || m->finish.w>0 || peak(s->emission)>0) return;
   Lobes l=pt_finish(m,s,view);
   V p=pt_offset(s,s->geometric);
+  V bp=l.through>0 ? pt_offset(s,-s->geometric) : p;
   float choose=(1+w->env_p)*.5f;
   Source center=pt_propose(w,p,.5f,.5f,choose,false);
-  if (center.pdf>0) {
-    float nd=dot(s->frame.z,center.direction);
-    if (nd>0) {
-      b->visibility=lum(pt_visibility_from(w,p,center.direction,center.length,.5f,0,center.ignore));
-    } else if (l.through>0 && nd<0) {
-      V bp=pt_offset(s,-s->geometric);
-      Source back=pt_propose(w,bp,.5f,.5f,choose,false);
-      if (back.pdf>0 && dot(s->frame.z,back.direction)<0)
-        b->visibility=lum(pt_visibility_from(w,bp,back.direction,back.length,.5f,0,back.ignore));
+  // Probe a deterministic pattern across finite emitters (including hidden-field
+  // panels and finite-radius spherical point lights, which report delta=true)
+  // so blockers crossing only the outer aperture still invalidate stale history.
+  static const float rect_taps[13][2]={
+    {.5f,.5f},
+    {.05f,.05f},{.5f,.05f},{.95f,.05f},
+    {.05f,.5f},            {.95f,.5f},
+    {.05f,.95f},{.5f,.95f},{.95f,.95f},
+    {.25f,.25f},{.75f,.25f},{.25f,.75f},{.75f,.75f},
+  };
+  static const float polar_taps[13][2]={
+    {0.f,0.f},
+    {.45f,0.f},{.45f,.25f},{.45f,.5f},{.45f,.75f},
+    {.92f,0.f},{.92f,.125f},{.92f,.25f},{.92f,.375f},
+    {.92f,.5f},{.92f,.625f},{.92f,.75f},{.92f,.875f},
+  };
+  Source edge0=pt_propose(w,p,0.f,0.f,choose,false);
+  bool point_like=same_probe(center,edge0);
+  bool polar=!point_like && same_probe(edge0,pt_propose(w,p,0.f,.5f,choose,false));
+  const float (*taps)[2]=polar ? polar_taps : rect_taps;
+  unsigned n_taps=point_like ? 1u : 13u,vis_n=0;
+  float vis_sum=0;
+  uint16_t mask=0;
+  for (unsigned k=0;k<n_taps;k++) {
+    float u=taps[k][0],v=taps[k][1];
+    Source t=k==0 ? (polar ? edge0 : center) : pt_propose(w,p,u,v,choose,false);
+    float val=0;
+    if (probe_visibility(w,s,&l,p,bp,t,u,v,choose,&val)) {
+      vis_sum+=val;
+      vis_n++;
+      if (val>.5f) mask|=(uint16_t)(1u<<k);
     }
   }
+  if (vis_n) b->visibility=vis_sum/(float)vis_n;
+  b->vis_mask=mask;
   if (center.delta && w->light_count==1) return;
   // Gauss-Legendre on the area light, stratified emitter selection. This
   // estimates low-frequency change; a narrow highlight can miss all taps.
