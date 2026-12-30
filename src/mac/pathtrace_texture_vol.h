@@ -10,7 +10,7 @@ static uint8_t map_scan_u8_nz(const uint32_t *src, size_t words) {
     if ((any & 0xffu) && (any & 0xff00u) && (any & 0xff0000u) && (any & 0xff000000u)) return 0xfu;
     if (words > head) {
         const size_t rem = words - head;
-        const size_t kMinParWords = 1u << 19; // 2 MiB
+        const size_t kMinParWords = (2u * 1024u * 1024u) / sizeof(uint32_t);
         if (rem < kMinParWords) {
             for (size_t k = head; k < words; ++k) any |= src[k];
         } else {

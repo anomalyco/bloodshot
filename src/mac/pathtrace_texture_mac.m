@@ -263,7 +263,7 @@ static int map_scan_f16_chunk(const uint32_t *src, size_t k0, size_t k1, uint8_t
 }
 
 static int map_scan_f16(const uint32_t *src, size_t words, uint8_t *outNz) {
-    const size_t kMinParWords = 1u << 19; // 2 MiB
+    const size_t kMinParWords = (2u * 1024u * 1024u) / sizeof(uint32_t);
     if (words < kMinParWords) return map_scan_f16_chunk(src, 0, words, outNz);
     const size_t chunks = MIN((size_t)32u, (words + kMinParWords - 1u) / kMinParWords);
     int rcs[32] = {};
