@@ -99,7 +99,7 @@ fn visibilityMed(r:Ray,dist:f32,time:f32,first:f32,skip:u32,star:u32,within:u32,
             medCrossNullShadow(h.id,front,r.o,r.d,max(start,h.t-eps),min(end,h.t+eps),time,skip,&media);
             segStart=h.t;
             if(peak(trans)<=0.) {return VisHit();}
-        } else if(hasGlass && m.finish.w==0. && (u32(m.offset.w)&512u)!=0u && m.medium.w>1. && m.lamp.w>0.) {
+        } else if(hasGlass && m.finish.w==0. && (u32(m.offset.w)&512u)!=0u && isDielectric(m,objPrio(h.id)) && m.lamp.w>0.) {
             if(m.media.w>0.) {
                 transHits+=1u;
                 if(transHits>8u) {return VisHit();}
@@ -113,9 +113,11 @@ fn visibilityMed(r:Ray,dist:f32,time:f32,first:f32,skip:u32,star:u32,within:u32,
             } else {
                 let sf=face(h,time);
                 let front=dot(sf.normal,r.d)<=0.;
+                let hitPrio=objPrio(h.id);
                 let cur=mediumTop(&media);
-                let falseB=!front && media.n>0u && media.id[media.n-1u]!=h.id;
-                let eta=select(mediumEta(&media,h.id,m.medium.w,front,0.),1.,falseB);
+                let falseB=mediumFalseBoundary(&media,h.id,hitPrio,front);
+                var eta=1.;
+                if(!falseB) {eta=mediumEta(&media,h.id,hitPrio,m.medium.w,front,0.);}
                 if(abs(eta-1.)>=1.e-4) {
                     transHits+=1u;
                     if(transHits>8u) {return VisHit();}

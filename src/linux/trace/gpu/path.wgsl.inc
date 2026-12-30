@@ -298,13 +298,15 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
         var frame=lens0.axes;
         if(depth>0u) {frame=basis(r.d);}
         var s=surface(hit,r,time,width,frame,depth==0u && mask==1u,depth<2u);
-        if(hasGlass && m.medium.w>1. && m.media.w==0. && !s.front && media.n>0u && media.id[media.n-1u]!=hit.id) {
-            inside=mediumStep(&media,hit.id,false); if(pdf>0.) {lastDist+=hit.t;}
+        let hitPrio=select(0u,objPrio(hit.id),hasGlass && hasPrio);
+        let solid=hasGlass && isDielectric(m,hitPrio);
+        if(solid && m.media.w==0. && mediumFalseBoundary(&media,hit.id,hitPrio,s.front)) {
+            inside=mediumStep(&media,hit.id,s.front); if(pdf>0.) {lastDist+=hit.t;}
             if(thinCross<16u) {thinCross++;maxDepth++;}
             r=Ray(surfOffset(s,-s.geometric),r.d);
             continue;
         }
-        if(m.medium.w<=1. && !(hasFiber && s.strand.y!=0.)) {
+        if(!solid && m.medium.w<=1. && !(hasFiber && s.strand.y!=0.)) {
             let vn=validReflection(s.geometric,-r.d,s.axes[2]);
             s.axes=tangent(vn,s.axes[0],s.axes[1]);
             if(hasMaps && m.scatter.w>0.) {
@@ -312,7 +314,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 s.coatAxes=tangent(cvn,s.coatAxes[0],s.coatAxes[1]);
             } else {s.coatAxes=s.axes;}
         }
-        if(m.pbr.y!=0. || (hasFire && m.closeX.w==4. && m.finish.w==0.) || (hasGlass && m.finish.w==0. && m.medium.w>1. && m.media.w>0. && peak(m.emit.xyz)>0.)) {
+        if(m.pbr.y!=0. || (hasFire && m.closeX.w==4. && m.finish.w==0.) || (solid && m.finish.w==0. && m.media.w>0. && peak(m.emit.xyz)>0.)) {
             var em=s.emission;
             var ss=1.;
             var ds=1.;
@@ -336,11 +338,11 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
         // Remap the residual interval before the next lottery, as in
         // integrate.c. An unconditioned re-test can kill *all* dark paths.
         var residual=draw(n,key+11u);
-        var clear=select(0.,m.lamp.w,hasGlass && m.medium.w>1.);
-        if(hasMedium && hasGlass && m.medium.w>1. && s.front && medOfObj(hit.id)!=0u) {
+        var clear=select(0.,m.lamp.w,solid);
+        if(hasMedium && solid && s.front && medOfObj(hit.id)!=0u) {
             clear*=medSkinFrost(hit.id,s.point,s.geometric,time);
         }
-        let glass=hasGlass && m.medium.w>1. && (clear>=1. || (!s.front && inside!=none) || mediumHas(&media,hit.id) || residual<clear);
+        let glass=solid && (clear>=1. || (!s.front && inside!=none) || mediumHas(&media,hit.id) || residual<clear);
         if(firstSurf) {
             sample.normalZ=vec4f(s.axes[2],sample.normalZ.w);
             var ga=s.base;
@@ -416,7 +418,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 }
                 ior+=m.optic.z*(1./sq(lambda)-1./sq(.5876));
             }
-            let eta=mediumEta(&media,hit.id,ior,s.front,lambda);
+            let eta=mediumEta(&media,hit.id,hitPrio,ior,s.front,lambda);
             let trRough=select(0.,m.lamp.y,m.finish.w==0.);
             var d=r.d;
             var transmit=false;

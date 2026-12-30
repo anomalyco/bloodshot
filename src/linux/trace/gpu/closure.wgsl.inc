@@ -337,33 +337,67 @@ fn roughDielectric(id:u32,s:Surface,inDir:vec3f,eta:f32,trRough:f32,depth:u32,
     if(!(peak(scale)>0.)) {return RoughDiel();}
     return RoughDiel(true,!doReflect,isTir,outDir,scale);
 }
-// 8-slot equal-priority nested dielectric stack (mirrors mat_ext.h for prio == 0;
-// non-zero dielectric_priority lives in MatExt and routes to the CPU tracer).
+// 8-slot priority-sorted nested dielectric stack (Schmidt & Budge 2002; mirrors mat_ext.h).
+// When hasPrio is true, each slot packs (prio << 24u) | obj (draws < 2^24, checked in packet.c).
 struct MediumStack { id:array<u32,8>, n:u32, }
+fn objPrio(id:u32)->u32 {
+    if(!hasPrio) {return 0u;}
+    return objects[id].mask>>24u;
+}
+fn isDielectric(m:Object,prio:u32)->bool {
+    return m.medium.w>1. || (hasPrio && prio>0u && m.finish.w==0. && m.medium.w==1. && m.media.w==0.);
+}
+fn mediumSlotId(v:u32)->u32 {
+    if(!hasPrio) {return v;}
+    return v&0x00ffffffu;
+}
 fn mediumTop(st:ptr<function,MediumStack>)->u32 {
     if((*st).n==0u) {return none;}
-    return (*st).id[(*st).n-1u];
+    return mediumSlotId((*st).id[(*st).n-1u]);
+}
+fn mediumTopPrio(st:ptr<function,MediumStack>)->u32 {
+    if(!hasPrio || (*st).n==0u) {return 0u;}
+    return (*st).id[(*st).n-1u]>>24u;
 }
 fn mediumHas(st:ptr<function,MediumStack>,obj:u32)->bool {
     var i=(*st).n;
     while(i>0u) {
         i--;
-        if((*st).id[i]==obj) {return true;}
+        if(mediumSlotId((*st).id[i])==obj) {return true;}
     }
     return false;
 }
 fn mediumPush(st:ptr<function,MediumStack>,obj:u32) {
     if(mediumHas(st,obj)) {return;}
     let n=(*st).n;
-    if(n<8u) {(*st).id[n]=obj;(*st).n=n+1u;}
-    else {(*st).id[7u]=obj;}
+    if(!hasPrio) {
+        if(n<8u) {(*st).id[n]=obj;(*st).n=n+1u;}
+        else {(*st).id[7u]=obj;}
+        return;
+    }
+    let prio=objPrio(obj);
+    let entry=obj|(prio<<24u);
+    var pos=n;
+    while(pos>0u && ((*st).id[pos-1u]>>24u)>prio) {pos--;}
+    if(n<8u) {
+        var j=n;
+        while(j>pos) {(*st).id[j]=(*st).id[j-1u];j--;}
+        (*st).id[pos]=entry;(*st).n=n+1u;
+    } else if(pos==0u) {
+        return;
+    } else if(prio>((*st).id[0u]>>24u)) {
+        for(var j=0u;j+1u<pos;j++) {(*st).id[j]=(*st).id[j+1u];}
+        (*st).id[pos-1u]=entry;
+    } else {
+        (*st).id[7u]=entry;
+    }
 }
 fn mediumRemove(st:ptr<function,MediumStack>,obj:u32) {
     let n=(*st).n;
     var i=n;
     while(i>0u) {
         i--;
-        if((*st).id[i]==obj) {
+        if(mediumSlotId((*st).id[i])==obj) {
             for(var j=i;j+1u<n;j++) {(*st).id[j]=(*st).id[j+1u];}
             (*st).n=n-1u;
             return;
@@ -375,15 +409,20 @@ fn mediumAfterRemove(st:ptr<function,MediumStack>,obj:u32)->u32 {
     var i=n;
     while(i>0u) {
         i--;
-        if((*st).id[i]==obj) {
+        if(mediumSlotId((*st).id[i])==obj) {
             if(i+1u==n) {
-                if(n>=2u) {return (*st).id[n-2u];}
+                if(n>=2u) {return mediumSlotId((*st).id[n-2u]);}
                 return none;
             }
-            return (*st).id[n-1u];
+            return mediumSlotId((*st).id[n-1u]);
         }
     }
     return mediumTop(st);
+}
+fn mediumFalseBoundary(st:ptr<function,MediumStack>,hitId:u32,hitPrio:u32,entering:bool)->bool {
+    if((*st).n==0u) {return false;}
+    if(entering) {return hasPrio && hitPrio<mediumTopPrio(st);}
+    return mediumSlotId((*st).id[(*st).n-1u])!=hitId;
 }
 fn mediumStep(st:ptr<function,MediumStack>,obj:u32,entering:bool)->u32 {
     if(entering) {mediumPush(st,obj);} else {mediumRemove(st,obj);}
@@ -394,10 +433,11 @@ fn mediumIor(obj:u32,lambda:f32)->f32 {
     if(m.optic.z>0. && lambda>0.) {return m.medium.w+m.optic.z*(1./sq(lambda)-1./sq(.5876));}
     return m.medium.w;
 }
-fn mediumEta(st:ptr<function,MediumStack>,hitId:u32,ior:f32,entering:bool,lambda:f32)->f32 {
+fn mediumEta(st:ptr<function,MediumStack>,hitId:u32,hitPrio:u32,ior:f32,entering:bool,lambda:f32)->f32 {
     let cur=mediumTop(st);
     if(entering) {
         if(cur==none) {return 1./ior;}
+        if(hasPrio && hitPrio<mediumTopPrio(st)) {return 1.;}
         let nFrom=mediumIor(cur,lambda);
         return select(nFrom/ior,1.,nFrom==ior);
     }

@@ -17,6 +17,7 @@
 // reads the bound table via indexAt() instead of a 12 KiB WGSL const array.
 enum { FuzzWords=sizeof k_fuzz_ltc/sizeof k_fuzz_ltc[0] };
 static_assert(FuzzWords==3072 && sizeof k_fuzz_ltc==FuzzWords*4 && FuzzWords%4==0);
+static_assert(BS_STORAGE_LIMIT/sizeof(DrawPacket)<(1u<<24));
 
 typedef struct {
   Node *nodes;
@@ -134,7 +135,6 @@ static bool mat_ext_unsupported(const BsMatExt *ext,bool visible,bool has_med) {
   return ext && (ext->present_bits || ext->matte_group ||
                  (ext->weather_flags&~(uint32_t)BS_WEATHER_TRIPLANAR) ||
                  (!has_med && visible && ext->medium_id) ||
-                 ext->dielectric_priority ||
                  ext->weave_warp || ext->weft_finish || ext->weft_anisotropy!=0.f ||
                  ext->sheer || ext->fiber_tt || ext->fiber_tint);
 }
@@ -621,7 +621,8 @@ const char *pt_pack(Compute *gpu,TraceBuffers *b,const World *w,const Layout *pl
     p->nx.xyz=o->dual.x; p->nx.w=o->area;
     p->ny.xyz=o->dual.y; p->ny.w=o->pmf;
     p->nz.xyz=o->dual.z; p->nz.w=o->cdf;
-    p->mask=o->mask;
+    uint32_t prio=(o->ext && o->m.finish.w==0.f) ? (o->ext->dielectric_priority&0xffu) : 0u;
+    p->mask=(o->mask&0xffu)|(prio<<24u);
     uint32_t count=o->canopy ? o->canopy->span.count : w->bank->meshes[o->mesh].span.count;
     p->span=count;
     p->light=j<w->light_count || j>=w->count-w->mists ? w->lights[j] : 0;

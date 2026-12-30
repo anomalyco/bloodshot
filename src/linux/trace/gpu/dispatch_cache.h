@@ -7,9 +7,9 @@
 enum { MapsOn=1, GlossOn=2, GlassOn=4, DetailOn=8, CoatOn=16, AirOn=32, DiOn=64, GridOn=128,
        PaneOn=256, StarOn=512, PaintOn=1024, LocalOn=2048, SkinOn=4096, FiberOn=8192, FuzzOn=16384, PomOn=32768,
        TriOn=65536, SpecAaOn=131072, AlphaOn=262144, DispersionOn=524288,
-       HoldoutOn=1048576, EnvLinearOn=2097152,
-       Paged=4194304, FireOn=8388608, MediaOn=16777216, MediumOn=33554432,
-       MedAnalyticOn=67108864, MedTlasOn=134217728, MedLitOn=268435456, Cache=12 };
+       HoldoutOn=1048576, EnvLinearOn=2097152, PrioOn=4194304,
+       Paged=8388608, FireOn=16777216, MediaOn=33554432, MediumOn=67108864,
+       MedAnalyticOn=134217728, MedTlasOn=268435456, MedLitOn=536870912, Cache=12 };
 typedef struct {
   uint64_t used;
   unsigned key;
@@ -141,6 +141,10 @@ static unsigned capability(const Exposure *e) {
     if (!m->finish.w && me) {
       if ((me->weather_flags&BS_WEATHER_TRIPLANAR) && me->triplanar_scale>0.f) key|=TriOn;
       if (me->specular_aa>0.f) key|=SpecAaOn;
+      if (me->dielectric_priority>0u) {
+        key|=PrioOn;
+        if (m->medium.w==1.f && m->media.w==0.f) key|=GlassOn;
+      }
     }
     if (m->medium.w>1) key|=GlassOn;
     if (m->maps.x || m->maps.y || m->maps.z || m->pbr.x || m->pbr.y || m->pbr.z ||
@@ -171,7 +175,7 @@ static unsigned capability(const Exposure *e) {
 // A bounded LRU of entry points. A generic spatial PSO may include grid
 // and DI code but must never issue or compile these passes on an empty grid.
 static const char *const wgsl_flags[]={"Maps","Gloss","Glass","Detail","Coat","Air","DI","Grid","Pane","Star","Paint","Local",
-    "Skin","Fiber","Fuzz","Pom","Triplanar","SpecAa","Alpha","Dispersion","Holdout","EnvLinear"};
+    "Skin","Fiber","Fuzz","Pom","Triplanar","SpecAa","Alpha","Dispersion","Holdout","EnvLinear","Prio"};
 static_assert((1u<<(sizeof wgsl_flags/sizeof wgsl_flags[0]))==Paged,"wgsl_flags must match Paged");
 static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool bake) {
   Kernels *p=sc->cache;

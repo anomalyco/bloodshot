@@ -196,7 +196,7 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
   }
   PtShaftsPipe *shaft_pipe=NULL;
   if (gpu_shafts) {
-    unsigned skey=(key&(MapsOn|GlassOn|PaneOn|LocalOn|AlphaOn|DispersionOn|Paged))|
+    unsigned skey=(key&(MapsOn|GlassOn|PaneOn|LocalOn|AlphaOn|DispersionOn|PrioOn|Paged))|
                   ((key&AlphaOn) ? (key&PaintOn) : 0u)|AirOn;
     err=pt_shafts_prepare(g,&sc->shafts,e,shafts_in_place,skey,wgsl_flags,
                           sizeof wgsl_flags/sizeof wgsl_flags[0],
