@@ -373,3 +373,193 @@ test "bloodshot.capture: resume env override list is sorted, covers GPU headers,
         == "env [BLOODSHOT_SPP: <unset> != \"32\"]"
     assert describe_json_object_mismatch("env", "", "{}") == "env missing != {}"
 }
+
+priv fn load_geometry_png(path: str) -> Geometry3D needs { Host } fails { Error } {
+    let dec = decode_image_rgba(path)?
+    let g = Geometry3D {}
+    let _ = g.image(dec.width, dec.height, dec.rgba.view_of())?
+    g
+}
+
+priv fn run_geometry_resume_cli(
+    args: Vec<str>,
+    move geometry: Geometry3D,
+    min_allowed_frame: u64,
+) -> (u8, str, str) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock,
+    ui.WindowHost, Host, TextHost
+} fails { Error } {
+    let .Ok(opts) = parse_request(args) else {
+        fail err(ErrorKind.Cli, "failed to parse test CLI args")
+    }
+    let scene = Scene<EnvResumePose> {
+        geometry: move geometry
+        ..construct_resume_scene(min_allowed_frame)
+    }
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let rc = run_scene_cli(scene, move opts)
+    let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+    let err_text = std.sys.Stdio.Capture.stderr_text() ?? ""
+    (rc, out, err_text)
+}
+
+test "bloodshot.capture: resume stamps Geometry3D maps from decode_image_rgba and fails closed on change" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("resume-geom-maps")
+        let root = "target/resume-geom-maps-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 1. A 2D scene with no Geometry3D maps keeps the exact v4 stamp (byte-identical).
+        let plain_dir = "$root/plain-2d"
+        let (rc_plain, _, err_plain) = run_geometry_resume_cli(
+            ["--stills", plain_dir.clone(), "--at", "f0", "--resume"], Geometry3D {}, 0,
+        )?
+        assert rc_plain == 0u8 && err_plain.is_empty()
+        let plain_spec = construct_resume_scene(0).spec
+        let plain_blur = BlurConfig { mode: ShutterMode.Fixed { samples: 1u8 } }
+        let expected_plain = std.json.encode(resume_stamp_for_stills(plain_spec, plain_spec, plain_blur, false, .None))
+        let plain_stamp = std.sys.Fs.read_text("$plain_dir/.resume.json")?
+        assert plain_stamp == expected_plain && plain_stamp.contains("\"assets\":{}")
+
+        // 2. Load a 3D texture via decode_image_rgba -> Geometry3D.image and run --stills --resume.
+        let tex_path = "$root/albedo.png"
+        let red_png = solid_rgba_png(8u32, 8u32, 220u8, 40u8, 40u8)
+        let blue_png = solid_rgba_png(8u32, 8u32, 40u8, 40u8, 220u8)
+        std.sys.Fs.write(tex_path, red_png)?
+
+        let stills_dir = "$root/stills"
+        let (rc0, _, err0) = run_geometry_resume_cli(
+            ["--stills", stills_dir.clone(), "--at", "f0", "--resume"], load_geometry_png(tex_path)?, 0,
+        )?
+        assert rc0 == 0u8 && err0.is_empty()
+        let f0_before = std.sys.Fs.read("$stills_dir/f0.png")?
+        let stamp_before = std.sys.Fs.read("$stills_dir/.resume.json")?
+        let stills_meta = std.sys.Fs.read_text("$stills_dir/.resume.json")?
+
+        // Unchanged file reuses cached f0 on --stills --resume and renders f1.
+        let (rc_same, out_same, err_same) = run_geometry_resume_cli(
+            ["--stills", stills_dir.clone(), "--at", "f0,f1", "--resume"], load_geometry_png(tex_path)?, 1,
+        )?
+        assert rc_same == 0u8 && err_same.is_empty() && out_same.contains("skipped")
+        assert std.sys.Fs.read("$stills_dir/f0.png")? == f0_before
+        assert std.sys.Fs.exists("$stills_dir/f1.png")?
+
+        // Stage two cached frames for --render --resume under the matching stamp.
+        let out_mp4 = "$root/out.mp4"
+        let stage_dir = resume_stage_dir(out_mp4)
+        std.sys.Fs.make_dir_all(stage_dir)?
+        let render_meta = stills_meta
+            .replace("\"kind\":\"stills\"", "\"kind\":\"render\"")
+            .replace("\"end_frame\":0", "\"end_frame\":4")
+        let staged_png = solid_rgba_png(32u32, 32u32, 180u8, 180u8, 180u8)
+        std.sys.Fs.write("$stage_dir/meta.json", std.bytes.of_str(render_meta))?
+        std.sys.Fs.write(resume_frame_path(stage_dir, 0), staged_png)?
+        std.sys.Fs.write(resume_frame_path(stage_dir, 1), staged_png)?
+
+        // 3. Replace albedo.png at the same path with same dimensions and different pixels:
+        //    both --stills --resume and --render --resume must fail closed before drawing.
+        std.sys.Fs.write(tex_path, blue_png)?
+        let (rc_sb, _, err_sb) = run_geometry_resume_cli(
+            ["--stills", stills_dir.clone(), "--at", "f0,f1,f2", "--resume"], load_geometry_png(tex_path)?, 999,
+        )?
+        assert rc_sb == 1u8 && err_sb.contains("settings do not match") && err_sb.contains("assets") && err_sb.contains("geometry:maps")
+        assert std.sys.Fs.read("$stills_dir/f0.png")? == f0_before
+        assert std.sys.Fs.read("$stills_dir/.resume.json")? == stamp_before
+        assert !std.sys.Fs.exists("$stills_dir/f2.png")?
+
+        let (rc_rb, _, err_rb) = run_geometry_resume_cli(
+            ["--render", out_mp4.clone(), "--backend", "ffmpeg", "--no-audio", "--no-verify", "--resume"],
+            load_geometry_png(tex_path)?,
+            999,
+        )?
+        assert rc_rb == 1u8 && err_rb.contains("settings do not match") && err_rb.contains("assets") && err_rb.contains("geometry:maps")
+        assert std.sys.Fs.read(resume_frame_path(stage_dir, 0))? == staged_png
+        assert std.sys.Fs.read(resume_frame_path(stage_dir, 1))? == staged_png
+        assert !std.sys.Fs.exists(out_mp4)?
+        assert stills_meta.contains("geometry:maps")
+
+        // 4. Restoring the original PNG bytes reuses cached frames cleanly on both paths.
+        std.sys.Fs.write(tex_path, red_png)?
+        let (rc_sok, out_sok, err_sok) = run_geometry_resume_cli(
+            ["--stills", stills_dir.clone(), "--at", "f0,f1,f2", "--resume"], load_geometry_png(tex_path)?, 2,
+        )?
+        assert rc_sok == 0u8 && err_sok.is_empty() && out_sok.contains("skipped")
+        assert std.sys.Fs.read("$stills_dir/f0.png")? == f0_before
+        assert std.sys.Fs.exists("$stills_dir/f2.png")?
+
+        let (rc_rok, out_rok, _) = run_geometry_resume_cli(
+            ["--render", out_mp4.clone(), "--backend", "ffmpeg", "--no-audio", "--no-verify", "--resume"],
+            load_geometry_png(tex_path)?,
+            2,
+        )?
+        assert rc_rok == 0u8 && out_rok.contains("resumed 2/4")
+        assert std.sys.Fs.exists(out_mp4)? && !std.sys.Fs.exists(stage_dir)?
+    }
+}
+
+test "bloodshot.capture: resume geometry map digest covers flags, dims, HDR, and multi-chunk tails" {
+    provide { std.sys.SystemFs, Host } {
+        let no_imgs: Vec<ImageSpec> = []
+        let no_fonts: Vec<FontSpec> = []
+        let empty = Geometry3D {}
+        assert collect_resume_assets_json(no_imgs.view_of(), no_fonts.view_of(), empty)? == "{}"
+
+        // Same 32 raw bytes uploaded as RGBA8 2x4, RGBA8 4x2, and RG16 slope 2x4 must all differ.
+        let bytes32: Vec<u8> = Vec.with_capacity(32)
+        for i in 0u64..32 { bytes32.push((i * 7u64).to_u8()) }
+        let g_2x4 = Geometry3D {}
+        let _ = g_2x4.image(2u32, 4u32, bytes32.view_of())?
+        let g_4x2 = Geometry3D {}
+        let _ = g_4x2.image(4u32, 2u32, bytes32.view_of())?
+        let g_slope = Geometry3D {}
+        let _ = g_slope.slope_image16(2u32, 4u32, bytes32.view_of())?
+        let d_2x4 = hash_resume_geometry_maps(g_2x4.maps.view_of(), g_2x4.map_count)
+        let d_4x2 = hash_resume_geometry_maps(g_4x2.maps.view_of(), g_4x2.map_count)
+        let d_slope = hash_resume_geometry_maps(g_slope.maps.view_of(), g_slope.map_count)
+        assert d_2x4 != d_4x2 && d_2x4 != d_slope && d_4x2 != d_slope
+        assert d_2x4 != hash_resume_geometry_maps(g_2x4.maps.view_of(), g_2x4.map_count + 1u32)
+
+        // RGBA16F HDR and Radiance RGBE (Environment3D) maps change the digest when texels change.
+        let hdr_a: [u8; 8] = [0u8, 0x3cu8, 0u8, 0x3cu8, 0u8, 0x3cu8, 0u8, 0x3cu8]
+        let hdr_b: [u8; 8] = [0u8, 0x40u8, 0u8, 0x3cu8, 0u8, 0x3cu8, 0u8, 0x3cu8]
+        let g_ha = Geometry3D {}
+        let _ = g_ha.hdr_image16(1u32, 1u32, hdr_a)?
+        let g_hb = Geometry3D {}
+        let _ = g_hb.hdr_image16(1u32, 1u32, hdr_b)?
+        assert hash_resume_geometry_maps(g_ha.maps.view_of(), g_ha.map_count)
+            != hash_resume_geometry_maps(g_hb.maps.view_of(), g_hb.map_count)
+
+        let rgbe = std.bytes.Bytes.new()
+        rgbe.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n")
+        rgbe.push_bytes([10u8, 20u8, 30u8, 128u8])
+        let g_env_a = Geometry3D {}
+        let _ = g_env_a.hdr(rgbe.view_of())?
+        rgbe.set(rgbe.len() - 1, 129u8)
+        let g_env_b = Geometry3D {}
+        let _ = g_env_b.hdr(rgbe.view_of())?
+        assert hash_resume_geometry_maps(g_env_a.maps.view_of(), g_env_a.map_count)
+            != hash_resume_geometry_maps(g_env_b.maps.view_of(), g_env_b.map_count)
+
+        // Multi-chunk (> 64 KiB, non-multiple-of-8 tail word count): 161x161 = 25,921 texels.
+        let n_px = 161u64 * 161u64
+        let big: Vec<u8> = Vec.with_capacity(n_px * 4)
+        for i in 0..(n_px * 4) { big.push((i & 255u64).to_u8()) }
+        let g_big_a = Geometry3D {}
+        let _ = g_big_a.image(161u32, 161u32, big.view_of())?
+        big[big.len() - 1] = big[big.len() - 1] ^ 1u8
+        let g_big_b = Geometry3D {}
+        let _ = g_big_b.image(161u32, 161u32, big.view_of())?
+        let d_big_a = hash_resume_geometry_maps(g_big_a.maps.view_of(), g_big_a.map_count)
+        let d_big_b = hash_resume_geometry_maps(g_big_b.maps.view_of(), g_big_b.map_count)
+        assert d_big_a != d_big_b
+
+        // Canonical JSON includes "geometry:maps" with the exact 64-hex digest.
+        let json = collect_resume_assets_json(no_imgs.view_of(), no_fonts.view_of(), g_big_a)?
+        assert json == "{\"geometry:maps\":\"$d_big_a\"}"
+    }
+}
