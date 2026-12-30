@@ -318,7 +318,18 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
         if (!srt_valid(oa,ob))
           return "Scene3D moving_instance_trs requires orthogonal (shear-free) transforms with matching handedness";
       } else if (!invertible(oa,ob)) {
-        return "singular Scene3D transform";
+        static _Thread_local char msg[192];
+        unsigned obj=(k-CameraWords)/DrawWords;
+        unsigned tick=(unsigned)c[BS_CAM_SAMPLE_TICK];
+        int kind=(int)q[BS_DRAW_KIND_SLOT];
+        unsigned mesh=(unsigned)q[BS_DRAW_MESH_SLOT];
+        if (age)
+          snprintf(msg,sizeof msg,"singular Scene3D transform (frame %u, history age %u, object %u, kind %d, mesh %u)",
+                   tick,age,obj,kind,mesh);
+        else
+          snprintf(msg,sizeof msg,"singular Scene3D transform (frame %u, object %u, kind %d, mesh %u)",
+                   tick,obj,kind,mesh);
+        return msg;
       }
     }
     if (jets && !burst) return "Scene3D streams require a burst plume";
