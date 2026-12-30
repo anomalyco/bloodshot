@@ -23,7 +23,7 @@ float3 coat_delta(float4 coat,float mu,float3 albedo,float3 fraction) {
     float kr=1-(1-hemispherical_R(eta))/sq(eta);
     float ks=dielectric_boundary(mu,1/eta).reflectance;
     float3 k=mix(float3(kr),float3(ks),fraction);
-    return (1-k)/max(float3(1e-6f),1-k*albedo*coat.xyz*coat.xyz);
+    return (1-k)/max(float3(1e-6f),1-k*albedo*coat.xyz);
 }
 // |(a + b exp(i 2β)) / (1 + ab exp(i 2β))|² for real s/p
 // interface amplitudes. Evaluate complex numerator and denominator

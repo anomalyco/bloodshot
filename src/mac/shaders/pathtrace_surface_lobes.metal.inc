@@ -378,8 +378,8 @@ Response evaluate(Lobes m, float3 view, float3 light) {
                 return Response{pigment*(1-m.through),float3(0),(1-m.through)*nl/pi};
             float att=1.f-m.fuzzWeight*m.fuzzLtc.z;
             float df=fuzz_eval_ltc(float3(v.x,v.y,nv),l,m.fuzzLtc.x,m.fuzzLtc.y);
-            return Response{pigment*(1-m.through)*att,
-                            m.fuzzColor*(m.fuzzWeight*m.fuzzLtc.z*df),
+            return Response{pigment*(1-m.through)*att+m.fuzzColor*(m.fuzzWeight*m.fuzzLtc.z*df),
+                            float3(0),
                             pd*(1-m.through)*nl/pi+pf*df};
         }
         float r2 = m.alpha.x;
@@ -455,8 +455,8 @@ Response evaluate(Lobes m, float3 view, float3 light) {
     if (has_fuzz && m.fuzzWeight>0.f) {
         float att=1.f-m.fuzzWeight*m.fuzzLtc.z;
         float df=fuzz_eval_ltc(float3(v.x,v.y,nv),l,m.fuzzLtc.x,m.fuzzLtc.y);
-        r.diffuse*=att;
-        r.gloss=r.gloss*att+m.fuzzColor*(m.fuzzWeight*m.fuzzLtc.z*df);
+        r.diffuse=r.diffuse*att+m.fuzzColor*(m.fuzzWeight*m.fuzzLtc.z*df);
+        r.gloss*=att;
         r.pdf+=pf*df;
     }
     return r;

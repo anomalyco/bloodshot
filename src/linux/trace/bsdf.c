@@ -140,7 +140,7 @@ static V return_path(V4 cp,float mu,V albedo,V fraction) {
   float hemi=hi(0,logf((10893*n-1438.2f)/(-774.4f*n*n+10212*n+1)));
   float kr=1-(1-hemi)/(n*n),ks=fresnel(mu,1/n,&ct);
   V k=kr+(ks-kr)*fraction;
-  return (1-k)/vmax(rgb(1.e-6f),1-k*albedo*cp.xyz*cp.xyz);
+  return (1-k)/vmax(rgb(1.e-6f),1-k*albedo*cp.xyz);
 }
 Lobes pt_finish(const Material *m,const Surface *s,V view) {
   bool inst=m->finish.w==0;
@@ -482,7 +482,7 @@ Response pt_eval(const Lobes *l,V dir) {
     r.spec*=att;
     if (nl>0.f) {
       float df=fuzz_eval_ltc(v,d,l->fuzz_ltc.x,l->fuzz_ltc.y);
-      r.spec+=l->fuzz_color*(l->fuzz_weight*l->fuzz_ltc.z*df);
+      r.diffuse+=l->fuzz_color*(l->fuzz_weight*l->fuzz_ltc.z*df);
       r.pdf+=pf*df;
     }
   }
