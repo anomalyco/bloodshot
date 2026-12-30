@@ -79,14 +79,19 @@ Audio-only inputs skip video analysis, and video-only inputs report picture cuts
 
 ## Extract audio to WAV
 
-Extract the first audio stream from a movie or audio-only file to a 16-bit PCM WAV
+Extract an audio stream from a movie or audio-only file to a 16-bit PCM WAV
 without creating a project or changing its level (also available in the standalone
 `bloodshot audio` binary):
 
 ```sh
 ./scripts/bloodshot audio talk.mp4 --from 60s --to 120s --rate 16000 --mono --out talk.wav
+./scripts/bloodshot audio rec.mkv --stream 1 --mono --rate 16000 -o mic.wav
 ```
 
+- **Stream:** `--stream N` counts only audio streams, starting at `0` (the default).
+  Use `--stream 1` for the second audio track even when video comes first.
+  WAV accepts only `0`. A missing stream fails without writing output.
+  `source.stream` reports the selected number.
 - **Range and clamping:** `--from` (inclusive, default `0s`) and `--to` (exclusive,
   default EOF) or `--duration` (mutually exclusive with `--to`) are interpreted on
   the zero-based container timeline (relative to `format.start_time`). Times
@@ -117,7 +122,7 @@ without creating a project or changing its level (also available in the standalo
   `status`, `input`, `out`, `format` (`"pcm_s16le"`), `bits_per_sample` (`16`),
   `sample_rate`, `channels`, `samples` (frames per channel), `total_samples`
   (`samples * channels`), `from_s`, `to_s`, `duration_s`, `range_s`, `clamped`,
-  `gain_db`, and `source` (`codec`, `sample_rate`, `channels`, `start_s`,
+  `gain_db`, and `source` (`stream`, `codec`, `sample_rate`, `channels`, `start_s`,
   `duration_s`). For non-WAV containers, `source.duration_s` is the
   container-reported value (which may be approximate), while `samples`,
   `duration_s`, `from_s`, `to_s`, and `clamped` reflect the actual decoded output.
