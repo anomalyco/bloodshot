@@ -13,7 +13,7 @@ struct Batch {
     stellar:u32, draws:u32, orbit:u32, count:u32,
     coal:u32, clusters:u32, domain:vec4f, mapPitch:f32, pilots:u32,
     mists:u32, contactRange:f32, contactLoss:f32,
-    fogSunInscatter:f32, fogAnisotropy:f32, fogPad:f32,
+    fogSunInscatter:f32, fogAnisotropy:f32, extBase:u32,
     fog0:vec4f, fog1:vec4f,
 }
 struct Object {

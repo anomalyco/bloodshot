@@ -70,8 +70,8 @@ static const char kernels[]={
 ,0};
 
 enum { MapsOn=1, GlossOn=2, GlassOn=4, DetailOn=8, CoatOn=16, AirOn=32, DiOn=64, GridOn=128,
-       PaneOn=256, StarOn=512, PaintOn=1024, LocalOn=2048, SkinOn=4096, FiberOn=8192, FuzzOn=16384, PomOn=32768, Paged=65536,
-           FireOn=131072, MediaOn=262144, Cache=12 };
+       PaneOn=256, StarOn=512, PaintOn=1024, LocalOn=2048, SkinOn=4096, FiberOn=8192, FuzzOn=16384, PomOn=32768,
+       TriOn=65536, SpecAaOn=131072, Paged=262144, FireOn=524288, MediaOn=1048576, Cache=12 };
 typedef struct {
   uint64_t used;
   unsigned key;
@@ -155,12 +155,17 @@ static unsigned capability(const Exposure *e) {
     if (!m->finish.w && m->aux_maps.z>0 && m->aux_maps.w>0) key|=PomOn;
     if (!m->finish.w && ((m->film.w!=1.f && m->surface.z>0.f) || m->emit.w ||
                          m->pbr.x!=0.f || m->pbr.z!=0.f || painted || (me && me->present_bits))) key|=GlossOn;
+    if (!m->finish.w && me) {
+      if ((me->weather_flags&BS_WEATHER_TRIPLANAR) && me->triplanar_scale>0.f) key|=TriOn;
+      if (me->specular_aa>0.f) key|=SpecAaOn;
+    }
     if (m->medium.w>1) key|=GlassOn;
     if (m->maps.x || m->maps.y || m->maps.z || m->pbr.x || m->pbr.y || m->pbr.z ||
         m->y.w || m->scatter.w ||
         (m->finish.w==BS_DRAW_INSTANCE && (m->aux_maps.x || m->aux_maps.y || m->aux_maps.z)) ||
         (m->finish.w==BS_DRAW_REGOLITH && m->lamp.y)) key|=MapsOn;
   }
+  if (!(key&MapsOn)) key&=~(TriOn|SpecAaOn);
   if (e->control&Generic) key|=Paged-1;
   if (e->media) key|=MediaOn;
   return key;
@@ -183,7 +188,7 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
   p->used=++sc->stamp;
   if (!p->path || (seed && !p->seed) || (bake && !p->bake)) {
     static const char *const flags[]={"Maps","Gloss","Glass","Detail","Coat","Air","DI","Grid","Pane","Star","Paint","Local",
-        "Skin","Fiber","Fuzz","Pom"};
+        "Skin","Fiber","Fuzz","Pom","Triplanar","SpecAa"};
     const char *thermal=key&FireOn ? hearth : "const hasFire=false;fn sampleVolume(p:vec3f)->vec4f {return vec4f(0); }\n";
     const char *media_hdr=key&MediaOn ? "const hasMedia=true;\n" : "const hasMedia=false;\n";
     const char *header=key&Paged ? pages : tables;

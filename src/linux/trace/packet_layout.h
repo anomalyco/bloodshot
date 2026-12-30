@@ -13,7 +13,8 @@ typedef struct {
   float map_pitch;
   uint32_t pilots,mists;
   float contact_range,contact_loss;
-  float fog_sun_inscatter,fog_anisotropy,fog_pad;
+  float fog_sun_inscatter,fog_anisotropy;
+  uint32_t ext_base; // wgpu data[] word offset for (triplanar_scale, specular_aa) pairs (0 = none)
   V4 fog0,fog1;
 } Batch;
 typedef struct {

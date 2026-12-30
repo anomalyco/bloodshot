@@ -65,27 +65,91 @@ fn textureMap(index:f32,color:bool,uv:UV)->vec3f {
     }
     return sum/f32(steps);
 }
-fn textureLevelR(index:f32,coord:vec2f,lodIn:f32)->f32 {
+fn textureLevel(index:f32,color:bool,coord:vec2f,lodIn:f32)->vec3f {
     let id=u32(index);
-    let info=texelAt(2u*((id&4095u)-1u));
+    let info=texelAt(2u*((id&4095u)-1u)+u32(color));
     let mode=id>>12u;
     var size=info.xy;
     var base=info.z;
-    if(info.w<=1u) {return bitcast<vec4f>(texelAt(base)).x;}
-    let clamped=vec2<bool>(mode%3u==1u,mode/3u==1u);
-    let st=select(coord,select(2.*fract(.5*coord),saturate(coord),clamped),abs(coord)>vec2f(16000));
-    let lod=clamp(lodIn,0.,f32(info.w-1u));
+    if(info.w<=1u) {return bitcast<vec4f>(texelAt(base)).xyz;}
+    let ok=all(coord==coord) && all(abs(coord)<vec2f(3.4e38));
+    let lod=select(f32(info.w-1u),clamp(lodIn,0.,f32(info.w-1u)),ok);
     let lvl=u32(lod);
     for(var i=0u;i<lvl;i++) {
         base+=size.x*size.y;
         size=(size+1u)/2u;
     }
-    var val=bilinear(base,size,st,mode).x;
+    if(!ok) {return bitcast<vec4f>(texelAt(base)).xyz;}
+    let clamped=vec2<bool>(mode%3u==1u,mode/3u==1u);
+    let st=select(coord,select(2.*fract(.5*coord),saturate(coord),clamped),abs(coord)>vec2f(16000));
+    var val=bilinear(base,size,st,mode);
     let frac=fract(lod);
     if(frac>0. && lvl+1u<info.w) {
-        val=mix(val,bilinear(base+size.x*size.y,(size+1u)/2u,st,mode).x,frac);
+        val=mix(val,bilinear(base+size.x*size.y,(size+1u)/2u,st,mode),frac);
     }
     return val;
+}
+// World-space triplanar PBR sampling (mirrors src/linux/trace/mat_ext.h).
+fn imageUv(uv:vec2f,scale:f32)->vec2f {
+    return clamp(vec2f(uv.x*scale,-uv.y*scale+1.),vec2f(-1.e30),vec2f(1.e30));
+}
+fn triWeights(n:vec3f)->vec3f {
+    var w=abs(n); w=w*w; w=w*w;
+    let ws=w.x+w.y+w.z;
+    return select(vec3f(0,0,1),w/ws,ws>1.e-12);
+}
+fn triKept(n:vec3f)->f32 {
+    let w=triWeights(n);
+    return dot(w,select(vec3f(0),vec3f(1),w>vec3f(1.e-4)));
+}
+fn triLod(index:f32,color:bool,scale:f32,pitch:f32)->f32 {
+    let dims=vec2f(texelAt(2u*((u32(index)&4095u)-1u)+u32(color)).xy);
+    return max(0.,log2(max(pitch*scale*max(dims.x,dims.y),1.e-6)));
+}
+fn triMap(index:f32,wp:vec3f,n:vec3f,scale:f32,pitch:f32,color:bool)->vec3f {
+    let w=triWeights(n);
+    let sg=select(vec3f(1),vec3f(-1),n<vec3f(0));
+    let lod=triLod(index,color,scale,pitch);
+    var acc=vec3f(0);
+    if(w.x>1.e-4) {acc+=w.x*textureLevel(index,color,imageUv(vec2f(-sg.x*wp.z,wp.y),scale),lod);}
+    if(w.y>1.e-4) {acc+=w.y*textureLevel(index,color,imageUv(vec2f(wp.x,-sg.y*wp.z),scale),lod);}
+    if(w.z>1.e-4) {acc+=w.z*textureLevel(index,color,imageUv(vec2f(sg.z*wp.x,wp.y),scale),lod);}
+    return acc;
+}
+fn triNormalDelta(index:f32,wp:vec3f,n:vec3f,scale:f32,pitch:f32,flipY:f32,strength:f32)->vec4f {
+    let w=triWeights(n);
+    let sg=select(vec3f(1),vec3f(-1),n<vec3f(0));
+    let lod=triLod(index,false,scale,pitch);
+    var d=vec3f(0); var lenAcc=0.;
+    if(w.x>1.e-4) {
+        let tn=textureLevel(index,false,imageUv(vec2f(-sg.x*wp.z,wp.y),scale),lod)*2.-1.;
+        let sl=vec2f(tn.x,tn.y*flipY)*(strength/max(.1,tn.z));
+        lenAcc+=w.x*length(tn); d+=w.x*vec3f(0.,sl.y,-sg.x*sl.x);
+    }
+    if(w.y>1.e-4) {
+        let tn=textureLevel(index,false,imageUv(vec2f(wp.x,-sg.y*wp.z),scale),lod)*2.-1.;
+        let sl=vec2f(tn.x,tn.y*flipY)*(strength/max(.1,tn.z));
+        lenAcc+=w.y*length(tn); d+=w.y*vec3f(sl.x,0.,-sg.y*sl.y);
+    }
+    if(w.z>1.e-4) {
+        let tn=textureLevel(index,false,imageUv(vec2f(sg.z*wp.x,wp.y),scale),lod)*2.-1.;
+        let sl=vec2f(tn.x,tn.y*flipY)*(strength/max(.1,tn.z));
+        lenAcc+=w.z*length(tn); d+=w.z*vec3f(sg.z*sl.x,sl.y,0.);
+    }
+    return vec4f(d-n*dot(n,d),lenAcc);
+}
+// Filtered normal-map variance-to-roughness (mirrors src/linux/trace/surface.c).
+fn widenRough(rough:f32,widen:f32)->f32 {return sqrt(sqrt(min(1.,sq(rough*rough)+widen)));}
+fn normalVar(nlen:f32,strength:f32,aa:f32,kept:f32)->vec2f {
+    if(hasSpecAa && aa>0.) {
+        let nl=nlen/kept;
+        return vec2f(2.*aa*sq(strength)*max(0.,(1.-nl)/max(nl,.05)-3.e-5),1.);
+    }
+    if(nlen>.05 && nlen<.999) {
+        let k=min(strength,1.5);
+        return vec2f(((1.-nlen)/nlen)*k*k,1.);
+    }
+    return vec2f(0.);
 }
 fn pomUv(index:f32,heightScale:f32,uvIn:UV,ab:vec3f,ac:vec3f,du:vec2f,dv:vec2f,
          scale:f32,f:mat3x3f,view:vec3f)->UV {
@@ -117,11 +181,11 @@ fn pomUv(index:f32,heightScale:f32,uvIn:UV,ab:vec3f,ac:vec3f,du:vec2f,dv:vec2f,
     var prevUv=curUv;
     var curLayer=0.;
     var prevLayer=0.;
-    var curDepth=1.-saturate(textureLevelR(index,curUv,lod));
+    var curDepth=1.-saturate(textureLevel(index,false,curUv,lod).x);
     for(var i=0;i<steps && curLayer<curDepth;i++) {
         prevUv=curUv;prevLayer=curLayer;
         curUv+=deltaUv;curLayer+=layerD;
-        curDepth=1.-saturate(textureLevelR(index,curUv,lod));
+        curDepth=1.-saturate(textureLevel(index,false,curUv,lod).x);
     }
     if(curLayer>prevLayer && curLayer>=curDepth) {
         var loL=prevLayer;var hiL=curLayer;
@@ -129,7 +193,7 @@ fn pomUv(index:f32,heightScale:f32,uvIn:UV,ab:vec3f,ac:vec3f,du:vec2f,dv:vec2f,
         for(var b=0;b<4;b++) {
             let midL=.5*(loL+hiL);
             let midUv=.5*(loUv+hiUv);
-            let midD=1.-saturate(textureLevelR(index,midUv,lod));
+            let midD=1.-saturate(textureLevel(index,false,midUv,lod).x);
             if(midL<midD) {
                 loL=midL;
                 loUv=midUv;
@@ -145,7 +209,7 @@ fn pomUv(index:f32,heightScale:f32,uvIn:UV,ab:vec3f,ac:vec3f,du:vec2f,dv:vec2f,
 }
 struct Surface {
     point:vec3f, axes:mat3x3f, coatAxes:mat3x3f, geometric:vec3f, base:vec3f, emission:vec3f,
-    rough:f32, coatRough:f32, metal:f32, front:bool, water:f32, ao:f32, footprint:f32, level:vec3f, tissue:vec2f, strand:vec2f, err:f32,
+    rough:f32, coatRough:f32, coatWiden:f32, metal:f32, front:bool, water:f32, ao:f32, footprint:f32, level:vec3f, tissue:vec2f, strand:vec2f, err:f32,
 }
 fn surfOffset(s:Surface,n:vec3f)->vec3f {return offsetErr(s.point,n,s.err);}
 fn tangent(n:vec3f,t:vec3f,b:vec3f)->mat3x3f {
@@ -215,7 +279,7 @@ fn surface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool,allowPom:boo
     let span=max(abs(p),max(abs(pb),abs(pc)));
     let werr=abs(pose0.axis[0])*span.x+abs(pose0.axis[1])*span.y+abs(pose0.axis[2])*span.z;
     let err=dot(abs(g),werr)/524288.;
-    var s=Surface(pose0.origin+pose0.axis*lp,f,f,g,m.base.xyz,m.emit.xyz,m.base.w,m.optic.y,m.emit.w,front,0.,1.,width,n,vec2f(1,0),vec2f(0),err);
+    var s=Surface(pose0.origin+pose0.axis*lp,f,f,g,m.base.xyz,m.emit.xyz,m.base.w,m.optic.y,0.,m.emit.w,front,0.,1.,width,n,vec2f(1,0),vec2f(0),err);
     let painted=hasPaint && (m.span&BS_SPAN_PAINT)!=0u;
     var domain:Domain;
     var source:vec3f;
@@ -246,16 +310,27 @@ fn surface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool,allowPom:boo
     var hasRoughVar=false;
     var coatRoughVar=0.;
     var hasCoatRoughVar=false;
+    var aa=0.;
     if(hasMaps) {
         var pitch=width;
         if(raster) {pitch*=min(1.,cam.mapPitch*max(0.,dot(r.d,frame[2])));}
         let baseUv=footprint(coord,u,v,edge,other,r.d,m.maps.w,pitch,frame);
         var uv=baseUv;
         let inst=m.finish.w==0.;
+        var triScale=0.;
+        if((hasTriplanar || hasSpecAa) && inst && cam.extBase!=0u) {
+            let slot=cam.extBase+2u*h.id;
+            if(hasTriplanar) {triScale=bitcast<f32>(indexAt(slot));}
+            if(hasSpecAa) {aa=bitcast<f32>(indexAt(slot+1u));}
+        }
+        let useTri=hasTriplanar && triScale>0.;
+        var triK=1.;
+        if(hasTriplanar && hasSpecAa && useTri && aa>0.) {triK=triKept(n);}
+        let flipY=select(-1.,1.,m.pbr.w>=0.);
         let hasOther=m.maps.x!=0. || m.maps.y!=0. || m.maps.z!=0. ||
             m.pbr.x!=0. || m.pbr.y!=0. || m.pbr.z!=0. ||
             m.y.w!=0. || m.scatter.w!=0. || m.aux_maps.x!=0. || m.aux_maps.y!=0.;
-        if(hasPom && allowPom && inst && hasOther && m.aux_maps.z>0. && m.aux_maps.w>0. && !(hasFiber && m.cone.w==6.)) {
+        if(hasPom && allowPom && !useTri && inst && hasOther && m.aux_maps.z>0. && m.aux_maps.w>0. && !(hasFiber && m.cone.w==6.)) {
             uv=pomUv(m.aux_maps.z,m.aux_maps.w,uv,edge,other,u,v,m.maps.w,f,-r.d);
         }
         // Thin glaze (clearcoat <= 0.3) follows substrate POM; thick lacquer stays flush.
@@ -278,25 +353,34 @@ fn surface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool,allowPom:boo
                 blend=smoothstep(0.,.03,min(border.x,border.y));
                 if(blend==0.) {continue;}
             }
-            let sample=textureMap(refs[j],j==0u || j==4u,region);
+            var sample=vec3f(0);
+            var triDelta=vec4f(0);
+            if(hasTriplanar && useTri) {
+                if(j==1u || j==8u) {
+                    let str=select(m.detail.y,select(1.,m.surface.w,inst),j==8u);
+                    triDelta=triNormalDelta(refs[j],s.point,n,triScale,width,flipY,str);
+                } else {
+                    sample=triMap(refs[j],s.point,n,triScale,width,j==0u || j==4u);
+                }
+            } else {
+                sample=textureMap(refs[j],j==0u || j==4u,region);
+            }
             switch j {
                 case 0u: {s.base*=sample;}
                 case 1u: {
-                    let b0=2.*sample-1.;
-                    // Toksvig variance-to-roughness from mipmapped (non-renormalized) tangent normals.
-                    // RG16 slope maps store Z=1 (length >= 1), so they stay untouched.
-                    let nlen=length(b0);
-                    if(m.maps.y>0. && nlen>.05 && nlen<.999) {
-                        let s2=(1.-nlen)/nlen;
-                        let k=min(m.detail.y,1.5);
-                        roughVar=s2*k*k;
-                        hasRoughVar=true;
-                        if(!(m.scatter.w>0.)) {
-                            coatRoughVar=roughVar;
-                            hasCoatRoughVar=true;
+                    var nlen=triDelta.w;
+                    if(hasTriplanar && useTri) {bump=triDelta.xyz;}
+                    else {
+                        let b0=2.*sample-1.; nlen=length(b0);
+                        bump=(f[0]*b0.x+f[1]*(b0.y*flipY))*(m.detail.y/max(.1,b0.z));
+                    }
+                    if(m.maps.y>0.) {
+                        let nv=normalVar(nlen,m.detail.y,aa,triK);
+                        if(nv.y>0.) {
+                            roughVar=nv.x; hasRoughVar=true;
+                            if(!(m.scatter.w>0.)) {coatRoughVar=nv.x; hasCoatRoughVar=true;}
                         }
                     }
-                    bump=(f[0]*b0.x+f[1]*(b0.y*select(-1.,1.,m.pbr.w>=0.)))*(m.detail.y/max(.1,b0.z));
                 }
                 case 2u: {s.rough*=sample.x;s.tissue=sample.yz;}
                 case 3u: {s.rough*=sample.y;s.metal*=sample.z;}
@@ -309,15 +393,16 @@ fn surface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool,allowPom:boo
                 }
                 case 8u: {
                     let coatStr=select(1.,m.surface.w,inst);
-                    let c0=2.*sample-1.;
-                    let cnlen=length(c0);
-                    if(m.scatter.w>0. && cnlen>.05 && cnlen<.999) {
-                        let cs2=(1.-cnlen)/cnlen;
-                        let ck=min(coatStr,1.5);
-                        coatRoughVar=cs2*ck*ck;
-                        hasCoatRoughVar=true;
+                    var cnlen=triDelta.w;
+                    if(hasTriplanar && useTri) {coatBump=triDelta.xyz;}
+                    else {
+                        let c0=2.*sample-1.; cnlen=length(c0);
+                        coatBump=(f[0]*c0.x+f[1]*(c0.y*flipY))*(coatStr/max(.1,c0.z));
                     }
-                    coatBump=(f[0]*c0.x+f[1]*(c0.y*select(-1.,1.,m.pbr.w>=0.)))*(coatStr/max(.1,c0.z));
+                    if(m.scatter.w>0.) {
+                        let nv=normalVar(cnlen,coatStr,aa,triK);
+                        if(nv.y>0.) {coatRoughVar=nv.x; hasCoatRoughVar=true;}
+                    }
                 }
                 case 9u: {s.coatRough=saturate(s.coatRough*sample.x);}
                 case 10u: {s.ao=mix(1.,saturate(sample.x),saturate(m.spec_tint.w));}
@@ -332,10 +417,14 @@ fn surface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool,allowPom:boo
     if(hasFiber && m.finish.w==0. && m.cone.w==6.) {return strand(s,surf,-r.d,time);}
     let baseCoatRough=s.coatRough;
     if(hasMaps && hasRoughVar) {
-        s.rough=sqrt(saturate(s.rough*s.rough+roughVar));
+        if(hasSpecAa && aa>0.) {s.rough=widenRough(s.rough,roughVar);}
+        else {s.rough=sqrt(saturate(s.rough*s.rough+roughVar));}
     }
     if(hasMaps && hasCoatRoughVar) {
-        s.coatRough=sqrt(saturate(s.coatRough*s.coatRough+coatRoughVar));
+        if(hasSpecAa && aa>0.) {
+            s.coatRough=widenRough(s.coatRough,coatRoughVar);
+            if(!(m.scatter.w>0.)) {s.coatWiden=sq(sq(s.coatRough))-sq(sq(baseCoatRough));}
+        } else {s.coatRough=sqrt(saturate(s.coatRough*s.coatRough+coatRoughVar));}
     }
     if(hasFire && m.closeX.w>=2.) {
         let spent=mix(st.y,vertexAt(a+delta).b.w,time);
@@ -386,6 +475,7 @@ fn surface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool,allowPom:boo
                 let pool=smoothstep(.45,.95,s.water);
                 bump*=1.-pool;
                 if(!(m.scatter.w>0.)) {s.coatRough=mix(s.coatRough,baseCoatRough,pool);}
+                if(hasSpecAa && s.coatWiden>0.) {s.coatWiden=min(s.coatWiden,max(0.,sq(sq(s.coatRough))-sq(sq(baseCoatRough))));}
             }
         }
     }

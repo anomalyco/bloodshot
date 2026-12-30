@@ -125,14 +125,21 @@ static const Mips *bound_role(const Maps *m,unsigned j) {
   const Image *image=m->images+j/2;
   return image->active&(1u<<(j%2)) ? &image->role[j%2] : &empty;
 }
-static bool mat_ext_active(const BsMatExt *ext,bool visible) {
+static bool mat_ext_unsupported(const BsMatExt *ext,bool visible) {
   // pt_mediums_attach clears mask on optically inactive ior==1 null-medium boxes
   // so they can stay on wgpu; guard any still-visible medium_id defensively.
-  return ext && (ext->present_bits || ext->matte_group || ext->weather_flags ||
+  // World-space triplanar_scale (BS_WEATHER_TRIPLANAR) and specular_aa run on wgpu.
+  return ext && (ext->present_bits || ext->matte_group ||
+                 (ext->weather_flags&~(uint32_t)BS_WEATHER_TRIPLANAR) ||
                  (visible && ext->medium_id) ||
-                 ext->triplanar_scale!=0.f || ext->dielectric_priority ||
+                 ext->dielectric_priority ||
                  ext->weave_warp || ext->weft_finish || ext->weft_anisotropy!=0.f ||
-                 ext->specular_aa!=0.f || ext->sheer || ext->fiber_tt || ext->fiber_tint);
+                 ext->sheer || ext->fiber_tt || ext->fiber_tint);
+}
+static bool mat_ext_wgpu(const Object *o) {
+  const BsMatExt *ext=o->m.finish.w==0.f ? o->ext : NULL;
+  return ext && (((ext->weather_flags&BS_WEATHER_TRIPLANAR) && ext->triplanar_scale>0.f) ||
+                 ext->specular_aa>0.f);
 }
 const char *pt_layout(const Exposure *e,Layout *p) {
   const World *w=e->world;
@@ -155,12 +162,15 @@ const char *pt_layout(const Exposure *e,Layout *p) {
     const char *mode=getenv("BLOODSHOT_TRACE");
     if (!mode || strcmp(mode,"wgpu")) return "Scene3D matte AOV is unsupported on wgpu";
   }
-  for (unsigned j=0;j<w->count;j++)
-    if (mat_ext_active(w->objects[j].ext,w->objects[j].mask!=0u))
+  bool has_ext=false;
+  for (unsigned j=0;j<w->count;j++) {
+    if (mat_ext_unsupported(w->objects[j].ext,w->objects[j].mask!=0u))
       return "Scene3D MatExt is unsupported on wgpu";
+    if (mat_ext_wgpu(w->objects+j)) has_ext=true;
+  }
   if (e->width>65535*8) return "Scene3D width exceeds wgpu dispatch limit";
   if (w->count*sizeof(DrawPacket)>BS_STORAGE_LIMIT) return "Scene3D draws exceed a 128 MiB wgpu binding";
-  *p=(Layout){.words=FuzzWords,.vertices=bank->packed_nv/8};
+  *p=(Layout){.words=FuzzWords,.vertices=bank->packed_nv/8,.mat_ext=has_ext};
   // Align the final BLAS as well as the end of the bank. If a pose
   // replaces it, its first leaf never shares a texel with the prefix.
   size_t last=bank->ns/4-1;
@@ -177,7 +187,8 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   }
   p->nodes=sat_add_sz(p->nodes,w->tree.used);
   uint64_t tlas_words=w->tree.used ? (uint64_t)w->count+((uint64_t)w->tree.used+1ull)/2 : 0ull;
-  p->words=aligned(sat_add_sz(p->words,tlas_words));
+  uint64_t ext_words=has_ext ? 2ull*w->count : 0ull;
+  p->words=aligned(sat_add_sz(sat_add_sz(p->words,tlas_words),ext_words));
   const Maps *m=w->maps;
   p->sky=sat_add_sz(0,2ull*m->used);
   for (unsigned j=0;j<2*m->used;j++) {
@@ -320,6 +331,18 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
     append(&s,&w->tree,bank,NULL);
   } else {
     batch->top=UINT32_MAX;
+  }
+  batch->ext_base=0;
+  if (p->mat_ext) {
+    batch->ext_base=(uint32_t)(s.offset+s.nw);
+    for (unsigned j=0;j<w->count;j++) {
+      const Object *o=w->objects+j;
+      const BsMatExt *ext=o->m.finish.w==0.f ? o->ext : NULL;
+      float tri=(ext && (ext->weather_flags&BS_WEATHER_TRIPLANAR)) ? ext->triplanar_scale : 0.f;
+      float aa=ext ? ext->specular_aa : 0.f;
+      memcpy(s.words+s.nw++,&tri,sizeof tri);
+      memcpy(s.words+s.nw++,&aa,sizeof aa);
+    }
   }
   if (s.nn) pt_write(g,&b->nodes,s.base*sizeof(Node),s.nodes,s.nn*sizeof(Node));
   free(s.nodes);
@@ -557,7 +580,7 @@ const char *pt_pack(Compute *gpu,TraceBuffers *b,const World *w,const Layout *pl
   batch->contact_loss=w->contact_loss;
   batch->fog_sun_inscatter=w->fog_sun_inscatter;
   batch->fog_anisotropy=w->fog_anisotropy;
-  batch->fog_pad=0.f;
+  batch->ext_base=0;
   batch->fog0=w->fog0;
   batch->fog1=w->fog1;
   batch->lights=w->light_count;

@@ -83,7 +83,8 @@ fn finish(id:u32,s:Surface,view:vec3f)->Closure {
             }
             let q=n/m.coat.w;
             f0=mix(f0,sq((1.-q)/(1.+q)),l.coat);
-            alpha=sqrt(min(1.,sq(alpha)+2.*l.coat*sq(sq(coatRough))));
+            let coatAdd=select(sq(sq(coatRough)),max(0.,sq(sq(coatRough))-s.coatWiden),hasSpecAa);
+            alpha=sqrt(min(1.,sq(alpha)+2.*l.coat*coatAdd));
             rough=sqrt(alpha);
         }
         let sw=select(1.,max(0.,m.surface.z),inst);

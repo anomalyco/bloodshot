@@ -31,7 +31,7 @@ typedef struct TraceBuffers {
 typedef struct {
   size_t nodes,words,vertices,sky,texels;
   unsigned rows;
-  bool paged;
+  bool paged,mat_ext;
 } Layout;
 
 #pragma GCC visibility push(hidden)
