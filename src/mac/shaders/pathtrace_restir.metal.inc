@@ -78,7 +78,7 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
             dist=z-sqrt(max(0.f,z*z-d2+sq(lamp.x.x)));
             flux=stellar_flux(lamp,normalize(l*dist-to),l);
             star=int(j);
-        } else if (lamp.finish.w==8) {
+        } else if (has_point_lights && lamp.finish.w==8) {
             float3 src=light_origin(m,pos,lamp.origin.xyz-pos);
             float d2=0, gain=1.f;
             if (lamp.lamp.z>0.f) {
@@ -95,7 +95,7 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
             pl=p_sel;
             ignore=uint(lamp.cone.w);
             last=true; // A point has no competing BSDF sample.
-        } else if (lamp.finish.w==6) {
+        } else if (has_dir_lights && lamp.finish.w==6) {
             float height=max(0.f,1-lamp.cone.x);
             l=cone_direction(-lamp.z.xyz,height,u.xy);
             dist=1e5f;
@@ -629,7 +629,7 @@ Response direct_light(World scene,device const Object *objects,device const MapB
     if (peak(filter)==0) return none;
     float corona=(has_stars && pick.star>=0) ? photosphere_T(objects[pick.star],cam,pos,pick.dir,starDist,airKey+4) : 1.f;
     // A BSDF continuation ray stops on an ignored shadow_group occluder, so NEE owns the full weight.
-    if (skipped && !pick.alone) {
+    if (has_shadow_groups && skipped && !pick.alone) {
         if (pick.diff_w>1e-12f) pick.f.diffuse/=pick.diff_w;
         if (pick.mis_w>1e-12f) pick.f.gloss/=pick.mis_w;
     }

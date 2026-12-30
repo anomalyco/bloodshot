@@ -183,19 +183,22 @@
         }
         if (cached && m.ps==0) break;
 
-        fogPath=fogPath && bs.z<m.ps+m.pc && rough<.25f;
+        if (has_local_light) fogPath=fogPath && bs.z<m.ps+m.pc && rough<.25f;
         spread=max(spread,.32f*rough);
         if (filterGlossy>0.f) minAlpha=filter_glossy_alpha(minAlpha,rough,filterGlossy);
         float3 l=scatter(m,v,bs.xyz);
-        float3 refN=(m.coat>0 && bs.z<m.pc) ? m.coatFrame.n : n;
+        float3 refN=(has_maps && m.coat>0 && bs.z<m.pc) ? m.coatFrame.n : n;
         if (!is_fiber(m) && (dot(refN,l)<=0 || (m.through==0 && dot(m.facet,l)<=0)) && (m.through==0 || bs.z<m.ps+m.pc)) break;
         Response f=evaluate(m,v,l);
         last_pdf=f.pdf; last_dist=0;
-        if (has_light_tree || has_small_light_pick) { last_lt_pos=origin; last_lt_n=light_tree_normal(m); }
+        if (has_light_tree || has_small_light_pick) {
+            if (has_fiber || has_panes || has_glass || has_hetero_medium || has_diffuse_transmission || has_medium) last_lt_pos=origin;
+            last_lt_n=light_tree_normal(m);
+        }
         if (last_pdf<1e-9f) break;
         if (probeW>0.f) f.diffuse*=1.f-probeW;
         float3 total=f.diffuse+f.gloss;
-        last_gloss=f.gloss/max(total,1e-10f);
+        if (has_light_scale) last_gloss=f.gloss/max(total,1e-10f);
 #if !BS_SURFACE_ONLY
         if ((has_thermal && !is_null_texture(hot)) || (has_cryo && cold.lo.w>0))
             fireMirror=thermal_cone(m,v,l)*f.gloss/max(total,1e-10f);
@@ -281,7 +284,7 @@
               inside=-1;
               reflectedPane=false;
               eyeChain=studio_mis && split_glass(cam);
-              guideChain=eyeChain || (!spatial_filter(cam) && !temporal_filter(cam));
+              guideChain=wantGuideChain && (eyeChain || (!spatial_filter(cam) && !temporal_filter(cam)));
               guideSkip=false;
               keepGlassNormal=false;
               guideTint=1.f;
@@ -317,10 +320,10 @@
             } else if (guideSkip) {
                 guide=Guide{float3(0),float3(0),0,0,guide.spectral,pane_image,0,guide.cover,guide.window,0,float3(0),float3(0)};
             }
-            if (!(has_panes || has_glass) || splitCount==0) break;
+            if (!(has_split && (has_panes || has_glass)) || splitCount==0) break;
         }
     }
-    if ((has_panes || has_glass) && splitCount>0) {
+    if (has_split && (has_panes || has_glass) && splitCount>0) {
         result=mainResult;
         glint=mainGlint;
         guide=savedGuide;

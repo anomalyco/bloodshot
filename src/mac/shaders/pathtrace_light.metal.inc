@@ -8,7 +8,7 @@ float3 point_flux(device const Object &light,float3 outgoing,float distance2,dev
 // and in-scattering events. The image lives on the unit focal plane.
 float3 emitted(device const Object &lamp, float3 p, float3 outgoing, device const MapBank &bank, float angular) {
     if (studio_backface(lamp, outgoing)) return 0;
-    if (lamp.finish.w == 5) {
+    if (has_spot_lights && lamp.finish.w == 5) {
         float beam = spot_beam_gain(lamp, outgoing, bank, angular);
         return beam > 0 ? lamp.emit.rgb*beam : 0;
     }

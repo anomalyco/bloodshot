@@ -20,7 +20,9 @@ static const char *const names[] = {
     "has_subsurface", "has_fiber", "has_local_light", "has_alpha", "has_holdout", "has_cryo", "has_fuzz", "has_pom",
     "has_mat_ext", "has_hetero_medium", "has_null_medium_tlas", "has_light_tree",
     "has_small_light_pick", "has_thin_glass", "has_shadow_groups", "has_srt",
-    "has_instance_motion", "has_diffuse_transmission", "has_rough_glass"
+    "has_instance_motion", "has_diffuse_transmission", "has_rough_glass",
+    "has_light_scale", "has_partial_metal", "has_spot_lights", "has_point_lights",
+    "has_dir_lights", "has_diffuse_rough", "has_multi_small_lights"
 };
 enum {
     Fields = sizeof(names) / sizeof(names[0]),
@@ -230,6 +232,7 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
     bool subsurface=false, fiber=false, alpha=false, holdout=false, fuzz=false, pom=false;
     bool thinGlass=false, shadowGroups=false, srt=false, instanceMotion=false;
     bool diffuseTransmission=false, roughGlass=false;
+    bool lightScale=false, partialMetal=false, spotLights=false, pointLights=false, dirLights=false, diffuseRough=false;
     bool standard=false, stars=false, corona=false, dispersion=false, medium=false, weather=false, procedural=false;
     const BsObject *spList=(const BsObject *)frame->spheres.objectsData.bytes;
     const NSUInteger totalObjs=frame->count+frame->spheres.cloudCount;
@@ -242,6 +245,18 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
         instanceMotion|=m->closeOrigin.w>0;
         diffuseTransmission|=m->finish.w==BS_DRAW_INSTANCE && m->lamp.z>0;
         roughGlass|=m->finish.w==BS_DRAW_INSTANCE && m->medium.w>1 && m->lamp.y>0;
+        {
+            const float kw=m->finish.w;
+            if (kw==BS_DRAW_SOFTBOX || kw==BS_DRAW_STUDIO_LIGHT || kw==BS_DRAW_DIFFUSER ||
+                kw==BS_DRAW_SILK || kw==BS_DRAW_POINT_LIGHT || kw==BS_DRAW_BOUNCE_CARD)
+                lightScale|=m->lamp.w!=1.f;
+            if (kw==BS_DRAW_BOUNCE_CARD) lightScale|=m->cone.y>0.f;
+            spotLights|=kw==BS_DRAW_SPOT;
+            pointLights|=kw==BS_DRAW_POINT_LIGHT;
+            dirLights|=kw==BS_DRAW_DIRECTIONAL;
+            diffuseRough|=kw==BS_DRAW_INSTANCE && m->surface.y>0.f;
+            partialMetal|=m->emit.w>0.f && m->emit.w<1.f;
+        }
         stars|=m->finish.w==BS_DRAW_STAR;
         corona|=m->finish.w==BS_DRAW_STAR && (simd_reduce_max(m->cone)>0 || m->optic.w>0);
         standard|=m->finish.w==BS_DRAW_INSTANCE;
@@ -295,7 +310,12 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
         !frame->lightTree && c[BS_CAM_GPU_LIGHT_COUNT]>1 && c[BS_CAM_GPU_LIGHT_COUNT]<=BsSmallLightPickMax,
         thinGlass, shadowGroups, srt, instanceMotion, diffuseTransmission || matExt,
         // The dispatch may override filter_glossy after pipeline selection.
-        roughGlass || matExt || frame->extra.fog2.z>0 || getenv("BLOODSHOT_FILTER_GLOSSY")!=NULL
+        roughGlass || matExt || frame->extra.fog2.z>0 || getenv("BLOODSHOT_FILTER_GLOSSY")!=NULL,
+        lightScale,
+        partialMetal || maps || procedural || weather || matExt,
+        spotLights, pointLights, dirLights,
+        diffuseRough || matExt,
+        !frame->lightTree && c[BS_CAM_GPU_LIGHT_COUNT]>2 && c[BS_CAM_GPU_LIGHT_COUNT]<=BsSmallLightPickMax
     };
     static_assert(sizeof(active)/sizeof(active[0])==Fields);
     bool sphereEmit=false;

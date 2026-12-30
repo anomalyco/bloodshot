@@ -82,7 +82,7 @@ Lobes finish(Surface s, device const Object &o,float3 view,device const MapBank 
     device const MatExt *ext=(has_mat_ext && inst) ? mat_ext_lookup(bank,o.label.x) : nullptr;
     uint eb=(has_mat_ext && ext) ? ext->present_bits : 0u;
     m.coat=has_coat && inst ? surface_coat(s,o) : 0.f;
-    m.diffuseRough=inst ? saturate(o.surface.y) : 0.f;
+    m.diffuseRough=has_diffuse_rough && inst ? saturate(o.surface.y) : 0.f;
     float sw=inst ? max(0.f,o.surface.z) : 1.f;
     float3 st=inst ? saturate(o.spec_tint.xyz) : float3(1.f);
     float baseIor=o.film.w;
@@ -219,23 +219,26 @@ Lobes finish(Surface s, device const Object &o,float3 view,device const MapBank 
             albedo=m.boost*(m.f0*E.x+(1-m.f0)*(m.tail*E.y));
             // Only the dielectric share sits above the (1 - metallic) diffuse
             // substrate; using blended metal F0 darkens and hue-shifts partial metals.
-            float3 dielBoost=1+m.f0Diel*((1-E.x)/max(.0001f,E.x));
-            float3 dielAlbedo=dielBoost*(m.f0Diel*E.x+(1-m.f0Diel)*(m.tailDiel*E.y));
-            if (dualWeave) {
-                float2 Ef=directional_albedo(bank,v,sqrt(weftA),s.weft);
-                m.weftBoost=1+m.weftF0*((1-Ef.x)/max(.0001f,Ef.x));
-                float3 albedoF=m.weftBoost*(m.weftF0*Ef.x+(1-m.weftF0)*(m.tail*Ef.y));
-                float3 dielBoostF=1+m.f0Diel*((1-Ef.x)/max(.0001f,Ef.x));
-                float3 dielAlbedoF=dielBoostF*(m.f0Diel*Ef.x+(1-m.f0Diel)*(m.tailDiel*Ef.y));
-                albedo=mix(albedo,albedoF,m.weftShare);
-                dielAlbedo=mix(dielAlbedo,dielAlbedoF,m.weftShare);
+            float3 dielAlbedo=albedo;
+            if (has_partial_metal) {
+                float3 dielBoost=1+m.f0Diel*((1-E.x)/max(.0001f,E.x));
+                dielAlbedo=dielBoost*(m.f0Diel*E.x+(1-m.f0Diel)*(m.tailDiel*E.y));
+                if (dualWeave) {
+                    float2 Ef=directional_albedo(bank,v,sqrt(weftA),s.weft);
+                    m.weftBoost=1+m.weftF0*((1-Ef.x)/max(.0001f,Ef.x));
+                    float3 albedoF=m.weftBoost*(m.weftF0*Ef.x+(1-m.weftF0)*(m.tail*Ef.y));
+                    float3 dielBoostF=1+m.f0Diel*((1-Ef.x)/max(.0001f,Ef.x));
+                    float3 dielAlbedoF=dielBoostF*(m.f0Diel*Ef.x+(1-m.f0Diel)*(m.tailDiel*Ef.y));
+                    albedo=mix(albedo,albedoF,m.weftShare);
+                    dielAlbedo=mix(dielAlbedo,dielAlbedoF,m.weftShare);
+                }
             }
             m.substrate=saturate(1-dielAlbedo);
-            if (s.metallic>0.f && s.metallic<1.f)
+            if (has_partial_metal && s.metallic>0.f && s.metallic<1.f)
                 m.substrate=min(m.substrate,saturate((1-albedo)/(1-s.metallic)));
         }
         if (m.coat>0) {
-            float3 vc=axes_local(m.coatFrame,view);
+            float3 vc=has_maps ? axes_local(m.coatFrame,view) : v;
             vc.z=max(1e-5f,vc.z);
             float2 Ec=directional_albedo(bank,vc,coatRough,0);
             float3 Fc=has_mat_ext ? coat_fresnel_ext(1.f,o,m.coat,coatParam.w,filmNm) : coat_fresnel(1.f,o);
@@ -314,7 +317,7 @@ float3 hapke(float3 w, float cosine, float nl, float nv, float rough) {
 // waxy interface stays on the observer's side. Direct and continuation
 // rays must leave from the same side of the actual triangle.
 bool is_fiber(Lobes m) { return has_fiber && m.fiberRadius!=0; }
-bool receives(Lobes m,float3 l) { return is_fiber(m) || m.through>0 || dot(m.frame.n,l)>0 || (m.coat>0 && dot(m.coatFrame.n,l)>0); }
+bool receives(Lobes m,float3 l) { return is_fiber(m) || m.through>0 || dot(m.frame.n,l)>0 || (has_maps && m.coat>0 && dot(m.coatFrame.n,l)>0); }
 float3 light_origin(Lobes m,float3 p,float3 l) {
     if (is_fiber(m)) {
         // Here p is unshifted. The ordinary 256-ulp offset can cross
@@ -323,7 +326,7 @@ float3 light_origin(Lobes m,float3 p,float3 l) {
         return p+m.facet*(dot(l,m.facet)<0 ? -bias : bias);
     }
     // p has already moved one offset toward the eye.
-    if (m.through>0 && dot(m.frame.n,l)<0) {
+    if (has_diffuse_transmission && m.through>0 && dot(m.frame.n,l)<0) {
         float3 q=ray_origin(p,-2*m.facet);
         return dot(p-q,m.facet)>=2.f*m.err ? q : ray_origin(p-(2.f*m.err)*m.facet,-2*m.facet);
     }
@@ -332,8 +335,8 @@ float3 light_origin(Lobes m,float3 p,float3 l) {
 Response evaluate(Lobes m, float3 view, float3 light) {
     if (is_fiber(m)) return fiber_evaluate(m.strand,m.frame.b,light);
     float3 v=axes_local(m.frame,view), l=axes_local(m.frame,light);
-    float3 vc=m.coat>0 ? axes_local(m.coatFrame,view) : v;
-    float3 lc=m.coat>0 ? axes_local(m.coatFrame,light) : l;
+    float3 vc=(has_maps && m.coat>0) ? axes_local(m.coatFrame,view) : v;
+    float3 lc=(has_maps && m.coat>0) ? axes_local(m.coatFrame,light) : l;
     vc.z=max(1e-5f,vc.z);
     Response r={float3(0),float3(0),0.f};
     float pf=has_fuzz && m.pf>0.f ? min(m.pf,max(0.f,1.f-m.ps-m.pc)) : 0.f;
@@ -405,7 +408,7 @@ Response evaluate(Lobes m, float3 view, float3 light) {
         } else {
             float p5 = pow5(1-vh);
             float3 f = mix(m.f0,float3(1),m.tail*p5);
-            float3 fd = mix(m.f0Diel,float3(1),m.tailDiel*p5);
+            float3 fd = has_partial_metal ? mix(m.f0Diel,float3(1),m.tailDiel*p5) : f;
             diffScale = min(1-fd,m.substrate);
             d = ndf(h,m.alpha)*smith(v,m.alpha)/(4*nv);
             gloss = d*f*smith(l,m.alpha)*m.boost;
@@ -516,7 +519,7 @@ float3 scatter(Lobes m, float3 view, float3 r) {
         float3 ll=cloth_microcyl_sample(lv,useWeft || m.clothMode==2,u<pr ? rSc : tSc,r.xy);
         return f.t*ll.x+f.b*ll.y+f.n*ll.z;
     }
-    if (coat) f = m.coatFrame;
+    if (has_maps && coat) f = m.coatFrame;
     float2 a = coat ? float2(m.gloss)
         : ((has_mat_ext && m.weftShare>0.f && r.z>=m.pc+m.ps*(1.f-m.weftShare)) ? m.weftAlpha : m.alpha);
     float3 lv = axes_local(f,view);

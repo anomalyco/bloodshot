@@ -47,6 +47,7 @@ float probe_weight(constant Camera &c, float3 pos, float3 n) {
     return 1.f - smoothstep(.5f, 1.5f, length(coord - clamped));
 }
 uint lamp_ignore(device const Object &lamp) {
+    if (!has_shadow_groups) return 0u;
     float k = lamp.finish.w;
     return (k == 1 || k == 2 || k == 3 || k == 7 || k == 8) ? uint(lamp.cone.w) : 0u;
 }

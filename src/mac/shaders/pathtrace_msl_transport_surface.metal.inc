@@ -112,7 +112,8 @@
                     balance=mis(last_pdf,projected_pdf(o,launch));
                 else if (last_pdf>0 && o.finish.w>0) {
                     float d2=sq(hit.distance+last_dist);
-                    float pmf=finite_light_pmf(bank,objects,uint(cam.limits.y),last_lt_pos,last_lt_n,hit.instance_id);
+                    const bool ltPosIsOrigin=!(has_fiber || has_panes || has_glass || has_hetero_medium || has_diffuse_transmission || has_medium);
+                    float pmf=finite_light_pmf(bank,objects,uint(cam.limits.y),ltPosIsOrigin ? r.origin : last_lt_pos,last_lt_n,hit.instance_id);
                     float lp=light_pdf_with_pmf(o,pos,r.direction,d2,pmf);
                     balance=mis(last_pdf,lp);
                 }
@@ -122,12 +123,14 @@
                 if (sphereHit) flux*=sphere_tint(scene.spheres,hit.primitive_id);
 #endif
             }
-            float ss=lamp_specular_scale(o);
-            float ds=lamp_diffuse_scale(o);
             float3 dp=diffuse_part;
-            if (ss<1.f || ds<1.f) {
-                flux*=mix(float3(ds),float3(ss),last_gloss);
-                if (surfDepth==1u && primary) dp=(diffuse_part*ds)/max(diffuse_part*ds+(1.f-diffuse_part)*ss,1e-10f);
+            if (has_light_scale) {
+                float ss=lamp_specular_scale(o);
+                float ds=lamp_diffuse_scale(o);
+                if (ss<1.f || ds<1.f) {
+                    flux*=mix(float3(ds),float3(ss),last_gloss);
+                    if (surfDepth==1u && primary) dp=(diffuse_part*ds)/max(diffuse_part*ds+(1.f-diffuse_part)*ss,1e-10f);
+                }
             }
             add_light_g(result,lg,object_light_group(o),weight*flux*balance,dp);
             if (!surfDepth) { guide.depth=aired+hit.distance; if (has_thermal && primary && volTr<1.f) blend_plume_guide(guide,eyeVol,volTr,-r.direction); }
@@ -139,10 +142,13 @@
         // scattering actually selects a rough lobe.
         float3 v=-r.direction;
         width+=spread*hit.distance;
-        Lens footLens=(!surfDepth || guideChain) ? lens_at(cam,time) : Lens{};
-        Footprint foot=(!surfDepth || (guideChain && dot(r.direction,footLens.fwd)>0.5f)) ?
-            camera_footprint(footLens,r.direction,surfDepth ? width : (aired+hit.distance)*pitch) :
-            cone_footprint(r.direction,width);
+        Footprint foot={};
+        if (has_maps) {
+            Lens footLens=(!surfDepth || guideChain) ? lens_at(cam,time) : Lens{};
+            foot=(!surfDepth || (guideChain && dot(r.direction,footLens.fwd)>0.5f)) ?
+                camera_footprint(footLens,r.direction,surfDepth ? width : (aired+hit.distance)*pitch) :
+                cone_footprint(r.direction,width);
+        }
         bool allowPom=surfDepth<2 || guideChain;
         // The first two bounces never play roulette, so its number is free to pick a thread there.
         float yarn=surfDepth<2u ? bs.w : uniform01(randomKey^0x2f6e2b1du);
@@ -263,7 +269,7 @@
             (has_mat_ext && hitExt && (hitExt->weather_flags & kWeatherMottle) && hitExt->mottle.z>0.f) ||
             guideTrRough>0.06f);
         bool smoothCover=clear && !glassBumped && (o.finish.w==-6 || o.finish.w==0);
-        bool writeGuide=subject || (guideChain && !smoothCover);
+        bool writeGuide=needGuideOut && (subject || (guideChain && !smoothCover));
         // Skip writing hard opaque guide discontinuities for faint stochastic alpha_map
         // hits (alpha_cutoff == 0, alpha < 0.35, e.g. steam/mist cards) so OIDN aux=clean
         // averages only the clean background behind them; foliage at alpha >= 0.35 is untouched.
@@ -287,7 +293,7 @@
             // Blend guide normal softly toward the smooth clearcoat normal so OIDN preserves sharp
             // coat reflections instead of blurring across underlying matte base bump.
             float effCoat=surface_coat(surf,o);
-            if (!clear && has_coat && o.finish.w==0 && effCoat>0.5f && surf.coatRough<0.25f) {
+            if (!clear && has_coat && has_maps && o.finish.w==0 && effCoat>0.5f && surf.coatRough<0.25f) {
                 float cw=smoothstep(0.5f,1.0f,effCoat)*(1.0f-smoothstep(0.0f,0.25f,surf.coatRough))*0.5f;
                 float3 cn=mix(n,surf.coatFrame.n,cw);
                 float cl2=dot(cn,cn);

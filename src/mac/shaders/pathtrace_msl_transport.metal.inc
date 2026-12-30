@@ -26,7 +26,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                ThermalGrid majorant,ThermalGrid r5Ord,texture1d<float,access::sample> r5Lut,constant AetherUni &aether,
            AeMaps mx,thread AeMemo *memo,device const CoalLight *embers,float4 localLight,constant CryoSet &cold,constant TraceExtra &extra,thread LightGroups *lg) {
 #endif
-    const float filterGlossy=extra.fog2.z;
+    const float filterGlossy=has_rough_glass ? extra.fog2.z : 0.f;
     Light result = {float3(0),float3(0)};
     float3 weight=1, diffuse_part=0, last_gloss=0, fireMirror=0;
     float width=0, spread=pitch, minAlpha=0;
@@ -43,7 +43,9 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
     bool protect=split_glass(cam) && spatial_filter(cam);
     bool reflectedPane=false;
     bool eyeChain=studio_mis && split_glass(cam);
-    bool guideChain=eyeChain || (!spatial_filter(cam) && !temporal_filter(cam));
+    const bool needGuideOut=!flat_loop || write_aov || has_photons || has_volumetrics;
+    const bool wantGuideChain=needGuideOut || has_maps || has_pom;
+    bool guideChain=wantGuideChain && (eyeChain || (!spatial_filter(cam) && !temporal_filter(cam)));
     bool guideSkip=false;
     bool keepGlassNormal=false;
     float3 guideTint=1.f;
@@ -61,7 +63,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
     [[unroll(1)]] for (uint br=0;br<3u;++br) {
         bool primary=br==0;
         if (!primary) {
-            if (!(has_panes || has_glass) || br-1>=splitCount) break;
+            if (!(has_split && (has_panes || has_glass)) || br-1>=splitCount) break;
             if (br==1) {
                 mainResult=result;
                 mainGlint=glint;

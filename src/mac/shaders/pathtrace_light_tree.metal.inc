@@ -34,7 +34,7 @@ inline bool use_light_tree(device const MapBank &bank) {
 // clearcoat with a distinct normal) so no contributing emitter is ever culled.
 inline float3 light_tree_normal(Lobes m) {
     if (is_fiber(m) || m.through > 0.f) return float3(0.f);
-    if (m.coat > 0.f && dot(m.coatFrame.n, m.frame.n) < 0.9999f) return float3(0.f);
+    if (has_maps && m.coat > 0.f && dot(m.coatFrame.n, m.frame.n) < 0.9999f) return float3(0.f);
     return m.frame.n;
 }
 
@@ -245,7 +245,7 @@ inline float light_tree_pmf(device const MapBank &bank, float3 p, float3 n, uint
 // host supplies the same cap to the PSO key and the runtime fallback.
 
 inline bool is_distant_light(device const Object &lamp) {
-    return lamp.finish.w == 4.f || lamp.finish.w == 6.f;
+    return (has_stars && lamp.finish.w == 4.f) || (has_dir_lights && lamp.finish.w == 6.f);
 }
 
 // Strictly conservative local importance weight for a finite emitter at (p, n).
@@ -268,7 +268,7 @@ inline float small_light_weight(device const Object &lamp, float3 p, float3 n) {
     float r = 0.f, r2 = 0.f, flux = 0.f, d2eff = 1.f;
     bool omni = true, two = false, hasCone = false;
     float cosE = -1.f, cosOuter = -1.f, cosIn = 1.f;
-    if (kind == 8.f) {
+    if (has_point_lights && kind == 8.f) {
         r = max(0.f, lamp.lamp.z);
         r2 = r * r;
         flux = energy;
@@ -295,7 +295,7 @@ inline float small_light_weight(device const Object &lamp, float3 p, float3 n) {
             float extN = 0.5f * (abs(dot(n, lx)) + abs(dot(n, ly)));
             if (dot(n, toC) + extN <= -scaleEps) return 0.f;
         }
-        bool isSpot = validZ && kind == 5.f;
+        bool isSpot = has_spot_lights && validZ && kind == 5.f;
         bool oneSided = validZ && kind == 2.f && lamp.cone.x > 0.f;
         omni = !validZ;
         two = validZ && !isSpot && !oneSided;
@@ -382,7 +382,7 @@ inline bool small_light_sample(device const Object *objects, uint count,
     if (!(allMass > 0.f)) return false;
     u = clamp(u, 0.f, 1.f - 0x1p-24f);
     float pDistCond = distMass > 0.f ? (distMass / allMass) : 0.f;
-    if (distMass > 0.f && u < pDistCond) {
+    if ((has_stars || has_dir_lights) && distMass > 0.f && u < pDistCond) {
         float target = (u / pDistCond) * distMass, run = 0.f;
         uint chosen = 0u;
         [[unroll(1)]] for (uint k = 0u; k < count; ++k) {
@@ -406,7 +406,7 @@ inline bool small_light_sample(device const Object *objects, uint count,
     float floorW = 1e-6f * wSumRaw;
     float wSum = wSumRaw + float(active) * floorW;
     float target = uf * wSum, run = 0.f, chosenW = 0.f;
-    if (count == 2u) {
+    if (!has_multi_small_lights || count == 2u) {
         // Both lights are active. Reuse their evaluated weights in CDF order.
         outIdx = target < pair.x + floorW ? 0u : 1u;
         outPmf = finMass * ((pair[outIdx] + floorW) / wSum);
