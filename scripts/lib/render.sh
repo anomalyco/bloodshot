@@ -300,6 +300,7 @@ BLOOD
 BLOOD
     scratch_cache_env="$scratch_cache"
     if [[ $WINDOWS == 1 ]]; then scratch_cache_env="$(cygpath -w "$scratch_cache")"; fi
+    require_linux_ui_headers || return 1
     (cd "$scratch" && BLOOD_CACHE_DIR="$scratch_cache_env" "$BLOOD" build bloodshot.golden_driver.main -o "$scratch/runner") >&2
     [[ -f "$scratch/runner" ]] || mv "$scratch/runner$BIN_SUFFIX" "$scratch/runner"
     publish_build "$scratch/runner" "$runner" "$scratch/started" "${bloodshot_inputs[@]}" "$ROOT/scripts/bloodshot" "$ROOT/scripts/lib"

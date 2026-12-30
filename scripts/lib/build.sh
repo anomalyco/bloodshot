@@ -207,6 +207,7 @@ compile_example() (
   reject_dir_bin "$EXAMPLE_BIN" || return 1
   # A concurrent cold invocation may have published this binary while we waited.
   if [[ "${1:-}" == cache ]] && is_exec_file "$EXAMPLE_BIN" && ! inputs_changed "$EXAMPLE_BIN" "${EXAMPLE_INPUTS[@]}"; then return 0; fi
+  if [[ "$cmd" != frames ]]; then require_linux_ui_headers || return 1; fi
   # Blood 0.0.23+ `build` syncs authored edits without rewriting sources and keeps
   # incremental build/object caches warm (`--frozen` skips writing receipts and misses
   # every cache; a preceding `load .` uses a separate store).

@@ -314,6 +314,70 @@ list_examples() {
   fi
 }
 
+# Probe the exact headers gating UI_LINUX_HAS_SHELL and UI_LINUX_HAS_WAYLAND_PROTO
+# in pkg/ui/linux/ui_linux.h (which uses __has_include directly, not pkg-config).
+# Without them, pkg/ui/linux/shell_linux.c silently compiles a fail-closed stub
+# that breaks even headless renders, and Blood caches that C object across installs.
+# Prints one "<header>:<debian-pkg>" line per missing header.
+linux_missing_ui_headers() {
+  local cc_bin="${BLOOD_CC:-${CC:-clang}}"
+  [[ $# -gt 0 ]] && cc_bin="$1"
+  local specs=(
+    "wayland-client.h:libwayland-dev" "wayland-util.h:libwayland-dev" "xcb/xcb.h:libxcb1-dev"
+    "xkbcommon/xkbcommon.h:libxkbcommon-dev" "xkbcommon/xkbcommon-keysyms.h:libxkbcommon-dev"
+  )
+  local probe="" spec hdr out="" rc=0
+  if [[ -z "$cc_bin" ]] || ! command -v "$cc_bin" >/dev/null 2>&1; then
+    for spec in "${specs[@]}"; do
+      hdr="${spec%%:*}"
+      [[ -f "/usr/include/$hdr" || -f "/usr/local/include/$hdr" ]] || printf '%s\n' "$spec"
+    done
+    return 0
+  fi
+  for spec in "${specs[@]}"; do
+    hdr="${spec%%:*}"
+    probe+="#if !defined(__has_include) || !__has_include(<$hdr>)"$'\n'"#error BS_MISSING:$hdr"$'\n'"#endif"$'\n'
+  done
+  out="$(printf '%s' "$probe" | "$cc_bin" -E -x c - 2>&1 >/dev/null)" || rc=$?
+  (( rc == 0 )) && return 0
+  for spec in "${specs[@]}"; do
+    hdr="${spec%%:*}"
+    if [[ "$out" == *"BS_MISSING:"* ]]; then
+      [[ "$out" == *"BS_MISSING:$hdr"* ]] && printf '%s\n' "$spec"
+    else
+      printf '#include <%s>\n' "$hdr" | "$cc_bin" -E -x c - >/dev/null 2>&1 || printf '%s\n' "$spec"
+    fi
+  done
+}
+
+_bs_linux_ui_headers_hint() {
+  local cache_dir="${BLOOD_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/blood}"
+  printf 'Debian/Ubuntu: sudo apt-get install -y %s\n' "$*" >&2
+  printf 'If you already built without these headers, clear cached C objects and rebuild:\n' >&2
+  printf '  rm -rf "%s"/v1/ws/*/f36/k2-objects && ./scripts/bloodshot build <example>\n' "$cache_dir" >&2
+}
+
+require_linux_ui_headers() {
+  [[ $OSTYPE == linux* && -f "$ROOT/pkg/ui/linux/ui_linux.h" ]] || return 0
+  local cc_bin="${BLOOD_CC:-${CC:-clang}}" missing=() pkgs=() spec hdr pkg
+  if ! command -v "$cc_bin" >/dev/null 2>&1; then
+    printf 'bloodshot: C compiler not found (%s); install clang or set BLOOD_CC\n' "$cc_bin" >&2
+    return 1
+  fi
+  while IFS= read -r spec; do
+    [[ -n "$spec" ]] || continue
+    hdr="${spec%%:*}"; pkg="${spec#*:}"
+    missing+=("$hdr ($pkg)")
+    [[ " ${pkgs[*]:-} " == *" $pkg "* ]] || pkgs+=("$pkg")
+  done < <(linux_missing_ui_headers "$cc_bin")
+  (( ${#missing[@]} == 0 )) && return 0
+  printf 'bloodshot: missing Linux UI headers required by pkg/ui/linux (even for headless renders):\n' >&2
+  for spec in "${missing[@]}"; do printf '  - %s\n' "$spec" >&2; done
+  printf 'Without them, pkg/ui silently compiles and caches a stub that fails at runtime.\n' >&2
+  _bs_linux_ui_headers_hint "${pkgs[@]}"
+  return 1
+}
+
 # Verify required Linux build compiler, headers, and wgpu-native library matching
 # src/package.blood's linux Link block and src/linux/ includes. Prints every
 # missing dependency in one pass and returns 1 when any are absent.
@@ -389,6 +453,14 @@ check_linux_build_deps() {
     _bs_has_header "$header" || missing+=("wgpu-native header ($header)")
   done
 
+  local ui_pkgs=() pkg
+  while IFS= read -r spec; do
+    [[ -n "$spec" ]] || continue
+    header="${spec%%:*}"; pkg="${spec#*:}"
+    missing+=("$pkg ($header)")
+    [[ " ${ui_pkgs[*]:-} " == *" $pkg "* ]] || ui_pkgs+=("$pkg")
+  done < <(linux_missing_ui_headers "$cc_bin")
+
   lib_dirs=("$wgpu_home/lib" /usr/local/lib /usr/lib /usr/lib64 /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu)
   if [[ -n "${LIBRARY_PATH:-}" ]]; then
     IFS=':' read -r -a parts <<< "$LIBRARY_PATH"
@@ -409,6 +481,7 @@ check_linux_build_deps() {
     printf 'bloodshot setup: NOT ready — missing %d required Linux build %s:\n' \
       "${#missing[@]}" "$( (( ${#missing[@]} == 1 )) && echo dependency || echo dependencies )" >&2
     for d in "${missing[@]}"; do printf '  - %s\n' "$d" >&2; done
+    (( ${#ui_pkgs[@]} > 0 )) && _bs_linux_ui_headers_hint "${ui_pkgs[@]}"
     printf 'See docs/setup.md#linux-headless for install instructions.\n' >&2
     return 1
   fi
