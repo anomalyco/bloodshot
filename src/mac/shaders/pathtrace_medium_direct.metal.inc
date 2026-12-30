@@ -39,10 +39,12 @@ inline bool medium_step(thread MediumDDA &d,device const MapBank &bank,device co
                         float reach,float floorRate,bool emission,float scatterScale,float rateMult,
                         thread uint &key) {
     key=hash32(key+0x9e3779b9u);
-    float tau=-log(1.f-(float(key>>9)+.5f)*0x1p-23f);
-    while (tau>=(d.end-d.t)*d.rate) {
-        if (d.end>=reach) return false;
-        tau=max(0.f,tau-(d.end-d.t)*d.rate);
+    float tau=-precise::log(1.f-(float(key>>9)+.5f)*0x1p-23f);
+    for (;;) {
+        float span=(d.end-d.t)*d.rate;
+        if (d.rate>0.f && tau<span) break;
+        if (!(d.end<reach)) return false;
+        tau=max(0.f,tau-span);
         d.t=d.end;
         uint3 c=uint3(d.cell);
         float4 upper=float4(bank.volumeBounds[m.meta.x][(c.z*d.dims.y+c.y)*d.dims.x+c.x]);
@@ -54,20 +56,25 @@ inline bool medium_step(thread MediumDDA &d,device const MapBank &bank,device co
         float rate=max(1.002f*bound,min(rateMult*bound,d.budget));
         if (emission && upper.z*mask>0.f) rate=max(rate,d.budget);
         d.rate=rate>0.f ? max(min(rate,global),scatter>0.f ? floorRate : 0.f) : 0.f;
-        float edge=min(d.next.x,min(d.next.y,d.next.z));
-        d.end=min(edge,reach);
+        float edge=reach;
+        if (d.next.x<edge) edge=d.next.x;
+        if (d.next.y<edge) edge=d.next.y;
+        if (d.next.z<edge) edge=d.next.z;
+        d.end=edge;
         bool3 crossFace=d.next<=d.end;
         d.cell+=select(int3(0),d.stride,crossFace);
         d.next=select(d.next,d.next+d.delta,crossFace);
         d.next=select(d.next,float3(INFINITY),d.cell==d.last);
     }
-    d.t=min(d.end,d.t+tau/d.rate);
+    if (!(d.rate>0.f)) return false;
+    float nextT=d.t+tau/d.rate;
+    d.t=nextT<d.end ? nextT : d.end;
     return d.t<reach;
 }
 inline float3 medium_transmittance_scaled(device const MapBank &bank,device const HeteroMedium &m,
                                           device const Object &o,float time,float3 origin,float3 dir,
                                           float dist,uint key,float scatterScale,float rateMult) {
-    if (dist<=0.f) return float3(1.f);
+    if (!(dist>0.f)) return float3(1.f);
     float3 lo, ld;
     hetero_to_local_ray(o,time,origin,dir,lo,ld);
     float3 tr=float3(1.f);
