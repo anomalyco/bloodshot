@@ -14,7 +14,7 @@
 #if !defined(_WIN32)
 #include <fcntl.h>
 #endif
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
 #include <sys/uio.h>
 #endif
 
@@ -494,6 +494,22 @@ static bool write_at(int fd, const uint8_t *p, size_t n, uint64_t offset, Error 
 #endif
 }
 
+typedef struct {
+    const BsExrFile *file;
+    const BsExrPlan *plan;
+    const uint8_t *src;
+    uint8_t *scratch, *records;
+    size_t stride, raw, slot, first, n, workers;
+} ExrWriteCtx;
+
+static void write_batch_lane(void *ptr, unsigned lane) {
+    const ExrWriteCtx *c = ptr;
+    uint8_t *planes = c->scratch + (size_t)lane * 2 * c->raw;
+    for (size_t j = lane; j < c->n; j += c->workers)
+        bs_exr_pack_chunk(c->file, c->plan, c->src, c->stride, c->first + j,
+                          planes, planes + c->raw, c->records + j * c->slot);
+}
+
 static bool write_frame(int fd, const BsLinearExrInfo *info, const void *pixels, size_t stride, Error e) {
     OutputHeader header;
     if (!make_header(&header, info, e) || !write_at(fd, header.bytes, header.used, 0, e)) return false;
@@ -524,17 +540,13 @@ static bool write_frame(int fd, const BsLinearExrInfo *info, const void *pixels,
     uint8_t *scratch = (uint8_t *)offsets + table;
     uint8_t *records = scratch + workers * 2 * raw;
     uint64_t pos = header.used + table;
-    const uint8_t *src = pixels;
-    const BsExrFile *file = &f;
     bool ok = true;
     for (size_t first = 0; ok && first < count; first += batch) {
         size_t n = count - first < batch ? count - first : batch;
-        EXR_LANES(workers)
-            uint8_t *planes = scratch + lane * 2 * raw;
-            for (size_t j = lane; j < n; j += workers)
-                bs_exr_pack_chunk(file, &plan, src, stride, first + j, planes, planes + raw, records + j * slot);
-        EXR_JOIN;
-#ifdef __APPLE__
+        size_t lanes = n < workers ? n : workers;
+        ExrWriteCtx ctx = {&f, &plan, pixels, scratch, records, stride, raw, slot, first, n, lanes};
+        bs_exr_parallel(lanes, write_batch_lane, &ctx);
+#if defined(__APPLE__) || defined(__linux__)
         enum { EXR_IOV_MAX = 256 };
         struct iovec iov[EXR_IOV_MAX];
         for (size_t j = 0; ok && j < n;) {

@@ -141,6 +141,18 @@ static void undo_predictor(uint8_t *delta, uint8_t *raw, size_t n) {
         carry = vgetq_lane_u8(v, 15);
         vst1q_u8(delta + i, v);
     }
+#elif defined(__SSE2__) && !defined(__APPLE__)
+    __m128i bias = _mm_set1_epi8((char)128);
+    for (; i + 16 <= n; i += 16) {
+        __m128i v = _mm_add_epi8(_mm_loadu_si128((const __m128i *)(delta + i)), bias);
+        v = _mm_add_epi8(v, _mm_slli_si128(v, 1));
+        v = _mm_add_epi8(v, _mm_slli_si128(v, 2));
+        v = _mm_add_epi8(v, _mm_slli_si128(v, 4));
+        v = _mm_add_epi8(v, _mm_slli_si128(v, 8));
+        v = _mm_add_epi8(v, _mm_set1_epi8((char)carry));
+        _mm_storeu_si128((__m128i *)(delta + i), v);
+        carry = delta[i + 15];
+    }
 #endif
     for (; i < n; i++) {
         delta[i] = carry = (uint8_t)(carry + delta[i] + 128);
@@ -375,6 +387,37 @@ static bool decode_random_chunk(const BsExrFile *f, const BsExrPlan *full_plan, 
     return true;
 }
 
+typedef struct {
+    const BsExrFile *f;
+    const BsExrPlan *plan;
+    uint8_t *scratch;
+    uint16_t *pixels;
+    char *messages;
+    size_t raw, lane_bytes, group, workers;
+} ExrDecodeCtx;
+
+static void decode_random_lane(void *ptr, unsigned lane) {
+    const ExrDecodeCtx *c = ptr;
+    uint8_t *buf = c->scratch + (size_t)lane * 3 * c->raw;
+    Error local = {c->messages + (size_t)lane * 160, 160};
+    for (size_t i = lane; i < c->f->count; i += c->workers)
+        if (!decode_random_chunk(c->f, c->plan, i, buf + 2 * c->raw, buf, buf + c->raw,
+                                 c->pixels, local))
+            break;
+}
+
+static void decode_group_lane(void *ptr, unsigned lane) {
+    const ExrDecodeCtx *c = ptr;
+    uint8_t *plane = c->scratch + (size_t)lane * c->lane_bytes;
+    Error local = {c->messages + (size_t)lane * 160, 160};
+    for (size_t i = (size_t)lane * c->group; i < c->f->count; i += c->workers * c->group) {
+        size_t end = i + c->group < c->f->count ? i + c->group : c->f->count;
+        if (!decode_group(c->f, c->plan, i, end, plane + 2 * c->raw, plane, plane + c->raw,
+                          c->pixels, local))
+            break;
+    }
+}
+
 bool bs_exr_decode(const BsExrFile *f, uint16_t *pixels, Error e) {
     BsExrPlan plan;
     bs_exr_plan(f, &plan);
@@ -392,14 +435,8 @@ bool bs_exr_decode(const BsExrFile *f, uint16_t *pixels, Error e) {
         uint8_t *scratch = malloc(workers * 3 * raw);
         if (!scratch) return fail(e, "EXR: cannot allocate tile buffers");
         char errors[EXR_WORKERS * 160] = {0};
-        char *messages = errors;
-        EXR_LANES(workers)
-            uint8_t *buf = scratch + lane * 3 * raw;
-            Error local = {messages + lane * 160, 160};
-            for (size_t i = lane; i < f->count; i += workers) {
-                if (!decode_random_chunk(f, &plan, i, buf + 2 * raw, buf, buf + raw, pixels, local)) break;
-            }
-        EXR_JOIN;
+        ExrDecodeCtx ctx = {f, &plan, scratch, pixels, errors, raw, 0, 0, workers};
+        bs_exr_parallel(workers, decode_random_lane, &ctx);
         free(scratch);
         for (size_t i = 0; i < workers; i++)
             if (errors[i * 160]) return fail(e, "%s", errors + i * 160);
@@ -422,15 +459,8 @@ bool bs_exr_decode(const BsExrFile *f, uint16_t *pixels, Error e) {
     uint8_t *scratch = malloc(workers * lane_bytes);
     if (!scratch) return fail(e, "EXR: cannot allocate scanline buffers");
     char errors[EXR_WORKERS * 160] = {0};
-    char *messages = errors; // a block may not capture an array declaration
-    EXR_LANES(workers)
-        uint8_t *plane = scratch + lane * lane_bytes;
-        Error local = {messages + lane * 160, 160};
-        for (size_t i = lane * group; i < f->count; i += workers * group) {
-            size_t end = i + group < f->count ? i + group : f->count;
-            if (!decode_group(f, &plan, i, end, plane + 2 * raw, plane, plane + raw, pixels, local)) break;
-        }
-    EXR_JOIN;
+    ExrDecodeCtx ctx = {f, &plan, scratch, pixels, errors, raw, lane_bytes, group, workers};
+    bs_exr_parallel(workers, decode_group_lane, &ctx);
     free(scratch);
     for (size_t i = 0; i < workers; i++)
         if (errors[i * 160]) return fail(e, "%s", errors + i * 160);
@@ -459,13 +489,19 @@ static void pack_row(const BsExrPlan *plan, const uint16_t *rgba, uint8_t *row, 
         }
 #endif
     }
-    for (; x < width; x++)
-        for (size_t c = 0; c < 4; c++) {
-            uint16_t s = rgba[4 * x + c];
-            float f = float_from_half(s);
-            if (wide) memcpy(row + plan->offset[c] + 4 * x, &f, sizeof(f));
-            else memcpy(row + plan->offset[c] + 2 * x, &s, sizeof(s));
-        }
+    if (wide) {
+        for (; x < width; x++)
+            for (size_t c = 0; c < 4; c++) {
+                float f = float_from_half(rgba[4 * x + c]);
+                memcpy(row + plan->offset[c] + 4 * x, &f, sizeof(f));
+            }
+    } else {
+        for (; x < width; x++)
+            for (size_t c = 0; c < 4; c++) {
+                uint16_t s = rgba[4 * x + c];
+                memcpy(row + plan->offset[c] + 2 * x, &s, sizeof(s));
+            }
+    }
 }
 
 void bs_exr_pack_chunk(const BsExrFile *f, const BsExrPlan *plan, const uint8_t *pixels, size_t stride,
