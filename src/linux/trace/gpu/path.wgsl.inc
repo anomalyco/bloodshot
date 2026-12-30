@@ -215,6 +215,22 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 continue;
             }
         }
+        if(hasHoldout && firstSurf && mask==1u && isHoldout(m)) {
+            var bg=vec3f(0);
+            if(cam.backdrop!=none) {bg=aux[cam.backdrop+(p.y-cam.origin)*cam.size.x+p.x].xyz;}
+            var backing=bg*(1.-m.lamp.x);
+            if(hasMedia) {sample.sky=weight*backing;}
+            if(m.lamp.x>0.) {
+                var ink=m.cone.xyz;
+                if(hasMaps && m.maps.x>0.) {
+                    let hs=surface(hit,r,time,width+spread*hit.t,lens0.axes,true,false);
+                    ink*=hs.base/max(m.base.xyz,vec3f(1.e-5));
+                }
+                backing+=negative(ink)*(m.lamp.x/max(1.e-5,cam.quality.w));
+            }
+            sample.light+=weight*backing;
+            break;
+        }
         if(hasMedTlas && medIsNull(hit.id)) {
             if(firstSurf) {if(sample.id!=paneImage) {sample.id=none;} sheerSkip++;sheerZ+=hit.t;}
             width+=spread*hit.t;

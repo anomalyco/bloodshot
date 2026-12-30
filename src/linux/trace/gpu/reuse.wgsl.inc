@@ -26,7 +26,7 @@ fn seed(@builtin(global_invocation_id) id:vec3u) {
     for(var i=0u;i<cam.diFields;i++) {aux[fieldIndex(p,i)]=vec4f(0);}
     if(hit.id==none) {return;}
     let m=objects[hit.id];
-    if(m.medium.w>1. || m.finish.w>0. || (m.pbr.y==0. && peak(m.emit.xyz)>0.)) {return;}
+    if(m.medium.w>1. || m.finish.w>0. || (hasHoldout && isHoldout(m)) || (m.pbr.y==0. && peak(m.emit.xyz)>0.)) {return;}
     let s=surface(hit,r,.5,2.*hit.t*l.slope/f32(cam.size.y),l.axes,false,true);
     var bx=finish(hit.id,s,-r.d);
     if(hasGrid && cam.cells>0u && bx.ps>0.) {bx.ps=mix(bx.ps,1.-bx.pc,probeWeight(s.point,s.axes[2]));}

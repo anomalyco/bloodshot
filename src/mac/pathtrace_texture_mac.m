@@ -26,6 +26,7 @@ static_assert(LightTreeSlot == 4318, "MapBank.lightTree id");
 enum { FirstVolumeBounds=LightTreeSlot+1 };
 static_assert(FirstVolumeBounds == 4319, "MapBank.volumeBounds id");
 static const size_t kMaxPendingBytes = 128u << 20;
+static const size_t kMaxDecodeBatchBytes = 256u << 20;
 enum { kMaxDecodeBatch = 16 };
 static NSData *source;
 static uint64_t mapsGen;
@@ -307,8 +308,22 @@ typedef struct { uint8_t *rgba; size_t w, h; } BsDecodedMap;
 
 bool bs_maps_flush(char *err, size_t cap) {
     const uint32_t *base = source ? (const uint32_t *)source.bytes : NULL;
-    for (uint32_t off = 0; off < encCount; off += kMaxDecodeBatch) {
-        const uint32_t m = MIN((uint32_t)kMaxDecodeBatch, encCount - off);
+    for (uint32_t off = 0; off < encCount;) {
+        uint32_t m = 0;
+        if (encCount - off == 1u) {
+            m = 1u;
+        } else {
+            size_t batchBytes = 0;
+            while (m < (uint32_t)kMaxDecodeBatch && off + m < encCount) {
+                const uint32_t *rec = base + offsets[encIndices[off + m]];
+                size_t pw = 0, ph = 0;
+                const size_t est = bs_image_peek_embedded(rec + 2, rec[1], &pw, &ph)
+                    ? pw * ph * 4u : kMaxDecodeBatchBytes;
+                if (m > 0u && est > kMaxDecodeBatchBytes - batchBytes) break;
+                batchBytes += MIN(est, kMaxDecodeBatchBytes - batchBytes);
+                ++m;
+            }
+        }
         BsDecodedMap dec[kMaxDecodeBatch] = {};
         BsDecodedMap *decPtr = dec;
         if (m == 1u) {
@@ -350,6 +365,7 @@ bool bs_maps_flush(char *err, size_t cap) {
             }
         }
         if (!ok) { bs_maps_discard(); return false; }
+        off += m;
     }
     encCount = 0;
     return flush_staged(err, cap);

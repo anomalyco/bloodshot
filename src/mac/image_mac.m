@@ -414,6 +414,28 @@ static uint8_t *image_pixels(CGImageRef img, uint32_t orientation, NSData *strai
     return rgba;
 }
 
+bool bs_image_peek_embedded(const void *bytes, size_t length, size_t *w, size_t *h) {
+    if (!bytes || !length || length > (size_t)INTPTR_MAX || !w || !h) return false;
+    @autoreleasepool {
+        CFDataRef cf = CFDataCreateWithBytesNoCopy(NULL, bytes, (CFIndex)length, kCFAllocatorNull);
+        if (!cf) return false;
+        CGImageSourceRef src = CGImageSourceCreateWithData(cf, NULL);
+        CFRelease(cf);
+        if (!src) return false;
+        CFStringRef type = CGImageSourceGetType(src);
+        const bool allowed = type && (CFEqual(type, CFSTR("public.png")) || CFEqual(type, CFSTR("public.jpeg")));
+        bool ok = false;
+        if (allowed) {
+            NSDictionary *opts = @{ (NSString *)kCGImageSourceShouldCache: @NO };
+            CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+            ok = image_props_dims_ok(props, w, h);
+            if (props) CFRelease(props);
+        }
+        CFRelease(src);
+        return ok;
+    }
+}
+
 uint8_t *bs_image_decode_embedded(const void *bytes, size_t length, size_t *w, size_t *h) {
     if (!bytes || !length || length > (size_t)INTPTR_MAX || !w || !h) return NULL;
     @autoreleasepool {
