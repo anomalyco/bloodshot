@@ -382,8 +382,13 @@ bool bs_exr_decode(const BsExrFile *f, uint16_t *pixels, Error e) {
         size_t max_w = f->tiled ? (f->tile_w < f->info.width ? f->tile_w : f->info.width) : f->info.width;
         size_t max_h = f->tiled ? (f->tile_h < f->info.height ? f->tile_h : f->info.height) : lines_per_chunk(f);
         size_t raw = max_w * max_h * f->pixel_bytes;
-        size_t workers = f->count < EXR_WORKERS ? f->count : EXR_WORKERS;
+        size_t workers = bs_exr_workers(f->count);
+        const size_t max_scratch = 128u * 1024u * 1024u;
         if (raw > 16u * 1024u * 1024u) workers = 1;
+        else if (raw > 0 && workers > max_scratch / (3u * raw)) {
+            size_t fit = max_scratch / (3u * raw);
+            workers = fit > 0 ? fit : 1;
+        }
         uint8_t *scratch = malloc(workers * 3 * raw);
         if (!scratch) return fail(e, "EXR: cannot allocate tile buffers");
         char errors[EXR_WORKERS * 160] = {0};
@@ -407,8 +412,13 @@ bool bs_exr_decode(const BsExrFile *f, uint16_t *pixels, Error e) {
     if (group < 1) group = 1;
     if (group > 64) group = 64;
     size_t jobs = (f->count + group - 1) / group;
-    size_t workers = jobs < EXR_WORKERS ? jobs : EXR_WORKERS;
+    size_t workers = bs_exr_workers(jobs);
     size_t lane_bytes = 2 * raw + group * (raw + 8);
+    const size_t max_scratch = 128u * 1024u * 1024u;
+    if (lane_bytes > 0 && workers > max_scratch / lane_bytes) {
+        size_t fit = max_scratch / lane_bytes;
+        workers = fit > 0 ? fit : 1;
+    }
     uint8_t *scratch = malloc(workers * lane_bytes);
     if (!scratch) return fail(e, "EXR: cannot allocate scanline buffers");
     char errors[EXR_WORKERS * 160] = {0};

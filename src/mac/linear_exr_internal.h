@@ -59,11 +59,26 @@ enum {
     EXR_MAX_ATTRIBUTES = 128,
     EXR_MAX_SIDE = 8192,
     EXR_MAX_PIXELS = 8192 * 4320,
+#ifdef __APPLE__
+    EXR_WORKERS = 24,
+#else
     EXR_WORKERS = 8,
+#endif
     EXR_MAX_CHANNELS = 64,
     EXR_LAYER_MAX = 128,
     EXR_HALF_ONE = 0x3c00,
 };
+
+// Clamp parallel EXR lanes to the host's online CPU count so smaller Macs do
+// not over-allocate per-lane scratch buffers while wide Macs saturate deflate.
+static inline size_t bs_exr_workers(size_t jobs) {
+    size_t cap = EXR_WORKERS;
+#ifdef __APPLE__
+    const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    if (cpus > 0 && (size_t)cpus < cap) cap = (size_t)cpus;
+#endif
+    return jobs < cap ? jobs : cap;
+}
 
 // 1.0h, the alpha a layer without an alpha channel carries.
 enum { EXR_SAMPLE_CONST = 0, EXR_SAMPLE_HALF = 1, EXR_SAMPLE_FLOAT = 2 };

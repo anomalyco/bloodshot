@@ -29,13 +29,13 @@ static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "little-endian RGBA8/BG
 enum {
     BS_PNG_PATH_CAP = 4096u,
     BS_PNG_QUEUE_SLOTS = 16u,
-    BS_PNG_MAX_WORKERS = 4u,
+    BS_PNG_MAX_WORKERS = 16u,
 };
 
 // Cap total in-flight owned RGBA8 pixel buffers across a batch queue so 4K/8K
 // exports do not spike RAM; a single frame larger than this cap still runs
 // alone when no other job is in flight so submission never deadlocks.
-static const size_t BS_PNG_MAX_IN_FLIGHT_BYTES = 64u * 1024u * 1024u;
+static const size_t BS_PNG_MAX_IN_FLIGHT_BYTES = 128u * 1024u * 1024u;
 
 static bool validate_png_path(const uint8_t *ptr, uint64_t len) {
     return ptr && len > 0u && len < BS_PNG_PATH_CAP && !memchr(ptr, 0, (size_t)len);
@@ -61,19 +61,21 @@ static bool validate_png_dims(
     return true;
 }
 
-// Encodes straight-alpha sRGB RGBA8 synchronously to `path` (matching
+// Encodes straight-alpha sRGB RGBA8 or BGRA8 synchronously to `path` (matching
 // pkg/ui/mac/metal_mac.m ui_metal_save_png byte-for-byte).
-static bool encode_rgba_png_file(
+static bool encode_png_file(
     const char *path, size_t path_len,
-    const uint8_t *rgba, size_t w, size_t h, size_t bpr, size_t total
+    const uint8_t *px, size_t w, size_t h, size_t bpr, size_t total, bool is_bgra
 ) {
     bool ok = false;
     @autoreleasepool {
         CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, rgba, total, NULL);
+        CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, px, total, NULL);
+        const CGBitmapInfo bitmap_info = is_bgra
+            ? (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaFirst)
+            : (CGBitmapInfo)(kCGBitmapByteOrder32Big | kCGImageAlphaLast);
         CGImageRef img = (cs && prov) ? CGImageCreate(
-            w, h, 8u, 32u, bpr, cs,
-            (CGBitmapInfo)(kCGBitmapByteOrder32Big | kCGImageAlphaLast),
+            w, h, 8u, 32u, bpr, cs, bitmap_info,
             prov, NULL, false, kCGRenderingIntentDefault
         ) : NULL;
         CFStringRef png_uti = CFSTR("public.png");
@@ -174,41 +176,24 @@ BLOODSHOT_EXPORT uint64_t bloodshot_image_write_png_slice(
     }
 
     uint8_t *scratch = NULL;
-    const uint8_t *rgba = px_ptr;
-    if (is_bgra || dirty_zero) {
+    const uint8_t *src = px_ptr;
+    if (dirty_zero) {
         scratch = (uint8_t *)malloc(total);
         if (!scratch) return 0uLL;
-        if (is_bgra) {
-            for (size_t i = 0u; i < total; i += 4u) {
-                const uint8_t a = px_ptr[i + 3u];
-                if (a == 0u) {
-                    scratch[i + 0u] = 0u;
-                    scratch[i + 1u] = 0u;
-                    scratch[i + 2u] = 0u;
-                    scratch[i + 3u] = 0u;
-                } else {
-                    scratch[i + 0u] = px_ptr[i + 2u];
-                    scratch[i + 1u] = px_ptr[i + 1u];
-                    scratch[i + 2u] = px_ptr[i + 0u];
-                    scratch[i + 3u] = 255u;
-                }
-            }
-        } else {
-            for (size_t i = 0u; i < total; i += 4u) {
-                uint32_t word;
-                memcpy(&word, px_ptr + i, sizeof word);
-                const uint32_t out = word >= 0xff000000u ? word : 0u;
-                memcpy(scratch + i, &out, sizeof out);
-            }
+        for (size_t i = 0u; i < total; i += 4u) {
+            uint32_t word;
+            memcpy(&word, px_ptr + i, sizeof word);
+            const uint32_t out = word >= 0xff000000u ? word : 0u;
+            memcpy(scratch + i, &out, sizeof out);
         }
-        rgba = scratch;
+        src = scratch;
     }
 
     char path[BS_PNG_PATH_CAP];
     memcpy(path, path_ptr, (size_t)path_len);
     path[path_len] = '\0';
 
-    const bool ok = encode_rgba_png_file(path, (size_t)path_len, rgba, w, h, bpr, total);
+    const bool ok = encode_png_file(path, (size_t)path_len, src, w, h, bpr, total, is_bgra != 0u);
     free(scratch);
     return ok ? 1uLL : 0uLL;
 }
@@ -337,7 +322,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_image_png_queue_open(void) {
 
 // Enqueues a binary-alpha (a == 0 or 255) PNG encode to `tmp_path` followed by
 // atomic rename to `out_path`. Waits for any earlier in-flight job targeting
-// the same `out_path`, and for worker-slot and 64 MiB byte-budget headroom.
+// the same `out_path`, and for worker-slot and 128 MiB byte-budget headroom.
 // Returns:
 //   1 = queued; caller reaps completion in FIFO order via queue_reap.
 //   2 = contains 0 < a < 255; caller must fall back to the legacy ui.Window path.
@@ -424,7 +409,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_image_png_queue_submit(
 
     dispatch_queue_t dq = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     dispatch_async(dq, ^{
-        const bool encoded = encode_rgba_png_file(tmp_copy, tmp_n, rgba, w, h, bpr, total);
+        const bool encoded = encode_png_file(tmp_copy, tmp_n, rgba, w, h, bpr, total, false);
         free(rgba);
         uint64_t status = 1uLL;
         if (!encoded) {

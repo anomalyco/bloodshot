@@ -14,6 +14,9 @@
 #if !defined(_WIN32)
 #include <fcntl.h>
 #endif
+#ifdef __APPLE__
+#include <sys/uio.h>
+#endif
 
 #if !defined(_WIN32)
 #pragma GCC visibility push(hidden)
@@ -503,11 +506,17 @@ static bool write_frame(int fd, const BsLinearExrInfo *info, const void *pixels,
         plan.offset[c] = (3 - c) * f.info.width * sample;
         plan.kind[c] = sample == 4 ? EXR_SAMPLE_FLOAT : EXR_SAMPLE_HALF;
     }
-    size_t count = f.count, workers = count < EXR_WORKERS ? count : EXR_WORKERS;
+    size_t count = f.count, workers = bs_exr_workers(count);
     size_t raw = lines_per_chunk(&f) * f.line_bytes, slot = raw + 8;
-    // Bound the number of pending records, even for a full-height image. The workers only
-    // compress; a single writer assigns all offsets in row order.
-    size_t batch = workers * (lines_per_chunk(&f) == 1 ? 8 : 1);
+    // Bound the number of pending records (<= 64 MiB above one record per lane),
+    // even for an 8K FLOAT image. The workers only compress; a single writer
+    // assigns all offsets in row order.
+    size_t batch = workers * (lines_per_chunk(&f) == 1 ? 32 : 4);
+    const size_t max_batch_bytes = 64u * 1024u * 1024u;
+    if (batch > workers && batch > max_batch_bytes / slot) {
+        size_t fit = max_batch_bytes / slot;
+        batch = fit > workers ? fit : workers;
+    }
     if (batch > count) batch = count;
     size_t table = count * sizeof(uint64_t);
     uint64_t *offsets = malloc(table + workers * 2 * raw + batch * slot);
@@ -525,6 +534,38 @@ static bool write_frame(int fd, const BsLinearExrInfo *info, const void *pixels,
             for (size_t j = lane; j < n; j += workers)
                 bs_exr_pack_chunk(file, &plan, src, stride, first + j, planes, planes + raw, records + j * slot);
         EXR_JOIN;
+#ifdef __APPLE__
+        enum { EXR_IOV_MAX = 256 };
+        struct iovec iov[EXR_IOV_MAX];
+        for (size_t j = 0; ok && j < n;) {
+            size_t cnt = 0;
+            uint64_t start_pos = pos;
+            while (j < n && cnt < EXR_IOV_MAX) {
+                uint8_t *record = records + j * slot;
+                uint32_t stored = word(record + 4);
+                if (!stored) { ok = fail(e, "EXR: deflate failed at chunk %zu", first + j); break; }
+                offsets[first + j] = pos;
+                iov[cnt].iov_base = record;
+                iov[cnt].iov_len = (size_t)stored + 8u;
+                pos += (uint64_t)stored + 8u;
+                cnt++;
+                j++;
+            }
+            size_t idx = 0;
+            while (ok && idx < cnt) {
+                ssize_t sent = pwritev(fd, iov + idx, (int)(cnt - idx), (off_t)start_pos);
+                if (sent < 0 && errno == EINTR) continue;
+                if (sent <= 0) { ok = fail(e, "EXR: write failed: %s", sent ? strerror(errno) : "no progress"); break; }
+                start_pos += (uint64_t)sent;
+                size_t rem = (size_t)sent;
+                while (idx < cnt && rem >= iov[idx].iov_len) { rem -= iov[idx].iov_len; idx++; }
+                if (idx < cnt && rem > 0) {
+                    iov[idx].iov_base = (uint8_t *)iov[idx].iov_base + rem;
+                    iov[idx].iov_len -= rem;
+                }
+            }
+        }
+#else
         for (size_t j = 0; ok && j < n; j++) {
             const uint8_t *record = records + j * slot;
             uint32_t stored = word(record + 4);
@@ -533,6 +574,7 @@ static bool write_frame(int fd, const BsLinearExrInfo *info, const void *pixels,
                         : fail(e, "EXR: deflate failed at chunk %zu", first + j);
             pos += stored + 8;
         }
+#endif
     }
     if (ok) ok = write_at(fd, (const uint8_t *)offsets, table, header.used, e);
     free(offsets);
