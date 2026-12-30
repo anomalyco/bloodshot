@@ -62,11 +62,36 @@ The `linux-x86_64` compiler requires x86-64-v3 (AVX2/BMI2) and glibc 2.27+.
 Tested on Arch x86-64 with RADV and Mesa software Vulkan. Install the Vulkan
 driver, Clang with C23 `#embed`, `glslc`, util-linux, FFmpeg
 8.0+ with development headers and zscale (8.1+ for ProRes `alpha_mode`
-metadata tagging and premultiplied-alpha detection), Wayland/XCB, xkbcommon, Fontconfig,
+metadata tagging and premultiplied-alpha detection), Wayland/XCB and xkbcommon
+development headers (on Debian/Ubuntu: `libwayland-dev`, `libxcb1-dev`,
+`libxkbcommon-dev`), Fontconfig,
 HarfBuzz, FreeType, FriBidi, ICU headers, GLU, cairo, libpng, libexif, and zlib.
 Install Noto Sans, DejaVu Sans and Liberation Sans for the text fixtures.
 The launcher uses `scripts/fonts-linux.conf` unless `FONTCONFIG_FILE` is set.
 It also reads fonts from `$XDG_DATA_HOME/bloodshot/fonts`.
+
+The Wayland, XCB, and xkbcommon headers (`wayland-client.h`, `wayland-util.h`,
+`xcb/xcb.h`, `xkbcommon/xkbcommon.h`, and `xkbcommon/xkbcommon-keysyms.h`) are
+required even for headless stills and renders (`BLOODSHOT_TRACE=cpu` included):
+`pkg/ui/linux/ui_linux.h` checks them with `__has_include` and otherwise
+compiles a fail-closed `WindowShell` stub. `./scripts/bloodshot setup`,
+`build` (and commands that build on demand, plus `golden`), `./scripts/view`,
+and `scripts/package-cli.sh` probe those headers with `CPATH` and
+`C_INCLUDE_PATH` cleared (matching `blood build`) and fail early when any are
+missing. Because Blood 0.0.23 does not invalidate cached `#b2-hdr4:` C depfile
+receipts when headers are newly installed under system include roots (deleting
+`~/.cache/blood/objs` alone does not clear them), rebuilding through
+`./scripts/bloodshot` or `./scripts/view` after installing the headers
+automatically detects and clears stale headerless `pkg/ui/linux` C objects,
+depfiles, and `finished/` receipts in this checkout's own workspace
+`k2-objects` directory, leaving `o*.o` Blood objects and other workspaces
+intact, and rebuilds any existing `target/<name>` binary that still embeds the
+stub. If you invoke `blood build` directly after an earlier headerless build,
+clear the workspace C object cache manually before rebuilding:
+
+```sh
+rm -rf "${BLOOD_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/blood}"/v1/ws/*/f*/k2-objects
+```
 
 Extract [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1)
 (`wgpu-linux-x86_64-release.zip`) so `include/webgpu/webgpu.h` and `lib/` sit

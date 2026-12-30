@@ -105,7 +105,7 @@ reject_dir_bin() {
 needs_rebuild() {
   local bin="$1"
   shift
-  ! is_exec_file "$bin" || inputs_changed "$bin" "${bloodshot_inputs[@]}" "$@"
+  ! is_exec_file "$bin" || inputs_changed "$bin" "${bloodshot_inputs[@]}" "$@" || linux_bin_has_ui_stub "$bin"
 }
 
 # A successful compile may still have read an earlier edit. Keep the last
@@ -206,8 +206,11 @@ compile_example() (
   example_inputs
   reject_dir_bin "$EXAMPLE_BIN" || return 1
   # A concurrent cold invocation may have published this binary while we waited.
-  if [[ "${1:-}" == cache ]] && is_exec_file "$EXAMPLE_BIN" && ! inputs_changed "$EXAMPLE_BIN" "${EXAMPLE_INPUTS[@]}"; then return 0; fi
-  if [[ "$cmd" != frames ]]; then require_linux_ui_headers || return 1; fi
+  if [[ "${1:-}" == cache ]] && is_exec_file "$EXAMPLE_BIN" && ! inputs_changed "$EXAMPLE_BIN" "${EXAMPLE_INPUTS[@]}" && ! linux_bin_has_ui_stub "$EXAMPLE_BIN"; then return 0; fi
+  if [[ "$cmd" != frames ]]; then
+    require_linux_ui_headers || return 1
+    purge_stale_linux_ui_stub_cache
+  fi
   # Blood 0.0.23+ `build` syncs authored edits without rewriting sources and keeps
   # incremental build/object caches warm (`--frozen` skips writing receipts and misses
   # every cache; a preceding `load .` uses a separate store).
@@ -221,6 +224,7 @@ compile_example() (
   # clang and lld-link append .exe on Windows whatever -o says.
   built="$stage/$EXAMPLE_NAME"
   [[ -f "$built" ]] || built="$stage/$EXAMPLE_NAME$BIN_SUFFIX"
+  if [[ "$cmd" != frames ]]; then reject_linux_ui_stub_bin "$built" "$EXAMPLE_NAME" || return 1; fi
   publish_build "$built" "$EXAMPLE_BIN" "$stage/started" "${EXAMPLE_INPUTS[@]}"
   # Only the lock winner reports a build, and only after atomic publication.
   if [[ "$cmd" == warmup ]]; then echo built >&3; fi
@@ -234,7 +238,7 @@ build_if_needed() {
   fi
   reject_dir_bin "$EXAMPLE_BIN" || return 1
   example_inputs
-  if ! is_exec_file "$EXAMPLE_BIN" || inputs_changed "$EXAMPLE_BIN" "${EXAMPLE_INPUTS[@]}"; then
+  if ! is_exec_file "$EXAMPLE_BIN" || inputs_changed "$EXAMPLE_BIN" "${EXAMPLE_INPUTS[@]}" || linux_bin_has_ui_stub "$EXAMPLE_BIN"; then
     if [[ "${BLOODSHOT_PREBUILT_ONLY:-}" == 1 && ( "$cmd" == _project-render || "$cmd" == track ) ]]; then
       echo "bloodshot: $EXAMPLE_NAME is missing or stale; run ./scripts/bloodshot warmup" >&2
       return 1

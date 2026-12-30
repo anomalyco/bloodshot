@@ -106,6 +106,10 @@ trap restore EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+if [[ "$TARGET" == linux-* ]]; then
+  (export BLOOD_BIN="$BLOOD"; source "$ROOT/scripts/lib/env.sh"; require_linux_ui_headers)
+fi
+
 # Stamp version and release channel (check builds follow the dev feed).
 STAMP_CHANNEL="$CHANNEL"
 [[ "$STAMP_CHANNEL" == "check" ]] && STAMP_CHANNEL="dev"
@@ -342,6 +346,9 @@ mkdir -p "$(dirname "$OUT")" "$ROOT/target"
   "$BLOOD" build bloodshot.cli.main -o "$OUT" --frozen
 )
 chmod +x "$OUT"
+if [[ "$TARGET" == linux-* ]]; then
+  (export BLOOD_BIN="$BLOOD"; source "$ROOT/scripts/lib/env.sh"; reject_linux_ui_stub_bin "$OUT" "bloodshot")
+fi
 
 got="$("$OUT" --version)"
 [[ "$got" == "bloodshot $VERSION" ]] || {

@@ -264,6 +264,7 @@ run_golden() {
   scratch_cache="$(mktemp -d "${TMPDIR:-/tmp}/bloodshot-golden-cache.XXXXXX")"
   trap cleanup_golden EXIT
   if needs_rebuild "$runner" "$ROOT/scripts/bloodshot" "$ROOT/scripts/lib"; then
+    require_linux_ui_headers || return 1
     : > "$scratch/started"
     cp -cR workspace.blood src tools pkg "$scratch/" 2>/dev/null || cp -R workspace.blood src tools pkg "$scratch/"
     driver="$scratch/src/examples/flagship/golden_driver.blood"
@@ -300,9 +301,9 @@ BLOOD
 BLOOD
     scratch_cache_env="$scratch_cache"
     if [[ $WINDOWS == 1 ]]; then scratch_cache_env="$(cygpath -w "$scratch_cache")"; fi
-    require_linux_ui_headers || return 1
     (cd "$scratch" && BLOOD_CACHE_DIR="$scratch_cache_env" "$BLOOD" build bloodshot.golden_driver.main -o "$scratch/runner") >&2
     [[ -f "$scratch/runner" ]] || mv "$scratch/runner$BIN_SUFFIX" "$scratch/runner"
+    reject_linux_ui_stub_bin "$scratch/runner" "golden_driver" || return 1
     publish_build "$scratch/runner" "$runner" "$scratch/started" "${bloodshot_inputs[@]}" "$ROOT/scripts/bloodshot" "$ROOT/scripts/lib"
   fi
   echo "golden: 960x540 @ 1x; each 30px tile allows ±1 in RGBA means and standard deviations; repeats must match exactly"
