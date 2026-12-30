@@ -36,95 +36,7 @@ typedef struct {
 } BsStripState;
 static BsStripState g_strips;
 
-static const char kAdaptSharedMsl[] = {
-#embed "shaders/pathtrace_adapt_shared.metal.inc"
-};
-static const char kAdaptStepMsl[] = {
-#embed "shaders/pathtrace_adapt_step.metal.inc"
-};
-
-static void adapt_release_scratch(void) {
-    g_strips.adaptState = g_strips.adaptErr = g_strips.adaptTag = nil;
-    g_strips.adaptAlive = g_strips.adaptList = nil;
-    g_strips.adaptCap = 0;
-}
-
-static bool adapt_ensure(id<MTLDevice> dev, NSUInteger slot, NSUInteger n, char *err, size_t cap) {
-    if (g_strips.adaptDev != dev) {
-        g_strips.adaptDev = dev;
-        g_strips.adaptStepPSO = nil;
-        adapt_release_scratch();
-        for (NSUInteger i = 0; i < AdaptRing; ++i) g_strips.adaptQueue[i] = nil;
-    }
-    if (!g_strips.adaptStepPSO) {
-        NSString *src = [@[
-            @"#include <metal_stdlib>\nusing namespace metal;\n#define BS_ADAPT_STANDALONE 1\n",
-            bs_embed_msl(kAdaptSharedMsl, sizeof(kAdaptSharedMsl)),
-            bs_embed_msl(kAdaptStepMsl, sizeof(kAdaptStepMsl)),
-        ] componentsJoinedByString:@"\n"];
-        g_strips.adaptStepPSO = bs_metal_compile_pipeline(src, @"adapt_step", err, cap);
-        if (!g_strips.adaptStepPSO) return false;
-        if (g_strips.adaptStepPSO.threadExecutionWidth != 32)
-            return error(err, cap, "Scene3D adaptive compaction requires 32-wide SIMD groups");
-    }
-    if (!g_strips.adaptQueue[slot]) {
-        g_strips.adaptQueue[slot] = [dev newBufferWithLength:AdaptMaxWaves * 16u options:MTLResourceStorageModeShared];
-        if (!g_strips.adaptQueue[slot]) return error(err, cap, "Scene3D adaptive queue allocation failed");
-    }
-    NSUInteger need = MAX((NSUInteger)1, n);
-    if (g_strips.adaptCap < need) {
-        adapt_release_scratch();
-        const MTLResourceOptions priv = MTLResourceStorageModePrivate;
-        g_strips.adaptState = [dev newBufferWithLength:need * AdaptStateBytes options:priv];
-        g_strips.adaptErr = [dev newBufferWithLength:need * sizeof(float) options:priv];
-        g_strips.adaptTag = [dev newBufferWithLength:need * sizeof(uint32_t) options:priv];
-        g_strips.adaptAlive = [dev newBufferWithLength:need * sizeof(uint8_t) options:priv];
-        g_strips.adaptList = [dev newBufferWithLength:2u * need * sizeof(simd_uint2) options:priv];
-        if (!g_strips.adaptState || !g_strips.adaptErr || !g_strips.adaptTag ||
-            !g_strips.adaptAlive || !g_strips.adaptList) {
-            adapt_release_scratch();
-            return error(err, cap, "Scene3D adaptive state buffer allocation failed");
-        }
-        g_strips.adaptCap = need;
-    }
-    return true;
-}
-
-static uint32_t adapt_build_waves(uint32_t spp, uint32_t minSpp, uint32_t *starts, uint32_t *ends) {
-    // Default Trace3D.min_spp (8) leaves only 4 samples in the half-buffer.
-    // Floor default (<= 8) budgets to max(16, ceil(sqrt(spp))) while keeping
-    // explicit higher min_spp values rounded up to a 16-sample boundary.
-    uint32_t autoMin = (uint32_t)ceilf(sqrtf((float)spp));
-    if (autoMin < 16u) autoMin = 16u;
-    uint32_t effMin = minSpp <= 8u ? autoMin : minSpp;
-    uint32_t w0 = (effMin + 15u) & ~15u;
-    if (w0 > spp) w0 = spp;
-    uint32_t n = 0, cur = 0, next = w0;
-    while (cur < spp && n < AdaptMaxWaves) {
-        starts[n] = cur;
-        ends[n] = next;
-        ++n;
-        cur = next;
-        uint32_t step = cur < 16u ? 8u : cur < 64u ? 16u : cur < 128u ? 32u : cur < 256u ? 64u : cur < 512u ? 128u : 256u;
-        next = cur + step;
-        if (next > spp || n + 1u == AdaptMaxWaves) next = spp;
-    }
-    return n;
-}
-
-static void adapt_tally_slot(NSUInteger slot, NSUInteger tileN, uint32_t nw,
-                             const uint32_t *ws, const uint32_t *we,
-                             uint64_t *wavePx, uint64_t *totSamples) {
-    const uint32_t *q = (const uint32_t *)g_strips.adaptQueue[slot].contents;
-    wavePx[0] += tileN;
-    *totSamples += (uint64_t)tileN * (we[0] - ws[0]);
-    for (uint32_t k = 1u; k < nw; ++k) {
-        uint32_t cnt = q[k * 4u + 3u];
-        wavePx[k] += cnt;
-        *totSamples += (uint64_t)cnt * (we[k] - ws[k]);
-    }
-}
-
+#include "pathtrace_strip_adapt.h"
 #include "pathtrace_strip_receipt.h"
 
 static uint32_t strip_count_alpha(const BsTrace *frame) {
@@ -163,25 +75,34 @@ static BsStripGrid trace_strip_dims(id<MTLDevice> dev, const BsTrace *frame, boo
                                     unsigned lanes, uint32_t rw, uint32_t fullW) {
     const float *c = frame->camera;
     BsStripGrid g = {0};
-    uint64_t rays = volume ? (uint64_t)c[BS_CAM_AIR_STEPS] * MAX(1u,(uint32_t)c[BS_CAM_GPU_LIGHT_COUNT])
-                           : (uint64_t)MAX(c[BS_CAM_SPP],c[BS_CAM_EDGE_BUDGET]) * (uint32_t)c[BS_CAM_BOUNCES];
     g.hardwareRT = [dev supportsFamily:MTLGPUFamilyApple9];
+    g.adaptWave = !volume && lanes == 4u && c[BS_CAM_HISTORY_COUNT] == 0 &&
+                  c[BS_CAM_ADAPTIVE_ERROR] > 0 && c[BS_CAM_MIN_SPP] < c[BS_CAM_SPP];
+    if (g.adaptWave)
+        g.numWaves = adapt_build_waves((uint32_t)c[BS_CAM_SPP], (uint32_t)c[BS_CAM_MIN_SPP], g.waveStart, g.waveEnd);
+    const bool adaptMulti = g.adaptWave && g.numWaves > 1u;
+    // Multi-wave adaptive rolls each wave (and oversized wave-0/tail slices) into
+    // its own command buffer, so size tiles by wave 0 rather than full max spp.
+    const uint64_t tileSpp = adaptMulti ? (uint64_t)(g.waveEnd[0] - g.waveStart[0])
+                                        : (uint64_t)MAX(c[BS_CAM_SPP], c[BS_CAM_EDGE_BUDGET]);
+    uint64_t rays = volume ? (uint64_t)c[BS_CAM_AIR_STEPS] * MAX(1u,(uint32_t)c[BS_CAM_GPU_LIGHT_COUNT])
+                           : tileSpp * (uint32_t)c[BS_CAM_BOUNCES];
     // On software traversal the orbital edge costs at least 64 samples per pixel,
     // plus shadow queries for the star and optional second disk. Never drop a sample.
     if (!g.hardwareRT && !volume && !c[BS_CAM_HISTORY_COUNT] && c[BS_CAM_GPU_OCCULTER_AA]>0)
         rays = MAX(64ull,rays) * (c[BS_CAM_GPU_SUN_INDEX]>0 ? 3u : 2u);
-    g.adaptWave = !volume && lanes == 4u && c[BS_CAM_HISTORY_COUNT] == 0 &&
-                  c[BS_CAM_ADAPTIVE_ERROR] > 0 && c[BS_CAM_MIN_SPP] < c[BS_CAM_SPP];
     // Keep 128M for volume (no MaxHwStripPixels cap) and multi-wave adaptive (3x3
     // window clamps to strip tiles); restore 512M on fixed/scalar paths for high-spp occupancy.
     const uint64_t hwBudget = (!volume && !g.adaptWave) ? (512u << 20) : (128u << 20);
     g.budget = g.hardwareRT ? hwBudget : (frame->deforming ? 256u << 10 : 2u << 20);
     if (!g.hardwareRT && (c[BS_CAM_AIR_BOX_ENABLED]>0 || frame->plume)) g.budget=MIN(g.budget,512u<<10);
-    if (frame->groomIndices) g.budget=g.hardwareRT ? 4u<<20 : 64u<<10;
+    // Multi-wave adaptive on hardware RT bounds wave-0 row slices and 4-sample
+    // tail sub-batches per CB, so keep the full 128M tile budget (<= AdaptMaxPixels)
+    // to preserve GPU occupancy on compacted tail waves and full 3x3 error windows.
+    if (frame->groomIndices && !(g.hardwareRT && adaptMulti))
+        g.budget = g.hardwareRT ? 4u<<20 : 64u<<10;
     g.alphaCount = volume ? 0u : strip_count_alpha(frame);
     g.budget = bs_strip_alpha_budget(g.budget, g.hardwareRT, g.alphaCount);
-    if (g.adaptWave)
-        g.numWaves = adapt_build_waves((uint32_t)c[BS_CAM_SPP], (uint32_t)c[BS_CAM_MIN_SPP], g.waveStart, g.waveEnd);
     uint64_t pixels = MAX(1ull, g.budget / MAX(rays, 1ull));
     if (!volume && g.hardwareRT && pixels > MaxHwStripPixels) pixels = MaxHwStripPixels;
     if (g.adaptWave && g.numWaves > 1u && pixels > AdaptMaxPixels) pixels = AdaptMaxPixels;
@@ -268,32 +189,6 @@ static id<MTLComputeCommandEncoder> open_trace_encoder(
     }
     [ce setTexture:backdrop atIndex:3];
     return ce;
-}
-
-static void bind_adapt_buffers(id<MTLComputeCommandEncoder> ce, NSUInteger slot, NSUInteger elemOff) {
-    [ce setBuffer:g_strips.adaptQueue[slot] offset:0 atIndex:16];
-    [ce setBuffer:g_strips.adaptList offset:0 atIndex:17];
-    [ce setBuffer:g_strips.adaptState offset:elemOff * AdaptStateBytes atIndex:25];
-    [ce setBuffer:g_strips.adaptErr offset:elemOff * sizeof(float) atIndex:26];
-    [ce setBuffer:g_strips.adaptTag offset:elemOff * sizeof(uint32_t) atIndex:27];
-    [ce setBuffer:g_strips.adaptAlive offset:elemOff * sizeof(uint8_t) atIndex:29];
-}
-
-// Commit an intermediate adaptive slice/wave command buffer with at most one prior
-// sub-buffer in flight so the GPU stays busy while every buffer is error-checked.
-static id<MTLCommandBuffer> adapt_roll_cb(id<MTLCommandBuffer> cb, id<MTLCommandBuffer> __strong *prev,
-                                          bool syncStrips, char *err, size_t cap) {
-    [cb commit];
-    id<MTLCommandBuffer> waitCb = *prev;
-    *prev = cb;
-    if (waitCb && !bs_metal_wait(waitCb, "Scene3D adaptive slice", err, cap)) return nil;
-    if (syncStrips) {
-        *prev = nil;
-        if (!bs_metal_wait(cb, "Scene3D adaptive slice", err, cap)) return nil;
-    }
-    id<MTLCommandBuffer> next = [bs_metal_queue() commandBuffer];
-    if (!next) bs_err_set(err, cap, "Scene3D strip command buffer unavailable");
-    return next;
 }
 
 // Keep long BVH traversals below the interactive GPU watchdog. Initial tiles
@@ -539,7 +434,7 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
                 };
                 if (!isFirst && splitWaves) {
                     [ce endEncoding];
-                    if (!(cb = adapt_roll_cb(cb, &prevSubCb, syncStrips, err, cap))) goto fail;
+                    if (!(cb = adapt_roll_cb(cb, &prevSubCb, syncStrips, &pacer.maxCbMs, err, cap))) goto fail;
                     ce = open_trace_encoder(cb, what, pipeline, program, tree, frame, &traceExtra, dst, backdrop,
                                             false, false, simd_make_uint2(x, y), origin, full, err, cap);
                     if (!ce) goto fail;
@@ -554,7 +449,7 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
                         const NSUInteger sh = MIN(sliceRows, th - sy);
                         if (sy > 0u) {
                             [ce endEncoding];
-                            if (!(cb = adapt_roll_cb(cb, &prevSubCb, syncStrips, err, cap))) goto fail;
+                            if (!(cb = adapt_roll_cb(cb, &prevSubCb, syncStrips, &pacer.maxCbMs, err, cap))) goto fail;
                             ce = open_trace_encoder(cb, what, pipeline, program, tree, frame, &traceExtra, dst, backdrop,
                                                     false, false, simd_make_uint2(x, y + (uint32_t)sy), origin, full, err, cap);
                             if (!ce) goto fail;
@@ -573,9 +468,25 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
                     [ce setBytes:&ap length:sizeof(ap) atIndex:28];
                     [ce dispatchThreads:MTLSizeMake(width, th, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
                 } else {
-                    [ce setBytes:&ap length:sizeof(ap) atIndex:28];
-                    [ce dispatchThreadgroupsWithIndirectBuffer:g_strips.adaptQueue[slot] indirectBufferOffset:16u * k
-                                         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    const uint32_t subStep = adapt_tail_step(waveEnd[k] - waveStart[k], tn, bounces,
+                                                             adaptCbCap, splitWaves);
+                    for (uint32_t s0 = waveStart[k]; s0 < waveEnd[k]; s0 += subStep) {
+                        const uint32_t s1 = MIN(s0 + subStep, waveEnd[k]);
+                        if (s0 > waveStart[k]) {
+                            [ce endEncoding];
+                            if (!(cb = adapt_roll_cb(cb, &prevSubCb, syncStrips, &pacer.maxCbMs, err, cap))) goto fail;
+                            ce = open_trace_encoder(cb, what, pipeline, program, tree, frame, &traceExtra, dst, backdrop,
+                                                    false, false, simd_make_uint2(x, y), origin, full, err, cap);
+                            if (!ce) goto fail;
+                            bind_adapt_buffers(ce, slot, 0u);
+                        }
+                        ap.waveStart = s0;
+                        ap.waveEnd = s1;
+                        ap.outFlags = baseFlags | ((isFinal && s1 == waveEnd[k]) ? 64u : 0u);
+                        [ce setBytes:&ap length:sizeof(ap) atIndex:28];
+                        [ce dispatchThreadgroupsWithIndirectBuffer:g_strips.adaptQueue[slot] indirectBufferOffset:16u * k
+                                             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    }
                 }
                 if (!isFinal) {
                     [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -614,7 +525,7 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
             if (prevSubCb) {
                 id<MTLCommandBuffer> waitCb = prevSubCb;
                 prevSubCb = nil;
-                if (!bs_metal_wait(waitCb, "Scene3D adaptive slice", err, cap)) goto fail;
+                if (!adapt_wait_sub(waitCb, &pacer.maxCbMs, err, cap)) goto fail;
             }
         }
     }
@@ -627,12 +538,13 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
         if (prevSubCb) {
             id<MTLCommandBuffer> waitCb = prevSubCb;
             prevSubCb = nil;
-            if (!bs_metal_wait(waitCb, "Scene3D adaptive slice", err, cap)) {
+            if (!adapt_wait_sub(waitCb, &pacer.maxCbMs, err, cap)) {
                 (void)bs_metal_wait(cb, "Scene3D tiled dispatch", NULL, 0u);
                 return nil;
             }
         }
         if (!strip_verify(cb, fullTile, StripRing + singleIdx, err, cap)) return nil;
+        pacer.maxCbMs = MAX(pacer.maxCbMs, bs_strip_gpu_ms(cb));
         if (adaptWave && gpuInfo) adapt_tally_slot(0, (NSUInteger)rw * (NSUInteger)rh, numWaves, waveStart, waveEnd, adaptWavePx, &adaptTotSamples);
         cb = [bs_metal_queue() commandBuffer];
         if (!cb) { bs_err_set(err,cap,"Scene3D command buffer unavailable"); return nil; }
@@ -658,7 +570,7 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
                     w, h, regBuf, c[BS_CAM_SPP], lanes, ms);
         }
         if (pass.prefix) fprintf(stderr, "trace: sample passes=%u step=%u\n", pass.passes, pass.step);
-        if (pass.prefix || pacer.tiles > 1u || pacer.retries > 0u || pacer.shrinks > 0u)
+        if (pass.prefix || didSplitAdapt || pacer.tiles > 1u || pacer.retries > 0u || pacer.shrinks > 0u)
             fprintf(stderr, "trace: pace tiles=%u shrinks=%u retries=%u max_cb_ms=%.2f min_tile=%ux%u\n",
                     pacer.tiles, pacer.shrinks, pacer.retries, pacer.maxCbMs, pacer.minW, pacer.minH);
     }
