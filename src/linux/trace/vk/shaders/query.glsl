@@ -98,6 +98,25 @@ vec3 normalAt(Object m,Vertex a,Vertex b,Vertex c,vec2 uv,vec3 geometric) {
     n=unit(mat3(m.nx.xyz,m.ny.xyz,m.nz.xyz)*n);
     return dot(n,n)<.5 ? geometric : n;
 }
+vec3 lastStretch(MediumStack media,float t0,float t1) {
+    if (hasGlass && t1<0.9e5) {
+        uint top=mediumTop(media);
+        if (top!=none) {
+            float seg=max(0.,t1-t0);
+            vec3 sa=objects[top].medium.xyz;
+            if (seg>0. && peak(sa)>0.) return exp(-sa*seg);
+        }
+    }
+    return vec3(1);
+}
+vec3 thinShadowSlab(uint id,Object m) {
+    float f0=sq((m.medium.w-1.)/(m.medium.w+1.));
+    vec3 R=m.film.x>0. ? reflectance(id,1.) : vec3(f0);
+    R*=saturate(m.surface.z);
+    vec3 T=exp(-m.medium.xyz*m.media.w);
+    vec3 omR=vec3(1)-R;
+    return ((omR*omR)*T/max(vec3(1)-(R*R)*(T*T),vec3(1.e-6)))*m.lamp.w;
+}
 // W is 1 when the ray stepped through an ignored shadow_group caster, else 0.
 vec4 visibilitySkipped(Ray r,float dist,uint skip) {
     float end=dist*(1.-1./262144.);
@@ -105,41 +124,73 @@ vec4 visibilitySkipped(Ray r,float dist,uint skip) {
     bool skipped=false;
     if (!clearShadows)
         return traceRaySkipped(r,2u,0.,end,skip,true,skipped).id==none ? vec4(1,1,1,skipped ? 1. : 0.) : vec4(0);
-    vec3 transmission=vec3(1);
-    uint solid=none,seen=0u;
-    float entry=0.,start=0.;
-    bool automatic=cam.quality.z>0. && cam.limits.x>0. && cam.quality.y>=4.;
+    vec3 trans=vec3(1);
+    MediumStack media=emptyMedia();
+    uint transHits=0u;
+    float segStart=0.,start=0.;
+    bool automatic=hasGlass && cam.quality.z>0. && cam.history.y==0. &&
+                   cam.limits.x>0. && cam.reuse.z==0. && cam.quality.y>=4.;
     for (int k=0;k<32;k++) {
         Hit h=traceRaySkipped(r,2u,start,end,skip,false,skipped);
-        if (h.id==none) return vec4(transmission,skipped ? 1. : 0.);
+        if (h.id==none) return vec4(trans*lastStretch(media,segStart,end),skipped ? 1. : 0.);
         Object m=objects[h.id];
-        bool tinted=m.finish.w==0. && (uint(m.offset.w)&512u)!=0u && m.lamp.w>0.;
-        if (m.medium.w<=1. || (!tinted && !automatic)) return vec4(0);
-        if (tinted && ++seen>8u) return vec4(0);
-        float f0=sq((m.medium.w-1.)/(m.medium.w+1.));
-        if (m.finish.w==0. && m.media.w>0.) {
-            float R=f0*saturate(m.surface.z);
-            vec3 T=exp(-m.medium.xyz*m.media.w);
-            transmission*=m.lamp.w*sq(1.-R)*T/max(1.-sq(R)*T*T,vec3(1.e-6));
-        } else {
-            uvec3 ix=corners(h.id,h.tri);
-            Vertex a=vertices[ix.x],b=vertices[ix.y],c=vertices[ix.z];
-            mat3 tr=mat3(m.x.xyz,m.y.xyz,m.z.xyz);
-            vec3 g=unit(cross(tr*(b.a.xyz-a.a.xyz),tr*(c.a.xyz-a.a.xyz)));
-            bool front=dot(r.d,normalAt(m,a,b,c,h.uv,g))<=0.;
-            float d=1.-saturate(abs(dot(g,r.d)));
-            transmission*=1.-(tinted ? min(f0+(1.-f0)*sq(sq(d))*d,.92) : f0);
-            if (front) {
-                if (tinted) { solid=h.id; entry=h.t; }
+        if (hasGlass && m.finish.w==0. && (uint(m.offset.w)&512u)!=0u && m.medium.w>1. && m.lamp.w>0.) {
+            if (m.media.w>0.) {
+                if (++transHits>8u) return vec4(0);
+                trans*=thinShadowSlab(h.id,m);
             } else {
-                float lengthInSolid=max(0.,h.t-(tinted && h.id==solid ? entry : start));
-                if (tinted && solid==h.id) solid=none;
-                if (tinted) transmission*=m.lamp.w;
-                transmission*=peak(m.medium.xyz)>0. ? exp(-m.medium.xyz*lengthInSolid) : m.base.xyz;
+                uvec3 ix=corners(h.id,h.tri);
+                Vertex a=vertices[ix.x],b=vertices[ix.y],c=vertices[ix.z];
+                mat3 tr=mat3(m.x.xyz,m.y.xyz,m.z.xyz);
+                vec3 g=unit(cross(tr*(b.a.xyz-a.a.xyz),tr*(c.a.xyz-a.a.xyz)));
+                bool front=dot(normalAt(m,a,b,c,h.uv,g),r.d)<=0.;
+                uint cur=mediumTop(media);
+                bool falseB=!front && media.n>0u && media.id[media.n-1u]!=h.id;
+                float eta=falseB ? 1. : mediumEta(media,h.id,m.medium.w,front);
+                if (abs(eta-1.)>=1.e-4) {
+                    if (++transHits>8u) return vec4(0);
+                    float f0=sq((eta-1.)/(eta+1.));
+                    float omc=1.-saturate(abs(dot(r.d,g)));
+                    trans*=1.-min(f0+(1.-f0)*sq(sq(omc))*omc,.92);
+                }
+                float seg=max(0.,h.t-segStart);
+                if (seg>0.) {
+                    if (cur!=none) {
+                        vec3 sa=objects[cur].medium.xyz;
+                        if (peak(sa)>0.) trans*=exp(-sa*seg);
+                    } else if (!front && peak(m.medium.xyz)>0.) {
+                        trans*=exp(-m.medium.xyz*seg);
+                    }
+                }
+                if (front) mediumPush(media,h.id);
+                else {
+                    mediumRemove(media,h.id);
+                    if (!falseB) {
+                        trans*=m.lamp.w;
+                        if (peak(m.medium.xyz)<=0.) trans*=m.base.xyz;
+                    }
+                }
+                segStart=h.t;
+                if (peak(trans)<=0.) return vec4(0);
             }
-        }
+        } else if (automatic && m.medium.w>1. && m.optic.z==0.) {
+            if (m.finish.w==0. && m.media.w>0.) {
+                if (m.lamp.w<=0.) return vec4(0);
+                trans*=thinShadowSlab(h.id,m);
+            } else {
+                uvec3 ix=corners(h.id,h.tri);
+                Vertex a=vertices[ix.x],b=vertices[ix.y],c=vertices[ix.z];
+                mat3 tr=mat3(m.x.xyz,m.y.xyz,m.z.xyz);
+                vec3 g=unit(cross(tr*(b.a.xyz-a.a.xyz),tr*(c.a.xyz-a.a.xyz)));
+                float f0=sq((m.medium.w-1.)/(m.medium.w+1.));
+                trans*=1.-f0;
+                if (!(dot(normalAt(m,a,b,c,h.uv,g),r.d)<=0.)) {
+                    trans*=peak(m.medium.xyz)>0. ? exp(-m.medium.xyz*max(0.,h.t-start)) : m.base.xyz;
+                }
+            }
+        } else return vec4(0);
         start=h.t+max(1./524288.,h.t/262144.);
-        if (start>=end) return vec4(transmission,skipped ? 1. : 0.);
+        if (start>=end) return vec4(trans*lastStretch(media,segStart,end),skipped ? 1. : 0.);
     }
     return vec4(0);
 }

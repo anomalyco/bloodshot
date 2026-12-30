@@ -391,3 +391,75 @@ vec3 scatter(Closure l, Net n, uint key, float z, mat3 axes) {
     float side = z < 1.0 - l.through * max(0.0, 1.0 - l.ps - l.pc) ? 1.0 : -1.0;
     return axes * vec3(xy, side * sqrt(max(0.0, 1.0 - b)));
 }
+// 8-slot equal-priority nested dielectric stack (mirrors closure.wgsl.inc;
+// non-zero dielectric_priority and dispersion are gated out by vk_supports).
+struct MediumStack {
+    uint id[8];
+    uint n;
+};
+
+MediumStack emptyMedia() {
+    return MediumStack(uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u), 0u);
+}
+
+uint mediumTop(MediumStack st) {
+    return st.n == 0u ? none : st.id[st.n - 1u];
+}
+
+bool mediumHas(MediumStack st, uint obj) {
+    for (uint i = st.n; i > 0u; ) {
+        i--;
+        if (st.id[i] == obj) return true;
+    }
+    return false;
+}
+
+void mediumPush(inout MediumStack st, uint obj) {
+    if (mediumHas(st, obj)) return;
+    if (st.n < 8u) { st.id[st.n] = obj; st.n++; }
+    else st.id[7u] = obj;
+}
+
+void mediumRemove(inout MediumStack st, uint obj) {
+    uint n = st.n;
+    for (uint i = n; i > 0u; ) {
+        i--;
+        if (st.id[i] == obj) {
+            for (uint j = i; j + 1u < n; j++) st.id[j] = st.id[j + 1u];
+            st.n = n - 1u;
+            return;
+        }
+    }
+}
+
+uint mediumAfterRemove(MediumStack st, uint obj) {
+    uint n = st.n;
+    for (uint i = n; i > 0u; ) {
+        i--;
+        if (st.id[i] == obj) {
+            if (i + 1u == n) return n >= 2u ? st.id[n - 2u] : none;
+            return st.id[n - 1u];
+        }
+    }
+    return mediumTop(st);
+}
+
+uint mediumStep(inout MediumStack st, uint obj, bool entering) {
+    if (entering) mediumPush(st, obj);
+    else mediumRemove(st, obj);
+    return mediumTop(st);
+}
+
+float mediumEta(MediumStack st, uint hitId, float ior, bool entering) {
+    uint cur = mediumTop(st);
+    if (entering) {
+        if (cur == none) return 1.0 / ior;
+        float nFrom = objects[cur].medium.w;
+        return nFrom == ior ? 1.0 : nFrom / ior;
+    }
+    uint outer = mediumAfterRemove(st, hitId);
+    if (outer == none) return ior;
+    if (cur != none && cur == outer && cur != hitId) return 1.0;
+    float nTo = objects[outer].medium.w;
+    return ior == nTo ? 1.0 : ior / nTo;
+}
