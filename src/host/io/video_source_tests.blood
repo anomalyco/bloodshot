@@ -1,0 +1,597 @@
+/// Tests and shared movie-fixture helpers for `VideoSource` (`video_source.blood`).
+namespace bloodshot
+
+// File decoder round trips. The source of truth is the number painted into each picture,
+// independent of what the demuxer, the rate metadata or the decoder says it returned.
+priv fn numbered_clip(path: str, format: Format, fps: Fps, count: u64)
+    needs { std.sys.Fs, std.sys.Process, Host } fails { Error } {
+    let spec = CanvasSpec {
+        width_px: EvenPx(128u32)
+        height_px: EvenPx(64u32)
+        fps
+        ..CanvasSpec.hd1080p60()
+    }
+    let alpha = format == Format.MovProRes4444
+    let enc = Encoder.open(
+        path,
+        spec,
+        [],
+        RenderOptions { format, backend: if std.os.target_os() != 1u8 { Backend.Ffmpeg } else { Backend.AvFoundation }, transparent: alpha }
+    )?
+    let pixels: buf<u8> = std.buf.filled<u8>(spec.frame_bytes(), 255u8)
+    for f in 0..count {
+        for y in 0..64 {
+            for x in 0..128 {
+                let p = (y * 128 + x) * 4
+                if y < 16 {
+                    // Eight broad bars survive 4:2:0 and lossy encoding.
+                    let value = if ((f >> (x / 16)) & 1) == 1 { 255u8 } else { 0u8 }
+                    for c in 0..3 { std.buf.set(mut pixels, p + c, value) }
+                } else {
+                    std.buf.set(mut pixels, p, 12u8)
+                    std.buf.set(mut pixels, p + 1, ((x + y + f) % 96).to_u8())
+                    std.buf.set(mut pixels, p + 2, 160u8)
+                    if alpha { std.buf.set(mut pixels, p + 3, 192u8) }
+                }
+            }
+        }
+        try { enc.write_frame(std.buf.slice<u8>(pixels, 0, spec.frame_bytes()))? } catch {
+            Error { kind, detail } => {
+                enc.abort()
+                fail Error { kind, detail }
+            }
+        }
+    }
+    enc.close()?
+}
+
+priv fn picture_number(bgra: [u8]) -> u64 {
+    let number: u64 = 0
+    for bit in 0..8 {
+        if bgra[(8 * 128 + bit * 16 + 8) * 4] > 128u8 { number += 1 << bit }
+    }
+    number
+}
+
+// The engine writer takes integer Fps. Retime its single-track, all-intra MOV by changing
+// the version-0 QuickTime clocks and the time-to-sample table only. No external tools, no
+// second encode. The VFR case holds every picture after the first two twice as long.
+priv fn movie_u32(mut bytes: Vec<u8>, at: u64, value: u64) {
+    for j in 0..4 { bytes[at + j] = ((value >> ((3 - j) * 8)) & 255).to_u8() }
+}
+
+priv fn retime_numbered_mov(path: str, count: u64, variable: bool) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let data = std.sys.Fs.read(path)?
+    let n = data.len()
+    let moov = std.bytes.find(data, 0, n, "moov")
+    let stts = std.bytes.find(data, moov, n, "stts")
+    let ticks = (if variable { count * 2 - 2 } else { count }) * 1001
+    let headers: [str; 2] = ["mvhd", "mdhd"]
+    for tag in headers {
+        let header = std.bytes.find(data, moov, n, tag)
+        movie_u32(mut data, header + 16, 60000)
+        movie_u32(mut data, header + 20, ticks)
+    }
+    let tkhd = std.bytes.find(data, moov, n, "tkhd")
+    let elst = std.bytes.find(data, moov, n, "elst")
+    movie_u32(mut data, tkhd + 24, ticks)
+    movie_u32(mut data, elst + 12, ticks)
+    movie_u32(mut data, stts + 16, 1001)
+    if variable {
+        // The MOV's media data precedes moov, so adding a run changes only box sizes.
+        let boxes: [str; 6] = ["moov", "trak", "mdia", "minf", "stbl", "stts"]
+        for tag in boxes {
+            let at = std.bytes.find(data, moov, n, tag) - 4
+            let size: u64 = 0
+            for j in 0..4 { size = size * 256 + data[at + j].to_u64() }
+            movie_u32(mut data, at, size + 8)
+        }
+        for _ in 0..8 { data.insert(stts + 20, 0u8)? }
+        movie_u32(mut data, stts + 8, 2)
+        movie_u32(mut data, stts + 12, 2)
+        movie_u32(mut data, stts + 20, count - 2)
+        movie_u32(mut data, stts + 24, 2002)
+    }
+    std.sys.Fs.write(path, data)?
+}
+
+test "video: numbered H264 and HEVC across GOPs and 60000/1001 ProRes 4444, in order and scrambled" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        std.sys.Fs.make_dir_all("target")?
+        let paths: [str; 3] = ["target/bloodshot_video_h264.mp4", "target/bloodshot_video_hevc.mp4", "target/bloodshot_video_5994.mov"]
+        let formats: [Format; 3] = [Format.Mp4H264, Format.Mp4Hevc, Format.MovProRes4444]
+        let frames: u64 = 127
+        for k in 0..3 {
+            let fps = if k == 1 { Fps(120u32) } else { Fps(60u32) }
+            numbered_clip(paths[k], formats[k], fps, frames)?
+            if k == 2 { retime_numbered_mov(paths[k], frames, false)? }
+            let num: u64 = if k == 2 { 60000 } else { fps.to_u64() }
+            let den: u64 = if k == 2 { 1001 } else { 1 }
+            let video = VideoSource.open(paths[k])?
+            defer video.close()
+            let info = video.info
+            assert info.width == 128u32 && info.height == 64u32
+            assert info.frame_count == frames && info.duration_ns == frames * den * NS_PER_S / num
+            assert info.fps_num == num && info.fps_den == den && !info.variable_rate
+            assert info.has_alpha == (k == 2) && info.pixel_format == 0x42475241u32
+            let buffer: buf<u8> = std.buf.filled<u8>(info.frame_bytes(), 0u8)
+            let pixels = std.buf.slice_mut<u8>(mut buffer, 0, info.frame_bytes())
+            for pass in 0..2 {
+                for i in 0..frames {
+                    let f = if pass == 0 { i } else { (i * 53 + 31) % frames }
+                    let start = f * den * NS_PER_S / num
+                    let last = (f + 1) * den * NS_PER_S / num - 1
+                    assert video.frame_bgra(start, mut pixels)? == f
+                    assert picture_number(pixels) == f
+                    assert video.frame_bgra(last, mut pixels)? == f
+                    assert picture_number(pixels) == f
+                }
+            }
+            // BGRA order and a nontrivial alpha plane, at the opposite edge of the frame.
+            let p = info.frame_bytes() - 4
+            assert pixels[p] < 40u8 && pixels[p + 2] > 120u8
+            if k == 2 {
+                assert pixels[p + 3] >= 190u8 && pixels[p + 3] <= 194u8
+            } else {
+                assert pixels[p + 3] == 255u8
+            }
+            assert video.frame_bgra(info.duration_ns, mut pixels)? == frames - 1
+            assert picture_number(pixels) == frames - 1
+            std.sys.Fs.remove(paths[k])?
+        }
+    }
+}
+
+test "video: VFR holds a picture up to the next actual PTS, not the average frame rate" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        std.sys.Fs.make_dir_all("target")?
+        let path = "target/bloodshot_video_vfr.mov"
+        numbered_clip(path, Format.MovProRes4444, Fps(60u32), 6)?
+        retime_numbered_mov(path, 6, true)?
+        let video = VideoSource.open(path)?
+        defer video.close()
+        assert video.info.variable_rate && video.info.frame_count == 6
+        assert video.info.fps_num == 36000 && video.info.fps_den == 1001
+        let buf_len = video.info.frame_bytes()
+        let buffer: buf<u8> = std.buf.filled<u8>(buf_len, 0u8)
+        let pixels = std.buf.slice_mut<u8>(mut buffer, 0, buf_len)
+        let starts: [u64; 7] = [0, 1, 2, 4, 6, 8, 10]
+        for f in 0..6 {
+            let t = starts[f] * 1001 * NS_PER_S / 60000
+            let last = starts[f + 1] * 1001 * NS_PER_S / 60000 - 1
+            assert video.frame_bgra(last, mut pixels)? == f
+            assert picture_number(pixels) == f
+            assert video.frame_bgra(t, mut pixels)? == f
+            assert picture_number(pixels) == f
+        }
+        std.sys.Fs.remove(path)?
+    }
+}
+
+test "video: one picture holds indefinitely and a short destination is a recoverable failure" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        std.sys.Fs.make_dir_all("target")?
+        let path = "target/bloodshot_video_single.mp4"
+        numbered_clip(path, Format.Mp4H264, Fps(60u32), 1)?
+        let video = VideoSource.open(path)?
+        defer video.close()
+        assert video.info.frame_count == 1 && video.info.duration_ns > 0
+        let small: [u8; 1] = [77u8]
+        let short = try {
+            let _ = video.frame_bgra(0, mut small)?
+            false
+        } catch {
+            Error { kind, detail } => kind == ErrorKind.Io && detail.contains("short video BGRA buffer")
+        }
+        assert short && small[0] == 77u8
+        let n = video.info.frame_bytes()
+        let storage: buf<u8> = std.buf.filled<u8>(n, 0u8)
+        let pixels = std.buf.slice_mut<u8>(mut storage, 0, n)
+        assert video.frame_bgra(18446744073709551615u64, mut pixels)? == 0
+        assert picture_number(pixels) == 0 && pixels[n - 2] > 120u8
+        std.sys.Fs.remove(path)?
+    }
+}
+
+test "video: truncated media, unsupported data, empty and missing files report the host error" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        std.sys.Fs.make_dir_all("target")?
+        let path = "target/bloodshot_video_bad.mp4"
+        numbered_clip(path, Format.Mp4H264, Fps(60u32), 6)?
+        let data = std.sys.Fs.read(path)?
+        data.truncate(data.len() - 32)
+        std.sys.Fs.write(path, data)?
+        for i in 0..4 {
+            if i == 1 {
+                let bad: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+                std.sys.Fs.write(path, bad)?
+            }
+            if i == 2 {
+                let empty: Vec<u8> = []
+                std.sys.Fs.write(path, empty)?
+            }
+            if i == 3 { std.sys.Fs.remove(path)? }
+            let rejected = try {
+                let unexpected = VideoSource.open(path)?
+                unexpected.close()
+                false
+            } catch {
+                Error { kind, detail } => kind == ErrorKind.Io && detail.contains("$path': ")
+            }
+            assert rejected
+        }
+    }
+}
+
+priv fn fill_rgb_pattern(mut pixels: buf<u8>, width: u64, height: u64, frame: u64) {
+    for y in 0..height {
+        for x in 0..width {
+            let p = (y * width + x) * 4
+            std.buf.set(mut pixels, p, ((x * 3 + y * 7 + frame * 29) & 255).to_u8())
+            std.buf.set(mut pixels, p + 1, ((x * 5 + y * 11 + frame * 53 + 17) & 255).to_u8())
+            std.buf.set(mut pixels, p + 2, ((x * 13 + y * 2 + frame * 97 + 91) & 255).to_u8())
+            std.buf.set(mut pixels, p + 3, 255u8)
+        }
+    }
+    // Pin dark off-neutral, black, white, and pure R/G/B swatches in BGRA order.
+    let swatches: [u8; 18] = [
+        18u8, 14u8, 10u8,
+        0u8, 0u8, 0u8,
+        255u8, 255u8, 255u8,
+        0u8, 0u8, 255u8,
+        0u8, 255u8, 0u8,
+        255u8, 0u8, 0u8,
+    ]
+    for i in 0..6 {
+        let p = i * 4
+        let s = i * 3
+        std.buf.set(mut pixels, p, swatches[s])
+        std.buf.set(mut pixels, p + 1, swatches[s + 1])
+        std.buf.set(mut pixels, p + 2, swatches[s + 2])
+        std.buf.set(mut pixels, p + 3, 255u8)
+    }
+}
+
+test "video: lossless RGB MOV (libx264rgb gbrp) round-trips BGRA pixels bit-exactly" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        std.sys.Fs.make_dir_all("target")?
+        let path = "target/bloodshot_video_lossless.rgb.mov"
+        let width: u64 = 128
+        let height: u64 = 64
+        let spec = CanvasSpec {
+            width_px: EvenPx(128u32)
+            height_px: EvenPx(64u32)
+            fps: Fps(60u32)
+            ..CanvasSpec.hd1080p60()
+        }
+        let n = spec.frame_bytes()
+        let expected: buf<u8> = std.buf.filled<u8>(n, 255u8)
+        let enc = Encoder.open(
+            path,
+            spec,
+            [],
+            RenderOptions { format: Format.MovLosslessRgb, backend: Backend.Ffmpeg }
+        )?
+        for f in 0..2 {
+            fill_rgb_pattern(mut expected, width, height, f)
+            try { enc.write_frame(std.buf.slice<u8>(expected, 0, n))? } catch {
+                Error { kind, detail } => {
+                    enc.abort()
+                    fail Error { kind, detail }
+                }
+            }
+        }
+        enc.close()?
+
+        let video = VideoSource.open(path)?
+        defer video.close()
+        assert video.info.width == 128u32 && video.info.height == 64u32
+        assert video.info.frame_count == 2 && !video.info.has_alpha
+        assert video.info.pixel_format == 0x42475241u32
+        let actual_buf: buf<u8> = std.buf.filled<u8>(n, 0u8)
+        let actual = std.buf.slice_mut<u8>(mut actual_buf, 0, n)
+        let order: [u64; 3] = [0, 1, 0]
+        for f in order {
+            let t = f * NS_PER_S / 60
+            assert video.frame_bgra(t, mut actual)? == f
+            fill_rgb_pattern(mut expected, width, height, f)
+            for i in 0..n {
+                assert actual[i] == expected.get(i)
+            }
+        }
+        std.sys.Fs.remove(path)?
+    }
+}
+
+priv fn read_movie_u32(bytes: [u8], at: u64) -> u64 {
+    let value: u64 = 0
+    for j in 0..4 { value = value * 256 + bytes[at + j].to_u64() }
+    value
+}
+
+// Shift a single-entry version-0 `elst` box forward by `delta_media_ticks` (in `mdhd` units)
+// and set its `segment_duration` (in `mvhd` units), leaving the earlier GOP samples in place
+// as negative-PTS pre-roll.
+priv fn shift_movie_elst(src: str, dst: str, delta_num: u64, delta_den: u64, extra_ticks: u64, dur_num: u64, dur_den: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(src)?
+    let n = data.len()
+    let moov = std.bytes.find(data, 0, n, "moov")
+    let mvhd = std.bytes.find(data, moov, n, "mvhd")
+    let mdhd = std.bytes.find(data, moov, n, "mdhd")
+    let elst = std.bytes.find(data, moov, n, "elst")
+    assert data[mvhd + 4] == 0u8 && data[mdhd + 4] == 0u8 && data[elst + 4] == 0u8
+    assert read_movie_u32(data.view_of(), elst + 8) == 1
+    let mvhd_scale = read_movie_u32(data.view_of(), mvhd + 16)
+    let mdhd_scale = read_movie_u32(data.view_of(), mdhd + 16)
+    let base_media_time = read_movie_u32(data.view_of(), elst + 16)
+    // Round up so FFmpeg's mvhd timescale 1000 does not truncate 1/3 s to 333 ms (5 ticks short of 10 frames at 30 fps).
+    let seg_dur = (mvhd_scale * dur_num + dur_den - 1) / dur_den
+    let media_time = base_media_time + mdhd_scale * delta_num / delta_den + extra_ticks
+    movie_u32(mut data, elst + 12, seg_dur)
+    movie_u32(mut data, elst + 16, media_time)
+    std.sys.Fs.write(dst, data)?
+}
+
+test "video: mid-frame elst media_time drops pre-roll frame and rebases PTS to first visible frame" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        std.sys.Fs.make_dir_all("target")?
+        // H.264 MP4 with inter-frame GOP: 24 frames at 30 fps.
+        // Cut at 5.5 frames (mid-frame between 5 and 6) and 5 frames + 1 tick (the ~33 ms shift
+        // case), with a 10-frame (1/3 s) segment duration -> frames 6..15 (10 visible frames).
+        let src = "target/bloodshot_video_elst_src.mp4"
+        let cut = "target/bloodshot_video_elst_cut.mp4"
+        numbered_clip(src, Format.Mp4H264, Fps(30u32), 24)?
+        let shifts: [(u64, u64, u64); 2] = [(11, 60, 0), (5, 30, 1)]
+        for (dn, dd, extra) in shifts {
+            shift_movie_elst(src, cut, dn, dd, extra, 1, 3)?
+            let video = VideoSource.open(cut)?
+            defer video.close()
+            assert video.info.frame_count == 10
+            let buf_len = video.info.frame_bytes()
+            let buffer: buf<u8> = std.buf.filled<u8>(buf_len, 0u8)
+            let pixels = std.buf.slice_mut<u8>(mut buffer, 0, buf_len)
+            for f in 0..10u64 {
+                let start = f * NS_PER_S / 30
+                let last = (f + 1) * NS_PER_S / 30 - 1
+                assert video.frame_bgra(start, mut pixels)? == f
+                assert picture_number(pixels) == f + 6
+                if f + 1 < 10 {
+                    assert video.frame_bgra(last, mut pixels)? == f
+                    assert picture_number(pixels) == f + 6
+                }
+            }
+            // Seek back to the first visible frame across the discarded pre-roll keyframe.
+            assert video.frame_bgra(0, mut pixels)? == 0
+            assert picture_number(pixels) == 6
+            std.sys.Fs.remove(cut)?
+        }
+        std.sys.Fs.remove(src)?
+
+        // VFR MOV (starts at 0, 1, 2, 4, 6, 8, 10, 12 * 1001/60000): shift elst media_time to
+        // 3 * 1001/60000 (strictly between frame 2 at 2 and frame 3 at 4) for 6 * 1001/60000
+        // (end at 9) -> visible frames 3, 4, 5 at rebased starts 0, 2, 4 * 1001/60000.
+        let vfr_src = "target/bloodshot_video_elst_vfr_src.mov"
+        let vfr_cut = "target/bloodshot_video_elst_vfr_cut.mov"
+        numbered_clip(vfr_src, Format.MovProRes4444, Fps(60u32), 8)?
+        retime_numbered_mov(vfr_src, 8, true)?
+        shift_movie_elst(vfr_src, vfr_cut, 3 * 1001, 60000, 0, 6 * 1001, 60000)?
+        let vfr = VideoSource.open(vfr_cut)?
+        defer vfr.close()
+        assert vfr.info.frame_count == 3
+        let vn = vfr.info.frame_bytes()
+        let vbuf: buf<u8> = std.buf.filled<u8>(vn, 0u8)
+        let vpx = std.buf.slice_mut<u8>(mut vbuf, 0, vn)
+        let vstarts: [u64; 3] = [0, 2, 4]
+        for f in 0..3u64 {
+            let start = vstarts[f] * 1001 * NS_PER_S / 60000
+            assert vfr.frame_bgra(start, mut vpx)? == f
+            assert picture_number(vpx) == f + 3
+        }
+        std.sys.Fs.remove(vfr_cut)?
+        std.sys.Fs.remove(vfr_src)?
+    }
+}
+
+priv fn run_ffmpeg_ok(move args: Vec<str>) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = move args
+    cmd.stdout = std.sys.Stream.Null {}
+    cmd.stderr = std.sys.Stream.Capture {}
+    let ran = std.sys.Process.run_status(cmd)?
+    ran.status is std.sys.Exit.Code { code: 0u8 }
+}
+
+priv fn decode_center_rgb(path: str, frame_index: u64) -> (i32, i32, i32)
+    needs { Host } fails { Error } {
+    let video = VideoSource.open(path)?
+    defer video.close()
+    let n = video.info.frame_bytes()
+    let storage: buf<u8> = std.buf.filled<u8>(n, 0u8)
+    let pixels = std.buf.slice_mut<u8>(mut storage, 0, n)
+    let t = frame_index * NS_PER_S / 30
+    assert video.frame_bgra(t, mut pixels)? == frame_index
+    let w = video.info.width.to_u64()
+    let h = video.info.height.to_u64()
+    let off = ((h / 2) * w + (w / 2)) * 4
+    (pixels[off + 2].to_i32(), pixels[off + 1].to_i32(), pixels[off].to_i32())
+}
+
+priv fn assert_rgb_near(got: (i32, i32, i32), want: (i32, i32, i32), tol: i32) {
+    assert (got.0 - want.0).abs() <= tol
+    assert (got.1 - want.1).abs() <= tol
+    assert (got.2 - want.2).abs() <= tol
+}
+
+test "video: BT.2020, SMPTE 240M, BT.709, and BT.601 clips decode with their tagged color matrix" {
+    // Covers the shared libswscale reader in src/linux/video.c (Linux and Windows).
+    if std.os.target_os() != 0u8 && std.os.target_os() != 2u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("video-matrix")
+        let root = "target/video_matrix_${pid}_${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // Flat green (0x20c040 = 32, 192, 64) shifts to ~G=206..212 if mis-decoded as BT.601.
+        let src_lavfi = "color=c=0x20c040:s=128x64:r=30:d=0.2"
+        let bt2020 = "$root/bt2020.mp4"
+        assert run_ffmpeg_ok([
+            "-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", src_lavfi.clone(),
+            "-vf", "scale=out_color_matrix=bt2020nc:out_range=tv,format=yuv420p",
+            "-c:v", "libx264", "-crf", "10",
+            "-colorspace", "bt2020nc", "-color_primaries", "bt709",
+            "-color_trc", "bt2020-10", "-color_range", "tv", bt2020.clone(),
+        ])?
+        assert_rgb_near(decode_center_rgb(bt2020, 2)?, (29i32, 188i32, 60i32), 4i32)
+
+        // Full-range BT.2020 (JPEG range).
+        let bt2020_full = "$root/bt2020_full.mp4"
+        assert run_ffmpeg_ok([
+            "-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", src_lavfi.clone(),
+            "-vf", "scale=out_color_matrix=bt2020nc:out_range=pc,format=yuv420p",
+            "-c:v", "libx264", "-crf", "10",
+            "-colorspace", "bt2020nc", "-color_primaries", "bt709",
+            "-color_trc", "bt2020-10", "-color_range", "pc", bt2020_full.clone(),
+        ])?
+        assert_rgb_near(decode_center_rgb(bt2020_full, 2)?, (30i32, 189i32, 61i32), 4i32)
+
+        // Container-only colr tag (bitstream VUI unspecified) falls back to codecpar.
+        let raw = "$root/bt2020_raw.mp4"
+        let colr_only = "$root/bt2020_colr.mp4"
+        assert run_ffmpeg_ok([
+            "-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", src_lavfi.clone(),
+            "-vf", "scale=out_color_matrix=bt2020nc:out_range=tv,format=yuv420p",
+            "-c:v", "libx264", "-crf", "10", raw.clone(),
+        ])?
+        assert run_ffmpeg_ok([
+            "-nostdin", "-y", "-v", "error", "-i", raw, "-c", "copy",
+            "-colorspace", "bt2020nc", "-color_primaries", "bt709",
+            "-color_trc", "bt2020-10", "-color_range", "tv",
+            "-movflags", "+write_colr", colr_only.clone(),
+        ])?
+        assert_rgb_near(decode_center_rgb(colr_only, 2)?, (29i32, 188i32, 60i32), 4i32)
+
+        // SMPTE 240M, BT.709, and BT.601 (SMPTE 170M).
+        let s240 = "$root/smpte240m.mp4"
+        assert run_ffmpeg_ok([
+            "-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", src_lavfi.clone(),
+            "-vf", "scale=out_color_matrix=smpte240m:out_range=tv,format=yuv420p",
+            "-c:v", "libx264", "-crf", "10",
+            "-colorspace", "smpte240m", "-color_range", "tv", s240.clone(),
+        ])?
+        assert_rgb_near(decode_center_rgb(s240, 2)?, (29i32, 188i32, 59i32), 4i32)
+
+        let bt709 = "$root/bt709.mp4"
+        assert run_ffmpeg_ok([
+            "-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", src_lavfi.clone(),
+            "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+            "-c:v", "libx264", "-crf", "10",
+            "-colorspace", "bt709", "-color_primaries", "bt709",
+            "-color_trc", "bt709", "-color_range", "tv", bt709.clone(),
+        ])?
+        assert_rgb_near(decode_center_rgb(bt709, 2)?, (29i32, 188i32, 60i32), 4i32)
+
+        let bt601 = "$root/bt601.mp4"
+        assert run_ffmpeg_ok([
+            "-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", src_lavfi.clone(),
+            "-vf", "scale=out_color_matrix=bt601:out_range=tv,format=yuv420p",
+            "-c:v", "libx264", "-crf", "10",
+            "-colorspace", "smpte170m", "-color_primaries", "bt709",
+            "-color_trc", "smpte170m", "-color_range", "tv", bt601.clone(),
+        ])?
+        assert_rgb_near(decode_center_rgb(bt601, 2)?, (31i32, 190i32, 62i32), 4i32)
+
+        // 10-bit HEVC BT.2020 (yuv420p10le) when ffmpeg includes libx265.
+        let hevc10 = "$root/bt2020_hevc10.mp4"
+        if run_ffmpeg_ok([
+            "-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", src_lavfi,
+            "-vf", "scale=out_color_matrix=bt2020nc:out_range=tv,format=yuv420p10le",
+            "-c:v", "libx265", "-x265-params", "log-level=error", "-crf", "10",
+            "-colorspace", "bt2020nc", "-color_primaries", "bt709",
+            "-color_trc", "bt2020-10", "-color_range", "tv",
+            "-tag:v", "hvc1", hevc10.clone(),
+        ])? {
+            assert_rgb_near(decode_center_rgb(hevc10, 2)?, (29i32, 190i32, 61i32), 4i32)
+        }
+    }
+}
+
+priv struct SolidColorSpec { priv mat: str, priv prim: str, priv trc: str }
+
+priv fn encode_solid_tagged(out: str, hex: str, tag: SolidColorSpec) -> bool
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let sm = if tag.mat == "smpte170m" { "bt601" } else { tag.mat.clone() }
+    let sp_trc = if tag.trc == "gamma22" { "bt470m" } else { tag.trc.clone() }
+    run_ffmpeg_ok([
+        "-nostdin", "-y", "-v", "error", "-f", "lavfi",
+        "-i", "color=c=${hex}:s=64x64:r=30:d=0.1,format=rgb24", "-frames:v", "2",
+        "-vf", "scale=out_color_matrix=${sm}:out_range=tv,format=yuv420p,setparams=range=tv:colorspace=${tag.mat}:color_primaries=${tag.prim}:color_trc=${sp_trc}",
+        "-color_range", "tv", "-colorspace", tag.mat.clone(),
+        "-color_primaries", tag.prim.clone(), "-color_trc", tag.trc.clone(),
+        "-c:v", "libx264", "-qp", "0", "-movflags", "+write_colr", out.clone(),
+    ])?
+}
+
+test "video: SDR transfers and primaries convert to BT.709 and HDR transfers fail" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 2u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("video-color")
+        let root = "target/video_color_${pid}_${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let g709 = "$root/g709.mp4"
+        let gsrgb = "$root/gsrgb.mp4"
+        let gg22 = "$root/gg22.mp4"
+        assert encode_solid_tagged(g709, "0x7e7e7e", SolidColorSpec { mat: "bt709", prim: "bt709", trc: "bt709" })?
+        assert encode_solid_tagged(gsrgb, "0x7e7e7e", SolidColorSpec { mat: "bt709", prim: "bt709", trc: "iec61966-2-1" })?
+        assert encode_solid_tagged(gg22, "0x7e7e7e", SolidColorSpec { mat: "bt709", prim: "bt709", trc: "gamma22" })?
+        assert_rgb_near(decode_center_rgb(g709, 0)?, (125i32, 125i32, 125i32), 2i32)
+        assert_rgb_near(decode_center_rgb(gsrgb, 0)?, (112i32, 112i32, 112i32), 2i32)
+        assert_rgb_near(decode_center_rgb(gg22, 0)?, (114i32, 114i32, 114i32), 2i32)
+
+        // Primaries conversion to BT.709 (BT.2020 SDR, Display P3 + BT.709/sRGB, SMPTE 170M).
+        let r2020 = "$root/r2020.mp4"
+        let rp3 = "$root/rp3.mp4"
+        let rp3s = "$root/rp3s.mp4"
+        let c170 = "$root/c170.mp4"
+        assert encode_solid_tagged(r2020, "0xc91e1e", SolidColorSpec { mat: "bt2020nc", prim: "bt2020", trc: "bt2020-10" })?
+        assert encode_solid_tagged(rp3, "0xc91e1e", SolidColorSpec { mat: "bt709", prim: "smpte432", trc: "bt709" })?
+        assert encode_solid_tagged(rp3s, "0xc91e1e", SolidColorSpec { mat: "bt709", prim: "smpte432", trc: "iec61966-2-1" })?
+        assert encode_solid_tagged(c170, "0x20a0e0", SolidColorSpec { mat: "smpte170m", prim: "smpte170m", trc: "smpte170m" })?
+        assert_rgb_near(decode_center_rgb(r2020, 0)?, (250i32, 0i32, 18i32), 4i32)
+        assert_rgb_near(decode_center_rgb(rp3, 0)?, (222i32, 1i32, 18i32), 4i32)
+        assert_rgb_near(decode_center_rgb(rp3s, 0)?, (214i32, 0i32, 3i32), 4i32)
+        assert_rgb_near(decode_center_rgb(c170, 0)?, (50i32, 160i32, 224i32), 4i32)
+
+        // Container-only colr primaries and transfer fall back to codecpar.
+        let raw = "$root/raw.mp4"
+        let colr = "$root/colr.mp4"
+        assert run_ffmpeg_ok([
+            "-nostdin", "-y", "-v", "error", "-f", "lavfi",
+            "-i", "color=c=0xc91e1e:s=64x64:r=30:d=0.1,format=rgb24", "-frames:v", "2",
+            "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+            "-c:v", "libx264", "-qp", "0", raw.clone(),
+        ])?
+        assert run_ffmpeg_ok([
+            "-nostdin", "-y", "-v", "error", "-i", raw, "-c", "copy",
+            "-colorspace", "bt709", "-color_primaries", "smpte432",
+            "-color_trc", "iec61966-2-1", "-color_range", "tv",
+            "-movflags", "+write_colr", colr.clone(),
+        ])?
+        assert_rgb_near(decode_center_rgb(colr, 0)?, (214i32, 0i32, 3i32), 4i32)
+
+        // PQ and HLG must fail instead of returning mislabeled SDR pixels.
+        for trc in ["smpte2084", "arib-std-b67"] {
+            let hdr = "$root/hdr_${trc}.mp4"
+            assert encode_solid_tagged(hdr, "0x7e7e7e", SolidColorSpec { mat: "bt2020nc", prim: "bt2020", trc: trc.clone() })?
+            let rejected = try {
+                let _ = decode_center_rgb(hdr, 0)?
+                false
+            } catch {
+                Error { detail, .. } => detail.contains("unsupported video color transfer")
+            }
+            assert rejected
+        }
+    }
+}
