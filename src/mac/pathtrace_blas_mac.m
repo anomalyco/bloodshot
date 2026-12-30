@@ -340,8 +340,12 @@ BsAccel bs_trace_blas(id<MTLCommandBuffer> cb,id<MTLBuffer> vb,NSUInteger offset
     uint8_t digest[CC_SHA256_DIGEST_LENGTH];
     const uint32_t usage = (uint32_t)u;
     id<MTLDevice> dev = cb ? cb.device : nil;
-    bool cacheable = dev && count >= (NSUInteger)BsBlasCacheMinTris * 3u && !bs_blas_cache_disabled() &&
-                     bs_blas_cache_digest(vb, offset, n, ib, off, count, pair, usage, digest);
+    // Motion structures are never compacted. Avoid hashing both full
+    // keyframes and the index stream if the result cannot enter the cache.
+    bool cacheable = dev && count >= (NSUInteger)BsBlasCacheMinTris * 3u && !bs_blas_cache_disabled();
+    if (cacheable && pair)
+        cacheable = [dev accelerationStructureSizesWithDescriptor:desc].accelerationStructureSize <= kBlasCacheMaxEntry;
+    cacheable = cacheable && bs_blas_cache_digest(vb, offset, n, ib, off, count, pair, usage, digest);
     if (cacheable) {
         BsAccel hit = bs_blas_cache_lookup(dev, cb, digest, n, count, pair, usage);
         if (hit) return hit;

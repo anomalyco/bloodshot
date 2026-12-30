@@ -60,11 +60,39 @@ bool bs_trace_apply_merge_patch(const BsVertexPatch *pose, NSData *rest, char *e
     return dyn_apply_merge_patch(pose, rest, err, cap);
 }
 
+// Each descriptor indexes a compact array, including masked light/field
+// records. Pin the union of all exposures (history and symmetric replay)
+// plus merge patch targets. Outside this working set the bounded content
+// cache alone owns reusable immutable BLASes. Grooms expand separately.
+static NSData *exposure_slots(const uint32_t *s, NSUInteger meshCount,
+                              const float *p, NSUInteger stride, NSUInteger records,
+                              const BsPatchRec *recs, NSUInteger nrec) {
+    NSMutableData *ids = [NSMutableData dataWithLength:meshCount * sizeof(uint32_t)];
+    if (!ids) return nil;
+    uint32_t *map = ids.mutableBytes;
+    memset(map, 0xff, ids.length);
+    for (NSUInteger j = 0; j < records; ++j) {
+        const float *packet = p + j * stride;
+        for (NSUInteger k = BsCameraFloats; k < stride; k += BsInstanceFloats) {
+            // Full packet validation follows in bs_trace_exposure.
+            float idf = packet[k + BS_DRAW_MESH_SLOT];
+            if (idf >= 0 && idf < meshCount && floorf(idf) == idf)
+                map[(NSUInteger)idf] = 0;
+        }
+    }
+    for (NSUInteger r = 0; r < nrec; ++r) map[recs[r].mesh] = 0;
+    uint32_t next = 0;
+    for (NSUInteger m = 0; m < meshCount; ++m)
+        if (map[m] != UINT32_MAX) map[m] = (s[4*m + 1] & BsGroom) ? UINT32_MAX : next++;
+    return ids;
+}
+
 // An endpoint pair occupies two consecutive blocks of eight-float vertices.
 // Each pose and optional paint block shares the same local indices.
 // Compare bytes, not addresses: allocator reuse must never turn a different scene into a cache hit.
 static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUInteger ni,
-                     const uint32_t *s, NSUInteger ns, const BsVertexPatch *pose, char *err, size_t cap) {
+                     const uint32_t *s, NSUInteger ns, const BsVertexPatch *pose,
+                     const float *p, NSUInteger stride, NSUInteger records, char *err, size_t cap) {
     if (!v || !i || !s || !nv || !ni || !ns || nv % 8 || ns % 4 || ns > UINT32_MAX || nv > UINT32_MAX || ni > UINT32_MAX)
         return error(err, cap, "Scene3D needs interleaved vertices, triangle indices and mesh ranges");
     const NSUInteger meshCount = ns / 4, last = ns - 4, cut = (NSUInteger)s[last] * 8;
@@ -73,6 +101,9 @@ static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUIntege
     BsPatchRec recs[BsDynMaxPerFrame];
     NSUInteger nrec = 0; bool isMulti = false;
     if (!parse_patch(pose, s, ns, nv, recs, &nrec, &isMulti, err, cap)) return false;
+    NSData *ids = exposure_slots(s, meshCount, p, stride, records, recs, nrec);
+    if (!ids) return error(err, cap, "Scene3D slot allocation failed");
+    const uint32_t *map = ids.bytes;
     bool contiguous = true; NSUInteger cursor = 0;
     for (NSUInteger m = 0; m < meshCount; ++m) {
         NSUInteger sv = bs_span_vertices(s[4*m + 1]);
@@ -119,10 +150,10 @@ static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUIntege
         }
         if (!hasDirtyGroom) {
             const NSUInteger ndirty = dirtyBuf.length / sizeof(uint32_t);
-            if (ndirty == 0) { dyn_evict_lru(stamp, kDynSlotMaxTotal); return true; }
-            const uint32_t *dirty = dirtyBuf.bytes, *slotMap = slots.bytes;
+            if (!ndirty && [slots isEqualToData:ids]) { dyn_evict_lru(stamp, kDynSlotMaxTotal); return true; }
+            const uint32_t *dirty = dirtyBuf.bytes, *prior = slots.bytes;
             id<MTLCommandBuffer> cb = [bs_metal_queue() commandBuffer];
-            NSMutableArray<Accel> *list = [meshes mutableCopy];
+            NSMutableArray<Accel> *list = [NSMutableArray array];
             NSMutableData *metas = [meshMeta mutableCopy];
             if (!cb || !list || !metas) return error(err, cap, "Scene3D geometry allocation failed");
             BsMeshMeta *metaOut = metas.mutableBytes;
@@ -137,26 +168,37 @@ static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUIntege
                 if ((tag & BsPaint) && !paint_ok(src + n * ((tag & BsTwoPoses) ? 2u : 1u) * 8u, n))
                     return error(err, cap, "Scene3D paint outside [0,1]");
             }
-            for (NSUInteger d = 0; d < ndirty; ++d) {
-                const uint32_t m = dirty[d], tag = s[4*m + 1];
+            // The dirty list is sorted by mesh ID. Reuse live, unchanged
+            // entries even when an adjacent slot appears or disappears.
+            NSUInteger changed = 0;
+            for (uint32_t m = 0; m < meshCount; ++m) {
+                bool update = changed < ndirty && dirty[changed] == m;
+                if (update) ++changed;
+                if (map[m] == UINT32_MAX) continue;
+                if (!update && prior[m] != UINT32_MAX) {
+                    [list addObject:meshes[prior[m]]];
+                    continue;
+                }
+                const uint32_t tag = s[4*m + 1];
                 const bool pair = (tag & BsTwoPoses) != 0;
                 const NSUInteger firstW = (NSUInteger)s[4*m] * 8, n = tag & BsCountMask;
                 const NSUInteger off = s[4*m + 2], count = s[4*m + 3], words = bs_span_vertices(tag) * 8;
                 const BsPatchRec *pr = nrec ? find_patch(recs, nrec, m) : NULL;
                 const float *src = pr ? pr->data : v + firstW;
                 BsDynSlot *sl = pr ? dyn_acquire(dev, m, n, count, pair, stamp) : NULL;
-                id<MTLBuffer> svb = dyn_stage_copy(sl, dev, src, words * 4);
+                id<MTLBuffer> svb = update ? dyn_stage_copy(sl, dev, src, words * 4) : vertices;
+                const NSUInteger offset = update ? 0 : firstW * 4;
                 if (err && cap) err[0] = '\0';
                 Accel blas = !svb ? nil : pr
-                    ? dyn_build_blas(cb, sl, svb, 0, n, indices, off, count, pair, v + firstW, src, i + off, indexGen, isMulti, err, cap)
-                    : bs_trace_blas(cb, svb, 0, n, indices, off, count, pair, err, cap);
+                    ? dyn_build_blas(cb, sl, svb, offset, n, indices, off, count, pair, v + firstW, src, i + off, indexGen, isMulti, err, cap)
+                    : bs_trace_blas(cb, svb, offset, n, indices, off, count, pair, err, cap);
                 if (!blas) {
                     drop_bank_and_stamp(stamp);
                     if (svb && err && cap && err[0]) return false;
                     return error(err, cap, svb ? "Scene3D BLAS build failed" : "Scene3D geometry allocation failed");
                 }
                 metaOut[m] = bs_trace_mesh_meta(src, n, i + off, count, pair);
-                list[slotMap[m]] = blas;
+                [list addObject:blas];
             }
             if (!bs_metal_finish(cb, "Scene3D geometry", err, cap)) { drop_bank_and_stamp(stamp); return false; }
             for (NSUInteger d = 0; d < ndirty; ++d) {
@@ -165,7 +207,10 @@ static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUIntege
                 const BsPatchRec *pr = nrec ? find_patch(recs, nrec, m) : NULL;
                 memcpy((float *)vertices.contents + firstW, pr ? pr->data : v + firstW, words * 4);
             }
-            if (allDirtyPatched) bs_history_forget_causal(); else bs_history_forget();
+            if (ndirty) {
+                if (allDirtyPatched) bs_history_forget_causal(); else bs_history_forget();
+            }
+            slots = ids;
             bs_fire_forget();
             ++geomGen;
             bs_trace_tlas_invalidate();
@@ -184,7 +229,7 @@ static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUIntege
     }
     bool growth = meshes && !pose && prevClean && ranges.length < ns*4 &&
         vertices.length <= cut*4 && indices.length <= ni*4 &&
-        !memcmp(ranges.bytes, s, ranges.length) &&
+        !memcmp(ranges.bytes, s, ranges.length) && !memcmp(slots.bytes, map, slots.length) &&
         !memcmp(indices.contents, i, indices.length) &&
         !memcmp(vertices.contents, v, vertices.length);
     const NSUInteger begin = growth ? ranges.length / 4 : 0;
@@ -202,15 +247,12 @@ static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUIntege
     for (NSUInteger j = checked; j < nv; ++j)
         if (!isfinite(vbPtr[j])) return error(err, cap, "non-finite Scene3D vertex");
     NSMutableArray<Accel> *list = growth ? [meshes mutableCopy] : [NSMutableArray array];
-    NSMutableData *ids = [NSMutableData dataWithLength:ns];
     NSMutableData *metas = growth ? [meshMeta mutableCopy] : [NSMutableData dataWithLength:meshCount * sizeof(BsMeshMeta)];
     NSMutableData *modeBuf = [NSMutableData dataWithLength:meshCount];
     if (growth) [metas setLength:meshCount * sizeof(BsMeshMeta)];
-    if (!ids || !metas || !modeBuf) return error(err, cap, "Scene3D slot allocation failed");
+    if (!list || !metas || !modeBuf) return error(err, cap, "Scene3D slot allocation failed");
     BsMeshMeta *metaOut = metas.mutableBytes;
-    uint32_t *map = ids.mutableBytes;
     uint8_t *curMode = modeBuf.mutableBytes;
-    if (growth) memcpy(map, slots.bytes, slots.length);
     const uint64_t buildIdxGen = ++indexGenSeq;
     for (NSUInteger k = begin; k < ns; k += 4) {
         const uint32_t m = (uint32_t)(k / 4), tag = s[k + 1];
@@ -225,7 +267,7 @@ static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUIntege
                 drop_bank_and_stamp(stamp);
                 return error(err, cap, "invalid Scene3D hair guide tape");
             }
-            map[m] = UINT32_MAX; continue;
+            continue;
         }
         if (count % 3) { drop_bank_and_stamp(stamp); return error(err, cap, "invalid Scene3D triangle range"); }
         for (NSUInteger j = off; j < off + count; ++j)
@@ -234,6 +276,7 @@ static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUIntege
             drop_bank_and_stamp(stamp);
             return error(err, cap, "Scene3D paint outside [0,1]");
         }
+        if (map[m] == UINT32_MAX) continue;
         const BsPatchRec *pr = nrec ? find_patch(recs, nrec, m) : NULL;
         curMode[m] = pr ? (isMulti ? 2u : 1u) : 0u;
         BsDynSlot *sl = pr ? dyn_acquire(dev, m, n, count, pair, stamp) : NULL;
@@ -243,7 +286,6 @@ static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUIntege
                         : bs_trace_blas(cb, vb, first * 32, n, ib, off, count, pair, err, cap);
         if (!blas) { drop_bank_and_stamp(stamp); return (err && cap && err[0]) ? false : error(err, cap, "Scene3D BLAS build failed"); }
         metaOut[m] = bs_trace_mesh_meta(vbPtr + first * 8, n, i + off, count, pair);
-        map[m] = (uint32_t)list.count;
         [list addObject:blas];
     }
     if (!bs_metal_finish(cb, "Scene3D geometry", err, cap)) { drop_bank_and_stamp(stamp); return false; }
@@ -296,7 +338,7 @@ bool bs_trace_prepare(BsTrace *frame, const float *v, uint64_t nv, const uint32_
     NSData *mergePatches __attribute__((objc_precise_lifetime)) = nil, *mergeRest = nil;
     if (!dyn_check_pose(pose, p, np, records, v, nv, s, ns, &centerPose, &usePose, &mergePatches, &mergeRest, err, cap))
         return false;
-    if (!geometry(v,nv,i,ni,s,ns,usePose,err,cap) || !bs_maps_prepare(maps,nm,err,cap)) return false;
+    if (!geometry(v,nv,i,ni,s,ns,usePose,p,np/records,records,err,cap) || !bs_maps_prepare(maps,nm,err,cap)) return false;
     // UI flush can outlive the caller's slice. Share the owned copy between
     // sample overrides and history so every replay uses the same ray budget.
     NSUInteger stride = np/records;
