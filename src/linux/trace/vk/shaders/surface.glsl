@@ -31,7 +31,11 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster) {
     vec2 st=a.b.zw,u=b.b.zw-st,v=c.b.zw-st;
     float det=u.x*v.y-u.y*v.x;
     mat3 f=tangent(n,(ab*v.y-ac*u.y)*(det<0. ? -1. : 1.),(ac*u.x-ab*v.x)*det);
-    Surface s=Surface(f,f,r.o+h.t*r.d,g,m.base.xyz,m.emit.xyz,m.base.w,m.optic.y,m.emit.w,1.,width,front);
+    vec3 lp=(1.-h.uv.x-h.uv.y)*a.a.xyz+h.uv.x*b.a.xyz+h.uv.y*c.a.xyz;
+    vec3 span=max(abs(a.a.xyz),max(abs(b.a.xyz),abs(c.a.xyz)));
+    vec3 werr=abs(tr[0])*span.x+abs(tr[1])*span.y+abs(tr[2])*span.z;
+    float err=dot(abs(g),werr)/524288.;
+    Surface s=Surface(f,f,m.offset.xyz+tr*lp,g,m.base.xyz,m.emit.xyz,m.base.w,m.optic.y,m.emit.w,1.,width,err,front);
     vec2 paint=vec2(0);
     if (hasPaint && (m.mask&0x40000000u)!=0u) {
         uvec3 p=ix+(m.mask&0x1fffffffu);

@@ -60,6 +60,11 @@ bool lampHiddenField(Object m) {
     return (k == 5.0 && m.lamp.w == 2.0) || ((k == 2.0 || k == 7.0) && m.lamp.w == 0.0);
 }
 
+uint lampIgnore(Object m) {
+    float k = m.finish.w;
+    return (k == 1.0 || k == 2.0 || k == 3.0 || k == 7.0 || k == 8.0) ? uint(m.cone.w) : 0u;
+}
+
 // Approximate solid-angle sampling for near orthogonal panels (aperture.h).
 // All densities returned here are relative to uniform area.
 bool makePortal(Object m, vec3 p, out Portal l) {
@@ -616,7 +621,7 @@ LightSample proposeLight(vec3 p, vec3 ltP, vec3 ltN, float a, float b, float u) 
     float pdf = uniformPanelPdf(m, pick, d, dist) * pt.w;
     if (pdf <= 0.0) return emptyLight();
     vec3 power = emittedObject(m, q, -d);
-    return LightSample(d, dist, power, pdf, lampHiddenField(m), 0u, lampSpecScale(m));
+    return LightSample(d, dist, power, pdf, lampHiddenField(m), lampIgnore(m), lampSpecScale(m));
 }
 
 vec3 direct(Surface s, Closure l, Net n, uint key, bool last) {
@@ -624,12 +629,12 @@ vec3 direct(Surface s, Closure l, Net n, uint key, bool last) {
     vec3 u = vec3(draw(n, key + 5u), draw(n, key + 6u), draw(n, key + 7u));
     // Keep one query point across translucent-sheet flips so NEE and BSDF-hit
     // MIS evaluate the exact same selection PMF.
-    vec3 ltP = offset(s.point, s.geometric);
+    vec3 ltP = surfOffset(s, s.geometric);
     vec3 ltN = smallLightActive() ? lightPickNormal(s, l) : vec3(0.0);
     vec3 p = ltP;
     LightSample light = proposeLight(p, ltP, ltN, u.x, u.y, u.z);
     if (l.through > 0.0 && dot(light.d, s.axes[2]) < 0.0) {
-        p = offset(s.point, -s.geometric);
+        p = surfOffset(s, -s.geometric);
         light = proposeLight(p, ltP, ltN, u.x, u.y, u.z);
     }
     if (!(light.pdf > 0.0) || peak(light.power) <= 0.0) return vec3(0.0);
@@ -640,5 +645,9 @@ vec3 direct(Surface s, Closure l, Net n, uint key, bool last) {
     float w = (last || light.delta) ? 1.0 : balance(light.pdf, e.pdf);
     vec3 flux = light.power * ((w / light.pdf) * brdf);
     if (peak(flux) <= 0.0) return vec3(0.0);
-    return visibility(Ray(p, light.d), light.dist, light.skip) * flux;
+    vec4 vis = visibilitySkipped(Ray(p, light.d), light.dist, light.skip);
+    if (peak(vis.xyz) <= 0.0) return vec3(0.0);
+    // A BSDF continuation ray stops on an ignored shadow_group occluder, so NEE owns the full weight.
+    if (vis.w > 0.0 && w > 1.e-12 && w < 1.0) flux /= w;
+    return vis.xyz * flux;
 }

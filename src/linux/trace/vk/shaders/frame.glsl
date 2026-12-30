@@ -57,7 +57,7 @@ struct Net { uint seed,index; };
 struct Surface {
     mat3 axes,coatAxes;
     vec3 point,geometric,base,emission;
-    float rough,coatRough,metal,ao,footprint;
+    float rough,coatRough,metal,ao,footprint,err;
     bool front;
 };
 float peak(vec3 v) { return max(v.x,max(v.y,v.z)); }
@@ -75,6 +75,12 @@ vec3 offset(vec3 p,vec3 n) {
     vec3 bumped=intBitsToFloat(floatBitsToInt(p)+mix(delta,-delta,lessThan(p,vec3(0))));
     return mix(bumped,p+n/65536.,lessThan(abs(p),vec3(.03125)));
 }
+vec3 offsetErr(vec3 p,vec3 n,float err) {
+    vec3 q=offset(p,n);
+    if (dot(q-p,n)>=err) return q;
+    return offset(p+n*err,n);
+}
+vec3 surfOffset(Surface s,vec3 n) { return offsetErr(s.point,n,s.err); }
 float dielectric(float ci,float eta,float ct) {
     if (ct<=0.) return 1.;
     return .5*(sq((eta*ci-ct)/(eta*ci+ct))+sq((eta*ct-ci)/(eta*ct+ci)));
