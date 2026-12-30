@@ -210,25 +210,51 @@ static inline void triangles(const World *w,const Object *o,const Mesh *m,uint32
   }
 }
 
+// Matches visibility_skipped's clear_shadow guard in light.c.
+static inline bool shadow_clear(const World *w) {
+  return w->glass && !w->dispersion && w->c &&
+         w->c[BS_CAM_DENOISE_PASSES]>0 && w->c[BS_CAM_HISTORY_COUNT]==0 &&
+         w->c[BS_CAM_FIREFLY_LIMIT]>0 && w->c[BS_CAM_PHOTONS]==0 && w->c[BS_CAM_BOUNCES]>=4;
+}
+// Conservative: false for every object visibility_skipped can transmit through
+// when neither star nor ignore is set. Any covered hit on a true object yields
+// exact zero transmittance on (start, end], so Shadow rays may exit early
+// while still finding the closest transmissive hit in the same traversal.
+static inline bool shadow_opaque(const Object *o,bool clear) {
+  if (o->null_med) return false;
+  const Material *m=&o->m;
+  float kind=m->finish.w;
+  if (kind==BS_DRAW_PANE || kind==BS_DRAW_OPTICAL_SHELL) return false;
+  if (kind==BS_DRAW_INSTANCE && ((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT)) return false;
+  if (clear && m->medium.w>1.f && m->optic.z==0.f) return false;
+  if (kind==BS_DRAW_INSTANCE && m->medium.w<=1.f &&
+      o->ext && (o->ext->sheer&BS_MAT_EXT_SHEER_COVER_MASK)!=0u) return false;
+  return true;
+}
 static inline bool instances(const World *w,Ray r,float time,float start,uint32_t mask,
-                             Hit *h,bool any,uint32_t rkey,unsigned first,unsigned count) {
+                             Hit *h,bool shadow,bool any_all,bool clear,uint32_t rkey,
+                             unsigned first,unsigned count) {
   for (unsigned j=0;j<count;j++) {
     unsigned id=w->tree.order[first+j];
     const Object *o=w->objects+id;
     if (!(o->mask & mask) || ((mask & SkipNullMedium) && o->null_med)) continue;
+    bool any=any_all || (shadow && shadow_opaque(o,clear));
     Pose pose=at_time(o,time);
     Axes inv=o->moves ? dual(pose.b) : o->dual;
     Ray local={project(inv,r.o-pose.o),project(inv,r.d)};
     float abind=w->alpha ? pt_alpha_binding(&o->m) : 0.f;
     const Packed *pk=abind!=0.f ? NULL : o->packed;
     triangles(w,o,o->canopy ? o->canopy : w->bank->meshes+o->mesh,id,pk,local,time,start,h,any,abind,rkey);
-    if (any && found(*h)) return true;
+    // Check h->id==id, not found(*h): *h may already hold a farther pane hit.
+    if (any && h->id==id) return true;
   }
   return false;
 }
 Hit pt_hit(const World *w,Ray r,float time,uint32_t mask,float start,float end) {
   Hit h=miss(end);
-  bool any=mask==Shadow && !w->panes;
+  bool shadow=mask==Shadow;
+  bool clear=shadow && shadow_clear(w);
+  bool any_all=shadow && !w->panes && !clear;
   uint32_t rkey=w->alpha ? ray_cov_key(r) : 0u;
   const Tree *tree=&w->tree;
   if (tree->used && tree->nodes) {
@@ -245,7 +271,7 @@ Hit pt_hit(const World *w,Ray r,float time,uint32_t mask,float start,float end) 
           if (job.entry>h.t) continue;
           Child l=job.link;
           if (!l.count) n=push4(tree,p->nodes+l.first,jobs,n,s,h.t);
-          else if (instances(w,r,time,start,mask,&h,any,rkey,l.first,l.count)) return h;
+          else if (instances(w,r,time,start,mask,&h,shadow,any_all,clear,rkey,l.first,l.count)) return h;
         }
       } else {
         Visit stack[TreeDepth+1];
@@ -256,11 +282,11 @@ Hit pt_hit(const World *w,Ray r,float time,uint32_t mask,float start,float end) 
           if (job.t>h.t) continue;
           const Node *n=tree->nodes+job.node;
           if (!n->count) { descend(tree,s,n->start,h.t,stack,&top); continue; }
-          if (instances(w,r,time,start,mask,&h,any,rkey,n->start,n->count)) return h;
+          if (instances(w,r,time,start,mask,&h,shadow,any_all,clear,rkey,n->start,n->count)) return h;
         }
       }
     }
   }
-  if (w->spheres) pt_spheres_hit(w->spheres,w->count,r,time,mask,start,&h,any);
+  if (w->spheres) pt_spheres_hit(w->spheres,w->count,r,time,mask,start,&h,any_all);
   return h;
 }

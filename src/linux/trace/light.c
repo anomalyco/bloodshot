@@ -369,7 +369,7 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
   V tau=rgb(1);
   unsigned trans_hits=0;
   for (unsigned k=0;k<32;k++) {
-    Hit h=pt_hit(w,(Ray){p,d},time,(star || ignore || clear_shadow || w->med_tlas_nulls) ? NearestShadow : Shadow,start,end);
+    Hit h=pt_hit(w,(Ray){p,d},time,(star || ignore) ? NearestShadow : Shadow,start,end);
     if (!found(h))
       return star ? rgb(0) : ((has_med || media.n>0) ? tau*pt_medium_last_stretch(w,&media,p,d,seg_start,end,time,k,seed) : tau);
     if (w->med_tlas_nulls && !pt_is_sphere_hit(w,h.id) && w->objects[h.id].null_med)
