@@ -191,7 +191,7 @@ lock_compiler() {
 # Fail early with an actionable hint when a fresh clone or worktree has not
 # populated the gitignored upstream workspace packages under pkg/.
 require_pkg() {
-  if [[ ! -d "$ROOT/pkg/abi" ]]; then
+  if [[ -f "$ROOT/workspace.blood" ]] && grep -q 'pkg/abi' "$ROOT/workspace.blood" && [[ ! -d "$ROOT/pkg/abi" ]]; then
     echo "bloodshot: missing workspace packages (pkg/abi); run ./scripts/bloodshot setup first" >&2
     exit 1
   fi
