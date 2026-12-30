@@ -40,8 +40,13 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
     var pixel:Pixel;
     var gpix:Pixel;
     var mpix:Pixel;
-    if(cam.first!=0u || cam.history.y>0.) {pixel=pixels[i];}
-    else {
+    // Pack the transmitted guide count (guide_n) in pixel.samples bits 16..31 on
+    // intermediate batches (pt_camera caps all sample budgets at 1024).
+    var guideN=0u;
+    if(cam.first!=0u || cam.history.y>0.) {
+        pixel=pixels[i];
+        if(cam.first!=0u) {guideN=pixel.samples>>16u;pixel.samples&=0xffffu;}
+    } else {
         pixel.samples=budget(p);
         if(hasStar && cam.stellar!=0u) {pixel.samples=limb(p,pixel.samples);}
     }
@@ -57,12 +62,14 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
             pixel.tintRough=s.tintRough;
             pixel.id=s.id;
             pixel.second=s.second;
+            if(s.id!=paneImage) {guideN=1u;}
         } else if(s.id!=paneImage) {
             if(s.id!=pixel.id) {pixel.id=none-1u;}
             if((cam.mode&0x10000u)!=0u) {
-                // Online mean over the footprint, persistent across batches.
-                // As on the host, reflected pane rays hold the current mean.
-                let inv=1./f32(j+1u);
+                // Online mean over transmitted samples of the footprint, persistent
+                // across batches; reflected pane/glass rays hold the current mean.
+                guideN+=1u;
+                let inv=1./f32(guideN);
                 pixel.normalZ+=(s.normalZ-pixel.normalZ)*inv;
                 pixel.tintRough+=(s.tintRough-pixel.tintRough)*inv;
                 if(s.second>0.) {
@@ -156,6 +163,7 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
             mpix.worst=vec4f(saturate(mv),0.);
         }
     }
+    if(cam.end!=cam.count) {pixel.samples|=guideN<<16u;}
     pixels[i]=pixel;
     if(split) {pixels[i+strip]=gpix;}
     if(hasMedia || hasMatte) {pixels[i+moff]=mpix;}
