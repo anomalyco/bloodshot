@@ -66,9 +66,14 @@ inline float light_tree_importance(device const LightTreeNode &nd, float3 p, flo
     float r2 = dot(halfExt, halfExt);
     float maxNd = 0.f;
     if (hasN) {
-        maxNd = dot(n, toC) + dot(abs(n), halfExt);
+        // Use the exact extreme corner to avoid float32 midpoint rounding at large offsets.
+        float3 farC = select(bmin, bmax, n >= 0.f);
+        maxNd = dot(n, farC - p);
         // Conservative sqrt-free horizon test: (sqrt(d2c) + sqrt(r2))^2 <= 2*(d2c + r2).
-        if (maxNd < -1e-5f && maxNd * maxNd > 2e-10f * (d2c + r2)) return 0.f;
+        if (maxNd < -1e-5f && maxNd * maxNd > 2e-10f * (d2c + r2)) {
+            float slack = 1e-6f * (1.f + dot(abs(n), abs(farC) + abs(p)));
+            if (maxNd < -slack) return 0.f;
+        }
     }
     float4 ae = nd.axisCosE;
     uint flags = nd.meta.w;
@@ -84,26 +89,36 @@ inline float light_tree_importance(device const LightTreeNode &nd, float3 p, flo
         maxAd = (two ? abs(ad) : ad) + aExt;
         sinO2 = max(0.f, 1.f - cosO * cosO);
         if (!two && cosO > 0.f && cosE >= 0.f) {
+            // Pad by 2e-3 rad to cover float32 dot==1.0 cone collapse in bs_lt_cone_union
+            // (sqrt(2 * FLT_EPSILON) ~= 4.88e-4 rad) and rounding.
+            bool checkBack = true;
             if ((has_spot_lights || has_point_lights) && cosE > 0.f &&
                 cosO * cosO + cosE * cosE > 1.f) {
                 float cosOE = cosO * cosE - sqrt(sinO2 * max(0.f, 1.f - cosE * cosE));
-                float req = max(0.f, cosOE - 2e-4f);
-                if (maxAd < -1e-5f && maxAd * maxAd > 2e-10f * (d2c + r2)) return 0.f;
+                float req = cosOE - 2e-3f;
                 if (req > 0.f) {
+                    checkBack = false;
                     float3 dBox = p - clamp(p, bmin, bmax);
                     float d2box = dot(dBox, dBox);
                     float eps = 1e-5f * (1.f + abs(toC.x) + abs(toC.y) + abs(toC.z) +
-                                         halfExt.x + halfExt.y + halfExt.z);
+                                         halfExt.x + halfExt.y + halfExt.z) +
+                                1e-6f * dot(abs(ae.xyz), abs(toC) + halfExt + 2.f * abs(p));
                     float lhs = maxAd + eps;
                     if (lhs <= 0.f || lhs * lhs <= (req * req) * d2box) return 0.f;
                 }
-            } else if (maxAd < -1e-5f) {
+            }
+            if (checkBack && maxAd < -1e-5f) {
                 // For cosE >= 0, cos(theta_o + theta_e) >= -sin(theta_o).
-                // By AM-GM, 1.002*sinO^2 + 2.1e-5 >= (sinO + 2e-4)^2 for all sinO in [0, 1].
+                // By AM-GM, 1.02*sinO^2 + 2.1e-4 >= (sinO + 2e-3)^2 for all sinO in [0, 1]
+                // (0.02*(s - 0.1)^2 + 6e-6 > 0).
                 float3 far = abs(toC) + halfExt;
                 float d2max = dot(far, far);
-                float bound2 = cosO >= 1.f ? 4e-8f : (1.002f * sinO2 + 2.1e-5f);
-                if (maxAd * maxAd > bound2 * d2max) return 0.f;
+                float bound2 = cosO >= 1.f ? 4e-6f : (1.02f * sinO2 + 2.1e-4f);
+                if (maxAd * maxAd > bound2 * d2max) {
+                    float slack = 1e-6f * (1.f + dot(abs(ae.xyz), abs(toC) + halfExt + 2.f * abs(p)));
+                    float adj = maxAd + slack;
+                    if (adj < 0.f && adj * adj > bound2 * d2max) return 0.f;
+                }
             }
         }
     }
