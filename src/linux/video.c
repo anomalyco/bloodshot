@@ -447,10 +447,14 @@ static bool decode(Movie *m, unsigned i) {
       if (take) {
         // Skip disposable non-reference frames strictly before the target PTS
         // unless reverse-scrub prefetch wants to populate the backstep ring.
+        // Restrict to H.264, where nal_ref_idc == 0 is never referenced; HEVC
+        // and VVC *_N pictures can still be referenced by higher sublayers.
         bool keep_all = ring.owner == m->id && ring.reverse && m->reversing;
-        m->decoder->skip_frame = (!keep_all && p->pts != AV_NOPTS_VALUE && p->pts < pts)
-            ? AVDISCARD_NONREF
-            : AVDISCARD_DEFAULT;
+        bool can_skip = m->decoder->codec_id == AV_CODEC_ID_H264;
+        m->decoder->skip_frame =
+            (can_skip && !keep_all && p->pts != AV_NOPTS_VALUE && p->pts < pts)
+                ? AVDISCARD_NONREF
+                : AVDISCARD_DEFAULT;
         ret = avcodec_send_packet(m->decoder, p);
       }
       av_packet_unref(p);
