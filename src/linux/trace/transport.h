@@ -184,7 +184,32 @@ static inline float fresnel(float ci,float eta,float *ct) {
 }
 #pragma GCC visibility push(hidden)
 void pt_specialize(World *w);
-float pt_noise(V p);
+static inline int pt_floor_cell(float v,float *af) {
+  if (__builtin_expect(fabsf(v)<0x1p23f,1)) {
+    int i=(int)v;
+    float f=(float)i;
+    if (f>v) { i--; f-=1.f; }
+    *af=f;
+    return i;
+  }
+  float f=floorf(v);
+  *af=f;
+  return (int)bound(f,-2.e9f,2.e9f);
+}
+static inline float pt_relief_val(V p) {
+  float ax,ay,az;
+  int x=pt_floor_cell(p.x,&ax),y=pt_floor_cell(p.y,&ay),z=pt_floor_cell(p.z,&az);
+  V u=p-v3(ax,ay,az);
+  u=u*u*(3-2*u);
+  unsigned k=(unsigned)x+379u*(unsigned)y+104729u*(unsigned)z;
+  V4 l={uniform(k),uniform(k+1),uniform(k+379),uniform(k+380)};
+  k+=104729u;
+  V4 h={uniform(k),uniform(k+1),uniform(k+379),uniform(k+380)};
+  V4 q=l+u.z*(h-l);
+  V2 rows=q.xz+u.x*(q.yw-q.xz);
+  return lerp(rows.x,rows.y,u.y)-.5f;
+}
+static inline float pt_noise(V p) { return pt_relief_val(p)+.5f; }
 Surface pt_surface_yarn(const World *w,Hit hit,Ray ray,float time,float width,Axes frame,bool raster,bool allow_pom,float yarn);
 Surface pt_surface(const World *w,Hit hit,Ray ray,float time,float width,Axes frame,bool raster,bool allow_pom);
 Surface pt_sphere_surface(const World *w,Hit hit,Ray ray,float time,float width,Axes frame,bool raster);

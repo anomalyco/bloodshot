@@ -8,6 +8,8 @@ typedef struct {
   Lens lens;
   V4 *fog;
   unsigned w,h,vx0,vy0,vx1,vy1;
+  float eye_d;
+  bool has_eye_d;
 } Fog;
 static inline float fract(float x) { return x-floorf(x); }
 static float phase(float mu,float g) {
@@ -67,30 +69,42 @@ static bool clip_lamp_cone(const Material *m,V eye,V dir,float *t0,float *t1) {
   }
   return true;
 }
-static V scatter(const World *w,Ray ray,Chord chord,unsigned seed) {
+static V scatter(const World *w,Ray ray,Chord chord,unsigned seed,const float *eye_d_in) {
   const float *c=w->c;
   unsigned n=(unsigned)c[BS_CAM_AIR_STEPS];
   V sum=rgb(0);
   float shift=uniform(seed);
+  const bool equi=c[BS_CAM_AIR_EQUIANGULAR]>0;
+  const bool plain_air=w->air0.z==0.f && w->air1.x==0.f && w->air1.y==0.f;
+  const float *eye_dp=(plain_air && chord.start==0.f) ? eye_d_in : NULL;
   for (unsigned j=0;j<w->light_count;j++) {
     const Object *o=&w->objects[w->lights[j]];
     const Material *m=&o->m;
     if (!m->lamp.x || m->finish.w==4) continue;
     bool sun=m->finish.w==6,point=m->finish.w==8;
     float t0=chord.start,t1=chord.end;
-    if (c[BS_CAM_AIR_EQUIANGULAR]>0 && !clip_lamp_cone(m,ray.o,ray.d,&t0,&t1)) continue;
-    V to=m->origin.xyz-ray.o;
-    float mid=dot(ray.d,to);
-    float radius=point ? hi(sqrtf(m->cone.z),m->lamp.z) : .35f*sqrtf(o->area);
-    float d=hi(norm(to-ray.d*mid),hi(.001f,radius));
-    float start=atanf((t0-mid)/d),span=atanf((t1-mid)/d)-start;
+    if (equi) {
+      if (!clip_lamp_cone(m,ray.o,ray.d,&t0,&t1)) continue;
+    } else {
+      float ct0=t0,ct1=t1;
+      if (!clip_lamp_cone(m,ray.o,ray.d,&ct0,&ct1)) continue;
+    }
+    float mid=0.f,d=0.f,start=0.f,span=0.f;
+    if (equi && !sun) {
+      V to=m->origin.xyz-ray.o;
+      mid=dot(ray.d,to);
+      float radius=point ? hi(sqrtf(m->cone.z),m->lamp.z) : .35f*sqrtf(o->area);
+      d=hi(norm(to-ray.d*mid),hi(.001f,radius));
+      start=atanf((t0-mid)/d);
+      span=atanf((t1-mid)/d)-start;
+    }
     unsigned key=hash32(seed+j*13);
     V2 base={(key&65535u)+.5f,(key>>16)+.5f};
     base/=65536;
     for (unsigned k=0;k<n;k++) {
       float u=(k+fract(shift+.618033989f*k+.381966f*j))/n;
       float jac=t1-t0,t=t0+jac*u;
-      if (c[BS_CAM_AIR_EQUIANGULAR]>0 && !sun && span>1.e-6f) {
+      if (equi && !sun && span>1.e-6f) {
         float a=tanf(start+u*span);
         t=bound(mid+d*a,t0,t1);
         jac=span*d*(1+a*a);
@@ -99,8 +113,9 @@ static V scatter(const World *w,Ray ray,Chord chord,unsigned seed) {
       float distance;
       float x=fract(base.x+.754877666f*k),y=fract(base.y+.569840296f*k);
       if (sun) {
-        direction=sphere_cap(-m->z.xyz,m->cone.x,x,y);
         flux=m->emit.xyz*(2/(1+m->cone.x));
+        if (peak(flux)<=0) continue;
+        direction=sphere_cap(-m->z.xyz,m->cone.x,x,y);
         distance=FLT_MAX;
       } else if (point && m->lamp.z>0.f) {
         float d2=0.f,gain=1.f;
@@ -129,9 +144,17 @@ static V scatter(const World *w,Ray ray,Chord chord,unsigned seed) {
         flux*=pt_mist_trans(w,ray,t,.5f,uniform(path^0x51a7u));
         if (peak(flux)<=0) continue;
       }
-      float eye=pt_air_world(w,ray.o,ray.d,t,path);
-      float mass=c[BS_CAM_AIR_SIGMA_S]*pt_density_world(w,p)*eye*jac/n;
-      float through=pt_air_world(w,p,direction,distance,path^0x36184du);
+      float dp=pt_density_world(w,p);
+      if (dp==0.f) continue;
+      float eye,through;
+      if (plain_air) {
+        eye=pt_air_ends(c,ray.o,ray.d,t,path,eye_dp,&dp);
+        through=pt_air_ends(c,p,direction,distance,path^0x36184du,&dp,NULL);
+      } else {
+        eye=pt_air_world(w,ray.o,ray.d,t,path);
+        through=pt_air_world(w,p,direction,distance,path^0x36184du);
+      }
+      float mass=c[BS_CAM_AIR_SIGMA_S]*dp*eye*jac/n;
       float mu=dot(direction,ray.d);
       float ph=phase(mu,c[BS_CAM_AIR_G]);
       if (w->air0.y>0.f) ph=lerp(ph,phase(mu,w->air0.x),w->air0.y);
@@ -156,7 +179,8 @@ static void shoot(void *ptr,unsigned row_idx) {
     Chord chord=pt_chord(w->c,r,h.t);
     V v=rgb(0);
     if (chord.start<chord.end)
-      v=scatter(w,r,chord,hash32(i+(uint32_t)w->c[BS_CAM_SAMPLE_TICK]*0x9e3779b9u));
+      v=scatter(w,r,chord,hash32(i+(uint32_t)w->c[BS_CAM_SAMPLE_TICK]*0x9e3779b9u),
+                f->has_eye_d ? &f->eye_d : NULL);
     f->fog[i]=(V4){v.x,v.y,v.z,h.t};
   }
 }
@@ -170,22 +194,39 @@ static void composite(void *ptr,unsigned row_idx) {
     float mass=0;
     if (!c[BS_CAM_AIR_BILATERAL]) sum=f->fog[f->w*(y/2)+x/2].xyz;
     else {
-      Ray ray={f->lens.eye,unit(axis_ray(f->lens,x+.5f,y+.5f,e->width,e->height))};
-      Hit h=pt_hit(e->world,ray,.5f,Primary,0,c[BS_CAM_AIR_DISTANCE]);
-      for (int j=-2;j<=2;j++)
+      bool even=((x|y)&1u)==0u;
+      Ray ray={0};
+      float ht;
+      if (even) {
+        // shoot() already traced the exact ray at (x/2)*2 + 0.5, (y/2)*2 + 0.5.
+        ht=f->fog[f->w*(y/2)+x/2].w;
+      } else {
+        ray=(Ray){f->lens.eye,unit(axis_ray(f->lens,x+.5f,y+.5f,e->width,e->height))};
+        ht=pt_hit(e->world,ray,.5f,Primary,0,c[BS_CAM_AIR_DISTANCE]).t;
+      }
+      float range=hi(.001f,.035f*ht);
+      for (int j=-2;j<=2;j++) {
+        int b=(int)y/2+j;
+        if (b<0 || b>=(int)f->h) continue;
+        float dy2=sq(b-.5f*y);
+        const V4 *frow=f->fog+b*f->w;
         for (int i=-2;i<=2;i++) {
-        int a=(int)x/2+i,b=(int)y/2+j;
-        if (a<0 || b<0 || a>=(int)f->w || b>=(int)f->h) continue;
-        V4 value=f->fog[b*f->w+a];
-        float range=hi(.001f,.035f*h.t);
-        float k=exp2f(-.44f*(sq(a-.5f*x)+sq(b-.5f*y))-sq((h.t-value.w)/range));
-        sum+=k*value.xyz;
-        mass+=k;
+          int a=(int)x/2+i;
+          if (a<0 || a>=(int)f->w) continue;
+          V4 value=frow[a];
+          float arg=-.44f*(sq(a-.5f*x)+dy2)-sq((ht-value.w)/range);
+          if (!(arg>-150.f)) continue;
+          float k=arg==0.f ? 1.f : exp2f(arg);
+          sum+=k*value.xyz;
+          mass+=k;
+        }
       }
       if (mass>1.e-7f) sum/=mass;
       else {
-        Chord chord=pt_chord(c,ray,h.t);
-        if (chord.start<chord.end) sum=scatter(e->world,ray,chord,hash32(y*e->width+x));
+        if (even) ray=(Ray){f->lens.eye,unit(axis_ray(f->lens,x+.5f,y+.5f,e->width,e->height))};
+        Chord chord=pt_chord(c,ray,ht);
+        if (chord.start<chord.end)
+          sum=scatter(e->world,ray,chord,hash32(y*e->width+x),f->has_eye_d ? &f->eye_d : NULL);
       }
     }
     V add=sum*c[BS_CAM_EXPOSURE];
@@ -211,6 +252,10 @@ const char *pt_shafts(Exposure *e) {
     active|=w->objects[w->lights[j]].m.lamp.x>0;
   if (!active) return NULL;
   Fog fog={.e=e,.lens=pt_lens(w->c,.5f),.w=(e->width+1)/2,.h=(e->height+1)/2};
+  if (w->air0.z==0.f && w->air1.x==0.f && w->air1.y==0.f && w->c[BS_CAM_AIR_VARIATION]!=0.f) {
+    fog.eye_d=pt_density(w->c,fog.lens.eye);
+    fog.has_eye_d=true;
+  }
   fog.vx0=e->roi_x/2; fog.vy0=e->roi_y/2;
   fog.vx1=(e->roi_x+e->roi_w+1)/2; if (fog.vx1>fog.w) fog.vx1=fog.w;
   fog.vy1=(e->roi_y+e->roi_h+1)/2; if (fog.vy1>fog.h) fog.vy1=fog.h;

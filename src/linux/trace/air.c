@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "air.h"
 
 Chord pt_chord(const float *c,Ray r,float end) {
@@ -22,9 +25,24 @@ Chord pt_thermal_chord(const float *c,Ray r,float end) {
 }
 static V vsin(V p) { return v3(sinf(p.x),sinf(p.y),sinf(p.z)); }
 static V vcos(V p) { return v3(cosf(p.x),cosf(p.y),cosf(p.z)); }
+static inline void vsincos(V p,V *s,V *c) {
+#ifdef __GLIBC__
+  float sx,cx,sy,cy,sz,cz;
+  sincosf(p.x,&sx,&cx);
+  sincosf(p.y,&sy,&cy);
+  sincosf(p.z,&sz,&cz);
+  *s=v3(sx,sy,sz);
+  *c=v3(cx,cy,cz);
+#else
+  *s=vsin(p);
+  *c=vcos(p);
+#endif
+}
 static V billow(V q,float t) {
   V p=q*1.51f+v3(.19f,-.14f,.11f)*t;
-  V v=vcos(p.yzx+.73f*vsin(p.zxy))-vsin(p.zxy-.57f*vcos(p.yzx));
+  V sp,cp;
+  vsincos(p,&sp,&cp);
+  V v=vcos(p.yzx+.73f*sp.zxy)-vsin(p.zxy-.57f*cp.yzx);
   V b=q+v*.46f+v3(.13f,-.106f,.048f)*t;
   return b+.18f*vsin(b.zxy*3.04f+vcos(b.yzx*2.37f+.13f*t));
 }
@@ -48,10 +66,13 @@ float pt_density(const float *c,V p) {
 // Merely exponentiating an unbiased optical depth overestimates T. Estimate
 // the Taylor remainder around each of three pivots on surviving paths.
 // Kettunen et al. (2021) §4; same estimator as pathtrace_air_mac.m.
-float pt_comb(const float *c,V origin,V delta,float tau,unsigned seed,unsigned taps) {
+static float comb_ends(const float *c,V origin,V delta,float tau,unsigned seed,unsigned taps,
+                       const float *d0,const float *d1) {
   if (!tau) return 1;
   unsigned order=hash32(seed^0x392c814bu);
-  float ends=pt_density(c,origin+delta)-pt_density(c,origin);
+  float a=d0 ? *d0 : pt_density(c,origin);
+  float b=d1 ? *d1 : pt_density(c,origin+delta);
+  float ends=b-a;
   float survival=bound(tau*.15f,1.f/64,.1f);
   bool correct=uniform(order)<survival;
   V pivot=rgb(0),product=rgb(0),series=rgb(0);
@@ -81,6 +102,9 @@ float pt_comb(const float *c,V origin,V delta,float tau,unsigned seed,unsigned t
   }
   return out/3;
 }
+float pt_comb(const float *c,V origin,V delta,float tau,unsigned seed,unsigned taps) {
+  return comb_ends(c,origin,delta,tau,seed,taps,NULL,NULL);
+}
 // For a homogeneous feather the extinction integrand is piecewise degree
 // nine. Split at the six inner faces and integrate each interval exactly
 // with a five-point Gauss rule. No random speckle in a held smoke matte.
@@ -107,7 +131,7 @@ static float rim_integral(const float *c,V p,V delta) {
   }
   return total;
 }
-float pt_air(const float *c,V p,V d,float length,unsigned seed) {
+float pt_air_ends(const float *c,V p,V d,float length,unsigned seed,const float *d0,const float *d1) {
   Chord chord=pt_chord(c,(Ray){p,d},length);
   float span=chord.end-chord.start;
   if (!(span>0)) return 1;
@@ -117,7 +141,13 @@ float pt_air(const float *c,V p,V d,float length,unsigned seed) {
     return expf(-tau);
   }
   unsigned n=bound(ceilf(lo(span*c[BS_CAM_AIR_FREQUENCY],22*tau*hi(c[BS_CAM_AIR_VARIATION],c[BS_CAM_AIR_BOX_FEATHER]))),2,8);
-  return pt_comb(c,p+d*chord.start,d*span,tau,seed,n);
+  // Reuse caller-supplied endpoint densities only when the chord matches p and p+d*length bit-for-bit.
+  const float *e0=chord.start==0.f ? d0 : NULL;
+  const float *e1=(chord.start==0.f && chord.end==length) ? d1 : NULL;
+  return comb_ends(c,p+d*chord.start,d*span,tau,seed,n,e0,e1);
+}
+float pt_air(const float *c,V p,V d,float length,unsigned seed) {
+  return pt_air_ends(c,p,d,length,seed,NULL,NULL);
 }
 static V4 loop_phase_weights(float time_s,float loop_hz) {
   float period=1.f/loop_hz;

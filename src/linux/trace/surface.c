@@ -6,18 +6,7 @@
 
 // Smooth object-space value noise. Derivative is analytic: bump, wetness and
 // pigment can share the same field without six shifted evaluations per hit.
-static inline float relief_val(V p) {
-  V a=__builtin_elementwise_floor(p),u=p-a;
-  u=u*u*(3-2*u);
-  int x=(int)bound(a.x,-2.e9f,2.e9f), y=(int)bound(a.y,-2.e9f,2.e9f), z=(int)bound(a.z,-2.e9f,2.e9f);
-  unsigned k=x+379u*y+104729u*z;
-  V4 l={uniform(k),uniform(k+1),uniform(k+379),uniform(k+380)};
-  k+=104729u;
-  V4 h={uniform(k),uniform(k+1),uniform(k+379),uniform(k+380)};
-  V4 q=l+u.z*(h-l);
-  V2 rows=q.xz+u.x*(q.yw-q.xz);
-  return lerp(rows.x,rows.y,u.y)-.5f;
-}
+static inline float relief_val(V p) { return pt_relief_val(p); }
 static V4 relief(V p) {
   V a=__builtin_elementwise_floor(p),u=p-a;
   V du=6*u*(1-u);
@@ -32,7 +21,6 @@ static V4 relief(V p) {
   return (V4){du.x*lerp(q.y-q.x,q.w-q.z,u.y),du.y*(rows.y-rows.x),
               du.z*lerp(lerp(d.x,d.y,u.x),lerp(d.z,d.w,u.x),u.y),lerp(rows.x,rows.y,u.y)-.5f};
 }
-float pt_noise(V p) { return relief_val(p)+.5f; }
 
 #include "surface_detail.h"
 // Cache flat, rigid facet frames in world space. Keep both tangent
