@@ -97,18 +97,58 @@ pub fn empty_albedo_audit() -> AlbedoAudit {
     }
 }
 
-@inline priv fn safe_nonneg(v: f32) -> f64 { if !std.f32.is_finite(v) || v <= 0.0f32 { 0.0 } else { v.to_f64() } }
+@inline priv fn safe_nonneg(v: f32) -> f64 {
+    // IEEE-754: [0, 0x7F80_0000) covers +0.0 and all positive finite f32 values.
+    if v.to_bits() >= 0x7F80_0000u32 { 0.0 } else { v.to_f64() }
+}
 
 @inline priv fn clamp01(v: f64) -> f64 { if !(v > 0.0) { 0.0 } else if v >= 1.0 { 1.0 } else { v } }
 
-@inline priv fn pos_f32_bits(v: f32) -> u32 { if !std.f32.is_finite(v) || v <= 0.0f32 { 0u32 } else { std.f32.to_bits(v) } }
+@inline priv fn pos_f32_bits(v: f32) -> u32 {
+    let b = v.to_bits()
+    if b >= 0x7F80_0000u32 { 0u32 } else { b }
+}
 
-priv fn pct_sorted(sorted: [u32], num: u64, den: u64) -> f64 {
-    let n = sorted.len
-    if n == 0 { return 0.0 }
+@inline priv fn pct_index(n: u64, num: u64, den: u64) -> u64 {
     let idx = (n - 1).wrapping_mul(num).wrapping_add(den / 2) / den
-    let clamped = if idx < n { idx } else { n - 1 }
-    std.f32.from_bits(sorted[clamped]).to_f64()
+    if idx < n { idx } else { n - 1 }
+}
+
+/// Exact `k`-th smallest `u32` in non-empty `vals` (`k < vals.len()`) via 4-pass
+/// 8-bit MSB radix selection: strictly `O(n)`, zero heap allocation, no worst case.
+priv fn select_u32_kth(vals: [u32], k: u64) -> u32 {
+    let prefix: u32 = 0u32
+    let mask: u32 = 0u32
+    let rem = k
+    let shift: u32 = 24u32
+    for pass in 0..4u64 {
+        let hist: [u64; 256] = [0u64; 256]
+        if pass == 0 {
+            for i in 0..vals.len() {
+                hist[(vals[i] >> 24u32).to_u64()] += 1
+            }
+        } else {
+            for i in 0..vals.len() {
+                let v = vals[i]
+                if (v & mask) == prefix {
+                    hist[((v >> shift) & 0xFFu32).to_u64()] += 1
+                }
+            }
+        }
+        let chosen: u64 = 255
+        for b in 0..256u64 {
+            let c = hist[b]
+            if rem < c {
+                chosen = b
+                break
+            }
+            rem -= c
+        }
+        prefix = prefix | (chosen.to_u32() << shift)
+        mask = mask | (0xFFu32 << shift)
+        if shift >= 8u32 { shift -= 8u32 }
+    }
+    prefix
 }
 
 /// Converts a linear EXR image to RGB8 using `agx`, `srgb`, or clamped `linear` display mapping.
@@ -138,41 +178,72 @@ pub fn exr_to_rgb(exr: ExrImage, mode: ExrMode) -> RgbImage {
 /// Tone-maps a depth EXR using inverted `log2(1 + d)` stretched across `[p2, p98]` of valid hits.
 pub fn tonemap_depth(exr: ExrImage) -> (RgbImage, DepthStats) {
     let n = exr.width.to_u64().wrapping_mul(exr.height.to_u64())
-    let valid: Vec<u32> = []
+    let src = exr.rgba.view_of()
+    // Positive finite `f32` bits are order-preserving, so `0 < d < 50000` is one unsigned range.
+    let limit = std.f32.to_bits(50000.0f32) - 1u32
+    let valid: Vec<u32> = Vec.with_capacity(n)
+    let min_bits: u32 = 0x7F80_0000u32
+    let max_bits: u32 = 0u32
     for i in 0..n {
-        let d = exr.rgba[i.wrapping_mul(4)]
-        if std.f32.is_finite(d) && d > 0.0f32 && d < 50000.0f32 {
-            valid.push(pos_f32_bits(d))
+        let b = src[i.wrapping_mul(4)].to_bits()
+        if b.wrapping_sub(1u32) < limit {
+            if b < min_bits { min_bits = b }
+            if b > max_bits { max_bits = b }
+            valid.push(b)
         }
     }
-    let rgb: Vec<u8> = Vec.filled(n.wrapping_mul(3), 0u8)
-    if valid.len() == 0 {
+    let rgb_len = n.wrapping_mul(3)
+    let rgb: Vec<u8> = Vec.filled(rgb_len, 0u8)
+    let vn = valid.len()
+    if vn == 0 {
         return (RgbImage { width: exr.width, height: exr.height, rgb },
                 DepthStats { present: true, valid_pixels: 0, min: 0.0, p2: 0.0, p98: 0.0, max: 0.0 })
     }
-    valid.sort()
     let view = valid.view_of()
-    let d_min = std.f32.from_bits(view[0]).to_f64()
-    let d_max = std.f32.from_bits(view[view.len - 1]).to_f64()
-    let d_p2 = pct_sorted(view, 2, 100)
-    let d_p98 = pct_sorted(view, 98, 100)
+    let p2_bits = select_u32_kth(view, pct_index(vn, 2, 100))
+    let p98_bits = select_u32_kth(view, pct_index(vn, 98, 100))
+    let d_min = std.f32.from_bits(min_bits).to_f64()
+    let d_max = std.f32.from_bits(max_bits).to_f64()
+    let d_p2 = std.f32.from_bits(p2_bits).to_f64()
+    let d_p98 = std.f32.from_bits(p98_bits).to_f64()
     let lo = std.f64.log2(1.0 + d_p2)
     let hi = std.f64.log2(1.0 + d_p98)
     let span = hi - lo
-    for i in 0..n {
-        let d = exr.rgba[i.wrapping_mul(4)]
-        if std.f32.is_finite(d) && d > 0.0f32 && d < 50000.0f32 {
-            let ld = std.f64.log2(1.0 + d.to_f64())
-            let t = if span > 1.0e-9 { 1.0 - clamp01((ld - lo) / span) } else { 0.8 }
-            let doff = i.wrapping_mul(3)
-            // Deep slate (far) -> bright warm-white (near); miss stays pure black (0, 0, 0).
-            rgb[doff] = clamp_u8_f64(22.0 + 230.0 * t)
-            rgb[doff + 1] = clamp_u8_f64(28.0 + 219.0 * t)
-            rgb[doff + 2] = clamp_u8_f64(42.0 + 190.0 * t)
+    let dst = rgb.items.slice_mut(0, rgb_len)
+    if span > 1.0e-9 {
+        for i in 0..n {
+            let d = src[i.wrapping_mul(4)]
+            let b = d.to_bits()
+            if b.wrapping_sub(1u32) < limit {
+                let doff = i.wrapping_mul(3)
+                // Deep slate (far) -> bright warm-white (near); miss stays pure black (0, 0, 0).
+                if b <= p2_bits {
+                    dst[doff] = 252u8; dst[doff + 1] = 247u8; dst[doff + 2] = 232u8
+                } else if b >= p98_bits {
+                    dst[doff] = 22u8; dst[doff + 1] = 28u8; dst[doff + 2] = 42u8
+                } else {
+                    let ld = std.f64.log2(1.0 + d.to_f64())
+                    let t = 1.0 - clamp01((ld - lo) / span)
+                    dst[doff] = clamp_u8_f64(22.0 + 230.0 * t)
+                    dst[doff + 1] = clamp_u8_f64(28.0 + 219.0 * t)
+                    dst[doff + 2] = clamp_u8_f64(42.0 + 190.0 * t)
+                }
+            }
+        }
+    } else {
+        let fr = clamp_u8_f64(22.0 + 230.0 * 0.8)
+        let fg = clamp_u8_f64(28.0 + 219.0 * 0.8)
+        let fb = clamp_u8_f64(42.0 + 190.0 * 0.8)
+        for i in 0..n {
+            let b = src[i.wrapping_mul(4)].to_bits()
+            if b.wrapping_sub(1u32) < limit {
+                let doff = i.wrapping_mul(3)
+                dst[doff] = fr; dst[doff + 1] = fg; dst[doff + 2] = fb
+            }
         }
     }
     let stats = DepthStats {
-        present: true, valid_pixels: valid.len(),
+        present: true, valid_pixels: vn,
         min: d_min, p2: d_p2, p98: d_p98, max: d_max,
     }
     (RgbImage { width: exr.width, height: exr.height, rgb }, stats)
@@ -307,13 +378,9 @@ pub fn build_fg_mask(
 /// albedo is placeholder white `(1, 1, 1)`: `-0.5` for clear transmissive glass / mirror-sky /
 /// optical rim, `-1.0` for sky miss / non-finite, and `(-1.0, 0.0)` on AA-mixed borders.
 /// Opaque materials are validated to `[0.0, 1.0]`.
-@inline priv fn is_glass_at(roughness: Option<ExrImage>, idx: u64) -> bool {
-    if roughness is .Some(img) {
-        let r = img.rgba[idx.wrapping_mul(4)]
-        std.f32.is_finite(r) && r < 0.0f32
-    } else {
-        false
-    }
+@inline priv fn is_glass_sample(rgh: [f32], idx: u64) -> bool {
+    // IEEE-754: (0x8000_0000, 0xFF80_0000) covers strictly negative finite f32 (excludes -0.0, -Inf, NaN).
+    rgh[idx.wrapping_mul(4)].to_bits().wrapping_sub(0x8000_0001u32) < 0x7F7F_FFFFu32
 }
 
 /// Audits foreground linear albedo uniformity and directional (L/R, T/B) shading-leak skew.
@@ -327,30 +394,34 @@ pub fn audit_albedo(albedo: ExrImage, mask_is_fg: [bool], roughness: Option<ExrI
     let out = empty_albedo_audit()
     out.present = true
     if n == 0 || mask_is_fg.len < n { return out }
-    let has_rgh = if roughness is .Some(img) {
-        img.width == albedo.width && img.height == albedo.height && img.rgba.len() >= n.wrapping_mul(4)
+    let src = albedo.rgba.view_of()
+    let empty_rgh: [f32; 0] = []
+    let rgh: [f32] = if roughness is .Some(img)
+        && img.width == albedo.width && img.height == albedo.height && img.rgba.len() >= n.wrapping_mul(4) {
+        img.rgba.view_of()
     } else {
-        false
+        empty_rgh
     }
+    let has_rgh = rgh.len() > 0
     let sr = 0.0; let sg = 0.0; let sb = 0.0
     let fg: u64 = 0
     let glass_excluded: u64 = 0
     let min_x = w; let max_x: u64 = 0
     let min_y = h; let max_y: u64 = 0
-    let lumas: Vec<u32> = []
+    let lumas: Vec<u32> = Vec.with_capacity(n)
     for y in 0..h {
         let row = y.wrapping_mul(w)
         for x in 0..w {
             let idx = row.wrapping_add(x)
             if !mask_is_fg[idx] { continue }
-            if has_rgh && is_glass_at(roughness, idx) {
+            if has_rgh && is_glass_sample(rgh, idx) {
                 glass_excluded += 1
                 continue
             }
             let so = idx.wrapping_mul(4)
-            let r = safe_nonneg(albedo.rgba[so])
-            let g = safe_nonneg(albedo.rgba[so + 1])
-            let b = safe_nonneg(albedo.rgba[so + 2])
+            let r = safe_nonneg(src[so])
+            let g = safe_nonneg(src[so + 1])
+            let b = safe_nonneg(src[so + 2])
             sr += r; sg += g; sb += b
             let lum = bloodshot.luma709_f64(r, g, b)
             lumas.push(pos_f32_bits(lum.to_f32()))
@@ -367,29 +438,24 @@ pub fn audit_albedo(albedo: ExrImage, mask_is_fg: [bool], roughness: Option<ExrI
     let cx = 0.5 * (min_x + max_x).to_f64()
     let cy = 0.5 * (min_y + max_y).to_f64()
     let vr = 0.0; let vg = 0.0; let vb = 0.0
-    let ls = 0.0
-    let rs = 0.0
-    let lc: u64 = 0
-    let rc: u64 = 0
-    let ts = 0.0
-    let bs = 0.0
-    let tc: u64 = 0
-    let bc: u64 = 0
-    for y in 0..h {
+    let ls = 0.0; let rs = 0.0
+    let lc: u64 = 0; let rc: u64 = 0
+    let ts = 0.0; let bs = 0.0
+    let tc: u64 = 0; let bc: u64 = 0
+    for y in min_y..(max_y + 1) {
         let row = y.wrapping_mul(w)
         let yf = y.to_f64()
-        for x in 0..w {
+        for x in min_x..(max_x + 1) {
             let idx = row.wrapping_add(x)
             if !mask_is_fg[idx] { continue }
-            if has_rgh && is_glass_at(roughness, idx) { continue }
+            if has_rgh && is_glass_sample(rgh, idx) { continue }
             let so = idx.wrapping_mul(4)
-            let dr = safe_nonneg(albedo.rgba[so]) - mr
-            let dg = safe_nonneg(albedo.rgba[so + 1]) - mg
-            let db = safe_nonneg(albedo.rgba[so + 2]) - mb
+            let r = safe_nonneg(src[so])
+            let g = safe_nonneg(src[so + 1])
+            let b = safe_nonneg(src[so + 2])
+            let dr = r - mr; let dg = g - mg; let db = b - mb
             vr += dr * dr; vg += dg * dg; vb += db * db
-            let lum = bloodshot.luma709_f64(
-                safe_nonneg(albedo.rgba[so]), safe_nonneg(albedo.rgba[so + 1]), safe_nonneg(albedo.rgba[so + 2]),
-            )
+            let lum = bloodshot.luma709_f64(r, g, b)
             let xf = x.to_f64()
             if xf < cx { ls += lum; lc += 1 }
             else if xf > cx { rs += lum; rc += 1 }
@@ -397,11 +463,11 @@ pub fn audit_albedo(albedo: ExrImage, mask_is_fg: [bool], roughness: Option<ExrI
             else if yf > cy { bs += lum; bc += 1 }
         }
     }
-    lumas.sort()
     let lv = lumas.view_of()
-    let p10 = pct_sorted(lv, 10, 100)
-    let p50 = pct_sorted(lv, 50, 100)
-    let p90 = pct_sorted(lv, 90, 100)
+    let ln = lv.len()
+    let p10 = std.f32.from_bits(select_u32_kth(lv, pct_index(ln, 10, 100))).to_f64()
+    let p50 = std.f32.from_bits(select_u32_kth(lv, pct_index(ln, 50, 100))).to_f64()
+    let p90 = std.f32.from_bits(select_u32_kth(lv, pct_index(ln, 90, 100))).to_f64()
     let span = p90 - p10
     let left_l = if lc > 0 { ls / lc.to_f64() } else { mlum }
     let right_l = if rc > 0 { rs / rc.to_f64() } else { mlum }
