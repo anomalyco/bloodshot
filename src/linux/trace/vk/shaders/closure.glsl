@@ -376,9 +376,13 @@ vec3 eonDiffuse(vec3 rho, float rough, vec3 wi, vec3 v, float nl, float nv) {
     return (fSs + fMs) * nl;
 }
 
-// Classic Oren-Nayar diffuse for negative draw kinds (terrain, bounce cards).
-// Hapke regolith (kind == -2) is excluded and gated out by the host.
-vec3 orenNayar(Closure l, vec3 wi) {
+// Classic Oren-Nayar diffuse for negative draw kinds (terrain, bounce cards),
+// and Hapke regolith (kind == -2) with opposition surge and two-lobe HG phase.
+float hgPhase(float mu, float g) {
+    float d = 1.0 + g * g - 2.0 * g * mu;
+    return (1.0 - g * g) / (d * sqrt(d));
+}
+vec3 rock(Closure l, vec3 wi) {
     float nv = l.view.z;
     float nl = wi.z;
     float cosine = clamp(dot(wi, l.view), -1.0, 1.0);
@@ -386,7 +390,13 @@ vec3 orenNayar(Closure l, vec3 wi) {
     float a = 1.0 - 0.5 * r / (r + 0.33);
     float b = 0.45 * r / (r + 0.09);
     float rough = a + b * max(0.0, cosine - nv * nl) / max(nl, nv);
-    return l.kd * (nl / pi) * rough;
+    if (!hasRock || l.kind != -2.0) return l.kd * (nl / pi) * rough;
+    float opposition = 1.32 / (1.0 + sqrt((1.0 - cosine) / max(1e-6, 1.0 + cosine)) / 0.066);
+    float p = 0.79 * hgPhase(cosine, 0.355) + 0.21 * hgPhase(cosine, -0.32);
+    vec3 gamma = sqrt(1.0 - min(l.kd, vec3(0.76)));
+    vec3 h = (1.0 + 2.0 * nl) * (1.0 + 2.0 * nv) / ((1.0 + 2.0 * nl * gamma) * (1.0 + 2.0 * nv * gamma));
+    float dust = 1.0 + 0.44 * sq(sq(1.0 - nv)) * (1.0 - nv) * saturate(-cosine);
+    return l.kd * (dust * nl / (4.0 * pi * (nl + nv))) * (p * (1.0 + opposition) + (h - 1.0) * rough);
 }
 
 Response evaluate(Closure l, vec3 d, mat3 axes) {
@@ -407,7 +417,7 @@ Response evaluate(Closure l, vec3 d, mat3 axes) {
         float diffuse = (wi.z >= 0.0 ? 1.0 - l.through : l.through) * abs(wi.z) / pi;
         e.pdf = diffuse * pd;
         if (l.kind < 0.0) {
-            e.matte = orenNayar(l, wi);
+            e.matte = rock(l, wi);
             return e;
         }
         if (hasGloss && wi.z > 0.0 && l.ps > 0.0) {
@@ -496,7 +506,7 @@ vec3 scatter(Closure l, Net n, uint key, float z, mat3 axes) {
 // When hasPrio is true, each slot packs (prio << 24u) | obj (w->count <= 2^24 in dispatch.c).
 struct MediumStack { uint id[8]; uint n; };
 MediumStack emptyMedia() { return MediumStack(uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u), 0u); }
-uint objPrio(uint id) { return (hasPrio && cam.extBase != 0u) ? cam.tree[cam.extBase + 3u * id + 2u] : 0u; }
+uint objPrio(uint id) { return (hasPrio && cam.extBase != 0u) ? (cam.tree[cam.extBase + 3u * id + 2u] & 0xffu) : 0u; }
 bool isDielectric(Object m, uint prio) {
     return m.medium.w > 1.0 || (hasPrio && prio > 0u && m.finish.w == 0.0 && m.medium.w == 1.0 && m.media.w == 0.0);
 }

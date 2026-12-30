@@ -63,11 +63,14 @@ vec3 paneRipple(Object m,vec3 incident,vec3 normal,float a,float b) {
 }
 Hit walkPanes(Hit h,inout Ray r,float time,Net n,uint depth,float pitch,
               inout uint mask,inout vec3 weight,inout vec3 sum,inout float pdf,
-              bool exterior,float fogDist,float fogOp) {
+              bool exterior,float fogDist,float fogOp,inout vec3 eyeVol) {
     float walked=0.;
     for (uint i=0u;i<32u;i++) {
-        if (hasMist && cam.mists!=0u && exterior && (depth==0u || (depth==1u && pdf==0.)))
+        if (hasMist && cam.mists!=0u && exterior && (depth==0u || (depth==1u && pdf==0.))) {
+            vec3 before=sum;
             applyMist(r,h.t,n,i,fogDist+walked,fogOp,weight,sum);
+            if (hasMedia && depth==0u && mask==1u) eyeVol+=sum-before;
+        }
         if (h.id==none) break;
         Object m=objects[h.id];
         if (m.finish.w!=-4.) break;
@@ -148,9 +151,9 @@ bool glint(Ray ray,float time,Net n,uint depth,uint mask,float width,float pitch
     bool sky=cam.shutter.z>0.;
     vec3 cover=vec3(1);
     if (hasPane && depth==0u && sky && cam.panes!=0u && h.id!=none && objects[h.id].finish.w==-4.) {
-        vec3 unused=vec3(0);
+        vec3 unused=vec3(0),unusedVol=vec3(0);
         float pdf=0.;
-        h=walkPanes(h,ray,time,n,1u,pitch,mask,cover,unused,pdf,true,0.,0.);
+        h=walkPanes(h,ray,time,n,1u,pitch,mask,cover,unused,pdf,true,0.,0.,unusedVol);
     }
     if (hasFog && h.id!=none) return false;
     if (!paneTerminal(ray,h,sky,width+pitch*h.t,color)) return false;

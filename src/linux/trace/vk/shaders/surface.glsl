@@ -61,6 +61,7 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) 
         vec2 dz=vec2(z.b.z,z.b.w>=2. ? 0. : z.b.w);
         paint=dx+(dy-dx)*h.uv.x+(dz-dx)*h.uv.y;
     }
+    if (hasRock && m.finish.w==-1. && m.maps.x==0.) s.base*=stHit.x;
     float variance=0.,coatVar=0.,aa=0.,wetTex=0.;
     bool hasVar=false,hasCoatVar=false;
     vec3 bump=vec3(0);
@@ -94,10 +95,20 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) 
         // One anisotropic gather site bounds code size even when the
         // optimizer inlines the whole surface function.
         float wetRef=(hasDetail && (m.z.w>0. || m.x.w>0.)) ? m.y.w : 0.;
-        float refs[10]=float[](m.maps.x,m.maps.y,m.maps.z,m.pbr.x,m.pbr.y,m.pbr.z,
-                              m.scatter.w,m.aux_maps.x,m.aux_maps.y,wetRef);
-        for (int i=0;i<10;i++) {
+        float slopeRef=(hasRock && m.finish.w==-2.) ? m.lamp.y : 0.;
+        float refs[11]=float[](m.maps.x,m.maps.y,m.maps.z,m.pbr.x,m.pbr.y,m.pbr.z,
+                              m.scatter.w,m.aux_maps.x,m.aux_maps.y,wetRef,slopeRef);
+        for (int i=0;i<11;i++) {
             if (refs[i]==0.) continue;
+            vec2 ruv=(hasPom && (i==6 || i==7)) ? coatUv : uv,rdx=dx,rdy=dy;
+            float blend=1.;
+            if (hasRock && i==10) {
+                vec2 sz=m.lamp.xw;
+                ruv=(uv-m.cone.zw)/sz; rdx=dx/sz; rdy=dy/sz;
+                vec2 border=min(ruv,1.-ruv);
+                blend=smoothstep(0.,.03,min(border.x,border.y));
+                if (blend==0.) continue;
+            }
             float strength=i==1 ? m.detail.y : (inst ? m.surface.w : 1.);
             vec3 value=vec3(0);
             vec4 triDelta=vec4(0);
@@ -105,7 +116,7 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) 
                 if (i==1 || i==6) triDelta=triNormalDelta(refs[i],s.point,n,triScale,width,flipY,strength);
                 else value=triMap(refs[i],s.point,n,triScale,width,i==0 || i==4);
             } else {
-                value=footprintMap(refs[i],i==0 || i==4,(hasPom && (i==6 || i==7)) ? coatUv : uv,dx,dy);
+                value=footprintMap(refs[i],i==0 || i==4,ruv,rdx,rdy);
             }
             if (i==0) s.base*=value;
             if (i==2) { s.rough*=value.x; if (hasSkin) s.tissue=value.yz; }
@@ -115,6 +126,10 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) 
             if (i==7) s.coatRough=saturate(s.coatRough*value.x);
             if (i==8) s.ao=mix(1.,saturate(value.x),saturate(m.spec_tint.w));
             if (hasDetail && i==9) wetTex=value.x;
+            if (hasRock && i==10) {
+                vec3 slope=2.*value-1.;
+                bump=mix(bump,f[0]*slope.x+f[1]*slope.y,blend);
+            }
             if (i==1 || i==6) {
                 vec3 nb; float nlen;
                 if (hasTriplanar && useTri) { nb=triDelta.xyz; nlen=triDelta.w; }

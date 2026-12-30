@@ -119,7 +119,7 @@ vec3 printNegative(vec3 ink) {
     vec3 k=min(vec3(3.86),(.5*16.5)*(a+b)-12.47393);
     return max(vec3(0),outset*exp2(k));
 }
-struct Result { vec3 light,diff; uint id; vec4 normalZ,tintRough; float second; };
+struct Result { vec3 light,diff,vol,sky,trans; uint id; vec4 normalZ,tintRough; float second; };
 struct Path {
     Ray ray;
     uint mask,inside;
@@ -137,7 +137,7 @@ bool autoClearShadow() {
 
 Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
     Net n=n0;
-    Result result=Result(vec3(0),vec3(0),none,vec4(0,0,0,60000),vec4(1,1,1,-1),0.);
+    Result result=Result(vec3(0),vec3(0),vec3(0),vec3(0),vec3(0),none,vec4(0,0,0,60000),vec4(1,1,1,-1),0.);
     bool split=cam.quality.z>0.;
     vec3 diffPart=vec3(0),sumAfter0=vec3(0);
     float baseSpread=2.*lens.slope/float(cam.size.y);
@@ -172,15 +172,20 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
                 p.weight*=airAttenuation(r.o,r.d,hit.t,hash32(n.seed+n.index*53u+key));
             if (hasPane && cam.panes!=0u) {
                 hit=walkPanes(hit,r,time,n,depth,p.spread,p.mask,p.weight,result.light,pdf,
-                              p.inside==none,depth==0u ? 0. : walked,opacity);
+                              p.inside==none,depth==0u ? 0. : walked,opacity,result.vol);
             } else if (hasMist && cam.mists!=0u && p.inside==none && (depth==0u || (depth==1u && pdf==0.))) {
+                vec3 before=result.light;
                 applyMist(r,hit.t,n,0u,depth==0u ? 0. : walked,opacity,p.weight,result.light);
+                if (hasMedia && depth==0u && p.mask==1u) result.vol+=result.light-before;
             }
             if (hasPane && depth==0u && p.mask==4u) { result.id=paneImage; p.lastGloss=vec3(1); }
             if (hasGlass && p.mask!=1u) guideChain=false;
+            if (hasMedia && depth==0u && p.mask==1u) result.trans=p.weight;
             if (hit.id==none) {
                 uint back=depth==0u && cam.backdrop!=none ? pixel : none;
-                result.light+=p.weight*escaped(r.d,pdf,back,terminal);
+                vec3 esc=p.weight*escaped(r.d,pdf,back,terminal);
+                result.light+=esc;
+                if (hasMedia && depth==0u && p.mask==1u) result.sky=esc;
                 break;
             }
             if (hasGlass && guideChain) apparent+=hit.t/(p.inside!=none ? objects[p.inside].medium.w : 1.);
@@ -191,8 +196,9 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
             Object m=objects[hit.id];
             if (hasHoldout && depth==0u && p.mask==1u && isHoldout(m)) {
                 vec3 bg=cam.backdrop!=none ? aux[pixel].xyz : vec3(0);
+                if (hasPrint && m.lamp.x>0.) bg*=1.-m.lamp.x;
+                if (hasMedia) result.sky=p.weight*bg;
                 if (hasPrint && m.lamp.x>0.) {
-                    bg*=1.-m.lamp.x;
                     vec3 ink=m.cone.xyz;
                     if (hasMaps && m.maps.x>0.) {
                         Surface hs=surfaceAt(hit,r,width+p.spread*hit.t,lens.axes,true,false);
@@ -203,11 +209,18 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
                 result.light+=p.weight*bg;
                 break;
             }
-            if (hasFog && !terminal && fogPath && p.inside==none) {
+            if (hasFog && (depth==0u || (!terminal && fogPath)) && p.inside==none) {
                 vec4 haze=fog(r,hit.t,walked,opacity);
-                result.light+=p.weight*haze.xyz*haze.w;
-                p.weight*=1.-haze.w;
-                opacity+=haze.w*(1.-opacity);
+                if (haze.w>0.) {
+                    vec3 add=p.weight*(haze.w*haze.xyz);
+                    result.light+=add;
+                    p.weight*=1.-haze.w;
+                    opacity=min(cam.fog1.w,opacity+(1.-opacity)*haze.w);
+                    if (hasMedia && depth==0u && p.mask==1u) {
+                        result.vol+=add;
+                        result.trans*=1.-haze.w;
+                    }
+                }
                 walked+=hit.t;
             }
             if (hasGlass && p.inside!=none) {

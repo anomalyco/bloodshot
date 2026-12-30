@@ -11,8 +11,8 @@
 #endif
 
 static bool mat_ext_unsupported(const BsMatExt *ext,bool visible) {
-  // World-space triplanar_scale, specular_aa, and dielectric_priority run on Vulkan.
-  return ext && (ext->present_bits || ext->matte_group ||
+  // World-space triplanar_scale, specular_aa, dielectric_priority, and matte_group run on Vulkan.
+  return ext && (ext->present_bits ||
                  (ext->weather_flags&~(uint32_t)BS_WEATHER_TRIPLANAR) ||
                  (visible && ext->medium_id) ||
                  ext->weave_warp || ext->weft_finish || ext->weft_anisotropy!=0.f ||
@@ -20,17 +20,28 @@ static bool mat_ext_unsupported(const BsMatExt *ext,bool visible) {
 }
 static bool world_has_mat_ext(const World *w,unsigned bits) {
   bool want_map=(bits&MapsOn) && (bits&(TriOn|SpecAaOn));
-  bool want_prio=(bits&PrioOn)!=0u;
-  if (!want_map && !want_prio) return false;
+  bool want_prio=(bits&PrioOn)!=0u,want_matte=(bits&MatteOn)!=0u;
+  if (!want_map && !want_prio && !want_matte) return false;
   for (unsigned j=0;j<w->count;j++) {
     const Object *o=w->objects+j;
     const BsMatExt *ext=o->m.finish.w==0.f ? o->ext : NULL;
     if (!ext) continue;
     if (want_prio && ext->dielectric_priority>0u) return true;
+    if (want_matte && ext->matte_group>0u) return true;
     if (want_map && (((ext->weather_flags&BS_WEATHER_TRIPLANAR) && ext->triplanar_scale>0.f) ||
                      ext->specular_aa>0.f)) return true;
   }
   return false;
+}
+static size_t pixel_planes(const Exposure *e) {
+  return (e->world->c[BS_CAM_DENOISE_PASSES]>0.f ? 2u : 1u)+((e->media || e->matte) ? 1u : 0u);
+}
+static bool same_v3(V a,V b) { return a.x==b.x && a.y==b.y && a.z==b.z; }
+static bool static_regolith(const Object *o) {
+  // Scene3D.regolith always writes close_origin.w == 1 even when open == close.
+  return o->m.finish.w==BS_DRAW_REGOLITH && o->m.close_origin.w==1.f &&
+         same_v3(o->open.b.x,o->close.b.x) && same_v3(o->open.b.y,o->close.b.y) &&
+         same_v3(o->open.b.z,o->close.b.z) && same_v3(o->open.o,o->close.o);
 }
 
 // Reject before looking up a device or touching the exposure. Every extra
@@ -46,8 +57,6 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
       w->air0.y>0.f || w->air0.z>0.f || w->air1.x>0.f || w->air1.y>0.f)
     return "Vulkan does not support extended Fog or Air3D fields";
   if (e->groups) return "Vulkan does not support light-group AOVs";
-  if (e->matte) return "Vulkan does not support matte AOV";
-  if (e->media) return "Vulkan does not support eye-media AOVs";
   if (w->bank->grooms) return "Vulkan does not support grooms";
   if (w->bank->deform) return "Vulkan does not support motion blur";
   if (c[BS_CAM_DI_CANDIDATES]) return "Vulkan does not support reservoir reuse";
@@ -56,6 +65,8 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   if (w->fire) return "Vulkan does not support plumes";
   if (w->stellar) return "Vulkan does not support stars";
   unsigned key=0;
+  if (e->matte) key|=MatteOn;
+  if (e->media) key|=MediaOn;
   if (c[BS_CAM_AIR_SIGMA_A] || c[BS_CAM_AIR_SIGMA_S]) key|=AirOn;
   if (w->fog0.x) key|=FogOn;
   if (w->mists) key|=MistOn;
@@ -68,7 +79,7 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
     const Object *o=w->objects+j;
     const Material *m=&o->m;
     if (mat_ext_unsupported(o->ext,o->mask!=0u)) return "Vulkan does not support MatExt";
-    if (o->moves || o->canopy) return "Vulkan does not support moving instances";
+    if (o->canopy || (o->moves && !static_regolith(o))) return "Vulkan does not support moving instances";
     switch ((int)m->finish.w) {
       case BS_DRAW_FOG: case BS_DRAW_MIST: case BS_DRAW_CONTACT_SHADOWS: continue;
       case BS_DRAW_DIRECTIONAL: key|=SunOn; continue;
@@ -78,7 +89,8 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
         continue;
       case BS_DRAW_PANE: key|=PaneOn; if (m->maps.z) key|=MapsOn; continue;
       case BS_DRAW_OPTICAL_SHELL: key|=PaneOn|GlassOn; break;
-      case BS_DRAW_TERRAIN: case BS_DRAW_REGOLITH: return "Vulkan does not support terrain or regolith";
+      case BS_DRAW_TERRAIN: key|=RockOn; break;
+      case BS_DRAW_REGOLITH: key|=RockOn; if (m->lamp.y) key|=MapsOn; break;
       case BS_DRAW_BOUNCE_CARD: case BS_DRAW_INSTANCE: break;
       default: return "Vulkan does not support this Scene3D draw kind";
     }
@@ -110,7 +122,8 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   // The transport comparison mode asks for a single unspecialized path.
   // Keep shadow behavior, fog, and dispersion tied to the scene (DispersionOn
   // disables autoClearShadow), even on this variant.
-  if (e->control&Generic) key|=MapsOn|GlossOn|GlassOn|CoatOn|SunOn|AlphaOn|Painted|HoldoutOn|TriOn|SpecAaOn|FuzzOn|PomOn|PrintOn|CamMotionOn|ScatterOn|MistOn|PrioOn|AirOn|SkinOn|PaneOn|DetailOn;
+  // Keep MatteOn/MediaOn tied to e->matte/e->media so the optional AOV plane is always allocated.
+  if (e->control&Generic) key|=MapsOn|GlossOn|GlassOn|CoatOn|SunOn|AlphaOn|Painted|HoldoutOn|TriOn|SpecAaOn|FuzzOn|PomOn|PrintOn|CamMotionOn|ScatterOn|MistOn|PrioOn|AirOn|SkinOn|PaneOn|DetailOn|RockOn;
   *bits=key;
   return NULL;
 }
@@ -123,7 +136,7 @@ static const char *capacity(const Vulkan *v,const Exposure *e,unsigned bits) {
     return "Vulkan scene exceeds instance limit";
   size_t limit=v->properties.limits.maxStorageBufferRange;
   if (v->maxAllocation<limit) limit=v->maxAllocation;
-  size_t planes=w->c[BS_CAM_DENOISE_PASSES]>0.f ? 2 : 1;
+  size_t planes=pixel_planes(e);
   if ((size_t)e->width*e->height>limit/(planes*sizeof(Pixel))) return "Vulkan frame exceeds storage buffer range";
   if (w->count>limit/sizeof(DrawPacket) || w->bank->ni>limit/4 || w->bank->packed_nv>limit/4)
     return "Vulkan scene exceeds storage buffer range";
@@ -171,7 +184,7 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
   }
   // Keep cam.tree[] non-empty for std430 runtime-array binding and keep
   // DrawPacket staging 16-byte aligned (bs_light_tree_buffer_size is 64B-aligned).
-  // When active, append per-draw (triplanar_scale, specular_aa, dielectric_priority)
+  // When active, append per-draw (triplanar_scale, specular_aa, prio|(matte_group<<8))
   // triples after tail so ext_base = tail/4 is nonzero with no extra binding
   // (DrawPacket.mask already carries raw Span.count flags on Vulkan).
   size_t tail=lt ? lt : 16;
@@ -201,7 +214,7 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
       const BsMatExt *ext=o->m.finish.w==0.f ? o->ext : NULL;
       float tri=(ext && (ext->weather_flags&BS_WEATHER_TRIPLANAR)) ? ext->triplanar_scale : 0.f;
       float aa=ext ? ext->specular_aa : 0.f;
-      uint32_t prio=ext ? (ext->dielectric_priority&0xffu) : 0u;
+      uint32_t prio=ext ? ((ext->dielectric_priority&0xffu)|((ext->matte_group&3u)<<8u)) : 0u;
       char *slot=dst+(size_t)j*12u;
       memcpy(slot,&tri,4);
       memcpy(slot+4,&aa,4);
@@ -229,8 +242,8 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
   bs_vk_barrier(v,BS_TRANSFER,VK_ACCESS_TRANSFER_WRITE_BIT,BS_COMPUTE,VK_ACCESS_SHADER_READ_BIT);
   BS_CHECK(bs_vk_buffer(v,&v->aux,(e->backdrop ? count : 1)*sizeof(V4),BS_STORAGE,true));
   if (e->backdrop) memcpy(v->aux.host,e->backdrop,count*sizeof(V4));
-  // Keep Pixel at 96 bytes: store the optional glossy lobe plane after the diffuse frame.
-  size_t planes=w->c[BS_CAM_DENOISE_PASSES]>0.f ? 2 : 1;
+  // Keep Pixel at 96 bytes: optional glossy lobe plane, then optional eye-media/matte plane.
+  size_t planes=pixel_planes(e);
   BS_CHECK(bs_vk_buffer(v,&v->pixels,count*planes*sizeof(Pixel),BS_STORAGE|VK_BUFFER_USAGE_TRANSFER_SRC_BIT,false));
   BS_CHECK(bs_vk_buffer(v,&v->read,read_bytes,VK_BUFFER_USAGE_TRANSFER_DST_BIT,true));
   bs_vk_bind(v);
@@ -241,13 +254,14 @@ static const char *expose(Vulkan *v,VkDenoise *dn,Exposure *e,uint64_t owner,uns
   const float *c=e->world->c;
   size_t n=(size_t)e->width*e->height;
   bool split=c[BS_CAM_DENOISE_PASSES]>0.f;
-  size_t planes=split ? 2 : 1;
+  bool media=e->media!=NULL,matte=e->matte!=NULL,aov_plane=media || matte;
+  size_t media_plane=split ? 2 : 1,planes=media_plane+(aov_plane ? 1 : 0);
   size_t raw_bytes=n*planes*sizeof(Pixel),plane_bytes=n*sizeof(V4);
   unsigned samples=c[BS_CAM_SPP],depth=c[BS_CAM_BOUNCES];
   unsigned denoise_passes=split ? (unsigned)c[BS_CAM_DENOISE_PASSES] : 0u;
   const char *aov_dir=getenv("BLOODSHOT_AOV_DIR");
   bool has_aov=aov_dir && aov_dir[0]!='\0';
-  bool keep_raw=has_aov || e->world->reveal;
+  bool keep_raw=has_aov || e->world->reveal || aov_plane;
   VkPipeline p=NULL;
   BS_CHECK(bs_vk_pipeline(v,bits,&p));
   bool gpu_denoise=split && vk_denoise_eligible(v,e,samples);
@@ -329,7 +343,13 @@ static const char *expose(Vulkan *v,VkDenoise *dn,Exposure *e,uint64_t owner,uns
       } else e->output[i]=r->total;
       if (e->guide) e->guide[i]=(Guide){.normal=r->normal_z.xyz,.tint=r->tint_rough.xyz,
         .z=r->normal_z.w,.rough=r->tint_rough.w,.id=r->id,.second=r->second};
+      if (aov_plane) {
+        const Pixel *mp=pixels+media_plane*n+i;
+        if (media) e->media[i]=(PtMedia){mp->total.xyz,mp->normal_z.xyz,mp->tint_rough.xyz};
+        if (matte) e->matte[i]=mp->worst.xyz;
+      }
     }
+    if (matte) e->has_matte=true;
     if (defer_out) {
       e->denoised_out=(const V4 *)dn->out_read.host;
       readback_bytes+=plane_bytes;
