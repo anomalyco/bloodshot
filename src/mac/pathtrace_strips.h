@@ -96,7 +96,7 @@ static BsStripGrid trace_strip_dims(id<MTLDevice> dev, const BsTrace *frame, boo
     const uint64_t hwBudget = (!volume && !g.adaptWave) ? (512u << 20) : (128u << 20);
     g.budget = g.hardwareRT ? hwBudget : (frame->deforming ? 256u << 10 : 2u << 20);
     if (!g.hardwareRT && (c[BS_CAM_AIR_BOX_ENABLED]>0 || frame->plume)) g.budget=MIN(g.budget,512u<<10);
-    // Multi-wave adaptive on hardware RT bounds wave-0 row slices and 4-sample
+    // Multi-wave adaptive on hardware RT bounds wave-0 row/column slices and 4-sample
     // tail sub-batches per CB, so keep the full 128M tile budget (<= AdaptMaxPixels)
     // to preserve GPU occupancy on compacted tail waves and full 3x3 error windows.
     if (frame->groomIndices && !(g.hardwareRT && adaptMulti))
@@ -410,14 +410,10 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
                                        (waveEnd[0] >= 16u ? 32u : 0u);
             const NSUInteger width = (tw * 4u + 31u) & ~(NSUInteger)31u;
             const uint64_t bounces = MAX(1u, (uint32_t)c[BS_CAM_BOUNCES]);
-            const uint64_t w0Rays = (uint64_t)tn * (waveEnd[0] - waveStart[0]) * bounces;
+            const uint64_t w0PxRays = (uint64_t)(waveEnd[0] - waveStart[0]) * bounces;
             const bool splitWaves = numWaves > 1u && (uint64_t)tn * (uint32_t)c[BS_CAM_SPP] * bounces > adaptCbCap;
-            NSUInteger sliceRows = th;
-            if (splitWaves && w0Rays > adaptCbCap && th > 1u) {
-                const uint64_t slices = (w0Rays + adaptCbCap - 1u) / adaptCbCap;
-                sliceRows = (NSUInteger)MAX(1ull, ((uint64_t)th + slices - 1u) / slices);
-                if (sliceRows >= 2u && sliceRows < th) sliceRows = (sliceRows + 1u) & ~(NSUInteger)1u;
-            }
+            uint32_t sliceCols = (uint32_t)tw, sliceRows = (uint32_t)th;
+            bs_adapt_w0_slice((uint32_t)tw, (uint32_t)th, w0PxRays, adaptCbCap, splitWaves, &sliceCols, &sliceRows);
             if (splitWaves) didSplitAdapt = true;
             for (uint32_t k = 0; k < numWaves; ++k) {
                 const bool isFirst = (k == 0u), isFinal = (k + 1u == numWaves);
@@ -442,26 +438,34 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
                 } else if (!isFirst) {
                     [ce setComputePipelineState:pipeline];
                 }
-                if (isFirst && sliceRows < th) {
-                    // Wave 0 has no cross-pixel reads: slice rows across command buffers
-                    // into the same tile scratch so adapt_step sees the exact full tile.
+                if (isFirst && (sliceRows < th || sliceCols < tw)) {
+                    // Wave 0 has no cross-pixel reads: slice rows (and columns when a single
+                    // row exceeds adaptCbCap) across command buffers into the same tile
+                    // scratch so adapt_step sees the exact full tile.
                     for (NSUInteger sy = 0; sy < th; sy += sliceRows) {
                         const NSUInteger sh = MIN(sliceRows, th - sy);
-                        if (sy > 0u) {
-                            [ce endEncoding];
-                            if (!(cb = adapt_roll_cb(cb, &prevSubCb, syncStrips, &pacer.maxCbMs, err, cap))) goto fail;
-                            ce = open_trace_encoder(cb, what, pipeline, program, tree, frame, &traceExtra, dst, backdrop,
-                                                    false, false, simd_make_uint2(x, y + (uint32_t)sy), origin, full, err, cap);
-                            if (!ce) goto fail;
-                            bind_adapt_buffers(ce, slot, sy * tw);
+                        for (NSUInteger sx = 0; sx < tw; sx += sliceCols) {
+                            const NSUInteger sw = MIN(sliceCols, tw - sx);
+                            if (sy > 0u || sx > 0u) {
+                                [ce endEncoding];
+                                if (!(cb = adapt_roll_cb(cb, &prevSubCb, syncStrips, &pacer.maxCbMs, err, cap))) goto fail;
+                                ce = open_trace_encoder(cb, what, pipeline, program, tree, frame, &traceExtra, dst, backdrop,
+                                                        false, false, simd_make_uint2(x + (uint32_t)sx, y + (uint32_t)sy),
+                                                        origin, full, err, cap);
+                                if (!ce) goto fail;
+                                bind_adapt_buffers(ce, slot, sy * tw + sx);
+                            }
+                            ap.tileW = (uint32_t)sw;
+                            ap.tileH = (uint32_t)sh;
+                            [ce setBytes:&ap length:sizeof(ap) atIndex:28];
+                            const NSUInteger sWidth = (sw * 4u + 31u) & ~(NSUInteger)31u;
+                            [ce dispatchThreads:MTLSizeMake(sWidth, sh, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
                         }
-                        ap.tileH = (uint32_t)sh;
-                        [ce setBytes:&ap length:sizeof(ap) atIndex:28];
-                        [ce dispatchThreads:MTLSizeMake(width, sh, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
                     }
                     simd_uint2 tg[3] = { simd_make_uint2(x, y), origin, full };
                     [ce setBytes:tg length:sizeof(tg) atIndex:8];
                     bind_adapt_buffers(ce, slot, 0u);
+                    ap.tileW = (uint32_t)tw;
                     ap.tileH = (uint32_t)th;
                     [ce setBytes:&ap length:sizeof(ap) atIndex:28];
                 } else if (isFirst) {

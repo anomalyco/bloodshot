@@ -343,3 +343,25 @@ static inline bool bs_strip_pacer_requeue_split(BsStripPacer *p, BsStripRect r) 
     p->throttled = true;
     return true;
 }
+
+// Choose wave-0 (sliceCols, sliceRows) so each command buffer stays within
+// cbCap ray segments. Column slicing only engages when a single row exceeds
+// cbCap (sliceRows == 1), keeping every slice contiguous in the tile's
+// row-major adaptive scratch buffers at offset sy * tw + sx.
+static inline void bs_adapt_w0_slice(uint32_t tw, uint32_t th, uint64_t pxRays,
+                                     uint64_t cbCap, bool splitWaves,
+                                     uint32_t *outCols, uint32_t *outRows) {
+    uint32_t cols = tw, rows = th;
+    const uint64_t maxPx = cbCap / MAX(1ull, pxRays);
+    if (splitWaves && (uint64_t)tw * (uint64_t)th > maxPx) {
+        if (maxPx >= (uint64_t)tw) {
+            rows = (uint32_t)(maxPx / MAX(1u, tw));
+            if (rows >= 2u) rows &= ~1u;
+        } else {
+            rows = 1u;
+            cols = maxPx >= 8ull ? (uint32_t)(maxPx & ~7ull) : (uint32_t)MAX(1ull, maxPx);
+        }
+    }
+    *outCols = cols;
+    *outRows = rows;
+}
