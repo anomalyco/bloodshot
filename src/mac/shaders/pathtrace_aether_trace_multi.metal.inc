@@ -1,7 +1,8 @@
 // Evaluate one active plume's extinction (sigma_t) and total volumetric source
 // (emission + sigma_t * in-scattered radiance) at world point wp, accumulating
 // into the shared RTE step for overlapping multi-plume intervals.
-inline void ae_eval_plume_sample(device const MapBank &bank, device const PlumeGpuDesc &pd, uint idx,
+inline void ae_eval_plume_sample(device const Object *objects, device const MapBank &bank, uint nLights,
+                                 device const PlumeGpuDesc &pd, uint idx,
                                  float3 wp, float3 rd, float time, float keep, float T, float cell2,
                                  float fp, bool primary, AeLut lut, constant float4 *excl, uint exclCount,
                                  thread uint &rng, thread float &sigmaSum, thread float3 &srcSum,
@@ -76,13 +77,13 @@ inline void ae_eval_plume_sample(device const MapBank &bank, device const PlumeG
     if (cv.a > 1e-4f && (mode == 3 || mode == 4)) {
         ThermalGrid maj = bank.plumeTex[base + 3u];
         AeLightUni lu = ae_light_from_desc(pd);
-        l0 = w0 * ae_nee_box(map, maj, boxC, boxE, lu, phase, wp, rd, time, 0.f, rng, staticVol,
+        l0 = w0 * ae_nee_box(objects, bank, nLights, map, maj, boxC, boxE, lu, phase, wp, rd, time, 0.f, rng, staticVol,
                              pd.extent.w, excl, exclCount, pd.ext.look1.w);
         if (mode == 4 && (tflags & kPlumeFlagSootDir) != 0u) {
             l0 += ae_hybrid_residual(soot, bank.plumeTex[base + 2u], uvp, rd) * emScale;
         } else if (mode == 3) {
             float3 thru = w0, sd = ae_phase_sample_p(rd, phase, 0.f, rng);
-            ae_walk_box(map, maj, boxC, boxE, lu, phase, w0, ray(wp, sd, 0.f, INFINITY),
+            ae_walk_box(objects, bank, nLights, map, maj, boxC, boxE, lu, phase, w0, ray(wp, sd, 0.f, INFINITY),
                         INFINITY, time, rng, 1, staticVol, thru, l0, pd.extent.w, excl, exclCount, pd.ext.look1.w);
         }
     } else if (cv.a > 1e-4f && (tflags & kPlumeFlagSootDir) != 0u) {
@@ -335,7 +336,7 @@ void thermal_segment_multi(World scene, device const Object *objects, device con
             if (keep > 0.0f) {
                 for (uint bits = active; bits; bits &= bits - 1u) {
                     uint i = ctz(bits);
-                    ae_eval_plume_sample(bank, tbl->slot[i], i, wp, r.direction, time, keep, T,
+                    ae_eval_plume_sample(objects, bank, uint(cam.limits.y), tbl->slot[i], i, wp, r.direction, time, keep, T,
                                          cellSize[i], max(ds, tm * pitch), volHit != nullptr, lut,
                                          au.excl, exclCount, rng, sigmaSum, srcSum, nAcc, sceneLight);
                 }

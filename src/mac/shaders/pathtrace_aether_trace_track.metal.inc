@@ -95,50 +95,103 @@ inline float ae_ratio_tr(ThermalGrid map, ThermalGrid maj, constant Camera &cam,
                            feather, excl, exclCount, shadowDens);
 }
 
-// Next-Event Estimation at a volume scatter vertex (directional sun + sky + top-2 point lights).
-inline float3 ae_nee_box(ThermalGrid map, ThermalGrid maj, float3 boxC, float3 boxE, AeLightUni au,
+float3 emitted(device const Object &,float3,float3,device const MapBank &,float);
+float3 cone_direction(float3,float,float2);
+float cap_area(float,float);
+float3 stellar_flux(device const Object &,float3,float3);
+
+// One unbiased conditional irradiance sample (scaled by lamp.x scatter gain,
+// before phase and visibility) from a scene lamp in objects[0..cam.limits.y).
+inline bool ae_sample_lamp(device const Object &light, device const MapBank &bank,
+                           float3 p, thread uint &rng,
+                           thread float3 &E, thread float3 &d, thread float &dist, thread uint &ignore) {
+    if (light.lamp.x <= 0.0f) return false;
+    ignore = 0u;
+    float2 u = float2(ae_u01(rng), ae_u01(rng));
+    if (light.finish.w == 6) {
+        d = cone_direction(-light.z.xyz, 1.0f - light.cone.x, u);
+        E = light.emit.rgb * (2.0f / (1.0f + light.cone.x));
+        dist = INFINITY;
+    } else if (light.finish.w == 4) {
+        float3 v = light.origin.xyz - p;
+        float d2 = dot(v, v), r2 = light.x.x * light.x.x;
+        if (d2 <= r2) return false;
+        float area = cap_area(r2, d2);
+        d = cone_direction(normalize(v), area / (2.0f * pi), u);
+        float z = dot(d, v);
+        dist = z - sqrt(max(0.0f, z * z - d2 + r2));
+        E = area * stellar_flux(light, normalize(d * dist - v), d);
+    } else {
+        float3 x = light.origin.xyz;
+        if (light.finish.w != 8) x += light.x.xyz * (u.x - 0.5f) + light.y.xyz * (u.y - 0.5f);
+        float3 v = x - p;
+        float d2 = dot(v, v);
+        if (d2 <= 0.0f) return false;
+        dist = sqrt(d2); d = v / dist;
+        if (light.finish.w == 8) {
+            E = point_flux(light, -d, d2, bank);
+            ignore = uint(light.cone.w);
+        } else {
+            E = emitted(light, x, -d, bank, 0.0f) * (abs(dot(d, light.z.xyz)) * light.nx.w / d2);
+            ignore = lamp_ignore(light);
+        }
+    }
+    E *= light.lamp.x;
+    return peak(E) > 0.0f;
+}
+
+// Next-Event Estimation at a volume scatter vertex over the scene's active lamp
+// buffer (objects[0..nLights)) plus one unbiased uniform-sphere sky/ground sample.
+// Evaluates every lamp directly up to 8 lights (zero selection variance, matching
+// ae_reference_nee); above 8 lights, draws 4 stratified samples from the frame's
+// power CDF (nz.w / ny.w) so per-bounce ratio-tracking cost stays bounded.
+inline float3 ae_nee_box(device const Object *obj, device const MapBank &bank, uint nLights,
+                         ThermalGrid map, ThermalGrid maj, float3 boxC, float3 boxE, AeLightUni au,
                          AePhase phase, float3 p, float3 rd, float time, float relax, thread uint &rng, bool staticVol,
                          float feather = 0.0f, constant float4 *excl = nullptr, uint exclCount = 0u,
                          float shadowDens = 1.0f) {
     float3 sum = float3(0.0f);
-    if (au.sunDir.w > 0.5f) {
-        float3 sd = au.sunDir.xyz;
-        float ph = ae_phase_eval_p(dot(rd, sd), phase, relax);
-        if (ph > 1e-6f) {
-            float tr = ae_ratio_tr_box(map, maj, boxC, boxE, p, sd, INFINITY, time, rng, staticVol, feather, excl, exclCount, shadowDens);
-            sum += au.sunRad.rgb * (ph * tr);
+    if (runtime_features ? nLights > 0u : has_lights) {
+        constexpr uint kDirectMax = 8u;
+        constexpr uint kCdfPicks = 4u;
+        bool all = nLights <= kDirectMax;
+        uint count = all ? nLights : kCdfPicks;
+        for (uint s = 0u; s < count; ++s) {
+            uint j = s;
+            float invP = 1.0f;
+            if (!all) {
+                float pick = (float(s) + ae_u01(rng)) * (1.0f / float(kCdfPicks));
+                uint lo = 0u, hi = nLights - 1u;
+                while (lo < hi) {
+                    uint mid = (lo + hi) >> 1u;
+                    if (pick >= obj[mid].nz.w) lo = mid + 1u;
+                    else hi = mid;
+                }
+                j = lo;
+                float pSel = obj[j].ny.w;
+                if (pSel <= 0.0f) continue;
+                invP = 1.0f / (float(kCdfPicks) * pSel);
+            }
+            float3 E, d; float dist; uint ignore;
+            if (!ae_sample_lamp(obj[j], bank, p, rng, E, d, dist, ignore)) continue;
+            float ph = ae_phase_eval_p(dot(rd, d), phase, relax);
+            if (ph <= 1e-6f) continue;
+            float tr = ae_ratio_tr_box(map, maj, boxC, boxE, p, d, dist, time, rng, staticVol,
+                                       feather, excl, exclCount, shadowDens);
+            sum += E * (ph * tr * invP);
         }
     }
-    if (au.pt0Pos.w > 0.0f) {
-        float3 dl = au.pt0Pos.xyz - p;
-        float d2 = dot(dl, dl);
-        float invD = rsqrt(max(d2, 1e-6f));
-        float3 ld = dl * invD;
-        float dist = max(d2, 1e-6f) * invD;
-        float tr = ae_ratio_tr_box(map, maj, boxC, boxE, p, ld, dist, time, rng, staticVol, feather, excl, exclCount, shadowDens);
-        sum += au.pt0Flux.rgb * (min(ae_phase_eval_p(dot(rd, ld), phase, relax), 2.5f) * tr / (d2 + max(au.pt0Pos.w, 0.25f)));
+    // Single unbiased uniform-sphere sky + ground sample (exact 1/(4*pi) pdf, zero pole bias).
+    if (peak(au.skyRad.rgb) > 0.0f || peak(au.gndRad.rgb) > 0.0f) {
+        float3 ambD = ae_scatter_dir(float3(0, 1, 0), 2.0f * ae_u01(rng) - 1.0f, 2.0f * pi * ae_u01(rng));
+        float3 ambC = (ambD.y >= 0.0f) ? au.skyRad.rgb : au.gndRad.rgb;
+        if (peak(ambC) > 0.0f) {
+            float trA = ae_ratio_tr_box(map, maj, boxC, boxE, p, ambD, INFINITY, time, rng, staticVol,
+                                        feather, excl, exclCount, shadowDens);
+            sum += ambC * (ae_phase_eval_p(dot(rd, ambD), phase, relax) * trA * 4.0f * pi);
+        }
     }
-    if (au.pt1Pos.w > 0.0f) {
-        float3 dl = au.pt1Pos.xyz - p;
-        float d2 = dot(dl, dl);
-        float invD = rsqrt(max(d2, 1e-6f));
-        float3 ld = dl * invD;
-        float dist = max(d2, 1e-6f) * invD;
-        float tr = ae_ratio_tr_box(map, maj, boxC, boxE, p, ld, dist, time, rng, staticVol, feather, excl, exclCount, shadowDens);
-        sum += au.pt1Flux.rgb * (min(ae_phase_eval_p(dot(rd, ld), phase, relax), 2.5f) * tr / (d2 + max(au.pt1Pos.w, 0.25f)));
-    }
-    // Single unbiased phase-weighted / uniform-sphere sky + ground sample (exact 1/(4*pi) pdf, zero pole bias!)
-    float3 ambD = ae_scatter_dir(float3(0, 1, 0), 2.0f * ae_u01(rng) - 1.0f, 2.0f * pi * ae_u01(rng));
-    float trA = ae_ratio_tr_box(map, maj, boxC, boxE, p, ambD, INFINITY, time, rng, staticVol, feather, excl, exclCount, shadowDens);
-    float3 ambC = (ambD.y >= 0.0f) ? au.skyRad.rgb : au.gndRad.rgb;
-    sum += ambC * (ae_phase_eval_p(dot(rd, ambD), phase, relax) * trA * 4.0f * pi);
     return sum;
-}
-inline float3 ae_nee(ThermalGrid map, ThermalGrid maj, constant Camera &cam, constant AetherUni &au,
-                     AePhase phase, float3 p, float3 rd, float time, float relax, thread uint &rng, bool staticVol) {
-    float feather = cam.aerosol.w > 0.f ? cam.extent.w : 0.f;
-    return ae_nee_box(map, maj, cam.aerosol.xyz, cam.extent.xyz, ae_light_from_uni(au),
-                      phase, p, rd, time, relax, rng, staticVol, feather, au.excl, min(uint(au.gndRad.w), 16u), au.ext.look1.w);
 }
 
 // Delta tracking through the 8^3 super-voxel majorant grid; returns true if real scatter occurred at tHit.
@@ -471,7 +524,8 @@ inline float3 ae36_guide(ThermalGrid map, float3 u, float3 du, float3 h, float t
 
 // Pure R3 starts with free flight at the eye. On a shared chord the
 // first scatter is a quadrature node; continue that path at bounce one.
-inline void ae_walk_box(ThermalGrid map, ThermalGrid maj, float3 boxC, float3 boxE, AeLightUni au,
+inline void ae_walk_box(device const Object *obj, device const MapBank &bank, uint nLights,
+                        ThermalGrid map, ThermalGrid maj, float3 boxC, float3 boxE, AeLightUni au,
                         AePhase phase, float3 w0, ray r, float end, float time, thread uint &rng, int first,
                         bool staticVol, thread float3 &power, thread float3 &radiance,
                         float feather = 0.0f, constant float4 *excl = nullptr, uint exclCount = 0u,
@@ -497,7 +551,7 @@ inline void ae_walk_box(ThermalGrid map, ThermalGrid maj, float3 boxC, float3 bo
         }
         // Relax the phase anisotropy after four scatters.
         float relax = clamp(float(max(b - 3, 0)) / 6.0f, 0.0f, 0.85f);
-        float3 nee = ae_nee_box(map, maj, boxC, boxE, au, phase, xp, rd, time, relax, rng, staticVol,
+        float3 nee = ae_nee_box(obj, bank, nLights, map, maj, boxC, boxE, au, phase, xp, rd, time, relax, rng, staticVol,
                                 feather, excl, exclCount, shadowDens);
         radiance += thru * w0 * nee;
         thru *= w0;
@@ -514,14 +568,6 @@ inline void ae_walk_box(ThermalGrid map, ThermalGrid maj, float3 boxC, float3 bo
     power = float3(0.0f);
 }
 
-inline void ae_walk(ThermalGrid map, ThermalGrid maj, constant Camera &cam, constant AetherUni &au,
-                    AePhase phase, float3 w0, ray r, float end, float time, thread uint &rng, int first,
-                    bool staticVol, thread float3 &power, thread float3 &radiance) {
-    float feather = cam.aerosol.w > 0.f ? cam.extent.w : 0.f;
-    ae_walk_box(map, maj, cam.aerosol.xyz, cam.extent.xyz, ae_light_from_uni(au),
-                phase, w0, r, end, time, rng, first, staticVol, power, radiance,
-                feather, au.excl, min(uint(au.gndRad.w), 16u), au.ext.look1.w);
-}
 
 inline float3 ae_hybrid_residual(ThermalGrid soot, ThermalGrid sootDir, float3 uvp, float3 rd) {
     constexpr sampler haze(coord::normalized, address::clamp_to_edge, filter::linear);

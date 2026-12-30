@@ -122,10 +122,6 @@ inline float ae_track(ThermalGrid map,ThermalGrid maj,constant Camera &cam,
 float3 sky_radiance(constant Camera &,float3);
 float2 env_uv(float3,constant Camera &);
 float3 env_L(AeDome,constant Camera &,float2);
-float3 emitted(device const Object &,float3,float3,device const MapBank &,float);
-float3 cone_direction(float3,float,float2);
-float cap_area(float,float);
-float3 stellar_flux(device const Object &,float3,float3);
 
 inline float ae_other_tau(device const Object *obj,AetherUni au,CryoRay q,float3 p,float3 d,float end,float time) {
     float tau=ae_ex_tau(obj,au,p,d,end,time);
@@ -172,40 +168,9 @@ inline float3 ae_reference_nee(World scene,device const Object *obj,device const
                               float3 p,float3 rd,float time,float3 lobes,thread uint &rng) {
     float3 L=0;
     for (uint j=0;j<uint(cam.limits.y);++j) {
-        device const Object &light=obj[j];
-        if (light.lamp.x<=0) continue;
-        float3 E,d; float dist;
-        uint ignore=0;
-        float2 u=float2(ae_u01(rng),ae_u01(rng));
-        if (light.finish.w==6) {
-            d=cone_direction(-light.z.xyz,1-light.cone.x,u);
-            E=light.emit.rgb*(2/(1+light.cone.x));
-            dist=INFINITY;
-        } else if (light.finish.w==4) {
-            float3 v=light.origin.xyz-p;
-            float d2=dot(v,v), r2=light.x.x*light.x.x;
-            if (d2<=r2) continue;
-            float area=cap_area(r2,d2);
-            d=cone_direction(normalize(v),area/(2*pi),u);
-            float z=dot(d,v);
-            dist=z-sqrt(max(0.f,z*z-d2+r2));
-            E=area*stellar_flux(light,normalize(d*dist-v),d);
-        } else {
-            float3 x=light.origin.xyz;
-            if (light.finish.w!=8) x+=light.x.xyz*(u.x-.5f)+light.y.xyz*(u.y-.5f);
-            float3 v=x-p;
-            float d2=dot(v,v);
-            if (d2<=0) continue;
-            dist=sqrt(d2); d=v/dist;
-            if (light.finish.w==8) {
-                E=point_flux(light,-d,d2,bank);
-                ignore=uint(light.cone.w);
-            } else {
-                E=emitted(light,x,-d,bank,0)*(abs(dot(d,light.z.xyz))*light.nx.w/d2);
-                ignore=lamp_ignore(light);
-            }
-        }
-        E*=light.lamp.x*ae_dual_hg(dot(rd,d),lobes);
+        float3 E,d; float dist; uint ignore;
+        if (!ae_sample_lamp(obj[j],bank,p,rng,E,d,dist,ignore)) continue;
+        E*=ae_dual_hg(dot(rd,d),lobes);
         if (peak(E)>0) L+=E*ae_connection(scene,obj,bank,map,maj,cam,au,q,p,d,dist,time,ignore,rng);
     }
     // Hybrid gets the uniform sky and the environment's angular mean
