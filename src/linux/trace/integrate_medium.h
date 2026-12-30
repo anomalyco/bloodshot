@@ -119,9 +119,7 @@ static inline bool pt_step_glass(
     if (transmit) {
       *weight*=(t_slab/tt)*rt;
       bool cs=(((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT)!=0u) ||
-              (w->glass && !w->dispersion && w->c[BS_CAM_DENOISE_PASSES]>0 &&
-               w->c[BS_CAM_HISTORY_COUNT]==0 && w->c[BS_CAM_FIREFLY_LIMIT]>0 &&
-               w->c[BS_CAM_PHOTONS]==0 && w->c[BS_CAM_BOUNCES]>=4 && m->optic.z==0);
+              (pt_clear_shadow(w) && m->optic.z==0);
       if (cs && *pdf>0.f) *last_dist+=hit_t;
       else { if (!cs) *caustic=true; *pdf=0; *last_dist=0.f; }
       if (*thin_cross<16u) { ++(*thin_cross); ++(*limit); }

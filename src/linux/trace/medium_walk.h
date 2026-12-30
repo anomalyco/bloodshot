@@ -384,9 +384,7 @@ static V medium_visibility(const World *w, uint32_t box, V p, V d, float dist, f
                            uint32_t seed, bool *skipped) {
   const Object *bo = &w->objects[box];
   const float end = dist * (1.f - 0x1p-18f);
-  const bool clear_shadow = w->glass && !w->dispersion && w->c[BS_CAM_DENOISE_PASSES] > 0 &&
-      w->c[BS_CAM_HISTORY_COUNT] == 0 && w->c[BS_CAM_FIREFLY_LIMIT] > 0 &&
-      w->c[BS_CAM_PHOTONS] == 0 && w->c[BS_CAM_BOUNCES] >= 4;
+  const bool clear_shadow = pt_clear_shadow(w);
   if (bo->m.finish.w == BS_DRAW_INSTANCE && bo->m.medium.w == 1.f && w->med_analytic) {
     if (!w->panes && !ignore && !clear_shadow) {
       if (found(pt_hit(w, (Ray){p, d}, time, Shadow, 0.f, end))) return rgb(0.f);

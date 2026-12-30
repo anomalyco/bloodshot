@@ -277,12 +277,6 @@ static __attribute__((noinline)) Ray moving_ray(const Object *o,Ray r,float time
   return (Ray){project(inv,r.o-pose.o),project(inv,r.d)};
 }
 
-// Matches visibility_skipped's clear_shadow guard in light.c.
-static inline bool shadow_clear(const World *w) {
-  return w->glass && !w->dispersion && w->c &&
-         w->c[BS_CAM_DENOISE_PASSES]>0 && w->c[BS_CAM_HISTORY_COUNT]==0 &&
-         w->c[BS_CAM_FIREFLY_LIMIT]>0 && w->c[BS_CAM_PHOTONS]==0 && w->c[BS_CAM_BOUNCES]>=4;
-}
 // Conservative: false for every object visibility_skipped can transmit through
 // when neither star nor ignore is set. Any covered hit on a true object yields
 // exact zero transmittance on (start, end], so Shadow rays may exit early
@@ -329,7 +323,7 @@ static inline bool instances(const World *w,Ray r,float time,float start,uint32_
 Hit pt_hit(const World *w,Ray r,float time,uint32_t mask,float start,float end) {
   Hit h=miss(end);
   bool shadow=mask==Shadow;
-  bool clear=shadow && shadow_clear(w);
+  bool clear=shadow && pt_clear_shadow(w);
   bool any_all=shadow && !w->panes && !clear;
   uint32_t rkey=w->alpha ? ray_cov_key(r) : 0u;
   const Tree *tree=&w->tree;

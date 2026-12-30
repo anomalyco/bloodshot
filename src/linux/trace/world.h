@@ -140,6 +140,12 @@ typedef struct {
 static inline bool pt_is_sphere_hit(const World *w,uint32_t id) {
   return w->spheres && id!=UINT32_MAX && id>=w->count;
 }
+// Shared guard for straight-through non-dispersive dielectric shadow rays.
+static inline bool pt_clear_shadow(const World *w) {
+  return w->glass && !w->dispersion && w->c &&
+         w->c[BS_CAM_DENOISE_PASSES]>0 && w->c[BS_CAM_HISTORY_COUNT]==0 &&
+         w->c[BS_CAM_FIREFLY_LIMIT]>0 && w->c[BS_CAM_PHOTONS]==0 && w->c[BS_CAM_BOUNCES]>=4;
+}
 typedef struct {
   const float *data;
   uint64_t n;
