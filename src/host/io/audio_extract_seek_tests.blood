@@ -1,4 +1,4 @@
-/// Regression tests for `bloodshot audio` seek pre-roll (#1117).
+/// Regression tests for `bloodshot audio` seek pre-roll (#1117) and delayed AAC start clamping (#1118).
 namespace bloodshot
 
 priv fn aud_1117_pcm16_window_rms(data: [u8], hdr: WavHeader, start_frame: u64, count_frames: u64) -> f64 {
@@ -147,6 +147,114 @@ test "audio_extract.seek: MP3, MP3-in-MP4, AAC, and WAV --from preserves tone st
                 let head_rms = aud_1117_pcm16_window_rms(wb.view_of(), wh, 0u64, 800u64)
                 assert std.f64.abs(head_rms - ref_rms) < 0.02
             }
+        }
+        assert count_hidden_stage_dirs(root)? == 0u64
+    }
+}
+
+test "audio_extract.seek: delayed AAC in MKV clamps earlier --from to start_s without exceeding --to" {
+    // Earlier --from must clamp forward to stream_start_ns in the FFmpeg atrim window itself.
+    let early = AudioExtractSpec {
+        from_ns: NS_PER_S,
+        to_ns: .Some(1_510_000_000u64),
+        from_explicit: true,
+    }
+    let eff = aud_1117_effective_spec(early, 1_500_000_000u64)
+    assert eff.from_ns == 1_500_000_000u64
+    let eff_argv = build_ffmpeg_extract_args("/abs/d.mkv", "/abs/.stage/out.wav", eff, .Some(1u32))
+    let eff_joined = proj_rf_join(eff_argv.view_of(), " ")
+    assert !eff_joined.contains(" -ss ")
+    assert eff_joined.contains("atrim=start=1.5:end=1.51")
+
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if !has_extract_ffmpeg_tools() { return }
+        let (pid, nonce) = std.sys.Fs.temp_seed("audio-extract-1118")
+        let root = "target/audio-extract-1118-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 48 kHz AAC delayed to 1.5 s in MKV with tight clusters and per-frame video keyframes.
+        let d15 = std.path.join_in(flavor, root, "delayed_15.mkv")
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-f", "lavfi", "-i", "color=c=black:s=16x16:r=10:d=3.0",
+            "-itsoffset", "1.5", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1.5",
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "libx264", "-g", "1", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-cluster_time_limit", "100", d15.clone(),
+        ])?
+
+        let o0 = std.path.join_in(flavor, root, "d15_0.wav")
+        let o1 = std.path.join_in(flavor, root, "d15_1.wav")
+        let o15 = std.path.join_in(flavor, root, "d15_15.wav")
+        let oimp = std.path.join_in(flavor, root, "d15_imp.wav")
+        for case in [
+            ("0", true, o0.clone()),
+            ("1.0s", true, o1.clone()),
+            ("1.5s", false, o15.clone()),
+        ] {
+            let (rc, js, _) = invoke_audio_cli([
+                d15.clone(), "--from", case.0.clone(), "--to", "1.510s", "--out", case.2.clone(),
+            ])
+            assert rc == 0u8
+            let j = std.json.decode<std.json.Value>(js)?
+            assert extract_json_u64(j.get("samples")?) == 480u64
+            assert aud_1117_check_range(j, 1.5, 1.51, 0.0005)
+            assert j.get("clamped")? == std.json.Value.Bool { value: case.1 }
+        }
+        assert std.sys.Fs.read(o0)? == std.sys.Fs.read(o15)?
+        assert std.sys.Fs.read(o1)? == std.sys.Fs.read(o15)?
+        let (rc_i, js_i, _) = invoke_audio_cli([d15, "--to", "1.510s", "--out", oimp])
+        assert rc_i == 0u8
+        let ji = std.json.decode<std.json.Value>(js_i)?
+        assert extract_json_u64(ji.get("samples")?) == 480u64
+        assert aud_1117_check_range(ji, 1.5, 1.51, 0.0005)
+        assert ji.get("clamped")? == std.json.Value.Bool { value: false }
+
+        // Even when an MKV carries an unstripped AAC priming packet at 1.479 s (copied from .m4a),
+        // trimming from the clamped 1.5 s start yields 480 samples rather than 1488 (+21 ms).
+        let src_m4a = std.path.join_in(flavor, root, "src48.m4a")
+        let d_copy = std.path.join_in(flavor, root, "delayed_copy.mkv")
+        let o_copy = std.path.join_in(flavor, root, "d_copy.wav")
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1.5",
+            "-c:a", "aac", src_m4a.clone(),
+        ])?
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-f", "lavfi", "-i", "color=c=black:s=16x16:r=10:d=3.0",
+            "-itsoffset", "1.5", "-i", src_m4a,
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "copy", d_copy.clone(),
+        ])?
+        assert run_extract_ffmpeg(build_ffmpeg_extract_args(d_copy, o_copy, eff, .Some(1u32)))?
+        let cb = std.sys.Fs.read(o_copy)?
+        let .Some(ch) = parse_wav_header(cb.view_of(), cb.len()) else { assert false; return }
+        assert ch.frames == 480u64
+
+        // Delayed past the 2 s pre-roll window (5.0 s) so -ss is non-zero (3.0 s).
+        let d50 = std.path.join_in(flavor, root, "delayed_50.mkv")
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-f", "lavfi", "-i", "color=c=black:s=16x16:r=10:d=8.0",
+            "-itsoffset", "5.0", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=2.0",
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "libx264", "-g", "1", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-cluster_time_limit", "100", d50.clone(),
+        ])?
+        for case in [("4.0s", true), ("5.0s", false)] {
+            let out = std.path.join_in(flavor, root, "d50.wav")
+            let (rc, js, _) = invoke_audio_cli([
+                d50.clone(), "--from", case.0.clone(), "--to", "5.010s",
+                "--replace", "--out", out,
+            ])
+            assert rc == 0u8
+            let j = std.json.decode<std.json.Value>(js)?
+            assert extract_json_u64(j.get("samples")?) == 480u64
+            assert aud_1117_check_range(j, 5.0, 5.01, 0.0005)
+            assert j.get("clamped")? == std.json.Value.Bool { value: case.1 }
         }
         assert count_hidden_stage_dirs(root)? == 0u64
     }
