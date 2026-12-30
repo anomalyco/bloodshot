@@ -5,6 +5,7 @@
 #endif
 #include "packet.h"
 #include "tile_policy.h"
+#include "denoise.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #ifdef _WIN32
@@ -81,6 +82,7 @@ typedef struct {
   uint64_t stamp;
   Kernels cache[Cache];
   Storage tables;
+  PtDenoise denoise;
 } SharedCache;
 static pthread_once_t cache_once=PTHREAD_ONCE_INIT;
 static pthread_key_t cache_key;
@@ -93,6 +95,7 @@ static void cache_clear(SharedCache *sc) {
     sc->cache[i]=(Kernels){0};
   }
   bs_release(&sc->tables);
+  pt_denoise_clear(&sc->denoise);
   sc->device=NULL;
   sc->stamp=0;
 }
@@ -247,7 +250,20 @@ static bool flush_batch(Compute *g,WGPUCommandEncoder *enc) {
   *enc=wgpuDeviceCreateCommandEncoder(g->device,NULL);
   return *enc!=NULL;
 }
-static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,const Layout *layout) {
+static const char *report_incomplete_tile(Compute *g,unsigned tile_y,unsigned width,
+                                          size_t local_idx,uint32_t samples,unsigned count) {
+  // Drain pending callbacks so device loss or a late driver error is not
+  // masked as an incomplete tile.
+  wgpuDevicePoll(g->device,true,NULL);
+  if (g->instance) wgpuInstanceProcessEvents(g->instance);
+  bs_push(g);
+  if (!bs_pop(g) || g->error[0]) return PT_WGPU_DISPATCH_FAILED;
+  static _Thread_local char tile_err[256];
+  pt_format_incomplete_tile(tile_err,sizeof tile_err,tile_y,width,local_idx,samples,count);
+  return tile_err;
+}
+static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
+                         const Layout *layout,bool reveal_active) {
   const float *c=e->world->c;
   unsigned passes=(unsigned)c[BS_CAM_PROBE_ITERS];
   SharedCache *sc=cache_get(g->device);
@@ -291,25 +307,39 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,con
   bool media=e->media!=NULL;
   size_t media_plane=split ? 2 : 1;
   size_t planes=media_plane+(media ? 1 : 0);
-  size_t n=(size_t)max_rows*e->width*planes*sizeof(Pixel);
-  if (!bs_reserve(g,&b->result,n,WGPUBufferUsage_Storage|WGPUBufferUsage_CopySrc|WGPUBufferUsage_CopyDst) ||
-      !bs_reserve(g,&b->read,n,WGPUBufferUsage_MapRead|WGPUBufferUsage_CopyDst))
-    return "cannot allocate wgpu path pixels";
   WGPULimits limits=WGPU_LIMITS_INIT;
-  uint32_t ubo_align=wgpuDeviceGetLimits(g->device,&limits)==WGPUStatus_Success
-                     ? limits.minUniformBufferOffsetAlignment : 0u;
+  bool have_limits=wgpuDeviceGetLimits(g->device,&limits)==WGPUStatus_Success;
+  uint32_t ubo_align=have_limits ? limits.minUniformBufferOffsetAlignment : 0u;
+  unsigned denoise_passes=(unsigned)c[BS_CAM_DENOISE_PASSES];
+  bool gpu_denoise=split && pt_denoise_eligible(e,count,&limits,have_limits);
+  const char *aov_dir=getenv("BLOODSHOT_AOV_DIR");
+  bool has_aov=aov_dir && aov_dir[0]!='\0';
+  // Keep raw strip readback only when AOVs, PassReveal3D, media, or CPU
+  // filtering actually consume host-side guides or pre-denoise lobes.
+  bool need_host_raw=!gpu_denoise || has_aov || reveal_active || media;
+  bool defer_out=gpu_denoise && has_aov;
+  size_t n=(size_t)max_rows*e->width*planes*sizeof(Pixel);
+  size_t frame_bytes=(size_t)e->width*e->height*sizeof(V4);
+  size_t read_bytes=need_host_raw ? (gpu_denoise && frame_bytes>n ? frame_bytes : n) : frame_bytes;
+  if (!bs_reserve(g,&b->result,n,WGPUBufferUsage_Storage|WGPUBufferUsage_CopySrc|WGPUBufferUsage_CopyDst) ||
+      !bs_reserve(g,&b->read,read_bytes,WGPUBufferUsage_MapRead|WGPUBufferUsage_CopyDst))
+    return "cannot allocate wgpu path pixels";
+  if (gpu_denoise) {
+    err=pt_denoise_prepare(g,&sc->denoise,e,denoise_passes,ubo_align,defer_out);
+    if (err) return err;
+  }
   size_t batch_stride=pt_batch_stride(sizeof(Batch),ubo_align);
   // Slot 0 holds the DI seed packet and each sequentially drained path batch;
   // slots 1..passes hold the probe-bake iterations recorded in one submission.
   size_t slots=1u+(size_t)passes;
   if (!batch_stride || slots>SIZE_MAX/batch_stride) return "cannot allocate wgpu batch uniforms";
   size_t batch_bytes=slots*batch_stride;
-  Pixel *out=malloc(n);
+  Pixel *out=need_host_raw ? malloc(n) : NULL;
   if (!bs_reserve(g,&b->batch,batch_bytes,WGPUBufferUsage_Uniform|WGPUBufferUsage_CopyDst)) {
     free(out); return "cannot allocate wgpu batch uniforms";
   }
   uint8_t *batch=passes ? calloc(passes,batch_stride) : NULL;
-  if (!out || (passes && !batch)) {
+  if ((need_host_raw && !out) || (passes && !batch)) {
     free(out);
     free(batch);
     return "cannot allocate wgpu readback";
@@ -328,6 +358,8 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,con
   unsigned strips=0,batches=0;
   unsigned seen_min_rows=0,seen_max_rows=0,seen_min_spp=0,seen_max_spp=0;
   double peak_ms=0.0;
+  size_t readback_bytes=0;
+  uint32_t dn_status[4]={UINT32_MAX,0u,0u,0u};
   for (unsigned y=0;y<e->height;) {
     packet.rows=pt_pacer_begin_strip(&pacer,e->height-y);
     packet.origin=y;
@@ -392,7 +424,23 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,con
       if (!ok) break;
       double t0=pacer.adaptive ? now_ms() : 0.0;
       if (packet.end<count) ok=flush_batch(g,&enc);
-      else ok=bs_read(g,enc,b->result,b->read,out,size*planes*sizeof(Pixel));
+      else if (gpu_denoise) {
+        ok=pt_denoise_pack(g,enc,&sc->denoise,b->result,e->width,packet.rows,y,count);
+        if (ok) {
+          if (need_host_raw) {
+            size_t rb=size*planes*sizeof(Pixel);
+            ok=bs_read(g,enc,b->result,b->read,out,rb);
+            readback_bytes+=rb;
+          } else if (y+packet.rows>=e->height) {
+            ok=bs_read(g,enc,sc->denoise.status,sc->denoise.status_read,dn_status,sizeof dn_status);
+            readback_bytes+=sizeof dn_status;
+          } else ok=flush_batch(g,&enc);
+        }
+      } else {
+        size_t rb=size*planes*sizeof(Pixel);
+        ok=bs_read(g,enc,b->result,b->read,out,rb);
+        readback_bytes+=rb;
+      }
       if (ok && pacer.adaptive) {
         double dt=now_ms()-t0;
         if (isfinite(dt) && dt>peak_ms) peak_ms=dt;
@@ -403,24 +451,17 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,con
       batches++;
       first=packet.end;
     }
-    if (ok && !count) ok=bs_read(g,enc,b->result,b->read,out,size*planes*sizeof(Pixel));
+    if (ok && !count) {
+      size_t rb=size*planes*sizeof(Pixel);
+      ok=bs_read(g,enc,b->result,b->read,out,rb);
+      readback_bytes+=rb;
+    }
     if (enc) wgpuCommandEncoderRelease(enc);
     if (!bs_pop(g) || !ok) { err=PT_WGPU_DISPATCH_FAILED; break; }
-    for (size_t j=0;j<size;j++) {
+    if (need_host_raw) for (size_t j=0;j<size;j++) {
       const Pixel *p=out+j;
       if (!p->samples || p->samples>count) {
-        // Drain pending callbacks so device loss or a late driver error is not
-        // masked as an incomplete tile.
-        wgpuDevicePoll(g->device,true,NULL);
-        if (g->instance) wgpuInstanceProcessEvents(g->instance);
-        bs_push(g);
-        if (!bs_pop(g) || g->error[0]) {
-          err=PT_WGPU_DISPATCH_FAILED;
-        } else {
-          static _Thread_local char tile_err[256];
-          pt_format_incomplete_tile(tile_err,sizeof tile_err,y,e->width,j,p->samples,count);
-          err=tile_err;
-        }
+        err=report_incomplete_tile(g,y,e->width,j,p->samples,count);
         break;
       }
       if (split) {
@@ -443,17 +484,40 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,con
     strips++;
     y+=packet.rows;
   }
-  if (!err && split && e->glossy) e->has_glossy=true;
+  if (!err && gpu_denoise) {
+    if (!need_host_raw) {
+      if (dn_status[0]!=UINT32_MAX) {
+        size_t base=(size_t)dn_status[1]*e->width;
+        size_t local=(size_t)dn_status[0]>=base ? (size_t)dn_status[0]-base : 0u;
+        err=report_incomplete_tile(g,dn_status[1],e->width,local,dn_status[2],count);
+      } else if (dn_status[3]!=strips) {
+        err=PT_WGPU_DISPATCH_FAILED;
+      }
+    }
+    if (!err) {
+      V4 *dst=defer_out ? sc->denoise.deferred : e->output;
+      err=pt_denoise_run(g,&sc->denoise,b->read,e,denoise_passes,ubo_align,dst);
+      if (!err) {
+        readback_bytes+=frame_bytes;
+        if (defer_out) e->denoised_out=dst;
+        else e->denoised=true;
+      }
+    }
+  }
+  if (!err && split && e->glossy && !e->denoised) e->has_glossy=true;
   if (!err && getenv("BLOODSHOT_GPU_INFO")) {
     size_t table=b->nodes.capacity+b->indices.capacity+b->vertices.capacity+b->atlas.capacity;
-    size_t allocated=sc->tables.size+b->batch.size+b->objects.size+b->result.size+b->read.size+b->aux.size;
+    size_t allocated=sc->tables.size+b->batch.size+b->objects.size+b->result.size+b->read.size+b->aux.size+
+                     pt_denoise_bytes(&sc->denoise);
     const Volume *v=&b->volume;
     size_t volume=8ull*v->width*v->height*v->depth;
+    const char *dn_mode=gpu_denoise ? "gpu" : (split ? "cpu" : "off");
     fprintf(stderr,"trace: wgpu %ux%u, %u spp, %u strips, %u batches (rows %u..%u, spp %u..%u, peak %.1f ms), "
-            "variant=%u, DI=%u grids=%u, buffers=%zu B, pages=%zu B, volume=%zu B, "
+            "variant=%u, DI=%u grids=%u, denoise=%s, readback=%zu B, buffers=%zu B, pages=%zu B, volume=%zu B, "
             "geometry write=%zu B, atlas write=%zu B\n",
             e->width,e->height,count,strips,batches,seen_min_rows,seen_max_rows,seen_min_spp,seen_max_spp,peak_ms,
-            key,packet.di_fields,passes,allocated+(layout->paged ? 0 : table),layout->paged ? table : 0,volume,
+            key,packet.di_fields,passes,dn_mode,readback_bytes,allocated+(layout->paged ? 0 : table),
+            layout->paged ? table : 0,volume,
             b->vertices.written+b->nodes.written+b->indices.written,b->atlas.written);
   }
   free(out); free(batch);
@@ -477,6 +541,8 @@ static void note_cpu_fallback(const char *reason,const char *detail) {
 const char *pt_gpu(Scene *s,Exposure *e,bool *active) {
   const char *mode=getenv("BLOODSHOT_TRACE");
   *active=false;
+  e->denoised=false;
+  e->denoised_out=NULL;
   if (mode && !strcmp(mode,"cpu")) return NULL;
   bool force=mode && !strcmp(mode,"wgpu");
   bool vulkan=mode && !strcmp(mode,"vulkan");
@@ -509,7 +575,7 @@ const char *pt_gpu(Scene *s,Exposure *e,bool *active) {
   unsigned key=capability(e);
   if (!s->device) s->device=calloc(1,sizeof(TraceBuffers));
   if (layout.paged) key|=Paged;
-  err=s->device ? trace(g,s->device,key,e,&layout) : "cannot allocate wgpu path state";
+  err=s->device ? trace(g,s->device,key,e,&layout,s->reveal.mode!=0u) : "cannot allocate wgpu path state";
   if (err && !force) {
     note_cpu_fallback(err,g->error);
     return NULL;

@@ -239,7 +239,9 @@ static void smooth_row(void *ptr,unsigned row_idx) {
   }
 }
 void pt_filter(const Exposure *e,V4 *tmp) {
+  if (e->denoised) return;
   size_t n=(size_t)e->width*e->height;
+  if (e->denoised_out) { memcpy(e->output,e->denoised_out,n*sizeof(V4)); return; }
   unsigned passes=(unsigned)e->world->c[BS_CAM_DENOISE_PASSES];
   bool split=e->has_glossy && e->glossy!=NULL;
   if (e->cropped) memset(tmp,0,(split ? 2u : 1u)*n*sizeof(V4));
