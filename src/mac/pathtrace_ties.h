@@ -127,6 +127,27 @@ static BsMeshMeta tie_mesh_meta(const float *v, NSUInteger n, const uint32_t *id
             break;
         }
     }
+    // Worst triangle aspect ratio L / h = longest_edge^2 / (2 * area) across
+    // all poses; 1.0 marks a scanned mesh with no non-degenerate triangles,
+    // while 0.0 (zero-initialized BsMeshMeta) means unscanned.
+    double maxAspect = 1.0;
+    const NSUInteger poses = pair ? 2u : 1u;
+    for (NSUInteger pose = 0; pose < poses; ++pose) {
+        const float *pv = v + pose * n * 8u;
+        for (NSUInteger t = 0; t < tris; ++t) {
+            simd_float3 p0 = mvtx(pv, idx[t*3]), p1 = mvtx(pv, idx[t*3+1]), p2 = mvtx(pv, idx[t*3+2]);
+            simd_double3 e0 = simd_make_double3((double)p1.x - p0.x, (double)p1.y - p0.y, (double)p1.z - p0.z);
+            simd_double3 e1 = simd_make_double3((double)p2.x - p0.x, (double)p2.y - p0.y, (double)p2.z - p0.z);
+            simd_double3 e2 = simd_make_double3((double)p2.x - p1.x, (double)p2.y - p1.y, (double)p2.z - p1.z);
+            double l2 = fmax(simd_length_squared(e0), fmax(simd_length_squared(e1), simd_length_squared(e2)));
+            if (!(l2 > 0.0)) continue;
+            double area2 = simd_length(simd_cross(e0, e1));
+            if (!(area2 > 0.0)) continue;
+            double asp = l2 / area2;
+            if (asp > maxAspect) maxAspect = asp;
+        }
+    }
+    m.maxTriAspect = isfinite(maxAspect) ? (float)fmin(maxAspect, 1.0e30) : INFINITY;
     if (havePlane && !pair) {
         bool flat = true;
         for (NSUInteger j = 0; j < n; ++j) {

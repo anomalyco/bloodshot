@@ -58,6 +58,26 @@ static bool motion_basis_invertible(simd_float3x3 a_f, simd_float3x3 b_f) {
     return true;
 }
 
+// Upper bound on how much a 3x3 instance basis can stretch triangle aspect
+// ratio L / h (sigma_max / sigma_min). Orthogonal bases ignore zero-extent
+// local axes so thin/flat panels scaled along their normal stay unpenalized;
+// sheared bases use sigma_max <= ||M||_F and sigma_min >= 2|det| / ||M||_F^2.
+static inline float basis_scale_ratio(simd_float3 x, simd_float3 y, simd_float3 z, simd_float3 half) {
+    const float sx = simd_length(x), sy = simd_length(y), sz = simd_length(z);
+    const float prod = sx * sy * sz;
+    if (!(prod > 0.f) || !isfinite(prod)) return INFINITY;
+    const float det = fabsf(simd_dot(x, simd_cross(y, z)));
+    if (det < 0.999f * prod) {
+        const float f2 = sx * sx + sy * sy + sz * sz;
+        return det > 0.f ? (f2 * sqrtf(f2)) / (2.f * det) : INFINITY;
+    }
+    float hi = 0.f, lo = INFINITY;
+    if (half.x > 0.f) { hi = fmaxf(hi, sx); lo = fminf(lo, sx); }
+    if (half.y > 0.f) { hi = fmaxf(hi, sy); lo = fminf(lo, sy); }
+    if (half.z > 0.f) { hi = fmaxf(hi, sz); lo = fminf(lo, sz); }
+    return (hi > 0.f && isfinite(lo) && lo > 0.f) ? hi / lo : 1.f;
+}
+
 bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,size_t cap) {
     frame->lightTree = nil;
     frame->mergeCount=0;
@@ -359,10 +379,13 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
         frame->causticCaster = (simd_float4){0};
         frame->sceneMin = frame->sceneMax = (simd_float3){0};
     }
-    // Conservative upper bound on hit distance where MetalRT's sheared-z float32
-    // cancellation can report a triangle behind the ray origin as a small positive t.
-    // 2^-11 (~4.9e-4, 4096 ULPs) leaves ~1000x headroom over wide-strip cancellation
-    // while keeping distant hits off the vertex-fetch plane check; 0 = always verify.
+    // Practical heuristic distance cutoff for MetalRT's sheared-z float32
+    // cancellation, which can report a triangle behind the ray origin as a small
+    // positive t. 2^-11 * max(maxCoord, 1) (~4.9e-4, 4096 ULPs) catches typical
+    // wide-triangle self-hits while keeping distant hits off the vertex-fetch
+    // plane check; it is NOT a strict worst-case bound for extreme near-grazing
+    // rays along very high-aspect slivers (where rare false hits can exceed it).
+    // 0 = always verify.
     {
         float maxCoord = fmaxf(fabsf(p[BS_CAM_EYE_X]), fmaxf(fabsf(p[BS_CAM_EYE_Y]), fabsf(p[BS_CAM_EYE_Z])));
         if (p[BS_CAM_CLOSE_TAN_HALF_FOV] > 0.f) {
@@ -373,30 +396,28 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
         bool wideTri = !bounded;
         for (NSUInteger k = 0; bounded && k < count; ++k) {
             const Object *o = &objects[k];
-            if (bs_trace_is_field(o->finish.w, o->lamp.w)) continue;
+            if (bs_trace_is_field(o->finish.w, o->lamp.w) || (o->span.y & BsGroom)) continue;
             const uint32_t mi = (uint32_t)o->finish.z;
             if (mi >= metaCount) { bounded = false; wideTri = true; break; }
             const BsMeshMeta *mm = &metas[mi];
             if (mm->bmin.x > mm->bmax.x) continue;
             const simd_float3 span = simd_max(simd_abs(mm->bmin), simd_abs(mm->bmax));
+            const simd_float3 half = 0.5f * (mm->bmax - mm->bmin);
             const simd_float3 ext = simd_abs(o->x.xyz) * span.x + simd_abs(o->y.xyz) * span.y +
                                     simd_abs(o->z.xyz) * span.z;
-            const float maxExt = simd_reduce_max(ext);
-            if (maxExt > 4.f) wideTri = true;
+            const float triAsp = mm->maxTriAspect;
+            const bool scanned = triAsp > 0.f && isfinite(triAsp);
+            if (!scanned || simd_reduce_max(ext) > 4.f) wideTri = true;
             else if (!wideTri) {
-                const simd_float3 half = 0.5f * (mm->bmax - mm->bmin);
-                const float hx = simd_length(o->x.xyz) * half.x;
-                const float hy = simd_length(o->y.xyz) * half.y;
-                const float hz = simd_length(o->z.xyz) * half.z;
-                const float hi = fmaxf(hx, fmaxf(hy, hz));
-                float lo = INFINITY;
-                if (hx > 0.f) lo = fminf(lo, hx);
-                if (hy > 0.f) lo = fminf(lo, hy);
-                if (hz > 0.f) lo = fminf(lo, hz);
-                if (isfinite(lo) && hi > 64.f * lo) wideTri = true;
+                const float asp = triAsp * basis_scale_ratio(o->x.xyz, o->y.xyz, o->z.xyz, half);
+                if (!isfinite(asp) || asp > 64.f) wideTri = true;
             }
             maxCoord = fmaxf(maxCoord, simd_reduce_max(simd_abs(o->origin.xyz) + ext));
             if (moving && o->closeOrigin.w > 0.f) {
+                if (scanned && !wideTri) {
+                    const float casp = triAsp * basis_scale_ratio(o->closeX.xyz, o->closeY.xyz, o->closeZ.xyz, half);
+                    if (!isfinite(casp) || casp > 64.f) wideTri = true;
+                }
                 if (o->closeOrigin.w == BS_MOTION_SRT) {
                     const float s0 = fmaxf(simd_length(o->x.xyz), fmaxf(simd_length(o->y.xyz), simd_length(o->z.xyz)));
                     const float s1 = fmaxf(simd_length(o->closeX.xyz), fmaxf(simd_length(o->closeY.xyz), simd_length(o->closeZ.xyz)));

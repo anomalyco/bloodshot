@@ -453,6 +453,7 @@ void bs_trace_accel_wait(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> c
 typedef struct {
     simd_float3 bmin, bmax, normal;
     float offset;
+    float maxTriAspect; // max(longest_edge^2 / (2 * area)) across poses; <= 0 = unscanned
     bool selfTies, isFlat, staticPair;
 } BsMeshMeta;
 BsMeshMeta bs_trace_mesh_meta(const float *v, NSUInteger n, const uint32_t *idx, NSUInteger count, bool pair);

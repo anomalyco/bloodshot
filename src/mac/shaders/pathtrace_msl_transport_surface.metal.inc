@@ -143,7 +143,7 @@
         float3 v=-r.direction;
         width+=spread*hit.distance;
         Footprint foot={};
-        if (has_maps) {
+        if (has_maps || has_procedural) {
             Lens footLens=(!surfDepth || guideChain) ? lens_at(cam,time) : Lens{};
             foot=(!surfDepth || (guideChain && dot(r.direction,footLens.fwd)>0.5f)) ?
                 camera_footprint(footLens,r.direction,surfDepth ? width : (aired+hit.distance)*pitch) :
