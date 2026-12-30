@@ -33,7 +33,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
     var r=primary(lens0,p,n);
     var weight=vec3f(1);
     var lastGloss=vec3f(0);
-    var pdf=0.;var lastDist=0.;
+    var pdf=0.;var lastDist=0.;var lastLtPos=vec3f(0);var lastLtN=vec3f(0);
     var fireShare=vec3f(1);
     var spread=2.*lens0.slope/f32(cam.size.y);
     var width=0.;
@@ -196,7 +196,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
             var k=1.;
             if(pdf>0. && m.finish.w>0. && m.finish.w!=4.) {
                 let lr=Ray(r.o-r.d*lastDist,r.d);
-                k=balance(pdf,panelPdf(hit.id,lr.d,hit.t+lastDist)*portalDensity(m,lr,hit.t+lastDist));
+                k=balance(pdf,panelPdf(hit.id,lr.d,hit.t+lastDist,lastLtPos,lastLtN)*portalDensity(m,lr,hit.t+lastDist));
             }
             if(hasStar && m.finish.w==4.) {
                 let omega=tau*cap(m,m.offset.xyz-(r.o-r.d*lastDist));
@@ -515,6 +515,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
         var f=evaluate(l,d,s.axes);
         pdf=f.pdf;lastDist=0.;
         if(!(pdf>1.e-9)) {break;}
+        if(cam.lights!=0u) {lastLtPos=select(surfOffset(s,s.geometric),s.point,hasFiber && l.fiber);lastLtN=lightPickNormal(s,l);}
         if(probeW>0.) {f.matte*=1.-probeW;}
         if(hasFire) {fireShare=fireCone(l,s,-r.d,d)*f.spec/max(vec3f(1.e-12),f.matte+f.spec);}
         let total=f.matte+f.spec;

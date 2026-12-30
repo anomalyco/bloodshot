@@ -66,10 +66,262 @@ fn lampIgnore(m:Object)->u32 {
     if(k==1. || k==2. || k==3. || k==7. || k==8.) {return u32(m.cone.w);}
     return 0u;
 }
-fn panelPdf(id:u32,d:vec3f,dist:f32)->f32 {
+// Conservative, unbiased local importance picking for 2..16 lights. Mirrors
+// src/linux/trace/light_pick.h so away-facing spotlights, one-sided studio
+// panels, and distant high-power lamps cannot starve weak local lights. Above
+// smallLightPickMax, wgpu stays on the O(log N) global CDF.
+const smallLightPickMax: u32 = 16u;
+struct LightPick { id:u32, pmf:f32, }
+fn isFiniteF32(x:f32)->bool {return (bitcast<u32>(x)&0x7f800000u)!=0x7f800000u;}
+fn smallLightActive()->bool {return cam.lights>1u && cam.lights<=smallLightPickMax;}
+fn isDistantLight(m:Object)->bool {return m.finish.w==4. || m.finish.w==6.;}
+fn ltEmitEnergy(e:vec3f)->f32 {
+    let c=max(e,vec3f(0));
+    return .5*(luma(c)+peak(c));
+}
+fn ltCosSub(sa:f32,ca:f32,sb:f32,cb:f32)->f32 {
+    return select(clamp(ca*cb+sa*sb,-1.,1.),1.,ca>=cb);
+}
+fn lightPickNormal(s:Surface,l:Closure)->vec3f {
+    if((hasFiber && l.fiber) || l.through>0.) {return vec3f(0);}
+    if(hasCoat && l.coat>0. && dot(l.coatAxes[2],s.axes[2])<.9999) {return vec3f(0);}
+    return s.axes[2];
+}
+fn spotDoorTighten(m:Object,cosE:ptr<function,f32>)->f32 {
+    let ce=m.cone.y;
+    if(!((m.cone.z>0. || m.cone.w>0.) && ce>0.)) {return 1.;}
+    let tanR=sqrt(max(0.,1.-ce*ce))/ce;
+    let dx=select(tanR,min(m.cone.z,tanR),m.cone.z>0.);
+    let dy=select(tanR,min(m.cone.w,tanR),m.cone.w>0.);
+    let corner2=dx*dx+dy*dy;
+    if(!isFiniteF32(corner2)) {return 1.;}
+    let s=sqrt(1.+corner2);
+    let rect=(4./pi)*atan((dx*dy)/s);
+    var boundOmega=2.*(1.-ce);
+    if(corner2<tanR*tanR) {
+        *cosE=max(*cosE,1./s);
+        boundOmega=2.*corner2/(s*(1.+s));
+    }
+    if(boundOmega>0.) {return sqrt(clamp(rect/boundOmega,1.e-4,1.));}
+    return 1.;
+}
+fn smallLightWeight(m:Object,p:vec3f,n:vec3f)->f32 {
+    if(!(m.ny.w>0.)) {return 0.;}
+    let energy=ltEmitEnergy(m.emit.xyz);
+    if(!(energy>0.)) {return 0.;}
+    let kind=m.finish.w;
+    let toC=m.offset.xyz-p;
+    let d2c=dot(toC,toC);
+    let dc=sqrt(d2c);
+    let hasN=dot(n,n)>.25;
+    var z=vec3f(0);
+    var r=0.;var r2=0.;var flux=0.;var d2eff=1.;
+    var omni=true;var two=false;var hasCone=false;
+    var cosE=-1.;var cosOuter=-1.;var cosIn=1.;
+    if(kind==8.) {
+        r=max(0.,m.lamp.z);
+        r2=r*r;
+        flux=energy;
+        d2eff=max(d2c+max(0.,m.cone.z),max(.25*r2,1.e-4));
+        let scaleEps=1.e-5*max(1.,dc+r);
+        if(hasN && dot(n,toC)+r<=-scaleEps) {return 0.;}
+        if(m.cone.y>=0.) {
+            z=m.z.xyz;
+            let z2=dot(z,z);
+            if(z2>1.e-24 && isFiniteF32(z2)) {
+                z*=inverseSqrt(z2);
+                hasCone=true;omni=false;
+                cosOuter=m.cone.y;cosE=cosOuter;cosIn=m.cone.x;
+                if(-dot(z,toC)+r<=-scaleEps) {return 0.;}
+            }
+        }
+    } else {
+        let lx=m.x.xyz;let ly=m.y.xyz;
+        let dp=lx+ly;let dm=lx-ly;
+        r2=.25*max(dot(dp,dp),dot(dm,dm));
+        r=sqrt(r2);
+        flux=m.nx.w*energy*select(1.,.25,kind==3. || kind==7.);
+        d2eff=max(d2c,max(.25*r2,1.e-4));
+        let scaleEps=1.e-5*max(1.,dc+r);
+        if(hasN) {
+            let extN=.5*(abs(dot(n,lx))+abs(dot(n,ly)));
+            if(dot(n,toC)+extN<=-scaleEps) {return 0.;}
+        }
+        z=m.z.xyz;
+        let z2=dot(z,z);
+        let validZ=z2>1.e-24 && isFiniteF32(z2);
+        if(validZ) {z*=inverseSqrt(z2);}
+        let isSpot=validZ && kind==5.;
+        let oneSided=validZ && kind==2. && m.cone.x>0.;
+        omni=!validZ;
+        two=validZ && !isSpot && !oneSided;
+        hasCone=isSpot;
+        cosE=select(0.,m.cone.y,isSpot);
+        if(isSpot) {
+            cosOuter=m.cone.y;cosIn=m.cone.x;
+            flux*=spotDoorTighten(m,&cosE);
+        }
+        if((isSpot || oneSided) && cosE>=0.) {
+            let extZ=.5*(abs(dot(z,lx))+abs(dot(z,ly)));
+            if(-dot(z,toC)+extZ<=-scaleEps) {return 0.;}
+        }
+    }
+    var emitF=1.;var recvF=1.;
+    if(d2c>r2*1.0002 && d2c>1.e-20) {
+        let invDc=1./dc;
+        let wi=toC*invDc;
+        let hasR=r>0.;
+        var sinU=0.;var cosU=1.;
+        if(hasR) {
+            sinU=min(1.,r*invDc);
+            cosU=sqrt(max(0.,1.-sinU*sinU));
+        }
+        if(!omni) {
+            var cosT=-dot(z,wi);
+            if(two) {cosT=abs(cosT);}
+            cosT=clamp(cosT,-1.,1.);
+            var cosTp=cosT;
+            if(hasR) {cosTp=ltCosSub(sqrt(max(0.,1.-cosT*cosT)),cosT,sinU,cosU);}
+            if(cosTp<=cosE-2.e-4) {return 0.;}
+            if(hasCone) {
+                var beam=1.;
+                if(cosIn>cosOuter) {beam=smoothstep(cosOuter,cosIn,cosTp+2.e-4);}
+                emitF=select(max(cosTp,1.e-4),1.,kind==8.)*max(beam,1.e-4);
+            } else {
+                emitF=max(cosTp,1.e-4);
+            }
+        }
+        if(hasN) {
+            let cosI=clamp(dot(n,wi),-1.,1.);
+            var cosIp=cosI;
+            if(hasR) {cosIp=ltCosSub(sqrt(max(0.,1.-cosI*cosI)),cosI,sinU,cosU);}
+            if(cosIp<=-2.e-4) {return 0.;}
+            recvF=max(cosIp,1.e-4);
+        }
+    }
+    let imp=(flux*emitF*recvF)/d2eff;
+    let bits=bitcast<u32>(imp);
+    if(bits>=0x80000000u || bits==0u || bits>0x7f800000u) {return 0.;}
+    return select(clamp(imp,1.e-28,1.e28),1.e28,bits==0x7f800000u);
+}
+// Keeps distant emitters (stars, directional disks) at their exact stored joint
+// PMF `m.ny.w * (1 - envP)` so escape() and star BSDF-hit MIS stay unchanged.
+fn smallLightSample(p:vec3f,n:vec3f,uIn:f32)->LightPick {
+    let rest=1.-cam.envP;
+    if(!(rest>0.)) {return LightPick(none,0.);}
+    let count=cam.lights;
+    var ws:array<f32,16>;
+    var distMass=0.;var finMass=0.;var wSumRaw=0.;
+    var live=0u;var lastLive=0u;
+    for(var k=0u;k<count;k++) {
+        ws[k]=0.;
+        let m=objects[objects[k].light];
+        let pmf=m.ny.w;
+        if(!(pmf>0.)) {continue;}
+        if(isDistantLight(m)) {distMass+=pmf;continue;}
+        finMass+=pmf;
+        let wt=smallLightWeight(m,p,n);
+        if(wt>0.) {ws[k]=wt;wSumRaw+=wt;live+=1u;lastLive=k;}
+    }
+    let allMass=distMass+finMass;
+    if(!(allMass>0.)) {return LightPick(none,0.);}
+    let oneMinusUlp=bitcast<f32>(0x3f7fffffu);
+    let u=clamp(uIn,0.,oneMinusUlp);
+    let pDistCond=select(0.,distMass/allMass,distMass>0.);
+    if(distMass>0. && u<pDistCond) {
+        let goal=(u/pDistCond)*distMass;
+        var run=0.;var chosen=none;var chosenPmf=0.;
+        for(var k=0u;k<count;k++) {
+            let id=objects[k].light;
+            let m=objects[id];
+            let pmf=m.ny.w;
+            if(!(pmf>0.) || !isDistantLight(m)) {continue;}
+            chosen=id;chosenPmf=pmf;run+=pmf;
+            if(goal<run) {break;}
+        }
+        if(chosen==none) {return LightPick(none,0.);}
+        let out=chosenPmf*rest;
+        if(!(out>0.)) {return LightPick(none,0.);}
+        return LightPick(chosen,out);
+    }
+    if(live==0u || !(wSumRaw>0.) || !(finMass>0.)) {return LightPick(none,0.);}
+    let pf=1.-pDistCond;
+    if(!(pf>0.)) {return LightPick(none,0.);}
+    let pFinJoint=rest*pf;
+    if(!(pFinJoint>0.)) {return LightPick(none,0.);}
+    if(live==1u) {return LightPick(objects[lastLive].light,pFinJoint);}
+    let uf=select(u,min((u-pDistCond)/pf,oneMinusUlp),pDistCond>0.);
+    let floorW=1.e-6*wSumRaw;
+    let wSum=wSumRaw+f32(live)*floorW;
+    let goal=uf*wSum;
+    var run=0.;var chosenW=0.;var chosen=lastLive;
+    for(var k=0u;k<count;k++) {
+        let wt=ws[k];
+        if(!(wt>0.)) {continue;}
+        let we=wt+floorW;
+        chosen=k;chosenW=we;run+=we;
+        if(goal<run) {break;}
+    }
+    let out=pFinJoint*(chosenW/wSum);
+    if(!(out>0.)) {return LightPick(none,0.);}
+    return LightPick(objects[chosen].light,out);
+}
+fn smallLightPmf(targetId:u32,p:vec3f,n:vec3f)->f32 {
+    let rest=1.-cam.envP;
+    let tm=objects[targetId];
+    if(!(rest>0.) || !(tm.ny.w>0.) || isDistantLight(tm)) {return 0.;}
+    let count=cam.lights;
+    var distMass=0.;var finMass=0.;var wSumRaw=0.;var wTarget=0.;
+    var live=0u;
+    for(var k=0u;k<count;k++) {
+        let id=objects[k].light;
+        let m=objects[id];
+        let pmf=m.ny.w;
+        if(!(pmf>0.)) {continue;}
+        if(isDistantLight(m)) {distMass+=pmf;continue;}
+        finMass+=pmf;
+        let wt=smallLightWeight(m,p,n);
+        if(wt>0.) {
+            wSumRaw+=wt;live+=1u;
+            if(id==targetId) {wTarget=wt;}
+        }
+    }
+    if(!(wTarget>0.) || live==0u || !(wSumRaw>0.) || !(finMass>0.)) {return 0.;}
+    let allMass=distMass+finMass;
+    if(!(allMass>0.)) {return 0.;}
+    let pDistCond=select(0.,distMass/allMass,distMass>0.);
+    let pf=1.-pDistCond;
+    if(!(pf>0.)) {return 0.;}
+    let pFinJoint=rest*pf;
+    if(!(pFinJoint>0.)) {return 0.;}
+    if(live==1u) {return pFinJoint;}
+    let floorW=1.e-6*wSumRaw;
+    let wSum=wSumRaw+f32(live)*floorW;
+    let out=pFinJoint*((wTarget+floorW)/wSum);
+    return select(0.,out,out>0.);
+}
+fn finiteLightPmf(id:u32,ltP:vec3f,ltN:vec3f)->f32 {
+    if(smallLightActive()) {return smallLightPmf(id,ltP,ltN);}
+    return (1.-cam.envP)*objects[id].ny.w;
+}
+fn pickEmitter(ltP:vec3f,ltN:vec3f,choice:f32)->LightPick {
+    if(smallLightActive()) {return smallLightSample(ltP,ltN,choice);}
+    var low=0u;var high=cam.lights-1u;
+    while(low<high) {
+        let mid=(low+high)/2u;
+        if(objects[objects[mid].light].nz.w>choice) {high=mid;} else {low=mid+1u;}
+    }
+    let id=objects[low].light;
+    return LightPick(id,(1.-cam.envP)*objects[id].ny.w);
+}
+fn uniformPanelPdf(m:Object,pick:f32,d:vec3f,dist:f32)->f32 {
+    if(studioBackface(m,-d)) {return 0.;}
+    return pick*sq(dist)/max(1.e-15,abs(dot(d,m.z.xyz))*m.nx.w);
+}
+fn panelPdf(id:u32,d:vec3f,dist:f32,ltP:vec3f,ltN:vec3f)->f32 {
     let m=objects[id];
     if(studioBackface(m,-d)) {return 0.;}
-    return (1.-cam.envP)*m.ny.w*sq(dist)/max(1.e-15,abs(dot(d,m.z.xyz))*m.nx.w);
+    return uniformPanelPdf(m,finiteLightPmf(id,ltP,ltN),d,dist);
 }
 fn pointFlux(m:Object,outgoing:vec3f,d2:f32)->vec3f {
     var cone=1.;
@@ -115,7 +367,7 @@ fn emitted(id:u32,p:vec3f,dir:vec3f)->vec3f {
     }
     return m.emit.xyz;
 }
-fn propose(p:vec3f,a:f32,b:f32,u:f32,last:bool,pilot:bool)->Light {
+fn propose(p:vec3f,ltP:vec3f,ltN:vec3f,a:f32,b:f32,u:f32,last:bool,pilot:bool)->Light {
     var low=0u;
     if(u<cam.envP || cam.envP==1.) {
         var end=cam.skySize.x*cam.skySize.y;
@@ -131,13 +383,11 @@ fn propose(p:vec3f,a:f32,b:f32,u:f32,last:bool,pilot:bool)->Light {
         return skyCell(low,vec3f(r*sin(phi),mu,r*cos(phi)));
     }
     if(cam.lights==0u) {return Light();}
-    var high=cam.lights-1u;
     let choice=(u-cam.envP)/(1.-cam.envP);
-    while(low<high) {
-        let mid=(low+high)/2u;
-        if(objects[objects[mid].light].nz.w>choice) {high=mid;} else {low=mid+1u;}
-    }
-    let id=objects[low].light;
+    let chosen=pickEmitter(ltP,ltN,choice);
+    if(chosen.id==none) {return Light();}
+    let id=chosen.id;
+    let pick=chosen.pmf;
     let m=objects[id];
     if(hasStar && m.finish.w==4.) {
         let to=m.offset.xyz-p;
@@ -147,7 +397,7 @@ fn propose(p:vec3f,a:f32,b:f32,u:f32,last:bool,pilot:bool)->Light {
         let d=basis(unit(to))*vec3f(disk(b,k*(2.-k)),1.-k);
         let along=dot(to,d);let lateral=to-along*d;
         let dist=along-sqrt(max(0.,sq(m.x.x)-dot(lateral,lateral)));
-        let pdf=(1.-cam.envP)*m.ny.w/max(1.e-20,tau*height);
+        let pdf=pick/max(1.e-20,tau*height);
         return Light(d,dist,continuum(m,unit(p+dist*d-m.offset.xyz),-d),pdf,false,id,0u,1.);
     }
     if(m.finish.w==8.) {
@@ -178,10 +428,9 @@ fn propose(p:vec3f,a:f32,b:f32,u:f32,last:bool,pilot:bool)->Light {
             dist=sqrt(d2);
             d=to/dist;
         }
-        return Light(d,dist,pointFlux(m,-d,d2)*gain,(1.-cam.envP)*m.ny.w,true,none,u32(m.cone.w),m.lamp.w);
+        return Light(d,dist,pointFlux(m,-d,d2)*gain,pick,true,none,u32(m.cone.w),m.lamp.w);
     }
     if(m.finish.w==6.) {
-        let pick=(1.-cam.envP)*m.ny.w;
         let c=m.cone.x;
         if(c>=1.) {return Light(-m.z.xyz,far,m.emit.xyz,pick,true,none,0u,1.);}
         let z=1.-a*(1.-c);
@@ -197,18 +446,21 @@ fn propose(p:vec3f,a:f32,b:f32,u:f32,last:bool,pilot:bool)->Light {
     // Keep a partly closed projector selectable for neighbours.
     var power=emitted(id,q,-d);
     if(pilot && m.finish.w==5.) {power=mix(power,m.emit.xyz,.5);}
-    return Light(d,length0,power,panelPdf(id,d,length0)*point.w,lampHiddenField(m),none,lampIgnore(m),lampSpecScale(m));
+    return Light(d,length0,power,uniformPanelPdf(m,pick,d,length0)*point.w,lampHiddenField(m),none,lampIgnore(m),lampSpecScale(m));
 }
 struct Split { total:vec3f, diff:vec3f, }
 struct Candidate { p:vec3f, d:vec3f, flux:vec3f, diff:vec3f, distance:f32, star:u32, skip:u32, misW:f32, diffW:f32, }
 fn importance(flux:vec3f)->f32 {return (flux.x+flux.y+flux.z)*(1./3.);}
 fn evaluateCandidate(s:Surface,l:Closure,u:vec3f,last:bool,pilot:bool)->Candidate {
-    var p=surfOffset(s,s.geometric);
-    if(hasFiber && l.fiber) {p=s.point;}
-    var light=propose(p,u.x,u.y,u.z,last,pilot);
+    // Keep one query point across translucent-sheet flips so NEE and BSDF-hit
+    // MIS evaluate the exact same selection PMF.
+    let ltP=select(surfOffset(s,s.geometric),s.point,hasFiber && l.fiber);
+    let ltN=select(vec3f(0),lightPickNormal(s,l),smallLightActive());
+    var p=ltP;
+    var light=propose(p,ltP,ltN,u.x,u.y,u.z,last,pilot);
     if(l.through>0. && dot(light.d,s.axes[2])<0.) {
         p=surfOffset(s,-s.geometric);
-        light=propose(p,u.x,u.y,u.z,last,pilot);
+        light=propose(p,ltP,ltN,u.x,u.y,u.z,last,pilot);
     }
     if(light.pdf<=0. || peak(light.power)<=0.) {return Candidate();}
     if(hasFiber && l.fiber) {p=fiberOrigin(s,light.d);}
