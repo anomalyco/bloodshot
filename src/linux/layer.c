@@ -236,50 +236,93 @@ static Pixel grade(Pixel c, const float *p) {
   RGB v = balance(x, (RGB){p[1], p[2], p[3]});
   for (int i = 0; i < 3; i++) {
     float x = v[i] * (p[10 + i] - p[4 + i]) + p[4 + i];
-    v[i] = copysignf(powf(fabsf(x), 1 / p[7 + i]), x);
+    v[i] = p[7 + i] == 1.f ? x : copysignf(powf(fabsf(x), 1 / p[7 + i]), x);
   }
   v = saturate_ok(v * p[13] + (1 - p[13]) * p[14], p[15]);
   for (int i = 0; i < 3; ++i)
     c[i] = fminf(65504, fmaxf(-65504, v[i])) * c.a;
   return c;
 }
+enum { LAYER_PAR_PIXELS = 16384u };
+static inline void layer_dispatch(Plane a, RowFn fn, void *ctx) {
+  if ((uint64_t)a.w * (uint64_t)a.h >= LAYER_PAR_PIXELS) bs_rows((unsigned)a.h, fn, ctx);
+  else for (unsigned y = 0; y < (unsigned)a.h; y++) fn(ctx, y);
+}
+typedef struct {
+  Plane a;
+  Pixel *tmp;
+  RGB u, v, w, edges[5];
+  float left, top, x1, y1;
+  int nedges;
+  bool valid;
+} ProjectJob;
+static void project_row(void *ctx, unsigned yi) {
+  const ProjectJob *jb = ctx;
+  const Plane a = jb->a;
+  const RGB u = jb->u, v = jb->v, w = jb->w;
+  const int y = (int)yi;
+  Pixel *out = jb->tmp + (size_t)yi * (size_t)a.w;
+  for (int x = 0; x < a.w; x++) {
+    RGB pos = {x + .5f, y + .5f, 1};
+    float z = dot(w, pos), coverage = (jb->valid && z > 0);
+    for (int k = 0; k < jb->nedges; k++)
+      coverage *= unit(dot(jb->edges[k], pos) + .5f);
+    Pixel color = {0};
+    if (coverage) {
+      float s = dot(u, pos) / z, t = dot(v, pos) / z;
+      float dx = (u.x - w.x * s) / z, dy = (v.x - w.x * t) / z,
+            ex = (u.y - w.y * s) / z, ey = (v.y - w.y * t) / z;
+      int taps = fmaxf(dx * dx + dy * dy, ex * ex + ey * ey) > 4 ? 4 : 1;
+      for (int j = 0; j < taps; j++) {
+        float i1 = taps == 1 ? 0 : (j & 1 ? .25f : -.25f),
+              i2 = taps == 1 ? 0 : (j & 2 ? .25f : -.25f);
+        float sx = fmaxf(jb->left, fminf(jb->x1 - .5f, s + dx * i1 + ex * i2)),
+              sy = fmaxf(jb->top, fminf(jb->y1 - .5f, t + dy * i1 + ey * i2));
+        color += bilinear(a, sx - .5f, sy - .5f) * (coverage / taps);
+      }
+    }
+    out[x] = color;
+  }
+}
 static void project(Plane a, Pixel *tmp, const float *p) {
   float x0 = fmaxf(0, p[10]), y0 = fmaxf(0, p[11]), x1 = fminf(a.w, p[12]),
         y1 = fminf(a.h, p[13]);
   RGB u = {p[1], p[4], p[7]}, v = {p[2], p[5], p[8]}, w = {p[3], p[6], p[9]};
-  RGB edges[5] = {u - x0 * w, v - y0 * w, x1 * w - u, y1 * w - v,
-                  (RGB){0, 0, p[14]} - w};
+  ProjectJob jb = {
+      .a = a, .tmp = tmp, .u = u, .v = v, .w = w,
+      .edges = {u - x0 * w, v - y0 * w, x1 * w - u, y1 * w - v, (RGB){0, 0, p[14]} - w},
+      .left = fminf(x0 + .5f, (x0 + x1) * .5f),
+      .top = fminf(y0 + .5f, (y0 + y1) * .5f),
+      .x1 = x1, .y1 = y1, .nedges = p[14] ? 5 : 4,
+      .valid = x1 > x0 && y1 > y0 && p[14] >= 0,
+  };
   for (unsigned i = 0; i < 5; i++) {
-    float norm = hypotf(edges[i].x, edges[i].y);
-    edges[i] =
-        norm > 0 ? edges[i] / norm : (RGB){0, 0, edges[i].z >= 0 ? 1 : -1};
+    float norm = hypotf(jb.edges[i].x, jb.edges[i].y);
+    jb.edges[i] = norm > 0 ? jb.edges[i] / norm : (RGB){0, 0, jb.edges[i].z >= 0 ? 1 : -1};
   }
-  float left = fminf(x0 + .5f, (x0 + x1) * .5f),
-        top = fminf(y0 + .5f, (y0 + y1) * .5f);
-  for (int y = 0; y < a.h; y++)
-    for (int x = 0; x < a.w; x++) {
-      RGB pos = {x + .5f, y + .5f, 1};
-      float z = dot(w, pos),
-            coverage = (x1 > x0 && y1 > y0 && z > 0 && p[14] >= 0);
-      for (int k = 0; k < (p[14] ? 5 : 4); k++)
-        coverage *= unit(dot(edges[k], pos) + .5f);
-      Pixel color = {0};
-      if (coverage) {
-        float s = dot(u, pos) / z, t = dot(v, pos) / z;
-        float dx = (u.x - w.x * s) / z, dy = (v.x - w.x * t) / z,
-              ex = (u.y - w.y * s) / z, ey = (v.y - w.y * t) / z;
-        int taps = fmaxf(dx * dx + dy * dy, ex * ex + ey * ey) > 4 ? 4 : 1;
-        for (int j = 0; j < taps; j++) {
-          float i1 = taps == 1 ? 0 : (j & 1 ? .25f : -.25f),
-                i2 = taps == 1 ? 0 : (j & 2 ? .25f : -.25f);
-          float sx = fmaxf(left, fminf(x1 - .5f, s + dx * i1 + ex * i2)),
-                sy = fmaxf(top, fminf(y1 - .5f, t + dy * i1 + ey * i2));
-          color += bilinear(a, sx - .5f, sy - .5f) * (coverage / taps);
-        }
-      }
-      tmp[y * a.w + x] = color;
-    }
-  memcpy(a.v, tmp, a.w * a.h * sizeof(Pixel));
+  layer_dispatch(a, project_row, &jb);
+  memcpy(a.v, tmp, (size_t)a.w * (size_t)a.h * sizeof(Pixel));
+}
+typedef struct { Plane a; const float *p; float amount; } PixelFxJob;
+static void grade_row(void *ctx, unsigned yi) {
+  const PixelFxJob *jb = ctx;
+  Pixel *row = jb->a.v + (size_t)yi * (size_t)jb->a.w;
+  const float amount = jb->amount, keep = 1 - amount;
+  for (int x = 0; x < jb->a.w; x++)
+    row[x] = keep * row[x] + amount * grade(row[x], jb->p);
+}
+static void invert_row(void *ctx, unsigned yi) {
+  const PixelFxJob *jb = ctx;
+  Pixel *row = jb->a.v + (size_t)yi * (size_t)jb->a.w;
+  for (int x = 0; x < jb->a.w; x++)
+    for (int j = 0; j < 3; j++)
+      row[x][j] = fmaxf(0, row[x].a - row[x][j]);
+}
+static void key_row(void *ctx, unsigned yi) {
+  const PixelFxJob *jb = ctx;
+  Pixel *row = jb->a.v + (size_t)yi * (size_t)jb->a.w;
+  for (int x = 0; x < jb->a.w; x++)
+    row[x] = key(row[x], jb->p);
 }
 #include "fx_color.h"
 #include "fx_grain.h"
@@ -330,7 +373,6 @@ static bool apply(Plane a, Pixel *tmp, const float *p, float amount, const FxInp
   if (p[0]==16) return film_grain(a,p);
   if (p[0]==15) return lookup(a,p,inputs);
   if (p[0]==19) return secondary(a,p,amount);
-  int n = a.w * a.h;
   if (p[0] == 1 && p[1] >= 0 && p[1] <= 250) {
     blur(a, tmp, p[1] * .5f, !p[2]);
     return true;
@@ -391,21 +433,23 @@ static bool apply(Plane a, Pixel *tmp, const float *p, float amount, const FxInp
     if (neutral) return true;
     if (bs_consume_fault())
       return reject("fx_grade compute encoder unavailable");
-    for (int i = 0; i < n; i++)
-      a.v[i] = (1-amount)*a.v[i] + amount*grade(a.v[i], p);
+    PixelFxJob jb = {a, p, amount};
+    layer_dispatch(a, grade_row, &jb);
     return true;
   }
   if (p[0] == 2) {
     if (bs_consume_fault())
       return reject("fx_invert compute encoder unavailable");
-    for (int i = 0; i < n; i++)
-      for (int j = 0; j < 3; j++)
-        a.v[i][j] = fmaxf(0, a.v[i].a - a.v[i][j]);
+    PixelFxJob jb = {a, p, amount};
+    layer_dispatch(a, invert_row, &jb);
     return true;
   }
   if (p[0] == 3 || p[0] == 4) {
-    for (int i = 0; i < n; i++)
-      a.v[i] = key(a.v[i], p);
+    bool chroma = p[0] == 3;
+    if (!(chroma ? p[7] : p[4]) && !(chroma ? p[8] : p[5]))
+      return true;
+    PixelFxJob jb = {a, p, amount};
+    layer_dispatch(a, key_row, &jb);
     return true;
   }
   return reject("unsupported Linux effect");
