@@ -23,7 +23,10 @@ fn skyCell(i:u32,dir:vec3f)->Light {
     return Light(dir,far,v.xyz*cam.env.y,cam.envP*(cell(i+1u).w-v.w)/area,false,none,0u,1.);
 }
 fn skyEval(d:vec3f)->Light {
-    var u=fract(.5+(cam.env.z-atan2(d.x,d.z))/tau);
+    // WGSL atan2(0, 0) is indeterminate; match CPU atan2f(0, 0) == 0 at poles.
+    var az=0.;
+    if(d.x!=0. || d.z!=0.) {az=atan2(d.x,d.z);}
+    var u=fract(.5+(cam.env.z-az)/tau);
     let v=acos(clamp(d.y,-1.,1.))/pi;
     if(domeLinear() && u>=1.) {u=0.;}
     let q=min(cam.skySize-1u,vec2u(vec2f(u,v)*vec2f(cam.skySize)));
