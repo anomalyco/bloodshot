@@ -2,8 +2,8 @@
 // WIC silently accepts truncated or corrupt GIFs and fills missing pixels with black.
 // Validates the GIF87a/GIF89a header, Logical Screen Descriptor, caller dimension/pixel
 // caps, global/local color tables, extension and image sub-block framing, each frame's
-// LZW bitstream (exact decoded pixel count, valid dictionary codes, and EOI), at least
-// one image frame, and the trailing 0x3B trailer at EOF with no heap allocation.
+// LZW bitstream (exact decoded pixel count and valid dictionary codes), at least one
+// image frame, and the 0x3B trailer (ignoring trailing bytes after it) with no heap allocation.
 #ifndef BLOODSHOT_WIN_GIF_CHECK_H
 #define BLOODSHOT_WIN_GIF_CHECK_H
 
@@ -72,7 +72,7 @@ static inline bool bs_gif_lzw_valid(const uint8_t *data, size_t len,
     uint8_t blk = data[pos++];
     if (blk == 0u) {
       *pos_io = pos;
-      return total_bytes > 0u && saw_eoi && decoded_px == expected_px;
+      return total_bytes > 0u && decoded_px == expected_px;
     }
     if ((size_t)blk > len - pos)
       return false;
@@ -141,7 +141,7 @@ static inline bool bs_gif_valid(const uint8_t *data, size_t len,
   while (pos < len) {
     uint8_t intro = data[pos++];
     if (intro == 0x3Bu)
-      return saw_image && pos == len;
+      return saw_image;
     if (intro == 0x21u) {
       if (pos >= len)
         return false;
