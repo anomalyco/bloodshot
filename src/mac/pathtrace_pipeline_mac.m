@@ -395,14 +395,18 @@ static MTLComputePipelineDescriptor *trace_pipeline_desc(id<MTLFunction> fn,
 }
 
 // Keep radiance sums un-reassociated and FMA contraction expression-local so
-// generic and specialized PSOs stay bit-identical under MTLMathModeRelaxed.
-static NSString *const k_trace_prefix =
-    @"#define SPECIALIZE 1\n#pragma clang fp reassociate(off) contract(on)\n";
+// generic and specialized PSOs stay consistent under MTLMathModeRelaxed.
+// Gate on macOS 15+ alongside MTLMathModeRelaxed so older OSes stay untouched.
+static NSString *trace_source_prefix(void) {
+    if (@available(macOS 15.0,*))
+        return @"#define SPECIALIZE 1\n#pragma clang fp reassociate(off) contract(on)\n";
+    return @"#define SPECIALIZE 1\n";
+}
 
 static MTLCompileOptions *trace_compile_options(bool generic, uint64_t *mathMode,
                                                 uint64_t *mathFP, uint64_t *optLevel) {
     // Relaxed math lowers strict IEEE divides to fast reciprocals while keeping
-    // Inf and NaN semantics intact; k_trace_prefix blocks reassociation and
+    // Inf and NaN semantics intact; trace_source_prefix blocks reassociation and
     // cross-statement FMA. Keep the same transcendental implementations.
     MTLCompileOptions *options=[MTLCompileOptions new];
     *mathMode=0; *mathFP=0; *optLevel=0;
@@ -524,7 +528,7 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
     const bool needDigest = canCache && slot->digest.hi==0 && slot->digest.lo==0;
     if (!slot->lib && (needDigest || !canCache)) {
         NSString *body=surfaceOnly ? bs_trace_surface_msl(motion) : bs_trace_ray_msl(motion);
-        source=[k_trace_prefix stringByAppendingString:body];
+        source=[trace_source_prefix() stringByAppendingString:body];
         options=trace_compile_options(generic,&mathMode,&mathFP,&optLevel);
         if (needDigest)
             slot->digest=source_digest(device,motion,surfaceOnly,mathMode,mathFP,optLevel,source);
@@ -579,7 +583,7 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
             const uint64_t tLib = logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
             if (!source) {
                 NSString *body=surfaceOnly ? bs_trace_surface_msl(motion) : bs_trace_ray_msl(motion);
-                source=[k_trace_prefix stringByAppendingString:body];
+                source=[trace_source_prefix() stringByAppendingString:body];
                 options=trace_compile_options(generic,&mathMode,&mathFP,&optLevel);
             }
             id<MTLLibrary> lib=[device newLibraryWithSource:source options:options error:&failure];
