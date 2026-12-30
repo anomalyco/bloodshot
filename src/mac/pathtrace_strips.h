@@ -203,7 +203,7 @@ static BsStripGrid trace_strip_dims(id<MTLDevice> dev, const BsTrace *frame, boo
 static id<MTLComputeCommandEncoder> open_trace_encoder(
     id<MTLCommandBuffer> cb, const char *what, id<MTLComputePipelineState> pipeline,
     BsTraceProgram *program, Accel tree, BsTrace *frame, const BsTraceExtra *traceExtra,
-    id<MTLTexture> dst, id<MTLTexture> backdrop, bool volume, bool backdropBarrier,
+    id<MTLTexture> dst, id<MTLTexture> backdrop, bool volume, bool firstTile,
     simd_uint2 start, simd_uint2 origin, simd_uint2 full, char *err, size_t cap) {
     const float *c = frame->camera;
     id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, what, err, cap);
@@ -260,12 +260,13 @@ static id<MTLComputeCommandEncoder> open_trace_encoder(
     if (c[BS_CAM_HISTORY_COUNT] > 0) [ce setTexture:features.localPoint atIndex:9];
     if (c[BS_CAM_DENOISE_PASSES] > 0 && (c[BS_CAM_SPLIT_GLASS] > 0 || c[BS_CAM_GPU_SUN_INDEX] > 0))
         [ce setTexture:glints atIndex:5];
-    if (backdrop) {
-        if (backdropBarrier) [ce memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-        [ce setTexture:backdrop atIndex:3];
-    } else {
-        [ce setTexture:nil atIndex:3];
+    // The crop blit clears the backing buffer. Declare the same resource
+    // on its first texture writer so Metal can order the two encoders.
+    if (firstTile) {
+        if (dst.buffer) [ce useResource:dst.buffer usage:MTLResourceUsageWrite];
+        [ce memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
     }
+    [ce setTexture:backdrop atIndex:3];
     return ce;
 }
 
