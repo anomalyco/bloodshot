@@ -144,9 +144,10 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
     Path p=Path(primary(lens,pos,n),1u,none,vec3(1),vec3(0),baseSpread,false,false);
     MediumStack media=emptyMedia();
     uint thinCross=0u,maxDepth=uint(cam.quality.y);
-    float pdf=0.,lastDist=0.,width=0.,minAlpha=0.,walked=0.,opacity=0.,lambda=0.;
-    vec3 lastLtPos=vec3(0),lastLtN=vec3(0);
-    bool fogPath=true;
+    float pdf=0.,lastDist=0.,width=0.,minAlpha=0.,walked=0.,opacity=0.,lambda=0.,apparent=0.;
+    vec3 lastLtPos=vec3(0),lastLtN=vec3(0),guideTint=vec3(1);
+    bool fogPath=true,keepGlassN=false;
+    bool guideChain=hasGlass && (cam.mode&0x80000000u)!=0u && !split;
     bool splitActive=false;
     Ray splitRay=p.ray;
     vec3 splitWeight=vec3(0);
@@ -159,7 +160,7 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
             media=emptyMedia();
             thinCross=0u; maxDepth=uint(cam.quality.y);
             pdf=0.; lastDist=0.; width=splitWidth; minAlpha=0.; walked=0.; opacity=0.; lambda=0.;
-            fogPath=false;
+            fogPath=false; guideChain=false;
             n=Net(n0.seed^0x5bd1e995u,n0.index);
         }
         for (uint depth=branch;depth<=maxDepth;depth++) {
@@ -176,11 +177,13 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
                 applyMist(r,hit.t,n,0u,depth==0u ? 0. : walked,opacity,p.weight,result.light);
             }
             if (hasPane && depth==0u && p.mask==4u) { result.id=paneImage; p.lastGloss=vec3(1); }
+            if (hasGlass && p.mask!=1u) guideChain=false;
             if (hit.id==none) {
                 uint back=depth==0u && cam.backdrop!=none ? pixel : none;
                 result.light+=p.weight*escaped(r.d,pdf,back,terminal);
                 break;
             }
+            if (hasGlass && guideChain) apparent+=hit.t/(p.inside!=none ? objects[p.inside].medium.w : 1.);
             if (depth==0u) {
                 if (!hasPane || result.id!=paneImage) result.id=hit.id;
                 result.normalZ.w=hit.t*dot(r.d,lens.axes[2]);
@@ -253,10 +256,11 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
                     width+=flight*p.spread; p.spread=max(p.spread,.35);
                     float fg=cam.tuning.w;
                     if (fg>0.) minAlpha=max(minAlpha,saturate(.35*(fg/(fg+1.))));
-                    p.lastGloss=vec3(0); p.receiver=false; fogPath=false;
+                    p.lastGloss=vec3(0); p.receiver=false; fogPath=false; guideChain=false;
                     pdf=0.; lastDist=0.; lastLtPos=p.ray.o; lastLtN=vec3(0); p.mask=4u;
                     continue;
                 }
+                if (guideChain && peak(sigmaA)>0.) guideTint*=exp(-sigmaA*hit.t);
             }
             if (m.finish.w>0. || (!terminal && m.medium.w<=1. && m.pbr.y==0. && peak(m.emit.xyz)>0.)) {
                 if (hasGlass && p.receiver && p.caustic && p.inside==none && autoClearShadow()) break;
@@ -312,15 +316,28 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
             float clear=solid ? m.lamp.w : 0.;
             bool isGlass=solid &&
                          (clear>=1. || (!s.front && p.inside!=none) || mediumHas(media,hit.id) || residual<clear);
-            if (depth==0u) {
-                result.normalZ.xyz=s.axes[2];
+            bool glassBumped=false,smoothCover=false;
+            if (hasGlass && guideChain && solid && clear>=1.) {
+                float tr=m.finish.w==0. ? m.lamp.y : 0.;
+                glassBumped=(hasMaps && m.maps.y>0. && m.detail.y>0.) ||
+                            (hasDetail && (m.finish.y>0. || m.z.w>0.)) || tr>.06;
+                smoothCover=!glassBumped && (m.finish.w==0. || m.finish.w==-6.);
+            }
+            if (depth==0u || (hasGlass && guideChain && !smoothCover)) {
+                if (!keepGlassN) result.normalZ.xyz=s.axes[2];
+                if (depth==0u && glassBumped) keepGlassN=true;
+                if (depth>0u) {
+                    result.normalZ.w=apparent;
+                    if (result.id!=paneImage) result.id=hit.id;
+                }
                 vec3 tint=s.base*mix(s.ao,1.,s.metal);
                 if (hasFuzz && !isGlass && m.finish.w==0. && m.fuzz.w>0.) {
                     float ef=fuzzLtc(max(1.e-5,saturate(dot(-r.d,s.axes[2]))),clamp(m.surface.x,.01,1.)).z;
                     tint=mix(tint,saturate(m.fuzz.xyz)*s.ao,saturate(saturate(m.fuzz.w)*ef));
                 }
+                if (hasGlass && depth>0u && guideChain) tint*=guideTint;
                 result.tintRough=isGlass ? vec4(1,1,1,-.5) : vec4(max(tint,vec3(.002)),s.rough);
-                if (hasPrint && m.finish.w==0. && m.lamp.x>0.) {
+                if (depth==0u && hasPrint && m.finish.w==0. && m.lamp.x>0.) {
                     vec3 ink=m.cone.xyz;
                     if (hasMaps && m.maps.x!=0.) ink*=s.base/max(m.base.xyz,vec3(1.e-5));
                     result.light+=printNegative(ink)*(m.lamp.x/max(1.e-5,cam.quality.w));
@@ -328,6 +345,7 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
                     p.weight*=1.-m.lamp.x;
                 }
             }
+            if (hasGlass && !smoothCover) guideChain=false;
             uint bounce=4u|(4u<<uint(m.closeY.w));
             if (isGlass) {
                 vec3 sn=s.axes[2];
@@ -374,6 +392,8 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
                         p.mask=bounce;
                         p.lastGloss=vec3(1);
                         p.receiver=false;
+                        if (guideChain) result.id=paneImage;
+                        guideChain=false;
                         pdf=0.; lastDist=0.;
                     }
                     p.ray=Ray(surfOffset(s,transmit ? -s.geometric : s.geometric),d);
@@ -406,6 +426,7 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
                         p.spread*=eta;
                         p.caustic=true;
                     }
+                    if (trRough>.06) guideChain=false;
                     float trAlpha=max(1.e-4,trRough*trRough);
                     p.spread=max(p.spread,trAlpha);
                     float fg=cam.tuning.w;
@@ -439,7 +460,8 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
                     if (abs(eta-1.)<1.e-4 && thinCross<16u) { thinCross++; maxDepth++; }
                 } else {
                     if (spectral) lambda=0.;
-                    if (!tir) p.receiver=false;
+                    if (!tir) { p.receiver=false; if (guideChain) result.id=paneImage; }
+                    guideChain=false;
                     p.mask=bounce;
                     p.lastGloss=vec3(1);
                 }

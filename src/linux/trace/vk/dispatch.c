@@ -178,7 +178,7 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
   bool has_ext=world_has_mat_ext(w,bits);
   size_t ext_bytes=has_ext ? (((size_t)w->count*12u+15u)&~(size_t)15u) : 0;
   size_t cam_bytes=sizeof(Batch)+tail+ext_bytes;
-  Batch b={.width=e->width,.height=e->height,.mode=e->control,.count=w->c[BS_CAM_SPP],
+  Batch b={.width=e->width,.height=e->height,.mode=e->control|(e->guide ? 0x80000000u : 0u),.count=w->c[BS_CAM_SPP],
     .draws=w->count,.lights=w->light_count,.sky=v->atlas.offset,.light_tree=lt ? 1u : 0u,.env_p=w->env_p,
     .sw=w->dome ? w->dome->width : 1,.sh=w->dome ? w->dome->height : 1,
     .backdrop=e->backdrop ? 0 : UINT32_MAX,.panes=w->panes ? 1u : 0u,.map_pitch=w->map_pitch,.pilots=w->pilots,.mists=w->mists,

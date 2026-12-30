@@ -137,8 +137,8 @@ Lens lensAt(float time) {
     vec4 q=cam.aim+(cam.closeAim-cam.aim)*t;
     vec3 f=unit(q.xyz-p.xyz);
     float spin=cam.bank.y-cam.bank.x;
-    float turns=spin/360.;
-    float wrap=sign(turns)*floor(abs(turns)+.5);
+    float sa=abs(spin),sn=floor(sa/360.);
+    float wrap=sign(spin)*(sn+step(180.,sa-360.*sn));
     vec3 r=cameraRight(f,cam.bank.x+t*(spin-360.*wrap));
     if (hasCamMotion && t>0.) {
         vec3 a=unit(cam.aim.xyz-cam.eye.xyz);
