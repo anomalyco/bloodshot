@@ -1,12 +1,35 @@
 struct Light { d:vec3f, length:f32, power:vec3f, pdf:f32, delta:bool, star:u32, skip:u32, specularScale:f32, }
 fn balance(a:f32,b:f32)->f32 {return 1./(1.+sq(b/max(1.e-30,a)));}
 fn cell(i:u32)->vec4f {return bitcast<vec4f>(texelAt(cam.skyOffset+i));}
+fn domeLinear()->bool {return hasEnvLinear && cam.env.x>0. && cam.env.x!=floor(cam.env.x);}
+// Match dome.c: repeat in longitude (u), clamp to edge in latitude (v).
+fn domeBilinear(u:f32,v:f32)->vec3f {
+    let fw=f32(cam.skySize.x);let fh=f32(cam.skySize.y);
+    let fx=u*fw-.5;let fy=clamp(v*fh-.5,0.,fh-1.);
+    let ix=floor(fx);let iy=floor(fy);
+    let tx=fx-ix;let ty=fy-iy;
+    let w=i32(cam.skySize.x);
+    let x0=u32(((i32(ix)%w)+w)%w);let x1=(x0+1u)%cam.skySize.x;
+    let y0=u32(iy);let y1=min(y0+1u,cam.skySize.y-1u);
+    let r0=y0*cam.skySize.x;let r1=y1*cam.skySize.x;
+    return mix(mix(cell(r0+x0).xyz,cell(r0+x1).xyz,tx),
+               mix(cell(r1+x0).xyz,cell(r1+x1).xyz,tx),ty);
+}
 fn skyCell(i:u32,dir:vec3f)->Light {
     let v=cell(i);
     let a=pi/f32(cam.skySize.y);
     let b=(f32(i/cam.skySize.x)+.5)*a;
     let area=(2.*tau/f32(cam.skySize.x))*sin(b)*sin(.5*a);
     return Light(dir,far,v.xyz*cam.env.y,cam.envP*(cell(i+1u).w-v.w)/area,false,none,0u,1.);
+}
+fn skyEval(d:vec3f)->Light {
+    var u=fract(.5+(cam.env.z-atan2(d.x,d.z))/tau);
+    let v=acos(clamp(d.y,-1.,1.))/pi;
+    if(domeLinear() && u>=1.) {u=0.;}
+    let q=min(cam.skySize-1u,vec2u(vec2f(u,v)*vec2f(cam.skySize)));
+    var light=skyCell(q.y*cam.skySize.x+q.x,d);
+    if(domeLinear()) {light.power=domeBilinear(u,v)*cam.env.y;}
+    return light;
 }
 fn distantDisks(d:vec3f,pdf:f32)->vec3f {
     var sum=vec3f(0);
@@ -37,10 +60,7 @@ fn distantDisks(d:vec3f,pdf:f32)->vec3f {
 fn escapeDirect(d:vec3f,pdf:f32)->vec3f {
     var sky=vec3f(0);
     if(cam.envP>0.) {
-        let u=fract(.5+(cam.env.z-atan2(d.x,d.z))/tau);
-        let v=acos(clamp(d.y,-1.,1.))/pi;
-        let q=min(cam.skySize-1u,vec2u(vec2f(u,v)*vec2f(cam.skySize)));
-        let light=skyCell(q.y*cam.skySize.x+q.x,d);
+        let light=skyEval(d);
         sky+=light.power*select(1.,balance(pdf,light.pdf),pdf>0.);
     }
     return sky+distantDisks(d,pdf);
@@ -49,10 +69,7 @@ fn escape(d:vec3f,pdf:f32,back:u32)->vec3f {
     var sky=cam.sky.xyz+cam.dome.xyz*pow(saturate(d.y),cam.dome.w);
     if(back!=none) {sky=aux[back].xyz;}
     else if(cam.envP>0.) {
-        let u=fract(.5+(cam.env.z-atan2(d.x,d.z))/tau);
-        let v=acos(clamp(d.y,-1.,1.))/pi;
-        let q=min(cam.skySize-1u,vec2u(vec2f(u,v)*vec2f(cam.skySize)));
-        let light=skyCell(q.y*cam.skySize.x+q.x,d);
+        let light=skyEval(d);
         sky+=light.power*select(1.,balance(pdf,light.pdf),pdf>0.);
     }
     return sky+distantDisks(d,pdf);
@@ -387,12 +404,17 @@ fn propose(p:vec3f,ltP:vec3f,ltN:vec3f,a:f32,b:f32,u:f32,last:bool,pilot:bool)->
             let mid=(low+end)/2u;
             if(cell(mid).w<=a) {low=mid;} else {end=mid;}
         }
-        let t=(a-cell(low).w)/max(1.e-20,cell(low+1u).w-cell(low).w);
-        let phi=tau*(.5-(f32(low%cam.skySize.x)+t)/f32(cam.skySize.x))+cam.env.z;
+        let c0=cell(low).w;let span=cell(low+1u).w-c0;
+        var t=(a-c0)/max(1.e-20,span);
+        if(domeLinear()) {if(span>0.) {t=saturate((a-c0)/span);} else {t=0.;}}
+        let fx=(f32(low%cam.skySize.x)+t)/f32(cam.skySize.x);
+        let phi=tau*(.5-fx)+cam.env.z;
         let k=pi/f32(cam.skySize.y);let y=f32(low/cam.skySize.x);
         let mu=mix(cos(k*y),cos(k*(y+1.)),b);
         let r=sqrt(saturate(1.-mu*mu));
-        return skyCell(low,vec3f(r*sin(phi),mu,r*cos(phi)));
+        var light=skyCell(low,vec3f(r*sin(phi),mu,r*cos(phi)));
+        if(domeLinear()) {light.power=domeBilinear(fx,acos(clamp(mu,-1.,1.))/pi)*cam.env.y;}
+        return light;
     }
     if(cam.lights==0u) {return Light();}
     let choice=(u-cam.envP)/(1.-cam.envP);

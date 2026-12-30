@@ -6,7 +6,8 @@
 enum { MapsOn=1, GlossOn=2, GlassOn=4, DetailOn=8, CoatOn=16, AirOn=32, DiOn=64, GridOn=128,
        PaneOn=256, StarOn=512, PaintOn=1024, LocalOn=2048, SkinOn=4096, FiberOn=8192, FuzzOn=16384, PomOn=32768,
        TriOn=65536, SpecAaOn=131072, AlphaOn=262144, DispersionOn=524288,
-       Paged=1048576, FireOn=2097152, MediaOn=4194304, Cache=12 };
+       HoldoutOn=1048576, EnvLinearOn=2097152,
+       Paged=4194304, FireOn=8388608, MediaOn=16777216, Cache=12 };
 typedef struct {
   uint64_t used;
   unsigned key;
@@ -147,6 +148,8 @@ static unsigned capability(const Exposure *e) {
   }
   if (w->alpha) key|=AlphaOn|MapsOn;
   if (w->dispersion) key|=DispersionOn;
+  if (w->holdout) key|=HoldoutOn;
+  if (w->dome && c[BS_CAM_HDRI_SOURCE]>0.f && c[BS_CAM_HDRI_SOURCE]!=floorf(c[BS_CAM_HDRI_SOURCE])) key|=EnvLinearOn;
   if (!(key&MapsOn)) key&=~(TriOn|SpecAaOn);
   // Keep DispersionOn exact even for Generic: it disables autoClearShadow().
   if (e->control&Generic) key|=(Paged-1u)&~(unsigned)DispersionOn;
@@ -156,7 +159,7 @@ static unsigned capability(const Exposure *e) {
 // A bounded LRU of entry points. A generic spatial PSO may include grid
 // and DI code but must never issue or compile these passes on an empty grid.
 static const char *const wgsl_flags[]={"Maps","Gloss","Glass","Detail","Coat","Air","DI","Grid","Pane","Star","Paint","Local",
-    "Skin","Fiber","Fuzz","Pom","Triplanar","SpecAa","Alpha","Dispersion"};
+    "Skin","Fiber","Fuzz","Pom","Triplanar","SpecAa","Alpha","Dispersion","Holdout","EnvLinear"};
 static_assert((1u<<(sizeof wgsl_flags/sizeof wgsl_flags[0]))==Paged,"wgsl_flags must match Paged");
 static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool bake) {
   Kernels *p=sc->cache;

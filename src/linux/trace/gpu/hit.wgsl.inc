@@ -112,7 +112,8 @@ fn normal(id:u32,delta:u32,t:f32)->vec3f {
     return a+(vec3f(vertexAt(id+delta).a.w,vertexAt(id+delta).b.xy)-a)*t;
 }
 var<private> covKey: u32 = 0u;
-// Mirrors pt_alpha_binding() in world.h (BS_DRAW_HOLDOUT_BIT = 65536).
+// Mirrors pt_is_holdout() and pt_alpha_binding() in world.h (BS_DRAW_HOLDOUT_BIT = 65536).
+fn isHoldout(m:Object)->bool {return abs(m.pbr.w)>65536.;}
 fn alphaBinding(m:Object)->f32 {
     let tag=abs(m.pbr.w)-1.;
     return select(tag,tag-65536.,tag>=65536.);

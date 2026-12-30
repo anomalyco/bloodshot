@@ -119,17 +119,6 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
             if(sample.id!=paneImage) {sample.id=hit.id;}
             sample.normalZ.w=hit.t*dot(r.d,lens0.axes[2]);
         } else if(branch==0u && depth==1u) {sample.second=hit.t;}
-        if(hasLocal && !terminal && fogPath && inside==none && cam.fog0.x>0.) {
-            let fog=analyticFog(r.o,r.d,hit.t,fogDist,fogOp);
-            if(fog.w>0.) {
-                let add=weight*(fog.w*fog.xyz);
-                sample.light+=add;
-                weight*=1.-fog.w;
-                if(hasMedia && depth==0u && mask==1u) {sample.vol+=add;sample.trans*=1.-fog.w;}
-                fogOp=min(cam.fog1.w,fogOp+(1.-fogOp)*fog.w);
-            }
-            fogDist+=hit.t;
-        }
         let m=objects[hit.id];
         if(hasGlass && inside!=none) {
             let medium=objects[inside];
@@ -188,6 +177,33 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 receiver=false;
                 continue;
             }
+        }
+        if(hasHoldout && depth==0u && mask==1u && isHoldout(m)) {
+            var bg=vec3f(0);
+            if(cam.backdrop!=none) {bg=aux[cam.backdrop+(p.y-cam.origin)*cam.size.x+p.x].xyz;}
+            var backing=bg*(1.-m.lamp.x);
+            if(hasMedia) {sample.sky=weight*backing;}
+            if(m.lamp.x>0.) {
+                var ink=m.cone.xyz;
+                if(hasMaps && m.maps.x>0.) {
+                    let hs=surface(hit,r,time,width+spread*hit.t,lens0.axes,true,false);
+                    ink*=hs.base/max(m.base.xyz,vec3f(1.e-5));
+                }
+                backing+=negative(ink)*(m.lamp.x/max(1.e-5,cam.quality.w));
+            }
+            sample.light+=weight*backing;
+            break;
+        }
+        if(hasLocal && !terminal && fogPath && inside==none && cam.fog0.x>0.) {
+            let fog=analyticFog(r.o,r.d,hit.t,fogDist,fogOp);
+            if(fog.w>0.) {
+                let add=weight*(fog.w*fog.xyz);
+                sample.light+=add;
+                weight*=1.-fog.w;
+                if(hasMedia && depth==0u && mask==1u) {sample.vol+=add;sample.trans*=1.-fog.w;}
+                fogOp=min(cam.fog1.w,fogOp+(1.-fogOp)*fog.w);
+            }
+            fogDist+=hit.t;
         }
         if(m.finish.w>0. || (!terminal && m.medium.w<=1. && m.pbr.y==0. && peak(m.emit.xyz)>0.)) {
             // The forward pass owns E→opaque→glass→tagged spot.
