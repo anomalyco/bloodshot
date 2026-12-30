@@ -66,28 +66,132 @@ priv fn prepend_transparent_clear(mut quads: Vec<ui.engine.QuadInst>, w: f32, h:
     quads[0] = clear
 }
 
-/// Quick UTF-8 gate: every codepoint >= U+0580 (all RTL, Arabic-Indic, and BiDi
-/// control scalars start at U+0590) begins with a byte >= 0xD6.
-priv fn slice_may_need_bidi(bytes: [u8], off: u64, len: u64) -> bool {
+/// Quick UTF-8 gate: built-in faces (< FACE_USER) may need Fontconfig fallback
+/// on any non-ASCII byte (>= 0x80); user faces stay pinned and only need BiDi
+/// splitting (all RTL, Arabic-Indic, and BiDi controls start at U+0590, >= 0xD6).
+priv fn slice_may_need_linux_split(bytes: [u8], off: u64, len: u64, face: u8) -> bool {
+    let min_byte = if face < ui.FACE_USER { 0x80u8 } else { 0xD6u8 }
     for i in off..(off + len) {
-        if bytes[i] >= 0xD6u8 { return true }
+        if bytes[i] >= min_byte { return true }
     }
     false
 }
 
-/// On Linux, `pkg/ui`'s HarfBuzz shaper guesses one direction for an entire `TextRun`
-/// without UAX #9 BiDi splitting. Split mixed-direction single-line runs into
-/// visual-order sub-runs via FriBidi; pure-LTR passes return `.None` with zero allocations.
-priv fn split_linux_bidi_runs(
-    runs: [ui.engine.TextRun], bytes: [u8], scale: f32,
-) -> Option<(Vec<ui.engine.TextRun>, Vec<u8>)> needs { Host } {
+priv fn linux_slot_in_use(sh: CaptureShell, slot: u8) -> bool {
+    for s in sh.user_font_slots { if s == slot { return true } }
+    for f in sh.fallback_fonts { if f.slot == slot { return true } }
+    for i in 0..sh.window.core.fb.runs.len() {
+        if sh.window.core.fb.runs[i].face == slot { return true }
+    }
+    false
+}
+
+/// Registers a Linux Fontconfig fallback face in a free high user slot on `sh`
+/// once per distinct `(spec, weight)`, keeping `TextHost` and `Scene.fonts` untouched.
+priv fn ensure_linux_fallback_font(
+    mut sh: CaptureShell, spec: str, weight: u8,
+) -> Option<u8> needs { ui.WindowHost, Host } {
+    for f in sh.fallback_fonts {
+        if f.weight == weight && f.spec == spec { return .Some(f.slot) }
+    }
+    let cand = 255u32
+    let min_slot = ui.FACE_USER.to_u32()
+    while cand >= min_slot {
+        let slot = cand.to_u8()
+        if !linux_slot_in_use(sh, slot) {
+            let ok = if sh.target_4x != 0 {
+                Host.canvas_4x_font(sh.target_4x, cand, spec, weight.to_u32()) != 0
+            } else {
+                sh.window.font(slot, spec, weight)
+            }
+            if !ok { return .None }
+            sh.fallback_fonts.push(FontSpec { slot, spec: spec.clone(), weight })
+            return .Some(slot)
+        }
+        cand -= 1u32
+    }
+    .None
+}
+
+/// Keeps a baseline-shifted fallback sub-run clipped to the original run box.
+priv fn fallback_sub_clip(tr: ui.engine.TextRun, r: [f32; 4]) -> simd<f32, 4> {
+    if (tr.align & ui.engine.RUN_CLIP_INDEX) != 0u8 || (std.f32.is_finite(tr.fade_y) && tr.fade_y > 0.0) {
+        return tr.clip
+    }
+    let sh = std.simd.f32x2.to_array(tr.shift)
+    let x0 = r[0] + (if std.f32.is_finite(sh[0]) { sh[0] } else { 0.0 })
+    let y0 = r[1] + (if std.f32.is_finite(sh[1]) { sh[1] } else { 0.0 })
+    let c = std.simd.f32x4.to_array(tr.clip)
+    if c[0] != 0.0 || c[1] != 0.0 || c[2] != 0.0 || c[3] != 0.0 {
+        let ix0 = std.num.max<f32>(x0, c[0])
+        let iy0 = std.num.max<f32>(y0, c[1])
+        let ix1 = std.num.min<f32>(x0 + r[2], c[0] + c[2])
+        let iy1 = std.num.min<f32>(y0 + r[3], c[1] + c[3])
+        return std.simd.f32x4.from_array([ix0, iy0, std.num.max<f32>(0.0, ix1 - ix0), std.num.max<f32>(0.0, iy1 - iy0)])
+    }
+    std.simd.f32x4.from_array([x0, y0, r[2], r[3]])
+}
+
+priv fn append_linux_sub_runs(
+    tr: ui.engine.TextRun, r: [f32; 4], zoom_x: f32, zoom_y: f32,
+    count: u64, spans: [u32], xy: [f32], sub_faces: [u8], rewritten: [u8],
+    mut out_runs: Vec<ui.engine.TextRun>, mut out_bytes: Vec<u8>,
+) {
+    let size_pt = tr.size_milli.to_f32() / 16.0
+    let nat_x = r[0] / zoom_x
+    let nat_y = r[1] / zoom_y
+    let nat_w = r[2] / zoom_x
+    let nat_h = r[3] / zoom_y
+    let total_w = xy[count * 2]
+    let al = tr.align & 3u8
+    let ox = nat_x + if al == 1u8 && total_w < nat_w {
+        (nat_w - total_w) * 0.5
+    } else if al == 2u8 && total_w < nat_w {
+        nat_w - total_w
+    } else { 0.0 }
+    let max_h = size_pt * (ui.engine.RUN_WRAP_HEIGHT_RATIO - 0.05)
+    for k in 0..count {
+        let sub_off = spans[k * 4].to_u64()
+        let sub_len = spans[k * 4 + 1].to_u64()
+        let sx = ox + xy[k * 2]
+        let dy = xy[k * 2 + 1]
+        let rem_w = (nat_x + nat_w) - sx
+        let new_off = out_bytes.len()
+        if rem_w <= 1.0 || sub_len == 0 || new_off > std.u32.MAX.to_u64() - sub_len {
+            continue
+        }
+        let (ry, rh, sub_clip) = if dy != 0.0 {
+            let new_h = if nat_h < max_h { std.num.min<f32>(nat_h + 2.0 * dy.abs(), max_h) } else { nat_h }
+            let new_y = nat_y + dy - 0.5 * (new_h - nat_h)
+            (new_y * zoom_y, new_h * zoom_y, fallback_sub_clip(tr, r))
+        } else {
+            (r[1], r[3], tr.clip)
+        }
+        for b in sub_off..(sub_off + sub_len) { out_bytes.push(rewritten[b]) }
+        out_runs.push(ui.engine.TextRun {
+            rect: std.simd.f32x4.from_array([sx * zoom_x, ry, rem_w * zoom_x, rh])
+            clip: sub_clip, byte_off: new_off.to_u32(), byte_len: sub_len.to_u32()
+            face: sub_faces[k], align: tr.align & 0xFCu8, ..tr
+        })
+    }
+}
+
+/// On Linux, `pkg/ui`'s HarfBuzz shaper guesses one direction per `TextRun` (no UAX #9
+/// BiDi) and keeps only one static Latin fallback face (no `FC_CHARSET` lookup). Split
+/// mixed-direction and fallback-needing single-line runs into visual-order, single-face
+/// sub-runs matching `src/linux/text.c`; ASCII passes return `.None` with zero allocations.
+priv fn split_linux_text_runs(
+    mut sh: CaptureShell, bytes: [u8], scale: f32,
+) -> Option<(Vec<ui.engine.TextRun>, Vec<u8>)> needs { ui.WindowHost, Host } {
     if !(std.os.target() is .Linux) { return .None }
-    let any = for i in 0..runs.len {
-        let tr = runs[i]
+    let n_runs = sh.window.core.fb.runs.len()
+    let any = for i in 0..n_runs {
+        let tr = sh.window.core.fb.runs[i]
         let off = tr.byte_off.to_u64()
         let len = tr.byte_len.to_u64()
         if tr.size_milli != 0u16 && len > 0 && len <= 65536 && tr.rgba[3] != 0u8
-            && off <= bytes.len && len <= bytes.len - off && slice_may_need_bidi(bytes, off, len) {
+            && off <= bytes.len && len <= bytes.len - off
+            && slice_may_need_linux_split(bytes, off, len, tr.face) {
             break true
         }
     } else { false }
@@ -96,8 +200,8 @@ priv fn split_linux_bidi_runs(
     let out_runs: Vec<ui.engine.TextRun> = []
     let out_bytes: Vec<u8> = []
     let banded_mask = ui.engine.RUN_BANDED | ui.engine.RUN_CLIP_INDEX
-    for i in 0..runs.len {
-        let tr = runs[i]
+    for i in 0..n_runs {
+        let tr = sh.window.core.fb.runs[i]
         let off = tr.byte_off.to_u64()
         let len = tr.byte_len.to_u64()
         let r = std.simd.f32x4.to_array(tr.rect)
@@ -114,51 +218,48 @@ priv fn split_linux_bidi_runs(
             && off <= bytes.len && len <= bytes.len - off
             && std.f32.is_finite(r[0]) && std.f32.is_finite(r[2]) && r[2] > 1.0 && r[3] > 1.0
             && !ui.engine.text_run_is_wrapped(tr.align, size_pt, nat_h)
-            && slice_may_need_bidi(bytes, off, len)
+            && slice_may_need_linux_split(bytes, off, len, tr.face)
         let count = 0u64
         if eligible {
             provide { Arena } {
-                let spans = std.slice.new<u32>(len * 2, 0u32)
-                let xs = std.slice.new<f32>(len + 1, 0.0)
-                let rewritten = std.slice.new<u8>(len * 4, 0u8)
+                let spans = std.slice.new<u32>(len * 4, 0u32)
+                let xy = std.slice.new<f32>(len * 2 + 1, 0.0)
+                let rewritten = std.slice.new<u8>(len * 4 + 8192, 0u8)
+                let flags = if (tr.align & ui.engine.RUN_TRIM_CAP) != 0u8 { 1u32 } else { 0u32 }
                 if std.os.target() is .Linux {
                     count = Host.text_bidi_runs(
                         bytes[off..(off + len)], tr.size_milli.to_u32(), tr.face.to_u32(),
-                        scale, mut spans, mut xs, mut rewritten,
+                        flags, scale, mut spans, mut xy, mut rewritten,
                     )
                 }
                 if count > 0 {
-                    if !changed {
-                        out_runs.reserve(runs.len + count)
-                        for j in 0..i { out_runs.push(runs[j]) }
-                        out_bytes.reserve(bytes.len + len * 2)
-                        for j in 0..bytes.len { out_bytes.push(bytes[j]) }
-                        changed = true
-                    }
-                    let nat_x = r[0] / zoom_x
-                    let nat_w = r[2] / zoom_x
-                    let total_w = xs[count]
-                    let al = tr.align & 3u8
-                    let ox = nat_x + if al == 1u8 && total_w < nat_w {
-                        (nat_w - total_w) * 0.5
-                    } else if al == 2u8 && total_w < nat_w {
-                        nat_w - total_w
-                    } else { 0.0 }
+                    let sub_faces = std.slice.new<u8>(count, tr.face)
                     for k in 0..count {
-                        let sub_off = spans[k * 2].to_u64()
-                        let sub_len = spans[k * 2 + 1].to_u64()
-                        let sx = ox + xs[k]
-                        let rem_w = (nat_x + nat_w) - sx
-                        let new_off = out_bytes.len()
-                        if rem_w <= 1.0 || sub_len == 0 || new_off > std.u32.MAX.to_u64() - sub_len {
-                            continue
+                        let meta = spans[k * 4 + 3]
+                        let spec_len = (meta & 0xFFFFu32).to_u64()
+                        if spec_len == 0 { continue }
+                        let spec_off = spans[k * 4 + 2].to_u64()
+                        let weight = ((meta >> 16) & 3u32).to_u8()
+                        let spec = std.text.from_utf8_lossy(rewritten[spec_off..(spec_off + spec_len)])
+                        if ensure_linux_fallback_font(mut sh, spec, weight) is .Some(slot) {
+                            sub_faces[k] = slot
+                        } else {
+                            count = 0
+                            break
                         }
-                        for b in sub_off..(sub_off + sub_len) { out_bytes.push(rewritten[b]) }
-                        out_runs.push(ui.engine.TextRun {
-                            rect: std.simd.f32x4.from_array([sx * zoom_x, r[1], rem_w * zoom_x, r[3]])
-                            byte_off: new_off.to_u32(), byte_len: sub_len.to_u32()
-                            align: tr.align & 0xFCu8, ..tr
-                        })
+                    }
+                    if count > 0 {
+                        if !changed {
+                            out_runs.reserve(n_runs + count)
+                            for j in 0..i { out_runs.push(sh.window.core.fb.runs[j]) }
+                            out_bytes.reserve(bytes.len + len * 2)
+                            for j in 0..bytes.len { out_bytes.push(bytes[j]) }
+                            changed = true
+                        }
+                        append_linux_sub_runs(
+                            tr, r, zoom_x, zoom_y, count, spans, xy, sub_faces, rewritten,
+                            mut out_runs, mut out_bytes,
+                        )
                     }
                 }
             }
@@ -195,10 +296,10 @@ priv fn CaptureShell.flush_pass(mut sh: CaptureShell, spec: CanvasSpec, bytes: [
         prepend_transparent_clear(mut sh.window.core.fb.quads, spec.logical_w(), spec.logical_h())
     }
     if std.os.target() is .Linux {
-        if split_linux_bidi_runs(sh.window.core.fb.runs.view_of(), bytes, scale) is .Some((bidi_runs, bidi_bytes)) {
+        if split_linux_text_runs(mut sh, bytes, scale) is .Some((split_runs, split_bytes)) {
             let saved = sh.window.core.fb.runs.clone()
-            sh.window.core.fb.runs = move bidi_runs
-            let us = sh.flush_pass_raw(bidi_bytes.view_of())
+            sh.window.core.fb.runs = move split_runs
+            let us = sh.flush_pass_raw(split_bytes.view_of())
             sh.window.core.fb.runs = move saved
             return us
         }

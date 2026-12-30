@@ -4,12 +4,19 @@
 #include <hb-ft.h>
 #include FT_TRUETYPE_TABLES_H
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 static _Thread_local FT_Library lib;
 static _Thread_local FT_Face faces[256], fallback;
 static _Thread_local hb_font_t *hb_faces[256], *hb_fallback;
+static _Thread_local char fallback_file[1024], fallback_family[256],
+    fallback_ps[128], fallback_spec[1024];
+static _Thread_local int fallback_index, fallback_fc_weight;
+static _Thread_local uint32_t fallback_weight;
+static _Thread_local bool fallback_spec_ready;
 static _Thread_local bool project_bound[256];
 static bool init(void) { return lib || !FT_Init_FreeType(&lib); }
 
@@ -305,6 +312,14 @@ FT_Face bs_run_face(FT_Face primary, uint32_t slot, uint32_t cp, float size) {
     FT_Face temp = NULL;
     if (FcPatternGetString(match, FC_FILE, 0, &file) == FcResultMatch &&
         !FT_New_Face(lib, (char *)file, index, &temp)) {
+      // FcFontMatch treats FC_CHARSET and FC_SCALABLE as preferences, not hard
+      // filters; keep primary (and any cached fallback) when temp lacks cp.
+      if (!FT_IS_SCALABLE(temp) || !temp->units_per_EM ||
+          !FT_Get_Char_Index(temp, cp)) {
+        FT_Done_Face(temp);
+        FcPatternDestroy(match);
+        return primary;
+      }
       if (hb_fallback) {
         hb_font_destroy(hb_fallback);
         hb_fallback = NULL;
@@ -312,10 +327,37 @@ FT_Face bs_run_face(FT_Face primary, uint32_t slot, uint32_t cp, float size) {
       if (fallback)
         FT_Done_Face(fallback);
       fallback = temp;
+      size_t flen = strlen((const char *)file);
+      if (flen < sizeof(fallback_file))
+        memcpy(fallback_file, file, flen + 1);
+      else
+        fallback_file[0] = 0;
+      fallback_index = index;
+      fallback_fc_weight = FC_WEIGHT_REGULAR;
+      FcPatternGetInteger(match, FC_WEIGHT, 0, &fallback_fc_weight);
+      FcChar8 *fam = NULL, *ps = NULL;
+      fallback_family[0] = 0;
+      if (FcPatternGetString(match, FC_FAMILY, 0, &fam) == FcResultMatch &&
+          fam && strlen((const char *)fam) < sizeof(fallback_family))
+        snprintf(fallback_family, sizeof(fallback_family), "%s",
+                 (const char *)fam);
+      const char *ps_str =
+          (FcPatternGetString(match, FC_POSTSCRIPT_NAME, 0, &ps) ==
+               FcResultMatch &&
+           ps)
+              ? (const char *)ps
+              : FT_Get_Postscript_Name(temp);
+      fallback_ps[0] = 0;
+      if (ps_str && strlen(ps_str) < sizeof(fallback_ps))
+        snprintf(fallback_ps, sizeof(fallback_ps), "%s", ps_str);
+      fallback_spec[0] = 0;
+      fallback_weight = 0;
+      fallback_spec_ready = false;
     }
     FcPatternDestroy(match);
   }
-  if (!fallback || !fallback->units_per_EM ||
+  if (!fallback || !FT_IS_SCALABLE(fallback) || !fallback->units_per_EM ||
+      !FT_Get_Char_Index(fallback, cp) ||
       FT_Set_Char_Size(fallback, 0, lroundf(bs_text_bucket(size) * 64), 72, 72))
     return primary;
   return fallback;
