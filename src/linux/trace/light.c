@@ -400,8 +400,8 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
       int32_t cur=pt_medium_top(&media);
       if (cur>=0) tau*=pt_shadow_segment_tau(w,&w->objects[cur],p,d,seg_start,h.t,time,k,seed);
       else if (!front) tau*=pt_shadow_segment_tau(w,o,p,d,seg_start,h.t,time,k,seed);
-      if (front) pt_medium_push(&media,(int32_t)h.id,pt_obj_prio(o));
-      else pt_medium_remove(&media,(int32_t)h.id);
+      float eps=hi(0x1p-19f,h.t*0x1p-18f);
+      pt_cross_null_medium_shadow(w,h.id,front,p,d,hi(start,h.t-eps),lo(end,h.t+eps),time,ignore,&media);
       seg_start=h.t;
       if (peak(tau)<=0.f) return rgb(0);
     } else if (m->finish.w==BS_DRAW_INSTANCE && ((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT) &&
