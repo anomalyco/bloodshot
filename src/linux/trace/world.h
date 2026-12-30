@@ -80,6 +80,7 @@ typedef struct {
   Mesh *canopy;
   Pose open,close;
   Axes dual;
+  Box box; // world-space AABB saved when building the TLAS
   uint32_t mesh,mask;
   bool moves,null_med;
   float area,pmf,cdf;

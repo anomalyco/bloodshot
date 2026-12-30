@@ -509,7 +509,10 @@ const char *pt_world(World *w,Scene *s,const float *c) {
   // Omit mask==0 handles (field lights, fog, mist, plumes, inactive or analytic
   // null-medium boxes) so non-intersectable draws never enter the instance TLAS.
   uint32_t active=0;
-  for (uint32_t j=0;j<count;j++) if (w->objects[j].mask) active++;
+  for (uint32_t j=0;j<count;j++) if (w->objects[j].mask) {
+    w->objects[j].box=boxes[j];
+    active++;
+  }
   if (active==count) {
     if (!pt_build(&w->tree,boxes,count)) goto oom;
   } else if (active) {

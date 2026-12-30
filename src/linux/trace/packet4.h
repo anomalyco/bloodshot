@@ -132,10 +132,30 @@ static inline void put(Vx4 *v,unsigned lane,V p) {
 // (no bank) or consecutive sets of triangles. Count before allocating (no
 // leaf pointer), then emit the same groups and boundaries. Inactive triangle
 // lanes are zero-area (calloc); inactive Quad lanes carry NaN bounds.
-static Child pack(Packed *p,const Tree *tree,const Bank *bank,Span span,unsigned node) {
+static Child pack(Packed *p,const Tree *tree,const Bank *bank,const Object *objs,Span span,unsigned node) {
   const Node *root=tree->nodes,*n=root+node;
   if (n->count) {
-    if (!bank) return (Child){n->start,n->count};
+    if (!bank) {
+      // Expand 2..4-instance TLAS leaves into a 4-wide Quad so step4() tests
+      // each instance's padded world-space AABB in SIMD before transforming
+      // the ray or dividing in object space.
+      if (!objs || n->count<2u || n->count>4u) return (Child){n->start,n->count};
+      unsigned id=p->groups++;
+      if (p->leaf) {
+        Quad *q=p->nodes+id;
+        V4 nan4=(V4)NAN;
+        q->min=(Vx4){{nan4,nan4,nan4}};
+        q->max=q->min;
+        for (unsigned j=0;j<n->count;j++) {
+          Box b=objs[tree->order[n->start+j]].box;
+          V pad=vmax(rgb(1.e-7f),vmax(vabs(b.min),vabs(b.max))*0x1p-20f);
+          put(&q->min,j,b.min-pad);
+          put(&q->max,j,b.max+pad);
+          q->lane[j]=(Child){n->start+j,1u};
+        }
+      }
+      return (Child){id,0};
+    }
     unsigned count=(n->count+3)/4,first=p->sets;
     p->sets+=count;
     if (p->leaf) {
@@ -171,7 +191,7 @@ static Child pack(Packed *p,const Tree *tree,const Bank *bank,Span span,unsigned
     unsigned first=kid->count ? n->start+j : kid->start;
     for (unsigned k=0;k<(kid->count ? 1 : 2);k++) {
       unsigned slot=2*j+k;
-      Child link=pack(p,tree,bank,span,first+k);
+      Child link=pack(p,tree,bank,objs,span,first+k);
       if (p->leaf) {
         Quad *q=p->nodes+id;
         put(&q->min,slot,node_vec(root[first+k].x));
@@ -213,13 +233,13 @@ static bool still_motion(const Bank *bank,Span span) {
   return true;
 }
 
-static void prepare(Tree *tree,const Bank *bank,Span span,size_t *available) {
+static void prepare(Tree *tree,const Bank *bank,const Object *objs,Span span,size_t *available) {
   if (tree->packed || tree->cost>*available || span.length/3>*available/(sizeof(Set)/4)) return;
   const bool moving=bank && (span.count&MotionBit) && !still_motion(bank,span);
   const size_t poses=moving ? 2u : 1u;
   if (moving && span.length/3>*available/(sizeof(Set)/2)) return;
   Packed total={0};
-  pack(&total,tree,bank,span,0);
+  pack(&total,tree,bank,objs,span,0);
   // Reserve 63 bytes of slack so p->nodes is 64-byte aligned (every 128-byte
   // Quad spans exactly two cache lines) while staying portable with free().
   size_t nodes_bytes=sizeof(Quad)*total.groups;
@@ -233,7 +253,7 @@ static void prepare(Tree *tree,const Bank *bank,Span span,size_t *available) {
   p->nodes=(Quad *)base;
   p->leaf=(Set *)(base+nodes_bytes);
   p->close=moving ? p->leaf+total.sets : NULL;
-  p->root=pack(p,tree,bank,span,0);
+  p->root=pack(p,tree,bank,objs,span,0);
   tree->packed=p;
   if (bank) pack_stat_add(tree->cost);
 }
@@ -249,7 +269,8 @@ void pt_packs(World *w) {
     const Tree *t=&bank->meshes[j].tree;
     if (t->packed) budget-=t->cost;
   }
-  if (w->tree.used>1) prepare(&w->tree,NULL,(Span){0},&budget);
+  if (w->tree.used>1 || (w->tree.used==1 && w->tree.nodes && w->tree.nodes[0].count>=2u && w->tree.nodes[0].count<=4u))
+    prepare(&w->tree,NULL,w->objects,(Span){0},&budget);
   for (unsigned i=0;i<w->count;i++) {
     Object *o=w->objects+i;
     Mesh *m=bank->meshes+o->mesh;
@@ -257,7 +278,7 @@ void pt_packs(World *w) {
     // Alpha-mapped instances always take scalar traversal in bvh.c; skip them
     // so alpha-only meshes do not consume the packed BLAS budget.
     if (w->alpha && pt_alpha_binding(&o->m)!=0.f) continue;
-    prepare(&m->tree,bank,m->span,&budget);
+    prepare(&m->tree,bank,NULL,m->span,&budget);
     o->packed=m->tree.packed;
   }
 }
@@ -356,7 +377,7 @@ static inline Vx4 slabs4(Vx4 edge,const Slabs *r) {
 }
 // Retire one job, at most three outstanding siblings for two binary levels;
 // +1 slot lets the 3/4-hit path append all surviving lanes before popping next.
-enum { QuadDepth=2+3*((TreeDepth+1)/2) };
+enum { QuadDepth=2+3*((TreeDepth+1)/2+1) };
 typedef struct {
   Child link;
   float entry;
