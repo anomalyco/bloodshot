@@ -1,6 +1,6 @@
 // A traversal specialization for the CPU. Keep the same padded SAH,
-// collapse two levels of binary decisions into one four-wide node, and
-// execute four triangles at a time, in the original leaf order. No change
+// collapse two levels of binary decisions into one four-wide 128-byte node,
+// and execute four triangles at a time, in the original leaf order. No change
 // to world transforms, ties, interpolated geometry or generic traversal.
 #pragma once
 #include "world.h"
@@ -14,13 +14,21 @@ static inline Slabs slabs(Ray r,float start) {
   V inv=1.f/((vabs(r.d)>1.e-30f) ? r.d : rgb(1.e-30f));
   return (Slabs){r.o,inv,start};
 }
+// Node stores a uint32_t immediately after each float[3], so a 16-byte copy
+// stays within the 32-byte Node and avoids a multi-instruction scalar gather.
+static inline V node_vec(const float *p) {
+  V4 v;
+  memcpy(&v,p,sizeof v);
+  return v.xyz;
+}
+static inline float min3(V a) { return lo(a.x,lo(a.y,a.z)); }
 // Conservative slab exit factor (1 + 2*gamma(3), Ize 2013) so rounding at
 // large ray distances never drops a box containing a hit triangle.
 static const float SlabGuard=1.0000004f;
-static inline float entry(Slabs r,const Node *n,float end) {
-  V a=(load3(n->x)-r.o)*r.inv, b=(load3(n->y)-r.o)*r.inv;
-  float near=hi(r.start,peak(vmin(a,b)));
-  float far=lo(end,-peak(-vmax(a,b)));
+static inline float entry(const Slabs *r,const Node *n,float end) {
+  V a=(node_vec(n->x)-r->o)*r->inv, b=(node_vec(n->y)-r->o)*r->inv;
+  float near=hi(r->start,peak(vmin(a,b)));
+  float far=lo(end,min3(vmax(a,b)));
   return near<=far*SlabGuard ? near : INFINITY;
 }
 
@@ -44,7 +52,7 @@ static inline Shear shear_ray(Ray r) {
 // Plane-equation hit distance from the two shortest edges (anchored at their
 // shared vertex). Avoids catastrophic cancellation in Woop's sheared-z sum on
 // wide or high-aspect-ratio triangles while keeping Woop's watertight edges.
-static inline float tri_plane_t(V d,V v0,V v1,V v2,V a,V b,V c,float fallback) {
+static inline bool tri_plane_t(V d,V v0,V v1,V v2,V a,V b,V c,float *out) {
   V e0=v1-v0,e1=v2-v1,e2=v0-v2;
   float l0=dot(e0,e0),l1=dot(e1,e1),l2=dot(e2,e2);
   V ng,p;
@@ -52,8 +60,11 @@ static inline float tri_plane_t(V d,V v0,V v1,V v2,V a,V b,V c,float fallback) {
   else if (l1>=l2) { ng=cross(e2,e0); p=a; }
   else { ng=cross(e0,e1); p=b; }
   float dn=dot(d,ng),num=dot(p,ng);
-  if (fabsf(dn)>=1.e-30f && fabsf(dn)<1.e30f && fabsf(num)<1.e30f) return num/dn;
-  return fallback;
+  if (fabsf(dn)>=1.e-30f && fabsf(dn)<1.e30f && fabsf(num)<1.e30f) {
+    *out=num/dn;
+    return true;
+  }
+  return false;
 }
 static inline float wt_edge(float px,float py,float qx,float qy) {
   // Guard identical endpoints: FMA contraction of x*y - y*x can be nonzero.
@@ -78,14 +89,18 @@ static inline bool tri_hit_wt(Shear sh,V v0,V v1,V v2,float start,float tmax,
   if ((u0<0.f || u1<0.f || u2<0.f) && (u0>0.f || u1>0.f || u2>0.f)) return false;
   float det=u0+u1+u2;
   if (det==0.f) return false;
-  float tw=(u0*(sh.sz*a[sh.kz])+u1*(sh.sz*b[sh.kz])+u2*(sh.sz*c[sh.kz]))/det;
-  float t=tri_plane_t(sh.d,v0,v1,v2,a,b,c,tw);
+  float t;
+  if (!tri_plane_t(sh.d,v0,v1,v2,a,b,c,&t))
+    t=(u0*(sh.sz*a[sh.kz])+u1*(sh.sz*b[sh.kz])+u2*(sh.sz*c[sh.kz]))/det;
   if (!(t>start && t<=tmax)) return false;
   *t_out=t; *u_out=u1/det; *v_out=u2/det;
   return true;
 }
 
-typedef struct { V4 x,y,z; } Vx4;
+typedef union {
+  struct { V4 x,y,z; };
+  V4 c[3];
+} Vx4;
 typedef int I4 __attribute__((ext_vector_type(4)));
 typedef bool Bits4 __attribute__((ext_vector_type(4)));
 typedef struct {
@@ -93,18 +108,19 @@ typedef struct {
   uint32_t tri[4];
 } Set;
 typedef struct { unsigned first,count; } Child;
+// Inactive lanes hold NaN bounds so near4/far4 propagate NaN and fail the
+// slab comparison, keeping Quad an exact two-cache-line (128-byte) record.
 typedef struct {
   Vx4 min,max;
   Child lane[4];
-  unsigned pair,mask;
 } Quad;
+static_assert(sizeof(Quad)==128);
 struct Packed {
   Child root;
   unsigned groups,sets;
+  Quad *nodes;
   Set *leaf;
-  Quad nodes[];
 };
-static_assert(sizeof(Packed)%_Alignof(Set)==0 && sizeof(Quad)%_Alignof(Set)==0);
 static inline void put(Vx4 *v,unsigned lane,V p) {
   v->x[lane]=p.x;
   v->y[lane]=p.y;
@@ -113,8 +129,8 @@ static inline void put(Vx4 *v,unsigned lane,V p) {
 
 // A leaf references either a run of instances in the original order array
 // (no bank) or consecutive sets of triangles. Count before allocating (no
-// leaf pointer), then emit the same groups and boundaries. Inactive lanes
-// are zero-area triangles (calloc) or masked out.
+// leaf pointer), then emit the same groups and boundaries. Inactive triangle
+// lanes are zero-area (calloc); inactive Quad lanes carry NaN bounds.
 static Child pack(Packed *p,const Tree *tree,const Bank *bank,Span span,unsigned node) {
   const Node *root=tree->nodes,*n=root+node;
   if (n->count) {
@@ -136,6 +152,12 @@ static Child pack(Packed *p,const Tree *tree,const Bank *bank,Span span,unsigned
     return (Child){first,count};
   }
   unsigned id=p->groups++;
+  if (p->leaf) {
+    Quad *q=p->nodes+id;
+    V4 nan4=(V4)NAN;
+    q->min=(Vx4){{nan4,nan4,nan4}};
+    q->max=q->min;
+  }
   for (unsigned j=0;j<2;j++) {
     const Node *kid=root+n->start+j;
     unsigned first=kid->count ? n->start+j : kid->start;
@@ -144,11 +166,9 @@ static Child pack(Packed *p,const Tree *tree,const Bank *bank,Span span,unsigned
       Child link=pack(p,tree,bank,span,first+k);
       if (p->leaf) {
         Quad *q=p->nodes+id;
-        put(&q->min,slot,load3(root[first+k].x));
-        put(&q->max,slot,load3(root[first+k].y));
+        put(&q->min,slot,node_vec(root[first+k].x));
+        put(&q->max,slot,node_vec(root[first+k].y));
         q->lane[slot]=link;
-        q->pair=n->start;
-        q->mask|=1u<<slot;
       }
     }
   }
@@ -172,13 +192,18 @@ static void prepare(Tree *tree,const Bank *bank,Span span,size_t *available) {
   if (tree->packed || tree->cost>*available || span.length/3>*available/(sizeof(Set)/4)) return;
   Packed total={0};
   pack(&total,tree,bank,span,0);
-  size_t offset=sizeof(Packed)+sizeof(Quad)*total.groups;
-  tree->cost=offset+sizeof(Set)*total.sets;
+  // Reserve 63 bytes of slack so p->nodes is 64-byte aligned (every 128-byte
+  // Quad spans exactly two cache lines) while staying portable with free().
+  size_t nodes_bytes=sizeof(Quad)*total.groups;
+  size_t leaf_bytes=sizeof(Set)*total.sets;
+  tree->cost=sizeof(Packed)+63u+nodes_bytes+leaf_bytes;
   if (tree->cost>*available) return;
   Packed *p=calloc(1,tree->cost);
   if (!p) return;
   *available-=tree->cost;
-  p->leaf=(void *)((char *)p+offset);
+  uintptr_t base=((uintptr_t)(p+1)+63u)&~(uintptr_t)63u;
+  p->nodes=(Quad *)base;
+  p->leaf=(Set *)(base+nodes_bytes);
   p->root=pack(p,tree,bank,span,0);
   tree->packed=p;
   if (bank) pack_stat_add(tree->cost);
@@ -207,121 +232,158 @@ void pt_packs(World *w) {
   }
 }
 
-// Preserve cross contraction and the scalar dot's separate products. Test
-// all four lanes before narrowing the t interval; then resolve equal t by
+// Test all four lanes before narrowing the t interval; then resolve equal t by
 // object and original triangle number, never packet or lane number.
 static inline unsigned mask4(I4 valid) {
   return __builtin_bit_cast(unsigned char,__builtin_convertvector(valid,Bits4))&15;
 }
-static inline V4 axis4(Vx4 v,unsigned k) { return k==0u ? v.x : (k==1u ? v.y : v.z); }
-static inline V4 wt_edge4(V4 px,V4 py,V4 qx,V4 qy) {
+static inline V4 wt_edge4_f32(V4 px,V4 py,V4 qx,V4 qy,I4 *diff_out) {
   // Guard identical endpoints (including inactive zeroed lanes): FMA
   // contraction of x*y - y*x yields a nonzero rounding residual.
   I4 diff=(px!=qx)|(py!=qy);
   I4 flip=(px>qx)|((px==qx)&(py>qy));
   V4 ax=flip ? qx : px,ay=flip ? qy : py,bx=flip ? px : qx,by=flip ? py : qy;
   V4 e=ax*by-ay*bx;
-  unsigned z=mask4((e==0.f)&diff);
-  while (z) {
-    unsigned i=__builtin_ctz(z);
-    z&=z-1;
-    e[i]=(float)((double)ax[i]*(double)by[i]-(double)ay[i]*(double)bx[i]);
-  }
-  return diff ? (flip ? -e : e) : (V4)0.f;
+  *diff_out=diff;
+  return flip ? -e : e;
 }
-static inline bool four(const Set *s,unsigned n,Shear sh,float start,
+static inline bool four(const Set *s,unsigned n,const Shear *sh,
+                        float ox,float oy,float oz,float start,
                         unsigned id,Hit *h,bool any) {
-  if (!(sh.sz!=0.f && isfinite(sh.sz))) return false;
-  float ox=sh.o[sh.kx],oy=sh.o[sh.ky],oz=sh.o[sh.kz];
+  const unsigned kx=sh->kx,ky=sh->ky,kz=sh->kz;
+  const float sx=sh->sx,sy=sh->sy;
   for (unsigned j=0;j<n;j++,s++) {
-    V4 az=axis4(s->a,sh.kz)-oz,bz=axis4(s->b,sh.kz)-oz,cz=axis4(s->c,sh.kz)-oz;
-    V4 ax=(axis4(s->a,sh.kx)-ox)-sh.sx*az,ay=(axis4(s->a,sh.ky)-oy)-sh.sy*az;
-    V4 bx=(axis4(s->b,sh.kx)-ox)-sh.sx*bz,by=(axis4(s->b,sh.ky)-oy)-sh.sy*bz;
-    V4 cx=(axis4(s->c,sh.kx)-ox)-sh.sx*cz,cy=(axis4(s->c,sh.ky)-oy)-sh.sy*cz;
-    V4 u0=wt_edge4(cx,cy,bx,by);
-    V4 u1=wt_edge4(ax,ay,cx,cy);
-    V4 u2=wt_edge4(bx,by,ax,ay);
-    V4 det=u0+u1+u2;
-    I4 valid=(((u0>=0.f)&(u1>=0.f)&(u2>=0.f))|((u0<=0.f)&(u1<=0.f)&(u2<=0.f)))&(det!=0.f);
-    unsigned lanes=mask4(valid);
+    V4 az=s->a.c[kz]-oz,bz=s->b.c[kz]-oz,cz=s->c.c[kz]-oz;
+    V4 ax=(s->a.c[kx]-ox)-sx*az,ay=(s->a.c[ky]-oy)-sy*az;
+    V4 bx=(s->b.c[kx]-ox)-sx*bz,by=(s->b.c[ky]-oy)-sy*bz;
+    V4 cx=(s->c.c[kx]-ox)-sx*cz,cy=(s->c.c[ky]-oy)-sy*cz;
+    I4 d0,d1,d2;
+    V4 u0=wt_edge4_f32(cx,cy,bx,by,&d0);
+    V4 u1=wt_edge4_f32(ax,ay,cx,cy,&d1);
+    V4 u2=wt_edge4_f32(bx,by,ax,ay,&d2);
+    // Exact float32 zero satisfies both >= 0 and <= 0, so defer the double
+    // cancellation fallback to surviving candidate lanes. Any lane with a
+    // collapsed 2D edge (including inactive zeroed lanes) has zero area.
+    I4 same=((u0>=0.f)&(u1>=0.f)&(u2>=0.f))|((u0<=0.f)&(u1<=0.f)&(u2<=0.f));
+    unsigned lanes=mask4(same&d0&d1&d2);
     while (lanes) {
       unsigned i=__builtin_ctz(lanes),tri=s->tri[i];
-      lanes&=lanes-1;
+      lanes&=lanes-1u;
+      float e0=u0[i],e1=u1[i],e2=u2[i];
+      if (__builtin_expect(e0==0.f || e1==0.f || e2==0.f,0)) {
+        if (e0==0.f) e0=wt_edge(cx[i],cy[i],bx[i],by[i]);
+        if (e1==0.f) e1=wt_edge(ax[i],ay[i],cx[i],cy[i]);
+        if (e2==0.f) e2=wt_edge(bx[i],by[i],ax[i],ay[i]);
+        if ((e0<0.f || e1<0.f || e2<0.f) && (e0>0.f || e1>0.f || e2>0.f)) continue;
+      }
+      float det=e0+e1+e2;
+      if (det==0.f) continue;
       V v0=v3(s->a.x[i],s->a.y[i],s->a.z[i]);
       V v1=v3(s->b.x[i],s->b.y[i],s->b.z[i]);
       V v2=v3(s->c.x[i],s->c.y[i],s->c.z[i]);
-      float tw=(u0[i]*(sh.sz*az[i])+u1[i]*(sh.sz*bz[i])+u2[i]*(sh.sz*cz[i]))/det[i];
-      float ti=tri_plane_t(sh.d,v0,v1,v2,v0-sh.o,v1-sh.o,v2-sh.o,tw);
+      float ti;
+      if (!tri_plane_t(sh->d,v0,v1,v2,v0-sh->o,v1-sh->o,v2-sh->o,&ti))
+        ti=(e0*(sh->sz*az[i])+e1*(sh->sz*bz[i])+e2*(sh->sz*cz[i]))/det;
       if (!(ti>start && ti<=h->t)) continue;
       if (ti==h->t && (id>h->id || (id==h->id && tri>=h->tri))) continue;
-      *h=(Hit){ti,u1[i]/det[i],u2[i]/det[i],id,tri};
+      *h=(Hit){ti,e1/det,e2/det,id,tri};
       if (any) return true;
     }
   }
   return false;
 }
+// Keep the scalar bound on the left of the comparison so NaN in an inactive
+// Quad lane propagates through to the final slab test (IEEE 754, no fast-math).
 static inline V4 near4(Vx4 a,Vx4 b,float start) {
   V4 x=a.x<b.x ? a.x : b.x;
   V4 y=a.y<b.y ? a.y : b.y;
   V4 z=a.z<b.z ? a.z : b.z;
-  V4 k=x>start ? x : start,l=y>z ? y : z;
+  V4 k=(V4)start>x ? (V4)start : x,l=y>z ? y : z;
   return k>l ? k : l;
 }
-static inline Vx4 slabs4(Vx4 edge,Slabs r) {
-  return (Vx4){(edge.x-r.o.x)*r.inv.x,(edge.y-r.o.y)*r.inv.y,(edge.z-r.o.z)*r.inv.z};
+static inline V4 far4(Vx4 a,Vx4 b,float limit) {
+  V4 x=a.x>b.x ? a.x : b.x;
+  V4 y=a.y>b.y ? a.y : b.y;
+  V4 z=a.z>b.z ? a.z : b.z;
+  V4 k=(V4)limit<x ? (V4)limit : x,l=y<z ? y : z;
+  return k<l ? k : l;
 }
-// Jobs kept in exactly the scalar traversal order. Even the order of very
-// near-coincident surfaces can matter: roundoff in a slab entry vs actual
-// intersection affects pruning. On ties, the right child is visited first.
-// Retire one job, at most three outstanding siblings for two binary levels.
-enum { QuadDepth=1+3*((TreeDepth+1)/2) };
+static inline Vx4 slabs4(Vx4 edge,const Slabs *r) {
+  return (Vx4){{(edge.x-r->o.x)*r->inv.x,(edge.y-r->o.y)*r->inv.y,(edge.z-r->o.z)*r->inv.z}};
+}
+// Retire one job, at most three outstanding siblings for two binary levels;
+// +1 slot lets the 3/4-hit path append all surviving lanes before popping next.
+enum { QuadDepth=2+3*((TreeDepth+1)/2) };
 typedef struct {
   Child link;
   float entry;
 } Job;
-static inline unsigned push4(const Tree *tree,const Quad *q,Job *jobs,unsigned n,Slabs s,float limit) {
+// Intersect a 4-wide node, push farther surviving children onto jobs, and
+// return the nearest surviving child in *next for direct descent without a
+// stack round-trip. On ties, the right (higher-index) child is visited first.
+static __attribute__((always_inline)) inline bool step4(
+    const Quad *q,Job *jobs,unsigned *top,const Slabs *s,float limit,Child *next) {
   Vx4 a=slabs4(q->min,s),b=slabs4(q->max,s);
-  V4 t=near4(a,b,s.start);
-  V4 end=-near4((Vx4){-a.x,-a.y,-a.z},(Vx4){-b.x,-b.y,-b.z},-limit);
-  unsigned lanes=mask4(t<=end*SlabGuard)&q->mask;
-  if (!(lanes&(lanes-1))) {
-    if (lanes) {
-      unsigned i=__builtin_ctz(lanes);
-      jobs[n++]=(Job){q->lane[i],t[i]};
+  V4 t=near4(a,b,s->start);
+  V4 end=far4(a,b,limit);
+  unsigned lanes=mask4(t<=end*SlabGuard);
+  if (!lanes) return false;
+  unsigned first=__builtin_ctz(lanes);
+  unsigned rest=lanes&(lanes-1u);
+  if (!rest) {
+    *next=q->lane[first];
+    return true;
+  }
+  float tv[4];
+  memcpy(tv,&t,sizeof tv);
+  if (!(rest&(rest-1u))) {
+    unsigned second=__builtin_ctz(rest);
+    float t0=tv[first],t1=tv[second];
+    if (t0<t1) {
+      jobs[(*top)++]=(Job){q->lane[second],t1};
+      *next=q->lane[first];
+    } else {
+      jobs[(*top)++]=(Job){q->lane[first],t0};
+      *next=q->lane[second];
     }
-    return n;
+    return true;
   }
-  // Child bounds lie within their parent's expanded bounds. Only evaluate
-  // the binary parent entries if *both* families survived their slab test.
-  unsigned order=0;
-  if ((lanes&3) && (lanes&12)) {
-    const Node *root=tree->nodes+q->pair;
-    if (entry(s,root,limit)<entry(s,root+1,limit)) order=2;
-  }
-  // Swap lanes in pairs to put the farther hit on the stack first.
-  unsigned swaps=mask4(t<t.yxwz)&5;
+  // 3 or 4 hits: both binary families survived; order them by their nearest
+  // surviving child entry so traversal never reads back into tree->nodes.
+  float lmin=(lanes&1u) ? ((lanes&2u) ? lo(tv[0],tv[1]) : tv[0]) : tv[1];
+  float rmin=(lanes&4u) ? ((lanes&8u) ? lo(tv[2],tv[3]) : tv[2]) : tv[3];
+  unsigned order=lmin<rmin ? 2u : 0u;
+  unsigned swaps=mask4(t<t.yxwz)&5u;
+  unsigned n=*top;
   for (unsigned j=0;j<4;j++) {
     unsigned i=j^order;
-    i^=(swaps>>(i&2))&1;
-    jobs[n]=(Job){q->lane[i],t[i]};
-    n+=(lanes>>i)&1;
+    i^=(swaps>>(i&2u))&1u;
+    if ((lanes>>i)&1u) jobs[n++]=(Job){q->lane[i],tv[i]};
   }
-  return n;
+  *next=jobs[--n].link;
+  *top=n;
+  return true;
 }
-static inline void walk4(const Tree *tree,const Packed *p,Ray r,Slabs s,
+static inline void walk4(const Packed *p,Ray r,const Slabs *s,
                          unsigned id,Hit *h,bool any) {
   Shear sh=shear_ray(r);
+  if (!(sh.sz!=0.f && isfinite(sh.sz))) return;
+  const float ox=sh.o[sh.kx],oy=sh.o[sh.ky],oz=sh.o[sh.kz];
+  const Quad *nodes=p->nodes;
+  const Set *leaves=p->leaf;
   Job jobs[QuadDepth];
-  unsigned n=1;
-  jobs[0]=(Job){p->root,s.start};
-  while (n) {
-    Job job=jobs[--n];
-    if (job.entry>h->t) continue;
-    Child l=job.link;
-    if (l.count) {
-      if (four(p->leaf+l.first,l.count,sh,s.start,id,h,any)) return;
-      continue;
+  unsigned n=0;
+  Child cur=p->root;
+  for (;;) {
+    if (!cur.count) {
+      if (step4(nodes+cur.first,jobs,&n,s,h->t,&cur)) continue;
+    } else if (four(leaves+cur.first,cur.count,&sh,ox,oy,oz,s->start,id,h,any)) {
+      return;
     }
-    n=push4(tree,p->nodes+l.first,jobs,n,s,h->t);
+    do {
+      if (!n) return;
+      --n;
+    } while (jobs[n].entry>h->t);
+    cur=jobs[n].link;
   }
 }

@@ -46,74 +46,124 @@ static inline float area(Box box) {
   V d=vmax(box.max-box.min,rgb(0));
   return dot(d,d.yzx);
 }
-static inline unsigned bin(Box b,unsigned k,float scale,float base) {
-  float x=(b.max[k]+b.min[k]-base)*scale;
-  if (!isfinite(x)) return x>0 ? Bins-1 : 0;
+static inline unsigned bin_val(float sum,float scale,float base) {
+  float x=(sum-base)*scale;
+  if (__builtin_expect(!isfinite(x),0)) return x>0 ? Bins-1 : 0;
   return (unsigned)bound(x,0,Bins-1);
 }
-static void split(Tree *t,const Box *boxes,unsigned node,unsigned first,unsigned n,unsigned depth) {
-  uint32_t *ids=t->order+first;
-  Box box=empty_box(), c=empty_box();
+static inline void bounds_of(const Box *pb,unsigned n,Box *box_out,Box *c_out) {
+  Box box=empty_box(),c=empty_box();
   for (unsigned j=0;j<n;j++) {
-    Box b=boxes[ids[j]];
+    Box b=pb[j];
     box=merge(box,b);
     c=include(c,b.max+b.min);
   }
+  *box_out=box;
+  *c_out=c;
+}
+// Partition `boxes` in place alongside `t->order` so every node does two
+// sequential streaming passes (fused 3-axis binning, then partition with
+// child-bounds accumulation) instead of five indirect gathers.
+static void split(Tree *t,Box *boxes,unsigned node,unsigned first,unsigned n,
+                  unsigned depth,Box box,Box c) {
   Node *out=t->nodes+node;
   // Expand conservatively even for a zero-width panel.
   V pad=vmax(rgb(1.e-7f),vmax(vabs(box.min),vabs(box.max))*0x1p-20f);
   V a=box.min-pad,b=box.max+pad;
   *out=(Node){{a.x,a.y,a.z},first,{b.x,b.y,b.z},n};
   if (n<=4 || depth==TreeDepth) return;
+  Box *pb=boxes+first;
+  uint32_t *ids=t->order+first;
+  bool active[3];
+  float sc[3]={0,0,0};
+  unsigned nactive=0;
+  Bin bins[3][Bins];
+  for (unsigned k=0;k<3;k++) {
+    float width=c.max[k]-c.min[k];
+    active[k]=(width>=1.e-25f) && isfinite(width);
+    if (active[k]) {
+      sc[k]=Bins/width;
+      nactive++;
+      for (unsigned j=0;j<Bins;j++) bins[k][j]=(Bin){empty_box(),0};
+    }
+  }
+  if (nactive==3) {
+    float bx=c.min.x,by=c.min.y,bz=c.min.z;
+    float sx=sc[0],sy=sc[1],sz=sc[2];
+    for (unsigned j=0;j<n;j++) {
+      Box bb=pb[j];
+      V ctr=bb.max+bb.min;
+      Bin *qx=bins[0]+bin_val(ctr.x,sx,bx);
+      Bin *qy=bins[1]+bin_val(ctr.y,sy,by);
+      Bin *qz=bins[2]+bin_val(ctr.z,sz,bz);
+      qx->n++; qx->bounds=merge(qx->bounds,bb);
+      qy->n++; qy->bounds=merge(qy->bounds,bb);
+      qz->n++; qz->bounds=merge(qz->bounds,bb);
+    }
+  } else if (nactive) {
+    for (unsigned j=0;j<n;j++) {
+      Box bb=pb[j];
+      V ctr=bb.max+bb.min;
+      for (unsigned k=0;k<3;k++) if (active[k]) {
+        Bin *q=bins[k]+bin_val(ctr[k],sc[k],c.min[k]);
+        q->n++;
+        q->bounds=merge(q->bounds,bb);
+      }
+    }
+  }
   unsigned axis=0,cut=0;
   float best=FLT_MAX,scale=0;
   for (unsigned k=0;k<3;k++) {
-    float width=c.max[k]-c.min[k];
-    if (!(width>=1.e-25f) || !isfinite(width)) continue;
-    float s=Bins/width;
-    Bin bins[Bins];
-    for (unsigned j=0;j<Bins;j++)
-      bins[j]=(Bin){empty_box(),0};
-    for (unsigned j=0;j<n;j++) {
-      Box bb=boxes[ids[j]];
-      Bin *q=bins+bin(bb,k,s,c.min[k]);
-      q->n++;
-      q->bounds=merge(q->bounds,bb);
-    }
+    if (!active[k]) continue;
     float costs[Bins];
     Box l=empty_box(),r=empty_box();
     unsigned ln=0,rn=0;
     for (unsigned j=0;j<Bins-1;j++) {
-      l=merge(l,bins[j].bounds);
-      costs[j]=area(l)*(ln+=bins[j].n);
+      l=merge(l,bins[k][j].bounds);
+      costs[j]=area(l)*(ln+=bins[k][j].n);
     }
     for (unsigned j=Bins-1;j>0;j--) {
-      r=merge(r,bins[j].bounds);
-      rn+=bins[j].n;
+      r=merge(r,bins[k][j].bounds);
+      rn+=bins[k][j].n;
       float cost=costs[j-1]+area(r)*rn;
       if (rn && rn<n && cost<best) {
         axis=k;
         cut=j;
         best=cost;
-        scale=s;
+        scale=sc[k];
       }
     }
   }
   if (n<=12 && best>=area(box)*(n-1)) return;
   unsigned mid=0;
-  if (cut) for (unsigned j=0;j<n;j++) {
-    if (bin(boxes[ids[j]],axis,scale,c.min[axis])<cut) {
-      uint32_t tmp=ids[j];
-      ids[j]=ids[mid];
-      ids[mid++]=tmp;
+  Box lb=empty_box(),lc=empty_box(),rb=empty_box(),rc=empty_box();
+  if (cut) {
+    float base=c.min[axis];
+    for (unsigned j=0;j<n;j++) {
+      Box bb=pb[j];
+      V ctr=bb.max+bb.min;
+      if (bin_val(ctr[axis],scale,base)<cut) {
+        lb=merge(lb,bb);
+        lc=include(lc,ctr);
+        uint32_t tmp=ids[j]; ids[j]=ids[mid]; ids[mid]=tmp;
+        pb[j]=pb[mid]; pb[mid]=bb;
+        mid++;
+      } else {
+        rb=merge(rb,bb);
+        rc=include(rc,ctr);
+      }
     }
   }
-  if (!mid || mid==n) mid=n/2;
+  if (!mid || mid==n) {
+    mid=n/2;
+    bounds_of(pb,mid,&lb,&lc);
+    bounds_of(pb+mid,n-mid,&rb,&rc);
+  }
   out->count=0;
   out->start=t->used;
   t->used+=2;
-  split(t,boxes,out->start,first,mid,depth+1);
-  split(t,boxes,out->start+1,first+mid,n-mid,depth+1);
+  split(t,boxes,out->start,first,mid,depth+1,lb,lc);
+  split(t,boxes,out->start+1,first+mid,n-mid,depth+1,rb,rc);
 }
 
 void pt_free_tree(Tree *t) {
@@ -122,15 +172,27 @@ void pt_free_tree(Tree *t) {
   free(t->order);
   *t=(Tree){0};
 }
-bool pt_build(Tree *t,const Box *boxes,uint32_t n) {
+static bool build_inplace(Tree *t,Box *boxes,uint32_t n) {
   if (!n) { *t=(Tree){0}; return false; }
   *t=(Tree){.nodes=malloc((2ull*n-1)*sizeof(Node)),
             .order=malloc((size_t)n*4),.used=1};
   if (!t->nodes || !t->order) { pt_free_tree(t); return false; }
   for (unsigned j=0;j<n;j++)
     t->order[j]=j;
-  split(t,boxes,0,0,n,0);
+  Box box,c;
+  bounds_of(boxes,n,&box,&c);
+  split(t,boxes,0,0,n,0,box,c);
   return true;
+}
+bool pt_build(Tree *t,const Box *boxes,uint32_t n) {
+  if (!n) { *t=(Tree){0}; return false; }
+  Box local[64];
+  Box *work=n<=64u ? local : malloc((size_t)n*sizeof(Box));
+  if (!work) { *t=(Tree){0}; return false; }
+  memcpy(work,boxes,(size_t)n*sizeof(Box));
+  bool ok=build_inplace(t,work,n);
+  if (work!=local) free(work);
+  return ok;
 }
 
 bool pt_mesh(Mesh *mesh,const float *v,const uint32_t *indices) {
@@ -152,7 +214,7 @@ bool pt_mesh(Mesh *mesh,const float *v,const uint32_t *indices) {
     }
     boxes[i]=b;
   }
-  bool ok=pt_build(&mesh->tree,boxes,n);
+  bool ok=build_inplace(&mesh->tree,boxes,n);
   free(boxes);
   return ok;
 }
@@ -163,7 +225,7 @@ typedef struct {
   unsigned node;
   float t;
 } Visit;
-static inline void descend(const Tree *tree,Slabs r,unsigned i,float t,Visit *stack,unsigned *top) {
+static inline void descend(const Tree *tree,const Slabs *r,unsigned i,float t,Visit *stack,unsigned *top) {
   float a=entry(r,tree->nodes+i,t),b=entry(r,tree->nodes+i+1,t);
   if (a<b) {
     float tmp=a;
@@ -174,16 +236,16 @@ static inline void descend(const Tree *tree,Slabs r,unsigned i,float t,Visit *st
   if (a<=t) stack[(*top)++]=(Visit){i,a};
   if (b<=t) stack[(*top)++]=(Visit){i+(i&1 ? 1 : -1),b};
 }
-static inline void triangles(const World *w,const Object *o,const Mesh *m,uint32_t id,
-                             const Packed *packed,Ray r,float time,float start,Hit *h,bool any,
-                             float abind,uint32_t rkey) {
+// Keep the scalar/alpha BLAS walk and moving-instance SRT interpolation out of
+// line so the hot rigid-packed loop stays compact without hoisted SRT math or
+// extra register spills.
+static __attribute__((noinline)) void triangles_scalar(
+    const World *w,const Object *o,const Mesh *m,uint32_t id,
+    Ray r,const Slabs *s,float root,float time,Hit *h,bool any,
+    float abind,uint32_t rkey) {
   const Bank *bank=w->bank;
   const Span span=m->span;
   const Tree *tree=&m->tree;
-  Slabs s=slabs(r,start);
-  float root=entry(s,tree->nodes,h->t);
-  if (!(root<=h->t)) return;
-  if (packed) { walk4(tree,packed,r,s,id,h,any); return; }
   Visit stack[TreeDepth+1];
   unsigned top=1;
   stack[0]=(Visit){0,root};
@@ -201,13 +263,18 @@ static inline void triangles(const World *w,const Object *o,const Mesh *m,uint32
       V v1=vertex(v+8*ix[1],span.count,time);
       V v2=vertex(v+8*ix[2],span.count,time);
       float t,u,b;
-      if (!tri_hit_wt(sh,v0,v1,v2,start,h->t,&t,&u,&b)) continue;
+      if (!tri_hit_wt(sh,v0,v1,v2,s->start,h->t,&t,&u,&b)) continue;
       if (t==h->t && (id>h->id || (id==h->id && tri>=h->tri))) continue;
       if (abind!=0.f && !alpha_covered(w,o,v,span.count,ix,id,tri,u,b,abind,rkey)) continue;
       *h=(Hit){t,u,b,id,tri};
       if (any) return;
     }
   }
+}
+static __attribute__((noinline)) Ray moving_ray(const Object *o,Ray r,float time) {
+  Pose pose=at_time(o,time);
+  Axes inv=dual(pose.b);
+  return (Ray){project(inv,r.o-pose.o),project(inv,r.d)};
 }
 
 // Matches visibility_skipped's clear_shadow guard in light.c.
@@ -234,17 +301,26 @@ static inline bool shadow_opaque(const Object *o,bool clear) {
 static inline bool instances(const World *w,Ray r,float time,float start,uint32_t mask,
                              Hit *h,bool shadow,bool any_all,bool clear,uint32_t rkey,
                              unsigned first,unsigned count) {
+  const uint32_t *order=w->tree.order+first;
+  const Object *objs=w->objects;
+  const Mesh *meshes=w->bank->meshes;
+  const bool has_alpha=w->alpha;
   for (unsigned j=0;j<count;j++) {
-    unsigned id=w->tree.order[first+j];
-    const Object *o=w->objects+id;
+    unsigned id=order[j];
+    const Object *o=objs+id;
     if (!(o->mask & mask) || ((mask & SkipNullMedium) && o->null_med)) continue;
     bool any=any_all || (shadow && shadow_opaque(o,clear));
-    Pose pose=at_time(o,time);
-    Axes inv=o->moves ? dual(pose.b) : o->dual;
-    Ray local={project(inv,r.o-pose.o),project(inv,r.d)};
-    float abind=w->alpha ? pt_alpha_binding(&o->m) : 0.f;
+    Ray local=__builtin_expect(o->moves,0)
+        ? moving_ray(o,r,time)
+        : (Ray){project(o->dual,r.o-o->open.o),project(o->dual,r.d)};
+    const Mesh *m=o->canopy ? o->canopy : meshes+o->mesh;
+    Slabs s=slabs(local,start);
+    float root=entry(&s,m->tree.nodes,h->t);
+    if (!(root<=h->t)) continue;
+    float abind=has_alpha ? pt_alpha_binding(&o->m) : 0.f;
     const Packed *pk=abind!=0.f ? NULL : o->packed;
-    triangles(w,o,o->canopy ? o->canopy : w->bank->meshes+o->mesh,id,pk,local,time,start,h,any,abind,rkey);
+    if (__builtin_expect(pk!=NULL,1)) walk4(pk,local,&s,id,h,any);
+    else triangles_scalar(w,o,m,id,local,&s,root,time,h,any,abind,rkey);
     // Check h->id==id, not found(*h): *h may already hold a farther pane hit.
     if (any && h->id==id) return true;
   }
@@ -259,19 +335,25 @@ Hit pt_hit(const World *w,Ray r,float time,uint32_t mask,float start,float end) 
   const Tree *tree=&w->tree;
   if (tree->used && tree->nodes) {
     Slabs s=slabs(r,start);
-    float root=entry(s,tree->nodes,end);
+    float root=entry(&s,tree->nodes,end);
     if (root<=end) {
       const Packed *p=tree->packed;
       if (p) {
+        const Quad *nodes=p->nodes;
         Job jobs[QuadDepth];
-        unsigned n=1;
-        jobs[0]=(Job){p->root,start};
-        while (n) {
-          Job job=jobs[--n];
-          if (job.entry>h.t) continue;
-          Child l=job.link;
-          if (!l.count) n=push4(tree,p->nodes+l.first,jobs,n,s,h.t);
-          else if (instances(w,r,time,start,mask,&h,shadow,any_all,clear,rkey,l.first,l.count)) return h;
+        unsigned n=0;
+        Child cur=p->root;
+        for (;;) {
+          if (!cur.count) {
+            if (step4(nodes+cur.first,jobs,&n,&s,h.t,&cur)) continue;
+          } else if (instances(w,r,time,start,mask,&h,shadow,any_all,clear,rkey,cur.first,cur.count)) {
+            return h;
+          }
+          do {
+            if (!n) goto done_tree;
+            --n;
+          } while (jobs[n].entry>h.t);
+          cur=jobs[n].link;
         }
       } else {
         Visit stack[TreeDepth+1];
@@ -281,12 +363,13 @@ Hit pt_hit(const World *w,Ray r,float time,uint32_t mask,float start,float end) 
           Visit job=stack[--top];
           if (job.t>h.t) continue;
           const Node *n=tree->nodes+job.node;
-          if (!n->count) { descend(tree,s,n->start,h.t,stack,&top); continue; }
+          if (!n->count) { descend(tree,&s,n->start,h.t,stack,&top); continue; }
           if (instances(w,r,time,start,mask,&h,shadow,any_all,clear,rkey,n->start,n->count)) return h;
         }
       }
     }
   }
+done_tree:
   if (w->spheres) pt_spheres_hit(w->spheres,w->count,r,time,mask,start,&h,any_all);
   return h;
 }
