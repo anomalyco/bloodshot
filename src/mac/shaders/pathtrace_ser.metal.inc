@@ -20,6 +20,7 @@ struct Coverage {
     device const MapBank *bank;
     uint key;
     uint within; // 1 + the volume these rays start inside, or 0 in open air
+    float behindBound; // 0 = always verify; > 0 skips tri_hit_behind past this distance
 };
 template <typename T> struct RayScene {
     T tree;

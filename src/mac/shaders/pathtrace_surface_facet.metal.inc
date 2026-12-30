@@ -160,10 +160,13 @@ inline bool tri_hit_behind(device const Object &o, device const Vertex *vertices
 inline float next_ray_t(float t) {
     return t < 0x1p-126f ? 0x1p-126f : as_type<float>(as_type<uint>(t) + 1u);
 }
-template <typename T, typename Q>
-inline auto forward_visible_hit(Q q, ray r, RayScene<T> s, uint mask, float time) {
-    auto h = visible_hit(q, r, s, mask, time);
+inline bool may_be_behind(Coverage cov, float dist) {
+    return !(cov.behindBound > 0.f) || dist <= cov.behindBound;
+}
+template <typename T, typename Q, typename H>
+inline H skip_behind_visible_hit(Q q, ray r, RayScene<T> s, uint mask, float time, H h) {
     [[unroll(1)]] for (uint k = 0u; k < 8u && h.type == intersection_type::triangle; ++k) {
+        if (!may_be_behind(s.coverage, h.distance)) break;
         if (!tri_hit_behind(s.objects[h.instance_id], s.coverage.vertices,
                             s.coverage.indices, h.primitive_id,
                             r.origin, r.direction, time)) break;
@@ -174,23 +177,34 @@ inline auto forward_visible_hit(Q q, ray r, RayScene<T> s, uint mask, float time
     }
     return h;
 }
+template <typename T, typename Q>
+inline auto forward_visible_hit(Q q, ray r, RayScene<T> s, uint mask, float time) {
+    auto h = visible_hit(q, r, s, mask, time);
+    if (h.type == intersection_type::triangle && may_be_behind(s.coverage, h.distance))
+        return skip_behind_visible_hit(q, r, s, mask, time, h);
+    return h;
+}
 // When an any-hit query returns a triangle behind the ray origin, re-query
 // closest-hit from the original min_distance so a real occluder closer than
 // the spurious hardware distance is never skipped.
 template <typename T, typename Q, typename H>
-inline bool confirm_any_hit(Q q, ray r, RayScene<T> s, uint mask, float time, H h) {
-    if (h.type == intersection_type::none) return false;
-    if (h.type != intersection_type::triangle ||
-        !tri_hit_behind(s.objects[h.instance_id], s.coverage.vertices,
+inline bool confirm_any_hit_slow(Q q, ray r, RayScene<T> s, uint mask, float time, H h) {
+    if (!tri_hit_behind(s.objects[h.instance_id], s.coverage.vertices,
                         s.coverage.indices, h.primitive_id,
                         r.origin, r.direction, time)) return true;
     q.accept_any_intersection(false);
     return forward_visible_hit(q, r, s, mask, time).type != intersection_type::none;
 }
-inline PathHit forward_first_hit(World world, device const Object *objects, TieTable order,
-                                 ray r, uint mask, float time) {
-    PathHit h = first_hit(world, objects, order, r, mask, time);
+template <typename T, typename Q, typename H>
+inline bool confirm_any_hit(Q q, ray r, RayScene<T> s, uint mask, float time, H h) {
+    if (h.type == intersection_type::none) return false;
+    if (h.type != intersection_type::triangle || !may_be_behind(s.coverage, h.distance)) return true;
+    return confirm_any_hit_slow(q, r, s, mask, time, h);
+}
+inline PathHit skip_behind_first_hit(World world, device const Object *objects, TieTable order,
+                                                        ray r, uint mask, float time, PathHit h) {
     [[unroll(1)]] for (uint k = 0u; k < 8u && h.instance_id != ~0u; ++k) {
+        if (!may_be_behind(world.coverage, h.distance)) break;
 #if SPECIALIZE
         if (has_spheres && sphere_is_hit(world.spheres, h.instance_id)) break;
 #endif
@@ -202,6 +216,13 @@ inline PathHit forward_first_hit(World world, device const Object *objects, TieT
         if (r.min_distance > r.max_distance) return PathHit{~0u, 0, 0, float2(0)};
         h = first_hit(world, objects, order, r, mask, time);
     }
+    return h;
+}
+inline PathHit forward_first_hit(World world, device const Object *objects, TieTable order,
+                                 ray r, uint mask, float time) {
+    PathHit h = first_hit(world, objects, order, r, mask, time);
+    if (h.instance_id != ~0u && may_be_behind(world.coverage, h.distance))
+        return skip_behind_first_hit(world, objects, order, r, mask, time, h);
     return h;
 }
 #if DEFORMING

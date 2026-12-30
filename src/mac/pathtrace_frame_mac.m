@@ -359,6 +359,45 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
         frame->causticCaster = (simd_float4){0};
         frame->sceneMin = frame->sceneMax = (simd_float3){0};
     }
+    // Conservative upper bound on hit distance where MetalRT's sheared-z float32
+    // cancellation can report a triangle behind the ray origin as a small positive t.
+    // 2^-11 (~4.9e-4, 4096 ULPs) leaves ~1000x headroom over wide-strip cancellation
+    // while keeping distant hits off the vertex-fetch plane check; 0 = always verify.
+    {
+        float maxCoord = fmaxf(fabsf(p[BS_CAM_EYE_X]), fmaxf(fabsf(p[BS_CAM_EYE_Y]), fabsf(p[BS_CAM_EYE_Z])));
+        if (p[BS_CAM_CLOSE_TAN_HALF_FOV] > 0.f) {
+            maxCoord = fmaxf(maxCoord, fmaxf(fabsf(p[BS_CAM_CLOSE_EYE_X]),
+                       fmaxf(fabsf(p[BS_CAM_CLOSE_EYE_Y]), fabsf(p[BS_CAM_CLOSE_EYE_Z]))));
+        }
+        bool bounded = metas != NULL;
+        for (NSUInteger k = 0; bounded && k < count; ++k) {
+            const Object *o = &objects[k];
+            if (bs_trace_is_field(o->finish.w, o->lamp.w)) continue;
+            const uint32_t mi = (uint32_t)o->finish.z;
+            if (mi >= metaCount) { bounded = false; break; }
+            const BsMeshMeta *mm = &metas[mi];
+            if (mm->bmin.x > mm->bmax.x) continue;
+            const simd_float3 span = simd_max(simd_abs(mm->bmin), simd_abs(mm->bmax));
+            const simd_float3 ext = simd_abs(o->x.xyz) * span.x + simd_abs(o->y.xyz) * span.y +
+                                    simd_abs(o->z.xyz) * span.z;
+            maxCoord = fmaxf(maxCoord, simd_reduce_max(simd_abs(o->origin.xyz) + ext));
+            if (moving && o->closeOrigin.w > 0.f) {
+                if (o->closeOrigin.w == BS_MOTION_SRT) {
+                    const float s0 = fmaxf(simd_length(o->x.xyz), fmaxf(simd_length(o->y.xyz), simd_length(o->z.xyz)));
+                    const float s1 = fmaxf(simd_length(o->closeX.xyz), fmaxf(simd_length(o->closeY.xyz), simd_length(o->closeZ.xyz)));
+                    const float r = simd_length(span) * fmaxf(s0, s1);
+                    maxCoord = fmaxf(maxCoord, fmaxf(simd_reduce_max(simd_abs(o->origin.xyz)),
+                                                     simd_reduce_max(simd_abs(o->closeOrigin.xyz))) + r);
+                } else {
+                    const simd_float3 cext = simd_abs(o->closeX.xyz) * span.x + simd_abs(o->closeY.xyz) * span.y +
+                                             simd_abs(o->closeZ.xyz) * span.z;
+                    maxCoord = fmaxf(maxCoord, simd_reduce_max(simd_abs(o->closeOrigin.xyz) + cext));
+                }
+            }
+        }
+        const float bound = 0x1p-11f * fmaxf(maxCoord, 1.f);
+        frame->extra.air1.z = (bounded && isfinite(bound) && bound > 0.f) ? bound : 0.f;
+    }
     // Conservative check for the glass mirror-NEE analytic panel pre-test:
     // Every visible non-star emitter must be a static unit-square
     // XY panel, with no screen cards or unregistered emissive meshes.

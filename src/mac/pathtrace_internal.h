@@ -137,7 +137,7 @@ typedef struct {
     simd_float4 fog3;    // sky_distance_m, sky_blend, variation, frequency
     simd_float4 fog4;    // time_s, loop_hz, 0, 0
     simd_float4 air0;    // lobe_g, lobe_weight, height_falloff, base_y
-    simd_float4 air1;    // loop_hz, firefly_limit (0 = off), 0, 0
+    simd_float4 air1;    // loop_hz, firefly_limit (0 = off), tri_behind_bound (0 = always), 0
 } BsTraceExtra;
 static_assert(sizeof(BsTraceExtra) == 128, "TraceExtra ABI");
 
