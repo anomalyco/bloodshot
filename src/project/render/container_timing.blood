@@ -119,47 +119,85 @@ priv fn is_quantized_cfr_ms(sorted_ms: [i64], rate: Rational) -> bool {
     any_overshoot
 }
 
-/// Detect MP4/MOV (or other non-Matroska) CFR clips whose packet PTS were quantized to
-/// whole milliseconds before remuxing into a finer timescale such as 1/16000 or 1/90000.
-priv fn has_whole_ms_pts(item: ProjMediaMetadata, rate: Rational) -> bool
-    needs { std.sys.Process } {
-    if item.path.len() == 0 { return false }
-    let .Some(ms_ticks) = whole_ms_ticks(item.video_time_base, rate) else { return false }
-    // Read up to 32 decode-order packets so B-frame reordering (up to 16 frames)
-    // cannot leave a gap inside the first 16 presentation-order timestamps.
-    let cmd = std.sys.command("ffprobe")
-    cmd.args = [
-        "-v", "error", "-protocol_whitelist", "file", "-nofind_stream_info",
-        "-select_streams", "v:0", "-read_intervals", "%+#32",
-        "-show_entries", "packet=pts", "-of", "json", item.path.clone(),
-    ]
-    cmd.timeout_ns = 10_000_000_000u64
-    let ran = try { std.sys.Process.run_status(cmd)? } catch {
-        std.sys.IoError { .. } => return false
+/// Parses `ffprobe` `packet=pts` JSON and reports whether the stream has whole-millisecond-quantized
+/// CFR timestamps. Fails closed on malformed JSON, missing/insufficient packets, missing `pts`, or
+/// timestamp subtraction overflow.
+priv fn check_whole_ms_pts_payload(stdout: str, ms_ticks: i64, rate: Rational,
+    expected_frames: Option<i64>) -> bool fails { ProjError } {
+    let data = try { proj_parse_json(stdout)? } catch {
+        ProjError { .. } => fail preserve_video_error("ffprobe returned invalid packet timestamp JSON")
     }
-    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) || ran.stderr.len() > 0 { return false }
-    let data = try { proj_parse_json(ran.stdout)? } catch {
-        ProjError { .. } => return false
+    let .Arr(packets) = (pjson_get(data, "packets") ?? PJson.Null) else {
+        fail preserve_video_error("ffprobe returned no video packets")
     }
-    let .Arr(packets) = (pjson_get(data, "packets") ?? PJson.Null) else { return false }
-    if packets.len() < 2u64 { return false }
+    if packets.len() == 0u64 {
+        fail preserve_video_error("ffprobe returned no video packets")
+    }
     let stamps: Vec<i64> = Vec.with_capacity(packets.len())
     for i in 0..packets.len() {
         let .Some(pts) = proj_pm_json_int(pjson_get(packets[i], "pts") ?? PJson.Null) else {
-            return false
+            fail preserve_video_error("source video packet $i is missing pts")
         }
         stamps.push(pts)
+    }
+    if stamps.len() < 2u64 {
+        if expected_frames is .Some(nf) && nf >= 2 {
+            fail preserve_video_error("ffprobe returned fewer video packets than expected")
+        }
+        return false
     }
     stamps.sort()
     let limit = if stamps.len() < WHOLE_MS_SAMPLE_LIMIT { stamps.len() } else { WHOLE_MS_SAMPLE_LIMIT }
     let min_pts = stamps[0]
     let deltas_ms: Vec<i64> = Vec.with_capacity(limit)
     for i in 0..limit {
-        let delta = try { stamps[i].checked_sub(min_pts)? } catch { std.Overflow {} => return false }
+        let delta = try { stamps[i].checked_sub(min_pts)? } catch {
+            std.Overflow {} => fail preserve_video_error("source video packet PTS overflow")
+        }
         if delta % ms_ticks != 0 { return false }
         deltas_ms.push(delta / ms_ticks)
     }
     is_quantized_cfr_ms(deltas_ms.view_of(), rate)
+}
+
+/// Fallible `ffprobe` packet-PTS probe for whole-millisecond-quantized CFR streams.
+priv fn probe_whole_ms_pts_stream(item: ProjMediaMetadata, rate: Rational, stream_spec: str) -> bool
+    needs { std.sys.Process } fails { ProjError } {
+    if item.path.len() == 0 {
+        fail preserve_video_error("source video path is empty")
+    }
+    let .Some(ms_ticks) = whole_ms_ticks(item.video_time_base, rate) else { return false }
+    // Read up to 32 decode-order packets so B-frame reordering (up to 16 frames)
+    // cannot leave a gap inside the first 16 presentation-order timestamps.
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = [
+        "-v", "error", "-protocol_whitelist", "file", "-nofind_stream_info",
+        "-select_streams", stream_spec.clone(), "-read_intervals", "%+#32",
+        "-show_entries", "packet=pts", "-of", "json", item.path.clone(),
+    ]
+    cmd.timeout_ns = 10_000_000_000u64
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail preserve_video_error("cannot run ffprobe to inspect video packet timestamps")
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) || ran.stderr.len() > 0 {
+        fail preserve_video_error("ffprobe failed while inspecting video packet timestamps")
+    }
+    check_whole_ms_pts_payload(ran.stdout, ms_ticks, rate, item.frames)?
+}
+
+/// Fallible `V:0` whole-millisecond-PTS probe for fail-closed callers such as `--preserve-video`.
+priv fn probe_whole_ms_pts_strict(item: ProjMediaMetadata, rate: Rational) -> bool
+    needs { std.sys.Process } fails { ProjError } {
+    probe_whole_ms_pts_stream(item, rate, "V:0")?
+}
+
+/// Detect MP4/MOV (or other non-Matroska) CFR clips whose packet PTS were quantized to
+/// whole milliseconds before remuxing into a finer timescale such as 1/16000 or 1/90000.
+priv fn has_whole_ms_pts(item: ProjMediaMetadata, rate: Rational) -> bool
+    needs { std.sys.Process } {
+    try { probe_whole_ms_pts_stream(item, rate, "v:0")? } catch {
+        ProjError { .. } => false
+    }
 }
 
 /// Shared source-time PTS bias for both FFmpeg and native playback of coarse or
