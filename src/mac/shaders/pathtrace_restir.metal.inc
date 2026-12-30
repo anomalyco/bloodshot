@@ -111,7 +111,12 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
         } else {
             float2 uv=sample_panel(lamp,u.xy);
             float3 point=lamp.origin.xyz+uv.x*lamp.x.xyz+uv.y*lamp.y.xyz;
-            float3 delta=point-light_origin(m,pos,point-pos);
+            float3 src=light_origin(m,pos,point-pos);
+            // Offset the panel endpoint along its geometric normal toward src so
+            // grazing shadow rays cannot self-intersect the tilted emitter under
+            // 1-ULP instance-transform rounding (matching the shading-side offset).
+            float3 ln=normalize(cross(lamp.x.xyz,lamp.y.xyz));
+            float3 delta=ray_origin(point,dot(ln,src-point)>=0.f ? ln : -ln)-src;
             float d2=dot(delta,delta);
             if (d2<=0) return dark;
             dist=sqrt(d2);
