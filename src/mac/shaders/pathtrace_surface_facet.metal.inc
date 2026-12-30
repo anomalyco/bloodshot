@@ -354,12 +354,14 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
             // Explicit subsurface mask overrides the legacy roughness_map.g/.b piggyback.
             tissue=float2(saturate(mask_sample1(bank,ext->subsurface,mc)),0.f);
         }
+        float ormAo=0.f;
         if (o.pbr.x>0) {
-            float2 orm=(useTri ? triplanar_map(bank,o.pbr.x,triP,n,triScale,pitch,false)
-                               : image_map(bank,o.pbr.x,tex,false)).gb;
-            rough*=orm.x;
-            if (has_mat_ext && weftShare>0.f) weftRough*=orm.x;
-            metallic*=orm.y;
+            float3 orm=useTri ? triplanar_map(bank,o.pbr.x,triP,n,triScale,pitch,false)
+                              : image_map(bank,o.pbr.x,tex,false);
+            ormAo=orm.r;
+            rough*=orm.g;
+            if (has_mat_ext && weftShare>0.f) weftRough*=orm.g;
+            metallic*=orm.b;
         }
         if (o.pbr.y>0) emission*=useTri ? triplanar_map(bank,o.pbr.y,triP,n,triScale,pitch,true)
                                         : image_map(bank,o.pbr.y,tex,true);
@@ -370,8 +372,9 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
         if (inst && o.aux_maps.y>0) {
             float aoStr=saturate(o.spec_tint.w);
             if (hasExt && (extBits & kExtAoStrength)) aoStr=saturate(mask_apply1(bank,ext->ao_strength,aoStr,mc));
-            float aoTex=(useTri ? triplanar_map(bank,o.aux_maps.y,triP,n,triScale,pitch,false)
-                                : image_map(bank,o.aux_maps.y,tex,false)).r;
+            float aoTex=o.aux_maps.y==o.pbr.x ? ormAo
+                        : (useTri ? triplanar_map(bank,o.aux_maps.y,triP,n,triScale,pitch,false)
+                                  : image_map(bank,o.aux_maps.y,tex,false)).r;
             ao=mix(1.f,saturate(aoTex),aoStr);
         }
         if (hasExt) {
