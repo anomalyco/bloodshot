@@ -251,7 +251,7 @@ inline void ae_eval_plume_sample(World scene, device const Object *objects, devi
 // Front-to-back sub-interval sweep across 2..16 independent plumes (plus optional
 // cryo fields). Empty gaps between disjoint boxes are skipped in O(1); overlapping
 // intervals sum extinction and source terms per step so occlusion is order-independent.
-void thermal_segment_multi(World scene, device const Object *objects, device const MapBank &bank, CryoRay q,
+__attribute__((noinline)) void thermal_segment_multi(World scene, device const Object *objects, device const MapBank &bank, CryoRay q,
                            ThermalGrid map0, ThermalGrid soot0, ThermalGrid sootDir0,
                            constant AetherUni &au, constant Camera &cam, ray r, float end, float time, float u,
                            uint seed, thread float3 &power, thread float3 &radiance,

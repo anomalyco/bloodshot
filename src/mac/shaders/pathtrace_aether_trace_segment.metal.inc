@@ -1,4 +1,6 @@
-void thermal_segment(World scene, device const Object *objects, device const MapBank &bank, CryoRay q,
+// Keep the plume segment walk outside path()'s live state (matching
+// eval_hetero_segment and coronal_radiance) so its call sites share one body.
+__attribute__((noinline)) void thermal_segment(World scene, device const Object *objects, device const MapBank &bank, CryoRay q,
                      ThermalGrid map, ThermalGrid soot, ThermalGrid sootDir, ThermalGrid maj,
                      ThermalGrid r5Ord, texture1d<float,access::sample> r5Lut,
                      constant AetherUni &au, constant Camera &cam, ray r, float end, float time, float u,
