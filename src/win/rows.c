@@ -220,19 +220,67 @@ void bs_rows(unsigned count, RowFn fn, void *context) {
 }
 
 // Delay-load runtime DLL resolution for Windows executables (wgpu_native, FFmpeg, zlib).
-// When a film binary such as target\<film>.exe is invoked directly without target\win\bin on
-// PATH, resolve bare DLL names from <exe_dir> (standalone bundle) and then <exe_dir>\win\bin
-// (checkout layout) using LOAD_LIBRARY_SEARCH_* so the current working directory is never
-// searched. If loading still fails, print an actionable message instead of raising 0xc06d007e.
-enum { BS_DLI_WIDE_MAX = 4096 };
+// Returning NULL from dliNotePreLoadLibrary lets MSVC's delayhlp.cpp fall back to
+// LoadLibraryEx(szDll, NULL, 0), which searches the current working directory. This hook
+// therefore handles dliNotePreLoadLibrary completely and fails closed via ExitProcess(1)
+// with an actionable message instead of returning NULL or raising 0xc06d007e.
+enum { BS_DLI_WIDE_STACK = 4096, BS_DLI_WIDE_MAX = 32768 };
+
+[[noreturn]] static void bs_win_dli_fail_load(const char *dll, DWORD err) {
+  const char *name = (dll && dll[0]) ? dll : "<unknown>";
+  fprintf(stderr,
+          "bloodshot: failed to load required runtime DLL '%s' (Win32 error %lu).\n"
+          "Expected it next to the executable or in <exe_dir>\\win\\bin (target\\win\\bin).\n"
+          "Run scripts\\windows-setup.ps1, or add target\\win\\bin to PATH.\n",
+          name, (unsigned long)err);
+  fflush(stdout);
+  fflush(stderr);
+  ExitProcess(1);
+}
+
+static void bs_win_dli_record_err(DWORD *best, DWORD err) {
+  if (err == 0) return;
+  if (*best == 0 || *best == ERROR_MOD_NOT_FOUND || *best == ERROR_FILE_NOT_FOUND) {
+    if (err != ERROR_FILE_NOT_FOUND || *best == 0) *best = err;
+  }
+}
+
+static bool bs_win_dli_is_safe_drive_dir(const wchar_t *p, size_t len) {
+  if (!p || len < 3) return false;
+  bool alpha = (p[0] >= L'A' && p[0] <= L'Z') || (p[0] >= L'a' && p[0] <= L'z');
+  if (!alpha || p[1] != L':' || (p[2] != L'\\' && p[2] != L'/')) return false;
+  size_t i = 3;
+  while (i < len) {
+    while (i < len && (p[i] == L'\\' || p[i] == L'/')) i++;
+    size_t seg = i;
+    while (i < len && p[i] != L'\\' && p[i] != L'/') i++;
+    if (i - seg == 2 && p[seg] == L'.' && p[seg + 1] == L'.') return false;
+  }
+  return true;
+}
 
 static HMODULE bs_win_dli_try_load(const wchar_t *dir, size_t dir_len,
                                    const wchar_t *sub, size_t sub_len,
                                    const wchar_t *dll, size_t dll_len,
-                                   DWORD flags) {
-  size_t need = dir_len + 1 + (sub_len ? sub_len + 1 : 0) + dll_len + 1;
-  if (need > BS_DLI_WIDE_MAX) return NULL;
-  wchar_t full[BS_DLI_WIDE_MAX];
+                                   DWORD flags, DWORD *best_err) {
+  while (dir_len > 0 && (dir[dir_len - 1] == L'\\' || dir[dir_len - 1] == L'/')) dir_len--;
+  if (dir_len < 2) return NULL;
+  size_t extra = 1 + (sub_len ? sub_len + 1 : 0) + dll_len + 1;
+  if (dir_len > BS_DLI_WIDE_MAX || extra > BS_DLI_WIDE_MAX - dir_len) return NULL;
+  size_t need = dir_len + extra;
+
+  wchar_t stack_buf[BS_DLI_WIDE_STACK];
+  wchar_t *heap_buf = NULL;
+  wchar_t *full = stack_buf;
+  if (need > BS_DLI_WIDE_STACK) {
+    heap_buf = malloc(need * sizeof *heap_buf);
+    if (!heap_buf) {
+      bs_win_dli_record_err(best_err, ERROR_OUTOFMEMORY);
+      return NULL;
+    }
+    full = heap_buf;
+  }
+
   size_t pos = 0;
   memcpy(full + pos, dir, dir_len * sizeof(wchar_t));
   pos += dir_len;
@@ -245,56 +293,121 @@ static HMODULE bs_win_dli_try_load(const wchar_t *dir, size_t dir_len,
   memcpy(full + pos, dll, dll_len * sizeof(wchar_t));
   pos += dll_len;
   full[pos] = L'\0';
+  // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR requires canonical backslash separators.
+  for (size_t i = 0; i < pos; i++) {
+    if (full[i] == L'/') full[i] = L'\\';
+  }
+
+  HMODULE mod = NULL;
   DWORD attr = GetFileAttributesW(full);
-  if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) return NULL;
-  return LoadLibraryExW(full, NULL, flags);
+  if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+    mod = LoadLibraryExW(full, NULL, flags);
+    if (!mod) bs_win_dli_record_err(best_err, GetLastError());
+  }
+  free(heap_buf);
+  return mod;
+}
+
+static HMODULE bs_win_dli_try_path_env(const wchar_t *wdll, size_t dll_len, DWORD *best_err) {
+  DWORD need = GetEnvironmentVariableW(L"PATH", NULL, 0);
+  if (need <= 1) return NULL;
+  wchar_t *env = malloc((size_t)need * sizeof *env);
+  if (!env) {
+    bs_win_dli_record_err(best_err, ERROR_OUTOFMEMORY);
+    return NULL;
+  }
+  HMODULE mod = NULL;
+  DWORD got = GetEnvironmentVariableW(L"PATH", env, need);
+  if (got > 0 && got < need) {
+    const DWORD flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+                        LOAD_LIBRARY_SEARCH_APPLICATION_DIR |
+                        LOAD_LIBRARY_SEARCH_SYSTEM32;
+    for (const wchar_t *p = env, *end = env + got; p < end && !mod;) {
+      const wchar_t *semi = p;
+      while (semi < end && *semi != L';') semi++;
+      const wchar_t *seg = p;
+      size_t len = (size_t)(semi - p);
+      if (len >= 2 && seg[0] == L'"' && seg[len - 1] == L'"') {
+        seg++;
+        len -= 2;
+      }
+      if (bs_win_dli_is_safe_drive_dir(seg, len)) {
+        mod = bs_win_dli_try_load(seg, len, NULL, 0, wdll, dll_len, flags, best_err);
+      }
+      p = semi < end ? semi + 1 : end;
+    }
+  }
+  free(env);
+  return mod;
 }
 
 static FARPROC WINAPI bs_win_dli_notify(unsigned notify, PDelayLoadInfo pdli) {
-  if (notify != dliNotePreLoadLibrary || !pdli || !pdli->szDll || !pdli->szDll[0])
-    return NULL;
-  for (const char *p = pdli->szDll; *p; p++) {
-    if (*p == '\\' || *p == '/' || *p == ':') return NULL;
+  if (notify != dliNotePreLoadLibrary) return NULL;
+  const char *dll = (pdli && pdli->szDll) ? pdli->szDll : NULL;
+  if (!dll || !dll[0]) bs_win_dli_fail_load(dll, ERROR_INVALID_NAME);
+  for (const char *p = dll; *p; p++) {
+    if (*p == '\\' || *p == '/' || *p == ':') bs_win_dli_fail_load(dll, ERROR_INVALID_NAME);
   }
   wchar_t wdll[256];
-  int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, pdli->szDll, -1,
+  int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dll, -1,
                                wdll, (int)(sizeof wdll / sizeof wdll[0]));
-  if (wn <= 1) return NULL;
+  if (wn <= 1) bs_win_dli_fail_load(dll, ERROR_INVALID_NAME);
   size_t dll_len = (size_t)(wn - 1);
 
-  wchar_t exe[BS_DLI_WIDE_MAX];
-  DWORD n = GetModuleFileNameW(NULL, exe, BS_DLI_WIDE_MAX);
-  if (n == 0 || n >= BS_DLI_WIDE_MAX) return NULL;
+  wchar_t exe_stack[BS_DLI_WIDE_STACK];
+  wchar_t *exe_heap = NULL;
+  wchar_t *exe = exe_stack;
+  DWORD cap = BS_DLI_WIDE_STACK;
+  DWORD n = GetModuleFileNameW(NULL, exe, cap);
+  if (n >= cap) {
+    cap = BS_DLI_WIDE_MAX;
+    exe_heap = malloc((size_t)cap * sizeof *exe_heap);
+    if (!exe_heap) bs_win_dli_fail_load(dll, ERROR_OUTOFMEMORY);
+    exe = exe_heap;
+    n = GetModuleFileNameW(NULL, exe, cap);
+  }
+  if (n == 0 || n >= cap) {
+    DWORD err = n >= cap ? ERROR_FILENAME_EXCED_RANGE : GetLastError();
+    free(exe_heap);
+    bs_win_dli_fail_load(dll, err ? err : ERROR_MOD_NOT_FOUND);
+  }
   size_t d = n;
   while (d > 0 && exe[d - 1] != L'\\' && exe[d - 1] != L'/') d--;
   while (d > 0 && (exe[d - 1] == L'\\' || exe[d - 1] == L'/')) d--;
-  if (d < 2) return NULL;
+  if (d < 2) {
+    free(exe_heap);
+    bs_win_dli_fail_load(dll, ERROR_PATH_NOT_FOUND);
+  }
 
+  DWORD best_err = ERROR_MOD_NOT_FOUND;
   HMODULE mod = bs_win_dli_try_load(
       exe, d, NULL, 0, wdll, dll_len,
-      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32, &best_err);
   if (!mod) {
     static const wchar_t win_bin[] = L"win\\bin";
     mod = bs_win_dli_try_load(
         exe, d, win_bin, sizeof win_bin / sizeof win_bin[0] - 1, wdll, dll_len,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_APPLICATION_DIR |
-            LOAD_LIBRARY_SEARCH_SYSTEM32);
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        &best_err);
   }
-  return mod ? (FARPROC)(uintptr_t)mod : NULL;
+  free(exe_heap);
+
+  if (!mod) {
+    mod = LoadLibraryExW(wdll, NULL, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!mod) bs_win_dli_record_err(&best_err, GetLastError());
+  }
+  if (!mod) {
+    mod = bs_win_dli_try_path_env(wdll, dll_len, &best_err);
+  }
+  if (!mod) bs_win_dli_fail_load(dll, best_err);
+  return (FARPROC)(uintptr_t)mod;
 }
 
 static FARPROC WINAPI bs_win_dli_failure(unsigned notify, PDelayLoadInfo pdli) {
   const char *dll = (pdli && pdli->szDll && pdli->szDll[0]) ? pdli->szDll : "<unknown>";
   if (notify == dliFailLoadLib) {
-    unsigned long err = pdli ? (unsigned long)pdli->dwLastError : 0UL;
-    fprintf(stderr,
-            "bloodshot: failed to load required runtime DLL '%s' (Win32 error %lu).\n"
-            "Expected it next to the executable or in <exe_dir>\\win\\bin (target\\win\\bin).\n"
-            "Run scripts\\windows-setup.ps1, or add target\\win\\bin to PATH.\n",
-            dll, err);
-    fflush(stdout);
-    fflush(stderr);
-    ExitProcess(1);
+    bs_win_dli_fail_load(dll, pdli ? pdli->dwLastError : ERROR_MOD_NOT_FOUND);
   }
   if (notify == dliFailGetProc) {
     if (pdli && pdli->dlp.fImportByName && pdli->dlp.szProcName) {
