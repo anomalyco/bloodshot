@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "../../../gpu/light_tree.h"
 #include <stdio.h>
 #include <stdatomic.h>
 #ifdef _WIN32
@@ -110,6 +111,12 @@ static const char *capacity(const Vulkan *v,const Exposure *e) {
   size_t sky=w->dome ? (size_t)w->dome->width*w->dome->height : 0;
   if (BS_MAP_PLANES*2*w->maps->used+sky+1>limit/sizeof(V4))
     return "Vulkan lighting table exceeds storage buffer range";
+  if (w->light_tree) {
+    const BsLightTreeHeader *hdr=(const BsLightTreeHeader *)w->light_tree;
+    size_t lt=bs_light_tree_buffer_size(hdr->finite_count,hdr->light_count,hdr->distant_count,NULL,NULL);
+    if (limit<sizeof(Batch) || lt>limit-sizeof(Batch))
+      return "Vulkan light tree exceeds storage buffer range";
+  }
   return NULL;
 }
 
@@ -127,8 +134,16 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count) {
     v->fn.CmdCopyBuffer(v->cmd,v->lookup.handle,v->tables.handle,1,&copy);
     bs_vk_barrier(v,BS_TRANSFER,VK_ACCESS_TRANSFER_WRITE_BIT,BS_COMPUTE,VK_ACCESS_SHADER_READ_BIT);
   }
+  size_t lt=0;
+  if (w->light_tree) {
+    const BsLightTreeHeader *hdr=(const BsLightTreeHeader *)w->light_tree;
+    lt=bs_light_tree_buffer_size(hdr->finite_count,hdr->light_count,hdr->distant_count,NULL,NULL);
+  }
+  // Keep cam.tree[] non-empty for std430 runtime-array binding and keep
+  // DrawPacket staging 16-byte aligned (bs_light_tree_buffer_size is 64B-aligned).
+  size_t cam_bytes=sizeof(Batch)+(lt ? lt : 16);
   Batch b={.width=e->width,.height=e->height,.mode=e->control,.count=w->c[BS_CAM_SPP],
-    .draws=w->count,.lights=w->light_count,.sky=v->atlas.offset,.env_p=w->env_p,
+    .draws=w->count,.lights=w->light_count,.sky=v->atlas.offset,.light_tree=lt ? 1u : 0u,.env_p=w->env_p,
     .sw=w->dome ? w->dome->width : 1,.sh=w->dome ? w->dome->height : 1,
     .backdrop=e->backdrop ? 0 : UINT32_MAX,.map_pitch=w->map_pitch,.pilots=w->pilots,
     .contact_range=w->contact_range,.contact_loss=w->contact_loss,
@@ -136,11 +151,13 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count) {
     .fog0=w->fog0,.fog1=w->fog1};
   memcpy(b.camera,w->c,sizeof b.camera);
   size_t bytes=w->count*sizeof(DrawPacket);
-  BS_CHECK(bs_vk_buffer(v,&v->frame,sizeof b+bytes,VK_BUFFER_USAGE_TRANSFER_SRC_BIT,true));
-  BS_CHECK(bs_vk_buffer(v,&v->camera,sizeof b,BS_STORAGE|VK_BUFFER_USAGE_TRANSFER_DST_BIT,false));
+  BS_CHECK(bs_vk_buffer(v,&v->frame,cam_bytes+bytes,VK_BUFFER_USAGE_TRANSFER_SRC_BIT,true));
+  BS_CHECK(bs_vk_buffer(v,&v->camera,cam_bytes,BS_STORAGE|VK_BUFFER_USAGE_TRANSFER_DST_BIT,false));
   BS_CHECK(bs_vk_buffer(v,&v->draws,bytes,BS_STORAGE|VK_BUFFER_USAGE_TRANSFER_DST_BIT,false));
   memcpy(v->frame.host,&b,sizeof b);
-  DrawPacket *objects=(DrawPacket *)((char *)v->frame.host+sizeof b);
+  if (lt) memcpy((char *)v->frame.host+sizeof b,w->light_tree,lt);
+  else memset((char *)v->frame.host+sizeof b,0,16);
+  DrawPacket *objects=(DrawPacket *)((char *)v->frame.host+cam_bytes);
   for (unsigned j=0;j<w->count;j++) {
     const Object *o=w->objects+j;
     Span s=w->bank->meshes[o->mesh].span;
@@ -153,7 +170,7 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count) {
     d.nz.xyz=o->dual.z; d.nz.w=o->cdf;
     objects[j]=d;
   }
-  VkBufferCopy cam={0,0,sizeof b},draws={sizeof b,0,bytes};
+  VkBufferCopy cam={0,0,cam_bytes},draws={cam_bytes,0,bytes};
   v->fn.CmdCopyBuffer(v->cmd,v->frame.handle,v->camera.handle,1,&cam);
   v->fn.CmdCopyBuffer(v->cmd,v->frame.handle,v->draws.handle,1,&draws);
   bs_vk_barrier(v,BS_TRANSFER,VK_ACCESS_TRANSFER_WRITE_BIT,BS_COMPUTE,VK_ACCESS_SHADER_READ_BIT);

@@ -26,7 +26,7 @@ layout(std430,binding=0) readonly buffer Camera {
     vec4 eye,aim,sky,quality,limits,tuning,dome,air,dust,env,reuse;
     vec4 closeEye,closeAim,shutter,lattice,probes,history,bank,box,extent;
     uvec2 size;
-    uint top,lights,origin,rows,first,end,skyOffset;
+    uint top,lights,origin,rows,first,end,skyOffset,lightTree;
     uvec2 skySize;
     uint mode;
     float envP;
@@ -37,6 +37,7 @@ layout(std430,binding=0) readonly buffer Camera {
     uint pilots,mists;
     float contactRange,contactLoss,fogSunInscatter,fogAnisotropy,fogPad;
     vec4 fog0,fog1;
+    uint tree[];
 } cam;
 layout(std430,binding=1) readonly buffer Instances { Object objects[]; };
 layout(std430,binding=2) readonly buffer Indices { uint indices[]; };

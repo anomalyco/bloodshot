@@ -185,8 +185,11 @@ vec3 escaped(vec3 d, float pdf, uint back, bool terminal) {
         }
     }
     if (hasSun) {
-        for (uint j = 0u; j < cam.lights; j++) {
-            uint id = objects[j].light;
+        bool useTree = cam.lightTree != 0u;
+        uint count = useTree ? cam.tree[3u] : cam.lights;
+        uint off = useTree ? cam.tree[6u] : 0u;
+        for (uint j = 0u; j < count; j++) {
+            uint id = useTree ? cam.tree[off + 2u * j] : objects[j].light;
             if (objects[id].finish.w != 6.0) continue;
             float k = objects[id].cone.x;
             if (k < 1.0 && -dot(d, objects[id].z.xyz) >= k) {
@@ -202,8 +205,8 @@ vec3 escaped(vec3 d, float pdf, uint back, bool terminal) {
 // Conservative, unbiased local importance picking for 2..16 lights. Mirrors
 // src/linux/trace/light_pick.h and gpu/light.wgsl.inc so away-facing
 // spotlights, one-sided studio panels, and distant high-power lamps cannot
-// starve weak local lights. Above smallLightPickMax, Vulkan stays on the
-// O(log N) global CDF.
+// starve weak local lights. When cam.lightTree != 0u, the SAOH light tree
+// (light_tree.glsl) runs instead.
 const uint smallLightPickMax = 16u;
 struct LightPick { uint id; float pmf; };
 
@@ -451,12 +454,16 @@ float smallLightPmf(uint targetId, vec3 p, vec3 n) {
     return outPmf > 0.0 ? outPmf : 0.0;
 }
 
+#include "light_tree.glsl"
+
 float finiteLightPmf(uint id, vec3 ltP, vec3 ltN) {
+    if (cam.lightTree != 0u) return ltPmf(id, ltP, ltN);
     if (smallLightActive()) return smallLightPmf(id, ltP, ltN);
     return (1.0 - cam.envP) * objects[id].ny.w;
 }
 
 LightPick pickEmitter(vec3 ltP, vec3 ltN, float choice) {
+    if (cam.lightTree != 0u) return ltSample(ltP, ltN, choice);
     if (smallLightActive()) return smallLightSample(ltP, ltN, choice);
     uint low = 0u;
     uint high = cam.lights - 1u;
@@ -633,7 +640,7 @@ Split direct(Surface s, Closure l, Net n, uint key, bool last) {
     // Keep one query point across translucent-sheet flips so NEE and BSDF-hit
     // MIS evaluate the exact same selection PMF.
     vec3 ltP = surfOffset(s, s.geometric);
-    vec3 ltN = smallLightActive() ? lightPickNormal(s, l) : vec3(0.0);
+    vec3 ltN = (cam.lightTree != 0u || smallLightActive()) ? lightPickNormal(s, l) : vec3(0.0);
     vec3 p = ltP;
     LightSample light = proposeLight(p, ltP, ltN, u.x, u.y, u.z);
     if (l.through > 0.0 && dot(light.d, s.axes[2]) < 0.0) {
