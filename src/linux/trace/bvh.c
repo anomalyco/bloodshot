@@ -537,7 +537,10 @@ static inline bool instances(const World *w,Ray r,float time,float start,uint32_
     if (!(root<=h->t)) continue;
     float abind=has_alpha ? pt_alpha_binding(&o->m) : 0.f;
     const Packed *pk=abind!=0.f ? NULL : o->packed;
-    if (__builtin_expect(pk!=NULL,1)) walk4(pk,local,&s,id,h,any);
+    if (__builtin_expect(pk!=NULL,1)) {
+      if (__builtin_expect(!pk->close,1)) walk4(pk,local,&s,id,h,any);
+      else walk4_motion(pk,local,&s,time,id,h,any);
+    }
     else triangles_scalar(w,o,m,id,local,&s,root,time,h,any,abind,rkey);
     // Check h->id==id, not found(*h): *h may already hold a farther pane hit.
     if (any && h->id==id) return true;

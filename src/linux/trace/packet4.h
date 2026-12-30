@@ -27,9 +27,9 @@ static inline float min3(V a) { return lo(a.x,lo(a.y,a.z)); }
 static const float SlabGuard=1.0000004f;
 static inline float entry(const Slabs *r,const Node *n,float end) {
   V a=(node_vec(n->x)-r->o)*r->inv, b=(node_vec(n->y)-r->o)*r->inv;
-  float near=hi(r->start,peak(vmin(a,b)));
-  float far=lo(end,min3(vmax(a,b)));
-  return near<=far*SlabGuard ? near : INFINITY;
+  float tnear=hi(r->start,peak(vmin(a,b)));
+  float tfar=lo(end,min3(vmax(a,b)));
+  return tnear<=tfar*SlabGuard ? tnear : INFINITY;
 }
 
 // Woop, Benthin & Wald (2013) watertight ray-triangle shear frame. Canonical
@@ -120,6 +120,7 @@ struct Packed {
   unsigned groups,sets;
   Quad *nodes;
   Set *leaf;
+  Set *close; // non-NULL for deforming two-pose (MotionBit) meshes
 };
 static inline void put(Vx4 *v,unsigned lane,V p) {
   v->x[lane]=p.x;
@@ -139,6 +140,7 @@ static Child pack(Packed *p,const Tree *tree,const Bank *bank,Span span,unsigned
     p->sets+=count;
     if (p->leaf) {
       const float *v=bank->vertices+8*span.start;
+      const float *vc=p->close ? v+8ull*(span.count&CountMask) : NULL;
       for (unsigned j=0;j<n->count;j++) {
         unsigned id=tree->order[n->start+j],lane=j%4;
         const uint32_t *ix=bank->indices+span.index+3*id;
@@ -147,6 +149,12 @@ static Child pack(Packed *p,const Tree *tree,const Bank *bank,Span span,unsigned
         put(&s->b,lane,load3(v+8*ix[1]));
         put(&s->c,lane,load3(v+8*ix[2]));
         s->tri[lane]=id;
+        if (vc) {
+          Set *sc=p->close+first+j/4;
+          put(&sc->a,lane,load3(vc+8*ix[0]));
+          put(&sc->b,lane,load3(vc+8*ix[1]));
+          put(&sc->c,lane,load3(vc+8*ix[2]));
+        }
       }
     }
     return (Child){first,count};
@@ -188,14 +196,34 @@ uint64_t bloodshot_trace_pack_stats(uint64_t *out, uint64_t len) {
 static inline void pack_stat_add(size_t bytes) { (void)bytes; }
 #endif
 
+// True when every vertex's open and close positions match bit-for-bit, are
+// finite, and are not -0.0f, so mix(a, b, t) == a + (b - a) * t == a exactly.
+static bool still_motion(const Bank *bank,Span span) {
+  const uint32_t n=span.count&CountMask;
+  const float *v0=bank->vertices+8ull*span.start;
+  const float *v1=v0+8ull*n;
+  for (uint32_t i=0;i<n;i++,v0+=8,v1+=8) {
+    for (unsigned k=0;k<3;k++) {
+      uint32_t a,b;
+      memcpy(&a,v0+k,sizeof a);
+      memcpy(&b,v1+k,sizeof b);
+      if (a!=b || (a&0x7f800000u)==0x7f800000u || a==0x80000000u) return false;
+    }
+  }
+  return true;
+}
+
 static void prepare(Tree *tree,const Bank *bank,Span span,size_t *available) {
   if (tree->packed || tree->cost>*available || span.length/3>*available/(sizeof(Set)/4)) return;
+  const bool moving=bank && (span.count&MotionBit) && !still_motion(bank,span);
+  const size_t poses=moving ? 2u : 1u;
+  if (moving && span.length/3>*available/(sizeof(Set)/2)) return;
   Packed total={0};
   pack(&total,tree,bank,span,0);
   // Reserve 63 bytes of slack so p->nodes is 64-byte aligned (every 128-byte
   // Quad spans exactly two cache lines) while staying portable with free().
   size_t nodes_bytes=sizeof(Quad)*total.groups;
-  size_t leaf_bytes=sizeof(Set)*total.sets;
+  size_t leaf_bytes=sizeof(Set)*total.sets*poses;
   tree->cost=sizeof(Packed)+63u+nodes_bytes+leaf_bytes;
   if (tree->cost>*available) return;
   Packed *p=calloc(1,tree->cost);
@@ -204,14 +232,16 @@ static void prepare(Tree *tree,const Bank *bank,Span span,size_t *available) {
   uintptr_t base=((uintptr_t)(p+1)+63u)&~(uintptr_t)63u;
   p->nodes=(Quad *)base;
   p->leaf=(Set *)(base+nodes_bytes);
+  p->close=moving ? p->leaf+total.sets : NULL;
   p->root=pack(p,tree,bank,span,0);
   tree->packed=p;
   if (bank) pack_stat_add(tree->cost);
 }
 
-// Only after dispatch has chosen CPU. Static here means object-space
-// vertices; animating instances share a packet. Unsupported or oversized
-// meshes fall through to the same scalar traversal as the generic PSO.
+// Only after dispatch has chosen CPU. Rigid meshes (and still two-pose meshes
+// such as stationary grooms) pack one Set per 4 triangles; deforming two-pose
+// meshes pack paired open/close Sets. Canopy, alpha-only, or oversized meshes
+// fall through to the scalar traversal.
 void pt_packs(World *w) {
   const Bank *bank=w->bank;
   size_t budget=96<<20;
@@ -223,7 +253,7 @@ void pt_packs(World *w) {
   for (unsigned i=0;i<w->count;i++) {
     Object *o=w->objects+i;
     Mesh *m=bank->meshes+o->mesh;
-    if ((m->span.count&MotionBit) || o->canopy || !o->mask) continue;
+    if (o->canopy || !o->mask) continue;
     // Alpha-mapped instances always take scalar traversal in bvh.c; skip them
     // so alpha-only meshes do not consume the packed BLAS budget.
     if (w->alpha && pt_alpha_binding(&o->m)!=0.f) continue;
@@ -247,16 +277,24 @@ static inline V4 wt_edge4_f32(V4 px,V4 py,V4 qx,V4 qy,I4 *diff_out) {
   *diff_out=diff;
   return flip ? -e : e;
 }
-static inline bool four(const Set *s,unsigned n,const Shear *sh,
-                        float ox,float oy,float oz,float start,
-                        unsigned id,Hit *h,bool any) {
+static inline V4 mix4(V4 a,V4 b,float t) { return a+(b-a)*t; }
+static __attribute__((always_inline)) inline bool four_core(
+    const Set *s,const Set *sc,unsigned n,const Shear *sh,
+    float ox,float oy,float oz,float start,float time,
+    unsigned id,Hit *h,bool any,bool moving) {
   const unsigned kx=sh->kx,ky=sh->ky,kz=sh->kz;
   const float sx=sh->sx,sy=sh->sy;
   for (unsigned j=0;j<n;j++,s++) {
-    V4 az=s->a.c[kz]-oz,bz=s->b.c[kz]-oz,cz=s->c.c[kz]-oz;
-    V4 ax=(s->a.c[kx]-ox)-sx*az,ay=(s->a.c[ky]-oy)-sy*az;
-    V4 bx=(s->b.c[kx]-ox)-sx*bz,by=(s->b.c[ky]-oy)-sy*bz;
-    V4 cx=(s->c.c[kx]-ox)-sx*cz,cy=(s->c.c[ky]-oy)-sy*cz;
+    const Set *c2=moving ? sc+j : NULL;
+    V4 az=(moving ? mix4(s->a.c[kz],c2->a.c[kz],time) : s->a.c[kz])-oz;
+    V4 bz=(moving ? mix4(s->b.c[kz],c2->b.c[kz],time) : s->b.c[kz])-oz;
+    V4 cz=(moving ? mix4(s->c.c[kz],c2->c.c[kz],time) : s->c.c[kz])-oz;
+    V4 ax=((moving ? mix4(s->a.c[kx],c2->a.c[kx],time) : s->a.c[kx])-ox)-sx*az;
+    V4 ay=((moving ? mix4(s->a.c[ky],c2->a.c[ky],time) : s->a.c[ky])-oy)-sy*az;
+    V4 bx=((moving ? mix4(s->b.c[kx],c2->b.c[kx],time) : s->b.c[kx])-ox)-sx*bz;
+    V4 by=((moving ? mix4(s->b.c[ky],c2->b.c[ky],time) : s->b.c[ky])-oy)-sy*bz;
+    V4 cx=((moving ? mix4(s->c.c[kx],c2->c.c[kx],time) : s->c.c[kx])-ox)-sx*cz;
+    V4 cy=((moving ? mix4(s->c.c[ky],c2->c.c[ky],time) : s->c.c[ky])-oy)-sy*cz;
     I4 d0,d1,d2;
     V4 u0=wt_edge4_f32(cx,cy,bx,by,&d0);
     V4 u1=wt_edge4_f32(ax,ay,cx,cy,&d1);
@@ -281,6 +319,11 @@ static inline bool four(const Set *s,unsigned n,const Shear *sh,
       V v0=v3(s->a.x[i],s->a.y[i],s->a.z[i]);
       V v1=v3(s->b.x[i],s->b.y[i],s->b.z[i]);
       V v2=v3(s->c.x[i],s->c.y[i],s->c.z[i]);
+      if (moving) {
+        v0=mix(v0,v3(c2->a.x[i],c2->a.y[i],c2->a.z[i]),time);
+        v1=mix(v1,v3(c2->b.x[i],c2->b.y[i],c2->b.z[i]),time);
+        v2=mix(v2,v3(c2->c.x[i],c2->c.y[i],c2->c.z[i]),time);
+      }
       float ti;
       if (!tri_plane_t(sh->d,v0,v1,v2,v0-sh->o,v1-sh->o,v2-sh->o,&ti))
         ti=(e0*(sh->sz*az[i])+e1*(sh->sz*bz[i])+e2*(sh->sz*cz[i]))/det;
@@ -364,20 +407,23 @@ static __attribute__((always_inline)) inline bool step4(
   *top=n;
   return true;
 }
-static inline void walk4(const Packed *p,Ray r,const Slabs *s,
-                         unsigned id,Hit *h,bool any) {
+static __attribute__((always_inline)) inline void walk4_core(
+    const Packed *p,Ray r,const Slabs *s,float time,
+    unsigned id,Hit *h,bool any,bool moving) {
   Shear sh=shear_ray(r);
   if (!(sh.sz!=0.f && isfinite(sh.sz))) return;
   const float ox=sh.o[sh.kx],oy=sh.o[sh.ky],oz=sh.o[sh.kz];
   const Quad *nodes=p->nodes;
   const Set *leaves=p->leaf;
+  const Set *closes=moving ? p->close : NULL;
   Job jobs[QuadDepth];
   unsigned n=0;
   Child cur=p->root;
   for (;;) {
     if (!cur.count) {
       if (step4(nodes+cur.first,jobs,&n,s,h->t,&cur)) continue;
-    } else if (four(leaves+cur.first,cur.count,&sh,ox,oy,oz,s->start,id,h,any)) {
+    } else if (four_core(leaves+cur.first,moving ? closes+cur.first : NULL,
+                         cur.count,&sh,ox,oy,oz,s->start,time,id,h,any,moving)) {
       return;
     }
     do {
@@ -386,4 +432,13 @@ static inline void walk4(const Packed *p,Ray r,const Slabs *s,
     } while (jobs[n].entry>h->t);
     cur=jobs[n].link;
   }
+}
+static inline void walk4(const Packed *p,Ray r,const Slabs *s,
+                         unsigned id,Hit *h,bool any) {
+  walk4_core(p,r,s,0.f,id,h,any,false);
+}
+// Out of line so the hot rigid-packed loop in instances() stays compact.
+static __attribute__((noinline)) void walk4_motion(
+    const Packed *p,Ray r,const Slabs *s,float time,unsigned id,Hit *h,bool any) {
+  walk4_core(p,r,s,time,id,h,any,true);
 }
