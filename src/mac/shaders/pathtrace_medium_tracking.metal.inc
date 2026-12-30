@@ -278,13 +278,17 @@ inline float3 shadow_segment_tau(device const Object &o,device const MapBank &ba
 float3 last_stretch(World scene,device const Object *objects,device const MapBank &bank,MediumStack media,
                     float3 p,float3 d,float t0,float t1,float time,uint step) {
 #if !BS_SURFACE_ONLY
-    int top=has_hetero_medium ? medium_top(media) : -1;
+    int top=(has_glass || has_hetero_medium) ? medium_top(media) : -1;
+#else
+    int top=has_glass ? medium_top(media) : -1;
+#endif
     if (top>=0) {
-        if (t1<.9e5f && objects[top].finish.w==0 && medium_lookup(bank,objects[top].label.x)!=nullptr)
+        if (t1<.9e5f)
             return shadow_segment_tau(objects[top],bank,scene,p,d,t0,t1,time,step);
+#if !BS_SURFACE_ONLY
     } else if (has_hetero_medium && analytic_null_media(bank)) {
         return analytic_null_media_tau(scene,objects,bank,p,d,t0,t1,time,step);
-    }
 #endif
+    }
     return 1.f;
 }
