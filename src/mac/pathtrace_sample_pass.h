@@ -4,17 +4,86 @@
 // after checking the command buffer and its destination receipt.
 #pragma once
 
+#include <dlfcn.h>
+
 typedef struct {
     id<MTLBuffer> prefix;
     BsStripRect tile;
     uint32_t start, step, spp, passes;
 } BsSamplePass;
 
+// Query the GPU core count for `dev` via public IOKit (already loaded by
+// Metal.framework) so dense moving-groom tiles scale with both core count and
+// system-level cache capacity without adding a manifest framework dependency.
+static uint32_t bs_gpu_core_count(id<MTLDevice> dev) {
+    static uint64_t cachedId = 0;
+    static uint32_t cachedCores = 0;
+    if (!dev) return 20u;
+    const uint64_t regId = dev.registryID;
+    if (cachedCores != 0u && cachedId == regId) return cachedCores;
+    typedef CFMutableDictionaryRef (*MatchIdFn)(uint64_t);
+    typedef uint32_t (*GetServiceFn)(uint32_t, CFDictionaryRef);
+    typedef CFTypeRef (*CopyPropFn)(uint32_t, CFStringRef, CFAllocatorRef, uint32_t);
+    typedef int (*ReleaseFn)(uint32_t);
+    uint32_t cores = 20u;
+    MatchIdFn matchId = (MatchIdFn)dlsym(RTLD_DEFAULT, "IORegistryEntryIDMatching");
+    GetServiceFn getSvc = (GetServiceFn)dlsym(RTLD_DEFAULT, "IOServiceGetMatchingService");
+    CopyPropFn copyProp = (CopyPropFn)dlsym(RTLD_DEFAULT, "IORegistryEntryCreateCFProperty");
+    ReleaseFn relObj = (ReleaseFn)dlsym(RTLD_DEFAULT, "IOObjectRelease");
+    if (matchId && getSvc && copyProp && relObj) {
+        CFMutableDictionaryRef dict = matchId(regId);
+        if (dict) {
+            const uint32_t svc = getSvc(0u, dict);
+            if (svc) {
+                CFTypeRef val = copyProp(svc, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0u);
+                if (val) {
+                    int32_t n = 0;
+                    if (CFGetTypeID(val) == CFNumberGetTypeID() &&
+                        CFNumberGetValue((CFNumberRef)val, kCFNumberSInt32Type, &n) && n > 0)
+                        cores = (uint32_t)n;
+                    CFRelease(val);
+                }
+                (void)relObj(svc);
+            }
+        }
+    }
+    cachedId = regId;
+    cachedCores = cores;
+    return cores;
+}
+
+// A dense 2-keyframe moving groom builds a multi-hundred-MiB motion BLAS.
+// Full-width strips or 256K-pixel sample-pass tiles spill the system-level
+// cache; compact 2D tiles sized to ~400 px/core keep both occupancy high and
+// the active BVH slice cache-resident across all samples of the tile.
+static void bs_groom_motion_tile(id<MTLDevice> dev, uint32_t *outCols, uint32_t *outRows) {
+    const uint32_t cores = bs_gpu_core_count(dev);
+    if (cores <= 24u) { *outCols = 128u; *outRows = 64u; }
+    else if (cores <= 48u) { *outCols = 128u; *outRows = 128u; }
+    else { *outCols = 256u; *outRows = 128u; }
+}
+
 static bool sample_pass_init(BsSamplePass *p, id<MTLDevice> dev, BsStripGrid *g,
                              uint32_t w, uint32_t h, uint32_t spp, uint32_t bounces,
-                             bool groom, char *err, size_t cap) {
+                             bool groom, bool denseMovingGroom, char *err, size_t cap) {
     // Leave software traversal and the dedicated cutout budgets alone.
     if (!g->hardwareRT || g->alphaCount) return true;
+    if (denseMovingGroom) {
+        uint32_t tw = 128u, th = 64u;
+        bs_groom_motion_tile(dev, &tw, &th);
+        g->cols = MIN(w, tw);
+        g->rows = MIN(h, th);
+        const uint32_t step = MAX(4u, MIN(32u, 512u / MAX(1u, bounces)));
+        // At or below one step, run the compact tiles straight through the
+        // pipelined strip ring with no prefix buffer or per-pass sync.
+        if (spp <= step) return true;
+        const NSUInteger n = (NSUInteger)g->cols * g->rows;
+        p->prefix = [dev newBufferWithLength:n * AdaptStateBytes options:MTLResourceStorageModePrivate];
+        if (!p->prefix) return error(err, cap, "Scene3D sample prefix allocation failed");
+        p->step = step;
+        p->spp = spp;
+        return true;
+    }
     const uint32_t step = groom ? 4u : 8u;
     // Keep single-dispatch exposures and already wide strips on the
     // original schedule. Paying for a prefix there can cost more than it

@@ -92,70 +92,7 @@ static GroomSize measure(const float *tape,simd_uint4 span) {
 typedef struct { simd_uint4 span; uint32_t swatch, pad[3]; } GroomKeyItem;
 typedef struct { uint32_t objIdx, swatch; bool isStatic; simd_uint4 span; GroomSize size; } GroomInst;
 
-// Cap moving-groom tail capacity promoted into the single-entry static cache on
-// a grow hit so a one-off huge moving groom does not stay pinned indefinitely.
-static const NSUInteger kGroomMaxCachedTailBytes = 64u << 20;
-
-typedef struct {
-    uint64_t token, groomGen, prefixGen, pendingPrefixGen;
-    bool ready;
-    id<MTLDevice> dev;
-    __weak id<MTLBuffer> srcVb, srcIb;
-    __weak NSArray<BsAccel> *baseMeshes;
-    __weak id<MTLCommandBuffer> buildCb, prefixCb;
-    NSUInteger keepV, keepI, staticV, staticI;
-    NSData *key;
-    id<MTLBuffer> vertices, indices;
-    NSArray<BsAccel> *staticAccels, *liveMeshes;
-} GroomCache;
-
-typedef struct {
-    id<MTLBuffer> vertices, indices;
-    NSArray<BsAccel> *staticAccels, *liveMeshes;
-} GroomDrop;
-
-typedef struct {
-    uint64_t token, prefixGen;
-    NSUInteger keepV, keepI, staticV, staticI;
-    id<MTLBuffer> vertices, indices;
-    NSArray<BsAccel> *staticAccels, *liveMeshes;
-} GroomHit;
-
-static pthread_mutex_t g_groom_mu = PTHREAD_MUTEX_INITIALIZER;
-static GroomCache g_groom_cache;
-static uint64_t g_groom_token_seq = 0;
-static uint64_t g_groom_static_builds = 0, g_groom_cache_hits = 0, g_groom_motion_builds = 0;
-
-static void groom_cache_clear_locked(GroomDrop *drop) {
-    if (drop) {
-        drop->vertices = g_groom_cache.vertices;
-        drop->indices = g_groom_cache.indices;
-        drop->staticAccels = g_groom_cache.staticAccels;
-        drop->liveMeshes = g_groom_cache.liveMeshes;
-    }
-    g_groom_cache = (GroomCache){0};
-}
-
-void bs_groom_forget(void) {
-    GroomDrop drop = {0};
-    pthread_mutex_lock(&g_groom_mu);
-    groom_cache_clear_locked(&drop);
-    pthread_mutex_unlock(&g_groom_mu);
-    drop = (GroomDrop){0};
-}
-
-void bs_groom_stats(uint64_t *staticBuilds, uint64_t *cacheHits, uint64_t *motionBuilds) {
-    pthread_mutex_lock(&g_groom_mu);
-    if (staticBuilds) *staticBuilds = g_groom_static_builds;
-    if (cacheHits) *cacheHits = g_groom_cache_hits;
-    if (motionBuilds) *motionBuilds = g_groom_motion_builds;
-    pthread_mutex_unlock(&g_groom_mu);
-}
-
-static inline bool groom_cache_disabled(void) {
-    const char *v = getenv("BLOODSHOT_NO_BLAS_CACHE");
-    return v != NULL && v[0] != '\0' && strcmp(v, "0") != 0;
-}
+#include "pathtrace_groom_reuse.h"
 
 static inline bool groom_pigment(const BsObject *o, uint32_t *outSwatch) {
     bool pigment = o->finish.w==BS_DRAW_INSTANCE && o->cone.w==6 && o->lamp.x==0 &&
@@ -174,166 +111,11 @@ static inline void groom_set_accel_index(BsTrace *frame, NSUInteger i, uint32_t 
     }
 }
 
-static bool groom_cache_lookup(id<MTLCommandBuffer> cb, uint64_t groomGen, id<MTLBuffer> vb,
-                               id<MTLBuffer> ib, NSArray<BsAccel> *meshes, NSData *key,
-                               GroomHit *out) {
-    GroomDrop drop = {0};
-    bool hit = false;
-    pthread_mutex_lock(&g_groom_mu);
-    if (g_groom_cache.token != 0 && g_groom_cache.dev == cb.device &&
-        g_groom_cache.groomGen == groomGen && g_groom_cache.srcVb == vb &&
-        g_groom_cache.srcIb == ib && [g_groom_cache.key isEqualToData:key]) {
-        bool usable = g_groom_cache.ready;
-        if (!usable) {
-            id<MTLCommandBuffer> owner = g_groom_cache.buildCb;
-            if (!owner) {
-                groom_cache_clear_locked(&drop);
-            } else if (owner == cb) {
-                usable = true;
-            } else {
-                MTLCommandBufferStatus st = owner.status;
-                if (st == MTLCommandBufferStatusCompleted && owner.error == nil) {
-                    g_groom_cache.ready = true;
-                    g_groom_cache.buildCb = nil;
-                    usable = true;
-                } else if (st == MTLCommandBufferStatusError || st == MTLCommandBufferStatusCompleted) {
-                    groom_cache_clear_locked(&drop);
-                }
-            }
-        }
-        if (usable) {
-            uint64_t pgen = g_groom_cache.prefixGen;
-            id<MTLCommandBuffer> pcb = g_groom_cache.prefixCb;
-            if (pcb == cb) {
-                pgen = g_groom_cache.pendingPrefixGen;
-            } else if (pcb) {
-                MTLCommandBufferStatus st = pcb.status;
-                if (st == MTLCommandBufferStatusCompleted && pcb.error == nil) {
-                    g_groom_cache.prefixGen = pgen = g_groom_cache.pendingPrefixGen;
-                    g_groom_cache.pendingPrefixGen = 0;
-                    g_groom_cache.prefixCb = nil;
-                } else if (st == MTLCommandBufferStatusError || st == MTLCommandBufferStatusCompleted) {
-                    g_groom_cache.pendingPrefixGen = 0;
-                    g_groom_cache.prefixCb = nil;
-                }
-            }
-            *out = (GroomHit){
-                .token = g_groom_cache.token, .prefixGen = pgen,
-                .keepV = g_groom_cache.keepV, .keepI = g_groom_cache.keepI,
-                .staticV = g_groom_cache.staticV, .staticI = g_groom_cache.staticI,
-                .vertices = g_groom_cache.vertices, .indices = g_groom_cache.indices,
-                .staticAccels = g_groom_cache.staticAccels,
-                .liveMeshes = (g_groom_cache.baseMeshes == meshes) ? g_groom_cache.liveMeshes : nil,
-            };
-            hit = true;
-        }
-    }
-    pthread_mutex_unlock(&g_groom_mu);
-    drop = (GroomDrop){0};
-    return hit;
-}
-
-static void groom_cache_mark_prefix(uint64_t token, id<MTLCommandBuffer> cb, uint64_t bankGen) {
-    pthread_mutex_lock(&g_groom_mu);
-    if (g_groom_cache.token == token) {
-        g_groom_cache.prefixGen = 0;
-        g_groom_cache.pendingPrefixGen = bankGen;
-        g_groom_cache.prefixCb = cb;
-    }
-    pthread_mutex_unlock(&g_groom_mu);
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-        const bool ok = done.status == MTLCommandBufferStatusCompleted && done.error == nil;
-        pthread_mutex_lock(&g_groom_mu);
-        if (g_groom_cache.token == token && g_groom_cache.prefixCb == done) {
-            g_groom_cache.prefixGen = ok ? bankGen : 0;
-            g_groom_cache.pendingPrefixGen = 0;
-            g_groom_cache.prefixCb = nil;
-        }
-        pthread_mutex_unlock(&g_groom_mu);
-    }];
-}
-
-static void groom_cache_update_live(uint64_t token, NSArray<BsAccel> *meshes,
-                                    NSArray<BsAccel> *liveMeshes) {
-    NSArray<BsAccel> *oldLive __attribute__((objc_precise_lifetime)) = nil;
-    pthread_mutex_lock(&g_groom_mu);
-    if (g_groom_cache.token == token) {
-        oldLive = g_groom_cache.liveMeshes;
-        g_groom_cache.baseMeshes = meshes;
-        g_groom_cache.liveMeshes = liveMeshes;
-    }
-    pthread_mutex_unlock(&g_groom_mu);
-    (void)oldLive;
-}
-
-static uint64_t groom_cache_store(id<MTLDevice> dev, id<MTLCommandBuffer> cb,
-                                  uint64_t groomGen, uint64_t bankGen,
-                                  id<MTLBuffer> vb, id<MTLBuffer> ib, NSArray<BsAccel> *meshes,
-                                  NSUInteger keepV, NSUInteger keepI,
-                                  NSUInteger staticV, NSUInteger staticI, NSData *key,
-                                  id<MTLBuffer> vertices, id<MTLBuffer> indices,
-                                  NSArray<BsAccel> *staticAccels, NSArray<BsAccel> *liveMeshes) {
-    GroomDrop drop = {0};
-    const bool ready = (cb == nil);
-    pthread_mutex_lock(&g_groom_mu);
-    groom_cache_clear_locked(&drop);
-    const uint64_t token = ++g_groom_token_seq;
-    g_groom_cache = (GroomCache){
-        .token = token, .groomGen = groomGen,
-        .prefixGen = ready ? bankGen : 0, .pendingPrefixGen = ready ? 0 : bankGen,
-        .ready = ready, .dev = dev, .srcVb = vb, .srcIb = ib, .baseMeshes = meshes,
-        .buildCb = cb, .prefixCb = cb,
-        .keepV = keepV, .keepI = keepI, .staticV = staticV, .staticI = staticI,
-        .key = [key copy], .vertices = vertices, .indices = indices,
-        .staticAccels = staticAccels, .liveMeshes = liveMeshes,
-    };
-    pthread_mutex_unlock(&g_groom_mu);
-    drop = (GroomDrop){0};
-    if (cb) {
-        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            const bool ok = done.status == MTLCommandBufferStatusCompleted && done.error == nil;
-            GroomDrop d = {0};
-            pthread_mutex_lock(&g_groom_mu);
-            if (g_groom_cache.token == token) {
-                if (ok) {
-                    g_groom_cache.ready = true;
-                    g_groom_cache.buildCb = nil;
-                    if (g_groom_cache.prefixCb == done) {
-                        g_groom_cache.prefixGen = bankGen;
-                        g_groom_cache.pendingPrefixGen = 0;
-                        g_groom_cache.prefixCb = nil;
-                    }
-                } else {
-                    groom_cache_clear_locked(&d);
-                }
-            }
-            pthread_mutex_unlock(&g_groom_mu);
-            d = (GroomDrop){0};
-        }];
-    }
-    return token;
-}
-
 static id<MTLComputePipelineState> groom_pipeline(id<MTLDevice> dev, char *err, size_t cap) {
     static id<MTLComputePipelineState> comb;
     if (!comb || comb.device != dev)
         comb = bs_metal_compile_pipeline(groom_source(), @"comb", err, cap);
     return comb;
-}
-
-static bool groom_alloc_buffers(id<MTLDevice> dev, NSUInteger nv, NSUInteger ni,
-                                id<MTLBuffer> __strong *outV, id<MTLBuffer> __strong *outI,
-                                char *err, size_t cap) {
-    if (nv > UINT32_MAX || ni > UINT32_MAX ||
-        nv * 32 > dev.maxBufferLength || ni * 4 > dev.maxBufferLength) {
-        bs_err_set(err, cap, "Scene3D active groom exceeds device buffers");
-        return false;
-    }
-    id<MTLBuffer> v = [dev newBufferWithLength:nv * 32 options:MTLResourceStorageModePrivate];
-    id<MTLBuffer> ix = [dev newBufferWithLength:ni * 4 options:MTLResourceStorageModePrivate];
-    if (!v || !ix) { bs_err_set(err, cap, "Scene3D groom allocation failed"); return false; }
-    *outV = v; *outI = ix;
-    return true;
 }
 
 // One record per 32 children. Keep child ordinals local to each guide:
@@ -424,6 +206,28 @@ static bool groom_build_group(id<MTLCommandBuffer> cb, id<MTLBuffer> vertices, i
     return true;
 }
 
+static bool groom_build_motion(id<MTLCommandBuffer> cb, const float *tape, const uint32_t *seeds,
+                               id<MTLBuffer> vertices, id<MTLBuffer> indices,
+                               NSUInteger totalV, NSUInteger totalI, bool keepVbIb, bool useSlot,
+                               const GroomInst *insts, NSUInteger ninst,
+                               NSUInteger first, NSUInteger base, NSUInteger prefixBytes,
+                               NSMutableArray<BsAccel> *live, uint64_t *builtCount,
+                               char *err, size_t cap) {
+    if (!useSlot) {
+        return groom_build_group(cb, vertices, indices, insts, ninst, false, false,
+                                 first, base, prefixBytes, live, nil, NULL, builtCount, err, cap);
+    }
+    NSUInteger mi = 0;
+    while (mi < ninst && insts[mi].isStatic) ++mi;
+    BsAccel child = groom_motion_build_one(cb, tape, seeds, vertices, indices,
+                                           totalV, totalI, keepVbIb, first, base, prefixBytes,
+                                           insts[mi].span, insts[mi].size, err, cap);
+    if (!child) return false;
+    [live addObject:child];
+    if (builtCount) ++(*builtCount);
+    return true;
+}
+
 // Mark expanded guides in the private object copy (3/4 vs 1/2) so a sweep or a
 // ribbon cannot be mistaken for a comb, and wire each instance's span & BLAS.
 static void groom_apply_group(BsTrace *frame, BsObject *objects, const GroomInst *insts,
@@ -495,7 +299,7 @@ bool bs_groom_expand(id<MTLCommandBuffer> cb,BsTrace *frame,id<MTLBuffer> vb,id<
                      NSArray<BsAccel> *meshes,char *err,size_t cap) {
     frame->groomIndices = nil;
     frame->groomStaticToken = 0;
-    if (!frame->hasGroom) return true;
+    if (!frame->hasGroom) { groom_motion_forget(); return true; }
     BsObject *objects = frame->objects.contents;
     const bool hasBurnPrefix = frame->burnVertices != nil || frame->burnMeshes != nil;
     const bool canCache = !hasBurnPrefix && !groom_cache_disabled();
@@ -533,11 +337,13 @@ bool bs_groom_expand(id<MTLCommandBuffer> cb,BsTrace *frame,id<MTLBuffer> vb,id<
             [keyData appendBytes:&item length:sizeof(item)];
         }
     }
-    if (staticV + motionV == 0) return true;
+    if (staticV + motionV == 0) { groom_motion_forget(); return true; }
     const GroomInst *insts = instData.bytes;
     const NSUInteger ninst = instData.length / sizeof(GroomInst);
     const BsTraceBank bank = bs_trace_bank();
     const bool wantCache = canCache && staticCount > 0;
+    const bool useMotSlot = canCache && motionCount == 1u;
+    if (!useMotSlot) groom_motion_forget();
 
     GroomHit hit = {0};
     if (wantCache && groom_cache_lookup(cb, bank.groomGen, vb, ib, meshes, keyData, &hit)) {
@@ -561,9 +367,9 @@ bool bs_groom_expand(id<MTLCommandBuffer> cb,BsTrace *frame,id<MTLBuffer> vb,id<
                                                insts, ninst, false, motBaseV, motBaseI, err, cap))
                     return false;
                 motAccelBase = (uint32_t)live.count;
-                if (!groom_build_group(cb, vertices, indices, insts, ninst, false, false,
-                                       motBaseV, motBaseI, 32 * baseV + 4 * baseI,
-                                       live, nil, NULL, &motionBuilt, err, cap))
+                if (!groom_build_motion(cb, tape, seeds, vertices, indices, 0, 0, false, useMotSlot,
+                                        insts, ninst, motBaseV, motBaseI, 32 * baseV + 4 * baseI,
+                                        live, &motionBuilt, err, cap))
                     return false;
             }
             liveCopy = [live copy];
@@ -597,9 +403,13 @@ bool bs_groom_expand(id<MTLCommandBuffer> cb,BsTrace *frame,id<MTLBuffer> vb,id<
     id<MTLComputePipelineState> comb = groom_pipeline(cb.device, err, cap);
     if (!comb) return false;
     id<MTLBuffer> vertices = nil, indices = nil;
-    if (!groom_alloc_buffers(cb.device, keepV + staticV + motionV, keepI + staticI + motionI,
-                             &vertices, &indices, err, cap))
+    const NSUInteger totalV = keepV + staticV + motionV, totalI = keepI + staticI + motionI;
+    const bool keepMotVb = useMotSlot && staticCount == 0u;
+    if (keepMotVb) {
+        if (!groom_motion_acquire_vb(cb, totalV, totalI, &vertices, &indices, err, cap)) return false;
+    } else if (!groom_alloc_buffers(cb.device, totalV, totalI, &vertices, &indices, err, cap)) {
         return false;
+    }
     // When caching static grooms and at least one static BLAS fits the compaction
     // window, generate the prefix and static VB/IB on a standalone command buffer
     // ahead of the not-yet-enqueued caller cb so compaction never waits on cb.
@@ -649,8 +459,8 @@ bool bs_groom_expand(id<MTLCommandBuffer> cb,BsTrace *frame,id<MTLBuffer> vb,id<
     if (motionCount > 0) {
         if (!groom_comb_group(cb, comb, vb, tape, seeds, vertices, indices,
                               insts, ninst, false, motBaseV, motBaseI, err, cap) ||
-            !groom_build_group(cb, vertices, indices, insts, ninst, false, false,
-                               motBaseV, motBaseI, prefixBytes, live, nil, NULL, &motionBuilt, err, cap))
+            !groom_build_motion(cb, tape, seeds, vertices, indices, totalV, totalI, keepMotVb, useMotSlot,
+                                insts, ninst, motBaseV, motBaseI, prefixBytes, live, &motionBuilt, err, cap))
             return false;
     }
     if (staticCount > 0) groom_apply_group(frame, objects, insts, ninst, true, keepV, keepI, staticAccelBase);

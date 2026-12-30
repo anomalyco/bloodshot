@@ -184,11 +184,11 @@ static MTLPrimitiveAccelerationStructureDescriptor *bs_blas_desc(
     return desc;
 }
 
-BsAccel bs_trace_blas_into(id<MTLCommandBuffer> cb, id<MTLBuffer> vb, NSUInteger offset, NSUInteger n,
-                           id<MTLBuffer> ib, NSUInteger off, NSUInteger count, bool pair,
-                           MTLAccelerationStructureUsage usage, BsAccel srcRefit,
-                           BsAccel __strong *dstSlot, NSUInteger *outBytes, bool *outRefitted,
-                           char *err, size_t cap) {
+BsAccel bs_trace_blas_into_scratch(id<MTLCommandBuffer> cb, id<MTLBuffer> vb, NSUInteger offset, NSUInteger n,
+                                   id<MTLBuffer> ib, NSUInteger off, NSUInteger count, bool pair,
+                                   MTLAccelerationStructureUsage usage, BsAccel srcRefit,
+                                   BsAccel __strong *dstSlot, id<MTLBuffer> __strong *scratchSlot,
+                                   NSUInteger *outBytes, bool *outRefitted, char *err, size_t cap) {
     if (err && cap) err[0] = '\0';
     if (outRefitted) *outRefitted = false;
     id<MTLDevice> dev = cb ? cb.device : nil;
@@ -215,7 +215,18 @@ BsAccel bs_trace_blas_into(id<MTLCommandBuffer> cb, id<MTLBuffer> vb, NSUInteger
     }
     const bool doRefit = srcRefit && srcRefit.device == dev && dst.size >= srcRefit.size;
     const NSUInteger scratchNeed = doRefit ? sizes.refitScratchBufferSize : sizes.buildScratchBufferSize;
-    id<MTLBuffer> scratch = pool_acquire_scratch(dev, cb, scratchNeed);
+    id<MTLBuffer> scratch = nil;
+    if (scratchSlot) {
+        const NSUInteger want = MAX((NSUInteger)256u, scratchNeed);
+        scratch = *scratchSlot;
+        if (!scratch || scratch.device != dev || scratch.length < want) {
+            *scratchSlot = nil;
+            scratch = [dev newBufferWithLength:want options:MTLResourceStorageModePrivate];
+            if (scratch) *scratchSlot = scratch;
+        }
+    } else {
+        scratch = pool_acquire_scratch(dev, cb, scratchNeed);
+    }
     if (!scratch) {
         if (err && cap) bs_err_set(err, cap, "Scene3D BLAS scratch allocation failed");
         return nil;
@@ -237,6 +248,15 @@ BsAccel bs_trace_blas_into(id<MTLCommandBuffer> cb, id<MTLBuffer> vb, NSUInteger
     [enc endEncoding];
     if (dstSlot) *dstSlot = dst;
     return dst;
+}
+
+BsAccel bs_trace_blas_into(id<MTLCommandBuffer> cb, id<MTLBuffer> vb, NSUInteger offset, NSUInteger n,
+                           id<MTLBuffer> ib, NSUInteger off, NSUInteger count, bool pair,
+                           MTLAccelerationStructureUsage usage, BsAccel srcRefit,
+                           BsAccel __strong *dstSlot, NSUInteger *outBytes, bool *outRefitted,
+                           char *err, size_t cap) {
+    return bs_trace_blas_into_scratch(cb, vb, offset, n, ib, off, count, pair, usage,
+                                      srcRefit, dstSlot, NULL, outBytes, outRefitted, err, cap);
 }
 
 // Builds a cacheable, non-refittable static BLAS on standalone command buffers
@@ -388,6 +408,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_trace_blas_stats(uint64_t *out, uint64_t len
         out[18] = cmpBefore;
         out[19] = cmpAfter;
     }
+    if (len >= 22u) bs_groom_motion_stats(&out[20], &out[21]);
     return 1u;
 }
 

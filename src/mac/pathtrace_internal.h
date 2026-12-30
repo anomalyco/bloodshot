@@ -467,6 +467,11 @@ BsAccel bs_trace_blas_into(id<MTLCommandBuffer> cb, id<MTLBuffer> vb, NSUInteger
                            MTLAccelerationStructureUsage usage, BsAccel srcRefit,
                            BsAccel __strong *dstSlot, NSUInteger *outBytes, bool *outRefitted,
                            char *err, size_t cap);
+BsAccel bs_trace_blas_into_scratch(id<MTLCommandBuffer> cb, id<MTLBuffer> vb, NSUInteger offset, NSUInteger n,
+                                   id<MTLBuffer> ib, NSUInteger off, NSUInteger count, bool pair,
+                                   MTLAccelerationStructureUsage usage, BsAccel srcRefit,
+                                   BsAccel __strong *dstSlot, id<MTLBuffer> __strong *scratchSlot,
+                                   NSUInteger *outBytes, bool *outRefitted, char *err, size_t cap);
 void bs_trace_dyn_stats(uint64_t *slots, uint64_t *bytes, uint64_t *refits, uint64_t *rebuilds);
 // The bank contains at most UINT32_MAX floats, eight per vertex. Paint
 // follows the pose(s). A guide tape is mutually exclusive with both.
@@ -477,7 +482,9 @@ static inline NSUInteger bs_span_vertices(uint32_t tag) {
 bool bs_groom_check(const float *tape,NSUInteger words,NSUInteger guides);
 bool bs_groom_is_static(const float *tape,NSUInteger words,NSUInteger guides);
 void bs_groom_forget(void);
+void bs_groom_forget_static(void);
 void bs_groom_stats(uint64_t *staticBuilds, uint64_t *cacheHits, uint64_t *motionBuilds);
+void bs_groom_motion_stats(uint64_t *refits, uint64_t *slotBytes);
 void bs_trace_tlas_stats(uint64_t *builds, uint64_t *hits);
 bool bs_groom_expand(id<MTLCommandBuffer> cb,BsTrace *frame,id<MTLBuffer> vb,id<MTLBuffer> ib,
                      NSArray<BsAccel> *meshes,char *err,size_t cap);

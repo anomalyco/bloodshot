@@ -231,8 +231,10 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
     const bool cropped = rx > 0u || ry > 0u || rw < w || rh < h;
     BsStripGrid sg = trace_strip_dims(cb.device, frame, volume, lanes, rw, w);
     BsSamplePass pass = {};
+    const bool denseMovingGroom = frame->groomIndices != nil && frame->deforming &&
+                                  frame->groomIndices.length >= (1u << 20);
     if (program.flatLoop && !sample_pass_init(&pass, cb.device, &sg, rw, rh, (uint32_t)c[BS_CAM_SPP],
-            (uint32_t)c[BS_CAM_BOUNCES], frame->groomIndices != nil, err, cap)) return nil;
+            (uint32_t)c[BS_CAM_BOUNCES], frame->groomIndices != nil, denseMovingGroom, err, cap)) return nil;
     const bool adaptWave = sg.adaptWave;
     const uint32_t numWaves = sg.numWaves;
     const uint32_t *waveStart = sg.waveStart, *waveEnd = sg.waveEnd;

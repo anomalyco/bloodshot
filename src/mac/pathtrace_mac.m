@@ -301,7 +301,9 @@ static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUIntege
     ++geomGen;
     ++groomGen;
     bs_trace_tlas_invalidate();
-    bs_groom_forget();
+    bool hasAnyGroom = false;
+    for (NSUInteger k = 0; k < ns; k += 4) if (s[k + 1] & BsGroom) { hasAnyGroom = true; break; }
+    if (hasAnyGroom) bs_groom_forget_static(); else bs_groom_forget();
     slots = ids;
     vertices = vb;
     indices = ib;
