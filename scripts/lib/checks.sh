@@ -395,7 +395,7 @@ dag_prefixes() {
     order="${order:+$order < }${names[$k]}"
     for spec in ${specs[$k]}; do
       # shellcheck disable=SC2086
-      for f in $ROOT/$spec; do
+      for f in "$ROOT"/$spec; do
         [[ -f "$f" ]] || continue
         mkdir -p "$stage/$(dirname "${f#"$ROOT"/}")"
         cp "$f" "$stage/${f#"$ROOT"/}"
