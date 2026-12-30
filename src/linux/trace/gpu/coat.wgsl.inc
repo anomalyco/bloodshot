@@ -34,7 +34,7 @@ fn internalReturn(id:u32,mu:f32,albedo:vec3f,fraction:vec3f)->vec3f {
     let kr=1.-(1.-hemi)/(n*n);
     let ks=dielectric(mu,1./n,transmitted(mu,n));
     let k=kr+(ks-kr)*fraction;
-    return (1.-k)/max(vec3f(1.e-6),1.-k*albedo*coat.xyz*coat.xyz);
+    return (1.-k)/max(vec3f(1.e-6),1.-k*albedo*coat.xyz);
 }
 fn coatFinish(l:ptr<function,Closure>,alpha:f32,coatRough:f32,albedo:vec3f)->vec3f {
     let id=(*l).id;

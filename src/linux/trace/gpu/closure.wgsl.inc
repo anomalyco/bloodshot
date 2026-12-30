@@ -266,7 +266,7 @@ fn evaluate(l:Closure,world:vec3f,axes:mat3x3f)->Eval {
         e.spec*=att;
         if(d.z>0.) {
             let df=fuzzEvalLtc(l.view,d,l.fuzzLtc.x,l.fuzzLtc.y);
-            e.spec+=l.fuzzColor*(l.fuzzWeight*l.fuzzLtc.z*df);
+            e.matte+=l.fuzzColor*(l.fuzzWeight*l.fuzzLtc.z*df);
             e.pdf+=pf*df;
         }
     }
