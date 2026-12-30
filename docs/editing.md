@@ -126,6 +126,13 @@ format mismatches and oriented size changes with the offending `frame` number. E
 is tracked in `project` dependencies, `validate --hash` / `inspect --hash`, protected-output
 checks, `package` input stamps and preview stale-frame checks.
 
+A sequence can contain up to 100,000 frames. A package can contain **4,096 distinct
+assets** totaling at most 64 GiB across all sequences, other media, fonts, pins and
+rewritten child projects. Identical file contents count once, even at different
+paths. The packed project and each child are limited to 16 MiB each and the manifest
+to 2 MiB. `project package --dry-run` checks these limits before writing. `--max-bytes`
+sets a separate total budget including metadata (default 1 GiB).
+
 PNG and JPEG sequences render on the native compositor (`--engine auto`, `metal` or
 `vulkan`; `--engine linear` remains EXR/10-bit-HEVC only, and `--engine ffmpeg` rejects
 them). Each frame decodes lazily (with a stat-checked single-frame cache) into associated
