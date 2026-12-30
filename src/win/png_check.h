@@ -227,6 +227,28 @@ static bool bs_png_inflate_idat(BsPngIn *in, BsPngOut *out) {
   uint32_t got = ((out->s2 % 65521u) << 16) | (out->s1 % 65521u);
   return got == want && out->total == out->expected;
 }
+// WIC's integer format converter leaves samples encoded. Match the Linux
+// transfer policy; zero selects the sRGB curve, including for untagged PNGs.
+static inline float bs_png_inverse_gamma(const uint8_t *data, size_t len) {
+  float exponent = 0.0f;
+  for (size_t pos = 8u; pos <= len && len - pos >= 12u;) {
+    uint32_t n = bs_png_be32(data + pos);
+    if (n > len - pos - 12u) break;
+    const uint8_t *type = data + pos + 4u;
+    if (!memcmp(type, "IDAT", 4)) break;
+    if (n == 1u && !memcmp(type, "sRGB", 4) && type[4] <= 3u &&
+        bs_png_crc32(type, 5u) == bs_png_be32(type + 5u)) return 0.0f;
+    if (n == 4u && !memcmp(type, "gAMA", 4) &&
+        bs_png_crc32(type, 8u) == bs_png_be32(type + 8u)) {
+      uint32_t gamma = bs_png_be32(type + 4u);
+      if (gamma > 1000u && gamma < 10000000u && (gamma < 45355u || gamma > 45555u))
+        exponent = 100000.0f / (float)gamma;
+    }
+    pos += 12u + (size_t)n;
+  }
+  return exponent;
+}
+
 static bool bs_png_valid(const uint8_t *data, size_t len, uint32_t max_dim,
                          uint64_t max_pixels) {
   static const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};

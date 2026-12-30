@@ -63,18 +63,18 @@ static BsHalf *bs_png_decode_linear_rgba16f(const uint8_t *data, size_t size,
     png_destroy_read_struct(&png, NULL, NULL);
     return NULL;
   }
-  uint8_t *raw = NULL;
-  png_bytep *rows = NULL;
-  BsHalf *out = NULL;
+  // Pointers assigned after setjmp must survive libpng's error longjmp.
+  uint8_t *volatile raw = NULL;
+  png_bytep *volatile rows = NULL;
   BsPngMemReader reader = {data, size, 0};
   if (setjmp(png_jmpbuf(png))) {
     free(raw);
     free(rows);
-    free(out);
     png_destroy_read_struct(&png, &info, NULL);
     return NULL;
   }
   png_set_read_fn(png, &reader, bs_png_mem_read);
+  png_set_user_limits(png, 16384u, 16384u);
   png_read_info(png, info);
   png_uint_32 w = 0, h = 0;
   int depth = 0, color = 0, interlace = 0;
@@ -119,8 +119,9 @@ static BsHalf *bs_png_decode_linear_rgba16f(const uint8_t *data, size_t size,
   free(rows);
   rows = NULL;
 
-  out = malloc((size_t)w * (size_t)h * 4u * sizeof(BsHalf));
-  if (!out) png_error(png, "out of memory");
+  png_destroy_read_struct(&png, &info, NULL);
+  BsHalf *out = malloc((size_t)w * (size_t)h * 4u * sizeof(BsHalf));
+  if (!out) { free(raw); return NULL; }
   const float scale = is16 ? (1.0f / 65535.0f) : (1.0f / 255.0f);
   for (unsigned y = 0; y < h; y++) {
     const uint8_t *row = raw + (size_t)y * row_bytes;
@@ -147,7 +148,6 @@ static BsHalf *bs_png_decode_linear_rgba16f(const uint8_t *data, size_t size,
     }
   }
   free(raw);
-  png_destroy_read_struct(&png, &info, NULL);
   *out_w = turn < 5 ? w : h;
   *out_h = turn < 5 ? h : w;
   return out;

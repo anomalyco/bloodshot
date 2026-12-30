@@ -16,10 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static bool bs_is_jpeg(const uint8_t *data, size_t size) {
-  return data && size >= 3u && data[0] == 0xFFu && data[1] == 0xD8u &&
-         data[2] == 0xFFu;
-}
+#include "../win/jpeg_check.h"
 
 static bool bs_jpeg_has_eoi(const uint8_t *data, size_t size) {
   return size >= 4u && data[size - 2u] == 0xFFu && data[size - 1u] == 0xD9u;

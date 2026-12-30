@@ -313,17 +313,19 @@ bool bs_image_decode_linear_rgba16f(const char *path, BsHalf **out_px,
     bs_err_set(err, cap, "expected a regular image up to 128 MiB");
     return false;
   }
+  float exponent = 0.0f;
   unsigned png_turn = 0;
   if (bs_is_png(file, size)) {
     png_turn = bs_png_orientation(file, size);
     if (!png_turn || png_turn > 8 ||
-        !bs_png_valid(file, size, 0x7FFFFFFFu, BS_IMAGE_MAX_PIXELS)) {
+        !bs_png_valid(file, size, 16384u, BS_IMAGE_MAX_PIXELS)) {
       free(file);
       bs_err_set(err, cap, "invalid, truncated or oversized PNG");
       return false;
     }
+    exponent = bs_png_inverse_gamma(file, size);
   } else if (!bs_is_jpeg(file, size) ||
-             !bs_jpeg_valid(file, size, 0x7FFFFFFFu, BS_IMAGE_MAX_PIXELS)) {
+             !bs_jpeg_valid(file, size, 16384u, BS_IMAGE_MAX_PIXELS)) {
     free(file);
     bs_err_set(err, cap, "invalid, truncated or unsupported PNG or JPEG frame");
     return false;
@@ -343,9 +345,10 @@ bool bs_image_decode_linear_rgba16f(const char *path, BsHalf **out_px,
   const uint16_t *src = (const uint16_t *)raw;
   for (size_t i = 0; i < n; i++) {
     const float a = (float)src[i * 4u + 3u] * (1.0f / 65535.0f);
-    out[i * 4u + 0u] = bs_half_from_float(bs_srgb_to_lin((float)src[i * 4u + 0u] * (1.0f / 65535.0f)) * a);
-    out[i * 4u + 1u] = bs_half_from_float(bs_srgb_to_lin((float)src[i * 4u + 1u] * (1.0f / 65535.0f)) * a);
-    out[i * 4u + 2u] = bs_half_from_float(bs_srgb_to_lin((float)src[i * 4u + 2u] * (1.0f / 65535.0f)) * a);
+    for (unsigned c = 0; c < 3; c++) {
+      const float v = (float)src[i * 4u + c] / 65535.0f;
+      out[i * 4u + c] = bs_half_from_float((exponent ? powf(v, exponent) : bs_srgb_to_lin(v)) * a);
+    }
     out[i * 4u + 3u] = bs_half_from_float(a);
   }
   free(raw);
