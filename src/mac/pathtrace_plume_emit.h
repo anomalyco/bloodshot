@@ -174,8 +174,9 @@ static inline float bs_plume_em_scale(const BsObject *source,unsigned sflags,boo
 // key, collect moving solid OBBs, and rank the top 8 finite lights.
 static void collect_plume_key_and_lights(const BsTrace *frame,const BsObject *objects,
                                          BsFireBox *box,float age,float shutter,
-                                         BsMovingObbSet *moving,NSMutableData *key) {
+                                         BsMovingObbSet *moving,uint8_t lightIgnore[8],NSMutableData *key) {
     memset(moving,0,sizeof(*moving));
+    memset(lightIgnore,0,8);
     float ranked[8]={0};
     for (NSUInteger j=0;j<frame->count;++j) {
         const BsObject *o=objects+j;
@@ -230,10 +231,16 @@ static void collect_plume_key_and_lights(const BsTrace *frame,const BsObject *ob
             simd_float3 cl=simd_clamp(o->origin.xyz,box->lo.xyz,box->lo.xyz+box->span.xyz);
             float ld2=simd_length_squared(o->origin.xyz-cl)+(point ? fmaxf(o->cone.z,0.01f) : 1.0f);
             float power=(point ? 1.0f : o->nx.w)*(0.2126f*src.flux.x+0.7152f*src.flux.y+0.0722f*src.flux.z)/ld2;
+            // Match lamp_ignore() in pathtrace_msl_common.metal.inc.
+            bool hasIgn=point || o->finish.w==BS_DRAW_SOFTBOX || o->finish.w==BS_DRAW_STUDIO_LIGHT ||
+                        o->finish.w==BS_DRAW_DIFFUSER || o->finish.w==BS_DRAW_SILK;
+            uint8_t ign=hasIgn ? (uint8_t)((uint32_t)o->cone.w & 255u) : 0u;
             for (int k=0;k<8 && power>0;++k) {
                 if (power<=ranked[k]) continue;
                 BsFireLight swap=box->lights[k];
                 box->lights[k]=src; src=swap;
+                uint8_t swapIgn=lightIgnore[k];
+                lightIgnore[k]=ign; ign=swapIgn;
                 float weaker=ranked[k];
                 ranked[k]=power; power=weaker;
             }

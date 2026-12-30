@@ -79,6 +79,7 @@ typedef struct {
     size_t l1;
     id<MTLBuffer> b2, b3;
     BsAccel walls;
+    const BsPlumeShadow *shadow;
     id<MTLTexture> __unsafe_unretained const *texs;
     NSUInteger ntex;
     NSArray<id<MTLTexture>> *texList;
@@ -148,6 +149,7 @@ void bs_aether_forget(void) {
     ae_coupled_forget();
     bs_tex3_pool_clear(&g_aePool);
     bs_aether_r5_forget();
+    bs_plume_shadow_forget();
 }
 
 static bool ae_tex(id<MTLTexture> __strong *out, NSUInteger w, NSUInteger h, NSUInteger d,
@@ -201,7 +203,9 @@ static void ae_enc_dispatch(id<MTLComputeCommandEncoder> ce, const BsAeDispatchS
 static bool ae_dispatch(id<MTLCommandBuffer> cb, const BsAeDispatchSpec *sp, char *err, size_t cap) {
     id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "AetherVol", err, cap);
     if (!ce) return false;
-    if (sp->walls) {
+    if (sp->shadow) {
+        bs_plume_shadow_bind(cb, ce, sp->shadow, sp->b3);
+    } else if (sp->walls) {
         bs_trace_accel_wait(cb, ce);
         [ce setAccelerationStructure:sp->walls atBufferIndex:4];
         [ce useResource:sp->walls usage:MTLResourceUsageRead];

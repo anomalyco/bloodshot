@@ -5,6 +5,7 @@
 #import "pathtrace_fire_voxel.h"
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 #pragma GCC visibility push(hidden)
 
 typedef struct {
@@ -270,6 +271,206 @@ BsAccel bs_plume_walls(id<MTLCommandBuffer> cb,const BsTrace *frame,const BsFire
     MTLPrimitiveAccelerationStructureDescriptor *desc=[MTLPrimitiveAccelerationStructureDescriptor descriptor];
     desc.geometryDescriptors=@[geo];
     return bs_trace_build(cb,desc,err,cap);
+}
+
+typedef struct {
+    id<MTLDevice> dev;
+    uint64_t gen;
+    BsAccel tree;
+    NSArray<BsAccel> *blas;
+    NSData *descs;
+} BsPlumeShadowCache;
+
+static BsPlumeShadowCache g_shCache, g_shPending;
+static BsPlumeShadowCache g_shEmpty, g_shEmptyPending;
+
+void bs_plume_shadow_commit(void) {
+    if (g_shPending.tree) { g_shCache = g_shPending; g_shPending = (BsPlumeShadowCache){0}; }
+    if (g_shEmptyPending.tree) { g_shEmpty = g_shEmptyPending; g_shEmptyPending = (BsPlumeShadowCache){0}; }
+}
+
+void bs_plume_shadow_discard(void) {
+    g_shPending = (BsPlumeShadowCache){0};
+    g_shEmptyPending = (BsPlumeShadowCache){0};
+}
+
+void bs_plume_shadow_forget(void) {
+    g_shCache = (BsPlumeShadowCache){0};
+    g_shPending = (BsPlumeShadowCache){0};
+    g_shEmpty = (BsPlumeShadowCache){0};
+    g_shEmptyPending = (BsPlumeShadowCache){0};
+}
+
+static bool plume_shadow_empty(id<MTLCommandBuffer> cb, BsPlumeShadow *out, char *err, size_t cap) {
+    id<MTLDevice> dev = cb.device;
+    if (g_shEmpty.tree && g_shEmpty.dev == dev) {
+        out->tree = g_shEmpty.tree; out->blas = g_shEmpty.blas; return true;
+    }
+    if (g_shEmptyPending.tree && g_shEmptyPending.dev == dev) {
+        out->tree = g_shEmptyPending.tree; out->blas = g_shEmptyPending.blas; return true;
+    }
+    // Metal validation requires a bound TLAS even when meta.x == 0 skips traversal.
+    simd_float3 tri[3] = {0};
+    id<MTLBuffer> vb = [dev newBufferWithBytes:tri length:sizeof(tri) options:MTLResourceStorageModeShared];
+    if (!vb) return bs_trace_err(err, cap, "Scene3D plume shadow buffer allocation failed");
+    MTLAccelerationStructureTriangleGeometryDescriptor *geo =
+        [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+    geo.vertexBuffer = vb;
+    geo.vertexStride = sizeof(simd_float3);
+    geo.vertexFormat = MTLAttributeFormatFloat3;
+    geo.triangleCount = 1;
+    geo.opaque = YES;
+    MTLPrimitiveAccelerationStructureDescriptor *pd = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    pd.geometryDescriptors = @[geo];
+    BsAccel blas = bs_trace_build(cb, pd, err, cap);
+    if (!blas) return false;
+    MTLAccelerationStructureInstanceDescriptor inst = {0};
+    inst.transformationMatrix.columns[0].x = 1.f;
+    inst.transformationMatrix.columns[1].y = 1.f;
+    inst.transformationMatrix.columns[2].z = 1.f;
+    inst.options = MTLAccelerationStructureInstanceOptionOpaque;
+    id<MTLBuffer> db = [dev newBufferWithBytes:&inst length:sizeof(inst) options:MTLResourceStorageModeShared];
+    if (!db) return bs_trace_err(err, cap, "Scene3D plume shadow descriptor allocation failed");
+    MTLInstanceAccelerationStructureDescriptor *idDesc = [MTLInstanceAccelerationStructureDescriptor descriptor];
+    idDesc.instancedAccelerationStructures = @[blas];
+    idDesc.instanceCount = 1;
+    idDesc.instanceDescriptorBuffer = db;
+    idDesc.usage = MTLAccelerationStructureUsagePreferFastBuild;
+    BsAccel tree = bs_trace_build(cb, idDesc, err, cap);
+    if (!tree) return false;
+    g_shEmptyPending = (BsPlumeShadowCache){ .dev = dev, .tree = tree, .blas = @[blas] };
+    out->tree = tree; out->blas = g_shEmptyPending.blas;
+    return true;
+}
+
+static bool plume_shadow_is_caster(const BsTrace *frame, const BsObject *o, uint32_t srcMask,
+                                   const uint32_t *extOfDraw, uint32_t drawCount,
+                                   const BsMatExt *recs, uint32_t extCount) {
+    if ((srcMask & 2u) == 0u) return false;
+    // Groom BLASes expand after distillation; two-pose BLASes require a motion TLAS.
+    if ((o->span.y & (BsGroom | BsTwoPoses)) != 0u) return false;
+    const float kind = o->finish.w;
+    if (kind == BS_DRAW_PANE || kind == BS_DRAW_OPTICAL_SHELL || kind == BS_DRAW_STAR) return false;
+    if (kind != BS_DRAW_INSTANCE) return true;
+    // Skip alpha-cutout cards and transparent-shadow dielectrics so the baked
+    // opaque pre-pass does not paint solid black shadows through them.
+    if (bs_alpha_binding(o) > 0.f) return false;
+    if (((uint32_t)o->origin.w & BS_DRAW_TRANSPARENT_SHADOWS_BIT) != 0u &&
+        o->medium.w > 1.f && o->lamp.w > 0.f) return false;
+    if (extOfDraw && o->label.x < drawCount) {
+        const uint32_t extId = extOfDraw[o->label.x];
+        if (extId > 0u && extId <= extCount) {
+            const BsMatExt *ext = &recs[extId - 1u];
+            if (frame->mediums.tlasNulls && o->medium.w == 1.f &&
+                ext->medium_id > 0u && ext->medium_id <= frame->mediums.count) return false;
+            if (frame->matExt.hasSheer && o->medium.w <= 1.f && (ext->sheer & 0xffffu) != 0u) return false;
+        }
+    }
+    return true;
+}
+
+bool bs_plume_shadow_tree(id<MTLCommandBuffer> cb, const BsTrace *frame, const uint8_t lightIgnore[8],
+                          BsPlumeShadow *out, char *err, size_t cap) {
+    uint32_t ignLo = 0u, ignHi = 0u;
+    if (lightIgnore) {
+        for (uint32_t k = 0; k < 4u; ++k) {
+            ignLo |= (uint32_t)lightIgnore[k] << (k * 8u);
+            ignHi |= (uint32_t)lightIgnore[k + 4u] << (k * 8u);
+        }
+    }
+    *out = (BsPlumeShadow){ .meta = simd_make_uint4(0u, ignLo, ignHi, 0u) };
+    const BsTraceBank bank = bs_trace_bank();
+    const NSUInteger nMeshes = bank.meshes.count;
+    if (!frame->count || !frame->objects || !frame->descriptors || !nMeshes)
+        return plume_shadow_empty(cb, out, err, cap);
+    const bool hasExt = (frame->mediums.tlasNulls || frame->matExt.hasSheer) && frame->matExt.buf != nil;
+    const uint32_t *meTbl = hasExt ? (const uint32_t *)frame->matExt.buf.contents : NULL;
+    const uint32_t drawCount = hasExt ? meTbl[0] : 0u, extCount = hasExt ? meTbl[1] : 0u;
+    const uint32_t *extOfDraw = hasExt ? (meTbl + BS_MAT_EXT_HEADER_WORDS) : NULL;
+    const BsMatExt *recs = hasExt ? (const BsMatExt *)(meTbl + meTbl[2]) : NULL;
+    const bool moving = bs_traversal(frame) != BsStatic;
+    const BsObject *objects = frame->objects.contents;
+    const MTLAccelerationStructureInstanceDescriptor *sDesc = frame->descriptors.contents;
+    const MTLAccelerationStructureMotionInstanceDescriptor *mDesc = frame->descriptors.contents;
+    const NSUInteger descBytes = frame->count * sizeof(MTLAccelerationStructureInstanceDescriptor);
+    NSMutableData *descData = [NSMutableData dataWithLength:descBytes];
+    uint32_t *remap = malloc(nMeshes * sizeof(uint32_t));
+    if (!descData || !remap) {
+        free(remap);
+        return bs_trace_err(err, cap, "Scene3D plume shadow scratch allocation failed");
+    }
+    memset(remap, 0xff, nMeshes * sizeof(uint32_t));
+    NSMutableArray<BsAccel> *compact = [NSMutableArray array];
+    MTLAccelerationStructureInstanceDescriptor *dst = descData.mutableBytes;
+    NSUInteger casters = 0;
+    uint32_t hasGroup = 0u;
+    for (NSUInteger j = 0; j < frame->count; ++j) {
+        const BsObject *o = objects + j;
+        const uint32_t srcMask = moving ? mDesc[j].mask : sDesc[j].mask;
+        const uint32_t blasIdx = moving ? mDesc[j].accelerationStructureIndex : sDesc[j].accelerationStructureIndex;
+        dst[j].options = MTLAccelerationStructureInstanceOptionOpaque;
+        if (blasIdx < nMeshes && plume_shadow_is_caster(frame, o, srcMask, extOfDraw, drawCount, recs, extCount)) {
+            if (remap[blasIdx] == UINT32_MAX) {
+                remap[blasIdx] = (uint32_t)compact.count;
+                [compact addObject:bank.meshes[blasIdx]];
+            }
+            dst[j].mask = 2u;
+            dst[j].accelerationStructureIndex = remap[blasIdx];
+            if (!moving) {
+                dst[j].transformationMatrix = sDesc[j].transformationMatrix;
+            } else {
+                BsPose pose = bs_midpose(o);
+                for (int c = 0; c < 4; ++c)
+                    memcpy(&dst[j].transformationMatrix.columns[c], &pose.columns[c], 3 * sizeof(float));
+            }
+            if (o->finish.w == BS_DRAW_INSTANCE && (((uint32_t)o->origin.w >> 1u) & 255u) != 0u)
+                hasGroup = 1u;
+            ++casters;
+        } else {
+            // Keep instance_id aligned with frame->objects for shadow_group lookup.
+            dst[j].transformationMatrix.columns[0].x = 1.f;
+            dst[j].transformationMatrix.columns[1].y = 1.f;
+            dst[j].transformationMatrix.columns[2].z = 1.f;
+        }
+    }
+    free(remap);
+    if (!casters) return plume_shadow_empty(cb, out, err, cap);
+    id<MTLDevice> dev = cb.device;
+    out->meta = simd_make_uint4(1u, ignLo, ignHi, hasGroup);
+    if (g_shCache.tree && g_shCache.dev == dev && g_shCache.gen == bank.gen &&
+        [g_shCache.descs isEqualToData:descData] && [g_shCache.blas isEqualToArray:compact]) {
+        out->tree = g_shCache.tree; out->blas = g_shCache.blas; return true;
+    }
+    id<MTLBuffer> db = [dev newBufferWithBytes:descData.bytes length:descBytes options:MTLResourceStorageModeShared];
+    if (!db) return bs_trace_err(err, cap, "Scene3D plume shadow descriptor allocation failed");
+    MTLInstanceAccelerationStructureDescriptor *desc = [MTLInstanceAccelerationStructureDescriptor descriptor];
+    desc.instancedAccelerationStructures = compact;
+    desc.instanceCount = frame->count;
+    desc.instanceDescriptorBuffer = db;
+    desc.usage = MTLAccelerationStructureUsagePreferFastBuild;
+    BsAccel tree = bs_trace_build(cb, desc, err, cap);
+    if (!tree) return false;
+    g_shPending = (BsPlumeShadowCache){
+        .dev = dev, .gen = bank.gen, .tree = tree, .blas = [compact copy], .descs = [descData copy]
+    };
+    out->tree = tree; out->blas = g_shPending.blas;
+    return true;
+}
+
+void bs_plume_shadow_bind(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> ce,
+                          const BsPlumeShadow *sh, id<MTLBuffer> objects) {
+    bs_trace_accel_wait(cb, ce);
+    if (objects) [ce setBuffer:objects offset:0 atIndex:3];
+    [ce setAccelerationStructure:sh->tree atBufferIndex:4];
+    [ce useResource:sh->tree usage:MTLResourceUsageRead];
+    const NSUInteger n = sh->blas.count;
+    id<MTLResource> __unsafe_unretained buf[256];
+    for (NSUInteger off = 0; off < n; off += 256u) {
+        const NSUInteger chunk = MIN(n - off, (NSUInteger)256u);
+        [sh->blas getObjects:(id __unsafe_unretained *)buf range:NSMakeRange(off, chunk)];
+        [ce useResources:buf count:chunk usage:MTLResourceUsageRead];
+    }
+    [ce setBytes:&sh->meta length:sizeof(sh->meta) atIndex:5];
 }
 
 #pragma GCC visibility pop

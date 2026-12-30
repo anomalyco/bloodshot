@@ -145,7 +145,7 @@ inline bool ae_sample_lamp(device const Object &light, device const MapBank &ban
 // Evaluates every lamp directly up to 8 lights (zero selection variance, matching
 // ae_reference_nee); above 8 lights, draws 4 stratified samples from the frame's
 // power CDF (nz.w / ny.w) so per-bounce ratio-tracking cost stays bounded.
-inline float3 ae_nee_box(device const Object *obj, device const MapBank &bank, uint nLights,
+inline float3 ae_nee_box(World scene, device const Object *obj, device const MapBank &bank, uint nLights,
                          ThermalGrid map, ThermalGrid maj, float3 boxC, float3 boxE, AeLightUni au,
                          AePhase phase, float3 p, float3 rd, float time, float relax, thread uint &rng, bool staticVol,
                          float feather = 0.0f, constant float4 *excl = nullptr, uint exclCount = 0u,
@@ -176,9 +176,11 @@ inline float3 ae_nee_box(device const Object *obj, device const MapBank &bank, u
             if (!ae_sample_lamp(obj[j], bank, p, rng, E, d, dist, ignore)) continue;
             float ph = ae_phase_eval_p(dot(rd, d), phase, relax);
             if (ph <= 1e-6f) continue;
+            float3 vis = visibility(scene, obj, bank, p, d, dist, time, 0.0f, ignore, false);
+            if (peak(vis) <= 0.0f) continue;
             float tr = ae_ratio_tr_box(map, maj, boxC, boxE, p, d, dist, time, rng, staticVol,
                                        feather, excl, exclCount, shadowDens);
-            sum += E * (ph * tr * invP);
+            sum += E * vis * (ph * tr * invP);
         }
     }
     // Single unbiased uniform-sphere sky + ground sample (exact 1/(4*pi) pdf, zero pole bias).
@@ -524,7 +526,7 @@ inline float3 ae36_guide(ThermalGrid map, float3 u, float3 du, float3 h, float t
 
 // Pure R3 starts with free flight at the eye. On a shared chord the
 // first scatter is a quadrature node; continue that path at bounce one.
-inline void ae_walk_box(device const Object *obj, device const MapBank &bank, uint nLights,
+inline void ae_walk_box(World scene, device const Object *obj, device const MapBank &bank, uint nLights,
                         ThermalGrid map, ThermalGrid maj, float3 boxC, float3 boxE, AeLightUni au,
                         AePhase phase, float3 w0, ray r, float end, float time, thread uint &rng, int first,
                         bool staticVol, thread float3 &power, thread float3 &radiance,
@@ -551,7 +553,7 @@ inline void ae_walk_box(device const Object *obj, device const MapBank &bank, ui
         }
         // Relax the phase anisotropy after four scatters.
         float relax = clamp(float(max(b - 3, 0)) / 6.0f, 0.0f, 0.85f);
-        float3 nee = ae_nee_box(obj, bank, nLights, map, maj, boxC, boxE, au, phase, xp, rd, time, relax, rng, staticVol,
+        float3 nee = ae_nee_box(scene, obj, bank, nLights, map, maj, boxC, boxE, au, phase, xp, rd, time, relax, rng, staticVol,
                                 feather, excl, exclCount, shadowDens);
         radiance += thru * w0 * nee;
         thru *= w0;

@@ -519,10 +519,14 @@ bool bs_plume_expose(BsTrace *frame,BsPlumeSlot *sl,bool updateLeaves,id<MTLBuff
                     !run(cb,sl,Gather,&box,@[],err,cap)) goto fail;
             }
             if (sl->renderMode > 0) {
+                BsPlumeShadow shadow = {0};
+                bool needShadow = !coupled && (sl->renderMode == 1 || sl->renderMode == 2 ||
+                                               sl->renderMode == 4 || sl->renderMode == BS_PLUME_RENDER_NEUMANN_P1);
+                if (needShadow && !bs_plume_shadow_tree(cb, frame, sl->lightIgnore, &shadow, err, cap)) goto fail;
                 if (!bs_aether_shade(cb, &(BsAetherShadeSpec){
                         .frame = frame, .box = &box, .au = &sl->aetherUni, .shape = sl->shape,
                         .bodyA = a->skin, .bodyB = b->skin, .volume = sl->volume, .scatter = sl->scatter,
-                        .lights = sl->lights, .halfIdx = t, .doLight = true,
+                        .lights = sl->lights, .shadow = needShadow ? &shadow : NULL, .halfIdx = t, .doLight = true,
                         .copyPrefilter = (sl->rest36[0] != nil),
                     }, err, cap)) goto fail;
                 if (steamOnly && (sl->renderMode == 2 || sl->renderMode == BS_PLUME_RENDER_NEUMANN_P1 || coupled)) {
@@ -546,12 +550,14 @@ bool bs_plume_expose(BsTrace *frame,BsPlumeSlot *sl,bool updateLeaves,id<MTLBuff
     // Drain every committed buffer before returning so majBounds CPU readback
     // and published checkpoint ticks only observe completed GPU work.
     if (!pipe_drain(&pipe,err,cap)) goto fail;
+    bs_plume_shadow_commit();
     if (pipe.dirtySolved) sl->solved=pipe.curSolved;
     for (int j=0;j<Anchors;++j)
         if (pipe.pendingAnchor[j]>=0) sl->keyTick[j]=pipe.pendingAnchor[j];
     if (pipe.pendingHold>=0) sl->holdTick=pipe.pendingHold;
     return true;
 fail:
+    bs_plume_shadow_discard();
     (void)pipe_drain(&pipe,NULL,0u);
     sl->solved=-1;
     return false;

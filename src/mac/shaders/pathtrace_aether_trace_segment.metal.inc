@@ -90,7 +90,7 @@ void thermal_segment(World scene, device const Object *objects, device const Map
     uint exclN = min(uint(au.gndRad.w), 16u);
     uint nLights = uint(cam.limits.y);
     if (!cold && mode == 3) {
-        ae_walk_box(objects,bank,nLights,map,maj,boxC,boxE,ae_light_from_uni(au),phase,w0,r,end,time,rng,0,staticVol,
+        ae_walk_box(scene,objects,bank,nLights,map,maj,boxC,boxE,ae_light_from_uni(au),phase,w0,r,end,time,rng,0,staticVol,
                     power,radiance,feather,au.excl,exclN,au.ext.look1.w,sceneLight ? au.ext.look4.y : 1.0f);
         return;
     }
@@ -110,7 +110,7 @@ void thermal_segment(World scene, device const Object *objects, device const Map
             radiance += power * (cell.rgb * emGain / cell.a);
         }
         // Exact unbiased 1st-bounce NEE with HG-Draine Mie phase & ratio-tracking shadows
-        float3 s1 = ae_nee_box(objects, bank, nLights, map, maj, boxC, boxE, ae_light_from_uni(au), phase, xp, r.direction, time, 0.0f,
+        float3 s1 = ae_nee_box(scene, objects, bank, nLights, map, maj, boxC, boxE, ae_light_from_uni(au), phase, xp, r.direction, time, 0.0f,
                                rng, staticVol, feather, au.excl, exclN, au.ext.look1.w);
         radiance += power * w0 * s1;
         // Zero-noise directional L0 + L1 multi-scattering residual (bounces 2..inf)
@@ -277,11 +277,11 @@ void thermal_segment(World scene, device const Object *objects, device const Map
                         cv.rgb += float3(soot.sample(haze,uvp,level(0.f)).rgb) * (emScale * keep);
                     } else if (cv.a>1e-4f && (mode==3 || mode==4)) {
                         AeLightUni lu = ae_light_from_uni(au);
-                        l0 = w0*ae_nee_box(objects,bank,nLights,map,maj,boxC,boxE,lu,phase,wp,r.direction,time,0.f,rng,staticVol,feather,au.excl,exclN,au.ext.look1.w);
+                        l0 = w0*ae_nee_box(scene,objects,bank,nLights,map,maj,boxC,boxE,lu,phase,wp,r.direction,time,0.f,rng,staticVol,feather,au.excl,exclN,au.ext.look1.w);
                         if (mode==4) l0 += ae_hybrid_residual(soot,sootDir,uvp,r.direction) * emScale;
                         else {
                             float3 thru = w0, rd = ae_phase_sample_p(r.direction,phase,0.f,rng);
-                            ae_walk_box(objects,bank,nLights,map,maj,boxC,boxE,lu,phase,w0,ray(wp,rd,0.f,INFINITY),INFINITY,time,rng,1,staticVol,thru,l0,feather,au.excl,exclN,au.ext.look1.w);
+                            ae_walk_box(scene,objects,bank,nLights,map,maj,boxC,boxE,lu,phase,w0,ray(wp,rd,0.f,INFINITY),INFINITY,time,rng,1,staticVol,thru,l0,feather,au.excl,exclN,au.ext.look1.w);
                         }
                     } else if (cv.a>1e-4f && !is_null_texture(sootDir)) {
                         bool hiShade = primary && T >= 0.05f;

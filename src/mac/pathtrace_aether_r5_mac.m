@@ -232,6 +232,7 @@ bool bs_aether_r5_solve(id<MTLCommandBuffer> cb, const BsAetherR5Spec *sp, char 
     au->skyRad.w = g1;
     id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "AetherVol R5", err, cap);
     if (!ce) return false;
+    if (sp->shadow) bs_plume_shadow_bind(cb, ce, sp->shadow, sp->objects);
     NSUInteger lw = g_sigL.width, lh = g_sigL.height, ld = g_sigL.depth;
     r5_enc(ce, R5Init, lw, lh, ld, box, sizeof(*box), au, sizeof(*au), sp->lights, NULL, 0,
            R5_TEX(sp->dMip, sp->shape, g_sigL, g_ptsE1));

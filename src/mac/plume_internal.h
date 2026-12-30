@@ -41,6 +41,20 @@ static_assert(sizeof(BsFireBox) == 2288 && sizeof(BsFireBox) < 4096 && alignof(B
 // Opaque mid-shutter obstacles for secondary packet flights.
 BsAccel bs_plume_walls(id<MTLCommandBuffer> cb,const BsTrace *frame,const BsFireBox *box,
                         const float *vertices,const uint32_t *indices,char *err,size_t cap);
+// Scene-wide static mid-shutter opaque shadow TLAS for baked uncoupled plume
+// lighting (MipCone, MipSH, Hybrid residual, NeumannP1).
+typedef struct {
+    BsAccel tree;
+    NSArray<BsAccel> *blas;
+    simd_uint4 meta; // x = active (0/1), y = ignore[0..3], z = ignore[4..7], w = hasShadowGroup (0/1)
+} BsPlumeShadow;
+bool bs_plume_shadow_tree(id<MTLCommandBuffer> cb, const BsTrace *frame, const uint8_t lightIgnore[8],
+                          BsPlumeShadow *out, char *err, size_t cap);
+void bs_plume_shadow_bind(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> ce,
+                          const BsPlumeShadow *sh, id<MTLBuffer> objects);
+void bs_plume_shadow_commit(void);
+void bs_plume_shadow_discard(void);
+void bs_plume_shadow_forget(void);
 typedef struct {
     simd_float4 r0, r1, r2, center, halfExt, vel, omega;
 } BsMovingObb;
@@ -122,6 +136,7 @@ typedef struct {
     id<MTLTexture> restA0, restB0, restA1, restB1;
     id<MTLTexture> bodyA, bodyB, volume, scatter;
     id<MTLBuffer> lights;
+    const BsPlumeShadow *shadow;
     int halfIdx;
     bool doLight;
     bool copyPrefilter;
@@ -131,7 +146,8 @@ typedef struct {
     const BsFireBox *box;
     BsAetherUni *au;
     id<MTLTexture> dMip, shape, bodyA, bodyB, scatter, outDir;
-    id<MTLBuffer> lights;
+    id<MTLBuffer> lights, objects;
+    const BsPlumeShadow *shadow;
 } BsAetherR5Spec;
 
 bool bs_aether_step(id<MTLCommandBuffer> cb, const BsAetherStepSpec *spec, char *err, size_t cap);

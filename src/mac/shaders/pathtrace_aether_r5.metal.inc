@@ -55,6 +55,9 @@ inline float r5_sig_tau(Grid sigL, float3 uv0, float3 duv, float ds0, float maxD
 
 kernel void ae_r5_init(constant FireBox &s [[buffer(0)]], constant AetherUni &au [[buffer(1)]],
                        device const CoalLight *lights [[buffer(2)]],
+                       device const Object *obj [[buffer(3)]],
+                       metal::raytracing::instance_acceleration_structure shadowTree [[buffer(4)]],
+                       constant uint4 &shadowMeta [[buffer(5)]],
                        Grid dMip [[texture(0)]], Skin shape [[texture(1)]],
                        Output sigL [[texture(2)]], Output ptsE1 [[texture(3)]],
                        uint3 i [[thread_position_in_grid]]) {
@@ -83,7 +86,12 @@ kernel void ae_r5_init(constant FireBox &s [[buffer(0)]], constant AetherUni &au
         return;
     }
     float maxD = length(s.span.xyz);
-    float trS = (au.sunDir.w > 0.5f) ? exp(-ae_cone_tau(dMip, s, wp, normalize(au.sunDir.xyz), maxD)) : 0.0f;
+    float trS = 0.0f;
+    if (au.sunDir.w > 0.5f) {
+        float3 sd = normalize(au.sunDir.xyz);
+        if (!ae_shadow_occluded(shadowTree, obj, shadowMeta, wp, sd, INFINITY, 0u))
+            trS = exp(-ae_cone_tau(dMip, s, wp, sd, maxD));
+    }
     float3 w0 = clamp(au.albedo.rgb, float3(0.0f), float3(0.999f));
     if (au.ext.meta.x <= 0.5f && (uint(au.mode.y) & 32u) != 0u && dot(w0, float3(1.0f)) < 1e-4f) w0 = float3(0.92f, 0.93f, 0.95f);
     float cell = s.span.y / s.grid.y;
@@ -100,6 +108,8 @@ kernel void ae_r5_init(constant FireBox &s [[buffer(0)]], constant AetherUni &au
         if (beam <= 0.0f) continue;
         float soft = max(abs(area), cell * cell * 4.0f);
         float gain = (area < 0.0f) ? (beam / (d2 + soft)) : (area * beam / (d2 + soft));
+        uint ign = ((j < 4u ? shadowMeta.y : shadowMeta.z) >> ((j & 3u) * 8u)) & 255u;
+        if (ae_shadow_occluded(shadowTree, obj, shadowMeta, wp, ldir, dist, ign)) continue;
         pE += q.flux.xyz * (gain * exp(-ae_cone_tau(dMip, s, wp, ldir, dist)) * w0);
     }
     float fsScale = au.ext.look3.w;

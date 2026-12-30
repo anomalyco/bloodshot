@@ -19,6 +19,7 @@ typedef struct {
     unsigned solverFlags, renderMode;
     float viscosity;
     BsAetherUni aetherUni;
+    uint8_t lightIgnore[8];
     BsPlumeState state[2], anchor[BsPlumeAnchors], hold[2];
     int keyTick[BsPlumeAnchors], holdTick;
     uint64_t lastUsed;

@@ -193,8 +193,48 @@ inline float3 ae_wrenninge_octaves(float tau, float3 w0, float ms) {
     return (bw * exp(-t * 0.5f) + bw2 * exp(-t * 0.25f) + (bw2 * bw) * exp(-t * 0.125f)) * ms;
 }
 
+#include <metal_raytracing>
+
+// Fast scene-wide opaque shadow query for baked uncoupled plume lighting
+// (ae_direct_l01 and ae_r5_init). meta.x = active, meta.yz = packed per-light
+// ignore shadow_group bytes (0..255), meta.w = any caster has shadow_group != 0.
+inline bool ae_shadow_occluded(metal::raytracing::instance_acceleration_structure tree,
+                               device const Object *obj, uint4 meta,
+                               float3 p, float3 d, float dist, uint ignore) {
+    if (meta.x == 0u) return false;
+    uint bits = as_type<uint>(dist);
+    if (bits <= 16u || bits > 0x7f800000u) return false;
+    float end = (bits == 0x7f800000u) ? as_type<float>(0x7f7ffff0u)
+                                      : max(0.0f, dist - max(1e-4f, dist * 1e-4f));
+    if (end <= 0.0f) return false;
+    metal::raytracing::intersector<metal::raytracing::triangle_data, metal::raytracing::instancing> q;
+    q.assume_geometry_type(metal::raytracing::geometry_type::triangle);
+    if (ignore == 0u || meta.w == 0u) {
+        q.accept_any_intersection(true);
+        auto h = q.intersect(metal::raytracing::ray(p, d, 0.0f, end), tree, 2u);
+        return h.type != metal::raytracing::intersection_type::none;
+    }
+    q.accept_any_intersection(false);
+    float start = 0.0f;
+    for (uint k = 0u; k < 16u; ++k) {
+        auto h = q.intersect(metal::raytracing::ray(p, d, start, end), tree, 2u);
+        if (h.type == metal::raytracing::intersection_type::none) return false;
+        device const Object &o = obj[h.instance_id];
+        if (o.finish.w == 0.0f && ((uint(o.origin.w) >> 1u) & 255u) == ignore) {
+            start = h.distance + max(0x1p-19f, h.distance * 0x1p-18f);
+            if (start >= end) return false;
+            continue;
+        }
+        return true;
+    }
+    return true;
+}
+
 kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni &au [[buffer(1)]],
                           device const CoalLight *lights [[buffer(2)]],
+                          device const Object *obj [[buffer(3)]],
+                          metal::raytracing::instance_acceleration_structure shadowTree [[buffer(4)]],
+                          constant uint4 &shadowMeta [[buffer(5)]],
                           Grid dMip [[texture(0)]], Output shL0 [[texture(1)]], Output shDir [[texture(2)]],
                           Output flux36 [[texture(3)]],
                           uint3 i [[thread_position_in_grid]]) {
@@ -245,10 +285,11 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
 
     if (au.sunDir.w > 0.5f) {
         float3 sd = normalize(au.sunDir.xyz);
-        float tauS = ae_cone_tau(dMip, s, p, sd, maxD, extCap, blockSolid);
-        float tr = (tauS < 18.0f) ? exp(-tauS) : 0.0f;
         float3 e = au.sunRad.rgb * w0;
         float ey = dot(e, luma);
+        float tauS = (ey > 0.0f && ae_shadow_occluded(shadowTree, obj, shadowMeta, p, sd, INFINITY, 0u))
+            ? 128.0f : ae_cone_tau(dMip, s, p, sd, maxD, extCap, blockSolid);
+        float tr = (tauS < 18.0f) ? exp(-tauS) : 0.0f;
         hotL += e * tr; L1 += sd * (ey * tr);
         if (mode == 2 && tauS < 64.0f) {
             // Reduced-extinction similarity-theory forward-scatter lobe matching local lights.
@@ -270,7 +311,9 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
         if (beam <= 0.0f) continue;
         float soft = max(abs(area), cell * cell * 4.0f);
         float gain = (area < 0.0f) ? (beam / (d2 + soft)) : (area * beam / (d2 + soft));
-        float tauL = ae_cone_tau(dMip, s, p, ld, dist, extCap, blockSolid);
+        uint ign = ((j < 4u ? shadowMeta.y : shadowMeta.z) >> ((j & 3u) * 8u)) & 255u;
+        float tauL = ae_shadow_occluded(shadowTree, obj, shadowMeta, p, ld, dist, ign)
+            ? 128.0f : ae_cone_tau(dMip, s, p, ld, dist, extCap, blockSolid);
         float trL = (tauL < 18.0f) ? exp(-tauL) : 0.0f;
         float3 e = q.flux.xyz * (gain * w0);
         float ey = dot(e, luma);
