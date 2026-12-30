@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include "../mac/err_shared.h"
 #include "custom.h"
+#include "rows.h"
 #include <math.h>
 #ifdef _WIN32
 // pthread_once and the C11 once cell water.h seeds; no POSIX headers on Windows.
@@ -203,8 +204,8 @@ static void shader_stamp_pass(uchar4 *img, const float *rects,
         // Gaussian caps keep zero slope at the head (no vertical crease) and
         // vanish before 80 * core.
         float past_head = max(lx - head, 0.0f);
-        float cap_mid = ob_gauss(past_head, 8.0f * core);
-        float cap_haze = ob_gauss(past_head, 18.0f * core);
+        float cap_mid = past_head == 0.0f ? 1.0f : ob_gauss(past_head, 8.0f * core);
+        float cap_haze = past_head == 0.0f ? 1.0f : ob_gauss(past_head, 18.0f * core);
         E += tint * (body * (7.5f * exp(-d / (core * (1.6f + 1.6f * along))) +
                              cap_mid * 0.82f * exp(-d / (5.0f * core)) +
                              cap_haze * 0.13f * exp(-d / (30.0f * core))));
@@ -321,9 +322,10 @@ static void shader_stamp_pass(uchar4 *img, const float *rects,
       float hair = 1.0f - sstep(0.15f, 1.15f, di);
       float bevel = 1.0f - sstep(0.0f, 9.0f, di);
       float rimk = max(s[9], 0.0f) * (style < 0.5f ? 1.25f : 1.0f);
-      float rim =
-          rimk * (hair * (0.030f + 0.250f * powf(lit, 1.6f) + 0.012f * back) +
-                  bevel * bevel * 0.016f * lit);
+      float rim_hair = hair > 0.0f
+          ? hair * (0.030f + 0.250f * powf(lit, 1.6f) + 0.012f * back)
+          : 0.0f;
+      float rim = rimk * (rim_hair + bevel * bevel * 0.016f * lit);
       float al = clamp(alpha, 0.0f, 1.0f);
       sh_load(img, idx, dst, da, loaded, dst8, from_byte);
       float3 C = (body * fa + ((float3)(rim))) * cov * al;
@@ -396,6 +398,30 @@ static void shader_stamp_pass(uchar4 *img, const float *rects,
 static _Thread_local char diagnostic[BS_ERROR_CAP];
 extern bool bs_consume_fault(void);
 static _Thread_local unsigned phase;
+enum { STAMP_PAR_PIXELS = 16384u };
+typedef struct {
+  uchar4 *img;
+  const float *rect;
+  struct BsShaderUni u;
+  unsigned ux0, ux1, uy0;
+} StampJob;
+static void stamp_row(void *ctx, unsigned ri) {
+  const StampJob *j = ctx;
+  unsigned y = j->uy0 + ri;
+  for (unsigned x = j->ux0; x < j->ux1; x++)
+    shader_stamp_pass(j->img, j->rect, j->u, uint2(x, y));
+}
+typedef struct {
+  uchar4 *img;
+  const float *p;
+  struct BsInkUni u;
+  unsigned w;
+} InkJob;
+static void ink_row(void *ctx, unsigned y) {
+  const InkJob *j = ctx;
+  for (unsigned x = 0; x < j->w; x++)
+    ink_water_pass(j->img, j->p, j->u, uint2(x, y));
+}
 uint64_t bloodshot_shader_last_error(uint8_t *out, uint64_t n) {
   return bs_err_copy(diagnostic, sizeof diagnostic, out, n);
 }
@@ -491,9 +517,12 @@ uint64_t bs_stamps(uint8_t *data,uint64_t n,uint32_t w,uint32_t h,float scale,
         uy1 = by1 > 0.f ? (unsigned)fminf(ceilf(by1) + 1.f, (float)h) : 0u;
     pthread_once(&srgb_lut_once, init_srgb_lut);
     struct BsShaderUni u = {w, h, count, 0, 0, w, scale, 0};
-    for (unsigned y = uy0; y < uy1; y++)
-      for (unsigned x = ux0; x < ux1; x++)
-        shader_stamp_pass((uchar4 *)data, rect, u, uint2(x, y));
+    if (ux1 > ux0 && uy1 > uy0) {
+      StampJob job = {(uchar4 *)data, rect, u, ux0, ux1, uy0};
+      unsigned rows = uy1 - uy0;
+      if ((uint64_t)(ux1 - ux0) * rows >= STAMP_PAR_PIXELS) bs_rows(rows, stamp_row, &job);
+      else for (unsigned r = 0; r < rows; r++) stamp_row(&job, r);
+    }
   }
   for (unsigned k = 0; k < count; k++) {
     const float *p = rect + 16 * k;
@@ -522,9 +551,9 @@ uint64_t bs_stamps(uint8_t *data,uint64_t n,uint32_t w,uint32_t h,float scale,
       u.ex1 = fmaxf(w, u.ex1);
     if (u.ey1 > h - 1)
       u.ey1 = fmaxf(h, u.ey1);
-    for (unsigned y = 0; y < h; y++)
-      for (unsigned x = 0; x < w; x++)
-        ink_water_pass((uchar4 *)data, p, u, uint2(x, y));
+    InkJob job = {(uchar4 *)data, p, u, w};
+    if ((uint64_t)w * h >= STAMP_PAR_PIXELS) bs_rows(h, ink_row, &job);
+    else for (unsigned y = 0; y < h; y++) ink_row(&job, y);
   }
   return 1;
 }
@@ -534,6 +563,36 @@ typedef struct {
 } Tap;
 static _Thread_local Tap *taps;
 static _Thread_local uint32_t width, height;
+typedef struct {
+  const uchar4 *src;
+  uchar4 *dst;
+  Tap *taps;
+  uint32_t w;
+  float weight;
+  bool first, last, want_dither;
+} ShutterJob;
+static void shutter_row(void *ctx, unsigned py) {
+  const ShutterJob *j = ctx;
+  unsigned row = py * j->w;
+  for (unsigned px = 0; px < j->w; px++) {
+    unsigned i = row + px;
+    Tap *t = j->taps + i;
+    uchar4 b = j->src[i];
+    float4 v = {srgb_lin_lut[b.z], srgb_lin_lut[b.y], srgb_lin_lut[b.x], b.w / 255.f};
+    unsigned y = (54 * b.z + 183 * b.y + 19 * b.x + 128) >> 8;
+    t->lo = j->first ? y : min(y, t->lo);
+    t->hi = max(y, t->hi);
+    t->sum += v * j->weight;
+    if (j->last) {
+      bool moved = fabsf(t->sum[0] - v[0]) > 1e-5f + .002f * v[0] ||
+          fabsf(t->sum[1] - v[1]) > 1e-5f + .002f * v[1] ||
+          fabsf(t->sum[2] - v[2]) > 1e-5f + .002f * v[2];
+      bool dither = j->want_dither && (t->hi <= 48 ? (t->hi != t->lo || moved) : t->hi - t->lo >= 2);
+      float d = dither ? bs_tpdf(uint2(px, py)) * (1.f / 255.f) : 0.f;
+      j->dst[i] = bs_bgra(sf_to_srgb(t->sum.rgb) + d, t->sum.a);
+    }
+  }
+}
 uint64_t bloodshot_shutter_step_slice(const uint8_t *data, uint64_t n,
                                          uint32_t w, uint32_t h, float weight,
                                          uint32_t flags, uint8_t *out,
@@ -554,29 +613,10 @@ uint64_t bloodshot_shutter_step_slice(const uint8_t *data, uint64_t n,
   if (!taps || width != w || height != h)
     return 0;
   pthread_once(&srgb_lut_once, init_srgb_lut);
-  const uchar4 *src = (const uchar4 *)data;
-  uchar4 *dst = (uchar4 *)out;
-  bool want_dither = (flags & 4) && !first;
-  for (unsigned py = 0; py < h; py++) {
-    unsigned row = py * w;
-    for (unsigned px = 0; px < w; px++) {
-      unsigned i = row + px;
-      Tap *t = taps + i;
-      uchar4 b = src[i];
-      float4 v = {srgb_lin_lut[b.z], srgb_lin_lut[b.y], srgb_lin_lut[b.x], b.w / 255.f};
-      unsigned y = (54 * b.z + 183 * b.y + 19 * b.x + 128) >> 8;
-      t->lo = first ? y : min(y, t->lo);
-      t->hi = max(y, t->hi);
-      t->sum += v * weight;
-      if (last) {
-        bool moved = fabsf(t->sum[0] - v[0]) > 1e-5f + .002f * v[0] || fabsf(t->sum[1] - v[1]) > 1e-5f + .002f * v[1] ||
-            fabsf(t->sum[2] - v[2]) > 1e-5f + .002f * v[2];
-        bool dither = want_dither && (t->hi <= 48 ? (t->hi != t->lo || moved) : t->hi - t->lo >= 2);
-        float d = dither ? bs_tpdf(uint2(px, py)) * (1.f / 255.f) : 0.f;
-        dst[i] = bs_bgra(sf_to_srgb(t->sum.rgb) + d, t->sum.a);
-      }
-    }
-  }
+  ShutterJob job = {(const uchar4 *)data, (uchar4 *)out, taps, w, weight,
+                    first, last, (flags & 4) && !first};
+  if ((uint64_t)w * h >= STAMP_PAR_PIXELS) bs_rows(h, shutter_row, &job);
+  else for (unsigned py = 0; py < h; py++) shutter_row(&job, py);
   phase = !last && (flags & 4) ? phase + 1 : 0;
   if (last) {
     free(taps);

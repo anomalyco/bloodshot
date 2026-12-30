@@ -3,12 +3,16 @@
 #include <stdint.h>
 #include <string.h>
 #include "src/linux/custom.h"
+#include "src/linux/rows.h"
 #include "lower_tests.h"
 
 static int g_custom_calls = 0;
 static float g_last_handle = -1.0f;
 
 bool bs_consume_fault(void) { return false; }
+void bs_rows(unsigned count, RowFn fn, void *ctx) {
+    for (unsigned i = 0; i < count; ++i) fn(ctx, i);
+}
 
 const char *bs_custom(void *data, bool linear, const float *plate,
                       unsigned w, unsigned h, float scale, const float *p) {
