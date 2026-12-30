@@ -137,7 +137,7 @@ static inline bool bs_pw_encode_session_info(BsPwBuf *out, uint32_t id, const ch
 }
 
 static inline bool bs_pw_enums_ok(uint8_t engine, uint8_t device, uint8_t fmt) {
-    return engine <= BS_PW_ENGINE_EEVEE && device <= BS_PW_DEVICE_METAL &&
+    return engine <= BS_PW_ENGINE_AUTO && device <= BS_PW_DEVICE_METAL &&
            fmt <= BS_PW_FORMAT_OPEN_EXR_MULTILAYER;
 }
 
@@ -294,6 +294,17 @@ static inline bool bs_pw_decode_error(const uint8_t *body, size_t len, BsPwError
     return true;
 }
 
+static inline bool bs_pw_producer_ok(const char *s) {
+    if (!s) return true;
+    size_t n = strlen(s);
+    if (n > 256) return false;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t b = (uint8_t)s[i];
+        if (b < 0x20 || b == 0x7f) return false;
+    }
+    return true;
+}
+
 static inline bool bs_pw_decode_session_info(const uint8_t *body, size_t len,
                                                BsPwSessionInfoRep *out, char *err, size_t cap) {
     *out = (BsPwSessionInfoRep){0};
@@ -301,9 +312,15 @@ static inline bool bs_pw_decode_session_info(const uint8_t *body, size_t len,
     if (!bs_pw_get_str(&c, &out->session_id) || !bs_pw_get_u32(&c, &out->pid) ||
         !bs_pw_get_u64(&c, &out->producer_generation) || !bs_pw_get_str(&c, &out->scene) ||
         !bs_pw_get_str(&c, &out->filepath) || !bs_pw_get_bool(&c, &out->dirty) ||
-        !bs_pw_get_opt_str(&c, &out->sequence_digest) || c.pos != c.len) {
+        !bs_pw_get_opt_str(&c, &out->sequence_digest) ||
+        (c.pos < c.len && !bs_pw_get_opt_str(&c, &out->producer)) ||
+        !bs_pw_producer_ok(out->producer) || c.pos != c.len) {
         bs_pw_session_info_free(out);
         return bs_pw_fail(err, cap, "malformed BKU1 SessionInfo reply");
+    }
+    if (out->producer && !*out->producer) {
+        free(out->producer);
+        out->producer = NULL;
     }
     return true;
 }

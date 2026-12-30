@@ -436,6 +436,44 @@ static int plate_wire_codec(void) {
     CHECK(b.len == sizeof want_rs && !memcmp(b.data, want_rs, sizeof want_rs));
     bs_pw_buf_free(&b);
 
+    // Neutral engine tag (AUTO = 2) encodes in place without changing framing; 3 is rejected.
+    rf.engine = BS_PW_ENGINE_AUTO;
+    CHECK(bs_pw_encode_render_frame(&b, 8, NULL, &rf, err, sizeof err));
+    CHECK(b.len == sizeof want_rf && b.data[45] == 0x02);
+    bs_pw_buf_free(&b);
+    rf.engine = (BsPwEngine)3;
+    CHECK(!bs_pw_encode_render_frame(&b, 10, NULL, &rf, err, sizeof err));
+    rf.engine = BS_PW_ENGINE_CYCLES;
+
+    // SessionInfo accepts an optional trailing opt_str producer, and rejects bad tags/trailing/ctrl bytes.
+    uint8_t si_body[128] = {0};
+    size_t sn = 0;
+    const uint8_t si_head[] = {
+        4, 0, 0, 0, 'm', 'a', 'i', 'n',
+        7, 0, 0, 0,
+        9, 0, 0, 0, 0, 0, 0, 0,
+        5, 0, 0, 0, 'S', 'c', 'e', 'n', 'e',
+        10, 0, 0, 0, 'y', 'a', 'r', 'd', '.', 's', 'c', 'e', 'n', 'e',
+        0, 0,
+    };
+    memcpy(si_body, si_head, sizeof si_head);
+    sn = sizeof si_head;
+    BsPwSessionInfoRep sirep = {0};
+    CHECK(bs_pw_decode_session_info(si_body, sn, &sirep, err, sizeof err));
+    CHECK(sirep.producer == NULL);
+    bs_pw_session_info_free(&sirep);
+    si_body[sn] = 1; si_body[sn + 1] = 8; si_body[sn + 2] = 0; si_body[sn + 3] = 0; si_body[sn + 4] = 0;
+    memcpy(si_body + sn + 5, "yard/1.2", 8);
+    CHECK(bs_pw_decode_session_info(si_body, sn + 13, &sirep, err, sizeof err));
+    CHECK(sirep.producer && !strcmp(sirep.producer, "yard/1.2"));
+    bs_pw_session_info_free(&sirep);
+    si_body[sn + 13] = 0;
+    CHECK(!bs_pw_decode_session_info(si_body, sn + 14, &sirep, err, sizeof err));
+    si_body[sn + 5] = '\n';
+    CHECK(!bs_pw_decode_session_info(si_body, sn + 13, &sirep, err, sizeof err));
+    si_body[sn] = 2;
+    CHECK(!bs_pw_decode_session_info(si_body, sn + 1, &sirep, err, sizeof err));
+
     // Reject out-of-range enum tag, non-zero reserved envelope bytes, and oversized body.
     rf.device = 99;
     CHECK(!bs_pw_encode_render_frame(&b, 10, NULL, &rf, err, sizeof err));

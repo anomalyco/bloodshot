@@ -142,9 +142,11 @@ transfer, the separate score compiler directs mass, grip geometry, fatigue and t
 `--engine linear` can read a scene already open in a local external stream-plate daemon session over
 pure-binary `plate.bin-rpc/1` (`BKU1`, opcodes `0x0f` `SessionInfo`, `0x10`
 `RenderFrame`, `0x1a` `RenderSequence`; zero JSON on the wire and zero
-Psychoscript). Use one session for each live `.blend`. For example, after
-opening `shotA.blend` and `shotB.blend` as `shotA` and `shotB`, save this
-`edit.json` beside them:
+Psychoscript). Use one session for each live scene file: `blend` for a Blender
+`.blend` file (enforces the `.blend` suffix), or `source` for any other regular
+file served by a non-Blender `plate.bin-rpc/1` producer (set exactly one of
+`blend` or `source`). For example, after opening `shotA.blend` and `yard.scene`
+as `shotA` and `shotB`, save this `edit.json` beside them:
 
 ```json
 {
@@ -152,7 +154,7 @@ opening `shotA.blend` and `shotB.blend` as `shotA` and `shotB`, save this
   "media": {
     "a": {"type":"stream_plate", "blend":"shotA.blend", "session":"shotA", "scene":"Scene",
           "camera":"Cam_Hero", "passes":["beauty"], "frames":48, "frame_origin":1},
-    "b": {"type":"stream_plate", "blend":"shotB.blend", "session":"shotB", "frames":48}
+    "b": {"type":"stream_plate", "source":"yard.scene", "session":"shotB", "frames":48}
   },
   "clips": [
     {"id":"first", "src":"a", "at":0, "in":0, "duration":48, "track":0},
@@ -172,11 +174,21 @@ opening `shotA.blend` and `shotB.blend` as `shotA` and `shotB`, save this
   trims, reverse, holds and ramps before adding `frame_origin` (default 1).
   Set `frames` to enforce the shot's edit bounds. The default scene is `Scene`.
 * `camera` selects an existing camera object. Optional `engine` (`CYCLES` /
-  `EEVEE`), `device` (`AUTO`, `CPU`, `GPU`, `OPTIX`, `METAL`), `samples`,
+  `EEVEE` for `blend`, defaulting to `CYCLES`; `AUTO` / `CYCLES` / `EEVEE` for
+  `source`, defaulting to `AUTO`, wire tag `2` for "producer-chosen / neither"),
+  `device` (`AUTO`, `CPU`, `GPU`, `OPTIX`, `METAL`), `samples`,
   `percentage`, `file_format` (`OPEN_EXR` / `OPEN_EXR_MULTILAYER`) and
   `film_transparent` override the render. Scene and light edits stay in
-  `ba run *.blood` (inline `lights` overrides were removed). HALF or FLOAT EXR
+  `ba run *.blood` or the external producer (inline `lights` overrides were removed). HALF or FLOAT EXR
   channels decode into associated RGBA16F.
+* `SessionInfo` (`0x8f`) replies may append an optional trailing `opt_str`
+  `producer` label (up to 256 UTF-8 bytes, no ASCII control characters) after
+  `sequence_digest`; older replies without it remain valid. When present,
+  `stream_sources` receipts and full `project inspect` (when the matching
+  session is running and reachable) include `producer`.
+* Live `stream_plate` sources carry picture only (`audio: false`). Put sound on
+  its own audio media entry and track in `edit.json`, aligned to the clip's
+  `at` frame.
 * Multi-layer EXR (`OPEN_EXR_MULTILAYER`) is supported on `SEQ_STREAM` on both
   macOS and Linux: set `layer` (e.g. `"ViewLayer.Depth"`) to select one named
   EXR layer, or `layers` to map pass roles (`shadow_mult`, `indirect_add`,
@@ -192,7 +204,7 @@ Rendered EXRs live in the stream-plate daemon's persistent `ba-frames` store (`u
 and are never deleted by Bloodshot. Freshness uses two tiers: a fast O(1)
 `(pid, producer_generation)` fence (read-only commands never bump it) followed
 by a per-camera `sequence_digest` check when the fence moves, so editing one
-camera leaves sibling cameras in the same `.blend` cached and undoing an edit
+camera leaves sibling cameras in the same scene file cached and undoing an edit
 hits the persistent EXR cache with zero renders. On `project render`, Bloodshot
 preflights the exact needed frames and batches them through `RenderSequence`.
 Replies include `cache_stats`, `stream_renders`, `stream_cached` and `frame_hash`.

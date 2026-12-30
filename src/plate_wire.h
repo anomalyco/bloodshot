@@ -61,6 +61,7 @@ enum {
 typedef enum : uint8_t {
     BS_PW_ENGINE_CYCLES = 0,
     BS_PW_ENGINE_EEVEE = 1,
+    BS_PW_ENGINE_AUTO = 2,
 } BsPwEngine;
 
 typedef enum : uint8_t {
@@ -115,6 +116,7 @@ typedef struct {
     char *filepath;
     bool dirty;
     char *sequence_digest; // NULL when absent
+    char *producer;        // NULL when absent (optional trailing opt_str)
 } BsPwSessionInfoRep;
 
 typedef struct {
@@ -216,6 +218,7 @@ static inline void bs_pw_session_info_free(BsPwSessionInfoRep *r) {
     free(r->scene);
     free(r->filepath);
     free(r->sequence_digest);
+    free(r->producer);
     *r = (BsPwSessionInfoRep){0};
 }
 
