@@ -174,9 +174,11 @@ static inline float bs_plume_em_scale(const BsObject *source,unsigned sflags,boo
 // key, collect moving solid OBBs, and rank the top 8 finite lights.
 static void collect_plume_key_and_lights(const BsTrace *frame,const BsObject *objects,
                                          BsFireBox *box,float age,float shutter,
-                                         BsMovingObbSet *moving,uint8_t lightIgnore[8],NSMutableData *key) {
+                                         BsMovingObbSet *moving,uint8_t lightIgnore[8],
+                                         uint32_t lightObj[8],NSMutableData *key) {
     memset(moving,0,sizeof(*moving));
     memset(lightIgnore,0,8);
+    memset(lightObj,0,sizeof(uint32_t)*8);
     float ranked[8]={0};
     for (NSUInteger j=0;j<frame->count;++j) {
         const BsObject *o=objects+j;
@@ -219,6 +221,9 @@ static void collect_plume_key_and_lights(const BsTrace *frame,const BsObject *ob
             // its squared falloff radius instead of an aperture.
             bool point=o->finish.w==BS_DRAW_POINT_LIGHT,cone=point || o->finish.w==BS_DRAW_SPOT;
             bool oneSided=o->finish.w==BS_DRAW_STUDIO_LIGHT && o->cone.x>0;
+            simd_float3 emit=o->emit.xyz*o->lamp.x;
+            // Mean of the separable cos^2(pi*u)*cos^2(pi*v) window over [-0.5, 0.5]^2.
+            if (o->finish.w==BS_DRAW_DIFFUSER || o->finish.w==BS_DRAW_SILK) emit*=0.25f;
             BsFireLight src={
                 // Floor point-light softening2 to a normal float so 0, -0, or FTZ subnormals
                 // never negate to -0.0f and hit the center.w == 0 end-of-list sentinel.
@@ -226,21 +231,25 @@ static void collect_plume_key_and_lights(const BsTrace *frame,const BsObject *ob
                 // axis.w = -2 marks a one-sided studio panel (area > 0) within the 48-byte
                 // BsFireLight ABI, avoiding smoothstep(0, 0, mu) and point-light collisions.
                 .axis=simd_make_float4(o->z.xyz,cone ? o->cone.y : (oneSided ? -2.f : -1.f)),
-                .flux=simd_make_float4(o->emit.xyz*o->lamp.x,cone ? o->cone.x : -1)
+                .flux=simd_make_float4(emit,cone ? o->cone.x : -1)
             };
             simd_float3 cl=simd_clamp(o->origin.xyz,box->lo.xyz,box->lo.xyz+box->span.xyz);
             float ld2=simd_length_squared(o->origin.xyz-cl)+(point ? fmaxf(o->cone.z,0.01f) : 1.0f);
             float power=(point ? 1.0f : o->nx.w)*(0.2126f*src.flux.x+0.7152f*src.flux.y+0.0722f*src.flux.z)/ld2;
+            if (o->finish.w==BS_DRAW_SPOT && o->lamp.y>0.f) power*=sqrtf(bs_spot_gobo_mean(o->lamp.y,NULL));
             // Match lamp_ignore() in pathtrace_msl_common.metal.inc.
             bool hasIgn=point || o->finish.w==BS_DRAW_SOFTBOX || o->finish.w==BS_DRAW_STUDIO_LIGHT ||
                         o->finish.w==BS_DRAW_DIFFUSER || o->finish.w==BS_DRAW_SILK;
             uint8_t ign=hasIgn ? (uint8_t)((uint32_t)o->cone.w & 255u) : 0u;
+            uint32_t objIdx=(uint32_t)j;
             for (int k=0;k<8 && power>0;++k) {
                 if (power<=ranked[k]) continue;
                 BsFireLight swap=box->lights[k];
                 box->lights[k]=src; src=swap;
                 uint8_t swapIgn=lightIgnore[k];
                 lightIgnore[k]=ign; ign=swapIgn;
+                uint32_t swapObj=lightObj[k];
+                lightObj[k]=objIdx; objIdx=swapObj;
                 float weaker=ranked[k];
                 ranked[k]=power; power=weaker;
             }

@@ -134,7 +134,8 @@ bool bs_plume_ready(char *err,size_t cap) {
     if (!dev) { bs_err_set(err,cap,"MTLCreateSystemDefaultDevice returned nil"); return false; }
     double libMs=0.0;
     if (!g_fireLib) {
-        NSString *text=[[bs_fire_fluid() stringByAppendingString:bs_fire_shading()] stringByAppendingString:bs_aether_vol_msl()];
+        NSString *text=[@[bs_fire_fluid(),@"#define AE_PREPASS 1",bs_trace_maps(),@"#undef AE_PREPASS",
+                          bs_fire_shading(),bs_aether_vol_msl()] componentsJoinedByString:@"\n"];
         const bool measure=getenv("BLOODSHOT_GPU_INFO")!=NULL;
         const uint64_t t0=measure ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0u;
         NSError *ne=nil;
@@ -522,7 +523,10 @@ bool bs_plume_expose(BsTrace *frame,BsPlumeSlot *sl,bool updateLeaves,id<MTLBuff
                 BsPlumeShadow shadow = {0};
                 bool needShadow = !coupled && (sl->renderMode == 1 || sl->renderMode == 2 ||
                                                sl->renderMode == 4 || sl->renderMode == BS_PLUME_RENDER_NEUMANN_P1);
-                if (needShadow && !bs_plume_shadow_tree(cb, frame, sl->lightIgnore, &shadow, err, cap)) goto fail;
+                if (needShadow) {
+                    if (!bs_plume_shadow_tree(cb, frame, sl->lightIgnore, &shadow, err, cap)) goto fail;
+                    memcpy(shadow.lightObj, sl->lightObj, sizeof(shadow.lightObj));
+                }
                 if (!bs_aether_shade(cb, &(BsAetherShadeSpec){
                         .frame = frame, .box = &box, .au = &sl->aetherUni, .shape = sl->shape,
                         .bodyA = a->skin, .bodyB = b->skin, .volume = sl->volume, .scatter = sl->scatter,
@@ -533,7 +537,18 @@ bool bs_plume_expose(BsTrace *frame,BsPlumeSlot *sl,bool updateLeaves,id<MTLBuff
                     if (!run(cb,sl,Prefix,&box,@[],err,cap) || !run(cb,sl,Gather,&box,@[],err,cap)) goto fail;
                 }
             } else {
-                if (!run(cb,sl,Illuminate,&box,@[a->gas,b->gas,a->skin,b->skin,sl->scatter,sl->volume],err,cap)) goto fail;
+                id<MTLComputeCommandEncoder> ce=bs_metal_compute(cb,"Scene3D fire illuminate",err,cap);
+                if (!ce) goto fail;
+                [ce setComputePipelineState:kernel[Illuminate]];
+                [ce setBytes:&box length:sizeof(box) atIndex:0];
+                [ce setBuffer:sl->lights offset:0 atIndex:1];
+                if (frame->objects) [ce setBuffer:frame->objects offset:0 atIndex:3];
+                bs_maps_bind(ce);
+                [ce setBytes:sl->lightObj length:sizeof(sl->lightObj) atIndex:7];
+                id<MTLTexture> __unsafe_unretained texs[6]={a->gas,b->gas,a->skin,b->skin,sl->scatter,sl->volume};
+                for (NSUInteger j=0;j<6;++j) [ce setTexture:texs[j] atIndex:j];
+                [ce dispatchThreads:bs_plume_cell_count(&box) threadsPerThreadgroup:MTLSizeMake(4,4,4)];
+                [ce endEncoding];
             }
         }
         if (t==0 && !impact && ends[0]==ends[1] && !logGpu) {

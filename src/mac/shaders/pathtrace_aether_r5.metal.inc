@@ -58,6 +58,8 @@ kernel void ae_r5_init(constant FireBox &s [[buffer(0)]], constant AetherUni &au
                        device const Object *obj [[buffer(3)]],
                        metal::raytracing::instance_acceleration_structure shadowTree [[buffer(4)]],
                        constant uint4 &shadowMeta [[buffer(5)]],
+                       device const MapBank &bank [[buffer(6)]],
+                       constant uint *lightObj [[buffer(7)]],
                        Grid dMip [[texture(0)]], Skin shape [[texture(1)]],
                        Output sigL [[texture(2)]], Output ptsE1 [[texture(3)]],
                        uint3 i [[thread_position_in_grid]]) {
@@ -102,9 +104,8 @@ kernel void ae_r5_init(constant FireBox &s [[buffer(0)]], constant AetherUni &au
         float3 dl = q.center.xyz - wp;
         float d2 = dot(dl, dl), dist = sqrt(max(d2, 1e-6f));
         float3 ldir = dl / dist;
-        float area = q.center.w, mu = -dot(q.axis.xyz, ldir);
-        float beam = (q.axis.w < 0.0f) ? 1.0f : smoothstep(q.axis.w, q.flux.w, mu);
-        if (area > 0.0f && (q.axis.w >= 0.0f || q.axis.w < -1.5f)) beam *= max(mu, 0.0f);
+        float area = q.center.w;
+        float beam = plume_lamp_beam(q, obj[lightObj[j]], -ldir, bank);
         if (beam <= 0.0f) continue;
         float soft = max(abs(area), cell * cell * 4.0f);
         float gain = (area < 0.0f) ? (beam / (d2 + soft)) : (area * beam / (d2 + soft));

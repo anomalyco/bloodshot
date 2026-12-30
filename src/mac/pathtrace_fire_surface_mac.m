@@ -471,6 +471,8 @@ void bs_plume_shadow_bind(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> 
         [ce useResources:buf count:chunk usage:MTLResourceUsageRead];
     }
     [ce setBytes:&sh->meta length:sizeof(sh->meta) atIndex:5];
+    bs_maps_bind(ce);
+    [ce setBytes:sh->lightObj length:sizeof(sh->lightObj) atIndex:7];
 }
 
 #pragma GCC visibility pop

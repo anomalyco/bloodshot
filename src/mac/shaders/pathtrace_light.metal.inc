@@ -9,35 +9,8 @@ float3 point_flux(device const Object &light,float3 outgoing,float distance2,dev
 float3 emitted(device const Object &lamp, float3 p, float3 outgoing, device const MapBank &bank, float angular) {
     if (studio_backface(lamp, outgoing)) return 0;
     if (lamp.finish.w == 5) {
-        float z = dot(lamp.z.xyz,outgoing);
-        if (z <= lamp.cone.y) return 0;
-        float beam = smoothstep(lamp.cone.y,lamp.cone.x,z);
-        float3 lx = normalize(lamp.x.xyz), ly = normalize(lamp.y.xyz);
-        float invZ = 1.f/z;
-        float2 uv = float2(dot(lx,outgoing),dot(ly,outgoing))*invZ;
-        if (lamp.cone.z > 0) {
-            float ex = min(.012f, lamp.cone.z*.1f);
-            beam *= 1-smoothstep(lamp.cone.z-ex,lamp.cone.z,abs(uv.x));
-        }
-        if (lamp.cone.w > 0) {
-            float ey = min(.012f, lamp.cone.w*.1f);
-            beam *= 1-smoothstep(lamp.cone.w-ey,lamp.cone.w,abs(uv.y));
-        }
-        if (beam <= 0) return 0;
-        if (lamp.lamp.y > 0) {
-            float radius = sqrt(1-sq(lamp.cone.y))/lamp.cone.y;
-            // Differentiate the pinhole projection, including its 1/z.
-            // A photon supplies the solid angle of its launch stratum;
-            // eye-side transport supplies the receiver's angular width.
-            float2 scale=float2(.5f,-.5f)/radius;
-            float3 dx=basis_x(outgoing), dy=cross(outgoing,dx);
-            float3 u=lx-uv.x*lamp.z.xyz;
-            float3 v=ly-uv.y*lamp.z.xyz;
-            float2 rate=scale*(angular*invZ);
-            MapUV mask={.5f+scale*uv,rate*float2(dot(u,dx),dot(v,dx)),rate*float2(dot(u,dy),dot(v,dy))};
-            beam*=image_map(bank,lamp.lamp.y,mask,false).r;
-        }
-        return lamp.emit.rgb*beam;
+        float beam = spot_beam_gain(lamp, outgoing, bank, angular);
+        return beam > 0 ? lamp.emit.rgb*beam : 0;
     }
     if (lamp.finish.w != 3 && lamp.finish.w != 7) return lamp.emit.rgb;
     float3 d = p-lamp.origin.xyz;

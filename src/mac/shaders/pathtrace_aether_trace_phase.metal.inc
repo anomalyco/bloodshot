@@ -3,18 +3,6 @@
 
 // Compiled in both Metal libraries. All transport paths take their pose,
 // emission, exact conical support and Beer attenuation from this definition.
-#ifdef AE_PREPASS
-constant float pi = 3.14159265358979323846f;
-struct Object {
-    float4 x, y, z, origin, base, emit, medium, finish;
-    float4 optic, detail, maps, pbr, coat, film, closeX, closeY, closeZ, closeOrigin, cone, lamp, media, scatter;
-    float4 fuzz, surface, aux_maps, spec_tint;
-    float4 nx, ny, nz;
-    uint4 span, label;
-};
-static_assert(sizeof(Object) == 496, "Object ABI");
-#endif
-
 struct AeExhaust {
     float3 origin, axis, j;
     float r0, r1, len, sigma, core, cells, clock;

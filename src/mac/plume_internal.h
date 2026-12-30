@@ -47,6 +47,7 @@ typedef struct {
     BsAccel tree;
     NSArray<BsAccel> *blas;
     simd_uint4 meta; // x = active (0/1), y = ignore[0..3], z = ignore[4..7], w = hasShadowGroup (0/1)
+    uint32_t lightObj[8];
 } BsPlumeShadow;
 bool bs_plume_shadow_tree(id<MTLCommandBuffer> cb, const BsTrace *frame, const uint8_t lightIgnore[8],
                           BsPlumeShadow *out, char *err, size_t cap);

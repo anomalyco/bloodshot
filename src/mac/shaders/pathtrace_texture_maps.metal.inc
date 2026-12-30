@@ -1,3 +1,15 @@
+#ifdef AE_PREPASS
+constant float pi = 3.14159265358979323846f;
+struct Object {
+    float4 x, y, z, origin, base, emit, medium, finish;
+    float4 optic, detail, maps, pbr, coat, film, closeX, closeY, closeZ, closeOrigin, cone, lamp, media, scatter;
+    float4 fuzz, surface, aux_maps, spec_tint;
+    float4 nx, ny, nz;
+    uint4 span, label;
+};
+static_assert(sizeof(Object) == 496, "Object ABI");
+#endif
+
 // Tier-2 argument buffer. Colour and data views are distinct mip chains:
 // one PNG may be referenced by both a colour and a scalar material input.
 struct MapBank {
@@ -27,6 +39,47 @@ inline float point_ies_gain(device const Object &light,float3 outgoing,device co
     }
     uint reference=uint(light.lamp.y), slot=2*((reference&4095u)-1);
     return max(0.f,bank.images[slot].sample(bank.linear[reference>>12],float2(u,v),level(0.f)).r);
+}
+
+// Shared by the ray and volume lighting passes: Spot3D cone, barn doors, and
+// optional pinhole gobo mask on the unit focal plane.
+inline float spot_beam_gain(device const Object &lamp,float3 outgoing,
+                            device const MapBank &bank,float angular=0.f) {
+    float z=dot(lamp.z.xyz,outgoing);
+    if (z<=lamp.cone.y) return 0.f;
+    float beam=smoothstep(lamp.cone.y,lamp.cone.x,z);
+    if (lamp.cone.z<=0.f && lamp.cone.w<=0.f && lamp.lamp.y<=0.f) return beam;
+    float3 lx=normalize(lamp.x.xyz), ly=normalize(lamp.y.xyz);
+    float invZ=1.f/z;
+    float2 uv=float2(dot(lx,outgoing),dot(ly,outgoing))*invZ;
+    if (lamp.cone.z>0.f) {
+        float ex=min(.012f,lamp.cone.z*.1f);
+        beam*=1.f-smoothstep(lamp.cone.z-ex,lamp.cone.z,abs(uv.x));
+    }
+    if (lamp.cone.w>0.f) {
+        float ey=min(.012f,lamp.cone.w*.1f);
+        beam*=1.f-smoothstep(lamp.cone.w-ey,lamp.cone.w,abs(uv.y));
+    }
+    if (beam<=0.f || lamp.lamp.y<=0.f) return beam;
+    float radius=sqrt(1.f-lamp.cone.y*lamp.cone.y)/lamp.cone.y;
+    float2 scale=float2(.5f,-.5f)/radius;
+    float2 st=.5f+scale*uv;
+    uint reference=uint(lamp.lamp.y), slot=2u*((reference&4095u)-1u);
+#ifndef AE_PREPASS
+    // Differentiate the pinhole projection, including its 1/z.
+    // A photon supplies the solid angle of its launch stratum;
+    // eye-side transport supplies the receiver's angular width.
+    float3 dx=basis_x(outgoing), dy=cross(outgoing,dx);
+    float3 u=lx-uv.x*lamp.z.xyz;
+    float3 v=ly-uv.y*lamp.z.xyz;
+    float2 rate=scale*(angular*invZ);
+    float2 gx=rate*float2(dot(u,dx),dot(v,dx));
+    float2 gy=rate*float2(dot(u,dy),dot(v,dy));
+    return beam*bank.images[slot].sample(bank.linear[reference>>12],st,gradient2d(gx,gy)).r;
+#else
+    (void)angular;
+    return beam*bank.images[slot].sample(bank.linear[reference>>12],st,level(0.f)).r;
+#endif
 }
 
 #ifndef AE_PREPASS

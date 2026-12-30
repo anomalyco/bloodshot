@@ -92,7 +92,8 @@ static bool distill_one(BsTrace *frame,const BsObject *source,const BsPlumeExt *
     if (visc>0.f) [key appendBytes:&visc length:sizeof(visc)];
     BsMovingObbSet moving;
     uint8_t lightIgnore[8];
-    collect_plume_key_and_lights(frame,objects,&box,age,shutter,&moving,lightIgnore,key);
+    uint32_t lightObj[8];
+    collect_plume_key_and_lights(frame,objects,&box,age,shutter,&moving,lightIgnore,lightObj,key);
     bool hit=false;
     unsigned slotIdx=0;
     BsPlumeSlot *sl=bs_plume_acquire_slot(key,sflags,&slotIdx,&hit);
@@ -104,6 +105,7 @@ static bool distill_one(BsTrace *frame,const BsObject *source,const BsPlumeExt *
     bs_aether_select_slot(slotIdx);
     sl->moving=moving;
     memcpy(sl->lightIgnore,lightIgnore,sizeof(lightIgnore));
+    memcpy(sl->lightObj,lightObj,sizeof(lightObj));
     if (!hit) {
         if (!bs_plume_storage(sl,&box,err,cap) ||
             !bs_fire_surface(sl->shape,&sl->meshVel,&box,shutter,objects,frame->count,vertices.contents,indices.contents,err,cap)) {
