@@ -286,6 +286,71 @@ priv fn SvgTokenPolicy.float_fallback(s: str) -> f64 {
     std.f64.NAN
 }
 
+/// Exact IEEE-754 `f64` powers of ten `10^0 .. 10^22` for Clinger's single-rounding path.
+priv const SVG_POW10: [f64; 23] = [
+    1.0, 1.0e1, 1.0e2, 1.0e3, 1.0e4, 1.0e5, 1.0e6, 1.0e7, 1.0e8, 1.0e9,
+    1.0e10, 1.0e11, 1.0e12, 1.0e13, 1.0e14, 1.0e15, 1.0e16, 1.0e17, 1.0e18,
+    1.0e19, 1.0e20, 1.0e21, 1.0e22,
+]
+
+/// Allocation-free, correctly rounded IEEE-754 parse for validated decimal spans whose
+/// significand fits strictly below `2^53` and whose base-10 exponent lies in `[-22, 22]`.
+priv fn SvgTokenPolicy.parse_float_exact(text: str, start: u64, end: u64) -> Option<f64> {
+    let i = start
+    let neg = false
+    if i < end {
+        let b = text.byte(i)
+        if b == '-' { neg = true; i += 1 } else if b == '+' { i += 1 }
+    }
+    let mant: u64 = 0
+    let frac: i64 = 0
+    let seen_dot = false
+    while i < end {
+        let b = text.byte(i)
+        if b >= '0' && b <= '9' {
+            if mant > 900_719_925_474_098u64 { return .None }
+            mant = mant * 10u64 + (b - '0').to_u64()
+            if seen_dot { frac += 1i64 }
+            i += 1
+        } else if b == '.' {
+            seen_dot = true
+            i += 1
+        } else {
+            break
+        }
+    }
+    let exp_val: i64 = 0
+    if i < end && (text.byte(i) == 'e' || text.byte(i) == 'E') {
+        i += 1
+        let eneg = false
+        if i < end {
+            let b = text.byte(i)
+            if b == '-' { eneg = true; i += 1 } else if b == '+' { i += 1 }
+        }
+        while i < end {
+            let b = text.byte(i)
+            if b < '0' || b > '9' { return .None }
+            if exp_val > 1000i64 { return .None }
+            exp_val = exp_val * 10i64 + (b - '0').to_i64()
+            i += 1
+        }
+        if eneg { exp_val = -exp_val }
+    }
+    if i != end { return .None }
+    if mant == 0u64 { return .Some(if neg { -0.0 } else { 0.0 }) }
+    let e10 = exp_val - frac
+    let val = if e10 == 0i64 {
+        mant.to_f64()
+    } else if e10 > 0i64 && e10 <= 22i64 {
+        mant.to_f64() * SVG_POW10[e10.to_u64()]
+    } else if e10 < 0i64 && e10 >= -22i64 {
+        mant.to_f64() / SVG_POW10[(-e10).to_u64()]
+    } else {
+        return .None
+    }
+    .Some(if neg { -val } else { val })
+}
+
 priv fn SvgTokenPolicy.parse_float(s: str) -> f64 {
     let n = s.len()
     let out = std.bytes.Bytes.with_capacity(n + 2u64)
@@ -312,19 +377,58 @@ priv fn SvgTokenPolicy.parse_float(s: str) -> f64 {
     }
 }
 
-priv fn parse_svg_number(s: str, max_coord: f64, strict_project: bool) -> f64 fails { Error } {
-    let max_chars: u64 = if strict_project { 48 } else { 64 }
-    require_svg(count_svg_chars(s) <= max_chars && SvgTokenPolicy.is_num_str(s),
-        "expected a unitless number: ${trunc_svg_text(s, 50)}")?
-    let value = SvgTokenPolicy.parse_float(s)
-    let ok = std.f64.is_finite(value) && std.f64.abs(value) <= max_coord
-    if !ok {
+@inline
+priv fn SvgTokenPolicy.parse_float_span(text: str, start: u64, end: u64) -> f64 {
+    if SvgTokenPolicy.parse_float_exact(text, start, end) is .Some(v) { return v }
+    SvgTokenPolicy.parse_float(text[start..end].clone())
+}
+
+@inline
+priv fn SvgTokenPolicy.check_coord(value: f64, max_coord: f64, strict_project: bool) -> f64 fails { Error } {
+    let finite = (std.f64.to_bits(value) & 0x7ff0_0000_0000_0000u64) != 0x7ff0_0000_0000_0000u64
+    let av = if value < 0.0 { -value } else { value }
+    if !(finite && av <= max_coord) {
         if strict_project {
             fail err(ErrorKind.InvalidInput, "SVG number outside ±65536")
         }
         fail err(ErrorKind.InvalidInput, "SVG number is non-finite or outside ±${max_coord}")
     }
     value
+}
+
+/// Classify `text[lo..hi]` without allocating: `0` = whitespace only, `1` = single comma
+/// surrounded by whitespace, `2` = any other non-blank separator.
+@inline
+priv fn SvgTokenPolicy.gap_kind(text: str, lo: u64, hi: u64) -> u8 {
+    let i = lo
+    let commas: u8 = 0u8
+    while i < hi {
+        let b = text.byte(i)
+        if b == ' ' || (b >= 0x09u8 && b <= 0x0du8) || (b >= 0x1cu8 && b <= 0x1fu8) {
+            i += 1
+        } else if b == ',' {
+            if commas > 0u8 { return 2u8 }
+            commas = 1u8
+            i += 1
+        } else if b < 0x80u8 {
+            return 2u8
+        } else {
+            let (cp, step) = decode_svg_cp(text, i)
+            if !SvgTokenPolicy.is_unicode_space(cp) { return 2u8 }
+            i += step
+        }
+    }
+    commas
+}
+
+priv fn parse_svg_number(s: str, max_coord: f64, strict_project: bool) -> f64 fails { Error } {
+    let max_chars: u64 = if strict_project { 48 } else { 64 }
+    let valid = (s.len() <= max_chars || count_svg_chars(s) <= max_chars) && SvgTokenPolicy.is_num_str(s)
+    if !valid {
+        fail err(ErrorKind.InvalidInput, "expected a unitless number: ${trunc_svg_text(s, 50)}")
+    }
+    let value = SvgTokenPolicy.parse_float_span(s, 0, s.len())
+    SvgTokenPolicy.check_coord(value, max_coord, strict_project)?
 }
 
 priv fn SvgTokenPolicy.match_number(text: str, start: u64) -> u64 {
@@ -394,18 +498,21 @@ priv fn tokenize_svg(text: str, policy: SvgTokenPolicy) -> Vec<SvgToken> fails {
                 continue
             }
         }
-        let item = text[mstart..i].clone()
-        let gap = text[prev_end..mstart].clone()
-        if is_svg_nonblank(gap) {
-            let gs = strip_svg_space(gap)
-            let prev_num = values.len() > 0 && (values[values.len() - 1] is .Num)
-            let sep_ok = gs == "," && prev_num && !is_letter
-            require_svg(sep_ok, "invalid numeric separator")?
+        let gap_len = mstart - prev_end
+        if gap_len > 0 {
+            let gk = SvgTokenPolicy.gap_kind(text, prev_end, mstart)
+            if gk != 0u8 {
+                let prev_num = values.len() > 0 && (values[values.len() - 1] is .Num)
+                let sep_ok = gk == 1u8 && prev_num && !is_letter
+                require_svg(sep_ok, "invalid numeric separator")?
+            }
         }
-        require_svg(policy.is_path || !policy.strict_project || values.len() == 0 || gap.len() > 0, "missing numeric separator")?
+        require_svg(policy.is_path || !policy.strict_project || values.len() == 0 || gap_len > 0, "missing numeric separator")?
         if is_letter {
-            require_svg(policy.is_path && SvgTokenPolicy.is_cmd_ok(b0, policy.allow_arcs),
-                "unsupported SVG command: $item")?
+            if !(policy.is_path && SvgTokenPolicy.is_cmd_ok(b0, policy.allow_arcs)) {
+                let item = text[mstart..i].clone()
+                fail err(ErrorKind.InvalidInput, "unsupported SVG command: $item")
+            }
             values.push(.Cmd { ch: b0 })
             cur_cmd = b0
             arg_idx = 0
@@ -413,14 +520,20 @@ priv fn tokenize_svg(text: str, policy: SvgTokenPolicy) -> Vec<SvgToken> fails {
             values.push(.Num { value: if b0 == '1' { 1.0 } else { 0.0 } })
             arg_idx = (arg_idx + 1) % 7
         } else {
-            let num = parse_svg_number(item, policy.max_coord, policy.strict_project)?
+            let max_chars: u64 = if policy.strict_project { 48 } else { 64 }
+            if i - mstart > max_chars {
+                let item = text[mstart..i].clone()
+                fail err(ErrorKind.InvalidInput, "expected a unitless number: ${trunc_svg_text(item, 50)}")
+            }
+            let raw = SvgTokenPolicy.parse_float_span(text, mstart, i)
+            let num = SvgTokenPolicy.check_coord(raw, policy.max_coord, policy.strict_project)?
             values.push(.Num { value: num })
             if cur_cmd == 'A' || cur_cmd == 'a' { arg_idx = (arg_idx + 1) % 7 }
         }
         require_svg_budget(values.len() <= policy.max_tokens, "too many SVG parameters")?
         prev_end = i
     }
-    let tail_ok = values.len() > 0 && !is_svg_nonblank(text[prev_end..n].clone())
+    let tail_ok = values.len() > 0 && SvgTokenPolicy.gap_kind(text, prev_end, n) == 0u8
     require_svg(tail_ok, "missing or malformed SVG data")?
     values
 }
