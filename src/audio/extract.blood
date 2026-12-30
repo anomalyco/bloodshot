@@ -1,10 +1,11 @@
-/// Pure-Blood WAV header inspection (RIFF and RF64) and level-preserving 16-bit PCM WAV
+/// Bounded-memory direct WAV extraction planning and level-preserving 16-bit PCM WAV slice
 /// extraction (range slicing, mono/stereo channel mixing, and polyphase sinc resampling).
 ///
 /// All items stay `priv` inside `namespace bloodshot` so `unwired_export` remains unchanged.
 namespace bloodshot
 
-/// Minimum and maximum explicit `--rate` values (Hz) accepted by `bloodshot audio`.
+/// Minimum and maximum explicit `--rate` values (Hz) accepted by `bloodshot audio`, and the
+/// source sample-rate range handled on the pure-Blood direct WAV path.
 /// Matches the macOS WAV reader (`src/mac/avwriter_wav_mac.m`) and `docs/editing.md`.
 priv const AUDIO_EXTRACT_MIN_RATE: u32 = 8_000u32
 priv const AUDIO_EXTRACT_MAX_RATE: u32 = 192_000u32
@@ -12,28 +13,15 @@ priv const AUDIO_EXTRACT_MAX_RATE: u32 = 192_000u32
 /// Maximum explicit `--channels` value accepted by `bloodshot audio`.
 priv const AUDIO_EXTRACT_MAX_CHANNELS: u16 = 8u16
 
-/// Upper bound on input WAV size decoded directly in memory on the pure-Blood fast path.
-/// Larger WAVs, RF64 files, compressed WAVs, and >2-channel conversions stream through FFmpeg.
-priv const AUDIO_EXTRACT_DIRECT_WAV_MAX_BYTES: u64 = 268_435_456u64
+/// Total peak-memory budget (bytes) for the pure-Blood direct WAV path, covering the selected
+/// raw input slice, optional decoded stereo `f32` slice, resampler filter bank, intermediate
+/// `i16` PCM buffer, and encoded RIFF/WAVE output bytes combined. Extractions exceeding this
+/// budget (or the 4 GiB RIFF payload limit) fall back to FFmpeg with `-rf64 auto` before
+/// allocating.
+priv const AUDIO_EXTRACT_DIRECT_MAX_MEM_BYTES: u64 = 268_435_456u64
 
-priv const WAV_TAG_PCM: u16 = 1u16
-priv const WAV_TAG_IEEE_FLOAT: u16 = 3u16
-priv const WAV_TAG_EXTENSIBLE: u16 = 0xFFFEu16
-priv const WAV_RF64_SENTINEL: u64 = 0xFFFF_FFFFu64
-
-/// Parsed metadata from a RIFF/WAVE or RF64/WAVE header prefix.
-@derive(Copy, Eq, Show)
-priv struct WavHeader {
-    priv format_tag: u16
-    priv channels: u16
-    priv bits_per_sample: u16
-    priv block_align: u16
-    priv sample_rate: u32
-    priv is_rf64: bool
-    priv data_offset: u64
-    priv data_bytes: u64
-    priv frames: u64
-}
+/// Conservative upper bound for `audio.PolyphaseResampler` weights (`257 * 1536 * 4 = 1,579,008` B).
+priv const AUDIO_EXTRACT_RESAMPLER_MAX_BYTES: u64 = 2_097_152u64
 
 /// Requested extraction range, sample rate, and channel count (`.None` keeps source).
 @derive(Copy, Eq, Show)
@@ -42,9 +30,32 @@ priv struct AudioExtractSpec {
     priv to_ns: Option<u64> = .None
     priv sample_rate: Option<u32> = .None
     priv channels: Option<u16> = .None
+    priv from_explicit: bool = false
 }
 
-/// Result of an in-memory pure-Blood WAV extraction.
+/// Preflighted, overflow-checked plan for extracting a single WAV slice in memory.
+@derive(Copy, Eq, Show)
+priv struct DirectWavPlan {
+    priv from_frame: u64
+    priv to_frame: u64
+    priv out_frames: u64
+    priv slice_offset: u64
+    priv slice_bytes: u64
+    priv total_mem_bytes: u64
+    priv dst_sr: u32
+    priv dst_ch: u16
+    priv clamped: bool
+    priv verbatim: bool
+}
+
+/// Outcome of preflighting a validated `WavHeader` for direct in-memory extraction.
+@derive(Copy, Eq, Show)
+priv enum DirectWavDecision {
+    Direct { plan: DirectWavPlan }
+    Fallback
+}
+
+/// Result of an in-memory pure-Blood WAV slice extraction.
 priv struct AudioExtractPcm {
     priv bytes: Vec<u8>
     priv sample_rate: u32
@@ -55,153 +66,16 @@ priv struct AudioExtractPcm {
     priv clamped: bool
 }
 
-priv fn has_fourcc(data: [u8], off: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
-    off + 4u64 <= data.len()
-        && data[off] == a
-        && data[off + 1u64] == b
-        && data[off + 2u64] == c
-        && data[off + 3u64] == d
-}
-
-priv fn load_u64_le_pair(data: [u8], off: u64) -> u64 {
-    let lo = std.bytes.load_u32_le(data, off).to_u64()
-    let hi = std.bytes.load_u32_le(data, off + 4u64).to_u64()
-    lo | (hi << 32)
-}
-
-/// Checks the trailing 14 bytes of a Microsoft `KSDATAFORMAT_SUBTYPE_PCM` / `IEEE_FLOAT` GUID
-/// (`xx xx 00 00 - 00 00 - 10 00 - 80 00 - 00 aa 00 38 9b 71`).
-priv fn is_ksdataformat_audio_guid(data: [u8], guid_off: u64) -> bool {
-    let tail: [u8; 14] = [
-        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8, 0x00u8, 0x80u8,
-        0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8,
-    ]
-    if guid_off + 16u64 > data.len() { return false }
-    for i in 0..14u64 {
-        if data[guid_off + 2u64 + i] != tail[i] { return false }
-    }
-    true
-}
-
-/// Returns true when `prefix` starts with a `RIFF....WAVE` or `RF64....WAVE` signature.
-priv fn looks_like_wav_prefix(prefix: [u8]) -> bool {
-    if prefix.len() < 12u64 { return false }
-    let is_riff = has_fourcc(prefix, 0u64, 'R', 'I', 'F', 'F')
-    let is_rf64 = has_fourcc(prefix, 0u64, 'R', 'F', '6', '4')
-    (is_riff || is_rf64) && has_fourcc(prefix, 8u64, 'W', 'A', 'V', 'E')
-}
-
-/// Parses a `RIFF/WAVE` or `RF64/WAVE` header from `prefix` against total `file_len`.
-/// Stops as soon as both `fmt ` and `data` chunk headers are seen so callers can inspect
-/// arbitrarily large WAV files by reading only a small leading prefix.
-priv fn parse_wav_header(prefix: [u8], file_len: u64) -> Option<WavHeader> {
-    if prefix.len() < 12u64 || file_len < 12u64 || prefix.len() > file_len {
-        return .None
-    }
-    let is_riff = has_fourcc(prefix, 0u64, 'R', 'I', 'F', 'F')
-    let is_rf64 = has_fourcc(prefix, 0u64, 'R', 'F', '6', '4')
-    if (!is_riff && !is_rf64) || !has_fourcc(prefix, 8u64, 'W', 'A', 'V', 'E') {
-        return .None
-    }
-
-    let has_ds64 = false
-    let ds64_data_bytes: u64 = 0u64
-    let has_fmt = false
-    let format_tag: u16 = 0u16
-    let channels: u16 = 0u16
-    let sample_rate: u32 = 0u32
-    let block_align: u16 = 0u16
-    let bits_per_sample: u16 = 0u16
-    let has_data = false
-    let data_offset: u64 = 0u64
-    let data_bytes: u64 = 0u64
-
-    let pos: u64 = 12u64
-    while pos + 8u64 <= prefix.len() {
-        let raw_sz = std.bytes.load_u32_le(prefix, pos + 4u64).to_u64()
-        let body = pos + 8u64
-        if is_rf64 && has_fourcc(prefix, pos, 'd', 's', '6', '4') {
-            if raw_sz < 28u64 || body + 28u64 > prefix.len() { return .None }
-            ds64_data_bytes = load_u64_le_pair(prefix, body + 8u64)
-            has_ds64 = true
-        } else if has_fourcc(prefix, pos, 'f', 'm', 't', ' ') {
-            if raw_sz < 16u64 || body + 16u64 > prefix.len() { return .None }
-            let tag = std.bytes.load_u16_le(prefix, body)
-            channels = std.bytes.load_u16_le(prefix, body + 2u64)
-            sample_rate = std.bytes.load_u32_le(prefix, body + 4u64)
-            block_align = std.bytes.load_u16_le(prefix, body + 12u64)
-            bits_per_sample = std.bytes.load_u16_le(prefix, body + 14u64)
-            if tag == WAV_TAG_EXTENSIBLE {
-                if raw_sz < 40u64 || body + 40u64 > prefix.len() { return .None }
-                if !is_ksdataformat_audio_guid(prefix, body + 24u64) { return .None }
-                format_tag = std.bytes.load_u16_le(prefix, body + 24u64)
-            } else {
-                format_tag = tag
-            }
-            has_fmt = true
-            if has_data { break }
-        } else if has_fourcc(prefix, pos, 'd', 'a', 't', 'a') {
-            let chunk_sz = if is_rf64 && raw_sz == WAV_RF64_SENTINEL {
-                if !has_ds64 { return .None }
-                ds64_data_bytes
-            } else {
-                raw_sz
-            }
-            if body > file_len || chunk_sz > file_len - body { return .None }
-            data_offset = body
-            data_bytes = chunk_sz
-            has_data = true
-            if has_fmt { break }
-        }
-        let step = raw_sz + (raw_sz & 1u64)
-        if body > prefix.len() || step > prefix.len() - body { break }
-        pos = body + step
-    }
-
-    if !has_fmt || !has_data || channels == 0u16 || sample_rate == 0u32 || block_align == 0u16 {
-        return .None
-    }
-    let is_uncompressed = format_tag == WAV_TAG_PCM || format_tag == WAV_TAG_IEEE_FLOAT
-    if is_uncompressed {
-        if bits_per_sample == 0u16 || (bits_per_sample % 8u16) != 0u16 { return .None }
-        let min_align = channels.to_u64() * (bits_per_sample / 8u16).to_u64()
-        if block_align.to_u64() < min_align { return .None }
-        if data_bytes % block_align.to_u64() != 0u64 { return .None }
-    }
-    let frames = data_bytes / block_align.to_u64()
-    .Some(WavHeader {
-        format_tag,
-        channels,
-        bits_per_sample,
-        block_align,
-        sample_rate,
-        is_rf64,
-        data_offset,
-        data_bytes,
-        frames,
-    })
-}
-
-/// Returns the FFmpeg-style codec name for a parsed uncompressed WAV header.
-priv fn wav_header_codec_name(header: WavHeader) -> str {
-    if header.format_tag == WAV_TAG_IEEE_FLOAT && header.bits_per_sample == 32u16 {
-        return "pcm_f32le"
-    }
-    if header.format_tag == WAV_TAG_PCM {
-        if header.bits_per_sample == 8u16 { return "pcm_u8" }
-        if header.bits_per_sample == 16u16 { return "pcm_s16le" }
-        if header.bits_per_sample == 24u16 { return "pcm_s24le" }
-        if header.bits_per_sample == 32u16 { return "pcm_s32le" }
-    }
-    "wav"
-}
-
-/// True when `header` and `spec` can be extracted purely in Blood without invoking FFmpeg.
-priv fn can_extract_wav_directly(header: WavHeader, file_len: u64, spec: AudioExtractSpec) -> bool {
-    if header.is_rf64 || file_len > AUDIO_EXTRACT_DIRECT_WAV_MAX_BYTES { return false }
+/// True when `header` and `spec` use a format and sample rate supported by the pure-Blood path.
+priv fn is_direct_wav_format(header: WavHeader, spec: AudioExtractSpec) -> bool {
+    if header.is_rf64 || header.partial_valid_bits { return false }
     if header.channels != 1u16 && header.channels != 2u16 { return false }
     let dst_ch = spec.channels ?? header.channels
     if dst_ch != 1u16 && dst_ch != 2u16 { return false }
+    let src_sr = header.sample_rate
+    let dst_sr = spec.sample_rate ?? src_sr
+    if src_sr < AUDIO_EXTRACT_MIN_RATE || src_sr > AUDIO_EXTRACT_MAX_RATE { return false }
+    if dst_sr < AUDIO_EXTRACT_MIN_RATE || dst_sr > AUDIO_EXTRACT_MAX_RATE { return false }
     let is_pcm = header.format_tag == WAV_TAG_PCM
         && (header.bits_per_sample == 8u16 || header.bits_per_sample == 16u16
             || header.bits_per_sample == 24u16 || header.bits_per_sample == 32u16)
@@ -219,6 +93,9 @@ priv fn resolve_audio_frame_range(
     from_ns: u64,
     to_ns: Option<u64>,
 ) -> (u64, u64, bool) fails { Error } {
+    if sample_rate == 0u32 {
+        fail err(ErrorKind.Audio, "input audio stream has invalid sample rate 0")
+    }
     if total_frames == 0u64 {
         fail err(ErrorKind.Audio, "input audio stream has 0 samples")
     }
@@ -246,6 +123,118 @@ priv fn resolve_audio_frame_range(
     (from_frame, to_frame, clamped)
 }
 
+/// Computes the exact overflow-safe peak-memory estimate for a direct slice extraction.
+priv fn estimate_direct_wav_mem_bytes(
+    slice_bytes: u64,
+    src_span: u64,
+    out_frames: u64,
+    dst_ch: u16,
+    needs_resample: bool,
+) -> Option<u64> {
+    let decode_bytes = if needs_resample {
+        let .Some(d) = checked_mul_u64(src_span, 8u64) else { return .None }
+        d
+    } else {
+        0u64
+    }
+    let resampler_bytes = if needs_resample { AUDIO_EXTRACT_RESAMPLER_MAX_BYTES } else { 0u64 }
+    let .Some(pcm_bytes) = checked_mul_u64(out_frames, dst_ch.to_u64() * 2u64) else { return .None }
+    let .Some(wav_bytes) = checked_add_u64(44u64, pcm_bytes) else { return .None }
+    let .Some(t1) = checked_add_u64(slice_bytes, decode_bytes) else { return .None }
+    let .Some(t2) = checked_add_u64(t1, resampler_bytes) else { return .None }
+    let .Some(t3) = checked_add_u64(t2, pcm_bytes) else { return .None }
+    checked_add_u64(t3, wav_bytes)
+}
+
+/// Preflights a validated `WavHeader` and `spec` before reading or allocating any PCM bytes.
+/// Returns `.Fallback` for RF64, unsupported formats/rates/channels, outputs exceeding the 4 GiB
+/// RIFF limit (so FFmpeg can write RF64), or peak memory above `AUDIO_EXTRACT_DIRECT_MAX_MEM_BYTES`.
+priv fn plan_direct_wav_extract(
+    header: WavHeader,
+    spec: AudioExtractSpec,
+) -> DirectWavDecision fails { Error } {
+    if !is_direct_wav_format(header, spec) { return .Fallback }
+    let src_sr = header.sample_rate
+    let src_ch = header.channels
+    let dst_sr = spec.sample_rate ?? src_sr
+    let dst_ch = spec.channels ?? src_ch
+    let (from_frame, to_frame, clamped) = resolve_audio_frame_range(
+        header.frames, src_sr, spec.from_ns, spec.to_ns,
+    )?
+    let src_span = to_frame - from_frame
+    let needs_resample = dst_sr != src_sr
+    let out_frames = if needs_resample {
+        audio.resampled_frames(src_span, src_sr, dst_sr)
+    } else {
+        src_span
+    }
+    if out_frames == 0u64 {
+        fail err(ErrorKind.Cli, "empty audio range: selection is shorter than one output sample at ${dst_sr} Hz")
+    }
+    let out_frame_bytes = dst_ch.to_u64() * 2u64
+    let max_riff_frames = (std.u32.MAX_U64 - 37u64) / out_frame_bytes
+    if out_frames > max_riff_frames || dst_sr.to_u64() > std.u32.MAX_U64 / out_frame_bytes {
+        return .Fallback
+    }
+    let stride = header.block_align.to_u64()
+    let .Some(rel_off) = checked_mul_u64(from_frame, stride) else { return .Fallback }
+    let .Some(slice_bytes) = checked_mul_u64(src_span, stride) else { return .Fallback }
+    let .Some(slice_offset) = checked_add_u64(header.data_offset, rel_off) else { return .Fallback }
+    if rel_off > header.data_bytes || slice_bytes > header.data_bytes - rel_off {
+        fail err(ErrorKind.Audio, "WAV slice exceeds data chunk bounds")
+    }
+    let .Some(total_mem_bytes) = estimate_direct_wav_mem_bytes(
+        slice_bytes, src_span, out_frames, dst_ch, needs_resample,
+    ) else {
+        return .Fallback
+    }
+    if total_mem_bytes > AUDIO_EXTRACT_DIRECT_MAX_MEM_BYTES {
+        return .Fallback
+    }
+    let verbatim = header.format_tag == WAV_TAG_PCM
+        && header.bits_per_sample == 16u16
+        && !needs_resample
+        && (dst_ch == src_ch || (src_ch == 1u16 && dst_ch == 2u16))
+    DirectWavDecision.Direct {
+        plan: DirectWavPlan {
+            from_frame,
+            to_frame,
+            out_frames,
+            slice_offset,
+            slice_bytes,
+            total_mem_bytes,
+            dst_sr,
+            dst_ch,
+            clamped,
+            verbatim,
+        }
+    }
+}
+
+/// Decodes one uncompressed WAV sample at `off` into normalized `f64`, rejecting non-finite floats.
+priv fn decode_wav_sample_f64(data: [u8], off: u64, format_tag: u16, bits: u16) -> f64 fails { Error } {
+    if format_tag == WAV_TAG_IEEE_FLOAT {
+        let v = std.f32.from_bits(std.bytes.load_u32_le(data, off))
+        if !std.f32.is_finite(v) {
+            fail err(ErrorKind.Audio, "input audio contains a non-finite sample")
+        }
+        return v.to_f64()
+    }
+    if bits == 8u16 {
+        return (data[off].to_i32() - 128).to_f64() / 128.0
+    }
+    if bits == 16u16 {
+        return std.bytes.load_i16_le(data, off).to_i32().to_f64() / 32768.0
+    }
+    if bits == 24u16 {
+        return std.bytes.load_i24_le(data, off).to_f64() / 8_388_608.0
+    }
+    if bits == 32u16 {
+        return std.bytes.load_i32_le(data, off).to_f64() / 2_147_483_648.0
+    }
+    fail err(ErrorKind.Audio, "unsupported WAV bit depth: $bits")
+}
+
 /// Quantizes a normalized sample in `[-1.0, 1.0]` to signed 16-bit PCM using round-to-nearest-even
 /// without dither, so exact `0.0` silence stays `0` and decoded PCM16 values round-trip identically.
 priv fn quantize_sample_i16(x: f64) -> i16 fails { Error } {
@@ -266,88 +255,88 @@ priv fn encode_pcm16_checked(samples: [i16], sample_rate: u32, channels: u16) ->
     }
 }
 
-/// Extracts `[from_ns, to_ns)` from an uncompressed mono or stereo RIFF/WAVE byte slice to a
-/// 16-bit PCM WAV with no gain change, loudness normalization, or limiting.
+/// Extracts a preflighted raw `data` slice (`slice` holds only `[plan.from_frame, plan.to_frame)`)
+/// to a 16-bit PCM RIFF/WAVE with no gain change, loudness normalization, or limiting.
 ///
-/// PCM16 slices at the source sample rate with matching channels (or mono duplicated to stereo)
-/// copy raw `i16` values verbatim. Rate changes use `audio.PolyphaseResampler`; stereo-to-mono
-/// mixes `0.5 * (L + R)` so dual-mono speech retains its exact level without clipping.
-priv fn extract_wav_pcm16(
-    data: [u8],
+/// Validates sample rates, channel counts, frame bounds, slice length, and memory budget before
+/// indexing. Decodes only the selected slice using `header` directly (never re-parsing with a
+/// separate chunk scanner). PCM16 slices at the source rate with matching channels (or mono
+/// duplicated to stereo at unity) copy raw `i16` values verbatim; stereo-to-mono mixes
+/// `0.5 * (L + R)`; rate changes use `audio.PolyphaseResampler`.
+priv fn extract_wav_slice_pcm16(
+    slice: [u8],
     header: WavHeader,
-    spec: AudioExtractSpec,
+    plan: DirectWavPlan,
 ) -> AudioExtractPcm fails { Error } {
     let src_sr = header.sample_rate
     let src_ch = header.channels
-    let dst_sr = spec.sample_rate ?? src_sr
-    let dst_ch = spec.channels ?? src_ch
-    if dst_sr == 0u32 || (dst_ch != 1u16 && dst_ch != 2u16) {
-        fail err(ErrorKind.Audio, "unsupported direct WAV output format")
+    let dst_sr = plan.dst_sr
+    let dst_ch = plan.dst_ch
+    if src_sr < AUDIO_EXTRACT_MIN_RATE || src_sr > AUDIO_EXTRACT_MAX_RATE
+        || dst_sr < AUDIO_EXTRACT_MIN_RATE || dst_sr > AUDIO_EXTRACT_MAX_RATE
+        || (src_ch != 1u16 && src_ch != 2u16)
+        || (dst_ch != 1u16 && dst_ch != 2u16) {
+        fail err(ErrorKind.Audio, "unsupported direct WAV sample rate or channel count")
     }
-    let (from_frame, to_frame, clamped) = resolve_audio_frame_range(
-        header.frames, src_sr, spec.from_ns, spec.to_ns,
-    )?
-    let src_span = to_frame - from_frame
-
-    // Bit-exact fast path for 16-bit PCM when no resampling or downmixing is needed.
-    if header.format_tag == WAV_TAG_PCM
+    if header.bits_per_sample == 0u16 || (header.bits_per_sample % 8u16) != 0u16 {
+        fail err(ErrorKind.Audio, "invalid WAV bit depth")
+    }
+    let bps = (header.bits_per_sample / 8u16).to_u64()
+    let stride = src_ch.to_u64() * bps
+    if header.block_align.to_u64() != stride {
+        fail err(ErrorKind.Audio, "invalid WAV block alignment for direct extraction")
+    }
+    if plan.to_frame <= plan.from_frame || plan.to_frame > header.frames || plan.out_frames == 0u64 {
+        fail err(ErrorKind.Audio, "invalid WAV extraction frame range")
+    }
+    let src_span = plan.to_frame - plan.from_frame
+    let .Some(expected_bytes) = checked_mul_u64(src_span, stride) else {
+        fail err(ErrorKind.Audio, "WAV slice size overflows")
+    }
+    if slice.len() != expected_bytes || plan.slice_bytes != expected_bytes {
+        fail err(ErrorKind.Audio, "WAV slice length does not match planned frame count")
+    }
+    let max_riff_frames = (std.u32.MAX_U64 - 37u64) / (dst_ch.to_u64() * 2u64)
+    if plan.out_frames > max_riff_frames || plan.total_mem_bytes > AUDIO_EXTRACT_DIRECT_MAX_MEM_BYTES {
+        fail err(ErrorKind.Audio, "direct WAV extraction exceeds memory or RIFF size budget")
+    }
+    if dst_sr == src_sr && plan.out_frames != src_span {
+        fail err(ErrorKind.Audio, "direct WAV output frame count mismatch")
+    }
+    let can_verbatim = plan.verbatim
+        && header.format_tag == WAV_TAG_PCM
         && header.bits_per_sample == 16u16
         && dst_sr == src_sr
-        && (dst_ch == src_ch || (src_ch == 1u16 && dst_ch == 2u16)) {
-        let out_count = src_span * dst_ch.to_u64()
-        let pcm: Vec<i16> = Vec.with_capacity(out_count)
-        let stride = header.block_align.to_u64()
-        let base0 = header.data_offset + from_frame * stride
+        && (dst_ch == src_ch || (src_ch == 1u16 && dst_ch == 2u16))
+
+    let pcm: Vec<i16> = Vec.with_capacity(plan.out_frames * dst_ch.to_u64())
+    if can_verbatim {
         if src_ch == 1u16 && dst_ch == 1u16 {
             for i in 0..src_span {
-                pcm.push(std.bytes.load_i16_le(data, base0 + i * 2u64))
+                pcm.push(std.bytes.load_i16_le(slice, i * 2u64))
             }
         } else if src_ch == 1u16 && dst_ch == 2u16 {
             for i in 0..src_span {
-                let s = std.bytes.load_i16_le(data, base0 + i * 2u64)
+                let s = std.bytes.load_i16_le(slice, i * 2u64)
                 pcm.push(s)
                 pcm.push(s)
             }
         } else {
             for i in 0..src_span {
-                let off = base0 + i * 4u64
-                pcm.push(std.bytes.load_i16_le(data, off))
-                pcm.push(std.bytes.load_i16_le(data, off + 2u64))
+                let off = i * 4u64
+                pcm.push(std.bytes.load_i16_le(slice, off))
+                pcm.push(std.bytes.load_i16_le(slice, off + 2u64))
             }
         }
-        let bytes = encode_pcm16_checked(pcm.view_of(), dst_sr, dst_ch)?
-        return AudioExtractPcm {
-            bytes: move bytes,
-            sample_rate: dst_sr,
-            channels: dst_ch,
-            frames: src_span,
-            from_frame,
-            to_frame,
-            clamped,
-        }
-    }
-
-    let decoded = decode_wav(data)?
-    let out_frames = if dst_sr == src_sr {
-        src_span
-    } else {
-        audio.resampled_frames(src_span, src_sr, dst_sr)
-    }
-    if out_frames == 0u64 {
-        fail err(ErrorKind.Cli, "empty audio range: selection is shorter than one output sample at ${dst_sr} Hz")
-    }
-    let max_riff_frames = (std.u32.MAX_U64 - 37u64) / (dst_ch.to_u64() * 2u64)
-    if out_frames > max_riff_frames {
-        fail err(ErrorKind.Audio, "extracted WAV exceeds 4 GiB RIFF size limit")
-    }
-
-    let src_samples = decoded.samples.view_of()
-    let pcm: Vec<i16> = Vec.with_capacity(out_frames * dst_ch.to_u64())
-    if dst_sr == src_sr {
-        for i in 0..out_frames {
-            let off = (from_frame + i) * 2u64
-            let l = src_samples[off].to_f64()
-            let r = src_samples[off + 1u64].to_f64()
+    } else if dst_sr == src_sr {
+        for i in 0..src_span {
+            let off = i * stride
+            let l = decode_wav_sample_f64(slice, off, header.format_tag, header.bits_per_sample)?
+            let r = if src_ch == 2u16 {
+                decode_wav_sample_f64(slice, off + bps, header.format_tag, header.bits_per_sample)?
+            } else {
+                l
+            }
             if dst_ch == 1u16 {
                 let m = if src_ch == 1u16 { l } else { 0.5 * (l + r) }
                 pcm.push(quantize_sample_i16(m)?)
@@ -357,9 +346,23 @@ priv fn extract_wav_pcm16(
             }
         }
     } else {
+        // Decode only the selected slice; PolyphaseResampler clamps taps to [0, src_span).
+        let decoded: Vec<f32> = Vec.with_capacity(src_span * 2u64)
+        for i in 0..src_span {
+            let off = i * stride
+            let l = decode_wav_sample_f64(slice, off, header.format_tag, header.bits_per_sample)?.to_f32()
+            let r = if src_ch == 2u16 {
+                decode_wav_sample_f64(slice, off + bps, header.format_tag, header.bits_per_sample)?.to_f32()
+            } else {
+                l
+            }
+            decoded.push(l)
+            decoded.push(r)
+        }
+        let src_samples = decoded.view_of()
         let resampler = audio.PolyphaseResampler.new(src_sr, dst_sr)
-        for i in 0..out_frames {
-            let (lf, rf) = resampler.sample_stereo(src_samples, from_frame, to_frame, i)
+        for i in 0..plan.out_frames {
+            let (lf, rf) = resampler.sample_stereo(src_samples, 0u64, src_span, i)
             let l = lf.to_f64()
             let r = rf.to_f64()
             if dst_ch == 1u16 {
@@ -377,9 +380,9 @@ priv fn extract_wav_pcm16(
         bytes: move bytes,
         sample_rate: dst_sr,
         channels: dst_ch,
-        frames: out_frames,
-        from_frame,
-        to_frame,
-        clamped,
+        frames: plan.out_frames,
+        from_frame: plan.from_frame,
+        to_frame: plan.to_frame,
+        clamped: plan.clamped,
     }
 }

@@ -1,0 +1,363 @@
+/// Strict RIFF/WAVE and RF64/WAVE chunk-table validation shared by in-memory header scanning and
+/// single-fd audio extraction. Rejects duplicate `ds64`, `fmt `, and `data` chunks, out-of-bounds
+/// chunk sizes, missing even-byte padding, and invalid uncompressed frame geometry.
+///
+/// All items stay `priv` inside `namespace bloodshot` so `unwired_export` remains unchanged.
+namespace bloodshot
+
+/// Maximum number of RIFF/RF64 chunks scanned in Blood before falling back to FFmpeg.
+priv const WAV_MAX_SCAN_CHUNKS: u64 = 1_024u64
+
+priv const WAV_TAG_PCM: u16 = 1u16
+priv const WAV_TAG_IEEE_FLOAT: u16 = 3u16
+priv const WAV_TAG_EXTENSIBLE: u16 = 0xFFFEu16
+priv const WAV_RF64_SENTINEL: u64 = 0xFFFF_FFFFu64
+priv const WAV_MIN_RIFF_END: u64 = 44u64
+
+/// Parsed, validated metadata from a RIFF/WAVE or RF64/WAVE container.
+@derive(Copy, Eq, Show)
+priv struct WavHeader {
+    priv data_offset: u64
+    priv data_bytes: u64
+    priv frames: u64
+    priv sample_rate: u32
+    priv format_tag: u16
+    priv channels: u16
+    priv bits_per_sample: u16
+    priv block_align: u16
+    priv is_rf64: bool
+    priv partial_valid_bits: bool
+}
+
+
+/// Outcome of scanning a file's RIFF/RF64 header and chunk table.
+priv enum WavScan {
+    NotWav
+    Fallback
+    Ok { header: WavHeader }
+    Invalid { reason: str }
+}
+
+/// Shared chunk-walking state for both in-memory slices and single-fd WAV scanning.
+priv struct WavChunkState {
+    priv file_len: u64
+    priv riff_end: u64
+    priv ds64_data_bytes: u64
+    priv data_offset: u64
+    priv data_bytes: u64
+    priv pos: u64
+    priv sample_rate: u32
+    priv format_tag: u16
+    priv channels: u16
+    priv bits_per_sample: u16
+    priv block_align: u16
+    priv is_rf64: bool
+    priv riff_end_pending: bool
+    priv has_ds64: bool
+    priv has_fmt: bool
+    priv has_data: bool
+    priv partial_valid_bits: bool
+}
+
+priv enum WavScanInit {
+    NotWav
+    Ready { state: WavChunkState }
+    Invalid { reason: str }
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if b > std.u64.MAX - a { .None } else { .Some(a + b) }
+}
+
+priv fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 || b == 0u64 { return .Some(0u64) }
+    if a > std.u64.MAX / b { .None } else { .Some(a * b) }
+}
+
+priv fn has_fourcc(data: [u8], off: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    off <= data.len()
+        && data.len() - off >= 4u64
+        && data[off] == a
+        && data[off + 1u64] == b
+        && data[off + 2u64] == c
+        && data[off + 3u64] == d
+}
+
+priv fn load_u64_le_pair(data: [u8], off: u64) -> u64 {
+    let lo = std.bytes.load_u32_le(data, off).to_u64()
+    let hi = std.bytes.load_u32_le(data, off + 4u64).to_u64()
+    lo | (hi << 32)
+}
+
+/// Checks the trailing 14 bytes of a Microsoft `KSDATAFORMAT_SUBTYPE_PCM` / `IEEE_FLOAT` GUID
+/// (`xx xx 00 00 - 00 00 - 10 00 - 80 00 - 00 aa 00 38 9b 71`).
+priv fn is_ksdataformat_audio_guid(data: [u8], guid_off: u64) -> bool {
+    let tail: [u8; 14] = [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8, 0x00u8, 0x80u8,
+        0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8,
+    ]
+    if guid_off > data.len() || data.len() - guid_off < 16u64 { return false }
+    for i in 0..14u64 {
+        if data[guid_off + 2u64 + i] != tail[i] { return false }
+    }
+    true
+}
+
+/// Returns true when `prefix` starts with a `RIFF....WAVE` or `RF64....WAVE` signature.
+priv fn looks_like_wav_prefix(prefix: [u8]) -> bool {
+    if prefix.len() < 12u64 { return false }
+    let is_riff = has_fourcc(prefix, 0u64, 'R', 'I', 'F', 'F')
+    let is_rf64 = has_fourcc(prefix, 0u64, 'R', 'F', '6', '4')
+    (is_riff || is_rf64) && has_fourcc(prefix, 8u64, 'W', 'A', 'V', 'E')
+}
+
+/// Initializes a strict RIFF/WAVE or RF64/WAVE chunk scan from the leading 12 bytes.
+priv fn init_wav_scan(head12: [u8], file_len: u64) -> WavScanInit {
+    if !looks_like_wav_prefix(head12) { return .NotWav }
+    if file_len < WAV_MIN_RIFF_END {
+        return WavScanInit.Invalid { reason: "truncated RIFF/WAVE container" }
+    }
+    let is_rf64 = has_fourcc(head12, 0u64, 'R', 'F', '6', '4')
+    let raw_riff_sz = std.bytes.load_u32_le(head12, 4u64).to_u64()
+    let riff_end_pending = is_rf64 && raw_riff_sz == WAV_RF64_SENTINEL
+    let riff_end: u64 = if riff_end_pending {
+        file_len
+    } else {
+        let end = 8u64 + raw_riff_sz
+        if end < WAV_MIN_RIFF_END || end > file_len {
+            return WavScanInit.Invalid { reason: "invalid RIFF/WAVE size" }
+        }
+        end
+    }
+    WavScanInit.Ready {
+        state: WavChunkState {
+            file_len,
+            riff_end,
+            ds64_data_bytes: 0u64,
+            data_offset: 0u64,
+            data_bytes: 0u64,
+            pos: 12u64,
+            sample_rate: 0u32,
+            format_tag: 0u16,
+            channels: 0u16,
+            bits_per_sample: 0u16,
+            block_align: 0u16,
+            is_rf64,
+            riff_end_pending,
+            has_ds64: false,
+            has_fmt: false,
+            has_data: false,
+            partial_valid_bits: false,
+        }
+    }
+}
+
+/// Returns how many leading payload bytes `step_wav_chunk` needs for an 8-byte chunk header.
+priv fn wav_chunk_payload_need(is_rf64: bool, hdr8: [u8]) -> u64 {
+    if hdr8.len() < 8u64 { return 0u64 }
+    let raw_sz = std.bytes.load_u32_le(hdr8, 4u64).to_u64()
+    if is_rf64 && has_fourcc(hdr8, 0u64, 'd', 's', '6', '4') {
+        return std.num.min<u64>(raw_sz, 28u64)
+    }
+    if has_fourcc(hdr8, 0u64, 'f', 'm', 't', ' ') {
+        return std.num.min<u64>(raw_sz, 40u64)
+    }
+    0u64
+}
+
+/// Validates and advances past one RIFF/RF64 chunk. Rejects duplicate `ds64`, `fmt `, and `data`
+/// chunks, out-of-bounds chunk sizes, and missing even-byte padding within `riff_end`.
+priv fn step_wav_chunk(mut st: WavChunkState, hdr8: [u8], payload: [u8]) -> Result<(), str> {
+    if hdr8.len() < 8u64 || st.riff_end < st.pos || st.riff_end - st.pos < 8u64 {
+        return Result.Err("truncated WAV chunk header")
+    }
+    let raw_sz = std.bytes.load_u32_le(hdr8, 4u64).to_u64()
+    let body = st.pos + 8u64
+    let is_ds64 = st.is_rf64 && has_fourcc(hdr8, 0u64, 'd', 's', '6', '4')
+    let is_fmt = has_fourcc(hdr8, 0u64, 'f', 'm', 't', ' ')
+    let is_data = has_fourcc(hdr8, 0u64, 'd', 'a', 't', 'a')
+
+    if st.is_rf64 && st.pos == 12u64 && !is_ds64 {
+        return Result.Err("RF64 missing leading ds64 chunk")
+    }
+
+    if is_ds64 {
+        if st.has_ds64 { return Result.Err("WAV contains duplicate ds64 chunk") }
+        if st.pos != 12u64 { return Result.Err("RF64 ds64 chunk must appear first") }
+        if raw_sz < 28u64 || raw_sz > st.file_len - body || payload.len() < 28u64 {
+            return Result.Err("truncated RF64 ds64 chunk")
+        }
+        let ds64_riff_sz = load_u64_le_pair(payload, 0u64)
+        st.ds64_data_bytes = load_u64_le_pair(payload, 8u64)
+        if st.riff_end_pending {
+            let .Some(end) = checked_add_u64(8u64, ds64_riff_sz) else {
+                return Result.Err("RF64 size overflows")
+            }
+            if end < WAV_MIN_RIFF_END || end > st.file_len {
+                return Result.Err("invalid RF64/WAVE size")
+            }
+            st.riff_end = end
+            st.riff_end_pending = false
+        }
+        st.has_ds64 = true
+    }
+
+    if body > st.riff_end { return Result.Err("truncated WAV chunk") }
+    let avail = st.riff_end - body
+    let chunk_sz = if is_data && st.is_rf64 && raw_sz == WAV_RF64_SENTINEL {
+        if !st.has_ds64 { return Result.Err("RF64 data chunk missing ds64 size") }
+        st.ds64_data_bytes
+    } else {
+        raw_sz
+    }
+    if chunk_sz > avail { return Result.Err("truncated WAV chunk") }
+    let .Some(step) = checked_add_u64(chunk_sz, chunk_sz & 1u64) else {
+        return Result.Err("WAV chunk size overflows")
+    }
+    if step > avail { return Result.Err("truncated WAV chunk padding") }
+
+    if is_fmt {
+        if st.has_fmt { return Result.Err("WAV contains duplicate fmt chunk") }
+        if chunk_sz < 16u64 || payload.len() < 16u64 {
+            return Result.Err("truncated WAV fmt chunk")
+        }
+        let tag = std.bytes.load_u16_le(payload, 0u64)
+        st.channels = std.bytes.load_u16_le(payload, 2u64)
+        st.sample_rate = std.bytes.load_u32_le(payload, 4u64)
+        st.block_align = std.bytes.load_u16_le(payload, 12u64)
+        st.bits_per_sample = std.bytes.load_u16_le(payload, 14u64)
+        if tag == WAV_TAG_EXTENSIBLE {
+            if chunk_sz < 40u64 || payload.len() < 40u64 {
+                return Result.Err("truncated WAV extensible fmt chunk")
+            }
+            let cb_size = std.bytes.load_u16_le(payload, 16u64)
+            if cb_size < 22u16 {
+                return Result.Err("invalid WAV extensible fmt cbSize")
+            }
+            let valid_bits = std.bytes.load_u16_le(payload, 18u64)
+            if valid_bits > st.bits_per_sample {
+                return Result.Err("invalid WAV extensible validBitsPerSample")
+            }
+            st.partial_valid_bits = valid_bits != 0u16 && valid_bits != st.bits_per_sample
+            if is_ksdataformat_audio_guid(payload, 24u64) {
+                st.format_tag = std.bytes.load_u16_le(payload, 24u64)
+            } else {
+                // Non-PCM/float extensible subformat: keep tag so direct path falls back to FFmpeg.
+                st.format_tag = WAV_TAG_EXTENSIBLE
+            }
+        } else {
+            st.format_tag = tag
+            st.partial_valid_bits = false
+        }
+        st.has_fmt = true
+    } else if is_data {
+        if st.has_data { return Result.Err("WAV contains duplicate data chunk") }
+        st.data_offset = body
+        st.data_bytes = chunk_sz
+        st.has_data = true
+    }
+
+    st.pos = body + step
+    Result.Ok(())
+}
+
+/// Finalizes a completed chunk scan into a validated `WavHeader`.
+priv fn finish_wav_scan(st: WavChunkState) -> Result<WavHeader, str> {
+    if st.riff_end_pending { return Result.Err("RF64 missing ds64 chunk") }
+    if st.pos != st.riff_end { return Result.Err("incomplete WAV chunk table") }
+    if !st.has_fmt || !st.has_data { return Result.Err("WAV missing fmt or data chunk") }
+    if st.channels == 0u16 || st.sample_rate == 0u32 || st.block_align == 0u16 {
+        return Result.Err("WAV has zero channels, sample rate, or block alignment")
+    }
+    let is_uncompressed = st.format_tag == WAV_TAG_PCM || st.format_tag == WAV_TAG_IEEE_FLOAT
+    if is_uncompressed {
+        if st.bits_per_sample == 0u16 || (st.bits_per_sample % 8u16) != 0u16 {
+            return Result.Err("WAV has invalid bits per sample")
+        }
+        let min_align = st.channels.to_u64() * (st.bits_per_sample / 8u16).to_u64()
+        if st.block_align.to_u64() < min_align {
+            return Result.Err("WAV block alignment is smaller than one frame")
+        }
+        if st.data_bytes % st.block_align.to_u64() != 0u64 {
+            return Result.Err("WAV data chunk ends with an incomplete frame")
+        }
+    }
+    Result.Ok(WavHeader {
+        data_offset: st.data_offset,
+        data_bytes: st.data_bytes,
+        frames: st.data_bytes / st.block_align.to_u64(),
+        sample_rate: st.sample_rate,
+        format_tag: st.format_tag,
+        channels: st.channels,
+        bits_per_sample: st.bits_per_sample,
+        block_align: st.block_align,
+        is_rf64: st.is_rf64,
+        partial_valid_bits: st.partial_valid_bits,
+    })
+}
+
+/// Strictly scans a `RIFF/WAVE` or `RF64/WAVE` header from `prefix` against total `file_len`.
+/// Walks every chunk header through `riff_end` (skipping chunk bodies that do not need to be
+/// resident in `prefix`, such as a trailing `data` payload). Returns `WavScan.Fallback` if
+/// another chunk header lies beyond `prefix` or the chunk count exceeds `WAV_MAX_SCAN_CHUNKS`.
+priv fn scan_wav_header_bytes(prefix: [u8], file_len: u64) -> WavScan {
+    if prefix.len() > file_len {
+        return WavScan.Invalid { reason: "prefix exceeds file length" }
+    }
+    let st = match init_wav_scan(prefix, file_len) {
+        .NotWav => return .NotWav
+        .Invalid { reason } => return WavScan.Invalid { reason }
+        .Ready { state } => state
+    }
+    let chunks: u64 = 0u64
+    while st.pos < st.riff_end {
+        if chunks >= WAV_MAX_SCAN_CHUNKS { return .Fallback }
+        if st.riff_end - st.pos < 8u64 {
+            return WavScan.Invalid { reason: "truncated WAV chunk header" }
+        }
+        if st.pos > prefix.len() || prefix.len() - st.pos < 8u64 {
+            return .Fallback
+        }
+        let hdr8 = prefix[st.pos..(st.pos + 8u64)]
+        let need = wav_chunk_payload_need(st.is_rf64, hdr8)
+        let body = st.pos + 8u64
+        if need > 0u64 && (body > prefix.len() || prefix.len() - body < need) {
+            if body <= st.riff_end && st.riff_end - body < need {
+                return WavScan.Invalid { reason: "truncated WAV chunk" }
+            }
+            return .Fallback
+        }
+        let payload = if need > 0u64 { prefix[body..(body + need)] } else { prefix[0..0] }
+        match step_wav_chunk(mut st, hdr8, payload) {
+            Result.Ok(_) => {}
+            Result.Err(reason) => return WavScan.Invalid { reason }
+        }
+        chunks += 1u64
+    }
+    match finish_wav_scan(st) {
+        Result.Ok(header) => WavScan.Ok { header }
+        Result.Err(reason) => WavScan.Invalid { reason }
+    }
+}
+
+/// Convenience wrapper returning `.Some(header)` only when `scan_wav_header_bytes` succeeds.
+priv fn parse_wav_header(prefix: [u8], file_len: u64) -> Option<WavHeader> {
+    match scan_wav_header_bytes(prefix, file_len) {
+        .Ok { header } => .Some(header)
+        _ => .None
+    }
+}
+
+/// Returns the FFmpeg-style codec name for a parsed uncompressed WAV header.
+priv fn wav_header_codec_name(header: WavHeader) -> str {
+    if header.format_tag == WAV_TAG_IEEE_FLOAT && header.bits_per_sample == 32u16 {
+        return "pcm_f32le"
+    }
+    if header.format_tag == WAV_TAG_PCM {
+        if header.bits_per_sample == 8u16 { return "pcm_u8" }
+        if header.bits_per_sample == 16u16 { return "pcm_s16le" }
+        if header.bits_per_sample == 24u16 { return "pcm_s24le" }
+        if header.bits_per_sample == 32u16 { return "pcm_s32le" }
+    }
+    "wav"
+}

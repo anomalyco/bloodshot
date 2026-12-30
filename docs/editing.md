@@ -86,30 +86,59 @@ without creating a project or changing its level (also available in the standalo
 ./scripts/bloodshot audio talk.mp4 --from 60s --to 120s --rate 16000 --mono --out talk.wav
 ```
 
-- **Range:** `--from` (inclusive, default `0s`) and `--to` (exclusive, default EOF,
-  clamped to EOF with `"clamped": true`) or `--duration` (mutually exclusive with
-  `--to`). Times require an explicit unit or clock format: `0`, `60s`, `1.5s`,
-  `1500ms`, `MM:SS[.frac]`, or `HH:MM:SS[.frac]`. Empty or past-EOF ranges fail
-  with exit code `2` without writing an output file.
+- **Range and clamping:** `--from` (inclusive, default `0s`) and `--to` (exclusive,
+  default EOF) or `--duration` (mutually exclusive with `--to`) are interpreted on
+  the zero-based container timeline (relative to `format.start_time`). Times
+  require an explicit unit or clock format: `0`, `60s`, `1.5s`, `1500ms`,
+  `MM:SS[.frac]`, or `HH:MM:SS[.frac]`. Extraction returns the intersection with
+  the actual audio stream without inserting synthetic silence:
+  - **Delayed stream starts:** `source.start_s` reports `max(0, stream.start_time - format.start_time)`.
+    When `--from` is omitted, extraction begins at `source.start_s` without setting
+    `clamped`. An explicit `--from` earlier than `source.start_s` is clamped forward
+    to `source.start_s` and sets `"clamped": true`.
+  - **End clamping:** on the direct WAV path, `clamped` is `true` when the rounded
+    `--to` frame exceeds the exact source frame count. On the FFmpeg path, `clamped`
+    is derived from the actual decoded output frame count (not potentially
+    approximate container duration headers), comparing against the requested
+    `[max(from, source.start_s), to)` span with a rounding tolerance of
+    `max(2, ceil(dst_rate / src_rate) + 1)` output frames.
+  - **Empty and tiny ranges:** selections that end at or before `source.start_s`,
+    start at or past EOF, are shorter than one source or output sample, or decode
+    to 0 samples fail with exit code `2` without writing an output file.
 - **Rate and channels:** `--rate` accepts `8000..192000` Hz (default: source rate).
   Pass `--channels 1..8`, `--mono`, or `--stereo` (default: source channel count).
-  No loudness normalization, gain, or limiter is applied (`"gain_db": 0`).
+  No loudness normalization, gain, or limiter is applied (`"gain_db": 0`). Both
+  paths duplicate mono to stereo at unity (`L = R = M`, via explicit
+  `pan=stereo|c0=c0|c1=c0` on FFmpeg rather than its `-3 dB` default) and downmix
+  stereo to mono as `0.5 * (L + R)` (explicit `pan=mono|c0=0.5*c0+0.5*c1` on
+  FFmpeg).
 - **JSON output:** prints one JSON object to stdout (and accepts `--json`) with
   `status`, `input`, `out`, `format` (`"pcm_s16le"`), `bits_per_sample` (`16`),
   `sample_rate`, `channels`, `samples` (frames per channel), `total_samples`
   (`samples * channels`), `from_s`, `to_s`, `duration_s`, `range_s`, `clamped`,
-  `gain_db`, and `source` (`codec`, `sample_rate`, `channels`, `duration_s`).
+  `gain_db`, and `source` (`codec`, `sample_rate`, `channels`, `start_s`,
+  `duration_s`). For non-WAV containers, `source.duration_s` is the
+  container-reported value (which may be approximate), while `samples`,
+  `duration_s`, `from_s`, `to_s`, and `clamped` reflect the actual decoded output.
 - **Safe output:** `-o`/`--out` must end in `.wav`. Output is staged in a private
   sibling directory and published atomically under the parent directory lock.
   Existing files are refused unless `--replace` is passed; symlinks (including
   dangling ones), directories, non-regular files, and the input file itself
   (including hard links) are always refused.
-- **Decoding:** uncompressed mono/stereo RIFF/WAVE inputs up to 256 MiB targeting
-  mono or stereo run directly in Blood (copying same-rate 16-bit PCM verbatim,
-  mixing stereo to mono as `0.5 * (L + R)`, and resampling with
-  `audio.PolyphaseResampler`). Movies, compressed audio, RF64, >2-channel
-  conversions, and larger WAVs stream through local `ffprobe` and `ffmpeg` with
-  `-protocol_whitelist file` and `-rf64 auto`.
+- **Decoding and metadata:** RIFF/RF64 WAV inputs are scanned strictly on a single
+  file descriptor (validating container bounds, even-byte chunk padding, sample
+  rate/alignment, and rejecting duplicate `ds64`/`fmt `/`data` chunks).
+  Uncompressed mono/stereo RIFF/WAVE inputs (`8000..192000` Hz) targeting mono or
+  stereo run directly in Blood—reading and decoding only the selected slice—when
+  the preflighted peak memory (input slice + optional stereo `f32` decode +
+  resampler + PCM16 + WAV output) fits within 256 MiB and the output fits in a
+  4 GiB RIFF container. Same-rate 16-bit PCM slices (and mono-to-stereo) copy raw
+  samples verbatim, and rate changes use `audio.PolyphaseResampler`. Movies,
+  compressed audio, RF64, >2-channel conversions, out-of-range source rates, and
+  extractions exceeding the memory or 4 GiB RIFF limit stream through local
+  `ffprobe` and `ffmpeg` with `-protocol_whitelist file`, `-map_metadata -1`,
+  `-map_chapters -1`, and `-rf64 auto` (stripping input metadata so oversized tags
+  cannot bloat the output WAV header).
 
 ## Edit a take without rebuilding
 

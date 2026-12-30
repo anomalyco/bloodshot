@@ -1,0 +1,477 @@
+/// Regression tests for `bloodshot audio` edge cases: direct-path memory budget and RF64 fallback,
+/// strict RIFF/RF64 validation and duplicate chunks, slice-only decoding, mono->stereo unity and
+/// asymmetric stereo->mono parity, delayed stream starts, actual-vs-reported duration clamping,
+/// oversized metadata stripping, and tiny/sub-sample ranges.
+namespace bloodshot
+
+priv fn push_wav_fmt_pcm(mut out: Vec<u8>, channels: u16, sr: u32, bits: u16) {
+    let align = channels * (bits / 8u16)
+    out.push('f'); out.push('m'); out.push('t'); out.push(' ')
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(channels)
+    out.push_u32_le(sr)
+    out.push_u32_le(sr * align.to_u32())
+    out.push_u16_le(align)
+    out.push_u16_le(bits)
+}
+
+priv fn patch_riff_size(mut out: Vec<u8>, size: u32) {
+    out[4] = (size & 0xFFu32).to_u8()
+    out[5] = ((size >> 8) & 0xFFu32).to_u8()
+    out[6] = ((size >> 16) & 0xFFu32).to_u8()
+    out[7] = ((size >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn start_riff_wave() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push('R'); out.push('I'); out.push('F'); out.push('F')
+    out.push_u32_le(0u32)
+    out.push('W'); out.push('A'); out.push('V'); out.push('E')
+    out
+}
+
+priv fn wav_scan_invalid_contains(data: [u8], file_len: u64, needle: str) -> bool {
+    match scan_wav_header_bytes(data, file_len) {
+        .Invalid { reason } => reason.contains(needle)
+        _ => false
+    }
+}
+
+priv fn synthetic_wav_header(sr: u32, ch: u16, bits: u16, frames: u64) -> WavHeader {
+    let align = ch * (bits / 8u16)
+    WavHeader {
+        data_offset: 44u64,
+        data_bytes: frames * align.to_u64(),
+        frames,
+        sample_rate: sr,
+        format_tag: 1u16,
+        channels: ch,
+        bits_per_sample: bits,
+        block_align: align,
+        is_rf64: false,
+        partial_valid_bits: false,
+    }
+}
+
+test "audio_extract.edge: direct memory budget preflight and RF64 fallback before allocation" {
+    // 40 MiB 8-bit mono 8 kHz resampled to 16 kHz mono: decode buffer alone is 320 MiB > 256 MiB.
+    let u8_40m = synthetic_wav_header(8000u32, 1u16, 8u16, 40u64 * 1024u64 * 1024u64)
+    assert plan_direct_wav_extract(u8_40m, AudioExtractSpec { sample_rate: .Some(16000u32) })? is .Fallback
+
+    // 100 MiB 8-bit mono 8 kHz upsampled to 192 kHz stereo exceeds 4 GiB RIFF limit -> Fallback (not error).
+    let u8_100m = synthetic_wav_header(8000u32, 1u16, 8u16, 100u64 * 1024u64 * 1024u64)
+    let huge_up = AudioExtractSpec { sample_rate: .Some(192000u32), channels: .Some(2u16) }
+    assert plan_direct_wav_extract(u8_100m, huge_up)? is .Fallback
+
+    // 100 MiB PCM16 stereo same-rate: slice(100) + pcm(100) + wav(100) = 300 MiB > 256 MiB -> Fallback.
+    let s16_100m = synthetic_wav_header(48000u32, 2u16, 16u16, 25u64 * 1024u64 * 1024u64)
+    assert plan_direct_wav_extract(s16_100m, AudioExtractSpec {})? is .Fallback
+
+    // 1-second slice of a 500 MiB PCM16 stereo WAV stays Direct and reads only 192,000 bytes.
+    let s16_500m = synthetic_wav_header(48000u32, 2u16, 16u16, 125u64 * 1024u64 * 1024u64)
+    let one_sec = AudioExtractSpec { from_ns: 10u64 * NS_PER_S, to_ns: .Some(11u64 * NS_PER_S), from_explicit: true }
+    let .Direct { plan } = plan_direct_wav_extract(s16_500m, one_sec)? else { assert false; return }
+    assert plan.from_frame == 480_000u64 && plan.to_frame == 528_000u64
+    assert plan.slice_offset == 44u64 + 480_000u64 * 4u64
+    assert plan.slice_bytes == 48_000u64 * 4u64
+    assert plan.total_mem_bytes <= AUDIO_EXTRACT_DIRECT_MAX_MEM_BYTES
+    assert plan.verbatim
+
+    // Out-of-range source rates, partial valid bits, and >2 channels fall back to FFmpeg.
+    assert plan_direct_wav_extract(synthetic_wav_header(4000u32, 1u16, 16u16, 100u64), AudioExtractSpec {})? is .Fallback
+    assert plan_direct_wav_extract(synthetic_wav_header(384000u32, 1u16, 16u16, 100u64), AudioExtractSpec {})? is .Fallback
+    assert plan_direct_wav_extract(synthetic_wav_header(48000u32, 4u16, 16u16, 100u64), AudioExtractSpec {})? is .Fallback
+    let partial = WavHeader { partial_valid_bits: true, ..synthetic_wav_header(48000u32, 1u16, 24u16, 100u64) }
+    assert plan_direct_wav_extract(partial, AudioExtractSpec {})? is .Fallback
+
+    // Overflow-safe budget estimator returns .None on u64 overflow.
+    assert estimate_direct_wav_mem_bytes(std.u64.MAX, 1u64, 1u64, 1u16, false).is_none()
+    assert estimate_direct_wav_mem_bytes(0u64, std.u64.MAX, 1u64, 1u16, true).is_none()
+
+    // extract_wav_slice_pcm16 rejects mismatched slice length, bad rate, and over-budget plan.
+    let small_hdr = synthetic_wav_header(16000u32, 1u16, 16u16, 4u64)
+    let .Direct { plan: small_plan } = plan_direct_wav_extract(small_hdr, AudioExtractSpec {})? else {
+        assert false; return
+    }
+    assert (try extract_wav_slice_pcm16([0u8, 0u8], small_hdr, small_plan)) is .Err(_)
+    let bad_rate_hdr = WavHeader { sample_rate: 0u32, ..small_hdr }
+    assert (try extract_wav_slice_pcm16([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], bad_rate_hdr, small_plan)) is .Err(_)
+    let over_plan = DirectWavPlan { total_mem_bytes: AUDIO_EXTRACT_DIRECT_MAX_MEM_BYTES + 1u64, ..small_plan }
+    assert (try extract_wav_slice_pcm16([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], small_hdr, over_plan)) is .Err(_)
+}
+
+test "audio_extract.edge: strict RIFF/RF64 validation rejects duplicate and malformed chunks" {
+    // Duplicate fmt chunk before data.
+    let dup_fmt = start_riff_wave()
+    push_wav_fmt_pcm(mut dup_fmt, 1u16, 16000u32, 16u16)
+    push_wav_fmt_pcm(mut dup_fmt, 1u16, 48000u32, 16u16)
+    dup_fmt.push('d'); dup_fmt.push('a'); dup_fmt.push('t'); dup_fmt.push('a')
+    dup_fmt.push_u32_le(4u32)
+    dup_fmt.push_u32_le(0u32)
+    patch_riff_size(mut dup_fmt, (dup_fmt.len() - 8u64).to_u32())
+    assert wav_scan_invalid_contains(dup_fmt.view_of(), dup_fmt.len(), "duplicate fmt")
+
+    // Duplicate data chunk (second shorter data chunk after first, which used to confuse decode_wav).
+    let dup_data = start_riff_wave()
+    push_wav_fmt_pcm(mut dup_data, 1u16, 16000u32, 16u16)
+    dup_data.push('d'); dup_data.push('a'); dup_data.push('t'); dup_data.push('a')
+    dup_data.push_u32_le(8u32)
+    dup_data.push_u32_le(0u32); dup_data.push_u32_le(0u32)
+    dup_data.push('d'); dup_data.push('a'); dup_data.push('t'); dup_data.push('a')
+    dup_data.push_u32_le(2u32)
+    dup_data.push_u16_le(0u16)
+    patch_riff_size(mut dup_data, (dup_data.len() - 8u64).to_u32())
+    assert wav_scan_invalid_contains(dup_data.view_of(), dup_data.len(), "duplicate data")
+
+    // Duplicate fmt chunk appearing AFTER data.
+    let dup_fmt_after = start_riff_wave()
+    push_wav_fmt_pcm(mut dup_fmt_after, 1u16, 16000u32, 16u16)
+    dup_fmt_after.push('d'); dup_fmt_after.push('a'); dup_fmt_after.push('t'); dup_fmt_after.push('a')
+    dup_fmt_after.push_u32_le(4u32); dup_fmt_after.push_u32_le(0u32)
+    push_wav_fmt_pcm(mut dup_fmt_after, 2u16, 8000u32, 16u16)
+    patch_riff_size(mut dup_fmt_after, (dup_fmt_after.len() - 8u64).to_u32())
+    assert wav_scan_invalid_contains(dup_fmt_after.view_of(), dup_fmt_after.len(), "duplicate fmt")
+
+    // Odd-sized JUNK chunk: missing pad byte rejected; with pad byte accepted.
+    let odd_ok = start_riff_wave()
+    push_wav_fmt_pcm(mut odd_ok, 1u16, 16000u32, 16u16)
+    odd_ok.push('d'); odd_ok.push('a'); odd_ok.push('t'); odd_ok.push('a')
+    odd_ok.push_u32_le(2u32); odd_ok.push_u16_le(123u16)
+    odd_ok.push('J'); odd_ok.push('U'); odd_ok.push('N'); odd_ok.push('K')
+    odd_ok.push_u32_le(3u32)
+    odd_ok.push(1u8); odd_ok.push(2u8); odd_ok.push(3u8)
+    let odd_bad = odd_ok.clone()
+    patch_riff_size(mut odd_bad, (odd_bad.len() - 8u64).to_u32())
+    assert wav_scan_invalid_contains(odd_bad.view_of(), odd_bad.len(), "padding")
+    odd_ok.push(0u8) // required even-byte pad
+    patch_riff_size(mut odd_ok, (odd_ok.len() - 8u64).to_u32())
+    assert parse_wav_header(odd_ok.view_of(), odd_ok.len()).is_some()
+
+    // RIFF size larger than file, too small, and data chunk exceeding RIFF size.
+    let bad_sz = odd_ok.clone()
+    patch_riff_size(mut bad_sz, (bad_sz.len() - 7u64).to_u32())
+    assert wav_scan_invalid_contains(bad_sz.view_of(), bad_sz.len(), "RIFF/WAVE size")
+    patch_riff_size(mut bad_sz, 20u32)
+    assert wav_scan_invalid_contains(bad_sz.view_of(), bad_sz.len(), "RIFF/WAVE size")
+    // Shrink riff_end into the middle of the trailing JUNK header (4 bytes left < 8).
+    patch_riff_size(mut bad_sz, (46u64 + 4u64 - 8u64).to_u32())
+    assert wav_scan_invalid_contains(bad_sz.view_of(), bad_sz.len(), "chunk header")
+
+    // Zero sample rate and incomplete trailing PCM frame.
+    let zero_sr = start_riff_wave()
+    push_wav_fmt_pcm(mut zero_sr, 1u16, 0u32, 16u16)
+    zero_sr.push('d'); zero_sr.push('a'); zero_sr.push('t'); zero_sr.push('a')
+    zero_sr.push_u32_le(2u32); zero_sr.push_u16_le(0u16)
+    patch_riff_size(mut zero_sr, (zero_sr.len() - 8u64).to_u32())
+    assert wav_scan_invalid_contains(zero_sr.view_of(), zero_sr.len(), "zero")
+
+    let half_frame = start_riff_wave()
+    push_wav_fmt_pcm(mut half_frame, 2u16, 16000u32, 16u16)
+    half_frame.push('d'); half_frame.push('a'); half_frame.push('t'); half_frame.push('a')
+    half_frame.push_u32_le(2u32); half_frame.push_u16_le(0u16)
+    patch_riff_size(mut half_frame, (half_frame.len() - 8u64).to_u32())
+    assert wav_scan_invalid_contains(half_frame.view_of(), half_frame.len(), "incomplete frame")
+
+    // RF64 missing leading ds64 chunk.
+    let rf_no_ds64: Vec<u8> = []
+    rf_no_ds64.push('R'); rf_no_ds64.push('F'); rf_no_ds64.push('6'); rf_no_ds64.push('4')
+    rf_no_ds64.push_u32_le(0xFFFF_FFFFu32)
+    rf_no_ds64.push('W'); rf_no_ds64.push('A'); rf_no_ds64.push('V'); rf_no_ds64.push('E')
+    push_wav_fmt_pcm(mut rf_no_ds64, 1u16, 16000u32, 16u16)
+    rf_no_ds64.push('d'); rf_no_ds64.push('a'); rf_no_ds64.push('t'); rf_no_ds64.push('a')
+    rf_no_ds64.push_u32_le(4u32); rf_no_ds64.push_u32_le(0u32)
+    assert wav_scan_invalid_contains(rf_no_ds64.view_of(), rf_no_ds64.len(), "ds64")
+
+    // Prefix that ends right after `data` when a trailing chunk follows returns Fallback (not Ok).
+    assert scan_wav_header_bytes(dup_data.view_of()[0..44], dup_data.len()) is .Fallback
+
+    // CLI rejects duplicate-chunk WAV via single-fd scan without writing output.
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("audio-extract-dup")
+        let root = "target/audio-extract-dup-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let bad_in = std.path.join_in(flavor, root, "dup_data.wav")
+        let bad_out = std.path.join_in(flavor, root, "out.wav")
+        std.sys.Fs.write(bad_in, dup_data)?
+        let (rc, _, err_s) = invoke_audio_cli([bad_in, "--out", bad_out.clone()])
+        assert rc == 1u8 && err_s.contains("duplicate data")
+        assert !std.sys.Fs.exists(bad_out)?
+
+        // Slice-only decode: float32 WAV with NaN at frame 0 and valid 0.5 at frames 800..1600 (8 kHz).
+        // Extracting [100ms, 200ms) succeeds; extracting [0, 100ms) rejects the NaN.
+        let f32_wav = start_riff_wave()
+        f32_wav.push('f'); f32_wav.push('m'); f32_wav.push('t'); f32_wav.push(' ')
+        f32_wav.push_u32_le(16u32)
+        f32_wav.push_u16_le(3u16); f32_wav.push_u16_le(1u16)
+        f32_wav.push_u32_le(8000u32); f32_wav.push_u32_le(32000u32)
+        f32_wav.push_u16_le(4u16); f32_wav.push_u16_le(32u16)
+        f32_wav.push('d'); f32_wav.push('a'); f32_wav.push('t'); f32_wav.push('a')
+        f32_wav.push_u32_le(1600u32 * 4u32)
+        for i in 0..1600u64 {
+            let bits = if i == 0u64 { 0x7FC0_0000u32 } else { std.f32.to_bits(0.5f32) }
+            f32_wav.push_u32_le(bits)
+        }
+        patch_riff_size(mut f32_wav, (f32_wav.len() - 8u64).to_u32())
+        let f32_in = std.path.join_in(flavor, root, "nan_head.wav")
+        std.sys.Fs.write(f32_in, f32_wav)?
+
+        let ok_out = std.path.join_in(flavor, root, "clean_tail.wav")
+        let (rc_ok, _, _) = invoke_audio_cli([f32_in.clone(), "--from", "100ms", "--to", "200ms", "--out", ok_out.clone()])
+        assert rc_ok == 0u8
+        let ok_bytes = std.sys.Fs.read(ok_out)?
+        let .Some(oh) = parse_wav_header(ok_bytes.view_of(), ok_bytes.len()) else { assert false; return }
+        assert oh.frames == 800u64
+        assert std.bytes.load_i16_le(ok_bytes.view_of(), oh.data_offset) == 16384i16
+
+        let nan_out = std.path.join_in(flavor, root, "nan_out.wav")
+        let (rc_nan, _, err_nan) = invoke_audio_cli([f32_in, "--from", "0", "--to", "100ms", "--out", nan_out.clone()])
+        assert rc_nan == 1u8 && err_nan.contains("non-finite")
+        assert !std.sys.Fs.exists(nan_out)?
+    }
+}
+
+test "audio_extract.edge: compute_ffmpeg_clamped and tiny sub-sample ranges" {
+    // Explicit --from before delayed stream start clamps; omitted --from does not.
+    let s_exp = AudioExtractSpec { from_ns: 200_000_000u64, to_ns: .Some(NS_PER_S), from_explicit: true }
+    assert compute_ffmpeg_clamped(s_exp, 500_000_000u64, .Some(16000u32), 16000u32, 8000u64)
+    let s_imp = AudioExtractSpec { from_ns: 0u64, to_ns: .Some(NS_PER_S), from_explicit: false }
+    assert !compute_ffmpeg_clamped(s_imp, 500_000_000u64, .Some(16000u32), 16000u32, 8000u64)
+
+    // Exact or within rounding tolerance is not clamped; genuinely shorter decoded output is clamped.
+    let s_mid = AudioExtractSpec { from_ns: 0u64, to_ns: .Some(NS_PER_S), from_explicit: true }
+    assert !compute_ffmpeg_clamped(s_mid, 0u64, .Some(16000u32), 16000u32, 15998u64)
+    assert compute_ffmpeg_clamped(s_mid, 0u64, .Some(16000u32), 16000u32, 15990u64)
+    // 8 kHz -> 192 kHz (24x): 1 source sample tolerance = 25 output frames.
+    assert !compute_ffmpeg_clamped(s_mid, 0u64, .Some(8000u32), 192000u32, 191976u64)
+    assert compute_ffmpeg_clamped(s_mid, 0u64, .Some(8000u32), 192000u32, 191900u64)
+
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("audio-extract-tiny")
+        let root = "target/audio-extract-tiny-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let wav48 = std.path.join_in(flavor, root, "in48.wav")
+        let samples: Vec<i16> = Vec.filled(4800u64, 1000i16)
+        std.sys.Fs.write(wav48, audio.encode_wav_pcm16(samples.view_of(), 48000u32, 1u16)?)?
+
+        // 5 us < 0.5 sample at 48 kHz -> 0 source frames, exit 2, no parent dir created.
+        let miss1 = std.path.join_in(flavor, root, "no1")
+        let (rc1, _, err1) = invoke_audio_cli([
+            wav48.clone(), "--from", "0", "--to", "0.000005s", "--out", std.path.join_in(flavor, miss1, "a.wav"),
+        ])
+        assert rc1 == 2u8 && err1.contains("empty audio range")
+        assert !std.sys.Fs.exists(miss1)?
+
+        // 21 us = 1 source sample at 48 kHz, downsampled to 8 kHz -> 0 output frames, exit 2.
+        let miss2 = std.path.join_in(flavor, root, "no2")
+        let (rc2, _, err2) = invoke_audio_cli([
+            wav48.clone(), "--from", "0", "--to", "0.000021s", "--rate", "8000",
+            "--out", std.path.join_in(flavor, miss2, "b.wav"),
+        ])
+        assert rc2 == 2u8 && err2.contains("empty audio range")
+        assert !std.sys.Fs.exists(miss2)?
+
+        // WAV with >128 KiB leading JUNK chunk still extracts directly with a 44-byte header.
+        let big_junk = start_riff_wave()
+        let junk_len: u64 = 131_072u64
+        big_junk.push('J'); big_junk.push('U'); big_junk.push('N'); big_junk.push('K')
+        big_junk.push_u32_le(junk_len.to_u32())
+        for _ in 0..junk_len { big_junk.push(0u8) }
+        push_wav_fmt_pcm(mut big_junk, 1u16, 16000u32, 16u16)
+        big_junk.push('d'); big_junk.push('a'); big_junk.push('t'); big_junk.push('a')
+        big_junk.push_u32_le(4u32)
+        big_junk.push_u16_le(1234u16); big_junk.push_u16_le(5678u16)
+        patch_riff_size(mut big_junk, (big_junk.len() - 8u64).to_u32())
+        let junk_in = std.path.join_in(flavor, root, "big_junk.wav")
+        let junk_out = std.path.join_in(flavor, root, "big_junk_out.wav")
+        std.sys.Fs.write(junk_in, big_junk)?
+        let (rc_j, _, _) = invoke_audio_cli([junk_in, "--out", junk_out.clone()])
+        assert rc_j == 0u8
+        let jb = std.sys.Fs.read(junk_out)?
+        let .Some(jh) = parse_wav_header(jb.view_of(), jb.len()) else { assert false; return }
+        assert jh.data_offset == 44u64 && jh.frames == 2u64
+        assert std.bytes.load_i16_le(jb.view_of(), 44u64) == 1234i16
+    }
+}
+
+test "audio_extract.edge: mono FLAC vs WAV stereo unity, asymmetric downmix, delayed streams, and large metadata" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if !has_extract_ffmpeg_tools() { return }
+        let (pid, nonce) = std.sys.Fs.temp_seed("audio-extract-edge-ff")
+        let root = "target/audio-extract-edge-ff-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 1. Mono WAV vs mono FLAC -> stereo must both duplicate at unity (no -3 dB attenuation).
+        let mono_pcm: Vec<i16> = Vec.filled(800u64, 12000i16)
+        let mono_wav = std.path.join_in(flavor, root, "mono.wav")
+        let mono_flac = std.path.join_in(flavor, root, "mono.flac")
+        std.sys.Fs.write(mono_wav, audio.encode_wav_pcm16(mono_pcm.view_of(), 16000u32, 1u16)?)?
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin", "-i", mono_wav.clone(), "-c:a", "flac", mono_flac.clone(),
+        ])?
+        let st_from_wav = std.path.join_in(flavor, root, "st_wav.wav")
+        let st_from_flac = std.path.join_in(flavor, root, "st_flac.wav")
+        assert invoke_audio_cli([mono_wav, "--stereo", "--out", st_from_wav.clone()]).0 == 0u8
+        assert invoke_audio_cli([mono_flac.clone(), "--stereo", "--out", st_from_flac.clone()]).0 == 0u8
+        let bw = std.sys.Fs.read(st_from_wav)?
+        let bf = std.sys.Fs.read(st_from_flac)?
+        let .Some(hw) = parse_wav_header(bw.view_of(), bw.len()) else { assert false; return }
+        let .Some(hf) = parse_wav_header(bf.view_of(), bf.len()) else { assert false; return }
+        assert hw.frames == 800u64 && hf.frames == 800u64 && hw.channels == 2u16 && hf.channels == 2u16
+        for i in 0..800u64 {
+            let wl = std.bytes.load_i16_le(bw.view_of(), hw.data_offset + i * 4u64).to_i32()
+            let fl = std.bytes.load_i16_le(bf.view_of(), hf.data_offset + i * 4u64).to_i32()
+            let fr = std.bytes.load_i16_le(bf.view_of(), hf.data_offset + i * 4u64 + 2u64).to_i32()
+            assert wl == 12000 && (fl - 12000).abs() <= 1 && (fr - 12000).abs() <= 1
+        }
+
+        // 2. Asymmetric stereo (L = 16000, R = -4000) -> mono = 0.5 * (L + R) = 6000 on both paths.
+        let asym_pcm: Vec<i16> = Vec.with_capacity(800u64)
+        for _ in 0..400u64 {
+            asym_pcm.push(16000i16)
+            asym_pcm.push(-4000i16)
+        }
+        let asym_wav = std.path.join_in(flavor, root, "asym.wav")
+        let asym_flac = std.path.join_in(flavor, root, "asym.flac")
+        std.sys.Fs.write(asym_wav, audio.encode_wav_pcm16(asym_pcm.view_of(), 16000u32, 2u16)?)?
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin", "-i", asym_wav.clone(), "-c:a", "flac", asym_flac.clone(),
+        ])?
+        let dm_wav = std.path.join_in(flavor, root, "dm_wav.wav")
+        let dm_flac = std.path.join_in(flavor, root, "dm_flac.wav")
+        assert invoke_audio_cli([asym_wav, "--mono", "--out", dm_wav.clone()]).0 == 0u8
+        assert invoke_audio_cli([asym_flac, "--mono", "--out", dm_flac.clone()]).0 == 0u8
+        let dmw = std.sys.Fs.read(dm_wav)?
+        let dmf = std.sys.Fs.read(dm_flac)?
+        let .Some(hdw) = parse_wav_header(dmw.view_of(), dmw.len()) else { assert false; return }
+        let .Some(hdf) = parse_wav_header(dmf.view_of(), dmf.len()) else { assert false; return }
+        assert hdw.frames == 400u64 && hdf.frames == 400u64
+        for i in 0..400u64 {
+            let sw = std.bytes.load_i16_le(dmw.view_of(), hdw.data_offset + i * 2u64).to_i32()
+            let sf = std.bytes.load_i16_le(dmf.view_of(), hdf.data_offset + i * 2u64).to_i32()
+            assert sw == 6000 && (sf - 6000).abs() <= 1
+        }
+
+        // 3. Large metadata (>128 KiB comment tag in FLAC) is stripped so output WAV header stays tiny.
+        let meta_path = std.path.join_in(flavor, root, "meta.txt")
+        let meta_buf = std.bytes.Bytes.with_capacity(132_000u64)
+        meta_buf.push_str(";FFMETADATA1\ncomment=")
+        for _ in 0..131_072u64 { meta_buf.push_byte('x') }
+        meta_buf.push_byte('\n')
+        std.sys.Fs.write(meta_path, std.bytes.Bytes.into_vec(move meta_buf))?
+        let big_flac = std.path.join_in(flavor, root, "big_meta.flac")
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-i", mono_flac.clone(), "-i", meta_path,
+            "-map", "0:a:0", "-map_metadata", "1", "-c:a", "copy", big_flac.clone(),
+        ])?
+        let big_out = std.path.join_in(flavor, root, "big_meta_out.wav")
+        let (rc_m, _, _) = invoke_audio_cli([big_flac, "--out", big_out.clone()])
+        assert rc_m == 0u8
+        let mb = std.sys.Fs.read(big_out)?
+        let .Some(mh) = parse_wav_header(mb.view_of(), mb.len()) else { assert false; return }
+        assert mh.data_offset < 256u64 && mh.frames == 800u64
+
+        // 4. Tiny sub-sample range on FLAC fails with exit 2 before creating missing parent dir.
+        let miss_ff = std.path.join_in(flavor, root, "no_ff")
+        let (rc_t, _, err_t) = invoke_audio_cli([
+            mono_flac, "--from", "0", "--to", "0.00001s", "--out", std.path.join_in(flavor, miss_ff, "t.wav"),
+        ])
+        assert rc_t == 2u8 && err_t.contains("empty audio range")
+        assert !std.sys.Fs.exists(miss_ff)?
+
+        // 5. Delayed audio in MKV: video [0, 2.0s), FLAC audio [0.5s, 2.0s) (1.5s = 24000 frames @ 16 kHz).
+        let tone15 = std.path.join_in(flavor, root, "tone15.wav")
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-f", "lavfi", "-i", "sine=f=440:r=16000:d=1.5",
+            "-c:a", "pcm_s16le", tone15.clone(),
+        ])?
+        let delayed = std.path.join_in(flavor, root, "delayed.mkv")
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-f", "lavfi", "-i", "color=c=black:s=16x16:r=10:d=2.0",
+            "-itsoffset", "0.5", "-i", tone15,
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "flac", delayed.clone(),
+        ])?
+
+        // Full (omitted --from/--to): starts at 0.5s, clamped=false.
+        let d_full = std.path.join_in(flavor, root, "d_full.wav")
+        let (rc_df, out_df, _) = invoke_audio_cli([delayed.clone(), "--out", d_full])
+        assert rc_df == 0u8
+        let jdf = std.json.decode<std.json.Value>(out_df)?
+        assert std.f64.abs(extract_json_f64(jdf.get("source")?.get("start_s")?) - 0.5) < 0.002
+        assert std.f64.abs(extract_json_f64(jdf.get("from_s")?) - 0.5) < 0.002
+        assert std.f64.abs(extract_json_f64(jdf.get("to_s")?) - 2.0) < 0.002
+        assert extract_json_u64(jdf.get("samples")?) == 24000u64
+        assert jdf.get("clamped")? == std.json.Value.Bool { value: false }
+
+        // Entirely before audio start [0, 0.2s): exit 2, no missing parent dir created.
+        let miss_pre = std.path.join_in(flavor, root, "no_pre")
+        let (rc_dp, _, err_dp) = invoke_audio_cli([
+            delayed.clone(), "--from", "0", "--to", "0.2s", "--out", std.path.join_in(flavor, miss_pre, "p.wav"),
+        ])
+        assert rc_dp == 2u8 && err_dp.contains("empty audio range")
+        assert !std.sys.Fs.exists(miss_pre)?
+
+        // Explicit --from 0.2s --to 1.0s: clamped forward to [0.5, 1.0), clamped=true.
+        let d_head = std.path.join_in(flavor, root, "d_head.wav")
+        let (rc_dh, out_dh, _) = invoke_audio_cli([delayed.clone(), "--from", "0.2s", "--to", "1.0s", "--out", d_head])
+        assert rc_dh == 0u8
+        let jdh = std.json.decode<std.json.Value>(out_dh)?
+        assert std.f64.abs(extract_json_f64(jdh.get("from_s")?) - 0.5) < 0.002
+        assert std.f64.abs(extract_json_f64(jdh.get("to_s")?) - 1.0) < 0.002
+        assert extract_json_u64(jdh.get("samples")?) == 8000u64
+        assert jdh.get("clamped")? == std.json.Value.Bool { value: true }
+
+        // Omitted --from, --to 1.0s: [0.5, 1.0), clamped=false.
+        let d_imp = std.path.join_in(flavor, root, "d_imp.wav")
+        let (rc_di, out_di, _) = invoke_audio_cli([delayed.clone(), "--to", "1.0s", "--out", d_imp])
+        assert rc_di == 0u8
+        let jdi = std.json.decode<std.json.Value>(out_di)?
+        assert extract_json_u64(jdi.get("samples")?) == 8000u64
+        assert jdi.get("clamped")? == std.json.Value.Bool { value: false }
+
+        // Tail past EOF [1.6s, 2.6s): [1.6, 2.0), 6400 frames, clamped=true.
+        let d_tail = std.path.join_in(flavor, root, "d_tail.wav")
+        let (rc_dt, out_dt, _) = invoke_audio_cli([delayed, "--from", "1.6s", "--to", "2.6s", "--out", d_tail])
+        assert rc_dt == 0u8
+        let jdt = std.json.decode<std.json.Value>(out_dt)?
+        assert std.f64.abs(extract_json_f64(jdt.get("from_s")?) - 1.6) < 0.002
+        assert std.f64.abs(extract_json_f64(jdt.get("to_s")?) - 2.0) < 0.002
+        assert extract_json_u64(jdt.get("samples")?) == 6400u64
+        assert jdt.get("clamped")? == std.json.Value.Bool { value: true }
+
+        // 6. Audio-only MKA with start_time=0.5 (format.start_time=0.5, reported format.duration=1.0,
+        //    actual audio=0.5s): --to 0.8s decodes 0.5s and sets clamped=true from actual frames.
+        let tone05 = std.path.join_in(flavor, root, "tone05.flac")
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-f", "lavfi", "-i", "sine=f=440:r=16000:d=0.5",
+            "-c:a", "flac", tone05.clone(),
+        ])?
+        let ao_mka = std.path.join_in(flavor, root, "ao_delayed.mka")
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-itsoffset", "0.5", "-i", tone05, "-c:a", "copy", ao_mka.clone(),
+        ])?
+        let ao_out = std.path.join_in(flavor, root, "ao_out.wav")
+        let (rc_ao, out_ao, _) = invoke_audio_cli([ao_mka, "--to", "0.8s", "--out", ao_out])
+        assert rc_ao == 0u8
+        let jao = std.json.decode<std.json.Value>(out_ao)?
+        assert extract_json_f64(jao.get("source")?.get("start_s")?) == 0.0
+        assert extract_json_u64(jao.get("samples")?) == 8000u64
+        assert jao.get("clamped")? == std.json.Value.Bool { value: true }
+
+        assert count_hidden_stage_dirs(root)? == 0u64
+    }
+}

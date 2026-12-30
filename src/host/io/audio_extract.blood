@@ -4,21 +4,26 @@
 /// without changing its level (no loudness normalization, gain, or limiting), and emits a
 /// single RFC 8259 JSON summary with the extracted sample count and range.
 ///
-/// Uncompressed mono/stereo RIFF/WAVE inputs up to 256 MiB (with mono/stereo output) run
-/// directly in Blood without external tools; movies, compressed audio, RF64, >2-channel
-/// conversions, and larger WAVs stream through local `ffprobe`/`ffmpeg` with
-/// `-protocol_whitelist file`. Output is staged in a private sibling directory and published
-/// atomically under the parent directory lock, refusing symlinks, directories, non-regular
-/// files, the input file itself (including hard links), and existing files without `--replace`.
+/// Uncompressed mono/stereo RIFF/WAVE inputs (8000..192000 Hz) targeting mono/stereo run
+/// directly in Blood on a single file descriptor, reading and decoding only the selected slice,
+/// when the preflighted peak memory (input slice + optional stereo f32 decode + resampler +
+/// PCM16 + WAV output) fits in 256 MiB and the output fits in a 4 GiB RIFF container. Movies,
+/// compressed audio, RF64, >2-channel conversions, out-of-range source rates, and larger
+/// extractions stream through local `ffprobe`/`ffmpeg` with `-protocol_whitelist file`,
+/// `-map_metadata -1`, and `-rf64 auto`. Output is staged in a private sibling directory and
+/// published atomically under the parent directory lock, refusing symlinks, directories,
+/// non-regular files, the input file itself (including hard links), and existing files without
+/// `--replace`.
 namespace bloodshot
 
-priv const AUDIO_EXTRACT_HEADER_READ_BYTES: u64 = 65_536u64
+priv const AUDIO_EXTRACT_READ_CHUNK_BYTES: u64 = 1_048_576u64
 
 priv struct AudioSourceProbe {
     priv has_stream: bool
     priv codec: Option<str>
     priv sample_rate: Option<u32>
     priv channels: Option<u32>
+    priv start_ns: u64
     priv duration_ns: Option<u64>
 }
 
@@ -35,7 +40,15 @@ priv struct AudioExtractReport {
     priv source_codec: Option<str>
     priv source_sample_rate: Option<u32>
     priv source_channels: Option<u32>
+    priv source_start_s: f64
     priv source_duration_s: Option<f64>
+}
+
+priv struct AudioOutputTarget {
+    priv out_abs: str
+    priv out_display: str
+    priv input_resolved: str
+    priv replace: bool
 }
 
 priv fn resolve_output_candidate(out_abs: str) -> str needs { std.sys.Fs } {
@@ -44,13 +57,6 @@ priv fn resolve_output_candidate(out_abs: str) -> str needs { std.sys.Fs } {
     let name = std.path.file_name_in(flavor, out_abs) ?? ""
     let resolved_parent = std.sys.Fs.resolve(parent) ?? parent
     std.path.join_in(flavor, resolved_parent, name)
-}
-
-priv struct AudioOutputTarget {
-    priv out_abs: str
-    priv out_display: str
-    priv input_resolved: str
-    priv replace: bool
 }
 
 /// Checks that `target.out_abs` is safe to publish: never a symlink (including dangling), never the
@@ -87,34 +93,100 @@ priv fn check_audio_output_target(target: AudioOutputTarget) needs { std.sys.Fs 
     }
 }
 
-priv fn read_file_prefix(path: str, max_bytes: u64) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { Error } {
-    let fd = try { std.sys.Fs.open(path, .Read)? } catch {
-        std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to open '$path'")
+/// Reads exactly `len` bytes from `fd` starting at `offset` in bounded chunks.
+priv fn read_exact_at(fd: std.os.Fd, offset: u64, len: u64, display: str) -> Vec<u8>
+    needs { std.sys.Fs } fails { Error } {
+    if len == 0u64 { return [] }
+    if offset > std.u64.MAX - len {
+        fail err(ErrorKind.Io, "read offset overflow for '$display'")
     }
-    defer std.sys.close_quiet(move fd)
-    let st = try { std.sys.Fs.stat_fd(fd)? } catch {
-        std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to inspect '$path'")
-    }
-    let want = std.num.min<u64>(st.len, max_bytes)
-    let buf = std.bytes.Bytes.with_capacity(want)
-    if want > 0u64 {
-        let _ = try { std.sys.Fs.read_at(fd, 0u64, want, mut buf)? } catch {
-            std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to read '$path'")
+    let out = std.bytes.Bytes.with_capacity(len)
+    let done: u64 = 0u64
+    while done < len {
+        let rem = len - done
+        let take = std.num.min<u64>(rem, AUDIO_EXTRACT_READ_CHUNK_BYTES)
+        let chunk = std.bytes.Bytes.with_capacity(take)
+        let got = try { std.sys.Fs.read_at(fd, offset + done, take, mut chunk)? } catch {
+            std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to read '$display'")
         }
+        if got == 0u64 {
+            fail err(ErrorKind.Io, "unexpected EOF while reading '$display' (file changed or truncated)")
+        }
+        let cv = chunk.view_of()
+        let copy_len = std.num.min<u64>(got, std.num.min<u64>(cv.len(), rem))
+        if copy_len == 0u64 {
+            fail err(ErrorKind.Io, "unexpected short read while reading '$display'")
+        }
+        out.push_bytes(cv[0..copy_len])
+        done += copy_len
     }
-    (std.bytes.Bytes.into_vec(move buf), st.len)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Strictly walks a RIFF/WAVE or RF64/WAVE chunk table on an already-open `fd` without reading
+/// `data` or metadata chunk bodies into memory.
+priv fn scan_wav_header_fd(fd: std.os.Fd, file_len: u64, display: str) -> WavScan
+    needs { std.sys.Fs } fails { Error } {
+    if file_len < 12u64 { return .NotWav }
+    let head12 = read_exact_at(fd, 0u64, 12u64, display)?
+    let st = match init_wav_scan(head12.view_of(), file_len) {
+        .NotWav => return .NotWav
+        .Invalid { reason } => return WavScan.Invalid { reason }
+        .Ready { state } => state
+    }
+    let chunks: u64 = 0u64
+    while st.pos < st.riff_end {
+        if chunks >= WAV_MAX_SCAN_CHUNKS { return .Fallback }
+        if st.riff_end - st.pos < 8u64 {
+            return WavScan.Invalid { reason: "truncated WAV chunk header" }
+        }
+        let hdr8 = read_exact_at(fd, st.pos, 8u64, display)?
+        let need = wav_chunk_payload_need(st.is_rf64, hdr8.view_of())
+        let body = st.pos + 8u64
+        if need > 0u64 && (body > st.riff_end || st.riff_end - body < need) {
+            return WavScan.Invalid { reason: "truncated WAV chunk" }
+        }
+        let payload: Vec<u8> = if need > 0u64 {
+            read_exact_at(fd, body, need, display)?
+        } else {
+            []
+        }
+        match step_wav_chunk(mut st, hdr8.view_of(), payload.view_of()) {
+            Result.Ok(_) => {}
+            Result.Err(reason) => return WavScan.Invalid { reason }
+        }
+        chunks += 1u64
+    }
+    match finish_wav_scan(st) {
+        Result.Ok(header) => WavScan.Ok { header }
+        Result.Err(reason) => WavScan.Invalid { reason }
+    }
+}
+
+priv fn parse_probe_seconds_f64(raw: str) -> Option<f64> {
+    let t = raw.trim()
+    if t.is_empty() || t == "N/A" { return .None }
+    let v = try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => return .None }
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
 }
 
 priv fn parse_audio_probe_output(stdout: str) -> AudioSourceProbe {
     let base = parse_media_probe_output(stdout)
     let channels: Option<u32> = .None
+    let stream_start_s: Option<f64> = .None
+    let format_start_s: Option<f64> = .None
     let in_stream = false
+    let in_format = false
     for raw in std.text.lines(stdout) {
         let ln = raw.trim()
         if ln == "[STREAM]" {
             in_stream = true
         } else if ln == "[/STREAM]" {
             in_stream = false
+        } else if ln == "[FORMAT]" {
+            in_format = true
+        } else if ln == "[/FORMAT]" {
+            in_format = false
         } else if in_stream && ln.starts_with("channels=") {
             let v: Option<u64> = try { .Some(std.num.parse_u64(ln[9..ln.len()].trim())?) } catch {
                 std.Malformed { .. } | std.Overflow { .. } => .None
@@ -122,17 +194,35 @@ priv fn parse_audio_probe_output(stdout: str) -> AudioSourceProbe {
             if v is .Some(n) && n > 0u64 && n <= std.u32.MAX_U64 {
                 channels = .Some(n.to_u32())
             }
+        } else if in_stream && ln.starts_with("start_time=") {
+            stream_start_s = parse_probe_seconds_f64(ln[11..ln.len()])
+        } else if in_format && ln.starts_with("start_time=") {
+            format_start_s = parse_probe_seconds_f64(ln[11..ln.len()])
         }
     }
     let sample_rate: Option<u32> = match base.sample_rate {
         .Some(sr) => if sr > 0u64 && sr <= std.u32.MAX_U64 { .Some(sr.to_u32()) } else { .None }
         .None => .None
     }
+    // Express a:0's start offset on the zero-based container timeline (relative to format.start_time),
+    // matching FFmpeg's default input -ss and filter-graph PTS origin.
+    let start_ns: u64 = match stream_start_s {
+        .Some(ss) => {
+            let rel = ss - (format_start_s ?? 0.0)
+            if std.f64.is_finite(rel) && rel > 0.0 && rel < AUDIO_EXTRACT_MAX_SECONDS.to_f64() {
+                std.f64.floor(rel * NS_PER_S.to_f64() + 0.5).to_u64()
+            } else {
+                0u64
+            }
+        }
+        .None => 0u64
+    }
     AudioSourceProbe {
         has_stream: base.has_stream,
         codec: base.codec_name,
         sample_rate,
         channels,
+        start_ns,
         duration_ns: base.duration_ns,
     }
 }
@@ -145,7 +235,7 @@ priv fn probe_extract_audio_stream(input_resolved: str, input_display: str) -> A
         "-protocol_whitelist", "file",
         "-select_streams", "a:0",
         "-show_entries",
-        "stream=codec_type,codec_name,sample_rate,channels,duration:stream_tags=DURATION,duration:format=duration,nb_streams",
+        "stream=codec_type,codec_name,sample_rate,channels,start_time,duration:stream_tags=DURATION,duration:format=start_time,duration,nb_streams",
         "-of", "default",
         input_resolved.clone(),
     ]
@@ -154,7 +244,7 @@ priv fn probe_extract_audio_stream(input_resolved: str, input_display: str) -> A
     let ran = try { std.sys.Process.run_status(cmd)? } catch {
         std.sys.IoError { kind, .. } => {
             if kind is std.sys.IoKind.NotFound {
-                fail err(ErrorKind.Io, "ffprobe is required to inspect non-WAV input '$input_display' (not found on PATH)")
+                fail err(ErrorKind.Io, "ffprobe is required to inspect '$input_display' (not found on PATH)")
             }
             fail err(ErrorKind.Io, "failed to run ffprobe on '$input_display'")
         }
@@ -167,10 +257,18 @@ priv fn probe_extract_audio_stream(input_resolved: str, input_display: str) -> A
     parse_audio_probe_output(ran.stdout)
 }
 
+/// Builds the FFmpeg argv for level-preserving extraction.
+/// - Uses `atrim` on the post-seek container-relative PTS so delayed streams intersect `[from, to)`
+///   without shifting or inserting synthetic silence.
+/// - Uses explicit `pan` for mono->stereo (unity duplication, avoiding libswresample's -3 dB default)
+///   and stereo->mono (`0.5 * (L + R)`), matching the pure-Blood WAV path.
+/// - Strips input metadata and chapters (`-map_metadata -1 -map_chapters -1`) so oversized tags
+///   cannot bloat the output WAV header.
 priv fn build_ffmpeg_extract_args(
     input_resolved: str,
     staged_wav: str,
     spec: AudioExtractSpec,
+    src_channels: Option<u32>,
 ) -> Vec<str> {
     let args: Vec<str> = [
         "-nostdin", "-y", "-v", "error", "-xerror",
@@ -182,12 +280,27 @@ priv fn build_ffmpeg_extract_args(
     }
     args.push("-i")
     args.push(input_resolved.clone())
-    if spec.to_ns is .Some(end_ns) && end_ns > spec.from_ns {
-        args.push("-t")
-        args.push(format_ns_seconds(end_ns - spec.from_ns))
-    }
     args.push("-map"); args.push("0:a:0")
     args.push("-vn"); args.push("-sn"); args.push("-dn")
+
+    let filters: Vec<str> = []
+    if spec.to_ns is .Some(end_ns) && end_ns > spec.from_ns {
+        filters.push("atrim=start=0:end=${format_ns_seconds(end_ns - spec.from_ns)}")
+        filters.push("asetpts=PTS-STARTPTS")
+    } else if spec.from_ns > 0u64 {
+        filters.push("atrim=start=0")
+        filters.push("asetpts=PTS-STARTPTS")
+    }
+    if src_channels == .Some(1u32) && spec.channels == .Some(2u16) {
+        filters.push("pan=stereo|c0=c0|c1=c0")
+    } else if src_channels == .Some(2u32) && spec.channels == .Some(1u16) {
+        filters.push("pan=mono|c0=0.5*c0+0.5*c1")
+    }
+    if !filters.is_empty() {
+        args.push("-af")
+        args.push(proj_rf_join(filters.view_of(), ","))
+    }
+
     if spec.sample_rate is .Some(sr) {
         args.push("-ar")
         args.push("$sr")
@@ -197,11 +310,41 @@ priv fn build_ffmpeg_extract_args(
         args.push("$ch")
     }
     // No volume, loudnorm, or limiter filters: keep the decoded level unchanged.
+    args.push("-map_metadata"); args.push("-1")
+    args.push("-map_chapters"); args.push("-1")
     args.push("-c:a"); args.push("pcm_s16le")
     args.push("-rf64"); args.push("auto")
     args.push("-f"); args.push("wav")
     args.push(staged_wav.clone())
     args
+}
+
+/// Computes `clamped` for the FFmpeg path from the actual decoded frame count (not potentially
+/// approximate container duration headers) and any explicit `--from` earlier than `stream_start_ns`.
+priv fn compute_ffmpeg_clamped(
+    spec: AudioExtractSpec,
+    stream_start_ns: u64,
+    src_sr: Option<u32>,
+    dst_sr: u32,
+    decoded_frames: u64,
+) -> bool {
+    if spec.from_explicit && spec.from_ns < stream_start_ns {
+        return true
+    }
+    let .Some(req_end) = spec.to_ns else { return false }
+    let effective_from = std.num.max<u64>(spec.from_ns, stream_start_ns)
+    if req_end <= effective_from { return false }
+    let expected = audio.ns_to_frame(req_end - effective_from, dst_sr)
+    let src_step = match src_sr {
+        .Some(ssr) => if ssr > 0u32 {
+            (dst_sr.to_u64() + ssr.to_u64() - 1u64) / ssr.to_u64()
+        } else {
+            1u64
+        }
+        .None => 1u64
+    }
+    let tol = std.num.max<u64>(2u64, src_step + 1u64)
+    expected > tol && decoded_frames < expected - tol
 }
 
 priv fn create_audio_stage_dir(parent: str) -> str needs { std.sys.Fs } fails { Error } {
@@ -233,6 +376,22 @@ priv fn publish_staged_audio(staged: str, target: AudioOutputTarget)
     }
 }
 
+priv fn inspect_staged_wav(staged: str, input_display: str) -> WavHeader
+    needs { std.sys.Fs } fails { Error } {
+    let fd = try { std.sys.Fs.open(staged, .Read)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to open staged WAV for '$input_display'")
+    }
+    defer std.sys.close_quiet(move fd)
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to inspect staged WAV for '$input_display'")
+    }
+    match scan_wav_header_fd(fd, st.len, input_display)? {
+        .Ok { header } => header
+        .Invalid { reason } => fail err(ErrorKind.Audio, "ffmpeg produced an invalid WAV for '$input_display': $reason")
+        _ => fail err(ErrorKind.Audio, "ffmpeg produced an unreadable WAV header for '$input_display'")
+    }
+}
+
 priv fn extract_via_ffmpeg(
     opts: AudioCliOptions,
     spec: AudioExtractSpec,
@@ -243,12 +402,18 @@ priv fn extract_via_ffmpeg(
     if !probe.has_stream {
         fail err(ErrorKind.Audio, "input has no audio stream: '${opts.input}'")
     }
-    if probe.duration_ns is .Some(src_dur) {
-        if src_dur == 0u64 {
-            fail err(ErrorKind.Audio, "input audio stream has 0 samples: '${opts.input}'")
+    let effective_from_ns = std.num.max<u64>(spec.from_ns, probe.start_ns)
+    if spec.to_ns is .Some(end_ns) {
+        if end_ns <= effective_from_ns {
+            fail err(ErrorKind.Cli, "empty audio range: selection ends at or before the audio stream starts")
         }
-        if spec.from_ns >= src_dur {
-            fail err(ErrorKind.Cli, "empty audio range: --from is at or past the end of the audio")
+        let span_ns = end_ns - effective_from_ns
+        if probe.sample_rate is .Some(ssr) && audio.ns_to_frame(span_ns, ssr) == 0u64 {
+            fail err(ErrorKind.Cli, "empty audio range: selection is shorter than one source sample")
+        }
+        let eff_dst_sr: Option<u32> = match spec.sample_rate { .Some(r) => .Some(r), .None => probe.sample_rate }
+        if eff_dst_sr is .Some(dsr) && audio.ns_to_frame(span_ns, dsr) == 0u64 {
+            fail err(ErrorKind.Cli, "empty audio range: selection is shorter than one output sample at ${dsr} Hz")
         }
     }
 
@@ -258,7 +423,7 @@ priv fn extract_via_ffmpeg(
     let staged = std.path.join_in(std.path.host_flavor(), stage_dir, "output.wav")
 
     let cmd = std.sys.command("ffmpeg")
-    cmd.args = build_ffmpeg_extract_args(input_resolved, staged, spec)
+    cmd.args = build_ffmpeg_extract_args(input_resolved, staged, spec, probe.channels)
     cmd.stdout = std.sys.Stream.Capture {}
     cmd.stderr = std.sys.Stream.Capture {}
     let ran = try { std.sys.Process.run_status(cmd)? } catch {
@@ -275,15 +440,15 @@ priv fn extract_via_ffmpeg(
         fail err(ErrorKind.Audio, "failed to extract audio from '${opts.input}': $detail")
     }
 
-    let (head_bytes, staged_len) = read_file_prefix(staged, AUDIO_EXTRACT_HEADER_READ_BYTES)?
-    let .Some(hdr) = parse_wav_header(head_bytes.view_of(), staged_len) else {
-        fail err(ErrorKind.Audio, "ffmpeg produced an unreadable WAV header for '${opts.input}'")
-    }
+    let hdr = inspect_staged_wav(staged, opts.input)?
     if hdr.format_tag != WAV_TAG_PCM || hdr.bits_per_sample != 16u16 {
         fail err(ErrorKind.Audio, "ffmpeg produced an unexpected WAV sample format for '${opts.input}'")
     }
     if hdr.frames == 0u64 {
-        fail err(ErrorKind.Cli, "empty audio range: --from is at or past the end of the audio")
+        if spec.from_ns > 0u64 || spec.to_ns is .Some(_) {
+            fail err(ErrorKind.Cli, "empty audio range: selection produced 0 audio samples")
+        }
+        fail err(ErrorKind.Audio, "input audio stream has 0 samples: '${opts.input}'")
     }
 
     publish_staged_audio(staged, AudioOutputTarget {
@@ -293,19 +458,10 @@ priv fn extract_via_ffmpeg(
         replace: opts.replace,
     })?
 
-    let from_s = spec.from_ns.to_f64() / NS_PER_S.to_f64()
+    let from_s = effective_from_ns.to_f64() / NS_PER_S.to_f64()
     let duration_s = hdr.frames.to_f64() / hdr.sample_rate.to_f64()
     let to_s = from_s + duration_s
-    let clamped = match spec.to_ns {
-        .None => false
-        .Some(req_end) => match probe.duration_ns {
-            .Some(src_dur) => req_end > src_dur
-            .None => {
-                let expected = audio.ns_to_frame(req_end - spec.from_ns, hdr.sample_rate)
-                hdr.frames + 2u64 < expected
-            }
-        }
-    }
+    let clamped = compute_ffmpeg_clamped(spec, probe.start_ns, probe.sample_rate, hdr.sample_rate, hdr.frames)
     let src_dur_s: Option<f64> = match probe.duration_ns {
         .Some(d) => .Some(d.to_f64() / NS_PER_S.to_f64())
         .None => .None
@@ -323,32 +479,51 @@ priv fn extract_via_ffmpeg(
         source_codec: probe.codec,
         source_sample_rate: probe.sample_rate,
         source_channels: probe.channels,
+        source_start_s: probe.start_ns.to_f64() / NS_PER_S.to_f64(),
         source_duration_s: src_dur_s,
     }
 }
 
+/// Attempts direct pure-Blood WAV extraction on a single open file descriptor, reading and
+/// decoding only the selected slice. Returns `.None` to fall back to FFmpeg for non-WAV inputs,
+/// RF64, unsupported formats/rates/channels, or extractions exceeding the memory/RIFF budget.
+/// Fails with `ErrorKind.Audio` on malformed or duplicate-chunk WAV containers.
 priv fn try_extract_wav_directly(
     opts: AudioCliOptions,
     spec: AudioExtractSpec,
     input_resolved: str,
     out_abs: str,
 ) -> Option<AudioExtractReport> needs { std.sys.Fs, std.sys.Env } fails { Error } {
-    let (prefix, file_len) = read_file_prefix(input_resolved, AUDIO_EXTRACT_HEADER_READ_BYTES)?
-    if !looks_like_wav_prefix(prefix.view_of()) { return .None }
-    let .Some(hdr) = parse_wav_header(prefix.view_of(), file_len) else { return .None }
-    if !can_extract_wav_directly(hdr, file_len, spec) { return .None }
-
-    // Validate range before reading the full file or creating any output directory.
-    let _ = resolve_audio_frame_range(hdr.frames, hdr.sample_rate, spec.from_ns, spec.to_ns)?
-    let raw = try { std.sys.Fs.read(input_resolved)? } catch {
-        std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to read WAV file '${opts.input}'")
+    let fd = try { std.sys.Fs.open(input_resolved, .Read)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to open '${opts.input}'")
     }
-    let .Some(fresh_hdr) = parse_wav_header(raw.view_of(), raw.len()) else {
-        fail err(ErrorKind.Audio, "invalid WAV header in '${opts.input}'")
+    defer std.sys.close_quiet(move fd)
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to inspect '${opts.input}'")
     }
-    if !can_extract_wav_directly(fresh_hdr, raw.len(), spec) { return .None }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail err(ErrorKind.Io, "input is not a regular file: '${opts.input}'")
+    }
 
-    let extracted = extract_wav_pcm16(raw.view_of(), fresh_hdr, spec)?
+    let hdr = match scan_wav_header_fd(fd, st.len, opts.input)? {
+        .NotWav | .Fallback => return .None
+        .Invalid { reason } => fail err(ErrorKind.Audio, "invalid WAV '${opts.input}': $reason")
+        .Ok { header } => header
+    }
+    let .Direct { plan } = plan_direct_wav_extract(hdr, spec)? else {
+        return .None
+    }
+
+    // Read only the preflighted [from_frame, to_frame) payload from the same fd.
+    let slice = read_exact_at(fd, plan.slice_offset, plan.slice_bytes, opts.input)?
+    let after_st = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to inspect '${opts.input}'")
+    }
+    if after_st.len != st.len || after_st.modified.ns != st.modified.ns {
+        fail err(ErrorKind.Io, "input file changed while reading: '${opts.input}'")
+    }
+
+    let extracted = extract_wav_slice_pcm16(slice.view_of(), hdr, plan)?
     let parent = proj_sv_parent(out_abs)
     let stage_dir = create_audio_stage_dir(parent)?
     defer { std.sys.Fs.remove_tree(stage_dir) ?? () }
@@ -363,7 +538,7 @@ priv fn try_extract_wav_directly(
         replace: opts.replace,
     })?
 
-    let src_sr_f = fresh_hdr.sample_rate.to_f64()
+    let src_sr_f = hdr.sample_rate.to_f64()
     .Some(AudioExtractReport {
         input: opts.input.clone(),
         out: opts.out.clone(),
@@ -374,10 +549,11 @@ priv fn try_extract_wav_directly(
         to_s: extracted.to_frame.to_f64() / src_sr_f,
         duration_s: extracted.frames.to_f64() / extracted.sample_rate.to_f64(),
         clamped: extracted.clamped,
-        source_codec: .Some(wav_header_codec_name(fresh_hdr)),
-        source_sample_rate: .Some(fresh_hdr.sample_rate),
-        source_channels: .Some(fresh_hdr.channels.to_u32()),
-        source_duration_s: .Some(fresh_hdr.frames.to_f64() / src_sr_f),
+        source_codec: .Some(wav_header_codec_name(hdr)),
+        source_sample_rate: .Some(hdr.sample_rate),
+        source_channels: .Some(hdr.channels.to_u32()),
+        source_start_s: 0.0,
+        source_duration_s: .Some(hdr.frames.to_f64() / src_sr_f),
     })
 }
 
@@ -405,6 +581,7 @@ priv fn execute_audio_extract(opts: AudioCliOptions) -> AudioExtractReport
         to_ns: opts.to_ns,
         sample_rate: opts.sample_rate,
         channels: opts.channels,
+        from_explicit: opts.from_explicit,
     }
     if try_extract_wav_directly(opts, spec, input_resolved, out_abs)? is .Some(report) {
         return report
@@ -420,6 +597,7 @@ priv fn format_audio_extract_json(r: AudioExtractReport) -> str {
     let src_codec = match r.source_codec { .Some(c) => std.json.encode(c), .None => "null" }
     let src_sr = match r.source_sample_rate { .Some(v) => "$v", .None => "null" }
     let src_ch = match r.source_channels { .Some(v) => "$v", .None => "null" }
+    let src_start = finite_json_num(r.source_start_s, 6u32)
     let src_dur = match r.source_duration_s { .Some(v) => finite_json_num(v, 6u32), .None => "null" }
 
     let s: str = "{\"status\":\"ok\""
@@ -431,7 +609,7 @@ priv fn format_audio_extract_json(r: AudioExtractReport) -> str {
     s.push(",\"from_s\":$from_s,\"to_s\":$to_s,\"duration_s\":$dur_s")
     s.push(",\"range_s\":[$from_s,$to_s],\"clamped\":${r.clamped},\"gain_db\":0")
     s.push(",\"source\":{\"codec\":$src_codec,\"sample_rate\":$src_sr")
-    s.push(",\"channels\":$src_ch,\"duration_s\":$src_dur}}\n")
+    s.push(",\"channels\":$src_ch,\"start_s\":$src_start,\"duration_s\":$src_dur}}\n")
     s
 }
 
