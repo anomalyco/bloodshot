@@ -26,6 +26,33 @@ vec4 fog(Ray r,float t,float walked,float prior) {
     return vec4(color,opacity);
 }
 
+// Inverse legacy AgX view transform for straight print ink (mirrors
+// src/linux/trace/print.h and src/gpu/color_transfer_abi.h).
+vec3 agxSigmoid(vec3 x) {
+    vec3 a=x*x,b=a*a;
+    return 15.5*b*a-40.14*b*x+31.96*b-6.868*a*x+0.4298*a+0.1191*x-0.00232;
+}
+vec3 printNegative(vec3 ink) {
+    const mat3 inset=mat3(
+        0.84247906, 0.04232824, 0.04237565,
+        0.07843360, 0.87846864, 0.07843360,
+        0.07922375, 0.07916613, 0.87914297);
+    const mat3 outset=mat3(
+        1.196879, -0.05289685, -0.05297164,
+        -0.09802088, 1.151903, -0.09804345,
+        -0.09902974, -0.09896118, 1.151074);
+    vec3 c=saturate(ink);
+    vec3 lin=mix(vec3(0),pow(max(c,vec3(1.e-30)),vec3(1./2.2)),greaterThan(c,vec3(0)));
+    vec3 aim=inset*lin,a=vec3(0),b=vec3(1);
+    for (int i=0;i<12;i++) {
+        vec3 x=(a+b)*.5;
+        bvec3 lo=lessThan(agxSigmoid(x),aim);
+        a=mix(a,x,lo);
+        b=mix(x,b,lo);
+    }
+    vec3 k=min(vec3(3.86),(.5*16.5)*(a+b)-12.47393);
+    return max(vec3(0),outset*exp2(k));
+}
 struct Result { vec3 light,diff; uint id; vec4 normalZ,tintRough; float second; };
 struct Path {
     Ray ray;
@@ -46,7 +73,7 @@ bool glint(Ray ray,uint mask,float width,float pitch,out vec3 color) {
     Object m=objects[h.id];
     if (hasMaps && m.finish.w==-3. && m.pbr.y!=0.) {
         if (studioBackface(m,-ray.d)) color=vec3(0);
-        else color=surfaceAt(h,ray,width+pitch*h.t,basis(ray.d),false).emission*lampSpecScale(m);
+        else color=surfaceAt(h,ray,width+pitch*h.t,basis(ray.d),false,false).emission*lampSpecScale(m);
         return true;
     }
     if (m.finish.w==4. || (m.finish.w<=0. && (m.medium.w>1. || m.pbr.y!=0. || peak(m.emit.xyz)<=0.))) return false;
@@ -103,6 +130,15 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
             Object m=objects[hit.id];
             if (hasHoldout && depth==0u && p.mask==1u && isHoldout(m)) {
                 vec3 bg=cam.backdrop!=none ? aux[pixel].xyz : vec3(0);
+                if (hasPrint && m.lamp.x>0.) {
+                    bg*=1.-m.lamp.x;
+                    vec3 ink=m.cone.xyz;
+                    if (hasMaps && m.maps.x>0.) {
+                        Surface hs=surfaceAt(hit,r,width+p.spread*hit.t,axes,true,false);
+                        ink*=hs.base/max(m.base.xyz,vec3(1.e-5));
+                    }
+                    bg+=printNegative(ink)*(m.lamp.x/max(1.e-5,cam.quality.w));
+                }
                 result.light+=p.weight*bg;
                 break;
             }
@@ -143,7 +179,7 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
             }
             if (terminal) break;
             width+=p.spread*hit.t;
-            Surface s=surfaceAt(hit,r,width,depth==0u ? axes : basis(r.d),depth==0u && p.mask==1u);
+            Surface s=surfaceAt(hit,r,width,depth==0u ? axes : basis(r.d),depth==0u && p.mask==1u,depth<2u);
             if (hasGlass && m.medium.w>1. && m.media.w==0. && !s.front &&
                 media.n>0u && media.id[media.n-1u]!=hit.id) {
                 p.inside=mediumStep(media,hit.id,false);
@@ -178,7 +214,18 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
             if (depth==0u) {
                 result.normalZ.xyz=s.axes[2];
                 vec3 tint=s.base*mix(s.ao,1.,s.metal);
+                if (hasFuzz && !isGlass && m.finish.w==0. && m.fuzz.w>0.) {
+                    float ef=fuzzLtc(max(1.e-5,saturate(dot(-r.d,s.axes[2]))),clamp(m.surface.x,.01,1.)).z;
+                    tint=mix(tint,saturate(m.fuzz.xyz)*s.ao,saturate(saturate(m.fuzz.w)*ef));
+                }
                 result.tintRough=isGlass ? vec4(1,1,1,-.5) : vec4(max(tint,vec3(.002)),s.rough);
+                if (hasPrint && m.finish.w==0. && m.lamp.x>0.) {
+                    vec3 ink=m.cone.xyz;
+                    if (hasMaps && m.maps.x!=0.) ink*=s.base/max(m.base.xyz,vec3(1.e-5));
+                    result.light+=printNegative(ink)*(m.lamp.x/max(1.e-5,cam.quality.w));
+                    if (m.lamp.x>=1.) break;
+                    p.weight*=1.-m.lamp.x;
+                }
             }
             uint bounce=4u|(4u<<uint(m.closeY.w));
             if (isGlass) {

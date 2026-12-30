@@ -12,6 +12,10 @@ struct Closure {
     vec2 alpha;
     float ps;
     float pc;
+    float pf;
+    float fuzzWeight;
+    vec3 fuzzColor;
+    vec3 fuzzLtc;
     float coat;
     float gloss;
     float through;
@@ -77,6 +81,56 @@ vec2 energy(vec3 v, float rough, float aniso) {
     vec2 a = mix(energyGrid(k, cell, d), energyGrid(k + 1u, cell, d), ft);
     vec2 b = mix(energyGrid(k + 5u, cell, d), energyGrid(k + 6u, cell, d), ft);
     return mix(a, b, s - float(i));
+}
+
+// Zeltner, Burley & Chiang (2022) 32x32x3 LTC sheen (mirrors src/linux/trace/fuzz.h).
+vec3 fuzzTexel(uint r, uint c) {
+    uint i = 3u * (r * 32u + c);
+    return vec3(tables.fuzz[i], tables.fuzz[i + 1u], tables.fuzz[i + 2u]);
+}
+
+vec3 fuzzLtc(float nv, float rough) {
+    float r = clamp(rough, 0.01, 1.0) * 31.0;
+    float c = saturate(nv) * 31.0;
+    uint ri = uint(min(30.0, floor(r)));
+    uint ci = uint(min(30.0, floor(c)));
+    float rf = saturate(r - float(ri));
+    float cf = saturate(c - float(ci));
+    vec3 a = mix(fuzzTexel(ri, ci), fuzzTexel(ri, ci + 1u), cf);
+    vec3 b = mix(fuzzTexel(ri + 1u, ci), fuzzTexel(ri + 1u, ci + 1u), cf);
+    return mix(a, b, rf);
+}
+
+float fuzzEvalLtc(vec3 v, vec3 l, float aInv, float bInv) {
+    if (l.z <= 0.0 || aInv < 1e-5) return 0.0;
+    float xy2 = v.x * v.x + v.y * v.y;
+    float lx = l.x, ly = l.y;
+    if (xy2 > 1e-10) {
+        float inv = 1.0 / sqrt(xy2);
+        float tx = v.x * inv, ty = v.y * inv;
+        lx = tx * l.x + ty * l.y;
+        ly = -ty * l.x + tx * l.y;
+    }
+    float wx = aInv * lx + bInv * l.z;
+    float wy = aInv * ly;
+    float len2 = wx * wx + wy * wy + l.z * l.z;
+    if (!(len2 > 1e-20)) return 0.0;
+    float q = aInv / len2;
+    return (l.z / pi) * (q * q);
+}
+
+vec3 fuzzSampleLtc(vec3 v, vec2 xy, float uz, float aInv, float bInv) {
+    vec3 s = vec3(xy.x - uz * bInv, xy.y, uz * aInv);
+    float len2 = dot(s, s);
+    if (!(len2 > 1e-20)) return vec3(0.0, 0.0, 1.0);
+    s *= 1.0 / sqrt(len2);
+    float xy2 = v.x * v.x + v.y * v.y;
+    if (xy2 > 1e-10) {
+        float inv = 1.0 / sqrt(xy2);
+        float tx = v.x * inv, ty = v.y * inv;
+        return vec3(tx * s.x - ty * s.y, ty * s.x + tx * s.y, s.z);
+    }
+    return s;
 }
 
 // Two-interface Airy film in RGB. Roughness and aperture-scale thickness
@@ -162,6 +216,10 @@ Closure finish(uint id, Surface s, vec3 view) {
     l.alpha = vec2(0.0004);
     l.ps = 0.0;
     l.pc = 0.0;
+    l.pf = 0.0;
+    l.fuzzWeight = 0.0;
+    l.fuzzColor = vec3(0.0);
+    l.fuzzLtc = vec3(0.0);
     l.coat = 0.0;
     l.gloss = 0.0;
     l.through = 0.0;
@@ -191,6 +249,7 @@ Closure finish(uint id, Surface s, vec3 view) {
         return l;
     }
     l.through = inst ? max(0.0, objects[id].lamp.z) : 0.0;
+    float under = peak(l.kd);
     if (hasGloss) {
         float n = objects[id].film.w;
         float f0 = sq((1.0 - n) / (1.0 + n));
@@ -220,6 +279,7 @@ Closure finish(uint id, Surface s, vec3 view) {
         l.tail = mix(l.tailDiel, 1.0, s.metal);
         l.f0 = mix(dielF0, s.base, s.metal);
         l.kd *= 1.0 - s.metal;
+        under = peak(l.kd);
         if (peak(l.f0) > 0.0 || l.tail > 0.0 || l.coat > 0.0) {
             float aniso = objects[id].optic.x;
             float a = sqrt(1.0 - 0.92 * abs(aniso));
@@ -247,6 +307,7 @@ Closure finish(uint id, Surface s, vec3 view) {
             float ws = peak(trans * albedo);
             float wd = peak(trans * l.remaining * l.kd);
             float wt = wc + ws + wd;
+            under = wt;
             if (wt > 1e-6) {
                 if (hasCoat && l.coat > 0.0) {
                     l.pc = clamp(wc / wt, l.coat * mix(0.25, 0.05, coatRough), 0.95);
@@ -256,6 +317,28 @@ Closure finish(uint id, Surface s, vec3 view) {
                         ? 1.0
                         : clamp(ws / max(ws + wd, 1e-6), mix(0.25, 0.05, rough), 0.98);
                     l.ps = (1.0 - l.pc) * share;
+                }
+            }
+        }
+    }
+    if (hasFuzz && inst) {
+        float fwRaw = objects[id].fuzz.w;
+        if (fwRaw > 0.0) {
+            float fw = saturate(fwRaw);
+            vec3 ltc = fuzzLtc(l.view.z, clamp(objects[id].surface.x, 0.01, 1.0));
+            if (ltc.x >= 1e-5 && ltc.z >= 1e-5) {
+                vec3 fc = saturate(objects[id].fuzz.xyz) * s.ao;
+                l.fuzzWeight = fw;
+                l.fuzzColor = fc;
+                l.fuzzLtc = ltc;
+                float wf = fw * ltc.z * peak(fc);
+                float wu = (1.0 - fw * ltc.z) * under;
+                if (wf > 1e-6) {
+                    float pf = wu <= 1e-6 ? 1.0 : clamp(wf / (wf + wu), 0.05 * fw, 0.95);
+                    l.pf = pf;
+                    float keep = 1.0 - pf;
+                    l.pc *= keep;
+                    l.ps *= keep;
                 }
             }
         }
@@ -317,7 +400,8 @@ Response evaluate(Closure l, vec3 d, mat3 axes) {
     if (hasC) {
         coat = mix(coat, l.coatReturn * coatPath(l.id, max(1e-5, abs(dcDir.z))), l.coat);
     }
-    float pd = max(0.0, 1.0 - l.ps - l.pc);
+    float pf = (hasFuzz && l.pf > 0.0) ? min(l.pf, max(0.0, 1.0 - l.ps - l.pc)) : 0.0;
+    float pd = max(0.0, 1.0 - l.ps - l.pc - pf);
     if (wi.z > 0.0 || l.through > 0.0) {
         float diffuse = (wi.z >= 0.0 ? 1.0 - l.through : l.through) * abs(wi.z) / pi;
         e.pdf = diffuse * pd;
@@ -341,7 +425,7 @@ Response evaluate(Closure l, vec3 d, mat3 axes) {
                 e.matte = l.kd * diffScale * diffuse * coat;
             }
             e.spec = pdf * f * smith(wi, l.alpha) * l.boost * coat;
-            if (l.kind == 0.0 && objects[l.id].cone.w == 8.0) {
+            if (l.kind == 0.0 && objects[l.id].cone.w == 8.0 && !(hasFuzz && l.fuzzWeight > 0.0)) {
                 // Convex Charlie NDF / Neubelt visibility blend under the coat (knit).
                 float power = 2.0 / (1.0 + sqrt(l.alpha.x * l.alpha.y));
                 float pile = (2.0 + power) * pow(saturate(1.0 - h.z * h.z), 0.5 * power) / tau;
@@ -375,6 +459,16 @@ Response evaluate(Closure l, vec3 d, mat3 axes) {
             * smith(dcDir, axis) * l.coatBoost;
         e.pdf += l.pc * dc;
     }
+    if (hasFuzz && l.fuzzWeight > 0.0) {
+        float att = 1.0 - l.fuzzWeight * l.fuzzLtc.z;
+        e.matte *= att;
+        e.spec *= att;
+        if (wi.z > 0.0) {
+            float df = fuzzEvalLtc(l.view, wi, l.fuzzLtc.x, l.fuzzLtc.y);
+            e.matte += l.fuzzColor * (l.fuzzWeight * l.fuzzLtc.z * df);
+            e.pdf += pf * df;
+        }
+    }
     return e;
 }
 
@@ -382,6 +476,10 @@ vec3 scatter(Closure l, Net n, uint key, float z, mat3 axes) {
     float b = draw(n, key + 9u);
     float a = draw(n, key + 8u);
     vec2 xy = disk(a, b);
+    float pf = (hasFuzz && l.pf > 0.0) ? min(l.pf, max(0.0, 1.0 - l.ps - l.pc)) : 0.0;
+    if (hasFuzz && pf > 0.0 && z >= 1.0 - pf) {
+        return axes * fuzzSampleLtc(l.view, xy, sqrt(max(0.0, 1.0 - b)), l.fuzzLtc.x, l.fuzzLtc.y);
+    }
     if (hasGloss && z < l.ps + l.pc) {
         bool useCoat = hasCoat && l.coat > 0.0 && z < l.pc;
         mat3 frame = useCoat ? l.coatAxes : axes;
@@ -389,7 +487,8 @@ vec3 scatter(Closure l, Net n, uint key, float z, mat3 axes) {
         vec2 ax = useCoat ? vec2(l.gloss) : l.alpha;
         return frame * reflect(-v, normalSample(v, ax, xy));
     }
-    float side = z < 1.0 - l.through * max(0.0, 1.0 - l.ps - l.pc) ? 1.0 : -1.0;
+    float pd = max(0.0, 1.0 - pf - l.ps - l.pc);
+    float side = z < (1.0 - pf) - l.through * pd ? 1.0 : -1.0;
     return axes * vec3(xy, side * sqrt(max(0.0, 1.0 - b)));
 }
 // 8-slot equal-priority nested dielectric stack (mirrors closure.wgsl.inc;

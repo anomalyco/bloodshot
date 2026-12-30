@@ -12,6 +12,9 @@ layout(constant_id=9) const bool hasHoldout=false;
 layout(constant_id=10) const bool hasDispersion=false;
 layout(constant_id=11) const bool hasTriplanar=false;
 layout(constant_id=12) const bool hasSpecAa=false;
+layout(constant_id=13) const bool hasFuzz=false;
+layout(constant_id=14) const bool hasPom=false;
+layout(constant_id=15) const bool hasPrint=false;
 
 struct Object {
     vec4 x,y,z,offset,base,emit,medium,finish,optic,detail,maps,pbr,coat,film;
@@ -48,7 +51,7 @@ layout(std430,binding=1) readonly buffer Instances { Object objects[]; };
 layout(std430,binding=2) readonly buffer Indices { uint indices[]; };
 layout(std430,binding=3) readonly buffer Vertices { Vertex vertices[]; };
 layout(std430,binding=4) readonly buffer Metadata { vec4 metadata[]; };
-layout(std430,binding=5) readonly buffer Tables { uint net[65536]; vec2 energy[]; } tables;
+layout(std430,binding=5) readonly buffer Tables { uint net[65536]; vec2 energy[39200]; float fuzz[3072]; } tables;
 layout(std430,binding=6) buffer OutputPixels { Pixel pixels[]; };
 layout(std430,binding=7) readonly buffer Backdrop { vec4 aux[]; };
 layout(binding=8) uniform accelerationStructureEXT scene;

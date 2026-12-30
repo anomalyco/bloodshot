@@ -40,7 +40,8 @@ static_assert(sizeof(Tile)==16);
 enum { Ring=8, Variants=8, BS_MAP_PLANES=16,
        MapsOn=1, GlossOn=2, GlassOn=4, CoatOn=8, SunOn=16, AlphaOn=32,
        FogOn=64, ClearShadow=128, Painted=256, HoldoutOn=512, DispersionOn=1024,
-       TriOn=2048, SpecAaOn=4096, Specializations=13 };
+       TriOn=2048, SpecAaOn=4096, FuzzOn=8192, PomOn=16384, PrintOn=32768,
+       Specializations=16 };
 typedef struct {
   VkBuffer handle;
   VkDeviceMemory memory;

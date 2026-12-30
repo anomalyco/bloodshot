@@ -1,5 +1,6 @@
 #include "internal.h"
 #include "denoise.h"
+#include "../fuzz.h"
 #include "../../../gpu/light_tree.h"
 #include <stdio.h>
 #include <stdatomic.h>
@@ -80,12 +81,12 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
     }
     if (m->cone.w==6 && !m->finish.w) return "Vulkan does not support fiber shading";
     if (m->close_z.w || peak(m->media.xyz)>0) return "Vulkan does not support subsurface scattering";
-    if (m->fuzz.w) return "Vulkan does not support fuzz";
-    if (m->finish.y || m->detail.w || m->x.w || m->z.w || m->y.w ||
-        ((!m->finish.w || pt_is_holdout(m)) && m->lamp.x))
-      return "Vulkan does not support procedural surface detail or print";
+    if (m->finish.y || m->detail.w || m->x.w || m->z.w || m->y.w)
+      return "Vulkan does not support procedural surface detail";
     if (m->finish.w && (m->aux_maps.x || m->aux_maps.y)) return "Vulkan requires auxiliary maps on ordinary instances";
-    if (m->aux_maps.z && m->aux_maps.w) return "Vulkan does not support parallax occlusion";
+    if (!m->finish.w && m->fuzz.w>0.f) key|=FuzzOn;
+    if (!m->finish.w && m->aux_maps.z>0.f && m->aux_maps.w>0.f) key|=PomOn;
+    if ((!m->finish.w || pt_is_holdout(m)) && m->lamp.x>0.f) key|=PrintOn;
     bool alpha=pt_alpha_binding(m)!=0.f;
     if (alpha && m->finish.w) return "Vulkan requires alpha maps on ordinary instances";
     if (m->medium.w>1 && (peak(m->scatter.xyz)>0 || (!alpha && m->optic.w>0)))
@@ -101,11 +102,11 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
     if (m->finish.x) key|=CoatOn;
     if (m->film.w!=1 || m->emit.w || m->finish.x || m->base.w>0 || m->pbr.x || m->pbr.z) key|=GlossOn;
   }
-  if (!(key&MapsOn)) key&=~(TriOn|SpecAaOn);
+  if (!(key&MapsOn)) key&=~(TriOn|SpecAaOn|PomOn);
   // The transport comparison mode asks for a single unspecialized path.
   // Keep shadow behavior, fog, and dispersion tied to the scene (DispersionOn
   // disables autoClearShadow), even on this variant.
-  if (e->control&Generic) key|=MapsOn|GlossOn|GlassOn|CoatOn|SunOn|AlphaOn|Painted|HoldoutOn|TriOn|SpecAaOn;
+  if (e->control&Generic) key|=MapsOn|GlossOn|GlassOn|CoatOn|SunOn|AlphaOn|Painted|HoldoutOn|TriOn|SpecAaOn|FuzzOn|PomOn|PrintOn;
   *bits=key;
   return NULL;
 }
@@ -142,12 +143,18 @@ static const char *capacity(const Vulkan *v,const Exposure *e,unsigned bits) {
 static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_bytes,unsigned bits) {
   const World *w=e->world;
   if (!v->tables.handle) {
+    // Matches std430 Tables { uint net[65536]; vec2 energy[39200]; float fuzz[3072]; }.
+    static_assert(sizeof pt_sobol==65536u*sizeof(uint32_t));
+    static_assert(sizeof(V2)==8u);
+    static_assert(sizeof k_fuzz_ltc==3072u*sizeof(float));
     size_t n;
     const void *energy=pt_energy(&n);
-    size_t bytes=sizeof pt_sobol+n;
+    if (n!=39200u*sizeof(V2)) return "Vulkan energy LUT size mismatch";
+    size_t bytes=sizeof pt_sobol+n+sizeof k_fuzz_ltc;
     BS_CHECK(bs_vk_buffer(v,&v->lookup,bytes,VK_BUFFER_USAGE_TRANSFER_SRC_BIT,true));
     memcpy(v->lookup.host,pt_sobol,sizeof pt_sobol);
     memcpy((char *)v->lookup.host+sizeof pt_sobol,energy,n);
+    memcpy((char *)v->lookup.host+sizeof pt_sobol+n,k_fuzz_ltc,sizeof k_fuzz_ltc);
     BS_CHECK(bs_vk_buffer(v,&v->tables,bytes,BS_STORAGE|VK_BUFFER_USAGE_TRANSFER_DST_BIT,false));
     VkBufferCopy copy={0,0,bytes};
     v->fn.CmdCopyBuffer(v->cmd,v->lookup.handle,v->tables.handle,1,&copy);

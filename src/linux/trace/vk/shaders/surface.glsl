@@ -22,7 +22,7 @@ vec2 normalVar(float nlen,float strength,float aa,float kept) {
     }
     return nlen>.05 && nlen<.999 ? vec2((1.-nlen)/nlen*sq(min(strength,1.5)),1.) : vec2(0);
 }
-Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster) {
+Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) {
     Object m=objects[h.id];
     uvec3 ix=corners(h.id,h.tri);
     Vertex a=vertices[ix.x],b=vertices[ix.y],c=vertices[ix.z];
@@ -72,6 +72,14 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster) {
             if (hasSpecAa) aa=uintBitsToFloat(cam.tree[slot+1u]);
         }
         bool useTri=hasTriplanar && triScale>0.;
+        vec2 coatUv=uv;
+        if (hasPom && allowPom && !useTri && inst && m.aux_maps.z>0. && m.aux_maps.w>0. &&
+            (m.maps.x!=0. || m.maps.y!=0. || m.maps.z!=0. || m.pbr.x!=0. || m.pbr.y!=0. ||
+             m.pbr.z!=0. || m.scatter.w!=0. || m.aux_maps.x!=0. || m.aux_maps.y!=0.)) {
+            uv=pomUv(m.aux_maps.z,m.aux_maps.w,uv,dx,dy,ab,ac,u,v,m.maps.w,f,-r.d);
+            // Thin glaze (clearcoat <= 0.3) follows substrate POM; thick lacquer stays flush.
+            if (m.finish.x<=.3) coatUv=uv;
+        }
         float triK=(hasTriplanar && hasSpecAa && useTri && aa>0.) ? triKept(n) : 1.;
         float flipY=(floatBitsToUint(m.pbr.w)&0x80000000u)!=0u ? -1. : 1.;
         // One anisotropic gather site bounds code size even when the
@@ -87,7 +95,7 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster) {
                 if (i==1 || i==6) triDelta=triNormalDelta(refs[i],s.point,n,triScale,width,flipY,strength);
                 else value=triMap(refs[i],s.point,n,triScale,width,i==0 || i==4);
             } else {
-                value=footprintMap(refs[i],i==0 || i==4,uv,dx,dy);
+                value=footprintMap(refs[i],i==0 || i==4,(hasPom && (i==6 || i==7)) ? coatUv : uv,dx,dy);
             }
             if (i==0) s.base*=value;
             if (i==2) s.rough*=value.x;

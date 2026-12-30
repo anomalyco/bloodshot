@@ -108,3 +108,49 @@ vec4 triNormalDelta(float ref,vec3 wp,vec3 n,float scale,float pitch,float flipY
     }
     return vec4(d-n*dot(n,d),lenAcc);
 }
+
+// Parallax occlusion mapping (mirrors src/linux/trace/surface_detail.h:pom_uv).
+vec2 pomUv(float ref,float heightScale,vec2 uv,vec2 dx,vec2 dy,
+           vec3 ab,vec3 ac,vec2 du,vec2 dv,float scale,mat3 f,vec3 view) {
+    float det=du.x*dv.y-du.y*dv.x;
+    if (!(abs(det)>1.e-12) || !(abs(scale)>1.e-6)) return uv;
+    vec3 vt=view*f;
+    float graze=smoothstep(.15,.45,vt.z);
+    if (graze<=0.) return uv;
+    vec2 dims=metadata[mapHeader(ref,false)].xy;
+    float footPx=max(length(dx*dims),length(dy*dims));
+    if (!(footPx<4.)) return uv;
+    float lodFade=1.-smoothstep(2.,4.,footPx);
+    float eff=heightScale*graze*lodFade;
+    if (eff<=1.e-7) return uv;
+    float invDet=1./det;
+    float worldU=max(length((ab*dv.y-ac*du.y)*invDet),1.e-6);
+    float worldV=max(length((ac*du.x-ab*dv.x)*invDet),1.e-6);
+    float denomZ=max(vt.z,.25);
+    vec2 p=clamp(vec2(-vt.x*(scale/worldU),vt.y*(scale/worldV))*(eff/denomZ),vec2(-16.),vec2(16.));
+    int steps=int(mix(20.,6.,saturate(vt.z)));
+    float layerD=1./float(steps);
+    vec2 deltaUv=p*layerD;
+    float lod=max(0.,log2(max(footPx,1.e-6)));
+    vec2 curUv=uv,prevUv=uv;
+    float curLayer=0.,prevLayer=0.;
+    float curDepth=1.-saturate(textureMap(ref,false,curUv,lod).x);
+    for (int i=0;i<steps && curLayer<curDepth;i++) {
+        prevUv=curUv; prevLayer=curLayer;
+        curUv+=deltaUv; curLayer+=layerD;
+        curDepth=1.-saturate(textureMap(ref,false,curUv,lod).x);
+    }
+    if (curLayer>prevLayer && curLayer>=curDepth) {
+        float loL=prevLayer,hiL=curLayer;
+        vec2 loUv=prevUv,hiUv=curUv;
+        for (int b=0;b<4;b++) {
+            float midL=.5*(loL+hiL);
+            vec2 midUv=.5*(loUv+hiUv);
+            float midD=1.-saturate(textureMap(ref,false,midUv,lod).x);
+            if (midL<midD) { loL=midL; loUv=midUv; }
+            else { hiL=midL; hiUv=midUv; }
+        }
+        curUv=.5*(loUv+hiUv);
+    }
+    return curUv;
+}
