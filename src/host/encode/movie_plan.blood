@@ -10,7 +10,7 @@ priv struct MovieTrimPlan {
     priv actual_to: Rational
     priv start_moved: bool
     priv end_moved: bool
-    priv to_eof: bool
+    priv video_to_eof: bool
     priv start_idx: u64
     priv end_idx: u64
     priv video_packets: u64
@@ -28,9 +28,10 @@ priv struct MovieTrimPlan {
 ///   demuxer (initial priming when `start_pts == 0`, or packets with `end > start_dts` when
 ///   seeking to a keyframe with `start_pts > 0`).
 /// - `audible_packets`: packets with `actual_from < end` (including any packet straddling
-///   `actual_from`, which lands at negative shifted PTS with `Skip Samples`) and, when bounded,
-///   `end <= actual_to`. Adjacent trims `[0, T)` and `[T, U)` therefore partition audio packets
-///   with zero duplicates and zero loss.
+///   `actual_from`, which lands at negative shifted PTS with `Skip Samples`) and, whenever `--to`
+///   was explicitly specified (even when equal to video EOF), `end <= actual_to`. When `--to` is
+///   omitted, all remaining audio packets are kept through audio EOF. Adjacent trims `[0, T)` and
+///   `[T, U)` therefore partition audio packets with zero duplicates and zero loss.
 @derive(Copy, Eq)
 priv struct MovieTrimAudioPlan {
     priv preroll_packets: u64
@@ -213,17 +214,17 @@ priv fn plan_movie_trim(probe: MovieProbe, packets: [MoviePacket], spec: MovieTr
                 "keyframe at PTS $best_pts has open-GOP leading frames (packet $i PTS ${packets[i].pts}); refusing lossy cut")
         }
     }
-    let to_eof = match spec.to_s {
+    let video_to_eof = match spec.to_s {
         .None => true,
         .Some(req_to) => rat_eq(req_to, stream_end),
     }
-    if to_eof {
+    if video_to_eof {
         let dur_ts = max_end_pts - best_pts
         let dur_s = ticks_to_seconds(dur_ts, tb)?
         return MovieTrimPlan {
             requested_from: spec.from_s, requested_to: spec.to_s,
             actual_from: actual_from, actual_to: stream_end,
-            start_moved: start_moved, end_moved: false, to_eof: true,
+            start_moved: start_moved, end_moved: false, video_to_eof: true,
             start_idx: start_idx, end_idx: packets.len(),
             video_packets: packets.len() - start_idx,
             video_duration_ts: dur_ts, video_duration: dur_s,
@@ -277,7 +278,7 @@ priv fn plan_movie_trim(probe: MovieProbe, packets: [MoviePacket], spec: MovieTr
     MovieTrimPlan {
         requested_from: spec.from_s, requested_to: spec.to_s,
         actual_from: actual_from, actual_to: actual_to,
-        start_moved: start_moved, end_moved: end_moved, to_eof: end_idx == n,
+        start_moved: start_moved, end_moved: end_moved, video_to_eof: end_idx == n,
         start_idx: start_idx, end_idx: end_idx,
         video_packets: end_idx - start_idx,
         video_duration_ts: dur_ts, video_duration: dur_s,
@@ -302,6 +303,9 @@ priv fn plan_movie_trim_audio(
     }
     let raw_dts_s = ticks_to_seconds(plan.start_dts, probe.video.time_base)?
     let seek_dts_s = if rat_lt(raw_dts_s, plan.actual_from) { raw_dts_s } else { plan.actual_from }
+    // Explicit --to always bounds audio at actual_to, even when --to equals video EOF;
+    // only an omitted --to copies audio through its own EOF.
+    let audio_bounded = plan.requested_to.is_some()
     let preroll: u64 = 0u64
     let audible: u64 = 0u64
     let last_kept_end: Option<i64> = .None
@@ -317,7 +321,7 @@ priv fn plan_movie_trim_audio(
             }
             continue
         }
-        if plan.to_eof || rat_le(p_end_s, plan.actual_to) {
+        if !audio_bounded || rat_le(p_end_s, plan.actual_to) {
             audible += 1u64
             last_kept_end = .Some(p_end)
         } else if first_dropped_end.is_none() {
@@ -328,25 +332,31 @@ priv fn plan_movie_trim_audio(
         fail proj_problem("invalid", "to", "no audio packet ends inside the requested trim window")
     }
     let drop_after: Option<i64> = .None
-    if !plan.to_eof {
-        if first_dropped_end is .Some(drop_end) && last_kept_end is .Some(keep_end) {
-            let .Some(from_ticks_r) = proj_rf_rat_div_o(plan.actual_from, aud.time_base) else {
-                fail proj_problem("invalid", "timing", "audio trim offset overflow")
+    if audio_bounded {
+        if first_dropped_end is .Some(drop_end) {
+            if last_kept_end is .Some(keep_end) {
+                let .Some(from_ticks_r) = proj_rf_rat_div_o(plan.actual_from, aud.time_base) else {
+                    fail proj_problem("invalid", "timing", "audio trim offset overflow")
+                }
+                let from_ticks = if plan.start_pts == 0 { 0 } else { rat_floor(from_ticks_r) }
+                let keep_shifted = try { keep_end.checked_sub(from_ticks)? } catch {
+                    std.Overflow {} => fail proj_problem("invalid", "timing", "audio trim cutoff overflow")
+                }
+                let drop_shifted = try { drop_end.checked_sub(from_ticks)? } catch {
+                    std.Overflow {} => fail proj_problem("invalid", "timing", "audio trim cutoff overflow")
+                }
+                let gap = if drop_shifted > keep_shifted { drop_shifted - keep_shifted } else { 0 }
+                // Place cutoff midway between the last kept and first dropped packet end so a 1-tick
+                // rounding difference in FFmpeg's -ss timestamp shift cannot flip a boundary packet.
+                drop_after = .Some(keep_shifted + gap / 2)
             }
-            let from_ticks = if plan.start_pts == 0 { 0 } else { rat_floor(from_ticks_r) }
-            let keep_shifted = try { keep_end.checked_sub(from_ticks)? } catch {
-                std.Overflow {} => fail proj_problem("invalid", "timing", "audio trim cutoff overflow")
-            }
-            let drop_shifted = try { drop_end.checked_sub(from_ticks)? } catch {
-                std.Overflow {} => fail proj_problem("invalid", "timing", "audio trim cutoff overflow")
-            }
-            let gap = if drop_shifted > keep_shifted { drop_shifted - keep_shifted } else { 0 }
-            // Place cutoff midway between the last kept and first dropped packet end so a 1-tick
-            // rounding difference in FFmpeg's -ss timestamp shift cannot flip a boundary packet.
-            drop_after = .Some(keep_shifted + gap / 2)
         }
     }
-    let end_s = if rat_lt(src_a_end, plan.actual_to) { src_a_end } else { plan.actual_to }
+    let end_s = if !audio_bounded || rat_lt(src_a_end, plan.actual_to) {
+        src_a_end
+    } else {
+        plan.actual_to
+    }
     let exp_dur = try { rat_sub(end_s, plan.actual_from)? } catch {
         RationalError { .. } => fail proj_failed("audio duration overflow")
     }

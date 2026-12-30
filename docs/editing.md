@@ -306,8 +306,14 @@ before publishing atomically under the output directory lock.
   that the demuxer retains (initial priming at PTS `0`, or packets ending after
   the start keyframe's DTS when seeking) are counted as preroll, while packets
   with `actual_from < pts + duration <= actual_to` (including a packet
-  straddling `actual_from`) are counted as audible. Adjacent trims `[0, T)` and
-  `[T, U)` therefore partition audio packets with no duplicates or loss.
+  straddling `actual_from`) are counted as audible. An explicit `--to` applies
+  this audio cutoff even when `--to` equals video EOF, so audio tails extending
+  past the video end (including a trailing AAC packet whose raw `pts + duration`
+  exceeds `--to`) are dropped rather than leaked. Omitting `--to` copies both
+  video and audio through their own EOFs (keeping any trailing audio tail and
+  verifying audio duration against the source audio end). Adjacent trims
+  `[0, T)` and `[T, U)` therefore partition audio packets with no duplicates or
+  loss.
 - **`join`:** takes two or more inputs and refuses before staging—naming the
   differing field—when video codec, codec tag, profile, level, size, SAR, pixel
   format, field order, color tags (`color_range`, `color_space`,
