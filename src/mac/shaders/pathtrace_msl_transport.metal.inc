@@ -469,9 +469,8 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                     balance=mis(last_pdf,projected_pdf(o,launch));
                 else if (last_pdf>0 && o.finish.w>0) {
                     float d2=sq(hit.distance+last_dist);
-                    float lp=use_light_tree(bank)
-                        ? light_pdf_with_pmf(o,pos,r.direction,d2,light_tree_pmf(bank,last_lt_pos,last_lt_n,hit.instance_id))
-                        : light_pdf(o,pos,r.direction,d2);
+                    float pmf=finite_light_pmf(bank,objects,uint(cam.limits.y),last_lt_pos,last_lt_n,hit.instance_id);
+                    float lp=light_pdf_with_pmf(o,pos,r.direction,d2,pmf);
                     balance=mis(last_pdf,lp);
                 }
                 flux=screen ? screen_flux(o,hit,vertices,indices,bank,r.direction,width+spread*hit.distance,time) :

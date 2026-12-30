@@ -241,6 +241,218 @@ inline float light_tree_pmf(device const MapBank &bank, float3 p, float3 n, uint
     return 0.f;
 }
 
+// Below BS_LIGHT_TREE_AUTO_MIN (16 finite lights, plus up to 1 distant sun),
+// evaluate exact per-emitter local importance directly so away-facing strong
+// spotlights and one-sided panels cannot starve weak local lights (and without
+// merged-cone bloat). Above this cap, forced-off BLOODSHOT_LIGHT_TREE=0 keeps
+// the O(log N) global CDF.
+constant uint kSmallLightPickMax = 16u;
+
+inline bool is_distant_light(device const Object &lamp) {
+    return lamp.finish.w == 4.f || lamp.finish.w == 6.f;
+}
+
+// Strictly conservative local importance weight for a finite emitter at (p, n).
+// Returns 0 only when the emitter is disabled or cannot contribute to (p, n).
+inline float small_light_weight(device const Object &lamp, float3 p, float3 n) {
+    if (!(lamp.ny.w > 0.f)) return 0.f;
+    float3 e = max(lamp.emit.rgb, float3(0.f));
+    float energy = 0.5f * (lum(e) + peak(e));
+    if (!(energy > 0.f)) return 0.f;
+
+    float kind = lamp.finish.w;
+    float3 toC = lamp.origin.xyz - p;
+    float d2c = dot(toC, toC);
+    bool hasN = dot(n, n) > 0.25f;
+    float3 z = lamp.z.xyz;
+    float z2 = dot(z, z);
+    bool validZ = z2 > 1e-24f && (as_type<uint>(z2) & 0x7fffffffu) < 0x7f800000u;
+    if (validZ) z *= rsqrt(z2);
+
+    float r = 0.f, r2 = 0.f, flux = 0.f, d2eff = 1.f;
+    bool omni = true, two = false, hasCone = false;
+    float cosE = -1.f, cosOuter = -1.f, cosIn = 1.f;
+    if (kind == 8.f) {
+        r = max(0.f, lamp.lamp.z);
+        r2 = r * r;
+        flux = energy;
+        d2eff = max(d2c + max(0.f, lamp.cone.z), max(0.25f * r2, 1e-4f));
+        float scaleEps = 1e-5f * max(1.f, sqrt(d2c) + r);
+        if (hasN && dot(n, toC) + r <= -scaleEps) return 0.f;
+        hasCone = validZ && lamp.cone.y >= 0.f;
+        omni = !hasCone;
+        if (hasCone) {
+            cosOuter = lamp.cone.y;
+            cosE = cosOuter;
+            cosIn = lamp.cone.x;
+            if (-dot(z, toC) + r <= -scaleEps) return 0.f;
+        }
+    } else {
+        float3 lx = lamp.x.xyz, ly = lamp.y.xyz;
+        float3 dp = lx + ly, dm = lx - ly;
+        r2 = 0.25f * max(dot(dp, dp), dot(dm, dm));
+        r = sqrt(r2);
+        flux = lamp.nx.w * energy * ((kind == 3.f || kind == 7.f) ? 0.25f : 1.f);
+        d2eff = max(d2c, max(0.25f * r2, 1e-4f));
+        float scaleEps = 1e-5f * max(1.f, sqrt(d2c) + r);
+        if (hasN) {
+            float extN = 0.5f * (abs(dot(n, lx)) + abs(dot(n, ly)));
+            if (dot(n, toC) + extN <= -scaleEps) return 0.f;
+        }
+        bool isSpot = validZ && kind == 5.f;
+        bool oneSided = validZ && kind == 2.f && lamp.cone.x > 0.f;
+        omni = !validZ;
+        two = validZ && !isSpot && !oneSided;
+        hasCone = isSpot;
+        cosE = isSpot ? lamp.cone.y : 0.f;
+        if (isSpot) {
+            cosOuter = lamp.cone.y;
+            cosIn = lamp.cone.x;
+            if ((lamp.cone.z > 0.f || lamp.cone.w > 0.f) && cosE > 0.f) {
+                float tanR = sqrt(max(0.f, 1.f - cosE * cosE)) / cosE;
+                float dx = lamp.cone.z > 0.f ? min(lamp.cone.z, tanR) : tanR;
+                float dy = lamp.cone.w > 0.f ? min(lamp.cone.w, tanR) : tanR;
+                float corner2 = dx * dx + dy * dy;
+                float rect = (4.f / pi) * atan((dx * dy) * rsqrt(1.f + corner2));
+                float boundOmega = 2.f * (1.f - cosE);
+                if (corner2 < tanR * tanR) {
+                    float invS = rsqrt(1.f + corner2);
+                    cosE = max(cosE, invS);
+                    boundOmega = 2.f * corner2 / ((1.f / invS) * (1.f + 1.f / invS));
+                }
+                if (boundOmega > 0.f) flux *= sqrt(max(1e-4f, min(1.f, rect / boundOmega)));
+            }
+        }
+        if ((isSpot || oneSided) && cosE >= 0.f) {
+            float extZ = 0.5f * (abs(dot(z, lx)) + abs(dot(z, ly)));
+            if (-dot(z, toC) + extZ <= -scaleEps) return 0.f;
+        }
+    }
+
+    float emitF = 1.f, recvF = 1.f;
+    if (d2c > r2 * 1.0002f && d2c > 1e-20f) {
+        float invDc = rsqrt(d2c);
+        float3 wi = toC * invDc;
+        float sinU = min(1.f, r * invDc);
+        float cosU = sqrt(max(0.f, 1.f - sinU * sinU));
+        if (!omni) {
+            float cosT = -dot(z, wi);
+            if (two) cosT = abs(cosT);
+            cosT = clamp(cosT, -1.f, 1.f);
+            float sinT = sqrt(max(0.f, 1.f - cosT * cosT));
+            float cosTp = lt_cos_sub(sinT, cosT, sinU, cosU);
+            if (cosTp <= cosE - 2e-4f) return 0.f;
+            if (hasCone) {
+                float beam = cosIn > cosOuter ? smoothstep(cosOuter, cosIn, cosTp + 2e-4f) : 1.f;
+                emitF = (kind == 8.f ? 1.f : max(cosTp, 1e-4f)) * max(beam, 1e-4f);
+            } else {
+                emitF = max(cosTp, 1e-4f);
+            }
+        }
+        if (hasN) {
+            float cosI = clamp(dot(n, wi), -1.f, 1.f);
+            float sinI = sqrt(max(0.f, 1.f - cosI * cosI));
+            float cosIp = lt_cos_sub(sinI, cosI, sinU, cosU);
+            if (cosIp <= -2e-4f) return 0.f;
+            recvF = max(cosIp, 1e-4f);
+        }
+    }
+    float imp = (flux * emitF * recvF) / d2eff;
+    // Bit-level check stays intact under MTLMathModeFast; 1e28 leaves headroom for 16-way sum.
+    uint bits = as_type<uint>(imp);
+    if (bits >= 0x80000000u || bits == 0u || bits > 0x7f800000u) return 0.f;
+    return bits == 0x7f800000u ? 1e28f : clamp(imp, 1e-28f, 1e28f);
+}
+
+// Keeps distant emitters (stars, directional disks) at their exact stored joint
+// PMF `ny.w` so distant_disk() and star BSDF-hit MIS stay unchanged, while
+// redistributing the finite-emitter mass by small_light_weight().
+inline bool small_light_sample(device const Object *objects, uint count,
+                               float3 p, float3 n, float u,
+                               thread uint &outIdx, thread float &outPmf) {
+    float distMass = 0.f, finMass = 0.f, wSumRaw = 0.f;
+    uint active = 0u, lastActive = 0u;
+    [[unroll(1)]] for (uint k = 0u; k < count; ++k) {
+        float pmf = objects[k].ny.w;
+        if (!(pmf > 0.f)) continue;
+        if (is_distant_light(objects[k])) { distMass += pmf; continue; }
+        finMass += pmf;
+        float w = small_light_weight(objects[k], p, n);
+        if (w > 0.f) { wSumRaw += w; ++active; lastActive = k; }
+    }
+    float allMass = distMass + finMass;
+    if (!(allMass > 0.f)) return false;
+    u = clamp(u, 0.f, 1.f - 0x1p-24f);
+    float pDistCond = distMass > 0.f ? (distMass / allMass) : 0.f;
+    if (distMass > 0.f && u < pDistCond) {
+        float target = (u / pDistCond) * distMass, run = 0.f;
+        uint chosen = 0u;
+        [[unroll(1)]] for (uint k = 0u; k < count; ++k) {
+            float pmf = objects[k].ny.w;
+            if (!(pmf > 0.f) || !is_distant_light(objects[k])) continue;
+            chosen = k;
+            run += pmf;
+            if (target < run) break;
+        }
+        outIdx = chosen;
+        outPmf = objects[chosen].ny.w;
+        return outPmf > 0.f;
+    }
+    if (active == 0u || !(wSumRaw > 0.f) || !(finMass > 0.f)) return false;
+    if (active == 1u) { outIdx = lastActive; outPmf = finMass; return true; }
+    float pf = 1.f - pDistCond;
+    if (!(pf > 0.f)) return false;
+    float uf = pDistCond > 0.f ? min((u - pDistCond) / pf, 1.f - 0x1p-24f) : u;
+    // Additive floor on strictly active lights matches light_tree_branch_prob's
+    // 1e-6 support clamp without a per-thread weight array or a third pass.
+    float floorW = 1e-6f * wSumRaw;
+    float wSum = wSumRaw + float(active) * floorW;
+    float target = uf * wSum, run = 0.f, chosenW = 0.f;
+    uint chosen = lastActive;
+    [[unroll(1)]] for (uint k = 0u; k < count; ++k) {
+        if (!(objects[k].ny.w > 0.f) || is_distant_light(objects[k])) continue;
+        float w = small_light_weight(objects[k], p, n);
+        if (!(w > 0.f)) continue;
+        float we = w + floorW;
+        chosen = k; chosenW = we;
+        run += we;
+        if (target < run) break;
+    }
+    outIdx = chosen;
+    outPmf = finMass * (chosenW / wSum);
+    return outPmf > 0.f;
+}
+
+inline float small_light_pmf(device const Object *objects, uint count,
+                             float3 p, float3 n, uint lightIdx) {
+    if (lightIdx >= count) return 0.f;
+    float finMass = 0.f, wSumRaw = 0.f, wTarget = 0.f;
+    uint active = 0u;
+    [[unroll(1)]] for (uint k = 0u; k < count; ++k) {
+        float pmf = objects[k].ny.w;
+        if (!(pmf > 0.f) || is_distant_light(objects[k])) continue;
+        finMass += pmf;
+        float w = small_light_weight(objects[k], p, n);
+        if (w > 0.f) {
+            wSumRaw += w;
+            ++active;
+            if (k == lightIdx) wTarget = w;
+        }
+    }
+    if (!(wTarget > 0.f) || active == 0u || !(wSumRaw > 0.f) || !(finMass > 0.f)) return 0.f;
+    if (active == 1u) return finMass;
+    float floorW = 1e-6f * wSumRaw;
+    return finMass * ((wTarget + floorW) / (wSumRaw + float(active) * floorW));
+}
+
+inline float finite_light_pmf(device const MapBank &bank, device const Object *objects,
+                              uint count, float3 p, float3 n, uint lightIdx) {
+    if (use_light_tree(bank)) return light_tree_pmf(bank, p, n, lightIdx);
+    if (count > 1u && count <= kSmallLightPickMax)
+        return small_light_pmf(objects, count, p, n, lightIdx);
+    return objects[lightIdx].ny.w;
+}
+
 // Same evaluation as distant_disk(), iterating only over the compact distant
 // emitter list so ray misses stay O(distant) instead of O(all lights).
 inline float3 distant_disk_tree(device const MapBank &bank, device const Object *objects,

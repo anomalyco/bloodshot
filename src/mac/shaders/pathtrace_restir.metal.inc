@@ -45,10 +45,13 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
         float pick=(u.z-cam.env.w)/rest;
         uint j=0;
         float p_sel=0;
+        uint lightCount=uint(cam.limits.y);
         if (use_light_tree(bank)) {
             if (!light_tree_sample(bank,objects,pos,light_tree_normal(m),pick,j,p_sel)) return dark;
+        } else if (lightCount>1u && lightCount<=kSmallLightPickMax) {
+            if (!small_light_sample(objects,lightCount,pos,light_tree_normal(m),pick,j,p_sel)) return dark;
         } else {
-            uint lo=0, hi=uint(cam.limits.y)-1;
+            uint lo=0, hi=lightCount-1;
             while (lo<hi) {
                 uint mid=(lo+hi)>>1;
                 if (pick>=objects[mid].nz.w) lo=mid+1;
@@ -115,7 +118,7 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
             l=delta/dist;
             if (!receives(m,l)) return dark;
             flux=emitted(lamp,point,-l,bank,m.footprint/dist);
-            pl=use_light_tree(bank) ? light_pdf_with_pmf(lamp,point,l,d2,p_sel) : light_pdf(lamp,point,l,d2);
+            pl=light_pdf_with_pmf(lamp,point,l,d2,p_sel);
             specularScale=lamp_specular_scale(lamp);
             ignore=lamp_ignore(lamp);
             if (lamp_is_hidden_field(lamp)) last=true; // no competing aperture

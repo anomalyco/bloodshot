@@ -422,7 +422,7 @@ __attribute__((noinline)) int eval_hetero_segment(
     last_pdf = lit && !lobe.sealed ? phase_value(lobe, d) : 0.f; last_dist = 0;
     // Fire and cold jets are not sampled above, so the bounce still has to bring their light.
     if (last_pdf > 0.f) fireMirror = 1;
-    if (has_light_tree) { last_lt_pos = p; last_lt_n = 0; }
+    if (has_lights) { last_lt_pos = p; last_lt_n = 0; }
     guideChain = false; fogPath = false;
     receiver = false; caustic = false;
     if (heteroScatters < hm.meta.z) { ++heteroScatters; ++limit; }

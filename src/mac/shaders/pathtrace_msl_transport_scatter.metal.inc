@@ -550,7 +550,7 @@
         if (!is_fiber(m) && (dot(refN,l)<=0 || (m.through==0 && dot(m.facet,l)<=0)) && (m.through==0 || bs.z<m.ps+m.pc)) break;
         Response f=evaluate(m,v,l);
         last_pdf=f.pdf; last_dist=0;
-        if (has_light_tree) { last_lt_pos=origin; last_lt_n=light_tree_normal(m); }
+        if (has_lights) { last_lt_pos=origin; last_lt_n=light_tree_normal(m); }
         if (last_pdf<1e-9f) break;
         if (probeW>0.f) f.diffuse*=1.f-probeW;
         float3 total=f.diffuse+f.gloss;
