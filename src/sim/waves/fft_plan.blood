@@ -1,0 +1,249 @@
+/// Precomputed radix-2 Cooley-Tukey FFT plan, row-vectorized SoA 2D FFT, and
+/// cache-tiled square transpose for `ocean_fft.blood` (100% bit-exact to the
+/// standard recurrence-twiddle radix-2 algorithm).
+namespace bloodshot
+
+/// Precomputed bit-reversal swap pairs and exact-recurrence twiddle factors.
+priv struct FftPlan {
+    priv n: u64
+    priv swaps: Vec<u32>
+    priv tw_re: Vec<f64>
+    priv tw_im: Vec<f64>
+}
+
+/// Reusable L1-resident row scratch for row-vectorized 2D SoA FFTs.
+priv struct FftScratch {
+    priv lo_re: Vec<f64>
+    priv lo_im: Vec<f64>
+    priv hi_re: Vec<f64>
+    priv hi_im: Vec<f64>
+}
+
+priv fn fft_scratch_new(n: u64) -> FftScratch {
+    FftScratch {
+        lo_re: Vec.filled<f64>(n, 0.0), lo_im: Vec.filled<f64>(n, 0.0),
+        hi_re: Vec.filled<f64>(n, 0.0), hi_im: Vec.filled<f64>(n, 0.0),
+    }
+}
+
+priv fn fft_plan_new(n: u64, inverse: bool) -> FftPlan {
+    let swaps = Vec.with_capacity<u32>(n)
+    let j: u64 = 0
+    for i in 1..n {
+        let bit = n >> 1
+        while (j & bit) != 0 { j = j ^ bit; bit = bit >> 1 }
+        j = j ^ bit
+        if i < j { swaps.push(i.to_u32()); swaps.push(j.to_u32()) }
+    }
+    let tw_re = Vec.filled<f64>(n, 0.0)
+    let tw_im = Vec.filled<f64>(n, 0.0)
+    let sign = if inverse { 1.0 } else { -1.0 }
+    let len: u64 = 2
+    while len <= n {
+        let half = len >> 1
+        let off = half - 1
+        let angle = sign * std.f64.TAU / len.to_f64()
+        let (wlen_re, wlen_im) = (std.f64.cos(angle), std.f64.sin(angle))
+        let (w_re, w_im) = (1.0f64, 0.0f64)
+        for k in 0..half {
+            tw_re[off + k] = w_re
+            tw_im[off + k] = w_im
+            let next_re = w_re * wlen_re - w_im * wlen_im
+            w_im = w_re * wlen_im + w_im * wlen_re
+            w_re = next_re
+        }
+        len = len << 1
+    }
+    FftPlan { n, swaps, tw_re, tw_im }
+}
+
+/// Cache-tiled in-place transpose of a square `n x n` row-major `f64` matrix.
+@overflow(wrap)
+priv fn transpose_f64_tiled(mut data: [f64], n: u64) {
+    let tile: u64 = if n >= 16 { 16 } else { n }
+    let tr: u64 = 0
+    while tr < n {
+        for dr in 0..tile {
+            let r = tr + dr
+            let rbase = r * n
+            for dc in (dr + 1)..tile {
+                let c = tr + dc
+                let (a, b) = (rbase + c, c * n + r)
+                let tmp = data[a]; data[a] = data[b]; data[b] = tmp
+            }
+        }
+        let tc = tr + tile
+        while tc < n {
+            for dr in 0..tile {
+                let r = tr + dr
+                let rbase = r * n
+                for dc in 0..tile {
+                    let c = tc + dc
+                    let (a, b) = (rbase + c, c * n + r)
+                    let tmp = data[a]; data[a] = data[b]; data[b] = tmp
+                }
+            }
+            tc += tile
+        }
+        tr += tile
+    }
+}
+
+@inline @overflow(wrap)
+priv fn swap_rows_f64(mut data: Vec<f64>, mut tmp: [f64], a: u64, b: u64, n: u64) {
+    let (ba, bb) = (a * n, b * n)
+    {
+        let dv = data.view_of()
+        let sa = dv[ba..(ba + n)]
+        for c in 0..n { tmp[c] = sa[c] }
+    }
+    {
+        let ds = data.items.slice_mut(0, n * n)
+        for c in 0..n { ds[ba + c] = ds[bb + c] }
+    }
+    {
+        let db = data.items.slice_mut(bb, bb + n)
+        for c in 0..n { db[c] = tmp[c] }
+    }
+}
+
+/// Simultaneous 1D radix-2 FFT along all `n` columns of an `n x n` SoA `(re, im)` grid.
+/// Each butterfly spans two contiguous rows of length `n` with a single broadcast twiddle,
+/// staged through disjoint L1 slices so LLVM vectorizes without runtime alias checks.
+@overflow(wrap)
+priv fn radix2_cols_soa(mut re: Vec<f64>, mut im: Vec<f64>, plan: FftPlan, mut sc: FftScratch) {
+    let n = plan.n
+    if n <= 1 { return }
+    let swaps = plan.swaps.view_of()
+    let tw_re = plan.tw_re.view_of()
+    let tw_im = plan.tw_im.view_of()
+    let lr = sc.lo_re.items.slice_mut(0, n)
+    let li = sc.lo_im.items.slice_mut(0, n)
+    let hr = sc.hi_re.items.slice_mut(0, n)
+    let hi = sc.hi_im.items.slice_mut(0, n)
+    let s: u64 = 0
+    while s < swaps.len {
+        let (a, b) = (swaps[s].to_u64(), swaps[s + 1].to_u64())
+        swap_rows_f64(mut re, mut lr, a, b, n)
+        swap_rows_f64(mut im, mut li, a, b, n)
+        s += 2
+    }
+    let len: u64 = 2
+    while len <= n {
+        let half = len >> 1
+        let off = half - 1
+        let start: u64 = 0
+        while start < n {
+            for k in 0..half {
+                let (wr, wi) = (tw_re[off + k], tw_im[off + k])
+                let r0 = (start + k) * n
+                let r1 = (start + k + half) * n
+                {
+                    let (rv, iv) = (re.view_of(), im.view_of())
+                    let (er_s, ei_s) = (rv[r0..(r0 + n)], iv[r0..(r0 + n)])
+                    let (or_s, oi_s) = (rv[r1..(r1 + n)], iv[r1..(r1 + n)])
+                    for c in 0..n {
+                        let (er, ei, or_, oi) = (er_s[c], ei_s[c], or_s[c], oi_s[c])
+                        let tr = wr * or_ - wi * oi
+                        let ti = wr * oi + wi * or_
+                        lr[c] = er + tr; li[c] = ei + ti
+                        hr[c] = er - tr; hi[c] = ei - ti
+                    }
+                }
+                {
+                    let d0r = re.items.slice_mut(r0, r0 + n)
+                    let d0i = im.items.slice_mut(r0, r0 + n)
+                    for c in 0..n { d0r[c] = lr[c]; d0i[c] = li[c] }
+                }
+                {
+                    let d1r = re.items.slice_mut(r1, r1 + n)
+                    let d1i = im.items.slice_mut(r1, r1 + n)
+                    for c in 0..n { d1r[c] = hr[c]; d1i[c] = hi[c] }
+                }
+            }
+            start += len
+        }
+        len = len << 1
+    }
+}
+
+/// Unscaled 2D radix-2 FFT on a square `n x n` SoA `(re, im)` grid already stored transposed
+/// (`[ix * n + iz]`), returning row-major (`[iz * n + ix]`) with only one transpose.
+@overflow(wrap)
+priv fn radix2_2d_soa_from_transposed(mut re: Vec<f64>, mut im: Vec<f64>, plan: FftPlan, mut sc: FftScratch) {
+    let n = plan.n
+    if n <= 1 { return }
+    let total = n * n
+    radix2_cols_soa(mut re, mut im, plan, mut sc)
+    {
+        let rs = re.items.slice_mut(0, total); let is_ = im.items.slice_mut(0, total)
+        transpose_f64_tiled(mut rs, n); transpose_f64_tiled(mut is_, n)
+    }
+    radix2_cols_soa(mut re, mut im, plan, mut sc)
+}
+
+/// Unscaled 2D radix-2 FFT on a square `n x n` row-major SoA `(re, im)` grid.
+@overflow(wrap)
+priv fn radix2_2d_soa(mut re: Vec<f64>, mut im: Vec<f64>, plan: FftPlan, mut sc: FftScratch) {
+    let n = plan.n
+    if n <= 1 { return }
+    let total = n * n
+    {
+        let rs = re.items.slice_mut(0, total); let is_ = im.items.slice_mut(0, total)
+        transpose_f64_tiled(mut rs, n); transpose_f64_tiled(mut is_, n)
+    }
+    radix2_2d_soa_from_transposed(mut re, mut im, plan, mut sc)
+}
+
+@overflow(wrap)
+priv fn radix2_1d_unscaled(mut data: Vec<Complex>, inverse: bool) {
+    let n = data.len()
+    if n <= 1 { return }
+    let plan = fft_plan_new(n, inverse)
+    let ds = data.items.slice_mut(0, n)
+    let (swaps, tw_re, tw_im) = (plan.swaps.view_of(), plan.tw_re.view_of(), plan.tw_im.view_of())
+    let s: u64 = 0
+    while s < swaps.len {
+        let (a, b) = (swaps[s].to_u64(), swaps[s + 1].to_u64())
+        let tmp = ds[a]; ds[a] = ds[b]; ds[b] = tmp
+        s += 2
+    }
+    let len: u64 = 2
+    while len <= n {
+        let half = len >> 1
+        let off = half - 1
+        let start: u64 = 0
+        while start < n {
+            for k in 0..half {
+                let (i0, i1) = (start + k, start + k + half)
+                let (even, odd) = (ds[i0], ds[i1])
+                let (wr, wi) = (tw_re[off + k], tw_im[off + k])
+                let tr = wr * odd.re - wi * odd.im
+                let ti = wr * odd.im + wi * odd.re
+                ds[i0] = Complex { re: even.re + tr, im: even.im + ti }
+                ds[i1] = Complex { re: even.re - tr, im: even.im - ti }
+            }
+            start += len
+        }
+        len = len << 1
+    }
+}
+
+@overflow(wrap)
+priv fn radix2_2d_unscaled(mut data: Vec<Complex>, n: u64, inverse: bool) {
+    if n <= 1 { return }
+    let total = n * n
+    let re = Vec.filled<f64>(total, 0.0)
+    let im = Vec.filled<f64>(total, 0.0)
+    {
+        let dv = data.view_of()
+        let (rs, is_) = (re.items.slice_mut(0, total), im.items.slice_mut(0, total))
+        for i in 0..total { let c = dv[i]; rs[i] = c.re; is_[i] = c.im }
+    }
+    let plan = fft_plan_new(n, inverse)
+    let sc = fft_scratch_new(n)
+    radix2_2d_soa(mut re, mut im, plan, mut sc)
+    let (rv, iv) = (re.view_of(), im.view_of())
+    let ds = data.items.slice_mut(0, total)
+    for i in 0..total { ds[i] = Complex { re: rv[i], im: iv[i] } }
+}
