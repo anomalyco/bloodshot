@@ -31,7 +31,12 @@ bool bs_trace_oidn_enabled(void);
 
 // Loads libOpenImageDenoise.dylib and initializes the cached Metal OIDN device, RT filter,
 // and pack/unpack Metal pipelines. Writes an explicit diagnostic into `err` on failure.
-// `mist`: a lit medium is in the scene, so unless BLOODSHOT_DENOISE_AUX says otherwise the guides are prefiltered.
+// Records whether the active Scene3D exposure has finite-aperture DOF (under the canvas lock)
+// so BLOODSHOT_DENOISE_AUX=auto prefilters noisy primary guides without marking the frame as mist.
+void bs_trace_oidn_set_dof(bool active);
+
+// `mist`: a lit medium is in the scene, so unless BLOODSHOT_DENOISE_AUX says otherwise the guides are prefiltered
+// (likewise when DOF is active via bs_trace_oidn_set_dof).
 bool bs_trace_oidn_ready(bool mist, char *err, size_t cap);
 
 // Packs linear HDR beauty (combining demodulated `diff` with `albedo`, `spec`, and optional

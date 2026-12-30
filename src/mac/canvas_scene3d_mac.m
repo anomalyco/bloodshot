@@ -5,6 +5,7 @@
 
 #import "canvas_internal.h"
 #import "pathtrace_cache.h"
+#import "pathtrace_oidn.h"
 #import "../gpu/pathtrace_overrides.h"
 #import <CommonCrypto/CommonDigest.h>
 
@@ -474,7 +475,11 @@ static uint64_t cv_pathtrace_readback(const BsCanvasReadbackSpec *spec) {
                 frame.control = spec->control | BsControlLinear;
                 id<MTLCommandBuffer> cb = [bs_metal_queue() commandBuffer];
                 if (!cb) bs_cv_fail("Scene3D probe command buffer unavailable");
-                else ok = bs_trace_render(cb, &frame, &plate, nil, spec->w, spec->h, bs_cv_err, sizeof(bs_cv_err));
+                else {
+                    bs_trace_oidn_set_dof(bs_trace_has_dof(&frame));
+                    ok = bs_trace_render(cb, &frame, &plate, nil, spec->w, spec->h, bs_cv_err, sizeof(bs_cv_err));
+                    bs_trace_oidn_set_dof(false);
+                }
                 if (ok) {
                     for (uint32_t y = 0; y < spec->h; ++y) {
                         const __fp16 *row = (const __fp16 *)((const uint8_t *)plate.buf.contents + y * plate.bpr);

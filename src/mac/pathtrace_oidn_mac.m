@@ -69,10 +69,12 @@ static double oidn_ms_since(uint64_t t0) {
     return (double)(mach_absolute_time() - t0) * (double)tb.numer / ((double)tb.denom * 1e6);
 }
 
-// A path that scatters in a lit medium leaves no guide, so guides seen through one are noisy.
+static bool g_oidn_dof;
+
+// Lit-medium scattering and finite-aperture DOF both leave noisy primary guides.
 static BsOidnAuxMode oidn_aux_mode_env(bool mist) {
     const char *v = getenv("BLOODSHOT_DENOISE_AUX");
-    if (!v || !v[0] || strcmp(v, "auto") == 0) return mist ? BS_OIDN_AUX_PREFILTER : BS_OIDN_AUX_CLEAN;
+    if (!v || !v[0] || strcmp(v, "auto") == 0) return (mist || g_oidn_dof) ? BS_OIDN_AUX_PREFILTER : BS_OIDN_AUX_CLEAN;
     if (strcmp(v, "prefilter") == 0) return BS_OIDN_AUX_PREFILTER;
     return strcmp(v, "noisy") == 0 ? BS_OIDN_AUX_NOISY : BS_OIDN_AUX_CLEAN;
 }
@@ -270,6 +272,8 @@ bool bs_trace_oidn_enabled(void) {
     const char *v = getenv("BLOODSHOT_DENOISE");
     return v && strcmp(v, "oidn") == 0;
 }
+
+void bs_trace_oidn_set_dof(bool active) { g_oidn_dof = active; }
 
 bool bs_trace_oidn_ready(bool mist, char *err, size_t cap) {
     const bool logInfo = getenv("BLOODSHOT_GPU_INFO") != NULL;

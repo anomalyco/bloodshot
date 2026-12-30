@@ -300,8 +300,12 @@ bool bs_cv_encode_flush(id<MTLCommandBuffer> cb, uint32_t mode, id<MTLTexture> s
         BsSharedTex *hdr = &g_cv.exposure.plate;
         if (traced && !trace_hit) {
             bs_cv_scene3d_cache_invalidate(&g_cv);
-            if (!bs_trace_render(scene, &g_cv.trace, hdr, (plate.count || exr) ? base->plate.tex : nil,
-                                 g_cv.width, g_cv.height, bs_cv_err, sizeof(bs_cv_err))) return false;
+            bs_trace_oidn_set_dof(bs_trace_has_dof(&g_cv.trace));
+            const bool traced_ok = bs_trace_render(scene, &g_cv.trace, hdr,
+                                                   (plate.count || exr) ? base->plate.tex : nil,
+                                                   g_cv.width, g_cv.height, bs_cv_err, sizeof(bs_cv_err));
+            bs_trace_oidn_set_dof(false);
+            if (!traced_ok) return false;
             if (trace_cacheable) bs_cv_scene3d_cache_store(&g_cv, trace_key, g_cv.width, g_cv.height);
         }
         if (post.count) {

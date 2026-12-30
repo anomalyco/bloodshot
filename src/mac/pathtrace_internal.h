@@ -550,6 +550,12 @@ NSString *bs_trace_subsurface(void);
 NSString *bs_trace_light(void);
 NSString *bs_trace_corona(void);
 NSString *bs_trace_resolve(void);
+static inline bool bs_trace_has_dof(const BsTrace *f) {
+    if (!f) return false;
+    const float *c = f->camera;
+    return c[BS_CAM_LENS_RADIUS] > 0.0f ||
+           (c[BS_CAM_CLOSE_TAN_HALF_FOV] > 0.0f && c[BS_CAM_CLOSE_LENS_RADIUS] > 0.0f);
+}
 // Same as bs_trace_oidn, with an explicit caller gate for the primary-emitter bypass
 // (cleared when min spp < 2, where average() always reports zero sample variance).
 id<MTLCommandBuffer> bs_trace_oidn_frame(id<MTLCommandBuffer> cb, id<MTLTexture> diff,
