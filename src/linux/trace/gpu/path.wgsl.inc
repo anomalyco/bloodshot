@@ -45,6 +45,9 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
     var inside=none;
     var media=MediumStack();
     var thinCross=0u;
+    var sheerSkip=0u;
+    var sheerZ=0.;
+    var medScatters=0u;
     var lambda=0.;
     var caustic=false;
     var receiver=false;
@@ -52,6 +55,10 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
     var fogDist=0.;
     var fogOp=0.;
     var maxDepth=u32(cam.quality.y);
+    if(hasMedTlas) {
+        media=medInitNull(r.o,mask,time);
+        inside=mediumTop(&media);
+    }
     var splitActive=false;
     var splitRay=r;
     var splitWeight=vec3f(0);
@@ -63,7 +70,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
         r=splitRay;weight=splitWeight;mask=splitMask;width=splitWidth;
         spread=2.*lens0.slope/f32(cam.size.y);minAlpha=0.;pdf=0.;lastDist=0.;lambda=0.;start=0.;
         lastGloss=vec3f(1);fireShare=vec3f(1);fogDist=0.;fogOp=0.;
-        inside=none;media=MediumStack();thinCross=0u;
+        inside=none;media=MediumStack();thinCross=0u;sheerSkip=0u;sheerZ=0.;medScatters=0u;
         caustic=false;receiver=false;fogPath=false;
         maxDepth=u32(cam.quality.y);n=Net(n0.seed^0x5bd1e995u,n0.sample);
     }
@@ -87,9 +94,11 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
         if(hasAir && inside==none) {
             weight*=attenuation(r.o,r.d,hit.t,hash32(n.seed+n.sample*53u+key));
         }
+        let firstSurf=select(depth==0u,depth==sheerSkip,hasMedium);
+        let hazy=hasLocal && cam.fog0.x>0. && firstSurf;
         if((hasLocal && cam.mists!=0u) ||
            (hasPane && cam.panes!=0u && hit.id!=none && objects[hit.id].finish.w==-4.)) {
-            let tail=panes(Segment(r,hit,mask,weight,sample.light,pdf,vec3f(0)),time,n,depth,spread,fireShare,inside==none,fogDist,fogOp);
+            let tail=panes(Segment(r,hit,mask,weight,sample.light,pdf,vec3f(0)),time,n,depth,spread,fireShare,inside==none,select(fogDist,sheerZ,hazy),fogOp);
             r=tail.r;
             hit=tail.h;
             mask=tail.mask;
@@ -97,41 +106,58 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
             sample.light=tail.sum;
             pdf=tail.pdf;
             if(hasMedia && depth==0u) {sample.vol+=tail.vol;}
-            if(depth==0u && mask==4u) {sample.id=paneImage;lastGloss=vec3f(1);}
+            if(firstSurf && mask==4u) {sample.id=paneImage;lastGloss=vec3f(1);}
         }
-        if(hasMedia && depth==0u && mask==1u) {sample.trans=weight;}
+        if(hasMedTlas && hit.id!=none) {hit=medResolveNullHit(r,mask,time,hit);}
+        if(hasMedAnalytic && inside==none) {
+            var mp=MedState(r,mask,weight,sample.light,width,spread,minAlpha,lastGloss,pdf,lastDist,fireShare,lastLtPos,lastLtN,receiver,caustic,fogPath,medScatters,maxDepth,fogOp,sample.vol,sample.trans,sheerZ,hazy);
+            let act=medWalkAnalytic(hit.t,time,n,key,fg,firstSurf,terminal,&mp);
+            r=mp.r;mask=mp.mask;weight=mp.weight;sample.light=mp.sum;width=mp.width;spread=mp.spread;minAlpha=mp.minAlpha;lastGloss=mp.lastGloss;
+            pdf=mp.pdf;lastDist=mp.lastDist;fireShare=mp.fireShare;lastLtPos=mp.lastLtPos;lastLtN=mp.lastLtN;
+            receiver=mp.receiver;caustic=mp.caustic;fogPath=mp.fogPath;medScatters=mp.scatters;maxDepth=mp.limit;fogOp=mp.fogOp;
+            if(hasMedia) {sample.vol=mp.eyeVol;sample.trans=mp.eyeTrans;}
+            if(act==1u) {continue;}
+            if(act==2u) {break;}
+        }
+        if(hasMedia && firstSurf && mask==1u) {sample.trans=weight;}
         if(hit.id==none) {
             var esc:vec3f;
             if(terminal) {
                 esc=weight*escapeDirect(r.d,pdf);
             } else {
                 var back=none;
-                if(depth==0u && cam.backdrop!=none) {
+                if(firstSurf && cam.backdrop!=none) {
                     back=cam.backdrop+(p.y-cam.origin)*cam.size.x+p.x;
                 }
                 esc=weight*escape(r.d,pdf,back);
             }
             sample.light+=esc;
-            if(hasMedia && depth==0u && mask==1u) {sample.sky=esc;}
+            if(hasMedia && firstSurf && mask==1u) {sample.sky=esc;}
             break;
         }
-        if(depth==0u) {
+        if(firstSurf) {
             if(sample.id!=paneImage) {sample.id=hit.id;}
-            sample.normalZ.w=hit.t*dot(r.d,lens0.axes[2]);
-        } else if(branch==0u && depth==1u) {sample.second=hit.t;}
-        if(hasLocal && !terminal && fogPath && inside==none && cam.fog0.x>0.) {
-            let fog=analyticFog(r.o,r.d,hit.t,fogDist,fogOp);
-            if(fog.w>0.) {
-                let add=weight*(fog.w*fog.xyz);
-                sample.light+=add;
-                weight*=1.-fog.w;
-                if(hasMedia && depth==0u && mask==1u) {sample.vol+=add;sample.trans*=1.-fog.w;}
-                fogOp=min(cam.fog1.w,fogOp+(1.-fogOp)*fog.w);
-            }
-            fogDist+=hit.t;
-        }
+            sample.normalZ.w=(sheerZ+hit.t)*dot(r.d,lens0.axes[2]);
+        } else if(branch==0u && depth==sheerSkip+1u) {sample.second=hit.t;}
         let m=objects[hit.id];
-        if(hasGlass && inside!=none) {
+        var heteroDone=false;
+        if(hasMedium && (hasMedTlas || hasGlass) && inside!=none) {
+            let top=mediumTop(&media);
+            var mid=0u;if(top!=none) {mid=medOfObj(top);}
+            if(mid!=0u) {
+                heteroDone=true;
+                let rkey=hash32(n.seed+key+0x9e3779b9u*n.sample);
+                var mp=MedState(r,mask,weight,sample.light,width,spread,minAlpha,lastGloss,pdf,lastDist,fireShare,lastLtPos,lastLtN,receiver,caustic,fogPath,medScatters,maxDepth,fogOp,sample.vol,sample.trans,sheerZ,hazy);
+                let act=medEvalHetero(top,mid,0.,hit.t,time,n,key,rkey^0x51a7c3e5u,rkey,fg,firstSurf,terminal,true,&mp);
+                r=mp.r;mask=mp.mask;weight=mp.weight;sample.light=mp.sum;width=mp.width;spread=mp.spread;minAlpha=mp.minAlpha;lastGloss=mp.lastGloss;
+                pdf=mp.pdf;lastDist=mp.lastDist;fireShare=mp.fireShare;lastLtPos=mp.lastLtPos;lastLtN=mp.lastLtN;
+                receiver=mp.receiver;caustic=mp.caustic;fogPath=mp.fogPath;medScatters=mp.scatters;maxDepth=mp.limit;fogOp=mp.fogOp;
+                if(hasMedia) {sample.vol=mp.eyeVol;sample.trans=mp.eyeTrans;}
+                if(act==1u) {if(firstSurf && sample.id!=paneImage) {sample.id=none;} continue;}
+                if(act==2u) {break;}
+            }
+        }
+        if(hasGlass && inside!=none && !heteroDone) {
             let medium=objects[inside];
             var flight=hit.t;
             let sigmaA=medium.medium.xyz;let sigmaS=medium.scatter.xyz;
@@ -187,6 +213,34 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 mask=4u;
                 receiver=false;
                 continue;
+            }
+        }
+        if(hasMedTlas && medIsNull(hit.id)) {
+            if(firstSurf) {if(sample.id!=paneImage) {sample.id=none;} sheerSkip++;sheerZ+=hit.t;}
+            width+=spread*hit.t;
+            if(pdf>0.) {lastDist+=hit.t;}
+            r=medCrossNull(hit,r,mask,time,&media,&inside);
+            if(thinCross<16u) {thinCross++;maxDepth++;}
+            continue;
+        }
+        if(hasLocal && cam.fog0.x>0.) {
+            if(hazy) {
+                let fog=analyticFog(select(r.o,r.o-sheerZ*r.d,sheerZ>0.),r.d,sheerZ+hit.t,0.,fogOp);
+                if(fog.w>0.) {
+                    let add=weight*(fog.w*fog.xyz);
+                    sample.light+=add;weight*=1.-fog.w;
+                    if(hasMedia && mask==1u) {sample.vol+=add;sample.trans*=1.-fog.w;}
+                    fogOp=min(cam.fog1.w,fogOp+(1.-fogOp)*fog.w);
+                }
+                fogDist=sheerZ+hit.t;
+            } else if(!terminal && fogPath && inside==none) {
+                let fog=analyticFog(r.o,r.d,hit.t,fogDist,fogOp);
+                if(fog.w>0.) {
+                    let add=weight*(fog.w*fog.xyz);
+                    sample.light+=add;weight*=1.-fog.w;
+                    fogOp=min(cam.fog1.w,fogOp+(1.-fogOp)*fog.w);
+                }
+                fogDist+=hit.t;
             }
         }
         if(m.finish.w>0. || (!terminal && m.medium.w<=1. && m.pbr.y==0. && peak(m.emit.xyz)>0.)) {
@@ -266,9 +320,12 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
         // Remap the residual interval before the next lottery, as in
         // integrate.c. An unconditioned re-test can kill *all* dark paths.
         var residual=draw(n,key+11u);
-        let clear=select(0.,m.lamp.w,hasGlass && m.medium.w>1.);
+        var clear=select(0.,m.lamp.w,hasGlass && m.medium.w>1.);
+        if(hasMedium && hasGlass && m.medium.w>1. && s.front && medOfObj(hit.id)!=0u) {
+            clear*=medSkinFrost(hit.id,s.point,s.geometric,time);
+        }
         let glass=hasGlass && m.medium.w>1. && (clear>=1. || (!s.front && inside!=none) || mediumHas(&media,hit.id) || residual<clear);
-        if(depth==0u) {
+        if(firstSurf) {
             sample.normalZ=vec4f(s.axes[2],sample.normalZ.w);
             var ga=s.base;
             if(!glass) {
@@ -481,9 +538,9 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
             }
         }
         let hasDirect=cam.lights!=0u || cam.envP>0.;
-        let finalMis=depth>0u && depth+1u==maxDepth && hasDirect && (l.ps+l.pc)>0. && probeW<1. && !hasFire;
+        let finalMis=depth>sheerSkip && depth+1u==maxDepth && hasDirect && (l.ps+l.pc)>0. && probeW<1. && !hasFire;
         let last=depth+1u==maxDepth && !finalMis;
-        let primarySplit=split && depth==0u && sample.id!=paneImage;
+        let primarySplit=split && firstSurf && sample.id!=paneImage;
         var sun=Split();
         if(hasDirect) {sun=direct(s,l,n,key,time,last,p,hit.t);}
         if(hasFire) {

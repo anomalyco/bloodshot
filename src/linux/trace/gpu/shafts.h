@@ -60,6 +60,7 @@ static bool pt_shafts_eligible(const Exposure *e, const WGPULimits *limits,
   if (e->budget || c[BS_CAM_HISTORY_COUNT]) return false;
   if (!e->width || !e->height || e->width > 65535u * 8u || e->height > 65535u * 8u)
     return false;
+  if (w->mediums) return false;
   if (w->air0.y > 0.f || w->air0.z > 0.f || w->air1.x > 0.f || w->air1.y > 0.f)
     return false;
   uint64_t cap = BS_STORAGE_LIMIT;
@@ -114,8 +115,11 @@ static PtShaftsPipe *pt_shafts_compile(Compute *g, PtShafts *sh, unsigned skey,
   static const char prefix[] =
     "const hasFire=false;fn sampleVolume(p:vec3f)->vec4f {return vec4f(0); }\n"
     "const hasMedia=false;\n";
-  size_t plen = sizeof prefix - 1u, hlen = strlen(header);
-  char *source = malloc(1024u + plen + hlen + base_len + sizeof pt_shafts_wgsl);
+  static const char med_stub[] = {
+#embed "medium_stub.wgsl.inc"
+  , 0 };
+  size_t plen = sizeof prefix - 1u, hlen = strlen(header), slen = sizeof med_stub - 1u;
+  char *source = malloc(1024u + plen + hlen + base_len + slen + sizeof pt_shafts_wgsl);
   if (!source) return NULL;
   int n = 0;
   for (unsigned i = 0; i < flag_count; i++) {
@@ -128,6 +132,7 @@ static PtShaftsPipe *pt_shafts_compile(Compute *g, PtShafts *sh, unsigned skey,
   memcpy(source + pos, prefix, plen); pos += plen;
   memcpy(source + pos, header, hlen); pos += hlen;
   memcpy(source + pos, base_wgsl, base_len); pos += base_len;
+  memcpy(source + pos, med_stub, slen); pos += slen;
   memcpy(source + pos, pt_shafts_wgsl, sizeof pt_shafts_wgsl);
 
   // Parse the combined WGSL once for both entry points.

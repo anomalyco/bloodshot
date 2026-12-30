@@ -2,11 +2,13 @@
 // teardown. Included solely by dispatch.c after kernels[] so no new translation
 // unit is needed in src/package.blood and kernels[] stays in dispatch.c.
 #pragma once
+#include "../medium.h"
 
 enum { MapsOn=1, GlossOn=2, GlassOn=4, DetailOn=8, CoatOn=16, AirOn=32, DiOn=64, GridOn=128,
        PaneOn=256, StarOn=512, PaintOn=1024, LocalOn=2048, SkinOn=4096, FiberOn=8192, FuzzOn=16384, PomOn=32768,
        TriOn=65536, SpecAaOn=131072, AlphaOn=262144, DispersionOn=524288,
-       Paged=1048576, FireOn=2097152, MediaOn=4194304, Cache=12 };
+       Paged=1048576, FireOn=2097152, MediaOn=4194304, MediumOn=8388608,
+       MedAnalyticOn=16777216, MedTlasOn=33554432, MedLitOn=67108864, Cache=12 };
 typedef struct {
   uint64_t used;
   unsigned key;
@@ -151,6 +153,16 @@ static unsigned capability(const Exposure *e) {
   // Keep DispersionOn exact even for Generic: it disables autoClearShadow().
   if (e->control&Generic) key|=(Paged-1u)&~(unsigned)DispersionOn;
   if (e->media) key|=MediaOn;
+  if (w->mediums) {
+    key|=MediumOn;
+    if (w->med_analytic) key|=MedAnalyticOn;
+    if (w->med_tlas_nulls) key|=MedTlasOn;
+    if (c[BS_CAM_PROBE_ITERS]==0.f) {
+      uint32_t mc=0u;
+      const BsMedium3D *recs=pt_mediums_recs(w->mediums,&mc);
+      for (uint32_t i=0u;i<mc;i++) if (recs[i].flags&BS_MEDIUM_LIT) { key|=MedLitOn; break; }
+    }
+  }
   return key;
 }
 // A bounded LRU of entry points. A generic spatial PSO may include grid
@@ -176,8 +188,21 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
     const char *thermal=key&FireOn ? hearth : "const hasFire=false;fn sampleVolume(p:vec3f)->vec4f {return vec4f(0); }\n";
     const char *media_hdr=key&MediaOn ? "const hasMedia=true;\n" : "const hasMedia=false;\n";
     const char *header=key&Paged ? pages : tables;
+    const char *med=key&MediumOn ? medium_wgsl : medium_stub;
+    size_t medlen=(key&MediumOn ? sizeof medium_wgsl : sizeof medium_stub);
+    char med_cfg[128]="";
+    size_t mclen=0;
+    if (key&MediumOn) {
+      int mc=snprintf(med_cfg,sizeof med_cfg,
+                      "const hasMedAnalytic=%s;const hasMedTlas=%s;const hasMedLit=%s;\n",
+                      key&MedAnalyticOn ? "true" : "false",
+                      key&MedTlasOn ? "true" : "false",
+                      key&MedLitOn ? "true" : "false");
+      if (mc<0 || (size_t)mc>=sizeof med_cfg) return NULL;
+      mclen=(size_t)mc;
+    }
     size_t tlen=strlen(thermal),mlen=strlen(media_hdr),hlen=strlen(header);
-    char *source=malloc(1024+tlen+mlen+hlen+sizeof kernels);
+    char *source=malloc(1024+tlen+mlen+mclen+hlen+(sizeof kernels-1u)+medlen);
     if (!source) return NULL;
     int n=0;
     for (unsigned i=0;i<sizeof wgsl_flags/sizeof wgsl_flags[0];i++) {
@@ -190,8 +215,11 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
     pos+=tlen;
     memcpy(source+pos,media_hdr,mlen);
     pos+=mlen;
+    if (mclen) { memcpy(source+pos,med_cfg,mclen); pos+=mclen; }
     memcpy(source+pos,header,hlen);
-    memcpy(source+pos+hlen,kernels,sizeof kernels);
+    pos+=hlen;
+    memcpy(source+pos,kernels,sizeof kernels-1u);
+    memcpy(source+pos+(sizeof kernels-1u),med,medlen);
     bool ok=(p->path || (p->path=bs_wgsl(g,source,"trace"))!=NULL) &&
             (!seed || p->seed || (p->seed=bs_wgsl(g,source,"seed"))!=NULL) &&
             (!bake || p->bake || (p->bake=bs_wgsl(g,source,"bake"))!=NULL);

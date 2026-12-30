@@ -65,6 +65,7 @@ static void append(Stream *s,const Tree *tree,const Bank *bank,const Span *span)
 static size_t sat_add_sz(size_t a,uint64_t b) {
   return b>(uint64_t)(SIZE_MAX-a) ? SIZE_MAX : a+(size_t)b;
 }
+#include "packet_medium.h"
 // Each binary SAH has (nodes + 1) / 2 leaves, each with one length word.
 static void size_mesh(Layout *p,const Mesh *m) {
   p->nodes=sat_add_sz(p->nodes,m->tree.used);
@@ -126,13 +127,13 @@ static const Mips *bound_role(const Maps *m,unsigned j) {
   const Image *image=m->images+j/2;
   return image->active&(1u<<(j%2)) ? &image->role[j%2] : &empty;
 }
-static bool mat_ext_unsupported(const BsMatExt *ext,bool visible) {
-  // pt_mediums_attach clears mask on optically inactive ior==1 null-medium boxes
-  // so they can stay on wgpu; guard any still-visible medium_id defensively.
-  // World-space triplanar_scale (BS_WEATHER_TRIPLANAR) and specular_aa run on wgpu.
+static bool mat_ext_unsupported(const BsMatExt *ext,bool visible,bool has_med) {
+  // pt_mediums_attach clears mask on optically inactive ior==1 null-medium boxes;
+  // active Medium3D runs on wgpu when w->mediums is attached. Guard any
+  // still-visible medium_id without an attached Medium3D table defensively.
   return ext && (ext->present_bits || ext->matte_group ||
                  (ext->weather_flags&~(uint32_t)BS_WEATHER_TRIPLANAR) ||
-                 (visible && ext->medium_id) ||
+                 (!has_med && visible && ext->medium_id) ||
                  ext->dielectric_priority ||
                  ext->weave_warp || ext->weft_finish || ext->weft_anisotropy!=0.f ||
                  ext->sheer || ext->fiber_tt || ext->fiber_tint);
@@ -146,7 +147,6 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   const World *w=e->world;
   const Bank *bank=w->bank;
   if (w->spheres) return "Scene3D SphereCloud3D is unsupported on wgpu";
-  if (w->mediums) return "Scene3D Medium3D is unsupported on wgpu";
   if (w->holdout) return "Scene3D holdout is unsupported on wgpu";
   if (w->reveal) return "Scene3D PassReveal3D is unsupported on wgpu";
   if (w->fog3.x>0.f || w->fog3.y>0.f || w->fog3.z>0.f ||
@@ -164,7 +164,7 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   }
   bool has_ext=false;
   for (unsigned j=0;j<w->count;j++) {
-    if (mat_ext_unsupported(w->objects[j].ext,w->objects[j].mask!=0u))
+    if (mat_ext_unsupported(w->objects[j].ext,w->objects[j].mask!=0u,w->mediums!=NULL))
       return "Scene3D MatExt is unsupported on wgpu";
     if (mat_ext_wgpu(w->objects+j)) has_ext=true;
   }
@@ -187,13 +187,15 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   }
   p->nodes=sat_add_sz(p->nodes,w->tree.used);
   uint64_t tlas_words=w->tree.used ? (uint64_t)w->count+((uint64_t)w->tree.used+1ull)/2 : 0ull;
-  uint64_t ext_words=has_ext ? 2ull*w->count : 0ull;
+  const char *med_err=pt_medium_words(w,&p->medium_words);
+  if (med_err) return med_err;
+  uint64_t ext_words=(has_ext || p->medium_words) ? 2ull*w->count : 0ull;
   if (w->light_tree) {
     const BsLightTreeHeader *hdr=(const BsLightTreeHeader *)w->light_tree;
     size_t lt_bytes=bs_light_tree_buffer_size(hdr->finite_count,hdr->light_count,hdr->distant_count,NULL,NULL);
     p->light_tree_words=lt_bytes/4u;
   }
-  p->words=aligned(sat_add_sz(sat_add_sz(sat_add_sz(p->words,tlas_words),ext_words),p->light_tree_words));
+  p->words=aligned(sat_add_sz(sat_add_sz(sat_add_sz(sat_add_sz(p->words,tlas_words),ext_words),p->medium_words),p->light_tree_words));
   const Maps *m=w->maps;
   p->sky=sat_add_sz(0,2ull*m->used);
   for (unsigned j=0;j<2*m->used;j++) {
@@ -338,16 +340,18 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
     batch->top=UINT32_MAX;
   }
   batch->ext_base=0;
-  if (p->mat_ext) {
+  if (p->mat_ext || p->medium_words) {
     batch->ext_base=(uint32_t)(s.offset+s.nw);
     for (unsigned j=0;j<w->count;j++) {
       const Object *o=w->objects+j;
-      const BsMatExt *ext=o->m.finish.w==0.f ? o->ext : NULL;
+      const BsMatExt *ext=(p->mat_ext && o->m.finish.w==0.f) ? o->ext : NULL;
       float tri=(ext && (ext->weather_flags&BS_WEATHER_TRIPLANAR)) ? ext->triplanar_scale : 0.f;
       float aa=ext ? ext->specular_aa : 0.f;
       memcpy(s.words+s.nw++,&tri,sizeof tri);
       memcpy(s.words+s.nw++,&aa,sizeof aa);
     }
+    if (p->medium_words)
+      s.nw+=pt_medium_pack(w,s.words+s.nw,s.offset+s.nw);
   }
   batch->light_tree=0;
   if (p->light_tree_words) {

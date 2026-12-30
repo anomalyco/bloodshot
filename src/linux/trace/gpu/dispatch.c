@@ -32,6 +32,12 @@ static const char pages[]={
 static const char hearth[]={
 #embed "plume.wgsl.inc"
 ,0};
+static const char medium_wgsl[]={
+#embed "medium.wgsl.inc"
+,0};
+static const char medium_stub[]={
+#embed "medium_stub.wgsl.inc"
+,0};
 static const char kernels[]={
 #embed "film.wgsl.inc"
 ,

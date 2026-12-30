@@ -32,7 +32,8 @@ struct VisHit { tau:vec3f, skipped:bool, t:f32 }
 fn visibilityFrom(r:Ray,dist:f32,time:f32,first:f32,skip:u32)->vec3f {
     return visibilitySkipped(r,dist,time,first,skip,none).tau;
 }
-fn lastStretch(media:ptr<function,MediumStack>,t0:f32,t1:f32)->vec3f {
+fn lastStretch(media:ptr<function,MediumStack>,p:vec3f,d:vec3f,t0:f32,t1:f32,time:f32,step:u32,seed:u32)->vec3f {
+    if(hasMedium) {return medLastStretch(media,p,d,t0,t1,time,step,seed);}
     if(hasGlass && t1<0.9e5) {
         let top=mediumTop(media);
         if(top!=none) {
@@ -50,20 +51,31 @@ fn autoClearShadow()->bool {
 }
 // skipped is true when the ray stepped through an ignored shadow_group caster.
 fn visibilitySkipped(r:Ray,dist:f32,time:f32,first:f32,skip:u32,star:u32)->VisHit {
+    return visibilityMed(r,dist,time,first,skip,star,0u,0u);
+}
+fn visibilityMed(r:Ray,dist:f32,time:f32,first:f32,skip:u32,star:u32,within:u32,seed:u32)->VisHit {
     let toStar=hasStar && star!=none;
     let end=select(dist*(1.-1./262144.),far,toStar);
     var start=first;var trans=vec3f(1);var skipped=false;
     var media=MediumStack();var segStart=first;var transHits=0u;
-    // A casing, transparent pane, or target star requires the nearest hit.
+    if(hasMedium) {
+        if(within>0u) {mediumPush(&media,within-1u);}
+        else if(hasMedTlas) {media=medInitNull(r.o+start*r.d,2u,time);}
+    }
+    // A casing, transparent pane, TLAS null medium, or target star requires the nearest hit.
     let clearShadow=autoClearShadow();
-    let mask=select(2u,nearestShadow,toStar || skip!=0u || clearShadow || (hasPane && cam.panes!=0u));
+    let mask=select(2u,nearestShadow,toStar || skip!=0u || clearShadow || (hasPane && cam.panes!=0u) || hasMedTlas);
+    var done=false;var doneT=end;var doneK=0u;
     for(var k=0u;k<32u;k++) {
-        let h=traverse(r,time,mask,start,end);
+        var h=traverse(r,time,mask,start,end);
         if(h.id==none) {
             if(toStar) {return VisHit();}
-            return VisHit(trans*lastStretch(&media,segStart,end),skipped,end);
+            done=true;doneT=end;doneK=k;break;
         }
-        if(toStar && h.id==star) {return VisHit(trans*lastStretch(&media,segStart,h.t),skipped,h.t);}
+        if(hasMedTlas && medIsNull(h.id)) {
+            h=medNullShadowSolid(r.o,r.d,start,end,time,skip,h);
+        }
+        if(toStar && h.id==star) {done=true;doneT=h.t;doneK=k;break;}
         let m=objects[h.id];
         if(skip!=0u && m.finish.w==0. && ((u32(m.offset.w)>>1u)&255u)==skip) {
             // Step through this source's own casing only.
@@ -78,6 +90,15 @@ fn visibilitySkipped(r:Ray,dist:f32,time:f32,first:f32,skip:u32,star:u32)->VisHi
                 trans*=plate(h.id,ci);
                 if(m.lamp.x>0.) {trans*=clearShare(m,r.o+h.t*r.d,ci,0.);}
             }
+        } else if(hasMedTlas && medIsNull(h.id)) {
+            let front=medNullFront(h,r.d,time);
+            let cur=mediumTop(&media);
+            let segObj=select(select(none,h.id,!front),cur,cur!=none);
+            if(segObj!=none) {trans*=medShadowSegTau(segObj,r.o,r.d,segStart,h.t,time,k,seed);}
+            let eps=max(1./524288.,h.t/262144.);
+            medCrossNullShadow(h.id,front,r.o,r.d,max(start,h.t-eps),min(end,h.t+eps),time,skip,&media);
+            segStart=h.t;
+            if(peak(trans)<=0.) {return VisHit();}
         } else if(hasGlass && m.finish.w==0. && (u32(m.offset.w)&512u)!=0u && m.medium.w>1. && m.lamp.w>0.) {
             if(m.media.w>0.) {
                 transHits+=1u;
@@ -103,13 +124,19 @@ fn visibilitySkipped(r:Ray,dist:f32,time:f32,first:f32,skip:u32,star:u32)->VisHi
                     let F=min(f0+(1.-f0)*sq(sq(omc))*omc,.92);
                     trans*=1.-F;
                 }
-                let seg=max(0.,h.t-segStart);
-                if(seg>0.) {
-                    if(cur!=none) {
-                        let sa=objects[cur].medium.xyz;
-                        if(peak(sa)>0.) {trans*=exp(-sa*seg);}
-                    } else if(!front && peak(m.medium.xyz)>0.) {
-                        trans*=exp(-m.medium.xyz*seg);
+                if(hasMedium) {
+                    let segObj=select(select(none,h.id,!front),cur,cur!=none);
+                    if(segObj!=none) {trans*=medShadowSegTau(segObj,r.o,r.d,segStart,h.t,time,k,seed);}
+                    else if(hasMedAnalytic) {trans*=medAnalyticNullTau(r.o,r.d,segStart,h.t,time,k,seed);}
+                } else {
+                    let seg=max(0.,h.t-segStart);
+                    if(seg>0.) {
+                        if(cur!=none) {
+                            let sa=objects[cur].medium.xyz;
+                            if(peak(sa)>0.) {trans*=exp(-sa*seg);}
+                        } else if(!front && peak(m.medium.xyz)>0.) {
+                            trans*=exp(-m.medium.xyz*seg);
+                        }
                     }
                 }
                 if(front) {
@@ -118,7 +145,8 @@ fn visibilitySkipped(r:Ray,dist:f32,time:f32,first:f32,skip:u32,star:u32)->VisHi
                     mediumRemove(&media,h.id);
                     if(!falseB) {
                         trans*=m.lamp.w;
-                        if(peak(m.medium.xyz)<=0.) {trans*=m.base.xyz;}
+                        let hasHm=hasMedium && medOfObj(h.id)!=0u;
+                        if(!hasHm && peak(m.medium.xyz)<=0.) {trans*=m.base.xyz;}
                     }
                 }
                 segStart=h.t;
@@ -137,17 +165,20 @@ fn visibilitySkipped(r:Ray,dist:f32,time:f32,first:f32,skip:u32,star:u32)->VisHi
             } else {
                 trans*=1.-f0;
                 if(!(dot(face(h,time).normal,r.d)<=0.)) {
-                    if(peak(m.medium.xyz)>0.) {trans*=exp(-m.medium.xyz*max(0.,h.t-start));}
+                    if(hasMedium && medOfObj(h.id)!=0u) {trans*=medShadowSegTau(h.id,r.o,r.d,start,h.t,time,k,seed);}
+                    else if(peak(m.medium.xyz)>0.) {trans*=exp(-m.medium.xyz*max(0.,h.t-start));}
                     else {trans*=m.base.xyz;}
+                    if(hasMedium && mediumTop(&media)==h.id) {mediumRemove(&media,h.id);segStart=h.t;}
                 }
             }
         } else {break;}
         start=h.t+max(1./524288.,h.t/262144.);
         if(start>=end) {
             if(toStar) {return VisHit();}
-            return VisHit(trans*lastStretch(&media,segStart,end),skipped,end);
+            done=true;doneT=end;doneK=k;break;
         }
     }
+    if(done) {return VisHit(trans*lastStretch(&media,r.o,r.d,segStart,doneT,time,doneK,seed),skipped,doneT);}
     return VisHit();
 }
 fn dust(p:vec3f,n:vec3f,thick:f32,time:f32,u:vec2f)->vec3f {
@@ -190,7 +221,7 @@ fn terminal(r:Ray,hit:Hit,time:f32,sky:bool,width:f32)->vec4f {
     return vec4f(emitted(hit.id,r.o+r.d*hit.t,-r.d)*lampSpecScale(m),1);
 }
 fn paneLight(r:Ray,time:f32,pitch:f32,walked:f32)->vec4f {
-    if(hasFire || (hasLocal && cam.mists!=0u)) {return vec4f(0);}
+    if(hasFire || (hasLocal && cam.mists!=0u) || (hasMedium && medHasNulls())) {return vec4f(0);}
     let hit=intersect(r,time,4u,far);
     if(hasLocal && hit.id!=none && cam.fog0.x>0.) {return vec4f(0);}
     let light=terminal(r,hit,time,true,pitch*(walked+hit.t));
@@ -310,7 +341,7 @@ fn panes(start:Segment,time:f32,n:Net,depth:u32,pitch:f32,share:vec3f,exterior:b
 // As in pt_glint, use the next bounce's sample keys for a cover. If the
 // continuation does not terminate on light, discard the probe entirely.
 fn glint(r:Ray,time:f32,n:Net,depth:u32,mask:u32,width:f32,pitch:f32)->vec4f {
-    if(hasFire || (hasLocal && cam.mists!=0u)) {return vec4f(0);}
+    if(hasFire || (hasLocal && cam.mists!=0u) || (hasMedium && medHasNulls())) {return vec4f(0);}
     let hit=intersect(r,time,mask,far);
     let sky=cam.shutter.z>0.;
     var s=Segment(r,hit,mask,vec3f(1),vec3f(0),0.,vec3f(0));

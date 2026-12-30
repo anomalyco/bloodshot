@@ -500,7 +500,7 @@ fn connect(pick:Candidate,scale:f32,time:f32,key:u32,s:Surface,l:Closure)->Split
     let ray=Ray(pick.p,pick.d);
     var start=0.;
     if(hasFiber && l.fiber) {start=fiberExit(s,l.id,ray,time,pick.distance,2u);}
-    let hit=visibilitySkipped(ray,pick.distance,time,start,pick.skip,select(none,pick.star,hasStar));
+    let hit=visibilityMed(ray,pick.distance,time,start,pick.skip,select(none,pick.star,hasStar),0u,key);
     var vis=hit.tau;
     let skipped=hit.skipped;
     if(peak(vis)<=0.) {return Split();}
