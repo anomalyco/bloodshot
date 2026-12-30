@@ -214,6 +214,7 @@ bool bs_ink_encode_buf(
     pthread_mutex_lock(&g_ink_mu);
     bool ok = ink_ensure_locked();
     if (!ok) bs_err_set(err_buf, err_cap, g_ink_err);
+    id<MTLComputeCommandEncoder> ce = nil;
     for (uint32_t r = 0; ok && r < count; r++) {
         const float *head = rects + (uint64_t)r * BS_SH_STRIDE;
         if (!(head[0] > 5.5f && head[0] < 6.5f && head[8] >= 0.004f)) continue;
@@ -234,19 +235,25 @@ bool bs_ink_encode_buf(
             .stride = stride_px, .scale = scale, .phase = ink_phase(head[15]), .pad0 = 0.0f,
             .ex0 = e[0], .ey0 = e[1], .ex1 = e[2], .ey1 = e[3],
         };
-        id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "InkWater", err_buf, err_cap);
         if (!ce) {
-            ok = false;
-            break;
+            ce = bs_metal_compute(cb, "InkWater", err_buf, err_cap);
+            if (!ce) {
+                ok = false;
+                break;
+            }
+            [ce memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+            [ce setComputePipelineState:g_ink_pipe];
+            [ce setBuffer:img_buf offset:0 atIndex:0];
+            [ce setTexture:g_ink_noise atIndex:0];
+        } else {
+            [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
-        [ce memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-        [ce setComputePipelineState:g_ink_pipe];
-        [ce setBuffer:img_buf offset:0 atIndex:0];
         [ce setBytes:s length:sizeof(s) atIndex:1];
         [ce setBytes:&u length:sizeof(u) atIndex:2];
-        [ce setTexture:g_ink_noise atIndex:0];
-        bs_metal_dispatch(ce, (NSUInteger)(box[2] - box[0]), (NSUInteger)(box[3] - box[1]));
+        [ce dispatchThreads:MTLSizeMake((NSUInteger)(box[2] - box[0]), (NSUInteger)(box[3] - box[1]), 1)
+            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
     }
+    if (ce) [ce endEncoding];
     pthread_mutex_unlock(&g_ink_mu);
     return ok;
 }
