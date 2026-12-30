@@ -4,6 +4,50 @@
 // is safe to run concurrently from bs_rows workers.
 #pragma once
 
+// Conservative decoded RGBA8 byte estimate for batching concurrent embedded
+// PNG/JPEG decodes without inflating pixels. Unrecognized, truncated, or
+// out-of-range headers return the single-map maximum so decode_view still
+// produces the exact same error.
+static uint64_t peek_encoded_bytes(const uint8_t *d,size_t n) {
+  const uint64_t worst=(uint64_t)BS_MAP_MAX_TEXELS*4ull;
+  if (!d) return worst;
+  static const uint8_t png_sig[8]={137,80,78,71,13,10,26,10};
+  uint32_t w=0,h=0;
+  if (n>=24u && !memcmp(d,png_sig,8)) {
+    uint32_t clen=((uint32_t)d[8]<<24)|((uint32_t)d[9]<<16)|
+                  ((uint32_t)d[10]<<8)|d[11];
+    if (clen!=13u || memcmp(d+12,"IHDR",4)!=0) return worst;
+    w=((uint32_t)d[16]<<24)|((uint32_t)d[17]<<16)|((uint32_t)d[18]<<8)|d[19];
+    h=((uint32_t)d[20]<<24)|((uint32_t)d[21]<<16)|((uint32_t)d[22]<<8)|d[23];
+  } else if (n>=4u && d[0]==0xffu && d[1]==0xd8u) {
+    size_t pos=2u;
+    while (pos<n) {
+      if (d[pos]!=0xffu) return worst;
+      while (pos<n && d[pos]==0xffu) pos++;
+      if (pos>=n) return worst;
+      uint8_t mk=d[pos++];
+      if (mk==0x00u || mk==0xd9u || mk==0xdau) return worst;
+      if (mk==0x01u || (mk>=0xd0u && mk<=0xd8u)) continue;
+      if (n-pos<2u) return worst;
+      uint32_t slen=((uint32_t)d[pos]<<8)|d[pos+1];
+      if (slen<2u || slen>n-pos) return worst;
+      if (mk==0xc0u || mk==0xc1u || mk==0xc2u) {
+        if (slen<8u) return worst;
+        h=((uint32_t)d[pos+3]<<8)|d[pos+4];
+        w=((uint32_t)d[pos+5]<<8)|d[pos+6];
+        break;
+      }
+      pos+=slen;
+    }
+  } else {
+    return worst;
+  }
+  if (!w || !h || w>BS_MAP_MAX_DIM || h>BS_MAP_MAX_DIM ||
+      (uint64_t)w*(uint64_t)h>BS_MAP_MAX_TEXELS)
+    return worst;
+  return (uint64_t)w*(uint64_t)h*4ull;
+}
+
 static bool png_complete(const uint8_t *d,size_t n) {
   if (n<20) return false;
   for (size_t pos=8;pos+12<=n;) {

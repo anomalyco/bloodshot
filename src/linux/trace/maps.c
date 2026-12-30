@@ -130,6 +130,7 @@ const char *pt_maps(Maps **slot,const uint32_t *p,uint32_t n) {
   return NULL;
 }
 enum { MapBatch = 16, MapParTexels = 65536 };
+static const uint64_t MapBatchBytes = 256ull << 20;
 // Match the *normalised* extent at every level, including the last cell.
 // For n=2m-1 and i in [0,m), the footprint starts at 2i-i/m, so the
 // three overlaps centred on 2i are i, m, m-i-1 in units of 1/m. There
@@ -385,18 +386,26 @@ const char *pt_maps_flush(Maps *m) {
   // buffer hot in cache while still deduplicating dual linear/sRGB roles.
   const unsigned cap=cpus>1u ? MapBatch : 1u;
   const char *first_err=NULL;
-  for (uint32_t base=0;base<m->pending_count && !first_err;base+=cap) {
-    unsigned bn=m->pending_count-base<cap ? m->pending_count-base : cap;
+  for (uint32_t base=0;base<m->pending_count && !first_err;) {
+    const unsigned max_bn=m->pending_count-base<cap ? m->pending_count-base : cap;
     MapJob jobs[MapBatch];
-    unsigned enc_list[MapBatch],enc_n=0;
-    for (unsigned i=0;i<bn;i++) {
-      uint32_t idx=m->pending_ids[base+i];
+    unsigned enc_list[MapBatch],enc_n=0,bn=0;
+    uint64_t dec_bytes=0;
+    while (bn<max_bn) {
+      uint32_t idx=m->pending_ids[base+bn];
       const Image *img=&m->images[idx];
       const uint32_t *r=img->record;
       uint32_t raw=r[0];
       unsigned w=raw&~(uint32_t)BS_MAP_FLAGS_MASK;
-      jobs[i]=(MapJob){.idx=idx,.raw=raw,.mask=img->pending,.w=w,.h=r[1],.src=r+2};
-      if (!w) enc_list[enc_n++]=i;
+      if (!w && max_bn>1u) {
+        uint64_t est=peek_encoded_bytes((const uint8_t *)(r+2),(size_t)r[1]);
+        if (enc_n>0u && est>MapBatchBytes-dec_bytes) break;
+        uint64_t room=MapBatchBytes-dec_bytes;
+        dec_bytes+=est<room ? est : room;
+      }
+      jobs[bn]=(MapJob){.idx=idx,.raw=raw,.mask=img->pending,.w=w,.h=r[1],.src=r+2};
+      if (!w) enc_list[enc_n++]=bn;
+      bn++;
     }
     if (enc_n) {
       DecodeCtx dc={jobs,enc_list};
@@ -432,6 +441,7 @@ const char *pt_maps_flush(Maps *m) {
       m->images[rjobs[r].job->idx].role[rjobs[r].color]=rjobs[r].out;
     }
     if (role_err) first_err=role_err;
+    base+=bn;
   }
   pt_maps_discard(m);
   return first_err;
