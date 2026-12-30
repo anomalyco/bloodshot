@@ -134,23 +134,8 @@ priv fn append_camera_json(mut out: str, rig: Option<CameraRig>, spec: CanvasSpe
     c
 }
 
-/// Base offset (2^20) for encoding 1-based slab row indices inside a huge finite `shown.clip[i]`
-/// so `encode_gpu`'s `touches_clip` culling keeps tagged rows while `f32` integers stay exact.
-priv const SOURCE_CLIP_BASE: f32 = 1048576.0
-
-@derive(Copy)
-priv struct LayoutSource {
-    priv id_bits: Option<u64> = .None
-    priv layer: Option<u64> = .None
-}
-
-priv struct LayoutSources {
-    priv runs: Vec<LayoutSource>
-    priv quads: Vec<LayoutSource>
-}
-
 /// Keep all 64 bits of a real ui.Id in JSON readers that parse numbers as doubles.
-priv fn LayoutSource.to_json(s: LayoutSource) -> str {
+priv fn layout_source_json(s: LayoutSource) -> str {
     let key = match s.id_bits {
         .Some(bits) => "\"$bits\""
         .None => "null"
@@ -159,165 +144,6 @@ priv fn LayoutSource.to_json(s: LayoutSource) -> str {
         .Some(k) => "\"id\":$key,\"layer\":$k"
         .None => "\"id\":$key"
     }
-}
-
-priv fn same_rect4(a: simd<f32, 4>, b: simd<f32, 4>) -> bool {
-    let (aa, ba) = (std.simd.f32x4.to_array(a), std.simd.f32x4.to_array(b))
-    aa[0].to_bits() == ba[0].to_bits() && aa[1].to_bits() == ba[1].to_bits()
-        && aa[2].to_bits() == ba[2].to_bits() && aa[3].to_bits() == ba[3].to_bits()
-}
-
-priv fn same_f16x4(a: simd<f16, 4>, b: simd<f16, 4>) -> bool {
-    let (aa, ba) = (std.simd.f16x4.to_array(a), std.simd.f16x4.to_array(b))
-    aa[0].to_f32().to_bits() == ba[0].to_f32().to_bits() && aa[1].to_f32().to_bits() == ba[1].to_f32().to_bits()
-        && aa[2].to_f32().to_bits() == ba[2].to_f32().to_bits() && aa[3].to_f32().to_bits() == ba[3].to_f32().to_bits()
-}
-
-priv fn same_clip_rect(ca: [f32; 4], r: ui.Rect) -> bool { ca[0] == r.x && ca[1] == r.y && ca[2] == r.w && ca[3] == r.h }
-
-priv fn same_quad_match(a: ui.engine.QuadInst, b: ui.engine.QuadInst) -> bool {
-    let mask = ui.engine.QUAD_SQUIRCLE | ui.engine.QUAD_OVERLAY | ui.engine.QUAD_FROST | ui.engine.QUAD_FIELD_MARK
-    a.kind == b.kind && (a.flags & mask) == (b.flags & mask) && same_rect4(a.rect, b.rect)
-        && same_f16x4(a.fill, b.fill) && same_f16x4(a.second_ink, b.second_ink)
-        && same_f16x4(a.shadow, b.shadow) && same_f16x4(a.border, b.border) && same_f16x4(a.radii, b.radii)
-}
-
-priv fn same_run_match(a: ui.engine.TextRun, b: ui.engine.TextRun) -> bool {
-    let mask = 3u8 | ui.engine.RUN_TRIM_CAP | 128u8
-    a.byte_off == b.byte_off && a.byte_len == b.byte_len && a.size_milli == b.size_milli && a.face == b.face
-        && (a.align & mask) == (b.align & mask) && a.rgba == b.rgba && same_rect4(a.rect, b.rect)
-}
-
-priv fn decode_source_node(clip: Option<[f32; 4]>, count: u64) -> Option<u64> {
-    let .Some(ca) = clip else { return .None }
-    let raw = 0.0 - ca[0] - SOURCE_CLIP_BASE
-    if !std.f32.is_finite(raw) || raw < 1.0 || raw > count.to_f32() { return .None }
-    let tag = raw.to_u64()
-    if tag == 0 || tag > count { .None } else { .Some(tag - 1) }
-}
-
-priv fn source_clip_matches(
-    node: Option<u64>, ref_clip: Option<[f32; 4]>, orig_clips: [ui.Rect],
-    orig_self_clip: [bool], shown: ui.engine.Shown, quad_rect: Option<simd<f32, 4>>,
-) -> bool {
-    let .Some(i) = node else { return true }
-    let .Some(rc) = ref_clip else { return false }
-    if i >= orig_clips.len { return false }
-    let orig = orig_clips[i]
-    if i >= orig_self_clip.len || !orig_self_clip[i] { return same_clip_rect(rc, orig) }
-    let at = shown.presented[i]
-    let (inner, _) = ui.engine.clip_rounded_to(orig, [0.0; 4], ui.engine.inner_clip_box(shown.style[i], at).0, [0.0; 4])
-    if quad_rect is .Some(qr) {
-        let qa = std.simd.f32x4.to_array(qr)
-        return ((same_clip_rect(qa, at) || same_clip_rect(qa, at.inset(-3.5))) && same_clip_rect(rc, orig))
-            || same_clip_rect(rc, inner)
-    }
-    let is_text = shown.kind[i] is ui.engine.Kind.Text || shown.kind[i] is ui.engine.Kind.Button
-    same_clip_rect(rc, if is_text { orig } else { inner })
-}
-
-priv fn resolve_layout_source(node: Option<u64>, shown: ui.engine.Shown, layers: [bloodshot.gpu.LayerInst]) -> LayoutSource {
-    let .Some(i) = node else { return LayoutSource {} }
-    let id_bits: Option<u64> = if shown.id[i].is_none() { .None } else { .Some(shown.id[i].bits) }
-    LayoutSource { id_bits, layer: bloodshot.gpu.layer_of_node(layers, i) }
-}
-
-/// Recovers each emitted UI run and quad's slab row (`id` and owning `layer`) by re-encoding with
-/// wide row-tagged clips and aligning in order against `ref_fb`, checking each candidate's saved
-/// original clip so culled duplicates cannot steal a visible row. Underlays/lights have no Id.
-priv fn layout_sources(mut h: EvalHarness, t_ns: u64, theme: ui.tokens.Theme) -> LayoutSources {
-    commit_with_scratch(h.slab.v.decl, h.slab.laid, t_ns, mut h.scratch, mut h.slab.shown)
-    h.stage.apply_bleeds(h.slab.v.decl, t_ns, mut h.slab.shown)
-    let ref_fb = bloodshot.gpu.frame_buffers()
-    ref_fb.ensure_for(h.slab.v.decl, h.slab.shown)
-    ui.engine.encode_gpu(h.slab.v.decl, h.slab.shown, theme, mut ref_fb)
-
-    let orig_clips: Vec<ui.Rect> = Vec.with_capacity(h.slab.shown.clip.len())
-    let orig_self_clip: Vec<bool> = Vec.with_capacity(h.slab.shown.style.len())
-    let span = 4.0 * SOURCE_CLIP_BASE
-    for i in 0..h.slab.shown.clip.len() {
-        let oc = stage_safe_clip(h.slab.shown.clip[i])
-        orig_clips.push(oc)
-        if (oc.w > 0.0 && oc.h > 0.0) || ui.engine.is_no_clip(oc) {
-            h.slab.shown.clip[i] = ui.Rect.new(0.0 - (SOURCE_CLIP_BASE + (i + 1).to_f32()), 0.0 - SOURCE_CLIP_BASE, span, span)
-        }
-    }
-    for st in mut h.slab.shown.style { // Keep self-clipped nodes from hiding their row-number tag.
-        orig_self_clip.push(st.clip_children)
-        st.clip_children = false
-    }
-    let tagged = bloodshot.gpu.frame_buffers()
-    tagged.ensure_for(h.slab.v.decl, h.slab.shown)
-    ui.engine.encode_gpu(h.slab.v.decl, h.slab.shown, theme, mut tagged)
-
-    let (n_rows, oc_v, sc_v) = (h.slab.shown.id.len(), orig_clips.view_of(), orig_self_clip.view_of())
-    let runs: Vec<LayoutSource> = Vec.with_capacity(ref_fb.runs.len())
-    let quads: Vec<LayoutSource> = Vec.with_capacity(ref_fb.quads.len())
-    let (rc, qc) = (0u64, 0u64)
-    for i in 0..ref_fb.runs.len() {
-        let (rr, rclip, found) = (ref_fb.runs[i], resolve_run_clip(ref_fb.runs[i], ref_fb.clips.view_of()), LayoutSource {})
-        for k in rc..tagged.runs.len() {
-            let tr = tagged.runs[k]
-            if !same_run_match(tr, rr) { continue }
-            let node = decode_source_node(resolve_run_clip(tr, tagged.clips.view_of()), n_rows)
-            if !source_clip_matches(node, rclip, oc_v, sc_v, h.slab.shown, .None) { continue }
-            found = resolve_layout_source(node, h.slab.shown, h.stage.layers)
-            rc = k + 1
-            break
-        }
-        runs.push(found)
-    }
-    for i in 0..ref_fb.quads.len() {
-        let (rq, rclip, found) = (ref_fb.quads[i], resolve_quad_clip(ref_fb.quads[i], ref_fb.clips.view_of()), LayoutSource {})
-        for k in qc..tagged.quads.len() {
-            let tq = tagged.quads[k]
-            if !same_quad_match(tq, rq) { continue }
-            let node = decode_source_node(resolve_quad_clip(tq, tagged.clips.view_of()), n_rows)
-            if !source_clip_matches(node, rclip, oc_v, sc_v, h.slab.shown, .Some(tq.rect)) { continue }
-            found = resolve_layout_source(node, h.slab.shown, h.stage.layers)
-            qc = k + 1
-            break
-        }
-        quads.push(found)
-    }
-    LayoutSources { runs, quads }
-}
-
-priv fn resolve_box_source(i: u64, sources: LayoutSources, stage: Stage) -> LayoutSource {
-    if i < stage.under.len() { return LayoutSource {} }
-    let q = i - stage.under.len()
-    if q < sources.quads.len() { return sources.quads[q] }
-    // World lights have no slab identity, but can still be part of a pre-comp.
-    let light = q - sources.quads.len()
-    if light < stage.lights.len() {
-        for k in 0..stage.layers.len() {
-            let pass = bloodshot.gpu.LayerPass.Layer { index: k }
-            if pass.draws_item(stage.layers, light, 0) { return LayoutSource { layer: .Some(k) } }
-        }
-    }
-    LayoutSource {}
-}
-
-/// Maps a camera-projected rect `r` through its owning pre-comp layer (and any isolated group's
-/// `outer` transform, corner-by-corner so two rotations do not double-inflate the AABB).
-priv fn map_layer_rect(layers: [bloodshot.gpu.LayerInst], layer: Option<u64>, r: ui.Rect) -> ui.Rect {
-    let .Some(k) = layer else { return r }
-    if k >= layers.len { return r }
-    let l = layers[k]
-    if l.isolation == 0u32 { return l.xform.map_rect(r) }
-    let (ax0, ay0) = l.xform.map_point(r.x, r.y)
-    let (bx0, by0) = l.xform.map_point(r.x + r.w, r.y)
-    let (cx0, cy0) = l.xform.map_point(r.x, r.y + r.h)
-    let (dx0, dy0) = l.xform.map_point(r.x + r.w, r.y + r.h)
-    let (ax, ay) = l.outer.map_point(ax0, ay0)
-    let (bx, by) = l.outer.map_point(bx0, by0)
-    let (cx, cy) = l.outer.map_point(cx0, cy0)
-    let (dx, dy) = l.outer.map_point(dx0, dy0)
-    let x0 = std.num.min<f32>(std.num.min<f32>(ax, bx), std.num.min<f32>(cx, dx))
-    let y0 = std.num.min<f32>(std.num.min<f32>(ay, by), std.num.min<f32>(cy, dy))
-    let x1 = std.num.max<f32>(std.num.max<f32>(ax, bx), std.num.max<f32>(cx, dx))
-    let y1 = std.num.max<f32>(std.num.max<f32>(ay, by), std.num.max<f32>(cy, dy))
-    ui.Rect.new(x0, y0, x1 - x0, y1 - y0)
 }
 
 priv fn append_tags_json(mut out: str, stage: Stage, cam: CameraPose, vw: f32, vh: f32) {
@@ -460,12 +286,7 @@ priv fn format_layout_frame_json<Rig: Painter, T: ui.engine.TextSystem>(
         let rh = ra[3]
         if !(rw > 0.0 && rh > 0.0) { continue }
         let .Some(ca) = resolve_run_clip(tr, h.fb.clips.view_of()) else { continue }
-        let has_clip = !(ca[0] == 0.0 && ca[1] == 0.0 && ca[2] == 0.0 && ca[3] == 0.0)
-        let vx0 = if has_clip { std.num.max<f32>(rx, ca[0]) } else { rx }
-        let vy0 = if has_clip { std.num.max<f32>(ry, ca[1]) } else { ry }
-        let vw_vis = if has_clip { ui.nonneg_f32(std.num.min<f32>(rx + rw, ca[0] + ca[2]) - vx0) } else { rw }
-        let vh_vis = if has_clip { ui.nonneg_f32(std.num.min<f32>(ry + rh, ca[1] + ca[3]) - vy0) } else { rh }
-        if !(vw_vis > 0.0 && vh_vis > 0.0) { continue }
+        let .Some((vis, has_clip)) = clip_visible_rect(ui.Rect.new(rx, ry, rw, rh), ca) else { continue }
 
         if !first_run { out.push(",") }
         first_run = false
@@ -476,11 +297,11 @@ priv fn format_layout_frame_json<Rig: Painter, T: ui.engine.TextSystem>(
         let overlay_s = if (tr.align & 128u8) != 0u8 { "true" } else { "false" }
         let align_val = (tr.align & 3u8).to_u64()
         let src = if i < sources.runs.len() { sources.runs[i] } else { LayoutSource {} }
-        let vr = map_layer_rect(h.stage.layers, src.layer, ui.Rect.new(vx0, vy0, vw_vis, vh_vis))
-        out.push("{\"index\":$i,${src.to_json()},\"text\":$txt_q,\"rect\":${fmt_rect_json(rx, ry, rw, rh)},\"clip\":$clip_s,")
-        out.push("\"visible_rect\":${fmt_rect_json(vx0, vy0, vw_vis, vh_vis)},")
+        let vr = map_layer_rect(h.stage.layers, src.layer, vis)
+        out.push("{\"index\":$i,${layout_source_json(src)},\"text\":$txt_q,\"rect\":${fmt_rect_json(rx, ry, rw, rh)},\"clip\":$clip_s,")
+        out.push("\"visible_rect\":${fmt_rect_json(vis.x, vis.y, vis.w, vis.h)},")
         out.push("\"view_rect\":${fmt_rect_json(vr.x, vr.y, vr.w, vr.h)},")
-        out.push("\"margins\":${fmt_margins_json(vx0, vy0, vw_vis, vh_vis, vw, vh)},\"alpha\":$alpha,")
+        out.push("\"margins\":${fmt_margins_json(vis.x, vis.y, vis.w, vis.h, vw, vh)},\"alpha\":$alpha,")
         out.push("\"rgba\":[${tr.rgba[0]},${tr.rgba[1]},${tr.rgba[2]},$a_u8],\"size_pt\":$size_pt,")
         out.push("\"face\":${tr.face},\"align\":$align_val,\"loose\":${finite_f32(tr.loose)},\"overlay\":$overlay_s}")
     }
@@ -504,12 +325,7 @@ priv fn format_layout_frame_json<Rig: Painter, T: ui.engine.TextSystem>(
         if !(alpha > 0.001) { continue }
 
         let .Some(ca) = resolve_quad_clip(q, h.fb.clips.view_of()) else { continue }
-        let has_clip = !(ca[0] == 0.0 && ca[1] == 0.0 && ca[2] == 0.0 && ca[3] == 0.0)
-        let vx0 = if has_clip { std.num.max<f32>(qx, ca[0]) } else { qx }
-        let vy0 = if has_clip { std.num.max<f32>(qy, ca[1]) } else { qy }
-        let vw_vis = if has_clip { ui.nonneg_f32(std.num.min<f32>(qx + qw, ca[0] + ca[2]) - vx0) } else { qw }
-        let vh_vis = if has_clip { ui.nonneg_f32(std.num.min<f32>(qy + qh, ca[1] + ca[3]) - vy0) } else { qh }
-        if !(vw_vis > 0.0 && vh_vis > 0.0) { continue }
+        let .Some((vis, has_clip)) = clip_visible_rect(ui.Rect.new(qx, qy, qw, qh), ca) else { continue }
 
         if !first_box { out.push(",") }
         first_box = false
@@ -518,12 +334,12 @@ priv fn format_layout_frame_json<Rig: Painter, T: ui.engine.TextSystem>(
         let overlay_s = if (q.flags & ui.engine.QUAD_OVERLAY) != 0u32 { "true" } else { "false" }
         let kind_q = std.json.encode(quad_kind_name(q.kind))
         let src = resolve_box_source(i, sources, h.stage)
-        let vr = map_layer_rect(h.stage.layers, src.layer, ui.Rect.new(vx0, vy0, vw_vis, vh_vis))
-        out.push("{\"index\":$i,${src.to_json()},\"kind\":$kind_q,\"flags\":${q.flags},\"overlay\":$overlay_s,")
+        let vr = map_layer_rect(h.stage.layers, src.layer, vis)
+        out.push("{\"index\":$i,${layout_source_json(src)},\"kind\":$kind_q,\"flags\":${q.flags},\"overlay\":$overlay_s,")
         out.push("\"rect\":${fmt_rect_json(qx, qy, qw, qh)},\"clip\":$clip_s,")
-        out.push("\"visible_rect\":${fmt_rect_json(vx0, vy0, vw_vis, vh_vis)},")
+        out.push("\"visible_rect\":${fmt_rect_json(vis.x, vis.y, vis.w, vis.h)},")
         out.push("\"view_rect\":${fmt_rect_json(vr.x, vr.y, vr.w, vr.h)},")
-        out.push("\"margins\":${fmt_margins_json(vx0, vy0, vw_vis, vh_vis, vw, vh)},\"alpha\":${finite_f32(alpha)},")
+        out.push("\"margins\":${fmt_margins_json(vis.x, vis.y, vis.w, vis.h, vw, vh)},\"alpha\":${finite_f32(alpha)},")
         out.push("\"fill_alpha\":${finite_f32(fa)},\"border_alpha\":${finite_f32(ba)},\"radius\":$rad}")
     }
     out.push("],")
