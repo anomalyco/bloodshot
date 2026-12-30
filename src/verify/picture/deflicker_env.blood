@@ -1,0 +1,264 @@
+/// sRGB lookup tables, spec sanitization, and low-frequency linear-RGB envelope
+/// construction for `deflicker.blood`. All items are `priv` in `namespace bloodshot`.
+namespace bloodshot
+
+/// Builds the 256-entry sRGB byte -> linear `f32` table via `bloodshot.color.Transfer.Srgb`.
+priv fn df_srgb_lut() -> Vec<f32> {
+    let lut: Vec<f32> = Vec.with_capacity(256)
+    for i in 0..256u64 {
+        lut.push(bloodshot.color.Transfer.Srgb.decode(i.to_f64() / 255.0).to_f32())
+    }
+    lut
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn df_lin_to_srgb_u8(v: f64) -> u8 {
+    if !std.f64.is_finite(v) || v <= 0.0 { return 0u8 }
+    if v >= 1.0 { return 255u8 }
+    let s = bloodshot.color.Transfer.Srgb.encode(v)
+    std.f64.floor(std.num.clamp<f64>(s * 255.0 + 0.5, 0.0, 255.0)).to_u8()
+}
+
+priv const SRGB_HINT_BINS: u64 = 4096
+priv const SRGB_THRESH_GUARD: f64 = 1.0e-10
+
+/// Exact linear -> sRGB `u8` lookup using 255 midpoint thresholds and a 4096-bin hint table.
+/// Values inside `SRGB_THRESH_GUARD` of a midpoint fall back to `df_lin_to_srgb_u8` for exact rounding.
+priv struct DeflickerSrgbTable { thresholds: Vec<f64>, hint: Vec<u8> }
+
+priv fn deflicker_srgb_table() -> DeflickerSrgbTable {
+    let thresholds: Vec<f64> = Vec.with_capacity(255)
+    for k in 0..255u64 {
+        thresholds.push(bloodshot.color.Transfer.Srgb.decode((k.to_f64() + 0.5) / 255.0))
+    }
+    let hint: Vec<u8> = Vec.with_capacity(SRGB_HINT_BINS)
+    let k: u64 = 0
+    let inv_bins = 1.0 / SRGB_HINT_BINS.to_f64()
+    for b in 0..SRGB_HINT_BINS {
+        let lo = b.to_f64() * inv_bins
+        while k < 255 && lo > thresholds[k] + SRGB_THRESH_GUARD { k += 1 }
+        hint.push(k.to_u8())
+    }
+    DeflickerSrgbTable { thresholds: move thresholds, hint: move hint }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn deflicker_encode_u8(v: f64, tbl: DeflickerSrgbTable) -> u8 {
+    if !std.f64.is_finite(v) || v <= 0.0 { return 0u8 }
+    if v >= 1.0 { return 255u8 }
+    let bin = (v * 4096.0).to_u64()
+    let k = tbl.hint[bin].to_u64()
+    while k < 255 && v > tbl.thresholds[k] + SRGB_THRESH_GUARD { k += 1 }
+    if k < 255 && v >= tbl.thresholds[k] - SRGB_THRESH_GUARD {
+        return df_lin_to_srgb_u8(v)
+    }
+    k.to_u8()
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn deflicker_axis(coord: f64, len: u64) -> (u64, u64, f64) {
+    let max_c = (len - 1).to_f64()
+    let c = if coord <= 0.0 { 0.0 } else if coord >= max_c { max_c } else { coord }
+    let i0 = std.f64.floor(c).to_u64()
+    let i1 = if i0 + 1 < len { i0 + 1 } else { i0 }
+    (i0, i1, c - i0.to_f64())
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn deflicker_lerp_plane(img: [f32], r0: u64, r1: u64, x0: u64, x1: u64, fx: f64, fy: f64) -> f64 {
+    let v00 = img[r0 + x0].to_f64()
+    let v10 = img[r0 + x1].to_f64()
+    let v01 = img[r1 + x0].to_f64()
+    let v11 = img[r1 + x1].to_f64()
+    let top = v00 + (v10 - v00) * fx
+    let bot = v01 + (v11 - v01) * fx
+    (top + (bot - top) * fy).to_f32().to_f64()
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn df_rgba_byte_len(width: u32, height: u32) -> Option<u64> {
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    if wu == 0 || hu == 0 || wu > (std.u64.MAX / 4) / hu { return .None }
+    .Some(wu * hu * 4)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn df_sanitize_unit(v: f32) -> f64 {
+    if !std.f32.is_finite(v) { return 0.0 }
+    std.num.clamp<f64>(v.to_f64(), 0.0, 1.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn df_clean_spec(spec: DeflickerSpec, width: u32, height: u32) -> DfCleanSpec {
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    let sigma = if std.f32.is_finite(spec.sigma_px) && spec.sigma_px > 0.0f32 {
+        std.f64.min(spec.sigma_px.to_f64(), DF_MAX_SIGMA_PX)
+    } else { 0.0 }
+    let max_g = if std.f32.is_finite(spec.max_gain_ratio) && spec.max_gain_ratio >= 1.0f32 {
+        std.f64.min(spec.max_gain_ratio.to_f64(), DF_MAX_GAIN_CAP)
+    } else { 1.0 }
+    let (has_roi, x0, y0, x1, y1) = match spec.roi {
+        .None => (false, 0u64, 0u64, wu, hu)
+        .Some(r) => (
+            true,
+            std.num.min(r.x0.to_u64(), wu), std.num.min(r.y0.to_u64(), hu),
+            std.num.min(r.x1.to_u64(), wu), std.num.min(r.y1.to_u64(), hu),
+        )
+    }
+    DfCleanSpec {
+        radius: spec.radius_frames, sigma_px: sigma, has_roi, x0, y0, x1, y1,
+        feather_px: spec.feather_px, strength: df_sanitize_unit(spec.strength),
+        blend: df_sanitize_unit(spec.blend), min_gain: 1.0 / max_g, max_gain: max_g,
+        motion_guard: df_sanitize_unit(spec.motion_guard),
+    }
+}
+
+/// Returns the half-open temporal window `[lo, hi)` around `t`, strictly clamped to the shot
+/// bounded by `cuts` (0-based first frame of each new shot; unsorted/duplicate entries are safe).
+@budget(max_heap_allocs: 0)
+priv fn df_shot_window(t: u64, total_frames: u64, radius: u32, cuts: [u64]) -> (u64, u64) {
+    if total_frames == 0 || t >= total_frames { return (0u64, 0u64) }
+    let shot_start: u64 = 0
+    let shot_end: u64 = total_frames
+    for i in 0..cuts.len() {
+        let c = cuts[i]
+        if c <= t && c > shot_start { shot_start = c }
+        else if c > t && c < shot_end { shot_end = c }
+    }
+    let r = radius.to_u64()
+    let win_lo = if t > r { t - r } else { 0u64 }
+    let win_hi = if total_frames - 1 - t > r { t + r + 1 } else { total_frames }
+    let lo = std.num.max(win_lo, shot_start)
+    let hi = std.num.min(win_hi, shot_end)
+    if lo >= hi { (t, t + 1) } else { (lo, hi) }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn df_temporal_weight(dist: u64, radius: u32) -> f64 {
+    if radius == 0u32 || dist == 0 { return 1.0 }
+    if dist > radius.to_u64() { return 0.0 }
+    let sigma = std.f64.max(radius.to_f64() * 0.5, 0.85)
+    let u = dist.to_f64() / sigma
+    std.f64.exp(-0.5 * u * u)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn df_feather_weight(x: u64, y: u64, cs: DfCleanSpec) -> f64 {
+    if !cs.has_roi || cs.feather_px == 0u32 { return 1.0 }
+    let dx = std.num.min(x - cs.x0, cs.x1 - 1 - x)
+    let dy = std.num.min(y - cs.y0, cs.y1 - 1 - y)
+    let u = std.num.clamp<f64>((std.num.min(dx, dy).to_f64() + 0.5) / cs.feather_px.to_f64(), 0.0, 1.0)
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Kovesi 3-pass box-blur radii approximating a Gaussian of standard deviation `sigma`.
+@budget(max_heap_allocs: 0)
+priv fn df_box_radii(sigma: f64, max_r: u64) -> [u64; 3] {
+    if !std.f64.is_finite(sigma) || sigma <= 0.0 || max_r == 0 { return [0u64, 0u64, 0u64] }
+    let s2 = sigma * sigma
+    let wl_raw = std.f64.floor(std.f64.sqrt(4.0 * s2 + 1.0)).to_u64()
+    let wl_odd = if wl_raw == 0 { 1u64 } else if (wl_raw % 2) == 0 { wl_raw - 1 } else { wl_raw }
+    let wlf = wl_odd.to_f64()
+    let m_ideal = (12.0 * s2 - 3.0 * wlf * wlf - 12.0 * wlf - 9.0) / (-4.0 * wlf - 4.0)
+    let m = std.num.clamp<f64>(std.f64.floor(m_ideal + 0.5), 0.0, 3.0).to_u64()
+    let rl = std.num.min((wl_odd - 1) / 2, max_r)
+    let ru = std.num.min((wl_odd - 1) / 2 + 1, max_r)
+    [if m > 0 { rl } else { ru }, if m > 1 { rl } else { ru }, if m > 2 { rl } else { ru }]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn df_empty_env() -> DeflickerEnv {
+    let grid = DfEnvGrid { px0: 0, py0: 0, pw: 0, ph: 0, dw: 0, dh: 0, scale: 1 }
+    DeflickerEnv { grid, r: [], g: [], b: [] }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn df_plan_grid(cs: DfCleanSpec, width: u32, height: u32) -> (DfEnvGrid, f64) {
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    let pad = std.f64.ceil(cs.sigma_px * 3.0).to_u64()
+    let px0 = if cs.x0 > pad { cs.x0 - pad } else { 0u64 }
+    let py0 = if cs.y0 > pad { cs.y0 - pad } else { 0u64 }
+    let px1 = if wu - cs.x1 > pad { cs.x1 + pad } else { wu }
+    let py1 = if hu - cs.y1 > pad { cs.y1 + pad } else { hu }
+    let pw = px1 - px0
+    let ph = py1 - py0
+    let scale: u64 = 1
+    let eff = cs.sigma_px
+    while scale < DF_MAX_DOWNSCALE && eff >= 4.0 && pw / (scale * 2) >= 2 && ph / (scale * 2) >= 2 {
+        scale *= 2
+        eff *= 0.5
+    }
+    let dw = (pw + scale - 1) / scale
+    let dh = (ph + scale - 1) / scale
+    (DfEnvGrid { px0, py0, pw, ph, dw, dh, scale }, eff)
+}
+
+priv fn df_blur_plane(move src: Vec<f32>, dw: u64, dh: u64, radii: [u64; 3]) -> Vec<f32> {
+    let cur = move src
+    for k in 0..3u64 {
+        if radii[k] > 0 { cur = qa_box_blur_f32(cur.view_of(), dw, dh, radii[k]) }
+    }
+    cur
+}
+
+/// Computes the low-spatial-frequency linear-RGB envelope for one RGBA8 frame.
+priv fn df_build_env(rgba: [u8], width: u32, height: u32, spec: DeflickerSpec, lut: [f32]) -> DeflickerEnv {
+    let .Some(need) = df_rgba_byte_len(width, height) else { return df_empty_env() }
+    if rgba.len() != need || lut.len() != 256 { return df_empty_env() }
+    let cs = df_clean_spec(spec, width, height)
+    if cs.strength <= 0.0 || cs.x0 >= cs.x1 || cs.y0 >= cs.y1 { return df_empty_env() }
+    let (grid, eff_sigma) = df_plan_grid(cs, width, height)
+    let cn = grid.dw * grid.dh
+    let pr: Vec<f32> = Vec.with_capacity(cn)
+    let pg: Vec<f32> = Vec.with_capacity(cn)
+    let pb: Vec<f32> = Vec.with_capacity(cn)
+    let wu = width.to_u64()
+    for cy in 0..grid.dh {
+        let sy0 = grid.py0 + cy * grid.scale
+        let sy1 = std.num.min(sy0 + grid.scale, grid.py0 + grid.ph)
+        for cx in 0..grid.dw {
+            let sx0 = grid.px0 + cx * grid.scale
+            let sx1 = std.num.min(sx0 + grid.scale, grid.px0 + grid.pw)
+            let sr: f64 = 0.0
+            let sg: f64 = 0.0
+            let sb: f64 = 0.0
+            for sy in sy0..sy1 {
+                let row = sy * wu
+                for sx in sx0..sx1 {
+                    let off = (row + sx) * 4
+                    sr += lut[rgba[off].to_u64()].to_f64()
+                    sg += lut[rgba[off + 1].to_u64()].to_f64()
+                    sb += lut[rgba[off + 2].to_u64()].to_f64()
+                }
+            }
+            let inv = 1.0 / ((sx1 - sx0) * (sy1 - sy0)).to_f64()
+            pr.push((sr * inv).to_f32())
+            pg.push((sg * inv).to_f32())
+            pb.push((sb * inv).to_f32())
+        }
+    }
+    let radii = df_box_radii(eff_sigma, std.num.max(grid.dw, grid.dh))
+    DeflickerEnv {
+        grid,
+        r: df_blur_plane(move pr, grid.dw, grid.dh, radii),
+        g: df_blur_plane(move pg, grid.dw, grid.dh, radii),
+        b: df_blur_plane(move pb, grid.dw, grid.dh, radii),
+    }
+}
+
+/// Wraps an owned RGBA8 frame with its precomputed envelope for `deflicker_window_rgba8`.
+priv fn df_make_frame(
+    index: u64, move rgba: Vec<u8>, width: u32, height: u32, spec: DeflickerSpec, lut: [f32],
+) -> DeflickerFrame {
+    let env = df_build_env(rgba.view_of(), width, height, spec, lut)
+    DeflickerFrame { index, rgba: move rgba, env: move env }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn df_env_valid(env: DeflickerEnv, grid: DfEnvGrid) -> bool {
+    let cn = grid.dw * grid.dh
+    cn > 0 && env.grid == grid && env.r.len() == cn && env.g.len() == cn && env.b.len() == cn
+}
