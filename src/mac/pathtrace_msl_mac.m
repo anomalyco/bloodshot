@@ -112,6 +112,12 @@ static NSString *transport_msl(void) {
     static const char transport_bytes[] = {
 #embed "shaders/pathtrace_msl_transport.metal.inc"
     };
+    static const char surface_bytes[] = {
+#embed "shaders/pathtrace_msl_transport_surface.metal.inc"
+    };
+    static const char glass_bytes[] = {
+#embed "shaders/pathtrace_msl_transport_glass.metal.inc"
+    };
     static const char scatter_bytes[] = {
 #embed "shaders/pathtrace_msl_transport_scatter.metal.inc"
     };
@@ -120,6 +126,8 @@ static NSString *transport_msl(void) {
         s = [@[
             bs_embed_msl(volume_bytes, sizeof(volume_bytes)),
             bs_embed_msl(transport_bytes, sizeof(transport_bytes)),
+            bs_embed_msl(surface_bytes, sizeof(surface_bytes)),
+            bs_embed_msl(glass_bytes, sizeof(glass_bytes)),
             bs_embed_msl(scatter_bytes, sizeof(scatter_bytes)),
         ] componentsJoinedByString:@""];
     }
