@@ -168,6 +168,34 @@ static bool load_first_track(AVURLAsset *asset, AVMediaType type, AVAssetTrack *
     return true;
 }
 
+static bool times_equal(CMTime a, CMTime b) {
+    if (!CMTIME_IS_NUMERIC(a) || !CMTIME_IS_NUMERIC(b) ||
+        a.timescale <= 0 || b.timescale <= 0) {
+        return false;
+    }
+    return (__int128)a.value * (__int128)b.timescale ==
+           (__int128)b.value * (__int128)a.timescale;
+}
+
+// Accept an edit/track duration that matches media_dur/clock exactly, or
+// differs by strictly less than one tick of edit_dur's own (mvhd) timescale
+// when one tick is at most half a frame (so rounding cannot mask a +/-1 frame
+// trim). MP4 muxers store elst segment durations in mvhd ticks (e.g. 1000 Hz),
+// rounding 36036/30000 s (1.2012 s) to 1202/1000 s.
+static bool edit_matches_media_duration(CMTime edit_dur, int64_t media_dur,
+                                        int64_t step, int32_t clock) {
+    if (!CMTIME_IS_NUMERIC(edit_dur) || edit_dur.timescale <= 0 || edit_dur.value <= 0 ||
+        media_dur <= 0 || step <= 0 || clock <= 0) {
+        return false;
+    }
+    __int128 lhs = (__int128)edit_dur.value * (__int128)clock;
+    __int128 rhs = (__int128)media_dur * (__int128)edit_dur.timescale;
+    __int128 diff = lhs >= rhs ? lhs - rhs : rhs - lhs;
+    if (diff == 0) return true;
+    return diff < (__int128)clock &&
+           (__int128)2 * (__int128)clock <= (__int128)step * (__int128)edit_dur.timescale;
+}
+
 static bool load_video_timing(BsFramesMovie *m) {
     AVAssetTrack *v = m->video;
     if (!v.canProvideSampleCursors) return false;
@@ -188,33 +216,61 @@ static bool load_video_timing(BsFramesMovie *m) {
     }
 
     int64_t origin = 0;
-    int64_t duration = 0;
     int64_t src_start = 0;
+    CMTime edit_dur = kCMTimeInvalid;
     if (active) {
-        int64_t src_dur = 0;
         if (!time_to_ticks_exact(active.timeMapping.target.start, clock, &origin) ||
-            !time_to_ticks_exact(active.timeMapping.target.duration, clock, &duration) ||
             !time_to_ticks_exact(active.timeMapping.source.start, clock, &src_start) ||
-            !time_to_ticks_exact(active.timeMapping.source.duration, clock, &src_dur) ||
-            src_dur != duration) {
+            !times_equal(active.timeMapping.source.duration, active.timeMapping.target.duration)) {
             return false;
         }
+        edit_dur = active.timeMapping.target.duration;
     } else {
-        if (!time_to_ticks_exact(v.timeRange.start, clock, &origin) ||
-            !time_to_ticks_exact(v.timeRange.duration, clock, &duration)) {
+        if (!time_to_ticks_exact(v.timeRange.start, clock, &origin)) {
             return false;
         }
+        edit_dur = v.timeRange.duration;
     }
 
+    // Derive exact step and media duration from the sample table on the track's
+    // own media clock rather than the mvhd-rounded edit duration.
     AVSampleCursor *cursor = [v makeSampleCursorAtFirstSampleInDecodeOrder];
     if (!cursor) return false;
+    int64_t first_dts = 0;
+    int64_t step = 0;
+    if (!time_to_ticks_exact(cursor.decodeTimeStamp, clock, &first_dts) ||
+        !time_to_ticks_exact(cursor.currentSampleDuration, clock, &step) ||
+        step <= 0) {
+        return false;
+    }
     int64_t stepped = [cursor stepInDecodeOrderByCount:(int64_t)FRAMES_MAX_COUNT];
     if (stepped < 0 || stepped >= (int64_t)FRAMES_MAX_COUNT) return false;
     uint64_t count = (uint64_t)stepped + 1u;
 
+    int64_t last_dts = 0;
+    int64_t last_dur = 0;
+    if (!time_to_ticks_exact(cursor.decodeTimeStamp, clock, &last_dts) ||
+        !time_to_ticks_exact(cursor.currentSampleDuration, clock, &last_dur) ||
+        last_dur != step) {
+        return false;
+    }
+    __int128 expected_dur = (__int128)count * (__int128)step;
+    __int128 sample_span = (__int128)last_dts - (__int128)first_dts + (__int128)last_dur;
     if (origin < 0 || origin > FRAMES_MAX_TICKS ||
-        duration <= 0 || duration > FRAMES_MAX_TICKS ||
-        duration % (int64_t)count != 0) {
+        src_start < -FRAMES_MAX_TICKS || src_start > FRAMES_MAX_TICKS ||
+        expected_dur <= 0 || expected_dur > FRAMES_MAX_TICKS ||
+        sample_span != expected_dur) {
+        return false;
+    }
+    CMTime min_fd = v.minFrameDuration;
+    if (CMTIME_IS_NUMERIC(min_fd)) {
+        int64_t min_step = 0;
+        if (!time_to_ticks_exact(min_fd, clock, &min_step) || min_step != step) {
+            return false;
+        }
+    }
+    int64_t duration = (int64_t)expected_dur;
+    if (!edit_matches_media_duration(edit_dur, duration, step, clock)) {
         return false;
     }
 
@@ -222,7 +278,7 @@ static bool load_video_timing(BsFramesMovie *m) {
     m->origin = origin;
     m->duration = duration;
     m->count = count;
-    m->step = duration / (int64_t)count;
+    m->step = step;
     m->media_to_track = origin - src_start;
     return true;
 }
