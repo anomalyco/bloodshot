@@ -18,6 +18,7 @@
 
 #import <VideoToolbox/VideoToolbox.h>
 
+#include <dispatch/dispatch.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -518,28 +519,41 @@ BLOODSHOT_EXPORT uint64_t bloodshot_av_write_frame(uint64_t handle, const uint8_
             } else if (s->straight_alpha) {
                 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "BGRA alpha byte assumes little-endian");
                 const uint8_t *lut = bs_av_straight_lut();
-                const uint32_t w = s->width;
-                for (uint32_t y = 0; y < s->height; y++) {
-                    const uint8_t *in = bgra + (size_t)y * (size_t)row_bytes;
-                    uint8_t *out = dst + (size_t)y * dst_bpr;
-                    uint32_t a_and = ~0u, a_or = 0u;
-                    for (uint32_t x = 0; x < w; x++) {
-                        uint32_t px; memcpy(&px, in + (size_t)x * 4u, sizeof(px));
-                        a_and &= px; a_or |= px;
-                    }
-                    if ((a_and & 0xFF000000u) == 0xFF000000u) {
-                        memcpy(out, in, (size_t)row_bytes);
-                    } else if ((a_or & 0xFF000000u) == 0u) {
-                        memset(out, 0, (size_t)row_bytes);
-                    } else {
-                        for (uint32_t x = 0; x < w; x++, in += 4, out += 4) {
-                            const uint8_t *row = lut + in[3] * 256;
-                            out[0] = row[in[0]];
-                            out[1] = row[in[1]];
-                            out[2] = row[in[2]];
-                            out[3] = in[3];
+                const uint32_t w = s->width, h = s->height;
+                const size_t rb = (size_t)row_bytes;
+                void (^convert_rows)(uint32_t, uint32_t) = ^(uint32_t y0, uint32_t y1) {
+                    for (uint32_t y = y0; y < y1; y++) {
+                        const uint8_t *in = bgra + (size_t)y * rb;
+                        uint8_t *out = dst + (size_t)y * dst_bpr;
+                        uint32_t a_and = ~0u, a_or = 0u;
+                        for (uint32_t x = 0; x < w; x++) {
+                            uint32_t px; memcpy(&px, in + (size_t)x * 4u, sizeof(px));
+                            a_and &= px; a_or |= px;
+                        }
+                        if ((a_and & 0xFF000000u) == 0xFF000000u) {
+                            memcpy(out, in, rb);
+                        } else if ((a_or & 0xFF000000u) == 0u) {
+                            memset(out, 0, rb);
+                        } else {
+                            for (uint32_t x = 0; x < w; x++, in += 4, out += 4) {
+                                const uint8_t *row = lut + in[3] * 256;
+                                out[0] = row[in[0]];
+                                out[1] = row[in[1]];
+                                out[2] = row[in[2]];
+                                out[3] = in[3];
+                            }
                         }
                     }
+                };
+                const uint32_t strip = 64u;
+                const size_t strips = ((size_t)h + strip - 1u) / strip;
+                if (strips > 1u && (uint64_t)w * (uint64_t)h >= 262144u) {
+                    dispatch_apply(strips, DISPATCH_APPLY_AUTO, ^(size_t st) {
+                        const uint32_t y0 = (uint32_t)(st * strip);
+                        convert_rows(y0, y0 + strip < h ? y0 + strip : h);
+                    });
+                } else {
+                    convert_rows(0u, h);
                 }
             } else if (dst_bpr == (size_t)row_bytes) {
                 memcpy(dst, bgra, (size_t)need);
