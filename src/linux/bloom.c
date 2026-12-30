@@ -224,8 +224,16 @@ bool bs_bloom(Raster *light,Raster src,const float *g,bool linear) {
 // Radiometric Moffat-PSF pyramid (float32 separable B8 + exact cell overlap).
 // Mirrors psf_encode / psf_reduce / psf_expand in src/mac/bloom_mac.m so the
 // linear optical bench runs identically on Linux and Windows.
-enum { PSF_LEVELS = 9 };
+static_assert(sizeof(V4) == 4u * sizeof(float), "V4 must match packed RGBA float32");
+enum { PSF_LEVELS = 9, PSF_PAR_PIXELS = 16384 };
 static const float PSF_BINOMIAL[9] = { 1.f, 8.f, 28.f, 56.f, 70.f, 56.f, 28.f, 8.f, 1.f };
+// Bounded below FLT_MAX / (256 * 16384) so no pyramid reduction can overflow to Inf.
+static const float PSF_SAFE_MAX = 1.e30f;
+
+static inline void psf_dispatch(unsigned w, unsigned h, RowFn fn, void *ctx) {
+  if ((uint64_t)w * h >= (uint64_t)PSF_PAR_PIXELS) bs_rows(h, fn, ctx);
+  else for (unsigned y = 0; y < h; ++y) fn(ctx, y);
+}
 
 static inline unsigned psf_reflect(int i, int n) {
   int a = i < 0 ? -1 - i : i;
@@ -234,161 +242,286 @@ static inline unsigned psf_reflect(int i, int n) {
 }
 
 static inline V psf_rgb(V4 c) { return bs_finite_rgb(c.xyz); }
+static inline V psf_pick(V4 c, bool safe) { return safe ? c.xyz : bs_finite_rgb(c.xyz); }
 
-static void psf_reduce_h(Raster dst, Raster src) {
-  int n = (int)src.w, m = (int)dst.w;
-  bool even = (n & 1) == 0;
+typedef struct { Raster dst, src; bool safe; } PsfJob;
+
+static inline V4 psf_reduce_h_even_edge(const V4 *srow, int j, int n, bool safe) {
   static const float b9[5] = { 1.f, 9.f, 36.f, 84.f, 126.f };
-  for (unsigned y = 0; y < src.h; ++y) {
-    const V4 *srow = src.px + (size_t)y * src.w;
-    V4 *drow = dst.px + (size_t)y * dst.w;
-    if (even) {
-      for (int j = 0; j < m; ++j) {
-        V v = rgb(0);
-        for (int i = 0; i < 5; ++i) {
-          V a = psf_rgb(srow[psf_reflect(2 * j - 4 + i, n)]);
-          V b = psf_rgb(srow[psf_reflect(2 * j + 5 - i, n)]);
-          v += b9[i] * (a + b);
-        }
+  V v = rgb(0);
+  for (int i = 0; i < 5; ++i) {
+    V a = psf_pick(srow[psf_reflect(2 * j - 4 + i, n)], safe);
+    V b = psf_pick(srow[psf_reflect(2 * j + 5 - i, n)], safe);
+    v += b9[i] * (a + b);
+  }
+  v *= 1.f / 512.f;
+  return (V4){ v.x, v.y, v.z, 1.f };
+}
+
+static void psf_reduce_h_row(void *ctx, unsigned y) {
+  const PsfJob *job = ctx;
+  const Raster dst = job->dst, src = job->src;
+  const bool safe = job->safe;
+  const int n = (int)src.w, m = (int)dst.w;
+  const V4 *restrict srow = src.px + (size_t)y * src.w;
+  V4 *restrict drow = dst.px + (size_t)y * dst.w;
+  if ((n & 1) == 0) {
+    if (safe && m >= 5) {
+      drow[0] = psf_reduce_h_even_edge(srow, 0, n, true);
+      drow[1] = psf_reduce_h_even_edge(srow, 1, n, true);
+      for (int j = 2; j < m - 2; ++j) {
+        const V4 *p = srow + (2 * j - 4);
+        V v = (p[0].xyz + p[9].xyz);
+        v += 9.f * (p[1].xyz + p[8].xyz);
+        v += 36.f * (p[2].xyz + p[7].xyz);
+        v += 84.f * (p[3].xyz + p[6].xyz);
+        v += 126.f * (p[4].xyz + p[5].xyz);
         v *= 1.f / 512.f;
         drow[j] = (V4){ v.x, v.y, v.z, 1.f };
       }
+      drow[m - 2] = psf_reduce_h_even_edge(srow, m - 2, n, true);
+      drow[m - 1] = psf_reduce_h_even_edge(srow, m - 1, n, true);
     } else {
-      float inv = 1.f / (256.f * (float)n);
-      for (int j = 0; j < m; ++j) {
-        V v = rgb(0);
-        V left = psf_rgb(srow[psf_reflect(2 * j - 5, n)]);
-        V mid = psf_rgb(srow[psf_reflect(2 * j - 4, n)]);
-        float w_left = (float)j, w_mid = (float)m, w_right = (float)(m - 1 - j);
-        for (int i = 0; i < 9; ++i) {
-          V right = psf_rgb(srow[psf_reflect(2 * j - 3 + i, n)]);
-          v += PSF_BINOMIAL[i] * (w_left * left + w_mid * mid + w_right * right);
-          left = mid;
-          mid = right;
-        }
-        v *= inv;
-        drow[j] = (V4){ v.x, v.y, v.z, 1.f };
+      for (int j = 0; j < m; ++j) drow[j] = psf_reduce_h_even_edge(srow, j, n, safe);
+    }
+  } else {
+    const float inv = 1.f / (256.f * (float)n);
+    for (int j = 0; j < m; ++j) {
+      V v = rgb(0);
+      V left = psf_pick(srow[psf_reflect(2 * j - 5, n)], safe);
+      V mid = psf_pick(srow[psf_reflect(2 * j - 4, n)], safe);
+      float w_left = (float)j, w_mid = (float)m, w_right = (float)(m - 1 - j);
+      for (int i = 0; i < 9; ++i) {
+        V right = psf_pick(srow[psf_reflect(2 * j - 3 + i, n)], safe);
+        v += PSF_BINOMIAL[i] * (w_left * left + w_mid * mid + w_right * right);
+        left = mid;
+        mid = right;
       }
+      v *= inv;
+      drow[j] = (V4){ v.x, v.y, v.z, 1.f };
     }
   }
 }
 
-static void psf_reduce_v(Raster dst, Raster src) {
-  int n = (int)src.h, m = (int)dst.h;
-  bool even = (n & 1) == 0;
+static void psf_reduce_h(Raster dst, Raster src, bool safe) {
+  PsfJob job = { dst, src, safe };
+  psf_dispatch(dst.w, src.h, psf_reduce_h_row, &job);
+}
+
+static void psf_reduce_v_row(void *ctx, unsigned uj) {
+  const PsfJob *job = ctx;
+  const Raster dst = job->dst, src = job->src;
+  const bool safe = job->safe;
+  const int n = (int)src.h, m = (int)dst.h, j = (int)uj;
   static const float b9[5] = { 1.f, 9.f, 36.f, 84.f, 126.f };
-  for (int j = 0; j < m; ++j) {
-    V4 *drow = dst.px + (size_t)j * dst.w;
-    if (even) {
-      const V4 *ra[5], *rb[5];
-      for (int i = 0; i < 5; ++i) {
-        ra[i] = src.px + (size_t)psf_reflect(2 * j - 4 + i, n) * src.w;
-        rb[i] = src.px + (size_t)psf_reflect(2 * j + 5 - i, n) * src.w;
+  V4 *restrict drow = dst.px + (size_t)uj * dst.w;
+  if ((n & 1) == 0) {
+    const V4 *ra[5], *rb[5];
+    for (int i = 0; i < 5; ++i) {
+      ra[i] = src.px + (size_t)psf_reflect(2 * j - 4 + i, n) * src.w;
+      rb[i] = src.px + (size_t)psf_reflect(2 * j + 5 - i, n) * src.w;
+    }
+    if (safe) {
+      for (unsigned x = 0; x < src.w; ++x) {
+        V v = (ra[0][x].xyz + rb[0][x].xyz);
+        v += 9.f * (ra[1][x].xyz + rb[1][x].xyz);
+        v += 36.f * (ra[2][x].xyz + rb[2][x].xyz);
+        v += 84.f * (ra[3][x].xyz + rb[3][x].xyz);
+        v += 126.f * (ra[4][x].xyz + rb[4][x].xyz);
+        v *= 1.f / 512.f;
+        drow[x] = (V4){ v.x, v.y, v.z, 1.f };
       }
+    } else {
       for (unsigned x = 0; x < src.w; ++x) {
         V v = rgb(0);
         for (int i = 0; i < 5; ++i) v += b9[i] * (psf_rgb(ra[i][x]) + psf_rgb(rb[i][x]));
         v *= 1.f / 512.f;
         drow[x] = (V4){ v.x, v.y, v.z, 1.f };
       }
-    } else {
-      float inv = 1.f / (256.f * (float)n);
-      float w_left = (float)j, w_mid = (float)m, w_right = (float)(m - 1 - j);
-      const V4 *rows[11];
-      for (int i = 0; i < 11; ++i)
-        rows[i] = src.px + (size_t)psf_reflect(2 * j - 5 + i, n) * src.w;
-      for (unsigned x = 0; x < src.w; ++x) {
-        V v = rgb(0);
-        V left = psf_rgb(rows[0][x]);
-        V mid = psf_rgb(rows[1][x]);
-        for (int i = 0; i < 9; ++i) {
-          V right = psf_rgb(rows[i + 2][x]);
-          v += PSF_BINOMIAL[i] * (w_left * left + w_mid * mid + w_right * right);
-          left = mid;
-          mid = right;
-        }
-        v *= inv;
-        drow[x] = (V4){ v.x, v.y, v.z, 1.f };
+    }
+  } else {
+    const float inv = 1.f / (256.f * (float)n);
+    const float w_left = (float)j, w_mid = (float)m, w_right = (float)(m - 1 - j);
+    const V4 *rows[11];
+    for (int i = 0; i < 11; ++i)
+      rows[i] = src.px + (size_t)psf_reflect(2 * j - 5 + i, n) * src.w;
+    for (unsigned x = 0; x < src.w; ++x) {
+      V v = rgb(0);
+      V left = psf_pick(rows[0][x], safe);
+      V mid = psf_pick(rows[1][x], safe);
+      for (int i = 0; i < 9; ++i) {
+        V right = psf_pick(rows[i + 2][x], safe);
+        v += PSF_BINOMIAL[i] * (w_left * left + w_mid * mid + w_right * right);
+        left = mid;
+        mid = right;
       }
+      v *= inv;
+      drow[x] = (V4){ v.x, v.y, v.z, 1.f };
     }
   }
 }
 
-static void psf_expand_v(Raster dst, Raster src) {
-  int n = (int)dst.h, m = (int)src.h;
-  bool even = (n & 1) == 0;
+static void psf_reduce_v(Raster dst, Raster src, bool safe) {
+  PsfJob job = { dst, src, safe };
+  psf_dispatch(dst.w, dst.h, psf_reduce_v_row, &job);
+}
+
+static void psf_expand_v_row(void *ctx, unsigned uj) {
+  const PsfJob *job = ctx;
+  const Raster dst = job->dst, src = job->src;
+  const bool safe = job->safe;
+  const int n = (int)dst.h, m = (int)src.h, j = (int)uj;
   static const float be[5] = { 9.f, 84.f, 126.f, 36.f, 1.f };
-  for (int j = 0; j < n; ++j) {
-    V4 *drow = dst.px + (size_t)j * dst.w;
-    if (even) {
-      const V4 *rows[5];
-      int sgn = (j & 1) ? -1 : 1;
-      for (int i = -2; i <= 2; ++i)
-        rows[2 + i] = src.px + (size_t)psf_reflect(j / 2 + sgn * i, m) * src.w;
+  V4 *restrict drow = dst.px + (size_t)uj * dst.w;
+  if ((n & 1) == 0) {
+    const V4 *rows[5];
+    int sgn = (j & 1) ? -1 : 1;
+    for (int i = -2; i <= 2; ++i)
+      rows[2 + i] = src.px + (size_t)psf_reflect(j / 2 + sgn * i, m) * src.w;
+    if (safe) {
+      for (unsigned x = 0; x < dst.w; ++x) {
+        V v = 9.f * rows[0][x].xyz;
+        v += 84.f * rows[1][x].xyz;
+        v += 126.f * rows[2][x].xyz;
+        v += 36.f * rows[3][x].xyz;
+        v += rows[4][x].xyz;
+        v *= 1.f / 256.f;
+        drow[x] = (V4){ v.x, v.y, v.z, 1.f };
+      }
+    } else {
       for (unsigned x = 0; x < dst.w; ++x) {
         V v = rgb(0);
         for (int i = 0; i < 5; ++i) v += be[i] * psf_rgb(rows[i][x]);
         v *= 1.f / 256.f;
         drow[x] = (V4){ v.x, v.y, v.z, 1.f };
       }
-    } else {
-      unsigned q0[9];
-      float frac[9];
-      bool odd_q[9];
+    }
+  } else {
+    const V4 *r0[9], *r1[9];
+    float frac[9];
+    bool odd_q[9];
+    for (int i = 0; i < 9; ++i) {
+      unsigned q = psf_reflect(j - 4 + i, n);
+      unsigned q0 = q / 2u;
+      r0[i] = src.px + (size_t)q0 * src.w;
+      odd_q[i] = (q & 1u) != 0u;
+      r1[i] = odd_q[i] ? r0[i] + src.w : r0[i];
+      frac[i] = (float)(q0 + 1u) / (float)m;
+    }
+    for (unsigned x = 0; x < dst.w; ++x) {
+      V v = rgb(0);
       for (int i = 0; i < 9; ++i) {
-        unsigned q = psf_reflect(j - 4 + i, n);
-        q0[i] = q / 2u;
-        odd_q[i] = (q & 1u) != 0u;
-        frac[i] = (float)(q0[i] + 1u) / (float)m;
+        V t = r0[i][x].xyz;
+        if (odd_q[i]) t = mix(t, r1[i][x].xyz, frac[i]);
+        v += PSF_BINOMIAL[i] * t;
       }
-      for (unsigned x = 0; x < dst.w; ++x) {
-        V v = rgb(0);
-        for (int i = 0; i < 9; ++i) {
-          V t = src.px[(size_t)q0[i] * src.w + x].xyz;
-          if (odd_q[i]) {
-            V t1 = src.px[(size_t)(q0[i] + 1u) * src.w + x].xyz;
-            t = mix(t, t1, frac[i]);
-          }
-          v += PSF_BINOMIAL[i] * t;
-        }
-        v *= 1.f / 256.f;
-        drow[x] = (V4){ v.x, v.y, v.z, 1.f };
-      }
+      v *= 1.f / 256.f;
+      drow[x] = (V4){ v.x, v.y, v.z, 1.f };
     }
   }
 }
 
-static void psf_expand_h(Raster dst, Raster src, Raster detail, float mix_y, float mix_z) {
-  int n = (int)dst.w, m = (int)src.w;
-  bool even = (n & 1) == 0;
+static void psf_expand_v(Raster dst, Raster src, bool safe) {
+  PsfJob job = { dst, src, safe };
+  psf_dispatch(dst.w, dst.h, psf_expand_v_row, &job);
+}
+
+typedef struct {
+  Raster dst, src, detail;
+  float mix_y, mix_z;
+  bool safe;
+} PsfExpandHJob;
+
+static inline V4 psf_expand_h_blend(V v, V4 d, float mix_y, float mix_z, bool safe) {
+  v *= 1.f / 256.f;
+  if (mix_y < 1.f) v = mix(d.xyz, v, mix_y);
+  if (mix_z > 0.f) v = mix(psf_pick(d, safe), v, mix_z);
+  return (V4){ v.x, v.y, v.z, 1.f };
+}
+
+static inline V4 psf_expand_h_even_edge(const V4 *srow, V4 d, int j, int m,
+                                        float mix_y, float mix_z, bool safe) {
   static const float be[5] = { 9.f, 84.f, 126.f, 36.f, 1.f };
-  for (unsigned y = 0; y < dst.h; ++y) {
-    const V4 *srow = src.px + (size_t)y * src.w;
-    const V4 *det = detail.px + (size_t)y * detail.w;
-    V4 *drow = dst.px + (size_t)y * dst.w;
+  int sgn = (j & 1) ? -1 : 1;
+  V v = rgb(0);
+  for (int i = -2; i <= 2; ++i)
+    v += be[2 + i] * psf_pick(srow[psf_reflect(j / 2 + sgn * i, m)], safe);
+  return psf_expand_h_blend(v, d, mix_y, mix_z, safe);
+}
+
+static void psf_expand_h_row(void *ctx, unsigned y) {
+  const PsfExpandHJob *job = ctx;
+  const Raster dst = job->dst, src = job->src, detail = job->detail;
+  const float mix_y = job->mix_y, mix_z = job->mix_z;
+  const bool safe = job->safe;
+  const int n = (int)dst.w, m = (int)src.w;
+  const V4 *restrict srow = src.px + (size_t)y * src.w;
+  const V4 *restrict det = detail.px + (size_t)y * detail.w;
+  V4 *restrict drow = dst.px + (size_t)y * dst.w;
+  if ((n & 1) == 0) {
+    if (safe && m >= 5) {
+      for (int j = 0; j < 4; ++j)
+        drow[j] = psf_expand_h_even_edge(srow, det[j], j, m, mix_y, mix_z, true);
+      for (int u = 2; u < m - 2; ++u) {
+        V s0 = srow[u - 2].xyz, s1 = srow[u - 1].xyz, s2 = srow[u].xyz;
+        V s3 = srow[u + 1].xyz, s4 = srow[u + 2].xyz;
+        V v0 = 9.f * s0;
+        v0 += 84.f * s1; v0 += 126.f * s2; v0 += 36.f * s3; v0 += s4;
+        V v1 = 9.f * s4;
+        v1 += 84.f * s3; v1 += 126.f * s2; v1 += 36.f * s1; v1 += s0;
+        drow[2 * u] = psf_expand_h_blend(v0, det[2 * u], mix_y, mix_z, true);
+        drow[2 * u + 1] = psf_expand_h_blend(v1, det[2 * u + 1], mix_y, mix_z, true);
+      }
+      for (int j = n - 4; j < n; ++j)
+        drow[j] = psf_expand_h_even_edge(srow, det[j], j, m, mix_y, mix_z, true);
+    } else {
+      for (int j = 0; j < n; ++j)
+        drow[j] = psf_expand_h_even_edge(srow, det[j], j, m, mix_y, mix_z, safe);
+    }
+  } else {
     for (int j = 0; j < n; ++j) {
       V v = rgb(0);
-      if (even) {
-        int sgn = (j & 1) ? -1 : 1;
-        for (int i = -2; i <= 2; ++i)
-          v += be[2 + i] * psf_rgb(srow[psf_reflect(j / 2 + sgn * i, m)]);
-      } else {
-        for (int i = 0; i < 9; ++i) {
-          unsigned q = psf_reflect(j - 4 + i, n);
-          unsigned q0 = q / 2u;
-          V t = srow[q0].xyz;
-          if (q & 1u) {
-            t = mix(t, srow[q0 + 1u].xyz, (float)(q0 + 1u) / (float)m);
-          }
-          v += PSF_BINOMIAL[i] * t;
-        }
+      for (int i = 0; i < 9; ++i) {
+        unsigned q = psf_reflect(j - 4 + i, n);
+        unsigned q0 = q / 2u;
+        V t = srow[q0].xyz;
+        if (q & 1u) t = mix(t, srow[q0 + 1u].xyz, (float)(q0 + 1u) / (float)m);
+        v += PSF_BINOMIAL[i] * t;
       }
-      v *= 1.f / 256.f;
-      if (mix_y < 1.f) v = mix(det[j].xyz, v, mix_y);
-      if (mix_z > 0.f) v = mix(psf_rgb(det[j]), v, mix_z);
-      drow[j] = (V4){ v.x, v.y, v.z, 1.f };
+      drow[j] = psf_expand_h_blend(v, det[j], mix_y, mix_z, safe);
     }
   }
+}
+
+static void psf_expand_h(Raster dst, Raster src, Raster detail,
+                         float mix_y, float mix_z, bool safe) {
+  PsfExpandHJob job = { dst, src, detail, mix_y, mix_z, safe };
+  psf_dispatch(dst.w, dst.h, psf_expand_h_row, &job);
+}
+
+typedef struct {
+  V4 *dst;
+  const float *src;
+  uint8_t *row_bad;
+  unsigned w;
+} PsfLoadJob;
+
+static void psf_load_row(void *ctx, unsigned y) {
+  const PsfLoadJob *j = ctx;
+  const size_t off = (size_t)y * j->w;
+  const float *restrict s = j->src + 4u * off;
+  V4 *restrict d = j->dst + off;
+  uint8_t bad = 0u;
+  for (unsigned x = 0; x < j->w; ++x) {
+    float r = s[4u * x], g = s[4u * x + 1u], b = s[4u * x + 2u], a = s[4u * x + 3u];
+    r = isfinite(r) ? r : 0.f;
+    g = isfinite(g) ? g : 0.f;
+    b = isfinite(b) ? b : 0.f;
+    if (fabsf(r) > PSF_SAFE_MAX || fabsf(g) > PSF_SAFE_MAX || fabsf(b) > PSF_SAFE_MAX)
+      bad = 1u;
+    d[x] = (V4){ r, g, b, a };
+  }
+  j->row_bad[y] = bad;
 }
 
 #include "print_optics.h"
@@ -406,19 +539,13 @@ uint64_t bloodshot_optics_linear(float *rgba, uint64_t len, uint32_t w, uint32_t
     size_t n = (size_t)w * (size_t)h;
     V4 *src_buf = malloc(n * sizeof(V4));
     if (!src_buf) return 0u;
-    for (size_t i = 0; i < n; ++i)
-      src_buf[i] = (V4){ rgba[4 * i], rgba[4 * i + 1], rgba[4 * i + 2], rgba[4 * i + 3] };
+    memcpy(src_buf, rgba, n * sizeof(V4));
     Raster out = {0};
     bool ok = bs_print_linear(&out, (Raster){ src_buf, w, h }, params);
     free(src_buf);
     if (!ok) return 0u;
     if (out.px) {
-      for (size_t i = 0; i < n; ++i) {
-        rgba[4 * i] = out.px[i].x;
-        rgba[4 * i + 1] = out.px[i].y;
-        rgba[4 * i + 2] = out.px[i].z;
-        rgba[4 * i + 3] = out.px[i].w;
-      }
+      memcpy(rgba, out.px, n * sizeof(V4));
       free(out.px);
     }
     return 1u;
@@ -440,11 +567,13 @@ uint64_t bloodshot_optics_linear(float *rgba, uint64_t len, uint32_t w, uint32_t
   unsigned lw_of[PSF_LEVELS] = {0}, lh_of[PSF_LEVELS] = {0};
   double mass[PSF_LEVELS] = {0}, total = 0.0;
   unsigned lw = w, lh = h, n = 0;
+  size_t low_n = 0;
   while (n < PSF_LEVELS && (lw > 1u || lh > 1u)) {
     unsigned nw = (lw + 1u) / 2u, nh = (lh + 1u) / 2u;
     lw_of[n] = lw;
     lh_of[n] = lh;
     low[n] = (Raster){ NULL, nw, nh };
+    low_n += (size_t)nw * (size_t)nh;
     lw = nw;
     lh = nh;
     double v = 1.5 * (double)((1u << (2u * (n + 1u))) - 1u);
@@ -455,39 +584,45 @@ uint64_t bloodshot_optics_linear(float *rgba, uint64_t len, uint32_t w, uint32_t
   }
   if (!n) return 1u;
 
+  // Single arena: psf_expand_v finishes reading t into temp_buf before
+  // psf_expand_h writes up_buf, so one upsample buffer suffices.
   size_t src_n = (size_t)w * (size_t)h;
   size_t temp_n = (size_t)((w + 1u) / 2u) * (size_t)h;
-  V4 *src_buf = malloc(src_n * sizeof(V4));
-  V4 *temp_buf = malloc(temp_n * sizeof(V4));
-  V4 *up_a = malloc(src_n * sizeof(V4));
-  V4 *up_b = malloc(src_n * sizeof(V4));
-  bool ok = src_buf && temp_buf && up_a && up_b;
-  for (unsigned i = 0; ok && i < n; ++i) {
-    low[i].px = malloc((size_t)low[i].w * (size_t)low[i].h * sizeof(V4));
-    if (!low[i].px) ok = false;
-  }
-  if (!ok) {
-    for (unsigned i = 0; i < n; ++i) free(low[i].px);
-    free(src_buf); free(temp_buf); free(up_a); free(up_b);
+  size_t max_v4 = SIZE_MAX / sizeof(V4);
+  if (src_n > max_v4 / 2u || temp_n > max_v4 - 2u * src_n ||
+      low_n > max_v4 - 2u * src_n - temp_n)
     return 0u;
+  V4 *arena = malloc((2u * src_n + temp_n + low_n) * sizeof(V4));
+  if (!arena) return 0u;
+  V4 *src_buf = arena;
+  V4 *up_buf = src_buf + src_n;
+  V4 *temp_buf = up_buf + src_n;
+  V4 *cursor = temp_buf + temp_n;
+  for (unsigned i = 0; i < n; ++i) {
+    low[i].px = cursor;
+    cursor += (size_t)low[i].w * (size_t)low[i].h;
   }
 
-  for (size_t i = 0; i < src_n; ++i) {
-    src_buf[i] = (V4){ rgba[4 * i], rgba[4 * i + 1], rgba[4 * i + 2], rgba[4 * i + 3] };
+  uint8_t row_bad[16384];
+  PsfLoadJob load_job = { src_buf, rgba, row_bad, w };
+  psf_dispatch(w, h, psf_load_row, &load_job);
+  bool safe = true;
+  for (unsigned y = 0; y < h; ++y) {
+    if (row_bad[y]) { safe = false; break; }
   }
+
   Raster src = { src_buf, w, h };
   Raster t = src;
   for (unsigned i = 0; i < n; ++i) {
     Raster tmp = { temp_buf, low[i].w, t.h };
-    psf_reduce_h(tmp, t);
-    psf_reduce_v(low[i], tmp);
+    psf_reduce_h(tmp, t, safe);
+    psf_reduce_v(low[i], tmp, safe);
     t = low[i];
   }
 
   for (unsigned i = 0; i < n; ++i) mass[i] *= (1.0 - (double)core) / total;
   mass[0] += (double)core;
   double tail = mass[n - 1];
-  bool flip = false;
   while (n) {
     --n;
     Raster detail = n ? low[n - 1] : src;
@@ -495,21 +630,14 @@ uint64_t bloodshot_optics_linear(float *rgba, uint64_t len, uint32_t w, uint32_t
     float mix_y = (float)(tail / sum);
     float mix_z = n ? 0.f : fraction;
     Raster tmp = { temp_buf, low[n].w, lh_of[n] };
-    Raster up = { flip ? up_b : up_a, lw_of[n], lh_of[n] };
-    psf_expand_v(tmp, t);
-    psf_expand_h(up, tmp, detail, mix_y, mix_z);
+    Raster up = { up_buf, lw_of[n], lh_of[n] };
+    psf_expand_v(tmp, t, safe);
+    psf_expand_h(up, tmp, detail, mix_y, mix_z, safe);
     t = up;
     tail = sum;
-    flip = !flip;
   }
 
-  for (size_t i = 0; i < src_n; ++i) {
-    rgba[4 * i] = t.px[i].x;
-    rgba[4 * i + 1] = t.px[i].y;
-    rgba[4 * i + 2] = t.px[i].z;
-    rgba[4 * i + 3] = t.px[i].w;
-  }
-  for (unsigned i = 0; i < PSF_LEVELS; ++i) free(low[i].px);
-  free(src_buf); free(temp_buf); free(up_a); free(up_b);
+  memcpy(rgba, t.px, src_n * sizeof(V4));
+  free(arena);
   return 1u;
 }
