@@ -98,7 +98,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
             weight*=v.w;
         }
         if(hasAir && inside==none) {
-            weight*=attenuation(r.o,r.d,hit.t,hash32(n.seed+n.sample*53u+key));
+            weight*=attenuationWorld(r.o,r.d,hit.t,hash32(n.seed+n.sample*53u+key));
         }
         let firstSurf=select(depth==0u,depth==sheerSkip,hasMedium);
         let hazy=hasLocal && cam.fog0.x>0. && firstSurf;
@@ -128,6 +128,14 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
         }
         if(hasMedia && firstSurf && mask==1u) {sample.trans=weight;}
         if(hit.id==none) {
+            if(hasFogAirExt && hasLocal && cam.fog0.x>0.) {
+                let fm=fogMiss(r,hazy,terminal,fogPath,inside!=none,sheerZ,fogDist,fogOp);
+                if(fm.w>0.) {
+                    let add=weight*(fm.w*fm.xyz);
+                    sample.light+=add;weight*=1.-fm.w;
+                    if(hasMedia && hazy && mask==1u) {sample.vol+=add;sample.trans*=1.-fm.w;}
+                }
+            }
             var esc:vec3f;
             if(terminal) {
                 esc=weight*escapeDirect(r.d,pdf);

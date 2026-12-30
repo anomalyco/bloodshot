@@ -167,11 +167,26 @@ fn shaftScatter(ray:Ray,cStart:f32,cEnd:f32,seed:u32)->vec3f {
                 flux*=mistTrans(ray,t,.5,random01(path^0x51a7u));
                 if(peak(flux)<=0.) {continue;}
             }
-            let eye=attenuation(ray.o,ray.d,t,path);
-            let mass=cam.air.x*volumeDensity(p,false)*eye*jac/nf;
-            let through=attenuation(p,direction,distance,path^0x36184du);
-            let ph=shaftPhase(dot(direction,ray.d),cam.air.z);
-            sum+=flux*(m.lamp.x*ph*mass*through);
+            let dp=volumeDensityWorld(p);
+            if(dp==0.) {continue;}
+            let eye=attenuationWorld(ray.o,ray.d,t,path);
+            let mass=cam.air.x*dp*eye*jac/nf;
+            let through=attenuationWorld(p,direction,distance,path^0x36184du);
+            let mu=dot(direction,ray.d);
+            var ph=shaftPhase(mu,cam.air.z);
+            if(hasFogAirExt) {
+                let a0=airExt0();
+                if(a0.y>0.) {ph=mix(ph,shaftPhase(mu,a0.x),a0.y);}
+            }
+            var contrib=flux*(m.lamp.x*ph*mass*through);
+            if(hasFogAirExt) {
+                let cap=airExt1().y;
+                if(cap>0.) {
+                    let pk=peak(contrib)*nf;
+                    if(pk>cap) {contrib*=cap/pk;}
+                }
+            }
+            sum+=contrib;
         }
     }
     return sum;

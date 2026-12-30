@@ -147,11 +147,8 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   const World *w=e->world;
   const Bank *bank=w->bank;
   if (w->spheres) return "Scene3D SphereCloud3D is unsupported on wgpu";
-  if (w->fog3.x>0.f || w->fog3.y>0.f || w->fog3.z>0.f ||
-      w->air0.y>0.f || w->air0.z>0.f || w->air1.x>0.f || w->air1.y>0.f)
-    return "Scene3D extended Fog and Air3D fields are unsupported on wgpu";
   if (e->groups) return "Scene3D light-group AOVs are unsupported on wgpu";
-  bool has_ext=false;
+  bool has_ext=false,has_fa=pt_has_fog_air_ext(w);
   for (unsigned j=0;j<w->count;j++) {
     if (mat_ext_unsupported(w->objects[j].ext,w->objects[j].mask!=0u,w->mediums!=NULL))
       return "Scene3D MatExt is unsupported on wgpu";
@@ -159,7 +156,7 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   }
   if (e->width>65535*8) return "Scene3D width exceeds wgpu dispatch limit";
   if (w->count*sizeof(DrawPacket)>BS_STORAGE_LIMIT) return "Scene3D draws exceed a 128 MiB wgpu binding";
-  *p=(Layout){.words=FuzzWords,.vertices=bank->packed_nv/8,.mat_ext=has_ext};
+  *p=(Layout){.words=FuzzWords,.vertices=bank->packed_nv/8,.mat_ext=has_ext,.fog_air_ext=has_fa};
   // Align the final BLAS as well as the end of the bank. If a pose
   // replaces it, its first leaf never shares a texel with the prefix.
   size_t last=bank->ns/4-1;
@@ -178,13 +175,14 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   uint64_t tlas_words=w->tree.used ? (uint64_t)w->count+((uint64_t)w->tree.used+1ull)/2 : 0ull;
   const char *med_err=pt_medium_words(w,&p->medium_words,&p->vol_words);
   if (med_err) return med_err;
-  uint64_t ext_words=(has_ext || p->medium_words) ? 2ull*w->count : 0ull;
+  uint64_t fa_words=has_fa ? (uint64_t)FogAirExtWords : 0ull;
+  uint64_t ext_words=(has_ext || p->medium_words || has_fa) ? 2ull*w->count : 0ull;
   if (w->light_tree) {
     const BsLightTreeHeader *hdr=(const BsLightTreeHeader *)w->light_tree;
     size_t lt_bytes=bs_light_tree_buffer_size(hdr->finite_count,hdr->light_count,hdr->distant_count,NULL,NULL);
     p->light_tree_words=lt_bytes/4u;
   }
-  size_t prefix=aligned(sat_add_sz(sat_add_sz(sat_add_sz(sat_add_sz(p->words,tlas_words),ext_words),p->medium_words),p->light_tree_words));
+  size_t prefix=aligned(sat_add_sz(sat_add_sz(sat_add_sz(sat_add_sz(sat_add_sz(p->words,tlas_words),fa_words),ext_words),p->medium_words),p->light_tree_words));
   p->words=sat_add_sz(prefix,p->vol_words);
   const Maps *m=w->maps;
   p->sky=sat_add_sz(0,2ull*m->used);
@@ -331,7 +329,15 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
     batch->top=UINT32_MAX;
   }
   batch->ext_base=0;
-  if (p->mat_ext || p->medium_words) {
+  if (p->fog_air_ext) {
+    // Store (fog3, fog4.xy, air0, air1.xy) immediately before batch->ext_base
+    // so Batch stays 512 B and texture/medium offsets at ext_base are unchanged.
+    const float fa[FogAirExtWords]={w->fog3.x,w->fog3.y,w->fog3.z,w->fog3.w,w->fog4.x,w->fog4.y,
+                                    w->air0.x,w->air0.y,w->air0.z,w->air0.w,w->air1.x,w->air1.y};
+    memcpy(s.words+s.nw,fa,sizeof fa);
+    s.nw+=FogAirExtWords;
+  }
+  if (p->mat_ext || p->medium_words || p->fog_air_ext) {
     batch->ext_base=(uint32_t)(s.offset+s.nw);
     for (unsigned j=0;j<w->count;j++) {
       const Object *o=w->objects+j;

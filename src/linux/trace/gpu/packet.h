@@ -3,7 +3,11 @@
 #include "../packet_layout.h"
 #include "../maps.h"
 
-enum { PageWidth=8192, MaxPages=8192 };
+enum { PageWidth=8192, MaxPages=8192, FogAirExtWords=12 };
+static inline bool pt_has_fog_air_ext(const World *w) {
+  return w->fog3.x>0.f || w->fog3.y>0.f || w->fog3.z>0.f ||
+         w->air0.y>0.f || w->air0.z>0.f || w->air1.x>0.f || w->air1.y>0.f;
+}
 typedef struct {
   Storage buffer;
   WGPUTexture texture;
@@ -31,7 +35,7 @@ typedef struct TraceBuffers {
 typedef struct {
   size_t nodes,words,vertices,sky,texels,light_tree_words,medium_words,vol_words;
   unsigned rows;
-  bool paged,mat_ext;
+  bool paged,mat_ext,fog_air_ext;
 } Layout;
 
 #pragma GCC visibility push(hidden)

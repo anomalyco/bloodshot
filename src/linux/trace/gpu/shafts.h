@@ -61,8 +61,6 @@ static bool pt_shafts_eligible(const Exposure *e, const WGPULimits *limits,
   if (!e->width || !e->height || e->width > 65535u * 8u || e->height > 65535u * 8u)
     return false;
   if (w->mediums) return false;
-  if (w->air0.y > 0.f || w->air0.z > 0.f || w->air1.x > 0.f || w->air1.y > 0.f)
-    return false;
   uint64_t cap = BS_STORAGE_LIMIT;
   if (have_limits) {
     uint32_t need_sb = paged ? 3u : 7u;
@@ -95,9 +93,9 @@ static unsigned pt_shafts_strip_rows(unsigned width, unsigned height, uint64_t c
 }
 
 static PtShaftsPipe *pt_shafts_compile(Compute *g, PtShafts *sh, unsigned skey,
-                                       const char *const *flags, unsigned flag_count,
-                                       const char *header, const char *base_wgsl,
-                                       size_t base_len) {
+                                       bool fog_air_ext, const char *const *flags,
+                                       unsigned flag_count, const char *header,
+                                       const char *base_wgsl, size_t base_len) {
   PtShaftsPipe *p = sh->cache;
   for (unsigned i = 0; i < PtShaftsCache; i++) {
     PtShaftsPipe *k = sh->cache + i;
@@ -116,11 +114,12 @@ static PtShaftsPipe *pt_shafts_compile(Compute *g, PtShafts *sh, unsigned skey,
     "const hasFire=false;fn sampleVolume(p:vec3f)->vec4f {return vec4f(0); }\n"
     "const hasMedia=false;\n"
     "const hasMatte=false;\n";
+  const char *fa_hdr = fog_air_ext ? "const hasFogAirExt=true;\n" : "const hasFogAirExt=false;\n";
   static const char med_stub[] = {
 #embed "medium_stub.wgsl.inc"
   , 0 };
-  size_t plen = sizeof prefix - 1u, hlen = strlen(header), slen = sizeof med_stub - 1u;
-  char *source = malloc(1024u + plen + hlen + base_len + slen + sizeof pt_shafts_wgsl);
+  size_t plen = sizeof prefix - 1u, flen = strlen(fa_hdr), hlen = strlen(header), slen = sizeof med_stub - 1u;
+  char *source = malloc(1024u + plen + flen + hlen + base_len + slen + sizeof pt_shafts_wgsl);
   if (!source) return NULL;
   int n = 0;
   for (unsigned i = 0; i < flag_count; i++) {
@@ -131,6 +130,7 @@ static PtShaftsPipe *pt_shafts_compile(Compute *g, PtShafts *sh, unsigned skey,
   }
   size_t pos = (size_t)n;
   memcpy(source + pos, prefix, plen); pos += plen;
+  memcpy(source + pos, fa_hdr, flen); pos += flen;
   memcpy(source + pos, header, hlen); pos += hlen;
   memcpy(source + pos, base_wgsl, base_len); pos += base_len;
   memcpy(source + pos, med_stub, slen); pos += slen;
@@ -169,11 +169,11 @@ static PtShaftsPipe *pt_shafts_compile(Compute *g, PtShafts *sh, unsigned skey,
 }
 
 static const char *pt_shafts_prepare(Compute *g, PtShafts *sh, const Exposure *e,
-                                     bool in_place, unsigned skey,
+                                     bool in_place, unsigned skey, bool fog_air_ext,
                                      const char *const *flags, unsigned flag_count,
                                      const char *header, const char *base_wgsl,
                                      size_t base_len, PtShaftsPipe **pipe_out) {
-  PtShaftsPipe *pipe = pt_shafts_compile(g, sh, skey, flags, flag_count, header, base_wgsl, base_len);
+  PtShaftsPipe *pipe = pt_shafts_compile(g, sh, skey, fog_air_ext, flags, flag_count, header, base_wgsl, base_len);
   if (!pipe) return "cannot initialize wgpu air shafts";
   size_t fw = (e->width + 1u) / 2u, fh = (e->height + 1u) / 2u;
   size_t fog_bytes = fw * fh * sizeof(V4);

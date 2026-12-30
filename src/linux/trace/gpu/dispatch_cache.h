@@ -4,13 +4,14 @@
 #pragma once
 #include "../medium.h"
 
-enum { MapsOn=1, GlossOn=2, GlassOn=4, DetailOn=8, CoatOn=16, AirOn=32, DiOn=64, GridOn=128,
-       PaneOn=256, StarOn=512, PaintOn=1024, LocalOn=2048, SkinOn=4096, FiberOn=8192, FuzzOn=16384, PomOn=32768,
-       TriOn=65536, SpecAaOn=131072, AlphaOn=262144, DispersionOn=524288,
-       HoldoutOn=1048576, EnvLinearOn=2097152, PrioOn=4194304,
-       Paged=8388608, FireOn=16777216, MediaOn=33554432, MediumOn=67108864,
-       MedAnalyticOn=134217728, MedTlasOn=268435456, MedLitOn=536870912,
-       MatteOn=1073741824, Cache=12 };
+enum : uint32_t { MapsOn=1u, GlossOn=2u, GlassOn=4u, DetailOn=8u, CoatOn=16u, AirOn=32u, DiOn=64u, GridOn=128u,
+       PaneOn=256u, StarOn=512u, PaintOn=1024u, LocalOn=2048u, SkinOn=4096u, FiberOn=8192u, FuzzOn=16384u, PomOn=32768u,
+       TriOn=65536u, SpecAaOn=131072u, AlphaOn=262144u, DispersionOn=524288u,
+       HoldoutOn=1048576u, EnvLinearOn=2097152u, PrioOn=4194304u,
+       Paged=8388608u, FireOn=16777216u, MediaOn=33554432u, MediumOn=67108864u,
+       MedAnalyticOn=134217728u, MedTlasOn=268435456u, MedLitOn=536870912u,
+       MatteOn=1073741824u, FogAirExtOn=1u<<31, Cache=12u };
+static_assert(sizeof(unsigned)==sizeof(uint32_t),"variant key assumes 32-bit unsigned");
 typedef struct {
   uint64_t used;
   unsigned key;
@@ -162,6 +163,7 @@ static unsigned capability(const Exposure *e) {
   if (e->control&Generic) key|=(Paged-1u)&~(unsigned)DispersionOn;
   if (e->media) key|=MediaOn;
   if (e->matte) key|=MatteOn;
+  if (pt_has_fog_air_ext(w)) key|=FogAirExtOn;
   if (w->mediums) {
     key|=MediumOn;
     if (w->med_analytic) key|=MedAnalyticOn;
@@ -197,6 +199,7 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
     const char *thermal=key&FireOn ? hearth : "const hasFire=false;fn sampleVolume(p:vec3f)->vec4f {return vec4f(0); }\n";
     const char *media_hdr=key&MediaOn ? "const hasMedia=true;\n" : "const hasMedia=false;\n";
     const char *matte_hdr=key&MatteOn ? "const hasMatte=true;\n" : "const hasMatte=false;\n";
+    const char *fa_hdr=key&FogAirExtOn ? "const hasFogAirExt=true;\n" : "const hasFogAirExt=false;\n";
     const char *header=key&Paged ? pages : tables;
     const char *med=key&MediumOn ? medium_wgsl : medium_stub;
     size_t medlen=(key&MediumOn ? sizeof medium_wgsl : sizeof medium_stub);
@@ -211,8 +214,8 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
       if (mc<0 || (size_t)mc>=sizeof med_cfg) return NULL;
       mclen=(size_t)mc;
     }
-    size_t tlen=strlen(thermal),mlen=strlen(media_hdr),mtlen=strlen(matte_hdr),hlen=strlen(header);
-    char *source=malloc(1024+tlen+mlen+mtlen+mclen+hlen+(sizeof kernels-1u)+medlen);
+    size_t tlen=strlen(thermal),mlen=strlen(media_hdr),mtlen=strlen(matte_hdr),flen=strlen(fa_hdr),hlen=strlen(header);
+    char *source=malloc(1024+tlen+mlen+mtlen+flen+mclen+hlen+(sizeof kernels-1u)+medlen);
     if (!source) return NULL;
     int n=0;
     for (unsigned i=0;i<sizeof wgsl_flags/sizeof wgsl_flags[0];i++) {
@@ -227,6 +230,8 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
     pos+=mlen;
     memcpy(source+pos,matte_hdr,mtlen);
     pos+=mtlen;
+    memcpy(source+pos,fa_hdr,flen);
+    pos+=flen;
     if (mclen) { memcpy(source+pos,med_cfg,mclen); pos+=mclen; }
     memcpy(source+pos,header,hlen);
     pos+=hlen;
