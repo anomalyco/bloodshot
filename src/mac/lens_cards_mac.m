@@ -18,6 +18,7 @@ typedef struct {
 
 typedef struct {
     id<MTLTexture> sharp, disc;
+    id<MTLTexture> sharp_mip[Levels], disc_mip[DiscLevels];
     id<MTLTexture> input[5];
     float crop[8], light[5];
     bool developed, defocused;
@@ -258,16 +259,17 @@ bool bs_cards_prepare(BsCards *s, const float *p, uint64_t n, char *err, size_t 
     return true;
 }
 
-static id<MTLTexture> mip(id<MTLTexture> t, NSUInteger index) {
-    return [t newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D
-                                    levels:NSMakeRange(index,1) slices:NSMakeRange(0,1)];
+static id<MTLTexture> mip_cached(id<MTLTexture> t, id<MTLTexture> __strong *slot, NSUInteger index) {
+    if (!*slot) {
+        *slot = [t newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D
+                                         levels:NSMakeRange(index,1) slices:NSMakeRange(0,1)];
+    }
+    return *slot;
 }
 
-static bool filter(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst,
+static bool filter(id<MTLComputeCommandEncoder> ce, id<MTLTexture> src, id<MTLTexture> dst,
                    const Pupil *disc, char *err, size_t cap) {
     if (!src || !dst) return fail(err, cap, "lens card mip allocation failed");
-    id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "lens card pyramid", err, cap);
-    if (!ce) return false;
     [ce setComputePipelineState:disc ? aperture : reduce];
     [ce setTexture:src atIndex:0];
     [ce setTexture:dst atIndex:1];
@@ -275,10 +277,11 @@ static bool filter(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> d
         [ce setBytes:disc->taps length:disc->count*sizeof(simd_float4) atIndex:0];
         [ce setBytes:&disc->count length:sizeof(uint32_t) atIndex:1];
     }
-    return bs_metal_dispatch(ce,dst.width,dst.height);
+    [ce dispatchThreads:MTLSizeMake(dst.width,dst.height,1) threadsPerThreadgroup:MTLSizeMake(16,16,1)];
+    return true;
 }
 
-static bool expose(id<MTLCommandBuffer> cb, Stock *stock, const BsCards *s, uint32_t k,
+static bool expose(id<MTLComputeCommandEncoder> ce, Stock *stock, const BsCards *s, uint32_t k,
                    Gate *g, char *err, size_t cap) {
     const float *v = s->plane[k];
     id<MTLTexture> base = s->image[k][0];
@@ -298,27 +301,33 @@ static bool expose(id<MTLCommandBuffer> cb, Stock *stock, const BsCards *s, uint
         stock->developed = stock->defocused = false;
         if (!stock->sharp || stock->sharp.width != W || stock->sharp.height != H) {
             stock->sharp = bs_metal_texture(MTLPixelFormatRGBA16Float,W,H,rw,Levels);
+            for (int i=0; i<Levels; ++i) stock->sharp_mip[i] = nil;
             stock->disc = nil;
+            for (int i=0; i<DiscLevels; ++i) stock->disc_mip[i] = nil;
         }
         if (!stock->sharp) return fail(err, cap, "failed allocating lens card");
         Development dev = {.pin=pin, .image={w,h,Pad,Pad}, .feather=v[28]};
         memcpy(&dev.matte,v+16,4*sizeof(float));
         for (int i=0; i<4; ++i)
             dev.light[i] = s->image[k][i+1] ? v[24+i] : 0;
-        id<MTLTexture> dst = mip(stock->sharp,0);
-        if (!dst) return fail(err, cap, "failed allocating card base");
-        id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "lens card plate", err, cap);
-        if (!ce) return false;
+        id<MTLTexture> prev = mip_cached(stock->sharp,&stock->sharp_mip[0],0);
+        if (!prev) return fail(err, cap, "failed allocating card base");
         [ce setComputePipelineState:develop];
         for (int i=0; i<5; ++i) {
             stock->input[i] = s->image[k][i];
             [ce setTexture:stock->input[i] ?: base atIndex:i];
         }
-        [ce setTexture:dst atIndex:5];
+        [ce setTexture:prev atIndex:5];
         [ce setBytes:&dev length:sizeof(dev) atIndex:0];
-        if (!bs_metal_dispatch(ce,W,H)) return false;
-        for (int i=1; i<Levels; ++i)
-            if (!filter(cb,mip(stock->sharp,i-1),mip(stock->sharp,i),NULL,err,cap)) return false;
+        [ce dispatchThreads:MTLSizeMake(W,H,1) threadsPerThreadgroup:MTLSizeMake(16,16,1)];
+        for (int i=1; i<Levels; ++i) {
+            // Barrier between aliased mip-level texture views of stock->sharp.
+            [ce memoryBarrierWithScope:MTLBarrierScopeTextures];
+            id<MTLTexture> next = mip_cached(stock->sharp,&stock->sharp_mip[i],i);
+            if (!filter(ce,prev,next,NULL,err,cap)) return false;
+            prev = next;
+        }
+        [ce memoryBarrierWithScope:MTLBarrierScopeTextures];
         memcpy(stock->crop,v+12,sizeof(stock->crop));
         memcpy(stock->light,v+24,sizeof(stock->light));
         stock->developed = true;
@@ -330,8 +339,10 @@ static bool expose(id<MTLCommandBuffer> cb, Stock *stock, const BsCards *s, uint
         // texel pupil would look like the sampler's bilinear footprint.
         for (int i=0; i<DiscLevels; ++i) {
             int kernel = i ? 1 : 0;
-            if (!filter(cb,mip(stock->sharp,i-kernel),mip(stock->disc,i),&pupils[kernel],err,cap)) return false;
+            if (!filter(ce,mip_cached(stock->sharp,&stock->sharp_mip[i-kernel],i-kernel),
+                        mip_cached(stock->disc,&stock->disc_mip[i],i),&pupils[kernel],err,cap)) return false;
         }
+        [ce memoryBarrierWithScope:MTLBarrierScopeTextures];
         stock->defocused = true;
     }
     return true;
@@ -360,21 +371,30 @@ static bool project(Gate *g, const float *lens, const float *v, float width, flo
 }
 
 bool bs_cards_encode(id<MTLCommandBuffer> cb, BsCards *s, id<MTLTexture> plate, char *err, size_t cap) {
+    if (!s->count) return true;
+    id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "photograph lens card", err, cap);
+    if (!ce) return false;
+    const MTLSize grid = MTLSizeMake(plate.width,plate.height,1), group = MTLSizeMake(16,16,1);
     for (uint32_t k=0; k<s->count; ++k) {
         const float *v = s->plane[k];
         Stock *stock = &stocks[(int)v[0]-1];
         Gate g = {0};
-        if (!project(&g,s->lens,v,plate.width,plate.height)) return fail(err,cap,"singular card projection");
-        if (!expose(cb,stock,s,k,&g,err,cap)) return false;
-        id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "photograph lens card", err, cap);
-        if (!ce) return false;
+        if (!project(&g,s->lens,v,plate.width,plate.height)) {
+            [ce endEncoding];
+            return fail(err,cap,"singular card projection");
+        }
+        if (!expose(ce,stock,s,k,&g,err,cap)) {
+            [ce endEncoding];
+            return false;
+        }
         [ce setComputePipelineState:photograph];
         [ce setSamplerState:aniso atIndex:0];
         [ce setTexture:stock->sharp atIndex:0];
         [ce setTexture:stock->defocused ? stock->disc : stock->sharp atIndex:1];
         [ce setTexture:plate atIndex:2];
         [ce setBytes:&g length:sizeof(g) atIndex:0];
-        if (!bs_metal_dispatch(ce,plate.width,plate.height)) return false;
+        [ce dispatchThreads:grid threadsPerThreadgroup:group];
     }
+    [ce endEncoding];
     return true;
 }
