@@ -65,6 +65,7 @@ pub struct RippleField {
     priv h: Vec<f32>
     priv h_prev: Vec<f32>
     priv h_next: Vec<f32>
+    priv masked: Vec<f32>
     priv obstruction: Vec<f32>
     priv ambient: Vec<f32>
     priv has_ambient: bool
@@ -294,6 +295,7 @@ pub fn RippleField.new(config: RippleConfig) -> RippleField fails { Error } {
         h: Vec.filled<f32>(count, 0.0),
         h_prev: Vec.filled<f32>(count, 0.0),
         h_next: Vec.filled<f32>(count, 0.0),
+        masked: Vec.filled<f32>(count, 0.0),
         obstruction: Vec.filled<f32>(count, 1.0),
         ambient: Vec.filled<f32>(count, 0.0),
         has_ambient: false,
@@ -408,70 +410,112 @@ priv fn wrap_or_clamp(coord: i64, limit: i64, periodic: bool) -> u64 {
     }
 }
 
+@inline
+priv fn RippleField.convolve_cell(f: RippleField, ix: u64, iz: u64, ac: f32, periodic: bool) -> f32 {
+    let w = f.cfg.width.to_u64()
+    let (wi, hi) = (w.to_i64(), f.cfg.height.to_i64())
+    let p = f.cfg.kernel_radius.to_i64()
+    let side = f.kernel_side
+    let (ixi, izi) = (ix.to_i64(), iz.to_i64())
+    let conv = 0.0f32
+    for kz in 0..side {
+        let rz = izi + kz.to_i64() - p
+        if !periodic && (rz < 0 || rz >= hi) { continue }
+        let nz = if periodic { wrap_or_clamp(rz, hi, true) } else { rz.to_u64() }
+        let (krow, nrow) = (kz * side, nz * w)
+        for kx in 0..side {
+            let rx = ixi + kx.to_i64() - p
+            if !periodic && (rx < 0 || rx >= wi) { continue }
+            let nx = if periodic { wrap_or_clamp(rx, wi, true) } else { rx.to_u64() }
+            let nidx = nrow + nx
+            // Symmetric Tessendorf O*G*O masking keeps the discrete operator PSD
+            // (G(r) has both positive and negative off-diagonal lobes, so folding
+            // solid neighbors onto hc creates negative eigenvalues and blowup).
+            let h_nb = if !f.has_ambient {
+                f.masked[nidx]
+            } else {
+                let nobs = f.obstruction[nidx]
+                if nobs >= 1.0 { f.h[nidx] } else { nobs * f.h[nidx] + (1.0 - nobs) * (ac - f.ambient[nidx]) }
+            }
+            conv += f.kernel[krow + kx] * h_nb
+        }
+    }
+    conv
+}
+
 priv fn step_once(mut f: RippleField, dt: f32) {
     let w = f.cfg.width.to_u64()
     let h = f.cfg.height.to_u64()
-    let wi = w.to_i64()
+    let n = w * h
     let hi = h.to_i64()
-    let p = f.cfg.kernel_radius.to_i64()
+    let pu = f.cfg.kernel_radius.to_u64()
+    let p = pu.to_i64()
     let side = f.kernel_side
     let periodic = f.cfg.boundary == .Periodic
     let dt2 = dt * dt
     let base_alpha = f.cfg.damping
     let sponge_alpha = 18.0f32
+    let has_amb = f.has_ambient
+    let fast_inner = !has_amb && w > 2 * pu
+    let inner_w = if fast_inner { w - 2 * pu } else { 0u64 }
+
+    // Pre-mask O*h once per substep (also becomes h_prev at the end of the step).
+    if !has_amb {
+        for i in 0..n {
+            let obs = f.obstruction[i]
+            f.masked[i] = if obs >= 1.0 { f.h[i] } else { obs * f.h[i] + 0.0f32 }
+        }
+    }
+    let h_next = std.mem.take(mut f.h_next)
+    let masked = f.masked.view_of()
+    let kernel = f.kernel.view_of()
 
     // Couple ambient waves at obstructions by mirroring total height against solids.
     for iz in 0..h {
-        let izi = iz.to_i64()
-        for ix in 0..w {
-            let idx = iz * w + ix
-            let obs = f.obstruction[idx]
-            if obs <= 0.0 {
-                f.h_next[idx] = 0.0
-                continue
-            }
-            let hc = f.h[idx]
-            let ac = if f.has_ambient { f.ambient[idx] } else { 0.0 }
-            let ixi = ix.to_i64()
-            let conv = 0.0f32
+        let row = iz * w
+        if fast_inner {
+            // Row-first accumulation keeps the exact (kz, kx) summation order per cell
+            // while removing per-tap wrap/bounds/obstruction branches and enabling SIMD.
+            let dst = row + pu
+            let dst_s = h_next.items.slice_mut(dst, dst + inner_w)
+            for j in 0..inner_w { dst_s[j] = 0.0f32 }
+            let izi = iz.to_i64()
             for kz in 0..side {
                 let rz = izi + kz.to_i64() - p
                 if !periodic && (rz < 0 || rz >= hi) { continue }
                 let nz = if periodic { wrap_or_clamp(rz, hi, true) } else { rz.to_u64() }
-                let krow = kz * side
-                let nrow = nz * w
+                let (krow, nrow) = (kz * side, nz * w)
                 for kx in 0..side {
-                    let rx = ixi + kx.to_i64() - p
-                    if !periodic && (rx < 0 || rx >= wi) { continue }
-                    let nx = if periodic { wrap_or_clamp(rx, wi, true) } else { rx.to_u64() }
-                    let nidx = nrow + nx
-                    let nobs = f.obstruction[nidx]
-                    // Symmetric Tessendorf O*G*O masking keeps the discrete operator PSD
-                    // (G(r) has both positive and negative off-diagonal lobes, so folding
-                    // solid neighbors onto hc creates negative eigenvalues and blowup).
-                    let h_nb = if nobs >= 1.0 {
-                        f.h[nidx]
-                    } else {
-                        let amb_reflect = if f.has_ambient { ac - f.ambient[nidx] } else { 0.0 }
-                        nobs * f.h[nidx] + (1.0 - nobs) * amb_reflect
-                    }
-                    conv += f.kernel[krow + kx] * h_nb
+                    let kv = kernel[krow + kx]
+                    let src = nrow + kx
+                    let src_s = masked[src..(src + inner_w)]
+                    for j in 0..inner_w { dst_s[j] += kv * src_s[j] }
                 }
             }
-            conv *= obs
-            let adt = (base_alpha + sponge_alpha * f.sponge[idx]) * dt
-            let next = ((2.0 + adt) * hc - f.h_prev[idx] - dt2 * conv) / (1.0 + adt)
-            let sp_decay = if f.sponge[idx] > 0.0 {
-                1.0 / (1.0 + 4.0 * f.sponge[idx] * dt)
+        }
+        for ix in 0..w {
+            let idx = row + ix
+            let obs = f.obstruction[idx]
+            if obs <= 0.0 { h_next[idx] = 0.0; continue }
+            let conv = if fast_inner && ix >= pu && ix < w - pu {
+                h_next[idx]
             } else {
-                1.0
-            }
-            f.h_next[idx] = next * sp_decay * obs
+                let ac = if has_amb { f.ambient[idx] } else { 0.0 }
+                f.convolve_cell(ix, iz, ac, periodic)
+            } * obs
+            let sp = f.sponge[idx]
+            let adt = (base_alpha + sponge_alpha * sp) * dt
+            let next = ((2.0 + adt) * f.h[idx] - f.h_prev[idx] - dt2 * conv) / (1.0 + adt)
+            let sp_decay = if sp > 0.0 { 1.0 / (1.0 + 4.0 * sp * dt) } else { 1.0 }
+            h_next[idx] = next * sp_decay * obs
         }
     }
-    for i in 0..(w * h) {
-        f.h_prev[i] = f.h[i] * f.obstruction[i]
-        f.h[i] = f.h_next[i]
+    if !has_amb {
+        f.masked = std.mem.replace(mut f.h_prev, std.mem.take(mut f.masked))
+        f.h_next = std.mem.replace(mut f.h, move h_next)
+    } else {
+        for i in 0..n { f.h_prev[i] = f.h[i] * f.obstruction[i] }
+        f.h_next = std.mem.replace(mut f.h, move h_next)
     }
 }
 
