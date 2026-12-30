@@ -265,8 +265,10 @@ Surface pt_sphere_surface(const World *w, Hit h, Ray r, float time,
         rough *= fm.x;
         tissue = fm.yz;
       }
+      float orm_ao = 0.f;
       if (m->pbr.x > 0.f) {
         const V orm = pt_tex(w->maps, m->pbr.x, false, uv, dx, dy);
+        orm_ao = orm.x;
         rough *= orm.y;
         metallic *= orm.z;
       }
@@ -274,7 +276,8 @@ Surface pt_sphere_surface(const World *w, Hit h, Ray r, float time,
       if (m->pbr.z > 0.f) metallic *= pt_tex(w->maps, m->pbr.z, false, uv, dx, dy).x;
       if (m->aux_maps.x > 0.f) coat_rough *= pt_tex(w->maps, m->aux_maps.x, false, uv, dx, dy).x;
       if (m->aux_maps.y > 0.f) {
-        const float ao_tex = pt_tex(w->maps, m->aux_maps.y, false, uv, dx, dy).x;
+        const float ao_tex = m->aux_maps.y == m->pbr.x ? orm_ao
+            : pt_tex(w->maps, m->aux_maps.y, false, uv, dx, dy).x;
         ao = lerp(1.f, sat(ao_tex), sat(m->spec_tint.w));
       }
 

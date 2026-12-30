@@ -306,8 +306,10 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
     // Explicit subsurface mask overrides the legacy roughness_map.g/.b piggyback.
     s.tissue=(V2){sat(pt_mask_sample1(w->maps,ext->slots[BS_MAT_EXT_SUBSURFACE],mc)),0.f};
   }
+  float orm_ao=0.f;
   if (m->pbr.x) {
     V mr=use_tri ? pt_tri_map(w->maps,m->pbr.x,tri_p,n,tri_scale,width,false) : read_map(w,m->pbr.x,false,uv);
+    orm_ao=mr.x;
     s.rough*=mr.y; s.metal*=mr.z;
     if (s.weft_share>0.f) s.weft_rough*=mr.y;
   }
@@ -321,7 +323,8 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
     float ao_str=sat(m->spec_tint.w);
     if (ext_bits&(1u<<BS_MAT_EXT_AO_STRENGTH))
       ao_str=sat(pt_mask_apply1(w->maps,ext->slots[BS_MAT_EXT_AO_STRENGTH],ao_str,mc));
-    float ao_tex=(use_tri ? pt_tri_map(w->maps,m->aux_maps.y,tri_p,n,tri_scale,width,false) : read_map(w,m->aux_maps.y,false,uv)).x;
+    float ao_tex=m->aux_maps.y==m->pbr.x ? orm_ao
+        : (use_tri ? pt_tri_map(w->maps,m->aux_maps.y,tri_p,n,tri_scale,width,false) : read_map(w,m->aux_maps.y,false,uv)).x;
     s.ao=lerp(1.f,sat(ao_tex),ao_str);
   }
   if (ext_bits) {
