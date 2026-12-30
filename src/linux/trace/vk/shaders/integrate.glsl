@@ -26,7 +26,7 @@ vec4 fog(Ray r,float t,float walked,float prior) {
     return vec4(color,opacity);
 }
 
-struct Result { vec3 light; uint id; vec4 normalZ,tintRough; float second; };
+struct Result { vec3 light,diff; uint id; vec4 normalZ,tintRough; float second; };
 struct Path {
     Ray ray;
     uint mask,inside;
@@ -61,7 +61,9 @@ bool autoClearShadow() {
 
 Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
     Net n=n0;
-    Result result=Result(vec3(0),none,vec4(0,0,0,60000),vec4(1,1,1,-1),0.);
+    Result result=Result(vec3(0),vec3(0),none,vec4(0,0,0,60000),vec4(1,1,1,-1),0.);
+    bool split=cam.quality.z>0.;
+    vec3 diffPart=vec3(0),sumAfter0=vec3(0);
     float baseSpread=2.*cam.eye.w/float(cam.size.y);
     Path p=Path(primary(axes,pos,n),1u,none,vec3(1),vec3(0),baseSpread,false,false);
     MediumStack media=emptyMedia();
@@ -125,7 +127,13 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
                 vec3 flux=emitted(hit.id,r.o+r.d*hit.t,-r.d);
                 float ss=lampSpecScale(m),ds=lampDiffScale(m);
                 if (ss<1. || ds<1.) flux*=mix(vec3(ds),vec3(ss),p.lastGloss);
-                result.light+=p.weight*flux*mis;
+                vec3 value=p.weight*flux*mis;
+                result.light+=value;
+                if (split && depth==1u && (ss<1. || ds<1.) && peak(diffPart)>0.) {
+                    vec3 dp=(diffPart*ds)/max(diffPart*ds+(vec3(1)-diffPart)*ss,vec3(1.e-10));
+                    result.diff+=value*dp;
+                    sumAfter0+=value;
+                }
                 break;
             }
             if (terminal) break;
@@ -141,14 +149,21 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
             }
             if (m.pbr.y!=0. || (hasGlass && m.finish.w==0. && m.medium.w>1. && m.media.w>0. && peak(m.emit.xyz)>0.)) {
                 vec3 em=s.emission;
+                float ss=1.,ds=1.;
                 if (m.finish.w==-3.) {
                     if (studioBackface(m,-r.d)) em=vec3(0);
                     else {
-                        float ss=m.lamp.w,ds=lampDiffScale(m);
+                        ss=m.lamp.w; ds=lampDiffScale(m);
                         if (ss<1. || ds<1.) em*=mix(vec3(ds),vec3(ss),p.lastGloss);
                     }
                 }
-                result.light+=p.weight*em;
+                vec3 value=p.weight*em;
+                result.light+=value;
+                if (split && depth==1u && (ss<1. || ds<1.) && peak(diffPart)>0.) {
+                    vec3 dp=(diffPart*ds)/max(diffPart*ds+(vec3(1)-diffPart)*ss,vec3(1.e-10));
+                    result.diff+=value*dp;
+                    sumAfter0+=value;
+                }
             }
             if (m.finish.w==-3. && m.pbr.y!=0.) break;
             float residual=draw(n,key+11u);
@@ -158,7 +173,7 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
             if (depth==0u) {
                 result.normalZ.xyz=s.axes[2];
                 vec3 tint=s.base*mix(s.ao,1.,s.metal);
-                result.tintRough=isGlass ? vec4(1,1,1,-.5) : vec4(max(tint,vec3(.015)),s.rough);
+                result.tintRough=isGlass ? vec4(1,1,1,-.5) : vec4(max(tint,vec3(.002)),s.rough);
             }
             uint bounce=4u|(4u<<uint(m.closeY.w));
             if (isGlass) {
@@ -258,7 +273,12 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
             // trace that complementary ray all the way to a light or dome.
             bool sources=cam.lights!=0u || cam.envP>0.;
             bool last=depth+1u==maxDepth && !(depth>0u && sources && l.ps+l.pc>0.);
-            if (sources) result.light+=p.weight*direct(s,l,n,key,last);
+            bool primarySplit=split && depth==0u;
+            if (sources) {
+                Split sun=direct(s,l,n,key,last);
+                result.light+=p.weight*sun.total;
+                if (primarySplit) result.diff+=p.weight*sun.diff;
+            }
             if (last) break;
             float z=draw(n,key+10u);
             vec3 d=scatter(l,n,key,z,s.axes);
@@ -271,6 +291,10 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
             if (cam.lights!=0u) { lastLtPos=surfOffset(s,s.geometric); lastLtN=lightPickNormal(s,l); }
             vec3 total=f.matte+f.spec;
             p.lastGloss=f.spec/max(vec3(1.e-10),total);
+            if (primarySplit) {
+                diffPart=f.matte/max(vec3(1.e-10),total);
+                sumAfter0=result.light;
+            }
             p.weight*=total/pdf;
             if (peak(p.weight)<=0.) break;
             if (depth>=2u) {
@@ -286,6 +310,10 @@ Result integrate(mat3 axes,vec2 pos,uint pixel,Net n0) {
             if (fg>0.) minAlpha=max(minAlpha,saturate(br*(fg/(fg+1.))));
             p.ray=Ray(surfOffset(s,back ? -s.geometric : s.geometric),d);
         }
+    }
+    if (split) {
+        vec3 d=result.diff+(result.light-sumAfter0)*diffPart;
+        result.diff=clamp(d,vec3(0),max(result.light,vec3(0)));
     }
     return result;
 }

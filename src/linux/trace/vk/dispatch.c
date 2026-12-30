@@ -34,6 +34,7 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
     return "Vulkan does not support Environment3D.linear_filter";
   if (e->groups) return "Vulkan does not support light-group AOVs";
   if (e->matte) return "Vulkan does not support matte AOV";
+  if (e->media) return "Vulkan does not support eye-media AOVs";
   if (w->bank->grooms) return "Vulkan does not support grooms";
   if (w->bank->deform || c[BS_CAM_CLOSE_TAN_HALF_FOV]) return "Vulkan does not support motion blur";
   if (c[BS_CAM_DI_CANDIDATES]) return "Vulkan does not support reservoir reuse";
@@ -47,8 +48,7 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   unsigned key=0;
   if (w->fog0.x) key|=FogOn;
   if (w->glass) key|=GlassOn;
-  if (w->panes || (w->glass && c[BS_CAM_DENOISE_PASSES] && c[BS_CAM_FIREFLY_LIMIT] && c[BS_CAM_BOUNCES]>=4))
-    key|=ClearShadow;
+  if (w->panes || pt_clear_shadow(w)) key|=ClearShadow;
   for (unsigned j=0;j<w->count;j++) {
     const Object *o=w->objects+j;
     const Material *m=&o->m;
@@ -86,7 +86,7 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
     if (m->maps.x || m->maps.y || m->maps.z || m->pbr.x || m->pbr.y || m->pbr.z ||
         m->scatter.w || m->aux_maps.x || m->aux_maps.y) key|=MapsOn;
     if (m->finish.x) key|=CoatOn;
-    if (m->film.w!=1 || m->emit.w || m->finish.x || m->base.w>0 || m->pbr.z) key|=GlossOn;
+    if (m->film.w!=1 || m->emit.w || m->finish.x || m->base.w>0 || m->pbr.x || m->pbr.z) key|=GlossOn;
   }
   // The transport comparison mode asks for a single unspecialized path.
   // Keep shadow behavior and fog tied to the scene, even on this variant.
@@ -103,7 +103,8 @@ static const char *capacity(const Vulkan *v,const Exposure *e) {
     return "Vulkan scene exceeds instance limit";
   size_t limit=v->properties.limits.maxStorageBufferRange;
   if (v->maxAllocation<limit) limit=v->maxAllocation;
-  if ((size_t)e->width*e->height>limit/sizeof(Pixel)) return "Vulkan frame exceeds storage buffer range";
+  size_t planes=w->c[BS_CAM_DENOISE_PASSES]>0.f ? 2 : 1;
+  if ((size_t)e->width*e->height>limit/(planes*sizeof(Pixel))) return "Vulkan frame exceeds storage buffer range";
   if (w->count>limit/sizeof(DrawPacket) || w->bank->ni>limit/4 || w->bank->packed_nv>limit/4)
     return "Vulkan scene exceeds storage buffer range";
   size_t sky=w->dome ? (size_t)w->dome->width*w->dome->height : 0;
@@ -158,8 +159,10 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count) {
   bs_vk_barrier(v,BS_TRANSFER,VK_ACCESS_TRANSFER_WRITE_BIT,BS_COMPUTE,VK_ACCESS_SHADER_READ_BIT);
   BS_CHECK(bs_vk_buffer(v,&v->aux,(e->backdrop ? count : 1)*sizeof(V4),BS_STORAGE,true));
   if (e->backdrop) memcpy(v->aux.host,e->backdrop,count*sizeof(V4));
-  BS_CHECK(bs_vk_buffer(v,&v->pixels,count*sizeof(Pixel),BS_STORAGE|VK_BUFFER_USAGE_TRANSFER_SRC_BIT,false));
-  BS_CHECK(bs_vk_buffer(v,&v->read,count*sizeof(Pixel),VK_BUFFER_USAGE_TRANSFER_DST_BIT,true));
+  // Keep Pixel at 96 bytes: store the optional glossy lobe plane after the diffuse frame.
+  size_t planes=w->c[BS_CAM_DENOISE_PASSES]>0.f ? 2 : 1;
+  BS_CHECK(bs_vk_buffer(v,&v->pixels,count*planes*sizeof(Pixel),BS_STORAGE|VK_BUFFER_USAGE_TRANSFER_SRC_BIT,false));
+  BS_CHECK(bs_vk_buffer(v,&v->read,count*planes*sizeof(Pixel),VK_BUFFER_USAGE_TRANSFER_DST_BIT,true));
   bs_vk_bind(v);
   return NULL;
 }
@@ -167,6 +170,8 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count) {
 static const char *expose(Vulkan *v,Exposure *e,uint64_t owner,unsigned bits) {
   const float *c=e->world->c;
   size_t n=(size_t)e->width*e->height;
+  bool split=c[BS_CAM_DENOISE_PASSES]>0.f;
+  size_t planes=split ? 2 : 1;
   VkPipeline p=NULL;
   BS_CHECK(bs_vk_pipeline(v,bits,&p));
   BS_CHECK(bs_vk_begin(v));
@@ -203,7 +208,7 @@ static const char *expose(Vulkan *v,Exposure *e,uint64_t owner,unsigned bits) {
       v->fn.CmdDispatch(v->cmd,(e->width+7)/8,(h+7)/8,1);
       if (y+h==e->height && t.end==samples) {
         bs_vk_barrier(v,BS_COMPUTE,VK_ACCESS_SHADER_WRITE_BIT,BS_TRANSFER,VK_ACCESS_TRANSFER_READ_BIT);
-        VkBufferCopy copy={0,0,n*sizeof(Pixel)};
+        VkBufferCopy copy={0,0,n*planes*sizeof(Pixel)};
         v->fn.CmdCopyBuffer(v->cmd,v->pixels.handle,v->read.handle,1,&copy);
         bs_vk_barrier(v,BS_TRANSFER,VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_READ_BIT);
       }
@@ -217,10 +222,17 @@ static const char *expose(Vulkan *v,Exposure *e,uint64_t owner,unsigned bits) {
     const Pixel *r=pixels+i;
     if (!r->samples || r->samples>samples || !finite3(r->total.xyz) || !isfinite(r->total.w))
       return "Vulkan produced an invalid path sample";
-    e->output[i]=r->total;
+    if (split) {
+      const Pixel *g=pixels+n+i;
+      if (!finite3(g->total.xyz) || !isfinite(g->total.w))
+        return "Vulkan produced an invalid path sample";
+      if (e->glossy) { e->output[i]=r->total; e->glossy[i]=g->total; }
+      else e->output[i]=r->total+g->total;
+    } else e->output[i]=r->total;
     if (e->guide) e->guide[i]=(Guide){.normal=r->normal_z.xyz,.tint=r->tint_rough.xyz,
       .z=r->normal_z.w,.rough=r->tint_rough.w,.id=r->id,.second=r->second};
   }
+  if (split && e->glossy) e->has_glossy=true;
   if (getenv("BLOODSHOT_GPU_INFO"))
     fprintf(stderr,"trace: vulkan %ux%u, %u spp, %u dispatches, %u BLAS built, variant=%u\n",
             e->width,e->height,samples,submitted,built,bits);

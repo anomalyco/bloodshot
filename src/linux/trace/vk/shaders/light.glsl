@@ -624,8 +624,11 @@ LightSample proposeLight(vec3 p, vec3 ltP, vec3 ltN, float a, float b, float u) 
     return LightSample(d, dist, power, pdf, lampHiddenField(m), lampIgnore(m), lampSpecScale(m));
 }
 
-vec3 direct(Surface s, Closure l, Net n, uint key, bool last) {
-    if (cam.lights == 0u && cam.envP <= 0.0) return vec3(0.0);
+struct Split { vec3 total, diff; };
+
+Split direct(Surface s, Closure l, Net n, uint key, bool last) {
+    Split zero = Split(vec3(0.0), vec3(0.0));
+    if (cam.lights == 0u && cam.envP <= 0.0) return zero;
     vec3 u = vec3(draw(n, key + 5u), draw(n, key + 6u), draw(n, key + 7u));
     // Keep one query point across translucent-sheet flips so NEE and BSDF-hit
     // MIS evaluate the exact same selection PMF.
@@ -637,17 +640,19 @@ vec3 direct(Surface s, Closure l, Net n, uint key, bool last) {
         p = surfOffset(s, -s.geometric);
         light = proposeLight(p, ltP, ltN, u.x, u.y, u.z);
     }
-    if (!(light.pdf > 0.0) || peak(light.power) <= 0.0) return vec3(0.0);
+    if (!(light.pdf > 0.0) || peak(light.power) <= 0.0) return zero;
     Response e = evaluate(l, light.d, s.axes);
     e.spec *= light.specularScale;
     vec3 brdf = e.matte + e.spec;
-    if (peak(brdf) <= 0.0) return vec3(0.0);
+    if (peak(brdf) <= 0.0) return zero;
     float w = (last || light.delta) ? 1.0 : balance(light.pdf, e.pdf);
-    vec3 flux = light.power * ((w / light.pdf) * brdf);
-    if (peak(flux) <= 0.0) return vec3(0.0);
+    float scale = w / light.pdf;
+    vec3 flux = light.power * (scale * brdf);
+    if (peak(flux) <= 0.0) return zero;
+    vec3 diff = light.power * (scale * e.matte);
     vec4 vis = visibilitySkipped(Ray(p, light.d), light.dist, light.skip);
-    if (peak(vis.xyz) <= 0.0) return vec3(0.0);
+    if (peak(vis.xyz) <= 0.0) return zero;
     // A BSDF continuation ray stops on an ignored shadow_group occluder, so NEE owns the full weight.
-    if (vis.w > 0.0 && w > 1.e-12 && w < 1.0) flux /= w;
-    return vis.xyz * flux;
+    if (vis.w > 0.0 && w > 1.e-12 && w < 1.0) { flux /= w; diff /= w; }
+    return Split(vis.xyz * flux, vis.xyz * diff);
 }
