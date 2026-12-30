@@ -6,6 +6,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "compute_instance.h"
+
+static_assert(BS_STORAGE_LIMIT==BS_COMPUTE_BASE_STORAGE_BYTES &&
+              BS_STORAGE_MAX==BS_COMPUTE_MAX_STORAGE_BYTES);
 
 typedef struct {
   Compute *gpu;
@@ -37,7 +41,6 @@ static bool wait(Wait *w) {
   return w->ok && !is_lost(w->gpu);
 }
 #ifndef _WIN32
-#include "compute_instance.h"
 typedef struct {
   Compute gpu;
   atomic_int lost; // 0 = live, 1 = recording message, 2 = latched
@@ -175,6 +178,16 @@ Compute *bs_compute(void) {
       required.maxTextureDimension2D=want;
       dd.requiredLimits=&required;
     }
+    uint64_t want_storage=bs_clamp_max_storage_bytes(supported.maxStorageBufferBindingSize,
+                                                     supported.maxBufferSize);
+    if (want_storage>BS_COMPUTE_BASE_STORAGE_BYTES) {
+      required.maxStorageBufferBindingSize=want_storage;
+      // Only raise maxBufferSize above WebGPU's 256 MiB baseline; passing a
+      // smaller value lowers the device limit in wgpu-native.
+      if (want_storage>BS_COMPUTE_BASE_BUFFER_BYTES)
+        required.maxBufferSize=want_storage;
+      dd.requiredLimits=&required;
+    }
   }
   dd.deviceLostCallbackInfo.mode=WGPUCallbackMode_AllowSpontaneous;
   dd.deviceLostCallbackInfo.callback=device_lost;
@@ -213,6 +226,16 @@ uint32_t bs_compute_max_texture_2d(void) {
       limits.maxTextureDimension2D>8192u)
     return limits.maxTextureDimension2D;
   return 8192u;
+}
+static uint64_t device_storage_limit(Compute *g) {
+  if (!g || !g->device || is_lost(g)) return BS_STORAGE_LIMIT;
+  WGPULimits limits=WGPU_LIMITS_INIT;
+  if (wgpuDeviceGetLimits(g->device,&limits)==WGPUStatus_Success)
+    return bs_clamp_max_storage_bytes(limits.maxStorageBufferBindingSize,limits.maxBufferSize);
+  return BS_STORAGE_LIMIT;
+}
+uint64_t bs_compute_max_storage_bytes(void) {
+  return device_storage_limit(bs_compute());
 }
 static void checked(WGPUPopErrorScopeStatus status,WGPUErrorType type,WGPUStringView m,void *ctx,void *) {
   finish(ctx,status==WGPUPopErrorScopeStatus_Success && type==WGPUErrorType_NoError,m,"wgpu: ");
@@ -264,8 +287,11 @@ void bs_release(Storage *b) {
 }
 bool bs_reserve(Compute *gpu,Storage *buf,size_t n,WGPUBufferUsage usage) {
   if (!gpu || !gpu->device || is_lost(gpu)) return false;
-  if (!n || n>BS_STORAGE_LIMIT || (n&3)) {
-    strcpy(gpu->error,"wgpu storage buffer outside aligned 128 MiB limit");
+  uint64_t limit=n>BS_STORAGE_LIMIT ? device_storage_limit(gpu) : BS_STORAGE_LIMIT;
+  if (!n || (uint64_t)n>limit || (n&3)) {
+    snprintf(gpu->error,sizeof gpu->error,
+             "wgpu storage buffer outside aligned %llu MiB limit",
+             (unsigned long long)(limit>>20));
     return false;
   }
   if (buf->size>=n) return true;

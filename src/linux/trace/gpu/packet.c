@@ -86,6 +86,12 @@ static uint32_t table_max_rows(void) {
   if (rows>2u*(uint32_t)MaxPages) rows=2u*(uint32_t)MaxPages;
   return rows;
 }
+static uint64_t table_storage_limit(void) {
+  uint64_t bytes=bs_compute_max_storage_bytes();
+  if (bytes>BS_STORAGE_MAX) bytes=BS_STORAGE_MAX;
+  bytes&=~255ull;
+  return bytes>BS_STORAGE_LIMIT ? bytes : BS_STORAGE_LIMIT;
+}
 static const char *table_overflow(const char *name,uint64_t texels,uint32_t max_rows) {
   uint64_t limit_texels=(uint64_t)PageWidth*max_rows;
   snprintf(layout_err,sizeof layout_err,
@@ -198,17 +204,21 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   };
   uint64_t base_limit=(uint64_t)PageWidth*(uint64_t)MaxPages;
   uint64_t budget=2ull*base_limit;
-  uint32_t max_rows=(uint32_t)MaxPages;
-  for (unsigned k=0;k<4;k++) {
-    if (tables[k].texels>base_limit) { max_rows=table_max_rows(); break; }
-  }
-  uint64_t limit=(uint64_t)PageWidth*max_rows;
-  for (unsigned k=0;k<4;k++)
-    if (tables[k].texels>limit)
-      return table_overflow(tables[k].name,tables[k].texels,max_rows);
-  if (n+i+v+t>budget) return budget_overflow(n,i,v,t,budget);
   uint64_t storage_limit=BS_STORAGE_LIMIT/16;
+  if (n>storage_limit || i>storage_limit || v>storage_limit || t>storage_limit)
+    storage_limit=table_storage_limit()/16;
   p->paged=n>storage_limit || i>storage_limit || v>storage_limit || t>storage_limit;
+  if (p->paged) {
+    uint32_t max_rows=(uint32_t)MaxPages;
+    for (unsigned k=0;k<4;k++) {
+      if (tables[k].texels>base_limit) { max_rows=table_max_rows(); break; }
+    }
+    uint64_t limit=(uint64_t)PageWidth*max_rows;
+    for (unsigned k=0;k<4;k++)
+      if (tables[k].texels>limit)
+        return table_overflow(tables[k].name,tables[k].texels,max_rows);
+  }
+  if (n+i+v+t>budget) return budget_overflow(n,i,v,t,budget);
   // A wide strip can spend more space on halos than on the image. Find
   // an admissible number of rows before committing to a device exposure.
   p->rows=262144/e->width;
@@ -223,8 +233,7 @@ const char *pt_layout(const Exposure *e,Layout *p) {
 // For a small final mesh (<= 512 triangles), leave enough room for a sampled
 // pose's SAH to split differently on every tap without reallocating. Larger
 // final meshes grow via the capacity check in hierarchy().
-static size_t with_slack(size_t size,size_t extra,bool paged,uint32_t max_rows) {
-  size_t limit=paged ? (size_t)PageWidth*max_rows*16 : BS_STORAGE_LIMIT;
+static size_t with_slack(size_t size,size_t extra,size_t limit) {
   if (size>=limit) return size;
   return extra<=limit-size ? size+extra : limit;
 }
@@ -250,9 +259,9 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
     size_t n=last->span.length/3;
     if (n && n<=512 && meshes>1) {
       size_t extra=2*n-1-last->tree.used;
-      uint32_t max_rows=p->paged ? table_max_rows() : (uint32_t)MaxPages;
-      nodes=with_slack(nodes,extra*sizeof(Node),p->paged,max_rows);
-      words=with_slack(words,aligned(extra/2)*4,p->paged,max_rows);
+      size_t limit=p->paged ? (size_t)PageWidth*table_max_rows()*16 : (size_t)table_storage_limit();
+      nodes=with_slack(nodes,extra*sizeof(Node),limit);
+      words=with_slack(words,aligned(extra/2)*4,limit);
     }
     if (!pt_reserve(g,&b->nodes,p->paged,nodes) || !pt_reserve(g,&b->indices,p->paged,words) ||
         !pt_reserve(g,&b->vertices,p->paged,vertices)) return "cannot reserve Scene3D geometry";

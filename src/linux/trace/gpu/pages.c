@@ -34,6 +34,12 @@ void pt_write(Compute *g,Table *t,size_t offset,const void *data,size_t bytes) {
   if (!t->view) {
     wgpuQueueWriteBuffer(g->queue,t->buffer.handle,offset,data,bytes);
     t->written+=bytes;
+    // Match the paged path: drain large uploads so unpaged multi-hundred-MiB
+    // tables do not keep a second full staging copy live until the first trace.
+    if (bytes>=(16ull<<20)) {
+      wgpuQueueSubmit(g->queue,0,NULL);
+      wgpuDevicePoll(g->device,true,NULL);
+    }
     return;
   }
   WGPUTexelCopyTextureInfo target=WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;

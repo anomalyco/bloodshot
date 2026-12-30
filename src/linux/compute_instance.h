@@ -33,3 +33,22 @@ static inline uint32_t bs_clamp_max_texture_2d(uint32_t adapter_max) {
     return BS_COMPUTE_BASE_TEXTURE_2D;
   return adapter_max<BS_COMPUTE_MAX_TEXTURE_2D ? adapter_max : BS_COMPUTE_MAX_TEXTURE_2D;
 }
+
+// Cap requested storage-buffer binding and buffer sizes at 2 GiB - 256 B,
+// aligned down to 256 bytes: covers the 2 GiB Scene3D table budget while
+// staying within INT32_MAX/UINT32_MAX byte offsets and keeping a multiple of
+// 16-byte uint4 texels and 32-byte Node/Vertex records.
+#define BS_COMPUTE_BASE_STORAGE_BYTES (128ull << 20)
+#define BS_COMPUTE_BASE_BUFFER_BYTES  (256ull << 20)
+#define BS_COMPUTE_MAX_STORAGE_BYTES  ((1ull << 31) - 256ull)
+
+static inline uint64_t bs_clamp_max_storage_bytes(uint64_t adapter_binding,
+                                                  uint64_t adapter_buffer) {
+  if (adapter_binding==WGPU_LIMIT_U64_UNDEFINED ||
+      adapter_buffer==WGPU_LIMIT_U64_UNDEFINED)
+    return BS_COMPUTE_BASE_STORAGE_BYTES;
+  uint64_t cap=adapter_binding<adapter_buffer ? adapter_binding : adapter_buffer;
+  if (cap>BS_COMPUTE_MAX_STORAGE_BYTES) cap=BS_COMPUTE_MAX_STORAGE_BYTES;
+  cap&=~255ull;
+  return cap>BS_COMPUTE_BASE_STORAGE_BYTES ? cap : BS_COMPUTE_BASE_STORAGE_BYTES;
+}
