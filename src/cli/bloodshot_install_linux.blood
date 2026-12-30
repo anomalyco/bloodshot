@@ -180,86 +180,199 @@ priv fn require_regular_file(path: str, label: str) -> Option<str> needs { std.s
     .None
 }
 
+priv struct SwapEntry {
+    priv dst: str
+    priv backup: Option<str>
+}
+
+priv struct BundleRollback {
+    priv entries: Vec<SwapEntry>
+    priv backup_dirs: Vec<str>
+}
+
+priv enum BundleInstall {
+    Ok { rollback: BundleRollback }
+    Failed { reason: str }
+}
+
+priv fn empty_bundle_rollback() -> BundleRollback {
+    BundleRollback { entries: [], backup_dirs: [] }
+}
+
+priv struct SwapSpec {
+    priv staged: str
+    priv dst: str
+    priv backup: str
+    priv label: str
+}
+
+/// Swap `spec.staged` into `spec.dst`, moving any prior non-directory entry to `spec.backup`
+/// (inside a same-filesystem staging directory) so `rollback_bundle` can restore it on failure.
+priv fn swap_file_with_backup(spec: SwapSpec, mut rb: BundleRollback) -> Option<str> needs { std.sys.Fs } {
+    let had_old = false
+    let is_dir = try {
+        let kind = std.sys.Fs.lstat(spec.dst)?.kind
+        had_old = true
+        kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                false
+            } else {
+                return .Some("failed to inspect existing ${spec.label}")
+            }
+        }
+    }
+    if is_dir {
+        return .Some("refusing directory at ${spec.label} destination")
+    }
+    if had_old {
+        try { std.sys.Fs.rename(spec.dst, spec.backup)? } catch {
+            std.sys.IoError { .. } => return .Some("failed to back up ${spec.label}")
+        }
+    }
+    try { std.sys.Fs.rename(spec.staged, spec.dst)? } catch {
+        std.sys.IoError { .. } => {
+            if had_old {
+                let _ = try { std.sys.Fs.rename(spec.backup, spec.dst)?; true } catch {
+                    std.sys.IoError { .. } => false
+                }
+            }
+            return .Some("failed to install ${spec.label}")
+        }
+    }
+    let backup: Option<str> = if had_old { .Some(spec.backup.clone()) } else { .None }
+    rb.entries.push(SwapEntry { dst: spec.dst.clone(), backup })
+    .None
+}
+
+/// Restore swapped files in reverse order, remove newly-added files, and drop backup dirs.
+priv fn rollback_bundle(rb: BundleRollback) needs { std.sys.Fs } {
+    let i = rb.entries.len()
+    while i > 0 {
+        i -= 1
+        let entry = rb.entries[i]
+        match entry.backup {
+            .Some(bak) => {
+                let _ = try { std.sys.Fs.rename(bak, entry.dst)?; true } catch {
+                    std.sys.IoError { .. } => false
+                }
+            }
+            .None => {
+                let _ = try { std.sys.Fs.remove(entry.dst)?; true } catch {
+                    std.sys.IoError { .. } => false
+                }
+            }
+        }
+    }
+    for dir in rb.backup_dirs {
+        remove_tree_quiet(dir)
+    }
+}
+
+/// Drop staged backup directories once the binary rename has succeeded.
+priv fn commit_bundle(rb: BundleRollback) needs { std.sys.Fs } {
+    for dir in rb.backup_dirs {
+        remove_tree_quiet(dir)
+    }
+}
+
+priv fn abort_bundle(rb: BundleRollback, reason: str) -> BundleInstall needs { std.sys.Fs } {
+    rollback_bundle(rb)
+    .Failed { reason: reason.clone() }
+}
+
 /// Validate and atomically install extracted `lib/*.so*` files and `FFmpeg-LICENSE.txt`
 /// (rejecting symlinks to match the Linux release archive contract). Each file is staged
 /// inside its destination directory and swapped with `rename` so inodes mapped by a running
-/// process are never modified in place.
+/// process are never modified in place. Returns a `BundleRollback` that the caller must
+/// finalize with `commit_bundle` after replacing the binary, or `rollback_bundle` on error.
 priv fn install_linux_bundle(
     stage_dir: str,
     exe_dir: str,
     support_dir: str,
     plan: LinuxBundlePlan,
-) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+) -> BundleInstall needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let rb = empty_bundle_rollback()
     if !plan.libs.is_empty() {
         let extracted_lib = std.path.join(stage_dir, "lib")
         let lib_st = try { std.sys.Fs.lstat(extracted_lib)? } catch {
-            std.sys.IoError { .. } => return .Some("extracted lib directory missing")
+            std.sys.IoError { .. } => return .Failed { reason: "extracted lib directory missing" }
         }
         if lib_st.kind != std.sys.FileKind.Dir {
-            return .Some("extracted lib is not a regular directory")
+            return .Failed { reason: "extracted lib is not a regular directory" }
         }
         for name in plan.libs {
             if !is_safe_bundled_lib_name(name) {
-                return .Some("refusing unsafe bundled library name '$name'")
+                return .Failed { reason: "refusing unsafe bundled library name '$name'" }
             }
             let src = std.path.join(extracted_lib, name)
             if require_regular_file(src, "lib/$name") is .Some(reason) {
-                return .Some(reason)
+                return .Failed { reason }
             }
         }
         let lib_dir = resolve_linux_lib_dir(exe_dir)
         if lib_dir.ends_with("/lib/bloodshot") {
             let lib_parent = try { std.path.parent(lib_dir)? } catch {
-                std.NotFound {} => return .Some("failed to resolve parent of '$lib_dir'")
+                std.NotFound {} => return .Failed { reason: "failed to resolve parent of '$lib_dir'" }
             }
-            if ensure_safe_user_dir(lib_parent) is .Some(reason) { return .Some(reason) }
+            if ensure_safe_user_dir(lib_parent) is .Some(reason) { return .Failed { reason } }
         }
-        if ensure_safe_user_dir(lib_dir) is .Some(reason) { return .Some(reason) }
+        if ensure_safe_user_dir(lib_dir) is .Some(reason) { return .Failed { reason } }
         let .Some(lib_stage) = make_temp_dir(lib_dir, ".bloodshot-update") else {
-            return .Some("failed to create staging directory in '$lib_dir'")
+            return .Failed { reason: "failed to create staging directory in '$lib_dir'" }
         }
-        defer { remove_tree_quiet(lib_stage) }
+        rb.backup_dirs.push(lib_stage.clone())
         for name in plan.libs {
             let src = std.path.join(extracted_lib, name)
             let dst = std.path.join(lib_stage, name)
             try { let _ = std.sys.Fs.copy_file(src, dst)? } catch {
-                std.sys.IoError { .. } => return .Some("failed to stage bundled library '$name'")
+                std.sys.IoError { .. } => return abort_bundle(rb, "failed to stage bundled library '$name'")
             }
             if apply_staged_mode(dst, EXE_MODE) is .Some(reason) {
-                return .Some(reason)
+                return abort_bundle(rb, reason)
             }
         }
         for name in plan.libs {
-            let src = std.path.join(lib_stage, name)
-            let dst = std.path.join(lib_dir, name)
-            try { std.sys.Fs.rename(src, dst)? } catch {
-                std.sys.IoError { .. } => return .Some("failed to install bundled library '$name'")
+            let spec = SwapSpec {
+                staged: std.path.join(lib_stage, name),
+                dst: std.path.join(lib_dir, name),
+                backup: std.path.join(lib_stage, "${name}.bak"),
+                label: "bundled library '$name'",
+            }
+            if swap_file_with_backup(spec, mut rb) is .Some(reason) {
+                return abort_bundle(rb, reason)
             }
         }
     }
     if plan.has_license {
         let src = std.path.join(stage_dir, FFMPEG_LICENSE_NAME)
         if require_regular_file(src, FFMPEG_LICENSE_NAME) is .Some(reason) {
-            return .Some(reason)
+            return abort_bundle(rb, reason)
         }
-        if ensure_safe_user_dir(support_dir) is .Some(reason) { return .Some(reason) }
+        if ensure_safe_user_dir(support_dir) is .Some(reason) { return abort_bundle(rb, reason) }
         let .Some(doc_stage) = make_temp_dir(support_dir, ".bloodshot-update") else {
-            return .Some("failed to create staging directory in '$support_dir'")
+            return abort_bundle(rb, "failed to create staging directory in '$support_dir'")
         }
-        defer { remove_tree_quiet(doc_stage) }
+        rb.backup_dirs.push(doc_stage.clone())
         let staged_doc = std.path.join(doc_stage, FFMPEG_LICENSE_NAME)
         try { let _ = std.sys.Fs.copy_file(src, staged_doc)? } catch {
-            std.sys.IoError { .. } => return .Some("failed to stage $FFMPEG_LICENSE_NAME")
+            std.sys.IoError { .. } => return abort_bundle(rb, "failed to stage $FFMPEG_LICENSE_NAME")
         }
         if apply_staged_regular_mode(staged_doc, DOC_MODE) is .Some(reason) {
-            return .Some(reason)
+            return abort_bundle(rb, reason)
         }
-        let dst = std.path.join(support_dir, FFMPEG_LICENSE_NAME)
-        try { std.sys.Fs.rename(staged_doc, dst)? } catch {
-            std.sys.IoError { .. } => return .Some("failed to install $FFMPEG_LICENSE_NAME")
+        let doc_spec = SwapSpec {
+            staged: staged_doc,
+            dst: std.path.join(support_dir, FFMPEG_LICENSE_NAME),
+            backup: std.path.join(doc_stage, "${FFMPEG_LICENSE_NAME}.bak"),
+            label: FFMPEG_LICENSE_NAME.clone(),
+        }
+        if swap_file_with_backup(doc_spec, mut rb) is .Some(reason) {
+            return abort_bundle(rb, reason)
         }
     }
-    .None
+    .Ok { rollback: rb }
 }
 
 test "bloodshot.cli: parse_linux_bundle_listing handles legacy, bundled, and unsafe entries" {
@@ -319,7 +432,10 @@ test "bloodshot.cli: install_linux_bundle refreshes lib/ and FFmpeg-LICENSE.txt 
         std.sys.Fs.make_dir_all(want_lib)?
         std.sys.Fs.make_dir_all(support)?
         std.sys.Fs.write_atomic(std.path.join(want_lib, "libavutil.so.60"), "avutil-stale")?
-        assert install_linux_bundle(src_root, bin_dir, support, plan).is_none()
+        let .Ok { rollback: rb1 } = install_linux_bundle(src_root, bin_dir, support, plan) else {
+            assert false; return ()
+        }
+        commit_bundle(rb1)
         assert std.sys.Fs.read_text(std.path.join(want_lib, "libavutil.so.60"))? == "avutil-v2"
         assert std.sys.Fs.read_text(std.path.join(want_lib, "libswscale.so.9"))? == "swscale-v2"
         assert (std.sys.Fs.lstat(std.path.join(want_lib, "libavutil.so.60"))?.mode & MODE_PERM_MASK) == EXE_MODE
@@ -328,16 +444,42 @@ test "bloodshot.cli: install_linux_bundle refreshes lib/ and FFmpeg-LICENSE.txt 
         assert std.sys.Fs.read_text(lic)? == "LGPL-3.0\n"
         assert (std.sys.Fs.lstat(lic)?.mode & MODE_PERM_MASK) == DOC_MODE
 
-        // Non-bin layout -> <exe_dir>/lib.
+        // Non-bin layout -> <exe_dir>/lib; rollback restores prior state on later failure.
         let custom = std.path.join(dir, "custom")
-        std.sys.Fs.make_dir_all(custom)?
-        assert install_linux_bundle(src_root, custom, support, plan).is_none()
-        assert std.sys.Fs.read_text(std.path.join(std.path.join(custom, "lib"), "libavutil.so.60"))? == "avutil-v2"
+        let custom_lib = std.path.join(custom, "lib")
+        std.sys.Fs.make_dir_all(custom_lib)?
+        std.sys.Fs.write_atomic(std.path.join(custom_lib, "libavutil.so.60"), "avutil-v1")?
+        let .Ok { rollback: rb_fail } = install_linux_bundle(src_root, custom, support, plan) else {
+            assert false; return ()
+        }
+        rollback_bundle(rb_fail)
+        assert std.sys.Fs.read_text(std.path.join(custom_lib, "libavutil.so.60"))? == "avutil-v1"
+        assert !std.sys.Fs.exists(std.path.join(custom_lib, "libswscale.so.9"))?
+        let .Ok { rollback: rb2 } = install_linux_bundle(src_root, custom, support, plan) else {
+            assert false; return ()
+        }
+        commit_bundle(rb2)
+        assert std.sys.Fs.read_text(std.path.join(custom_lib, "libavutil.so.60"))? == "avutil-v2"
+
+        // Failure while installing FFmpeg-LICENSE.txt rolls back already-swapped libraries.
+        let rb_root = std.path.join(dir, "rb-root")
+        let rb_lib = std.path.join(rb_root, "lib")
+        let rb_support = std.path.join(dir, "rb-support")
+        std.sys.Fs.make_dir_all(rb_lib)?
+        std.sys.Fs.make_dir_all(std.path.join(rb_support, FFMPEG_LICENSE_NAME))?
+        std.sys.Fs.write_atomic(std.path.join(rb_lib, "libavutil.so.60"), "avutil-old")?
+        assert install_linux_bundle(src_root, rb_root, rb_support, plan) is .Failed
+        assert std.sys.Fs.read_text(std.path.join(rb_lib, "libavutil.so.60"))? == "avutil-old"
+        assert !std.sys.Fs.exists(std.path.join(rb_lib, "libswscale.so.9"))?
+        assert std.sys.Fs.list(rb_lib)?.len() == 1
 
         // Legacy archive (empty plan) is a no-op and does not create lib/.
         let legacy_dir = std.path.join(dir, "legacy")
         std.sys.Fs.make_dir_all(legacy_dir)?
-        assert install_linux_bundle(src_root, legacy_dir, support, empty_linux_bundle_plan()).is_none()
+        let .Ok { rollback: rb3 } = install_linux_bundle(src_root, legacy_dir, support, empty_linux_bundle_plan()) else {
+            assert false; return ()
+        }
+        commit_bundle(rb3)
         assert !std.sys.Fs.exists(std.path.join(legacy_dir, "lib"))?
 
         // Reject symlinked library inside extracted lib/.
@@ -346,12 +488,74 @@ test "bloodshot.cli: install_linux_bundle refreshes lib/ and FFmpeg-LICENSE.txt 
         std.sys.Fs.make_dir_all(bad_lib)?
         std.sys.Fs.symlink(std.path.join(src_lib, "libavutil.so.60"), std.path.join(bad_lib, "libavutil.so.60"))?
         let one_plan = LinuxBundlePlan { libs: ["libavutil.so.60"], has_license: false }
-        assert install_linux_bundle(bad_stage, legacy_dir, support, one_plan).is_some()
+        assert install_linux_bundle(bad_stage, legacy_dir, support, one_plan) is .Failed
 
         // Reject symlinked destination lib/ directory.
         let sym_root = std.path.join(dir, "sym-root")
         std.sys.Fs.make_dir_all(sym_root)?
         std.sys.Fs.symlink(want_lib, std.path.join(sym_root, "lib"))?
-        assert install_linux_bundle(src_root, sym_root, support, one_plan).is_some()
+        assert install_linux_bundle(src_root, sym_root, support, one_plan) is .Failed
+    }
+}
+
+test "bloodshot.cli: swap_file_with_backup rolls back replaced and added files and commits cleanly" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        std.sys.Fs.make_dir_all("target")?
+        let root = std.sys.Fs.resolve("target")?
+        let .Some(dir) = make_temp_dir(root, ".bloodshot-rollback-test") else { assert false; return () }
+        defer { remove_tree_quiet(dir) }
+
+        let dst_dir = std.path.join(dir, "lib")
+        std.sys.Fs.make_dir_all(dst_dir)?
+        let existing = std.path.join(dst_dir, "liba.so.1")
+        let added = std.path.join(dst_dir, "libb.so.1")
+        let blocked = std.path.join(dst_dir, "libc.so.1")
+        std.sys.Fs.write_atomic(existing, "a-v1")?
+        std.sys.Fs.make_dir_all(blocked)?
+
+        let .Some(stage) = make_temp_dir(dst_dir, ".bloodshot-update") else { assert false; return () }
+        let rb = empty_bundle_rollback()
+        rb.backup_dirs.push(stage.clone())
+        let sa = std.path.join(stage, "liba.so.1")
+        let sb = std.path.join(stage, "libb.so.1")
+        let sc = std.path.join(stage, "libc.so.1")
+        std.sys.Fs.write_atomic(sa, "a-v2")?
+        std.sys.Fs.write_atomic(sb, "b-v2")?
+        std.sys.Fs.write_atomic(sc, "c-v2")?
+
+        assert swap_file_with_backup(SwapSpec {
+            staged: sa, dst: existing.clone(), backup: std.path.join(stage, "liba.so.1.bak"), label: "liba",
+        }, mut rb).is_none()
+        assert swap_file_with_backup(SwapSpec {
+            staged: sb, dst: added.clone(), backup: std.path.join(stage, "libb.so.1.bak"), label: "libb",
+        }, mut rb).is_none()
+        // Directory at destination fails without touching it; missing staged file restores prior file.
+        assert swap_file_with_backup(SwapSpec {
+            staged: sc, dst: blocked.clone(), backup: std.path.join(stage, "libc.so.1.bak"), label: "libc",
+        }, mut rb).is_some()
+        assert swap_file_with_backup(SwapSpec {
+            staged: std.path.join(stage, "missing.so"), dst: existing.clone(),
+            backup: std.path.join(stage, "liba2.bak"), label: "liba",
+        }, mut rb).is_some()
+        assert std.sys.Fs.read_text(existing)? == "a-v2"
+
+        rollback_bundle(rb)
+        assert std.sys.Fs.read_text(existing)? == "a-v1"
+        assert !std.sys.Fs.exists(added)?
+        assert std.sys.Fs.lstat(blocked)?.kind == std.sys.FileKind.Dir
+        assert !std.sys.Fs.exists(stage)?
+
+        // Commit path keeps new files and removes the backup directory.
+        let .Some(stage2) = make_temp_dir(dst_dir, ".bloodshot-update") else { assert false; return () }
+        let rb2 = empty_bundle_rollback()
+        rb2.backup_dirs.push(stage2.clone())
+        let sa2 = std.path.join(stage2, "liba.so.1")
+        std.sys.Fs.write_atomic(sa2, "a-v3")?
+        assert swap_file_with_backup(SwapSpec {
+            staged: sa2, dst: existing.clone(), backup: std.path.join(stage2, "liba.so.1.bak"), label: "liba",
+        }, mut rb2).is_none()
+        commit_bundle(rb2)
+        assert std.sys.Fs.read_text(existing)? == "a-v3"
+        assert !std.sys.Fs.exists(stage2)?
     }
 }
