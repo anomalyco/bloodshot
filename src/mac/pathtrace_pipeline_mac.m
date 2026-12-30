@@ -345,10 +345,9 @@ static inline double pso_ms_since(uint64_t t0) {
     return (double)(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) * 1.0e-6;
 }
 
-static id<MTLComputePipelineState> build(id<MTLDevice> device, id<MTLFunction> fn,
-                                         id<MTLFunction> order, id<MTLFunction> sphereIsect,
-                                         NSURL *url, bool generic, uint32_t stripe,
-                                         double libMs, NSError **err) {
+static MTLComputePipelineDescriptor *trace_pipeline_desc(id<MTLFunction> fn,
+                                                         id<MTLFunction> order,
+                                                         id<MTLFunction> sphereIsect) {
     MTLComputePipelineDescriptor *p=[MTLComputePipelineDescriptor new];
     p.computeFunction=fn;
     if (order || sphereIsect) {
@@ -357,6 +356,45 @@ static id<MTLComputePipelineState> build(id<MTLDevice> device, id<MTLFunction> f
         else links.functions=order ? @[order] : @[sphereIsect];
         p.linkedFunctions=links;
     }
+    return p;
+}
+
+static MTLCompileOptions *trace_compile_options(bool generic, uint64_t *mathMode,
+                                                uint64_t *mathFP, uint64_t *optLevel) {
+    // Function constants may remove branches, never reassociate a
+    // radiance sum. Keep the same transcendental implementations.
+    MTLCompileOptions *options=[MTLCompileOptions new];
+    *mathMode=0; *mathFP=0; *optLevel=0;
+    if (@available(macOS 15.0,*)) {
+        options.mathMode=MTLMathModeSafe;
+        options.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsFast;
+        *mathMode=(uint64_t)options.mathMode;
+        *mathFP=(uint64_t)options.mathFloatingPointFunctions;
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        options.fastMathEnabled=NO;
+#pragma clang diagnostic pop
+        *mathMode=0;
+        *mathFP=1;
+    }
+    // BsControlGeneric enables all feature constants at once for parity
+    // checks; size optimization avoids megakernel inlining/unrolling blowup
+    // in MTLCompilerService while keeping specialized PSOs on default opt.
+    if (generic) {
+        if (@available(macOS 13.0,*)) {
+            options.optimizationLevel=MTLLibraryOptimizationLevelSize;
+            *optLevel=(uint64_t)options.optimizationLevel;
+        }
+    }
+    return options;
+}
+
+static id<MTLComputePipelineState> build(id<MTLDevice> device, id<MTLFunction> fn,
+                                         id<MTLFunction> order, id<MTLFunction> sphereIsect,
+                                         NSURL *url, bool generic, uint32_t stripe,
+                                         double libMs, NSError **err) {
+    MTLComputePipelineDescriptor *p=trace_pipeline_desc(fn,order,sphereIsect);
     char lockName[32];
     if (generic) snprintf(lockName, sizeof(lockName), ".trace-generic.lock");
     else snprintf(lockName, sizeof(lockName), ".trace-compile-%x.lock", stripe & 15u);
@@ -423,48 +461,22 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
     }
     NSError *failure=nil;
     BsPipeLibEntry *slot=&g_pipe.libs[motion][tier];
-    double libMs=0.0;
-    if (!slot->lib || slot->dev!=device) {
-        const bool logInfo = getenv("BLOODSHOT_GPU_INFO") != NULL;
-        const uint64_t tLib = logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
+    if (slot->dev!=device) *slot=(BsPipeLibEntry){ .dev=device };
+    const bool logInfo = getenv("BLOODSHOT_GPU_INFO") != NULL;
+    // BsControlLinear only switches output readback; BsControlGeneric and BsControlWhite
+    // (and every derived constant, tier, lane count, and linked function) are encoded in key.
+    const unsigned cachedControl = BsControlLinear | BsControlGeneric | BsControlWhite;
+    const bool canCache = (frame->control & ~cachedControl) == 0 && !bs_cache_disabled();
+    NSString *source=nil;
+    MTLCompileOptions *options=nil;
+    uint64_t mathMode=0, mathFP=0, optLevel=0;
+    const bool needDigest = canCache && slot->digest.hi==0 && slot->digest.lo==0;
+    if (!slot->lib && (needDigest || !canCache)) {
         NSString *body=surfaceOnly ? bs_trace_surface_msl(motion) : bs_trace_ray_msl(motion);
-        NSString *source=[@"#define SPECIALIZE 1\n" stringByAppendingString:body];
-        // Function constants may remove branches, never reassociate a
-        // radiance sum. Keep the same transcendental implementations.
-        MTLCompileOptions *options=[MTLCompileOptions new];
-        uint64_t mathMode=0, mathFP=0, optLevel=0;
-        if (@available(macOS 15.0,*)) {
-            options.mathMode=MTLMathModeSafe;
-            options.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsFast;
-            mathMode=(uint64_t)options.mathMode;
-            mathFP=(uint64_t)options.mathFloatingPointFunctions;
-        } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            options.fastMathEnabled=NO;
-#pragma clang diagnostic pop
-            mathMode=0;
-            mathFP=1;
-        }
-        // BsControlGeneric enables all feature constants at once for parity
-        // checks; size optimization avoids megakernel inlining/unrolling blowup
-        // in MTLCompilerService while keeping specialized PSOs on default opt.
-        if (generic) {
-            if (@available(macOS 13.0,*)) {
-                options.optimizationLevel=MTLLibraryOptimizationLevelSize;
-                optLevel=(uint64_t)options.optimizationLevel;
-            }
-        }
-        id<MTLLibrary> lib=[device newLibraryWithSource:source options:options error:&failure];
-        if (!lib) {
-            bs_err_set_ns(err,cap,"compiling the specialized ray library",failure);
-            return nil;
-        }
-        if (logInfo) libMs=pso_ms_since(tLib);
-        *slot=(BsPipeLibEntry){
-            .dev=device, .lib=lib,
-            .digest=source_digest(device,motion,surfaceOnly,mathMode,mathFP,optLevel,source),
-        };
+        source=[@"#define SPECIALIZE 1\n" stringByAppendingString:body];
+        options=trace_compile_options(generic,&mathMode,&mathFP,&optLevel);
+        if (needDigest)
+            slot->digest=source_digest(device,motion,surfaceOnly,mathMode,mathFP,optLevel,source);
     }
     MTLFunctionConstantValues *values=[MTLFunctionConstantValues new];
     for (unsigned i=0;i<Fields;++i) {
@@ -481,17 +493,61 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
     [values setConstantValue:&hasSpheres type:MTLDataTypeBool atIndex:FcSpheres];
     [values setConstantValue:&flatLoop type:MTLDataTypeBool atIndex:FcFlatLoop];
     [values setConstantValue:&planarLights type:MTLDataTypeBool atIndex:FcPlanarLights];
-    id<MTLLibrary> lib=slot->lib;
-    id<MTLFunction> fn=[lib newFunctionWithName:@"trace_paths" constantValues:values error:&failure];
-    // BsControlLinear only switches output readback; BsControlGeneric and BsControlWhite
-    // (and every derived constant, tier, lane count, and linked function) are encoded in key.
-    const unsigned cachedControl = BsControlLinear | BsControlGeneric | BsControlWhite;
-    NSURL *url=(frame->control & ~cachedControl) ? nil : archive_path(slot->digest,key);
-    id<MTLFunction> order=needOrder ? [lib newFunctionWithName:@"first_face"] : nil;
-    id<MTLFunction> sphereFn=hasSpheres ? [lib newFunctionWithName:@"isect_sphere"] : nil;
-    uint32_t stripe=(uint32_t)((key.features ^ (key.features >> 32) ^ key.flags ^ (key.flags >> 32)) & 15u);
-    id<MTLComputePipelineState> pso=fn && (!needOrder || order) &&
-        (!hasSpheres || sphereFn) ? build(device,fn,order,sphereFn,url,generic,stripe,libMs,&failure) : nil;
+    NSURL *url=canCache ? archive_path(slot->digest,key) : nil;
+    double libMs=0.0;
+    id<MTLFunction> order=nil, sphereFn=nil;
+    id<MTLComputePipelineState> pso=nil;
+    // Warm fast path: open the embedded AIR library directly from the binary archive
+    // to skip newLibraryWithSource:. Keep slot->lib nil because a per-specialization
+    // archive only embeds the functions referenced by that key.
+    if (!slot->lib && url) {
+        id<MTLLibrary> wlib=bs_metal_archive_open_library(device,url,&libMs);
+        if (wlib) {
+            NSError *ignored=nil;
+            id<MTLFunction> wfn=[wlib newFunctionWithName:@"trace_paths" constantValues:values error:&ignored];
+            id<MTLFunction> worder=needOrder ? [wlib newFunctionWithName:@"first_face"] : nil;
+            id<MTLFunction> wsphere=hasSpheres ? [wlib newFunctionWithName:@"isect_sphere"] : nil;
+            if (wfn && (!needOrder || worder) && (!hasSpheres || wsphere)) {
+                MTLComputePipelineDescriptor *p=trace_pipeline_desc(wfn,worder,wsphere);
+                const uint64_t tPso=logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
+                id<MTLComputePipelineState> hit=nil;
+                if (bs_metal_archive_try_load(device,@[p],url,MTLPipelineOptionNone,&hit,NULL) &&
+                    (!worder || [hit functionHandleWithFunction:worder]) &&
+                    (!wsphere || [hit functionHandleWithFunction:wsphere])) {
+                    pso=hit; order=worder; sphereFn=wsphere;
+                    if (logInfo)
+                        fprintf(stderr,"trace: pso generic=%d hit=warm lib_ms=%.1f pso_ms=%.1f\n",
+                                generic ? 1 : 0,libMs,pso_ms_since(tPso));
+                }
+            }
+        }
+    }
+    if (!pso) {
+        if (!slot->lib) {
+            const uint64_t tLib = logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
+            if (!source) {
+                NSString *body=surfaceOnly ? bs_trace_surface_msl(motion) : bs_trace_ray_msl(motion);
+                source=[@"#define SPECIALIZE 1\n" stringByAppendingString:body];
+                options=trace_compile_options(generic,&mathMode,&mathFP,&optLevel);
+            }
+            id<MTLLibrary> lib=[device newLibraryWithSource:source options:options error:&failure];
+            if (!lib) {
+                bs_err_set_ns(err,cap,"compiling the specialized ray library",failure);
+                return nil;
+            }
+            if (logInfo) libMs=pso_ms_since(tLib);
+            slot->lib=lib;
+            if (slot->digest.hi==0 && slot->digest.lo==0)
+                slot->digest=source_digest(device,motion,surfaceOnly,mathMode,mathFP,optLevel,source);
+        }
+        id<MTLLibrary> lib=slot->lib;
+        id<MTLFunction> fn=[lib newFunctionWithName:@"trace_paths" constantValues:values error:&failure];
+        order=needOrder ? [lib newFunctionWithName:@"first_face"] : nil;
+        sphereFn=hasSpheres ? [lib newFunctionWithName:@"isect_sphere"] : nil;
+        uint32_t stripe=(uint32_t)((key.features ^ (key.features >> 32) ^ key.flags ^ (key.flags >> 32)) & 15u);
+        pso=fn && (!needOrder || order) &&
+            (!hasSpheres || sphereFn) ? build(device,fn,order,sphereFn,url,generic,stripe,libMs,&failure) : nil;
+    }
     if (!pso) {
         bs_err_set_ns(err,cap,"specializing Scene3D trace_paths",failure);
         return nil;
