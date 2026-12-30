@@ -14,7 +14,8 @@
             st.bDiff=float4(winsorize(cam) ? brightest.diffuse : float3(0),needFilter ? distances : 0.f);
             st.bGloss=float4(winsorize(cam) ? brightest.glossy : float3(0),second);
             st.rDiff=float4(winsorize(cam) ? runner.diffuse : float3(0),third);
-            st.rGloss=float4(winsorize(cam) ? runner.glossy : float3(0),0.f);
+            st.rGloss=float4(winsorize(cam) ? runner.glossy : float3(0),
+                            (has_panes && has_volumetrics && needGeo) ? paneDepth : 60000.f);
             uint fl=(paneImages & 0xffffu) | (mixed ? 0x10000u : 0u) |
                     (brightestInAux ? 0x20000u : 0u) | (runnerInAux ? 0x40000u : 0u);
             uint2 lbl=first==~0u ? uint2(~0u) : objects[first].label.xy;
@@ -118,6 +119,7 @@
                 covered+=simd_shuffle_xor(covered,xorLane);
                 shell=max(shell,simd_shuffle_xor(shell,xorLane));
                 paneImages+=simd_shuffle_xor(paneImages,xorLane);
+                if (has_panes && has_volumetrics) paneDepth=min(paneDepth,simd_shuffle_xor(paneDepth,xorLane));
                 fresnel+=simd_shuffle_xor(fresnel,xorLane);
                 distanceSum+=simd_shuffle_xor(distanceSum,xorLane);
                 distances+=simd_shuffle_xor(distances,xorLane);
@@ -157,7 +159,7 @@
         next.bDiff=float4(brightest.diffuse,distances);
         next.bGloss=float4(brightest.glossy,second);
         next.rDiff=float4(runner.diffuse,third);
-        next.rGloss=float4(runner.glossy,directStar);
+        next.rGloss=float4(runner.glossy,(has_panes && has_volumetrics && !orbit) ? paneDepth : directStar);
         next.meta=uint4(first,paneImages | (uint(mixed)<<16u) |
                         (uint(triplets)<<17u) | (uint(multiple)<<18u),other,outside);
         prefix[pixel]=next;
@@ -186,7 +188,10 @@
     bool mirrorSky=paneImages>0 && !mixed && first==~0u;
     if (mirrorSky) {
         base=float4(1,1,1,-.5f);
-        normal=float4(0,0,0,60000.f);
+        // When every sample reflected off a pane, keep the nearest reflected hit
+        // depth for Air3D (pass_panes stays at surfDepth == 0); sky misses stay 60000.
+        float z=(has_panes && has_volumetrics && paneImages==count && paneDepth<60000.f) ? paneDepth : 60000.f;
+        normal=float4(0,0,0,z);
     }
     bool rim=studio_mis && spatial_filter(cam) && lens_edge(window,covered,count,paneImages);
     if (rim) {

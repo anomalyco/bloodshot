@@ -95,7 +95,8 @@ kernel void adapt_step(texture2d<half, access::write> dst [[texture(0)]],
     bool mirrorSky = paneImages > 0u && !mixed && first == ~0u;
     if (mirrorSky) {
         base = float4(1, 1, 1, -.5f);
-        normal = float4(0, 0, 0, 60000.f);
+        float z = (paneImages == count && st.rGloss.w > 0.f && st.rGloss.w < 60000.f) ? st.rGloss.w : 60000.f;
+        normal = float4(0, 0, 0, z);
     }
     float3 tint = clamp(base.rgb, .015f, 65000.f);
     float expv = ap.exposure;

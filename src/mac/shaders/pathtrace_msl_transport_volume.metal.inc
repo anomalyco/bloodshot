@@ -219,7 +219,7 @@ inline bool glass_nee_may_hit(device const MapBank &bank, device const Object *o
 #if BS_SURFACE_ONLY
 struct FlatAcc {
     float4 a, b, normal, base;
-    float worst, second, third;
+    float worst, second, third, paneDepth;
     Light brightest, runner;
     uint first, paneImages;
     bool mixed;
@@ -230,9 +230,10 @@ inline void flat_deposit(constant Camera &cam, Light value, thread const Guide &
     value.glossy=finite3(value.glossy);
     bool needAov=write_aov;
     bool needGeo=has_photons || has_volumetrics || write_aov;
+    bool isPane=(has_panes || has_glass || has_alpha) && g.instance==pane_image;
     if (needAov || needGeo) {
         uint id=g.instance;
-        if ((has_panes || has_glass || has_alpha) && id==pane_image) ++acc.paneImages;
+        if (isPane) ++acc.paneImages;
         else {
             if (s==acc.paneImages) acc.first=id;
             acc.mixed=acc.mixed || id!=acc.first;
@@ -240,7 +241,10 @@ inline void flat_deposit(constant Camera &cam, Light value, thread const Guide &
     }
     if (needGeo) {
         float gd=finite1(g.depth) ? g.depth : 60000.f;
-        acc.normal+=float4(finite3(g.normal),clamp(gd*eyeCos,0.f,65000.f));
+        float vz=clamp(gd*eyeCos,0.f,65000.f);
+        if (has_panes && has_volumetrics && isPane) {
+            if (gd<60000.f) acc.paneDepth=min(acc.paneDepth,vz);
+        } else acc.normal+=float4(finite3(g.normal),vz);
     }
     if (needAov) {
         float gr=finite1(g.rough) ? g.rough : -1.f;
