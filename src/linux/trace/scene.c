@@ -527,6 +527,26 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     free(ids);
     if (!ok) goto oom;
   }
+  if (w->mists>4u) {
+    bool finite_mists=true;
+    for (uint32_t j=0;j<w->mists;j++) {
+      const Object *o=w->objects+w->lights[count-1u-j];
+      V r=vabs(o->open.b.x)+vabs(o->open.b.y)+vabs(o->open.b.z);
+      V lo_c=o->open.o,hi_c=o->open.o;
+      if (o->moves) {
+        V rc=vabs(o->close.b.x)+vabs(o->close.b.y)+vabs(o->close.b.z);
+        r=vmax(r,rc);
+        lo_c=vmin(lo_c,o->close.o);
+        hi_c=vmax(hi_c,o->close.o);
+      }
+      V a=lo_c-r,b=hi_c+r;
+      V pad=vmax(rgb(1.e-5f),(vmax(vabs(a),vabs(b))+r)*1.e-4f);
+      a-=pad; b+=pad;
+      if (!finite3(a) || !finite3(b)) { finite_mists=false; break; }
+      boxes[j]=(Box){a,b};
+    }
+    if (finite_mists && !pt_build(&w->mist_tree,boxes,w->mists)) goto oom;
+  }
   free(boxes);
   if (total>0 && !w->stellar && w->light_count>1) {
     unsigned sun=w->light_count,n_sun=0;
@@ -590,6 +610,7 @@ void pt_release(World *w) {
     }
   }
   pt_free_tree(&w->tree);
+  pt_free_tree(&w->mist_tree);
   free(w->null_vols);
   free(w->light_tree);
   free(w->cache);

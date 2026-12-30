@@ -502,9 +502,74 @@ static float mist_column(const Object *o,Ray r,float end,float time,float phase,
     sum+=filament(h+d*lerp(a,b,(j+phase)/24),m->cone.x,seed);
   return span*lerp(mass,sum/24,m->cone.y);
 }
+enum { MistHitCap=256u, MistStackCap=TreeDepth+4 };
+static inline bool mist_box_hit(const Node *nd,Ray r,V inv_d,float end) {
+  float t0=0.f,t1=end;
+  for (int k=0;k<3;k++) {
+    float d=r.d[k];
+    if (d==0.f) {
+      if (r.o[k]<nd->x[k] || r.o[k]>nd->y[k]) return false;
+      continue;
+    }
+    float id=inv_d[k];
+    if (!isfinite(id)) continue;
+    float a=(nd->x[k]-r.o[k])*id,b=(nd->y[k]-r.o[k])*id;
+    float mn=a<b ? a : b,mx=a>b ? a : b;
+    if (mn>t0) t0=mn;
+    if (mx<t1) t1=mx;
+  }
+  return !(t1<0.f || t0>t1*1.000001f);
+}
+// Collect candidate mist indices in ascending original order so floating-point
+// accumulation and per-puff phase offsets stay bit-identical to a linear scan.
+// Returns UINT32_MAX when the caller should fall back to scanning 0..w->mists.
+static uint32_t mist_collect(const World *w,Ray r,float end,float time,uint32_t hits[MistHitCap]) {
+  if (!w->mist_tree.nodes || !(time>=0.f && time<=1.f) || !finite3(r.o) || !finite3(r.d) || isnan(end))
+    return UINT32_MAX;
+  if (end<=0.f) return 0u;
+  V inv_d=v3(r.d.x!=0.f ? 1.f/r.d.x : 0.f,
+             r.d.y!=0.f ? 1.f/r.d.y : 0.f,
+             r.d.z!=0.f ? 1.f/r.d.z : 0.f);
+  const Node *nodes=w->mist_tree.nodes;
+  if (!mist_box_hit(&nodes[0],r,inv_d,end)) return 0u;
+  const uint32_t *order=w->mist_tree.order;
+  uint32_t stack[MistStackCap];
+  unsigned sp=0,nhits=0;
+  stack[sp++]=0u;
+  while (sp) {
+    const Node *nd=&nodes[stack[--sp]];
+    if (nd->count) {
+      if (nd->count>MistHitCap-nhits) return UINT32_MAX;
+      for (uint32_t i=0;i<nd->count;i++) hits[nhits++]=order[nd->start+i];
+      continue;
+    }
+    uint32_t left=nd->start,right=left+1u;
+    if (mist_box_hit(&nodes[left],r,inv_d,end)) {
+      if (sp>=MistStackCap) return UINT32_MAX;
+      stack[sp++]=left;
+    }
+    if (mist_box_hit(&nodes[right],r,inv_d,end)) {
+      if (sp>=MistStackCap) return UINT32_MAX;
+      stack[sp++]=right;
+    }
+  }
+  for (unsigned i=1;i<nhits;i++) {
+    uint32_t key=hits[i];
+    unsigned j=i;
+    while (j>0 && hits[j-1]>key) { hits[j]=hits[j-1]; j--; }
+    hits[j]=key;
+  }
+  return nhits;
+}
 V pt_mist_trans(const World *w,Ray r,float end,float time,float phase) {
+  uint32_t hits[MistHitCap];
+  uint32_t nhits=mist_collect(w,r,end,time,hits);
+  if (nhits==0u) return rgb(1.f);
+  bool all=nhits==UINT32_MAX;
+  unsigned count=all ? w->mists : nhits;
   V tau=rgb(0);
-  for (unsigned j=0;j<w->mists;j++) {
+  for (unsigned k=0;k<count;k++) {
+    unsigned j=all ? k : hits[k];
     const Object *o=w->objects+w->lights[w->count-1-j];
     float u=phase+.618034f*j;
     tau+=o->m.medium.xyz*mist_column(o,r,end,time,u-floorf(u),NULL);
@@ -513,10 +578,16 @@ V pt_mist_trans(const World *w,Ray r,float end,float time,float phase) {
 }
 void pt_mist(const World *w,Ray r,float end,float time,Net n,unsigned turn,
              float fog_dist,float fog_op,V *weight,V *sum) {
+  uint32_t hits[MistHitCap];
+  uint32_t nhits=mist_collect(w,r,end,time,hits);
+  if (nhits==0u) { *sum+=rgb(0.f); return; }
+  bool all=nhits==UINT32_MAX;
+  unsigned count=all ? w->mists : nhits;
   V tau=rgb(0),source=rgb(0);
   n.seed+=0x391b31u+7177u*turn;
   float phase=draw(n,0);
-  for (unsigned j=0;j<w->mists;j++) {
+  for (unsigned k=0;k<count;k++) {
+    unsigned j=all ? k : hits[k];
     const Object *o=w->objects+w->lights[w->count-1-j];
     float u=phase+.618034f*j,t_mid=0.f;
     V optical=o->m.medium.xyz*mist_column(o,r,end,time,u-floorf(u),&t_mid);
