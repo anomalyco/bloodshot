@@ -371,13 +371,13 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
   for (unsigned k=0;k<32;k++) {
     Hit h=pt_hit(w,(Ray){p,d},time,(star || ignore || clear_shadow || w->med_tlas_nulls) ? NearestShadow : Shadow,start,end);
     if (!found(h))
-      return star ? rgb(0) : (has_med ? tau*pt_medium_last_stretch(w,&media,p,d,seg_start,end,time,k,seed) : tau);
+      return star ? rgb(0) : ((has_med || media.n>0) ? tau*pt_medium_last_stretch(w,&media,p,d,seg_start,end,time,k,seed) : tau);
     if (w->med_tlas_nulls && !pt_is_sphere_hit(w,h.id) && w->objects[h.id].null_med)
       pt_null_medium_shadow_solid(w,p,d,start,end,time,ignore,&h);
     const Object *o=w->objects+h.id;
     if (star && o==star && !pt_is_sphere_hit(w,h.id)) {
       if (hit_t) *hit_t=h.t;
-      return has_med ? tau*pt_medium_last_stretch(w,&media,p,d,seg_start,h.t,time,k,seed) : tau;
+      return (has_med || media.n>0) ? tau*pt_medium_last_stretch(w,&media,p,d,seg_start,h.t,time,k,seed) : tau;
     }
     const Material *m=&o->m;
     if (ignore && !m->finish.w && (((unsigned)m->origin.w>>1)&255u)==ignore) {
@@ -474,7 +474,7 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
     } else return rgb(0);
     start=h.t+hi(0x1p-19f,h.t*0x1p-18f);
     if (start>=end)
-      return star ? rgb(0) : (has_med ? tau*pt_medium_last_stretch(w,&media,p,d,seg_start,end,time,k,seed) : tau);
+      return star ? rgb(0) : ((has_med || media.n>0) ? tau*pt_medium_last_stretch(w,&media,p,d,seg_start,end,time,k,seed) : tau);
   }
   return rgb(0);
 }

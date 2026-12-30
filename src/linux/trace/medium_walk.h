@@ -337,7 +337,7 @@ V pt_medium_last_stretch(const World *w, const PtMediumStack *media, V p, V d,
                          float t0, float t1, float time, uint32_t step, uint32_t seed) {
   const int32_t top = pt_medium_top(media);
   if (top >= 0) {
-    if (t1 < 0.9e5f && pt_medium_of_obj(w, &w->objects[top]))
+    if (t1 < 0.9e5f)
       return pt_shadow_segment_tau(w, &w->objects[top], p, d, t0, t1, time, step, seed);
   } else if (w->med_analytic) {
     return pt_analytic_null_tau(w, p, d, t0, t1, time, step, seed);

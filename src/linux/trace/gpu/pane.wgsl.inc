@@ -32,6 +32,17 @@ struct VisHit { tau:vec3f, skipped:bool, t:f32 }
 fn visibilityFrom(r:Ray,dist:f32,time:f32,first:f32,skip:u32)->vec3f {
     return visibilitySkipped(r,dist,time,first,skip,none).tau;
 }
+fn lastStretch(media:ptr<function,MediumStack>,t0:f32,t1:f32)->vec3f {
+    if(hasGlass && t1<0.9e5) {
+        let top=mediumTop(media);
+        if(top!=none) {
+            let seg=max(0.,t1-t0);
+            let sa=objects[top].medium.xyz;
+            if(seg>0. && peak(sa)>0.) {return exp(-sa*seg);}
+        }
+    }
+    return vec3f(1.);
+}
 // skipped is true when the ray stepped through an ignored shadow_group caster.
 fn visibilitySkipped(r:Ray,dist:f32,time:f32,first:f32,skip:u32,star:u32)->VisHit {
     let toStar=hasStar && star!=none;
@@ -45,9 +56,9 @@ fn visibilitySkipped(r:Ray,dist:f32,time:f32,first:f32,skip:u32,star:u32)->VisHi
         let h=traverse(r,time,mask,start,end);
         if(h.id==none) {
             if(toStar) {return VisHit();}
-            return VisHit(trans,skipped,end);
+            return VisHit(trans*lastStretch(&media,segStart,end),skipped,end);
         }
-        if(toStar && h.id==star) {return VisHit(trans,skipped,h.t);}
+        if(toStar && h.id==star) {return VisHit(trans*lastStretch(&media,segStart,h.t),skipped,h.t);}
         let m=objects[h.id];
         if(skip!=0u && m.finish.w==0. && ((u32(m.offset.w)>>1u)&255u)==skip) {
             // Step through this source's own casing only.
@@ -129,7 +140,7 @@ fn visibilitySkipped(r:Ray,dist:f32,time:f32,first:f32,skip:u32,star:u32)->VisHi
         start=h.t+max(1./524288.,h.t/262144.);
         if(start>=end) {
             if(toStar) {return VisHit();}
-            return VisHit(trans,skipped,end);
+            return VisHit(trans*lastStretch(&media,segStart,end),skipped,end);
         }
     }
     return VisHit();
