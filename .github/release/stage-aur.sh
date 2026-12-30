@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 # stage-aur.sh <version> <out-dir>: renders bloodshot-bin's PKGBUILD and
-# .SRCINFO from the published stable manifest, bundling FFmpeg 8 shared
-# libraries so the package starts on systems with newer FFmpeg majors.
+# .SRCINFO from the published stable manifest, installing the release tarball's
+# bundled FFmpeg 8 shared libraries via DT_RUNPATH (no LD_LIBRARY_PATH wrapper).
+# shellcheck source=.github/release/lib.sh
 . "$(dirname "$0")/lib.sh"
 
 version=${1:?Usage: $0 <version> <out-dir>}
 out=${2:?Usage: $0 <version> <out-dir>}
 release=${RELEASE:-https://anoma.ly/release}
-ffurl="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-lgpl-shared-8.1.tar.xz"
-ffsha="179ac9ed630bb93420b17fd21a4c790cf32e10e6a171ea40decff096d103f727"
 temporary=$(mktemp -d)
 trap 'rm -rf "$temporary"' EXIT
 manifest="$temporary/manifest.json"
@@ -33,35 +32,21 @@ provides=('bloodshot')
 conflicts=('bloodshot')
 depends=('cairo' 'fontconfig' 'freetype2' 'fribidi' 'glu' 'harfbuzz' 'libexif' 'libgcc' 'libpng' 'libxcb' 'libxkbcommon' 'wayland' 'zlib')
 options=('!debug' '!strip')
-source_x86_64=(
-  "bloodshot-$version-linux-x64.tar.gz::$url"
-  "ffmpeg-8.1.3-linux64-lgpl-shared-8.1.tar.xz::$ffurl"
-)
-sha256sums_x86_64=('$sha' '$ffsha')
+source_x86_64=("bloodshot-$version-linux-x64.tar.gz::$url")
+sha256sums_x86_64=('$sha')
 
 package() {
   install -Dm755 "\$srcdir/bloodshot" "\$pkgdir/usr/lib/bloodshot/bloodshot"
-  install -d "\$pkgdir/usr/lib/bloodshot"
-  for lib in libswscale.so.9 libavformat.so.62 libavcodec.so.62 libavutil.so.60 libswresample.so.6; do
-    cp -a "\$srcdir/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-lgpl-shared-8.1/lib/\$lib"* "\$pkgdir/usr/lib/bloodshot/"
+  for lib in libavcodec.so.62 libavformat.so.62 libavutil.so.60 libswresample.so.6 libswscale.so.9; do
+    install -Dm755 "\$srcdir/lib/\$lib" "\$pkgdir/usr/lib/bloodshot/lib/\$lib"
   done
-  chmod 755 "\$pkgdir"/usr/lib/bloodshot/lib*.so*
   install -d "\$pkgdir/usr/bin"
-  cat > "\$pkgdir/usr/bin/bloodshot" <<'WRAP'
-#!/bin/sh
-export LD_LIBRARY_PATH=/usr/lib/bloodshot\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}
-exec /usr/lib/bloodshot/bloodshot "\$@"
-WRAP
-  chmod 755 "\$pkgdir/usr/bin/bloodshot"
-  if [ -f "\$srcdir/LICENSE" ]; then
-    install -Dm644 "\$srcdir/LICENSE" "\$pkgdir/usr/share/licenses/\$pkgname/LICENSE"
-  fi
-  if [ -f "\$srcdir/THIRD-PARTY-NOTICES.md" ]; then
-    install -Dm644 "\$srcdir/THIRD-PARTY-NOTICES.md" "\$pkgdir/usr/share/licenses/\$pkgname/THIRD-PARTY-NOTICES.md"
-  fi
-  if [ -f "\$srcdir/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-lgpl-shared-8.1/LICENSE.txt" ]; then
-    install -Dm644 "\$srcdir/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-lgpl-shared-8.1/LICENSE.txt" "\$pkgdir/usr/share/licenses/\$pkgname/FFmpeg-LICENSE.txt"
-  fi
+  ln -s /usr/lib/bloodshot/bloodshot "\$pkgdir/usr/bin/bloodshot"
+  for doc in LICENSE THIRD-PARTY-NOTICES.md FFmpeg-LICENSE.txt; do
+    if [ -f "\$srcdir/\$doc" ]; then
+      install -Dm644 "\$srcdir/\$doc" "\$pkgdir/usr/share/licenses/\$pkgname/\$doc"
+    fi
+  done
 }
 EOF
 (cd "$out" && makepkg --printsrcinfo > .SRCINFO)

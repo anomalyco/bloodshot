@@ -2,12 +2,11 @@
 # push-aur.sh <dir> | check: pushes the staged bloodshot-bin package
 # (PKGBUILD and .SRCINFO staged in a job without secrets) to the AUR with
 # AUR_SSH_KEY, or with check confirms the AUR accepts the key.
+# shellcheck source=.github/release/lib.sh
 . "$(dirname "$0")/lib.sh"
 
 package=bloodshot-bin
 files=(PKGBUILD .SRCINFO)
-ffurl="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-lgpl-shared-8.1.tar.xz"
-ffsha="179ac9ed630bb93420b17fd21a4c790cf32e10e6a171ea40decff096d103f727"
 : "${AUR_SSH_KEY:?Set AUR_SSH_KEY to the AUR SSH private key}"
 temporary=$(mktemp -d)
 trap 'rm -rf "$temporary"' EXIT
@@ -25,19 +24,15 @@ for file in "${files[@]}"; do [ -f "$dir/$file" ] || die "The staged package lac
 version=$(sed -n 's/^pkgver=//p' "$dir/PKGBUILD")
 paste <(sed -n 's/^\tsource_[a-z0-9_]* = [^:]*::\(.*\)$/\1/p' "$dir/.SRCINFO") \
   <(sed -n 's/^\tsha256sums_[a-z0-9_]* = //p' "$dir/.SRCINFO") > "$temporary/sources"
-[ "$(wc -l < "$temporary/sources")" -eq 2 ] || die "Expected two architecture sources in .SRCINFO."
+[ "$(wc -l < "$temporary/sources")" -eq 1 ] || die "Expected one architecture source in .SRCINFO."
 checked=0
 while IFS=$'\t' read -r url sum; do
-  if [ "$url" = "$ffurl" ]; then
-    [ "$sum" = "$ffsha" ] || die "Unexpected FFmpeg source checksum."
-  else
-    [[ "$url" =~ ^https://anoma\.ly/release/bloodshot/files/[0-9a-f]{64}/bloodshot-[0-9]+\.[0-9]+\.[0-9]+-linux-x64\.tar\.gz$ ]] ||
-      die "Unexpected source $url."
-    [ "$(curl -fsSL --retry 3 "$url" | sha256 - | cut -c1-64)" = "$sum" ] || die "$url does not serve $sum."
-  fi
+  [[ "$url" =~ ^https://anoma\.ly/release/bloodshot/files/[0-9a-f]{64}/bloodshot-[0-9]+\.[0-9]+\.[0-9]+-linux-x64\.tar\.gz$ ]] ||
+    die "Unexpected source $url."
+  [ "$(curl -fsSL --retry 3 "$url" | sha256 - | cut -c1-64)" = "$sum" ] || die "$url does not serve $sum."
   checked=$((checked + 1))
 done < "$temporary/sources"
-[ "$checked" -eq 2 ] || die "Expected two architecture sources."
+[ "$checked" -eq 1 ] || die "Expected one architecture source."
 git clone -q "ssh://aur@aur.archlinux.org/$package.git" "$temporary/aur"
 for file in "${files[@]}"; do cp "$dir/$file" "$temporary/aur/$file"; done
 cd "$temporary/aur"

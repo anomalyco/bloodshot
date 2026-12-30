@@ -24,6 +24,7 @@ install_dir=${BLOODSHOT_INSTALL_DIR:-"$HOME/.local/bin"}
 data_home=${XDG_DATA_HOME:-$HOME/.local/share}
 support_dir=$data_home/bloodshot
 receipt=$support_dir/install.json
+linux_libs='libavcodec.so.62 libavformat.so.62 libavutil.so.60 libswresample.so.6 libswscale.so.9'
 
 fail() {
   echo "$1" >&2
@@ -149,6 +150,28 @@ safe_user_directory() {
   check_user_directory "$path" "$hint"
 }
 
+# Place bundled Linux shared libraries in ../lib/bloodshot when installing into
+# a bin/ directory whose parent is owned by the current user (keeping
+# ~/.local/bin clean), otherwise in <install_root>/lib. Both match the binary's
+# DT_RUNPATH ($ORIGIN/lib:$ORIGIN/../lib/bloodshot).
+resolve_lib_dir() {
+  root_dir=$1
+  case "$root_dir" in
+    */bin)
+      parent_dir=${root_dir%/bin}
+      if [ -n "$parent_dir" ] && [ -d "$parent_dir" ] && [ ! -L "$parent_dir" ]; then
+        parent_uid=$(stat_field %u %u "$parent_dir" 2>/dev/null || true)
+        cur_uid=$(id -u 2>/dev/null || true)
+        if [ -n "$parent_uid" ] && [ "$parent_uid" = "$cur_uid" ]; then
+          printf '%s/lib/bloodshot\n' "$parent_dir"
+          return 0
+        fi
+      fi
+      ;;
+  esac
+  printf '%s/lib\n' "$root_dir"
+}
+
 if [ "$(id -u)" -eq 0 ]; then
   fail "Install Bloodshot as your user, not root."
 fi
@@ -159,9 +182,18 @@ case "${1:-install}" in
     if [ -f "$receipt" ]; then
       root=$(jq -r '.root // empty' "$receipt" 2>/dev/null || true)
       if [ -n "$root" ] && [ "$root" = "$(CDPATH='' cd -- "$install_dir" 2>/dev/null && pwd -P)" ]; then
-        rm -f "$install_dir/bloodshot"
+        rm -f "$root/bloodshot"
+        if [ "$(uname -s)" = Linux ]; then
+          lib_dir=$(resolve_lib_dir "$root")
+          if [ -d "$lib_dir" ] && [ ! -L "$lib_dir" ]; then
+            for lib in $linux_libs; do
+              rm -f "$lib_dir/$lib"
+            done
+            rmdir "$lib_dir" 2>/dev/null || true
+          fi
+        fi
       fi
-      rm -f "$receipt"
+      rm -f "$support_dir/FFmpeg-LICENSE.txt" "$receipt"
       rmdir "$support_dir" 2>/dev/null || true
       echo "Removed Bloodshot."
     else
@@ -198,6 +230,7 @@ temporary=$(mktemp -d)
 cleanup() {
   rm -rf "$temporary"
   if [ -n "${install_stage:-}" ]; then rm -rf "$install_stage"; fi
+  if [ -n "${lib_stage:-}" ]; then rm -rf "$lib_stage"; fi
 }
 trap cleanup EXIT HUP INT TERM
 
@@ -242,8 +275,25 @@ if [ "$os" = linux ]; then
 fi
 
 mkdir -p "$temporary/extract"
-tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$temporary/extract" -- bloodshot \
-  || fail "Could not extract Bloodshot $version."
+if [ "$os" = linux ]; then
+  set -- bloodshot FFmpeg-LICENSE.txt
+  for lib in $linux_libs; do
+    set -- "$@" "lib/$lib"
+  done
+  tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$temporary/extract" -- "$@" \
+    || fail "Could not extract Bloodshot $version."
+  [ -d "$temporary/extract/lib" ] && [ ! -L "$temporary/extract/lib" ] \
+    || fail "Extracted lib is not a regular directory."
+  for lib in $linux_libs; do
+    [ -f "$temporary/extract/lib/$lib" ] && [ ! -L "$temporary/extract/lib/$lib" ] \
+      || fail "Extracted lib/$lib is not a regular file."
+  done
+  [ -f "$temporary/extract/FFmpeg-LICENSE.txt" ] && [ ! -L "$temporary/extract/FFmpeg-LICENSE.txt" ] \
+    || fail "Extracted FFmpeg-LICENSE.txt is not a regular file."
+else
+  tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$temporary/extract" -- bloodshot \
+    || fail "Could not extract Bloodshot $version."
+fi
 staged="$temporary/extract/bloodshot"
 [ -f "$staged" ] && [ ! -L "$staged" ] || fail "Extracted bloodshot is not a regular file."
 if [ "$os" = macos ]; then
@@ -253,6 +303,25 @@ fi
 
 safe_user_directory "$install_dir" "BLOODSHOT_INSTALL_DIR"
 install_root=$(CDPATH='' cd -- "$install_dir" && pwd -P)
+if [ "$os" = linux ]; then
+  lib_dir=$(resolve_lib_dir "$install_root")
+  case "$lib_dir" in
+    */lib/bloodshot)
+      safe_user_directory "${lib_dir%/lib/bloodshot}/lib" "BLOODSHOT_INSTALL_DIR"
+      ;;
+  esac
+  safe_user_directory "$lib_dir" "BLOODSHOT_INSTALL_DIR"
+  lib_stage=$(mktemp -d "$lib_dir/.bloodshot-install.XXXXXX")
+  for lib in $linux_libs; do
+    cp "$temporary/extract/lib/$lib" "$lib_stage/$lib"
+    chmod 755 "$lib_stage/$lib"
+  done
+  for lib in $linux_libs; do
+    mv -f "$lib_stage/$lib" "$lib_dir/$lib"
+  done
+  rm -rf "$lib_stage"
+  lib_stage=
+fi
 install_stage=$(mktemp -d "$install_root/.bloodshot-install.XXXXXX")
 cp "$staged" "$install_stage/bloodshot"
 chmod 755 "$install_stage/bloodshot"
@@ -261,6 +330,11 @@ rm -rf "$install_stage"
 install_stage=
 
 safe_user_directory "$support_dir" "XDG_DATA_HOME"
+if [ "$os" = linux ]; then
+  cp "$temporary/extract/FFmpeg-LICENSE.txt" "$temporary/FFmpeg-LICENSE.txt"
+  chmod 644 "$temporary/FFmpeg-LICENSE.txt"
+  mv -f "$temporary/FFmpeg-LICENSE.txt" "$support_dir/FFmpeg-LICENSE.txt"
+fi
 jq -n --arg channel "$channel" --arg root "$install_root" \
   '{app: "bloodshot", artifact: "cli", channel: $channel, method: "direct", root: $root}' \
   > "$temporary/install.json"
