@@ -335,16 +335,18 @@ static inline Surface sphere_surface(device const Object &o, device const MapBan
             rough *= fm.r;
             tissue = fm.gb;
         }
+        float ormAo = 0.0f;
         if (o.pbr.x > 0.0f) {
-            float2 orm = image_map(bank, o.pbr.x, tex, false).gb;
-            rough *= orm.x;
-            metallic *= orm.y;
+            float3 orm = image_map(bank, o.pbr.x, tex, false);
+            ormAo = orm.r;
+            rough *= orm.g;
+            metallic *= orm.b;
         }
         if (o.pbr.y > 0.0f) emission *= image_map(bank, o.pbr.y, tex, true);
         if (o.pbr.z > 0.0f) metallic *= image_map(bank, o.pbr.z, tex, false).r;
         if (o.aux_maps.x > 0.0f) coatRough *= image_map(bank, o.aux_maps.x, tex, false).r;
         if (o.aux_maps.y > 0.0f) {
-            float aoTex = image_map(bank, o.aux_maps.y, tex, false).r;
+            float aoTex = o.aux_maps.y == o.pbr.x ? ormAo : image_map(bank, o.aux_maps.y, tex, false).r;
             ao = mix(1.0f, saturate(aoTex), saturate(o.spec_tint.w));
         }
 
