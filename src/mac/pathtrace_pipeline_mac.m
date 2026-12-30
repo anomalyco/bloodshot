@@ -36,6 +36,7 @@ enum {
     FcSpheres,
     FcFlatLoop,
     FcPlanarLights,
+    FcSplitTlas,
     PipeCacheCap = 48,
     ArchiveVersion = 3,
 };
@@ -55,7 +56,7 @@ typedef struct {
     uint64_t mask;
     unsigned motion, lanes, aovMask;
     bool white, generic, ties, studioMIS;
-    bool writePrimary, hasSpheres, surfaceOnly, flatLoop, planarLights, needOrder;
+    bool writePrimary, hasSpheres, surfaceOnly, flatLoop, planarLights, needOrder, splitTlas;
 } BsTraceKeySpec;
 
 typedef struct {
@@ -94,7 +95,8 @@ static inline BsTraceKey trace_key_make(const BsTraceKeySpec *sp) {
                    | ((uint64_t)(sp->surfaceOnly ? 1u : 0u) << 40)
                    | ((uint64_t)(sp->flatLoop ? 1u : 0u) << 41)
                    | ((uint64_t)(sp->planarLights ? 1u : 0u) << 42)
-                   | ((uint64_t)(sp->needOrder ? 1u : 0u) << 43);
+                   | ((uint64_t)(sp->needOrder ? 1u : 0u) << 43)
+                   | ((uint64_t)(sp->splitTlas ? 1u : 0u) << 44);
     return (BsTraceKey){ .features = sp->mask, .flags = flags };
 }
 
@@ -111,17 +113,18 @@ NSString *bs_trace_constants(void) {
                      "constant bool write_primary [[function_constant(%u)]];\n"
                      "constant bool has_spheres [[function_constant(%u)]];\n"
                      "constant bool flat_loop [[function_constant(%u)]];\n"
-                     "constant bool planar_lights [[function_constant(%u)]];\n#else\n",
+                     "constant bool planar_lights [[function_constant(%u)]];\n"
+                     "constant bool has_split_tlas [[function_constant(%u)]];\n#else\n",
                      (unsigned)FcWhite,(unsigned)FcLanes,(unsigned)FcRuntime,
                      (unsigned)FcTies,(unsigned)FcStudioMis,(unsigned)FcAovMask,(unsigned)FcWritePrimary,
-                     (unsigned)FcSpheres,(unsigned)FcFlatLoop,(unsigned)FcPlanarLights];
+                     (unsigned)FcSpheres,(unsigned)FcFlatLoop,(unsigned)FcPlanarLights,(unsigned)FcSplitTlas];
     for (unsigned i=0;i<Fields;++i)
         [s appendFormat:@"constant bool %s=true;\n",names[i]];
     [s appendString:@"constant bool white_reference=false;\nconstant uint sample_lanes=1;\n"
                      "constant bool runtime_features=true;\nconstant bool has_ties=true;\n"
                      "constant bool studio_mis=false;\nconstant uint aov_mask=0;\n"
                      "constant bool write_primary=false;\nconstant bool has_spheres=false;\n"
-                     "constant bool flat_loop=false;\nconstant bool planar_lights=false;\n"
+                     "constant bool flat_loop=false;\nconstant bool planar_lights=false;\nconstant bool has_split_tlas=false;\n"
                      "#endif\n"];
     [s appendFormat:@"constant bool write_aov=(aov_mask & %uu)!=0;\n"
                      "constant bool write_volume=(aov_mask & %uu)!=0;\n"
@@ -410,6 +413,14 @@ static id<MTLComputePipelineState> build(id<MTLDevice> device, id<MTLFunction> f
 @implementation BsTraceProgram
 @end
 
+bool bs_trace_wants_split_tlas(const BsTrace *frame) {
+    if (!frame || bs_traversal(frame) != BsRigid || frame->hasTies || !trace_surface_only(frame))
+        return false;
+    bool hasAlpha = false, sphereEmit = false;
+    (void)features(frame, &hasAlpha, &sphereEmit);
+    return !hasAlpha;
+}
+
 BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
     id<MTLDevice> device=bs_metal_device();
     if (!device) {
@@ -437,6 +448,8 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
     bool hasSpheres=frame->spheres.totalCount>0u;
     bool needOrder=ties || hasAlpha || generic || (motion!=0u && frame->mediums.tlasNulls);
     bool planarLights=!generic && frame->planarLightsOnly && !sphereEmit;
+    bool splitTlas=surfaceOnly && !needOrder && motion==BsRigid &&
+                   frame->staticTree!=nil && frame->movingTree!=nil;
     unsigned tier=surfaceOnly ? 1u : (generic ? 2u : 0u);
     // Keep the same camera reduction for every media subset. Specializing
     // individual channels can drop color components on Metal. The bound
@@ -449,7 +462,7 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
         .white = white, .generic = generic,
         .ties = ties, .studioMIS = frame->studioMIS, .writePrimary = writePrimary,
         .hasSpheres = hasSpheres, .surfaceOnly = surfaceOnly, .flatLoop = flatLoop,
-        .planarLights = planarLights, .needOrder = needOrder,
+        .planarLights = planarLights, .needOrder = needOrder, .splitTlas = splitTlas,
     });
     for (int i=0;i<PipeCacheCap;++i) {
         BsPipeCacheEntry *e=&g_pipe.cache[i];
@@ -492,6 +505,7 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
     [values setConstantValue:&hasSpheres type:MTLDataTypeBool atIndex:FcSpheres];
     [values setConstantValue:&flatLoop type:MTLDataTypeBool atIndex:FcFlatLoop];
     [values setConstantValue:&planarLights type:MTLDataTypeBool atIndex:FcPlanarLights];
+    [values setConstantValue:&splitTlas type:MTLDataTypeBool atIndex:FcSplitTlas];
     NSURL *url=canCache ? archive_path(slot->digest,key) : nil;
     double libMs=0.0;
     id<MTLFunction> order=nil, sphereFn=nil;
@@ -587,6 +601,7 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
     program.sphereIft=sphereTable;
     program.surfaceOnly=surfaceOnly;
     program.flatLoop=flatLoop;
+    program.splitTlas=splitTlas;
     int victim=0;
     uint64_t oldest=UINT64_MAX;
     for (int i=0;i<PipeCacheCap;++i) {

@@ -147,6 +147,7 @@ BLOODSHOT_EXPORT uint32_t bloodshot_viewer_slice(uint32_t enabled) {
 
 #include "pathtrace_strips.h"
 #include "pathtrace_bands.h"
+#include "pathtrace_split_tlas.h"
 static_assert(EmptyPrefixBytes >= AdaptStateBytes, "empty prefix placeholder must fit AdaptState");
 
 static BsTraceRegion resolve_trace_roi(const BsTrace *frame, uint32_t w, uint32_t h,
@@ -432,6 +433,7 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
     bool useTlasCache = staticTree && !(noTlas && noTlas[0]!='\0' && strcmp(noTlas,"0")!=0);
     NSUInteger descBytes = frame->count * sizeof(MTLAccelerationStructureInstanceDescriptor);
     Accel tree = nil, saveTlas = nil;
+    frame->staticTree = nil; frame->movingTree = nil;
     if (useTlasCache && cachedTlas && cachedTlasGen == geomGen &&
         cachedTlasGroomToken == frame->groomStaticToken && cachedTlasCount == frame->count &&
         cachedTlasDescs.length == descBytes &&
@@ -440,23 +442,11 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
         ++g_tlas_hits;
     } else {
         if (gpuInfo) clock_gettime(CLOCK_MONOTONIC, &stageT0);
-        MTLInstanceAccelerationStructureDescriptor *desc = [MTLInstanceAccelerationStructureDescriptor descriptor];
-        desc.instancedAccelerationStructures = frame->burnMeshes ?: meshes;
-        desc.instanceCount = frame->count;
-        desc.instanceDescriptorBuffer = frame->descriptors;
-        if (frame->transforms) {
-            desc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeMotion;
-            desc.instanceDescriptorStride = sizeof(MTLAccelerationStructureMotionInstanceDescriptor);
-            desc.motionTransformBuffer = frame->transforms;
-            desc.motionTransformCount = frame->transforms.length / sizeof(MTLPackedFloat4x3);
-        }
-        desc.usage = MTLAccelerationStructureUsagePreferFastBuild;
-#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
-        if (staticTree) if (@available(macOS 26.0, *))
-            desc.usage = MTLAccelerationStructureUsagePreferFastIntersection;
-#endif
-        tree = bs_trace_build(cb, desc, err, cap);
-        if (!tree) return (err && cap && err[0]) ? false : error(err, cap, "Scene3D TLAS build failed");
+        const bool needUnified = (!cached && (c[BS_CAM_PROBE_ITERS] > 0 || di)) ||
+                                 photons || air || reveal || traceIds;
+        const bool wantSplit = !cached && bs_trace_wants_split_tlas(frame);
+        tree = build_exposure_tlas(cb, frame, staticTree, wantSplit, needUnified, err, cap);
+        if (!tree) return false;
         ++g_tlas_builds;
         if (useTlasCache) saveTlas = tree;
         if (gpuInfo && !(cb = timed_flush(cb, "Scene3D TLAS", stageT0, &accelMs, err, cap))) return false;
@@ -596,6 +586,7 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
 
 static bool finish_trace(BsTrace *frame, id<MTLTexture> primary, bool ok) {
     frame->primary = primary;
+    frame->staticTree = nil; frame->movingTree = nil;
     if (!ok) {
         (void)bs_trace_oidn_finish(NULL, 0u);
         viewerIdW = viewerIdH = 0;

@@ -150,6 +150,7 @@ typedef struct {
     BsAetherUni aether;
     uint32_t plumeCount;
     BsAccel plumeWalls;
+    BsAccel staticTree, movingTree; // transient split TLAS for rigid-motion surface trace_paths
     BsCryoSet cryo;
     id<MTLBuffer> embers, burnVertices, groomIndices;
     NSArray<BsAccel> *burnMeshes;
@@ -616,7 +617,9 @@ __attribute__((visibility("hidden")))
 @property(nonatomic, weak) id<MTLBuffer> sphereIftHeader;
 @property(nonatomic) BOOL surfaceOnly;
 @property(nonatomic) BOOL flatLoop;
+@property(nonatomic) BOOL splitTlas;
 @end
+bool bs_trace_wants_split_tlas(const BsTrace *frame);
 BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap);
 NSString *bs_trace_spheres_msl(void);
 NSString *bs_trace_spheres_surface_msl(void);

@@ -91,6 +91,8 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
                         ThermalGrid ac [[texture(24)]], ThermalGrid bc [[texture(25)]],
                         AeLut lut [[texture(26)]], ThermalGrid flux36 [[texture(27)]],
                         constant AetherUni &aether [[buffer(18)]], constant CryoSet &cold [[buffer(19)]],
+#elif SPECIALIZE && MOVING && !DEFORMING
+                        instance_acceleration_structure staticTree [[buffer(12), function_constant(has_split_tlas)]],
 #endif
                         constant TraceExtra &traceExtra [[buffer(13)]], constant float4 &localLight [[buffer(15)]],
                         texture2d<half,access::write> volumeOut [[texture(28)]],
@@ -152,7 +154,12 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
 #if SPECIALIZE
     SphereScene spheres={};
     if (has_spheres) spheres={sphereTree,sphereIft,sphereData,sphereClouds,sphereHdr};
+#if MOVING && !DEFORMING && BS_SURFACE_ONLY
+    World scene={tree,objects,{vertices,indices,&bank,seed},spheres,{}};
+    if (has_split_tlas) scene.staticTree=staticTree;
+#else
     World scene={tree,objects,{vertices,indices,&bank,seed},spheres};
+#endif
 #else
     World scene={tree,objects,{vertices,indices,&bank,seed}};
 #endif

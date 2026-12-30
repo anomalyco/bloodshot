@@ -28,6 +28,9 @@ template <typename T> struct RayScene {
 #if SPECIALIZE
     SphereScene spheres;
 #endif
+#if SPECIALIZE && MOVING && !DEFORMING && defined(BS_SURFACE_ONLY) && BS_SURFACE_ONLY
+    instance_acceleration_structure staticTree;
+#endif
 };
 using World=RayScene<Tree>;
 #if DEFORMING
@@ -142,6 +145,35 @@ inline auto visible_hit(intersector<triangle_data,instancing> q,ray r,
 // smallest representable distance so a rejected mask costs no pane or bounce
 // budget and cannot hide another layer immediately behind it.
 inline auto visible_hit(Query q,ray r,RayScene<Tree> s,uint mask,float time,bool any_hit=false) {
+#if SPECIALIZE && !DEFORMING && defined(BS_SURFACE_ONLY) && BS_SURFACE_ONLY
+    if (has_split_tlas) {
+        intersector<triangle_data,instancing> sq;
+        sq.assume_geometry_type(geometry_type::triangle);
+        sq.force_opacity(forced_opacity::opaque);
+        sq.accept_any_intersection(any_hit);
+        auto sh=sq.intersect(r,s.staticTree,mask);
+        Query::result_type out={};
+        out.type=intersection_type::none;
+        if (sh.type==intersection_type::triangle) {
+            out.type=intersection_type::triangle;
+            out.distance=sh.distance;
+            out.instance_id=sh.user_instance_id;
+            out.primitive_id=sh.primitive_id;
+            out.geometry_id=sh.geometry_id;
+            out.triangle_barycentric_coord=sh.triangle_barycentric_coord;
+            out.triangle_front_facing=sh.triangle_front_facing;
+            if (any_hit) return out;
+            r.max_distance=sh.distance;
+        }
+        auto mh=q.intersect(r,s.tree,mask,time);
+        if (mh.type==intersection_type::triangle &&
+            (out.type==intersection_type::none || mh.distance<out.distance)) {
+            out=mh;
+            out.instance_id=mh.user_instance_id;
+        }
+        return out;
+    }
+#endif
     (void)any_hit;
     auto hit=intersect_ray(q,r,s.tree,mask,time);
     if (has_alpha) {
@@ -215,13 +247,32 @@ PathHit first_hit(World world,device const Object *objects,TieTable order,ray r,
     PathHit out={~0u,0,0,float2(0)};
     if (!has_ties && !has_alpha) {
         q.force_opacity(forced_opacity::opaque);
-#if MOVING
-        auto h=q.intersect(r,world.tree,mask,time);
-#else
-        auto h=q.intersect(r,world.tree,mask);
+#if SPECIALIZE && MOVING && !DEFORMING && defined(BS_SURFACE_ONLY) && BS_SURFACE_ONLY
+        if (has_split_tlas) {
+            intersector<triangle_data,instancing> sq;
+            sq.assume_geometry_type(geometry_type::triangle);
+            sq.force_opacity(forced_opacity::opaque);
+            auto sh=sq.intersect(r,world.staticTree,mask);
+            ray mr=r;
+            if (sh.type==intersection_type::triangle) {
+                out=PathHit{sh.user_instance_id,sh.primitive_id,sh.distance,sh.triangle_barycentric_coord};
+                mr.max_distance=sh.distance;
+            }
+            auto mh=q.intersect(mr,world.tree,mask,time);
+            if (mh.type==intersection_type::triangle &&
+                (out.instance_id==~0u || mh.distance<out.distance))
+                out=PathHit{mh.user_instance_id,mh.primitive_id,mh.distance,mh.triangle_barycentric_coord};
+        } else
 #endif
-        if (h.type==intersection_type::triangle)
-            out=PathHit{h.instance_id,h.primitive_id,h.distance,h.triangle_barycentric_coord};
+        {
+#if MOVING
+            auto h=q.intersect(r,world.tree,mask,time);
+#else
+            auto h=q.intersect(r,world.tree,mask);
+#endif
+            if (h.type==intersection_type::triangle)
+                out=PathHit{h.instance_id,h.primitive_id,h.distance,h.triangle_barycentric_coord};
+        }
     } else {
         q.force_opacity(forced_opacity::non_opaque);
 #if MOVING && defined(BS_SURFACE_ONLY) && !BS_SURFACE_ONLY

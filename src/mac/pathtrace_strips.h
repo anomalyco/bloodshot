@@ -134,7 +134,12 @@ static id<MTLComputeCommandEncoder> open_trace_encoder(
         if (program.order) [ce setIntersectionFunctionTable:program.order atBufferIndex:14];
         if (frame->spheres.totalCount > 0u) bs_trace_spheres_bind(ce, frame, program);
     }
-    bind_scene(cb, ce, tree, frame);
+    const bool split = !volume && program.splitTlas;
+    bind_scene(cb, ce, split ? frame->movingTree : tree, frame);
+    if (split) {
+        [ce setAccelerationStructure:frame->staticTree atBufferIndex:12];
+        [ce useResource:frame->staticTree usage:MTLResourceUsageRead];
+    }
     if (volume) {
         [ce setBytes:&start length:sizeof(start) atIndex:8];
         [ce setBytes:traceExtra length:sizeof(*traceExtra) atIndex:13];
