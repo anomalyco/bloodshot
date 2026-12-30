@@ -155,6 +155,19 @@ static Child pack(Packed *p,const Tree *tree,const Bank *bank,Span span,unsigned
   return (Child){id,0};
 }
 
+#ifndef _WIN32
+static _Thread_local uint64_t pack_built, pack_bytes;
+static inline void pack_stat_add(size_t bytes) { pack_built++; pack_bytes += (uint64_t)bytes; }
+uint64_t bloodshot_trace_pack_stats(uint64_t *out, uint64_t len) {
+  if (!out || len < 2) return 0;
+  out[0] = pack_built;
+  out[1] = pack_bytes;
+  return 1;
+}
+#else
+static inline void pack_stat_add(size_t bytes) { (void)bytes; }
+#endif
+
 static void prepare(Tree *tree,const Bank *bank,Span span,size_t *available) {
   if (tree->packed || tree->cost>*available || span.length/3>*available/(sizeof(Set)/4)) return;
   Packed total={0};
@@ -168,6 +181,7 @@ static void prepare(Tree *tree,const Bank *bank,Span span,size_t *available) {
   p->leaf=(void *)((char *)p+offset);
   p->root=pack(p,tree,bank,span,0);
   tree->packed=p;
+  if (bank) pack_stat_add(tree->cost);
 }
 
 // Only after dispatch has chosen CPU. Static here means object-space
@@ -185,6 +199,9 @@ void pt_packs(World *w) {
     Object *o=w->objects+i;
     Mesh *m=bank->meshes+o->mesh;
     if ((m->span.count&MotionBit) || o->canopy || !o->mask) continue;
+    // Alpha-mapped instances always take scalar traversal in bvh.c; skip them
+    // so alpha-only meshes do not consume the packed BLAS budget.
+    if (w->alpha && pt_alpha_binding(&o->m)!=0.f) continue;
     prepare(&m->tree,bank,m->span,&budget);
     o->packed=m->tree.packed;
   }
