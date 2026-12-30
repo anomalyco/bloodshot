@@ -89,10 +89,13 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
     error="Scene3D plate allocation failed"; goto done;
   }
   for (unsigned j=0;j<world.count+world.sphere_clouds;j++) {
-    const Material *m=&world.objects[j].m;
-    const BsMatExt *me=world.objects[j].ext;
-    if (!m->finish.w && (m->film.w!=1 || m->emit.w || m->finish.x || m->base.w>0 || m->pbr.z!=0 ||
-                         (me && me->present_bits))) { pt_init_ggx(); break; }
+    const Object *o=&world.objects[j];
+    const Material *m=&o->m;
+    if (m->finish.w) continue;
+    const BsMatExt *me=o->ext;
+    bool painted=j<world.count && ((o->canopy ? o->canopy : &world.bank->meshes[o->mesh])->span.count&PaintBit)!=0u;
+    if ((m->film.w!=1.f && m->surface.z>0.f) || m->emit.w || m->finish.x ||
+        m->pbr.x!=0.f || m->pbr.z!=0.f || painted || (me && me->present_bits)) { pt_init_ggx(); break; }
   }
   pt_init_samples();
   s->stellar=world.stellar && !c[BS_CAM_DENOISE_PASSES];

@@ -431,10 +431,14 @@ const char *pt_pick(Scene *s, const uint32_t *ext_of_draw, uint64_t neod,
   }
 
   for (unsigned j = 0; j < world.count + world.sphere_clouds; ++j) {
-    const Material *jm = &world.objects[j].m;
-    const BsMatExt *me = world.objects[j].ext;
-    if (!jm->finish.w && (jm->film.w != 1.f || jm->emit.w || jm->finish.x || jm->base.w > 0.f ||
-                          jm->pbr.z != 0.f || (me && me->present_bits))) {
+    const Object *jo = &world.objects[j];
+    const Material *jm = &jo->m;
+    if (jm->finish.w) continue;
+    const BsMatExt *me = jo->ext;
+    const bool painted = j < world.count &&
+        ((jo->canopy ? jo->canopy : &world.bank->meshes[jo->mesh])->span.count & PaintBit) != 0u;
+    if ((jm->film.w != 1.f && jm->surface.z > 0.f) || jm->emit.w || jm->finish.x ||
+        jm->pbr.x != 0.f || jm->pbr.z != 0.f || painted || (me && me->present_bits)) {
       pt_init_ggx();
       break;
     }
