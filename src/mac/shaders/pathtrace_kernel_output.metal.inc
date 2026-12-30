@@ -37,7 +37,7 @@
             float err2=dot(d,d);
             if (!finite1(err2)) err2=1.f;
             adaptErr[idx]=err2;
-            uint tagObj=first==~0u ? 0x3fffffffu : (first & 0x3ffffffeu);
+            uint tagObj=first==~0u ? 0x3fffffffu : min(first, 0x3ffffffeu);
             adaptTag[idx]=(mixed ? 2u : 0u) | (tagObj << 2u);
             if ((ap.outFlags & 128u) != 0u) adaptAlive[idx]=1u;
         }
