@@ -10,7 +10,7 @@ typedef struct {
 typedef struct {
   const uint32_t *record;
   Mips role[2];
-  unsigned active,wanted,prior;
+  unsigned active,wanted,prior,pending;
 } Image;
 struct Dome {
   int source;
@@ -32,6 +32,7 @@ struct Maps {
   uint64_t version,next_stamp;
   uint32_t *bytes,n,used;
   Image *images;
+  uint32_t *pending_ids,pending_count;
   Dome dome;
   PtVol3D *vols;
   uint32_t vol_count;

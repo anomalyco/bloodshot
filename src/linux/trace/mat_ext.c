@@ -216,7 +216,9 @@ const char *pt_mat_ext_stage(const uint32_t *exts, uint64_t nexts,
   if (err || !last_prepared || !last_prepared->mat_ext) return err;
   bool bound_any = false;
   err = me_bind(last_prepared->maps, last_prepared->mat_ext, &bound_any);
+  if (!err && bound_any) err = pt_maps_flush(last_prepared->maps);
   if (err) {
+    pt_maps_discard(last_prepared->maps);
     me_free(last_prepared->mat_ext);
     last_prepared->mat_ext = NULL;
     return err;

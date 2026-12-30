@@ -428,7 +428,9 @@ const char *pt_spheres_stage(const float *spheres, uint64_t ns,
   if (err || !last_sp_scene || !last_sp_scene->spheres) return err;
   bool bound_any = false;
   err = sp_bind(last_sp_scene->maps, last_sp_scene->spheres, &bound_any);
+  if (!err && bound_any) err = pt_maps_flush(last_sp_scene->maps);
   if (err) {
+    pt_maps_discard(last_sp_scene->maps);
     sp_free(last_sp_scene->spheres);
     last_sp_scene->spheres = NULL;
     return err;

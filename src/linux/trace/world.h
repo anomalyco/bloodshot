@@ -200,6 +200,8 @@ const char *pt_maps(Maps **maps,const uint32_t *p,uint32_t n);
 void pt_retain(Maps *maps);
 const char *pt_bind(Maps *maps,const Material *m,bool current);
 const char *pt_bind_ref(Maps *maps,uint32_t mask_ref);
+const char *pt_maps_flush(Maps *maps);
+void pt_maps_discard(Maps *maps);
 V pt_tex(const Maps *maps,float binding,bool color,V2 uv,V2 dx,V2 dy);
 float pt_tex_a(const Maps *maps,float binding,bool color,V2 uv,V2 dx,V2 dy);
 V2 pt_tex_size(const Maps *maps,float binding,bool color);
