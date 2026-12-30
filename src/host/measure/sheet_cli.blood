@@ -6,6 +6,8 @@ namespace bloodshot
 priv enum SheetSelect {
     All
     Frames { indices: Vec<u64> }
+    Picks { picks: Vec<SheetPick> }
+    Interval { ns: u64 }
     Every { step: u64 }
     Count { count: u64 }
 }
@@ -47,7 +49,10 @@ priv fn sheet_usage_text() -> str {
     s.push("Options:\n")
     s.push("  --in SPEC              Directory, comma-separated image paths, or .mp4/.mov file\n")
     s.push("  --frames 0,15,30       Select explicit 0-based frame indices\n")
+    s.push("  --frames 12s,95s,01:02:03  Video: first frame at or after each time (indices may mix)\n")
     s.push("  --every N              Select every N-th frame (0, N, 2N, ...)\n")
+    s.push("  --every 30s            Video: first frame at or after each tick from frame 0, once per frame\n")
+    s.push("                         Times: ms, s, MM:SS or HH:MM:SS; relative to first visible frame\n")
     s.push("  --count K              Select K evenly spaced frames across the input\n")
     s.push("  --cols C               Grid columns (default: min(tiles, 4))\n")
     s.push("  --tile-w W             Resize each tile to width W px (default: first tile width)\n")
@@ -70,26 +75,33 @@ priv fn sheet_is_dir(path: str) -> bool needs { std.sys.Fs } {
     st.kind is std.sys.FileKind.Dir
 }
 
-priv fn sheet_parse_frames(raw: str) -> Vec<u64> fails { Error } {
+priv fn sheet_parse_frames(raw: str) -> SheetSelect fails { Error } {
     let parts = split_byte(raw, ',')
     if parts.len() == 0 {
         fail err(ErrorKind.Cli, "--frames requires at least one 0-based index")
     }
     let out: Vec<u64> = []
+    let picks: Vec<SheetPick> = []
     for i in 0..parts.len() {
+        if sheet_is_time(parts[i]) {
+            picks.push(.Time(parse_audio_time_ns(parts[i], "--frames")?))
+            continue
+        }
         let v = try { std.num.parse_u64(parts[i].clone())? } catch {
             std.Malformed { .. } => fail err(ErrorKind.Cli, "invalid frame index '${parts[i]}'")
             std.Overflow { .. } => fail err(ErrorKind.Cli, "frame index out of range '${parts[i]}'")
         }
         out.push(v)
+        picks.push(.Index(v))
     }
-    out
+    if out.len() == picks.len() { .Frames { indices: move out } } else { .Picks { picks: move picks } }
 }
 
 priv fn sheet_pick_indices(total: u64, sel: SheetSelect) -> Vec<u64> fails { Error } {
     let out: Vec<u64> = []
     if total == 0 { return out }
     match sel {
+        .Picks { .. } | .Interval { .. } => fail err(ErrorKind.Cli, "time selection requires video input")
         .All => {
             for i in 0..total { out.push(i) }
         }
@@ -289,7 +301,8 @@ priv fn sheet_select_expr(sorted_unique: [u64]) -> str {
     sheet_select_runs_expr(runs.view_of(), 0, runs.len())
 }
 
-priv fn sheet_extract_video_indices(video: str, tmp_dir: str, want: [u64], fps: f64, color_vf: str) -> Vec<SheetItem>
+priv fn sheet_extract_video_indices(video: str, tmp_dir: str, want: [u64], fps: f64, color_vf: str,
+    known_pts: Option<Vec<f64>>) -> Vec<SheetItem>
     needs { std.sys.Fs, std.sys.Process } fails { Error } {
     if want.len == 0 { return [] }
     let uniq: Vec<u64> = []
@@ -315,7 +328,10 @@ priv fn sheet_extract_video_indices(video: str, tmp_dir: str, want: [u64], fps: 
     if extracted.len() < dedup.len() {
         fail err(ErrorKind.Cli, "video '$video' yielded ${extracted.len()} of ${dedup.len()} requested frames (index out of range)")
     }
-    let pts = cli_1122_probe_video_pts(video, .Some(dedup[dedup.len() - 1]))
+    let pts = match known_pts {
+        .Some(times) => times
+        .None => cli_1122_probe_video_pts(video, .Some(dedup[dedup.len() - 1]))
+    }
     let items: Vec<SheetItem> = []
     for i in 0..want.len {
         let target = want[i]
@@ -333,7 +349,7 @@ priv fn sheet_extract_video(video: str, tmp_dir: str, sel: SheetSelect) -> Vec<S
     let (nb_frames, fps, color_vf) = sheet_probe_video_stream(video)
     match sel {
         .Frames { indices } => {
-            return sheet_extract_video_indices(video, tmp_dir, indices.view_of(), fps, color_vf)?
+            return sheet_extract_video_indices(video, tmp_dir, indices.view_of(), fps, color_vf, .None)?
         }
         .Every { step } => {
             let pattern = std.path.join_in(std.path.host_flavor(), tmp_dir, "f_%06d.png")
@@ -352,8 +368,18 @@ priv fn sheet_extract_video(video: str, tmp_dir: str, sel: SheetSelect) -> Vec<S
             let total = if counted > 0 { counted } else { nb_frames }
             if total > 0 {
                 let want = sheet_pick_indices(total, SheetSelect.Count { count })?
-                return sheet_extract_video_indices(video, tmp_dir, want.view_of(), fps, color_vf)?
+                return sheet_extract_video_indices(video, tmp_dir, want.view_of(), fps, color_vf, .None)?
             }
+        }
+        .Picks { picks } => {
+            let pts = sheet_scan_times(video, sheet_scan_stop(picks)?)?
+            let want = sheet_resolve_picks(pts.view_of(), picks)?
+            return sheet_extract_video_indices(video, tmp_dir, want.view_of(), fps, color_vf, .Some(move pts))?
+        }
+        .Interval { ns } => {
+            let pts = sheet_scan_times(video, .None)?
+            let want = sheet_interval(pts.view_of(), ns)
+            return sheet_extract_video_indices(video, tmp_dir, want.view_of(), fps, color_vf, .Some(move pts))?
         }
         .All => {}
     }
@@ -525,13 +551,20 @@ priv fn sheet_run_cmd(args: Vec<str>, start: u64) -> u8
             }
         } else if a == "--frames" {
             if sel_set { fail err(ErrorKind.Cli, "use only one of --frames, --every, or --count") }
-            select = .Frames { indices: sheet_parse_frames(need_arg(args, mut i, a)?)? }
+            select = sheet_parse_frames(need_arg(args, mut i, a)?)?
             sel_set = true
         } else if a == "--every" {
             if sel_set { fail err(ErrorKind.Cli, "use only one of --frames, --every, or --count") }
-            let step = parse_u32(need_arg(args, mut i, a)?, "--every")?
-            if step == 0u32 { fail err(ErrorKind.Cli, "--every must be >= 1") }
-            select = .Every { step: step.to_u64() }
+            let raw = need_arg(args, mut i, a)?
+            if sheet_is_time(raw) {
+                let ns = parse_audio_time_ns(raw, a)?
+                if ns == 0 { fail err(ErrorKind.Cli, "--every interval must be positive") }
+                select = .Interval { ns }
+            } else {
+                let step = parse_u32(raw, "--every")?
+                if step == 0u32 { fail err(ErrorKind.Cli, "--every must be >= 1") }
+                select = .Every { step: step.to_u64() }
+            }
             sel_set = true
         } else if a == "--count" {
             if sel_set { fail err(ErrorKind.Cli, "use only one of --frames, --every, or --count") }
