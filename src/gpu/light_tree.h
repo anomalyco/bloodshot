@@ -188,14 +188,24 @@ static inline BsLtCone bs_lt_cone_union(BsLtCone a, BsLtCone b) {
         b = tmp;
     }
     float bx = b.axis[0], by = b.axis[1], bz = b.axis[2];
-    float cos_d = a.axis[0] * bx + a.axis[1] * by + a.axis[2] * bz;
+    double cos_d = (double)a.axis[0] * (double)bx +
+                   (double)a.axis[1] * (double)by +
+                   (double)a.axis[2] * (double)bz;
     // A two-sided merged cone contains both +axis and -axis, so aligning b into
     // a's hemisphere stays strictly conservative while keeping parallel panels tight.
-    if (two && cos_d < 0.f) {
+    if (two && cos_d < 0.0) {
         bx = -bx; by = -by; bz = -bz;
         cos_d = -cos_d;
     }
-    const float theta_d = acosf(bs_lt_clampf(cos_d, -1.f, 1.f));
+    // Use double-precision atan2(|a x b|, a . b) instead of acosf(dot): float32
+    // products are exact in double, preserving small angles near 0 and pi where
+    // float32 dot rounds to +-1 and acosf collapses theta_d.
+    const double ax = (double)a.axis[0], ay = (double)a.axis[1], az = (double)a.axis[2];
+    const double cx = ay * (double)bz - az * (double)by;
+    const double cy = az * (double)bx - ax * (double)bz;
+    const double cz = ax * (double)by - ay * (double)bx;
+    const double clen = sqrt(cx * cx + cy * cy + cz * cz);
+    const float theta_d = (float)atan2(clen, cos_d);
     if (fminf(theta_d + b.theta_o, pi) <= a.theta_o + 1e-6f) {
         a.theta_e = theta_e;
         a.two_sided = two;
@@ -207,15 +217,21 @@ static inline BsLtCone bs_lt_cone_union(BsLtCone a, BsLtCone b) {
                            .two_sided = false, .omni = true, .empty = false };
     }
     const float theta_r = fmaxf(0.f, theta_o - a.theta_o);
-    const float sin_d = sinf(theta_d);
     float rx = a.axis[0], ry = a.axis[1], rz = a.axis[2];
-    if (sin_d > 1e-6f) {
-        const float wa = sinf(theta_d - theta_r) / sin_d;
-        const float wb = sinf(theta_r) / sin_d;
-        rx = a.axis[0] * wa + bx * wb;
-        ry = a.axis[1] * wa + by * wb;
-        rz = a.axis[2] * wa + bz * wb;
-    } else if (cos_d < 0.f) {
+    const double alen = sqrt(ax * ax + ay * ay + az * az);
+    // Rotate a toward b in the (a, b) plane via the orthogonal tangent c x a in
+    // double precision so near-antiparallel float32 normals do not suffer slerp
+    // cancellation when |a| and |b| differ by a float32 ULP.
+    if (clen > 1e-12 && alen > 1e-12) {
+        const double tx = cy * az - cz * ay;
+        const double ty = cz * ax - cx * az;
+        const double tz = cx * ay - cy * ax;
+        const double tlen = sqrt(tx * tx + ty * ty + tz * tz);
+        const double cr = cos((double)theta_r), sr = sin((double)theta_r);
+        rx = (float)((ax / alen) * cr + (tx / tlen) * sr);
+        ry = (float)((ay / alen) * cr + (ty / tlen) * sr);
+        rz = (float)((az / alen) * cr + (tz / tlen) * sr);
+    } else if (cos_d < 0.0) {
         // Antiparallel axes: pick a deterministic perpendicular axis and rotate by theta_r.
         float ux = fabsf(a.axis[1]) < 0.9f ? 0.f : 1.f;
         float uy = fabsf(a.axis[1]) < 0.9f ? 1.f : 0.f;
