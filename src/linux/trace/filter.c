@@ -6,6 +6,12 @@
 // never dividing partial coverage by one pigment.
 #include "transport.h"
 
+// Keep smooth_quad and smooth_scalar bit-identical under FMA targets (such as
+// -march=x86-64-v3): single-expression SoA sums must not contract into FMA
+// while scalar dot()/lum() round each product first, or unaligned crop ROIs
+// diverge by 1-2 ULPs where pixels cross between quad and scalar dispatch.
+#pragma clang fp contract(off)
+
 typedef int32_t I4 __attribute__((ext_vector_type(4)));
 typedef uint32_t U4 __attribute__((ext_vector_type(4)));
 
