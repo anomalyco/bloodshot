@@ -56,7 +56,7 @@ bool bs_trace_pick(BsTrace *frame, uint32_t w, uint32_t h, uint32_t px, uint32_t
     desc.instancedAccelerationStructures = frame->burnMeshes ?: bank.meshes;
     desc.instanceCount = frame->count;
     desc.instanceDescriptorBuffer = frame->descriptors;
-    if (moving) {
+    if (frame->transforms) {
         desc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeMotion;
         desc.instanceDescriptorStride = sizeof(MTLAccelerationStructureMotionInstanceDescriptor);
         desc.motionTransformBuffer = frame->transforms;

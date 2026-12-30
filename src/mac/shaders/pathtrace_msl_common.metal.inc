@@ -122,13 +122,6 @@ float plasma_noise(float3 p) {
     return mix(u.x,u.y,f.y);
 }
 
-#if MOVING == 2
-#define WORLD_TAGS instancing,instance_motion,primitive_motion
-#elif MOVING
-#define WORLD_TAGS instancing,instance_motion
-#else
-#define WORLD_TAGS instancing
-#endif
 using Tree=acceleration_structure<WORLD_TAGS>;
 using Query=intersector<triangle_data,WORLD_TAGS>;
 auto intersect_ray(intersector<triangle_data,instancing> q,ray r,instance_acceleration_structure tree,uint mask,float) {

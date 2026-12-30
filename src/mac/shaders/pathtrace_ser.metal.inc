@@ -30,7 +30,7 @@ template <typename T> struct RayScene {
 #endif
 };
 using World=RayScene<Tree>;
-#if MOVING == 2
+#if DEFORMING
 using PinholeTree=Tree;
 using PinholeQuery=Query;
 #else
@@ -319,8 +319,8 @@ inline bool null_medium_solid_hit(World world, device const Object *objects,
 #endif
 }
 
-// Exact variant for path() rays that carry the TieTable (handles MOVING == 1/2
-// same-winding coplanar ties via first_face's nullBank filter).
+// With motion, first_face's nullBank filter preserves same-winding
+// coplanar ties in path() rays that carry the TieTable.
 inline bool null_medium_solid_hit_ordered(World world, device const Object *objects,
                                           TieTable order, device const MapBank &bank,
                                           float3 origin, float3 dir, float tLo, float tHi,

@@ -157,7 +157,7 @@ bool bs_trace_mediums_index_instances(BsTrace *frame, char *err, size_t cap) {
     // never hits them as opaque blockers; keep BsControlGeneric on the full path.
     if (!frame->mediums.active && !(frame->control & BsControlGeneric)) {
         if (hasExt && frame->descriptors) {
-            const bool moving = bs_traversal(frame) != BsStatic;
+            const bool moving = frame->transforms != nil;
             for (NSUInteger i = 0; i < frame->count; ++i) {
                 const BsObject *o = &objs[i];
                 if (o->finish.w != BS_DRAW_INSTANCE || o->medium.w != 1.f) continue;
@@ -271,7 +271,7 @@ bool bs_trace_mediums_index_instances(BsTrace *frame, char *err, size_t cap) {
         }
         dst[1] = k;
         if (analytic && k > 0u) {
-            const bool moving = bs_traversal(frame) != BsStatic;
+            const bool moving = frame->transforms != nil;
             for (uint32_t a = 0u; a < k; ++a) {
                 uint32_t inst = 0u; const float w = out[2u * a].w; memcpy(&inst, &w, sizeof(inst));
                 if (moving) ((MTLAccelerationStructureMotionInstanceDescriptor *)frame->descriptors.contents)[inst].mask = 0u;

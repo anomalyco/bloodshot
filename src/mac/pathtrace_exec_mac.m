@@ -444,7 +444,7 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
         desc.instancedAccelerationStructures = frame->burnMeshes ?: meshes;
         desc.instanceCount = frame->count;
         desc.instanceDescriptorBuffer = frame->descriptors;
-        if (moving) {
+        if (frame->transforms) {
             desc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeMotion;
             desc.instanceDescriptorStride = sizeof(MTLAccelerationStructureMotionInstanceDescriptor);
             desc.motionTransformBuffer = frame->transforms;

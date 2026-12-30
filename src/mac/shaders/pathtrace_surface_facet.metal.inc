@@ -71,7 +71,7 @@ Facet surface_facet(device const Object &o, device const Vertex *mesh, device co
                     float2 bc, float time) {
     Vertex a=mesh[ix[0]], b=mesh[ix[1]], c=mesh[ix[2]];
     float consumed=0;
-#if MOVING == 2
+#if DEFORMING
     // The BLAS and the material must see the same surface. The end pose
     // follows the first; UVs are material coordinates, shared by both.
     if (o.span.y & kBsTwoPoses) {
@@ -105,7 +105,7 @@ Facet surface_facet(device const Object &o, device const Vertex *mesh, device co
 inline float3 triangle_hit_pos(device const Object &o, device const Vertex *mesh,
                                device const uint *ix, float2 bc, float time) {
     float3 p0=float3(mesh[ix[0]].p), p1=float3(mesh[ix[1]].p), p2=float3(mesh[ix[2]].p);
-#if MOVING == 2
+#if DEFORMING
     if (o.span.y & kBsTwoPoses) {
         device const Vertex *end=mesh+(o.span.y & kBsCountMask);
         p0=mix(p0,float3(end[ix[0]].p),time);
@@ -133,7 +133,7 @@ inline bool tri_hit_behind(device const Object &o, device const Vertex *vertices
     device const Vertex *mesh = vertices + o.span.x;
     device const uint *ix = indices + o.span.z + 3u * prim;
     float3 p0 = float3(mesh[ix[0]].p), p1 = float3(mesh[ix[1]].p), p2 = float3(mesh[ix[2]].p);
-#if MOVING == 2
+#if DEFORMING
     if (o.span.y & kBsTwoPoses) {
         device const Vertex *end = mesh + (o.span.y & kBsCountMask);
         p0 = mix(p0, float3(end[ix[0]].p), time);
@@ -204,7 +204,7 @@ inline PathHit forward_first_hit(World world, device const Object *objects, TieT
     }
     return h;
 }
-#if MOVING == 2
+#if DEFORMING
 // A comb ring has three transported radial normals and a seam duplicate.
 // Recover the knot tangent from two spokes, independent of which face
 // was hit. Interpolate those tangents rather than the triangle's UV slope.
@@ -403,7 +403,7 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
     Frame f = tangent_frame(basis,n,a,b,c);
     if (has_fiber && o.finish.w==0 && o.cone.w==6) {
         if (o.lamp.x==0 && (o.cone.z==3 || o.cone.z==4)) {
-#if MOVING == 2
+#if DEFORMING
             if (o.span.y&kBsTwoPoses) {
                 uint count=o.span.y&kBsCountMask;
                 float3 first=comb_axis(mesh,ix[0],count,time);

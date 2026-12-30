@@ -418,10 +418,12 @@ bool bs_trace_render_merge(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex 
 bool bs_trace_render_history(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate,
                              uint32_t w, uint32_t h, char *err, size_t cap);
 bool bs_trace_dome(BsTrace *frame, const uint32_t *map, char *err, size_t cap);
-enum { BsStatic, BsRigid, BsDeform, BsTraversalCount };
+// Independent bits: a deforming BLAS does not require transform keys.
+enum { BsStatic = 0, BsRigid = 1, BsDeform = 2, BsTraversalCount = 4 };
 static inline unsigned bs_traversal(const BsTrace *f) {
-    return f->deforming ? BsDeform : (f->transforms ? BsRigid : BsStatic);
+    return (f->transforms ? BsRigid : 0) | (f->deforming ? BsDeform : 0);
 }
+NSString *bs_trace_traversal_msl(unsigned motion);
 bool bs_trace_studio(BsTrace *frame,const float *v,const uint32_t *ix,float power);
 NSString *bs_trace_panel_msl(void);
 NSString *bs_trace_msl(unsigned motion);

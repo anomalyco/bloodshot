@@ -108,8 +108,7 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
     if (p[BS_CAM_HDRI_SOURCE] && p[BS_CAM_HDRI_SOURCE]!=-2 && p[BS_CAM_HDRI_SOURCE]!=-1 && (!dome || !dome[0] || dome[0]>16384))
         return error(err,cap,"invalid Scene3D environment index");
     NSUInteger count = (np-BsCameraFloats)/BsInstanceFloats, lights = 0;
-    // All instances in a moving TLAS must use motion descriptors, including
-    // fixed neighbours. Static exposures keep compact descriptors and fast traversal.
+    // Vertex poses and instance transforms vary independently.
     frame->deforming = false;
     frame->hasGroom = false;
     frame->groomStaticToken = 0;
@@ -196,7 +195,8 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
     if (p[BS_CAM_BLADES]<0 || p[BS_CAM_BLADES]>64 || floorf(p[BS_CAM_BLADES])!=p[BS_CAM_BLADES] ||
         (p[BS_CAM_BLADES]>0 && p[BS_CAM_BLADES]<3))
         return error(err,cap,"Scene3D pupil needs zero or 3 to 64 blades");
-    bool moving = frame->deforming;
+    // The plume shadow and canopy passes share the motion descriptor layout.
+    bool moving = pyro && frame->deforming;
     NSUInteger totalKeys = 0;
     for (NSUInteger k=0;k<count;++k) {
         float mm = p[BsCameraFloats+k*BsInstanceFloats+BS_DRAW_MOTION_SLOT];
@@ -362,7 +362,7 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
         if (o->finish.w == BS_DRAW_STAR || bs_trace_is_field(o->finish.w, o->lamp.w)) continue;
         // Motion elsewhere in the TLAS does not move this aperture. Require
         // identical endpoints, including the implicit keys of static instances.
-        if (moving && ((o->span.y & BsTwoPoses) || o->closeOrigin.w != 0 ||
+        if ((moving || frame->deforming) && ((o->span.y & BsTwoPoses) || o->closeOrigin.w != 0 ||
             simd_any(o->origin.xyz != o->closeOrigin.xyz) || simd_any(o->x.xyz != o->closeX.xyz) ||
             simd_any(o->y.xyz != o->closeY.xyz) || simd_any(o->z.xyz != o->closeZ.xyz))) {
             planarLights = false;

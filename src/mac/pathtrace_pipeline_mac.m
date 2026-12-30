@@ -1,4 +1,4 @@
-// The traversal tags select static, rigid or deforming geometry. Everything else is a value
+// Traversal tags select instance and primitive motion. Everything else is a value
 // specialization of the same path integrator, keyed by the exposure's contents.
 #import "pathtrace_internal.h"
 #import "pathtrace_cache.h"
@@ -54,7 +54,7 @@ static inline bool trace_key_equal(BsTraceKey a, BsTraceKey b) {
 typedef struct {
     uint64_t mask;
     unsigned motion, lanes, aovMask;
-    bool deforming, white, generic, ties, studioMIS;
+    bool white, generic, ties, studioMIS;
     bool writePrimary, hasSpheres, surfaceOnly, flatLoop, planarLights, needOrder;
 } BsTraceKeySpec;
 
@@ -83,7 +83,6 @@ static BsPipelineState g_pipe;
 static_assert(((BsAovDefault | BsAovMedia | BsAovLightGroups) >> 23) == 0);
 static inline BsTraceKey trace_key_make(const BsTraceKeySpec *sp) {
     uint64_t flags = ((uint64_t)(sp->motion & 3u) << 0)
-                   | ((uint64_t)(sp->deforming ? 1u : 0u) << 2)
                    | ((uint64_t)(sp->white ? 1u : 0u) << 3)
                    | ((uint64_t)(sp->generic ? 1u : 0u) << 4)
                    | ((uint64_t)(sp->ties ? 1u : 0u) << 5)
@@ -409,7 +408,7 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
     if (aovMask&BsAovLightGroups) aovMask|=BsAovLightGroups;
     BsTraceKey key = trace_key_make(&(BsTraceKeySpec){
         .mask = mask, .motion = motion, .lanes = lanes, .aovMask = aovMask,
-        .deforming = frame->deforming, .white = white, .generic = generic,
+        .white = white, .generic = generic,
         .ties = ties, .studioMIS = frame->studioMIS, .writePrimary = writePrimary,
         .hasSpheres = hasSpheres, .surfaceOnly = surfaceOnly, .flatLoop = flatLoop,
         .planarLights = planarLights, .needOrder = needOrder,

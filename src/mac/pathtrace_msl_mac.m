@@ -25,6 +25,16 @@ static NSString *common_msl(void) {
     return s;
 }
 
+// Keep the tree, intersector and intersection-function tags identical in
+// every library. Only instance motion needs a motion descriptor on the host.
+NSString *bs_trace_traversal_msl(unsigned motion) {
+    return [NSString stringWithFormat:@"#define MOVING %d\n#define DEFORMING %d\n"
+                                      "#define WORLD_TAGS instancing%@%@",
+                                      motion != BsStatic, (motion & BsDeform) != 0,
+                                      (motion & BsRigid) ? @",instance_motion" : @"",
+                                      (motion & BsDeform) ? @",primitive_motion" : @""];
+}
+
 NSString *bs_trace_ids_msl(unsigned motion) {
     static NSString *library[BsTraversalCount];
     if (library[motion]) return library[motion];
@@ -33,7 +43,7 @@ NSString *bs_trace_ids_msl(unsigned motion) {
     };
     static NSString *body;
     if (!body) body = bs_embed_msl(body_bytes, sizeof(body_bytes));
-    NSString *mode = [NSString stringWithFormat:@"#define MOVING %u",motion];
+    NSString *mode = bs_trace_traversal_msl(motion);
     library[motion] = [@[mode,bs_trace_constants(),common_msl(),bs_trace_maps(),bs_trace_ser(),body] componentsJoinedByString:@"\n"];
     return library[motion];
 }
@@ -46,7 +56,7 @@ NSString *bs_trace_pick_msl(unsigned motion) {
     };
     static NSString *body;
     if (!body) body = bs_embed_msl(body_bytes, sizeof(body_bytes));
-    NSString *mode = [NSString stringWithFormat:@"#define MOVING %u\n#define BS_SURFACE_ONLY 1", motion];
+    NSString *mode = [bs_trace_traversal_msl(motion) stringByAppendingString:@"\n#define BS_SURFACE_ONLY 1"];
     library[motion] = [@[mode,bs_trace_constants(),common_msl(),bs_trace_sampling(),bs_trace_maps(),bs_trace_spheres_msl(),bs_trace_ser(),
                          bs_trace_ggx(),dielectric_msl(),bs_trace_openpbr(),bs_trace_fiber(),
                          bs_trace_surface(),bs_trace_spheres_surface_msl(),bs_trace_subsurface(),bs_trace_medium(),
@@ -59,7 +69,7 @@ NSString *bs_trace_ggx_msl(void) {
     static NSString *library;
     if (library) return library;
     // directional_albedo() in pathtrace_ggx.metal.inc references MapBank.
-    library = [@[@"#define MOVING 0",bs_trace_constants(),common_msl(),bs_trace_maps(),bs_trace_ggx()] componentsJoinedByString:@"\n"];
+    library = [@[bs_trace_traversal_msl(BsStatic),bs_trace_constants(),common_msl(),bs_trace_maps(),bs_trace_ggx()] componentsJoinedByString:@"\n"];
     return library;
 }
 
@@ -90,7 +100,7 @@ NSString *bs_trace_svgf_msl(void) {
     NSString *restir = bs_trace_restir();
     NSString *gradOff = extract_msl_fn(restir, @"uint2 gradient_offset(");
     NSString *gradPix = extract_msl_fn(restir, @"uint2 gradient_pixel(");
-    library = [@[@"#define MOVING 0",bs_trace_constants(),common_msl(),bs_trace_environment(),
+    library = [@[bs_trace_traversal_msl(BsStatic),bs_trace_constants(),common_msl(),bs_trace_environment(),
                  gradOff,gradPix,bs_trace_svgf()] componentsJoinedByString:@"\n"];
     return library;
 }
@@ -122,7 +132,7 @@ static NSString *transport_msl(void) {
 NSString *bs_trace_surface_msl(unsigned motion) {
     static NSString *library[BsTraversalCount];
     if (library[motion]) return library[motion];
-    NSString *mode = [NSString stringWithFormat:@"#define MOVING %u\n#define BS_SURFACE_ONLY 1",motion];
+    NSString *mode = [bs_trace_traversal_msl(motion) stringByAppendingString:@"\n#define BS_SURFACE_ONLY 1"];
     library[motion] = [@[mode,bs_trace_constants(),common_msl(),bs_trace_sampling(),bs_trace_maps(),bs_trace_spheres_msl(),bs_trace_ser(),
                          bs_trace_ggx(),dielectric_msl(),bs_trace_openpbr(),bs_trace_fiber(),
                          bs_trace_surface(),bs_trace_spheres_surface_msl(),bs_trace_subsurface(),bs_trace_medium(),
@@ -135,7 +145,7 @@ NSString *bs_trace_surface_msl(unsigned motion) {
 NSString *bs_trace_ray_msl(unsigned motion) {
     static NSString *library[BsTraversalCount];
     if (library[motion]) return library[motion];
-    NSString *mode = [NSString stringWithFormat:@"#define MOVING %u\n#define BS_SURFACE_ONLY 0",motion];
+    NSString *mode = [bs_trace_traversal_msl(motion) stringByAppendingString:@"\n#define BS_SURFACE_ONLY 0"];
     library[motion] = [@[mode,bs_trace_constants(),common_msl(),bs_trace_sampling(),bs_trace_maps(),bs_trace_spheres_msl(),bs_trace_ser(),
                          bs_trace_ggx(),dielectric_msl(),bs_trace_openpbr(),bs_trace_fiber(),
                          bs_trace_surface(),bs_trace_spheres_surface_msl(),bs_trace_subsurface(),bs_trace_medium(),

@@ -6,14 +6,6 @@
 using namespace metal;
 using namespace metal::raytracing;
 
-#if MOVING == 2
-#define REVEAL_TAGS instancing, instance_motion, primitive_motion
-#elif MOVING
-#define REVEAL_TAGS instancing, instance_motion
-#else
-#define REVEAL_TAGS instancing
-#endif
-
 struct Vertex {
     packed_float3 p, n;
     float2 uv;
@@ -72,8 +64,8 @@ static inline auto reveal_intersect(intersector<triangle_data, instancing> q, ra
     return q.intersect(r, tree, mask);
 }
 #if MOVING
-static inline auto reveal_intersect(intersector<triangle_data, REVEAL_TAGS> q, ray r,
-                                    acceleration_structure<REVEAL_TAGS> tree, uint mask, float t) {
+static inline auto reveal_intersect(intersector<triangle_data, WORLD_TAGS> q, ray r,
+                                    acceleration_structure<WORLD_TAGS> tree, uint mask, float t) {
     return q.intersect(r, tree, mask, t);
 }
 #endif
@@ -130,7 +122,7 @@ static inline float pulse_rim(float dist, float center, float width) {
     return 0.72f * exp(-sq(t) * 5.0f) + 0.28f * exp(-sq(t));
 }
 
-kernel void pass_reveal(acceleration_structure<REVEAL_TAGS> tree [[buffer(0)]],
+kernel void pass_reveal(acceleration_structure<WORLD_TAGS> tree [[buffer(0)]],
                         device const Vertex *vertices [[buffer(1)]],
                         device const uint *indices [[buffer(2)]],
                         device const Object *objects [[buffer(3)]],
@@ -157,7 +149,7 @@ kernel void pass_reveal(acceleration_structure<REVEAL_TAGS> tree [[buffer(0)]],
     float slope = u.eye.w;
     float3 eye = u.eye.xyz;
 
-    intersector<triangle_data, REVEAL_TAGS> q;
+    intersector<triangle_data, WORLD_TAGS> q;
     q.assume_geometry_type(geometry_type::triangle);
     q.force_opacity(forced_opacity::opaque);
 
@@ -206,7 +198,7 @@ kernel void pass_reveal(acceleration_structure<REVEAL_TAGS> tree [[buffer(0)]],
             float3 la = float3(mesh[tri[0]].p);
             float3 lb = float3(mesh[tri[1]].p);
             float3 lc = float3(mesh[tri[2]].p);
-#if MOVING == 2
+#if DEFORMING
             if ((o.span.y & kBsTwoPoses) != 0u) {
                 device const Vertex *end_v = mesh + (o.span.y & kBsCountMask);
                 la = 0.5f * (la + float3(end_v[tri[0]].p));

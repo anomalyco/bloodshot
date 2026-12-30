@@ -157,7 +157,7 @@ auto guide_hit(Pinhole scene,
     PinholeQuery test;
     test.assume_geometry_type(geometry_type::triangle);
     auto hit=visible_hit(test,ray(eye,d,0.f,INFINITY),scene,mask,.5f);
-#if MOVING == 2
+#if DEFORMING
     (void)objects; (void)temporal;
     return hit;
 #else
@@ -255,7 +255,7 @@ VirtualGuide virtual_guide(Pinhole scene,device const Object *objects,
         float2 bc=hit.triangle_barycentric_coord;
         if (target.medium.w<=1 || target.lamp.w<=.5f) {
             float3 a=mesh[tri[0]].p, b=mesh[tri[1]].p, c=mesh[tri[2]].p;
-#if MOVING == 2
+#if DEFORMING
             if (target.span.y & kBsTwoPoses) {
                 device const Vertex *end=mesh+(target.span.y & kBsCountMask);
                 a=mix(a,float3(end[tri[0]].p),.5f);
@@ -376,7 +376,7 @@ kernel void seed_di(PinholeTree tree [[buffer(0)]],device const Vertex *vertices
             anchor.write(float4(prim,bc.x,bc.y,float(hit.instance_id+1)),pixel);
         } else {
             float3 a=mesh[tri[0]].p, b=mesh[tri[1]].p, c=mesh[tri[2]].p;
-#if MOVING == 2
+#if DEFORMING
             if (o.span.y & kBsTwoPoses) {
                 device const Vertex *end=mesh+(o.span.y & kBsCountMask);
                 a=mix(a,float3(end[tri[0]].p),.5f);
