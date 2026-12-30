@@ -2,8 +2,8 @@
         float3 pos=r.origin+hit.distance*r.direction;
 #if SPECIALIZE
         bool sphereHit=has_spheres && sphere_is_hit(scene.spheres,hit.instance_id);
-        float3 sphereOutN=float3(0.f,1.f,0.f);
-        if (sphereHit) sphereOutN=sphere_hit_frame(scene.spheres,hit.primitive_id,time,-r.direction,pos);
+        float3 sphereOutN=float3(0.f,1.f,0.f), sphereUnitP=float3(0.f,1.f,0.f);
+        if (sphereHit) sphereOutN=sphere_hit_frame(scene.spheres,hit.primitive_id,time,-r.direction,pos,sphereUnitP);
 #else
         const bool sphereHit=false;
 #endif
@@ -153,7 +153,7 @@
         // The first two bounces never play roulette, so its number is free to pick a thread there.
         float yarn=surfDepth<2u ? bs.w : uniform01(randomKey^0x2f6e2b1du);
 #if SPECIALIZE
-        Surface surf=sphereHit ? sphere_surface(o,bank,scene.spheres,hit.primitive_id,sphereOutN,v,width,foot) :
+        Surface surf=sphereHit ? sphere_surface(o,bank,scene.spheres,hit.primitive_id,sphereOutN,sphereUnitP,v,width,foot) :
                      filtered_surface(o,vertices+o.span.x,indices+o.span.z+3*hit.primitive_id,
                                       bank,hit.triangle_barycentric_coord,v,time,width,foot,allowPom,yarn);
 #else
