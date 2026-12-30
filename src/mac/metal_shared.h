@@ -71,6 +71,21 @@ bool bs_metal_archive_build(id<MTLDevice> device,
                             id<MTLComputePipelineState> __strong *out,
                             NSError **err);
 
+// Opens the embedded AIR MTLLibrary directly from an existing MTLBinaryArchive file via
+// newLibraryWithURL:, avoiding newLibraryWithSource: on warm starts. Returns nil when absent,
+// empty, corrupt, or rejected by the runtime so callers fall back to compiling from source.
+id<MTLLibrary> bs_metal_archive_open_library(id<MTLDevice> device, NSURL *url, double *out_lib_ms);
+
+// Warm fast path: loads `count` named compute kernels directly from an existing
+// `compute-<kind>-*.metallib` binary archive without invoking newLibraryWithSource:.
+// Returns false (with `out` cleared) on any miss, corruption, or disabled cache.
+bool bs_metal_archive_try_load_pipelines(id<MTLDevice> device,
+                                         BsMetalDigest digest,
+                                         const char *kind,
+                                         NSString *const *names,
+                                         size_t count,
+                                         id<MTLComputePipelineState> __strong *out);
+
 // Builds `count` named entry points of `lib` (keyed by `digest`) into `out` through one shared
 // `compute-<kind>-*.metallib` archive.
 bool bs_metal_archive_library_pipelines(id<MTLLibrary> lib,

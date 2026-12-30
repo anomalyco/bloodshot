@@ -179,14 +179,13 @@ static bool r5_ensure_lut(float dropletUm, float gIn, float gBackIn, float wBack
     return true;
 }
 
-bool bs_aether_r5_init(id<MTLLibrary> lib, const BsFireBox *box, char *err, size_t cap) {
+bool bs_aether_r5_init(const BsFireBox *box, char *err, size_t cap) {
     static NSString *const names[R5Count] = {
         @"ae_r5_init", @"ae_r5_gather", @"ae_r5_setup", @"ae_r5_coef_down", @"ae_r5_smooth",
         @"ae_r5_restrict", @"ae_r5_prolong", @"ae_r5_pack_ord", @"ae_r5_pack_full"
     };
     if (!g_r5[R5PackFull] &&
-        !bs_metal_archive_library_pipelines(lib, bs_plume_library_digest(), "aether-r5",
-                                            names, R5Count, 0.0, g_r5, err, cap)) {
+        !bs_plume_compile_pipelines("aether-r5", names, R5Count, g_r5, err, cap)) {
         return false;
     }
     NSUInteger lw = ((NSUInteger)box->grid.x + 1) >> 1;

@@ -31,7 +31,6 @@ void bs_plume_begin_frame(void);
 void bs_plume_slot_forget(unsigned idx);
 BsPlumeSlot *bs_plume_acquire_slot(NSData *key, unsigned sflags, unsigned *outIdx, bool *hit);
 bool bs_plume_ready(char *err, size_t cap);
-id<MTLLibrary> bs_plume_library(void);
 MTLSize bs_plume_cell_count(const BsFireBox *s);
 bool bs_plume_ensure_scratch(MTLSize n, char *err, size_t cap);
 bool bs_plume_storage(BsPlumeSlot *sl, const BsFireBox *s, char *err, size_t cap);

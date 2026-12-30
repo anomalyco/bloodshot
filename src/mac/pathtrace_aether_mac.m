@@ -243,7 +243,7 @@ static bool ae_copy3(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture>
     return true;
 }
 
-bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, unsigned mode,
+bool bs_aether_init(const BsFireBox *box, unsigned flags, unsigned mode,
                     bool hasMoving, bool hasSettle, bool hasVisc, char *err, size_t cap) {
     static NSString *const names[AePipeCount] = {
         @"ae_diverge_open", @"ae_solid_init", @"ae_solid_down", @"ae_mg_smooth", @"ae_mg_restrict",
@@ -257,8 +257,7 @@ bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, un
         @"ae_visc_diffuse", @"ae_apply_moving_solids", @"ae_bake_wavelet", @"predict_fire"
     };
     if (!g_ae.pipes[AePredictFire] &&
-        !bs_metal_archive_library_pipelines(lib, bs_plume_library_digest(), "aether",
-                                            names, AePipeCount, 0.0, g_ae.pipes, err, cap)) {
+        !bs_plume_compile_pipelines("aether", names, AePipeCount, g_ae.pipes, err, cap)) {
         return false;
     }
     NSUInteger w = (NSUInteger)box->grid.x, h = (NSUInteger)box->grid.y, d = (NSUInteger)box->grid.z;
@@ -329,7 +328,7 @@ bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, un
             if (waveChanged) g_ae.waveletBuilt = false;
         }
     }
-    if (!(flags & BsPlumeCoupled) && mode == BS_PLUME_RENDER_NEUMANN_P1 && !bs_aether_r5_init(lib, box, err, cap)) {
+    if (!(flags & BsPlumeCoupled) && mode == BS_PLUME_RENDER_NEUMANN_P1 && !bs_aether_r5_init(box, err, cap)) {
         bs_aether_forget();
         return false;
     }

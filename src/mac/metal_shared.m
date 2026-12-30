@@ -2,6 +2,7 @@
 // Compiled with: -std=c23 -fobjc-arc -Wall -Wextra -Werror
 
 #import "metal_shared.h"
+#import "pathtrace_cache.h"
 #import <Accelerate/Accelerate.h>
 
 #include <math.h>
@@ -58,64 +59,102 @@ static BsMetalDigest g_lib_digest[BS_LIB_CACHE_CAP];
 static bool g_lib_has_digest[BS_LIB_CACHE_CAP];
 static uint64_t g_lib_clock = 0u;
 
-static id<MTLLibrary> bs_metal_get_library(id<MTLDevice> dev, NSString *source,
-                                           BsMetalDigest *out_digest, double *out_lib_ms,
-                                           NSError **out_err) {
-    id<MTLLibrary> lib = nil;
-    int slot = -1;
-    const NSUInteger len = source.length;
-    bool hashed = false;
-    NSUInteger h = 0u;
-    if (out_lib_ms) *out_lib_ms = 0.0;
-    pthread_mutex_lock(&g_lib_mu);
+// Slots may hold a cached SHA-256 digest with `g_lib_val[i] == nil` when a warm
+// MTLBinaryArchive hit avoids calling newLibraryWithSource: altogether.
+static int bs_lib_find_locked(id<MTLDevice> dev, NSString *source, NSUInteger len,
+                              int *out_victim, NSUInteger *out_hash, bool *out_hashed) {
     for (int i = 0; i < BS_LIB_CACHE_CAP; ++i) {
         if (g_lib_dev[i] == dev && g_lib_source[i] == source) {
             g_lib_tick[i] = ++g_lib_clock;
-            lib = g_lib_val[i];
-            slot = i;
-            break;
+            return i;
         }
     }
-    if (!lib) {
-        int victim = 0;
-        uint64_t oldest = UINT64_MAX;
-        for (int i = 0; i < BS_LIB_CACHE_CAP; ++i) {
-            if (!g_lib_val[i]) {
-                victim = i;
-                oldest = 0u;
-                continue;
-            }
-            if (g_lib_dev[i] == dev && g_lib_len[i] == len) {
-                if (!hashed) { h = source.hash; hashed = true; }
-                if (g_lib_hash[i] == h && [g_lib_source[i] isEqualToString:source]) {
-                    g_lib_tick[i] = ++g_lib_clock;
-                    lib = g_lib_val[i];
-                    slot = i;
-                    break;
-                }
-            }
-            if (g_lib_tick[i] < oldest) {
-                oldest = g_lib_tick[i];
-                victim = i;
+    int victim = 0;
+    uint64_t oldest = UINT64_MAX;
+    bool hashed = false;
+    NSUInteger h = 0u;
+    for (int i = 0; i < BS_LIB_CACHE_CAP; ++i) {
+        if (!g_lib_source[i]) {
+            victim = i;
+            oldest = 0u;
+            continue;
+        }
+        if (g_lib_dev[i] == dev && g_lib_len[i] == len) {
+            if (!hashed) { h = source.hash; hashed = true; }
+            if (g_lib_hash[i] == h && [g_lib_source[i] isEqualToString:source]) {
+                g_lib_tick[i] = ++g_lib_clock;
+                *out_hash = h;
+                *out_hashed = true;
+                return i;
             }
         }
-        if (!lib) {
-            const bool measure = out_lib_ms && getenv("BLOODSHOT_GPU_INFO") != NULL;
-            const uint64_t t0 = measure ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0u;
-            lib = [dev newLibraryWithSource:source options:nil error:out_err];
-            if (measure && lib)
-                *out_lib_ms = (double)(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) * 1.0e-6;
-            if (lib) {
-                if (!hashed) h = source.hash;
-                g_lib_dev[victim] = dev;
-                g_lib_source[victim] = [source copy];
-                g_lib_len[victim] = len;
-                g_lib_hash[victim] = h;
-                g_lib_tick[victim] = ++g_lib_clock;
-                g_lib_val[victim] = lib;
-                g_lib_has_digest[victim] = false;
+        if (g_lib_tick[i] < oldest) {
+            oldest = g_lib_tick[i];
+            victim = i;
+        }
+    }
+    *out_victim = victim;
+    *out_hash = h;
+    *out_hashed = hashed;
+    return -1;
+}
+
+static void bs_lib_init_slot_locked(int slot, id<MTLDevice> dev, NSString *source,
+                                    NSUInteger len, NSUInteger h, bool hashed) {
+    g_lib_dev[slot] = dev;
+    g_lib_source[slot] = [source copy];
+    g_lib_len[slot] = len;
+    g_lib_hash[slot] = hashed ? h : source.hash;
+    g_lib_tick[slot] = ++g_lib_clock;
+    g_lib_val[slot] = nil;
+    g_lib_has_digest[slot] = false;
+}
+
+static BsMetalDigest bs_metal_get_digest(id<MTLDevice> dev, NSString *source) {
+    const NSUInteger len = source.length;
+    int victim = 0;
+    NSUInteger h = 0u;
+    bool hashed = false;
+    pthread_mutex_lock(&g_lib_mu);
+    int slot = bs_lib_find_locked(dev, source, len, &victim, &h, &hashed);
+    if (slot < 0) {
+        slot = victim;
+        bs_lib_init_slot_locked(slot, dev, source, len, h, hashed);
+    }
+    if (!g_lib_has_digest[slot]) {
+        g_lib_digest[slot] = bs_metal_library_digest(dev, nil, source);
+        g_lib_has_digest[slot] = true;
+    }
+    const BsMetalDigest d = g_lib_digest[slot];
+    pthread_mutex_unlock(&g_lib_mu);
+    return d;
+}
+
+static id<MTLLibrary> bs_metal_get_library(id<MTLDevice> dev, NSString *source,
+                                           BsMetalDigest *out_digest, double *out_lib_ms,
+                                           NSError **out_err) {
+    const NSUInteger len = source.length;
+    int victim = 0;
+    NSUInteger h = 0u;
+    bool hashed = false;
+    if (out_lib_ms) *out_lib_ms = 0.0;
+    pthread_mutex_lock(&g_lib_mu);
+    int slot = bs_lib_find_locked(dev, source, len, &victim, &h, &hashed);
+    id<MTLLibrary> lib = slot >= 0 ? g_lib_val[slot] : nil;
+    if (!lib) {
+        const bool measure = out_lib_ms && getenv("BLOODSHOT_GPU_INFO") != NULL;
+        const uint64_t t0 = measure ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0u;
+        lib = [dev newLibraryWithSource:source options:nil error:out_err];
+        if (measure && lib)
+            *out_lib_ms = (double)(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) * 1.0e-6;
+        if (lib) {
+            if (slot < 0) {
                 slot = victim;
+                bs_lib_init_slot_locked(slot, dev, source, len, h, hashed);
+            } else {
+                g_lib_tick[slot] = ++g_lib_clock;
             }
+            g_lib_val[slot] = lib;
         }
     }
     if (lib && out_digest && slot >= 0) {
@@ -130,35 +169,17 @@ static id<MTLLibrary> bs_metal_get_library(id<MTLDevice> dev, NSString *source,
 }
 
 id<MTLComputePipelineState> bs_metal_compile_pipeline(NSString *source, NSString *fn_name, char *err_buf, size_t err_cap) {
-    id<MTLDevice> dev = bs_metal_device();
-    if (!dev) {
-        bs_err_set(err_buf, err_cap, "MTLCreateSystemDefaultDevice returned nil");
-        return nil;
-    }
     if (!source) {
         bs_err_set(err_buf, err_cap, "nil Metal shader source");
         return nil;
     }
-    char what[160];
-    NSError *err = nil;
-    id<MTLLibrary> lib = bs_metal_get_library(dev, source, NULL, NULL, &err);
-    if (!lib) {
-        snprintf(what, sizeof(what), "failed compiling the Metal library of %s", fn_name.UTF8String);
-        bs_err_set_ns(err_buf, err_cap, what, err);
+    if (!fn_name || fn_name.length == 0u) {
+        bs_err_set(err_buf, err_cap, "empty Metal entry point name");
         return nil;
     }
-    id<MTLFunction> fn = [lib newFunctionWithName:fn_name];
-    if (!fn) {
-        snprintf(what, sizeof(what), "missing Metal entry point %s", fn_name.UTF8String);
-        bs_err_set(err_buf, err_cap, what);
-        return nil;
-    }
-    id<MTLComputePipelineState> pipeline = [dev newComputePipelineStateWithFunction:fn error:&err];
-    if (!pipeline) {
-        snprintf(what, sizeof(what), "failed creating the Metal pipeline %s", fn_name.UTF8String);
-        bs_err_set_ns(err_buf, err_cap, what, err);
-    }
-    return pipeline;
+    id<MTLComputePipelineState> pipeline = nil;
+    return bs_metal_compile_pipelines(source, "single", &fn_name, 1u, &pipeline, err_buf, err_cap)
+        ? pipeline : nil;
 }
 
 bool bs_metal_compile_pipelines(NSString *source,
@@ -176,13 +197,22 @@ bool bs_metal_compile_pipelines(NSString *source,
         bs_err_set(err_buf, err_cap, "invalid Metal shader batch");
         return false;
     }
-    NSError *err = nil;
+    const bool use_cache = !bs_cache_disabled();
     BsMetalDigest digest = {0, 0};
+    if (use_cache) {
+        digest = bs_metal_get_digest(dev, source);
+        if (bs_metal_archive_try_load_pipelines(dev, digest, kind, names, count, out))
+            return true;
+    }
+    NSError *err = nil;
     double lib_ms = 0.0;
-    id<MTLLibrary> lib = bs_metal_get_library(dev, source, &digest, &lib_ms, &err);
+    id<MTLLibrary> lib = bs_metal_get_library(dev, source, use_cache ? &digest : NULL, &lib_ms, &err);
     if (!lib) {
         char what[160];
-        snprintf(what, sizeof(what), "failed compiling the %s Metal library", kind);
+        if (count == 1u && names[0] && strcmp(kind, "single") == 0)
+            snprintf(what, sizeof(what), "failed compiling the Metal library of %s", names[0].UTF8String);
+        else
+            snprintf(what, sizeof(what), "failed compiling the %s Metal library", kind);
         bs_err_set_ns(err_buf, err_cap, what, err);
         return false;
     }

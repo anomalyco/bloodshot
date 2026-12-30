@@ -320,6 +320,50 @@ bool bs_metal_archive_build(id<MTLDevice> device,
     return ok;
 }
 
+id<MTLLibrary> bs_metal_archive_open_library(id<MTLDevice> device, NSURL *url, double *out_lib_ms) {
+    if (out_lib_ms) *out_lib_ms = 0.0;
+    const char *dst = (device && url) ? url.fileSystemRepresentation : NULL;
+    if (!dst) return nil;
+    struct stat st;
+    if (stat(dst, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return nil;
+    const bool measure = out_lib_ms && getenv("BLOODSHOT_GPU_INFO") != NULL;
+    const uint64_t t0 = measure ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0u;
+    NSError *ignored = nil;
+    id<MTLLibrary> lib = [device newLibraryWithURL:url error:&ignored];
+    if (measure && lib) *out_lib_ms = archive_ms_since(t0);
+    return lib;
+}
+
+bool bs_metal_archive_try_load_pipelines(id<MTLDevice> device,
+                                         BsMetalDigest digest,
+                                         const char *kind,
+                                         NSString *const *names,
+                                         size_t count,
+                                         id<MTLComputePipelineState> __strong *out) {
+    if (!device || !kind || !kind[0] || !names || !out || count == 0u) return false;
+    for (size_t i = 0; i < count; ++i) out[i] = nil;
+    NSURL *url = bs_metal_archive_url(kind, digest, names, count);
+    if (!url) return false;
+    double lib_ms = 0.0;
+    id<MTLLibrary> lib = bs_metal_archive_open_library(device, url, &lib_ms);
+    if (!lib) return false;
+    NSMutableArray<MTLComputePipelineDescriptor *> *descs = [NSMutableArray arrayWithCapacity:count];
+    for (size_t i = 0; i < count; ++i) {
+        id<MTLFunction> fn = names[i] ? [lib newFunctionWithName:names[i]] : nil;
+        if (!fn || fn.functionType != MTLFunctionTypeKernel) return false;
+        MTLComputePipelineDescriptor *p = [MTLComputePipelineDescriptor new];
+        p.computeFunction = fn;
+        [descs addObject:p];
+    }
+    const bool logInfo = getenv("BLOODSHOT_GPU_INFO") != NULL;
+    const uint64_t tPso = logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0u;
+    if (!archive_try_load(device, descs, url, url.fileSystemRepresentation, out)) return false;
+    if (logInfo)
+        fprintf(stderr, "metal: pso kind=%s n=%zu hit=warm lib_ms=%.1f pso_ms=%.1f\n",
+                kind, count, lib_ms, archive_ms_since(tPso));
+    return true;
+}
+
 bool bs_metal_archive_library_pipelines(id<MTLLibrary> lib,
                                         BsMetalDigest digest,
                                         const char *kind,
@@ -360,7 +404,10 @@ bool bs_metal_archive_library_pipelines(id<MTLLibrary> lib,
     };
     NSError *err = nil;
     if (!bs_metal_archive_build(lib.device, descs, url, &opts, out, &err)) {
-        snprintf(what, sizeof(what), "failed creating the %s Metal pipelines", kind);
+        if (count == 1u && names[0] && strcmp(kind, "single") == 0)
+            snprintf(what, sizeof(what), "failed creating the Metal pipeline %s", names[0].UTF8String);
+        else
+            snprintf(what, sizeof(what), "failed creating the %s Metal pipelines", kind);
         bs_err_set_ns(err_buf, err_cap, what, err);
         return false;
     }

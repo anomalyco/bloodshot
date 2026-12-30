@@ -129,7 +129,7 @@ static bool distill_one(BsTrace *frame,const BsObject *source,const BsPlumeExt *
     bool hasSettle=!coupled && box.solver.z>0.f;
     bool hasVisc=visc>0.f;
     if ((sflags || rmode || hasMov || hasSettle || hasVisc) &&
-        !bs_aether_init(bs_plume_library(),&box,sflags,rmode,hasMov,hasSettle,hasVisc,err,cap)) {
+        !bs_aether_init(&box,sflags,rmode,hasMov,hasSettle,hasVisc,err,cap)) {
         bs_plume_slot_forget(slotIdx);
         return false;
     }
