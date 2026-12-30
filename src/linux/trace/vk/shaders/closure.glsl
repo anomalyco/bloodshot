@@ -274,10 +274,11 @@ Closure finish(uint id, Surface s, vec3 view) {
         vec3 st = inst ? saturate(objects[id].spec_tint.xyz) : vec3(1.0);
         float diel = min(1.0, f0 * sw);
         vec3 dielF0 = min(vec3(1.0), diel * st);
+        float wetScale = hasDetail ? 1.0 - 0.94 * s.water : 1.0;
         l.tailDiel = min(1.0, sw * saturate(25.0 * f0));
-        l.f0Diel = dielF0;
+        l.f0Diel = dielF0 * wetScale;
         l.tail = mix(l.tailDiel, 1.0, s.metal);
-        l.f0 = mix(dielF0, s.base, s.metal);
+        l.f0 = mix(dielF0, s.base, s.metal) * wetScale;
         l.kd *= 1.0 - s.metal;
         under = peak(l.kd);
         if (peak(l.f0) > 0.0 || l.tail > 0.0 || l.coat > 0.0) {

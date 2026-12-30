@@ -21,6 +21,8 @@ layout(constant_id=18) const bool hasMist=false;
 layout(constant_id=19) const bool hasPrio=false;
 layout(constant_id=20) const bool hasAir=false;
 layout(constant_id=21) const bool hasSkin=false;
+layout(constant_id=22) const bool hasPane=false;
+layout(constant_id=23) const bool hasDetail=false;
 
 struct Object {
     vec4 x,y,z,offset,base,emit,medium,finish,optic,detail,maps,pbr,coat,film;
@@ -64,7 +66,7 @@ layout(binding=8) uniform accelerationStructureEXT scene;
 layout(binding=9) uniform sampler2D atlas;
 layout(push_constant) uniform Tile { uint origin,rows,first,end; } tile;
 
-const uint none=0xffffffffu;
+const uint none=0xffffffffu,paneImage=0xfffffffdu;
 const float pi=3.141592653589793,tau=2.*pi,far=1.e30;
 struct Ray { vec3 o,d; };
 struct Hit { float t; vec2 uv; uint id,tri; };
@@ -72,7 +74,7 @@ struct Net { uint seed,index; };
 struct Surface {
     mat3 axes,coatAxes;
     vec3 point,geometric,base,emission;
-    float rough,coatRough,coatWiden,metal,ao,footprint,err;
+    float rough,coatRough,coatWiden,metal,water,ao,footprint,err;
     bool front;
     vec3 level;
     vec2 tissue;
@@ -108,9 +110,10 @@ uint hash32(uint x) {
     return x^(x>>16);
 }
 float number(uint x) { return (float(x>>9)+.5)/8388608.; }
-float draw(Net n,uint axis) {
-    uint k=n.seed+axis;
-    if ((cam.mode&4u)!=0u || axis>=96u) return number(hash32(k+0x9e3779b9u*n.index));
+float draw(Net n,uint dimension) {
+    uint k=n.seed+dimension,axis=dimension;
+    if (dimension>=96u) axis=(hasPane && dimension>=512u) ? dimension-512u+96u : 128u;
+    if ((cam.mode&4u)!=0u || axis>=128u) return number(hash32(k+0x9e3779b9u*n.index));
     k=hash32(k);
     uint x=(tables.net[64u*n.index+axis/2u]>>(16u*(axis&1u)))&65535u;
     x^=x*0x3d20adeau;
@@ -134,8 +137,8 @@ Lens lensAt(float time) {
     vec4 q=cam.aim+(cam.closeAim-cam.aim)*t;
     vec3 f=unit(q.xyz-p.xyz);
     float spin=cam.bank.y-cam.bank.x;
-    float turns=spin/360.;
-    float wrap=sign(turns)*floor(abs(turns)+.5);
+    float sa=abs(spin),sn=floor(sa/360.);
+    float wrap=sign(spin)*(sn+step(180.,sa-360.*sn));
     vec3 r=cameraRight(f,cam.bank.x+t*(spin-360.*wrap));
     if (hasCamMotion && t>0.) {
         vec3 a=unit(cam.aim.xyz-cam.eye.xyz);

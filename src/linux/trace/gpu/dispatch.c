@@ -132,7 +132,10 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
   SharedCache *sc=cache_get(g->device);
   Kernels *psos=sc ? compile(g,sc,key,c[BS_CAM_DI_CANDIDATES] && (e->world->light_count || e->world->dome),passes>0) : NULL;
   if (!psos) return "cannot initialize wgpu tracer";
-  Batch packet={.width=e->width,.height=e->height,.mode=e->control,.panes=e->world->panes};
+  // Bit 16 asks trace.wgsl.inc to average primary guides across samples, matching
+  // integrate.c's (e->guide && !e->budget) even at denoise_passes == 0 (PassReveal3D/AOVs).
+  uint32_t mode_bits=e->control|((e->guide && !e->budget) ? 0x10000u : 0u);
+  Batch packet={.width=e->width,.height=e->height,.mode=mode_bits,.panes=e->world->panes};
   bs_push(g);
   const char *err=pt_pack(g,b,e->world,layout,&packet);
   if (!bs_pop(g)) {
@@ -165,11 +168,14 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
   err=pt_volume(g,b,w,&packet,&extra);
   if (err) return err;
   // Keep Pixel at 96 bytes: store the optional glossy lobe plane right after
-  // the diffuse strip, and the optional eye-media AOV plane right after that.
+  // the diffuse strip, and the optional eye-media/matte AOV plane right after
+  // that (matte coverage lives in the unused worst.xyz of the same plane).
   bool split=c[BS_CAM_DENOISE_PASSES]!=0;
   bool media=e->media!=NULL;
+  bool matte=e->matte!=NULL;
+  bool aov_plane=media || matte;
   size_t media_plane=split ? 2 : 1;
-  size_t planes=media_plane+(media ? 1 : 0);
+  size_t planes=media_plane+(aov_plane ? 1 : 0);
   WGPULimits limits=WGPU_LIMITS_INIT;
   bool have_limits=wgpuDeviceGetLimits(g->device,&limits)==WGPUStatus_Success;
   uint32_t ubo_align=have_limits ? limits.minUniformBufferOffsetAlignment : 0u;
@@ -182,7 +188,7 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
   bool has_aov=aov_dir && aov_dir[0]!='\0';
   // Keep raw strip readback only when AOVs, PassReveal3D, media, or CPU
   // filtering actually consume host-side guides or pre-denoise lobes.
-  bool need_host_raw=!gpu_denoise || has_aov || reveal_active || media;
+  bool need_host_raw=!gpu_denoise || has_aov || reveal_active || aov_plane;
   bool defer_out=gpu_denoise && has_aov;
   size_t n=(size_t)max_rows*e->width*planes*sizeof(Pixel);
   size_t frame_bytes=(size_t)e->width*e->height*sizeof(V4);
@@ -343,9 +349,10 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
         if (e->glossy) { e->output[offset+j]=p->total; e->glossy[offset+j]=out[size+j].total; }
         else e->output[offset+j]=p->total+out[size+j].total;
       } else e->output[offset+j]=p->total;
-      if (media) {
+      if (aov_plane) {
         const Pixel *mp=out+media_plane*size+j;
-        e->media[offset+j]=(PtMedia){mp->total.xyz,mp->normal_z.xyz,mp->tint_rough.xyz};
+        if (media) e->media[offset+j]=(PtMedia){mp->total.xyz,mp->normal_z.xyz,mp->tint_rough.xyz};
+        if (matte) e->matte[offset+j]=mp->worst.xyz;
       }
       if (e->budget) {
         Guide *guide=e->guide+offset+j;
@@ -393,6 +400,7 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
     }
   }
   if (!err && split && e->glossy && !e->denoised) e->has_glossy=true;
+  if (!err && matte) e->has_matte=true;
   if (!err && getenv("BLOODSHOT_GPU_INFO")) {
     size_t table=b->nodes.capacity+b->indices.capacity+b->vertices.capacity+b->atlas.capacity;
     size_t allocated=sc->tables.size+b->batch.size+b->objects.size+b->result.size+b->read.size+b->aux.size+
