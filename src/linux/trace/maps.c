@@ -536,14 +536,19 @@ void pt_retain(Maps *m) {
   }
 }
 static inline unsigned wrap(int i,int n,unsigned mode) {
-  if ((unsigned)i<(unsigned)n) return i;
-  if (mode==1) return i<0 ? 0 : n-1;
-  int period=mode==2 ? 2*n : n;
-  i%=period;
-  if (i<0) i+=period;
-  return i>=n ? period-1-i : i;
+  if ((unsigned)i<(unsigned)n) return (unsigned)i;
+  if (mode==1) return i<0 ? 0u : (unsigned)(n-1);
+  unsigned period=mode==2 ? 2u*(unsigned)n : (unsigned)n;
+  unsigned r;
+  if ((period&(period-1u))==0u) {
+    r=(unsigned)i&(period-1u);
+  } else {
+    int m=i%(int)period;
+    r=(unsigned)(m<0 ? m+(int)period : m);
+  }
+  return r>=(unsigned)n ? period-1u-r : r;
 }
-static V sample(const Mips *p,unsigned mode,unsigned level,V2 uv) {
+static inline V sample(const Mips *p,unsigned mode,unsigned level,V2 uv) {
   int w=(p->width+(1u<<level)-1)>>level,h=(p->height+(1u<<level)-1)>>level;
   V2 xy=uv*(V2){w,h}-.5f;
   int x=(int)floorf(xy.x),y=(int)floorf(xy.y);
@@ -602,6 +607,10 @@ V pt_tex(const Maps *m,float ref,bool color,V2 uv,V2 dx,V2 dy) {
   float lod=log2f(minor);
   if (lod>=p->levels-1) return p->pixels[p->levels-1][0];
   unsigned l=(unsigned)lod,n=(unsigned)bound(ceilf(major/minor-.05f),1,16);
+  if (n==1u) {
+    V a0=sample(p,mode,l,uv);
+    return lod==l ? a0 : mix(a0,sample(p,mode,l+1,uv),lod-l);
+  }
   V2 axis=xx>yy ? (V2){large-yy,xy} : (V2){xy,large-xx};
   axis*=major/(hi(1.e-15f,sqrtf(axis.x*axis.x+axis.y*axis.y))*size);
   V sum=rgb(0);
@@ -612,7 +621,7 @@ V pt_tex(const Maps *m,float ref,bool color,V2 uv,V2 dx,V2 dy) {
   }
   return sum/n;
 }
-static float sample_alpha(const Mips *p,unsigned mode,unsigned level,V2 uv) {
+static inline float sample_alpha(const Mips *p,unsigned mode,unsigned level,V2 uv) {
   int w=(p->width+(1u<<level)-1)>>level,h=(p->height+(1u<<level)-1)>>level;
   V2 xy=uv*(V2){w,h}-.5f;
   int x=(int)floorf(xy.x),y=(int)floorf(xy.y);
@@ -654,6 +663,10 @@ float pt_tex_a(const Maps *m,float ref,bool color,V2 uv,V2 dx,V2 dy) {
   float lod=log2f(minor);
   if (lod>=p->levels-1) return p->alpha[p->levels-1][0];
   unsigned l=(unsigned)lod,n=(unsigned)bound(ceilf(major/minor-.05f),1,16);
+  if (n==1u) {
+    float a0=sample_alpha(p,mode,l,uv);
+    return lod==l ? a0 : lerp(a0,sample_alpha(p,mode,l+1,uv),lod-l);
+  }
   V2 axis=xx>yy ? (V2){large-yy,xy} : (V2){xy,large-xx};
   axis*=major/(hi(1.e-15f,sqrtf(axis.x*axis.x+axis.y*axis.y))*size);
   float sum=0.f;

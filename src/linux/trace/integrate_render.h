@@ -107,6 +107,7 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   if (!e.output || (need_guide && !e.guide) || (need_media && !e.media) || (need_matte && !e.matte) || (need_groups && !e.groups) || (need_denoise && (!e.glossy || !tmp))) {
     error="Scene3D plate allocation failed"; goto done;
   }
+  bool need_ggx=false,need_aniso=false;
   for (unsigned j=0;j<world.count+world.sphere_clouds;j++) {
     const Object *o=&world.objects[j];
     const Material *m=&o->m;
@@ -114,8 +115,17 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
     const BsMatExt *me=o->ext;
     bool painted=j<world.count && ((o->canopy ? o->canopy : &world.bank->meshes[o->mesh])->span.count&PaintBit)!=0u;
     if ((m->film.w!=1.f && m->surface.z>0.f) || m->emit.w || m->finish.x ||
-        m->pbr.x!=0.f || m->pbr.z!=0.f || painted || (me && me->present_bits)) { pt_init_ggx(); break; }
+        m->pbr.x!=0.f || m->pbr.z!=0.f || painted || (me && me->present_bits)) {
+      need_ggx=true;
+      if (m->optic.x!=0.f || (m->cone.w>=9.f && m->cone.w<=12.f) ||
+          (me && (me->weave_warp || (me->present_bits&(1u<<BS_MAT_EXT_ANISOTROPY))))) {
+        need_aniso=true;
+        break;
+      }
+    }
   }
+  if (need_aniso) pt_init_ggx_aniso();
+  else if (need_ggx) pt_init_ggx();
   pt_init_samples();
   s->stellar=world.stellar && !c[BS_CAM_DENOISE_PASSES];
   e.lens=pt_lens(c,0);

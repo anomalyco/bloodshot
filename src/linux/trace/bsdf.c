@@ -51,17 +51,28 @@ static void slice(void *unused,unsigned k) {
     }
   }
 }
-static void initialize(void) {
+// Isotropic materials only ever read lut[0]; defer slices 1..49 until a world
+// (or GPU LUT upload) actually needs anisotropic GGX energy.
+static void init_iso(void) {
   for (unsigned j=0;j<Samples;j++)
     points[j]=disk((j+.5f)/Samples,((__builtin_bitreverse32(j)>>23)+.5f)/Samples);
-  bs_rows(Stretch*Headings,slice,NULL);
+  slice(NULL,0);
+}
+static void slice_aniso(void *unused,unsigned k) { slice(unused,k+1u); }
+static void init_aniso(void) {
+  pt_init_ggx();
+  bs_rows(Stretch*Headings-1u,slice_aniso,NULL);
 }
 void pt_init_ggx(void) {
   static pthread_once_t once=PTHREAD_ONCE_INIT;
-  pthread_once(&once,initialize);
+  pthread_once(&once,init_iso);
+}
+void pt_init_ggx_aniso(void) {
+  static pthread_once_t once=PTHREAD_ONCE_INIT;
+  pthread_once(&once,init_aniso);
 }
 const void *pt_energy(size_t *n) {
-  pt_init_ggx();
+  pt_init_ggx_aniso();
   *n=sizeof lut;
   return lut;
 }
@@ -75,6 +86,7 @@ static inline V2 tap(unsigned k,float u,float v) {
 static V2 energy(V v,float rough,float aniso) {
   float x=sqrtf(sat(v.z))*(Rows-1),y=sat(rough)*(Rows-1);
   if (!aniso) return tap(0,x,y);
+  pt_init_ggx_aniso();
   float aspect=sqrtf(1-.92f*fabsf(aniso));
   float s=sat((1-aspect)/(1-sqrtf(.08f)))*(Stretch-1);
   float t=sat(sq(aniso<0 ? v.y : v.x)/hi(1.e-7f,sq(v.x)+sq(v.y)))*(Headings-1);
@@ -133,10 +145,10 @@ static V return_path(V4 cp,float mu,V albedo,V fraction) {
 Lobes pt_finish(const Material *m,const Surface *s,V view) {
   bool inst=m->finish.w==0;
   Lobes l={.m=m,.frame=s->frame,.coat_frame=s->coat_frame,.view=project(s->frame,view),
-           .coat_view=project(s->coat_frame,view),.kd=s->base,.substrate=rgb(1),
+           .kd=s->base,.substrate=rgb(1),
            .weft_boost=rgb(1),.diffuse_rough=inst ? sat(m->surface.y) : 0.f};
   l.view.z=hi(l.view.z,.00001f);
-  l.coat_view.z=hi(l.coat_view.z,.00001f);
+  l.coat_view=l.view;
   if (s->strand.y) {
     float n=m->optic.x>0 ? hi(.10f,m->optic.x) : .30f;
     l.fiber=true; l.strand=pt_fiber(s,view,n);
@@ -149,6 +161,10 @@ Lobes pt_finish(const Material *m,const Surface *s,V view) {
   const BsMatExt *ext=inst ? s->ext : NULL;
   uint32_t eb=ext ? ext->present_bits : 0u;
   l.coat=inst ? s->coat : 0;
+  if (l.coat>0.f && m->scatter.w!=0.f) {
+    l.coat_view=project(s->coat_frame,view);
+    l.coat_view.z=hi(l.coat_view.z,.00001f);
+  }
   l.through=inst ? hi(0.f,m->lamp.z) : 0;
   float sw=inst ? hi(0.f,m->surface.z) : 1.f;
   V st=inst ? clip(m->spec_tint.xyz) : rgb(1.f);
@@ -194,8 +210,13 @@ Lobes pt_finish(const Material *m,const Surface *s,V view) {
   // Relief the coat shares with the base has widened the base already.
   float coat_add=l.coat>0 ? 2*l.coat*hi(0.f,sq(sq(coat_rough))-s->coat_widen) : 0.f;
   if (l.coat>0) alpha=sqrtf(lo(1,sq(alpha)+coat_add));
-  l.alpha=slopes(alpha,sqrtf(1-.92f*fabsf(aniso)));
-  if (aniso<0) l.alpha=l.alpha.yx;
+  if (aniso==0.f) {
+    float a=hi(.0004f,alpha);
+    l.alpha=(V2){a,a};
+  } else {
+    l.alpha=slopes(alpha,sqrtf(1-.92f*fabsf(aniso)));
+    if (aniso<0) l.alpha=l.alpha.yx;
+  }
   float weft_a=alpha;
   if (dual_weave) {
     weft_a=sq(s->weft_rough);
@@ -204,7 +225,8 @@ Lobes pt_finish(const Material *m,const Surface *s,V view) {
     if (s->weft<0) l.weft_alpha=l.weft_alpha.yx;
   }
   if (m->finish.w<0) return l;
-  float f0_raw=lerp(normal_r(base_ior),normal_r(base_ior/coat_param.w),l.coat);
+  float f0_base=normal_r(base_ior);
+  float f0_raw=l.coat>0.f ? lerp(f0_base,normal_r(base_ior/coat_param.w),l.coat) : f0_base;
   float dielectric=lo(1.f,f0_raw*sw);
   float wet_scale=1-.94f*s->water;
   V diel_f0=vmin(rgb(1.f),dielectric*st);
@@ -231,8 +253,7 @@ Lobes pt_finish(const Material *m,const Surface *s,V view) {
   l.kd*=(1-s->metal)*s->ao;
   float under=peak(l.kd);
   if (peak(l.f0) || l.coat || peak(l.tail) || has_fiber_cloth) {
-    l.pc=.15f*l.coat;
-    l.ps=(1-l.pc)*bound(peak(l.f0)/(peak(l.f0)+peak(l.kd)+1.e-6f),.16f,1);
+    float r_alpha=sqrtf(alpha);
     V albedo=rgb(0);
     if (has_fiber_cloth) {
       // Dual-lobe microcylinder R + TT: crisp Fresnel-scaled R above a
@@ -269,7 +290,7 @@ Lobes pt_finish(const Material *m,const Surface *s,V view) {
       }
       l.substrate=clip((rgb(1.f)-e_rd)*(1.f-tt_w));
     } else {
-      V2 e=energy(l.view,sqrtf(alpha),aniso);
+      V2 e=energy(l.view,r_alpha,aniso);
       l.boost=1+l.f0*((1-e.x)/hi(.0001f,e.x));
       albedo=l.boost*(l.f0*e.x+(1-l.f0)*(l.tail*e.y));
       // Only the dielectric share sits above the (1 - metallic) diffuse substrate.
@@ -305,7 +326,7 @@ Lobes pt_finish(const Material *m,const Surface *s,V view) {
     under=wt;
     if (wt>1.e-6f) {
       l.pc=l.coat>0 ? bound(wc/wt,l.coat*lerp(.25f,.05f,coat_rough),.95f) : 0;
-      l.ps=ws<=1.e-6f ? 0 : (1-l.pc)*(wd<=1.e-6f ? 1 : bound(ws/hi(ws+wd,1.e-6f),lerp(.25f,.05f,sqrtf(alpha)),.98f));
+      l.ps=ws<=1.e-6f ? 0 : (1-l.pc)*(wd<=1.e-6f ? 1 : bound(ws/hi(ws+wd,1.e-6f),lerp(.25f,.05f,r_alpha),.98f));
     } else {
       l.pc=0; l.ps=0;
     }

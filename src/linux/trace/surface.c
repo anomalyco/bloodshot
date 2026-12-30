@@ -116,11 +116,10 @@ void pt_specialize(World *w) {
 }
 typedef struct {
   Triangle t;
-  V normal;
+  V normal,raw_normal;
   Pose pose;
   Span span;
   const float *a,*b,*c;
-  float radial;
 } Face;
 static Face face(const World *w,Hit h,float time) {
   const Object *o=w->objects+h.id;
@@ -135,7 +134,7 @@ static Face face(const World *w,Hit h,float time) {
   // Exactly preserve a constant normal instead of interpolating roundoff.
   V normal=constant(na,nb,nc) ? na : (1-h.u-h.v)*na+h.u*nb+h.v*nc;
   V n=shading(o->moves ? dual(pose.b) : o->dual,normal,t.g);
-  return (Face){t,n,pose,span,a,b,c,norm(normal)};
+  return (Face){t,n,normal,pose,span,a,b,c};
 }
 // A tube resolves the chord intercepted by the ray. A ribbon represents
 // a bed of parallel fibres. Both have the same root-to-tip (+V) axis.
@@ -152,7 +151,8 @@ static void strand(Surface *s,Face f,V view,float time) {
   if (a[7]==b[7] && b[7]==c[7]) {
     axis=s->geometric*(entry==(a[7]>.5f) ? 1 : -1);
   } else if (turn>0 && x[7]==y[7] && (a[6]==b[6] || b[6]==c[6] || a[6]==c[6])) {
-    V radial=f.normal*(entry ? f.radial : -f.radial);
+    float rlen=norm(f.raw_normal);
+    V radial=f.normal*(entry ? rlen : -rlen);
     h=pt_fiber_impact(axis,view,radial,edge,turn);
   } else {
     radius=RibbonRadius;
@@ -229,6 +229,17 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
   Surface s={f,f,point(pose,local),local,g,m->base.xyz,m->emit.xyz,m->base.w,m->optic.y,0.f,m->emit.w,0,1.f,width,front,n,
       {1,0},{0,0},0.f,0.f,m->base.w,rgb(1.f),m->finish.x,NULL,NULL,{0},
       tri_pos_err(pose.b,t.a,t.ab,t.ac,g)};
+  bool inst=m->finish.w==0;
+  bool has_maps=m->maps.x || m->maps.y || m->maps.z || m->pbr.x || m->pbr.y || m->pbr.z ||
+                m->scatter.w || (inst && (m->aux_maps.x || m->aux_maps.y || m->aux_maps.z));
+  // Fast exit for plain untextured smooth instances (no UV footprint, maps,
+  // paint, extensions, procedural relief, weathering, wetness, or fire char).
+  if (inst && !has_maps && !o->ext && !(span.count&PaintBit) && m->cone.w!=6 &&
+      !(m->finish.y>0) && !(m->detail.w>0) && !(m->z.w>0) && !(m->x.w>0) &&
+      !(w->fire && m->close_x.w>=2)) {
+    s.base=clip(s.base);
+    return s;
+  }
   Domain d={};
   float paint_dr=0.f,paint_dm=0.f;
   if (span.count&PaintBit) {
@@ -247,14 +258,17 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
   if (m->finish.w==-1 && !m->maps.x) s.base*=st.x;
   // The projected stratum belongs only to the measured image: leave
   // guide lookups, procedural grain and secondary ray cones alone.
-  float map_width=width;
-  if (raster && w->map_pitch) map_width*=lo(1,w->map_pitch*hi(0,dot(r.d,frame.z)));
-  UV uv=footprint(st,t.u,t.v,t.edge,t.other,r.d,m->maps.w,map_width,frame);
-  UV coat_uv=uv;
-  bool inst=m->finish.w==0;
   const BsMatExt *ext=inst ? o->ext : NULL;
   uint32_t ext_bits=ext ? ext->present_bits : 0u;
   bool has_ext=ext && (ext_bits || ext->weave_warp);
+  bool need_uv=has_maps || has_ext || m->y.w || (m->finish.w==-2 && m->lamp.y);
+  float map_width=width;
+  UV uv={0};
+  if (need_uv) {
+    if (raster && w->map_pitch) map_width*=lo(1,w->map_pitch*hi(0,dot(r.d,frame.z)));
+    uv=footprint(st,t.u,t.v,t.edge,t.other,r.d,m->maps.w,map_width,frame);
+  }
+  UV coat_uv=uv;
   float eff_coat=m->finish.x,eff_norm_str=m->detail.y,eff_coat_norm_str=inst ? m->surface.w : 1.f;
   float eff_wear=m->detail.w,eff_weather=m->z.w,eff_height=m->aux_maps.w;
   PtMaskCoord mc={0};
