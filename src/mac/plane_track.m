@@ -399,8 +399,8 @@ static Fit locate(BsPlaneTrack *s, H *pose) {
     H h = mul(s->velocity, s->pose);
     if (!good_transform(s, h)) h = s->pose;
     if (s->prev_valid && !s->lost) {
-        Fit near = stage(s, &h, FROM_PREV, 2, 4, 2, 7, .22);
-        if (!near.valid) stage(s, &h, FROM_PREV, 1, 4, 2, 4, .18);
+        Fit f_near = stage(s, &h, FROM_PREV, 2, 4, 2, 7, .22);
+        if (!f_near.valid) stage(s, &h, FROM_PREV, 1, 4, 2, 4, .18);
     } else if (!s->lost) {
         stage(s, &h, FROM_BANK, 2, 5, 2, 7, .15);
     }
