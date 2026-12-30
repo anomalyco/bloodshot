@@ -254,7 +254,10 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
         simd_float3x3 basis = { .columns = {o->x.xyz, o->y.xyz, o->z.xyz} };
         if (fabsf(simd_determinant(basis)) < 1e-12f) {
             bs_maps_discard();
-            return error(err, cap, "singular Scene3D transform");
+            if (err && cap)
+                snprintf(err, cap, "singular Scene3D transform (frame %u, object %zu, kind %d, mesh %u)",
+                         (unsigned)p[BS_CAM_SAMPLE_TICK], (size_t)k, (int)kind, (unsigned)mesh);
+            return false;
         }
         simd_float3x3 n = simd_transpose(simd_inverse(basis));
         float area = simd_length(simd_cross(o->x.xyz, o->y.xyz));
