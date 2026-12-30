@@ -56,6 +56,14 @@ pub struct PictureQaScanner {
     priv trace_cell: Option<u64>
     priv trace_samples: Vec<FlashTraceSample>
     priv last_mad: f32
+    priv last_max_luma: f32
+}
+
+@derive(Copy)
+priv struct QaFrameAcc {
+    priv luma_sum: f64 = 0.0
+    priv mad_sum: f64 = 0.0
+    priv any_bits: u8 = 0u8
 }
 
 /// Exact WCAG 2.x sRGB byte -> linear transfer function (0.04045 threshold; identical to 0.03928 on 8-bit).
@@ -127,6 +135,7 @@ pub fn PictureQaScanner.new(width: u32, height: u32, fps: f64, config: PictureQa
         trace_cell: .None
         trace_samples: []
         last_mad: 0.0
+        last_max_luma: 0.0
     }
 }
 
@@ -197,118 +206,129 @@ priv fn flush_freeze(mut sc: PictureQaScanner) {
     sc.freeze_run_max_mad = 0.0
 }
 
-/// Feeds one tightly packed sRGB RGB8 frame (`width * height * 3` bytes) into the scanner.
-/// Buffers with mismatched length or zero dimensions are ignored.
-pub fn PictureQaScanner.push_rgb(mut sc: PictureQaScanner, rgb: [u8]) {
-    let wu = sc.width.to_u64()
-    let hu = sc.height.to_u64()
-    if wu == 0 || hu == 0 || rgb.len != wu * hu * 3 { return }
-
-    let f = sc.frames
-    let gw = sc.gw
-    let gh = sc.gh
-    let cells = gw * gh
-    let slot_base = prepare_flash_slot(mut sc, f, cells)
-    let any_bits: u8 = 0u8
-    let is_first = f == 0
-
-    let luma_sum: f64 = 0.0
-    let max_luma: f32 = 0.0
-    let mad_sum: f64 = 0.0
-
-    for gy in 0..gh {
-        let y0 = (gy * hu) / gh
-        let y1_raw = ((gy + 1) * hu) / gh
-        let y1 = if y1_raw > y0 { y1_raw } else { y0 + 1 }
-        let row = gy * gw
-        for gx in 0..gw {
-            let x0 = (gx * wu) / gw
-            let x1_raw = ((gx + 1) * wu) / gw
-            let x1 = if x1_raw > x0 { x1_raw } else { x0 + 1 }
-            let sr_acc: f64 = 0.0
-            let sg_acc: f64 = 0.0
-            let sb_acc: f64 = 0.0
-            let cnt = (x1 - x0) * (y1 - y0)
-            for py in y0..y1 {
-                let p_row = py * wu
-                for px in x0..x1 {
-                    let off = (p_row + px) * 3
-                    let rl = sc.lut[rgb[off].to_u64()]
-                    let gl = sc.lut[rgb[off + 1].to_u64()]
-                    let bl = sc.lut[rgb[off + 2].to_u64()]
-                    let pl = 0.2126 * rl + 0.7152 * gl + 0.0722 * bl
-                    if pl > max_luma { max_luma = pl }
-                    sr_acc = sr_acc + rl.to_f64()
-                    sg_acc = sg_acc + gl.to_f64()
-                    sb_acc = sb_acc + bl.to_f64()
-                }
+/// Box-averages one analysis cell in linear RGB from tightly packed RGB8 or RGBA8 pixels,
+/// updating `max_luma` in exact row-major order.
+priv fn scan_qa_cell_rgb(
+    px: [u8], lut: [f32], wu: u64, rect: (u64, u64, u64, u64), is_rgba: bool, mut max_luma: f32,
+) -> (f32, f32, f32) {
+    let (x0, y0, x1, y1) = rect
+    let cw = x1 - x0
+    let sr_acc: f64 = 0.0
+    let sg_acc: f64 = 0.0
+    let sb_acc: f64 = 0.0
+    let peak = max_luma
+    if is_rgba {
+        let span = cw * 4
+        for py in y0..y1 {
+            let base = (py * wu + x0) * 4
+            let row = px[base..(base + span)]
+            let off: u64 = 0
+            while off < span {
+                let rl = lut[row[off].to_u64()]
+                let gl = lut[row[off + 1].to_u64()]
+                let bl = lut[row[off + 2].to_u64()]
+                let pl = 0.2126 * rl + 0.7152 * gl + 0.0722 * bl
+                if pl > peak { peak = pl }
+                sr_acc = sr_acc + rl.to_f64()
+                sg_acc = sg_acc + gl.to_f64()
+                sb_acc = sb_acc + bl.to_f64()
+                off += 4
             }
-            let inv_c = 1.0 / cnt.to_f64()
-            let r = (sr_acc * inv_c).to_f32()
-            let g = (sg_acc * inv_c).to_f32()
-            let b = (sb_acc * inv_c).to_f32()
-            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
-            luma_sum = luma_sum + lum.to_f64()
-
-            let rgb_sum = r + g + b
-            let sat = rgb_sum > 0.0 && (r / rgb_sum) >= sc.cfg.red_ratio_min
-            let rv_raw = (r - g - b) * 320.0
-            let rv: f32 = if rv_raw > 0.0 { rv_raw } else { 0.0 }
-
-            let c = row + gx
-            let st = sc.cells[c]
-            // Evict the slot leaving the 1-second sliding window (already zeroed in PTS mode).
-            let old_bits = sc.ring[slot_base + c]
-            if old_bits != 0u8 { subtract_flash_bits(mut st, old_bits) }
-
-            let bits: u8 = 0u8
-            if is_first {
-                st.l_min = lum
-                st.l_max = lum
-                st.l_dir = 0i8
-                st.r_min = rv
-                st.r_max = rv
-                st.r_min_sat = sat
-                st.r_max_sat = sat
-                st.r_dir = 0i8
-            } else {
-                let dr = (r - st.prev_r).abs()
-                let dg = (g - st.prev_g).abs()
-                let db = (b - st.prev_b).abs()
-                mad_sum = mad_sum + ((dr + dg + db).to_f64() / 3.0)
-                let l_bit = step_luma_hyst(mut st, lum, sc.cfg.general_delta_l, sc.cfg.general_dark_max)
-                let r_bit = step_red_hyst(mut st, rv, sat, sc.cfg.red_delta_min)
-                bits = l_bit | r_bit
-            }
-
-            sc.ring[slot_base + c] = bits
-            if bits != 0u8 {
-                any_bits = any_bits | bits
-                increment_flash_bits(mut st, bits)
-            }
-            st.prev_r = r
-            st.prev_g = g
-            st.prev_b = b
-            sc.cells[c] = st
-            if sc.trace_cell is .Some(tc) && c == tc {
-                let gr = if st.gen_up < st.gen_dn { st.gen_up } else { st.gen_dn }
-                let rr = if st.red_up < st.red_dn { st.red_up } else { st.red_dn }
-                sc.trace_samples.push(FlashTraceSample {
-                    frame: f, luma: lum, red_value: rv, red_sat: sat, bits,
-                    gen_rate: gr.to_u32(), red_rate: rr.to_u32(),
-                })
+        }
+    } else {
+        let span = cw * 3
+        for py in y0..y1 {
+            let base = (py * wu + x0) * 3
+            let row = px[base..(base + span)]
+            let off: u64 = 0
+            while off < span {
+                let rl = lut[row[off].to_u64()]
+                let gl = lut[row[off + 1].to_u64()]
+                let bl = lut[row[off + 2].to_u64()]
+                let pl = 0.2126 * rl + 0.7152 * gl + 0.0722 * bl
+                if pl > peak { peak = pl }
+                sr_acc = sr_acc + rl.to_f64()
+                sg_acc = sg_acc + gl.to_f64()
+                sb_acc = sb_acc + bl.to_f64()
+                off += 3
             }
         }
     }
+    max_luma = peak
+    let inv_c = 1.0 / (cw * (y1 - y0)).to_f64()
+    ((sr_acc * inv_c).to_f32(), (sg_acc * inv_c).to_f32(), (sb_acc * inv_c).to_f32())
+}
 
-    if any_bits == 0u8 && sc.pts_ring.len > 0 { sc.pts_ring.len -= 1 }
+@inline
+priv fn PictureQaScanner.step_cell(
+    mut sc: PictureQaScanner, c: u64, slot_base: u64, f: u64, rgb: (f32, f32, f32), mut acc: QaFrameAcc,
+) {
+    let (r, g, b) = rgb
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    acc.luma_sum = acc.luma_sum + lum.to_f64()
+
+    let rgb_sum = r + g + b
+    let sat = rgb_sum > 0.0 && (r / rgb_sum) >= sc.cfg.red_ratio_min
+    let rv_raw = (r - g - b) * 320.0
+    let rv: f32 = if rv_raw > 0.0 { rv_raw } else { 0.0 }
+
+    let st = sc.cells[c]
+    // Evict the slot leaving the 1-second sliding window (already zeroed in PTS mode).
+    let old_bits = sc.ring[slot_base + c]
+    if old_bits != 0u8 { subtract_flash_bits(mut st, old_bits) }
+
+    let bits: u8 = 0u8
+    if f == 0 {
+        st.l_min = lum
+        st.l_max = lum
+        st.l_dir = 0i8
+        st.r_min = rv
+        st.r_max = rv
+        st.r_min_sat = sat
+        st.r_max_sat = sat
+        st.r_dir = 0i8
+    } else {
+        let dr = (r - st.prev_r).abs()
+        let dg = (g - st.prev_g).abs()
+        let db = (b - st.prev_b).abs()
+        acc.mad_sum = acc.mad_sum + ((dr + dg + db).to_f64() / 3.0)
+        let l_bit = step_luma_hyst(mut st, lum, sc.cfg.general_delta_l, sc.cfg.general_dark_max)
+        let r_bit = step_red_hyst(mut st, rv, sat, sc.cfg.red_delta_min)
+        bits = l_bit | r_bit
+    }
+
+    sc.ring[slot_base + c] = bits
+    if bits != 0u8 {
+        acc.any_bits = acc.any_bits | bits
+        increment_flash_bits(mut st, bits)
+    }
+    st.prev_r = r
+    st.prev_g = g
+    st.prev_b = b
+    sc.cells[c] = st
+    if sc.trace_cell is .Some(tc) && c == tc {
+        let gr = if st.gen_up < st.gen_dn { st.gen_up } else { st.gen_dn }
+        let rr = if st.red_up < st.red_dn { st.red_up } else { st.red_dn }
+        sc.trace_samples.push(FlashTraceSample {
+            frame: f, luma: lum, red_value: rv, red_sat: sat, bits,
+            gen_rate: gr.to_u32(), red_rate: rr.to_u32(),
+        })
+    }
+}
+
+priv fn PictureQaScanner.finish_frame(
+    mut sc: PictureQaScanner, f: u64, cells: u64, max_luma: f32, acc: QaFrameAcc,
+) {
+    let is_first = f == 0
+    sc.last_max_luma = max_luma
+    if acc.any_bits == 0u8 && sc.pts_ring.len > 0 { sc.pts_ring.len -= 1 }
     if !is_first {
         eval_flash_channel(mut sc, FlashKind.General, f)
         eval_flash_channel(mut sc, FlashKind.SaturatedRed, f)
     }
 
     // Picture health: black head/tail, crushed low-luma spans, and near-duplicate freezes.
-    let mean_luma = (luma_sum / cells.to_f64()).to_f32()
+    let mean_luma = (acc.luma_sum / cells.to_f64()).to_f32()
     let is_black = mean_luma <= sc.cfg.black_luma_max && max_luma <= sc.cfg.black_peak_luma_max
     if is_black {
         if sc.in_black_head { sc.black_head_frames += 1 }
@@ -330,7 +350,7 @@ pub fn PictureQaScanner.push_rgb(mut sc: PictureQaScanner, rgb: [u8]) {
     if is_first {
         sc.last_mad = 0.0
     } else {
-        let mad = (mad_sum / cells.to_f64()).to_f32()
+        let mad = (acc.mad_sum / cells.to_f64()).to_f32()
         sc.last_mad = mad
         if mad <= sc.cfg.freeze_mad_max {
             if sc.freeze_run_len == 0 {
@@ -347,6 +367,75 @@ pub fn PictureQaScanner.push_rgb(mut sc: PictureQaScanner, rgb: [u8]) {
     }
 
     sc.frames = f + 1
+}
+
+priv fn push_qa_packed(mut sc: PictureQaScanner, px: [u8], is_rgba: bool) {
+    let wu = sc.width.to_u64()
+    let hu = sc.height.to_u64()
+    let bpp: u64 = if is_rgba { 4 } else { 3 }
+    if wu == 0 || hu == 0 || px.len != wu * hu * bpp { return }
+
+    let f = sc.frames
+    let gw = sc.gw
+    let gh = sc.gh
+    let cells = gw * gh
+    let slot_base = prepare_flash_slot(mut sc, f, cells)
+    let acc = QaFrameAcc {}
+    let max_luma: f32 = 0.0
+
+    for gy in 0..gh {
+        let y0 = (gy * hu) / gh
+        let y1_raw = ((gy + 1) * hu) / gh
+        let y1 = if y1_raw > y0 { y1_raw } else { y0 + 1 }
+        let row = gy * gw
+        for gx in 0..gw {
+            let x0 = (gx * wu) / gw
+            let x1_raw = ((gx + 1) * wu) / gw
+            let x1 = if x1_raw > x0 { x1_raw } else { x0 + 1 }
+            let mean = scan_qa_cell_rgb(px, sc.lut.view_of(), wu, (x0, y0, x1, y1), is_rgba, mut max_luma)
+            sc.step_cell(row + gx, slot_base, f, mean, mut acc)
+        }
+    }
+    sc.finish_frame(f, cells, max_luma, acc)
+}
+
+/// Feeds one tightly packed sRGB RGBA8 frame (ignoring alpha) without allocating an RGB8 copy.
+priv fn push_qa_rgba8(mut sc: PictureQaScanner, rgba: [u8]) {
+    push_qa_packed(mut sc, rgba, true)
+}
+
+/// Advances `sc` from another scanner's already-averaged cell linear RGB and peak luminance.
+priv fn push_qa_cell_states(mut sc: PictureQaScanner, src_cells: [QaCellState], max_luma: f32) {
+    let cells = sc.gw * sc.gh
+    if sc.width == 0u32 || sc.height == 0u32 || src_cells.len != cells { return }
+    let f = sc.frames
+    let slot_base = prepare_flash_slot(mut sc, f, cells)
+    let acc = QaFrameAcc {}
+    for c in 0..cells {
+        let s = src_cells[c]
+        sc.step_cell(c, slot_base, f, (s.prev_r, s.prev_g, s.prev_b), mut acc)
+    }
+    sc.finish_frame(f, cells, max_luma, acc)
+}
+
+/// Advances `sc` from precomputed packed `[r, g, b, ...]` linear cell means and peak luminance.
+priv fn push_qa_cell_means(mut sc: PictureQaScanner, means: [f32], max_luma: f32) {
+    let cells = sc.gw * sc.gh
+    if sc.width == 0u32 || sc.height == 0u32 || means.len != cells * 3 { return }
+    let f = sc.frames
+    let slot_base = prepare_flash_slot(mut sc, f, cells)
+    let acc = QaFrameAcc {}
+    for c in 0..cells {
+        let o = c * 3
+        sc.step_cell(c, slot_base, f, (means[o], means[o + 1], means[o + 2]), mut acc)
+    }
+    sc.finish_frame(f, cells, max_luma, acc)
+}
+
+/// Feeds one tightly packed sRGB RGB8 frame (`width * height * 3` bytes) into the scanner.
+/// Buffers with mismatched length or zero dimensions are ignored.
+pub fn PictureQaScanner.push_rgb(mut sc: PictureQaScanner, rgb: [u8]) {
+    push_qa_packed(mut sc, rgb, false)
 }
 
 /// Finalizes open spans and returns the `PictureQaReport`.

@@ -94,6 +94,7 @@ priv struct FlashLimiter {
     priv prev_out: Option<FlashLimitPixels>
     priv env_luma: Vec<f32>
     priv env_red: Vec<f32>
+    priv srgb_tbl: DeflickerSrgbTable
     priv has_shot_frame: bool
 }
 
@@ -140,10 +141,13 @@ priv fn flash_pixels_to_rgb8(px: FlashLimitPixels, pixel_count: u64) -> Vec<u8> 
 }
 
 priv fn FlashLimitPixels.blend_rgba8(
-    curr: [u8], prev: [u8], mask: [f32], lut: [f32],
+    curr: [u8], prev: [u8], mask: [f32], lut: [f32], srgb_tbl: DeflickerSrgbTable,
 ) -> (Vec<u8>, u64) {
     let n = mask.len()
     let out: Vec<u8> = Vec.filled(n * 4u64, 0u8)
+    let thresholds = srgb_tbl.thresholds.view_of()
+    let hint = srgb_tbl.hint.view_of()
+    let exp_mask = 0x7FF0_0000_0000_0000u64
     let modified: u64 = 0u64
     for p in 0..n {
         let o = p * 4u64
@@ -166,11 +170,29 @@ priv fn FlashLimitPixels.blend_rgba8(
         }
         let w = m.to_f64()
         let keep = 1.0 - w
-        let nr = df_lin_to_srgb_u8(keep * lut[cr.to_u64()].to_f64() + w * lut[pr.to_u64()].to_f64())
-        let ng = df_lin_to_srgb_u8(keep * lut[cg.to_u64()].to_f64() + w * lut[pg.to_u64()].to_f64())
-        let nb = df_lin_to_srgb_u8(keep * lut[cb.to_u64()].to_f64() + w * lut[pb.to_u64()].to_f64())
-        out[o] = nr; out[o + 1u64] = ng; out[o + 2u64] = nb
-        if nr != cr || ng != cg || nb != cb { modified += 1u64 }
+        // Inline the exact midpoint-threshold lookup so per-channel encoding avoids an out-of-line call.
+        let cs: [u8; 3] = [cr, cg, cb]
+        let ps: [u8; 3] = [pr, pg, pb]
+        let changed = false
+        for ch in 0..3u64 {
+            let v = keep * lut[cs[ch].to_u64()].to_f64() + w * lut[ps[ch].to_u64()].to_f64()
+            let enc: u8 = if !(v > 0.0) || (v.to_bits() & exp_mask) == exp_mask {
+                0u8
+            } else if v >= 1.0 {
+                255u8
+            } else {
+                let k = hint[(v * 4096.0).to_u64()].to_u64()
+                while k < 255 && v > thresholds[k] + SRGB_THRESH_GUARD { k += 1 }
+                if k < 255 && v >= thresholds[k] - SRGB_THRESH_GUARD {
+                    df_lin_to_srgb_u8(v)
+                } else {
+                    k.to_u8()
+                }
+            }
+            out[o + ch] = enc
+            if enc != cs[ch] { changed = true }
+        }
+        if changed { modified += 1u64 }
     }
     (out, modified)
 }
@@ -212,16 +234,16 @@ priv fn FlashLimitPixels.blend_rgba16(
 }
 
 priv fn FlashLimitPixels.blend_toward(
-    curr: FlashLimitPixels, prev: FlashLimitPixels, mask: [f32], lut: [f32],
+    curr: FlashLimitPixels, prev: FlashLimitPixels, mask: [f32], lut: [f32], srgb_tbl: DeflickerSrgbTable,
 ) -> FlashLimitStep {
     match curr {
         .Rgba8 { data: c8 } => {
             let (out, modified) = match prev {
-                .Rgba8 { data: p8 } => FlashLimitPixels.blend_rgba8(c8.view_of(), p8.view_of(), mask, lut)
+                .Rgba8 { data: p8 } => FlashLimitPixels.blend_rgba8(c8.view_of(), p8.view_of(), mask, lut, srgb_tbl)
                 .Rgba16 { data: p16 } => {
                     let conv: Vec<u8> = Vec.with_capacity(p16.len())
                     for i in 0..p16.len() { conv.push(sample_u16_to_u8(p16[i])) }
-                    FlashLimitPixels.blend_rgba8(c8.view_of(), conv.view_of(), mask, lut)
+                    FlashLimitPixels.blend_rgba8(c8.view_of(), conv.view_of(), mask, lut, srgb_tbl)
                 }
             }
             FlashLimitStep { pixels: .Rgba8 { data: move out }, modified_pixels: modified }
@@ -277,17 +299,53 @@ priv fn dilate_max_plane(src: [f32], w: u64, h: u64, radius: u64) -> Vec<f32> {
     let out: Vec<f32> = Vec.filled(n, 0.0f32)
     let dq: Vec<u64> = Vec.filled(std.num.max(w, h), 0u64)
     let row_out: Vec<f32> = Vec.filled(w, 0.0f32)
+    // Reuse the previous dilated row/column when adjacent lines are bit-identical
+    // (rasterized cell masks repeat ~20-30x per cell), and skip all-zero lines.
+    let row_nz = false
     for y in 0..h {
         let base = y * w
-        dilate_max_line(src[base..(base + w)], radius, mut dq, mut row_out)
-        for x in 0..w { tmp[base + x] = row_out[x] }
+        let same = y > 0u64
+        if same {
+            let prev = base - w
+            for x in 0..w {
+                if src[base + x].to_bits() != src[prev + x].to_bits() { same = false; break }
+            }
+        }
+        if !same {
+            row_nz = false
+            for x in 0..w {
+                if src[base + x].to_bits() != 0u32 { row_nz = true; break }
+            }
+            if row_nz {
+                dilate_max_line(src[base..(base + w)], radius, mut dq, mut row_out)
+            }
+        }
+        if row_nz {
+            for x in 0..w { tmp[base + x] = row_out[x] }
+        }
     }
     let col_in: Vec<f32> = Vec.filled(h, 0.0f32)
     let col_out: Vec<f32> = Vec.filled(h, 0.0f32)
+    let col_nz = false
     for x in 0..w {
-        for y in 0..h { col_in[y] = tmp[y * w + x] }
-        dilate_max_line(col_in.view_of(), radius, mut dq, mut col_out)
-        for y in 0..h { out[y * w + x] = col_out[y] }
+        let same = x > 0u64
+        let any_nz = false
+        for y in 0..h {
+            let v = tmp[y * w + x]
+            let vb = v.to_bits()
+            if vb != 0u32 { any_nz = true }
+            if same && vb != col_in[y].to_bits() { same = false }
+            col_in[y] = v
+        }
+        if !same {
+            col_nz = any_nz
+            if col_nz {
+                dilate_max_line(col_in.view_of(), radius, mut dq, mut col_out)
+            }
+        }
+        if col_nz {
+            for y in 0..h { out[y * w + x] = col_out[y] }
+        }
     }
     out
 }
@@ -341,6 +399,7 @@ priv fn new_flash_limiter(
         prev_out: .None,
         env_luma: Vec.filled(cells, 0.0f32),
         env_red: Vec.filled(cells, 0.0f32),
+        srgb_tbl: deflicker_srgb_table(),
         has_shot_frame: false,
     }
 }
@@ -491,6 +550,42 @@ priv fn flash_force_cells(sc: PictureQaScanner, forced: [bool], mut mask: Vec<f3
     }
 }
 
+priv fn FlashLimiter.scan_pixels_means(
+    sc: PictureQaScanner, px: FlashLimitPixels, pixel_count: u64, mut means: Vec<f32>,
+) -> f32 {
+    let wu = sc.width.to_u64()
+    let lut = sc.lut.view_of()
+    let max_luma: f32 = 0.0
+    match px {
+        .Rgba8 { data } => {
+            let view = data.view_of()
+            for gy in 0..sc.gh {
+                let row = gy * sc.gw
+                for gx in 0..sc.gw {
+                    let rect = flash_cell_rect(sc, gx, gy)
+                    let (r, g, b) = scan_qa_cell_rgb(view, lut, wu, rect, true, mut max_luma)
+                    let o = (row + gx) * 3u64
+                    means[o] = r; means[o + 1u64] = g; means[o + 2u64] = b
+                }
+            }
+        }
+        .Rgba16 { .. } => {
+            let rgb8 = flash_pixels_to_rgb8(px, pixel_count)
+            let view = rgb8.view_of()
+            for gy in 0..sc.gh {
+                let row = gy * sc.gw
+                for gx in 0..sc.gw {
+                    let rect = flash_cell_rect(sc, gx, gy)
+                    let (r, g, b) = scan_qa_cell_rgb(view, lut, wu, rect, false, mut max_luma)
+                    let o = (row + gx) * 3u64
+                    means[o] = r; means[o + 1u64] = g; means[o + 2u64] = b
+                }
+            }
+        }
+    }
+    max_luma
+}
+
 priv fn step_flash_limiter(
     mut lim: FlashLimiter, move curr: FlashLimitPixels, is_cut: bool,
 ) -> FlashLimitStep {
@@ -498,16 +593,25 @@ priv fn step_flash_limiter(
     let wu = lim.width.to_u64()
     let hu = lim.height.to_u64()
     let pixel_count = wu * hu
-    let curr_rgb8 = flash_pixels_to_rgb8(curr, pixel_count)
-    lim.before_sc.push_rgb(curr_rgb8.view_of())
-    flash_absorb_peaks(mut lim.before_peaks, lim.before_sc)
 
     if lim.mode == .Contrast {
+        let curr_rgb8 = flash_pixels_to_rgb8(curr, pixel_count)
+        lim.before_sc.push_rgb(curr_rgb8.view_of())
+        flash_absorb_peaks(mut lim.before_peaks, lim.before_sc)
         return step_flash_limiter_contrast(mut lim, move curr, curr_rgb8.view_of())
     }
 
+    match curr {
+        .Rgba8 { data } => push_qa_rgba8(mut lim.before_sc, data.view_of())
+        .Rgba16 { .. } => {
+            let curr_rgb8 = flash_pixels_to_rgb8(curr, pixel_count)
+            lim.before_sc.push_rgb(curr_rgb8.view_of())
+        }
+    }
+    flash_absorb_peaks(mut lim.before_peaks, lim.before_sc)
+
     let .Some(prev) = lim.prev_out else {
-        lim.after_sc.push_rgb(curr_rgb8.view_of())
+        push_qa_cell_states(mut lim.after_sc, lim.before_sc.cells.view_of(), lim.before_sc.last_max_luma)
         flash_absorb_peaks(mut lim.after_peaks, lim.after_sc)
         lim.prev_out = .Some(clone_flash_pixels(curr))
         lim.has_shot_frame = true
@@ -521,20 +625,17 @@ priv fn step_flash_limiter(
     let safe_th = flash_safe_thresholds(lim)
     let cell_m: Vec<f32> = Vec.filled(cells, 0.0f32)
     let any_viol = false
-    for gy in 0..gh {
-        let row = gy * gw
-        for gx in 0..gw {
-            let c = row + gx
-            let base = flash_evicted_state(lim.after_sc, c)
-            let mean = flash_cell_mean_rgb(lim.after_sc, curr_rgb8.view_of(), gx, gy)
-            if FlashLimiter.would_violate(base, mean, exact_th) {
-                cell_m[c] = FlashLimiter.solve_cell_weight(base, mean, safe_th)
-                any_viol = true
-            }
+    for c in 0..cells {
+        let base = flash_evicted_state(lim.after_sc, c)
+        let bc = lim.before_sc.cells[c]
+        let mean = FlashCellRgb { r: bc.prev_r, g: bc.prev_g, b: bc.prev_b }
+        if FlashLimiter.would_violate(base, mean, exact_th) {
+            cell_m[c] = FlashLimiter.solve_cell_weight(base, mean, safe_th)
+            any_viol = true
         }
     }
     if !any_viol {
-        lim.after_sc.push_rgb(curr_rgb8.view_of())
+        push_qa_cell_states(mut lim.after_sc, lim.before_sc.cells.view_of(), lim.before_sc.last_max_luma)
         flash_absorb_peaks(mut lim.after_peaks, lim.after_sc)
         lim.prev_out = .Some(clone_flash_pixels(curr))
         return FlashLimitStep { pixels: move curr, modified_pixels: 0u64 }
@@ -542,8 +643,9 @@ priv fn step_flash_limiter(
 
     let forced: Vec<bool> = Vec.filled(cells, false)
     let mask: Vec<f32> = []
-    let best = FlashLimitStep { pixels: clone_flash_pixels(curr), modified_pixels: 0u64 }
-    let best_rgb8: Vec<u8> = []
+    let best = FlashLimitStep { pixels: .Rgba8 { data: [] }, modified_pixels: 0u64 }
+    let best_means: Vec<f32> = Vec.filled(cells * 3u64, 0.0f32)
+    let best_max_luma: f32 = 0.0f32
     for pass in 0..=FLASH_LIMIT_REFINE_PASSES {
         if pass < FLASH_LIMIT_REFINE_PASSES {
             let raw = flash_rasterize_cells(lim.after_sc, cell_m.view_of())
@@ -551,27 +653,24 @@ priv fn step_flash_limiter(
         } else {
             flash_force_cells(lim.after_sc, forced.view_of(), mut mask)
         }
-        best = FlashLimitPixels.blend_toward(curr, prev, mask.view_of(), lim.after_sc.lut.view_of())
-        best_rgb8 = flash_pixels_to_rgb8(best.pixels, pixel_count)
+        best = FlashLimitPixels.blend_toward(curr, prev, mask.view_of(), lim.after_sc.lut.view_of(), lim.srgb_tbl)
+        best_max_luma = FlashLimiter.scan_pixels_means(lim.after_sc, best.pixels, pixel_count, mut best_means)
         let still_viol = false
-        for gy in 0..gh {
-            let row = gy * gw
-            for gx in 0..gw {
-                let c = row + gx
-                let base = flash_evicted_state(lim.after_sc, c)
-                let mean = flash_cell_mean_rgb(lim.after_sc, best_rgb8.view_of(), gx, gy)
-                if FlashLimiter.would_violate(base, mean, exact_th) {
-                    still_viol = true
-                    forced[c] = true
-                    let bumped = std.f32.min(1.0f32, std.f32.max(cell_m[c] + 0.35f32, 0.85f32))
-                    cell_m[c] = if pass + 1u64 >= FLASH_LIMIT_REFINE_PASSES { 1.0f32 } else { bumped }
-                }
+        for c in 0..cells {
+            let base = flash_evicted_state(lim.after_sc, c)
+            let o = c * 3u64
+            let mean = FlashCellRgb { r: best_means[o], g: best_means[o + 1u64], b: best_means[o + 2u64] }
+            if FlashLimiter.would_violate(base, mean, exact_th) {
+                still_viol = true
+                forced[c] = true
+                let bumped = std.f32.min(1.0f32, std.f32.max(cell_m[c] + 0.35f32, 0.85f32))
+                cell_m[c] = if pass + 1u64 >= FLASH_LIMIT_REFINE_PASSES { 1.0f32 } else { bumped }
             }
         }
         if !still_viol { break }
     }
 
-    lim.after_sc.push_rgb(best_rgb8.view_of())
+    push_qa_cell_means(mut lim.after_sc, best_means.view_of(), best_max_luma)
     flash_absorb_peaks(mut lim.after_peaks, lim.after_sc)
     lim.prev_out = .Some(clone_flash_pixels(best.pixels))
     best
