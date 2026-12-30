@@ -1,0 +1,327 @@
+/// `ffprobe` movie and audio stream probing, first-picture PTS fallback, and
+/// stream-field parsing helpers for `probe_media.blood`.
+namespace bloodshot
+
+priv const PROJ_PM_FFPROBE_ATTRS: str =
+    "stream=index,codec_type,codec_name,pix_fmt,color_space,color_range,color_transfer,color_primaries,width,height,sample_aspect_ratio,duration,duration_ts,start_pts,start_time,bit_rate,time_base,avg_frame_rate,r_frame_rate,nb_frames,sample_rate,channels:stream_tags=DURATION,duration,alpha_mode,ALPHA_MODE:stream_disposition=attached_pic:stream_side_data=rotation:format=duration,format_name,start_time"
+
+priv fn parse_aspect_ratio(raw: str) -> (i64, i64) {
+    let t = raw.trim()
+    let sep = t.find_byte_in(0, t.len(), ':')
+    if sep >= t.len() { sep = t.find_byte_in(0, t.len(), '/') }
+    if sep == 0 || sep + 1 >= t.len() { return (1, 1) }
+    let .Some(num0) = proj_pm_py_int_str(t[0..sep].clone()) else { return (1, 1) }
+    let .Some(den0) = proj_pm_py_int_str(t[sep + 1..t.len()].clone()) else { return (1, 1) }
+    if num0 <= 0 || den0 <= 0 { return (1, 1) }
+    let g = gcd_u64(num0.unsigned_abs(), den0.unsigned_abs()).to_i64()
+    let num = num0 / g
+    let den = den0 / g
+    if num > 1_000_000 || den > 1_000_000 { return (1, 1) }
+    (num, den)
+}
+
+priv fn proj_pm_all_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn proj_pm_py_int_str(raw: str) -> Option<i64> {
+    let t = raw.trim()
+    if t.len() == 0 { return .None }
+    let neg = false; let i: u64 = 0
+    if t.byte(0) == '-' { neg = true; i = 1 }
+    else if t.byte(0) == '+' { i = 1 }
+    if i >= t.len() { return .None }
+    let lim: u64 = if neg { 9_223_372_036_854_775_808u64 } else { 9_223_372_036_854_775_807u64 }
+    let acc: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (lim - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d; i += 1
+    }
+    if neg {
+        if acc == 9_223_372_036_854_775_808u64 { return .Some(std.i64.MIN) }
+        return .Some(-(acc.to_i64()))
+    }
+    .Some(acc.to_i64())
+}
+
+priv fn proj_pm_json_int(v: PJson) -> Option<i64> {
+    if v is .Int(n) { return .Some(n) }
+    if v is .Float(x) {
+        if !std.f64.is_finite(x) { return .None }
+        return .Some(x.to_i64())
+    }
+    if v is .Str(s) { return proj_pm_py_int_str(s) }
+    if v is .BigInt(s) { return proj_pm_py_int_str(s) }
+    .None
+}
+
+priv fn proj_pm_json_fraction(v: PJson) -> Option<Rational> {
+    if v is .Int(n) { return .Some(rat_from_i64(n)) }
+    if v is .Str(s) {
+        let r = try { rat_from_str(s)? } catch { RationalError { .. } => return .None }
+        return .Some(r)
+    }
+    .None
+}
+
+priv fn proj_pm_alpha_pix(p: str) -> bool {
+    p.starts_with("yuva") || p.starts_with("gbrap") || p.starts_with("rgba")
+        || p.starts_with("bgra") || p.starts_with("argb") || p.starts_with("abgr")
+        || p.starts_with("ayuv") || p.starts_with("vuya") || p.starts_with("uyva")
+        || p.starts_with("ya") || p.starts_with("pal8")
+}
+
+/// Fallback first-picture PTS for short Matroska/WebM clips where `ffprobe` omits
+/// both `stream.start_pts` and `start_time`. Reads only the first 16 video packet headers.
+priv fn probe_first_video_pts(path: str, tb: Rational) -> Option<Rational>
+    needs { std.sys.Process } {
+    if !rat_gt(tb, rat_zero()) { return .None }
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = [
+        "-v", "error", "-protocol_whitelist", "file", "-nofind_stream_info",
+        "-select_streams", "v:0", "-read_intervals", "%+#16",
+        "-show_entries", "packet=pts", "-of", "json", path.clone(),
+    ]
+    cmd.timeout_ns = 10_000_000_000u64
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) || ran.stderr.len() > 0 { return .None }
+    let data = try { proj_parse_json(ran.stdout)? } catch {
+        ProjError { .. } => return .None
+    }
+    let .Arr(packets) = (pjson_get(data, "packets") ?? PJson.Null) else { return .None }
+    let min_pts: Option<i64> = .None
+    for i in 0..packets.len() {
+        if proj_pm_json_int(pjson_get(packets[i], "pts") ?? PJson.Null) is .Some(pts) {
+            if min_pts is .Some(cur) {
+                if pts < cur { min_pts = .Some(pts) }
+            } else {
+                min_pts = .Some(pts)
+            }
+        }
+    }
+    let .Some(first) = min_pts else { return .None }
+    try { .Some(rat_mul(rat_from_i64(first), tb)?) } catch { RationalError { .. } => .None }
+}
+
+priv fn ffprobe_error_detail(stderr: str) -> str {
+    loudness_error_tail(stderr.trim(), 1000u64)
+}
+
+priv fn proj_probe_ffprobe(id: str, path: str)
+    -> ProjMediaMetadata needs { std.sys.Process } fails { ProjError } {
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = ["-v", "error", "-protocol_whitelist", "file", "-show_entries", PROJ_PM_FFPROBE_ATTRS, "-of", "json", path.clone()]
+    cmd.timeout_ns = 25_000_000_000u64
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail proj_problem("probe_failed", path, "cannot run ffprobe")
+    }
+    let ok = false
+    if out.status is std.sys.Exit.Code { code: 0u8 } { ok = true }
+    if !ok {
+        let err = ffprobe_error_detail(out.stderr)
+        if err.len() == 0 { fail proj_problem("probe_failed", path, "ffprobe failed") }
+        fail proj_problem("probe_failed", path, err)
+    }
+    let data = proj_parse_json(out.stdout)?
+    let streams: Vec<PJson> = []
+    if pjson_get(data, "streams") is .Some(sv) { if pjson_is_arr(sv) { streams = pjson_arr_items(sv) } }
+    let video_i: Option<u64> = .None; let audio_i: Option<u64> = .None
+    for i in 0..streams.len() {
+        let ct = pjson_get_str(streams[i], "codec_type") ?? ""
+        if ct == "audio" && audio_i.is_none() { audio_i = .Some(i) }
+        if ct == "video" && video_i.is_none() {
+            let attached = false
+            if pjson_get(streams[i], "disposition") is .Some(dv) {
+                if pjson_get(dv, "attached_pic") is .Some(ap) { attached = pjson_truthy(ap) }
+            }
+            if !attached { video_i = .Some(i) }
+        }
+    }
+    if video_i.is_none() && audio_i.is_none() {
+        fail proj_problem("invalid", path, "no usable video or audio stream")
+    }
+    let v: PJson = PJson.Null; if video_i is .Some(vi) { v = pjson_clone(streams[vi]) }
+    let a: PJson = PJson.Null; if audio_i is .Some(ai) { a = pjson_clone(streams[ai]) }
+    let stream: PJson = if video_i is .Some(vi) { pjson_clone(streams[vi]) } else { pjson_clone(a) }
+    let duration: Rational = rat_zero()
+    let used_format_duration = false
+    if pjson_has(stream, "duration_ts") && pjson_has(stream, "time_base") {
+        let ts_v = pjson_get(stream, "duration_ts") ?? PJson.Null
+        let tb_v = pjson_get(stream, "time_base") ?? PJson.Null
+        let .Some(ts) = proj_pm_json_int(ts_v) else { fail proj_problem("probe_failed", path, "invalid media duration") }
+        let .Some(tb) = proj_pm_json_fraction(tb_v) else { fail proj_problem("probe_failed", path, "invalid media duration") }
+        duration = try { rat_mul(rat_from_i64(ts), tb)? } catch {
+            RationalError { .. } => fail proj_problem("probe_failed", path, "invalid media duration")
+        }
+    } else {
+        let dv: PJson = PJson.Str("0")
+        if pjson_has(stream, "duration") {
+            dv = pjson_get(stream, "duration") ?? PJson.Null
+        } else {
+            let fmt = pjson_get(data, "format") ?? PJson.Null
+            dv = pjson_get(fmt, "duration") ?? PJson.Str("0")
+            used_format_duration = true
+        }
+        let .Some(d) = proj_pm_json_fraction(dv) else { fail proj_problem("probe_failed", path, "invalid media duration") }
+        duration = d
+    }
+    if !rat_gt(duration, rat_zero()) {
+        fail proj_problem("invalid", path, "no positive finite media duration")
+    }
+    let pixels = pjson_get_str(v, "pix_fmt") ?? ""
+    let width_pj = pjson_get(v, "width") ?? PJson.Int(0)
+    let height_pj = pjson_get(v, "height") ?? PJson.Int(0)
+    let width_i = proj_pm_json_int(pjson_clone(width_pj)) ?? 0
+    let height_i = proj_pm_json_int(pjson_clone(height_pj)) ?? 0
+    let rate_pj = pjson_get(v, "avg_frame_rate") ?? PJson.Str("0/1")
+    let nominal_pj = pjson_get(v, "r_frame_rate") ?? PJson.Str("0/1")
+    let rate_s = pjson_get_str(v, "avg_frame_rate") ?? "0/1"
+    let frames_opt: Option<i64> = .None
+    if pjson_has(v, "nb_frames") {
+        let nfv = pjson_get(v, "nb_frames") ?? PJson.Null
+        let .Some(nf) = proj_pm_json_int(nfv) else { fail proj_problem("probe_failed", path, "invalid frame count") }
+        frames_opt = .Some(nf)
+    }
+    let vb_ok = false; let vb: i64 = 0
+    if pjson_get(v, "bit_rate") is .Some(bv) {
+        if bv is .Str(bs) {
+            if proj_pm_all_digits(bs) {
+                if proj_pm_py_int_str(bs) is .Some(n) { vb = n; vb_ok = true }
+            }
+        } else if bv is .Int(bn) {
+            if bn >= 0 { vb = bn; vb_ok = true }
+        }
+    }
+    let sr: i64 = 0
+    if pjson_get(a, "sample_rate") is .Some(srv) { sr = proj_pm_json_int(srv) ?? 0 }
+    let rot_pj: PJson = PJson.Int(0)
+    if pjson_get(v, "side_data_list") is .Some(sdv) {
+        if pjson_is_arr(sdv) {
+            let sds = pjson_arr_items(sdv)
+            for i in 0..sds.len() {
+                if pjson_has(sds[i], "rotation") {
+                    rot_pj = pjson_get(sds[i], "rotation") ?? PJson.Int(0)
+                    break
+                }
+            }
+        }
+    }
+    let rot_i = proj_pm_json_int(pjson_clone(rot_pj)) ?? 0
+    let (sar_num, sar_den): (i64, i64) = if video_i.is_some() {
+        parse_aspect_ratio(pjson_get_str(v, "sample_aspect_ratio") ?? "")
+    } else { (1i64, 1i64) }
+    let fmt_obj = pjson_get(data, "format") ?? PJson.Null
+    let fmt_name = pjson_get_str(fmt_obj, "format_name") ?? ""
+    let vtb_s = if video_i.is_some() { pjson_get_str(v, "time_base") ?? "" } else { "" }
+    let cspace_s = if video_i.is_some() { pjson_get_str(v, "color_space") ?? "" } else { "" }
+    let crange_s = if video_i.is_some() { pjson_get_str(v, "color_range") ?? "" } else { "" }
+    let ctrc_s = if video_i.is_some() { pjson_get_str(v, "color_transfer") ?? "" } else { "" }
+    let cprim_s = if video_i.is_some() { pjson_get_str(v, "color_primaries") ?? "" } else { "" }
+    let vstart_r = rat_zero()
+    let fallback_start = false
+    if video_i.is_some() {
+        let have_start = false
+        if pjson_has(v, "start_pts") && pjson_has(v, "time_base") {
+            let sp = proj_pm_json_int(pjson_get(v, "start_pts") ?? PJson.Null)
+            let tb = proj_pm_json_fraction(pjson_get(v, "time_base") ?? PJson.Null)
+            if sp is .Some(pts) && tb is .Some(tbr) && rat_gt(tbr, rat_zero()) {
+                let prod_opt: Option<Rational> = try { .Some(rat_mul(rat_from_i64(pts), tbr)?) } catch { RationalError { .. } => .None }
+                if prod_opt is .Some(prod) {
+                    vstart_r = prod
+                    have_start = true
+                }
+            }
+        }
+        if !have_start && pjson_has(v, "start_time") {
+            if proj_pm_json_fraction(pjson_get(v, "start_time") ?? PJson.Null) is .Some(st_r) {
+                vstart_r = st_r
+                have_start = true
+            }
+        }
+        if !have_start && audio_i.is_none() && pjson_has(fmt_obj, "start_time") {
+            if proj_pm_json_fraction(pjson_get(fmt_obj, "start_time") ?? PJson.Null) is .Some(st_r) {
+                vstart_r = st_r
+                have_start = true
+            }
+        }
+        if !have_start && fmt_name == "matroska,webm" {
+            let tb = proj_pm_json_fraction(pjson_get(v, "time_base") ?? PJson.Str("1/1000"))
+            if tb is .Some(tbr) {
+                if probe_first_video_pts(path, tbr) is .Some(first_r) {
+                    vstart_r = first_r
+                    fallback_start = true
+                }
+            }
+        }
+    }
+    // Matroska/WebM measures container duration from t = 0 (and when ffprobe leaves
+    // start_time unset on very short clips, it copies format.duration into the stream);
+    // subtract a positive video start time so clips anchored at their first picture do
+    // not inherit trailing empty frames.
+    let from_container_end = used_format_duration || (fallback_start && match proj_pm_json_fraction(pjson_get(fmt_obj, "duration") ?? PJson.Null) {
+        .Some(fd) => rat_eq(duration, fd),
+        .None => false,
+    })
+    if from_container_end && fmt_name == "matroska,webm" {
+        let mkv_dur: Option<Rational> = if video_i.is_some() {
+            let mkv_tb = proj_pm_json_fraction(pjson_get(v, "time_base") ?? PJson.Str("1/1000"))
+            match mkv_tb {
+                .Some(tbr) => probe_mkv_video_duration(path, v, tbr, vstart_r, duration),
+                .None => .None,
+            }
+        } else { .None }
+        if mkv_dur is .Some(vd) && rat_gt(vd, rat_zero()) {
+            duration = vd
+        } else if rat_gt(vstart_r, rat_zero()) {
+            if !rat_gt(duration, vstart_r) {
+                fail proj_problem("invalid", path, "no positive finite media duration")
+            }
+            duration = try { rat_sub(duration, vstart_r)? } catch {
+                RationalError { .. } => fail proj_problem("probe_failed", path, "invalid media duration")
+            }
+        }
+    }
+    let vstart_s = if rat_gt(vstart_r, rat_zero()) { rat_to_str(vstart_r) } else { "" }
+    let dur_s = std.text.fmt_f64_fixed(rat_to_f64(duration), 12)
+    let secs_s = rat_to_str(duration)
+    let e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut e, "path", PJson.Str(path.clone())); pjson_obj_push(mut e, "video", PJson.Bool(video_i.is_some()))
+    pjson_obj_push(mut e, "audio", PJson.Bool(audio_i.is_some()))
+    let pf: PJson = if pixels.len() > 0 { PJson.Str(pixels.clone()) } else { PJson.Null }
+    pjson_obj_push(mut e, "pixel_format", move pf)
+    pjson_obj_push(mut e, "alpha_capable", PJson.Bool(proj_pm_alpha_pix(pixels) || mkv_vp_has_alpha(v)))
+    pjson_obj_push(mut e, "width", move width_pj); pjson_obj_push(mut e, "height", move height_pj)
+    if video_i.is_some() {
+        pjson_obj_push(mut e, "sample_aspect_ratio", PJson.Str("${sar_num}:${sar_den}"))
+    }
+    pjson_obj_push(mut e, "duration", PJson.Str(dur_s.clone())); pjson_obj_push(mut e, "seconds", PJson.Str(secs_s.clone()))
+    pjson_obj_push(mut e, "rate", move rate_pj); pjson_obj_push(mut e, "nominal_rate", move nominal_pj)
+    let fv: PJson = if frames_opt is .Some(n) { PJson.Int(n) } else { PJson.Null }
+    pjson_obj_push(mut e, "frames", move fv)
+    let vc = pjson_get(v, "codec_name") ?? PJson.Null; pjson_obj_push(mut e, "video_codec", move vc)
+    let ac = pjson_get(a, "codec_name") ?? PJson.Null; pjson_obj_push(mut e, "audio_codec", move ac)
+    let vb_pj: PJson = if vb_ok { PJson.Int(vb) } else { PJson.Null }
+    pjson_obj_push(mut e, "video_bitrate_bps", move vb_pj)
+    pjson_obj_push(mut e, "sample_rate", PJson.Int(sr)); pjson_obj_push(mut e, "rotation", move rot_pj)
+    ProjMediaMetadata {
+        id: id.clone(), video: video_i.is_some(), audio: audio_i.is_some(), still: false,
+        is_generator: false, is_comp: false, is_lut: false,
+        width: width_i, height: height_i, rotation: rot_i,
+        frames: frames_opt, rate: rate_s, seconds: secs_s, path: path.clone(),
+        sha256: "", font_sha256: "", needs_layout: false, json: PJson.Obj(move e),
+        sar_num: sar_num, sar_den: sar_den,
+        video_start: vstart_s, video_time_base: vtb_s, format_name: fmt_name,
+        color_space: cspace_s, color_range: crange_s,
+        color_transfer: ctrc_s, color_primaries: cprim_s,
+    }
+}
