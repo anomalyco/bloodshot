@@ -58,9 +58,9 @@ static inline bool sp_intersect_ext(V origin, V dir, V4 pr, V4 e0, V axis, float
 
 static inline float sp_slab_entry(V o, V inv, float start, const Node *n, float end) {
   const V a = (load3(n->x) - o) * inv, b = (load3(n->y) - o) * inv;
-  const float near = hi(start, peak(vmin(a, b)));
-  const float far = lo(end, -peak(-vmax(a, b)));
-  return near <= far ? near : INFINITY;
+  const float tnear = hi(start, peak(vmin(a, b)));
+  const float tfar = lo(end, -peak(-vmax(a, b)));
+  return tnear <= tfar ? tnear : INFINITY;
 }
 
 void pt_spheres_hit(const PtSpheres *sp, uint32_t obj_base, Ray r, float time,

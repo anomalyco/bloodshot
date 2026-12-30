@@ -223,9 +223,9 @@ static void ink_water_pass(uchar4 *img, const float *s, struct BsInkUni u,
   // The drop is the only light in the room; stirring the water or pulsing it
   // lifts the clouds.
   float2 rd = p - drop;
-  float near = exp(-dot(rd, rd) / (0.11f * UNIT * UNIT));
+  float d_near = exp(-dot(rd, rd) / (0.11f * UNIT * UNIT));
   float stir = clamp(length(pulseDisp * 0.5f) / (0.025f * U), 0.0f, 1.0f);
-  dens *= 0.62f + 0.58f * near + 0.34f * stir + 0.2f * max(s[9], 0.0f) * near +
+  dens *= 0.62f + 0.58f * d_near + 0.34f * stir + 0.2f * max(s[9], 0.0f) * d_near +
           0.68f * swell;
   dens = clamp(dens, 0.0f, 1.0f);
   uint flags = s[47] > 0.0f ? (uint)(s[47] + 0.5f) : 0u;
