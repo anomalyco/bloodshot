@@ -68,6 +68,10 @@ scene-change score (default `--picture-threshold 0.3`, range `0.01..0.99`). Audi
 report `"onset"` and `"beat"` normalized to the strongest onset in the requested range.
 Simultaneous audio and picture hits on the same frame are both kept with their distinct
 `kind` labels; `--min-gap-ms` collapses nearby hits within each modality separately.
+When `--limit` truncates `cuts`, it ranks the combined audio and picture list by
+`strength` descending (comparing normalized audio strength directly with the 0..1 RGB
+scene-change score; ties break by `frame`, then `beat`, `onset`, `picture`), outputs the
+kept entries in `(frame, kind)` order, and records the dropped count in `truncated.cuts`.
 Audio-only inputs skip video analysis, and video-only inputs report picture cuts with
 `null` audio metrics and an empty `silences` list.
 
