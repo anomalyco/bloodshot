@@ -5,7 +5,6 @@
 #ifndef BLOODSHOT_LINUX_PNG_WRITE_H
 #define BLOODSHOT_LINUX_PNG_WRITE_H
 
-#include <stdbit.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -122,10 +121,31 @@ static inline void bs_png_bw_finish(BsPngBitW *bw) {
   }
 }
 
+static inline uint32_t bs_png_bit_width32(uint32_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+  return v == 0u ? 0u : 32u - (uint32_t)__builtin_clz(v);
+#else
+  uint32_t n = 0u;
+  while (v != 0u) { v >>= 1u; n++; }
+  return n;
+#endif
+}
+
+static inline uint32_t bs_png_ctz64(uint64_t v) {
+  if (v == 0u) return 64u;
+#if defined(__GNUC__) || defined(__clang__)
+  return (uint32_t)__builtin_ctzll((unsigned long long)v);
+#else
+  uint32_t n = 0u;
+  while ((v & 1u) == 0u) { v >>= 1u; n++; }
+  return n;
+#endif
+}
+
 static inline uint32_t bs_png_dist_code(uint32_t dist) {
   uint32_t d = dist - 1u;
   if (d < 4u) return d;
-  uint32_t b = (uint32_t)stdc_bit_width(d) - 1u;
+  uint32_t b = bs_png_bit_width32(d) - 1u;
   return (b << 1u) | ((d >> (b - 1u)) & 1u);
 }
 
@@ -138,7 +158,7 @@ static inline size_t bs_png_match_len(const uint8_t *a, const uint8_t *b,
     memcpy(&va, a + ml, 8u);
     memcpy(&vb, b + ml, 8u);
     uint64_t diff = va ^ vb;
-    if (diff != 0u) return ml + (size_t)(stdc_trailing_zeros(diff) >> 3u);
+    if (diff != 0u) return ml + (size_t)(bs_png_ctz64(diff) >> 3u);
     ml += 8u;
   }
 #endif
