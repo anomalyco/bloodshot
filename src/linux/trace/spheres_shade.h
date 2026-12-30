@@ -120,11 +120,13 @@ static inline V sp_outward_normal(V center, V pos, V fallback) {
   return l2 > 0.f ? dp / sqrtf(l2) : fallback;
 }
 
-V pt_sphere_hit_frame(const PtSpheres *sp, uint32_t prim, float time, V fallback, V *pos) {
+static inline V sp_hit_frame(const PtSpheres *sp, uint32_t prim, float time,
+                             V fallback, V *pos, V *unit_p) {
   const V4 pr = sp->pos_r[prim];
   if (!sp->has_ext) {
     const V n = sp_outward_normal(pr.xyz, *pos, fallback);
     *pos = pr.xyz + n * pr.w;
+    if (unit_p) *unit_p = n;
     return n;
   }
   const V4 e0 = sp->ext0[prim];
@@ -133,6 +135,7 @@ V pt_sphere_hit_frame(const PtSpheres *sp, uint32_t prim, float time, V fallback
   if (k == 1.f) {
     const V n = sp_outward_normal(center, *pos, fallback);
     *pos = center + n * pr.w;
+    if (unit_p) *unit_p = n;
     return n;
   }
   const V u = sp->ext1[prim].xyz;
@@ -145,9 +148,14 @@ V pt_sphere_hit_frame(const PtSpheres *sp, uint32_t prim, float time, V fallback
   const float qn_u = dot(qn, u);
   const V qn_perp = qn - qn_u * u;
   *pos = center + pr.w * (qn_perp + (qn_u * k) * u);
+  if (unit_p) *unit_p = qn;
   const V ng = qn_perp + (qn_u * inv_k) * u;
   const float nl2 = dot(ng, ng);
   return nl2 > 0.f ? ng / sqrtf(nl2) : fallback;
+}
+
+V pt_sphere_hit_frame(const PtSpheres *sp, uint32_t prim, float time, V fallback, V *pos) {
+  return sp_hit_frame(sp, prim, time, fallback, pos, NULL);
 }
 
 static inline V sp_tint(const PtSpheres *sp, uint32_t prim) {
@@ -179,7 +187,8 @@ Surface pt_sphere_surface(const World *w, Hit h, Ray r, float time,
   const Material *m = &o->m;
   const V view = -r.d;
   V pos = r.o + r.d * h.t;
-  const V out_n = pt_sphere_hit_frame(sp, h.tri, time, view, &pos);
+  V unit_p;
+  const V out_n = sp_hit_frame(sp, h.tri, time, view, &pos, &unit_p);
   const bool front = dot(out_n, view) >= 0.f;
   const V n = front ? out_n : -out_n;
   const V tint = sp_tint(sp, h.tri);
@@ -200,23 +209,34 @@ Surface pt_sphere_surface(const World *w, Hit h, Ray r, float time,
     };
   }
 
-  // Map outward world normal into cloud-local space, then sphere-local via conj(q).
+  // Map the un-stretched unit-sphere point (identical to out_n when stretch == 1)
+  // into cloud-local space, then sphere-local via conj(q), matching Mesh3D.sphere
+  // UVs while keeping the geometric normal for shading and triplanar weights.
+  const bool stretched = sp->has_ext && sp->ext0[h.tri].w != 1.f;
   const float inv_scale = 1.f / sqrtf(hi(dot(m->x.xyz, m->x.xyz), 1.e-12f));
   const V ux = m->x.xyz * inv_scale, uy = m->y.xyz * inv_scale, uz = m->z.xyz * inv_scale;
-  const V n_cloud = v3(dot(ux, out_n), dot(uy, out_n), dot(uz, out_n));
+  const V p_cloud = v3(dot(ux, unit_p), dot(uy, unit_p), dot(uz, unit_p));
   const V4 q = sp->has_rot ? sp->rot[h.tri] : (V4){0.f, 0.f, 0.f, 1.f};
-  const V nl = sp->has_rot ? sp_quat_rot((V4){-q.x, -q.y, -q.z, q.w}, n_cloud) : n_cloud;
+  const V pl = sp->has_rot ? sp_quat_rot((V4){-q.x, -q.y, -q.z, q.w}, p_cloud) : p_cloud;
 
   // Equirectangular frame matching Mesh3D.sphere (lathe): x = cos(a), z = -sin(a),
   // u = a / (2*pi) (+X -> 0, -Z -> 0.25, -X -> 0.5, +Z -> 0.75), v = 1 - acos(y) / pi.
-  const float r2 = nl.x * nl.x + nl.z * nl.z;
+  const float r2 = pl.x * pl.x + pl.z * pl.z;
   const float sin_theta = sqrtf(r2);
-  const V t_local = r2 > 1.e-12f ? v3(nl.z, 0.f, -nl.x) * (1.f / sin_theta) : v3(1.f, 0.f, 0.f);
-  const V b_local = cross(nl, t_local);
+  const V t_local = r2 > 1.e-12f ? v3(pl.z, 0.f, -pl.x) * (1.f / sin_theta) : v3(1.f, 0.f, 0.f);
+  const V b_local = cross(pl, t_local);
   const V t_cloud = sp->has_rot ? sp_quat_rot(q, t_local) : t_local;
   const V b_cloud = sp->has_rot ? sp_quat_rot(q, b_local) : b_local;
-  V tw = ux * t_cloud.x + uy * t_cloud.y + uz * t_cloud.z;
-  const V bw = ux * b_cloud.x + uy * b_cloud.y + uz * b_cloud.z;
+  const V tu = ux * t_cloud.x + uy * t_cloud.y + uz * t_cloud.z;
+  const V bu = ux * b_cloud.x + uy * b_cloud.y + uz * b_cloud.z;
+  V tw = tu, bw = bu;
+  if (stretched) {
+    const V axis = sp->ext1[h.tri].xyz;
+    const float k = sp->ext0[h.tri].w;
+    const float ta = dot(tw, axis), ba = dot(bw, axis);
+    tw = (tw - ta * axis) + (ta * k) * axis;
+    bw = (bw - ba * axis) + (ba * k) * axis;
+  }
   tw -= n * dot(tw, n);
   const float tl2 = dot(tw, tw);
   tw = tl2 > 1.e-16f ? tw / sqrtf(tl2) : basis(n).x;
@@ -237,26 +257,43 @@ Surface pt_sphere_surface(const World *w, Hit h, Ray r, float time,
   if (any_map || ext_bits) {
     float u = 0.f;
     if (r2 > 1.e-12f) {
-      const float phi = atan2f(-nl.z, nl.x);
+      const float phi = atan2f(-pl.z, pl.x);
       u = phi * (0.5f / PI) + (phi < 0.f ? 1.f : 0.f);
     }
-    const float v = 1.f - acosf(bound(nl.y, -1.f, 1.f)) * (1.f / PI);
+    const float v = 1.f - acosf(bound(pl.y, -1.f, 1.f)) * (1.f / PI);
     float map_width = width;
     if (raster && w->map_pitch) map_width *= lo(1.f, w->map_pitch * hi(0.f, dot(r.d, frame.z)));
     const V fdx = frame.x * map_width, fdy = frame.y * map_width;
     const float inv_ndv = 1.f / hi(dot(n, view), 0.1f);
-    const V dpx = fdx - view * (dot(fdx, n) * inv_ndv);
-    const V dpy = fdy - view * (dot(fdy, n) * inv_ndv);
+    V dpx = fdx - view * (dot(fdx, n) * inv_ndv);
+    V dpy = fdy - view * (dot(fdy, n) * inv_ndv);
+    V dt = tw, db = b;
+    if (stretched) {
+      const V axis = sp->ext1[h.tri].xyz;
+      const float inv_k = 1.f / sp->ext0[h.tri].w;
+      const float xa = dot(dpx, axis), ya = dot(dpy, axis);
+      dpx = (dpx - xa * axis) + (xa * inv_k) * axis;
+      dpy = (dpy - ya * axis) + (ya * inv_k) * axis;
+      dt = tu;
+      db = bu;
+    }
     const float inv_r = 1.f / hi(sp->pos_r[h.tri].w, 1.e-6f);
     const float du_scale = inv_r / (TAU * hi(sin_theta, 0.02f));
     const float dv_scale = inv_r * (1.f / PI);
     const float sc = m->maps.w;
     const V2 uv = {bound(u * sc, -1.e30f, 1.e30f), bound(1.f - v * sc, -1.e30f, 1.e30f)};
-    const V2 dx = {bound(sc * dot(dpx, tw) * du_scale, -1.e4f, 1.e4f),
-                   bound(-sc * dot(dpx, b) * dv_scale, -1.e4f, 1.e4f)};
-    const V2 dy = {bound(sc * dot(dpy, tw) * du_scale, -1.e4f, 1.e4f),
-                   bound(-sc * dot(dpy, b) * dv_scale, -1.e4f, 1.e4f)};
-    if (ext_bits) mc = (PtMaskCoord){uv, dx, dy, local, nl, width * inv_scale, sc};
+    const V2 dx = {bound(sc * dot(dpx, dt) * du_scale, -1.e4f, 1.e4f),
+                   bound(-sc * dot(dpx, db) * dv_scale, -1.e4f, 1.e4f)};
+    const V2 dy = {bound(sc * dot(dpy, dt) * du_scale, -1.e4f, 1.e4f),
+                   bound(-sc * dot(dpy, db) * dv_scale, -1.e4f, 1.e4f)};
+    if (ext_bits) {
+      V nl = pl;
+      if (stretched) {
+        const V n_cloud = v3(dot(ux, out_n), dot(uy, out_n), dot(uz, out_n));
+        nl = sp->has_rot ? sp_quat_rot((V4){-q.x, -q.y, -q.z, q.w}, n_cloud) : n_cloud;
+      }
+      mc = (PtMaskCoord){uv, dx, dy, local, nl, width * inv_scale, sc};
+    }
 
     if (any_map) {
       if (m->maps.x > 0.f) base *= pt_tex(w->maps, m->maps.x, true, uv, dx, dy);
