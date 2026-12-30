@@ -1,0 +1,258 @@
+/// Opt-in delivered-audio track and duration check for `qa --video FILE --check-audio`.
+/// Probes `a:0` via `ffprobe`, decodes it to a temporary 32-bit float WAV via `ffmpeg` without
+/// resampling, channel mixing, or loudness filtering, runs the existing audio QA pipeline, and
+/// checks decoded audio duration against the video track duration.
+/// All items stay `priv` inside `namespace bloodshot`.
+namespace bloodshot
+
+/// Allowed absolute difference between decoded audio duration and picture duration, covering
+/// normal lossy codec priming/padding (e.g. 1-2 AAC 1024-sample frames) and frame-edge rounding.
+priv const VIDEO_AUDIO_TOLERANCE_MS: f64 = 100.0
+
+/// Picture timing and optional per-frame series carried from `execute_qa_checks` for `--check-audio`.
+priv struct QaPictureContext {
+    priv duration_s: f64 = 0.0
+    priv fps: f64 = 60.0
+    priv starts_ns: Vec<u64> = []
+    priv lumas: Vec<f64> = []
+}
+
+/// Verdict for opt-in `qa --video FILE --check-audio` stream presence, decode, and duration match.
+priv struct VideoAudioReport {
+    priv passed: bool
+    priv has_stream: bool
+    priv codec: Option<str>
+    priv sample_rate: Option<u32>
+    priv channels: Option<u32>
+    priv frames: Option<u64>
+    priv picture_duration_s: f64
+    priv audio_duration_s: Option<f64>
+    priv delta_ms: Option<f64>
+    priv tolerance_ms: f64
+    priv duration_ok: bool
+    priv error: Option<str>
+}
+
+priv fn create_qa_audio_temp_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let raw_base = std.sys.temp_dir()
+    let base = std.sys.Fs.resolve(raw_base) ?? raw_base
+    let (pid, nonce) = std.sys.Fs.temp_seed("bloodshot-qa-audio")
+    let flavor = std.path.host_flavor()
+    for attempt in 0..64u64 {
+        let dir = std.path.join_in(flavor, base, "bloodshot-qa-audio-${pid}-${nonce}-${attempt}")
+        let created = try {
+            std.sys.Fs.create_dir_mode(dir, 448u32)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.Exists { false }
+                else { fail err(ErrorKind.Io, "cannot create temp dir for audio decode in '$base'") }
+            }
+        }
+        if created { return dir }
+    }
+    fail err(ErrorKind.Io, "exhausted unique temp dir attempts for audio decode in '$base'")
+}
+
+/// Reads the channel count from a RIFF/WAVE `fmt ` chunk before `decode_wav` normalizes mono to
+/// stereo, so `video_audio.channels` reflects the delivered stream's actual decoded channels.
+priv fn read_wav_channel_count(data: [u8]) -> Option<u32> {
+    if data.len < 24 { return .None }
+    let pos: u64 = 12
+    while pos + 8 <= data.len {
+        let chunk_sz = std.bytes.load_u32_le(data, pos + 4).to_u64()
+        let body = pos + 8
+        if body > data.len || chunk_sz > data.len - body { return .None }
+        if data[pos] == 0x66u8 && data[pos + 1] == 0x6Du8
+            && data[pos + 2] == 0x74u8 && data[pos + 3] == 0x20u8 {
+            if chunk_sz < 4 { return .None }
+            let ch = std.bytes.load_u16_le(data, body + 2).to_u32()
+            return if ch > 0u32 { .Some(ch) } else { .None }
+        }
+        let step = chunk_sz + (chunk_sz & 1u64)
+        if step > data.len - body { return .None }
+        pos = body + step
+    }
+    .None
+}
+
+priv fn failed_video_audio_report(
+    has_stream: bool,
+    codec: Option<str>,
+    picture_duration_s: f64,
+    reason: str,
+) -> VideoAudioReport {
+    VideoAudioReport {
+        passed: false,
+        has_stream,
+        codec: codec.clone(),
+        sample_rate: .None,
+        channels: .None,
+        frames: .None,
+        picture_duration_s,
+        audio_duration_s: .None,
+        delta_ms: .None,
+        tolerance_ms: VIDEO_AUDIO_TOLERANCE_MS,
+        duration_ok: false,
+        error: .Some(reason.clone()),
+    }
+}
+
+priv fn duration_mismatch_reason(delta_ms: f64, tolerance_ms: f64) -> str {
+    if !std.f64.is_finite(delta_ms) {
+        return "decoded audio or picture duration is non-finite"
+    }
+    let dir = if delta_ms < 0.0 { "shorter" } else { "longer" }
+    let mag = ff(delta_ms.abs(), 1u32)
+    let tol = ff(tolerance_ms, 1u32)
+    "decoded audio is ${mag} ms ${dir} than picture (tolerance ${tol} ms)"
+}
+
+/// Probes and decodes `opts.video_path`'s first audio stream (`0:a:0`), runs the standard audio QA
+/// pipeline when decodable, and records `out.video_audio`.
+priv fn apply_video_audio_check(
+    opts: QaCliOptions,
+    pic: QaPictureContext,
+    mut out: QaRunResults,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, Host } fails { Error } {
+    let .Some(probe) = probe_media_stream(opts.video_path, "a:0", false) else {
+        fail err(ErrorKind.Io, "failed to probe audio stream of '${opts.video_path}' with ffprobe")
+    }
+    if !probe.has_stream {
+        out.video_audio = .Some(failed_video_audio_report(
+            false, .None, pic.duration_s, "video has no audio stream",
+        ))
+        return
+    }
+
+    let tmp_dir = create_qa_audio_temp_dir()?
+    defer { std.sys.Fs.remove_tree(tmp_dir) ?? () }
+    let wav_path = std.path.join_in(std.path.host_flavor(), tmp_dir, "delivered.wav")
+
+    // Decode directly to 32-bit IEEE float WAV with no -ar, -ac, or audio filters so native
+    // sample rate, channel count, and any lossy-codec overshoots above 0 dBFS stay intact.
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = [
+        "-nostdin", "-y", "-v", "error",
+        "-i", opts.video_path.clone(),
+        "-map", "0:a:0", "-vn", "-sn", "-dn",
+        "-c:a", "pcm_f32le", "-f", "wav",
+        wav_path.clone(),
+    ]
+    cmd.stdout = std.sys.Stream.Capture {}
+    cmd.stderr = std.sys.Stream.Capture {}
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => {
+            fail err(ErrorKind.Io, "failed to run ffmpeg to decode audio from '${opts.video_path}'")
+        }
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) {
+        let tail = ffmpeg_stderr_tail(ran.stderr)
+        let msg = if tail.len() > 0 {
+            "failed to decode audio stream: $tail"
+        } else {
+            "failed to decode audio stream (ffmpeg exited non-zero)"
+        }
+        out.video_audio = .Some(failed_video_audio_report(true, probe.codec_name, pic.duration_s, msg))
+        return
+    }
+
+    let bytes = try { std.sys.Fs.read(wav_path)? } catch {
+        std.sys.IoError { .. } => {
+            out.video_audio = .Some(failed_video_audio_report(
+                true, probe.codec_name, pic.duration_s, "failed to read decoded audio WAV",
+            ))
+            return
+        }
+    }
+    let channels = read_wav_channel_count(bytes.view_of())
+    let buf = try { decode_wav(bytes.view_of())? } catch {
+        e => {
+            out.video_audio = .Some(failed_video_audio_report(
+                true, probe.codec_name, pic.duration_s, "unreadable decoded audio: ${e.detail}",
+            ))
+            return
+        }
+    }
+    let sr = if buf.sample_rate == 0u32 { audio.SR } else { buf.sample_rate }
+    let frames = buf.frames()
+    if frames == 0 {
+        out.video_audio = .Some(VideoAudioReport {
+            passed: false,
+            has_stream: true,
+            codec: probe.codec_name.clone(),
+            sample_rate: .Some(sr),
+            channels,
+            frames: .Some(0u64),
+            picture_duration_s: pic.duration_s,
+            audio_duration_s: .Some(0.0),
+            delta_ms: .Some(-pic.duration_s * 1000.0),
+            tolerance_ms: VIDEO_AUDIO_TOLERANCE_MS,
+            duration_ok: false,
+            error: .Some("decoded audio stream has 0 samples"),
+        })
+        return
+    }
+
+    let audio_dur_s = frames.to_f64() / sr.to_f64()
+    let delta_ms = (audio_dur_s - pic.duration_s) * 1000.0
+    let duration_ok = std.f64.is_finite(delta_ms) && delta_ms.abs() <= VIDEO_AUDIO_TOLERANCE_MS
+    let reason: Option<str> = if duration_ok {
+        .None
+    } else {
+        .Some(duration_mismatch_reason(delta_ms, VIDEO_AUDIO_TOLERANCE_MS))
+    }
+
+    qa_run_audio_buffer(opts, buf, pic.lumas.view_of(), pic.fps, pic.starts_ns.view_of(), mut out)?
+    out.video_audio = .Some(VideoAudioReport {
+        passed: duration_ok,
+        has_stream: true,
+        codec: probe.codec_name.clone(),
+        sample_rate: .Some(sr),
+        channels,
+        frames: .Some(frames),
+        picture_duration_s: pic.duration_s,
+        audio_duration_s: .Some(audio_dur_s),
+        delta_ms: .Some(delta_ms),
+        tolerance_ms: VIDEO_AUDIO_TOLERANCE_MS,
+        duration_ok,
+        error: reason,
+    })
+}
+
+priv fn video_audio_json(r: VideoAudioReport) -> str {
+    let codec_s = match r.codec { .Some(c) => std.json.encode(c), .None => "null" }
+    let sr_s = match r.sample_rate { .Some(v) => "$v", .None => "null" }
+    let ch_s = match r.channels { .Some(v) => "$v", .None => "null" }
+    let fr_s = match r.frames { .Some(v) => "$v", .None => "null" }
+    let aud_s = match r.audio_duration_s { .Some(v) => finite_json_num(v, 4u32), .None => "null" }
+    let del_s = match r.delta_ms { .Some(v) => finite_json_num(v, 2u32), .None => "null" }
+    let err_s = match r.error { .Some(e) => std.json.encode(e), .None => "null" }
+    let s: str = "{\"passed\":${r.passed},\"has_stream\":${r.has_stream},\"codec\":$codec_s"
+    s.push(",\"sample_rate\":$sr_s,\"channels\":$ch_s,\"frames\":$fr_s")
+    s.push(",\"picture_duration_s\":${finite_json_num(r.picture_duration_s, 4u32)}")
+    s.push(",\"audio_duration_s\":$aud_s,\"delta_ms\":$del_s")
+    s.push(",\"tolerance_ms\":${finite_json_num(r.tolerance_ms, 2u32)}")
+    s.push(",\"duration_ok\":${r.duration_ok},\"error\":$err_s}")
+    s
+}
+
+priv fn video_audio_summary(r: VideoAudioReport) -> str {
+    let tag = if r.passed { "PASS" } else { "FAIL" }
+    let pic_s = finite_json_num(r.picture_duration_s, 3u32)
+    let s: str = "video_audio $tag: picture=${pic_s}s"
+    if r.audio_duration_s is .Some(ad) {
+        s.push(" audio=${finite_json_num(ad, 3u32)}s")
+    } else {
+        s.push(" audio=none")
+    }
+    if r.delta_ms is .Some(dm) {
+        let sign = if dm >= 0.0 { "+" } else { "" }
+        s.push(" delta=${sign}${finite_json_num(dm, 1u32)}ms (tol +-${finite_json_num(r.tolerance_ms, 1u32)}ms)")
+    }
+    if r.codec is .Some(c) { s.push(" codec=$c") }
+    if r.sample_rate is .Some(sr) { s.push(" ${sr}Hz") }
+    if r.channels is .Some(ch) { s.push(" ${ch}ch") }
+    if r.error is .Some(e) { s.push(": $e") }
+    s
+}
