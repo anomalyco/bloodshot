@@ -1,0 +1,298 @@
+/// Per-cell WCAG 2.3.1 flash hysteresis state, transition stepping, and spatial-window
+/// evaluation shared by `PictureQaScanner` (`picture_qa.blood`) and the flash limiter.
+namespace bloodshot
+
+priv const FLASH_BIT_GEN_UP: u8 = 1u8
+priv const FLASH_BIT_GEN_DN: u8 = 2u8
+priv const FLASH_BIT_RED_UP: u8 = 4u8
+priv const FLASH_BIT_RED_DN: u8 = 8u8
+
+/// Per-cell streaming state: previous linear RGB, flash hysteresis extrema, and 1 s ring counts
+/// (40 bytes, 4-byte aligned, zero padding).
+@derive(Copy)
+priv struct QaCellState {
+    prev_r: f32 = 0.0
+    prev_g: f32 = 0.0
+    prev_b: f32 = 0.0
+    l_min: f32 = 0.0
+    l_max: f32 = 0.0
+    r_min: f32 = 0.0
+    r_max: f32 = 0.0
+    gen_up: u16 = 0u16
+    gen_dn: u16 = 0u16
+    red_up: u16 = 0u16
+    red_dn: u16 = 0u16
+    l_dir: i8 = 0i8
+    r_dir: i8 = 0i8
+    r_min_sat: bool = false
+    r_max_sat: bool = false
+}
+
+@derive(Copy)
+priv struct CellBox { x0: u64, y0: u64, x1: u64, y1: u64 }
+
+@derive(Copy)
+priv struct CellGrid { gw: u64, gh: u64, width: u32, height: u32 }
+
+@derive(Copy)
+priv struct FlashHit {
+    kind: FlashKind
+    scope: FlashScope
+    frame: u64
+    rate: u32
+    area_frac: f32
+    bbox: QaBounds
+    warning: bool
+}
+
+priv fn cell_box_to_px(b: CellBox, g: CellGrid) -> QaBounds {
+    let wu = g.width.to_u64()
+    let hu = g.height.to_u64()
+    let x0 = (b.x0 * wu) / g.gw
+    let y0 = (b.y0 * hu) / g.gh
+    let x1 = ((b.x1 + 1) * wu + g.gw - 1) / g.gw
+    let y1 = ((b.y1 + 1) * hu + g.gh - 1) / g.gh
+    let cx1 = if x1 > wu { wu } else { x1 }
+    let cy1 = if y1 > hu { hu } else { y1 }
+    let bw = if cx1 > x0 { cx1 - x0 } else { 1 }
+    let bh = if cy1 > y0 { cy1 - y0 } else { 1 }
+    QaBounds { x: x0.to_u32(), y: y0.to_u32(), width: bw.to_u32(), height: bh.to_u32() }
+}
+
+priv fn record_flash_hit(mut spans: Vec<FlashSpan>, h: FlashHit) {
+    let n = spans.len()
+    for rev in 0..n {
+        let idx = n - 1 - rev
+        let prev = spans[idx]
+        if prev.kind == h.kind && prev.scope == h.scope && prev.end_frame + 1 == h.frame {
+            let best_rate = if h.rate > prev.peak_flashes_per_s { h.rate } else { prev.peak_flashes_per_s }
+            let better_area = h.area_frac > prev.peak_area_frac
+            let best_frac = if better_area { h.area_frac } else { prev.peak_area_frac }
+            let best_box = if better_area { h.bbox } else { prev.bbox }
+            spans[idx] = FlashSpan {
+                end_frame: h.frame
+                peak_flashes_per_s: best_rate
+                peak_area_frac: best_frac
+                bbox: best_box
+                ..prev
+            }
+            return
+        }
+        if prev.end_frame + 1 < h.frame { break }
+    }
+    spans.push(FlashSpan {
+        kind: h.kind
+        scope: h.scope
+        start_frame: h.frame
+        end_frame: h.frame
+        peak_flashes_per_s: h.rate
+        peak_area_frac: h.area_frac
+        bbox: h.bbox
+        warning: h.warning
+    })
+}
+
+priv fn eval_flash_channel(mut sc: PictureQaScanner, kind: FlashKind, frame: u64) {
+    let gw = sc.gw
+    let gh = sc.gh
+    let cells = gw * gh
+    let limit = sc.cfg.max_flashes_per_s
+    let total_viol: u64 = 0
+    let max_rate: u32 = 0u32
+    let is_red = kind is FlashKind.SaturatedRed
+    let all_x0: u64 = gw
+    let all_y0: u64 = gh
+    let all_x1: u64 = 0
+    let all_y1: u64 = 0
+
+    for gy in 0..gh {
+        let row = gy * gw
+        for gx in 0..gw {
+            let c = row + gx
+            let st = sc.cells[c]
+            let u = if is_red { st.red_up.to_u32() } else { st.gen_up.to_u32() }
+            let d = if is_red { st.red_dn.to_u32() } else { st.gen_dn.to_u32() }
+            let rate = if u < d { u } else { d }
+            if rate > max_rate { max_rate = rate }
+            if is_red {
+                if sc.cell_peak_red.len() == cells && rate > sc.cell_peak_red[c] {
+                    sc.cell_peak_red[c] = rate
+                }
+            } else if sc.cell_peak_gen.len() == cells && rate > sc.cell_peak_gen[c] {
+                sc.cell_peak_gen[c] = rate
+            }
+            if rate > limit {
+                sc.mask[c] = 1u8
+                total_viol += 1
+                if gx < all_x0 { all_x0 = gx }
+                if gy < all_y0 { all_y0 = gy }
+                if gx > all_x1 { all_x1 = gx }
+                if gy > all_y1 { all_y1 = gy }
+            } else {
+                sc.mask[c] = 0u8
+            }
+        }
+    }
+
+    if is_red {
+        if max_rate > sc.peak_red_rate { sc.peak_red_rate = max_rate }
+    } else {
+        if max_rate > sc.peak_gen_rate { sc.peak_gen_rate = max_rate }
+    }
+    if total_viol == 0 { return }
+
+    // 2D prefix sum over the violating-cell mask for exact O(gw * gh) sliding-window maximum.
+    let stride = gw + 1
+    for gy in 0..gh {
+        let row_sum: u32 = 0u32
+        let m_row = gy * gw
+        let i_prev = gy * stride
+        let i_cur = (gy + 1) * stride
+        for gx in 0..gw {
+            row_sum = row_sum + sc.mask[m_row + gx].to_u32()
+            sc.integral[i_cur + gx + 1] = sc.integral[i_prev + gx + 1] + row_sum
+        }
+    }
+
+    let ww = sc.gwin_w
+    let wh = sc.gwin_h
+    let best_cnt: u32 = 0u32
+    let best_wx: u64 = 0
+    let best_wy: u64 = 0
+    for wy in 0..(gh - wh + 1) {
+        let r0 = wy * stride
+        let r1 = (wy + wh) * stride
+        for wx in 0..(gw - ww + 1) {
+            let cnt = sc.integral[r1 + wx + ww] + sc.integral[r0 + wx] - sc.integral[r0 + wx + ww] - sc.integral[r1 + wx]
+            if cnt > best_cnt {
+                best_cnt = cnt
+                best_wx = wx
+                best_wy = wy
+            }
+        }
+    }
+
+    let full_frac = total_viol.to_f32() / cells.to_f32()
+    let win_frac = best_cnt.to_f32() / (ww * wh).to_f32()
+
+    if full_frac >= sc.cfg.area_fraction {
+        let grid = CellGrid { gw, gh, width: sc.width, height: sc.height }
+        let bb = cell_box_to_px(CellBox { x0: all_x0, y0: all_y0, x1: all_x1, y1: all_y1 }, grid)
+        record_flash_hit(mut sc.flash_spans, FlashHit {
+            kind, scope: FlashScope.FullFrame, frame, rate: max_rate, area_frac: full_frac, bbox: bb, warning: false,
+        })
+        return
+    }
+
+    // Tight bbox and peak rate of violating cells inside the peak local window.
+    let lx0: u64 = gw
+    let ly0: u64 = gh
+    let lx1: u64 = 0
+    let ly1: u64 = 0
+    let local_rate: u32 = 0u32
+    for gy in best_wy..(best_wy + wh) {
+        let row = gy * gw
+        for gx in best_wx..(best_wx + ww) {
+            let c = row + gx
+            if sc.mask[c] != 0u8 {
+                if gx < lx0 { lx0 = gx }
+                if gy < ly0 { ly0 = gy }
+                if gx > lx1 { lx1 = gx }
+                if gy > ly1 { ly1 = gy }
+                let st = sc.cells[c]
+                let u = if is_red { st.red_up.to_u32() } else { st.gen_up.to_u32() }
+                let d = if is_red { st.red_dn.to_u32() } else { st.gen_dn.to_u32() }
+                let rate = if u < d { u } else { d }
+                if rate > local_rate { local_rate = rate }
+            }
+        }
+    }
+    let lbox = cell_box_to_px(CellBox { x0: lx0, y0: ly0, x1: lx1, y1: ly1 }, CellGrid { gw, gh, width: sc.width, height: sc.height })
+
+    if win_frac >= sc.cfg.area_fraction {
+        record_flash_hit(mut sc.flash_spans, FlashHit {
+            kind, scope: FlashScope.LocalWindow, frame, rate: local_rate, area_frac: win_frac, bbox: lbox, warning: false,
+        })
+    } else if sc.cfg.small_patch_fraction > 0.0 && win_frac >= sc.cfg.small_patch_fraction {
+        record_flash_hit(mut sc.flash_spans, FlashHit {
+            kind, scope: FlashScope.SmallPatch, frame, rate: local_rate, area_frac: win_frac, bbox: lbox,
+            warning: !sc.cfg.fail_on_small_patch,
+        })
+    }
+}
+
+@inline
+priv fn step_luma_hyst(mut st: QaCellState, lum: f32, dl: f32, dmax: f32) -> u8 {
+    let ld = st.l_dir
+    let next_dir: i8 = if ld == 0i8 {
+        if lum < st.l_min { st.l_min = lum }
+        if lum > st.l_max { st.l_max = lum }
+        if lum - st.l_min >= dl && st.l_min < dmax { 1i8 }
+        else if st.l_max - lum >= dl && lum < dmax { -1i8 }
+        else { 0i8 }
+    } else if ld > 0i8 {
+        if lum > st.l_max {
+            st.l_max = lum
+            0i8
+        } else if st.l_max - lum >= dl && lum < dmax { -1i8 } else { 0i8 }
+    } else {
+        if lum < st.l_min {
+            st.l_min = lum
+            0i8
+        } else if lum - st.l_min >= dl && st.l_min < dmax { 1i8 } else { 0i8 }
+    }
+    if next_dir == 0i8 { return 0u8 }
+    st.l_dir = next_dir
+    st.l_min = lum
+    st.l_max = lum
+    if next_dir > 0i8 { FLASH_BIT_GEN_UP } else { FLASH_BIT_GEN_DN }
+}
+
+@inline
+priv fn step_red_hyst(mut st: QaCellState, rv: f32, sat: bool, rmin_d: f32) -> u8 {
+    let rd = st.r_dir
+    let next_dir: i8 = if rd == 0i8 {
+        if rv < st.r_min {
+            st.r_min = rv
+            st.r_min_sat = sat
+        }
+        if rv > st.r_max {
+            st.r_max = rv
+            st.r_max_sat = sat
+        }
+        if rv - st.r_min >= rmin_d && (sat || st.r_min_sat) {
+            1i8
+        } else if st.r_max - rv >= rmin_d && (sat || st.r_max_sat) {
+            -1i8
+        } else {
+            0i8
+        }
+    } else if rd > 0i8 {
+        if rv > st.r_max {
+            st.r_max = rv
+            st.r_max_sat = sat
+            0i8
+        } else if st.r_max - rv >= rmin_d && (sat || st.r_max_sat) {
+            -1i8
+        } else {
+            0i8
+        }
+    } else {
+        if rv < st.r_min {
+            st.r_min = rv
+            st.r_min_sat = sat
+            0i8
+        } else if rv - st.r_min >= rmin_d && (sat || st.r_min_sat) {
+            1i8
+        } else {
+            0i8
+        }
+    }
+    if next_dir == 0i8 { return 0u8 }
+    st.r_dir = next_dir
+    st.r_min = rv
+    st.r_max = rv
+    st.r_min_sat = sat
+    st.r_max_sat = sat
+    if next_dir > 0i8 { FLASH_BIT_RED_UP } else { FLASH_BIT_RED_DN }
+}
