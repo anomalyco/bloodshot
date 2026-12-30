@@ -70,6 +70,19 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
+## Bundled FFmpeg Shared Libraries (Linux x86-64 release archive)
+
+Prebuilt Linux x86-64 release tarballs (`bloodshot-<version>-linux-x64.tar.gz`) bundle five dynamically linked **FFmpeg 8.1.3** shared libraries under `lib/` (with `DT_RUNPATH` set to `$ORIGIN`, resolved by `bloodshot` via `$ORIGIN/lib:$ORIGIN/../lib/bloodshot`; not stored in this source repository):
+
+- `libavcodec.so.62`
+- `libavformat.so.62`
+- `libavutil.so.60`
+- `libswresample.so.6`
+- `libswscale.so.9`
+
+Source build: [`FFmpeg-Builds/FFmpeg-Builds`](https://github.com/FFmpeg-Builds/FFmpeg-Builds) release `autobuild-2026-11-30-12-45` (`ffmpeg-n8.1.3-1018-g945159fc5b-linux64-lgpl-shared-8.1.tar.xz`).
+License: **GNU Lesser General Public License, Version 3.0 (LGPL-3.0)**. The full license text is distributed alongside the archive as `FFmpeg-LICENSE.txt` (installed to `${XDG_DATA_HOME:-$HOME/.local/share}/bloodshot/FFmpeg-LICENSE.txt` by the direct installer and `bloodshot update`, or `/usr/share/licenses/bloodshot-bin/FFmpeg-LICENSE.txt` by the AUR package). Because the libraries are dynamically linked, users may inspect or replace them with compatible LGPL-3.0 builds.
+
 ---
 
 ## SIL Open Font License, Version 1.1
