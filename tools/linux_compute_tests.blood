@@ -443,3 +443,205 @@ test "tools.linux_compute: pt_layout reports overflowing table and honors device
         assert run_command([bin])? == ""
     }
 }
+
+priv const VOL_REUSE_HARNESS: str = """
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "src/linux/trace/gpu/packet.h"
+#include "src/linux/trace/medium.h"
+
+static uint8_t *g_idx_mem = NULL;
+static size_t g_idx_cap = 0;
+static Table *g_idx_tbl = NULL;
+static int g_tags[8];
+static unsigned g_next_tag = 0;
+
+uint32_t bs_compute_max_texture_2d(void) { return 8192u; }
+uint64_t bs_compute_max_storage_bytes(void) { return BS_STORAGE_LIMIT; }
+bool bs_upload(Compute *g, Storage *b, const void *d, size_t n) {
+  (void)g; (void)d; b->size = n; b->handle = &g_tags[0]; return true;
+}
+bool pt_reserve(Compute *g, Table *t, bool paged, size_t n) {
+  (void)g;
+  if (t->capacity >= n && paged == (t->view != NULL)) return true;
+  t->capacity = paged ? ((n + 16u * PageWidth - 1u) / (16u * PageWidth)) * 16u * PageWidth : n;
+  void *tok = &g_tags[(g_next_tag++ % 7u) + 1u];
+  if (paged) { t->view = tok; t->buffer.handle = NULL; }
+  else { t->view = NULL; t->buffer.handle = tok; t->buffer.size = t->capacity; }
+  if (t == g_idx_tbl) {
+    free(g_idx_mem);
+    g_idx_mem = calloc(1, t->capacity);
+    assert(g_idx_mem);
+    g_idx_cap = t->capacity;
+  }
+  return true;
+}
+void pt_write(Compute *g, Table *t, size_t o, const void *d, size_t n) {
+  (void)g;
+  assert(o + n <= t->capacity);
+  // Paged RGBA32Uint uploads require 16-byte-aligned offsets and byte counts.
+  assert((o & 15u) == 0u && (n & 15u) == 0u);
+  if (t == g_idx_tbl) {
+    assert(o + n <= g_idx_cap);
+    memcpy(g_idx_mem + o, d, n);
+  }
+  t->written += n;
+}
+size_t pt_clusters(const World *w, Batch *b) { (void)w; (void)b; return 0; }
+
+static void check_slot(const Batch *batch, uint32_t draws, uint32_t slot,
+                       const uint32_t *data, size_t dwords, const V4 *bounds, size_t bricks) {
+  const uint32_t *iw = (const uint32_t *)g_idx_mem;
+  uint32_t med_base = batch->ext_base + 2u * draws;
+  uint32_t vd = iw[med_base + 7u] + slot * 8u;
+  uint32_t doff = iw[vd + 6u], boff = iw[vd + 7u];
+  assert((doff & 3u) == 0u && (boff & 3u) == 0u);
+  assert(memcmp(iw + doff, data, dwords * 4u) == 0);
+  assert(memcmp(iw + boff, bounds, bricks * sizeof(V4)) == 0);
+}
+
+int main(void) {
+  // Slot 0: 16^3 Rgba16Float (8192 words = 32 KiB, 2^3 bricks = 128 B).
+  // Slot 1: 3^3 Rgba8Unorm (27 words, NOT a multiple of 4 -> tests 16 B tail pad).
+  enum { D0 = 16 * 16 * 16 * 2, B0 = 8, D1 = 27, B1 = 1 };
+  uint32_t *d0 = malloc(D0 * 4u), d1[D1];
+  V4 b0[B0], b1[B1] = {{0.2f, 0.4f, 0.6f, 1.0f}};
+  assert(d0);
+  for (size_t i = 0; i < D0; i++) d0[i] = (uint32_t)(0x10000000u + i);
+  for (size_t i = 0; i < B0; i++) b0[i] = (V4){0.5f, 0.25f, 0.125f, 1.0f};
+  for (size_t i = 0; i < D1; i++) d1[i] = (uint32_t)(0xA5000000u + i);
+
+  PtVol3D vols[2] = {
+    {.data = d0, .bounds = b0, .map_index = 1u, .nx = 16, .ny = 16, .nz = 16,
+     .bx = 2, .by = 2, .bz = 2, .stamp = 1, .gen = 1, .nz_mask = 0xf, .f16 = true},
+    {.data = d1, .bounds = b1, .map_index = 2u, .nx = 3, .ny = 3, .nz = 3,
+     .bx = 1, .by = 1, .bz = 1, .stamp = 1, .gen = 2, .nz_mask = 0xf, .f16 = false},
+  };
+  BsMedium3D recs[2] = {
+    {.vol_slot = 0u, .majorant = 1.0f, .max_steps = 64u},
+    {.vol_slot = 1u, .majorant = 2.0f, .max_steps = 64u},
+  };
+  PtMediums meds = {.recs = recs, .count = 2u, .active = true, .bound = true, .version = 1u};
+  BsMatExt ext = {.medium_id = 1u};
+  float cam[CameraWords] = {0}, verts[24] = {0};
+  uint32_t idxs[3] = {0, 1, 2}, morder[1] = {0}, torder[1] = {0};
+  Node mnode = {.start = 0, .count = 1}, tnode = {.start = 0, .count = 1};
+  Mesh mesh = {.span = {0, 3, 0, 3}, .tree = {.nodes = &mnode, .order = morder, .used = 1}};
+  Bank bank = {.version = 1, .prefix = 1, .ns = 4, .ni = 3, .packed_nv = 24,
+               .vertices = verts, .indices = idxs, .meshes = &mesh};
+  Maps maps = {.version = 1, .next_stamp = 2, .vols = vols, .vol_count = 2, .vol_frame = 1};
+  Object obj = {.mask = 1u, .ext = &ext};
+  World w = {.bank = &bank, .maps = &maps, .c = cam, .objects = &obj, .count = 1,
+             .tree = {.nodes = &tnode, .order = torder, .used = 1}, .mediums = &meds};
+  Exposure exp = {.world = &w, .width = 16, .height = 16};
+  Compute gpu = {0};
+  TraceBuffers tb = {0};
+  g_idx_tbl = &tb.indices;
+  Layout plan;
+  Batch batch = {0};
+
+  // 1. Cold upload writes both volumes (32 KiB + 128 B + 112 B + 16 B + prefix).
+  assert(pt_layout(&exp, &plan) == NULL);
+  assert(pt_pack(&gpu, &tb, &w, &plan, &batch) == NULL);
+  assert(tb.indices.written > D0 * 4u);
+  check_slot(&batch, 1u, 0u, d0, D0, b0, B0);
+  check_slot(&batch, 1u, 1u, d1, D1, b1, B1);
+
+  // 2. Repeat exposure with moved camera and updated Medium3D skips both payloads.
+  cam[0] = 1.5f;
+  recs[0].majorant = 3.0f;
+  assert(pt_pack(&gpu, &tb, &w, &plan, &batch) == NULL);
+  assert(tb.indices.written < 1024u);
+  check_slot(&batch, 1u, 0u, d0, D0, b0, B0);
+  check_slot(&batch, 1u, 1u, d1, D1, b1, B1);
+
+  // 3. Mutating only slot 1 (new gen) re-uploads slot 1 while reusing slot 0.
+  d1[26] = 0xDEADBEEFu;
+  vols[1].gen = ++maps.next_stamp;
+  assert(pt_pack(&gpu, &tb, &w, &plan, &batch) == NULL);
+  assert(tb.indices.written < 1024u);
+  check_slot(&batch, 1u, 0u, d0, D0, b0, B0);
+  check_slot(&batch, 1u, 1u, d1, D1, b1, B1);
+
+  // 4. Mutating slot 0 (new gen) re-uploads slot 0.
+  d0[D0 - 1] = 0xCAFEBABEu;
+  vols[0].gen = ++maps.next_stamp;
+  assert(pt_pack(&gpu, &tb, &w, &plan, &batch) == NULL);
+  assert(tb.indices.written >= D0 * 4u);
+  check_slot(&batch, 1u, 0u, d0, D0, b0, B0);
+
+  // 5. gen == 0 is never cached.
+  vols[0].gen = 0u;
+  d0[0] = 0x11223344u;
+  assert(pt_pack(&gpu, &tb, &w, &plan, &batch) == NULL);
+  assert(tb.indices.written >= D0 * 4u);
+  d0[0] = 0x55667788u;
+  assert(pt_pack(&gpu, &tb, &w, &plan, &batch) == NULL);
+  assert(tb.indices.written >= D0 * 4u);
+  check_slot(&batch, 1u, 0u, d0, D0, b0, B0);
+
+  // 6. Restore gen, cache it, then simulate dispatch.c error reset (bank_version = 0).
+  vols[0].gen = ++maps.next_stamp;
+  assert(pt_pack(&gpu, &tb, &w, &plan, &batch) == NULL);
+  assert(pt_pack(&gpu, &tb, &w, &plan, &batch) == NULL);
+  assert(tb.indices.written < 1024u);
+  tb.bank_version = 0u;
+  tb.maps_version = 0u;
+  assert(pt_pack(&gpu, &tb, &w, &plan, &batch) == NULL);
+  assert(tb.indices.written >= D0 * 4u);
+
+  // 7. Intervening non-medium frame that does not overlap the tail preserves cache.
+  w.mediums = NULL;
+  obj.ext = NULL;
+  Layout no_med;
+  assert(pt_layout(&exp, &no_med) == NULL);
+  assert(pt_pack(&gpu, &tb, &w, &no_med, &batch) == NULL);
+  w.mediums = &meds;
+  obj.ext = &ext;
+  assert(pt_pack(&gpu, &tb, &w, &plan, &batch) == NULL);
+  assert(tb.indices.written < 1024u);
+  check_slot(&batch, 1u, 0u, d0, D0, b0, B0);
+
+  // 8. Swapped Maps instance forces re-upload even with matching slot gen.
+  Maps maps2 = maps;
+  w.maps = &maps2;
+  assert(pt_pack(&gpu, &tb, &w, &plan, &batch) == NULL);
+  assert(tb.indices.written >= D0 * 4u);
+
+  // 9. Paged mode keeps all Vol3D writes 16-byte aligned and reuses on frame 2.
+  plan.paged = true;
+  assert(pt_pack(&gpu, &tb, &w, &plan, &batch) == NULL);
+  assert(tb.indices.written >= D0 * 4u);
+  check_slot(&batch, 1u, 0u, d0, D0, b0, B0);
+  check_slot(&batch, 1u, 1u, d1, D1, b1, B1);
+  assert(pt_pack(&gpu, &tb, &w, &plan, &batch) == NULL);
+  assert(tb.indices.written < 1024u);
+
+  free(g_idx_mem); free(tb.roots); free(d0);
+  return 0;
+}
+"""
+
+test "tools.linux_compute: pt_pack reuses unchanged Vol3D payloads across exposures" {
+    if std.os.target_os() == 2 { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("linux-vol-reuse")
+        let root = "target/linux-vol-reuse-${pid}-${nonce}"
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let inc = "$root/include"
+        std.sys.Fs.make_dir_all("$inc/webgpu")?
+        std.sys.write_text("$inc/webgpu/webgpu.h", WGPU_STUB_HEADER)?
+        std.sys.write_text("$inc/webgpu/wgpu.h", "#pragma once\n")?
+        let src = "$root/vol_reuse.c"
+        let bin = "$root/vol_reuse"
+        std.sys.write_text(src, VOL_REUSE_HARNESS)?
+        assert run_command([
+            "clang", "-std=c23", "-Wall", "-Wextra", "-Werror",
+            "-I", inc, "-I.",
+            src, "src/linux/trace/gpu/packet.c", "-lm", "-o", bin.clone(),
+        ])? == ""
+        assert run_command([bin])? == ""
+    }
+}

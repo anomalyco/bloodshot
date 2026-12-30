@@ -24,7 +24,8 @@ typedef struct {
   V4 *bounds;           // 8^3 brick per-channel maxima with 1-voxel halo
   uint32_t map_index;   // 1-based Geometry3D.maps index (0 = unused)
   uint32_t nx,ny,nz,bx,by,bz;
-  uint64_t stamp;
+  uint64_t stamp;       // LRU vol_frame
+  uint64_t gen;         // monotonic non-zero generation per uploaded volume
   uint8_t nz_mask;      // bit 0=R, 1=G, 2=B, 3=A
   bool f16;
 } PtVol3D;

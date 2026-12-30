@@ -244,7 +244,7 @@ static const char *upload_vol3d(Maps *maps, uint32_t map_index, uint32_t *out_sl
   maps->vols[slot] = (PtVol3D){
     .data = data, .bounds = bounds, .map_index = map_index,
     .nx = nx, .ny = ny, .nz = nz, .bx = bx, .by = by, .bz = bz,
-    .stamp = maps->vol_frame, .nz_mask = nz_mask, .f16 = f16,
+    .stamp = maps->vol_frame, .gen = ++maps->next_stamp, .nz_mask = nz_mask, .f16 = f16,
   };
   if (slot == maps->vol_count) ++maps->vol_count;
   *out_slot = slot;

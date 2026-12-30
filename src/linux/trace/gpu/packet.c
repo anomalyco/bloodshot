@@ -183,7 +183,7 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   }
   p->nodes=sat_add_sz(p->nodes,w->tree.used);
   uint64_t tlas_words=w->tree.used ? (uint64_t)w->count+((uint64_t)w->tree.used+1ull)/2 : 0ull;
-  const char *med_err=pt_medium_words(w,&p->medium_words);
+  const char *med_err=pt_medium_words(w,&p->medium_words,&p->vol_words);
   if (med_err) return med_err;
   uint64_t ext_words=(has_ext || p->medium_words) ? 2ull*w->count : 0ull;
   if (w->light_tree) {
@@ -191,7 +191,8 @@ const char *pt_layout(const Exposure *e,Layout *p) {
     size_t lt_bytes=bs_light_tree_buffer_size(hdr->finite_count,hdr->light_count,hdr->distant_count,NULL,NULL);
     p->light_tree_words=lt_bytes/4u;
   }
-  p->words=aligned(sat_add_sz(sat_add_sz(sat_add_sz(sat_add_sz(p->words,tlas_words),ext_words),p->medium_words),p->light_tree_words));
+  size_t prefix=aligned(sat_add_sz(sat_add_sz(sat_add_sz(sat_add_sz(p->words,tlas_words),ext_words),p->medium_words),p->light_tree_words));
+  p->words=sat_add_sz(prefix,p->vol_words);
   const Maps *m=w->maps;
   p->sky=sat_add_sz(0,2ull*m->used);
   for (unsigned j=0;j<2*m->used;j++) {
@@ -260,6 +261,7 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
   // indices and mesh ranges) with new pose, or full replacement. The
   // prefix stamp is the version at its last change. The device may have
   // missed host versions due to validation failures or CPU exposures.
+  uint64_t prev_bank=b->bank_version;
   bool replace=b->bank_version<bank->prefix || p->paged!=(b->nodes.view!=NULL) ||
                nodes>b->nodes.capacity || words>b->indices.capacity || vertices>b->vertices.capacity;
   size_t first=replace ? 0 : b->bank_version==bank->version ? meshes : meshes-1;
@@ -286,7 +288,7 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
     s.base=b->roots[first];
     s.offset=b->pose_word;
   }
-  size_t need_nodes=p->nodes-s.base,need_words=p->words-s.offset;
+  size_t need_nodes=p->nodes-s.base,need_words=(p->words-p->vol_words)-s.offset;
   s.nodes=need_nodes ? malloc(need_nodes*sizeof(Node)) : NULL;
   s.words=need_words ? calloc(need_words,4) : NULL;
   if ((need_nodes && !s.nodes) || (need_words && !s.words)) {
@@ -346,8 +348,13 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
       memcpy(s.words+s.nw++,&tri,sizeof tri);
       memcpy(s.words+s.nw++,&aa,sizeof aa);
     }
-    if (p->medium_words)
-      s.nw+=pt_medium_pack(w,s.words+s.nw,s.offset+s.nw);
+    if (p->medium_words) {
+      // Anchor Vol3D payloads at the 16-byte-aligned tail of b->indices so
+      // TLAS, pose-slack, and light-tree shifts do not move resident volumes.
+      size_t vol_base=(b->indices.capacity/16u)*4u-p->vol_words;
+      s.nw+=pt_medium_pack(g,b,w,s.words+s.nw,s.offset+s.nw,vol_base,
+                           replace,p->paged,prev_bank,bank->version);
+    }
   }
   batch->light_tree=0;
   if (p->light_tree_words) {
@@ -355,9 +362,12 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
     memcpy(s.words+s.nw,w->light_tree,p->light_tree_words*4);
     s.nw+=p->light_tree_words;
   }
+  size_t write_words=aligned(s.nw);
+  if (!p->medium_words)
+    pt_vol_note_prefix(b,replace,p->paged,prev_bank,bank->version,s.offset+write_words);
   if (s.nn) pt_write(g,&b->nodes,s.base*sizeof(Node),s.nodes,s.nn*sizeof(Node));
   free(s.nodes);
-  if (s.nw) pt_write(g,&b->indices,s.offset*4,s.words,aligned(s.nw)*4);
+  if (s.nw) pt_write(g,&b->indices,s.offset*4,s.words,write_words*4);
   free(s.words);
   b->bank_version=bank->version;
   return NULL;
