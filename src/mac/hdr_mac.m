@@ -83,34 +83,26 @@ bool bs_exposure_add(id<MTLCommandBuffer> cb, BsExposure *e, id<MTLTexture> ink,
     return bs_metal_dispatch(ce, sum.width, sum.height);
 }
 
-static id<MTLTexture> moments(id<MTLCommandBuffer> cb, id<MTLTexture> src, bool separated, char *err, size_t cap) {
-    static id<MTLTexture> levels[5];
-    static id<MTLComputePipelineState> pipeline;
-    if (!pipeline) pipeline = bs_metal_compile_pipeline(bs_msl_hdr_exposure(), @"aperture_moments", err, cap);
-    if (!pipeline) return nil;
+static id<MTLTexture> g_moment_levels[5];
+static id<MTLComputePipelineState> g_moments;
+
+static unsigned prepare_moments(NSUInteger sw, NSUInteger sh, char *err, size_t cap) {
+    if (!g_moments) g_moments = bs_metal_compile_pipeline(bs_msl_hdr_exposure(), @"aperture_moments", err, cap);
+    if (!g_moments) return 0;
     for (unsigned i = 0; i < 5; i++) {
-        NSUInteger w = (src.width + 15) / 16, h = (src.height + 15) / 16;
-        if (!levels[i] || levels[i].width != w || levels[i].height != h) {
-            levels[i] = bs_metal_texture(MTLPixelFormatRGBA32Float, (uint32_t)w, (uint32_t)h, rw, 1);
-            if (!levels[i]) {
+        sw = (sw + 15) / 16;
+        sh = (sh + 15) / 16;
+        if (!g_moment_levels[i] || g_moment_levels[i].width != sw || g_moment_levels[i].height != sh) {
+            g_moment_levels[i] = bs_metal_texture(MTLPixelFormatRGBA32Float, (uint32_t)sw, (uint32_t)sh, rw, 1);
+            if (!g_moment_levels[i]) {
                 bs_err_set(err, cap, "failed allocating aperture moments");
-                return nil;
+                return 0;
             }
         }
-        id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "specular moments", err, cap);
-        if (!ce) return nil;
-        const uint32_t first = i ? 0u : separated ? 2u : 1u;
-        [ce setComputePipelineState:pipeline];
-        [ce setTexture:src atIndex:0];
-        [ce setTexture:levels[i] atIndex:1];
-        [ce setBytes:&first length:sizeof(first) atIndex:0];
-        [ce dispatchThreadgroups:MTLSizeMake(w,h,1) threadsPerThreadgroup:MTLSizeMake(16,16,1)];
-        [ce endEncoding];
-        src = levels[i];
-        if (w == 1 && h == 1) return src;
+        if (sw == 1 && sh == 1) return i + 1;
     }
     bs_err_set(err, cap, "sensor dimensions exceed moment pyramid");
-    return nil;
+    return 0;
 }
 
 id<MTLTexture> bs_aperture_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, float stretch,
@@ -124,49 +116,64 @@ id<MTLTexture> bs_aperture_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, f
     if (!g_peaks) g_peaks = bs_metal_compile_pipeline(bs_msl_hdr_exposure(), @"peaks", err, cap);
     if (!g_peaks) return nil;
     if (!g_blades) g_blades = bs_metal_compile_pipeline(bs_msl_hdr_exposure(), @"blades", err, cap);
+    if (!g_blades) return nil;
+    if (separated_star && !g_scatter) {
+        g_scatter = bs_metal_compile_pipeline(bs_msl_hdr_exposure(), @"scatter", err, cap);
+        if (!g_scatter) return nil;
+    }
     const NSUInteger w = (src.width + 1) / 2, h = (src.height + 1) / 2;
-    if (!g_blades || !ensure_half(&g_psf[0], w, h, err, cap) || !ensure_half(&g_psf[1], w, h, err, cap)) return nil;
+    if (!ensure_half(&g_psf[0], w, h, err, cap) || !ensure_half(&g_psf[1], w, h, err, cap)) return nil;
+    const unsigned mcount = prepare_moments(src.width, src.height, err, cap);
+    if (!mcount) return nil;
+
+    // Keep peaks, scatter, diffraction, and moment reduction in one serial
+    // compute encoder; g_psf and g_moment_levels are tracked private textures.
     id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "aperture highlights", err, cap);
     if (!ce) return nil;
     [ce memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+    const MTLSize grid = MTLSizeMake(w, h, 1), group = MTLSizeMake(16, 16, 1);
     const uint32_t stellar = separated_star;
     [ce setComputePipelineState:g_peaks];
     [ce setBytes:&stellar length:sizeof(stellar) atIndex:0];
     [ce setTexture:src atIndex:0];
     [ce setTexture:g_psf[0] atIndex:1];
-    if (!bs_metal_dispatch(ce, w, h)) return nil;
+    [ce dispatchThreads:grid threadsPerThreadgroup:group];
 
     const float radius = fmaxf(4.0f, 42.0f * (float)h / 540.0f);
     unsigned i = 0;
     if (separated_star) {
-        if (!g_scatter) g_scatter = bs_metal_compile_pipeline(bs_msl_hdr_exposure(), @"scatter", err, cap);
-        if (!g_scatter) return nil;
         // A third of the longitudinal scale in RMS width: each pass
         // adds d*d/2 per axis and successive variances fall by four.
+        [ce setComputePipelineState:g_scatter];
         for (float d = radius * .4f; d > .5f; d *= .5f) {
-            ce = bs_metal_compute(cb, "aperture spread", err, cap);
-            if (!ce) return nil;
-            [ce setComputePipelineState:g_scatter];
             [ce setTexture:g_psf[i] atIndex:0];
             i ^= 1;
             [ce setTexture:g_psf[i] atIndex:1];
             [ce setBytes:&d length:sizeof(d) atIndex:0];
-            if (!bs_metal_dispatch(ce, w, h)) return nil;
+            [ce dispatchThreads:grid threadsPerThreadgroup:group];
         }
     }
+    [ce setComputePipelineState:g_blades];
     for (float step = 1; step < 4 * radius; step *= 3) {
         const float k[4] = { step, expf(-step/radius), expf(-step/(radius*(2+cyl_stretch))) };
-        ce = bs_metal_compute(cb, "aperture diffraction", err, cap);
-        if (!ce) return nil;
-        [ce setComputePipelineState:g_blades];
         [ce setTexture:g_psf[i] atIndex:0];
         i ^= 1;
         [ce setTexture:g_psf[i] atIndex:1];
         [ce setBytes:k length:sizeof(k) atIndex:0];
-        if (!bs_metal_dispatch(ce, w, h)) return nil;
+        [ce dispatchThreads:grid threadsPerThreadgroup:group];
     }
-    id<MTLTexture> m = moments(cb, src, separated_star, err, cap);
-    if (!m) return nil;
+    [ce setComputePipelineState:g_moments];
+    id<MTLTexture> m = src;
+    for (unsigned j = 0; j < mcount; j++) {
+        id<MTLTexture> dst = g_moment_levels[j];
+        const uint32_t first = j ? 0u : separated_star ? 2u : 1u;
+        [ce setTexture:m atIndex:0];
+        [ce setTexture:dst atIndex:1];
+        [ce setBytes:&first length:sizeof(first) atIndex:0];
+        [ce dispatchThreadgroups:MTLSizeMake(dst.width, dst.height, 1) threadsPerThreadgroup:group];
+        m = dst;
+    }
+    [ce endEncoding];
     *focus = m;
     return g_psf[i];
 }
