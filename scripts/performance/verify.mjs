@@ -18,6 +18,7 @@ const NAMES = [
 ]
 const HAND = {left: ['LeftHand', 1], right: ['RightHand', -1]}
 const FOOT = {left: new Set(['LeftFoot', 'LeftToeBase']), right: new Set(['RightFoot', 'RightToeBase'])}
+const BOX = new Set(['Box'])
 const MAX_SAMPLES = 901
 const DEFAULT_TOL = 0.006
 const vec = (x = 0, y = 0, z = 0) => new Vector3(x, y, z)
@@ -311,20 +312,13 @@ async function inspect(file, tol) {
     return asset
   }
 
-  const boneNames = meshes[0].skeleton.bones.map((bone) => bone.name)
   const feet = {left: [], right: []}
   for (const mesh of meshes) {
-    const position = mesh.geometry.attributes.position
-    const skinIndex = mesh.geometry.attributes.skinIndex
-    const skinWeight = mesh.geometry.attributes.skinWeight
+    const {position} = mesh.geometry.attributes
+    if (!position) continue
     for (let i = 0; i < position.count; i++) {
       for (const side of ['left', 'right']) {
-        let weight = 0
-        for (let k = 0; k < 4; k++) {
-          const bone = boneNames[skinIndex.getComponent(i, k)]
-          if (FOOT[side].has(bone)) weight += skinWeight.getComponent(i, k)
-        }
-        if (weight > 0.5) feet[side].push({mesh, index: i})
+        if (boneSetWeight(mesh, i, FOOT[side]) > 0.5) feet[side].push({mesh, index: i})
       }
     }
   }
@@ -334,10 +328,11 @@ async function inspect(file, tol) {
   const min = vec(Infinity, Infinity, Infinity)
   const max = vec(-Infinity, -Infinity, -Infinity)
   for (const mesh of meshes) {
-    const {position,skinIndex}=mesh.geometry.attributes
-    for (let i=0;i<position.count;i++) {
-      if (boneNames[skinIndex.getX(i)] !== 'Box') continue
-      const point=vec().fromBufferAttribute(position,i)
+    const {position} = mesh.geometry.attributes
+    if (!position) continue
+    for (let i = 0; i < position.count; i++) {
+      if (boneSetWeight(mesh, i, BOX) <= 0.5) continue
+      const point = vec().fromBufferAttribute(position, i)
       min.min(point)
       max.max(point)
     }
@@ -565,7 +560,11 @@ async function inspect(file, tol) {
 
     if (drift > tol) clipFail('drift', 'foot moves during a plant', {value:round(drift),limit:tol})
     if (!runs.grip.length) clipFail('grip', 'no pickup interval')
-    if (Math.abs(metrics.rootTravel - spec.distance) > tol) clipFail('distance', 'wrong root travel')
+    if (!finite(spec.distance) || spec.distance < 0) {
+      clipFail('distance', 'spec.distance must be a finite non-negative number')
+    } else if (!(Math.abs(metrics.rootTravel - spec.distance) <= tol)) {
+      clipFail('distance', 'wrong root travel', {value: round(metrics.rootTravel), expected: spec.distance, limit: tol})
+    }
     report.metrics = {
       foot_drift_m: round(drift),
       grip_m: round(metrics.grip), grip_half_m: round(metrics.gripHalf),

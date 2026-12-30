@@ -15,7 +15,10 @@ const NAMES = [
 ]
 const IDX = Object.fromEntries(NAMES.map((name, i) => [name, i]))
 
-function buildGlb({contacts, leftFootX, flipLeftHand = false, fps = 30, spec, extraTris = []}) {
+function buildGlb({
+  contacts, leftFootX, rootZ, flipLeftHand = false, fps = 30, spec, rawDistanceJson,
+  extraTris = [], secondSkin,
+}) {
   const N = leftFootX.length
   const chunks = []
   const bufferViews = []
@@ -99,12 +102,29 @@ function buildGlb({contacts, leftFootX, flipLeftHand = false, fps = 30, spec, ex
   for (let i = 0; i < N; i++) {
     times[i] = i / fps
     lfTrans[i * 3] = leftFootX[i]
+    if (rootZ) lfTrans[i * 3 + 2] = -rootZ[i]
   }
   const timeAcc = pushAccessor(times, 5126, N, 'SCALAR', {min: [times[0]], max: [times[N - 1]]})
   const lfAcc = pushAccessor(lfTrans, 5126, N, 'VEC3')
 
   const samplers = [{input: timeAcc, interpolation: 'LINEAR', output: lfAcc}]
   const channels = [{sampler: 0, target: {node: IDX.LeftFoot, path: 'translation'}}]
+
+  if (rootZ) {
+    // Move Root (carrying Box and hands) while counter-translating both feet so plants stay fixed.
+    const rootTrans = new Float32Array(N * 3)
+    const rfTrans = new Float32Array(N * 3)
+    for (let i = 0; i < N; i++) {
+      rootTrans[i * 3 + 2] = rootZ[i]
+      rfTrans[i * 3 + 2] = -rootZ[i]
+    }
+    const rootAcc = pushAccessor(rootTrans, 5126, N, 'VEC3')
+    const rfAcc = pushAccessor(rfTrans, 5126, N, 'VEC3')
+    channels.push({sampler: samplers.length, target: {node: IDX.Root, path: 'translation'}})
+    samplers.push({input: timeAcc, interpolation: 'LINEAR', output: rootAcc})
+    channels.push({sampler: samplers.length, target: {node: IDX.RightFoot, path: 'translation'}})
+    samplers.push({input: timeAcc, interpolation: 'LINEAR', output: rfAcc})
+  }
 
   if (flipLeftHand) {
     // Keep LeftHand's palm locked to the box at every integer frame while flipping 180 deg
@@ -137,24 +157,64 @@ function buildGlb({contacts, leftFootX, flipLeftHand = false, fps = 30, spec, ex
   })
   // Parent all joints under Root so the skin has a single common root node.
   nodes[IDX.Root].children = NAMES.map((_, i) => i).filter((i) => i !== IDX.Root)
-  const skinNodeIndex = nodes.length
-  nodes.push({name: 'Kite_Skin', mesh: 0, skin: 0})
+  const meshes = [{primitives: [{attributes: {POSITION: posAcc, JOINTS_0: jointAcc, WEIGHTS_0: weightAcc}}]}]
+  const skins = [{inverseBindMatrices: ibmAcc, skeleton: IDX.Root, joints: NAMES.map((_, i) => i)}]
+  let skinNodeIndex
+  if (secondSkin) {
+    const sPos = []
+    const sJoints = []
+    const sWeights = []
+    for (const tri of secondSkin.tris) {
+      if (tri.positions) sPos.push(...tri.positions)
+      else sPos.push(0, tri.y, 0,  0.02, tri.y, 0,  0, tri.y, 0.02)
+      for (let k = 0; k < 3; k++) {
+        sJoints.push(...tri.joints)
+        sWeights.push(...tri.weights)
+      }
+    }
+    const sCount = sPos.length / 3
+    const sPosArr = new Float32Array(sPos)
+    const sMin = [Infinity, Infinity, Infinity]
+    const sMax = [-Infinity, -Infinity, -Infinity]
+    for (let i = 0; i < sCount; i++) {
+      for (let c = 0; c < 3; c++) {
+        const v = sPosArr[i * 3 + c]
+        if (v < sMin[c]) sMin[c] = v
+        if (v > sMax[c]) sMax[c] = v
+      }
+    }
+    const sPosAcc = pushAccessor(sPosArr, 5126, sCount, 'VEC3', {target: 34962, min: sMin, max: sMax})
+    const sJointAcc = pushAccessor(new Uint8Array(sJoints), 5121, sCount, 'VEC4', {target: 34962})
+    const sWeightAcc = pushAccessor(new Float32Array(sWeights), 5126, sCount, 'VEC4', {target: 34962})
+    meshes.push({primitives: [{attributes: {POSITION: sPosAcc, JOINTS_0: sJointAcc, WEIGHTS_0: sWeightAcc}}]})
+    skins.push({inverseBindMatrices: ibmAcc, skeleton: IDX.Root, joints: secondSkin.joints})
+    const firstIdx = nodes.length
+    nodes.push({name: 'Kite_Skin_0', mesh: 0, skin: 0})
+    const secondIdx = nodes.length
+    nodes.push({name: 'Kite_Skin_1', mesh: 1, skin: 1})
+    skinNodeIndex = nodes.length
+    nodes.push({name: 'Kite_Skin', children: [firstIdx, secondIdx]})
+  } else {
+    skinNodeIndex = nodes.length
+    nodes.push({name: 'Kite_Skin', mesh: 0, skin: 0})
+  }
 
   const bin = Buffer.concat(chunks)
+  const resolvedSpec = spec ?? {name: 'carry', scale: 1, box_size: [0.2, 0.2, 0.2], distance: 0}
   const gltf = {
     asset: {version: '2.0'},
     scene: 0,
     scenes: [{nodes: [IDX.Root, skinNodeIndex]}],
     nodes,
-    meshes: [{primitives: [{attributes: {POSITION: posAcc, JOINTS_0: jointAcc, WEIGHTS_0: weightAcc}}]}],
-    skins: [{inverseBindMatrices: ibmAcc, skeleton: IDX.Root, joints: NAMES.map((_, i) => i)}],
+    meshes,
+    skins,
     animations: [{
       name: 'carry',
       samplers,
       channels,
       extras: {
         fps,
-        spec: spec ?? {name: 'carry', scale: 1, box_size: [0.2, 0.2, 0.2], distance: 0},
+        spec: rawDistanceJson !== undefined ? {...resolvedSpec, distance: '__RAW_DISTANCE__'} : resolvedSpec,
         contacts,
       },
     }],
@@ -163,7 +223,9 @@ function buildGlb({contacts, leftFootX, flipLeftHand = false, fps = 30, spec, ex
     accessors,
   }
 
-  let jsonBuf = Buffer.from(JSON.stringify(gltf), 'utf8')
+  let jsonText = JSON.stringify(gltf)
+  if (rawDistanceJson !== undefined) jsonText = jsonText.replace('"__RAW_DISTANCE__"', rawDistanceJson)
+  let jsonBuf = Buffer.from(jsonText, 'utf8')
   const jsonPad = (4 - (jsonBuf.length % 4)) % 4
   if (jsonPad) jsonBuf = Buffer.concat([jsonBuf, Buffer.alloc(jsonPad, 0x20)])
 
@@ -400,6 +462,140 @@ test('direct verify checks blended and non-zero-slot planted sole vertices', () 
     })
     assert.equal(rigidBootPad.status, 0, JSON.stringify(rigidBootPad.asset.failures))
     assert.equal(rigidBootPad.clip.toe_gap_m, undefined)
+  } finally {
+    fs.rmSync(dir, {recursive: true, force: true})
+  }
+})
+
+test('directed verify requires a finite non-negative numeric spec.distance', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bs-verify-dist-'))
+  try {
+    const contacts = {left: [[0, 5]], right: [[0, 5]], grip: [[0, 5]]}
+    const baseSpec = {name: 'carry', scale: 1, box_size: [0.2, 0.2, 0.2]}
+
+    // Valid zero and positive distances pass.
+    const zero = runVerify(dir, 'zero', {leftFootX: STILL, contacts, spec: {...baseSpec, distance: 0}})
+    assert.equal(zero.status, 0, JSON.stringify(zero.clip.failures))
+    assert.equal(zero.clip.metrics.root_travel_m, 0)
+
+    const move = [0, 0.25, 0.5, 0.5, 0.5]
+    const positive = runVerify(dir, 'positive', {
+      leftFootX: STILL, rootZ: move, contacts, spec: {...baseSpec, distance: 0.5},
+    })
+    assert.equal(positive.status, 0, JSON.stringify(positive.clip.failures))
+    assert.equal(positive.clip.metrics.root_travel_m, 0.5)
+
+    // Missing, null, non-numeric, NaN (serialized to null in JSON), and negative values reject.
+    const invalid = [
+      ['missing', {...baseSpec}],
+      ['undefined', {...baseSpec, distance: undefined}],
+      ['null', {...baseSpec, distance: null}],
+      ['nan_json', {...baseSpec, distance: Number.NaN}],
+      ['str_zero', {...baseSpec, distance: '0'}],
+      ['str_empty', {...baseSpec, distance: ''}],
+      ['str_abc', {...baseSpec, distance: 'abc'}],
+      ['bool_false', {...baseSpec, distance: false}],
+      ['bool_true', {...baseSpec, distance: true}],
+      ['object', {...baseSpec, distance: {}}],
+      ['array_empty', {...baseSpec, distance: []}],
+      ['array_zero', {...baseSpec, distance: [0]}],
+      ['neg_within_tol', {...baseSpec, distance: -0.001}],
+      ['neg_one', {...baseSpec, distance: -1}],
+    ]
+    for (const [label, spec] of invalid) {
+      const res = runVerify(dir, label, {leftFootX: STILL, contacts, spec})
+      assert.equal(res.status, 1, `${label} should reject`)
+      assert.deepEqual(res.codes, ['distance'], label)
+      assert.equal(res.report.ok, false, label)
+    }
+
+    // Numeric string matching actual positive travel and wrong numeric travel both reject.
+    const strMatch = runVerify(dir, 'str_match', {
+      leftFootX: STILL, rootZ: move, contacts, spec: {...baseSpec, distance: '0.5'},
+    })
+    assert.equal(strMatch.status, 1, 'str_match should reject')
+    assert.deepEqual(strMatch.codes, ['distance'])
+
+    const mismatch = runVerify(dir, 'mismatch', {
+      leftFootX: STILL, rootZ: move, contacts, spec: {...baseSpec, distance: 1.0},
+    })
+    assert.equal(mismatch.status, 1, 'mismatch should reject')
+    assert.deepEqual(mismatch.codes, ['distance'])
+
+    // JSON overflow literals parse to +/-Infinity in JS and must reject.
+    for (const [label, rawDistanceJson] of [['pos_inf', '1e309'], ['neg_inf', '-1e309']]) {
+      const res = runVerify(dir, label, {leftFootX: STILL, contacts, spec: baseSpec, rawDistanceJson})
+      assert.equal(res.status, 1, `${label} should reject`)
+      assert.deepEqual(res.codes, ['distance'], label)
+    }
+  } finally {
+    fs.rmSync(dir, {recursive: true, force: true})
+  }
+})
+
+test('directed verify resolves foot and carton joints per skinned mesh skeleton order', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bs-verify-twoskin-'))
+  try {
+    const contacts = {left: [[0, 5]], right: [[0, 5]], grip: [[0, 5]]}
+    const swapFoot = NAMES.map((_, i) => i)
+    swapFoot[IDX.Hips] = IDX.LeftFoot
+    swapFoot[IDX.LeftFoot] = IDX.Hips
+
+    // Clean control: skin 2 swaps LeftFoot (local slot 0) and Hips (local slot 12) at y = 0.
+    const clean = runVerify(dir, 'clean', {
+      leftFootX: STILL,
+      contacts,
+      secondSkin: {
+        joints: swapFoot,
+        tris: [{y: 0, joints: [0, 0, 0, 0], weights: [1, 0, 0, 0]}],
+      },
+    })
+    assert.equal(clean.status, 0, JSON.stringify(clean.clip.failures))
+    assert.equal(clean.clip.metrics.sole_min_m, 0)
+
+    // LeftFoot sole vertex at local slot 0 sitting 60 mm below the floor must reject.
+    const sunk = runVerify(dir, 'sunk_skin2', {
+      leftFootX: STILL,
+      contacts,
+      secondSkin: {
+        joints: swapFoot,
+        tris: [{y: -0.06, joints: [0, 0, 0, 0], weights: [1, 0, 0, 0]}],
+      },
+    })
+    assert.equal(sunk.status, 1, 'sunk_skin2 should reject')
+    assert.deepEqual(sunk.codes, ['sole_plant', 'sole_plant_half', 'sole_clearance'])
+    assert.equal(sunk.clip.metrics.sole_min_m, -0.06)
+
+    // Hips vertex at local slot 12 (LeftFoot's slot in skin 1) must not be treated as a sole.
+    const hipsAtOldFootSlot = runVerify(dir, 'hips_slot12', {
+      leftFootX: STILL,
+      contacts,
+      secondSkin: {
+        joints: swapFoot,
+        tris: [{y: -0.06, joints: [IDX.LeftFoot, 0, 0, 0], weights: [1, 0, 0, 0]}],
+      },
+    })
+    assert.equal(hipsAtOldFootSlot.status, 0, JSON.stringify(hipsAtOldFootSlot.clip.failures))
+    assert.equal(hipsAtOldFootSlot.clip.metrics.sole_min_m, 0)
+
+    // Carton bounds also resolve Box per skin: swapping Box (local slot 0) and Hips catches oversize Box.
+    const swapBox = NAMES.map((_, i) => i)
+    swapBox[IDX.Hips] = IDX.Box
+    swapBox[IDX.Box] = IDX.Hips
+    const bigBox = runVerify(dir, 'box_skin2', {
+      leftFootX: STILL,
+      contacts,
+      secondSkin: {
+        joints: swapBox,
+        tris: [{
+          positions: [-0.2, -0.1, -0.1,  0.2, 0.1, 0.1,  0.2, -0.1, -0.1],
+          joints: [0, 0, 0, 0],
+          weights: [1, 0, 0, 0],
+        }],
+      },
+    })
+    assert.equal(bigBox.status, 1, 'box_skin2 should reject')
+    assert.deepEqual(bigBox.codes, ['carton'])
   } finally {
     fs.rmSync(dir, {recursive: true, force: true})
   }
