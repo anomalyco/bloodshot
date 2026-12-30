@@ -4,6 +4,7 @@
 #import "pathtrace_internal.h"
 #import "media_shared.h"
 #include "../gpu/pathtrace_map_abi.h"
+#include <dispatch/dispatch.h>
 
 #pragma GCC visibility push(hidden)
 
@@ -25,6 +26,7 @@ static_assert(LightTreeSlot == 4318, "MapBank.lightTree id");
 enum { FirstVolumeBounds=LightTreeSlot+1 };
 static_assert(FirstVolumeBounds == 4319, "MapBank.volumeBounds id");
 static const size_t kMaxPendingBytes = 128u << 20;
+enum { kMaxDecodeBatch = 16 };
 static NSData *source;
 static uint64_t mapsGen;
 static uint32_t offsets[BS_MAP_MAX_COUNT], count;
@@ -55,6 +57,10 @@ static bool pendingUnique[MapSlots];
 static size_t pendingBytes;
 static id<MTLCommandBuffer> pendingCb;
 static id<MTLBlitCommandEncoder> pendingBlit;
+// Deferred encoded (glTF PNG/JPEG) records, keyed by 0-based map index with
+// role bits (1 = linear, 2 = sRGB) so bs_maps_flush decodes each once in parallel.
+static uint32_t encIndices[BS_MAP_MAX_COUNT], encCount;
+static uint8_t encMask[BS_MAP_MAX_COUNT];
 
 void bs_maps_discard(void) {
     if (pendingBlit) { [pendingBlit endEncoding]; pendingBlit = nil; }
@@ -66,9 +72,11 @@ void bs_maps_discard(void) {
     }
     pendingCount = 0;
     pendingBytes = 0;
+    for (uint32_t i = 0; i < encCount; ++i) encMask[encIndices[i]] = 0;
+    encCount = 0;
 }
 
-bool bs_maps_flush(char *err, size_t cap) {
+static bool flush_staged(char *err, size_t cap) {
     if (!pendingCount && !pendingCb) return true;
     if (pendingBlit) { [pendingBlit endEncoding]; pendingBlit = nil; }
     id<MTLCommandBuffer> cb = pendingCb;
@@ -271,6 +279,82 @@ bool bs_map_key(const uint32_t *record,uint64_t *outGen,uint32_t *outOffset) {
     return true;
 }
 
+static bool stage_texture(uint32_t slot,MTLTextureDescriptor *d,id<MTLBuffer> staging,
+                          size_t bpr,size_t bytes,size_t w,size_t h,size_t charge,
+                          char *err,size_t cap) {
+    d.usage=MTLTextureUsageShaderRead;
+    d.storageMode=MTLStorageModePrivate;
+    id<MTLTexture> image=staging ? [bs_metal_device() newTextureWithDescriptor:d] : nil;
+    if (!image || !staging) return fail(err,cap,"Scene3D sampled texture allocation failed");
+    if (!pendingCb) {
+        pendingCb=[bs_metal_queue() commandBuffer];
+        pendingBlit=bs_metal_blit(pendingCb,"Scene3D image mip chain",err,cap);
+        if (!pendingBlit) { pendingCb=nil; return false; }
+    }
+    [pendingBlit copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:bpr
+     sourceBytesPerImage:bytes sourceSize:MTLSizeMake(w,h,1)
+               toTexture:image destinationSlice:0 destinationLevel:0
+       destinationOrigin:MTLOriginMake(0,0,0)];
+    if (image.mipmapLevelCount>1) [pendingBlit generateMipmapsForTexture:image];
+    pending[slot]=image;
+    pendingUnique[slot]=true;
+    pendingSlots[pendingCount++]=slot;
+    pendingBytes+=charge;
+    return true;
+}
+
+typedef struct { uint8_t *rgba; size_t w, h; } BsDecodedMap;
+
+bool bs_maps_flush(char *err, size_t cap) {
+    const uint32_t *base = source ? (const uint32_t *)source.bytes : NULL;
+    for (uint32_t off = 0; off < encCount; off += kMaxDecodeBatch) {
+        const uint32_t m = MIN((uint32_t)kMaxDecodeBatch, encCount - off);
+        BsDecodedMap dec[kMaxDecodeBatch] = {};
+        BsDecodedMap *decPtr = dec;
+        if (m == 1u) {
+            const uint32_t *rec = base + offsets[encIndices[off]];
+            dec[0].rgba = bs_image_decode_embedded(rec + 2, rec[1], &dec[0].w, &dec[0].h);
+        } else {
+            dispatch_apply(m, DISPATCH_APPLY_AUTO, ^(size_t k) {
+                const uint32_t *rec = base + offsets[encIndices[off + k]];
+                decPtr[k].rgba = bs_image_decode_embedded(rec + 2, rec[1], &decPtr[k].w, &decPtr[k].h);
+            });
+        }
+        bool ok = true;
+        for (uint32_t k = 0; k < m; ++k) {
+            if (!ok) { free(dec[k].rgba); continue; }
+            const uint32_t id0 = encIndices[off + k];
+            const uint8_t mask = encMask[id0];
+            encMask[id0] = 0;
+            if (!dec[k].rgba) {
+                ok = fail(err, cap, "glTF: cannot decode embedded PNG or JPEG");
+                continue;
+            }
+            const size_t w = dec[k].w, h = dec[k].h, bpr = 4u * w, bytes = bpr * h;
+            if (pendingBytes > 0 && bytes > kMaxPendingBytes - MIN(pendingBytes, kMaxPendingBytes)) {
+                if (!flush_staged(err, cap)) { free(dec[k].rgba); ok = false; continue; }
+            }
+            // Share one staging buffer when both linear and sRGB roles bind the same
+            // encoded image; keep separate textures so each generates its own mip chain.
+            id<MTLBuffer> staging = [bs_metal_device() newBufferWithBytes:dec[k].rgba length:bytes
+                                                                  options:MTLResourceStorageModeShared];
+            free(dec[k].rgba);
+            size_t charge = bytes;
+            for (uint32_t role = 0; role < 2u && ok; ++role) {
+                if (!(mask & (1u << role))) continue;
+                const MTLPixelFormat fmt = role ? MTLPixelFormatRGBA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm;
+                MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                             width:w height:h mipmapped:YES];
+                ok = stage_texture(2u * id0 + role, d, staging, bpr, bytes, w, h, charge, err, cap);
+                charge = 0;
+            }
+        }
+        if (!ok) { bs_maps_discard(); return false; }
+    }
+    encCount = 0;
+    return flush_staged(err, cap);
+}
+
 static bool upload(float binding,bool colour,char *err,size_t cap) {
     if (!binding) return true;
     if (binding<0 || binding>=BS_MAP_BIND_MAX || binding!=floorf(binding))
@@ -315,12 +399,12 @@ static bool upload(float binding,bool colour,char *err,size_t cap) {
             }
         }
     }
-    const void *pixels=record+2;
-    uint8_t *decoded=NULL;
     if (!w) {
-        decoded=bs_image_decode_embedded(pixels,h,&w,&h);
-        if (!decoded) return fail(err,cap,"glTF: cannot decode embedded PNG or JPEG");
-        pixels=decoded;
+        const uint32_t id0=index-1u;
+        const uint8_t bit=(uint8_t)(1u<<(colour ? 1u : 0u));
+        if (!encMask[id0]) encIndices[encCount++]=id0;
+        encMask[id0]|=bit;
+        return true;
     }
     MTLPixelFormat format=colour ? MTLPixelFormatRGBA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm;
     if (slope) format=MTLPixelFormatRG16Unorm;
@@ -336,30 +420,10 @@ static bool upload(float binding,bool colour,char *err,size_t cap) {
     const size_t bpr=(wide ? 8u : r16 ? 2u : 4u)*w;
     const size_t bytes=bpr*h;
     if (pendingBytes > 0 && bytes > kMaxPendingBytes - MIN(pendingBytes, kMaxPendingBytes)) {
-        if (!bs_maps_flush(err,cap)) { free(decoded); return false; }
+        if (!flush_staged(err,cap)) return false;
     }
-    id<MTLDevice> dev=bs_metal_device();
-    d.usage=MTLTextureUsageShaderRead;
-    d.storageMode=MTLStorageModePrivate;
-    id<MTLTexture> image=[dev newTextureWithDescriptor:d];
-    id<MTLBuffer> staging=image ? [dev newBufferWithBytes:pixels length:bytes options:MTLResourceStorageModeShared] : nil;
-    free(decoded);
-    if (!image || !staging) return fail(err,cap,"Scene3D sampled texture allocation failed");
-    if (!pendingCb) {
-        pendingCb=[bs_metal_queue() commandBuffer];
-        pendingBlit=bs_metal_blit(pendingCb,"Scene3D image mip chain",err,cap);
-        if (!pendingBlit) { pendingCb=nil; return false; }
-    }
-    [pendingBlit copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:bpr
-     sourceBytesPerImage:bytes sourceSize:MTLSizeMake(w,h,1)
-               toTexture:image destinationSlice:0 destinationLevel:0
-       destinationOrigin:MTLOriginMake(0,0,0)];
-    if (image.mipmapLevelCount>1) [pendingBlit generateMipmapsForTexture:image];
-    pending[slot]=image;
-    pendingUnique[slot]=true;
-    pendingSlots[pendingCount++]=slot;
-    pendingBytes+=bytes;
-    return true;
+    id<MTLBuffer> staging=[bs_metal_device() newBufferWithBytes:record+2 length:bytes options:MTLResourceStorageModeShared];
+    return stage_texture(slot,d,staging,bpr,bytes,w,h,bytes,err,cap);
 }
 
 bool bs_maps_material(const BsObject *o,char *err,size_t cap) {
@@ -577,7 +641,7 @@ void bs_maps_set_plumes(id<MTLBuffer> tableBuf, id<MTLBuffer> embersBuf, uint32_
 }
 
 void bs_maps_bind(id<MTLComputeCommandEncoder> ce) {
-    NSCAssert(pendingCount == 0 && !pendingCb, @"bs_maps_bind called with unflushed textures");
+    NSCAssert(pendingCount == 0 && encCount == 0 && !pendingCb, @"bs_maps_bind called with unflushed textures");
     [ce setBuffer:table offset:0 atIndex:6];
     if (residentCount > 0) [ce useResources:residentRaw count:residentCount usage:MTLResourceUsageRead];
     if (matExtBuf) [ce useResource:matExtBuf usage:MTLResourceUsageRead];
