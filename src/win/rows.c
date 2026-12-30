@@ -11,11 +11,14 @@
 #include "../linux/rows.h"
 #include "compat.h"
 #include <windows.h>
+#include <delayimp.h>
 #include <errno.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static_assert(sizeof(pthread_once_t) == sizeof(INIT_ONCE), "pthread_once_t size must match INIT_ONCE");
 static_assert(alignof(pthread_once_t) == alignof(INIT_ONCE), "pthread_once_t alignment must match INIT_ONCE");
@@ -215,3 +218,108 @@ void bs_rows(unsigned count, RowFn fn, void *context) {
       CloseHandle(team[j]);
   }
 }
+
+// Delay-load runtime DLL resolution for Windows executables (wgpu_native, FFmpeg, zlib).
+// When a film binary such as target\<film>.exe is invoked directly without target\win\bin on
+// PATH, resolve bare DLL names from <exe_dir> (standalone bundle) and then <exe_dir>\win\bin
+// (checkout layout) using LOAD_LIBRARY_SEARCH_* so the current working directory is never
+// searched. If loading still fails, print an actionable message instead of raising 0xc06d007e.
+enum { BS_DLI_WIDE_MAX = 4096 };
+
+static HMODULE bs_win_dli_try_load(const wchar_t *dir, size_t dir_len,
+                                   const wchar_t *sub, size_t sub_len,
+                                   const wchar_t *dll, size_t dll_len,
+                                   DWORD flags) {
+  size_t need = dir_len + 1 + (sub_len ? sub_len + 1 : 0) + dll_len + 1;
+  if (need > BS_DLI_WIDE_MAX) return NULL;
+  wchar_t full[BS_DLI_WIDE_MAX];
+  size_t pos = 0;
+  memcpy(full + pos, dir, dir_len * sizeof(wchar_t));
+  pos += dir_len;
+  full[pos++] = L'\\';
+  if (sub_len) {
+    memcpy(full + pos, sub, sub_len * sizeof(wchar_t));
+    pos += sub_len;
+    full[pos++] = L'\\';
+  }
+  memcpy(full + pos, dll, dll_len * sizeof(wchar_t));
+  pos += dll_len;
+  full[pos] = L'\0';
+  DWORD attr = GetFileAttributesW(full);
+  if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) return NULL;
+  return LoadLibraryExW(full, NULL, flags);
+}
+
+static FARPROC WINAPI bs_win_dli_notify(unsigned notify, PDelayLoadInfo pdli) {
+  if (notify != dliNotePreLoadLibrary || !pdli || !pdli->szDll || !pdli->szDll[0])
+    return NULL;
+  for (const char *p = pdli->szDll; *p; p++) {
+    if (*p == '\\' || *p == '/' || *p == ':') return NULL;
+  }
+  wchar_t wdll[256];
+  int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, pdli->szDll, -1,
+                               wdll, (int)(sizeof wdll / sizeof wdll[0]));
+  if (wn <= 1) return NULL;
+  size_t dll_len = (size_t)(wn - 1);
+
+  wchar_t exe[BS_DLI_WIDE_MAX];
+  DWORD n = GetModuleFileNameW(NULL, exe, BS_DLI_WIDE_MAX);
+  if (n == 0 || n >= BS_DLI_WIDE_MAX) return NULL;
+  size_t d = n;
+  while (d > 0 && exe[d - 1] != L'\\' && exe[d - 1] != L'/') d--;
+  while (d > 0 && (exe[d - 1] == L'\\' || exe[d - 1] == L'/')) d--;
+  if (d < 2) return NULL;
+
+  HMODULE mod = bs_win_dli_try_load(
+      exe, d, NULL, 0, wdll, dll_len,
+      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (!mod) {
+    static const wchar_t win_bin[] = L"win\\bin";
+    mod = bs_win_dli_try_load(
+        exe, d, win_bin, sizeof win_bin / sizeof win_bin[0] - 1, wdll, dll_len,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_APPLICATION_DIR |
+            LOAD_LIBRARY_SEARCH_SYSTEM32);
+  }
+  return mod ? (FARPROC)(uintptr_t)mod : NULL;
+}
+
+static FARPROC WINAPI bs_win_dli_failure(unsigned notify, PDelayLoadInfo pdli) {
+  const char *dll = (pdli && pdli->szDll && pdli->szDll[0]) ? pdli->szDll : "<unknown>";
+  if (notify == dliFailLoadLib) {
+    unsigned long err = pdli ? (unsigned long)pdli->dwLastError : 0UL;
+    fprintf(stderr,
+            "bloodshot: failed to load required runtime DLL '%s' (Win32 error %lu).\n"
+            "Expected it next to the executable or in <exe_dir>\\win\\bin (target\\win\\bin).\n"
+            "Run scripts\\windows-setup.ps1, or add target\\win\\bin to PATH.\n",
+            dll, err);
+    fflush(stdout);
+    fflush(stderr);
+    ExitProcess(1);
+  }
+  if (notify == dliFailGetProc) {
+    if (pdli && pdli->dlp.fImportByName && pdli->dlp.szProcName) {
+      fprintf(stderr,
+              "bloodshot: runtime DLL '%s' is missing required symbol '%s'.\n"
+              "Re-run scripts\\windows-setup.ps1 to refresh target\\win\\bin.\n",
+              dll, pdli->dlp.szProcName);
+    } else {
+      unsigned long ord = pdli ? (unsigned long)pdli->dlp.dwOrdinal : 0UL;
+      fprintf(stderr,
+              "bloodshot: runtime DLL '%s' is missing required ordinal #%lu.\n"
+              "Re-run scripts\\windows-setup.ps1 to refresh target\\win\\bin.\n",
+              dll, ord);
+    }
+    fflush(stdout);
+    fflush(stderr);
+    ExitProcess(1);
+  }
+  return NULL;
+}
+
+#ifdef DELAYIMP_INSECURE_WRITABLE_HOOKS
+PfnDliHook __pfnDliNotifyHook2 = bs_win_dli_notify;
+PfnDliHook __pfnDliFailureHook2 = bs_win_dli_failure;
+#else
+const PfnDliHook __pfnDliNotifyHook2 = bs_win_dli_notify;
+const PfnDliHook __pfnDliFailureHook2 = bs_win_dli_failure;
+#endif
