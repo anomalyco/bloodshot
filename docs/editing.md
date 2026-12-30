@@ -113,7 +113,16 @@ at one, while an edit that invalidates a baked field or simulation advances `bui
 to two. `frame_hash` identifies the composite; the source has its own hash under
 `takes.src1`. Send the returned `undo` array as `ops` to restore the previous shot.
 
-Save the cut with `{"save":"target/wide.json"}`. After the preview ends, render it:
+Save the cut with `{"save":"target/wide.json"}` (saving refuses with
+`stale_revision` if the project file on disk changed since it was loaded). When
+another process rewrites the project file in place (for example `project apply`),
+send `{"reload":true}` to re-read and validate it without restarting the
+session; the reply returns `reloaded: true` and the new `revision`. If the
+session has unsaved in-memory `ops`, `reload` fails with `unsaved_changes`
+unless you pass `{"reload":true,"force":true}` (optional `base` checks the
+session's current revision, matching `at`, `ops` and `save`). A missing,
+malformed or invalid file on disk fails the request and leaves the loaded
+document intact. After the preview ends, render it:
 
 ```sh
 ./scripts/bloodshot project render target/wide.json --frame-hashes -o target/wide.mp4
