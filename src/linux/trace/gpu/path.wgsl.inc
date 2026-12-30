@@ -14,7 +14,7 @@ fn validReflection(ng:vec3f,v:vec3f,n:vec3f)->vec3f {
     if(rng>=thresh) {return n;}
     let proj=r-ng*rng;
     let plen=length(proj);
-    let rn=select(ng,proj*(sqrt(max(0.,1.-thresh*thresh))/plen)+ng*thresh,plen>1.e-6);
+    let rn=select(ng,proj*(sqrt(max(0.,1.-thresh*thresh))/max(plen,1.e-30))+ng*thresh,plen>1.e-6);
     let h=v+rn;
     return select(ng,unit(h),dot(h,h)>1.e-8);
 }
@@ -181,7 +181,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                     var stK=sigmaT.z;
                     if(uCh<cc.x || (cc.y<=0. && cc.z<=0.)) {stK=sigmaT.x;}
                     else if(uCh<cc.x+cc.y || cc.z<=0.) {stK=sigmaT.y;}
-                    let t=select(hit.t,-log(uT)/stK,stK>0.);
+                    let t=select(hit.t,-log(uT)/max(stK,1.e-30),stK>0.);
                     if(t<hit.t) {
                         flight=t;
                         let tr=exp(-sigmaT*t);
