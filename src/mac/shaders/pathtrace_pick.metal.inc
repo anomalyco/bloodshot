@@ -204,7 +204,8 @@ kernel void pick_pixel(Tree tree [[buffer(0)]],
 
         const bool isDelta = (kind == 8u) || (kind == 6u && lamp.cone.x >= 1.f) ||
                              lamp_is_hidden_field(lamp);
-        const uint ns = (kind == 8u || (kind == 6u && lamp.cone.x >= 1.f)) ? 1u : kPickLightSamples;
+        const bool pointDelta = (kind == 8u && !(lamp.lamp.z > 0.f));
+        const uint ns = (pointDelta || (kind == 6u && lamp.cone.x >= 1.f)) ? 1u : kPickLightSamples;
 
         float3 accDiff = 0.f, accSpec = 0.f, accCoat = 0.f;
         float unoccLum = 0.f, visSum = 0.f;
@@ -234,12 +235,22 @@ kernel void pick_pixel(Tree tree [[buffer(0)]],
                     dist = z - sqrt(max(0.f, z * z - d2 + sq(lamp.x.x)));
                     flux = stellar_flux(lamp, normalize(l * dist - to), l);
                 } else if (kind == 8u) {
-                    float3 dd = lamp.origin.xyz - light_origin(m, origin, lamp.origin.xyz - origin);
-                    float d2 = dot(dd, dd);
-                    if (d2 <= 0.f) continue;
-                    dist = sqrt(d2);
-                    l = dd / dist;
-                    flux = point_flux(lamp, -l, d2, bank);
+                    float3 loP = light_origin(m, origin, lamp.origin.xyz - origin);
+                    float d2 = 0.f, sgain = 1.f;
+                    if (lamp.lamp.z > 0.f) {
+                        if (!sample_point_sphere(lamp, loP, u, l, dist, d2, sgain)) continue;
+                        float3 loS = light_origin(m, origin, l);
+                        if (any(loS != loP)) {
+                            if (!sample_point_sphere(lamp, loS, u, l, dist, d2, sgain)) continue;
+                        }
+                    } else {
+                        float3 dd = lamp.origin.xyz - loP;
+                        d2 = dot(dd, dd);
+                        if (d2 <= 0.f) continue;
+                        dist = sqrt(d2);
+                        l = dd / dist;
+                    }
+                    flux = point_flux(lamp, -l, d2, bank) * sgain;
                     specScale = lamp.lamp.w;
                     pl = 1.f;
                     ignore = uint(lamp.cone.w);
