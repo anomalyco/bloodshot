@@ -17,6 +17,9 @@
 
 #import "media_shared.h"
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -265,6 +268,68 @@ static bool material_copy_raw(CGImageRef img, NSData *provider, size_t w, size_t
     const uint8_t *src = data.bytes;
     if (bpc == 8u && comps == 3u && has_alpha) {
         for (size_t y = 0; y < h; y++) memcpy(rgba + y * w * 4u, src + y * bpr, w * 4u);
+        return true;
+    }
+    if (bpc == 8u && comps == 3u && skip_last) {
+        for (size_t y = 0; y < h; y++) {
+            const uint8_t *row = src + y * bpr;
+            uint8_t *dst = rgba + y * w * 4u;
+            size_t x = 0u;
+#if defined(__ARM_NEON)
+            const uint8x16_t alpha = vdupq_n_u8(255u);
+            for (; x + 16u <= w; x += 16u) {
+                uint8x16x4_t px = vld4q_u8(row + x * 4u);
+                px.val[3] = alpha;
+                vst4q_u8(dst + x * 4u, px);
+            }
+#endif
+            for (; x < w; x++) {
+                dst[4u * x] = row[4u * x];
+                dst[4u * x + 1u] = row[4u * x + 1u];
+                dst[4u * x + 2u] = row[4u * x + 2u];
+                dst[4u * x + 3u] = 255u;
+            }
+        }
+        return true;
+    }
+    if (bpc == 8u && !has_alpha && !skip_last && (comps == 3u || comps == 1u)) {
+        for (size_t y = 0; y < h; y++) {
+            const uint8_t *row = src + y * bpr;
+            uint8_t *dst = rgba + y * w * 4u;
+            size_t x = 0u;
+#if defined(__ARM_NEON)
+            const uint8x16_t alpha = vdupq_n_u8(255u);
+            if (comps == 3u) {
+                for (; x + 16u <= w; x += 16u) {
+                    const uint8x16x3_t rgb = vld3q_u8(row + x * 3u);
+                    const uint8x16x4_t out = {{ rgb.val[0], rgb.val[1], rgb.val[2], alpha }};
+                    vst4q_u8(dst + x * 4u, out);
+                }
+            } else {
+                for (; x + 16u <= w; x += 16u) {
+                    const uint8x16_t g = vld1q_u8(row + x);
+                    const uint8x16x4_t out = {{ g, g, g, alpha }};
+                    vst4q_u8(dst + x * 4u, out);
+                }
+            }
+#endif
+            if (comps == 3u) {
+                for (; x < w; x++) {
+                    dst[4u * x] = row[3u * x];
+                    dst[4u * x + 1u] = row[3u * x + 1u];
+                    dst[4u * x + 2u] = row[3u * x + 2u];
+                    dst[4u * x + 3u] = 255u;
+                }
+            } else {
+                for (; x < w; x++) {
+                    const uint8_t g = row[x];
+                    dst[4u * x] = g;
+                    dst[4u * x + 1u] = g;
+                    dst[4u * x + 2u] = g;
+                    dst[4u * x + 3u] = 255u;
+                }
+            }
+        }
         return true;
     }
     for (size_t y = 0; y < h; y++) {
