@@ -101,7 +101,10 @@ fn lens(time:f32)->Lens {
     let q=cam.aim+(cam.closeAim-cam.aim)*t;
     let f=unit(q.xyz-p.xyz);
     let spin=cam.bank.y-cam.bank.x;
-    var r=right(f,cam.bank.x+t*(spin-360.*round(spin/360.)));
+    // Break exact +/-0.5-turn ties away from zero like C roundf() and Vulkan (WGSL round() ties to even).
+    let turns=spin/360.;
+    let wrap=sign(turns)*floor(abs(turns)+.5);
+    var r=right(f,cam.bank.x+t*(spin-360.*wrap));
     if(t>0.) {
         let a=unit(cam.aim.xyz-cam.eye.xyz);
         if(max(abs(a.y),abs(f.y))>.997) {
