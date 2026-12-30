@@ -257,13 +257,13 @@ static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
 enum {
   BS_PNG_PATH_CAP = 4096u,
   BS_PNG_QUEUE_SLOTS = 16u,
-  BS_PNG_MAX_WORKERS = 8u,
+  BS_PNG_MAX_WORKERS = 16u,
 };
 
 // Cap total in-flight owned RGBA8 pixel buffers across a batch queue so 4K/8K
 // exports do not spike RAM; a single frame larger than this cap still runs
 // alone when no other job is in flight so submission never deadlocks.
-static const size_t BS_PNG_MAX_IN_FLIGHT_BYTES = 64u * 1024u * 1024u;
+static const size_t BS_PNG_MAX_IN_FLIGHT_BYTES = 128u * 1024u * 1024u;
 
 static bool validate_png_path(const uint8_t *ptr, uint64_t len) {
   return ptr && len > 0u && len < BS_PNG_PATH_CAP && !memchr(ptr, 0, (size_t)len);
