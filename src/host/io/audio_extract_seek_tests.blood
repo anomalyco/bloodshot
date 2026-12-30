@@ -1,0 +1,153 @@
+/// Regression tests for `bloodshot audio` seek pre-roll (#1117).
+namespace bloodshot
+
+priv fn aud_1117_pcm16_window_rms(data: [u8], hdr: WavHeader, start_frame: u64, count_frames: u64) -> f64 {
+    let ch = hdr.channels.to_u64()
+    if start_frame >= hdr.frames || count_frames == 0u64 || ch == 0u64 { return 0.0 }
+    let end_frame = std.num.min<u64>(hdr.frames, start_frame + count_frames)
+    let n = (end_frame - start_frame) * ch
+    let base = hdr.data_offset + start_frame * ch * 2u64
+    let sum_sq: f64 = 0.0
+    for i in 0..n {
+        let s = std.bytes.load_i16_le(data, base + i * 2u64).to_i32().to_f64() / 32768.0
+        sum_sq += s * s
+    }
+    std.f64.sqrt(sum_sq / n.to_f64())
+}
+
+priv fn aud_1117_leading_zeros(data: [u8], hdr: WavHeader) -> u64 {
+    let n = hdr.frames * hdr.channels.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        if std.bytes.load_i16_le(data, hdr.data_offset + i * 2u64) != 0i16 { break }
+        i += 1u64
+    }
+    i
+}
+
+priv fn aud_1117_has_encoder(name: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-v", "error", "-encoders"]
+    cmd.stdout = std.sys.Stream.Capture {}
+    cmd.stderr = std.sys.Stream.Capture {}
+    try {
+        let ran = std.sys.Process.run_status(cmd)?
+        (ran.status is std.sys.Exit.Code { code: 0u8 }) && ran.stdout.contains(name)
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn aud_1117_check_range(j: std.json.Value, want_from: f64, want_to: f64, tol: f64) -> bool {
+    try {
+        let fv = j.get("from_s")?
+        let tv = j.get("to_s")?
+        let rv = j.get("range_s")?
+        let r0 = rv.at(0)?
+        let r1 = rv.at(1)?
+        std.f64.abs(extract_json_f64(fv) - want_from) < tol
+            && std.f64.abs(extract_json_f64(tv) - want_to) < tol
+            && std.f64.abs(extract_json_f64(r0) - want_from) < tol
+            && std.f64.abs(extract_json_f64(r1) - want_to) < tol
+    } catch {
+        std.NotFound { .. } => false
+    }
+}
+
+test "audio_extract.seek: MP3, MP3-in-MP4, AAC, and WAV --from preserves tone start without silence" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if !has_extract_ffmpeg_tools() || !aud_1117_has_encoder("libmp3lame") { return }
+        let (pid, nonce) = std.sys.Fs.temp_seed("audio-extract-1117")
+        let root = "target/audio-extract-1117-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let tone_wav = std.path.join_in(flavor, root, "tone.wav")
+        let mp3_32 = std.path.join_in(flavor, root, "tone32.mp3")
+        let mp3_64 = std.path.join_in(flavor, root, "tone64.mp3")
+        let mp3_mp4 = std.path.join_in(flavor, root, "tone_mp3.mp4")
+        let aac_m4a = std.path.join_in(flavor, root, "tone.m4a")
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-f", "lavfi", "-i", "sine=f=440:r=16000:d=6",
+            "-c:a", "pcm_s16le", tone_wav.clone(),
+        ])?
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin", "-i", tone_wav.clone(),
+            "-c:a", "libmp3lame", "-b:a", "32k", mp3_32.clone(),
+        ])?
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin", "-i", tone_wav.clone(),
+            "-c:a", "libmp3lame", "-b:a", "64k", mp3_64.clone(),
+        ])?
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin", "-i", tone_wav.clone(),
+            "-c:a", "libmp3lame", "-b:a", "64k", mp3_mp4.clone(),
+        ])?
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin", "-i", tone_wav.clone(),
+            "-c:a", "aac", "-b:a", "64k", aac_m4a.clone(),
+        ])?
+
+        // No-seek reference decode of tone32.mp3 to compare RMS without priming loss.
+        let ref_wav = std.path.join_in(flavor, root, "ref32.wav")
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin", "-i", mp3_32.clone(),
+            "-c:a", "pcm_s16le", ref_wav.clone(),
+        ])?
+        let ref_bytes = std.sys.Fs.read(ref_wav)?
+        let .Some(ref_hdr) = parse_wav_header(ref_bytes.view_of(), ref_bytes.len()) else { assert false; return }
+        let ref_rms = aud_1117_pcm16_window_rms(ref_bytes.view_of(), ref_hdr, 16000u64, 800u64)
+        assert ref_rms > 0.05
+
+        // Raw MP3 at 0.5, 1.0, 1.7, 2.0, and 3.5 s (3.5 s exercises non-zero pre-rolled -ss).
+        let starts: [(str, f64); 5] = [
+            ("0.5s", 0.5), ("1s", 1.0), ("1.7s", 1.7), ("2s", 2.0), ("3.5s", 3.5),
+        ]
+        let durs: [(str, f64, u64); 2] = [("50ms", 0.05, 800u64), ("0.5s", 0.5, 8000u64)]
+        for src in [mp3_32.clone(), mp3_64.clone()] {
+            for pair in starts {
+                for dur in durs {
+                    let out = std.path.join_in(flavor, root, "out.wav")
+                    let (rc, js, _) = invoke_audio_cli([
+                        src.clone(), "--from", pair.0.clone(), "--duration", dur.0.clone(),
+                        "--replace", "--out", out.clone(),
+                    ])
+                    assert rc == 0u8
+                    let j = std.json.decode<std.json.Value>(js)?
+                    assert extract_json_u64(j.get("samples")?) == dur.2
+                    assert j.get("clamped")? == std.json.Value.Bool { value: false }
+                    assert aud_1117_check_range(j, pair.1, pair.1 + dur.1, 0.002)
+                    let wb = std.sys.Fs.read(out)?
+                    let .Some(wh) = parse_wav_header(wb.view_of(), wb.len()) else { assert false; return }
+                    let head_rms = aud_1117_pcm16_window_rms(wb.view_of(), wh, 0u64, 800u64)
+                    assert aud_1117_leading_zeros(wb.view_of(), wh) < 40u64
+                    assert std.f64.abs(head_rms - ref_rms) < 0.015
+                }
+            }
+        }
+
+        // MP3-in-MP4, AAC .m4a, and direct WAV also keep non-zero tone starts across seeks.
+        let other_starts: [(str, f64); 2] = [("1s", 1.0), ("3.5s", 3.5)]
+        for src in [mp3_mp4, aac_m4a, tone_wav] {
+            for pair in other_starts {
+                let out = std.path.join_in(flavor, root, "other.wav")
+                let (rc, js, _) = invoke_audio_cli([
+                    src.clone(), "--from", pair.0.clone(), "--duration", "50ms",
+                    "--replace", "--out", out.clone(),
+                ])
+                assert rc == 0u8
+                let j = std.json.decode<std.json.Value>(js)?
+                assert extract_json_u64(j.get("samples")?) == 800u64
+                assert j.get("clamped")? == std.json.Value.Bool { value: false }
+                assert aud_1117_check_range(j, pair.1, pair.1 + 0.05, 0.002)
+                let wb = std.sys.Fs.read(out)?
+                let .Some(wh) = parse_wav_header(wb.view_of(), wb.len()) else { assert false; return }
+                let head_rms = aud_1117_pcm16_window_rms(wb.view_of(), wh, 0u64, 800u64)
+                assert std.f64.abs(head_rms - ref_rms) < 0.02
+            }
+        }
+        assert count_hidden_stage_dirs(root)? == 0u64
+    }
+}
