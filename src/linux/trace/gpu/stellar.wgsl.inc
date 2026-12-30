@@ -57,8 +57,8 @@ fn corona(r:Ray,dist:f32,pitch:f32,n:Net,count:u32)->vec3f {
     for(var i=0u;i<cam.draws;i++) {
         let m=objects[i];
         if(m.finish.w!=4.) {continue;}
-        if(peak(m.cone.xyz)>0.) {sum+=integrate(m,column(m,r,dist),n.sample%strata,strata,key);}
-        if(m.cone.w>0. && dist==far) {sum+=m.cone.w*stars(r.d,pitch,m.finish.y);}
+        if(peak(m.cone.xyz)>0.) {let c=integrate(m,column(m,r,dist),n.sample%strata,strata,key);sum+=c;lgAdd(lightGroup(m),c);}
+        if(m.cone.w>0. && dist==far) {let c=m.cone.w*stars(r.d,pitch,m.finish.y);sum+=c;lgAdd(0u,c);}
     }
     return sum;
 }

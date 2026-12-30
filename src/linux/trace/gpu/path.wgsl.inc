@@ -93,7 +93,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
         if(hasFire && inside==none) {
             let v=flame(r,hit.t,time,draw(n,key+12u),select(vec3f(1),fireShare,pdf>0.));
             let add=weight*v.xyz;
-            sample.light+=add;
+            sample.light+=add;lgAdd(0u,add);
             if(hasMedia && depth==0u) {sample.vol+=add;}
             weight*=v.w;
         }
@@ -109,7 +109,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
             hit=tail.h;
             mask=tail.mask;
             weight=tail.weight;
-            sample.light=tail.sum;
+            lgAdd(0u,tail.sum-sample.light);sample.light=tail.sum;
             pdf=tail.pdf;
             if(hasMedia && depth==0u) {sample.vol+=tail.vol;}
             if(firstSurf && mask==4u) {sample.id=paneImage;lastGloss=vec3f(1);}
@@ -132,19 +132,19 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 let fm=fogMiss(r,hazy,terminal,fogPath,inside!=none,sheerZ,fogDist,fogOp);
                 if(fm.w>0.) {
                     let add=weight*(fm.w*fm.xyz);
-                    sample.light+=add;weight*=1.-fm.w;
+                    sample.light+=add;lgAdd(0u,add);weight*=1.-fm.w;
                     if(hasMedia && hazy && mask==1u) {sample.vol+=add;sample.trans*=1.-fm.w;}
                 }
             }
             var esc:vec3f;
             if(terminal) {
-                esc=weight*escapeDirect(r.d,pdf);
+                esc=weight*escapeDirect(r.d,pdf,weight);
             } else {
                 var back=none;
                 if(firstSurf && cam.backdrop!=none) {
                     back=cam.backdrop+(p.y-cam.origin)*cam.size.x+p.x;
                 }
-                esc=weight*escape(r.d,pdf,back);
+                esc=weight*escape(r.d,pdf,back,weight,true);
             }
             sample.light+=esc;
             if(hasMedia && firstSurf && mask==1u) {sample.sky=esc;}
@@ -187,7 +187,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 if(medium.pbr.y==0.) {
                     let integral=select(vec3f(hit.t),(1.-trD)/max(sigmaT,vec3f(1.e-6)),
                                         sigmaT>vec3f(1.e-6));
-                    sample.light+=weight*medium.emit.xyz*integral;
+                    let em=weight*medium.emit.xyz*integral;sample.light+=em;lgAdd(lightGroup(medium),em);
                 }
                 if(terminal) {
                     weight*=trD;
@@ -216,7 +216,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 let att=exp(-sigmaA*flight);
                 let integral=select(vec3f(flight),(1.-att)/max(sigmaA,vec3f(1.e-6)),
                                     sigmaA>vec3f(1.e-6));
-                if(medium.pbr.y==0.) {sample.light+=weight*medium.emit.xyz*integral;}
+                if(medium.pbr.y==0.) {let em=weight*medium.emit.xyz*integral;sample.light+=em;lgAdd(lightGroup(medium),em);}
                 weight*=att;
             }
             if(flight<hit.t) {
@@ -250,7 +250,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 }
                 backing+=negative(ink)*(m.lamp.x/max(1.e-5,cam.quality.w));
             }
-            sample.light+=weight*backing;
+            let hb=weight*backing;sample.light+=hb;lgAdd(0u,hb);
             break;
         }
         if(hasMedTlas && medIsNull(hit.id)) {
@@ -266,7 +266,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 let fog=analyticFog(select(r.o,r.o-sheerZ*r.d,sheerZ>0.),r.d,sheerZ+hit.t,0.,fogOp);
                 if(fog.w>0.) {
                     let add=weight*(fog.w*fog.xyz);
-                    sample.light+=add;weight*=1.-fog.w;
+                    sample.light+=add;lgAdd(0u,add);weight*=1.-fog.w;
                     if(hasMedia && mask==1u) {sample.vol+=add;sample.trans*=1.-fog.w;}
                     fogOp=min(cam.fog1.w,fogOp+(1.-fogOp)*fog.w);
                 }
@@ -275,7 +275,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 let fog=analyticFog(r.o,r.d,hit.t,fogDist,fogOp);
                 if(fog.w>0.) {
                     let add=weight*(fog.w*fog.xyz);
-                    sample.light+=add;weight*=1.-fog.w;
+                    sample.light+=add;lgAdd(0u,add);weight*=1.-fog.w;
                     fogOp=min(cam.fog1.w,fogOp+(1.-fogOp)*fog.w);
                 }
                 fogDist+=hit.t;
@@ -307,7 +307,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
             if(hasStar && depth==0u && m.finish.w==4. && sample.id!=paneImage) {
                 sample.meter=dot(value,vec3f(.6,.32,.08));
             }
-            sample.light+=value;
+            sample.light+=value;lgAdd(lightGroup(m),value);
             if(split && depth==1u && (ss<1. || ds<1.) && peak(diffPart)>0.) {
                 let dp=(diffPart*ds)/max(diffPart*ds+(vec3f(1)-diffPart)*ss,vec3f(1.e-10));
                 sample.diff+=value*dp;
@@ -349,7 +349,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 }
             }
             let value=weight*em;
-            sample.light+=value;
+            sample.light+=value;lgAdd(lightGroup(m),value);
             if(split && depth==1u && (ss<1. || ds<1.) && peak(diffPart)>0.) {
                 let dp=(diffPart*ds)/max(diffPart*ds+(vec3f(1)-diffPart)*ss,vec3f(1.e-10));
                 sample.diff+=value*dp;
@@ -392,7 +392,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
             if(firstSurf && hasDetail && m.finish.w==0. && m.lamp.x>0.) {
                 var ink=m.cone.xyz;
                 if(m.maps.x!=0.) {ink*=s.base/max(m.base.xyz,vec3f(1.e-5));}
-                sample.light+=negative(ink)*(m.lamp.x/max(1.e-5,cam.quality.w));
+                let stamp=negative(ink)*(m.lamp.x/max(1.e-5,cam.quality.w));sample.light+=stamp;lgAdd(0u,stamp);
                 if(m.lamp.x>=1.) {break;}
                 weight*=1.-m.lamp.x;
             }
@@ -416,7 +416,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 let refl=reflect(r.d,s.axes[2]);
                 let skipPhoton=receiver && cam.reuse.z>0.;
                 if(inside==none && !skipPhoton && depth+1u<maxDepth && depth<4u && peak(rSlab)>1.e-7) {
-                    let light=glint(Ray(surfOffset(s,s.geometric),refl),time,n,depth,bounce,width,spread);
+                    let light=glint(Ray(surfOffset(s,s.geometric),refl),time,n,depth,bounce,width,spread,weight*rSlab);
                     if(light.w!=0.) {sample.light+=weight*rSlab*light.xyz;rSlab=vec3f(0);}
                 }
                 if(branch==0u && !splitActive && depth==0u && depth+1u<maxDepth && cam.shutter.z>0. && m.closeY.w==0. && peak(rSlab)>1.e-4) {
@@ -489,7 +489,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 var chance=f;
                 if(ct>0. && inside==none && depth+1u<maxDepth && depth<4u) {
                     let q=surfOffset(s,s.geometric);
-                    let light=glint(Ray(q,d),time,n,depth,bounce,width,spread);
+                    let light=glint(Ray(q,d),time,n,depth,bounce,width,spread,weight*rho);
                     if(light.w!=0.) {
                         sample.light+=weight*rho*light.xyz;
                         chance=0.;
@@ -601,13 +601,18 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
         let primarySplit=split && firstSurf && sample.id!=paneImage;
         var sun=Split();
         if(hasDirect) {sun=direct(s,l,n,key,time,last,p,hit.t);}
+        let lampD=sun.total;var fireD=vec3f(0);
         if(hasFire) {
             let th=thermal(s,l,-r.d,n,key,time,last);
-            sun.total+=th.total;
-            sun.diff+=th.diff;
+            fireD=th.total;sun.total+=th.total;sun.diff+=th.diff;
         }
-        sample.light+=weight*(1.-water)*(sun.total+cached);
-        if(primarySplit) {sample.diff+=weight*(1.-water)*(sun.diff+cached);}
+        let ws=weight*(1.-water);
+        sample.light+=ws*(sun.total+cached);
+        if(hasGroups) {
+            lgAdd(sun.group,ws*lampD);
+            if(peak(fireD)>0. || peak(cached)>0.) {lgAdd(0u,ws*(fireD+cached));}
+        }
+        if(primarySplit) {sample.diff+=ws*(sun.diff+cached);}
         if(last) {break;}
         if(hasDetail && water>0.) {
             let chance=min(.95,max(water,.56*s.water));

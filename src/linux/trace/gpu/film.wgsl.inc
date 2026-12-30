@@ -56,6 +56,12 @@ fn sq(x:f32)->f32 {return x*x;}
 fn peak(x:vec3f)->f32 {return max(x.x,max(x.y,x.z));}
 fn unit(v:vec3f)->vec3f {return v*inverseSqrt(max(1.e-32,dot(v,v)));}
 fn luma(v:vec3f)->f32 {return dot(v,vec3f(.2126,.7152,.0722));}
+var<private> lgAcc:array<vec3f,8>;
+fn lightGroup(m:Object)->u32 {
+    if(!hasGroups) {return 0u;}
+    return select(0u,(u32(m.offset.w)>>10u)&7u,m.finish.w>=0. || m.finish.w==-3.);
+}
+fn lgAdd(g:u32,v:vec3f) {if(hasGroups) {lgAcc[g&7u]+=v;}}
 fn hash32(v:u32)->u32 {
     var x=(v^(v>>16u))*0x7feb352du;
     x=(x^(x>>15u))*0x846ca68bu;

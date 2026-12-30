@@ -113,7 +113,8 @@ static PtShaftsPipe *pt_shafts_compile(Compute *g, PtShafts *sh, unsigned skey,
   static const char prefix[] =
     "const hasFire=false;fn sampleVolume(p:vec3f)->vec4f {return vec4f(0); }\n"
     "const hasMedia=false;\n"
-    "const hasMatte=false;\n";
+    "const hasMatte=false;\n"
+    "const hasGroups=false;\n";
   const char *fa_hdr = fog_air_ext ? "const hasFogAirExt=true;\n" : "const hasFogAirExt=false;\n";
   static const char med_stub[] = {
 #embed "medium_stub.wgsl.inc"

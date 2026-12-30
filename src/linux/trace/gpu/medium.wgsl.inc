@@ -501,7 +501,7 @@ fn medWalk(vol:MedVol,m:MedRec,loP:vec3f,ld:vec3f,reach:f32,keyIn:u32,gather:boo
     }
     return st;
 }
-fn medDirect(boxId:u32,p:vec3f,lobe:MedLobe,u:vec3f,time:f32,seed:u32,scatterScale:f32,rateMult:f32)->vec3f {
+fn medDirect(boxId:u32,p:vec3f,lobe:MedLobe,u:vec3f,time:f32,seed:u32,scatterScale:f32,rateMult:f32,groupOut:ptr<function,u32>)->vec3f {
     if(cam.lights==0u && cam.envP<=0.) {return vec3f(0);}
     let light=propose(p,p,vec3f(0),u.x,u.y,u.z,false,false);
     if(!(light.pdf>0.) || peak(light.power)<=0.) {return vec3f(0);}
@@ -516,6 +516,7 @@ fn medDirect(boxId:u32,p:vec3f,lobe:MedLobe,u:vec3f,time:f32,seed:u32,scatterSca
     if(hasStar && light.star!=none) {tau*=coronaT(objects[light.star],Ray(p,light.d),light.length,seed+4u);}
     if(hasAir) {tau*=attenuation(p,light.d,light.length,seed+3u);}
     if(hasFire) {tau*=soot(Ray(p,light.d),light.length,time,random01(seed^0x13af7u));}
+    if(hasGroups) {*groupOut=light.group;}
     return tau*light.power*(pv*bw/light.pdf);
 }
 fn medFogVeil(mp:ptr<function,MedState>,ahead:f32) {
@@ -525,7 +526,7 @@ fn medFogVeil(mp:ptr<function,MedState>,ahead:f32) {
     let fog=analyticFog(org,(*mp).r.d,gone+ahead,0.,(*mp).fogOp);
     if(fog.w<=0.) {return;}
     let add=(*mp).weight*(fog.w*fog.xyz);
-    (*mp).sum+=add;
+    (*mp).sum+=add;lgAdd(0u,add);
     (*mp).weight*=1.-fog.w;
     (*mp).fogOp=min(cam.fog1.w,(*mp).fogOp+(1.-(*mp).fogOp)*fog.w);
     if(hasMedia && (*mp).mask==1u) {(*mp).eyeVol+=add;(*mp).eyeTrans*=1.-fog.w;}
@@ -545,15 +546,16 @@ fn medEvalHetero(inst:u32,mid:u32,t0:f32,segLen:f32,time:f32,n:Net,key:u32,walkK
     let lr=medLocalRay(inst,time,segOrg,(*mp).r.d);
     let hazy=hasLocal && (*mp).hazy;
     let gone=(*mp).gone;
-    var w=(*mp).weight;var s=(*mp).sum;
-    let st=medWalk(vol,hm,lr.o,lr.d,segLen,walkKey,gather,terminal,hazy,&w,&s,simScale);
-    (*mp).weight=w;(*mp).sum=s;
+    let medGroup=lightGroup(objects[inst]);
+    var w=(*mp).weight;var medEmit=vec3f(0);
+    let st=medWalk(vol,hm,lr.o,lr.d,segLen,walkKey,gather,terminal,hazy,&w,&medEmit,simScale);
+    (*mp).weight=w;(*mp).sum+=medEmit;lgAdd(medGroup,medEmit);
     let eyeOrg=select((*mp).r.o,(*mp).r.o-gone*(*mp).r.d,gone>0.);
     if(hazy && st.heft>0.) {
         let fog=analyticFog(eyeOrg,(*mp).r.d,gone+t0+st.mid/st.heft,0.,0.);
         let add=st.lost*(fog.w*fog.xyz);
         let glow=st.glow*(1.-fog.w);
-        (*mp).sum+=add+glow;
+        (*mp).sum+=add+glow;lgAdd(0u,add);lgAdd(medGroup,glow);
         if(hasMedia && (*mp).mask==1u) {(*mp).eyeVol+=add;}
     }
     let mdGather=st.sum>0.;
@@ -573,7 +575,9 @@ fn medEvalHetero(inst:u32,mid:u32,t0:f32,segLen:f32,time:f32,n:Net,key:u32,walkK
         let mdSim=select(select(1.,medSimScale(baseLobe,nextScatters),canSim),1.,mdGather);
         let mdRate=select(medShadowRateMult,8.,mdGather);
         let sseed=hash32(walkKey^0x7f4a7c15u);
-        (*mp).sum+=mdScale*medDirect(inst,mdPos,lobe,u,time,sseed,mdSim,mdRate);
+        var mdGroup=0u;
+        let md=mdScale*medDirect(inst,mdPos,lobe,u,time,sseed,mdSim,mdRate,&mdGroup);
+        (*mp).sum+=md;lgAdd(mdGroup,md);
     }
     if(st.stop<0.) {return 0u;}
     let tStop=t0+st.stop;

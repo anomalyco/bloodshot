@@ -7,6 +7,7 @@
 #include "tile_policy.h"
 #include "denoise.h"
 #include "shafts.h"
+#include <inttypes.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #ifdef _WIN32
@@ -125,7 +126,7 @@ static const char *report_incomplete_tile(Compute *g,unsigned tile_y,unsigned wi
   pt_format_incomplete_tile(tile_err,sizeof tile_err,tile_y,width,local_idx,samples,count);
   return tile_err;
 }
-static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
+static const char *trace(Compute *g,TraceBuffers *b,uint64_t key,Exposure *e,
                          const Layout *layout,bool reveal_active) {
   const float *c=e->world->c;
   unsigned passes=(unsigned)c[BS_CAM_PROBE_ITERS];
@@ -173,9 +174,11 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
   bool split=c[BS_CAM_DENOISE_PASSES]!=0;
   bool media=e->media!=NULL;
   bool matte=e->matte!=NULL;
+  bool groups=e->groups!=NULL;
   bool aov_plane=media || matte;
   size_t media_plane=split ? 2 : 1;
-  size_t planes=media_plane+(aov_plane ? 1 : 0);
+  size_t group_plane=media_plane+(aov_plane ? 1 : 0);
+  size_t planes=group_plane+(groups ? 2 : 0);
   WGPULimits limits=WGPU_LIMITS_INIT;
   bool have_limits=wgpuDeviceGetLimits(g->device,&limits)==WGPUStatus_Success;
   uint32_t ubo_align=have_limits ? limits.minUniformBufferOffsetAlignment : 0u;
@@ -188,7 +191,7 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
   bool has_aov=aov_dir && aov_dir[0]!='\0';
   // Keep raw strip readback only when AOVs, PassReveal3D, media, or CPU
   // filtering actually consume host-side guides or pre-denoise lobes.
-  bool need_host_raw=!gpu_denoise || has_aov || reveal_active || aov_plane;
+  bool need_host_raw=!gpu_denoise || has_aov || reveal_active || aov_plane || groups;
   bool defer_out=gpu_denoise && has_aov;
   size_t n=(size_t)max_rows*e->width*planes*sizeof(Pixel);
   size_t frame_bytes=(size_t)e->width*e->height*sizeof(V4);
@@ -202,9 +205,9 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
   }
   PtShaftsPipe *shaft_pipe=NULL;
   if (gpu_shafts) {
-    bool s_fa=(key&FogAirExtOn)!=0u;
-    unsigned skey=(key&(MapsOn|GlassOn|PaneOn|LocalOn|AlphaOn|DispersionOn|PrioOn|Paged|FogAirExtOn))|
-                  ((key&AlphaOn) ? (key&PaintOn) : 0u)|AirOn;
+    bool s_fa=(key&FogAirExtOn)!=0ull;
+    unsigned skey=(unsigned)((key&(MapsOn|GlassOn|PaneOn|LocalOn|AlphaOn|DispersionOn|PrioOn|Paged|FogAirExtOn))|
+                  ((key&AlphaOn) ? (key&PaintOn) : 0ull)|AirOn);
     err=pt_shafts_prepare(g,&sc->shafts,e,shafts_in_place,skey,s_fa,wgsl_flags,
                           sizeof wgsl_flags/sizeof wgsl_flags[0],
                           layout->paged ? pages : tables,kernels,sizeof kernels-1u,&shaft_pipe);
@@ -355,6 +358,13 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
         if (media) e->media[offset+j]=(PtMedia){mp->total.xyz,mp->normal_z.xyz,mp->tint_rough.xyz};
         if (matte) e->matte[offset+j]=mp->worst.xyz;
       }
+      if (groups) {
+        const Pixel *g0=out+group_plane*size+j,*g1=out+(group_plane+1u)*size+j;
+        e->groups[offset+j]=(PtLightGroups){{
+          g0->total.xyz,g0->normal_z.xyz,g0->tint_rough.xyz,g0->worst.xyz,
+          g1->total.xyz,g1->normal_z.xyz,g1->tint_rough.xyz,g1->worst.xyz,
+        }};
+      }
       if (e->budget) {
         Guide *guide=e->guide+offset+j;
         if (guide->id!=p->id) { guide->id=UINT32_MAX-1; guide->tint=rgb(1); }
@@ -402,6 +412,7 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
   }
   if (!err && split && e->glossy && !e->denoised) e->has_glossy=true;
   if (!err && matte) e->has_matte=true;
+  if (!err && groups) e->has_groups=true;
   if (!err && getenv("BLOODSHOT_GPU_INFO")) {
     size_t table=b->nodes.capacity+b->indices.capacity+b->vertices.capacity+b->atlas.capacity;
     size_t allocated=sc->tables.size+b->batch.size+b->objects.size+b->result.size+b->read.size+b->aux.size+
@@ -411,7 +422,7 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
     const char *dn_mode=gpu_denoise ? "gpu" : (split ? "cpu" : "off");
     const char *sh_mode=gpu_shafts ? "gpu" : (shaft_lamps ? "cpu" : "off");
     fprintf(stderr,"trace: wgpu %ux%u, %u spp, %u strips, %u batches (rows %u..%u, spp %u..%u, peak %.1f ms), "
-            "variant=%u, DI=%u grids=%u, denoise=%s, readback=%zu B, shafts=%s, buffers=%zu B, pages=%zu B, volume=%zu B, "
+            "variant=%" PRIu64 ", DI=%u grids=%u, denoise=%s, readback=%zu B, shafts=%s, buffers=%zu B, pages=%zu B, volume=%zu B, "
             "geometry write=%zu B, atlas write=%zu B\n",
             e->width,e->height,count,strips,batches,seen_min_rows,seen_max_rows,seen_min_spp,seen_max_spp,peak_ms,
             key,packet.di_fields,passes,dn_mode,readback_bytes,sh_mode,allocated+(layout->paged ? 0 : table),
@@ -475,7 +486,7 @@ const char *pt_gpu(Scene *s,Exposure *e,bool *active) {
 #ifndef _WIN32
   bs_compute_on_release(dispatch_release_tls);
 #endif
-  unsigned key=capability(e);
+  uint64_t key=capability(e);
   if (!s->device) {
     s->device=calloc(1,sizeof(TraceBuffers));
 #ifndef _WIN32

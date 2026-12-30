@@ -147,7 +147,6 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   const World *w=e->world;
   const Bank *bank=w->bank;
   if (w->spheres) return "Scene3D SphereCloud3D is unsupported on wgpu";
-  if (e->groups) return "Scene3D light-group AOVs are unsupported on wgpu";
   bool has_ext=false,has_fa=pt_has_fog_air_ext(w);
   for (unsigned j=0;j<w->count;j++) {
     if (mat_ext_unsupported(w->objects[j].ext,w->objects[j].mask!=0u,w->mediums!=NULL))
@@ -230,7 +229,9 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   p->rows=262144/e->width;
   if (!p->rows) p->rows=1;
   if (p->rows>e->height) p->rows=e->height;
-  while (tile_bytes(e,p->rows)>BS_STORAGE_LIMIT) {
+  size_t planes=(w->c[BS_CAM_DENOISE_PASSES]!=0 ? 2u : 1u)+((e->media || e->matte) ? 1u : 0u)+(e->groups ? 2u : 0u);
+  while (tile_bytes(e,p->rows)>BS_STORAGE_LIMIT ||
+         (uint64_t)p->rows*e->width*planes*sizeof(Pixel)>BS_STORAGE_LIMIT) {
     p->rows/=2;
     if (!p->rows) return "Scene3D fields exceed a 128 MiB wgpu binding";
   }

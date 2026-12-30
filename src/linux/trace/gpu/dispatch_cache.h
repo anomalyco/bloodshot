@@ -4,17 +4,17 @@
 #pragma once
 #include "../medium.h"
 
-enum : uint32_t { MapsOn=1u, GlossOn=2u, GlassOn=4u, DetailOn=8u, CoatOn=16u, AirOn=32u, DiOn=64u, GridOn=128u,
-       PaneOn=256u, StarOn=512u, PaintOn=1024u, LocalOn=2048u, SkinOn=4096u, FiberOn=8192u, FuzzOn=16384u, PomOn=32768u,
-       TriOn=65536u, SpecAaOn=131072u, AlphaOn=262144u, DispersionOn=524288u,
-       HoldoutOn=1048576u, EnvLinearOn=2097152u, PrioOn=4194304u,
-       Paged=8388608u, FireOn=16777216u, MediaOn=33554432u, MediumOn=67108864u,
-       MedAnalyticOn=134217728u, MedTlasOn=268435456u, MedLitOn=536870912u,
-       MatteOn=1073741824u, FogAirExtOn=1u<<31, Cache=12u };
-static_assert(sizeof(unsigned)==sizeof(uint32_t),"variant key assumes 32-bit unsigned");
+enum : uint64_t { MapsOn=1ull, GlossOn=2ull, GlassOn=4ull, DetailOn=8ull, CoatOn=16ull, AirOn=32ull, DiOn=64ull, GridOn=128ull,
+       PaneOn=256ull, StarOn=512ull, PaintOn=1024ull, LocalOn=2048ull, SkinOn=4096ull, FiberOn=8192ull, FuzzOn=16384ull, PomOn=32768ull,
+       TriOn=65536ull, SpecAaOn=131072ull, AlphaOn=262144ull, DispersionOn=524288ull,
+       HoldoutOn=1048576ull, EnvLinearOn=2097152ull, PrioOn=4194304ull,
+       Paged=8388608ull, FireOn=16777216ull, MediaOn=33554432ull, MediumOn=67108864ull,
+       MedAnalyticOn=134217728ull, MedTlasOn=268435456ull, MedLitOn=536870912ull,
+       MatteOn=1073741824ull, FogAirExtOn=1ull<<31, GroupsOn=1ull<<32, Cache=12ull };
+static_assert(FogAirExtOn<=UINT32_MAX && sizeof(unsigned)>=sizeof(uint32_t),"shafts skey fits in unsigned");
 typedef struct {
   uint64_t used;
-  unsigned key;
+  uint64_t key;
   WGPUComputePipeline path,seed,bake;
 } Kernels;
 typedef struct {
@@ -106,10 +106,10 @@ static void dispatch_release_tls(void) {
 }
 #endif
 
-static unsigned capability(const Exposure *e) {
+static uint64_t capability(const Exposure *e) {
   const World *w=e->world;
   const float *c=w->c;
-  unsigned key=0;
+  uint64_t key=0;
   if (c[BS_CAM_DI_CANDIDATES]) key|=DiOn;
   if (c[BS_CAM_PROBE_ITERS]) key|=GridOn;
   if (w->mists || w->contact_range || w->fog0.x>0.f) key|=LocalOn;
@@ -160,9 +160,10 @@ static unsigned capability(const Exposure *e) {
   if (w->dome && c[BS_CAM_HDRI_SOURCE]>0.f && c[BS_CAM_HDRI_SOURCE]!=floorf(c[BS_CAM_HDRI_SOURCE])) key|=EnvLinearOn;
   if (!(key&MapsOn)) key&=~(TriOn|SpecAaOn);
   // Keep DispersionOn exact even for Generic: it disables autoClearShadow().
-  if (e->control&Generic) key|=(Paged-1u)&~(unsigned)DispersionOn;
+  if (e->control&Generic) key|=(Paged-1ull)&~(uint64_t)DispersionOn;
   if (e->media) key|=MediaOn;
   if (e->matte) key|=MatteOn;
+  if (e->groups) key|=GroupsOn;
   if (pt_has_fog_air_ext(w)) key|=FogAirExtOn;
   if (w->mediums) {
     key|=MediumOn;
@@ -180,8 +181,8 @@ static unsigned capability(const Exposure *e) {
 // and DI code but must never issue or compile these passes on an empty grid.
 static const char *const wgsl_flags[]={"Maps","Gloss","Glass","Detail","Coat","Air","DI","Grid","Pane","Star","Paint","Local",
     "Skin","Fiber","Fuzz","Pom","Triplanar","SpecAa","Alpha","Dispersion","Holdout","EnvLinear","Prio"};
-static_assert((1u<<(sizeof wgsl_flags/sizeof wgsl_flags[0]))==Paged,"wgsl_flags must match Paged");
-static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool bake) {
+static_assert((1ull<<(sizeof wgsl_flags/sizeof wgsl_flags[0]))==Paged,"wgsl_flags must match Paged");
+static Kernels *compile(Compute *g,SharedCache *sc,uint64_t key,bool seed,bool bake) {
   Kernels *p=sc->cache;
   for (unsigned i=0;i<Cache;i++) {
     Kernels *k=sc->cache+i;
@@ -199,6 +200,7 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
     const char *thermal=key&FireOn ? hearth : "const hasFire=false;fn sampleVolume(p:vec3f)->vec4f {return vec4f(0); }\n";
     const char *media_hdr=key&MediaOn ? "const hasMedia=true;\n" : "const hasMedia=false;\n";
     const char *matte_hdr=key&MatteOn ? "const hasMatte=true;\n" : "const hasMatte=false;\n";
+    const char *grp_hdr=key&GroupsOn ? "const hasGroups=true;\n" : "const hasGroups=false;\n";
     const char *fa_hdr=key&FogAirExtOn ? "const hasFogAirExt=true;\n" : "const hasFogAirExt=false;\n";
     const char *header=key&Paged ? pages : tables;
     const char *med=key&MediumOn ? medium_wgsl : medium_stub;
@@ -214,12 +216,12 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
       if (mc<0 || (size_t)mc>=sizeof med_cfg) return NULL;
       mclen=(size_t)mc;
     }
-    size_t tlen=strlen(thermal),mlen=strlen(media_hdr),mtlen=strlen(matte_hdr),flen=strlen(fa_hdr),hlen=strlen(header);
-    char *source=malloc(1024+tlen+mlen+mtlen+flen+mclen+hlen+(sizeof kernels-1u)+medlen);
+    size_t tlen=strlen(thermal),mlen=strlen(media_hdr),mtlen=strlen(matte_hdr),glen=strlen(grp_hdr),flen=strlen(fa_hdr),hlen=strlen(header);
+    char *source=malloc(1024+tlen+mlen+mtlen+glen+flen+mclen+hlen+(sizeof kernels-1u)+medlen);
     if (!source) return NULL;
     int n=0;
     for (unsigned i=0;i<sizeof wgsl_flags/sizeof wgsl_flags[0];i++) {
-      int written=snprintf(source+n,1024-n,"const has%s=%s;\n",wgsl_flags[i],key&(1u<<i) ? "true" : "false");
+      int written=snprintf(source+n,1024-n,"const has%s=%s;\n",wgsl_flags[i],key&(1ull<<i) ? "true" : "false");
       if (written<0 || n+written>=1024) { free(source); return NULL; }
       n+=written;
     }
@@ -230,6 +232,8 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
     pos+=mlen;
     memcpy(source+pos,matte_hdr,mtlen);
     pos+=mtlen;
+    memcpy(source+pos,grp_hdr,glen);
+    pos+=glen;
     memcpy(source+pos,fa_hdr,flen);
     pos+=flen;
     if (mclen) { memcpy(source+pos,med_cfg,mclen); pos+=mclen; }

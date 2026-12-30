@@ -37,9 +37,12 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
     let split=cam.quality.z>0.;
     let strip=cam.size.x*cam.rows;
     let moff=select(strip,2u*strip,split);
+    let goff=moff+select(0u,strip,hasMedia || hasMatte);
     var pixel:Pixel;
     var gpix:Pixel;
     var mpix:Pixel;
+    var lg0:Pixel;
+    var lg1:Pixel;
     // Pack secondN (bits 11..20) and guideN (bits 21..30) above samples (bits 0..10)
     // on intermediate batches; pt_camera caps budgets at 1024, so while
     // cam.end < cam.count both counts are <= 1023.
@@ -58,11 +61,19 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
     }
     if(split && cam.first!=0u) {gpix=pixels[i+strip];}
     if((hasMedia || hasMatte) && cam.first!=0u) {mpix=pixels[i+moff];}
+    if(hasGroups && cam.first!=0u) {lg0=pixels[i+goff];lg1=pixels[i+goff+strip];}
     let meter=hasStar && cam.stellar!=0u && cam.quality.z==0.;
     for(var j=cam.first;j<min(cam.end,pixel.samples);j++) {
         let n=Net(seed,j);
         let t=draw(n,select(2u,4u,cam.sky.w>0. || cam.shutter.x>0.));
+        if(hasGroups) {for(var k=0u;k<8u;k++) {lgAcc[k]=vec3f(0);}}
         let s=path(lens(t),p,n,t,pixel.samples);
+        if(hasGroups) {
+            lg0.total+=vec4f(finiteVec(lgAcc[0]),0.);lg0.normalZ+=vec4f(finiteVec(lgAcc[1]),0.);
+            lg0.tintRough+=vec4f(finiteVec(lgAcc[2]),0.);lg0.worst+=vec4f(finiteVec(lgAcc[3]),0.);
+            lg1.total+=vec4f(finiteVec(lgAcc[4]),0.);lg1.normalZ+=vec4f(finiteVec(lgAcc[5]),0.);
+            lg1.tintRough+=vec4f(finiteVec(lgAcc[6]),0.);lg1.worst+=vec4f(finiteVec(lgAcc[7]),0.);
+        }
         if(j==0u || pixel.id==paneImage) {
             pixel.normalZ=s.normalZ;
             pixel.tintRough=s.tintRough;
@@ -169,9 +180,17 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
             let mv=select(mpix.worst.xyz/max(count,1.),vec3f(1.),mpix.worst.xyz==vec3f(count));
             mpix.worst=vec4f(saturate(mv),0.);
         }
+        if(hasGroups) {
+            let scale=cam.quality.w/count;
+            lg0.total=vec4f(lg0.total.xyz*scale,0.);lg0.normalZ=vec4f(lg0.normalZ.xyz*scale,0.);
+            lg0.tintRough=vec4f(lg0.tintRough.xyz*scale,0.);lg0.worst=vec4f(lg0.worst.xyz*scale,0.);
+            lg1.total=vec4f(lg1.total.xyz*scale,0.);lg1.normalZ=vec4f(lg1.normalZ.xyz*scale,0.);
+            lg1.tintRough=vec4f(lg1.tintRough.xyz*scale,0.);lg1.worst=vec4f(lg1.worst.xyz*scale,0.);
+        }
     }
     if(cam.end!=cam.count) {pixel.samples|=(secondN<<11u)|(guideN<<21u);}
     pixels[i]=pixel;
     if(split) {pixels[i+strip]=gpix;}
     if(hasMedia || hasMatte) {pixels[i+moff]=mpix;}
+    if(hasGroups) {pixels[i+goff]=lg0;pixels[i+goff+strip]=lg1;}
 }
