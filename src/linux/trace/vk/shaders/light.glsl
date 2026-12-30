@@ -167,7 +167,7 @@ vec3 escaped(vec3 d, float pdf, uint back, bool terminal) {
     }
     if (useEnv && cam.envP > 0.0 && !any(isnan(d)) && !any(isinf(d))) {
         float az = (d.x == 0.0 && d.z == 0.0) ? 0.0 : atan(d.x, d.z);
-        float u = fract(0.5 + (az - cam.env.z) / tau);
+        float u = fract(0.5 + (cam.env.z - az) / tau);
         float v = acos(clamp(d.y, -1.0, 1.0)) / pi;
         uvec2 q = min(cam.skySize - uvec2(1u), uvec2(vec2(u, v) * vec2(cam.skySize)));
         uint idx = q.y * cam.skySize.x + q.x;
@@ -553,7 +553,7 @@ LightSample proposeLight(vec3 p, vec3 ltP, vec3 ltN, float a, float b, float u) 
         float span = cdfNext - v.w;
         float t = span > 0.0 ? saturate((a - v.w) / max(1.e-20, span)) : 0.0;
         uint col = low - rowBase;
-        float phi = tau * ((float(col) + t) / float(nx) - 0.5) + cam.env.z;
+        float phi = tau * (0.5 - (float(col) + t) / float(nx)) + cam.env.z;
         float k = pi / float(cam.skySize.y);
         float y = float(row);
         float mu = mix(cos(k * y), cos(k * (y + 1.0)), b);
