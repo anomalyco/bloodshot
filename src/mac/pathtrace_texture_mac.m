@@ -5,6 +5,10 @@
 #import "media_shared.h"
 #include "../gpu/pathtrace_map_abi.h"
 #include <dispatch/dispatch.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+#include <stdatomic.h>
 
 #pragma GCC visibility push(hidden)
 
@@ -188,10 +192,100 @@ static bool setup(char *err,size_t cap) {
     return true;
 }
 
+static bool map_bytes_equal(const void *a, const void *b, size_t len) {
+    const size_t kMinPar = 16u << 20;
+    if (len < kMinPar) return memcmp(a, b, len) == 0;
+    const size_t chunks = 16u;
+    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
+    __block atomic_bool diff = false;
+    dispatch_apply(chunks, DISPATCH_APPLY_AUTO, ^(size_t c) {
+        if (atomic_load_explicit(&diff, memory_order_relaxed)) return;
+        const size_t o0 = (len * c) / chunks;
+        const size_t o1 = (len * (c + 1u)) / chunks;
+        if (memcmp(pa + o0, pb + o0, o1 - o0) != 0)
+            atomic_store_explicit(&diff, true, memory_order_relaxed);
+    });
+    return !atomic_load_explicit(&diff, memory_order_relaxed);
+}
+
+// Returns 0 when all packed RGBA16F halves are finite and >= 0 (-0.0 allowed),
+// 1 if the first invalid half is non-finite, or 2 if it is negative.
+static int map_scan_f16_scalar(const uint32_t *src, size_t words, uint8_t *outNz) {
+    uint8_t mask = 0u;
+    for (size_t k = 0; k < words; ++k) {
+        const uint32_t word = src[k];
+        const unsigned base = (unsigned)((k & 1u) << 1);
+        for (int lane = 0; lane < 2; ++lane) {
+            const uint32_t hb = (word >> (lane * 16)) & 0xffffu;
+            if ((hb & 0x7c00u) == 0x7c00u) return 1;
+            if ((hb & 0x8000u) && (hb & 0x7fffu)) return 2;
+            if (hb & 0x7fffu) mask |= (uint8_t)(1u << (base + (unsigned)lane));
+        }
+    }
+    if (outNz) *outNz = mask;
+    return 0;
+}
+
+// k0 must be even so uint16 lanes stay aligned to RGBA channels.
+static int map_scan_f16_chunk(const uint32_t *src, size_t k0, size_t k1, uint8_t *outNz) {
+#if defined(__ARM_NEON)
+    static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "RGBA16F lane order assumes little-endian");
+    const uint16x8_t mAbs = vdupq_n_u16(0x7fffu);
+    const uint16x8_t mInf = vdupq_n_u16(0x7c00u);
+    const uint16x8_t mNeg0 = vdupq_n_u16(0x8000u);
+    uint16x8_t bad = vdupq_n_u16(0), nz = vdupq_n_u16(0);
+    size_t k = k0;
+    for (; k + 16u <= k1; k += 16u) {
+        const uint16_t *p = (const uint16_t *)(src + k);
+        for (unsigned j = 0; j < 4u; ++j) {
+            const uint16x8_t v = vld1q_u16(p + j * 8u);
+            const uint16x8_t a = vandq_u16(v, mAbs);
+            bad = vorrq_u16(bad, vorrq_u16(vcgeq_u16(a, mInf), vcgtq_u16(v, mNeg0)));
+            nz = vorrq_u16(nz, a);
+        }
+    }
+    if (vmaxvq_u16(bad) != 0u) return map_scan_f16_scalar(src + k0, k1 - k0, outNz);
+    const uint16x4_t lo = vorr_u16(vget_low_u16(nz), vget_high_u16(nz));
+    uint8_t mask = (uint8_t)((vget_lane_u16(lo, 0) ? 1u : 0u) | (vget_lane_u16(lo, 1) ? 2u : 0u) |
+                             (vget_lane_u16(lo, 2) ? 4u : 0u) | (vget_lane_u16(lo, 3) ? 8u : 0u));
+    if (k < k1) {
+        uint8_t tail = 0u;
+        const int rc = map_scan_f16_scalar(src + k, k1 - k, &tail);
+        if (rc) return rc;
+        mask |= tail;
+    }
+    if (outNz) *outNz = mask;
+    return 0;
+#else
+    return map_scan_f16_scalar(src + k0, k1 - k0, outNz);
+#endif
+}
+
+static int map_scan_f16(const uint32_t *src, size_t words, uint8_t *outNz) {
+    const size_t kMinParWords = 1u << 19; // 2 MiB
+    if (words < kMinParWords) return map_scan_f16_chunk(src, 0, words, outNz);
+    const size_t chunks = MIN((size_t)32u, (words + kMinParWords - 1u) / kMinParWords);
+    int rcs[32] = {};
+    uint8_t nzs[32] = {};
+    int *rcPtr = rcs;
+    uint8_t *nzPtr = nzs;
+    dispatch_apply(chunks, DISPATCH_APPLY_AUTO, ^(size_t c) {
+        const size_t k0 = ((words * c) / chunks) & ~(size_t)1u;
+        const size_t k1 = (c + 1u == chunks) ? words : (((words * (c + 1u)) / chunks) & ~(size_t)1u);
+        rcPtr[c] = map_scan_f16_chunk(src, k0, k1, &nzPtr[c]);
+    });
+    uint8_t mask = 0u;
+    for (size_t c = 0; c < chunks; ++c) {
+        if (rcs[c]) return rcs[c];
+        mask |= nzs[c];
+    }
+    if (outNz) *outNz = mask;
+    return 0;
+}
 bool bs_maps_prepare(const uint32_t *p,uint64_t n,char *err,size_t cap) {
     if (n>UINT32_MAX || (n && !p)) return fail(err,cap,"invalid Scene3D image bank");
     bs_maps_discard();
-    if (source && source.length==4*n && (!n || !memcmp(source.bytes,p,4*n))) return true;
+    if (source && source.length==4*n && (!n || map_bytes_equal(source.bytes,p,(size_t)(4*n)))) return true;
     uint32_t starts[BS_MAP_MAX_COUNT], used=0;
     for (uint64_t i=0;i<n;) {
         if (used==BS_MAP_MAX_COUNT || n-i<2 || !p[i+1])
@@ -405,15 +499,9 @@ static bool upload(float binding,bool colour,char *err,size_t cap) {
             pendingSlots[pendingCount++]=slot;
             return true;
         }
-        const size_t words=2*w*h;
-        for (size_t k=0;k<words;++k) {
-            const uint32_t word=record[2+k];
-            for (int lane=0;lane<2;++lane) {
-                const uint32_t half_bits=(word>>(lane*16))&0xffffu;
-                if ((half_bits&0x7c00u)==0x7c00u) return fail(err,cap,"invalid Scene3D RGBA16F non-finite texel");
-                if ((half_bits&0x8000u) && (half_bits&0x7fffu)) return fail(err,cap,"invalid Scene3D RGBA16F negative texel");
-            }
-        }
+        const int rc=map_scan_f16(record+2,2*w*h,NULL);
+        if (rc==1) return fail(err,cap,"invalid Scene3D RGBA16F non-finite texel");
+        if (rc==2) return fail(err,cap,"invalid Scene3D RGBA16F negative texel");
     }
     if (!w) {
         const uint32_t id0=index-1u;

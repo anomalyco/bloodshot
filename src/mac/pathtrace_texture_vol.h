@@ -3,6 +3,33 @@
 // Compiled with: -std=c23 -fobjc-arc -Wall -Wextra -Werror
 #pragma once
 
+static uint8_t map_scan_u8_nz(const uint32_t *src, size_t words) {
+    uint32_t any = 0u;
+    const size_t head = MIN(words, (size_t)4096u);
+    for (size_t k = 0; k < head; ++k) any |= src[k];
+    if ((any & 0xffu) && (any & 0xff00u) && (any & 0xff0000u) && (any & 0xff000000u)) return 0xfu;
+    if (words > head) {
+        const size_t rem = words - head;
+        const size_t kMinParWords = 1u << 19; // 2 MiB
+        if (rem < kMinParWords) {
+            for (size_t k = head; k < words; ++k) any |= src[k];
+        } else {
+            const size_t chunks = MIN((size_t)32u, (rem + kMinParWords - 1u) / kMinParWords);
+            uint32_t parts[32] = {};
+            uint32_t *partPtr = parts;
+            dispatch_apply(chunks, DISPATCH_APPLY_AUTO, ^(size_t c) {
+                const size_t k0 = head + (rem * c) / chunks;
+                const size_t k1 = head + (rem * (c + 1u)) / chunks;
+                uint32_t a = 0u;
+                for (size_t k = k0; k < k1; ++k) a |= src[k];
+                partPtr[c] = a;
+            });
+            for (size_t c = 0; c < chunks; ++c) any |= parts[c];
+        }
+    }
+    return (uint8_t)(((any & 0x000000ffu) ? 1u : 0u) | ((any & 0x0000ff00u) ? 2u : 0u) |
+                     ((any & 0x00ff0000u) ? 4u : 0u) | ((any & 0xff000000u) ? 8u : 0u));
+}
 void bs_maps_begin_volumes(void) { ++volFrame; }
 
 static uint32_t reusable_volume_slot(void) {
@@ -60,25 +87,11 @@ bool bs_maps_upload_vol3d(uint32_t mapIndex, uint32_t *outSlot, uint8_t *outNonz
     const bool vf16=(h1&BS_VOL3D_F16_BIT)!=0u;
     uint8_t nzMask=0u;
     if (vf16) {
-        const size_t words=2u*nx*ny*nz;
-        for (size_t k=0;k<words;++k) {
-            const uint32_t word=record[2+k];
-            const unsigned base=(unsigned)((k&1u)<<1);
-            for (int lane=0;lane<2;++lane) {
-                const uint32_t hb=(word>>(lane*16))&0xffffu;
-                if ((hb&0x7c00u)==0x7c00u) return fail(err,cap,"invalid Scene3D Vol3D RGBA16F non-finite voxel");
-                if ((hb&0x8000u) && (hb&0x7fffu)) return fail(err,cap,"invalid Scene3D Vol3D RGBA16F negative voxel");
-                if (hb&0x7fffu) nzMask|=(uint8_t)(1u<<(base+(unsigned)lane));
-            }
-        }
+        const int rc=map_scan_f16(record+2,2u*nx*ny*nz,&nzMask);
+        if (rc==1) return fail(err,cap,"invalid Scene3D Vol3D RGBA16F non-finite voxel");
+        if (rc==2) return fail(err,cap,"invalid Scene3D Vol3D RGBA16F negative voxel");
     } else {
-        const size_t words=nx*ny*nz;
-        uint32_t any=0u;
-        for (size_t k=0;k<words;++k) any|=record[2+k];
-        if (any&0x000000ffu) nzMask|=1u;
-        if (any&0x0000ff00u) nzMask|=2u;
-        if (any&0x00ff0000u) nzMask|=4u;
-        if (any&0xff000000u) nzMask|=8u;
+        nzMask=map_scan_u8_nz(record+2,nx*ny*nz);
     }
     const size_t bpr=(vf16 ? 8u : 4u)*nx;
     const size_t bpi=bpr*ny;
