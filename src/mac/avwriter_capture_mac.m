@@ -15,6 +15,7 @@
 #import "media_shared.h"
 #import <IOSurface/IOSurface.h>
 #import <CommonCrypto/CommonDigest.h>
+#include <dispatch/dispatch.h>
 
 // Past this line only a BLOODSHOT_EXPORT function is visible outside the linked image (err_shared.h).
 #pragma GCC visibility push(hidden)
@@ -127,6 +128,22 @@ static void rgb_bytes(const uint8_t *bgra, uint8_t *dst, size_t count) {
             lut[i] = (uint16_t)lround(65535*v);
         }
     });
+    const size_t chunk = 65536u;
+    const uintptr_t srcAddr = (uintptr_t)bgra, dstAddr = (uintptr_t)dst;
+    const bool disjoint = dstAddr >= srcAddr + 4u * count || srcAddr >= dstAddr + 6u * count;
+    if (disjoint && count >= chunk * 2u) {
+        const size_t n = (count + chunk - 1u) / chunk;
+        const uint16_t *table = lut;
+        dispatch_apply(n, DISPATCH_APPLY_AUTO, ^(size_t c) {
+            const size_t i0 = c * chunk;
+            const size_t i1 = i0 + chunk < count ? i0 + chunk : count;
+            for (size_t i = i0; i < i1; ++i) {
+                uint16_t rgb[3] = {table[bgra[4*i+2]],table[bgra[4*i+1]],table[bgra[4*i]]};
+                memcpy(dst+6*i,rgb,sizeof(rgb));
+            }
+        });
+        return;
+    }
     // A canvas row can expand in place in the larger RGB48 signal buffer.
     for (size_t i=count; i-- > 0;) {
         uint16_t rgb[3] = {lut[bgra[4*i+2]],lut[bgra[4*i+1]],lut[bgra[4*i]]};
@@ -171,12 +188,25 @@ static bool rgb_resolve(RgbCapture *c, const BsCanvas *cv) {
     const size_t bytes = c->signal.width*2;
     uint8_t *base = c->pixels.contents;
     [c->ui getBytes:base bytesPerRow:pitch fromRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0];
-    for (uint32_t y=0; y<h; ++y) {
-        uint8_t *row = base + y*pitch;
-        rgb_bytes(row,row,w);
-        for (size_t j = parts - 1; j > 0; --j) {
-            memmove(row + j * c->stride, row + j * bytes, bytes);
+    const size_t stride = c->stride;
+    const uint32_t strip = 32u;
+    const size_t strips = ((size_t)h + strip - 1u) / strip;
+    void (^expand)(uint32_t, uint32_t) = ^(uint32_t y0, uint32_t y1) {
+        for (uint32_t y = y0; y < y1; ++y) {
+            uint8_t *row = base + (size_t)y * pitch;
+            rgb_bytes(row, row, w);
+            for (size_t j = parts - 1; j > 0; --j) {
+                memmove(row + j * stride, row + j * bytes, bytes);
+            }
         }
+    };
+    if (strips > 1u && (uint64_t)w * (uint64_t)h >= 131072u) {
+        dispatch_apply(strips, DISPATCH_APPLY_AUTO, ^(size_t s) {
+            const uint32_t y0 = (uint32_t)(s * strip);
+            expand(y0, y0 + strip < h ? y0 + strip : h);
+        });
+    } else {
+        expand(0u, h);
     }
     return true;
 }
