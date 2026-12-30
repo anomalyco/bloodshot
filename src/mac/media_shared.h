@@ -20,6 +20,9 @@ NSString *bs_ns_error_text(NSString *prefix, NSError *err);
 // Sets the message `bloodshot_media_last_error` returns; "" clears it.
 void bs_media_set_error(const char *msg);
 
+// Reads validated PNG/JPEG dimensions from a GLB buffer view without decoding pixels.
+bool bs_image_peek_embedded(const void *bytes, size_t length, size_t *w, size_t *h);
+
 // Straight RGBA8 from a GLB buffer view. Caller frees the returned allocation.
 uint8_t *bs_image_decode_embedded(const void *bytes, size_t length, size_t *w, size_t *h);
 
