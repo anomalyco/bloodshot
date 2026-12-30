@@ -40,12 +40,20 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) 
     vec3 span=max(abs(a.a.xyz),max(abs(b.a.xyz),abs(c.a.xyz)));
     vec3 werr=abs(tr[0])*span.x+abs(tr[1])*span.y+abs(tr[2])*span.z;
     float err=dot(abs(g),werr)/524288.;
-    Surface s=Surface(f,f,m.offset.xyz+tr*lp,g,m.base.xyz,m.emit.xyz,m.base.w,m.optic.y,0.,m.emit.w,1.,width,err,front,n,vec2(1,0));
+    vec2 stHit=st+h.uv.x*u+h.uv.y*v;
+    Surface s=Surface(f,f,m.offset.xyz+tr*lp,g,m.base.xyz,m.emit.xyz,m.base.w,m.optic.y,0.,m.emit.w,0.,1.,width,err,front,n,vec2(1,0));
     vec2 paint=vec2(0);
-    if (hasPaint && (m.mask&0x40000000u)!=0u) {
+    bool painted=hasPaint && (m.mask&0x40000000u)!=0u;
+    Domain dom=Domain(vec3(0),vec3(0),vec3(0),vec3(0),vec3(0));
+    if (painted) {
         uvec3 p=ix+(m.mask&0x1fffffffu);
         Vertex x=vertices[p.x],y=vertices[p.y],z=vertices[p.z];
         s.base*=x.a.xyz+(y.a.xyz-x.a.xyz)*h.uv.x+(z.a.xyz-x.a.xyz)*h.uv.y;
+        if (hasDetail) {
+            vec3 d0=normalOf(x);
+            dom.ab=normalOf(y)-d0; dom.ac=normalOf(z)-d0;
+            dom.p=d0+h.uv.x*dom.ab+h.uv.y*dom.ac;
+        }
         // Paint3D word 7 holds metallic_delta in [-1, 1], or 2 + alpha in [2, 3]
         // for per-vertex coverage alpha (metallic_delta == 0; bs_paint_metallic_delta).
         vec2 dx=vec2(x.b.z,x.b.w>=2. ? 0. : x.b.w);
@@ -53,11 +61,12 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) 
         vec2 dz=vec2(z.b.z,z.b.w>=2. ? 0. : z.b.w);
         paint=dx+(dy-dx)*h.uv.x+(dz-dx)*h.uv.y;
     }
-    float variance=0.,coatVar=0.,aa=0.;
+    float variance=0.,coatVar=0.,aa=0.,wetTex=0.;
     bool hasVar=false,hasCoatVar=false;
+    vec3 bump=vec3(0);
     if (hasMaps) {
         vec2 flip=vec2(1,-1)*m.maps.w;
-        vec2 uv=(st+h.uv.x*u+h.uv.y*v)*flip+vec2(0,1);
+        vec2 uv=stHit*flip+vec2(0,1);
         float pitch=width*(raster ? min(1.,cam.mapPitch*max(0.,dot(r.d,frame[2]))) : 1.);
         vec3 x=cross(ac,r.d),y=cross(r.d,ab);
         float d=dot(x,ab);
@@ -75,7 +84,7 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) 
         vec2 coatUv=uv;
         if (hasPom && allowPom && !useTri && inst && m.aux_maps.z>0. && m.aux_maps.w>0. &&
             (m.maps.x!=0. || m.maps.y!=0. || m.maps.z!=0. || m.pbr.x!=0. || m.pbr.y!=0. ||
-             m.pbr.z!=0. || m.scatter.w!=0. || m.aux_maps.x!=0. || m.aux_maps.y!=0.)) {
+             m.pbr.z!=0. || m.y.w!=0. || m.scatter.w!=0. || m.aux_maps.x!=0. || m.aux_maps.y!=0.)) {
             uv=pomUv(m.aux_maps.z,m.aux_maps.w,uv,dx,dy,ab,ac,u,v,m.maps.w,f,-r.d);
             // Thin glaze (clearcoat <= 0.3) follows substrate POM; thick lacquer stays flush.
             if (m.finish.x<=.3) coatUv=uv;
@@ -84,9 +93,10 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) 
         float flipY=(floatBitsToUint(m.pbr.w)&0x80000000u)!=0u ? -1. : 1.;
         // One anisotropic gather site bounds code size even when the
         // optimizer inlines the whole surface function.
-        float refs[9]=float[](m.maps.x,m.maps.y,m.maps.z,m.pbr.x,m.pbr.y,m.pbr.z,
-                             m.scatter.w,m.aux_maps.x,m.aux_maps.y);
-        for (int i=0;i<9;i++) {
+        float wetRef=(hasDetail && (m.z.w>0. || m.x.w>0.)) ? m.y.w : 0.;
+        float refs[10]=float[](m.maps.x,m.maps.y,m.maps.z,m.pbr.x,m.pbr.y,m.pbr.z,
+                              m.scatter.w,m.aux_maps.x,m.aux_maps.y,wetRef);
+        for (int i=0;i<10;i++) {
             if (refs[i]==0.) continue;
             float strength=i==1 ? m.detail.y : (inst ? m.surface.w : 1.);
             vec3 value=vec3(0);
@@ -104,12 +114,13 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) 
             if (i==5) s.metal*=value.x;
             if (i==7) s.coatRough=saturate(s.coatRough*value.x);
             if (i==8) s.ao=mix(1.,saturate(value.x),saturate(m.spec_tint.w));
+            if (hasDetail && i==9) wetTex=value.x;
             if (i==1 || i==6) {
-                vec3 bump; float nlen;
-                if (hasTriplanar && useTri) { bump=triDelta.xyz; nlen=triDelta.w; }
+                vec3 nb; float nlen;
+                if (hasTriplanar && useTri) { nb=triDelta.xyz; nlen=triDelta.w; }
                 else {
                     vec3 delta=2.*value-1.; nlen=length(delta);
-                    bump=(f[0]*delta.x+f[1]*(delta.y*flipY))*(strength/max(.1,delta.z));
+                    nb=(f[0]*delta.x+f[1]*(delta.y*flipY))*(strength/max(.1,delta.z));
                 }
                 vec2 nv=normalVar(nlen,strength,aa,triK);
                 if (i==1) {
@@ -117,13 +128,12 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) 
                         variance=nv.x; hasVar=true;
                         if (!(m.scatter.w>0.)) { coatVar=nv.x; hasCoatVar=true; }
                     }
-                    vec3 tilted=unit(n+bump);
-                    if (dot(tilted,r.d)<-1.e-5) s.axes=tangent(tilted,f[0],f[1]);
+                    bump=nb;
                 } else {
                     if (nv.y>0.) { coatVar=nv.x; hasCoatVar=true; }
-                    float cs=dot(bump,-r.d);
-                    if (cs<0.) bump*=min(1.,.8*dot(n,-r.d)/(-cs));
-                    s.coatAxes=tangent(unit(n+bump),f[0],f[1]);
+                    float cs=dot(nb,-r.d);
+                    if (cs<0.) nb*=min(1.,.8*dot(n,-r.d)/(-cs));
+                    s.coatAxes=tangent(unit(n+nb),f[0],f[1]);
                 }
             }
         }
@@ -140,6 +150,12 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) 
             s.coatRough=widenRough(s.coatRough,coatVar);
             if (!(m.scatter.w>0.)) s.coatWiden=sq(sq(s.coatRough))-sq(sq(baseCoatRough));
         } else s.coatRough=sqrt(saturate(sq(s.coatRough)+coatVar));
+    }
+    if (hasDetail)
+        applyDetail(s,m,lp,stHit,u,v,ab,ac,r.d,width,frame,f,painted,dom,baseCoatRough,wetTex,bump);
+    if ((hasMaps || hasDetail) && dot(bump,bump)>0.) {
+        vec3 tilted=unit(n+bump);
+        if (dot(tilted,r.d)<-1.e-5) s.axes=tangent(tilted,f[0],f[1]);
     }
     if (m.medium.w<=1. && !(hasPrio && isDielectric(m,objPrio(h.id)))) {
         s.axes=validReflection(g,-r.d,s.axes);

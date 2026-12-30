@@ -121,6 +121,22 @@ vec3 lastStretch(MediumStack media,float t0,float t1) {
     }
     return vec3(1);
 }
+float paneClean(Object m,vec3 p,float ci,float width) {
+    float amount=m.lamp.x;
+    if (hasMaps && m.maps.z!=0.) {
+        vec3 q=p-m.offset.xyz;
+        vec2 uv=.5+vec2(m.cone.w*dot(q,m.nx.xyz),-dot(q,m.ny.xyz));
+        float size=width/max(.054,ci);
+        amount*=footprintMap(m.maps.z,false,uv,vec2(size*length(m.nx.xyz),0.),vec2(0.,size*length(m.ny.xyz))).x;
+    }
+    return exp(-amount/max(1.e-5,ci));
+}
+vec3 panePlate(uint id,Object m,float ci) {
+    float ct=transmitted(ci,m.medium.w);
+    vec3 rho=m.film.x!=0. ? reflectance(id,ci) : vec3(dielectric(ci,1./m.medium.w,ct));
+    vec3 beer=exp(-m.medium.xyz*(m.cone.x/max(1.e-6,ct)));
+    return beer*(1.-rho)*(1.-rho)/max(vec3(1.e-8),1.-rho*rho*beer*beer);
+}
 vec3 thinShadowSlab(uint id,Object m) {
     float f0=sq((m.medium.w-1.)/(m.medium.w+1.));
     vec3 R=m.film.x>0. ? reflectance(id,1.) : vec3(f0);
@@ -146,7 +162,16 @@ vec4 visibilitySkipped(Ray r,float dist,uint skip) {
         Hit h=traceRaySkipped(r,2u,start,end,skip,false,skipped);
         if (h.id==none) return vec4(trans*lastStretch(media,segStart,end),skipped ? 1. : 0.);
         Object m=objects[h.id];
-        if (hasGlass && m.finish.w==0. && (uint(m.offset.w)&512u)!=0u && isDielectric(m,objPrio(h.id)) && m.lamp.w>0.) {
+        if (hasPane && m.finish.w==-6.) {
+            float ci=saturate(abs(dot(r.d,unit(cross(m.x.xyz,m.y.xyz)))));
+            trans*=sqrt(panePlate(h.id,m,ci));
+        } else if (hasPane && m.finish.w==-4.) {
+            float ci=-dot(r.d,m.z.xyz);
+            if (ci>0.) {
+                trans*=panePlate(h.id,m,ci);
+                if (m.lamp.x>0.) trans*=paneClean(m,r.o+h.t*r.d,ci,0.);
+            }
+        } else if (hasGlass && m.finish.w==0. && (uint(m.offset.w)&512u)!=0u && isDielectric(m,objPrio(h.id)) && m.lamp.w>0.) {
             if (m.media.w>0.) {
                 if (++transHits>8u) return vec4(0);
                 trans*=thinShadowSlab(h.id,m);
