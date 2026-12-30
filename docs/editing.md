@@ -107,6 +107,32 @@ playback (`src/project/media/live_take.blood`, below) run in Blood.
 
 ## Cut a live shot into a timeline
 
+To import a numbered PNG or JPEG sequence as one clip without a lossy intermediate encode,
+pass an EXR-style frame pattern (`%d`, `%04d`, or a run of `1..12` `#` marks in the file
+name) and `--source-rate` (defaults to `--rate`):
+
+```sh
+./scripts/bloodshot project init frames/f_%04d.png --source-rate 25 -o target/cut.json
+```
+
+`init` discovers `frame_origin` and `count` from matching files and writes a
+`type: "image_sequence"` media entry (explicit `files` lists are also accepted, and
+`package` rewrites patterns into content-addressed `files` entries checked by
+`verify-package`). Validation inspects every frame header (up to 128 MiB, 16384 px per side,
+32 megapixels; no animated PNGs or mixed PNG/JPEG sequences) and reports missing frames,
+format mismatches and oriented size changes with the offending `frame` number. Every frame
+is tracked in `project` dependencies, `validate --hash` / `inspect --hash`, protected-output
+checks, `package` input stamps and preview stale-frame checks.
+
+PNG and JPEG sequences render on the native compositor (`--engine auto`, `metal` or
+`vulkan`; `--engine linear` remains EXR/10-bit-HEVC only, and `--engine ffmpeg` rejects
+them). Each frame decodes lazily (with a stat-checked single-frame cache) into associated
+linear-sRGB `RGBA16F`, preserving alpha (including `tRNS`) and 16-bit PNG decode precision
+without an 8-bit intermediate. On macOS, `CanvasSpec.deep` binds `RGBA16Float` directly
+(11-bit float significand; unscaled full-canvas unit-tint layers bypass the 8-bit UI
+target, matching `exr_sequence`). On Linux and Windows, the `edit.json` compositor binds
+external plates as straight sRGB `RGBA8`, while `StreamPlate` backdrops retain `RGBA16F`.
+
 The native project player can cut a registered `motion.take/1` producer like footage
 (register the executable, assets and render environment in `src/project/media/live_take.blood`). It copies the pose into the cut, so you can change
 the camera without editing the original take. The preview and export use the same

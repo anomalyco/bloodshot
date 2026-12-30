@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "../mac/err_shared.h"
+#include "../mac/linear_exr.h"
+#include "../gpu/color_transfer_abi.h"
 #include <png.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +26,7 @@ uint64_t bs_linux_error(const char *);
 #include <libexif/exif-data.h>
 #include <math.h>
 #include "jpeg_read.h"
+#include "png_linear.h"
 
 static uint64_t store(uint8_t *pixels, uint32_t w, uint32_t h, uint64_t *meta) {
   for (unsigned i = 0; i < 64; i++) {
@@ -149,6 +152,69 @@ bad:
   png_image_free(&im);
   return 0;
 }
+
+#pragma GCC visibility push(hidden)
+// Decode a PNG (8- or 16-bit, preserving alpha) or JPEG into associated
+// linear-sRGB RGBA16F with EXIF orientation applied. Caller frees *out_px.
+bool bs_image_decode_linear_rgba16f(const char *path, BsHalf **out_px,
+                                    uint32_t *out_w, uint32_t *out_h,
+                                    char *err, size_t cap) {
+  if (!path || !out_px || !out_w || !out_h) {
+    bs_err_set(err, cap, "invalid image decode arguments");
+    return false;
+  }
+  FILE *file = fopen(path, "rb");
+  if (!file) { bs_err_set(err, cap, "cannot open image frame"); return false; }
+  struct stat st;
+  if (fstat(fileno(file), &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+      st.st_size > 128 * 1024 * 1024) {
+    fclose(file);
+    bs_err_set(err, cap, "expected a regular image up to 128 MiB");
+    return false;
+  }
+  size_t size = (size_t)st.st_size;
+  uint8_t *data = malloc(size);
+  const bool read_ok = data && fread(data, 1, size, file) == size;
+  fclose(file);
+  uint8_t *jpg = NULL;
+  BsHalf *out = NULL;
+  const bool is_jpeg = read_ok && bs_is_jpeg(data, size);
+  if (is_jpeg) {
+    unsigned w = 0, h = 0, turn = bs_jpeg_orientation(data, size);
+    if (!turn || turn > 8) goto bad;
+    jpg = bs_jpeg_decode_rgba(data, size, 33554432u, &w, &h);
+    if (!jpg) goto bad;
+    out = malloc((size_t)w * h * 4u * sizeof(BsHalf));
+    if (!out) goto bad;
+    for (unsigned y = 0; y < h; y++)
+      for (unsigned x = 0; x < w; x++) {
+        const uint8_t *s = jpg + ((size_t)y * w + x) * 4u;
+        BsHalf *d = out + bs_oriented_pixel_index(x, y, w, h, turn) * 4u;
+        d[0] = bs_half_from_float(bs_srgb_to_lin((float)s[0] / 255.0f));
+        d[1] = bs_half_from_float(bs_srgb_to_lin((float)s[1] / 255.0f));
+        d[2] = bs_half_from_float(bs_srgb_to_lin((float)s[2] / 255.0f));
+        d[3] = BS_HALF_ONE;
+      }
+    *out_w = turn < 5 ? w : h;
+    *out_h = turn < 5 ? h : w;
+  } else {
+    unsigned turn = read_ok ? orientation(data, size) : 0;
+    out = bs_png_decode_linear_rgba16f(data, size, turn, 33554432u, out_w, out_h);
+    if (!out) goto bad;
+  }
+  free(data);
+  free(jpg);
+  *out_px = out;
+  return true;
+bad:
+  bs_err_set(err, cap, is_jpeg ? "invalid, truncated or oversized JPEG"
+                               : "invalid, truncated or oversized PNG or JPEG");
+  free(data);
+  free(jpg);
+  free(out);
+  return false;
+}
+#pragma GCC visibility pop
 
 // Linux font and drawn equivalents, not system SF symbol artwork. Keep the
 // tint straight; the UI sampler handles conversion and premultiplication.

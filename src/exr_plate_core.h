@@ -34,6 +34,8 @@ enum {
     BS_EP_LIST = 2,
     BS_EP_STREAM_FD = 3,
     BS_EP_STREAM_DIRECT = 4,
+    BS_EP_IMAGE_PATTERN = 5,
+    BS_EP_IMAGE_LIST = 6,
     BS_EP_LAYER_CAP = 129,
 #if defined(_WIN32)
     BS_EP_PATH_MAX = BS_MEDIA_PATH_MAX,
@@ -52,6 +54,7 @@ typedef struct {
 
 typedef struct {
     bool alive;
+    bool is_image;
     uint64_t handle_gen;
     uint32_t kind;
     int64_t origin;
@@ -243,6 +246,23 @@ static inline BsEpSlot *bs_ep_get_locked(uint64_t handle, char *err, size_t cap)
     return s;
 }
 
+static inline char *bs_ep_unescape_pct(const char *p, size_t n) {
+    char *s = malloc(n + 1);
+    if (!s) return NULL;
+    size_t out = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] == '%' && i + 1 < n && p[i + 1] == '%') { s[out++] = '%'; i++; }
+        else s[out++] = p[i];
+    }
+    s[out] = '\0';
+    return s;
+}
+
+// Host-provided PNG/JPEG decoder returning associated linear-sRGB RGBA16F (caller frees *out_px).
+bool bs_image_decode_linear_rgba16f(const char *path, BsHalf **out_px,
+                                    uint32_t *out_w, uint32_t *out_h,
+                                    char *err, size_t cap);
+
 static inline bool bs_ep_parse_pattern(BsEpSlot *s, const char *pat, char *err, size_t cap) {
     size_t n = strlen(pat);
     if (strchr(pat, '%')) {
@@ -266,6 +286,24 @@ static inline bool bs_ep_parse_pattern(BsEpSlot *s, const char *pat, char *err, 
         if (i >= n || !strchr("diuoxX", pat[i]))
             return bs_ep_fail(err, cap, "EXR pattern conversion must be an integer");
         char conv = pat[i];
+        // Keep '-' outside zero-padding for %0Nd (e.g. %04d at -3 -> -0003), matching '#' and EXR rules.
+        if (conv == 'd' && spec == i && i >= at + 3 && pat[at + 1] == '0' &&
+            pat[at + 2] >= '1' && pat[at + 2] <= '9') {
+            uint32_t w = 0;
+            bool digits_only = true;
+            for (size_t k = at + 2; k < i; k++) {
+                if (pat[k] < '0' || pat[k] > '9') { digits_only = false; break; }
+                w = w * 10u + (uint32_t)(pat[k] - '0');
+                if (w > 12u) { digits_only = false; break; }
+            }
+            if (digits_only && w >= 1u && w <= 12u) {
+                s->head = bs_ep_unescape_pct(pat, at);
+                s->tail = bs_ep_unescape_pct(pat + i + 1, n - (i + 1));
+                if (!s->head || !s->tail) return bs_ep_fail(err, cap, "out of memory");
+                s->hash_width = w;
+                return true;
+            }
+        }
         s->unsigned_conv = !strchr("di", conv);
         s->head = malloc(spec + 3 + (n - i) + 1);
         if (!s->head) return bs_ep_fail(err, cap, "out of memory");
@@ -298,11 +336,14 @@ static inline uint64_t bs_ep_open_seq(uint32_t kind, int64_t origin, uint64_t co
                                       const uint8_t *spec, uint64_t spec_n,
                                       const uint8_t *layer, uint64_t layer_n,
                                       char *err, size_t cap) {
-    if (kind > BS_EP_STREAM_FD || !spec || !spec_n || spec_n > 4u * 1024u * 1024u ||
+    const bool is_image = (kind == BS_EP_IMAGE_PATTERN || kind == BS_EP_IMAGE_LIST);
+    if ((!is_image && kind > BS_EP_STREAM_FD) || (is_image && layer_n != 0) ||
+        !spec || !spec_n || spec_n > 4u * 1024u * 1024u ||
         layer_n >= BS_EP_LAYER_CAP || (layer_n && (!layer || memchr(layer, 0, (size_t)layer_n)))) {
         bs_ep_fail(err, cap, "invalid EXR plate sequence arguments");
         return 0;
     }
+    if (is_image) kind = (kind == BS_EP_IMAGE_PATTERN) ? BS_EP_PATTERN : BS_EP_LIST;
     char *text = bs_ep_dup_n(spec, spec_n);
     if (!text) { bs_ep_fail(err, cap, "invalid EXR plate spec"); return 0; }
     bs_ep_lock();
@@ -314,6 +355,7 @@ static inline uint64_t bs_ep_open_seq(uint32_t kind, int64_t origin, uint64_t co
         return 0;
     }
     s->kind = kind;
+    s->is_image = is_image;
     s->origin = origin;
     s->count = kind == BS_EP_STILL ? 1 : count;
     if (layer_n) memcpy(s->layer, layer, (size_t)layer_n);
@@ -546,20 +588,29 @@ static inline const BsHalf *bs_ep_fetch_locked(uint64_t handle, uint64_t picture
             return s->dec_px;
         }
     }
-    BsLinearExrInfo info = {0};
-    if (!bs_linear_exr_probe_layer(path, s->layer, &info, err, cap) || !bs_ep_color_ok(&info, err, cap))
-        return NULL;
-    size_t bytes = (size_t)info.width * (size_t)info.height * 8u;
-    BsHalf *px = malloc(bytes);
-    if (!px) { bs_ep_fail(err, cap, "cannot allocate EXR plate"); return NULL; }
-    if (!bs_linear_exr_read_layer_into(path, s->layer, &info, px, (size_t)info.width * 8u, bytes, err, cap)) {
-        free(px);
-        return NULL;
+    uint32_t dec_w = 0, dec_h = 0;
+    BsHalf *px = NULL;
+    if (s->is_image) {
+        if (!bs_image_decode_linear_rgba16f(path, &px, &dec_w, &dec_h, err, cap))
+            return NULL;
+    } else {
+        BsLinearExrInfo info = {0};
+        if (!bs_linear_exr_probe_layer(path, s->layer, &info, err, cap) || !bs_ep_color_ok(&info, err, cap))
+            return NULL;
+        size_t bytes = (size_t)info.width * (size_t)info.height * 8u;
+        px = malloc(bytes);
+        if (!px) { bs_ep_fail(err, cap, "cannot allocate EXR plate"); return NULL; }
+        if (!bs_linear_exr_read_layer_into(path, s->layer, &info, px, (size_t)info.width * 8u, bytes, err, cap)) {
+            free(px);
+            return NULL;
+        }
+        dec_w = info.width;
+        dec_h = info.height;
     }
     free(s->dec_px);
     s->dec_px = px;
-    s->dec_w = info.width;
-    s->dec_h = info.height;
+    s->dec_w = dec_w;
+    s->dec_h = dec_h;
     s->dec_pic = picture;
     s->dec_gen = gen;
     s->dec_stat = st;

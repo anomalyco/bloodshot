@@ -52,7 +52,7 @@ On Metal, supply an unrotated `shot.mov` at 1920×1080, 60 fps, at least 120 pic
 ./target/project still target/pinned.json --at f45 -o target/pin.png
 ```
 
-`init` puts the clips end to end. `apply` moves the logo to the track above the movie, starting at zero. The pin path is relative to the project. `plate` names a **clip**: the [pin](../../../src/project/host/project_pin.blood) follows the displayed picture through trims and retimes. It does not inherit plate transforms. Check `pose.track_frame`, then the reference, fastest motion and both sides of each loss. `--preflight` checks the render plan without drawing.
+`init` puts the clips end to end. For numbered PNG or JPEG renders, pass an EXR-style pattern (`%d`, `%04d`, or `####`) with optional `--source-rate` (for example `project init frames/f_%04d.png --source-rate 25 -o target/cut.json`); it writes a `type: "image_sequence"` source, reports missing frames and size changes by frame number, keeps alpha and 16-bit PNG decode precision (associated linear-sRGB `RGBA16F` on the native compositor; `RGBA8` external-plate bind on Linux/Windows), and includes every frame in `package`, `verify-package`, `--hash`, and preview stale-frame checks. `apply` moves the logo to the track above the movie, starting at zero. The pin path is relative to the project. `plate` names a **clip**: the [pin](../../../src/project/host/project_pin.blood) follows the displayed picture through trims and retimes. It does not inherit plate transforms. Check `pose.track_frame`, then the reference, fastest motion and both sides of each loss. `--preflight` checks the render plan without drawing.
 
 ## When the artwork slides
 
