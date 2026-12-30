@@ -185,6 +185,12 @@ static bool oidn_has_metal_plugin(void *lib) {
 static void *oidn_open_dylib(char *err, size_t cap) {
     const char *env = getenv("BLOODSHOT_OIDN_LIB");
     if (env && env[0] != '\0') {
+        if (env[0] != '/') {
+            snprintf(err, cap,
+                     "BLOODSHOT_DENOISE=oidn requires BLOODSHOT_OIDN_LIB to be an absolute path (got '%s')",
+                     env);
+            return NULL;
+        }
         void *lib = dlopen(env, RTLD_NOW | RTLD_LOCAL);
         if (!lib) {
             const char *dl = dlerror();
@@ -194,10 +200,10 @@ static void *oidn_open_dylib(char *err, size_t cap) {
         return lib;
     }
     char home_buf[2][PATH_MAX];
-    const char *paths[5];
+    const char *paths[4];
     size_t n_paths = 0;
     const char *home = getenv("HOME");
-    if (home && home[0] != '\0') {
+    if (home && home[0] == '/') {
         static const char *const rel[2] = { "oidn", "oidn-2.5.1" };
         for (int i = 0; i < 2; ++i) {
             int n = snprintf(home_buf[i], PATH_MAX, "%s/.local/opt/%s/lib/libOpenImageDenoise.dylib", home, rel[i]);
@@ -206,7 +212,6 @@ static void *oidn_open_dylib(char *err, size_t cap) {
     }
     paths[n_paths++] = "/opt/homebrew/opt/open-image-denoise/lib/libOpenImageDenoise.dylib";
     paths[n_paths++] = "/Applications/Blender.app/Contents/Resources/lib/libOpenImageDenoise.dylib";
-    paths[n_paths++] = "libOpenImageDenoise.dylib";
     const char *cpu_only = NULL;
     for (size_t i = 0; i < n_paths; ++i) {
         void *cand = dlopen(paths[i], RTLD_NOW | RTLD_LOCAL);

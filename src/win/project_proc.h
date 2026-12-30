@@ -8,6 +8,7 @@
 #endif
 
 #include "project_fs.h"
+#include "exec_path.h"
 
 // Creates a connected, private, local-only named pipe pair. Parent end is always
 // overlapped and non-inheritable; child end is inheritable and optionally overlapped
@@ -444,9 +445,22 @@ static inline HANDLE bs_proj_make_job(void) {
   return job;
 }
 
+static inline wchar_t *bs_proj_resolve_app(const char *arg0, int32_t *err_out) {
+  if (!arg0 || !arg0[0]) { *err_out = BS_PERR_INVAL; return NULL; }
+  wchar_t *raw = bs_proj_utf8_to_wide_n((const uint8_t *)arg0, strlen(arg0), err_out);
+  if (!raw) return NULL;
+  wchar_t *app = (wchar_t *)malloc(BS_WIN_EXEC_PATH_CAP * sizeof(wchar_t));
+  if (!app) { free(raw); *err_out = bs_proj_winerr(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+  bool ok = bs_win_resolve_exe(raw, app, BS_WIN_EXEC_PATH_CAP);
+  free(raw);
+  if (!ok) { free(app); *err_out = BS_PERR_NOENT; return NULL; }
+  return app;
+}
+
 // Spawns a suspended child inside a kill-on-close Job Object (with graceful fallback),
 // inheriting ONLY the deduplicated handle list via PROC_THREAD_ATTRIBUTE_HANDLE_LIST.
-static inline int32_t bs_proj_launch_suspended(wchar_t *cmdline, const wchar_t *cwd,
+static inline int32_t bs_proj_launch_suspended(const wchar_t *app, wchar_t *cmdline,
+                                               const wchar_t *cwd,
                                                wchar_t *env_block, HANDLE h_in, HANDLE h_out,
                                                HANDLE h_err, const HANDLE *extra, size_t extra_n,
                                                HANDLE *proc_out, HANDLE *thread_out,
@@ -481,7 +495,7 @@ static inline int32_t bs_proj_launch_suspended(wchar_t *cmdline, const wchar_t *
   DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT |
                 (env_block ? CREATE_UNICODE_ENVIRONMENT : 0u);
   PROCESS_INFORMATION pi = {0};
-  BOOL ok = CreateProcessW(NULL, cmdline, NULL, NULL, in_n > 0 ? TRUE : FALSE, flags, env_block,
+  BOOL ok = CreateProcessW(app, cmdline, NULL, NULL, in_n > 0 ? TRUE : FALSE, flags, env_block,
                            cwd, &siex.StartupInfo, &pi);
   DWORD e = GetLastError();
   DeleteProcThreadAttributeList(attrs);
@@ -568,12 +582,13 @@ static inline int64_t bs_proj_proc_spawn(const uint8_t *argv_b, uint64_t argv_n,
   size_t ac = 0, ec = 0;
   char **argv = bs_proj_split_nul(argv_b, argv_n, &ab, &ac);
   char **envv = bs_proj_split_nul(env_b, env_n, &eb, &ec);
-  wchar_t *cmd = NULL, *cwd = NULL, *env_blk = NULL;
+  wchar_t *app = NULL, *cmd = NULL, *cwd = NULL, *env_blk = NULL;
   HANDLE in_p = NULL, in_c = NULL, out_p = NULL, out_c = NULL, err_c = NULL;
   HANDLE bk_p = NULL, bk_c = NULL, tqr_p = NULL, tqr_c = NULL, tpx_p = NULL, tpx_c = NULL;
   HANDLE proc = NULL, thread = NULL, job = NULL;
   int32_t fds[4] = {-1, -1, -1, -1}, pid_id = -1, rc = BS_PERR_INVAL;
   if (!argv || ac == 0 || !envv) goto fail;
+  if (!(app = bs_proj_resolve_app(argv[0], &rc))) goto fail;
   if (!(cmd = bs_proj_build_cmdline(argv, ac, &rc))) goto fail;
   if (cwd_n > 0 && !(cwd = bs_proj_cwd_wide(cwd_b, cwd_n, &rc))) goto fail;
   if ((rc = bs_proj_make_pipe(PIPE_ACCESS_OUTBOUND, GENERIC_READ, false, 65536u, &in_p, &in_c)))
@@ -593,7 +608,7 @@ static inline int64_t bs_proj_proc_spawn(const uint8_t *argv_b, uint64_t argv_n,
   if (!(env_blk = bs_proj_build_env(envv, ec, bk_c, tqr_c, tpx_c, &rc))) goto fail;
 
   HANDLE extra[3] = {bk_c, tqr_c, tpx_c};
-  if ((rc = bs_proj_launch_suspended(cmd, cwd, env_blk, in_c, out_c, err_c, extra, 3u,
+  if ((rc = bs_proj_launch_suspended(app, cmd, cwd, env_blk, in_c, out_c, err_c, extra, 3u,
                                      &proc, &thread, &job)))
     goto fail;
 
@@ -624,7 +639,7 @@ static inline int64_t bs_proj_proc_spawn(const uint8_t *argv_b, uint64_t argv_n,
     goto fail;
   }
   bs_proj_close_all((HANDLE[]){thread, in_c, out_c, err_c, bk_c, tqr_c, tpx_c}, 7);
-  bs_proj_free_all((void *[]){cmd, cwd, env_blk, argv, ab, envv, eb}, 7);
+  bs_proj_free_all((void *[]){app, cmd, cwd, env_blk, argv, ab, envv, eb}, 8);
   for (int i = 0; i < 4; i++) out_fds[i] = fds[i];
   return (int64_t)pid_id;
 fail:
@@ -632,7 +647,7 @@ fail:
   for (int i = 0; i < 4; i++) if (fds[i] >= 0) (void)bs_proj_fd_close(fds[i]);
   bs_proj_close_all((HANDLE[]){thread, proc, job, in_p, in_c, out_p, out_c, err_c,
                                bk_p, bk_c, tqr_p, tqr_c, tpx_p, tpx_c}, 14);
-  bs_proj_free_all((void *[]){cmd, cwd, env_blk, argv, ab, envv, eb}, 7);
+  bs_proj_free_all((void *[]){app, cmd, cwd, env_blk, argv, ab, envv, eb}, 8);
   return rc;
 }
 
@@ -649,11 +664,13 @@ static inline int32_t bs_proj_pipe_run(const uint8_t *a1_b, uint64_t a1_n,
   size_t c1 = 0, c2 = 0;
   char **v1 = bs_proj_split_nul(a1_b, a1_n, &b1, &c1);
   char **v2 = bs_proj_split_nul(a2_b, a2_n, &b2, &c2);
-  wchar_t *cmd1 = NULL, *cmd2 = NULL, *cwd2 = NULL, *env_blk = NULL;
+  wchar_t *app1 = NULL, *app2 = NULL, *cmd1 = NULL, *cmd2 = NULL, *cwd2 = NULL, *env_blk = NULL;
   HANDLE pr = NULL, pw = NULL, dn = NULL, ef1 = NULL, ef2 = NULL;
   HANDLE p1 = NULL, th1 = NULL, j1 = NULL, p2 = NULL, th2 = NULL, j2 = NULL;
   int32_t rc = BS_PERR_INVAL;
   if (!v1 || c1 == 0 || !v2 || c2 == 0) goto fail;
+  if (!(app1 = bs_proj_resolve_app(v1[0], &rc))) goto fail;
+  if (!(app2 = bs_proj_resolve_app(v2[0], &rc))) goto fail;
   if (!(cmd1 = bs_proj_build_cmdline(v1, c1, &rc))) goto fail;
   if (!(cmd2 = bs_proj_build_cmdline(v2, c2, &rc))) goto fail;
   if (cwd2_n > 0 && !(cwd2 = bs_proj_cwd_wide(cwd2_b, cwd2_n, &rc))) goto fail;
@@ -665,16 +682,16 @@ static inline int32_t bs_proj_pipe_run(const uint8_t *a1_b, uint64_t a1_n,
   }
   if (!(ef1 = e1_n > 0 ? bs_proj_open_stderr(e1_b, e1_n, &rc) : dn)) goto fail;
   if (!(ef2 = e2_n > 0 ? bs_proj_open_stderr(e2_b, e2_n, &rc) : dn)) goto fail;
-  if ((rc = bs_proj_launch_suspended(cmd2, cwd2, env_blk, pr, dn, ef2, NULL, 0, &p2, &th2, &j2)))
+  if ((rc = bs_proj_launch_suspended(app2, cmd2, cwd2, env_blk, pr, dn, ef2, NULL, 0, &p2, &th2, &j2)))
     goto fail;
-  if ((rc = bs_proj_launch_suspended(cmd1, NULL, env_blk, dn, pw, ef1, NULL, 0, &p1, &th1, &j1)))
+  if ((rc = bs_proj_launch_suspended(app1, cmd1, NULL, env_blk, dn, pw, ef1, NULL, 0, &p1, &th1, &j1)))
     goto fail;
   if (ResumeThread(th2) == (DWORD)-1 || ResumeThread(th1) == (DWORD)-1) {
     rc = bs_proj_winerr(GetLastError()); goto fail;
   }
   bs_proj_close_all((HANDLE[]){th1, th2, pr, pw, ef1 != dn ? ef1 : NULL,
                                ef2 != dn ? ef2 : NULL, dn}, 7);
-  bs_proj_free_all((void *[]){cmd1, cmd2, cwd2, env_blk, v1, b1, v2, b2}, 8);
+  bs_proj_free_all((void *[]){app1, app2, cmd1, cmd2, cwd2, env_blk, v1, b1, v2, b2}, 10);
 
   int32_t status = 0, r1 = bs_proj_wait_raw(p1, j1, t1_ms, 0u);
   if (r1 == -1) {
@@ -694,7 +711,7 @@ fail:
   if (p2) (void)bs_proj_kill_raw(p2, j2);
   bs_proj_close_all((HANDLE[]){th1, th2, p1, j1, p2, j2, pr, pw,
                                ef1 != dn ? ef1 : NULL, ef2 != dn ? ef2 : NULL, dn}, 11);
-  bs_proj_free_all((void *[]){cmd1, cmd2, cwd2, env_blk, v1, b1, v2, b2}, 8);
+  bs_proj_free_all((void *[]){app1, app2, cmd1, cmd2, cwd2, env_blk, v1, b1, v2, b2}, 10);
   return rc;
 }
 

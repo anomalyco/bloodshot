@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
+#include "exec_path.h"
 
 static volatile LONG64 pipe_serial;
 static _Thread_local HANDLE reader, wake, process;
@@ -83,8 +84,7 @@ uint64_t bloodshot_track_open(const uint8_t *path, uint64_t len, uint64_t first,
                                 name, BUF_CAP - 1);
     if (n <= 0 || wmemchr(name, 0, (size_t)n) || wmemchr(name, L'"', (size_t)n)) goto done;
     if (!escape_trailing_backslashes(name, (size_t)n, BUF_CAP)) goto done;
-    DWORD size = SearchPathW(NULL, L"ffmpeg.exe", NULL, BUF_CAP, exe, NULL);
-    if (!size || size >= BUF_CAP) goto done;
+    if (!bs_win_find_exe(L"ffmpeg.exe", exe, BUF_CAP)) goto done;
     if (swprintf(cmd, BUF_CAP,
                  L"ffmpeg.exe -nostdin -v error -xerror -protocol_whitelist file -noautorotate -i \"%ls\" "
                  L"-map 0:v:0 -an -sn -dn -vf trim=start_frame=%llu:end_frame=%llu,format=gray "
