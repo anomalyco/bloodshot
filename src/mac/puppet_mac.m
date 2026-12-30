@@ -30,23 +30,11 @@ static NSString *const kPuppetMsl = @
 static id<MTLRenderPipelineState> puppet_pipeline(char *err, size_t cap) {
     static id<MTLRenderPipelineState> pipeline;
     if (pipeline) return pipeline;
-    NSError *error = nil;
-    id<MTLDevice> device = bs_metal_device();
-    id<MTLLibrary> library = [device newLibraryWithSource:kPuppetMsl options:nil error:&error];
-    if (!library) {
-        bs_err_set_ns(err, cap, "compiling puppet shaders", error);
-        return nil;
-    }
     MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
-    desc.vertexFunction = [library newFunctionWithName:@"puppet_vertex"];
-    desc.fragmentFunction = [library newFunctionWithName:@"puppet_fragment"];
-    if (!desc.vertexFunction || !desc.fragmentFunction) {
-        bs_err_set(err, cap, "missing puppet vertex or fragment function");
-        return nil;
-    }
     desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
-    pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
-    if (!pipeline) bs_err_set_ns(err, cap, "creating puppet render pipeline", error);
+    pipeline = bs_metal_compile_render_pipeline(
+        bs_metal_device(), kPuppetMsl, nil, "puppet",
+        @"puppet_vertex", @"puppet_fragment", desc, err, cap);
     return pipeline;
 }
 

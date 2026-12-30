@@ -1,4 +1,4 @@
-// Shared optional MTLBinaryArchive disk cache for macOS Metal compute pipelines.
+// Shared optional MTLBinaryArchive disk cache for macOS Metal compute and render pipelines.
 // Keyed by SHA-256 of tag, compile options, device identity (and architecture for
 // general compute libraries), macOS build (kern.osversion), and full MSL source.
 // Uses cross-process flock stripes, 0600 atomic temp+rename, and fails open on
@@ -155,10 +155,32 @@ NSURL *bs_metal_archive_url(const char *kind, BsMetalDigest digest,
     return [NSURL fileURLWithFileSystemRepresentation:path isDirectory:NO relativeToURL:nil];
 }
 
+static inline uint32_t archive_stripe(BsMetalDigest digest) {
+    return (uint32_t)((digest.hi ^ (digest.hi >> 32) ^ digest.lo ^ (digest.lo >> 32)) & 15u);
+}
+
+static void archive_save_atomic(id<MTLBinaryArchive> archive, const char *dir,
+                                const char *tmpPrefix, const char *dst) {
+    char tmpPath[PATH_MAX];
+    uint64_t seq = atomic_fetch_add_explicit(&g_archive_seq, 1u, memory_order_relaxed) + 1u;
+    int tn = snprintf(tmpPath, sizeof(tmpPath), "%s/.%s-%ld-%llu-%u.tmp",
+                      dir, tmpPrefix, (long)getpid(), (unsigned long long)seq, (unsigned)arc4random());
+    if (tn <= 0 || (size_t)tn >= sizeof(tmpPath)) return;
+    NSURL *tmp = [NSURL fileURLWithFileSystemRepresentation:tmpPath isDirectory:NO relativeToURL:nil];
+    // Concurrent film processes may populate the same key; always unlink on failure.
+    // Pass a non-NULL NSError** because Metal's serializeToURL:error: can dereference it on failure.
+    NSError *archErr = nil;
+    bool saved = [archive serializeToURL:tmp error:&archErr];
+    if (saved) (void)chmod(tmpPath, 0600);
+    if (!saved || rename(tmpPath, dst) != 0) unlink(tmpPath);
+}
+
 static bool archive_try_load(id<MTLDevice> device,
                              NSArray<MTLComputePipelineDescriptor *> *descs,
                              NSURL *url, const char *dst,
-                             id<MTLComputePipelineState> __strong *out) {
+                             MTLPipelineOption pipe_opts,
+                             id<MTLComputePipelineState> __strong *out,
+                             MTLComputePipelineReflection *__strong *out_ref) {
     struct stat st;
     if (stat(dst, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return false;
     MTLBinaryArchiveDescriptor *ad = [MTLBinaryArchiveDescriptor new];
@@ -168,37 +190,66 @@ static bool archive_try_load(id<MTLDevice> device,
     if (!archive) return false;
     const NSUInteger count = descs.count;
     NSArray<id<MTLBinaryArchive>> *list = @[archive];
+    const MTLPipelineOption opts = MTLPipelineOptionFailOnBinaryArchiveMiss | pipe_opts;
     for (NSUInteger i = 0; i < count; ++i) {
         MTLComputePipelineDescriptor *p = descs[i];
         p.binaryArchives = list;
         ignored = nil;
+        MTLComputePipelineReflection *ref = nil;
         id<MTLComputePipelineState> hit = [device newComputePipelineStateWithDescriptor:p
-            options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&ignored];
-        if (!hit) {
+            options:opts reflection:out_ref ? &ref : nil error:&ignored];
+        if (!hit || (out_ref && !ref)) {
             for (NSUInteger j = 0; j <= i; ++j) {
                 descs[j].binaryArchives = @[];
                 out[j] = nil;
+                if (out_ref) out_ref[j] = nil;
             }
             return false;
         }
         out[i] = hit;
+        if (out_ref) out_ref[i] = ref;
     }
     return true;
 }
 
+bool bs_metal_archive_try_load(id<MTLDevice> device,
+                               NSArray<MTLComputePipelineDescriptor *> *descs,
+                               NSURL *url,
+                               MTLPipelineOption pipe_opts,
+                               id<MTLComputePipelineState> __strong *out,
+                               MTLComputePipelineReflection *__strong *out_ref) {
+    const NSUInteger count = descs ? descs.count : 0u;
+    if (out) {
+        for (NSUInteger i = 0; i < count; ++i) out[i] = nil;
+    }
+    if (out_ref) {
+        for (NSUInteger i = 0; i < count; ++i) out_ref[i] = nil;
+    }
+    const char *dst = (device && url && out && count > 0u) ? url.fileSystemRepresentation : NULL;
+    if (!dst) return false;
+    return archive_try_load(device, descs, url, dst, pipe_opts, out, out_ref);
+}
+
 static bool archive_compile_direct(id<MTLDevice> device,
                                    NSArray<MTLComputePipelineDescriptor *> *descs,
+                                   MTLPipelineOption pipe_opts,
                                    id<MTLComputePipelineState> __strong *out,
+                                   MTLComputePipelineReflection *__strong *out_ref,
                                    NSError **err) {
     const NSUInteger count = descs.count;
     for (NSUInteger i = 0; i < count; ++i) {
+        MTLComputePipelineReflection *ref = nil;
         id<MTLComputePipelineState> pso = [device newComputePipelineStateWithDescriptor:descs[i]
-            options:MTLPipelineOptionNone reflection:nil error:err];
+            options:pipe_opts reflection:out_ref ? &ref : nil error:err];
         if (!pso) {
-            for (NSUInteger j = 0; j < count; ++j) out[j] = nil;
+            for (NSUInteger j = 0; j < count; ++j) {
+                out[j] = nil;
+                if (out_ref) out_ref[j] = nil;
+            }
             return false;
         }
         out[i] = pso;
+        if (out_ref) out_ref[i] = ref;
     }
     return true;
 }
@@ -228,15 +279,20 @@ static void archive_lock_release(int fd) {
     close(fd);
 }
 
-bool bs_metal_archive_build(id<MTLDevice> device,
-                            NSArray<MTLComputePipelineDescriptor *> *descs,
-                            NSURL *url,
-                            const BsMetalArchiveOpts *opts,
-                            id<MTLComputePipelineState> __strong *out,
-                            NSError **err) {
+bool bs_metal_archive_build_reflected(id<MTLDevice> device,
+                                      NSArray<MTLComputePipelineDescriptor *> *descs,
+                                      NSURL *url,
+                                      const BsMetalArchiveOpts *opts,
+                                      MTLPipelineOption pipe_opts,
+                                      id<MTLComputePipelineState> __strong *out,
+                                      MTLComputePipelineReflection *__strong *out_ref,
+                                      NSError **err) {
     const NSUInteger count = descs ? descs.count : 0u;
     if (out) {
         for (NSUInteger i = 0; i < count; ++i) out[i] = nil;
+    }
+    if (out_ref) {
+        for (NSUInteger i = 0; i < count; ++i) out_ref[i] = nil;
     }
     if (!device || count == 0u || !out) return false;
     const char *logPrefix = (opts && opts->log_prefix) ? opts->log_prefix : "metal: pso";
@@ -248,13 +304,13 @@ bool bs_metal_archive_build(id<MTLDevice> device,
 
     const char *dst = url ? url.fileSystemRepresentation : NULL;
     if (!dst) {
-        bool ok = archive_compile_direct(device, descs, out, err);
+        bool ok = archive_compile_direct(device, descs, pipe_opts, out, out_ref, err);
         if (logInfo)
             fprintf(stderr, "%s hit=nocache lib_ms=%.1f pso_ms=%.1f\n",
                     logPrefix, libMs, archive_ms_since(tStart));
         return ok;
     }
-    if (archive_try_load(device, descs, url, dst, out)) {
+    if (archive_try_load(device, descs, url, dst, pipe_opts, out, out_ref)) {
         if (logInfo)
             fprintf(stderr, "%s hit=warm lib_ms=%.1f pso_ms=%.1f\n",
                     logPrefix, libMs, archive_ms_since(tStart));
@@ -264,7 +320,7 @@ bool bs_metal_archive_build(id<MTLDevice> device,
     const char *dir = parent.fileSystemRepresentation;
     const bool writable = dir && access(dir, W_OK | X_OK) == 0;
     if (!writable) {
-        bool ok = archive_compile_direct(device, descs, out, err);
+        bool ok = archive_compile_direct(device, descs, pipe_opts, out, out_ref, err);
         if (logInfo)
             fprintf(stderr, "%s hit=readonly lib_ms=%.1f pso_ms=%.1f\n",
                     logPrefix, libMs, archive_ms_since(tStart));
@@ -273,7 +329,7 @@ bool bs_metal_archive_build(id<MTLDevice> device,
     const uint64_t tLock = logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
     int lockFd = archive_lock_acquire(dir, lockName);
     const double lockMs = logInfo ? archive_ms_since(tLock) : 0.0;
-    if (lockFd >= 0 && archive_try_load(device, descs, url, dst, out)) {
+    if (lockFd >= 0 && archive_try_load(device, descs, url, dst, pipe_opts, out, out_ref)) {
         archive_lock_release(lockFd);
         if (logInfo)
             fprintf(stderr, "%s hit=waited lib_ms=%.1f lock_ms=%.1f pso_ms=%.1f\n",
@@ -282,8 +338,6 @@ bool bs_metal_archive_build(id<MTLDevice> device,
     }
     // Rebuild into a fresh empty archive on miss or corrupt/stale file so we
     // never keep broken entries when atomically replacing the cached path.
-    // Pass a non-NULL NSError** because Metal's serializeToURL:error: can
-    // dereference error on write failure.
     const uint64_t tAdd = logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
     MTLBinaryArchiveDescriptor *ad = [MTLBinaryArchiveDescriptor new];
     NSError *archErr = nil;
@@ -296,28 +350,27 @@ bool bs_metal_archive_build(id<MTLDevice> device,
     }
     const double addMs = logInfo ? archive_ms_since(tAdd) : 0.0;
     if (added) {
-        char tmpPath[PATH_MAX];
-        uint64_t seq = atomic_fetch_add_explicit(&g_archive_seq, 1u, memory_order_relaxed) + 1u;
-        int tn = snprintf(tmpPath, sizeof(tmpPath), "%s/.%s-%ld-%llu-%u.tmp",
-                          dir, tmpPrefix, (long)getpid(), (unsigned long long)seq, (unsigned)arc4random());
-        if (tn > 0 && (size_t)tn < sizeof(tmpPath)) {
-            NSURL *tmp = [NSURL fileURLWithFileSystemRepresentation:tmpPath isDirectory:NO relativeToURL:nil];
-            // Concurrent film processes may populate the same key; always unlink on failure.
-            archErr = nil;
-            bool saved = [archive serializeToURL:tmp error:&archErr];
-            if (saved) (void)chmod(tmpPath, 0600);
-            if (!saved || rename(tmpPath, dst) != 0) unlink(tmpPath);
-        }
+        archive_save_atomic(archive, dir, tmpPrefix, dst);
         NSArray<id<MTLBinaryArchive>> *list = @[archive];
         for (NSUInteger i = 0; i < count; ++i) descs[i].binaryArchives = list;
     }
     archive_lock_release(lockFd);
     const uint64_t tPso = logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
-    bool ok = archive_compile_direct(device, descs, out, err);
+    bool ok = archive_compile_direct(device, descs, pipe_opts, out, out_ref, err);
     if (logInfo)
         fprintf(stderr, "%s hit=miss add=%d lib_ms=%.1f lock_ms=%.1f add_ms=%.1f pso_ms=%.1f\n",
                 logPrefix, added ? 1 : 0, libMs, lockMs, addMs, archive_ms_since(tPso));
     return ok;
+}
+
+bool bs_metal_archive_build(id<MTLDevice> device,
+                            NSArray<MTLComputePipelineDescriptor *> *descs,
+                            NSURL *url,
+                            const BsMetalArchiveOpts *opts,
+                            id<MTLComputePipelineState> __strong *out,
+                            NSError **err) {
+    return bs_metal_archive_build_reflected(device, descs, url, opts,
+                                            MTLPipelineOptionNone, out, NULL, err);
 }
 
 id<MTLLibrary> bs_metal_archive_open_library(id<MTLDevice> device, NSURL *url, double *out_lib_ms) {
@@ -357,7 +410,9 @@ bool bs_metal_archive_try_load_pipelines(id<MTLDevice> device,
     }
     const bool logInfo = getenv("BLOODSHOT_GPU_INFO") != NULL;
     const uint64_t tPso = logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0u;
-    if (!archive_try_load(device, descs, url, url.fileSystemRepresentation, out)) return false;
+    if (!archive_try_load(device, descs, url, url.fileSystemRepresentation,
+                          MTLPipelineOptionNone, out, NULL))
+        return false;
     if (logInfo)
         fprintf(stderr, "metal: pso kind=%s n=%zu hit=warm lib_ms=%.1f pso_ms=%.1f\n",
                 kind, count, lib_ms, archive_ms_since(tPso));
@@ -391,7 +446,7 @@ bool bs_metal_archive_library_pipelines(id<MTLLibrary> lib,
         [descs addObject:p];
     }
     NSURL *url = bs_metal_archive_url(kind, digest, names, count);
-    uint32_t stripe = (uint32_t)((digest.hi ^ (digest.hi >> 32) ^ digest.lo ^ (digest.lo >> 32)) & 15u);
+    uint32_t stripe = archive_stripe(digest);
     char lock_name[48];
     char log_prefix[128];
     snprintf(lock_name, sizeof(lock_name), ".compute-compile-%x.lock", stripe);
@@ -412,6 +467,181 @@ bool bs_metal_archive_library_pipelines(id<MTLLibrary> lib,
         return false;
     }
     return true;
+}
+
+static NSURL *render_archive_url(const char *kind, BsMetalDigest digest,
+                                 NSString *vs_name, NSString *fs_name,
+                                 MTLRenderPipelineDescriptor *desc) {
+    if (digest.hi == 0 && digest.lo == 0) return nil;
+    char dir[PATH_MAX], path[PATH_MAX];
+    if (!bs_cache_dir(dir, sizeof(dir))) return nil;
+    MTLRenderPipelineColorAttachmentDescriptor *c0 = desc.colorAttachments[0];
+    const uint64_t state[15] = {
+        1u, digest.hi, digest.lo,
+        (uint64_t)c0.pixelFormat,
+        c0.blendingEnabled ? 1u : 0u,
+        (uint64_t)c0.rgbBlendOperation,
+        (uint64_t)c0.alphaBlendOperation,
+        (uint64_t)c0.sourceRGBBlendFactor,
+        (uint64_t)c0.destinationRGBBlendFactor,
+        (uint64_t)c0.sourceAlphaBlendFactor,
+        (uint64_t)c0.destinationAlphaBlendFactor,
+        (uint64_t)c0.writeMask,
+        (uint64_t)desc.depthAttachmentPixelFormat,
+        (uint64_t)desc.stencilAttachmentPixelFormat,
+        (uint64_t)desc.rasterSampleCount,
+    };
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    static const char tag[] = "bs-render-archive-v1";
+    sha256_update_bytes(&ctx, tag, sizeof(tag));
+    CC_SHA256_Update(&ctx, state, (CC_LONG)sizeof(state));
+    sha256_update_cstr(&ctx, vs_name.UTF8String);
+    sha256_update_cstr(&ctx, fs_name.UTF8String);
+    BsMetalDigest key = sha256_finish_128(&ctx);
+    int n = snprintf(path, sizeof(path), "%s/render-%s-%016llx%016llx.metallib",
+                     dir, kind, (unsigned long long)key.hi, (unsigned long long)key.lo);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return nil;
+    return [NSURL fileURLWithFileSystemRepresentation:path isDirectory:NO relativeToURL:nil];
+}
+
+static id<MTLRenderPipelineState> render_try_load(id<MTLDevice> device,
+                                                  MTLRenderPipelineDescriptor *desc,
+                                                  NSURL *url, const char *dst) {
+    struct stat st;
+    if (stat(dst, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return nil;
+    MTLBinaryArchiveDescriptor *ad = [MTLBinaryArchiveDescriptor new];
+    ad.url = url;
+    NSError *ignored = nil;
+    id<MTLBinaryArchive> archive = [device newBinaryArchiveWithDescriptor:ad error:&ignored];
+    if (!archive) return nil;
+    desc.binaryArchives = @[archive];
+    ignored = nil;
+    id<MTLRenderPipelineState> hit = [device newRenderPipelineStateWithDescriptor:desc
+        options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&ignored];
+    if (!hit) desc.binaryArchives = @[];
+    return hit;
+}
+
+id<MTLRenderPipelineState> bs_metal_compile_render_pipeline(
+    id<MTLDevice> device,
+    NSString *source,
+    MTLCompileOptions *options,
+    const char *kind,
+    NSString *vs_name,
+    NSString *fs_name,
+    MTLRenderPipelineDescriptor *desc,
+    char *err_buf, size_t err_cap) {
+    if (!device) {
+        bs_err_set(err_buf, err_cap, "MTLCreateSystemDefaultDevice returned nil");
+        return nil;
+    }
+    if (!source || !kind || !kind[0] || !vs_name || !fs_name || !desc) {
+        bs_err_set(err_buf, err_cap, "invalid Metal render pipeline arguments");
+        return nil;
+    }
+    const bool logInfo = getenv("BLOODSHOT_GPU_INFO") != NULL;
+    const bool use_cache = !bs_cache_disabled();
+    BsMetalDigest digest = {0, 0};
+    NSURL *url = nil;
+    if (use_cache) {
+        digest = options ? bs_metal_library_digest(device, options, source)
+                         : bs_metal_cached_digest(device, source);
+        url = render_archive_url(kind, digest, vs_name, fs_name, desc);
+        if (url) {
+            double lib_ms = 0.0;
+            id<MTLLibrary> wlib = bs_metal_archive_open_library(device, url, &lib_ms);
+            id<MTLFunction> vs = wlib ? [wlib newFunctionWithName:vs_name] : nil;
+            id<MTLFunction> fs = wlib ? [wlib newFunctionWithName:fs_name] : nil;
+            if (vs && fs && vs.functionType == MTLFunctionTypeVertex &&
+                fs.functionType == MTLFunctionTypeFragment) {
+                desc.vertexFunction = vs;
+                desc.fragmentFunction = fs;
+                const uint64_t tPso = logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0u;
+                id<MTLRenderPipelineState> hit = render_try_load(device, desc, url, url.fileSystemRepresentation);
+                if (hit) {
+                    if (logInfo)
+                        fprintf(stderr, "metal: rpso kind=%s hit=warm lib_ms=%.1f pso_ms=%.1f\n",
+                                kind, lib_ms, archive_ms_since(tPso));
+                    return hit;
+                }
+            }
+            desc.vertexFunction = nil;
+            desc.fragmentFunction = nil;
+        }
+    }
+    NSError *err = nil;
+    double lib_ms = 0.0;
+    id<MTLLibrary> lib = nil;
+    if (!options) {
+        lib = bs_metal_cached_library(device, source, use_cache ? &digest : NULL, &lib_ms, &err);
+    } else {
+        const uint64_t t0 = logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0u;
+        lib = [device newLibraryWithSource:source options:options error:&err];
+        if (logInfo && lib) lib_ms = archive_ms_since(t0);
+    }
+    char what[160];
+    if (!lib) {
+        snprintf(what, sizeof(what), "failed compiling the %s Metal library", kind);
+        bs_err_set_ns(err_buf, err_cap, what, err);
+        return nil;
+    }
+    id<MTLFunction> vs = [lib newFunctionWithName:vs_name];
+    id<MTLFunction> fs = [lib newFunctionWithName:fs_name];
+    if (!vs || !fs || vs.functionType != MTLFunctionTypeVertex ||
+        fs.functionType != MTLFunctionTypeFragment) {
+        snprintf(what, sizeof(what), "missing %s vertex or fragment function", kind);
+        bs_err_set(err_buf, err_cap, what);
+        return nil;
+    }
+    desc.vertexFunction = vs;
+    desc.fragmentFunction = fs;
+    const uint64_t tStart = logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0u;
+    const char *dst = url ? url.fileSystemRepresentation : NULL;
+    const char *dir = url ? url.URLByDeletingLastPathComponent.fileSystemRepresentation : NULL;
+    const bool writable = dst && dir && access(dir, W_OK | X_OK) == 0;
+    id<MTLRenderPipelineState> pso = nil;
+    if (!dst || !writable) {
+        pso = [device newRenderPipelineStateWithDescriptor:desc error:&err];
+        if (logInfo)
+            fprintf(stderr, "metal: rpso kind=%s hit=%s lib_ms=%.1f pso_ms=%.1f\n",
+                    kind, dst ? "readonly" : "nocache", lib_ms, archive_ms_since(tStart));
+    } else {
+        char lock_name[48];
+        snprintf(lock_name, sizeof(lock_name), ".compute-compile-%x.lock", archive_stripe(digest));
+        const uint64_t tLock = logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0u;
+        int lockFd = archive_lock_acquire(dir, lock_name);
+        const double lockMs = logInfo ? archive_ms_since(tLock) : 0.0;
+        if (lockFd >= 0) pso = render_try_load(device, desc, url, dst);
+        if (pso) {
+            archive_lock_release(lockFd);
+            if (logInfo)
+                fprintf(stderr, "metal: rpso kind=%s hit=waited lib_ms=%.1f lock_ms=%.1f pso_ms=%.1f\n",
+                        kind, lib_ms, lockMs, archive_ms_since(tStart) - lockMs);
+            return pso;
+        }
+        const uint64_t tAdd = logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0u;
+        NSError *archErr = nil;
+        id<MTLBinaryArchive> archive = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new]
+                                                                        error:&archErr];
+        bool added = archive && [archive addRenderPipelineFunctionsWithDescriptor:desc error:&archErr];
+        const double addMs = logInfo ? archive_ms_since(tAdd) : 0.0;
+        if (added) {
+            archive_save_atomic(archive, dir, "render", dst);
+            desc.binaryArchives = @[archive];
+        }
+        archive_lock_release(lockFd);
+        const uint64_t tPso = logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0u;
+        pso = [device newRenderPipelineStateWithDescriptor:desc error:&err];
+        if (logInfo)
+            fprintf(stderr, "metal: rpso kind=%s hit=miss add=%d lib_ms=%.1f lock_ms=%.1f add_ms=%.1f pso_ms=%.1f\n",
+                    kind, added ? 1 : 0, lib_ms, lockMs, addMs, archive_ms_since(tPso));
+    }
+    if (!pso) {
+        snprintf(what, sizeof(what), "failed creating the %s Metal render pipeline", kind);
+        bs_err_set_ns(err_buf, err_cap, what, err);
+    }
+    return pso;
 }
 
 #pragma GCC visibility pop

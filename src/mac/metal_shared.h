@@ -61,6 +61,13 @@ BsMetalDigest bs_metal_library_digest(id<MTLDevice> device,
 NSURL *bs_metal_archive_url(const char *kind, BsMetalDigest digest,
                             NSString *const *names, size_t count);
 
+// Cached SHA-256 digest and default-options MTLLibrary from the shared 64-entry in-process LRU.
+// `bs_metal_cached_digest` never invokes newLibraryWithSource:.
+BsMetalDigest bs_metal_cached_digest(id<MTLDevice> dev, NSString *source);
+id<MTLLibrary> bs_metal_cached_library(id<MTLDevice> dev, NSString *source,
+                                       BsMetalDigest *out_digest, double *out_lib_ms,
+                                       NSError **out_err);
+
 // Builds `descs.count` compute pipelines into `out`, backed by one optional MTLBinaryArchive at
 // `url` (nil = uncached). Uses cross-process flock, atomic 0600 temp+rename, and fails open on
 // unwritable cache directories or corrupt/stale archives. Clears `out` on failure.
@@ -70,6 +77,26 @@ bool bs_metal_archive_build(id<MTLDevice> device,
                             const BsMetalArchiveOpts *opts,
                             id<MTLComputePipelineState> __strong *out,
                             NSError **err);
+
+// Like bs_metal_archive_build, forwarding `pipe_opts` (e.g. MTLPipelineOptionBindingInfo) and
+// optionally capturing per-pipeline reflection into `out_ref` (may be NULL).
+bool bs_metal_archive_build_reflected(id<MTLDevice> device,
+                                      NSArray<MTLComputePipelineDescriptor *> *descs,
+                                      NSURL *url,
+                                      const BsMetalArchiveOpts *opts,
+                                      MTLPipelineOption pipe_opts,
+                                      id<MTLComputePipelineState> __strong *out,
+                                      MTLComputePipelineReflection *__strong *out_ref,
+                                      NSError **err);
+
+// Loads `descs` from an existing binary archive at `url` with FailOnBinaryArchiveMiss | pipe_opts.
+// When `out_ref` is non-NULL, requires a non-nil reflection for every entry. Clears outputs on miss.
+bool bs_metal_archive_try_load(id<MTLDevice> device,
+                               NSArray<MTLComputePipelineDescriptor *> *descs,
+                               NSURL *url,
+                               MTLPipelineOption pipe_opts,
+                               id<MTLComputePipelineState> __strong *out,
+                               MTLComputePipelineReflection *__strong *out_ref);
 
 // Opens the embedded AIR MTLLibrary directly from an existing MTLBinaryArchive file via
 // newLibraryWithURL:, avoiding newLibraryWithSource: on warm starts. Returns nil when absent,
@@ -105,6 +132,38 @@ bool bs_metal_compile_pipelines(NSString *source,
                                 size_t count,
                                 id<MTLComputePipelineState> __strong *out,
                                 char *err_buf, size_t err_cap);
+
+typedef enum {
+    BsMetalCompileOk = 0,
+    BsMetalCompileNoDevice,
+    BsMetalCompileBadSource,
+    BsMetalCompileNoEntry,
+    BsMetalCompileBadPipeline,
+} BsMetalCompileStatus;
+
+// Compiles one compute kernel with reflection options, backed by `compute-<kind>-*.metallib` and
+// skipping newLibraryWithSource: on warm hits. Returns a status so callers keep exact diagnostics.
+BsMetalCompileStatus bs_metal_compile_pipeline_reflected(
+    NSString *source,
+    const char *kind,
+    NSString *fn_name,
+    MTLPipelineOption pipe_opts,
+    id<MTLComputePipelineState> __strong *out_pso,
+    MTLComputePipelineReflection *__strong *out_ref,
+    NSError **out_err);
+
+// Compiles a render pipeline whose attachment/blend state is already filled in `desc` (this call
+// populates `vertexFunction` and `fragmentFunction`), backed by `render-<kind>-*.metallib` and
+// skipping newLibraryWithSource: on warm hits. When `options` is nil, cold misses share the LRU.
+id<MTLRenderPipelineState> bs_metal_compile_render_pipeline(
+    id<MTLDevice> device,
+    NSString *source,
+    MTLCompileOptions *options,
+    const char *kind,
+    NSString *vs_name,
+    NSString *fs_name,
+    MTLRenderPipelineDescriptor *desc,
+    char *err_buf, size_t err_cap);
 
 // A compute or blit encoder on `cb`, or nil with "failed creating the `what` ... encoder" in
 // `err_buf`. Metal hands back nil for a command buffer it cannot encode into, and messaging nil

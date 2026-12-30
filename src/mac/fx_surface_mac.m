@@ -213,20 +213,14 @@ static id<MTLBuffer> surface_indices(unsigned cols) {
 static id<MTLRenderPipelineState> surface_pipeline(bool cloth, bool folded, char *err, size_t cap) {
     static id<MTLRenderPipelineState> pipelines[2][2];
     if (pipelines[folded][cloth]) return pipelines[folded][cloth];
-    NSError *error = nil;
-    id<MTLDevice> device = bs_metal_device();
-    id<MTLLibrary> lib = [device newLibraryWithSource:bs_msl_fx_surface() options:nil error:&error];
-    if (!lib) {
-        bs_err_set_ns(err, cap, "compiling surface shaders", error);
-        return nil;
-    }
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-    d.vertexFunction = [lib newFunctionWithName:folded ? @"folded_vertex" : @"surface_vertex"];
-    d.fragmentFunction = [lib newFunctionWithName:cloth ? @"cloth_fragment" : @"surface_fragment"];
     d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
     if (folded) d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-    pipelines[folded][cloth] = [device newRenderPipelineStateWithDescriptor:d error:&error];
-    if (!pipelines[folded][cloth]) bs_err_set_ns(err, cap, "creating surface pipeline", error);
+    pipelines[folded][cloth] = bs_metal_compile_render_pipeline(
+        bs_metal_device(), bs_msl_fx_surface(), nil, "surface",
+        folded ? @"folded_vertex" : @"surface_vertex",
+        cloth ? @"cloth_fragment" : @"surface_fragment",
+        d, err, cap);
     return pipelines[folded][cloth];
 }
 

@@ -43,20 +43,8 @@ static id<MTLRenderPipelineState> raster_pipeline(id<MTLDevice> device, bool qua
         opts.fastMathEnabled = NO;
 #pragma clang diagnostic pop
     }
-    NSError *error = nil;
-    NSString *source = [NSString stringWithUTF8String:ui_shaders_msl];
-    id<MTLLibrary> lib = [device newLibraryWithSource:source options:opts error:&error];
-    if (!lib) {
-        bs_err_set_ns(err, cap, "failed compiling UI raster shaders", error);
-        return nil;
-    }
+    NSString *source = bs_embed_msl(ui_shaders_msl, sizeof(ui_shaders_msl) - 1u);
     MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
-    desc.vertexFunction = [lib newFunctionWithName:quad ? @"quad_vs" : @"tri_vs"];
-    desc.fragmentFunction = [lib newFunctionWithName:quad ? @"quad_fs" : @"tri_fs"];
-    if (!desc.vertexFunction || !desc.fragmentFunction) {
-        bs_err_set(err, cap, "missing UI raster shader entry points");
-        return nil;
-    }
     MTLRenderPipelineColorAttachmentDescriptor *a = desc.colorAttachments[0];
     a.pixelFormat = bs_canvas_format(BS_CANVAS_RASTER);
     a.blendingEnabled = YES;
@@ -65,9 +53,10 @@ static id<MTLRenderPipelineState> raster_pipeline(id<MTLDevice> device, bool qua
     // quad_fs returns a separate coverage mask in its second output.
     a.destinationRGBBlendFactor = a.destinationAlphaBlendFactor =
         quad ? MTLBlendFactorOneMinusSource1Alpha : MTLBlendFactorOneMinusSourceAlpha;
-    id<MTLRenderPipelineState> pso = [device newRenderPipelineStateWithDescriptor:desc error:&error];
-    if (!pso) bs_err_set_ns(err, cap, "failed creating UI raster pipeline", error);
-    return pso;
+    return bs_metal_compile_render_pipeline(
+        device, source, opts, "ui-raster",
+        quad ? @"quad_vs" : @"tri_vs", quad ? @"quad_fs" : @"tri_fs",
+        desc, err, cap);
 }
 
 // Bind both stages afresh, including when an inline quad draw precedes a buffer

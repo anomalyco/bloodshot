@@ -110,7 +110,7 @@ static void bs_lib_init_slot_locked(int slot, id<MTLDevice> dev, NSString *sourc
     g_lib_has_digest[slot] = false;
 }
 
-static BsMetalDigest bs_metal_get_digest(id<MTLDevice> dev, NSString *source) {
+BsMetalDigest bs_metal_cached_digest(id<MTLDevice> dev, NSString *source) {
     const NSUInteger len = source.length;
     int victim = 0;
     NSUInteger h = 0u;
@@ -130,9 +130,9 @@ static BsMetalDigest bs_metal_get_digest(id<MTLDevice> dev, NSString *source) {
     return d;
 }
 
-static id<MTLLibrary> bs_metal_get_library(id<MTLDevice> dev, NSString *source,
-                                           BsMetalDigest *out_digest, double *out_lib_ms,
-                                           NSError **out_err) {
+id<MTLLibrary> bs_metal_cached_library(id<MTLDevice> dev, NSString *source,
+                                       BsMetalDigest *out_digest, double *out_lib_ms,
+                                       NSError **out_err) {
     const NSUInteger len = source.length;
     int victim = 0;
     NSUInteger h = 0u;
@@ -200,13 +200,13 @@ bool bs_metal_compile_pipelines(NSString *source,
     const bool use_cache = !bs_cache_disabled();
     BsMetalDigest digest = {0, 0};
     if (use_cache) {
-        digest = bs_metal_get_digest(dev, source);
+        digest = bs_metal_cached_digest(dev, source);
         if (bs_metal_archive_try_load_pipelines(dev, digest, kind, names, count, out))
             return true;
     }
     NSError *err = nil;
     double lib_ms = 0.0;
-    id<MTLLibrary> lib = bs_metal_get_library(dev, source, use_cache ? &digest : NULL, &lib_ms, &err);
+    id<MTLLibrary> lib = bs_metal_cached_library(dev, source, use_cache ? &digest : NULL, &lib_ms, &err);
     if (!lib) {
         char what[160];
         if (count == 1u && names[0] && strcmp(kind, "single") == 0)
@@ -217,6 +217,67 @@ bool bs_metal_compile_pipelines(NSString *source,
         return false;
     }
     return bs_metal_archive_library_pipelines(lib, digest, kind, names, count, lib_ms, out, err_buf, err_cap);
+}
+
+BsMetalCompileStatus bs_metal_compile_pipeline_reflected(
+    NSString *source,
+    const char *kind,
+    NSString *fn_name,
+    MTLPipelineOption pipe_opts,
+    id<MTLComputePipelineState> __strong *out_pso,
+    MTLComputePipelineReflection *__strong *out_ref,
+    NSError **out_err) {
+    if (out_pso) *out_pso = nil;
+    if (out_ref) *out_ref = nil;
+    if (out_err) *out_err = nil;
+    id<MTLDevice> dev = bs_metal_device();
+    if (!dev) return BsMetalCompileNoDevice;
+    if (!source || !kind || !kind[0] || !out_pso) return BsMetalCompileBadSource;
+    if (!fn_name || fn_name.length == 0u) return BsMetalCompileNoEntry;
+    const bool logInfo = getenv("BLOODSHOT_GPU_INFO") != NULL;
+    const bool use_cache = !bs_cache_disabled();
+    BsMetalDigest digest = {0, 0};
+    NSURL *url = nil;
+    if (use_cache) {
+        digest = bs_metal_cached_digest(dev, source);
+        url = bs_metal_archive_url(kind, digest, &fn_name, 1u);
+        if (url) {
+            double lib_ms = 0.0;
+            id<MTLLibrary> wlib = bs_metal_archive_open_library(dev, url, &lib_ms);
+            id<MTLFunction> wfn = wlib ? [wlib newFunctionWithName:fn_name] : nil;
+            if (wfn && wfn.functionType == MTLFunctionTypeKernel) {
+                MTLComputePipelineDescriptor *p = [MTLComputePipelineDescriptor new];
+                p.computeFunction = wfn;
+                const uint64_t tPso = logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0u;
+                if (bs_metal_archive_try_load(dev, @[p], url, pipe_opts, out_pso, out_ref)) {
+                    if (logInfo)
+                        fprintf(stderr, "metal: pso kind=%s n=1 hit=warm lib_ms=%.1f pso_ms=%.1f\n",
+                                kind, lib_ms,
+                                (double)(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - tPso) * 1.0e-6);
+                    return BsMetalCompileOk;
+                }
+            }
+        }
+    }
+    double lib_ms = 0.0;
+    id<MTLLibrary> lib = bs_metal_cached_library(dev, source, use_cache ? &digest : NULL, &lib_ms, out_err);
+    if (!lib) return BsMetalCompileBadSource;
+    id<MTLFunction> fn = [lib newFunctionWithName:fn_name];
+    if (!fn || fn.functionType != MTLFunctionTypeKernel) return BsMetalCompileNoEntry;
+    MTLComputePipelineDescriptor *p = [MTLComputePipelineDescriptor new];
+    p.computeFunction = fn;
+    const uint32_t stripe = (uint32_t)((digest.hi ^ (digest.hi >> 32) ^ digest.lo ^ (digest.lo >> 32)) & 15u);
+    char lock_name[48], log_prefix[128];
+    snprintf(lock_name, sizeof(lock_name), ".compute-compile-%x.lock", stripe);
+    snprintf(log_prefix, sizeof(log_prefix), "metal: pso kind=%s n=1", kind);
+    BsMetalArchiveOpts opts = {
+        .log_prefix = log_prefix,
+        .lock_name = lock_name,
+        .tmp_prefix = "compute",
+        .lib_ms = lib_ms,
+    };
+    return bs_metal_archive_build_reflected(dev, @[p], url, &opts, pipe_opts, out_pso, out_ref, out_err)
+        ? BsMetalCompileOk : BsMetalCompileBadPipeline;
 }
 
 // Encoder requests left to fail on purpose on this thread (`bloodshot_gpu_fail_next_encoders`):

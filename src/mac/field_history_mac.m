@@ -76,17 +76,14 @@ void bs_field_bind(id<MTLComputeCommandEncoder> ce, const BsFieldPlanes *s) {
     if (s->index) [ce setBuffer:s->index offset:0 atIndex:6];
 }
 
-static bool record(BsFieldPlanes *s, BsHistory h, id<MTLLibrary> lib, bool detail,
+static bool record(BsFieldPlanes *s, BsHistory h, const BsFieldKernel *fk, bool detail,
                    char *err_buf, size_t err_cap) {
     id<MTLDevice> dev = bs_metal_device();
     NSString *name = detail ? @"field_detail" : @"field_step";
-    id<MTLFunction> fn = [lib newFunctionWithName:name];
-    NSError *err = nil;
-    MTLComputePipelineReflection *bindings = nil;
-    id<MTLComputePipelineState> pipe = fn ? [dev newComputePipelineStateWithFunction:fn
-        options:MTLPipelineOptionBindingInfo reflection:&bindings error:&err] : nil;
+    id<MTLComputePipelineState> pipe = fk->pipe;
+    MTLComputePipelineReflection *bindings = fk->bindings;
     if (!pipe) {
-        bs_err_set_ns(err_buf,err_cap,name.UTF8String,err);
+        bs_err_set_ns(err_buf,err_cap,name.UTF8String,nil);
         return false;
     }
     if (!bs_field_inputs(bindings,BsFieldModel,s,false,err_buf,err_cap)) return false;
@@ -143,18 +140,11 @@ static bool record(BsFieldPlanes *s, BsHistory h, id<MTLLibrary> lib, bool detai
 
 // Optional acceleration data for random-access views. A model can derive
 // two words per input word from the finished planes, once per shared bake.
-static bool make_index(BsFieldPlanes *s, id<MTLLibrary> lib, char *err_buf, size_t err_cap) {
-    if (![lib.functionNames containsObject:@"field_index"]) return true;
+static bool make_index(BsFieldPlanes *s, const BsFieldKernel *fk, char *err_buf, size_t err_cap) {
+    if (!fk->pipe) return true;
     id<MTLDevice> dev = bs_metal_device();
-    id<MTLFunction> fn = [lib newFunctionWithName:@"field_index"];
-    NSError *err = nil;
-    MTLComputePipelineReflection *bindings = nil;
-    id<MTLComputePipelineState> pipe = fn ? [dev newComputePipelineStateWithFunction:fn
-        options:MTLPipelineOptionBindingInfo reflection:&bindings error:&err] : nil;
-    if (!pipe) {
-        bs_err_set_ns(err_buf,err_cap,"field_index",err);
-        return false;
-    }
+    id<MTLComputePipelineState> pipe = fk->pipe;
+    MTLComputePipelineReflection *bindings = fk->bindings;
     if (!bs_field_inputs(bindings,BsFieldIndex,s,false,err_buf,err_cap)) return false;
     id<MTLBuffer> table = [dev newBufferWithLength:2*s->data.length options:MTLResourceStorageModePrivate];
     if (!table) {
@@ -174,11 +164,11 @@ static bool make_index(BsFieldPlanes *s, id<MTLLibrary> lib, char *err_buf, size
     return true;
 }
 
-bool bs_field_record(BsFieldPlanes *s, BsFieldLayout clocks, id<MTLLibrary> lib,
+bool bs_field_record(BsFieldPlanes *s, BsFieldLayout clocks, const BsFieldKernels *kernels,
                      char *err_buf, size_t err_cap) {
-    if (clocks.primary.count && !record(s,clocks.primary,lib,false,err_buf,err_cap)) return false;
-    if (clocks.detail.count && !record(s,clocks.detail,lib,true,err_buf,err_cap)) return false;
-    return make_index(s,lib,err_buf,err_cap);
+    if (clocks.primary.count && !record(s,clocks.primary,&kernels->k[BsFkStep],false,err_buf,err_cap)) return false;
+    if (clocks.detail.count && !record(s,clocks.detail,&kernels->k[BsFkDetail],true,err_buf,err_cap)) return false;
+    return make_index(s,&kernels->k[BsFkIndex],err_buf,err_cap);
 }
 
 #pragma GCC visibility pop

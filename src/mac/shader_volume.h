@@ -22,22 +22,28 @@ static id<MTLTexture> volume_grid(id<MTLDevice> device, MTLPixelFormat format) {
     return [device newTextureWithDescriptor:desc];
 }
 
-static bool volume_create(BsVolume *v, id<MTLLibrary> lib, NSString *entry, char *err, size_t cap) {
-    id<MTLFunction> density = [lib newFunctionWithName:[entry stringByAppendingString:@"_density"]];
-    id<MTLFunction> light = [lib newFunctionWithName:[entry stringByAppendingString:@"_light"]];
-    if (!density || !light) {
-        bs_err_set(err, cap, "volume: missing _density or _light kernel");
+static bool volume_create(BsVolume *v, id<MTLDevice> device, NSString *source,
+                          NSString *entry, char *err, size_t cap) {
+    NSString *const names[2] = {
+        [entry stringByAppendingString:@"_density"],
+        [entry stringByAppendingString:@"_light"],
+    };
+    id<MTLComputePipelineState> pipes[2] = {nil, nil};
+    char detail[BS_ERR_CAP] = {0};
+    if (!bs_metal_compile_pipelines(source, "custom-volume", names, 2u, pipes, detail, sizeof(detail))) {
+        if (strstr(detail, "missing Metal entry point")) {
+            bs_err_set(err, cap, "volume: missing _density or _light kernel");
+        } else {
+            char msg[BS_ERR_CAP];
+            snprintf(msg, sizeof(msg), "volume: cannot compile prepass: %s", detail);
+            bs_err_set(err, cap, msg);
+        }
         return false;
     }
-    NSError *failure = nil;
-    v->density = [lib.device newComputePipelineStateWithFunction:density error:&failure];
-    if (v->density) v->light = [lib.device newComputePipelineStateWithFunction:light error:&failure];
-    if (!v->light) {
-        bs_err_set_ns(err, cap, "volume: cannot compile prepass", failure);
-        return false;
-    }
-    v->field = volume_grid(lib.device, MTLPixelFormatRG16Float);
-    v->illumination = volume_grid(lib.device, MTLPixelFormatRGBA16Float);
+    v->density = pipes[0];
+    v->light = pipes[1];
+    v->field = volume_grid(device, MTLPixelFormatRG16Float);
+    v->illumination = volume_grid(device, MTLPixelFormatRGBA16Float);
     if (!v->field || !v->illumination) {
         bs_err_set(err, cap, "volume: cannot allocate field textures");
         return false;

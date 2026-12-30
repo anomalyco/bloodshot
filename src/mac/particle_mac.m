@@ -30,30 +30,18 @@ static NSString *bs_msl_particle(void) {
 
 // Only the canvas calls these functions, under g_cv_mu. A CPU-only scene never compiles
 // a procedural vertex program. All paths share the same geometry and fragment.
-static id<MTLLibrary> particle_library(uint32_t gpu, char *err, size_t cap) {
-    static id<MTLLibrary> libraries[3];
-    if (libraries[gpu]) return libraries[gpu];
-    NSError *error = nil;
+static NSString *particle_source(uint32_t gpu) {
+    static NSString *sources[3];
+    if (sources[gpu]) return sources[gpu];
     NSString *src = gpu ? [bs_msl_particle() stringByAppendingString:kParticleEvalMsl] : bs_msl_particle();
     if (gpu == 2) src = [src stringByAppendingString:kParticleForceMsl];
-    libraries[gpu] = [bs_metal_device() newLibraryWithSource:src options:nil error:&error];
-    if (!libraries[gpu]) bs_err_set_ns(err, cap, "compiling particle Metal shaders", error);
-    return libraries[gpu];
+    sources[gpu] = src;
+    return src;
 }
 
 static id<MTLComputePipelineState> particle_forced_compute(char *err, size_t cap) {
     static id<MTLComputePipelineState> cso;
-    if (cso) return cso;
-    id<MTLLibrary> lib = particle_library(2u, err, cap);
-    if (!lib) return nil;
-    id<MTLFunction> fn = [lib newFunctionWithName:@"particle_forced_eval"];
-    if (!fn) {
-        bs_err_set(err, cap, "missing particle_forced_eval compute function");
-        return nil;
-    }
-    NSError *error = nil;
-    cso = [bs_metal_device() newComputePipelineStateWithFunction:fn error:&error];
-    if (!cso) bs_err_set_ns(err, cap, "creating particle compute pipeline", error);
+    if (!cso) cso = bs_metal_compile_pipeline(particle_source(2u), @"particle_forced_eval", err, cap);
     return cso;
 }
 
@@ -61,26 +49,17 @@ static id<MTLRenderPipelineState> particle_pipeline(uint32_t additive, uint32_t 
     static id<MTLRenderPipelineState> pipelines[6];
     const uint32_t index = gpu * 2u + additive;
     if (pipelines[index]) return pipelines[index];
-    id<MTLLibrary> lib = particle_library(gpu, err, cap);
-    if (!lib) return nil;
-    id<MTLDevice> device = bs_metal_device();
-    NSError *error = nil;
     MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
     NSString *vertex = gpu == 2 ? @"particle_forced" : gpu ? @"particle_generated" : @"particle_quad";
-    desc.vertexFunction = [lib newFunctionWithName:vertex];
-    desc.fragmentFunction = [lib newFunctionWithName:@"particle_ink"];
-    if (!desc.vertexFunction || !desc.fragmentFunction) {
-        bs_err_set(err, cap, "missing particle vertex or fragment function");
-        return nil;
-    }
     MTLRenderPipelineColorAttachmentDescriptor *color = desc.colorAttachments[0];
     color.pixelFormat = bs_canvas_format(BS_CANVAS_RASTER);
     color.blendingEnabled = YES;
     color.sourceRGBBlendFactor = color.sourceAlphaBlendFactor = MTLBlendFactorOne;
     color.destinationRGBBlendFactor = color.destinationAlphaBlendFactor =
         additive ? MTLBlendFactorOne : MTLBlendFactorOneMinusSourceAlpha;
-    pipelines[index] = [device newRenderPipelineStateWithDescriptor:desc error:&error];
-    if (!pipelines[index]) bs_err_set_ns(err, cap, "creating particle pipeline", error);
+    pipelines[index] = bs_metal_compile_render_pipeline(
+        bs_metal_device(), particle_source(gpu), nil, "particle",
+        vertex, @"particle_ink", desc, err, cap);
     return pipelines[index];
 }
 

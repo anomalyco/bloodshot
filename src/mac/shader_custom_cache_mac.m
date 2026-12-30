@@ -2,9 +2,13 @@
 // Compiled with: -std=c23 -fobjc-arc -Wall -Wextra -Werror
 
 #import "shader_custom_internal.h"
+#import "pathtrace_cache.h"
 #import <ImageIO/ImageIO.h>
 #import <MetalKit/MetalKit.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define BS_CU_MAP_MAX_SIDE 16384u
 
@@ -136,18 +140,100 @@ static bool cu_bake(BsCustomSlot *s, const BsFieldSource *field, char *err_buf, 
         return true;
     }
     id<MTLDevice> dev = bs_metal_device();
-    NSError *failure = nil;
-    id<MTLLibrary> lib = [dev newLibraryWithSource:field->model options:nil error:&failure];
-    if (!lib) {
-        bs_err_set_ns(err_buf,err_cap,"field: invalid model",failure);
-        return false;
+    static NSString *const kNames[BsFkCount] = {
+        @"field_seed", @"field_cover", @"field_derive", @"field_gather",
+        @"field_step", @"field_detail", @"field_index",
+    };
+    const bool need_step = field->timeline.primary.count > 0u;
+    const bool need_detail = field->timeline.detail.count > 0u;
+    const bool required[BsFkCount] = {true, false, false, false, need_step, need_detail, false};
+    const bool optional[BsFkCount] = {false, true, true, true, false, false, true};
+    const bool logInfo = getenv("BLOODSHOT_GPU_INFO") != NULL;
+    const bool use_cache = !bs_cache_disabled();
+    BsMetalDigest digest = {0, 0};
+    NSURL *url = nil;
+    BsFieldKernels kernels = {0};
+    bool loaded = false;
+    if (use_cache) {
+        digest = bs_metal_cached_digest(dev, field->model);
+        NSString *const key[3] = {@"field-model-v1", need_step ? @"step" : @"-", need_detail ? @"detail" : @"-"};
+        url = bs_metal_archive_url("field-model", digest, key, 3u);
+        double lib_ms = 0.0;
+        id<MTLLibrary> wlib = url ? bs_metal_archive_open_library(dev, url, &lib_ms) : nil;
+        if (wlib) {
+            NSArray<NSString *> *fns = wlib.functionNames;
+            NSMutableArray<MTLComputePipelineDescriptor *> *descs = [NSMutableArray arrayWithCapacity:BsFkCount];
+            unsigned map[BsFkCount] = {0};
+            bool shape_ok = !([fns containsObject:@"field_gather"] && ![fns containsObject:@"field_derive"]);
+            for (unsigned i = 0; shape_ok && i < BsFkCount; ++i) {
+                const bool want = required[i] || (optional[i] && [fns containsObject:kNames[i]]);
+                if (!want) continue;
+                id<MTLFunction> fn = [wlib newFunctionWithName:kNames[i]];
+                if (!fn || fn.functionType != MTLFunctionTypeKernel) { shape_ok = false; break; }
+                MTLComputePipelineDescriptor *p = [MTLComputePipelineDescriptor new];
+                p.computeFunction = fn;
+                map[descs.count] = i;
+                [descs addObject:p];
+            }
+            id<MTLComputePipelineState> built[BsFkCount] = {nil};
+            MTLComputePipelineReflection *refs[BsFkCount] = {nil};
+            const uint64_t tPso = logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0u;
+            if (shape_ok && descs.count > 0u &&
+                bs_metal_archive_try_load(dev, descs, url, MTLPipelineOptionBindingInfo, built, refs)) {
+                for (NSUInteger j = 0; j < descs.count; ++j)
+                    kernels.k[map[j]] = (BsFieldKernel){built[j], refs[j]};
+                if (logInfo)
+                    fprintf(stderr, "metal: pso kind=field-model n=%lu hit=warm lib_ms=%.1f pso_ms=%.1f\n",
+                            (unsigned long)descs.count, lib_ms,
+                            (double)(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - tPso) * 1.0e-6);
+                loaded = true;
+            }
+        }
     }
-    bool cover = [lib.functionNames containsObject:@"field_cover"];
-    bool derive = [lib.functionNames containsObject:@"field_derive"];
-    bool gather = [lib.functionNames containsObject:@"field_gather"];
-    if (gather && !derive) {
-        bs_err_set(err_buf, err_cap, "field: field_gather needs field_derive");
-        return false;
+    if (!loaded) {
+        NSError *failure = nil;
+        double lib_ms = 0.0;
+        id<MTLLibrary> lib = bs_metal_cached_library(dev, field->model, use_cache ? &digest : NULL, &lib_ms, &failure);
+        if (!lib) {
+            bs_err_set_ns(err_buf,err_cap,"field: invalid model",failure);
+            return false;
+        }
+        NSArray<NSString *> *fns = lib.functionNames;
+        if ([fns containsObject:@"field_gather"] && ![fns containsObject:@"field_derive"]) {
+            bs_err_set(err_buf, err_cap, "field: field_gather needs field_derive");
+            return false;
+        }
+        NSMutableArray<MTLComputePipelineDescriptor *> *descs = [NSMutableArray arrayWithCapacity:BsFkCount];
+        unsigned map[BsFkCount] = {0};
+        for (unsigned i = 0; i < BsFkCount; ++i) {
+            const bool want = required[i] || (optional[i] && [fns containsObject:kNames[i]]);
+            if (!want) continue;
+            id<MTLFunction> fn = [lib newFunctionWithName:kNames[i]];
+            if (!fn || fn.functionType != MTLFunctionTypeKernel) {
+                bs_err_set_ns(err_buf, err_cap, kNames[i].UTF8String, nil);
+                return false;
+            }
+            MTLComputePipelineDescriptor *p = [MTLComputePipelineDescriptor new];
+            p.computeFunction = fn;
+            map[descs.count] = i;
+            [descs addObject:p];
+        }
+        const uint32_t stripe = (uint32_t)((digest.hi ^ (digest.hi >> 32) ^ digest.lo ^ (digest.lo >> 32)) & 15u);
+        char lock_name[48], log_prefix[128];
+        snprintf(lock_name, sizeof(lock_name), ".compute-compile-%x.lock", stripe);
+        snprintf(log_prefix, sizeof(log_prefix), "metal: pso kind=field-model n=%lu", (unsigned long)descs.count);
+        BsMetalArchiveOpts opts = {
+            .log_prefix = log_prefix, .lock_name = lock_name, .tmp_prefix = "compute", .lib_ms = lib_ms,
+        };
+        id<MTLComputePipelineState> built[BsFkCount] = {nil};
+        MTLComputePipelineReflection *refs[BsFkCount] = {nil};
+        if (!bs_metal_archive_build_reflected(dev, descs, url, &opts, MTLPipelineOptionBindingInfo,
+                                              built, refs, &failure)) {
+            bs_err_set_ns(err_buf, err_cap, "field: invalid model", failure);
+            return false;
+        }
+        for (NSUInteger j = 0; j < descs.count; ++j)
+            kernels.k[map[j]] = (BsFieldKernel){built[j], refs[j]};
     }
     id<MTLCommandBuffer> cb = [bs_metal_queue() commandBuffer];
     s->planes.data = [dev newBufferWithBytes:field->data length:field->bytes options:MTLResourceStorageModeShared];
@@ -157,28 +243,18 @@ static bool cu_bake(BsCustomSlot *s, const BsFieldSource *field, char *err_buf, 
     }
     // A far-field gather reads both complete pyramids. A quarter of each
     // axis gives a sixteenfold reduction for long-range neighbourhoods.
-    NSString *const names[] = {@"field_seed", @"field_cover", @"field_derive", @"field_gather"};
-    const NSUInteger targets[] = {0,7,2,6};
-    const bool enabled[] = {true,cover,derive,gather};
-    for (unsigned pass = 0; pass < sizeof(enabled)/sizeof(enabled[0]); ++pass) {
-        if (!enabled[pass]) continue;
-        NSString *entry = names[pass];
+    const NSUInteger targets[4] = {0,7,2,6};
+    for (unsigned pass = 0; pass < 4u; ++pass) {
+        id<MTLComputePipelineState> pipe = kernels.k[pass].pipe;
+        if (!pipe) continue;
+        NSString *entry = kNames[pass];
         const NSUInteger target = targets[pass];
         uint32_t w = target == 6 ? MAX(1u,field->width/4) : field->width;
         uint32_t h = target == 6 ? MAX(1u,field->height/4) : field->height;
         NSUInteger mips = 1;
         for (uint32_t n = MAX(w,h); n > 1; n >>= 1)
             ++mips;
-        id<MTLFunction> fn = [lib newFunctionWithName:entry];
-        NSError *err = nil;
-        MTLComputePipelineReflection *bindings = nil;
-        id<MTLComputePipelineState> pipe = fn ? [dev newComputePipelineStateWithFunction:fn
-            options:MTLPipelineOptionBindingInfo reflection:&bindings error:&err] : nil;
-        if (!pipe) {
-            bs_err_set_ns(err_buf, err_cap, entry.UTF8String, err);
-            return false;
-        }
-        if (!bs_field_inputs(bindings,BsFieldModel,&s->planes,false,err_buf,err_cap)) return false;
+        if (!bs_field_inputs(kernels.k[pass].bindings,BsFieldModel,&s->planes,false,err_buf,err_cap)) return false;
         id<MTLTexture> tex = bs_metal_texture(MTLPixelFormatRGBA16Float, w, h,
             MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, mips);
         if (!tex) {
@@ -207,7 +283,7 @@ static bool cu_bake(BsCustomSlot *s, const BsFieldSource *field, char *err_buf, 
         else s->planes.map = tex;
     }
     if (!bs_metal_finish(cb, "field bake failed", err_buf, err_cap)) return false;
-    return bs_field_record(&s->planes,s->timeline,lib,err_buf,err_cap);
+    return bs_field_record(&s->planes,s->timeline,&kernels,err_buf,err_cap);
 }
 
 // The cached slot of `src` + `entry` + immutable inputs, or -1. Called with `g_cu_mu` held.
@@ -248,17 +324,18 @@ uint32_t bs_cu_compile(NSString *map_path, const BsFieldSource *field, const cha
     }
     NSError *err = nil;
     NSString *source = field ? [field->model stringByAppendingString:src] : src;
-    id<MTLLibrary> lib = [dev newLibraryWithSource:source options:nil error:&err];
-    id<MTLFunction> fn = lib ? [lib newFunctionWithName:entry] : nil;
     // Reflect the actual entry. Comments, whitespace, typedefs and other kernels in the
     // same library must not decide how many bytes a GPU thread may write.
     MTLComputePipelineReflection *reflection = nil;
-    id<MTLComputePipelineState> pipe = fn ? [dev newComputePipelineStateWithFunction:fn
-        options:MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo reflection:&reflection error:&err] : nil;
-    if (!pipe) {
+    id<MTLComputePipelineState> pipe = nil;
+    const BsMetalCompileStatus st = bs_metal_compile_pipeline_reflected(
+        source, "custom", entry,
+        MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo,
+        &pipe, &reflection, &err);
+    if (st != BsMetalCompileOk || !pipe) {
         char what[192];
-        if (!lib) snprintf(what, sizeof(what), "failed compiling a custom Metal shader");
-        else if (!fn) snprintf(what, sizeof(what), "custom Metal shader has no entry point %s", entry_name);
+        if (st == BsMetalCompileBadSource) snprintf(what, sizeof(what), "failed compiling a custom Metal shader");
+        else if (st == BsMetalCompileNoEntry) snprintf(what, sizeof(what), "custom Metal shader has no entry point %s", entry_name);
         else snprintf(what, sizeof(what), "failed creating the custom pipeline %s", entry_name);
         bs_err_set_ns(err_buf, err_cap, what, err);
         return bs_cu_fail(err_buf, err_cap, err_buf, true);
@@ -298,7 +375,7 @@ uint32_t bs_cu_compile(NSString *map_path, const BsFieldSource *field, const cha
     if (volumeInputs) {
         if (!hdr || volumeInputs != 3 || map_path.length || field || wants_plate)
             return bs_cu_fail(err_buf, err_cap, "volume: expected a linear plate with two 3D textures at slots 0 and 1", true);
-        if (!volume_create(&volume, lib, entry, err_buf, err_cap))
+        if (!volume_create(&volume, dev, source, entry, err_buf, err_cap))
             return bs_cu_fail(err_buf, err_cap, err_buf, true);
     }
     id<MTLTexture> map = nil;
@@ -344,12 +421,14 @@ uint32_t bs_cu_compile(NSString *map_path, const BsFieldSource *field, const cha
     if (!bs_field_inputs(reflection,BsFieldView,&slot.planes,slot.view_data != nil,err_buf,err_cap))
         return bs_cu_fail(err_buf, err_cap, err_buf, true);
     if (scatter) {
-        id<MTLFunction> emit = field ? [lib newFunctionWithName:@"field_scatter"] : nil;
-        if (!emit) return bs_cu_fail(err_buf, err_cap, "field: buffer(5) needs field_scatter", true);
         MTLComputePipelineReflection *scatter_info = nil;
-        slot.scatter = [dev newComputePipelineStateWithFunction:emit
-            options:MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo reflection:&scatter_info error:&err];
-        if (!slot.scatter) {
+        const BsMetalCompileStatus sst = field ? bs_metal_compile_pipeline_reflected(
+            source, "custom-scatter", @"field_scatter",
+            MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo,
+            &slot.scatter, &scatter_info, &err) : BsMetalCompileNoEntry;
+        if (sst == BsMetalCompileNoEntry)
+            return bs_cu_fail(err_buf, err_cap, "field: buffer(5) needs field_scatter", true);
+        if (sst != BsMetalCompileOk || !slot.scatter) {
             bs_err_set_ns(err_buf, err_cap, "field_scatter", err);
             return bs_cu_fail(err_buf, err_cap, err_buf, true);
         }
