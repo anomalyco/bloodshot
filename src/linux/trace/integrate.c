@@ -401,7 +401,7 @@ static inline __attribute__((always_inline)) V path(
     Response f=pt_eval(&l,d);
     pdf=f.pdf; last_dist=0.f;
     if (!(pdf>1.e-9f)) break;
-    if (w->light_tree) {
+    if (w->light_count) {
       last_lt_pos=l.fiber ? s.p : pt_offset(&s,s.geometric);
       last_lt_n=pt_light_tree_normal(&l);
     }

@@ -5,15 +5,7 @@
 #include "reservoir.h"
 #include "probes.h"
 #include "medium.h"
-#include "../../gpu/light_tree.h"
-
-static inline float lt_emit_energy(V e) {
-  float r=fmaxf(0.f,e.x),g=fmaxf(0.f,e.y),b=fmaxf(0.f,e.z);
-  float lum=0.2126f*r+0.7152f*g+0.0722f*b;
-  float pk=fmaxf(r,fmaxf(g,b));
-  // Blend luminance and peak so saturated emitters stay well sampled.
-  return 0.5f*(lum+pk);
-}
+#include "light_pick.h"
 static inline void lt_fill_finite(const Object *o,uint32_t obj_id,BsLightTreeInput *out) {
   const Material *m=&o->m;
   const float pi=bs_lt_pi(),kind=m->finish.w,energy=lt_emit_energy(m->emit.xyz);
@@ -52,7 +44,9 @@ static inline void lt_fill_finite(const Object *o,uint32_t obj_id,BsLightTreeInp
       out->flags=BS_LIGHT_TREE_FLAG_OMNI;
     } else if (kind==BS_DRAW_SPOT) {
       out->axis[0]=z.x; out->axis[1]=z.y; out->axis[2]=z.z;
-      out->theta_e=fminf(pi,acosf(bs_lt_clampf(m->cone.y,-1.f,1.f))+1.e-4f);
+      float theta_e=fminf(pi,acosf(bs_lt_clampf(m->cone.y,-1.f,1.f))+1.e-4f);
+      out->flux*=pt_spot_door_tighten(m,NULL,&theta_e);
+      out->theta_e=theta_e;
     } else {
       out->axis[0]=z.x; out->axis[1]=z.y; out->axis[2]=z.z;
       out->theta_e=0.5f*pi;
@@ -241,9 +235,14 @@ V pt_emitted(const World *w,const Object *o,V p,V outgoing) {
 static float uniform_pdf(const Object *o,float pick,V d,float dist) {
   return pick*sq(dist)/hi(1.e-15f,fabsf(dot(d,o->m.z.xyz))*o->area);
 }
+static inline float finite_light_pmf(const World *w,const Object *o,V lt_p,V lt_n) {
+  if (w->light_tree) return lt_pmf(w,o,lt_p,lt_n);
+  if (pt_small_light_active(w)) return small_light_pmf(w,o,lt_p,lt_n);
+  return (1-w->env_p)*o->pmf;
+}
 float pt_light_pdf(const World *w,const Object *o,Ray r,float dist,V lt_p,V lt_n) {
   if (pt_studio_backface(&o->m,-r.d)) return 0;
-  float pick=w->light_tree ? lt_pmf(w,o,lt_p,lt_n) : (1-w->env_p)*o->pmf;
+  float pick=finite_light_pmf(w,o,lt_p,lt_n);
   return uniform_pdf(o,pick,r.d,dist)*portal_density(o,r.o,r.d*dist);
 }
 static const Object *emitter(const World *w,float select) {
@@ -253,6 +252,13 @@ static const Object *emitter(const World *w,float select) {
     if (w->objects[w->lights[mid]].cdf>select) right=mid; else left=mid+1;
   }
   return w->objects+w->lights[left];
+}
+static inline const Object *pick_emitter(const World *w,V lt_p,V lt_n,float u,float *pick) {
+  if (w->light_tree) return lt_sample(w,lt_p,lt_n,u,pick);
+  if (pt_small_light_active(w)) return small_light_sample(w,lt_p,lt_n,u,pick);
+  const Object *o=emitter(w,u);
+  *pick=o->pmf*(1-w->env_p);
+  return o;
 }
 static Source panel(const Object *o,float pick,V p,float a,float b,V *at) {
   Source light={.specular_scale=pt_lamp_specular_scale(&o->m),.delta=pt_lamp_hidden_field(&o->m),
@@ -276,14 +282,8 @@ static Source propose(const World *w,V p,V lt_p,V lt_n,float a,float b,float sel
   }
   if (!w->light_count) return light;
   float u=(select-w->env_p)/(1-w->env_p),pick=0;
-  const Object *o;
-  if (w->light_tree) {
-    o=lt_sample(w,lt_p,lt_n,u,&pick);
-    if (!o) return light;
-  } else {
-    o=emitter(w,u);
-    pick=o->pmf*(1-w->env_p);
-  }
+  const Object *o=pick_emitter(w,lt_p,lt_n,u,&pick);
+  if (!o) return light;
   const Material *m=&o->m;
   light.group=pt_light_group(m);
   if (m->finish.w==8) {
@@ -489,14 +489,8 @@ static inline Source source(bool panels,const World *w,V p,V lt_p,V lt_n,V u,boo
   if (panels) {
     V at;
     float pick=0;
-    const Object *o;
-    if (w->light_tree) {
-      o=lt_sample(w,lt_p,lt_n,u.z,&pick);
-      if (!o) return (Source){0};
-    } else {
-      o=emitter(w,u.z);
-      pick=(1-w->env_p)*o->pmf;
-    }
+    const Object *o=pick_emitter(w,lt_p,lt_n,u.z,&pick);
+    if (!o) return (Source){0};
     return panel(o,pick,p,u.x,u.y,&at);
   }
   return propose(w,p,lt_p,lt_n,u.x,u.y,u.z,last,seed);
@@ -506,7 +500,7 @@ static inline __attribute__((always_inline)) Candidate select_light(
   // Keep one light-tree query point across translucent-sheet flips so NEE and
   // BSDF-hit MIS evaluate the exact same selection PMF.
   V lt_p=l->fiber ? s->p : pt_offset(s,s->geometric);
-  V lt_n=w->light_tree ? pt_light_tree_normal(l) : rgb(0);
+  V lt_n=(w->light_tree || pt_small_light_active(w)) ? pt_light_tree_normal(l) : rgb(0);
   V p=lt_p;
   Source light=source(panels,w,p,lt_p,lt_n,u,last,seed);
   if (l->through && dot(l->frame.z,light.direction)<0) {
