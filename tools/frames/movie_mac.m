@@ -121,8 +121,10 @@ static BsSoundScan scan_isobmff_sound(FILE *fp, uint64_t off, uint64_t end,
                 BsSoundScan sub = scan_isobmff_sound(fp, body, off + box_size, depth + 1, budget);
                 if (sub == BsSoundFound) return BsSoundFound;
                 if (sub == BsSoundInconclusive) result = BsSoundInconclusive;
-                else if (depth == 0) return BsSoundNone;
+                else if (depth == 0 && result == BsSoundNone) return BsSoundNone;
             }
+        } else if (depth == 1 && memcmp(hdr + 4, "cmov", 4) == 0) {
+            result = BsSoundInconclusive;
         }
         off += box_size;
     }
