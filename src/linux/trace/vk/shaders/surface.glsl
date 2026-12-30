@@ -40,7 +40,7 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) 
     vec3 span=max(abs(a.a.xyz),max(abs(b.a.xyz),abs(c.a.xyz)));
     vec3 werr=abs(tr[0])*span.x+abs(tr[1])*span.y+abs(tr[2])*span.z;
     float err=dot(abs(g),werr)/524288.;
-    Surface s=Surface(f,f,m.offset.xyz+tr*lp,g,m.base.xyz,m.emit.xyz,m.base.w,m.optic.y,0.,m.emit.w,1.,width,err,front);
+    Surface s=Surface(f,f,m.offset.xyz+tr*lp,g,m.base.xyz,m.emit.xyz,m.base.w,m.optic.y,0.,m.emit.w,1.,width,err,front,n,vec2(1,0));
     vec2 paint=vec2(0);
     if (hasPaint && (m.mask&0x40000000u)!=0u) {
         uvec3 p=ix+(m.mask&0x1fffffffu);
@@ -67,7 +67,7 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) 
         bool inst=m.finish.w==0.;
         float triScale=0.;
         if ((hasTriplanar || hasSpecAa) && inst && cam.extBase!=0u) {
-            uint slot=cam.extBase+2u*h.id;
+            uint slot=cam.extBase+3u*h.id;
             if (hasTriplanar) triScale=uintBitsToFloat(cam.tree[slot]);
             if (hasSpecAa) aa=uintBitsToFloat(cam.tree[slot+1u]);
         }
@@ -98,7 +98,7 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) 
                 value=footprintMap(refs[i],i==0 || i==4,(hasPom && (i==6 || i==7)) ? coatUv : uv,dx,dy);
             }
             if (i==0) s.base*=value;
-            if (i==2) s.rough*=value.x;
+            if (i==2) { s.rough*=value.x; if (hasSkin) s.tissue=value.yz; }
             if (i==3) { s.rough*=value.y; s.metal*=value.z; }
             if (i==4) s.emission*=value;
             if (i==5) s.metal*=value.x;
@@ -141,7 +141,7 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) 
             if (!(m.scatter.w>0.)) s.coatWiden=sq(sq(s.coatRough))-sq(sq(baseCoatRough));
         } else s.coatRough=sqrt(saturate(sq(s.coatRough)+coatVar));
     }
-    if (m.medium.w<=1.) {
+    if (m.medium.w<=1. && !(hasPrio && isDielectric(m,objPrio(h.id)))) {
         s.axes=validReflection(g,-r.d,s.axes);
         if (hasMaps && m.scatter.w>0.) s.coatAxes=validReflection(g,-r.d,s.coatAxes);
     }

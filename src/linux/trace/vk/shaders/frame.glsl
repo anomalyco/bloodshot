@@ -18,6 +18,9 @@ layout(constant_id=15) const bool hasPrint=false;
 layout(constant_id=16) const bool hasCamMotion=false;
 layout(constant_id=17) const bool hasScatter=false;
 layout(constant_id=18) const bool hasMist=false;
+layout(constant_id=19) const bool hasPrio=false;
+layout(constant_id=20) const bool hasAir=false;
+layout(constant_id=21) const bool hasSkin=false;
 
 struct Object {
     vec4 x,y,z,offset,base,emit,medium,finish,optic,detail,maps,pbr,coat,film;
@@ -71,6 +74,8 @@ struct Surface {
     vec3 point,geometric,base,emission;
     float rough,coatRough,coatWiden,metal,ao,footprint,err;
     bool front;
+    vec3 level;
+    vec2 tissue;
 };
 float peak(vec3 v) { return max(v.x,max(v.y,v.z)); }
 float sq(float x) { return x*x; }

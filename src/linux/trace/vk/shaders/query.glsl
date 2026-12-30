@@ -146,7 +146,7 @@ vec4 visibilitySkipped(Ray r,float dist,uint skip) {
         Hit h=traceRaySkipped(r,2u,start,end,skip,false,skipped);
         if (h.id==none) return vec4(trans*lastStretch(media,segStart,end),skipped ? 1. : 0.);
         Object m=objects[h.id];
-        if (hasGlass && m.finish.w==0. && (uint(m.offset.w)&512u)!=0u && m.medium.w>1. && m.lamp.w>0.) {
+        if (hasGlass && m.finish.w==0. && (uint(m.offset.w)&512u)!=0u && isDielectric(m,objPrio(h.id)) && m.lamp.w>0.) {
             if (m.media.w>0.) {
                 if (++transHits>8u) return vec4(0);
                 trans*=thinShadowSlab(h.id,m);
@@ -156,9 +156,10 @@ vec4 visibilitySkipped(Ray r,float dist,uint skip) {
                 mat3 tr=mat3(m.x.xyz,m.y.xyz,m.z.xyz);
                 vec3 g=unit(cross(tr*(b.a.xyz-a.a.xyz),tr*(c.a.xyz-a.a.xyz)));
                 bool front=dot(normalAt(m,a,b,c,h.uv,g),r.d)<=0.;
+                uint hitPrio=objPrio(h.id);
                 uint cur=mediumTop(media);
-                bool falseB=!front && media.n>0u && media.id[media.n-1u]!=h.id;
-                float eta=falseB ? 1. : mediumEta(media,h.id,m.medium.w,front,0.);
+                bool falseB=mediumFalseBoundary(media,h.id,hitPrio,front);
+                float eta=falseB ? 1. : mediumEta(media,h.id,hitPrio,m.medium.w,front,0.);
                 if (abs(eta-1.)>=1.e-4) {
                     if (++transHits>8u) return vec4(0);
                     float f0=sq((eta-1.)/(eta+1.));

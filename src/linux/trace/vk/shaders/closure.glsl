@@ -491,76 +491,88 @@ vec3 scatter(Closure l, Net n, uint key, float z, mat3 axes) {
     float side = z < (1.0 - pf) - l.through * pd ? 1.0 : -1.0;
     return axes * vec3(xy, side * sqrt(max(0.0, 1.0 - b)));
 }
-// 8-slot equal-priority nested dielectric stack (mirrors closure.wgsl.inc;
-// non-zero dielectric_priority is gated out by vk_supports).
-struct MediumStack {
-    uint id[8];
-    uint n;
-};
-
-MediumStack emptyMedia() {
-    return MediumStack(uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u), 0u);
+// 8-slot priority-sorted nested dielectric stack (Schmidt & Budge 2002; mirrors mat_ext.h).
+// When hasPrio is true, each slot packs (prio << 24u) | obj (w->count <= 2^24 in dispatch.c).
+struct MediumStack { uint id[8]; uint n; };
+MediumStack emptyMedia() { return MediumStack(uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u), 0u); }
+uint objPrio(uint id) { return (hasPrio && cam.extBase != 0u) ? cam.tree[cam.extBase + 3u * id + 2u] : 0u; }
+bool isDielectric(Object m, uint prio) {
+    return m.medium.w > 1.0 || (hasPrio && prio > 0u && m.finish.w == 0.0 && m.medium.w == 1.0 && m.media.w == 0.0);
 }
-
-uint mediumTop(MediumStack st) {
-    return st.n == 0u ? none : st.id[st.n - 1u];
-}
-
+uint mediumSlotId(uint v) { return hasPrio ? (v & 0x00ffffffu) : v; }
+uint mediumTop(MediumStack st) { return st.n == 0u ? none : mediumSlotId(st.id[st.n - 1u]); }
+uint mediumTopPrio(MediumStack st) { return (!hasPrio || st.n == 0u) ? 0u : (st.id[st.n - 1u] >> 24u); }
 bool mediumHas(MediumStack st, uint obj) {
     for (uint i = st.n; i > 0u; ) {
         i--;
-        if (st.id[i] == obj) return true;
+        if (mediumSlotId(st.id[i]) == obj) return true;
     }
     return false;
 }
-
 void mediumPush(inout MediumStack st, uint obj) {
     if (mediumHas(st, obj)) return;
-    if (st.n < 8u) { st.id[st.n] = obj; st.n++; }
-    else st.id[7u] = obj;
+    uint n = st.n;
+    if (!hasPrio) {
+        if (n < 8u) { st.id[n] = obj; st.n = n + 1u; }
+        else st.id[7u] = obj;
+        return;
+    }
+    uint prio = objPrio(obj), entry = obj | (prio << 24u), pos = n;
+    while (pos > 0u && (st.id[pos - 1u] >> 24u) > prio) pos--;
+    if (n < 8u) {
+        for (uint j = n; j > pos; j--) st.id[j] = st.id[j - 1u];
+        st.id[pos] = entry; st.n = n + 1u;
+    } else if (pos == 0u) {
+        return;
+    } else if (prio > (st.id[0u] >> 24u)) {
+        for (uint j = 0u; j + 1u < pos; j++) st.id[j] = st.id[j + 1u];
+        st.id[pos - 1u] = entry;
+    } else {
+        st.id[7u] = entry;
+    }
 }
-
 void mediumRemove(inout MediumStack st, uint obj) {
     uint n = st.n;
     for (uint i = n; i > 0u; ) {
         i--;
-        if (st.id[i] == obj) {
+        if (mediumSlotId(st.id[i]) == obj) {
             for (uint j = i; j + 1u < n; j++) st.id[j] = st.id[j + 1u];
             st.n = n - 1u;
             return;
         }
     }
 }
-
 uint mediumAfterRemove(MediumStack st, uint obj) {
     uint n = st.n;
     for (uint i = n; i > 0u; ) {
         i--;
-        if (st.id[i] == obj) {
-            if (i + 1u == n) return n >= 2u ? st.id[n - 2u] : none;
-            return st.id[n - 1u];
+        if (mediumSlotId(st.id[i]) == obj) {
+            if (i + 1u == n) return n >= 2u ? mediumSlotId(st.id[n - 2u]) : none;
+            return mediumSlotId(st.id[n - 1u]);
         }
     }
     return mediumTop(st);
 }
-
+bool mediumFalseBoundary(MediumStack st, uint hitId, uint hitPrio, bool entering) {
+    if (st.n == 0u) return false;
+    return entering ? (hasPrio && hitPrio < mediumTopPrio(st)) : (mediumSlotId(st.id[st.n - 1u]) != hitId);
+}
 uint mediumStep(inout MediumStack st, uint obj, bool entering) {
     if (entering) mediumPush(st, obj);
     else mediumRemove(st, obj);
     return mediumTop(st);
 }
-
 float mediumIor(uint obj, float lambda) {
     Object m = objects[obj];
     if (hasDispersion && m.optic.z > 0.0 && lambda > 0.0)
         return m.medium.w + m.optic.z * (1.0 / sq(lambda) - 1.0 / sq(0.5876));
     return m.medium.w;
 }
-
-float mediumEta(MediumStack st, uint hitId, float ior, bool entering, float lambda) {
+float mediumEta(MediumStack st, uint hitId, uint hitPrio, float ior, bool entering, float lambda) {
     uint cur = mediumTop(st);
     if (entering) {
         if (cur == none) return 1.0 / ior;
+        if (hasPrio && hitPrio < mediumTopPrio(st)) return 1.0;
         float nFrom = mediumIor(cur, lambda);
         return nFrom == ior ? 1.0 : nFrom / ior;
     }
