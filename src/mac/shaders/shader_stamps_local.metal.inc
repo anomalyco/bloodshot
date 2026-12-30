@@ -249,10 +249,13 @@ kernel void shader_stamp_pass(
                 float body = taper * ripple;
                 E += white * (2.5f * pow(lum, 0.3f) * body * ob_gauss(d, core * (0.95f + 0.45f * along)));
                 // The sheath, a mid glow and a wide volumetric haze, all of the tint.
-                // The glow and haze do not wrap round the head: past it they die within a few points.
-                float cap = exp(-max(lx - head, 0.0f) / (8.0f * core));
-                E += tint * (body * (7.5f * exp(-d / (core * (1.6f + 1.6f * along))) + cap *
-                    (0.82f * exp(-d / (5.0f * core)) + 0.13f * exp(-d / (30.0f * core)))));
+                // Gaussian caps keep zero slope at the head (no vertical crease) and vanish before 80 * core.
+                float past_head = max(lx - head, 0.0f);
+                float cap_mid = ob_gauss(past_head, 8.0f * core);
+                float cap_haze = ob_gauss(past_head, 18.0f * core);
+                E += tint * (body * (7.5f * exp(-d / (core * (1.6f + 1.6f * along))) +
+                    cap_mid * 0.82f * exp(-d / (5.0f * core)) +
+                    cap_haze * 0.13f * exp(-d / (30.0f * core))));
             }
             if (e > 0.001f) {
                 // The impact flare at the head. Every term decays below float32 noise past its Gaussian/exp tail.

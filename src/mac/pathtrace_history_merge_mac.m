@@ -2,9 +2,15 @@
 // All access is under the canvas lock; shares texture and pose helpers with pathtrace_history_mac.m.
 #import "pathtrace_history_internal.h"
 #import <CommonCrypto/CommonDigest.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include "temporal_packet.h"
 
 #pragma GCC visibility push(hidden)
+
+// Static Groom3D strands reproject rigidly via instance pose and match by
+// instance ID + depth band in resolve_merge_deform (points.w = 3).
+enum { BsMergeGroom = 3u };
 
 typedef struct {
     NSData *keys[BsMergeSlots];
@@ -67,14 +73,34 @@ static NSData *merge_side_key(const BsTrace *frame) {
 // (e.g. baked per-frame shutter_mesh or tearing cloth). Same-topology swaps
 // reproject by (primitive_id, barycentrics); mismatched topologies are
 // rejected per-pixel in bs_merge_resolve so surrounding static surfaces merge.
-static bool merge_packet_compatible(const float *now, const float *old, size_t count) {
-    if (memcmp(now+BS_CAM_SKY_R,old+BS_CAM_SKY_R,3*sizeof(float)) ||
-        memcmp(now+BS_CAM_BOUNCES,old+BS_CAM_BOUNCES,4*sizeof(float)) ||
-        memcmp(now+BS_CAM_ZENITH_R,old+BS_CAM_ZENITH_R,20*sizeof(float)) ||
-        memcmp(now+BS_CAM_PROBE_X,old+BS_CAM_PROBE_X,8*sizeof(float)) ||
-        memcmp(now+BS_CAM_AIR_BOX_X,old+BS_CAM_AIR_BOX_X,8*sizeof(float)) ||
-        now[BS_CAM_SPLIT_GLASS]!=old[BS_CAM_SPLIT_GLASS] ||
-        now[BS_CAM_IN_FILTER_GLOSSY]!=old[BS_CAM_IN_FILTER_GLOSSY]) return false;
+static unsigned merge_first_diff(const float *a, const float *b, unsigned start, unsigned end) {
+    for (unsigned i=start; i<end; ++i)
+        if (memcmp(a+i,b+i,sizeof(float))!=0) return i;
+    return start;
+}
+
+static bool merge_break_cam(const float *now, const float *old, bool log, const char *field) {
+    if (log) fprintf(stderr, "trace: merge break f%u vs f%u: camera %s\n",
+                     (unsigned)now[BS_CAM_SAMPLE_TICK], (unsigned)old[BS_CAM_SAMPLE_TICK], field);
+    return false;
+}
+
+static bool merge_break_draw(const float *now, const float *old, bool log,
+                             size_t draw, const char *role, float kind, unsigned word) {
+    if (log) fprintf(stderr, "trace: merge break f%u vs f%u: draw %zu (%s kind=%g) word %u\n",
+                     (unsigned)now[BS_CAM_SAMPLE_TICK], (unsigned)old[BS_CAM_SAMPLE_TICK],
+                     draw, role, kind, word);
+    return false;
+}
+
+static bool merge_packet_compatible(const float *now, const float *old, size_t count, bool log) {
+    if (memcmp(now+BS_CAM_SKY_R,old+BS_CAM_SKY_R,3*sizeof(float))) return merge_break_cam(now,old,log,"sky");
+    if (memcmp(now+BS_CAM_BOUNCES,old+BS_CAM_BOUNCES,4*sizeof(float))) return merge_break_cam(now,old,log,"limits");
+    if (memcmp(now+BS_CAM_ZENITH_R,old+BS_CAM_ZENITH_R,20*sizeof(float))) return merge_break_cam(now,old,log,"env");
+    if (memcmp(now+BS_CAM_PROBE_X,old+BS_CAM_PROBE_X,8*sizeof(float))) return merge_break_cam(now,old,log,"probes");
+    if (memcmp(now+BS_CAM_AIR_BOX_X,old+BS_CAM_AIR_BOX_X,8*sizeof(float))) return merge_break_cam(now,old,log,"air_box");
+    if (now[BS_CAM_SPLIT_GLASS]!=old[BS_CAM_SPLIT_GLASS]) return merge_break_cam(now,old,log,"split_glass");
+    if (now[BS_CAM_IN_FILTER_GLOSSY]!=old[BS_CAM_IN_FILTER_GLOSSY]) return merge_break_cam(now,old,log,"filter_glossy");
     for (size_t j=0; j<count; ++j) {
         const float *a=now+BsHistoryCameraWords+j*BsHistoryDrawWords;
         const float *b=old+BsHistoryCameraWords+j*BsHistoryDrawWords;
@@ -82,22 +108,34 @@ static bool merge_packet_compatible(const float *now, const float *old, size_t c
         if (kind>0 || kind==BS_DRAW_LENS || kind==BS_DRAW_FOG || kind==BS_DRAW_CRYO ||
             kind==BS_DRAW_PLUME || kind==BS_DRAW_MIST || kind==BS_DRAW_CONTACT_SHADOWS ||
             a[BS_DRAW_FIRE_SLOT]) {
-            if (memcmp(a,b,BsHistoryDrawWords*sizeof(float))) return false;
+            if (memcmp(a,b,BsHistoryDrawWords*sizeof(float))) {
+                const char *role=kind>0 ? "light" : (a[BS_DRAW_FIRE_SLOT] ? "fire" : "field");
+                return merge_break_draw(now,old,log,j,role,kind,
+                                        log ? merge_first_diff(a,b,0,BsHistoryDrawWords) : 0u);
+            }
             continue;
         }
-        for (unsigned i=3; i<16; i+=4)
-            if (a[i]!=b[i] || a[BS_DRAW_CLOSE_OFFSET+i]!=b[BS_DRAW_CLOSE_OFFSET+i]) return false;
+        for (unsigned i=3; i<16; i+=4) {
+            if (a[i]!=b[i]) return merge_break_draw(now,old,log,j,"pose-tag",kind,i);
+            if (a[BS_DRAW_CLOSE_OFFSET+i]!=b[BS_DRAW_CLOSE_OFFSET+i])
+                return merge_break_draw(now,old,log,j,"pose-tag",kind,BS_DRAW_CLOSE_OFFSET+i);
+        }
         const bool allowMeshSwap = kind==BS_DRAW_INSTANCE && a[20]==0.f && a[21]==0.f && a[22]==0.f;
         if (allowMeshSwap) {
             // Compare 16..55 excluding BS_DRAW_MESH_SLOT (30).
-            if (memcmp(a+16,b+16,(BS_DRAW_MESH_SLOT-16)*sizeof(float)) ||
-                memcmp(a+BS_DRAW_MESH_SLOT+1,b+BS_DRAW_MESH_SLOT+1,(56-(BS_DRAW_MESH_SLOT+1))*sizeof(float)))
-                return false;
+            if (memcmp(a+16,b+16,(BS_DRAW_MESH_SLOT-16)*sizeof(float)))
+                return merge_break_draw(now,old,log,j,"material",kind,
+                                        log ? merge_first_diff(a,b,16,BS_DRAW_MESH_SLOT) : 0u);
+            if (memcmp(a+BS_DRAW_MESH_SLOT+1,b+BS_DRAW_MESH_SLOT+1,(56-(BS_DRAW_MESH_SLOT+1))*sizeof(float)))
+                return merge_break_draw(now,old,log,j,"material",kind,
+                                        log ? merge_first_diff(a,b,BS_DRAW_MESH_SLOT+1,56) : 0u);
         } else if (memcmp(a+16,b+16,40*sizeof(float))) {
-            return false;
+            return merge_break_draw(now,old,log,j,"material",kind,
+                                    log ? merge_first_diff(a,b,16,56) : 0u);
         }
         if (memcmp(a+BS_DRAW_CTL_OFFSET,b+BS_DRAW_CTL_OFFSET,(BsHistoryDrawWords-BS_DRAW_CTL_OFFSET)*sizeof(float)))
-            return false;
+            return merge_break_draw(now,old,log,j,"control",kind,
+                                    log ? merge_first_diff(a,b,BS_DRAW_CTL_OFFSET,BsHistoryDrawWords) : 0u);
     }
     return true;
 }
@@ -105,8 +143,8 @@ static bool merge_packet_compatible(const float *now, const float *old, size_t c
 // Heterogeneous Medium3D instances are shaded in object-local space and cast
 // volumetric shadows and in-scattering; treat a moving container as a cut,
 // matching plume, mist and cryo records in bs_history_compatible.
-static bool merge_compatible(const BsTrace *frame, const float *now, const float *other) {
-    if (!merge_packet_compatible(now,other,frame->count)) return false;
+static bool merge_compatible(const BsTrace *frame, const float *now, const float *other, bool log) {
+    if (!merge_packet_compatible(now,other,frame->count,log)) return false;
     if (!frame->mediums.count || !frame->matExt.extCount || !frame->matExt.buf) return true;
     const uint32_t *tbl=(const uint32_t *)frame->matExt.buf.contents;
     const uint32_t *extOfDraw=tbl+BS_MAT_EXT_HEADER_WORDS;
@@ -117,7 +155,9 @@ static bool merge_compatible(const BsTrace *frame, const float *now, const float
         if (!extId || !recs[extId-1u].medium_id) continue;
         const float *a=now+BsCameraFloats+j*BsInstanceFloats;
         const float *b=other+BsCameraFloats+j*BsInstanceFloats;
-        if (memcmp(a,b,BsInstanceFloats*sizeof(float))!=0) return false;
+        if (memcmp(a,b,BsInstanceFloats*sizeof(float))!=0)
+            return merge_break_draw(now,other,log,j,"medium",a[BS_DRAW_KIND_SLOT],
+                                    log ? merge_first_diff(a,b,0,BsInstanceFloats) : 0u);
     }
     return true;
 }
@@ -172,7 +212,8 @@ static NSData *merge_classify_deform(const BsTrace *frame, const float *p, NSUIn
         }
         if (tag & BsGroom) {
             const bool isStatic=vb && bs_groom_is_static(vb+(NSUInteger)s[4*m]*8u, tag&BsCountMask, s[4*m+3]);
-            if (!isStatic || swapped) { out[j]=BsMergeReject; *outHasDeform=true; }
+            out[j]=(isStatic && !swapped) ? BsMergeGroom : BsMergeReject;
+            *outHasDeform=true;
         } else if (anyGroom || (pyro && kind==BS_DRAW_INSTANCE && q[BsCloseOffset+3]==4)) {
             out[j]=BsMergeReject; *outHasDeform=true;
         } else {
@@ -252,8 +293,9 @@ bool bs_merge_plan(BsMergePlan *plan, const BsTrace *frame, BsFeatures *f,
     uint32_t center=frame->mergeCenter, first=center, last=center;
     const float *now=p+center*n;
     // Treat relights and incompatible draw records as additional cuts.
-    while (first && merge_compatible(frame,now,p+(first-1)*n)) --first;
-    while (last+1<frame->mergeCount && merge_compatible(frame,now,p+(last+1)*n)) ++last;
+    const bool logBreak=getenv("BLOODSHOT_GPU_INFO")!=NULL;
+    while (first && merge_compatible(frame,now,p+(first-1)*n,logBreak)) --first;
+    while (last+1<frame->mergeCount && merge_compatible(frame,now,p+(last+1)*n,logBreak)) ++last;
     bool hasDeform=false;
     NSData *deformKey=merge_classify_deform(frame,p,n,first,last,center,allPatches,&hasDeform);
     bool sameDeform=(!deformKey && !merge.deformKey) ||
@@ -329,7 +371,7 @@ static bool store_deform_slot(const BsMergePlan *plan, const BsTrace *frame, uin
         if (drawId>=count) continue;
         uint32_t mode=modes[drawId];
         if (mode==BsMergeRigid) continue;
-        if (mode==BsMergeReject) { tbl[drawId].mode=BsMergeReject; continue; }
+        if (mode==BsMergeReject || mode==BsMergeGroom) { tbl[drawId].mode=mode; continue; }
         const uint32_t tag=o->span.y, n=tag&BsCountMask, icount=o->span.w;
         const NSUInteger sv=bs_span_vertices(tag);
         if ((tag&BsGroom) || !n || !icount || (icount%3u) ||

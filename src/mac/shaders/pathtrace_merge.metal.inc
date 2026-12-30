@@ -167,7 +167,8 @@ kernel void resolve_merge(constant Camera *cameras [[buffer(0)]],
 // Deforming-scene symmetric merge. Rigid scenes keep pack_merge/resolve_merge
 // above untouched for bit-identical output.
 // mode: 0 = rigid (local point, points.w = 1), 1 = deformable (prim/bc, points.w = 2),
-// 2 = reject per-pixel (moving groom, burning foliage, or non-bank span, points.w = 0).
+// 2 = reject per-pixel (moving groom, burning foliage, or non-bank span, points.w = 0),
+// 3 = static Groom3D (local point, instance-ID + depth-band match, points.w = 3).
 struct MergeDeform {
     uint vOffset, vCount, iOffset, triCount;
     uint mode, compat, pad0, pad1;
@@ -207,7 +208,7 @@ kernel void pack_merge_deform(device const Object *objects [[buffer(0)]],
             float2 bc=a.yz;
             if (mode==1u) {
                 if (prim<deform[o.label.x].triCount) out=float4(a.x,bc.x,bc.y,2.f);
-            } else if (mode==0u && prim*3u+2u<o.span.w) {
+            } else if ((mode==0u || mode==3u) && prim*3u+2u<o.span.w) {
                 device const Vertex *mesh=vertices+o.span.x;
                 device const uint *tri=indices+o.span.z+3u*prim;
                 float3 v0=float3(mesh[tri[0]].p), v1=float3(mesh[tri[1]].p), v2=float3(mesh[tri[2]].p);
@@ -217,7 +218,7 @@ kernel void pack_merge_deform(device const Object *objects [[buffer(0)]],
                     v1=mix(v1,float3(end[tri[1]].p),.5f);
                     v2=mix(v2,float3(end[tri[2]].p),.5f);
                 }
-                out=float4(v0+(v1-v0)*bc.x+(v2-v0)*bc.y,1.f);
+                out=float4(v0+(v1-v0)*bc.x+(v2-v0)*bc.y,mode==3u ? 3.f : 1.f);
             }
         }
     }
@@ -278,11 +279,12 @@ kernel void resolve_merge_deform(constant Camera *cameras [[buffer(0)]],
     uint2 id=labels.read(p,here).xy;
     float4 point=points.read(p,here);
     float2 size=float2(dst.get_width(),dst.get_height());
-    if (id.x>=win.objects || point.w<=0 || a.w<0 || dot(surface.xyz,surface.xyz)<.9f) {
+    bool isGroom=point.w>2.5f;
+    bool isDeform=!isGroom && point.w>1.5f;
+    if (id.x>=win.objects || point.w<=0 || a.w<0 || (!isGroom && dot(surface.xyz,surface.xyz)<.9f)) {
         dst.write(current,p);
         return;
     }
-    bool isDeform=point.w>1.5f;
     uint3 tri=uint3(0);
     float2 bc=point.yz;
     float3 localHere=point.xyz;
@@ -297,12 +299,13 @@ kernel void resolve_merge_deform(constant Camera *cameras [[buffer(0)]],
     }
     MergeStats stats=merge_stats(colors,points,labels,p,here,id,int2(size));
     if (stats.count<3) { dst.write(current,p); return; }
-    float3 n=normalize(surface.xyz);
+    float nLen2=dot(surface.xyz,surface.xyz);
+    float3 n=nLen2>1e-6f ? surface.xyz*rsqrt(nLen2) : float3(0,0,1);
     float3 incoming=normalize(film_axis(lens_at(cameras[here],.5f),float2(p)+.5f,size));
     float3 span=1.5f*stats.sigma+.015f*stats.mean+.0005f;
     uint2 hereSig=signatures.read(p,here).xy;
     bool reflDeform=false;
-    if (hereSig.x!=0u) {
+    if (hereSig.x!=0u && !isGroom) {
         uint target=hereSig.y&0x7fffffffu;
         if (target<win.objects && deform[here*win.objects+target].mode!=0u) reflDeform=true;
     }
@@ -327,25 +330,34 @@ kernel void resolve_merge_deform(constant Camera *cameras [[buffer(0)]],
         // Swapped per-frame MeshIds change label.y (bs_material_id hashes the
         // mesh slot); merge_compatible already proved all material words match.
         bool sameId=isDeform ? (qid.x==id.x) : all(qid==id);
-        if (!sameId || points.read(q,slot).w<=0) continue;
+        float qw=points.read(q,slot).w;
+        if (!sameId || qw<=0 || (isGroom && qw<=2.5f)) continue;
         float4 g=float4(surfaces.read(q,slot)), b=float4(albedos.read(q,slot));
-        float3 planeN=n;
-        if (isDeform) {
-            if (dot(g.xyz,g.xyz)<.9f) continue;
-            float3 nk=normalize(g.xyz);
-            float minDot=a.w<.35f ? .96f : .90f;
-            if (dot(n,nk)<minDot) continue;
-            planeN=nk;
-        } else if (dot(n,g.xyz)<.96f) {
-            continue;
+        float confidence=1.f;
+        if (isGroom) {
+            // Sub-pixel hair strands vary in normal and triangle per sample; match the
+            // same static groom instance within a depth band and relaxed pigment tolerance.
+            if (abs(a.w-b.w)>.12f || any(abs(a.rgb-b.rgb)>.15f)) continue;
+            if (abs(g.w-coord.z)>.04f*coord.z+.002f) continue;
+        } else {
+            float3 planeN=n;
+            if (isDeform) {
+                if (dot(g.xyz,g.xyz)<.9f) continue;
+                float3 nk=normalize(g.xyz);
+                float minDot=a.w<.35f ? .96f : .90f;
+                if (dot(n,nk)<minDot) continue;
+                planeN=nk;
+            } else if (dot(n,g.xyz)<.96f) {
+                continue;
+            }
+            if (abs(a.w-b.w)>.06f || any(abs(a.rgb-b.rgb)>.06f)) continue;
+            float3 ray=film_axis(lens,float2(q)+.5f,size);
+            if (abs(g.w-coord.z)>.02f*coord.z+.0002f ||
+                abs(dot(ray*g.w-(world-lens.eye),planeN))>.004f*coord.z+.0002f) continue;
+            confidence=merge_gloss(endpoints,signatures,poses,uint2(here,win.objects),slot,p,q,
+                                   id.x,localHere,world,n,a.w,incoming,lens,size,coord.xy);
+            if (confidence<=0) continue;
         }
-        if (abs(a.w-b.w)>.06f || any(abs(a.rgb-b.rgb)>.06f)) continue;
-        float3 ray=film_axis(lens,float2(q)+.5f,size);
-        if (abs(g.w-coord.z)>.02f*coord.z+.0002f ||
-            abs(dot(ray*g.w-(world-lens.eye),planeN))>.004f*coord.z+.0002f) continue;
-        float confidence=merge_gloss(endpoints,signatures,poses,uint2(here,win.objects),slot,p,q,
-                                     id.x,localHere,world,n,a.w,incoming,lens,size,coord.xy);
-        if (confidence<=0) continue;
         MergeStats tap=merge_stats(colors,points,labels,q,slot,qid,int2(size));
         if (tap.count<3) continue;
         float y=lum(stats.mean), old=lum(tap.mean);
