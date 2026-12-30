@@ -432,4 +432,165 @@ test "qa.video_audio: parses relative stream start PTS and bounds buffer alignme
 
     let tiny2 = audio.Buffer { sample_rate: 48000u32, samples: Vec.filled(8, 0.25) }
     assert align_audio_to_offset(move tiny2, 48000u32, 100_000.0) is .None
+
+    // Decode cap covers picture + bounded early lead-in + slack and clamps corrupt values.
+    assert (video_audio_decode_cap_s(4.0, 0.0) - 64.0).abs() < 1.0e-12
+    assert (video_audio_decode_cap_s(4.0, 0.75) - 64.0).abs() < 1.0e-12
+    assert (video_audio_decode_cap_s(4.0, -2.5) - 66.5).abs() < 1.0e-12
+    assert (video_audio_decode_cap_s(4.0, -100_000.0) - 414.0).abs() < 1.0e-12
+    assert (video_audio_decode_cap_s(100_000.0, 0.0) - 3600.0).abs() < 1.0e-12
+    assert (video_audio_decode_cap_s(-1.0, 0.0) - 60.0).abs() < 1.0e-12
+}
+
+priv fn probe_audio_packet_gap_s(path: str) -> (u64, f64) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = [
+        "-v", "error",
+        "-select_streams", "a:0",
+        "-show_entries", "packet=pts_time",
+        "-of", "csv=p=0",
+        path.clone(),
+    ]
+    cmd.stdout = std.sys.Stream.Capture {}
+    cmd.stderr = std.sys.Stream.Capture {}
+    let ran = std.sys.Process.run_status(cmd)?
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) { return (0u64, 0.0) }
+    let count: u64 = 0
+    let prev: Option<f64> = .None
+    let max_gap: f64 = 0.0
+    let lines = ran.stdout.lines()
+    for i in 0..lines.len() {
+        let .Some(pts) = parse_probe_f64(lines[i]) else { continue }
+        count = count + 1u64
+        if prev is .Some(p) {
+            let d = pts - p
+            if d > max_gap { max_gap = d }
+        }
+        prev = .Some(pts)
+    }
+    (count, max_gap)
+}
+
+priv fn mux_aac_gap_mp4(video_in: str, aac_in: str, gap_s: str, out_mp4: str) -> bool
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let bsf = "setts=pts=if(gte(PTS*TB\\,1.0)\\,PTS+${gap_s}/TB\\,PTS):dts=if(gte(DTS*TB\\,1.0)\\,DTS+${gap_s}/TB\\,DTS)"
+    run_qa_ffmpeg([
+        "-y", "-v", "error", "-nostdin",
+        "-i", video_in.clone(),
+        "-i", aac_in.clone(),
+        "-map", "0:v:0", "-map", "1:a:0",
+        "-c:v", "copy", "-c:a", "copy",
+        "-bsf:a", bsf,
+        out_mp4.clone(),
+    ])?
+}
+
+test "qa.video_audio: preserves internal AAC timestamp gaps and bounds huge PTS jumps" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("qa-video-audio-gap")
+        let root = "target/qa-video-audio-gap-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        let src_dir = std.path.join_in(flavor, root, "src")
+        std.sys.Fs.make_dir_all(src_dir)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 80 CFR 32x16 frames @ 20 fps = 4.0 s, single luma step at frame 50 (t = 2.50 s).
+        let dark: Vec<u8> = Vec.filled(32 * 16 * 3, 32u8)
+        let bright: Vec<u8> = Vec.filled(32 * 16 * 3, 220u8)
+        for f in 0..80u64 {
+            let p = std.path.join_in(flavor, src_dir, write_padded_name("f", f))
+            let rgb = if f < 50u64 { dark.clone() } else { bright.clone() }
+            save_rgb_png(p, bloodshot.measure.RgbImage { width: 32u32, height: 16u32, rgb: move rgb })?
+        }
+        let in_pat = std.path.join_in(flavor, src_dir, "f%03d.png")
+        let vid_only = std.path.join_in(flavor, root, "video4.mp4")
+        assert run_qa_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-framerate", "20", "-i", in_pat,
+            "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
+            vid_only.clone(),
+        ])?
+
+        // 3.0 s stereo WAV with 1 kHz bursts at 0.20..0.30 s (pre-gap) and 1.50..1.60 s
+        // (shifts to 2.50..2.60 s after a +1.0 s packet PTS gap at 1.0 s).
+        let sr = 48000u32
+        let buf = build_cue_burst_wav(sr, 3.0, 0.2, 0.1)
+        let post = build_cue_burst_wav(sr, 3.0, 1.5, 0.1)
+        for i in 0..buf.samples.len() {
+            buf.samples[i] = buf.samples[i] + post.samples[i]
+        }
+        let wav_path = std.path.join_in(flavor, root, "two_cues.wav")
+        let wav_bytes = encode_wav_i16_with(
+            buf,
+            WavEncodeOptions { silent_windows: [Span.new(0, 3_000_000_000)] },
+        )?
+        std.sys.Fs.write(wav_path, wav_bytes)?
+
+        let aac_path = std.path.join_in(flavor, root, "two_cues.m4a")
+        assert run_qa_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-i", wav_path,
+            "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "48000",
+            aac_path.clone(),
+        ])?
+
+        let mp4_gap1 = std.path.join_in(flavor, root, "gap1s.mp4")
+        let mp4_gap50 = std.path.join_in(flavor, root, "gap50ms.mp4")
+        let mp4_gap10h = std.path.join_in(flavor, root, "gap10h.mp4")
+        assert mux_aac_gap_mp4(vid_only, aac_path, "1.0", mp4_gap1)?
+        assert mux_aac_gap_mp4(vid_only, aac_path, "0.05", mp4_gap50)?
+        assert mux_aac_gap_mp4(vid_only, aac_path, "36000.0", mp4_gap10h)?
+
+        // Confirm both streams start together and the 1.0 s gap is a real packet PTS jump
+        // (~142 packets for 3.0 s of AAC, not ~188 with encoded silence packets).
+        assert probe_av_start_offset_s(mp4_gap1)?.abs() < 0.001
+        let (pkts1, max_gap1) = probe_audio_packet_gap_s(mp4_gap1)?
+        assert pkts1 > 120u64 && pkts1 < 160u64
+        assert max_gap1 > 0.95 && max_gap1 < 1.10
+
+        // (a) 1.0 s internal AAC gap fills with silence: 4.0 s duration, post-gap cue stays at 2500 ms.
+        let (_, out_gap1, _) = invoke_qa_cli([
+            "--video", mp4_gap1, "--check-audio", "--cues", "pre:0.2,early:1.5,post:2.5", "--json",
+        ])
+        let j1 = assert_no_nan_json(out_gap1)?
+        let va1 = j1.get("video_audio")?
+        assert va1.get("passed")? == std.json.Value.Bool { value: true }
+        assert va1.get("duration_ok")? == std.json.Value.Bool { value: true }
+        assert stream_json_u64(va1.get("sample_rate")?) == 48000
+        assert stream_json_u64(va1.get("channels")?) == 2
+        assert (stream_json_f64(va1.get("audio_duration_s")?) - 4.0).abs() <= 0.1
+        assert stream_json_f64(va1.get("delta_ms")?).abs() <= 100.0
+        let std.json.Value.List { items: cues1 } = j1.get("cues")? else { assert false; return }
+        assert (stream_json_f64(cues1[0].get("audio_ms")?) - 200.0).abs() <= 25.0
+        assert stream_json_f64(cues1[0].get("audio_onset")?) > 0.05
+        assert stream_json_f64(cues1[1].get("audio_onset")?) < 0.001
+        assert (stream_json_f64(cues1[2].get("audio_ms")?) - 2500.0).abs() <= 25.0
+        assert stream_json_f64(cues1[2].get("delta_ms")?).abs() <= 25.0
+        assert stream_json_f64(cues1[2].get("audio_onset")?) > 0.05
+
+        // (b) 50 ms internal AAC gap (below FFmpeg's 100 ms min_hard_comp default) is preserved.
+        let (_, max_gap50) = probe_audio_packet_gap_s(mp4_gap50)?
+        assert max_gap50 > 0.06 && max_gap50 < 0.09
+        let (_, out_gap50, _) = invoke_qa_cli([
+            "--video", mp4_gap50, "--check-audio", "--cues", "post:1.55", "--json",
+        ])
+        let j50 = assert_no_nan_json(out_gap50)?
+        let va50 = j50.get("video_audio")?
+        assert (stream_json_f64(va50.get("audio_duration_s")?) - 3.058).abs() < 0.02
+        let std.json.Value.List { items: cues50 } = j50.get("cues")? else { assert false; return }
+        assert (stream_json_f64(cues50[0].get("audio_ms")?) - 1550.0).abs() <= 25.0
+
+        // (c) Corrupt 10-hour internal PTS jump stays bounded and fails cleanly as longer.
+        let (rc_huge, out_huge, _) = invoke_qa_cli([
+            "--video", mp4_gap10h, "--check-audio", "--json",
+        ])
+        assert rc_huge == 1u8
+        let jh = assert_no_nan_json(out_huge)?
+        let vah = jh.get("video_audio")?
+        assert vah.get("passed")? == std.json.Value.Bool { value: false }
+        assert vah.get("duration_ok")? == std.json.Value.Bool { value: false }
+        let huge_dur = stream_json_f64(vah.get("audio_duration_s")?)
+        assert huge_dur > 4.5 && huge_dur <= 65.0
+        assert json_str_or_empty(vah.get("error")?).contains("longer")
+    }
 }
