@@ -83,7 +83,7 @@ static void reveal_fill_lens(const float *c, uint32_t w, uint32_t h, BsRevealUni
     const simd_float3 fwd = simd_length_squared(diff) > 1e-20f ? simd_normalize(diff) : simd_make_float3(0.0f, 0.0f, 1.0f);
     simd_float3 right = reveal_lens_right(-fwd);
     const float spin = c[BS_CAM_CLOSE_ROLL_DEG] - c[BS_CAM_OPEN_ROLL_DEG];
-    const float ang = (c[BS_CAM_OPEN_ROLL_DEG] + t * (spin - 360.0f * rintf(spin / 360.0f))) * 0.01745329252f;
+    const float ang = (c[BS_CAM_OPEN_ROLL_DEG] + t * (spin - 360.0f * roundf(spin / 360.0f))) * 0.01745329252f;
     right = cosf(ang) * right - sinf(ang) * simd_cross(right, fwd);
     const simd_float3 up = simd_cross(right, fwd);
     const float step = 2.0f * slope / (float)h;
