@@ -471,6 +471,20 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
             }
         }
     }
+    if (lights > 1 && lights <= BsPanelLoopMax) {
+        for (NSUInteger k = 0; k < lights; ++k) {
+            Object *o = objects + k;
+            const float kw = o->finish.w;
+            if (kw != BS_DRAW_SOFTBOX && kw != BS_DRAW_STUDIO_LIGHT &&
+                kw != BS_DRAW_DIFFUSER && kw != BS_DRAW_SILK) continue;
+            const simd_float3 dp = o->x.xyz + o->y.xyz, dm = o->x.xyz - o->y.xyz;
+            const float r = sqrtf(0.25f * fmaxf(simd_dot(dp, dp), simd_dot(dm, dm)));
+            const float er = fmaxf(0.f, o->emit.x), eg = fmaxf(0.f, o->emit.y), eb = fmaxf(0.f, o->emit.z);
+            const float energy = 0.5f * (0.2126f * er + 0.7152f * eg + 0.0722f * eb + fmaxf(er, fmaxf(eg, eb)));
+            const float flux = o->nx.w * energy * ((kw == BS_DRAW_DIFFUSER || kw == BS_DRAW_SILK) ? 0.25f : 1.f);
+            o->label.zw = __builtin_bit_cast(simd_uint2, simd_make_float2(r, flux));
+        }
+    }
     frame->planarLightsOnly = planarLights;
     // Keep a single small directional sun from being starved by intense local or large distant emitters (unbiased: MIS uses ny.w).
     if (!p[BS_CAM_PROBE_ITERS] && !stellar && lights > 1 && total > 0) {
