@@ -158,10 +158,10 @@ float target(Direct d) {
 // that depth without committing a hit (which could prune the other candidate).
 // The narrow ray interval limits traversal only: never merge distinct depths.
 auto guide_hit(Pinhole scene,
-        device const Object *objects, float3 eye, float3 d, bool temporal, uint mask) {
+        device const Object *objects, float3 eye, float3 d, bool temporal, uint mask, float tMin=0.f) {
     PinholeQuery test;
     test.assume_geometry_type(geometry_type::triangle);
-    auto hit=visible_hit(test,ray(eye,d,0.f,INFINITY),scene,mask,.5f);
+    auto hit=visible_hit(test,ray(eye,d,tMin,INFINITY),scene,mask,.5f);
 #if DEFORMING
     (void)objects; (void)temporal;
     return hit;
@@ -171,7 +171,7 @@ auto guide_hit(Pinhole scene,
     params.assume_geometry_type(geometry_type::triangle);
     params.force_opacity(forced_opacity::non_opaque);
     float delta=hit.distance*0x1p-18f;
-    ray slab(eye,d,max(0.f,hit.distance-delta),hit.distance+delta);
+    ray slab(eye,d,max(tMin,hit.distance-delta),hit.distance+delta);
     intersection_query<triangle_data,instancing> q(slab,scene.tree,mask,params);
     while (q.next()) {
         if (q.get_candidate_triangle_distance()!=hit.distance) continue;
@@ -349,6 +349,14 @@ kernel void seed_di(PinholeTree tree [[buffer(0)]],device const Vertex *vertices
     bool revisit=cam.temporal.y>0 && cam.temporal.w>=0 && all(pixel==gradient_pixel(cell,frame-1u,uint2(size)));
     Pinhole scene={tree,objects,{vertices,indices,&bank,seed}};
     auto hit=guide_hit(scene,objects,lens.eye,d,cam.temporal.y>0,1u);
+    if (has_panes && has_volumetrics && cam.temporal.y>0 && cam.air.x+cam.air.y>0.f) {
+        // pass_panes traverses Scene3D.pane inline at surfDepth == 0, leaving primary
+        // Air3D to scatter_air/composite_air via center.w (trace_paths skips writing
+        // geometry when temporal). Step past panes so the guide hits the surface behind.
+        [[unroll(1)]] for (uint i=0;i<32u && hit.type!=intersection_type::none &&
+                           objects[hit.instance_id].finish.w==-4.f;++i)
+            hit=guide_hit(scene,objects,lens.eye,d,true,1u,past_pane(hit.distance));
+    }
     if (hit.type==intersection_type::none) {
         if (cam.temporal.y>0) {
             endpoint.write(float4(0),pixel);
