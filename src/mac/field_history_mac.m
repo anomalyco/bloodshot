@@ -118,24 +118,50 @@ static bool record(BsFieldPlanes *s, BsHistory h, const BsFieldKernel *fk, bool 
         return false;
     }
     uint32_t last = (h.count-1)*h.steps;
-    // Each encoder ends before the next reads its output. Scratch planes
-    // are local to this clock, including on a cold isolated seek.
-    for (uint32_t start = 0; start <= last; start += 128) @autoreleasepool {
+    // One serial compute encoder per 128-step chunk: a, b, and tape are
+    // default-hazard-tracked private textures, so Metal orders each dispatch
+    // after the previous write. Pipeline up to 4 chunks in flight on the same
+    // queue to keep each command buffer watchdog-safe without per-chunk stalls.
+    enum { MaxInflight = 4 };
+    id<MTLCommandBuffer> inflight[MaxInflight] = {};
+    unsigned head = 0, pending = 0;
+    bool ok = true;
+    const MTLSize grid = MTLSizeMake(h.width,h.height,1);
+    const MTLSize group = MTLSizeMake(16,16,1);
+    for (uint32_t start = 0; ok && start <= last; start += 128) @autoreleasepool {
+        if (pending == MaxInflight) {
+            id<MTLCommandBuffer> oldest = inflight[head];
+            inflight[head] = nil;
+            head = (head + 1u) % MaxInflight;
+            --pending;
+            if (!bs_metal_wait(oldest,"field simulation failed",err_buf,err_cap)) { ok = false; break; }
+        }
         id<MTLCommandBuffer> cb = [bs_metal_queue() commandBuffer];
+        id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb,name.UTF8String,err_buf,err_cap);
+        if (!ce) { ok = false; break; }
+        [ce setComputePipelineState:pipe];
+        bs_field_bind(ce,s);
         for (uint32_t k = start; k < start+128 && k <= last; ++k) {
-            id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb,name.UTF8String,err_buf,err_cap);
-            if (!ce) return false;
-            [ce setComputePipelineState:pipe];
-            bs_field_bind(ce,s);
             [ce setTexture:k&1 ? b : a atIndex:4];
             [ce setTexture:k&1 ? a : b atIndex:5];
             const uint32_t tick[] = {k,h.steps,h.count,k%h.steps ? UINT32_MAX : k/h.steps};
             [ce setBytes:tick length:sizeof(tick) atIndex:4];
-            if (!bs_metal_dispatch(ce,h.width,h.height)) return false;
+            [ce dispatchThreads:grid threadsPerThreadgroup:group];
         }
-        if (!bs_metal_finish(cb,"field simulation failed",err_buf,err_cap)) return false;
+        [ce endEncoding];
+        [cb commit];
+        inflight[(head + pending) % MaxInflight] = cb;
+        ++pending;
     }
-    return true;
+    while (pending > 0u) {
+        id<MTLCommandBuffer> oldest = inflight[head];
+        inflight[head] = nil;
+        head = (head + 1u) % MaxInflight;
+        --pending;
+        if (!bs_metal_wait(oldest,"field simulation failed",ok ? err_buf : NULL,ok ? err_cap : 0u))
+            ok = false;
+    }
+    return ok;
 }
 
 // Optional acceleration data for random-access views. A model can derive
