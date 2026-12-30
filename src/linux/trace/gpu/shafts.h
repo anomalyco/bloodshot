@@ -62,10 +62,6 @@ static bool pt_shafts_eligible(const Exposure *e, const WGPULimits *limits,
     return false;
   if (w->air0.y > 0.f || w->air0.z > 0.f || w->air1.x > 0.f || w->air1.y > 0.f)
     return false;
-  // pane.wgsl.inc's clearShadow omits light.c's !w->dispersion check.
-  if (w->dispersion && c[BS_CAM_DENOISE_PASSES] > 0.f && c[BS_CAM_FIREFLY_LIMIT] > 0.f &&
-      c[BS_CAM_PHOTONS] == 0.f && c[BS_CAM_BOUNCES] >= 4.f)
-    return false;
   uint64_t cap = BS_STORAGE_LIMIT;
   if (have_limits) {
     uint32_t need_sb = paged ? 3u : 7u;
@@ -119,13 +115,13 @@ static PtShaftsPipe *pt_shafts_compile(Compute *g, PtShafts *sh, unsigned skey,
     "const hasFire=false;fn sampleVolume(p:vec3f)->vec4f {return vec4f(0); }\n"
     "const hasMedia=false;\n";
   size_t plen = sizeof prefix - 1u, hlen = strlen(header);
-  char *source = malloc(512u + plen + hlen + base_len + sizeof pt_shafts_wgsl);
+  char *source = malloc(1024u + plen + hlen + base_len + sizeof pt_shafts_wgsl);
   if (!source) return NULL;
   int n = 0;
   for (unsigned i = 0; i < flag_count; i++) {
-    int written = snprintf(source + n, 512 - n, "const has%s=%s;\n",
+    int written = snprintf(source + n, 1024 - n, "const has%s=%s;\n",
                            flags[i], (skey & (1u << i)) ? "true" : "false");
-    if (written < 0 || n + written >= 512) { free(source); return NULL; }
+    if (written < 0 || n + written >= 1024) { free(source); return NULL; }
     n += written;
   }
   size_t pos = (size_t)n;

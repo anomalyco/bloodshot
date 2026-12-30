@@ -5,7 +5,8 @@
 
 enum { MapsOn=1, GlossOn=2, GlassOn=4, DetailOn=8, CoatOn=16, AirOn=32, DiOn=64, GridOn=128,
        PaneOn=256, StarOn=512, PaintOn=1024, LocalOn=2048, SkinOn=4096, FiberOn=8192, FuzzOn=16384, PomOn=32768,
-       TriOn=65536, SpecAaOn=131072, Paged=262144, FireOn=524288, MediaOn=1048576, Cache=12 };
+       TriOn=65536, SpecAaOn=131072, AlphaOn=262144, DispersionOn=524288,
+       Paged=1048576, FireOn=2097152, MediaOn=4194304, Cache=12 };
 typedef struct {
   uint64_t used;
   unsigned key;
@@ -144,15 +145,19 @@ static unsigned capability(const Exposure *e) {
         (m->finish.w==BS_DRAW_INSTANCE && (m->aux_maps.x || m->aux_maps.y || m->aux_maps.z)) ||
         (m->finish.w==BS_DRAW_REGOLITH && m->lamp.y)) key|=MapsOn;
   }
+  if (w->alpha) key|=AlphaOn|MapsOn;
+  if (w->dispersion) key|=DispersionOn;
   if (!(key&MapsOn)) key&=~(TriOn|SpecAaOn);
-  if (e->control&Generic) key|=Paged-1;
+  // Keep DispersionOn exact even for Generic: it disables autoClearShadow().
+  if (e->control&Generic) key|=(Paged-1u)&~(unsigned)DispersionOn;
   if (e->media) key|=MediaOn;
   return key;
 }
 // A bounded LRU of entry points. A generic spatial PSO may include grid
 // and DI code but must never issue or compile these passes on an empty grid.
 static const char *const wgsl_flags[]={"Maps","Gloss","Glass","Detail","Coat","Air","DI","Grid","Pane","Star","Paint","Local",
-    "Skin","Fiber","Fuzz","Pom","Triplanar","SpecAa"};
+    "Skin","Fiber","Fuzz","Pom","Triplanar","SpecAa","Alpha","Dispersion"};
+static_assert((1u<<(sizeof wgsl_flags/sizeof wgsl_flags[0]))==Paged,"wgsl_flags must match Paged");
 static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool bake) {
   Kernels *p=sc->cache;
   for (unsigned i=0;i<Cache;i++) {
@@ -172,12 +177,12 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
     const char *media_hdr=key&MediaOn ? "const hasMedia=true;\n" : "const hasMedia=false;\n";
     const char *header=key&Paged ? pages : tables;
     size_t tlen=strlen(thermal),mlen=strlen(media_hdr),hlen=strlen(header);
-    char *source=malloc(512+tlen+mlen+hlen+sizeof kernels);
+    char *source=malloc(1024+tlen+mlen+hlen+sizeof kernels);
     if (!source) return NULL;
     int n=0;
     for (unsigned i=0;i<sizeof wgsl_flags/sizeof wgsl_flags[0];i++) {
-      int written=snprintf(source+n,512-n,"const has%s=%s;\n",wgsl_flags[i],key&(1u<<i) ? "true" : "false");
-      if (written<0 || n+written>=512) { free(source); return NULL; }
+      int written=snprintf(source+n,1024-n,"const has%s=%s;\n",wgsl_flags[i],key&(1u<<i) ? "true" : "false");
+      if (written<0 || n+written>=1024) { free(source); return NULL; }
       n+=written;
     }
     size_t pos=(size_t)n;

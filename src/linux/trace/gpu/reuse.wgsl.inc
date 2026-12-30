@@ -18,6 +18,7 @@ fn seed(@builtin(global_invocation_id) id:vec3u) {
     if(id.x>=cam.size.x || id.y>=cam.diRows) {return;}
     let p=vec2u(id.x,id.y+cam.diOrigin);
     let pixel=p.y*cam.size.x+p.x;
+    if(hasAlpha) {covKey=hash32(pixel+u32(cam.history.x)*0x9e3779b9u);}
     let l=lens(.5);
     let r=pinhole(l,p);
     let hit=intersect(r,.5,1u,far);

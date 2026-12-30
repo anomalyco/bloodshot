@@ -25,6 +25,7 @@ fn filterGlossyAlpha(prev:f32,lobeAlpha:f32,fg:f32)->f32 {
 }
 
 fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
+    if(hasAlpha) {covKey=hash32(n0.seed+n0.sample*0x85ebca6bu);}
     var n=n0;
     var sample=Sample(vec3f(0),vec3f(0),none,vec4f(0,0,0,60000),vec4f(1,1,1,-1),0.,0.,vec3f(0),vec3f(0),vec3f(0));
     let split=cam.quality.z>0.;
@@ -164,7 +165,8 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                     }
                 }
             } else {
-                if(medium.optic.w>0.) {flight=min(flight,-log(draw(n,key+4u))/medium.optic.w);}
+                let sr=select(medium.optic.w,peak(medium.scatter.xyz),hasAlpha && alphaBinding(medium)!=0.);
+                if(sr>0.) {flight=min(flight,-log(draw(n,key+4u))/sr);}
                 let att=exp(-sigmaA*flight);
                 let integral=select(vec3f(flight),(1.-att)/max(sigmaA,vec3f(1.e-6)),
                                     sigmaA>vec3f(1.e-6));
@@ -191,8 +193,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
             // The forward pass owns E→opaque→glass→tagged spot.
             if(receiver && caustic && inside==none &&
                ((m.finish.w==5. && m.lamp.z>0. && cam.reuse.z>0.) ||
-                (hasGlass && lambda==0. && cam.quality.z>0. && cam.history.y==0. && cam.limits.x>0. &&
-                 cam.reuse.z==0. && cam.quality.y>=4.))) {break;}
+                autoClearShadow())) {break;}
             var k=1.;
             if(pdf>0. && m.finish.w>0. && m.finish.w!=4.) {
                 let lr=Ray(r.o-r.d*lastDist,r.d);
@@ -317,7 +318,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 var d=r.d;
                 if(transmit) {
                     weight*=(tSlab/tt)*rt;
-                    let cs=((u32(m.offset.w)&512u)!=0u) || (cam.quality.z>0. && cam.history.y==0. && cam.limits.x>0. && cam.reuse.z==0. && cam.quality.y>=4. && m.optic.z==0.);
+                    let cs=((u32(m.offset.w)&512u)!=0u) || (autoClearShadow() && m.optic.z==0.);
                     if(cs && pdf>0.) {lastDist+=hit.t;}
                     else {if(!cs) {caustic=true;} pdf=0.;lastDist=0.;}
                     if(thinCross<16u) {thinCross++;maxDepth++;}

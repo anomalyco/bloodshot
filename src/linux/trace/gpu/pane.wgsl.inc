@@ -43,6 +43,11 @@ fn lastStretch(media:ptr<function,MediumStack>,t0:f32,t1:f32)->vec3f {
     }
     return vec3f(1.);
 }
+// Mirrors pt_clear_shadow() in world.h; hasDispersion excludes mixed dispersive scenes.
+fn autoClearShadow()->bool {
+    return hasGlass && !hasDispersion && cam.quality.z>0. && cam.history.y==0. &&
+           cam.limits.x>0. && cam.reuse.z==0. && cam.quality.y>=4.;
+}
 // skipped is true when the ray stepped through an ignored shadow_group caster.
 fn visibilitySkipped(r:Ray,dist:f32,time:f32,first:f32,skip:u32,star:u32)->VisHit {
     let toStar=hasStar && star!=none;
@@ -50,7 +55,7 @@ fn visibilitySkipped(r:Ray,dist:f32,time:f32,first:f32,skip:u32,star:u32)->VisHi
     var start=first;var trans=vec3f(1);var skipped=false;
     var media=MediumStack();var segStart=first;var transHits=0u;
     // A casing, transparent pane, or target star requires the nearest hit.
-    let clearShadow=hasGlass && cam.quality.z>0. && cam.history.y==0. && cam.limits.x>0. && cam.reuse.z==0. && cam.quality.y>=4.;
+    let clearShadow=autoClearShadow();
     let mask=select(2u,nearestShadow,toStar || skip!=0u || clearShadow || (hasPane && cam.panes!=0u));
     for(var k=0u;k<32u;k++) {
         let h=traverse(r,time,mask,start,end);
