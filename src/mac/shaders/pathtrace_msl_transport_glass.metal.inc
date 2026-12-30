@@ -204,7 +204,7 @@
                 bool tryGlassNee=inside<0 && surfDepth<4 && surfDepth+1<uint(cam.quality.y) && (!has_cryo || !cold.lo.w);
 #endif
                 if (tryGlassNee && planar_lights && !split_glass(cam))
-                    tryGlassNee=glass_nee_may_hit(objects,uint(cam.limits.y),ray_origin_err(pos,surf.geometric,surf.err),out);
+                    tryGlassNee=glass_nee_may_hit(bank,objects,uint(cam.limits.y),ray_origin_err(pos,surf.geometric,surf.err),out);
                 if (tryGlassNee) {
                     float3 start=ray_origin_err(pos,surf.geometric,surf.err);
                     PathHit spec=forward_first_hit(scene,objects,order,ray(start,out,0.f,INFINITY),reflection_mask,time);

@@ -150,21 +150,51 @@ void deposit(constant Camera &cam,Light value,thread float4 &a,thread float4 &b,
 // proved every visible non-star emitter is a static unit-square XY panel
 // (planar_lights). Rejects only rays that cannot hit any emitter, keeping
 // the actual first_hit result bit-identical.
-inline bool glass_nee_may_hit(device const Object *objects, uint lightCount, float3 start, float3 dir) {
+inline bool glass_nee_hit_box(float3 bmin, float3 bmax, float3 start, float3 inv,
+                              bool3 parallel, float3 extraPad) {
+    float3 a=bmin-start, b=bmax-start;
+    float3 pad=extraPad+1e-4f*max(float3(1.f),max(abs(a),abs(b)));
+    float3 t0=(a-pad)*inv;
+    float3 t1=(b+pad)*inv;
+    float3 nearT=select(min(t0,t1),float3(-INFINITY),parallel);
+    float3 farT=select(max(t0,t1),float3(INFINITY),parallel);
+    return max(0.f,max(nearT.x,max(nearT.y,nearT.z)))<=min(farT.x,min(farT.y,farT.z));
+}
+inline bool glass_nee_may_hit(device const MapBank &bank, device const Object *objects,
+                              uint lightCount, float3 start, float3 dir) {
     if (lightCount>kPanelLoopMax) {
         float2 x=as_type<float2>(objects[0].label.zw);
         float2 y=as_type<float2>(objects[1].label.zw);
         float2 z=as_type<float2>(objects[2].label.zw);
-        float3 a=float3(x.x,y.x,z.x)-start, b=float3(x.y,y.y,z.y)-start;
-        float3 pad=1e-4f*max(float3(1.f),max(abs(a),abs(b)));
         // A parallel slab can only enlarge the interval.
         bool3 parallel=abs(dir)<1e-20f;
         float3 inv=1.f/select(dir,float3(1.f),parallel);
-        a=(a-pad)*inv;
-        b=(b+pad)*inv;
-        float3 nearT=select(min(a,b),float3(-INFINITY),parallel);
-        float3 farT=select(max(a,b),float3(INFINITY),parallel);
-        return max(0.f,max(nearT.x,max(nearT.y,nearT.z)))<=min(farT.x,min(farT.y,farT.z));
+        if (!glass_nee_hit_box(float3(x.x,y.x,z.x),float3(x.y,y.y,z.y),start,inv,parallel,float3(0.f)))
+            return false;
+        if (use_light_tree(bank)) {
+            device const uint *raw=bank.lightTree;
+            device const LightTreeHeader *hdr=reinterpret_cast<device const LightTreeHeader *>(raw);
+            // Refine only when every panel is in the tree (no zero-weight light skipped).
+            if (hdr->finiteCount==lightCount && hdr->nodeCount>1u) {
+                device const LightTreeNode *nodes=reinterpret_cast<device const LightTreeNode *>(raw+16u);
+                uint nodeCount=hdr->nodeCount;
+                // Stackless pre-order DFS: a subtree with count leaves spans 2*count-1 nodes.
+                uint idx=1u;
+                [[unroll(1)]] for (uint step=0u; step<64u; ++step) {
+                    if (idx>=nodeCount) return false;
+                    float3 bmin=nodes[idx].bminFlux.xyz, bmax=nodes[idx].bmaxCosO.xyz;
+                    uint cnt=nodes[idx].meta.z;
+                    float3 extra=0.002f*(bmax-bmin)+float3(1e-3f);
+                    if (glass_nee_hit_box(bmin,bmax,start,inv,parallel,extra)) {
+                        if (cnt<=1u) return true;
+                        ++idx;
+                    } else {
+                        idx+=2u*max(cnt,1u)-1u;
+                    }
+                }
+            }
+        }
+        return true;
     }
     for (uint li=0; li<lightCount; ++li) {
         device const Object &lp=objects[li];

@@ -54,93 +54,94 @@ inline float lt_cos_sub(float sa, float ca, float sb, float cb) {
     return ca >= cb ? 1.f : clamp(ca * cb + sa * sb, -1.f, 1.f);
 }
 
-inline float lt_sin_sub(float sa, float ca, float sb, float cb) {
-    return ca >= cb ? 0.f : clamp(sa * cb - ca * sb, 0.f, 1.f);
-}
-
-inline float light_tree_importance(device const LightTreeNode &nd, float3 p, float3 n) {
+inline float light_tree_importance(device const LightTreeNode &nd, float3 p, float3 n, bool hasN) {
     float4 bf = nd.bminFlux;
     if (!(bf.w > 0.f)) return 0.f;
     float4 bo = nd.bmaxCosO;
-    float4 ae = nd.axisCosE;
-    uint flags = nd.meta.w;
     float3 bmin = bf.xyz, bmax = bo.xyz;
     float3 pc = 0.5f * (bmin + bmax);
     float3 halfExt = 0.5f * (bmax - bmin);
-    float r2 = dot(halfExt, halfExt);
     float3 toC = pc - p;
     float d2c = dot(toC, toC);
-    float3 dBox = p - clamp(p, bmin, bmax);
-    float d2box = dot(dBox, dBox);
-    bool hasN = dot(n, n) > 0.25f;
-    bool omni = (flags & kLightTreeOmni) != 0u;
-    bool two = (flags & kLightTreeTwoSided) != 0u;
-    float scaleEps = 1e-5f * max(1.f, sqrt(d2c) + sqrt(r2));
-
+    float r2 = dot(halfExt, halfExt);
     float maxNd = 0.f;
     if (hasN) {
         maxNd = dot(n, toC) + dot(abs(n), halfExt);
-        if (maxNd <= -scaleEps) return 0.f;
+        // Conservative sqrt-free horizon test: (sqrt(d2c) + sqrt(r2))^2 <= 2*(d2c + r2).
+        if (maxNd < -1e-5f && maxNd * maxNd > 2e-10f * (d2c + r2)) return 0.f;
     }
-    float cosO = bo.w, cosE = ae.w;
-    float sinO = sqrt(max(0.f, 1.f - cosO * cosO));
-    if (!omni && !two && cosO > 0.f && cosE >= 0.f) {
-        float sinE = sqrt(max(0.f, 1.f - cosE * cosE));
-        float cosOE = cosO * cosE - sinO * sinE;
-        if (cosOE >= 0.f) {
-            float maxAd = -dot(ae.xyz, toC) + dot(abs(ae.xyz), halfExt);
-            float req = max(0.f, cosOE - 2e-4f) * sqrt(d2box);
-            if (maxAd <= req - scaleEps) return 0.f;
-        }
-    }
-    float emitF = 1.f, recvF = 1.f;
-    if (d2c > r2 * 1.0002f && d2c > 1e-20f) {
-        float invDc = rsqrt(d2c);
-        float3 wi = toC * invDc;
-        float sinU = min(1.f, sqrt(r2) * invDc);
-        float cosU = sqrt(max(0.f, 1.f - sinU * sinU));
-        if (!omni) {
-            float cosT = -dot(ae.xyz, wi);
-            if (two) cosT = abs(cosT);
-            cosT = clamp(cosT, -1.f, 1.f);
-            float sinT = sqrt(max(0.f, 1.f - cosT * cosT));
-            float cosT1 = lt_cos_sub(sinT, cosT, sinO, cosO);
-            float sinT1 = lt_sin_sub(sinT, cosT, sinO, cosO);
-            float cosTp = lt_cos_sub(sinT1, cosT1, sinU, cosU);
-            if (cosTp <= cosE - 2e-4f) return 0.f;
-            emitF = cosE >= 0.f ? max(cosTp, 1e-4f) : max(cosTp, 0.25f);
-        }
-        if (hasN) {
-            float cosI = clamp(dot(n, wi), -1.f, 1.f);
-            float sinI = sqrt(max(0.f, 1.f - cosI * cosI));
-            float cosIp = lt_cos_sub(sinI, cosI, sinU, cosU);
-            if (cosIp <= -2e-4f) return 0.f;
-            recvF = max(cosIp, 1e-4f);
-        }
-    } else {
-        if (hasN && d2box > 1e-12f) {
-            float c = maxNd * rsqrt(max(d2box, maxNd * maxNd));
-            recvF = clamp(c, 1e-4f, 1.f);
-        }
-        if (!omni && !two && cosO > 0.9999f && cosE >= 0.f && d2box > 1e-12f) {
-            float ad = -dot(ae.xyz, toC) + dot(abs(ae.xyz), halfExt);
-            float c = ad * rsqrt(max(d2box, ad * ad));
-            emitF = clamp(c, 1e-4f, 1.f);
+    float4 ae = nd.axisCosE;
+    uint flags = nd.meta.w;
+    bool omni = (flags & kLightTreeOmni) != 0u;
+    bool two = (!has_one_sided_lights && !has_spot_lights && !has_point_lights) ||
+               (flags & kLightTreeTwoSided) != 0u;
+    float cosO = bo.w;
+    float cosE = (has_spot_lights || has_point_lights) ? ae.w : 0.f;
+    float maxAd = 0.f, sinO2 = 0.f;
+    if (!omni) {
+        float ad = -dot(ae.xyz, toC);
+        float aExt = dot(abs(ae.xyz), halfExt);
+        maxAd = (two ? abs(ad) : ad) + aExt;
+        sinO2 = max(0.f, 1.f - cosO * cosO);
+        if (!two && cosO > 0.f && cosE >= 0.f) {
+            if ((has_spot_lights || has_point_lights) && cosE > 0.f &&
+                cosO * cosO + cosE * cosE > 1.f) {
+                float cosOE = cosO * cosE - sqrt(sinO2 * max(0.f, 1.f - cosE * cosE));
+                float req = max(0.f, cosOE - 2e-4f);
+                if (maxAd < -1e-5f && maxAd * maxAd > 2e-10f * (d2c + r2)) return 0.f;
+                if (req > 0.f) {
+                    float3 dBox = p - clamp(p, bmin, bmax);
+                    float d2box = dot(dBox, dBox);
+                    float eps = 1e-5f * (1.f + abs(toC.x) + abs(toC.y) + abs(toC.z) +
+                                         halfExt.x + halfExt.y + halfExt.z);
+                    float lhs = maxAd + eps;
+                    if (lhs <= 0.f || lhs * lhs <= (req * req) * d2box) return 0.f;
+                }
+            } else if (maxAd < -1e-5f) {
+                // For cosE >= 0, cos(theta_o + theta_e) >= -sin(theta_o).
+                // By AM-GM, 1.002*sinO^2 + 2.1e-5 >= (sinO + 2e-4)^2 for all sinO in [0, 1].
+                float3 far = abs(toC) + halfExt;
+                float d2max = dot(far, far);
+                float bound2 = cosO >= 1.f ? 4e-8f : (1.002f * sinO2 + 2.1e-5f);
+                if (maxAd * maxAd > bound2 * d2max) return 0.f;
+            }
         }
     }
     float d2eff = max(d2c, max(0.25f * r2, 1e-4f));
-    float imp = (bf.w * emitF * recvF) / d2eff;
+    float invD = rsqrt(d2eff);
+    float emitF = 1.f, recvF = 1.f;
+    float invAng = invD;
+    bool haveAng = d2c >= 1e-4f;
+    if (d2c <= 9.f * r2) {
+        float3 dBox = max(abs(toC) - halfExt, float3(0.f));
+        float d2box = dot(dBox, dBox);
+        haveAng = d2box > 1e-12f;
+        if (haveAng) invAng = as_type<float>(0x5f3759dfu - (as_type<uint>(d2box) >> 1));
+    }
+    if (haveAng) {
+        if (hasN) recvF = clamp(maxNd * invAng, 1e-4f, 1.f);
+        if (!omni && cosO > 0.f && (d2c > r2 * 1.0002f || (!two && cosO > 0.9999f && cosE >= 0.f))) {
+            // Fast ~3.5% minimax sqrt estimate for the positive weight only (never used to cull).
+            float sinO = sinO2 > 1e-12f
+                ? as_type<float>((as_type<uint>(sinO2) >> 1) + 0x1fbb4f2eu)
+                : 0.f;
+            float cosT = maxAd * (maxAd > 0.f ? invAng : invD);
+            float floorE = ((has_spot_lights || has_point_lights) && cosE < 0.f) ? 0.25f : 1e-4f;
+            emitF = clamp(cosT * cosO + sinO, floorE, 1.f);
+        }
+    }
+    float imp = (bf.w * emitF * recvF) * (invD * invD);
     // Bit-level check stays intact under MTLMathModeFast.
     uint bits = as_type<uint>(imp);
-    if (bits >= 0x80000000u || bits == 0u || bits > 0x7f800000u) return 0.f;
-    return bits == 0x7f800000u ? 1e30f : min(imp, 1e30f);
+    if (bits > 0x7f800000u) return 0.f;
+    return bits == 0x7f800000u ? 1e30f : clamp(imp, 1e-30f, 1e30f);
 }
 
 inline float light_tree_branch_prob(device const LightTreeNode &left,
                                     device const LightTreeNode &right,
-                                    float3 p, float3 n) {
-    float wl = light_tree_importance(left, p, n);
-    float wr = light_tree_importance(right, p, n);
+                                    float3 p, float3 n, bool hasN) {
+    float wl = light_tree_importance(left, p, n, hasN);
+    float wr = light_tree_importance(right, p, n, hasN);
     if (wl <= 0.f && wr <= 0.f) {
         wl = left.bminFlux.w;
         wr = right.bminFlux.w;
@@ -148,8 +149,8 @@ inline float light_tree_branch_prob(device const LightTreeNode &left,
     }
     if (wr <= 0.f) return 1.f;
     if (wl <= 0.f) return 0.f;
-    float pl = (wl >= wr) ? (1.f / (1.f + wr / wl)) : ((wl / wr) / (1.f + wl / wr));
-    return clamp(pl, 1e-6f, 1.f - 1e-6f);
+    // Positive weights and node fluxes stay in [1e-30, 1e30], so wl + wr cannot overflow.
+    return clamp(wl / (wl + wr), 1e-6f, 1.f - 1e-6f);
 }
 
 // Stackless O(log N) single-sample descent. `u` is conditional on not choosing
@@ -160,7 +161,7 @@ inline bool light_tree_sample(device const MapBank &bank, device const Object *o
     device const uint *raw = bank.lightTree;
     device const LightTreeHeader *hdr = reinterpret_cast<device const LightTreeHeader *>(raw);
     u = clamp(u, 0.f, 1.f - 0x1p-24f);
-    if (hdr->distantCount > 0u && u < hdr->pDistantCond) {
+    if ((has_stars || has_dir_lights) && hdr->distantCount > 0u && u < hdr->pDistantCond) {
         float ud = min(u / hdr->pDistantCond, 1.f - 0x1p-24f);
         device const LightTreeDistant *dist =
             reinterpret_cast<device const LightTreeDistant *>(raw + hdr->distantOffset);
@@ -174,7 +175,7 @@ inline bool light_tree_sample(device const MapBank &bank, device const Object *o
         outPmf = objects[outIdx].ny.w;
         return outPmf > 0.f;
     }
-    if (hdr->pDistantCond > 0.f) {
+    if ((has_stars || has_dir_lights) && hdr->pDistantCond > 0.f) {
         float pf = 1.f - hdr->pDistantCond;
         if (pf <= 0.f) return false;
         u = min((u - hdr->pDistantCond) / pf, 1.f - 0x1p-24f);
@@ -183,6 +184,7 @@ inline bool light_tree_sample(device const MapBank &bank, device const Object *o
         reinterpret_cast<device const LightTreeNode *>(raw + 16u);
     uint idx = 0u;
     float pmf = 1.f;
+    bool hasN = dot(n, n) > 0.25f;
     uint guard = hdr->maxDepth + 2u;
     [[unroll(1)]] for (uint step = 0u; step < guard; ++step) {
         uint4 meta = nodes[idx].meta;
@@ -192,21 +194,15 @@ inline bool light_tree_sample(device const MapBank &bank, device const Object *o
             return outPmf > 0.f;
         }
         uint li = idx + 1u, ri = meta.x;
-        float pl = light_tree_branch_prob(nodes[li], nodes[ri], p, n);
-        if (pl >= 1.f) {
-            idx = li;
-        } else if (pl <= 0.f) {
-            idx = ri;
-        } else if (u < pl) {
-            u = min(u / pl, 1.f - 0x1p-24f);
-            pmf *= pl;
-            idx = li;
-        } else {
-            float pr = 1.f - pl;
-            u = min((u - pl) / pr, 1.f - 0x1p-24f);
-            pmf *= pr;
-            idx = ri;
+        float pl = light_tree_branch_prob(nodes[li], nodes[ri], p, n, hasN);
+        bool goLeft = (pl >= 1.f) || (pl > 0.f && u < pl);
+        float prob = goLeft ? pl : (1.f - pl);
+        float num = goLeft ? u : (u - pl);
+        if (prob < 1.f) {
+            u = min(num / prob, 1.f - 0x1p-24f);
+            pmf *= prob;
         }
+        idx = goLeft ? li : ri;
     }
     return false;
 }
@@ -222,12 +218,13 @@ inline float light_tree_pmf(device const MapBank &bank, float3 p, float3 n, uint
         reinterpret_cast<device const LightTreeNode *>(raw + 16u);
     uint idx = 0u;
     float pmf = 1.f;
+    bool hasN = dot(n, n) > 0.25f;
     uint guard = hdr->maxDepth + 2u;
     [[unroll(1)]] for (uint step = 0u; step < guard; ++step) {
         uint4 meta = nodes[idx].meta;
         if (meta.z <= 1u) return hdr->pFiniteJoint * pmf;
         uint li = idx + 1u, ri = meta.x;
-        float pl = light_tree_branch_prob(nodes[li], nodes[ri], p, n);
+        float pl = light_tree_branch_prob(nodes[li], nodes[ri], p, n, hasN);
         uint4 lmeta = nodes[li].meta;
         if (rank < lmeta.y + lmeta.z) {
             pmf *= pl;
