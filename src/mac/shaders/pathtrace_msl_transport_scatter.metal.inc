@@ -119,7 +119,8 @@
             Response a=studio_mis ? studio_light(scene,order,objects,vertices,indices,bank,cam,origin,v,m,
                                         vars.xyz,max(spread,.32f*rough),time,surfDepth,last,directGroup) :
                 direct_light(scene,objects,bank,cam,env,cdf,origin,v,m,vars.xyz,last,time,
-                             pixel,hash32(salt+s*2039u),airKey+3,reuse ? (aired+hit.distance) : 0.f,samples,guides,directGroup
+                             pixel,hash32(salt+s*2039u),airKey+3,reuse ? (aired+hit.distance) : 0.f,samples,guides,directGroup,
+                             (!last && depth<limit) ? (limit-1u-depth) : 0u,16u-min(thinCrossings,16u),&media
 #if !BS_SURFACE_ONLY
                              ,hot,cold,aether.excl,uint(aether.gndRad.w),aether.sunRad.w>0.5f,aether.ext.look1.w
 #endif

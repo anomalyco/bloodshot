@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # Example resolution, incremental rebuild detection, compilation, warmup, and test runner.
-# Sourced by scripts/bloodshot.
+# Sourced by scripts/bloodshot and the standalone tool launchers.
 
 resolve_example() {
   local raw="${1:-}"
@@ -286,6 +286,74 @@ build_tool() {
     publish_build "$built" "$bin" "$stage/started" "${inputs[@]}"
   ) >&2
 }
+
+# Detect Windows (MSYS/Cygwin) and load target/win/env.sh while keeping caller
+# BLOOD_BIN and BLOOD_STD_STORE overrides.
+bs_init_launcher_host() {
+  case "${OSTYPE:-$(uname -s 2>/dev/null || echo unknown)}" in
+    msys*|cygwin*|win32|MINGW*|MSYS*|CYGWIN*)
+      WINDOWS=1
+      BIN_SUFFIX=".exe"
+      BLOODSHOT_NATIVE_ROOT="${BLOODSHOT_NATIVE_ROOT:-$(cygpath -w "$ROOT" 2>/dev/null || printf '%s' "$ROOT")}"
+      export BLOODSHOT_NATIVE_ROOT
+      if [[ -f "$ROOT/target/win/env.sh" ]]; then
+        local _bs_caller_bin="${BLOOD_BIN:-}" _bs_caller_store="${BLOOD_STD_STORE:-}"
+        # shellcheck disable=SC1091
+        source "$ROOT/target/win/env.sh"
+        if [[ -n "$_bs_caller_bin" ]]; then export BLOOD_BIN="$_bs_caller_bin"; fi
+        if [[ -n "$_bs_caller_store" ]]; then export BLOOD_STD_STORE="$_bs_caller_store"; fi
+      fi
+      ;;
+    *) WINDOWS=0; BIN_SUFFIX="" ;;
+  esac
+}
+
+# Return 0 when a launcher binary is missing, not executable, mismatched for
+# BLOOD_CPU (on Windows), or older by mtime than any remaining input path.
+bs_launcher_stale() {
+  local bin="$1" f
+  shift
+  is_blood_binary "$bin" || return 0
+  for f in "$@"; do
+    [[ "$f" -nt "$bin" ]] && return 0
+  done
+  return 1
+}
+
+# Build a launcher binary into target/<name>${BIN_SUFFIX:-} via a private staging
+# directory. Runs in a subshell so the EXIT trap cleans up `stage` without
+# clobbering caller traps (and avoids Bash 3.2 unwinding locals before EXIT).
+# Nested tool workspaces (workdir != ROOT) unset BLOOD_DB; root-workspace builds
+# forward BLOOD_DB via --db. Pass a non-empty rebuild_cmd for Linux UI binaries
+# to hold the compiler lock and reject the headerless pkg/ui/linux stub.
+bs_build_launcher() (
+  local tag="$1" name="$2" workdir="$3" entry="$4" rebuild_cmd="${5:-}"
+  local bin="$ROOT/target/${name}${BIN_SUFFIX:-}"
+  local -a db_args=()
+  reject_dir_bin "$bin" || return 1
+  mkdir -p "$ROOT/target"
+  stage="$(mktemp -d "$ROOT/target/.${tag}-build.XXXXXX")"
+  trap 'rm -rf "$stage"' EXIT
+  if [[ "$workdir" == "$ROOT" && -n "${BLOOD_DB:-}" ]]; then
+    db_args=(--db "$BLOOD_DB")
+  fi
+  (
+    cd "$workdir"
+    if [[ "$workdir" != "$ROOT" ]]; then
+      unset BLOOD_DB
+    elif [[ -n "$rebuild_cmd" && "${OSTYPE:-}" == linux* ]]; then
+      lock_compiler
+    fi
+    "$BLOOD" ${db_args[@]+"${db_args[@]}"} build "$entry" -o "$stage/$name" >&2
+  )
+  built="$stage/$name"
+  [[ -f "$built" ]] || built="$stage/${name}${BIN_SUFFIX:-}"
+  if [[ -n "$rebuild_cmd" && "${OSTYPE:-}" == linux* ]]; then
+    reject_linux_ui_stub_bin "$built" "$name" "$rebuild_cmd"
+  fi
+  reject_dir_bin "$bin" || return 1
+  bs_publish_binary "$built" "$bin"
+)
 
 # The project audio worker is a standalone C filter, not a Blood entry point.
 build_varispeed() (

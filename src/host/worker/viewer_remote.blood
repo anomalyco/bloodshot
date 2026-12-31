@@ -1,0 +1,330 @@
+/// Inline-framed stdout transport (`--view-worker WxH -`) and direct-exec SSH remote worker bridge
+/// (`--remote <host> [--remote-cwd <dir>]`) for `bloodshot.viewer`.
+///
+/// Inline framing (active when `OUT == "-"`):
+/// - Successful, non-cancelled `render` replies emit one `\n`-terminated JSONL header line (still
+///   capped at 2 MiB on the client) carrying `"inline_bytes":N,"codec":"bgra"`, immediately
+///   followed on stdout by exact `N == w * h * 4` tight BGRA8 bytes (`w, h in 16..=4096`,
+///   `N <= 64 MiB`). No `out_bgra` file is created on disk.
+/// - Error replies (`{"ok":false,...}`), cancelled renders, and non-`render` replies never emit
+///   payload bytes. `select` and `export_glb` fail with a clear `Cli` error in inline mode.
+/// - On the client, any invalid header/codec/length, EOF, or timeout on an inline render reply
+///   resets and stops the worker so JSONL framing can never desync.
+///
+/// Remote launch spawns `ssh` directly via `wc_spawn_piped` (never a local `sh -c`), validates
+/// `host` and remote paths, and POSIX-shell-quotes `remote_bin` and `remote_cwd` with
+/// `std.os.shell_quote` for the remote shell.
+namespace bloodshot
+
+priv const VW_INLINE_OUT: str = "-"
+priv const VW_INLINE_CODEC: str = "bgra"
+priv const VW_INLINE_MAX_BYTES: u64 = 67_108_864u64
+priv const VW_INLINE_WRITE_CHUNK: u64 = 1_048_576u64
+priv const VW_INLINE_READ_CHUNK: u64 = 65_536u64
+
+/// Pending inline BGRA8 payload staged by `vw_publish` for the current `render` reply.
+priv struct VwInline {
+    buf: std.bytes.Bytes
+    len: u64 = 0u64
+    marked: bool = false
+}
+
+/// Optional SSH remote worker configuration (`host == ""` means local mode).
+priv struct ViewerRemote {
+    host: str = ""
+    cwd: str = ""
+    /// SSH executable invoked directly via `wc_spawn_piped` (overridable in unit tests).
+    ssh_bin: str = "ssh"
+}
+
+priv fn vw_inline_new() -> VwInline {
+    VwInline { buf: std.bytes.Bytes.new() }
+}
+
+priv fn vw_is_inline(out: str) -> bool { out == VW_INLINE_OUT }
+
+priv fn vr_is_active(rem: ViewerRemote) -> bool { rem.host.len > 0 }
+
+priv fn vw_publish_inline(mut w: ViewWorker, part: u32) needs { Host } {
+    let bytes = w.spec.frame_bytes()
+    if part == VIEWER_NO_PART {
+        w.inline.marked = false
+        w.inline.len = bytes
+        return
+    }
+    w.inline.buf.clear()
+    w.inline.buf.push_bytes(w.pixels.view_of()[0..bytes])
+    let dst = w.inline.buf.slice_mut(0u64, bytes)
+    let _ = Host.scene3d_outline(part, w.width.to_u64().to_u32(), w.height.to_u64().to_u32(), mut dst)
+    w.inline.marked = true
+    w.inline.len = bytes
+}
+
+priv fn vw_push_inline_fields(mut reply: std.bytes.Bytes, bytes: u64) {
+    reply.push_str(",\"inline_bytes\":$bytes,\"codec\":\"$VW_INLINE_CODEC\"")
+}
+
+/// Writes all of `bytes` to unbuffered stdout in bounded chunks (`SystemStdio.write_out` loops on
+/// short writes and retries `EINTR` directly on descriptor 1 / Win32 stdout).
+priv fn vw_write_reply(bytes: [u8]) needs { std.sys.Stdio } fails { Error } {
+    let off = 0u64
+    while off < bytes.len {
+        let end = std.num.min<u64>(off + VW_INLINE_WRITE_CHUNK, bytes.len)
+        try { std.sys.Stdio.write_out(bytes[off..end])? } catch {
+            std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot write viewer worker reply")
+        }
+        off = end
+    }
+}
+
+/// Writes the JSONL reply line, immediately followed by any staged inline BGRA8 payload.
+priv fn vw_flush_reply(mut w: ViewWorker) needs { std.sys.Stdio } fails { Error } {
+    let n = w.inline.len
+    let marked = w.inline.marked
+    w.inline.len = 0u64
+    w.inline.marked = false
+    vw_write_reply(w.reply.view_of())?
+    if n > 0u64 && vw_is_inline(w.out) {
+        if marked {
+            vw_write_reply(w.inline.buf.view_of()[0..n])?
+        } else {
+            vw_write_reply(w.pixels.view_of()[0..n])?
+        }
+    }
+}
+
+priv fn wc_has_key(val: std.json.Value, key: str) -> bool {
+    try { let _ = val.get(key)?; true } catch { std.NotFound { .. } => false }
+}
+
+/// Validates an inline `render` reply's dimensions, codec, and exact byte count before allocating.
+priv fn wc_validate_inline(val: std.json.Value, rw: u32, rh: u32) -> u64 fails { Error } {
+    if rw < VW_DIM_MIN || rw > VW_DIM_MAX || rh < VW_DIM_MIN || rh > VW_DIM_MAX {
+        fail err(ErrorKind.Io, "worker inline frame ${rw}x${rh} out of range ${VW_DIM_MIN}..=${VW_DIM_MAX}")
+    }
+    let codec = wc_req_str(val, "render", "codec")?
+    if codec != VW_INLINE_CODEC {
+        fail err(ErrorKind.Io, "worker inline reply has unsupported codec ${std.json.encode(codec)}")
+    }
+    let n = wc_req_u64(val, "render", "inline_bytes")?
+    if n > VW_INLINE_MAX_BYTES {
+        fail err(ErrorKind.Io, "worker inline_bytes=$n exceeds 64 MiB limit")
+    }
+    let expected = rw.to_u64() * rh.to_u64() * 4u64
+    if n != expected {
+        fail err(ErrorKind.Io, "worker inline_bytes=$n does not match expected $expected")
+    }
+    n
+}
+
+priv fn wc_read_chunk(fd: i32, rem_ms: i32, mut dst: [u8]) -> u64
+    needs { std.os.Libc, Host } fails { Error } {
+    if std.os.target() is .Windows | .Wasm {
+        if !(std.os.target() is .Windows) {
+            fail err(ErrorKind.Io, "worker poll unavailable on this platform")
+        }
+        let got = Host.project_fd_read(fd, rem_ms, mut dst)
+        if got == -1 { fail err(ErrorKind.Io, "worker inline payload timed out") }
+        if got < 0 { fail err(ErrorKind.Io, "worker read failed (code $got)") }
+        return got.to_u64()
+    }
+    loop {
+        let fds = std.os.poll_batch(fd, std.os.POLLIN)
+        let ready = try { std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), rem_ms)? } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { continue } else {
+                fail err(ErrorKind.Io, "worker poll failed (errno $code)")
+            }
+        }
+        if ready <= 0 { fail err(ErrorKind.Io, "worker inline payload timed out") }
+        return try { std.sys.read_raw(fd, mut dst)? } catch {
+            std.os.Errno { code } => fail err(ErrorKind.Io, "worker read failed (errno $code)")
+        }
+    }
+}
+
+priv fn wc_read_exact_inner(mut w: WorkerChild, need: u64, timeout_ms: u64) -> std.bytes.Bytes
+    needs { std.os.Libc, std.sys.Clock, Host } fails { Error } {
+    if need > VW_INLINE_MAX_BYTES {
+        fail err(ErrorKind.Io, "worker inline_bytes=$need exceeds 64 MiB limit")
+    }
+    let out = std.bytes.Bytes.zeroed(need)
+    let filled = 0u64
+    let buf_n = w.read_buf.len()
+    if buf_n > 0u64 {
+        let take = std.num.min<u64>(buf_n, need)
+        let dst0 = out.slice_mut(0u64, take)
+        for i in 0..take { dst0[i] = w.read_buf[i] }
+        if take == buf_n {
+            w.read_buf.clear()
+        } else {
+            let rest: Vec<u8> = Vec.with_capacity(buf_n - take)
+            for i in take..buf_n { rest.push(w.read_buf[i]) }
+            w.read_buf = move rest
+        }
+        filled = take
+    }
+    if filled == need { return out }
+    if w.out_fd < 0 { fail err(ErrorKind.Io, "worker not running") }
+    let start_ns = std.sys.Clock.now()
+    let limit_ns = clamp_timeout_ms(timeout_ms).to_u64() * 1_000_000u64
+    while filled < need {
+        let now = std.sys.Clock.now()
+        let elapsed = if now >= start_ns { now - start_ns } else { 0u64 }
+        if elapsed >= limit_ns { fail err(ErrorKind.Io, "worker inline payload timed out") }
+        let rem_ms = clamp_timeout_ms((limit_ns - elapsed) / 1_000_000u64 + 1u64)
+        let end = std.num.min<u64>(filled + VW_INLINE_READ_CHUNK, need)
+        let dst = out.slice_mut(filled, end)
+        let got = wc_read_chunk(w.out_fd, rem_ms, mut dst)?
+        if got == 0u64 {
+            fail err(ErrorKind.Io, "worker closed stdout mid-frame ($filled < $need)")
+        }
+        filled += got
+    }
+    out
+}
+
+/// Reads exact `need` bytes from `w.read_buf` followed by `w.out_fd`, preserving any trailing
+/// bytes of a subsequent reply in `w.read_buf`. Resets `w` on any error, EOF, or timeout.
+priv fn wc_read_exact(mut w: WorkerChild, need: u64, timeout_ms: u64) -> std.bytes.Bytes
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock, Host } fails { Error } {
+    try { wc_read_exact_inner(mut w, need, timeout_ms)? } catch {
+        e => { wc_reset(mut w); fail e }
+    }
+}
+
+/// Parses a non-cancelled `ok:true` `render` reply and loads its BGRA8 frame (either inline from
+/// stdout or from `w.out_bgra`) into tight straight-alpha RGBA8 `dst_rgba`.
+priv fn wc_finish_render(
+    mut w: WorkerChild, val: std.json.Value, ew: u32, eh: u32, t0: u64, timeout_ms: u64, mut dst_rgba: Vec<u8>,
+) -> WorkerFrameMeta needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock, Host } fails { Error } {
+    let has_inline = wc_has_key(val, "inline_bytes") || wc_has_key(val, "codec")
+    if !has_inline && !vw_is_inline(w.out_bgra) {
+        let rw = wc_parse_reply_dim(val, "w", ew)?
+        let rh = wc_parse_reply_dim(val, "h", eh)?
+        let meta = wc_parse_render_meta(val, rw, rh)?
+        let need = rw.to_u64() * rh.to_u64() * 4u64
+        let t1 = std.sys.Clock.now()
+        let t2 = worker_read_image(w, need, mut dst_rgba)?
+        let t3 = std.sys.Clock.now()
+        meta.rpc_us = wc_us_since(t0, t1); meta.read_us = wc_us_since(t1, t2); meta.swizzle_us = wc_us_since(t2, t3)
+        return meta
+    }
+    try {
+        if !has_inline { fail err(ErrorKind.Io, "inline worker render reply missing 'inline_bytes'") }
+        let rw = wc_parse_reply_dim(val, "w", ew)?
+        let rh = wc_parse_reply_dim(val, "h", eh)?
+        let meta = wc_parse_render_meta(val, rw, rh)?
+        let need = wc_validate_inline(val, rw, rh)?
+        let t1 = std.sys.Clock.now()
+        let raw = wc_read_exact(mut w, need, timeout_ms)?
+        if dst_rgba.len() != need { dst_rgba = Vec.filled(need, 255u8) }
+        let t2 = std.sys.Clock.now()
+        viewer_swizzle(raw.view_of()[0..need], mut dst_rgba)
+        let t3 = std.sys.Clock.now()
+        meta.rpc_us = wc_us_since(t0, t1); meta.read_us = wc_us_since(t1, t2); meta.swizzle_us = wc_us_since(t2, t3)
+        meta
+    } catch {
+        e => { wc_reset(mut w); fail e }
+    }
+}
+
+priv fn vr_validate_host(host: str) fails { Error } {
+    if host.len == 0 { fail err(ErrorKind.Cli, "--remote host must not be empty") }
+    if host.byte(0) == '-' { fail err(ErrorKind.Cli, "--remote host must not start with '-'") }
+    for i in 0..host.len {
+        let b = host.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            fail err(ErrorKind.Cli, "--remote host must not contain whitespace or control characters")
+        }
+    }
+}
+
+priv fn vr_validate_remote_path(label: str, path: str) fails { Error } {
+    if path.len == 0 { fail err(ErrorKind.Cli, "$label must not be empty") }
+    for i in 0..path.len {
+        let b = path.byte(i)
+        if b == 0u8 || b == '\n' || b == '\r' {
+            fail err(ErrorKind.Cli, "$label must not contain NUL or newline")
+        }
+    }
+}
+
+/// Builds the direct `ssh` executable and argv for a remote `--view-worker WxH -` session.
+/// OpenSSH joins remote arguments on the remote shell, so `remote_bin` and optional `rem.cwd` are
+/// POSIX-shell-quoted via `std.os.shell_quote`; no local `sh -c` is ever invoked.
+priv fn vr_ssh_argv(rem: ViewerRemote, remote_bin: str, w: u32, h: u32) -> (str, Vec<str>) fails { Error } {
+    vr_validate_host(rem.host)?
+    vr_validate_remote_path("remote binary", remote_bin)?
+    let qbin = std.os.shell_quote(remote_bin)
+    let cmd = if rem.cwd.len > 0 {
+        vr_validate_remote_path("--remote-cwd", rem.cwd)?
+        let qdir = std.os.shell_quote(rem.cwd)
+        "cd $qdir && exec $qbin --view-worker ${w}x${h} -"
+    } else {
+        "exec $qbin --view-worker ${w}x${h} -"
+    }
+    let prog = if rem.ssh_bin.len > 0 { rem.ssh_bin.clone() } else { "ssh" }
+    let argv: Vec<str> = [
+        prog.clone(), "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15",
+        "--", rem.host.clone(), move cmd,
+    ]
+    (move prog, move argv)
+}
+
+/// Opens a remote `--view-worker WxH -` over `ssh` with no `--still` fallback.
+priv fn wc_open_remote_with_timeout(
+    mut w: WorkerChild, rem: ViewerRemote, remote_bin: str, ctrl_dir: str, req_w: u32, req_h: u32, timeout_ms: u64,
+) -> WorkerInfo needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock, Host } fails { Error } {
+    worker_stop(mut w)
+    let ew = glb_even_dim(req_w); let eh = glb_even_dim(req_h)
+    let (prog, argv) = vr_ssh_argv(rem, remote_bin, ew, eh)?
+    let base = wc_abs_path(ctrl_dir)
+    w.bin_path = remote_bin.clone(); w.workdir = rem.cwd.clone()
+    w.cmd_dir = std.path.join_in(std.path.host_flavor(), base, "cmd")
+    w.out_bgra = VW_INLINE_OUT; w.out_png = ""
+    w.w = ew; w.h = eh
+    let (pid, ifd, ofd) = wc_spawn_piped(prog, argv, "")?
+    w.pid = pid; w.in_fd = ifd; w.out_fd = ofd; w.active = true
+    let line_opt = wc_probe_info(mut w, timeout_ms)?
+    if line_opt is .Some(line) {
+        let info = try { wc_parse_info(wc_parse_reply(line)?)? } catch { e => { worker_stop(mut w); fail e } }
+        w.progressive = info.progressive
+        return info
+    }
+    wc_reset(mut w)
+    fail err(ErrorKind.Io, "remote worker '${rem.host}:$remote_bin' closed stdout without replying")
+}
+
+priv fn vr_open_worker(
+    mut w: WorkerChild, rem: ViewerRemote, bin: str, workdir: str, ctrl_dir: str, rw: u32, rh: u32,
+) -> WorkerInfo needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock, Host } fails { Error } {
+    if vr_is_active(rem) {
+        wc_open_remote_with_timeout(mut w, rem, bin, ctrl_dir, rw, rh, 15_000u64)?
+    } else {
+        worker_open(mut w, bin, workdir, ctrl_dir, rw, rh)?
+    }
+}
+
+priv fn vr_detect_kind(path: str, root: str, remote_active: bool) -> str needs { std.sys.Fs } {
+    if !remote_active { return ipc_detect_kind_in(path, root) }
+    if vj_ends_ci(path, ".glb") || vj_ends_ci(path, ".gltf") { return "glb" }
+    if vj_ends_ci(path, ".png") || vj_ends_ci(path, ".jpg") || vj_ends_ci(path, ".jpeg")
+        || vj_ends_ci(path, ".webp") || vj_ends_ci(path, ".heic") { return "image" }
+    if vj_ends_ci(path, ".mp4") || vj_ends_ci(path, ".mov") || vj_ends_ci(path, ".m4v")
+        || vj_ends_ci(path, ".webm") || vj_ends_ci(path, ".mkv") { return "video" }
+    "binary"
+}
+
+priv fn vr_normalize_item(mut it: ViewerItem, remote_active: bool) needs { std.sys.Fs } {
+    if !remote_active { viewer_normalize_item(mut it); return }
+    if it.kind.len == 0 {
+        it.kind = if it.target_b.len > 0 { "compare" }
+            else { vr_detect_kind(it.target, if it.workdir.len > 0 { it.workdir } else { "." }, true) }
+    }
+    if it.title.len == 0 { it.title = vj_basename(it.target) }
+}
+
+priv fn vr_watch_arm(mut rt: ViewerRuntime, s: ViewerState, now_ns: u64) needs { std.sys.Fs } {
+    if vr_is_active(rt.remote) { vw_watch_clear(mut rt.watch); return }
+    vw_watch_arm(mut rt.watch, s, rt.root_dir, now_ns)
+}

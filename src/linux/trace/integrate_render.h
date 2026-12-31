@@ -1,6 +1,7 @@
 // Private frame-dispatch and plate-render entry points (pt_raw, pt_render) for
 // integrate.c. Included solely by src/linux/trace/integrate.c after pixels().
 #pragma once
+#include <stdio.h>
 
 // Split short, wide regions into horizontal spans so bs_rows (capped at 32
 // workers) does not leave cores idle on 1-row or few-row crops. Each pixel's
@@ -141,7 +142,13 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   if (s->reveal.mode) pt_reveal_apply(&e,&s->reveal);
   for (size_t j=0;j<n;j++) {
     V4 v=e.output[j];
-    if (!finite3(v.xyz) || !isfinite(v.w)) { error="non-finite Scene3D sample"; goto done; }
+    if (!finite3(v.xyz) || !isfinite(v.w)) {
+      if (getenv("BLOODSHOT_GPU_INFO"))
+        fprintf(stderr,"trace: non-finite final x=%zu y=%zu r=%g g=%g b=%g w=%g\n",
+                j%w,j/w,v.x,v.y,v.z,v.w);
+      error="non-finite Scene3D sample";
+      goto done;
+    }
     for (int k=0;k<4;k++)
       out[4*j+k]=bound(v[k],0,65000);
   }

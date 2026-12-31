@@ -1,5 +1,5 @@
 // Full-range sRGB RGBA8 JPEG decoder for Linux using the already-linked
-// libavcodec (MJPEG), libswscale, and libexif libraries. Included only by
+// libavcodec (MJPEG) and libswscale libraries. Included only by
 // src/linux/image.c; all helpers are internal to that translation unit.
 #ifndef BLOODSHOT_LINUX_JPEG_READ_H
 #define BLOODSHOT_LINUX_JPEG_READ_H
@@ -8,7 +8,6 @@
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
 #include <libavutil/pixfmt.h>
-#include <libexif/exif-data.h>
 #include <libswscale/swscale.h>
 #include <limits.h>
 #include <stdbool.h>
@@ -17,6 +16,7 @@
 #include <string.h>
 
 #include "../win/jpeg_check.h"
+#include "../win/png_exif.h"
 
 static bool bs_jpeg_has_eoi(const uint8_t *data, size_t size) {
   return size >= 4u && data[size - 2u] == 0xFFu && data[size - 1u] == 0xD9u;
@@ -55,15 +55,7 @@ static unsigned bs_jpeg_orientation(const uint8_t *data, size_t size) {
     const uint32_t payload_len = seg_len - 2u;
     if (marker == 0xE1u && payload_len >= 6u &&
         !memcmp(payload, "Exif\0\0", 6u)) {
-      ExifData *ex = exif_data_new_from_data(payload, payload_len);
-      if (ex) {
-        ExifContent *ifd0 = ex->ifd[EXIF_IFD_0];
-        ExifEntry *e =
-            ifd0 ? exif_content_get_entry(ifd0, EXIF_TAG_ORIENTATION) : NULL;
-        if (e && e->data && e->size >= 2u)
-          result = exif_get_short(e->data, exif_data_get_byte_order(ex));
-        exif_data_unref(ex);
-      }
+      result = bs_tiff_orientation(payload + 6u, payload_len - 6u);
     }
     pos += seg_len;
   }

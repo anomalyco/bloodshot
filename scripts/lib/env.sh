@@ -496,7 +496,6 @@ check_linux_build_deps() {
     "fontconfig:fontconfig/fontconfig.h"
     "harfbuzz:hb-ft.h"
     "fribidi:fribidi/fribidi.h"
-    "libexif:libexif/exif-data.h"
     "glu:GL/glu.h"
     "icu-uc:unicode/utf8.h"
   )

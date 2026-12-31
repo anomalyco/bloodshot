@@ -64,7 +64,7 @@ driver, Clang with C23 `#embed`, `glslc`, util-linux, FFmpeg with matching
 development headers and zscale, Wayland/XCB and xkbcommon
 development headers (on Debian/Ubuntu: `libwayland-dev`, `libxcb1-dev`,
 `libxkbcommon-dev`), Fontconfig,
-HarfBuzz, FreeType, FriBidi, ICU headers, GLU, cairo, libpng, libexif, and zlib.
+HarfBuzz, FreeType, FriBidi, ICU headers, GLU, cairo, libpng, and zlib.
 Install Noto Sans, DejaVu Sans and Liberation Sans for the text fixtures.
 The launcher uses `scripts/fonts-linux.conf` unless `FONTCONFIG_FILE` is set.
 It also reads fonts from `$XDG_DATA_HOME/bloodshot/fonts`.
@@ -144,11 +144,8 @@ blood run tools/linux_proof.blood
   let the headless `wgpu-native` compute tracer see non-conformant Vulkan
   adapters such as Mesa Dozen instead of only `llvmpipe`. It is off by default,
   and non-conformant drivers may have missing or broken features.
-* For `Scene3D`, `BLOODSHOT_TRACE=auto` (default, or unset) automatically falls
-  back from `wgpu` to the CPU path tracer (all `60/60` `BsMatExt` words,
-  `Medium3D`/`Vol3D` and analytic `SphereCloud3D`) whenever a scene uses
-  `SphereCloud3D`, active `Medium3D` or active `MatExt`. Explicit
-  `BLOODSHOT_TRACE=wgpu` fails with an error instead of dropping them.
+* For `Scene3D`, see [wgpu media and fallback](#wgpu-media-and-fallback)
+  for Linux and Windows.
 * `project preview` serves BGRA, PNG and JPEG over JSONL, and with
   `--engine metal` (macOS only) short silent pieces of video:
   `{"at":120,"frames":30,"out":"piece.mp4"}` writes fragmented 10-bit HEVC that
@@ -241,9 +238,8 @@ source target/win/env.sh
   and D3D12 offers a higher-tier adapter. When D3D12 falls back to FXC as the
   only available backend, `Scene3D` falls back to CPU tracing under
   `BLOODSHOT_TRACE=auto` (and fails with a DXC diagnostic under
-  `BLOODSHOT_TRACE=wgpu`). Scenes using `SphereCloud3D`, active `Medium3D` or
-  active `MatExt` likewise fall back to the CPU tracer under
-  `BLOODSHOT_TRACE=auto` (and fail with an error under `BLOODSHOT_TRACE=wgpu`).
+  `BLOODSHOT_TRACE=wgpu`). The same [wgpu media and fallback](#wgpu-media-and-fallback)
+  rules apply on Windows and Linux.
   Set `BLOODSHOT_GPU_INFO=1` (any set value) to log the selected
   adapter and GPU diagnostics to stderr.
 - **Video encoding.** `--backend ffmpeg` uses software encoding (`libx264` /
@@ -300,17 +296,15 @@ submissions can be in flight. The tracer reads back the completed frame and
 its guides together. These bounds reduce watchdog risk on Windows; the
 execution time of a batch still depends on the GPU and scene.
 
-`auto` hands unsupported scenes to wgpu. These include shutter motion and
-deformation, temporal history, reservoir reuse, probe grids, photons,
-participating air, mist, plumes, grooms, stars, terrain, regolith, pane and
-shell optics, dispersion, rough or scattering transmission, subsurface
-scattering, fibers, fuzz, procedural detail, weathering, wetness, print and
-parallax. Auxiliary coat and occlusion maps require ordinary instances.
-Alpha maps run on direct Vulkan (ordinary unpainted instances) and on the CPU
-tracer; `auto` falls back to CPU when Vulkan is unavailable, and `wgpu` rejects
-them. Ordinary instances use linear red coverage: a positive cutoff keeps values
-at or above the cutoff; zero samples fractional coverage. Holdouts fall back to
-CPU.
+`auto` hands unsupported scenes to wgpu. Examples include deforming meshes,
+temporal history, reservoir reuse, probe grids, photons, plumes, grooms,
+`SphereCloud3D` and active `Medium3D`. Direct Vulkan supports `Scene3D.star`
+and `Material3D.fiber` on explicit tube and ribbon meshes. It supports
+`triplanar_scale`, `specular_aa`, `dielectric_priority` and `matte_group`,
+but hands off material masks, `Material3D.weather` and `Material3D.weave`
+under `auto`. Alpha cutouts and holdouts run on direct Vulkan, wgpu and CPU.
+Ordinary instances use linear red coverage: a positive cutoff keeps values
+at or above the cutoff; zero samples fractional coverage.
 
 The driver pipeline cache lives in `${XDG_CACHE_HOME:-$HOME/.cache}/bloodshot/vk-pso/`
 or `%LOCALAPPDATA%\bloodshot\vk-pso\`. Device, driver, cache UUID and shader
@@ -320,12 +314,29 @@ Set `BLOODSHOT_NO_CACHE=1` to disable disk reads and writes.
 
 The build uses checked-in SPIR-V and needs no Vulkan SDK. After changing
 [the GLSL](../src/linux/trace/vk/shaders/path.comp), run
-`./scripts/build-vk-spv.sh` with glslangValidator 15.1.0 and SPIRV-Tools.
+`blood run tools/build_vk_spv.blood` with glslangValidator 15.1.0 and SPIRV-Tools.
 To exercise the driver from a POSIX shell:
 
 ```sh
 BLOODSHOT_TRACE=vulkan BLOOD_NO_VERDICT_CACHE=1 ./scripts/bloodshot test --only src/host/tests/pathtrace_vulkan_tests.blood
 ```
+
+### wgpu media and fallback
+
+On Linux and Windows, wgpu supports `Weave` sheer porosity, active mesh
+`Medium3D` volumes and analytic `SphereCloud3D` surfaces. Check these
+diagnostics when a visible object carries `medium_id`:
+
+* `Scene3D SphereCloud3D medium_id is unsupported on wgpu`: the CPU tracer
+  also ignores the sphere's medium. Use a mesh for volumetric effects.
+* `Scene3D MatExt is unsupported on wgpu`: check for a mesh carrying
+  `medium_id` when no medium table is attached. This can
+  happen with clear refractive glass whose only volume has zero density.
+  Omit the inactive medium to keep the glass on wgpu.
+
+In both cases `BLOODSHOT_TRACE=auto` (the default) falls back to CPU.
+Forcing `BLOODSHOT_TRACE=wgpu` reports an error. Set `BLOODSHOT_GPU_INFO=1`
+to check which backend ran.
 
 ## Standalone CLI (macOS arm64 and Linux x86_64)
 

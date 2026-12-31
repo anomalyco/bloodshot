@@ -1,0 +1,618 @@
+/// Hermetic unit tests for `tools/install_oidn.blood` (zero network calls).
+namespace tools.install_oidn
+
+priv fn scratch() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("install-oidn")
+    let root = "target/install-oidn-$pid-$nonce"
+    std.sys.Fs.make_dir_all(root)?
+    root
+}
+
+priv struct FakeEntry {
+    priv mode: str,
+    priv name: str,
+    priv link_target: str,
+    priv body: str,
+}
+
+priv fn file_entry(name: str, body: str) -> FakeEntry {
+    FakeEntry { mode: "-rwxr-xr-x", name: name.clone(), link_target: "", body: body.clone() }
+}
+
+priv fn dir_entry(name: str) -> FakeEntry {
+    FakeEntry { mode: "drwxr-xr-x", name: name.clone(), link_target: "", body: "" }
+}
+
+priv fn link_entry(name: str, target: str) -> FakeEntry {
+    FakeEntry { mode: "lrwxr-xr-x", name: name.clone(), link_target: target.clone(), body: "" }
+}
+
+priv fn valid_oidn_entries(ver: str) -> Vec<FakeEntry> {
+    let root = "oidn-$ver.arm64.macos"
+    [
+        dir_entry("$root/"),
+        dir_entry("$root/lib/"),
+        file_entry("$root/lib/libOpenImageDenoise.$ver.dylib", "oidn-core"),
+        link_entry("$root/lib/libOpenImageDenoise.2.dylib", "libOpenImageDenoise.$ver.dylib"),
+        link_entry("$root/lib/libOpenImageDenoise.dylib", "libOpenImageDenoise.2.dylib"),
+        file_entry("$root/lib/libOpenImageDenoise_device_metal.$ver.dylib", "oidn-metal"),
+    ]
+}
+
+priv layer FakeEnv(vars: Vec<(str, str)>): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        for (k, v) in vars {
+            if k == name { return .Some(v.clone()) }
+        }
+        .None
+    }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test-host" }
+}
+
+priv layer FakeProcess(
+    host: str,
+    curl_bytes: Option<Vec<u8>>,
+    gh_bytes: Option<Vec<u8>>,
+    entries: Vec<FakeEntry>,
+): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "uname" {
+            if host.is_empty() { fail std.sys.io(std.sys.IoKind.NotFound, "uname") }
+            return std.sys.Output { status: .Code { code: 0 }, stdout: "$host\n", stderr: "" }
+        }
+        if cmd.program == "curl" {
+            let dst = ""
+            for i in 0..cmd.args.len() {
+                if cmd.args[i] == "-o" && i + 1 < cmd.args.len() { dst = cmd.args[i + 1].clone() }
+            }
+            if curl_bytes is .Some(data) {
+                std.sys.Fs.write(dst, data)?
+                return std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+            }
+            // Write a partial file on failure so the caller must remove it before falling back to gh.
+            if !dst.is_empty() { std.sys.write_text(dst, "partial")? }
+            return std.sys.Output { status: .Code { code: 22 }, stdout: "", stderr: "curl failed" }
+        }
+        if cmd.program == "gh" {
+            let dir = ""
+            let pat = ""
+            for i in 0..cmd.args.len() {
+                if cmd.args[i] == "-D" && i + 1 < cmd.args.len() { dir = cmd.args[i + 1].clone() }
+                if cmd.args[i] == "-p" && i + 1 < cmd.args.len() { pat = cmd.args[i + 1].clone() }
+            }
+            if gh_bytes is .Some(data) {
+                let dst = join_path(dir, pat)
+                if std.sys.Fs.exists(dst)? {
+                    return std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "stale partial file" }
+                }
+                std.sys.Fs.write(dst, data)?
+                return std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+            }
+            fail std.sys.io(std.sys.IoKind.NotFound, "gh")
+        }
+        if cmd.program == "tar" && cmd.args.len() >= 1 {
+            let flag = cmd.args[0]
+            if flag == "-tzf" {
+                let names: Vec<str> = []
+                for e in entries { names.push(e.name.clone()) }
+                return std.sys.Output { status: .Code { code: 0 }, stdout: "${std.text.join(names, "\n")}\n", stderr: "" }
+            }
+            if flag == "-tzvf" {
+                let lines: Vec<str> = []
+                for e in entries {
+                    if e.mode.starts_with("l") && !e.link_target.is_empty() {
+                        lines.push("${e.mode} 0/0 0 2026-08-13 23:19 ${e.name} -> ${e.link_target}")
+                    } else {
+                        lines.push("${e.mode} 0/0 8 2026-08-13 23:19 ${e.name}")
+                    }
+                }
+                return std.sys.Output { status: .Code { code: 0 }, stdout: "${std.text.join(lines, "\n")}\n", stderr: "" }
+            }
+            if flag == "-xzf" && cmd.args.len() == 4 && cmd.args[2] == "-C" {
+                let out_dir = cmd.args[3]
+                for e in entries {
+                    let dst = join_path(out_dir, e.name)
+                    if e.mode.starts_with("d") {
+                        std.sys.Fs.make_dir_all(dst)?
+                    } else if e.mode.starts_with("l") {
+                        if (try std.path.parent_in(std.path.host_flavor(), dst)) is .Ok(parent) {
+                            std.sys.Fs.make_dir_all(parent)?
+                        }
+                        std.sys.Fs.symlink(e.link_target, dst)?
+                    } else {
+                        if (try std.path.parent_in(std.path.host_flavor(), dst)) is .Ok(parent) {
+                            std.sys.Fs.make_dir_all(parent)?
+                        }
+                        std.sys.write_text(dst, e.body)?
+                    }
+                }
+                return std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+            }
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound, cmd.program)
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+test "tools.install_oidn: CLI flags, skip, non-macOS-arm64, and missing HOME" {
+    provide { std.sys.SystemFs, FakeProcess("Darwin arm64", .None, .None, []), FakeEnv([]), std.sys.Stdio.Capture } {
+        assert run(["--help"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("OIDN 2.5.1")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["-h"])? == 0
+        assert run(["--nope"])? == 2
+        assert run(["extra"])? == 2
+        assert run(["-h", "extra"])? == 2
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run([])? == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("HOME is unset")
+    }
+    provide {
+        std.sys.SystemFs,
+        FakeProcess("Darwin arm64", .None, .None, []),
+        FakeEnv([("BLOODSHOT_SKIP_OIDN", "1")]),
+        std.sys.Stdio.Capture,
+    } {
+        assert run([])? == 0
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("skipping OIDN")
+    }
+    for host in ["Linux x86_64", "Darwin x86_64", ""] {
+        provide { std.sys.SystemFs, FakeProcess(host.clone(), .None, .None, []), FakeEnv([]), std.sys.Stdio.Capture } {
+            assert run([])? == 0
+            assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        }
+    }
+}
+
+test "tools.install_oidn: archive member and tar listing validation" {
+    let root = "oidn-2.5.1.arm64.macos"
+    assert (try check_member_names("$root/\n$root/lib/libOpenImageDenoise.dylib\n", root)) is .Ok(_)
+    for bad in [
+        "/etc/passwd",
+        "\\windows\\system32",
+        "C:evil",
+        "../escape",
+        "$root/../../escape",
+        "$root/lib/../lib/a",
+        "other-dir/file",
+        "$root-evil/file",
+    ] {
+        assert (try check_archive_member(bad, root)) is .Err(_)
+    }
+
+    let ok_gnu = "lrwxr-xr-x runner/staff 0 2026-08-13 23:19 $root/lib/libOpenImageDenoise.dylib -> libOpenImageDenoise.2.dylib\n"
+    let ok_bsd = "lrwxr-xr-x  0 runner staff 0 Aug 13 23:19 $root/lib/libtbb.dylib -> libtbb.12.dylib\n"
+    assert (try check_tar_listing("$ok_gnu$ok_bsd", root)) is .Ok(_)
+
+    for bad_line in [
+        "hrwxr-xr-x 0/0 0 2026-08-13 23:19 $root/lib/a link to $root/lib/b",
+        "crw-rw-rw- 0/0 0 2026-08-13 23:19 $root/dev",
+        "prw-r--r-- 0/0 0 2026-08-13 23:19 $root/pipe",
+        "lrwxr-xr-x 0/0 0 2026-08-13 23:19 $root/lib/a -> /etc/passwd",
+        "lrwxr-xr-x 0/0 0 2026-08-13 23:19 $root/lib/a -> ../secret",
+        "lrwxr-xr-x 0/0 0 2026-08-13 23:19 $root/lib/a -> sub/b",
+        "lrwxr-xr-x 0/0 0 2026-08-13 23:19 $root/lib/a -> ..",
+        "lrwxr-xr-x 0/0 0 2026-08-13 23:19 $root/lib/a -> .",
+        "lrwxr-xr-x 0/0 0 2026-08-13 23:19 $root/lib/a -> b -> c",
+        "lrwxr-xr-x 0/0 0 2026-08-13 23:19 $root -> other",
+        "lrwxr-xr-x 0/0 0 2026-08-13 23:19 $root/lib/no-arrow",
+        "lrwxr-xr-x 0/0 0 2026-08-13 23:19 $root/lib/a -> b",
+        "lrwxr-xr-x 0/0 0 2026-08-13 23:19 $root/lib/a -> b.dylib",
+        "lrwxr-xr-x 0/0 0 2026-08-13 23:19 $root/lib/a.dylib -> b",
+        "lrwxr-xr-x 0/0 0 2026-08-13 23:19 $root/lib/.dylib -> b.dylib",
+        "lrwxr-xr-x 0/0 0 2026-08-13 23:19 $root/lib/a.dylib -> .dylib",
+    ] {
+        assert (try check_tar_listing(bad_line, root)) is .Err(_)
+    }
+}
+
+test "tools.install_oidn: installs via curl, falls back to gh, and respects ready/lock/non-symlink" {
+    if std.os.target() is .Windows { return }
+    let payload = b"fake-oidn-tarball".to_vec()
+    let sha = std.enc.hex_32(std.crypto.sha256(payload))
+    let rel = ReleaseSpec { ver: "2.5.1", repo: "RenderKit/oidn", sha256: sha.clone() }
+    let entries = valid_oidn_entries("2.5.1")
+
+    let root = ""
+    provide { std.sys.SystemFs } { root = scratch()? }
+    defer { provide { std.sys.SystemFs } { std.sys.Fs.remove_tree(root) ?? () } }
+    let prefix = "$root/opt"
+    let tmp = "$root/tmp"
+    let env_vars: Vec<(str, str)> = [("BLOODSHOT_OIDN_PREFIX", prefix.clone()), ("TMPDIR", tmp.clone())]
+
+    // 1. Fresh install via gh fallback after curl fails (leaving a partial file that must be cleared).
+    provide {
+        std.sys.SystemFs,
+        FakeProcess("Darwin arm64", .None, .Some(payload.clone()), entries.clone()),
+        FakeEnv(env_vars.clone()),
+        std.sys.Stdio.Capture,
+    } {
+        assert run_with_release([], rel)? == 0
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("OIDN 2.5.1 ready (macos-arm64, Metal).")
+        assert std.sys.Fs.read_link("$prefix/oidn")? == "oidn-2.5.1"
+        assert std.sys.Fs.read_text("$prefix/oidn-2.5.1/.sha256")? == "$sha\n"
+        assert std.sys.Fs.read_text("$prefix/oidn/lib/libOpenImageDenoise.dylib")? == "oidn-core"
+        assert std.sys.Fs.list(tmp)?.is_empty()
+        for e in std.sys.Fs.list(prefix)? { assert !e.name.starts_with(".") }
+    }
+
+    // 2. Already-ready install skips download and refreshes a stale `oidn` symlink.
+    provide {
+        std.sys.SystemFs,
+        FakeProcess("Darwin arm64", .None, .None, []),
+        FakeEnv(env_vars.clone()),
+        std.sys.Stdio.Capture,
+    } {
+        std.sys.Fs.remove("$prefix/oidn")?
+        std.sys.Fs.symlink("oidn-0.0.1", "$prefix/oidn")?
+        assert run_with_release([], rel)? == 0
+        assert std.sys.Fs.read_link("$prefix/oidn")? == "oidn-2.5.1"
+    }
+
+    // 3. Non-symlink `oidn` directory is left untouched with a notice.
+    provide {
+        std.sys.SystemFs,
+        FakeProcess("Darwin arm64", .None, .None, []),
+        FakeEnv(env_vars.clone()),
+        std.sys.Stdio.Capture,
+    } {
+        std.sys.Fs.remove("$prefix/oidn")?
+        std.sys.Fs.make_dir_all("$prefix/oidn")?
+        std.sys.write_text("$prefix/oidn/keep", "yes")?
+        assert run_with_release([], rel)? == 0
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("leaving non-symlink")
+        assert std.sys.Fs.read_text("$prefix/oidn/keep")? == "yes"
+    }
+
+    // 4. Existing stale install is replaced cleanly when stamp differs, and lock dir blocks races.
+    let prefix2 = "$root/opt2"
+    let env2: Vec<(str, str)> = [("BLOODSHOT_OIDN_PREFIX", prefix2.clone()), ("RUNNER_TEMP", tmp.clone())]
+    provide {
+        std.sys.SystemFs,
+        FakeProcess("Darwin arm64", .Some(payload.clone()), .None, entries.clone()),
+        FakeEnv(env2),
+        std.sys.Stdio.Capture,
+    } {
+        std.sys.Fs.make_dir_all("$prefix2/oidn-2.5.1")?
+        std.sys.write_text("$prefix2/oidn-2.5.1/old.txt", "stale")?
+        std.sys.Fs.create_dir_mode("$prefix2/.install-oidn-2.5.1", 448u32)?
+        assert run_with_release([], rel)? == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("check for another setup")
+        assert std.sys.Fs.exists("$prefix2/.install-oidn-2.5.1")?
+        std.sys.Fs.remove_tree("$prefix2/.install-oidn-2.5.1")?
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_with_release([], rel)? == 0
+        assert !std.sys.Fs.exists("$prefix2/oidn-2.5.1/old.txt")?
+        for e in std.sys.Fs.list(prefix2)? { assert !e.name.starts_with(".") }
+    }
+}
+
+test "tools.install_oidn: rejects checksum mismatch, missing Metal lib, and bad extracted symlinks" {
+    if std.os.target() is .Windows { return }
+    let payload = b"fake-oidn-tarball".to_vec()
+    let sha = std.enc.hex_32(std.crypto.sha256(payload))
+    let rel = ReleaseSpec { ver: "2.5.1", repo: "RenderKit/oidn", sha256: sha }
+
+    let root = ""
+    provide { std.sys.SystemFs } { root = scratch()? }
+    defer { provide { std.sys.SystemFs } { std.sys.Fs.remove_tree(root) ?? () } }
+    let prefix = "$root/opt"
+    let tmp = "$root/tmp"
+    let env_vars: Vec<(str, str)> = [("BLOODSHOT_OIDN_PREFIX", prefix.clone()), ("TMPDIR", tmp.clone())]
+
+    // Tampered payload rejected against the real pinned SHA-256; prior install preserved.
+    provide {
+        std.sys.SystemFs,
+        FakeProcess("Darwin arm64", .Some(b"tampered".to_vec()), .None, valid_oidn_entries("2.5.1")),
+        FakeEnv(env_vars.clone()),
+        std.sys.Stdio.Capture,
+    } {
+        std.sys.Fs.make_dir_all("$prefix/oidn-2.5.1")?
+        std.sys.write_text("$prefix/oidn-2.5.1/keep.txt", "orig")?
+        assert run([])? == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("SHA-256 checksum verification failed")
+        assert std.sys.Fs.read_text("$prefix/oidn-2.5.1/keep.txt")? == "orig"
+        assert std.sys.Fs.list(tmp)?.is_empty()
+        for e in std.sys.Fs.list(prefix)? { assert !e.name.starts_with(".") }
+    }
+
+    // Missing Metal device dylib rejected.
+    let cpu_only: Vec<FakeEntry> = [
+        dir_entry("oidn-2.5.1.arm64.macos/lib/"),
+        file_entry("oidn-2.5.1.arm64.macos/lib/libOpenImageDenoise.dylib", "cpu"),
+    ]
+    provide {
+        std.sys.SystemFs,
+        FakeProcess("Darwin arm64", .Some(payload.clone()), .None, cpu_only),
+        FakeEnv(env_vars.clone()),
+        std.sys.Stdio.Capture,
+    } {
+        assert run_with_release([], rel)? == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("missing Metal-enabled OIDN libraries")
+    }
+
+    // Dangling sibling symlink rejected by post-extraction check.
+    let dangling: Vec<FakeEntry> = [
+        dir_entry("oidn-2.5.1.arm64.macos/lib/"),
+        link_entry("oidn-2.5.1.arm64.macos/lib/libOpenImageDenoise.dylib", "missing.dylib"),
+        file_entry("oidn-2.5.1.arm64.macos/lib/libOpenImageDenoise_device_metal.2.5.1.dylib", "metal"),
+    ]
+    provide {
+        std.sys.SystemFs,
+        FakeProcess("Darwin arm64", .Some(payload.clone()), .None, dangling),
+        FakeEnv(env_vars.clone()),
+        std.sys.Stdio.Capture,
+    } {
+        assert run_with_release([], rel)? == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("dangling extracted symlink")
+    }
+
+    // Symlink to a sibling directory rejected by post-extraction check.
+    let dir_link: Vec<FakeEntry> = [
+        dir_entry("oidn-2.5.1.arm64.macos/lib/"),
+        dir_entry("oidn-2.5.1.arm64.macos/lib/sub.dylib/"),
+        link_entry("oidn-2.5.1.arm64.macos/lib/alias.dylib", "sub.dylib"),
+        file_entry("oidn-2.5.1.arm64.macos/lib/libOpenImageDenoise.dylib", "core"),
+        file_entry("oidn-2.5.1.arm64.macos/lib/libOpenImageDenoise_device_metal.2.5.1.dylib", "metal"),
+    ]
+    provide {
+        std.sys.SystemFs,
+        FakeProcess("Darwin arm64", .Some(payload.clone()), .None, dir_link),
+        FakeEnv(env_vars.clone()),
+        std.sys.Stdio.Capture,
+    } {
+        assert run_with_release([], rel)? == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("symlink to non-file")
+    }
+
+    // Symlinked destination directory refused.
+    provide {
+        std.sys.SystemFs,
+        FakeProcess("Darwin arm64", .Some(payload.clone()), .None, valid_oidn_entries("2.5.1")),
+        FakeEnv(env_vars.clone()),
+        std.sys.Stdio.Capture,
+    } {
+        std.sys.Fs.remove_tree("$prefix/oidn-2.5.1")?
+        std.sys.Fs.make_dir_all("$root/elsewhere")?
+        std.sys.Fs.symlink("$root/elsewhere", "$prefix/oidn-2.5.1")?
+        assert run_with_release([], rel)? == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("refusing to overwrite symlink destination")
+    }
+
+    // Both curl and gh failing reports the URL and exits 1.
+    provide {
+        std.sys.SystemFs,
+        FakeProcess("Darwin arm64", .None, .None, []),
+        FakeEnv(env_vars),
+        std.sys.Stdio.Capture,
+    } {
+        assert run_with_release([], rel)? == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("failed to download https://github.com/RenderKit/oidn/")
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum PublishFault { StagedRename, LinkSymlink, LinkRename, LinkRenameAndRollback }
+
+priv layer FaultyPublishOps(fault: PublishFault): PublishOps needs { std.sys.Fs } {
+    fn rename(src: str, dst: str) fails { std.sys.IoError } {
+        if fault == .StagedRename && src.contains(".install-oidn-") && dst.ends_with("/oidn-2.5.1") {
+            fail std.sys.io(std.sys.IoKind.Denied, dst)
+        }
+        if (fault == .LinkRename || fault == .LinkRenameAndRollback) && src.contains(".oidn-link-") {
+            fail std.sys.io(std.sys.IoKind.Denied, dst)
+        }
+        if fault == .LinkRenameAndRollback && src.contains(".bak-oidn-") {
+            fail std.sys.io(std.sys.IoKind.Denied, src)
+        }
+        std.sys.Fs.rename(src, dst)?
+    }
+    fn symlink(target: str, link: str) fails { std.sys.IoError } {
+        if fault == .LinkSymlink {
+            fail std.sys.io(std.sys.IoKind.Denied, link)
+        }
+        std.sys.Fs.symlink(target, link)?
+    }
+}
+
+priv fn seed_prior_install(prefix: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree(prefix) ?? ()
+    std.sys.Fs.make_dir_all("$prefix/oidn-2.5.1/lib")?
+    std.sys.write_text("$prefix/oidn-2.5.1/lib/libOpenImageDenoise.dylib", "old-core")?
+    std.sys.write_text("$prefix/oidn-2.5.1/.sha256", "0000\n")?
+    std.sys.Fs.symlink("oidn-2.4.0", "$prefix/oidn")?
+}
+
+test "tools.install_oidn: rolls back on staged-rename and link-publication failures" {
+    if std.os.target() is .Windows { return }
+    let payload = b"fake-oidn-tarball".to_vec()
+    let sha = std.enc.hex_32(std.crypto.sha256(payload))
+    let rel = ReleaseSpec { ver: "2.5.1", repo: "RenderKit/oidn", sha256: sha }
+    let entries = valid_oidn_entries("2.5.1")
+
+    let root = ""
+    provide { std.sys.SystemFs } { root = scratch()? }
+    defer { provide { std.sys.SystemFs } { std.sys.Fs.remove_tree(root) ?? () } }
+    let prefix = "$root/opt"
+    let tmp = "$root/tmp"
+    let env_vars: Vec<(str, str)> = [("BLOODSHOT_OIDN_PREFIX", prefix.clone()), ("TMPDIR", tmp.clone())]
+
+    provide {
+        std.sys.SystemFs,
+        FakeProcess("Darwin arm64", .Some(payload.clone()), .None, entries.clone()),
+        FakeEnv(env_vars.clone()),
+        std.sys.Stdio.Capture,
+    } {
+        for fault in [PublishFault.StagedRename, PublishFault.LinkSymlink, PublishFault.LinkRename] {
+            provide { FaultyPublishOps(fault) } {
+                seed_prior_install(prefix)?
+                let failed = try { install_release(prefix, rel)?; false } catch {
+                    std.sys.IoError { .. } => true
+                    Refused { .. } => false
+                }
+                assert failed
+                assert std.sys.Fs.read_text("$prefix/oidn-2.5.1/lib/libOpenImageDenoise.dylib")? == "old-core"
+                assert std.sys.Fs.read_text("$prefix/oidn-2.5.1/.sha256")? == "0000\n"
+                assert std.sys.Fs.read_link("$prefix/oidn")? == "oidn-2.4.0"
+                for e in std.sys.Fs.list(prefix)? { assert !e.name.starts_with(".") }
+            }
+        }
+    }
+
+    // When both link publication and backup restore fail, report both errors and keep the backup.
+    provide {
+        std.sys.SystemFs,
+        FakeProcess("Darwin arm64", .Some(payload.clone()), .None, entries.clone()),
+        FakeEnv(env_vars),
+        std.sys.Stdio.Capture,
+        FaultyPublishOps(.LinkRenameAndRollback),
+    } {
+        seed_prior_install(prefix)?
+        let msg = try { install_release(prefix, rel)?; "" } catch {
+            Refused { detail } => detail
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        }
+        assert msg.contains("failed to update link") && msg.contains("rollback failed")
+        assert msg.contains("previous install kept at")
+        assert std.sys.Fs.read_link("$prefix/oidn")? == "oidn-2.4.0"
+        let found_bak = false
+        for e in std.sys.Fs.list(prefix)? {
+            if e.name.starts_with(".bak-oidn-2.5.1-") {
+                assert msg.contains(e.name)
+                assert std.sys.Fs.read_text("$prefix/${e.name}/lib/libOpenImageDenoise.dylib")? == "old-core"
+                found_bak = true
+            }
+        }
+        assert found_bak
+    }
+
+    // With no prior install, a link-publication failure removes the newly-placed dest.
+    let fresh = "$root/fresh"
+    let fresh_env: Vec<(str, str)> = [("BLOODSHOT_OIDN_PREFIX", fresh.clone()), ("TMPDIR", tmp)]
+    provide {
+        std.sys.SystemFs,
+        FakeProcess("Darwin arm64", .Some(payload), .None, entries),
+        FakeEnv(fresh_env),
+        std.sys.Stdio.Capture,
+        FaultyPublishOps(.LinkSymlink),
+    } {
+        let failed = try { install_release(fresh, rel)?; false } catch {
+            std.sys.IoError { .. } => true
+            Refused { .. } => false
+        }
+        assert failed
+        assert std.sys.Fs.list(fresh)?.is_empty()
+    }
+}
+
+priv fn workspace_toolchain_ver() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("workspace.blood")?
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("toolchain:") {
+            let q1 = line.find_from("\"", 0) catch { NotFound { .. } => continue }
+            let q2 = line.find_from("\"", q1 + 1) catch { NotFound { .. } => continue }
+            return line[q1 + 1..q2].clone()
+        }
+    }
+    ""
+}
+
+priv fn run_script_case(env_args: [str], script: str, arg: str) -> str
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("env")
+    let args: Vec<str> = ["-i"]
+    for a in env_args { args.push(a.clone()) }
+    args.push("bash")
+    args.push(script.clone())
+    args.push(arg.clone())
+    cmd.args = move args
+    let out = std.sys.Process.run_status(cmd)?
+    assert out.status is .Code { code: 0 }
+    out.stdout.trim().clone()
+}
+
+test "tools.install_oidn: setup and wrapper honor explicit BLOOD_STD_STORE and resolve empty afresh" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = scratch()?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let abs = std.sys.Fs.resolve(root)?
+        let repo = "$abs/repo"
+        let home = "$abs/home"
+        let global_bin = "$abs/global/bin"
+        let global_store = "$global_bin/std-store"
+        let custom_store = "$abs/custom-store"
+        let ver = workspace_toolchain_ver()?
+        assert !ver.is_empty()
+        let sha = std.sys.Fs.read_text("scripts/BLOOD_SHA")?.trim().clone()
+        let sha9 = sha[0..9].clone()
+        let tc_bin = "$repo/.toolchain/blood-$ver-$sha9/bin"
+        let tc_store = "$tc_bin/std-store"
+
+        std.sys.Fs.make_dir_all("$repo/scripts/lib")?
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(global_store)?
+        std.sys.Fs.make_dir_all(custom_store)?
+        std.sys.write_text("$global_store/sysroot.k2", "global")?
+        for name in ["bloodshot", "install-oidn.sh", "resolve-blood.sh", "BLOOD_SHA"] {
+            let _ = std.sys.Fs.copy_file("scripts/$name", "$repo/scripts/$name")?
+        }
+        for entry in std.sys.Fs.list("scripts/lib")? {
+            if entry.name.ends_with(".sh") {
+                let _ = std.sys.Fs.copy_file("scripts/lib/${entry.name}", "$repo/scripts/lib/${entry.name}")?
+            }
+        }
+        let fake_blood = "#!/usr/bin/env bash\nprintf 'STORE=%s\\n' \"$${BLOOD_STD_STORE:-}\"\n"
+        std.sys.write_text("$global_bin/blood", fake_blood)?
+        std.sys.write_text("$global_bin/uname", "#!/usr/bin/env bash\nif [[ \"$${1:-}\" == \"-sm\" ]]; then echo 'Darwin arm64'; else echo 'Darwin'; fi\n")?
+        // Fake install-toolchain.sh records what env.sh resolved before .toolchain/ existed,
+        // then populates .toolchain/ just like a fresh `bloodshot setup`.
+        let fake_tc = "#!/usr/bin/env bash\nset -euo pipefail\nprintf 'PRE=%s\\n' \"$${BLOOD_STD_STORE:-}\"\nmkdir -p '$tc_store'\nprintf 'tc' > '$tc_store/sysroot.k2'\ncp '$global_bin/blood' '$tc_bin/blood'\nchmod +x '$tc_bin/blood'\n"
+        std.sys.write_text("$repo/scripts/install-toolchain.sh", fake_tc)?
+        let chmod_cmd = std.sys.command("chmod")
+        chmod_cmd.args = [
+            "+x", "$global_bin/blood", "$global_bin/uname",
+            "$repo/scripts/bloodshot", "$repo/scripts/install-oidn.sh", "$repo/scripts/install-toolchain.sh",
+        ]
+        assert std.sys.Process.run_status(chmod_cmd)?.status is .Code { code: 0 }
+
+        let launcher = "$repo/scripts/bloodshot"
+        let wrapper = "$repo/scripts/install-oidn.sh"
+        let path_env = "PATH=$global_bin:/usr/bin:/bin"
+        let home_env = "HOME=$home"
+        let os_env = "OSTYPE=darwin24"
+
+        // 1. `bloodshot setup` with no caller override: env.sh auto-selects global_store,
+        //    then install-oidn.sh resolves afresh to the newly installed .toolchain store.
+        let auto_out = run_script_case([path_env.clone(), home_env.clone(), os_env.clone()], launcher, "setup")?
+        assert auto_out == "PRE=$global_store\nSTORE=$tc_store"
+
+        // 2. `bloodshot setup` with the EXACT same global_store passed explicitly: preserved.
+        std.sys.Fs.remove_tree("$repo/.toolchain")?
+        let explicit_out = run_script_case(
+            [path_env.clone(), home_env.clone(), os_env, "BLOOD_STD_STORE=$global_store"],
+            launcher, "setup",
+        )?
+        assert explicit_out == "PRE=$global_store\nSTORE=$global_store"
+
+        // 3. Direct wrapper calls: unset/empty resolves to .toolchain; any non-empty value wins.
+        assert run_script_case([path_env.clone(), home_env.clone()], wrapper, "--help")? == "STORE=$tc_store"
+        assert run_script_case([path_env.clone(), home_env.clone(), "BLOOD_STD_STORE="], wrapper, "--help")? == "STORE=$tc_store"
+        assert run_script_case([path_env.clone(), home_env.clone(), "BLOOD_STD_STORE=$custom_store"], wrapper, "--help")? == "STORE=$custom_store"
+        assert run_script_case(
+            [path_env, home_env, "BLOODSHOT_WRAPPER=$launcher", "BLOOD_STD_STORE=$global_store"],
+            wrapper, "--help",
+        )? == "STORE=$global_store"
+    }
+}

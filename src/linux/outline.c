@@ -12,6 +12,12 @@
 #include <string.h>
 #include <unicode/utf8.h>
 
+// The release CLI links GLU's tessellator statically, so its notice ships in the binary.
+__attribute__((used, retain)) static const char bs_glu_notice[] =
+    "GLU tessellator (Mesa libGLU): Copyright (C) 1991-2000 Silicon Graphics, "
+    "Inc. All Rights Reserved. SGI Free Software License B, Version 2.0: "
+    "http://oss.sgi.com/projects/FreeB/";
+
 #pragma clang fp contract(off)
 extern FT_Face bs_run_face(FT_Face, uint32_t, uint32_t, float);
 extern FT_Face bs_linux_face(uint32_t, float);

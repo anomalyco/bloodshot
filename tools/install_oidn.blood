@@ -1,0 +1,553 @@
+/// Install the pinned, Metal-enabled Open Image Denoise (OIDN) release on macOS arm64
+/// directly from RenderKit/oidn GitHub Releases (Homebrew's build is CPU-only).
+///
+/// Uses `std` only (plus `uname` for host detection, `curl`/`gh` for HTTPS downloads,
+/// and `tar` for archive inspection and extraction). Verifies SHA-256 in constant time,
+/// rejects path traversal and non-sibling or escaping symlinks, and swaps the staged
+/// runtime and `oidn` symlink into place atomically.
+namespace tools.install_oidn
+
+priv const CHUNK_BYTES: u64 = 1024 * 1024
+priv const OIDN_VER: str = "2.5.1"
+priv const OIDN_REPO: str = "RenderKit/oidn"
+priv const OIDN_SHA256: str = "98e0aca8e7ab69e9f4f0191582a500fd8b0d9085d68662f18ab6469e934a6efd"
+
+priv struct ReleaseSpec {
+    priv ver: str,
+    priv repo: str,
+    priv sha256: str,
+}
+
+priv fn pinned_release() -> ReleaseSpec {
+    ReleaseSpec {
+        ver: OIDN_VER.clone(),
+        repo: OIDN_REPO.clone(),
+        sha256: OIDN_SHA256.clone(),
+    }
+}
+
+priv fn release_tag(rel: ReleaseSpec) -> str { "v${rel.ver}" }
+priv fn release_extracted(rel: ReleaseSpec) -> str { "oidn-${rel.ver}.arm64.macos" }
+priv fn release_archive(rel: ReleaseSpec) -> str { "${release_extracted(rel)}.tar.gz" }
+priv fn release_url(rel: ReleaseSpec) -> str {
+    "https://github.com/${rel.repo}/releases/download/${release_tag(rel)}/${release_archive(rel)}"
+}
+
+priv struct Refused { priv detail: str }
+priv fn refused(detail: str) -> Refused { Refused { detail: detail.clone() } }
+
+priv fn usage_text(ver: str) -> str {
+    let s = "usage: install-oidn.sh\n"
+    s.push("Install the pinned Metal-enabled OIDN $ver runtime into ~/.local/opt/oidn-$ver\n")
+    s.push("(symlinked at ~/.local/opt/oidn) on macOS arm64. Set BLOODSHOT_SKIP_OIDN=1 to skip,\n")
+    s.push("or BLOODSHOT_OIDN_PREFIX to override the parent directory.\n")
+    s
+}
+
+// ── Paths, files & SHA-256 ─────────────────────────────────────────────────────────────────────
+
+priv fn strip_cr(s: str) -> str {
+    if s.ends_with("\r") { s[0..s.len() - 1].clone() } else { s.clone() }
+}
+
+priv fn strip_ascii_space(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_space(b) { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn join_path(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+priv fn non_empty_env(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) && !v.is_empty() { .Some(v) } else { .None }
+}
+
+priv fn lstat_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.sys.IoError { kind, path: p } => fail std.sys.IoError { kind, path: p }
+    }
+    .Some(st.kind)
+}
+
+priv fn is_non_empty_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.kind == .File && st.len > 0
+}
+
+priv fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let h = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
+    loop {
+        buf.clear()
+        if std.sys.Fs.read_some(fd, mut buf)? == 0 { break }
+        h.update(buf.view_of())
+    }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn read_stamp(path: str) -> Option<str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    if st.kind != .File { return .None }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    .Some(std.text.ascii_lower_str(strip_ascii_space(raw)))
+}
+
+priv fn has_metal_libs(dir: str, ver: str) -> bool needs { std.sys.Fs } {
+    let lib_dir = join_path(dir, "lib")
+    let main_lib = join_path(lib_dir, "libOpenImageDenoise.dylib")
+    let metal_lib = join_path(lib_dir, "libOpenImageDenoise_device_metal.$ver.dylib")
+    is_non_empty_file(main_lib) && is_non_empty_file(metal_lib)
+}
+
+priv fn is_ready(dest: str, rel: ReleaseSpec) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(dest) catch { std.sys.IoError { .. } => return false }
+    if st.kind != .Dir { return false }
+    if !has_metal_libs(dest, rel.ver) { return false }
+    let .Some(got) = read_stamp(join_path(dest, ".sha256")) else { return false }
+    std.crypto.ct_eq(got, std.text.ascii_lower_str(rel.sha256))
+}
+
+priv fn create_unique_dir(parent: str, stem: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(stem)
+    loop (n: u64 = nonce) {
+        let dir = join_path(parent, "$stem-$pid-$n")
+        let made = try { std.sys.Fs.create_dir_mode(dir, 448u32)?; true } catch {
+            std.sys.IoError { kind: .Exists, .. } => false
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        }
+        if made { return dir }
+        continue(n + 1)
+    }
+}
+
+priv fn remove_if_exists(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false
+        std.sys.IoError { kind, path: p } => fail std.sys.IoError { kind, path: p }
+    }
+    true
+}
+
+// ── Safe archive inspection & extraction ───────────────────────────────────────────────────────
+
+/// True for a single-component relative `.dylib` filename (no path separators, NUL, `.`, `..`, or `:`).
+/// Official OIDN macOS tarballs contain only same-directory `.dylib` version symlinks.
+priv fn is_safe_sibling_dylib(name: str) -> bool {
+    if name.len() <= 6 || !name.ends_with(".dylib") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 0 || b == '/' || b == '\\' || b == ':' { return false }
+    }
+    true
+}
+
+priv fn check_archive_member(raw: str, extracted: str) fails { Refused } {
+    let name = strip_cr(raw)
+    if name.is_empty() { return }
+    let b0 = name.byte(0)
+    let has_drive = name.len() >= 2 && std.text.is_ascii_alpha(b0) && name.byte(1) == ':'
+    if b0 == '/' || b0 == '\\' || has_drive {
+        fail refused("unsafe archive entry: '$name'")
+    }
+    let start: u64 = 0
+    for i in 0..=name.len() {
+        if i < name.len() && name.byte(i) == 0 {
+            fail refused("unsafe archive entry: '$name'")
+        }
+        if i == name.len() || name.byte(i) == '/' || name.byte(i) == '\\' {
+            if name[start..i] == ".." {
+                fail refused("archive path escapes destination: '$name'")
+            }
+            start = i + 1
+        }
+    }
+    let root_prefix = "$extracted/"
+    if name != extracted && !name.starts_with(root_prefix) {
+        fail refused("archive entry outside '$extracted/': '$name'")
+    }
+}
+
+priv fn check_member_names(listing: str, extracted: str) fails { Refused } {
+    for raw in listing.split("\n") {
+        let name = strip_cr(raw)
+        if !name.is_empty() { check_archive_member(name, extracted)? }
+    }
+}
+
+/// Validates `tar -tzvf` output (GNU tar and bsdtar): allows only regular files, directories,
+/// and same-directory relative symlinks nested strictly beneath `extracted/`.
+priv fn check_tar_listing(listing: str, extracted: str) fails { Refused } {
+    let root_prefix = "$extracted/"
+    for raw in listing.split("\n") {
+        let line = strip_cr(raw)
+        if line.is_empty() { continue }
+        let mode = line.byte(0)
+        if mode == '-' || mode == 'd' { continue }
+        if mode != 'l' {
+            fail refused("refusing non-regular entry in tar: '$line'")
+        }
+        let arrow = line.find_from(" -> ", 0) catch {
+            NotFound { .. } => fail refused("refusing malformed symlink entry in tar: '$line'")
+        }
+        let target_start = arrow + 4
+        if (try line.find_from(" -> ", target_start)) is .Ok(_) {
+            fail refused("refusing ambiguous symlink entry in tar: '$line'")
+        }
+        let left = line[0..arrow]
+        let target = line[target_start..]
+        if !left.contains(root_prefix) || left.ends_with(root_prefix) {
+            fail refused("refusing symlink outside '$root_prefix': '$line'")
+        }
+        if !left.ends_with(".dylib") || left.ends_with("/.dylib") || !is_safe_sibling_dylib(target) {
+            fail refused("refusing unsafe symlink target in tar: '$line'")
+        }
+    }
+}
+
+/// Defense in depth after extraction: verifies `stage` holds only `extracted/` as a real
+/// directory, and that every symlink inside it is a single-component relative link resolving
+/// to a regular file strictly inside `extracted/`.
+priv fn verify_extracted_tree(stage: str, extracted: str) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    for entry in std.sys.Fs.list(stage)? {
+        if entry.name != extracted {
+            fail refused("unexpected top-level extracted entry: '${entry.name}'")
+        }
+    }
+    let root = join_path(stage, extracted)
+    let .Some(root_kind) = lstat_kind(root)? else {
+        fail refused("archive missing top-level directory '$extracted'")
+    }
+    if root_kind != .Dir {
+        fail refused("extracted '$extracted' is not a directory")
+    }
+    let root_abs = std.sys.Fs.resolve(root)?
+    let flavor = std.path.host_flavor()
+    let stack: Vec<str> = [root.clone()]
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? ""
+        for entry in std.sys.Fs.list(cur)? {
+            let child = join_path(cur, entry.name)
+            match std.sys.Fs.lstat(child)?.kind {
+                .File => {}
+                .Dir => stack.push(move child)
+                .Symlink => {
+                    let target = std.sys.Fs.read_link(child)?
+                    if !is_safe_sibling_dylib(entry.name) || !is_safe_sibling_dylib(target) {
+                        fail refused("refusing unsafe extracted symlink '$child' -> '$target'")
+                    }
+                    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(child)) catch {
+                        std.sys.IoError { .. } => fail refused("refusing dangling extracted symlink: '$child'")
+                    }
+                    if st.kind != .File {
+                        fail refused("refusing extracted symlink to non-file: '$child'")
+                    }
+                    let resolved = std.sys.Fs.resolve(child)?
+                    if !std.path.is_under_in(flavor, resolved, root_abs) {
+                        fail refused("extracted symlink escapes '$extracted': '$child'")
+                    }
+                }
+                .Other => fail refused("refusing non-regular extracted entry: '$child'")
+            }
+        }
+    }
+}
+
+// ── Subprocesses ───────────────────────────────────────────────────────────────────────────────
+
+priv fn run_tool(program: str, args: [str]) -> Option<std.sys.Output>
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    let owned: Vec<str> = []
+    for a in args { owned.push(a.clone()) }
+    cmd.args = move owned
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+    .Some(out)
+}
+
+priv fn run_tool_ok(program: str, args: [str], action: str) -> str
+    needs { std.sys.Process } fails { Refused, std.sys.IoError } {
+    let .Some(out) = run_tool(program, args)? else { fail refused("$program is required to $action") }
+    match out.status {
+        .Code { code: 0 } => out.stdout.clone()
+        other => {
+            let said = out.stderr.trim()
+            fail refused(if said.len() > 0 { "$action failed: $said" } else { "$action failed ($other)" })
+        }
+    }
+}
+
+priv fn exited_zero(out: Option<std.sys.Output>) -> bool {
+    if out is .Some(o) { o.status is .Code { code: 0 } } else { false }
+}
+
+priv fn is_darwin_arm64() -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let .Some(out) = run_tool("uname", ["-sm"])? else { return false }
+    if !(out.status is .Code { code: 0 }) { return false }
+    out.stdout.trim() == "Darwin arm64"
+}
+
+priv fn download_archive(rel: ReleaseSpec, tmp_dl: str, archive_path: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Refused, std.sys.IoError } {
+    let archive_name = release_archive(rel)
+    let tag = release_tag(rel)
+    let url = release_url(rel)
+    std.sys.Stdio.eprintln("Downloading $archive_name from ${rel.repo} ($tag)...")
+    let curled = run_tool("curl", [
+        "-q", "-g", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+        "-o", archive_path.clone(), "--", url.clone(),
+    ])?
+    if exited_zero(curled) { return }
+    let _ = remove_if_exists(archive_path)?
+    let via_gh = run_tool("gh", [
+        "release", "download", tag, "-R", rel.repo.clone(), "-p", archive_name, "-D", tmp_dl.clone(),
+    ])?
+    if !exited_zero(via_gh) {
+        fail refused("failed to download $url")
+    }
+}
+
+priv fn unpack_safe(archive_path: str, stage: str, extracted: str)
+    needs { std.sys.Fs, std.sys.Process } fails { Refused, std.sys.IoError } {
+    let verbose = run_tool_ok("tar", ["-tzvf", archive_path.clone()], "inspect tar")?
+    check_tar_listing(verbose, extracted)?
+    let names = run_tool_ok("tar", ["-tzf", archive_path.clone()], "list tar")?
+    check_member_names(names, extracted)?
+    let _ = run_tool_ok("tar", ["-xzf", archive_path.clone(), "-C", stage.clone()], "extract tar")?
+    verify_extracted_tree(stage, extracted)?
+}
+
+// ── Atomic swap & symlink ──────────────────────────────────────────────────────────────────────
+
+priv struct InstallPaths {
+    priv prefix: str,
+    priv target_name: str,
+    priv dest: str,
+    priv link: str,
+}
+
+/// Narrow rename/symlink seam so tests can inject publication and rollback failures
+/// without replacing the full `std.sys.Fs` service.
+priv service PublishOps {
+    fn rename(src: str, dst: str) fails { std.sys.IoError }
+    fn symlink(target: str, link: str) fails { std.sys.IoError }
+}
+
+priv layer SystemPublishOps: PublishOps needs { std.sys.Fs } {
+    fn rename(src: str, dst: str) fails { std.sys.IoError } { std.sys.Fs.rename(src, dst)? }
+    fn symlink(target: str, link: str) fails { std.sys.IoError } { std.sys.Fs.symlink(target, link)? }
+}
+
+priv fn restore_backup(paths: InstallPaths, backup: str, cause: str)
+    needs { PublishOps } fails { Refused } {
+    PublishOps.rename(backup, paths.dest) catch {
+        std.sys.IoError { kind, path } => {
+            fail refused("$cause; rollback failed ($path: $kind); previous install kept at '$backup'")
+        }
+    }
+}
+
+priv fn rollback_published(paths: InstallPaths, staged: str, backup: Option<str>, cause: str)
+    needs { PublishOps } fails { Refused } {
+    // Move the newly-placed directory back into `stage` (removed by the caller's defer)
+    // so `paths.dest` is cleared atomically before restoring any prior install.
+    PublishOps.rename(paths.dest, staged) catch {
+        std.sys.IoError { kind, path } => {
+            if backup is .Some(bak) {
+                fail refused("$cause; rollback could not move new install aside ($path: $kind); previous install kept at '$bak'")
+            }
+            fail refused("$cause; cleanup could not move new install aside at '${paths.dest}' ($path: $kind)")
+        }
+    }
+    if backup is .Some(bak) {
+        restore_backup(paths, bak, cause)?
+    }
+}
+
+/// Swaps `staged` into `paths.dest` and updates `paths.link`, keeping any prior
+/// install's backup alive until link publication succeeds.
+priv fn publish_install(paths: InstallPaths, staged: str)
+    needs { std.sys.Fs, std.sys.Stdio, PublishOps } fails { Refused, std.sys.IoError } {
+    let existing = lstat_kind(paths.dest)?
+    if existing is .Some(.Symlink) {
+        fail refused("refusing to overwrite symlink destination '${paths.dest}'")
+    }
+    let backup: Option<str> = .None
+    if existing.is_some() {
+        let (pid, nonce) = std.sys.Fs.temp_seed("oidn-bak")
+        let chosen = ""
+        loop (n: u64 = nonce) {
+            let cand = join_path(paths.prefix, ".bak-${paths.target_name}-$pid-$n")
+            if lstat_kind(cand)?.is_none() {
+                chosen = cand
+                break
+            }
+            continue(n + 1)
+        }
+        PublishOps.rename(paths.dest, chosen)?
+        backup = .Some(chosen)
+    }
+    try { PublishOps.rename(staged, paths.dest)? } catch {
+        std.sys.IoError { kind, path } => {
+            if backup is .Some(bak) {
+                restore_backup(paths, bak, "failed to install '${paths.dest}' ($path: $kind)")?
+            }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    try { update_link(paths)? } catch {
+        std.sys.IoError { kind, path } => {
+            rollback_published(paths, staged, backup, "failed to update link '${paths.link}' ($path: $kind)")?
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    if backup is .Some(bak) {
+        std.sys.Fs.remove_tree(bak)?
+    }
+}
+
+priv fn update_link(paths: InstallPaths)
+    needs { std.sys.Fs, std.sys.Stdio, PublishOps } fails { std.sys.IoError } {
+    if lstat_kind(paths.link)? is .Some(kind) && kind != .Symlink {
+        std.sys.Stdio.eprintln("install-oidn: leaving non-symlink ${paths.link} untouched; OIDN installed at ${paths.dest}")
+        return
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed("oidn-link")
+    let tmp_link = ""
+    loop (n: u64 = nonce) {
+        let cand = join_path(paths.prefix, ".oidn-link-$pid-$n")
+        let made = try { PublishOps.symlink(paths.target_name, cand)?; true } catch {
+            std.sys.IoError { kind: .Exists, .. } => false
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        }
+        if made {
+            tmp_link = cand
+            break
+        }
+        continue(n + 1)
+    }
+    try { PublishOps.rename(tmp_link, paths.link)? } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Fs.remove(tmp_link) ?? ()
+            fail std.sys.IoError { kind, path }
+        }
+    }
+}
+
+// ── Entrypoint ─────────────────────────────────────────────────────────────────────────────────
+
+priv fn install_release(prefix: str, rel: ReleaseSpec)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, PublishOps } fails { Refused, std.sys.IoError } {
+    let target_name = "oidn-${rel.ver}"
+    let paths = InstallPaths {
+        prefix: prefix.clone(),
+        dest: join_path(prefix, target_name),
+        link: join_path(prefix, "oidn"),
+        target_name,
+    }
+    if is_ready(paths.dest, rel) {
+        update_link(paths)?
+        std.sys.Stdio.eprintln("OIDN ${rel.ver} ready (macos-arm64, Metal).")
+        return
+    }
+
+    std.sys.Fs.make_dir_all(prefix)?
+    let stage = join_path(prefix, ".install-oidn-${rel.ver}")
+    std.sys.Fs.create_dir_mode(stage, 448u32) catch {
+        std.sys.IoError { kind: .Exists, .. } => {
+            fail refused("check for another setup before removing $stage")
+        }
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+    defer { std.sys.Fs.remove_tree(stage) ?? () }
+
+    let tmp_base = non_empty_env("RUNNER_TEMP") ?? (non_empty_env("TMPDIR") ?? "/tmp")
+    std.sys.Fs.make_dir_all(tmp_base)?
+    let tmp_dl = create_unique_dir(tmp_base, "bloodshot-oidn")?
+    defer { std.sys.Fs.remove_tree(tmp_dl) ?? () }
+
+    let archive_name = release_archive(rel)
+    let archive_path = join_path(tmp_dl, archive_name)
+    download_archive(rel, tmp_dl, archive_path)?
+
+    let want_sha = std.text.ascii_lower_str(rel.sha256)
+    let got_sha = sha256_file(archive_path)?
+    if !std.crypto.ct_eq(got_sha, want_sha) {
+        fail refused("SHA-256 checksum verification failed for $archive_name")
+    }
+
+    let extracted = release_extracted(rel)
+    unpack_safe(archive_path, stage, extracted)?
+    let staged_dir = join_path(stage, extracted)
+    if !has_metal_libs(staged_dir, rel.ver) {
+        fail refused("archive missing Metal-enabled OIDN libraries")
+    }
+
+    std.sys.Fs.write_atomic(join_path(staged_dir, ".sha256"), "$want_sha\n")?
+    publish_install(paths, staged_dir)?
+    std.sys.Stdio.eprintln("OIDN ${rel.ver} ready (macos-arm64, Metal).")
+}
+
+priv fn run_with_release(args: [str], rel: ReleaseSpec) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() == 1 && (args[0] == "-h" || args[0] == "--help") {
+        std.sys.Stdio.write_out(usage_text(rel.ver))?
+        return 0
+    }
+    if !args.is_empty() {
+        std.sys.Stdio.eprintln("usage: install-oidn.sh")
+        return 2
+    }
+    if (std.sys.Env.var("BLOODSHOT_SKIP_OIDN") ?? "0") == "1" {
+        std.sys.Stdio.eprintln("install-oidn: skipping OIDN (BLOODSHOT_SKIP_OIDN=1).")
+        return 0
+    }
+    if !is_darwin_arm64()? {
+        return 0
+    }
+    let prefix = match non_empty_env("BLOODSHOT_OIDN_PREFIX") {
+        .Some(p) => p
+        .None => match non_empty_env("HOME") {
+            .Some(home) => join_path(join_path(home, ".local"), "opt")
+            .None => {
+                std.sys.Stdio.eprintln("install-oidn: HOME is unset; set BLOODSHOT_OIDN_PREFIX or BLOODSHOT_SKIP_OIDN=1")
+                return 1
+            }
+        }
+    }
+    try { provide { SystemPublishOps } { install_release(prefix, rel)? } } catch {
+        Refused { detail } => { std.sys.Stdio.eprintln("install-oidn: $detail"); return 1 }
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("install-oidn: $path: $kind"); return 1 }
+    }
+    0
+}
+
+priv fn run(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    run_with_release(args, pinned_release())?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args: Vec<str> = []
+        while std.sys.Env.arg(args.len()) is .Some(arg) { args.push(arg) }
+        run(args) catch {
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("install-oidn: $path: $kind"); 1 }
+        }
+    }
+}

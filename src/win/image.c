@@ -1,6 +1,6 @@
 // Windows image and SF Symbol decode for bloodshot (src/win/image.c).
 //
-// Native WIC replaces the Linux host's libpng/libexif path and ImageIO's system symbols:
+// Native WIC replaces the Linux host's libpng path and ImageIO's system symbols:
 //   - image_open_slice reads a file once (FILE_SHARE_DELETE, extended-length paths via
 //     bs_media_path_wide) and decodes any WIC codec still (PNG, JPEG, BMP, GIF, TIFF, HEIF/WebP
 //     when the OS codec is installed) from an in-memory IWICStream into straight-alpha sRGB RGBA8,

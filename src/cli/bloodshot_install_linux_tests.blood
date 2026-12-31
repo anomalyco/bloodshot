@@ -1,0 +1,231 @@
+/// Hermetic unit tests for `bloodshot_install_linux.blood`.
+namespace bloodshot.cli
+
+test "bloodshot.cli: parse_linux_bundle_listing handles legacy, bundled, and unsafe entries" {
+    let .Ok { plan: legacy } = parse_linux_bundle_listing("bloodshot\nLICENSE\nTHIRD-PARTY-NOTICES.md\n") else {
+        assert false; return ()
+    }
+    assert legacy.libs.is_empty() && !legacy.has_license
+
+    let bundled_raw = "bloodshot\nlib/\nlib/libavcodec.so.62\nlib/libavformat.so.62\nlib/libavutil.so.60\nlib/libswresample.so.6\nlib/libswscale.so.9\nlib/libavutil.so.60\nLICENSE\nTHIRD-PARTY-NOTICES.md\nFFmpeg-LICENSE.txt\r\n"
+    let .Ok { plan: bundled } = parse_linux_bundle_listing(bundled_raw) else {
+        assert false; return ()
+    }
+    assert bundled.has_license
+    assert bundled.libs == [
+        "libavcodec.so.62",
+        "libavformat.so.62",
+        "libavutil.so.60",
+        "libswresample.so.6",
+        "libswscale.so.9",
+    ]
+
+    for bad in ["lib/../evil.so\n", "lib/sub/libfoo.so\n", "lib/notes.txt\n", "lib/.hidden.so\n", "lib/liba..so\n"] {
+        assert parse_linux_bundle_listing(bad) is .Invalid
+    }
+}
+
+test "bloodshot.cli: install_linux_bundle refreshes lib/ and FFmpeg-LICENSE.txt and rejects symlinks" {
+    if !(std.os.target() is .Linux) { return () }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.sys.Fs.make_dir_all("target")?
+        let root = std.sys.Fs.resolve("target")?
+        let .Some(dir) = make_temp_dir(root, ".bloodshot-bundle-test") else { assert false; return () }
+        defer { remove_tree_quiet(dir) }
+
+        // Build a release-shaped tarball and inspect it with inspect_linux_bundle.
+        let src_root = std.path.join(dir, "src")
+        let src_lib = std.path.join(src_root, "lib")
+        std.sys.Fs.make_dir_all(src_lib)?
+        std.sys.Fs.write_atomic(std.path.join(src_root, "bloodshot"), "bin-v2")?
+        std.sys.Fs.write_atomic(std.path.join(src_lib, "libavutil.so.60"), "avutil-v2")?
+        std.sys.Fs.write_atomic(std.path.join(src_lib, "libswscale.so.9"), "swscale-v2")?
+        std.sys.Fs.write_atomic(std.path.join(src_root, FFMPEG_LICENSE_NAME), "LGPL-3.0\n")?
+        let tb = std.path.join(dir, "rel.tar.gz")
+        assert run_cmd("tar", [
+            "-czf", tb.clone(), "-C", src_root.clone(),
+            "bloodshot", "lib/libavutil.so.60", "lib/libswscale.so.9", FFMPEG_LICENSE_NAME,
+        ])
+        let .Ok { plan } = inspect_linux_bundle(tb) else { assert false; return () }
+        assert plan.libs.len() == 2 && plan.has_license
+
+        // */bin layout -> ../lib/bloodshot, refreshing a stale library and keeping bin/ clean.
+        let prefix = std.path.join(dir, "local")
+        let bin_dir = std.path.join(prefix, "bin")
+        let want_lib = std.path.join(std.path.join(prefix, "lib"), "bloodshot")
+        let support = std.path.join(dir, "support")
+        std.sys.Fs.make_dir_all(bin_dir)?
+        std.sys.Fs.make_dir_all(want_lib)?
+        std.sys.Fs.make_dir_all(support)?
+        std.sys.Fs.write_atomic(std.path.join(want_lib, "libavutil.so.60"), "avutil-stale")?
+        let .Ok { rollback: rb1 } = install_linux_bundle(src_root, bin_dir, support, plan) else {
+            assert false; return ()
+        }
+        commit_bundle(rb1)
+        assert std.sys.Fs.read_text(std.path.join(want_lib, "libavutil.so.60"))? == "avutil-v2"
+        assert std.sys.Fs.read_text(std.path.join(want_lib, "libswscale.so.9"))? == "swscale-v2"
+        assert (std.sys.Fs.lstat(std.path.join(want_lib, "libavutil.so.60"))?.mode & MODE_PERM_MASK) == EXE_MODE
+        assert !std.sys.Fs.exists(std.path.join(bin_dir, "lib"))?
+        let lic = std.path.join(support, FFMPEG_LICENSE_NAME)
+        assert std.sys.Fs.read_text(lic)? == "LGPL-3.0\n"
+        assert (std.sys.Fs.lstat(lic)?.mode & MODE_PERM_MASK) == DOC_MODE
+
+        // Non-bin layout -> <exe_dir>/lib; rollback restores prior state on later failure.
+        let custom = std.path.join(dir, "custom")
+        let custom_lib = std.path.join(custom, "lib")
+        std.sys.Fs.make_dir_all(custom_lib)?
+        std.sys.Fs.write_atomic(std.path.join(custom_lib, "libavutil.so.60"), "avutil-v1")?
+        let .Ok { rollback: rb_fail } = install_linux_bundle(src_root, custom, support, plan) else {
+            assert false; return ()
+        }
+        assert rollback_bundle(rb_fail).is_none()
+        assert std.sys.Fs.read_text(std.path.join(custom_lib, "libavutil.so.60"))? == "avutil-v1"
+        assert !std.sys.Fs.exists(std.path.join(custom_lib, "libswscale.so.9"))?
+        let .Ok { rollback: rb2 } = install_linux_bundle(src_root, custom, support, plan) else {
+            assert false; return ()
+        }
+        commit_bundle(rb2)
+        assert std.sys.Fs.read_text(std.path.join(custom_lib, "libavutil.so.60"))? == "avutil-v2"
+
+        // Failure while installing FFmpeg-LICENSE.txt rolls back already-swapped libraries.
+        let rb_root = std.path.join(dir, "rb-root")
+        let rb_lib = std.path.join(rb_root, "lib")
+        let rb_support = std.path.join(dir, "rb-support")
+        std.sys.Fs.make_dir_all(rb_lib)?
+        std.sys.Fs.make_dir_all(std.path.join(rb_support, FFMPEG_LICENSE_NAME))?
+        std.sys.Fs.write_atomic(std.path.join(rb_lib, "libavutil.so.60"), "avutil-old")?
+        assert install_linux_bundle(src_root, rb_root, rb_support, plan) is .Failed
+        assert std.sys.Fs.read_text(std.path.join(rb_lib, "libavutil.so.60"))? == "avutil-old"
+        assert !std.sys.Fs.exists(std.path.join(rb_lib, "libswscale.so.9"))?
+        assert std.sys.Fs.list(rb_lib)?.len() == 1
+
+        // Legacy archive (empty plan) is a no-op and does not create lib/.
+        let legacy_dir = std.path.join(dir, "legacy")
+        std.sys.Fs.make_dir_all(legacy_dir)?
+        let .Ok { rollback: rb3 } = install_linux_bundle(src_root, legacy_dir, support, empty_linux_bundle_plan()) else {
+            assert false; return ()
+        }
+        commit_bundle(rb3)
+        assert !std.sys.Fs.exists(std.path.join(legacy_dir, "lib"))?
+
+        // Reject symlinked library inside extracted lib/.
+        let bad_stage = std.path.join(dir, "bad-stage")
+        let bad_lib = std.path.join(bad_stage, "lib")
+        std.sys.Fs.make_dir_all(bad_lib)?
+        std.sys.Fs.symlink(std.path.join(src_lib, "libavutil.so.60"), std.path.join(bad_lib, "libavutil.so.60"))?
+        let one_plan = LinuxBundlePlan { libs: ["libavutil.so.60"], has_license: false }
+        assert install_linux_bundle(bad_stage, legacy_dir, support, one_plan) is .Failed
+
+        // Reject symlinked destination lib/ directory.
+        let sym_root = std.path.join(dir, "sym-root")
+        std.sys.Fs.make_dir_all(sym_root)?
+        std.sys.Fs.symlink(want_lib, std.path.join(sym_root, "lib"))?
+        assert install_linux_bundle(src_root, sym_root, support, one_plan) is .Failed
+    }
+}
+
+test "bloodshot.cli: swap_file_with_backup swaps atomically, rolls back, and keeps backups on restore failure" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        std.sys.Fs.make_dir_all("target")?
+        let root = std.sys.Fs.resolve("target")?
+        let .Some(dir) = make_temp_dir(root, ".bloodshot-rollback-test") else { assert false; return () }
+        defer { remove_tree_quiet(dir) }
+
+        let dst_dir = std.path.join(dir, "lib")
+        std.sys.Fs.make_dir_all(dst_dir)?
+        let existing = std.path.join(dst_dir, "liba.so.1")
+        let added = std.path.join(dst_dir, "libb.so.1")
+        let blocked = std.path.join(dst_dir, "libc.so.1")
+        let linked = std.path.join(dst_dir, "libd.so.1")
+        std.sys.Fs.write_atomic(existing, "a-v1")?
+        assert apply_staged_mode(existing, EXE_MODE).is_none()
+        let orig_id = std.sys.Fs.lstat(existing)?.file_id()
+        std.sys.Fs.make_dir_all(blocked)?
+        std.sys.Fs.symlink(existing, linked)?
+
+        let .Some(stage) = make_temp_dir(dst_dir, ".bloodshot-update") else { assert false; return () }
+        let rb = empty_bundle_rollback()
+        rb.backup_dirs.push(stage.clone())
+        let sa = std.path.join(stage, "liba.so.1")
+        let sb = std.path.join(stage, "libb.so.1")
+        let sc = std.path.join(stage, "libc.so.1")
+        let sd = std.path.join(stage, "libd.so.1")
+        std.sys.Fs.write_atomic(sa, "a-v2")?
+        std.sys.Fs.write_atomic(sb, "b-v2")?
+        std.sys.Fs.write_atomic(sc, "c-v2")?
+        std.sys.Fs.write_atomic(sd, "d-v2")?
+
+        let bak_a = std.path.join(stage, "liba.so.1.bak")
+        assert swap_file_with_backup(SwapSpec {
+            staged: sa, dst: existing.clone(), backup: bak_a.clone(), label: "liba",
+        }, mut rb).is_none()
+        assert std.sys.Fs.read_text(existing)? == "a-v2"
+        assert std.sys.Fs.read_text(bak_a)? == "a-v1"
+        assert std.sys.Fs.lstat(bak_a)?.file_id() == orig_id
+        let v2_id = std.sys.Fs.lstat(existing)?.file_id()
+
+        assert swap_file_with_backup(SwapSpec {
+            staged: sb, dst: added.clone(), backup: std.path.join(stage, "libb.so.1.bak"), label: "libb",
+        }, mut rb).is_none()
+        // Directory or symlink at destination fails without touching it.
+        assert swap_file_with_backup(SwapSpec {
+            staged: sc, dst: blocked.clone(), backup: std.path.join(stage, "libc.so.1.bak"), label: "libc",
+        }, mut rb).is_some()
+        assert swap_file_with_backup(SwapSpec {
+            staged: sd, dst: linked.clone(), backup: std.path.join(stage, "libd.so.1.bak"), label: "libd",
+        }, mut rb).is_some()
+        assert std.sys.Fs.lstat(linked)?.kind != std.sys.FileKind.File
+        // Missing staged file leaves the live file and inode untouched and drops the unused backup.
+        let bak_unused = std.path.join(stage, "liba2.bak")
+        assert swap_file_with_backup(SwapSpec {
+            staged: std.path.join(stage, "missing.so"), dst: existing.clone(),
+            backup: bak_unused.clone(), label: "liba",
+        }, mut rb).is_some()
+        assert std.sys.Fs.read_text(existing)? == "a-v2"
+        assert std.sys.Fs.lstat(existing)?.file_id() == v2_id
+        assert !std.sys.Fs.exists(bak_unused)?
+
+        assert rollback_bundle(rb).is_none()
+        assert std.sys.Fs.read_text(existing)? == "a-v1"
+        assert std.sys.Fs.lstat(existing)?.file_id() == orig_id
+        assert (std.sys.Fs.lstat(existing)?.mode & MODE_PERM_MASK) == EXE_MODE
+        assert !std.sys.Fs.exists(added)?
+        assert std.sys.Fs.lstat(blocked)?.kind == std.sys.FileKind.Dir
+        assert !std.sys.Fs.exists(stage)?
+
+        // Commit path keeps new files and removes the backup directory.
+        let .Some(stage2) = make_temp_dir(dst_dir, ".bloodshot-update") else { assert false; return () }
+        let rb2 = empty_bundle_rollback()
+        rb2.backup_dirs.push(stage2.clone())
+        let sa2 = std.path.join(stage2, "liba.so.1")
+        std.sys.Fs.write_atomic(sa2, "a-v3")?
+        assert swap_file_with_backup(SwapSpec {
+            staged: sa2, dst: existing.clone(), backup: std.path.join(stage2, "liba.so.1.bak"), label: "liba",
+        }, mut rb2).is_none()
+        commit_bundle(rb2)
+        assert std.sys.Fs.read_text(existing)? == "a-v3"
+        assert !std.sys.Fs.exists(stage2)?
+
+        // Failed rollback restore preserves the backup file and folder and reports its path.
+        let .Some(stage3) = make_temp_dir(dst_dir, ".bloodshot-update") else { assert false; return () }
+        let rb3 = empty_bundle_rollback()
+        rb3.backup_dirs.push(stage3.clone())
+        let sa3 = std.path.join(stage3, "liba.so.1")
+        let bak3 = std.path.join(stage3, "liba.so.1.bak")
+        std.sys.Fs.write_atomic(sa3, "a-v4")?
+        assert swap_file_with_backup(SwapSpec {
+            staged: sa3, dst: existing.clone(), backup: bak3.clone(), label: "liba",
+        }, mut rb3).is_none()
+        std.sys.Fs.remove(existing)?
+        std.sys.Fs.make_dir_all(existing)?
+        std.sys.Fs.write_atomic(std.path.join(existing, "keep"), "x")?
+        let .Failed { reason } = abort_bundle(rb3, "binary swap failed") else {
+            assert false; return ()
+        }
+        assert reason.contains("binary swap failed")
+        assert reason.contains(existing) && reason.contains(stage3)
+        assert std.sys.Fs.exists(stage3)?
+        assert std.sys.Fs.read_text(bak3)? == "a-v3"
+    }
+}

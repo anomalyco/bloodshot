@@ -85,6 +85,14 @@ License: **GNU Lesser General Public License, Version 3.0 (LGPL-3.0)**. The full
 
 ---
 
+## GLU Tessellator (Linux x86-64 release binary)
+
+Prebuilt Linux x86-64 `bloodshot` binaries statically link the polygon tessellator from Mesa's [libGLU](https://gitlab.freedesktop.org/mesa/glu), and carry this notice in the binary.
+Copyright (C) 1991-2000 Silicon Graphics, Inc. All Rights Reserved.
+License: **SGI Free Software License B, Version 2.0** (<http://oss.sgi.com/projects/FreeB/>).
+
+---
+
 ## SIL Open Font License, Version 1.1
 
 ```text

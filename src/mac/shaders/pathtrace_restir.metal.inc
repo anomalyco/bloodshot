@@ -604,7 +604,7 @@ Response direct_light(World scene,device const Object *objects,device const MapB
                       constant Camera &cam,Dome env,device const float *cdf,float3 pos,float3 v,
                       Lobes m,float3 random,bool last,float time,uint2 p,uint seed,uint2 airKey,float depth,
                       texture2d<float,access::read> samples,texture2d<half,access::read> guides,
-                      thread uint &outGroup
+                      thread uint &outGroup,uint remBounces,uint freeCrossings,thread const MediumStack *startMedia
 #if !BS_SURFACE_ONLY
                       ,ThermalGrid hot,constant CryoSet &cold,constant float4 *excl=nullptr,uint exclCount=0u,bool staticVol=false,float shadowDens=1.f
 #endif
@@ -652,11 +652,12 @@ Response direct_light(World scene,device const Object *objects,device const MapB
     bool skipped=false;
     float starDist=pick.distance;
     float3 filter=visibility_skipped(scene,objects,bank,pos,pick.dir,pick.distance,time,first,pick.ignore,
-                                     clear_shadows(cam),has_stars ? pick.star : -1,skipped,starDist);
+                                     clear_shadows(cam),has_stars ? pick.star : -1,skipped,starDist,
+                                     pick.alone ? ~0u : remBounces,freeCrossings,startMedia);
     if (peak(filter)==0) return none;
     float corona=(has_stars && pick.star>=0) ? photosphere_T(objects[pick.star],cam,pos,pick.dir,starDist,airKey+4) : 1.f;
-    // A BSDF continuation ray stops on an ignored shadow_group occluder, so NEE owns the full weight.
-    if (has_shadow_groups && skipped && !pick.alone) {
+    // A BSDF continuation ray stops on an ignored shadow_group occluder or past the bounce budget.
+    if ((has_shadow_groups || has_glass || has_panes || has_null_medium_tlas) && skipped && !pick.alone) {
         if (pick.diff_w>1e-12f) pick.f.diffuse/=pick.diff_w;
         if (pick.mis_w>1e-12f) pick.f.gloss/=pick.mis_w;
     }

@@ -1,0 +1,250 @@
+/// Regression tests verifying FFmpeg-backed encoding preserves mono clip level
+/// (no -3.01 dB default `aformat=channel_layouts=stereo` attenuation) while
+/// leaving stereo and multichannel inputs untouched.
+namespace bloodshot
+
+priv fn qa_mono_encode_mov(
+    out_path: str,
+    clips: [AudioClip],
+    dur_ns: u64,
+    frames: u64,
+) needs { std.sys.Fs, std.sys.Process, Host } fails { Error } {
+    let spec = CanvasSpec {
+        width_px: EvenPx(16u32), height_px: EvenPx(16u32), fps: Fps(30u32),
+        scale: BackingScale.OneX, theme: ui.tokens.Theme.Dark,
+        shutter_samples: SubSamples(1u8), shutter_deg: ShutterDeg(180u16),
+    }
+    let opts = RenderOptions {
+        format: Format.MovLosslessRgb,
+        backend: Backend.Ffmpeg,
+        video_dur_ns: dur_ns,
+    }
+    let enc = Encoder.open(out_path, spec, clips, opts)?
+    let frame: Vec<u8> = Vec.filled(spec.frame_bytes(), 0u8)
+    let failed: Option<Error> = try {
+        for _ in 0..frames {
+            enc.write_frame(frame.view_of())?
+        }
+        .None
+    } catch { e => .Some(e) }
+    if failed is .Some(e) {
+        enc.abort()
+        fail e
+    }
+    enc.close()?
+}
+
+priv fn qa_mono_decode_peaks(
+    mov_path: str,
+    wav_path: str,
+) -> (u32, f32, f32) needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = [
+        "-nostdin", "-y", "-v", "error",
+        "-i", mov_path.clone(),
+        "-map", "0:a:0", "-vn",
+        "-c:a", "pcm_f32le", "-f", "wav",
+        wav_path.clone(),
+    ]
+    cmd.stdout = std.sys.Stream.Capture {}
+    cmd.stderr = std.sys.Stream.Capture {}
+    let ran = std.sys.Process.run_status(cmd)?
+    assert ran.status is std.sys.Exit.Code { code: 0u8 }
+    let bytes = std.sys.Fs.read(wav_path)?
+    let ch = read_wav_channel_count(bytes.view_of()) ?? 0u32
+    let buf = decode_wav(bytes.view_of())?
+    let peak_l = 0.0f32
+    let peak_r = 0.0f32
+    for i in 0..buf.frames() {
+        let l = buf.samples[i * 2u64].abs()
+        let r = buf.samples[i * 2u64 + 1u64].abs()
+        if l > peak_l { peak_l = l }
+        if r > peak_r { peak_r = r }
+    }
+    (ch, peak_l, peak_r)
+}
+
+/// Child-process body executed with `cwd` set to the unique `target/` fixture directory so a bare
+/// leading-dash basename (`-take.wav`, no directory prefix) is tested without writing to the repo
+/// root or mutating the test runner's working directory.
+priv fn qa_mono_check_dash_in_cwd(amp: f32)
+    needs { std.sys.Fs, std.sys.Process, Host } fails { Error, std.sys.IoError } {
+    let dash_wav = "-take.wav"
+    assert probe_audio_clip_channels(dash_wav) == .Some(1u32)
+    let dash_clips: Vec<AudioClip> = [AudioClip.single(dash_wav)]
+    qa_mono_encode_mov("dash.mov", dash_clips.view_of(), ms(200), 6u64)?
+    let (d_ch, d_l, d_r) = qa_mono_decode_peaks("dash.mov", "dash_out.wav")?
+    assert d_ch == 2u32
+    assert (d_l - amp).abs() < 0.002
+    assert (d_r - amp).abs() < 0.002
+
+    // Repeated clip paths reuse the probed channel count.
+    let rep_clips: Vec<AudioClip> = [
+        AudioClip.single(dash_wav),
+        AudioClip.single("stereo.wav"),
+        AudioClip.single(dash_wav),
+        AudioClip.single("stereo.wav"),
+    ]
+    let rep_opts = RenderOptions { format: Format.MovLosslessRgb, backend: Backend.Ffmpeg, video_dur_ns: ms(200) }
+    let rep_ch = probe_ffmpeg_clip_channels(rep_clips.view_of(), rep_opts)
+    assert rep_ch.len() == 4u64
+    assert rep_ch[0] == .Some(1u32) && rep_ch[1] == .Some(2u32)
+    assert rep_ch[2] == .Some(1u32) && rep_ch[3] == .Some(2u32)
+}
+
+priv fn qa_mono_run_tool(prog: str, args: [str]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    let v: Vec<str> = Vec.with_capacity(args.len)
+    for a in args { v.push(a.clone()) }
+    cmd.args = v
+    cmd.timeout_ns = 10_000_000_000u64
+    let ran = try { std.sys.run_bytes(cmd, 4096u64)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    !ran.timed_out && (ran.status is std.sys.Exit.Code { code: 0u8 })
+}
+
+test "qa_mono_ffmpeg_encode_preserves_mono_level_and_stereo_balance" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, Host } {
+        let amp = 0.25118864f32 // -12.0 dBFS
+        let in_child = try { let _ = std.sys.Fs.stat(".qa_mono_dash_child")?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        if in_child {
+            qa_mono_check_dash_in_cwd(amp)?
+            return
+        }
+
+        let (pid, nonce) = std.sys.Fs.temp_seed("qa-mono")
+        let dir = "target/encode_mono_test_${pid}_${nonce}"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let sr = 48000u32
+        let n = 9600u64 // 200 ms at 48 kHz
+        let mono: Vec<f32> = Vec.with_capacity(n)
+        let two_pi = 6.283185307179586
+        for i in 0..n {
+            let s = std.f64.sin(two_pi * 1000.0 * i.to_f64() / sr.to_f64()).to_f32()
+            mono.push(amp * s)
+        }
+        let mono_bytes = audio.encode_wav_mono_f32(mono.view_of(), sr)?
+        let mono_wav = "$dir/mono.wav"
+        std.sys.Fs.write(mono_wav, mono_bytes)?
+
+        // Single mono clip with video_dur_ns > 0 enters encode_ffmpeg's filtergraph.
+        let mono_mov = "$dir/mono.mov"
+        let mono_clips: Vec<AudioClip> = [AudioClip.single(mono_wav)]
+        qa_mono_encode_mov(mono_mov, mono_clips.view_of(), ms(200), 6u64)?
+        let (m_ch, m_l, m_r) = qa_mono_decode_peaks(mono_mov, "$dir/mono_out.wav")?
+        std.sys.Stdio.eprintln("qa_mono: ch=$m_ch peak_l=$m_l peak_r=$m_r want=$amp")
+        assert m_ch == 2u32
+        assert (m_l - amp).abs() < 0.002
+        assert (m_r - amp).abs() < 0.002
+
+        // Stereo clip with distinct L/R peaks must stay un-panned.
+        let st_samples: Vec<f32> = Vec.with_capacity(n * 2u64)
+        for i in 0..n {
+            let s = mono[i] / amp
+            st_samples.push(0.25f32 * s)
+            st_samples.push(0.10f32 * s)
+        }
+        let st_wav = "$dir/stereo.wav"
+        write_wav_i16(st_wav, audio.Buffer { sample_rate: sr, samples: move st_samples })?
+        let st_mov = "$dir/stereo.mov"
+        let st_clips: Vec<AudioClip> = [AudioClip.single(st_wav)]
+        qa_mono_encode_mov(st_mov, st_clips.view_of(), ms(200), 6u64)?
+        let (s_ch, s_l, s_r) = qa_mono_decode_peaks(st_mov, "$dir/stereo_out.wav")?
+        assert s_ch == 2u32
+        assert (s_l - 0.25f32).abs() < 0.002
+        assert (s_r - 0.10f32).abs() < 0.002
+
+        // Non-regular inputs (directories, FIFOs) must return .None without opening the stream;
+        // symlinks pointing to a regular file remain probeable via stat.
+        assert probe_audio_clip_channels(dir) == .None
+        if std.os.target_os() != 2u8 {
+            let fifo_path = "$dir/pipe.wav"
+            assert qa_mono_run_tool("mkfifo", [fifo_path.clone()])
+            let t0 = std.sys.Clock.now()
+            let fifo_ch = probe_audio_clip_channels(fifo_path)
+            let elapsed_ns = std.sys.Clock.now() - t0
+            assert fifo_ch == .None
+            assert elapsed_ns < 5_000_000_000u64
+
+            let link_path = "$dir/link_mono.wav"
+            assert qa_mono_run_tool("ln", ["-s", "mono.wav", link_path.clone()])
+            assert probe_audio_clip_channels(link_path) == .Some(1u32)
+            let link_fifo = "$dir/link_pipe.wav"
+            assert qa_mono_run_tool("ln", ["-s", "pipe.wav", link_fifo.clone()])
+            assert probe_audio_clip_channels(link_fifo) == .None
+        }
+
+        // Exercise a bare leading-dash basename (`-take.wav`) inside `dir` via a child process
+        // so every generated file stays strictly under `target/`.
+        std.sys.Fs.write("$dir/-take.wav", mono_bytes)?
+        std.sys.Fs.write("$dir/.qa_mono_dash_child", [1u8])?
+        let exe = std.sys.Process.self_path()?
+        let child = std.sys.command(exe)
+        child.cwd = dir.clone()
+        child.timeout_ns = 30_000_000_000u64
+        let ai = 0u64
+        loop {
+            match std.sys.Env.arg(ai) {
+                .Some(a) => { child.args.push(a); ai += 1u64 }
+                .None => break
+            }
+        }
+        let ran = std.sys.run_bytes(child, 65536u64)?
+        if ran.timed_out || !(ran.status is std.sys.Exit.Code { code: 0u8 }) {
+            let err_s = std.text.from_utf8_lossy(ran.stderr.view_of())
+            std.sys.Stdio.eprintln("qa_mono dash child failed: $err_s")
+            assert false
+        }
+        // Confirm the child actually executed the leading-dash encode inside `dir`.
+        let dash_meta = std.sys.Fs.stat("$dir/dash.mov")?
+        assert dash_meta.kind is .File && dash_meta.len > 0u64
+    }
+}
+
+priv fn qa_mono_filter_complex(cmd: std.sys.Command) -> str {
+    let av = cmd.args.view_of()
+    if av.len() < 2u64 { return "" }
+    for i in 0..(av.len() - 1u64) {
+        if av[i] == "-filter_complex" { return av[i + 1u64].clone() }
+    }
+    ""
+}
+
+test "qa_mono_ffmpeg_filtergraph_only_pans_mono" {
+    let spec = CanvasSpec.hd1080p60()
+    let clips: Vec<AudioClip> = [
+        AudioClip.single("mono.wav"),
+        AudioClip.single("stereo.wav"),
+        AudioClip.single("surround.wav"),
+        AudioClip.single("unknown.wav"),
+    ]
+    let chans: Vec<Option<u32>> = [.Some(1u32), .Some(2u32), .Some(6u32), .None]
+    let opts = RenderOptions { format: Format.Mp4H264, backend: Backend.Ffmpeg, video_dur_ns: ms(500) }
+    let cmd = build_ffmpeg_cmd_with_channels("out.mp4", spec, clips.view_of(), opts, false, chans.view_of())
+    let fc = qa_mono_filter_complex(cmd)
+    assert fc.contains("[1:a]pan=stereo|c0=c0|c1=c0,aformat=sample_rates=48000:channel_layouts=stereo[a0]")
+    assert fc.contains("[2:a]aformat=sample_rates=48000:channel_layouts=stereo[a1]")
+    assert fc.contains("[3:a]aformat=sample_rates=48000:channel_layouts=stereo[a2]")
+    assert fc.contains("[4:a]aformat=sample_rates=48000:channel_layouts=stereo[a3]")
+
+    for p in [
+        "\\\\.\\pipe\\foo", "//./PIPE/foo", "\\\\?\\pipe\\foo", "//?/pipe/foo",
+        "\\\\.\\pipe", "\\\\?\\pipe", "\\\\server\\pipe\\foo", "//server/PIPE",
+        "\\\\?\\UNC\\server\\pipe\\foo", "\\\\.\\PhysicalDrive0",
+    ] {
+        assert is_windows_pipe_path(p)
+    }
+    for p in [
+        "C:\\audio\\take.wav", "\\\\?\\C:\\audio\\take.wav", "\\\\.\\C:\\audio\\take.wav",
+        "\\\\server\\share\\take.wav", "\\\\server\\pipes\\take.wav",
+        "\\\\?\\UNC\\server\\share\\take.wav", "-take.wav", "pipe\\take.wav",
+    ] {
+        assert !is_windows_pipe_path(p)
+    }
+}

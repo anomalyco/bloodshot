@@ -138,6 +138,21 @@ static const char *report_incomplete_tile(Compute *g,unsigned tile_y,unsigned wi
   pt_format_incomplete_tile(tile_err,sizeof tile_err,tile_y,width,local_idx,samples,count);
   return tile_err;
 }
+// Inspect only validated strips already on the host. Walk lobes together so
+// the first reported pixel is in frame order even for split exposures.
+static bool report_nonfinite_strip(const Pixel *out,size_t size,unsigned width,unsigned y,bool split) {
+  for (size_t j=0;j<size;j++) {
+    for (unsigned plane=0;plane<(split ? 2u : 1u);plane++) {
+      V4 v=out[plane*size+j].total;
+      if (finite3(v.xyz) && isfinite(v.w)) continue;
+      fprintf(stderr,"trace: non-finite wgpu raw %s x=%zu y=%zu r=%g g=%g b=%g w=%g samples=%u\n",
+              plane ? "glossy" : (split ? "diffuse" : "total"),j%width,y+j/width,
+              v.x,v.y,v.z,v.w,out[j].samples);
+      return true;
+    }
+  }
+  return false;
+}
 static const char *trace(Compute *g,TraceBuffers *b,uint64_t key,Exposure *e,
                          const Layout *layout,bool reveal_active) {
   const float *c=e->world->c;
@@ -204,6 +219,8 @@ static const char *trace(Compute *g,TraceBuffers *b,uint64_t key,Exposure *e,
   // Keep raw strip readback only when AOVs, PassReveal3D, media, or CPU
   // filtering actually consume host-side guides or pre-denoise lobes.
   bool need_host_raw=!gpu_denoise || has_aov || reveal_active || aov_plane || groups;
+  bool info=getenv("BLOODSHOT_GPU_INFO")!=NULL;
+  bool inspect_raw=info && need_host_raw;
   bool defer_out=gpu_denoise && has_aov;
   size_t n=(size_t)max_rows*e->width*planes*sizeof(Pixel);
   size_t frame_bytes=(size_t)e->width*e->height*sizeof(V4);
@@ -389,6 +406,7 @@ static const char *trace(Compute *g,TraceBuffers *b,uint64_t key,Exposure *e,
                    .local=rgb(0),.z=p->normal_z.w,.rough=p->tint_rough.w,.id=p->id,.second=p->second};
     }
     if (err) break;
+    if (inspect_raw && report_nonfinite_strip(out,size,e->width,y,split)) inspect_raw=false;
     if (!seen_min_rows || packet.rows<seen_min_rows) seen_min_rows=packet.rows;
     if (packet.rows>seen_max_rows) seen_max_rows=packet.rows;
     strips++;
@@ -430,7 +448,7 @@ static const char *trace(Compute *g,TraceBuffers *b,uint64_t key,Exposure *e,
   if (!err && split && e->glossy && !e->denoised) e->has_glossy=true;
   if (!err && matte) e->has_matte=true;
   if (!err && groups) e->has_groups=true;
-  if (!err && getenv("BLOODSHOT_GPU_INFO")) {
+  if (!err && info) {
     size_t table=b->nodes.capacity+b->indices.capacity+b->vertices.capacity+b->atlas.capacity;
     size_t allocated=sc->tables.size+b->batch.size+b->objects.size+b->result.size+b->read.size+b->aux.size+
                      pt_denoise_bytes(&sc->denoise)+pt_shafts_bytes(&sc->shafts);
