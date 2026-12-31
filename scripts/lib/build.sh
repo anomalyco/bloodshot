@@ -330,6 +330,7 @@ bs_build_launcher() (
   local tag="$1" name="$2" workdir="$3" entry="$4" rebuild_cmd="${5:-}"
   local bin="$ROOT/target/${name}${BIN_SUFFIX:-}"
   local -a db_args=()
+  reject_dir_bin "$bin" || return 1
   mkdir -p "$ROOT/target"
   stage="$(mktemp -d "$ROOT/target/.${tag}-build.XXXXXX")"
   trap 'rm -rf "$stage"' EXIT
@@ -350,6 +351,7 @@ bs_build_launcher() (
   if [[ -n "$rebuild_cmd" && "${OSTYPE:-}" == linux* ]]; then
     reject_linux_ui_stub_bin "$built" "$name" "$rebuild_cmd"
   fi
+  reject_dir_bin "$bin" || return 1
   bs_publish_binary "$built" "$bin"
 )
 
