@@ -1,0 +1,142 @@
+/// Regression tests for ProRes 4444 24-bit PCM audio and `--audio-bitrate` CLI validation.
+namespace bloodshot
+
+priv fn prores_pcm_probe_audio(path: str) -> str needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = [
+        "-v", "error", "-select_streams", "a:0",
+        "-show_entries", "stream=codec_name,sample_rate,channels,bits_per_sample,bits_per_raw_sample",
+        "-of", "default=noprint_wrappers=1", path.clone(),
+    ]
+    cmd.timeout_ns = 30_000_000_000u64
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Encode, "failed to run ffprobe")
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) {
+        fail err(ErrorKind.Encode, "ffprobe failed: ${ran.stderr.trim()}")
+    }
+    ran.stdout
+}
+
+priv fn prores_pcm_peak_s16(mov_path: str, raw_path: str) -> i64
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = [
+        "-hide_banner", "-loglevel", "error", "-y",
+        "-i", mov_path.clone(), "-map", "0:a:0",
+        "-f", "s16le", "-acodec", "pcm_s16le", raw_path.clone(),
+    ]
+    cmd.timeout_ns = 30_000_000_000u64
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Encode, "failed to run ffmpeg")
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) {
+        fail err(ErrorKind.Encode, "ffmpeg decode failed: ${ran.stderr.trim()}")
+    }
+    let data = try { std.sys.Fs.read(raw_path)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to read decoded PCM")
+    }
+    let v = data.view_of()
+    let peak: i64 = 0
+    let i: u64 = 0
+    while i + 1 < v.len() {
+        let u = v[i].to_i64() + v[i + 1].to_i64() * 256
+        let s = if u >= 32768 { u - 65536 } else { u }
+        let a = if s < 0 { -s } else { s }
+        if a > peak { peak = a }
+        i += 2
+    }
+    peak
+}
+
+test "prores_pcm_ffmpeg_args_and_audio_bitrate_flag" {
+    let spec = CanvasSpec.hd1080p60()
+    let clips: Vec<AudioClip> = [
+        AudioClip { id: ClipId { raw: 0u32 }, path: "mix.wav", start_ns: 0, gain_db: 0.0 },
+    ]
+
+    let pr = build_ffmpeg_cmd("out.mov", spec, clips.view_of(), RenderOptions {
+        format: Format.MovProRes4444, backend: Backend.Ffmpeg,
+    })
+    let pa = pr.args.view_of()
+    assert args_has_pair(pa, "-c:a", "pcm_s24le")
+    assert args_has_pair(pa, "-ar", "48000")
+    assert !args_contains(pa, "-b:a")
+
+    let mp4 = build_ffmpeg_cmd("out.mp4", spec, clips.view_of(), RenderOptions {
+        format: Format.Mp4H264, backend: Backend.Ffmpeg, audio_bitrate_kbps: 320u32,
+    })
+    let ma = mp4.args.view_of()
+    assert args_has_pair(ma, "-c:a", "aac")
+    assert args_has_pair(ma, "-b:a", "320k")
+
+    let webm = build_ffmpeg_cmd("out.webm", spec, clips.view_of(), RenderOptions {
+        format: Format.WebmVp9, backend: Backend.Ffmpeg, audio_bitrate_kbps: 192u32,
+    })
+    let wa = webm.args.view_of()
+    assert args_has_pair(wa, "-c:a", "libopus")
+    assert args_has_pair(wa, "-b:a", "192k")
+
+    assert parse_request(["--render", "a.mp4"]) is .Ok(d) && d.audio_bitrate is .None
+    assert parse_request(["--render", "a.mp4", "--audio-bitrate", "320"]) is .Ok(c)
+        && c.audio_bitrate is .Some(320u64)
+    assert resolve_audio_bitrate(.None)? == 256u32
+    assert resolve_audio_bitrate(.Some(32u64))? == 32u32
+    assert resolve_audio_bitrate(.Some(320u64))? == 320u32
+    assert resolve_audio_bitrate(.Some(512u64))? == 512u32
+    for bad in [0u64, 31u64, 513u64] {
+        let rejected = try { let _ = resolve_audio_bitrate(.Some(bad))?; false } catch {
+            Error { kind, .. } => kind is ErrorKind.Cli
+        }
+        assert rejected
+    }
+}
+
+test "prores_pcm_writes_24bit_48khz_non_silent_audio" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        let dir = "target/bloodshot_prores_pcm_test"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let wav = "$dir/tone.wav"
+        let tone = synthesize_sine_stereo(48000u32, 0.2, 440.0, 0.25)
+        write_wav_i16(wav, tone)?
+
+        let spec = CanvasSpec {
+            width_px: EvenPx(64u32)
+            height_px: EvenPx(64u32)
+            fps: Fps(30u32)
+            scale: BackingScale.OneX
+            theme: ui.tokens.Theme.Dark
+            shutter_samples: SubSamples(1u8)
+            shutter_deg: ShutterDeg(180u16)
+        }
+        let frame_buf: buf<u8> = std.buf.filled<u8>(spec.frame_bytes(), 255u8)
+        let fsl = std.buf.slice<u8>(frame_buf, 0, spec.frame_bytes())
+        let clips: Vec<AudioClip> = [
+            AudioClip { id: ClipId { raw: 0u32 }, path: wav, start_ns: 0, gain_db: 0.0 },
+        ]
+
+        let backends: Vec<(str, Backend)> = [("ffmpeg", Backend.Ffmpeg)]
+        if std.os.target_os() == 1u8 {
+            backends.push(("avf", Backend.AvFoundation))
+        }
+        for (tag, backend) in backends {
+            let mov = "$dir/out_${tag}.mov"
+            let raw = "$dir/out_${tag}.s16le"
+            assert encode_test_clip(mov, clips.view_of(), fsl, EncClipJob {
+                spec
+                opts: RenderOptions { format: Format.MovProRes4444, backend }
+                frames: 2
+            })
+            let info = prores_pcm_probe_audio(mov)?
+            assert info.contains("codec_name=pcm_s24le")
+            assert info.contains("sample_rate=48000")
+            assert info.contains("channels=2")
+            assert info.contains("bits_per_sample=24") || info.contains("bits_per_raw_sample=24")
+            let peak = prores_pcm_peak_s16(mov, raw)?
+            assert peak > 1000
+        }
+    }
+}

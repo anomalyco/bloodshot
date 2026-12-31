@@ -232,7 +232,7 @@ static uint64_t av_open_spec(const BsAvOpenSpec *spec) {
                 bs_av_set_error("audio path is not valid UTF-8");
                 return 0uLL;
             }
-            ainput = bs_av_audio_add_input(writer, audio_path);
+            ainput = bs_av_audio_add_input(writer, audio_path, is_prores);
             if (!ainput) return 0uLL;
         }
 

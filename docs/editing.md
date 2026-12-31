@@ -323,7 +323,10 @@ pictures or sound, use `bloodshot movie` (also available in the standalone
 
 Both subcommands stream-copy compressed packets through local `ffmpeg` and
 `ffprobe` with `-protocol_whitelist file`, preserve the video track timescale
-(`-video_track_timescale`), color tags (`+write_colr`), HEVC `hvc1` tag, and
+(`-video_track_timescale`), color tags (`+write_colr` when any source color tag
+is specified for `.mp4`, or primaries, transfer, or matrix for `.mov`, so
+untagged clips and range-only `.mov` files do not gain a synthetic `colr` atom),
+HEVC `hvc1` tag, and
 quarter-turn rotation (`0`/`90`/`180`/`270`), and verify the staged output
 before publishing atomically under the output directory lock.
 

@@ -52,7 +52,7 @@ bool paneLight(vec3 p,vec3 d,float time,float pitch,float walked,out vec3 value)
     Hit h=traceRay(r,4u,0.,far,0u,false);
     if (hasFog && h.id!=none) return false;
     if (!paneTerminal(r,h,true,pitch*(walked+h.t),value,false,vec3(0))) return false;
-    if (hasAir) value*=airAttenuation(p,d,h.t,hash32(uint(time*16777216.)));
+    if (hasAir) value*=airAttenuationWorld(p,d,h.t,hash32(uint(time*16777216.)));
     return true;
 }
 vec3 paneRipple(Object m,vec3 incident,vec3 normal,float a,float b) {
@@ -97,6 +97,7 @@ Hit walkPanes(Hit h,inout Ray r,float time,Net n,uint depth,float pitch,
         if (!entry) weight*=exp(-m.medium.xyz*h.t);
         float choose=draw(n,k),leg=m.cone.x/max(1.e-6,ct);
         vec3 rear=p+leg*through,back=rear+leg*reflect(through,normal);
+        bool outside=false;
         if (entry && m.cone.y>0. && paneOnFace(m,rear) && paneOnFace(m,back)) {
             if (m.cone.z>0.) mirror=paneRipple(m,d,normal,draw(n,k+3u),draw(n,k+4u));
             vec3 beer=exp(-m.medium.xyz*leg);
@@ -116,10 +117,12 @@ Hit walkPanes(Hit h,inout Ray r,float time,Net n,uint depth,float pitch,
                 r=Ray(offset(second ? back : p,normal),mirror);
                 if (second) walked+=2.*leg*inv;
                 mask=4u; pdf=0.;
+                outside=true;
             } else if (pick<a+b+c || t==0.) {
                 weight*=pass*(total/max(c,1.e-20));
                 r.o=offset(rear,-normal);
                 walked+=leg*inv;
+                outside=true;
             } else {
                 weight*=tail*(total/t);
                 r=Ray(offset(back,-normal),through);
@@ -132,10 +135,11 @@ Hit walkPanes(Hit h,inout Ray r,float time,Net n,uint depth,float pitch,
             r=Ray(offset(p,turn ? normal : -normal),unit(turn ? mirror : through));
             if (turn) mask=4u;
             pdf=0.;
+            outside=turn==entry;
         }
         h=traceRay(r,mask,0.,far,0u,false);
-        if (hasAir && dot(r.d,normal)*(entry ? 1. : -1.)>0.)
-            weight*=airAttenuation(r.o,r.d,h.t,hash32(n.seed+k+n.index*53u));
+        if (hasAir && exterior && outside)
+            weight*=airAttenuationWorld(r.o,r.d,h.t,hash32(n.seed+k+n.index*53u));
     }
     if (h.id!=none) {
         if (objects[h.id].finish.w==-4.) { weight=vec3(0); return Hit(far,vec2(0),none,none); }
@@ -158,9 +162,9 @@ bool glint(Ray ray,float time,Net n,uint depth,uint mask,float width,float pitch
         h=walkPanes(h,ray,time,n,1u,pitch,mask,cover,unused,pdf,true,0.,0.,unusedVol);
     }
     if (hasFog && h.id!=none) return false;
-    if (hasAir && hasGroups) cover*=airAttenuation(start.o,start.d,reach,hash32(n.seed+n.index*53u+(depth+1u)*12u));
+    if (hasAir && hasGroups) cover*=airAttenuationWorld(start.o,start.d,reach,hash32(n.seed+n.index*53u+(depth+1u)*12u));
     if (!paneTerminal(ray,h,sky,width+pitch*h.t,color,hasGroups,hasGroups ? lgScale*cover : vec3(0))) return false;
-    if (hasAir && !hasGroups) cover*=airAttenuation(start.o,start.d,reach,hash32(n.seed+n.index*53u+(depth+1u)*12u));
+    if (hasAir && !hasGroups) cover*=airAttenuationWorld(start.o,start.d,reach,hash32(n.seed+n.index*53u+(depth+1u)*12u));
     color*=cover;
     return true;
 }

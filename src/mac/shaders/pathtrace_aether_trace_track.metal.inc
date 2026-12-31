@@ -145,7 +145,10 @@ inline bool ae_sample_lamp(device const Object &light, device const MapBank &ban
 // Evaluates every lamp directly up to 8 lights (zero selection variance, matching
 // ae_reference_nee); above 8 lights, draws 4 stratified samples from the frame's
 // power CDF (nz.w / ny.w) so per-bounce ratio-tracking cost stays bounded.
-inline float3 ae_nee_box(World scene, device const Object *obj, device const MapBank &bank, uint nLights,
+// Keep uncoupled plume NEE out of line: it calls visibility() and is invoked
+// from multiple single- and multi-plume branches, so inlining it duplicates
+// shadow-ray traversal and overflows AGX PSO specialization on heavy scenes.
+__attribute__((noinline)) float3 ae_nee_box(World scene, device const Object *obj, device const MapBank &bank, uint nLights,
                          ThermalGrid map, ThermalGrid maj, float3 boxC, float3 boxE, AeLightUni au,
                          AePhase phase, float3 p, float3 rd, float time, float relax, thread uint &rng, bool staticVol,
                          float feather = 0.0f, constant float4 *excl = nullptr, uint exclCount = 0u,
@@ -526,7 +529,7 @@ inline float3 ae36_guide(ThermalGrid map, float3 u, float3 du, float3 h, float t
 
 // Pure R3 starts with free flight at the eye. On a shared chord the
 // first scatter is a quadrature node; continue that path at bounce one.
-inline void ae_walk_box(World scene, device const Object *obj, device const MapBank &bank, uint nLights,
+__attribute__((noinline)) void ae_walk_box(World scene, device const Object *obj, device const MapBank &bank, uint nLights,
                         ThermalGrid map, ThermalGrid maj, float3 boxC, float3 boxE, AeLightUni au,
                         AePhase phase, float3 w0, ray r, float end, float time, thread uint &rng, int first,
                         bool staticVol, thread float3 &power, thread float3 &radiance,

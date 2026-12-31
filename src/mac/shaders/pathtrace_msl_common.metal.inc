@@ -153,7 +153,8 @@ Lens lens_at(constant Camera &c, float time) {
     if (dot(diff,diff)<=1e-20f) diff=c.target.xyz-c.eye.xyz;
     float3 f=dot(diff,diff)>1e-20f ? normalize(diff) : float3(0,0,1), right=lens_right(-f);
     float spin=c.bank.y-c.bank.x;
-    float a=(c.bank.x+t*(spin-360.f*round(spin/360.f)))*.01745329252f;
+    // Keep IEEE division under MTLMathModeRelaxed so near-half-turn wraps match CPU and PassReveal3D.
+    float a=(c.bank.x+t*(spin-360.f*round(precise::divide(spin,360.f))))*.01745329252f;
     right=cos(a)*right-sin(a)*cross(right,f);
     if (t>0) {
         float3 open_diff=c.target.xyz-c.eye.xyz;

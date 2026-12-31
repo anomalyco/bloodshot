@@ -244,7 +244,7 @@ fn paneLight(r:Ray,time:f32,pitch:f32,walked:f32)->vec4f {
     let hit=intersect(r,time,4u,far);
     if(hasLocal && hit.id!=none && cam.fog0.x>0.) {return vec4f(0);}
     let light=terminal(r,hit,time,true,pitch*(walked+hit.t),vec3f(0),false);
-    let trans=attenuation(r.o,r.d,hit.t,hash32(u32(time*16777216.)));
+    let trans=attenuationWorld(r.o,r.d,hit.t,hash32(u32(time*16777216.)));
     return vec4f(light.xyz*trans,light.w);
 }
 fn ripple(m:Object,incident:vec3f,norm:vec3f,a:f32,b:f32)->vec3f {
@@ -291,6 +291,7 @@ fn panes(start:Segment,time:f32,n:Net,depth:u32,pitch:f32,share:vec3f,exterior:b
         if(!entry) {s.weight*=exp(-m.medium.xyz*s.h.t);}
         let choose=draw(n,k);let leg=m.cone.x/max(1.e-6,ct);
         let rear=p+leg*through;let back=rear+leg*reflect(through,norm);
+        var outside=false;
         if(entry && m.cone.y>0. && onFace(m,rear) && onFace(m,back)) {
             if(m.cone.z>0.) {mirror=ripple(m,d,norm,draw(n,k+3u),draw(n,k+4u));}
             let beer=exp(-m.medium.xyz*leg);
@@ -317,10 +318,12 @@ fn panes(start:Segment,time:f32,n:Net,depth:u32,pitch:f32,share:vec3f,exterior:b
                 s.r=Ray(offset(select(p,back,second),norm),mirror);
                 if(second) {walked+=2.*leg*inv;}
                 s.mask=4u;s.pdf=0.;
+                outside=true;
             } else if(pick<a+b+c || t==0.) {
                 s.weight*=transmit*(total/max(c,1.e-20));
                 s.r.o=offset(rear,-norm);
                 walked+=leg*inv;
+                outside=true;
             } else {
                 s.weight*=tail*(total/t);
                 s.r=Ray(offset(back,-norm),through);
@@ -333,6 +336,7 @@ fn panes(start:Segment,time:f32,n:Net,depth:u32,pitch:f32,share:vec3f,exterior:b
             s.r=Ray(offset(p,select(-norm,norm,turn)),unit(select(through,mirror,turn)));
             if(turn) {s.mask=4u;}
             s.pdf=0.;
+            outside=turn==entry;
         }
         s.h=intersect(s.r,time,s.mask,far);
         if(hasFire) {
@@ -342,8 +346,8 @@ fn panes(start:Segment,time:f32,n:Net,depth:u32,pitch:f32,share:vec3f,exterior:b
             if(hasMedia && depth==0u && s.mask==1u) {s.vol+=add;}
             s.weight*=v.w;
         }
-        if(hasAir && dot(s.r.d,norm)*select(-1.,1.,entry)>0.) {
-            s.weight*=attenuation(s.r.o,s.r.d,s.h.t,hash32(n.seed+k+n.sample*53u));
+        if(hasAir && exterior && outside) {
+            s.weight*=attenuationWorld(s.r.o,s.r.d,s.h.t,hash32(n.seed+k+n.sample*53u));
         }
     }
     if(s.h.id!=none) {
@@ -368,7 +372,7 @@ fn glint(r:Ray,time:f32,n:Net,depth:u32,mask:u32,width:f32,pitch:f32,lgScale:vec
         s=panes(s,time,n,1u,pitch,vec3f(1),true,0.,0.);
     }
     if(hasLocal && s.h.id!=none && cam.fog0.x>0.) {return vec4f(0);}
-    let trans=attenuation(r.o,r.d,hit.t,hash32(n.seed+n.sample*53u+(depth+1u)*12u));
+    let trans=attenuationWorld(r.o,r.d,hit.t,hash32(n.seed+n.sample*53u+(depth+1u)*12u));
     let light=terminal(s.r,s.h,time,sky,width+pitch*s.h.t,lgScale*s.weight*trans,true);
     return vec4f(light.xyz*s.weight*trans,light.w);
 }

@@ -360,7 +360,7 @@ USAGE
         if [[ $# -gt 1 && "${2:-}" != --* ]]; then
           case "$1" in
             --still|--stills|--trace-detail|--temporal-merge|--views|--at|--strip|--cols|--frames|--beats|--fps|--size|--scale|--backend|--crf|\
-            --film-grain|--beat|--around|--pad|--from|--to|--audio-out|--audio-copy|--preset|--chunk|--shutter-samples|--shutter-range|\
+            --film-grain|--beat|--around|--pad|--from|--to|--audio-out|--audio-copy|--audio-bitrate|--preset|--chunk|--shutter-samples|--shutter-range|\
             --shutter-deg|--shutter-kernel|--dump-layout|--crop|--out|-o|--render|--set|--params-json|\
             --pick|--pick-dist|--export-glb)
               render_flags+=("$2")
