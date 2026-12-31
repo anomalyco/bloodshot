@@ -195,7 +195,7 @@
             bool falsePass=studio_mis ? (o.finish.w==-6) : (falseTrans || o.finish.w==-6 ||
                 (!key_light(cam) && clear_shadows(cam) && o.optic.z==0));
             if (falseTrans && last_pdf>0.f &&
-                !shadow_solid_within_cap(objects,media,int(hit.instance_id),hitPrio,o.medium.w,surf.entering,shadow_hits))
+                !shadow_solid_within_cap(objects,bank,media,int(hit.instance_id),hitPrio,o.medium.w,surf.entering,shadow_hits))
                 falsePass=false;
             if (surf.entering) medium_push(media,int(hit.instance_id),hitPrio);
             else medium_remove(media,int(hit.instance_id));

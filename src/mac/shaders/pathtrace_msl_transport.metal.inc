@@ -2,15 +2,21 @@
 // dielectrics. Only transparent_shadows solids (and ior==1 null media) enter
 // visibility_skipped()'s media stack; clear_shadows-only glass and optical_shell
 // do not. Call before updating `media` for `hitId`.
-static inline bool shadow_solid_within_cap(device const Object *objects, thread const MediumStack &media,
-                                           int hitId, uchar hitPrio, float ior, bool entering,
-                                           thread uint &shadow_hits) {
+static inline bool shadow_solid_within_cap(device const Object *objects, device const MapBank &bank,
+                                           thread const MediumStack &media, int hitId, uchar hitPrio,
+                                           float ior, bool entering, thread uint &shadow_hits) {
+    (void)bank;
     float otherIor=1.f;
     bool sawTop=false;
     for (int k=media.n-1;k>=0;--k) {
         int mid=media.id[k];
         device const Object &mo=objects[mid];
-        if (!(has_transparent_shadows(mo) && mo.lamp.w>0.f)) continue;
+        bool inShadow=has_transparent_shadows(mo) && mo.lamp.w>0.f;
+#if !BS_SURFACE_ONLY
+        if (!inShadow && has_null_medium_tlas && mo.finish.w==0 && mo.medium.w==1.f &&
+            medium_lookup(bank,mo.label.x)!=nullptr) inShadow=true;
+#endif
+        if (!inShadow) continue;
         if (!sawTop) {
             sawTop=true;
             uchar mp=(has_mat_ext || has_hetero_medium) ? media.prio[k] : uchar(0);

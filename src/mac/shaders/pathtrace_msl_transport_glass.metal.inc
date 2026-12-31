@@ -343,7 +343,7 @@
                 // and photons skip transparent_shadows, so the BSDF hit must survive.
                 if (!shadowMat) caustic=caustic || receiver;
                 bool withinCap=!(transShadow && last_pdf>0) ||
-                    shadow_solid_within_cap(objects,media,hitId,hitPrio,o.medium.w,surf.entering,shadow_hits);
+                    shadow_solid_within_cap(objects,bank,media,hitId,hitPrio,o.medium.w,surf.entering,shadow_hits);
                 shadowPass=shadowMat && withinCap;
                 spread*=eta;
                 if (surf.entering) medium_push(media,hitId,hitPrio);
