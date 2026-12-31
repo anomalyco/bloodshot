@@ -4,6 +4,10 @@
 // `bloodshot_font_*` entry points.
 #pragma once
 
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -25,11 +29,53 @@ static bool bs_font_stage_valid_name(const uint8_t *name, uint64_t len) {
 
 #ifdef _WIN32
 
+#include <stdlib.h>
 #include <wchar.h>
 
 static SRWLOCK  bs_fs_lock = SRWLOCK_INIT;
 static WCHAR    bs_fs_dir[MAX_PATH + 96];
+static bool     bs_fs_atexit_registered = false;
 static uint64_t bs_fs_seq = 0u;
+
+static bool bs_font_stage_is_owned_wname(const WCHAR *wname) {
+    if (!wname) return false;
+    if (wcsncmp(wname, L".tmp.", 5u) == 0 && wname[5] != L'\0') {
+        for (size_t i = 5u; wname[i] != L'\0'; i++) {
+            if (wname[i] < L'0' || wname[i] > L'9') return false;
+        }
+        return true;
+    }
+    uint8_t ascii[68];
+    for (size_t i = 0u; i < 68u; i++) {
+        if (wname[i] == L'\0' || wname[i] > 0x7fu) return false;
+        ascii[i] = (uint8_t)wname[i];
+    }
+    if (wname[68] != L'\0') return false;
+    return bs_font_stage_valid_name(ascii, BS_FONT_STAGE_NAME_LEN);
+}
+
+static void bs_font_stage_cleanup(void) {
+    if (bs_fs_dir[0] == L'\0') return;
+    WCHAR pat[MAX_PATH + 112];
+    int pn = swprintf(pat, sizeof(pat) / sizeof(pat[0]), L"%ls\\*", bs_fs_dir);
+    if (pn <= 0 || (size_t)pn >= sizeof(pat) / sizeof(pat[0])) return;
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileW(pat, &fd);
+    if (hf != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            if ((fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u) continue;
+            if (!bs_font_stage_is_owned_wname(fd.cFileName)) continue;
+            WCHAR item[MAX_PATH + 192];
+            int in = swprintf(item, sizeof(item) / sizeof(item[0]), L"%ls\\%ls", bs_fs_dir, fd.cFileName);
+            if (in > 0 && (size_t)in < sizeof(item) / sizeof(item[0])) {
+                (void)DeleteFileW(item);
+            }
+        } while (FindNextFileW(hf, &fd));
+        (void)FindClose(hf);
+    }
+    (void)RemoveDirectoryW(bs_fs_dir);
+}
 
 static uint64_t bs_font_file_read_impl(const uint8_t *path, uint64_t path_len,
                                        uint8_t *out, uint64_t cap) {
@@ -105,6 +151,9 @@ static uint64_t bs_font_stage_write_impl(const uint8_t *name, uint64_t name_len,
             ReleaseSRWLockExclusive(&bs_fs_lock);
             return 0u;
         }
+        if (!bs_fs_atexit_registered && atexit(bs_font_stage_cleanup) == 0) {
+            bs_fs_atexit_registered = true;
+        }
     }
 
     WCHAR wdst[MAX_PATH + 192];
@@ -178,10 +227,33 @@ static uint64_t bs_font_stage_write_impl(const uint8_t *name, uint64_t name_len,
 #include <sys/stat.h>
 #include <unistd.h>
 
+static pthread_once_t  bs_fs_atfork_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t bs_fs_mu = PTHREAD_MUTEX_INITIALIZER;
 static char            bs_fs_dir[BS_FONT_STAGE_PATH_CAP];
 static pid_t           bs_fs_pid = 0;
+static bool            bs_fs_atexit_registered = false;
 static uint64_t        bs_fs_seq = 0u;
+
+static void bs_font_stage_atfork_prepare(void) {
+    (void)pthread_mutex_lock(&bs_fs_mu);
+}
+
+static void bs_font_stage_atfork_parent(void) {
+    (void)pthread_mutex_unlock(&bs_fs_mu);
+}
+
+static void bs_font_stage_atfork_child(void) {
+    bs_fs_dir[0] = '\0';
+    bs_fs_pid = 0;
+    bs_fs_seq = 0u;
+    (void)pthread_mutex_unlock(&bs_fs_mu);
+}
+
+static void bs_font_stage_register_atfork(void) {
+    (void)pthread_atfork(bs_font_stage_atfork_prepare,
+                         bs_font_stage_atfork_parent,
+                         bs_font_stage_atfork_child);
+}
 
 static void bs_font_stage_cleanup(void) {
     if (bs_fs_dir[0] == '\0' || getpid() != bs_fs_pid) return;
@@ -243,6 +315,7 @@ static uint64_t bs_font_stage_write_impl(const uint8_t *name, uint64_t name_len,
     if (!data || data_len == 0u || data_len > BS_FONT_STAGE_MAX_BYTES) return 0u;
     if (!out_path || out_cap == 0u) return 0u;
 
+    (void)pthread_once(&bs_fs_atfork_once, bs_font_stage_register_atfork);
     pthread_mutex_lock(&bs_fs_mu);
     if (bs_fs_dir[0] == '\0' || bs_fs_pid != getpid()) {
         const char *base = getenv("TMPDIR");
@@ -258,7 +331,9 @@ static uint64_t bs_font_stage_write_impl(const uint8_t *name, uint64_t name_len,
             return 0u;
         }
         memcpy(bs_fs_dir, tmpl, (size_t)n + 1u);
-        if (bs_fs_pid == 0) (void)atexit(bs_font_stage_cleanup);
+        if (!bs_fs_atexit_registered && atexit(bs_font_stage_cleanup) == 0) {
+            bs_fs_atexit_registered = true;
+        }
         bs_fs_pid = getpid();
     }
 
