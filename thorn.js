@@ -108,7 +108,7 @@ const source = thorn.version
 
 const linuxSetup = mac ? "" : `
     mkdir -p stublib
-    for spec in 'GLU libGLU.so.1' 'fribidi libfribidi.so.0' 'exif libexif.so.12' 'cairo libcairo.so.2' 'z libz.so.1' 'png libpng16.so.16' 'harfbuzz libharfbuzz.so.0' 'fontconfig libfontconfig.so.1' 'freetype libfreetype.so.6' 'wgpu_native libwgpu_native.so'; do
+    for spec in 'GLU libGLU.so.1' 'fribidi libfribidi.so.0' 'cairo libcairo.so.2' 'z libz.so.1' 'png libpng16.so.16' 'harfbuzz libharfbuzz.so.0' 'fontconfig libfontconfig.so.1' 'freetype libfreetype.so.6' 'wgpu_native libwgpu_native.so'; do
       set -- $spec
       clang -x c /dev/null -shared -Wl,-soname,"$2" -o "stublib/lib$1.so"
     done

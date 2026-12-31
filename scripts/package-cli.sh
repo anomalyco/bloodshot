@@ -109,6 +109,14 @@ trap 'exit 143' TERM
 
 if [[ "$TARGET" == linux-* ]]; then
   require_linux_ui_headers
+  # Link GLU's tessellator statically so the release starts on machines without libGLU.
+  GLU_CC="$(command -v "${BLOOD_CC:-${CC:-clang}}")"
+  GLU_A="$("$GLU_CC" -print-file-name=libGLU.a)"
+  [[ -f "$GLU_A" ]] || { echo "package-cli.sh: missing libGLU.a (Debian/Ubuntu: libglu1-mesa-dev)" >&2; exit 1; }
+  ln -s "$GLU_A" "$CACHE_DIR/libGLU.a"
+  printf '#!/bin/sh\nexec "%s" -Qunused-arguments -L"%s" "$@"\n' "$GLU_CC" "$CACHE_DIR" > "$CACHE_DIR/cc"
+  chmod +x "$CACHE_DIR/cc"
+  export BLOOD_CC="$CACHE_DIR/cc"
 fi
 
 # Stamp version and release channel (check builds follow the dev feed).
@@ -356,6 +364,10 @@ unset BLOOD_DB
 chmod +x "$TMP_OUT"
 if [[ "$TARGET" == linux-* ]]; then
   reject_linux_ui_stub_bin "$TMP_OUT" "bloodshot" "bash scripts/package-cli.sh --target $TARGET --version $VERSION --channel $CHANNEL --out <path>"
+  if readelf -d "$TMP_OUT" 2>/dev/null | grep -q 'NEEDED.*libGLU'; then
+    echo "package-cli.sh: bloodshot links libGLU dynamically (expected static libGLU.a)" >&2
+    exit 1
+  fi
 fi
 
 got="$("$TMP_OUT" --version)"

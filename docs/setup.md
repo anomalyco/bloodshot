@@ -64,7 +64,7 @@ driver, Clang with C23 `#embed`, `glslc`, util-linux, FFmpeg with matching
 development headers and zscale, Wayland/XCB and xkbcommon
 development headers (on Debian/Ubuntu: `libwayland-dev`, `libxcb1-dev`,
 `libxkbcommon-dev`), Fontconfig,
-HarfBuzz, FreeType, FriBidi, ICU headers, GLU, cairo, libpng, libexif, and zlib.
+HarfBuzz, FreeType, FriBidi, ICU headers, GLU, cairo, libpng, and zlib.
 Install Noto Sans, DejaVu Sans and Liberation Sans for the text fixtures.
 The launcher uses `scripts/fonts-linux.conf` unless `FONTCONFIG_FILE` is set.
 It also reads fonts from `$XDG_DATA_HOME/bloodshot/fonts`.
