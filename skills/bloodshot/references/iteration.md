@@ -53,12 +53,16 @@ Run the pure-Blood [sheet CLI](../../../src/cli/sheet.blood) through the `sheet`
 
 ```sh
 ./scripts/bloodshot sheet --in target/near --cols 3 --labels --out target/near-sheet.png --json
-./scripts/bloodshot sheet --in talk.mp4 --every 30s --labels --out target/talk.png
+./scripts/bloodshot sheet --in talk.mp4 --every 30s --tile-w 320 --cols 16 --labels --out target/talk.png
 ./scripts/bloodshot sheet --in talk.mp4 --frames 12s,95s,01:02:03 --labels --out target/picks.png
 ./scripts/bloodshot image crop target/near/f90.png --rect 680,200,200,140 --out target/roi.png
 ```
 
-For video, `sheet` uses presentation times from the first visible frame (0s).
+For a two-hour 1920×1080 talk, the first video command lays out 240 pictures
+in 16 columns and 15 rows. With labels and the default 4 px gap the sheet is
+5180×3056, within the 16384 px limit on either side. The temporary directory
+needs room for the selected full-resolution PNGs. `sheet` reads the first video
+stream and measures times from its first visible frame (0s).
 `--frames` accepts zero-based indices mixed with `ms`, `s`, `MM:SS` or `HH:MM:SS`
 times (fractional seconds allowed). Each time picks the first frame at or after it;
 order and repeats are preserved. A time beyond the last picture fails. `--every 30s`

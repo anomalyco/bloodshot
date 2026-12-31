@@ -2,6 +2,70 @@
 /// and zero-PNG `ffprobe` frame-count fallback for `src/host/measure/sheet_cli.blood`.
 namespace bloodshot
 
+@derive(Copy)
+priv struct SheetLayout {
+    cols: u32
+    tile_w: u32
+    gap: u32
+    labels: SheetLabels
+    crop: Option<ImgRect>
+    has_ref: bool
+}
+
+/// Reject oversized grids before extracting full-resolution PNGs. A reference
+/// without a crop sets the cell aspect ratio itself; check it on first load.
+priv fn sheet_preflight(layout: Option<SheetLayout>, w: u64, h: u64, n: u64) fails { Error } {
+    let .Some(grid) = layout else { return }
+    let count = if grid.has_ref { n + 1 } else { n }
+    if grid.crop is .Some(r) {
+        let _ = sheet_dimensions(grid, r.w.to_u64(), r.h.to_u64(), count)?
+    } else if !grid.has_ref && w > 0 && h > 0 {
+        let _ = sheet_dimensions(grid, w, h, count)?
+    }
+}
+
+priv fn sheet_dimensions(grid: SheetLayout, w: u64, h: u64, count: u64) -> (u32, u32, u64, u32, u32, u32)
+    fails { Error } {
+    let cols = if grid.cols > 0u32 { grid.cols.to_u64() } else { std.num.min(count, 4u64) }
+    let tw = if grid.tile_w > 0u32 { grid.tile_w.to_u64() } else { w }
+    if cols == 0 || cols > 16384 || tw > 16384 || w == 0 || h == 0 {
+        fail err(ErrorKind.Cli, "invalid sheet dimensions (16384 px limit)")
+    }
+    let th = std.num.max(1u64, (h * tw + w / 2) / w)
+    let bar = if grid.labels is .Off { 0u64 } else if tw >= 320 { 20u64 } else { 13u64 }
+    let rows = (count + cols - 1) / cols
+    if rows > 16384 || th > 16384 { fail err(ErrorKind.Cli, "sheet too tall (16384 px limit)") }
+    let width = cols * tw + (cols - 1) * grid.gap.to_u64()
+    let height = rows * (th + bar) + (rows - 1) * grid.gap.to_u64()
+    if width > 16384 || height > 16384 {
+        fail err(ErrorKind.Cli, "output dimensions ${width}x${height} exceed 16384 px limit; adjust --tile-w or --cols")
+    }
+    (tw.to_u32(), th.to_u32(), cols, bar.to_u32(), width.to_u32(), height.to_u32())
+}
+
+/// Keep one decode for sparse selections. Spill long balanced expressions to
+/// a file below Windows' argv limit. Older FFmpeg uses -filter_script:v.
+priv fn sheet_run_selection(video: str, dir: str, move args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    if args[7].len() > 8192 {
+        let path = std.path.join_in(std.path.host_flavor(), dir, "select.txt")
+        try { std.sys.Fs.write(path, std.bytes.of_str(args[7]))? } catch {
+            std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot write video filter '$path'")
+        }
+        args[6] = "-/filter:v"
+        args[7] = move path
+        try { sheet_run_ffmpeg(args, video)? } catch {
+            Error { detail, .. } => {
+                if !detail.contains("Unrecognized option '/filter:v'") { fail err(ErrorKind.Io, detail) }
+                args[6] = "-filter_script:v"
+                sheet_run_ffmpeg(args, video)?
+            }
+        }
+        return
+    }
+    sheet_run_ffmpeg(args, video)?
+}
+
 /// Largest 0-based frame index whose exclusive `trim=end_frame` (`idx + 1`) stays
 /// strictly below `INT64_MAX` (`9_223_372_036_854_775_807`), FFmpeg's unset sentinel.
 priv const SHEET_TRIM_MAX_INDEX: u64 = 9_223_372_036_854_775_805u64
@@ -103,6 +167,11 @@ priv fn sheet_rotation_swaps_axes(raw: str) -> bool {
 /// half-up square display pixels. Leaves square-pixel HDR (`smpte2084`,
 /// `arib-std-b67`) and other non-SDR transfers untouched by returning `""`.
 priv fn sheet_parse_video_color_filter(raw: str) -> str {
+    let (_, _, vf) = sheet_video_format(raw)
+    vf
+}
+
+priv fn sheet_video_format(raw: str) -> (u64, u64, str) {
     let trc: str = ""
     let range: str = ""
     let space: str = ""
@@ -136,19 +205,24 @@ priv fn sheet_parse_video_color_filter(raw: str) -> str {
         .Some((num, den)) => sheet_sar_display_size(width, height, num, den, swap_axes)
         .None => .None
     }
+    let (dw, dh) = dims ?? (if swap_axes { (height, width) } else { (width, height) })
+    let in_range = if range == "pc" || pix_fmt.starts_with("yuvj") { "pc" } else { "tv" }
+    (dw, dh, sheet_color_filter(trc, sheet_is_rgb_stream(space, pix_fmt), in_range, dims))
+}
+
+priv fn sheet_color_filter(trc: str, rgb: bool, in_range: str, dims: Option<(u64, u64)>) -> str {
     if !sheet_is_sdr_transfer(trc) {
         return match dims {
             .Some((dw, dh)) => "scale=w=$dw:h=$dh,setsar=1"
             .None => ""
         }
     }
-    if sheet_is_rgb_stream(space, pix_fmt) {
+    if rgb {
         return match dims {
             .Some((dw, dh)) => "scale=w=$dw:h=$dh,setsar=1,$SHEET_SRGB_PNG_TAG"
             .None => SHEET_SRGB_PNG_TAG.clone()
         }
     }
-    let in_range = if range == "pc" || pix_fmt.starts_with("yuvj") { "pc" } else { "tv" }
     if dims is .Some((dw, dh)) {
         return "scale=w=$dw:h=$dh:in_range=$in_range:out_range=pc,setsar=1,$SHEET_SRGB_PNG_TAG"
     }
@@ -172,6 +246,8 @@ priv fn sheet_extract_video_args(video: str, pattern: str, vf: str) -> Vec<str> 
         args.push("-vf")
         args.push(vf.clone())
     }
+    args.push("-map")
+    args.push("0:v:0")
     args.push("-fps_mode")
     args.push("passthrough")
     args.push(pattern.clone())
@@ -224,6 +300,8 @@ priv fn sheet_select_batch_args(
             args.push("$count")
         }
     }
+    args.push("-map")
+    args.push("0:v:0")
     args.push("-fps_mode")
     args.push("passthrough")
     args.push(pattern.clone())
@@ -272,9 +350,8 @@ priv fn sheet_run_ffprobe(args: Vec<str>) -> Option<(str, str)> needs { std.sys.
     .Some((ran.stdout, ran.stderr))
 }
 
-/// Probes `(nb_frames, fps, color_vf)` in one `ffprobe` call; returns `(0, 0.0, "")`
-/// when `ffprobe` is unavailable or fails.
-priv fn sheet_probe_video_stream(path: str) -> (u64, f64, str) needs { std.sys.Process } {
+/// Probe the first video stream once, including its square-pixel display size.
+priv fn sheet_probe_video_stream(path: str) -> (u64, f64, u64, u64, str) needs { std.sys.Process } {
     let args: Vec<str> = [
         "-v", "error", "-select_streams", "v:0",
         "-show_entries", "stream=width,height,nb_frames,avg_frame_rate,sample_aspect_ratio,color_transfer,color_range,color_space,pix_fmt:stream_side_data=rotation",
@@ -282,7 +359,7 @@ priv fn sheet_probe_video_stream(path: str) -> (u64, f64, str) needs { std.sys.P
     ]
     let txt = match sheet_run_ffprobe(args) {
         .Some((stdout, _)) => stdout
-        .None => return (0, 0.0, "")
+        .None => return (0, 0.0, 0, 0, "")
     }
     let frames: u64 = 0
     let fps = 0.0
@@ -295,8 +372,8 @@ priv fn sheet_probe_video_stream(path: str) -> (u64, f64, str) needs { std.sys.P
             fps = sheet_parse_rate(ln[15..ln.len()].clone())
         }
     }
-    let color_vf = sheet_parse_video_color_filter(txt)
-    (frames, fps, move color_vf)
+    let (width, height, color_vf) = sheet_video_format(txt)
+    (frames, fps, width, height, move color_vf)
 }
 
 priv fn cli_1122_cmp_f64(a: f64, b: f64) -> Ordering {

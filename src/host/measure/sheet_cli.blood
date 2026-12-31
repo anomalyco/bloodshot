@@ -226,7 +226,7 @@ priv fn sheet_parse_rate(raw: str) -> f64 {
 
 /// Probes `(nb_frames, fps)` via `ffprobe`; returns `(0, 0.0)` when unavailable or unknown.
 priv fn sheet_probe_video(path: str) -> (u64, f64) needs { std.sys.Process } {
-    let (frames, fps, _) = sheet_probe_video_stream(path)
+    let (frames, fps, _, _, _) = sheet_probe_video_stream(path)
     (frames, fps)
 }
 
@@ -245,10 +245,6 @@ priv fn sheet_run_ffmpeg(args: Vec<str>, label: str) needs { std.sys.Process } f
     }
 }
 
-
-/// Max `eq`/`between` terms per `-vf select` call (< 8 KB even for 20-digit
-/// indices, well below Windows' 32 KB limit; avoids removed `-filter_script:v`).
-priv const SHEET_SELECT_MAX_TERMS: u64 = 128
 
 /// Collapses strictly increasing frame indices into inclusive `(lo, hi)` runs.
 priv fn sheet_select_runs(sorted_unique: [u64]) -> Vec<(u64, u64)> {
@@ -313,17 +309,9 @@ priv fn sheet_extract_video_indices(video: str, tmp_dir: str, want: [u64], fps: 
         if i == 0 || uniq[i] != uniq[i - 1] { dedup.push(uniq[i]) }
     }
     let runs = sheet_select_runs(dedup.view_of())
-    let batch: u64 = 0
-    let start: u64 = 0
-    while start < runs.len() {
-        let rem = runs.len() - start
-        let end = start + (if rem < SHEET_SELECT_MAX_TERMS { rem } else { SHEET_SELECT_MAX_TERMS })
-        let pattern = std.path.join_in(std.path.host_flavor(), tmp_dir, "b${batch}_%06d.png")
-        let args = sheet_select_batch_args(video, pattern, runs.view_of(), start, end, color_vf)
-        sheet_run_ffmpeg(args, video)?
-        start = end
-        batch += 1
-    }
+    let pattern = std.path.join_in(std.path.host_flavor(), tmp_dir, "f_%06d.png")
+    let args = sheet_select_batch_args(video, pattern, runs.view_of(), 0, runs.len(), color_vf)
+    sheet_run_selection(video, tmp_dir, move args)?
     let extracted = sheet_collect_dir(tmp_dir)?
     if extracted.len() < dedup.len() {
         fail err(ErrorKind.Cli, "video '$video' yielded ${extracted.len()} of ${dedup.len()} requested frames (index out of range)")
@@ -335,18 +323,20 @@ priv fn sheet_extract_video_indices(video: str, tmp_dir: str, want: [u64], fps: 
     let items: Vec<SheetItem> = []
     for i in 0..want.len {
         let target = want[i]
-        let pos: u64 = 0
-        for j in 0..dedup.len() {
-            if dedup[j] == target { pos = j; break }
+        let pos = 0u64
+        let end = dedup.len()
+        while pos < end {
+            let mid = (pos + end) / 2
+            if dedup[mid] < target { pos = mid + 1 } else { end = mid }
         }
         items.push(SheetItem { path: extracted[pos].clone(), label: cli_1122_video_label(target, fps, pts.view_of()) })
     }
     items
 }
 
-priv fn sheet_extract_video(video: str, tmp_dir: str, sel: SheetSelect) -> Vec<SheetItem>
+priv fn sheet_extract_video(video: str, tmp_dir: str, sel: SheetSelect, layout: Option<SheetLayout> = .None) -> Vec<SheetItem>
     needs { std.sys.Fs, std.sys.Process } fails { Error } {
-    let (nb_frames, fps, color_vf) = sheet_probe_video_stream(video)
+    let (nb_frames, fps, width, height, color_vf) = sheet_probe_video_stream(video)
     match sel {
         .Frames { indices } => {
             return sheet_extract_video_indices(video, tmp_dir, indices.view_of(), fps, color_vf, .None)?
@@ -374,11 +364,13 @@ priv fn sheet_extract_video(video: str, tmp_dir: str, sel: SheetSelect) -> Vec<S
         .Picks { picks } => {
             let pts = sheet_scan_times(video, sheet_scan_stop(picks)?)?
             let want = sheet_resolve_picks(pts.view_of(), picks)?
+            sheet_preflight(layout, width, height, want.len())?
             return sheet_extract_video_indices(video, tmp_dir, want.view_of(), fps, color_vf, .Some(move pts))?
         }
         .Interval { ns } => {
             let pts = sheet_scan_times(video, .None)?
             let want = sheet_interval(pts.view_of(), ns)
+            sheet_preflight(layout, width, height, want.len())?
             return sheet_extract_video_indices(video, tmp_dir, want.view_of(), fps, color_vf, .Some(move pts))?
         }
         .All => {}
@@ -425,56 +417,32 @@ priv fn sheet_truncate_label(text: str, max_chars: u64) -> str {
     out
 }
 
+priv fn sheet_load_tile(opts: SheetOpts, path: str) -> bloodshot.measure.RgbImage
+    needs { std.sys.Fs, std.sys.Env, Host } fails { Error } {
+    let raw = img_load_display(path, opts.ev, opts.transfer)?
+    if raw.width == 0u32 || raw.height == 0u32 {
+        fail err(ErrorKind.Io, "sheet: empty image '$path'")
+    }
+    if opts.crop is .Some(r) {
+        img_check_rect(r, raw.width, raw.height, path)?
+        return img_crop_rgb(raw, r)
+    }
+    raw
+}
+
 priv fn sheet_build_and_save(opts: SheetOpts, items: Vec<SheetItem>)
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Host } fails { Error } {
     if items.len() == 0 {
         fail err(ErrorKind.Cli, "sheet: no frames selected")
     }
-    let loaded: Vec<bloodshot.measure.RgbImage> = []
-    for i in 0..items.len() {
-        let raw = img_load_display(items[i].path, opts.ev, opts.transfer)?
-        if raw.width == 0u32 || raw.height == 0u32 {
-            fail err(ErrorKind.Io, "sheet: empty image '${items[i].path}'")
-        }
-        let tile = match opts.crop {
-            .Some(r) => {
-                img_check_rect(r, raw.width, raw.height, items[i].path)?
-                img_crop_rgb(raw, r)
-            }
-            .None => raw
-        }
-        loaded.push(move tile)
-    }
-
-    let first_w = loaded[0].width
-    let first_h = loaded[0].height
-    let tile_w = if opts.tile_w > 0u32 { opts.tile_w } else { first_w }
-    let tile_h_raw = (first_h.to_f64() * (tile_w.to_f64() / first_w.to_f64()) + 0.5).to_u32()
-    let tile_h = if tile_h_raw > 0u32 { tile_h_raw } else { 1u32 }
-
-    let n = loaded.len()
-    let cols_u64 = if opts.cols > 0u32 {
-        opts.cols.to_u64()
-    } else if n < 4 {
-        n
-    } else {
-        4u64
-    }
+    let first = sheet_load_tile(opts, items[0].path)?
+    let n = items.len()
+    let layout = SheetLayout { cols: opts.cols, tile_w: opts.tile_w, gap: opts.gap, labels: opts.labels, crop: .None, has_ref: false }
+    let (tile_w, tile_h, cols_u64, label_h, out_w, out_h) = sheet_dimensions(layout, first.width.to_u64(), first.height.to_u64(), n)?
     let rows_u64 = (n + cols_u64 - 1) / cols_u64
     let sc: i64 = if tile_w >= 320u32 { 2 } else { 1 }
-    let label_h: u32 = match opts.labels {
-        .On => (7 * sc + 6).to_u32()
-        .Off => 0u32
-    }
     let cell_h = tile_h.to_u64() + label_h.to_u64()
     let gap_u64 = opts.gap.to_u64()
-    let out_w_u64 = cols_u64 * tile_w.to_u64() + (cols_u64 - 1) * gap_u64
-    let out_h_u64 = rows_u64 * cell_h + (rows_u64 - 1) * gap_u64
-    if out_w_u64 == 0 || out_h_u64 == 0 || out_w_u64 > 16384 || out_h_u64 > 16384 {
-        fail err(ErrorKind.Cli, "sheet: output dimensions ${out_w_u64}x${out_h_u64} exceed 16384 px limit")
-    }
-    let out_w = out_w_u64.to_u32()
-    let out_h = out_h_u64.to_u32()
     let sheet = bloodshot.measure.RgbImage.filled(out_w, out_h, 16u8, 16u8, 22u8)
     let has_ref = opts.ref_path.len() > 0
 
@@ -494,7 +462,12 @@ priv fn sheet_build_and_save(opts: SheetOpts, items: Vec<SheetItem>)
             let fg = if is_ref { bloodshot.measure.Rgb8 { r: 255u8, g: 220u8, b: 120u8 } } else { bloodshot.measure.Rgb8 { r: 232u8, g: 236u8, b: 244u8 } }
             bloodshot.measure.draw_text(mut sheet, lbl, bloodshot.measure.BitmapTextSpec { x: ox.to_i64() + pad_x, y: oy.to_i64() + 3, scale: sc, color: fg })
         }
-        let fitted = sheet_fit_tile(loaded[i], tile_w, tile_h)
+        let fitted = if i == 0 {
+            sheet_fit_tile(first, tile_w, tile_h)
+        } else {
+            let tile = sheet_load_tile(opts, items[i].path)?
+            sheet_fit_tile(tile, tile_w, tile_h)
+        }
         bloodshot.measure.blit(mut sheet, fitted, ox, oy + label_h)
     }
 
@@ -627,7 +600,8 @@ priv fn sheet_run_cmd(args: Vec<str>, start: u64) -> u8
     }
 
     if is_single_video {
-        let vid_items = sheet_extract_video(inputs[0], tmp_dir, select)?
+        let layout = SheetLayout { cols, tile_w, gap, labels, crop, has_ref: ref_path.len() > 0 }
+        let vid_items = sheet_extract_video(inputs[0], tmp_dir, select, .Some(layout))?
         for k in 0..vid_items.len() {
             items.push(SheetItem { path: vid_items[k].path.clone(), label: vid_items[k].label.clone() })
         }
