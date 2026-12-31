@@ -175,8 +175,8 @@ float airHeightMean(float k,float y0,float y1) {
     if (y0<0.) return s+(1.-s)*airExpAboveMean(k,0.,y1);
     return s*airExpAboveMean(k,y0,0.)+(1.-s);
 }
-// Mirrors air.c:pt_air_world (called only on primary/bounce path segments in
-// integrate.glsl; shadow and pane rays keep airAttenuation/pt_air).
+// Mirrors air.c:pt_air_world (called on primary/bounce path segments in
+// integrate.glsl and exterior pane/glint segments in pane.glsl; shadow rays keep airAttenuation/pt_air).
 float airAttenuationWorld(vec3 p,vec3 d,float dist,uint seed) {
     if (!hasAir || cam.air.x+cam.air.y<=0.) return 1.;
     if (!hasFogAirExt) return airAttenuation(p,d,dist,seed);
