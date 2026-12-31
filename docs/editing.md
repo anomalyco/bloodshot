@@ -328,7 +328,13 @@ is specified for `.mp4`, or primaries, transfer, or matrix for `.mov`, so
 untagged clips and range-only `.mov` files do not gain a synthetic `colr` atom),
 HEVC `hvc1` tag, and
 quarter-turn rotation (`0`/`90`/`180`/`270`), and verify the staged output
-before publishing atomically under the output directory lock.
+before publishing atomically under the output directory lock. `trim` also
+preserves container metadata tags (including `creation_time`, `location`, and
+`com.apple.quicktime.*` keys such as `creationdate` and `location.ISO6709`) via
+`-map_metadata 0` and `+use_metadata_tags`, clearing `ftyp`-derived brand tags
+(`major_brand`, `minor_version`, `compatible_brands`) so `.mov`/`.mp4` remuxes
+keep the output container's brands. (`join` reads through FFmpeg's `concat`
+demuxer, which does not propagate per-input container format tags.)
 
 - **Supported inputs:** `.mp4` and `.mov` files with `format.start_time` of `0`,
   one non-attached-picture video stream (`h264`, `hevc`, or `prores`, `start_pts`
