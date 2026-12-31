@@ -150,6 +150,7 @@ typedef struct {
     BsAetherUni aether;
     uint32_t plumeCount;
     BsAccel plumeWalls;
+    id<MTLBuffer> plumeWallFaces;
     BsAccel staticTree, movingTree; // transient split TLAS for rigid-motion surface trace_paths
     BsCryoSet cryo;
     id<MTLBuffer> embers, burnVertices, groomIndices;
@@ -214,6 +215,10 @@ static_assert(sizeof(BsObject) == BsInstanceFloats * sizeof(float) + 80 && sizeo
 static inline float bs_alpha_binding(const BsObject *o) {
     float tag = fabsf(o->pbr.w) - 1;
     return tag >= BS_DRAW_HOLDOUT_BIT ? tag - BS_DRAW_HOLDOUT_BIT : tag;
+}
+
+static inline bool bs_culls_backfaces(const BsObject *o) {
+    return o->finish.w == BS_DRAW_INSTANCE && ((uint32_t)o->origin.w & BS_DRAW_CULL_BACKFACES) != 0u;
 }
 
 static inline float bs_scatter_rate(const BsObject *o) {
@@ -610,6 +615,7 @@ id<MTLBuffer> bs_trace_sobol(void);
 NSString *bs_trace_sampling(void);
 NSString *bs_trace_medium(void);
 NSString *bs_trace_openpbr(void);
+NSString *bs_trace_winding(void);
 NSString *bs_trace_ser(void);
 bool bs_trace_noise(id<MTLTexture> __strong *keys, id<MTLTexture> __strong *mask, char *err, size_t cap);
 enum { BsControlLinear=1, BsControlGeneric=2, BsControlWhite=4, BsControlWide=8, BsControlViewer=256 };
@@ -630,6 +636,11 @@ __attribute__((visibility("hidden")))
 @end
 bool bs_trace_wants_split_tlas(const BsTrace *frame);
 BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap);
+BsTraceProgram *bs_trace_aux_pipeline(NSString *source, NSString *kernel, bool moving, char *err, size_t cap);
+static inline void bs_trace_aux_bind(id<MTLComputeCommandEncoder> ce, BsTraceProgram *program) {
+    [ce setComputePipelineState:program.state];
+    if (program.order) [ce setIntersectionFunctionTable:program.order atBufferIndex:14];
+}
 NSString *bs_trace_spheres_msl(void);
 NSString *bs_trace_spheres_surface_msl(void);
 void bs_trace_spheres_clear(BsTrace *frame);

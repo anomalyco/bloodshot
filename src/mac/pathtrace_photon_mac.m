@@ -27,7 +27,8 @@ _Static_assert(sizeof(BsPhotonLaunch) == 48, "BsPhotonLaunch must match MSL Phot
 
 static id<MTLBuffer> g_caustics, g_causticHash;
 static id<MTLTexture> g_photonGeo, g_focusTmp;
-static id<MTLComputePipelineState> g_guidePSO[BsTraversalCount], g_shootPSO[BsTraversalCount], g_gatherPSO;
+static BsTraceProgram *g_guidePSO[BsTraversalCount], *g_shootPSO[BsTraversalCount];
+static id<MTLComputePipelineState> g_gatherPSO;
 static bool g_hasShot, g_dispersive;
 
 NSString *bs_trace_photon(void) {
@@ -187,9 +188,9 @@ id<MTLCommandBuffer> bs_photon_shoot(id<MTLCommandBuffer> cb, BsAccel tree, BsTr
     const unsigned moving = bs_traversal(frame);
     if (!g_guidePSO[moving] || !g_shootPSO[moving] || !g_gatherPSO) {
         NSString *msl = bs_trace_ray_msl(moving);
-        if (!g_guidePSO[moving]) g_guidePSO[moving] = bs_metal_compile_pipeline(msl, @"photon_guide", err, cap);
+        if (!g_guidePSO[moving]) g_guidePSO[moving] = bs_trace_aux_pipeline(msl, @"photon_guide", moving, err, cap);
         if (!g_guidePSO[moving]) return nil;
-        if (!g_shootPSO[moving]) g_shootPSO[moving] = bs_metal_compile_pipeline(msl, @"photons", err, cap);
+        if (!g_shootPSO[moving]) g_shootPSO[moving] = bs_trace_aux_pipeline(msl, @"photons", moving, err, cap);
         if (!g_shootPSO[moving]) return nil;
         if (!g_gatherPSO) g_gatherPSO = bs_metal_compile_pipeline(msl, @"gather_photons", err, cap);
         if (!g_gatherPSO) return nil;
@@ -227,7 +228,7 @@ id<MTLCommandBuffer> bs_photon_shoot(id<MTLCommandBuffer> cb, BsAccel tree, BsTr
     const BsTraceBank bank = bs_trace_bank();
     id<MTLComputeCommandEncoder> gce = bs_metal_compute(cb, "Scene3D photon guide", err, cap);
     if (!gce) return nil;
-    [gce setComputePipelineState:g_guidePSO[moving]];
+    bs_trace_aux_bind(gce,g_guidePSO[moving]);
     bind_photon_scene(cb, gce, tree, frame, &bank);
     [gce setTexture:g_photonGeo atIndex:1];
     [gce dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -248,7 +249,7 @@ id<MTLCommandBuffer> bs_photon_shoot(id<MTLCommandBuffer> cb, BsAccel tree, BsTr
             if (!pce) {
                 pce = bs_metal_compute(cb, "Scene3D transmit photons", err, cap);
                 if (!pce) return nil;
-                [pce setComputePipelineState:g_shootPSO[moving]];
+                bs_trace_aux_bind(pce,g_shootPSO[moving]);
                 bind_photon_scene(cb, pce, tree, frame, &bank);
                 [pce setTexture:g_photonGeo atIndex:1];
                 [pce setBuffer:g_caustics offset:0 atIndex:10];

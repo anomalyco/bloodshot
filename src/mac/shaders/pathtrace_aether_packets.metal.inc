@@ -67,6 +67,32 @@ inline void ae_score(device atomic_uint *sum,device const Object *obj,constant A
     }
 }
 
+// Flattened mid-shutter walls carry the transformed authored normal in the
+// vertex padding. Only mixed/one-sided scenes need candidate traversal.
+inline bool ae_wall_hit(primitive_acceleration_structure walls,device const float4 *faces,
+                        uint hasFaces,ray r,thread float &distance) {
+    if (!hasFaces) {
+        intersector<triangle_data> test;
+        test.assume_geometry_type(geometry_type::triangle);
+        auto h=test.intersect(r,walls);
+        if (h.type==intersection_type::none) return false;
+        distance=h.distance;
+        return true;
+    }
+    intersection_params params;
+    params.assume_geometry_type(geometry_type::triangle);
+    params.force_opacity(forced_opacity::non_opaque);
+    intersection_query<triangle_data> q(r,walls,params);
+    while (q.next()) {
+        device const float4 *v=faces+3u*q.get_candidate_primitive_id();
+        float3 n=float3(v[0].w,v[1].w,v[2].w);
+        if (all(n==0.f) || dot(n,r.direction)<0.f) q.commit_triangle_intersection();
+    }
+    if (q.get_committed_intersection_type()==intersection_type::none) return false;
+    distance=q.get_committed_distance();
+    return true;
+}
+
 // A radiance packet carries 4*pi*j*dV/N. Score the incoming fluence on
 // collisions 2+ (before albedo), dividing by
 // volume and extinction on readback. This is the Neumann remainder
@@ -75,6 +101,7 @@ inline void ae_score(device atomic_uint *sum,device const Object *obj,constant A
 kernel void ae_exhaust_walk(constant FireBox &s [[buffer(0)]],constant AetherUni &au [[buffer(1)]],
                             device const Object *obj [[buffer(2)]],device atomic_uint *sum [[buffer(3)]],
                             primitive_acceleration_structure walls [[buffer(4)]],
+                            device const float4 *faces [[buffer(5)]],constant uint &hasFaces [[buffer(6)]],
                             Grid volume [[texture(0)]],Grid maj [[texture(1)]],
                             uint3 i [[thread_position_in_grid]],uint3 size [[threads_per_grid]]) {
     uint id=i.x+size.x*(i.y+size.y*i.z);
@@ -106,9 +133,6 @@ kernel void ae_exhaust_walk(constant FireBox &s [[buffer(0)]],constant AetherUni
     uint3 cells=dims/2;
     float3 step=s.span.xyz/s.grid.xyz;
     float ds=.5f*min(step.x,min(step.y,step.z));
-    intersector<triangle_data> test;
-    test.assume_geometry_type(geometry_type::triangle);
-    test.accept_any_intersection(false);
     float3 origin=p-s.lo.xyz;
     bool3 parallel=abs(d)<1.e-16f;
     if (any(parallel & ((origin<0) | (origin>s.span.xyz)))) return;
@@ -120,7 +144,8 @@ kernel void ae_exhaust_walk(constant FireBox &s [[buffer(0)]],constant AetherUni
     p+=d*enter;
     if (enter>0) {
         float3 x=p-enter*d;
-        if (test.intersect(ray(x,d,0.f,enter),walls).type!=intersection_type::none) return;
+        float distance;
+        if (ae_wall_hit(walls,faces,hasFaces,ray(x,d,0.f,enter),distance)) return;
         W*=exp(-ae_ex_tau(obj,au,x,d,enter,time));
     }
     float3 eye=mix(au.pt0Flux.xyz,au.pt1Pos.xyz,time);
@@ -129,8 +154,7 @@ kernel void ae_exhaust_walk(constant FireBox &s [[buffer(0)]],constant AetherUni
         float3 du=d/s.span.xyz;
         float end=ae_box_exit(uv,du);
         if (end<=0) return;
-        auto hit=test.intersect(ray(p,d,0.f,end),walls);
-        if (hit.type!=intersection_type::none) end=hit.distance;
+        ae_wall_hit(walls,faces,hasFaces,ray(p,d,0.f,end),end);
         uint voxel=0;
         float probability=0, moment=0;
         float flight=-log((float(ae_rng(rng)>>9)+.5f)*0x1p-23f);

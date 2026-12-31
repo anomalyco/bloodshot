@@ -39,15 +39,21 @@ typedef struct {
   V o,d;
   unsigned kx,ky,kz;
   float sx,sy,sz;
+  bool cull;
 } Shear;
-static inline Shear shear_ray(Ray r) {
+static inline Shear shear_ray(Ray r,bool cull) {
   V ad=vabs(r.d);
   unsigned kz=(ad.x>=ad.y && ad.x>=ad.z) ? 0u : (ad.y>=ad.z ? 1u : 2u);
   unsigned kx=kz==2u ? 0u : kz+1u,ky=kx==2u ? 0u : kx+1u;
   float dz=r.d[kz];
   if (dz<0.f) { unsigned tmp=kx; kx=ky; ky=tmp; }
   float sz=dz!=0.f ? 1.f/dz : 0.f;
-  return (Shear){r.o,r.d,kx,ky,kz,r.d[kx]*sz,r.d[ky]*sz,sz};
+  return (Shear){r.o,r.d,kx,ky,kz,r.d[kx]*sz,r.d[ky]*sz,sz,cull};
+}
+// The dz swap and reversed edge order give det = -dot(cross(b-a,c-a),d)/abs(dz).
+// Reuse the watertight edges: subtracting a distant vertex can erase thin faces.
+static inline bool accepts_face(const Shear *sh,float det) {
+  return sh->cull ? det>0.f : det!=0.f;
 }
 // Plane-equation hit distance from the two shortest edges (anchored at their
 // shared vertex). Avoids catastrophic cancellation in Woop's sheared-z sum on
@@ -88,7 +94,7 @@ static inline bool tri_hit_wt(Shear sh,V v0,V v1,V v2,float start,float tmax,
   float u2=wt_edge(bx,by,ax,ay);
   if ((u0<0.f || u1<0.f || u2<0.f) && (u0>0.f || u1>0.f || u2>0.f)) return false;
   float det=u0+u1+u2;
-  if (det==0.f) return false;
+  if (!accepts_face(&sh,det)) return false;
   float t;
   if (!tri_plane_t(sh.d,v0,v1,v2,a,b,c,&t))
     t=(u0*(sh.sz*a[sh.kz])+u1*(sh.sz*b[sh.kz])+u2*(sh.sz*c[sh.kz]))/det;
@@ -336,7 +342,7 @@ static __attribute__((always_inline)) inline bool four_core(
         if ((e0<0.f || e1<0.f || e2<0.f) && (e0>0.f || e1>0.f || e2>0.f)) continue;
       }
       float det=e0+e1+e2;
-      if (det==0.f) continue;
+      if (!accepts_face(sh,det)) continue;
       V v0=v3(s->a.x[i],s->a.y[i],s->a.z[i]);
       V v1=v3(s->b.x[i],s->b.y[i],s->b.z[i]);
       V v2=v3(s->c.x[i],s->c.y[i],s->c.z[i]);
@@ -430,8 +436,8 @@ static __attribute__((always_inline)) inline bool step4(
 }
 static __attribute__((always_inline)) inline void walk4_core(
     const Packed *p,Ray r,const Slabs *s,float time,
-    unsigned id,Hit *h,bool any,bool moving) {
-  Shear sh=shear_ray(r);
+    unsigned id,Hit *h,bool any,bool cull,bool moving) {
+  Shear sh=shear_ray(r,cull);
   if (!(sh.sz!=0.f && isfinite(sh.sz))) return;
   const float ox=sh.o[sh.kx],oy=sh.o[sh.ky],oz=sh.o[sh.kz];
   const Quad *nodes=p->nodes;
@@ -455,11 +461,11 @@ static __attribute__((always_inline)) inline void walk4_core(
   }
 }
 static inline void walk4(const Packed *p,Ray r,const Slabs *s,
-                         unsigned id,Hit *h,bool any) {
-  walk4_core(p,r,s,0.f,id,h,any,false);
+                         unsigned id,Hit *h,bool any,bool cull) {
+  walk4_core(p,r,s,0.f,id,h,any,cull,false);
 }
 // Out of line so the hot rigid-packed loop in instances() stays compact.
 static __attribute__((noinline)) void walk4_motion(
-    const Packed *p,Ray r,const Slabs *s,float time,unsigned id,Hit *h,bool any) {
-  walk4_core(p,r,s,time,id,h,any,true);
+    const Packed *p,Ray r,const Slabs *s,float time,unsigned id,Hit *h,bool any,bool cull) {
+  walk4_core(p,r,s,time,id,h,any,cull,true);
 }

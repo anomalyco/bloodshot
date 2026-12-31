@@ -49,9 +49,9 @@ static BsTraceRegion resolve_trace_roi(const BsTrace *frame, uint32_t w, uint32_
 static bool bake_grid(id<MTLCommandBuffer> cb, Accel tree, BsTrace *frame, char *err, size_t cap) {
     const float *c = frame->camera;
     unsigned moving = bs_traversal(frame);
-    if (!probePSO[moving]) probePSO[moving] = bs_metal_compile_pipeline(bs_trace_ray_msl(moving),@"bake_probes",err,cap);
+    if (!probePSO[moving]) probePSO[moving] = bs_trace_aux_pipeline(bs_trace_ray_msl(moving),@"bake_probes",moving,err,cap);
     if (!probePSO[moving]) return false;
-    if (probePSO[moving].threadExecutionWidth != 32)
+    if (probePSO[moving].state.threadExecutionWidth != 32)
         return error(err,cap,"Scene3D probes require 32-wide SIMD groups");
     MTLSize size = MTLSizeMake((NSUInteger)c[BS_CAM_PROBE_W],(NSUInteger)c[BS_CAM_PROBE_H],(NSUInteger)c[BS_CAM_PROBE_D]);
     NSUInteger bytes = size.width*size.height*size.depth*8*sizeof(simd_float4);
@@ -63,7 +63,7 @@ static bool bake_grid(id<MTLCommandBuffer> cb, Accel tree, BsTrace *frame, char 
     for (uint32_t j=0;j<(uint32_t)c[BS_CAM_PROBE_ITERS];++j) {
         id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb,"Scene3D diffuse transfer",err,cap);
         if (!ce) return false;
-        [ce setComputePipelineState:probePSO[moving]];
+        bs_trace_aux_bind(ce,probePSO[moving]);
         bind_scene(cb,ce,tree,frame);
         [ce setBytes:&j length:sizeof(j) atIndex:8];
         [ce setBuffer:probes[j%2] offset:0 atIndex:11];
@@ -86,7 +86,7 @@ static bool initial_di(id<MTLCommandBuffer> cb, Accel tree, BsTrace *frame, bool
         return error(err,cap,"Scene3D reservoir allocation failed");
     id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb,"Scene3D direct candidates",err,cap);
     if (!ce) return false;
-    [ce setComputePipelineState:seedDI[bs_traversal(frame)]];
+    bs_trace_aux_bind(ce,seedDI[bs_traversal(frame)]);
     bind_scene(cb,ce,tree,frame);
     bool hasDi = frame->camera[BS_CAM_DI_CANDIDATES]>0;
     [ce setTexture:hasDi ? reservoirs : nil atIndex:7];
@@ -126,7 +126,7 @@ static bool encode_viewer_ids(id<MTLCommandBuffer> cb, Accel tree, const BsTrace
     id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "Scene3D viewer IDs", err, cap);
     if (!ce) return false;
     bs_trace_accel_wait(cb, ce);
-    [ce setComputePipelineState:viewerIdsPSO[moving]];
+    bs_trace_aux_bind(ce,viewerIdsPSO[moving]);
     [ce setAccelerationStructure:tree atBufferIndex:0];
     if (tree) [ce useResource:tree usage:MTLResourceUsageRead];
     use_accels(ce, frame->burnMeshes ?: meshes);

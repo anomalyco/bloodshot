@@ -466,14 +466,14 @@ static inline void descend(const Tree *tree,const Slabs *r,unsigned i,float t,Vi
 static __attribute__((noinline)) void triangles_scalar(
     const World *w,const Object *o,const Mesh *m,uint32_t id,
     Ray r,const Slabs *s,float root,float time,Hit *h,bool any,
-    float abind,uint32_t rkey) {
+    float abind,uint32_t rkey,bool cull) {
   const Bank *bank=w->bank;
   const Span span=m->span;
   const Tree *tree=&m->tree;
   Visit stack[TreeDepth+1];
   unsigned top=1;
   stack[0]=(Visit){0,root};
-  Shear sh=shear_ray(r);
+  Shear sh=shear_ray(r,cull);
   const float *v=m->posed ? m->posed : bank->vertices+8*span.start;
   while (top) {
     Visit job=stack[--top];
@@ -535,13 +535,14 @@ static inline bool instances(const World *w,Ray r,float time,float start,uint32_
     Slabs s=slabs(local,start);
     float root=entry(&s,m->tree.nodes,h->t);
     if (!(root<=h->t)) continue;
+    bool cull=o->m.finish.w==BS_DRAW_INSTANCE && ((uint32_t)o->m.origin.w&BS_DRAW_CULL_BACKFACES);
     float abind=has_alpha ? pt_alpha_binding(&o->m) : 0.f;
     const Packed *pk=abind!=0.f ? NULL : o->packed;
     if (__builtin_expect(pk!=NULL,1)) {
-      if (__builtin_expect(!pk->close,1)) walk4(pk,local,&s,id,h,any);
-      else walk4_motion(pk,local,&s,time,id,h,any);
+      if (__builtin_expect(!pk->close,1)) walk4(pk,local,&s,id,h,any,cull);
+      else walk4_motion(pk,local,&s,time,id,h,any,cull);
     }
-    else triangles_scalar(w,o,m,id,local,&s,root,time,h,any,abind,rkey);
+    else triangles_scalar(w,o,m,id,local,&s,root,time,h,any,abind,rkey,cull);
     // Check h->id==id, not found(*h): *h may already hold a farther pane hit.
     if (any && h->id==id) return true;
   }

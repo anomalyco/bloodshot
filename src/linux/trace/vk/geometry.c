@@ -138,9 +138,11 @@ static const char *record(Vulkan *v,const World *w,Build *builds,unsigned *built
       BS_CHECK(plan(v,&m->tree,builds+*built,&m->span,m->span.length/3,&scratch));
       (*built)++;
     }
+    // Single-sided draws must reach the candidate loop even with opaque materials.
+    bool cull=o->m.finish.w==BS_DRAW_INSTANCE && ((uint32_t)o->m.origin.w&BS_DRAW_CULL_BACKFACES);
     VkAccelerationStructureInstanceKHR instance={
       .instanceCustomIndex=i,.mask=o->mask,.accelerationStructureReference=m->tree.address,
-      .flags=pt_alpha_binding(&o->m)!=0.f ? VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR : 0};
+      .flags=(cull || pt_alpha_binding(&o->m)!=0.f) ? VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR : 0};
     for (unsigned k=0;k<3;k++) {
       float *row=instance.transform.matrix[k];
       row[0]=o->open.b.x[k]; row[1]=o->open.b.y[k]; row[2]=o->open.b.z[k]; row[3]=o->open.o[k];

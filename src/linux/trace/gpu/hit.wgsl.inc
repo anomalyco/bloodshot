@@ -143,6 +143,7 @@ fn alphaCovered(id:u32,delta:u32,i0:u32,i1:u32,i2:u32,tri:u32,u:f32,b:f32,bindin
     if(m.optic.w>0.) {return alpha>=m.optic.w;}
     return alpha>number(hash32(rkey^hash32(id+0x1cc3u)^hash32(tri+0x2351u)));
 }
+const BS_DRAW_CULL_BACKFACES: u32 = 262144u;
 fn traverse(r:Ray,t:f32,mask:u32,start:f32,end:f32)->Hit {
     var h=Hit(end,vec2f(0),none,none);
     let inv=inverseDirection(r.d);
@@ -160,6 +161,7 @@ fn traverse(r:Ray,t:f32,mask:u32,start:f32,end:f32)->Hit {
             if((objects[id].mask&mask)==0u) {continue;}
             if(hasMedTlas && (mask&512u)!=0u && medIsNull(id)) {continue;}
             let delta=closeOffset(objects[id].span);
+            let cull=objects[id].finish.w==0. && (u32(objects[id].offset.w)&BS_DRAW_CULL_BACKFACES)!=0u;
             var abind=0.;
             if(hasAlpha) {abind=alphaBinding(objects[id]);}
             let m=pose(id,t);
@@ -196,7 +198,8 @@ fn traverse(r:Ray,t:f32,mask:u32,start:f32,end:f32)->Hit {
                     let u2=wtEdge(pb,pa);
                     if((u0<0. || u1<0. || u2<0.) && (u0>0. || u1>0. || u2>0.)) {continue;}
                     let det=u0+u1+u2;
-                    if(det==0.) {continue;}
+                    // The dz swap and reversed edge order make front faces positive.
+                    if(det==0. || (cull && !(det>0.))) {continue;}
                     let tw=(u0*(sz*va[kz])+u1*(sz*vb[kz])+u2*(sz*vc[kz]))/det;
                     let dist=triPlaneT(d,v0,v1,v2,va,vb,vc,tw);
                     if(!(dist>start && dist<=h.t)) {continue;}

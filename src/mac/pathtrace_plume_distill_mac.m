@@ -295,6 +295,7 @@ bool bs_trace_distill(BsTrace *frame,id<MTLBuffer> vertices,id<MTLBuffer> indice
     bs_plume_begin_frame();
     bs_maps_clear_plumes();
     frame->plumeWalls=nil;
+    frame->plumeWallFaces=nil;
     frame->burnVertices=nil;
     frame->burnMeshes=nil;
     frame->plume=nil;

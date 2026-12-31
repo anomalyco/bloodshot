@@ -277,7 +277,9 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
         panes|=m->finish.w==BS_DRAW_PANE || m->finish.w==BS_DRAW_OPTICAL_SHELL ||
             (m->finish.w==BS_DRAW_INSTANCE && ((uint32_t)m->origin.w & BS_DRAW_TRANSPARENT_SHADOWS_BIT)!=0u);
         dispersion|=m->medium.w>1 && m->optic.z>0;
-        alpha|=bs_alpha_binding(m)!=0;
+        // Both coverage tests need candidate traversal, including the tie table
+        // and nearest-first motion shadows. Neither can use the split opaque TLAS.
+        alpha|=bs_alpha_binding(m)!=0 || (i<frame->count && bs_culls_backfaces(m));
         holdout|=fabsf(m->pbr.w)>BS_DRAW_HOLDOUT_BIT;
         medium|=(m->medium.w>1 || m->finish.w==BS_DRAW_STAR) && bs_scatter_rate(m)>0;
         water|=m->x.w>0;
@@ -456,6 +458,43 @@ static id<MTLComputePipelineState> build(id<MTLDevice> device, id<MTLFunction> f
 @implementation BsTraceProgram
 @end
 
+static id<MTLIntersectionFunctionTable> order_table(id<MTLComputePipelineState> pso,
+                                                    id<MTLFunction> order, char *err, size_t cap) {
+    MTLIntersectionFunctionTableDescriptor *d=[MTLIntersectionFunctionTableDescriptor new];
+    d.functionCount=1;
+    id<MTLFunctionHandle> handle=[pso functionHandleWithFunction:order];
+    id<MTLIntersectionFunctionTable> table=[pso newIntersectionFunctionTableWithDescriptor:d];
+    if (!handle || !table) {
+        bs_err_set(err,cap,"Scene3D intersection order unavailable");
+        return nil;
+    }
+    [table setFunction:handle atIndex:0];
+    return table;
+}
+
+// Each motion kernel needs a handle from its own pipeline. Static queries
+// enumerate candidates inline and keep the ordinary archive path.
+BsTraceProgram *bs_trace_aux_pipeline(NSString *source, NSString *kernel, bool moving, char *err, size_t cap) {
+    BsTraceProgram *program=[BsTraceProgram new];
+    if (!moving) {
+        program.state=bs_metal_compile_pipeline(source,kernel,err,cap);
+        return program.state ? program : nil;
+    }
+    id<MTLDevice> dev=bs_metal_device();
+    NSError *failure=nil;
+    double ms=0;
+    id<MTLLibrary> lib=bs_metal_cached_library(dev,source,NULL,&ms,&failure);
+    id<MTLFunction> fn=[lib newFunctionWithName:kernel];
+    id<MTLFunction> order=[lib newFunctionWithName:@"first_face"];
+    if (fn && order) program.state=build(dev,fn,order,nil,nil,true,0,ms,&failure);
+    if (!program.state) {
+        bs_err_set_ns(err,cap,"Scene3D motion query pipeline unavailable",failure);
+        return nil;
+    }
+    program.order=order_table(program.state,order,err,cap);
+    return program.order ? program : nil;
+}
+
 bool bs_trace_wants_split_tlas(const BsTrace *frame) {
     if (!frame || bs_traversal(frame) != BsRigid || frame->hasTies || !trace_surface_only(frame))
         return false;
@@ -616,19 +655,8 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
         return nil;
     }
     // The table contains a function handle from this exact specialization.
-    // Omitted when neither coplanar ties nor alpha masks are active.
-    id<MTLIntersectionFunctionTable> table=nil;
-    if (order) {
-        MTLIntersectionFunctionTableDescriptor *d=[MTLIntersectionFunctionTableDescriptor new];
-        d.functionCount=1;
-        id<MTLFunctionHandle> handle=[pso functionHandleWithFunction:order];
-        table=[pso newIntersectionFunctionTableWithDescriptor:d];
-        if (!handle || !table) {
-            bs_err_set(err,cap,"Scene3D intersection order unavailable");
-            return nil;
-        }
-        [table setFunction:handle atIndex:0];
-    }
+    id<MTLIntersectionFunctionTable> table=order ? order_table(pso,order,err,cap) : nil;
+    if (order && !table) return nil;
     id<MTLIntersectionFunctionTable> sphereTable=nil;
     if (hasSpheres) {
         MTLIntersectionFunctionTableDescriptor *sd=[MTLIntersectionFunctionTableDescriptor new];

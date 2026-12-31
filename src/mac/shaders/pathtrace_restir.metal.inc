@@ -178,7 +178,8 @@ auto guide_hit(Pinhole scene,
         uint i=q.get_candidate_instance_id(), p=q.get_candidate_primitive_id();
         uint a=objects[i].label.x, b=objects[hit.instance_id].label.x;
         if (a>b || (a==b && p>=hit.primitive_id)) continue;
-        if (has_alpha && !covered(ray_coverage(scene.coverage,slab),objects[i],p,q.get_candidate_triangle_barycentric_coord())) continue;
+        if (has_alpha && !covered(ray_coverage(scene.coverage,slab),objects[i],p,
+            q.get_candidate_triangle_barycentric_coord(),q.get_candidate_ray_direction(),.5f)) continue;
         hit.instance_id=i;
         hit.primitive_id=p;
         hit.triangle_barycentric_coord=q.get_candidate_triangle_barycentric_coord();
@@ -349,6 +350,9 @@ float pane_air_depth(Pinhole scene,device const Object *objects,device const Map
 // Independent per-pixel streams. The floor on the target preserves support
 // across grazing horizons. W=sum(target)/(candidateCount*selectedTarget).
 kernel void seed_di(PinholeTree tree [[buffer(0)]],device const Vertex *vertices [[buffer(1)]],
+#if DEFORMING
+    TieTable order [[buffer(14)]],
+#endif
                     device const uint *indices [[buffer(2)]],device const Object *objects [[buffer(3)]],
                     constant Camera &cam [[buffer(4)]],device const MapBank &bank [[buffer(6)]],
                     device const float *cdf [[buffer(9)]],Dome env [[texture(6)]],
@@ -372,6 +376,9 @@ kernel void seed_di(PinholeTree tree [[buffer(0)]],device const Vertex *vertices
     bool predict=cam.temporal.y>0 && cam.temporal.w>=0 && all(pixel==gradient_pixel(cell,frame,uint2(size)));
     bool revisit=cam.temporal.y>0 && cam.temporal.w>=0 && all(pixel==gradient_pixel(cell,frame-1u,uint2(size)));
     Pinhole scene={tree,objects,{vertices,indices,&bank,seed}};
+#if DEFORMING
+    scene.order=order;
+#endif
     auto hit=guide_hit(scene,objects,lens.eye,d,cam.temporal.y>0,1u);
     if (hit.type==intersection_type::none) {
         if (cam.temporal.y>0) {

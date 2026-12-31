@@ -233,40 +233,58 @@ bool bs_fire_surface(id<MTLTexture> shape, id<MTLTexture> __strong *outMeshVel,
 // Build an opaque triangle set for secondary flights at mid-shutter.
 // Masked proxies are not optical walls. The primary tracer resolves
 // cutouts and refraction with the full scene and sampled shutter time.
-BsAccel bs_plume_walls(id<MTLCommandBuffer> cb,const BsTrace *frame,const BsFireBox *box,
+BsAccel bs_plume_walls(id<MTLCommandBuffer> cb,BsTrace *frame,const BsFireBox *box,
                         const float *vertices,const uint32_t *indices,char *err,size_t cap) {
     const BsObject *objects=frame->objects.contents;
     simd_float3 lo=box->lo.xyz, hi=lo+box->span.xyz;
     NSMutableData *mesh=[NSMutableData data];
+    bool hasFaces=false;
     for (NSUInteger j=0;j<frame->count;++j) {
         const BsObject *o=objects+j;
         if (o->finish.w!=BS_DRAW_INSTANCE || bs_alpha_binding(o)>0 || (o->span.y & BsGroom)) continue;
         BsPose pose=bs_midpose(o);
+        const bool cull=bs_culls_backfaces(o);
+        simd_float3x3 basis={.columns={pose.columns[0].xyz,pose.columns[1].xyz,pose.columns[2].xyz}};
+        // n_local dot (M^-1 d) = (M^-T n_local) dot d, including mirrors.
+        if (cull) basis=simd_transpose(simd_inverse(basis));
         const float *v=vertices+8ul*o->span.x;
         const uint32_t *ix=indices+o->span.z;
         NSUInteger step=(o->span.y & BsTwoPoses) ? 8ul*(o->span.y & BsCountMask) : 0;
         for (NSUInteger i=0;i<o->span.w;i+=3) {
-            simd_float3 p[3];
+            simd_float3 p[3], local[3];
             for (int k=0;k<3;++k) {
                 const float *a=v+8ul*ix[i+k], *b=a+step;
+                local[k]=simd_make_float3(.5f*(a[0]+b[0]),.5f*(a[1]+b[1]),.5f*(a[2]+b[2]));
                 p[k]=pose.columns[3].xyz;
-                for (int t=0;t<3;++t)
-                    p[k]+=.5f*(a[t]+b[t])*pose.columns[t].xyz;
+                for (int t=0;t<3;++t) p[k]+=local[k][t]*pose.columns[t].xyz;
             }
             if (simd_any(simd_max(p[0],simd_max(p[1],p[2]))<lo) ||
                 simd_any(simd_min(p[0],simd_min(p[1],p[2]))>hi)) continue;
-            [mesh appendBytes:p length:sizeof p];
+            // Reuse the three padding words of the float3 vertex stride.
+            // A zero normal denotes a two-sided wall.
+            simd_float3 n=0;
+            if (cull) {
+                simd_float3 a=local[1]-local[0], b=local[2]-local[1], c=local[0]-local[2];
+                float x=simd_dot(a,a), y=simd_dot(b,b), z=simd_dot(c,c);
+                n=simd_mul(basis,x>=y && x>=z ? simd_cross(b,c) :
+                                 y>=z ? simd_cross(c,a) : simd_cross(a,b));
+                if (!simd_any(n!=0)) continue;
+                hasFaces=true;
+            }
+            simd_float4 wall[3]={simd_make_float4(p[0],n.x),simd_make_float4(p[1],n.y),simd_make_float4(p[2],n.z)};
+            [mesh appendBytes:wall length:sizeof wall];
         }
     }
     // Metal needs a bound structure even for a medium without walls.
-    if (!mesh.length) [mesh increaseLengthBy:3*sizeof(simd_float3)];
+    if (!mesh.length) [mesh increaseLengthBy:3*sizeof(simd_float4)];
     id<MTLBuffer> vb=[cb.device newBufferWithBytes:mesh.bytes length:mesh.length options:MTLResourceStorageModeShared];
     if (!vb) return nil;
+    frame->plumeWallFaces=hasFaces ? vb : nil;
     MTLAccelerationStructureTriangleGeometryDescriptor *geo=[MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
     geo.vertexBuffer=vb;
-    geo.vertexStride=sizeof(simd_float3);
+    geo.vertexStride=sizeof(simd_float4);
     geo.vertexFormat=MTLAttributeFormatFloat3;
-    geo.triangleCount=mesh.length/(3*sizeof(simd_float3));
+    geo.triangleCount=mesh.length/(3*sizeof(simd_float4));
     geo.opaque=YES;
     MTLPrimitiveAccelerationStructureDescriptor *desc=[MTLPrimitiveAccelerationStructureDescriptor descriptor];
     desc.geometryDescriptors=@[geo];
@@ -403,7 +421,7 @@ bool bs_plume_shadow_tree(id<MTLCommandBuffer> cb, const BsTrace *frame, const u
     NSMutableArray<BsAccel> *compact = [NSMutableArray array];
     MTLAccelerationStructureInstanceDescriptor *dst = descData.mutableBytes;
     NSUInteger casters = 0;
-    uint32_t hasGroup = 0u;
+    uint32_t casterFlags = 0u;
     for (NSUInteger j = 0; j < frame->count; ++j) {
         const BsObject *o = objects + j;
         const uint32_t srcMask = moving ? mDesc[j].mask : sDesc[j].mask;
@@ -424,7 +442,8 @@ bool bs_plume_shadow_tree(id<MTLCommandBuffer> cb, const BsTrace *frame, const u
                     memcpy(&dst[j].transformationMatrix.columns[c], &pose.columns[c], 3 * sizeof(float));
             }
             if (o->finish.w == BS_DRAW_INSTANCE && (((uint32_t)o->origin.w >> 1u) & 255u) != 0u)
-                hasGroup = 1u;
+                casterFlags |= 1u;
+            if (bs_culls_backfaces(o)) casterFlags |= 2u;
             ++casters;
         } else {
             // Keep instance_id aligned with frame->objects for shadow_group lookup.
@@ -436,7 +455,7 @@ bool bs_plume_shadow_tree(id<MTLCommandBuffer> cb, const BsTrace *frame, const u
     free(remap);
     if (!casters) return plume_shadow_empty(cb, out, err, cap);
     id<MTLDevice> dev = cb.device;
-    out->meta = simd_make_uint4(1u, ignLo, ignHi, hasGroup);
+    out->meta = simd_make_uint4(1u, ignLo, ignHi, casterFlags);
     if (g_shCache.tree && g_shCache.dev == dev && g_shCache.gen == bank.gen &&
         [g_shCache.descs isEqualToData:descData] && [g_shCache.blas isEqualToArray:compact]) {
         out->tree = g_shCache.tree; out->blas = g_shCache.blas; return true;
@@ -473,6 +492,9 @@ void bs_plume_shadow_bind(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> 
     [ce setBytes:&sh->meta length:sizeof(sh->meta) atIndex:5];
     bs_maps_bind(ce);
     [ce setBytes:sh->lightObj length:sizeof(sh->lightObj) atIndex:7];
+    const BsTraceBank bank = bs_trace_bank();
+    [ce setBuffer:bank.vertices ?: objects offset:0 atIndex:8];
+    [ce setBuffer:bank.indices ?: objects offset:0 atIndex:9];
 }
 
 #pragma GCC visibility pop

@@ -79,6 +79,7 @@ typedef struct {
     size_t l1;
     id<MTLBuffer> b2, b3;
     BsAccel walls;
+    id<MTLBuffer> wallFaces;
     const BsPlumeShadow *shadow;
     id<MTLTexture> __unsafe_unretained const *texs;
     NSUInteger ntex;
@@ -109,6 +110,7 @@ NSString *bs_aether_vol_msl(void) {
     };
     static NSString *s;
     if (!s) s = [@[bs_embed_msl(pyro, sizeof(pyro)), bs_embed_msl(sim, sizeof(sim)), bs_embed_msl(sim_flow, sizeof(sim_flow)), bs_embed_msl(refine, sizeof(refine)), @"#define AE_PREPASS 1", bs_trace_aether(), @"#undef AE_PREPASS",
+                    @"struct Vertex { packed_float3 p, n; float2 uv; };", bs_trace_winding(),
                     bs_embed_msl(light, sizeof(light)), bs_embed_msl(exhaust, sizeof(exhaust)),
                     bs_embed_msl(packets, sizeof(packets)), bs_aether_r5_msl()] componentsJoinedByString:@"\n"];
     return s;
@@ -208,6 +210,9 @@ static bool ae_dispatch(id<MTLCommandBuffer> cb, const BsAeDispatchSpec *sp, cha
     } else if (sp->walls) {
         bs_trace_accel_wait(cb, ce);
         [ce setAccelerationStructure:sp->walls atBufferIndex:4];
+        const uint32_t hasFaces=sp->wallFaces!=nil;
+        [ce setBuffer:sp->wallFaces ?: sp->b2 offset:0 atIndex:5];
+        [ce setBytes:&hasFaces length:sizeof(hasFaces) atIndex:6];
         [ce useResource:sp->walls usage:MTLResourceUsageRead];
     }
     BsAeDispatchSpec enc = *sp;

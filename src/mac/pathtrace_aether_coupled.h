@@ -145,6 +145,7 @@ static bool ae_coupled_solve(id<MTLCommandBuffer> cb, const BsAetherShadeSpec *s
                     .pass = AeExhaustWalk, .w = 256, .h = 512, .d = 512,
                     .b0 = &box, .l0 = sizeof(box), .b1 = au, .l1 = sizeof(*au),
                     .b2 = frame->objects, .b3 = packets, .walls = frame->plumeWalls,
+                    .wallFaces = frame->plumeWallFaces,
                     .texList = @[sp->volume, ae_slot()->maj],
                 }, err, cap)) return false;
         }

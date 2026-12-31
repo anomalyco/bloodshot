@@ -60,6 +60,8 @@ kernel void ae_r5_init(constant FireBox &s [[buffer(0)]], constant AetherUni &au
                        constant uint4 &shadowMeta [[buffer(5)]],
                        device const MapBank &bank [[buffer(6)]],
                        constant uint *lightObj [[buffer(7)]],
+                       device const Vertex *vertices [[buffer(8)]],
+                       device const uint *indices [[buffer(9)]],
                        Grid dMip [[texture(0)]], Skin shape [[texture(1)]],
                        Output sigL [[texture(2)]], Output ptsE1 [[texture(3)]],
                        uint3 i [[thread_position_in_grid]]) {
@@ -91,7 +93,7 @@ kernel void ae_r5_init(constant FireBox &s [[buffer(0)]], constant AetherUni &au
     float trS = 0.0f;
     if (au.sunDir.w > 0.5f) {
         float3 sd = normalize(au.sunDir.xyz);
-        if (!ae_shadow_occluded(shadowTree, obj, shadowMeta, wp, sd, INFINITY, 0u))
+        if (!ae_shadow_occluded(shadowTree, obj, shadowMeta, vertices, indices, wp, sd, INFINITY, 0u))
             trS = exp(-ae_cone_tau(dMip, s, wp, sd, maxD));
     }
     float3 w0 = clamp(au.albedo.rgb, float3(0.0f), float3(0.999f));
@@ -110,7 +112,7 @@ kernel void ae_r5_init(constant FireBox &s [[buffer(0)]], constant AetherUni &au
         float soft = max(abs(area), cell * cell * 4.0f);
         float gain = (area < 0.0f) ? (beam / (d2 + soft)) : (area * beam / (d2 + soft));
         uint ign = ((j < 4u ? shadowMeta.y : shadowMeta.z) >> ((j & 3u) * 8u)) & 255u;
-        if (ae_shadow_occluded(shadowTree, obj, shadowMeta, wp, ldir, dist, ign)) continue;
+        if (ae_shadow_occluded(shadowTree, obj, shadowMeta, vertices, indices, wp, ldir, dist, ign)) continue;
         pE += q.flux.xyz * (gain * exp(-ae_cone_tau(dMip, s, wp, ldir, dist)) * w0);
     }
     float fsScale = au.ext.look3.w;

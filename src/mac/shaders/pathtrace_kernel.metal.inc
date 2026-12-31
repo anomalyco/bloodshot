@@ -163,6 +163,9 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
 #else
     World scene={tree,objects,{vertices,indices,&bank,seed}};
 #endif
+#if MOVING
+    if (has_alpha || has_null_medium_tlas) scene.order=order;
+#endif
     scene.coverage.behindBound=traceExtra.air1.z;
     uint first=temporal ? uint(anchor.read(p).w)-1u : extraPass ? pane_image : ~0u;
     // Keep the temporal primary label out of a SIMD-uniform register across the

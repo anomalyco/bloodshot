@@ -79,6 +79,9 @@ void deposit_world(device atomic_uint *table, float3 pos, float3 ng, float3 flux
 // while leaving the main shading-normal guide untouched for OIDN and AOVs.
 // Passes through Pane3D (-4) to match pass_panes() staying at depth == 0.
 kernel void photon_guide(Tree tree [[buffer(0)]], device const Vertex *vertices [[buffer(1)]],
+#if MOVING
+    TieTable order [[buffer(14)]],
+#endif
                          device const uint *indices [[buffer(2)]], device const Object *objects [[buffer(3)]],
                          constant Camera &cam [[buffer(4)]], device const MapBank &bank [[buffer(6)]],
                          texture2d<half, access::write> geo [[texture(1)]],
@@ -95,6 +98,9 @@ kernel void photon_guide(Tree tree [[buffer(0)]], device const Vertex *vertices 
     test.assume_geometry_type(geometry_type::triangle);
     [[unroll(1)]] for (uint step = 0; step < 8u; ++step) {
         World scene = {tree, objects, {vertices, indices, &bank, seed + step * 0x1323u}};
+#if MOVING
+        scene.order=order;
+#endif
         auto hit = visible_hit(test, ray(origin, d, tmin, INFINITY), scene, 1u, time);
         if (hit.type == intersection_type::none) {
             geo.write(half4(0.h, 0.h, 0.h, 65000.h), p);
@@ -382,6 +388,9 @@ void trace_photon(World scene, constant Camera &cam, constant PhotonLaunch &laun
 }
 
 kernel void photons(Tree tree [[buffer(0)]], device const Vertex *vertices [[buffer(1)]],
+#if MOVING
+    TieTable order [[buffer(14)]],
+#endif
                     device const uint *indices [[buffer(2)]], device const Object *objects [[buffer(3)]],
                     constant Camera &cam [[buffer(4)]], device const MapBank &bank [[buffer(6)]],
                     constant PhotonLaunch &launch [[buffer(8)]], device atomic_uint *energy [[buffer(10)]],
@@ -394,6 +403,9 @@ kernel void photons(Tree tree [[buffer(0)]], device const Vertex *vertices [[buf
     device const Object &lamp = objects[source];
     uint key = hash32(id + source * 0x9e3779b9u);
     World scene = {tree, objects, {vertices, indices, &bank, key}};
+#if MOVING
+    scene.order=order;
+#endif
     PhotonEmission emission = emit_photon(lamp, bank, launch, id, key);
     if (peak(emission.flux) <= 0.f) return;
     // Replay the same emission only if it reached a dispersive interface.

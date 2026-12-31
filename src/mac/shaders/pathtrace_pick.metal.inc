@@ -74,6 +74,9 @@ static inline float pick_angle_deg(float3 a, float3 b) {
 }
 
 kernel void pick_pixel(Tree tree [[buffer(0)]],
+#if MOVING
+    TieTable order [[buffer(14)]],
+#endif
                        device const Vertex *vertices [[buffer(1)]],
                        device const uint *indices [[buffer(2)]],
                        device const Object *objects [[buffer(3)]],
@@ -100,6 +103,9 @@ kernel void pick_pixel(Tree tree [[buffer(0)]],
 
     const uint seed = 0x51a7e1du ^ hash32(py * w + px);
     World scene = {tree, objects, {vertices, indices, &bank, seed}};
+#if MOVING
+    scene.order=order;
+#endif
     Query q;
     q.assume_geometry_type(geometry_type::triangle);
     auto hit = visible_hit(q, ray(lens.eye, d, 0.f, INFINITY), scene, 1u, time);

@@ -197,9 +197,10 @@ inline float3 ae_wrenninge_octaves(float tau, float3 w0, float ms) {
 
 // Fast scene-wide opaque shadow query for baked uncoupled plume lighting
 // (ae_direct_l01 and ae_r5_init). meta.x = active, meta.yz = packed per-light
-// ignore shadow_group bytes (0..255), meta.w = any caster has shadow_group != 0.
+// ignore shadow_group bytes (0..255), meta.w bits: shadow groups, one-sided casters.
 inline bool ae_shadow_occluded(metal::raytracing::instance_acceleration_structure tree,
                                device const Object *obj, uint4 meta,
+                               device const Vertex *vertices, device const uint *indices,
                                float3 p, float3 d, float dist, uint ignore) {
     if (meta.x == 0u) return false;
     uint bits = as_type<uint>(dist);
@@ -207,6 +208,20 @@ inline bool ae_shadow_occluded(metal::raytracing::instance_acceleration_structur
     float end = (bits == 0x7f800000u) ? as_type<float>(0x7f7ffff0u)
                                       : max(0.0f, dist - max(1e-4f, dist * 1e-4f));
     if (end <= 0.0f) return false;
+    if (meta.w & 2u) {
+        using namespace metal::raytracing;
+        intersection_params params;
+        params.assume_geometry_type(geometry_type::triangle);
+        params.force_opacity(forced_opacity::non_opaque);
+        intersection_query<triangle_data,instancing> iq(ray(p,d,0.f,end),tree,2u,params);
+        while (iq.next()) {
+            device const Object &o=obj[iq.get_candidate_instance_id()];
+            if (ignore && o.finish.w==0.f && ((uint(o.origin.w)>>1u)&255u)==ignore) continue;
+            if (!culls_backfaces(o) || front_face(vertices,indices,o,iq.get_candidate_primitive_id(),
+                                                   iq.get_candidate_ray_direction(),.5f)) return true;
+        }
+        return false;
+    }
     metal::raytracing::intersector<metal::raytracing::triangle_data, metal::raytracing::instancing> q;
     q.assume_geometry_type(metal::raytracing::geometry_type::triangle);
     if (ignore == 0u || meta.w == 0u) {
@@ -237,6 +252,8 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
                           constant uint4 &shadowMeta [[buffer(5)]],
                           device const MapBank &bank [[buffer(6)]],
                           constant uint *lightObj [[buffer(7)]],
+                          device const Vertex *vertices [[buffer(8)]],
+                          device const uint *indices [[buffer(9)]],
                           Grid dMip [[texture(0)]], Output shL0 [[texture(1)]], Output shDir [[texture(2)]],
                           Output flux36 [[texture(3)]],
                           uint3 i [[thread_position_in_grid]]) {
@@ -289,7 +306,7 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
         float3 sd = normalize(au.sunDir.xyz);
         float3 e = au.sunRad.rgb * w0;
         float ey = dot(e, luma);
-        float tauS = (ey > 0.0f && ae_shadow_occluded(shadowTree, obj, shadowMeta, p, sd, INFINITY, 0u))
+        float tauS = (ey > 0.0f && ae_shadow_occluded(shadowTree, obj, shadowMeta, vertices, indices, p, sd, INFINITY, 0u))
             ? 128.0f : ae_cone_tau(dMip, s, p, sd, maxD, extCap, blockSolid);
         float tr = (tauS < 18.0f) ? exp(-tauS) : 0.0f;
         hotL += e * tr; L1 += sd * (ey * tr);
@@ -313,7 +330,7 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
         float soft = max(abs(area), cell * cell * 4.0f);
         float gain = (area < 0.0f) ? (beam / (d2 + soft)) : (area * beam / (d2 + soft));
         uint ign = ((j < 4u ? shadowMeta.y : shadowMeta.z) >> ((j & 3u) * 8u)) & 255u;
-        float tauL = ae_shadow_occluded(shadowTree, obj, shadowMeta, p, ld, dist, ign)
+        float tauL = ae_shadow_occluded(shadowTree, obj, shadowMeta, vertices, indices, p, ld, dist, ign)
             ? 128.0f : ae_cone_tau(dMip, s, p, ld, dist, extCap, blockSolid);
         float trL = (tauL < 18.0f) ? exp(-tauL) : 0.0f;
         float3 e = q.flux.xyz * (gain * w0);

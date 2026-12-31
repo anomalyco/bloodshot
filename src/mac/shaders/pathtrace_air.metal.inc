@@ -57,6 +57,9 @@ inline bool clip_lamp_cone(device const Object &lamp,float3 eye,float3 dir,threa
     return true;
 }
 kernel void scatter_air(Tree tree [[buffer(0)]],device const Vertex *vertices [[buffer(1)]],
+#if MOVING
+    TieTable order [[buffer(14)]],
+#endif
                         device const uint *indices [[buffer(2)]],device const Object *objects [[buffer(3)]],
                         constant Camera &cam [[buffer(4)]],device const MapBank &bank [[buffer(6)]],
                         Fast mask [[texture(14)]],
@@ -142,6 +145,9 @@ kernel void scatter_air(Tree tree [[buffer(0)]],device const Vertex *vertices [[
             }
             float time=uniform01(key+i);
             World scene={tree,objects,{vertices,indices,&bank,key+i}};
+#if MOVING
+            scene.order=order;
+#endif
 #if !BS_SURFACE_ONLY
             if (has_hetero_medium && has_null_medium_tlas) {
                 int inside=medium_top(init_null_media(objects,bank,pos,2u,time));

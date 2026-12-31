@@ -22,7 +22,7 @@ typedef struct {
 } BsRevealUniform;
 static_assert(sizeof(BsRevealUniform) == 176, "BsRevealUniform must match MSL RevealUniform");
 
-static id<MTLComputePipelineState> g_revealPSO[BsTraversalCount];
+static BsTraceProgram *g_revealPSO[BsTraversalCount];
 static id<MTLTexture> g_revealTmp;
 
 static inline bool reveal_err(char *err, size_t cap, const char *msg) {
@@ -101,7 +101,7 @@ static NSString *reveal_msl(unsigned moving) {
     };
     static NSString *body;
     if (!body) body = bs_embed_msl(k_body, sizeof(k_body));
-    return [NSString stringWithFormat:@"%@\n%@", bs_trace_traversal_msl(moving), body];
+    return [@[bs_trace_traversal_msl(moving), body, bs_trace_winding()] componentsJoinedByString:@"\n"];
 }
 
 bool bs_trace_reveal_apply(id<MTLCommandBuffer> cb, BsAccel tree, const BsTrace *frame,
@@ -113,7 +113,7 @@ bool bs_trace_reveal_apply(id<MTLCommandBuffer> cb, BsAccel tree, const BsTrace 
     if (moving >= BsTraversalCount)
         return reveal_err(err, cap, "invalid Scene3D traversal mode for pass reveal");
     if (!g_revealPSO[moving]) {
-        g_revealPSO[moving] = bs_metal_compile_pipeline(reveal_msl(moving), @"pass_reveal", err, cap);
+        g_revealPSO[moving] = bs_trace_aux_pipeline(reveal_msl(moving), @"pass_reveal", moving, err, cap);
         if (!g_revealPSO[moving]) return false;
     }
     if (!g_revealTmp || g_revealTmp.width != w || g_revealTmp.height != h) {
@@ -132,7 +132,7 @@ bool bs_trace_reveal_apply(id<MTLCommandBuffer> cb, BsAccel tree, const BsTrace 
     id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "Scene3D pass reveal", err, cap);
     if (!ce) return false;
     bs_trace_accel_wait(cb, ce);
-    [ce setComputePipelineState:g_revealPSO[moving]];
+    bs_trace_aux_bind(ce,g_revealPSO[moving]);
     [ce setAccelerationStructure:tree atBufferIndex:0];
     if (tree) [ce useResource:tree usage:MTLResourceUsageRead];
     for (BsAccel child in (frame->burnMeshes ?: meshes)) [ce useResource:child usage:MTLResourceUsageRead];

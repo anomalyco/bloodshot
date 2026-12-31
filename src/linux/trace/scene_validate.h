@@ -77,8 +77,9 @@ bool pt_material_validate(const Material *m, char *reason, size_t cap) {
   if (m->film.z<0)
     return mat_fail(reason,cap,"film_sigma_nm=%g must be >= 0",m->film.z);
   if (kind==BS_DRAW_INSTANCE) {
-    if (!integer(m->origin.w,0,8191))
-      return mat_fail(reason,cap,"shadow_group/camera_visible/transparent_shadows/light_group tag=%g out of integer [0, 8191] (light_group must be 0..7)",m->origin.w);
+    if (!integer(m->origin.w,0,8191) &&
+        !integer(m->origin.w,BS_DRAW_CULL_BACKFACES,BS_DRAW_CULL_BACKFACES+8191))
+      return mat_fail(reason,cap,"instance origin tag=%g out of integer [0, 8191] plus optional cull_backfaces bit (light_group must be 0..7)",m->origin.w);
     if (m->lamp.x>1)
       return mat_fail(reason,cap,"print_mix=%g out of [0, 1]",m->lamp.x);
     if (!isfinite(m->lamp.y) || !(m->lamp.y>=0 && m->lamp.y<=1))

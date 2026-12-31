@@ -1,6 +1,5 @@
-// TLAS custom index = draw, primitive index = local triangle. Opaque
-// instances stay on the fixed-function path. Only cutouts and a point
-// light with an explicitly excluded housing need candidate inspection.
+// TLAS custom index = draw, primitive index = local triangle. Two-sided opaque
+// instances stay on the fixed-function path unless a light excludes a housing.
 uint coverageSeed;
 uvec3 corners(uint id,uint tri) {
     uint i=objects[id].mesh+3u*tri;
@@ -36,6 +35,15 @@ bool covered(uint id,uint tri,vec2 q,Ray r) {
     key=hash32((key+a.y)^b.y);
     return alpha>number(hash32((key+a.z)^b.z));
 }
+// Keep cyclic winding and form the short edge directly: subtracting two long
+// edges after rounding can erase the width of a thin triangle.
+vec3 shortestEdgeNormal(vec3 e0,vec3 e1,vec3 e2,out uint anchor) {
+    float l0=dot(e0,e0),l1=dot(e1,e1),l2=dot(e2,e2);
+    if (l0>=l1 && l0>=l2) { anchor=2u; return cross(e1,e2); }
+    if (l1>=l2) { anchor=0u; return cross(e2,e0); }
+    anchor=1u;
+    return cross(e0,e1);
+}
 // Fixed-function and Woop ray-query intersectors can report a small positive
 // t for a triangle at or behind the ray origin when the ray's dominant axis
 // runs along a wide, high-aspect-ratio triangle (e.g. a 200 x 0.12 strip).
@@ -47,11 +55,9 @@ bool triHitBehind(uint id,uint tri,Ray r) {
     vec3 p0=vertices[ix.x].a.xyz,p1=vertices[ix.y].a.xyz,p2=vertices[ix.z].a.xyz;
     mat3 tr=mat3(objects[id].x.xyz,objects[id].y.xyz,objects[id].z.xyz);
     vec3 e0=tr*(p1-p0),e1=tr*(p2-p1),e2=tr*(p0-p2);
-    float l0=dot(e0,e0),l1=dot(e1,e1),l2=dot(e2,e2);
-    vec3 ng,ap;
-    if (l0>=l1 && l0>=l2) { ng=cross(e1,e2); ap=p2; }
-    else if (l1>=l2) { ng=cross(e2,e0); ap=p0; }
-    else { ng=cross(e0,e1); ap=p1; }
+    uint anchor;
+    vec3 ng=shortestEdgeNormal(e0,e1,e2,anchor);
+    vec3 ap=anchor==2u ? p2 : (anchor==0u ? p0 : p1);
     vec3 rel=tr*ap+(objects[id].offset.xyz-r.o);
     float dn=dot(r.d,ng),num=dot(rel,ng);
     if (!(abs(dn)>=1.e-30 && abs(dn)<1.e30 && abs(num)<1.e30)) return false;
@@ -67,8 +73,16 @@ Hit traceRayOnce(Ray r,uint mask,float start,float end,uint skip,bool anyHit,ino
     rayQueryInitializeEXT(query,scene,flags,mask,r.o,start,r.d,end);
     while (rayQueryProceedEXT(query)) {
         uint id=rayQueryGetIntersectionInstanceCustomIndexEXT(query,false);
-        if (!covered(id,rayQueryGetIntersectionPrimitiveIndexEXT(query,false),
-                     rayQueryGetIntersectionBarycentricsEXT(query,false),r)) continue;
+        uint tri=rayQueryGetIntersectionPrimitiveIndexEXT(query,false);
+        // BS_DRAW_CULL_BACKFACES: authored winding stays local even under reflection.
+        if (objects[id].finish.w==0. && (uint(objects[id].offset.w)&262144u)!=0u) {
+            uvec3 ix=corners(id,tri);
+            vec3 a=vertices[ix.x].a.xyz,b=vertices[ix.y].a.xyz,c=vertices[ix.z].a.xyz;
+            vec3 d=rayQueryGetIntersectionObjectRayDirectionEXT(query,false);
+            uint anchor;
+            if (!(dot(shortestEdgeNormal(b-a,c-b,a-c,anchor),d)<0.)) continue;
+        }
+        if (!covered(id,tri,rayQueryGetIntersectionBarycentricsEXT(query,false),r)) continue;
         if (skip!=0u && objects[id].finish.w==0. && ((uint(objects[id].offset.w)>>1)&255u)==skip) {
             skipped=true;
             continue;

@@ -9,7 +9,7 @@
 #pragma GCC visibility push(hidden)
 
 static id<MTLDevice> g_pickDev;
-static id<MTLComputePipelineState> g_pickPSO[BsTraversalCount];
+static BsTraceProgram *g_pickPSO[BsTraversalCount];
 
 static void pick_use_accels(id<MTLComputeCommandEncoder> ce, NSArray<BsAccel> *list) {
     const NSUInteger n = list.count;
@@ -40,7 +40,7 @@ bool bs_trace_pick(BsTrace *frame, uint32_t w, uint32_t h, uint32_t px, uint32_t
             g_pickPSO[i] = nil;
     }
     if (!g_pickPSO[moving]) {
-        g_pickPSO[moving] = bs_metal_compile_pipeline(bs_trace_pick_msl(moving), @"pick_pixel", err, cap);
+        g_pickPSO[moving] = bs_trace_aux_pipeline(bs_trace_pick_msl(moving), @"pick_pixel", moving, err, cap);
         if (!g_pickPSO[moving]) return false;
     }
 
@@ -74,7 +74,7 @@ bool bs_trace_pick(BsTrace *frame, uint32_t w, uint32_t h, uint32_t px, uint32_t
     id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "Scene3D pick pixel", err, cap);
     if (!ce) return false;
     bs_trace_accel_wait(cb, ce);
-    [ce setComputePipelineState:g_pickPSO[moving]];
+    bs_trace_aux_bind(ce,g_pickPSO[moving]);
     [ce setAccelerationStructure:tree atBufferIndex:0];
     if (tree) [ce useResource:tree usage:MTLResourceUsageRead];
     pick_use_accels(ce, frame->burnMeshes ?: bank.meshes);

@@ -6,6 +6,9 @@
 
 #include <stddef.h>
 
+// origin.w on BS_DRAW_INSTANCE. Bits 10..17 retain even invalid u8 light groups.
+#define BS_DRAW_CULL_BACKFACES (1u << 18)
+
 enum {
     BS_BURST_STREAMS = 32,
     BS_DRAW_ROWS = 26,

@@ -61,6 +61,9 @@ inline MediumStack init_null_media(device const Object *objects, device const Ma
 #endif
 
 kernel void bake_probes(Tree tree [[buffer(0)]],device const Vertex *vertices [[buffer(1)]],
+#if MOVING
+    TieTable order [[buffer(14)]],
+#endif
                        device const uint *indices [[buffer(2)]],device const Object *objects [[buffer(3)]],
                        constant Camera &cam [[buffer(4)]],device const MapBank &bank [[buffer(6)]],
                        constant uint &iteration [[buffer(8)]],device const float *cdf [[buffer(9)]],
@@ -84,6 +87,9 @@ kernel void bake_probes(Tree tree [[buffer(0)]],device const Vertex *vertices [[
         uint2 stream=uint2(seed,hash32(2*id+(k>>5)));
         float time=uniform01(seed);
         World scene={tree,objects,{vertices,indices,&bank,seed}};
+#if MOVING
+        scene.order=order;
+#endif
         auto hit=forward_visible_hit(test,ray(origin,d,0.f,INFINITY),scene,7u,time);
         float3 L=0;
         float dist=limit;

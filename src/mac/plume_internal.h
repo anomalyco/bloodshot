@@ -39,14 +39,14 @@ static_assert(sizeof(BsFireBox) == 2288 && sizeof(BsFireBox) < 4096 && alignof(B
               "BsFireBox must match MSL FireBox in pathtrace_fluid_mac.m");
 
 // Opaque mid-shutter obstacles for secondary packet flights.
-BsAccel bs_plume_walls(id<MTLCommandBuffer> cb,const BsTrace *frame,const BsFireBox *box,
+BsAccel bs_plume_walls(id<MTLCommandBuffer> cb,BsTrace *frame,const BsFireBox *box,
                         const float *vertices,const uint32_t *indices,char *err,size_t cap);
 // Scene-wide static mid-shutter opaque shadow TLAS for baked uncoupled plume
 // lighting (MipCone, MipSH, Hybrid residual, NeumannP1).
 typedef struct {
     BsAccel tree;
     NSArray<BsAccel> *blas;
-    simd_uint4 meta; // x = active (0/1), y = ignore[0..3], z = ignore[4..7], w = hasShadowGroup (0/1)
+    simd_uint4 meta; // x = active, y/z = ignore[0..7], w bits = groups, one-sided casters
     uint32_t lightObj[8];
 } BsPlumeShadow;
 bool bs_plume_shadow_tree(id<MTLCommandBuffer> cb, const BsTrace *frame, const uint8_t lightIgnore[8],
