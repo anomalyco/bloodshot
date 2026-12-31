@@ -206,7 +206,7 @@ require_pkg() {
 
 ensure_loaded() {
   require_pkg
-  # Blood 0.0.23+ keeps the default workspace store in <cache>/v1/ws/<key>/f47/
+  # Blood 0.0.23+ keeps the default workspace store in <cache>/v1/ws/<key>/f52/
   # and syncs it incrementally inside lint, test, map, check, and build.
   # (Do not run `load --stage-only` here: it refuses to replace an existing head
   # with unchecked edits.)

@@ -25,10 +25,10 @@ lock the dependency.
 ## What setup installs
 
 `setup` runs [install-toolchain.sh](../scripts/install-toolchain.sh). It downloads the official
-[Blood 0.0.28 release](https://github.com/anomalyco/blood/releases/tag/v0.0.28)
+[Blood 0.0.29 release](https://github.com/anomalyco/blood/releases/tag/v0.0.29)
 for `macos-arm64`, `linux-x86_64`, `linux-arm64` or `windows-x86_64` (plus the pinned `pkg/` source archive at
 [scripts/BLOOD_SHA](../scripts/BLOOD_SHA)), checks both archives' SHA-256 before extraction
-and caches them under `.toolchain/blood-0.0.28-<sha9>/`, where `<sha9>` is `$(cut -c1-9 scripts/BLOOD_SHA)`. The launcher finds `bin/blood` and `bin/std-store` there (on Windows, `bin/blood.exe` and `share/blood/std-store`, and `setup` then runs [windows-setup.ps1](../scripts/windows-setup.ps1) to stage native dependencies in `target\win`).
+and caches them under `.toolchain/blood-0.0.29-<sha9>/`, where `<sha9>` is `$(cut -c1-9 scripts/BLOOD_SHA)`. The launcher finds `bin/blood` and `bin/std-store` there (on Windows, `bin/blood.exe` and `share/blood/std-store`, and `setup` then runs [windows-setup.ps1](../scripts/windows-setup.ps1) to stage native dependencies in `target\win`).
 The installer uses `curl` over HTTPS and falls back to `gh` if needed. Private mirrors
 can set `BLOODSHOT_TOOLCHAIN_REPO=owner/repo` and authenticate with `gh auth login` or `GH_TOKEN`.
 
@@ -50,7 +50,7 @@ can set `BLOODSHOT_TOOLCHAIN_REPO=owner/repo` and authenticate with `gh auth log
   [linked worktrees](../AGENTS.md#worktrees-builds-and-renders) to reuse a local installation.
 - **Upstream development.** `./scripts/bloodshot sync` replaces the packages and resets the
   stores from a matching Blood checkout (`../blood` or `BLOOD_REPO`) at the revision in
-  [scripts/BLOOD_SHA](../scripts/BLOOD_SHA) (`v0.0.28`).
+  [scripts/BLOOD_SHA](../scripts/BLOOD_SHA) (`v0.0.29`).
 
 Compiled films, project tools, performance tools, and `./scripts/bloodshot check`
 all run natively in Blood (plus minimal POSIX/bash glue).
@@ -194,7 +194,7 @@ Bash), which installs `.toolchain/` via `install-toolchain.sh` and then chains
 `windows-setup.ps1`. Setup never changes global tools, the registry or your user
 `PATH`. It downloads and SHA-256-verifies:
 
-- Official `blood-0.0.28-windows-x86_64.zip` (`bin\blood.exe` and
+- Official `blood-0.0.29-windows-x86_64.zip` (`bin\blood.exe` and
   `share\blood\std-store`),
 - The pinned `pkg/` snapshot at [scripts/BLOOD_SHA](../scripts/BLOOD_SHA) (all 13
   top-level directories and 19 `package.blood` members, copied as real files

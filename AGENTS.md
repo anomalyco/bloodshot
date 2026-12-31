@@ -16,7 +16,7 @@ Layout: the engine (`src/` minus `src/examples/`), native platform hosts (`src/m
 - **Commands:** `./scripts/bloodshot help`. **Films:** `./scripts/bloodshot list`.
   **Catalog:** `./scripts/bloodshot catalog "<query>" --json` searches recipes, signatures, CLI
   commands, and film examples. [Film, editing and tracking guides](docs/).
-- **Language:** Blood `0.0.28` (pinned in [scripts/install-toolchain.sh](scripts/install-toolchain.sh) and [scripts/BLOOD_SHA](scripts/BLOOD_SHA); `priv`, `let`, `@derive(Copy)`). A primitive's
+- **Language:** Blood `0.0.29` (pinned in [scripts/install-toolchain.sh](scripts/install-toolchain.sh) and [scripts/BLOOD_SHA](scripts/BLOOD_SHA); `priv`, `let`, `@derive(Copy)`). A primitive's
   contract is the `///` header of its file.
 - **Security:** [.github/SECURITY.md](.github/SECURITY.md).
 
@@ -69,7 +69,7 @@ Bloodshot follows [Blood's normative style guide](https://github.com/anomalyco/b
 - **Closed suffixes & verbs.** `Options` (per-call `Copy` defaults), `Config` (long-lived setup), `Spec` (what to create/draw), `Params` (required bundle / live parameters), `Error` + `Error.Kind`, `Kind` (tag), `Mode` (policy), `Id` (`priv raw: std.NonMaxU32`). Use `Owner.Companion` dotted names on real owner types (never empty dummy owners). No `*Opts`, `*Cfg`, `*Err`, `*Problem`, `*Info`, `*Bank`, `*Type`, or new `*3D` on inherently 3D nouns. No `get_*`, `of_*`, `make_*`, `*_opt`, `*_spec`, `*_view`, or `.None` enum variants. Reserve `add` for arithmetic; use `insert`/`push` on builders.
 - **No sentinels, no positional soup.** Use `Option<T>` and `std.NonMaxU32` (never `0xFFFF_FFFF`, `0`, `-1.0`, or `-120.0` for "absent/off"). Any `pub fn` with 3+ options takes a defaulted `Options`/`Spec` struct; keep `pub fn` arity `< 6` parameters. Prefer `pkg/math` (`math.Vec3`, `math.Transform`) for new math (migrating existing `V3`/`Transform3D` is planned for `0.2`).
 - **Modern Blood syntax.** Explicit `pub`/`priv` on every item and field; `let` (never `let mut`); no trailing `;`; `.len()`; leading-dot variants (`.Some(x)`); `key: value` attributes; `..base` updates; brace closures (`{ x => ... }`) and `A -> B` borrowed callbacks vs `fn(A) -> B` code pointers; prefer scoped trailing-brace closures over new manual `begin`/`end` pairs (in `0.1.x`, call live `Stage.layer_begin`/`layer_end` and `Stage.bleed_begin`/`bleed_end`; scoped `s.layer(t) { mut l => ... }` is planned for `0.2`); `@derive(Copy)` strictly `≤ 64` B; `@budget(...)` only on `priv` test helpers, never on `pub fn` (default-enforced by `pub_fn_budget`, `709 → 0`).
-- **No file-scope prefixes.** Never write 2–4 letter `priv fn` prefixes (`proj_`, `perf_`, `wc_`, `vu_`) on new code. In Blood `0.0.28`, `priv fn Type.method` is file-local, so share cross-file internal helpers inside the parent `namespace` as clearly named free `priv fn`s (or `pub fn Type.method` on a `priv` type), or move standalone sub-APIs to their owning child namespace.
+- **No file-scope prefixes.** Never write 2–4 letter `priv fn` prefixes (`proj_`, `perf_`, `wc_`, `vu_`) on new code. In Blood `0.0.29`, `priv fn Type.method` is file-local, so share cross-file internal helpers inside the parent `namespace` as clearly named free `priv fn`s (or `pub fn Type.method` on a `priv` type), or move standalone sub-APIs to their owning child namespace.
 - **Folder breadth & nesting.** The studio folder hierarchy is live under `src/` (currently max **20** non-test `.blood` files per folder; 0 folders > 20). Aim for **~15** non-test `.blood` files per folder; **hard cap 25** enforced on `src/` (warn > 20). Max nesting depth **3** under `src/` (e.g. `src/sim/fluid/`). Never add `util/`, `misc/`, `helpers/`, `common/`, or `foo/foo.blood`. Every test file ends in plural `*_tests.blood` (never `*_tests_*.blood`) and exports **zero** `pub` items.
 - **CI enforcement (live and enforced).** `blood-lint.json` is `{"lexicon": true, "allow": [], "affine": ["bloodshot.Coupled", "bloodshot.Hooked"]}` (0 warnings and 0 `advice` beyond `unwired_export`, capped by `unwired_cap` in `scripts/lib/checks.sh`), `tools/lexicon.blood --check` enforces banned suffixes, retired `pub` codenames (`banned_codename`), `.None` variants, zero `pub` test exports, trailing semicolons, plural `*_tests.blood` naming, zero `@budget(...)` on `pub fn` (`pub_fn_budget`), no `DEFAULT_*` constants (`default_const`), and (in `src/`) no `foo/foo.blood` and the `≤ 25` folder-breadth cap (with `--strict` adding `deep_nesting` — down to `2` from `147`, `file_prefix` incl. `*3D`, and exact `V3`), `./scripts/bloodshot dag` enforces the 5-batch DAG, and the pure-Blood gate above rejects foreign scripts. See [docs/GLOSSARY.md](docs/GLOSSARY.md#7-ci-lint-gate-specification).
 
@@ -110,14 +110,14 @@ Summary of the core rules (full guides live in `skills/bloodshot/references/`).
 ## Worktrees, builds and renders
 
 - **Toolchain.** On macOS arm64 and Linux x86-64, run `./scripts/bloodshot setup` in a fresh
-  checkout or worktree. It installs the pinned Blood `0.0.28` compiler, its standard library and the
+  checkout or worktree. It installs the pinned Blood `0.0.29` compiler, its standard library and the
   workspace packages at `scripts/BLOOD_SHA`. See [setup](docs/setup.md) for prerequisites, overrides, Windows and recovery.
 - **Linked worktrees.** To reuse a matching installation, copy `pkg/` as real files
   (`cp -cR <main>/pkg pkg` on macOS or `cp -a <main>/pkg pkg` on Linux), and export
-  `BLOOD_BIN=<main>/.toolchain/blood-0.0.28-$(cut -c1-9 scripts/BLOOD_SHA)/bin/blood` and
-  `BLOOD_STD_STORE=<main>/.toolchain/blood-0.0.28-$(cut -c1-9 scripts/BLOOD_SHA)/bin/std-store` (or
-  `<main>/.blood/std-store` for `sync`-populated checkouts). Blood 0.0.28 stores workspace
-  caches under `<cache>/v1/ws/<key>/f47/` (override with a `0700` `BLOOD_CACHE_DIR` outside the checkout).
+  `BLOOD_BIN=<main>/.toolchain/blood-0.0.29-$(cut -c1-9 scripts/BLOOD_SHA)/bin/blood` and
+  `BLOOD_STD_STORE=<main>/.toolchain/blood-0.0.29-$(cut -c1-9 scripts/BLOOD_SHA)/bin/std-store` (or
+  `<main>/.blood/std-store` for `sync`-populated checkouts). Blood 0.0.29 stores workspace
+  caches under `<cache>/v1/ws/<key>/f52/` (override with a `0700` `BLOOD_CACHE_DIR` outside the checkout).
 - **Builds & remote renders.** `verify`, `strip`, `beats`, and `render` rebuild incrementally and
   notice timestamp-preserving edits. `target/<film>` is a standalone macOS executable; copy it
   with its referenced assets (preserving repo-relative paths) to run on another compatible Mac.
