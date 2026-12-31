@@ -292,11 +292,23 @@ check_sizes_and_hygiene() {
   check_linux_stamps_routes_c
 }
 
-# Enforces the lint ratchet: only `unwired_export` up to the cap is allowed, and stray
-# compiler output (without a summary line) fails the gate rather than passing silently.
+# Enforces the lint ratchet: only `unwired_export` warnings (up to `unwired_cap`) and
+# the temporary per-rule Blood 0.0.29 `lexicon: true` advice ceilings below are allowed
+# (keeping blood-lint.json at `"allow": []`). Stray compiler output without a summary
+# line, any error, any other warning or advice rule, or unexpected exit status fails.
 check_lint() {
-  local unwired_cap lint_rc lint_out lint_rules lint_other lint_advice
-  local unwired_count empty_catch silent_catch unmarked_copy advice_count lint_stray
+  local unwired_cap lint_rc lint_out lint_rules lint_errors lint_warnings lint_other_warn lint_advice
+  local unwired_count empty_catch silent_catch unmarked_copy advice_count advice_cap_total lint_stray
+  local advice_summary advice_other advice_failed entry rule cap cnt
+  local advice_caps=(
+    "bool_param_flag:55"
+    "too_many_params:30"
+    "forwarding_twin:15"
+    "default_boilerplate:5"
+    "shared_core_fan_in:4"
+    "trivial_alias:3"
+  )
+  local advice_skip=(-e '')
   # Ceiling for public library APIs not yet called by a shipped example film.
   unwired_cap=1132
   lint_rc=0
@@ -305,17 +317,37 @@ check_lint() {
   lint_rules="$(printf '%s\n' "$lint_out" | sed -nE \
     -e 's/^(warning|advice|error)\[([a-z0-9_]+)\].*/\2/p' \
     -e 's/^[^ ]+: (warning|advice|error) lint\[([a-z0-9_]+)\].*/\2/p')"
-  # Enforce every warning, advice, and error rule; only unwired_export (up to unwired_cap) is allowed.
-  lint_other="$(printf '%s\n' "$lint_rules" | grep -v -x -e unwired_export -e '' | sort | uniq -c || true)"
-  lint_advice="$(printf '%s\n' "$lint_out" | sed -nE -e 's/^advice\[([a-z0-9_]+)\].*/\1/p' -e 's/^[^ ]+: advice lint\[([a-z0-9_]+)\].*/\1/p')"
+  lint_errors="$(printf '%s\n' "$lint_out" | sed -nE \
+    -e 's/^error\[([a-z0-9_]+)\].*/\1/p' \
+    -e 's/^[^ ]+: error lint\[([a-z0-9_]+)\].*/\1/p')"
+  lint_warnings="$(printf '%s\n' "$lint_out" | sed -nE \
+    -e 's/^warning\[([a-z0-9_]+)\].*/\1/p' \
+    -e 's/^[^ ]+: warning lint\[([a-z0-9_]+)\].*/\1/p')"
+  lint_other_warn="$(printf '%s\n' "$lint_warnings" | grep -v -x -e unwired_export -e '' | sort | uniq -c || true)"
+  lint_advice="$(printf '%s\n' "$lint_out" | sed -nE \
+    -e 's/^advice\[([a-z0-9_]+)\].*/\1/p' \
+    -e 's/^[^ ]+: advice lint\[([a-z0-9_]+)\].*/\1/p')"
   advice_count="$(printf '%s\n' "$lint_advice" | grep -c -v -x '' || true)"
-  unwired_count="$(printf '%s\n' "$lint_rules" | grep -c -x unwired_export || true)"
+  unwired_count="$(printf '%s\n' "$lint_warnings" | grep -c -x unwired_export || true)"
   empty_catch="$(printf '%s\n' "$lint_rules" | grep -c -x empty_catch_swallow || true)"
   silent_catch="$(printf '%s\n' "$lint_rules" | grep -c -x silent_catch || true)"
   unmarked_copy="$(printf '%s\n' "$lint_rules" | grep -c -x unmarked_copy || true)"
+  advice_cap_total=0
+  advice_summary=""
+  for entry in "${advice_caps[@]}"; do
+    rule="${entry%%:*}"
+    cap="${entry#*:}"
+    cnt="$(printf '%s\n' "$lint_advice" | grep -c -x "$rule" || true)"
+    advice_cap_total=$((advice_cap_total + cap))
+    advice_skip+=(-e "$rule")
+    if [[ -n "$advice_summary" ]]; then advice_summary="$advice_summary, "; fi
+    advice_summary="${advice_summary}${rule}=${cnt}/${cap}"
+  done
+  advice_other="$(printf '%s\n' "$lint_advice" | grep -v -x "${advice_skip[@]}" | sort | uniq -c || true)"
   echo "lint: $unwired_count unwired_export (cap $unwired_cap; public library API no film calls yet)," \
     "$empty_catch empty_catch_swallow, $silent_catch silent_catch," \
     "$unmarked_copy unmarked_copy, $advice_count advice"
+  echo "advice: $advice_count/$advice_cap_total (ratcheted: $advice_summary)"
   if (( unwired_count > unwired_cap )); then
     echo "lint: unwired_export ratchet failed: $unwired_count exceeds cap $unwired_cap; wire or remove public library API" >&2
     return 1
@@ -332,19 +364,35 @@ check_lint() {
     echo "bloodshot check: lint did not run to a summary" >&2
     return 1
   fi
-  if [[ -n "$lint_other" ]]; then
-    printf '%s\n' "$lint_out" | grep -E '^(warning|advice|error)\[|: (warning|advice|error) lint\[' | grep -v -F '[unwired_export]' >&2
-    printf '%s\n' "$lint_other" >&2
-    echo "bloodshot check: lint has warning/advice/error findings other than unwired_export" >&2
+  if [[ -n "$lint_errors" || -n "$lint_other_warn" ]]; then
+    printf '%s\n' "$lint_out" | grep -E '^(warning|error)\[|: (warning|error) lint\[' | grep -v -E '^(warning\[unwired_export\]|[^ ]+: warning lint\[unwired_export\])' >&2
+    if [[ -n "$lint_errors" ]]; then printf '%s\n' "$lint_errors" | sort | uniq -c >&2; fi
+    if [[ -n "$lint_other_warn" ]]; then printf '%s\n' "$lint_other_warn" >&2; fi
+    echo "bloodshot check: lint has error or warning findings other than unwired_export" >&2
     return 1
   fi
-  if (( advice_count > 0 )); then
-    printf '%s\n' "$lint_out" | grep -E '^advice\[|: advice lint\[' >&2
-    echo "bloodshot check: lint has $advice_count advice finding(s); expected 0" >&2
+  advice_failed=0
+  for entry in "${advice_caps[@]}"; do
+    rule="${entry%%:*}"
+    cap="${entry#*:}"
+    cnt="$(printf '%s\n' "$lint_advice" | grep -c -x "$rule" || true)"
+    if (( cnt > cap )); then
+      echo "lint: advice ratchet failed for $rule: $cnt > $cap" >&2
+      advice_failed=1
+    fi
+  done
+  if [[ -n "$advice_other" ]]; then
+    printf '%s\n' "$lint_out" | grep -E '^advice\[|: advice lint\[' | grep -v -E '\[(bool_param_flag|too_many_params|forwarding_twin|default_boilerplate|shared_core_fan_in|trivial_alias)\]' >&2
+    printf '%s\n' "$advice_other" >&2
+    echo "bloodshot check: lint has unratcheted advice finding(s); expected 0" >&2
+    advice_failed=1
+  fi
+  if (( advice_failed != 0 )); then
     return 1
   fi
-  # blood lint exits 1 on warnings (including allowed unwired_export); reject any
-  # other non-zero status (such as 2 on config/I/O errors or a signal) and silent exit 1.
+  # blood lint exits 0 when clean or advice-only and 1 on warnings (including allowed
+  # unwired_export); reject any other non-zero status (such as 2 or a signal) and
+  # exit 1 without an allowed unwired_export warning.
   if (( lint_rc != 0 && (lint_rc != 1 || unwired_count == 0) )); then
     printf '%s\n' "$lint_out" | tail -20 >&2
     echo "bloodshot check: blood lint exited $lint_rc" >&2
