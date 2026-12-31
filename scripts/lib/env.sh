@@ -19,6 +19,13 @@ if [[ $WINDOWS == 1 ]]; then
   BLOODSHOT_NATIVE_ROOT="${BLOODSHOT_NATIVE_ROOT:-$(cygpath -w "$ROOT" 2>/dev/null || printf '%s' "$ROOT")}"
   export BLOODSHOT_NATIVE_ROOT
 fi
+if [[ -z "${BLOODSHOT_WRAPPER:-}" ]]; then
+  if [[ $WINDOWS == 1 ]]; then
+    export BLOODSHOT_WRAPPER="${BLOODSHOT_NATIVE_ROOT}\\scripts\\bloodshot"
+  else
+    export BLOODSHOT_WRAPPER="$ROOT/scripts/bloodshot"
+  fi
+fi
 
 # The Windows toolchain lives under target/win: windows-setup.ps1 writes include/, lib/,
 # bin/ (ffmpeg, ffprobe, wgpu, the compiler) and env.sh there. Caller-set BLOOD_BIN and
