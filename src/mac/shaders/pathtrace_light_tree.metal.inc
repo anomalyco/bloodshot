@@ -557,6 +557,7 @@ inline float finite_light_pmf(device const MapBank &bank, device const Object *o
 inline float3 distant_disk_tree(device const MapBank &bank, device const Object *objects,
                                 float3 dir, float pdf, uint explicitSun, bool skipCaustic = false,
                                 thread LightGroups *lg = nullptr, float3 lgScale = float3(0)) {
+    if (!has_dir_lights) return float3(0.f);
     device const uint *raw = bank.lightTree;
     device const LightTreeHeader *hdr = reinterpret_cast<device const LightTreeHeader *>(raw);
     uint n = hdr->distantCount;
