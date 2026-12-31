@@ -624,3 +624,128 @@ test "project.render_audio: audio-keys ducks music gain_db and loudness shifts k
         assert pjson_has(new_keys[0], "audio_range")
     }
 }
+
+priv fn mono_lvl_write_sine_wav(path: str, sr: u32, channels: u16, total_samples: u64,
+    freq: f64, amp: f64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ch_u64 = channels.to_u64()
+    let frame_bytes = (channels * 2u16).to_u32()
+    let data_bytes = (total_samples * ch_u64 * 2u64).to_u32()
+    let out = std.bytes.Bytes.with_capacity(44u64 + data_bytes.to_u64())
+    out.push_str("RIFF")
+    out.push_u32_le(36u32 + data_bytes)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(channels)
+    out.push_u32_le(sr)
+    out.push_u32_le(sr * frame_bytes)
+    out.push_u16_le(frame_bytes.to_u16())
+    out.push_u16_le(16u16)
+    out.push_str("data")
+    out.push_u32_le(data_bytes)
+    let sr_f = sr.to_f64()
+    for i in 0..total_samples {
+        let v = amp * std.f64.sin(std.f64.TAU * freq * i.to_f64() / sr_f)
+        let s = std.f64.round_ties_even(v * 32767.0).to_i64()
+        let clamped = std.num.max(-32768i64, std.num.min(32767i64, s))
+        let bits = (if clamped < 0 { clamped + 65536i64 } else { clamped }).to_u16()
+        for _ in 0..ch_u64 { out.push_u16_le(bits) }
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+}
+
+priv fn mono_lvl_peak_ch(pcm: [u8], ch: u64, count: u64) -> i64 {
+    let best: i64 = 0
+    for i in 0..count {
+        let raw = std.bytes.load_u16_le(pcm, i * 4u64 + ch * 2u64).to_i64()
+        let val = if raw >= 32768 { raw - 65536 } else { raw }
+        if val.abs() > best { best = val.abs() }
+    }
+    best
+}
+
+test "project.render_audio: mono_lvl_unity keeps mono clips at -12 dB matching dual-mono stereo" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, Host } {
+        let dir = "target/bloodshot_mono_lvl_1198"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        // -12.0 dBFS 1 kHz tone (0.251188643 * 32767 = 8231; -15 dBFS would be ~5820).
+        let amp = std.f64.pow(10.0, -12.0 / 20.0)
+        let want_peak = std.f64.round_ties_even(amp * 32767.0).to_i64()
+        let mono_wav = "${dir}/mono48.wav"
+        let stereo_wav = "${dir}/stereo48.wav"
+        let mono44_wav = "${dir}/mono44.wav"
+        let asym_wav = "${dir}/asym.wav"
+        let surr_wav = "${dir}/surr51.wav"
+        mono_lvl_write_sine_wav(mono_wav, 48000u32, 1u16, 24000u64, 1000.0, amp)?
+        mono_lvl_write_sine_wav(stereo_wav, 48000u32, 2u16, 24000u64, 1000.0, amp)?
+        mono_lvl_write_sine_wav(mono44_wav, 44100u32, 1u16, 22050u64, 1000.0, amp)?
+        write_stereo_dc_wav(asym_wav, 24000u64, 8000, -4000)?
+        let _ = parity_run_ffmpeg([
+            "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+            "-i", "aevalsrc='0.25*sin(2*PI*1000*t)|0|0|0|0|0':s=48000:d=0.5:c=5.1",
+            "-c:a", "pcm_s16le", surr_wav.clone(),
+        ])?
+
+        let clip = r#"{"id":"a","src":"s","at":0,"in":0,"duration":12,"track":0}"#
+        let doc = build_audio_doc(clip)?
+        let m_mono: Vec<ProjMediaMetadata> = [proj_probe_file_media("s", mono_wav)?]
+        let m_stereo: Vec<ProjMediaMetadata> = [proj_probe_file_media("s", stereo_wav)?]
+        let m_mono44: Vec<ProjMediaMetadata> = [proj_probe_file_media("s", mono44_wav)?]
+        let m_asym: Vec<ProjMediaMetadata> = [proj_probe_file_media("s", asym_wav)?]
+        let m_surr: Vec<ProjMediaMetadata> = [proj_probe_file_media("s", surr_wav)?]
+
+        // FFmpeg render engine: mono matches dual-mono stereo byte-for-byte at -12.0 dBFS.
+        let ff_mono = render_prores_pcm(pjson_clone(doc), m_mono.view_of(), dir, "ff_m", 0, 12)?
+        let ff_stereo = render_prores_pcm(pjson_clone(doc), m_stereo.view_of(), dir, "ff_s", 0, 12)?
+        assert ff_mono.len() == 24000u64 * 4u64 && ff_stereo.len() == 24000u64 * 4u64
+        let ff_l = mono_lvl_peak_ch(ff_mono.view_of(), 0u64, 24000u64)
+        let ff_r = mono_lvl_peak_ch(ff_mono.view_of(), 1u64, 24000u64)
+        assert (ff_l - want_peak).abs() <= 2 && (ff_r - want_peak).abs() <= 2
+        expect_zero_changed("ffmpeg mono vs dual-mono stereo", ff_mono.view_of(), ff_stereo.view_of(), 0u64, 24000u64)?
+
+        // Shared mux path (native engine, --preserve-video, EXR audio, loudness) and range export.
+        let (mx_mono, g_mono) = bounce_mux_pcm(pjson_clone(doc), m_mono.view_of(), dir, "mx_m", 0, 12)?
+        let (mx_stereo, g_stereo) = bounce_mux_pcm(pjson_clone(doc), m_stereo.view_of(), dir, "mx_s", 0, 12)?
+        assert g_mono.contains("pan=stereo|c0=c0|c1=c0")
+        assert !g_stereo.contains("pan=stereo")
+        expect_zero_changed("mux mono vs dual-mono stereo", mx_mono.view_of(), mx_stereo.view_of(), 0u64, 24000u64)?
+        let (mx_part, _) = bounce_mux_pcm(pjson_clone(doc), m_mono.view_of(), dir, "mx_p", 3, 9)?
+        expect_slice_equal("mux mono range [3,9)", mx_mono.view_of(), 6000u64, mx_part.view_of(), 12000u64)?
+
+        // Probe-cache clone keeps mono channel count and resampled 44.1 kHz mono stays near -12 dB.
+        let m_cloned: Vec<ProjMediaMetadata> = [proj_media_clone(m_mono[0])]
+        let (_, g_cloned) = bounce_mux_pcm(pjson_clone(doc), m_cloned.view_of(), dir, "mx_c", 0, 12)?
+        assert g_cloned.contains("pan=stereo|c0=c0|c1=c0")
+        let (mx_44, _) = bounce_mux_pcm(pjson_clone(doc), m_mono44.view_of(), dir, "mx_44", 0, 12)?
+        assert (mono_lvl_peak_ch(mx_44.view_of(), 0u64, 24000u64) - want_peak).abs() <= 200
+        assert (mono_lvl_peak_ch(mx_44.view_of(), 1u64, 24000u64) - want_peak).abs() <= 200
+
+        // Loudness metering agrees between mono and dual-mono stereo.
+        let ld_args = ProjLdArgs {
+            start: "0", end: .None, target: -16.0, target_json: PJson.Int(-16),
+            ceiling: -1.0, ceiling_json: PJson.Int(-1), master_out: .None, emit_ops: false,
+        }
+        let ld_m = proj_ld_loudness(pjson_clone(doc), m_mono.view_of(), ld_args, .None)?
+        let ld_args2 = ProjLdArgs {
+            start: "0", end: .None, target: -16.0, target_json: PJson.Int(-16),
+            ceiling: -1.0, ceiling_json: PJson.Int(-1), master_out: .None, emit_ops: false,
+        }
+        let ld_s = proj_ld_loudness(pjson_clone(doc), m_stereo.view_of(), ld_args2, .None)?
+        let tp_m = pjson_as_f64(pjson_get(ld_m, "true_peak_dbtp") ?? PJson.Null) ?? 0.0
+        let tp_s = pjson_as_f64(pjson_get(ld_s, "true_peak_dbtp") ?? PJson.Null) ?? 0.0
+        assert std.f64.abs(tp_m - (-12.0)) < 0.1 && std.f64.abs(tp_m - tp_s) < 0.05
+
+        // Asymmetric stereo and 5.1 stay on FFmpeg's normal path without mono duplication.
+        let (mx_asym, g_asym) = bounce_mux_pcm(pjson_clone(doc), m_asym.view_of(), dir, "mx_a", 0, 12)?
+        assert !g_asym.contains("pan=stereo")
+        assert (mono_lvl_peak_ch(mx_asym.view_of(), 0u64, 24000u64) - 8000).abs() <= 2
+        assert (mono_lvl_peak_ch(mx_asym.view_of(), 1u64, 24000u64) - 4000).abs() <= 2
+        let (mx_surr, g_surr) = bounce_mux_pcm(doc, m_surr.view_of(), dir, "mx_51", 0, 12)?
+        assert !g_surr.contains("pan=stereo")
+        assert mono_lvl_peak_ch(mx_surr.view_of(), 0u64, 24000u64) > 1000
+        assert mono_lvl_peak_ch(mx_surr.view_of(), 1u64, 24000u64) <= 2
+    }
+}
