@@ -1,11 +1,12 @@
 /// Resident JSONL child-process worker (`--view-worker WxH OUT`) for live native viewing of
-/// any `run_cli` or `run_scene_cli` film without per-film edits.
+/// any `run_cli`, `run_scene_cli`, or `run_parametric_cli` film without per-film edits.
 ///
 /// Protocol (one UTF-8 JSON object per `\n`-terminated stdin line, <= 64 KiB; one reply line
 /// per request on stdout; invalid input or render errors emit `{"ok":false,"error":"..."}`
 /// and keep the worker alive; EOF on stdin exits `0`):
 /// - `info`       — metadata + lazily evaluated frame-0 `has_3d`, the film's default `spp`
-///                  (`0` for 2D films), `progressive` (`true` only for Mac 3D), and named beats.
+///                  (`0` for 2D films), `progressive` (`true` only for Mac 3D), `parametric`
+///                  (`true` for `run_parametric_cli`), and named beats.
 /// - `render`     — evaluates one frame with optional orbit `CameraView3D`, `draft` / `spp`
 ///                  overrides, progressive accumulation (`accum` off|reset|add, `sample_start`,
 ///                  `target_spp`; uniform, unfiltered spatial samples) and optional even
@@ -13,10 +14,14 @@
 ///                  writes `OUT` atomically, and replies with `accum_spp` (actual accumulated
 ///                  total, `0` when off). 3D replies add `camera`, `part_count`, and `min_elev_deg` when
 ///                  the camera starts above the `y = 0` plane.
-///                  Fixed `Scene<Rig>` callers (`run_cli` / `run_scene_cli`) have no live
-///                  `FilmParams` rebuild hook, so non-empty `sets` render cleanly and report
-///                  `"unsupported_sets":[...]` (launch-time `--set` still works via
-///                  `run_scene_cli`; a future `run_cli_with_params` hook can layer on top).
+///                  Parametric callers (`run_parametric_cli`) apply non-empty `sets` (`NAME=VALUE`)
+///                  in-process with sticky `--session` semantics (composed onto the current resolved
+///                  `FilmParams`, including relative `time` offsets), rebuild via `bind` + `build`,
+///                  drop the GPU bank lease, reset accumulation/pick/cached `has_3d`/`spp`, and omit
+///                  `unsupported_sets`. Invalid `sets` or `bind`/`build` errors reply `ok:false` and
+///                  leave the prior scene, params, and shell intact. Fixed `Scene<Rig>` callers
+///                  (`run_cli` / `run_scene_cli`) have no rebuild hook, so non-empty `sets` render
+///                  cleanly and report `"unsupported_sets":[...]`.
 /// - `pick`       — CPU ray pick against the last rendered frame's `Scene3D` + `Geometry3D`.
 /// - `export_glb` — exports a frame's static `Scene3D` geometry atomically to `.glb`.
 /// - `quit`       — replies `{"ok":true}` and exits `0`.
@@ -90,6 +95,7 @@ priv struct ViewWorker {
     known_has_3d: Option<bool> = .None
     known_spp: u32 = 0u32
     accum_ok: bool = false
+    parametric: bool = false
     accum_state: VwAccum = VwAccum {}
 }
 
@@ -135,6 +141,12 @@ priv fn vw_open<Rig: Painter>(scene: Scene<Rig>, size_raw: str, out_path: str) -
         reader: line_reader_new(), reply: std.bytes.Bytes.new()
         accum_ok: std.os.target_os() == 1u8
     }
+}
+
+priv fn vw_open_param<Rig: Painter>(scene: Scene<Rig>, size_raw: str, out_path: str) -> ViewWorker fails { Error } {
+    let w = vw_open(scene, size_raw, out_path)?
+    w.parametric = true
+    w
 }
 
 priv fn vw_close(mut w: ViewWorker) needs { ui.WindowHost, Host } {
@@ -226,20 +238,41 @@ priv fn viewer_accum(mode: u32, start: u32) -> bool needs { Host } {
     Host.pathtrace_control([], [], [], [], [], mode, start, 256u32, mut out) != 0
 }
 
+priv fn vw_open_shell<Rig: Painter>(spec: CanvasSpec, scene: Scene<Rig>) -> CaptureShell
+    needs { ui.WindowHost, Host } fails { Error } {
+    let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+    if sh.host_handle() == 0 { fail err(ErrorKind.Host, "failed to open headless GPU shell for viewer worker") }
+    sh
+}
+
+priv fn vw_shell_assets_eq<Rig: Painter>(a: Scene<Rig>, b: Scene<Rig>) -> bool {
+    if a.title != b.title || a.fonts.len() != b.fonts.len() || a.images.len() != b.images.len() { return false }
+    for i in 0..a.fonts.len() {
+        if a.fonts[i].slot != b.fonts[i].slot || a.fonts[i].weight != b.fonts[i].weight
+            || a.fonts[i].spec != b.fonts[i].spec { return false }
+    }
+    for i in 0..a.images.len() {
+        if a.images[i].slot != b.images[i].slot || a.images[i].path != b.images[i].path
+            || a.images[i].symbol != b.images[i].symbol { return false }
+    }
+    true
+}
+
+priv fn vw_check_accum_range(batch: u32, start: u32, target_spp: u32) -> u32 fails { Error } {
+    if batch > VW_SPP_MAX - start { fail err(ErrorKind.Cli, "viewer sample range exceeds $VW_SPP_MAX") }
+    let total = start + batch
+    if target_spp != 0u32 && total > target_spp { fail err(ErrorKind.Cli, "viewer sample range exceeds target_spp") }
+    total
+}
+
 priv fn vw_ensure_shell<Rig: Painter>(mut w: ViewWorker, scene: Scene<Rig>, width: EvenPx, height: EvenPx)
     needs { ui.WindowHost, Host } fails { Error } {
     let need_resize = width != w.width || height != w.height
     if w.shell_open && !need_resize { return }
     let next_spec = vw_spec(scene.spec, width, height)
     let bytes = next_spec.frame_bytes()
-    if need_resize {
-        vw_close(mut w)
-        w.has_rendered = false
-    }
-    let next_shell = open_headless_for(next_spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
-    if next_shell.host_handle() == 0 {
-        fail err(ErrorKind.Host, "failed to open headless GPU shell for viewer worker")
-    }
+    if need_resize { vw_close(mut w); w.has_rendered = false }
+    let next_shell = vw_open_shell(next_spec, scene)?
     if w.pixels.len() < bytes { w.pixels = std.bytes.Bytes.zeroed(bytes) }
     if need_resize {
         w.eval = EvalHarness.for_spec(scene.tl, next_spec)
@@ -283,7 +316,7 @@ priv fn vw_handle_info<Rig: Painter>(mut w: ViewWorker, scene: Scene<Rig>) {
     w.reply.push_str("\"width\":${scene.spec.width_px.to_u64()},\"height\":${scene.spec.height_px.to_u64()},")
     w.reply.push_str("\"has_3d\":${vw_bool_str(has_3d)},")
     w.reply.push_str("\"part_count\":${viewer_part_count(w.eval.stage.scene3d)},")
-    w.reply.push_str("\"progressive\":${vw_bool_str(progressive)},\"spp\":${w.known_spp.to_u64()},\"beats\":[")
+    w.reply.push_str("\"progressive\":${vw_bool_str(progressive)},\"parametric\":${vw_bool_str(w.parametric)},\"spp\":${w.known_spp.to_u64()},\"beats\":[")
     for i in 0..scene.tl.beats.len() {
         if i > 0 { w.reply.push_byte(',') }
         let b = scene.tl.beats[i]
@@ -292,9 +325,7 @@ priv fn vw_handle_info<Rig: Painter>(mut w: ViewWorker, scene: Scene<Rig>) {
     w.reply.push_str("]}\n")
 }
 
-priv fn vw_handle_render<Rig: Painter>(mut w: ViewWorker, scene: Scene<Rig>, line: [u8])
-    needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, Host } fails { Error } {
-    let t0 = std.sys.Clock.now()
+priv fn vw_parse_render(line: [u8], cur_w: EvenPx, cur_h: EvenPx) -> (VwRenderReq, u32, EvenPx, EvenPx) fails { Error } {
     let req = try { std.json.decode_bytes<VwRenderReq>(line)? } catch {
         std.json.Bad { at, field, expected, .. } => fail vw_bad_json(at, field, expected)
     }
@@ -308,15 +339,73 @@ priv fn vw_handle_render<Rig: Painter>(mut w: ViewWorker, scene: Scene<Rig>, lin
     if req.sample_start > VW_SPP_MAX { fail err(ErrorKind.Cli, "render sample_start must be in 0..=$VW_SPP_MAX") }
     if req.target_spp > VW_SPP_MAX { fail err(ErrorKind.Cli, "render target_spp must be in 0..=$VW_SPP_MAX") }
     let want_accum = vw_parse_accum(req.accum)?
-    let (width, height) = vw_parse_resize(req.w, req.h, w.width, w.height)?
-    vw_ensure_shell(mut w, scene, width, height)?
-    let frame = vw_clamp_frame(req.frame, total_frames_for(scene.duration_ns, w.spec.fps))
-    let t_ns = frame_to_ns(frame, w.spec.fps)
-    let orbit = OrbitState {
+    let (width, height) = vw_parse_resize(req.w, req.h, cur_w, cur_h)?
+    (move req, want_accum, width, height)
+}
+
+@derive(Copy)
+priv struct VwSetPlan {
+    width: EvenPx, height: EvenPx, frame: u64 = 0u64, spp: u32 = 0u32, target_spp: u32 = 0u32
+    view: CameraView3D = CameraView3D {}, check_accum: bool = false, open_shell: bool = false
+}
+
+priv fn vw_req_orbit(req: VwRenderReq) -> OrbitState {
+    OrbitState {
         yaw: req.yaw, elevation: req.elevation, distance: req.distance, lift: req.lift
         pan_x: req.pan_x, pan_y: req.pan_y, pan_z: req.pan_z, free: req.free
         quality: if req.draft { .Draft } else { .Settled }
     }
+}
+
+/// Applies `NAME=VALUE` edits onto `current_sets` (sticky `--session` semantics). Rebuilds,
+/// validates any progressive sample range, and stages a replacement shell (when size, scale,
+/// theme, title, fonts, or images change) before mutating worker state so failures roll back atomically.
+priv fn vw_apply_sets<Pose, Rig: Painter>(
+    mut w: ViewWorker, mut scene: Scene<Rig>, mut current_sets: Vec<str>, edits: [str],
+    plan: VwSetPlan, bind: fn(mut FilmParams) -> Result<Pose, Error>, build: fn(Pose) -> Result<Scene<Rig>, Error>,
+) needs { ui.WindowHost, Host } fails { Error } {
+    let cand_sets = current_sets.clone()
+    for e in edits { cand_sets.push(e.clone()) }
+    let (next_scene, next_bound) = rebuild_session_scene(cand_sets.view_of(), bind, build)?
+    let next_sets = canonical_sets_from_bound(next_bound.view_of())
+    let next_spec = vw_spec(next_scene.spec, plan.width, plan.height)
+    let next_eval = EvalHarness.for_spec(next_scene.tl, next_spec)
+    if plan.check_accum && plan.target_spp != 0u32 && (plan.spp == 0u32 || plan.spp > plan.target_spp) {
+        let frame = vw_clamp_frame(plan.frame, total_frames_for(next_scene.duration_ns, next_spec.fps))
+        let t_ns = frame_to_ns(frame, next_spec.fps)
+        next_eval.stage.scene3d.capture_view = plan.view
+        eval_scene_frame_into(next_scene, frame, t_ns, SfText {}, mut next_eval.stage, mut next_eval.slab, mut next_eval.scratch, mut next_eval.fb)
+        if next_eval.stage.scene3d.params.len() >= CAM_WORDS {
+            vw_apply_spp_cap(mut next_eval.stage.scene3d, plan.spp)
+            let _ = vw_check_accum_range(vw_scene_spp(next_eval.stage.scene3d), 0u32, plan.target_spp)?
+        }
+    }
+    let need_shell = if w.shell_open {
+        plan.width != w.width || plan.height != w.height || next_spec.scale != w.spec.scale
+            || (next_spec.theme is .Dark) != (w.spec.theme is .Dark) || !vw_shell_assets_eq(scene, next_scene)
+    } else { plan.open_shell }
+    let staged: Option<CaptureShell> = if need_shell { .Some(vw_open_shell(next_spec, next_scene)?) } else { .None }
+    // End the immutable-bank lease and drop GPU accumulation/cache before swapping scenes.
+    if w.accum_ok { let _ = viewer_accum(3u32, 0u32) }
+    w.accum_state = VwAccum {}
+    if staged is .Some(next_shell) {
+        vw_close(mut w)
+        let bytes = next_spec.frame_bytes()
+        if w.pixels.len() < bytes { w.pixels = std.bytes.Bytes.zeroed(bytes) }
+        w.shell = move next_shell; w.shell_open = true
+    }
+    w.pick_idx = pick_index_new(); w.has_rendered = false; w.known_has_3d = .None; w.known_spp = 0u32
+    w.width = plan.width; w.height = plan.height; w.spec = next_spec; w.eval = move next_eval
+    scene = move next_scene; current_sets = move next_sets
+}
+
+priv fn vw_render_parsed<Rig: Painter>(
+    mut w: ViewWorker, scene: Scene<Rig>, req: VwRenderReq, want_accum: u32, width: EvenPx, height: EvenPx, t0: u64,
+) needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, Host } fails { Error } {
+    vw_ensure_shell(mut w, scene, width, height)?
+    let frame = vw_clamp_frame(req.frame, total_frames_for(scene.duration_ns, w.spec.fps))
+    let t_ns = frame_to_ns(frame, w.spec.fps)
+    let orbit = vw_req_orbit(req)
     let pose = VwPoseKey {
         frame: frame, w: width.to_u64(), h: height.to_u64(),
         yaw: req.yaw, elevation: req.elevation, distance: req.distance, lift: req.lift,
@@ -344,12 +433,7 @@ priv fn vw_handle_render<Rig: Painter>(mut w: ViewWorker, scene: Scene<Rig>, lin
         boom_radius = scene3d_boom_radius(w.eval.stage.scene3d)
         vw_apply_3d_overrides(orbit, req.spp, accum_mode != 0u32, mut w.eval.stage.scene3d)
         if accum_mode != 0u32 {
-            let batch = vw_scene_spp(w.eval.stage.scene3d)
-            if batch > VW_SPP_MAX - accum_start { fail err(ErrorKind.Cli, "viewer sample range exceeds $VW_SPP_MAX") }
-            accum_total = accum_start + batch
-            if req.target_spp != 0u32 && accum_total > req.target_spp {
-                fail err(ErrorKind.Cli, "viewer sample range exceeds target_spp")
-            }
+            accum_total = vw_check_accum_range(vw_scene_spp(w.eval.stage.scene3d), accum_start, req.target_spp)?
         }
     }
     // Draft is accumulation-off with the interactive quality settings
@@ -395,7 +479,7 @@ priv fn vw_handle_render<Rig: Painter>(mut w: ViewWorker, scene: Scene<Rig>, lin
     vw_kv_f32(mut w.reply, "boom_radius", boom_radius)
     w.reply.push_str(",\"render_ms\":$render_ms")
     if floor is .Some(m) { vw_kv_f32(mut w.reply, "min_elev_deg", m) }
-    if req.sets.len() > 0 { w.reply.push_str(",\"unsupported_sets\":${std.json.encode(req.sets)}") }
+    if !w.parametric && req.sets.len() > 0 { w.reply.push_str(",\"unsupported_sets\":${std.json.encode(req.sets)}") }
     w.reply.push_str("}\n")
 }
 
@@ -457,23 +541,78 @@ priv fn vw_handle_export_glb<Rig: Painter>(mut w: ViewWorker, scene: Scene<Rig>,
     w.reply.push_str("\"materials\":${stats.materials},\"textures\":${stats.textures},\"bytes\":${stats.bytes}}\n")
 }
 
+priv fn vw_decode_op(line: [u8]) -> str fails { Error } {
+    if line.len == 0 { fail err(ErrorKind.Cli, "empty request line") }
+    let env = try { std.json.decode_bytes<VwEnvelope>(line)? } catch {
+        std.json.Bad { at, field, expected, .. } => fail vw_bad_json(at, field, expected)
+    }
+    env.op
+}
+
+priv fn vw_dispatch_other<Rig: Painter>(mut w: ViewWorker, scene: Scene<Rig>, op: str, line: [u8]) -> bool
+    needs { std.sys.Fs, Host } fails { Error } {
+    if op == "info" { vw_handle_info(mut w, scene); true }
+    else if op == "select" { vw_select(mut w, line)?; true }
+    else if op == "pick" { vw_handle_pick(mut w, scene, line)?; true }
+    else if op == "export_glb" { vw_handle_export_glb(mut w, scene, line)?; true }
+    else if op == "quit" { w.reply.clear(); w.reply.push_str("{\"ok\":true}\n"); false }
+    else { fail err(ErrorKind.Cli, "unknown op ${std.json.encode(op)}") }
+}
+
 priv fn vw_dispatch_line<Rig: Painter>(mut w: ViewWorker, scene: Scene<Rig>, raw: [u8]) -> bool
     needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, Host } {
     let line = if raw.len > 0 && raw[raw.len - 1] == '\r' { raw[0..(raw.len - 1)] } else { raw }
     try {
-        if line.len == 0 { fail err(ErrorKind.Cli, "empty request line") }
-        let env = try { std.json.decode_bytes<VwEnvelope>(line)? } catch {
-            std.json.Bad { at, field, expected, .. } => fail vw_bad_json(at, field, expected)
+        let op = vw_decode_op(line)?
+        if op == "render" {
+            let t0 = std.sys.Clock.now()
+            let (req, want_accum, width, height) = vw_parse_render(line, w.width, w.height)?
+            vw_render_parsed(mut w, scene, req, want_accum, width, height, t0)?
+            true
+        } else {
+            vw_dispatch_other(mut w, scene, op, line)?
         }
-        if env.op == "info" { vw_handle_info(mut w, scene); true }
-        else if env.op == "render" { vw_handle_render(mut w, scene, line)?; true }
-        else if env.op == "select" { vw_select(mut w, line)?; true }
-        else if env.op == "pick" { vw_handle_pick(mut w, scene, line)?; true }
-        else if env.op == "export_glb" { vw_handle_export_glb(mut w, scene, line)?; true }
-        else if env.op == "quit" { w.reply.clear(); w.reply.push_str("{\"ok\":true}\n"); false }
-        else { fail err(ErrorKind.Cli, "unknown op ${std.json.encode(env.op)}") }
     } catch {
         Error { detail, .. } => { vw_set_err(mut w.reply, detail); true }
+    }
+}
+
+priv fn vw_dispatch_param_line<Pose, Rig: Painter>(
+    mut w: ViewWorker, mut scene: Scene<Rig>, mut current_sets: Vec<str>,
+    bind: fn(mut FilmParams) -> Result<Pose, Error>, build: fn(Pose) -> Result<Scene<Rig>, Error>, raw: [u8],
+) -> bool needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, Host } {
+    let line = if raw.len > 0 && raw[raw.len - 1] == '\r' { raw[0..(raw.len - 1)] } else { raw }
+    try {
+        let op = vw_decode_op(line)?
+        if op == "render" {
+            let t0 = std.sys.Clock.now()
+            let (req, want_accum, width, height) = vw_parse_render(line, w.width, w.height)?
+            if req.sets.len() > 0 {
+                let plan = VwSetPlan {
+                    width, height, frame: req.frame, spp: req.spp, target_spp: req.target_spp
+                    view: orbit_view(vw_req_orbit(req)), check_accum: !req.draft && want_accum != 0u32 && w.accum_ok, open_shell: true
+                }
+                vw_apply_sets(mut w, mut scene, mut current_sets, req.sets.view_of(), plan, bind, build)?
+            }
+            vw_render_parsed(mut w, scene, req, want_accum, width, height, t0)?
+            true
+        } else {
+            vw_dispatch_other(mut w, scene, op, line)?
+        }
+    } catch {
+        Error { detail, .. } => { vw_set_err(mut w.reply, detail); true }
+    }
+}
+
+priv fn vw_read_next(mut w: ViewWorker, mut line: std.bytes.Bytes) -> bool
+    needs { std.sys.Stdio } fails { Error } {
+    loop {
+        match read_line(mut w.reader, mut line, VW_LINE_MAX, "cannot read viewer worker request")? {
+            .Eof => return false
+            .TooLong => { vw_set_err(mut w.reply, "request line exceeds $VW_LINE_MAX bytes"); vw_write_reply(w.reply.view_of())? }
+            .Unterminated => { vw_set_err(mut w.reply, "unterminated request line"); vw_write_reply(w.reply.view_of())?; return false }
+            .Line => return true
+        }
     }
 }
 
@@ -486,17 +625,33 @@ priv fn run_view_worker<Rig: Painter>(scene: Scene<Rig>, size_raw: str, out_path
         if w.accum_ok { let _ = viewer_accum(3u32, 0u32) }
     }
     let line = std.bytes.Bytes.new()
-    loop {
-        match read_line(mut w.reader, mut line, VW_LINE_MAX, "cannot read viewer worker request")? {
-            .Eof => break
-            .TooLong => { vw_set_err(mut w.reply, "request line exceeds $VW_LINE_MAX bytes"); vw_write_reply(w.reply.view_of())? }
-            .Unterminated => { vw_set_err(mut w.reply, "unterminated request line"); vw_write_reply(w.reply.view_of())?; break }
-            .Line => {
-                let keep = vw_dispatch_line(mut w, scene, line.view_of())
-                vw_write_reply(w.reply.view_of())?
-                if !keep { break }
-            }
-        }
+    while vw_read_next(mut w, mut line)? {
+        let keep = vw_dispatch_line(mut w, scene, line.view_of())
+        vw_write_reply(w.reply.view_of())?
+        if !keep { break }
+    }
+}
+
+priv fn run_param_view_worker<Pose, Rig: Painter>(
+    mut scene: Scene<Rig>,
+    move bound: Vec<BoundParam>,
+    bind: fn(mut FilmParams) -> Result<Pose, Error>,
+    build: fn(Pose) -> Result<Scene<Rig>, Error>,
+    size_raw: str,
+    out_path: str,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.WindowHost, Host } fails { Error } {
+    let w = vw_open_param(scene, size_raw, out_path)?
+    let current_sets = canonical_sets_from_bound(bound.view_of())
+    defer {
+        vw_close(mut w)
+        // End the immutable-bank lease even when the last exposure was a Draft.
+        if w.accum_ok { let _ = viewer_accum(3u32, 0u32) }
+    }
+    let line = std.bytes.Bytes.new()
+    while vw_read_next(mut w, mut line)? {
+        let keep = vw_dispatch_param_line(mut w, mut scene, mut current_sets, bind, build, line.view_of())
+        vw_write_reply(w.reply.view_of())?
+        if !keep { break }
     }
 }
 
