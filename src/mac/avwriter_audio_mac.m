@@ -57,12 +57,20 @@ static void audio_set_error(NSString *what, NSString *path, NSError *err) {
     bs_av_set_error_ns([NSString stringWithFormat:@"%@ '%@'", what, path], err);
 }
 
-AVAssetWriterInput *bs_av_audio_add_input(AVAssetWriter *writer, NSString *path) {
+AVAssetWriterInput *bs_av_audio_add_input(AVAssetWriter *writer, NSString *path, bool lossless_pcm) {
     if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
         audio_set_error(@"audio file does not exist:", path, nil);
         return nil;
     }
-    NSDictionary *settings = @{
+    NSDictionary *settings = lossless_pcm ? @{
+        AVFormatIDKey: @(kAudioFormatLinearPCM),
+        AVNumberOfChannelsKey: @2,
+        AVSampleRateKey: @(BS_AUDIO_RATE),
+        AVLinearPCMBitDepthKey: @24,
+        AVLinearPCMIsBigEndianKey: @NO,
+        AVLinearPCMIsFloatKey: @NO,
+        AVLinearPCMIsNonInterleaved: @NO,
+    } : @{
         AVFormatIDKey: @(kAudioFormatMPEG4AAC),
         AVNumberOfChannelsKey: @2,
         AVSampleRateKey: @(BS_AUDIO_RATE),
@@ -72,7 +80,10 @@ AVAssetWriterInput *bs_av_audio_add_input(AVAssetWriter *writer, NSString *path)
                                                                    outputSettings:settings];
     input.expectsMediaDataInRealTime = NO;
     if (![writer canAddInput:input]) {
-        audio_set_error(@"AVAssetWriter rejected the AAC audio input for", path, writer.error);
+        NSString *what = lossless_pcm
+            ? @"AVAssetWriter rejected the 24-bit PCM audio input for"
+            : @"AVAssetWriter rejected the AAC audio input for";
+        audio_set_error(what, path, writer.error);
         return nil;
     }
     [writer addInput:input];
