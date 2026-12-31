@@ -93,8 +93,24 @@ Run the pure-Blood [sheet CLI](../../../src/cli/sheet.blood) through the `sheet`
 
 ```sh
 ./scripts/bloodshot sheet --in target/near --cols 3 --labels --out target/near-sheet.png --json
+./scripts/bloodshot sheet --in talk.mp4 --every 30s --tile-w 320 --cols 16 --labels --out target/talk.png
+./scripts/bloodshot sheet --in talk.mp4 --frames 12s,95s,01:02:03 --labels --out target/picks.png
 ./scripts/bloodshot image crop target/near/f90.png --rect 680,200,200,140 --out target/roi.png
 ```
+
+For a two-hour 1920×1080 talk, the first video command lays out 240 pictures
+in 16 columns and 15 rows. With labels and the default 4 px gap the sheet is
+5180×3056, within the 16384 px limit on either side. The temporary directory
+needs room for the selected full-resolution PNGs. `sheet` reads the first video
+stream and measures times from its first visible frame (0s).
+`--frames` accepts zero-based indices mixed with `ms`, `s`, `MM:SS` or `HH:MM:SS`
+times (fractional seconds allowed). Each time picks the first frame at or after it;
+order and repeats are preserved. A time beyond the last picture fails. `--every 30s`
+uses ticks at 0, 30, 60, … seconds, emitting a picture only once if it crosses several
+ticks. `--every 30` still steps by 30 frames; `--count` spaces picks by frame number.
+Time picks scan up to one million video packets using `ffprobe` and compare
+integer timestamps in the stream’s time base. Labels show the picked frame's original presentation
+time to hundredths, switching to `MM:SS.cc` and `HH:MM:SS.cc` for longer clips.
 
 `sheet` accepts a directory, comma-separated images or one `.mp4`/`.mov` (via local `ffmpeg`/`ffprobe`), with `--frames`/`--every`/`--count`, `--tile-w`, `--crop x,y,w,h`, `--gap`, `--ref`, `--ev` and `--transfer agx|srgb|linear`. `image` forwards to `sheet image` and provides `crop`, `grid` (`--step`, `--major` in unsigned integer pixels, defaults `100` and `500`), `probe` (`--rect`, `--json`, keeping linear EXR floats; dominant hue in [`image_probe`](../../../src/host/image/image_probe.blood) uses a chroma-weighted 36-bin (10°) circular hue histogram smoothed with `[1, 2, 1]` and averaged within ±20° of the modal peak, capping HDR highlight weight at `1.0`, so bimodal scenes like warm-gold + cool-blue report the true dominant hue accurately), `exr2png` and [`deflicker`](../../../src/host/image/image_deflicker_cli.blood). For localized, shot-aware temporal deflicker on a naturally sorted `.png` directory (bounded `2 * radius + 1` window of 8-bit or 16-bit frames, preserving 16-bit PNG depth, channel layout and alpha; 8-bit inputs stay RGBA8), run `./scripts/bloodshot image deflicker --in DIR --out DIR` (`--out` must differ from `--in`) with optional `--rect x,y,w,h` (outside pixels stay byte-identical), `--feather PX` (default `32`), `--radius N` (`0..120`, default `3`), `--sigma PX` (`>= 0`, default `16.0`), `--strength F` (`0..1`, default `1.0`), `--blend F` (`0..1`, default `0.0`), `--max-gain F` (`>= 1`, clamps gain to `[1/r, r]`, default `2.0`), `--cuts f1,f2,...` (0-based first frame of each new shot; no bleed across cuts) and `--json`. For a cold replay with receipt hashes, run the pure-Blood `proof` helper (uses `ffmpeg`): `./scripts/bloodshot proof copper_relay target/contact --at 89,90,94 --size 960x540 --scale 1 --samples 8 --replay 90` (`--against` checks a prior receipt; its `--at` takes **frame numbers**).
 

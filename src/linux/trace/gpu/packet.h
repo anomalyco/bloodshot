@@ -12,8 +12,16 @@ static inline bool pt_mat_ext_full(const BsMatExt *ext) {
   return ext && (ext->present_bits ||
                  (ext->weather_flags&~(uint32_t)BS_WEATHER_TRIPLANAR) ||
                  ext->weave_warp || ext->weft_finish || ext->weft_anisotropy!=0.f ||
-                 (ext->sheer&~(uint32_t)BS_MAT_EXT_SHEER_COVER_MASK) ||
+                 ext->sheer ||
                  ext->fiber_tt || ext->fiber_tint);
+}
+static inline bool pt_has_sheer_cover(const World *w) {
+  for (unsigned j=0;j<w->count;j++) {
+    const Object *o=w->objects+j;
+    if (o->m.finish.w==0.f && o->m.medium.w<=1.f && o->ext &&
+        (o->ext->sheer&(uint32_t)BS_MAT_EXT_SHEER_COVER_MASK)!=0u) return true;
+  }
+  return false;
 }
 typedef struct {
   Storage buffer;

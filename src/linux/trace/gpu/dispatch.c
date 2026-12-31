@@ -218,13 +218,16 @@ static const char *trace(Compute *g,TraceBuffers *b,uint64_t key,Exposure *e,
   PtShaftsPipe *shaft_pipe=NULL;
   if (gpu_shafts) {
     bool s_fa=(key&FogAirExtOn)!=0ull,s_sp=(key&SpheresOn)!=0ull;
+    bool s_me=(key&MatExtOn)!=0ull && pt_has_sheer_cover(w);
     uint64_t skey=(key&(MapsOn|GlassOn|PaneOn|LocalOn|AlphaOn|DispersionOn|PrioOn|Paged|FogAirExtOn|SpheresOn))|
-                  ((key&AlphaOn) ? (key&PaintOn) : 0ull)|AirOn;
+                  ((key&AlphaOn) ? (key&PaintOn) : 0ull)|(s_me ? MatExtOn : 0ull)|AirOn;
     err=pt_shafts_prepare(g,&sc->shafts,e,shafts_in_place,skey,s_fa,wgsl_flags,
                           sizeof wgsl_flags/sizeof wgsl_flags[0],
                           layout->paged ? pages : tables,kernels,sizeof kernels-1u,
                           s_sp ? spheres_wgsl : spheres_stub,
-                          (s_sp ? sizeof spheres_wgsl : sizeof spheres_stub)-1u,&shaft_pipe);
+                          (s_sp ? sizeof spheres_wgsl : sizeof spheres_stub)-1u,
+                          s_me ? mat_ext_wgsl : mat_ext_stub,
+                          (s_me ? sizeof mat_ext_wgsl : sizeof mat_ext_stub)-1u,&shaft_pipe);
     if (err) return err;
   }
   size_t batch_stride=pt_batch_stride(sizeof(Batch),ubo_align);
