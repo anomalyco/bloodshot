@@ -342,20 +342,8 @@
                 // Leave caustic unchanged when only the 8-crossing cap overflows: NEE returned 0
                 // and photons skip transparent_shadows, so the BSDF hit must survive.
                 if (!shadowMat) caustic=caustic || receiver;
-                bool withinCap=true;
-                if (transShadow && last_pdf>0) {
-                    // Only transparent_shadows solids (and ior==1 null media) enter visibility_skipped()'s
-                    // media stack; clear_shadows-only glass and optical_shell do not.
-                    float otherIor=1.f;
-                    for (int k=media.n-1;k>=0;--k) {
-                        int mid=media.id[k];
-                        if (!surf.entering && mid==hitId) continue;
-                        device const Object &mo=objects[mid];
-                        if (has_transparent_shadows(mo) && mo.lamp.w>0.f) { otherIor=mo.medium.w; break; }
-                    }
-                    float shEta=surf.entering ? (otherIor/o.medium.w) : (o.medium.w/otherIor);
-                    if (abs(shEta-1.f)>=1e-4f && ++shadow_hits>8u) withinCap=false;
-                }
+                bool withinCap=!(transShadow && last_pdf>0) ||
+                    shadow_solid_within_cap(objects,media,hitId,hitPrio,o.medium.w,surf.entering,shadow_hits);
                 shadowPass=shadowMat && withinCap;
                 spread*=eta;
                 if (surf.entering) medium_push(media,hitId,hitPrio);

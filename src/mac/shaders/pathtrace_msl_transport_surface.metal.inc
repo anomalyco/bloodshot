@@ -188,14 +188,18 @@
         uchar hitPrio=(has_mat_ext && hitExt) ? uchar(hitExt->dielectric_priority&0xffu) : uchar(0);
         bool solid=has_glass && obj_is_dielectric(o,hitPrio);
         if (solid && o.media.w==0.f && medium_false_boundary(media,int(hit.instance_id),hitPrio,surf.entering)) {
+            // Match visibility_skipped() before mutating `media`: a boundary hidden by a
+            // clear_shadows-only or optical_shell enclosure is still counted on the shadow stack,
+            // and a non-shadow-passable inner material blocks NEE.
+            bool falseTrans=!studio_mis && has_transparent_shadows(o) && o.lamp.w>0.f;
+            bool falsePass=studio_mis ? (o.finish.w==-6) : (falseTrans || o.finish.w==-6 ||
+                (!key_light(cam) && clear_shadows(cam) && o.optic.z==0));
+            if (falseTrans && last_pdf>0.f &&
+                !shadow_solid_within_cap(objects,media,int(hit.instance_id),hitPrio,o.medium.w,surf.entering,shadow_hits))
+                falsePass=false;
             if (surf.entering) medium_push(media,int(hit.instance_id),hitPrio);
             else medium_remove(media,int(hit.instance_id));
             inside=medium_top(media);
-            // Match visibility_skipped(): a false boundary does not increment transHits
-            // (eta == 1), but still blocks NEE unless the inner material is shadow-passable.
-            bool falsePass=studio_mis ? (o.finish.w==-6) : (o.finish.w==-6 ||
-                (has_transparent_shadows(o) && o.lamp.w>0.f) ||
-                (!key_light(cam) && clear_shadows(cam) && o.optic.z==0));
             if (falsePass && last_pdf>0.f) last_dist+=hit.distance;
             else { last_pdf=0.f; last_dist=0.f; shadow_hits=0u; }
             if (thinCrossings<16u) { ++thinCrossings; ++limit; }

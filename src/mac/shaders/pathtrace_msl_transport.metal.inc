@@ -1,3 +1,28 @@
+// Mirror visibility_skipped()'s 8-crossing cap for solid transparent_shadows
+// dielectrics. Only transparent_shadows solids (and ior==1 null media) enter
+// visibility_skipped()'s media stack; clear_shadows-only glass and optical_shell
+// do not. Call before updating `media` for `hitId`.
+static inline bool shadow_solid_within_cap(device const Object *objects, thread const MediumStack &media,
+                                           int hitId, uchar hitPrio, float ior, bool entering,
+                                           thread uint &shadow_hits) {
+    float otherIor=1.f;
+    bool sawTop=false;
+    for (int k=media.n-1;k>=0;--k) {
+        int mid=media.id[k];
+        device const Object &mo=objects[mid];
+        if (!(has_transparent_shadows(mo) && mo.lamp.w>0.f)) continue;
+        if (!sawTop) {
+            sawTop=true;
+            uchar mp=(has_mat_ext || has_hetero_medium) ? media.prio[k] : uchar(0);
+            if (entering ? (hitPrio<mp) : (mid!=hitId)) return true;
+            if (!entering) continue;
+        }
+        otherIor=mo.medium.w;
+        break;
+    }
+    float shEta=entering ? (otherIor/ior) : (ior/otherIor);
+    return abs(shEta-1.f)<1e-4f || ++shadow_hits<=8u;
+}
 #if BS_SURFACE_ONLY
 #define BS_PATH_CONTINUE do { stepAlive=true; } while (false); break
 // Surface-only exposures carry no thermal or cold-vapor state, so inlining
