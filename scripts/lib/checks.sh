@@ -301,8 +301,8 @@ check_lint() {
   local unwired_count empty_catch silent_catch unmarked_copy advice_count advice_cap_total lint_stray
   local advice_summary advice_other advice_failed advice_pat entry rule cap cnt
   local advice_caps=(
-    "bool_param_flag:55"
-    "too_many_params:30"
+    "bool_param_flag:53"
+    "too_many_params:6"
     "forwarding_twin:15"
     "default_boilerplate:5"
     "shared_core_fan_in:4"

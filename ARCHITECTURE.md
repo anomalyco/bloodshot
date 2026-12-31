@@ -541,8 +541,8 @@ Defects are caught at the cheapest layer that can see them:
 2. **Load and type-check** the workspace (`blood load .`, `blood check src/`, and `blood check tools/`).
 3. **Batch docs parity:** every `src/package.blood` batch entry is named in this file.
 4. **DAG:** zero backward edges across batches, tests included.
-5. **Lint:** `blood-lint.json` enforces `{"lexicon": true, "allow": [], "affine": ["bloodshot.Coupled", "bloodshot.Hooked"]}` (0 warnings,
-   0 `advice`; only `unwired_export` up to `unwired_cap` in `scripts/lib/checks.sh` is allowed).
+5. **Lint:** `blood-lint.json` enforces `{"lexicon": true, "allow": [], "affine": ["bloodshot.Coupled", "bloodshot.Hooked"]}` (0 warnings
+   and 0 `advice` beyond `unwired_export` up to `unwired_cap` and the temporary per-rule `advice_caps` ratchet in `scripts/lib/checks.sh`; any other `advice` stays 0).
 6. **Zero Python:** `tools/python_files.blood` rejects any Python file, Python shebang, or inline
    Python in `src/`, `tools/`, `scripts/`, and `.github/workflows/` (0 Python files in the repo).
 7. **Lexicon:** `tools/lexicon.blood --check` enforces banned suffixes, retired `pub` codenames (`banned_codename`),
