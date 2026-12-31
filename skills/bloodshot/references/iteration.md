@@ -59,8 +59,10 @@ marks, missing or repeated names, zero hits, coincident depths, the eye on a
 surface or inside the subject, and unsupported scenes. The scan conservatively
 rejects even unrelated visible glass, transmission, alpha masks, holdouts,
 material extensions, volumes, special surface draws, sphere clouds, painted
-or deforming meshes, shutter motion and lens effects. Camera-hidden instances
-are ignored. Supply valid meshes and matching marks for the current frame.
+or deforming meshes, shutter motion and lens effects. A camera-visible spot
+aperture gives `visible_spot_aperture` anywhere in the scene. Hidden spots,
+`Scene3D.project` fields and camera-hidden instances are ignored.
+Supply valid meshes and matching marks for the current frame.
 Limits per sample: 128 draws, 8,192 triangles and 24,576 vertices counted
 per instance, 1,024 UTF-8 bytes per subject name. The first 256 requested
 frame/subject pairs are checked; `skipped` counts the remainder. Narrow the
