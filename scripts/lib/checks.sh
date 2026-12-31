@@ -295,11 +295,13 @@ check_sizes_and_hygiene() {
 # Enforces the lint ratchet: only `unwired_export` up to the cap is allowed, and stray
 # compiler output (without a summary line) fails the gate rather than passing silently.
 check_lint() {
-  local unwired_cap lint_out lint_rules lint_other lint_advice
+  local unwired_cap lint_rc lint_out lint_rules lint_other lint_advice
   local unwired_count empty_catch silent_catch unmarked_copy advice_count lint_stray
   # Ceiling for public library APIs not yet called by a shipped example film.
   unwired_cap=1132
-  lint_out="$( (cd "$ROOT" && "$BLOOD" lint src/ tools/) 2>&1 | tr -d '\r' || true)"
+  lint_rc=0
+  lint_out="$(cd "$ROOT" && "$BLOOD" lint src/ tools/ 2>&1)" || lint_rc=$?
+  lint_out="$(printf '%s' "$lint_out" | tr -d '\r')"
   lint_rules="$(printf '%s\n' "$lint_out" | sed -nE \
     -e 's/^(warning|advice|error)\[([a-z0-9_]+)\].*/\2/p' \
     -e 's/^[^ ]+: (warning|advice|error) lint\[([a-z0-9_]+)\].*/\2/p')"
@@ -341,6 +343,13 @@ check_lint() {
     echo "bloodshot check: lint has $advice_count advice finding(s); expected 0" >&2
     return 1
   fi
+  # blood lint exits 1 on warnings (including allowed unwired_export); reject any
+  # other non-zero status (such as 2 on config/I/O errors or a signal) and silent exit 1.
+  if (( lint_rc != 0 && (lint_rc != 1 || unwired_count == 0) )); then
+    printf '%s\n' "$lint_out" | tail -20 >&2
+    echo "bloodshot check: blood lint exited $lint_rc" >&2
+    return 1
+  fi
 }
 
 # Strict zero-Python gate. Runs as a lone file, so CI needs only the compiler.
@@ -352,6 +361,12 @@ check_python() {
 # Runs as a lone file, so CI needs only the compiler.
 check_lexicon() {
   (cd "$ROOT" && "$BLOOD" run tools/lexicon.blood -- --check)
+}
+
+# Pure-Blood Markdown relative-link and anchor gate.
+# Runs as a lone file, so CI needs only the compiler.
+check_md_links() {
+  (cd "$ROOT" && "$BLOOD" run tools/md_links.blood)
 }
 
 # Stages each proper batch prefix of src/package.blood in a scratch checkout (the package's
