@@ -31,6 +31,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
     float3 weight=1, diffuse_part=0, last_gloss=0, fireMirror=0;
     float width=0, spread=pitch, minAlpha=0;
     float last_pdf=0, last_dist=0;
+    uint shadow_hits=0u;
     float3 last_lt_pos=0, last_lt_n=0;
     PanelRay launch={float3(0),float3(0),0};
     // Visibility follows the optical path, not the number of intersections.
@@ -80,6 +81,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             minAlpha=0;
             last_pdf=0;
             last_dist=0;
+            shadow_hits=0u;
             launch={float3(0),float3(0),0};
             mask=7u;
             media=init_null_media(objects,bank,r.origin,mask,time);
@@ -264,7 +266,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 }
                 curT=s1;
             }
-            if (action==1) { BS_PATH_CONTINUE; }
+            if (action==1) { shadow_hits=0u; BS_PATH_CONTINUE; }
             if (action==2) break;
         }
 #endif
@@ -306,7 +308,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                     reuse,preW,preWeight,r,mask,weight,diffuse_part,result,eye,eyeRay,fogOp,
                     width,spread,minAlpha,last_gloss,last_pdf,last_dist,fireMirror,last_lt_pos,last_lt_n,
                     guideChain,fogPath,receiver,caustic,heteroScatters,limit,lg);
-                if (action==1) { BS_PATH_CONTINUE; }
+                if (action==1) { shadow_hits=0u; BS_PATH_CONTINUE; }
                 if (action==2) break;
             } else
 #endif
@@ -355,7 +357,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 float3 d=phase_direction(r.direction,medium.detail.z,bs.xy);
                 r=ray(r.origin+length*r.direction,d,0.f,INFINITY);
                 last_gloss=0;
-                last_pdf=0; last_dist=0;
+                last_pdf=0; last_dist=0; shadow_hits=0u;
                 guideChain=false; fogPath=false;
                 receiver=false; caustic=false;
                 BS_PATH_CONTINUE;

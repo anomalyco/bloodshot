@@ -100,14 +100,18 @@
                 float3 out=r.direction;
                 if (transmit) {
                     weight*=(t_slab/tt)*sum;
-                    bool clearShadow=!studio_mis && has_glass && o.lamp.w>0.f &&
-                        (has_transparent_shadows(o) ||
-                         (!key_light(cam) && clear_shadows(cam) && o.optic.z==0));
-                    if (clearShadow && last_pdf>0) last_dist+=hit.distance;
+                    bool transShadow=!studio_mis && has_glass && o.lamp.w>0.f && has_transparent_shadows(o);
+                    bool clearShadow=transShadow ||
+                        (!studio_mis && has_glass && o.lamp.w>0.f && !key_light(cam) && clear_shadows(cam) && o.optic.z==0);
+                    // visibility_skipped() returns 0 on the 9th transparent_shadows crossing;
+                    // leave caustic unchanged on overflow so clear_shadows/photons do not drop the BSDF hit.
+                    bool withinCap=!transShadow || (last_pdf>0 && ++shadow_hits<=8u);
+                    if (clearShadow && withinCap && last_pdf>0) last_dist+=hit.distance;
                     else {
                         if (!clearShadow) caustic=caustic || receiver;
                         last_pdf=0;
                         last_dist=0;
+                        shadow_hits=0u;
                     }
                     if (thinCrossings<16u) { ++thinCrossings; ++limit; }
                 } else {
@@ -120,7 +124,7 @@
                     eyeChain=false;
                     guideChain=false;
                     last_gloss=float3(1.f);
-                    last_pdf=0; last_dist=0;
+                    last_pdf=0; last_dist=0; shadow_hits=0u;
                 }
                 r=ray(ray_origin_err(pos,transmit ? -surf.geometric : surf.geometric,surf.err),out,0.f,INFINITY);
                 BS_PATH_CONTINUE;
@@ -308,7 +312,7 @@
                             r=branch.tail;
                             width+=spread*branch.distance;
                             mask=reflection_mask;
-                            last_pdf=0; last_dist=0;
+                            last_pdf=0; last_dist=0; shadow_hits=0u;
                             ++depth;
                             reflectedPane=true;
                             if (guideChain && !spatial_filter(cam) && !temporal_filter(cam)) guideSkip=true;
@@ -330,11 +334,22 @@
             if (transmitted) {
                 if (split) weight*=select(float3(0),float3(3),uint3(0,1,2)==band);
                 // Match visibility_skipped(): NEE already crosses optical shells,
-                // transparent_shadows dielectrics, and (outside solar()) clear_shadows glass.
-                shadowPass=!studio_mis && (o.finish.w==-6 ||
-                    (has_transparent_shadows(o) && o.lamp.w>0.f) ||
-                    (!key_light(cam) && clear_shadows(cam) && o.optic.z==0));
-                if (!shadowPass) caustic=caustic || receiver;
+                // transparent_shadows dielectrics (capped at 8 non-index-matched crossings),
+                // and (outside solar()) clear_shadows glass.
+                bool transShadow=!studio_mis && has_transparent_shadows(o) && o.lamp.w>0.f;
+                bool shadowMat=transShadow || (!studio_mis && (o.finish.w==-6 ||
+                    (!key_light(cam) && clear_shadows(cam) && o.optic.z==0)));
+                // Leave caustic unchanged when only the 8-crossing cap overflows: NEE returned 0
+                // and photons skip transparent_shadows, so the BSDF hit must survive.
+                if (!shadowMat) caustic=caustic || receiver;
+                bool withinCap=true;
+                if (transShadow && last_pdf>0) {
+                    float shEta=((has_dispersion && lambda>0) || (has_mat_ext && (hitEb & kExtIor)))
+                        ? medium_eta(objects,media,inside,hitId,hitPrio,o.medium.w,surf.entering,false,0.f)
+                        : eta;
+                    if (abs(shEta-1.f)>=1e-4f && ++shadow_hits>8u) withinCap=false;
+                }
+                shadowPass=shadowMat && withinCap;
                 spread*=eta;
                 if (surf.entering) medium_push(media,hitId,hitPrio);
                 else medium_remove(media,hitId);
@@ -363,7 +378,7 @@
             if (transmitted && last_pdf>0 && (shadowPass || (studio_mis && o.finish.w==-6))) {
                 last_dist+=hit.distance;
             } else {
-                last_pdf=0; last_dist=0;
+                last_pdf=0; last_dist=0; shadow_hits=0u;
             }
             BS_PATH_CONTINUE;
         }

@@ -191,7 +191,13 @@
             if (surf.entering) medium_push(media,int(hit.instance_id),hitPrio);
             else medium_remove(media,int(hit.instance_id));
             inside=medium_top(media);
-            if (last_pdf>0.f) last_dist+=hit.distance;
+            // Match visibility_skipped(): a false boundary does not increment transHits
+            // (eta == 1), but still blocks NEE unless the inner material is shadow-passable.
+            bool falsePass=studio_mis ? (o.finish.w==-6) : (o.finish.w==-6 ||
+                (has_transparent_shadows(o) && o.lamp.w>0.f) ||
+                (!key_light(cam) && clear_shadows(cam) && o.optic.z==0));
+            if (falsePass && last_pdf>0.f) last_dist+=hit.distance;
+            else { last_pdf=0.f; last_dist=0.f; shadow_hits=0u; }
             if (thinCrossings<16u) { ++thinCrossings; ++limit; }
             r=ray(ray_origin_err(pos,-surf.geometric,surf.err),r.direction,0.f,INFINITY);
             BS_PATH_CONTINUE;
