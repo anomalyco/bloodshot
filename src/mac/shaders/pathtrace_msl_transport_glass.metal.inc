@@ -344,9 +344,16 @@
                 if (!shadowMat) caustic=caustic || receiver;
                 bool withinCap=true;
                 if (transShadow && last_pdf>0) {
-                    float shEta=((has_dispersion && lambda>0) || (has_mat_ext && (hitEb & kExtIor)))
-                        ? medium_eta(objects,media,inside,hitId,hitPrio,o.medium.w,surf.entering,false,0.f)
-                        : eta;
+                    // Only transparent_shadows solids (and ior==1 null media) enter visibility_skipped()'s
+                    // media stack; clear_shadows-only glass and optical_shell do not.
+                    float otherIor=1.f;
+                    for (int k=media.n-1;k>=0;--k) {
+                        int mid=media.id[k];
+                        if (!surf.entering && mid==hitId) continue;
+                        device const Object &mo=objects[mid];
+                        if (has_transparent_shadows(mo) && mo.lamp.w>0.f) { otherIor=mo.medium.w; break; }
+                    }
+                    float shEta=surf.entering ? (otherIor/o.medium.w) : (o.medium.w/otherIor);
                     if (abs(shEta-1.f)>=1e-4f && ++shadow_hits>8u) withinCap=false;
                 }
                 shadowPass=shadowMat && withinCap;
