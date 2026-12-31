@@ -322,6 +322,30 @@ float direct_gradient(Pinhole scene,device const Object *objects,
     }
     return y*cam.quality.w;
 }
+// Primary Air3D depth through Scene3D.pane (keeps anchor/normal/DI on the pane;
+// 64 faces match pass_panes' 32-slab cap). Follows dominant reflection; stops when opaque.
+float pane_air_depth(Pinhole scene,device const Object *objects,device const MapBank &bank,
+                     float3 ro,float3 rd,float cosFwd,uint inst,float t,float pitch) {
+    float walked=0.f, thru=1.f;
+    uint mask=1u;
+    [[unroll(1)]] for (uint i=0;i<64u && objects[inst].finish.w==-4.f;++i) {
+        device const Object &po=objects[inst];
+        float ci=-dot(rd,po.z.xyz), tMin=past_pane(t);
+        if (ci>0.f) {
+            PanePower pp=plate_response(po,saturate(ci));
+            float clean=po.lamp.x>0.f ? pane_clean(po,bank,ro+rd*t,saturate(ci),(walked+t)*pitch) : 1.f;
+            float T=peak(pp.tau)*clean, R=peak(pp.rho)*clean;
+            if (R>T && R>max(0.f,1.f-T-R)) {
+                ro=ray_origin(ro+rd*t,po.z.xyz); rd=reflect(rd,po.z.xyz);
+                walked+=t; thru*=R; mask=7u; tMin=0.f;
+            } else if ((thru*=T)<0.01f) break;
+        }
+        auto h=guide_hit(scene,objects,ro,rd,true,mask,tMin);
+        if (h.type==intersection_type::none) return 60000.f;
+        inst=h.instance_id; t=h.distance;
+    }
+    return clamp((walked+t)*cosFwd,0.f,65000.f);
+}
 // Independent per-pixel streams. The floor on the target preserves support
 // across grazing horizons. W=sum(target)/(candidateCount*selectedTarget).
 kernel void seed_di(PinholeTree tree [[buffer(0)]],device const Vertex *vertices [[buffer(1)]],
@@ -349,14 +373,6 @@ kernel void seed_di(PinholeTree tree [[buffer(0)]],device const Vertex *vertices
     bool revisit=cam.temporal.y>0 && cam.temporal.w>=0 && all(pixel==gradient_pixel(cell,frame-1u,uint2(size)));
     Pinhole scene={tree,objects,{vertices,indices,&bank,seed}};
     auto hit=guide_hit(scene,objects,lens.eye,d,cam.temporal.y>0,1u);
-    if (has_panes && has_volumetrics && cam.temporal.y>0 && cam.air.x+cam.air.y>0.f) {
-        // pass_panes traverses Scene3D.pane inline at surfDepth == 0, leaving primary
-        // Air3D to scatter_air/composite_air via center.w (trace_paths skips writing
-        // geometry when temporal). Step past panes so the guide hits the surface behind.
-        [[unroll(1)]] for (uint i=0;i<32u && hit.type!=intersection_type::none &&
-                           objects[hit.instance_id].finish.w==-4.f;++i)
-            hit=guide_hit(scene,objects,lens.eye,d,true,1u,past_pane(hit.distance));
-    }
     if (hit.type==intersection_type::none) {
         if (cam.temporal.y>0) {
             endpoint.write(float4(0),pixel);
@@ -404,7 +420,10 @@ kernel void seed_di(PinholeTree tree [[buffer(0)]],device const Vertex *vertices
         endpoint.write(float4(path.point,path.distance),pixel);
         signature.write(uint4(path.tag,path.object,0,0),pixel);
         hitDistance.write(float4(path.length),pixel);
-        center.write(half4(float4(surf.frame.n,hit.distance*dot(d,lens.fwd))),pixel);
+        float cosFwd=dot(d,lens.fwd), z=hit.distance*cosFwd;
+        if (has_panes && has_volumetrics && o.finish.w==-4.f && cam.air.x+cam.air.y>0.f)
+            z=pane_air_depth(scene,objects,bank,lens.eye,d,cosFwd,hit.instance_id,hit.distance,2*lens.slope/size.y);
+        center.write(half4(float4(surf.frame.n,z)),pixel);
     }
     if (o.medium.w>1 || o.finish.w>0 || (has_holdout && is_holdout(o))) {
         if (predict) reference.write(float4(0),cell);
