@@ -13,7 +13,7 @@
 // IEC 61966-2-1 sRGB transfer parameters.
 // `BS_SRGB_LIN_KNEE` / `BS_SRGB_SIG_KNEE` are the rounded IEC display cutoffs
 // used across C, Metal, and WGSL (branch gap ~2.85e-8). `BS_SRGB_EXACT_LIN_KNEE`
-// is the exact C0 branch intersection (used by `bloodshot.color.Transfer.Srgb` for
+// is the exact C0 branch intersection (used by `color.Transfer.Srgb` for
 // strictly invertible `f64` round-trips).
 #define BS_SRGB_LIN_KNEE 0.0031308
 #define BS_SRGB_SIG_KNEE 0.04045
