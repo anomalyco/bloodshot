@@ -192,10 +192,13 @@ fn sphereSurface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool)->Surf
     let front=dot(outN,view)>=0.;
     let n=select(-outN,outN,front);
     let tint=sphereTint(h.index);
+    if(hasMatExt) {meSurfReset(h.id,m);}
+    let hasExtUv=hasMatExt && meHasUv();
+    let hasWeather=hasMatExt && meHasWeather();
     let anyMap=hasMaps && (m.maps.x>0. || m.maps.y>0. || m.maps.z>0. ||
                            m.pbr.x>0. || m.pbr.y>0. || m.pbr.z>0. ||
                            m.scatter.w>0. || m.aux_maps.x>0. || m.aux_maps.y>0.);
-    if(!hasRot && !anyMap) {
+    if(!hasRot && !anyMap && !hasExtUv && !hasWeather) {
         let f=basis(n);
         return Surface(pos,f,f,n,saturate(m.base.xyz*tint),m.emit.xyz*tint,
                        saturate(m.base.w),saturate(m.optic.y),0.,m.emit.w,front,
@@ -240,14 +243,13 @@ fn sphereSurface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool)->Surf
     var f=mat3x3f(tw,b,n);
     var coatFrame=f;
 
-    var base=m.base.xyz*tint;
-    var rough=m.base.w;
-    var coatRough=m.optic.y;
-    var metallic=m.emit.w;
-    var emission=m.emit.xyz*tint;
-    var ao=1.;
-    var tissue=vec2f(1.,0.);
-    if(hasMaps && anyMap) {
+    var s=Surface(pos,f,coatFrame,n,m.base.xyz*tint,m.emit.xyz*tint,
+                  m.base.w,m.optic.y,0.,m.emit.w,front,
+                  saturate(m.x.w),1.,width,n,vec2f(1.,0.),vec2f(0.),0.);
+    var eff=vec4f(m.detail.y,m.surface.w,0.,0.);
+    var effAo=saturate(m.spec_tint.w);
+    var delta=vec3f(0.);
+    if(hasMaps && (anyMap || hasExtUv)) {
         var u=0.;
         if(r2>1.e-12) {
             let phi=atan2(-pl.z,pl.x);
@@ -277,59 +279,80 @@ fn sphereSurface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool)->Surf
             vec2f(clamp(sc*dot(dpx,dt)*duScale,-1.e4,1.e4),clamp(-sc*dot(dpx,db)*dvScale,-1.e4,1.e4)),
             vec2f(clamp(sc*dot(dpy,dt)*duScale,-1.e4,1.e4),clamp(-sc*dot(dpy,db)*dvScale,-1.e4,1.e4)),
         );
-        if(m.maps.x>0.) {base*=textureMap(m.maps.x,true,uv);}
+        if(hasExtUv) {
+            var nl=pl;
+            if(stretched) {
+                let nCloud=vec3f(dot(ux,outN),dot(uy,outN),dot(uz,outN));
+                nl=select(nCloud,spQuatRot(vec4f(-q.xyz,q.w),nCloud),hasRot);
+            }
+            let dp=pos-m.offset.xyz;
+            let local=vec3f(dot(m.nx.xyz,dp),dot(m.ny.xyz,dp),dot(m.nz.xyz,dp));
+            meSphereSurf(&s,uv,local,nl,width*invScale,sc,&eff,&effAo);
+        }
+        if(anyMap) {
+        if(m.maps.x>0.) {s.base*=textureMap(m.maps.x,true,uv);}
         if(m.maps.z>0.) {
             let fm=textureMap(m.maps.z,false,uv);
-            rough*=fm.x;tissue=fm.yz;
+            s.rough*=fm.x;s.tissue=fm.yz;if(hasMatExt) {meWeftMul(fm.x);}
         }
         var ormAo=0.;
         if(m.pbr.x>0.) {
             let orm=textureMap(m.pbr.x,false,uv);
-            ormAo=orm.x;rough*=orm.y;metallic*=orm.z;
+            ormAo=orm.x;s.rough*=orm.y;s.metal*=orm.z;if(hasMatExt) {meWeftMul(orm.y);}
         }
-        if(m.pbr.y>0.) {emission*=textureMap(m.pbr.y,true,uv);}
-        if(m.pbr.z>0.) {metallic*=textureMap(m.pbr.z,false,uv).x;}
-        if(m.aux_maps.x>0.) {coatRough*=textureMap(m.aux_maps.x,false,uv).x;}
+        if(m.pbr.y>0.) {s.emission*=textureMap(m.pbr.y,true,uv);}
+        if(m.pbr.z>0.) {s.metal*=textureMap(m.pbr.z,false,uv).x;}
+        if(m.aux_maps.x>0.) {s.coatRough*=textureMap(m.aux_maps.x,false,uv).x;}
         if(m.aux_maps.y>0.) {
             var aoTex=ormAo;
             if(m.aux_maps.y!=m.pbr.x) {aoTex=textureMap(m.aux_maps.y,false,uv).x;}
-            ao=mix(1.,saturate(aoTex),saturate(m.spec_tint.w));
+            s.ao=mix(1.,saturate(aoTex),effAo);
         }
         let flipY=select(1.,-1.,(bitcast<u32>(m.pbr.w)&0x80000000u)!=0u);
-        var delta=vec3f(0.);
         if(m.maps.y>0.) {
             var nm=textureMap(m.maps.y,false,uv)*2.-1.;
             let nlen=length(nm);
             nm.y*=flipY;
-            delta=(f[0]*nm.x+f[1]*nm.y)*(m.detail.y/max(.1,nm.z));
+            delta=(f[0]*nm.x+f[1]*nm.y)*(eff.x/max(.1,nm.z));
             if(nlen>.05 && nlen<.999) {
-                let k=min(m.detail.y,1.5);
+                let k=min(eff.x,1.5);
                 let vr=((1.-nlen)/nlen)*k*k;
-                rough=sqrt(saturate(rough*rough+vr));
-                if(!(m.scatter.w>0.)) {coatRough=sqrt(saturate(coatRough*coatRough+vr));}
+                s.rough=sqrt(saturate(s.rough*s.rough+vr));
+                if(hasMatExt) {meWeftWiden(vr,false);}
+                if(!(m.scatter.w>0.)) {s.coatRough=sqrt(saturate(s.coatRough*s.coatRough+vr));}
             }
         }
         if(m.scatter.w>0.) {
             var cn=textureMap(m.scatter.w,false,uv)*2.-1.;
             let cnlen=length(cn);
             cn.y*=flipY;
-            var cd=(f[0]*cn.x+f[1]*cn.y)*(m.surface.w/max(.1,cn.z));
+            var cd=(f[0]*cn.x+f[1]*cn.y)*(eff.y/max(.1,cn.z));
             if(cnlen>.05 && cnlen<.999) {
-                let ck=min(m.surface.w,1.5);
-                coatRough=sqrt(saturate(coatRough*coatRough+((1.-cnlen)/cnlen)*ck*ck));
+                let ck=min(eff.y,1.5);
+                s.coatRough=sqrt(saturate(s.coatRough*s.coatRough+((1.-cnlen)/cnlen)*ck*ck));
             }
             let cs=dot(cd,view);
             if(cs<0.) {cd*=min(1.,.8*dot(n,view)/(-cs));}
             coatFrame=spReframe(f,unit(n+cd));
         }
+        }
+        if(hasExtUv) {meSurfSss(&s);}
+    }
+    if(hasWeather) {
+        let weavePre=s.rough;
+        meApplyWeather(pos,n,width,&s,&delta);
+        meWeftAdd(s.rough-weavePre);
+    }
+    if(anyMap || hasWeather) {
         let slope=dot(delta,view);
         if(slope<0.) {delta*=min(1.,.8*dot(n,view)/(-slope));}
         if(dot(delta,delta)>0.) {f=spReframe(f,unit(n+delta));}
         if(!(m.scatter.w>0.)) {coatFrame=f;}
+        s.axes=f;s.coatAxes=coatFrame;
     }
-    return Surface(pos,f,coatFrame,n,saturate(base),emission,
-                   saturate(rough),saturate(coatRough),0.,saturate(metallic),front,
-                   saturate(m.x.w),ao,width,n,tissue,vec2f(0.),0.);
+    s.base=saturate(s.base);s.rough=saturate(s.rough);
+    s.coatRough=saturate(s.coatRough);s.metal=saturate(s.metal);
+    return s;
 }
 
 fn sphereSkinHit(h:Hit,start:vec3f,axis:vec3f,time:f32,width:f32,side:f32)->SkinPoint {
@@ -337,9 +360,12 @@ fn sphereSkinHit(h:Hit,start:vec3f,axis:vec3f,time:f32,width:f32,side:f32)->Skin
     let n=sphereOutNormal(h.index,time,axis,&hp);
     if(dot(n,axis)*side<.66) {return SkinPoint();}
     let m=objects[h.id];
-    if(hasMaps && m.emit.w>0. && (m.pbr.x!=0. || m.pbr.z!=0.)) {
-        let metal=sphereSurface(h,Ray(start,-axis),time,width,basis(-axis),false).metal;
-        if(metal>=1.) {return SkinPoint();}
+    let hasMetal=hasMaps && m.emit.w>0. && (m.pbr.x!=0. || m.pbr.z!=0.);
+    let hasSss=hasMatExt && m.finish.w==0. && meHasSssMask(h.id);
+    if(hasMetal || hasSss) {
+        let ss=sphereSurface(h,Ray(start,-axis),time,width,basis(-axis),false);
+        if(hasSss && ss.tissue.x<.5) {return SkinPoint();}
+        if(hasMetal && ss.metal>=1.) {return SkinPoint();}
     }
     return SkinPoint(hp,n,n,true);
 }

@@ -30,6 +30,38 @@ bs_resolve_blood_store_path() {
   fi
 }
 
+# LLVM's native x86 feature query checks CPUID and OSXSAVE/XCR0 for usable
+# AVX state. Ask the installed Clang on each invocation, before running any
+# Blood-built helper. No SDK, link step or setup-time machine cache needed.
+bs_windows_has_v3() {
+  local macros feature
+  macros="$("${CC:-clang}" --no-default-config --target=x86_64-pc-windows-msvc \
+    -march=native -dM -E -x c - </dev/null 2>/dev/null)" || return 1
+  macros=$'\n'"${macros//$'\r'/}"$'\n'
+  for feature in __GCC_HAVE_SYNC_COMPARE_AND_SWAP_16 __LAHF_SAHF__ __POPCNT__ \
+      __SSE3__ __SSSE3__ __SSE4_1__ __SSE4_2__ __XSAVE__ __AVX__ __AVX2__ \
+      __BMI__ __BMI2__ __F16C__ __FMA__ __LZCNT__ __MOVBE__; do
+    [[ "$macros" == *$'\n#define '"$feature 1"$'\n'* ]] || return 1
+  done
+}
+
+# The compiler keys its objects by CPU, but wrappers also reuse complete
+# executables. An unmarked Windows binary may predate automatic fallback.
+bs_cpu_matches() {
+  [[ ${WINDOWS:-0} != 1 ]] || [[ -f "$1.cpu" && "$(<"$1.cpu")" == "${BLOOD_CPU:-x86-64-v3}" ]]
+}
+
+bs_publish_binary() {
+  if [[ ${WINDOWS:-0} == 1 ]]; then
+    printf '%s\n' "${BLOOD_CPU:-x86-64-v3}" > "$1.cpu" || return 1
+    rm -f "$2.cpu" || return 1
+    mv -f "$1" "$2" || return 1
+    mv -f "$1.cpu" "$2.cpu"
+  else
+    mv -f "$1" "$2"
+  fi
+}
+
 bs_resolve_blood() {
   local root="${1:-${ROOT:-}}"
   local native_root="${BLOODSHOT_NATIVE_ROOT:-$root}"
@@ -39,6 +71,10 @@ bs_resolve_blood() {
     case "${OSTYPE:-$(uname -s 2>/dev/null || echo unknown)}" in
       msys*|cygwin*|win32|MINGW*|MSYS*|CYGWIN*) is_win=1; bin_suffix=".exe" ;;
     esac
+  fi
+
+  if [[ $is_win == 1 && -z "${BLOOD_CPU:-}" ]] && ! bs_windows_has_v3; then
+    export BLOOD_CPU=generic
   fi
 
   local found=""

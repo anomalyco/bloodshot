@@ -8,6 +8,13 @@ static inline bool pt_has_fog_air_ext(const World *w) {
   return w->fog3.x>0.f || w->fog3.y>0.f || w->fog3.z>0.f ||
          w->air0.y>0.f || w->air0.z>0.f || w->air1.x>0.f || w->air1.y>0.f;
 }
+static inline bool pt_mat_ext_full(const BsMatExt *ext) {
+  return ext && (ext->present_bits ||
+                 (ext->weather_flags&~(uint32_t)BS_WEATHER_TRIPLANAR) ||
+                 ext->weave_warp || ext->weft_finish || ext->weft_anisotropy!=0.f ||
+                 (ext->sheer&~(uint32_t)BS_MAT_EXT_SHEER_COVER_MASK) ||
+                 ext->fiber_tt || ext->fiber_tint);
+}
 typedef struct {
   Storage buffer;
   WGPUTexture texture;
@@ -33,7 +40,7 @@ typedef struct TraceBuffers {
 // Exact counts include the cached prefix and each posed mesh instance.
 // Keep the sizes on the host; no bounds decision depends on the driver.
 typedef struct {
-  size_t nodes,words,vertices,sky,texels,light_tree_words,medium_words,vol_words,sphere_nodes,sphere_words;
+  size_t nodes,words,vertices,sky,texels,light_tree_words,medium_words,vol_words,sphere_nodes,sphere_words,me_words;
   unsigned rows;
   bool paged,mat_ext,fog_air_ext;
 } Layout;

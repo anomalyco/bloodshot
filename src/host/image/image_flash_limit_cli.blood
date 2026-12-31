@@ -48,6 +48,8 @@ priv struct FlashLimitReport {
 /// Output PNG channel layout preserved from each input frame's `IHDR` color type.
 @derive(Copy, Eq)
 priv enum FlashLimitPngLayout {
+    Gray
+    GrayAlpha
     Rgb
     Rgba
 }
@@ -145,58 +147,192 @@ priv fn unfilter_png_row(
     false
 }
 
+@inline
+priv fn cli_1122_read_be16(bytes: [u8], off: u64) -> u16 {
+    (bytes[off].to_u16() << 8) | bytes[off + 1u64].to_u16()
+}
+
+/// Validates every chunk CRC32 of a 16-bit PNG (color types 0, 2, 4, 6; non-interlaced or Adam7),
+/// collects `IDAT` payloads, and extracts any `tRNS` key color before the first `IDAT`.
+priv fn cli_1122_collect_png16_chunks(
+    bytes: [u8], dims: (u32, u32, u8, u8), mut idat: Vec<u8>,
+) -> (bool, Option<(u16, u16, u16)>) {
+    let (ew, eh, ecolor, einter) = dims
+    let n = bytes.len()
+    if n < PNG_MIN_BYTES { return (false, .None) }
+    let pos: u64 = 8u64; let first = true; let saw_idat = false
+    let trns: Option<(u16, u16, u16)> = .None
+    while pos < n {
+        if n - pos < 12u64 { return (false, .None) }
+        let clen = read_png_be32(bytes, pos).to_u64()
+        if clen > n - pos - 12u64 { return (false, .None) }
+        let tag_at = pos + 4u64; let data_at = pos + 8u64; let crc_at = data_at + clen
+        if std.hash.crc32(bytes[tag_at..crc_at]) != read_png_be32(bytes, crc_at) { return (false, .None) }
+        if first {
+            if !chunk_tag_is(bytes, tag_at, 'I', 'H', 'D', 'R') || clen != 13u64 { return (false, .None) }
+            if read_png_be32(bytes, data_at) != ew || read_png_be32(bytes, data_at + 4u64) != eh
+                || bytes[data_at + 8u64] != 16u8 || bytes[data_at + 9u64] != ecolor
+                || bytes[data_at + 10u64] != 0u8 || bytes[data_at + 11u64] != 0u8
+                || bytes[data_at + 12u64] != einter { return (false, .None) }
+            first = false
+        } else if chunk_tag_is(bytes, tag_at, 't', 'R', 'N', 'S') {
+            if saw_idat { return (false, .None) }
+            if ecolor == 2u8 {
+                if clen != 6u64 { return (false, .None) }
+                trns = .Some((cli_1122_read_be16(bytes, data_at), cli_1122_read_be16(bytes, data_at + 2u64), cli_1122_read_be16(bytes, data_at + 4u64)))
+            } else if ecolor == 0u8 {
+                if clen != 2u64 { return (false, .None) }
+                let g = cli_1122_read_be16(bytes, data_at)
+                trns = .Some((g, g, g))
+            }
+        } else if chunk_tag_is(bytes, tag_at, 'I', 'D', 'A', 'T') {
+            saw_idat = true
+            if clen > 0u64 { idat.push_bytes(bytes[data_at..crc_at]) }
+        } else if chunk_tag_is(bytes, tag_at, 'I', 'E', 'N', 'D') {
+            return (clen == 0u64 && saw_idat && crc_at + 4u64 == n, trns)
+        }
+        pos = crc_at + 4u64
+    }
+    (false, .None)
+}
+
+@inline
+priv fn cli_1122_unpack_png16_pixel(
+    cur: [u8], base: u64, color: u8, trns: Option<(u16, u16, u16)>,
+) -> (u16, u16, u16, u16) {
+    if color == 0u8 {
+        let g = cli_1122_read_be16(cur, base)
+        let a = if trns == .Some((g, g, g)) { 0u16 } else { 65535u16 }
+        return (g, g, g, a)
+    }
+    if color == 4u8 {
+        let g = cli_1122_read_be16(cur, base)
+        return (g, g, g, cli_1122_read_be16(cur, base + 2u64))
+    }
+    let r = cli_1122_read_be16(cur, base)
+    let g = cli_1122_read_be16(cur, base + 2u64)
+    let b = cli_1122_read_be16(cur, base + 4u64)
+    if color == 2u8 {
+        let a = if trns == .Some((r, g, b)) { 0u16 } else { 65535u16 }
+        return (r, g, b, a)
+    }
+    (r, g, b, cli_1122_read_be16(cur, base + 6u64))
+}
+
+@inline
+priv fn cli_1122_png_pass_spec(interlace: u8, p: u64) -> (u64, u64, u64, u64) {
+    if interlace == 0u8 { return (0u64, 0u64, 1u64, 1u64) }
+    let x0s: [u64; 7] = [0u64, 4u64, 0u64, 2u64, 0u64, 1u64, 0u64]
+    let y0s: [u64; 7] = [0u64, 0u64, 4u64, 0u64, 2u64, 0u64, 1u64]
+    let dxs: [u64; 7] = [8u64, 8u64, 4u64, 4u64, 2u64, 2u64, 1u64]
+    let dys: [u64; 7] = [8u64, 8u64, 8u64, 4u64, 4u64, 2u64, 2u64]
+    (x0s[p], y0s[p], dxs[p], dys[p])
+}
+
 priv fn FlashLimitFrame.decode_png16(
-    bytes: [u8], dims: (u32, u32, u8), path: str,
-) -> Vec<u16> fails { Error } {
-    let (w, h, color) = dims
-    let wu = w.to_u64()
-    let hu = h.to_u64()
+    bytes: [u8], dims: (u32, u32, u8, u8), path: str,
+) -> (Vec<u16>, bool) fails { Error } {
+    let (w, h, color, interlace) = dims
+    let wu = w.to_u64(); let hu = h.to_u64()
     if wu == 0u64 || hu == 0u64 {
-        fail err(ErrorKind.Cli, "image flash-limit: empty frame '$path'")
+        fail err(ErrorKind.Cli, "image: empty frame '$path'")
     }
     let idat: Vec<u8> = []
-    if !validate_png_chunks(bytes, w, h, false, true, mut idat, true) {
-        fail err(ErrorKind.Io, "image flash-limit: invalid 16-bit PNG '$path'")
-    }
-    let channels: u64 = if color == 6u8 { 4u64 } else { 3u64 }
+    let (ok, trns) = cli_1122_collect_png16_chunks(bytes, dims, mut idat)
+    if !ok { fail err(ErrorKind.Io, "image: invalid 16-bit PNG '$path'") }
+    let channels: u64 = if color == 0u8 { 1u64 } else if color == 4u8 { 2u64 } else if color == 2u8 { 3u64 } else { 4u64 }
     let bpp = channels * 2u64
     if wu > ((std.u64.MAX - 16u64) / 9u64) / hu {
-        fail err(ErrorKind.Io, "image flash-limit: 16-bit PNG dimensions overflow '$path'")
+        fail err(ErrorKind.Io, "image: 16-bit PNG dimensions overflow '$path'")
     }
-    let row_bytes = wu * bpp
-    let stride = row_bytes + 1u64
-    let expected = hu * stride
+    let passes: u64 = if interlace == 1u8 { 7u64 } else { 1u64 }
+    let expected: u64 = 0u64
+    for p in 0..passes {
+        let (x0, y0, dx, dy) = cli_1122_png_pass_spec(interlace, p)
+        if wu <= x0 || hu <= y0 { continue }
+        let pw = (wu - x0 + dx - 1u64) / dx; let ph = (hu - y0 + dy - 1u64) / dy
+        expected += ph * (pw * bpp + 1u64)
+    }
     let raw = try {
         std.compress.deflate.inflate_zlib(
             idat.view_of(),
             std.compress.deflate.Options { max_out: expected + 16u64 },
         )?
     } catch {
-        _deflate_err => fail err(ErrorKind.Io, "image flash-limit: failed to inflate 16-bit PNG '$path'")
+        _deflate_err => fail err(ErrorKind.Io, "image: failed to inflate 16-bit PNG '$path'")
     }
     if raw.len() != expected {
-        fail err(ErrorKind.Io, "image flash-limit: 16-bit PNG '$path' decoded to ${raw.len()} bytes, expected $expected")
+        fail err(ErrorKind.Io, "image: 16-bit PNG '$path' decoded to ${raw.len()} bytes, expected $expected")
     }
-    let prev: Vec<u8> = Vec.filled(row_bytes, 0u8)
-    let cur: Vec<u8> = Vec.filled(row_bytes, 0u8)
-    let out: Vec<u16> = Vec.with_capacity(wu * hu * 4u64)
-    for y in 0..hu {
-        let off = y * stride
-        let row_src = raw.view_of()[(off + 1u64)..(off + stride)]
-        if !unfilter_png_row(raw[off], row_src, prev.view_of(), bpp, mut cur) {
-            fail err(ErrorKind.Io, "image flash-limit: unsupported PNG filter ${raw[off]} in '$path'")
-        }
-        for x in 0..wu {
-            let base = x * bpp
-            for ch in 0..channels {
-                let s = base + ch * 2u64
-                out.push((cur[s].to_u16() << 8) | cur[s + 1u64].to_u16())
+    let out: Vec<u16> = Vec.filled(wu * hu * 4u64, 0u16)
+    let pos: u64 = 0u64
+    for p in 0..passes {
+        let (x0, y0, dx, dy) = cli_1122_png_pass_spec(interlace, p)
+        if wu <= x0 || hu <= y0 { continue }
+        let pw = (wu - x0 + dx - 1u64) / dx; let ph = (hu - y0 + dy - 1u64) / dy
+        let row_bytes = pw * bpp; let stride = row_bytes + 1u64
+        let prev: Vec<u8> = Vec.filled(row_bytes, 0u8)
+        let cur: Vec<u8> = Vec.filled(row_bytes, 0u8)
+        for py in 0..ph {
+            let row_src = raw.view_of()[(pos + 1u64)..(pos + stride)]
+            if !unfilter_png_row(raw[pos], row_src, prev.view_of(), bpp, mut cur) {
+                fail err(ErrorKind.Io, "image: unsupported PNG filter ${raw[pos]} in '$path'")
             }
-            if channels == 3u64 { out.push(65535u16) }
+            pos += stride
+            let dst_row = (y0 + py * dy) * wu
+            for px in 0..pw {
+                let (r, g, b, a) = cli_1122_unpack_png16_pixel(cur.view_of(), px * bpp, color, trns)
+                let dst = (dst_row + x0 + px * dx) * 4u64
+                out[dst] = r; out[dst + 1u64] = g; out[dst + 2u64] = b; out[dst + 3u64] = a
+            }
+            for i in 0..row_bytes { prev[i] = cur[i] }
         }
-        for i in 0..row_bytes { prev[i] = cur[i] }
     }
-    out
+    (out, trns.is_some())
+}
+
+/// Writes a 16-bit RGBA buffer using `layout` (Gray16/Gray+Alpha16 when neutral, else RGB16/RGBA16).
+priv fn cli_1122_write_png16(
+    out_path: str, width: u32, height: u32, layout: FlashLimitPngLayout, rgba16: [u16],
+) needs { std.sys.Fs } fails { Error } {
+    let wu = width.to_u64(); let hu = height.to_u64(); let pixels = wu * hu
+    if layout == .Gray || layout == .GrayAlpha {
+        let has_alpha = layout == .GrayAlpha
+        let neutral = for i in 0..pixels {
+            let o = i * 4u64
+            if rgba16[o] != rgba16[o + 1u64] || rgba16[o + 1u64] != rgba16[o + 2u64] { break false }
+        } else { true }
+        if neutral {
+            let bpp: u64 = if has_alpha { 4u64 } else { 2u64 }
+            let (_, _, filtered_len) = validate_rgba16_dims(width, height, bpp)?
+            let filtered: Vec<u8> = Vec.with_capacity(filtered_len)
+            for y in 0..hu {
+                filtered.push(0u8)
+                let row = y * wu
+                for x in 0..wu {
+                    let o = (row + x) * 4u64; let g = rgba16[o]
+                    filtered.push((g >> 8).to_u8()); filtered.push((g & 0xFFu16).to_u8())
+                    if has_alpha {
+                        let a = rgba16[o + 3u64]
+                        filtered.push((a >> 8).to_u8()); filtered.push((a & 0xFFu16).to_u8())
+                    }
+                }
+            }
+            let bytes = finish_png_rgba16(width, height, filtered.view_of(), if has_alpha { 4u8 } else { 0u8 })
+            write_staged_png_bytes(bytes, out_path)?
+            return
+        }
+        if has_alpha { write_rgba16_png(rgba16, width, height, out_path)?; return }
+        let rgb = FlashLimitFrame.rgba16_to_rgb16(rgba16, pixels)
+        write_rgb16_png(rgb.view_of(), width, height, out_path)?
+        return
+    }
+    if layout == .Rgb {
+        let rgb = FlashLimitFrame.rgba16_to_rgb16(rgba16, pixels)
+        write_rgb16_png(rgb.view_of(), width, height, out_path)?
+    } else {
+        write_rgba16_png(rgba16, width, height, out_path)?
+    }
 }
 
 priv fn load_flash_limit_frame(path: str) -> FlashLimitFrame
@@ -207,9 +343,19 @@ priv fn load_flash_limit_frame(path: str) -> FlashLimitFrame
     let ihdr = FlashLimitFrame.probe_png_ihdr(raw_bytes.view_of())
     if ihdr is .Some(hdr) {
         let (w, h, depth, color, interlace) = hdr
-        if depth == 16u8 && (color == 2u8 || color == 6u8) && interlace == 0u8 {
-            let samples = FlashLimitFrame.decode_png16(raw_bytes.view_of(), (w, h, color), path)?
-            let layout = if color == 2u8 { FlashLimitPngLayout.Rgb } else { FlashLimitPngLayout.Rgba }
+        let ok_color = color == 0u8 || color == 2u8 || color == 4u8 || color == 6u8
+        if depth == 16u8 && ok_color && (interlace == 0u8 || interlace == 1u8) {
+            let (samples, has_trns) = FlashLimitFrame.decode_png16(raw_bytes.view_of(), (w, h, color, interlace), path)?
+            // Expand tRNS key colors into an explicit alpha channel before RGB scaling.
+            let layout = if color == 0u8 {
+                if has_trns { FlashLimitPngLayout.GrayAlpha } else { FlashLimitPngLayout.Gray }
+            } else if color == 2u8 {
+                if has_trns { FlashLimitPngLayout.Rgba } else { FlashLimitPngLayout.Rgb }
+            } else if color == 4u8 {
+                FlashLimitPngLayout.GrayAlpha
+            } else {
+                FlashLimitPngLayout.Rgba
+            }
             return FlashLimitFrame {
                 width: w, height: h, layout,
                 pixels: .Rgba16 { data: move samples },
@@ -242,20 +388,13 @@ priv fn FlashLimitFrame.write_output(
     }
     let pixels = width.to_u64() * height.to_u64()
     match step.pixels {
-        .Rgba8 { data } => match layout {
-            .Rgb => {
-                let rgb = rgba8_to_rgb8(data.view_of(), pixels)
-                save_rgb_png(out_path, bloodshot.measure.RgbImage { width, height, rgb: move rgb })?
-            }
-            .Rgba => save_rgba_png(out_path, width, height, data)?
+        .Rgba8 { data } => if layout == .Rgb {
+            let rgb = rgba8_to_rgb8(data.view_of(), pixels)
+            save_rgb_png(out_path, bloodshot.measure.RgbImage { width, height, rgb: move rgb })?
+        } else {
+            save_rgba_png(out_path, width, height, data)?
         }
-        .Rgba16 { data } => match layout {
-            .Rgb => {
-                let rgb = FlashLimitFrame.rgba16_to_rgb16(data.view_of(), pixels)
-                write_rgb16_png(rgb.view_of(), width, height, out_path)?
-            }
-            .Rgba => write_rgba16_png(data.view_of(), width, height, out_path)?
-        }
+        .Rgba16 { data } => cli_1122_write_png16(out_path, width, height, layout, data.view_of())?
     }
 }
 

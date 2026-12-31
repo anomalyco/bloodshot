@@ -600,3 +600,59 @@ test('directed verify resolves foot and carton joints per skinned mesh skeleton 
     fs.rmSync(dir, {recursive: true, force: true})
   }
 })
+
+function buildJsonOnlyGlb(gltf) {
+  let jsonBuf = Buffer.from(JSON.stringify(gltf), 'utf8')
+  const pad = (4 - (jsonBuf.length % 4)) % 4
+  if (pad) jsonBuf = Buffer.concat([jsonBuf, Buffer.alloc(pad, 0x20)])
+  const header = Buffer.alloc(12)
+  header.writeUInt32LE(0x46546c67, 0)
+  header.writeUInt32LE(2, 4)
+  header.writeUInt32LE(12 + 8 + jsonBuf.length, 8)
+  const jsonHdr = Buffer.alloc(8)
+  jsonHdr.writeUInt32LE(jsonBuf.length, 0)
+  jsonHdr.writeUInt32LE(0x4e4f534a, 4)
+  return Buffer.concat([header, jsonHdr, jsonBuf])
+}
+
+test('reports sceneless GLBs in structured JSON while preserving earlier batch assets', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bs-verify-sceneless-'))
+  try {
+    const valid = path.join(dir, '01_valid.glb')
+    const noScenes = path.join(dir, '02_no_scenes.glb')
+    const emptyScenes = path.join(dir, '03_empty_scenes.glb')
+    const badSceneIdx = path.join(dir, '04_bad_scene_idx.glb')
+    const contacts = {left: [[0, 5]], right: [[0, 5]], grip: [[0, 5]]}
+    fs.writeFileSync(valid, buildGlb({leftFootX: STILL, contacts}))
+    fs.writeFileSync(noScenes, buildJsonOnlyGlb({asset: {version: '2.0'}}))
+    fs.writeFileSync(emptyScenes, buildJsonOnlyGlb({asset: {version: '2.0'}, scenes: []}))
+    fs.writeFileSync(badSceneIdx, buildJsonOnlyGlb({asset: {version: '2.0'}, scene: 1, scenes: [{}]}))
+
+    let stdout = ''
+    let status = 0
+    try {
+      stdout = execFileSync(process.execPath, [VERIFY, valid, noScenes, emptyScenes, badSceneIdx], {encoding: 'utf8'})
+    } catch (err) {
+      status = err.status
+      stdout = err.stdout
+    }
+    assert.equal(status, 1)
+    assert.ok(stdout.length > 0, 'expected JSON report on stdout')
+    const report = JSON.parse(stdout)
+    assert.equal(report.ok, false)
+    assert.equal(report.assets.length, 4)
+    assert.equal(report.assets[0].path, valid)
+    assert.equal(report.assets[0].ok, true)
+    assert.equal(report.assets[1].path, noScenes)
+    assert.equal(report.assets[1].ok, false)
+    assert.ok(report.assets[1].failures.some((f) => f.code === 'scene'))
+    assert.equal(report.assets[2].path, emptyScenes)
+    assert.equal(report.assets[2].ok, false)
+    assert.ok(report.assets[2].failures.some((f) => f.code === 'scene'))
+    assert.equal(report.assets[3].path, badSceneIdx)
+    assert.equal(report.assets[3].ok, false)
+    assert.ok(report.assets[3].failures.some((f) => f.code === 'scene'))
+  } finally {
+    fs.rmSync(dir, {recursive: true, force: true})
+  }
+})

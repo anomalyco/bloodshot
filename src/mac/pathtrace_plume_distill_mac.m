@@ -2,6 +2,7 @@
 // encoder binding. Fluid integration and checkpoint slots live in
 // pathtrace_plume_mac.m; all state is under the canvas lock.
 #import "pathtrace_plume_slots.h"
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -80,6 +81,9 @@ static bool distill_one(BsTrace *frame,const BsObject *source,const BsPlumeExt *
     // exposure, and canvas/temporal caches hash the full BS_PLUME_EXT packet.)
     BsFireBox dynamics=box;
     dynamics.chemistry.y=0;
+    // Bucket subnormals separately so CPU (> 0) and GPU FTZ (== 0) never share a slot.
+    float radPeak=simd_reduce_max(box.power.xyz);
+    dynamics.power.xyz=simd_make_float3(radPeak>=FLT_MIN ? 1.f : (radPeak>0.f ? 2.f : 0.f),0.f,0.f);
     dynamics.solver.w=0;
     dynamics.ext.meta=simd_make_float4(0,0,0,0);
     dynamics.ext.look0=simd_make_float4(0,0,0,0);

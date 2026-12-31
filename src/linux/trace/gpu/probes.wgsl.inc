@@ -13,7 +13,7 @@ fn probeWeight(p:vec3f,normal0:vec3f)->f32 {
 fn diffuseAlbedo(l:Closure)->vec3f {
     var kd=l.kd*l.remaining;
     if(hasCoat && l.coat>0.) {kd*=mix(vec3f(1),l.coatReturn*coatPath(l.id,2./3.),l.coat);}
-    if(hasFuzz && l.fuzzWeight>0.) {kd*=1.-l.fuzzWeight*l.fuzzLtc.z;}
+    if(hasFuzz && l.fuzzWeight>0.) {let fr=l.fuzzWeight*l.fuzzLtc.z;kd*=1.-fr;if(hasMatExt) {kd+=l.fuzzColor*fr;}}
     return kd;
 }
 fn gather(p:vec3f,normal0:vec3f,iteration:u32)->vec3f {

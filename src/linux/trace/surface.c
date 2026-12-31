@@ -518,9 +518,11 @@ static bool receiver(const World *w,unsigned id,V start,V axis,float reach,float
     V hp=start-axis*h.t;
     V n=pt_sphere_hit_frame(w->spheres,h.tri,time,axis,&hp);
     if (dot(n,axis)*side<.66f) return false;
-    if (has_metal_map) {
-      float metal=pt_sphere_surface(w,h,ray,time,width,basis(-axis),false).metal;
-      if (metal>=1.f || (metal>0.f && metal_u<metal)) return false;
+    bool has_sss_mask=m->finish.w==0 && o->ext && (o->ext->present_bits&(1u<<BS_MAT_EXT_SUBSURFACE));
+    if (has_metal_map || has_sss_mask) {
+      Surface ss=pt_sphere_surface(w,h,ray,time,width,basis(-axis),false);
+      if (has_sss_mask && ss.tissue.x<.5f) return false;
+      if (has_metal_map && (ss.metal>=1.f || (ss.metal>0.f && metal_u<ss.metal))) return false;
     }
     *out=(SkinPoint){hp,n,n};
     return true;

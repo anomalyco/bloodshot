@@ -62,11 +62,14 @@ static const char *identify(Scene *s,const World *w,const Material *m) {
   if (!key) return "cannot allocate Scene3D plume key";
   memcpy(key,m,sizeof *m);
   key[BS_PLUME_SHUTTER_S]=key[BS_PLUME_AGE_S]=key[BS_PLUME_SOOT]=0;
+  key[BS_PLUME_RAD_R]=peak(m->emit.xyz)>0 ? 1.f : 0.f;
+  key[BS_PLUME_RAD_G]=key[BS_PLUME_RAD_B]=0;
   key[BS_PLUME_ALBEDO_R]=key[BS_PLUME_ALBEDO_G]=key[BS_PLUME_ALBEDO_B]=key[BS_PLUME_ANISOTROPY]=0;
   key[BS_PLUME_GROUND_ALBEDO_R]=key[BS_PLUME_GROUND_ALBEDO_G]=key[BS_PLUME_GROUND_ALBEDO_B]=0;
   key[BS_PLUME_TRAIL_START_S]=key[BS_PLUME_TRAIL_DURATION_S]=key[BS_PLUME_TRAIL_RADIUS]=
     key[BS_PLUME_TRAIL_DOWN_SLOPE]=key[BS_PLUME_TRAIL_EXTINCTION]=0; // optical trail
   memcpy(key+DrawWords,c+BS_CAM_AIR_BOX_X,8*sizeof(float));
+  key[DrawWords+7]=0;
   key[DrawWords+8]=jets;
   memcpy(key+DrawWords+9,jet,jets*sizeof(Jet));
   float *out=key+DrawWords+9+jets*sizeof(Jet)/sizeof(float);
@@ -113,6 +116,7 @@ const char *pt_ignite(Scene *s,World *w) {
   const char *err=identify(s,w,m);
   if (err) goto fail;
   Fire *f=w->fire=s->fire;
+  f->radiance=m->emit.xyz;
   f->soot=m->cone.z;
   f->trail=v4(m->medium.xyz,m->detail.w);
   f->slope=m->finish.y;

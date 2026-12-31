@@ -92,6 +92,137 @@ priv fn record_flash_hit(mut spans: Vec<FlashSpan>, h: FlashHit) {
     })
 }
 
+priv fn insert_offending_frame(mut out: Vec<u64>, mut truncated: bool, frame: u64) {
+    let n = out.len()
+    let pos = n
+    for i in 0..n {
+        if out[i] == frame { return }
+        if frame < out[i] { pos = i; break }
+    }
+    if pos >= FLASH_REPORT_MAX_FRAMES {
+        truncated = true
+        return
+    }
+    let last = if n < FLASH_REPORT_MAX_FRAMES {
+        out.push(0u64)
+        n
+    } else {
+        truncated = true
+        FLASH_REPORT_MAX_FRAMES - 1
+    }
+    let k = last
+    while k > pos {
+        out[k] = out[k - 1]
+        k -= 1
+    }
+    out[pos] = frame
+}
+
+priv fn slot_has_violating_transition(sc: PictureQaScanner, base: u64, b: CellBox, chan_bits: u8) -> bool {
+    let gw = sc.gw
+    for gy in b.y0..(b.y1 + 1) {
+        let row = gy * gw
+        for gx in b.x0..(b.x1 + 1) {
+            let c = row + gx
+            if sc.mask[c] != 0u8 && (sc.ring[base + c] & chan_bits) != 0u8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Collects exact frame indices in the active 1-second window where a violating cell inside `b`
+/// transitioned on the given channel, keeping the earliest `FLASH_REPORT_MAX_FRAMES` in order.
+priv fn record_offending_transitions(mut sc: PictureQaScanner, is_red: bool, frame: u64, b: CellBox) {
+    let out = if is_red {
+        std.mem.replace(mut sc.offending_red_frames, [])
+    } else {
+        std.mem.replace(mut sc.offending_gen_frames, [])
+    }
+    let trunc = if is_red { sc.offending_red_truncated } else { sc.offending_gen_truncated }
+    let chan_bits = if is_red { FLASH_BIT_RED_UP | FLASH_BIT_RED_DN } else { FLASH_BIT_GEN_UP | FLASH_BIT_GEN_DN }
+    let cells = sc.gw * sc.gh
+    if sc.frame_starts_ns.len() == 0 {
+        let start_f = if frame + 1 > sc.win_frames { frame + 1 - sc.win_frames } else { 0 }
+        for sf in start_f..(frame + 1) {
+            if out.len() == FLASH_REPORT_MAX_FRAMES && trunc && sf > out[FLASH_REPORT_MAX_FRAMES - 1] { break }
+            let base = (sf % sc.win_frames) * cells
+            if slot_has_violating_transition(sc, base, b, chan_bits) {
+                insert_offending_frame(mut out, mut trunc, sf)
+            }
+        }
+    } else {
+        let cap = sc.pts_ring.times.len()
+        for k in 0..sc.pts_ring.len {
+            let slot = (sc.pts_ring.head + k) % cap
+            let sf = sc.pts_ring.frames[slot]
+            if out.len() == FLASH_REPORT_MAX_FRAMES && trunc && sf > out[FLASH_REPORT_MAX_FRAMES - 1] { break }
+            if slot_has_violating_transition(sc, slot * cells, b, chan_bits) {
+                insert_offending_frame(mut out, mut trunc, sf)
+            }
+        }
+    }
+    if is_red {
+        sc.offending_red_frames = move out
+        sc.offending_red_truncated = trunc
+    } else {
+        sc.offending_gen_frames = move out
+        sc.offending_gen_truncated = trunc
+    }
+}
+
+/// Restricts `sc.mask` in place to violating cells covered by at least one `(gwin_w, gwin_h)`
+/// window whose violating-cell fraction is `>= qual_frac`, returning their tight bounding box.
+/// Requires `sc.integral` to hold the current 2D prefix sum of `sc.mask`.
+priv fn filter_qualifying_window_mask(mut sc: PictureQaScanner, qual_frac: f32) -> CellBox {
+    let gw = sc.gw
+    let gh = sc.gh
+    let ww = sc.gwin_w
+    let wh = sc.gwin_h
+    let stride = gw + 1
+    let win_area = (ww * wh).to_f32()
+    let diff: Vec<i32> = Vec.filled(stride * (gh + 1), 0i32)
+    for wy in 0..(gh - wh + 1) {
+        let r0 = wy * stride
+        let r1 = (wy + wh) * stride
+        for wx in 0..(gw - ww + 1) {
+            let cnt = sc.integral[r1 + wx + ww] + sc.integral[r0 + wx] - sc.integral[r0 + wx + ww] - sc.integral[r1 + wx]
+            if cnt.to_f32() / win_area >= qual_frac {
+                diff[r0 + wx] += 1i32
+                diff[r0 + wx + ww] -= 1i32
+                diff[r1 + wx] -= 1i32
+                diff[r1 + wx + ww] += 1i32
+            }
+        }
+    }
+    let qx0: u64 = gw
+    let qy0: u64 = gh
+    let qx1: u64 = 0
+    let qy1: u64 = 0
+    for gy in 0..gh {
+        let d_row = gy * stride
+        let m_row = gy * gw
+        let row_acc: i32 = 0i32
+        for gx in 0..gw {
+            row_acc += diff[d_row + gx]
+            let above = if gy > 0 { diff[d_row - stride + gx] } else { 0i32 }
+            let cover = above + row_acc
+            diff[d_row + gx] = cover
+            let c = m_row + gx
+            if cover > 0i32 && sc.mask[c] != 0u8 {
+                if gx < qx0 { qx0 = gx }
+                if gy < qy0 { qy0 = gy }
+                if gx > qx1 { qx1 = gx }
+                if gy > qy1 { qy1 = gy }
+            } else {
+                sc.mask[c] = 0u8
+            }
+        }
+    }
+    CellBox { x0: qx0, y0: qy0, x1: qx1, y1: qy1 }
+}
+
 priv fn eval_flash_channel(mut sc: PictureQaScanner, kind: FlashKind, frame: u64) {
     let gw = sc.gw
     let gh = sc.gh
@@ -174,13 +305,17 @@ priv fn eval_flash_channel(mut sc: PictureQaScanner, kind: FlashKind, frame: u64
 
     let full_frac = total_viol.to_f32() / cells.to_f32()
     let win_frac = best_cnt.to_f32() / (ww * wh).to_f32()
+    let frame_area = if full_frac > win_frac { full_frac } else { win_frac }
+    if frame_area > sc.peak_area_frac { sc.peak_area_frac = frame_area }
 
     if full_frac >= sc.cfg.area_fraction {
         let grid = CellGrid { gw, gh, width: sc.width, height: sc.height }
-        let bb = cell_box_to_px(CellBox { x0: all_x0, y0: all_y0, x1: all_x1, y1: all_y1 }, grid)
+        let all_box = CellBox { x0: all_x0, y0: all_y0, x1: all_x1, y1: all_y1 }
+        let bb = cell_box_to_px(all_box, grid)
         record_flash_hit(mut sc.flash_spans, FlashHit {
             kind, scope: FlashScope.FullFrame, frame, rate: max_rate, area_frac: full_frac, bbox: bb, warning: false,
         })
+        record_offending_transitions(mut sc, is_red, frame, all_box)
         return
     }
 
@@ -207,17 +342,31 @@ priv fn eval_flash_channel(mut sc: PictureQaScanner, kind: FlashKind, frame: u64
             }
         }
     }
-    let lbox = cell_box_to_px(CellBox { x0: lx0, y0: ly0, x1: lx1, y1: ly1 }, CellGrid { gw, gh, width: sc.width, height: sc.height })
+    let local_box = CellBox { x0: lx0, y0: ly0, x1: lx1, y1: ly1 }
+    let lbox = cell_box_to_px(local_box, CellGrid { gw, gh, width: sc.width, height: sc.height })
 
     if win_frac >= sc.cfg.area_fraction {
         record_flash_hit(mut sc.flash_spans, FlashHit {
             kind, scope: FlashScope.LocalWindow, frame, rate: local_rate, area_frac: win_frac, bbox: lbox, warning: false,
         })
+        let qual_frac = if sc.cfg.fail_on_small_patch && sc.cfg.small_patch_fraction > 0.0
+            && sc.cfg.small_patch_fraction < sc.cfg.area_fraction {
+            sc.cfg.small_patch_fraction
+        } else {
+            sc.cfg.area_fraction
+        }
+        let qbox = filter_qualifying_window_mask(mut sc, qual_frac)
+        if qbox.x0 <= qbox.x1 { record_offending_transitions(mut sc, is_red, frame, qbox) }
     } else if sc.cfg.small_patch_fraction > 0.0 && win_frac >= sc.cfg.small_patch_fraction {
+        let is_warn = !sc.cfg.fail_on_small_patch
         record_flash_hit(mut sc.flash_spans, FlashHit {
             kind, scope: FlashScope.SmallPatch, frame, rate: local_rate, area_frac: win_frac, bbox: lbox,
-            warning: !sc.cfg.fail_on_small_patch,
+            warning: is_warn,
         })
+        if !is_warn {
+            let qbox = filter_qualifying_window_mask(mut sc, sc.cfg.small_patch_fraction)
+            if qbox.x0 <= qbox.x1 { record_offending_transitions(mut sc, is_red, frame, qbox) }
+        }
     }
 }
 

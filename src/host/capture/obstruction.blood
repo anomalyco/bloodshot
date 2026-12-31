@@ -1,0 +1,191 @@
+/// Bounded CPU scout for named static mesh instances. Measure first surface
+/// depth on the same rays with and without the rest of the world. A miss on
+/// the subject contributes to neither count, even inside its projected box.
+namespace bloodshot
+
+priv struct ObstructionReview {
+    priv rows: str = ""
+    priv picks: str = ""
+    priv last: Option<u64> = .None
+    priv count: u64 = 0
+    priv skipped: u64 = 0
+}
+
+priv struct ObstructionSample {
+    priv state: str = "indeterminate"
+    priv reason: str
+    priv fraction: Option<f32> = .None
+    priv hits: u64 = 0
+    priv inside: Option<bool> = .None
+}
+
+priv fn review_obstruction(
+    mut review: ObstructionReview, g: Geometry3D, s: Scene3D, subject: Subject, frame: u64, aspect: f32,
+) {
+    if review.count >= 256 { review.skipped += 1; return }
+    let result = sample_obstruction(g,s,subject,aspect)
+    if review.count > 0 { review.rows.push(",") }
+    review.count += 1
+    let fraction = match result.fraction { .Some(f) => "$f", .None => "null" }
+    let inside = match result.inside { .Some(b) => "$b", .None => "null" }
+    review.rows.push("{\"frame\":$frame,\"subject\":${std.json.encode(subject.name)},")
+    review.rows.push("\"state\":\"${result.state}\",\"reason\":${std.json.encode(result.reason)},")
+    review.rows.push("\"visible_fraction\":$fraction,\"subject_hits\":${result.hits},\"camera_inside\":$inside}")
+    if result.state == "visible" { return }
+    if review.last is .Some(previous) && previous == frame { return }
+    if review.picks.len > 0 { review.picks.push(",") }
+    review.picks.push("f$frame")
+    review.last = .Some(frame)
+}
+
+priv fn append_obstruction(mut report: str, review: ObstructionReview) {
+    if review.count == 0 { return }
+    report.push(",\"obstruction\":{\"samples\":[${review.rows}],\"at\":\"${review.picks}\",\"skipped\":${review.skipped}}")
+}
+
+priv fn named_draw(s: Scene3D, name: str) -> Option<u64> {
+    if name.len == 0 || name.len > 1024 || s.name_spans.len() > 3*128 { return .None }
+    let found: Option<u64> = .None
+    for i in 0..s.name_spans.len()/3 {
+        let start = s.name_spans[3*i+1]
+        if s.name_spans[3*i+2] != name.len { continue }
+        if start > s.name_bytes.len() || name.len > s.name_bytes.len()-start { return .None }
+        let same = for j in 0..name.len {
+            if name.byte(j) != s.name_bytes[start+j] { break false }
+        } else { true }
+        if same {
+            if found is .Some(_) { return .None }
+            found = .Some(s.name_spans[3*i])
+        }
+    }
+    found
+}
+
+// Conservative across the entire shot sample: even a missed refractor can
+// redirect rays. Reject all extension records (masks, weave, volumes, ...).
+priv fn simple_opaque(s: Scene3D, draw: u64, base: u64) -> bool {
+    let p = s.params.view_of()
+    if draw < s.mat_exts.ext_of_draw.len() && s.mat_exts.ext_of_draw[draw] != 0u32 { return false }
+    if p[base+INST_IOR] != 0.0 || std.f32.abs(p[base+INST_NORMAL_Y_SIGN]) != 1.0
+        || p[base+INST_DIFFUSE_TRANSMISSION] != 0.0 || p[base+INST_CLOSE+11] != 0.0
+        || p[base+INST_CTL+3] == 6.0 || p[base+INST_THIN_THICKNESS] != 0.0 { return false }
+    for i in 0..3 {
+        if p[base+INST_SCATTER+i] != 0.0 || p[base+INST_SIGMA_A+i] != 0.0
+            || p[base+INST_MEDIA+i] != 0.0 { return false }
+    }
+    true
+}
+
+priv struct ObstructionGrid {
+    priv rays: Vec<Ray3D> = []
+    priv target: [f32; 64] = [VP_INF; 64]
+    priv other: [f32; 64] = [VP_INF; 64]
+    priv inside: bool = false
+    priv triangles: u64 = 0
+    priv vertices: u64 = 0
+}
+
+priv fn sample_draw(
+    mut grid: ObstructionGrid, g: Geometry3D, s: Scene3D, draw: u64, target: bool,
+) -> Option<str> {
+    let p = s.params.view_of()
+    let base = CAM_WORDS + draw*INST_WORDS
+    let kind = p[base+INST_KIND]
+    if kind != DRAW_KIND_INSTANCE {
+        // Scene3D.spot stores camera visibility in lamp.w: zero exposes
+        // the aperture, one hides it and Scene3D.project writes two.
+        if kind == DRAW_KIND_SPOT {
+            if p[base+INST_CTL+7] > 0.0 { return .None }
+            return .Some("visible_spot_aperture")
+        }
+        if kind == DRAW_KIND_POINT_LIGHT || kind == DRAW_KIND_DIRECTIONAL
+            || kind == DRAW_KIND_BOUNCE_CARD || kind == DRAW_KIND_SILK { return .None }
+        return .Some("unsupported_draw")
+    }
+    if !vp_pickable(kind,p[base+VP_INST_VIS]) {
+        if target { return .Some("hidden_subject") }
+        return .None
+    }
+    if !simple_opaque(s,draw,base) { return .Some("ambiguous_material") }
+    if p[base+INST_CLOSE+15] != 0.0 { return .Some("motion") }
+    let mesh = p[base+INST_MESH]
+    if !(mesh >= 0.0 && mesh < (g.spans.len()/4).to_f32()) || std.f32.floor(mesh) != mesh {
+        return .Some("invalid_mesh")
+    }
+    let span = mesh.to_u64()*4
+    let tag = g.spans[span+1]
+    if (tag & (SPAN_GROOM | SPAN_MOVING | SPAN_PAINT)) != 0u32 { return .Some("unsupported_mesh") }
+    grid.vertices += (tag & SPAN_COUNT_MASK).to_u64()
+    grid.triangles += g.spans[span+3].to_u64()/3
+    if grid.vertices > 24576 || grid.triangles > 8192 { return .Some("mesh_budget") }
+    let xf = draw_transform_at(p,base)
+    if !vp_invert3(xf.x,xf.y,xf.z).ok { return .Some("singular_pose") }
+    let model = g.mesh(MeshId { index: mesh.to_u32() }) catch {
+        Error { detail, .. } => return .Some(detail.clone())
+    }
+    let tree = cl_build_bvh(model,xf)
+    if tree.v0.len() != model.indices.len()/3 { return .Some("invalid_geometry") }
+    let distance = cl_signed_distance(tree,grid.rays[0].origin)
+    if std.f32.abs(distance) <= VP_T_MIN { return .Some("eye_on_surface") }
+    if distance < 0.0 {
+        if target { return .Some("inside_subject") }
+        grid.inside = true
+    }
+    for i in 0..grid.rays.len() {
+        let ray = grid.rays[i]
+        let best = if target { grid.target[i] } else { grid.other[i] }
+        for j in 0..tree.v0.len() {
+            let t = vp_hit_tri(ray.origin,ray.dir,tree.v0[j],tree.v1[j],tree.v2[j],best)
+            if t < best { best = t }
+        }
+        if target { grid.target[i] = best } else { grid.other[i] = best }
+    }
+    .None
+}
+
+priv fn sample_obstruction(g: Geometry3D, s: Scene3D, subject: Subject, aspect: f32) -> ObstructionSample {
+    let b = subject.bounds
+    if b.behind { return ObstructionSample { reason: "behind_eye" } }
+    if b.left < 0.0 || b.right > 1.0 || b.top < 0.0 || b.bottom > 1.0 {
+        return ObstructionSample { reason: "outside_gate" }
+    }
+    if !(b.left < b.right && b.top < b.bottom) { return ObstructionSample { reason: "empty_gate" } }
+    let p = s.params.view_of()
+    let cam = pick_cam_from_params(p) ?? return ObstructionSample { reason: "invalid_camera" }
+    if s.endpoint_motion || s.lens_skipped || !(s.patch.state is .Idle) || s.spheres.data.len() > 0
+        || p[CAM_HISTORY_EXTRA] != 0.0 || p[11] != 0.0 || p[28] != 0.0 || p[29] != 0.0 {
+        return ObstructionSample { reason: "unsupported_scene" }
+    }
+    let draws = (p.len-CAM_WORDS)/INST_WORDS
+    if draws > 128 || (p.len-CAM_WORDS)%INST_WORDS != 0 { return ObstructionSample { reason: "draw_budget" } }
+    let target = named_draw(s,subject.name) ?? return ObstructionSample { reason: "missing_or_duplicate_name" }
+    let grid = ObstructionGrid {}
+    for y in 0..8 {
+        for x in 0..8 {
+            let u = b.left+(b.right-b.left)*(x.to_f32()+0.5)/8.0
+            let v = b.top+(b.bottom-b.top)*(y.to_f32()+0.5)/8.0
+            grid.rays.push(pick_cam_ray(cam,u,v,aspect,1.0))
+        }
+    }
+    for draw in 0..draws {
+        if sample_draw(mut grid,g,s,draw,draw==target) is .Some(reason) {
+            return ObstructionSample { reason: move reason }
+        }
+    }
+    let hits: u64 = 0
+    let visible: u64 = 0
+    for i in 0..64 {
+        let depth = grid.target[i]
+        if depth == VP_INF { continue }
+        if std.f32.abs(depth-grid.other[i]) <= VP_T_MIN*std.num.max<f32>(1.0,depth) {
+            return ObstructionSample { reason: "depth_tie" }
+        }
+        hits += 1
+        if depth < grid.other[i] { visible += 1 }
+    }
+    if hits == 0 { return ObstructionSample { reason: "no_subject_hits" } }
+    let state = if visible == hits { "visible" } else if visible == 0 { "fully_obscured" } else { "partially_obscured" }
+    ObstructionSample {
+        state, reason: "sampled", hits, fraction: .Some(visible.to_f32()/hits.to_f32()), inside: .Some(grid.inside)
+    }
+}

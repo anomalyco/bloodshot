@@ -79,14 +79,19 @@ Audio-only inputs skip video analysis, and video-only inputs report picture cuts
 
 ## Extract audio to WAV
 
-Extract the first audio stream from a movie or audio-only file to a 16-bit PCM WAV
+Extract an audio stream from a movie or audio-only file to a 16-bit PCM WAV
 without creating a project or changing its level (also available in the standalone
 `bloodshot audio` binary):
 
 ```sh
 ./scripts/bloodshot audio talk.mp4 --from 60s --to 120s --rate 16000 --mono --out talk.wav
+./scripts/bloodshot audio rec.mkv --stream 1 --mono --rate 16000 -o mic.wav
 ```
 
+- **Stream:** `--stream N` counts only audio streams, starting at `0` (the default).
+  Use `--stream 1` for the second audio track even when video comes first.
+  WAV accepts only `0`. A missing stream fails without writing output.
+  `source.stream` reports the selected number.
 - **Range and clamping:** `--from` (inclusive, default `0s`) and `--to` (exclusive,
   default EOF) or `--duration` (mutually exclusive with `--to`) are interpreted on
   the zero-based container timeline (relative to `format.start_time`). Times
@@ -117,7 +122,7 @@ without creating a project or changing its level (also available in the standalo
   `status`, `input`, `out`, `format` (`"pcm_s16le"`), `bits_per_sample` (`16`),
   `sample_rate`, `channels`, `samples` (frames per channel), `total_samples`
   (`samples * channels`), `from_s`, `to_s`, `duration_s`, `range_s`, `clamped`,
-  `gain_db`, and `source` (`codec`, `sample_rate`, `channels`, `start_s`,
+  `gain_db`, and `source` (`stream`, `codec`, `sample_rate`, `channels`, `start_s`,
   `duration_s`). For non-WAV containers, `source.duration_s` is the
   container-reported value (which may be approximate), while `samples`,
   `duration_s`, `from_s`, `to_s`, and `clamped` reflect the actual decoded output.
@@ -170,6 +175,22 @@ Use `--set` and `--params-json` to pass overrides from the CLI. Native `motion.t
 overlay resolution (`src/project/schema/overlay.blood`), the resident `TakeSource` /
 `TakeFilm<Pose>` pipe (`src/host/io/take_source.blood`), and inline `motion.take/1` timeline
 playback (`src/project/media/live_take.blood`, below) run in Blood.
+
+## Match a project to a video
+
+```sh
+./scripts/bloodshot project init portrait.mp4 --match-source -o target/cut.json
+```
+
+`--match-source` uses the first video file's `project probe` values: `display_size`
+(including pixel aspect ratio and quarter-turn rotation) and `rate` (the average
+frame rate, including fractions such as `30000/1001`). Pass `--size 1080x1920` or
+`--rate 24` to override either setting independently. Without `--match-source`,
+the defaults remain 1920x1080 at 60 fps.
+
+Audio, stills, numbered sequences and nested compositions do not supply these
+settings. Matching requires a video file. Sequences default to the resulting
+project rate unless you pass `--source-rate`.
 
 ## Import a numbered image sequence
 
@@ -328,7 +349,13 @@ is specified for `.mp4`, or primaries, transfer, or matrix for `.mov`, so
 untagged clips and range-only `.mov` files do not gain a synthetic `colr` atom),
 HEVC `hvc1` tag, and
 quarter-turn rotation (`0`/`90`/`180`/`270`), and verify the staged output
-before publishing atomically under the output directory lock.
+before publishing atomically under the output directory lock. `trim` also
+preserves container metadata tags (including `creation_time`, `location`, and
+`com.apple.quicktime.*` keys such as `creationdate` and `location.ISO6709`) via
+`-map_metadata 0` and `+use_metadata_tags`, clearing `ftyp`-derived brand tags
+(`major_brand`, `minor_version`, `compatible_brands`) so `.mov`/`.mp4` remuxes
+keep the output container's brands. (`join` reads through FFmpeg's `concat`
+demuxer, which does not propagate per-input container format tags.)
 
 - **Supported inputs:** `.mp4` and `.mov` files with `format.start_time` of `0`,
   one non-attached-picture video stream (`h264`, `hevc`, or `prores`, `start_pts`
@@ -377,6 +404,15 @@ before publishing atomically under the output directory lock.
   before concatenation; on inputs after the first, fully-discarded negative-PTS
   audio preroll (`pts + duration <= 0`, such as AAC priming packets) is dropped
   in the same staged pass (`dropped_audio_preroll_packets` in `--json`).
+- **Optional AAC overlap handling:** `movie join head.mp4 tail.mp4
+  --drop-overlapping-aac --out cut.mp4` permits dropping one incoming AAC
+  packet per overlapping seam if it straddles time zero and the next packet
+  passes the usual seam checks. This discards audible samples and can leave
+  an audible gap. Clean seams keep all audible packets. Non-monotonic starts,
+  residual overlaps and gaps over 50 ms still fail. The receipt reports the
+  affected inputs and planned gaps (`dropped_audio_overlap_packets` and
+  `audio_overlap_drops` with one-based `input` and `gap_s` in JSON). The first
+  retained packet after each drop must match its planned PTS and byte size.
 - **Verification and safe output:** before publishing, the staged file is
   re-probed for canonical `[0: video, 1: audio]` stream order, matching codec,
   tag, size, pixel format, color tags, rotation, `time_base`, `start_pts == 0`,

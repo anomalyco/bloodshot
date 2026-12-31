@@ -254,6 +254,10 @@ async function inspect(file, tol) {
     return asset
   }
   const scene = gltf.scene
+  if (!scene || !Array.isArray(json.scenes) || json.scenes.length === 0) {
+    fail('scene', 'GLB has no scene')
+    return asset
+  }
   scene.updateMatrixWorld(true)
   const nodes = Object.fromEntries(NAMES.map((name) => [name, scene.getObjectByName(name)]))
   const direct = json.animations?.length === 1 && json.animations[0].extras?.spec?.mode === 'direct'

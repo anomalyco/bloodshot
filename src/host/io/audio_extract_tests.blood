@@ -276,8 +276,23 @@ test "audio_extract: direct WAV slicing, level preservation, resampling, and saf
         std.sys.Fs.write(mono_in, audio.encode_wav_pcm16(mono_in_samples.view_of(), 8000u32, 1u16)?)?
 
         let mono_slice = std.path.join_in(flavor, root, "nested/slice.wav")
+        for bad in ["-1", "1.5", "a:0", "2147483648", "18446744073709551616", ""] {
+            let (code, text, detail) = invoke_audio_cli([
+                mono_in.clone(), "--stream=$bad", "-o", mono_slice.clone(),
+            ])
+            assert code == 2u8 && text.is_empty() && detail.contains("--stream")
+        }
+        let (missing, _, _) = invoke_audio_cli([mono_in.clone(), "-o", mono_slice.clone(), "--stream"])
+        assert missing == 2u8
+        let (duplicate, _, _) = invoke_audio_cli([
+            mono_in.clone(), "--stream", "0", "--stream=0", "-o", mono_slice.clone(),
+        ])
+        assert duplicate == 2u8
+        let (absent, _, message) = invoke_audio_cli([mono_in.clone(), "--stream", "1", "-o", mono_slice.clone()])
+        assert absent == 1u8 && message.contains("--stream")
+        assert !std.sys.Fs.exists(mono_slice)?
         let (rc, out, err_s) = invoke_audio_cli([
-            mono_in.clone(), "--from", "25ms", "--to", "75ms", "--out", mono_slice.clone(),
+            mono_in.clone(), "--stream=0", "--from", "25ms", "--to", "75ms", "--out", mono_slice.clone(),
         ])
         assert rc == 0u8 && err_s.is_empty()
         let j = std.json.decode<std.json.Value>(out)?
@@ -294,6 +309,7 @@ test "audio_extract: direct WAV slicing, level preservation, resampling, and saf
         assert j.get("clamped")? == std.json.Value.Bool { value: false }
         assert extract_json_f64(j.get("gain_db")?) == 0.0
         assert extract_json_str(j.get("source")?.get("codec")?) == "pcm_s16le"
+        assert extract_json_u64(j.get("source")?.get("stream")?) == 0u64
         assert extract_json_f64(j.get("source")?.get("start_s")?) == 0.0
 
         let slice_bytes = std.sys.Fs.read(mono_slice)?
@@ -406,6 +422,69 @@ test "audio_extract: direct WAV slicing, level preservation, resampling, and saf
         // No leftover staging directories.
         assert count_hidden_stage_dirs(root)? == 0u64
         assert count_hidden_stage_dirs(std.path.join_in(flavor, root, "nested"))? == 0u64
+    }
+}
+
+test "audio_extract: audio ordinals select matching samples, metadata, delay and gap PTS" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if !has_extract_ffmpeg_tools() { return }
+        let (pid, nonce) = std.sys.Fs.temp_seed("audio-stream")
+        let root = "target/audio-stream-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let movie = "$root/recording.mkv"
+        // Video first, continuous stereo silence, then mono tone at [0.5,1) and [2,3).
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-f", "lavfi", "-i", "color=s=32x16:r=10:d=3",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=3",
+            "-f", "lavfi", "-i", "sine=f=440:r=16000:d=3",
+            "-map", "0:v", "-map", "1:a", "-map", "2:a",
+            "-filter:a:1", "asetnsamples=n=1600,aselect=gte(t\\,0.5)*lt(t\\,1)+gte(t\\,2)",
+            "-c:v", "ffv1", "-c:a", "pcm_s16le", movie.clone(),
+        ])?
+        let first = "$root/first.wav"
+        let (rc, text, _) = invoke_audio_cli([movie.clone(), "--to", "1s", "-o", first.clone()])
+        assert rc == 0u8
+        let j = std.json.decode<std.json.Value>(text)?
+        assert extract_json_u64(j.get("source")?.get("stream")?) == 0u64
+        let silent = std.sys.Fs.read(first)?
+        let .Some(h) = parse_wav_header(silent.view_of(), silent.len()) else { assert false; return }
+        assert h.channels == 2u16 && h.frames == 48000u64
+        let (peak, _) = pcm16_peak_and_rms(silent.view_of(), h)
+        assert peak == 0.0
+
+        let mic = "$root/mic.wav"
+        let (selected, report, _) = invoke_audio_cli([
+            movie.clone(), "--stream", "1", "--from", "0s", "--to", "1s", "-o", mic.clone(),
+        ])
+        assert selected == 0u8
+        let result = std.json.decode<std.json.Value>(report)?
+        let source = result.get("source")?
+        assert extract_json_u64(source.get("stream")?) == 1u64
+        assert extract_json_u64(source.get("sample_rate")?) == 16000u64
+        assert extract_json_u64(source.get("channels")?) == 1u64
+        assert extract_json_f64(source.get("start_s")?) == 0.5
+        assert aud_1117_check_range(result, 0.5, 1.0, 0.001)
+        assert result.get("clamped")? == std.json.Value.Bool { value: true }
+        let tone = std.sys.Fs.read(mic)?
+        let .Some(header) = parse_wav_header(tone.view_of(), tone.len()) else { assert false; return }
+        assert header.channels == 1u16 && header.frames == 8000u64
+        let (_, rms) = pcm16_peak_and_rms(tone.view_of(), header)
+        assert rms > 0.08 && rms < 0.09
+
+        let gap = "$root/gap.wav"
+        let (code, json, _) = invoke_audio_cli([
+            movie.clone(), "--stream=1", "--from", "1.2s", "--to", "2.5s", "-o", gap,
+        ])
+        assert code == 0u8
+        let kept = std.json.decode<std.json.Value>(json)?
+        assert aud_1117_check_range(kept, 2.0, 2.5, 0.001)
+        assert kept.get("clamped")? == std.json.Value.Bool { value: true }
+        let (invalid, _, detail) = invoke_audio_cli([movie, "--stream", "2", "--replace", "-o", mic.clone()])
+        assert invalid == 1u8 && detail.contains("--stream")
+        assert std.sys.Fs.read(mic)? == tone
+        assert count_hidden_stage_dirs(root)? == 0u64
     }
 }
 

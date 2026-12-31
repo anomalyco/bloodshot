@@ -1,5 +1,6 @@
 /// `bloodshot image deflicker` CLI subcommand: streams a sorted PNG directory through a bounded
-/// `2 * radius + 1` sliding window of decoded RGBA8 frames and writes deflickered RGBA8 PNGs.
+/// `2 * radius + 1` sliding window of decoded 8-bit or 16-bit PNG frames, preserving 16-bit
+/// RGB/RGBA depth and layout while keeping 8-bit inputs as 8-bit RGBA PNGs.
 namespace bloodshot
 
 priv const DF_CLI_MAX_RADIUS: u32 = 120u32
@@ -32,7 +33,7 @@ priv struct ImgDeflickerReport {
 priv fn img_deflicker_usage_text() -> str {
     let s: str = "Usage: image deflicker --in DIR --out DIR [options]\n\n"
     s.push("Localized, shot-aware temporal deflicker for a sorted directory of PNG frames.\n")
-    s.push("Keeps at most 2*radius + 1 decoded RGBA8 frames in memory and preserves alpha.\n\n")
+    s.push("Keeps at most 2*radius + 1 decoded 8-bit or 16-bit frames in memory and preserves depth and alpha.\n\n")
     s.push("Options:\n")
     s.push("  --in DIR           Input directory of .png frames (naturally sorted by filename)\n")
     s.push("  --out DIR          Output directory for deflickered .png frames (must differ from --in)\n")
@@ -167,7 +168,7 @@ priv fn img_deflicker_list_pngs(dir: str) -> Vec<str> needs { std.sys.Fs } fails
     let names: Vec<str> = []
     for entry in entries {
         let low = std.text.ascii_lower_str(entry.name)
-        if low.ends_with(".png") { names.push(entry.name.clone()) }
+        if !entry.name.starts_with("._") && low.ends_with(".png") { names.push(entry.name.clone()) }
     }
     if names.is_empty() {
         fail err(ErrorKind.Cli, "no .png frames found in '$dir'")
@@ -237,6 +238,213 @@ priv fn deflicker_expand_cuts(cuts: [u64], n: u64, pad: u64, total: u64) -> Vec<
     out
 }
 
+/// Computes the low-spatial-frequency linear-RGB envelope for one 16-bit sRGB RGBA frame.
+priv fn cli_1122_df_build_env_rgba16(rgba16: [u16], width: u32, height: u32, spec: DeflickerSpec) -> DeflickerEnv {
+    let .Some(need) = df_rgba_byte_len(width, height) else { return df_empty_env() }
+    if rgba16.len() != need { return df_empty_env() }
+    let cs = df_clean_spec(spec, width, height)
+    if cs.strength <= 0.0 || cs.x0 >= cs.x1 || cs.y0 >= cs.y1 { return df_empty_env() }
+    let (grid, eff_sigma) = df_plan_grid(cs, width, height)
+    let cn = grid.dw * grid.dh
+    let pr: Vec<f32> = Vec.with_capacity(cn)
+    let pg: Vec<f32> = Vec.with_capacity(cn)
+    let pb: Vec<f32> = Vec.with_capacity(cn)
+    let wu = width.to_u64()
+    for cy in 0..grid.dh {
+        let sy0 = grid.py0 + cy * grid.scale
+        let sy1 = std.num.min(sy0 + grid.scale, grid.py0 + grid.ph)
+        for cx in 0..grid.dw {
+            let sx0 = grid.px0 + cx * grid.scale
+            let sx1 = std.num.min(sx0 + grid.scale, grid.px0 + grid.pw)
+            let sr = 0.0; let sg = 0.0; let sb = 0.0
+            for sy in sy0..sy1 {
+                let row = sy * wu
+                for sx in sx0..sx1 {
+                    let off = (row + sx) * 4
+                    sr += srgb_u16_to_linear(rgba16[off])
+                    sg += srgb_u16_to_linear(rgba16[off + 1])
+                    sb += srgb_u16_to_linear(rgba16[off + 2])
+                }
+            }
+            let inv = 1.0 / ((sx1 - sx0) * (sy1 - sy0)).to_f64()
+            pr.push((sr * inv).to_f32()); pg.push((sg * inv).to_f32()); pb.push((sb * inv).to_f32())
+        }
+    }
+    let radii = df_box_radii(eff_sigma, std.num.max(grid.dw, grid.dh))
+    DeflickerEnv {
+        grid,
+        r: df_blur_plane(move pr, grid.dw, grid.dh, radii),
+        g: df_blur_plane(move pg, grid.dw, grid.dh, radii),
+        b: df_blur_plane(move pb, grid.dw, grid.dh, radii),
+    }
+}
+
+priv fn cli_1122_df_collect_active(
+    window: [DeflickerFrame], ring16: [Vec<u16>], q: DfQuery, span: (u64, u64), need: u64, radius: u32,
+) -> Option<DfActive> {
+    let (lo, hi) = span
+    let cur_opt: Option<u64> = .None
+    let slots: Vec<u64> = []
+    for i in 0..window.len() {
+        let idx = window[i].index
+        let ok_len = window[i].rgba.len() == need || ring16[i].len() == need
+        if idx < lo || idx >= hi || !ok_len { continue }
+        if idx == q.frame_idx { cur_opt = .Some(i) }
+        let dist = if idx >= q.frame_idx { idx - q.frame_idx } else { q.frame_idx - idx }
+        if df_temporal_weight(dist, radius) > 0.0 { slots.push(i) }
+    }
+    let .Some(cur_slot) = cur_opt else { return .None }
+    for i in 1..slots.len() {
+        let key = slots[i]; let key_idx = window[key].index; let j = i
+        while j > 0 && window[slots[j - 1]].index > key_idx { slots[j] = slots[j - 1]; j -= 1 }
+        slots[j] = key
+    }
+    let weights: Vec<f64> = Vec.with_capacity(slots.len())
+    let wsum = 0.0
+    for k in 0..slots.len() {
+        let idx = window[slots[k]].index
+        let dist = if idx >= q.frame_idx { idx - q.frame_idx } else { q.frame_idx - idx }
+        let wt = df_temporal_weight(dist, radius)
+        weights.push(wt); wsum += wt
+    }
+    if wsum <= 0.0 { return .None }
+    let inv = 1.0 / wsum
+    for wt in mut weights { wt *= inv }
+    .Some(DfActive { cur_slot, slots: move slots, weights: move weights })
+}
+
+@inline
+priv fn cli_1122_df_slot_lin(f8: [u8], f16: [u16], off: u64, lut: [f32]) -> (f64, f64, f64) {
+    if f16.len() > 0 {
+        (srgb_u16_to_linear(f16[off]), srgb_u16_to_linear(f16[off + 1]), srgb_u16_to_linear(f16[off + 2]))
+    } else {
+        (lut[f8[off].to_u64()].to_f64(), lut[f8[off + 1].to_u64()].to_f64(), lut[f8[off + 2].to_u64()].to_f64())
+    }
+}
+
+priv fn cli_1122_df_patch3_mean(f8: [u8], f16: [u16], pos: DfPixelPos, lut: [f32]) -> (f64, f64, f64) {
+    let x0 = if pos.x > 0 { pos.x - 1 } else { 0u64 }
+    let y0 = if pos.y > 0 { pos.y - 1 } else { 0u64 }
+    let x1 = std.num.min(pos.x + 1, pos.width - 1)
+    let y1 = std.num.min(pos.y + 1, pos.height - 1)
+    let sr = 0.0; let sg = 0.0; let sb = 0.0
+    for sy in y0..=y1 {
+        let row = sy * pos.width
+        for sx in x0..=x1 {
+            let (r, g, b) = cli_1122_df_slot_lin(f8, f16, (row + sx) * 4, lut)
+            sr += r; sg += g; sb += b
+        }
+    }
+    let inv = 1.0 / ((x1 - x0 + 1) * (y1 - y0 + 1)).to_f64()
+    (sr * inv, sg * inv, sb * inv)
+}
+
+priv fn cli_1122_df_blend_rgb(
+    window: [DeflickerFrame], ring16: [Vec<u16>], act: DfActive, pos: Option<DfPixelPos>, off: u64, lut: [f32],
+) -> (f64, f64, f64) {
+    let (cr, cg, cb) = match pos {
+        .Some(p) => cli_1122_df_patch3_mean(window[act.cur_slot].rgba.view_of(), ring16[act.cur_slot].view_of(), p, lut)
+        .None => (0.0f64, 0.0f64, 0.0f64)
+    }
+    let ar = 0.0; let ag = 0.0; let ab = 0.0; let wsum = 0.0
+    for k in 0..act.slots.len() {
+        let slot = act.slots[k]
+        let f8 = window[slot].rgba.view_of(); let f16 = ring16[slot].view_of()
+        let mw = match pos {
+            .Some(p) if slot != act.cur_slot => {
+                let (nr, ng, nb) = cli_1122_df_patch3_mean(f8, f16, p, lut)
+                df_motion_weight(df_luma_chroma_diff(nr - cr, ng - cg, nb - cb), p.guard)
+            }
+            _ => 1.0
+        }
+        let ew = act.weights[k] * mw
+        if ew > 0.0 {
+            let (r, g, b) = cli_1122_df_slot_lin(f8, f16, off, lut)
+            ar += r * ew; ag += g * ew; ab += b * ew; wsum += ew
+        }
+    }
+    if wsum <= 0.0 {
+        return cli_1122_df_slot_lin(window[act.cur_slot].rgba.view_of(), ring16[act.cur_slot].view_of(), off, lut)
+    }
+    let inv = 1.0 / wsum
+    (ar * inv, ag * inv, ab * inv)
+}
+
+/// 16-bit counterpart of `deflicker_window_rgba8` supporting 16-bit (and mixed 8/16-bit) windows.
+priv fn cli_1122_deflicker_window_rgba16(
+    window: [DeflickerFrame], ring16: [Vec<u16>], q: DfQuery, spec: DeflickerSpec, cuts: [u64], lut: [f32],
+) -> Vec<u16> {
+    let .Some(need) = df_rgba_byte_len(q.width, q.height) else { return [] }
+    if lut.len() != 256 || ring16.len() != window.len() { return [] }
+    let cs = df_clean_spec(spec, q.width, q.height)
+    let span = df_shot_window(q.frame_idx, q.total_frames, cs.radius, cuts)
+    if span.0 >= span.1 { return [] }
+    let .Some(act) = cli_1122_df_collect_active(window, ring16, q, span, need, cs.radius) else { return [] }
+    let cur8 = window[act.cur_slot].rgba.view_of()
+    let cur16 = ring16[act.cur_slot].view_of()
+    let out: Vec<u16> = if cur16.len() == need {
+        ring16[act.cur_slot].clone()
+    } else {
+        let exp: Vec<u16> = Vec.with_capacity(need)
+        for i in 0..need { exp.push(cur8[i].to_u16() * 257u16) }
+        exp
+    }
+    if act.slots.len() <= 1 || cs.x0 >= cs.x1 || cs.y0 >= cs.y1 { return out }
+    if cs.strength <= 0.0 && cs.blend <= 0.0 { return out }
+
+    let cur_env = window[act.cur_slot].env
+    let smooth_opt: Option<DeflickerEnv> = if cs.strength > 0.0 {
+        if cs.motion_guard > 0.0 { df_accumulate_env_guarded(window, act, cur_env.grid, cs.motion_guard) }
+        else { df_accumulate_env(window, act, cur_env.grid) }
+    } else { .None }
+    let (has_smooth, se) = match smooth_opt { .Some(env) => (true, move env), .None => (false, df_empty_env()) }
+    let g = se.grid; let inv_s = 1.0 / g.scale.to_f64(); let wu = q.width.to_u64()
+    let cur_r = cur_env.r.view_of(); let cur_g = cur_env.g.view_of(); let cur_b = cur_env.b.view_of()
+    let sm_r = se.r.view_of(); let sm_g = se.g.view_of(); let sm_b = se.b.view_of()
+    let roi_w = cs.x1 - cs.x0
+    let ux0: Vec<u64> = Vec.with_capacity(if has_smooth { roi_w } else { 0 })
+    let ux1: Vec<u64> = Vec.with_capacity(if has_smooth { roi_w } else { 0 })
+    let ufx: Vec<f64> = Vec.with_capacity(if has_smooth { roi_w } else { 0 })
+    if has_smooth {
+        for x in cs.x0..cs.x1 {
+            let (i0, i1, fx) = deflicker_axis(((x - g.px0).to_f64() + 0.5) * inv_s - 0.5, g.dw)
+            ux0.push(i0); ux1.push(i1); ufx.push(fx)
+        }
+    }
+    for y in cs.y0..cs.y1 {
+        let row = y * wu
+        let (r0, r1, fy) = if has_smooth {
+            let (j0, j1, f) = deflicker_axis(((y - g.py0).to_f64() + 0.5) * inv_s - 0.5, g.dh)
+            (j0 * g.dw, j1 * g.dw, f)
+        } else { (0u64, 0u64, 0.0f64) }
+        for x in cs.x0..cs.x1 {
+            let fw = df_feather_weight(x, y, cs)
+            let ws = fw * cs.strength; let wb = fw * cs.blend
+            if ws <= 0.0 && wb <= 0.0 { continue }
+            let off = (row + x) * 4
+            let (vr, vg, vb) = cli_1122_df_slot_lin(cur8, cur16, off, lut)
+            if has_smooth && ws > 0.0 {
+                let xi = x - cs.x0; let x0 = ux0[xi]; let x1 = ux1[xi]; let fx = ufx[xi]
+                vr = df_apply_gain(vr, deflicker_lerp_plane(cur_r, r0, r1, x0, x1, fx, fy), deflicker_lerp_plane(sm_r, r0, r1, x0, x1, fx, fy), ws, cs)
+                vg = df_apply_gain(vg, deflicker_lerp_plane(cur_g, r0, r1, x0, x1, fx, fy), deflicker_lerp_plane(sm_g, r0, r1, x0, x1, fx, fy), ws, cs)
+                vb = df_apply_gain(vb, deflicker_lerp_plane(cur_b, r0, r1, x0, x1, fx, fy), deflicker_lerp_plane(sm_b, r0, r1, x0, x1, fx, fy), ws, cs)
+            }
+            if wb > 0.0 {
+                let pos: Option<DfPixelPos> = if cs.motion_guard > 0.0 {
+                    .Some(DfPixelPos { x, y, width: wu, height: q.height.to_u64(), guard: cs.motion_guard })
+                } else { .None }
+                let (ar, ag, ab) = cli_1122_df_blend_rgb(window, ring16, act, pos, off, lut)
+                vr += (ar - vr) * wb; vg += (ag - vg) * wb; vb += (ab - vb) * wb
+            }
+            out[off] = linear_to_srgb_u16(vr)
+            out[off + 1] = linear_to_srgb_u16(vg)
+            out[off + 2] = linear_to_srgb_u16(vb)
+        }
+    }
+    out
+}
+
+
 priv fn img_run_deflicker(args: Vec<str>, start: u64) -> u8
     needs { std.sys.Fs, std.sys.Stdio, Host } fails { Error } {
     let .Some(opts) = img_deflicker_parse_args(args, start)? else {
@@ -257,6 +465,8 @@ priv fn img_run_deflicker(args: Vec<str>, start: u64) -> u8
     let vcuts = deflicker_expand_cuts(opts.cuts.view_of(), n, pad, total)
     let lut = df_srgb_lut()
     let ring: Vec<DeflickerFrame> = Vec.with_capacity(cap)
+    let ring16: Vec<Vec<u16>> = Vec.with_capacity(cap)
+    let layouts: Vec<FlashLimitPngLayout> = Vec.with_capacity(cap)
     let next_load: u64 = 0
     let ring_writes: u64 = 0
     let have_dims = false
@@ -270,37 +480,63 @@ priv fn img_run_deflicker(args: Vec<str>, start: u64) -> u8
         while next_load < hi {
             let src_idx = deflicker_wrap_index(next_load, n, pad)
             let in_path = std.path.join_in(std.path.host_flavor(), opts.in_dir, names[src_idx])
-            let dec = decode_image_rgba(in_path)?
+            let loaded = load_flash_limit_frame(in_path)?
             if !have_dims {
-                if dec.width == 0u32 || dec.height == 0u32 {
+                if loaded.width == 0u32 || loaded.height == 0u32 {
                     fail err(ErrorKind.Cli, "image deflicker: empty frame '$in_path'")
                 }
-                width = dec.width
-                height = dec.height
+                width = loaded.width
+                height = loaded.height
                 if opts.rect is .Some(rc) {
                     img_check_rect(rc, width, height, in_path)?
                 }
                 have_dims = true
-            } else if dec.width != width || dec.height != height {
+            } else if loaded.width != width || loaded.height != height {
                 fail err(ErrorKind.Cli,
-                    "image deflicker: '$in_path' is ${dec.width}x${dec.height}, expected ${width}x${height}")
+                    "image deflicker: '$in_path' is ${loaded.width}x${loaded.height}, expected ${width}x${height}")
             }
-            let prep = df_make_frame(next_load, move dec.rgba, width, height, opts.spec, lut.view_of())
+            let (prep, px16): (DeflickerFrame, Vec<u16>) = match move loaded.pixels {
+                .Rgba8 { data } => (df_make_frame(next_load, move data, width, height, opts.spec, lut.view_of()), [])
+                .Rgba16 { data } => {
+                    let env = cli_1122_df_build_env_rgba16(data.view_of(), width, height, opts.spec)
+                    (DeflickerFrame { index: next_load, rgba: [], env: move env }, move data)
+                }
+            }
             if ring.len() < cap {
-                ring.push(move prep)
+                ring.push(move prep); ring16.push(move px16); layouts.push(loaded.layout)
             } else {
-                ring[ring_writes % cap] = move prep
+                let slot = ring_writes % cap
+                ring[slot] = move prep; ring16[slot] = move px16; layouts[slot] = loaded.layout
             }
             ring_writes += 1
             next_load += 1
         }
-        let q = DfQuery { frame_idx: vt, total_frames: total, width, height }
-        let out_rgba = deflicker_window_rgba8(ring.view_of(), q, opts.spec, vcuts.view_of(), lut.view_of())
-        if out_rgba.is_empty() {
-            fail err(ErrorKind.Io, "image deflicker: failed to process frame $t ('${names[t]}')")
+        let cur_is_16 = false; let any_16 = false; let cur_layout = FlashLimitPngLayout.Rgba
+        for s in 0..ring.len() {
+            if ring[s].index >= lo && ring[s].index < hi && ring16[s].len() > 0 { any_16 = true }
+            if ring[s].index == vt { cur_is_16 = ring16[s].len() > 0; cur_layout = layouts[s] }
         }
+        let q = DfQuery { frame_idx: vt, total_frames: total, width, height }
         let out_path = std.path.join_in(std.path.host_flavor(), opts.out_dir, names[t])
-        save_rgba_png(out_path, width, height, out_rgba)?
+        if !any_16 {
+            let out_rgba = deflicker_window_rgba8(ring.view_of(), q, opts.spec, vcuts.view_of(), lut.view_of())
+            if out_rgba.is_empty() {
+                fail err(ErrorKind.Io, "image deflicker: failed to process frame $t ('${names[t]}')")
+            }
+            save_rgba_png(out_path, width, height, out_rgba)?
+        } else {
+            let out16 = cli_1122_deflicker_window_rgba16(ring.view_of(), ring16.view_of(), q, opts.spec, vcuts.view_of(), lut.view_of())
+            if out16.is_empty() {
+                fail err(ErrorKind.Io, "image deflicker: failed to process frame $t ('${names[t]}')")
+            }
+            if cur_is_16 {
+                cli_1122_write_png16(out_path, width, height, cur_layout, out16.view_of())?
+            } else {
+                let out8: Vec<u8> = Vec.with_capacity(out16.len())
+                for i in 0..out16.len() { out8.push(sample_u16_to_u8(out16[i])) }
+                save_rgba_png(out_path, width, height, out8)?
+            }
+        }
     }
 
     let rep = ImgDeflickerReport {

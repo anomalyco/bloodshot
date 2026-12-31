@@ -28,6 +28,46 @@ Run `./scripts/bloodshot params celadon` after [installing the lesson](first-fil
 
 The CPU [scout](../../../src/host/capture/scout.blood) projects four points on the rim. With these controls, `fastest` moves from frame 46 to 52 and `tightest` from 92 to 98: exactly six frames for a 100 ms slip at 60 fps. Pass the returned `at` list to `--stills` with the same settings. These are bounds on the marked points; check the rest of the silhouette and any occlusion in the pictures.
 
+### Check a foreground obstruction
+
+For a static mesh under a moving pinhole camera, name the instance immediately
+after drawing it. Mark its world-space extremities with the same unique name
+and the actual camera's finder. For example, in `draw`:
+
+```blood
+stage.scene3d.instance(cube,pose,paint)
+stage.scene3d.set_instance_name("Cube")
+stage.scout_obstruction("Cube",cam.finder(stage.canvas.w/stage.canvas.h),corners)
+```
+
+Run `./scripts/bloodshot scout <film>`. `subjects[].in_frame` still measures
+framing alone. The extra `obstruction.samples` rows give frame, subject,
+state, reason, `visible_fraction`, `subject_hits` and `camera_inside`.
+Use `obstruction.at` with `--stills` to review everything except `visible`.
+Use `stage.subject` instead on intentional wipes or to disable the scan.
+Neither verification nor rendering runs the scan.
+
+Each sample compares nearest two-sided triangle depths on an 8×8 grid over
+the marked bounds. Only rays hitting the named mesh count. The fraction
+is the share reaching that mesh first (`visible`, `partially_obscured`,
+`fully_obscured`). Containment uses welded closed components of other
+meshes. Small gaps and thin blockers can fall between rays. Inspect stills
+for lighting, reflections, post effects, overlays and final pixel coverage.
+
+`indeterminate` has a null fraction. Reasons include clipped or behind-eye
+marks, missing or repeated names, zero hits, coincident depths, the eye on a
+surface or inside the subject, and unsupported scenes. The scan conservatively
+rejects even unrelated visible glass, transmission, alpha masks, holdouts,
+material extensions, volumes, special surface draws, sphere clouds, painted
+or deforming meshes, shutter motion and lens effects. A camera-visible spot
+aperture gives `visible_spot_aperture` anywhere in the scene. Hidden spots,
+`Scene3D.project` fields and camera-hidden instances are ignored.
+Supply valid meshes and matching marks for the current frame.
+Limits per sample: 128 draws, 8,192 triangles and 24,576 vertices counted
+per instance, 1,024 UTF-8 bytes per subject name. The first 256 requested
+frame/subject pairs are checked; `skipped` counts the remainder. Narrow the
+frame range to inspect later shots. See the [seven-frame fixture](../../../src/host/capture/obstruction_tests.blood).
+
 - Edits resolve in order. A signed **time** offsets the previous value in whole milliseconds. A signed scalar replaces it. Every invocation here starts with the authored defaults and resolves `lift` to 320 ms.
 - `--around` needs a `TimeParam` with `duration_ms` and a strip or video. `--pad` extends each derived edge. Explicit `--from` or `--to` wins on its side. `--beat` selects a timeline marker instead.
 - To keep and replay a look from the CLI, save a JSON object of overrides and pass `--params-json target/look.json` (further `--set` edits apply last; see below). Native resident playback uses [TakeSource](../../../src/host/io/take_source.blood) and `src/project/media/live_take.blood`.
@@ -56,7 +96,7 @@ Run the pure-Blood [sheet CLI](../../../src/cli/sheet.blood) through the `sheet`
 ./scripts/bloodshot image crop target/near/f90.png --rect 680,200,200,140 --out target/roi.png
 ```
 
-`sheet` accepts a directory, comma-separated images or one `.mp4`/`.mov` (via local `ffmpeg`/`ffprobe`), with `--frames`/`--every`/`--count`, `--tile-w`, `--crop x,y,w,h`, `--gap`, `--ref`, `--ev` and `--transfer agx|srgb|linear`. `image` forwards to `sheet image` and provides `crop`, `grid` (`--step`, `--major` in unsigned integer pixels, defaults `100` and `500`), `probe` (`--rect`, `--json`, keeping linear EXR floats; dominant hue in [`image_probe`](../../../src/host/image/image_probe.blood) uses a chroma-weighted 36-bin (10°) circular hue histogram smoothed with `[1, 2, 1]` and averaged within ±20° of the modal peak, capping HDR highlight weight at `1.0`, so bimodal scenes like warm-gold + cool-blue report the true dominant hue accurately), `exr2png` and [`deflicker`](../../../src/host/image/image_deflicker_cli.blood). For localized, shot-aware temporal deflicker on a naturally sorted `.png` directory (bounded `2 * radius + 1` RGBA8 window, preserving alpha), run `./scripts/bloodshot image deflicker --in DIR --out DIR` (`--out` must differ from `--in`) with optional `--rect x,y,w,h` (outside pixels stay byte-identical), `--feather PX` (default `32`), `--radius N` (`0..120`, default `3`), `--sigma PX` (`>= 0`, default `16.0`), `--strength F` (`0..1`, default `1.0`), `--blend F` (`0..1`, default `0.0`), `--max-gain F` (`>= 1`, clamps gain to `[1/r, r]`, default `2.0`), `--cuts f1,f2,...` (0-based first frame of each new shot; no bleed across cuts) and `--json`. For a cold replay with receipt hashes, run the pure-Blood `proof` helper (uses `ffmpeg`): `./scripts/bloodshot proof copper_relay target/contact --at 89,90,94 --size 960x540 --scale 1 --samples 8 --replay 90` (`--against` checks a prior receipt; its `--at` takes **frame numbers**).
+`sheet` accepts a directory, comma-separated images or one `.mp4`/`.mov` (via local `ffmpeg`/`ffprobe`), with `--frames`/`--every`/`--count`, `--tile-w`, `--crop x,y,w,h`, `--gap`, `--ref`, `--ev` and `--transfer agx|srgb|linear`. `image` forwards to `sheet image` and provides `crop`, `grid` (`--step`, `--major` in unsigned integer pixels, defaults `100` and `500`), `probe` (`--rect`, `--json`, keeping linear EXR floats; dominant hue in [`image_probe`](../../../src/host/image/image_probe.blood) uses a chroma-weighted 36-bin (10°) circular hue histogram smoothed with `[1, 2, 1]` and averaged within ±20° of the modal peak, capping HDR highlight weight at `1.0`, so bimodal scenes like warm-gold + cool-blue report the true dominant hue accurately), `exr2png` and [`deflicker`](../../../src/host/image/image_deflicker_cli.blood). For localized, shot-aware temporal deflicker on a naturally sorted `.png` directory (bounded `2 * radius + 1` window of 8-bit or 16-bit frames, preserving 16-bit PNG depth, channel layout and alpha; 8-bit inputs stay RGBA8), run `./scripts/bloodshot image deflicker --in DIR --out DIR` (`--out` must differ from `--in`) with optional `--rect x,y,w,h` (outside pixels stay byte-identical), `--feather PX` (default `32`), `--radius N` (`0..120`, default `3`), `--sigma PX` (`>= 0`, default `16.0`), `--strength F` (`0..1`, default `1.0`), `--blend F` (`0..1`, default `0.0`), `--max-gain F` (`>= 1`, clamps gain to `[1/r, r]`, default `2.0`), `--cuts f1,f2,...` (0-based first frame of each new shot; no bleed across cuts) and `--json`. For a cold replay with receipt hashes, run the pure-Blood `proof` helper (uses `ffmpeg`): `./scripts/bloodshot proof copper_relay target/contact --at 89,90,94 --size 960x540 --scale 1 --samples 8 --replay 90` (`--against` checks a prior receipt; its `--at` takes **frame numbers**).
 
 ## Inspect a detail
 

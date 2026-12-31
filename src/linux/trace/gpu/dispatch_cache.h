@@ -10,7 +10,7 @@ enum : uint64_t { MapsOn=1ull, GlossOn=2ull, GlassOn=4ull, DetailOn=8ull, CoatOn
        HoldoutOn=1048576ull, EnvLinearOn=2097152ull, PrioOn=4194304ull,
        Paged=8388608ull, FireOn=16777216ull, MediaOn=33554432ull, MediumOn=67108864ull,
        MedAnalyticOn=134217728ull, MedTlasOn=268435456ull, MedLitOn=536870912ull,
-       MatteOn=1073741824ull, FogAirExtOn=1ull<<31, GroupsOn=1ull<<32, SpheresOn=1ull<<33, Cache=12ull };
+       MatteOn=1073741824ull, FogAirExtOn=1ull<<31, GroupsOn=1ull<<32, SpheresOn=1ull<<33, MatExtOn=1ull<<34, Cache=12ull };
 typedef struct {
   uint64_t used;
   uint64_t key;
@@ -147,6 +147,16 @@ static uint64_t capability(const Exposure *e) {
         key|=PrioOn;
         if (m->medium.w==1.f && m->media.w==0.f) key|=GlassOn;
       }
+      if (pt_mat_ext_full(me)) {
+        key|=MatExtOn;
+        if (me->present_bits || me->weave_warp) key|=MapsOn;
+        if (me->present_bits&BS_MAT_EXT_BIT_CLEARCOAT) key|=GlossOn|CoatOn;
+        if (me->present_bits&BS_MAT_EXT_BIT_FUZZ_WEIGHT) key|=FuzzOn;
+        if (me->present_bits&(BS_MAT_EXT_BIT_WEAR|BS_MAT_EXT_BIT_WEATHERING)) key|=DetailOn;
+        if ((me->present_bits&BS_MAT_EXT_BIT_HEIGHT_SCALE) && m->aux_maps.z>0.f) key|=PomOn;
+        if (me->weather_flags&(BS_WEATHER_MOTTLE|BS_WEATHER_TOP|BS_WEATHER_GRIME)) key|=DetailOn;
+        if (me->fiber_tt&0x00ff00ffu) key|=GlossOn;
+      }
     }
     if (m->medium.w>1) key|=GlassOn;
     if (m->maps.x || m->maps.y || m->maps.z || m->pbr.x || m->pbr.y || m->pbr.z ||
@@ -207,7 +217,9 @@ static Kernels *compile(Compute *g,SharedCache *sc,uint64_t key,bool seed,bool b
     const char *med=key&MediumOn ? medium_wgsl : medium_stub;
     size_t medlen=(key&MediumOn ? sizeof medium_wgsl : sizeof medium_stub)-1u;
     const char *sp=key&SpheresOn ? spheres_wgsl : spheres_stub;
-    size_t splen=(key&SpheresOn ? sizeof spheres_wgsl : sizeof spheres_stub);
+    size_t splen=(key&SpheresOn ? sizeof spheres_wgsl : sizeof spheres_stub)-1u;
+    const char *me=key&MatExtOn ? mat_ext_wgsl : mat_ext_stub;
+    size_t melen=(key&MatExtOn ? sizeof mat_ext_wgsl : sizeof mat_ext_stub);
     char med_cfg[128]="";
     size_t mclen=0;
     if (key&MediumOn) {
@@ -220,7 +232,7 @@ static Kernels *compile(Compute *g,SharedCache *sc,uint64_t key,bool seed,bool b
       mclen=(size_t)mc;
     }
     size_t tlen=strlen(thermal),mlen=strlen(media_hdr),mtlen=strlen(matte_hdr),glen=strlen(grp_hdr),flen=strlen(fa_hdr),hlen=strlen(header);
-    char *source=malloc(1024+tlen+mlen+mtlen+glen+flen+mclen+hlen+(sizeof kernels-1u)+medlen+splen);
+    char *source=malloc(1024+tlen+mlen+mtlen+glen+flen+mclen+hlen+(sizeof kernels-1u)+medlen+splen+melen);
     if (!source) return NULL;
     int n=0;
     for (unsigned i=0;i<sizeof wgsl_flags/sizeof wgsl_flags[0];i++) {
@@ -245,7 +257,9 @@ static Kernels *compile(Compute *g,SharedCache *sc,uint64_t key,bool seed,bool b
     memcpy(source+pos,kernels,sizeof kernels-1u);
     pos+=sizeof kernels-1u;
     memcpy(source+pos,med,medlen);
-    memcpy(source+pos+medlen,sp,splen);
+    pos+=medlen;
+    memcpy(source+pos,sp,splen);
+    memcpy(source+pos+splen,me,melen);
     bool ok=(p->path || (p->path=bs_wgsl(g,source,"trace"))!=NULL) &&
             (!seed || p->seed || (p->seed=bs_wgsl(g,source,"seed"))!=NULL) &&
             (!bake || p->bake || (p->bake=bs_wgsl(g,source,"bake"))!=NULL);

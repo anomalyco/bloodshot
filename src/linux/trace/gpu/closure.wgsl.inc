@@ -68,51 +68,67 @@ fn finish(id:u32,s:Surface,view:vec3f)->Closure {
         return l;
     }
     l.through=max(0.,m.lamp.z);
+    if(hasMatExt) {meCloReset(m);}
+    let mf=meFinishInit(m,&l);
     var under=peak(l.kd);
     if(hasGloss) {
-        let n=m.film.w;
+        let n=select(m.film.w,mf.baseIor,hasMatExt);
+        let coatW=select(m.finish.x,mf.coatW,hasMatExt);
+        let coatIor=select(m.coat.w,mf.coatIor,hasMatExt);
         var f0=sq((1.-n)/(1.+n));
         var alpha=sq(s.rough);
         var rough=s.rough;
         var coatRough=s.coatRough;
-        if(hasCoat && m.finish.x>0.) {
-            l.coat=m.finish.x;
+        var coatAddFull=0.;
+        if(hasCoat && coatW>0.) {
+            l.coat=coatW;
             if(l.through>0. && s.footprint>0.) {
                 let fp=saturate(s.footprint*18.);
                 coatRough=sqrt(saturate(coatRough*coatRough+fp*fp*.14));
             }
-            let q=n/m.coat.w;
+            let q=n/coatIor;
             f0=mix(f0,sq((1.-q)/(1.+q)),l.coat);
             let coatAdd=select(sq(sq(coatRough)),max(0.,sq(sq(coatRough))-s.coatWiden),hasSpecAa);
-            alpha=sqrt(min(1.,sq(alpha)+2.*l.coat*coatAdd));
+            coatAddFull=2.*l.coat*coatAdd;
+            alpha=sqrt(min(1.,sq(alpha)+coatAddFull));
             rough=sqrt(alpha);
         }
-        let sw=select(1.,max(0.,m.surface.z),inst);
-        let st=select(vec3f(1),saturate(m.spec_tint.xyz),inst);
-        let dielectric=min(1.,f0*sw);
-        let wetScale=1.-.94*s.water;
-        let dielF0=min(vec3f(1),dielectric*st);
-        l.tailDiel=min(1.,sw*saturate(25.*f0));
-        l.f0Diel=dielF0*wetScale;
-        l.tail=mix(l.tailDiel,1.,s.metal);
-        l.f0=mix(dielF0,s.base,s.metal)*wetScale;
         l.kd*=1.-s.metal;
         under=peak(l.kd);
-        if(peak(l.f0)>0. || l.tail>0. || l.coat>0.) {
-            let aniso=m.optic.x;
-            let a=sqrt(1.-.92*abs(aniso));
-            let axis=max(vec2f(.0004),alpha*vec2f(1./a,a));
-            l.alpha=select(axis,axis.yx,aniso<0.);
-            let e=energy(l.view,rough,aniso);
-            l.boost=1.+l.f0*((1.-e.x)/max(.0001,e.x));
-            let albedo=l.boost*(l.f0*e.x+(1.-l.f0)*(l.tail*e.y));
-            // Only the dielectric share sits above the (1 - metallic) diffuse substrate.
-            let dielBoost=1.+l.f0Diel*((1.-e.x)/max(.0001,e.x));
-            let dielAlbedo=dielBoost*(l.f0Diel*e.x+(1.-l.f0Diel)*(l.tailDiel*e.y));
-            l.remaining=saturate(1.-dielAlbedo);
-            if(s.metal>0. && s.metal<1.) {
-                l.remaining=min(l.remaining,saturate((1.-albedo)/(1.-s.metal)));
+        var specOn=false;
+        var albedo=vec3f(0.);
+        if(hasMatExt) {
+            let ms=meFinishSpec(&l,s,mf,f0,alpha,rough,coatAddFull);
+            albedo=ms.xyz;specOn=ms.w>0.;
+        } else {
+            let sw=select(1.,max(0.,m.surface.z),inst);
+            let st=select(vec3f(1),saturate(m.spec_tint.xyz),inst);
+            let dielectric=min(1.,f0*sw);
+            let wetScale=1.-.94*s.water;
+            let dielF0=min(vec3f(1),dielectric*st);
+            l.tailDiel=min(1.,sw*saturate(25.*f0));
+            l.f0Diel=dielF0*wetScale;
+            l.tail=mix(l.tailDiel,1.,s.metal);
+            l.f0=mix(dielF0,s.base,s.metal)*wetScale;
+            if(peak(l.f0)>0. || l.tail>0. || l.coat>0.) {
+                specOn=true;
+                let aniso=m.optic.x;
+                let a=sqrt(1.-.92*abs(aniso));
+                let axis=max(vec2f(.0004),alpha*vec2f(1./a,a));
+                l.alpha=select(axis,axis.yx,aniso<0.);
+                let e=energy(l.view,rough,aniso);
+                l.boost=1.+l.f0*((1.-e.x)/max(.0001,e.x));
+                albedo=l.boost*(l.f0*e.x+(1.-l.f0)*(l.tail*e.y));
+                // Only the dielectric share sits above the (1 - metallic) diffuse substrate.
+                let dielBoost=1.+l.f0Diel*((1.-e.x)/max(.0001,e.x));
+                let dielAlbedo=dielBoost*(l.f0Diel*e.x+(1.-l.f0Diel)*(l.tailDiel*e.y));
+                l.remaining=saturate(1.-dielAlbedo);
+                if(s.metal>0. && s.metal<1.) {
+                    l.remaining=min(l.remaining,saturate((1.-albedo)/(1.-s.metal)));
+                }
             }
+        }
+        if(specOn) {
             var coatR=vec3f(0);
             var trans=vec3f(1);
             if(hasCoat && l.coat>0.) {
@@ -133,23 +149,29 @@ fn finish(id:u32,s:Surface,view:vec3f)->Closure {
                 l.pc=0.;
                 l.ps=0.;
             }
+            if(hasMatExt && mf.fiberCloth && l.ps==0. && l.pc==0.) {
+                l.kd*=l.remaining;l.remaining=vec3f(1.);
+            }
         }
     }
-    if(hasFuzz && inst && m.fuzz.w>0.) {
-        let fw=saturate(m.fuzz.w);
-        let ltc=fuzzLtcLookup(l.view.z,clamp(m.surface.x,.01,1.));
-        if(ltc.x>=1.e-5 && ltc.z>=1.e-5) {
-            let fc=saturate(m.fuzz.xyz);
-            l.fuzzWeight=fw;
-            l.fuzzColor=fc;
-            l.fuzzLtc=ltc;
-            let wf=fw*ltc.z*peak(fc);
-            let wu=(1.-fw*ltc.z)*under;
-            if(wf>1.e-6) {
-                let pf=select(clamp(wf/(wf+wu),.05*fw,.95),1.,wu<=1.e-6);
-                l.pf=pf;
-                let keep=1.-pf;
-                l.pc*=keep; l.ps*=keep;
+    if(hasFuzz && inst) {
+        let fp=meFuzzParams(m);
+        if(fp.w>0.) {
+            let fw=saturate(fp.w);
+            let ltc=fuzzLtcLookup(l.view.z,clamp(meFuzzRough(m),.01,1.));
+            if(ltc.x>=1.e-5 && ltc.z>=1.e-5) {
+                let fc=select(fp.xyz,fp.xyz*s.ao,hasMatExt);
+                l.fuzzWeight=fw;
+                l.fuzzColor=fc;
+                l.fuzzLtc=ltc;
+                let wf=fw*ltc.z*peak(fc);
+                let wu=(1.-fw*ltc.z)*under;
+                if(wf>1.e-6) {
+                    let pf=select(clamp(wf/(wf+wu),.05*fw,.95),1.,wu<=1.e-6);
+                    l.pf=pf;
+                    let keep=1.-pf;
+                    l.pc*=keep; l.ps*=keep;
+                }
             }
         }
     }
@@ -218,26 +240,34 @@ fn evaluate(l:Closure,world:vec3f,axes:mat3x3f)->Eval {
     let pd=max(0.,1.-l.ps-l.pc-pf);
     var e=Eval();
     if(d.z>0. || l.through>0.) {
-        let diffuse=select(l.through,1.-l.through,d.z>=0.)*abs(d.z)/pi;
+        var diffuse=select(l.through,1.-l.through,d.z>=0.)*abs(d.z)/pi;
+        if(hasMatExt && d.z<0.) {diffuse=meTransPdf(l.view,d,l.through);}
         var kd=l.kd*l.remaining;
         if(d.z<0. && l.through>0.) {kd*=pow(saturate(l.kd/max(peak(l.kd),1.e-4)),vec3f(.42));}
         e=Eval(kd*diffuse,vec3f(0),diffuse*pd);
         if(l.kind<0.) {e.matte=rock(l,d);return e;}
         if(hasGloss && d.z>0. && l.ps>0.) {
             let h=unit(l.view+d);
-            let pdf=density(l.view,h,l.alpha);
-            let vh=saturate(dot(l.view,h));let cosI=1.-vh;
-            let p5=sq(sq(cosI))*cosI;
-            let f=mix(l.f0,vec3f(1),l.tail*p5);
-            let fd=mix(l.f0Diel,vec3f(1),l.tailDiel*p5);
-            let diffScale=min(1.-fd,l.remaining);
+            var pdf=0.;var diffScale=l.remaining;var gloss=vec3f(0.);
+            if(hasMatExt) {
+                let mg=meEvalGloss(l,d,h);
+                gloss=mg.gloss;diffScale=mg.diffScale;pdf=mg.pdf;
+            } else {
+                pdf=density(l.view,h,l.alpha);
+                let vh=saturate(dot(l.view,h));let cosI=1.-vh;
+                let p5=sq(sq(cosI))*cosI;
+                let f=mix(l.f0,vec3f(1),l.tail*p5);
+                let fd=mix(l.f0Diel,vec3f(1),l.tailDiel*p5);
+                diffScale=min(1.-fd,l.remaining);
+                gloss=pdf*f*smith(d,l.alpha)*l.boost;
+            }
             e.pdf+=l.ps*pdf;
             if(l.diffuseRough>0.) {
                 e.matte=eonDiffuse(l.kd,l.diffuseRough,d,l.view,d.z,l.view.z)*diffScale*(1.-l.through)*coat;
             } else {
                 e.matte=l.kd*diffScale*diffuse*coat;
             }
-            e.spec=pdf*f*smith(d,l.alpha)*l.boost*coat;
+            e.spec=gloss*coat;
             if(hasDetail && l.kind==0. && objects[l.id].cone.w==8. && !(hasFuzz && l.fuzzWeight>0.)) {
                 let power=2./(1.+sqrt(l.alpha.x*l.alpha.y));
                 let pile=(2.+power)*pow(saturate(1.-h.z*h.z),.5*power)/tau;
@@ -257,7 +287,7 @@ fn evaluate(l:Closure,world:vec3f,axes:mat3x3f)->Eval {
         let vc=l.coatView;let hc=unit(vc+dcDir);
         let axis=vec2f(l.gloss);
         let dc=density(vc,hc,axis);
-        e.spec+=dc*l.coat*reflectance(l.id,saturate(dot(vc,hc)))*smith(dcDir,axis)*l.coatBoost;
+        e.spec+=dc*l.coat*reflectanceExt(l.id,saturate(dot(vc,hc)),l.coat,meCoatParam(l.id).w,meFilmNm(l.id))*smith(dcDir,axis)*l.coatBoost;
         e.pdf+=l.pc*dc;
     }
     if(hasFuzz && l.fuzzWeight>0.) {
@@ -285,9 +315,11 @@ fn scatter(l:Closure,n:Net,key:u32,z:f32,axes:mat3x3f)->vec3f {
         if(hasCoat && l.coat>0. && z<l.pc) {
             return l.coatAxes*reflect(-l.coatView,normalSample(l.coatView,vec2f(l.gloss),xy));
         }
+        if(hasMatExt) {return meScatterGloss(l,a,b,z,xy,axes);}
         return axes*reflect(-l.view,normalSample(l.view,l.alpha,xy));
     }
     let side=select(-1.,1.,z<(1.-pf)-l.through*max(0.,1.-pf-l.ps-l.pc));
+    if(hasMatExt && side<0.) {return meScatterTrans(l,a,b,z,pf,xy,axes);}
     return axes*vec3f(xy,side*sqrt(1.-b));
 }
 fn dielectric(c:f32,eta:f32,ct:f32)->f32 {

@@ -3,6 +3,7 @@
 // Mirrors src/mac/pathtrace_spheres_mac.m and
 // src/mac/shaders/pathtrace_spheres.metal.inc (zero cost when absent).
 #include "spheres.h"
+#include "mat_ext.h"
 #include <stdio.h>
 
 #pragma GCC visibility push(hidden)

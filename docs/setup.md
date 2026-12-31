@@ -171,6 +171,18 @@ Run the one-command setup from the checkout in PowerShell (5.1 or 7):
 .\scripts\bloodshot.cmd warmup
 ```
 
+On Windows x64, `bloodshot.cmd`, `scripts/view`, `scripts/measure` and the
+Windows CLI packager ask Clang about the current host on each invocation.
+They keep Blood's `x86-64-v3` default when the CPU and OS support it and
+use `BLOOD_CPU=generic` if any feature is missing or the probe fails. This
+avoids `0xC000001D` on older CPUs without rebuilding the standard library.
+Cached executables with a missing or different `.cpu` marker are rebuilt;
+run `warmup` again before using `BLOODSHOT_PREBUILT_ONLY=1`.
+
+An explicit `BLOOD_CPU` takes precedence. Set `$env:BLOOD_CPU = 'generic'`
+in PowerShell (or `export BLOOD_CPU=generic` in Git Bash) for direct
+`blood.exe` builds on older machines or to package a CLI for older hosts.
+
 Or run `.\scripts\bloodshot.cmd setup` (or `./scripts/bloodshot setup` in Git
 Bash), which installs `.toolchain/` via `install-toolchain.sh` and then chains
 `windows-setup.ps1`. Setup never changes global tools, the registry or your user
