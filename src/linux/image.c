@@ -76,8 +76,26 @@ static unsigned orientation(const uint8_t *data, size_t size) {
   }
   return 0;
 }
-uint64_t bloodshot_image_open_slice(const uint8_t *path, uint64_t len,
-                                       uint64_t *meta, uint64_t cap) {
+// Drops PNG color-space chunks in place; caller must validate with orientation() first.
+static size_t strip_png_color(uint8_t *data, size_t size) {
+  size_t out = 8;
+  for (size_t pos = 8; pos <= size - 12;) {
+    const size_t chunk = (size_t)12 + png_get_uint_32(data + pos);
+    const uint8_t *tag = data + pos + 4;
+    const bool end = !memcmp(tag, "IEND", 4);
+    if (memcmp(tag, "cICP", 4) && memcmp(tag, "cHRM", 4) &&
+        memcmp(tag, "gAMA", 4) && memcmp(tag, "iCCP", 4) &&
+        memcmp(tag, "sRGB", 4)) {
+      if (out != pos) memmove(data + out, data + pos, chunk);
+      out += chunk;
+    }
+    if (end) break;
+    pos += chunk;
+  }
+  return out;
+}
+static uint64_t image_open_slice(const uint8_t *path, uint64_t len,
+                                 uint64_t *meta, uint64_t cap, bool raw_rgb) {
   if (!path || !len || len >= 4096 || memchr(path, 0, len) || !meta || cap < 3)
     return 0;
   char name[4096];
@@ -109,7 +127,10 @@ uint64_t bloodshot_image_open_slice(const uint8_t *path, uint64_t len,
       goto bad;
   } else {
     turn = read_ok ? orientation(data, size) : 0;
-    if (!turn || turn > 8 || !png_image_begin_read_from_memory(&im, data, size))
+    if (!turn || turn > 8)
+      goto bad;
+    const size_t png_size = raw_rgb ? strip_png_color(data, size) : size;
+    if (!png_image_begin_read_from_memory(&im, data, png_size))
       goto bad;
     im.format = PNG_FORMAT_RGBA;
     // Treat untagged 16-bit PNGs (no sRGB/gAMA chunk) as sRGB, matching macOS
@@ -151,6 +172,14 @@ bad:
   free(pixels);
   png_image_free(&im);
   return 0;
+}
+uint64_t bloodshot_image_open_slice(const uint8_t *path, uint64_t len,
+                                    uint64_t *meta, uint64_t cap) {
+  return image_open_slice(path, len, meta, cap, false);
+}
+uint64_t bloodshot_image_open_raw_slice(const uint8_t *path, uint64_t len,
+                                        uint64_t *meta, uint64_t cap) {
+  return image_open_slice(path, len, meta, cap, true);
 }
 
 #pragma GCC visibility push(hidden)
