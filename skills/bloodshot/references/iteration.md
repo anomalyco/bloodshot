@@ -28,6 +28,44 @@ Run `./scripts/bloodshot params celadon` after [installing the lesson](first-fil
 
 The CPU [scout](../../../src/host/capture/scout.blood) projects four points on the rim. With these controls, `fastest` moves from frame 46 to 52 and `tightest` from 92 to 98: exactly six frames for a 100 ms slip at 60 fps. Pass the returned `at` list to `--stills` with the same settings. These are bounds on the marked points; check the rest of the silhouette and any occlusion in the pictures.
 
+### Check a foreground obstruction
+
+For a static mesh under a moving pinhole camera, name the instance immediately
+after drawing it. Mark its world-space extremities with the same unique name
+and the actual camera's finder. For example, in `draw`:
+
+```blood
+stage.scene3d.instance(cube,pose,paint)
+stage.scene3d.set_instance_name("Cube")
+stage.scout_obstruction("Cube",cam.finder(stage.canvas.w/stage.canvas.h),corners)
+```
+
+Run `./scripts/bloodshot scout <film>`. `subjects[].in_frame` still measures
+framing alone. The extra `obstruction.samples` rows give frame, subject,
+state, reason, `visible_fraction`, `subject_hits` and `camera_inside`.
+Use `obstruction.at` with `--stills` to review everything except `visible`.
+Use `stage.subject` instead on intentional wipes or to disable the scan.
+Neither verification nor rendering runs the scan.
+
+Each sample compares nearest two-sided triangle depths on an 8×8 grid over
+the marked bounds. Only rays hitting the named mesh count. The fraction
+is the share reaching that mesh first (`visible`, `partially_obscured`,
+`fully_obscured`). Containment uses welded closed components of other
+meshes. Small gaps and thin blockers can fall between rays. Inspect stills
+for lighting, reflections, post effects, overlays and final pixel coverage.
+
+`indeterminate` has a null fraction. Reasons include clipped or behind-eye
+marks, missing or repeated names, zero hits, coincident depths, the eye on a
+surface or inside the subject, and unsupported scenes. The scan conservatively
+rejects even unrelated visible glass, transmission, alpha masks, holdouts,
+material extensions, volumes, special surface draws, sphere clouds, painted
+or deforming meshes, shutter motion and lens effects. Camera-hidden instances
+are ignored. Supply valid meshes and matching marks for the current frame.
+Limits per sample: 128 draws, 8,192 triangles and 24,576 vertices counted
+per instance, 1,024 UTF-8 bytes per subject name. The first 256 requested
+frame/subject pairs are checked; `skipped` counts the remainder. Narrow the
+frame range to inspect later shots. See the [seven-frame fixture](../../../src/host/capture/obstruction_tests.blood).
+
 - Edits resolve in order. A signed **time** offsets the previous value in whole milliseconds. A signed scalar replaces it. Every invocation here starts with the authored defaults and resolves `lift` to 320 ms.
 - `--around` needs a `TimeParam` with `duration_ms` and a strip or video. `--pad` extends each derived edge. Explicit `--from` or `--to` wins on its side. `--beat` selects a timeline marker instead.
 - To keep and replay a look from the CLI, save a JSON object of overrides and pass `--params-json target/look.json` (further `--set` edits apply last; see below). Native resident playback uses [TakeSource](../../../src/host/io/take_source.blood) and `src/project/media/live_take.blood`.
