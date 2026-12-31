@@ -5,9 +5,9 @@
 /// `PictureQaScanner` cell (which guarantees `min(up, dn) <= max_per_sec` for all future
 /// dark or neutral frames, even when a bright object vacates a pixel immediately).
 /// Offending upward transitions are damped on the current frame alone via:
-/// - a C1-continuous, monotonic linear-luminance soft-knee highlight ceiling (leaving
-///   dark pixels below the knee completely untouched, so vacated backgrounds have zero
-///   ghost trail), and
+/// - a C1-continuous, monotonic, dark-floor-preserving linear-luminance gain (preserving
+///   internal highlight-vs-midtone shading while leaving dark pixels below the floor completely
+///   untouched, so vacated backgrounds have zero ghost trail), and
 /// - a luminance-preserving, continuous red-excess attenuation toward each pixel's own
 ///   achromatic luminance (leaving pixels with `R <= G + B` untouched).
 /// Both attenuation fields are feathered outward with `feather_attenuation_mask` and
@@ -17,12 +17,14 @@ namespace bloodshot
 
 priv const FLASH_LIMIT_ENV_RELEASE_S: f64 = 0.12
 priv const FLASH_LIMIT_ENV_FLOOR: f32 = 1.0e-3f32
-priv const FLASH_LIMIT_CONTRAST_BISECT_STEPS: u64 = 10u64
-priv const FLASH_LIMIT_KNEE_FRAC: f64 = 0.25
-/// Minimum contrast-mode feather halo in multiples of `max(cell_w, cell_h)` when `feather_px > 0`.
-/// `feather_attenuation_mask` splits `eff` into an `eff / 2` max-dilation and a 3-pass box blur
-/// of total half-width `eff / 2` (quadratic B-spline, 10%-90% ramp `~0.45 * eff`), so `3` cells
-/// yields a `> 1`-cell-wide C1 ramp while keeping `mask[p] >= cell_m[c]` inside every cell `c`.
+priv const FLASH_LIMIT_CONTRAST_BISECT_STEPS: u64 = 12u64
+/// Linear-luminance floor left untouched by contrast-mode gain (covers dark backgrounds up to
+/// ~0.01 linear / sRGB 26 so vacated pixels show zero darkening halo), tapered to 0 as gain -> 0.
+priv const FLASH_LIMIT_DARK_FLOOR: f64 = 0.012
+priv const FLASH_LIMIT_FLOOR_GAIN_CAP: f64 = 0.25
+/// Minimum feather halo in multiples of `max(cell_w, cell_h)` when `feather_px > 0`.
+/// `feather_attenuation_mask` uses an exact Euclidean triweight envelope of radius `eff`, so `3`
+/// cells yields a `> 1`-cell-wide smooth ramp while keeping `mask[p] >= cell_m[c]` inside cell `c`.
 priv const FLASH_LIMIT_CONTRAST_FEATHER_CELLS: u64 = 3u64
 /// Solve-target headroom beyond `flash_safe_thresholds` so 8-bit quantization and 4:2:0
 /// H.264/HEVC chroma subsampling cannot push a limited cell back over the WCAG threshold.
@@ -32,21 +34,25 @@ priv const FLASH_LIMIT_CONTRAST_RED_DELTA_MARGIN: f32 = 5.0f32
 priv const FLASH_LIMIT_CONTRAST_VERIFY_RED_RATIO_MARGIN: f32 = 0.03f32
 priv const FLASH_LIMIT_CONTRAST_REFINE_STEP: f32 = 0.08f32
 
-/// C1-continuous, strictly monotonic soft-knee highlight ceiling in linear luminance.
-/// `atten = 0` is the exact identity; `atten = 1` maps everything to `0`; for `atten` in
-/// `(0, 1)`, output is strictly bounded by `cap = 1 - atten` and equals `y` for `y <= knee`.
+/// C1-continuous, shading-preserving linear-luminance gain with an untouched dark floor.
+/// `atten = 0` is the exact identity; `atten = 1` maps everything to `0`; strictly increasing in
+/// `y` and non-increasing in `atten`, with `0 <= out <= y` and constant slope `1 - atten` above
+/// `2 * floor_y` so bright shaded objects retain internal contrast instead of flattening to grey.
 @inline
 priv fn FlashLimiter.soft_knee_luma(y: f64, atten: f64) -> f64 {
     if !std.f64.is_finite(y) || y <= 0.0 { return 0.0 }
     if atten <= 0.0 { return y }
     if atten >= 1.0 { return 0.0 }
-    let cap = 1.0 - atten
-    let knee_w = std.f64.min(FLASH_LIMIT_KNEE_FRAC * cap, atten)
-    let knee = cap - knee_w
-    if y <= knee { return y }
-    if knee_w <= 1.0e-12 { return cap }
-    let t = y - knee
-    knee + knee_w * t / (t + knee_w)
+    let gain = 1.0 - atten
+    let g2 = gain * gain
+    // Lift the untouched floor smoothly as gain -> 1 so faint release tails leave steady tones alone.
+    let floor_y = std.f64.max(std.f64.min(FLASH_LIMIT_DARK_FLOOR, FLASH_LIMIT_FLOOR_GAIN_CAP * gain), g2 * g2)
+    if y <= floor_y { return y }
+    let t = y - floor_y
+    if floor_y > 1.0e-12 && t < floor_y {
+        return y - atten * t * t / (2.0 * floor_y)
+    }
+    1.5 * floor_y * atten + gain * y
 }
 
 /// Applies current-frame-only highlight compression followed by luminance-preserving
@@ -145,10 +151,10 @@ priv fn FlashLimiter.cell_mean_compressed(
 priv fn FlashLimiter.solve_contrast_luma(
     sc: PictureQaScanner, rgb: [u8], gx: u64, gy: u64, target_l: f32,
 ) -> f32 {
-    let cap_hi = std.num.clamp<f32>(target_l, 0.0f32, 1.0f32)
-    let hi: f32 = 1.0f32 - cap_hi
-    if hi <= 0.0f32 { return 0.0f32 }
+    if target_l >= 1.0f32 { return 0.0f32 }
+    if target_l <= 0.0f32 { return 1.0f32 }
     let lo: f32 = 0.0f32
+    let hi: f32 = 1.0f32
     for _ in 0..FLASH_LIMIT_CONTRAST_BISECT_STEPS {
         let mid = 0.5f32 * (lo + hi)
         let mean = FlashLimiter.cell_mean_compressed(sc, rgb, gx, gy, mid, 0.0f32)
@@ -305,8 +311,9 @@ priv fn FlashLimitPixels.compress_current(
 /// to stay on the dilated branch of `feather_attenuation_mask`), so the visible 10%-90% ramp spans
 /// roughly `feather_px` and at least a full analysis cell, preventing rectangular tile edges.
 /// Explicit `feather_px == 0` stays strictly unfeathered.
-/// Effective outward feather radius in pixels shared by `build_contrast_mask` and lookahead.
-priv fn contrast_effective_feather_px(lim: FlashLimiter) -> u64 {
+/// Effective outward feather radius in pixels scaled to at least `3` analysis cells when
+/// `feather_px > 0` (`req_scale = 1` for blend, `2` for contrast). `feather_px == 0` stays `0`.
+priv fn flash_effective_feather_px(lim: FlashLimiter, req_scale: u64) -> u64 {
     if lim.feather_px == 0u32 { return 0u64 }
     let wu = lim.width.to_u64()
     let hu = lim.height.to_u64()
@@ -316,8 +323,56 @@ priv fn contrast_effective_feather_px(lim: FlashLimiter) -> u64 {
     let cell_h = (hu + gh - 1u64) / gh
     let cell_span = std.num.max(cell_w, cell_h)
     let min_feather = std.num.max(2u64, cell_span * FLASH_LIMIT_CONTRAST_FEATHER_CELLS)
-    let req_feather = lim.feather_px.to_u64() * 2u64
+    let req_feather = lim.feather_px.to_u64() * req_scale
     std.num.min(std.num.max(req_feather, min_feather), std.u32.MAX.to_u64())
+}
+
+/// Effective outward feather radius in pixels shared by `build_contrast_mask` and lookahead.
+priv fn contrast_effective_feather_px(lim: FlashLimiter) -> u64 {
+    flash_effective_feather_px(lim, 2u64)
+}
+
+/// Raises each 8-connected component of active rising-luminance cells to its component maximum
+/// attenuation so a multi-cell shaded bright object shares one uniform linear gain instead of
+/// flattening every cell independently to `target_l`. Only ever increases `cell_l`.
+priv fn FlashLimiter.unify_luma_components(
+    gw: u64, gh: u64, active: [bool], mut cell_l: Vec<f32>,
+) {
+    let cells = gw * gh
+    let visited: Vec<bool> = Vec.filled(cells, false)
+    let queue: Vec<u64> = Vec.with_capacity(64u64)
+    for start in 0..cells {
+        if !active[start] || visited[start] { continue }
+        queue.clear()
+        visited[start] = true
+        queue.push(start)
+        let peak = cell_l[start]
+        let head = 0u64
+        while head < queue.len() {
+            let c = queue[head]
+            head += 1u64
+            let gx = c % gw
+            let gy = c / gw
+            let y0 = if gy > 0u64 { gy - 1u64 } else { 0u64 }
+            let y1 = if gy + 1u64 < gh { gy + 1u64 } else { gy }
+            let x0 = if gx > 0u64 { gx - 1u64 } else { 0u64 }
+            let x1 = if gx + 1u64 < gw { gx + 1u64 } else { gx }
+            for ny in y0..=y1 {
+                let nrow = ny * gw
+                for nx in x0..=x1 {
+                    let nc = nrow + nx
+                    if active[nc] && !visited[nc] {
+                        visited[nc] = true
+                        if cell_l[nc] > peak { peak = cell_l[nc] }
+                        queue.push(nc)
+                    }
+                }
+            }
+        }
+        if queue.len() > 1u64 {
+            for i in 0..queue.len() { cell_l[queue[i]] = peak }
+        }
+    }
 }
 
 priv fn build_contrast_mask(
@@ -463,6 +518,7 @@ priv fn FlashLimiter.step_contrast_planned(
     let cell_l: Vec<f32> = Vec.filled(cells, 0.0f32)
     let cell_r: Vec<f32> = Vec.filled(cells, 0.0f32)
     let raw_red_over: Vec<bool> = Vec.filled(cells, false)
+    let luma_active: Vec<bool> = Vec.filled(cells, false)
     let any_l = false
     let any_r = false
     let any_raw_red = false
@@ -491,7 +547,11 @@ priv fn FlashLimiter.step_contrast_planned(
             }
             cell_l[c] = lv
             cell_r[c] = rv
-            if lv > 0.0f32 { any_l = true }
+            if lv > 0.0f32 {
+                any_l = true
+                let lum = 0.2126f32 * mean.r + 0.7152f32 * mean.g + 0.0722f32 * mean.b
+                if !allowed && lum > base.l_min + safe_th.delta_l { luma_active[c] = true }
+            }
             if rv > 0.0f32 { any_r = true }
         }
     }
@@ -504,6 +564,9 @@ priv fn FlashLimiter.step_contrast_planned(
         return FlashLimitStep { pixels: move curr, modified_pixels: 0u64 }
     }
 
+    if any_l {
+        FlashLimiter.unify_luma_components(gw, gh, luma_active.view_of(), mut cell_l)
+    }
     let luma_mask = build_contrast_mask(lim, any_l, cell_l.view_of())
     any_r = FlashLimiter.solve_initial_red(
         lim.after_sc, curr_rgb8, luma_mask.view_of(), raw_red_over.view_of(),

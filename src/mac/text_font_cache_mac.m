@@ -16,6 +16,7 @@
 #include "err_shared.h"
 #include "text_metrics_internal.h"
 #include "text_project_face.h"
+#include "../font_stage_io.h"
 
 #include <pthread.h>
 #include <stdbool.h>
@@ -492,6 +493,19 @@ BLOODSHOT_EXPORT uint32_t bloodshot_font_register_slice(const uint8_t *path, uin
     }
     pthread_mutex_unlock(&g_tm_mu);
     return chosen ? 1u : 0u;
+}
+
+BLOODSHOT_EXPORT uint64_t bloodshot_font_file_read(
+    const uint8_t *path, uint64_t path_len, uint8_t *out, uint64_t cap
+) {
+    return bs_font_file_read_impl(path, path_len, out, cap);
+}
+
+BLOODSHOT_EXPORT uint64_t bloodshot_font_stage_write(
+    const uint8_t *name, uint64_t name_len, const uint8_t *data, uint64_t data_len,
+    uint8_t *out_path, uint64_t out_cap
+) {
+    return bs_font_stage_write_impl(name, name_len, data, data_len, out_path, out_cap);
 }
 
 #pragma GCC visibility pop

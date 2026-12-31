@@ -1,0 +1,282 @@
+/// Regression tests for `bloodshot audio` preserving internal audio PTS gaps with silence (#1155)
+/// while keeping leading gap/delay clamping, `--rate`/`--mono`, `--stream`, and runaway-gap bounds.
+namespace bloodshot
+
+priv fn aud_1155_window_peak(data: [u8], hdr: WavHeader, start_frame: u64, count_frames: u64) -> i32 {
+    let ch = hdr.channels.to_u64()
+    if start_frame >= hdr.frames || count_frames == 0u64 || ch == 0u64 { return 0 }
+    let end_frame = std.num.min<u64>(hdr.frames, start_frame + count_frames)
+    let n = (end_frame - start_frame) * ch
+    let base = hdr.data_offset + start_frame * ch * 2u64
+    let peak: i32 = 0
+    for i in 0..n {
+        let v = std.bytes.load_i16_le(data, base + i * 2u64).to_i32().abs()
+        if v > peak { peak = v }
+    }
+    peak
+}
+
+priv fn aud_1155_first_loud_s(data: [u8], hdr: WavHeader, threshold: i32) -> Option<f64> {
+    let ch = hdr.channels.to_u64()
+    if ch == 0u64 || hdr.sample_rate == 0u32 { return .None }
+    for f in 0..hdr.frames {
+        let base = hdr.data_offset + f * ch * 2u64
+        for c in 0..ch {
+            let v = std.bytes.load_i16_le(data, base + c * 2u64).to_i32().abs()
+            if v >= threshold {
+                return .Some(f.to_f64() / hdr.sample_rate.to_f64())
+            }
+        }
+    }
+    .None
+}
+
+test "audio_extract.gap: fills internal 2 s MKV packet gap with silence and keeps beep at 5.0 s" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if !has_extract_ffmpeg_tools() { return }
+        let (pid, nonce) = std.sys.Fs.temp_seed("audio-extract-1155-mkv")
+        let root = "target/audio-extract-1155-mkv-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 6 s stereo 48 kHz MKV: quiet packets at [0, 2) and [4, 6), NO packets on [2, 4),
+        // and a 1 kHz beep at [5.0, 5.2).
+        let src = std.path.join_in(flavor, root, "gap6.mkv")
+        let beep_expr = "if(between(t\\,5.0\\,5.2)\\,0.5*sin(2*PI*1000*t)\\,0)"
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-f", "lavfi", "-i", "aevalsrc=${beep_expr}|${beep_expr}:s=48000:d=6.0",
+            "-af", "asetnsamples=n=4800,aselect=lt(t\\,2.0)+gte(t\\,4.0)",
+            "-c:a", "pcm_s16le", src.clone(),
+        ])?
+
+        // 1. Full extraction: 6.0 s, exact silence across [2.0, 4.0), beep at 5.0 s (not 3.0 s).
+        let out_full = std.path.join_in(flavor, root, "full.wav")
+        let (rc_f, js_f, err_f) = invoke_audio_cli([src.clone(), "--out", out_full.clone()])
+        assert rc_f == 0u8 && err_f.is_empty()
+        let jf = std.json.decode<std.json.Value>(js_f)?
+        assert extract_json_u64(jf.get("samples")?) == 288_000u64
+        assert aud_1117_check_range(jf, 0.0, 6.0, 0.001)
+        assert jf.get("clamped")? == std.json.Value.Bool { value: false }
+        let fb = std.sys.Fs.read(out_full)?
+        let .Some(fh) = parse_wav_header(fb.view_of(), fb.len()) else { assert false; return }
+        assert aud_1155_window_peak(fb.view_of(), fh, 96_000u64, 96_000u64) == 0
+        let .Some(beep_full) = aud_1155_first_loud_s(fb.view_of(), fh, 1000) else { assert false; return }
+        assert std.f64.abs(beep_full - 5.0) < 0.005
+        assert aud_1117_pcm16_window_rms(fb.view_of(), fh, 240_000u64, 9_600u64) > 0.3
+
+        // 2. --from before the gap (1.0 s) with --to 5.5 s: silence in WAV [1, 3), beep at WAV 4.0 s.
+        let out_pre = std.path.join_in(flavor, root, "pre.wav")
+        let (rc_p, js_p, _) = invoke_audio_cli([
+            src.clone(), "--from", "1.0s", "--to", "5.5s", "--out", out_pre.clone(),
+        ])
+        assert rc_p == 0u8
+        let jp = std.json.decode<std.json.Value>(js_p)?
+        assert extract_json_u64(jp.get("samples")?) == 216_000u64
+        assert aud_1117_check_range(jp, 1.0, 5.5, 0.001)
+        assert jp.get("clamped")? == std.json.Value.Bool { value: false }
+        let pb = std.sys.Fs.read(out_pre)?
+        let .Some(ph) = parse_wav_header(pb.view_of(), pb.len()) else { assert false; return }
+        assert aud_1155_window_peak(pb.view_of(), ph, 48_000u64, 96_000u64) == 0
+        let .Some(beep_pre) = aud_1155_first_loud_s(pb.view_of(), ph, 1000) else { assert false; return }
+        assert std.f64.abs(beep_pre - 4.0) < 0.005
+
+        // 3. --from inside the gap (3.0 s, exercises non-zero -ss 1.0 s): starts at 4.0 s without
+        //    leading silence, clamped=true, beep at WAV 1.0 s (source 4.0 + 1.0 = 5.0 s).
+        let out_in = std.path.join_in(flavor, root, "in.wav")
+        let (rc_i, js_i, _) = invoke_audio_cli([
+            src.clone(), "--from", "3.0s", "--out", out_in.clone(),
+        ])
+        assert rc_i == 0u8
+        let ji = std.json.decode<std.json.Value>(js_i)?
+        assert extract_json_u64(ji.get("samples")?) == 96_000u64
+        assert aud_1117_check_range(ji, 4.0, 6.0, 0.001)
+        assert ji.get("clamped")? == std.json.Value.Bool { value: true }
+        let ib = std.sys.Fs.read(out_in)?
+        let .Some(ih) = parse_wav_header(ib.view_of(), ib.len()) else { assert false; return }
+        let .Some(beep_in) = aud_1155_first_loud_s(ib.view_of(), ih, 1000) else { assert false; return }
+        assert std.f64.abs(beep_in - 1.0) < 0.005
+
+        // 4. --rate 16000 --mono across the gap: 6.0 s (96000 frames), silence [2, 4), beep at 5.0 s.
+        let out_rm = std.path.join_in(flavor, root, "rm.wav")
+        let (rc_r, js_r, _) = invoke_audio_cli([
+            src, "--rate", "16000", "--mono", "--out", out_rm.clone(),
+        ])
+        assert rc_r == 0u8
+        let jr = std.json.decode<std.json.Value>(js_r)?
+        assert extract_json_u64(jr.get("sample_rate")?) == 16_000u64
+        assert extract_json_u64(jr.get("channels")?) == 1u64
+        assert extract_json_u64(jr.get("samples")?) == 96_000u64
+        assert aud_1117_check_range(jr, 0.0, 6.0, 0.001)
+        let rb = std.sys.Fs.read(out_rm)?
+        let .Some(rh) = parse_wav_header(rb.view_of(), rb.len()) else { assert false; return }
+        assert aud_1155_window_peak(rb.view_of(), rh, 32_000u64, 32_000u64) == 0
+        let .Some(beep_rm) = aud_1155_first_loud_s(rb.view_of(), rh, 1000) else { assert false; return }
+        assert std.f64.abs(beep_rm - 5.0) < 0.005
+
+        assert count_hidden_stage_dirs(root)? == 0u64
+    }
+}
+
+test "audio_extract.gap: preserves AAC-in-MP4 internal gap, --stream 1 gap, and rejects 10 h jump" {
+    assert aud_1155_has_gap_overflow("frame:0    pts:1 pts_time:3601\nbs.gap_overflow=1\n")
+    assert !aud_1155_has_gap_overflow("frame:0    pts:0 pts_time:0\nbs.start=1\n")
+    assert !aud_1155_has_gap_overflow("")
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if !has_extract_ffmpeg_tools() { return }
+        let (pid, nonce) = std.sys.Fs.temp_seed("audio-extract-1155-mp4")
+        let root = "target/audio-extract-1155-mp4-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 4 s AAC with beep at [3.0, 3.2), shifted +2.0 s for PTS >= 2.0 -> 6 s MP4, beep at 5.0 s.
+        let aac4 = std.path.join_in(flavor, root, "b4.m4a")
+        let mp4 = std.path.join_in(flavor, root, "gap6.mp4")
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-f", "lavfi", "-i", "aevalsrc=if(between(t\\,3.0\\,3.2)\\,0.5*sin(2*PI*1000*t)\\,0):s=48000:d=4.0",
+            "-c:a", "aac", "-b:a", "96k", aac4.clone(),
+        ])?
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin", "-i", aac4.clone(), "-c:a", "copy",
+            "-bsf:a", "setts=pts=if(gte(PTS*TB\\,2.0)\\,PTS+2.0/TB\\,PTS):dts=if(gte(DTS*TB\\,2.0)\\,DTS+2.0/TB\\,DTS)",
+            mp4.clone(),
+        ])?
+
+        let out_mp4 = std.path.join_in(flavor, root, "mp4.wav")
+        let (rc_m, js_m, _) = invoke_audio_cli([
+            mp4, "--rate", "16000", "--mono", "--out", out_mp4.clone(),
+        ])
+        assert rc_m == 0u8
+        let jm = std.json.decode<std.json.Value>(js_m)?
+        assert std.f64.abs(extract_json_f64(jm.get("duration_s")?) - 6.0) < 0.05
+        let mb = std.sys.Fs.read(out_mp4)?
+        let .Some(mh) = parse_wav_header(mb.view_of(), mb.len()) else { assert false; return }
+        assert aud_1155_window_peak(mb.view_of(), mh, 34_000u64, 28_000u64) == 0
+        let .Some(beep_mp4) = aud_1155_first_loud_s(mb.view_of(), mh, 1000) else { assert false; return }
+        assert std.f64.abs(beep_mp4 - 5.0) < 0.02
+
+        // Multi-stream MKV: stream 0 is continuous silence, stream 1 has [2, 4) gap and beep at 5.0 s.
+        let multi = std.path.join_in(flavor, root, "multi.mkv")
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=6.0",
+            "-f", "lavfi", "-i", "aevalsrc=if(between(t\\,5.0\\,5.2)\\,0.5*sin(2*PI*1000*t)\\,0):s=16000:d=6.0",
+            "-map", "0:a", "-map", "1:a",
+            "-filter:a:1", "asetnsamples=n=1600,aselect=lt(t\\,2.0)+gte(t\\,4.0)",
+            "-c:a", "pcm_s16le", multi.clone(),
+        ])?
+        let out_s1 = std.path.join_in(flavor, root, "s1.wav")
+        let (rc_s, js_s, _) = invoke_audio_cli([multi, "--stream", "1", "--out", out_s1.clone()])
+        assert rc_s == 0u8
+        let js = std.json.decode<std.json.Value>(js_s)?
+        assert extract_json_u64(js.get("source")?.get("stream")?) == 1u64
+        assert extract_json_u64(js.get("samples")?) == 96_000u64
+        let sb = std.sys.Fs.read(out_s1)?
+        let .Some(sh) = parse_wav_header(sb.view_of(), sb.len()) else { assert false; return }
+        let .Some(beep_s1) = aud_1155_first_loud_s(sb.view_of(), sh, 1000) else { assert false; return }
+        assert std.f64.abs(beep_s1 - 5.0) < 0.005
+
+        // Corrupt 10-hour internal PTS jump: unbounded extraction fails cleanly without writing
+        // output or allocating 10 h of silence; --to 5s trims before the jump and succeeds.
+        let gap10h = std.path.join_in(flavor, root, "gap10h.m4a")
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin", "-i", aac4, "-c:a", "copy",
+            "-bsf:a", "setts=pts=if(gte(PTS*TB\\,1.0)\\,PTS+36000/TB\\,PTS):dts=if(gte(DTS*TB\\,1.0)\\,DTS+36000/TB\\,DTS)",
+            gap10h.clone(),
+        ])?
+        let out_huge = std.path.join_in(flavor, root, "huge.wav")
+        let (rc_h, _, err_h) = invoke_audio_cli([gap10h.clone(), "--out", out_huge.clone()])
+        assert rc_h == 1u8 && err_h.contains("internal timestamp gaps")
+        assert !std.sys.Fs.exists(out_huge)?
+
+        let out_head = std.path.join_in(flavor, root, "head.wav")
+        let (rc_t, js_t, _) = invoke_audio_cli([gap10h, "--to", "5s", "--out", out_head])
+        assert rc_t == 0u8
+        let jt = std.json.decode<std.json.Value>(js_t)?
+        assert std.f64.abs(extract_json_f64(jt.get("duration_s")?) - 1.0) < 0.05
+        assert jt.get("clamped")? == std.json.Value.Bool { value: true }
+
+        assert count_hidden_stage_dirs(root)? == 0u64
+    }
+}
+
+priv fn aud_1155_filter_overflows(lavfi_src: str, pts_expr: str, tail_filter: str) -> bool
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ffmpeg")
+    let af = "asetpts=${pts_expr},${tail_filter}"
+    cmd.args = [
+        "-y", "-v", "error", "-xerror", "-nostdin",
+        "-f", "lavfi", "-i", lavfi_src.clone(),
+        "-af", af, "-f", "null", "-",
+    ]
+    cmd.stdout = std.sys.Stream.Capture {}
+    cmd.stderr = std.sys.Stream.Capture {}
+    let ran = std.sys.Process.run_status(cmd)?
+    assert ran.status is std.sys.Exit.Code { code: 0u8 }
+    aud_1155_has_gap_overflow(ran.stdout)
+}
+
+test "audio_extract.gap: rejects overlapping/backward PTS gap bypasses and allows exact 3600 s gap" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if !has_extract_ffmpeg_tools() { return }
+        let (pid, nonce) = std.sys.Fs.temp_seed("audio-extract-1155-ov")
+        let root = "target/audio-extract-1155-ov-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // Three 1 s packets at PTS 0, 0, 3602 -> 3,601 s of silence (second packet overlaps and is
+        // discarded, so it must not credit 1 s toward the 3,600 s gap cap).
+        let ov_mkv = std.path.join_in(flavor, root, "ov.mkv")
+        let ov_expr = "if(lt(PTS*TB\\,0.5)\\,0\\,if(lt(PTS*TB\\,1.5)\\,0\\,3602/TB))"
+        let ov_dts = "if(lt(DTS*TB\\,0.5)\\,0\\,if(lt(DTS*TB\\,1.5)\\,0\\,3602/TB))"
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono:n=8000:d=3",
+            "-c:a", "pcm_s16le", "-bsf:a", "setts=pts=${ov_expr}:dts=${ov_dts}",
+            ov_mkv.clone(),
+        ])?
+        let out_ov = std.path.join_in(flavor, root, "ov.wav")
+        let (rc_ov, _, err_ov) = invoke_audio_cli([ov_mkv, "--out", out_ov.clone()])
+        assert rc_ov == 1u8 && err_ov.contains("internal timestamp gaps")
+        assert !std.sys.Fs.exists(out_ov)?
+
+        // Partial overlap (0, 0.5, 3602 -> 3,600.5 s silence), backward PTS then jump
+        // (0, 10, -5, 3603 and 0, 10, 0, 3603 -> 9 + 3,592 = 3,601 s silence; 0, 100, 0, 3700),
+        // and NOPTS (0, NAN, 3603 -> 3,601 s silence) must all overflow.
+        let full = aud_1155_gap_fill_filter()
+        let guard_only = "${aud_1155_gap_guard_filter()};[ga]anull"
+        let s3 = "anullsrc=r=8000:cl=mono:n=8000:d=3"
+        let s4 = "anullsrc=r=8000:cl=mono:n=8000:d=4"
+        assert aud_1155_filter_overflows(s3, "if(lt(T\\,0.5)\\,0\\,if(lt(T\\,1.5)\\,0.5/TB\\,3602/TB))", full)?
+        assert aud_1155_filter_overflows(s4, "if(lt(T\\,0.5)\\,0\\,if(lt(T\\,1.5)\\,10/TB\\,if(lt(T\\,2.5)\\,-5/TB\\,3603/TB)))", full)?
+        assert aud_1155_filter_overflows(s4, "if(lt(T\\,0.5)\\,0\\,if(lt(T\\,1.5)\\,10/TB\\,if(lt(T\\,2.5)\\,0\\,3603/TB)))", full)?
+        assert aud_1155_filter_overflows(s4, "if(lt(T\\,0.5)\\,0\\,if(lt(T\\,1.5)\\,100/TB\\,if(lt(T\\,2.5)\\,0\\,3700/TB)))", full)?
+        assert aud_1155_filter_overflows(s3, "if(lt(T\\,0.5)\\,0\\,if(lt(T\\,1.5)\\,NAN\\,3603/TB))", full)?
+
+        // Large backward jump followed by recovery with no forward gap is dropped without overflow.
+        assert !aud_1155_filter_overflows(s3, "if(lt(T\\,0.5)\\,0\\,if(lt(T\\,1.5)\\,-36000/TB\\,1/TB))", full)?
+
+        // Guard-only (no aresample, so CI never materializes an hour of silence): 1,000 consecutive
+        // 100 ms packets (100 s) + packet at 3,700 s (exact 3,600 s gap) must not falsely overflow
+        // at 8, 44.1, or 48 kHz; +1 sample (and +1 ms at 44.1 kHz) must overflow.
+        for src100 in [
+            "anullsrc=r=8000:cl=mono:n=800:d=100.1",
+            "anullsrc=r=44100:cl=mono:n=4410:d=100.1",
+            "anullsrc=r=48000:cl=mono:n=4800:d=100.1",
+        ] {
+            assert !aud_1155_filter_overflows(src100, "if(gte(T\\,99.95)\\,3700/TB\\,PTS)", guard_only)?
+            assert aud_1155_filter_overflows(src100, "if(gte(T\\,99.95)\\,3700/TB+1\\,PTS)", guard_only)?
+        }
+        assert aud_1155_filter_overflows(
+            "anullsrc=r=44100:cl=mono:n=4410:d=100.1",
+            "if(gte(T\\,99.95)\\,3700.001/TB\\,PTS)",
+            guard_only,
+        )?
+
+        assert count_hidden_stage_dirs(root)? == 0u64
+    }
+}

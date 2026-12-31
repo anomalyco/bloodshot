@@ -28,7 +28,7 @@ float ltCosSub(float sa, float ca, float sb, float cb) {
 }
 
 vec3 lightPickNormal(Surface s, Closure l) {
-    if (l.through > 0.0) return vec3(0.0);
+    if ((hasFiber && l.fiber) || l.through > 0.0) return vec3(0.0);
     if (hasCoat && l.coat > 0.0 && dot(l.coatAxes[2], s.axes[2]) < 0.9999) return vec3(0.0);
     return s.axes[2];
 }
