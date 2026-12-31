@@ -1,0 +1,718 @@
+/// Lossless MP4/MOV `trim` and `join` driver for `bloodshot movie`.
+///
+/// Copies compressed video and audio packets via local `ffmpeg` (`-c copy`,
+/// `-protocol_whitelist file`), verifies the staged output's streams, metadata,
+/// rotation, exact video/audio packet counts, timestamps, and duration via
+/// `ffprobe`, and publishes atomically under the output directory lock using
+/// `proj_sv_publish`.
+namespace bloodshot
+
+/// Timeout for lossless `ffmpeg` remux invocations (10 minutes).
+priv const MOVIE_REMUX_TIMEOUT_NS: u64 = 600_000_000_000u64
+
+/// Extra input demux margin (seconds) added to bounded `trim` `-t` before `-i` so
+/// `-bsf:v`/`-bsf:a` always see the full window without scanning the rest of a long file.
+priv const MOVIE_TRIM_DEMUX_MARGIN_S: i64 = 2
+
+/// Expected packet counts and timing checked against a staged output before publication.
+priv struct MovieStageExpectation {
+    priv video_packets: u64
+    priv video_duration_ts: i64
+    priv first_video_size: Option<i64>
+    priv audio: Option<MovieAudioExpectation>
+}
+
+/// Verified summary of a staged `movie trim` or `movie join` output.
+priv struct MovieVerifiedOutput {
+    priv video_packets: u64
+    priv video_duration: Rational
+    priv audio_packets: Option<u64>
+    priv audio_preroll_packets: Option<u64>
+    priv audio_audible_packets: Option<u64>
+    priv audio_duration: Option<Rational>
+    priv rotation: i64
+}
+
+/// Checks that `path` is a safe regular input file and returns its resolved absolute path.
+priv fn resolve_movie_input(raw: str, label: str) -> str needs { std.sys.Fs } fails { ProjError } {
+    let abs = proj_sv_abs(raw)
+    if !proj_sv_is_file(abs) {
+        fail proj_problem("not_found", "input", "$label does not exist or is not a regular file: $raw")
+    }
+    std.sys.Fs.resolve(abs) ?? abs.clone()
+}
+
+/// Validates the output path syntax, extension, and safety against symlinks, directories,
+/// non-regular files, existing files (without `--replace`), and any protected input file
+/// (including hard links and symlinked inputs).
+priv fn check_movie_output_target(out_abs: str, inputs: [str], replace: bool)
+    needs { std.sys.Fs } fails { ProjError } {
+    try { validate_output_path(out_abs)? } catch {
+        Error { detail, .. } => fail proj_problem("invalid", "out", detail.clone())
+    }
+    let ext = proj_ascii_lower(proj_sv_suffix(out_abs))
+    if !movie_ext_is_supported(ext) {
+        fail proj_problem("invalid", "out", "output path must end in .mp4 or .mov (got '$ext')")
+    }
+    let lstat_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(out_abs)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { .None } else {
+                fail proj_failed("cannot inspect output path: $out_abs")
+            }
+        }
+    }
+    if lstat_opt is .Some(st) {
+        if st.kind is std.sys.FileKind.Symlink {
+            fail proj_problem("protected_output", "out", "refusing to overwrite symlink: $out_abs")
+        }
+        if !(st.kind is std.sys.FileKind.File) {
+            fail proj_problem("protected_output", "out", "output path is not a regular file: $out_abs")
+        }
+    }
+    let resolved_out = std.sys.Fs.resolve(out_abs) ?? out_abs.clone()
+    for i in 0..inputs.len() {
+        let inp = inputs[i]
+        if paths_match_host(resolved_out, inp) || paths_match_host(out_abs, inp) {
+            fail proj_problem("protected_output", "out", "refusing to overwrite input file: $out_abs")
+        }
+        if lstat_opt.is_some() && proj_sv_samefile(out_abs, inp) {
+            fail proj_problem("protected_output", "out", "refusing to overwrite input file (same file): $out_abs")
+        }
+    }
+    if lstat_opt.is_some() && !replace {
+        fail proj_problem("exists", "out", "output already exists: $out_abs (pass --replace to overwrite)")
+    }
+}
+
+/// Runs `ffmpeg` with `-hide_banner -nostdin -y -loglevel error -xerror` and bounded diagnostic
+/// capture, failing closed on non-zero exit, timeout, oversized output, or spawn error.
+priv fn run_movie_ffmpeg(args: [str], action: str) needs { std.sys.Process } fails { ProjError } {
+    let cmd = std.sys.command("ffmpeg")
+    let full: Vec<str> = []
+    proj_rf_push_strs(mut full, ["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-xerror"])
+    proj_rf_push_strs(mut full, args)
+    cmd.args = full
+    cmd.timeout_ns = MOVIE_REMUX_TIMEOUT_NS
+    let ran = try { std.sys.run_bytes(cmd, MOVIE_META_MAX_BYTES)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if movie_io_is_efbig(kind) {
+                fail proj_problem("remux_failed", "out",
+                    "ffmpeg $action diagnostic output exceeded ${MOVIE_META_MAX_BYTES}-byte limit")
+            }
+            if kind is std.sys.IoKind.TimedOut {
+                fail proj_problem("timeout", "out", "ffmpeg $action timed out")
+            }
+            fail proj_failed("cannot run ffmpeg (is FFmpeg installed on PATH?)")
+        }
+    }
+    if ran.timed_out {
+        fail proj_problem("timeout", "out", "ffmpeg $action timed out")
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) {
+        let detail = std.text.from_utf8_lossy(ran.stderr.view_of()).trim()
+        let msg = if detail.len() > 0 { "ffmpeg $action failed: $detail" } else { "ffmpeg $action failed" }
+        fail proj_problem("remux_failed", "out", msg)
+    }
+}
+
+/// Appends canonical `[0:V:0, 0:a:0]` stream-copy mapping, timescale, HEVC `hvc1` tag, and
+/// `movflags` arguments.
+priv fn push_movie_copy_output_args(mut args: Vec<str>, base: MovieProbe, staged: str) {
+    proj_rf_push_strs(mut args, ["-map", "0:V:0"])
+    if base.audio.is_some() {
+        proj_rf_push_strs(mut args, ["-map", "0:a:0"])
+    }
+    proj_rf_push_strs(mut args, [
+        "-c", "copy",
+        "-video_track_timescale", "${base.video.time_base.den}",
+    ])
+    if base.video.codec == "hevc" && base.video.codec_tag == "hvc1" {
+        proj_rf_push_strs(mut args, ["-tag:v", "hvc1"])
+    }
+    let movie_scale = preserve_video_movie_timescale(base.video.r_frame_rate)
+    proj_rf_push_strs(mut args, [
+        "-movie_timescale", "$movie_scale",
+        "-movflags", "+faststart+write_colr",
+        staged.clone(),
+    ])
+}
+
+/// Escapes an absolute path for an FFmpeg `concat` demuxer `file '...'` directive.
+/// Rejects NUL, CR, and LF so a filename can never inject directives.
+priv fn format_concat_file_line(path: str) -> str fails { ProjError } {
+    let out = std.bytes.Bytes.with_capacity(path.len() + 16u64)
+    out.push_str("file '")
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 0u8 || b == '\n' || b == '\r' {
+            fail proj_problem("invalid", "input", "input path contains unsupported control character")
+        }
+        if b == '\'' {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_str("'\n")
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => fail proj_problem("invalid", "input", "input path is not valid UTF-8")
+    }
+}
+
+/// Verifies common stream metadata (canonical order, codec, tag, dimensions, color tags, rotation,
+/// time_base, start_pts, audio format) between `expected` and a re-probed `staged` output.
+priv fn verify_staged_metadata(expected: MovieProbe, staged: MovieProbe) fails { ProjError } {
+    let ev = expected.video
+    let sv = staged.video
+    proj_require(sv.index == 0, "out",
+        "staged video stream index must be 0 (got ${sv.index})")?
+    proj_require(sv.codec == ev.codec, "out",
+        "staged video codec '${sv.codec}' differs from '${ev.codec}'")?
+    proj_require(sv.codec_tag == ev.codec_tag, "out",
+        "staged video codec tag '${sv.codec_tag}' differs from '${ev.codec_tag}'")?
+    proj_require(sv.width == ev.width && sv.height == ev.height, "out",
+        "staged video size ${sv.width}x${sv.height} differs from ${ev.width}x${ev.height}")?
+    proj_require(sv.pix_fmt == ev.pix_fmt, "out",
+        "staged pixel format '${sv.pix_fmt}' differs from '${ev.pix_fmt}'")?
+    proj_require(sv.color_range == ev.color_range && sv.color_space == ev.color_space
+        && sv.color_primaries == ev.color_primaries && sv.color_transfer == ev.color_transfer,
+        "out", "staged video color tags differ from source")?
+    proj_require(sv.rotation == ev.rotation, "out",
+        "staged video rotation ${sv.rotation} differs from source ${ev.rotation}")?
+    proj_require(rat_eq(sv.time_base, ev.time_base), "out",
+        "staged video time_base ${rat_to_str(sv.time_base)} differs from ${rat_to_str(ev.time_base)}")?
+    proj_require(sv.start_pts == 0, "out",
+        "staged video start_pts must be 0 (got ${sv.start_pts})")?
+    match (expected.audio, staged.audio) {
+        (.None, .None) => {}
+        (.Some(_), .None) => fail proj_problem("verify_failed", "out", "staged output lost audio stream"),
+        (.None, .Some(_)) => fail proj_problem("verify_failed", "out", "staged output gained unexpected audio stream"),
+        (.Some(ea), .Some(sa)) => {
+            proj_require(sa.index == 1, "out",
+                "staged audio stream index must be 1 (got ${sa.index})")?
+            proj_require(sa.codec == ea.codec, "out",
+                "staged audio codec '${sa.codec}' differs from '${ea.codec}'")?
+            proj_require(sa.sample_rate == ea.sample_rate && sa.channels == ea.channels, "out",
+                "staged audio format differs from source")?
+            let a_start = ticks_to_seconds(sa.start_pts, sa.time_base)?
+            let .Some(max_sync) = proj_rf_rat_new_o(1, MOVIE_VERIFY_MAX_SYNC_DRIFT_DEN) else {
+                fail proj_failed("sync constant overflow")
+            }
+            let drift = rat_abs_diff(a_start, rat_zero())?
+            if rat_gt(drift, max_sync) {
+                let df = format_seconds_us(drift, false)?
+                fail proj_problem("verify_failed", "out",
+                    "staged audio start drifted from video by ${df}s")
+            }
+        }
+    }
+}
+
+/// Re-probes and verifies the staged output of a `trim` or `join` before publication.
+priv fn verify_staged_movie(
+    staged_path: str, base: MovieProbe, expect: MovieStageExpectation,
+) -> MovieVerifiedOutput needs { std.sys.Process } fails { ProjError } {
+    let staged = probe_movie_file(staged_path, "out", "staged output")?
+    verify_staged_metadata(base, staged)?
+    let v_hint = preflight_stream_packet_count(
+        staged.video.nb_frames, false, MOVIE_MAX_PACKETS, "out", "staged output video",
+    )?
+    let vp = probe_movie_packets(staged_path, .Video, v_hint, "out", "staged output video")?
+    let (min_pts, max_end) = validate_video_packets(vp.view_of(), "out", "staged output")?
+    if !vp[0].key {
+        fail proj_problem("verify_failed", "out", "staged output does not start on a video keyframe")
+    }
+    if min_pts != 0 {
+        fail proj_problem("verify_failed", "out", "staged output first video PTS is $min_pts (expected 0)")
+    }
+    if vp.len() != expect.video_packets {
+        fail proj_problem("verify_failed", "out",
+            "staged video packet count ${vp.len()} differs from expected ${expect.video_packets}")
+    }
+    if expect.first_video_size is .Some(sz) && vp[0].size != sz {
+        fail proj_problem("verify_failed", "out",
+            "staged first video packet size ${vp[0].size} differs from planned keyframe size $sz")
+    }
+    if max_end != expect.video_duration_ts || staged.video.duration_ts != expect.video_duration_ts {
+        fail proj_problem("verify_failed", "out",
+            "staged video duration_ts ${staged.video.duration_ts} (packets $max_end) differs from expected ${expect.video_duration_ts}")
+    }
+    let v_dur = ticks_to_seconds(max_end, staged.video.time_base)?
+    let a_count: Option<u64> = .None
+    let a_preroll: Option<u64> = .None
+    let a_audible: Option<u64> = .None
+    let a_dur: Option<Rational> = .None
+    if staged.audio is .Some(sa) {
+        let .Some(exp_a) = expect.audio else {
+            fail proj_failed("missing audio expectation for staged output")
+        }
+        let a_hint = preflight_stream_packet_count(
+            sa.nb_frames, movie_audio_is_pcm(sa.codec), MOVIE_MAX_PACKETS, "out", "staged output audio",
+        )?
+        let ap = probe_movie_packets(staged_path, .Audio, a_hint, "out", "staged output audio")?
+        let (got_pre, got_aud) = validate_audio_packets(ap.view_of(), "out", "staged output")?
+        if ap.len() != exp_a.total_packets {
+            fail proj_problem("verify_failed", "out",
+                "staged audio packet count ${ap.len()} differs from expected ${exp_a.total_packets}")
+        }
+        if got_pre != exp_a.preroll_packets || got_aud != exp_a.audible_packets {
+            fail proj_problem("verify_failed", "out",
+                "staged audio packets (preroll=$got_pre, audible=$got_aud) differ from expected (preroll=${exp_a.preroll_packets}, audible=${exp_a.audible_packets})")
+        }
+        let got_a_dur = ticks_to_seconds(sa.duration_ts, sa.time_base)?
+        let .Some(max_drift) = proj_rf_rat_new_o(1, MOVIE_VERIFY_MAX_AUDIO_DRIFT_DEN) else {
+            fail proj_failed("audio drift constant overflow")
+        }
+        let drift = rat_abs_diff(got_a_dur, exp_a.duration)?
+        if rat_gt(drift, max_drift) {
+            let gf = format_seconds_us(got_a_dur, false)?
+            let ef = format_seconds_us(exp_a.duration, false)?
+            fail proj_problem("verify_failed", "out",
+                "staged audio duration ${gf}s differs from expected ${ef}s")
+        }
+        a_count = .Some(ap.len())
+        a_preroll = .Some(got_pre)
+        a_audible = .Some(got_aud)
+        a_dur = .Some(got_a_dur)
+    }
+    MovieVerifiedOutput {
+        video_packets: vp.len(), video_duration: v_dur,
+        audio_packets: a_count, audio_preroll_packets: a_preroll,
+        audio_audible_packets: a_audible, audio_duration: a_dur,
+        rotation: staged.video.rotation,
+    }
+}
+
+/// Locks the output parent directory, re-checks output safety under the lock, and atomically
+/// publishes `staged` to `out_abs`.
+priv fn publish_staged_movie(staged: str, out_abs: str, parent: str, inputs: [str], replace: bool)
+    needs { std.sys.Fs, std.sys.Env } fails { ProjError } {
+    let lfd = proj_sv_lock(parent)?
+    defer std.sys.close_quiet(move lfd)
+    check_movie_output_target(out_abs, inputs, replace)?
+    proj_sv_publish(staged, out_abs, replace)?
+}
+
+/// Verifies `staged` and only then publishes it to `out_abs`, leaving any prior file untouched on
+/// verification failure.
+priv fn verify_and_publish_staged_movie(
+    staged: str, out_abs: str, inputs: [str], replace: bool,
+    base: MovieProbe, expect: MovieStageExpectation,
+) -> MovieVerifiedOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ProjError } {
+    let verified = verify_staged_movie(staged, base, expect)?
+    let parent = proj_sv_parent(out_abs)
+    publish_staged_movie(staged, out_abs, parent, inputs, replace)?
+    verified
+}
+
+priv fn push_opt_u64_json(mut entries: Vec<PJsonEntry>, key: str, val: Option<u64>) {
+    match val {
+        .Some(n) => pjson_obj_push(mut entries, key, PJson.Int(n.to_i64())),
+        .None => pjson_obj_push(mut entries, key, PJson.Null),
+    }
+}
+
+priv fn build_trim_receipt(input: str, out: str, plan: MovieTrimPlan, verified: MovieVerifiedOutput)
+    -> PJson {
+    let entries: Vec<PJsonEntry> = []
+    pjson_obj_push(mut entries, "status", PJson.Str("ok"))
+    pjson_obj_push(mut entries, "command", PJson.Str("trim"))
+    pjson_obj_push(mut entries, "input", PJson.Str(input.clone()))
+    pjson_obj_push(mut entries, "out", PJson.Str(out.clone()))
+    pjson_obj_push(mut entries, "requested_from_s", PJson.Float(rat_to_f64(plan.requested_from)))
+    match plan.requested_to {
+        .Some(t) => pjson_obj_push(mut entries, "requested_to_s", PJson.Float(rat_to_f64(t))),
+        .None => pjson_obj_push(mut entries, "requested_to_s", PJson.Null),
+    }
+    pjson_obj_push(mut entries, "actual_from_s", PJson.Float(rat_to_f64(plan.actual_from)))
+    pjson_obj_push(mut entries, "actual_to_s", PJson.Float(rat_to_f64(plan.actual_to)))
+    pjson_obj_push(mut entries, "actual_from_rational", PJson.Str(rat_to_str(plan.actual_from)))
+    pjson_obj_push(mut entries, "actual_to_rational", PJson.Str(rat_to_str(plan.actual_to)))
+    pjson_obj_push(mut entries, "start_moved", PJson.Bool(plan.start_moved))
+    pjson_obj_push(mut entries, "end_moved", PJson.Bool(plan.end_moved))
+    pjson_obj_push(mut entries, "video_packets", PJson.Int(verified.video_packets.to_i64()))
+    pjson_obj_push(mut entries, "duration_s", PJson.Float(rat_to_f64(verified.video_duration)))
+    push_opt_u64_json(mut entries, "audio_packets", verified.audio_packets)
+    push_opt_u64_json(mut entries, "audio_preroll_packets", verified.audio_preroll_packets)
+    push_opt_u64_json(mut entries, "audio_audible_packets", verified.audio_audible_packets)
+    match verified.audio_duration {
+        .Some(d) => pjson_obj_push(mut entries, "audio_duration_s", PJson.Float(rat_to_f64(d))),
+        .None => pjson_obj_push(mut entries, "audio_duration_s", PJson.Null),
+    }
+    pjson_obj_push(mut entries, "rotation", PJson.Int(verified.rotation))
+    PJson.Obj(entries)
+}
+
+priv fn build_join_receipt(inputs: [str], out: str, plan: MovieJoinPlan, verified: MovieVerifiedOutput)
+    -> PJson {
+    let entries: Vec<PJsonEntry> = []
+    pjson_obj_push(mut entries, "status", PJson.Str("ok"))
+    pjson_obj_push(mut entries, "command", PJson.Str("join"))
+    let arr: Vec<PJson> = Vec.with_capacity(inputs.len())
+    for i in 0..inputs.len() { arr.push(PJson.Str(inputs[i].clone())) }
+    pjson_obj_push(mut entries, "inputs", PJson.Arr(arr))
+    pjson_obj_push(mut entries, "out", PJson.Str(out.clone()))
+    pjson_obj_push(mut entries, "video_packets", PJson.Int(verified.video_packets.to_i64()))
+    pjson_obj_push(mut entries, "duration_s", PJson.Float(rat_to_f64(verified.video_duration)))
+    pjson_obj_push(mut entries, "duration_rational", PJson.Str(rat_to_str(verified.video_duration)))
+    push_opt_u64_json(mut entries, "audio_packets", verified.audio_packets)
+    push_opt_u64_json(mut entries, "audio_preroll_packets", verified.audio_preroll_packets)
+    push_opt_u64_json(mut entries, "audio_audible_packets", verified.audio_audible_packets)
+    match verified.audio_duration {
+        .Some(d) => pjson_obj_push(mut entries, "audio_duration_s", PJson.Float(rat_to_f64(d))),
+        .None => pjson_obj_push(mut entries, "audio_duration_s", PJson.Null),
+    }
+    pjson_obj_push(mut entries, "dropped_audio_preroll_packets", PJson.Int(plan.dropped_audio_preroll.to_i64()))
+    pjson_obj_push(mut entries, "rotation", PJson.Int(verified.rotation))
+    PJson.Obj(entries)
+}
+
+priv fn trim_demux_window_s(probe: MovieProbe, plan: MovieTrimPlan) -> str fails { ProjError } {
+    let dts_s = ticks_to_seconds(plan.start_dts, probe.video.time_base)?
+    let reorder = if rat_lt(dts_s, plan.actual_from) {
+        rat_abs_diff(plan.actual_from, dts_s)?
+    } else {
+        rat_zero()
+    }
+    let with_reorder = try { rat_add(plan.video_duration, reorder)? } catch {
+        RationalError { .. } => fail proj_problem("invalid", "timing", "trim window overflow")
+    }
+    let total = try { rat_add(with_reorder, rat_from_i64(MOVIE_TRIM_DEMUX_MARGIN_S))? } catch {
+        RationalError { .. } => fail proj_problem("invalid", "timing", "trim window overflow")
+    }
+    format_seconds_us(total, true)?
+}
+
+/// Executes `bloodshot movie trim`, returning the formatted stdout message.
+priv fn execute_movie_trim(spec: MovieTrimSpec) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ProjError } {
+    validate_movie_output_syntax(spec.out)?
+    let input_abs = resolve_movie_input(spec.input, "input")?
+    let out_abs = proj_output_path(spec.out)
+    let protected = [input_abs.clone()]
+    check_movie_output_target(out_abs, protected, spec.replace)?
+    let probe = probe_movie_file(input_abs, "input", "input")?
+    let out_ext = proj_ascii_lower(proj_sv_suffix(out_abs))
+    check_movie_output_container(out_ext, probe)?
+    if probe.audio is .Some(aud) && aud.start_pts != 0 {
+        fail proj_problem("invalid", "input",
+            "input audio start_pts must be 0 for lossless trim (got ${aud.start_pts})")
+    }
+    let v_hint = preflight_stream_packet_count(
+        probe.video.nb_frames, false, MOVIE_MAX_PACKETS, "input", "input video",
+    )?
+    let a_hint: Option<u64> = match probe.audio {
+        .Some(aud) => preflight_stream_packet_count(
+            aud.nb_frames, movie_audio_is_pcm(aud.codec), MOVIE_MAX_PACKETS, "input", "input audio",
+        )?,
+        .None => .None,
+    }
+    let v_packets = probe_movie_packets(input_abs, .Video, v_hint, "input", "input video")?
+    let plan = plan_movie_trim(probe, v_packets.view_of(), spec)?
+    let audio_plan: Option<MovieTrimAudioPlan> = match probe.audio {
+        .Some(aud) => {
+            let a_packets = probe_movie_packets(input_abs, .Audio, a_hint, "input", "input audio")?
+            .Some(plan_movie_trim_audio(probe, aud, plan, a_packets.view_of())?)
+        }
+        .None => .None,
+    }
+
+    let parent = proj_sv_parent(out_abs)
+    try { std.sys.Fs.make_dir_all(parent)? } catch {
+        std.sys.IoError { .. } => fail proj_failed("cannot create output directory: $parent")
+    }
+    let (pid, nonce): (i32, u64) = std.sys.Fs.temp_seed("movie")
+    let stage_dir = proj_sv_temp_dir(parent, pid, nonce)?
+    defer { std.sys.Fs.remove_tree(stage_dir) ?? () }
+    let staged = std.path.join_in(std.path.host_flavor(), stage_dir, "output$out_ext")
+
+    let args: Vec<str> = []
+    proj_rf_push_strs(mut args, ["-protocol_whitelist", "file"])
+    if plan.start_pts > 0 {
+        // Round up to the next microsecond so FFmpeg's backward keyframe seek lands on the
+        // planned keyframe rather than the one before it on repeating decimals (e.g. 1/3 s).
+        let seek_s = format_seconds_us(plan.actual_from, true)?
+        proj_rf_push_strs(mut args, ["-ss", seek_s])
+    }
+    if plan.requested_to.is_some() {
+        let win_s = trim_demux_window_s(probe, plan)?
+        proj_rf_push_strs(mut args, ["-t", win_s])
+    }
+    proj_rf_push_strs(mut args, ["-i", input_abs.clone()])
+    if !plan.video_to_eof {
+        // Use packet-drop BSFs rather than -frames:v so the video cutoff cannot terminate the
+        // audio stream early depending on muxer interleaving, while leaving kept bytes untouched.
+        proj_rf_push_strs(mut args, ["-bsf:v", "noise=drop=gte(n\\,${plan.video_packets})"])
+    }
+    // Apply the audio cutoff independently of video_to_eof so an explicit --to equal to video EOF
+    // still drops any audio packets extending past --to.
+    if audio_plan is .Some(ap) {
+        if ap.drop_after_end_ticks is .Some(cutoff) {
+            proj_rf_push_strs(mut args, ["-bsf:a", "noise=drop=gt(pts+duration\\,$cutoff)"])
+        }
+    }
+    push_movie_copy_output_args(mut args, probe, staged)
+    run_movie_ffmpeg(args.view_of(), "trim")?
+
+    let want_audio: Option<MovieAudioExpectation> = match audio_plan {
+        .Some(ap) => .Some(MovieAudioExpectation {
+            total_packets: ap.total_packets, preroll_packets: ap.preroll_packets,
+            audible_packets: ap.audible_packets, duration: ap.expected_duration,
+        }),
+        .None => .None,
+    }
+    let expect = MovieStageExpectation {
+        video_packets: plan.video_packets, video_duration_ts: plan.video_duration_ts,
+        first_video_size: .Some(plan.first_packet_size), audio: want_audio,
+    }
+    let verified = verify_and_publish_staged_movie(
+        staged, out_abs, protected, spec.replace, probe, expect,
+    )?
+
+    if spec.json {
+        let encoded = proj_json_encode(build_trim_receipt(input_abs, out_abs, plan, verified))?
+        return "$encoded\n"
+    }
+    let act_from = format_seconds_us(plan.actual_from, false)?
+    let act_to = format_seconds_us(plan.actual_to, false)?
+    let dur = format_seconds_us(verified.video_duration, false)?
+    let line = "trimmed $out_abs: ${act_from}s..${act_to}s (${dur}s, ${verified.video_packets} video packets"
+    if verified.audio_packets is .Some(ap) {
+        line.push(", $ap audio packets")
+    }
+    line.push(")")
+    if plan.start_moved {
+        let req_from = format_seconds_us(plan.requested_from, false)?
+        line.push(" [start moved from ${req_from}s to keyframe ${act_from}s]")
+    }
+    if plan.end_moved {
+        if plan.requested_to is .Some(rt) {
+            let req_to = format_seconds_us(rt, false)?
+            line.push(" [end moved from ${req_to}s to ${act_to}s]")
+        }
+    }
+    line.push("\n")
+    line
+}
+
+/// Executes `bloodshot movie join`, returning the formatted stdout message.
+priv fn execute_movie_join(spec: MovieJoinSpec) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ProjError } {
+    validate_movie_output_syntax(spec.out)?
+    let inputs: Vec<str> = Vec.with_capacity(spec.inputs.len())
+    for i in 0..spec.inputs.len() {
+        inputs.push(resolve_movie_input(spec.inputs[i], "input ${i + 1u64}")?)
+    }
+    let out_abs = proj_output_path(spec.out)
+    check_movie_output_target(out_abs, inputs.view_of(), spec.replace)?
+
+    let out_ext = proj_ascii_lower(proj_sv_suffix(out_abs))
+    let probes: Vec<MovieProbe> = Vec.with_capacity(inputs.len())
+    for i in 0..inputs.len() {
+        let p = probe_movie_file(inputs[i], "input", "input ${i + 1u64}")?
+        if i == 0u64 {
+            check_movie_output_container(out_ext, p)?
+        } else {
+            check_movie_join_compatible(probes[0], p, i)?
+        }
+        probes.push(move p)
+    }
+    preflight_join_header_counts(probes.view_of(), MOVIE_MAX_PACKETS)?
+
+    let total_v_pkts: u64 = 0u64
+    let total_v_dur_ts: i64 = 0
+    let total_a_pkts: u64 = 0u64
+    let total_a_preroll: u64 = 0u64
+    let total_dropped: u64 = 0u64
+    let strip_flags: Vec<bool> = Vec.with_capacity(inputs.len())
+    let prev_offset_s = rat_zero()
+    let prev_edge: Option<MovieJoinAudioEdge> = .None
+    for i in 0..inputs.len() {
+        let label = "input ${i + 1u64}"
+        let rem_v = MOVIE_MAX_PACKETS - total_v_pkts
+        let v_limits = default_movie_packet_limits(rem_v, probes[i].video.nb_frames)
+        let vp = probe_movie_packets_limited(inputs[i], .Video, v_limits, "input", "$label video")?
+        let ap: Option<Vec<MoviePacket>> = match probes[i].audio {
+            .Some(aud) => {
+                if total_a_pkts >= MOVIE_MAX_PACKETS {
+                    fail proj_problem("limit_exceeded", "input",
+                        "joined audio packet count exceeds maximum supported packet count ($MOVIE_MAX_PACKETS)")
+                }
+                let hint: Option<u64> = if movie_audio_is_pcm(aud.codec) { .None } else { aud.nb_frames }
+                .Some(probe_movie_packets(inputs[i], .Audio, hint, "input", "$label audio")?)
+            }
+            .None => .None,
+        }
+        let timing = check_movie_join_input_timing(probes[i], vp.view_of(), ap, i)?
+        let cur_offset_s = ticks_to_seconds(total_v_dur_ts, probes[0].video.time_base)?
+        if prev_edge is .Some(pe) {
+            if timing.audio_edge is .Some(ce) {
+                check_movie_join_audio_seam(prev_offset_s, pe, cur_offset_s, ce, i)?
+            }
+        }
+        total_v_pkts = add_bounded_packet_count(total_v_pkts, timing.video_packets, MOVIE_MAX_PACKETS, "joined video")?
+        total_v_dur_ts = try { total_v_dur_ts.checked_add(timing.video_duration_ts)? } catch {
+            std.Overflow {} => fail proj_problem("invalid", "timing", "joined video duration overflows")
+        }
+        total_a_pkts = add_bounded_packet_count(total_a_pkts, timing.kept_audio_packets, MOVIE_MAX_PACKETS, "joined audio")?
+        total_a_preroll += timing.kept_audio_preroll
+        total_dropped += timing.dropped_audio_preroll
+        strip_flags.push(timing.strip_audio_preroll)
+        prev_offset_s = cur_offset_s
+        prev_edge = timing.audio_edge
+    }
+    let total_v_dur = ticks_to_seconds(total_v_dur_ts, probes[0].video.time_base)?
+    let plan = MovieJoinPlan {
+        total_video_packets: total_v_pkts,
+        total_video_duration_ts: total_v_dur_ts,
+        total_video_duration: total_v_dur,
+        expected_audio_packets: total_a_pkts,
+        expected_audio_preroll: total_a_preroll,
+        dropped_audio_preroll: total_dropped,
+        strip_audio_preroll: move strip_flags,
+    }
+
+    let parent = proj_sv_parent(out_abs)
+    try { std.sys.Fs.make_dir_all(parent)? } catch {
+        std.sys.IoError { .. } => fail proj_failed("cannot create output directory: $parent")
+    }
+    let (pid, nonce): (i32, u64) = std.sys.Fs.temp_seed("movie")
+    let stage_dir = proj_sv_temp_dir(parent, pid, nonce)?
+    defer { std.sys.Fs.remove_tree(stage_dir) ?? () }
+    let flavor = std.path.host_flavor()
+
+    // FFmpeg's concat demuxer matches streams positionally by index. Normalize any input that is
+    // not already in canonical [0: video, 1: audio] order (e.g. audio-first MP4s), and on inputs
+    // after the first also drop fully-discarded negative-PTS audio preroll (`pts + duration <= 0`)
+    // so concatenation stays DTS-monotonic without altering stream indices relative to input 0.
+    let list_text: str = ""
+    for i in 0..inputs.len() {
+        let strip = plan.strip_audio_preroll[i]
+        let reorder = needs_movie_stream_reorder(probes[i])
+        let seg_path = if strip || reorder {
+            let clean = std.path.join_in(flavor, stage_dir, "part-$i$out_ext")
+            let sargs: Vec<str> = []
+            proj_rf_push_strs(mut sargs, [
+                "-protocol_whitelist", "file", "-i", inputs[i].clone(), "-copyts",
+            ])
+            if strip {
+                proj_rf_push_strs(mut sargs, ["-bsf:a", "noise=drop=lte(pts+duration\\,0)"])
+            }
+            push_movie_copy_output_args(mut sargs, probes[0], clean)
+            run_movie_ffmpeg(sargs.view_of(), "segment normalize")?
+            clean
+        } else {
+            inputs[i].clone()
+        }
+        list_text.push(format_concat_file_line(seg_path)?)
+    }
+    let list_path = std.path.join_in(flavor, stage_dir, "concat.txt")
+    let list_bytes = std.bytes.Bytes.new()
+    list_bytes.push_str(list_text)
+    try { std.sys.Fs.write(list_path, std.bytes.Bytes.into_vec(move list_bytes))? } catch {
+        std.sys.IoError { .. } => fail proj_failed("cannot write concat list: $list_path")
+    }
+
+    let staged = std.path.join_in(flavor, stage_dir, "output$out_ext")
+    let args: Vec<str> = []
+    proj_rf_push_strs(mut args, [
+        "-protocol_whitelist", "file",
+        "-f", "concat", "-safe", "0", "-auto_convert", "0", "-i", list_path,
+        "-copyts",
+    ])
+    push_movie_copy_output_args(mut args, probes[0], staged)
+    run_movie_ffmpeg(args.view_of(), "join")?
+
+    let want_audio: Option<MovieAudioExpectation> = if probes[0].audio.is_some() {
+        .Some(MovieAudioExpectation {
+            total_packets: plan.expected_audio_packets,
+            preroll_packets: plan.expected_audio_preroll,
+            audible_packets: plan.expected_audio_packets - plan.expected_audio_preroll,
+            duration: plan.total_video_duration,
+        })
+    } else {
+        .None
+    }
+    let expect = MovieStageExpectation {
+        video_packets: plan.total_video_packets,
+        video_duration_ts: plan.total_video_duration_ts,
+        first_video_size: .None,
+        audio: want_audio,
+    }
+    let verified = verify_and_publish_staged_movie(
+        staged, out_abs, inputs.view_of(), spec.replace, probes[0], expect,
+    )?
+
+    if spec.json {
+        let encoded = proj_json_encode(build_join_receipt(inputs.view_of(), out_abs, plan, verified))?
+        return "$encoded\n"
+    }
+    let dur = format_seconds_us(verified.video_duration, false)?
+    let line = "joined ${inputs.len()} movies -> $out_abs (${dur}s, ${verified.video_packets} video packets"
+    if verified.audio_packets is .Some(ap) {
+        line.push(", $ap audio packets")
+    }
+    line.push(")\n")
+    line
+}
+
+priv fn movie_args_want_json(args: [str]) -> bool {
+    for i in 0..args.len() {
+        if args[i] == "--" { return false }
+        if args[i] == "--json" { return true }
+    }
+    false
+}
+
+priv fn emit_movie_error(err: ProjError, want_json: bool) -> u8 needs { std.sys.Stdio } {
+    let code: u8 = if err.code == "failed" { 1u8 } else { 2u8 }
+    if want_json {
+        let entries: Vec<PJsonEntry> = []
+        pjson_obj_push(mut entries, "status", PJson.Str("error"))
+        pjson_obj_push(mut entries, "code", PJson.Str(err.code.clone()))
+        pjson_obj_push(mut entries, "field", PJson.Str(err.field.clone()))
+        pjson_obj_push(mut entries, "message", PJson.Str(err.message.clone()))
+        let text = proj_json_encode(PJson.Obj(entries)) ?? "{\"status\":\"error\"}"
+        std.sys.Stdio.eprintln(text)
+    } else {
+        std.sys.Stdio.eprintln("bloodshot movie: ${err.message}")
+    }
+    code
+}
+
+/// Runs `bloodshot movie` using the current process's command-line arguments.
+pub fn run_movie_cli() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    run_movie_cli_args(std.os.args())
+}
+
+/// Runs `bloodshot movie` with an explicit argument list (excluding the `"movie"` subcommand).
+pub fn run_movie_cli_args(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let want_json = movie_args_want_json(args.view_of())
+    let cmd = try { parse_movie_args(args.view_of())? } catch {
+        ProjError { code, field, message, extra } => {
+            return emit_movie_error(ProjError { code, field, message, extra }, want_json)
+        }
+    }
+    let text = match cmd {
+        .Help => movie_usage_text(),
+        .Trim { spec } => {
+            try { execute_movie_trim(spec)? } catch {
+                ProjError { code, field, message, extra } => {
+                    return emit_movie_error(ProjError { code, field, message, extra }, want_json)
+                }
+            }
+        }
+        .Join { spec } => {
+            try { execute_movie_join(spec)? } catch {
+                ProjError { code, field, message, extra } => {
+                    return emit_movie_error(ProjError { code, field, message, extra }, want_json)
+                }
+            }
+        }
+    }
+    if !write_stdout(text) { return 1u8 }
+    0u8
+}

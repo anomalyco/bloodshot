@@ -67,6 +67,7 @@ static size_t sat_add_sz(size_t a,uint64_t b) {
   return b>(uint64_t)(SIZE_MAX-a) ? SIZE_MAX : a+(size_t)b;
 }
 #include "packet_medium.h"
+#include "packet_spheres.h"
 // Each binary SAH has (nodes + 1) / 2 leaves, each with one length word.
 static void size_mesh(Layout *p,const Mesh *m) {
   p->nodes=sat_add_sz(p->nodes,m->tree.used);
@@ -146,15 +147,15 @@ static bool mat_ext_wgpu(const Object *o) {
 const char *pt_layout(const Exposure *e,Layout *p) {
   const World *w=e->world;
   const Bank *bank=w->bank;
-  if (w->spheres) return "Scene3D SphereCloud3D is unsupported on wgpu";
+  uint64_t total_draws=(uint64_t)w->count+w->sphere_clouds;
   bool has_ext=false,has_fa=pt_has_fog_air_ext(w);
-  for (unsigned j=0;j<w->count;j++) {
+  for (uint64_t j=0;j<total_draws;j++) {
     if (mat_ext_unsupported(w->objects[j].ext,w->objects[j].mask!=0u,w->mediums!=NULL))
       return "Scene3D MatExt is unsupported on wgpu";
-    if (mat_ext_wgpu(w->objects+j)) has_ext=true;
+    if (j<w->count && mat_ext_wgpu(w->objects+j)) has_ext=true;
   }
   if (e->width>65535*8) return "Scene3D width exceeds wgpu dispatch limit";
-  if (w->count*sizeof(DrawPacket)>BS_STORAGE_LIMIT) return "Scene3D draws exceed a 128 MiB wgpu binding";
+  if (total_draws>BS_STORAGE_LIMIT/sizeof(DrawPacket)) return "Scene3D draws exceed a 128 MiB wgpu binding";
   *p=(Layout){.words=FuzzWords,.vertices=bank->packed_nv/8,.mat_ext=has_ext,.fog_air_ext=has_fa};
   // Align the final BLAS as well as the end of the bank. If a pose
   // replaces it, its first leaf never shares a texel with the prefix.
@@ -170,7 +171,9 @@ const char *pt_layout(const Exposure *e,Layout *p) {
     size_mesh(p,m);
     p->vertices=sat_add_sz(p->vertices,2ull*(m->span.count&CountMask));
   }
-  p->nodes=sat_add_sz(p->nodes,w->tree.used);
+  const char *sp_err=pt_spheres_size(w,&p->sphere_nodes,&p->sphere_words);
+  if (sp_err) return sp_err;
+  p->nodes=sat_add_sz(sat_add_sz(p->nodes,w->tree.used),p->sphere_nodes);
   uint64_t tlas_words=w->tree.used ? (uint64_t)w->count+((uint64_t)w->tree.used+1ull)/2 : 0ull;
   const char *med_err=pt_medium_words(w,&p->medium_words,&p->vol_words);
   if (med_err) return med_err;
@@ -181,7 +184,7 @@ const char *pt_layout(const Exposure *e,Layout *p) {
     size_t lt_bytes=bs_light_tree_buffer_size(hdr->finite_count,hdr->light_count,hdr->distant_count,NULL,NULL);
     p->light_tree_words=lt_bytes/4u;
   }
-  size_t prefix=aligned(sat_add_sz(sat_add_sz(sat_add_sz(sat_add_sz(sat_add_sz(p->words,tlas_words),fa_words),ext_words),p->medium_words),p->light_tree_words));
+  size_t prefix=aligned(sat_add_sz(sat_add_sz(sat_add_sz(sat_add_sz(sat_add_sz(sat_add_sz(p->words,tlas_words),p->sphere_words),fa_words),ext_words),p->medium_words),p->light_tree_words));
   p->words=sat_add_sz(prefix,p->vol_words);
   const Maps *m=w->maps;
   p->sky=sat_add_sz(0,2ull*m->used);
@@ -329,6 +332,7 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
   } else {
     batch->top=UINT32_MAX;
   }
+  if (p->sphere_words) pt_spheres_pack(w,&s,draws);
   batch->ext_base=0;
   if (p->fog_air_ext) {
     // Store (fog3, fog4.xy, air0, air1.xy) immediately before batch->ext_base
@@ -609,14 +613,15 @@ const char *pt_pack(Compute *gpu,TraceBuffers *b,const World *w,const Layout *pl
   batch->sky=plan->sky; batch->env_p=w->env_p;
   batch->sw=w->dome ? w->dome->width : 1;
   batch->sh=w->dome ? w->dome->height : 1;
-  size_t bytes=w->count*sizeof(DrawPacket);
+  size_t total_draws=(size_t)w->count+w->sphere_clouds,bytes=total_draws*sizeof(DrawPacket);
   DrawPacket *packet=malloc(bytes);
   if (!packet) return "cannot stage Scene3D draw packets";
   err=hierarchy(gpu,b,w,plan,packet,batch);
   if (err) { free(packet); return err; }
-  for (unsigned j=0;j<w->count;j++) {
+  for (size_t j=0;j<total_draws;j++) {
     const Object *o=w->objects+j;
     DrawPacket *p=packet+j;
+    bool is_sp=j>=w->count;
     p->m=o->m;
     p->nx.xyz=o->dual.x; p->nx.w=o->area;
     p->ny.xyz=o->dual.y; p->ny.w=o->pmf;
@@ -624,9 +629,8 @@ const char *pt_pack(Compute *gpu,TraceBuffers *b,const World *w,const Layout *pl
     uint32_t prio=(o->ext && o->m.finish.w==0.f) ? (o->ext->dielectric_priority&0xffu) : 0u;
     uint32_t matte=(o->ext && o->m.finish.w==0.f) ? (o->ext->matte_group&3u) : 0u;
     p->mask=(o->mask&0xffu)|(matte<<16u)|(prio<<24u);
-    uint32_t count=o->canopy ? o->canopy->span.count : w->bank->meshes[o->mesh].span.count;
-    p->span=count;
-    p->light=j<w->light_count || j>=w->count-w->mists ? w->lights[j] : 0;
+    p->span=is_sp ? 0u : (o->canopy ? o->canopy->span.count : w->bank->meshes[o->mesh].span.count);
+    p->light=(!is_sp && (j<w->light_count || j>=w->count-w->mists)) ? w->lights[j] : 0;
   }
   bool ok=bs_upload(gpu,&b->objects,packet,bytes);
   free(packet);

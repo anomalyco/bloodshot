@@ -595,7 +595,10 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
             (!hasSpheres || sphereFn) ? build(device,fn,order,sphereFn,url,generic,stripe,libMs,&failure) : nil;
     }
     if (!pso) {
-        bs_err_set_ns(err,cap,"specializing Scene3D trace_paths",failure);
+        char ctx[96];
+        snprintf(ctx,sizeof(ctx),"specializing Scene3D trace_paths (features=0x%016llx flags=0x%016llx)",
+                 (unsigned long long)key.features,(unsigned long long)key.flags);
+        bs_err_set_ns(err,cap,ctx,failure);
         return nil;
     }
     if (pso.threadExecutionWidth!=32) {

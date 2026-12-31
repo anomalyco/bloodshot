@@ -10,8 +10,7 @@ enum : uint64_t { MapsOn=1ull, GlossOn=2ull, GlassOn=4ull, DetailOn=8ull, CoatOn
        HoldoutOn=1048576ull, EnvLinearOn=2097152ull, PrioOn=4194304ull,
        Paged=8388608ull, FireOn=16777216ull, MediaOn=33554432ull, MediumOn=67108864ull,
        MedAnalyticOn=134217728ull, MedTlasOn=268435456ull, MedLitOn=536870912ull,
-       MatteOn=1073741824ull, FogAirExtOn=1ull<<31, GroupsOn=1ull<<32, Cache=12ull };
-static_assert(FogAirExtOn<=UINT32_MAX && sizeof(unsigned)>=sizeof(uint32_t),"shafts skey fits in unsigned");
+       MatteOn=1073741824ull, FogAirExtOn=1ull<<31, GroupsOn=1ull<<32, SpheresOn=1ull<<33, Cache=12ull };
 typedef struct {
   uint64_t used;
   uint64_t key;
@@ -114,11 +113,12 @@ static uint64_t capability(const Exposure *e) {
   if (c[BS_CAM_PROBE_ITERS]) key|=GridOn;
   if (w->mists || w->contact_range || w->fog0.x>0.f) key|=LocalOn;
   if (c[BS_CAM_AIR_SIGMA_S] || c[BS_CAM_AIR_SIGMA_A]) key|=AirOn;
-  for (unsigned j=0;j<w->count;j++) {
+  uint64_t total_draws=(uint64_t)w->count+w->sphere_clouds;
+  for (uint64_t j=0;j<total_draws;j++) {
     const Object *o=&w->objects[j];
     const Material *m=&o->m;
     const BsMatExt *me=o->ext;
-    bool painted=((o->canopy ? o->canopy : &w->bank->meshes[o->mesh])->span.count&PaintBit)!=0u;
+    bool painted=j<w->count && ((o->canopy ? o->canopy : &w->bank->meshes[o->mesh])->span.count&PaintBit)!=0u;
     if (painted) key|=PaintOn;
     if (m->finish.w==BS_DRAW_FOG) continue;
     if (m->finish.w==BS_DRAW_PLUME) { key|=FireOn; continue; }
@@ -141,8 +141,8 @@ static uint64_t capability(const Exposure *e) {
     if (!m->finish.w && ((m->film.w!=1.f && m->surface.z>0.f) || m->emit.w ||
                          m->pbr.x!=0.f || m->pbr.z!=0.f || painted || (me && me->present_bits))) key|=GlossOn;
     if (!m->finish.w && me) {
-      if ((me->weather_flags&BS_WEATHER_TRIPLANAR) && me->triplanar_scale>0.f) key|=TriOn;
-      if (me->specular_aa>0.f) key|=SpecAaOn;
+      if (j<w->count && (me->weather_flags&BS_WEATHER_TRIPLANAR) && me->triplanar_scale>0.f) key|=TriOn;
+      if (j<w->count && me->specular_aa>0.f) key|=SpecAaOn;
       if (me->dielectric_priority>0u) {
         key|=PrioOn;
         if (m->medium.w==1.f && m->media.w==0.f) key|=GlassOn;
@@ -164,6 +164,7 @@ static uint64_t capability(const Exposure *e) {
   if (e->media) key|=MediaOn;
   if (e->matte) key|=MatteOn;
   if (e->groups) key|=GroupsOn;
+  if (w->spheres) key|=SpheresOn;
   if (pt_has_fog_air_ext(w)) key|=FogAirExtOn;
   if (w->mediums) {
     key|=MediumOn;
@@ -204,7 +205,9 @@ static Kernels *compile(Compute *g,SharedCache *sc,uint64_t key,bool seed,bool b
     const char *fa_hdr=key&FogAirExtOn ? "const hasFogAirExt=true;\n" : "const hasFogAirExt=false;\n";
     const char *header=key&Paged ? pages : tables;
     const char *med=key&MediumOn ? medium_wgsl : medium_stub;
-    size_t medlen=(key&MediumOn ? sizeof medium_wgsl : sizeof medium_stub);
+    size_t medlen=(key&MediumOn ? sizeof medium_wgsl : sizeof medium_stub)-1u;
+    const char *sp=key&SpheresOn ? spheres_wgsl : spheres_stub;
+    size_t splen=(key&SpheresOn ? sizeof spheres_wgsl : sizeof spheres_stub);
     char med_cfg[128]="";
     size_t mclen=0;
     if (key&MediumOn) {
@@ -217,7 +220,7 @@ static Kernels *compile(Compute *g,SharedCache *sc,uint64_t key,bool seed,bool b
       mclen=(size_t)mc;
     }
     size_t tlen=strlen(thermal),mlen=strlen(media_hdr),mtlen=strlen(matte_hdr),glen=strlen(grp_hdr),flen=strlen(fa_hdr),hlen=strlen(header);
-    char *source=malloc(1024+tlen+mlen+mtlen+glen+flen+mclen+hlen+(sizeof kernels-1u)+medlen);
+    char *source=malloc(1024+tlen+mlen+mtlen+glen+flen+mclen+hlen+(sizeof kernels-1u)+medlen+splen);
     if (!source) return NULL;
     int n=0;
     for (unsigned i=0;i<sizeof wgsl_flags/sizeof wgsl_flags[0];i++) {
@@ -240,7 +243,9 @@ static Kernels *compile(Compute *g,SharedCache *sc,uint64_t key,bool seed,bool b
     memcpy(source+pos,header,hlen);
     pos+=hlen;
     memcpy(source+pos,kernels,sizeof kernels-1u);
-    memcpy(source+pos+(sizeof kernels-1u),med,medlen);
+    pos+=sizeof kernels-1u;
+    memcpy(source+pos,med,medlen);
+    memcpy(source+pos+medlen,sp,splen);
     bool ok=(p->path || (p->path=bs_wgsl(g,source,"trace"))!=NULL) &&
             (!seed || p->seed || (p->seed=bs_wgsl(g,source,"seed"))!=NULL) &&
             (!bake || p->bake || (p->bake=bs_wgsl(g,source,"bake"))!=NULL);

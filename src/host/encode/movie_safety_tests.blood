@@ -1,0 +1,520 @@
+/// Regression tests for `bloodshot movie` audio packet counts, AAC seams, stream-order
+/// normalization, raw output-path validation, staged-failure safety, and probe resource bounds.
+namespace bloodshot
+
+/// Returns `pts:duration:size:sha256` for every compressed audio packet (without decoding).
+priv fn movie_test_audio_framehashes(path: str) -> Vec<str>
+    needs { std.sys.Process } fails { ProjError } {
+    let raw = run_tool_stdout("ffmpeg", [
+        "-hide_banner", "-nostdin", "-v", "error",
+        "-protocol_whitelist", "file", "-i", path.clone(),
+        "-map", "0:a:0", "-c", "copy",
+        "-f", "framehash", "-hash", "sha256", "-",
+    ])?
+    let out: Vec<str> = []
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.len() == 0 || t.starts_with("#") { continue }
+        let cols = t.split(",")
+        if cols.len() < 6u64 {
+            fail proj_failed("unexpected audio framehash row: $t")
+        }
+        out.push("${cols[2].trim()}:${cols[3].trim()}:${cols[4].trim()}:${cols[5].trim()}")
+    }
+    out
+}
+
+/// Returns `size:sha256` for every compressed audio packet (without decoding).
+priv fn movie_test_audio_digests(path: str) -> Vec<str>
+    needs { std.sys.Process } fails { ProjError } {
+    let rows = movie_test_audio_framehashes(path)?
+    let out: Vec<str> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let parts = rows[i].split(":")
+        out.push("${parts[2]}:${parts[3]}")
+    }
+    out
+}
+
+priv fn movie_test_dummy_audio(codec: str, nb_frames: Option<u64>) -> MovieAudioStream {
+    MovieAudioStream {
+        index: 1, codec: codec.clone(), codec_tag: "mp4a", profile: "LC",
+        sample_fmt: "fltp", sample_rate: 48000, channels: 1, channel_layout: "mono",
+        time_base: Rational { num: 1, den: 48000 }, start_pts: 0, duration_ts: 48000,
+        nb_frames: nb_frames, extradata_hash: "SHA256:bb",
+    }
+}
+
+priv fn movie_test_err_code_syntax(raw: str, is_windows: bool) -> str {
+    try { validate_movie_output_syntax_for(raw, is_windows)?; "" } catch {
+        ProjError { code, .. } => code.clone()
+    }
+}
+
+test "movie.safety: raw output syntax, bounded CSV/reserve, join preflight, and seam checks" {
+    // POSIX directory-qualified spellings rejected before normalization.
+    for bad in [
+        "", "/", ".", "..", "existing.mp4/", "existing.mp4//", "existing.mp4/.",
+        "existing.mp4/./", "existing.mp4/..", "dir/.", "dir/..", "dir/out.mov/",
+        "dir/out.mkv", ".mp4",
+    ] {
+        assert movie_test_err_code_syntax(bad, false).len() > 0
+    }
+    for ok in ["out.mp4", "dir/out.MOV", "sub/../out.mp4", "./out.mp4"] {
+        assert movie_test_err_code_syntax(ok, false) == ""
+    }
+
+    // Windows separator, drive-relative, reserved-name, and ADS spellings rejected.
+    for bad in [
+        "existing.mp4\\", "existing.mp4\\.", "existing.mp4\\..", "existing.mp4/",
+        "existing.mp4/.", "C:\\", "C:.", "C:..", "C:existing.mp4\\", "C:existing.mp4\\.",
+        "C:\\dir\\..", "NUL.mp4", "out.mp4:stream",
+    ] {
+        assert movie_test_err_code_syntax(bad, true).len() > 0
+    }
+    for ok in ["C:\\dir\\out.mp4", "C:out.mov", "sub\\..\\out.mp4"] {
+        assert movie_test_err_code_syntax(ok, true) == ""
+    }
+
+    // Initial reservation is strictly capped regardless of untrusted header hint.
+    assert bounded_packet_reserve(default_movie_packet_limits(MOVIE_MAX_PACKETS, .Some(std.u64.MAX)))
+        == MOVIE_INITIAL_RESERVE_CAP
+    assert bounded_packet_reserve(default_movie_packet_limits(10u64, .Some(std.u64.MAX))) == 10u64
+    assert bounded_packet_reserve(default_movie_packet_limits(MOVIE_MAX_PACKETS, .None)) == 0u64
+
+    // Bounded in-memory CSV parser enforces max_bytes, max_line_bytes, and max_packets.
+    let csv = "0,0,512,100,K__\n512,512,512,80,___\n1024,1024,512,70,___\n"
+    let ok_lim = MoviePacketLimits { max_packets: 3u64, max_bytes: 1024u64, max_line_bytes: 128u64, hint: .Some(3u64) }
+    assert parse_movie_packets_csv_limited(csv, ok_lim, "input", "t")?.len() == 3u64
+
+    let c_bytes = try {
+        let _ = parse_movie_packets_csv_limited(csv, MoviePacketLimits { max_bytes: 10u64, ..ok_lim }, "input", "t")?
+        ""
+    } catch { ProjError { code, .. } => code.clone() }
+    assert c_bytes == "limit_exceeded"
+
+    let c_line = try {
+        let _ = parse_movie_packets_csv_limited(csv, MoviePacketLimits { max_line_bytes: 8u64, ..ok_lim }, "input", "t")?
+        ""
+    } catch { ProjError { code, .. } => code.clone() }
+    assert c_line == "limit_exceeded"
+
+    let c_pkts = try {
+        let _ = parse_movie_packets_csv_limited(csv, MoviePacketLimits { max_packets: 2u64, ..ok_lim }, "input", "t")?
+        ""
+    } catch { ProjError { code, .. } => code.clone() }
+    assert c_pkts == "limit_exceeded"
+
+    // Header preflight & aggregate join counts (video, compressed audio, and PCM sample exemption).
+    assert preflight_stream_packet_count(.Some(5_000_000u64), true, 100u64, "input", "pcm")?.is_none()
+    let p_over = try {
+        let _ = preflight_stream_packet_count(.Some(101u64), false, 100u64, "input", "v")?
+        ""
+    } catch { ProjError { code, .. } => code.clone() }
+    assert p_over == "limit_exceeded"
+
+    let p1 = movie_test_dummy_probe(24, 60)
+    let p2 = movie_test_dummy_probe(24, 60)
+    let agg_v = try { preflight_join_header_counts([p1, p2], 100u64)?; "" } catch {
+        ProjError { code, .. } => code.clone()
+    }
+    assert agg_v == "limit_exceeded"
+
+    let pa1 = movie_test_dummy_probe(24, 10)
+    pa1.audio = .Some(movie_test_dummy_audio("aac", .Some(60u64)))
+    let pa2 = movie_test_dummy_probe(24, 10)
+    pa2.audio = .Some(movie_test_dummy_audio("aac", .Some(60u64)))
+    let agg_a = try { preflight_join_header_counts([pa1, pa2], 100u64)?; "" } catch {
+        ProjError { code, .. } => code.clone()
+    }
+    assert agg_a == "limit_exceeded"
+
+    let pp1 = movie_test_dummy_probe(24, 10)
+    pp1.audio = .Some(movie_test_dummy_audio("pcm_s16le", .Some(48_000u64)))
+    let pp2 = movie_test_dummy_probe(24, 10)
+    pp2.audio = .Some(movie_test_dummy_audio("pcm_s16le", .Some(48_000u64)))
+    preflight_join_header_counts([pp1, pp2], 100u64)?
+
+    let ov_code = try { let _ = add_bounded_packet_count(std.u64.MAX, 1u64, std.u64.MAX, "v")?; "" } catch {
+        ProjError { code, .. } => code.clone()
+    }
+    assert ov_code == "limit_exceeded"
+
+    // Audio seam validation: exact, overlapping, non-monotonic, and wide gap.
+    let e_prev = MovieJoinAudioEdge {
+        first_kept_pts: rat_zero(),
+        last_kept_pts: rat_new(46080, 48000)?,
+        audible_end: rat_new(47104, 48000)?,
+    }
+    let e_exact = MovieJoinAudioEdge {
+        first_kept_pts: rat_new(-896, 48000)?,
+        last_kept_pts: rat_new(46208, 48000)?,
+        audible_end: rat_new(47232, 48000)?,
+    }
+    check_movie_join_audio_seam(rat_zero(), e_prev, rat_from_i64(1), e_exact, 1u64)?
+
+    let ov_seam = try {
+        check_movie_join_audio_seam(rat_zero(), e_exact, rat_from_i64(1), e_exact, 1u64)?; ""
+    } catch { ProjError { message, .. } => message.clone() }
+    assert ov_seam.contains("overlaps")
+
+    let e_nonmono = MovieJoinAudioEdge { first_kept_pts: rat_new(-2000, 48000)?, ..e_exact }
+    let nm_seam = try {
+        check_movie_join_audio_seam(rat_zero(), e_prev, rat_from_i64(1), e_nonmono, 1u64)?; ""
+    } catch { ProjError { message, .. } => message.clone() }
+    assert nm_seam.contains("non-monotonic")
+
+    let e_gap = MovieJoinAudioEdge { first_kept_pts: rat_new(4800, 48000)?, ..e_exact }
+    let gp_seam = try {
+        check_movie_join_audio_seam(rat_zero(), e_prev, rat_from_i64(1), e_gap, 1u64)?; ""
+    } catch { ProjError { message, .. } => message.clone() }
+    assert gp_seam.contains("gap")
+}
+
+test "movie.audio_seam: 48kHz AAC non-aligned 1s/2s round-trip, exact counts, and overlap refusal" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture
+    } {
+        let dir = "target/bloodshot_movie_audio_seam_test"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        // 3s H.264 (bf=2) + 48 kHz AAC (1024-sample frames: 1s=48000 and 2s=96000 are NOT aligned).
+        let src = "$dir/src.mp4"
+        movie_test_make_h264_av(src, 3, 24, 2, "24")?
+        let src_a = movie_test_audio_framehashes(src)?
+        assert src_a.len() == 142u64
+
+        let p0 = "$dir/p0.mp4"
+        let p1 = "$dir/p1.mp4"
+        let p2 = "$dir/p2.mp4"
+        let (r0, o0, e0) = capture_movie_cli(["trim", src.clone(), "--from", "0", "--to", "1s", "--exact", "--json", "-o", p0.clone()])
+        let (r1, o1, e1) = capture_movie_cli(["trim", src.clone(), "--from", "1s", "--to", "2s", "--exact", "--json", "-o", p1.clone()])
+        let (r2, o2, e2) = capture_movie_cli(["trim", src.clone(), "--from", "2s", "--exact", "--json", "-o", p2.clone()])
+        if r0 != 0u8 || r1 != 0u8 || r2 != 0u8 {
+            fail proj_failed("trim failed: $e0 / $e1 / $e2")
+        }
+        let j0 = proj_parse_json(o0)?
+        let j1 = proj_parse_json(o1)?
+        let j2 = proj_parse_json(o2)?
+        assert (pjson_get_i64(j0, "audio_preroll_packets") ?? -1) == 1
+        assert (pjson_get_i64(j0, "audio_audible_packets") ?? -1) == 46
+        assert (pjson_get_i64(j0, "audio_packets") ?? -1) == 47
+        assert (pjson_get_i64(j1, "audio_preroll_packets") ?? -1) == 4
+        assert (pjson_get_i64(j1, "audio_audible_packets") ?? -1) == 47
+        assert (pjson_get_i64(j1, "audio_packets") ?? -1) == 51
+        assert (pjson_get_i64(j2, "audio_preroll_packets") ?? -1) == 4
+        assert (pjson_get_i64(j2, "audio_audible_packets") ?? -1) == 48
+        assert (pjson_get_i64(j2, "audio_packets") ?? -1) == 52
+
+        // Straddling packet at 1s (47104) starts at -896 in p1 (after 4 discard preroll packets).
+        let p1_a = movie_test_audio_framehashes(p1)?
+        assert p1_a[4].starts_with("-896:1024:")
+
+        // Re-joining all 3 parts reproduces ALL 142 audio packets (PTS, duration, size, SHA-256).
+        let joined = "$dir/joined3.mp4"
+        let (rj, oj, ej) = capture_movie_cli([
+            "join", p0.clone(), p1.clone(), p2.clone(), "--json", "-o", joined.clone(),
+        ])
+        if rj != 0u8 { fail proj_failed("3-way join failed: $ej") }
+        let jj = proj_parse_json(oj)?
+        assert (pjson_get_i64(jj, "audio_packets") ?? -1) == 142
+        assert (pjson_get_i64(jj, "audio_preroll_packets") ?? -1) == 1
+        assert (pjson_get_i64(jj, "audio_audible_packets") ?? -1) == 141
+        assert (pjson_get_i64(jj, "dropped_audio_preroll_packets") ?? -1) == 8
+        let j_a = movie_test_audio_framehashes(joined)?
+        assert j_a.len() == src_a.len()
+        for i in 0..src_a.len() {
+            assert j_a[i] == src_a[i]
+        }
+        movie_test_decode_ok(joined)?
+
+        // Joining p1 + p1 overlaps at the 1s seam (47232 > 48000 - 896 = 47104): refused explicitly.
+        let keep = "$dir/keep.mp4"
+        let sentinel = "KEEP-PRIOR-BYTES-SEAM"
+        std.sys.Fs.write_atomic(keep, sentinel)?
+        movie_test_assert_refused("overlapping aac seam",
+            ["join", p1.clone(), p1.clone(), "--replace", "--json", "-o", keep.clone()],
+            "", "audio_seam")?
+        assert std.sys.Fs.read_text(keep)? == sentinel
+
+        // bf=0 trim at 1s..2s has 0 preroll packets and 47 audible packets (starts at -896).
+        let bf0 = "$dir/bf0.mp4"
+        movie_test_make_h264_av(bf0, 3, 24, 0, "24")?
+        let bf0_out = "$dir/bf0_1_2.mp4"
+        let (rb, ob, eb) = capture_movie_cli([
+            "trim", bf0.clone(), "--from", "1s", "--to", "2s", "--exact", "--json", "-o", bf0_out.clone(),
+        ])
+        if rb != 0u8 { fail proj_failed("bf0 trim failed: $eb") }
+        let jb = proj_parse_json(ob)?
+        assert (pjson_get_i64(jb, "audio_preroll_packets") ?? -1) == 0
+        assert (pjson_get_i64(jb, "audio_audible_packets") ?? -1) == 47
+
+        // 44.1 kHz AAC trim at 1s..2s verifies exact audio packet counts.
+        let a44 = "$dir/a44.mp4"
+        let _ = run_tool_stdout("ffmpeg", [
+            "-hide_banner", "-nostdin", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=s=64x64:r=24:d=3",
+            "-f", "lavfi", "-i", "sine=f=440:r=44100:d=3",
+            "-c:v", "libx264", "-preset", "ultrafast", "-g", "24", "-keyint_min", "24",
+            "-sc_threshold", "0", "-bf", "2", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "64k", "-ac", "1",
+            "-movflags", "+faststart+write_colr", a44.clone(),
+        ])?
+        let (r44, o44, e44) = capture_movie_cli([
+            "trim", a44.clone(), "--from", "1s", "--to", "2s", "--exact", "--json", "-o", "$dir/a44_t.mp4",
+        ])
+        if r44 != 0u8 { fail proj_failed("44.1k trim failed: $e44") }
+        let j44 = proj_parse_json(o44)?
+        assert (pjson_get_i64(j44, "audio_packets") ?? -1) == 47
+
+        // ProRes + PCM MOV trim at 1s..2s verifies exact PCM packet counts.
+        let pcm = "$dir/pcm.mov"
+        let _ = run_tool_stdout("ffmpeg", [
+            "-hide_banner", "-nostdin", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=s=64x64:r=24:d=3",
+            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=3",
+            "-c:v", "prores_ks", "-profile:v", "0", "-pix_fmt", "yuv422p10le",
+            "-c:a", "pcm_s16le", "-movflags", "+faststart+write_colr", pcm.clone(),
+        ])?
+        let (rp, op, ep) = capture_movie_cli([
+            "trim", pcm.clone(), "--from", "1s", "--to", "2s", "--exact", "--json", "-o", "$dir/pcm_t.mov",
+        ])
+        if rp != 0u8 { fail proj_failed("pcm trim failed: $ep") }
+        let jp = proj_parse_json(op)?
+        assert (pjson_get_i64(jp, "audio_packets") ?? -1) == 47
+
+        assert_no_motion_temp_dirs(dir)?
+    }
+}
+
+test "movie.stream_order_and_limits: audio-first concat, dir-qualified --out, staged failure, streaming caps" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture
+    } {
+        let dir = "target/bloodshot_movie_order_test"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let vf = "$dir/vf.mp4"
+        movie_test_make_h264_av(vf, 2, 24, 2, "24")?
+        let af = "$dir/af.mp4"
+        let _ = run_tool_stdout("ffmpeg", [
+            "-hide_banner", "-nostdin", "-v", "error", "-y",
+            "-protocol_whitelist", "file", "-i", vf.clone(),
+            "-map", "0:a:0", "-map", "0:V:0", "-c", "copy", "-video_track_timescale", "12288",
+            "-movflags", "+faststart+write_colr", af.clone(),
+        ])?
+        let af_probe = probe_movie_file(af, "input", "af")?
+        assert af_probe.video.index == 1 && needs_movie_stream_reorder(af_probe)
+
+        let want_v = movie_test_packet_digests(vf)?
+        let want_a = movie_test_audio_digests(vf)?
+        assert want_v.len() == 48u64 && want_a.len() == 95u64
+
+        // All three audio-first/mixed join combinations normalize to [0: video, 1: audio].
+        let cases = [
+            ("af_af", af.clone(), af.clone()),
+            ("af_vf", af.clone(), vf.clone()),
+            ("vf_af", vf.clone(), af.clone()),
+        ]
+        for (name, lhs, rhs) in cases {
+            let out = "$dir/$name.mp4"
+            let (rc, _, err_s) = capture_movie_cli(["join", lhs.clone(), rhs.clone(), "--json", "-o", out.clone()])
+            if rc != 0u8 { fail proj_failed("$name join failed: $err_s") }
+            let po = probe_movie_file(out, "out", name)?
+            assert po.video.index == 0
+            assert po.audio is .Some(pa) && pa.index == 1
+            let gv = movie_test_packet_digests(out)?
+            assert gv.len() == 96u64
+            for i in 0..48u64 {
+                assert gv[i] == want_v[i] && gv[48u64 + i] == want_v[i]
+            }
+            let ga = movie_test_audio_digests(out)?
+            assert ga.len() == 189u64
+            for i in 0..95u64 { assert ga[i] == want_a[i] }
+            for i in 1u64..95u64 { assert ga[94u64 + i] == want_a[i] }
+            movie_test_decode_ok(out)?
+        }
+
+        // Audio-first trim also normalizes output to [0: video, 1: audio].
+        let af_trim = "$dir/af_trim.mp4"
+        let (rt, _, et) = capture_movie_cli(["trim", af.clone(), "--from", "1s", "-o", af_trim.clone()])
+        if rt != 0u8 { fail proj_failed("af trim failed: $et") }
+        let pat = probe_movie_file(af_trim, "out", "af_trim")?
+        assert pat.video.index == 0 && pat.audio is .Some(pata) && pata.index == 1
+
+        // Directory-qualified --out spellings are refused for BOTH trim and join under --replace,
+        // preserving prior bytes of existing.mp4.
+        let existing = "$dir/existing.mp4"
+        let sentinel = "PRIOR-BYTES-MUST-SURVIVE"
+        std.sys.Fs.write_atomic(existing, sentinel)?
+        for spelling in [
+            "$existing/", "$existing//", "$existing/.", "$existing/./",
+            "$existing/..", "$dir/.", "$dir/..",
+        ] {
+            movie_test_assert_refused("trim dir-out $spelling",
+                ["trim", vf.clone(), "--from", "0", "--to", "1s", "--replace", "-o", spelling.clone()],
+                "", "directory")?
+            assert std.sys.Fs.read_text(existing)? == sentinel
+            movie_test_assert_refused("join dir-out $spelling",
+                ["join", vf.clone(), vf.clone(), "--replace", "-o", spelling.clone()],
+                "", "directory")?
+            assert std.sys.Fs.read_text(existing)? == sentinel
+        }
+
+        // Staged verification failures preserve prior bytes under --replace.
+        let vf_probe = probe_movie_file(vf, "input", "vf")?
+        let existing_abs = proj_output_path(existing)
+        let vf_abs = proj_output_path(vf)
+        let good_audio = MovieAudioExpectation {
+            total_packets: 95u64, preroll_packets: 1u64, audible_packets: 94u64,
+            duration: rat_from_i64(2),
+        }
+        let bad_expects = [
+            // Wrong total audio packet count.
+            MovieStageExpectation {
+                video_packets: 48u64, video_duration_ts: 24576, first_video_size: .None,
+                audio: .Some(MovieAudioExpectation { total_packets: 94u64, ..good_audio }),
+            },
+            // Same total audio count, wrong preroll/audible split.
+            MovieStageExpectation {
+                video_packets: 48u64, video_duration_ts: 24576, first_video_size: .None,
+                audio: .Some(MovieAudioExpectation { preroll_packets: 0u64, audible_packets: 95u64, ..good_audio }),
+            },
+            // Wrong video packet count.
+            MovieStageExpectation {
+                video_packets: 47u64, video_duration_ts: 24576, first_video_size: .None,
+                audio: .Some(good_audio),
+            },
+        ]
+        for exp in bad_expects {
+            let code = try {
+                let _ = verify_and_publish_staged_movie(vf_abs, existing_abs, [vf_abs.clone()], true, vf_probe, exp)?
+                ""
+            } catch { ProjError { code, .. } => code.clone() }
+            assert code == "verify_failed"
+            assert std.sys.Fs.read_text(existing)? == sentinel
+        }
+        // Non-canonical (audio-first) staged output is also rejected before publishing.
+        let good_exp = MovieStageExpectation {
+            video_packets: 48u64, video_duration_ts: 24576, first_video_size: .None,
+            audio: .Some(good_audio),
+        }
+        let af_rej = try {
+            let _ = verify_and_publish_staged_movie(proj_output_path(af), existing_abs, [vf_abs.clone()], true, vf_probe, good_exp)?
+            false
+        } catch { ProjError { .. } => true }
+        assert af_rej
+        assert std.sys.Fs.read_text(existing)? == sentinel
+
+        // Real streaming ffprobe enforces max_packets, max_bytes, and max_line_bytes cleanly.
+        let base_lim = default_movie_packet_limits(MOVIE_MAX_PACKETS, .None)
+        for lim in [
+            MoviePacketLimits { max_packets: 5u64, ..base_lim },
+            MoviePacketLimits { max_bytes: 32u64, ..base_lim },
+            MoviePacketLimits { max_line_bytes: 8u64, ..base_lim },
+        ] {
+            let code = try {
+                let _ = probe_movie_packets_limited(vf, .Video, lim, "input", "vf")?
+                ""
+            } catch { ProjError { code, .. } => code.clone() }
+            assert code == "limit_exceeded"
+        }
+
+        assert_no_motion_temp_dirs(dir)?
+    }
+}
+
+priv fn movie_test_make_h264_with_audio_dur(path: str, v_dur: str, a_dur: str)
+    needs { std.sys.Process } fails { ProjError } {
+    let _ = run_tool_stdout("ffmpeg", [
+        "-hide_banner", "-nostdin", "-v", "error", "-y",
+        "-f", "lavfi", "-i", "testsrc2=s=64x64:r=24:d=${v_dur}",
+        "-f", "lavfi", "-i", "sine=f=440:r=48000:d=${a_dur}",
+        "-c:v", "libx264", "-preset", "ultrafast", "-g", "24", "-keyint_min", "24",
+        "-sc_threshold", "0", "-bf", "2", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "64k", "-ac", "1",
+        "-movflags", "+faststart+write_colr", path.clone(),
+    ])?
+}
+
+priv fn movie_test_assert_audio_ends_within(path: str, max_end_ticks: i64, want_dur_ts: i64)
+    needs { std.sys.Process } fails { ProjError } {
+    let p = probe_movie_file(path, "out", path)?
+    let .Some(aud) = p.audio else { fail proj_failed("$path missing audio stream") }
+    assert aud.duration_ts == want_dur_ts
+    let pkts = probe_movie_packets(path, .Audio, .None, "out", path)?
+    for i in 0..pkts.len() {
+        assert pkts[i].pts + pkts[i].duration <= max_end_ticks
+    }
+}
+
+test "movie.trim_audio_tail: explicit --to at video EOF cuts audio tails; omitted --to keeps EOF" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture
+    } {
+        let dir = "target/bloodshot_movie_audio_tail_test"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        // 2s video + 2.04s AAC (40 ms tail, inside 50 ms drift tolerance) and
+        // 2s video + 2.25s AAC (250 ms tail, > 50 ms).
+        let av204 = "$dir/av204.mp4"
+        let av225 = "$dir/av225.mp4"
+        movie_test_make_h264_with_audio_dur(av204, "2", "2.04")?
+        movie_test_make_h264_with_audio_dur(av225, "2", "2.25")?
+        assert probe_movie_packets(av204, .Audio, .None, "input", "av204")?.len() == 97u64
+        assert probe_movie_packets(av225, .Audio, .None, "input", "av225")?.len() == 107u64
+
+        for (tag, src) in [("204", av204.clone()), ("225", av225.clone())] {
+            // Explicit --from 0 --to 2s --exact drops every audio packet ending past 96000.
+            let out0 = "$dir/${tag}_0_2.mp4"
+            let (r0, o0, e0) = capture_movie_cli([
+                "trim", src.clone(), "--from", "0", "--to", "2s", "--exact", "--json", "-o", out0.clone(),
+            ])
+            if r0 != 0u8 { fail proj_failed("$tag 0..2 trim failed: $e0") }
+            let j0 = proj_parse_json(o0)?
+            assert (pjson_get_i64(j0, "video_packets") ?? -1) == 48
+            assert (pjson_get_i64(j0, "audio_preroll_packets") ?? -1) == 1
+            assert (pjson_get_i64(j0, "audio_audible_packets") ?? -1) == 93
+            assert (pjson_get_i64(j0, "audio_packets") ?? -1) == 94
+            movie_test_assert_audio_ends_within(out0, 96000, 95232)?
+            movie_test_decode_ok(out0)?
+
+            // Explicit --from 1s --to 2s --exact drops every audio packet ending past 48000 (shifted).
+            let out1 = "$dir/${tag}_1_2.mp4"
+            let (r1, o1, e1) = capture_movie_cli([
+                "trim", src.clone(), "--from", "1s", "--to", "2s", "--exact", "--json", "-o", out1.clone(),
+            ])
+            if r1 != 0u8 { fail proj_failed("$tag 1..2 trim failed: $e1") }
+            let j1 = proj_parse_json(o1)?
+            assert (pjson_get_i64(j1, "video_packets") ?? -1) == 24
+            assert (pjson_get_i64(j1, "audio_preroll_packets") ?? -1) == 4
+            assert (pjson_get_i64(j1, "audio_audible_packets") ?? -1) == 47
+            assert (pjson_get_i64(j1, "audio_packets") ?? -1) == 51
+            movie_test_assert_audio_ends_within(out1, 48000, 47232)?
+            movie_test_decode_ok(out1)?
+        }
+
+        // Omitted --to keeps both video and audio through their own EOFs (including the 250 ms tail).
+        let out_eof = "$dir/225_1_eof.mp4"
+        let (re, oe, ee) = capture_movie_cli([
+            "trim", av225.clone(), "--from", "1s", "--exact", "--json", "-o", out_eof.clone(),
+        ])
+        if re != 0u8 { fail proj_failed("225 1..eof trim failed: $ee") }
+        let je = proj_parse_json(oe)?
+        assert (pjson_get_i64(je, "video_packets") ?? -1) == 24
+        assert (pjson_get_i64(je, "audio_preroll_packets") ?? -1) == 4
+        assert (pjson_get_i64(je, "audio_audible_packets") ?? -1) == 60
+        assert (pjson_get_i64(je, "audio_packets") ?? -1) == 64
+        let pe = probe_movie_file(out_eof, "out", "out_eof")?
+        assert pe.audio is .Some(ea) && ea.duration_ts == 60000
+        movie_test_decode_ok(out_eof)?
+
+        assert_no_motion_temp_dirs(dir)?
+    }
+}

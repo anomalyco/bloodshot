@@ -39,6 +39,12 @@ static const char medium_wgsl[]={
 static const char medium_stub[]={
 #embed "medium_stub.wgsl.inc"
 ,0};
+static const char spheres_wgsl[]={
+#embed "spheres.wgsl.inc"
+,0};
+static const char spheres_stub[]={
+#embed "spheres_stub.wgsl.inc"
+,0};
 static const char kernels[]={
 #embed "film.wgsl.inc"
 ,
@@ -205,12 +211,14 @@ static const char *trace(Compute *g,TraceBuffers *b,uint64_t key,Exposure *e,
   }
   PtShaftsPipe *shaft_pipe=NULL;
   if (gpu_shafts) {
-    bool s_fa=(key&FogAirExtOn)!=0ull;
-    unsigned skey=(unsigned)((key&(MapsOn|GlassOn|PaneOn|LocalOn|AlphaOn|DispersionOn|PrioOn|Paged|FogAirExtOn))|
-                  ((key&AlphaOn) ? (key&PaintOn) : 0ull)|AirOn);
+    bool s_fa=(key&FogAirExtOn)!=0ull,s_sp=(key&SpheresOn)!=0ull;
+    uint64_t skey=(key&(MapsOn|GlassOn|PaneOn|LocalOn|AlphaOn|DispersionOn|PrioOn|Paged|FogAirExtOn|SpheresOn))|
+                  ((key&AlphaOn) ? (key&PaintOn) : 0ull)|AirOn;
     err=pt_shafts_prepare(g,&sc->shafts,e,shafts_in_place,skey,s_fa,wgsl_flags,
                           sizeof wgsl_flags/sizeof wgsl_flags[0],
-                          layout->paged ? pages : tables,kernels,sizeof kernels-1u,&shaft_pipe);
+                          layout->paged ? pages : tables,kernels,sizeof kernels-1u,
+                          s_sp ? spheres_wgsl : spheres_stub,
+                          (s_sp ? sizeof spheres_wgsl : sizeof spheres_stub)-1u,&shaft_pipe);
     if (err) return err;
   }
   size_t batch_stride=pt_batch_stride(sizeof(Batch),ubo_align);

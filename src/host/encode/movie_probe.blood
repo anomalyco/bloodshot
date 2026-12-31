@@ -1,0 +1,643 @@
+/// Bounded `ffprobe` stream and packet-header inspection for lossless `bloodshot movie` remuxing.
+///
+/// Metadata JSON is captured with a strict 4 MiB limit via `std.sys.run_bytes`. Packet-header CSV
+/// rows are streamed line-by-line through `spawn_merged_child` and `read_merged_child_line` so
+/// neither the full output string nor a `lines()` vector is ever buffered, and the child is
+/// aborted immediately when a byte, line-length, packet-count, or timeout limit is exceeded.
+namespace bloodshot
+
+/// Timeout for metadata and packet-index `ffprobe` invocations (60 s).
+priv const MOVIE_PROBE_TIMEOUT_NS: u64 = 60_000_000_000u64
+
+/// Maximum bytes captured from `ffprobe` metadata JSON or `ffmpeg` diagnostics (4 MiB).
+priv const MOVIE_META_MAX_BYTES: u64 = 4_194_304u64
+
+/// Maximum total bytes streamed from `ffprobe -show_packets` per stream (128 MiB).
+priv const MOVIE_PACKET_CAPTURE_MAX_BYTES: u64 = 134_217_728u64
+
+/// Maximum bytes allowed in a single `ffprobe -show_packets` CSV line (4 KiB).
+priv const MOVIE_PACKET_LINE_MAX_BYTES: u64 = 4_096u64
+
+/// Maximum packet count accepted per stream (and per joined output stream).
+priv const MOVIE_MAX_PACKETS: u64 = 2_000_000u64
+
+/// Upper bound on initial `Vec<MoviePacket>` reservation from untrusted container headers.
+priv const MOVIE_INITIAL_RESERVE_CAP: u64 = 65_536u64
+
+/// Maximum A/V start or duration skew accepted when joining clips (50 ms = 1/20 s).
+priv const MOVIE_JOIN_MAX_AV_SKEW_DEN: i64 = 20
+
+/// Maximum A/V start offset drift tolerated in a verified staged output (25 ms = 1/40 s).
+priv const MOVIE_VERIFY_MAX_SYNC_DRIFT_DEN: i64 = 40
+
+/// Maximum audio duration drift tolerated in a verified staged output (50 ms = 1/20 s).
+priv const MOVIE_VERIFY_MAX_AUDIO_DRIFT_DEN: i64 = 20
+
+/// Stream selector for `probe_movie_packets`.
+@derive(Copy, Eq)
+priv enum MovieStreamKind {
+    Video
+    Audio
+}
+
+/// Resource bounds for a streaming `ffprobe -show_packets` invocation.
+@derive(Copy, Eq)
+priv struct MoviePacketLimits {
+    priv max_packets: u64
+    priv max_bytes: u64
+    priv max_line_bytes: u64
+    priv hint: Option<u64>
+}
+
+/// One demuxed packet timestamp/flag record in decode order.
+@derive(Copy, Eq)
+priv struct MoviePacket {
+    priv pts: i64
+    priv dts: i64
+    priv duration: i64
+    priv size: i64
+    priv key: bool
+    priv discard: bool
+}
+
+/// Strict snapshot of a movie's single non-attached-picture video stream.
+priv struct MovieVideoStream {
+    priv index: i64
+    priv codec: str
+    priv codec_tag: str
+    priv profile: str
+    priv level: i64
+    priv pix_fmt: str
+    priv width: i64
+    priv height: i64
+    priv sar_num: i64
+    priv sar_den: i64
+    priv field_order: str
+    priv color_range: str
+    priv color_space: str
+    priv color_primaries: str
+    priv color_transfer: str
+    priv rotation: i64
+    priv time_base: Rational
+    priv r_frame_rate: Rational
+    priv avg_frame_rate: Rational
+    priv start_pts: i64
+    priv duration_ts: i64
+    priv nb_frames: Option<u64>
+    priv extradata_hash: str
+}
+
+/// Strict snapshot of a movie's optional single audio stream.
+priv struct MovieAudioStream {
+    priv index: i64
+    priv codec: str
+    priv codec_tag: str
+    priv profile: str
+    priv sample_fmt: str
+    priv sample_rate: i64
+    priv channels: i64
+    priv channel_layout: str
+    priv time_base: Rational
+    priv start_pts: i64
+    priv duration_ts: i64
+    priv nb_frames: Option<u64>
+    priv extradata_hash: str
+}
+
+/// Strict snapshot of an MP4/MOV input or staged output.
+priv struct MovieProbe {
+    priv path: str
+    priv format_name: str
+    priv format_start: Rational
+    priv video: MovieVideoStream
+    priv audio: Option<MovieAudioStream>
+}
+
+priv fn default_movie_packet_limits(max_packets: u64, hint: Option<u64>) -> MoviePacketLimits {
+    MoviePacketLimits {
+        max_packets: max_packets,
+        max_bytes: MOVIE_PACKET_CAPTURE_MAX_BYTES,
+        max_line_bytes: MOVIE_PACKET_LINE_MAX_BYTES,
+        hint: hint,
+    }
+}
+
+priv fn normalize_tag(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() == 0 || t == "unknown" || t == "N/A" { "unspecified" } else { t.clone() }
+}
+
+priv fn movie_ext_is_supported(ext: str) -> bool {
+    ext == ".mp4" || ext == ".mov"
+}
+
+priv fn movie_video_codec_supported(codec: str) -> bool {
+    codec == "h264" || codec == "hevc" || codec == "prores"
+}
+
+priv fn movie_audio_codec_supported(codec: str) -> bool {
+    codec == "aac" || codec == "alac" || codec == "pcm_s16le" || codec == "pcm_s24le"
+        || codec == "pcm_s32le" || codec == "pcm_s16be" || codec == "pcm_s24be"
+        || codec == "pcm_f32le"
+}
+
+priv fn movie_audio_is_pcm(codec: str) -> bool {
+    codec.starts_with("pcm_")
+}
+
+/// Checks that the requested output container extension is `.mp4` or `.mov` and supports the
+/// source video and audio codecs without transcoding.
+priv fn check_movie_output_container(out_ext: str, probe: MovieProbe) fails { ProjError } {
+    if !movie_ext_is_supported(out_ext) {
+        fail proj_problem("invalid", "out", "output path must end in .mp4 or .mov (got '$out_ext')")
+    }
+    if out_ext == ".mp4" {
+        if probe.video.codec == "prores" {
+            fail proj_problem("invalid", "out", "prores video requires a .mov output path")
+        }
+        if probe.audio is .Some(aud) && movie_audio_is_pcm(aud.codec) {
+            fail proj_problem("invalid", "out", "uncompressed ${aud.codec} audio requires a .mov output path")
+        }
+    }
+}
+
+priv fn parse_positive_rat_field(obj: PJson, key: str, field: str, label: str)
+    -> Rational fails { ProjError } {
+    let .Some(r) = proj_pm_json_fraction(pjson_get(obj, key) ?? PJson.Null) else {
+        fail proj_problem("invalid", field, "$label is missing a valid $key")
+    }
+    if !rat_gt(r, rat_zero()) {
+        fail proj_problem("invalid", field, "$label has non-positive $key")
+    }
+    r
+}
+
+priv fn parse_optional_nb_frames(stream: PJson, field: str, label: str)
+    -> Option<u64> fails { ProjError } {
+    let .Some(v) = pjson_get(stream, "nb_frames") else { return .None }
+    if pjson_is_null(v) { return .None }
+    if v is .Str(s) && (s.trim().len() == 0 || s.trim() == "N/A") { return .None }
+    let .Some(n) = proj_pm_json_int(v) else {
+        fail proj_problem("invalid", field, "$label has invalid nb_frames")
+    }
+    if n < 0 {
+        fail proj_problem("invalid", field, "$label has negative nb_frames ($n)")
+    }
+    .Some(n.to_u64())
+}
+
+priv fn parse_stream_index(stream: PJson, field: str, label: str) -> i64 fails { ProjError } {
+    let .Some(idx) = proj_pm_json_int(pjson_get(stream, "index") ?? PJson.Null) else {
+        fail proj_problem("invalid", field, "$label is missing stream index")
+    }
+    if idx < 0 {
+        fail proj_problem("invalid", field, "$label has negative stream index ($idx)")
+    }
+    idx
+}
+
+priv fn parse_movie_video_stream(stream: PJson, field: str, label: str)
+    -> MovieVideoStream fails { ProjError } {
+    let index = parse_stream_index(stream, field, "$label video stream")?
+    let codec = (pjson_get_str(stream, "codec_name") ?? "").clone()
+    if !movie_video_codec_supported(codec) {
+        fail proj_problem("unsupported_codec", field,
+            "$label video codec '$codec' is not supported (expected h264, hevc, or prores)")
+    }
+    let codec_tag = (pjson_get_str(stream, "codec_tag_string") ?? "").clone()
+    if codec_tag.len() == 0 {
+        fail proj_problem("invalid", field, "$label video stream is missing codec_tag_string")
+    }
+    let pix_fmt = (pjson_get_str(stream, "pix_fmt") ?? "").clone()
+    if pix_fmt.len() == 0 {
+        fail proj_problem("invalid", field, "$label video stream is missing pix_fmt")
+    }
+    let .Some(width) = proj_pm_json_int(pjson_get(stream, "width") ?? PJson.Null) else {
+        fail proj_problem("invalid", field, "$label video stream is missing width")
+    }
+    let .Some(height) = proj_pm_json_int(pjson_get(stream, "height") ?? PJson.Null) else {
+        fail proj_problem("invalid", field, "$label video stream is missing height")
+    }
+    if width <= 0 || height <= 0 {
+        fail proj_problem("invalid", field, "$label video stream has invalid dimensions ${width}x${height}")
+    }
+    let (sar_num, sar_den) = parse_aspect_ratio(pjson_get_str(stream, "sample_aspect_ratio") ?? "1:1")
+    let tb = parse_positive_rat_field(stream, "time_base", field, "$label video stream")?
+    if tb.num != 1 || tb.den < 1 || tb.den > 2_147_483_647 {
+        fail proj_problem("invalid", field,
+            "$label video time_base '${rat_to_str(tb)}' is unsupported (expected 1/N)")
+    }
+    let r_rate = parse_positive_rat_field(stream, "r_frame_rate", field, "$label video stream")?
+    let avg_rate = parse_positive_rat_field(stream, "avg_frame_rate", field, "$label video stream")?
+    let .Some(start_pts) = proj_pm_json_int(pjson_get(stream, "start_pts") ?? PJson.Null) else {
+        fail proj_problem("invalid", field, "$label video stream is missing start_pts")
+    }
+    let .Some(duration_ts) = proj_pm_json_int(pjson_get(stream, "duration_ts") ?? PJson.Null) else {
+        fail proj_problem("invalid", field, "$label video stream is missing duration_ts")
+    }
+    if duration_ts <= 0 {
+        fail proj_problem("invalid", field, "$label video stream has non-positive duration_ts ($duration_ts)")
+    }
+    let nb_frames = parse_optional_nb_frames(stream, field, "$label video stream")?
+    let rotation = try { proj_cf_orientation(stream)? } catch {
+        ProjError { message, .. } => {
+            fail proj_problem("unsupported_transform", field, "$label video orientation: $message")
+        }
+    }
+    let level = proj_pm_json_int(pjson_get(stream, "level") ?? PJson.Null) ?? 0
+    MovieVideoStream {
+        index: index,
+        codec: codec,
+        codec_tag: codec_tag,
+        profile: normalize_tag(pjson_get_str(stream, "profile") ?? ""),
+        level: level,
+        pix_fmt: pix_fmt,
+        width: width,
+        height: height,
+        sar_num: sar_num,
+        sar_den: sar_den,
+        field_order: normalize_tag(pjson_get_str(stream, "field_order") ?? ""),
+        color_range: normalize_tag(pjson_get_str(stream, "color_range") ?? ""),
+        color_space: normalize_tag(pjson_get_str(stream, "color_space") ?? ""),
+        color_primaries: normalize_tag(pjson_get_str(stream, "color_primaries") ?? ""),
+        color_transfer: normalize_tag(pjson_get_str(stream, "color_transfer") ?? ""),
+        rotation: rotation,
+        time_base: tb,
+        r_frame_rate: r_rate,
+        avg_frame_rate: avg_rate,
+        start_pts: start_pts,
+        duration_ts: duration_ts,
+        nb_frames: nb_frames,
+        extradata_hash: (pjson_get_str(stream, "extradata_hash") ?? "").clone(),
+    }
+}
+
+priv fn parse_movie_audio_stream(stream: PJson, field: str, label: str)
+    -> MovieAudioStream fails { ProjError } {
+    let index = parse_stream_index(stream, field, "$label audio stream")?
+    let codec = (pjson_get_str(stream, "codec_name") ?? "").clone()
+    if !movie_audio_codec_supported(codec) {
+        fail proj_problem("unsupported_codec", field,
+            "$label audio codec '$codec' is not supported (expected aac, alac, or uncompressed pcm)")
+    }
+    let codec_tag = (pjson_get_str(stream, "codec_tag_string") ?? "").clone()
+    let .Some(sample_rate) = proj_pm_json_int(pjson_get(stream, "sample_rate") ?? PJson.Null) else {
+        fail proj_problem("invalid", field, "$label audio stream is missing sample_rate")
+    }
+    let .Some(channels) = proj_pm_json_int(pjson_get(stream, "channels") ?? PJson.Null) else {
+        fail proj_problem("invalid", field, "$label audio stream is missing channels")
+    }
+    if sample_rate <= 0 || channels <= 0 {
+        fail proj_problem("invalid", field, "$label audio stream has invalid rate/channels")
+    }
+    let tb = parse_positive_rat_field(stream, "time_base", field, "$label audio stream")?
+    let .Some(start_pts) = proj_pm_json_int(pjson_get(stream, "start_pts") ?? PJson.Null) else {
+        fail proj_problem("invalid", field, "$label audio stream is missing start_pts")
+    }
+    let .Some(duration_ts) = proj_pm_json_int(pjson_get(stream, "duration_ts") ?? PJson.Null) else {
+        fail proj_problem("invalid", field, "$label audio stream is missing duration_ts")
+    }
+    if duration_ts <= 0 {
+        fail proj_problem("invalid", field, "$label audio stream has non-positive duration_ts ($duration_ts)")
+    }
+    let nb_frames = parse_optional_nb_frames(stream, field, "$label audio stream")?
+    MovieAudioStream {
+        index: index,
+        codec: codec,
+        codec_tag: codec_tag,
+        profile: normalize_tag(pjson_get_str(stream, "profile") ?? ""),
+        sample_fmt: normalize_tag(pjson_get_str(stream, "sample_fmt") ?? ""),
+        sample_rate: sample_rate,
+        channels: channels,
+        channel_layout: normalize_tag(pjson_get_str(stream, "channel_layout") ?? ""),
+        time_base: tb,
+        start_pts: start_pts,
+        duration_ts: duration_ts,
+        nb_frames: nb_frames,
+        extradata_hash: (pjson_get_str(stream, "extradata_hash") ?? "").clone(),
+    }
+}
+
+/// Parses `ffprobe -of json` output for one MP4/MOV file, requiring exactly one non-attached
+/// video stream, at most one audio stream, and no auxiliary/subtitle/data streams.
+priv fn parse_movie_probe_json(path: str, data: PJson, field: str, label: str)
+    -> MovieProbe fails { ProjError } {
+    let format = pjson_get(data, "format") ?? PJson.Null
+    let format_name = (pjson_get_str(format, "format_name") ?? "").clone()
+    if !format_name_is_mp4_or_mov(format_name) {
+        fail proj_problem("invalid", field, "$label container must be MP4 or MOV (got '$format_name')")
+    }
+    let .Some(format_start) = proj_pm_json_fraction(pjson_get(format, "start_time") ?? PJson.Null) else {
+        fail proj_problem("invalid", field, "$label container is missing a valid format.start_time")
+    }
+    let .Arr(streams) = (pjson_get(data, "streams") ?? PJson.Null) else {
+        fail proj_problem("invalid", field, "ffprobe returned no streams for $label")
+    }
+    let videos: Vec<PJson> = []
+    let audios: Vec<PJson> = []
+    for i in 0..streams.len() {
+        let st = streams[i]
+        let ctype = pjson_get_str(st, "codec_type") ?? ""
+        if ctype == "video" {
+            let disp = pjson_get(st, "disposition") ?? PJson.Null
+            if pjson_truthy(pjson_get(disp, "attached_pic") ?? PJson.Null) {
+                fail proj_problem("unsupported_streams", field,
+                    "$label contains an attached-picture stream; refusing to drop it silently")
+            }
+            videos.push(pjson_clone(st))
+        } else if ctype == "audio" {
+            audios.push(pjson_clone(st))
+        } else {
+            fail proj_problem("unsupported_streams", field,
+                "$label contains unsupported '$ctype' stream; expected one video and at most one audio stream")
+        }
+    }
+    if videos.len() != 1u64 {
+        fail proj_problem("unsupported_streams", field,
+            "$label must contain exactly one video stream (got ${videos.len()})")
+    }
+    if audios.len() > 1u64 {
+        fail proj_problem("unsupported_streams", field,
+            "$label must contain at most one audio stream (got ${audios.len()})")
+    }
+    let video = parse_movie_video_stream(videos[0], field, label)?
+    let audio: Option<MovieAudioStream> = if audios.len() == 1u64 {
+        .Some(parse_movie_audio_stream(audios[0], field, label)?)
+    } else {
+        .None
+    }
+    MovieProbe {
+        path: path.clone(), format_name: format_name, format_start: format_start,
+        video: video, audio: audio,
+    }
+}
+
+priv fn movie_io_is_efbig(kind: std.sys.IoKind) -> bool {
+    kind is std.sys.IoKind.Other { code } && code == std.os.EFBIG
+}
+
+/// Probes an MP4/MOV file's streams, container timing, rotation, and extradata SHA-256 hashes
+/// with a strict `MOVIE_META_MAX_BYTES` capture limit.
+priv fn probe_movie_file(path: str, field: str, label: str) -> MovieProbe
+    needs { std.sys.Process } fails { ProjError } {
+    let suffix = proj_ascii_lower(proj_sv_suffix(path))
+    if !movie_ext_is_supported(suffix) {
+        fail proj_problem("invalid", field, "$label must be an .mp4 or .mov file (got '$suffix')")
+    }
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = [
+        "-v", "error", "-protocol_whitelist", "file", "-show_data_hash", "sha256",
+        "-show_entries",
+        "stream=index,codec_type,codec_name,codec_tag_string,profile,level,pix_fmt,width,height,sample_aspect_ratio,field_order,color_range,color_space,color_primaries,color_transfer,r_frame_rate,avg_frame_rate,time_base,start_pts,duration_ts,nb_frames,sample_rate,channels,channel_layout,sample_fmt,extradata_hash:stream_disposition=attached_pic:stream_tags:stream_side_data=displaymatrix,rotation:format=format_name,start_time",
+        "-of", "json", path.clone(),
+    ]
+    cmd.timeout_ns = MOVIE_PROBE_TIMEOUT_NS
+    let ran = try { std.sys.run_bytes(cmd, MOVIE_META_MAX_BYTES)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if movie_io_is_efbig(kind) {
+                fail proj_problem("limit_exceeded", field,
+                    "$label metadata probe exceeded ${MOVIE_META_MAX_BYTES}-byte limit")
+            }
+            if kind is std.sys.IoKind.TimedOut {
+                fail proj_problem("timeout", field, "ffprobe timed out while probing $label")
+            }
+            fail proj_failed("cannot run ffprobe (is FFmpeg installed on PATH?)")
+        }
+    }
+    if ran.timed_out {
+        fail proj_problem("timeout", field, "ffprobe timed out while probing $label")
+    }
+    let stderr_s = std.text.from_utf8_lossy(ran.stderr.view_of()).trim()
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) || stderr_s.len() > 0 {
+        let msg = if stderr_s.len() > 0 { "ffprobe failed for $label: $stderr_s" } else { "ffprobe failed for $label" }
+        fail proj_problem("invalid", field, msg)
+    }
+    let stdout_s = try { std.text.from_utf8(ran.stdout)? } catch {
+        std.Malformed { .. } => fail proj_problem("invalid", field, "ffprobe returned non-UTF-8 JSON for $label")
+    }
+    let data = try { proj_parse_json(stdout_s)? } catch {
+        ProjError { .. } => fail proj_problem("invalid", field, "ffprobe returned invalid JSON for $label")
+    }
+    parse_movie_probe_json(path, data, field, label)?
+}
+
+/// Checks a stream's declared `nb_frames` against `max_packets` before spawning `-show_packets`.
+/// Skips uncompressed PCM because MP4/MOV `nb_frames` counts audio samples rather than packets.
+priv fn preflight_stream_packet_count(
+    nb_frames: Option<u64>, is_pcm: bool, max_packets: u64, field: str, label: str,
+) -> Option<u64> fails { ProjError } {
+    if is_pcm { return .None }
+    let .Some(count) = nb_frames else { return .None }
+    if count > max_packets {
+        fail proj_problem("limit_exceeded", field,
+            "$label declares $count packets, exceeding maximum supported packet count ($max_packets)")
+    }
+    .Some(count)
+}
+
+/// Adds `added` to `running`, failing closed with `limit_exceeded` on overflow or `> max_packets`.
+priv fn add_bounded_packet_count(running: u64, added: u64, max_packets: u64, label: str)
+    -> u64 fails { ProjError } {
+    let next = try { running.checked_add(added)? } catch {
+        std.Overflow {} => fail proj_problem("limit_exceeded", "input",
+            "$label packet count overflows maximum supported packet count ($max_packets)")
+    }
+    if next > max_packets {
+        fail proj_problem("limit_exceeded", "input",
+            "$label packet count ($next) exceeds maximum supported packet count ($max_packets)")
+    }
+    next
+}
+
+/// Preflights per-input and aggregate `nb_frames` across all join inputs (video and compressed
+/// audio) before spawning any `-show_packets` probe or creating a staging directory.
+priv fn preflight_join_header_counts(probes: [MovieProbe], max_packets: u64) fails { ProjError } {
+    let v_sum: u64 = 0u64
+    let a_sum: u64 = 0u64
+    for i in 0..probes.len() {
+        let label = "input ${i + 1u64}"
+        if preflight_stream_packet_count(
+            probes[i].video.nb_frames, false, max_packets, "input", "$label video",
+        )? is .Some(vc) {
+            v_sum = add_bounded_packet_count(v_sum, vc, max_packets, "joined video")?
+        }
+        if probes[i].audio is .Some(aud) {
+            let is_pcm = movie_audio_is_pcm(aud.codec)
+            if preflight_stream_packet_count(
+                aud.nb_frames, is_pcm, max_packets, "input", "$label audio",
+            )? is .Some(ac) {
+                a_sum = add_bounded_packet_count(a_sum, ac, max_packets, "joined audio")?
+            }
+        }
+    }
+}
+
+/// Parses one `pts,dts,duration,size,flags[,...]` CSV row without allocating a column vector.
+priv fn parse_movie_packet_row(line: str, row_idx: u64, field: str, label: str)
+    -> MoviePacket fails { ProjError } {
+    let n = line.len()
+    let c0 = line.find_byte_in(0u64, n, ',')
+    if c0 >= n { fail proj_problem("invalid", field, "$label packet $row_idx has malformed CSV row") }
+    let c1 = line.find_byte_in(c0 + 1u64, n, ',')
+    if c1 >= n { fail proj_problem("invalid", field, "$label packet $row_idx has malformed CSV row") }
+    let c2 = line.find_byte_in(c1 + 1u64, n, ',')
+    if c2 >= n { fail proj_problem("invalid", field, "$label packet $row_idx has malformed CSV row") }
+    let c3 = line.find_byte_in(c2 + 1u64, n, ',')
+    if c3 >= n { fail proj_problem("invalid", field, "$label packet $row_idx has malformed CSV row") }
+    let c4 = line.find_byte_in(c3 + 1u64, n, ',')
+    let .Some(pts) = proj_pm_py_int_str(line[0u64..c0]) else {
+        fail proj_problem("invalid", field, "$label packet $row_idx is missing pts")
+    }
+    let .Some(dts) = proj_pm_py_int_str(line[c0 + 1u64..c1]) else {
+        fail proj_problem("invalid", field, "$label packet $row_idx is missing dts")
+    }
+    let .Some(dur) = proj_pm_py_int_str(line[c1 + 1u64..c2]) else {
+        fail proj_problem("invalid", field, "$label packet $row_idx is missing duration")
+    }
+    let .Some(size) = proj_pm_py_int_str(line[c2 + 1u64..c3]) else {
+        fail proj_problem("invalid", field, "$label packet $row_idx is missing size")
+    }
+    if dur < 0 || size <= 0 {
+        fail proj_problem("invalid", field, "$label packet $row_idx has invalid duration/size")
+    }
+    let flags = line[c3 + 1u64..c4]
+    MoviePacket {
+        pts: pts, dts: dts, duration: dur, size: size,
+        key: flags.contains("K"), discard: flags.contains("D"),
+    }
+}
+
+priv fn bounded_packet_reserve(limits: MoviePacketLimits) -> u64 {
+    let .Some(h) = limits.hint else { return 0u64 }
+    let cap = if limits.max_packets < MOVIE_INITIAL_RESERVE_CAP {
+        limits.max_packets
+    } else {
+        MOVIE_INITIAL_RESERVE_CAP
+    }
+    if h < cap { h } else { cap }
+}
+
+/// Parses an in-memory `ffprobe -of csv=p=0` buffer while checking `max_bytes`, `max_line_bytes`,
+/// and `max_packets` before allocating or pushing (no `lines()` split or unbounded reserve).
+priv fn parse_movie_packets_csv_limited(
+    text: str, limits: MoviePacketLimits, field: str, label: str,
+) -> Vec<MoviePacket> fails { ProjError } {
+    if text.len() > limits.max_bytes {
+        fail proj_problem("limit_exceeded", field,
+            "$label packet probe output exceeded ${limits.max_bytes}-byte limit")
+    }
+    let out: Vec<MoviePacket> = Vec.with_capacity(bounded_packet_reserve(limits))
+    let n = text.len()
+    let start: u64 = 0u64
+    while start < n {
+        let nl = text.find_byte_in(start, n, '\n')
+        if nl - start > limits.max_line_bytes {
+            fail proj_problem("limit_exceeded", field,
+                "$label packet probe line exceeded ${limits.max_line_bytes}-byte limit")
+        }
+        let line = text[start..nl].trim()
+        start = if nl < n { nl + 1u64 } else { n }
+        if line.len() == 0u64 { continue }
+        if out.len() >= limits.max_packets {
+            fail proj_problem("limit_exceeded", field,
+                "$label exceeds maximum supported packet count (${limits.max_packets})")
+        }
+        out.push(parse_movie_packet_row(line, out.len(), field, label)?)
+    }
+    if out.len() == 0u64 {
+        fail proj_problem("invalid", field, "$label contains no packets")
+    }
+    out
+}
+
+/// Streams packet headers (without decoding) for the primary video or audio stream, enforcing
+/// `limits` incrementally and aborting `ffprobe` on the first violation or error line.
+priv fn probe_movie_packets_limited(
+    path: str, kind: MovieStreamKind, limits: MoviePacketLimits, field: str, label: str,
+) -> Vec<MoviePacket> needs { std.sys.Process } fails { ProjError } {
+    let stream_spec = match kind { .Video => "V:0", .Audio => "a:0" }
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = [
+        "-v", "error", "-protocol_whitelist", "file",
+        "-select_streams", stream_spec, "-show_packets",
+        "-show_entries", "packet=pts,dts,duration,size,flags",
+        "-of", "csv=p=0", path.clone(),
+    ]
+    cmd.timeout_ns = MOVIE_PROBE_TIMEOUT_NS
+    let child = try { spawn_merged_child(cmd)? } catch {
+        std.sys.IoError { .. } => fail proj_failed("cannot run ffprobe to read $label packets")
+    }
+    let reader = new_child_line_buffer_limited("ffprobe", limits.max_bytes, limits.max_line_bytes)
+    let out: Vec<MoviePacket> = Vec.with_capacity(bounded_packet_reserve(limits))
+    let stream_err: Option<ProjError> = .None
+    loop {
+        let next = try { read_merged_child_line(mut child, mut reader)? } catch {
+            std.sys.IoError { kind: io_kind, .. } => {
+                if movie_io_is_efbig(io_kind) {
+                    stream_err = .Some(proj_problem("limit_exceeded", field,
+                        "$label packet probe output exceeded ${limits.max_bytes} bytes (or ${limits.max_line_bytes}-byte line limit)"))
+                } else if io_kind is std.sys.IoKind.TimedOut {
+                    stream_err = .Some(proj_problem("timeout", field,
+                        "ffprobe timed out while reading $label packets"))
+                } else {
+                    stream_err = .Some(proj_problem("invalid", field,
+                        "ffprobe failed while reading $label packets"))
+                }
+                break
+            }
+        }
+        let .Some(raw_line) = next else { break }
+        let line = raw_line.trim()
+        if line.len() == 0u64 { continue }
+        if out.len() >= limits.max_packets {
+            stream_err = .Some(proj_problem("limit_exceeded", field,
+                "$label exceeds maximum supported packet count (${limits.max_packets})"))
+            break
+        }
+        let pkt = try { parse_movie_packet_row(line, out.len(), field, label)? } catch {
+            ProjError { code, field: ef, message, extra } => {
+                stream_err = .Some(ProjError { code, field: ef, message, extra })
+                break
+            }
+        }
+        out.push(pkt)
+    }
+    if stream_err is .Some(problem) {
+        child.abort()
+        fail problem
+    }
+    let status = try { child.wait()? } catch {
+        std.sys.IoError { .. } => fail proj_problem("invalid", field, "ffprobe failed while reading $label packets")
+    }
+    if !(status is std.sys.Exit.Code { code: 0u8 }) {
+        fail proj_problem("invalid", field, "ffprobe failed while reading $label packets")
+    }
+    if out.len() == 0u64 {
+        fail proj_problem("invalid", field, "$label contains no packets")
+    }
+    out
+}
+
+/// Reads all packet headers (without decoding) for the primary video or audio stream using
+/// default `MOVIE_MAX_PACKETS` and 128 MiB streaming bounds.
+priv fn probe_movie_packets(
+    path: str, kind: MovieStreamKind, hint: Option<u64>, field: str, label: str,
+) -> Vec<MoviePacket> needs { std.sys.Process } fails { ProjError } {
+    probe_movie_packets_limited(path, kind, default_movie_packet_limits(MOVIE_MAX_PACKETS, hint), field, label)?
+}
+
+priv fn ticks_to_seconds(ticks: i64, tb: Rational) -> Rational fails { ProjError } {
+    let .Some(s) = proj_rf_rat_mul_o(rat_from_i64(ticks), tb) else {
+        fail proj_problem("invalid", "timing", "timestamp overflow converting $ticks ticks")
+    }
+    s
+}
+
+priv fn rat_abs_diff(a: Rational, b: Rational) -> Rational fails { ProjError } {
+    let diff = try {
+        if rat_ge(a, b) { rat_sub(a, b)? } else { rat_sub(b, a)? }
+    } catch {
+        RationalError { .. } => fail proj_problem("invalid", "timing", "timestamp difference overflow")
+    }
+    diff
+}

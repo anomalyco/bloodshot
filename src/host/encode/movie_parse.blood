@@ -1,0 +1,409 @@
+/// Argument parsing, strict timestamp parsing, and usage text for `bloodshot movie`
+/// (`trim` and `join` without re-encoding).
+namespace bloodshot
+
+/// Parsed `bloodshot movie trim` options.
+priv struct MovieTrimSpec {
+    priv input: str
+    priv out: str
+    priv from_s: Rational
+    priv to_s: Option<Rational>
+    priv exact: bool
+    priv replace: bool
+    priv json: bool
+}
+
+/// Parsed `bloodshot movie join` options.
+priv struct MovieJoinSpec {
+    priv inputs: Vec<str>
+    priv out: str
+    priv replace: bool
+    priv json: bool
+}
+
+/// Top-level `bloodshot movie` CLI action.
+priv enum MovieCommand {
+    Help
+    Trim { spec: MovieTrimSpec }
+    Join { spec: MovieJoinSpec }
+}
+
+priv fn movie_usage_text() -> str {
+    let s: str = "Usage:\n"
+    s.push("  bloodshot movie trim <input> [--from T] [--to T] [--exact] [--replace] [--json] --out <file>\n")
+    s.push("  bloodshot movie join <a.mp4> <b.mp4> [more...] [--replace] [--json] --out <file>\n\n")
+    s.push("Trim or join MP4/MOV movies by copying compressed packets without re-encoding.\n")
+    s.push("Requires local ffmpeg and ffprobe (invoked with -protocol_whitelist file).\n\n")
+    s.push("Subcommands:\n")
+    s.push("  trim    Copy a range [from, to) starting on a video keyframe. When --from is not\n")
+    s.push("          on a keyframe, the start moves back to the preceding keyframe and is\n")
+    s.push("          reported (pass --exact to refuse instead). With B-frames, --to snaps to\n")
+    s.push("          a cleanly decodable closed boundary at or before --to (refused by --exact\n")
+    s.push("          when moved).\n")
+    s.push("  join    Concatenate two or more compatible MP4/MOV movies. Refuses and names the\n")
+    s.push("          difference when codec, tag, profile, level, extradata, size, SAR, pixel\n")
+    s.push("          format, scan order, color tags, rotation, frame rate, time_base, or audio\n")
+    s.push("          format/timing differ.\n\n")
+    s.push("Options:\n")
+    s.push("  -o, --out <file>   Output .mp4 or .mov path (required; must match container rules)\n")
+    s.push("  --from <T>         Trim start (default 0): 0, 60s, 1.5s, 1500ms, MM:SS[.f], HH:MM:SS[.f]\n")
+    s.push("  --to <T>           Trim end (exclusive; must be > --from and <= video duration;\n")
+    s.push("                     also bounds audio when equal to video EOF; omit for stream EOF)\n")
+    s.push("  --exact            Refuse trim if start is not on a keyframe or end cannot cut cleanly\n")
+    s.push("  --replace          Replace an existing regular output file (never inputs or symlinks)\n")
+    s.push("  --json             Print a single JSON receipt to stdout (also used for errors on stderr)\n")
+    s.push("  -h, --help         Show this help\n\n")
+    s.push("Limits:\n")
+    s.push("  Up to 2,000,000 packets per stream (and per joined output stream), 128 MiB streamed\n")
+    s.push("  packet-probe output (4 KiB/line), 4 MiB metadata JSON, 60 s probe / 10 min remux timeout.\n")
+    s
+}
+
+priv fn is_movie_path_sep(b: u8, is_windows: bool) -> bool {
+    b == '/' || (is_windows && b == '\\')
+}
+
+/// Rejects empty, NUL-containing, directory-qualified (`out.mp4/`, `out.mp4/.`, `..` leaves,
+/// including platform separators and Windows drive-relative `.`/`..`), and non-MP4/MOV output
+/// spellings BEFORE lexical path normalization can fold them onto an existing file.
+priv fn validate_movie_output_syntax_for(raw: str, is_windows: bool) fails { ProjError } {
+    if raw.len() == 0u64 {
+        fail proj_problem("usage", "out", "--out must not be empty")
+    }
+    for i in 0..raw.len() {
+        if raw.byte(i) == 0u8 {
+            fail proj_problem("invalid", "out", "output path contains a NUL byte")
+        }
+    }
+    let last = raw.byte(raw.len() - 1u64)
+    if is_movie_path_sep(last, is_windows) {
+        fail proj_problem("invalid", "out",
+            "output path must be a file path, not a directory: '$raw'")
+    }
+    let leaf_start: u64 = 0u64
+    if is_windows {
+        leaf_start = windows_drive_prefix_end(raw)
+    }
+    for i in leaf_start..raw.len() {
+        if is_movie_path_sep(raw.byte(i), is_windows) {
+            leaf_start = i + 1u64
+        }
+    }
+    let leaf = raw[leaf_start..raw.len()]
+    if leaf.len() == 0u64 || leaf == "." || leaf == ".." {
+        fail proj_problem("invalid", "out",
+            "output path must name a file, not a directory entry: '$raw'")
+    }
+    if is_windows {
+        try { validate_windows_output_path(raw)? } catch {
+            Error { detail, .. } => fail proj_problem("invalid", "out", detail.clone())
+        }
+    }
+    let dot_start: u64 = 0u64
+    while dot_start < leaf.len() && leaf.byte(dot_start) == '.' { dot_start += 1u64 }
+    let body = leaf[dot_start..leaf.len()]
+    let last_dot: Option<u64> = .None
+    for i in 0..body.len() {
+        if body.byte(i) == '.' { last_dot = .Some(i) }
+    }
+    let ext = match last_dot {
+        .Some(pos) => proj_ascii_lower(body[pos..body.len()].clone()),
+        .None => "",
+    }
+    if !movie_ext_is_supported(ext) {
+        fail proj_problem("invalid", "out", "output path must end in .mp4 or .mov (got '$ext')")
+    }
+}
+
+/// Validates a raw `--out` path spelling for the current host OS before normalization.
+priv fn validate_movie_output_syntax(raw: str) fails { ProjError } {
+    validate_movie_output_syntax_for(raw, std.os.target_os() == 2u8)?
+}
+
+/// Parses an unsigned decimal integer string with overflow checking, capped at `limit`.
+priv fn parse_bounded_uint(raw: str, limit: i64) -> Option<i64> {
+    if raw.len() == 0 { return .None }
+    let acc: i64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_i64()
+        if acc > (limit - d) / 10 { return .None }
+        acc = acc * 10 + d
+    }
+    .Some(acc)
+}
+
+/// Parses an unsigned decimal number (up to 9 fractional digits, no sign or exponent) into an
+/// exact `Rational`, rejecting values above `max_whole`.
+priv fn parse_unsigned_decimal_rat(raw: str, max_whole: i64) -> Option<Rational> {
+    if raw.len() == 0 { return .None }
+    let dot = raw.find_byte_in(0, raw.len(), '.')
+    if dot >= raw.len() {
+        let .Some(whole) = parse_bounded_uint(raw, max_whole) else { return .None }
+        return .Some(rat_from_i64(whole))
+    }
+    if dot == 0 || dot + 1 >= raw.len() { return .None }
+    let whole_s = raw[0..dot]
+    let frac_s = raw[dot + 1..raw.len()]
+    if frac_s.len() > 9u64 { return .None }
+    let .Some(whole) = parse_bounded_uint(whole_s, max_whole) else { return .None }
+    let .Some(frac) = parse_bounded_uint(frac_s, 999_999_999) else { return .None }
+    let scale: i64 = 1
+    for _ in 0..frac_s.len() { scale = scale * 10 }
+    let scaled_whole = try { whole.checked_mul(scale)? } catch { std.Overflow {} => return .None }
+    let num = try { scaled_whole.checked_add(frac)? } catch { std.Overflow {} => return .None }
+    proj_rf_rat_new_o(num, scale)
+}
+
+/// Parses a `bloodshot movie` timestamp into exact seconds.
+/// Accepts `0`, `<n>s`, `<n>ms`, `MM:SS[.frac]`, or `HH:MM:SS[.frac]` (no bare non-zero numbers).
+priv fn parse_movie_timestamp(raw: str, field: str) -> Rational fails { ProjError } {
+    let s = raw.trim()
+    let hint = "expected 0, 60s, 1.5s, 1500ms, MM:SS[.frac], or HH:MM:SS[.frac]"
+    if s.len() == 0 {
+        fail proj_problem("invalid", field, "empty timestamp ($hint)")
+    }
+    if s == "0" { return rat_zero() }
+    if s.ends_with("ms") {
+        let body = s[0..s.len() - 2u64]
+        let .Some(ms_val) = parse_unsigned_decimal_rat(body, 864_000_000) else {
+            fail proj_problem("invalid", field, "invalid timestamp '$raw' ($hint)")
+        }
+        let .Some(secs) = proj_rf_rat_div_o(ms_val, rat_from_i64(1000)) else {
+            fail proj_problem("invalid", field, "timestamp '$raw' overflows")
+        }
+        return secs
+    }
+    if s.ends_with("s") {
+        let body = s[0..s.len() - 1u64]
+        let .Some(secs) = parse_unsigned_decimal_rat(body, 864_000) else {
+            fail proj_problem("invalid", field, "invalid timestamp '$raw' ($hint)")
+        }
+        return secs
+    }
+    if s.contains(":") {
+        let parts = s.split(":")
+        if parts.len() != 2u64 && parts.len() != 3u64 {
+            fail proj_problem("invalid", field, "invalid timestamp '$raw' ($hint)")
+        }
+        let hours: i64 = 0
+        let mins_idx: u64 = 0
+        if parts.len() == 3u64 {
+            let .Some(h) = parse_bounded_uint(parts[0], 240) else {
+                fail proj_problem("invalid", field, "invalid hours in timestamp '$raw'")
+            }
+            hours = h
+            mins_idx = 1u64
+        }
+        let min_limit: i64 = if parts.len() == 3u64 { 59 } else { 14_400 }
+        let .Some(mins) = parse_bounded_uint(parts[mins_idx], min_limit) else {
+            fail proj_problem("invalid", field, "invalid minutes in timestamp '$raw'")
+        }
+        let .Some(sec_part) = parse_unsigned_decimal_rat(parts[mins_idx + 1u64], 59) else {
+            fail proj_problem("invalid", field, "invalid seconds in timestamp '$raw'")
+        }
+        let base = hours * 3600 + mins * 60
+        let total = try { rat_add(rat_from_i64(base), sec_part)? } catch {
+            RationalError { .. } => fail proj_problem("invalid", field, "timestamp '$raw' overflows")
+        }
+        return total
+    }
+    fail proj_problem("invalid", field, "invalid timestamp '$raw': unit required ($hint)")
+}
+
+/// Formats a non-negative `Rational` second value with 6 fractional digits, rounding either down
+/// (`round_up == false`) or up (`round_up == true`) to the next microsecond.
+priv fn format_seconds_us(value: Rational, round_up: bool) -> str fails { ProjError } {
+    if rat_lt(value, rat_zero()) {
+        fail proj_failed("cannot format negative timestamp")
+    }
+    let whole = rat_floor(value)
+    let rem = try { rat_sub(value, rat_from_i64(whole))? } catch {
+        RationalError { .. } => fail proj_failed("timestamp formatting overflow")
+    }
+    let scaled_num = try { rem.num.checked_mul(1_000_000)? } catch {
+        std.Overflow {} => fail proj_failed("timestamp formatting overflow")
+    }
+    let us = scaled_num / rem.den
+    if round_up && scaled_num % rem.den != 0 {
+        us += 1
+    }
+    let w = whole
+    if us >= 1_000_000 {
+        w += 1
+        us -= 1_000_000
+    }
+    let frac = "$us"
+    let out = "$w."
+    let pad = 6u64 - frac.len()
+    for _ in 0..pad { out.push("0") }
+    out.push(frac)
+    out
+}
+
+priv fn take_movie_flag_value(args: [str], mut idx: u64, flag: str, inline: Option<str>)
+    -> str fails { ProjError } {
+    try { take_flag_value(args, mut idx, flag, inline)? } catch {
+        Error { detail, .. } => fail proj_problem("usage", flag, detail.clone())
+    }
+}
+
+priv fn reject_inline_value(flag: str, inline: Option<str>) fails { ProjError } {
+    if inline.is_some() {
+        fail proj_problem("usage", flag, "$flag does not take a value")
+    }
+}
+
+priv fn parse_movie_trim_args(args: [str]) -> MovieCommand fails { ProjError } {
+    let inputs: Vec<str> = []
+    let out: Option<str> = .None
+    let from_raw: Option<str> = .None
+    let to_raw: Option<str> = .None
+    let exact = false
+    let replace = false
+    let json = false
+    let positional_only = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if positional_only {
+            inputs.push(arg.clone())
+            i += 1u64
+            continue
+        }
+        if arg == "--" {
+            positional_only = true
+            i += 1u64
+            continue
+        }
+        if arg == "-h" || arg == "--help" { return .Help }
+        if arg.starts_with("-") && arg.len() > 1u64 {
+            let (flag, inline) = split_long_flag(arg)
+            if flag == "-o" || flag == "--out" {
+                if out.is_some() { fail proj_problem("usage", "out", "duplicate --out flag") }
+                out = .Some(take_movie_flag_value(args, mut i, flag, inline)?)
+            } else if flag == "--from" {
+                if from_raw.is_some() { fail proj_problem("usage", "from", "duplicate --from flag") }
+                from_raw = .Some(take_movie_flag_value(args, mut i, flag, inline)?)
+            } else if flag == "--to" {
+                if to_raw.is_some() { fail proj_problem("usage", "to", "duplicate --to flag") }
+                to_raw = .Some(take_movie_flag_value(args, mut i, flag, inline)?)
+            } else if flag == "--exact" {
+                reject_inline_value(flag, inline)?
+                exact = true
+            } else if flag == "--replace" {
+                reject_inline_value(flag, inline)?
+                replace = true
+            } else if flag == "--json" {
+                reject_inline_value(flag, inline)?
+                json = true
+            } else {
+                fail proj_problem("usage", "command", "unknown option '$flag' for movie trim")
+            }
+            i += 1u64
+            continue
+        }
+        inputs.push(arg.clone())
+        i += 1u64
+    }
+    if inputs.len() != 1u64 {
+        fail proj_problem("usage", "input", "movie trim requires exactly one input file (got ${inputs.len()})")
+    }
+    let .Some(out_path) = out else {
+        fail proj_problem("usage", "out", "movie trim requires --out <file>")
+    }
+    if out_path.len() == 0 {
+        fail proj_problem("usage", "out", "--out must not be empty")
+    }
+    if inputs[0].len() == 0 {
+        fail proj_problem("usage", "input", "input path must not be empty")
+    }
+    let from_s = match from_raw {
+        .Some(raw) => parse_movie_timestamp(raw, "from")?,
+        .None => rat_zero(),
+    }
+    let to_s: Option<Rational> = match to_raw {
+        .Some(raw) => .Some(parse_movie_timestamp(raw, "to")?),
+        .None => .None,
+    }
+    if to_s is .Some(end_s) && !rat_gt(end_s, from_s) {
+        fail proj_problem("invalid", "to", "--to must be strictly greater than --from")
+    }
+    MovieCommand.Trim {
+        spec: MovieTrimSpec {
+            input: inputs[0].clone(), out: out_path, from_s: from_s, to_s: to_s,
+            exact: exact, replace: replace, json: json,
+        },
+    }
+}
+
+priv fn parse_movie_join_args(args: [str]) -> MovieCommand fails { ProjError } {
+    let inputs: Vec<str> = []
+    let out: Option<str> = .None
+    let replace = false
+    let json = false
+    let positional_only = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if positional_only {
+            inputs.push(arg.clone())
+            i += 1u64
+            continue
+        }
+        if arg == "--" {
+            positional_only = true
+            i += 1u64
+            continue
+        }
+        if arg == "-h" || arg == "--help" { return .Help }
+        if arg.starts_with("-") && arg.len() > 1u64 {
+            let (flag, inline) = split_long_flag(arg)
+            if flag == "-o" || flag == "--out" {
+                if out.is_some() { fail proj_problem("usage", "out", "duplicate --out flag") }
+                out = .Some(take_movie_flag_value(args, mut i, flag, inline)?)
+            } else if flag == "--replace" {
+                reject_inline_value(flag, inline)?
+                replace = true
+            } else if flag == "--json" {
+                reject_inline_value(flag, inline)?
+                json = true
+            } else {
+                fail proj_problem("usage", "command", "unknown option '$flag' for movie join")
+            }
+            i += 1u64
+            continue
+        }
+        inputs.push(arg.clone())
+        i += 1u64
+    }
+    if inputs.len() < 2u64 {
+        fail proj_problem("usage", "input", "movie join requires at least two input files (got ${inputs.len()})")
+    }
+    for j in 0..inputs.len() {
+        if inputs[j].len() == 0 {
+            fail proj_problem("usage", "input", "input path at position ${j + 1u64} must not be empty")
+        }
+    }
+    let .Some(out_path) = out else {
+        fail proj_problem("usage", "out", "movie join requires --out <file>")
+    }
+    if out_path.len() == 0 {
+        fail proj_problem("usage", "out", "--out must not be empty")
+    }
+    MovieCommand.Join {
+        spec: MovieJoinSpec { inputs: move inputs, out: out_path, replace: replace, json: json },
+    }
+}
+
+/// Parses `bloodshot movie` arguments (excluding the leading `"movie"` token).
+priv fn parse_movie_args(args: [str]) -> MovieCommand fails { ProjError } {
+    if args.len() == 0u64 { return .Help }
+    let sub = args[0]
+    if sub == "-h" || sub == "--help" || sub == "help" { return .Help }
+    let rest = args[1u64..args.len()]
+    if sub == "trim" { return parse_movie_trim_args(rest)? }
+    if sub == "join" { return parse_movie_join_args(rest)? }
+    fail proj_problem("usage", "command", "unknown movie subcommand '$sub' (expected trim or join)")
+}

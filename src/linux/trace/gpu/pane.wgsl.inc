@@ -111,8 +111,14 @@ fn visibilityMed(r:Ray,dist:f32,time:f32,first:f32,skip:u32,star:u32,within:u32,
                 let omR=vec3f(1.)-R;
                 trans*=((omR*omR)*T/max(vec3f(1.)-(R*R)*(T*T),vec3f(1.e-6)))*m.lamp.w;
             } else {
-                let sf=face(h,time);
-                let front=dot(sf.normal,r.d)<=0.;
+                var sfn:vec3f;var sfg:vec3f;
+                if(hasSpheres && isSphereHit(h.id)) {
+                    var sp=r.o+r.d*h.t;
+                    sfn=sphereOutNormal(h.index,time,-r.d,&sp);sfg=sfn;
+                } else {
+                    let sf=face(h,time);sfn=sf.normal;sfg=sf.g;
+                }
+                let front=dot(sfn,r.d)<=0.;
                 let hitPrio=objPrio(h.id);
                 let cur=mediumTop(&media);
                 let falseB=mediumFalseBoundary(&media,h.id,hitPrio,front);
@@ -122,7 +128,7 @@ fn visibilityMed(r:Ray,dist:f32,time:f32,first:f32,skip:u32,star:u32,within:u32,
                     transHits+=1u;
                     if(transHits>8u) {return VisHit();}
                     let f0=sq((eta-1.)/(eta+1.));
-                    let omc=1.-saturate(abs(dot(r.d,sf.g)));
+                    let omc=1.-saturate(abs(dot(r.d,sfg)));
                     let F=min(f0+(1.-f0)*sq(sq(omc))*omc,.92);
                     trans*=1.-F;
                 }
@@ -166,7 +172,14 @@ fn visibilityMed(r:Ray,dist:f32,time:f32,first:f32,skip:u32,star:u32,within:u32,
                 trans*=((omR*omR)*T/max(vec3f(1.)-(R*R)*(T*T),vec3f(1.e-6)))*m.lamp.w;
             } else {
                 trans*=1.-f0;
-                if(!(dot(face(h,time).normal,r.d)<=0.)) {
+                var cfn:vec3f;
+                if(hasSpheres && isSphereHit(h.id)) {
+                    var sp=r.o+r.d*h.t;
+                    cfn=sphereOutNormal(h.index,time,-r.d,&sp);
+                } else {
+                    cfn=face(h,time).normal;
+                }
+                if(!(dot(cfn,r.d)<=0.)) {
                     if(hasMedium && medOfObj(h.id)!=0u) {trans*=medShadowSegTau(h.id,r.o,r.d,start,h.t,time,k,seed);}
                     else if(peak(m.medium.xyz)>0.) {trans*=exp(-m.medium.xyz*max(0.,h.t-start));}
                     else {trans*=m.base.xyz;}

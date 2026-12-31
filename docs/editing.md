@@ -4,6 +4,7 @@
 [Extract audio](#extract-audio-to-wav) ·
 [Edit a take](#edit-a-take-without-rebuilding) ·
 [Cut a timeline](#cut-a-live-shot-into-a-timeline) ·
+[Trim and join movies](#trim-and-join-movies-without-re-encoding) ·
 [Live stream-plate clips](#live-stream-plate-clips-macos-and-linux)
 
 Run these commands from the repository root after [setup](setup.md).
@@ -308,6 +309,99 @@ rational `time_base`, and duration. Container metadata and chapters are
 still stripped (`-map_metadata -1 -map_chapters -1`), and CFR is checked from
 stream headers plus the whole-millisecond prefix probe rather than scanning
 every packet in advance. See `project schema --section preserve_video`.
+
+## Trim and join movies without re-encoding
+
+To cut or concatenate MP4/MOV movies without creating a project or re-encoding
+pictures or sound, use `bloodshot movie` (also available in the standalone
+`bloodshot` binary):
+
+```sh
+./scripts/bloodshot movie trim take.mp4 --from 60s --to 120s --out part.mp4
+./scripts/bloodshot movie join a.mp4 b.mp4 --out whole.mp4
+```
+
+Both subcommands stream-copy compressed packets through local `ffmpeg` and
+`ffprobe` with `-protocol_whitelist file`, preserve the video track timescale
+(`-video_track_timescale`), color tags (`+write_colr`), HEVC `hvc1` tag, and
+quarter-turn rotation (`0`/`90`/`180`/`270`), and verify the staged output
+before publishing atomically under the output directory lock.
+
+- **Supported inputs:** `.mp4` and `.mov` files with `format.start_time` of `0`,
+  one non-attached-picture video stream (`h264`, `hevc`, or `prores`, `start_pts`
+  `0`, `1/N` `time_base`), at most one audio stream (`aac`, `alac`, or
+  uncompressed `pcm_*`, `start_pts` `0`), and no subtitle, data, or
+  attached-picture streams (so nothing is dropped silently). ProRes and PCM
+  audio require a `.mov` output path. Mirror, scale, shear, and translation
+  display matrices are refused.
+- **`trim`:** `--from` (default `0`) and `--to` (exclusive, default EOF; must be
+  `> --from` and `<=` video duration) accept `0`, `60s`, `1.5s`, `1500ms`,
+  `MM:SS[.frac]`, or `HH:MM:SS[.frac]`. When `--from` is not on a video
+  keyframe, the start moves back to the nearest preceding keyframe and is
+  reported (`start_moved: true` in `--json`). With B-frames, `--to` moves back
+  to the latest closed presentation-order packet boundary at or before `--to`
+  (`end_moved: true`) so no kept frame loses a reference or leaves a PTS gap.
+  Pass `--exact` to refuse instead of moving either boundary. Open-GOP leading
+  frames that present before the start keyframe are refused. Bounded trims cut
+  video and audio with packet-drop bitstream filters (`-bsf:v`/`-bsf:a
+  noise=drop=...`, leaving kept packet bytes untouched) and partition audio
+  packets by `pts + duration`: packets ending at or before the start keyframe
+  that the demuxer retains (initial priming at PTS `0`, or packets ending after
+  the start keyframe's DTS when seeking) are counted as preroll, while packets
+  with `actual_from < pts + duration <= actual_to` (including a packet
+  straddling `actual_from`) are counted as audible. An explicit `--to` applies
+  this audio cutoff even when `--to` equals video EOF, so audio tails extending
+  past the video end (including a trailing AAC packet whose raw `pts + duration`
+  exceeds `--to`) are dropped rather than leaked. Omitting `--to` copies both
+  video and audio through their own EOFs (keeping any trailing audio tail and
+  verifying audio duration against the source audio end). Adjacent trims
+  `[0, T)` and `[T, U)` therefore partition audio packets with no duplicates or
+  loss.
+- **`join`:** takes two or more inputs and refuses before staging—naming the
+  differing field—when video codec, codec tag, profile, level, size, SAR, pixel
+  format, field order, color tags (`color_range`, `color_space`,
+  `color_primaries`, `color_transfer`), rotation, `r_frame_rate`, `time_base`,
+  or extradata hash differ, or when audio presence, codec, tag, profile, sample
+  format, sample rate, channels, channel layout, `time_base`, or extradata hash
+  differ. Each input must start on a video keyframe at PTS `0` with audio and
+  video durations within 50 ms of each other. Before staging, `join` also checks
+  every adjacent audio seam and refuses non-monotonic, overlapping, or `> 50 ms`
+  gap seams (`field: "audio_seam"`) instead of silently truncating or shifting
+  packets (for example, joining two non-adjacent trims whose straddling AAC
+  packets overlap). Because FFmpeg's `concat` demuxer matches streams
+  positionally by index, any input not already in canonical `[0: video, 1:
+  audio]` order (such as an audio-first MP4) is remapped into a staged copy
+  before concatenation; on inputs after the first, fully-discarded negative-PTS
+  audio preroll (`pts + duration <= 0`, such as AAC priming packets) is dropped
+  in the same staged pass (`dropped_audio_preroll_packets` in `--json`).
+- **Verification and safe output:** before publishing, the staged file is
+  re-probed for canonical `[0: video, 1: audio]` stream order, matching codec,
+  tag, size, pixel format, color tags, rotation, `time_base`, `start_pts == 0`,
+  keyframe start, exact video packet count and `duration_ts` (plus first-packet
+  size on `trim`), monotonic video/audio DTS, exact audio packet count and
+  preroll/audible split on **both** `trim` and `join` (`audio_packets`,
+  `audio_preroll_packets`, `audio_audible_packets` in `--json`), audio start
+  drift `<= 25 ms`, and audio duration drift `<= 50 ms`. Raw `--out` spellings
+  are validated before path normalization: trailing separators (`out.mp4/`,
+  `out.mp4\` on Windows) and `.` / `..` leaves (`out.mp4/.`, `out.mp4/..`) are
+  always refused, even with `--replace`, preserving any existing file's bytes.
+  Existing files are refused without `--replace`; symlinks (including dangling),
+  non-regular files, and any input file (including hard links) are always
+  refused. Pass `--json` for a single JSON receipt on stdout (and structured
+  JSON errors on stderr).
+- **Resource limits for long recordings:** each stream—and each joined output
+  stream—is capped at `2,000,000` packets (`code: "limit_exceeded"`, roughly
+  9.2 h at 60 fps, 18.5 h at 30 fps, 23.1 h at 24 fps, or 11.8 h of 48 kHz
+  AAC-LC with 1024-sample frames). For `join`, declared `nb_frames` totals for
+  video and compressed audio are preflighted before running `-show_packets`, and
+  actual aggregate video and kept audio packet counts (including PCM, whose
+  container `nb_frames` counts samples rather than packets) are checked before
+  staging or remuxing. Packet-header CSV is streamed line-by-line (never
+  buffered whole) with a `128 MiB` per-stream byte cap, a `4 KiB` per-line cap,
+  and an initial vector reservation capped at `65,536` entries; `ffprobe` is
+  aborted immediately when a limit is hit. Metadata JSON and `ffmpeg`
+  diagnostic capture are capped at `4 MiB`. Timeouts are `60 s` per `ffprobe`
+  call and `10 min` per `ffmpeg` remux (`code: "timeout"`).
 
 ## Character animation
 

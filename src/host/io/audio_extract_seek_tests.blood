@@ -1,0 +1,356 @@
+/// Regression tests for `bloodshot audio` seek pre-roll (#1117), delayed AAC start clamping
+/// (#1118), and reported range when `--from` falls in a timestamp gap (#1119).
+namespace bloodshot
+
+priv fn aud_1117_pcm16_window_rms(data: [u8], hdr: WavHeader, start_frame: u64, count_frames: u64) -> f64 {
+    let ch = hdr.channels.to_u64()
+    if start_frame >= hdr.frames || count_frames == 0u64 || ch == 0u64 { return 0.0 }
+    let end_frame = std.num.min<u64>(hdr.frames, start_frame + count_frames)
+    let n = (end_frame - start_frame) * ch
+    let base = hdr.data_offset + start_frame * ch * 2u64
+    let sum_sq: f64 = 0.0
+    for i in 0..n {
+        let s = std.bytes.load_i16_le(data, base + i * 2u64).to_i32().to_f64() / 32768.0
+        sum_sq += s * s
+    }
+    std.f64.sqrt(sum_sq / n.to_f64())
+}
+
+priv fn aud_1117_leading_zeros(data: [u8], hdr: WavHeader) -> u64 {
+    let n = hdr.frames * hdr.channels.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        if std.bytes.load_i16_le(data, hdr.data_offset + i * 2u64) != 0i16 { break }
+        i += 1u64
+    }
+    i
+}
+
+priv fn aud_1117_has_encoder(name: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-v", "error", "-encoders"]
+    cmd.stdout = std.sys.Stream.Capture {}
+    cmd.stderr = std.sys.Stream.Capture {}
+    try {
+        let ran = std.sys.Process.run_status(cmd)?
+        (ran.status is std.sys.Exit.Code { code: 0u8 }) && ran.stdout.contains(name)
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn aud_1117_check_range(j: std.json.Value, want_from: f64, want_to: f64, tol: f64) -> bool {
+    try {
+        let fv = j.get("from_s")?
+        let tv = j.get("to_s")?
+        let rv = j.get("range_s")?
+        let r0 = rv.at(0)?
+        let r1 = rv.at(1)?
+        std.f64.abs(extract_json_f64(fv) - want_from) < tol
+            && std.f64.abs(extract_json_f64(tv) - want_to) < tol
+            && std.f64.abs(extract_json_f64(r0) - want_from) < tol
+            && std.f64.abs(extract_json_f64(r1) - want_to) < tol
+    } catch {
+        std.NotFound { .. } => false
+    }
+}
+
+test "audio_extract.seek: MP3, MP3-in-MP4, AAC, and WAV --from preserves tone start without silence" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if !has_extract_ffmpeg_tools() || !aud_1117_has_encoder("libmp3lame") { return }
+        let (pid, nonce) = std.sys.Fs.temp_seed("audio-extract-1117")
+        let root = "target/audio-extract-1117-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let tone_wav = std.path.join_in(flavor, root, "tone.wav")
+        let mp3_32 = std.path.join_in(flavor, root, "tone32.mp3")
+        let mp3_64 = std.path.join_in(flavor, root, "tone64.mp3")
+        let mp3_mp4 = std.path.join_in(flavor, root, "tone_mp3.mp4")
+        let aac_m4a = std.path.join_in(flavor, root, "tone.m4a")
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-f", "lavfi", "-i", "sine=f=440:r=16000:d=6",
+            "-c:a", "pcm_s16le", tone_wav.clone(),
+        ])?
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin", "-i", tone_wav.clone(),
+            "-c:a", "libmp3lame", "-b:a", "32k", mp3_32.clone(),
+        ])?
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin", "-i", tone_wav.clone(),
+            "-c:a", "libmp3lame", "-b:a", "64k", mp3_64.clone(),
+        ])?
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin", "-i", tone_wav.clone(),
+            "-c:a", "libmp3lame", "-b:a", "64k", mp3_mp4.clone(),
+        ])?
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin", "-i", tone_wav.clone(),
+            "-c:a", "aac", "-b:a", "64k", aac_m4a.clone(),
+        ])?
+
+        // No-seek reference decode of tone32.mp3 to compare RMS without priming loss.
+        let ref_wav = std.path.join_in(flavor, root, "ref32.wav")
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin", "-i", mp3_32.clone(),
+            "-c:a", "pcm_s16le", ref_wav.clone(),
+        ])?
+        let ref_bytes = std.sys.Fs.read(ref_wav)?
+        let .Some(ref_hdr) = parse_wav_header(ref_bytes.view_of(), ref_bytes.len()) else { assert false; return }
+        let ref_rms = aud_1117_pcm16_window_rms(ref_bytes.view_of(), ref_hdr, 16000u64, 800u64)
+        assert ref_rms > 0.05
+
+        // Raw MP3 at 0.5, 1.0, 1.7, 2.0, and 3.5 s (3.5 s exercises non-zero pre-rolled -ss).
+        let starts: [(str, f64); 5] = [
+            ("0.5s", 0.5), ("1s", 1.0), ("1.7s", 1.7), ("2s", 2.0), ("3.5s", 3.5),
+        ]
+        let durs: [(str, f64, u64); 2] = [("50ms", 0.05, 800u64), ("0.5s", 0.5, 8000u64)]
+        for src in [mp3_32.clone(), mp3_64.clone()] {
+            for pair in starts {
+                for dur in durs {
+                    let out = std.path.join_in(flavor, root, "out.wav")
+                    let (rc, js, _) = invoke_audio_cli([
+                        src.clone(), "--from", pair.0.clone(), "--duration", dur.0.clone(),
+                        "--replace", "--out", out.clone(),
+                    ])
+                    assert rc == 0u8
+                    let j = std.json.decode<std.json.Value>(js)?
+                    assert extract_json_u64(j.get("samples")?) == dur.2
+                    assert j.get("clamped")? == std.json.Value.Bool { value: false }
+                    assert aud_1117_check_range(j, pair.1, pair.1 + dur.1, 0.002)
+                    let wb = std.sys.Fs.read(out)?
+                    let .Some(wh) = parse_wav_header(wb.view_of(), wb.len()) else { assert false; return }
+                    let head_rms = aud_1117_pcm16_window_rms(wb.view_of(), wh, 0u64, 800u64)
+                    assert aud_1117_leading_zeros(wb.view_of(), wh) < 40u64
+                    assert std.f64.abs(head_rms - ref_rms) < 0.015
+                }
+            }
+        }
+
+        // MP3-in-MP4, AAC .m4a, and direct WAV also keep non-zero tone starts across seeks.
+        let other_starts: [(str, f64); 2] = [("1s", 1.0), ("3.5s", 3.5)]
+        for src in [mp3_mp4, aac_m4a, tone_wav] {
+            for pair in other_starts {
+                let out = std.path.join_in(flavor, root, "other.wav")
+                let (rc, js, _) = invoke_audio_cli([
+                    src.clone(), "--from", pair.0.clone(), "--duration", "50ms",
+                    "--replace", "--out", out.clone(),
+                ])
+                assert rc == 0u8
+                let j = std.json.decode<std.json.Value>(js)?
+                assert extract_json_u64(j.get("samples")?) == 800u64
+                assert j.get("clamped")? == std.json.Value.Bool { value: false }
+                assert aud_1117_check_range(j, pair.1, pair.1 + 0.05, 0.002)
+                let wb = std.sys.Fs.read(out)?
+                let .Some(wh) = parse_wav_header(wb.view_of(), wb.len()) else { assert false; return }
+                let head_rms = aud_1117_pcm16_window_rms(wb.view_of(), wh, 0u64, 800u64)
+                assert std.f64.abs(head_rms - ref_rms) < 0.02
+            }
+        }
+        assert count_hidden_stage_dirs(root)? == 0u64
+    }
+}
+
+test "audio_extract.seek: delayed AAC in MKV clamps earlier --from to start_s without exceeding --to" {
+    // Earlier --from must clamp forward to stream_start_ns in the FFmpeg atrim window itself.
+    let early = AudioExtractSpec {
+        from_ns: NS_PER_S,
+        to_ns: .Some(1_510_000_000u64),
+        from_explicit: true,
+    }
+    let eff = aud_1117_effective_spec(early, 1_500_000_000u64)
+    assert eff.from_ns == 1_500_000_000u64
+    let eff_argv = build_ffmpeg_extract_args("/abs/d.mkv", "/abs/.stage/out.wav", eff, .Some(1u32))
+    let eff_joined = proj_rf_join(eff_argv.view_of(), " ")
+    assert !eff_joined.contains(" -ss ")
+    assert eff_joined.contains("atrim=start=1.5:end=1.51")
+
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if !has_extract_ffmpeg_tools() { return }
+        let (pid, nonce) = std.sys.Fs.temp_seed("audio-extract-1118")
+        let root = "target/audio-extract-1118-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 48 kHz AAC delayed to 1.5 s in MKV with tight clusters and per-frame video keyframes.
+        let d15 = std.path.join_in(flavor, root, "delayed_15.mkv")
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-f", "lavfi", "-i", "color=c=black:s=16x16:r=10:d=3.0",
+            "-itsoffset", "1.5", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1.5",
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "libx264", "-g", "1", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-cluster_time_limit", "100", d15.clone(),
+        ])?
+
+        let o0 = std.path.join_in(flavor, root, "d15_0.wav")
+        let o1 = std.path.join_in(flavor, root, "d15_1.wav")
+        let o15 = std.path.join_in(flavor, root, "d15_15.wav")
+        let oimp = std.path.join_in(flavor, root, "d15_imp.wav")
+        for case in [
+            ("0", true, o0.clone()),
+            ("1.0s", true, o1.clone()),
+            ("1.5s", false, o15.clone()),
+        ] {
+            let (rc, js, _) = invoke_audio_cli([
+                d15.clone(), "--from", case.0.clone(), "--to", "1.510s", "--out", case.2.clone(),
+            ])
+            assert rc == 0u8
+            let j = std.json.decode<std.json.Value>(js)?
+            assert extract_json_u64(j.get("samples")?) == 480u64
+            assert aud_1117_check_range(j, 1.5, 1.51, 0.0005)
+            assert j.get("clamped")? == std.json.Value.Bool { value: case.1 }
+        }
+        assert std.sys.Fs.read(o0)? == std.sys.Fs.read(o15)?
+        assert std.sys.Fs.read(o1)? == std.sys.Fs.read(o15)?
+        let (rc_i, js_i, _) = invoke_audio_cli([d15, "--to", "1.510s", "--out", oimp])
+        assert rc_i == 0u8
+        let ji = std.json.decode<std.json.Value>(js_i)?
+        assert extract_json_u64(ji.get("samples")?) == 480u64
+        assert aud_1117_check_range(ji, 1.5, 1.51, 0.0005)
+        assert ji.get("clamped")? == std.json.Value.Bool { value: false }
+
+        // Even when an MKV carries an unstripped AAC priming packet at 1.479 s (copied from .m4a),
+        // trimming from the clamped 1.5 s start yields 480 samples rather than 1488 (+21 ms).
+        let src_m4a = std.path.join_in(flavor, root, "src48.m4a")
+        let d_copy = std.path.join_in(flavor, root, "delayed_copy.mkv")
+        let o_copy = std.path.join_in(flavor, root, "d_copy.wav")
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1.5",
+            "-c:a", "aac", src_m4a.clone(),
+        ])?
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-f", "lavfi", "-i", "color=c=black:s=16x16:r=10:d=3.0",
+            "-itsoffset", "1.5", "-i", src_m4a,
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "copy", d_copy.clone(),
+        ])?
+        assert run_extract_ffmpeg(build_ffmpeg_extract_args(d_copy, o_copy, eff, .Some(1u32)))?
+        let cb = std.sys.Fs.read(o_copy)?
+        let .Some(ch) = parse_wav_header(cb.view_of(), cb.len()) else { assert false; return }
+        assert ch.frames == 480u64
+
+        // Delayed past the 2 s pre-roll window (5.0 s) so -ss is non-zero (3.0 s).
+        let d50 = std.path.join_in(flavor, root, "delayed_50.mkv")
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-f", "lavfi", "-i", "color=c=black:s=16x16:r=10:d=8.0",
+            "-itsoffset", "5.0", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=2.0",
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "libx264", "-g", "1", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-cluster_time_limit", "100", d50.clone(),
+        ])?
+        for case in [("4.0s", true), ("5.0s", false)] {
+            let out = std.path.join_in(flavor, root, "d50.wav")
+            let (rc, js, _) = invoke_audio_cli([
+                d50.clone(), "--from", case.0.clone(), "--to", "5.010s",
+                "--replace", "--out", out,
+            ])
+            assert rc == 0u8
+            let j = std.json.decode<std.json.Value>(js)?
+            assert extract_json_u64(j.get("samples")?) == 480u64
+            assert aud_1117_check_range(j, 5.0, 5.01, 0.0005)
+            assert j.get("clamped")? == std.json.Value.Bool { value: case.1 }
+        }
+        assert count_hidden_stage_dirs(root)? == 0u64
+    }
+}
+
+test "audio_extract.seek: --from inside a timestamp gap reports actual kept range" {
+    assert aud_1117_parse_first_pts_ns("frame:0    pts:32000   pts_time:2\nbs.start=1\n") == .Some(2_000_000_000u64)
+    assert aud_1117_parse_first_pts_ns("frame:0    pts:77926   pts_time:1.623458\n") == .Some(1_623_458_000u64)
+    assert aud_1117_parse_first_pts_ns("frame:0    pts:0       pts_time:N/A\n").is_none()
+    assert aud_1117_parse_first_pts_ns("frame:0    pts:-1      pts_time:-0.5\n").is_none()
+    assert aud_1117_parse_first_pts_ns("").is_none()
+    // Sub-sample rounding (2 us at 48 kHz) does not shift from_s or mark a gap.
+    assert aud_1117_resolve_from_ns(1_623_456_000u64, 0u64, .Some(1_623_458_000u64), .Some(48000u32))
+        == (1_623_456_000u64, false)
+    // Overflow is ignored safely.
+    assert aud_1117_resolve_from_ns(100u64, std.u64.MAX, .Some(1u64), .Some(16000u32)) == (100u64, false)
+
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if !has_extract_ffmpeg_tools() { return }
+        let (pid, nonce) = std.sys.Fs.temp_seed("audio-extract-1119")
+        let root = "target/audio-extract-1119-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // Audio at [0.0, 1.0) and [2.0, 3.0) with a timestamp gap on [1.0, 2.0).
+        let gap = std.path.join_in(flavor, root, "gap.mkv")
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-f", "lavfi", "-i", "sine=f=440:r=16000:d=3.0",
+            "-af", "asetnsamples=n=1600,aselect=lt(t\\,1.0)+gte(t\\,2.0)",
+            "-c:a", "pcm_s16le", gap.clone(),
+        ])?
+
+        // [1.2, 2.5) keeps [2.0, 2.5) = 8000 samples and must report [2.0, 2.5), not [1.2, 1.7).
+        let out_mid = std.path.join_in(flavor, root, "mid.wav")
+        let (rc_m, js_m, _) = invoke_audio_cli([
+            gap.clone(), "--from", "1.2s", "--to", "2.5s", "--out", out_mid,
+        ])
+        assert rc_m == 0u8
+        let jm = std.json.decode<std.json.Value>(js_m)?
+        assert extract_json_u64(jm.get("samples")?) == 8000u64
+        assert std.f64.abs(extract_json_f64(jm.get("duration_s")?) - 0.5) < 0.001
+        assert aud_1117_check_range(jm, 2.0, 2.5, 0.001)
+        assert jm.get("clamped")? == std.json.Value.Bool { value: true }
+
+        // Open-ended --from 1.2s keeps [2.0, 3.0) = 16000 samples and sets clamped=true.
+        let out_open = std.path.join_in(flavor, root, "open.wav")
+        let (rc_o, js_o, _) = invoke_audio_cli([
+            gap.clone(), "--from", "1.2s", "--out", out_open,
+        ])
+        assert rc_o == 0u8
+        let jo = std.json.decode<std.json.Value>(js_o)?
+        assert extract_json_u64(jo.get("samples")?) == 16000u64
+        assert aud_1117_check_range(jo, 2.0, 3.0, 0.001)
+        assert jo.get("clamped")? == std.json.Value.Bool { value: true }
+
+        // Entirely inside the gap [1.2, 1.8) -> exit 2, no output written.
+        let out_empty = std.path.join_in(flavor, root, "empty.wav")
+        let (rc_e, _, err_e) = invoke_audio_cli([
+            gap.clone(), "--from", "1.2s", "--to", "1.8s", "--out", out_empty.clone(),
+        ])
+        assert rc_e == 2u8 && err_e.contains("empty audio range")
+        assert !std.sys.Fs.exists(out_empty)?
+
+        // Spanning the gap [0.5, 2.5) keeps 1.0 s (16000 samples) without synthetic silence.
+        let out_span = std.path.join_in(flavor, root, "span.wav")
+        let (rc_s, js_s, _) = invoke_audio_cli([
+            gap, "--from", "0.5s", "--to", "2.5s", "--out", out_span,
+        ])
+        assert rc_s == 0u8
+        let js = std.json.decode<std.json.Value>(js_s)?
+        assert extract_json_u64(js.get("samples")?) == 16000u64
+        assert std.f64.abs(extract_json_f64(js.get("from_s")?) - 0.5) < 0.001
+        assert std.f64.abs(extract_json_f64(js.get("duration_s")?) - 1.0) < 0.001
+        assert js.get("clamped")? == std.json.Value.Bool { value: true }
+
+        // Gap at [3.0, 4.0) with --from 3.2s --to 4.5s exercises non-zero pre-rolled -ss (1.2 s).
+        let gap5 = std.path.join_in(flavor, root, "gap5.mkv")
+        assert run_extract_ffmpeg([
+            "-y", "-v", "error", "-nostdin",
+            "-f", "lavfi", "-i", "sine=f=440:r=16000:d=5.0",
+            "-af", "asetnsamples=n=1600,aselect=lt(t\\,3.0)+gte(t\\,4.0)",
+            "-c:a", "pcm_s16le", gap5.clone(),
+        ])?
+        let out_g5 = std.path.join_in(flavor, root, "g5.wav")
+        let (rc_5, js_5, _) = invoke_audio_cli([
+            gap5, "--from", "3.2s", "--to", "4.5s", "--out", out_g5,
+        ])
+        assert rc_5 == 0u8
+        let j5 = std.json.decode<std.json.Value>(js_5)?
+        assert extract_json_u64(j5.get("samples")?) == 8000u64
+        assert aud_1117_check_range(j5, 4.0, 4.5, 0.001)
+        assert j5.get("clamped")? == std.json.Value.Bool { value: true }
+
+        assert count_hidden_stage_dirs(root)? == 0u64
+    }
+}
