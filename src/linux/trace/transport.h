@@ -241,9 +241,9 @@ bool pt_glint(const World *w,Ray r,float time,Net n,unsigned depth,uint32_t mask
               float width,float pitch,V *value,PtLightGroups *lg,V lg_scale);
 Hit pt_panes(const World *w,Hit h,Ray *r,float time,Net n,unsigned depth,float pitch,
              uint32_t *mask,V *weight,V *sum,float *pdf,V share,bool exterior,
-             float fog_dist,float fog_op,V *eye_vol);
-V pt_escaped_direct(const World *w,V d,float pdf,PtLightGroups *lg,V lg_scale);
-V pt_escaped(const World *w,V d,float pdf,const float *bg,PtLightGroups *lg,V lg_scale);
+             float fog_dist,float fog_op,V *eye_vol,unsigned *shadow_steps);
+V pt_escaped_direct(const World *w,V d,float pdf,PtLightGroups *lg,V lg_scale,bool covered);
+V pt_escaped(const World *w,V d,float pdf,const float *bg,PtLightGroups *lg,V lg_scale,bool covered);
 V pt_emitted(const World *w,const Object *o,V p,V outgoing);
 Source pt_propose(const World *w,V p,float a,float b,float select,bool last);
 V pt_visibility_from(const World *w,V p,V d,float length,float time,float start,unsigned ignore);

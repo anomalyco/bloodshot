@@ -43,7 +43,7 @@ typedef struct {
 #pragma GCC visibility push(hidden)
 const BsMedium3D *pt_medium_of_obj(const World *w, const Object *o);
 float pt_medium_skin_frost(const World *w, const Object *o, V pos, V geo, float time);
-PtMediumStack pt_init_null_media(const World *w, V origin, uint32_t mask, float time);
+PtMediumStack pt_init_null_media(const World *w, V origin, uint32_t mask, float time, unsigned ignore);
 void pt_resolve_null_medium_hit(const World *w, Ray r, uint32_t mask, float time, Hit *h);
 void pt_null_medium_shadow_solid(const World *w, V p, V d, float start, float end,
                                  float time, unsigned ignore, Hit *h);
@@ -68,5 +68,5 @@ int pt_eval_hetero_segment(const World *w, uint32_t med_inst, const BsMedium3D *
 int pt_walk_analytic_media(const World *w, float seg_end, float time, Net n, unsigned key,
                            float fg, bool first_surf, bool terminal, PtMedPath *mp);
 V pt_visibility_med(const World *w, V p, V d, float length, float time, float start,
-                    unsigned ignore, uint32_t within, uint32_t seed, bool *skipped);
+                    unsigned ignore, uint32_t within, uint32_t seed, bool *skipped, bool lamp);
 #pragma GCC visibility pop

@@ -67,13 +67,15 @@ fn medLocalRay(id:u32,time:f32,origin:vec3f,dir:vec3f)->Ray {
     return Ray((origin-ps.origin)*ps.dual,dir*ps.dual);
 }
 fn medInsideBox(p:vec3f,bmin:vec3f,bmax:vec3f)->bool {return all(p>bmin) && all(p<bmax);}
-fn medInitNull(origin:vec3f,mask:u32,time:f32)->MediumStack {
+fn medInitNull(origin:vec3f,mask:u32,time:f32,ignore:u32)->MediumStack {
     var st=MediumStack();
     if(!medTlasNulls()) {return st;}
     let n=medNullCount();
     for(var k=0u;k<n;k++) {
         let nv=medLoadNull(k);
         if(mask==1u && (u32(objects[nv.inst].offset.w)&1u)==0u) {continue;}
+        // An ignored exit never pops this box.
+        if(ignore!=0u && ((u32(objects[nv.inst].offset.w)>>1u)&255u)==ignore) {continue;}
         let lr=medLocalRay(nv.inst,time,origin,vec3f(0,0,1));
         if(medInsideBox(lr.o,nv.bmin,nv.bmax)) {mediumPush(&st,nv.inst);}
     }
@@ -393,7 +395,7 @@ fn medLastStretch(media:ptr<function,MediumStack>,p:vec3f,d:vec3f,t0:f32,t1:f32,
 }
 // Single visibilityMed/medTransScaled tail call keeps full-inlining shader
 // compilers (NIR/llvmpipe, DXC) from multiplying the traversal IR.
-fn medVisibility(boxId:u32,p:vec3f,d:vec3f,dist:f32,time:f32,ignore:u32,scatterScale:f32,rateMult:f32,seed:u32)->VisHit {
+fn medVisibility(boxId:u32,p:vec3f,d:vec3f,dist:f32,time:f32,ignore:u32,scatterScale:f32,rateMult:f32,seed:u32,lamp:bool)->VisHit {
     let bm=objects[boxId];
     let end=dist*(1.-1./262144.);
     let clearShadow=autoClearShadow();
@@ -413,6 +415,9 @@ fn medVisibility(boxId:u32,p:vec3f,d:vec3f,dist:f32,time:f32,ignore:u32,scatterS
             }
         }
     } else if(hasMedTlas && bm.finish.w==0. && bm.medium.w==1.) {
+        // A curtain before the box exit still needs all enclosing null
+        // priorities. Let visibilityMed initialize them at the scatter point.
+        tailWithin=0u;
         let mid=medOfObj(boxId);
         if(mid!=0u) {
             var h=traverse(Ray(p,d),time,nearestShadow,0.,end);
@@ -441,7 +446,7 @@ fn medVisibility(boxId:u32,p:vec3f,d:vec3f,dist:f32,time:f32,ignore:u32,scatterS
         if(peak(prefix)<=0. || fastNext>=end) {return VisHit(prefix,false,end);}
         tailStart=fastNext;tailWithin=0u;
     }
-    let rest=visibilityMed(Ray(p,d),dist,time,tailStart,ignore,none,tailWithin,seed);
+    let rest=visibilityMed(Ray(p,d),dist,time,tailStart,ignore,none,tailWithin,seed,lamp);
     return VisHit(prefix*rest.tau,rest.skipped,rest.t);
 }
 fn medWalk(vol:MedVol,m:MedRec,loP:vec3f,ld:vec3f,reach:f32,keyIn:u32,gather:bool,terminal:bool,apart:bool,weight:ptr<function,vec3f>,sum:ptr<function,vec3f>,scatterScale:f32)->MedStretch {
@@ -510,10 +515,10 @@ fn medDirect(boxId:u32,p:vec3f,lobe:MedLobe,u:vec3f,time:f32,seed:u32,scatterSca
     let pv=medPhaseVal(lobe,light.d);
     if(!(pv>0.)) {return vec3f(0);}
     var bw=select(balance(light.pdf,pv),1.,light.delta);
-    let vh=medVisibility(boxId,p,light.d,light.length,time,light.skip,scatterScale,rateMult,seed);
+    let vh=medVisibility(boxId,p,light.d,light.length,time,light.skip,scatterScale,rateMult,seed,u.z>=cam.envP);
     var tau=vh.tau;
     if(peak(tau)<=0.) {return vec3f(0);}
-    if(vh.skipped && bw>1.e-12 && bw<1.) {bw=1.;}
+    if(vh.skipped) {bw=1.;}
     if(hasStar && light.star!=none) {tau*=coronaT(objects[light.star],Ray(p,light.d),light.length,seed+4u);}
     if(hasAir) {tau*=attenuation(p,light.d,light.length,seed+3u);}
     if(hasFire) {tau*=soot(Ray(p,light.d),light.length,time,random01(seed^0x13af7u));}

@@ -21,7 +21,7 @@ vec3 paneDust(vec3 p,vec3 n,float thick,float a,float b) {
         vec3 d=delta/dist;
         vec3 flux=isPoint ? pointFlux(m,-d,d2)
                           : emitted(id,at,-d)*min(tau,abs(dot(m.z.xyz,d))*m.nx.w/d2);
-        if (peak(flux)>0.) sum+=visibilitySkipped(Ray(start,d),dist,lampIgnore(m)).xyz*flux*m.lamp.x;
+        if (peak(flux)>0.) sum+=visibilitySkipped(Ray(start,d),dist,lampIgnore(m),false).xyz*flux*m.lamp.x;
     }
     return sum*(.25/pi);
 }
@@ -29,7 +29,7 @@ bool paneTerminal(Ray r,Hit h,bool sky,float width,out vec3 value,bool track,vec
     value=vec3(0);
     if (h.id==none) {
         if (!sky) return false;
-        value=escaped(r.d,0.,none,false,track,lgScale);
+        value=escaped(r.d,0.,none,false,track,lgScale,false);
         return true;
     }
     Object m=objects[h.id];
@@ -65,7 +65,7 @@ vec3 paneRipple(Object m,vec3 incident,vec3 normal,float a,float b) {
 }
 Hit walkPanes(Hit h,inout Ray r,float time,Net n,uint depth,float pitch,
               inout uint mask,inout vec3 weight,inout vec3 sum,inout float pdf,
-              bool exterior,float fogDist,float fogOp,inout vec3 eyeVol) {
+              bool exterior,float fogDist,float fogOp,inout vec3 eyeVol,inout uint paneHits) {
     float walked=0.;
     for (uint i=0u;i<32u;i++) {
         if (hasMist && cam.mists!=0u && exterior && (depth==0u || (depth==1u && pdf==0.))) {
@@ -76,6 +76,7 @@ Hit walkPanes(Hit h,inout Ray r,float time,Net n,uint depth,float pitch,
         if (h.id==none) break;
         Object m=objects[h.id];
         if (m.finish.w!=-4.) break;
+        paneHits++;
         uint k=512u+(depth*32u+i)*6u;
         vec3 d=r.d,p=r.o+h.t*d;
         bool entry=dot(d,m.z.xyz)<0.;
@@ -119,6 +120,7 @@ Hit walkPanes(Hit h,inout Ray r,float time,Net n,uint depth,float pitch,
                 mask=4u; pdf=0.;
                 outside=true;
             } else if (pick<a+b+c || t==0.) {
+                paneHits++; // This shortcut crosses both pane faces.
                 weight*=pass*(total/max(c,1.e-20));
                 r.o=offset(rear,-normal);
                 walked+=leg*inv;
@@ -159,7 +161,8 @@ bool glint(Ray ray,float time,Net n,uint depth,uint mask,float width,float pitch
     if (hasPane && depth==0u && sky && cam.panes!=0u && h.id!=none && objects[h.id].finish.w==-4.) {
         vec3 unused=vec3(0),unusedVol=vec3(0);
         float pdf=0.;
-        h=walkPanes(h,ray,time,n,1u,pitch,mask,cover,unused,pdf,true,0.,0.,unusedVol);
+        uint paneHits=0u;
+        h=walkPanes(h,ray,time,n,1u,pitch,mask,cover,unused,pdf,true,0.,0.,unusedVol,paneHits);
     }
     if (hasFog && h.id!=none) return false;
     if (hasAir && hasGroups) cover*=airAttenuationWorld(start.o,start.d,reach,hash32(n.seed+n.index*53u+(depth+1u)*12u));

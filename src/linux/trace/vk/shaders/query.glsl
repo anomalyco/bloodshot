@@ -60,6 +60,9 @@ bool triHitBehind(uint id,uint tri,Ray r) {
 float nextRayT(float t) {
     return t<1.1754944e-38 ? 1.1754944e-38 : uintBitsToFloat(floatBitsToUint(t)+1u);
 }
+bool ignoredCaster(Object m,uint skip) {
+    return skip!=0u && m.finish.w==0. && ((uint(m.offset.w)>>1)&255u)==skip;
+}
 Hit traceRayOnce(Ray r,uint mask,float start,float end,uint skip,bool anyHit,inout bool skipped) {
     rayQueryEXT query;
     uint flags=anyHit ? gl_RayFlagsTerminateOnFirstHitEXT : 0u;
@@ -69,7 +72,7 @@ Hit traceRayOnce(Ray r,uint mask,float start,float end,uint skip,bool anyHit,ino
         uint id=rayQueryGetIntersectionInstanceCustomIndexEXT(query,false);
         if (!covered(id,rayQueryGetIntersectionPrimitiveIndexEXT(query,false),
                      rayQueryGetIntersectionBarycentricsEXT(query,false),r)) continue;
-        if (skip!=0u && objects[id].finish.w==0. && ((uint(objects[id].offset.w)>>1)&255u)==skip) {
+        if (skip!=0u && ignoredCaster(objects[id],skip)) {
             skipped=true;
             continue;
         }
@@ -145,8 +148,16 @@ vec3 thinShadowSlab(uint id,Object m) {
     vec3 omR=vec3(1)-R;
     return ((omR*omR)*T/max(vec3(1)-(R*R)*(T*T),vec3(1.e-6)))*m.lamp.w;
 }
-// W is 1 when the ray stepped through an ignored shadow_group caster, else 0.
-vec4 visibilityFrom(Ray r,float start,float dist,uint skip,uint starId,out float hitT) {
+const uint shadowQueries=32u, shadowInterfaces=8u;
+bool explicitFilter(Object m) {
+    return m.finish.w==0. && (uint(m.offset.w)&512u)!=0u && m.lamp.w>0.;
+}
+bool autoClearShadow() {
+    return hasGlass && !hasDispersion && cam.quality.z>0. && cam.history.y==0. &&
+           cam.limits.x>0. && cam.reuse.z==0. && cam.quality.y>=4.;
+}
+// W marks ignored casters or a solid filter on a surface-to-lamp sample.
+vec4 visibilityFrom(Ray r,float start,float dist,uint skip,uint starId,out float hitT,bool lamp) {
     hitT=dist;
     bool isStar=hasStellar && starId!=none;
     float end=isStar ? far : dist*(1.-1./262144.);
@@ -165,9 +176,8 @@ vec4 visibilityFrom(Ray r,float start,float dist,uint skip,uint starId,out float
     MediumStack media=emptyMedia();
     uint transHits=0u;
     float segStart=start;
-    bool automatic=hasGlass && !hasDispersion && cam.quality.z>0. && cam.history.y==0. &&
-                   cam.limits.x>0. && cam.reuse.z==0. && cam.quality.y>=4.;
-    for (int k=0;k<32;k++) {
+    bool automatic=autoClearShadow();
+    for (uint k=0u;k<shadowQueries;k++) {
         Hit h=traceRaySkipped(r,2u,start,end,skip,false,skipped);
         if (h.id==none) return isStar ? vec4(0) : vec4(trans*lastStretch(media,segStart,end),skipped ? 1. : 0.);
         if (isStar && h.id==starId) {
@@ -176,6 +186,7 @@ vec4 visibilityFrom(Ray r,float start,float dist,uint skip,uint starId,out float
         }
         Object m=objects[h.id];
         if (hasPane && m.finish.w==-6.) {
+            skipped=skipped || lamp;
             float ci=saturate(abs(dot(r.d,unit(cross(m.x.xyz,m.y.xyz)))));
             trans*=sqrt(panePlate(h.id,m,ci));
         } else if (hasPane && m.finish.w==-4.) {
@@ -184,9 +195,10 @@ vec4 visibilityFrom(Ray r,float start,float dist,uint skip,uint starId,out float
                 trans*=panePlate(h.id,m,ci);
                 if (m.lamp.x>0.) trans*=paneClean(m,r.o+h.t*r.d,ci,0.);
             }
-        } else if (hasGlass && m.finish.w==0. && (uint(m.offset.w)&512u)!=0u && isDielectric(m,objPrio(h.id)) && m.lamp.w>0.) {
+        } else if (hasGlass && explicitFilter(m) && isDielectric(m,objPrio(h.id))) {
+            skipped=skipped || (lamp && m.media.w<=0.);
             if (m.media.w>0.) {
-                if (++transHits>8u) return vec4(0);
+                if (++transHits>shadowInterfaces) return vec4(0);
                 trans*=thinShadowSlab(h.id,m);
             } else {
                 uvec3 ix=corners(h.id,h.tri);
@@ -199,7 +211,7 @@ vec4 visibilityFrom(Ray r,float start,float dist,uint skip,uint starId,out float
                 bool falseB=mediumFalseBoundary(media,h.id,hitPrio,front);
                 float eta=falseB ? 1. : mediumEta(media,h.id,hitPrio,m.medium.w,front,0.);
                 if (abs(eta-1.)>=1.e-4) {
-                    if (++transHits>8u) return vec4(0);
+                    if (++transHits>shadowInterfaces) return vec4(0);
                     float f0=sq((eta-1.)/(eta+1.));
                     float omc=1.-saturate(abs(dot(r.d,g)));
                     trans*=1.-min(f0+(1.-f0)*sq(sq(omc))*omc,.92);
@@ -225,6 +237,7 @@ vec4 visibilityFrom(Ray r,float start,float dist,uint skip,uint starId,out float
                 if (peak(trans)<=0.) return vec4(0);
             }
         } else if (automatic && m.medium.w>1. && m.optic.z==0.) {
+            skipped=skipped || (lamp && m.media.w<=0.);
             if (m.finish.w==0. && m.media.w>0.) {
                 if (m.lamp.w<=0.) return vec4(0);
                 trans*=thinShadowSlab(h.id,m);
@@ -245,7 +258,7 @@ vec4 visibilityFrom(Ray r,float start,float dist,uint skip,uint starId,out float
     }
     return vec4(0);
 }
-vec4 visibilitySkipped(Ray r,float dist,uint skip) {
+vec4 visibilitySkipped(Ray r,float dist,uint skip,bool lamp) {
     float hitT;
-    return visibilityFrom(r,0.,dist,skip,none,hitT);
+    return visibilityFrom(r,0.,dist,skip,none,hitT,lamp);
 }

@@ -185,7 +185,7 @@ static inline V add_distant_disks(const World *w,V sky,V d,float pdf,PtLightGrou
   return sky;
 }
 
-V pt_escaped_direct(const World *w,V d,float pdf,PtLightGroups *lg,V lg_scale) {
+V pt_escaped_direct(const World *w,V d,float pdf,PtLightGroups *lg,V lg_scale,bool covered) {
   V sky=rgb(0);
   if (w->dome) {
     float p;
@@ -193,9 +193,9 @@ V pt_escaped_direct(const World *w,V d,float pdf,PtLightGroups *lg,V lg_scale) {
     sky+=e*(pdf>0 ? mis(pdf,p) : 1);
   }
   pt_lg_add(lg,0u,lg_scale*sky);
-  return add_distant_disks(w,sky,d,pdf,lg,lg_scale);
+  return covered ? sky : add_distant_disks(w,sky,d,pdf,lg,lg_scale);
 }
-V pt_escaped(const World *w,V d,float pdf,const float *bg,PtLightGroups *lg,V lg_scale) {
+V pt_escaped(const World *w,V d,float pdf,const float *bg,PtLightGroups *lg,V lg_scale,bool covered) {
   const float *c=w->c;
   V sky=bg ? load3(bg) : load3(c+BS_CAM_SKY_R);
   if (!bg && (c[BS_CAM_ZENITH_R] || c[BS_CAM_ZENITH_G] || c[BS_CAM_ZENITH_B]))
@@ -206,7 +206,7 @@ V pt_escaped(const World *w,V d,float pdf,const float *bg,PtLightGroups *lg,V lg
     sky+=e*(pdf>0 ? mis(pdf,p) : 1);
   }
   pt_lg_add(lg,0u,lg_scale*sky);
-  return add_distant_disks(w,sky,d,pdf,lg,lg_scale);
+  return covered ? sky : add_distant_disks(w,sky,d,pdf,lg,lg_scale);
 }
 V pt_emitted(const World *w,const Object *o,V p,V outgoing) {
   const Material *m=&o->m;
@@ -351,18 +351,18 @@ V pt_visibility(const World *w,V p,V d,float length,float time) {
 }
 static V visibility_skipped(const World *w,V p,V d,float length,float time,float start,
                             unsigned ignore,uint32_t within,uint32_t seed,
-                            const Object *star,bool *skipped,float *hit_t) {
+                            const Object *star,bool *skipped,float *hit_t,bool lamp) {
   float end=star ? FLT_MAX : endpoint(length);
   bool clear_shadow=pt_clear_shadow(w);
   const bool has_med=w->mediums!=NULL;
   PtMediumStack media={0};
   float seg_start=start;
   if (has_med) {
+    // A refractive scatterer is separate from the surrounding null boxes.
+    if (w->med_tlas_nulls) media=pt_init_null_media(w,p+start*d,Shadow,time,ignore);
     if (within>0u) {
       uint32_t box=within-1u;
       pt_medium_push(&media,(int32_t)box,pt_obj_prio(&w->objects[box]));
-    } else if (w->med_tlas_nulls) {
-      media=pt_init_null_media(w,p+start*d,Shadow,time);
     }
   }
   V tau=rgb(1);
@@ -383,6 +383,7 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
       // A source inside its own housing still sees every other caster.
       if (skipped) *skipped=true;
     } else if (m->finish.w==-6) {
+      if (lamp) *skipped=true;
       // Both broad faces share one instance. Pay half the optical
       // depth at each crossing, using the normal at this shutter time.
       Axes b=at_time(o,time).b;
@@ -405,6 +406,7 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
       if (peak(tau)<=0.f) return rgb(0);
     } else if (m->finish.w==BS_DRAW_INSTANCE && ((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT) &&
                pt_obj_is_dielectric(o,pt_obj_prio(o)) && m->lamp.w>0) {
+      if (lamp && m->media.w<=0) *skipped=true;
       if (m->media.w>0) {
         if (++trans_hits>8) return rgb(0);
         float f0=sq((m->medium.w-1)/(m->medium.w+1));
@@ -442,6 +444,7 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
         if (peak(tau)<=0.f) return rgb(0);
       }
     } else if (clear_shadow && m->medium.w>1 && m->optic.z==0) {
+      if (lamp && m->media.w<=0) *skipped=true;
       float f0=sq((m->medium.w-1)/(m->medium.w+1));
       if (m->finish.w==BS_DRAW_INSTANCE && m->media.w>0) {
         if (m->lamp.w<=0) return rgb(0);
@@ -478,11 +481,11 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
   return rgb(0);
 }
 V pt_visibility_med(const World *w,V p,V d,float length,float time,float start,
-                    unsigned ignore,uint32_t within,uint32_t seed,bool *skipped) {
-  return visibility_skipped(w,p,d,length,time,start,ignore,within,seed,NULL,skipped,NULL);
+                    unsigned ignore,uint32_t within,uint32_t seed,bool *skipped,bool lamp) {
+  return visibility_skipped(w,p,d,length,time,start,ignore,within,seed,NULL,skipped,NULL,lamp);
 }
 V pt_visibility_from(const World *w,V p,V d,float length,float time,float start,unsigned ignore) {
-  return visibility_skipped(w,p,d,length,time,start,ignore,0u,0u,NULL,NULL,NULL);
+  return visibility_skipped(w,p,d,length,time,start,ignore,0u,0u,NULL,NULL,NULL,false);
 }
 static inline Source source(bool panels,const World *w,V p,V lt_p,V lt_n,V u,bool last,bool seed) {
   if (panels) {
@@ -524,7 +527,10 @@ static inline __attribute__((always_inline)) Candidate select_light(
     fcos=(diff_w*f.diffuse+balance*f.spec)/light.pdf;
   }
   V flux=light.radiance*fcos;
-  return (Candidate){p,light.direction,flux,light.radiance*dcos,light.length,light.star,light.ignore,balance,diff_w,light.group};
+  // Keep the MIS target for reservoir selection. A near-mirror lobe can
+  // round the weight to zero before visibility establishes sole ownership.
+  return (Candidate){p,light.direction,flux,light.radiance*dcos,light.length,light.star,light.ignore,
+      light.radiance*((f.diffuse+f.spec)/light.pdf),light.radiance*(f.diffuse/light.pdf),light.group,u.z>=w->env_p};
 }
 static Candidate candidate(const World *w,const Surface *s,const Lobes *l,V u,bool last,bool seed) {
   return select_light(false,w,s,l,u,last,seed);
@@ -538,31 +544,22 @@ float pt_seed_target(const World *w,const Surface *s,const Lobes *l,V u,bool las
 V pt_connect(const World *w,Candidate pick,float scale,float time,unsigned seed,
              const Surface *s,const Lobes *l,V *diff_out) {
   if (diff_out) *diff_out=rgb(0);
-  if (peak(pick.flux)<=0) return rgb(0);
+  if (peak(pick.full)<=0) return rgb(0);
   V v;
   Ray r={pick.origin,pick.dir};
   float start=l->fiber ? pt_fiber_exit(w,s,l->m,r,time,pick.distance,Shadow) : 0;
   bool skipped=false;
   float star_t=pick.distance;
   v=visibility_skipped(w,pick.origin,pick.dir,pick.distance,time,start,pick.ignore,0u,seed,
-                       pick.star,&skipped,&star_t);
+                       pick.star,&skipped,&star_t,pick.lamp);
   if (pick.star) {
     if (peak(v)<=0) return rgb(0);
     v*=pt_coronal_T(&pick.star->m,r,star_t,seed+4);
   }
-  // A BSDF continuation ray stops on an ignored shadow_group occluder, so NEE owns the full weight.
+  // Ignored casters and solid lamp filters leave no competing BSDF estimate.
   if (skipped && peak(v)>0) {
-    if (pick.diff_w==pick.mis_w) {
-      if (pick.mis_w>1.e-12f && pick.mis_w<1.f) {
-        pick.flux/=pick.mis_w;
-        pick.diff/=pick.mis_w;
-      }
-    } else {
-      V spec=pick.flux-pick.diff;
-      if (pick.diff_w>1.e-12f && pick.diff_w<1.f) pick.diff/=pick.diff_w;
-      if (pick.mis_w>1.e-12f && pick.mis_w<1.f) spec/=pick.mis_w;
-      pick.flux=pick.diff+spec;
-    }
+    pick.flux=pick.full;
+    pick.diff=pick.full_diff;
   }
   if (haze(w->c) && peak(v)>0) v*=pt_air(w->c,pick.origin,pick.dir,pick.distance,seed);
   if (w->fire && peak(v)>0) v*=pt_soot(w,pick.origin,pick.dir,pick.distance,time,uniform(seed+47));

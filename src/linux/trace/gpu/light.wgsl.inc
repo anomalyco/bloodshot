@@ -64,16 +64,17 @@ fn distantDisks(d:vec3f,pdf:f32,lgScale:vec3f,trackLg:bool)->vec3f {
     }
     return sum;
 }
-fn escapeDirect(d:vec3f,pdf:f32,lgScale:vec3f)->vec3f {
+fn escapeDirect(d:vec3f,pdf:f32,lgScale:vec3f,covered:bool)->vec3f {
     var sky=vec3f(0);
     if(cam.envP>0.) {
         let light=skyEval(d);
         sky+=light.power*select(1.,balance(pdf,light.pdf),pdf>0.);
     }
     lgAdd(0u,lgScale*sky);
+    if(covered) {return sky;}
     return sky+distantDisks(d,pdf,lgScale,true);
 }
-fn escape(d:vec3f,pdf:f32,back:u32,lgScale:vec3f,trackLg:bool)->vec3f {
+fn escape(d:vec3f,pdf:f32,back:u32,lgScale:vec3f,trackLg:bool,covered:bool)->vec3f {
     var sky=cam.sky.xyz+cam.dome.xyz*pow(saturate(d.y),cam.dome.w);
     if(back!=none) {sky=aux[back].xyz;}
     else if(cam.envP>0.) {
@@ -81,6 +82,7 @@ fn escape(d:vec3f,pdf:f32,back:u32,lgScale:vec3f,trackLg:bool)->vec3f {
         sky+=light.power*select(1.,balance(pdf,light.pdf),pdf>0.);
     }
     if(hasGroups && trackLg) {lgAdd(0u,lgScale*sky);}
+    if(covered) {return sky;}
     return sky+distantDisks(d,pdf,lgScale,trackLg);
 }
 fn studioBackface(m:Object,outgoing:vec3f)->bool {
@@ -493,7 +495,7 @@ fn propose(p:vec3f,ltP:vec3f,ltN:vec3f,a:f32,b:f32,u:f32,last:bool,pilot:bool)->
     return Light(d,length0,power,uniformPanelPdf(m,pick,d,length0)*point.w,lampHiddenField(m),none,lampIgnore(m),lampSpecScale(m),grp);
 }
 struct Split { total:vec3f, diff:vec3f, group:u32, }
-struct Candidate { p:vec3f, d:vec3f, flux:vec3f, diff:vec3f, distance:f32, star:u32, skip:u32, misW:f32, diffW:f32, group:u32, }
+struct Candidate { p:vec3f, d:vec3f, flux:vec3f, diff:vec3f, distance:f32, star:u32, skip:u32, full:vec3f, fullDiff:vec3f, group:u32, lamp:bool, }
 fn importance(flux:vec3f)->f32 {return (flux.x+flux.y+flux.z)*(1./3.);}
 fn evaluateCandidate(s:Surface,l:Closure,u:vec3f,last:bool,pilot:bool)->Candidate {
     // Keep one query point across translucent-sheet flips so NEE and BSDF-hit
@@ -522,17 +524,18 @@ fn evaluateCandidate(s:Surface,l:Closure,u:vec3f,last:bool,pilot:bool)->Candidat
         diff=light.power*((dw/light.pdf)*e.matte);
         flux=light.power*((dw*e.matte+w*e.spec)/light.pdf);
     }
-    return Candidate(p,light.d,flux,diff,light.length,light.star,light.skip,w,dw,light.group);
+    return Candidate(p,light.d,flux,diff,light.length,light.star,light.skip,
+        light.power*((e.matte+e.spec)/light.pdf),light.power*(e.matte/light.pdf),light.group,u.z>=cam.envP);
 }
 fn candidate(s:Surface,l:Closure,u:vec3f,last:bool)->Candidate {
     return evaluateCandidate(s,l,u,last,false);
 }
 fn connect(pick:Candidate,scale:f32,time:f32,key:u32,s:Surface,l:Closure)->Split {
-    if(peak(pick.flux)<=0.) {return Split();}
+    if(peak(pick.full)<=0.) {return Split();}
     let ray=Ray(pick.p,pick.d);
     var start=0.;
     if(hasFiber && l.fiber) {start=fiberExit(s,l.id,ray,time,pick.distance,2u);}
-    let hit=visibilityMed(ray,pick.distance,time,start,pick.skip,select(none,pick.star,hasStar),0u,key);
+    let hit=visibilityMed(ray,pick.distance,time,start,pick.skip,select(none,pick.star,hasStar),0u,key,pick.lamp);
     var vis=hit.tau;
     let skipped=hit.skipped;
     if(peak(vis)<=0.) {return Split();}
@@ -542,19 +545,10 @@ fn connect(pick:Candidate,scale:f32,time:f32,key:u32,s:Surface,l:Closure)->Split
     }
     var flux=pick.flux;
     var diff=pick.diff;
-    // A BSDF continuation ray stops on an ignored shadow_group occluder, so NEE owns the full weight.
+    // Ignored casters and solid lamp filters leave no competing BSDF estimate.
     if(skipped) {
-        if(pick.diffW==pick.misW) {
-            if(pick.misW>1.e-12 && pick.misW<1.) {
-                flux/=pick.misW;
-                diff/=pick.misW;
-            }
-        } else {
-            var spec=flux-diff;
-            if(pick.diffW>1.e-12 && pick.diffW<1.) {diff/=pick.diffW;}
-            if(pick.misW>1.e-12 && pick.misW<1.) {spec/=pick.misW;}
-            flux=diff+spec;
-        }
+        flux=pick.full;
+        diff=pick.fullDiff;
     }
     vis*=attenuation(pick.p,pick.d,pick.distance,key);
     if(hasFire) {vis*=soot(ray,pick.distance,time,random01(key+47u));}

@@ -192,7 +192,7 @@ vec3 envRadiance(vec3 d) {
     return skyTexel(q.y * cam.skySize.x + q.x).xyz * cam.env.y;
 }
 
-vec3 escaped(vec3 d, float pdf, uint back, bool terminal, bool track, vec3 lgScale) {
+vec3 escaped(vec3 d, float pdf, uint back, bool terminal, bool track, vec3 lgScale, bool covered) {
     vec3 sky = vec3(0.0);
     bool useEnv = terminal || back == none;
     if (!terminal) {
@@ -225,7 +225,7 @@ vec3 escaped(vec3 d, float pdf, uint back, bool terminal, bool track, vec3 lgSca
         }
     }
     if (hasGroups && track) lgAdd(0u, lgScale * sky);
-    if (hasSun) {
+    if (hasSun && !covered) {
         bool useTree = cam.lightTree != 0u;
         uint count = useTree ? cam.tree[3u] : cam.lights;
         uint off = useTree ? cam.tree[6u] : 0u;
@@ -465,19 +465,16 @@ Split direct(Surface s, Closure l, Net n, uint key, bool last) {
     vec3 brdf = e.matte + e.spec;
     if (peak(brdf) <= 0.0) return zero;
     float w = (last || light.delta) ? 1.0 : balance(light.pdf, e.pdf);
-    float scale = w / light.pdf;
-    vec3 flux = light.power * (scale * brdf);
-    if (peak(flux) <= 0.0) return zero;
-    vec3 diff = light.power * (scale * e.matte);
     Ray sr = Ray(p, light.d);
     float start = isFiber ? fiberExit(s, l.id, sr, light.dist, 2u) : 0.0;
     float starT = light.dist;
-    vec4 vis = visibilityFrom(sr, start, light.dist, light.skip, light.star, starT);
+    vec4 vis = visibilityFrom(sr, start, light.dist, light.skip, light.star, starT, u.z >= cam.envP);
     if (peak(vis.xyz) <= 0.0) return zero;
     uint seed = hash32(n.seed + n.index * 53u + key + 5u);
     if (hasStellar && light.star != none) vis.xyz *= coronalT(objects[light.star], sr, starT, seed + 4u);
-    // A BSDF continuation ray stops on an ignored shadow_group occluder, so NEE owns the full weight.
-    if (vis.w > 0.0 && peak(vis.xyz) > 0.0 && w > 1.e-12 && w < 1.0) { flux /= w; diff /= w; }
+    float scale = (vis.w > 0.0 ? 1.0 : w) / light.pdf;
+    vec3 flux = light.power * (scale * brdf);
+    vec3 diff = light.power * (scale * e.matte);
     if (hasAir && peak(vis.xyz) > 0.0) vis.xyz *= airAttenuation(p, light.d, light.dist, seed);
     return Split(vis.xyz * flux, vis.xyz * diff, light.group);
 }

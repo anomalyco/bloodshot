@@ -97,15 +97,46 @@ struct Path {
     uint mask,inside;
     vec3 weight,lastGloss;
     float spread;
-    bool receiver,caustic;
+    uint lampPath;
 };
+const uint noLampProposal=0u, surfaceProposal=1u, coveredLamp=2u;
+// One 24-bit instance index and orientation per bounce (32 plus 16 free
+// crossings). Ignored candidates don't consume even a visibility query, so
+// the history can be longer than the query budget. Panes have no group.
+uint crossings[48];
+uint lampCoverage(uint proposal,uint hits,uint steps,uint skip) {
+    if (proposal==noLampProposal || steps>=shadowQueries) return noLampProposal;
+    if (hits==0u) return proposal;
+    uint count=0u;
+    MediumStack st=emptyMedia();
+    for (uint i=0u;i<hits;i++) {
+        uint id=crossings[i]>>1;
+        Object m=objects[id];
+        if (ignoredCaster(m,skip)) {
+            proposal=coveredLamp;
+            continue;
+        }
+        // Reserve the last query for the lamp or miss. Only explicit glass
+        // changes the shadow stack, which starts empty at the proposal.
+        if (++steps>=shadowQueries) return noLampProposal;
+        if (!explicitFilter(m)) {
+            if (m.finish.w==-6. || (autoClearShadow() && m.medium.w>1. && m.optic.z==0.)) continue;
+            return noLampProposal;
+        }
+        if (m.media.w>0.) count++;
+        else {
+            bool front=(crossings[i]&1u)!=0u;
+            uint prio=objPrio(id);
+            if (!mediumFalseBoundary(st,id,prio,front) &&
+                abs(mediumEta(st,id,prio,m.medium.w,front,0.)-1.)>=1.e-4) count++;
+            mediumStep(st,id,front);
+        }
+        if (count>shadowInterfaces) return noLampProposal;
+    }
+    return proposal;
+}
 
 #include "pane.glsl"
-
-bool autoClearShadow() {
-    return !hasDispersion && cam.quality.z>0. && cam.history.y==0. && cam.limits.x>0. &&
-           cam.reuse.z==0. && cam.quality.y>=4.;
-}
 
 Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0,uint sampleCount) {
     Net n=n0;
@@ -113,7 +144,7 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0,uint sampleCoun
     bool split=cam.quality.z>0.;
     vec3 diffPart=vec3(0),sumAfter0=vec3(0);
     float baseSpread=2.*lens.slope/float(cam.size.y);
-    Path p=Path(primary(lens,pos,n),1u,none,vec3(1),vec3(0),baseSpread,false,false);
+    Path p=Path(primary(lens,pos,n),1u,none,vec3(1),vec3(0),baseSpread,noLampProposal);
     MediumStack media=emptyMedia();
     uint thinCross=0u,maxDepth=uint(cam.quality.y);
     float pdf=0.,lastDist=0.,width=0.,minAlpha=0.,walked=0.,opacity=0.,lambda=0.,apparent=0.,start=0.;
@@ -126,9 +157,10 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0,uint sampleCoun
     float splitWidth=0.;
     uint splitMask=4u;
     for (uint branch=0u;branch<2u;branch++) {
+        uint shadowHits=0u,paneHits=0u;
         if (branch==1u) {
             if (!splitActive) break;
-            p=Path(splitRay,splitMask,none,splitWeight,vec3(1),baseSpread,false,false);
+            p=Path(splitRay,splitMask,none,splitWeight,vec3(1),baseSpread,noLampProposal);
             media=emptyMedia();
             thinCross=0u; maxDepth=uint(cam.quality.y);
             pdf=0.; lastDist=0.; width=splitWidth; minAlpha=0.; walked=0.; opacity=0.; lambda=0.; start=0.;
@@ -152,7 +184,8 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0,uint sampleCoun
             if (hasPane && cam.panes!=0u) {
                 vec3 before=result.light;
                 hit=walkPanes(hit,r,time,n,depth,p.spread,p.mask,p.weight,result.light,pdf,
-                              p.inside==none,depth==0u ? 0. : walked,opacity,result.vol);
+                              p.inside==none,depth==0u ? 0. : walked,opacity,result.vol,paneHits);
+                if (r.d!=p.ray.d) p.lampPath=noLampProposal;
                 if (hasGroups) lgAdd(0u,result.light-before);
             } else if (hasMist && cam.mists!=0u && p.inside==none && (depth==0u || (depth==1u && pdf==0.))) {
                 vec3 before=result.light;
@@ -178,7 +211,9 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0,uint sampleCoun
                     }
                 }
                 uint back=depth==0u && cam.backdrop!=none ? pixel : none;
-                vec3 esc=p.weight*escaped(r.d,pdf,back,terminal,hasGroups,p.weight);
+                uint coverage=lampCoverage(p.lampPath,shadowHits,paneHits,0u);
+                if (p.lampPath!=noLampProposal && coverage==noLampProposal) pdf=0.;
+                vec3 esc=p.weight*escaped(r.d,pdf,back,terminal,hasGroups,p.weight,coverage==coveredLamp);
                 result.light+=esc;
                 if (hasMedia && depth==0u && p.mask==1u) result.sky=esc;
                 break;
@@ -271,14 +306,18 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0,uint sampleCoun
                     width+=flight*p.spread; p.spread=max(p.spread,.35);
                     float fg=cam.tuning.w;
                     if (fg>0.) minAlpha=max(minAlpha,saturate(.35*(fg/(fg+1.))));
-                    p.lastGloss=vec3(0); p.receiver=false; fogPath=false; guideChain=false;
+                    p.lastGloss=vec3(0); p.lampPath=noLampProposal; fogPath=false; guideChain=false;
                     pdf=0.; lastDist=0.; lastLtPos=p.ray.o; lastLtN=vec3(0); p.mask=4u;
                     continue;
                 }
                 if (guideChain && peak(sigmaA)>0.) guideTint*=exp(-sigmaA*hit.t);
             }
             if (m.finish.w>0. || (!terminal && m.medium.w<=1. && m.pbr.y==0. && peak(m.emit.xyz)>0.)) {
-                if (hasGlass && p.receiver && p.caustic && p.inside==none && autoClearShadow()) break;
+                if (p.lampPath!=noLampProposal && m.finish.w>0.) {
+                    uint coverage=lampCoverage(p.lampPath,shadowHits,paneHits,lampIgnore(m));
+                    if (coverage==coveredLamp && m.ny.w>0.) break;
+                    if (coverage==noLampProposal) pdf=0.;
+                }
                 float mis=1.;
                 if (pdf>0. && m.finish.w>0. && (!hasStellar || m.finish.w!=4.)) {
                     Ray lr=Ray(r.o-r.d*lastDist,r.d);
@@ -312,7 +351,10 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0,uint sampleCoun
             Surface s=surfaceAt(hit,r,width,depth==0u ? lens.axes : basis(r.d),depth==0u && p.mask==1u,depth<2u);
             uint hitPrio=(hasGlass && hasPrio) ? objPrio(hit.id) : 0u;
             bool solid=hasGlass && isDielectric(m,hitPrio);
+            if (solid && p.lampPath!=noLampProposal)
+                crossings[shadowHits++]=(hit.id<<1)|uint(s.front);
             if (solid && m.media.w==0. && mediumFalseBoundary(media,hit.id,hitPrio,s.front)) {
+                if (p.lampPath!=noLampProposal) p.lampPath=coveredLamp;
                 p.inside=mediumStep(media,hit.id,s.front);
                 if (pdf>0.) lastDist+=hit.t;
                 if (thinCross<16u) { thinCross++; maxDepth++; }
@@ -411,16 +453,14 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0,uint sampleCoun
                     vec3 d=r.d;
                     if (transmit) {
                         p.weight*=(tSlab/tt)*rt;
-                        bool cs=((uint(m.offset.w)&512u)!=0u) || (autoClearShadow() && m.optic.z==0.);
-                        if (cs && pdf>0.) lastDist+=hit.t;
-                        else { if (!cs) p.caustic=true; pdf=0.; lastDist=0.; }
+                        if (pdf>0.) lastDist+=hit.t;
                         if (thinCross<16u) { thinCross++; maxDepth++; }
                     } else {
                         p.weight*=(rSlab/rr)*rt;
                         d=refl;
                         p.mask=bounce;
                         p.lastGloss=vec3(1);
-                        p.receiver=false;
+                        p.lampPath=noLampProposal;
                         if (guideChain) result.id=paneImage;
                         guideChain=false;
                         pdf=0.; lastDist=0.;
@@ -453,7 +493,6 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0,uint sampleCoun
                         if (spectral) { vec3 hero=vec3(0); hero[band]=3.; p.weight*=hero; }
                         p.inside=mediumStep(media,hit.id,s.front);
                         p.spread*=eta;
-                        p.caustic=true;
                     }
                     if (trRough>.06) guideChain=false;
                     float trAlpha=max(1.e-4,trRough*trRough);
@@ -480,7 +519,6 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0,uint sampleCoun
                         if (spectral) { vec3 hero=vec3(0); hero[band]=3.; p.weight*=hero; }
                         p.inside=mediumStep(media,hit.id,s.front);
                         p.spread*=eta;
-                        p.caustic=true;
                     } else if (ct>0.) {
                         p.weight*=rho/chance;
                     }
@@ -489,11 +527,12 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0,uint sampleCoun
                     if (abs(eta-1.)<1.e-4 && thinCross<16u) { thinCross++; maxDepth++; }
                 } else {
                     if (spectral) lambda=0.;
-                    if (!tir) { p.receiver=false; if (guideChain) result.id=paneImage; }
+                    if (!tir && guideChain) result.id=paneImage;
                     guideChain=false;
                     p.mask=bounce;
                     p.lastGloss=vec3(1);
                 }
+                p.lampPath=transmit && p.lampPath!=noLampProposal ? coveredLamp : noLampProposal;
                 p.ray=Ray(surfOffset(s,transmit ? -s.geometric : s.geometric),d);
                 pdf=0.; lastDist=0.;
                 continue;
@@ -543,6 +582,7 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0,uint sampleCoun
                 if (residual<wp) {
                     p.weight*=water/wp;
                     p.ray=Ray(surfOffset(s,s.geometric),reflect(r.d,waterN));
+                    p.lampPath=noLampProposal;
                     p.lastGloss=vec3(1);
                     pdf=0.; lastDist=0.;
                     continue;
@@ -573,7 +613,8 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0,uint sampleCoun
                 if (residual>=survive) break;
                 p.weight/=survive;
             }
-            p.receiver=depth==0u;
+            p.lampPath=sources ? surfaceProposal : noLampProposal;
+            shadowHits=0u; paneHits=0u;
             float br=z<l.pc ? l.gloss : (z<l.ps+l.pc ? sq(s.rough) : 1.);
             fogPath=fogPath && z<l.ps+l.pc && br<.25;
             p.spread=max(p.spread,.32*br);

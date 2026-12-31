@@ -12,7 +12,7 @@ fn medTlasNulls()->bool {return false;}
 fn medHasNulls()->bool {return false;}
 fn medOfObj(id:u32)->u32 {return 0u;}
 fn medIsNull(id:u32)->bool {return false;}
-fn medInitNull(origin:vec3f,mask:u32,time:f32)->MediumStack {return MediumStack();}
+fn medInitNull(origin:vec3f,mask:u32,time:f32,ignore:u32)->MediumStack {return MediumStack();}
 fn medResolveNullHit(r:Ray,mask:u32,time:f32,h:Hit)->Hit {return h;}
 fn medNullShadowSolid(p:vec3f,d:vec3f,start:f32,end:f32,time:f32,ignore:u32,h:Hit)->Hit {return h;}
 fn medNullFront(h:Hit,dir:vec3f,time:f32)->bool {return true;}

@@ -50,7 +50,7 @@ static inline __attribute__((always_inline)) V path(
   if (w->alpha) pt_set_coverage_key(hash32(n.seed+n.sample*0x85ebca6bu));
   unsigned limit=simple ? 1 : (unsigned)c[BS_CAM_BOUNCES];
   if (!simple && w->med_tlas_nulls) {
-    media=pt_init_null_media(w,r.o,mask,time);
+    media=pt_init_null_media(w,r.o,mask,time,0u);
     int32_t top=pt_medium_top(&media);
     if (top>=0) inside=&w->objects[top].m;
   }
@@ -59,6 +59,8 @@ static inline __attribute__((always_inline)) V path(
                 &med_scatters,&limit,&fog_op,eye,lg,0.f,false};
   PtGlassSplit gsplit={0};
   for (unsigned branch=0;branch<2;branch++) {
+  LampPath lamp=NoLampProposal;
+  ShadowHits shadow_hits={0};
   if (branch) {
     if (simple || !gsplit.active) break;
     r=gsplit.r; weight=gsplit.weight; mask=gsplit.mask; width=gsplit.width;
@@ -89,9 +91,11 @@ static inline __attribute__((always_inline)) V path(
     bool first_surf=depth==sheer_skip;
     bool hazy=w->fog0.x>0.f && first_surf;
     if (w->panes || w->mists) {
+      V incoming=r.d;
       V before=sum;
       h=pt_panes(w,h,&r,time,n,depth,spread,&mask,&weight,&sum,&pdf,fire_share,!inside,
-                 hazy ? sheer_z : fog_dist,fog_op,(eye && !depth) ? &eye->volume : NULL);
+                 hazy ? sheer_z : fog_dist,fog_op,(eye && !depth) ? &eye->volume : NULL,&shadow_hits.steps);
+      if (dot(incoming-r.d,incoming-r.d)>0) lamp=NoLampProposal;
       pt_lg_add(lg,0u,sum-before);
     }
     if (!simple && w->med_tlas_nulls && found(h)) pt_resolve_null_medium_hit(w,r,mask,time,&h);
@@ -100,14 +104,15 @@ static inline __attribute__((always_inline)) V path(
     mp.gone=sheer_z; mp.hazy=hazy;
     if (!simple && w->med_analytic && !inside) {
       int act=pt_walk_analytic_media(w,found(h) ? h.t : INFINITY,time,n,key,fg,first_surf,terminal,&mp);
-      if (act==1) continue;
+      if (act==1) { lamp=pdf>0 && w->light_count ? SurfaceProposal : NoLampProposal; shadow_reset(&shadow_hits,r,0); continue; }
       if (act==2) break;
     }
     if (eye && first_surf && mask==Primary) eye->transmittance=weight;
     if (!found(h)) {
       if (w->fog0.x>0.f && w->fog3.x>0.f) pt_fog_miss(w,r,hazy,terminal,fog_path,inside!=NULL,mask==Primary,sheer_z,fog_dist,&weight,&sum,&fog_op,eye,lg);
-      V esc=weight*(terminal ? pt_escaped_direct(w,r.d,pdf,lg,weight)
-                             : pt_escaped(w,r.d,pdf,first_surf ? bg : NULL,lg,weight));
+      if (shadow_overflow(w,&shadow_hits,time,0,&lamp)) { lamp=NoLampProposal; pdf=0; }
+      V esc=weight*(terminal ? pt_escaped_direct(w,r.d,pdf,lg,weight,lamp==CoveredLamp)
+                             : pt_escaped(w,r.d,pdf,first_surf ? bg : NULL,lg,weight,lamp==CoveredLamp));
       sum+=esc;
       if (eye && first_surf && mask==Primary) eye->sky=esc;
       break;
@@ -126,11 +131,17 @@ static inline __attribute__((always_inline)) V path(
         uint32_t rkey=hash32(n.seed+key+0x9e3779b9u*n.sample);
         int act=pt_eval_hetero_segment(w,(uint32_t)top,hm,0.f,h.t,time,n,key,rkey^0x51a7c3e5u,rkey,
                                        fg,first_surf,terminal,true,&mp);
-        if (act==1) { if (first_surf && g->id!=PaneImage) g->id=UINT32_MAX; continue; }
+        if (act==1) {
+          lamp=pdf>0 && w->light_count ? SurfaceProposal : NoLampProposal;
+          shadow_reset(&shadow_hits,r,(uint32_t)top+1u);
+          if (first_surf && g->id!=PaneImage) g->id=UINT32_MAX;
+          continue;
+        }
         if (act==2) break;
       } else if (pt_step_medium(inside,h.t,terminal,n,key,fg,&r,&weight,&sum,&width,&spread,
                                 &min_alpha,&last_gloss,&receiver,&fog_path,&pdf,
                                 &last_lt_pos,&last_lt_n,&mask,lg)) {
+        lamp=NoLampProposal;
         guide_chain=false;
         continue;
       } else if (guide_chain && peak(inside->medium.xyz)>0.f)
@@ -143,6 +154,17 @@ static inline __attribute__((always_inline)) V path(
       break;
     }
     if (!simple && w->med_tlas_nulls && !pt_is_sphere_hit(w,h.id) && o->null_med) {
+      // medium_visibility integrates an immediate exit before its general walk.
+      bool front=pt_null_medium_front(w,h,r.d,time);
+      if (!shadow_hits.steps && shadow_hits.phase_box==h.id+1u && !front) {
+        float next=h.t+hi(0x1p-19f,h.t*0x1p-18f);
+        shadow_reset(&shadow_hits,(Ray){r.o+next*r.d,r.d},0);
+      } else {
+        ++shadow_hits.steps;
+        if (lamp!=NoLampProposal || pdf>0)
+          shadow_cross(&shadow_hits,h.id,front ? ShadowEnter : ShadowExit,
+                       dot(r.o+h.t*r.d-shadow_hits.ray.o,shadow_hits.ray.d));
+      }
       if (first_surf) { if (g->id!=PaneImage) g->id=UINT32_MAX; ++sheer_skip; sheer_z+=h.t; }
       width+=spread*h.t;
       if (pdf>0.f) last_dist+=h.t;
@@ -167,6 +189,8 @@ static inline __attribute__((always_inline)) V path(
       // regardless of which side of the random draw the sample lands on.
       if (first_surf && td>0.f) *sheer_primary=true;
       if (td>0.f && uniform((n.seed+key+0x9e3779b9u*n.sample)^0x6d2b79f5u)<td) {
+        ++shadow_hits.steps;
+        if (shadow_group(m)) shadow_cross(&shadow_hits,h.id,ShadowGroup,0);
         if (first_surf) {
           if (g->id!=PaneImage) g->id=UINT32_MAX;
           ++sheer_skip;
@@ -182,8 +206,9 @@ static inline __attribute__((always_inline)) V path(
     }
     if (m->finish.w>0 || (!terminal && m->medium.w<=1 && !m->pbr.y && peak(m->emit.xyz)>0)) {
       // The explicit forward estimator owns E→opaque→transmission(s)→spot.
-      if (receiver && caustic && !inside && ((m->finish.w==BS_DRAW_SPOT && m->lamp.z && c[BS_CAM_PHOTONS]) ||
-          pt_clear_shadow(w))) break;
+      if (receiver && caustic && !inside && m->finish.w==BS_DRAW_SPOT && m->lamp.z && c[BS_CAM_PHOTONS]) break;
+      if (shadow_overflow(w,&shadow_hits,time,pt_lamp_ignore(m),&lamp)) { lamp=NoLampProposal; pdf=0; last_dist=0; }
+      if (lamp==CoveredLamp && m->finish.w>0 && o->pmf>0) break;
       float ratio=1;
       if (pdf>0 && m->finish.w>0 && m->finish.w!=4) {
         Ray lr=last_dist>0.f ? (Ray){r.o-r.d*last_dist,r.d} : r;
@@ -218,9 +243,18 @@ static inline __attribute__((always_inline)) V path(
     Surface s=pt_surface_yarn(w,h,r,time,width,frame,!depth && mask==Primary,depth<2,yarn);
     uint8_t hit_prio=(!simple && w->nested_prio) ? pt_obj_prio(o) : 0u;
     bool solid=!simple && (w->nested_prio ? pt_obj_is_dielectric(o,hit_prio) : m->medium.w>1);
+    if (solid) ++shadow_hits.steps;
+    if (solid && (lamp!=NoLampProposal || pdf>0)) {
+      if (m->finish.w==BS_DRAW_INSTANCE && lamp_filter(w,m))
+        shadow_cross(&shadow_hits,h.id,s.front ? ShadowEnter : ShadowExit,0);
+      else if (m->finish.w==BS_DRAW_INSTANCE && shadow_group(m))
+        shadow_cross(&shadow_hits,h.id,ShadowBlock,0);
+      else if (!lamp_filter(w,m)) { lamp=NoLampProposal; pdf=0; last_dist=0; }
+    }
     if (solid && w->nested_prio && m->media.w==0.f &&
         pt_medium_false_boundary(&media,(int32_t)h.id,hit_prio,s.front)) {
       inside=pt_medium_step(w->objects,&media,(int32_t)h.id,hit_prio,s.front);
+      if (lamp!=NoLampProposal) lamp=CoveredLamp;
       if (pdf>0.f) last_dist+=h.t;
       if (thin_cross<16u) { ++thin_cross; ++limit; }
       r=(Ray){pt_offset(&s,-s.geometric),r.d};
@@ -319,11 +353,12 @@ static inline __attribute__((always_inline)) V path(
       if (!pt_step_glass(w,o,&s,h.id,hit_prio,hit_eb,eff_ior,time,n,key,depth,&thin_cross,&limit,bounce,
                          width,fg,&media,&inside,&r,&weight,&sum,&lambda,&spread,&min_alpha,
                          &mask,&last_gloss,&receiver,&caustic,&pdf,h.t,&last_dist,&guide_chain,&guide_skip,lg,
-                         (!simple && !branch) ? &gsplit : NULL))
+                         (!simple && !branch) ? &gsplit : NULL,&lamp))
         break;
       if (guide_skip) g->id=PaneImage;
       continue;
     }
+    lamp=NoLampProposal;
     if (clear>0) residual=(residual-clear)/(1-clear);
     mask=bounce;
     if (depth && fg>0.f && min_alpha>0.f && m->medium.w<=1) {
@@ -403,6 +438,7 @@ static inline __attribute__((always_inline)) V path(
     if (back && !l.fiber && (!l.through || z<l.ps+l.pc)) break;
     Response f=pt_eval(&l,d);
     pdf=f.pdf; last_dist=0.f;
+    if (w->light_count) lamp=SurfaceProposal;
     if (!(pdf>1.e-9f)) break;
     if (w->light_count) {
       last_lt_pos=l.fiber ? s.p : pt_offset(&s,s.geometric);
@@ -431,6 +467,7 @@ static inline __attribute__((always_inline)) V path(
       r=(Ray){pt_fiber_origin(&s,d),d};
       start=pt_fiber_exit(w,&s,m,r,time,FLT_MAX,mask);
     } else r=(Ray){pt_offset(&s,back ? -s.geometric : s.geometric),d};
+    shadow_reset(&shadow_hits,r,0);
   }
   }
   if (split) {

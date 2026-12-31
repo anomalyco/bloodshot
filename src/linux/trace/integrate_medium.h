@@ -3,6 +3,7 @@
 // well below the 750-line native file budget.
 #pragma once
 #include "mat_ext.h"
+#include "medium.h"
 
 // Advance through a homogeneous interior medium up to `dist`. Returns true when
 // an in-volume scattering event redirects `r` (caller continues the path loop).
@@ -76,6 +77,86 @@ typedef struct {
   bool active;
 } PtGlassSplit;
 
+// Only a surface proposal followed exclusively by shadow-passable transmission
+// can duplicate a lamp sample. Thin sheets keep their own straight-ray MIS.
+typedef enum { NoLampProposal, SurfaceProposal, CoveredLamp } LampPath;
+
+static inline bool explicit_filter(const Material *m) {
+  return m->finish.w==BS_DRAW_INSTANCE && ((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT) && m->lamp.w>0;
+}
+
+static inline bool lamp_filter(const World *w,const Material *m) {
+  return m->finish.w==BS_DRAW_OPTICAL_SHELL || explicit_filter(m) ||
+      (pt_clear_shadow(w) && m->medium.w>1 && m->optic.z==0);
+}
+
+// Replay only after the lamp is known: its ignore group affects insertion
+// order and capacity, including the null boxes at the proposal origin.
+typedef enum { ShadowGroup, ShadowBlock, ShadowExit, ShadowEnter } ShadowEvent;
+typedef struct { uint32_t id:30, event:2; float distance; } ShadowCrossing;
+typedef struct {
+  unsigned steps, n;
+  uint32_t phase_box;
+  Ray ray;
+  ShadowCrossing crossings[32];
+} ShadowHits;
+
+static inline void shadow_reset(ShadowHits *hits,Ray ray,uint32_t phase_box) {
+  hits->steps=hits->n=0;
+  hits->phase_box=phase_box;
+  hits->ray=ray;
+}
+
+static inline unsigned shadow_group(const Material *m) {
+  return ((unsigned)m->origin.w>>1)&255u;
+}
+
+static inline void shadow_cross(ShadowHits *hits,uint32_t id,ShadowEvent event,float distance) {
+  if (hits->n<32) hits->crossings[hits->n++]=(ShadowCrossing){id,event,distance};
+}
+
+static inline bool shadow_overflow(const World *w,const ShadowHits *hits,float time,unsigned ignore,LampPath *lamp) {
+  // Visibility needs one final traversal to establish a clear path.
+  if (hits->steps>=32) return true;
+  if (!hits->n) return false;
+  // Surface visibility never inherits the physical dielectric stack.
+  // Only a refractive phase proposal also supplies a `within` object.
+  Ray r=hits->ray;
+  PtMediumStack st={0};
+  if (w->med_tlas_nulls) st=pt_init_null_media(w,r.o,Shadow,time,ignore);
+  if (hits->phase_box) {
+    uint32_t box=hits->phase_box-1;
+    if (!w->objects[box].null_med) pt_medium_push(&st,box,pt_obj_prio(w->objects+box));
+  }
+  unsigned count=0;
+  for (unsigned i=0;i<hits->n;i++) {
+    ShadowCrossing c=hits->crossings[i];
+    const Object *o=w->objects+c.id;
+    const Material *m=&o->m;
+    if (ignore && ignore==shadow_group(m)) {
+      if (*lamp!=NoLampProposal) *lamp=CoveredLamp;
+      continue;
+    }
+    if (c.event==ShadowBlock) return true;
+    if (c.event==ShadowGroup) continue;
+    bool front=c.event==ShadowEnter;
+    uint8_t prio=pt_obj_prio(o);
+    if (w->med_tlas_nulls && o->null_med) {
+      float t=c.distance,eps=hi(0x1p-19f,t*0x1p-18f);
+      pt_cross_null_medium_shadow(w,c.id,front,r.o,r.d,hi(0,t-eps),t+eps,time,ignore,&st);
+    } else if (!explicit_filter(m)) {
+      if (!front && pt_medium_top(&st)==(int32_t)c.id) pt_medium_remove(&st,c.id);
+    } else if (m->media.w>0) ++count;
+    else {
+      if (!pt_medium_false_boundary(&st,c.id,prio,front) &&
+          fabsf(pt_medium_eta(w->objects,&st,c.id,prio,m->medium.w,front,0.f)-1.f)>=1.e-4f) ++count;
+      pt_medium_step(w->objects,&st,c.id,prio,front);
+    }
+    if (count>8) return true;
+  }
+  return false;
+}
+
 // Evaluate a thin-wall, rough (GGX VNDF), or smooth dielectric boundary.
 // Returns true to continue tracing `r`, or false to terminate the path.
 static inline bool pt_step_glass(
@@ -85,7 +166,7 @@ static inline bool pt_step_glass(
     PtMediumStack *media,const Material **inside,Ray *r,V *weight,V *sum,
     float *lambda,float *spread,float *min_alpha,unsigned *mask,
     V *last_gloss,bool *receiver,bool *caustic,float *pdf,float hit_t,float *last_dist,
-    bool *guide_chain,bool *guide_skip,PtLightGroups *lg,PtGlassSplit *gsplit) {
+    bool *guide_chain,bool *guide_skip,PtLightGroups *lg,PtGlassSplit *gsplit,LampPath *lamp) {
   const Material *m=&o->m;
   if (m->finish.w==BS_DRAW_INSTANCE && m->media.w>0) {
     float eta=1/eff_ior,ci=sat(fabsf(dot(r->d,s->frame.z))),ct_raw;
@@ -118,12 +199,12 @@ static inline bool pt_step_glass(
     V d=r->d;
     if (transmit) {
       *weight*=(t_slab/tt)*rt;
-      bool cs=(((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT)!=0u) ||
-              (pt_clear_shadow(w) && m->optic.z==0);
+      bool cs=lamp_filter(w,m);
       if (cs && *pdf>0.f) *last_dist+=hit_t;
       else { if (!cs) *caustic=true; *pdf=0; *last_dist=0.f; }
       if (*thin_cross<16u) { ++(*thin_cross); ++(*limit); }
     } else {
+      *lamp=NoLampProposal;
       *weight*=(r_slab/rr)*rt;
       d=refl;
       *mask=bounce;
@@ -215,6 +296,7 @@ static inline bool pt_step_glass(
     if (!tir) { *receiver=false; if (*guide_chain) *guide_skip=true; }
     *guide_chain=false;
   }
+  *lamp=transmit && *lamp!=NoLampProposal ? CoveredLamp : NoLampProposal;
   *r=(Ray){pt_offset(s,transmit ? -s->geometric : s->geometric),d};
   *pdf=0;
   return true;

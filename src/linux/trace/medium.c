@@ -521,13 +521,15 @@ static inline bool inside_box(V p, V bmin, V bmax) {
          p.x < bmax.x && p.y < bmax.y && p.z < bmax.z;
 }
 
-PtMediumStack pt_init_null_media(const World *w, V origin, uint32_t mask, float time) {
+PtMediumStack pt_init_null_media(const World *w, V origin, uint32_t mask, float time, unsigned ignore) {
   PtMediumStack st = {0};
   if (!w->med_tlas_nulls) return st;
   for (uint32_t k = 0u; k < w->null_vol_count; ++k) {
     const PtNullVol nv = w->null_vols[k];
     const Object *o = &w->objects[nv.inst];
     if (mask == Primary && ((uint32_t)o->m.origin.w & 1u) == 0u) continue;
+    // An ignored exit never pops this box. Exclude it before priority insertion.
+    if (ignore && (((uint32_t)o->m.origin.w >> 1u) & 255u) == ignore) continue;
     V lp, ld;
     hetero_to_local_ray(o, time, origin, v3(0.f, 0.f, 1.f), &lp, &ld);
     if (inside_box(lp, nv.bmin, nv.bmax))
