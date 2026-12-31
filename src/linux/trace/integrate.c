@@ -28,7 +28,7 @@ static const uint32_t PaneImage=UINT32_MAX-2;
 static inline __attribute__((always_inline)) V path(
     bool simple,const Exposure *e,unsigned pixel,Ray r,Lens lens,float time,
     Net n,const float *bg,Guide *g,unsigned count,float *meter,V *diff_out,
-    PtMedia *eye,PtLightGroups *lg) {
+    PtMedia *eye,PtLightGroups *lg,bool *sheer_primary) {
   const World *w=e->world;
   const float *c=w->c;
   bool split=diff_out!=NULL;
@@ -162,6 +162,10 @@ static inline __attribute__((always_inline)) V path(
         o->ext && (o->ext->sheer&BS_MAT_EXT_SHEER_COVER_MASK)!=0u && thin_cross<16u) {
       V sg_raw,hp;
       float td=pt_sheer_hit_tau(w,h,o->ext->sheer,r.d,time,&sg_raw,&hp);
+      // A blocked quartet can have zero variance even with light behind the
+      // weave. Keep this pixel's budget from the first possible camera gap,
+      // regardless of which side of the random draw the sample lands on.
+      if (first_surf && td>0.f) *sheer_primary=true;
       if (td>0.f && uniform((n.seed+key+0x9e3779b9u*n.sample)^0x6d2b79f5u)<td) {
         if (first_surf) {
           if (g->id!=PaneImage) g->id=UINT32_MAX;
@@ -455,7 +459,7 @@ static inline __attribute__((always_inline)) void pixels(Exposure *e,unsigned y,
     V worst=rgb(0),next=rgb(0),worst_d=rgb(0),next_d=rgb(0);
     Guide guide={.id=PaneImage};
     unsigned guide_n=0,second_n=0;
-    bool mixed=false;
+    bool mixed=false,sheer_primary=false;
     for (;n.sample<count;n.sample++) {
       float t=draw(n,c[BS_CAM_LENS_RADIUS] || c[BS_CAM_CLOSE_LENS_RADIUS] ? 4 : 2);
       Lens l=c[BS_CAM_CLOSE_TAN_HALF_FOV] ? pt_lens(c,t) : e->lens;
@@ -468,7 +472,7 @@ static inline __attribute__((always_inline)) void pixels(Exposure *e,unsigned y,
       PtLightGroups slg;
       if (want_groups) memset(&slg,0,sizeof slg);
       V value=path(simple,e,pixel,r,l,t,n,bg,&g,count,&meter,split ? &dval : NULL,
-                   want_media ? &eye : NULL,want_groups ? &slg : NULL);
+                   want_media ? &eye : NULL,want_groups ? &slg : NULL,&sheer_primary);
       if (want_groups)
         for (unsigned k=0;k<PtLightGroupCount;k++)
           if (finite3(slg.g[k])) gsum.g[k]+=slg.g[k];
@@ -515,7 +519,7 @@ static inline __attribute__((always_inline)) void pixels(Exposure *e,unsigned y,
       }
       if (split) { total+=moment(dval); gtotal+=moment(value-dval); }
       else total+=moment(value);
-      if (c[BS_CAM_ADAPTIVE_ERROR]>0 && guide.rough>=0 &&
+      if (c[BS_CAM_ADAPTIVE_ERROR]>0 && !sheer_primary && guide.rough>=0 &&
           (!c[BS_CAM_HISTORY_COUNT] || !c[BS_CAM_EDGE_BUDGET] || count<c[BS_CAM_EDGE_BUDGET])) {
         float a=n.sample+1,delta=lum(value)-mean;
         mean+=delta/a;
