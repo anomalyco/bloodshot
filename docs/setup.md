@@ -320,7 +320,7 @@ Set `BLOODSHOT_NO_CACHE=1` to disable disk reads and writes.
 
 The build uses checked-in SPIR-V and needs no Vulkan SDK. After changing
 [the GLSL](../src/linux/trace/vk/shaders/path.comp), run
-`./scripts/build-vk-spv.sh` with glslangValidator 15.1.0 and SPIRV-Tools.
+`blood run tools/build_vk_spv.blood` with glslangValidator 15.1.0 and SPIRV-Tools.
 To exercise the driver from a POSIX shell:
 
 ```sh
