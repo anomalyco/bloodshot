@@ -97,6 +97,10 @@ is_exec_file() {
   [[ -f "$1" && -x "$1" ]]
 }
 
+is_blood_binary() {
+  is_exec_file "$1" && bs_cpu_matches "$1"
+}
+
 reject_dir_bin() {
   local bin="$1"
   if [[ -d "$bin" ]]; then
@@ -108,7 +112,7 @@ reject_dir_bin() {
 needs_rebuild() {
   local bin="$1"
   shift
-  ! is_exec_file "$bin" || inputs_changed "$bin" "${bloodshot_inputs[@]}" "$@"
+  ! is_blood_binary "$bin" || inputs_changed "$bin" "${bloodshot_inputs[@]}" "$@"
 }
 
 # A successful compile may still have read an earlier edit. Keep the last
@@ -122,7 +126,7 @@ publish_build() {
   fi
   reject_dir_bin "$bin" || return 1
   mkdir -p "${bin%/*}"
-  mv -f "$built" "$bin"
+  bs_publish_binary "$built" "$bin"
 }
 
 # Keep ordinary builds and proofs behind the same lock and publication
@@ -209,7 +213,7 @@ compile_example() (
   example_inputs
   reject_dir_bin "$EXAMPLE_BIN" || return 1
   # A concurrent cold invocation may have published this binary while we waited.
-  if [[ "${1:-}" == cache ]] && is_exec_file "$EXAMPLE_BIN" && ! inputs_changed "$EXAMPLE_BIN" "${EXAMPLE_INPUTS[@]}"; then return 0; fi
+  if [[ "${1:-}" == cache ]] && is_blood_binary "$EXAMPLE_BIN" && ! inputs_changed "$EXAMPLE_BIN" "${EXAMPLE_INPUTS[@]}"; then return 0; fi
   if [[ "$cmd" != frames ]]; then require_linux_ui_headers || return 1; fi
   # Blood 0.0.23+ `build` syncs authored edits without rewriting sources and keeps
   # incremental build/object caches warm (`--frozen` skips writing receipts and misses
@@ -242,7 +246,7 @@ build_if_needed() {
   fi
   reject_dir_bin "$EXAMPLE_BIN" || return 1
   example_inputs
-  if ! is_exec_file "$EXAMPLE_BIN" || inputs_changed "$EXAMPLE_BIN" "${EXAMPLE_INPUTS[@]}"; then
+  if ! is_blood_binary "$EXAMPLE_BIN" || inputs_changed "$EXAMPLE_BIN" "${EXAMPLE_INPUTS[@]}"; then
     if [[ "${BLOODSHOT_PREBUILT_ONLY:-}" == 1 && ( "$cmd" == _project-render || "$cmd" == track ) ]]; then
       echo "bloodshot: $EXAMPLE_NAME is missing or stale; run ./scripts/bloodshot warmup" >&2
       return 1
@@ -262,7 +266,7 @@ build_tool() {
   done
   TOOL_BIN="$bin"
   reject_dir_bin "$bin" || return 1
-  if is_exec_file "$bin" && [[ ! "$ROOT/tools" -nt "$bin" ]] && ! inputs_changed "$bin" "${inputs[@]}"; then
+  if is_blood_binary "$bin" && [[ ! "$ROOT/tools" -nt "$bin" ]] && ! inputs_changed "$bin" "${inputs[@]}"; then
     return 0
   fi
   require_pkg
@@ -270,7 +274,7 @@ build_tool() {
     cd "$ROOT"
     lock_compiler
     reject_dir_bin "$bin" || exit 1
-    if is_exec_file "$bin" && [[ ! "$ROOT/tools" -nt "$bin" ]] && ! inputs_changed "$bin" "${inputs[@]}"; then
+    if is_blood_binary "$bin" && [[ ! "$ROOT/tools" -nt "$bin" ]] && ! inputs_changed "$bin" "${inputs[@]}"; then
       exit 0
     fi
     stage="$(mktemp -d "$ROOT/target/.compile.XXXXXX")"
