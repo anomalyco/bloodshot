@@ -22,14 +22,63 @@ vec2 normalVar(float nlen,float strength,float aa,float kept) {
     }
     return nlen>.05 && nlen<.999 ? vec2((1.-nlen)/nlen*sq(min(strength,1.5)),1.) : vec2(0);
 }
+void applyStrand(inout Surface s,Vertex a,Vertex b,Vertex c,mat3 tr,vec3 ab,vec3 ac,
+                 vec2 u,vec2 v,vec3 gRaw,vec3 nRaw,vec2 bary,vec3 view) {
+    Vertex x=a,y=b;
+    if (b.b.w==c.b.w) x=c;
+    else if (a.b.w==c.b.w) y=c;
+    vec3 edge=tr*(x.a.xyz-y.a.xyz);
+    float turn=length(normalOf(x)-normalOf(y));
+    float radius=length(edge)/max(.125,turn),h=0.;
+    bool entry=dot(gRaw,view)>=0.;
+    vec3 axis=s.axes[1];
+    if (a.b.w==b.b.w && b.b.w==c.b.w) {
+        axis=s.geometric*(entry==(a.b.w>.5) ? 1. : -1.);
+    } else if (turn>0. && x.b.w==y.b.w && (a.b.z==b.b.z || b.b.z==c.b.z || a.b.z==c.b.z)) {
+        vec3 na=normalOf(a),nb=normalOf(b),nc=normalOf(c);
+        vec3 rn=(na==nb && na==nc) ? na : na*(1.-bary.x-bary.y)+nb*bary.x+nc*bary.y;
+        float rlen=length(rn);
+        vec3 radial=nRaw*(entry ? rlen : -rlen);
+        h=fiberImpact(axis,view,radial,edge,turn);
+    } else {
+        radius=ribbonRadius;
+        vec3 vv=ac*u.x-ab*v.x;
+        vv-=s.axes[2]*dot(vv,s.axes[2]);
+        if (dot(vv,vv)>1.e-24) {
+            axis=unit(vv)*copySign1(dot(axis,vv));
+            vec3 t=cross(axis,s.axes[2]);
+            s.axes[0]=t*copySign1(dot(t,s.axes[0]));
+        }
+    }
+    s.front=entry; s.axes[1]=axis;
+    s.strand=vec2(clamp(h,-1.,1.),entry ? radius : -radius);
+    s.base=saturate(s.base);
+    s.rough=saturate(s.rough);
+    s.metal=0.;
+}
+// Mirrors surface.c:pt_fiber_exit; skips only the current cylinder's exit wall.
+float fiberExit(Surface s,uint id,Ray r,float end,uint mask) {
+    float radius=s.strand.y;
+    if (radius==0. || abs(radius)==ribbonRadius || dot(r.d,s.geometric)>=0.) return 0.;
+    float reach=3.*abs(radius)/max(.01,length(cross(r.d,s.axes[1])));
+    Hit h=traceRay(r,mask,0.,min(reach,end),0u,false);
+    if (h.id!=id) return 0.;
+    uvec3 ix=corners(h.id,h.tri);
+    Object m=objects[h.id];
+    mat3 tr=mat3(m.x.xyz,m.y.xyz,m.z.xyz);
+    vec3 tg=unit(cross(tr*(vertices[ix.y].a.xyz-vertices[ix.x].a.xyz),
+                       tr*(vertices[ix.z].a.xyz-vertices[ix.x].a.xyz)));
+    if ((dot(tg,r.d)<0.)==(radius>0.)) return 0.;
+    return min(end,h.t+max(1./524288.,h.t/262144.));
+}
 Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) {
     Object m=objects[h.id];
     uvec3 ix=corners(h.id,h.tri);
     Vertex a=vertices[ix.x],b=vertices[ix.y],c=vertices[ix.z];
     mat3 tr=mat3(m.x.xyz,m.y.xyz,m.z.xyz);
     vec3 ab=tr*(b.a.xyz-a.a.xyz),ac=tr*(c.a.xyz-a.a.xyz);
-    vec3 g=unit(cross(ab,ac));
-    vec3 n=normalAt(m,a,b,c,h.uv,g);
+    vec3 g=unit(cross(ab,ac)),gRaw=g;
+    vec3 n=normalAt(m,a,b,c,h.uv,g),nRaw=n;
     bool front=dot(n,r.d)<=0.;
     if (!front) n=-n;
     if (dot(g,r.d)>0.) g=-g;
@@ -41,7 +90,7 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) 
     vec3 werr=abs(tr[0])*span.x+abs(tr[1])*span.y+abs(tr[2])*span.z;
     float err=dot(abs(g),werr)/524288.;
     vec2 stHit=st+h.uv.x*u+h.uv.y*v;
-    Surface s=Surface(f,f,m.offset.xyz+tr*lp,g,m.base.xyz,m.emit.xyz,m.base.w,m.optic.y,0.,m.emit.w,0.,1.,width,err,front,n,vec2(1,0));
+    Surface s=Surface(f,f,m.offset.xyz+tr*lp,g,m.base.xyz,m.emit.xyz,m.base.w,m.optic.y,0.,m.emit.w,0.,1.,width,err,front,n,vec2(1,0),vec2(0));
     vec2 paint=vec2(0);
     bool painted=hasPaint && (m.mask&0x40000000u)!=0u;
     Domain dom=Domain(vec3(0),vec3(0),vec3(0),vec3(0),vec3(0));
@@ -83,7 +132,7 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) 
         }
         bool useTri=hasTriplanar && triScale>0.;
         vec2 coatUv=uv;
-        if (hasPom && allowPom && !useTri && inst && m.aux_maps.z>0. && m.aux_maps.w>0. &&
+        if (hasPom && allowPom && !useTri && inst && m.aux_maps.z>0. && m.aux_maps.w>0. && (!hasFiber || m.cone.w!=6.) &&
             (m.maps.x!=0. || m.maps.y!=0. || m.maps.z!=0. || m.pbr.x!=0. || m.pbr.y!=0. ||
              m.pbr.z!=0. || m.y.w!=0. || m.scatter.w!=0. || m.aux_maps.x!=0. || m.aux_maps.y!=0.)) {
             uv=pomUv(m.aux_maps.z,m.aux_maps.w,uv,dx,dy,ab,ac,u,v,m.maps.w,f,-r.d);
@@ -156,6 +205,10 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) 
     if (paint!=vec2(0)) {
         s.rough=saturate(s.rough+paint.x);
         s.metal=saturate(s.metal+paint.y);
+    }
+    if (hasFiber && m.finish.w==0. && m.cone.w==6.) {
+        applyStrand(s,a,b,c,tr,ab,ac,u,v,gRaw,nRaw,h.uv,-r.d);
+        return s;
     }
     float baseCoatRough=s.coatRough;
     if (hasMaps && hasVar)

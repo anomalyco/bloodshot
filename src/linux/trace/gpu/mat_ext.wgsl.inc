@@ -651,3 +651,26 @@ fn meScatterTrans(l:Closure,a:f32,b:f32,z:f32,pf:f32,xy:vec2f,axes:mat3x3f)->vec
     }
     return axes*vec3f(xy,-sqrt(1.-b));
 }
+// Angle-dependent sheer-weave porosity T_delta (mirrors cloth_microcyl.h / pt_sheer_hit_tau).
+fn meSheer(id:u32)->u32 {
+    if(hasSpheres && isSphereHit(id)) {return 0u;}
+    let rec=meRecOf(id);
+    if(rec==0u) {return 0u;}
+    return meU(rec,56u)&0xffffu;
+}
+fn meSheerHit(h:Hit,sheer:u32,dir:vec3f,time:f32)->vec4f {
+    let fh=face(h,time);
+    let f=faceAxes(fh,select(-fh.normal,fh.normal,dot(fh.normal,dir)<0.));
+    let cw=f32(sheer&255u)*(1./255.);let cf=f32((sheer>>8u)&255u)*(1./255.);
+    let dt=dot(dir,f[0]);let db=dot(dir,f[1]);let dn=dot(dir,f[2]);
+    let tw=select(1.,max(0.,1.-cw/sqrt(max(1.e-12,dn*dn+db*db))),cw>0.);
+    let tf=select(1.,max(0.,1.-cf/sqrt(max(1.e-12,dn*dn+dt*dt))),cf>0.);
+    let lp=fh.p+h.uv.x*(position(fh.b,fh.delta,time)-fh.p)+h.uv.y*(position(fh.c,fh.delta,time)-fh.p);
+    let sg=select(-fh.g,fh.g,dot(fh.g,dir)<0.);
+    return vec4f(offset(fh.pose0.origin+fh.pose0.axis*lp,-sg),tw*tf);
+}
+fn meSheerSkip(h:Hit,dir:vec3f,time:f32,seed:u32)->vec4f {
+    let sh=meSheer(h.id);if(sh==0u) {return vec4f(0.);}
+    let st=meSheerHit(h,sh,dir,time);
+    return select(vec4f(0.),vec4f(st.xyz,1.),st.w>0. && random01(seed)<st.w);
+}

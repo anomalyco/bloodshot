@@ -349,7 +349,13 @@ is specified for `.mp4`, or primaries, transfer, or matrix for `.mov`, so
 untagged clips and range-only `.mov` files do not gain a synthetic `colr` atom),
 HEVC `hvc1` tag, and
 quarter-turn rotation (`0`/`90`/`180`/`270`), and verify the staged output
-before publishing atomically under the output directory lock.
+before publishing atomically under the output directory lock. `trim` also
+preserves container metadata tags (including `creation_time`, `location`, and
+`com.apple.quicktime.*` keys such as `creationdate` and `location.ISO6709`) via
+`-map_metadata 0` and `+use_metadata_tags`, clearing `ftyp`-derived brand tags
+(`major_brand`, `minor_version`, `compatible_brands`) so `.mov`/`.mp4` remuxes
+keep the output container's brands. (`join` reads through FFmpeg's `concat`
+demuxer, which does not propagate per-input container format tags.)
 
 - **Supported inputs:** `.mp4` and `.mov` files with `format.start_time` of `0`,
   one non-attached-picture video stream (`h264`, `hevc`, or `prores`, `start_pts`
@@ -398,6 +404,15 @@ before publishing atomically under the output directory lock.
   before concatenation; on inputs after the first, fully-discarded negative-PTS
   audio preroll (`pts + duration <= 0`, such as AAC priming packets) is dropped
   in the same staged pass (`dropped_audio_preroll_packets` in `--json`).
+- **Optional AAC overlap handling:** `movie join head.mp4 tail.mp4
+  --drop-overlapping-aac --out cut.mp4` permits dropping one incoming AAC
+  packet per overlapping seam if it straddles time zero and the next packet
+  passes the usual seam checks. This discards audible samples and can leave
+  an audible gap. Clean seams keep all audible packets. Non-monotonic starts,
+  residual overlaps and gaps over 50 ms still fail. The receipt reports the
+  affected inputs and planned gaps (`dropped_audio_overlap_packets` and
+  `audio_overlap_drops` with one-based `input` and `gap_s` in JSON). The first
+  retained packet after each drop must match its planned PTS and byte size.
 - **Verification and safe output:** before publishing, the staged file is
   re-probed for canonical `[0: video, 1: audio]` stream order, matching codec,
   tag, size, pixel format, color tags, rotation, `time_base`, `start_pts == 0`,

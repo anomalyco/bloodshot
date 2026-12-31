@@ -36,7 +36,7 @@ inline void eval_ray_miss(device const MapBank &bank, device const Object *objec
         : sky_radiance(cam,r.direction)+env_miss(env,cdf,cam,r.direction,last_pdf);
     float tr=(surfDepth && inside<0) ? air_transmittance_ext(cam,extra,r.origin,r.direction,cam.air.w,airKey) : 1.f;
     if (write_light_groups) lg_add(lg,0u,weight*(flux*tr));
-    if (has_lights) {
+    if (has_lights && has_dir_lights) {
         bool skipC=!studio_mis && has_photons && cam.reuse.z>0 && receiver && caustic;
         float3 lgScale=write_light_groups ? weight*tr : float3(0);
         flux+=use_light_tree(bank) ? distant_disk_tree(bank,objects,r.direction,last_pdf,uint(cam.tuning.w),skipC,lg,lgScale)
@@ -51,8 +51,9 @@ inline float3 eval_mirror_sky(device const MapBank &bank, device const Object *o
                               float3 lgScale, thread LightGroups *lg) {
     float3 envFlux=sky_radiance(cam,toward)+env_miss(env,cdf,cam,toward,0);
     lg_add(lg,0u,lgScale*envFlux);
-    float3 disk=use_light_tree(bank) ? distant_disk_tree(bank,objects,toward,0,0,skipPhotonLamp,lg,lgScale)
-                                     : distant_disk(objects,uint(cam.limits.y),toward,0,0,skipPhotonLamp,lg,lgScale);
+    float3 disk=(has_lights && has_dir_lights)
+        ? (use_light_tree(bank) ? distant_disk_tree(bank,objects,toward,0,0,skipPhotonLamp,lg,lgScale)
+                                : distant_disk(objects,uint(cam.limits.y),toward,0,0,skipPhotonLamp,lg,lgScale)) : float3(0.f);
     return envFlux+disk;
 }
 // First-hit radial normals decorrelate across a subpixel cylinder; carry its

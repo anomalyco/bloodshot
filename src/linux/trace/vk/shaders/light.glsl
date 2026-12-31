@@ -1,7 +1,7 @@
 // Next-event estimation, MIS, environment dome, and emitter evaluation.
 // Included in path.comp (GLSL 460). Parity with light.c, aperture.h, dome.c,
-// and gpu/{light,aperture,reuse}.wgsl.inc (stars, probes, reservoirs, fibers,
-// plumes and optical panes are gated out by the caller).
+// and gpu/{light,aperture,reuse}.wgsl.inc (probes, reservoirs, and plumes are
+// gated out by the caller).
 
 struct LightSample {
     vec3 d;
@@ -12,6 +12,7 @@ struct LightSample {
     uint skip;
     float specularScale;
     uint group;
+    uint star;
 };
 
 struct Portal {
@@ -26,7 +27,7 @@ struct Portal {
 };
 
 LightSample emptyLight() {
-    return LightSample(vec3(0.0), 0.0, vec3(0.0), 0.0, false, 0u, 1.0, 0u);
+    return LightSample(vec3(0.0), 0.0, vec3(0.0), 0.0, false, 0u, 1.0, 0u, none);
 }
 
 // Match math3.h smooth(): avoid GLSL smoothstep UB when edge0 == edge1.
@@ -172,7 +173,7 @@ LightSample skyCellFrom(uint row, vec4 v, float cdfNext, vec3 dir) {
     float b = (float(row) + 0.5) * a;
     float area = (2.0 * tau / float(cam.skySize.x)) * sin(b) * sin(0.5 * a);
     float pdf = cam.envP * (cdfNext - v.w) / area;
-    return LightSample(dir, far, v.xyz * cam.env.y, pdf, false, 0u, 1.0, 0u);
+    return LightSample(dir, far, v.xyz * cam.env.y, pdf, false, 0u, 1.0, 0u, none);
 }
 
 // Evaluate HDRI dome radiance without MIS. Branch explicitly at the poles so
@@ -326,6 +327,7 @@ vec3 emittedObject(Object m, vec3 p, vec3 dir) {
         }
         return m.emit.xyz * k;
     }
+    if (hasStellar && m.finish.w == 4.0) return starContinuum(m, unit(p - m.offset.xyz), dir);
     return m.emit.xyz;
 }
 
@@ -333,7 +335,7 @@ vec3 emitted(uint id, vec3 p, vec3 dir) {
     return emittedObject(objects[id], p, dir);
 }
 
-LightSample proposeLight(vec3 p, vec3 ltP, vec3 ltN, float a, float b, float u) {
+LightSample proposeLight(vec3 p, vec3 ltP, vec3 ltN, float a, float b, float u, bool last) {
     if (u < cam.envP || cam.envP == 1.0) {
         // Row-then-column binary search on the flat CDF (matches dome.c and
         // keeps the column probes within one contiguous row without division).
@@ -404,15 +406,28 @@ LightSample proposeLight(vec3 p, vec3 ltP, vec3 ltN, float a, float b, float u) 
             dist = sqrt(d2);
             d = to / dist;
         }
-        return LightSample(d, dist, pointFlux(m, -d, d2) * gain, pick, true, uint(m.cone.w), m.lamp.w, grp);
+        return LightSample(d, dist, pointFlux(m, -d, d2) * gain, pick, true, uint(m.cone.w), m.lamp.w, grp, none);
     }
     if (m.finish.w == 6.0) {
         float c = m.cone.x;
-        if (c >= 1.0) return LightSample(-m.z.xyz, far, m.emit.xyz, pick, true, 0u, 1.0, grp);
+        if (c >= 1.0) return LightSample(-m.z.xyz, far, m.emit.xyz, pick, true, 0u, 1.0, grp, none);
         float z = 1.0 - a * (1.0 - c);
         vec3 d = basis(-m.z.xyz) * vec3(disk(b, max(0.0, 1.0 - z * z)), z);
         float pdf = 1.0 / (tau * (1.0 - c));
-        return LightSample(d, far, m.emit.xyz * (2.0 / (1.0 + c)) * pdf, pick * pdf, false, 0u, 1.0, grp);
+        return LightSample(d, far, m.emit.xyz * (2.0 / (1.0 + c)) * pdf, pick * pdf, false, 0u, 1.0, grp, none);
+    }
+    if (hasStellar && m.finish.w == 4.0) {
+        vec3 to = m.offset.xyz - p;
+        float height = capHeight(m, to);
+        if (last) height = min(m.lamp.w, height);
+        float k = a * height;
+        vec2 ring = disk(b, max(0.0, k * (2.0 - k)));
+        vec3 d = basis(unit(to)) * vec3(ring, 1.0 - k);
+        float along = dot(to, d);
+        vec3 lateral = to - along * d;
+        float dist = along - sqrt(max(0.0, sq(m.x.x) - dot(lateral, lateral)));
+        vec3 power = starContinuum(m, unit(p + d * dist - m.offset.xyz), -d);
+        return LightSample(d, dist, power, pick / max(1.e-20, tau * height), false, 0u, 1.0, grp, chosen.id);
     }
     vec4 pt = portalDraw(m, p, a, b);
     vec3 q = pt.xyz;
@@ -423,7 +438,7 @@ LightSample proposeLight(vec3 p, vec3 ltP, vec3 ltN, float a, float b, float u) 
     float pdf = uniformPanelPdf(m, pick, d, dist) * pt.w;
     if (pdf <= 0.0) return emptyLight();
     vec3 power = emittedObject(m, q, -d);
-    return LightSample(d, dist, power, pdf, lampHiddenField(m), lampIgnore(m), lampSpecScale(m), grp);
+    return LightSample(d, dist, power, pdf, lampHiddenField(m), lampIgnore(m), lampSpecScale(m), grp, none);
 }
 
 struct Split { vec3 total, diff; uint group; };
@@ -434,15 +449,17 @@ Split direct(Surface s, Closure l, Net n, uint key, bool last) {
     vec3 u = vec3(draw(n, key + 5u), draw(n, key + 6u), draw(n, key + 7u));
     // Keep one query point across translucent-sheet flips so NEE and BSDF-hit
     // MIS evaluate the exact same selection PMF.
-    vec3 ltP = surfOffset(s, s.geometric);
+    bool isFiber = hasFiber && l.fiber;
+    vec3 ltP = isFiber ? s.point : surfOffset(s, s.geometric);
     vec3 ltN = (cam.lightTree != 0u || smallLightActive()) ? lightPickNormal(s, l) : vec3(0.0);
     vec3 p = ltP;
-    LightSample light = proposeLight(p, ltP, ltN, u.x, u.y, u.z);
+    LightSample light = proposeLight(p, ltP, ltN, u.x, u.y, u.z, last);
     if (l.through > 0.0 && dot(light.d, s.axes[2]) < 0.0) {
         p = surfOffset(s, -s.geometric);
-        light = proposeLight(p, ltP, ltN, u.x, u.y, u.z);
+        light = proposeLight(p, ltP, ltN, u.x, u.y, u.z, last);
     }
     if (!(light.pdf > 0.0) || peak(light.power) <= 0.0) return zero;
+    if (isFiber) p = fiberOrigin(s, light.d);
     Response e = evaluate(l, light.d, s.axes);
     e.spec *= light.specularScale;
     vec3 brdf = e.matte + e.spec;
@@ -452,10 +469,15 @@ Split direct(Surface s, Closure l, Net n, uint key, bool last) {
     vec3 flux = light.power * (scale * brdf);
     if (peak(flux) <= 0.0) return zero;
     vec3 diff = light.power * (scale * e.matte);
-    vec4 vis = visibilitySkipped(Ray(p, light.d), light.dist, light.skip);
+    Ray sr = Ray(p, light.d);
+    float start = isFiber ? fiberExit(s, l.id, sr, light.dist, 2u) : 0.0;
+    float starT = light.dist;
+    vec4 vis = visibilityFrom(sr, start, light.dist, light.skip, light.star, starT);
     if (peak(vis.xyz) <= 0.0) return zero;
+    uint seed = hash32(n.seed + n.index * 53u + key + 5u);
+    if (hasStellar && light.star != none) vis.xyz *= coronalT(objects[light.star], sr, starT, seed + 4u);
     // A BSDF continuation ray stops on an ignored shadow_group occluder, so NEE owns the full weight.
-    if (vis.w > 0.0 && w > 1.e-12 && w < 1.0) { flux /= w; diff /= w; }
-    if (hasAir) vis.xyz *= airAttenuation(p, light.d, light.dist, hash32(n.seed + n.index * 53u + key + 5u));
+    if (vis.w > 0.0 && peak(vis.xyz) > 0.0 && w > 1.e-12 && w < 1.0) { flux /= w; diff /= w; }
+    if (hasAir && peak(vis.xyz) > 0.0) vis.xyz *= airAttenuation(p, light.d, light.dist, seed);
     return Split(vis.xyz * flux, vis.xyz * diff, light.group);
 }

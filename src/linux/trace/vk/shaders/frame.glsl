@@ -28,6 +28,8 @@ layout(constant_id=25) const bool hasMedia=false;
 layout(constant_id=26) const bool hasRock=false;
 layout(constant_id=27) const bool hasFogAirExt=false;
 layout(constant_id=28) const bool hasGroups=false;
+layout(constant_id=29) const bool hasStellar=false;
+layout(constant_id=30) const bool hasFiber=false;
 
 struct Object {
     vec4 x,y,z,offset,base,emit,medium,finish,optic,detail,maps,pbr,coat,film;
@@ -81,7 +83,8 @@ uint lightGroup(Object m) {
 void lgAdd(uint group,vec3 power) {
     if (hasGroups) sampleGroups[group&7u]+=power;
 }
-const float pi=3.141592653589793,tau=2.*pi,far=1.e30;
+const float pi=3.141592653589793,tau=2.*pi,far=1.e30,ribbonRadius=1.e-30;
+float copySign1(float x) { return (floatBitsToUint(x)&0x80000000u)!=0u ? -1. : 1.; }
 struct Ray { vec3 o,d; };
 struct Hit { float t; vec2 uv; uint id,tri; };
 struct Net { uint seed,index; };
@@ -91,7 +94,7 @@ struct Surface {
     float rough,coatRough,coatWiden,metal,water,ao,footprint,err;
     bool front;
     vec3 level;
-    vec2 tissue;
+    vec2 tissue,strand;
 };
 float peak(vec3 v) { return max(v.x,max(v.y,v.z)); }
 float sq(float x) { return x*x; }
@@ -168,8 +171,14 @@ vec3 pinhole(Lens l,vec2 p) {
     vec2 uv=(p*2.-vec2(cam.size))*vec2(1,-1)*l.slope/float(cam.size.y);
     return l.axes*vec3(uv,1);
 }
+float pixelFilter(float u,float width) {
+    float x=(2.*u-1.)*.9901,y=-log(1.-x*x)/.147,a=2./(pi*.147)-.0735*y;
+    return .5+width*sqrt(2.*y/(sqrt(a*a+y)+a))*copySign1(x);
+}
 Ray primary(Lens l,vec2 p,Net n) {
-    vec3 d=pinhole(l,p+vec2(draw(n,0u),draw(n,1u)));
+    vec2 j=vec2(draw(n,0u),draw(n,1u));
+    if (hasStellar && cam.orbit!=none) j=vec2(pixelFilter(j.x,.4165),pixelFilter(j.y,.4165));
+    vec3 d=pinhole(l,p+j);
     if (l.aperture<=0.) return Ray(l.eye,unit(d));
     float a=draw(n,2u),b=draw(n,3u),blades=cam.bank.z;
     vec2 q=disk(a,b);

@@ -2,9 +2,9 @@
 ///
 /// Reuses `PictureQaScanner`'s exact analysis grid, relative-luminance and saturated-red
 /// hysteresis (`step_luma_hyst`, `step_red_hyst`), and 1-second sliding window. Offending cells
-/// are damped in linear light toward the previous emitted frame using a dilate-then-blur (3-pass
-/// separable box blur) mask so every offending cell keeps at least its required attenuation while
-/// edges feather smoothly to zero. All items are `priv` in `namespace bloodshot`.
+/// are damped in linear light toward the previous emitted frame using a separable Euclidean
+/// parabolic (triweight) upper-envelope mask so every offending cell keeps at least its required
+/// attenuation while edges feather smoothly to zero without square corners. All items are `priv`.
 namespace bloodshot
 
 priv const FLASH_LIMIT_LUMA_MARGIN: f32 = 0.02f32
@@ -13,6 +13,7 @@ priv const FLASH_LIMIT_RED_DELTA_MARGIN: f32 = 4.0f32
 priv const FLASH_LIMIT_MASK_EPS: f32 = 1.0e-6f32
 priv const FLASH_LIMIT_BISECT_STEPS: u64 = 12u64
 priv const FLASH_LIMIT_REFINE_PASSES: u64 = 4u64
+priv const FLASH_LIMIT_MAX_FEATHER_PASSES: u64 = 32u64
 
 /// Peak per-cell general-luminance and saturated-red flash rates (flashes/s).
 @derive(Copy, Eq)
@@ -262,32 +263,42 @@ priv fn FlashLimitPixels.blend_toward(
     }
 }
 
-/// O(n) 1D sliding-window maximum via a monotonic decreasing index deque.
-priv fn dilate_max_line(line: [f32], radius: u64, mut dq: Vec<u64>, mut out: Vec<f32>) {
+/// O(n) 1D parabolic upper envelope: `max_p max(0, line[p] - (q - p)^2 / r2)`.
+priv fn parabolic_upper_line(
+    line: [f32], r2: f64, mut v: Vec<u64>, mut z: Vec<f64>, mut out: Vec<f32>,
+) {
     let n = line.len()
-    let head: u64 = 0u64
-    let tail: u64 = 0u64
-    let next_in: u64 = 0u64
-    for i in 0..n {
-        let hi = if n - 1u64 - i > radius { i + radius } else { n - 1u64 }
-        while next_in <= hi {
-            let v = line[next_in]
-            while tail > head && line[dq[tail - 1u64]] <= v {
-                tail -= 1u64
-            }
-            dq[tail] = next_in
-            tail += 1u64
-            next_in += 1u64
+    if n == 0u64 { return }
+    let inf = 1.0e300
+    let k: u64 = 0u64
+    v[0] = 0u64; z[0] = -inf; z[1] = inf
+    for q in 1..n {
+        let qf = q.to_f64()
+        let fq = line[q].to_f64()
+        let s: f64 = 0.0
+        while true {
+            let r = v[k]
+            let rf = r.to_f64()
+            s = 0.5 * (qf + rf) + (line[r].to_f64() - fq) * r2 / (2.0 * (qf - rf))
+            if s <= z[k] && k > 0u64 { k -= 1u64 } else { break }
         }
-        let lo = if i > radius { i - radius } else { 0u64 }
-        while head < tail && dq[head] < lo {
-            head += 1u64
-        }
-        out[i] = line[dq[head]]
+        if s <= z[0] { v[0] = q }
+        else { k += 1u64; v[k] = q; z[k] = s; z[k + 1u64] = inf }
+    }
+    let idx: u64 = 0u64
+    let inv_r2 = 1.0 / r2
+    for q in 0..n {
+        let qf = q.to_f64()
+        while z[idx + 1u64] < qf { idx += 1u64 }
+        let r = v[idx]
+        let d = qf - r.to_f64()
+        let val = line[r].to_f64() - d * d * inv_r2
+        out[q] = if val > 0.0 { val.to_f32() } else { 0.0f32 }
     }
 }
 
-/// O(w * h) separable L-infinity max-filter (dilation) over an `f32` plane.
+/// O(w * h) exact separable Euclidean parabolic upper envelope of radius `radius`:
+/// `max_{u,v} max(0, src[u,v] - ((x-u)^2 + (y-v)^2) / radius^2)`.
 priv fn dilate_max_plane(src: [f32], w: u64, h: u64, radius: u64) -> Vec<f32> {
     let n = w * h
     if n == 0u64 || radius == 0u64 {
@@ -295,12 +306,15 @@ priv fn dilate_max_plane(src: [f32], w: u64, h: u64, radius: u64) -> Vec<f32> {
         for i in 0..n { copy.push(src[i]) }
         return copy
     }
+    let rf = radius.to_f64()
+    let r2 = rf * rf
     let tmp: Vec<f32> = Vec.filled(n, 0.0f32)
     let out: Vec<f32> = Vec.filled(n, 0.0f32)
-    let dq: Vec<u64> = Vec.filled(std.num.max(w, h), 0u64)
+    let max_dim = std.num.max(w, h)
+    let v: Vec<u64> = Vec.filled(max_dim, 0u64)
+    let z: Vec<f64> = Vec.filled(max_dim + 1u64, 0.0)
     let row_out: Vec<f32> = Vec.filled(w, 0.0f32)
-    // Reuse the previous dilated row/column when adjacent lines are bit-identical
-    // (rasterized cell masks repeat ~20-30x per cell), and skip all-zero lines.
+    // Reuse adjacent bit-identical rows/columns (cell masks repeat ~20-30x) and skip zero lines.
     let row_nz = false
     for y in 0..h {
         let base = y * w
@@ -316,13 +330,9 @@ priv fn dilate_max_plane(src: [f32], w: u64, h: u64, radius: u64) -> Vec<f32> {
             for x in 0..w {
                 if src[base + x].to_bits() != 0u32 { row_nz = true; break }
             }
-            if row_nz {
-                dilate_max_line(src[base..(base + w)], radius, mut dq, mut row_out)
-            }
+            if row_nz { parabolic_upper_line(src[base..(base + w)], r2, mut v, mut z, mut row_out) }
         }
-        if row_nz {
-            for x in 0..w { tmp[base + x] = row_out[x] }
-        }
+        if row_nz { for x in 0..w { tmp[base + x] = row_out[x] } }
     }
     let col_in: Vec<f32> = Vec.filled(h, 0.0f32)
     let col_out: Vec<f32> = Vec.filled(h, 0.0f32)
@@ -331,28 +341,23 @@ priv fn dilate_max_plane(src: [f32], w: u64, h: u64, radius: u64) -> Vec<f32> {
         let same = x > 0u64
         let any_nz = false
         for y in 0..h {
-            let v = tmp[y * w + x]
-            let vb = v.to_bits()
+            let val = tmp[y * w + x]
+            let vb = val.to_bits()
             if vb != 0u32 { any_nz = true }
             if same && vb != col_in[y].to_bits() { same = false }
-            col_in[y] = v
+            col_in[y] = val
         }
         if !same {
             col_nz = any_nz
-            if col_nz {
-                dilate_max_line(col_in.view_of(), radius, mut dq, mut col_out)
-            }
+            if col_nz { parabolic_upper_line(col_in.view_of(), r2, mut v, mut z, mut col_out) }
         }
-        if col_nz {
-            for y in 0..h { out[y * w + x] = col_out[y] }
-        }
+        if col_nz { for y in 0..h { out[y * w + x] = col_out[y] } }
     }
     out
 }
 
-/// Feathers `raw` outward by at most `feather_px` pixels while guaranteeing `out[p] >= raw[p]`
-/// everywhere (so small offending cells never lose required attenuation) and exact `0.0` outside
-/// the feather halo.
+/// Feathers `raw` outward with an exact Euclidean triweight envelope of radius `feather_px`,
+/// guaranteeing `out[p] >= raw[p]` everywhere, C1/C2-smooth falloff, and exact `0.0` outside.
 priv fn feather_attenuation_mask(raw: [f32], w: u64, h: u64, feather_px: u32) -> Vec<f32> {
     let n = w * h
     if n == 0u64 || raw.len() != n { return [] }
@@ -361,24 +366,25 @@ priv fn feather_attenuation_mask(raw: [f32], w: u64, h: u64, feather_px: u32) ->
         for i in 0..n { copy.push(raw[i]) }
         return copy
     }
-    let out = if feather_px == 1u32 {
-        qa_box_blur_f32(raw, w, h, 1u64)
-    } else {
-        let half = feather_px.to_u64() / 2u64
-        let r1 = (half + 2u64) / 3u64
-        let r2 = (half - r1 + 1u64) / 2u64
-        let r3 = half - r1 - r2
-        let dilated = dilate_max_plane(raw, w, h, half)
-        let b1 = if r1 > 0u64 { qa_box_blur_f32(dilated.view_of(), w, h, r1) } else { dilated }
-        let b2 = if r2 > 0u64 { qa_box_blur_f32(b1.view_of(), w, h, r2) } else { b1 }
-        if r3 > 0u64 { qa_box_blur_f32(b2.view_of(), w, h, r3) } else { b2 }
-    }
+    let root: Vec<f32> = Vec.filled(n, 0.0f32)
+    let last_bits: u32 = 0u32
+    let last_root: f32 = 0.0f32
     for i in 0..n {
-        let v = out[i]
-        let floor_v = raw[i]
-        if v < floor_v { out[i] = floor_v }
-        else if v < FLASH_LIMIT_MASK_EPS { out[i] = 0.0f32 }
-        else if v > 1.0f32 { out[i] = 1.0f32 }
+        let rv = raw[i]
+        if rv <= 0.0f32 { continue }
+        let bits = rv.to_bits()
+        if bits != last_bits {
+            last_bits = bits
+            last_root = if rv >= 1.0f32 { 1.0f32 } else { std.f64.cbrt(rv.to_f64()).to_f32() }
+        }
+        root[i] = last_root
+    }
+    let out = dilate_max_plane(root.view_of(), w, h, feather_px.to_u64())
+    for i in 0..n {
+        let hv = out[i]
+        let v = hv * hv * hv
+        let pruned = if v < FLASH_LIMIT_MASK_EPS { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+        out[i] = std.f32.max(pruned, raw[i])
     }
     out
 }
@@ -535,21 +541,6 @@ priv fn flash_rasterize_cells(sc: PictureQaScanner, cell_m: [f32]) -> Vec<f32> {
     raw
 }
 
-priv fn flash_force_cells(sc: PictureQaScanner, forced: [bool], mut mask: Vec<f32>) {
-    let wu = sc.width.to_u64()
-    for gy in 0..sc.gh {
-        let row = gy * sc.gw
-        for gx in 0..sc.gw {
-            if !forced[row + gx] { continue }
-            let (x0, y0, x1, y1) = flash_cell_rect(sc, gx, gy)
-            for py in y0..y1 {
-                let p_row = py * wu
-                for px in x0..x1 { mask[p_row + px] = 1.0f32 }
-            }
-        }
-    }
-}
-
 priv fn FlashLimiter.scan_pixels_means(
     sc: PictureQaScanner, px: FlashLimitPixels, pixel_count: u64, mut means: Vec<f32>,
 ) -> f32 {
@@ -641,33 +632,39 @@ priv fn step_flash_limiter(
         return FlashLimitStep { pixels: move curr, modified_pixels: 0u64 }
     }
 
+    let eff_feather = flash_effective_feather_px(lim, 1u64).to_u32()
     let forced: Vec<bool> = Vec.filled(cells, false)
-    let mask: Vec<f32> = []
     let best = FlashLimitStep { pixels: .Rgba8 { data: [] }, modified_pixels: 0u64 }
     let best_means: Vec<f32> = Vec.filled(cells * 3u64, 0.0f32)
     let best_max_luma: f32 = 0.0f32
-    for pass in 0..=FLASH_LIMIT_REFINE_PASSES {
-        if pass < FLASH_LIMIT_REFINE_PASSES {
-            let raw = flash_rasterize_cells(lim.after_sc, cell_m.view_of())
-            mask = feather_attenuation_mask(raw.view_of(), wu, hu, lim.feather_px)
-        } else {
-            flash_force_cells(lim.after_sc, forced.view_of(), mut mask)
+    let dirty = false
+    for pass in 0..FLASH_LIMIT_MAX_FEATHER_PASSES {
+        if pass >= FLASH_LIMIT_REFINE_PASSES {
+            for c in 0..cells { if forced[c] { cell_m[c] = 1.0f32 } }
         }
+        let raw = flash_rasterize_cells(lim.after_sc, cell_m.view_of())
+        let mask = feather_attenuation_mask(raw.view_of(), wu, hu, eff_feather)
         best = FlashLimitPixels.blend_toward(curr, prev, mask.view_of(), lim.after_sc.lut.view_of(), lim.srgb_tbl)
         best_max_luma = FlashLimiter.scan_pixels_means(lim.after_sc, best.pixels, pixel_count, mut best_means)
-        let still_viol = false
+        dirty = false
         for c in 0..cells {
             let base = flash_evicted_state(lim.after_sc, c)
             let o = c * 3u64
             let mean = FlashCellRgb { r: best_means[o], g: best_means[o + 1u64], b: best_means[o + 2u64] }
             if FlashLimiter.would_violate(base, mean, exact_th) {
-                still_viol = true
+                dirty = true
                 forced[c] = true
                 let bumped = std.f32.min(1.0f32, std.f32.max(cell_m[c] + 0.35f32, 0.85f32))
                 cell_m[c] = if pass + 1u64 >= FLASH_LIMIT_REFINE_PASSES { 1.0f32 } else { bumped }
             }
         }
-        if !still_viol { break }
+        if !dirty { break }
+    }
+    if dirty {
+        // Last-resort fallback for cascades past the pass cap: hold prev full-frame (no seam, 0 violations).
+        let mask: Vec<f32> = Vec.filled(pixel_count, 1.0f32)
+        best = FlashLimitPixels.blend_toward(curr, prev, mask.view_of(), lim.after_sc.lut.view_of(), lim.srgb_tbl)
+        best_max_luma = FlashLimiter.scan_pixels_means(lim.after_sc, best.pixels, pixel_count, mut best_means)
     }
 
     push_qa_cell_means(mut lim.after_sc, best_means.view_of(), best_max_luma)

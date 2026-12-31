@@ -1,0 +1,133 @@
+/// Engine-aware project preflight and macOS native video container checks.
+namespace bloodshot
+
+/// Builds an actionable error when a visible video clip uses a container that
+/// macOS AVFoundation cannot open on the native Metal or linear engine.
+priv fn native_container_error(item: ProjMediaMetadata, engine: str) -> ProjError {
+    let fmt = if item.format_name.len() > 0 {
+        item.format_name.clone()
+    } else {
+        proj_ascii_lower(proj_sv_suffix(item.path))
+    }
+    let vcodec = pjson_get_str(item.json, "video_codec") ?? ""
+    let hint = if vcodec == "ffv1" {
+        "conform to ProRes MOV with 'bloodshot project conform' or remux/transcode to MOV/MP4"
+    } else if vcodec == "prores" || vcodec == "png" {
+        "remux to MOV (for example: ffmpeg -i <input> -c copy <output.mov>)"
+    } else if vcodec == "hevc" {
+        "remux to MP4 or MOV (for example: ffmpeg -i <input> -c copy -tag:v hvc1 <output.mp4>)"
+    } else if vcodec == "h264" || vcodec == "mjpeg" || vcodec == "mpeg4" {
+        "remux to MP4 or MOV (for example: ffmpeg -i <input> -c copy <output.mp4>)"
+    } else {
+        "remux to MP4/MOV if the codec is supported, or transcode to H.264/HEVC/ProRes MOV/MP4"
+    }
+    proj_problem(
+        "unsupported_container",
+        item.id,
+        "container '${fmt}' is not supported by the macOS ${engine} engine (AVFoundation requires MOV/MP4); ${hint}",
+    )
+}
+
+/// Rejects visible video clips overlapping `[start, end)` (including referenced child comps)
+/// whose container cannot be opened by macOS AVFoundation when running the native engine.
+priv fn check_native_video_containers(clips: [PJson], media: [ProjMediaMetadata],
+    children: [ProjChildComp], start: i64, end: i64, engine: str, target_os: u8,
+    mut seen: Set<str>) fails { ProjError } {
+    if target_os != 1u8 { return }
+    for ci in 0..clips.len() {
+        let clip = clips[ci]
+        let at = pjson_get_i64(clip, "at") ?? 0
+        let clip_end = at + (pjson_get_i64(clip, "duration") ?? 0)
+        if clip_end <= start || at >= end { continue }
+        if !pjson_truthy(pjson_get(clip, "video") ?? PJson.Bool(true)) { continue }
+        if !pjson_truthy(pjson_get(clip, "opacity") ?? PJson.Int(1)) { continue }
+        let src = pjson_get_str(clip, "src") ?? ""
+        let .Some(mi) = proj_media_index(media, src) else { continue }
+        let item = media[mi]
+        if item.is_comp {
+            if seen.insert(item.path.clone()) {
+                if proj_find_child_comp(children, item.path) is .Some(ki) {
+                    let child = children[ki]
+                    let child_clips = pjson_arr_items(pjson_get(child.doc, "clips") ?? PJson.Null)
+                    let child_end = proj_extent(pjson_clone(child.doc))
+                    check_native_video_containers(child_clips.view_of(), child.media.view_of(),
+                        children, 0, child_end, engine, target_os, mut seen)?
+                }
+            }
+            continue
+        }
+        if !media_is_native_video(item) {
+            fail native_container_error(item, engine)
+        }
+    }
+}
+
+/// Runs a timeline preflight matching the selected render engine. Plain-cut timelines
+/// requested with `--engine ffmpeg`, or containing non-native containers (such as MKV/WebM)
+/// under `auto` on macOS, validate the FFmpeg filtergraph and BT.709 transfers instead of
+/// launching AVFoundation.
+priv fn proj_run_preflight(doc: PJson, media: [ProjMediaMetadata], children: [ProjChildComp],
+    pins: Map<str, PJson>, engine_arg: Option<str>) -> PJson
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ProjError } {
+    let extent = proj_extent(doc)
+    proj_require(extent > 0, "clips", "place at least one clip for a render preflight")?
+    let req = if engine_arg is .Some(e) { e.clone() } else { "auto" }
+    let rate = proj_rate_of(pjson_clone(doc))?
+    let shutter = proj_uses_shutter(pjson_clone(doc))
+    let has_glow = pjson_has(doc, "optical_glow")
+    let has_stream = proj_cr_has_stream_plate(media)
+    let clips = pjson_arr_items(pjson_get(doc, "clips") ?? PJson.Null)
+    let compositing = shutter || has_glow || has_stream
+    if !compositing {
+        for ci in 0..clips.len() {
+            if proj_cr_clip_composites(clips[ci], media, rate)? {
+                compositing = true
+                break
+            }
+        }
+    }
+    if req == "ffmpeg" {
+        proj_require(!has_glow, "optical_glow", "optical glow requires --engine linear")?
+        proj_require(!has_stream, "engine", "live stream-plate sources require --engine metal, vulkan or linear")?
+        proj_require(!shutter, "engine", "shutter sampling requires Metal")?
+        proj_require(!compositing, "engine",
+            "use the native engine for picture clocks, images, comps, alpha, generators, partial tails, ramps, freeze, reverse, effects, transforms or blending")?
+    }
+    let target_os = std.os.target_os()
+    let use_ffmpeg = req == "ffmpeg"
+        || (req == "auto" && !compositing && target_os == 1u8
+            && !clips_support_native_video(clips.view_of(), media))
+    let is_linear = req == "linear"
+    if !is_linear {
+        let seen_trc = Set.new<str>()
+        check_bt709_clip_transfers(clips.view_of(), media, children, 0, extent, mut seen_trc)?
+    }
+    if use_ffmpeg {
+        let has_audio = false
+        let sources = Set.new<str>()
+        for ci in 0..clips.len() {
+            let clip = clips[ci]
+            let src = pjson_get_str(clip, "src") ?? ""
+            let .Some(mi) = proj_media_index(media, src) else { continue }
+            if pjson_get_bool(clip, "audio", true) && media[mi].audio { has_audio = true }
+            if pjson_truthy(pjson_get(clip, "video") ?? PJson.Bool(true))
+                && pjson_truthy(pjson_get(clip, "opacity") ?? PJson.Int(1))
+                && media[mi].video {
+                let _ = sources.insert(media[mi].path.clone())
+            }
+        }
+        let tmp = proj_runner_temp_dir("bloodshot-preflight-")?
+        defer { std.sys.Fs.remove_tree(tmp) ?? () }
+        let (_, env_dir) = build_ffmpeg_graph_with_envs(
+            pjson_clone(doc), media, 0, extent, has_audio, true, tmp)?
+        if env_dir is .Some(d) { std.sys.Fs.remove_tree(d) ?? () }
+        let fields: Vec<PJsonEntry> = []
+        pjson_obj_push(mut fields, "engine", PJson.Str("ffmpeg"))
+        pjson_obj_push(mut fields, "video_sources", PJson.Int(sources.len().to_i64()))
+        return PJson.Obj(move fields)
+    }
+    let eng_name = if is_linear { "linear" } else { "metal" }
+    let seen_c = Set.new<str>()
+    check_native_video_containers(clips.view_of(), media, children, 0, extent, eng_name, target_os, mut seen_c)?
+    proj_metal_preflight_pins(doc, media, children, pins, is_linear)?
+}
