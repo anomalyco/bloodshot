@@ -5,7 +5,7 @@ this README and `manifest.tsv` are tracked in Git.
 
 ## Pinning a pack
 
-`scripts/fetch-instruments.sh` refuses to download any entry whose `sha256` or
+`tools/fetch_instruments.blood` refuses to download any entry whose `sha256` or
 `url` is `PENDING`. To pin a pack (such as Virtual Playing Orchestra 3 or
 VSCO 2 Community Edition):
 
@@ -23,10 +23,10 @@ VSCO 2 Community Edition):
 ## Usage
 
 ```sh
-./scripts/fetch-instruments.sh --list
-./scripts/fetch-instruments.sh --check
-./scripts/fetch-instruments.sh vpo3
-./scripts/fetch-instruments.sh --manifest custom.tsv my-pack
+blood run tools/fetch_instruments.blood -- --list
+blood run tools/fetch_instruments.blood -- --check
+blood run tools/fetch_instruments.blood -- vpo3
+blood run tools/fetch_instruments.blood -- --manifest custom.tsv my-pack
 ```
 
 Load an unpacked `.sfz` instrument in Blood host code via
