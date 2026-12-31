@@ -100,10 +100,9 @@
                 float3 out=r.direction;
                 if (transmit) {
                     weight*=(t_slab/tt)*sum;
-                    bool clearShadow=!studio_mis && has_glass && !key_light(cam) &&
-                        (has_transparent_shadows(o) || (has_filter && spatial_filter(cam) &&
-                        winsorize(cam) && !has_dispersion && !has_photons && uint(cam.quality.y)>=4u &&
-                        o.optic.z==0));
+                    bool clearShadow=!studio_mis && has_glass && o.lamp.w>0.f &&
+                        (has_transparent_shadows(o) ||
+                         (!key_light(cam) && clear_shadows(cam) && o.optic.z==0));
                     if (clearShadow && last_pdf>0) last_dist+=hit.distance;
                     else {
                         if (!clearShadow) caustic=caustic || receiver;
@@ -326,9 +325,16 @@
                 }
             }
             }
-            if (dot(out,n)<0) {
+            bool transmitted=dot(out,n)<0;
+            bool shadowPass=false;
+            if (transmitted) {
                 if (split) weight*=select(float3(0),float3(3),uint3(0,1,2)==band);
-                caustic=receiver;
+                // Match visibility_skipped(): NEE already crosses optical shells,
+                // transparent_shadows dielectrics, and (outside solar()) clear_shadows glass.
+                shadowPass=!studio_mis && (o.finish.w==-6 ||
+                    (has_transparent_shadows(o) && o.lamp.w>0.f) ||
+                    (!key_light(cam) && clear_shadows(cam) && o.optic.z==0));
+                if (!shadowPass) caustic=caustic || receiver;
                 spread*=eta;
                 if (surf.entering) medium_push(media,hitId,hitPrio);
                 else medium_remove(media,hitId);
@@ -351,9 +357,13 @@
                 spread=max(spread,trAlpha);
                 if (filterGlossy>0.f) minAlpha=filter_glossy_alpha(minAlpha,trAlpha,filterGlossy);
             }
-            r=ray(ray_origin_err(pos,dot(n,out)<0 ? -surf.geometric : surf.geometric,surf.err),out,0.f,INFINITY);
-            // A transmitted connection remains a proposal in the launch
-            // direction. TIR and sampled reflections are distinct paths.
-            if (!studio_mis || o.finish.w!=-6 || dot(n,out)>=0) { last_pdf=0; last_dist=0; }
+            r=ray(ray_origin_err(pos,transmitted ? -surf.geometric : surf.geometric,surf.err),out,0.f,INFINITY);
+            // A transmitted connection through a shadow-passable dielectric stays
+            // paired with NEE via MIS. TIR and sampled reflections are distinct paths.
+            if (transmitted && last_pdf>0 && (shadowPass || (studio_mis && o.finish.w==-6))) {
+                last_dist+=hit.distance;
+            } else {
+                last_pdf=0; last_dist=0;
+            }
             BS_PATH_CONTINUE;
         }
