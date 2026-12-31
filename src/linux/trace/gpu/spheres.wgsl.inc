@@ -192,10 +192,12 @@ fn sphereSurface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool)->Surf
     let front=dot(outN,view)>=0.;
     let n=select(-outN,outN,front);
     let tint=sphereTint(h.index);
+    if(hasMatExt) {meSurfReset(h.id,m);}
+    let hasExtBits=hasMatExt && meHasBits();
     let anyMap=hasMaps && (m.maps.x>0. || m.maps.y>0. || m.maps.z>0. ||
                            m.pbr.x>0. || m.pbr.y>0. || m.pbr.z>0. ||
                            m.scatter.w>0. || m.aux_maps.x>0. || m.aux_maps.y>0.);
-    if(!hasRot && !anyMap) {
+    if(!hasRot && !anyMap && !hasExtBits) {
         let f=basis(n);
         return Surface(pos,f,f,n,saturate(m.base.xyz*tint),m.emit.xyz*tint,
                        saturate(m.base.w),saturate(m.optic.y),0.,m.emit.w,front,
@@ -247,7 +249,7 @@ fn sphereSurface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool)->Surf
     var emission=m.emit.xyz*tint;
     var ao=1.;
     var tissue=vec2f(1.,0.);
-    if(hasMaps && anyMap) {
+    if(hasMaps && (anyMap || hasExtBits)) {
         var u=0.;
         if(r2>1.e-12) {
             let phi=atan2(-pl.z,pl.x);
@@ -277,6 +279,17 @@ fn sphereSurface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool)->Surf
             vec2f(clamp(sc*dot(dpx,dt)*duScale,-1.e4,1.e4),clamp(-sc*dot(dpx,db)*dvScale,-1.e4,1.e4)),
             vec2f(clamp(sc*dot(dpy,dt)*duScale,-1.e4,1.e4),clamp(-sc*dot(dpy,db)*dvScale,-1.e4,1.e4)),
         );
+        if(hasExtBits) {
+            var nl=pl;
+            if(stretched) {
+                let nCloud=vec3f(dot(ux,outN),dot(uy,outN),dot(uz,outN));
+                nl=select(nCloud,spQuatRot(vec4f(-q.xyz,q.w),nCloud),hasRot);
+            }
+            let dp=pos-m.offset.xyz;
+            let local=vec3f(dot(m.nx.xyz,dp),dot(m.ny.xyz,dp),dot(m.nz.xyz,dp));
+            meSetCoord(uv,local,nl,width*invScale,sc);
+        }
+        if(anyMap) {
         if(m.maps.x>0.) {base*=textureMap(m.maps.x,true,uv);}
         if(m.maps.z>0.) {
             let fm=textureMap(m.maps.z,false,uv);
@@ -326,6 +339,7 @@ fn sphereSurface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool)->Surf
         if(slope<0.) {delta*=min(1.,.8*dot(n,view)/(-slope));}
         if(dot(delta,delta)>0.) {f=spReframe(f,unit(n+delta));}
         if(!(m.scatter.w>0.)) {coatFrame=f;}
+        }
     }
     return Surface(pos,f,coatFrame,n,saturate(base),emission,
                    saturate(rough),saturate(coatRough),0.,saturate(metallic),front,

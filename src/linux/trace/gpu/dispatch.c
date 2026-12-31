@@ -45,6 +45,12 @@ static const char spheres_wgsl[]={
 static const char spheres_stub[]={
 #embed "spheres_stub.wgsl.inc"
 ,0};
+static const char mat_ext_wgsl[]={
+#embed "mat_ext.wgsl.inc"
+,0};
+static const char mat_ext_stub[]={
+#embed "mat_ext_stub.wgsl.inc"
+,0};
 static const char kernels[]={
 #embed "film.wgsl.inc"
 ,

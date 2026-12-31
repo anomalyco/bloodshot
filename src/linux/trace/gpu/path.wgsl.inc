@@ -361,16 +361,18 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
         // Remap the residual interval before the next lottery, as in
         // integrate.c. An unconditioned re-test can kill *all* dark paths.
         var residual=draw(n,key+11u);
-        var clear=select(0.,m.lamp.w,solid);
+        var clear=select(0.,m.lamp.w,solid);var effIor=m.medium.w;
+        if(hasMatExt && solid && m.finish.w==0.) {let gp=meGlassParams(clear,effIor);clear=gp.x;effIor=gp.y;}
         if(hasMedium && solid && s.front && medOfObj(hit.id)!=0u) {
             clear*=medSkinFrost(hit.id,s.point,s.geometric,time);
         }
         let glass=solid && (clear>=1. || (!s.front && inside!=none) || mediumHas(&media,hit.id) || residual<clear);
+        if(hasMatExt && depth<2u && !solid && !(hasFiber && s.strand.y!=0.)) {meWeatherAo(hit.id,&s,time,n,key,depth);}
         var glassBumped=false;
         var smoothCover=false;
         if(hasGlass && guideChain && solid && clear>=1.) {
-            let tr=select(0.,m.lamp.y,m.finish.w==0.);
-            glassBumped=(m.maps.y>0. && m.detail.y>0.) || m.finish.y>0. || m.z.w>0. || tr>.06;
+            let tr=select(0.,meTrRough(m.lamp.y),m.finish.w==0.);
+            glassBumped=(m.maps.y>0. && (m.detail.y>0. || (hasMatExt && meHasBit(7u)))) || m.finish.y>0. || m.z.w>0. || (hasMatExt && meHasMottleBump()) || tr>.06;
             smoothCover=!glassBumped && (m.finish.w==-6. || m.finish.w==0.);
         }
         if(firstSurf || (hasGlass && guideChain && !smoothCover)) {
@@ -383,9 +385,9 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
             var ga=s.base;
             if(!glass) {
                 if(s.ao<1.) {ga*=mix(s.ao,1.,s.metal);}
-                if(hasFuzz && m.finish.w==0. && m.fuzz.w>0.) {
-                    let ef=fuzzLtcLookup(max(1.e-5,saturate(dot(-r.d,s.axes[2]))),clamp(m.surface.x,.01,1.)).z;
-                    ga=mix(ga,saturate(m.fuzz.xyz)*s.ao,saturate(saturate(m.fuzz.w)*ef));
+                if(hasFuzz && m.finish.w==0.) {
+                    let fp=meFuzzParams(m);
+                    if(fp.w>0.) {let ef=fuzzLtcLookup(max(1.e-5,saturate(dot(-r.d,s.axes[2]))),clamp(meFuzzRough(m),.01,1.)).z;ga=mix(ga,fp.xyz*s.ao,saturate(saturate(fp.w)*ef));}
                 }
                 if(hasGlass && !firstSurf && guideChain) {ga*=guideTint;}
             }
@@ -402,12 +404,12 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
         let bounce=reflectionMask(m.closeY.w);
         if(glass) {
             if(m.finish.w==0. && m.media.w>0.) {
-                let eta=1./m.medium.w;
+                let eta=1./effIor;
                 let ci=saturate(abs(dot(r.d,s.axes[2])));
                 let ctRaw=sqrt(saturate(1.-eta*eta*(1.-ci*ci)));
                 var R=vec3f(dielectric(ci,eta,ctRaw));
                 if(m.film.x>0.) {R=reflectance(hit.id,ci);}
-                R*=saturate(m.surface.z);
+                R*=saturate(meSpecWeight(m.surface.z));
                 let ct=max(ctRaw,.1);
                 let T=exp(-m.medium.xyz*(m.media.w/ct));
                 let denom=max(vec3f(1.)-(R*R)*(T*T),vec3f(1.e-6));
@@ -447,7 +449,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 r=Ray(surfOffset(s,select(s.geometric,-s.geometric,transmit)),d);
                 continue;
             }
-            var ior=m.medium.w;
+            var ior=effIor;
             let spectral=m.optic.z>0. && lambda==0.;
             let band=(n.sample+hash32(n.seed+31u)%3u)%3u;
             if(m.optic.z>0.) {
@@ -458,7 +460,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 ior+=m.optic.z*(1./sq(lambda)-1./sq(.5876));
             }
             let eta=mediumEta(&media,hit.id,hitPrio,ior,s.front,lambda);
-            let trRough=select(0.,m.lamp.y,m.finish.w==0.);
+            let trRough=select(0.,meTrRough(m.lamp.y),m.finish.w==0.);
             var d=r.d;
             var transmit=false;
             var tir=false;

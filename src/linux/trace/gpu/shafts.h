@@ -120,8 +120,11 @@ static PtShaftsPipe *pt_shafts_compile(Compute *g, PtShafts *sh, uint64_t skey,
   static const char med_stub[] = {
 #embed "medium_stub.wgsl.inc"
   , 0 };
-  size_t plen = sizeof prefix - 1u, flen = strlen(fa_hdr), hlen = strlen(header), slen = sizeof med_stub - 1u;
-  char *source = malloc(1024u + plen + flen + hlen + base_len + slen + sp_len + sizeof pt_shafts_wgsl);
+  static const char me_stub[] = {
+#embed "mat_ext_stub.wgsl.inc"
+  , 0 };
+  size_t plen = sizeof prefix - 1u, flen = strlen(fa_hdr), hlen = strlen(header), slen = sizeof med_stub - 1u, melen = sizeof me_stub - 1u;
+  char *source = malloc(1024u + plen + flen + hlen + base_len + slen + sp_len + melen + sizeof pt_shafts_wgsl);
   if (!source) return NULL;
   int n = 0;
   for (unsigned i = 0; i < flag_count; i++) {
@@ -137,6 +140,7 @@ static PtShaftsPipe *pt_shafts_compile(Compute *g, PtShafts *sh, uint64_t skey,
   memcpy(source + pos, base_wgsl, base_len); pos += base_len;
   memcpy(source + pos, med_stub, slen); pos += slen;
   memcpy(source + pos, sp_wgsl, sp_len); pos += sp_len;
+  memcpy(source + pos, me_stub, melen); pos += melen;
   memcpy(source + pos, pt_shafts_wgsl, sizeof pt_shafts_wgsl);
 
   // Parse the combined WGSL once for both entry points.

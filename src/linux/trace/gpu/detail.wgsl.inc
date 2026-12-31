@@ -201,7 +201,7 @@ fn weave(s:ptr<function,Surface>,mode:i32,st0:vec2f,scale:f32,uv:UV,strength:f32
     (*s).rough=sqrt(saturate(rv*rv+ks*(bvar.x*(1.-fu*fu)+bvar.y*(1.-fv*fv))));
     return bump;
 }
-fn grain(m:Object,local:vec3f,width:f32,s:ptr<function,Surface>,d:Domain)->vec3f {
+fn grain(m:Object,local:vec3f,width:f32,s:ptr<function,Surface>,d:Domain,wear:f32)->vec3f {
     var freq=18.;
     var amount=.17;
     var stretch=vec3f(1);
@@ -227,7 +227,7 @@ fn grain(m:Object,local:vec3f,width:f32,s:ptr<function,Surface>,d:Domain)->vec3f
     if(roll<.35) {r+=.47*relief(p*3.81)*(1.-smoothstep(.1,.35,roll));}
     let t=r.w*m.finish.y;
     (*s).base*=max(.1,1.+amount*t);
-    (*s).rough=saturate((*s).rough+.19*t+m.detail.w*saturate(.2+r.w));
+    (*s).rough=saturate((*s).rough+.19*t+wear*saturate(.2+r.w));
     var slope=(*s).axes[0]*r.x+(*s).axes[1]*r.y;
     if(hasPaint && (m.span&BS_SPAN_PAINT)!=0u) {
         let gradient=r.xyz*stretch;
