@@ -207,7 +207,7 @@ Each naming fork below is locked to a single choice aligned with Blood's style g
   ]
 }
 ```
-**Live and enforced in `0.1.x`:** `0` warnings and `0` `advice` (only `unwired_export` up to `unwired_cap` in `scripts/lib/checks.sh` is permitted; `affine` skips `unmarked_copy` on `bloodshot.Coupled` and `bloodshot.Hooked`).
+**Live and enforced in `0.1.x`:** `0` warnings and `0` `advice` beyond `unwired_export` (up to `unwired_cap`) and the temporary per-rule `advice_caps` ratchet (`112` total across 6 Blood `0.0.29` lexicon rules; any other `advice` stays `0`), both tracked in `scripts/lib/checks.sh` (`affine` skips `unmarked_copy` on `bloodshot.Coupled` and `bloodshot.Hooked`).
 
 ### 7.2 `tools/lexicon.blood` (pure-Blood, `std`-only, live and enforced via `--check`)
 Scans `src/` and `tools/` (skipping `pkg/`, `target/`, comments, strings, raw strings, multi-line shaders, and `${...}` interpolations so embedded MSL, WGSL, and C never false-positive). `tools/lexicon.blood --check` is **live and enforced** for rules 1–10 (`banned_suffix`, `none_variant`, `leaked_test_pub`, `trailing_semi`, `folder_breadth` in `src/` — currently max 20, `same_name_file` in `src/`, `misnamed_test`, `banned_codename`, `pub_fn_budget` — `709 → 0`, and `default_const` — no `pub`/`priv`/bare `const DEFAULT_*`), exiting `1` on any violation. `--strict` additionally enforces `deep_nesting` (indent `≥ 32`, max 31 leading spaces; down to `2` from `147`), `file_prefix` (2–4 letter `priv fn` prefixes and `*3D` `pub` type suffixes), and exact `V3`. Items below note where the full `0.2` spec extends what `--check` enforces today (items 3, 8, and 9 are planned for `0.2` and not yet checked by `tools/lexicon.blood`):

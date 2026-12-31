@@ -299,7 +299,7 @@ check_sizes_and_hygiene() {
 check_lint() {
   local unwired_cap lint_rc lint_out lint_rules lint_errors lint_warnings lint_other_warn lint_advice
   local unwired_count empty_catch silent_catch unmarked_copy advice_count advice_cap_total lint_stray
-  local advice_summary advice_other advice_failed entry rule cap cnt
+  local advice_summary advice_other advice_failed advice_pat entry rule cap cnt
   local advice_caps=(
     "bool_param_flag:55"
     "too_many_params:30"
@@ -334,12 +334,15 @@ check_lint() {
   unmarked_copy="$(printf '%s\n' "$lint_rules" | grep -c -x unmarked_copy || true)"
   advice_cap_total=0
   advice_summary=""
-  for entry in "${advice_caps[@]}"; do
+  advice_pat=""
+  for entry in ${advice_caps[@]+"${advice_caps[@]}"}; do
     rule="${entry%%:*}"
     cap="${entry#*:}"
     cnt="$(printf '%s\n' "$lint_advice" | grep -c -x "$rule" || true)"
     advice_cap_total=$((advice_cap_total + cap))
     advice_skip+=(-e "$rule")
+    if [[ -n "$advice_pat" ]]; then advice_pat="${advice_pat}|"; fi
+    advice_pat="${advice_pat}${rule}"
     if [[ -n "$advice_summary" ]]; then advice_summary="$advice_summary, "; fi
     advice_summary="${advice_summary}${rule}=${cnt}/${cap}"
   done
@@ -347,7 +350,7 @@ check_lint() {
   echo "lint: $unwired_count unwired_export (cap $unwired_cap; public library API no film calls yet)," \
     "$empty_catch empty_catch_swallow, $silent_catch silent_catch," \
     "$unmarked_copy unmarked_copy, $advice_count advice"
-  echo "advice: $advice_count/$advice_cap_total (ratcheted: $advice_summary)"
+  echo "advice: $advice_count/$advice_cap_total (ratcheted: ${advice_summary:-none})"
   if (( unwired_count > unwired_cap )); then
     echo "lint: unwired_export ratchet failed: $unwired_count exceeds cap $unwired_cap; wire or remove public library API" >&2
     return 1
@@ -372,7 +375,7 @@ check_lint() {
     return 1
   fi
   advice_failed=0
-  for entry in "${advice_caps[@]}"; do
+  for entry in ${advice_caps[@]+"${advice_caps[@]}"}; do
     rule="${entry%%:*}"
     cap="${entry#*:}"
     cnt="$(printf '%s\n' "$lint_advice" | grep -c -x "$rule" || true)"
@@ -382,7 +385,11 @@ check_lint() {
     fi
   done
   if [[ -n "$advice_other" ]]; then
-    printf '%s\n' "$lint_out" | grep -E '^advice\[|: advice lint\[' | grep -v -E '\[(bool_param_flag|too_many_params|forwarding_twin|default_boilerplate|shared_core_fan_in|trivial_alias)\]' >&2
+    if [[ -n "$advice_pat" ]]; then
+      printf '%s\n' "$lint_out" | grep -E '^advice\[|: advice lint\[' | grep -v -E "^(advice|[^ ]+: advice lint)\\[(${advice_pat})\\]" >&2 || true
+    else
+      printf '%s\n' "$lint_out" | grep -E '^advice\[|: advice lint\[' >&2 || true
+    fi
     printf '%s\n' "$advice_other" >&2
     echo "bloodshot check: lint has unratcheted advice finding(s); expected 0" >&2
     advice_failed=1
