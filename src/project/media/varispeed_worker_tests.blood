@@ -1,0 +1,125 @@
+/// Hermetic regression tests for the pure-Blood `_project-varispeed` worker.
+namespace bloodshot
+
+priv fn varispeed_test_dir(tag: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("bloodshot-varispeed")
+    let dir = "target/bloodshot_varispeed_${tag}_${pid}_${nonce}"
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+priv fn varispeed_test_push_i64(mut out: std.bytes.Bytes, values: [i64]) {
+    for v in values { out.push_u64_le(v.to_u64()) }
+}
+
+priv fn varispeed_test_pcm(frames: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(frames * 8u64)
+    for i in 0u64..frames {
+        let t = i.to_f64() / 48000.0
+        let l = (0.6 * std.f64.sin(2.0 * std.f64.PI * 440.0 * t)).to_f32()
+        let r = (0.4 * std.f64.cos(2.0 * std.f64.PI * 660.0 * t)).to_f32()
+        out.push_u32_le(std.f32.to_bits(l))
+        out.push_u32_le(std.f32.to_bits(r))
+    }
+    out
+}
+
+test "project.varispeed_worker: unity fast path, multi-batch ramp, and 0600 stem mode" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let dir = varispeed_test_dir("ok")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let flavor = std.path.host_flavor()
+
+        // 10000 frames (> BATCH 8192) exercises the 2*PAD sliding-window overlap.
+        let src_frames = 10000i64
+        let plan = std.bytes.Bytes.new()
+        varispeed_test_push_i64(mut plan, [0, src_frames, 0, src_frames, 2])
+        // Stem 0: unity 1x at 24 fps (p=2000, q=1), 9000 samples -> bit-exact copy.
+        varispeed_test_push_i64(mut plan, [0, 9000, 0, 0, src_frames, 2000, 1, 1])
+        varispeed_test_push_i64(mut plan, [0, 0, 1, 0, 1])
+        // Stem 1: decelerating ramp from 2x to 1x over 2 frames (4000 samples, negative `a`).
+        // value(x) = (8x - x^2) / 4, speed(x) = (8 - 2x) / 4: 2.0 -> 1.0, source_end = 3 frames.
+        varispeed_test_push_i64(mut plan, [0, 4000, 0, 0, 6000, 2000, 1, 1])
+        varispeed_test_push_i64(mut plan, [0, -1, 8, 0, 4])
+        let plan_path = std.path.join_in(flavor, dir, "plan")
+        std.sys.Fs.write(plan_path, std.bytes.Bytes.into_vec(move plan))?
+
+        let pcm = varispeed_test_pcm(src_frames.to_u64())
+        std.sys.Stdio.Capture.feed(pcm.view_of())
+        let rc = run_varispeed_in(dir)
+        let err_s = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert rc == 0u8 && err_s.len() == 0u64
+
+        let stem0_path = std.path.join_in(flavor, dir, "0.f32")
+        let stem1_path = std.path.join_in(flavor, dir, "1.f32")
+        let stem0 = std.sys.Fs.read(stem0_path)?
+        let stem1 = std.sys.Fs.read(stem1_path)?
+        assert stem0.len() == 9000u64 * 8u64
+        assert stem1.len() == 4000u64 * 8u64
+        let pcm_view = pcm.view_of()
+        for i in 0u64..stem0.len() {
+            assert stem0[i] == pcm_view[i]
+        }
+        let peak = 0.0f32
+        let s1 = stem1.view_of()
+        for i in 0u64..8000u64 {
+            let v = std.f32.from_bits(std.bytes.load_u32_le(s1, i * 4u64))
+            assert std.f32.is_finite(v)
+            let av = if v < 0.0f32 { -v } else { v }
+            if av > peak { peak = av }
+        }
+        assert peak > 0.3f32 && peak < 0.8f32
+        if !std.os.windows() {
+            assert (std.sys.Fs.stat(stem0_path)?.mode & 511u16) == 384u16
+        }
+
+        // Re-running refuses to overwrite an existing stem (exclusive create).
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_dup = run_varispeed_in(dir)
+        let err_dup = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert rc_dup == 1u8 && err_dup == "varispeed: cannot create private stem\n"
+    }
+}
+
+test "project.varispeed_worker: 128-bit division with high-word divisor and error paths" {
+    // 128-by-128 division where den.hi != 0 (no __int128 runtime helper).
+    let den = std.u64.Wide { hi: 3u64, lo: 7u64 }
+    let q_want = std.u64.Wide { hi: 0u64, lo: 123456789u64 }
+    let r_want = std.u64.Wide { hi: 2u64, lo: 99u64 }
+    let prod = wide_mul_checked(den, q_want)?
+    let (num, carry) = rat_wide_add(prod, r_want)
+    assert carry == 0u64
+    let (q_got, r_got) = wide_div_rem(num, den)?
+    assert q_got.hi == q_want.hi && q_got.lo == q_want.lo
+    assert r_got.hi == r_want.hi && r_got.lo == r_want.lo
+
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let dir = varispeed_test_dir("errs")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let flavor = std.path.host_flavor()
+
+        // Missing plan.
+        assert run_varispeed_in(dir) == 1u8
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "varispeed: missing private plan\n"
+
+        // Short audio decode.
+        let plan = std.bytes.Bytes.new()
+        varispeed_test_push_i64(mut plan, [0, 4, 0, 4, 1, 0, 4, 0, 0, 4, 2000, 1, 1, 0, 0, 1, 0, 1])
+        let plan_path = std.path.join_in(flavor, dir, "plan")
+        std.sys.Fs.write(plan_path, std.bytes.Bytes.into_vec(move plan))?
+        std.sys.Stdio.Capture.clear_stderr()
+        let short_pcm = varispeed_test_pcm(2u64)
+        std.sys.Stdio.Capture.feed(short_pcm.view_of())
+        assert run_varispeed_in(dir) == 1u8
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "varispeed: short audio decode\n"
+
+        // Trailing extra byte on stdin.
+        std.sys.Fs.remove(std.path.join_in(flavor, dir, "0.f32"))?
+        std.sys.Stdio.Capture.clear_stderr()
+        let long_pcm = varispeed_test_pcm(4u64)
+        long_pcm.push_byte(0u8)
+        std.sys.Stdio.Capture.feed(long_pcm.view_of())
+        assert run_varispeed_in(dir) == 1u8
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "varispeed: unexpected decoded audio length\n"
+    }
+}

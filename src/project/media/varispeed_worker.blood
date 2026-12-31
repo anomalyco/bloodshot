@@ -1,0 +1,559 @@
+/// Pure-Blood worker for `src/project/schema/varispeed.blood` (`_project-varispeed`).
+///
+/// Reads a little-endian `i64` clock `plan` from the current directory, streams one forward
+/// `f32le` stereo audio pass from stdin, and writes exclusive `0600` `<slot>.f32` stems using
+/// exact 128-bit `std.u64.Wide` arithmetic (no C `__int128` runtime helpers) and a
+/// Blackman-windowed sinc resampler matching `scripts/project/varispeed.c`.
+namespace bloodshot
+
+priv const VARISPEED_BATCH: i64 = 8192
+priv const VARISPEED_RADIUS: i64 = 48
+priv const VARISPEED_PAD: i64 = 48 * 16 + 1
+priv const VARISPEED_TABLE: i64 = 4096
+priv const VARISPEED_SINC_SPAN: u64 = 48u64 * 4096u64
+priv const VARISPEED_MAX_STEMS: i64 = 16
+priv const VARISPEED_MAX_SEGMENTS: i64 = 255
+priv const VARISPEED_MAX_STEM_SAMPLES: i64 = 120 * 48000
+priv const VARISPEED_MAX_PLAN_BYTES: u64 = (5u64 + 16u64 * (8u64 + 255u64 * 5u64)) * 8u64
+priv const VARISPEED_FLUSH_BYTES: u64 = 65536u64
+priv const VARISPEED_TWO_POW_64: f64 = 18446744073709551616.0
+priv const VARISPEED_PI: f64 = 3.14159265358979323846
+priv const VARISPEED_STEM_MODE: u32 = 384u32
+
+priv struct VarispeedError {
+    priv message: str
+}
+
+priv fn varispeed_error(message: str) -> VarispeedError {
+    VarispeedError { message: message.clone() }
+}
+
+@derive(Copy)
+priv struct VarispeedStereo {
+    priv left: f32
+    priv right: f32
+}
+
+@derive(Copy)
+priv struct VarispeedSegment {
+    priv at: i64
+    priv a: i64
+    priv b: i64
+    priv c: i64
+    priv scale: i64
+}
+
+priv struct VarispeedStem {
+    priv next: i64
+    priv end: i64
+    priv origin: i64
+    priv low: i64
+    priv high: i64
+    priv p: i64
+    priv q: i64
+    priv segments: Vec<VarispeedSegment>
+    priv current: u64
+    priv unity: bool
+}
+
+@derive(Copy)
+priv struct VarispeedWindow {
+    priv head: i64
+    priv tail: i64
+    priv stop: i64
+    priv first: i64
+    priv last: i64
+}
+
+/// Sign-magnitude 128-bit integer with canonical non-negative zero.
+@derive(Copy)
+priv struct SignedWide {
+    priv neg: bool
+    priv mag: std.u64.Wide
+}
+
+priv struct VarispeedReader {
+    priv chunk: std.bytes.Bytes
+    priv cursor: u64
+}
+
+priv fn wide_zero() -> std.u64.Wide {
+    std.u64.Wide { hi: 0u64, lo: 0u64 }
+}
+
+priv fn wide_is_zero(w: std.u64.Wide) -> bool {
+    w.hi == 0u64 && w.lo == 0u64
+}
+
+priv fn signed_from_wide(neg: bool, mag: std.u64.Wide) -> SignedWide {
+    SignedWide { neg: neg && !wide_is_zero(mag), mag }
+}
+
+priv fn signed_from_i64(v: i64) -> SignedWide {
+    SignedWide { neg: v < 0, mag: std.u64.Wide { hi: 0u64, lo: v.unsigned_abs() } }
+}
+
+priv fn signed_cmp(a: SignedWide, b: SignedWide) -> Ordering {
+    if a.neg != b.neg {
+        return if a.neg { .Less } else { .Greater }
+    }
+    let ord = rat_wide_cmp(a.mag, b.mag)
+    if !a.neg { return ord }
+    match ord {
+        .Less => .Greater
+        .Greater => .Less
+        .Equal => .Equal
+    }
+}
+
+priv fn signed_add(a: SignedWide, b: SignedWide) -> SignedWide fails { VarispeedError } {
+    if a.neg == b.neg {
+        let (sum, carry) = rat_wide_add(a.mag, b.mag)
+        if carry != 0u64 { fail varispeed_error("clock overflow") }
+        return signed_from_wide(a.neg, sum)
+    }
+    if rat_wide_cmp(a.mag, b.mag) != .Less {
+        signed_from_wide(a.neg, rat_wide_sub(a.mag, b.mag))
+    } else {
+        signed_from_wide(b.neg, rat_wide_sub(b.mag, a.mag))
+    }
+}
+
+priv fn signed_sub(a: SignedWide, b: SignedWide) -> SignedWide fails { VarispeedError } {
+    signed_add(a, signed_from_wide(!b.neg, b.mag))?
+}
+
+priv fn wide_mul_checked(a: std.u64.Wide, b: std.u64.Wide) -> std.u64.Wide fails { VarispeedError } {
+    if a.hi != 0u64 && b.hi != 0u64 { fail varispeed_error("clock overflow") }
+    let p0 = std.u64.mul_wide(a.lo, b.lo)
+    let p1 = std.u64.mul_wide(a.hi, b.lo)
+    let p2 = std.u64.mul_wide(a.lo, b.hi)
+    if p1.hi != 0u64 || p2.hi != 0u64 { fail varispeed_error("clock overflow") }
+    let (hi1, c1) = std.u64.add_carry(p0.hi, p1.lo, 0u64)
+    let (hi2, c2) = std.u64.add_carry(hi1, p2.lo, 0u64)
+    if c1 != 0u64 || c2 != 0u64 { fail varispeed_error("clock overflow") }
+    std.u64.Wide { hi: hi2, lo: p0.lo }
+}
+
+priv fn signed_mul(a: SignedWide, b: SignedWide) -> SignedWide fails { VarispeedError } {
+    signed_from_wide(a.neg != b.neg, wide_mul_checked(a.mag, b.mag)?)
+}
+
+priv fn varispeed_bit_len(v: u64) -> u64 {
+    let x = v
+    let bits = 0u64
+    while x != 0u64 {
+        x = x >> 1u64
+        bits += 1u64
+    }
+    bits
+}
+
+priv fn wide_shr1(w: std.u64.Wide) -> std.u64.Wide {
+    std.u64.Wide { hi: w.hi >> 1u64, lo: (w.lo >> 1u64) | (w.hi << 63u64) }
+}
+
+/// Unsigned 128-by-128 division and remainder using only 64-bit operations.
+priv fn wide_div_rem(num: std.u64.Wide, den: std.u64.Wide)
+    -> (std.u64.Wide, std.u64.Wide) fails { VarispeedError } {
+    if den.hi == 0u64 {
+        if den.lo == 0u64 { fail varispeed_error("clock overflow") }
+        let q_hi = num.hi / den.lo
+        let r_hi = num.hi % den.lo
+        let (q_lo, r_lo) = try {
+            std.u64.div_rem_wide(std.u64.Wide { hi: r_hi, lo: num.lo }, den.lo)?
+        } catch {
+            std.DivByZero { .. } => fail varispeed_error("clock overflow")
+            std.Overflow { .. } => fail varispeed_error("clock overflow")
+        }
+        return (std.u64.Wide { hi: q_hi, lo: q_lo }, std.u64.Wide { hi: 0u64, lo: r_lo })
+    }
+    if rat_wide_cmp(num, den) == .Less {
+        return (wide_zero(), num)
+    }
+    let rem = num
+    let q = 0u64
+    let step = varispeed_bit_len(num.hi) - varispeed_bit_len(den.hi) + 1u64
+    while step > 0u64 {
+        step -= 1u64
+        let shifted = if step == 0u64 {
+            den
+        } else {
+            std.u64.Wide {
+                hi: (den.hi << step) | (den.lo >> (64u64 - step)),
+                lo: den.lo << step,
+            }
+        }
+        if rat_wide_cmp(rem, shifted) != .Less {
+            rem = rat_wide_sub(rem, shifted)
+            q = q | (1u64 << step)
+        }
+    }
+    (std.u64.Wide { hi: 0u64, lo: q }, rem)
+}
+
+priv fn signed_to_i64(x: SignedWide) -> i64 fails { VarispeedError } {
+    if x.mag.hi != 0u64 { fail varispeed_error("clock overflow") }
+    if x.neg {
+        if x.mag.lo == RAT_I64_MIN_MAG { return std.i64.MIN }
+        if x.mag.lo <= RAT_I64_MAX_U { return -(x.mag.lo.to_i64()) }
+        fail varispeed_error("clock overflow")
+    }
+    if x.mag.lo <= RAT_I64_MAX_U { return x.mag.lo.to_i64() }
+    fail varispeed_error("clock overflow")
+}
+
+priv fn wide_to_f64(w: std.u64.Wide) -> f64 {
+    if w.hi == 0u64 { w.lo.to_f64() } else { w.hi.to_f64() * VARISPEED_TWO_POW_64 + w.lo.to_f64() }
+}
+
+priv fn signed_to_f64(x: SignedWide) -> f64 {
+    let m = wide_to_f64(x.mag)
+    if x.neg { -m } else { m }
+}
+
+priv fn read_plan_bytes(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { VarispeedError } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch {
+        std.sys.IoError { .. } => fail varispeed_error("missing private plan")
+    }
+    defer std.sys.close_quiet(move fd)
+    let data = std.bytes.Bytes.new()
+    loop {
+        let got = try { std.sys.Fs.read_some(fd, mut data)? } catch {
+            std.sys.IoError { .. } => fail varispeed_error("invalid clock plan")
+        }
+        if got == 0u64 { break }
+        if data.len() > VARISPEED_MAX_PLAN_BYTES {
+            fail varispeed_error("invalid clock plan")
+        }
+    }
+    data
+}
+
+priv fn read_plan_i64(data: [u8], mut pos: u64) -> i64 fails { VarispeedError } {
+    if data.len() - pos < 8u64 { fail varispeed_error("incomplete clock plan") }
+    let value = std.bytes.load_u64_le(data, pos).to_i64()
+    pos += 8u64
+    value
+}
+
+priv fn parse_varispeed_stem(data: [u8], mut pos: u64) -> VarispeedStem fails { VarispeedError } {
+    let next = read_plan_i64(data, mut pos)?
+    let end = read_plan_i64(data, mut pos)?
+    let origin = read_plan_i64(data, mut pos)?
+    let low = read_plan_i64(data, mut pos)?
+    let high = read_plan_i64(data, mut pos)?
+    let p = read_plan_i64(data, mut pos)?
+    let q = read_plan_i64(data, mut pos)?
+    let count = read_plan_i64(data, mut pos)?
+    if next < 0 || end <= next || end - next > VARISPEED_MAX_STEM_SAMPLES
+        || low < 0 || high <= low || p <= 0 || q <= 0
+        || count < 1 || count > VARISPEED_MAX_SEGMENTS {
+        fail varispeed_error("invalid stem window")
+    }
+    let seg_count = count.to_u64()
+    let segments: Vec<VarispeedSegment> = Vec.with_capacity(seg_count)
+    let unity = true
+    let prev_at: i64 = 0
+    for i in 0u64..seg_count {
+        if data.len() - pos < 40u64 { fail varispeed_error("invalid clock segment") }
+        let at = std.bytes.load_u64_le(data, pos).to_i64()
+        let a = std.bytes.load_u64_le(data, pos + 8u64).to_i64()
+        let b = std.bytes.load_u64_le(data, pos + 16u64).to_i64()
+        let c = std.bytes.load_u64_le(data, pos + 24u64).to_i64()
+        let scale = std.bytes.load_u64_le(data, pos + 32u64).to_i64()
+        pos += 40u64
+        let bad_at = if i == 0u64 { at != 0 } else { at <= prev_at }
+        if scale <= 0 || bad_at { fail varispeed_error("invalid clock segment") }
+        if a != 0 || b != scale { unity = false }
+        prev_at = at
+        segments.push(VarispeedSegment { at, a, b, c, scale })
+    }
+    VarispeedStem { next, end, origin, low, high, p, q, segments, current: 0u64, unity }
+}
+
+priv fn build_sinc_table() -> Vec<f64> {
+    let table: Vec<f64> = Vec.with_capacity(VARISPEED_SINC_SPAN + 1u64)
+    table.push(0.935)
+    let table_f = VARISPEED_TABLE.to_f64()
+    let radius_f = VARISPEED_RADIUS.to_f64()
+    for i in 1u64..VARISPEED_SINC_SPAN {
+        let z = VARISPEED_PI * i.to_f64() / table_f
+        let win = 0.42 + 0.5 * std.f64.cos(z / radius_f) + 0.08 * std.f64.cos(2.0 * z / radius_f)
+        table.push(std.f64.sin(0.935 * z) / z * win)
+    }
+    table.push(0.0)
+    table
+}
+
+priv fn sample_at(samples: [VarispeedStereo], index: i64, win: VarispeedWindow)
+    -> VarispeedStereo fails { VarispeedError } {
+    if index < win.head || index >= win.tail {
+        fail varispeed_error("source outside decoded window")
+    }
+    samples[(index - win.head).to_u64()]
+}
+
+priv fn filter_varispeed_sample(
+    stem: VarispeedStem, center: i64, phase: f64, speed: f64,
+    samples: [VarispeedStereo], sinc: [f64], win: VarispeedWindow,
+) -> VarispeedStereo fails { VarispeedError } {
+    if !(speed > 0.0 && speed <= 16.0) {
+        fail varispeed_error("invalid instantaneous speed")
+    }
+    if stem.unity && phase == 0.0 && center >= stem.low && center < stem.high {
+        return sample_at(samples, center, win)?
+    }
+    // Widen the Blackman-windowed sinc as speed rises to lower the cutoff.
+    let stretch = if speed > 1.0 { speed } else { 1.0 }
+    let radius = std.f64.ceil(VARISPEED_RADIUS.to_f64() * stretch).to_i64()
+    let left = center - radius
+    let right = center + radius + 1
+    let start_i = if left < stem.low { stem.low } else { left }
+    let end_i = if right < stem.high { right } else { stem.high }
+    let step = VARISPEED_TABLE.to_f64() / stretch
+    let span_f = VARISPEED_SINC_SPAN.to_f64()
+    let l = 0.0
+    let r = 0.0
+    let sum = 0.0
+    let i = start_i
+    while i < end_i {
+        let pos = ((i - center).to_f64() - phase).abs() * step
+        if pos < span_f {
+            let j = pos.to_u64()
+            let w = sinc[j] + (sinc[j + 1u64] - sinc[j]) * (pos - j.to_f64())
+            sum += w
+            // Silence outside the audio stream.
+            if i >= win.first && i < win.last {
+                let value = sample_at(samples, i, win)?
+                l += value.left.to_f64() * w
+                r += value.right.to_f64() * w
+            }
+        }
+        i += 1
+    }
+    if !(sum > 0.005) { fail varispeed_error("empty filter support") }
+    VarispeedStereo { left: (l / sum).to_f32(), right: (r / sum).to_f32() }
+}
+
+priv fn flush_stem_bytes(fd: std.os.Fd, mut out_buf: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { VarispeedError } {
+    if out_buf.len() == 0u64 { return }
+    try { std.sys.Fs.write_all(fd, out_buf.view_of())? } catch {
+        std.sys.IoError { .. } => fail varispeed_error("cannot write stem")
+    }
+    out_buf.clear()
+}
+
+priv fn emit_varispeed_stem(
+    mut stem: VarispeedStem, fd: std.os.Fd, mut out_buf: std.bytes.Bytes,
+    samples: [VarispeedStereo], sinc: [f64], win: VarispeedWindow,
+) needs { std.sys.Fs } fails { VarispeedError } {
+    // p/q samples per project frame. Evaluate the original polynomial at
+    // each absolute sample center; cuts never reset phase or round the anchor.
+    let two = signed_from_i64(2)
+    let one = signed_from_i64(1)
+    let d = signed_mul(two, signed_from_i64(stem.p))?
+    let q_w = signed_from_i64(stem.q)
+    let d_origin = signed_mul(d, signed_from_i64(stem.origin))?
+    out_buf.clear()
+    while stem.next < stem.end {
+        let sample_num = signed_add(signed_mul(two, signed_from_i64(stem.next))?, one)?
+        let t = signed_sub(signed_mul(sample_num, q_w)?, d_origin)?
+        while stem.current + 1u64 < stem.segments.len() {
+            let next_at = signed_mul(d, signed_from_i64(stem.segments[stem.current + 1u64].at))?
+            if signed_cmp(t, next_at) == .Less { break }
+            stem.current += 1u64
+        }
+        let s = stem.segments[stem.current]
+        let u = signed_sub(t, signed_mul(d, signed_from_i64(s.at))?)?
+        if u.neg { fail varispeed_error("negative ramp time") }
+        let d_scale = signed_mul(d, signed_from_i64(s.scale))?
+        let den = signed_mul(signed_mul(two, d_scale)?, q_w)?
+        let b_d = signed_mul(signed_from_i64(s.b), d)?
+        let a_u = signed_mul(signed_from_i64(s.a), u)?
+        let c_dd = signed_mul(signed_mul(signed_from_i64(s.c), d)?, d)?
+        let num = signed_add(c_dd, signed_mul(u, signed_add(b_d, a_u)?)?)?
+        let (q_mag, r_mag) = wide_div_rem(num.mag, den.mag)?
+        let center = signed_to_i64(signed_from_wide(num.neg, q_mag))?
+        if win.tail < win.stop && center >= win.tail - VARISPEED_PAD { break }
+
+        let value = if center >= win.first && center < win.last {
+            let rem = signed_from_wide(num.neg, r_mag)
+            let half_den = signed_from_wide(false, wide_shr1(den.mag))
+            let phase = signed_to_f64(signed_sub(rem, half_den)?) / wide_to_f64(den.mag)
+            let speed = signed_to_f64(signed_add(b_d, signed_mul(two, a_u)?)?) / wide_to_f64(d_scale.mag)
+            filter_varispeed_sample(stem, center, phase, speed, samples, sinc, win)?
+        } else {
+            VarispeedStereo { left: 0.0f32, right: 0.0f32 }
+        }
+        if !std.f32.is_finite(value.left) || !std.f32.is_finite(value.right) {
+            fail varispeed_error("non-finite audio")
+        }
+        out_buf.push_u32_le(std.f32.to_bits(value.left))
+        out_buf.push_u32_le(std.f32.to_bits(value.right))
+        if out_buf.len() >= VARISPEED_FLUSH_BYTES {
+            flush_stem_bytes(fd, mut out_buf)?
+        }
+        stem.next += 1
+    }
+    flush_stem_bytes(fd, mut out_buf)?
+}
+
+priv fn read_exact_stereo(
+    mut reader: VarispeedReader, mut raw: std.bytes.Bytes,
+    mut samples: Vec<VarispeedStereo>, dst_off: u64, count: u64,
+) needs { std.sys.Stdio } fails { VarispeedError } {
+    let want = count * 8u64
+    raw.clear()
+    while raw.len() < want {
+        if reader.cursor >= reader.chunk.len() {
+            reader.chunk.clear()
+            reader.cursor = 0u64
+            let got = try { std.sys.Stdio.read_in(mut reader.chunk)? } catch {
+                std.sys.IoError { .. } => fail varispeed_error("short audio decode")
+            }
+            if got == 0u64 { fail varispeed_error("short audio decode") }
+        }
+        let avail = reader.chunk.len() - reader.cursor
+        let need = want - raw.len()
+        let take = if avail < need { avail } else { need }
+        raw.push_bytes(reader.chunk.view_of()[reader.cursor..reader.cursor + take])
+        reader.cursor += take
+    }
+    let view = raw.view_of()
+    for i in 0u64..count {
+        let off = i * 8u64
+        let left = std.f32.from_bits(std.bytes.load_u32_le(view, off))
+        let right = std.f32.from_bits(std.bytes.load_u32_le(view, off + 4u64))
+        samples[dst_off + i] = VarispeedStereo { left, right }
+    }
+}
+
+priv fn expect_stdin_eof(mut reader: VarispeedReader) needs { std.sys.Stdio } fails { VarispeedError } {
+    if reader.cursor < reader.chunk.len() {
+        fail varispeed_error("unexpected decoded audio length")
+    }
+    reader.chunk.clear()
+    reader.cursor = 0u64
+    let got = try { std.sys.Stdio.read_in(mut reader.chunk)? } catch {
+        std.sys.IoError { .. } => fail varispeed_error("unexpected decoded audio length")
+    }
+    if got != 0u64 { fail varispeed_error("unexpected decoded audio length") }
+}
+
+priv fn varispeed_path(dir: str, name: str) -> str {
+    if dir == "." { name.clone() } else { std.path.join_in(std.path.host_flavor(), dir, name) }
+}
+
+priv fn stream_varispeed(dir: str, mut outputs: Vec<std.os.Fd>)
+    needs { std.sys.Fs, std.sys.Stdio } fails { VarispeedError } {
+    let plan = read_plan_bytes(varispeed_path(dir, "plan"))?
+    let data = plan.view_of()
+    let pos = 0u64
+    let head = read_plan_i64(data, mut pos)?
+    let stop = read_plan_i64(data, mut pos)?
+    let first = read_plan_i64(data, mut pos)?
+    let last = read_plan_i64(data, mut pos)?
+    let count = read_plan_i64(data, mut pos)?
+    if count < 1 || count > VARISPEED_MAX_STEMS || first < 0
+        || head < first || stop <= head || stop > last {
+        fail varispeed_error("invalid source window")
+    }
+    let stem_count = count.to_u64()
+    let stems: Vec<VarispeedStem> = Vec.with_capacity(stem_count)
+    for slot in 0u64..stem_count {
+        let stem = parse_varispeed_stem(data, mut pos)?
+        let out_path = varispeed_path(dir, "${slot}.f32")
+        let fd = try {
+            std.sys.Fs.open_mode_os(
+                std.path.OsPath.from_str(out_path), std.sys.OpenHow.CreateNew, VARISPEED_STEM_MODE,
+            )?
+        } catch {
+            std.sys.IoError { .. } => fail varispeed_error("cannot create private stem")
+        }
+        outputs.push(move fd)
+        stems.push(move stem)
+    }
+    if pos != data.len() { fail varispeed_error("invalid clock plan") }
+
+    let sinc = build_sinc_table()
+    let keep = (2 * VARISPEED_PAD).to_u64()
+    let cap = VARISPEED_BATCH.to_u64() + keep
+    let samples: Vec<VarispeedStereo> = Vec.with_capacity(cap)
+    for _ in 0u64..cap {
+        samples.push(VarispeedStereo { left: 0.0f32, right: 0.0f32 })
+    }
+    let reader = VarispeedReader { chunk: std.bytes.Bytes.new(), cursor: 0u64 }
+    let raw = std.bytes.Bytes.with_capacity(VARISPEED_BATCH.to_u64() * 8u64)
+    let out_buf = std.bytes.Bytes.with_capacity(VARISPEED_FLUSH_BYTES)
+    let tail = head
+    while tail < stop {
+        let rem = stop - tail
+        let n = if rem < VARISPEED_BATCH { rem } else { VARISPEED_BATCH }
+        read_exact_stereo(mut reader, mut raw, mut samples, (tail - head).to_u64(), n.to_u64())?
+        tail += n
+        let win = VarispeedWindow { head, tail, stop, first, last }
+        for i in 0u64..stem_count {
+            emit_varispeed_stem(mut stems[i], outputs[i], mut out_buf, samples.view_of(), sinc.view_of(), win)?
+        }
+        if tail == stop { break }
+        // Preserve left taps for the first sample waiting on right taps.
+        let src_off = (tail - head).to_u64() - keep
+        for k in 0u64..keep {
+            samples[k] = samples[src_off + k]
+        }
+        head = tail - 2 * VARISPEED_PAD
+    }
+    expect_stdin_eof(mut reader)?
+    for i in 0u64..stem_count {
+        if stems[i].next != stems[i].end {
+            fail varispeed_error("incomplete stem")
+        }
+    }
+}
+
+priv fn close_varispeed_outputs(move outputs: Vec<std.os.Fd>, check_errors: bool) -> bool
+    needs { std.sys.Fs } {
+    let ok = true
+    for fd in move outputs {
+        if check_errors {
+            let closed = try { std.sys.Fs.close(move fd)?; true } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !closed { ok = false }
+        } else {
+            std.sys.close_quiet(move fd)
+        }
+    }
+    ok
+}
+
+priv fn run_varispeed_in(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let outputs: Vec<std.os.Fd> = []
+    let failed: Option<str> = try {
+        stream_varispeed(dir, mut outputs)?
+        .None
+    } catch {
+        VarispeedError { message } => .Some(message)
+    }
+    match failed {
+        .Some(message) => {
+            let _ = close_varispeed_outputs(move outputs, false)
+            std.sys.Stdio.eprintln("varispeed: $message")
+            1u8
+        }
+        .None => {
+            if !close_varispeed_outputs(move outputs, true) {
+                std.sys.Stdio.eprintln("varispeed: incomplete stem")
+                return 1u8
+            }
+            0u8
+        }
+    }
+}
+
+/// Runs the standalone `_project-varispeed` worker against `./plan` and binary `f32le` stdin.
+pub fn run_project_varispeed() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    run_varispeed_in(".")
+}
