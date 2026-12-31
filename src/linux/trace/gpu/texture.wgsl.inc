@@ -504,16 +504,19 @@ fn skinHit(id:u32,start:vec3f,axis:vec3f,reach:f32,time:f32,width:f32,side:f32,m
     let h=intersect(Ray(start,-axis),time,nearestShadow,reach);
     if(h.id!=id) {return at;}
     if(hasSpheres && isSphereHit(id)) {return sphereSkinHit(h,start,axis,time,width,side,metalU);}
-    let m=objects[id];let f=face(h,time);
-    var n=f.normal;
+    let m=objects[id];let f=face(h,time);var n=f.normal;
     if(dot(n,axis)*side<.66 || abs(dot(f.g,axis))<.66) {return at;}
     let g=select(-f.g,f.g,dot(n,f.g)>0.);
     let sssMask=hasMatExt && m.finish.w==0. && meHasSssMask(id);
-    if(hasMaps && (any(m.maps.yz>vec2f(0)) || sssMask)) {
-        let st=f.st+h.uv.x*f.u+h.uv.y*f.v;
-        let uv=footprint(st,f.u,f.v,f.edge,f.other,-axis,m.maps.w,width,basis(-axis));
+    let hasMetal=m.emit.w>0. && (m.pbr.x!=0. || m.pbr.z!=0.);
+    if(hasMaps && (any(m.maps.yz>vec2f(0)) || sssMask || hasMetal)) {
+        let uv=footprint(f.st+h.uv.x*f.u+h.uv.y*f.v,f.u,f.v,f.edge,f.other,-axis,m.maps.w,width,basis(-axis));
         if(sssMask) {if(!meSkinSssOk(id,f,h.uv,uv,width,m.maps.w,time)) {return at;}}
         else if(m.maps.z>0. && textureMap(m.maps.z,false,uv).y<.5) {return at;}
+        var metal=select(0.,m.emit.w,hasMetal);
+        if(hasMetal && m.pbr.x!=0.) {metal*=textureMap(m.pbr.x,false,uv).z;}
+        if(hasMetal && m.pbr.z!=0.) {metal*=textureMap(m.pbr.z,false,uv).x;}
+        if(metal>=1. || (metal>0. && metalU<metal)) {return at;}
         if(m.maps.y>0.) {
             let b=faceAxes(f,n);
             let q=2.*textureMap(m.maps.y,false,uv)-1.;
