@@ -39,7 +39,7 @@ can set `BLOODSHOT_TOOLCHAIN_REPO=owner/repo` and authenticate with `gh auth log
   directories. If your copy is incomplete or from a different revision, move it aside
   and rerun setup. `setup --no-pkg` installs only the toolchain.
 - **Open Image Denoise (macOS arm64).** After installing the toolchain, `setup` runs
-  [install-oidn.sh](../scripts/install-oidn.sh) to download and SHA-256-verify the official
+  [install_oidn.blood](../tools/install_oidn.blood) to download and SHA-256-verify the official
   Metal-enabled [OIDN 2.5.1 release](https://github.com/RenderKit/oidn/releases/tag/v2.5.1)
   into `~/.local/opt/oidn-2.5.1` (symlinked at `~/.local/opt/oidn`), because Homebrew's
   `open-image-denoise` formula omits `libOpenImageDenoise_device_metal`. Skip it with
