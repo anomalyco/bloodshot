@@ -324,12 +324,13 @@ BLOODSHOT_TRACE=vulkan BLOOD_NO_VERDICT_CACHE=1 ./scripts/bloodshot test --only 
 ### wgpu media and fallback
 
 On Linux and Windows, wgpu supports `Weave` sheer porosity, active mesh
-`Medium3D` volumes and analytic `SphereCloud3D` surfaces. A visible object
-can trigger a `medium_id` error in two cases:
+`Medium3D` volumes and analytic `SphereCloud3D` surfaces. Check these
+diagnostics when a visible object carries `medium_id`:
 
-* A sphere cloud carrying `medium_id`. The CPU tracer also ignores the
-  sphere's medium. Use a mesh for volumetric effects.
-* A mesh carrying `medium_id` when no medium table is attached. This can
+* `Scene3D SphereCloud3D medium_id is unsupported on wgpu`: the CPU tracer
+  also ignores the sphere's medium. Use a mesh for volumetric effects.
+* `Scene3D MatExt is unsupported on wgpu`: check for a mesh carrying
+  `medium_id` when no medium table is attached. This can
   happen with clear refractive glass whose only volume has zero density.
   Omit the inactive medium to keep the glass on wgpu.
 
