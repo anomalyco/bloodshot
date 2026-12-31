@@ -28,6 +28,7 @@ struct Closure {
     vec3 coatView;
     vec3 coatBoost;
     vec3 coatReturn;
+    bool fiber;
 };
 
 struct Response {
@@ -231,10 +232,22 @@ Closure finish(uint id, Surface s, vec3 view) {
     l.coatView = vec3(0.0, 0.0, 1.0);
     l.coatBoost = vec3(1.0);
     l.coatReturn = vec3(1.0);
+    l.fiber = false;
 
     vec4 fin = objects[id].finish;
     bool inst = fin.w == 0.0;
     l.kind = fin.w;
+    if (hasFiber && s.strand.y != 0.0) {
+        float ox = objects[id].optic.x;
+        float fn = ox > 0.0 ? max(0.10, ox) : 0.30;
+        l.fiber = true;
+        activeFiber = makeFiber(s, view, fn);
+        l.kd = vec3(0.0);
+        l.ps = 1.0;
+        l.gloss = s.rough;
+        l.alpha = vec2(s.rough, fn);
+        return l;
+    }
     float sw = 1.0;
     if (inst) {
         vec4 surf = objects[id].surface;
@@ -400,6 +413,10 @@ vec3 rock(Closure l, vec3 wi) {
 }
 
 Response evaluate(Closure l, vec3 d, mat3 axes) {
+    if (hasFiber && l.fiber) {
+        vec4 r = fiberEval(activeFiber, axes[1], d);
+        return Response(vec3(0.0), r.xyz, r.w);
+    }
     vec3 wi = d * axes;
     bool hasC = hasCoat && l.coat > 0.0;
     vec3 dcDir = hasC ? d * l.coatAxes : wi;
@@ -486,6 +503,7 @@ Response evaluate(Closure l, vec3 d, mat3 axes) {
 vec3 scatter(Closure l, Net n, uint key, float z, mat3 axes) {
     float b = draw(n, key + 9u);
     float a = draw(n, key + 8u);
+    if (hasFiber && l.fiber) return fiberScatter(activeFiber, axes[1], a, b, z);
     vec2 xy = disk(a, b);
     float pf = (hasFuzz && l.pf > 0.0) ? min(l.pf, max(0.0, 1.0 - l.ps - l.pc)) : 0.0;
     if (hasFuzz && pf > 0.0 && z >= 1.0 - pf) {

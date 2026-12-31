@@ -108,20 +108,22 @@
                 if (write_transmittance && primary && !surfDepth) eye.transmittance*=coronaT;
                 flux*=coronaT;
             } else {
-                if (last_pdf>0 && studio_mis && (screen || o.finish.w>0))
-                    balance=mis(last_pdf,projected_pdf(o,launch));
-                else if (last_pdf>0 && o.finish.w>0) {
-                    float d2=sq(hit.distance+last_dist);
-                    const bool ltPosIsOrigin=!(has_fiber || has_panes || has_glass || has_hetero_medium || has_diffuse_transmission || has_medium);
-                    float pmf=finite_light_pmf(bank,objects,uint(cam.limits.y),ltPosIsOrigin ? r.origin : last_lt_pos,last_lt_n,hit.instance_id);
-                    float lp=light_pdf_with_pmf(o,pos,r.direction,d2,pmf);
-                    balance=mis(last_pdf,lp);
-                }
                 flux=screen ? screen_flux(o,hit,vertices,indices,bank,r.direction,width+spread*hit.distance,time) :
                               emitted(o,pos,-r.direction,bank,spread);
 #if SPECIALIZE
                 if (sphereHit) flux*=sphere_tint(scene.spheres,hit.primitive_id);
 #endif
+                if (last_pdf>0 && any(flux!=0.f)) {
+                    if (studio_mis && (screen || o.finish.w>0))
+                        balance=mis(last_pdf,projected_pdf(o,launch));
+                    else if (o.finish.w>0) {
+                        float d2=sq(hit.distance+last_dist);
+                        const bool ltPosIsOrigin=!(has_fiber || has_panes || has_glass || has_hetero_medium || has_diffuse_transmission || has_medium);
+                        float pmf=finite_light_pmf(bank,objects,uint(cam.limits.y),ltPosIsOrigin ? r.origin : last_lt_pos,last_lt_n,hit.instance_id);
+                        float lp=light_pdf_with_pmf(o,pos,r.direction,d2,pmf);
+                        balance=mis(last_pdf,lp);
+                    }
+                }
             }
             float3 dp=diffuse_part;
             if (has_light_scale) {

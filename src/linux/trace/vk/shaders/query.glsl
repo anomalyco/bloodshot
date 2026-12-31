@@ -146,21 +146,34 @@ vec3 thinShadowSlab(uint id,Object m) {
     return ((omR*omR)*T/max(vec3(1)-(R*R)*(T*T),vec3(1.e-6)))*m.lamp.w;
 }
 // W is 1 when the ray stepped through an ignored shadow_group caster, else 0.
-vec4 visibilitySkipped(Ray r,float dist,uint skip) {
-    float end=dist*(1.-1./262144.);
-    if (end<=1.e-30) return vec4(1,1,1,0);
+vec4 visibilityFrom(Ray r,float start,float dist,uint skip,uint starId,out float hitT) {
+    hitT=dist;
+    bool isStar=hasStellar && starId!=none;
+    float end=isStar ? far : dist*(1.-1./262144.);
+    if (!isStar && end<=max(start,1.e-30)) return vec4(1,1,1,0);
     bool skipped=false;
-    if (!clearShadows)
-        return traceRaySkipped(r,2u,0.,end,skip,true,skipped).id==none ? vec4(1,1,1,skipped ? 1. : 0.) : vec4(0);
+    if (!clearShadows) {
+        if (isStar) {
+            Hit h=traceRaySkipped(r,2u,start,end,skip,false,skipped);
+            if (h.id!=starId) return vec4(0);
+            hitT=h.t;
+            return vec4(1,1,1,skipped ? 1. : 0.);
+        }
+        return traceRaySkipped(r,2u,start,end,skip,true,skipped).id==none ? vec4(1,1,1,skipped ? 1. : 0.) : vec4(0);
+    }
     vec3 trans=vec3(1);
     MediumStack media=emptyMedia();
     uint transHits=0u;
-    float segStart=0.,start=0.;
+    float segStart=start;
     bool automatic=hasGlass && !hasDispersion && cam.quality.z>0. && cam.history.y==0. &&
                    cam.limits.x>0. && cam.reuse.z==0. && cam.quality.y>=4.;
     for (int k=0;k<32;k++) {
         Hit h=traceRaySkipped(r,2u,start,end,skip,false,skipped);
-        if (h.id==none) return vec4(trans*lastStretch(media,segStart,end),skipped ? 1. : 0.);
+        if (h.id==none) return isStar ? vec4(0) : vec4(trans*lastStretch(media,segStart,end),skipped ? 1. : 0.);
+        if (isStar && h.id==starId) {
+            hitT=h.t;
+            return vec4(trans*lastStretch(media,segStart,h.t),skipped ? 1. : 0.);
+        }
         Object m=objects[h.id];
         if (hasPane && m.finish.w==-6.) {
             float ci=saturate(abs(dot(r.d,unit(cross(m.x.xyz,m.y.xyz)))));
@@ -228,7 +241,11 @@ vec4 visibilitySkipped(Ray r,float dist,uint skip) {
             }
         } else return vec4(0);
         start=h.t+max(1./524288.,h.t/262144.);
-        if (start>=end) return vec4(trans*lastStretch(media,segStart,end),skipped ? 1. : 0.);
+        if (start>=end) return isStar ? vec4(0) : vec4(trans*lastStretch(media,segStart,end),skipped ? 1. : 0.);
     }
     return vec4(0);
+}
+vec4 visibilitySkipped(Ray r,float dist,uint skip) {
+    float hitT;
+    return visibilityFrom(r,0.,dist,skip,none,hitT);
 }

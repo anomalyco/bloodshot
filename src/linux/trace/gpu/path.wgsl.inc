@@ -100,7 +100,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
         if(hasAir && inside==none) {
             weight*=attenuationWorld(r.o,r.d,hit.t,hash32(n.seed+n.sample*53u+key));
         }
-        let firstSurf=select(depth==0u,depth==sheerSkip,hasMedium);
+        let firstSurf=select(depth==0u,depth==sheerSkip,hasMedium || hasMatExt);
         let hazy=hasLocal && cam.fog0.x>0. && firstSurf;
         if((hasLocal && cam.mists!=0u) ||
            (hasPane && cam.panes!=0u && hit.id!=none && objects[hit.id].finish.w==-4.)) {
@@ -280,6 +280,11 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 }
                 fogDist+=hit.t;
             }
+        }
+        if(hasMatExt && hasPane && cam.panes!=0u && m.finish.w==0. && m.medium.w<=1. && thinCross<16u) {
+            let sk=meSheerSkip(hit,r.d,time,(n.seed+key+0x9e3779b9u*n.sample)^0x6d2b79f5u);
+            if(sk.w>0.) {if(firstSurf) {if(sample.id!=paneImage) {sample.id=none;} sheerSkip++;sheerZ+=hit.t;}
+                width+=spread*hit.t;if(pdf>0.) {lastDist+=hit.t;} r.o=sk.xyz;thinCross++;maxDepth++;continue;}
         }
         if(m.finish.w>0. || (!terminal && m.medium.w<=1. && m.pbr.y==0. && peak(m.emit.xyz)>0.)) {
             // The forward pass owns E→opaque→glass→tagged spot.
