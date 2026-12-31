@@ -55,9 +55,7 @@ static unsigned bs_jpeg_orientation(const uint8_t *data, size_t size) {
     const uint32_t payload_len = seg_len - 2u;
     if (marker == 0xE1u && payload_len >= 6u &&
         !memcmp(payload, "Exif\0\0", 6u)) {
-      const unsigned o = bs_tiff_orientation(payload + 6u, payload_len - 6u);
-      if (o)
-        result = o;
+      result = bs_tiff_orientation(payload + 6u, payload_len - 6u);
     }
     pos += seg_len;
   }

@@ -19,19 +19,20 @@ static uint32_t bs_tiff32(const uint8_t *p, bool le) {
                ((uint32_t)p[3] << 24))
             : bs_be32(p);
 }
-// The IFD0 orientation tag as stored (it can be out of range), or 0 when absent.
+// The IFD0 orientation tag as stored, or 1 (upright) when there is none. Callers
+// reject values outside 1..8, including 0 for a tag that isn't one SHORT.
 static unsigned bs_tiff_orientation(const uint8_t *t, size_t n) {
-  if (n < 8) return 0;
+  if (n < 8) return 1;
   bool le;
   if (t[0] == 'I' && t[1] == 'I')
     le = true;
   else if (t[0] == 'M' && t[1] == 'M')
     le = false;
   else
-    return 0;
-  if (bs_tiff16(t + 2, le) != 42u) return 0;
+    return 1;
+  if (bs_tiff16(t + 2, le) != 42u) return 1;
   uint32_t ifd = bs_tiff32(t + 4, le);
-  if ((size_t)ifd > n || n - (size_t)ifd < 2u) return 0;
+  if ((size_t)ifd > n || n - (size_t)ifd < 2u) return 1;
   uint16_t count = bs_tiff16(t + ifd, le);
   size_t at = (size_t)ifd + 2u;
   for (uint16_t i = 0; i < count && at + 12u <= n; i++, at += 12u) {
@@ -42,7 +43,7 @@ static unsigned bs_tiff_orientation(const uint8_t *t, size_t n) {
     if (type != 3u || num != 1u) return 0;
     return bs_tiff16(t + at + 8u, le);
   }
-  return 0;
+  return 1;
 }
 static bool bs_is_png(const uint8_t *d, size_t n) {
   static const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
@@ -56,8 +57,7 @@ static unsigned bs_png_orientation(const uint8_t *d, size_t n) {
     if (len > n - pos - 12u) return 0;
     const uint8_t *tag = d + pos + 4;
     if (!memcmp(tag, "eXIf", 4) && len <= 65535u) {
-      unsigned o = bs_tiff_orientation(tag + 4, len);
-      result = o >= 1 && o <= 8 ? o : 1;
+      result = bs_tiff_orientation(tag + 4, len);
     } else if (!memcmp(tag, "IEND", 4)) {
       return len ? 0 : result;
     }
