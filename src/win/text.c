@@ -46,6 +46,7 @@
 #define BS_RUN_SCRIPTS 64u
 
 #include "text_shape.h"
+#include "../font_stage_io.h"
 
 // ── DirectWrite state ───────────────────────────────────────────────────────────────────────
 typedef struct BsFace {
@@ -522,4 +523,15 @@ uint64_t bloodshot_face_table(uint32_t slot, float *adv, uint64_t na,
   bool found = f != NULL;
   ReleaseSRWLockExclusive(&bs_lock);
   return found ? pairs + 1u : 0u;
+}
+
+uint64_t bloodshot_font_file_read(const uint8_t *path, uint64_t path_len,
+                                  uint8_t *out, uint64_t cap) {
+  return bs_font_file_read_impl(path, path_len, out, cap);
+}
+
+uint64_t bloodshot_font_stage_write(const uint8_t *name, uint64_t name_len,
+                                    const uint8_t *data, uint64_t data_len,
+                                    uint8_t *out_path, uint64_t out_cap) {
+  return bs_font_stage_write_impl(name, name_len, data, data_len, out_path, out_cap);
 }

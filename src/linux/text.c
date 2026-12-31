@@ -8,6 +8,7 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+#include "../font_stage_io.h"
 
 static _Thread_local FT_Library lib;
 static _Thread_local FT_Face faces[256], fallback;
@@ -538,3 +539,14 @@ uint64_t bloodshot_text_offsets(const uint8_t *s, uint64_t n, float size,
 }
 
 #include "project_type.h"
+
+uint64_t bloodshot_font_file_read(const uint8_t *path, uint64_t path_len,
+                                  uint8_t *out, uint64_t cap) {
+  return bs_font_file_read_impl(path, path_len, out, cap);
+}
+
+uint64_t bloodshot_font_stage_write(const uint8_t *name, uint64_t name_len,
+                                    const uint8_t *data, uint64_t data_len,
+                                    uint8_t *out_path, uint64_t out_cap) {
+  return bs_font_stage_write_impl(name, name_len, data, data_len, out_path, out_cap);
+}
