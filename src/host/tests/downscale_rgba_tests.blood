@@ -185,9 +185,66 @@ priv fn compare_rgba(got: [u8], want: [u8], src_a: [f32], n: u64) -> DiffStats {
     DiffStats { mae: sum / (n * 3).to_f32(), max_err: max_e, shadow_mae: sh_mae, shadow_max: sh_max }
 }
 
-priv fn downscale_scene(img_path: str, scale: BackingScale, rig: DownscaleWitness) -> Scene<DownscaleWitness> {
+/// Straight-alpha bilinear composite of a premultiplied-linear mip level (`mw x mw`) drawn at
+/// `dw x dw` over `bg` at `alpha`, matching `pkg/ui`'s 1-mip `RGBA8Unorm_sRGB` sampler.
+priv fn ref_mip_bilinear_rgba(mip: [u8], mw: u64, dw: u64, alpha: f32, bg: ui.Color, lut: [f32]) -> Vec<u8> {
+    let out = Vec.filled<u8>(dw * dw * 4, 255u8)
+    let scale = mw.to_f32() / dw.to_f32()
+    for dy in 0..dw {
+        let fy = (dy.to_f32() + 0.5) * scale - 0.5
+        let y0 = if fy < 0.0 { 0u64 } else { std.num.min<u64>(mw - 1, fy.floor().to_u64()) }
+        let y1 = std.num.min<u64>(mw - 1, y0 + 1)
+        let ty = if fy < 0.0 { 0.0 } else { ui.clamp01(fy - y0.to_f32()) }
+        for dx in 0..dw {
+            let fx = (dx.to_f32() + 0.5) * scale - 0.5
+            let x0 = if fx < 0.0 { 0u64 } else { std.num.min<u64>(mw - 1, fx.floor().to_u64()) }
+            let x1 = std.num.min<u64>(mw - 1, x0 + 1)
+            let tx = if fx < 0.0 { 0.0 } else { ui.clamp01(fx - x0.to_f32()) }
+            let (p00, p10) = ((y0 * mw + x0) * 4, (y0 * mw + x1) * 4)
+            let (p01, p11) = ((y1 * mw + x0) * 4, (y1 * mw + x1) * 4)
+            let (w00, w10) = ((1.0 - tx) * (1.0 - ty), tx * (1.0 - ty))
+            let (w01, w11) = ((1.0 - tx) * ty, tx * ty)
+            let a = (w00 * mip[p00 + 3].to_f32() + w10 * mip[p10 + 3].to_f32()
+                + w01 * mip[p01 + 3].to_f32() + w11 * mip[p11 + 3].to_f32()) / 255.0
+            let oa = a * alpha
+            let inv = 1.0 - oa
+            let o = (dy * dw + dx) * 4
+            let r = w00 * lut[mip[p00].to_u64()] + w10 * lut[mip[p10].to_u64()] + w01 * lut[mip[p01].to_u64()] + w11 * lut[mip[p11].to_u64()]
+            let g = w00 * lut[mip[p00 + 1].to_u64()] + w10 * lut[mip[p10 + 1].to_u64()] + w01 * lut[mip[p01 + 1].to_u64()] + w11 * lut[mip[p11 + 1].to_u64()]
+            let b = w00 * lut[mip[p00 + 2].to_u64()] + w10 * lut[mip[p10 + 2].to_u64()] + w01 * lut[mip[p01 + 2].to_u64()] + w11 * lut[mip[p11 + 2].to_u64()]
+            out[o] = ui.linear_to_srgb_u8(r * oa + bg.r * inv)
+            out[o + 1] = ui.linear_to_srgb_u8(g * oa + bg.g * inv)
+            out[o + 2] = ui.linear_to_srgb_u8(b * oa + bg.b * inv)
+        }
+    }
+    out
+}
+
+priv fn pure_shadow_max_err(got: [u8], want: [u8], src_a: [f32], dw: u64) -> u32 {
+    let scale = 1024.0 / dw.to_f32()
+    let max_e: u32 = 0u32
+    for dy in 0..dw {
+        let sy = (dy.to_f32() + 0.5) * scale
+        for dx in 0..dw {
+            let sx = (dx.to_f32() + 0.5) * scale
+            let i = dy * dw + dx
+            if !(src_a[i] > 0.05 && src_a[i] < 0.90) { continue }
+            if rrect_sdf(sx, sy, 512.0, 492.0, 320.0, 112.0) <= 8.0 { continue }
+            let p = i * 4
+            for c in 0..3u64 {
+                let g = got[p + c].to_u32()
+                let w = want[p + c].to_u32()
+                let d = if g >= w { g - w } else { w - g }
+                if d > max_e { max_e = d }
+            }
+        }
+    }
+    max_e
+}
+
+priv fn downscale_scene_px(img_path: str, side_px: u32, scale: BackingScale, rig: DownscaleWitness) -> Scene<DownscaleWitness> {
     let spec = CanvasSpec {
-        width_px: EvenPx(168u32), height_px: EvenPx(168u32), scale,
+        width_px: EvenPx(side_px), height_px: EvenPx(side_px), scale,
         ..CanvasSpec.hd1080p60()
     }
     Scene<DownscaleWitness> {
@@ -209,42 +266,73 @@ test "bloodshot.capture: draw_image_ss16 and Stage.image match premultiplied-lin
         std.sys.Fs.write(src_path, bloodshot.measure.encode_png_rgba(1024u32, 1024u32, synth.view_of()))?
         // Decode through the same host path so the reference matches the exact uploaded RGBA8 bytes.
         let dec_src = decode_image_rgba(src_path)?
+        let lut = build_srgb_lut()
         let bg_rgb: u32 = 0xbabcc2u32
         let bg = ui.Color.from_rgb(bg_rgb, 1.0)
         let (ref_100, src_a) = ref_composite_rgba(dec_src.rgba.view_of(), 1024, 168, 1.0, bg)
         let (ref_035, _) = ref_composite_rgba(dec_src.rgba.view_of(), 1024, 168, 0.35, bg)
         let n = 168u64 * 168u64
 
+        // Direct `downsample_rgba_area` stays exact against the single-pass 1024 -> 168 box filter.
+        let exact_168 = downsample_rgba_area(dec_src.rgba.view_of(), 1024, 1024, 168, 168, lut.view_of())
+        let exact_comp = ref_mip_bilinear_rgba(exact_168.view_of(), 168, 168, 1.0, bg, lut.view_of())
+        let d_exact = compare_rgba(exact_comp.view_of(), ref_100.view_of(), src_a.view_of(), n)
+        assert d_exact.mae <= 1.0 && d_exact.max_err <= 4u32 && d_exact.shadow_max <= 3u32
+
+        // Exact 2x mip level (1024 -> 128, level 3) matches the single-pass premultiplied-linear box filter.
+        let (ref_128_100, src_a_128) = ref_composite_rgba(dec_src.rgba.view_of(), 1024, 128, 1.0, bg)
+        let (ref_128_035, _) = ref_composite_rgba(dec_src.rgba.view_of(), 1024, 128, 0.35, bg)
+        let p_128_100 = "$root/ss16_128_100.png"
+        let sc_128_100 = downscale_scene_px(src_path, 128u32, .OneX, DownscaleWitness { alpha: 1.0, use_ss16: true, layered: false, size_pt: 128.0, bg_rgb })
+        render_still(sc_128_100, sc_128_100.spec, 0, p_128_100)?
+        let d_128_100 = compare_rgba(decode_image_rgba(p_128_100)?.rgba.view_of(), ref_128_100.view_of(), src_a_128.view_of(), 128 * 128)
+        let p_128_035 = "$root/ss16_128_035.png"
+        let sc_128_035 = downscale_scene_px(src_path, 128u32, .OneX, DownscaleWitness { alpha: 0.35, use_ss16: true, layered: false, size_pt: 128.0, bg_rgb })
+        render_still(sc_128_035, sc_128_035.spec, 0, p_128_035)?
+        let d_128_035 = compare_rgba(decode_image_rgba(p_128_035)?.rgba.view_of(), ref_128_035.view_of(), src_a_128.view_of(), 128 * 128)
+        assert d_128_100.mae <= 1.0 && d_128_100.max_err <= 4u32 && d_128_100.shadow_max <= 3u32
+        assert d_128_035.mae <= 1.0 && d_128_035.max_err <= 4u32 && d_128_035.shadow_max <= 3u32
+
+        // Non-power-of-2 1024 -> 168 snaps to the [1x, 2x) premultiplied-linear 256x256 mip level.
+        let m512 = downsample_rgba_area(dec_src.rgba.view_of(), 1024, 1024, 512, 512, lut.view_of())
+        let m256 = downsample_rgba_area(m512.view_of(), 512, 512, 256, 256, lut.view_of())
+        let mip_100 = ref_mip_bilinear_rgba(m256.view_of(), 256, 168, 1.0, bg, lut.view_of())
+        let mip_035 = ref_mip_bilinear_rgba(m256.view_of(), 256, 168, 0.35, bg, lut.view_of())
+
         let p_ss100 = "$root/ss16_100.png"
-        let sc_ss100 = downscale_scene(src_path, .OneX, DownscaleWitness { alpha: 1.0, use_ss16: true, layered: false, size_pt: 168.0, bg_rgb })
+        let sc_ss100 = downscale_scene_px(src_path, 168u32, .OneX, DownscaleWitness { alpha: 1.0, use_ss16: true, layered: false, size_pt: 168.0, bg_rgb })
         render_still(sc_ss100, sc_ss100.spec, 0, p_ss100)?
-        let d_ss100 = compare_rgba(decode_image_rgba(p_ss100)?.rgba.view_of(), ref_100.view_of(), src_a.view_of(), n)
+        let g_ss100 = decode_image_rgba(p_ss100)?.rgba
+        let d_ss100 = compare_rgba(g_ss100.view_of(), mip_100.view_of(), src_a.view_of(), n)
+        let d_ss100_box = compare_rgba(g_ss100.view_of(), ref_100.view_of(), src_a.view_of(), n)
 
         let p_ss035 = "$root/ss16_035.png"
-        let sc_ss035 = downscale_scene(src_path, .OneX, DownscaleWitness { alpha: 0.35, use_ss16: true, layered: false, size_pt: 168.0, bg_rgb })
+        let sc_ss035 = downscale_scene_px(src_path, 168u32, .OneX, DownscaleWitness { alpha: 0.35, use_ss16: true, layered: false, size_pt: 168.0, bg_rgb })
         render_still(sc_ss035, sc_ss035.spec, 0, p_ss035)?
-        let d_ss035 = compare_rgba(decode_image_rgba(p_ss035)?.rgba.view_of(), ref_035.view_of(), src_a.view_of(), n)
+        let g_ss035 = decode_image_rgba(p_ss035)?.rgba
+        let d_ss035 = compare_rgba(g_ss035.view_of(), mip_035.view_of(), src_a.view_of(), n)
+        let d_ss035_box = compare_rgba(g_ss035.view_of(), ref_035.view_of(), src_a.view_of(), n)
 
         let p_im100 = "$root/img_100.png"
-        let sc_im100 = downscale_scene(src_path, .OneX, DownscaleWitness { alpha: 1.0, use_ss16: false, layered: false, size_pt: 168.0, bg_rgb })
+        let sc_im100 = downscale_scene_px(src_path, 168u32, .OneX, DownscaleWitness { alpha: 1.0, use_ss16: false, layered: false, size_pt: 168.0, bg_rgb })
         render_still(sc_im100, sc_im100.spec, 0, p_im100)?
-        let d_im100 = compare_rgba(decode_image_rgba(p_im100)?.rgba.view_of(), ref_100.view_of(), src_a.view_of(), n)
+        let d_im100 = compare_rgba(decode_image_rgba(p_im100)?.rgba.view_of(), mip_100.view_of(), src_a.view_of(), n)
 
         // Retina2x (84 pt -> 168 px), FourX (42 pt -> 168 px), and layered GPU-canvas flush_canvas path.
         let p_2x = "$root/ss16_2x.png"
-        let sc_2x = downscale_scene(src_path, .Retina2x, DownscaleWitness { alpha: 1.0, use_ss16: true, layered: false, size_pt: 84.0, bg_rgb })
+        let sc_2x = downscale_scene_px(src_path, 168u32, .Retina2x, DownscaleWitness { alpha: 1.0, use_ss16: true, layered: false, size_pt: 84.0, bg_rgb })
         render_still(sc_2x, sc_2x.spec, 0, p_2x)?
-        let d_2x = compare_rgba(decode_image_rgba(p_2x)?.rgba.view_of(), ref_100.view_of(), src_a.view_of(), n)
+        let d_2x = compare_rgba(decode_image_rgba(p_2x)?.rgba.view_of(), mip_100.view_of(), src_a.view_of(), n)
 
         let p_4x = "$root/ss16_4x.png"
-        let sc_4x = downscale_scene(src_path, .FourX, DownscaleWitness { alpha: 1.0, use_ss16: true, layered: false, size_pt: 42.0, bg_rgb })
+        let sc_4x = downscale_scene_px(src_path, 168u32, .FourX, DownscaleWitness { alpha: 1.0, use_ss16: true, layered: false, size_pt: 42.0, bg_rgb })
         render_still(sc_4x, sc_4x.spec, 0, p_4x)?
-        let d_4x = compare_rgba(decode_image_rgba(p_4x)?.rgba.view_of(), ref_100.view_of(), src_a.view_of(), n)
+        let d_4x = compare_rgba(decode_image_rgba(p_4x)?.rgba.view_of(), mip_100.view_of(), src_a.view_of(), n)
 
         let p_lay = "$root/ss16_lay.png"
-        let sc_lay = downscale_scene(src_path, .OneX, DownscaleWitness { alpha: 0.35, use_ss16: true, layered: true, size_pt: 168.0, bg_rgb })
+        let sc_lay = downscale_scene_px(src_path, 168u32, .OneX, DownscaleWitness { alpha: 0.35, use_ss16: true, layered: true, size_pt: 168.0, bg_rgb })
         render_still(sc_lay, sc_lay.spec, 0, p_lay)?
-        let d_lay = compare_rgba(decode_image_rgba(p_lay)?.rgba.view_of(), ref_035.view_of(), src_a.view_of(), n)
+        let d_lay = compare_rgba(decode_image_rgba(p_lay)?.rgba.view_of(), mip_035.view_of(), src_a.view_of(), n)
 
         assert d_ss100.mae <= 1.0 && d_ss100.max_err <= 4u32 && d_ss100.shadow_max <= 3u32
         assert d_ss035.mae <= 1.0 && d_ss035.max_err <= 4u32 && d_ss035.shadow_max <= 3u32
@@ -252,6 +340,8 @@ test "bloodshot.capture: draw_image_ss16 and Stage.image match premultiplied-lin
         assert d_2x.mae <= 1.0 && d_2x.max_err <= 4u32
         assert d_4x.mae <= 1.0 && d_4x.max_err <= 4u32
         assert d_lay.mae <= 1.5 && d_lay.max_err <= 6u32
+        assert d_ss100_box.mae <= 3.0 && pure_shadow_max_err(g_ss100.view_of(), ref_100.view_of(), src_a.view_of(), 168) <= 3u32
+        assert d_ss035_box.mae <= 1.5 && pure_shadow_max_err(g_ss035.view_of(), ref_035.view_of(), src_a.view_of(), 168) <= 3u32
     }
 }
 test "bloodshot.capture: mip cache target dims, clear-texel bleed, and slot recycling" {
