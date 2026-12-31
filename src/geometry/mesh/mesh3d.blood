@@ -43,6 +43,8 @@ pub struct Geometry3D {
     pub map_count: u32 = 0u32
     /// Incremented whenever `Geometry3D.rewind` shrinks at least one stream.
     pub generation: u64 = 0u64
+    /// Most recent `Geometry3D.add` rejection as `(slot, reason)`, for diagnostics.
+    pub last_rejection: Option<(u64, str)> = .None
 }
 
 // A dense ID remains exactly representable in an f32 packet even after
@@ -121,23 +123,106 @@ priv fn mesh3d_bounds_ok(nv: u64, ni: u64, g_verts: u64, g_indices: u64, g_spans
         ni <= MESH_BANK_MAX && g_indices <= MESH_BANK_MAX - ni && g_spans <= MESH_BANK_MAX - 4
 }
 
-priv fn mesh3d_valid(g: Geometry3D, mesh: Mesh3D) -> bool {
+@derive(Copy)
+priv enum MeshAttr {
+    PosX
+    PosY
+    PosZ
+    NormalX
+    NormalY
+    NormalZ
+    UvU
+    UvV
+}
+
+@derive(Copy)
+priv enum MeshFaultKind {
+    EmptyPositions
+    EmptyIndices
+    NonTriangleIndices { count: u64 }
+    NormalCount { got: u64, expected: u64 }
+    UvCount { got: u64, expected: u64 }
+    BankLimit { verts: u64, indices: u64 }
+    IndexOutOfBounds { index_pos: u64, value: u32, verts: u64 }
+    NonFinite { vertex: u64, attr: MeshAttr, value: f32 }
+}
+
+@derive(Copy)
+priv struct MeshFault {
+    slot: u64
+    kind: MeshFaultKind
+}
+
+priv fn mesh_attr_name(attr: MeshAttr) -> str {
+    match attr {
+        .PosX => "position.x"
+        .PosY => "position.y"
+        .PosZ => "position.z"
+        .NormalX => "normal.x"
+        .NormalY => "normal.y"
+        .NormalZ => "normal.z"
+        .UvU => "uv.u"
+        .UvV => "uv.v"
+    }
+}
+
+priv fn mesh_fault_detail(fault: MeshFault) -> str {
+    match fault.kind {
+        .EmptyPositions => "empty mesh (0 positions)"
+        .EmptyIndices => "empty index buffer (0 indices)"
+        .NonTriangleIndices { count } => "index count $count is not a multiple of 3"
+        .NormalCount { got, expected } => "normal count $got does not match $expected positions"
+        .UvCount { got, expected } => "uv count $got does not match $expected positions"
+        .BankLimit { verts, indices } => "geometry bank overflow or misalignment ($verts vertices, $indices indices)"
+        .IndexOutOfBounds { index_pos, value, verts } => "index[$index_pos]=$value out of bounds for $verts vertices"
+        .NonFinite { vertex, attr, value } => "non-finite ${mesh_attr_name(attr)} ($value) at vertex $vertex"
+    }
+}
+
+priv fn vertex_non_finite_attr(p: V3, nm: V3, uv: UV3D) -> Option<(MeshAttr, f32)> {
+    if !is_finite_f32_bits(p.x) { return .Some((.PosX, p.x)) }
+    if !is_finite_f32_bits(p.y) { return .Some((.PosY, p.y)) }
+    if !is_finite_f32_bits(p.z) { return .Some((.PosZ, p.z)) }
+    if !is_finite_f32_bits(nm.x) { return .Some((.NormalX, nm.x)) }
+    if !is_finite_f32_bits(nm.y) { return .Some((.NormalY, nm.y)) }
+    if !is_finite_f32_bits(nm.z) { return .Some((.NormalZ, nm.z)) }
+    if !is_finite_f32_bits(uv.u) { return .Some((.UvU, uv.u)) }
+    if !is_finite_f32_bits(uv.v) { return .Some((.UvV, uv.v)) }
+    .None
+}
+
+priv fn mesh3d_fault(g: Geometry3D, mesh: Mesh3D) -> Option<MeshFault> {
+    let slot = g.spans.len() / 4
     let pos = mesh.positions.view_of()
     let nrm = mesh.normals.view_of()
     let uvs = mesh.uvs.view_of()
     let idx = mesh.indices.view_of()
-    let n = pos.len; let ni = idx.len
-    if nrm.len != n || uvs.len != n ||
-       !mesh3d_bounds_ok(n, ni, g.vertices.len(), g.indices.len(), g.spans.len()) { return false }
-    let n_lim = n.to_u32()
-    for j in 0..ni { if idx[j] >= n_lim { return false } }
-    for i in 0..n {
-        let p = pos[i]; let nm = nrm[i]; let uv = uvs[i]
-        if !is_finite_f32_bits(p.x) || !is_finite_f32_bits(p.y) || !is_finite_f32_bits(p.z) ||
-           !is_finite_f32_bits(nm.x) || !is_finite_f32_bits(nm.y) || !is_finite_f32_bits(nm.z) ||
-           !is_finite_f32_bits(uv.u) || !is_finite_f32_bits(uv.v) { return false }
+    let n = pos.len
+    let ni = idx.len
+    if n == 0 { return .Some(MeshFault { slot, kind: .EmptyPositions }) }
+    if ni == 0 { return .Some(MeshFault { slot, kind: .EmptyIndices }) }
+    if ni % 3 != 0 { return .Some(MeshFault { slot, kind: .NonTriangleIndices { count: ni } }) }
+    if nrm.len != n { return .Some(MeshFault { slot, kind: .NormalCount { got: nrm.len, expected: n } }) }
+    if uvs.len != n { return .Some(MeshFault { slot, kind: .UvCount { got: uvs.len, expected: n } }) }
+    if !mesh3d_bounds_ok(n, ni, g.vertices.len(), g.indices.len(), g.spans.len()) {
+        return .Some(MeshFault { slot, kind: .BankLimit { verts: n, indices: ni } })
     }
-    true
+    let n_lim = n.to_u32()
+    for j in 0..ni {
+        if idx[j] >= n_lim {
+            return .Some(MeshFault { slot, kind: .IndexOutOfBounds { index_pos: j, value: idx[j], verts: n } })
+        }
+    }
+    for i in 0..n {
+        if vertex_non_finite_attr(pos[i], nrm[i], uvs[i]) is .Some((attr, value)) {
+            return .Some(MeshFault { slot, kind: .NonFinite { vertex: i, attr, value } })
+        }
+    }
+    .None
+}
+
+priv fn mesh3d_valid(g: Geometry3D, mesh: Mesh3D) -> bool {
+    mesh3d_fault(g, mesh) is .None
 }
 
 priv fn append_interleaved_pose(mut out: Vec<f32>, pos: [V3], nrm: [V3], uvs: [UV3D]) {
@@ -175,9 +260,13 @@ priv fn geometry_add_validated(mut g: Geometry3D, move mesh: Mesh3D) -> MeshId {
 
 /// Append an indexed triangle mesh. Invalid meshes (empty, non-triangle indices, mismatched
 /// attribute lengths, out-of-bounds indices, non-finite attributes, or bank overflow/misalignment)
-/// leave `g` untouched and return sentinel `MeshId { index: 0xFFFF_FFFF }`.
+/// leave `g`'s geometry streams untouched, record the rejection reason for validation/capture
+/// diagnostics, and return sentinel `MeshId { index: 0xFFFF_FFFF }`.
 pub fn Geometry3D.add(mut g: Geometry3D, move mesh: Mesh3D) -> MeshId {
-    if !mesh3d_valid(g, mesh) { return MeshId { index: MESH_INVALID_ID } }
+    if mesh3d_fault(g, mesh) is .Some(fault) {
+        g.last_rejection = .Some((fault.slot, mesh_fault_detail(fault)))
+        return MeshId { index: MESH_INVALID_ID }
+    }
     geometry_add_validated(mut g, move mesh)
 }
 
@@ -190,21 +279,36 @@ pub fn Geometry3D.add(mut g: Geometry3D, move mesh: Mesh3D) -> MeshId {
 /// original shading normals, useful for translating individual droplets.
 pub fn Geometry3D.shutter_mesh(mut g: Geometry3D, move open: Mesh3D, positions: [V3], normals: [V3]) -> MeshId fails { Error } {
     let n = open.positions.len()
-    if !mesh3d_valid(g, open) || positions.len != n || (normals.len != 0 && normals.len != n) ||
+    if mesh3d_fault(g, open) is .Some(fault) {
+        fail err(ErrorKind.Verify, "Scene3D: two poses must share one complete triangle mesh (${mesh_fault_detail(fault)})")
+    }
+    if positions.len != n || (normals.len != 0 && normals.len != n) ||
        n > 268435455 || g.vertices.len() > MESH_BANK_MAX - n * 16 {
         fail err(ErrorKind.Verify,"Scene3D: two poses must share one complete triangle mesh")
     }
     for i in 0..n {
         let ep = positions[i]
-        if !is_finite_f32_bits(ep.x) || !is_finite_f32_bits(ep.y) || !is_finite_f32_bits(ep.z) {
-            fail err(ErrorKind.Verify,"Scene3D: shutter endpoint poses must be finite")
+        if !is_finite_f32_bits(ep.x) {
+            fail err(ErrorKind.Verify, "Scene3D: shutter endpoint poses must be finite (non-finite position.x (${ep.x}) at vertex $i)")
+        }
+        if !is_finite_f32_bits(ep.y) {
+            fail err(ErrorKind.Verify, "Scene3D: shutter endpoint poses must be finite (non-finite position.y (${ep.y}) at vertex $i)")
+        }
+        if !is_finite_f32_bits(ep.z) {
+            fail err(ErrorKind.Verify, "Scene3D: shutter endpoint poses must be finite (non-finite position.z (${ep.z}) at vertex $i)")
         }
     }
     if normals.len != 0 {
         for i in 0..n {
             let en = normals[i]
-            if !is_finite_f32_bits(en.x) || !is_finite_f32_bits(en.y) || !is_finite_f32_bits(en.z) {
-                fail err(ErrorKind.Verify,"Scene3D: shutter endpoint poses must be finite")
+            if !is_finite_f32_bits(en.x) {
+                fail err(ErrorKind.Verify, "Scene3D: shutter endpoint poses must be finite (non-finite normal.x (${en.x}) at vertex $i)")
+            }
+            if !is_finite_f32_bits(en.y) {
+                fail err(ErrorKind.Verify, "Scene3D: shutter endpoint poses must be finite (non-finite normal.y (${en.y}) at vertex $i)")
+            }
+            if !is_finite_f32_bits(en.z) {
+                fail err(ErrorKind.Verify, "Scene3D: shutter endpoint poses must be finite (non-finite normal.z (${en.z}) at vertex $i)")
             }
         }
     }
