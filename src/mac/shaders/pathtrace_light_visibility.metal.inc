@@ -221,6 +221,10 @@ inline void shadow_use_solid(device const Object *objects,device const MapBank &
         }
         float eta=medium_eta(objects,bsdfMedia,cur,hitId,hitPrio,effIor,front,false,0.f);
         freeOk=abs(eta-1.f)<1e-4f;
+        if (has_dispersion && freeOk) {
+            float dIor=o.optic.z>0.f ? cauchy(effIor,o.optic.z,.45f) : effIor;
+            freeOk=abs(medium_eta(objects,bsdfMedia,cur,hitId,hitPrio,dIor,front,true,.45f)-1.f)<1e-4f;
+        }
     }
     if (front) medium_push(bsdfMedia,hitId,hitPrio);
     else medium_remove(bsdfMedia,hitId);
