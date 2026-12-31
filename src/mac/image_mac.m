@@ -1,6 +1,7 @@
 // Still images for bloodshot on macOS, each decoded into a slot as straight-alpha sRGB RGBA8:
 //
 // - `bloodshot_image_open_slice`: an ImageIO still (PNG, JPEG, WebP, HEIC).
+// - `bloodshot_image_open_raw_slice`: same, preserving raw encoded RGB/gray code values.
 // - `bloodshot_sfsymbol_open_slice`: an Apple SF Symbol (AppKit `NSImage` system symbol with an
 //   `NSImageSymbolConfiguration` point size and weight) rasterised at the asked pixels per point
 //   (4 = twice Retina) and tinted flat.
@@ -386,7 +387,7 @@ static uint8_t *image_pixels(CGImageRef img, uint32_t orientation, NSData *strai
         return NULL;
     }
 
-    if (material && material_copy_raw(img, straight, w, h, rgba)) {
+    if (material && orientation <= 1 && material_copy_raw(img, straight, w, h, rgba)) {
         CGImageRelease(img);
         return rgba;
     }
@@ -420,6 +421,7 @@ static uint8_t *image_pixels(CGImageRef img, uint32_t orientation, NSData *strai
             return NULL;
         }
         CGContextSetBlendMode(gctx, kCGBlendModeCopy);
+        CGContextConcatCTM(gctx, image_transform(orientation, rawW, rawH));
         CGContextDrawImage(gctx, CGRectMake(0.0, 0.0, rawW, rawH), raw);
         CGContextRelease(gctx);
         CGImageRelease(raw);
@@ -577,12 +579,8 @@ bool bs_image_decode_linear_rgba16f(const char *path, BsHalf **out_px,
     }
 }
 
-BLOODSHOT_EXPORT uint64_t bloodshot_image_open_slice(
-    const uint8_t *path_ptr,
-    uint64_t path_len,
-    uint64_t *meta_ptr,
-    uint64_t meta_len
-) {
+static uint64_t image_open_slice(const uint8_t *path_ptr, uint64_t path_len,
+                                 uint64_t *meta_ptr, uint64_t meta_len, bool raw_rgb) {
     if (!path_ptr || path_len == 0uLL || path_len > (uint64_t)UINT32_MAX || memchr(path_ptr, 0, path_len)) {
         bs_media_set_error("invalid image path slice");
         return 0uLL;
@@ -620,9 +618,19 @@ BLOODSHOT_EXPORT uint64_t bloodshot_image_open_slice(
         if (!img) return 0uLL;
 
         size_t w, h;
-        uint8_t *rgba = image_pixels(img, orientation, straight, false, &w, &h);
+        uint8_t *rgba = image_pixels(img, orientation, straight, raw_rgb, &w, &h);
         return rgba ? image_store_slot(rgba, w, h, meta_ptr) : 0;
     }
+}
+
+BLOODSHOT_EXPORT uint64_t bloodshot_image_open_slice(
+    const uint8_t *path_ptr, uint64_t path_len, uint64_t *meta_ptr, uint64_t meta_len) {
+    return image_open_slice(path_ptr, path_len, meta_ptr, meta_len, false);
+}
+
+BLOODSHOT_EXPORT uint64_t bloodshot_image_open_raw_slice(
+    const uint8_t *path_ptr, uint64_t path_len, uint64_t *meta_ptr, uint64_t meta_len) {
+    return image_open_slice(path_ptr, path_len, meta_ptr, meta_len, true);
 }
 
 // Renders the Apple SF Symbol `name` into a decoded-image slot (straight-alpha sRGB RGBA8, the

@@ -1,0 +1,556 @@
+/// Fetch and verify external SFZ instrument packs listed in a TSV manifest into
+/// gitignored `assets/instruments/<slug>/`.
+///
+/// Uses `std` only (plus `curl` for HTTPS downloads and `unzip`/`tar` for archive
+/// extraction). Refuses unpinned (`PENDING`) entries, non-HTTPS URLs, SHA-256
+/// mismatches, path-traversal entries, and symlinks or non-regular files.
+namespace tools.fetch_instruments
+
+priv const CHUNK_BYTES: u64 = 1024 * 1024
+priv const MANIFEST_REL: str = "assets/instruments/manifest.tsv"
+priv const DEST_REL: str = "assets/instruments"
+
+priv const USAGE: str = """
+    Usage: blood run tools/fetch_instruments.blood -- [options] [pack...]
+
+    Options:
+      --manifest PATH   Read pack definitions from PATH (default: assets/instruments/manifest.tsv)
+      --dest DIR        Install/check packs under DIR (default: assets/instruments)
+      --list            List packs in the manifest and their pin status
+      --check           Verify installed packs against pinned SHA-256 checksums
+      -h, --help        Show this help message
+
+    Manifest format (tab-separated, `#` comments allowed):
+      slug	license	sha256	url	notes
+    """
+
+@derive(Copy, std.Eq)
+priv enum Mode { Fetch, List, Check }
+
+priv struct Pack {
+    priv slug: str,
+    priv license: str,
+    priv sha256: str,
+    priv url: str,
+    priv notes: str,
+}
+
+priv struct Refused { priv detail: str }
+priv fn refused(detail: str) -> Refused { Refused { detail: detail.clone() } }
+
+// ── Validation & TSV manifest ──────────────────────────────────────────────────────────────────
+
+priv fn strip_cr(s: str) -> str {
+    if s.ends_with("\r") { s[0..s.len() - 1].clone() } else { s.clone() }
+}
+
+priv fn strip_ascii_space(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_space(b) { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn is_valid_sha256(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64 {
+        if !std.text.is_ascii_hexdigit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_valid_slug(slug: str) -> bool {
+    if slug.is_empty() || slug.len() > 128 || slug.contains("..") { return false }
+    if !std.text.is_ascii_alnum(slug.byte(0)) { return false }
+    for i in 1..slug.len() {
+        let b = slug.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn is_https_url(url: str) -> bool {
+    if !url.starts_with("https://") { return false }
+    let p = std.url.parse(url) catch { std.Malformed { .. } => return false }
+    p.scheme == "https" && p.host.len() > 0
+}
+
+/// Splits one TSV row into 5 fields, keeping any extra tabs inside `notes`.
+priv fn parse_row(raw: str) -> Pack {
+    let line = strip_cr(raw)
+    let fields: Vec<str> = Vec.filled(5, "")
+    let pos: u64 = 0
+    let col: u64 = 0
+    while col < 4 {
+        let tab = line.find_from("\t", pos) catch { NotFound { .. } => break }
+        fields[col] = line[pos..tab].clone()
+        pos = tab + 1
+        col += 1
+    }
+    fields[col] = line[pos..].clone()
+    Pack {
+        slug: fields[0].clone(),
+        license: fields[1].clone(),
+        sha256: fields[2].clone(),
+        url: fields[3].clone(),
+        notes: fields[4].clone(),
+    }
+}
+
+/// Parses TSV manifest rows, skipping blank lines, `#` comments, and the `slug` header row.
+priv fn parse_manifest(text: str) -> Vec<Pack> {
+    let rows: Vec<Pack> = []
+    for raw in text.split("\n") {
+        let row = parse_row(raw)
+        if row.slug.is_empty() || row.slug.starts_with("#") || row.slug == "slug" { continue }
+        rows.push(move row)
+    }
+    rows
+}
+
+priv fn lookup_pack(rows: [Pack], want: str) -> Option<u64> {
+    for i in 0..rows.len() {
+        if rows[i].slug == want { return .Some(i) }
+    }
+    .None
+}
+
+// ── Files & SHA-256 ────────────────────────────────────────────────────────────────────────────
+
+priv fn join_path(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+priv fn is_kind(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return false
+    }).kind == kind
+}
+
+priv fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let h = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
+    loop {
+        buf.clear()
+        if std.sys.Fs.read_some(fd, mut buf)? == 0 { break }
+        h.update(buf.view_of())
+    }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn read_stamp(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_kind(path, .File) { return .None }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    .Some(std.text.ascii_lower_str(strip_ascii_space(raw)))
+}
+
+priv fn create_stage_dir(dest_root: str, slug: str) -> (str, i32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(slug)
+    loop (n: u64 = nonce) {
+        let stage = join_path(dest_root, ".tmp-$slug-$pid-$n")
+        let made = try { std.sys.Fs.create_dir_mode(stage, 448u32)?; true } catch {
+            std.sys.IoError { kind: .Exists, .. } => false
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        }
+        if made { return (stage, pid) }
+        continue(n + 1)
+    }
+}
+
+priv fn ensure_under_dest(dest: str, path: str, label: str) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let is_link = try { std.sys.Fs.lstat(path)?.kind == .Symlink } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false
+        std.sys.IoError { kind, path: p } => fail std.sys.IoError { kind, path: p }
+    }
+    if is_link { fail refused("$label: refusing symlink inside destination") }
+    if !std.path.is_under_in(std.path.host_flavor(), std.sys.Fs.resolve(path)?, dest) {
+        fail refused("$label: path escapes destination '$dest'")
+    }
+}
+
+// ── Safe archive inspection & extraction ───────────────────────────────────────────────────────
+
+priv fn check_archive_member(raw: str) fails { Refused } {
+    let name = strip_cr(raw)
+    if name.is_empty() { return }
+    let b0 = name.byte(0)
+    let has_drive = name.len() >= 2 && std.text.is_ascii_alpha(b0) && name.byte(1) == ':'
+    if b0 == '/' || b0 == '\\' || has_drive {
+        fail refused("unsafe archive entry: '$name'")
+    }
+    let start: u64 = 0
+    for i in 0..=name.len() {
+        if i < name.len() && name.byte(i) == 0 {
+            fail refused("unsafe archive entry: '$name'")
+        }
+        if i == name.len() || name.byte(i) == '/' || name.byte(i) == '\\' {
+            if name[start..i] == ".." {
+                fail refused("archive path escapes destination: '$name'")
+            }
+            start = i + 1
+        }
+    }
+}
+
+priv fn check_member_names(listing: str) fails { Refused } {
+    for raw in listing.split("\n") {
+        let name = strip_cr(raw)
+        if !name.is_empty() { check_archive_member(name)? }
+    }
+}
+
+/// Validates `unzip -Z -s` output (dropping its 2 header lines and 1 summary trailer line).
+priv fn check_zip_listing(listing: str) fails { Refused } {
+    let lines: Vec<str> = []
+    for raw in listing.split("\n") { lines.push(strip_cr(raw)) }
+    if lines.len() > 0 && lines[lines.len() - 1].is_empty() {
+        let _ = lines.pop() ?? ""
+    }
+    if lines.len() <= 3 { return }
+    for i in 2..lines.len() - 1 {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let mode = line.byte(0)
+        if mode == 'l' { fail refused("refusing symlink in zip: '$line'") }
+        // Info-ZIP prints '?' when a zip writer omitted Unix file-type bits (extracted as a file).
+        if mode != '-' && mode != 'd' && mode != '?' {
+            fail refused("refusing non-regular entry in zip: '$line'")
+        }
+    }
+}
+
+/// Validates `tar -tvf` output so only regular files and directories are extracted.
+priv fn check_tar_listing(listing: str) fails { Refused } {
+    for raw in listing.split("\n") {
+        let line = strip_cr(raw)
+        if line.is_empty() { continue }
+        let mode = line.byte(0)
+        if mode != '-' && mode != 'd' {
+            fail refused("refusing non-regular entry in tar: '$line'")
+        }
+    }
+}
+
+/// Defense in depth: rejects any symlink or special file surviving extraction.
+priv fn reject_non_regular_tree(dir: str) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let stack: Vec<str> = [dir.clone()]
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? ""
+        for entry in std.sys.Fs.list(cur)? {
+            let child = join_path(cur, entry.name)
+            match std.sys.Fs.lstat(child)?.kind {
+                .File => {}
+                .Dir => stack.push(move child)
+                .Symlink | .Other => fail refused("refusing non-regular extracted entry: '$child'")
+            }
+        }
+    }
+}
+
+priv fn run_tool(program: str, args: [str]) -> Option<std.sys.Output>
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    let owned: Vec<str> = []
+    for a in args { owned.push(a.clone()) }
+    cmd.args = move owned
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+    .Some(out)
+}
+
+priv fn run_tool_ok(program: str, args: [str], action: str) -> str
+    needs { std.sys.Process } fails { Refused, std.sys.IoError } {
+    let .Some(out) = run_tool(program, args)? else { fail refused("$program is required to $action") }
+    match out.status {
+        .Code { code: 0 } => out.stdout.clone()
+        other => {
+            let said = out.stderr.trim()
+            fail refused(if said.len() > 0 { "$action failed: $said" } else { "$action failed ($other)" })
+        }
+    }
+}
+
+priv fn exited_zero(out: Option<std.sys.Output>) -> bool {
+    if out is .Some(o) { o.status is .Code { code: 0 } } else { false }
+}
+
+priv fn unpack_safe(archive: str, out_dir: str, url: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Refused, std.sys.IoError } {
+    let lower_url = std.text.ascii_lower_str(url)
+    std.sys.Fs.make_dir_all(out_dir)?
+    if exited_zero(run_tool("unzip", ["-tqq", archive.clone()])?) {
+        let verbose = run_tool_ok("unzip", ["-Z", "-s", archive.clone()], "inspect zip")?
+        check_zip_listing(verbose)?
+        let names = run_tool_ok("unzip", ["-Z1", archive.clone()], "list zip")?
+        check_member_names(names)?
+        let _ = run_tool_ok("unzip", ["-qq", "-o", archive.clone(), "-d", out_dir.clone()], "extract zip")?
+    } else {
+        let tar_bin = ""
+        if exited_zero(run_tool("tar", ["-tf", archive.clone()])?) {
+            tar_bin = "tar"
+        } else if std.os.target() is .Windows {
+            // Git for Windows omits unzip and ships GNU tar (no .zip); System32/tar.exe is bsdtar.
+            let win_dir = std.sys.Env.var("WINDIR") ?? (std.sys.Env.var("windir") ?? "C:\\Windows")
+            let cand = join_path(win_dir, "System32\\tar.exe")
+            if is_kind(cand, .File) && exited_zero(run_tool(cand, ["-tf", archive.clone()])?) {
+                tar_bin = cand
+            }
+        }
+        if tar_bin.is_empty() { fail refused("unsupported archive format for $lower_url") }
+        let verbose = run_tool_ok(tar_bin, ["-tvf", archive.clone()], "inspect tar")?
+        check_tar_listing(verbose)?
+        let names = run_tool_ok(tar_bin, ["-tf", archive.clone()], "list tar")?
+        check_member_names(names)?
+        let _ = run_tool_ok(tar_bin, ["-xf", archive.clone(), "-C", out_dir.clone()], "extract tar")?
+    }
+    reject_non_regular_tree(out_dir)?
+}
+
+// ── Commands & CLI ─────────────────────────────────────────────────────────────────────────────
+
+priv fn run_list(rows: [Pack], dest: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${pad_right("SLUG", 16)} ${pad_right("LICENSE", 10)} ${pad_right("STATUS", 10)} NOTES\n")?
+    for row in rows {
+        let status = "PENDING"
+        if row.sha256 != "PENDING" && row.url != "PENDING" && is_valid_sha256(row.sha256) {
+            let want = std.text.ascii_lower_str(row.sha256)
+            let stamp = join_path(join_path(dest, row.slug), ".sha256")
+            status = if (read_stamp(stamp) ?? "") == want { "installed" } else { "pinned" }
+        }
+        std.sys.Stdio.write_out("${pad_right(row.slug, 16)} ${pad_right(row.license, 10)} ${pad_right(status, 10)} ${row.notes}\n")?
+    }
+    0
+}
+
+priv fn run_check(rows: [Pack], dest: str, packs: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let chosen: Vec<u64> = []
+    if packs.is_empty() {
+        for i in 0..rows.len() { chosen.push(i) }
+    } else {
+        for want in packs {
+            let .Some(i) = lookup_pack(rows, want) else {
+                std.sys.Stdio.eprintln("fetch-instruments: unknown pack '$want'")
+                return 1
+            }
+            chosen.push(i)
+        }
+    }
+    let ok: u64 = 0
+    let pending: u64 = 0
+    let bad: u64 = 0
+    for i in chosen {
+        let row = rows[i]
+        if row.sha256 == "PENDING" || row.url == "PENDING" {
+            std.sys.Stdio.write_out("PENDING   ${row.slug} (unpinned; update manifest before fetching)\n")?
+            pending += 1
+            continue
+        }
+        if !is_valid_sha256(row.sha256) {
+            std.sys.Stdio.eprintln("INVALID   ${row.slug} (manifest sha256 is not 64 hex chars)")
+            bad += 1
+            continue
+        }
+        let want_sha = std.text.ascii_lower_str(row.sha256)
+        let pack_dir = join_path(dest, row.slug)
+        let .Some(got_sha) = read_stamp(join_path(pack_dir, ".sha256")) else {
+            std.sys.Stdio.eprintln("MISSING   ${row.slug} (not installed at $pack_dir)")
+            bad += 1
+            continue
+        }
+        if !std.crypto.ct_eq(got_sha, want_sha) {
+            std.sys.Stdio.eprintln("MISMATCH  ${row.slug} (expected $want_sha, got $got_sha)")
+            bad += 1
+            continue
+        }
+        std.sys.Stdio.write_out("OK        ${row.slug} ($want_sha)\n")?
+        ok += 1
+    }
+    std.sys.Stdio.write_out("fetch-instruments: check complete ($ok ok, $pending pending, $bad failed)\n")?
+    if bad == 0 { 0 } else { 1 }
+}
+
+priv fn install_pack(row: Pack, manifest_path: str, dest: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Refused, std.sys.IoError } {
+    if !is_valid_slug(row.slug) { fail refused("invalid slug '${row.slug}'") }
+    if row.sha256 == "PENDING" || row.url == "PENDING" {
+        fail refused("refusing to download '${row.slug}': sha256/url is PENDING in $manifest_path")
+    }
+    if !is_valid_sha256(row.sha256) {
+        fail refused("refusing to download '${row.slug}': sha256 must be 64 hex chars")
+    }
+    if !is_https_url(row.url) {
+        fail refused("refusing to download '${row.slug}': url must use https://")
+    }
+    let want_sha = std.text.ascii_lower_str(row.sha256)
+    let target = join_path(dest, row.slug)
+    ensure_under_dest(dest, target, row.slug)?
+    if read_stamp(join_path(target, ".sha256")) is .Some(got) && std.crypto.ct_eq(got, want_sha) {
+        std.sys.Stdio.write_out("fetch-instruments: '${row.slug}' already installed and matches $want_sha\n")?
+        return
+    }
+    let (tmp_dir, pid) = create_stage_dir(dest, row.slug)?
+    defer { std.sys.Fs.remove_tree(tmp_dir) ?? () }
+    let backup = join_path(dest, ".bak-${row.slug}-$pid")
+    ensure_under_dest(dest, tmp_dir, row.slug)?
+    ensure_under_dest(dest, backup, row.slug)?
+    let archive = join_path(tmp_dir, "archive")
+    let stage = join_path(tmp_dir, "stage")
+    std.sys.Stdio.write_out("fetch-instruments: downloading '${row.slug}' (${row.license})...\n")?
+    let .Some(ran) = run_tool("curl", [
+        "-q", "-g", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+        "--connect-timeout", "60", "--speed-time", "60", "--speed-limit", "1",
+        "-o", archive.clone(), "--", row.url.clone(),
+    ])? else { fail refused("curl is required") }
+    match ran.status {
+        .Code { code: 0 } => {}
+        other => {
+            let said = ran.stderr.trim()
+            fail refused(if said.len() > 0 { "download failed for '${row.slug}': $said" } else { "download failed for '${row.slug}' ($other)" })
+        }
+    }
+    let got_sha = sha256_file(archive)?
+    if !std.crypto.ct_eq(got_sha, want_sha) {
+        fail refused("SHA-256 mismatch for '${row.slug}': expected $want_sha, got $got_sha")
+    }
+    unpack_safe(archive, stage, row.url)?
+    std.sys.Fs.write_atomic(join_path(stage, ".sha256"), "$want_sha\n")?
+    ensure_under_dest(dest, target, row.slug)?
+    ensure_under_dest(dest, backup, row.slug)?
+    if std.sys.Fs.exists(backup)? { std.sys.Fs.remove_tree(backup)? }
+    if std.sys.Fs.exists(target)? { std.sys.Fs.rename(target, backup)? }
+    try { std.sys.Fs.rename(stage, target)? } catch {
+        std.sys.IoError { kind, path } => {
+            if (std.sys.Fs.exists(backup) ?? false) && !(std.sys.Fs.exists(target) ?? true) {
+                std.sys.Fs.rename(backup, target) ?? ()
+            }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    if std.sys.Fs.exists(backup)? { std.sys.Fs.remove_tree(backup)? }
+    std.sys.Stdio.write_out("fetch-instruments: installed '${row.slug}' -> $target\n")?
+}
+
+priv fn find_repo_root() -> str needs { std.sys.Fs } {
+    let cur = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => return "." }
+    let start = cur.clone()
+    loop {
+        if std.sys.Fs.exists(join_path(cur, MANIFEST_REL)) ?? false { return cur }
+        let parent = std.path.parent_in(std.path.host_flavor(), cur) catch { NotFound { .. } => break }
+        if parent == cur { break }
+        cur = parent
+    }
+    start
+}
+
+priv fn run(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let manifest_arg: Option<str> = .None
+    let dest_arg: Option<str> = .None
+    let mode = Mode.Fetch
+    let packs: Vec<str> = []
+    let pos_only = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if pos_only {
+            packs.push(a.clone())
+            i += 1
+            continue
+        }
+        if a == "--manifest" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("fetch-instruments: --manifest requires a path")
+                return 2
+            }
+            manifest_arg = .Some(args[i + 1].clone())
+            i += 1
+        } else if a == "--dest" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("fetch-instruments: --dest requires a directory")
+                return 2
+            }
+            dest_arg = .Some(args[i + 1].clone())
+            i += 1
+        } else if a == "--list" {
+            mode = .List
+        } else if a == "--check" {
+            mode = .Check
+        } else if a == "-h" || a == "--help" {
+            std.sys.Stdio.write_out("$USAGE\n")?
+            return 0
+        } else if a == "--" {
+            pos_only = true
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("fetch-instruments: unknown option '$a'")
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        } else {
+            packs.push(a.clone())
+        }
+        i += 1
+    }
+    let root = if manifest_arg.is_none() || dest_arg.is_none() { find_repo_root() } else { "" }
+    let manifest_path = manifest_arg ?? join_path(root, MANIFEST_REL)
+    let dest_raw = dest_arg ?? join_path(root, DEST_REL)
+    if !is_kind(manifest_path, .File) {
+        std.sys.Stdio.eprintln("fetch-instruments: manifest not found: $manifest_path")
+        return 1
+    }
+    let text = std.sys.Fs.read_text(manifest_path) catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("fetch-instruments: manifest is not valid UTF-8: $manifest_path")
+            return 1
+        }
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+    let rows = parse_manifest(text)
+    match mode {
+        .List => return run_list(rows, dest_raw)?
+        .Check => return run_check(rows, dest_raw, packs)?
+        .Fetch => {}
+    }
+    if packs.is_empty() {
+        std.sys.Stdio.eprintln("fetch-instruments: specify one or more pack slugs, or use --list / --check")
+        return 2
+    }
+    let dest = std.sys.Fs.resolve(dest_raw)?
+    std.sys.Fs.make_dir_all(dest)?
+    dest = std.sys.Fs.resolve(dest)?
+    for want in packs {
+        let .Some(idx) = lookup_pack(rows, want) else {
+            std.sys.Stdio.eprintln("fetch-instruments: unknown pack '$want'")
+            return 1
+        }
+        try { install_pack(rows[idx], manifest_path, dest)? } catch {
+            Refused { detail } => { std.sys.Stdio.eprintln("fetch-instruments: $detail"); return 1 }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("fetch-instruments: $path: $kind"); return 1 }
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args: Vec<str> = []
+        while std.sys.Env.arg(args.len()) is .Some(arg) { args.push(arg) }
+        run(args) catch {
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("fetch-instruments: $path: $kind"); 1 }
+        }
+    }
+}

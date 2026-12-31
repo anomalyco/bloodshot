@@ -176,7 +176,7 @@
                 weight*=water/prob;
                 r=ray(origin,reflect(-v,surf.level),0.f,INFINITY);
                 last_gloss=float3(1.f);
-                last_pdf=0; last_dist=0;
+                last_pdf=0; last_dist=0; shadow_hits=0u;
                 BS_PATH_CONTINUE;
             }
             weight*=(1-water)/(1-prob);
@@ -190,7 +190,7 @@
         float3 refN=(has_maps && m.coat>0 && bs.z<m.pc) ? m.coatFrame.n : n;
         if (!is_fiber(m) && (dot(refN,l)<=0 || (m.through==0 && dot(m.facet,l)<=0)) && (m.through==0 || bs.z<m.ps+m.pc)) break;
         Response f=evaluate(m,v,l);
-        last_pdf=f.pdf; last_dist=0;
+        last_pdf=f.pdf; last_dist=0; shadow_hits=0u;
         if (has_light_tree || has_small_light_pick) {
             if (has_fiber || has_panes || has_glass || has_hetero_medium || has_diffuse_transmission || has_medium) last_lt_pos=origin;
             last_lt_n=light_tree_normal(m);
@@ -278,7 +278,7 @@
               width=0;
               spread=pitch;
               minAlpha=0;
-              last_pdf=0; last_dist=0;
+              last_pdf=0; last_dist=0; shadow_hits=0u;
               mask=1u;
               media=medium_empty();
               inside=-1;

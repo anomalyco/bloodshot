@@ -293,6 +293,12 @@ uint64_t bloodshot_image_open_slice(const uint8_t *path, uint64_t len,
   return store(pixels, w, h, meta);
 }
 
+// WIC's IWICFormatConverter does not run IWICColorTransform, so samples are already raw.
+uint64_t bloodshot_image_open_raw_slice(const uint8_t *path, uint64_t len,
+                                        uint64_t *meta, uint64_t cap) {
+  return bloodshot_image_open_slice(path, len, meta, cap);
+}
+
 // Decode a PNG (8- or 16-bit, preserving alpha) or JPEG into associated
 // linear-sRGB RGBA16F with EXIF orientation applied. Caller frees *out_px.
 bool bs_image_decode_linear_rgba16f(const char *path, BsHalf **out_px,

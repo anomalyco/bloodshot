@@ -24,14 +24,14 @@ let pose = slow.at(std.time.millis(500))
 let hits = take.events().in_range(std.time.millis(0), std.time.millis(1000))
 ```
 
-- **Bounds & spacetime fields ([bounds](../../../src/core/bounds.blood), [field](../../../src/core/field.blood), [vec_field](../../../src/core/vec_field.blood)):** `Bounds.{empty, new(lo, hi), from_points(points), is_empty, lo, hi, size, center, union, intersect, expand(pad_m), contains(p), volume_m3}`. Immutable, total, BLAKE3-hashable `Field` (`(V3, Duration) -> f32`) pairs with `Range { lo, hi }`, `Curve.{const, keys(move Vec<CurveKey>), at, hash}`, `NoiseSpec` (`FieldNoise.{Perlin, Simplex, Worley, Ridged, Billow}`, optional `loop_period`), and `StampSpec` (`StampMode.{Add, Max, Replace}`): constructors `const`, `time`, `x`, `y`, `z`, `curve`, `sphere_sdf`, `box_sdf`, `plane_sdf`, `fbm`, `from_events`, `custom(eval, tag)`; combinators `add`, `sub`, `mul`, `min`, `max`, `clamp`, `smoothstep`, `remap`, `scaled`, `offset`, `warp(offset: VecField)`, `at_time`; evaluate with `at(p, t)` and `hash(mut h)`. `VecField` adds `const`, `xyz`, `gravity(g = 9.81)`, `wind(WindSpec)`, `curl(NoiseSpec, amp)`, `vortex(origin, axis, strength, radius)`, `radial(origin, strength, falloff)`, `grid(VecGrid)` (`VecGrid.new(bounds, dims, move data)`), `add`, `scale(s: Field)`, `at(p, t)`, `hash`. `ColorField` adds `const`, `rgb`, `ramp(driver: Field, move stops: Vec<ColorStop>)`, `mix(a, b, t: Field)`, `at(p, t) -> bloodshot.color.Rgb`, `hash`.
+- **Bounds & spacetime fields ([bounds](../../../src/core/bounds.blood), [field](../../../src/core/field.blood), [vec_field](../../../src/core/vec_field.blood)):** `Bounds.{empty, new(lo, hi), from_points(points), is_empty, lo, hi, size, center, union, intersect, expand(pad_m), contains(p), volume_m3}`. Immutable, total, BLAKE3-hashable `Field` (`(V3, Duration) -> f32`) pairs with `Range { lo, hi }`, `Curve.{const, keys(move Vec<CurveKey>), at, hash}`, `NoiseSpec` (`FieldNoise.{Perlin, Simplex, Worley, Ridged, Billow}`, optional `loop_period`), and `StampSpec` (`StampMode.{Add, Max, Replace}`): constructors `const`, `time`, `x`, `y`, `z`, `curve`, `sphere_sdf`, `box_sdf`, `plane_sdf`, `fbm`, `from_events`, `custom(eval, tag)`; combinators `add`, `sub`, `mul`, `min`, `max`, `clamp`, `smoothstep`, `remap`, `scaled`, `offset`, `warp(offset: VecField)`, `at_time`; evaluate with `at(p, t)` and `hash(mut h)`. `VecField` adds `const`, `xyz`, `gravity(g = 9.81)`, `wind(WindSpec)`, `curl(NoiseSpec, amp)`, `vortex(origin, axis, strength, radius)`, `radial(origin, strength, falloff)`, `grid(VecGrid)` (`VecGrid.new(bounds, dims, move data)`), `add`, `scale(s: Field)`, `at(p, t)`, `hash`. `ColorField` adds `const`, `rgb`, `ramp(driver: Field, move stops: Vec<ColorStop>)`, `mix(a, b, t: Field)`, `at(p, t) -> color.Rgb`, `hash`.
 
 ```blood
 let gust = bloodshot.VecField.wind(bloodshot.WindSpec { velocity: bloodshot.v3(2.0, 0.0, 0.0), gust_strength: 0.8 })
 let mask = bloodshot.Field.sphere_sdf(bloodshot.v3(0.0, 0.5, 0.0), 0.4).warp(gust).smoothstep(0.05, -0.05)
 let tint = bloodshot.ColorField.ramp(mask, [
-    bloodshot.ColorStop { at: 0.0, color: bloodshot.color.Rgb.new(0.2, 0.2, 0.22) },
-    bloodshot.ColorStop { at: 1.0, color: bloodshot.color.Rgb.new(0.9, 0.85, 0.78) },
+    bloodshot.ColorStop { at: 0.0, color: color.Rgb.new(0.2, 0.2, 0.22) },
+    bloodshot.ColorStop { at: 1.0, color: color.Rgb.new(0.9, 0.85, 0.78) },
 ])
 ```
 

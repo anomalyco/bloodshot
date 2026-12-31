@@ -1,3 +1,34 @@
+// Mirror visibility_skipped()'s 8-crossing cap for solid transparent_shadows
+// dielectrics. Only transparent_shadows solids (and ior==1 null media) enter
+// visibility_skipped()'s media stack; clear_shadows-only glass and optical_shell
+// do not. Call before updating `media` for `hitId`.
+static inline bool shadow_solid_within_cap(device const Object *objects, device const MapBank &bank,
+                                           thread const MediumStack &media, int hitId, uchar hitPrio,
+                                           float ior, bool entering, thread uint &shadow_hits) {
+    (void)bank;
+    float otherIor=1.f;
+    bool sawTop=false;
+    for (int k=media.n-1;k>=0;--k) {
+        int mid=media.id[k];
+        device const Object &mo=objects[mid];
+        bool inShadow=has_transparent_shadows(mo) && mo.lamp.w>0.f;
+#if !BS_SURFACE_ONLY
+        if (!inShadow && has_null_medium_tlas && mo.finish.w==0 && mo.medium.w==1.f &&
+            medium_lookup(bank,mo.label.x)!=nullptr) inShadow=true;
+#endif
+        if (!inShadow) continue;
+        if (!sawTop) {
+            sawTop=true;
+            uchar mp=(has_mat_ext || has_hetero_medium) ? media.prio[k] : uchar(0);
+            if (entering ? (hitPrio<mp) : (mid!=hitId)) return true;
+            if (!entering) continue;
+        }
+        otherIor=mo.medium.w;
+        break;
+    }
+    float shEta=entering ? (otherIor/ior) : (ior/otherIor);
+    return abs(shEta-1.f)<1e-4f || ++shadow_hits<=8u;
+}
 #if BS_SURFACE_ONLY
 #define BS_PATH_CONTINUE do { stepAlive=true; } while (false); break
 // Surface-only exposures carry no thermal or cold-vapor state, so inlining
@@ -31,6 +62,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
     float3 weight=1, diffuse_part=0, last_gloss=0, fireMirror=0;
     float width=0, spread=pitch, minAlpha=0;
     float last_pdf=0, last_dist=0;
+    uint shadow_hits=0u;
     float3 last_lt_pos=0, last_lt_n=0;
     PanelRay launch={float3(0),float3(0),0};
     // Visibility follows the optical path, not the number of intersections.
@@ -80,6 +112,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             minAlpha=0;
             last_pdf=0;
             last_dist=0;
+            shadow_hits=0u;
             launch={float3(0),float3(0),0};
             mask=7u;
             media=init_null_media(objects,bank,r.origin,mask,time);
@@ -209,6 +242,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 write_primary && primary && !surfDepth ? &eyeRay.transmission : nullptr,
                 (has_local_light && extra.fog0.x>0.f) ? &extra : nullptr,hazy ? aired : fogDist,fogOp,env,cdf,
                 (has_thermal && primary && !surfDepth) ? &volTr : nullptr);
+            if (last_pdf==0.f) shadow_hits=0u;
             if (write_light_groups) lg_add(lg,0u,(result.glossy+glint)-prevPane);
             if (!wasRefl && reflectedPane) { last_gloss=float3(1.f); guideChain=false; }
             if (has_panes && primary && !surfDepth && mask!=1u) {
@@ -264,7 +298,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 }
                 curT=s1;
             }
-            if (action==1) { BS_PATH_CONTINUE; }
+            if (action==1) { shadow_hits=0u; BS_PATH_CONTINUE; }
             if (action==2) break;
         }
 #endif
@@ -306,7 +340,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                     reuse,preW,preWeight,r,mask,weight,diffuse_part,result,eye,eyeRay,fogOp,
                     width,spread,minAlpha,last_gloss,last_pdf,last_dist,fireMirror,last_lt_pos,last_lt_n,
                     guideChain,fogPath,receiver,caustic,heteroScatters,limit,lg);
-                if (action==1) { BS_PATH_CONTINUE; }
+                if (action==1) { shadow_hits=0u; BS_PATH_CONTINUE; }
                 if (action==2) break;
             } else
 #endif
@@ -355,7 +389,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 float3 d=phase_direction(r.direction,medium.detail.z,bs.xy);
                 r=ray(r.origin+length*r.direction,d,0.f,INFINITY);
                 last_gloss=0;
-                last_pdf=0; last_dist=0;
+                last_pdf=0; last_dist=0; shadow_hits=0u;
                 guideChain=false; fogPath=false;
                 receiver=false; caustic=false;
                 BS_PATH_CONTINUE;

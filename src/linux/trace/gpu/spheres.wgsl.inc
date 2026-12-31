@@ -355,7 +355,7 @@ fn sphereSurface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool)->Surf
     return s;
 }
 
-fn sphereSkinHit(h:Hit,start:vec3f,axis:vec3f,time:f32,width:f32,side:f32)->SkinPoint {
+fn sphereSkinHit(h:Hit,start:vec3f,axis:vec3f,time:f32,width:f32,side:f32,metalU:f32)->SkinPoint {
     var hp=start-axis*h.t;
     let n=sphereOutNormal(h.index,time,axis,&hp);
     if(dot(n,axis)*side<.66) {return SkinPoint();}
@@ -365,7 +365,7 @@ fn sphereSkinHit(h:Hit,start:vec3f,axis:vec3f,time:f32,width:f32,side:f32)->Skin
     if(hasMetal || hasSss) {
         let ss=sphereSurface(h,Ray(start,-axis),time,width,basis(-axis),false);
         if(hasSss && ss.tissue.x<.5) {return SkinPoint();}
-        if(hasMetal && ss.metal>=1.) {return SkinPoint();}
+        if(hasMetal && (ss.metal>=1. || (ss.metal>0. && metalU<ss.metal))) {return SkinPoint();}
     }
     return SkinPoint(hp,n,n,true);
 }

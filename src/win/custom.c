@@ -3,8 +3,10 @@
 #include "stamp.h"
 #include <fcntl.h>
 #include <io.h>
+#include <stdlib.h>
 #include <wchar.h>
 #include <windows.h>
+#include "exec_path.h"
 
 extern bool bs_win_wgpu_borrow(WGPUInstance *instance, WGPUDevice *device,
                                WGPUQueue *queue, bool *software, char *adapter,
@@ -80,9 +82,14 @@ bool bs_win_glslc(const char *name, FILE *in, FILE *out, FILE *err) {
   si.hStdInput = h_in;
   si.hStdOutput = h_out;
   si.hStdError = h_err;
+  wchar_t *exe = (wchar_t *)malloc(BS_WIN_EXEC_PATH_CAP * sizeof *exe);
+  if (!exe) return stamp_error("stamp: cannot start glslc for the Windows shader compiler");
   WCHAR cmd[] = L"glslc -x hlsl -fshader-stage=compute -fentry-point=main -O -o - -";
   PROCESS_INFORMATION pi = {0};
-  if (!CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+  bool started = bs_win_find_exe(L"glslc.exe", exe, BS_WIN_EXEC_PATH_CAP) &&
+                 CreateProcessW(exe, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+  free(exe);
+  if (!started)
     return stamp_error("stamp: cannot start glslc for the Windows shader compiler");
   DWORD status = 1;
   DWORD wait = WaitForSingleObject(pi.hProcess, 15000);

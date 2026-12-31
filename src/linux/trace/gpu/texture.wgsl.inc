@@ -499,11 +499,11 @@ fn surface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool,allowPom:boo
 // Project a Burley diffusion sample onto the same connected sheet.
 // Use geometric normals for path lengths and the local map for light.
 struct SkinPoint { point:vec3f, n:vec3f, facet:vec3f, valid:bool, }
-fn skinHit(id:u32,start:vec3f,axis:vec3f,reach:f32,time:f32,width:f32,side:f32)->SkinPoint {
+fn skinHit(id:u32,start:vec3f,axis:vec3f,reach:f32,time:f32,width:f32,side:f32,metalU:f32)->SkinPoint {
     var at:SkinPoint;
     let h=intersect(Ray(start,-axis),time,nearestShadow,reach);
     if(h.id!=id) {return at;}
-    if(hasSpheres && isSphereHit(id)) {return sphereSkinHit(h,start,axis,time,width,side);}
+    if(hasSpheres && isSphereHit(id)) {return sphereSkinHit(h,start,axis,time,width,side,metalU);}
     let m=objects[id];let f=face(h,time);
     var n=f.normal;
     if(dot(n,axis)*side<.66 || abs(dot(f.g,axis))<.66) {return at;}
@@ -648,9 +648,10 @@ fn diffusePatch(id:u32,s:Surface,time:f32,width:f32,u:f32,salt:u32)->Diffusion {
     let reach=.44*r;
     var at=SkinPoint(p,select(s.level,s.axes[2],m.maps.y>0.),axis,true);
     var dist=r;var jac=1.;
+    let hasMetal=hasMaps && m.emit.w>0. && (m.pbr.x!=0. || m.pbr.z!=0.);
     if(reach>length(offset(p,axis)-p)) {
         let start=p+basis(axis)*vec3f(xy,reach);
-        let out=skinHit(id,start,axis,2.*reach,time,width,1.);
+        let out=skinHit(id,start,axis,2.*reach,time,width,1.,select(1.,random01(salt^0x517cc1b7u),hasMetal));
         if(out.valid) {
             at=out;
             dist=max(r,length(at.point-p));
@@ -661,7 +662,7 @@ fn diffusePatch(id:u32,s:Surface,time:f32,width:f32,u:f32,salt:u32)->Diffusion {
     var gain=.25*(e+e*e*e)/d*(jac*dr);
     if(s.tissue.y>.15) {
         let inside=offset(at.point,-at.facet);
-        let back=skinHit(id,inside,at.facet,12.*max(mm,peak(d)),time,width,-1.);
+        let back=skinHit(id,inside,at.facet,12.*max(mm,peak(d)),time,width,-1.,select(1.,random01(salt^0x27d4eb2fu),hasMetal));
         if(back.valid) {
             let share=.5*s.tissue.y*exp(-length(at.point-back.point)/(3.*d));
             let chance=peak(share);
