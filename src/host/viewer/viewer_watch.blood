@@ -1,0 +1,276 @@
+/// Debounced, pure-Blood file watcher and safe in-place worker swap for `bloodshot.viewer`.
+/// Polls `std.sys.Fs.stat` `(mtime_ns, len)` at a bounded cadence, ignores transiently missing or
+/// 0-byte files during non-atomic saves, and coalesces edits arriving while a `BuildJob` runs.
+namespace bloodshot
+
+priv const VW_WATCH_POLL_NS: u64 = 250_000_000u64
+priv const VW_WATCH_DEBOUNCE_NS: u64 = 250_000_000u64
+priv const VW_WATCH_MAX_FILES: u64 = 256
+priv const VW_WATCH_GLTF_MAX_BYTES: u64 = 4_194_304u64
+
+@derive(Copy)
+priv struct WatchStat {
+    mtime_ns: i64
+    len: u64
+}
+
+priv struct WatchStamp {
+    path: str
+    valid: bool = false
+    /// True once a previously valid file was seen missing or 0-byte (mid-save).
+    gap: bool = false
+    mtime_ns: i64 = 0i64
+    len: u64 = 0u64
+}
+
+priv struct ViewerWatch {
+    enabled: bool = false
+    poll_ns: u64 = VW_WATCH_POLL_NS
+    debounce_ns: u64 = VW_WATCH_DEBOUNCE_NS
+    last_poll_ns: u64 = 0u64
+    has_polled: bool = false
+    dirty: bool = false
+    last_change_ns: u64 = 0u64
+    /// Set when a debounced change settled while a `BuildJob` was active.
+    pending: bool = false
+    files: Vec<WatchStamp> = []
+}
+
+priv fn vw_stat_file(path: str) -> Option<WatchStat> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if st.kind != std.sys.FileKind.File || st.len == 0u64 { return .None }
+    .Some(WatchStat { mtime_ns: st.modified.ns, len: st.len })
+}
+
+priv fn vw_is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.kind == std.sys.FileKind.File
+}
+
+priv fn vw_push_unique(mut out: Vec<str>, path: str) {
+    if path.len == 0 || out.len() >= VW_WATCH_MAX_FILES { return }
+    for i in 0..out.len() {
+        if out[i] == path { return }
+    }
+    out.push(path.clone())
+}
+
+priv fn vw_push_dir_blood(mut out: Vec<str>, dir: str) needs { std.sys.Fs } {
+    if out.len() >= VW_WATCH_MAX_FILES { return }
+    let items = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => return
+    }
+    let names: Vec<str> = []
+    for i in 0..items.len() {
+        if items[i].kind == std.sys.FileKind.File && items[i].name.ends_with(".blood") {
+            names.push(items[i].name.clone())
+        }
+    }
+    names.sort()
+    for i in 0..names.len() {
+        if out.len() >= VW_WATCH_MAX_FILES { break }
+        vw_push_unique(mut out, vc_join(dir, names[i]))
+    }
+}
+
+priv fn vw_is_shared_examples_dir(dir: str) -> bool {
+    let trimmed = vj_trim_slash(dir)
+    let norm = std.bytes.Bytes.with_capacity(trimmed.len)
+    for i in 0..trimmed.len {
+        let b = trimmed.byte(i)
+        norm.push_byte(if b == '\\' { '/' } else { b })
+    }
+    let s = std.text.from_utf8_lossy(norm.view_of())
+    for grp in ["flagship", "studies", "bgrep", "hex"] {
+        let suf = "src/examples/$grp"
+        if s == suf || s.ends_with("/$suf") { return true }
+    }
+    false
+}
+
+priv fn vw_collect_gltf_bins(mut out: Vec<str>, path: str) needs { std.sys.Fs } {
+    if path.len > 5 {
+        let stem_bin = "${path[0..(path.len - 5)]}.bin"
+        if vw_is_regular_file(stem_bin) { vw_push_unique(mut out, stem_bin) }
+    }
+    let raw = try { std.sys.Fs.read_regular_bounded_nofollow(path, VW_WATCH_GLTF_MAX_BYTES)? } catch {
+        std.sys.IoError { .. } => return
+    }
+    let refs = try { gltfuri_collect_external(raw.view_of())? } catch {
+        Error { .. } => return
+    }
+    if refs.len() == 0 { return }
+    let parent = vj_parent_dir(path)
+    let base_dir = try { std.path.resolve(parent)? } catch {
+        std.sys.IoError { .. } => return
+    }
+    let flavor = std.path.host_flavor()
+    for (rel, is_buffer) in refs {
+        if !is_buffer { continue }
+        let cand = vc_join(parent, rel)
+        let resolved = try { std.path.resolve(cand)? } catch {
+            std.sys.IoError { .. } => continue
+        }
+        if std.path.is_under_in(flavor, resolved, base_dir) {
+            vw_push_unique(mut out, cand)
+        }
+    }
+}
+
+priv fn vw_collect_film(mut out: Vec<str>, target: str, root: str) needs { std.sys.Fs } {
+    if vj_ends_ci(target, ".blood") {
+        vw_push_unique(mut out, target)
+        let parent = vj_parent_dir(target)
+        if !vw_is_shared_examples_dir(parent) { vw_push_dir_blood(mut out, parent) }
+        let base = vj_basename(target)
+        if base.len > 6 {
+            let stem = base[0..(base.len - 6)].clone()
+            vw_push_dir_blood(mut out, vc_join(root, "src/studies/$stem"))
+        }
+        return
+    }
+    let groups: [str; 4] = ["flagship", "studies", "bgrep", "hex"]
+    let found = for gi in 0..4 {
+        let cand = vc_join(root, "src/examples/${groups[gi]}/$target.blood")
+        if vw_is_regular_file(cand) {
+            vw_push_unique(mut out, cand)
+            break true
+        }
+    } else { false }
+    vw_push_dir_blood(mut out, vc_join(root, "src/studies/$target"))
+    if !found && out.len() == 0 && is_film_ident(target) {
+        vw_push_unique(mut out, vc_bin_path(root, target))
+    }
+}
+
+/// Resolves the bounded (`<= VW_WATCH_MAX_FILES`) set of paths to watch for an active viewer item.
+priv fn vw_watch_collect(kind: str, it: ViewerItem, root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if kind == "image" || kind == "video" || kind == "binary" {
+        vw_push_unique(mut out, it.target)
+    } else if kind == "compare" {
+        vw_push_unique(mut out, it.target)
+        if it.target_b.len > 0 { vw_push_unique(mut out, it.target_b) }
+    } else if kind == "glb" {
+        vw_push_unique(mut out, it.target)
+        if vj_ends_ci(it.target, ".gltf") { vw_collect_gltf_bins(mut out, it.target) }
+    } else if kind == "film" {
+        vw_collect_film(mut out, it.target, root)
+    }
+    out
+}
+
+priv fn vw_watch_clear(mut w: ViewerWatch) {
+    w.files.clear()
+    w.dirty = false
+    w.pending = false
+    w.has_polled = false
+    w.last_poll_ns = 0u64
+    w.last_change_ns = 0u64
+}
+
+priv fn vw_watch_set_paths(mut w: ViewerWatch, paths: [str], now_ns: u64) needs { std.sys.Fs } {
+    vw_watch_clear(mut w)
+    w.last_poll_ns = now_ns
+    w.has_polled = true
+    for i in 0..paths.len {
+        if w.files.len() >= VW_WATCH_MAX_FILES { break }
+        let p = paths[i]
+        let stamp = match vw_stat_file(p) {
+            .Some(st) => WatchStamp { path: p.clone(), valid: true, mtime_ns: st.mtime_ns, len: st.len }
+            .None => WatchStamp { path: p.clone() }
+        }
+        w.files.push(move stamp)
+    }
+}
+
+priv fn vw_watch_arm(mut w: ViewerWatch, s: ViewerState, root_dir: str, now_ns: u64) needs { std.sys.Fs } {
+    vw_watch_clear(mut w)
+    if !w.enabled || s.active_index < 0 || s.active_index.to_u64() >= s.playlist.len() { return }
+    let it = s.playlist[s.active_index.to_u64()]
+    let root = if it.workdir.len > 0 { it.workdir } else { root_dir }
+    let paths = vw_watch_collect(s.active_kind, it, root)
+    vw_watch_set_paths(mut w, paths.view_of(), now_ns)
+}
+
+priv fn vw_watch_has_gap(w: ViewerWatch) -> bool {
+    for i in 0..w.files.len() {
+        if w.files[i].gap { return true }
+    }
+    false
+}
+
+priv fn vw_watch_scan(mut w: ViewerWatch, now_ns: u64) needs { std.sys.Fs } {
+    let changed = false
+    for f in mut w.files {
+        let .Some(cur) = vw_stat_file(f.path) else {
+            if f.valid { f.gap = true }
+            continue
+        }
+        if !f.valid || f.gap || cur.mtime_ns != f.mtime_ns || cur.len != f.len {
+            f.valid = true
+            f.gap = false
+            f.mtime_ns = cur.mtime_ns
+            f.len = cur.len
+            changed = true
+        }
+    }
+    if changed {
+        w.dirty = true
+        w.last_change_ns = now_ns
+    }
+}
+
+/// Polls watched files at most once per `poll_ns` and returns `true` when one debounced reload
+/// should fire. While `build_active` is true, settled changes set `w.pending` instead of firing so
+/// concurrent builds are never spawned and the latest save is never dropped.
+priv fn vw_watch_tick(mut w: ViewerWatch, now_ns: u64, build_active: bool) -> bool needs { std.sys.Fs } {
+    if !w.enabled || w.files.len() == 0 { return false }
+    let due = !w.has_polled || (now_ns >= w.last_poll_ns && now_ns - w.last_poll_ns >= w.poll_ns)
+    if due {
+        w.last_poll_ns = now_ns
+        w.has_polled = true
+        vw_watch_scan(mut w, now_ns)
+    }
+    if vw_watch_has_gap(w) { return false }
+    if w.dirty {
+        if now_ns < w.last_change_ns || now_ns - w.last_change_ns < w.debounce_ns { return false }
+        w.dirty = false
+        if build_active {
+            w.pending = true
+            return false
+        }
+        w.pending = false
+        return true
+    }
+    if !build_active && w.pending {
+        w.pending = false
+        return true
+    }
+    false
+}
+
+/// Opens a replacement `--view-worker` before stopping the active one on in-place reloads so a
+/// broken or crashing replacement binary leaves the previous worker alive.
+priv fn vw_open_worker(
+    mut w: WorkerChild, bin: str, workdir: str, ctrl_dir: str, rw: u32, rh: u32, keep_prev: bool,
+) -> WorkerInfo needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock, Host } fails { Error } {
+    if !keep_prev || !w.active {
+        return worker_open(mut w, bin, workdir, ctrl_dir, rw, rh)?
+    }
+    let next = worker_new()
+    let info = try { worker_open(mut next, bin, workdir, ctrl_dir, rw, rh)? } catch {
+        e => { worker_stop(mut next); fail e }
+    }
+    if !w.use_fallback && next.use_fallback {
+        worker_stop(mut next)
+        fail err(ErrorKind.Host, "reload failed: worker did not respond for '$bin'")
+    }
+    worker_stop(mut w)
+    w = move next
+    info
+}

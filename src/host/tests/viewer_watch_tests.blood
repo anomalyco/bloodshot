@@ -1,0 +1,287 @@
+/// Hermetic tests for `viewer_watch.blood`: CLI flags, debounce/coalescing, transient missing or
+/// 0-byte saves, in-flight build coalescing, target resolution/cap, and in-place reload locking.
+namespace bloodshot
+
+priv fn vw_watch_scratch(tag: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(tag)
+    let dir = "target/vw_watch_${tag}_${pid}_${nonce}"
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+priv fn vw_watch_has(paths: [str], want: str) -> bool {
+    for i in 0..paths.len { if paths[i] == want { return true } }
+    false
+}
+
+priv fn vw_watch_write_tri_gltf(path: str, scale: f32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bin = std.bytes.Bytes.new()
+    for v in [0.0f32, 0.0, 0.0, scale, 0.0, 0.0, 0.0, scale, 0.0] { bin.push_u32_le(v.to_bits()) }
+    let raw = std.bytes.Bytes.into_vec(move bin)
+    let b64 = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+    let js = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":36,\"uri\":\"data:application/octet-stream;base64,"
+    js.push(b64)
+    js.push("\"}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":36}],")
+    js.push("\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],")
+    js.push("\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],")
+    js.push("\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]}")
+    std.sys.write_text(path, js)?
+}
+
+priv fn vw_watch_assert_orbit(o: OrbitState) {
+    assert std.f32.abs(o.yaw - 37.5) < 1.0e-4 && std.f32.abs(o.elevation - 19.25) < 1.0e-4
+    assert std.f32.abs(o.distance - 1.8) < 1.0e-4 && std.f32.abs(o.lift - 0.4) < 1.0e-4
+    assert std.f32.abs(o.pan_x - 0.1) < 1.0e-4 && std.f32.abs(o.pan_y + 0.2) < 1.0e-4 && std.f32.abs(o.pan_z - 0.3) < 1.0e-4
+}
+
+priv fn vw_watch_set_orbit(mut o: OrbitState) {
+    o.yaw = 37.5; o.elevation = 19.25; o.distance = 1.8; o.lift = 0.4
+    o.pan_x = 0.1; o.pan_y = -0.2; o.pan_z = 0.3
+}
+
+test "bloodshot.viewer_watch: vw_watch_cli_flags_and_state_json" {
+    assert (parse_viewer_args([], "")?).watch
+    assert (parse_viewer_args(["--watch"], "")?).watch
+    assert !(parse_viewer_args(["--no-watch"], "")?).watch
+    assert !(parse_viewer_args(["--headless"], "")?).watch
+    assert (parse_viewer_args(["--headless", "--watch"], "")?).watch
+    assert (parse_viewer_args(["--watch", "--headless"], "")?).watch
+    assert !(parse_viewer_args(["--headless", "--no-watch"], "")?).watch
+    assert !(parse_viewer_args(["--watch", "--no-watch"], "")?).watch
+
+    let s = ViewerState {}
+    assert viewer_state_json(s, 7u32).contains("\"watching\":false")
+    s.watching = true
+    assert viewer_state_json(s, 7u32).contains("\"watching\":true")
+}
+
+test "bloodshot.viewer_watch: vw_watch_debounce_and_coalesce" {
+    provide { std.sys.SystemFs } {
+        let dir = vw_watch_scratch("debounce")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let p = "$dir/model.glb"
+        std.sys.write_text(p, "v1")?
+
+        let ms_ns: u64 = 1_000_000u64
+        let t0: u64 = 1_000u64 * ms_ns
+        let w = ViewerWatch { enabled: true, poll_ns: 100u64 * ms_ns, debounce_ns: 250u64 * ms_ns }
+        vw_watch_set_paths(mut w, [p.clone()], t0)
+
+        assert !vw_watch_tick(mut w, t0 + 100u64 * ms_ns, false)
+        assert !vw_watch_tick(mut w, t0 + 500u64 * ms_ns, false)
+
+        // Single edit: no trigger before 250 ms quiet window, fires exactly once at >= 250 ms.
+        std.sys.write_text(p, "v2-longer")?
+        assert !vw_watch_tick(mut w, t0 + 600u64 * ms_ns, false) && w.dirty
+        assert !vw_watch_tick(mut w, t0 + 750u64 * ms_ns, false) && !vw_watch_tick(mut w, t0 + 849u64 * ms_ns, false)
+        assert vw_watch_tick(mut w, t0 + 850u64 * ms_ns, false) && !w.dirty
+        assert !vw_watch_tick(mut w, t0 + 1_100u64 * ms_ns, false)
+
+        // Rapid edits coalesce into one trigger anchored to the last observed change.
+        std.sys.write_text(p, "v3-aaa")?
+        assert !vw_watch_tick(mut w, t0 + 1_200u64 * ms_ns, false)
+        std.sys.write_text(p, "v4-bbbbbbbb")?
+        assert !vw_watch_tick(mut w, t0 + 1_350u64 * ms_ns, false)
+        assert !vw_watch_tick(mut w, t0 + 1_500u64 * ms_ns, false)
+        assert vw_watch_tick(mut w, t0 + 1_600u64 * ms_ns, false)
+        assert !vw_watch_tick(mut w, t0 + 1_900u64 * ms_ns, false)
+
+        // Disabled watcher never triggers.
+        w.enabled = false
+        std.sys.write_text(p, "v5-cccccccccccc")?
+        assert !vw_watch_tick(mut w, t0 + 2_500u64 * ms_ns, false)
+        assert !vw_watch_tick(mut w, t0 + 3_000u64 * ms_ns, false)
+    }
+}
+
+test "bloodshot.viewer_watch: vw_watch_ignores_transient_missing_and_empty" {
+    provide { std.sys.SystemFs } {
+        let dir = vw_watch_scratch("transient")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let p = "$dir/scene.glb"
+        std.sys.write_text(p, "initial-bytes")?
+
+        let ms_ns: u64 = 1_000_000u64
+        let w = ViewerWatch { enabled: true, poll_ns: 50u64 * ms_ns, debounce_ns: 200u64 * ms_ns }
+        vw_watch_set_paths(mut w, [p.clone()], 0u64)
+
+        // Truncated to 0 bytes during non-atomic save: ignored even past debounce.
+        std.sys.write_text(p, "")?
+        assert !vw_watch_tick(mut w, 50u64 * ms_ns, false) && !vw_watch_tick(mut w, 300u64 * ms_ns, false)
+        assert !vw_watch_tick(mut w, 600u64 * ms_ns, false)
+
+        // Restored with new bytes: debounces and triggers once.
+        std.sys.write_text(p, "restored-bytes-1")?
+        assert !vw_watch_tick(mut w, 700u64 * ms_ns, false)
+        assert !vw_watch_tick(mut w, 850u64 * ms_ns, false)
+        assert vw_watch_tick(mut w, 900u64 * ms_ns, false)
+
+        // Temporarily unlinked: ignored; restored (even identical length) triggers once.
+        std.sys.Fs.remove(p)?
+        assert !vw_watch_tick(mut w, 1_000u64 * ms_ns, false) && !vw_watch_tick(mut w, 1_500u64 * ms_ns, false)
+        std.sys.write_text(p, "restored-bytes-1")?
+        assert !vw_watch_tick(mut w, 1_600u64 * ms_ns, false)
+        assert vw_watch_tick(mut w, 1_800u64 * ms_ns, false)
+        assert !vw_watch_tick(mut w, 2_100u64 * ms_ns, false)
+    }
+}
+
+test "bloodshot.viewer_watch: vw_watch_coalesces_during_inflight_build" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, ui.WindowHost, Host } {
+        let dir = vw_watch_scratch("build")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let p = "$dir/hero.blood"
+        std.sys.write_text(p, "b1")?
+
+        let ms_ns: u64 = 1_000_000u64
+        let s = ViewerState { watching: true }
+        s.playlist.push(ViewerItem { kind: "film", target: "hero" })
+        let rt = ViewerRuntime {
+            root_dir: dir.clone(),
+            watch: ViewerWatch { enabled: true, poll_ns: 50u64 * ms_ns, debounce_ns: 200u64 * ms_ns },
+        }
+        defer viewer_runtime_close(move rt)
+        viewer_select_item(mut s, mut rt, 0, false)
+        vw_watch_set_paths(mut rt.watch, [p.clone()], 0u64)
+        vw_watch_set_orbit(mut s.orbit)
+
+        // Two edits settle while build is active -> pending coalesces, no trigger yet.
+        std.sys.write_text(p, "b2-edit")?
+        assert !vw_watch_tick(mut rt.watch, 50u64 * ms_ns, true)
+        assert !vw_watch_tick(mut rt.watch, 250u64 * ms_ns, true)
+        assert rt.watch.pending
+        std.sys.write_text(p, "b3-edit-more")?
+        assert !vw_watch_tick(mut rt.watch, 300u64 * ms_ns, true)
+        assert !vw_watch_tick(mut rt.watch, 500u64 * ms_ns, true)
+        assert rt.watch.pending
+
+        // Build succeeds: in-place select preserves both orbit and pending watch flag, then fires once.
+        viewer_select_item(mut s, mut rt, 0, true)
+        vw_watch_assert_orbit(s.orbit)
+        assert rt.watch.pending
+        assert vw_watch_tick(mut rt.watch, 510u64 * ms_ns, false)
+        assert !rt.watch.pending
+        assert !vw_watch_tick(mut rt.watch, 600u64 * ms_ns, false)
+
+        // Build fails while another edit settled -> fires once right after failure.
+        std.sys.write_text(p, "b4-after-fail-123")?
+        assert !vw_watch_tick(mut rt.watch, 700u64 * ms_ns, true)
+        assert !vw_watch_tick(mut rt.watch, 900u64 * ms_ns, true)
+        assert rt.watch.pending
+        s.build_status = "error"; s.build_detail = "syntax error"
+        assert vw_watch_tick(mut rt.watch, 910u64 * ms_ns, false)
+        assert !vw_watch_tick(mut rt.watch, 1_000u64 * ms_ns, false)
+
+        // Pending + newer still-debouncing edit waits for the newer quiet window and fires once.
+        std.sys.write_text(p, "b5-first")?
+        assert !vw_watch_tick(mut rt.watch, 1_100u64 * ms_ns, true)
+        assert !vw_watch_tick(mut rt.watch, 1_300u64 * ms_ns, true)
+        std.sys.write_text(p, "b6-second-longer")?
+        assert !vw_watch_tick(mut rt.watch, 1_350u64 * ms_ns, true)
+        assert !vw_watch_tick(mut rt.watch, 1_400u64 * ms_ns, false)
+        assert vw_watch_tick(mut rt.watch, 1_550u64 * ms_ns, false)
+        assert !rt.watch.pending && !rt.watch.dirty
+    }
+}
+
+test "bloodshot.viewer_watch: vw_watch_collect_targets_and_cap" {
+    provide { std.sys.SystemFs } {
+        let dir = vw_watch_scratch("collect")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let cmp = vw_watch_collect("compare", ViewerItem { target: "$dir/a.png", target_b: "$dir/b.png" }, dir)
+        assert cmp.len() == 2 && vw_watch_has(cmp.view_of(), "$dir/a.png") && vw_watch_has(cmp.view_of(), "$dir/b.png")
+
+        let gdir = "$dir/gltf"
+        std.sys.Fs.make_dir_all(gdir)?
+        std.sys.write_text("$gdir/model.gltf", "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":4,\"uri\":\"mesh.bin\"}]}")?
+        std.sys.write_text("$gdir/mesh.bin", "1234")?
+        std.sys.write_text("$gdir/other.bin", "9999")?
+        let gp = vw_watch_collect("glb", ViewerItem { target: "$gdir/model.gltf" }, dir)
+        assert vw_watch_has(gp.view_of(), "$gdir/model.gltf") && vw_watch_has(gp.view_of(), "$gdir/mesh.bin")
+        assert !vw_watch_has(gp.view_of(), "$gdir/other.bin")
+
+        std.sys.Fs.make_dir_all("$dir/src/examples/flagship")?
+        std.sys.Fs.make_dir_all("$dir/src/studies/hero")?
+        std.sys.write_text("$dir/src/examples/flagship/hero.blood", "namespace bloodshot.hero\n")?
+        std.sys.write_text("$dir/src/examples/flagship/other.blood", "namespace bloodshot.other\n")?
+        std.sys.write_text("$dir/src/studies/hero/rig.blood", "namespace bloodshot.hero_rig\n")?
+        let fp = vw_watch_collect("film", ViewerItem { target: "hero" }, dir)
+        assert fp.len() == 2
+        assert vw_watch_has(fp.view_of(), "$dir/src/examples/flagship/hero.blood")
+        assert vw_watch_has(fp.view_of(), "$dir/src/studies/hero/rig.blood")
+        assert !vw_watch_has(fp.view_of(), "$dir/src/examples/flagship/other.blood")
+
+        std.sys.Fs.make_dir_all("$dir/standalone")?
+        std.sys.write_text("$dir/standalone/main.blood", "a")?
+        std.sys.write_text("$dir/standalone/part.blood", "b")?
+        let sp = vw_watch_collect("film", ViewerItem { target: "$dir/standalone/main.blood" }, dir)
+        assert sp.len() == 2 && vw_watch_has(sp.view_of(), "$dir/standalone/part.blood")
+
+        let bp = vw_watch_collect("binary", ViewerItem { target: "$dir/target/hero_bin" }, dir)
+        assert bp.len() == 1 && bp[0] == "$dir/target/hero_bin"
+
+        std.sys.Fs.make_dir_all("$dir/src/studies/big")?
+        for i in 0..260u64 { std.sys.write_text("$dir/src/studies/big/f_$i.blood", "x")? }
+        let big = vw_watch_collect("film", ViewerItem { target: "big" }, dir)
+        assert big.len() == VW_WATCH_MAX_FILES
+    }
+}
+
+test "bloodshot.viewer_watch: vw_watch_reload_preserves_orbit_frame_and_last_good" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.sys.ProcSys,
+        std.sys.Clock.Live, ui.WindowHost, Host,
+    } {
+        let dir = vw_watch_scratch("glb")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let ctrl = "$dir/ctrl"
+        ipc_ensure_dirs(ctrl)?
+        let model = "$dir/model.gltf"
+        vw_watch_write_tri_gltf(model, 1.0)?
+
+        let sh = ui.Window.open(
+            320.0, 240.0, "viewer-watch-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x },
+        )
+        assert sh.host_handle() != 0
+        defer sh.close()
+
+        let s = ViewerState { win_w: 320.0, win_h: 240.0, watching: true }
+        s.playlist.push(ViewerItem { kind: "glb", target: model.clone() })
+        let rt = ViewerRuntime { ctrl_dir: ctrl.clone(), watch: ViewerWatch { enabled: true } }
+        defer viewer_runtime_close(move rt)
+
+        viewer_select_item(mut s, mut rt, 0, false)
+        viewer_load_active(mut s, mut rt, mut sh)
+        assert s.has_img_a && s.build_status == "ready" && rt.glb.loaded && rt.glb.has_frame
+        let orig_c = rt.glb.frame_center; let orig_r = rt.glb.frame_radius
+        let orig_w = s.img_a_w; let orig_h = s.img_a_h; let orig_len = rt.rgba_a.len()
+        vw_watch_set_orbit(mut s.orbit)
+
+        // Larger model reloaded in place keeps both orbit and initial auto-frame bounds.
+        vw_watch_write_tri_gltf(model, 4.0)?
+        viewer_trigger_reload(mut s, mut rt)
+        viewer_load_active(mut s, mut rt, mut sh)
+        assert s.build_status == "ready" && s.has_img_a
+        vw_watch_assert_orbit(s.orbit)
+        assert std.f32.abs(rt.glb.frame_radius - orig_r) < 1.0e-5
+        assert std.f32.abs(rt.glb.frame_center.x - orig_c.x) < 1.0e-5
+
+        // Corrupt reload keeps last good frame, GLB scene, and orbit, and sets error status.
+        std.sys.write_text(model, "{not valid gltf")?
+        viewer_trigger_reload(mut s, mut rt)
+        viewer_load_active(mut s, mut rt, mut sh)
+        assert s.build_status == "error" && s.build_detail.len > 0
+        assert s.has_img_a && s.img_a_w == orig_w && s.img_a_h == orig_h && rt.rgba_a.len() == orig_len && rt.glb.loaded
+        vw_watch_assert_orbit(s.orbit)
+
+        // Next valid reload clears the error badge; a fresh open re-auto-frames.
+        vw_watch_write_tri_gltf(model, 4.0)?
+        viewer_trigger_reload(mut s, mut rt)
+        viewer_load_active(mut s, mut rt, mut sh)
+        assert s.build_status == "ready" && s.build_detail == ""
+        viewer_select_item(mut s, mut rt, 0, false)
+        viewer_load_active(mut s, mut rt, mut sh)
+        assert s.build_status == "ready" && rt.glb.frame_radius > orig_r * 2.0
+    }
+}
