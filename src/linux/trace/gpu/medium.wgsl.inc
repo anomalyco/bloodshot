@@ -429,7 +429,8 @@ fn medVisibility(boxId:u32,p:vec3f,d:vec3f,dist:f32,time:f32,ignore:u32,scatterS
                     let passable=(ignore!=0u && ho.finish.w==0. && ((u32(ho.offset.w)>>1u)&255u)==ignore) ||
                                  ho.finish.w==-6. || ho.finish.w==-4. || medIsNull(h.id) ||
                                  (ho.finish.w==0. && (u32(ho.offset.w)&512u)!=0u && hd && ho.lamp.w>0.) ||
-                                 (clearShadow && hd && ho.optic.z==0.);
+                                 (clearShadow && hd && ho.optic.z==0.) ||
+                                 (hasMatExt && ho.finish.w==0. && ho.medium.w<=1. && meSheer(h.id)!=0u);
                     if(!passable) {return VisHit();}
                 }
             }

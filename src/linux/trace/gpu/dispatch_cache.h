@@ -156,6 +156,7 @@ static uint64_t capability(const Exposure *e) {
         if ((me->present_bits&BS_MAT_EXT_BIT_HEIGHT_SCALE) && m->aux_maps.z>0.f) key|=PomOn;
         if (me->weather_flags&(BS_WEATHER_MOTTLE|BS_WEATHER_TOP|BS_WEATHER_GRIME)) key|=DetailOn;
         if (me->fiber_tt&0x00ff00ffu) key|=GlossOn;
+        if (j<w->count && (me->sheer&BS_MAT_EXT_SHEER_COVER_MASK)) key|=PaneOn;
       }
     }
     if (m->medium.w>1) key|=GlassOn;

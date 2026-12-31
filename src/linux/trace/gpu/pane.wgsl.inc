@@ -186,6 +186,13 @@ fn visibilityMed(r:Ray,dist:f32,time:f32,first:f32,skip:u32,star:u32,within:u32,
                     if(hasMedium && mediumTop(&media)==h.id) {mediumRemove(&media,h.id);segStart=h.t;}
                 }
             }
+        } else if(hasMatExt && m.finish.w==0. && m.medium.w<=1.) {
+            let sh=meSheer(h.id);
+            if(sh==0u) {break;}
+            let td=meSheerHit(h,sh,r.d,time).w;
+            if(td<=0.) {return VisHit();}
+            trans*=td;
+            if(peak(trans)<1.e-6) {return VisHit();}
         } else {break;}
         start=h.t+max(1./524288.,h.t/262144.);
         if(start>=end) {

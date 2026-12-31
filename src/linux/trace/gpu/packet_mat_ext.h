@@ -13,13 +13,10 @@ static inline const char *pt_mat_ext_unsupported(const BsMatExt *ext, bool visib
   // active Medium3D runs on wgpu for meshes only (packet_medium.h packs 0..w->count
   // and medium.wgsl.inc returns 0 for spheres). Reject visible sphere medium_id
   // explicitly and guard any still-visible mesh medium_id without w->mediums.
-  // Sheer cloth gap porosity (cover_warp / cover_weft) stays gated until
-  // visibilityMed in pane.wgsl.inc gains sheer shadow-ray attenuation.
   if (!ext) return NULL;
   if (is_sphere && visible && ext->medium_id)
     return "Scene3D SphereCloud3D medium_id is unsupported on wgpu";
-  if ((!has_med && visible && ext->medium_id) ||
-      (ext->sheer & (uint32_t)BS_MAT_EXT_SHEER_COVER_MASK) != 0u)
+  if (!has_med && visible && ext->medium_id)
     return "Scene3D MatExt is unsupported on wgpu";
   return NULL;
 }

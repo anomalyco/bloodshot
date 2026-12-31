@@ -33,3 +33,6 @@ fn meTransPdf(v:vec3f,d:vec3f,through:f32)->f32 {return through*(-d.z/pi);}
 fn meEvalGloss(l:Closure,d:vec3f,h:vec3f)->MeGloss {return MeGloss();}
 fn meScatterGloss(l:Closure,a:f32,b:f32,z:f32,xy:vec2f,axes:mat3x3f)->vec3f {return vec3f(0.);}
 fn meScatterTrans(l:Closure,a:f32,b:f32,z:f32,pf:f32,xy:vec2f,axes:mat3x3f)->vec3f {return axes*vec3f(xy,-sqrt(1.-b));}
+fn meSheer(id:u32)->u32 {return 0u;}
+fn meSheerHit(h:Hit,sheer:u32,dir:vec3f,time:f32)->vec4f {return vec4f(0.);}
+fn meSheerSkip(h:Hit,dir:vec3f,time:f32,seed:u32)->vec4f {return vec4f(0.);}
