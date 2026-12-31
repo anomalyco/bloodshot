@@ -143,12 +143,12 @@ priv fn remove_if_exists(path: str) -> bool needs { std.sys.Fs } fails { std.sys
 
 // ── Safe archive inspection & extraction ───────────────────────────────────────────────────────
 
-/// True for a single-component relative filename (no path separators, NUL, `.`, `..`, or `:`).
+/// True for a single-component relative `.dylib` filename (no path separators, NUL, `.`, `..`, or `:`).
 /// Official OIDN macOS tarballs contain only same-directory `.dylib` version symlinks.
-priv fn is_safe_sibling_name(target: str) -> bool {
-    if target.is_empty() || target == "." || target == ".." { return false }
-    for i in 0..target.len() {
-        let b = target.byte(i)
+priv fn is_safe_sibling_dylib(name: str) -> bool {
+    if name.len() <= 6 || !name.ends_with(".dylib") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
         if b == 0 || b == '/' || b == '\\' || b == ':' { return false }
     }
     true
@@ -211,7 +211,7 @@ priv fn check_tar_listing(listing: str, extracted: str) fails { Refused } {
         if !left.contains(root_prefix) || left.ends_with(root_prefix) {
             fail refused("refusing symlink outside '$root_prefix': '$line'")
         }
-        if !is_safe_sibling_name(target) {
+        if !left.ends_with(".dylib") || left.ends_with("/.dylib") || !is_safe_sibling_dylib(target) {
             fail refused("refusing unsafe symlink target in tar: '$line'")
         }
     }
@@ -245,7 +245,7 @@ priv fn verify_extracted_tree(stage: str, extracted: str) needs { std.sys.Fs } f
                 .Dir => stack.push(move child)
                 .Symlink => {
                     let target = std.sys.Fs.read_link(child)?
-                    if !is_safe_sibling_name(target) {
+                    if !is_safe_sibling_dylib(entry.name) || !is_safe_sibling_dylib(target) {
                         fail refused("refusing unsafe extracted symlink '$child' -> '$target'")
                     }
                     let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(child)) catch {
@@ -341,8 +341,48 @@ priv struct InstallPaths {
     priv link: str,
 }
 
-priv fn swap_into_place(paths: InstallPaths, staged: str)
-    needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+/// Narrow rename/symlink seam so tests can inject publication and rollback failures
+/// without replacing the full `std.sys.Fs` service.
+priv service PublishOps {
+    fn rename(src: str, dst: str) fails { std.sys.IoError }
+    fn symlink(target: str, link: str) fails { std.sys.IoError }
+}
+
+priv layer SystemPublishOps: PublishOps needs { std.sys.Fs } {
+    fn rename(src: str, dst: str) fails { std.sys.IoError } { std.sys.Fs.rename(src, dst)? }
+    fn symlink(target: str, link: str) fails { std.sys.IoError } { std.sys.Fs.symlink(target, link)? }
+}
+
+priv fn restore_backup(paths: InstallPaths, backup: str, cause: str)
+    needs { PublishOps } fails { Refused } {
+    PublishOps.rename(backup, paths.dest) catch {
+        std.sys.IoError { kind, path } => {
+            fail refused("$cause; rollback failed ($path: $kind); previous install kept at '$backup'")
+        }
+    }
+}
+
+priv fn rollback_published(paths: InstallPaths, staged: str, backup: Option<str>, cause: str)
+    needs { PublishOps } fails { Refused } {
+    // Move the newly-placed directory back into `stage` (removed by the caller's defer)
+    // so `paths.dest` is cleared atomically before restoring any prior install.
+    PublishOps.rename(paths.dest, staged) catch {
+        std.sys.IoError { kind, path } => {
+            if backup is .Some(bak) {
+                fail refused("$cause; rollback could not move new install aside ($path: $kind); previous install kept at '$bak'")
+            }
+            fail refused("$cause; cleanup could not move new install aside at '${paths.dest}' ($path: $kind)")
+        }
+    }
+    if backup is .Some(bak) {
+        restore_backup(paths, bak, cause)?
+    }
+}
+
+/// Swaps `staged` into `paths.dest` and updates `paths.link`, keeping any prior
+/// install's backup alive until link publication succeeds.
+priv fn publish_install(paths: InstallPaths, staged: str)
+    needs { std.sys.Fs, std.sys.Stdio, PublishOps } fails { Refused, std.sys.IoError } {
     let existing = lstat_kind(paths.dest)?
     if existing is .Some(.Symlink) {
         fail refused("refusing to overwrite symlink destination '${paths.dest}'")
@@ -359,18 +399,20 @@ priv fn swap_into_place(paths: InstallPaths, staged: str)
             }
             continue(n + 1)
         }
-        std.sys.Fs.rename(paths.dest, chosen)?
+        PublishOps.rename(paths.dest, chosen)?
         backup = .Some(chosen)
     }
-    try { std.sys.Fs.rename(staged, paths.dest)? } catch {
+    try { PublishOps.rename(staged, paths.dest)? } catch {
         std.sys.IoError { kind, path } => {
             if backup is .Some(bak) {
-                std.sys.Fs.rename(bak, paths.dest) catch {
-                    std.sys.IoError { kind: rb_kind, path: rb_path } => {
-                        fail refused("failed to install '${paths.dest}' ($path: $kind) and rollback failed ($rb_path: $rb_kind); previous install kept at '$bak'")
-                    }
-                }
+                restore_backup(paths, bak, "failed to install '${paths.dest}' ($path: $kind)")?
             }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    try { update_link(paths)? } catch {
+        std.sys.IoError { kind, path } => {
+            rollback_published(paths, staged, backup, "failed to update link '${paths.link}' ($path: $kind)")?
             fail std.sys.IoError { kind, path }
         }
     }
@@ -380,7 +422,7 @@ priv fn swap_into_place(paths: InstallPaths, staged: str)
 }
 
 priv fn update_link(paths: InstallPaths)
-    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Stdio, PublishOps } fails { std.sys.IoError } {
     if lstat_kind(paths.link)? is .Some(kind) && kind != .Symlink {
         std.sys.Stdio.eprintln("install-oidn: leaving non-symlink ${paths.link} untouched; OIDN installed at ${paths.dest}")
         return
@@ -389,7 +431,7 @@ priv fn update_link(paths: InstallPaths)
     let tmp_link = ""
     loop (n: u64 = nonce) {
         let cand = join_path(paths.prefix, ".oidn-link-$pid-$n")
-        let made = try { std.sys.Fs.symlink(paths.target_name, cand)?; true } catch {
+        let made = try { PublishOps.symlink(paths.target_name, cand)?; true } catch {
             std.sys.IoError { kind: .Exists, .. } => false
             std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
         }
@@ -399,7 +441,7 @@ priv fn update_link(paths: InstallPaths)
         }
         continue(n + 1)
     }
-    try { std.sys.Fs.rename(tmp_link, paths.link)? } catch {
+    try { PublishOps.rename(tmp_link, paths.link)? } catch {
         std.sys.IoError { kind, path } => {
             std.sys.Fs.remove(tmp_link) ?? ()
             fail std.sys.IoError { kind, path }
@@ -410,7 +452,7 @@ priv fn update_link(paths: InstallPaths)
 // ── Entrypoint ─────────────────────────────────────────────────────────────────────────────────
 
 priv fn install_release(prefix: str, rel: ReleaseSpec)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Refused, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, PublishOps } fails { Refused, std.sys.IoError } {
     let target_name = "oidn-${rel.ver}"
     let paths = InstallPaths {
         prefix: prefix.clone(),
@@ -457,8 +499,7 @@ priv fn install_release(prefix: str, rel: ReleaseSpec)
     }
 
     std.sys.Fs.write_atomic(join_path(staged_dir, ".sha256"), "$want_sha\n")?
-    swap_into_place(paths, staged_dir)?
-    update_link(paths)?
+    publish_install(paths, staged_dir)?
     std.sys.Stdio.eprintln("OIDN ${rel.ver} ready (macos-arm64, Metal).")
 }
 
@@ -489,7 +530,7 @@ priv fn run_with_release(args: [str], rel: ReleaseSpec) -> u8
             }
         }
     }
-    try { install_release(prefix, rel)? } catch {
+    try { provide { SystemPublishOps } { install_release(prefix, rel)? } } catch {
         Refused { detail } => { std.sys.Stdio.eprintln("install-oidn: $detail"); return 1 }
         std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("install-oidn: $path: $kind"); return 1 }
     }
