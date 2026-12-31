@@ -176,9 +176,18 @@ __attribute__((noinline)) float cloth_sheer_hit_tau(device const Object &o,devic
     return cloth_sheer_tau(sheer,sfr,dir);
 }
 
+// Mirror path()'s remaining non-terminal bounce budget (limit - 1 - depth) and 16-crossing
+// thinCrossings allowance for interfaces evaluated after `if (terminal) break;`.
+inline void shadow_use_crossing(thread uint &rem,thread uint &freeLeft,thread bool &skipped,bool freeOk) {
+    if (rem==~0u) return;
+    if (rem==0u) { skipped=true; return; }
+    if (freeOk && freeLeft>0u) --freeLeft;
+    else --rem;
+}
+
 float3 visibility_skipped(World scene,device const Object *objects,device const MapBank &bank,float3 p,float3 d,float dist,
                           float time,float start,uint ignore,bool clear_shadow,int star,
-                          thread bool &skipped,thread float &hitDist) {
+                          thread bool &skipped,thread float &hitDist,uint remBounces=~0u,uint freeCrossings=16u) {
     const bool toStar=has_stars && star>=0;
     if (!has_panes && !has_null_medium_tlas && (!has_shadow_groups || !ignore) && !clear_shadow &&
         (!has_hetero_medium || scene.coverage.within==0u)) {
@@ -267,6 +276,7 @@ float3 visibility_skipped(World scene,device const Object *objects,device const 
             float3 b=mix(o.y.xyz,o.closeY.xyz,time);
             float ci=saturate(abs(dot(d,normalize(cross(a,b)))));
             tau*=sqrt(plate_response(o,ci).tau);
+            shadow_use_crossing(remBounces,freeCrossings,skipped,abs(o.medium.w-1.f)<1e-4f);
         } else if (o.finish.w==-4) {
             // Keep the next-event endpoint. A static pane has separately
             // oriented faces; pay its full response once on entry.
@@ -284,10 +294,16 @@ float3 visibility_skipped(World scene,device const Object *objects,device const 
             float eps=max(0x1p-19f,hdist*0x1p-18f);
             cross_null_medium_shadow(objects,bank,inst,front,hitPrio,p,d,max(start,hdist-eps),min(end,past_pane(hdist)),time,ignore,media);
             segStart=hdist;
+            if (remBounces!=~0u) {
+                if (freeCrossings>0u) --freeCrossings;
+                else if (remBounces>0u) --remBounces;
+                else skipped=true;
+            }
 #endif
         } else if (has_transparent_shadows(o) && obj_is_dielectric(o,hitPrio) && o.lamp.w>0.f) {
             if (o.media.w>0.f) {
                 if (++transHits>8u) return 0;
+                shadow_use_crossing(remBounces,freeCrossings,skipped,true);
                 DielectricBoundary b=dielectric_boundary(1.f,1.f/o.medium.w);
                 float3 R=(has_film && o.film.x>0 ? coat_fresnel(1.f,o) : float3(b.reflectance))*saturate(o.surface.z);
                 float3 T=exp(-o.medium.rgb*o.media.w);
@@ -311,6 +327,7 @@ float3 visibility_skipped(World scene,device const Object *objects,device const 
                     float F=min(f0+(1.f-f0)*pow5(1.f-saturate(ci)),0.92f);
                     tau*=1.f-F;
                 }
+                shadow_use_crossing(remBounces,freeCrossings,skipped,abs(eta-1.f)<1e-4f);
                 if (cur>=0) tau*=shadow_segment_tau(objects[cur],bank,scene,p,d,segStart,hdist,time,i);
                 else if (!front) tau*=shadow_segment_tau(o,bank,scene,p,d,segStart,hdist,time,i);
 #if !BS_SURFACE_ONLY
@@ -336,6 +353,7 @@ float3 visibility_skipped(World scene,device const Object *objects,device const 
         } else if (clear_shadow && obj_is_dielectric(o,hitPrio) && o.optic.z==0) {
             if (o.finish.w==0 && o.media.w>0) {
                 if (o.lamp.w<=0) return 0;
+                shadow_use_crossing(remBounces,freeCrossings,skipped,true);
                 // For clear shadows evaluate the two-interface
                 // Fabry-Perot slab at normal incidence (matching solid clear_shadow's f0
                 // convention and staying valid on curved/non-planar thin-wall meshes).
@@ -345,6 +363,7 @@ float3 visibility_skipped(World scene,device const Object *objects,device const 
                 float3 omR=1.f-R;
                 tau*=((omR*omR)*T/max(float3(1.f)-(R*R)*(T*T),float3(1e-6f)))*o.lamp.w;
             } else {
+                shadow_use_crossing(remBounces,freeCrossings,skipped,false);
                 float f0=sq((o.medium.w-1)/(o.medium.w+1));
                 tau*=1-f0;
                 if (!front) {
@@ -371,6 +390,10 @@ float3 visibility_skipped(World scene,device const Object *objects,device const 
             if (td<=0.f) return 0;
             tau*=td;
             if (peak(tau)<1e-6f) return 0;
+            if (remBounces!=~0u) {
+                if (freeCrossings>0u) --freeCrossings;
+                else skipped=true;
+            }
         } else return 0;
         start=past_pane(hdist);
         if (start>=end) return toStar ? float3(0) : tau*last_stretch(scene,objects,bank,media,p,d,segStart,end,time,i);
