@@ -38,6 +38,15 @@ static bool has_fog_air_ext(const World *w) {
   return w->fog3.x>0.f || w->fog3.y>0.f || w->fog3.z>0.f ||
          w->air0.y>0.f || w->air0.z>0.f || w->air1.x>0.f || w->air1.y>0.f;
 }
+static unsigned max_samples(const World *w) {
+  unsigned n=(unsigned)w->c[BS_CAM_SPP];
+  if (w->stellar) {
+    unsigned edge=(unsigned)w->c[BS_CAM_EDGE_BUDGET];
+    if (edge>n) n=edge;
+    if (w->orbit && n<64u) n=64u;
+  }
+  return n;
+}
 static size_t pixel_planes(const Exposure *e) {
   return (e->world->c[BS_CAM_DENOISE_PASSES]>0.f ? 2u : 1u)+
          ((e->media || e->matte) ? 1u : 0u)+(e->groups ? 1u : 0u);
@@ -65,8 +74,8 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   if (c[BS_CAM_PROBE_ITERS]) return "Vulkan does not support probe grids";
   if (c[BS_CAM_PHOTONS]) return "Vulkan does not support photon caustics";
   if (w->fire) return "Vulkan does not support plumes";
-  if (w->stellar) return "Vulkan does not support stars";
   unsigned key=0;
+  if (w->stellar) key|=StellarOn;
   if (e->matte) key|=MatteOn;
   if (e->media) key|=MediaOn;
   if (e->groups) key|=GroupsOn;
@@ -87,7 +96,7 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
     switch ((int)m->finish.w) {
       case BS_DRAW_FOG: case BS_DRAW_MIST: case BS_DRAW_CONTACT_SHADOWS: continue;
       case BS_DRAW_DIRECTIONAL: key|=SunOn; continue;
-      case BS_DRAW_SOFTBOX: case BS_DRAW_STUDIO_LIGHT: case BS_DRAW_SILK: case BS_DRAW_DIFFUSER: continue;
+      case BS_DRAW_SOFTBOX: case BS_DRAW_STUDIO_LIGHT: case BS_DRAW_SILK: case BS_DRAW_DIFFUSER: case BS_DRAW_STAR: continue;
       case BS_DRAW_SPOT: case BS_DRAW_POINT_LIGHT:
         if (m->lamp.y) key|=MapsOn;
         continue;
@@ -98,7 +107,7 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
       case BS_DRAW_BOUNCE_CARD: case BS_DRAW_INSTANCE: break;
       default: return "Vulkan does not support this Scene3D draw kind";
     }
-    if (m->cone.w==6 && !m->finish.w) return "Vulkan does not support fiber shading";
+    if (m->cone.w==6 && !m->finish.w) key|=FiberOn;
     if (m->close_z.w || peak(m->media.xyz)>0) key|=SkinOn;
     if (m->finish.y || m->detail.w || m->x.w || m->z.w || m->y.w) key|=DetailOn;
     if (!m->finish.w && m->fuzz.w>0.f) key|=FuzzOn;
@@ -124,8 +133,9 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   // The transport comparison mode asks for a single unspecialized path.
   // Keep shadow behavior, fog, and dispersion tied to the scene (DispersionOn
   // disables autoClearShadow), even on this variant.
-  // Keep MatteOn/MediaOn/GroupsOn and FogAirExtOn tied to the exposure/scene
-  // so the optional AOV planes and 12-word Fog/Air3D prefix are always allocated.
+  // Keep MatteOn/MediaOn/GroupsOn, FogAirExtOn, StellarOn, and FiberOn tied to
+  // the exposure/scene (optional AOV planes, 12-word Fog/Air3D prefix, and
+  // stellar meter / limb budget).
   if (e->control&Generic) key|=MapsOn|GlossOn|GlassOn|CoatOn|SunOn|AlphaOn|Painted|HoldoutOn|TriOn|SpecAaOn|FuzzOn|PomOn|PrintOn|CamMotionOn|ScatterOn|MistOn|PrioOn|AirOn|SkinOn|PaneOn|DetailOn|RockOn;
   *bits=key;
   return NULL;
@@ -201,7 +211,8 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
   bool has_ext=world_has_mat_ext(w,bits) || has_fa;
   size_t ext_bytes=has_ext ? (((size_t)w->count*12u+15u)&~(size_t)15u) : 0;
   size_t cam_bytes=sizeof(Batch)+tail+fa_bytes+ext_bytes;
-  Batch b={.width=e->width,.height=e->height,.mode=e->control|(e->guide ? 0x80000000u : 0u),.count=w->c[BS_CAM_SPP],
+  Batch b={.width=e->width,.height=e->height,.mode=e->control|(e->guide ? 0x80000000u : 0u),.count=max_samples(w),
+    .stellar=w->stellar ? 1u : 0u,.orbit=w->orbit ? (uint32_t)(w->orbit-w->objects) : UINT32_MAX,
     .draws=w->count,.lights=w->light_count,.sky=v->atlas.offset,.light_tree=lt ? 1u : 0u,.env_p=w->env_p,
     .sw=w->dome ? w->dome->width : 1,.sh=w->dome ? w->dome->height : 1,
     .backdrop=e->backdrop ? 0 : UINT32_MAX,.panes=w->panes ? 1u : 0u,.map_pitch=w->map_pitch,.pilots=w->pilots,.mists=w->mists,
@@ -274,7 +285,7 @@ static const char *expose(Vulkan *v,VkDenoise *dn,Exposure *e,uint64_t owner,uns
   size_t media_plane=split ? 2 : 1,group_plane=media_plane+(aov_plane ? 1 : 0);
   size_t planes=group_plane+(groups ? 1 : 0);
   size_t raw_bytes=n*planes*sizeof(Pixel),plane_bytes=n*sizeof(V4);
-  unsigned samples=c[BS_CAM_SPP],depth=c[BS_CAM_BOUNCES];
+  unsigned samples=max_samples(e->world),depth=c[BS_CAM_BOUNCES];
   unsigned denoise_passes=split ? (unsigned)c[BS_CAM_DENOISE_PASSES] : 0u;
   const char *aov_dir=getenv("BLOODSHOT_AOV_DIR");
   bool has_aov=aov_dir && aov_dir[0]!='\0';

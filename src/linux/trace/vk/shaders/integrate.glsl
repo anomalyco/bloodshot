@@ -91,7 +91,7 @@ vec3 printNegative(vec3 ink) {
     vec3 k=min(vec3(3.86),(.5*16.5)*(a+b)-12.47393);
     return max(vec3(0),outset*exp2(k));
 }
-struct Result { vec3 light,diff,vol,sky,trans; uint id; vec4 normalZ,tintRough; float second; };
+struct Result { vec3 light,diff,vol,sky,trans; uint id; vec4 normalZ,tintRough; float second,meter; };
 struct Path {
     Ray ray;
     uint mask,inside;
@@ -107,16 +107,16 @@ bool autoClearShadow() {
            cam.reuse.z==0. && cam.quality.y>=4.;
 }
 
-Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
+Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0,uint sampleCount) {
     Net n=n0;
-    Result result=Result(vec3(0),vec3(0),vec3(0),vec3(0),vec3(0),none,vec4(0,0,0,60000),vec4(1,1,1,-1),0.);
+    Result result=Result(vec3(0),vec3(0),vec3(0),vec3(0),vec3(0),none,vec4(0,0,0,60000),vec4(1,1,1,-1),0.,0.);
     bool split=cam.quality.z>0.;
     vec3 diffPart=vec3(0),sumAfter0=vec3(0);
     float baseSpread=2.*lens.slope/float(cam.size.y);
     Path p=Path(primary(lens,pos,n),1u,none,vec3(1),vec3(0),baseSpread,false,false);
     MediumStack media=emptyMedia();
     uint thinCross=0u,maxDepth=uint(cam.quality.y);
-    float pdf=0.,lastDist=0.,width=0.,minAlpha=0.,walked=0.,opacity=0.,lambda=0.,apparent=0.;
+    float pdf=0.,lastDist=0.,width=0.,minAlpha=0.,walked=0.,opacity=0.,lambda=0.,apparent=0.,start=0.;
     vec3 lastLtPos=vec3(0),lastLtN=vec3(0),guideTint=vec3(1);
     bool fogPath=true,keepGlassN=false;
     bool guideChain=hasGlass && (cam.mode&0x80000000u)!=0u && !split;
@@ -131,7 +131,7 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
             p=Path(splitRay,splitMask,none,splitWeight,vec3(1),baseSpread,false,false);
             media=emptyMedia();
             thinCross=0u; maxDepth=uint(cam.quality.y);
-            pdf=0.; lastDist=0.; width=splitWidth; minAlpha=0.; walked=0.; opacity=0.; lambda=0.;
+            pdf=0.; lastDist=0.; width=splitWidth; minAlpha=0.; walked=0.; opacity=0.; lambda=0.; start=0.;
             fogPath=false; guideChain=false;
             n=Net(n0.seed^0x5bd1e995u,n0.index);
         }
@@ -139,7 +139,14 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
             uint key=depth*12u;
             bool terminal=depth==maxDepth;
             Ray r=p.ray;
-            Hit hit=traceRay(r,p.mask,0.,far,0u,false);
+            Hit hit=traceRay(r,p.mask,hasFiber ? start : 0.,far,0u,false);
+            start=0.;
+            if (hasStellar && depth==0u) {
+                uint strata=(cam.history.y!=0. || cam.tuning.z!=0. || cam.limits.z!=0.) ? 1u : sampleCount;
+                vec3 cor=starCorona(r,hit.t,hit.id==none,p.spread,n.index,strata,hash32(n.seed+n.index));
+                result.light+=cor;
+                if (hasMedia) result.vol+=cor;
+            }
             if (hasAir && p.inside==none)
                 p.weight*=airAttenuationWorld(r.o,r.d,hit.t,hash32(n.seed+n.index*53u+key));
             if (hasPane && cam.panes!=0u) {
@@ -273,14 +280,24 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
             if (m.finish.w>0. || (!terminal && m.medium.w<=1. && m.pbr.y==0. && peak(m.emit.xyz)>0.)) {
                 if (hasGlass && p.receiver && p.caustic && p.inside==none && autoClearShadow()) break;
                 float mis=1.;
-                if (pdf>0. && m.finish.w>0.) {
+                if (pdf>0. && m.finish.w>0. && (!hasStellar || m.finish.w!=4.)) {
                     Ray lr=Ray(r.o-r.d*lastDist,r.d);
                     mis=balance(pdf,lightPdf(hit.id,lr,hit.t+lastDist,lastLtPos,lastLtN));
+                }
+                if (hasStellar && m.finish.w==4.) {
+                    float omega=tau*capHeight(m,m.offset.xyz-(r.o-r.d*lastDist));
+                    if (pdf>0.) mis=balance(pdf,(1.-cam.envP)*m.ny.w/max(1.e-20,omega));
+                    if (depth==0u) mis*=m.base.x;
+                    float ct=coronalT(m,r,hit.t,hash32(n.seed+n.index*53u+key)+4u);
+                    mis*=ct;
+                    if (hasMedia && depth==0u && p.mask==1u) result.trans*=ct;
                 }
                 vec3 flux=emitted(hit.id,r.o+r.d*hit.t,-r.d);
                 float ss=lampSpecScale(m),ds=lampDiffScale(m);
                 if (ss<1. || ds<1.) flux*=mix(vec3(ds),vec3(ss),p.lastGloss);
                 vec3 value=p.weight*flux*mis;
+                if (hasStellar && depth==0u && m.finish.w==4. && (!hasPane || result.id!=paneImage))
+                    result.meter+=dot(value,vec3(.6,.32,.08));
                 result.light+=value;
                 if (hasGroups) lgAdd(lightGroup(m),value);
                 if (split && depth==1u && (ss<1. || ds<1.) && peak(diffPart)>0.) {
@@ -536,12 +553,13 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
             float z=draw(n,key+10u);
             vec3 d=scatter(l,n,key,z,s.axes);
             vec3 normal=hasCoat && z<l.pc ? s.coatAxes[2] : s.axes[2];
-            bool back=dot(d,normal)<0. || (l.through==0. && dot(d,s.geometric)<=0.);
-            if (back && (l.through==0. || z<l.ps+l.pc)) break;
+            bool isFiber=hasFiber && l.fiber;
+            bool back=dot(d,normal)<0. || (!isFiber && l.through==0. && dot(d,s.geometric)<=0.);
+            if (back && !isFiber && (l.through==0. || z<l.ps+l.pc)) break;
             Response f=evaluate(l,d,s.axes);
             pdf=f.pdf; lastDist=0.;
             if (!(pdf>1.e-9)) break;
-            if (cam.lights!=0u) { lastLtPos=surfOffset(s,s.geometric); lastLtN=lightPickNormal(s,l); }
+            if (cam.lights!=0u) { lastLtPos=isFiber ? s.point : surfOffset(s,s.geometric); lastLtN=lightPickNormal(s,l); }
             vec3 total=f.matte+f.spec;
             p.lastGloss=f.spec/max(vec3(1.e-10),total);
             if (primarySplit) {
@@ -561,7 +579,10 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0) {
             p.spread=max(p.spread,.32*br);
             float fg=cam.tuning.w;
             if (fg>0.) minAlpha=max(minAlpha,saturate(br*(fg/(fg+1.))));
-            p.ray=Ray(surfOffset(s,back ? -s.geometric : s.geometric),d);
+            if (isFiber) {
+                p.ray=Ray(fiberOrigin(s,d),d);
+                start=fiberExit(s,hit.id,p.ray,far,p.mask);
+            } else p.ray=Ray(surfOffset(s,back ? -s.geometric : s.geometric),d);
         }
     }
     if (split) {
