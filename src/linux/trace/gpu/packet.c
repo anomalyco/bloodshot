@@ -136,8 +136,9 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   uint64_t total_draws=(uint64_t)w->count+w->sphere_clouds;
   bool has_ext=false,has_fa=pt_has_fog_air_ext(w);
   for (uint64_t j=0;j<total_draws;j++) {
-    if (pt_mat_ext_unsupported(w->objects[j].ext,w->objects[j].mask!=0u,w->mediums!=NULL))
-      return "Scene3D MatExt is unsupported on wgpu";
+    const char *me_err=pt_mat_ext_unsupported(w->objects[j].ext,w->objects[j].mask!=0u,
+                                              w->mediums!=NULL,j>=w->count);
+    if (me_err) return me_err;
     if (j<w->count && pt_mat_ext_basic(w->objects+j)) has_ext=true;
   }
   if (e->width>65535*8) return "Scene3D width exceeds wgpu dispatch limit";

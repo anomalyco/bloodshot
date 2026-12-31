@@ -3,12 +3,12 @@ const hasMatExt=false;
 struct MeFin { sw:f32, st:vec3f, baseIor:f32, aniso:f32, coatW:f32, coatIor:f32, fiberCloth:bool, }
 struct MeGloss { gloss:vec3f, diffScale:vec3f, pdf:f32, }
 fn meSurfReset(id:u32,m:Object) {}
-fn meHasBits()->bool {return false;}
+fn meHasWeather()->bool {return false;}
 fn meHasBit(bit:u32)->bool {return false;}
 fn meHasUv()->bool {return false;}
 fn meWetMeshUv()->bool {return false;}
 fn meHasMottleBump()->bool {return false;}
-fn meSetCoord(uv:UV,lp:vec3f,ln:vec3f,pitch:f32,scale:f32) {}
+fn meSphereSurf(s:ptr<function,Surface>,uv:UV,lp:vec3f,ln:vec3f,pitch:f32,scale:f32,eff:ptr<function,vec4f>,effAo:ptr<function,f32>) {}
 fn meSurfPre(surf:Face,q:vec2f,lp:vec3f,uv:UV,width:f32,scale:f32,coat:f32,h:f32,time:f32)->vec2f {return vec2f(coat,h);}
 fn meSurfPostPom(s:ptr<function,Surface>,uv:UV,coatUv:UV,eff:ptr<function,vec4f>,effAo:ptr<function,f32>) {}
 fn meSurfSss(s:ptr<function,Surface>) {}

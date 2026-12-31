@@ -195,11 +195,14 @@ Surface pt_sphere_surface(const World *w, Hit h, Ray r, float time,
   const V local = project(o->dual, pos - o->open.o);
   const BsMatExt *ext = o->ext;
   const uint32_t ext_bits = ext ? ext->present_bits : 0u;
+  const bool has_ext_uv = ext && (ext_bits != 0u || ext->weave_warp != 0u);
+  const bool has_weather = ext &&
+      (ext->weather_flags & (BS_WEATHER_MOTTLE | BS_WEATHER_TOP | BS_WEATHER_GRIME)) != 0u;
   const bool keep_ext = ext_bits != 0u || (ext && (ext->sheer || ext->fiber_tt));
   const bool any_map = m->maps.x > 0.f || m->maps.y > 0.f || m->maps.z > 0.f ||
                        m->pbr.x > 0.f || m->pbr.y > 0.f || m->pbr.z > 0.f ||
                        m->scatter.w > 0.f || m->aux_maps.x > 0.f || m->aux_maps.y > 0.f;
-  if (!sp->has_rot && !any_map && !ext_bits) {
+  if (!sp->has_rot && !any_map && !has_ext_uv && !has_weather) {
     const Axes f = basis(n);
     return (Surface){
       f, f, pos, local, n, clip(m->base.xyz * tint), m->emit.xyz * tint,
@@ -251,10 +254,15 @@ Surface pt_sphere_surface(const World *w, Hit h, Ray r, float time,
   float metallic = m->emit.w;
   V emission = m->emit.xyz * tint;
   float ao = 1.f;
+  float eff_coat = m->finish.x;
+  float eff_norm = m->detail.y, eff_coat_norm = m->surface.w;
+  float eff_ao = sat(m->spec_tint.w);
+  float weft = 0.f, weft_share = 0.f, weft_rough = 0.f;
+  V delta = rgb(0.f);
   V2 tissue = {1.f, 0.f};
   PtMaskCoord mc = {0};
 
-  if (any_map || ext_bits) {
+  if (any_map || has_ext_uv) {
     float u = 0.f;
     if (r2 > 1.e-12f) {
       const float phi = atan2f(-pl.z, pl.x);
@@ -286,13 +294,33 @@ Surface pt_sphere_surface(const World *w, Hit h, Ray r, float time,
                    bound(-sc * dot(dpx, db) * dv_scale, -1.e4f, 1.e4f)};
     const V2 dy = {bound(sc * dot(dpy, dt) * du_scale, -1.e4f, 1.e4f),
                    bound(-sc * dot(dpy, db) * dv_scale, -1.e4f, 1.e4f)};
-    if (ext_bits) {
+    if (has_ext_uv) {
       V nl = pl;
       if (stretched) {
         const V n_cloud = v3(dot(ux, out_n), dot(uy, out_n), dot(uz, out_n));
         nl = sp->has_rot ? sp_quat_rot((V4){-q.x, -q.y, -q.z, q.w}, n_cloud) : n_cloud;
       }
       mc = (PtMaskCoord){uv, dx, dy, local, nl, width * inv_scale, sc};
+      if (ext_bits & (1u << BS_MAT_EXT_CLEARCOAT))
+        eff_coat = sat(pt_mask_apply1(w->maps, ext->slots[BS_MAT_EXT_CLEARCOAT], eff_coat, mc));
+      if (ext->weave_warp) {
+        const V4 wf = pt_unpack_unorm4x8(ext->weft_finish);
+        const float cover = sat(pt_mask_sample1(w->maps, ext->weave_warp, mc));
+        if (cover <= 1.e-5f) {
+          base *= wf.xyz; rough = wf.w; weft = -hi(ext->weft_anisotropy, 1.e-6f);
+        } else if (cover < 1.f - 1.e-5f) {
+          base *= mix(wf.xyz, rgb(1.f), cover);
+          weft = -hi(ext->weft_anisotropy, 1.e-6f);
+          weft_share = 1.f - cover;
+          weft_rough = wf.w;
+        }
+      }
+      if (ext_bits & (1u << BS_MAT_EXT_AO_STRENGTH))
+        eff_ao = sat(pt_mask_apply1(w->maps, ext->slots[BS_MAT_EXT_AO_STRENGTH], eff_ao, mc));
+      if (ext_bits & (1u << BS_MAT_EXT_NORMAL_STRENGTH))
+        eff_norm = hi(0.f, pt_mask_apply1(w->maps, ext->slots[BS_MAT_EXT_NORMAL_STRENGTH], eff_norm, mc));
+      if (ext_bits & (1u << BS_MAT_EXT_COAT_NORMAL_STRENGTH))
+        eff_coat_norm = hi(0.f, pt_mask_apply1(w->maps, ext->slots[BS_MAT_EXT_COAT_NORMAL_STRENGTH], eff_coat_norm, mc));
     }
 
     if (any_map) {
@@ -300,6 +328,7 @@ Surface pt_sphere_surface(const World *w, Hit h, Ray r, float time,
       if (m->maps.z > 0.f) {
         const V fm = pt_tex(w->maps, m->maps.z, false, uv, dx, dy);
         rough *= fm.x;
+        if (weft_share > 0.f) weft_rough *= fm.x;
         tissue = fm.yz;
       }
       float orm_ao = 0.f;
@@ -307,6 +336,7 @@ Surface pt_sphere_surface(const World *w, Hit h, Ray r, float time,
         const V orm = pt_tex(w->maps, m->pbr.x, false, uv, dx, dy);
         orm_ao = orm.x;
         rough *= orm.y;
+        if (weft_share > 0.f) weft_rough *= orm.y;
         metallic *= orm.z;
       }
       if (m->pbr.y > 0.f) emission *= pt_tex(w->maps, m->pbr.y, true, uv, dx, dy);
@@ -315,20 +345,20 @@ Surface pt_sphere_surface(const World *w, Hit h, Ray r, float time,
       if (m->aux_maps.y > 0.f) {
         const float ao_tex = m->aux_maps.y == m->pbr.x ? orm_ao
             : pt_tex(w->maps, m->aux_maps.y, false, uv, dx, dy).x;
-        ao = lerp(1.f, sat(ao_tex), sat(m->spec_tint.w));
+        ao = lerp(1.f, sat(ao_tex), eff_ao);
       }
 
       const float flip_y = copysignf(1.f, m->pbr.w);
-      V delta = rgb(0.f);
       if (m->maps.y > 0.f) {
         V nm = pt_tex(w->maps, m->maps.y, false, uv, dx, dy) * 2.f - 1.f;
         const float nlen = norm(nm);
         nm.y *= flip_y;
-        delta = (f.x * nm.x + f.y * nm.y) * (m->detail.y / hi(0.1f, nm.z));
+        delta = (f.x * nm.x + f.y * nm.y) * (eff_norm / hi(0.1f, nm.z));
         if (nlen > 0.05f && nlen < 0.999f) {
-          const float k = lo(m->detail.y, 1.5f);
+          const float k = lo(eff_norm, 1.5f);
           const float var = ((1.f - nlen) / nlen) * k * k;
           rough = sqrtf(sat(rough * rough + var));
+          if (weft_share > 0.f) weft_rough = sqrtf(sat(weft_rough * weft_rough + var));
           if (!(m->scatter.w > 0.f)) coat_rough = sqrtf(sat(coat_rough * coat_rough + var));
         }
       }
@@ -336,26 +366,43 @@ Surface pt_sphere_surface(const World *w, Hit h, Ray r, float time,
         V cn = pt_tex(w->maps, m->scatter.w, false, uv, dx, dy) * 2.f - 1.f;
         const float cnlen = norm(cn);
         cn.y *= flip_y;
-        V cd = (f.x * cn.x + f.y * cn.y) * (m->surface.w / hi(0.1f, cn.z));
+        V cd = (f.x * cn.x + f.y * cn.y) * (eff_coat_norm / hi(0.1f, cn.z));
         if (cnlen > 0.05f && cnlen < 0.999f) {
-          const float ck = lo(m->surface.w, 1.5f);
+          const float ck = lo(eff_coat_norm, 1.5f);
           coat_rough = sqrtf(sat(coat_rough * coat_rough + ((1.f - cnlen) / cnlen) * ck * ck));
         }
         const float cs = dot(cd, view);
         if (cs < 0.f) cd *= lo(1.f, 0.8f * dot(n, view) / (-cs));
         coat_frame = sp_reframe(f, unit(n + cd));
       }
-      const float slope = dot(delta, view);
-      if (slope < 0.f) delta *= lo(1.f, 0.8f * dot(n, view) / (-slope));
-      if (dot(delta, delta) > 0.f) f = sp_reframe(f, unit(n + delta));
-      if (!(m->scatter.w > 0.f)) coat_frame = f;
     }
+    if (ext_bits & (1u << BS_MAT_EXT_SUBSURFACE))
+      tissue = (V2){sat(pt_mask_sample1(w->maps, ext->slots[BS_MAT_EXT_SUBSURFACE], mc)), 0.f};
   }
 
-  return (Surface){
-    f, coat_frame, pos, local, n, clip(base), emission,
-    sat(rough), sat(coat_rough), 0.f, sat(metallic), sat(m->x.w), ao,
-    width, front, n, tissue, {0.f, 0.f}, 0.f, 0.f, 0.f, rgb(1.f),
-    m->finish.x, keep_ext ? w->maps : NULL, keep_ext ? ext : NULL, mc, 0.f
+  const bool keep = keep_ext || weft_share > 0.f;
+  Surface s = {
+    f, coat_frame, pos, local, n, base, emission,
+    rough, coat_rough, 0.f, metallic, sat(m->x.w), ao,
+    width, front, n, tissue, {0.f, 0.f}, weft, weft_share, weft_rough, rgb(1.f),
+    eff_coat, keep ? w->maps : NULL, keep ? ext : NULL, mc, 0.f
   };
+  if (has_weather) {
+    const float weave_pre = s.rough;
+    pt_apply_weather(ext, pos, n, width, &s, &delta);
+    if (s.weft_share > 0.f) s.weft_rough = sat(s.weft_rough + (s.rough - weave_pre));
+  }
+  if (any_map || has_weather) {
+    const float slope = dot(delta, view);
+    if (slope < 0.f) delta *= lo(1.f, 0.8f * dot(n, view) / (-slope));
+    if (dot(delta, delta) > 0.f) f = sp_reframe(f, unit(n + delta));
+    if (!(m->scatter.w > 0.f)) coat_frame = f;
+    s.frame = f;
+    s.coat_frame = coat_frame;
+  }
+  s.base = clip(s.base);
+  s.rough = sat(s.rough);
+  s.coat_rough = sat(s.coat_rough);
+  s.metal = sat(s.metal);
+  return s;
 }

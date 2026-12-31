@@ -172,12 +172,11 @@ fn meSurfReset(id:u32,m:Object) {
     if(rec!=0u) {bits=meU(rec,0u);wf=meU(rec,27u);}
     meCur=MeSurf(rec,bits,wf,m.finish.x,0.,0.,m.base.w,MeCoord());
 }
-fn meHasBits()->bool {return hasMaps && meCur.bits!=0u;}
+fn meHasWeather()->bool {return (meCur.wf&(ME_W_MOTTLE|ME_W_TOP|ME_W_GRIME))!=0u;}
 fn meHasBit(bit:u32)->bool {return hasMaps && (meCur.bits&(1u<<bit))!=0u;}
 fn meHasUv()->bool {return hasMaps && meCur.rec!=0u && (meCur.bits!=0u || meU(meCur.rec,52u)!=0u);}
 fn meWetMeshUv()->bool {return (meCur.wf&ME_W_WET_UV)!=0u;}
 fn meHasMottleBump()->bool {return (meCur.wf&ME_W_MOTTLE)!=0u && meF(meCur.rec,34u)>0.;}
-fn meSetCoord(uv:UV,lp:vec3f,ln:vec3f,pitch:f32,scale:f32) {meCur.mc=MeCoord(uv.st,uv.dx,uv.dy,lp,ln,pitch,scale);meGather(uv,true,false);}
 fn meFaceCoord(surf:Face,q:vec2f,lp:vec3f,uv:UV,width:f32,scale:f32,time:f32)->MeCoord {
     var ln=(1.-q.x-q.y)*normal(surf.a,surf.delta,time)+q.x*normal(surf.b,surf.delta,time)+q.y*normal(surf.c,surf.delta,time);
     let ln2=dot(ln,ln);
@@ -205,7 +204,7 @@ fn meSurfPre(surf:Face,q:vec2f,lp:vec3f,uv:UV,width:f32,scale:f32,coatIn:f32,hIn
     meCur.coat=coat;
     return vec2f(coat,h);
 }
-fn meSurfPostPom(s:ptr<function,Surface>,uv:UV,coatUv:UV,eff:ptr<function,vec4f>,effAo:ptr<function,f32>) {
+fn meSurfApply(s:ptr<function,Surface>,uv:UV,coatUv:UV,eff:ptr<function,vec4f>,effAo:ptr<function,f32>,doPre:bool) {
     if(!hasMaps) {return;}
     let rec=meCur.rec;
     if(rec==0u) {return;}
@@ -213,8 +212,8 @@ fn meSurfPostPom(s:ptr<function,Surface>,uv:UV,coatUv:UV,eff:ptr<function,vec4f>
     let warp=meU(rec,52u);
     if(eb==0u && warp==0u) {return;}
     meCur.mc.uv=uv.st;meCur.mc.dx=uv.dx;meCur.mc.dy=uv.dy;
-    meGather(coatUv,!hasPom,true);
-    if(!hasPom && (eb&1u)!=0u) {meCur.coat=saturate(meApply1(0u,meCur.coat));}
+    meGather(coatUv,doPre,true);
+    if(doPre && (eb&1u)!=0u) {meCur.coat=saturate(meApply1(0u,meCur.coat));}
     if(warp!=0u) {
         let wf=meUnpack4(meU(rec,53u));
         let wa=-max(meF(rec,54u),1.e-6);
@@ -235,6 +234,11 @@ fn meSurfPostPom(s:ptr<function,Surface>,uv:UV,coatUv:UV,eff:ptr<function,vec4f>
         if((eb&(1u<<20u))!=0u) {e.w=saturate(meApply1(20u,e.w));}
         *eff=e;
     }
+}
+fn meSurfPostPom(s:ptr<function,Surface>,uv:UV,coatUv:UV,eff:ptr<function,vec4f>,effAo:ptr<function,f32>) {meSurfApply(s,uv,coatUv,eff,effAo,!hasPom);}
+fn meSphereSurf(s:ptr<function,Surface>,uv:UV,lp:vec3f,ln:vec3f,pitch:f32,scale:f32,eff:ptr<function,vec4f>,effAo:ptr<function,f32>) {
+    meCur.mc=MeCoord(uv.st,uv.dx,uv.dy,lp,ln,pitch,scale);
+    meSurfApply(s,uv,uv,eff,effAo,true);
 }
 fn meSurfSss(s:ptr<function,Surface>) {if(hasMaps && (meCur.bits&(1u<<14u))!=0u) {(*s).tissue=vec2f(saturate(meVal[14u]),0.);}}
 fn meWeftMul(k:f32) {if(meCur.weftShare>0.) {meCur.weftRough*=k;}}
