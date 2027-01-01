@@ -502,7 +502,7 @@ kernel void bs_sphere_gen_aabb(device const float4 *raw [[buffer(0)]],
             uint ro = total * (hasExt ? 3u : 1u) + gid;
             float4 q = raw[ro];
             float qm = max(max(abs(q.x), abs(q.y)), max(abs(q.z), abs(q.w)));
-            if (qm > 1.0e-6f && isfinite(qm)) {
+            if (qm > 1.0e-6f && trace_finite(qm)) {
                 float4 qs = q * (1.0f / qm);
                 q = qs * rsqrt(dot(qs, qs));
             } else {
@@ -511,7 +511,7 @@ kernel void bs_sphere_gen_aabb(device const float4 *raw [[buffer(0)]],
             worldOut[ro] = q;
         }
     }
-    bool ok = all(isfinite(s)) && s.w > 0.0f;
+    bool ok = all(trace_finite4(s)) && s.w > 0.0f;
     float3 lo = s.xyz - float3(s.w);
     float3 hi = s.xyz + float3(s.w);
     if (ok && hasExt) {
@@ -524,7 +524,7 @@ kernel void bs_sphere_gen_aabb(device const float4 *raw [[buffer(0)]],
         float3 pad = h * 1.0e-5f + halfV * 1.0e-6f;
         lo = s.xyz - halfV - h - pad;
         hi = s.xyz + halfV + h + pad;
-        ok = all(isfinite(e0)) && k > 0.0f && all(isfinite(u)) && all(isfinite(lo)) && all(isfinite(hi));
+        ok = all(trace_finite4(e0)) && k > 0.0f && all(trace_finite3(u)) && all(trace_finite3(lo)) && all(trace_finite3(hi));
     }
     if (ok) {
         aabbs[gid * 2u + 0u] = packed_float3(lo);

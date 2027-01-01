@@ -165,7 +165,7 @@ kernel void scatter_air(Tree tree [[buffer(0)]],device const Vertex *vertices [[
             float3 contrib=mass*ph*lamp.lamp.x*flux*through;
             // Bit-level guard stays intact under MTLMathModeFast; drop the whole RGB
             // stratum on any non-finite lane so a single bad channel cannot tint the pixel.
-            if (!all((as_type<uint3>(contrib)&0x7fffffffu)<0x7f800000u)) continue;
+            if (!all(trace_finite3(contrib))) continue;
             contrib=max(contrib,float3(0.f));
             if (extra.air1.y>0.f) {
                 float cap=extra.air1.y/float(n);

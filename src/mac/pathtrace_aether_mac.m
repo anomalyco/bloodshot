@@ -95,6 +95,9 @@ NSString *bs_aether_vol_msl(void) {
     static const char sim_flow[] = {
 #embed "shaders/pathtrace_aether_sim_flow.metal.inc"
     };
+    static const char bspline[] = {
+#embed "shaders/pathtrace_aether_bspline.metal.inc"
+    };
     static const char refine[] = {
 #embed "shaders/pathtrace_aether_refine.metal.inc"
     };
@@ -108,7 +111,7 @@ NSString *bs_aether_vol_msl(void) {
 #embed "shaders/pathtrace_aether_packets.metal.inc"
     };
     static NSString *s;
-    if (!s) s = [@[bs_embed_msl(pyro, sizeof(pyro)), bs_embed_msl(sim, sizeof(sim)), bs_embed_msl(sim_flow, sizeof(sim_flow)), bs_embed_msl(refine, sizeof(refine)), @"#define AE_PREPASS 1", bs_trace_aether(), @"#undef AE_PREPASS",
+    if (!s) s = [@[bs_embed_msl(pyro, sizeof(pyro)), bs_embed_msl(sim, sizeof(sim)), bs_embed_msl(sim_flow, sizeof(sim_flow)), bs_embed_msl(bspline, sizeof(bspline)), bs_embed_msl(refine, sizeof(refine)), @"#define AE_PREPASS 1", bs_trace_aether(), @"#undef AE_PREPASS",
                     bs_embed_msl(light, sizeof(light)), bs_embed_msl(exhaust, sizeof(exhaust)),
                     bs_embed_msl(packets, sizeof(packets)), bs_aether_r5_msl()] componentsJoinedByString:@"\n"];
     return s;

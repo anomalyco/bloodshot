@@ -363,7 +363,7 @@ kernel void pick_pixel(Tree tree [[buffer(0)]],
         for (uint s = 0u; s < kPickBsdfSamples; ++s) {
             float3 r3 = pick_r3(s, seed ^ 0x3c6ef372u);
             float3 wi = scatter(m, v, r3);
-            if (!all(isfinite(wi)) || dot(wi, wi) < 1e-12f) continue;
+            if (!all(trace_finite3(wi)) || dot(wi, wi) < 1e-12f) continue;
             wi = normalize(wi);
             if (!receives(m, wi)) continue;
             float3 fd, fs, fc;

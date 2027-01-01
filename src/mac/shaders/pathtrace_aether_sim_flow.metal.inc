@@ -13,7 +13,7 @@ inline float4 ae_pullback_u(Grid rTex, Grid sF, Grid dF, float3 dc, float3 uvS, 
     float jf2 = dot(J[0], J[0]) + dot(J[1], J[1]) + dot(J[2], J[2]);
     float4 sf = field(sF, uvS);
     float3 up = transpose(J) * sf.xyz;
-    float ok = (det > 0.28f && det < 3.5f && isfinite(jf2) && !rst)
+    float ok = (det > 0.28f && det < 3.5f && trace_finite(jf2) && !rst)
         ? (0.82f * (1.0f - smoothstep(6.0f, 14.0f, jf2))) : 0.0f;
     float4 df = rst ? float4(0.0f) : field(dF, dc);
     return float4(mix(sf.xyz, up, ok) + df.xyz, max(0.0f, sf.w + df.w));
@@ -51,8 +51,8 @@ kernel void ae_fm_predict(constant FireBox &s [[buffer(0)]], constant MgLevel &m
     float3 trace = (dc - pos) * s.span.xyz;
     float3 rA = outDom ? float3(0.0f) : ((tick == 0u) ? trace : trace + field(fromA, dc).xyz);
     float3 rB = outDom ? float3(0.0f) : ((tick == 12u) ? trace : trace + field(fromB, dc).xyz);
-    rA = select(float3(0.0f), clamp(rA, float3(-32768.0f), float3(32768.0f)), isfinite(rA));
-    rB = select(float3(0.0f), clamp(rB, float3(-32768.0f), float3(32768.0f)), isfinite(rB));
+    rA = select(float3(0.0f), clamp(rA, float3(-32768.0f), float3(32768.0f)), trace_finite3(rA));
+    rB = select(float3(0.0f), clamp(rB, float3(-32768.0f), float3(32768.0f)), trace_finite3(rB));
     toA.write(half4(float4(rA, 0.0f)), i);
     toB.write(half4(float4(rB, 0.0f)), i);
 
@@ -75,8 +75,8 @@ kernel void ae_fm_predict(constant FireBox &s [[buffer(0)]], constant MgLevel &m
     // Clamp both flow (velocity + temperature) and gas to the 8-corner donor extrema
     // so CFL substepping cannot compound a per-step speed multiplier or inject a
     // spurious velocity floor into quiescent/macro-scale flows.
-    if (!all(isfinite(uFM))) uFM = uStd;
-    if (!all(isfinite(qFM))) qFM = qStd;
+    if (!all(trace_finite4(uFM))) uFM = uStd;
+    if (!all(trace_finite4(qFM))) qFM = qStd;
     if (!outDom) {
         uFM = limited(wind, uFM, dc, float3(d));
         uFM.w = max(0.0f, uFM.w);
@@ -123,7 +123,7 @@ kernel void ae_fm_accum(constant FireBox &s [[buffer(0)]], constant MgLevel &ml 
 
 // Guard RGBA16F rest-map displacements only against non-finite values and fp16 overflow.
 inline float3 ae_safe_rest(float3 r, float lim) {
-    return select(float3(0.0f), clamp(r, float3(-lim), float3(lim)), isfinite(r));
+    return select(float3(0.0f), clamp(r, float3(-lim), float3(lim)), trace_finite3(r));
 }
 
 // Long-lived staggered dual rest-map advection (144-tick cycle) decoupled from the 24-tick

@@ -80,7 +80,7 @@ inline void blend_plume_guide(thread Guide &guide, float4 volHit, float volTr, f
     float tr = saturate(volTr);
     float op = 1.0f - tr;
     if (!(op > 0.0f)) return;
-    bool hasHit = volHit.w > 0.0f && all((as_type<uint4>(volHit) & 0x7fffffffu) < 0x7f800000u);
+    bool hasHit = volHit.w > 0.0f && all(trace_finite4(volHit));
     float hitW = hasHit ? smoothstep(0.25f, 0.50f, op) : 0.0f;
     float3 volN = viewN;
     if (hitW > 0.0f) {
@@ -136,9 +136,6 @@ inline void veil_miss(constant TraceExtra &extra,device const Object *objects,co
     else if (!terminal && fogPath && inside<0)
         veil_env(extra,objects,cam,env,cdf,r,0.f,max(0.f,extra.fog3.x-fogDist),false,weight,result,eye,eyeRay,fogDist,fogOp,false,lg);
 }
-// Bit-level checks stay intact under MTLMathModeFast (unlike isfinite()).
-bool finite1(float v) { return (as_type<uint>(v)&0x7fffffffu)<0x7f800000u; }
-float3 finite3(float3 v) { return all((as_type<uint3>(v)&0x7fffffffu)<0x7f800000u) ? v : float3(0.f); }
 float4 moment(float3 c) { return float4(c,dot(c,c)/3); }
 // Use exactly the serial comparison order, including ties and the third peak.
 void deposit(constant Camera &cam,Light value,thread float4 &a,thread float4 &b,

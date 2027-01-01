@@ -16,12 +16,21 @@ static NSString *dielectric_msl(void) {
     return parts[1];
 }
 
+NSString *bs_trace_finite_msl(void) {
+    static const char finite_bytes[] = {
+#embed "shaders/pathtrace_finite.metal.inc"
+    };
+    static NSString *s;
+    if (!s) s = bs_embed_msl(finite_bytes, sizeof(finite_bytes));
+    return s;
+}
+
 static NSString *common_msl(void) {
     static const char common_bytes[] = {
 #embed "shaders/pathtrace_msl_common.metal.inc"
     };
     static NSString *s;
-    if (!s) s = bs_embed_msl(common_bytes, sizeof(common_bytes));
+    if (!s) s = [@[bs_embed_msl(common_bytes, sizeof(common_bytes)), bs_trace_finite_msl()] componentsJoinedByString:@"\n"];
     return s;
 }
 
@@ -96,7 +105,7 @@ NSString *bs_trace_svgf_msl(void) {
     static NSString *library;
     if (library) return library;
     // pathtrace_svgf.metal.inc traces no rays; it reuses trace_finite() from
-    // environment and the two 3x3 A-SVGF stratum helpers from restir.
+    // pathtrace_finite.metal.inc and the two 3x3 A-SVGF stratum helpers from restir.
     NSString *restir = bs_trace_restir();
     NSString *gradOff = extract_msl_fn(restir, @"uint2 gradient_offset(");
     NSString *gradPix = extract_msl_fn(restir, @"uint2 gradient_pixel(");

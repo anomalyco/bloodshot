@@ -7,7 +7,7 @@ NSString *bs_fire_fluid(void) {
 #embed "shaders/pathtrace_fluid_fire_fluid.metal.inc"
     };
     static NSString *s;
-    if (!s) s = bs_embed_msl(k_msl, sizeof(k_msl));
+    if (!s) s = [@[bs_trace_finite_msl(), bs_embed_msl(k_msl, sizeof(k_msl))] componentsJoinedByString:@"\n"];
     return s;
 }
 

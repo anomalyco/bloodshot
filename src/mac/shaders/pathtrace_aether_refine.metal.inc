@@ -1,17 +1,6 @@
 // 4. Jacobian-Strain-Weighted Advected Worley-Cauliflower Refinement (2x grid)
 constexpr sampler ae_wrap(coord::normalized, address::repeat, filter::linear);
-inline float4 ae_sim_bspline4(Grid tex, float3 uv) {
-    float3 d = float3(tex.get_width(), tex.get_height(), tex.get_depth()), p = uv * d - 0.5f, f = fract(p), f2 = f * f, f3 = f2 * f,
-        o = 1.0f - f;
-    float3 w0 = o*o*o/6.0f, w1 = (4.0f + 3.0f*f3 - 6.0f*f2)/6.0f, w2 = (1.0f + 3.0f*(f + f2 - f3))/6.0f, w3 = f3/6.0f;
-    float3 s0 = w0 + w1, s1 = w2 + w3, t0 = (floor(p) - 0.5f + w1/s0) / d, t1 = (floor(p) + 1.5f + w3/s1) / d;
-    float4 c00 = mix(field(tex, float3(t0.x,t0.y,t0.z)), field(tex, float3(t1.x,t0.y,t0.z)), s1.x);
-    float4 c10 = mix(field(tex, float3(t0.x,t1.y,t0.z)), field(tex, float3(t1.x,t1.y,t0.z)), s1.x);
-    float4 c01 = mix(field(tex, float3(t0.x,t0.y,t1.z)), field(tex, float3(t1.x,t0.y,t1.z)), s1.x);
-    float4 c11 = mix(field(tex, float3(t0.x,t1.y,t1.z)), field(tex, float3(t1.x,t1.y,t1.z)), s1.x);
-    return mix(mix(c00, c10, s1.y), mix(c01, c11, s1.y), s1.z);
-}
-inline float ae_bspline_y(Grid tex, float3 uv) { return ae_sim_bspline4(tex, uv).y; }
+inline float ae_bspline_y(Grid tex, float3 uv) { return ae_bspline4(tex, uv).y; }
 inline float ae_qy(Grid q0, Grid q1, float3 uv, float t) { return mix(ae_bspline_y(q0, uv), ae_bspline_y(q1, uv), t); }
 
 // Returns (strain fade in [0, 1], Gershgorin upper bound on max singular value >= 1).
@@ -27,7 +16,7 @@ inline float2 ae_strain_info(Grid rTex, float3 uv, float3 h, float3 span, float 
     G[1][1] -= 1.0f;
     G[2][2] -= 1.0f;
     float f2 = dot(G[0], G[0]) + dot(G[1], G[1]) + dot(G[2], G[2]);
-    if (!isfinite(f2) || !isfinite(bMax)) return float2(0.0f, 64.0f);
+    if (!trace_finite(f2) || !trace_finite(bMax)) return float2(0.0f, 64.0f);
     // Fade heavily stretched/sheared rest-map regions smoothly so billows and ribbons do not streak.
     float fade = mix(0.25f, 1.0f, 1.0f - smoothstep(2.5f, 16.0f, sqrt(max(f2, 0.0f))));
     return float2(fade, sqrt(clamp(bMax, 1.0f, maxB)));
@@ -62,7 +51,7 @@ inline half4 ae36_pack(Grid l, Grid r, uint3 i, uint3 last, float t, float R, fl
     float3x3 J = float3x3(x,y,z), G = transpose(J)*J;
     float3 b = abs(G[0])+abs(G[1])+abs(G[2]);
     float bMax = max(b.x,max(b.y,b.z));
-    float stretch = isfinite(bMax) ? sqrt(clamp(bMax, 1.f, 4096.f)) : 64.f;
+    float stretch = trace_finite(bMax) ? sqrt(clamp(bMax, 1.f, 4096.f)) : 64.f;
     return half4(half3(u),half(stretch));
 }
 kernel void ae36_capture(constant FireBox &s [[buffer(0)]], constant uint &restPer [[buffer(1)]],
@@ -413,7 +402,7 @@ kernel void ae_refine(constant FireBox &s [[buffer(0)]], constant AetherUni &au 
         float uLen = length(uAvg);
         float uRef = max(0.25f * jetLen, 0.05f);
         float3 flowDir = jetDir;
-        if (uLen > 1e-4f && isfinite(uLen)) {
+        if (uLen > 1e-4f && trace_finite(uLen)) {
             // Elongation is an undirected axis; align into jetDir's hemisphere so opposing eddies never cancel to zero.
             float3 uDir = uAvg / uLen;
             if (dot(uDir, jetDir) < 0.0f) uDir = -uDir;
@@ -433,8 +422,8 @@ kernel void ae_refine(constant FireBox &s [[buffer(0)]], constant AetherUni &au 
         float3 uvW = clamp(uv - uvShift, 0.0f, 1.0f);
         if (doComb) {
             // Sample gas and heat together with C2 cubic B-spline so flame sheets stay silky and locked.
-            gasW = mix(ae_sim_bspline4(q0, uvW), ae_sim_bspline4(q1, uvW), s.clock.y);
-            heat = mix(ae_sim_bspline4(u0, uvW).w, ae_sim_bspline4(u1, uvW).w, s.clock.y);
+            gasW = mix(ae_bspline4(q0, uvW), ae_bspline4(q1, uvW), s.clock.y);
+            heat = mix(ae_bspline4(u0, uvW).w, ae_bspline4(u1, uvW).w, s.clock.y);
             rhoFlame = max(0.0f, gasW.y);
         } else {
             gasW = mix(field(q0, uvW), field(q1, uvW), s.clock.y);

@@ -10,7 +10,7 @@ NSString *bs_trace_resolve(void) {
 #embed "shaders/pathtrace_resolve.metal.inc"
     };
     static NSString *s;
-    if (!s) s = bs_embed_msl(k_msl, sizeof(k_msl));
+    if (!s) s = [@[bs_trace_finite_msl(), bs_embed_msl(k_msl, sizeof(k_msl))] componentsJoinedByString:@"\n"];
     return s;
 }
 
@@ -28,10 +28,7 @@ static const char k_oidn_msl[] =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "struct OidnParams { uint w, h, flags, ox, oy; };\n"
-    "// Bit-level finiteness stays intact under default MTLMathModeFast (options:nil).\n"
-    "static inline bool fin1(float v) { return (as_type<uint>(v) & 0x7fffffffu) < 0x7f800000u; }\n"
-    "static inline bool3 fin3_mask(float3 v) { return (as_type<uint3>(v) & 0x7fffffffu) < 0x7f800000u; }\n"
-    "static inline float3 fin3(float3 v) { return select(float3(0.0f), v, fin3_mask(v)); }\n"
+    "static inline float3 fin3(float3 v) { return select(float3(0.0f), v, trace_finite3(v)); }\n"
     "// Hue-preserving fp16 HDR clamp: +Inf saturates to 65000 instead of zeroing a single\n"
     "// overflowing channel (which turns warm highlights blue); any NaN zeroes all three.\n"
     "static inline float3 clamp_hdr3(float3 v) {\n"
@@ -95,18 +92,18 @@ static const char k_oidn_msl[] =
     "        float4 s = is_null_texture(spec) ? float4(0.0f) : float4(spec.read(sp));\n"
     "        lit = clamp_hdr3(albRaw * clamp_hdr3(d.rgb) + clamp_hdr3(s.rgb));\n"
     "        if (hasFront) f = clamp_hdr3(float3(front.read(sp).rgb));\n"
-    "        varFinite = fin1(d.w) && fin1(s.w);\n"
-    "        alpha = (fin1(d.w) ? d.w : 0.0f) + (fin1(s.w) ? s.w : 0.0f);\n"
+    "        varFinite = trace_finite(d.w) && trace_finite(s.w);\n"
+    "        alpha = (trace_finite(d.w) ? d.w : 0.0f) + (trace_finite(s.w) ? s.w : 0.0f);\n"
     "    } else {\n"
     "        lit = clamp_hdr3(d.rgb);\n"
-    "        varFinite = fin1(d.w);\n"
-    "        alpha = fin1(d.w) ? d.w : 1.0f;\n"
+    "        varFinite = trace_finite(d.w);\n"
+    "        alpha = trace_finite(d.w) ? d.w : 1.0f;\n"
     "    }\n"
     "    // 3x3 luminance-MAD clamp for isolated HDR fireflies (cap >= 0.4, so cy <= 0.4 skips reads).\n"
     "    // Primary emitters/sky (albedo.w < -0.99 outside lit media) are skipped and excluded from\n"
     "    // neighbor stats; flooring the cap at the second-highest neighbor keeps edges, 2x2+\n"
     "    // highlights, and 1-px-wide bright strips intact while suppressing 1-2 px spikes.\n"
-    "    const bool centerEmitter = hasGuides && !mist && fin1(a.w) && a.w < -0.99f;\n"
+    "    const bool centerEmitter = hasGuides && !mist && trace_finite(a.w) && a.w < -0.99f;\n"
     "    const float cy = luma3(lit);\n"
     "    if (doClamp && !centerEmitter && cy > 0.4f && u.w >= 2u && u.h >= 2u) {\n"
     "        float ys[8];\n"
@@ -122,7 +119,7 @@ static const char k_oidn_msl[] =
     "                float3 naRaw = float3(1.0f);\n"
     "                if (hasGuides) {\n"
     "                    float4 na = float4(albedo.read(nsp));\n"
-    "                    if (!mist && fin1(na.w) && na.w < -0.99f) continue;\n"
+    "                    if (!mist && trace_finite(na.w) && na.w < -0.99f) continue;\n"
     "                    naRaw = fin3(na.rgb);\n"
     "                }\n"
     "                ys[cnt++] = luma3(read_lit(diff, spec, naRaw, nsp, split));\n"
@@ -154,7 +151,7 @@ static const char k_oidn_msl[] =
     "    //   multi-sample emitter edges, thermal/cryo scatter, and faint alpha cards.\n"
     "    const float mean2 = dot(lit, lit) * (1.0f / 3.0f);\n"
     "    const bool bypass = allowBypass && centerEmitter && a.w < -0.999f &&\n"
-    "        all(fin3_mask(g.xyz)) && fin1(g.w) && dot(g.xyz, g.xyz) < 1e-8f && g.w > 0.0f && g.w < 10000.0f &&\n"
+    "        all(trace_finite3(g.xyz)) && trace_finite(g.w) && dot(g.xyz, g.xyz) < 1e-8f && g.w > 0.0f && g.w < 10000.0f &&\n"
     "        !any(f > 0.0f) && varFinite && alpha >= 0.0f && alpha < 64900.0f &&\n"
     "        alpha <= 1e-4f * mean2;\n"
     "    float3 col = clamp_hdr3(lit + f);\n"
@@ -180,9 +177,9 @@ static const char k_oidn_msl[] =
     "                if (qx < 0 || uint(qx) >= u.w) continue;\n"
     "                uint2 nsp = uint2(uint(qx) + u.ox, uint(qy) + u.oy);\n"
     "                float4 na = float4(albedo.read(nsp));\n"
-    "                if (fin1(na.w) && na.w < -0.99f) continue;\n"
+    "                if (trace_finite(na.w) && na.w < -0.99f) continue;\n"
     "                float3 nn = float4(guide.read(nsp)).xyz;\n"
-    "                if (!fin1(na.w) || na.w < 0.0f || !all(fin3_mask(nn)) ||\n"
+    "                if (!trace_finite(na.w) || na.w < 0.0f || !all(trace_finite3(nn)) ||\n"
     "                    nn.z < -1.25f || dot(nn, nn) < 0.9f) {\n"
     "                    hasPartial = true;\n"
     "                    break;\n"
@@ -203,13 +200,13 @@ static const char k_oidn_msl[] =
     "            oidnN = sumN * invCnt;\n"
     "        }\n"
     "    }\n"
-    "    alpha = clamp(fin1(alpha) ? alpha : 1.0f, 0.0f, 65000.0f);\n"
+    "    alpha = clamp(trace_finite(alpha) ? alpha : 1.0f, 0.0f, 65000.0f);\n"
     "    uint idx = p.y * u.w + p.x;\n"
     "    outColor[idx] = BS_T4(BS_T3(oidnCol), BS_T1(1.0f));\n"
     "    outAlpha[idx] = half4(bypass ? half3(col) : half3(-1.0h, 0.0h, 0.0h), half(alpha));\n"
     "    if (hasGuides) {\n"
     "        float3 n = oidnN;\n"
-    "        if (!all(fin3_mask(n)) || n.z < -1.25f) {\n"
+    "        if (!all(trace_finite3(n)) || n.z < -1.25f) {\n"
     "            n = float3(0.0f);\n"
     "        } else {\n"
     "            float len = length(n);\n"
@@ -243,7 +240,7 @@ bool bs_oidn_ensure_pipelines(bool f32, char *err, size_t cap) {
     NSString *defs = f32
         ? @"#define BS_T4 float4\n#define BS_T3 float3\n#define BS_T1 float\n"
         : @"#define BS_T4 half4\n#define BS_T3 half3\n#define BS_T1 half\n";
-    NSString *src = [defs stringByAppendingString:body];
+    NSString *src = [@[defs, bs_trace_finite_msl(), body] componentsJoinedByString:@"\n"];
     if (!g_oidn_pack_pso[slot]) g_oidn_pack_pso[slot] = bs_metal_compile_pipeline(src, @"oidn_pack", err, cap);
     if (!g_oidn_unpack_pso[slot]) g_oidn_unpack_pso[slot] = bs_metal_compile_pipeline(src, @"oidn_unpack", err, cap);
     return g_oidn_pack_pso[slot] && g_oidn_unpack_pso[slot];

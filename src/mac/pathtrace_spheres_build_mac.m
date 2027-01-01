@@ -21,7 +21,7 @@ static void split_spheres_msl(NSString * __strong *coreOut,
         NSCAssert(p2.count == 2, @"Expected // --- GEN_AABB --- marker in pathtrace_spheres.metal.inc");
         s_core = p1[0];
         s_surf = p2[0];
-        s_gen = p2[1];
+        s_gen = [@[bs_trace_finite_msl(), p2[1]] componentsJoinedByString:@"\n"];
     }
     if (coreOut) *coreOut = s_core;
     if (surfOut) *surfOut = s_surf;

@@ -26,6 +26,7 @@ static bool adapt_ensure(id<MTLDevice> dev, NSUInteger slot, NSUInteger n, char 
     if (!g_strips.adaptStepPSO) {
         NSString *src = [@[
             @"#include <metal_stdlib>\nusing namespace metal;\n#define BS_ADAPT_STANDALONE 1\n",
+            bs_trace_finite_msl(),
             bs_embed_msl(kAdaptSharedMsl, sizeof(kAdaptSharedMsl)),
             bs_embed_msl(kAdaptStepMsl, sizeof(kAdaptStepMsl)),
         ] componentsJoinedByString:@"\n"];

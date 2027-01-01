@@ -82,9 +82,6 @@ bool tissue_hit(World scene, device const Object &o, device const Vertex *mesh,
     return true;
 }
 
-// Bit-level finiteness checks stay intact under MTLMathModeFast.
-bool rw_finite1(float x) { return (as_type<uint>(x) & 0x7fffffffu) < 0x7f800000u; }
-bool rw_finite3(float3 v) { return all((as_type<uint3>(v) & 0x7fffffffu) < 0x7f800000u); }
 float rw_rand(thread uint &state) { state += 0x9e3779b9u; return uniform01(state); }
 float3 rw_exp_neg(float3 tau) { return select(exp(-min(tau, float3(80.f))), float3(0.f), tau > 80.f); }
 
@@ -133,7 +130,7 @@ SkinPoint tissue_random_walk(World scene, device const Object &o, device const V
     float3 axis = surf.geometric;
     SkinPoint at = {p, has_maps && o.maps.y > 0 ? surf.frame.n : surf.level, axis};
     float3 A = saturate(surf.base);
-    if (all(A <= 0.f) || !rw_finite3(A)) { gain = float3(0.f); return at; }
+    if (all(A <= 0.f) || !all(trace_finite3(A))) { gain = float3(0.f); return at; }
 
     // van de Hulst / d'Eon (Hitchhiker's Guide Eq. 53.7) single-scattering
     // albedo inversion, matching OpenPBR 1.0 / Cycles Random-Walk SSS: preserves
@@ -143,7 +140,7 @@ SkinPoint tissue_random_walk(World scene, device const Object &o, device const V
     float3 alpha = clamp((1.f - s2) / max(float3(1e-6f), 1.f - g * s2), float3(0.f), float3(0.999999f));
     float3 sigma_t = max(1.f / max(d, float3(1e-5f)), float3(1e-6f));
     float3 sigma_s = alpha * sigma_t;
-    if (!rw_finite3(sigma_t) || !rw_finite3(sigma_s)) { gain = float3(0.f); return at; }
+    if (!all(trace_finite3(sigma_t)) || !all(trace_finite3(sigma_s))) { gain = float3(0.f); return at; }
 
     uint rng = hash32(as_type<uint>(u.x) ^ 0xc2b2ae35u)
              ^ hash32(as_type<uint>(u.y) ^ 0x9e3779b9u)
@@ -162,7 +159,7 @@ SkinPoint tissue_random_walk(World scene, device const Object &o, device const V
     const int MAX_WALK_STEPS = 32;
     for (int step = 0; step < MAX_WALK_STEPS; ++step) {
         float wsum = throughput.x + throughput.y + throughput.z;
-        if (!(wsum > 1e-20f) || !rw_finite3(throughput)) break;
+        if (!(wsum > 1e-20f) || !all(trace_finite3(throughput))) break;
         float3 pmf = throughput / wsum;
 
         float uc = rw_rand(rng);
@@ -170,7 +167,7 @@ SkinPoint tissue_random_walk(World scene, device const Object &o, device const V
         if (pmf[ch] <= 0.f) ch = pmf.x >= pmf.y ? (pmf.x >= pmf.z ? 0 : 2) : (pmf.y >= pmf.z ? 1 : 2);
 
         float t = -log(max(1e-7f, 1.f - rw_rand(rng))) / sigma_t[ch];
-        if (!rw_finite1(t) || !(t > 0.f)) break;
+        if (!trace_finite(t) || !(t > 0.f)) break;
 
         float t_hit = 0.f;
         uint prim = 0u;
@@ -195,7 +192,7 @@ SkinPoint tissue_random_walk(World scene, device const Object &o, device const V
             float pdf = dot(pmf, tr);
             if (!(pdf > 1e-30f)) break;
             throughput *= tr / pdf;
-            if (!rw_finite3(throughput)) break;
+            if (!all(trace_finite3(throughput))) break;
             gain = clamp(throughput, float3(0.f), float3(64.f));
 
             float3 p_exit = pos + dir * t_hit;
@@ -228,7 +225,7 @@ SkinPoint tissue_random_walk(World scene, device const Object &o, device const V
         float pdf = dot(pmf, sigma_t * tr);
         if (!(pdf > 1e-30f)) break;
         throughput *= (sigma_s * tr) / pdf;
-        if (!rw_finite3(throughput)) break;
+        if (!all(trace_finite3(throughput))) break;
 
         if (step >= 4) {
             float q = clamp(peak(throughput), 0.05f, 0.95f);

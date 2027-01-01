@@ -197,7 +197,7 @@ inline float3 fire_noise3(float3 p) {
                   local_noise(p + float3(-11.9f, 13.7f, -4.3f))) * 2.f - 1.f;
 }
 inline float3 fire_clamp_dv(float3 dv, float cap) {
-    if (!all(isfinite(dv))) return float3(0.f);
+    if (!all(trace_finite3(dv))) return float3(0.f);
     float l2 = dot(dv, dv);
     return (l2 > cap * cap) ? (dv * (cap * rsqrt(l2))) : dv;
 }

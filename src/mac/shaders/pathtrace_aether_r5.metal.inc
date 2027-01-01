@@ -36,7 +36,7 @@ inline float r5_samp_dr(float xi, float g, float a) {
     float sT5=sqrt(max(1e-6f,6.0f*(1.0f+g2)+T6));
     float r=-0.5f*sT5+0.5f*sqrt(max(0.0f,6.0f*(1.0f+g2)-(8.0f*T3)/(a*(-1.0f+g2)*sT5)-T6));
     float mu=(1.0f+g2-r*r)/(2.0f*g);
-    return ((as_type<uint>(mu) & 0x7f800000u) != 0x7f800000u) ? clamp(mu, -1.0f, 1.0f) : r5_samp_hg(xi, g);
+    return trace_finite(mu) ? clamp(mu, -1.0f, 1.0f) : r5_samp_hg(xi, g);
 }
 
 inline float r5_sig_tau(Grid sigL, float3 uv0, float3 duv, float ds0, float maxD, float shadowDens = 1.0f) {

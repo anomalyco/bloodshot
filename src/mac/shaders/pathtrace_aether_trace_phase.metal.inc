@@ -191,7 +191,7 @@ inline float ae_sample_draine_cos(float xi, float g, float a) {
     float inner = max(0.0f, 6.0f * (1.0f + g2) - (8.0f * T3) / (a * (-1.0f + g2) * sT5) - T6);
     float r = -0.5f * sT5 + 0.5f * sqrt(inner);
     float mu = (1.0f + g2 - r * r) / (2.0f * g);
-    return ((as_type<uint>(mu) & 0x7f800000u) != 0x7f800000u) ? clamp(mu, -1.0f, 1.0f) : ae_sample_hg_cos(xi, g);
+    return trace_finite(mu) ? clamp(mu, -1.0f, 1.0f) : ae_sample_hg_cos(xi, g);
 }
 struct AePhase {
     float gh, gd, a, wd, dNorm, g, gBack, wBack;

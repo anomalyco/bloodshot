@@ -52,13 +52,6 @@ static_assert((kBsGroom | kBsPaint | kBsTwoPoses | kBsCountMask) == 0xffffffffu 
 static inline float sq(float x) { return x * x; }
 static inline float luma(float3 c) { return dot(c, float3(0.2126f, 0.7152f, 0.0722f)); }
 
-static inline bool finite1(float v) {
-    return (as_type<uint>(v) & 0x7fffffffu) < 0x7f800000u;
-}
-static inline float3 finite3(float3 v) {
-    return all((as_type<uint3>(v) & 0x7fffffffu) < 0x7f800000u) ? v : float3(0.0f);
-}
-
 static inline auto reveal_intersect(intersector<triangle_data, instancing> q, ray r,
                                     instance_acceleration_structure tree, uint mask, float) {
     return q.intersect(r, tree, mask);
