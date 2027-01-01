@@ -9,6 +9,7 @@
 #include <strings.h>
 #include <unistd.h>
 #include "../font_stage_io.h"
+#include "../text_size.h"
 
 static _Thread_local FT_Library lib;
 static _Thread_local FT_Face faces[256], fallback;
@@ -97,11 +98,6 @@ uint32_t bloodshot_font_register_slice(const uint8_t *p, uint64_t n,
   faces[slot] = f;
   return 1;
 }
-float bs_text_bucket(float pt) {
-  unsigned units = lroundf(pt * 16);
-  unsigned step = units < 256 ? 1 : units < 512 ? 2 : units < 1024 ? 4 : 8;
-  return ((units + step / 2) / step) * step / 16.f;
-}
 FT_Face bs_linux_face(uint32_t i, float size) {
   if (i >= 256 || !init() || !isfinite(size) || size <= 0 || size > 4096)
     return NULL;
@@ -141,7 +137,7 @@ FT_Face bs_linux_face(uint32_t i, float size) {
   }
   FT_Face f = faces[i];
   return f && f->units_per_EM &&
-                 !FT_Set_Char_Size(f, 0, lroundf(bs_text_bucket(size) * 64), 72, 72)
+                 !FT_Set_Char_Size(f, 0, size_milli_bucket_c(size), 72, 72)
              ? f
              : NULL;
 }
@@ -359,7 +355,7 @@ FT_Face bs_run_face(FT_Face primary, uint32_t slot, uint32_t cp, float size) {
   }
   if (!fallback || !FT_IS_SCALABLE(fallback) || !fallback->units_per_EM ||
       !FT_Get_Char_Index(fallback, cp) ||
-      FT_Set_Char_Size(fallback, 0, lroundf(bs_text_bucket(size) * 64), 72, 72))
+      FT_Set_Char_Size(fallback, 0, size_milli_bucket_c(size), 72, 72))
     return primary;
   return fallback;
 }

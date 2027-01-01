@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unicode/utf8.h>
+#include "../text_size.h"
 
 // The release CLI links GLU's tessellator statically, so its notice ships in the binary.
 __attribute__((used, retain)) static const char bs_glu_notice[] =
@@ -21,7 +22,6 @@ __attribute__((used, retain)) static const char bs_glu_notice[] =
 #pragma clang fp contract(off)
 extern FT_Face bs_run_face(FT_Face, uint32_t, uint32_t, float);
 extern FT_Face bs_linux_face(uint32_t, float);
-extern float bs_text_bucket(float);
 extern hb_font_t *bs_font(FT_Face);
 extern void bs_shape(hb_font_t *, hb_buffer_t *, uint32_t);
 extern bool bs_keep_primary(FT_Face, uint32_t, uint32_t);

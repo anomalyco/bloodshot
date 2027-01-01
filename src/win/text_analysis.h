@@ -451,7 +451,7 @@ static bool bs_shape_u16(const WCHAR *w, uint32_t wlen, float pt, uint32_t slot,
   memset(out, 0, sizeof(*out));
   BsFace *f = bs_face_slot(slot, pt);
   if (!f || !w || wlen == 0) return false;
-  float em = bs_win_size(pt);
+  float em = bs_text_bucket(pt);
   BsSource src;
   memset(&src, 0, sizeof(src));
   src.iface.lpVtbl = &bs_src_vtbl;

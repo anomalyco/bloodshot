@@ -4,7 +4,7 @@
 //   - font_register_slice maps a .ttf/.otf/.ttc/.otc file path (with optional #PostScriptName)
 //     into user slot 16..255 (IDWriteFontFile -> IDWriteFontFace); directories, unreadable files,
 //     and missing or ambiguous PostScript names are rejected without changing the slot.
-//   - text_metrics_buf is DWRITE_FONT_METRICS at the same 1/16 pt size bucket the Linux
+//   - text_metrics_buf is DWRITE_FONT_METRICS at the same 1/64 pt size bucket the Linux
 //     (FreeType) and macOS (CoreText) hosts use: ascent, descent, leading, cap height,
 //     x height, in points.
 //   - text_advance / text_ink_buf / text_offsets shape the UTF-8 line with
@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include "../text_size.h"
 
 // The ui package's pure-C DirectWrite COM declarations (vendored in src/vendor/ui/).
 #include "../vendor/ui/win/dwrite_c.h"
@@ -161,13 +162,6 @@ static void bs_init_defaults(void) {
                   L"Segoe UI Variable Display", L"Segoe UI");
   bs_default_face(10, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_STYLE_NORMAL,
                   L"Cambria", L"Georgia");
-}
-
-// The Linux host's size bucket: whole 1/16 pt under 16 pt, then 1/8, 1/4, 1/2.
-static float bs_win_size(float pt) {
-  unsigned units = (unsigned)lroundf(pt * 16.0f);
-  unsigned step = units < 256 ? 1u : units < 512 ? 2u : units < 1024 ? 4u : 8u;
-  return (float)(((units + step / 2) / step) * step) / 16.0f;
 }
 
 // Caller holds bs_lock exclusively.
@@ -323,7 +317,7 @@ uint64_t bloodshot_text_metrics_buf(float size, uint32_t slot, float *out,
     DWRITE_FONT_METRICS m;
     memset(&m, 0, sizeof(m));
     f->face->lpVtbl->GetMetrics(f->face, &m);
-    float pt = bs_win_size(size);
+    float pt = bs_text_bucket(size);
     float du = m.designUnitsPerEm ? (float)m.designUnitsPerEm : 2048.0f;
     float k = pt / du;
     out[0] = (float)m.ascent * k;

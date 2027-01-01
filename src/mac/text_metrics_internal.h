@@ -15,6 +15,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>
+#include "../text_size.h"
 
 #pragma GCC visibility push(hidden)
 
@@ -36,17 +37,6 @@ typedef struct {
 extern pthread_mutex_t     g_tm_mu;
 extern CTFontDescriptorRef g_user_faces[BS_FACE_SLOTS];
 extern BsFaceTable        *g_tables[BS_FACE_SLOTS];
-
-// Exact replica of `txb_size_milli` in `pkg/ui/mac/metal_mac.m`
-// and `size_pt_to_milli` in `pkg/ui/gpu/abi.blood`: floor(size_pt * 64 + 0.5),
-// clamped to 1..65535. Invalid sizes return 0.
-static inline uint16_t size_milli_bucket_c(float size_pt) {
-    if (!(size_pt > 0.0f) || !isfinite(size_pt)) return 0u;
-    if (size_pt >= 1023.984375f) return 65535u;
-    long long sm = llround((double)size_pt * 64.0);
-    if (sm < 1) sm = 1;
-    return (uint16_t)sm;
-}
 
 // Caller holds `g_tm_mu`. Returns a cached CTFontRef (CFRetain before unlocking).
 CTFontRef bs_tm_get_font_locked(uint16_t size_milli, uint8_t face);
