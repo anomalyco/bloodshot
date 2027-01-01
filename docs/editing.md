@@ -475,12 +475,20 @@ as `shotA` and `shotB`, save this `edit.json` beside them:
 ```
 
 ```sh
+./scripts/bloodshot project validate edit.json --engine linear
 ./scripts/bloodshot project preview edit.json --engine linear
 # Send JSON lines on stdin, e.g. {"at":47}, {"at":48}, {"at":47}
 ./scripts/bloodshot project render edit.json --engine linear --codec exr -o delivery --no-audio
 ./scripts/bloodshot project freeze edit.json -o frozen_takes
 ```
 
+* Ordinary `project validate` checks the edit and local files offline. With
+  `--engine linear`, validation also asks each distinct live session for
+  `SessionInfo` once (5 s timeout), checks its ID, open file, scene, PID and
+  producer generation for each media entry, and runs the native schedule check.
+  It does not render or freeze frames. If you get `NOT_FOUND`, start the named
+  session and check `BLOODSHOT_PLATE_RUNTIME_DIR`. For a mismatch, open the
+  indicated file and scene in that session. Frozen EXR sequences need no session.
 * `in` is a zero-based picture index. The native sequence clock applies slips,
   trims, reverse, holds and ramps before adding `frame_origin` (default 1).
   Set `frames` to enforce the shot's edit bounds. The default scene is `Scene`.
