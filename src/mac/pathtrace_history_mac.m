@@ -64,7 +64,7 @@ static bool allocate_ring(HistoryRing *r, NSUInteger w, NSUInteger h, NSUInteger
     HistoryRing t={0};
     t.cameras=[bs_metal_device() newBufferWithLength:Slots*BsCameraFloats*sizeof(float)
                                              options:MTLResourceStorageModeShared];
-    t.poses=[bs_metal_device() newBufferWithLength:count*Slots*sizeof(BsPose)
+    t.poses=[bs_metal_device() newBufferWithLength:(count ? count : 1u)*Slots*sizeof(BsPose)
                                            options:MTLResourceStorageModeShared];
     NSUInteger gw=(w+2)/3, gh=(h+2)/3;
     t.references=bs_history_texture(MTLPixelFormatR32Float,gw,gh,Slots);
@@ -85,7 +85,7 @@ static bool allocate_ring(HistoryRing *r, NSUInteger w, NSUInteger h, NSUInteger
 static bool choose_ring(const BsTrace *frame, NSUInteger w, NSUInteger h) {
     NSUInteger count=frame->count, n=BsCameraFloats+count*BsInstanceFloats;
     if (rings[0].rawDiffuse.width!=w || rings[0].rawDiffuse.height!=h ||
-        rings[0].poses.length!=count*Slots*sizeof(BsPose)) {
+        rings[0].poses.length!=(count ? count : 1u)*Slots*sizeof(BsPose)) {
         for (NSUInteger i=0;i<MaxRings;++i)
             rings[i]=(HistoryRing){0};
         active=rings;

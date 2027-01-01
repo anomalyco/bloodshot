@@ -273,8 +273,8 @@ void pt_packs(World *w) {
     prepare(&w->tree,NULL,w->objects,(Span){0},&budget);
   for (unsigned i=0;i<w->count;i++) {
     Object *o=w->objects+i;
-    Mesh *m=bank->meshes+o->mesh;
     if (o->canopy || !o->mask) continue;
+    Mesh *m=bank->meshes+o->mesh;
     // Alpha-mapped instances always take scalar traversal in bvh.c; skip them
     // so alpha-only meshes do not consume the packed BLAS budget.
     if (w->alpha && pt_alpha_binding(&o->m)!=0.f) continue;

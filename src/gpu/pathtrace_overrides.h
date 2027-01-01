@@ -89,13 +89,13 @@ static inline bool bs_trace_apply_env_overrides(const float *p, uint64_t np,
     if (has_bounces && !bs_trace_parse_u32_env("BLOODSHOT_BOUNCES", s_bounces, BS_TRACE_OVERRIDE_MIN_BOUNCES, BS_TRACE_OVERRIDE_MAX_BOUNCES, &bounces, err, cap)) return false;
     if (has_err && !bs_trace_parse_f32_env("BLOODSHOT_ADAPTIVE_ERROR", s_err, 0.0f, 0.5f, &adaptive, err, cap)) return false;
 
-    if (!p || np < (uint64_t)(BS_CAM_WORDS + BS_DRAW_WORDS) || np > UINT32_MAX) return true;
+    if (!p || np < (uint64_t)BS_CAM_WORDS || np > UINT32_MAX) return true;
     float extra = p[BS_CAM_HISTORY_EXTRA];
     if (!isfinite(extra) || extra < 0.0f || extra > (float)BS_CAM_MAX_HISTORY || floorf(extra) != extra) return true;
     size_t records = (size_t)extra + 1u;
     if (np % records != 0) return true;
     size_t stride = (size_t)(np / records);
-    if (stride < (size_t)(BS_CAM_WORDS + BS_DRAW_WORDS) || (stride - (size_t)BS_CAM_WORDS) % (size_t)BS_DRAW_WORDS != 0) return true;
+    if (stride < (size_t)BS_CAM_WORDS || (stride - (size_t)BS_CAM_WORDS) % (size_t)BS_DRAW_WORDS != 0) return true;
     if ((size_t)np > SIZE_MAX / sizeof(float)) {
         bs_trace_ovr_err(err, cap, "Scene3D override buffer size overflow");
         return false;

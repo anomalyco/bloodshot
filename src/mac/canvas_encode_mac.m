@@ -228,7 +228,7 @@ bool bs_cv_encode_flush(id<MTLCommandBuffer> cb, uint32_t mode, id<MTLTexture> s
     case BS_CV_BASE: {
         BsLinearStamps plate, post;
         bs_custom_split_linear(g_cv.sh_rects, &g_cv.sh_count, &plate, &post);
-        bool traced = g_cv.trace.count > 0;
+        bool traced = g_cv.trace.active;
         bool cards = g_cv.cards.count > 0;
         if (post.count && !traced) {
             bs_cv_fail("custom shader: texture(10) requires Scene3D on the base pass");

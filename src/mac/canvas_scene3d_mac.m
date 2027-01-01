@@ -228,7 +228,7 @@ static uint64_t viewerBank;
 static bool cv_prepare_trace(const float *v, uint64_t nv, const uint32_t *i, uint64_t ni,
                              const uint32_t *s, uint64_t ns, const uint32_t *maps, uint64_t nm,
                              const float *p, uint64_t np, const BsVertexPatch *pose) {
-    bool fixed = viewerRequest && !pose && np >= BsCameraFloats + BsInstanceFloats &&
+    bool fixed = viewerRequest && !pose && np >= BsCameraFloats &&
                  np <= UINT32_MAX && (np - BsCameraFloats) % BsInstanceFloats == 0 &&
                  !p[BS_CAM_HISTORY_COUNT] && !p[BS_CAM_HISTORY_EXTRA];
     viewerRequest = false;

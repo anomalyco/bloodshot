@@ -155,6 +155,7 @@ typedef struct {
     id<MTLBuffer> embers, burnVertices, groomIndices;
     NSArray<BsAccel> *burnMeshes;
     NSUInteger count;
+    bool active;
     NSData *window, *mergePatches, *mergeRest;
     uint32_t mergeCount, mergeCenter;
     bool detail2x; // offline trace grid only; never part of the camera ABI

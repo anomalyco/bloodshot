@@ -97,7 +97,7 @@ void bs_cv_discard_locked(void) {
 }
 
 static bool cv_batchable(const QuadInst *quads, uint64_t nq, const TriInst *tris, uint64_t nt, uint64_t other) {
-    if (!g_cv.blur_on || g_cv.trace.count || g_cv.linear || g_cv.scale != 1.0f || g_cv.tails || g_cv.sh_count || other ||
+    if (!g_cv.blur_on || g_cv.trace.active || g_cv.linear || g_cv.scale != 1.0f || g_cv.tails || g_cv.sh_count || other ||
         (g_cv.mode != BS_CV_BASE && g_cv.mode != BS_CV_LAYER && g_cv.mode != BS_CV_ADJUST) ||
         (uint64_t)g_cv.width * g_cv.height > 3840u * 2160u ||
         (g_cv.mode == BS_CV_LAYER && (g_cv.mesh.count || g_cv.puppet.count))) return false;
@@ -324,7 +324,7 @@ static id<MTLTexture> cv_deep_video_picture(const QuadInst *quads, uint64_t nq,
     if (!g_cv.deep || !image || !(image->image & UI_IMAGE_EXTERNAL) || g_cv.scale <= 0.0f ||
         g_cv.sh_count || g_cv.particles.count) return nil;
     if (g_cv.mode == BS_CV_BASE) {
-        if (g_cv.trace.count || g_cv.cards.count || g_cv.cards.flat || g_cv.exr_handle) return nil;
+        if (g_cv.trace.active || g_cv.cards.count || g_cv.cards.flat || g_cv.exr_handle) return nil;
     } else if (g_cv.mode == BS_CV_LAYER) {
         if (g_cv.mesh.count || g_cv.puppet.count) return nil;
     } else {
@@ -386,7 +386,7 @@ bool bs_cv_try_deep_video_sync_locked(const QuadInst *quads, uint64_t nq, const 
 // render pass just to clear the offscreen target to zero. Returns true when consumed,
 // including on failure so a failed pass is never hidden by a fallback UI draw.
 bool bs_cv_try_empty_scene3d_base_locked(void) {
-    if (g_cv.mode != BS_CV_BASE || g_cv.trace.count == 0 || g_cv.particles.count) return false;
+    if (g_cv.mode != BS_CV_BASE || !g_cv.trace.active || g_cv.particles.count) return false;
     g_cv.mode = BS_CV_IDLE;
     if (!bs_cv_submit_locked()) return true;
     id<MTLCommandBuffer> cb = [bs_metal_queue() commandBuffer];

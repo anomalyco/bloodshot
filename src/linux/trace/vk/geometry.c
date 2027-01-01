@@ -36,16 +36,22 @@ static const char *bank(Vulkan *v,const Bank *b,uint64_t owner) {
   unsigned n=b->ns/4;
   if (g->owner!=owner) bs_vk_free_geometry(v);
   if (g->count!=n) {
-    Bottom *meshes=calloc(n,sizeof *meshes);
-    if (!meshes) return "Vulkan mesh table allocation failed";
+    Bottom *meshes=n ? calloc(n,sizeof *meshes) : NULL;
+    if (n && !meshes) return "Vulkan mesh table allocation failed";
     for (unsigned i=n;i<g->count;i++) destroy(v,&g->meshes[i].tree);
-    if (g->count) memcpy(meshes,g->meshes,(g->count<n ? g->count : n)*sizeof *meshes);
+    if (g->count && n) memcpy(meshes,g->meshes,(g->count<n ? g->count : n)*sizeof *meshes);
     free(g->meshes);
     g->meshes=meshes;
     g->count=n;
-    g->owner=owner;
   }
+  g->owner=owner;
   if (g->version==b->version) return NULL;
+  if (!n) {
+    BS_CHECK(bs_vk_buffer(v,&g->indices,16,BS_INPUT|BS_ADDRESS|BS_STORAGE|VK_BUFFER_USAGE_TRANSFER_DST_BIT,false));
+    BS_CHECK(bs_vk_buffer(v,&g->vertices,32,BS_INPUT|BS_ADDRESS|BS_STORAGE|VK_BUFFER_USAGE_TRANSFER_DST_BIT,false));
+    g->version=b->version;
+    return NULL;
+  }
   // A sampled suffix can change independently. On arbitrary edits compare
   // against our staging copies before replacing them, so a changed mesh
   // never evicts a different mesh whose geometry is still byte-identical.
@@ -125,7 +131,7 @@ static const char *plan(Vulkan *v,Accel *a,Build *b,Span *span,unsigned count,si
 
 static const char *record(Vulkan *v,const World *w,Build *builds,unsigned *built) {
   Geometry *g=&v->geo;
-  BS_CHECK(bs_vk_buffer(v,&g->instances,w->count*sizeof(VkAccelerationStructureInstanceKHR),
+  BS_CHECK(bs_vk_buffer(v,&g->instances,(w->count ? w->count : 1u)*sizeof(VkAccelerationStructureInstanceKHR),
                         BS_INPUT|BS_ADDRESS,true));
   VkAccelerationStructureInstanceKHR *instances=g->instances.host;
   size_t scratch=0;

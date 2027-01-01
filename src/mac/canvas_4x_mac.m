@@ -99,7 +99,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_4x_png(uint64_t handle, const uint8_t
 // boundaries and the text table. Never defer a pass reading mutable CPU uploads:
 // particles, puppet, large stamp buffers, icons and external images stay synchronous.
 static bool cv_replay_locked(const void **data, const size_t *sizes, const ImageInst *images, uint64_t nm) {
-    if (!g_cv.blur_on || g_cv.trace.count || g_cv.linear || (g_cv.mode != BS_CV_BASE && g_cv.mode != BS_CV_LAYER)
+    if (!g_cv.blur_on || g_cv.trace.active || g_cv.linear || (g_cv.mode != BS_CV_BASE && g_cv.mode != BS_CV_LAYER)
         || g_cv.particles.count || g_cv.puppet.count || (g_cv.mode == BS_CV_LAYER && g_cv.fx.count)
         || g_cv.sh_count * BS_SH_STRIDE * sizeof(float) > BS_SH_INLINE_BYTES
         || (uint64_t)g_cv.width * g_cv.height > 3840u * 2160u) return false;

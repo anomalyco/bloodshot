@@ -79,6 +79,7 @@ static inline float basis_scale_ratio(simd_float3 x, simd_float3 y, simd_float3 
 }
 
 bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,size_t cap) {
+    frame->active = false;
     frame->lightTree = nil;
     frame->mergeCount=0;
     frame->mergePatches=nil;
@@ -153,7 +154,7 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
         if (q[BS_DRAW_KIND_SLOT]==BS_DRAW_LENS) {
             const float *ctl=q+BS_DRAW_CTL_OFFSET;
             if (hasLens || ctl[0]<0 || ctl[0]>1.5f || ctl[1]<1 || ctl[1]>4 ||
-                fabsf(ctl[2])>1.4f || fabsf(ctl[3])>1.4f || fabsf(ctl[4])>1 || fabsf(ctl[5])>1)
+                fabsf(ctl[2])>1.4f || fabsf(ctl[3])>1.4f || !(fabsf(ctl[4]) <= 16.0f) || !(fabsf(ctl[5]) <= 16.0f))
                 return error(err,cap,"invalid Scene3D lens settings");
             hasLens=true;
             frame->extra.pupil=simd_make_float4(ctl[0],1.f/ctl[1],tanf(ctl[3]),tanf(ctl[2]));
@@ -231,12 +232,17 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
     }
     NSUInteger stride = moving ? sizeof(MTLAccelerationStructureMotionInstanceDescriptor)
                                : sizeof(MTLAccelerationStructureInstanceDescriptor);
-    frame->objects = shared(NULL,count*sizeof(Object));
-    frame->descriptors = shared(NULL,count*stride);
+    NSUInteger allocCount = count ? count : 1u;
+    frame->objects = shared(NULL,allocCount*sizeof(Object));
+    frame->descriptors = shared(NULL,allocCount*stride);
     frame->transforms = moving ? shared(NULL,totalKeys*sizeof(MTLPackedFloat4x3)) : nil;
     NSUInteger nextKey = 0;
     if (!frame->objects || !frame->descriptors || (moving && !frame->transforms))
         return error(err,cap,"Scene3D instance allocation failed");
+    if (!count) {
+        memset(frame->objects.contents, 0, sizeof(Object));
+        memset(frame->descriptors.contents, 0, stride);
+    }
     Object *objects = frame->objects.contents;
     // A distant star can have enormous area but subtend only a tiny cone.
     // When mixing astronomical and local lights, estimate their angular
@@ -266,13 +272,16 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
             if (err && cap) snprintf(err, cap, "invalid Scene3D material, image or beam (object %zu: %s)", (size_t)k, why);
             return false;
         }
+        bool field = bs_trace_is_field(kind, o->lamp.w);
         float idf = data[BS_DRAW_MESH_SLOT];
-        if (idf < 0 || idf >= meshCount || floorf(idf) != idf) {
+        bool meshlessField = field && meshCount == 0 && idf == 0.f;
+        if (!meshlessField && (idf < 0 || idf >= meshCount || floorf(idf) != idf)) {
             bs_maps_discard();
             return error(err, cap, "invalid Scene3D mesh id");
         }
         uint32_t mesh = (uint32_t)idf;
-        memcpy(&o->span, s+mesh*4, sizeof(o->span));
+        if (meshlessField) o->span = (simd_uint4){0};
+        else memcpy(&o->span, s+mesh*4, sizeof(o->span));
         if (o->finish.w==BS_DRAW_INSTANCE && o->closeX.w==4 && (o->span.y&BsPaint)) {
             bs_maps_discard();
             return error(err,cap,"Scene3D burning foliage requires unpainted blades");
@@ -314,7 +323,6 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
         // Bit 0 is primary visibility; bit 1, direct shadow visibility.
         // A bounce card participates only in indirect transport.
         bool flagged = kind == BS_DRAW_STUDIO_LIGHT || (kind == BS_DRAW_SPOT && o->lamp.w > 0) || kind == BS_DRAW_SILK;
-        bool field = bs_trace_is_field(kind, o->lamp.w);
         // Low three bits carry eye, shadow and common bounce paths.
         // Five additional bits link scrims to their own reflection sets.
         uint32_t link = (uint32_t)o->closeY.w;
@@ -331,7 +339,7 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
                 memcpy(&d->transformationMatrix.columns[col],data+col*4,3*sizeof(float));
             d->mask = mask;
             d->options = MTLAccelerationStructureInstanceOptionOpaque;
-            d->accelerationStructureIndex = map[mesh];
+            d->accelerationStructureIndex = meshlessField ? 0u : map[mesh];
         } else {
             simd_float3x3 end = { .columns = {o->closeX.xyz,o->closeY.xyz,o->closeZ.xyz} };
             bool isSrt = o->closeOrigin.w == BS_MOTION_SRT;
@@ -351,7 +359,7 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
             MTLAccelerationStructureMotionInstanceDescriptor *descs = frame->descriptors.contents;
             descs[slot] = (MTLAccelerationStructureMotionInstanceDescriptor){
                 .options = MTLAccelerationStructureInstanceOptionOpaque, .mask = mask,
-                .accelerationStructureIndex = map[mesh], .motionTransformsStartIndex = keyStart,
+                .accelerationStructureIndex = meshlessField ? 0u : map[mesh], .motionTransformsStartIndex = keyStart,
                 .motionTransformsCount = nkeys, .motionStartTime = 0, .motionEndTime = 1,
             };
             MTLPackedFloat4x3 *keys = frame->transforms.contents;
@@ -574,6 +582,7 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
     for (NSUInteger j=0;j<lights;++j)
         objects[j].ny.w *= 1-frame->camera[BS_CAM_HDRI_PROB];
     if (!bs_trace_light_tree_prepare(frame,(uint32_t)lights,total>0,err,cap)) return false;
+    frame->active = true;
     return true;
 }
 #pragma GCC visibility pop

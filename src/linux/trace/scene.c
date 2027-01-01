@@ -47,7 +47,20 @@ static void clear(Bank *b) {
 }
 #include "scene_bvh_cache.h"
 #include "dyn_patch.h"
+static bool is_field_draw(float kind,float lamp_w) {
+  return kind==BS_DRAW_FOG || kind==BS_DRAW_POINT_LIGHT || kind==BS_DRAW_DIRECTIONAL || kind==BS_DRAW_PLUME ||
+         kind==BS_DRAW_BURST_JET || kind==BS_DRAW_MIST || kind==BS_DRAW_CONTACT_SHADOWS ||
+         (kind==BS_DRAW_SPOT && lamp_w==2.f) ||
+         ((kind==BS_DRAW_STUDIO_LIGHT || kind==BS_DRAW_SILK) && lamp_w==0.f);
+}
 static const char *geometry(Bank *b,Input in,const Patch *pose) {
+  if (!in.nv && !in.ni && !in.ns && !pose) {
+    if (!b->ns && !b->nv && !b->ni && b->version) return NULL;
+    uint64_t ver=b->version+1;
+    clear(b);
+    *b=(Bank){.version=ver,.prefix=ver};
+    return NULL;
+  }
   if (!in.v || !in.i || !in.s || !in.nv || !in.ni || !in.ns || in.nv%8 || in.ns%4 ||
       in.nv>UINT32_MAX || in.ni>UINT32_MAX || in.ns>UINT32_MAX)
     return "Scene3D needs interleaved vertices, local indices and mesh ranges";
@@ -224,12 +237,12 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
   pt_mediums_reset(s);
   pt_reveal_reset(s);
   const float *p=in.p;
-  if (!p || in.np<CameraWords+DrawWords || in.np>UINT32_MAX || !integer(p[BS_CAM_HISTORY_EXTRA],0,PriorLimit) ||
+  if (!p || in.np<CameraWords || in.np>UINT32_MAX || !integer(p[BS_CAM_HISTORY_EXTRA],0,PriorLimit) ||
       !all_finite(p,in.np)) return "invalid or non-finite Scene3D exposure packet";
   if (control && ((control&~(White|Wide|Generic)) || p[BS_CAM_HISTORY_COUNT])) return "controls need a spatial Scene3D packet";
   unsigned records=1+(unsigned)p[BS_CAM_HISTORY_EXTRA];
   unsigned stride=in.np/records;
-  if (in.np%records || stride<CameraWords+DrawWords || (stride-CameraWords)%DrawWords)
+  if (in.np%records || stride<CameraWords || (stride-CameraWords)%DrawWords)
     return "inconsistent Scene3D exposure sizes";
   bool multi_pose=pose && pose->mesh==PatchMultiTag;
   if (pose && (pose->mesh==PatchWindowTag || p[BS_CAM_HISTORY_COUNT] || p[BS_CAM_HISTORY_EXTRA] ||
@@ -250,8 +263,13 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
     unsigned jets=0;
     for (unsigned k=CameraWords;k<stride;k+=DrawWords) {
       const float *q=c+k;
-      if (!integer(q[BS_DRAW_MESH_SLOT],0,s->bank.ns/4-1)) return "invalid Scene3D mesh id";
-      if (q[BS_DRAW_KIND_SLOT]!=BS_DRAW_FOG && (s->bank.spans[4*(unsigned)q[BS_DRAW_MESH_SLOT]+1]&GroomBit)) {
+      uint32_t mesh_count=s->bank.ns/4;
+      bool meshless_field=!mesh_count && q[BS_DRAW_MESH_SLOT]==0.f &&
+                          is_field_draw(q[BS_DRAW_KIND_SLOT],q[BS_DRAW_CTL_OFFSET+7]);
+      if (!meshless_field && (!mesh_count || !integer(q[BS_DRAW_MESH_SLOT],0,mesh_count-1)))
+        return "invalid Scene3D mesh id";
+      if (!meshless_field && q[BS_DRAW_KIND_SLOT]!=BS_DRAW_FOG &&
+          (s->bank.spans[4*(unsigned)q[BS_DRAW_MESH_SLOT]+1]&GroomBit)) {
         if (q[BS_DRAW_KIND_SLOT]!=BS_DRAW_INSTANCE || q[BS_DRAW_FIRE_SLOT]) return "Scene3D groom requires a non-burning surface";
         if (c[BS_CAM_HISTORY_COUNT] || c[BS_CAM_DI_CANDIDATES] || p[BS_CAM_HISTORY_EXTRA])
           return "grooms require spatial paths without guide reuse";
@@ -383,10 +401,11 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     w->map_pitch=2/sqrtf(floor);
   }
   uint32_t sp_clouds=c==s->packet ? pt_spheres_cloud_count(s->spheres) : 0u;
-  w->objects=calloc((size_t)count+sp_clouds,sizeof(Object));
-  w->lights=malloc(4ull*count);
-  Box *boxes=malloc(count*sizeof(Box));
-  if (!w->objects || !w->lights || !boxes) goto oom;
+  size_t total_objs=(size_t)count+sp_clouds;
+  w->objects=total_objs ? calloc(total_objs,sizeof(Object)) : NULL;
+  w->lights=count ? malloc(4ull*count) : NULL;
+  Box *boxes=count ? malloc(count*sizeof(Box)) : NULL;
+  if ((total_objs && !w->objects) || (count && (!w->lights || !boxes))) goto oom;
   bool sweep=c[BS_CAM_CLOSE_TAN_HALF_FOV] || s->bank.deform;
   double total=0;
   for (uint32_t j=0;j<count;j++)
@@ -404,10 +423,7 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     o->dual=dual(o->open.b);
     o->mesh=(uint32_t)m->finish.z;
     bool hidden=kind==BS_DRAW_STUDIO_LIGHT || kind==BS_DRAW_SILK || (kind==BS_DRAW_SPOT && m->lamp.w>0);
-    bool field=kind==BS_DRAW_FOG || kind==BS_DRAW_POINT_LIGHT || kind==BS_DRAW_DIRECTIONAL || kind==BS_DRAW_PLUME ||
-               kind==BS_DRAW_BURST_JET || kind==BS_DRAW_MIST || kind==BS_DRAW_CONTACT_SHADOWS ||
-               (kind==BS_DRAW_SPOT && m->lamp.w==2) ||
-               ((kind==BS_DRAW_STUDIO_LIGHT || kind==BS_DRAW_SILK) && m->lamp.w==0);
+    bool field=is_field_draw(m->finish.w,m->lamp.w);
     if (kind==BS_DRAW_MIST) w->lights[count-1-w->mists++]=j;
     if (kind==BS_DRAW_CONTACT_SHADOWS) { w->contact_range=m->cone.x; w->contact_loss=m->cone.y; }
     if (kind==BS_DRAW_FOG) {
@@ -513,7 +529,7 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     w->objects[j].box=boxes[j];
     active++;
   }
-  if (active==count) {
+  if (active && active==count) {
     if (!pt_build(&w->tree,boxes,count)) goto oom;
   } else if (active) {
     uint32_t *ids=malloc((size_t)active*sizeof *ids);
