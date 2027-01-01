@@ -229,7 +229,8 @@ static CGImageRef image_decode(CGImageSourceRef src, NSData *data, uint32_t *ori
 // straight-alpha RGBA8 with no colour-space conversion and no premultiplication,
 // preserving RGB even when alpha is 0 or 1 (required by OPAQUE glTF textures and
 // MASK/BLEND mip bleed). Returns false for layouts that need CoreGraphics.
-static bool material_copy_raw(CGImageRef img, NSData *provider, size_t w, size_t h, uint8_t *rgba) {
+static bool material_copy_raw(CGImageRef img, NSData *provider, size_t w, size_t h,
+                              uint32_t turn, uint8_t *rgba) {
     CGColorSpaceRef space = CGImageGetColorSpace(img);
     if (!space || CGImageIsMask(img) || CGImageGetDecode(img)) return false;
     const CGColorSpaceModel model = CGColorSpaceGetModel(space);
@@ -268,11 +269,11 @@ static bool material_copy_raw(CGImageRef img, NSData *provider, size_t w, size_t
     if (!data || data.length < (h - 1u) * bpr + row_bytes) return false;
 
     const uint8_t *src = data.bytes;
-    if (bpc == 8u && comps == 3u && has_alpha) {
+    if (turn <= 1 && bpc == 8u && comps == 3u && has_alpha) {
         for (size_t y = 0; y < h; y++) memcpy(rgba + y * w * 4u, src + y * bpr, w * 4u);
         return true;
     }
-    if (bpc == 8u && comps == 3u && skip_last) {
+    if (turn <= 1 && bpc == 8u && comps == 3u && skip_last) {
         for (size_t y = 0; y < h; y++) {
             const uint8_t *row = src + y * bpr;
             uint8_t *dst = rgba + y * w * 4u;
@@ -294,7 +295,7 @@ static bool material_copy_raw(CGImageRef img, NSData *provider, size_t w, size_t
         }
         return true;
     }
-    if (bpc == 8u && !has_alpha && !skip_last && (comps == 3u || comps == 1u)) {
+    if (turn <= 1 && bpc == 8u && !has_alpha && !skip_last && (comps == 3u || comps == 1u)) {
         for (size_t y = 0; y < h; y++) {
             const uint8_t *row = src + y * bpr;
             uint8_t *dst = rgba + y * w * 4u;
@@ -334,10 +335,15 @@ static bool material_copy_raw(CGImageRef img, NSData *provider, size_t w, size_t
         }
         return true;
     }
+    // Orient in top-left pixel coordinates, before any premultiplication can erase hidden RGB.
+    const bool flip_x = turn == 2 || turn == 3 || turn == 7 || turn == 8;
+    const bool flip_y = turn == 3 || turn == 4 || turn == 6 || turn == 7;
     for (size_t y = 0; y < h; y++) {
         const uint8_t *row = src + y * bpr;
-        uint8_t *dst = rgba + y * w * 4u;
+        const size_t b = flip_y ? h - 1 - y : y;
         for (size_t x = 0; x < w; x++) {
+            const size_t a = flip_x ? w - 1 - x : x;
+            uint8_t *dst = rgba + 4u * (turn >= 5 && turn <= 8 ? a * h + b : b * w + a);
             const uint8_t *p = row + x * channels * sample_bytes;
             uint8_t v[4] = { 0u, 0u, 0u, 255u };
             for (size_t c = 0; c < channels; c++) {
@@ -354,7 +360,6 @@ static bool material_copy_raw(CGImageRef img, NSData *provider, size_t w, size_t
             dst[1] = (comps == 1u) ? v[0] : v[1];
             dst[2] = (comps == 1u) ? v[0] : v[2];
             dst[3] = has_alpha ? v[comps] : 255u;
-            dst += 4u;
         }
     }
     return true;
@@ -387,7 +392,7 @@ static uint8_t *image_pixels(CGImageRef img, uint32_t orientation, NSData *strai
         return NULL;
     }
 
-    if (material && orientation <= 1 && material_copy_raw(img, straight, w, h, rgba)) {
+    if (material && material_copy_raw(img, straight, rawW, rawH, orientation, rgba)) {
         CGImageRelease(img);
         return rgba;
     }
