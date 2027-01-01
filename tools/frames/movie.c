@@ -26,6 +26,9 @@ typedef struct {
     AVPacket *packet;
     AVFilterGraph *graph;
     AVFilterContext *source, *sink;
+    int graph_src_w, graph_src_h, graph_src_fmt;
+    int graph_colorspace, graph_range, graph_chroma_loc;
+    int graph_out_w, graph_out_h;
     int64_t step, last;
     uint8_t *seen;
     uint64_t needed, verified;
@@ -298,9 +301,30 @@ static AVFilterContext *append_filter(Movie *m, AVFilterContext *prev, const cha
     return next;
 }
 
+static void reset_scale(Movie *m) {
+    avfilter_graph_free(&m->graph);
+    m->source = m->sink = NULL;
+    m->graph_src_w = m->graph_src_h = 0;
+    m->graph_src_fmt = AV_PIX_FMT_NONE;
+    m->graph_colorspace = m->graph_range = m->graph_chroma_loc = 0;
+    m->graph_out_w = m->graph_out_h = 0;
+}
+
+static bool scale_matches(const Movie *m, const AVFrame *f, int width, int height) {
+    return m->graph &&
+           m->graph_src_w == f->width && m->graph_src_h == f->height &&
+           m->graph_src_fmt == f->format &&
+           m->graph_colorspace == (int)f->colorspace &&
+           m->graph_range == (int)f->color_range &&
+           m->graph_chroma_loc == (int)f->chroma_location &&
+           m->graph_out_w == width && m->graph_out_h == height;
+}
+
 // Use the installed scale filter just like review. Its treatment of source
-// chroma siting varies across FFmpeg releases. All tiles share one graph.
+// chroma siting varies across FFmpeg releases. Reuse one graph while the
+// source frame properties and requested output dimensions stay unchanged.
 static bool start_scale(Movie *m, int width, int height) {
+    reset_scale(m);
     const AVFilter *buffer = avfilter_get_by_name("buffer");
     m->graph = avfilter_graph_alloc();
     if (!buffer || !m->graph) return false;
@@ -320,7 +344,16 @@ static bool start_scale(Movie *m, int width, int height) {
     AVFilterContext *scale = append_filter(m, m->source, "scale", options);
     AVFilterContext *format = append_filter(m, scale, "format", "rgb24");
     m->sink = append_filter(m, format, "buffersink", NULL);
-    return m->sink && avfilter_graph_config(m->graph, NULL) >= 0;
+    if (!m->sink || avfilter_graph_config(m->graph, NULL) < 0) return false;
+    m->graph_src_w = f->width;
+    m->graph_src_h = f->height;
+    m->graph_src_fmt = f->format;
+    m->graph_colorspace = (int)f->colorspace;
+    m->graph_range = (int)f->color_range;
+    m->graph_chroma_loc = (int)f->chroma_location;
+    m->graph_out_w = width;
+    m->graph_out_h = height;
+    return true;
 }
 
 uint64_t bloodshot_frames_rgb(uint64_t id, uint64_t index, uint64_t width, uint64_t height,
@@ -342,9 +375,9 @@ uint64_t bloodshot_frames_rgb(uint64_t id, uint64_t index, uint64_t width, uint6
         f->color_trc == AVCOL_TRC_ARIB_STD_B67 || f->color_primaries == AVCOL_PRI_BT2020 ||
         av_frame_get_side_data(f, AV_FRAME_DATA_DISPLAYMATRIX))
         return error("expected progressive SDR 8-bit 4:2:0 video; try bloodshot review");
-    if (!m->graph && !start_scale(m, (int)width, (int)height)) {
-        avfilter_graph_free(&m->graph);
-        m->source = m->sink = NULL;
+    if (!scale_matches(m, f, (int)width, (int)height) &&
+        !start_scale(m, (int)width, (int)height)) {
+        reset_scale(m);
         return error("cannot initialize FFmpeg scale and RGB filters");
     }
     av_frame_unref(rgb);
