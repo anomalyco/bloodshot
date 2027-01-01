@@ -95,8 +95,38 @@ Run the pure-Blood [sheet CLI](../../../src/cli/sheet.blood) through the `sheet`
 ./scripts/bloodshot sheet --in target/near --cols 3 --labels --out target/near-sheet.png --json
 ./scripts/bloodshot sheet --in talk.mp4 --every 30s --tile-w 320 --cols 16 --labels --out target/talk.png
 ./scripts/bloodshot sheet --in talk.mp4 --frames 12s,95s,01:02:03 --labels --out target/picks.png
+./scripts/bloodshot sheet --in cut.mp4 --changes --max-frames 16 --labels --tile-w 320 --out target/states.png --json
+./scripts/bloodshot sheet --in target/near --dedupe --threshold 0.02 --labels --out target/unique.png --json
 ./scripts/bloodshot image crop target/near/f90.png --rect 680,200,200,140 --out target/roi.png
 ```
+
+Use `--changes` (alias `--dedupe`) instead of `--every`, `--count` or `--frames`
+to collapse consecutive holds. Frame zero starts a state. Each subsequent frame
+starts another when at least `--threshold` (default 0.01, range `(0,1]`) of the
+sampled pixels differ by 12 or more in any 8-bit RGB channel from the **start**
+of the current state. This catches gradual reveals. A return to an earlier
+picture after another state counts again. Use `--threshold 0.005` for a 0.5% update.
+
+The scan samples up to 256 × 256 nearest pixels after `--crop`, before tile
+resizing. Thin details can fall between samples; crop to the region of interest.
+Still images must match in size after cropping and use the tile decoder (including
+`--raw-rgb`, exposure and transfer). Video uses streamed FFmpeg RGB before
+exposure, with a second pass for selected tiles. Limit: 100,000 images or video
+packets. `--max-frames` (1–4096, default 16) keeps every state when it fits.
+When capped, first appearances take priority: A → B → A with two slots shows
+A and B. The sampler spaces picks evenly across first appearances, then uses
+spare slots for evenly spaced returns. One slot takes the first frame. Tiles
+stay chronological. Repeat matching uses a 64-bit fingerprint of the sampled
+grid with RGB channels grouped in steps of eight, so noise crossing a bin
+boundary can count as distinct. This only affects budgeting. `--ref` is extra.
+The 16384 px sheet limits still apply.
+
+Adaptive `--json` adds `selected_frames` (zero-based source indices),
+`omitted_count` and chronological `states`, including omitted ones. Each has
+`frame`, `end_frame_exclusive`, `change_score` (zero for the first), `selected`
+and `time_ns` (elapsed from first visible video frame; null for images).
+Video labels retain source PTS; image labels prefix the filename with the index
+in natural directory order. Pass selected or omitted indices to `--frames`.
 
 For a two-hour 1920×1080 talk, the first video command lays out 240 pictures
 in 16 columns and 15 rows. With labels and the default 4 px gap the sheet is

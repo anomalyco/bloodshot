@@ -1,0 +1,208 @@
+/// Compare every picture to the start of its hold. Apply the tile budget
+/// only after detection so it cannot move boundaries or hide omitted spans.
+namespace bloodshot
+
+@derive(Copy)
+priv struct SheetChanges {
+    threshold: f64
+    cap: u64
+}
+
+@derive(Copy)
+priv struct SheetState {
+    frame: u64
+    score: f64
+    fingerprint: u64
+}
+
+priv struct SheetScan {
+    states: Vec<SheetState>
+    anchor: std.bytes.Bytes
+}
+
+priv fn sheet_changed(a: u8, b: u8) -> bool {
+    if a > b { a - b >= 12u8 } else { b - a >= 12u8 }
+}
+
+priv fn sheet_change_score(a: [u8], b: [u8]) -> f64 {
+    let changed = 0u64
+    let pixels = a.len / 3
+    for i in 0..pixels {
+        let p = i * 3
+        if sheet_changed(a[p], b[p]) || sheet_changed(a[p + 1], b[p + 1]) || sheet_changed(a[p + 2], b[p + 2]) {
+            changed += 1
+        }
+    }
+    changed.to_f64() / pixels.to_f64()
+}
+
+/// FNV-1a over the ordered grid. Eight-level bins suppress small decoder
+/// differences while keeping the 12-level detection step distinguishable.
+priv fn sheet_fingerprint(rgb: [u8]) -> u64 {
+    let hash = 14695981039346656037u64
+    for i in 0..rgb.len {
+        hash = (hash ^ (rgb[i].to_u64() / 8)).wrapping_mul(1099511628211u64)
+    }
+    hash
+}
+
+priv fn sheet_consider(mut scan: SheetScan, frame: u64, rgb: [u8], threshold: f64) {
+    let score = if frame == 0 { 0.0 } else { sheet_change_score(scan.anchor.view_of(), rgb) }
+    if frame > 0 && score < threshold { return }
+    scan.states.push(SheetState { frame, score, fingerprint: sheet_fingerprint(rgb) })
+    scan.anchor.clear()
+    scan.anchor.push_bytes(rgb)
+}
+
+priv const SHEET_SCAN_LIMIT: u64 = 100_000
+priv const SHEET_GRID: u64 = 256
+
+priv fn sheet_image_changes(paths: [str], opts: SheetOptions, changes: SheetChanges, mut report: str) -> Vec<u64>
+    needs { std.sys.Fs, std.sys.Env, Host } fails { Error } {
+    if paths.len > SHEET_SCAN_LIMIT { fail err(ErrorKind.Cli, "change scan exceeds $SHEET_SCAN_LIMIT images") }
+    let scan = SheetScan { states: [], anchor: std.bytes.Bytes.new() }
+    let grid: Vec<u8> = []
+    let width = 0u64
+    let height = 0u64
+    for i in 0..paths.len {
+        let image = sheet_load_tile(opts, paths[i])?
+        let w = image.width.to_u64()
+        let h = image.height.to_u64()
+        if i == 0 {
+            width = w
+            height = h
+        } else if w != width || h != height {
+            fail err(ErrorKind.Cli, "change scan needs equal image dimensions after crop: '${paths[i]}'")
+        }
+        let nx = std.num.min(w, SHEET_GRID)
+        let ny = std.num.min(h, SHEET_GRID)
+        grid.clear()
+        for y in 0..ny {
+            let row = (2 * y + 1) * h / (2 * ny) * w
+            for x in 0..nx {
+                let p = (row + (2 * x + 1) * w / (2 * nx)) * 3
+                grid.push(image.rgb[p])
+                grid.push(image.rgb[p + 1])
+                grid.push(image.rgb[p + 2])
+            }
+        }
+        sheet_consider(mut scan, i, grid.view_of(), changes.threshold)
+    }
+    sheet_choose_states(scan.states.view_of(), paths.len, changes, opts.fmt, [], .None, mut report)?
+}
+
+/// Stream small RGB pictures, retaining only the anchor and a pipe buffer.
+/// The normal extraction path later decodes just the chosen full-size PNGs.
+priv fn sheet_scan_video(video: str, vf: str, size: u64, total: u64, threshold: f64) -> Vec<SheetState>
+    needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = [
+        "-nostdin", "-loglevel", "error", "-xerror", "-i", video.clone(), "-map", "0:v:0",
+        "-vf", vf.clone(), "-fps_mode", "passthrough", "-frames:v", "${total + 1}",
+        "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
+    ]
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+        })?
+    } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot launch ffmpeg for '$video'")
+    }
+    let scan = SheetScan { states: [], anchor: std.bytes.Bytes.new() }
+    let raw = std.bytes.Bytes.with_capacity(size * 2)
+    let frame = 0u64
+    loop {
+        let got = try { child.read_stdout_some(mut raw)? } catch {
+            std.sys.IoError { .. } => {
+                child.abort()
+                fail err(ErrorKind.Io, "cannot read change scan for '$video'")
+            }
+        }
+        if got == 0 { break }
+        let offset = 0u64
+        while raw.len() - offset >= size {
+            sheet_consider(mut scan, frame, raw.view_range(offset, offset + size), threshold)
+            frame += 1
+            offset += size
+        }
+        if offset > 0 { raw.consume(offset) }
+    }
+    let status = try { child.close_exit()? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot finish change scan for '$video'")
+    }
+    if !(status is std.sys.Exit.Code { code: 0u8 }) || raw.len() != 0 || frame != total {
+        fail err(ErrorKind.Io, "change scan failed for '$video' ($frame frames, $total timestamps)")
+    }
+    scan.states
+}
+
+priv fn sheet_video_changes(video: str, dir: str, layout: SheetLayout, changes: SheetChanges,
+    fmt: CliOutFmt, mut report: str) -> Vec<SheetItem>
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let (_, fps, width, height, color, tick) = sheet_probe_video_stream(video)
+    let .Some(base) = tick else { fail err(ErrorKind.Io, "missing video time base") }
+    if width == 0 || height == 0 || width > SHEET_SAR_MAX_DIM || height > SHEET_SAR_MAX_DIM {
+        fail err(ErrorKind.Io, "invalid change scan dimensions for '$video'")
+    }
+    let w = width
+    let h = height
+    let vf = sheet_append_filter(color, "format=rgb24")
+    if layout.crop is .Some(r) {
+        img_check_rect(r, width.to_u32(), height.to_u32(), video)?
+        w = r.w.to_u64()
+        h = r.h.to_u64()
+        vf.push(",crop=$w:$h:${r.x}:${r.y}")
+    }
+    let nx = std.num.min(w, SHEET_GRID)
+    let ny = std.num.min(h, SHEET_GRID)
+    vf.push(",scale=$nx:$ny:flags=neighbor")
+    let pts = sheet_scan_times(video, .None, base, SHEET_SCAN_LIMIT + 1)?
+    let states = sheet_scan_video(video, vf, nx * ny * 3, pts.len(), changes.threshold)?
+    let want = sheet_choose_states(states.view_of(), pts.len(), changes, fmt, pts.view_of(), tick, mut report)?
+    sheet_preflight(.Some(layout), width, height, want.len())?
+    sheet_extract_video_indices(video, dir, want.view_of(), fps, color, tick, .Some(move pts))?
+}
+
+/// Keep the full chronology when it fits. Otherwise allocate slots to
+/// first appearances before returns, sampling evenly within each group.
+priv fn sheet_state_indices(states: [SheetState], cap: u64) -> Vec<u64> fails { Error } {
+    if states.len <= cap { return sheet_pick_indices(states.len, .All)? }
+    let seen: std.Set<u64> = std.Set.new()
+    let first: Vec<u64> = []
+    let returns: Vec<u64> = []
+    for i in 0..states.len {
+        if seen.insert(states[i].fingerprint) { first.push(i) } else { returns.push(i) }
+    }
+    let picks: Vec<u64> = []
+    let unique = sheet_pick_indices(first.len(), .Count { count: cap })?
+    for i in unique { picks.push(first[i]) }
+    if picks.len() < cap {
+        let extra = sheet_pick_indices(returns.len(), .Count { count: cap - picks.len() })?
+        for i in extra { picks.push(returns[i]) }
+        picks.sort()
+    }
+    picks
+}
+
+priv fn sheet_choose_states(states: [SheetState], total: u64, changes: SheetChanges, fmt: CliOutFmt,
+    pts: [i64], tick: Option<Rational>, mut report: str) -> Vec<u64> fails { Error } {
+    let picks = sheet_state_indices(states, changes.cap)?
+    let want: Vec<u64> = []
+    for i in 0..picks.len() { want.push(states[picks[i]].frame) }
+    if fmt is .Text { return want }
+    report.push(",\"threshold\":${std.json.encode(changes.threshold)},\"max_frames\":${changes.cap}")
+    report.push(",\"selected_frames\":${std.json.encode(want)},\"omitted_count\":${states.len - want.len()},\"states\":[")
+    let next = 0u64
+    for i in 0..states.len {
+        if i > 0 { report.push(",") }
+        let start = states[i].frame
+        let end = if i + 1 < states.len { states[i + 1].frame } else { total }
+        let selected = next < picks.len() && picks[next] == i
+        if selected { next += 1 }
+        let time = if tick is .Some(base) { "${sheet_elapsed(pts, start, base)?}" } else { "null" }
+        report.push("{\"frame\":$start,\"time_ns\":$time,\"end_frame_exclusive\":$end,")
+        report.push("\"change_score\":${std.json.encode(states[i].score)},\"selected\":${bstr(selected)}}")
+    }
+    report.push("]")
+    want
+}
