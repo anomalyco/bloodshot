@@ -158,8 +158,11 @@ Encoder                                   AVAssetWriter (H.264, HEVC, ProRes 444
   light before sRGB encoding. A frame with no stamp, layer, lens, or grade is one copy;
   `CinemaGrade.none()` skips the pass; a pre-comp layer with no visible ink is never flushed.
 - **Strict assets and hard budgets.** Unregisterable fonts or undecodable images return `Error`
-  (never a silent fallback). Metal caps draws at 4,096 triangles, quads, and strokes each, plus a
+  (never a silent fallback). Stage defaults to 4,096 triangles, quads, and strokes each, plus a
   separate 256-entry shader-rect upload for the base and each layer (`src/scene/budget.blood`).
+  Set `stage.layered_tri_limit = .Some(32768)` before drawing to allow up to 32,768 triangles
+  per layer, including canvas triangles. The base stays at 4,096. Mixed layers use one normal
+  UI submission with on-demand storage, preserving draw bands, clips and text before effects.
 - **Linear `Encoder` and lossless masters.** `Encoder` must end in `close` or `abort`, writing to
   a temp file and renaming on success. `--render target/film.rgb.mov --backend ffmpeg` (without
   a preset) keeps lossless opaque RGB and PCM audio; plain `.mov` selects ProRes 4444.

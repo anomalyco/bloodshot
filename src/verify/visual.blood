@@ -380,109 +380,127 @@ priv fn audit_scene_frame<Rig: Painter, T: ui.engine.TextSystem>(
         check_display_text(slot.f, st.audit.view.fb, st.audit.view, st.stage, theme, cfg, st.audit.audit_config, mut st.audit.tally, mut st.audit.defects)
     } else {
         check_display_text(slot.f, slot.fb, st.audit.view, st.stage, theme, cfg, st.audit.audit_config, mut st.audit.tally, mut st.audit.defects)
+        if std.os.target_os() == 2u8 && slot.fb.quads.len() >= bloodshot.gpu.GPU_MAX_QUADS {
+            st.audit.view.peak_tris = slot.fb.tris.len()
+            st.audit.view.pass_violation = upload_violation(st.stage, slot.fb, .All)
+        }
     }
-    if st.stage.layered_tri_limit is .Some(limit) && !st.stage.layers.is_empty() {
-        check_layered_gpu_budget(slot.f, slot.fb, st.stage, limit, mut st.audit.tally, mut st.audit.defects)
+    if st.audit.view.layered || st.audit.view.pass_violation.is_some() {
+        check_layered_gpu_budget(slot.f, slot.fb, st.stage, st.audit.view, mut st.audit.tally, mut st.audit.defects)
     } else {
         check_gpu_budget(slot.f, slot.fb, st.stage.shaders, st.stage.layers, mut st.audit.tally, mut st.audit.defects)
     }
 }
 
-priv fn layer_is_tri_only(stage: Stage, index: u64) -> bool {
-    let l = stage.layers[index]
-    if l.node_lo != l.node_hi || l.light_lo != l.light_hi
-        || l.image_lo != l.image_hi || l.shader_lo != l.shader_hi {
-        return false
-    }
-    if stage.particle_queue.active() {
-        for job in stage.particle_queue.jobs {
-            if job.layer == index + 1 && job.count != 0 { return false }
+/// The Windows headless target clears to opaque grey. A full-surface replacement
+/// at index zero already punches through it, including caller-supplied tints.
+priv fn covers_transparent_clear(q: ui.engine.QuadInst, w: f32, h: f32) -> bool {
+    if q.kind != ui.engine.QUAD_VIBRANCY || q.flags != 0u32 { return false }
+    let r = std.simd.f32x4.to_array(q.rect)
+    if !(r[0] <= 0.0 && r[1] <= 0.0 && r[0] + r[2] >= w && r[1] + r[3] >= h) { return false }
+    let c = std.simd.f32x4.to_array(q.clip)
+    if c[0] != 0.0 || c[1] != 0.0 || c[2] != 0.0 || c[3] != 0.0 { return false }
+    let rad = std.simd.f16x4.to_array(q.radii)
+    rad[0].to_f32() == 0.0 && rad[1].to_f32() == 0.0 && rad[2].to_f32() == 0.0 && rad[3].to_f32() == 0.0
+}
+
+@derive(Copy)
+priv enum TransparentClear {
+    Covered
+    Insert { slot: u64 }
+    Full
+}
+
+/// When the upload is full, shift only the prefix before a masked node's
+/// zero-size placeholder. No visible quad changes its position in paint order.
+priv fn transparent_clear_plan(quads: [ui.engine.QuadInst], w: f32, h: f32) -> TransparentClear {
+    let cap = bloodshot.gpu.GPU_MAX_QUADS
+    if quads.len > cap { return .Full }
+    if quads.len > 0 && covers_transparent_clear(quads[0], w, h) { return .Covered }
+    if quads.len < cap { return .Insert { slot: quads.len } }
+    for i in 0..quads.len {
+        let q = quads[i]
+        if q.kind != ui.engine.QUAD_RECT || q.flags != 0u32 { continue }
+        let rect = std.simd.f32x4.to_array(q.rect)
+        // D3D12 includes a pixel center exactly on a zero-size rectangle.
+        if rect[2] == 0.0 && rect[3] == 0.0 &&
+            std.simd.f16x4.to_array(q.fill)[3].to_f32() == 0.0 &&
+            std.simd.f16x4.to_array(q.border)[0].to_f32() == 0.0 &&
+            std.simd.f16x4.to_array(q.shadow)[3].to_f32() == 0.0 {
+            return .Insert { slot: i }
         }
     }
-    for job in stage.puppets.jobs {
-        if job.layer == index { return false }
-    }
-    true
+    .Full
 }
 
-/// Counts `(clipped, overlay)` triangles rejected by the native oversized-mesh upload
-/// (`bs_mesh_upload` in `src/mac/canvas_mesh_mac.m`, `mesh_layer` in `src/linux/geometry.h`):
-/// `meta[0] != ui.engine.NO_CLIP` (including a zero `clip_ix`) or `meta[1] & ui.engine.QUAD_OVERLAY`.
-priv fn oversized_mesh_flag_counts(tris: [ui.engine.TriInst]) -> (u64, u64) {
-    let clipped: u64 = 0
-    let overlay: u64 = 0
-    for i in 0..tris.len() {
-        let meta = std.simd.u32x4.to_array(tris[i].meta)
-        if meta[0] != ui.engine.NO_CLIP { clipped += 1 }
-        if (meta[1] & ui.engine.QUAD_OVERLAY) != 0u32 { overlay += 1 }
+/// MacroLens splits only the base into two uploads. At exactly the cap, both
+/// have space for a clear if each receives at least one quad.
+priv fn clear_fits(quads: [ui.engine.QuadInst], w: f32, h: f32, split: bool) -> bool {
+    if quads.len < bloodshot.gpu.GPU_MAX_QUADS { return true }
+    if split && quads.len == bloodshot.gpu.GPU_MAX_QUADS {
+        let first = quads[0].flags & ui.engine.QUAD_OVERLAY
+        for q in quads {
+            if (q.flags & ui.engine.QUAD_OVERLAY) != first { return true }
+        }
     }
-    (clipped, overlay)
+    !(transparent_clear_plan(quads, w, h) is .Full)
 }
 
-/// Returns the first native oversized-mesh contract violation for layer `li`, or `.None`.
-priv fn layered_tri_violation(stage: Stage, li: u64, n: u64, cap: u64) -> Option<str> {
-    let layer_no = li + 1
-    if n > cap {
-        return .Some("layer $layer_no tris $n > $cap")
+priv fn upload_violation(stage: Stage, fb: ui.engine.FrameBuffers, pass: bloodshot.gpu.LayerPass) -> Option<str> {
+    let layer = pass is bloodshot.gpu.LayerPass.Layer { .. }
+    if std.os.target_os() == 2u8 && !clear_fits(fb.quads.view_of(), stage.output.logical_w(), stage.output.logical_h(), !layer && stage.lens.is_active()) {
+        return .Some("Windows pass has ${fb.quads.len()} quads and needs a transparent clear (limit ${bloodshot.gpu.GPU_MAX_QUADS} including clear)")
     }
+    if pass is .Layer { index } {
+        return layered_tri_violation(fb, index, stage.tri_limit())
+    }
+    if fb.tris.len() > bloodshot.gpu.GPU_MAX_TRIS {
+        return .Some("base pass tris ${fb.tris.len()} > ${bloodshot.gpu.GPU_MAX_TRIS}")
+    }
+    .None
+}
+
+/// Check the actual encoded layer in both capture and verification. The UI partitioner
+/// skips missing clip slots, so reject dangling indices before handing it a dense layer.
+priv fn layered_tri_violation(fb: ui.engine.FrameBuffers, li: u64, limit: u64) -> Option<str> {
+    let n = fb.tris.len()
     if n <= bloodshot.gpu.GPU_MAX_TRIS { return .None }
-    let l = stage.layers[li]
-    let hi = std.num.min<u64>(l.tri_hi, stage.tris.len())
-    let lo = std.num.min<u64>(l.tri_lo, hi)
-    let (clipped, overlay) = oversized_mesh_flag_counts(stage.tris.view_of()[lo..hi])
-    let bad_scale = stage.output.scale != BackingScale.OneX
-    if !bad_scale && clipped == 0 && overlay == 0 { return .None }
-    let msg = "layer $layer_no has $n tris (>${bloodshot.gpu.GPU_MAX_TRIS}): "
-    if bad_scale {
-        msg.push("oversized project mesh requires a 1x canvas (got ${stage.output.scale.factor()}x)")
+    let cap = std.num.min<u64>(limit, TEXT_MESH_MAX_TRIS)
+    if n > cap {
+        return .Some("layer ${li + 1} tris $n > $cap")
     }
-    if clipped > 0 || overlay > 0 {
-        if bad_scale { msg.push("; ") }
-        msg.push("oversized project mesh cannot contain clipped or overlay triangles ($clipped clipped, $overlay overlay; pass ui.engine.NO_CLIP when unclipped)")
+    let clips = std.num.min<u64>(fb.clips.len(), ui.engine.MAX_CLIPS)
+    for t in fb.tris {
+        let meta = std.simd.u32x4.to_array(t.meta)
+        if meta[0] != ui.engine.NO_CLIP && meta[0].to_u64() >= clips {
+            return .Some("layer ${li + 1} has $n tris: clipped triangle references missing clip ${meta[0]} (use ui.engine.NO_CLIP when unclipped)")
+        }
     }
-    .Some(msg)
+    .None
 }
 
-/// Matches `project_mesh_count` and the native oversized-mesh upload when `Stage.layered_tri_limit`
-/// is active: the base pass and mixed layers stay capped at `GPU_MAX_TRIS`, while triangle-only
-/// layers on a 1x canvas with no clipped or overlay triangles may upload up to
-/// `min(limit, TEXT_MESH_MAX_TRIS)`.
+/// Use the passes already encoded by AuditView so canvas triangles count against
+/// their owning layer. Keep the other budgets unchanged.
 priv fn check_layered_gpu_budget(
     f: u64,
     fb: ui.engine.FrameBuffers,
     stage: Stage,
-    limit: u64,
+    av: AuditView,
     mut tally: VisualTally,
     mut defects: DefectLog,
 ) {
-    let b = bloodshot.gpu.Budget.from_frame(fb, stage.shaders, stage.layers)
+    let b = bloodshot.gpu.Budget {
+        tris: av.peak_tris
+        shader_rects: bloodshot.gpu.busiest_shader_pass(stage.shaders, stage.layers)
+        ..bloodshot.gpu.Budget.from_buffers(fb)
+    }
     tally.gpu_peak = bloodshot.gpu.Budget.peak(tally.gpu_peak, b)
-    let tri_only_cap = std.num.max<u64>(
-        bloodshot.gpu.GPU_MAX_TRIS,
-        std.num.min<u64>(limit, TEXT_MESH_MAX_TRIS),
-    )
-    let in_layers: u64 = 0
-    let over_tris: Option<str> = .None
-    for li in 0..stage.layers.len() {
-        let l = stage.layers[li]
-        let n = if l.tri_hi > l.tri_lo { l.tri_hi - l.tri_lo } else { 0 }
-        in_layers += n
-        let cap = if layer_is_tri_only(stage, li) { tri_only_cap } else { bloodshot.gpu.GPU_MAX_TRIS }
-        if over_tris is .None {
-            over_tris = layered_tri_violation(stage, li, n, cap)
-        }
-    }
-    let total = fb.tris.len()
-    let base = if total > in_layers { total - in_layers } else { 0 }
-    if base > bloodshot.gpu.GPU_MAX_TRIS && over_tris is .None {
-        over_tris = .Some("base pass tris $base > ${bloodshot.gpu.GPU_MAX_TRIS}")
-    }
     let rest = bloodshot.gpu.Budget { tris: 0, ..b }
-    if over_tris is .None && !rest.exceeded() { return }
+    if av.pass_violation is .None && !rest.exceeded() { return }
     tally.gpu_cap_exceeded += 1
     if defects.has_room() {
         let detail = ""
-        if over_tris is .Some(reason) { detail.push(reason) }
+        if av.pass_violation is .Some(reason) { detail.push(reason) }
         let rest_desc = rest.describe()
         if rest_desc.len() > 0 {
             if detail.len() > 0 { detail.push(", ") }
