@@ -20,7 +20,18 @@ The wrapper builds as needed. `--lint` runs the CPU verifier; add `--loop` (`./t
 | `audit.word_collision_details` | Check the two strings, `bbox_a`, `bbox_b`, `first_frame`, `span_frames` and `gap_pt`. `VerifyConfig.max_word_collision_details` caps JSON detail at 64 by default; 0 uncaps it. Use the count for the total. |
 | `audit.peak_quads`, `peak_tris`, `peak_strokes`, `peak_shader_rects` | Check [drawing budgets](graphics.md#panels-glass-and-light). A dropped instance or `gpu_cap_exceeded` means the picture is incomplete. |
 | `max_frame_step_px`, `max_shutter_step_px` | A readable pose can still strobe. Inspect the fastest interval and [shutter coverage](camera.md#one-exposure). |
-| `findings.audio`, `audio_qa` | The standard loudness gate can fail verification. Extended checks are advisory here unless `VerifyConfig.strict_audio_qa` is true. A missing report is no evidence of a pass. |
+| `findings.audio`, `audio_qa`, `audio_qa_required` | The standard loudness, true peak and clipping gate is always required for a measured mix. `audio_qa.passed` reports extended checks. `audio_qa_required` is true when those checks ran and count toward `clean`. |
+
+For release checks, pass `--strict-audio-qa` to both commands. Each invocation sets its own policy:
+
+```sh
+./scripts/bloodshot verify copper_relay --strict-audio-qa --json
+./scripts/bloodshot render copper_relay target/cut.mp4 --strict-audio-qa
+```
+
+Extended findings are advisory by default. In strict mode a failed check makes lint return `clean: false` and exit 1, and stops a verified render before encoding. Add `--loop` to both commands for cyclic audio. Even for a frame range, verification measures the full scene mix. The API switches are `VerifyConfig.strict_audio_qa` and `RenderOptions.strict_audio_qa`.
+
+Strict mode does not require a soundtrack. An empty score, `--no-audio`, draft/previs and stream-copy renders skip scene mix checks; `--no-verify` skips pre-render verification entirely. A lint result of `audio_qa: null` means no measurement. If sound is mandatory, also require a non-null report.
 
 Fix the source: a clipped exit needs a declared bleed, type over a lit `Scene3D` plate needs [`Stage.plate_ground`](../../../src/stage/plate_ground.blood) (or `plate_ground_full`) so contrast is measured against the plate instead of the theme tone, a jumping title may be changing font size, a closing slot can catch a still-visible line. Keep thresholds intact. Inspect the actual grade, tiny type, contrast, reflections and edges in [stills](iteration.md#batch-the-pictures) before committing to a full run.
 
