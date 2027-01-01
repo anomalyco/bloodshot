@@ -1,0 +1,528 @@
+/// Hermetic, fixture-backed orchestration tests for `run_update_with` (zero live network calls).
+namespace bloodshot.cli
+
+priv struct FakeHttpBody {
+    url: str
+    body: str
+    exit_code: u8
+    stderr: str
+}
+
+priv struct FakeUpdateSpec {
+    self_exe: str
+    http: Vec<FakeHttpBody>
+    tar_listing: str
+    tar_files: Vec<(str, str)>
+    tar_extract_err: Option<str>
+    openssl_err: Option<str>
+    expected_signed_sha: str
+    codesign_err: Option<str>
+    sabotage_exe_as_dir: bool
+}
+
+priv layer FakeUpdateEnv(home: str, tmpdir: str): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == "HOME" { return .Some(home.clone()) }
+        if name == "TMPDIR" { return .Some(tmpdir.clone()) }
+        .None
+    }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test-host" }
+}
+
+priv fn fake_ok(stdout: str) -> std.sys.Output {
+    std.sys.Output { status: .Code { code: 0u8 }, stdout: stdout.clone(), stderr: "" }
+}
+
+priv fn fake_fail(code: u8, stderr: str) -> std.sys.Output {
+    std.sys.Output { status: .Code { code }, stdout: "", stderr: stderr.clone() }
+}
+
+priv fn fake_arg_after(args: Vec<str>, flag: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() {
+            return args[i + 1].clone()
+        }
+    }
+    ""
+}
+
+priv layer FakeUpdateProcess(spec: FakeUpdateSpec): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "mktemp" && cmd.args.len() == 2 && cmd.args[0] == "-d" {
+            let tmpl = cmd.args[1]
+            let stem = if tmpl.ends_with(".XXXXXX") {
+                tmpl[0..(tmpl.len() - 7)].clone()
+            } else {
+                tmpl.clone()
+            }
+            for attempt in 0..64u64 {
+                let (pid, nonce) = std.sys.Fs.temp_seed("bs-upd")
+                let dir = "${stem}.${pid}-${nonce}-${attempt}"
+                let made = try { std.sys.Fs.create_dir_mode(dir, 448u32)?; true } catch {
+                    std.sys.IoError { kind, .. } => {
+                        if kind is std.sys.IoKind.Exists { false } else { return fake_fail(1u8, "mkdir failed") }
+                    }
+                }
+                if made { return fake_ok("$dir\n") }
+            }
+            return fake_fail(1u8, "mktemp exhausted")
+        }
+        if cmd.program == "curl" {
+            let dst = fake_arg_after(cmd.args, "-o")
+            let url = if cmd.args.is_empty() { "" } else { cmd.args[cmd.args.len() - 1].clone() }
+            for entry in spec.http {
+                if entry.url == url {
+                    if entry.exit_code != 0u8 {
+                        return fake_fail(entry.exit_code, entry.stderr)
+                    }
+                    std.sys.Fs.write_atomic(dst, entry.body)?
+                    return fake_ok("")
+                }
+            }
+            return fake_fail(22u8, "unexpected url: $url")
+        }
+        if cmd.program == "openssl" {
+            let key_path = fake_arg_after(cmd.args, "-inkey")
+            let msg_path = fake_arg_after(cmd.args, "-in")
+            let sig_path = fake_arg_after(cmd.args, "-sigfile")
+            let key_txt = std.sys.Fs.read(key_path)?.to_str() ?? ""
+            let msg_txt = std.sys.Fs.read(msg_path)?.to_str() ?? ""
+            let sig_st = std.sys.Fs.lstat(sig_path)?
+            let want_msg = "anomaly.bloodshot.linux-artifact.v1\n${spec.expected_signed_sha}\n"
+            if !key_txt.contains(LINUX_SIGNING_KEY) || msg_txt != want_msg || sig_st.len != 64u64 {
+                return fake_fail(1u8, "bad verification inputs")
+            }
+            if spec.openssl_err is .Some(reason) {
+                return fake_fail(1u8, reason)
+            }
+            return fake_ok("Signature Verified Successfully\n")
+        }
+        if cmd.program == "codesign" {
+            if spec.codesign_err is .Some(reason) {
+                return fake_fail(3u8, reason)
+            }
+            return fake_ok("")
+        }
+        if cmd.program == "tar" {
+            if cmd.args.len() >= 1 && cmd.args[0] == "-tzf" {
+                return fake_ok(spec.tar_listing)
+            }
+            if spec.tar_extract_err is .Some(reason) {
+                return fake_fail(2u8, reason)
+            }
+            let out_dir = fake_arg_after(cmd.args, "-C")
+            for (rel, body) in spec.tar_files {
+                let dst = std.path.join(out_dir, rel)
+                if (try std.path.parent(dst)) is .Ok(parent) {
+                    std.sys.Fs.make_dir_all(parent)?
+                }
+                std.sys.Fs.write_atomic(dst, body)?
+            }
+            if spec.sabotage_exe_as_dir {
+                // Replace the destination binary with a non-empty directory after the initial
+                // lstat so the final rename(staged, exe) fails with EISDIR and triggers rollback.
+                std.sys.Fs.remove(spec.self_exe)?
+                std.sys.Fs.make_dir_all(spec.self_exe)?
+                std.sys.Fs.write_atomic(std.path.join(spec.self_exe, "blocker"), "x")?
+            }
+            return fake_ok("")
+        }
+        if cmd.program == "id" || cmd.program == "stat" {
+            return fake_ok("1000\n")
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound, cmd.program)
+    }
+    fn self_path() -> str fails { std.sys.IoError } { spec.self_exe.clone() }
+    fn pid() -> u32 { 1u32 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+priv struct UpdateSandbox {
+    root: str
+    home: str
+    tmpdir: str
+    bin_dir: str
+    lib_dir: str
+    support_dir: str
+    exe: str
+}
+
+priv fn make_update_sandbox(channel: str) -> UpdateSandbox
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("target")?
+    let target_root = std.sys.Fs.resolve("target")?
+    let (pid, nonce) = std.sys.Fs.temp_seed("bloodshot-upd-test")
+    let root = std.path.join(target_root, ".bloodshot-upd-${pid}-${nonce}")
+    let home = std.path.join(root, "home")
+    let tmpdir = std.path.join(root, "tmp")
+    let local = std.path.join(home, ".local")
+    let bin_dir = std.path.join(local, "bin")
+    let lib_dir = std.path.join(std.path.join(local, "lib"), "bloodshot")
+    let support_dir = std.path.join(std.path.join(local, "share"), "bloodshot")
+    std.sys.Fs.make_dir_all(tmpdir)?
+    std.sys.Fs.make_dir_all(bin_dir)?
+    std.sys.Fs.make_dir_all(lib_dir)?
+    std.sys.Fs.make_dir_all(support_dir)?
+    let exe = std.path.join(bin_dir, "bloodshot")
+    std.sys.Fs.write_atomic(exe, "bin-v1")?
+    let _ = apply_staged_mode(exe, 448u16) // 0o700 to verify mode preservation
+    let receipt = "{\"app\":\"bloodshot\",\"artifact\":\"cli\",\"channel\":\"$channel\",\"method\":\"direct\",\"root\":\"$bin_dir\"}"
+    std.sys.Fs.write_atomic(std.path.join(support_dir, "install.json"), receipt)?
+    UpdateSandbox { root, home, tmpdir, bin_dir, lib_dir, support_dir, exe }
+}
+
+priv fn sha256_of_str(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    std.enc.hex_32(std.crypto.sha256(b.view_of()))
+}
+
+priv fn sample_sig_bytes() -> str {
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+
+priv fn linux_manifest_json(version: str, tb_sha: str, tb_size: u64, sig_sha: Option<str>) -> str {
+    let sig_field = match sig_sha {
+        .Some(s) => ",\"linux-x64-sig\":{\"url\":\"https://anoma.ly/release/bloodshot/cli/rel.sig\",\"sha256\":\"$s\",\"size\":64}"
+        .None => ""
+    }
+    "{\"release\":{\"version\":\"$version\",\"targets\":{\"linux-x64\":{\"url\":\"https://anoma.ly/release/bloodshot/cli/rel.tar.gz\",\"sha256\":\"$tb_sha\",\"size\":$tb_size}$sig_field}}}"
+}
+
+priv fn macos_manifest_json(version: str, tb_sha: str, tb_size: u64) -> str {
+    "{\"release\":{\"version\":\"$version\",\"targets\":{\"macos-arm64\":{\"url\":\"https://anoma.ly/release/bloodshot/cli/mac.tar.gz\",\"sha256\":\"$tb_sha\",\"size\":$tb_size}}}}"
+}
+
+priv fn base_linux_spec(exe: str, channel: str, manifest: str, tb_body: str, sig_body: str) -> FakeUpdateSpec {
+    let tb_sha = sha256_of_str(tb_body)
+    FakeUpdateSpec {
+        self_exe: exe.clone()
+        http: [
+            FakeHttpBody { url: manifest_url(channel), body: manifest.clone(), exit_code: 0u8, stderr: "" },
+            FakeHttpBody { url: "https://anoma.ly/release/bloodshot/cli/rel.tar.gz", body: tb_body.clone(), exit_code: 0u8, stderr: "" },
+            FakeHttpBody { url: "https://anoma.ly/release/bloodshot/cli/rel.sig", body: sig_body.clone(), exit_code: 0u8, stderr: "" },
+        ]
+        tar_listing: "bloodshot\nlib/libavutil.so.60\nlib/libswscale.so.9\nFFmpeg-LICENSE.txt\n"
+        tar_files: [
+            ("bloodshot", "bin-v2"),
+            ("lib/libavutil.so.60", "avutil-v2"),
+            ("lib/libswscale.so.9", "swscale-v2"),
+            ("FFmpeg-LICENSE.txt", "new-license\n"),
+        ]
+        tar_extract_err: .None
+        openssl_err: .None
+        expected_signed_sha: tb_sha
+        codesign_err: .None
+        sabotage_exe_as_dir: false
+    }
+}
+
+priv fn run_update_fixture(sb: UpdateSandbox, cfg: UpdateConfig, spec: FakeUpdateSpec) -> (u8, str, str)
+    needs { std.sys.Fs, std.os.Libc } {
+    provide {
+        FakeUpdateEnv(sb.home.clone(), sb.tmpdir.clone()),
+        FakeUpdateProcess(spec),
+        std.sys.Stdio.Capture,
+    } {
+        let rc = run_update_with(cfg)
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        (rc, out, err)
+    }
+}
+
+priv fn has_update_staging_entry(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.starts_with(".bloodshot-update") || entry.name.starts_with("bloodshot-update") {
+            return true
+        }
+    }
+    false
+}
+
+test "bloodshot.cli: run_update rejects unsupported OS and CPU architectures without network" {
+    let cases = [
+        (HostPlatform { os: .Linux, arch: .Some(.Aarch64) }, "linux-arm64"),
+        (HostPlatform { os: .Linux, arch: .None }, "linux-unknown"),
+        (HostPlatform { os: .MacOs, arch: .Some(.X86_64) }, "macos-x64"),
+        (HostPlatform { os: .Windows, arch: .Some(.X86_64) }, "windows-x64"),
+        (HostPlatform { os: .Wasm, arch: .None }, "wasm-unknown"),
+    ]
+    provide { std.sys.SystemFs, std.os.Libc } {
+        for (platform, label) in cases {
+            let spec = FakeUpdateSpec {
+                self_exe: "/nonexistent/bloodshot"
+                http: []
+                tar_listing: ""
+                tar_files: []
+                tar_extract_err: .None
+                openssl_err: .None
+                expected_signed_sha: ""
+                codesign_err: .None
+                sabotage_exe_as_dir: false
+            }
+            let cfg = UpdateConfig { current_version: "0.1.0", channel: "stable", platform, mode: .Check }
+            provide { FakeUpdateEnv("/nonexistent", "/nonexistent"), FakeUpdateProcess(spec), std.sys.Stdio.Capture } {
+                let rc = run_update_with(cfg)
+                let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+                assert rc == 1u8
+                assert err.contains("unsupported platform '$label'")
+            }
+        }
+    }
+}
+
+test "bloodshot.cli: run_update handles up-to-date, check, stable/dev upgrades, and downgrades" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let lin = HostPlatform { os: .Linux, arch: .Some(.X86_64) }
+        let tb = "fake-tarball-payload"
+        let tb_sha = sha256_of_str(tb)
+        let sig = sample_sig_bytes()
+        let sig_sha = sha256_of_str(sig)
+
+        let sb = make_update_sandbox("stable")?
+        defer { remove_tree_quiet(sb.root) }
+        std.sys.Fs.write_atomic(std.path.join(sb.lib_dir, "libavutil.so.60"), "avutil-v1")?
+        std.sys.Fs.write_atomic(std.path.join(sb.support_dir, FFMPEG_LICENSE_NAME), "old-license\n")?
+
+        // Up to date.
+        let m020 = linux_manifest_json("0.2.0", tb_sha, tb.len(), .Some(sig_sha.clone()))
+        let (rc_eq, out_eq, err_eq) = run_update_fixture(
+            sb,
+            UpdateConfig { current_version: "0.2.0", channel: "stable", platform: lin, mode: .Install },
+            base_linux_spec(sb.exe, "stable", m020, tb, sig),
+        )
+        assert rc_eq == 0u8 && out_eq == "up to date: bloodshot 0.2.0 (stable)\n" && err_eq.is_empty()
+        assert std.sys.Fs.read_text(sb.exe)? == "bin-v1"
+
+        // Check-only reports available upgrade without modifying the binary.
+        let (rc_chk, out_chk, err_chk) = run_update_fixture(
+            sb,
+            UpdateConfig { current_version: "0.1.0", channel: "stable", platform: lin, mode: .Check },
+            base_linux_spec(sb.exe, "stable", m020, tb, sig),
+        )
+        assert rc_chk == 0u8 && out_chk == "update available: bloodshot 0.1.0 -> 0.2.0 (stable)\n" && err_chk.is_empty()
+        assert std.sys.Fs.read_text(sb.exe)? == "bin-v1"
+
+        // Missing target for a supported platform reports the honest label.
+        let m_mac_only = macos_manifest_json("0.2.0", tb_sha, tb.len())
+        let (rc_miss, _, err_miss) = run_update_fixture(
+            sb,
+            UpdateConfig { current_version: "0.1.0", channel: "stable", platform: lin, mode: .Check },
+            base_linux_spec(sb.exe, "stable", m_mac_only, tb, sig),
+        )
+        assert rc_miss == 1u8 && err_miss.contains("no linux-x64 target in manifest for 0.2.0")
+
+        // Downgrade rejected by default; --check reports newer installed version.
+        let m019 = linux_manifest_json("0.1.9", tb_sha, tb.len(), .Some(sig_sha.clone()))
+        let (rc_dn, _, err_dn) = run_update_fixture(
+            sb,
+            UpdateConfig { current_version: "0.2.0", channel: "stable", platform: lin, mode: .Install },
+            base_linux_spec(sb.exe, "stable", m019, tb, sig),
+        )
+        assert rc_dn == 1u8 && err_dn.contains("refusing to downgrade") && err_dn.contains("--allow-downgrade")
+        assert std.sys.Fs.read_text(sb.exe)? == "bin-v1"
+
+        let (rc_dnc, out_dnc, err_dnc) = run_update_fixture(
+            sb,
+            UpdateConfig { current_version: "0.2.0", channel: "stable", platform: lin, mode: .Check },
+            base_linux_spec(sb.exe, "stable", m019, tb, sig),
+        )
+        assert rc_dnc == 0u8 && out_dnc.contains("is newer than 0.1.9") && err_dnc.is_empty()
+
+        // Malformed manifest version rejected even with --allow-downgrade.
+        let m_bad = linux_manifest_json("not-semver", tb_sha, tb.len(), .Some(sig_sha.clone()))
+        let (rc_bad, _, err_bad) = run_update_fixture(
+            sb,
+            UpdateConfig { current_version: "0.2.0", channel: "stable", platform: lin, mode: .InstallAllowDowngrade },
+            base_linux_spec(sb.exe, "stable", m_bad, tb, sig),
+        )
+        assert rc_bad == 1u8 && err_bad.contains("invalid release version 'not-semver'")
+
+        // Full stable upgrade replaces binary, preserves 0700 mode, refreshes bundle, cleans staging.
+        let (rc_up, out_up, err_up) = run_update_fixture(
+            sb,
+            UpdateConfig { current_version: "0.1.0", channel: "stable", platform: lin, mode: .Install },
+            base_linux_spec(sb.exe, "stable", m020, tb, sig),
+        )
+        assert rc_up == 0u8 && out_up == "updated bloodshot 0.1.0 -> 0.2.0 (stable)\n" && err_up.is_empty()
+        assert std.sys.Fs.read_text(sb.exe)? == "bin-v2"
+        assert (std.sys.Fs.lstat(sb.exe)?.mode & MODE_PERM_MASK) == 448u16
+        assert std.sys.Fs.read_text(std.path.join(sb.lib_dir, "libavutil.so.60"))? == "avutil-v2"
+        assert std.sys.Fs.read_text(std.path.join(sb.lib_dir, "libswscale.so.9"))? == "swscale-v2"
+        assert std.sys.Fs.read_text(std.path.join(sb.support_dir, FFMPEG_LICENSE_NAME))? == "new-license\n"
+        assert !has_update_staging_entry(sb.bin_dir)?
+        assert !has_update_staging_entry(sb.lib_dir)?
+        assert !has_update_staging_entry(sb.support_dir)?
+        assert !has_update_staging_entry(sb.tmpdir)?
+
+        // Explicit --allow-downgrade permits installing an older release.
+        std.sys.Fs.write_atomic(sb.exe, "bin-v3")?
+        let _ = apply_staged_mode(sb.exe, 493u16)
+        let (rc_allow, out_allow, _) = run_update_fixture(
+            sb,
+            UpdateConfig { current_version: "0.2.0", channel: "stable", platform: lin, mode: .InstallAllowDowngrade },
+            base_linux_spec(sb.exe, "stable", m019, tb, sig),
+        )
+        assert rc_allow == 0u8 && out_allow == "updated bloodshot 0.2.0 -> 0.1.9 (stable)\n"
+        assert std.sys.Fs.read_text(sb.exe)? == "bin-v2"
+
+        // Dev channel: 0.0.0-dev-9 -> 0.0.0-dev-10 upgrades; 10 -> 9 is rejected; 0.0.0-local --check works.
+        let m_dev10 = linux_manifest_json("0.0.0-dev-10", tb_sha, tb.len(), .Some(sig_sha.clone()))
+        let m_dev9 = linux_manifest_json("0.0.0-dev-9", tb_sha, tb.len(), .Some(sig_sha.clone()))
+        let (rc_loc_chk, out_loc_chk, _) = run_update_fixture(
+            sb,
+            UpdateConfig { current_version: "0.0.0-local", channel: "dev", platform: lin, mode: .Check },
+            base_linux_spec(sb.exe, "dev", m_dev10, tb, sig),
+        )
+        assert rc_loc_chk == 0u8 && out_loc_chk == "update available: bloodshot 0.0.0-local -> 0.0.0-dev-10 (dev)\n"
+
+        let (rc_loc_in, _, err_loc_in) = run_update_fixture(
+            sb,
+            UpdateConfig { current_version: "0.0.0-local", channel: "dev", platform: lin, mode: .Install },
+            base_linux_spec(sb.exe, "dev", m_dev10, tb, sig),
+        )
+        assert rc_loc_in == 1u8 && err_loc_in.contains("refusing to self-update a source build")
+
+        let (rc_dev_dn, _, err_dev_dn) = run_update_fixture(
+            sb,
+            UpdateConfig { current_version: "0.0.0-dev-10", channel: "dev", platform: lin, mode: .Install },
+            base_linux_spec(sb.exe, "dev", m_dev9, tb, sig),
+        )
+        assert rc_dev_dn == 1u8 && err_dev_dn.contains("refusing to downgrade")
+
+        std.sys.Fs.write_atomic(sb.exe, "bin-dev9")?
+        let _ = apply_staged_mode(sb.exe, 493u16)
+        let (rc_dev_up, out_dev_up, _) = run_update_fixture(
+            sb,
+            UpdateConfig { current_version: "0.0.0-dev-9", channel: "dev", platform: lin, mode: .Install },
+            base_linux_spec(sb.exe, "dev", m_dev10, tb, sig),
+        )
+        assert rc_dev_up == 0u8 && out_dev_up == "updated bloodshot 0.0.0-dev-9 -> 0.0.0-dev-10 (dev)\n"
+        assert std.sys.Fs.read_text(sb.exe)? == "bin-v2"
+    }
+}
+
+test "bloodshot.cli: run_update rejects bad digests, bad signatures, and surfaces command stderr" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let lin = HostPlatform { os: .Linux, arch: .Some(.X86_64) }
+        let mac = HostPlatform { os: .MacOs, arch: .Some(.Aarch64) }
+        let tb = "fake-tarball-payload"
+        let tb_sha = sha256_of_str(tb)
+        let sig = sample_sig_bytes()
+        let sig_sha = sha256_of_str(sig)
+        let wrong_sha = "0000000000000000000000000000000000000000000000000000000000000000"
+
+        let sb = make_update_sandbox("stable")?
+        defer { remove_tree_quiet(sb.root) }
+        let cfg = UpdateConfig { current_version: "0.1.0", channel: "stable", platform: lin, mode: .Install }
+
+        // Bad archive SHA-256.
+        let m_bad_sha = linux_manifest_json("0.2.0", wrong_sha, tb.len(), .Some(sig_sha.clone()))
+        let (rc1, _, err1) = run_update_fixture(sb, cfg, base_linux_spec(sb.exe, "stable", m_bad_sha, tb, sig))
+        assert rc1 == 1u8 && err1.contains("SHA-256 verification failed")
+
+        // Missing Linux signature entry.
+        let m_no_sig = linux_manifest_json("0.2.0", tb_sha, tb.len(), .None)
+        let (rc2, _, err2) = run_update_fixture(sb, cfg, base_linux_spec(sb.exe, "stable", m_no_sig, tb, sig))
+        assert rc2 == 1u8 && err2.contains("no linux-x64-sig target in manifest")
+
+        // Bad Linux signature SHA-256.
+        let m_bad_sig_sha = linux_manifest_json("0.2.0", tb_sha, tb.len(), .Some(wrong_sha.clone()))
+        let (rc3, _, err3) = run_update_fixture(sb, cfg, base_linux_spec(sb.exe, "stable", m_bad_sig_sha, tb, sig))
+        assert rc3 == 1u8 && err3.contains("Linux signature SHA-256 verification failed")
+
+        // OpenSSL verification failure surfaces exit code and sanitized stderr.
+        let m_ok = linux_manifest_json("0.2.0", tb_sha, tb.len(), .Some(sig_sha.clone()))
+        let spec_ossl = base_linux_spec(sb.exe, "stable", m_ok, tb, sig)
+        spec_ossl.openssl_err = .Some("Signature Verification Failure\nextra line")
+        let (rc4, _, err4) = run_update_fixture(sb, cfg, spec_ossl)
+        assert rc4 == 1u8 && err4.contains("Linux release signature does not verify (exit 1: Signature Verification Failure)")
+        assert !err4.contains("extra line")
+
+        // Archive download failure surfaces curl stderr.
+        let spec_dl = base_linux_spec(sb.exe, "stable", m_ok, tb, sig)
+        spec_dl.http[1] = FakeHttpBody {
+            url: "https://anoma.ly/release/bloodshot/cli/rel.tar.gz"
+            body: ""
+            exit_code: 22u8
+            stderr: "curl: (22) The requested URL returned error: 404\n"
+        }
+        let (rc5, _, err5) = run_update_fixture(sb, cfg, spec_dl)
+        assert rc5 == 1u8 && err5.contains("download failed (exit 22: curl: (22) The requested URL returned error: 404)")
+
+        // Tar extraction failure surfaces tar stderr.
+        let spec_tar = base_linux_spec(sb.exe, "stable", m_ok, tb, sig)
+        spec_tar.tar_extract_err = .Some("tar: Unexpected EOF in archive\n")
+        let (rc6, _, err6) = run_update_fixture(sb, cfg, spec_tar)
+        assert rc6 == 1u8 && err6.contains("failed to extract release archive (exit 2: tar: Unexpected EOF in archive)")
+
+        // macOS codesign failure surfaces codesign stderr.
+        let m_mac = macos_manifest_json("0.2.0", tb_sha, tb.len())
+        let spec_mac = FakeUpdateSpec {
+            self_exe: sb.exe.clone()
+            http: [
+                FakeHttpBody { url: manifest_url("stable"), body: m_mac, exit_code: 0u8, stderr: "" },
+                FakeHttpBody { url: "https://anoma.ly/release/bloodshot/cli/mac.tar.gz", body: tb.clone(), exit_code: 0u8, stderr: "" },
+            ]
+            tar_listing: "bloodshot\n"
+            tar_files: [("bloodshot", "bin-v2")]
+            tar_extract_err: .None
+            openssl_err: .None
+            expected_signed_sha: ""
+            codesign_err: .Some("code object is not signed at all\n")
+            sabotage_exe_as_dir: false
+        }
+        let mac_cfg = UpdateConfig { current_version: "0.1.0", channel: "stable", platform: mac, mode: .Install }
+        let (rc7, _, err7) = run_update_fixture(sb, mac_cfg, spec_mac)
+        assert rc7 == 1u8 && err7.contains("codesign update requirement verification failed (exit 3: code object is not signed at all)")
+
+        assert std.sys.Fs.read_text(sb.exe)? == "bin-v1"
+        assert !has_update_staging_entry(sb.bin_dir)?
+        assert !has_update_staging_entry(sb.tmpdir)?
+    }
+}
+
+test "bloodshot.cli: run_update rolls back bundled Linux files when replacing the binary fails" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let lin = HostPlatform { os: .Linux, arch: .Some(.X86_64) }
+        let tb = "fake-tarball-payload"
+        let tb_sha = sha256_of_str(tb)
+        let sig = sample_sig_bytes()
+        let sig_sha = sha256_of_str(sig)
+
+        let sb = make_update_sandbox("stable")?
+        defer { remove_tree_quiet(sb.root) }
+        let avutil = std.path.join(sb.lib_dir, "libavutil.so.60")
+        let swscale = std.path.join(sb.lib_dir, "libswscale.so.9")
+        let lic = std.path.join(sb.support_dir, FFMPEG_LICENSE_NAME)
+        std.sys.Fs.write_atomic(avutil, "avutil-v1")?
+        std.sys.Fs.write_atomic(lic, "old-license\n")?
+
+        let m_ok = linux_manifest_json("0.2.0", tb_sha, tb.len(), .Some(sig_sha))
+        let spec = base_linux_spec(sb.exe, "stable", m_ok, tb, sig)
+        spec.sabotage_exe_as_dir = true
+        let cfg = UpdateConfig { current_version: "0.1.0", channel: "stable", platform: lin, mode: .Install }
+        let (rc, _, err) = run_update_fixture(sb, cfg, spec)
+        assert rc == 1u8
+        assert err.contains("failed to replace")
+        assert !err.contains("rollback failed")
+        assert std.sys.Fs.read_text(avutil)? == "avutil-v1"
+        assert !std.sys.Fs.exists(swscale)?
+        assert std.sys.Fs.read_text(lic)? == "old-license\n"
+        assert !has_update_staging_entry(sb.bin_dir)?
+        assert !has_update_staging_entry(sb.lib_dir)?
+        assert !has_update_staging_entry(sb.support_dir)?
+        assert !has_update_staging_entry(sb.tmpdir)?
+    }
+}
