@@ -1,3 +1,6 @@
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "internal.h"
 #include "denoise.h"
 #include "../fuzz.h"
@@ -8,6 +11,8 @@
 #include "../../../win/compat.h"
 #else
 #include <pthread.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 
 static bool mat_ext_unsupported(const BsMatExt *ext,bool visible) {
@@ -448,7 +453,26 @@ static void collect(void) {
   }
 }
 #else
-static void drop(void *p) { dispose(p); }
+static void drop(void *p) {
+  Thread *t=p;
+  bool live=t->vk.device!=NULL;
+  dispose(t);
+  if (getenv("BLOODSHOT_GPU_INFO"))
+    fprintf(stderr,"trace: Vulkan thread released (device=%s)\n",live ? "yes" : "no");
+}
+
+// Returning from main skips pthread key destructors. Workers already have
+// their slot cleared by pthreads before drop; do the same on normal exit.
+static void release_current(void) {
+  Thread *t=pthread_getspecific(key);
+  if (!t) return;
+  if (pthread_setspecific(key,NULL)==0) drop(t);
+  else {
+    // Leave the allocation with the key if it couldn't be detached.
+    vk_denoise_free(&t->vk,&t->denoise);
+    bs_vk_close(&t->vk);
+  }
+}
 #endif
 static void initialize(void) { ready=pthread_key_create(&key,drop)==0; }
 
@@ -469,6 +493,15 @@ const char *pt_vulkan(Scene *s,Exposure *e,bool force) {
   if (t->unavailable[force]) return t->unavailable[force];
   if (!v->device) {
     const char *error=bs_vk_device(v,force);
+#ifndef _WIN32
+    // Register after discovery, even for a cached failure. A later retry
+    // can load a new ICD with its own exit handlers, so re-arm in LIFO
+    // order. Older callbacks see an empty slot. Never arm from a worker.
+    if (syscall(SYS_gettid)==getpid() && atexit(release_current)!=0) {
+      release_current();
+      return "cannot register Vulkan exit cleanup";
+    }
+#endif
     if (error) {
       bs_vk_close(v);
       t->unavailable[force]=error;
