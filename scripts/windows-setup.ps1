@@ -88,6 +88,16 @@ $Share = Join-Path $Win 'share'
 $Store = Join-Path $Win 'std-store'
 $TcDir = Join-Path $Root ".toolchain\blood-$BloodVersion-$BloodSha9"
 
+function Test-ReparsePoint([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { return $false }
+    $item = Get-Item -LiteralPath $path -Force
+    return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+}
+
+foreach ($dir in @((Join-Path $Root 'target'), $Win, $Dl, $Bin, $Store)) {
+    if (Test-ReparsePoint $dir) { throw "windows-setup: refusing to stage Blood through junction or symlink $dir" }
+}
+
 foreach ($d in @($Win, $Bin, $Inc, $Lib, $Src, $Dl, $Share)) {
     New-Item -ItemType Directory -Force -Path $d | Out-Null
 }
@@ -284,6 +294,10 @@ function Get-VerifiedArchive([string]$url, [string]$dest, [string]$sha256, [stri
 function Expand-WithTar([string]$archive, [string]$destDir, [string[]]$members = @()) {
     if (Test-Path -LiteralPath $destDir) { Remove-Item -LiteralPath $destDir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+    Invoke-TarExtract $archive $destDir $members
+}
+
+function Invoke-TarExtract([string]$archive, [string]$destDir, [string[]]$members = @()) {
     $argsList = @('-xf', $archive, '-C', $destDir)
     if ($members -and $members.Count -gt 0) {
         $argsList += $members
@@ -314,12 +328,6 @@ function Copy-Dir([string]$from, [string]$to, [string[]]$extraArgs = @()) {
     if ($extraArgs -and $extraArgs.Count -gt 0) { $rcArgs += $extraArgs }
     & robocopy.exe @rcArgs | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "windows-setup: robocopy failed for $from (exit $LASTEXITCODE)" }
-}
-
-function Test-ReparsePoint([string]$path) {
-    if (-not (Test-Path -LiteralPath $path)) { return $false }
-    $item = Get-Item -LiteralPath $path -Force
-    return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
 }
 
 function Read-WorkspacePackages {
@@ -844,6 +852,65 @@ if (-not [string]::IsNullOrWhiteSpace($ZlibRoot)) {
 
 # --------------------------------------------------------------------- blood
 Step "Installing the Blood $BloodVersion compiler"
+
+# PS 5.1 cannot enumerate the deep k2-std proofs with LongPathsEnabled=0.
+# Only purge disposable siblings allocated by Install-BloodTree. Robocopy
+# supports long paths; exclude junctions and never recurse with Remove-Item.
+function Remove-BloodScratch([string]$path) {
+    $empty = Join-Path $Win ([IO.Path]::GetRandomFileName())
+    try {
+        if (Test-ReparsePoint $path) { throw "refusing to purge reparse point $path" }
+        New-Item -ItemType Directory -Path $empty | Out-Null
+        try {
+            & robocopy.exe $empty $path /E /PURGE /XJ /SL /R:0 /W:0 /NFL /NDL /NJH /NJS /NP | Out-Null
+            if ($LASTEXITCODE -ge 8) { throw "robocopy exit $LASTEXITCODE" }
+            [IO.Directory]::Delete($path)
+        } finally {
+            [IO.Directory]::Delete($empty)
+        }
+    } catch {
+        Warn "Could not clean Blood staging directory ${path}: $_"
+    }
+}
+
+function Install-BloodTree([string]$dest, [scriptblock]$prepare, [scriptblock]$commit = {}) {
+    $parent = Split-Path -Parent $dest
+    $stage = Join-Path $parent ([IO.Path]::GetRandomFileName())
+    $backup = Join-Path $parent ([IO.Path]::GetRandomFileName())
+    if (Test-ReparsePoint $dest) { throw "windows-setup: refusing to replace junction or symlink $dest" }
+    New-Item -ItemType Directory -Path $stage | Out-Null
+    try {
+        & $prepare $stage
+        $existing = Test-Path -LiteralPath $dest
+        if ($existing) { [IO.Directory]::Move($dest, $backup) }
+        try {
+            [IO.Directory]::Move($stage, $dest)
+            try { & $commit } catch {
+                [IO.Directory]::Move($dest, $stage)
+                throw
+            }
+        } catch {
+            if ($existing) { [IO.Directory]::Move($backup, $dest) }
+            throw
+        }
+        if ($existing) { Remove-BloodScratch $backup }
+    } finally {
+        if (Test-Path -LiteralPath $stage) { Remove-BloodScratch $stage }
+    }
+}
+
+function Find-BloodRoot([string]$dir) {
+    if (-not (Test-Path -LiteralPath (Join-Path $dir 'bin\blood.exe') -PathType Leaf)) {
+        $sub = @(Get-ChildItem -LiteralPath $dir -Directory)
+        if ($sub.Count -ne 1) { return }
+        $dir = $sub[0].FullName
+    }
+    if ((Test-Path -LiteralPath (Join-Path $dir 'bin\blood.exe') -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $dir 'share\blood\std-store\sysroot.k2') -PathType Leaf)) {
+        return $dir
+    }
+}
+
 $bloodExtracted = $null
 function Ensure-BloodArchive {
     if ($script:bloodExtracted) { return $script:bloodExtracted }
@@ -851,24 +918,22 @@ function Ensure-BloodArchive {
     $bloodUrl = "https://github.com/$BloodRepo/releases/download/v$BloodVersion/$BloodZipName"
     Get-VerifiedArchive $bloodUrl $bloodZip $BloodZipSha256 $BloodZipName "v$BloodVersion" $BloodZipName
     $bloodX = Join-Path $Dl "blood-$BloodVersion-windows-x86_64"
-    $needExtract = $Force -or
-        -not (Test-Path -LiteralPath (Join-Path $bloodX 'bin\blood.exe')) -or
-        -not (Test-Path -LiteralPath (Join-Path $bloodX 'share\blood\std-store\sysroot.k2'))
-    if ($needExtract) {
-        Expand-WithTar $bloodZip $bloodX
-        if (-not (Test-Path -LiteralPath (Join-Path $bloodX 'bin\blood.exe'))) {
-            $sub = @(Get-ChildItem -LiteralPath $bloodX -Directory | Select-Object -First 1)
-            if ($sub.Count -gt 0 -and (Test-Path -LiteralPath (Join-Path $sub[0].FullName 'bin\blood.exe'))) {
-                $bloodX = $sub[0].FullName
+    if (Test-ReparsePoint $bloodX) { throw "windows-setup: refusing to use linked Blood cache $bloodX" }
+    # An interrupted legacy deletion can leave both shallow files present.
+    $stamp = Join-Path $bloodX '.complete'
+    if ($Force -or -not (Test-Path -LiteralPath $stamp -PathType Leaf) -or
+        ([IO.File]::ReadAllText($stamp).Trim() -ne $BloodZipSha256) -or -not (Find-BloodRoot $bloodX)) {
+        Install-BloodTree $bloodX {
+            param($dir)
+            Invoke-TarExtract $bloodZip $dir
+            if (-not (Find-BloodRoot $dir)) {
+                throw "windows-setup: $BloodZipName is missing bin\blood.exe or share\blood\std-store\sysroot.k2"
             }
+            Write-Utf8Lf (Join-Path $dir '.complete') $BloodZipSha256
         }
     }
-    if (-not (Test-Path -LiteralPath (Join-Path $bloodX 'bin\blood.exe')) -or
-        -not (Test-Path -LiteralPath (Join-Path $bloodX 'share\blood\std-store\sysroot.k2'))) {
-        throw "windows-setup: $BloodZipName is missing bin\blood.exe or share\blood\std-store\sysroot.k2"
-    }
-    $script:bloodExtracted = $bloodX
-    return $bloodX
+    $script:bloodExtracted = Find-BloodRoot $bloodX
+    return $script:bloodExtracted
 }
 
 $tcBlood = Join-Path $TcDir 'bin\blood.exe'
@@ -902,11 +967,26 @@ if ($customBlood) {
     $bx = Ensure-BloodArchive
     $bloodSrc = Join-Path $bx 'bin\blood.exe'
 }
-Copy-File $bloodSrc (Join-Path $Bin 'blood.exe')
-$bloodVerRes = Invoke-NativeCapture (Join-Path $Bin 'blood.exe') @('--version')
-$bloodVerOut = $bloodVerRes.Text.Trim()
-if ($bloodVerRes.ExitCode -ne 0) { throw "windows-setup: blood.exe --version failed: $bloodVerOut" }
-Ok "$bloodVerOut -> $(Join-Path $Bin 'blood.exe')"
+
+# Publish the compiler last so a failed store copy or version probe leaves
+# the working compiler/store pair intact.
+function Install-BloodCompiler {
+    $candidate = Join-Path $Bin (([IO.Path]::GetRandomFileName()) + '.exe')
+    [IO.File]::Copy($bloodSrc, $candidate)
+    try {
+        $result = Invoke-NativeCapture $candidate @('--version')
+        $version = $result.Text.Trim()
+        if ($result.ExitCode -ne 0) { throw "windows-setup: blood.exe --version failed: $version" }
+        if (Test-Path -LiteralPath $stagedBloodFull) {
+            [IO.File]::Replace($candidate, $stagedBloodFull, [System.Management.Automation.Language.NullString]::Value)
+        } else {
+            [IO.File]::Move($candidate, $stagedBloodFull)
+        }
+        Ok "$version -> $stagedBloodFull"
+    } finally {
+        if (Test-Path -LiteralPath $candidate) { Remove-Item -LiteralPath $candidate -Force }
+    }
+}
 
 # ------------------------------------------------------------ sealed std store
 Step 'Installing the sealed Blood std store'
@@ -946,6 +1026,7 @@ if (-not [string]::IsNullOrWhiteSpace($StdStore)) {
 }
 
 $dstSysroot = Join-Path $Store 'sysroot.k2'
+$needCopy = $false
 if ($stdSrc) {
     $sameStore = (Test-Path -LiteralPath $Store) -and ((Resolve-Path -LiteralPath $Store).Path -ieq $stdSrc)
     if ($sameStore) {
@@ -959,18 +1040,22 @@ if ($stdSrc) {
             if ($srcHash -ne $dstHash) {
                 $needCopy = $true
                 $reason = 'refreshed (sysroot.k2 changed)'
+            } else {
+                # Legacy Remove-Item could leave sysroot.k2 but remove proofs.
+                # List only: bit 0 means robocopy would copy one or more files.
+                & robocopy.exe $stdSrc $Store /L /E /XJ /XX /R:0 /W:0 /NFL /NDL /NJH /NJS /NP | Out-Null
+                if ($LASTEXITCODE -ge 8) { throw "windows-setup: cannot compare std-store (exit $LASTEXITCODE)" }
+                $needCopy = ($LASTEXITCODE -band 1) -ne 0
             }
         }
         if ($needCopy) {
-            $storeTmp = "$Store.tmp.$PID"
-            if (Test-Path -LiteralPath $storeTmp) { Remove-Item -LiteralPath $storeTmp -Recurse -Force }
-            Copy-Dir $stdSrc $storeTmp
-            if (-not (Test-Path -LiteralPath (Join-Path $storeTmp 'sysroot.k2'))) {
-                Remove-Item -LiteralPath $storeTmp -Recurse -Force -ErrorAction SilentlyContinue
-                throw "windows-setup: copied std-store is missing sysroot.k2"
-            }
-            if (Test-Path -LiteralPath $Store) { Remove-Item -LiteralPath $Store -Recurse -Force }
-            Move-Item -LiteralPath $storeTmp -Destination $Store -Force
+            Install-BloodTree $Store {
+                param($dir)
+                Copy-Dir $stdSrc $dir @('/R:0', '/W:0')
+                if (-not (Test-Path -LiteralPath (Join-Path $dir 'sysroot.k2') -PathType Leaf)) {
+                    throw "windows-setup: copied std-store is missing sysroot.k2"
+                }
+            } { Install-BloodCompiler }
             Ok "std-store $reason -> $Store"
         } else {
             Ok "std-store up to date -> $Store"
@@ -982,6 +1067,7 @@ if ($stdSrc) {
     throw 'windows-setup: no sealed std-store found for -BloodSource; pass -StdStore'
 }
 if (-not (Test-Path -LiteralPath $dstSysroot)) { throw "windows-setup: invalid std-store: $Store" }
+if (-not $needCopy) { Install-BloodCompiler }
 
 # --------------------------------------------------------- workspace packages
 if ($NoPkg) {
