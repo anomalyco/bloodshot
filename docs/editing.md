@@ -28,6 +28,55 @@ With audio, `peak` is the largest absolute sample on any channel in that interva
 (1.0 is full scale). AAC is decoded from the start to preserve its history. Use
 `--no-audio` for a faster picture-only pass on long recordings.
 
+### Stream raw frames for analysis
+
+```sh
+./scripts/bloodshot frames cut.mp4 --raw gray8 --size 320x180 --from f0 --to f500 --out - 2>meta.json
+./scripts/bloodshot frames cut.mp4 --raw rgb24 --size 320x180 --out - --meta meta.json
+```
+
+`--raw` streams tightly packed, row-major `gray8` (1 byte/pixel) or `rgb24`
+(3 bytes/pixel) frames with bounded memory (one decoded frame and one output
+frame at a time, plus a 64 KiB metadata buffer). Pass `--out -` to write only
+pixels to stdout, or pass a file path to stage and atomically replace a raw
+file. `--raw` always skips audio decoding, so non-AAC audio tracks are ignored
+without `--no-audio`.
+
+- `--size WxH` defaults to the movie's native size and accepts `1..8192` per
+  side up to the source dimensions (upscaling is rejected). Reductions use
+  exact integer box-area averaging over the decoded 8-bit SDR RGB24 samples.
+  `gray8` applies BT.709 luma weights `(2126 * R' + 7152 * G' + 722 * B') / 10000`,
+  rounded half-up once after area averaging.
+- `--from` (inclusive, default `f0`) and `--to` (exclusive, default movie frame
+  count) select a non-empty half-open range of zero-based presentation frames.
+  Out-of-range bounds fail instead of clamping. Before decoding, `frames` scans
+  compressed timestamps (sample table on macOS, packets on Linux) through
+  `min(to + 1, count)` to verify the constant-rate grid.
+- JSON metadata is emitted after the stream ends, to stderr by default or
+  to `--meta <path>` (never to stdout). It contains `out`, `format`,
+  `width`, `height`, `source_width`, `source_height`, `frame_bytes`, `from`,
+  `to`, `count`, `truncated`, `clock`, `origin`, `step`, and `frames` (each
+  with `index`, `time_s` and exclusive `end_s` for the frames written). On a
+  cold build of `target/bloodshot-frames`, prefer `--meta` so compiler output
+  cannot mix with stderr.
+- When writing to files, `--out` and `--meta` must be distinct regular file
+  paths and must differ from the input movie (symlinks, directories, hardlinks,
+  relative or symlinked-parent aliases, and new ASCII case-variant names such as
+  `out.bin` and `OUT.bin` on case-insensitive filesystems are rejected, failing
+  closed when file IDs are unavailable). Each file is staged in a sibling temp
+  file and replaced by its own rename, so publishing `--out` and `--meta`
+  together is **not** a single atomic two-file transaction: `--out` is renamed
+  first, `--meta` is re-checked against the published `--out` and input (so
+  non-ASCII case folding, Unicode normalization or a concurrent alias cannot
+  overwrite the pixels), and then `--meta` is renamed. If that re-check or the
+  second rename fails, the command removes the staged metadata temp file, exits
+  non-zero, leaves any prior `--meta` untouched, and leaves the newly published
+  `--out` file in place.
+- When `--out -` is piped and the reader closes early, `frames` ignores
+  `SIGPIPE`, stops decoding on `EPIPE`, emits metadata with `truncated: true`
+  and `count` equal to the number of frames whose write completed without
+  `EPIPE`, and exits `0` (a closed stderr pipe is also ignored cleanly).
+
 Use local indexed, constant-rate MP4/MOV files with unrotated, square-pixel, progressive
 8-bit SDR H.264 (4:2:0). The tool reads the first video track and, if present, the first
 audio track. It accepts AAC timed in samples at the decoded rate (up to 8 channels at

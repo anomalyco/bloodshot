@@ -1,0 +1,409 @@
+/// Bounded streaming of raw `gray8` and `rgb24` frames with exact integer
+/// box-area downsampling, chunked JSON timestamp metadata and clean `EPIPE`
+/// shutdown. Memory stays O(1) in frame count (one decoded RGB24 frame, one
+/// output frame when converting or reducing, and a 64 KiB metadata chunk).
+///
+/// Area averaging and `gray8` conversion operate on decoded 8-bit SDR RGB24
+/// samples using BT.709 luma weights (`(2126*R' + 7152*G' + 722*B') / 10000`),
+/// rounded half-up once after averaging the box.
+namespace frames
+
+priv const MAX_RAW_SIDE: u64 = 8192
+priv const META_CHUNK_BYTES: u64 = 65536
+priv const LUMA_R: u64 = 2126
+priv const LUMA_G: u64 = 7152
+priv const LUMA_B: u64 = 722
+priv const LUMA_SCALE: u64 = 10000
+
+@derive(Copy, std.Eq)
+pub enum RawFormat {
+    Gray8,
+    Rgb24,
+}
+
+pub fn RawFormat.channels(f: RawFormat) -> u64 {
+    match f {
+        .Gray8 => 1,
+        .Rgb24 => 3,
+    }
+}
+
+pub fn RawFormat.name(f: RawFormat) -> str {
+    match f {
+        .Gray8 => "gray8",
+        .Rgb24 => "rgb24",
+    }
+}
+
+@derive(Copy)
+pub struct RawSpec {
+    pub format: RawFormat
+    pub src_w: u64
+    pub src_h: u64
+    pub width: u64
+    pub height: u64
+    pub from: u64
+    pub to: u64
+}
+
+pub fn RawSpec.frame_bytes(s: RawSpec) -> u64 {
+    s.width * s.height * s.format.channels()
+}
+
+pub fn RawSpec.is_passthrough(s: RawSpec) -> bool {
+    s.format is .Rgb24 && s.width == s.src_w && s.height == s.src_h
+}
+
+@derive(Copy)
+pub struct RawSummary {
+    pub written: u64
+    pub truncated: bool
+}
+
+@derive(Copy)
+priv struct AxisSpan {
+    priv start: u64
+    priv end: u64
+    priv first_w: u64
+    priv last_w: u64
+}
+
+pub struct AreaScaler {
+    priv spec: RawSpec
+    priv x_spans: Vec<AxisSpan>
+    priv y_spans: Vec<AxisSpan>
+    priv acc: Vec<u64>
+    priv exact_ratio: bool
+}
+
+priv fn build_axis_spans(src: u64, dst: u64) -> Vec<AxisSpan> {
+    let spans = Vec.with_capacity<AxisSpan>(dst)
+    for d in 0..dst {
+        let lo = d * src
+        let hi = (d + 1) * src
+        let start = lo / dst
+        let end = (hi + dst - 1) / dst
+        if end == start + 1 {
+            spans.push(AxisSpan { start, end, first_w: hi - lo, last_w: 0 })
+        } else {
+            let first_w = (start + 1) * dst - lo
+            let last_w = hi - (end - 1) * dst
+            spans.push(AxisSpan { start, end, first_w, last_w })
+        }
+    }
+    spans
+}
+
+pub fn AreaScaler.new(spec: RawSpec) -> AreaScaler {
+    let exact_ratio = spec.src_w % spec.width == 0 && spec.src_h % spec.height == 0
+    let same_size = spec.src_w == spec.width && spec.src_h == spec.height
+    let x_spans = if exact_ratio { [] } else { build_axis_spans(spec.src_w, spec.width) }
+    let y_spans = if exact_ratio { [] } else { build_axis_spans(spec.src_h, spec.height) }
+    let acc_len = if same_size { 0u64 } else { spec.width * 3 }
+    let acc = Vec.with_capacity<u64>(acc_len)
+    for _ in 0..acc_len { acc.push(0) }
+    AreaScaler { spec, x_spans: move x_spans, y_spans: move y_spans, acc: move acc, exact_ratio }
+}
+
+// Exact half-up rounding of num / den; invariant to scaling both by k > 0.
+// Callers keep 2 * num + den < 2^49 (src_w, src_h <= 8192, channel <= 255).
+priv fn round_div(num: u64, den: u64) -> u8 {
+    ((2 * num + den) / (2 * den)).to_u8()
+}
+
+priv fn convert_gray_identity(src: [u8], pixels: u64, mut dst: [u8]) {
+    for i in 0..pixels {
+        let p = i * 3
+        let r = src[p].to_u64()
+        let g = src[p + 1].to_u64()
+        let b = src[p + 2].to_u64()
+        dst[i] = ((LUMA_R * r + LUMA_G * g + LUMA_B * b + LUMA_SCALE / 2) / LUMA_SCALE).to_u8()
+    }
+}
+
+priv fn emit_row(acc: [u64], width: u64, area: u64, format: RawFormat, dy: u64, mut dst: [u8]) {
+    match format {
+        .Rgb24 => {
+            let base = dy * width * 3
+            for dx in 0..width {
+                let k = dx * 3
+                dst[base + k] = round_div(acc[k], area)
+                dst[base + k + 1] = round_div(acc[k + 1], area)
+                dst[base + k + 2] = round_div(acc[k + 2], area)
+            }
+        },
+        .Gray8 => {
+            let base = dy * width
+            let den = LUMA_SCALE * area
+            for dx in 0..width {
+                let k = dx * 3
+                let luma = LUMA_R * acc[k] + LUMA_G * acc[k + 1] + LUMA_B * acc[k + 2]
+                dst[base + dx] = round_div(luma, den)
+            }
+        },
+    }
+}
+
+priv fn convert_exact_ratio(spec: RawSpec, mut acc: Vec<u64>, src: [u8], mut dst: [u8]) {
+    let step_x = spec.src_w / spec.width
+    let step_y = spec.src_h / spec.height
+    let area = step_x * step_y
+    let stride = spec.src_w * 3
+    let acc_len = spec.width * 3
+    for dy in 0..spec.height {
+        for i in 0..acc_len { acc[i] = 0 }
+        let sy0 = dy * step_y
+        for sy in sy0..(sy0 + step_y) {
+            let row = sy * stride
+            for dx in 0..spec.width {
+                let p = row + dx * step_x * 3
+                let hr = 0u64
+                let hg = 0u64
+                let hb = 0u64
+                for _ in 0..step_x {
+                    hr += src[p].to_u64()
+                    hg += src[p + 1].to_u64()
+                    hb += src[p + 2].to_u64()
+                    p += 3
+                }
+                let k = dx * 3
+                acc[k] += hr
+                acc[k + 1] += hg
+                acc[k + 2] += hb
+            }
+        }
+        emit_row(acc.view_of(), spec.width, area, spec.format, dy, mut dst)
+    }
+}
+
+priv fn convert_weighted(spec: RawSpec, x_spans: [AxisSpan], y_spans: [AxisSpan],
+                         mut acc: Vec<u64>, src: [u8], mut dst: [u8]) {
+    let area = spec.src_w * spec.src_h
+    let stride = spec.src_w * 3
+    let acc_len = spec.width * 3
+    let mid_wx = spec.width
+    let mid_wy = spec.height
+    for dy in 0..spec.height {
+        for i in 0..acc_len { acc[i] = 0 }
+        let ys = y_spans[dy]
+        for sy in ys.start..ys.end {
+            let wy = if sy == ys.start {
+                ys.first_w
+            } else if sy + 1 == ys.end {
+                ys.last_w
+            } else {
+                mid_wy
+            }
+            let row = sy * stride
+            for dx in 0..spec.width {
+                let xs = x_spans[dx]
+                let p0 = row + xs.start * 3
+                let hr = src[p0].to_u64() * xs.first_w
+                let hg = src[p0 + 1].to_u64() * xs.first_w
+                let hb = src[p0 + 2].to_u64() * xs.first_w
+                if xs.end > xs.start + 1 {
+                    let mr = 0u64
+                    let mg = 0u64
+                    let mb = 0u64
+                    let p = p0 + 3
+                    for _ in (xs.start + 1)..(xs.end - 1) {
+                        mr += src[p].to_u64()
+                        mg += src[p + 1].to_u64()
+                        mb += src[p + 2].to_u64()
+                        p += 3
+                    }
+                    hr += mr * mid_wx + src[p].to_u64() * xs.last_w
+                    hg += mg * mid_wx + src[p + 1].to_u64() * xs.last_w
+                    hb += mb * mid_wx + src[p + 2].to_u64() * xs.last_w
+                }
+                let k = dx * 3
+                acc[k] += hr * wy
+                acc[k + 1] += hg * wy
+                acc[k + 2] += hb * wy
+            }
+        }
+        emit_row(acc.view_of(), spec.width, area, spec.format, dy, mut dst)
+    }
+}
+
+pub fn AreaScaler.convert(mut scaler: AreaScaler, src: [u8], mut dst: [u8]) {
+    let spec = scaler.spec
+    if spec.width == spec.src_w && spec.height == spec.src_h {
+        if spec.format is .Gray8 {
+            convert_gray_identity(src, spec.src_w * spec.src_h, mut dst)
+        } else {
+            for i in 0..src.len() { dst[i] = src[i] }
+        }
+        return
+    }
+    if scaler.exact_ratio {
+        convert_exact_ratio(spec, mut scaler.acc, src, mut dst)
+    } else {
+        convert_weighted(spec, scaler.x_spans.view_of(), scaler.y_spans.view_of(),
+                         mut scaler.acc, src, mut dst)
+    }
+}
+
+pub fn parse_raw_format(text: str) -> RawFormat fails { Error } {
+    if text == "gray8" { return .Gray8 }
+    if text == "rgb24" { return .Rgb24 }
+    fail Error { message: "expected --raw gray8 or rgb24, got: $text" }
+}
+
+priv fn parse_dimension(text: str) -> u64 fails { Error } {
+    if text.len() == 0 || text.len() > 5 {
+        fail Error { message: "expected --size WxH with dimensions in 1..$MAX_RAW_SIDE" }
+    }
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) {
+            fail Error { message: "expected --size WxH with dimensions in 1..$MAX_RAW_SIDE" }
+        }
+    }
+    let n = std.text.parse_u64(text) ?? 0
+    if n < 1 || n > MAX_RAW_SIDE {
+        fail Error { message: "expected --size WxH with dimensions in 1..$MAX_RAW_SIDE" }
+    }
+    n
+}
+
+pub fn parse_raw_size(text: str) -> (u64, u64) fails { Error } {
+    let sep: Option<u64> = .None
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 'x' || b == 'X' {
+            if sep is .Some(_) {
+                fail Error { message: "expected --size WxH with dimensions in 1..$MAX_RAW_SIDE" }
+            }
+            sep = .Some(i)
+        }
+    }
+    let .Some(at) = sep else {
+        fail Error { message: "expected --size WxH with dimensions in 1..$MAX_RAW_SIDE" }
+    }
+    let w = parse_dimension(text[0..at])?
+    let h = parse_dimension(text[(at + 1)..text.len()])?
+    (w, h)
+}
+
+priv fn validate_raw_syntax(opts: Options) -> (RawFormat, Option<(u64, u64)>, Option<u64>, Option<u64>)
+    fails { Error } {
+    if opts.at is .Some(_) || opts.around is .Some(_) {
+        fail Error { message: "--raw cannot be combined with --at or --around" }
+    }
+    let .Some(raw_text) = opts.raw else {
+        fail Error { message: "missing --raw format" }
+    }
+    let format = parse_raw_format(raw_text)?
+    let size: Option<(u64, u64)> = if opts.size is .Some(s) { .Some(parse_raw_size(s)?) } else { .None }
+    let from: Option<u64> = if opts.from is .Some(s) { .Some(frame_number(s)?) } else { .None }
+    let to: Option<u64> = if opts.to is .Some(s) { .Some(frame_number(s)?) } else { .None }
+    if from is .Some(a) && to is .Some(b) && b <= a {
+        fail Error { message: "expected --from before --to (got f$a..f$b)" }
+    }
+    (format, size, from, to)
+}
+
+pub fn raw_plan(opts: Options, source: Source) -> RawSpec fails { Error } {
+    let (format, size, from_opt, to_opt) = validate_raw_syntax(opts)?
+    let (width, height) = size.unwrap_or((source.width, source.height))
+    if width > source.width || height > source.height {
+        fail Error {
+            message: "--size ${width}x${height} exceeds source size ${source.width}x${source.height}; raw mode only keeps or reduces dimensions",
+        }
+    }
+    let from = from_opt.unwrap_or(0)
+    let to = to_opt.unwrap_or(source.count)
+    if from >= source.count {
+        fail Error { message: "f$from is outside the movie (${source.count} frames)" }
+    }
+    if to > source.count {
+        fail Error { message: "--to f$to is outside the movie (${source.count} frames)" }
+    }
+    if to <= from {
+        fail Error { message: "expected --from before --to (got f$from..f$to)" }
+    }
+    RawSpec { format, src_w: source.width, src_h: source.height, width, height, from, to }
+}
+
+/// Cursor that emits the raw-stream JSON metadata in bounded chunks (at most
+/// ~64 KiB plus one frame entry or the header) without retaining a frame list.
+pub struct MetaStream {
+    priv out: str
+    priv source: Source
+    priv spec: RawSpec
+    priv summary: RawSummary
+    priv next_offset: u64
+    priv started: bool
+    priv done: bool
+    priv writer: std.json.Writer
+}
+
+pub fn MetaStream.new(out: str, source: Source, spec: RawSpec, summary: RawSummary) -> MetaStream {
+    MetaStream {
+        out: out.clone(),
+        source,
+        spec,
+        summary,
+        next_offset: 0,
+        started: false,
+        done: false,
+        writer: std.json.Writer.with_capacity(128),
+    }
+}
+
+priv fn push_meta_header(mut chunk: std.bytes.Bytes, out: str, source: Source,
+                        spec: RawSpec, summary: RawSummary) {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("out", out)
+    w.field_str("format", spec.format.name())
+    w.field_u64("width", spec.width)
+    w.field_u64("height", spec.height)
+    w.field_u64("source_width", spec.src_w)
+    w.field_u64("source_height", spec.src_h)
+    w.field_u64("frame_bytes", spec.frame_bytes())
+    w.field_u64("from", spec.from)
+    w.field_u64("to", spec.to)
+    w.field_u64("count", summary.written)
+    w.field_bool("truncated", summary.truncated)
+    w.field_u64("clock", source.clock)
+    w.field_u64("origin", source.origin)
+    w.field_u64("step", source.step)
+    w.end_object()
+    let head = std.json.Writer.finish_bytes(move w)
+    // Replace the closing '}' with the opening of the streamed `frames` array.
+    chunk.push_bytes(head.view_range(0, head.len() - 1))
+    chunk.push_str(",\"frames\":[")
+}
+
+pub fn MetaStream.next_chunk(mut s: MetaStream, mut chunk: std.bytes.Bytes) -> bool {
+    chunk.clear()
+    if s.done { return false }
+    if !s.started {
+        push_meta_header(mut chunk, s.out, s.source, s.spec, s.summary)
+        s.started = true
+    }
+    while s.next_offset < s.summary.written {
+        let f = interval(s.source, s.spec.from + s.next_offset)
+        s.writer.clear()
+        s.writer.begin_object()
+        s.writer.field_u64("index", f.index)
+        s.writer.field_f64("time_s", f.time_s)
+        s.writer.field_f64("end_s", f.end_s)
+        s.writer.end_object()
+        let entry = s.writer.view_of()
+        let comma = if s.next_offset > 0 { 1u64 } else { 0u64 }
+        if chunk.len() > 0 && chunk.len() + comma + entry.len() > META_CHUNK_BYTES {
+            return true
+        }
+        if comma == 1 { chunk.push_byte(',') }
+        chunk.push_bytes(entry)
+        s.next_offset += 1
+    }
+    if chunk.len() > 0 && chunk.len() + 3 > META_CHUNK_BYTES {
+        return true
+    }
+    chunk.push_str("]}\n")
+    s.done = true
+    true
+}

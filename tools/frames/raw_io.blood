@@ -1,0 +1,352 @@
+/// Output path validation, alias detection, staged file publishing and
+/// streaming I/O for `bloodshot frames --raw`.
+namespace frames
+
+priv fn lstat_opt(path: str) -> Option<std.sys.Stat>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            if kind is .NotFound { .None } else { fail std.sys.IoError { kind, path: err_path } }
+        },
+    }
+}
+
+// Fail closed when either filesystem object ID is unavailable (inode 0).
+priv fn may_be_same_file(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    let .Some(fa) = a.file_id() else { return true }
+    let .Some(fb) = b.file_id() else { return true }
+    fa == fb
+}
+
+priv fn target_parts(path: str, label: str) -> (str, str) fails { Error } {
+    let flavor = std.path.host_flavor()
+    if path.len() == 0 || std.path.is_sep_in(flavor, path.byte(path.len() - 1)) {
+        fail Error { message: "expected a $label file path" }
+    }
+    let name = std.path.file_name_in(flavor, path) ?? ""
+    if name.len() == 0 || name == "." || name == ".." {
+        fail Error { message: "expected a $label file path" }
+    }
+    let parent = std.path.parent_in(flavor, path) ?? ""
+    let dir = if parent.len() > 0 { parent } else { "." }
+    (dir, name)
+}
+
+priv fn check_regular_target(path: str, input: std.sys.Stat, label: str) -> Option<std.sys.Stat>
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let _ = target_parts(path, label)?
+    let st = lstat_opt(path)?
+    if st is .Some(output) {
+        if !(output.kind is .File) {
+            fail Error { message: "expected a regular $label output, not a symlink or directory" }
+        }
+        if may_be_same_file(input, output) {
+            fail Error { message: "$label output must differ from input" }
+        }
+    }
+    st
+}
+
+// Probe whether an existing writable directory folds ASCII case by creating an
+// exclusive hidden file and comparing its uppercase twin's object ID.
+priv fn dir_is_case_insensitive(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let (pid, seed) = std.sys.Fs.temp_seed("bloodshot-frames-ci")
+    for attempt in 0u64..64 {
+        let tag = std.u64.wrapping_add(seed, attempt)
+        let lo = std.path.join_in(flavor, dir, ".bloodshot-frames-ci-$pid-$tag-a")
+        let hi = std.path.join_in(flavor, dir, ".bloodshot-frames-ci-$pid-$tag-A")
+        let opened: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.open(lo, .CreateNew)?)
+        } catch {
+            e => .Err(e),
+        }
+        let fd = match opened {
+            .Ok(fd) => move fd,
+            .Err(e) => {
+                if e.kind is .Exists { continue }
+                fail e
+            },
+        }
+        let res: Result<bool, std.sys.IoError> = try {
+            let lo_st = std.sys.Fs.stat_fd(fd)?
+            let hi_st = lstat_opt(hi)?
+            .Ok(if hi_st is .Some(hs) { may_be_same_file(lo_st, hs) } else { false })
+        } catch {
+            e => .Err(e),
+        }
+        std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.remove(lo) ?? ()
+        return match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+    // Fail closed if 64 exclusive probe names all collided.
+    true
+}
+
+// Requires both parent directories to exist. Catches existing hardlinks/aliases,
+// relative paths, symlinked or case-variant parents, and new ASCII case-variant
+// leaves on case-insensitive filesystems before decoding.
+priv fn ensure_distinct_targets(out: str, meta: str, input: std.sys.Stat)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let out_st = check_regular_target(out, input, "raw")?
+    let meta_st = check_regular_target(meta, input, "--meta")?
+    if out_st is .Some(a) && meta_st is .Some(b) && may_be_same_file(a, b) {
+        fail Error { message: "--meta output must differ from --out" }
+    }
+    let (out_parent, out_name) = target_parts(out, "raw")?
+    let (meta_parent, meta_name) = target_parts(meta, "--meta")?
+    let out_dir = std.sys.Fs.resolve(out_parent)?
+    let meta_dir = std.sys.Fs.resolve(meta_parent)?
+    let same_dir = out_dir == meta_dir
+        || may_be_same_file(std.sys.Fs.stat(out_dir)?, std.sys.Fs.stat(meta_dir)?)
+    if !same_dir { return }
+    if out_name == meta_name {
+        fail Error { message: "--meta output must differ from --out" }
+    }
+    if out_st is .None && meta_st is .None
+        && std.text.eq_ignore_ascii_case(out_name, meta_name)
+        && dir_is_case_insensitive(out_dir)? {
+        fail Error { message: "--meta output must differ from --out" }
+    }
+}
+
+priv fn raw_paths(opts: Options) -> (str, std.sys.Stat)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let path = std.sys.Fs.resolve(opts.input)?
+    let input = std.sys.Fs.stat(path)?
+    if !(input.kind is .File) { fail Error { message: "expected a local movie file" } }
+    let out_stat: Option<std.sys.Stat> = if opts.out == "-" {
+        .None
+    } else {
+        check_regular_target(opts.out, input, "raw")?
+    }
+    if opts.meta is .Some(meta) {
+        if meta == "-" {
+            fail Error { message: "expected a file path for --meta (omit --meta to write JSON to stderr)" }
+        }
+        let meta_stat = check_regular_target(meta, input, "--meta")?
+        if opts.out != "-" {
+            let flavor = std.path.host_flavor()
+            let same_norm = std.path.normalize_in(flavor, opts.out) == std.path.normalize_in(flavor, meta)
+            let same_id = out_stat is .Some(a) && meta_stat is .Some(b) && may_be_same_file(a, b)
+            if same_norm || same_id {
+                fail Error { message: "--meta output must differ from --out" }
+            }
+        }
+    }
+    (path, input)
+}
+
+priv fn ensure_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    if parent.len() > 0 { std.sys.Fs.make_dir_all(parent)? }
+}
+
+priv fn verify_video_grid(id: u64, source: Source, to: u64) needs { Movie } fails { Error } {
+    // Verify the next presentation timestamp too so the final exclusive end_s
+    // is backed by the stream, matching `inspect`.
+    let needed = if to == source.count { source.count } else { to + 1 }
+    let pts: [u64; 1] = [0]
+    let pcm: [f32; 1] = [0.0]
+    let n = Movie.scan(id, needed, 0, mut pts, mut pcm)
+    if n < 0 { fail native_problem() }
+    if n != 0 { fail Error { message: "unexpected audio data during raw video scan" } }
+}
+
+priv fn decode_to_stdout(id: u64, spec: RawSpec) -> RawSummary
+    needs { Movie, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let src_bytes = spec.src_w * spec.src_h * 3
+    let src_buf = std.bytes.Bytes.zeroed(src_bytes)
+    let passthrough = spec.is_passthrough()
+    let dst_bytes = if passthrough { 0u64 } else { spec.frame_bytes() }
+    let dst_buf = std.bytes.Bytes.zeroed(dst_bytes)
+    let scaler = AreaScaler.new(spec)
+    let written = 0u64
+    let truncated = for index in spec.from..spec.to {
+        let src = src_buf.slice_mut(0, src_bytes)
+        if Movie.rgb(id, index, spec.src_w, spec.src_h, mut src) == 0 { fail native_problem() }
+        let ok = if passthrough {
+            std.sys.Stdio.write_out_or_broken_pipe(src_buf.view_of())?
+        } else {
+            let dst = dst_buf.slice_mut(0, dst_bytes)
+            scaler.convert(src_buf.view_of(), mut dst)
+            std.sys.Stdio.write_out_or_broken_pipe(dst_buf.view_of())?
+        }
+        if !ok { break true }
+        written += 1
+    } else {
+        false
+    }
+    RawSummary { written, truncated }
+}
+
+priv fn decode_to_file(id: u64, spec: RawSpec, file: std.sys.AtomicFile) -> RawSummary
+    needs { Movie, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let src_bytes = spec.src_w * spec.src_h * 3
+    let src_buf = std.bytes.Bytes.zeroed(src_bytes)
+    let passthrough = spec.is_passthrough()
+    let dst_bytes = if passthrough { 0u64 } else { spec.frame_bytes() }
+    let dst_buf = std.bytes.Bytes.zeroed(dst_bytes)
+    let scaler = AreaScaler.new(spec)
+    let written = 0u64
+    for index in spec.from..spec.to {
+        let src = src_buf.slice_mut(0, src_bytes)
+        if Movie.rgb(id, index, spec.src_w, spec.src_h, mut src) == 0 { fail native_problem() }
+        if passthrough {
+            file.write_all(src_buf.view_of())?
+        } else {
+            let dst = dst_buf.slice_mut(0, dst_bytes)
+            scaler.convert(src_buf.view_of(), mut dst)
+            file.write_all(dst_buf.view_of())?
+        }
+        written += 1
+    }
+    RawSummary { written, truncated: false }
+}
+
+priv fn write_meta_stderr(out: str, source: Source, spec: RawSpec, summary: RawSummary)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let stream = MetaStream.new(out, source, spec, summary)
+    let chunk = std.bytes.Bytes.with_capacity(META_CHUNK_BYTES)
+    while stream.next_chunk(mut chunk) {
+        try {
+            std.sys.Stdio.write_err_bytes(chunk.view_of())?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .BrokenPipe { return }
+                fail std.sys.IoError { kind, path }
+            },
+        }
+    }
+}
+
+priv fn stage_meta_file(target: str, out: str, source: Source, spec: RawSpec,
+                        summary: RawSummary) -> std.sys.AtomicFile
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(target, 0o644u32)?
+    let stream = MetaStream.new(out, source, spec, summary)
+    let chunk = std.bytes.Bytes.with_capacity(META_CHUNK_BYTES)
+    let failed: Option<std.sys.IoError> = try {
+        while stream.next_chunk(mut chunk) {
+            file.write_all(chunk.view_of())?
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if failed is .Some(e) {
+        std.sys.AtomicFile.abort(move file)
+        fail e
+    }
+    move file
+}
+
+priv fn stage_raw_file(id: u64, spec: RawSpec, target: str) -> (std.sys.AtomicFile, RawSummary)
+    needs { Movie, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(target, 0o644u32)?
+    let result: Result<RawSummary, Error> = try {
+        .Ok(decode_to_file(id, spec, file)?)
+    } catch {
+        Error { message } => .Err(Error { message }),
+        std.sys.IoError { kind, path } => {
+            std.sys.AtomicFile.abort(move file)
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    match result {
+        .Ok(summary) => (move file, summary),
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move file)
+            fail e
+        },
+    }
+}
+
+// Each file is replaced by its own rename; publishing the pair is not atomic.
+// If the second rename (or the post-publish alias guard) fails, meta_file's
+// staging temp is removed and the already-published out_path remains in place.
+priv fn publish_raw_pair(move out_file: std.sys.AtomicFile, move meta_file: std.sys.AtomicFile,
+                         out_path: str, meta_path: str, input: std.sys.Stat)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    try { std.sys.AtomicFile.commit(move out_file)? } catch {
+        e => {
+            std.sys.AtomicFile.abort(move meta_file)
+            fail e
+        },
+    }
+    // Re-check meta_path now that out_path exists so non-ASCII case folding,
+    // Unicode normalization (e.g. APFS NFC/NFD) or a concurrent alias cannot
+    // let metadata overwrite the published pixels or the input movie.
+    let guard: Result<(), Error> = try {
+        let out_now = std.sys.Fs.lstat(out_path)?
+        let meta_now = check_regular_target(meta_path, input, "--meta")?
+        if meta_now is .Some(ms) && may_be_same_file(out_now, ms) {
+            .Err(Error { message: "--meta output must differ from --out" })
+        } else {
+            .Ok(())
+        }
+    } catch {
+        Error { message } => .Err(Error { message }),
+        std.sys.IoError { kind, path } => {
+            std.sys.AtomicFile.abort(move meta_file)
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    if guard is .Err(e) {
+        std.sys.AtomicFile.abort(move meta_file)
+        fail e
+    }
+    std.sys.AtomicFile.commit(move meta_file)?
+}
+
+pub fn stream_raw(opts: Options) needs { Movie, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let _ = validate_raw_syntax(opts)?
+    let (path, input) = raw_paths(opts)?
+    let meta_fields: [u64; 8] = [0; 8]
+    // Raw streaming is picture-only; skip audio decoding and ignore non-AAC tracks.
+    let id = Movie.open(path, 0, mut meta_fields)
+    if id == 0 { fail native_problem() }
+    defer Movie.close(id)
+    let source = Source {
+        width: meta_fields[0], height: meta_fields[1], count: meta_fields[2], origin: meta_fields[3],
+        step: meta_fields[4], clock: meta_fields[5], rate: meta_fields[6], channels: meta_fields[7],
+    }
+    let spec = raw_plan(opts, source)?
+    verify_video_grid(id, source, spec.to)?
+
+    if opts.out != "-" { ensure_parent(opts.out)? }
+    if opts.meta is .Some(meta_path) {
+        ensure_parent(meta_path)?
+        if opts.out != "-" { ensure_distinct_targets(opts.out, meta_path, input)? }
+    }
+
+    if opts.out == "-" {
+        let summary = decode_to_stdout(id, spec)?
+        if opts.meta is .Some(meta_path) {
+            let meta_file = stage_meta_file(meta_path, opts.out, source, spec, summary)?
+            std.sys.AtomicFile.commit(move meta_file)?
+        } else {
+            write_meta_stderr(opts.out, source, spec, summary)?
+        }
+        return
+    }
+
+    let (out_file, summary) = stage_raw_file(id, spec, opts.out)?
+    if opts.meta is .Some(meta_path) {
+        let meta_file = try {
+            stage_meta_file(meta_path, opts.out, source, spec, summary)?
+        } catch {
+            e => {
+                std.sys.AtomicFile.abort(move out_file)
+                fail e
+            },
+        }
+        publish_raw_pair(move out_file, move meta_file, opts.out, meta_path, input)?
+    } else {
+        std.sys.AtomicFile.commit(move out_file)?
+        write_meta_stderr(opts.out, source, spec, summary)?
+    }
+}

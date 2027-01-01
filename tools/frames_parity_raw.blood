@@ -1,0 +1,397 @@
+/// Real CLI byte, timestamp, metadata and closed-pipe checks for
+/// `bloodshot frames --raw`. Linked into `tools.frames_parity.main`.
+namespace tools.frames_parity
+
+priv fn ref_round_div(num: u64, den: u64) -> u8 {
+    ((2 * num + den) / (2 * den)).to_u8()
+}
+
+// Independent pixel-by-pixel rational box-area reference over decoded RGB24.
+priv fn ref_area(src: [u8], src_w: u64, src_h: u64, dst_w: u64, dst_h: u64, gray: bool) -> Vec<u8> {
+    let ch = if gray { 1u64 } else { 3u64 }
+    let out = Vec.with_capacity<u8>(dst_w * dst_h * ch)
+    let area = src_w * src_h
+    for dy in 0..dst_h {
+        let y0 = dy * src_h
+        let y1 = (dy + 1) * src_h
+        let sy0 = y0 / dst_h
+        let sy1 = (y1 + dst_h - 1) / dst_h
+        for dx in 0..dst_w {
+            let x0 = dx * src_w
+            let x1 = (dx + 1) * src_w
+            let sx0 = x0 / dst_w
+            let sx1 = (x1 + dst_w - 1) / dst_w
+            let sr = 0u64
+            let sg = 0u64
+            let sb = 0u64
+            for sy in sy0..sy1 {
+                let a = if sy * dst_h > y0 { sy * dst_h } else { y0 }
+                let b = if (sy + 1) * dst_h < y1 { (sy + 1) * dst_h } else { y1 }
+                let wy = b - a
+                for sx in sx0..sx1 {
+                    let c = if sx * dst_w > x0 { sx * dst_w } else { x0 }
+                    let d = if (sx + 1) * dst_w < x1 { (sx + 1) * dst_w } else { x1 }
+                    let w = (d - c) * wy
+                    let p = (sy * src_w + sx) * 3
+                    sr += src[p].to_u64() * w
+                    sg += src[p + 1].to_u64() * w
+                    sb += src[p + 2].to_u64() * w
+                }
+            }
+            if gray {
+                out.push(ref_round_div(2126 * sr + 7152 * sg + 722 * sb, 10000 * area))
+            } else {
+                out.push(ref_round_div(sr, area))
+                out.push(ref_round_div(sg, area))
+                out.push(ref_round_div(sb, area))
+            }
+        }
+    }
+    out
+}
+
+priv fn run_frames_raw(ctx: Ctx, movie: str, extra: [str]) -> std.sys.BytesOutput
+    needs { std.sys.Process, std.sys.Env } fails { Fail, std.sys.IoError } {
+    let args: Vec<str> = [movie.clone()]
+    for a in extra { args.push(a.clone()) }
+    let out = run_raw(ctx.binary, args.view_of(), ctx.dir, .Some(env_without_path(ctx.font)))?
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        let se = std.text.from_utf8_lossy(out.stderr.view_of())
+        fail err("bloodshot-frames --raw failed (${std.text.show(out.status)}): $se")
+    }
+    out
+}
+
+priv fn j_u64(doc: view std.json.Value, key: str) -> u64 fails { Fail } {
+    let .Some(v) = doc.get_view(key) else { fail err("missing JSON field '$key'") }
+    let .Some(n) = v.as_u64() else { fail err("expected u64 for JSON field '$key'") }
+    n
+}
+
+priv fn j_bool(doc: view std.json.Value, key: str) -> bool fails { Fail } {
+    let .Some(v) = doc.get_view(key) else { fail err("missing JSON field '$key'") }
+    let .Some(b) = v.as_bool() else { fail err("expected bool for JSON field '$key'") }
+    b
+}
+
+priv fn j_str_eq(doc: view std.json.Value, key: str, want: str) fails { Fail } {
+    let .Some(v) = doc.get_view(key) else { fail err("missing JSON field '$key'") }
+    let .Some(s) = v.as_str() else { fail err("expected str for JSON field '$key'") }
+    check(s == want, "JSON '$key': expected '$want', got '$s'")?
+}
+
+priv fn probe_pts_times(movie: str) -> Vec<f64>
+    needs { std.sys.Process } fails { Fail, std.sys.IoError } {
+    let raw = run_ok("ffprobe", [
+        "-v", "error", "-select_streams", "V:0", "-show_entries", "frame=pts_time",
+        "-of", "json", movie.clone(),
+    ], "", .None)?
+    let doc = parse_json(raw.view_of(), "ffprobe")?
+    let fs = frames_list(doc)?
+    let times: Vec<f64> = []
+    for i in 0..fs.len() {
+        let .Some(item) = fs.at_view(i) else { fail err("ffprobe missing frame $i") }
+        let .Some(pv) = item.get_view("pts_time") else { fail err("ffprobe missing pts_time $i") }
+        let .Some(ps) = pv.as_str() else { fail err("ffprobe pts_time not string") }
+        let t = std.num.parse_f64(ps) catch { std.Malformed { .. } => fail err("bad ffprobe pts_time: $ps") }
+        times.push(t)
+    }
+    times
+}
+
+priv fn check_raw_meta_times(meta: std.json.Value, from: u64, count: u64,
+                             pts: [f64], label: str) fails { Fail } {
+    let clock = j_u64(meta, "clock")?
+    let origin = j_u64(meta, "origin")?
+    let step = j_u64(meta, "step")?
+    check(clock > 0 && step > 0, "$label: invalid clock/step")?
+    let fs = frames_list(meta)?
+    check(fs.len() == count, "$label: frames.len() ${fs.len()} != $count")?
+    for i in 0..count {
+        let idx = from + i
+        let .Some(f) = fs.at_view(i) else { fail err("$label: missing frame $i") }
+        check(j_u64(f, "index")? == idx, "$label: wrong frame index at $i")?
+        let t0 = if f.get_view("time_s") is .Some(v) { v.as_f64() ?? -1.0 } else { -1.0 }
+        let t1 = if f.get_view("end_s") is .Some(v) { v.as_f64() ?? -1.0 } else { -1.0 }
+        let want0 = (origin + idx * step).to_f64() / clock.to_f64()
+        let want1 = (origin + (idx + 1) * step).to_f64() / clock.to_f64()
+        check((t0 - want0).abs() < 1e-12, "$label: f$idx time_s $t0 != $want0")?
+        check((t1 - want1).abs() < 1e-12, "$label: f$idx end_s $t1 != $want1")?
+        // ffprobe prints pts_time with 6 decimal digits.
+        check((t0 - pts[idx]).abs() < 0.000002, "$label: f$idx time_s $t0 != ffprobe ${pts[idx]}")?
+    }
+}
+
+priv fn test_raw_stdout_bytes_and_timing(ctx: Ctx)
+    needs { std.sys.Process, std.sys.Env } fails { Fail, std.sys.IoError } {
+    let pts = probe_pts_times(ctx.clip)?
+    // Cross the GOP boundary at f12 on a 30000/1001 B-frame clip with AAC audio.
+    let from = 10u64
+    let to = 14u64
+    let count = to - from
+    let rgb_res = run_frames_raw(ctx, ctx.clip, [
+        "--raw", "rgb24", "--from", "f$from", "--to", "f$to", "--out", "-",
+    ])?
+    let frame_rgb = 320u64 * 180 * 3
+    check(rgb_res.stdout.len() == count * frame_rgb,
+          "raw rgb24 stdout len ${rgb_res.stdout.len()} != ${count * frame_rgb}")?
+    let meta = parse_json(rgb_res.stderr.view_of(), "raw rgb24 stderr")?
+    j_str_eq(meta, "out", "-")?
+    j_str_eq(meta, "format", "rgb24")?
+    check(j_u64(meta, "width")? == 320 && j_u64(meta, "height")? == 180, "raw rgb24 size")?
+    check(j_u64(meta, "source_width")? == 320 && j_u64(meta, "source_height")? == 180, "raw rgb24 src size")?
+    check(j_u64(meta, "frame_bytes")? == frame_rgb, "raw rgb24 frame_bytes")?
+    check(j_u64(meta, "from")? == from && j_u64(meta, "to")? == to, "raw rgb24 range")?
+    check(j_u64(meta, "count")? == count && !j_bool(meta, "truncated")?, "raw rgb24 count/truncated")?
+    check_raw_meta_times(meta, from, count, pts.view_of(), "raw rgb24")?
+
+    // Every streamed full-size RGB24 frame must match `frames --at fN` byte-for-byte.
+    let still = join_path(ctx.dir, "raw-ref.png")
+    for i in 0..count {
+        let idx = from + i
+        let still_meta = run_frames(ctx, ctx.clip, still, ["--at", "f$idx", "--no-audio"])?
+        let still_fs = frames_list(still_meta)?
+        let .Some(sf) = still_fs.at_view(0) else { fail err("missing still meta") }
+        let raw_fs = frames_list(meta)?
+        let .Some(rf) = raw_fs.at_view(i) else { fail err("missing raw meta") }
+        let st0: Option<f64> = if sf.get_view("time_s") is .Some(v) { v.as_f64() } else { .None }
+        let rt0: Option<f64> = if rf.get_view("time_s") is .Some(v) { v.as_f64() } else { .None }
+        let st1: Option<f64> = if sf.get_view("end_s") is .Some(v) { v.as_f64() } else { .None }
+        let rt1: Option<f64> = if rf.get_view("end_s") is .Some(v) { v.as_f64() } else { .None }
+        check(st0.is_some() && st0 == rt0, "raw f$idx time_s disagrees with --at")?
+        check(st1.is_some() && st1 == rt1, "raw f$idx end_s disagrees with --at")?
+        let want = pixels(still, "null")?
+        let got = rgb_res.stdout.view_of()[(i * frame_rgb)..((i + 1) * frame_rgb)]
+        check(got == want.view_of(), "raw rgb24 f$idx differs from --at still")?
+    }
+
+    // Full-size gray8, integer-ratio 4x4 (80x45), and non-integer-ratio (100x57).
+    let cases: [(str, u64, u64, bool); 5] = [
+        ("gray8", 320, 180, true),
+        ("rgb24", 80, 45, false),
+        ("gray8", 80, 45, true),
+        ("rgb24", 100, 57, false),
+        ("gray8", 100, 57, true),
+    ]
+    for (fmt, w, h, gray) in cases {
+        let res = run_frames_raw(ctx, ctx.clip, [
+            "--raw", fmt.clone(), "--size", "${w}x${h}", "--from", "f$from", "--to", "f$to", "--out", "-",
+        ])?
+        let fb = w * h * (if gray { 1u64 } else { 3u64 })
+        check(res.stdout.len() == count * fb, "raw $fmt ${w}x${h} len ${res.stdout.len()} != ${count * fb}")?
+        let m = parse_json(res.stderr.view_of(), "raw $fmt ${w}x${h}")?
+        j_str_eq(m, "format", fmt)?
+        check(j_u64(m, "width")? == w && j_u64(m, "height")? == h && j_u64(m, "frame_bytes")? == fb,
+              "raw $fmt ${w}x${h} meta dims")?
+        check_raw_meta_times(m, from, count, pts.view_of(), "raw $fmt ${w}x${h}")?
+        for i in 0..count {
+            let src = rgb_res.stdout.view_of()[(i * frame_rgb)..((i + 1) * frame_rgb)]
+            let want = ref_area(src, 320, 180, w, h, gray)
+            let got = res.stdout.view_of()[(i * fb)..((i + 1) * fb)]
+            check(got == want.view_of(), "raw $fmt ${w}x${h} f${from + i} byte mismatch")?
+        }
+    }
+
+    // Default --from/--to/--size streams the entire silent portrait clip (12 frames, 144x256).
+    let silent_pts = probe_pts_times(ctx.silent)?
+    let all = run_frames_raw(ctx, ctx.silent, ["--raw", "gray8", "--out", "-"])?
+    check(all.stdout.len() == 12 * 144 * 256, "silent default raw len ${all.stdout.len()}")?
+    let sm = parse_json(all.stderr.view_of(), "silent raw stderr")?
+    check(j_u64(sm, "from")? == 0 && j_u64(sm, "to")? == 12 && j_u64(sm, "count")? == 12, "silent raw range")?
+    check_raw_meta_times(sm, 0, 12, silent_pts.view_of(), "silent raw")?
+}
+
+priv fn test_raw_file_meta_wrapper_and_non_aac(ctx: Ctx)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail, std.sys.IoError } {
+    let raw_file = join_path(ctx.dir, "sub/out.gray")
+    let meta_file = join_path(ctx.dir, "sub/meta.json")
+    let file_res = run_frames_raw(ctx, ctx.clip, [
+        "--raw", "gray8", "--size", "80x45", "--from", "f0", "--to", "f3",
+        "--out", raw_file.clone(), "--meta", meta_file.clone(),
+    ])?
+    check(file_res.stdout.len() == 0, "expected empty stdout for --out file")?
+    check(file_res.stderr.len() == 0, "expected empty stderr with --meta")?
+    let disk_bytes = std.sys.Fs.read(raw_file)?
+    check(disk_bytes.len() == 3 * 80 * 45, "raw file length ${disk_bytes.len()}")?
+    let file_meta = parse_json(std.sys.Fs.read(meta_file)?.view_of(), "meta.json")?
+    j_str_eq(file_meta, "out", raw_file)?
+    check(j_u64(file_meta, "count")? == 3 && !j_bool(file_meta, "truncated")?, "meta.json count")?
+
+    // --out - with --meta keeps stderr empty and stdout byte-identical to file output.
+    let meta2 = join_path(ctx.dir, "meta2.json")
+    let pipe_res = run_frames_raw(ctx, ctx.clip, [
+        "--raw", "gray8", "--size", "80x45", "--from", "f0", "--to", "f3",
+        "--out", "-", "--meta", meta2.clone(),
+    ])?
+    check(pipe_res.stderr.len() == 0, "expected empty stderr for --out - --meta")?
+    check(pipe_res.stdout == disk_bytes, "--out - differs from --out file")?
+    let m2 = parse_json(std.sys.Fs.read(meta2)?.view_of(), "meta2.json")?
+    j_str_eq(m2, "out", "-")?
+    check(j_u64(m2, "count")? == 3, "meta2 count")?
+
+    // Exercise the real ./scripts/bloodshot wrapper script.
+    let meta3 = join_path(ctx.dir, "meta3.json")
+    let wrap_out = run_cli(ctx.cli, [
+        "frames", ctx.clip.clone(), "--raw", "gray8", "--size", "80x45",
+        "--from", "f0", "--to", "f3", "--out", "-", "--meta", meta3,
+    ])?
+    check(wrap_out == disk_bytes, "wrapper stdout differs from raw binary")?
+
+    // Raw mode skips audio automatically, so non-AAC (PCM) audio needs no --no-audio.
+    let pcm_mov = join_path(ctx.dir, "pcm.mov")
+    let _ = ffmpeg([
+        "-f", "lavfi", "-i", "testsrc2=s=64x36:r=24",
+        "-f", "lavfi", "-i", "sine=f=440:r=48000",
+        "-frames:v", "4", "-shortest", "-c:v", "libx264", "-c:a", "pcm_s16le", pcm_mov.clone(),
+    ])?
+    let pcm_res = run_frames_raw(ctx, pcm_mov, ["--raw", "gray8", "--size", "16x9", "--out", "-"])?
+    check(pcm_res.stdout.len() == 4 * 16 * 9, "pcm.mov raw len ${pcm_res.stdout.len()}")?
+}
+
+priv fn test_raw_clean_pipe_shutdown(ctx: Ctx)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail, std.sys.IoError } {
+    if std.os.target() is .Windows { return }
+    // 640x360 rgb24 = 691,200 bytes/frame, well above the 64 KiB POSIX pipe buffer,
+    // so closing the reader after 100 bytes forces EPIPE immediately.
+    let big = join_path(ctx.dir, "pipe-big.mp4")
+    let _ = ffmpeg([
+        "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30",
+        "-frames:v", "60", "-c:v", "libx264", "-preset", "ultrafast", "-g", "15", big.clone(),
+    ])?
+    let first = run_frames_raw(ctx, big, [
+        "--raw", "rgb24", "--from", "f0", "--to", "f1", "--out", "-",
+    ])?
+
+    // 1. Reader takes 100 bytes and closes; metadata goes to stderr.
+    let head_file = join_path(ctx.dir, "pipe-head.bin")
+    let err_file = join_path(ctx.dir, "pipe-err.json")
+    let rc_file = join_path(ctx.dir, "pipe-rc.txt")
+    let script1 = r#"set +o pipefail; "$1" "$2" --raw rgb24 --out - 2>"$3" | head -c 100 >"$5"; printf '%s' "${PIPESTATUS[0]}" >"$4""#
+    let _ = run_ok("bash", ["-c", script1, "bash", ctx.binary.clone(), big.clone(),
+        err_file.clone(), rc_file.clone(), head_file.clone()], ctx.dir, .None)?
+    let rc1 = std.text.from_utf8_lossy(std.sys.Fs.read(rc_file)?.view_of())
+    check(rc1 == "0", "expected exit 0 on closed stdout pipe, got '$rc1'")?
+    let got_head = std.sys.Fs.read(head_file)?
+    check(got_head.len() == 100 && got_head.view_of() == first.stdout.view_of()[0..100],
+          "closed-pipe prefix bytes mismatch")?
+    let m1 = parse_json(std.sys.Fs.read(err_file)?.view_of(), "closed-pipe stderr")?
+    check(j_bool(m1, "truncated")?, "expected truncated=true on closed stdout pipe")?
+    let c1 = j_u64(m1, "count")?
+    check(c1 < 10 && frames_list(m1)?.len() == c1, "expected early stop (<10 of 60), got $c1")?
+
+    // 2. Reader closes immediately without reading; metadata goes to --meta, stderr stays empty.
+    let meta_file = join_path(ctx.dir, "pipe-meta.json")
+    let err2 = join_path(ctx.dir, "pipe-err2.txt")
+    let script2 = r#"set +o pipefail; "$1" "$2" --raw rgb24 --out - --meta "$3" 2>"$4" | true; printf '%s' "${PIPESTATUS[0]}" >"$5""#
+    let _ = run_ok("bash", ["-c", script2, "bash", ctx.binary.clone(), big.clone(),
+        meta_file.clone(), err2.clone(), rc_file.clone()], ctx.dir, .None)?
+    let rc2 = std.text.from_utf8_lossy(std.sys.Fs.read(rc_file)?.view_of())
+    check(rc2 == "0", "expected exit 0 on immediately closed pipe, got '$rc2'")?
+    check(std.sys.Fs.read(err2)?.len() == 0, "expected empty stderr with --meta on closed pipe")?
+    let m2 = parse_json(std.sys.Fs.read(meta_file)?.view_of(), "closed-pipe --meta")?
+    check(j_bool(m2, "truncated")? && j_u64(m2, "count")? < 10, "expected early stop in --meta")?
+
+    // 3. Both stdout and stderr are closed pipes; producer still exits 0 cleanly.
+    let script3 = r#"set +o pipefail; "$1" "$2" --raw rgb24 --out - 2>&1 | true; printf '%s' "${PIPESTATUS[0]}" >"$3""#
+    let _ = run_ok("bash", ["-c", script3, "bash", ctx.binary.clone(), big.clone(),
+        rc_file.clone()], ctx.dir, .None)?
+    let rc3 = std.text.from_utf8_lossy(std.sys.Fs.read(rc_file)?.view_of())
+    check(rc3 == "0", "expected exit 0 when stdout and stderr pipes both close, got '$rc3'")?
+}
+
+priv fn test_raw_rejections_leave_files_intact(ctx: Ctx)
+    needs { std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError } {
+    let previous = join_path(ctx.dir, "raw-prev.bin")
+    std.sys.Fs.write(previous, std.bytes.of_str("previous"))?
+    let prev_link_hard = join_path(ctx.dir, "raw-prev-hard.bin")
+    std.sys.Fs.link_os(std.path.OsPath.from_str(previous), std.path.OsPath.from_str(prev_link_hard))?
+    let link: Option<str> = if std.os.target() is .Windows {
+        .None
+    } else {
+        let lp = join_path(ctx.dir, "raw-symlink.bin")
+        std.sys.Fs.symlink(previous, lp)?
+        .Some(lp)
+    }
+    let alias = join_path(ctx.dir, "raw-alias.bin")
+    std.sys.Fs.link_os(std.path.OsPath.from_str(ctx.clip), std.path.OsPath.from_str(alias))?
+    let uncreated = join_path(ctx.dir, "raw-uncreated")
+    let g = GuardFiles { previous, link, alias, uncreated }
+    let vfr = join_path(ctx.dir, "raw-vfr.mp4")
+    let _ = ffmpeg(["-i", ctx.clip.clone(), "-an", "-vf", "select=not(eq(n\\,5))",
+        "-fps_mode", "vfr", "-c:v", "libx264", vfr.clone()])?
+
+    // Normal PNG mode still rejects --out -.
+    check_rejected(ctx, g, ctx.clip, "-", ["--at", "f0"])?
+    // Raw flag/range/size rejections.
+    check_rejected(ctx, g, ctx.clip, g.previous, ["--raw", "rgba"])?
+    check_rejected(ctx, g, ctx.clip, g.previous, ["--raw", "gray8", "--size", "0x10"])?
+    check_rejected(ctx, g, ctx.clip, g.previous, ["--raw", "gray8", "--size", "640x360"])?
+    check_rejected(ctx, g, ctx.clip, g.previous, ["--raw", "gray8", "--from", "f36"])?
+    check_rejected(ctx, g, ctx.clip, g.previous, ["--raw", "gray8", "--to", "f37"])?
+    check_rejected(ctx, g, ctx.clip, g.previous, ["--raw", "gray8", "--from", "f5", "--to", "f5"])?
+    check_rejected(ctx, g, ctx.clip, g.previous, ["--raw", "gray8", "--from", "f6", "--to", "f5"])?
+    check_rejected(ctx, g, ctx.clip, g.previous, ["--raw", "gray8", "--at", "f0"])?
+    check_rejected(ctx, g, ctx.clip, g.previous, ["--raw", "gray8", "--around", "f0"])?
+    check_rejected(ctx, g, ctx.clip, g.previous, ["--at", "f0", "--size", "80x45"])?
+    // Output and --meta safety checks, including uncreated parent on VFR rejection.
+    check_rejected(ctx, g, ctx.clip, "-", ["--raw", "gray8", "--meta", "-"])?
+    check_rejected(ctx, g, ctx.clip, g.previous, ["--raw", "gray8", "--meta", g.previous.clone()])?
+    check_rejected(ctx, g, ctx.clip, g.previous, ["--raw", "gray8", "--meta", prev_link_hard])?
+    check_rejected(ctx, g, ctx.clip, g.previous, ["--raw", "gray8", "--meta", g.alias.clone()])?
+    check_rejected(ctx, g, ctx.clip, g.alias, ["--raw", "gray8"])?
+    check_rejected(ctx, g, ctx.clip, "${g.previous}/", ["--raw", "gray8"])?
+    check_rejected(ctx, g, vfr, "${g.uncreated}/out.raw", ["--raw", "gray8", "--from", "f0", "--to", "f10"])?
+    if g.link is .Some(lp) {
+        check_rejected(ctx, g, ctx.clip, lp, ["--raw", "gray8"])?
+        check_rejected(ctx, g, ctx.clip, g.previous, ["--raw", "gray8", "--meta", lp.clone()])?
+    }
+    // Dot leaves, relative/absolute aliases, symlinked parents and case-variant new targets.
+    check_rejected(ctx, g, ctx.clip, ".", ["--raw", "gray8"])?
+    check_rejected(ctx, g, ctx.clip, "..", ["--raw", "gray8"])?
+    let alias_dir = join_path(ctx.dir, "alias-real")
+    let alias_sub = join_path(alias_dir, "sub")
+    std.sys.Fs.make_dir_all(alias_sub)?
+    let abs_new = join_path(alias_dir, "new.bin")
+    check_rejected(ctx, g, ctx.clip, abs_new, ["--raw", "gray8", "--meta", join_path(alias_sub, "../new.bin")])?
+    check(!std.sys.Fs.exists(abs_new)?, "alias-real/new.bin was created on .. alias")?
+    let rel_res = run_raw(ctx.binary, [
+        ctx.clip.clone(), "--raw", "gray8", "--from", "f0", "--to", "f1",
+        "--out", "new.bin", "--meta", abs_new.clone(),
+    ], alias_dir, .None)?
+    check(rel_res.status is .Code { code } && code > 0, "expected rejection for relative vs abs alias")?
+    check(!std.sys.Fs.exists(abs_new)?, "alias-real/new.bin was created on rel/abs alias")?
+
+    let dir_link: Option<str> = if std.os.target() is .Windows {
+        .None
+    } else {
+        let dl = join_path(ctx.dir, "alias-link")
+        std.sys.Fs.symlink(alias_dir, dl)?
+        check_rejected(ctx, g, ctx.clip, abs_new, ["--raw", "gray8", "--meta", join_path(dl, "new.bin")])?
+        check(!std.sys.Fs.exists(abs_new)?, "alias-real/new.bin was created on symlink-parent alias")?
+        .Some(dl)
+    }
+
+    let probe_lo = join_path(alias_dir, ".ci-probe-a")
+    let probe_hi = join_path(alias_dir, ".ci-probe-A")
+    std.sys.Fs.write(probe_lo, std.bytes.of_str("p"))?
+    let is_ci = std.sys.Fs.exists(probe_hi)?
+    std.sys.Fs.remove(probe_lo)?
+    let case_lo = join_path(alias_dir, "out.bin")
+    let case_hi = join_path(alias_dir, "OUT.bin")
+    if is_ci {
+        check_rejected(ctx, g, ctx.clip, case_lo, ["--raw", "gray8", "--from", "f0", "--to", "f1", "--meta", case_hi.clone()])?
+        check(!std.sys.Fs.exists(case_lo)?, "out.bin was created on case-insensitive alias")?
+        if dir_link is .Some(dl) {
+            check_rejected(ctx, g, ctx.clip, case_lo, ["--raw", "gray8", "--from", "f0", "--to", "f1", "--meta", join_path(dl, "OUT.bin")])?
+            check(!std.sys.Fs.exists(case_lo)?, "out.bin was created on symlink-parent case alias")?
+        }
+    } else {
+        let _ = run_ok(ctx.binary, [
+            ctx.clip.clone(), "--raw", "gray8", "--size", "80x45", "--from", "f0", "--to", "f1",
+            "--out", case_lo.clone(), "--meta", case_hi.clone(),
+        ], alias_dir, .None)?
+        check(std.sys.Fs.read(case_lo)?.len() == 80 * 45, "case-sensitive out.bin pixel length")?
+        let cm = parse_json(std.sys.Fs.read(case_hi)?.view_of(), "OUT.bin")?
+        check(j_u64(cm, "count")? == 1, "case-sensitive OUT.bin count")?
+    }
+}
