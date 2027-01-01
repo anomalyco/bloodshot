@@ -24,6 +24,7 @@ static void back_reset(void) {
   ring=(Backstep){0};
 }
 void bloodshot_video_preview_cache(uint32_t enabled) {
+  cancel_cursor();
   back_reset();
   allow_back=enabled!=0;
 }
