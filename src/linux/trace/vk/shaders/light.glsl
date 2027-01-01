@@ -302,6 +302,11 @@ vec3 pointFlux(Object m, vec3 outgoing, float d2) {
 
 vec3 emittedObject(Object m, vec3 p, vec3 dir) {
     if (studioBackface(m, dir)) return vec3(0.0);
+    if (hasMaps && m.finish.w == 1.0 && m.pbr.y != 0.0) {
+        vec3 q = p - m.offset.xyz;
+        vec2 uv = 0.5 + vec2(dot(m.nx.xyz, q), -dot(m.ny.xyz, q));
+        return m.emit.xyz * textureMap(m.pbr.y, true, uv, 0.0);
+    }
     if (m.finish.w == 3.0 || m.finish.w == 7.0) {
         vec3 q = p - m.offset.xyz;
         return m.emit.xyz * sq(cos(pi * dot(m.nx.xyz, q)) * cos(pi * dot(m.ny.xyz, q)));

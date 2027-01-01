@@ -2,6 +2,9 @@
 // Stateless plume emitter, domain/budget, and light-packing helpers.
 #pragma once
 #import "pathtrace_plume_slots.h"
+#import "media_shared.h"
+#include "../gpu/color_transfer_abi.h"
+#include "../gpu/pathtrace_map_abi.h"
 #include <math.h>
 #include <string.h>
 
@@ -170,6 +173,40 @@ static inline float bs_plume_em_scale(const BsObject *source,unsigned sflags,boo
     return peak>1000.0f ? (peak/1000.0f) : 1.0f;
 }
 
+// The plume treats a panel as one finite source. Cache its colour under the
+// canvas lock by map generation and index, independent of UV address mode.
+static simd_float3 plume_screen_mean(float binding) {
+    static struct { uint64_t gen; simd_float3 rgb; } cache[BS_MAP_MAX_COUNT];
+    uint32_t index=(uint32_t)binding & BS_MAP_BIND_MASK;
+    const uint32_t *record=bs_map_record((float)index);
+    if (!record || (record[0] & (BS_MAP_FLAGS_MASK ^ BS_MAP_HDR16_BIT))) return simd_make_float3(0,0,0);
+    uint64_t gen=bs_maps_gen();
+    if (cache[index-1].gen==gen) return cache[index-1].rgb;
+    size_t w=record[0]&BS_MAP_WIDTH_MASK,h=record[1];
+    simd_double3 sum=simd_make_double3(0,0,0);
+    if (record[0]&BS_MAP_HDR16_BIT) {
+        const _Float16 *p=(const _Float16 *)(record+2);
+        for (size_t i=0;i<w*h;i++,p+=4) sum+=simd_make_double3(p[0],p[1],p[2]);
+    } else {
+        uint8_t *decoded=NULL;
+        const uint8_t *p=(const uint8_t *)(record+2);
+        if (!w) {
+            decoded=bs_image_decode_embedded(p,h,&w,&h);
+            if (!decoded) return simd_make_float3(0,0,0);
+            p=decoded;
+        }
+        float linear[256];
+        for (unsigned i=0;i<256;i++) linear[i]=bs_srgb_to_lin(i/255.f);
+        for (size_t i=0;i<w*h;i++,p+=4)
+            sum+=simd_make_double3(linear[p[0]],linear[p[1]],linear[p[2]]);
+        free(decoded);
+    }
+    cache[index-1].gen=gen;
+    sum/=(double)(w*h);
+    cache[index-1].rgb=simd_make_float3(sum.x,sum.y,sum.z);
+    return cache[index-1].rgb;
+}
+
 // Append fluid-obstacle poses and solid VolumeExcludeBox records to the checkpoint
 // key, collect moving solid OBBs, and rank the top 8 finite lights.
 static void collect_plume_key_and_lights(const BsTrace *frame,const BsObject *objects,
@@ -222,6 +259,7 @@ static void collect_plume_key_and_lights(const BsTrace *frame,const BsObject *ob
             bool point=o->finish.w==BS_DRAW_POINT_LIGHT,cone=point || o->finish.w==BS_DRAW_SPOT;
             bool oneSided=o->finish.w==BS_DRAW_STUDIO_LIGHT && o->cone.x>0;
             simd_float3 emit=o->emit.xyz*o->lamp.x;
+            if (o->finish.w==BS_DRAW_SOFTBOX && o->pbr.y>0.f) emit*=plume_screen_mean(o->pbr.y);
             // Mean of the separable cos^2(pi*u)*cos^2(pi*v) window over [-0.5, 0.5]^2.
             if (o->finish.w==BS_DRAW_DIFFUSER || o->finish.w==BS_DRAW_SILK) emit*=0.25f;
             BsFireLight src={

@@ -10,12 +10,24 @@ Register `Mesh3D.panel()` once in `Geometry3D`. Pass its `MeshId` to the [Scene3
 |---|---|---|
 | Aim a key and vary its width | [area_light](../../../src/scene/photography.blood) | Center, target, nonparallel up, full width, height, **total flux**. Hidden on primary rays. `area_light_onesided` faces the target. |
 | Hard-edged uniform rectangle | `softbox` or `studio_light` | Center, U, V and **linear radiance**. `studio_light` hides the emitter from the camera. `studio_light_onesided` emits from the U × V face (unlike Cycles `AREA`, its unlit back is currently an opaque occluder). |
+| Cinema screen or television | `screen_light` | A two-sided, opaque `softbox` with a `Map3D`. Each sampled point lights the room with the same RGB seen by the camera and in reflections. |
 | Soft-edged rectangular light | **`diffuser`**, **`silk`** or **`aimed_silk`** | Cosine-squared feather, peak radiance at the center. `silk` hides the aperture from the camera; [`aimed_silk`](../../../src/scene/scene3d_lights.blood) aims a flux-calibrated `AimedSilk` at a target (applying the exact `4×` feather factor). `haze_light` also lights the air. |
 | Light a logo or a pool on the floor | `spot` or `project` with `Spot3D` | Aim at a point. Cone half-angles in degrees; `door_x`/`door_y` set barn-door half-widths at 1 unit (feather `min(0.012, 0.1 * door)`); `gobo` projects linear R across the outer cone. `project` leaves no aperture reflection. Chain `.irradiance_at_aim(irr)` to compute `radiance` from target W/m² at `aim`. On MetalRT, both barn-door opening fraction and mean `gobo` transmittance weight NEE and light-tree sampling. |
 | Practical with measured falloff | `point_light` with [PointLight3D](../../../src/geometry/mesh/point3d.blood) | Intensity divided by `softening2 + distance²` (`softening2 > 0`). `softening2` softens falloff only; set `radius > 0.0` (metres, default `0.0`) for soft spherical shadow penumbras (or keep `0.0` for exact point shadows). Set `ignore` to match `Material3D.shadow_group` to skip a fixture housing. `specular_scale` controls direct gloss. |
 | Sun | `directional` | Incoming direction, disk half-angle in degrees and beam-normal irradiance. Set `Trace3D { photons, sun_caustics: true }` on MetalRT for focused sun caustics bounded to the scene's dielectric casters (Linux CPU/WGSL stays finite-`Spot3D` only). |
 | Return or subtract fill | `bounce_card` | Diffuse reflector on indirect paths. A dark card cuts the reflected room. |
 | Shape a reflection separately | `scrim` | Mesh, transform, sRGB transmission map, peak radiance and set. Set 0 is shared; `Material3D.reflection_set` 1–5 adds a private set. |
+
+For a changing picture, register the images once in `Geometry3D` and select `picture` from the sample time in `draw`:
+
+```blood
+let pose = Transform3D { origin: v3(0.0, 1.2, -1.0), x: v3(3.0, 0.0, 0.0), y: v3(0.0, 1.6, 0.0) }
+s.screen_light(panel, pose, picture.clamp(), v3(4.0, 4.0, 4.0))
+```
+
+`pose.x` points right and `pose.y` points up toward the first image row. They may be skewed; their cross product supplies the normal regardless of `pose.z`. The back shows the same picture mirrored. The last argument multiplies linear image RGB (sRGB decoded for RGBA8, linear for HDR); alpha leaves the panel opaque. `Map3D {}` gives uniform radiance. Sampling follows the softbox area distribution, so tiny bright details on a dark screen may need more samples.
+
+`Plume3D` single scattering approximates each screen as one light. It uses the picture’s mean linear RGB to rank the eight strongest finite lights and to illuminate the smoke.
 
 **Watch the units.** `flux_to_radiance(flux, width, height)` divides by `π × area`. Widening a fixed-flux key lowers its radiance. Widening a fixed-radiance key increases output. A feather changes the integral too: `diffuser`, `silk` and `haze_light` multiply peak radiance by `cos²(πu) × cos²(πv)` over `[-0.5, 0.5]²`, giving an exact mean-to-peak factor of **0.25** (multiply `flux_to_radiance(flux, width, height)` by `4` to match a uniform panel's flux per side). For a flux-calibrated aimed silk, call [`Scene3D.aimed_silk(mut s, panel, light)`](../../../src/scene/scene3d_lights.blood) with `AimedSilk { position, target, up, width, height, flux }` (defaults: `up` = `+Y`, `width` = `1.0`, `height` = `1.0`, `flux` = `(1, 1, 1)` total linear working-side power in W): it aims `+u × v` at `target` (falling back to a perpendicular world pole when `up` is parallel to the aim axis) and applies `4 * flux_to_radiance(flux, width, height)` automatically. `kelvin_to_rgb` normalizes color to a peak of 1; scale the result for power.
 

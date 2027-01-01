@@ -211,6 +211,12 @@ V pt_escaped(const World *w,V d,float pdf,const float *bg,PtLightGroups *lg,V lg
 V pt_emitted(const World *w,const Object *o,V p,V outgoing) {
   const Material *m=&o->m;
   if (pt_studio_backface(m,outgoing)) return rgb(0);
+  if (m->finish.w==BS_DRAW_SOFTBOX && m->pbr.y) {
+    // Inverse basis preserves skew. Mesh3D.panel has +Y up, image rows run down.
+    V q=project(o->dual,p-m->origin.xyz);
+    V2 uv={.5f+q.x,.5f-q.y},none={0};
+    return m->emit.xyz*pt_tex(w->maps,m->pbr.y,true,uv,none,none);
+  }
   if (m->finish.w==5) {
     float z=dot(m->z.xyz,outgoing);
     if (z<=m->cone.y) return rgb(0);

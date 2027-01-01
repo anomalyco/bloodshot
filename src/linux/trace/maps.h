@@ -4,6 +4,8 @@
 typedef struct {
   unsigned width,height,levels;
   uint64_t stamp; // monotonic non-zero generation per decoded mip chain
+  V mean;
+  bool has_mean;
   V *pixels[15];
   float *alpha[15]; // NULL when every texel is opaque (1.0); always linear
 } Mips;

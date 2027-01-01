@@ -534,6 +534,21 @@ static inline V sample(const Mips *p,unsigned mode,unsigned level,V2 uv) {
   int v=wrap(y,h,mode/3)*w,b=wrap(y+1,h,mode/3)*w;
   return mix(mix(t[v+u],t[v+a],xy.x-x),mix(t[b+u],t[b+a],xy.x-x),xy.y-y);
 }
+// Reduce once during light setup. The last mip overweights odd edge rows/columns.
+V pt_color_mean(Maps *m,float ref) {
+  Mips *p=&m->images[((unsigned)ref&BS_MAP_BIND_MASK)-1].role[1];
+  if (!p->has_mean) {
+    size_t n=(size_t)p->width*p->height;
+    double r=0,g=0,b=0;
+    for (size_t i=0;i<n;i++) {
+      V c=p->pixels[0][i];
+      r+=c.x; g+=c.y; b+=c.z;
+    }
+    p->mean=v3(r/n,g/n,b/n);
+    p->has_mean=true;
+  }
+  return p->mean;
+}
 V2 pt_tex_size(const Maps *m,float ref,bool color) {
   unsigned id=(unsigned)ref;
   const Mips *p=&m->images[(id&BS_MAP_BIND_MASK)-1].role[color];

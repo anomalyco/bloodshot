@@ -2,6 +2,7 @@
 // shutter. A second, coarser reduction illuminates the smoke itself.
 #include "domain.h"
 
+typedef struct { const Object *object; V emit; } FireLamp;
 typedef struct {
   Fire *f;
   Instant at;
@@ -10,7 +11,7 @@ typedef struct {
   Coal *coarse;
   unsigned active_coarse;
   float soot_step;
-  const Object *key[8];
+  FireLamp key[8];
 } Light;
 static inline float sum3(V p) { return p.x+p.y+p.z; }
 static void cluster(void *ptr,unsigned z) {
@@ -129,8 +130,8 @@ static void illuminate(void *ptr,unsigned z) {
         V p=box.o+(q+.5f)*box.pitch;
         float sky=shadow_up(s,x,y,z,sky_h);
         light=amb*lerp(.22f+.27f*sky,.189f+.741f*sky,f->breakup);
-        for (unsigned j=0;j<8 && s->key[j];j++) {
-          const Object *o=s->key[j];
+        for (unsigned j=0;j<8 && s->key[j].object;j++) {
+          const Object *o=s->key[j].object;
           V d=o->open.o-p;
           float d2=dot(d,d),dist=sqrtf(hi(d2,1.e-9f));
           if (o->m.finish.w==8) {
@@ -146,7 +147,7 @@ static void illuminate(void *ptr,unsigned z) {
                     : (o->m.finish.w==2 && o->m.cone.x>0 ? hi(mu,0) : 1);
           if (beam>0) {
             float vis=f->slope ? vent_transmission(f,q,d) : shadow_len(s,q,d,d2>=1.e-9f ? dist : sqrtf(d2));
-            light+=o->m.emit.xyz*(o->m.lamp.x*o->area*beam/(d2+o->area))*vis*strength;
+            light+=s->key[j].emit*(o->m.lamp.x*o->area*beam/(d2+o->area))*vis*strength;
           }
         }
         V fill=rgb(0);
@@ -181,11 +182,14 @@ const char *fire_lights(Fire *f,Instant at,const World *w) {
   for (unsigned i=0;i<w->light_count;i++) {
     const Object *o=w->objects+w->lights[i];
     if (o->m.finish.w==6 || o->m.lamp.x<=0) continue;
-    float power=o->area*peak(o->m.emit.xyz)*o->m.lamp.x;
+    FireLamp lamp={o,o->m.emit.xyz};
+    if (o->m.finish.w==BS_DRAW_SOFTBOX && o->m.pbr.y>0)
+      lamp.emit*=pt_color_mean(w->maps,o->m.pbr.y);
+    float power=o->area*peak(lamp.emit)*o->m.lamp.x;
     for (int j=0;j<8 && power>0;j++) if (power>ranked[j]) {
-      const Object *other=s.key[j];
-      s.key[j]=o;
-      o=other;
+      FireLamp other=s.key[j];
+      s.key[j]=lamp;
+      lamp=other;
       float weaker=ranked[j];
       ranked[j]=power;
       power=weaker;

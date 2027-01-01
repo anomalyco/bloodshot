@@ -131,6 +131,7 @@ static uint64_t capability(const Exposure *e) {
       continue;
     }
     if ((m->finish.w==BS_DRAW_SPOT || m->finish.w==BS_DRAW_POINT_LIGHT) && m->lamp.y) key|=MapsOn;
+    if (m->finish.w==BS_DRAW_SOFTBOX && m->pbr.y) key|=MapsOn;
     if (m->finish.w>0) continue;
     if (m->finish.y || m->detail.w || m->x.w || m->z.w || (!m->finish.w && m->lamp.x)) key|=DetailOn;
     if (!m->finish.w && m->finish.x) key|=GlossOn|CoatOn;

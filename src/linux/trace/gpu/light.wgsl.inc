@@ -382,6 +382,11 @@ fn pointFlux(m:Object,outgoing:vec3f,d2:f32)->vec3f {
 fn emitted(id:u32,p:vec3f,dir:vec3f)->vec3f {
     let m=objects[id];
     if(studioBackface(m,dir)) {return vec3f(0);}
+    if(hasMaps && m.finish.w==1. && m.pbr.y!=0.) {
+        let q=p-m.offset.xyz;
+        let st=.5+vec2f(dot(m.nx.xyz,q),-dot(m.ny.xyz,q));
+        return m.emit.xyz*textureMap(m.pbr.y,true,UV(st,vec2f(0),vec2f(0)));
+    }
     if(hasStar && m.finish.w==4.) {return continuum(m,unit(p-m.offset.xyz),dir);}
     if(m.finish.w==3. || m.finish.w==7.) {
         let q=p-m.offset.xyz;

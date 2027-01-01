@@ -96,7 +96,8 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
     switch ((int)m->finish.w) {
       case BS_DRAW_FOG: case BS_DRAW_MIST: case BS_DRAW_CONTACT_SHADOWS: continue;
       case BS_DRAW_DIRECTIONAL: key|=SunOn; continue;
-      case BS_DRAW_SOFTBOX: case BS_DRAW_STUDIO_LIGHT: case BS_DRAW_SILK: case BS_DRAW_DIFFUSER: case BS_DRAW_STAR: continue;
+      case BS_DRAW_SOFTBOX: if (m->pbr.y) key|=MapsOn; continue;
+      case BS_DRAW_STUDIO_LIGHT: case BS_DRAW_SILK: case BS_DRAW_DIFFUSER: case BS_DRAW_STAR: continue;
       case BS_DRAW_SPOT: case BS_DRAW_POINT_LIGHT:
         if (m->lamp.y) key|=MapsOn;
         continue;

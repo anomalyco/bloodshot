@@ -70,7 +70,7 @@ void pt_specialize(World *w) {
   w->softboxes=w->light_count && !w->panes && !clear_shadow && !w->mediums && !w->dome && !w->fire && !haze(w->c);
   for (unsigned i=0;i<w->light_count;i++) {
     const Material *m=&w->objects[w->lights[i]].m;
-    if (m->finish.w>2 || pt_lamp_ignore(m)) w->softboxes=false;
+    if (m->finish.w>2 || m->pbr.y || pt_lamp_ignore(m)) w->softboxes=false;
   }
   const Bank *bank=w->bank;
   size_t budget=(32<<20)/sizeof(Facet),n=0;
