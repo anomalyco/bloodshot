@@ -37,7 +37,7 @@ priv const MOVIE_VERIFY_MAX_AUDIO_DRIFT_DEN: i64 = 20
 @derive(Copy, Eq)
 priv enum MovieStreamKind {
     Video
-    Audio
+    Audio { ordinal: u64 }
 }
 
 /// Resource bounds for a streaming `ffprobe -show_packets` invocation.
@@ -89,6 +89,7 @@ priv struct MovieVideoStream {
 
 /// Strict snapshot of a movie's optional single audio stream.
 priv struct MovieAudioStream {
+    priv ordinal: u64
     priv index: i64
     priv codec: str
     priv codec_tag: str
@@ -104,7 +105,13 @@ priv struct MovieAudioStream {
     priv extradata_hash: str
 }
 
-/// Strict snapshot of an MP4/MOV input or staged output.
+priv struct MovieDroppedStream {
+    priv index: i64
+    priv codec_type: str
+    priv codec_tag: str
+}
+
+/// Snapshot of the retained streams and any explicitly omitted input streams.
 priv struct MovieProbe {
     priv path: str
     priv format_name: str
@@ -112,6 +119,7 @@ priv struct MovieProbe {
     priv creation_time: Option<str> = .None
     priv video: MovieVideoStream
     priv audio: Option<MovieAudioStream>
+    priv dropped: Vec<MovieDroppedStream>
 }
 
 priv fn default_movie_packet_limits(max_packets: u64, hint: Option<u64>) -> MoviePacketLimits {
@@ -290,7 +298,7 @@ priv fn parse_movie_video_stream(stream: PJson, field: str, label: str)
     }
 }
 
-priv fn parse_movie_audio_stream(stream: PJson, field: str, label: str)
+priv fn parse_movie_audio_stream(stream: PJson, field: str, label: str, ordinal: u64)
     -> MovieAudioStream fails { ProjError } {
     let index = parse_stream_index(stream, field, "$label audio stream")?
     let codec = (pjson_get_str(stream, "codec_name") ?? "").clone()
@@ -320,6 +328,7 @@ priv fn parse_movie_audio_stream(stream: PJson, field: str, label: str)
     }
     let nb_frames = parse_optional_nb_frames(stream, field, "$label audio stream")?
     MovieAudioStream {
+        ordinal: ordinal,
         index: index,
         codec: codec,
         codec_tag: codec_tag,
@@ -336,9 +345,8 @@ priv fn parse_movie_audio_stream(stream: PJson, field: str, label: str)
     }
 }
 
-/// Parses `ffprobe -of json` output for one MP4/MOV file, requiring exactly one non-attached
-/// video stream, at most one audio stream, and no auxiliary/subtitle/data streams.
-priv fn parse_movie_probe_json(path: str, data: PJson, field: str, label: str)
+/// Only trim inputs can opt into stream omission. Validate codec and timing on kept streams.
+priv fn parse_movie_probe_json(path: str, data: PJson, field: str, label: str, options: MovieStreamOptions)
     -> MovieProbe fails { ProjError } {
     let format = pjson_get(data, "format") ?? PJson.Null
     let format_name = (pjson_get_str(format, "format_name") ?? "").clone()
@@ -352,7 +360,10 @@ priv fn parse_movie_probe_json(path: str, data: PJson, field: str, label: str)
         fail proj_problem("invalid", field, "ffprobe returned no streams for $label")
     }
     let videos: Vec<PJson> = []
-    let audios: Vec<PJson> = []
+    let ordinal = options.audio ?? 0u64
+    let audio_count = 0u64
+    let selected: Option<u64> = .None
+    let dropped: Vec<MovieDroppedStream> = []
     for i in 0..streams.len() {
         let st = streams[i]
         let ctype = pjson_get_str(st, "codec_type") ?? ""
@@ -363,24 +374,39 @@ priv fn parse_movie_probe_json(path: str, data: PJson, field: str, label: str)
                     "$label contains an attached-picture stream; refusing to drop it silently")
             }
             videos.push(pjson_clone(st))
-        } else if ctype == "audio" {
-            audios.push(pjson_clone(st))
-        } else {
+            continue
+        }
+        if ctype == "audio" {
+            audio_count += 1u64
+            if audio_count - 1u64 == ordinal {
+                selected = .Some(i)
+                continue
+            }
+            if !options.audio.is_some() { continue }
+        } else if ctype != "data" || !options.drop_data {
             fail proj_problem("unsupported_streams", field,
                 "$label contains unsupported '$ctype' stream; expected one video and at most one audio stream")
         }
+        dropped.push(MovieDroppedStream {
+            index: parse_stream_index(st, field, label)?, codec_type: ctype.clone(),
+            codec_tag: (pjson_get_str(st, "codec_tag_string") ?? "").clone(),
+        })
     }
     if videos.len() != 1u64 {
         fail proj_problem("unsupported_streams", field,
             "$label must contain exactly one video stream (got ${videos.len()})")
     }
-    if audios.len() > 1u64 {
+    if options.audio.is_some() && !selected.is_some() {
+        fail proj_problem("invalid", "--audio-stream",
+            "--audio-stream $ordinal is out of range ($audio_count audio streams, zero-based)")
+    }
+    if !options.audio.is_some() && audio_count > 1u64 {
         fail proj_problem("unsupported_streams", field,
-            "$label must contain at most one audio stream (got ${audios.len()})")
+            "$label must contain at most one audio stream (got $audio_count)")
     }
     let video = parse_movie_video_stream(videos[0], field, label)?
-    let audio: Option<MovieAudioStream> = if audios.len() == 1u64 {
-        .Some(parse_movie_audio_stream(audios[0], field, label)?)
+    let audio: Option<MovieAudioStream> = if selected is .Some(pos) {
+        .Some(parse_movie_audio_stream(streams[pos], field, label, ordinal)?)
     } else {
         .None
     }
@@ -391,8 +417,36 @@ priv fn parse_movie_probe_json(path: str, data: PJson, field: str, label: str)
     }
     MovieProbe {
         path: path.clone(), format_name: format_name, format_start: format_start,
-        creation_time: creation_time, video: video, audio: audio,
+        creation_time: creation_time, video: video, audio: audio, dropped: move dropped,
     }
+}
+
+priv fn movie_stream_summary(options: MovieStreamOptions, probe: MovieProbe) -> str {
+    let line: str = ""
+    if options.audio is .Some(n) { line.push(" [kept audio $n]") }
+    for i in 0..probe.dropped.len() {
+        let stream = probe.dropped[i]
+        line.push(" [dropped ${stream.codec_type} stream #${stream.index}]")
+    }
+    line
+}
+
+priv fn push_movie_stream_receipt(mut entries: Vec<PJsonEntry>, probe: MovieProbe) {
+    let ordinal: Option<u64> = match probe.audio {
+        .Some(aud) => .Some(aud.ordinal),
+        .None => .None,
+    }
+    push_opt_u64_json(mut entries, "audio_stream", ordinal)
+    let dropped: Vec<PJson> = []
+    for i in 0..probe.dropped.len() {
+        let stream = probe.dropped[i]
+        let fields: Vec<PJsonEntry> = []
+        pjson_obj_push(mut fields, "index", PJson.Int(stream.index))
+        pjson_obj_push(mut fields, "codec_type", PJson.Str(stream.codec_type.clone()))
+        pjson_obj_push(mut fields, "codec_tag_string", PJson.Str(stream.codec_tag.clone()))
+        dropped.push(PJson.Obj(fields))
+    }
+    pjson_obj_push(mut entries, "dropped_streams", PJson.Arr(dropped))
 }
 
 priv fn movie_io_is_efbig(kind: std.sys.IoKind) -> bool {
@@ -402,6 +456,11 @@ priv fn movie_io_is_efbig(kind: std.sys.IoKind) -> bool {
 /// Probes an MP4/MOV file's streams, container timing, rotation, and extradata SHA-256 hashes
 /// with a strict `MOVIE_META_MAX_BYTES` capture limit.
 priv fn probe_movie_file(path: str, field: str, label: str) -> MovieProbe
+    needs { std.sys.Process } fails { ProjError } {
+    probe_movie_streams(path, field, label, MovieStreamOptions {})?
+}
+
+priv fn probe_movie_streams(path: str, field: str, label: str, options: MovieStreamOptions) -> MovieProbe
     needs { std.sys.Process } fails { ProjError } {
     let suffix = proj_ascii_lower(proj_sv_suffix(path))
     if !movie_ext_is_supported(suffix) {
@@ -441,7 +500,7 @@ priv fn probe_movie_file(path: str, field: str, label: str) -> MovieProbe
     let data = try { proj_parse_json(stdout_s)? } catch {
         ProjError { .. } => fail proj_problem("invalid", field, "ffprobe returned invalid JSON for $label")
     }
-    parse_movie_probe_json(path, data, field, label)?
+    parse_movie_probe_json(path, data, field, label, options)?
 }
 
 /// Checks a stream's declared `nb_frames` against `max_packets` before spawning `-show_packets`.
@@ -573,12 +632,12 @@ priv fn parse_movie_packets_csv_limited(
     out
 }
 
-/// Streams packet headers (without decoding) for the primary video or audio stream, enforcing
+/// Streams packet headers (without decoding) for the video or selected audio stream, enforcing
 /// `limits` incrementally and aborting `ffprobe` on the first violation or error line.
 priv fn probe_movie_packets_limited(
     path: str, kind: MovieStreamKind, limits: MoviePacketLimits, field: str, label: str,
 ) -> Vec<MoviePacket> needs { std.sys.Process } fails { ProjError } {
-    let stream_spec = match kind { .Video => "V:0", .Audio => "a:0" }
+    let stream_spec = match kind { .Video => "V:0", .Audio { ordinal } => "a:$ordinal" }
     let cmd = std.sys.command("ffprobe")
     cmd.args = [
         "-v", "error", "-protocol_whitelist", "file",
@@ -641,7 +700,7 @@ priv fn probe_movie_packets_limited(
     out
 }
 
-/// Reads all packet headers (without decoding) for the primary video or audio stream using
+/// Reads all packet headers (without decoding) for the video or selected audio stream using
 /// default `MOVIE_MAX_PACKETS` and 128 MiB streaming bounds.
 priv fn probe_movie_packets(
     path: str, kind: MovieStreamKind, hint: Option<u64>, field: str, label: str,

@@ -357,13 +357,21 @@ preserves container metadata tags (including `creation_time`, `location`, and
 keep the output container's brands. (`join` reads through FFmpeg's `concat`
 demuxer, which does not propagate per-input container format tags.)
 
-- **Supported inputs:** `.mp4` and `.mov` files with `format.start_time` of `0`,
+- **Supported inputs by default:** `.mp4` and `.mov` files with `format.start_time` of `0`,
   one non-attached-picture video stream (`h264`, `hevc`, or `prores`, `start_pts`
   `0`, `1/N` `time_base`), at most one audio stream (`aac`, `alac`, or
   uncompressed `pcm_*`, `start_pts` `0`), and no subtitle, data, or
   attached-picture streams (so nothing is dropped silently). ProRes and PCM
   audio require a `.mov` output path. Mirror, scale, shear, and translation
   display matrices are refused.
+- **Stream selection (`trim` only):** `--audio-stream N` keeps the zero-based
+  audio stream `N` and drops the other audio streams. `--drop-data` omits all
+  data tracks, including MOV timecode (`tmcd`). The flags work independently:
+  `movie trim take.mov --audio-stream 1 --drop-data --out mic.mov` keeps the
+  second audio stream. Missing ordinals, subtitles and attached pictures are
+  refused. The receipt lists each dropped stream by type and absolute input
+  index. JSON includes `audio_stream` (ordinal or `null`) and `dropped_streams`
+  (`index`, `codec_type`, `codec_tag_string` for each omission).
 - **`trim`:** `--from` (default `0`) and `--to` (exclusive, default EOF; must be
   `> --from` and `<=` video duration) accept `0`, `60s`, `1.5s`, `1500ms`,
   `MM:SS[.frac]`, or `HH:MM:SS[.frac]`. When `--from` is not on a video
