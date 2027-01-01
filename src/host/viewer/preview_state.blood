@@ -1,0 +1,140 @@
+/// Latest film scrubber position for an external audio player. The monotonic
+/// clock controls publication only; the snapshot uses the film's frame clock.
+namespace bloodshot
+
+@derive(Copy)
+priv struct PreviewPosition {
+    priv playing: bool = false
+    priv frame: u64 = 0
+    priv time_ns: u64 = 0
+}
+
+@derive(Copy)
+priv struct PreviewReport {
+    priv last_ns: Option<u64> = .None
+    priv position: PreviewPosition = PreviewPosition {}
+}
+
+/// A poll may advance through a complete loop and land back on the same frame.
+priv fn advance_preview(mut frame: u64, total: u64, mut accum_ns: u64, step_ns: u64) -> bool {
+    let looped = false
+    while accum_ns >= step_ns {
+        accum_ns -= step_ns
+        frame = if frame + 1 < total { frame + 1 } else { 0 }
+        if frame == 0 && total > 1 { looped = true }
+    }
+    looped
+}
+
+priv fn preview_report_due(last: Option<u64>, now: u64, playing: bool) -> bool {
+    let .Some(sent) = last else { return true }
+    playing && now >= sent && now - sent >= 100_000_000u64
+}
+
+priv fn report_preview(
+    path: str, mut report: PreviewReport, input_frame: u64, looped: bool, now: u64, position: PreviewPosition,
+) needs { std.sys.Fs } fails { Error } {
+    // Compare input before clock advancement to distinguish seeks from ordinary ticks.
+    let changed = looped || input_frame != report.position.frame || position.playing != report.position.playing
+    // Even a throttled tick or failed refresh determines where audio should stop.
+    report.position = position
+    if changed || preview_report_due(report.last_ns, now, position.playing) {
+        write_preview_state(path, position)?
+        report.last_ns = .Some(now)
+    }
+}
+
+priv fn preview_failure(path: Option<str>, report: PreviewReport, move original: Error) -> Error needs { std.sys.Fs } {
+    if path is .Some(out) && report.last_ns.is_some() {
+        try { write_preview_state(out, PreviewPosition { playing: false, ..report.position })? } catch {
+            Error { detail, .. } => return err(original.kind, "${original.detail}; stopping preview failed: $detail")
+        }
+    }
+    original
+}
+
+priv fn write_preview_state(path: str, p: PreviewPosition) needs { std.sys.Fs } fails { Error } {
+    let text = "{\"playing\":${std.json.encode(p.playing)},\"frame\":${p.frame},\"time_ns\":${p.time_ns}}\n"
+    try { std.sys.Fs.write_atomic(path, text)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot write --preview-state '$path'")
+    }
+}
+
+test "bloodshot.preview: initial snapshot and bounded playback updates" {
+    assert preview_report_due(.None, 0, false)
+    assert preview_report_due(.None, 0, true)
+    assert !preview_report_due(.Some(10), 100_000_009, true)
+    assert preview_report_due(.Some(10), 100_000_010, true)
+    assert !preview_report_due(.Some(10), 500_000_000, false)
+}
+
+test "bloodshot.preview: replace one JSON snapshot and surface failed writes" {
+    provide { std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("target")?
+        let path = "target/preview_state_test.json"
+        write_preview_state(path, PreviewPosition { playing: true, frame: 90, time_ns: 1_500_000_000 })?
+        assert std.sys.Fs.read_text(path)? == "{\"playing\":true,\"frame\":90,\"time_ns\":1500000000}\n"
+        write_preview_state(path, PreviewPosition {})?
+        assert std.sys.Fs.read_text(path)? == "{\"playing\":false,\"frame\":0,\"time_ns\":0}\n"
+        let bad = "$path/state.json"
+        let message = try { write_preview_state(bad, PreviewPosition {})?; "" } catch {
+            Error { kind, detail } => { assert kind == ErrorKind.Io; detail }
+        }
+        assert message.contains("--preview-state") && message.contains(bad)
+        std.sys.Fs.remove(path)?
+    }
+}
+
+test "bloodshot.preview: play, pause, seek and full loop bypass the periodic limit" {
+    provide { std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("target")?
+        let path = "target/preview_transport_test.json"
+        let report = PreviewReport {}
+        let playing = PreviewPosition { playing: true }
+        report_preview(path, mut report, 0, false, 0, playing)?
+        report_preview(path, mut report, 0, false, 1, PreviewPosition {})?
+        assert report.last_ns is .Some(1)
+        let seek = PreviewPosition { frame: 2, time_ns: 20 }
+        report_preview(path, mut report, 2, false, 2, seek)?
+        assert report.last_ns is .Some(2)
+        let resumed = PreviewPosition { playing: true, ..seek }
+        report_preview(path, mut report, 2, false, 3, resumed)?
+        assert report.last_ns is .Some(3)
+        let frame = 2u64
+        let accum = 31u64
+        let looped = advance_preview(mut frame, 3, mut accum, 10)
+        assert looped && frame == 2 && accum == 1
+        report_preview(path, mut report, 2, looped, 34, resumed)?
+        assert report.last_ns is .Some(34)
+        report_preview(path, mut report, 0, false, 35, playing)?
+        assert report.last_ns is .Some(35)
+        std.sys.Fs.remove(path)?
+    }
+}
+
+test "bloodshot.preview: failure stops at the latest tick and preserves both diagnostics" {
+    provide { std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("target")?
+        let path = "target/preview_failure_test.json"
+        let report = PreviewReport {}
+        std.sys.Fs.write_atomic(path, "untouched")?
+        let early = preview_failure(.Some(path.clone()), report, err(ErrorKind.Host, "open failed"))
+        assert early.detail == "open failed" && std.sys.Fs.read_text(path)? == "untouched"
+        report_preview(path, mut report, 0, false, 0, PreviewPosition { playing: true })?
+        let tick = PreviewPosition { playing: true, frame: 1, time_ns: 20_000_000 }
+        report_preview(path, mut report, 0, false, tick.time_ns, tick)?
+        assert report.last_ns is .Some(0)
+        let failure = preview_failure(.Some(path.clone()), report, err(ErrorKind.Host, "draw failed"))
+        assert failure.kind == ErrorKind.Host && failure.detail == "draw failed"
+        assert std.sys.Fs.read_text(path)? == "{\"playing\":false,\"frame\":1,\"time_ns\":20000000}\n"
+        let bad = "$path/state.json"
+        let refresh = try { report_preview(bad, mut report, 1, false, 150_000_000, tick)?; "" } catch {
+            Error { detail, .. } => detail
+        }
+        assert refresh.contains(bad)
+        let both = preview_failure(.Some(bad.clone()), report, err(ErrorKind.Host, "draw failed"))
+        assert both.kind == ErrorKind.Host && both.detail.starts_with("draw failed;")
+        assert both.detail.contains("stopping preview failed") && both.detail.contains(bad)
+        std.sys.Fs.remove(path)?
+    }
+}

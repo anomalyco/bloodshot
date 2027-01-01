@@ -39,3 +39,32 @@ On macOS, the compiled film also accepts these commands:
 ```
 
 `copper_relay` synthesises its own audio to a temporary WAV file on audio-using runs (guarded by `FilmCli.uses_audio()`, so silent commands such as `--still`, `--stills`, `--crop`, `--dump-layout` and `--lint --no-audio` skip it; pass `--audio-out target/copper_relay.wav` to save a copy) and needs no external assets.
+
+## Follow the preview with external audio
+
+On macOS, give the film scrubber a dedicated file in an existing writable directory:
+
+```sh
+./target/copper_relay --preview --preview-state target/play.json
+```
+
+The window stays silent. An external player can reopen the file on each poll to
+read the latest JSON object. Each update atomically replaces the file:
+
+```json
+{"playing":true,"frame":90,"time_ns":1500000000}
+```
+
+Seek to `time_ns` (nanoseconds from film start at the zero-based `frame` and
+effective FPS), then play or pause according to `playing`. Expect an initial
+snapshot, updates on play, pause, seek and loop, and a refresh about every
+100 ms while playing. Slow frames can delay updates; inputs within one window
+poll share a snapshot. A paused, idle window does no writes. Normal close
+leaves `playing:false`. After publishing, a preview that encounters an error
+also tries to write `playing:false` at the latest frame. Stop audio on process
+exit too, since a crash or failed write can leave an older snapshot.
+
+Use a local path because writes are synchronous. For a filename beginning with
+`-`, pass `./-name` so it cannot be mistaken for an option. A failed write ends preview
+with a diagnostic. `--preview-state` requires explicit `--preview` and no other
+output mode. Omit it to disable file updates.
