@@ -30,6 +30,8 @@ typedef struct {
 } Picture;
 typedef struct {
   Picture pictures[ChildMax];
+  uint64_t host;
+  bool high;
   WGPUDevice device;
   WGPUComputePipeline pipeline, warp;
   WGPUBuffer sum, output, params, canvas, plate, filtered, staging;
@@ -100,7 +102,8 @@ static void reset(void) {
   gpu = (Resources){0};
 }
 static bool prepare(WGPUDevice d, uint32_t w, uint32_t h) {
-  if (gpu.device == d && gpu.w == w && gpu.h == h) {
+  if (gpu.device == d && gpu.host == frame.host && gpu.high == frame.high &&
+      gpu.w == w && gpu.h == h) {
     if (frame.film.active && wgpuBufferGetSize(gpu.plate) < 16ull * w * h) {
       WGPUBuffer larger = buffer(d, 16ull * w * h,
                                  WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
@@ -134,6 +137,8 @@ static bool prepare(WGPUDevice d, uint32_t w, uint32_t h) {
   }
   wgpuDeviceAddRef(d);
   gpu.device = d;
+  gpu.host = frame.host;
+  gpu.high = frame.high;
   gpu.w = w;
   gpu.h = h;
   return true;
@@ -217,6 +222,8 @@ static _Thread_local UiGpu *high;
 static bool arm(void);
 #include "prefilter.h"
 #include "children.h"
+#include "canvas_lifetime.h"
+
 // UI normally uses the desktop's 1x/2x scale. For 4x stills render the same
 // point-space draw buffers into a separate high density offscreen target.
 
@@ -231,6 +238,7 @@ extern void bs_video_bind_invalidate_slot(bool, uint64_t, uint32_t);
 extern void bs_video_bind_invalidate_high(uint64_t);
 void bloodshot_canvas_4x_close(uint64_t id) {
   if (high && id == generation) {
+    release_target(0, true);
     bs_video_bind_invalidate_high(id);
     ui_gpu_destroy(high);
     high = NULL;
@@ -286,6 +294,7 @@ static bool arm(void) {
 }
 uint64_t bloodshot_canvas_begin(uint64_t av, uint32_t blur, float weight,
                                    uint32_t flags) {
+  cancel_draw();
   clear_jobs();
   if (frame.pending) {
     wgpuTextureRelease(frame.pending);
@@ -295,7 +304,7 @@ uint64_t bloodshot_canvas_begin(uint64_t av, uint32_t blur, float weight,
   frame.count = 0;
   memset(frame.params.layer, 0, sizeof frame.params.layer);
   clear_group();
-  frame.armed = frame.aborted = false;
+  frame.aborted = false;
   memset(frame.links, 0, sizeof frame.links);
   gpu.routes.count = 0;
   if (av)
@@ -493,11 +502,7 @@ uint64_t bloodshot_canvas_finish(void) {
     bloodshot_canvas_ui_done();
   if (frame.drawn && !end_group(true)) return 0;
   if (!frame.drawn) {
-    if (frame.high)
-      ui_gpu_post_next(high, NULL, NULL);
-    else
-      blood_linux_post_next(frame.host, NULL, NULL);
-    frame.armed = false;
+    cancel_draw();
     if (!frame.error[0])
       fail("no headless draw");
     return 0;
