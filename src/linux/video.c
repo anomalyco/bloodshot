@@ -64,6 +64,8 @@ typedef struct Movie {
 } Movie;
 static _Thread_local Movie movies[SLOTS];
 static _Thread_local uint64_t serial;
+static _Thread_local uint64_t preview_frame;
+static inline void cancel_cursor(void);
 
 #include "backstep.h"
 
@@ -552,6 +554,25 @@ static bool convert(Movie *m,uint8_t *pixels) {
 }
 #include "video_cursor.h"
 
+uint32_t bloodshot_video_preroll_enabled(void) {
+  const char *flag = getenv("BLOODSHOT_PREVIEW_PREROLL");
+  return allow_back && flag && !strcmp(flag, "1");
+}
+void bloodshot_video_preroll_frame(uint64_t frame) {
+  preview_frame = frame;
+}
+void bloodshot_video_preroll_cancel(void) {
+  cancel_cursor();
+}
+void bloodshot_video_preroll_hint(uint64_t id, uint64_t ns, uint64_t frame) {
+  Movie *m = &movies[id % SLOTS];
+  if (!allow_back || !id || m->id != id || m->take || frame <= preview_frame) {
+    cancel_cursor();
+    return;
+  }
+  hint_cursor(m, ordinal(m, ns), frame);
+}
+
 // m->last belongs to the forward decoder, not the most recent display.
 // A ring hit must not move its cursor or change its current AVFrame.
 static Picture present(Movie *m,unsigned i) {
@@ -565,6 +586,9 @@ static Picture present(Movie *m,unsigned i) {
   }
   const Picture *p=back_step(m,i);
   if (p) {m->seen=i; return *p;}
+  // Other layers can use the same reader earlier in this frame.
+  if (pending_cursor && cursor_matches(m, i, preview_frame))
+    adopt_cursor(m, i, preview_frame);
   if (!decode(m,i,NULL)) return (Picture){0};
   m->seen=i;
   return (Picture){m->pixels,m->frame_gen,i+1,associated(m)};
