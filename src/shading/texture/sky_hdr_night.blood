@@ -1,0 +1,402 @@
+/// Moonlit night sky, horizon airglow, and deterministic starfield for `sky_hdr.blood`.
+///
+/// Models a phased lunar source (crescent-to-full terminator, Lommel-Seeliger-like
+/// regolith shading, subtle maria albedo variation, faint crescent earthshine,
+/// Rayleigh/Mie atmospheric scattering, and a soft Mie aureole/halo), a van Rhijn
+/// upper-atmosphere horizon airglow band, and a seam-free cube-face starfield
+/// attenuated near the horizon, behind clouds, and behind the lunar disc.
+/// Pure Blood, zero FFI, zero disk I/O.
+namespace bloodshot
+
+priv const SKY_LUNAR_IRRADIANCE: f32 = 0.65
+/// `(R_earth / (R_earth + 90 km))^2` for the van Rhijn upper-atmosphere airglow shell.
+priv const SKY_AIRGLOW_RATIO_SQ: f32 = 0.9723
+
+/// Parameters for the moon in `NightSkyOptions`.
+@derive(Copy)
+pub struct MoonOptions {
+    /// Optional explicit direction toward the moon (normalized; overrides elevation/azimuth).
+    pub dir: Option<V3> = .None
+    /// Lunar elevation above the horizon in degrees (`-90..=90`).
+    pub elevation_deg: f32 = 32.0
+    /// Lunar azimuth in degrees (`0` = `+Z` / `u = 0.5`, `90` = `+X` / `u = 0.25`).
+    pub azimuth_deg: f32 = -25.0
+    /// Lunar disc angular radius in degrees (Earth mean `0.26`; clamped to `0.02..=15.0`).
+    pub angular_radius_deg: f32 = 0.26
+    /// Illuminated fraction in `0..=1` (`0` = new, `0.25` = crescent, `0.5` = quarter, `1` = full).
+    pub phase: f32 = 1.0
+    /// Roll angle of the lit limb around the moon direction in degrees (`0` = right, `90` = up).
+    pub phase_angle_deg: f32 = 0.0
+    /// Lunar radiance and scattering multiplier (`0` disables the moon).
+    pub radiance: f32 = 1.0
+    /// Linear RGB lunar tint (cool silver-blue by default).
+    pub tint: V3 = V3 { x: 0.78, y: 0.86, z: 1.0 }
+    /// Bake the phased lunar disc into the HDR (leave `false` when pairing with a directional light).
+    pub disc: bool = true
+    /// Soft atmospheric Mie aureole/halo strength multiplier (`0` disables the extra aureole).
+    pub halo: f32 = 1.0
+}
+
+/// Parameters for the deterministic faint starfield in `NightSkyOptions`.
+@derive(Copy)
+pub struct StarfieldOptions {
+    /// Linear radiance multiplier (`0` disables stars).
+    pub intensity: f32 = 1.0
+    /// Relative star density in `0..=1`.
+    pub density: f32 = 0.5
+    /// Spectral color-temperature spread from blue-white to warm amber in `0..=1`.
+    pub warmth_spread: f32 = 0.6
+    /// Deterministic starfield seed.
+    pub seed: u32 = 17u32
+}
+
+/// Optional moonlit night-sky parameters attached to `PhysicalSkyOptions.night`.
+///
+/// Leaving `PhysicalSkyOptions.night` as `.None` keeps daytime `bake_physical_sky`
+/// output bit-for-bit unchanged.
+pub struct NightSkyOptions {
+    /// Optional moon source (`.None` for a moonless night sky).
+    pub moon: Option<MoonOptions> = .Some(MoonOptions {})
+    /// Horizon-peaked upper-atmosphere airglow multiplier (`0` disables airglow).
+    pub airglow: f32 = 1.0
+    /// Linear RGB zenith airglow radiance before van Rhijn path-length enhancement.
+    pub airglow_tint: V3 = V3 { x: 0.012, y: 0.024, z: 0.036 }
+    /// Optional deterministic faint starfield (`.None` disables stars).
+    pub stars: Option<StarfieldOptions> = .Some(StarfieldOptions {})
+}
+
+/// Precomputed lunar scattering, halo, and phased-disc state.
+priv struct MoonState {
+    priv dir: V3
+    priv right: V3
+    priv up: V3
+    priv tint: V3
+    priv irradiance: V3
+    priv halo_light: V3
+    priv multi_scatter: V3
+    priv halo_vis: f32
+    priv phase: f32
+    priv sun_lx: f32
+    priv sun_lz: f32
+    priv earthshine: f32
+    priv cos_inner: f32
+    priv cos_outer: f32
+    priv occ_cos_inner: f32
+    priv occ_cos_outer: f32
+    priv inv_sin_r: f32
+    priv disc_gain: f32
+    priv draw_disc: bool
+    priv active: bool
+}
+
+/// Equirectangular texel angular spacing in radians for preview-safe moon/star footprints.
+@derive(Copy)
+priv struct SkyTexel {
+    priv d_theta: f32
+    priv d_phi: f32
+    priv star_rad: f32
+}
+
+/// Precomputed deterministic starfield state.
+@derive(Copy)
+priv struct StarfieldState {
+    priv intensity: f32 = 0.0
+    priv density: f32 = 0.0
+    priv warmth: f32 = 0.0
+    priv texel_rad: f32 = 0.002
+    priv seed: u32 = 17u32
+}
+
+/// Precomputed night-sky state for one `bake_physical_sky` call.
+priv struct NightSkyState {
+    priv active: bool
+    priv has_airglow: bool
+    priv has_stars: bool
+    priv airglow_rgb: V3
+    priv moon: MoonState
+    priv stars: StarfieldState
+}
+
+priv fn inactive_moon_state() -> MoonState {
+    let z = v3(0.0, 0.0, 0.0)
+    MoonState {
+        dir: v3(0.0, 1.0, 0.0), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 0.0, 1.0),
+        tint: z, irradiance: z, halo_light: z, multi_scatter: z,
+        halo_vis: 0.0, phase: 0.0, sun_lx: 0.0, sun_lz: -1.0, earthshine: 0.0,
+        cos_inner: 2.0, cos_outer: 2.0, occ_cos_inner: 2.0, occ_cos_outer: 2.0,
+        inv_sin_r: 1.0, disc_gain: 0.0,
+        draw_disc: false, active: false,
+    }
+}
+
+/// Lambertian-sphere lunar phase law with a gentle opposition surge (`0` at new, `1` at full).
+priv fn lunar_phase_flux(phase: f32) -> f32 {
+    if phase <= 0.0 { return 0.0 }
+    if phase >= 1.0 { return 1.0 }
+    let cos_a = 2.0 * phase - 1.0
+    let sin_a = std.f32.sqrt(std.f32.max(0.0, 1.0 - cos_a * cos_a))
+    let alpha = std.f32.acos(cos_a)
+    let lambert = std.f32.max(0.0, (sin_a + (std.f32.PI - alpha) * cos_a) / std.f32.PI)
+    lambert * (0.78 + 0.22 * phase * phase)
+}
+
+priv fn build_moon_state(m: MoonOptions, atmo: SkyAtmosphere, turb: f32, texel: SkyTexel) -> MoonState {
+    let radiance = clamp_finite(m.radiance, 0.0, 1000.0, 1.0)
+    if radiance <= 0.0 { return inactive_moon_state() }
+    let dir = resolve_sky_direction(m.dir, m.elevation_deg, m.azimuth_deg, 32.0, -25.0)
+    let phase = clamp_finite(m.phase, 0.0, 1.0, 1.0)
+    let tint = v3(
+        clamp_finite(m.tint.x, 0.0, 10.0, 0.78),
+        clamp_finite(m.tint.y, 0.0, 10.0, 0.86),
+        clamp_finite(m.tint.z, 0.0, 10.0, 1.0),
+    )
+    let flux = lunar_phase_flux(phase)
+    let irradiance = tint.mul(SKY_LUNAR_IRRADIANCE * radiance * flux)
+
+    // Orthonormal tangent basis around the moon direction, rolled by `phase_angle_deg`.
+    // Derived from azimuth (matching `dir = (ce*sin(az), se, ce*cos(az))`, so `dir x +Y`
+    // points along `(-cos(az), 0, sin(az))`) so high elevations never flip and +-90 deg stay stable.
+    let az = clamp_finite(m.azimuth_deg, -3600.0, 3600.0, -25.0) * SKY_DEG_TO_RAD
+    let horiz_sq = dir.x * dir.x + dir.z * dir.z
+    let base_right = if m.dir.is_some() && horiz_sq > 1.0e-10 {
+        let inv_h = 1.0 / std.f32.sqrt(horiz_sq)
+        v3(-dir.z * inv_h, 0.0, dir.x * inv_h)
+    } else {
+        v3(-std.f32.cos(az), 0.0, std.f32.sin(az))
+    }
+    let base_up = base_right.cross(dir).unit()
+    let roll = clamp_finite(m.phase_angle_deg, -3600.0, 3600.0, 0.0) * SKY_DEG_TO_RAD
+    let cr = std.f32.cos(roll)
+    let sr = std.f32.sin(roll)
+    let right = base_right.mul(cr).add(base_up.mul(sr))
+    let up = base_up.mul(cr).sub(base_right.mul(sr))
+
+    // Phase vector in local `(right, up, -dir)` disc coordinates.
+    let cos_a = 2.0 * phase - 1.0
+    let sin_a = std.f32.sqrt(std.f32.max(0.0, 1.0 - cos_a * cos_a))
+    let earthshine = 0.008 * (1.0 - phase) * smooth_ramp(0.0, 0.08, phase)
+
+    // Subtle lunar multi-scattering + Mie aureole source radiance.
+    let moon_tr = sample_atmosphere_transmittance(atmo, atmo.obs_r, std.f32.max(dir.y, 0.02))
+    let moon_w = smooth_ramp(-0.14, 0.18, dir.y)
+    let ga = atmo.ground_albedo
+    let bounce = v3(0.08 + 0.16 * ga.x, 0.09 + 0.16 * ga.y, 0.14 + 0.16 * ga.z)
+    let ms_scale = (0.045 + 0.022 * (turb - 1.5)) * moon_w
+    let ms_tint = V3.lerp(v3(0.20, 0.34, 0.76), moon_tr, smooth_ramp(-0.04, 0.25, dir.y))
+    let multi_scatter = mul_rgb(mul_rgb(ms_tint, bounce), irradiance).mul(ms_scale)
+    let halo = clamp_finite(m.halo, 0.0, 20.0, 1.0)
+    let halo_vis = halo * smooth_ramp(-0.04, 0.08, dir.y)
+    let halo_light = mul_rgb(irradiance, moon_tr)
+
+    // Disc angular radius + local lat-long texel half-diagonal floor so sub-texel moons
+    // never vanish between preview texels; scale radiance by exact solid-angle ratio.
+    let half_rad = clamp_finite(m.angular_radius_deg, 0.02, 15.0, 0.26) * SKY_DEG_TO_RAD
+    let cos_elev = std.f32.sqrt(std.f32.max(0.0, 1.0 - dir.y * dir.y))
+    let hx = 0.5 * texel.d_phi * cos_elev
+    let hy = 0.5 * texel.d_theta
+    let half_diag = std.f32.sqrt(hx * hx + hy * hy)
+    let eff_rad = std.f32.min(0.5 * std.f32.PI, std.f32.max(half_rad, half_diag))
+    let feather_rad = std.f32.max(eff_rad * 0.06, half_diag * 0.75)
+    let cos_inner = std.f32.cos(std.f32.max(0.0, eff_rad - feather_rad * 0.5))
+    let cos_outer = std.f32.cos(std.f32.min(std.f32.PI, eff_rad + feather_rad * 0.5))
+    // Keep star occlusion at the true physical angular radius so a widened preview
+    // emission footprint never hides stars outside the real lunar disc.
+    let occ_feather = half_rad * 0.06
+    let occ_cos_inner = std.f32.cos(std.f32.max(0.0, half_rad - occ_feather * 0.5))
+    let occ_cos_outer = std.f32.cos(half_rad + occ_feather * 0.5)
+    let sin_r = std.f32.max(1.0e-5, std.f32.sin(std.f32.min(0.5 * std.f32.PI, eff_rad + feather_rad * 0.25)))
+    let energy_scale = if eff_rad > half_rad {
+        let s_true = std.f32.sin(0.5 * half_rad)
+        let s_eff = std.f32.sin(0.5 * eff_rad)
+        (s_true * s_true) / std.f32.max(1.0e-12, s_eff * s_eff)
+    } else {
+        1.0
+    }
+    let disc_gain = radiance * SKY_LUNAR_IRRADIANCE * 22.0 * energy_scale
+    MoonState {
+        dir, right, up, tint, irradiance, halo_light, multi_scatter,
+        halo_vis, phase, sun_lx: sin_a, sun_lz: cos_a, earthshine,
+        cos_inner, cos_outer, occ_cos_inner, occ_cos_outer, inv_sin_r: 1.0 / sin_r, disc_gain,
+        draw_disc: m.disc, active: true,
+    }
+}
+
+/// Build precomputed night-sky state from `PhysicalSkyOptions.night`.
+priv fn build_night_sky(
+    opt: Option<NightSkyOptions>,
+    atmo: SkyAtmosphere,
+    turbidity: f32,
+    texel: SkyTexel,
+) -> NightSkyState {
+    let .Some(n) = opt else {
+        return NightSkyState {
+            active: false, has_airglow: false, has_stars: false,
+            airglow_rgb: v3(0.0, 0.0, 0.0),
+            moon: inactive_moon_state(),
+            stars: StarfieldState {},
+        }
+    }
+    let turb = clamp_finite(turbidity, 1.5, 10.0, 2.5)
+    let moon = match n.moon {
+        .Some(m) => build_moon_state(m, atmo, turb, texel)
+        .None => inactive_moon_state()
+    }
+    let ag = clamp_finite(n.airglow, 0.0, 100.0, 1.0)
+    let ag_rgb = v3(
+        clamp_finite(n.airglow_tint.x, 0.0, 10.0, 0.012) * ag,
+        clamp_finite(n.airglow_tint.y, 0.0, 10.0, 0.024) * ag,
+        clamp_finite(n.airglow_tint.z, 0.0, 10.0, 0.036) * ag,
+    )
+    let has_airglow = ag_rgb.x > 0.0 || ag_rgb.y > 0.0 || ag_rgb.z > 0.0
+    let stars = match n.stars {
+        .Some(s) => StarfieldState {
+            intensity: clamp_finite(s.intensity, 0.0, 100.0, 1.0),
+            density: clamp_finite(s.density, 0.0, 1.0, 0.5),
+            warmth: clamp_finite(s.warmth_spread, 0.0, 1.0, 0.6),
+            texel_rad: texel.star_rad,
+            seed: s.seed,
+        }
+        .None => StarfieldState {}
+    }
+    let has_stars = stars.intensity > 0.0 && stars.density > 0.0
+    NightSkyState {
+        active: moon.active || has_airglow || has_stars,
+        has_airglow,
+        has_stars,
+        airglow_rgb: ag_rgb,
+        moon,
+        stars,
+    }
+}
+
+/// Evaluate horizon-peaked van Rhijn upper-atmosphere airglow for one elevation row.
+@inline
+priv fn evaluate_airglow(night: NightSkyState, dir_y: f32, view_tr: V3) -> V3 {
+    if !night.has_airglow { return v3(0.0, 0.0, 0.0) }
+    let mu = std.f32.max(0.0, dir_y)
+    let sin2 = std.f32.max(0.0, 1.0 - mu * mu)
+    let denom = std.f32.sqrt(std.f32.max(0.04, 1.0 - SKY_AIRGLOW_RATIO_SQ * sin2))
+    let van_rhijn = std.f32.min(4.5, 1.0 / denom)
+    mul_rgb(night.airglow_rgb, view_tr).mul(van_rhijn)
+}
+
+/// Evaluate lunar Rayleigh/Mie scattering, multi-scatter, and soft Mie aureole for one pixel.
+@inline
+priv fn evaluate_moon_scatter(
+    moon: MoonState,
+    atmo: SkyAtmosphere,
+    march: SkyRowMarch,
+    cos_moon: f32,
+) -> V3 {
+    if !moon.active || moon.phase <= 0.0 { return v3(0.0, 0.0, 0.0) }
+    let scatter = scatter_atmosphere_light(atmo, march, moon.dir.y, cos_moon, moon.irradiance)
+    let multi = mul_rgb(march.sum_ms, moon.multi_scatter)
+    let col = scatter.add(multi)
+    if moon.halo_vis > 0.0 {
+        let aureole = 0.035 * henyey_greenstein(cos_moon, 0.93)
+            + 0.055 * henyey_greenstein(cos_moon, 0.72)
+        let tr_w = march.total_tr.mul(0.55).add(v3(0.45, 0.45, 0.45))
+        return col.add(mul_rgb(moon.halo_light, tr_w).mul(aureole * moon.halo_vis))
+    }
+    col
+}
+
+/// Evaluate the phased, limb-darkened lunar disc, returning `(radiance, star_visibility)`.
+/// The caller multiplies `radiance` by `cloud_tr` so clouds occlude the moon cleanly.
+@inline
+priv fn evaluate_moon_disc(moon: MoonState, dir: V3, cos_moon: f32, view_tr: V3) -> (V3, f32) {
+    if !moon.active || !moon.draw_disc || cos_moon <= moon.cos_outer {
+        return (v3(0.0, 0.0, 0.0), 1.0)
+    }
+    let occ_edge = if cos_moon > moon.occ_cos_outer {
+        smooth_ramp(moon.occ_cos_outer, moon.occ_cos_inner, cos_moon)
+    } else {
+        0.0
+    }
+    if moon.phase <= 0.0 { return (v3(0.0, 0.0, 0.0), 1.0 - occ_edge) }
+    let edge = smooth_ramp(moon.cos_outer, moon.cos_inner, cos_moon)
+    let px = dir.dot(moon.right) * moon.inv_sin_r
+    let py = dir.dot(moon.up) * moon.inv_sin_r
+    let r2 = px * px + py * py
+    let nx = if r2 > 1.0 { px / std.f32.sqrt(r2) } else { px }
+    let ny = if r2 > 1.0 { py / std.f32.sqrt(r2) } else { py }
+    let nz = std.f32.sqrt(std.f32.max(0.0, 1.0 - (nx * nx + ny * ny)))
+    let ndotl = nx * moon.sun_lx + nz * moon.sun_lz
+    // Flat-ish regolith response (Lommel-Seeliger-like) with a soft terminator starting at 0
+    // so unlit limb samples (ndotl <= 0) never emit a false rim near new moon.
+    let term = smooth_ramp(0.0, 0.08, ndotl)
+    let lit = term * (0.55 + 0.45 * std.f32.sqrt(std.f32.max(0.0, ndotl)))
+    let limb = 0.78 + 0.22 * std.f32.sqrt(nz)
+    // Subtle deterministic lunar maria albedo variation across the visible face.
+    let m0 = cloud_value_noise(nx * 1.9 + 3.1, ny * 1.9 - 1.7, 0x91e10da5u32)
+    let m1 = cloud_value_noise(nx * 4.3 - 2.4, ny * 4.3 + 5.2, 0x4f1bbcdcu32)
+    let maria = 0.72 + 0.34 * smooth_ramp(0.28, 0.72, m0 * 0.68 + m1 * 0.32)
+    let shade = lit * maria * limb + moon.earthshine * (0.65 + 0.35 * nz)
+    let rad = mul_rgb(view_tr, moon.tint).mul(edge * shade * moon.disc_gain)
+    (rad, 1.0 - occ_edge)
+}
+
+/// Evaluate one cube-face star layer; stars stay inside `[0.24, 0.76]^2` with radius `0.22`
+/// so neither cell edges nor cube-face seams can clip a star.
+@inline
+priv fn StarfieldState.sample_layer(
+    st: StarfieldState,
+    face_u: f32,
+    face_v: f32,
+    face_seed: u32,
+    cells: f32,
+) -> V3 {
+    let su = face_u * cells
+    let sv = face_v * cells
+    let fu_floor = std.f32.floor(su)
+    let fv_floor = std.f32.floor(sv)
+    let iu = fu_floor.to_i32()
+    let iv = fv_floor.to_i32()
+    let h0 = cloud_hash2(iu, iv, face_seed)
+    if h0 >= st.density * 0.36 { return v3(0.0, 0.0, 0.0) }
+    let jx = 0.24 + 0.52 * cloud_hash2(iu, iv, face_seed ^ 0x27d4eb2du32)
+    let jy = 0.24 + 0.52 * cloud_hash2(iu, iv, face_seed ^ 0x165667b1u32)
+    let du = (su - fu_floor) - jx
+    let dv = (sv - fv_floor) - jy
+    let d2 = du * du + dv * dv
+    let r_max2: f32 = 0.0484
+    if d2 >= r_max2 { return v3(0.0, 0.0, 0.0) }
+    let sigma = clamp_finite(st.texel_rad * cells * 0.62, 0.055, 0.11, 0.07)
+    let window = 1.0 - d2 / r_max2
+    let falloff = std.f32.exp(-d2 / (2.0 * sigma * sigma)) * window
+    let h3 = cloud_hash2(iu, iv, face_seed ^ 0x85ebca6bu32)
+    let m = h3 * h3
+    let bright = (0.08 + 1.65 * m * m) * falloff
+    let h4 = cloud_hash2(iu, iv, face_seed ^ 0xc2b2ae35u32)
+    let spectral = if h4 < 0.5 {
+        V3.lerp(v3(0.72, 0.84, 1.0), v3(1.0, 0.98, 0.95), h4 * 2.0)
+    } else {
+        V3.lerp(v3(1.0, 0.98, 0.95), v3(1.0, 0.78, 0.54), (h4 - 0.5) * 2.0)
+    }
+    let tint = V3.lerp(v3(0.95, 0.97, 1.0), spectral, st.warmth)
+    tint.mul(bright)
+}
+
+/// Evaluate the deterministic, seam-free starfield along unit ray `dir` (`dir.y >= 0`),
+/// attenuated by atmospheric transmittance and a smooth horizon fade.
+@inline
+priv fn evaluate_starfield(st: StarfieldState, dir: V3, view_tr: V3) -> V3 {
+    if dir.y <= 0.02 { return v3(0.0, 0.0, 0.0) }
+    let ax = dir.x.abs()
+    let ay = dir.y
+    let az = dir.z.abs()
+    let (fu, fv, face) = if ay >= ax && ay >= az {
+        (dir.x / ay, dir.z / ay, 0u32)
+    } else if ax >= az {
+        if dir.x >= 0.0 { (-dir.z / ax, dir.y / ax, 1u32) } else { (dir.z / ax, dir.y / ax, 2u32) }
+    } else {
+        if dir.z >= 0.0 { (dir.x / az, dir.y / az, 3u32) } else { (-dir.x / az, dir.y / az, 4u32) }
+    }
+    let base_seed = st.seed ^ face.wrapping_mul(0x9e3779b9u32)
+    let faint = st.sample_layer(fu, fv, base_seed, 68.0).mul(0.55)
+    let bright = st.sample_layer(fu, fv, base_seed ^ 0x5bf03635u32, 31.0).mul(1.15)
+    let sum = faint.add(bright)
+    if sum.x <= 0.0 && sum.y <= 0.0 && sum.z <= 0.0 { return v3(0.0, 0.0, 0.0) }
+    let horizon = smooth_ramp(0.02, 0.22, dir.y)
+    mul_rgb(sum, view_tr).mul(st.intensity * horizon)
+}
