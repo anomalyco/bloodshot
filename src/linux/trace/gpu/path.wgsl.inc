@@ -263,7 +263,8 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
         }
         if(hasLocal && cam.fog0.x>0.) {
             if(hazy) {
-                let fog=analyticFog(select(r.o,r.o-sheerZ*r.d,sheerZ>0.),r.d,sheerZ+hit.t,0.,fogOp);
+                let unfogged=max(0.,sheerZ-fogDist);
+                let fog=analyticFog(select(r.o,r.o-unfogged*r.d,unfogged>0.),r.d,unfogged+hit.t,fogDist,fogOp);
                 if(fog.w>0.) {
                     let add=weight*(fog.w*fog.xyz);
                     sample.light+=add;lgAdd(0u,add);weight*=1.-fog.w;

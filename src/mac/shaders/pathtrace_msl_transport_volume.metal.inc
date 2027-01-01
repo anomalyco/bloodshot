@@ -132,7 +132,7 @@ inline void veil_miss(constant TraceExtra &extra,device const Object *objects,co
                       thread float &fogOp,thread LightGroups *lg) {
     if (!(has_local_light && extra.fog0.x>0.f && extra.fog3.x>0.f)) return;
     if (hazy)
-        veil_env(extra,objects,cam,env,cdf,r,aired,max(0.f,extra.fog3.x-aired),mask==1u,weight,result,eye,eyeRay,0.f,fogOp,true,lg);
+        veil_env(extra,objects,cam,env,cdf,r,max(0.f,aired-fogDist),max(0.f,extra.fog3.x-aired),mask==1u,weight,result,eye,eyeRay,fogDist,fogOp,true,lg);
     else if (!terminal && fogPath && inside<0)
         veil_env(extra,objects,cam,env,cdf,r,0.f,max(0.f,extra.fog3.x-fogDist),false,weight,result,eye,eyeRay,fogDist,fogOp,false,lg);
 }

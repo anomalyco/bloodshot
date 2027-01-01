@@ -294,7 +294,7 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
             !isfinite(air_loop) || air_loop<0 || !isfinite(air_firefly) || air_firefly<0)
           return "invalid Scene3D air settings";
         float env_r=q[BS_FOG_ENV_CAM_R],env_g=q[BS_FOG_ENV_CAM_G],env_b=q[BS_FOG_ENV_CAM_B];
-        if (!isfinite(env_r) || env_r<0 || !isfinite(env_g) || env_g<0 || !isfinite(env_b) || env_b<0)
+        if (!isfinite(env_r) || env_r<-1.f || !isfinite(env_g) || env_g<-1.f || !isfinite(env_b) || env_b<-1.f)
           return "invalid Scene3D environment settings";
         fog=true;
       }
@@ -422,8 +422,8 @@ const char *pt_world(World *w,Scene *s,const float *c) {
       w->fog4=(V4){m->scatter.x,m->scatter.y,m->scatter.z,0.f};
       w->air0=m->fuzz;
       w->air1=(V4){m->surface.x,m->surface.y,0.f,0.f};
-      float er=m->scatter.w,eg=m->surface.z,eb=m->surface.w;
-      w->env_cam=(V4){er,eg,eb,(er!=1.f || eg!=1.f || eb!=1.f) ? 1.f : 0.f};
+      float dr=m->scatter.w,dg=m->surface.z,db=m->surface.w;
+      w->env_cam=(V4){1.f+dr,1.f+dg,1.f+db,(dr!=0.f || dg!=0.f || db!=0.f) ? 1.f : 0.f};
     }
     if (kind==BS_DRAW_INSTANCE && !((uint32_t)m->origin.w&1u)) hidden=true;
     o->mask=field ? 0 : kind==BS_DRAW_BOUNCE_CARD ? scrim_bit(m) : hidden ? Shadow|Indirect : Primary|Shadow|Indirect;

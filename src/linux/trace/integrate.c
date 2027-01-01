@@ -151,7 +151,7 @@ static inline __attribute__((always_inline)) V path(
       continue;
     }
     if (hazy) {
-      pt_fog_veil(w,r,sheer_z,h.t,0.f,mask==Primary,&weight,&sum,&fog_op,eye,lg);
+      pt_fog_veil(w,r,hi(0.f,sheer_z-fog_dist),h.t,fog_dist,mask==Primary,&weight,&sum,&fog_op,eye,lg);
       fog_dist=sheer_z+h.t;
     } else if (!terminal && fog_path && !inside && w->fog0.x>0.f) {
       pt_fog_veil(w,r,0.f,h.t,fog_dist,false,&weight,&sum,&fog_op,NULL,lg);

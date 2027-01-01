@@ -57,7 +57,7 @@
 #endif
         // The haze runs from the lens across open-air volumes, then continues across exterior glass/mirror legs.
         if (hazy) {
-            veil_env(extra,objects,cam,env,cdf,r,aired,hit.distance,mask==1u,weight,result,eye,eyeRay,0.f,fogOp,true,lg);
+            veil_env(extra,objects,cam,env,cdf,r,max(0.f,aired-fogDist),hit.distance,mask==1u,weight,result,eye,eyeRay,fogDist,fogOp,true,lg);
             fogDist=aired+hit.distance;
         } else if (has_local_light && extra.fog0.x>0.f && !terminal && fogPath && inside<0) {
             veil_env(extra,objects,cam,env,cdf,r,0.f,hit.distance,false,weight,result,eye,eyeRay,fogDist,fogOp,false,lg);

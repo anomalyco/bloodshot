@@ -432,8 +432,9 @@ fn fogMiss(r:Ray,hazy:bool,terminal:bool,fogPath:bool,inMed:bool,gone:f32,fogDis
     let skyDist=fogExtAt(0u);
     if(skyDist<=0.) {return vec4f(0);}
     if(hazy) {
+        let unfogged=max(0.,gone-fogDist);
         let ahead=max(0.,skyDist-gone);
-        return analyticFog(select(r.o,r.o-gone*r.d,gone>0.),r.d,gone+ahead,0.,fogOp);
+        return analyticFog(select(r.o,r.o-unfogged*r.d,unfogged>0.),r.d,unfogged+ahead,fogDist,fogOp);
     }
     if(!terminal && fogPath && !inMed) {
         return analyticFog(r.o,r.d,max(0.,skyDist-fogDist),fogDist,fogOp);
