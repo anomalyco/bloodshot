@@ -17,12 +17,19 @@ priv const CLOTH_MESH_MAX_TRIS: u64 = 8_000_000
 priv const CLOTH_MESH_MAX_COLLIDERS: u64 = 4_096
 priv const CLOTH_MESH_MAX_THICKNESS: f32 = 1.0
 priv const CLOTH_MESH_MAX_FRICTION: f32 = 2.0
-/// Minimum relative separation kept on two-sided contacts so a zero-thickness
-/// vertex projected onto a sheet stays strictly on its approach side in f32 on
+/// Floor separation (m) kept on two-sided contacts so a zero-thickness vertex
+/// projected onto a sheet stays strictly on its approach side in f32 on
 /// subsequent steps (never degenerating to `s0 == 0`).
-priv const CLOTH_MESH_MIN_SEP: f64 = 1.0e-5
-/// Relative finite-triangle seam tolerance for swept segment-triangle hits.
-priv const CLOTH_MESH_SEAM_EPS: f64 = 1.0e-7
+priv const CLOTH_MESH_MIN_SEP: f64 = 1.0e-6
+/// IEEE-754 binary32 machine epsilon (`2^-23`) and safety multiple for
+/// normal-tied two-sided separation (`p + n * eff_clr` strictly clears `p` in f32).
+priv const CLOTH_MESH_F32_EPS: f64 = 1.1920929e-7
+priv const CLOTH_MESH_ULP_MULT: f64 = 8.0
+/// Relative finite-triangle seam tolerance for f64 swept segment-triangle hits.
+priv const CLOTH_MESH_SEAM_EPS: f64 = 1.0e-9
+/// Bounded per-point resolve passes so diagonal sweeps across 2- or 3-plane
+/// corners cannot stop behind a second perpendicular sheet (zero allocs).
+priv const CLOTH_MESH_MAX_RESOLVE_ITERS: u32 = 3u32
 
 /// Surface orientation and inside/outside sign policy for a static cloth mesh collider.
 @derive(Copy, Eq)
@@ -261,6 +268,34 @@ priv fn query_swept_mesh_crossing(
     if has_hit { .Some((best_pt, best_n)) } else { .None }
 }
 
+@inline
+priv fn max_abs_space_vec(a: space3d.Vec3, b: space3d.Vec3) -> space3d.Vec3 {
+    space3d.Vec3.new(
+        std.f64.max(std.f64.abs(a.x), std.f64.abs(b.x)),
+        std.f64.max(std.f64.abs(a.y), std.f64.abs(b.y)),
+        std.f64.max(std.f64.abs(a.z), std.f64.abs(b.z)),
+    )
+}
+
+/// Normal-tied f32 precision floor for two-sided contacts. Large tangential
+/// coordinates (e.g. a horizontal sheet at `x = 10000, y = 0`) do not inflate
+/// separation along `n = (0, 1, 0)`.
+@inline
+priv fn two_sided_min_sep_along(n: space3d.Vec3, abs_p: space3d.Vec3) -> f64 {
+    let proj = std.f64.abs(n.x) * abs_p.x
+        + std.f64.abs(n.y) * abs_p.y
+        + std.f64.abs(n.z) * abs_p.z
+    std.f64.max(CLOTH_MESH_MIN_SEP, CLOTH_MESH_ULP_MULT * CLOTH_MESH_F32_EPS * proj)
+}
+
+/// Conservative upper bound on `two_sided_min_sep_along(n, abs_p)` for every
+/// unit normal `n` (`|n_i| <= 1`), shared by proximity search and broadphase.
+@inline
+priv fn two_sided_min_sep_bound(abs_p: space3d.Vec3) -> f64 {
+    let l1 = abs_p.x + abs_p.y + abs_p.z
+    std.f64.max(CLOTH_MESH_MIN_SEP, CLOTH_MESH_ULP_MULT * CLOTH_MESH_F32_EPS * l1)
+}
+
 /// Query swept segment-triangle crossing first, then closest-point signed/
 /// approach-side contact for a point moving `prev -> pos` against a static
 /// `MeshCollider` with required `clearance` (zero allocs when warm).
@@ -271,24 +306,27 @@ priv fn query_static_mesh_contact(
     let clr = std.num.max<f32>(clearance, 0.0).to_f64()
     let p0 = v3_to_space(prev)
     let p1 = v3_to_space(pos)
-    let coord_scale = std.f64.max(
-        1.0,
-        std.f64.max(std.f64.abs(p1.x), std.f64.max(std.f64.abs(p1.y), std.f64.abs(p1.z))),
-    )
-    let eff_clr = if col.side == .TwoSided {
-        std.f64.max(clr, CLOTH_MESH_MIN_SEP * coord_scale)
+    let abs_seg = max_abs_space_vec(p0, p1)
+    let coord_scale = std.f64.max(1.0, std.f64.max(abs_seg.x, std.f64.max(abs_seg.y, abs_seg.z)))
+    let search_clr = if col.side == .TwoSided {
+        std.f64.max(clr, two_sided_min_sep_bound(abs_seg))
     } else {
         clr
     }
     let seam_tol = CLOTH_MESH_SEAM_EPS * coord_scale
     let d = p1.sub(p0)
-    if !segment_hits_contact_aabb(p0, d, col.bvh.boxes[0], eff_clr + seam_tol, 1.0) {
+    if !segment_hits_contact_aabb(p0, d, col.bvh.boxes[0], search_clr + seam_tol, 1.0) {
         return .None
     }
 
     // 1. Earliest finite-triangle crossing along `prev -> pos` catches thin closed
     //    solids and stacked parallel sheets before inspecting the final-pose closest feature.
     if query_swept_mesh_crossing(col, p0, p1, seam_tol) is .Some((hit_pt, push_n)) {
+        let eff_clr = if col.side == .TwoSided {
+            std.f64.max(clr, two_sided_min_sep_along(push_n, max_abs_space_vec(p1, hit_pt)))
+        } else {
+            clr
+        }
         let pen64 = eff_clr - p1.sub(hit_pt).dot(push_n)
         let pen = pen64.to_f32()
         let normal = vector_unit_or(space_to_v3(push_n), v3(0.0, 1.0, 0.0))
@@ -302,8 +340,8 @@ priv fn query_static_mesh_contact(
     let max_d = if col.side == .ClosedSigned && root_d2 == 0.0 {
         MESHCOL_DIST_CAP
     } else {
-        if !(eff_clr > 0.0) || root_d2 > eff_clr * eff_clr { return .None }
-        eff_clr
+        if !(search_clr > 0.0) || root_d2 > search_clr * search_clr { return .None }
+        search_clr
     }
     let .Some(hit) = meshcol_query_point(col, p1, max_d, 0.0, mut qsc) else { return .None }
 
@@ -318,36 +356,37 @@ priv fn query_static_mesh_contact(
 
     let (dir, pen64) = match col.side {
         .ClosedSigned => {
-            if hit.signed_dist < eff_clr {
+            if hit.signed_dist < clr {
                 let n = if hit.normal.dot(hit.normal) > 0.25 { hit.normal } else { pn }
-                (n, eff_clr - hit.signed_dist)
+                (n, clr - hit.signed_dist)
             } else {
                 return .None
             }
         }
         .OneSided => {
-            if !(hit.dist < eff_clr) { return .None }
+            if !(hit.dist < clr) { return .None }
             if hit.inside {
                 // Laterally outside an open rim: repel radially instead of pulling back over the edge.
                 let lat2 = hit.dist * hit.dist - s1 * s1
                 if lat2 > seam_tol * seam_tol {
                     let n = if hit.dist > MESHCOL_NORM_EPS { diff.scaled(1.0 / hit.dist) } else { pn }
-                    (n, eff_clr - hit.dist)
-                } else if s0 >= -eff_clr {
-                    (pn, eff_clr - s1)
+                    (n, clr - hit.dist)
+                } else if s0 >= -clr {
+                    (pn, clr - s1)
                 } else {
                     return .None
                 }
             } else {
                 let n = if hit.normal.dot(hit.normal) > 0.25 { hit.normal } else { pn }
-                (n, eff_clr - hit.dist)
+                (n, clr - hit.dist)
             }
         }
         .TwoSided => {
-            if !(hit.dist < eff_clr) { return .None }
             let n = if hit.dist > MESHCOL_NORM_EPS {
                 diff.scaled(1.0 / hit.dist)
             } else if s0 >= 0.0 { pn } else { pn.scaled(-1.0) }
+            let eff_clr = std.f64.max(clr, two_sided_min_sep_along(n, max_abs_space_vec(p1, hit.point)))
+            if !(hit.dist < eff_clr) { return .None }
             (n, eff_clr - hit.dist)
         }
     }
@@ -469,47 +508,53 @@ priv fn solve_xpbd_mesh_solids(
         let thick = spec.thickness
         if w.mesh_colliders[mi].col.bvh.boxes.is_empty() { continue }
         for i in 0..np {
-            let p = w.particles[i]
-            if !(p.inv_mass > 0.0) { continue }
-            let clr = p.radius + thick
-            let .Some(ct) = query_static_mesh_contact(w.mesh_colliders[mi].col, p.prev, p.pos, clr, mut qsc) else { continue }
-            let n = ct.normal
-            let pos = p.pos.add(n.mul(ct.pen))
-            let vn = p.vel.dot(n)
-            if vn < 0.0 {
-                let jn = -vn
-                let dv = n.mul(jn)
-                let vt = p.vel.sub(n.mul(vn))
-                let vt_len = vt.length()
-                let pf = std.num.max<f32>(p.friction, 0.0)
-                let mu_d = std.f32.sqrt(c_fd * pf)
-                let mu_s = std.num.max<f32>(std.f32.sqrt(c_fs * pf), mu_d)
-                if vt_len > 1.0e-9 && mu_s > 0.0 {
-                    let jn_pos = if w.scratch.v_pre.len() == np {
-                        std.num.min<f32>(jn, std.num.max<f32>(-w.scratch.v_pre[i].dot(n), 0.0))
-                    } else { jn }
-                    if vt_len <= mu_s * jn {
-                        dv = dv.sub(vt)
-                    } else {
-                        dv = dv.sub(vt.mul(std.num.min<f32>(mu_d * jn / vt_len, 1.0)))
-                    }
-                    if jn_pos > 0.0 {
-                        if vt_len <= mu_s * jn_pos {
-                            let dx_rel = pos.sub(p.prev)
-                            let dx_t = dx_rel.sub(n.mul(dx_rel.dot(n)))
-                            pos = if dx_t.length() <= mu_s * jn_pos * h * 1.05 { pos.sub(dx_t) } else { pos.sub(vt.mul(h)) }
+            if !(w.particles[i].inv_mass > 0.0) { continue }
+            let prev = w.particles[i].prev
+            let clr = w.particles[i].radius + thick
+            let pf = std.num.max<f32>(w.particles[i].friction, 0.0)
+            let mu_d = std.f32.sqrt(c_fd * pf)
+            let mu_s = std.num.max<f32>(std.f32.sqrt(c_fs * pf), mu_d)
+            for it in 0..CLOTH_MESH_MAX_RESOLVE_ITERS {
+                let cur_pos = w.particles[i].pos
+                let cur_vel = w.particles[i].vel
+                let .Some(ct) = query_static_mesh_contact(w.mesh_colliders[mi].col, prev, cur_pos, clr, mut qsc) else { break }
+                if it > 0 && ct.pen <= BARY_PEN_EPS { break }
+                let n = ct.normal
+                let pos = cur_pos.add(n.mul(ct.pen))
+                let vn = cur_vel.dot(n)
+                if vn < 0.0 {
+                    let jn = -vn
+                    let dv = n.mul(jn)
+                    let vt = cur_vel.sub(n.mul(vn))
+                    let vt_len = vt.length()
+                    if vt_len > 1.0e-9 && mu_s > 0.0 {
+                        let jn_pos = if w.scratch.v_pre.len() == np {
+                            std.num.min<f32>(jn, std.num.max<f32>(-w.scratch.v_pre[i].dot(n), 0.0))
+                        } else { jn }
+                        if vt_len <= mu_s * jn {
+                            dv = dv.sub(vt)
                         } else {
-                            let dvt_p = vt.mul(std.num.min<f32>(mu_d * jn_pos / vt_len, 1.0))
-                            pos = pos.sub(dvt_p.mul(h))
+                            dv = dv.sub(vt.mul(std.num.min<f32>(mu_d * jn / vt_len, 1.0)))
+                        }
+                        if jn_pos > 0.0 {
+                            if vt_len <= mu_s * jn_pos {
+                                let dx_rel = pos.sub(prev)
+                                let dx_t = dx_rel.sub(n.mul(dx_rel.dot(n)))
+                                pos = if dx_t.length() <= mu_s * jn_pos * h * 1.05 { pos.sub(dx_t) } else { pos.sub(vt.mul(h)) }
+                            } else {
+                                let dvt_p = vt.mul(std.num.min<f32>(mu_d * jn_pos / vt_len, 1.0))
+                                pos = pos.sub(dvt_p.mul(h))
+                            }
                         }
                     }
+                    let v_next = cur_vel.add(dv)
+                    if vector_finite(v_next) { w.particles[i].vel = v_next }
                 }
-                let v_next = p.vel.add(dv)
-                if vector_finite(v_next) { w.particles[i].vel = v_next }
+                if !vector_finite(pos) { break }
+                w.particles[i].pos = pos
+                if track_support { supported[i] = vector_unit_or(supported[i].add(n), n) }
+                hits += 1
             }
-            if vector_finite(pos) { w.particles[i].pos = pos }
-            if track_support { supported[i] = vector_unit_or(supported[i].add(n), n) }
-            hits += 1
         }
 
         // Barycentric centroid and edge-midpoint checks keep cloth faces off sharp ridges/corners.
@@ -523,30 +568,37 @@ priv fn solve_xpbd_mesh_solids(
             let pc = w.particles[ic]
             if !(pa.inv_mass + pb.inv_mass + pc.inv_mass > 0.0) { continue }
             let raw_pad = (std.num.max<f32>(pa.radius, std.num.max<f32>(pb.radius, pc.radius)) + thick).to_f64()
-            let pad = std.f64.max(raw_pad, CLOTH_MESH_MIN_SEP)
-            let min_x = std.num.min<f32>(std.num.min<f32>(pa.pos.x, std.num.min<f32>(pb.pos.x, pc.pos.x)), std.num.min<f32>(pa.prev.x, std.num.min<f32>(pb.prev.x, pc.prev.x))).to_f64() - pad
-            let max_x = std.num.max<f32>(std.num.max<f32>(pa.pos.x, std.num.max<f32>(pb.pos.x, pc.pos.x)), std.num.max<f32>(pa.prev.x, std.num.max<f32>(pb.prev.x, pc.prev.x))).to_f64() + pad
-            if max_x < root.lo.x || min_x > root.hi.x { continue }
-            let min_y = std.num.min<f32>(std.num.min<f32>(pa.pos.y, std.num.min<f32>(pb.pos.y, pc.pos.y)), std.num.min<f32>(pa.prev.y, std.num.min<f32>(pb.prev.y, pc.prev.y))).to_f64() - pad
-            let max_y = std.num.max<f32>(std.num.max<f32>(pa.pos.y, std.num.max<f32>(pb.pos.y, pc.pos.y)), std.num.max<f32>(pa.prev.y, std.num.max<f32>(pb.prev.y, pc.prev.y))).to_f64() + pad
-            if max_y < root.lo.y || min_y > root.hi.y { continue }
-            let min_z = std.num.min<f32>(std.num.min<f32>(pa.pos.z, std.num.min<f32>(pb.pos.z, pc.pos.z)), std.num.min<f32>(pa.prev.z, std.num.min<f32>(pb.prev.z, pc.prev.z))).to_f64() - pad
-            let max_z = std.num.max<f32>(std.num.max<f32>(pa.pos.z, std.num.max<f32>(pb.pos.z, pc.pos.z)), std.num.max<f32>(pa.prev.z, std.num.max<f32>(pb.prev.z, pc.prev.z))).to_f64() + pad
-            if max_z < root.lo.z || min_z > root.hi.z { continue }
+            let rx0 = std.num.min<f32>(std.num.min<f32>(pa.pos.x, std.num.min<f32>(pb.pos.x, pc.pos.x)), std.num.min<f32>(pa.prev.x, std.num.min<f32>(pb.prev.x, pc.prev.x))).to_f64()
+            let rx1 = std.num.max<f32>(std.num.max<f32>(pa.pos.x, std.num.max<f32>(pb.pos.x, pc.pos.x)), std.num.max<f32>(pa.prev.x, std.num.max<f32>(pb.prev.x, pc.prev.x))).to_f64()
+            let ry0 = std.num.min<f32>(std.num.min<f32>(pa.pos.y, std.num.min<f32>(pb.pos.y, pc.pos.y)), std.num.min<f32>(pa.prev.y, std.num.min<f32>(pb.prev.y, pc.prev.y))).to_f64()
+            let ry1 = std.num.max<f32>(std.num.max<f32>(pa.pos.y, std.num.max<f32>(pb.pos.y, pc.pos.y)), std.num.max<f32>(pa.prev.y, std.num.max<f32>(pb.prev.y, pc.prev.y))).to_f64()
+            let rz0 = std.num.min<f32>(std.num.min<f32>(pa.pos.z, std.num.min<f32>(pb.pos.z, pc.pos.z)), std.num.min<f32>(pa.prev.z, std.num.min<f32>(pb.prev.z, pc.prev.z))).to_f64()
+            let rz1 = std.num.max<f32>(std.num.max<f32>(pa.pos.z, std.num.max<f32>(pb.pos.z, pc.pos.z)), std.num.max<f32>(pa.prev.z, std.num.max<f32>(pb.prev.z, pc.prev.z))).to_f64()
+            // Match query_static_mesh_contact's conservative L1 separation bound and seam_tol.
+            let abs_tri = space3d.Vec3.new(
+                std.f64.max(std.f64.abs(rx0), std.f64.abs(rx1)),
+                std.f64.max(std.f64.abs(ry0), std.f64.abs(ry1)),
+                std.f64.max(std.f64.abs(rz0), std.f64.abs(rz1)),
+            )
+            let sep_pad = if spec.side == .TwoSided { two_sided_min_sep_bound(abs_tri) } else { 0.0 }
+            let seam_pad = CLOTH_MESH_SEAM_EPS * std.f64.max(1.0, std.f64.max(abs_tri.x, std.f64.max(abs_tri.y, abs_tri.z)))
+            let pad = std.f64.max(raw_pad, sep_pad) + seam_pad
+            if rx1 + pad < root.lo.x || rx0 - pad > root.hi.x { continue }
+            if ry1 + pad < root.lo.y || ry0 - pad > root.hi.y { continue }
+            if rz1 + pad < root.lo.z || rz0 - pad > root.hi.z { continue }
 
             let samples = [(third, third, third), (0.5f32, 0.5f32, 0.0f32), (0.0f32, 0.5f32, 0.5f32), (0.5f32, 0.0f32, 0.5f32)]
             for si in 0..4u64 {
                 let (ba, bb, bc) = samples[si]
-                let qa = w.particles[ia]; let qb = w.particles[ib]; let qc = w.particles[ic]
-                let q_cur = qa.pos.mul(ba).add(qb.pos.mul(bb)).add(qc.pos.mul(bc))
-                let q_prev = qa.prev.mul(ba).add(qb.prev.mul(bb)).add(qc.prev.mul(bc))
-                let clr = ba * qa.radius + bb * qb.radius + bc * qc.radius + thick
-                if query_static_mesh_contact(w.mesh_colliders[mi].col, q_prev, q_cur, clr, mut qsc) is .Some(ct) {
-                    if ct.pen > BARY_PEN_EPS {
-                        if project_bary_mesh_contact(mut w, BaryPoint { ia, ib, ic, ba, bb, bc }, ct, spec, h) {
-                            hits += 1
-                        }
-                    }
+                for _ in 0..CLOTH_MESH_MAX_RESOLVE_ITERS {
+                    let qa = w.particles[ia]; let qb = w.particles[ib]; let qc = w.particles[ic]
+                    let q_cur = qa.pos.mul(ba).add(qb.pos.mul(bb)).add(qc.pos.mul(bc))
+                    let q_prev = qa.prev.mul(ba).add(qb.prev.mul(bb)).add(qc.prev.mul(bc))
+                    let clr = ba * qa.radius + bb * qb.radius + bc * qc.radius + thick
+                    let .Some(ct) = query_static_mesh_contact(w.mesh_colliders[mi].col, q_prev, q_cur, clr, mut qsc) else { break }
+                    if !(ct.pen > BARY_PEN_EPS) { break }
+                    if !project_bary_mesh_contact(mut w, BaryPoint { ia, ib, ic, ba, bb, bc }, ct, spec, h) { break }
+                    hits += 1
                 }
             }
         }
