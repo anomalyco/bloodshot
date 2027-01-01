@@ -1,0 +1,378 @@
+/// Slab and volumetric shading, light-direction optical-depth marching, and
+/// world-space cloud shadow-caster projection (`bake_cloud_shadow`) for
+/// `sky_hdr_clouds.blood`.
+///
+/// Supports the fast 3-tap default slab evaluator (keeping existing daytime
+/// bakes bit-for-bit identical) and an optional front-to-back volumetric slab
+/// raymarcher (`march_steps: .Some(n)`) with dual-lobe Beer-Lambert, dual-lobe
+/// Henyey-Greenstein, and powder-sugar silver lining for sunlight and moonlight.
+/// Pure Blood, zero FFI, zero disk I/O.
+namespace bloodshot
+
+/// World-space horizontal receiver patch for `bake_cloud_shadow`.
+@derive(Copy)
+pub struct CloudShadowOptions {
+    /// Direction from the ground toward the sun or moon (normalized internally).
+    pub light_dir: V3 = V3 { x: 0.0, y: 0.70710678, z: 0.70710678 }
+    /// Patch center X coordinate in metres.
+    pub center_x_m: f32 = 0.0
+    /// Patch center Z coordinate in metres.
+    pub center_z_m: f32 = 0.0
+    /// Receiver plane elevation relative to the sky observer in metres.
+    pub ground_y_m: f32 = 0.0
+    /// Patch width along `+X` in metres.
+    pub span_x_m: f32 = 4000.0
+    /// Patch depth along `+Z` in metres.
+    pub span_z_m: f32 = 4000.0
+    /// Number of optical-depth samples through the cumulus slab (`1..=16`).
+    pub steps: u32 = 6u32
+}
+
+/// Directional and ambient irradiance driving cloud shading for one sky bake.
+priv struct CloudLighting {
+    priv sun_dir: V3
+    priv sun_light: V3
+    priv moon_dir: V3
+    priv moon_light: V3
+    priv zenith_col: V3
+    priv ground_col: V3
+    priv has_sun: bool
+    priv has_moon: bool
+}
+
+/// Single-sample coordinates inside the cumulus slab.
+@derive(Copy)
+priv struct SlabPoint {
+    priv wx: f32
+    priv wz: f32
+    priv h_frac: f32
+    priv density: f32
+}
+
+/// 4-step light-direction optical-depth march for the default 3-tap slab evaluator.
+@inline
+priv fn CloudField.march_light_slab(cf: CloudField, pt: SlabPoint, light_dir: V3, light_col: V3, cos_l: f32) -> V3 {
+    let shadow_oct = if cf.octaves > 2u32 { 2u32 } else { cf.octaves }
+    let step_m = cf.thickness_m * 0.34
+    let ly = std.f32.max(light_dir.y, 0.06)
+    let tau: f32 = 0.0
+    for k in 1u64..=4u64 {
+        let dist = k.to_f32() * step_m
+        let sx = pt.wx + light_dir.x * dist
+        let sz = pt.wz + light_dir.z * dist
+        let sh = pt.h_frac + (ly * dist) / cf.thickness_m
+        if sh >= 1.0 { break }
+        let scov = cloud_coverage_at_point(cf, sx, sz, sh)
+        tau += sample_cumulus_cov(cf, sx, sz, sh, shadow_oct, scov) * 0.95
+    }
+    // Dual-lobe Beer-Lambert (direct + in-cloud multiple scattering) + subtle powder lift.
+    let beer = std.f32.max(std.f32.exp(-tau * 2.1), 0.26 * std.f32.exp(-tau * 0.42))
+    let powder = 1.0 - 0.35 * std.f32.exp(-pt.density * 3.0)
+    let phase = 0.72 * henyey_greenstein(cos_l, 0.68) + 0.28 * henyey_greenstein(cos_l, -0.25)
+    let silver = 0.35 + 3.4 * phase * cf.silver_lining
+    light_col.mul(beer * powder * silver)
+}
+
+/// 4-step light-direction optical-depth march with dual-lobe Beer-Lambert,
+/// dual-lobe Henyey-Greenstein, and Schneider powder-sugar silver lining.
+@inline
+priv fn march_cloud_light_volume(cf: CloudField, pt: SlabPoint, light_dir: V3, light_col: V3, cos_l: f32) -> V3 {
+    let shadow_oct = if cf.octaves > 2u32 { 2u32 } else { cf.octaves }
+    let ly = std.f32.max(light_dir.y, 0.06)
+    let inv_thick = 1.0 / cf.thickness_m
+    let fracs: [f32; 4] = [0.16, 0.38, 0.68, 1.08]
+    let weights: [f32; 4] = [0.55, 0.75, 1.05, 1.35]
+    let tau: f32 = 0.0
+    for k in 0u64..4u64 {
+        let dist = fracs[k] * cf.thickness_m
+        let sh = pt.h_frac + ly * dist * inv_thick
+        if sh >= 1.0 { break }
+        let sx = pt.wx + light_dir.x * dist
+        let sz = pt.wz + light_dir.z * dist
+        let scov = cloud_coverage_at_point(cf, sx, sz, sh)
+        tau += sample_cloud_volume(cf, sx, sz, sh, shadow_oct, scov) * weights[k]
+    }
+    let beer = std.f32.max(std.f32.exp(-tau * 2.2), 0.22 * std.f32.exp(-tau * 0.42))
+    // Keep backlit thin rims bright while adding velvety powder-sugar depth to front-lit creases.
+    let back_w = 0.5 * (1.0 - cos_l)
+    let powder = 1.0 - 0.45 * back_w * std.f32.exp(-tau * 2.0 - pt.density * 1.5)
+    let phase = 0.72 * henyey_greenstein(cos_l, 0.76) + 0.28 * henyey_greenstein(cos_l, -0.28)
+    let rim = cf.silver_lining * 1.8 * henyey_greenstein(cos_l, 0.88) * std.f32.exp(-tau * 1.4)
+    light_col.mul(beer * powder * (0.32 + 3.2 * phase + rim))
+}
+
+/// Intersect an upward ray from elevation `origin_y_m` (above `SKY_EARTH_RADIUS_M`) and
+/// zenith cosine `mu` with the spherical cumulus shell, returning `(t_enter, t_top)`.
+@inline
+priv fn cloud_shell_span(origin_y_m: f32, mu: f32, alt_m: f32, thickness_m: f32) -> (f32, f32) {
+    let r0 = SKY_EARTH_RADIUS_M + origin_y_m
+    let t_enter = if origin_y_m >= alt_m {
+        0.0
+    } else {
+        sphere_exit_dist(r0, mu, SKY_EARTH_RADIUS_M + alt_m)
+    }
+    let t_top = sphere_exit_dist(r0, mu, SKY_EARTH_RADIUS_M + alt_m + thickness_m)
+    (t_enter, t_top)
+}
+
+@inline
+priv fn cloud_horizon_fade(dir_y: f32) -> f32 { smooth_ramp(0.015, 0.14, dir_y) }
+
+/// Default fast 3-tap cumulus slab evaluator (bit-for-bit identical to prior daytime bakes
+/// when `night` is `.None` and new `CloudLayerOptions` fields stay at their defaults).
+priv fn CloudField.shade_slab(
+    cf: CloudField,
+    dir: V3,
+    sky_col: V3,
+    lighting: CloudLighting,
+    local_cov: f32,
+) -> (V3, f32) {
+    let (t_base, t_top) = cloud_shell_span(0.0, dir.y, cf.altitude_m, cf.thickness_m)
+    let slab_len = std.f32.min(t_top - t_base, cf.thickness_m * 6.0)
+    let t_mid = t_base + slab_len * 0.38
+    let mx = dir.x * t_mid
+    let mz = dir.z * t_mid
+    let d_mid = sample_cumulus_cov(cf, mx, mz, 0.38, cf.octaves, local_cov)
+    if d_mid <= 0.002 { return (sky_col, 0.0) }
+    let t_lo = t_base + slab_len * 0.18
+    let t_hi = t_base + slab_len * 0.68
+    let d_lo = sample_cumulus_cov(cf, dir.x * t_lo, dir.z * t_lo, 0.18, cf.octaves, local_cov)
+    let d_hi = sample_cumulus_cov(cf, dir.x * t_hi, dir.z * t_hi, 0.68, cf.octaves, local_cov)
+    let d_sum = d_lo * 0.32 + d_mid * 0.42 + d_hi * 0.26
+    let h_hit = (0.18 * d_lo + 0.38 * d_mid + 0.68 * d_hi) / std.f32.max(1.0e-4, d_lo + d_mid + d_hi)
+    let horizon_fade = cloud_horizon_fade(dir.y)
+    let alpha = (1.0 - std.f32.exp(-d_sum * 4.2)) * horizon_fade
+    if alpha <= 0.001 { return (sky_col, 0.0) }
+    let pt = SlabPoint { wx: mx, wz: mz, h_frac: h_hit, density: d_sum }
+    let direct = if lighting.has_sun {
+        cf.march_light_slab(pt, lighting.sun_dir, lighting.sun_light, dir.dot(lighting.sun_dir))
+    } else {
+        v3(0.0, 0.0, 0.0)
+    }
+    let direct_all = if lighting.has_moon {
+        direct.add(cf.march_light_slab(pt, lighting.moon_dir, lighting.moon_light, dir.dot(lighting.moon_dir)))
+    } else {
+        direct
+    }
+    let zc = lighting.zenith_col
+    let sky_luma = luma709_f32(zc.x, zc.y, zc.z)
+    let cool_sky = V3.lerp(v3(sky_luma, sky_luma, sky_luma), zc, 0.55)
+    let belly = V3.lerp(lighting.ground_col.mul(0.55), cool_sky.mul(0.48), 0.65)
+    let crown = cool_sky.mul(0.95)
+    let ambient = V3.lerp(belly, crown, smooth_ramp(0.12, 0.78, h_hit))
+    let lit = direct_all.add(ambient)
+    let aerial = std.f32.exp(-t_mid / 55000.0)
+    (V3.lerp(sky_col, lit, aerial), alpha)
+}
+
+/// Front-to-back volumetric cumulus slab raymarcher using energy-conserving
+/// Beer-Lambert segment integration and per-sample light-direction shadow marching.
+priv fn CloudField.shade_volumetric(
+    cf: CloudField,
+    dir: V3,
+    sky_col: V3,
+    lighting: CloudLighting,
+    local_cov: f32,
+) -> (V3, f32) {
+    let (t_base, t_top) = cloud_shell_span(0.0, dir.y, cf.altitude_m, cf.thickness_m)
+    let span = std.f32.max(1.0, t_top - t_base)
+    let slab_len = std.f32.min(span, cf.thickness_m * 6.0)
+    let steps = cf.march_steps
+    let inv_steps = 1.0 / steps.to_f32()
+    let dt = slab_len * inv_steps
+    let sigma_scale = 4.2 * (dt / cf.thickness_m)
+    let cos_sun = dir.dot(lighting.sun_dir)
+    let cos_moon = dir.dot(lighting.moon_dir)
+    let zc = lighting.zenith_col
+    let sky_luma = luma709_f32(zc.x, zc.y, zc.z)
+    let cool_sky = V3.lerp(v3(sky_luma, sky_luma, sky_luma), zc, 0.60)
+    let belly = V3.lerp(lighting.ground_col.mul(0.45), cool_sky.mul(0.38), 0.70)
+    let crown = cool_sky.mul(0.95)
+
+    let tr: f32 = 1.0
+    let accum = v3(0.0, 0.0, 0.0)
+    let t_weighted: f32 = 0.0
+    let w_sum: f32 = 0.0
+    for s in 0u32..steps {
+        let frac = (s.to_f32() + 0.5) * inv_steps
+        let t = t_base + frac * slab_len
+        let h_frac = (t - t_base) / span
+        let wx = dir.x * t
+        let wz = dir.z * t
+        let d = sample_cloud_volume(cf, wx, wz, h_frac, cf.octaves, local_cov)
+        if d <= 0.002 { continue }
+        let step_tr = std.f32.exp(-d * sigma_scale)
+        let weight = tr * (1.0 - step_tr)
+        let pt = SlabPoint { wx, wz, h_frac, density: d }
+        let lit = V3.lerp(belly, crown, smooth_ramp(0.10, 0.82, h_frac))
+        if lighting.has_sun {
+            lit = lit.add(march_cloud_light_volume(cf, pt, lighting.sun_dir, lighting.sun_light, cos_sun))
+        }
+        if lighting.has_moon {
+            lit = lit.add(march_cloud_light_volume(cf, pt, lighting.moon_dir, lighting.moon_light, cos_moon))
+        }
+        accum = accum.add(lit.mul(weight))
+        t_weighted += t * weight
+        w_sum += weight
+        tr *= step_tr
+        if tr < 0.01 { break }
+    }
+    if w_sum <= 0.001 { return (sky_col, 0.0) }
+    let horizon_fade = cloud_horizon_fade(dir.y)
+    let alpha = (1.0 - tr) * horizon_fade
+    if alpha <= 0.001 { return (sky_col, 0.0) }
+    let mean_lit = accum.mul(1.0 / w_sum)
+    let mean_t = t_weighted / w_sum
+    let aerial = std.f32.exp(-mean_t / 55000.0)
+    (V3.lerp(sky_col, mean_lit, aerial), alpha)
+}
+
+/// Composite high cirrus and self-shadowed cumulus over `sky_col`, returning `(color, cloud_transmittance)`.
+priv fn shade_cloud_field(
+    cf: CloudField,
+    dir: V3,
+    sky_col: V3,
+    lighting: CloudLighting,
+) -> (V3, f32) {
+    let horizon_fade = cloud_horizon_fade(dir.y)
+    if horizon_fade <= 0.0 { return (sky_col, 1.0) }
+    let col = sky_col
+    let total_tr: f32 = 1.0
+    let z_delta = cloud_zone_delta(cf, dir)
+
+    // 1. High wispy cirrus layer (behind cumulus); clearings also soften cirrus.
+    if cf.cirrus > 0.001 {
+        let c_cov = if z_delta < 0.0 { std.f32.max(0.0, cf.cirrus + z_delta) } else { cf.cirrus }
+        let c_alt = cf.altitude_m * 3.5 + 3200.0
+        let t_c = sphere_exit_dist(SKY_EARTH_RADIUS_M, dir.y, SKY_EARTH_RADIUS_M + c_alt)
+        let c_alpha = sample_cirrus_alpha(cf, dir.x * t_c, dir.z * t_c, c_cov) * horizon_fade
+        if c_alpha > 0.001 {
+            let c_lit = lighting.zenith_col.mul(0.55)
+            if lighting.has_sun {
+                let phase = 0.65 + 2.2 * henyey_greenstein(dir.dot(lighting.sun_dir), 0.65)
+                c_lit = lighting.sun_light.mul(phase * 0.45).add(c_lit)
+            }
+            if lighting.has_moon {
+                let phase = 0.65 + 2.2 * henyey_greenstein(dir.dot(lighting.moon_dir), 0.65)
+                c_lit = c_lit.add(lighting.moon_light.mul(phase * 0.45))
+            }
+            let aerial = std.f32.exp(-t_c / 95000.0)
+            let c_col = V3.lerp(sky_col, c_lit, aerial)
+            col = V3.lerp(col, c_col, c_alpha)
+            total_tr *= 1.0 - c_alpha * 0.65
+        }
+    }
+
+    // 2. Sculpted, self-shadowed cumulus/stratocumulus deck.
+    if cf.max_coverage > 0.001 && cf.density > 0.001 {
+        let local_cov = ui.clamp01(cf.coverage + z_delta)
+        if local_cov > 0.001 {
+            let (c_col, alpha) = if cf.march_steps > 0u32 {
+                cf.shade_volumetric(dir, sky_col, lighting, local_cov)
+            } else {
+                cf.shade_slab(dir, sky_col, lighting, local_cov)
+            }
+            if alpha > 0.001 {
+                col = V3.lerp(col, c_col, alpha)
+                total_tr *= 1.0 - alpha
+            }
+        }
+    }
+    (col, total_tr)
+}
+
+/// Project a `CloudLayerOptions` deck along `options.light_dir` onto a horizontal
+/// world-space patch, returning linear direct-light transmittance in `0..=1`
+/// (`1.0` = clear sky, `0.0` = opaque cloud shadow) ready for `Field2D.upload_linear`
+/// (for example a spot gobo, shadow-caster cookie, or terrain shadow mask).
+pub fn bake_cloud_shadow(
+    width: u32,
+    height: u32,
+    clouds: CloudLayerOptions,
+    options: CloudShadowOptions,
+) -> Field2D {
+    if width == 0u32 || height == 0u32 { return Field2D.zeros(width, height) }
+    let len = options.light_dir.length()
+    if !std.f32.is_finite(len) || len <= 1.0e-6 { return Field2D.zeros(width, height) }
+    let ldir = options.light_dir.mul(1.0 / len)
+    if ldir.y <= 0.0 { return Field2D.zeros(width, height) }
+    let horizon_fade = cloud_horizon_fade(ldir.y)
+    if horizon_fade <= 0.0 { return Field2D.fill(width, height, 1.0) }
+
+    let cf = build_cloud_field(clouds)
+    let has_cumulus = cf.max_coverage > 0.001 && cf.density > 0.001
+    let has_cirrus = cf.cirrus > 0.001
+    if !has_cumulus && !has_cirrus { return Field2D.fill(width, height, 1.0) }
+
+    let cx = clamp_finite(options.center_x_m, -1.0e6, 1.0e6, 0.0)
+    let cz = clamp_finite(options.center_z_m, -1.0e6, 1.0e6, 0.0)
+    let gy = clamp_finite(options.ground_y_m, -1000.0, 50000.0, 0.0)
+    let sx = clamp_finite(options.span_x_m, 1.0, 2.0e5, 4000.0)
+    let sz = clamp_finite(options.span_z_m, 1.0, 2.0e5, 4000.0)
+    let steps = if options.steps == 0u32 { 1u32 } else if options.steps > 16u32 { 16u32 } else { options.steps }
+
+    let y_top = cf.altitude_m + cf.thickness_m
+    let sample_cumulus = has_cumulus && gy < y_top
+    let (t_enter, t_top) = if sample_cumulus {
+        cloud_shell_span(gy, ldir.y, cf.altitude_m, cf.thickness_m)
+    } else {
+        (0.0f32, 0.0f32)
+    }
+    let raw_len = std.f32.max(0.0, t_top - t_enter)
+    let span = std.f32.max(1.0, raw_len)
+    let slab_len = std.f32.min(raw_len, cf.thickness_m * 6.0)
+    let h_start = if gy > cf.altitude_m { (gy - cf.altitude_m) / cf.thickness_m } else { 0.0 }
+    let inv_steps = 1.0 / steps.to_f32()
+    let tau_scale = 4.2 * (slab_len * inv_steps / cf.thickness_m)
+
+    let c_alt = cf.altitude_m * 3.5 + 3200.0
+    let sample_cirrus = has_cirrus && gy < c_alt
+    let t_cirrus = if sample_cirrus {
+        sphere_exit_dist(SKY_EARTH_RADIUS_M + gy, ldir.y, SKY_EARTH_RADIUS_M + c_alt)
+    } else {
+        0.0
+    }
+
+    let out = Field2D.fill(width, height, 1.0)
+    let data = out.data.view_of_mut()
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let inv_w = 1.0 / w.to_f32()
+    let inv_h = 1.0 / h.to_f32()
+    let has_zones = !cf.zones.is_empty()
+
+    for y in 0..h {
+        let wz = cz + ((y.to_f32() + 0.5) * inv_h - 0.5) * sz
+        let row = y * w
+        for x in 0..w {
+            let wx = cx + ((x.to_f32() + 0.5) * inv_w - 0.5) * sx
+            let tr: f32 = 1.0
+            if sample_cumulus {
+                let tau: f32 = 0.0
+                for s in 0u32..steps {
+                    let t = t_enter + (s.to_f32() + 0.5) * inv_steps * slab_len
+                    let px = wx + ldir.x * t
+                    let pz = wz + ldir.z * t
+                    let hf = h_start + (1.0 - h_start) * ((t - t_enter) / span)
+                    let cov = if has_zones { ui.clamp01(cf.coverage + cloud_zone_delta_xyz(cf, px, gy + ldir.y * t, pz)) } else { cf.coverage }
+                    tau += sample_cloud_volume(cf, px, pz, hf, cf.octaves, cov)
+                }
+                if tau > 0.0 { tr *= 1.0 - (1.0 - std.f32.exp(-tau * tau_scale)) * horizon_fade }
+            }
+            if sample_cirrus {
+                let px = wx + ldir.x * t_cirrus
+                let pz = wz + ldir.z * t_cirrus
+                let c_cov = if has_zones {
+                    let zd = cloud_zone_delta_xyz(cf, px, gy + ldir.y * t_cirrus, pz)
+                    if zd < 0.0 { std.f32.max(0.0, cf.cirrus + zd) } else { cf.cirrus }
+                } else {
+                    cf.cirrus
+                }
+                let ca = sample_cirrus_alpha(cf, px, pz, c_cov) * horizon_fade
+                tr *= 1.0 - ca * 0.65
+            }
+            data[row + x] = ui.clamp01(tr)
+        }
+    }
+    out
+}
