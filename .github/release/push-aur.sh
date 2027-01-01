@@ -19,16 +19,25 @@ if [ "${1:-}" = check ]; then
   exit 0
 fi
 dir=$(posix "${1:?Usage: push-aur.sh <dir> | check}")
-for file in "${files[@]}"; do [ -f "$dir/$file" ] || die "The staged package lacks $file."; done
-[ "$(find "$dir" -type f | wc -l | tr -d ' ')" = "${#files[@]}" ] || die "The staged package has unexpected files."
+expected_version=${EXPECTED_VERSION:?Set EXPECTED_VERSION to the release version}
+expected_sha=${EXPECTED_LINUX_SHA:?Set EXPECTED_LINUX_SHA to the signed Linux tarball SHA-256}
+require_version "$expected_version"
+require_sha256 EXPECTED_LINUX_SHA "$expected_sha"
+[ -d "$dir" ] && [ ! -L "$dir" ] || die "The staged package directory must be a regular directory."
+for file in "${files[@]}"; do
+  [ -f "$dir/$file" ] && [ ! -L "$dir/$file" ] || die "The staged package lacks regular file $file."
+done
+[ "$(find "$dir" -mindepth 1 | wc -l | tr -d ' ')" = "${#files[@]}" ] || die "The staged package has unexpected entries."
 version=$(sed -n 's/^pkgver=//p' "$dir/PKGBUILD")
+[ "$version" = "$expected_version" ] || die "PKGBUILD version '$version' does not match expected $expected_version."
+expected_url="https://anoma.ly/release/bloodshot/files/${expected_sha}/bloodshot-${expected_version}-linux-x64.tar.gz"
 paste <(sed -n 's/^\tsource_[a-z0-9_]* = [^:]*::\(.*\)$/\1/p' "$dir/.SRCINFO") \
   <(sed -n 's/^\tsha256sums_[a-z0-9_]* = //p' "$dir/.SRCINFO") > "$temporary/sources"
 [ "$(wc -l < "$temporary/sources")" -eq 1 ] || die "Expected one architecture source in .SRCINFO."
 checked=0
 while IFS=$'\t' read -r url sum; do
-  [[ "$url" =~ ^https://anoma\.ly/release/bloodshot/files/[0-9a-f]{64}/bloodshot-[0-9]+\.[0-9]+\.[0-9]+-linux-x64\.tar\.gz$ ]] ||
-    die "Unexpected source $url."
+  [ "$url" = "$expected_url" ] || die "Unexpected source $url."
+  [ "$sum" = "$expected_sha" ] || die "Source digest $sum does not match expected $expected_sha."
   [ "$(curl -fsSL --retry 3 "$url" | sha256 - | cut -c1-64)" = "$sum" ] || die "$url does not serve $sum."
   checked=$((checked + 1))
 done < "$temporary/sources"

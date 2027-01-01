@@ -2,12 +2,15 @@
 # push-homebrew.sh <formula> <version>: pushes the rendered formula (checked
 # with brew in a job without secrets) to anomalyco/homebrew-tap as bloodshot.rb
 # with HOMEBREW_TAP_DEPLOY_KEY. A formula that already matches is a no-op.
+# shellcheck source=.github/release/lib.sh
 . "$(dirname "$0")/lib.sh"
 
 formula=$(posix "${1:?Usage: $0 <formula> <version>}")
 version=${2:?Usage: $0 <formula> <version>}
+require_version "$version"
+[ -f "$formula" ] && [ ! -L "$formula" ] || die "The formula $formula must be a regular file."
+grep -Fxq "  version \"$version\"" "$formula" || die "The formula is not version $version."
 : "${HOMEBREW_TAP_DEPLOY_KEY:?Set HOMEBREW_TAP_DEPLOY_KEY to the tap deploy key}"
-grep -q "^  version \"$version\"$" "$formula" || die "The formula is not version $version."
 temporary=$(mktemp -d)
 trap 'rm -rf "$temporary"' EXIT
 (umask 077 && printf '%s\n' "$HOMEBREW_TAP_DEPLOY_KEY" > "$temporary/key")

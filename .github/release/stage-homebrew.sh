@@ -1,26 +1,29 @@
 #!/usr/bin/env bash
 # stage-homebrew.sh <version> <out-dir>: renders bloodshot.rb for
 # anomalyco/homebrew-tap from the published stable manifest. No secrets.
+# shellcheck source=.github/release/lib.sh
 . "$(dirname "$0")/lib.sh"
 
 version=${1:?Usage: $0 <version> <out-dir>}
 out=${2:?Usage: $0 <version> <out-dir>}
+mac_sha=${EXPECTED_MACOS_SHA:?Set EXPECTED_MACOS_SHA to the signed macOS tarball SHA-256}
+linux_sha=${EXPECTED_LINUX_SHA:?Set EXPECTED_LINUX_SHA to the signed Linux tarball SHA-256}
+require_version "$version"
+require_sha256 EXPECTED_MACOS_SHA "$mac_sha"
+require_sha256 EXPECTED_LINUX_SHA "$linux_sha"
 release=${RELEASE:-https://anoma.ly/release}
 temporary=$(mktemp -d)
 trap 'rm -rf "$temporary"' EXIT
 manifest="$temporary/manifest.json"
 curl -fsS --retry 3 --max-time 60 "$release/bloodshot/cli/stable.json" -o "$manifest"
-got=$(jq -er .release.version "$manifest")
-[ "$got" = "$version" ] || die "Stable manifest serves $got, not $version."
-has() { jq -e --arg t "$1" '.release.targets[$t]' "$manifest" >/dev/null; }
-target() { jq -er --arg t "$1" --arg f "$2" '.release.targets[$t][$f]' "$manifest"; }
-url() { printf 'https://anoma.ly%s' "$(target "$1" url)"; }
-has macos-arm64 || die "Bloodshot $version has no macos-arm64 target."
-has linux-x64 || die "Bloodshot $version has no linux-x64 target."
-mac_url=$(url macos-arm64)
-mac_sha=$(target macos-arm64 sha256)
-linux_url=$(url linux-x64)
-linux_sha=$(target linux-x64 sha256)
+jq -e --arg v "$version" '.release.version == $v' "$manifest" >/dev/null || {
+  got=$(jq -r '.release.version // empty' "$manifest")
+  die "Stable manifest serves ${got:-unknown}, not $version."
+}
+verify_manifest_target "$manifest" "$version" macos-arm64 "$mac_sha"
+verify_manifest_target "$manifest" "$version" linux-x64 "$linux_sha"
+mac_url="https://anoma.ly/release/bloodshot/files/${mac_sha}/bloodshot-${version}-macos-arm64.tar.gz"
+linux_url="https://anoma.ly/release/bloodshot/files/${linux_sha}/bloodshot-${version}-linux-x64.tar.gz"
 
 mkdir -p "$out"
 cat > "$out/bloodshot.rb" <<EOF
