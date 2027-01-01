@@ -96,7 +96,7 @@ fn visibilityMed(r:Ray,dist:f32,time:f32,first:f32,skip:u32,star:u32,within:u32,
             let segObj=select(select(none,h.id,!front),cur,cur!=none);
             if(segObj!=none) {trans*=medShadowSegTau(segObj,r.o,r.d,segStart,h.t,time,k,seed);}
             let eps=max(1./524288.,h.t/262144.);
-            medCrossNullShadow(h.id,front,r.o,r.d,max(start,h.t-eps),min(end,h.t+eps),time,skip,&media);
+            medCrossNullShadow(h.id,front,r.o,r.d,min(end,h.t+eps),time,skip,&media);
             segStart=h.t;
             if(peak(trans)<=0.) {return VisHit();}
         } else if(hasGlass && m.finish.w==0. && (u32(m.offset.w)&512u)!=0u && isDielectric(m,objPrio(h.id)) && m.lamp.w>0.) {

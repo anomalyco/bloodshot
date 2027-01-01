@@ -193,6 +193,7 @@ bool pt_build(Tree *tree,const Box *boxes,uint32_t count);
 bool pt_mesh(Mesh *mesh,const float *v,const uint32_t *indices);
 void pt_set_coverage_key(uint32_t key);
 Hit pt_hit(const World *w, Ray r,float time,uint32_t mask,float start,float end);
+Hit pt_instance_hit(const World *w,unsigned id,Ray r,float time,float start,float end);
 const char *pt_chart(const float *c,uint64_t nc,float *out,uint64_t n);
 const char *pt_camera(const float *p);
 const char *pt_prepare(Scene *scene,Input in,const Patch *patch,unsigned control);

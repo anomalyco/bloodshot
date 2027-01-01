@@ -516,6 +516,12 @@ static inline void hetero_to_local_ray(const Object *o, float time, V origin, V 
 }
 
 
+// A closed hull contains a point iff its first crossing is an exit.
+static bool next_is_exit(const World *w, PtNullVol nv, Ray r, float start, float time) {
+  const Hit h = pt_instance_hit(w, nv.inst, r, time, start, INFINITY);
+  return found(h) && !pt_null_medium_front(w, h, r.d, time);
+}
+
 static inline bool inside_box(V p, V bmin, V bmax) {
   return p.x > bmin.x && p.y > bmin.y && p.z > bmin.z &&
          p.x < bmax.x && p.y < bmax.y && p.z < bmax.z;
@@ -530,10 +536,19 @@ PtMediumStack pt_init_null_media(const World *w, V origin, uint32_t mask, float 
     if (mask == Primary && ((uint32_t)o->m.origin.w & 1u) == 0u) continue;
     V lp, ld;
     hetero_to_local_ray(o, time, origin, v3(0.f, 0.f, 1.f), &lp, &ld);
-    if (inside_box(lp, nv.bmin, nv.bmax))
+    // Probe obliquely to avoid axis-aligned edges and poles.
+    const Ray probe = {origin, v3(0.421f, 0.719f, 1.f)};
+    if (inside_box(lp, nv.bmin, nv.bmax) && next_is_exit(w, nv, probe, 0.f, time))
       pt_medium_push(&st, (int32_t)nv.inst, (uint8_t)nv.prio);
   }
   return st;
+}
+
+// Classify the resumed point even when the offset skipped both faces of a thin neighbor.
+static bool null_contains(const World *w, PtNullVol nv, Ray r, float start, float time) {
+  V lp, ld;
+  hetero_to_local_ray(&w->objects[nv.inst], time, r.o + start * r.d, r.d, &lp, &ld);
+  return inside_box(lp, nv.bmin, nv.bmax) && next_is_exit(w, nv, r, start, time);
 }
 
 static void tri_outward_frame(const World *w, Hit h, float time, V *pos_out, V *n_out) {
@@ -602,21 +617,17 @@ Ray pt_cross_null_medium(const World *w, Hit h, Ray r, uint32_t mask, float time
   if (enter) pt_medium_push(media, (int32_t)h.id, prio);
   else pt_medium_remove(media, (int32_t)h.id);
   if (w->null_vol_count > 1u) {
-    const V v_prev = offset(v_pos, v_geo);
+    const Ray resumed = {v_next, r.d};
     for (uint32_t k = 0u; k < w->null_vol_count; ++k) {
       const PtNullVol nv = w->null_vols[k];
       if (nv.inst == h.id) continue;
       const Object *co = &w->objects[nv.inst];
       if (mask == Primary && ((uint32_t)co->m.origin.w & 1u) == 0u) continue;
-      V lp, ln, ld;
-      hetero_to_local_ray(co, time, v_prev, v3(0.f, 0.f, 1.f), &lp, &ld);
-      hetero_to_local_ray(co, time, v_next, v3(0.f, 0.f, 1.f), &ln, &ld);
-      const bool was_in = inside_box(lp, nv.bmin, nv.bmax);
-      const bool now_in = inside_box(ln, nv.bmin, nv.bmax);
-      if (was_in != now_in) {
-        if (now_in) pt_medium_push(media, (int32_t)nv.inst, (uint8_t)nv.prio);
-        else pt_medium_remove(media, (int32_t)nv.inst);
-      }
+      const bool now_in = null_contains(w, nv, resumed, 0.f, time);
+      if (now_in == pt_medium_has(media, (int32_t)nv.inst)) continue;
+      if (now_in)
+        pt_medium_push(media, (int32_t)nv.inst, (uint8_t)nv.prio);
+      else pt_medium_remove(media, (int32_t)nv.inst);
     }
   }
   const int32_t top = pt_medium_top(media);

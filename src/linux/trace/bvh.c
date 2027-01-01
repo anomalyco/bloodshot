@@ -516,32 +516,39 @@ static inline bool shadow_opaque(const Object *o,bool clear) {
       o->ext && (o->ext->sheer&BS_MAT_EXT_SHEER_COVER_MASK)!=0u) return false;
   return true;
 }
+static inline void hit_instance(const World *w,const Object *o,unsigned id,Ray r,float time,
+                                float start,Hit *h,bool any,uint32_t rkey) {
+  Ray local=__builtin_expect(o->moves,0)
+      ? moving_ray(o,r,time)
+      : (Ray){project(o->dual,r.o-o->open.o),project(o->dual,r.d)};
+  const Mesh *m=o->canopy ? o->canopy : w->bank->meshes+o->mesh;
+  Slabs s=slabs(local,start);
+  float root=entry(&s,m->tree.nodes,h->t);
+  if (!(root<=h->t)) return;
+  float abind=w->alpha ? pt_alpha_binding(&o->m) : 0.f;
+  const Packed *pk=abind!=0.f ? NULL : o->packed;
+  if (__builtin_expect(pk!=NULL,1)) {
+    if (__builtin_expect(!pk->close,1)) walk4(pk,local,&s,id,h,any);
+    else walk4_motion(pk,local,&s,time,id,h,any);
+  }
+  else triangles_scalar(w,o,m,id,local,&s,root,time,h,any,abind,rkey);
+}
+Hit pt_instance_hit(const World *w,unsigned id,Ray r,float time,float start,float end) {
+  Hit h=miss(end);
+  hit_instance(w,w->objects+id,id,r,time,start,&h,false,w->alpha ? ray_cov_key(r) : 0u);
+  return h;
+}
 static inline bool instances(const World *w,Ray r,float time,float start,uint32_t mask,
                              Hit *h,bool shadow,bool any_all,bool clear,uint32_t rkey,
                              unsigned first,unsigned count) {
   const uint32_t *order=w->tree.order+first;
   const Object *objs=w->objects;
-  const Mesh *meshes=w->bank->meshes;
-  const bool has_alpha=w->alpha;
   for (unsigned j=0;j<count;j++) {
     unsigned id=order[j];
     const Object *o=objs+id;
     if (!(o->mask & mask) || ((mask & SkipNullMedium) && o->null_med)) continue;
     bool any=any_all || (shadow && shadow_opaque(o,clear));
-    Ray local=__builtin_expect(o->moves,0)
-        ? moving_ray(o,r,time)
-        : (Ray){project(o->dual,r.o-o->open.o),project(o->dual,r.d)};
-    const Mesh *m=o->canopy ? o->canopy : meshes+o->mesh;
-    Slabs s=slabs(local,start);
-    float root=entry(&s,m->tree.nodes,h->t);
-    if (!(root<=h->t)) continue;
-    float abind=has_alpha ? pt_alpha_binding(&o->m) : 0.f;
-    const Packed *pk=abind!=0.f ? NULL : o->packed;
-    if (__builtin_expect(pk!=NULL,1)) {
-      if (__builtin_expect(!pk->close,1)) walk4(pk,local,&s,id,h,any);
-      else walk4_motion(pk,local,&s,time,id,h,any);
-    }
-    else triangles_scalar(w,o,m,id,local,&s,root,time,h,any,abind,rkey);
+    hit_instance(w,o,id,r,time,start,h,any,rkey);
     // Check h->id==id, not found(*h): *h may already hold a farther pane hit.
     if (any && h->id==id) return true;
   }

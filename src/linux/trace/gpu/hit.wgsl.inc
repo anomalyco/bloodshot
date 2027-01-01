@@ -143,6 +143,58 @@ fn alphaCovered(id:u32,delta:u32,i0:u32,i1:u32,i2:u32,tri:u32,u:f32,b:f32,bindin
     if(m.optic.w>0.) {return alpha>=m.optic.w;}
     return alpha>number(hash32(rkey^hash32(id+0x1cc3u)^hash32(tri+0x2351u)));
 }
+fn hitInstance(id:u32,r:Ray,t:f32,start:f32,initial:Hit,firstHit:bool,rkey:u32)->Hit {
+    var h=initial;
+    let delta=closeOffset(objects[id].span);
+    var abind=0.;
+    if(hasAlpha) {abind=alphaBinding(objects[id]);}
+    let m=pose(id,t);
+    let o=(r.o-m.origin)*m.dual;
+    let d=r.d*m.dual;
+    let invD=inverseDirection(d);
+    let ad=abs(d);
+    let kz=select(select(2u,1u,ad.y>=ad.z),0u,ad.x>=ad.y && ad.x>=ad.z);
+    var kx=select(kz+1u,0u,kz==2u);
+    var ky=select(kx+1u,0u,kx==2u);
+    let dz=d[kz];
+    if(dz==0.) {return h;}
+    if(dz<0.) {let tmp=kx;kx=ky;ky=tmp;}
+    let sz=1./dz;let sx=d[kx]*sz;let sy=d[ky]*sz;
+    var k=objects[id].mesh;
+    while(k!=none) {
+        let b=nodeAt(k);
+        if(!overlaps(b,o,invD,h.t)) {k=b.escape;continue;}
+        if(b.list==none) {k++;continue;}
+        k=b.escape;
+        let count=indexAt(b.list);
+        for(var u=0u;u<count;u++) {
+            let ix=b.list+4u*u+1u;
+            let i0=indexAt(ix);let i1=indexAt(ix+1u);let i2=indexAt(ix+2u);
+            let v0=position(i0,delta,t);
+            let v1=position(i1,delta,t);
+            let v2=position(i2,delta,t);
+            let va=v0-o;let vb=v1-o;let vc=v2-o;
+            let pa=vec2f(va[kx]-sx*va[kz],va[ky]-sy*va[kz]);
+            let pb=vec2f(vb[kx]-sx*vb[kz],vb[ky]-sy*vb[kz]);
+            let pc=vec2f(vc[kx]-sx*vc[kz],vc[ky]-sy*vc[kz]);
+            let u0=wtEdge(pc,pb);
+            let u1=wtEdge(pa,pc);
+            let u2=wtEdge(pb,pa);
+            if((u0<0. || u1<0. || u2<0.) && (u0>0. || u1>0. || u2>0.)) {continue;}
+            let det=u0+u1+u2;
+            if(det==0.) {continue;}
+            let tw=(u0*(sz*va[kz])+u1*(sz*vb[kz])+u2*(sz*vc[kz]))/det;
+            let dist=triPlaneT(d,v0,v1,v2,va,vb,vc,tw);
+            if(!(dist>start && dist<=h.t)) {continue;}
+            if(dist==h.t && (id>h.id || (id==h.id && indexAt(ix+3u)>=indexAt(h.index+3u)))) {continue;}
+            let bu=u1/det;let bv=u2/det;
+            if(hasAlpha && abind!=0. && !alphaCovered(id,delta,i0,i1,i2,indexAt(ix+3u),bu,bv,abind,rkey)) {continue;}
+            h=Hit(dist,vec2f(bu,bv),id,ix);
+            if(firstHit) {return h;}
+        }
+    }
+    return h;
+}
 fn traverse(r:Ray,t:f32,mask:u32,start:f32,end:f32)->Hit {
     var h=Hit(end,vec2f(0),none,none);
     let inv=inverseDirection(r.d);
@@ -159,54 +211,8 @@ fn traverse(r:Ray,t:f32,mask:u32,start:f32,end:f32)->Hit {
             let id=indexAt(a.list+j);
             if((objects[id].mask&mask)==0u) {continue;}
             if(hasMedTlas && (mask&512u)!=0u && medIsNull(id)) {continue;}
-            let delta=closeOffset(objects[id].span);
-            var abind=0.;
-            if(hasAlpha) {abind=alphaBinding(objects[id]);}
-            let m=pose(id,t);
-            let o=(r.o-m.origin)*m.dual;
-            let d=r.d*m.dual;
-            let invD=inverseDirection(d);
-            let ad=abs(d);
-            let kz=select(select(2u,1u,ad.y>=ad.z),0u,ad.x>=ad.y && ad.x>=ad.z);
-            var kx=select(kz+1u,0u,kz==2u);
-            var ky=select(kx+1u,0u,kx==2u);
-            let dz=d[kz];
-            if(dz==0.) {continue;}
-            if(dz<0.) {let tmp=kx;kx=ky;ky=tmp;}
-            let sz=1./dz;let sx=d[kx]*sz;let sy=d[ky]*sz;
-            var k=objects[id].mesh;
-            while(k!=none) {
-                let b=nodeAt(k);
-                if(!overlaps(b,o,invD,h.t)) {k=b.escape;continue;}
-                if(b.list==none) {k++;continue;}
-                k=b.escape;
-                let count=indexAt(b.list);
-                for(var u=0u;u<count;u++) {
-                    let ix=b.list+4u*u+1u;
-                    let i0=indexAt(ix);let i1=indexAt(ix+1u);let i2=indexAt(ix+2u);
-                    let v0=position(i0,delta,t);
-                    let v1=position(i1,delta,t);
-                    let v2=position(i2,delta,t);
-                    let va=v0-o;let vb=v1-o;let vc=v2-o;
-                    let pa=vec2f(va[kx]-sx*va[kz],va[ky]-sy*va[kz]);
-                    let pb=vec2f(vb[kx]-sx*vb[kz],vb[ky]-sy*vb[kz]);
-                    let pc=vec2f(vc[kx]-sx*vc[kz],vc[ky]-sy*vc[kz]);
-                    let u0=wtEdge(pc,pb);
-                    let u1=wtEdge(pa,pc);
-                    let u2=wtEdge(pb,pa);
-                    if((u0<0. || u1<0. || u2<0.) && (u0>0. || u1>0. || u2>0.)) {continue;}
-                    let det=u0+u1+u2;
-                    if(det==0.) {continue;}
-                    let tw=(u0*(sz*va[kz])+u1*(sz*vb[kz])+u2*(sz*vc[kz]))/det;
-                    let dist=triPlaneT(d,v0,v1,v2,va,vb,vc,tw);
-                    if(!(dist>start && dist<=h.t)) {continue;}
-                    if(dist==h.t && (id>h.id || (id==h.id && indexAt(ix+3u)>=indexAt(h.index+3u)))) {continue;}
-                    let bu=u1/det;let bv=u2/det;
-                    if(hasAlpha && abind!=0. && !alphaCovered(id,delta,i0,i1,i2,indexAt(ix+3u),bu,bv,abind,rkey)) {continue;}
-                    h=Hit(dist,vec2f(bu,bv),id,ix);
-                    if(mask==2u) {return h;}
-                }
-            }
+            h=hitInstance(id,r,t,start,h,mask==2u,rkey);
+            if(mask==2u && h.id!=none) {return h;}
         }
     }
     if(hasSpheres) {h=spheresHit(r,inv,t,mask,start,h);}
