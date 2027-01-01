@@ -80,6 +80,19 @@ static V neg_print_chemistry(V neg, float pw, float tl, float tw) {
   }
   return c;
 }
+static V neg_apply_sat(V c, float sat_k) {
+  V s = clip(c);
+  float y = lum(s);
+  V d = s - rgb(y);
+  float k = sat_k;
+  if (k > 1.f) {
+    float mx = peak(d), mn = lo(d.x, lo(d.y, d.z));
+    if (mx > 1.e-6f) k = fminf(k, (1.f - y) / mx);
+    if (mn < -1.e-6f) k = fminf(k, -y / mn);
+    if (k < 1.f) k = 1.f;
+  }
+  return clip(rgb(y) + d * k);
+}
 
 static float agx_ocio_hue(V c) {
   float mx = peak(c), mn = lo(c.x, lo(c.y, c.z)), d = mx - mn;
@@ -320,6 +333,14 @@ static void develop(void *ptr,unsigned y) {
   float wy=wamp>0.f ? neg_seed_tri(f->seed,0xD1B54A35u,0x94D049BBu)*wamp : 0.f;
   float flk=neg_clamp(g[BS_CINEMA_FLICKER],0.f,BS_CINEMA_FLICKER_MAX);
   float fg=(flk>0.f && f->seed!=0u) ? fmaxf(1.f+neg_seed_tri(f->seed,0x3C6EF372u,0xBB67AE85u)*flk,.5f) : 1.f;
+  bool custom_hal=isfinite(g[BS_CINEMA_HAL_TINT_R]) && g[BS_CINEMA_HAL_TINT_R]>=0.f;
+  V hal_tint=custom_hal
+      ? v3(neg_clamp(g[BS_CINEMA_HAL_TINT_R],0.f,BS_CINEMA_HAL_TINT_MAX),
+           neg_clamp(g[BS_CINEMA_HAL_TINT_G],0.f,BS_CINEMA_HAL_TINT_MAX),
+           neg_clamp(g[BS_CINEMA_HAL_TINT_B],0.f,BS_CINEMA_HAL_TINT_MAX))
+      : rgb(0.f);
+  float sat_k=isfinite(g[BS_CINEMA_SATURATION])
+      ? neg_clamp(g[BS_CINEMA_SATURATION],0.f,BS_CINEMA_SATURATION_MAX) : 1.f;
   for (unsigned x=0;x<p.w;x++) {
     float u=(x+.5f)/p.w,v=(y+.5f)/p.h,dx=(u-.5f)*aspect,dy=v-.5f;
     float r2=(dx*dx+dy*dy)*4/(1+aspect*aspect);
@@ -371,11 +392,11 @@ static void develop(void *ptr,unsigned y) {
       V tail=tail4.xyz;
       c+=mix(field(f->light,a,b).xyz,tail,.45f)*g[BS_CINEMA_BLOOM];
       float hstain=sep_hal ? tail4.w : dot(tail,v3(.55f,.35f,.1f));
-      c+=v3(1,.26f,.08f)*(hstain*g[BS_CINEMA_HALATION]);
+      c+=(custom_hal ? hal_tint : v3(1,.26f,.08f))*(hstain*g[BS_CINEMA_HALATION]);
     } else if (f->light.px) {
       V4 a=field(f->light,(sx+.5f)*.5f-.5f,(sy+.5f)*.5f-.5f);
-      V red=mix(v3(1,.095f,.035f),v3(1,.025f,.009f),stock);
-      if (hs>0.f) red=mix(red,v3(1.f,.14f,.028f),hs*.55f);
+      V red=custom_hal ? hal_tint : mix(v3(1,.095f,.035f),v3(1,.025f,.009f),stock);
+      if (!custom_hal && hs>0.f) red=mix(red,v3(1.f,.14f,.028f),hs*.55f);
       float stain=sep_hal ? a.w : lerp(a.w,a.x,.7f*stock);
       c+=a.xyz*g[BS_CINEMA_BLOOM]+red*(g[BS_CINEMA_HALATION]*stain);
     }
@@ -386,6 +407,7 @@ static void develop(void *ptr,unsigned y) {
     V view=g[BS_CINEMA_AGX_OCIO]>0.5f ? agx_ocio(exposed,f->contrast) : agx(exposed,f->contrast);
     if (stock>0) view=mix(view,release_print(view),stock);
     if (pw!=0.f || tl>0.f) view=neg_print_chemistry(view,pw,tl,tw);
+    if (sat_k!=1.f) view=neg_apply_sat(view,sat_k);
     f->dst.px[i]=(V4){view.x,view.y,view.z,1};
   }
 }

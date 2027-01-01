@@ -14,7 +14,7 @@ enum {
     BS_PRINT_THRESHOLD,
     BS_PRINT_SLOTS
 };
-static_assert(BS_PRINT_SLOTS == 48, "Metal cinema packet");
+static_assert(BS_PRINT_SLOTS == 52, "Metal cinema packet");
 
 // Scene-linear optical filtration, before the view transform and title composite.
 id<MTLTexture> bs_print_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src,

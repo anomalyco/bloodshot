@@ -193,7 +193,7 @@ id<MTLTexture> bs_bloom_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src,
     return tail;
 }
 
-// Only the Metal canvas appends these controls. The 42-float portable grade,
+// Only the Metal canvas appends these controls. The 46-float portable grade,
 // including all original bloom and star defaults, remains a complete input.
 typedef struct {
     id<MTLComputePipelineState> prism, peaks, reduce, blur, emulsion, rays;
@@ -281,6 +281,12 @@ static id<MTLTexture> print_encode(PrintLens *l, id<MTLCommandBuffer> cb, id<MTL
         const float key[2]={threshold>1 ? threshold : bs_srgb_to_lin(fmaxf(0,threshold)),1};
         encode_step(ce,l->peaks,src,l->seed,nil,key,2,barrier);
         const float dye[3][4]={{1,.46f,.12f,.55f},{1,.28f,.065f,.30f},{1,.095f,.032f,.15f}};
+        const bool custom_hal=isfinite(p[BS_CINEMA_HAL_TINT_R]) && p[BS_CINEMA_HAL_TINT_R]>=0.f;
+        const float custom_rgb[3]={
+            custom_hal ? fminf(BS_CINEMA_HAL_TINT_MAX,p[BS_CINEMA_HAL_TINT_R]) : 0.f,
+            (custom_hal && isfinite(p[BS_CINEMA_HAL_TINT_G])) ? fminf(BS_CINEMA_HAL_TINT_MAX,fmaxf(0.f,p[BS_CINEMA_HAL_TINT_G])) : 0.f,
+            (custom_hal && isfinite(p[BS_CINEMA_HAL_TINT_B])) ? fminf(BS_CINEMA_HAL_TINT_MAX,fmaxf(0.f,p[BS_CINEMA_HAL_TINT_B])) : 0.f,
+        };
         const float horizontal[4]={0}, vertical[4]={1};
         id<MTLTexture> light=l->seed;
         unsigned level=0;
@@ -302,7 +308,8 @@ static id<MTLTexture> print_encode(PrintLens *l, id<MTLCommandBuffer> cb, id<MTL
             blur[1]=1;
             encode_step(ce,l->blur,x,y,nil,blur,28,barrier);
             float tint[4]={0};
-            for (unsigned c=0; c<3; ++c) tint[c]=hal*dye[j][c]*dye[j][3];
+            const float *dye_rgb=custom_hal ? custom_rgb : dye[j];
+            for (unsigned c=0; c<3; ++c) tint[c]=hal*dye_rgb[c]*dye[j][3];
             encode_step(ce,l->emulsion,y,l->sum[next],sum,tint,4,barrier);
             sum=l->sum[next];
             next^=1;

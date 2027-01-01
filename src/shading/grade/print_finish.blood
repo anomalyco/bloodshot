@@ -1,0 +1,321 @@
+/// Deterministic pure-Blood 35mm print finish for tightly packed display-encoded (sRGB)
+/// straight-alpha 16-bit RGBA buffers (`w * h * 4` native-endian `u16` samples).
+///
+/// Mirrors the two-octave rotated quintic-lattice dye-cloud grain, triangular per-frame gate
+/// weave, radial corner softness, and linear-light cosine-fourth vignette in
+/// `src/mac/shaders/cinema.metal.inc` and `src/shading/grade/cinema_math.blood`, so offline
+/// 16-bit PNG plates share the same photochemical finish without requiring a GPU pass.
+/// When every strength is zero, the input buffer is returned unchanged.
+namespace bloodshot.gpu
+
+/// Controls for `apply_print_finish_rgba16`. Pixel lengths are expressed at a 1080p gate
+/// (`width = 1920`) and scale proportionally with `width / 1920`.
+@derive(Copy, Eq)
+pub struct PrintFinishOptions {
+    /// Multi-scale clumped film grain strength in display-encoded `0..1` units (e.g. `0.015..0.04`).
+    pub grain: f32 = 0.0
+    /// Dye-cloud grain cell size in px at 1920-wide 1080p (`0..12`, clamped to `>= 0.75` device px).
+    pub grain_size_px: f32 = 1.8
+    /// Blend between monochrome silver-halide grain (`0`) and independent RGB dye clouds (`1`).
+    pub grain_chroma: f32 = 0.0
+    /// Deterministic per-frame triangular gate-weave amplitude in px at 1920-wide 1080p (`0..4`).
+    pub gate_weave_px: f32 = 0.0
+    /// Linear-light cosine-fourth vignette: fraction of light lost at the frame corners (`0..0.9`).
+    pub vignette: f32 = 0.0
+    /// Soft vintage-lens corner blur sigma in px at 1920-wide 1080p, scaling with `r^2` (`0..6`).
+    pub edge_softness_px: f32 = 0.0
+    /// Base seed combined bijectively with `frame` so every frame index gets a distinct pattern.
+    pub seed: u64 = 0u64
+}
+
+@derive(Copy)
+priv struct FinishSample {
+    priv r: f32
+    priv g: f32
+    priv b: f32
+    priv a: f32 = 1.0f32
+}
+
+@inline
+priv fn PrintFinishOptions.hash_u32(v: u32) -> u32 {
+    let x = v ^ (v >> 16u32)
+    x = x.wrapping_mul(0x7feb_352du32)
+    x = x ^ (x >> 15u32)
+    x = x.wrapping_mul(0x846c_a68bu32)
+    x ^ (x >> 16u32)
+}
+
+/// SplitMix64 bijection over `(base_seed, frame)` so distinct frame indices never share a seed.
+@inline
+priv fn PrintFinishOptions.frame_seed(base_seed: u64, frame: u64) -> u64 {
+    let z = base_seed.wrapping_add(frame.wrapping_add(1u64).wrapping_mul(0x9e37_79b9_7f4a_7c15u64))
+    z = (z ^ (z >> 30u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94d0_49bb_1331_11ebu64)
+    z ^ (z >> 31u64)
+}
+
+@inline
+priv fn PrintFinishOptions.rand01(px: u32, py: u32, seed: u32) -> f32 {
+    let h = PrintFinishOptions.hash_u32(px.wrapping_add(PrintFinishOptions.hash_u32(py.wrapping_add(seed))))
+    (h >> 8u32).to_f32() * (1.0f32 / 16_777_216.0f32)
+}
+
+@inline
+priv fn PrintFinishOptions.seed_tri(seed: u32, salt_a: u32, salt_b: u32) -> f32 {
+    let a = (PrintFinishOptions.hash_u32(seed ^ salt_a) >> 8u32).to_f32() * (1.0f32 / 16_777_216.0f32)
+    let b = (PrintFinishOptions.hash_u32(seed ^ salt_b) >> 8u32).to_f32() * (1.0f32 / 16_777_216.0f32)
+    a + b - 1.0f32
+}
+
+@inline
+priv fn PrintFinishOptions.smooth_ramp(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ui.clamp01((x - e0) / (e1 - e0))
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+@inline
+priv fn PrintFinishOptions.quintic_noise(px: f32, py: f32, seed: u32) -> f32 {
+    let flx = std.f32.floor(px)
+    let fly = std.f32.floor(py)
+    let fx0 = px - flx
+    let fy0 = py - fly
+    let fx = fx0 * fx0 * fx0 * (fx0 * (fx0 * 6.0f32 - 15.0f32) + 10.0f32)
+    let fy = fy0 * fy0 * fy0 * (fy0 * (fy0 * 6.0f32 - 15.0f32) + 10.0f32)
+    let cx = (flx.to_i32().wrapping_add(1_048_576i32)).to_u32()
+    let cy = (fly.to_i32().wrapping_add(1_048_576i32)).to_u32()
+    let hy0 = PrintFinishOptions.hash_u32(cy.wrapping_add(seed))
+    let hy1 = PrintFinishOptions.hash_u32(cy.wrapping_add(1u32).wrapping_add(seed))
+    let n00 = (PrintFinishOptions.hash_u32(cx.wrapping_add(hy0)) >> 8u32).to_f32()
+    let n10 = (PrintFinishOptions.hash_u32(cx.wrapping_add(1u32).wrapping_add(hy0)) >> 8u32).to_f32()
+    let n01 = (PrintFinishOptions.hash_u32(cx.wrapping_add(hy1)) >> 8u32).to_f32()
+    let n11 = (PrintFinishOptions.hash_u32(cx.wrapping_add(1u32).wrapping_add(hy1)) >> 8u32).to_f32()
+    let a = n00 + (n10 - n00) * fx
+    let b = n01 + (n11 - n01) * fx
+    let vx = 1.0f32 - 2.0f32 * fx * (1.0f32 - fx)
+    let vy = 1.0f32 - 2.0f32 * fy * (1.0f32 - fy)
+    let v = (a + (b - a) * fy) * (1.0f32 / 16_777_216.0f32) - 0.5f32
+    v / std.f32.sqrt(vx * vy)
+}
+
+/// Two rotated octaves of L2-normalized quintic lattice noise (primary dye grain + soft clump).
+@inline
+priv fn PrintFinishOptions.dye_cloud(px: f32, py: f32, s0: u32, s1: u32) -> f32 {
+    let shx = PrintFinishOptions.rand01(17u32, 53u32, s0) * 256.0f32
+    let shy = PrintFinishOptions.rand01(97u32, 131u32, s1) * 256.0f32
+    let q1x = 0.923_879_5f32 * px + 0.382_683_4f32 * py + shx
+    let q1y = -0.382_683_4f32 * px + 0.923_879_5f32 * py + shy
+    let q2x = (0.798_635_5f32 * px - 0.601_815_0f32 * py) * 0.52f32 + shy + 31.7f32
+    let q2y = (0.601_815_0f32 * px + 0.798_635_5f32 * py) * 0.52f32 + shx + 19.3f32
+    (PrintFinishOptions.quintic_noise(q1x, q1y, s0)
+        + 0.55f32 * PrintFinishOptions.quintic_noise(q2x, q2y, s1 ^ 0x9e37_79b9u32)) * 1.3077f32
+}
+
+@inline
+priv fn PrintFinishOptions.grain_rgb(px: f32, py: f32, chroma: f32, s_lo: u32, s_hi: u32) -> FinishSample {
+    let luma = PrintFinishOptions.dye_cloud(px, py, s_lo, s_hi)
+    if chroma <= 0.0f32 {
+        return FinishSample { r: luma, g: luma, b: luma }
+    }
+    let gr = PrintFinishOptions.dye_cloud(px + 17.3f32, py + 5.1f32, s_lo ^ 0x85eb_ca6bu32, s_hi ^ 0x27d4_eb2fu32)
+    let gg = PrintFinishOptions.dye_cloud(px + 3.7f32, py + 29.9f32, s_lo ^ 0xc2b2_ae35u32, s_hi ^ 0x85eb_ca6bu32)
+    let gb = PrintFinishOptions.dye_cloud(px + 41.1f32, py + 13.7f32, s_lo ^ 0x27d4_eb2fu32, s_hi ^ 0xc2b2_ae35u32)
+    let denom = 1.0f32 - 2.0f32 * chroma * (1.0f32 - chroma)
+    let norm = 1.0f32 / std.f32.sqrt(if denom > 0.25f32 { denom } else { 0.25f32 })
+    let wr = 1.0f32 + 0.06f32 * chroma
+    let wg = 1.0f32 - 0.08f32 * chroma
+    let wb = 1.0f32 + 0.12f32 * chroma
+    FinishSample {
+        r: (luma + (gr - luma) * chroma) * norm * wr
+        g: (luma + (gg - luma) * chroma) * norm * wg
+        b: (luma + (gb - luma) * chroma) * norm * wb
+    }
+}
+
+@inline
+priv fn PrintFinishOptions.load_rgba(rgba: [u16], w: u64, x: u64, y: u64) -> FinishSample {
+    let o = (y * w + x) * 4u64
+    let inv = 1.0f32 / 65_535.0f32
+    FinishSample {
+        r: rgba[o].to_f32() * inv
+        g: rgba[o + 1u64].to_f32() * inv
+        b: rgba[o + 2u64].to_f32() * inv
+        a: rgba[o + 3u64].to_f32() * inv
+    }
+}
+
+/// Alpha-weighted bilinear sample of straight-alpha RGB; returns `a = 0` when total coverage is zero.
+@inline
+priv fn PrintFinishOptions.sample_rgba(rgba: [u16], w: u64, h: u64, sx: f32, sy: f32) -> FinishSample {
+    let max_x = (w - 1u64).to_f32()
+    let max_y = (h - 1u64).to_f32()
+    let cx = audio.clamp_f32(sx, 0.0f32, max_x)
+    let cy = audio.clamp_f32(sy, 0.0f32, max_y)
+    let x0 = std.f32.floor(cx).to_u64()
+    let y0 = std.f32.floor(cy).to_u64()
+    let x1 = if x0 + 1u64 < w { x0 + 1u64 } else { x0 }
+    let y1 = if y0 + 1u64 < h { y0 + 1u64 } else { y0 }
+    let fx = cx - x0.to_f32()
+    let fy = cy - y0.to_f32()
+    let ix = 1.0f32 - fx
+    let iy = 1.0f32 - fy
+    let c00 = PrintFinishOptions.load_rgba(rgba, w, x0, y0)
+    let c10 = PrintFinishOptions.load_rgba(rgba, w, x1, y0)
+    let c01 = PrintFinishOptions.load_rgba(rgba, w, x0, y1)
+    let c11 = PrintFinishOptions.load_rgba(rgba, w, x1, y1)
+    let a00 = ix * iy * c00.a
+    let a10 = fx * iy * c10.a
+    let a01 = ix * fy * c01.a
+    let a11 = fx * fy * c11.a
+    let asum = a00 + a10 + a01 + a11
+    if asum <= 0.0f32 {
+        return FinishSample { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
+    }
+    let inv = 1.0f32 / asum
+    FinishSample {
+        r: (c00.r * a00 + c10.r * a10 + c01.r * a01 + c11.r * a11) * inv
+        g: (c00.g * a00 + c10.g * a10 + c01.g * a01 + c11.g * a11) * inv
+        b: (c00.b * a00 + c10.b * a10 + c01.b * a01 + c11.b * a11) * inv
+        a: asum
+    }
+}
+
+priv fn PrintFinishOptions.soften_rgba(
+    rgba: [u16], w: u64, h: u64, sx: f32, sy: f32, centre: FinishSample, sigma: f32,
+) -> FinishSample {
+    let step = if sigma * 0.85f32 > 1.0f32 { sigma * 0.85f32 } else { 1.0f32 }
+    let w1 = std.f32.exp(-0.5f32 * (step * step) / (sigma * sigma))
+    if w1 < 1.0e-5f32 { return centre }
+    let p0 = PrintFinishOptions.sample_rgba(rgba, w, h, sx + step, sy)
+    let p1 = PrintFinishOptions.sample_rgba(rgba, w, h, sx - step, sy)
+    let p2 = PrintFinishOptions.sample_rgba(rgba, w, h, sx, sy + step)
+    let p3 = PrintFinishOptions.sample_rgba(rgba, w, h, sx, sy - step)
+    let ar = centre.r * centre.a + (p0.r * p0.a + p1.r * p1.a + p2.r * p2.a + p3.r * p3.a) * w1
+    let ag = centre.g * centre.a + (p0.g * p0.a + p1.g * p1.a + p2.g * p2.a + p3.g * p3.a) * w1
+    let ab = centre.b * centre.a + (p0.b * p0.a + p1.b * p1.a + p2.b * p2.a + p3.b * p3.a) * w1
+    let wsum = centre.a + (p0.a + p1.a + p2.a + p3.a) * w1
+    let w2 = w1 * w1
+    if w2 >= 1.0e-5f32 {
+        let d0 = PrintFinishOptions.sample_rgba(rgba, w, h, sx + step, sy + step)
+        let d1 = PrintFinishOptions.sample_rgba(rgba, w, h, sx + step, sy - step)
+        let d2 = PrintFinishOptions.sample_rgba(rgba, w, h, sx - step, sy + step)
+        let d3 = PrintFinishOptions.sample_rgba(rgba, w, h, sx - step, sy - step)
+        ar += (d0.r * d0.a + d1.r * d1.a + d2.r * d2.a + d3.r * d3.a) * w2
+        ag += (d0.g * d0.a + d1.g * d1.a + d2.g * d2.a + d3.g * d3.a) * w2
+        ab += (d0.b * d0.a + d1.b * d1.a + d2.b * d2.a + d3.b * d3.a) * w2
+        wsum += (d0.a + d1.a + d2.a + d3.a) * w2
+    }
+    if wsum <= 0.0f32 { return centre }
+    let inv = 1.0f32 / wsum
+    FinishSample { r: ar * inv, g: ag * inv, b: ab * inv, a: centre.a }
+}
+
+@inline
+priv fn PrintFinishOptions.to_u16(v: f32) -> u16 {
+    let c = ui.clamp01(v) * 65_535.0f32 + 0.5f32
+    std.f32.floor(c).to_u16()
+}
+
+/// Applies deterministic 35mm gate weave, radial corner softness, linear-light cosine-fourth
+/// vignette, and multi-scale clumped grain to a display-encoded (sRGB) RGBA16 buffer.
+/// Gate weave and corner softness weight taps by alpha so hidden (`alpha == 0`) RGB never bleeds
+/// into visible pixels; when total tap coverage is zero, the pixel's original RGB is kept.
+/// Alpha is preserved verbatim; returns an exact copy when every effect strength is zero.
+pub fn apply_print_finish_rgba16(
+    rgba: [u16], width: u32, height: u32, frame: u64, options: PrintFinishOptions,
+) -> Vec<u16> fails { bloodshot.Error } {
+    if width == 0u32 || height == 0u32 {
+        fail bloodshot.err(bloodshot.ErrorKind.InvalidInput, "print finish dimensions must be non-zero")
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w > std.u64.MAX / 4u64 / h {
+        fail bloodshot.err(bloodshot.ErrorKind.InvalidInput, "print finish dimensions overflow")
+    }
+    let expected = w * h * 4u64
+    if rgba.len() != expected {
+        fail bloodshot.err(
+            bloodshot.ErrorKind.InvalidInput,
+            "print finish expected $expected RGBA16 samples for ${width}x${height}, got ${rgba.len()}",
+        )
+    }
+    let grain = audio.clamp_f32(options.grain, 0.0f32, 1.0f32)
+    let grain_size = audio.clamp_f32(options.grain_size_px, 0.0f32, 12.0f32)
+    let grain_chroma = audio.clamp_f32(options.grain_chroma, 0.0f32, 1.0f32)
+    let weave = audio.clamp_f32(options.gate_weave_px, 0.0f32, 4.0f32)
+    let vig = audio.clamp_f32(options.vignette, 0.0f32, CINEMA_VIGNETTE_MAX)
+    let edge_soft = audio.clamp_f32(options.edge_softness_px, 0.0f32, 6.0f32)
+    if grain <= 0.0f32 && weave <= 0.0f32 && vig <= 0.0f32 && edge_soft <= 0.0f32 {
+        return Vec.from_fn(expected) { i => rgba[i] }
+    }
+
+    let wf = width.to_f32()
+    let hf = height.to_f32()
+    let wscale = wf * (1.0f32 / 1920.0f32)
+    let aspect = wf / hf
+    let r2_scale = 4.0f32 / (aspect * aspect + 1.0f32)
+    let fseed = PrintFinishOptions.frame_seed(options.seed, frame)
+    let s_lo = PrintFinishOptions.hash_u32((fseed & 0xffff_ffffu64).to_u32() ^ 0x243f_6a88u32)
+    let s_hi = PrintFinishOptions.hash_u32((fseed >> 32u64).to_u32() ^ 0x85a3_08d3u32)
+    let wamp = weave * wscale
+    let wx = if wamp > 0.0f32 { PrintFinishOptions.seed_tri(s_lo, 0xa511_e9b3u32, 0x63d8_3595u32) * wamp } else { 0.0f32 }
+    let wy = if wamp > 0.0f32 { PrintFinishOptions.seed_tri(s_hi, 0xd1b5_4a35u32, 0x94d0_49bbu32) * wamp } else { 0.0f32 }
+    let warped = wx != 0.0f32 || wy != 0.0f32
+    let vig_k2 = if vig > 0.0f32 { 1.0 / std.f64.sqrt(1.0 - vig.to_f64()) - 1.0 } else { 0.0 }
+    let ref_sz = if grain_size > 1.0f32 { grain_size } else { 1.0f32 }
+    let gsize = if ref_sz * wscale > 0.75f32 { ref_sz * wscale } else { 0.75f32 }
+    let inv_gsize = 1.0f32 / gsize
+
+    let out = Vec.filled(expected, 0u16)
+    for y in 0u64..h {
+        let fy = y.to_f32()
+        let dy = (fy + 0.5f32) / hf - 0.5f32
+        let dy2 = dy * dy
+        let sy = fy + wy
+        let gpy = (fy + 0.5f32) * inv_gsize
+        for x in 0u64..w {
+            let fx = x.to_f32()
+            let dx = ((fx + 0.5f32) / wf - 0.5f32) * aspect
+            let r2 = (dx * dx + dy2) * r2_scale
+            let sx = fx + wx
+            let orig = PrintFinishOptions.load_rgba(rgba, w, x, y)
+            let c = if warped {
+                let s = PrintFinishOptions.sample_rgba(rgba, w, h, sx, sy)
+                if s.a > 0.0f32 { s } else { FinishSample { r: orig.r, g: orig.g, b: orig.b, a: 0.0f32 } }
+            } else {
+                orig
+            }
+            if edge_soft > 0.0f32 {
+                let sigma = edge_soft * r2 * wscale
+                if sigma > 0.01f32 {
+                    c = PrintFinishOptions.soften_rgba(rgba, w, h, sx, sy, c, sigma)
+                }
+            }
+            if vig > 0.0f32 {
+                let vf = 1.0 / (1.0 + vig_k2 * r2.to_f64())
+                let gain = vf * vf
+                let lin = srgb_to_linear(RgbF { r: c.r.to_f64(), g: c.g.to_f64(), b: c.b.to_f64() })
+                let enc = cn_to_srgb(RgbF { r: lin.r * gain, g: lin.g * gain, b: lin.b * gain })
+                c = FinishSample { r: enc.r.to_f32(), g: enc.g.to_f32(), b: enc.b.to_f32() }
+            }
+            if grain > 0.0f32 {
+                let lum = 0.2126f32 * c.r + 0.7152f32 * c.g + 0.0722f32 * c.b
+                let shadow_in = PrintFinishOptions.smooth_ramp(0.0f32, 0.14f32, lum)
+                let hi_out = 1.0f32 - PrintFinishOptions.smooth_ramp(0.45f32, 1.0f32, lum)
+                let l2 = lum * lum
+                let dye_w = shadow_in * (0.20f32 + 0.80f32 * hi_out) * (1.0f32 - l2 * l2) * grain
+                let g = PrintFinishOptions.grain_rgb((fx + 0.5f32) * inv_gsize, gpy, grain_chroma, s_lo, s_hi)
+                c = FinishSample {
+                    r: c.r + g.r * dye_w
+                    g: c.g + g.g * dye_w
+                    b: c.b + g.b * dye_w
+                }
+            }
+            let o = (y * w + x) * 4u64
+            out[o] = PrintFinishOptions.to_u16(c.r)
+            out[o + 1u64] = PrintFinishOptions.to_u16(c.g)
+            out[o + 2u64] = PrintFinishOptions.to_u16(c.b)
+            out[o + 3u64] = rgba[o + 3u64]
+        }
+    }
+    out
+}

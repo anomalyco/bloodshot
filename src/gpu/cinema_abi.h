@@ -1,6 +1,6 @@
 // Single C/Obj-C (and MSL-compatible) layout contract for `CinemaGrade`'s
-// 42-float parameter block (`CinemaGrade.gpu_params` in src/shading/grade/cinema.blood)
-// and Metal's 12-float4 (192-byte) `BsCinemaGpu` uniform buffer.
+// 46-float parameter block (`CinemaGrade.gpu_params` in src/shading/grade/cinema.blood)
+// and Metal's 13-float4 (208-byte) `BsCinemaGpu` uniform buffer.
 //
 // Shared by src/mac/ (Metal), src/linux/ (CPU/WGSL), and src/win/ (WGSL),
 // mirroring `src/shading/grade/cinema.blood` and `src/mac/shaders/cinema.metal.inc`
@@ -14,7 +14,7 @@
 
 // Exact parameter block width produced by `CinemaGrade.gpu_params`.
 enum {
-    BS_CINEMA_SLOTS = 42,
+    BS_CINEMA_SLOTS = 46,
 };
 
 enum BsCinemaSlot {
@@ -65,6 +65,12 @@ enum BsCinemaSlot {
     BS_CINEMA_OPTICAL_CORE_WEIGHT = 39,
     BS_CINEMA_OPTICAL_EXPOSURE_EV = 40,
     BS_CINEMA_OPTICAL_SENSOR_CURVE = 41,
+    // Halation tint and post-transform saturation block (42..45).
+    // HAL_TINT_R < 0 inherits each backend's stock warm-red emulsion tint.
+    BS_CINEMA_HAL_TINT_R = 42,
+    BS_CINEMA_HAL_TINT_G = 43,
+    BS_CINEMA_HAL_TINT_B = 44,
+    BS_CINEMA_SATURATION = 45,
 };
 
 // Shared clamp limits and inherit sentinels mirrored in src/shading/grade/cinema.blood.
@@ -96,8 +102,11 @@ enum BsCinemaSlot {
 #define BS_CINEMA_OPTICAL_WING_MIN 1.01f
 #define BS_CINEMA_OPTICAL_WING_MAX 6.0f
 #define BS_CINEMA_OPTICAL_EV_MAX 16.0f
+#define BS_CINEMA_HAL_TINT_MAX 4.0f
+#define BS_CINEMA_HAL_TINT_INHERIT (-1.0f)
+#define BS_CINEMA_SATURATION_MAX 4.0f
 
-// Matches MSL `struct BsCinemaGpu` row-for-row (12 packed 16-byte rows, 192 bytes).
+// Matches MSL `struct BsCinemaGpu` row-for-row (13 packed 16-byte rows, 208 bytes).
 #ifdef __METAL_VERSION__
 struct BsCinemaGpu {
     float4 bloom;
@@ -112,13 +121,15 @@ struct BsCinemaGpu {
     float4 film1;
     float4 film2;
     float4 camera;
+    float4 chroma;
 };
 
-static_assert(sizeof(BsCinemaGpu) == 192, "BsCinemaGpu must be 192 bytes");
+static_assert(sizeof(BsCinemaGpu) == 208, "BsCinemaGpu must be 208 bytes");
 static_assert(__builtin_offsetof(BsCinemaGpu, d) == 96, "d offset");
 static_assert(__builtin_offsetof(BsCinemaGpu, q) == 112, "q offset");
 static_assert(__builtin_offsetof(BsCinemaGpu, film0) == 128, "film0 offset");
 static_assert(__builtin_offsetof(BsCinemaGpu, camera) == 176, "camera offset");
+static_assert(__builtin_offsetof(BsCinemaGpu, chroma) == 192, "chroma offset");
 #else
 typedef struct {
     float bloom[4];   // threshold (linear), knee (linear), bloom intensity, halation intensity
@@ -133,10 +144,11 @@ typedef struct {
     float film1[4];   // distortion_k1, toe_lift (sRGB), toe_warmth, subtractive_sat
     float film2[4];   // print_warmth, halation_spread, gate_weave_px, exposure_flicker
     float camera[4];  // optical_enabled (0/1), veiling_fraction, exposure_ev, sensor_curve
+    float chroma[4];  // halation tint linear rgb (r < 0 inherits stock warm red), saturation (1 = identity)
 } BsCinemaGpu;
 
-_Static_assert(BS_CINEMA_SLOTS == BS_CINEMA_OPTICAL_SENSOR_CURVE + 1, "BS_CINEMA_SLOTS must match last slot");
-_Static_assert(sizeof(BsCinemaGpu) == 192, "BsCinemaGpu must be 192 bytes");
+_Static_assert(BS_CINEMA_SLOTS == BS_CINEMA_SATURATION + 1, "BS_CINEMA_SLOTS must match last slot");
+_Static_assert(sizeof(BsCinemaGpu) == 208, "BsCinemaGpu must be 208 bytes");
 _Static_assert(offsetof(BsCinemaGpu, optics) == 16, "optics offset");
 _Static_assert(offsetof(BsCinemaGpu, amb) == 32, "amb offset");
 _Static_assert(offsetof(BsCinemaGpu, pos) == 48, "pos offset");
@@ -148,4 +160,5 @@ _Static_assert(offsetof(BsCinemaGpu, film0) == 128, "film0 offset");
 _Static_assert(offsetof(BsCinemaGpu, film1) == 144, "film1 offset");
 _Static_assert(offsetof(BsCinemaGpu, film2) == 160, "film2 offset");
 _Static_assert(offsetof(BsCinemaGpu, camera) == 176, "camera offset");
+_Static_assert(offsetof(BsCinemaGpu, chroma) == 192, "chroma offset");
 #endif

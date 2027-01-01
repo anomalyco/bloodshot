@@ -243,7 +243,8 @@ static inline const char *bs_canvas_parse_grade(
                 cinema[BS_CINEMA_GRAIN_CHROMA] > 0);
   *want_grade = grade[BS_CINEMA_BLOOM] > 0 || grade[BS_CINEMA_HALATION] > 0 ||
                 grade[BS_CINEMA_CA] > 0 ||
-                grade[BS_CINEMA_TOOTH] > BS_CINEMA_TOOTH_MIN || rgb_g;
+                grade[BS_CINEMA_TOOTH] > BS_CINEMA_TOOTH_MIN || rgb_g ||
+                grade[BS_CINEMA_SATURATION] != 1.f;
   return NULL;
 }
 

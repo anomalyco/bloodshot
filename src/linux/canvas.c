@@ -367,6 +367,10 @@ uint64_t bloodshot_canvas_arm_base(uint64_t host, uint32_t w, uint32_t h,
     return fail("Linux lens or invalid stamp list");
   float cinema[BS_PRINT_SLOTS] = {0};
   cinema[BS_CINEMA_STAR] = BS_CINEMA_STAR_INHERIT;
+  cinema[BS_CINEMA_HAL_TINT_R] = BS_CINEMA_HAL_TINT_INHERIT;
+  cinema[BS_CINEMA_HAL_TINT_G] = BS_CINEMA_HAL_TINT_INHERIT;
+  cinema[BS_CINEMA_HAL_TINT_B] = BS_CINEMA_HAL_TINT_INHERIT;
+  cinema[BS_CINEMA_SATURATION] = 1.f;
   bool want_grade = false;
   if (tails & BS_CANVAS_TAIL_GRADE) {
     const char *gerr = bs_canvas_parse_grade_print(grade, ng, cinema, &want_grade);
