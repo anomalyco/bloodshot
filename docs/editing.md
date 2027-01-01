@@ -192,6 +192,25 @@ Audio, stills, numbered sequences and nested compositions do not supply these
 settings. Matching requires a video file. Sequences default to the resulting
 project rate unless you pass `--source-rate`.
 
+## Overlay a static PNG with FFmpeg
+
+For CPU export, add a PNG matching the canvas dimensions to `media` as a single
+file (`"title":"title.png"`). Place it above the video in `clips`, for example:
+
+```json
+{"id":"card","src":"title","track":1,"at":8,"in":0,"duration":24}
+```
+
+`project validate edit.json --engine ffmpeg` checks the graph. Running
+`project render edit.json --engine ffmpeg --codec h264 -o out.mp4` shows the card on frames 8 through 31,
+including when an excerpt starts inside that interval. The CPU path uses straight
+PNG alpha in 8-bit BT.709 YUV before output chroma subsampling. `auto` keeps
+stills on the native compositor for linear-light blending and color management.
+
+Use an upright, full-frame still with source `in: 0`, normal speed, unit opacity
+and no alignment, fades, transforms, effects or special blending. Other image
+placements, JPEGs and numbered sequences still require the native compositor.
+
 ## Import a numbered image sequence
 
 To import a numbered PNG or JPEG sequence as one clip without a lossy intermediate encode,
