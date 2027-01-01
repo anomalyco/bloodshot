@@ -35,31 +35,6 @@ priv fn audio_requires_premix(clips: [AudioClip]) -> bool {
     false
 }
 
-/// Resolves `clip`'s `[src_in_ns, src_out_ns)` trim against `src` into an
-/// isolated source frame range `[first, end)` and normalized source sample rate.
-/// Past-EOF, empty, or inverted ranges return `(0, 0)` without underflow.
-priv fn resolve_clip_region(clip: AudioClip, dst_sr: u32, src: audio.Buffer) -> RegionSpan {
-    let src_sr = audio_rate_or(src.sample_rate, dst_sr)
-    let total = src.frames()
-    let first = audio.ns_to_frame(clip.src_in_ns, src_sr)
-    if first >= total {
-        return RegionSpan { src_sr, first: 0u64, end: 0u64 }
-    }
-    let end = match clip.src_out_ns {
-        .None => total
-        .Some(out_ns) => {
-            if out_ns <= clip.src_in_ns {
-                return RegionSpan { src_sr, first: 0u64, end: 0u64 }
-            }
-            std.num.min<u64>(total, audio.ns_to_frame(out_ns, src_sr))
-        }
-    }
-    if end <= first {
-        RegionSpan { src_sr, first: 0u64, end: 0u64 }
-    } else {
-        RegionSpan { src_sr, first, end }
-    }
-}
 
 /// Converts `fade_in_ns` and `fade_out_ns` to output frames and scales both
 /// proportionally when their sum exceeds `region_frames`, keeping both edges
@@ -112,6 +87,7 @@ priv fn sort_gain_keys(keys: [GainKey]) -> Option<Vec<OrderedGainKey>> {
 /// dB, holding the first key before `keys[0]` and the last key after `keys[n-1]`,
 /// stepping cleanly to the later key on duplicate `at_ns`). Advances `cursor`
 /// monotonically for non-decreasing `t_ns`.
+@inline
 priv fn eval_gain_keys_db(keys: [OrderedGainKey], t_ns: f64, mut cursor: u64) -> f64 {
     let n = keys.len
     while cursor + 1u64 < n && keys[cursor + 1u64].at_ns.to_f64() <= t_ns {
@@ -130,7 +106,7 @@ priv fn eval_gain_keys_db(keys: [OrderedGainKey], t_ns: f64, mut cursor: u64) ->
     let g1 = k1.gain_db.to_f64()
     if g0 == g1 { return g0 + 0.0 }
     let span = (k1.at_ns - k0.at_ns).to_f64()
-    if !(span > 0.0) || (span.to_bits() & CLIP_F64_EXP_MASK) == CLIP_F64_EXP_MASK {
+    if !(span > 0.0) || !audio_is_finite_f64(span) {
         return g1
     }
     let raw_u = (t_ns - t0) / span
@@ -138,18 +114,77 @@ priv fn eval_gain_keys_db(keys: [OrderedGainKey], t_ns: f64, mut cursor: u64) ->
     g0 + (g1 - g0) * u
 }
 
-priv const CLIP_F32_EXP_MASK: u32 = 0x7F80_0000u32
-priv const CLIP_F64_EXP_MASK: u64 = 0x7FF0_0000_0000_0000u64
-
 @inline
 priv fn combined_gain_linear(base_db: f64, offset_db: f64) -> f64 {
     let total_db = base_db + offset_db
-    if (total_db.to_bits() & CLIP_F64_EXP_MASK) == CLIP_F64_EXP_MASK || total_db <= SILENT_DBFS.to_f64() {
+    if !audio_is_finite_f64(total_db) || total_db <= SILENT_DBFS.to_f64() {
         return 0.0
     }
     let clamped = if total_db > MAX_CLIP_GAIN_DB { MAX_CLIP_GAIN_DB } else { total_db }
     let g = audio.db_to_lin(clamped.to_f32()).to_f64()
-    if (g.to_bits() & CLIP_F64_EXP_MASK) != CLIP_F64_EXP_MASK && g > 0.0 { g } else { 0.0 }
+    if audio_is_finite_f64(g) && g > 0.0 { g } else { 0.0 }
+}
+
+/// Precomputed raised-cosine fade bounds over a clip's output-rate region.
+@derive(Copy)
+priv struct ClipFade {
+    priv fi_len: u64
+    priv fo_len: u64
+    priv fo_start: u64
+    priv region_frames: u64
+    priv fi_f: f64
+    priv fo_f: f64
+}
+
+@inline
+priv fn ClipFade.apply(f: ClipFade, i: u64, gain: f64) -> f64 {
+    if i >= f.fi_len && i < f.fo_start { return gain }
+    let env_in: f64 = if f.fi_len > 0u64 && i < f.fi_len {
+        0.5 - 0.5 * std.f64.cos(std.f64.PI * i.to_f64() / f.fi_f)
+    } else {
+        1.0
+    }
+    let rem = f.region_frames - 1u64 - i
+    let env_out: f64 = if f.fo_len > 0u64 && rem < f.fo_len {
+        0.5 - 0.5 * std.f64.cos(std.f64.PI * rem.to_f64() / f.fo_f)
+    } else {
+        1.0
+    }
+    gain * env_in * env_out
+}
+
+/// Monotonic cursor and last-value linear-gain cache for `eval_gain_keys_db`.
+@derive(Copy)
+priv struct GainKeyCache {
+    priv cursor: u64 = 0u64
+    priv has_cached: bool = false
+    priv cached_off_bits: u64 = 0u64
+    priv cached_gain: f64 = 0.0
+}
+
+@inline
+priv fn GainKeyCache.eval(mut c: GainKeyCache, keys: [OrderedGainKey], base_db: f64, t_ns: f64) -> f64 {
+    let off_db = eval_gain_keys_db(keys, t_ns, mut c.cursor)
+    let off_bits = off_db.to_bits()
+    if !c.has_cached || off_bits != c.cached_off_bits {
+        c.cached_gain = combined_gain_linear(base_db, off_db)
+        c.cached_off_bits = off_bits
+        c.has_cached = true
+    }
+    c.cached_gain
+}
+
+@inline
+priv fn add_scaled_sample(mut dst: Vec<f32>, idx: u64, sample: f32, gain: f64) {
+    let s = audio_finite_f32_or_zero(sample)
+    let nv = dst[idx] + (s.to_f64() * gain).to_f32()
+    if audio_is_finite_f32(nv) { dst[idx] = nv }
+}
+
+@inline
+priv fn add_scaled_stereo(mut dst: Vec<f32>, di: u64, left: f32, right: f32, gain: f64) {
+    add_scaled_sample(mut dst, di, left, gain)
+    add_scaled_sample(mut dst, di + 1u64, right, gain)
 }
 
 /// Additively mixes `clip` (decoded as `src`) into `dst`, which covers absolute
@@ -175,7 +210,7 @@ priv fn mix_clip_into_window(
         audio.mix_resampled(mut dst, dst_sr, src, clip.start_ns, 0u64, src.frames(), clip.gain_db, 0.0, 0.0)
         return
     }
-    let span = resolve_clip_region(clip, dst_sr, src)
+    let span = region_frames(dst_sr, src, clip.src_in_ns, clip.src_out_ns)
     if span.end <= span.first { return }
     let region_dst_frames = audio.resampled_frames(span.end - span.first, span.src_sr, dst_sr)
     if region_dst_frames == 0u64 { return }
@@ -210,14 +245,15 @@ priv fn mix_clip_into_window(
     let base_db = clip.gain_db.to_f64()
     let sr_f = dst_sr.to_f64()
     let keys_view = sorted_keys.view_of()
-    let cursor: u64 = 0u64
-    let has_cached = false
-    let cached_off_bits: u64 = 0u64
-    let cached_gain: f64 = 0.0
-
-    let fi_f = fi_len.to_f64()
-    let fo_f = fo_len.to_f64()
     let fo_start = if fo_len < region_dst_frames { region_dst_frames - fo_len } else { 0u64 }
+    let fade = ClipFade {
+        fi_len,
+        fo_len,
+        fo_start,
+        region_frames: region_dst_frames,
+        fi_f: fi_len.to_f64(),
+        fo_f: fo_len.to_f64(),
+    }
 
     if same_rate && !has_keys {
         let mid_start = std.num.min<u64>(i_end, std.num.max<u64>(i_start, fi_len))
@@ -226,20 +262,10 @@ priv fn mix_clip_into_window(
         for s in 0..2u64 {
             let (lo, hi) = spans[s]
             for i in lo..hi {
-                let env_in: f64 = if fi_len > 0u64 && i < fi_len { 0.5 - 0.5 * std.f64.cos(std.f64.PI * i.to_f64() / fi_f) } else { 1.0 }
-                let rem = region_dst_frames - 1u64 - i
-                let env_out: f64 = if fo_len > 0u64 && rem < fo_len { 0.5 - 0.5 * std.f64.cos(std.f64.PI * rem.to_f64() / fo_f) } else { 1.0 }
-                let g = static_gain * env_in * env_out
-                if !(g > 0.0) || (g.to_bits() & CLIP_F64_EXP_MASK) == CLIP_F64_EXP_MASK { continue }
+                let g = fade.apply(i, static_gain)
+                if !(g > 0.0) || !audio_is_finite_f64(g) { continue }
                 let si = (span.first + i) * 2u64
-                let di = (dst_base + (i - i_start)) * 2u64
-                let sl = data[si]; let sr = data[si + 1u64]
-                let left = if (sl.to_bits() & CLIP_F32_EXP_MASK) != CLIP_F32_EXP_MASK { sl } else { 0.0f32 }
-                let right = if (sr.to_bits() & CLIP_F32_EXP_MASK) != CLIP_F32_EXP_MASK { sr } else { 0.0f32 }
-                let nl = dst[di] + (left.to_f64() * g).to_f32()
-                let nr = dst[di + 1u64] + (right.to_f64() * g).to_f32()
-                if (nl.to_bits() & CLIP_F32_EXP_MASK) != CLIP_F32_EXP_MASK { dst[di] = nl }
-                if (nr.to_bits() & CLIP_F32_EXP_MASK) != CLIP_F32_EXP_MASK { dst[di + 1u64] = nr }
+                add_scaled_stereo(mut dst, (dst_base + (i - i_start)) * 2u64, data[si], data[si + 1u64], g)
             }
         }
         let n_mid = (mid_end - mid_start) * 2u64
@@ -247,65 +273,19 @@ priv fn mix_clip_into_window(
         let d_off = (dst_base + (mid_start - i_start)) * 2u64
         let src_mid = data[s_off..(s_off + n_mid)]
         for k in 0..n_mid {
-            let sv = src_mid[k]
-            let s = if (sv.to_bits() & CLIP_F32_EXP_MASK) != CLIP_F32_EXP_MASK { sv } else { 0.0f32 }
-            let nv = dst[d_off + k] + (s.to_f64() * static_gain).to_f32()
-            if (nv.to_bits() & CLIP_F32_EXP_MASK) != CLIP_F32_EXP_MASK { dst[d_off + k] = nv }
+            add_scaled_sample(mut dst, d_off + k, src_mid[k], static_gain)
         }
         return
     }
 
+    let key_cache = GainKeyCache {}
     if same_rate {
-        let nk = keys_view.len
         for i in i_start..i_end {
             let t_ns = i.to_f64() * 1_000_000_000.0 / sr_f
-            while cursor + 1u64 < nk && keys_view[cursor + 1u64].at_ns.to_f64() <= t_ns {
-                cursor += 1u64
-            }
-            let k0 = keys_view[cursor]
-            let t0 = k0.at_ns.to_f64()
-            let off_db = if t_ns < t0 || cursor + 1u64 >= nk {
-                k0.gain_db.to_f64()
-            } else {
-                let k1 = keys_view[cursor + 1u64]
-                let g0 = k0.gain_db.to_f64()
-                let g1 = k1.gain_db.to_f64()
-                if k1.at_ns <= k0.at_ns { g1 }
-                else if g0 == g1 { g0 + 0.0 }
-                else {
-                    let ks = (k1.at_ns - k0.at_ns).to_f64()
-                    if !(ks > 0.0) || (ks.to_bits() & CLIP_F64_EXP_MASK) == CLIP_F64_EXP_MASK { g1 }
-                    else {
-                        let ru = (t_ns - t0) / ks
-                        let u = if ru < 0.0 { 0.0 } else if ru > 1.0 { 1.0 } else { ru }
-                        g0 + (g1 - g0) * u
-                    }
-                }
-            }
-            let off_bits = off_db.to_bits()
-            if !has_cached || off_bits != cached_off_bits {
-                cached_gain = combined_gain_linear(base_db, off_db)
-                cached_off_bits = off_bits
-                has_cached = true
-            }
-            let g = if i >= fi_len && i < fo_start {
-                cached_gain
-            } else {
-                let env_in: f64 = if fi_len > 0u64 && i < fi_len { 0.5 - 0.5 * std.f64.cos(std.f64.PI * i.to_f64() / fi_f) } else { 1.0 }
-                let rem = region_dst_frames - 1u64 - i
-                let env_out: f64 = if fo_len > 0u64 && rem < fo_len { 0.5 - 0.5 * std.f64.cos(std.f64.PI * rem.to_f64() / fo_f) } else { 1.0 }
-                cached_gain * env_in * env_out
-            }
-            if !(g > 0.0) || (g.to_bits() & CLIP_F64_EXP_MASK) == CLIP_F64_EXP_MASK { continue }
+            let g = fade.apply(i, key_cache.eval(keys_view, base_db, t_ns))
+            if !(g > 0.0) || !audio_is_finite_f64(g) { continue }
             let si = (span.first + i) * 2u64
-            let di = (dst_base + (i - i_start)) * 2u64
-            let sl = data[si]; let sr = data[si + 1u64]
-            let left = if (sl.to_bits() & CLIP_F32_EXP_MASK) != CLIP_F32_EXP_MASK { sl } else { 0.0f32 }
-            let right = if (sr.to_bits() & CLIP_F32_EXP_MASK) != CLIP_F32_EXP_MASK { sr } else { 0.0f32 }
-            let nl = dst[di] + (left.to_f64() * g).to_f32()
-            let nr = dst[di + 1u64] + (right.to_f64() * g).to_f32()
-            if (nl.to_bits() & CLIP_F32_EXP_MASK) != CLIP_F32_EXP_MASK { dst[di] = nl }
-            if (nr.to_bits() & CLIP_F32_EXP_MASK) != CLIP_F32_EXP_MASK { dst[di + 1u64] = nr }
+            add_scaled_stereo(mut dst, (dst_base + (i - i_start)) * 2u64, data[si], data[si + 1u64], g)
         }
         return
     }
@@ -313,28 +293,13 @@ priv fn mix_clip_into_window(
     let rate = audio.PolyphaseResampler.new(span.src_sr, dst_sr)
     for i in i_start..i_end {
         let gain = if has_keys {
-            let t_ns = i.to_f64() * 1_000_000_000.0 / sr_f
-            let off_db = eval_gain_keys_db(keys_view, t_ns, mut cursor)
-            let off_bits = off_db.to_bits()
-            if !has_cached || off_bits != cached_off_bits {
-                cached_gain = combined_gain_linear(base_db, off_db)
-                cached_off_bits = off_bits
-                has_cached = true
-            }
-            cached_gain
+            key_cache.eval(keys_view, base_db, i.to_f64() * 1_000_000_000.0 / sr_f)
         } else {
             static_gain
         }
-        let env_in: f64 = if fi_len > 0u64 && i < fi_len { 0.5 - 0.5 * std.f64.cos(std.f64.PI * i.to_f64() / fi_f) } else { 1.0 }
-        let rem = region_dst_frames - 1u64 - i
-        let env_out: f64 = if fo_len > 0u64 && rem < fo_len { 0.5 - 0.5 * std.f64.cos(std.f64.PI * rem.to_f64() / fo_f) } else { 1.0 }
-        let g = gain * env_in * env_out
-        if !(g > 0.0) || (g.to_bits() & CLIP_F64_EXP_MASK) == CLIP_F64_EXP_MASK { continue }
+        let g = fade.apply(i, gain)
+        if !(g > 0.0) || !audio_is_finite_f64(g) { continue }
         let (left, right) = rate.sample_stereo(data, span.first, span.end, i)
-        let di = (dst_base + (i - i_start)) * 2u64
-        let nl = dst[di] + (left.to_f64() * g).to_f32()
-        let nr = dst[di + 1u64] + (right.to_f64() * g).to_f32()
-        if (nl.to_bits() & CLIP_F32_EXP_MASK) != CLIP_F32_EXP_MASK { dst[di] = nl }
-        if (nr.to_bits() & CLIP_F32_EXP_MASK) != CLIP_F32_EXP_MASK { dst[di + 1u64] = nr }
+        add_scaled_stereo(mut dst, (dst_base + (i - i_start)) * 2u64, left, right, g)
     }
 }
