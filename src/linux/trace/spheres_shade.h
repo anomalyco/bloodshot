@@ -198,7 +198,7 @@ Surface pt_sphere_surface(const World *w, Hit h, Ray r, float time,
   const bool has_ext_uv = ext && (ext_bits != 0u || ext->weave_warp != 0u);
   const bool has_weather = ext &&
       (ext->weather_flags & (BS_WEATHER_MOTTLE | BS_WEATHER_TOP | BS_WEATHER_GRIME)) != 0u;
-  const bool keep_ext = ext_bits != 0u || (ext && (ext->sheer || ext->fiber_tt));
+  const bool keep_ext = ext_bits != 0u || (ext && (ext->sheer || ext->fiber_tt || ext->diffuse_trans_color));
   const bool any_map = m->maps.x > 0.f || m->maps.y > 0.f || m->maps.z > 0.f ||
                        m->pbr.x > 0.f || m->pbr.y > 0.f || m->pbr.z > 0.f ||
                        m->scatter.w > 0.f || m->aux_maps.x > 0.f || m->aux_maps.y > 0.f;

@@ -88,6 +88,7 @@ enum {
     BS_MAT_EXT_SHEER_COVER_MASK         = 0x0000ffffu, // cover_warp | (cover_weft << 8); 0 = opaque
     BS_MAT_EXT_FIBER_TT_RESERVED_MASK   = 0xff000000u, // byte 3 of fiber_tt must be 0
     BS_MAT_EXT_FIBER_TINT_RESERVED_MASK = 0xff000000u, // byte 3 of fiber_tint must be 0
+    BS_MAT_EXT_DT_COLOR_SET             = 0x01000000u, // byte 3 == 1 when diffuse_trans_color is set
     BS_MEDIUM_WORDS         = 24u, // 6 x 16-byte rows (96 bytes)
     BS_MEDIUM_HEADER_WORDS  = 4u,  // count, 0, 0, 0
     BS_MEDIUM_MAX_COUNT     = 1024u,
@@ -137,7 +138,7 @@ typedef struct {
     uint32_t sheer;           // unorm8x4: cover_warp, cover_weft, forward_g, forward_weight (0 = off)
     uint32_t fiber_tt;        // unorm8x4: tt_weight, tt_roughness, r_weight, reserved=0 (0 = off)
     uint32_t fiber_tint;      // unorm8x4: rgb = linear TT dye tint, a = reserved=0
-    uint32_t cloth_pad;       // reserved (must be 0)
+    uint32_t diffuse_trans_color; // unorm8x4: rgb = linear tint, a = 1 when set (0 = use albedo)
 } BsMatExt;
 
 // Heterogeneous 3D solid medium record (mirrors `Medium3D` in `src/gpu/tex3d.blood`
@@ -173,8 +174,11 @@ static inline bool bs_mask_ref_valid(uint32_t ref) {
 
 static inline bool bs_mat_ext_cloth_valid(const BsMatExt *e) {
     return (e->fiber_tt & BS_MAT_EXT_FIBER_TT_RESERVED_MASK) == 0u &&
-           (e->fiber_tint & BS_MAT_EXT_FIBER_TINT_RESERVED_MASK) == 0u &&
-           e->cloth_pad == 0u;
+           (e->fiber_tint & BS_MAT_EXT_FIBER_TINT_RESERVED_MASK) == 0u;
+}
+
+static inline bool bs_mat_ext_dt_color_valid(const BsMatExt *e) {
+    return e->diffuse_trans_color == 0u || (e->diffuse_trans_color >> 24u) == 1u;
 }
 
 _Static_assert(BS_MASK_VALID_MASK == 0x007fffffu, "BS_MASK_VALID_MASK must cover bits 0..22");
@@ -194,7 +198,7 @@ _Static_assert(offsetof(BsMatExt, specular_aa) == 220u, "BsMatExt.specular_aa of
 _Static_assert(offsetof(BsMatExt, sheer) == 224u, "BsMatExt.sheer offset");
 _Static_assert(offsetof(BsMatExt, fiber_tt) == 228u, "BsMatExt.fiber_tt offset");
 _Static_assert(offsetof(BsMatExt, fiber_tint) == 232u, "BsMatExt.fiber_tint offset");
-_Static_assert(offsetof(BsMatExt, cloth_pad) == 236u, "BsMatExt.cloth_pad offset");
+_Static_assert(offsetof(BsMatExt, diffuse_trans_color) == 236u, "BsMatExt.diffuse_trans_color offset");
 _Static_assert(sizeof(BsMedium3D) == BS_MEDIUM_WORDS * sizeof(uint32_t), "BsMedium3D must be 96 bytes");
 _Static_assert(sizeof(BsMedium3D) % 16u == 0u, "BsMedium3D must be 16-byte aligned");
 _Static_assert(offsetof(BsMedium3D, vol_slot) == 80u, "BsMedium3D.vol_slot offset");

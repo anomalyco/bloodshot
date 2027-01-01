@@ -29,6 +29,10 @@ fn meFilmNm(id:u32)->f32 {return objects[id].film.x;}
 fn meCloReset(m:Object) {}
 fn meFinishInit(m:Object,l:ptr<function,Closure>)->MeFin {return MeFin(max(0.,m.surface.z),saturate(m.spec_tint.xyz),m.film.w,m.optic.x,m.finish.x,m.coat.w,false);}
 fn meFinishSpec(l:ptr<function,Closure>,s:Surface,mf:MeFin,f0:f32,alpha:f32,rough:f32,coatAdd:f32)->vec4f {return vec4f(0.);}
+fn meTransScale(scale:f32) {}
+fn meTransScale3(scale:vec3f) {}
+fn meDiffWeight(kd:vec3f,through:f32)->vec3f {return kd;}
+fn meTransKd(kd:vec3f,rem:vec3f)->vec3f {return kd*rem;}
 fn meTransPdf(v:vec3f,d:vec3f,through:f32)->f32 {return through*(-d.z/pi);}
 fn meEvalGloss(l:Closure,d:vec3f,h:vec3f)->MeGloss {return MeGloss();}
 fn meScatterGloss(l:Closure,a:f32,b:f32,z:f32,xy:vec2f,axes:mat3x3f)->vec3f {return vec3f(0.);}

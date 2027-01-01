@@ -35,7 +35,19 @@
             if (vars.w<spec) {
                 tissue_keep_surface(m);
                 weight/=spec;
+            } else if (has_diffuse_transmission && m.through>0.f && uniform01(randomKey^0x6b3e19c5u)<m.through) {
+                float dtGain=1.f;
+                if (has_fuzz && m.fuzzWeight>0.f) {
+                    dtGain*=1.f-m.fuzzWeight*m.fuzzLtc.z;
+                    m.fuzzWeight=0.f;
+                    m.pf=0.f;
+                }
+                weight*=dtGain/(1-spec);
+                m.through=1.f;
+                m.ps=0;
+                m.pc=0;
             } else {
+                m.through=0.f;
                 float3 gain;
                 float3 u=float3(bs.z,uniform01(randomKey^0xa14159e3u),uniform01(randomKey^0x4da7bdbbu));
                 SkinPoint at=tissue_sample(scene,o,vertices+o.span.x,indices+o.span.z,bank,

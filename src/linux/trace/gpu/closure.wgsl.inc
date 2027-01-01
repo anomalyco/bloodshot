@@ -70,7 +70,8 @@ fn finish(id:u32,s:Surface,view:vec3f)->Closure {
     l.through=max(0.,m.lamp.z);
     if(hasMatExt) {meCloReset(m);}
     let mf=meFinishInit(m,&l);
-    var under=peak(l.kd);
+    if(hasMatExt) {meTransScale(s.ao);}
+    var under=peak(select(l.kd,meDiffWeight(l.kd,l.through),hasMatExt));
     if(hasGloss) {
         let n=select(m.film.w,mf.baseIor,hasMatExt);
         let coatW=select(m.finish.x,mf.coatW,hasMatExt);
@@ -94,7 +95,9 @@ fn finish(id:u32,s:Surface,view:vec3f)->Closure {
             rough=sqrt(alpha);
         }
         l.kd*=1.-s.metal;
-        under=peak(l.kd);
+        if(hasMatExt) {meTransScale(1.-s.metal);}
+        let diffW=select(l.kd,meDiffWeight(l.kd,l.through),hasMatExt);
+        under=peak(diffW);
         var specOn=false;
         var albedo=vec3f(0.);
         if(hasMatExt) {
@@ -138,7 +141,7 @@ fn finish(id:u32,s:Surface,view:vec3f)->Closure {
             }
             let wc=peak(coatR);
             let ws=peak(trans*albedo);
-            let wd=peak(trans*l.remaining*l.kd);
+            let wd=peak(trans*l.remaining*diffW);
             let wt=wc+ws+wd;
             under=wt;
             if(wt>1.e-6) {
@@ -150,7 +153,7 @@ fn finish(id:u32,s:Surface,view:vec3f)->Closure {
                 l.ps=0.;
             }
             if(hasMatExt && mf.fiberCloth && l.ps==0. && l.pc==0.) {
-                l.kd*=l.remaining;l.remaining=vec3f(1.);
+                l.kd*=l.remaining;meTransScale3(l.remaining);l.remaining=vec3f(1.);
             }
         }
     }
@@ -243,7 +246,10 @@ fn evaluate(l:Closure,world:vec3f,axes:mat3x3f)->Eval {
         var diffuse=select(l.through,1.-l.through,d.z>=0.)*abs(d.z)/pi;
         if(hasMatExt && d.z<0.) {diffuse=meTransPdf(l.view,d,l.through);}
         var kd=l.kd*l.remaining;
-        if(d.z<0. && l.through>0.) {kd*=pow(saturate(l.kd/max(peak(l.kd),1.e-4)),vec3f(.42));}
+        if(d.z<0. && l.through>0.) {
+            if(hasMatExt) {kd=meTransKd(l.kd,l.remaining);}
+            else {kd*=pow(saturate(l.kd/max(peak(l.kd),1.e-4)),vec3f(.42));}
+        }
         e=Eval(kd*diffuse,vec3f(0),diffuse*pd);
         if(l.kind<0.) {e.matte=rock(l,d);return e;}
         if(hasGloss && d.z>0. && l.ps>0.) {

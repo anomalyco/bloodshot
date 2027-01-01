@@ -41,13 +41,13 @@ typedef struct {
 typedef struct {
   const Material *m;
   Axes frame,coat_frame;
-  V view,coat_view,kd,f0,f0_diel,boost,substrate,coat_boost,return_path,fuzz_color,fuzz_ltc;
+  V view,coat_view,kd,kt,f0,f0_diel,boost,substrate,coat_boost,return_path,fuzz_color,fuzz_ltc;
   V tail,tail_diel,weft_f0,weft_boost;
   V2 alpha,weft_alpha,fwd,weft_tt_scale;
   V4 coat_param;
   float diffuse_rough,fuzz_weight,pf,coat,film_nm,gloss,ps,pc,through,weft_share;
   uint8_t cloth_mode; // 0 = GGX, 1 = microcylinder warp (along V), 2 = weft (along U)
-  bool fiber;
+  bool has_kt,fiber;
   Fiber strand;
 } Lobes;
 typedef struct {

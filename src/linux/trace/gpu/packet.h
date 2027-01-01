@@ -13,7 +13,7 @@ static inline bool pt_mat_ext_full(const BsMatExt *ext) {
                  (ext->weather_flags&~(uint32_t)BS_WEATHER_TRIPLANAR) ||
                  ext->weave_warp || ext->weft_finish || ext->weft_anisotropy!=0.f ||
                  ext->sheer ||
-                 ext->fiber_tt || ext->fiber_tint);
+                 ext->fiber_tt || ext->fiber_tint || ext->diffuse_trans_color);
 }
 static inline bool pt_has_sheer_cover(const World *w) {
   for (unsigned j=0;j<w->count;j++) {

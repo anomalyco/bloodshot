@@ -23,7 +23,7 @@
 float3 axes_local(Frame f, float3 x) { return float3(dot(x,f.t),dot(x,f.b),dot(x,f.n)); }
 // Elliptical GGX in the material frame. The same axes enter D, Smith G,
 // the visible-normal sampler and its solid-angle Jacobian.
-struct Lobes { float3 kd, f0, f0Diel, boost, substrate; float3 coatBoost, returnPath;
+struct Lobes { float3 kd, kt, f0, f0Diel, boost, substrate; float3 coatBoost, returnPath;
     float3 fuzzColor, fuzzLtc;
     device const Object *material;
     float3 tail, tailDiel;
@@ -33,7 +33,7 @@ struct Lobes { float3 kd, f0, f0Diel, boost, substrate; float3 coatBoost, return
     float weftShare;
     float coat, gloss, ps, pc;
     Frame frame, coatFrame;
-    bool regolith;
+    bool regolith, hasKt;
     uchar clothMode; // 0 = GGX, 1 = microcylinder warp (along V), 2 = weft (along U)
     float through;
     float3 facet;
@@ -64,6 +64,8 @@ Lobes finish(Surface s, device const Object &o,float3 view,device const MapBank 
     m.weftF0=float3(0);
     m.weftBoost=float3(1);
     m.clothMode=0;
+    m.kt=float3(0);
+    m.hasKt=false;
     m.fwd=half2(0);
     m.weftTtScale=half2(0);
     m.fiberRadius=has_fiber ? s.strand.y : 0.f;
@@ -140,6 +142,10 @@ Lobes finish(Surface s, device const Object &o,float3 view,device const MapBank 
         }
     }
     m.kd = s.base*(1-s.metallic)*s.ao;
+    if (has_mat_ext && has_diffuse_transmission && ext && (ext->diffuse_trans_color >> 24u) == 1u) {
+        m.kt = unpack_unorm4x8_to_float(ext->diffuse_trans_color).rgb * ((1-s.metallic)*s.ao);
+        m.hasKt = true;
+    }
     float aspect = has_aniso ? sqrt(1-.92f*abs(aniso)) : 1.f;
     float2 axes = has_aniso ? float2(1/aspect,aspect) : float2(1.f);
     float coatRough=s.coatRough;
@@ -176,7 +182,9 @@ Lobes finish(Surface s, device const Object &o,float3 view,device const MapBank 
     // stays the VNDF mixture; MIS and path throughput see the same BRDF.
     m.boost=float3(1);
     m.coatBoost=1; m.returnPath=1;
-    float underWeight=peak(m.kd);
+    float3 diffW=(has_mat_ext && has_diffuse_transmission && m.hasKt && m.through>0.f)
+        ? mix(m.kd,m.kt,m.through) : m.kd;
+    float underWeight=peak(diffW);
     if (m.ps>0) {
         float effRough=(has_coat && m.coat>0) ? sqrt(alpha) : s.rough;
         float3 v=axes_local(m.frame,view), coatR=0, trans=1, albedo=0;
@@ -252,7 +260,7 @@ Lobes finish(Surface s, device const Object &o,float3 view,device const MapBank 
             m.returnPath=(1-reflected)*coat_delta(coatParam,vc.z,base,fraction)*coat_path(coatParam,vc.z);
             coatR=m.coat*reflected; trans=mix(float3(1),m.returnPath,m.coat);
         }
-        float wc=peak(coatR), ws=peak(trans*albedo), wd=peak(trans*m.substrate*m.kd), wt=wc+ws+wd;
+        float wc=peak(coatR), ws=peak(trans*albedo), wd=peak(trans*m.substrate*diffW), wt=wc+ws+wd;
         underWeight=wt;
         if (wt>1e-6f) {
             m.pc=m.coat>0 ? clamp(wc/wt,m.coat*mix(.25f,.05f,coatRough),.95f) : 0.f;
@@ -262,6 +270,7 @@ Lobes finish(Surface s, device const Object &o,float3 view,device const MapBank 
         }
         if (hasFiberCloth && m.ps==0.f && m.pc==0.f) {
             m.kd*=m.substrate;
+            if (m.hasKt) m.kt*=m.substrate;
             m.substrate=float3(1.f);
         }
     } else m.substrate=float3(1);
@@ -349,10 +358,15 @@ Response evaluate(Lobes m, float3 view, float3 light) {
             float amount=m.through*((has_mat_ext && m.fwd.y>half(0))
                 ? mix(-l.z/pi,cloth_hg_hemi_pdf(float3(v.x,v.y,max(1e-5f,v.z)),l,float(m.fwd.x)),float(m.fwd.y))
                 : (-l.z/pi));
-            // Energy-conserving Beer-Lambert chromatic enrichment for backlit lamina:
-            // identity on neutral grays and on the peak channel, richer on colored leaves.
-            float3 txTint=powr(saturate(m.kd/max(peak(m.kd),1e-4f)),float3(.42f));
-            float3 kd=m.kd*m.substrate*txTint;
+            float3 kd;
+            if (has_mat_ext && m.hasKt) {
+                kd=m.kt*m.substrate;
+            } else {
+                // Energy-conserving Beer-Lambert chromatic enrichment for backlit lamina:
+                // identity on neutral grays and on the peak channel, richer on colored leaves.
+                float3 txTint=powr(saturate(m.kd/max(peak(m.kd),1e-4f)),float3(.42f));
+                kd=m.kd*m.substrate*txTint;
+            }
             if (has_coat && m.coat>0) {
                 float4 cp=has_mat_ext ? m.coatParam : m.material->coat;
                 kd*=mix(float3(1),m.returnPath*coat_path(cp,max(1e-5f,abs(lc.z))),m.coat);
