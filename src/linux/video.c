@@ -1,6 +1,6 @@
 // The edit clock is a sorted presentation index, not an FPS estimate. Seek
 // to a preceding keyframe and let libavcodec put B frames back in order.
-// On Windows the custom AVIO reader pins a share-delete UTF-16 file handle.
+// Each AVIO reader pins a local file, with share-delete access on Windows.
 #define _GNU_SOURCE
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -19,7 +19,9 @@ static uint64_t bs_host_image(uint64_t host, uint32_t image, const uint8_t *rgba
   return blood_ui_upload_external_pixels(host, image & 0x7fffffffu, rgba, len, w, h, w * 4, 0);
 }
 #else
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 enum { BS_VIDEO_PATH_MAX = PATH_MAX };
 extern uint64_t bs_linux_error(const char *);
 #define bs_host_image blood_linux_image
@@ -39,20 +41,21 @@ typedef struct {
   int64_t pts, seek_ts;
   uint64_t ns;
 } Stamp;
-typedef struct {
+#include "video_file.h"
+typedef struct Movie {
   uint64_t id, count, duration;
   unsigned w, h, orientation, take;
   int stream;
   AVFormatContext *input;
-#ifdef _WIN32
   AVIOContext *io;
-#endif
+  MovieFile file;
   AVCodecContext *decoder;
   AVFrame *frame;
   AVPacket *packet;
   struct SwsContext *convert;
   bool drain, inter, reversing, bad_trc;
-  Stamp *index;
+  const Stamp *index;
+  Stamp *storage;
   char *path;
   uint8_t *pixels, *rgba;
   uint64_t reader_id, next_gen, frame_gen, rgba_gen;
@@ -61,6 +64,8 @@ typedef struct {
 } Movie;
 static _Thread_local Movie movies[SLOTS];
 static _Thread_local uint64_t serial;
+static _Thread_local uint64_t preview_frame;
+static inline void cancel_cursor(void);
 
 #include "backstep.h"
 
@@ -72,25 +77,30 @@ static Movie *lookup(uint64_t id) {
   }
   return m;
 }
-static void release(Movie *m) {
-  if (m->id && ring.owner==m->id) back_reset();
-  if (m->reader_id) bs_video_bind_invalidate_reader(m->reader_id);
+static void close_decoder(Movie *m) {
   av_frame_free(&m->frame);
   av_packet_free(&m->packet);
   avcodec_free_context(&m->decoder);
   avformat_close_input(&m->input);
-#ifdef _WIN32
   if (m->io) {
-    bs_media_close((int)(intptr_t)m->io->opaque);
+    movie_close_fd((int)(intptr_t)m->io->opaque);
     av_freep(&m->io->buffer);
     avio_context_free(&m->io);
   }
-#endif
   sws_freeContext(m->convert);
-  free(m->index);
+  av_free(m->pixels);
+}
+static bool close_cursor(uint64_t reader);
+static void release(Movie *m) {
+  // If the OS cannot confirm termination, keep the slot and its borrowed
+  // stamps alive. Only a successful join permits freeing that index.
+  if (m->reader_id && !close_cursor(m->reader_id)) return;
+  if (m->id && ring.owner==m->id) back_reset();
+  if (m->reader_id) bs_video_bind_invalidate_reader(m->reader_id);
+  close_decoder(m);
+  free(m->storage);
   free(m->path);
   free(m->rgba);
-  av_free(m->pixels);
   *m = (Movie){0};
 }
 void bloodshot_video_close(uint64_t id) {
@@ -129,21 +139,6 @@ static unsigned orientation(AVCodecParameters *p) {
   }
   return 8;
 }
-#ifdef _WIN32
-// FFmpeg's file protocol opens without FILE_SHARE_DELETE. A reader must
-// keep seeing the original file while another process publishes a new one.
-static int movie_read(void *opaque, uint8_t *dst, int size) {
-  int n = _read((int)(intptr_t)opaque, dst, size);
-  return n > 0 ? n : n == 0 ? AVERROR_EOF : AVERROR(errno);
-}
-
-static int64_t movie_seek(void *opaque, int64_t offset, int whence) {
-  int fd = (int)(intptr_t)opaque;
-  whence &= ~AVSEEK_FORCE;
-  int64_t result = whence == AVSEEK_SIZE ? _filelengthi64(fd) : _lseeki64(fd, offset, whence);
-  return result < 0 ? AVERROR(errno) : result;
-}
-#endif
 
 static bool open_take(Movie *m, const char *path, uint64_t *meta) {
   uint32_t slot;
@@ -153,47 +148,54 @@ static bool open_take(Movie *m, const char *path, uint64_t *meta) {
   m->h = meta[1];
   m->count = meta[5];
   m->duration = meta[4];
-  m->index = calloc(m->count, sizeof(*m->index));
+  m->index = m->storage = calloc(m->count, sizeof(*m->index));
   if (!m->index) return false;
   for (unsigned i=0;i<m->count;i++)
-    m->index[i] = (Stamp){.pts = i, .seek_ts = i, .ns = i*UINT64_C(1000000000)/meta[2]};
+    m->storage[i] = (Stamp){.pts = i, .seek_ts = i, .ns = i*UINT64_C(1000000000)/meta[2]};
   return true;
 }
 
 #include "video_time.h"
 
-static bool open_movie(Movie *m, const char *path, uint64_t *meta) {
-  if (!strncmp(path, BS_TAKE_PREFIX, sizeof(BS_TAKE_PREFIX)-1))
-    return open_take(m, path, meta);
-#if defined(_WIN32)
-  int fd = bs_media_open_read(path);
+static bool open_decoder(Movie *m, const char *path, CursorSource *source) {
+  int fd = source ? source->fd : movie_open_fd(path);
   if (fd < 0) return false;
-  int64_t length = _filelengthi64(fd);
+  if (!movie_stat(fd, &m->file) || (source && !movie_matches(&source->file, &m->file))) {
+    movie_close_fd(fd);
+    return false;
+  }
   uint8_t *buf = av_malloc(65536);
-  if (buf) m->io = avio_alloc_context(buf, 65536, 0, (void *)(intptr_t)fd, movie_read, NULL, movie_seek);
+  if (buf) m->io = source
+      ? avio_alloc_context(buf, 65536, 0, source, cursor_read, NULL, cursor_seek)
+      : avio_alloc_context(buf, 65536, 0, (void *)(intptr_t)fd, movie_read, NULL, movie_seek);
   if (!m->io) {
     av_free(buf);
-    bs_media_close(fd);
+    movie_close_fd(fd);
     return false;
   }
   m->input = avformat_alloc_context();
-  if (!m->input || length <= 0) return false;
-  uint64_t file_size = (uint64_t)length;
+  if (!m->input) return false;
   m->input->pb = m->io;
   m->input->flags |= AVFMT_FLAG_CUSTOM_IO;
-#else
-  struct stat st;
-  if (stat(path, &st) || !S_ISREG(st.st_mode) || !st.st_size)
-    return false;
-  uint64_t file_size = (uint64_t)st.st_size;
-#endif
+  if (source) {
+    m->input->interrupt_callback = (AVIOInterruptCB){cursor_interrupt, source};
+    m->input->max_streams = CursorStreams;
+    m->input->max_index_size = CursorSamples * sizeof(AVIndexEntry);
+  }
   AVDictionary *options = NULL;
   av_dict_set(&options, "protocol_whitelist", "file", 0);
   int result = avformat_open_input(&m->input, path, av_find_input_format("mov"),
                                    &options);
   av_dict_free(&options);
-  if (result < 0 || avformat_find_stream_info(m->input, NULL) < 0)
+  if (result < 0 || cursor_stopped(source) || m->io->error < 0)
     return false;
+  // A second stream-info probe can decode arbitrary packets and unrelated
+  // tracks. The worker uses the validated foreground parameters instead.
+  if (source) {
+    if (!cursor_tables_fit(m->input)) return false;
+  } else if (avformat_find_stream_info(m->input, NULL) < 0 || m->io->error < 0) {
+    return false;
+  }
   const AVCodec *codec = NULL;
   m->stream =
       av_find_best_stream(m->input, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
@@ -210,6 +212,45 @@ static bool open_movie(Movie *m, const char *path, uint64_t *meta) {
       (s->duration < 0 && s->duration != AV_NOPTS_VALUE) ||
       s->nb_frames < 0 || s->nb_frames > MAX_PICTURES)
     return false;
+  if (source) {
+    const AVCodecParameters *known = source->parameters;
+    if (m->stream != source->stream || m->w != source->w ||
+        m->h != source->h || m->orientation != source->orientation ||
+        p->codec_id != AV_CODEC_ID_H264 || s->nb_frames != (int64_t)source->count ||
+        avformat_index_get_entries_count(s) != (int)source->count ||
+        av_cmp_q(s->time_base, source->time_base) || p->codec_tag != known->codec_tag ||
+        p->extradata_size != known->extradata_size || !p->extradata ||
+        memcmp(p->extradata, known->extradata, known->extradata_size))
+      return false;
+    // The stream's color fallback and decoder must both see the probed
+    // values, including SPS-derived properties absent from the MOV header.
+    if (avcodec_parameters_copy(p, known) < 0) return false;
+  }
+  m->packet = av_packet_alloc();
+  m->frame = av_frame_alloc();
+  m->decoder = avcodec_alloc_context3(codec);
+  if (!m->packet || !m->decoder || !m->frame ||
+      avcodec_parameters_to_context(m->decoder, p) < 0)
+    return false;
+  unsigned cpus = source ? source->threads : bs_rows_cpus();
+  m->decoder->thread_count = (int)(cpus > 8u ? 8u : cpus);
+  if (source) m->decoder->max_pixels = CursorPixels;
+  if (avcodec_open2(m->decoder, codec, NULL) < 0)
+    return false;
+  for (unsigned i = 0; i < m->input->nb_streams; i++)
+    if ((int)i != m->stream)
+      m->input->streams[i]->discard = AVDISCARD_ALL;
+  m->seen=m->last=-1;
+  return true;
+}
+
+static bool open_movie(Movie *m, const char *path, uint64_t *meta) {
+  if (!strncmp(path, BS_TAKE_PREFIX, sizeof(BS_TAKE_PREFIX)-1))
+    return open_take(m, path, meta);
+  if (!open_decoder(m, path, NULL)) return false;
+  uint64_t file_size = m->file.size;
+  AVStream *s = m->input->streams[m->stream];
+  AVCodecParameters *p = s->codecpar;
   // After mov_fix_index applies an edit list (elst), the stream index holds the
   // exact packets av_read_frame emits (including AV_PKT_FLAG_DISCARD pre-roll
   // and post-roll, excluding whole trimmed GOPs), while s->nb_frames keeps the
@@ -221,20 +262,9 @@ static bool open_movie(Movie *m, const char *path, uint64_t *meta) {
   if (initial > MAX_PICTURES)
     return false;
   uint64_t cap = initial > 0 ? initial : 64;
-  m->index = calloc(cap, sizeof(Stamp));
-  m->packet = av_packet_alloc();
-  m->frame = av_frame_alloc();
-  m->decoder = avcodec_alloc_context3(codec);
-  if (!m->index || !m->packet || !m->decoder || !m->frame ||
-      avcodec_parameters_to_context(m->decoder, p) < 0)
-    return false;
-  unsigned cpus = bs_rows_cpus();
-  m->decoder->thread_count = (int)(cpus > 8u ? 8u : cpus);
-  if (avcodec_open2(m->decoder, codec, NULL) < 0)
-    return false;
-  for (unsigned i = 0; i < m->input->nb_streams; i++)
-    if ((int)i != m->stream)
-      m->input->streams[i]->discard = AVDISCARD_ALL;
+  m->storage = calloc(cap, sizeof(Stamp));
+  if (!m->storage) return false;
+  int result;
   uint64_t read = 0;
   bool has_key = false;
   int64_t max_pts = 0, max_pts_dur = 0;
@@ -257,9 +287,9 @@ static bool open_movie(Movie *m, const char *path, uint64_t *meta) {
         if (m->count == cap) {
           if (cap >= MAX_PICTURES) return false;
           uint64_t next = cap <= MAX_PICTURES / 2 ? cap * 2 : MAX_PICTURES;
-          Stamp *grown = realloc(m->index, next * sizeof(Stamp));
+          Stamp *grown = realloc(m->storage, next * sizeof(Stamp));
           if (!grown) return false;
-          m->index = grown;
+          m->storage = grown;
           cap = next;
         }
         if (!m->count || pkt->pts > max_pts) {
@@ -269,7 +299,7 @@ static bool open_movie(Movie *m, const char *path, uint64_t *meta) {
         int64_t seek_ts = pkt->dts != AV_NOPTS_VALUE && pkt->dts < pkt->pts
                               ? pkt->dts
                               : pkt->pts;
-        m->index[m->count++] =
+        m->storage[m->count++] =
             (Stamp){.pts = pkt->pts, .seek_ts = seek_ts, .ns = 0};
       }
     }
@@ -278,15 +308,16 @@ static bool open_movie(Movie *m, const char *path, uint64_t *meta) {
   int final_nidx = avformat_index_get_entries_count(s);
   uint64_t expected =
       final_nidx > 0 ? (uint64_t)final_nidx : (uint64_t)s->nb_frames;
-  if (result != AVERROR_EOF || !m->count || read != expected)
+  if (result != AVERROR_EOF || m->io->error < 0 || !m->count || read != expected)
     return false;
-  qsort(m->index, m->count, sizeof(Stamp), order);
+  qsort(m->storage, m->count, sizeof(Stamp), order);
+  m->index = m->storage;
   bool variable = false;
   for (unsigned i = 1; i < m->count; i++) {
     int64_t ts = m->index[i].pts;
     if (ts <= m->index[i - 1].pts || ts > (__int128)m->index[0].pts + INT64_MAX)
       return false;
-    if (!ticks_to_ns(ts - m->index[0].pts, s->time_base, &m->index[i].ns) ||
+    if (!ticks_to_ns(ts - m->index[0].pts, s->time_base, &m->storage[i].ns) ||
         m->index[i].ns <= m->index[i - 1].ns)
       return false;
     if (i > 1 && ts - m->index[i - 1].pts != m->index[1].pts - m->index[0].pts)
@@ -319,7 +350,6 @@ static bool open_movie(Movie *m, const char *path, uint64_t *meta) {
   meta[10] = m->orientation == 8 ? 0 : m->orientation & 1 ? m->h : m->w;
   meta[11] = m->orientation == 8 ? 0 : m->orientation & 1 ? m->w : m->h;
   meta[12] = m->orientation;
-  m->seen=m->last=-1;
   return m->duration > m->index[m->count - 1].ns;
 }
 uint64_t bloodshot_video_open_slice(const uint8_t *path, uint64_t len,
@@ -390,9 +420,11 @@ uint64_t bloodshot_video_ordinal(uint64_t id, uint64_t ns) {
   Movie *m = lookup(id);
   return m ? 1 + ordinal(m, ns) : 0;
 }
-static bool decode(Movie *m, unsigned i) {
+static bool decode(Movie *m, unsigned i, CursorSource *source) {
   if (m->last == i)
     return true;
+  if (cursor_stopped(source)) return false;
+  unsigned packets = 0;
   int64_t pts = m->index[i].pts;
   if (m->last < 0 || m->last > i || i > m->last + 16) {
     // libavformat's MOV demuxer searches its seek index by DTS. Fragmented
@@ -416,12 +448,13 @@ static bool decode(Movie *m, unsigned i) {
   m->frame_gen = 0;
   AVFrame *f = m->frame;
   for (;;) {
+    if (cursor_stopped(source)) return false;
     int status = avcodec_receive_frame(m->decoder, f);
     if (!status) {
       if (f->flags & AV_FRAME_FLAG_DISCARD)
         continue;
       if (f->best_effort_timestamp < pts) {
-        prefetch(m,i);
+        if (!source) prefetch(m,i);
         continue;
       }
       if (f->best_effort_timestamp != pts || f->width != (int)m->w ||
@@ -432,8 +465,16 @@ static bool decode(Movie *m, unsigned i) {
     if (status != AVERROR(EAGAIN) || m->drain)
       return false;
     for (;;) {
+      if (source && (cursor_stopped(source) || ++packets > CursorPackets ||
+                     (uint64_t)packets * m->w * m->h > CursorWork))
+        return false;
       AVPacket *p = m->packet;
       int ret = av_read_frame(m->input, p);
+      // The demuxer may return a buffered packet or EOF after a read error.
+      // Never replace a healthy cursor with a damaged read-ahead queue.
+      if (source && (cursor_stopped(source) || m->io->error < 0 ||
+                     (ret >= 0 && (p->flags & AV_PKT_FLAG_CORRUPT))))
+        return false;
       if (ret == AVERROR_EOF) {
         m->drain = true;
         m->decoder->skip_frame = AVDISCARD_DEFAULT;
@@ -449,7 +490,7 @@ static bool decode(Movie *m, unsigned i) {
         // unless reverse-scrub prefetch wants to populate the backstep ring.
         // Restrict to H.264, where nal_ref_idc == 0 is never referenced; HEVC
         // and VVC *_N pictures can still be referenced by higher sublayers.
-        bool keep_all = ring.owner == m->id && ring.reverse && m->reversing;
+        bool keep_all = !source && ring.owner == m->id && ring.reverse && m->reversing;
         bool can_skip = m->decoder->codec_id == AV_CODEC_ID_H264;
         m->decoder->skip_frame =
             (can_skip && !keep_all && p->pts != AV_NOPTS_VALUE && p->pts < pts)
@@ -464,6 +505,7 @@ static bool decode(Movie *m, unsigned i) {
         break;
     }
   }
+  if (cursor_stopped(source)) return false;
   if (!m->pixels)
     m->pixels = av_malloc(m->w * m->h * 4 + AV_INPUT_BUFFER_PADDING_SIZE);
   if (!m->pixels)
@@ -527,6 +569,27 @@ static bool convert(Movie *m,uint8_t *pixels) {
   return bs_video_bgra_to_bt709(pixels, (size_t)m->w * m->h, trc, prim,
                                 associated(m));
 }
+#include "video_cursor.h"
+
+uint32_t bloodshot_video_preroll_enabled(void) {
+  const char *flag = getenv("BLOODSHOT_PREVIEW_PREROLL");
+  return allow_back && flag && !strcmp(flag, "1");
+}
+void bloodshot_video_preroll_frame(uint64_t frame) {
+  preview_frame = frame;
+}
+void bloodshot_video_preroll_cancel(void) {
+  cancel_cursor();
+}
+void bloodshot_video_preroll_hint(uint64_t id, uint64_t ns, uint64_t frame) {
+  Movie *m = &movies[id % SLOTS];
+  if (!allow_back || !id || m->id != id || m->take || frame <= preview_frame) {
+    cancel_cursor();
+    return;
+  }
+  hint_cursor(m, ordinal(m, ns), frame);
+}
+
 // m->last belongs to the forward decoder, not the most recent display.
 // A ring hit must not move its cursor or change its current AVFrame.
 static Picture present(Movie *m,unsigned i) {
@@ -540,7 +603,10 @@ static Picture present(Movie *m,unsigned i) {
   }
   const Picture *p=back_step(m,i);
   if (p) {m->seen=i; return *p;}
-  if (!decode(m,i)) return (Picture){0};
+  // Other layers can use the same reader earlier in this frame.
+  if (pending_cursor && cursor_matches(m, i, preview_frame))
+    adopt_cursor(m, i, preview_frame);
+  if (!decode(m,i,NULL)) return (Picture){0};
   m->seen=i;
   return (Picture){m->pixels,m->frame_gen,i+1,associated(m)};
 }

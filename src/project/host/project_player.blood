@@ -106,8 +106,107 @@ priv fn project_active(player: ProjectPlayer, frame: u64) -> [u64] {
 priv fn run_ids(runs: [ProjectRun], ids: [u64], frame: u64) -> [u64] {
     let next = runs.partition_point { run: ProjectRun => run.at <= frame }
     if next == 0 { return ids[0..0] }
-    let end = if next < runs.len { runs[next].offset } else { ids.len }
-    ids[runs[next - 1].offset..end]
+    project_run_ids(runs, ids, next - 1)
+}
+
+priv fn project_run_ids(runs: [ProjectRun], ids: [u64], index: u64) -> [u64] {
+    let end = if index + 1 < runs.len { runs[index + 1].offset } else { ids.len }
+    ids[runs[index].offset..end]
+}
+
+/// A movie's first visible picture. The reader handle belongs to the project session.
+@derive(Copy)
+priv struct ProjectPreroll {
+    priv frame: u64
+    priv handle: u64
+    priv t_ns: u64
+}
+
+/// Use the manifest that produced this player and clear previous on reload or
+/// piece requests. Only predict single samples: shutter taps can disagree on visibility.
+priv fn project_preroll(project: ProjectManifest, player: ProjectPlayer, previous: Option<u64>, frame: u64)
+    -> Option<ProjectPreroll> {
+    let .Some(last) = previous else { return .None }
+    if frame <= last || frame - last != 1 || frame < project.start || frame >= project.end { return .None }
+    if project.shutter_samples > 1u8 && project.shutter_deg > 0u16 { return .None }
+    let stop = std.num.min<u64>(project.end, std.u64.saturating_add(frame, 25))
+    let runs = player.runs.view_of()
+    let next = runs.partition_point { run: ProjectRun => run.at <= frame }
+    let first = if next == 0 { 0u64 } else { next - 1 }
+    let best: Option<(u64, u64)> = .None
+    // Visit each layer once, including those still hidden at the current frame.
+    // Across all layers at most (1 + 24) * LAYER_MAX poses can be sampled.
+    for i in first..runs.len {
+        let at = std.num.max<u64>(frame, runs[i].at)
+        if at >= stop { break }
+        if best is .Some(b) && at > b.0 { break }
+        for id in project_run_ids(runs, player.ids.view_of(), i) {
+            let layer = player.layers[id]
+            if layer.end <= at || (at > frame && layer.at != at) { continue }
+            if layer.slot >= player.plates.len() || player.styles[id].glyph.is_some() { continue }
+            let file = project.clips[layer.index].file
+            if project.files[file].starts_with("motion-take:") { continue }
+            let end = std.num.min<u64>(stop, layer.end)
+            for picture in at..end {
+                // IDs are in painter order, including ties across different starts.
+                if best is .Some(b) && (picture > b.0 || (picture == b.0 && id >= b.1)) { break }
+                if !project_movie_visible(player, id, picture) { continue }
+                if picture > frame { best = .Some((picture, id)) }
+                break
+            }
+        }
+    }
+    let .Some((picture, id)) = best else { return .None }
+    let layer = player.layers[id]
+    .Some(ProjectPreroll {
+        frame: picture, handle: player.plates[layer.slot].handle
+        t_ns: project_movie_ns(player, id, picture - layer.at)
+    })
+}
+
+priv fn project_movie_visible(player: ProjectPlayer, id: u64, picture: u64) -> bool {
+    let layer = player.layers[id]
+    let style = player.styles[id]
+    let whole = picture - layer.at
+    let frame = picture.to_f64()
+    let curve = project_curve_frame(style, whole, whole.to_f64(), 0.0)
+    let outer = if style.isolation == 0u32 { bloodshot.gpu.LayerTransform {} }
+        else { player.groups.outer_pose(style.isolation, frame) }
+    let .Some((_, alpha, _)) = project_layer_pose(player, id, frame, whole, 0.0, style.transform.sample(curve), outer)
+        else { return false }
+    // Stage.video_clipped also culls the residual alpha of very faint fades.
+    alpha > 0.001
+}
+
+priv fn project_curve_frame(style: ProjectStyle, whole: u64, local: f64, phase: f64) -> f64 {
+    if style.curve_duration == 0 { return local }
+    let tap = (style.curve_in + whole).to_f64() + phase
+    std.f64.min((style.curve_duration - 1).to_f64(), std.f64.max(0.0, tap))
+}
+
+/// Pure draw eligibility, including singular parent chains and the pin's loss policy.
+priv fn project_layer_pose(player: ProjectPlayer, id: u64, frame: f64, whole: u64, phase: f64,
+    child: bloodshot.gpu.LayerTransform, outer: bloodshot.gpu.LayerTransform)
+    -> Option<(bloodshot.gpu.LayerTransform, f32, Option<bloodshot.gpu.LayerEffect>)> {
+    let layer = player.layers[id]
+    let style = player.styles[id]
+    if style.isolation != 0u32 {
+        if !(outer.opacity > 0.0) || !(bloodshot.gpu.LayerTransform { opacity: 1.0, ..outer }).visible() { return .None }
+    }
+    let pose = player.groups.pose(style.parent, frame, child)
+    let fade = pose.blended(style.blend).faded(layer.opacity)
+    if !(fade.opacity > 0.0) || !(bloodshot.gpu.LayerTransform { opacity: 1.0, ..fade }).visible() { return .None }
+    let warp: Option<bloodshot.gpu.LayerEffect> = .None
+    if style.pin is .Some(pin) {
+        let src = if layer.crop.w > 0.0 { layer.crop } else { layer.rect }
+        warp = pin.sample_tap(whole, phase, src)
+        if warp.is_none() { return .None }
+    }
+    // LayerComp culls group opacity <= 0.002, still visible in sRGB over black.
+    // For those last fade steps carry the remainder on the picture instead.
+    let (group, alpha) = if fade.visible() { (fade, 1.0f32) }
+        else { (bloodshot.gpu.LayerTransform { opacity: 0.01, ..fade }, fade.opacity * 100.0) }
+    .Some((group, alpha, move warp))
 }
 
 // The film shutter holds frame fixed and varies t_ns around its nominal centre.
@@ -162,10 +261,7 @@ impl Painter for ProjectPlayer {
                         delta = phase
                     }
                 }
-                let curve = if style.curve_duration == 0 { local } else {
-                    let tap = (style.curve_in + whole).to_f64() + phase
-                    std.f64.min((style.curve_duration - 1).to_f64(), std.f64.max(0.0, tap))
-                }
+                let curve = project_curve_frame(style, whole, local, phase)
                 let child = style.transform.sample(curve)
                 if style.adjustment {
                     let strength = layer.opacity * child.opacity
@@ -181,26 +277,12 @@ impl Painter for ProjectPlayer {
                 let ticks = project_ticks(clock, whole).to_f64() + (if clock.reverse { -delta } else { delta }) * clock.step.to_f64()
                 let source = ticks / clock.scale.to_f64()
                 // A hidden matte records coverage in child coordinates, never parent ink.
-                if style.isolation != 0u32 {
-                    if style.isolation != current {
-                        current = style.isolation
-                        outer = player.groups.outer_pose(current, frame)
-                    }
-                    if !(outer.opacity > 0.0) || !(bloodshot.gpu.LayerTransform { opacity: 1.0, ..outer }).visible() { continue }
+                if style.isolation != 0u32 && style.isolation != current {
+                    current = style.isolation
+                    outer = player.groups.outer_pose(current, frame)
                 }
-                let pose = player.groups.pose(style.parent, frame, child)
-                let fade = pose.blended(style.blend).faded(layer.opacity)
-                if !(fade.opacity > 0.0) || !(bloodshot.gpu.LayerTransform { opacity: 1.0, ..fade }).visible() { continue }
-                let warp: Option<bloodshot.gpu.LayerEffect> = .None
-                if style.pin is .Some(pin) {
-                    let src = if layer.crop.w > 0.0 { layer.crop } else { layer.rect }
-                    warp = pin.sample_tap(whole, phase, src)
-                    if warp.is_none() { continue }
-                }
-                // LayerComp culls group opacity <= 0.002, still visible in sRGB over black.
-                // For those last fade steps carry the remainder on the picture instead.
-                let (group, alpha) = if fade.visible() { (fade, 1.0f32) }
-                    else { (bloodshot.gpu.LayerTransform { opacity: 0.01, ..fade }, fade.opacity * 100.0) }
+                let .Some((group, alpha, warp)) = project_layer_pose(player, id, frame, whole, phase, child, outer)
+                    else { continue }
                 // Pre-comp layers rasterize into a canvas-sized buffer before LayerComp applies
                 // `group`. Shift off-canvas rest rects into the buffer and compensate on `group`
                 // so clips translated into view are not clipped before their transform.
@@ -275,8 +357,7 @@ impl Painter for ProjectPlayer {
                     stage.video_clipped(player.exr_plates[si], pic, image_rect, draw_crop, alpha, false)
                 } else {
                     // One presentation-time plate per output frame, moved at each tap.
-                    let ns = if layer.picture_clock { player.starts[layer.slot][layer.clock.first + whole] }
-                        else { std.u64.saturating_add(project_plate_ns(layer, style, whole), layer.pts_bias_ns) }
+                    let ns = project_movie_ns(player, id, whole)
                     stage.video_clipped(player.plates[layer.slot], ns, image_rect, draw_crop, alpha, false)
                 }
                 for i in 0..style.before_pin {

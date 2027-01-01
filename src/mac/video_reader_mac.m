@@ -73,6 +73,14 @@ BLOODSHOT_EXPORT void bloodshot_video_preview_cache(uint32_t enabled) {
     g_allow_back = enabled != 0;
 }
 
+// The speculative cursor currently uses the FFmpeg reader only.
+BLOODSHOT_EXPORT uint32_t bloodshot_video_preroll_enabled(void) { return 0; }
+BLOODSHOT_EXPORT void bloodshot_video_preroll_frame(uint64_t frame) { (void)frame; }
+BLOODSHOT_EXPORT void bloodshot_video_preroll_hint(uint64_t handle, uint64_t ns, uint64_t frame) {
+    (void)handle; (void)ns; (void)frame;
+}
+BLOODSHOT_EXPORT void bloodshot_video_preroll_cancel(void) {}
+
 // Charge padding and the entire backing allocation, rounded up to a VM page. Never
 // retain a surface we cannot price, even if its visible rectangle would fit.
 static size_t video_surface_bytes(CVPixelBufferRef pixels) {

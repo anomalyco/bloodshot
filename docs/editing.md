@@ -211,6 +211,26 @@ Use an upright, full-frame still with source `in: 0`, normal speed, unit opacity
 and no alignment, fades, transforms, effects or special blending. Other image
 placements, JPEGs and numbered sequences still require the native compositor.
 
+## Prepare the next cut during preview
+
+On Linux and Windows, try the experimental H.264 preview option for edits
+where cuts land far from a keyframe. Start a new session with:
+
+```sh
+BLOODSHOT_PREVIEW_PREROLL=1 ./scripts/bloodshot project preview target/edit.json
+```
+
+After consecutive forward frame requests, the resident BGRA renderer looks
+ahead up to 24 timeline frames. It can prepare one upcoming movie picture
+on a separate decoder, including a cut back into the current file. At the
+cut it uses the prepared decoder only if the reader, picture and timeline
+frame match and decoding has finished. Otherwise it decodes as usual.
+
+This costs extra CPU and memory during playback. A seek, reload or piece
+request cancels pending work. Linear previews, multi-sample shutters and
+macOS skip preparation. To compare, restart without the variable and check
+the `frame_hash` and response time at each cut and on the following frame.
+
 ## Import a numbered image sequence
 
 To import a numbered PNG or JPEG sequence as one clip without a lossy intermediate encode,
