@@ -2,11 +2,15 @@
 //   - Feeds scene-linear RGBA32F backdrops into `bs_expose` (`src/linux/negative.c`) for `.blood`
 //     films (AgX + bloom + halation + transparent Stage overlay composited in display-linear light).
 //   - Binds scene-linear associated RGBA16F plates as straight sRGB RGBA8 external images for
-//     `edit.json` (no double-gamma, no dark alpha fringes).
+//     `edit.json` (no double-gamma, no dark alpha fringes). Linux can also
+//     sample the matching image-sequence decode directly on deep layers.
 #define _GNU_SOURCE
 #include "../exr_plate_core.h"
 #include "../gpu/color_transfer_abi.h"
 #include "rows.h"
+#if defined(__linux__)
+#include "sequence_layer.h"
+#endif
 
 enum { EP_PAR_PIXELS = 16384u };
 
@@ -129,18 +133,143 @@ static void ep_bind_row(void *ctx, unsigned y) {
     }
 }
 
+#if defined(__linux__)
+// Protected by the plate mutex. While resident, the ordinary decoder cache
+// owns the allocation. On eviction or close, only live canvas pins keep it.
+struct BsSequenceDecode {
+    BsHalf *pixels;
+    uint64_t handle, picture;
+    BsEpStat stat;
+    size_t bytes, pins;
+    bool displaced;
+};
+
+// Two displaced 4096x2048 RGBA16F plates across all canvases. Oversize
+// overlaps can still draw via the UI if transformed; exact layers fail closed.
+static const size_t sequence_limit = 128u << 20;
+static size_t sequence_bytes;
+
+static void bs_sequence_displace(BsSequenceDecode *decode) {
+    if (!decode->pins || decode->bytes > sequence_limit - sequence_bytes) {
+        free(decode->pixels);
+        decode->pixels = NULL;
+        if (!decode->pins) free(decode);
+        return;
+    }
+    decode->displaced = true;
+    sequence_bytes += decode->bytes;
+}
+
+void bs_sequence_release(BsSequenceLayer *layer) {
+    BsSequenceDecode *decode = layer->decode;
+    if (!decode) return;
+    *layer = (BsSequenceLayer){0};
+    bs_ep_lock();
+    --decode->pins;
+    if (!decode->pins && (decode->displaced || !decode->pixels)) {
+        if (decode->displaced) sequence_bytes -= decode->bytes;
+        free(decode->pixels);
+        free(decode);
+    }
+    bs_ep_unlock();
+}
+
+// Only search the selected canvas's live pins. Leave the decoder's resident
+// picture alone: A-B-A-B then needs one displaced A and one resident B.
+static const BsSequenceLayer *sequence_reuse_locked(const BsEpSlot *s, uint64_t handle,
+                                                    uint64_t picture, uint64_t host) {
+    if (!s || !s->is_image || picture >= s->count) return NULL;
+    BsEpStat st = {0};
+    bool checked = false;
+    for (uint32_t i = 1; i <= 64; ++i) {
+        const BsSequenceLayer *pin = bs_sequence_slot(i);
+        if (!pin || pin->host != host || !pin->decode) continue;
+        const BsSequenceDecode *d = pin->decode;
+        if (!d->displaced || d->handle != handle || d->picture != picture) continue;
+        if (!checked) {
+            char path[BS_EP_PATH_MAX];
+            if (!bs_ep_file_stat(s, picture, path, sizeof path, &st, NULL, 0)) return NULL;
+            checked = true;
+        }
+        if (!memcmp(&d->stat, &st, sizeof st)) return pin;
+    }
+    return NULL;
+}
+
+typedef struct {
+    const BsHalf *src;
+    float *dst;
+    uint32_t width;
+} EpLinearJob;
+
+static void ep_linear_row(void *ctx, unsigned y) {
+    const EpLinearJob *job = ctx;
+    const size_t start = (size_t)y * job->width * 4u;
+    for (size_t i = start; i < start + job->width * 4u; ++i)
+        job->dst[i] = bs_float_from_half(job->src[i]);
+}
+
+bool bs_sequence_linear(BsSequenceLayer layer, float *out) {
+    bs_ep_lock();
+    bool available = layer.decode->pixels != NULL;
+    if (available) {
+        EpLinearJob job = {layer.decode->pixels, out, layer.w};
+        if ((uint64_t)layer.w * layer.h >= EP_PAR_PIXELS) bs_rows(layer.h, ep_linear_row, &job);
+        else for (uint32_t y = 0; y < layer.h; ++y) ep_linear_row(&job, y);
+    }
+    bs_ep_unlock();
+    return available;
+}
+#endif
+
 uint64_t bloodshot_exr_plate_bind(
     uint64_t handle, uint64_t picture, uint64_t host, uint64_t high, uint64_t slot) {
     if ((!host && !high) || !slot || slot > 64)
         return bs_linux_error("invalid EXR plate external slot or host");
+#if defined(__linux__)
+    BsSequenceLayer *layer = high ? NULL : bs_sequence_slot((uint32_t)slot);
+    if (layer) bs_sequence_release(layer);
+#endif
     char err[256] = {0};
     bs_ep_lock();
     uint32_t w = 0, h = 0;
-    const BsHalf *src = bs_ep_fetch_locked(handle, picture, 0, 0, &w, &h, NULL, err, sizeof err);
+    const BsHalf *src = NULL;
+#if defined(__linux__)
+    BsEpSlot *s = bs_ep_get_locked(handle, NULL, 0);
+    const BsSequenceLayer *reuse = layer ? sequence_reuse_locked(s, handle, picture, host) : NULL;
+    if (reuse) {
+        src = reuse->decode->pixels;
+        w = reuse->w;
+        h = reuse->h;
+    }
+#endif
+    if (!src) src = bs_ep_fetch_locked(handle, picture, 0, 0, &w, &h, NULL, err, sizeof err);
     if (!src) { bs_ep_unlock(); return bs_linux_error(err); }
     uint8_t *rgba = malloc((size_t)w * (size_t)h * 4u);
     if (!rgba) { bs_ep_unlock(); return bs_linux_error("out of memory"); }
     size_t n = (size_t)w * (size_t)h;
+#if defined(__linux__)
+    if (reuse) {
+        ++reuse->decode->pins;
+        *layer = *reuse;
+    } else if (layer && s && s->is_image && bs_sequence_size(w, h)) {
+        if (!s->sequence) {
+            s->sequence = calloc(1, sizeof *s->sequence);
+            if (!s->sequence) {
+                free(rgba);
+                bs_ep_unlock();
+                return bs_linux_error("cannot pin image sequence decode");
+            }
+            s->sequence->pixels = s->dec_px;
+            s->sequence->handle = handle;
+            s->sequence->picture = picture;
+            s->sequence->stat = s->dec_stat;
+            s->sequence->bytes = n * 8u;
+        }
+        ++s->sequence->pins;
+        *layer = (BsSequenceLayer){host, s->sequence, w, h};
+    }
+#endif
     EpBindJob job = {src, rgba, w};
     if ((uint64_t)w * h >= EP_PAR_PIXELS) bs_rows(h, ep_bind_row, &job);
     else for (uint32_t y = 0; y < h; y++) ep_bind_row(&job, y);
@@ -150,5 +279,8 @@ uint64_t bloodshot_exr_plate_bind(
                        : bs_host_image(host, 0x80000000u | (uint32_t)slot, rgba, n * 4u, w, h);
     bs_video_bind_invalidate_slot(high != 0, high ? high : host, (uint32_t)slot);
     free(rgba);
+#if defined(__linux__)
+    if (!ok && layer) bs_sequence_release(layer);
+#endif
     return ok;
 }

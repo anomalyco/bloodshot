@@ -9,10 +9,16 @@ uint64_t bloodshot_canvas_select(uint32_t slot) {
 }
 void bloodshot_canvas_release_children(void) {
   selected = 0;
+#if defined(__linux__)
+  bloodshot_canvas_release_sequences();
+#endif
   prefilter_release();
   drop_pictures();
   memset(frame.links, 0, sizeof frame.links);
   for (selected = ChildMax; selected; --selected) {
+#if defined(__linux__)
+    bloodshot_canvas_release_sequences();
+#endif
     clear_group();
     clear_jobs();
     reset();

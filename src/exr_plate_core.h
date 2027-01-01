@@ -94,6 +94,9 @@ typedef struct {
     BsEpStat dec_stat;
     uint32_t dec_w, dec_h;
     BsHalf *dec_px;
+#if defined(__linux__)
+    struct BsSequenceDecode *sequence;
+#endif
     uint64_t version; // bumped whenever STREAM_DIRECT / STREAM_FD content changes
 } BsEpSlot;
 
@@ -194,6 +197,21 @@ static inline void bs_ep_clear_stream_paths(BsEpSlot *s) {
     }
 }
 
+#if defined(__linux__)
+static void bs_sequence_displace(struct BsSequenceDecode *decode);
+#endif
+
+static inline void bs_ep_drop_decode(BsEpSlot *s) {
+#if defined(__linux__)
+    if (s->sequence) {
+        bs_sequence_displace(s->sequence);
+        s->sequence = NULL;
+        return;
+    }
+#endif
+    free(s->dec_px);
+}
+
 static inline void bs_ep_free_slot(BsEpSlot *s) {
     free(s->head);
     free(s->tail);
@@ -210,7 +228,7 @@ static inline void bs_ep_free_slot(BsEpSlot *s) {
     free(s->cam_digest);
     bs_ep_clear_stream_paths(s);
     free(s->stream_paths);
-    free(s->dec_px);
+    bs_ep_drop_decode(s);
     *s = (BsEpSlot){0};
 }
 
@@ -524,6 +542,27 @@ static inline bool bs_ep_prefetch(uint64_t handle, uint64_t first, uint64_t coun
     return ok;
 }
 
+// Caller has validated picture against the source count. Resolve file-backed
+// pictures identically for the resident decode and any outstanding layer pins.
+static inline bool bs_ep_file_stat(const BsEpSlot *s, uint64_t picture, char *path,
+                                   size_t size, BsEpStat *st, char *err, size_t cap) {
+    int len = -1;
+    if (s->kind == BS_EP_STILL) len = snprintf(path, size, "%s", s->head);
+    else if (s->kind == BS_EP_LIST) len = snprintf(path, size, "%s", s->list_paths[picture]);
+    else {
+        int64_t v = s->origin + (int64_t)picture;
+        if (s->hash_width) {
+            uint64_t mag = v < 0 ? (uint64_t)(-(v + 1)) + 1u : (uint64_t)v;
+            len = snprintf(path, size, "%s%s%0*llu%s", s->head, v < 0 ? "-" : "",
+                           (int)s->hash_width, (unsigned long long)mag, s->tail);
+        } else if (s->unsigned_conv) len = snprintf(path, size, s->head, (unsigned long long)v);
+        else len = snprintf(path, size, s->head, (long long)v);
+    }
+    if (len <= 0 || (size_t)len >= size) return bs_ep_fail(err, cap, "EXR plate path too long");
+    if (!bs_ep_stat_of(path, st)) return bs_ep_fail(err, cap, "EXR plate %s missing or not a regular file", path);
+    return true;
+}
+
 // Caller holds g_ep_mu. Returns decoded associated scene-linear RGBA16F pointer owned by slot.
 static inline const BsHalf *bs_ep_fetch_locked(uint64_t handle, uint64_t picture,
                                                uint32_t hint_w, uint32_t hint_h,
@@ -567,20 +606,7 @@ static inline const BsHalf *bs_ep_fetch_locked(uint64_t handle, uint64_t picture
             return s->dec_px;
         }
     } else {
-        int len = -1;
-        if (s->kind == BS_EP_STILL) len = snprintf(path, sizeof path, "%s", s->head);
-        else if (s->kind == BS_EP_LIST) len = snprintf(path, sizeof path, "%s", s->list_paths[picture]);
-        else {
-            int64_t v = s->origin + (int64_t)picture;
-            if (s->hash_width) {
-                uint64_t mag = v < 0 ? (uint64_t)(-(v + 1)) + 1u : (uint64_t)v;
-                len = snprintf(path, sizeof path, "%s%s%0*llu%s", s->head, v < 0 ? "-" : "",
-                               (int)s->hash_width, (unsigned long long)mag, s->tail);
-            } else if (s->unsigned_conv) len = snprintf(path, sizeof path, s->head, (unsigned long long)v);
-            else len = snprintf(path, sizeof path, s->head, (long long)v);
-        }
-        if (len <= 0 || (size_t)len >= sizeof path) { bs_ep_fail(err, cap, "EXR plate path too long"); return NULL; }
-        if (!bs_ep_stat_of(path, &st)) { bs_ep_fail(err, cap, "EXR plate %s missing or not a regular file", path); return NULL; }
+        if (!bs_ep_file_stat(s, picture, path, sizeof path, &st, err, cap)) return NULL;
         if (s->has_decoded && s->dec_pic == picture && memcmp(&s->dec_stat, &st, sizeof st) == 0) {
             *out_w = s->dec_w;
             *out_h = s->dec_h;
@@ -607,7 +633,7 @@ static inline const BsHalf *bs_ep_fetch_locked(uint64_t handle, uint64_t picture
         dec_w = info.width;
         dec_h = info.height;
     }
-    free(s->dec_px);
+    bs_ep_drop_decode(s);
     s->dec_px = px;
     s->dec_w = dec_w;
     s->dec_h = dec_h;
