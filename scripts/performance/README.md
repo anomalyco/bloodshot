@@ -138,6 +138,17 @@ The output directory must be new. `--all` compiles light (1 kg), heavy (20 kg), 
 
 Three.js samples the actual GLB at both keys and half steps. Khronos checks the container.
 
+For directed transfers, `compile` also writes `grip_clearance` in `<clip>.json`. This Blood
+check uses the welded stock hand vertices, float32 bind positions and local animation channels
+at export. It samples every locked key and each midpoint with both neighbours locked.
+`samples[].frame` is a zero-based frame at 30 Hz. Each hand reports `inside` (vertices strictly
+inside the nominal Box), `penetrating` (deeper than 6 mm), `depth_m` (maximum inward depth),
+`gap_m` (nearest distance if separated) and `vertex` (the corresponding GLB vertex index).
+`ok` requires a lock and both hands within 6 mm of contact at every sample. A failed check
+leaves the clip available for review. This measures vertices against the nominal rectangular
+carton, ignoring bevels and tape. The separate Three.js `grip_m` and `grip_half_m` checks
+measure palm markers and do not re-evaluate this export-time report.
+
 The native loader reads `motion1 N fps joints` and N rows of `flags x y z …` in `body.NAMES` order, at seven decimal places. Flag bits 1/2/4 indicate left sole, right sole and both hands. Load once with `bloodshot.load_performance(path)` in the host. `take.joint_at(bloodshot.PerfJoint.Box.index(), t_ns)` and `take.contacts_at(t_ns)` query the same scene time, including subframes. `bloodshot.Performer.shot` projects positions to stage points. See `src/character/rig/performance.blood`, `src/stage/performer.blood` and `src/host/character/performance.blood`.
 
 ## Reproduce the checks
