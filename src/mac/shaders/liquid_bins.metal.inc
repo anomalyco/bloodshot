@@ -10,6 +10,7 @@ struct LiquidParams {
     float4 extentWalls, originH, gravityRho, fluid, step, solve;
     uint count, solids;
     float elapsed, contact;
+    float4 carreau, carreauExtra;
 };
 
 inline float3 liquid_grid(constant LiquidParams &l, float3 p) {

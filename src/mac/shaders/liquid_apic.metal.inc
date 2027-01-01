@@ -138,6 +138,158 @@ kernel void liquid_diffuse(constant SpUni &u [[buffer(0)]], device const uint *n
     f[i].star = float3(f[i].star) + float3(f[i].area)*mu*lap;
 }
 
+// Overflow-safe Carreau-Yasuda viscosity (Carreau 1972 is a = 2):
+//   mu(g) = mu_inf + (mu_0 - mu_inf) * (1 + (lambda * g)^a)^((n - 1) / a)
+// Clamped to [0, mu_cap] so explicit diffusion stays strictly monotone even
+// for shear-thickening (n > 1) fluids at arbitrarily large shear rates.
+inline float liquid_carreau(float4 c, float a, float g, float mu_cap) {
+    float m0 = c.x, mi = c.y, lam = c.z, n = c.w;
+    if (!(g > 0.0f) || !(lam > 0.0f) || m0 == mi || n == 1.0f) return clamp(m0, 0.0f, mu_cap);
+    if (!isfinite(g)) return n > 1.0f ? (m0 > mi ? mu_cap : 0.0f) : clamp(mi, 0.0f, mu_cap);
+    float log_lg = log(lam) + log(g);
+    float al = a * log_lg;
+    float log_factor;
+    if (al > 40.0f) {
+        log_factor = (n - 1.0f) * log_lg;
+    } else if (al < -40.0f) {
+        log_factor = 0.0f;
+    } else {
+        log_factor = ((n - 1.0f) / a) * log(1.0f + exp(al));
+    }
+    if (log_factor > 80.0f) return m0 > mi ? mu_cap : 0.0f;
+    float factor = log_factor < -80.0f ? 0.0f : exp(log_factor);
+    float mu = mi + (m0 - mi) * factor;
+    if (!isfinite(mu)) return (m0 > mi && n > 1.0f) ? mu_cap : clamp(mi, 0.0f, mu_cap);
+    return clamp(mu, 0.0f, mu_cap);
+}
+
+inline float liquid_face_sample(device const LiquidFaces *f, device const uint *support,
+                                uint c, uint a, float fallback, float no_slip) {
+    float w = float3(f[c].area)[a];
+    float solid_v = mix(fallback, float3(f[c].wall)[a], no_slip);
+    float fluid_v = (support[c] & (1u << a)) ? float3(f[c].before)[a] : fallback;
+    return mix(solid_v, fluid_v, w);
+}
+
+// Centered tangential difference (before dividing by h) of face component `a`
+// at cell `c` along orthogonal axis `b != a`, matching CPU `viscosity.blood`.
+inline float liquid_tdiff(device const uint *nbr, constant LiquidParams &l,
+                          device const LiquidFaces *f, device const uint *support,
+                          uint c, int3 g, uint a, uint b) {
+    float w = float3(f[c].area)[a];
+    float fc = w <= 0.0f ? float3(f[c].wall)[a] : float3(f[c].before)[a];
+    float no_slip = l.solve.w;
+    float refl = (1.0f - 2.0f * no_slip) * fc;
+    uint walls = uint(l.extentWalls.w);
+    float fm = fc, fp = fc;
+    if (g[b] <= 0 && (walls & (1u << (2u * b)))) {
+        fm = refl;
+    } else {
+        uint cm = liquid_adj(nbr, c, 2u * b);
+        if (cm < SP_CODE) fm = liquid_face_sample(f, support, cm, a, fc, no_slip);
+    }
+    if (g[b] + 1 >= int(l.extentWalls[b]) && (walls & (1u << (2u * b + 1u)))) {
+        fp = refl;
+    } else {
+        uint cp = liquid_adj(nbr, c, 2u * b + 1u);
+        if (cp < SP_CODE) fp = liquid_face_sample(f, support, cp, a, fc, no_slip);
+    }
+    return 0.5f * (fp - fm);
+}
+
+// Per-cell effective dynamic viscosity mu(gamma_dot) from the symmetric
+// strain-rate tensor D = 0.5 * (grad u + (grad u)^T), gamma_dot = sqrt(2 D:D).
+kernel void liquid_viscosity(constant SpUni &u [[buffer(0)]], device const uint *nbr [[buffer(2)]],
+                             device const uint *bco [[buffer(3)]], constant LiquidParams &l [[buffer(4)]],
+                             device const LiquidFaces *f [[buffer(11)]], device const float *phi [[buffer(13)]],
+                             device float *mu_out [[buffer(16)]], device const uint *support [[buffer(18)]],
+                             uint i [[thread_position_in_grid]]) {
+    float mu_cap = l.carreauExtra.z;
+    if (phi[i] >= 0.0f) {
+        mu_out[i] = clamp(l.carreau.x, 0.0f, mu_cap);
+        return;
+    }
+    int3 g = liquid_coord(bco, i) - 2;
+    float inv_h = 1.0f / u.h;
+    float grad[3][3];
+    for (uint a = 0; a < 3; ++a) {
+        uint ip = liquid_adj(nbr, i, 2u * a + 1u);
+        bool lo_ok = ((support[i] & (1u << a)) != 0u) || float3(f[i].area)[a] <= 0.0f;
+        bool hi_ok = ip < SP_CODE && (((support[ip] & (1u << a)) != 0u) || float3(f[ip].area)[a] <= 0.0f);
+        float u_lo = float3(f[i].area)[a] <= 0.0f ? float3(f[i].wall)[a] : float3(f[i].before)[a];
+        float u_hi = ip < SP_CODE ? (float3(f[ip].area)[a] <= 0.0f ? float3(f[ip].wall)[a] : float3(f[ip].before)[a]) : u_lo;
+        grad[a][a] = (lo_ok && hi_ok) ? (u_hi - u_lo) * inv_h : 0.0f;
+        for (uint b = 0; b < 3; ++b) {
+            if (b == a) continue;
+            float t0 = lo_ok ? liquid_tdiff(nbr, l, f, support, i, g, a, b) : 0.0f;
+            float t1 = hi_ok ? liquid_tdiff(nbr, l, f, support, ip, g, a, b) : 0.0f;
+            float t = (lo_ok && hi_ok) ? 0.5f * (t0 + t1) : (lo_ok ? t0 : (hi_ok ? t1 : 0.0f));
+            grad[a][b] = t * inv_h;
+        }
+    }
+    float dxy = 0.5f * (grad[0][1] + grad[1][0]);
+    float dxz = 0.5f * (grad[0][2] + grad[2][0]);
+    float dyz = 0.5f * (grad[1][2] + grad[2][1]);
+    float d2 = grad[0][0]*grad[0][0] + grad[1][1]*grad[1][1] + grad[2][2]*grad[2][2]
+             + 2.0f * (dxy*dxy + dxz*dxz + dyz*dyz);
+    float gamma_dot = sqrt(max(2.0f * d2, 0.0f));
+    mu_out[i] = liquid_carreau(l.carreau, l.carreauExtra.x, gamma_dot, mu_cap);
+}
+
+inline float liquid_face_mu(device const uint *nbr, device const float *phi,
+                            device const float *mu_cell, uint i, uint a, thread bool &wet) {
+    bool wi = phi[i] < 0.0f;
+    uint im = liquid_adj(nbr, i, 2u * a);
+    bool wm = im < SP_CODE && phi[im] < 0.0f;
+    wet = wi || wm;
+    if (wi && wm) return 0.5f * (mu_cell[i] + mu_cell[im]);
+    return wm ? mu_cell[im] : mu_cell[i];
+}
+
+// Conservative explicit variable-viscosity diffusion: div(mu grad u) with
+// symmetric staggered-face conductances bounded by mu_cap = rho h^2 / (6 dt).
+// Reduces identically to `liquid_diffuse` when `mu_cell` is uniform.
+kernel void liquid_diffuse_var(constant SpUni &u [[buffer(0)]], device const uint *nbr [[buffer(2)]],
+                               device const uint *bco [[buffer(3)]], constant LiquidParams &l [[buffer(4)]],
+                               device LiquidFaces *f [[buffer(11)]], device const float *phi [[buffer(13)]],
+                               device const float *mu_cell [[buffer(16)]], device const uint *support [[buffer(18)]],
+                               uint i [[thread_position_in_grid]]) {
+    int3 g = liquid_coord(bco, i) - 2;
+    float3 v = f[i].before, flux = 0.0f, mu_i;
+    bool wi[3];
+    for (uint k = 0; k < 3; ++k) mu_i[k] = liquid_face_mu(nbr, phi, mu_cell, i, k, wi[k]);
+    for (uint d = 0; d < 6; ++d) {
+        uint j = liquid_adj(nbr, i, d);
+        if (j >= SP_CODE) continue;
+        float3 w = f[j].area;
+        float3 n = mix(v, float3(f[j].wall), l.solve.w);
+        float3 neighbor = select(v, float3(f[j].before), liquid_supported(support[j]));
+        uint a = d >> 1;
+        int x = g[a] + ((d & 1) ? 1 : -1);
+        bool wall_ghost = (x < 0 || x >= int(l.extentWalls[a])) && ((uint(l.extentWalls.w) & (1u << d)) != 0u);
+        for (uint k = 0; k < 3; ++k) {
+            if (wall_ghost && k != a) {
+                n[k] = (1.0f - l.solve.w) * v[k];
+                w[k] = 0.0f;
+            }
+            float mk = mu_i[k];
+            if (k == a) {
+                uint c = (d & 1u) ? i : j;
+                if (phi[c] < 0.0f) mk = mu_cell[c];
+            } else if (!wall_ghost) {
+                bool wj = false;
+                float mj = liquid_face_mu(nbr, phi, mu_cell, j, k, wj);
+                if (wi[k] && wj) mk = 0.5f * (mu_i[k] + mj);
+                else if (!wi[k] && wj) mk = mj;
+                else if (!wi[k]) mk = 0.5f * (mu_i[k] + mj);
+            }
+            flux[k] += mk * (mix(n[k], neighbor[k], w[k]) - v[k]);
+        }
+    }
+    float scale = u.dt / (l.gravityRho.w * u.h * u.h);
+    f[i].star = float3(f[i].star) + float3(f[i].area) * (scale * flux);
+}
+
 // Smooth for curvature only. A wall ghost imposes d(phi)/dn = cos(angle);
 // the unsmoothed interface stays frozen for both ghost-fluid distance uses.
 inline float liquid_sample_phi(device const float *src, device const uint *support,

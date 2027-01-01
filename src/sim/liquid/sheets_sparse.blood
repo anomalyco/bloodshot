@@ -1,0 +1,463 @@
+/// Sparse, deterministic Ando & Tsuruno (2011) thin-sheet split and merge for
+/// caller-owned `ApicParticle` sets (used by `step_liquid_gpu`). Allocates
+/// strictly `O(n_parts)` memory via an open-addressing hash table over packed
+/// cell coordinates and a 2-pass CSR list, so domains up to `512^3` (and up to
+/// `2^20` cells per axis) never allocate a dense grid.
+///
+/// Within every occupied cell, particle indices are stored in strictly
+/// ascending order, and neighbor cells are visited in canonical `(z, y, x)`
+/// order, so results are bit-identical across runs and independent of hash
+/// slot placement. Both splits and merges conserve total mass and linear
+/// momentum using mass-weighted velocity and affine-row interpolation.
+namespace bloodshot
+
+priv const SPARSE_SHEET_EMPTY_KEY: u64 = 0xffff_ffff_ffff_ffffu64
+priv const SPARSE_SHEET_NONE: u32 = 0xffff_ffffu32
+priv const SPARSE_SHEET_AXIS_MAX: u64 = 0x000f_ffffu64
+
+@inline
+priv fn sparse_sheet_key(ix: u64, iy: u64, iz: u64) -> u64 {
+    ix | (iy << 20u64) | (iz << 40u64)
+}
+
+@inline
+priv fn sparse_sheet_hash(key: u64) -> u64 {
+    let z = (key ^ (key >> 30u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
+    let z2 = (z ^ (z >> 27u64)).wrapping_mul(0x94d0_49bb_1331_11ebu64)
+    z2 ^ (z2 >> 31u64)
+}
+
+@inline
+priv fn sparse_sheet_clamp_cell(
+    origin: V3, inv_dx: f32, nx: u64, ny: u64, nz: u64, pos: V3,
+) -> (u64, u64, u64) {
+    let gx = std.f32.floor((pos.x - origin.x) * inv_dx)
+    let gy = std.f32.floor((pos.y - origin.y) * inv_dx)
+    let gz = std.f32.floor((pos.z - origin.z) * inv_dx)
+    let ix = clamp_f32(gx, 0.0, (nx - 1).to_f32()).to_u64()
+    let iy = clamp_f32(gy, 0.0, (ny - 1).to_f32()).to_u64()
+    let iz = clamp_f32(gz, 0.0, (nz - 1).to_f32()).to_u64()
+    (ix, iy, iz)
+}
+
+/// Deterministic `O(n_parts)` sparse CSR cell index.
+priv struct SparseSheetIndex {
+    priv slot_key: Vec<u64>
+    priv slot_cell: Vec<u32>
+    priv offsets: Vec<u32>
+    priv order: Vec<u32>
+    priv mask: u64
+    priv nx: u64
+    priv ny: u64
+    priv nz: u64
+    priv origin: V3
+    priv inv_dx: f32
+}
+
+priv fn sparse_sheet_build_index(
+    parts: [ApicParticle], origin: V3, inv_dx: f32, nx: u64, ny: u64, nz: u64,
+) -> SparseSheetIndex {
+    let n_parts = parts.len()
+    let cap: u64 = 16
+    let want = n_parts * 2
+    while cap < want { cap = cap << 1u64 }
+    let mask = cap - 1
+    let slot_key = Vec.filled<u64>(cap, SPARSE_SHEET_EMPTY_KEY)
+    let slot_cell = Vec.filled<u32>(cap, 0)
+    let counts: Vec<u32> = []
+    let part_cell = Vec.filled<u32>(n_parts, 0)
+
+    for pi in 0..n_parts {
+        let (ix, iy, iz) = sparse_sheet_clamp_cell(origin, inv_dx, nx, ny, nz, parts[pi].position)
+        let key = sparse_sheet_key(ix, iy, iz)
+        let slot = sparse_sheet_hash(key) & mask
+        while slot_key[slot] != SPARSE_SHEET_EMPTY_KEY && slot_key[slot] != key {
+            slot = (slot + 1) & mask
+        }
+        let cid: u32 = if slot_key[slot] == SPARSE_SHEET_EMPTY_KEY {
+            let id = counts.len().to_u32()
+            slot_key[slot] = key
+            slot_cell[slot] = id
+            counts.push(1)
+            id
+        } else {
+            let id = slot_cell[slot]
+            counts[id.to_u64()] += 1
+            id
+        }
+        part_cell[pi] = cid
+    }
+
+    let n_unique = counts.len()
+    let offsets = Vec.filled<u32>(n_unique + 1, 0)
+    let acc: u32 = 0
+    for c in 0..n_unique {
+        offsets[c] = acc
+        acc += counts[c]
+    }
+    offsets[n_unique] = acc
+    let cursor = offsets.clone()
+    let order = Vec.filled<u32>(n_parts, 0)
+    for pi in 0..n_parts {
+        let c = part_cell[pi].to_u64()
+        let dst = cursor[c].to_u64()
+        order[dst] = pi.to_u32()
+        cursor[c] += 1
+    }
+    SparseSheetIndex { slot_key, slot_cell, offsets, order, mask, nx, ny, nz, origin, inv_dx }
+}
+
+@inline
+priv fn SparseSheetIndex.find(idx: SparseSheetIndex, ix: u64, iy: u64, iz: u64) -> u32 {
+    let key = sparse_sheet_key(ix, iy, iz)
+    let slot = sparse_sheet_hash(key) & idx.mask
+    while true {
+        let k = idx.slot_key[slot]
+        if k == key { return idx.slot_cell[slot] }
+        if k == SPARSE_SHEET_EMPTY_KEY { return SPARSE_SHEET_NONE }
+        slot = (slot + 1) & idx.mask
+    }
+    SPARSE_SHEET_NONE
+}
+
+@inline
+priv fn SparseSheetIndex.count(idx: SparseSheetIndex, cid: u32) -> u32 {
+    if cid == SPARSE_SHEET_NONE { return 0 }
+    let c = cid.to_u64()
+    idx.offsets[c + 1] - idx.offsets[c]
+}
+
+/// True when all six axis neighbors at distances 1 and 2 are occupied,
+/// identifying deep bulk cells without a dense level-set array.
+priv fn SparseSheetIndex.is_deep_interior(idx: SparseSheetIndex, cx: u64, cy: u64, cz: u64) -> bool {
+    if cx < 2 || cx + 2 >= idx.nx || cy < 2 || cy + 2 >= idx.ny || cz < 2 || cz + 2 >= idx.nz {
+        return false
+    }
+    idx.find(cx - 1, cy, cz) != SPARSE_SHEET_NONE &&
+        idx.find(cx + 1, cy, cz) != SPARSE_SHEET_NONE &&
+        idx.find(cx, cy - 1, cz) != SPARSE_SHEET_NONE &&
+        idx.find(cx, cy + 1, cz) != SPARSE_SHEET_NONE &&
+        idx.find(cx, cy, cz - 1) != SPARSE_SHEET_NONE &&
+        idx.find(cx, cy, cz + 1) != SPARSE_SHEET_NONE &&
+        idx.find(cx - 2, cy, cz) != SPARSE_SHEET_NONE &&
+        idx.find(cx + 2, cy, cz) != SPARSE_SHEET_NONE &&
+        idx.find(cx, cy - 2, cz) != SPARSE_SHEET_NONE &&
+        idx.find(cx, cy + 2, cz) != SPARSE_SHEET_NONE &&
+        idx.find(cx, cy, cz - 2) != SPARSE_SHEET_NONE &&
+        idx.find(cx, cy, cz + 2) != SPARSE_SHEET_NONE
+}
+
+/// Chained spatial bucket table for `O(1)` clearance queries over newly
+/// spawned bridge particles during a single split pass.
+priv struct SparseSpawnBuckets {
+    priv items: Vec<ApicParticle>
+    priv head: Vec<u32>
+    priv next: Vec<u32>
+    priv mask: u64
+}
+
+priv fn SparseSpawnBuckets.new(cap: u64) -> SparseSpawnBuckets {
+    SparseSpawnBuckets {
+        items: [],
+        head: Vec.filled<u32>(cap, SPARSE_SHEET_NONE),
+        next: [],
+        mask: cap - 1,
+    }
+}
+
+priv fn SparseSpawnBuckets.push(mut b: SparseSpawnBuckets, idx: SparseSheetIndex, p: ApicParticle) {
+    let (ix, iy, iz) = sparse_sheet_clamp_cell(idx.origin, idx.inv_dx, idx.nx, idx.ny, idx.nz, p.position)
+    let bucket = sparse_sheet_hash(sparse_sheet_key(ix, iy, iz)) & b.mask
+    let id = b.items.len().to_u32()
+    b.next.push(b.head[bucket])
+    b.head[bucket] = id
+    b.items.push(p)
+}
+
+priv fn sparse_sheet_has_within(
+    parts: [ApicParticle],
+    idx: SparseSheetIndex,
+    spawned: SparseSpawnBuckets,
+    pos: V3,
+    r2: f32,
+    reach: u64,
+) -> bool {
+    let (cx, cy, cz) = sparse_sheet_clamp_cell(idx.origin, idx.inv_dx, idx.nx, idx.ny, idx.nz, pos)
+    let x0 = if cx > reach { cx - reach } else { 0 }
+    let x1 = std.num.min<u64>(cx + reach, idx.nx - 1)
+    let y0 = if cy > reach { cy - reach } else { 0 }
+    let y1 = std.num.min<u64>(cy + reach, idx.ny - 1)
+    let z0 = if cz > reach { cz - reach } else { 0 }
+    let z1 = std.num.min<u64>(cz + reach, idx.nz - 1)
+    for k in z0..=z1 {
+        for j in y0..=y1 {
+            for i in x0..=x1 {
+                let cid = idx.find(i, j, k)
+                if cid != SPARSE_SHEET_NONE {
+                    let c = cid.to_u64()
+                    let s = idx.offsets[c].to_u64()
+                    let e = idx.offsets[c + 1].to_u64()
+                    for t in s..e {
+                        let pi = idx.order[t].to_u64()
+                        if parts[pi].position.distance_sq(pos) < r2 { return true }
+                    }
+                }
+                let bucket = sparse_sheet_hash(sparse_sheet_key(i, j, k)) & spawned.mask
+                let cur = spawned.head[bucket]
+                while cur != SPARSE_SHEET_NONE {
+                    let si = cur.to_u64()
+                    if spawned.items[si].position.distance_sq(pos) < r2 { return true }
+                    cur = spawned.next[si]
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Advance a collider pose by `dt` to match the end-of-step rigid motion used
+/// by `src/mac/shaders/liquid_boundary.metal.inc`.
+priv fn sparse_sheet_advance_collider(c: LiquidCollider, dt: f32) -> LiquidCollider {
+    if !(dt > 0.0) { return c.clone() }
+    let pos = c.position.add(c.linear_vel.mul(dt))
+    let w = c.angular_vel.length()
+    let rot = if w > 1.0e-8 && std.f32.is_finite(w) {
+        RigidQuat.from_axis_angle(c.angular_vel, w * dt).mul(c.rotation.normalized()).normalized()
+    } else {
+        c.rotation.normalized()
+    }
+    LiquidCollider {
+        id: c.id,
+        shape: c.shape,
+        position: pos,
+        rotation: rot,
+        linear_vel: c.linear_vel,
+        angular_vel: c.angular_vel,
+        friction: c.friction,
+    }
+}
+
+priv fn sparse_sheet_blocked(
+    config: LiquidConfig,
+    hi: V3,
+    colliders: [LiquidCollider],
+    a: V3,
+    b: V3,
+    mid: V3,
+) -> bool {
+    let o = config.origin
+    let walls = config.walls
+    if (walls.neg_x && mid.x < o.x) || (walls.pos_x && mid.x > hi.x) { return true }
+    if (walls.neg_y && mid.y < o.y) || (walls.pos_y && mid.y > hi.y) { return true }
+    if (walls.neg_z && mid.z < o.z) || (walls.pos_z && mid.z > hi.z) { return true }
+    for ci in 0..colliders.len() {
+        if liquid_collider_blocks_bridge(colliders[ci], a, b, mid) { return true }
+    }
+    false
+}
+
+/// Detect stretching planar liquid sheets and insert mass- and
+/// momentum-conserving bridge particles, then merge overcrowded pairs, without
+/// allocating a dense grid. `colliders` are given at the start of the step and
+/// advanced by `dt` to match post-advection particle positions.
+/// Returns `(splits, merges)`.
+priv fn liquid_preserve_thin_sheets_sparse(
+    mut parts: Vec<ApicParticle>,
+    config: LiquidConfig,
+    colliders: [LiquidCollider],
+    dt: f32,
+) -> (u32, u32) {
+    let n_parts = parts.len()
+    if n_parts < 2 || n_parts > 0x0fff_ffff { return (0, 0) }
+    if !std.f32.is_finite(config.dx) || !(config.dx >= 1.0e-5) { return (0, 0) }
+    if !std.f32.is_finite(config.sheet_split_dist) || !std.f32.is_finite(config.sheet_merge_dist) {
+        return (0, 0)
+    }
+    let nx = std.num.clamp<u64>(config.nx.to_u64(), 2, SPARSE_SHEET_AXIS_MAX)
+    let ny = std.num.clamp<u64>(config.ny.to_u64(), 2, SPARSE_SHEET_AXIS_MAX)
+    let nz = std.num.clamp<u64>(config.nz.to_u64(), 2, SPARSE_SHEET_AXIS_MAX)
+    let dx = config.dx
+    let inv_dx = 1.0f32 / dx
+    let o = config.origin
+    let hi = v3(o.x + nx.to_f32() * dx, o.y + ny.to_f32() * dx, o.z + nz.to_f32() * dx)
+    let split_d = std.num.max<f32>(config.sheet_split_dist, 0.3) * dx
+    let r_search = std.num.max<f32>(1.6 * dx, split_d * 1.8)
+    let r_search2 = r_search * r_search
+    let split_d2 = split_d * split_d
+    let clear_r = 0.42 * split_d
+    let clear_r2 = clear_r * clear_r
+    let max_p = std.num.min<u64>(config.max_particles, 0x0fff_ffff)
+    let reach = std.num.min<u64>(std.f32.ceil(r_search * inv_dx).to_u64(), 2)
+    let clear_reach = std.num.clamp<u64>(std.f32.ceil(clear_r * inv_dx).to_u64(), 1, 2)
+
+    let step_dt = if std.f32.is_finite(dt) && dt > 0.0 { dt } else { 0.0 }
+    let moved = Vec.with_capacity<LiquidCollider>(colliders.len())
+    for ci in 0..colliders.len() {
+        moved.push(sparse_sheet_advance_collider(colliders[ci], step_dt))
+    }
+
+    let idx = sparse_sheet_build_index(parts.view_of(), o, inv_dx, nx, ny, nz)
+    let spawned = SparseSpawnBuckets.new(idx.mask + 1)
+    let nbrs: Vec<u32> = []
+    let splits: u32 = 0
+
+    // 1. Split pass for thin planar neighborhoods near the free surface.
+    if n_parts < max_p {
+        for pi in 0..n_parts {
+            if n_parts + spawned.items.len() >= max_p { break }
+            let p = parts[pi]
+            if !(p.mass >= 0.25) || !std.f32.is_finite(p.mass) { continue }
+            let (cx, cy, cz) = sparse_sheet_clamp_cell(o, inv_dx, nx, ny, nz, p.position)
+            if idx.is_deep_interior(cx, cy, cz) { continue }
+
+            let x0 = if cx > reach { cx - reach } else { 0 }
+            let x1 = std.num.min<u64>(cx + reach, nx - 1)
+            let y0 = if cy > reach { cy - reach } else { 0 }
+            let y1 = std.num.min<u64>(cy + reach, ny - 1)
+            let z0 = if cz > reach { cz - reach } else { 0 }
+            let z1 = std.num.min<u64>(cz + reach, nz - 1)
+
+            nbrs.clear()
+            let w_sum: f64 = 1.0
+            let mx = p.position.x.to_f64()
+            let my = p.position.y.to_f64()
+            let mz = p.position.z.to_f64()
+            let crowded = false
+            for k in z0..=z1 {
+                for j in y0..=y1 {
+                    for i in x0..=x1 {
+                        let cid = idx.find(i, j, k)
+                        if cid == SPARSE_SHEET_NONE { continue }
+                        let c = cid.to_u64()
+                        let s = idx.offsets[c].to_u64()
+                        let e = idx.offsets[c + 1].to_u64()
+                        for t in s..e {
+                            let pj = idx.order[t].to_u64()
+                            if pj == pi { continue }
+                            let q = parts[pj].position
+                            let d2 = p.position.distance_sq(q)
+                            if !(d2 < r_search2) { continue }
+                            if nbrs.len() >= 24 { crowded = true; break }
+                            nbrs.push(pj.to_u32())
+                            let wt = (1.0 - d2 / r_search2).to_f64()
+                            w_sum += wt
+                            mx += wt * q.x.to_f64()
+                            my += wt * q.y.to_f64()
+                            mz += wt * q.z.to_f64()
+                        }
+                        if crowded { break }
+                    }
+                    if crowded { break }
+                }
+                if crowded { break }
+            }
+            if crowded || nbrs.len() < 3 { continue }
+            mx /= w_sum; my /= w_sum; mz /= w_sum
+
+            let dx0 = p.position.x.to_f64() - mx
+            let dy0 = p.position.y.to_f64() - my
+            let dz0 = p.position.z.to_f64() - mz
+            let c00 = dx0 * dx0
+            let c01 = dx0 * dy0
+            let c02 = dx0 * dz0
+            let c11 = dy0 * dy0
+            let c12 = dy0 * dz0
+            let c22 = dz0 * dz0
+            for ni in 0..nbrs.len() {
+                let q = parts[nbrs[ni].to_u64()].position
+                let d2 = p.position.distance_sq(q)
+                let wt = (1.0 - d2 / r_search2).to_f64()
+                let rx = q.x.to_f64() - mx
+                let ry = q.y.to_f64() - my
+                let rz = q.z.to_f64() - mz
+                c00 += wt * rx * rx; c01 += wt * rx * ry; c02 += wt * rx * rz
+                c11 += wt * ry * ry; c12 += wt * ry * rz; c22 += wt * rz * rz
+            }
+            let (l0, l1, _l2) = symmetric_eigenvalues_3x3(c00, c01, c02, c11, c12, c22)
+            let min_spread = 1.0e-6 * (dx * dx).to_f64()
+            if !(l1 > min_spread) || l0 >= 0.12 * l1 { continue }
+
+            let local_splits: u32 = 0
+            for ni in 0..nbrs.len() {
+                if local_splits >= 2 || n_parts + spawned.items.len() >= max_p { break }
+                let pi_cur = parts[pi]
+                if !(pi_cur.mass >= 0.25) { break }
+                let pj = nbrs[ni].to_u64()
+                if pj <= pi { continue }
+                let q = parts[pj]
+                if !(q.mass >= 0.25) || !std.f32.is_finite(q.mass) { continue }
+                let d2 = p.position.distance_sq(q.position)
+                if !(d2 > split_d2) { continue }
+                let mid = p.position.add(q.position).mul(0.5)
+                if sparse_sheet_blocked(config, hi, moved.view_of(), p.position, q.position, mid) { continue }
+                if sparse_sheet_has_within(parts.view_of(), idx, spawned, mid, clear_r2, clear_reach) { continue }
+                let child = split_sheet_particle(pi_cur, q, mid)
+                parts[pi] = ApicParticle { mass: 0.75 * pi_cur.mass, ..pi_cur }
+                parts[pj] = ApicParticle { mass: 0.75 * q.mass, ..q }
+                spawned.push(idx, child)
+                splits += 1
+                local_splits += 1
+            }
+        }
+    }
+
+    // 2. Merge pass for overcrowded pairs (< sheet_merge_dist * dx).
+    let merges: u32 = 0
+    let merge_d = config.sheet_merge_dist * dx
+    if merge_d > 0.0 {
+        let merge_d2 = merge_d * merge_d
+        let alive = Vec.filled<u8>(n_parts, 1)
+        for pi in 0..n_parts {
+            if alive[pi] == 0 { continue }
+            let p = parts[pi]
+            let (cx, cy, cz) = sparse_sheet_clamp_cell(o, inv_dx, nx, ny, nz, p.position)
+            if idx.count(idx.find(cx, cy, cz)) <= 2 { continue }
+            let x0 = if cx > 0 { cx - 1 } else { 0 }
+            let x1 = std.num.min<u64>(cx + 1, nx - 1)
+            let y0 = if cy > 0 { cy - 1 } else { 0 }
+            let y1 = std.num.min<u64>(cy + 1, ny - 1)
+            let z0 = if cz > 0 { cz - 1 } else { 0 }
+            let z1 = std.num.min<u64>(cz + 1, nz - 1)
+            let merged_one = false
+            for k in z0..=z1 {
+                for j in y0..=y1 {
+                    for i in x0..=x1 {
+                        let cid = idx.find(i, j, k)
+                        if cid == SPARSE_SHEET_NONE { continue }
+                        let c = cid.to_u64()
+                        let s = idx.offsets[c].to_u64()
+                        let e = idx.offsets[c + 1].to_u64()
+                        for t in s..e {
+                            let pj = idx.order[t].to_u64()
+                            if pj <= pi || alive[pj] == 0 { continue }
+                            let q = parts[pj]
+                            let mt = p.mass + q.mass
+                            if !(mt > 0.0) || mt > 2.5 { continue }
+                            if !(p.position.distance_sq(q.position) < merge_d2) { continue }
+                            parts[pi] = merge_sheet_particle(p, q, mt)
+                            alive[pj] = 0
+                            merges += 1
+                            merged_one = true
+                            break
+                        }
+                        if merged_one { break }
+                    }
+                    if merged_one { break }
+                }
+                if merged_one { break }
+            }
+        }
+        if merges > 0 {
+            let kept = Vec.with_capacity<ApicParticle>(n_parts - merges.to_u64() + spawned.items.len())
+            for pi in 0..n_parts {
+                if alive[pi] != 0 { kept.push(parts[pi]) }
+            }
+            parts = move kept
+        }
+    }
+
+    for si in 0..spawned.items.len() {
+        parts.push(spawned.items[si])
+    }
+    (splits, merges)
+}

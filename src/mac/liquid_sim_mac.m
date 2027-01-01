@@ -14,12 +14,14 @@ typedef struct {
     F4 extent_walls, origin_h, gravity_rho, fluid, step, solve;
     uint32_t count, solids;
     float elapsed, contact;
+    F4 carreau, carreau_extra;
 } LiquidParams;
-_Static_assert(sizeof(LiquidParams) == 112, "liquid uniforms must match the Metal layout");
+_Static_assert(sizeof(LiquidParams) == 144, "liquid uniforms must match the Metal layout");
 _Static_assert(offsetof(LiquidParams, count) == 24*sizeof(float), "liquid parameter layout");
+_Static_assert(offsetof(LiquidParams, carreau) == 112, "liquid carreau layout");
 
 enum {
-    Keys, Histogram, Prefix, Scatter, Ranges, P2g, CutCells, Diffuse, Smooth, Normals, Jump,
+    Keys, Histogram, Prefix, Scatter, Ranges, P2g, CutCells, Diffuse, Viscosity, DiffuseVar, Smooth, Normals, Jump,
     System, Gauge, Gradient, Extend, Finish, G2p, KernelCount
 };
 static id<MTLComputePipelineState> kernels[KernelCount];
@@ -36,7 +38,8 @@ static bool prepare(char *err, size_t cap) {
     };
     static NSString *const names[KernelCount] = {
         @"liquid_keys", @"liquid_histogram", @"liquid_prefix", @"liquid_scatter",
-        @"liquid_ranges", @"liquid_p2g", @"liquid_cut_cells", @"liquid_diffuse", @"liquid_smooth",
+        @"liquid_ranges", @"liquid_p2g", @"liquid_cut_cells", @"liquid_diffuse",
+        @"liquid_viscosity", @"liquid_diffuse_var", @"liquid_smooth",
         @"liquid_normals", @"liquid_jump", @"liquid_system", @"liquid_gauge", @"liquid_gradient", @"liquid_extend",
         @"liquid_finish", @"liquid_g2p"
     };
@@ -200,7 +203,14 @@ static void transfer(id<MTLComputeCommandEncoder> ce, LiquidGrid *g) {
         run(ce,CutCells,cells);
         [ce setBuffer:v->f[BsSpT1] offset:0 atIndex:13];
     }
-    if (l.fluid.w > 0) run(ce,Diffuse,cells);
+    if (l.carreau_extra.y > 0) {
+        // Pressure scratch BsSpR is idle until surface tension / projection.
+        [ce setBuffer:v->f[BsSpR] offset:0 atIndex:16];
+        run(ce,Viscosity,cells);
+        run(ce,DiffuseVar,cells);
+    } else if (l.fluid.w > 0) {
+        run(ce,Diffuse,cells);
+    }
     if (l.fluid.x > 0) {
         // Pressure scratch is still idle. Preserve the original SDF for theta.
         [ce setBuffer:v->f[BsSpT1] offset:0 atIndex:16];
@@ -297,6 +307,7 @@ static bool simulate(LiquidParams l, float *p, const float *solid, double *out, 
         bs_err_set(err,cap,"Viscosity exceeds the explicit stability limit; increase max_substeps or use LiquidWorld");
         return false;
     }
+    l.carreau_extra.z = l.gravity_rho.w*h*h/(6.0f*l.step.x);
     for (uint32_t s = 0; s < steps && l.count; ++s) @autoreleasepool {
         LiquidGrid g = {0};
         l.elapsed = s*l.step.x;
@@ -358,17 +369,32 @@ BLOODSHOT_EXPORT uint64_t bloodshot_liquid_step(const float *params, uint64_t np
     uint64_t ns, float *particles, uint64_t n, double *out, uint64_t no, uint8_t *error, uint64_t cap) {
     @autoreleasepool {
         char err[BS_ERROR_CAP] = "Invalid sparse liquid input";
-        if (params && np == 25 && params[24] >= 0 && params[24] <= 3.141593f && (solid || !ns) && ns%20 == 0 && ns <= UINT32_MAX &&
+        if (params && np == 31 && params[24] >= 0 && params[24] <= 3.141593f &&
+            (params[25] == 0.0f || params[25] == 1.0f) && (solid || !ns) && ns%20 == 0 && ns <= UINT32_MAX &&
             (particles || !n) && n%16 == 0 && n <= UINT32_MAX && out && no >= 9 &&
             finite_values(params,np) && finite_values(solid,ns) && finite_values(particles,n)) {
             LiquidParams l = {0};
             memcpy(&l,params,24*sizeof(float));
             l.contact = cosf(params[24]);
             if (fabsf(l.contact) < 1e-4f) l.contact = 0;
+            bool visc_ok = true;
+            if (params[25] == 1.0f) {
+                float m0 = params[26], mi = params[27], lam = params[28], vn = params[29], va = params[30];
+                if (m0 < 0.0f || mi < 0.0f || lam < 0.0f || vn < 0.0f || va < 1.0e-3f) {
+                    visc_ok = false;
+                } else if (m0 == mi || vn == 1.0f || lam == 0.0f) {
+                    // Degenerate Carreau-Yasuda is identically Newtonian.
+                    l.fluid.w = m0;
+                } else {
+                    l.fluid.w = fmaxf(m0, mi);
+                    l.carreau = (F4){m0, mi, lam, vn};
+                    l.carreau_extra = (F4){va, 1.0f, 0.0f, 0.0f};
+                }
+            }
             l.count = (uint32_t)(n/16);
             l.solids = (uint32_t)(ns/20);
             memset(out,0,9*sizeof(double));
-            if (valid(l,solid)) {
+            if (visc_ok && valid(l,solid)) {
                 bs_err_set(err,sizeof err,"Liquid allocation or Metal device unavailable");
                 if (simulate(l,particles,solid,out,err,sizeof err)) return 0;
             }

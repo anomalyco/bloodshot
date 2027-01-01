@@ -24,7 +24,7 @@ priv fn same_diagnostics(a: GpuLiquidStats, b: GpuLiquidStats) -> bool {
         a.peak_pressure_pa.to_bits() == b.peak_pressure_pa.to_bits() &&
         a.liquid_cells == b.liquid_cells && a.substeps == b.substeps &&
         a.pressure_iters == b.pressure_iters && a.max_div.to_bits() == b.max_div.to_bits() &&
-        a.max_speed.to_bits() == b.max_speed.to_bits()
+        a.max_speed.to_bits() == b.max_speed.to_bits() && a.sheet_splits == b.sheet_splits && a.sheet_merges == b.sheet_merges
 }
 
 test "bloodshot.gpu: bit-identical liquid replay across bricks, substeps, affine rows and stats" {
@@ -333,5 +333,311 @@ test "bloodshot.gpu: open faces discard only outflow, keeping the other particle
         ]
         let _ = step_liquid_gpu(mut ps, cfg, [], 0.005)?
         assert ps.len() == 2 && ps[0].mass == 2.0 && ps[1].mass == 3.0
+    }
+}
+
+priv fn gpu_all_finite(ps: [ApicParticle]) -> bool {
+    for p in ps {
+        if !std.f32.is_finite(p.mass) || !(p.mass > 0.0) { return false }
+        for v in [p.position, p.velocity, p.c_x, p.c_y, p.c_z] {
+            if !std.f32.is_finite(v.x) || !std.f32.is_finite(v.y) || !std.f32.is_finite(v.z) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn gpu_mass_momentum(ps: [ApicParticle]) -> (f64, f64, f64, f64) {
+    let m: f64 = 0.0
+    let px: f64 = 0.0
+    let py: f64 = 0.0
+    let pz: f64 = 0.0
+    for p in ps {
+        let pm = p.mass.to_f64()
+        m += pm
+        px += pm * p.velocity.x.to_f64()
+        py += pm * p.velocity.y.to_f64()
+        pz += pm * p.velocity.z.to_f64()
+    }
+    (m, px, py, pz)
+}
+
+priv fn gpu_shear_slab(amp: f32) -> Vec<ApicParticle> {
+    let h: f32 = 0.01
+    let height: f32 = 8.0 * h
+    let k = std.f32.PI / height
+    let ps: Vec<ApicParticle> = []
+    // 2 particles per axis across x in [0.02, 0.14], y in [0, 0.08], z in [0.01, 0.07].
+    for iz in 0..12 {
+        for iy in 0..16 {
+            for ix in 0..24 {
+                let x = 0.02 + (ix.to_f32() + 0.5) * 0.5 * h
+                let y = (iy.to_f32() + 0.5) * 0.5 * h
+                let z = 0.01 + (iz.to_f32() + 0.5) * 0.5 * h
+                let ux = amp * std.f32.sin(k * y)
+                let dux_dy = amp * k * std.f32.cos(k * y)
+                ps.push(ApicParticle {
+                    position: v3(x, y, z),
+                    velocity: v3(ux, 0.0, 0.0),
+                    c_x: v3(0.0, dux_dy, 0.0),
+                })
+            }
+        }
+    }
+    ps
+}
+
+priv fn gpu_shear_loss(amp: f32, model: ViscosityModel, base_mu: f32) -> f64
+    needs { Host } fails { Error } {
+    let cfg = LiquidConfig {
+        nx: 16, ny: 8, nz: 8, dx: 0.01,
+        gravity: v3(0.0, 0.0, 0.0),
+        surface_tension: 0.0,
+        viscosity: 0.0,
+        wall_no_slip: 1.0,
+        narrow_band_cells: 0.0,
+        preserve_sheets: false,
+        reseed_density: false,
+        max_substeps: 16,
+        walls: LiquidWalls { neg_x: false, pos_x: false, neg_y: true, pos_y: true, neg_z: false, pos_z: false },
+    }
+    let inv = gpu_shear_slab(amp)
+    let vis = inv.clone()
+    let _ = step_liquid_gpu(mut inv, cfg, [], 0.001)?
+    cfg.viscosity = base_mu
+    cfg.viscosity_model = model
+    let _ = step_liquid_gpu(mut vis, cfg, [], 0.001)?
+    assert gpu_all_finite(vis.view_of())
+    assert inv.len() == vis.len()
+    let e_inv: f64 = 0.0
+    let e_vis: f64 = 0.0
+    for i in 0..inv.len() {
+        let ui = inv[i].velocity.x.to_f64()
+        let uv = vis[i].velocity.x.to_f64()
+        e_inv += ui * ui
+        e_vis += uv * uv
+    }
+    (e_inv - e_vis) / e_inv
+}
+
+test "bloodshot.gpu: Carreau shear-thinning lowers effective viscosity at high shear" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let carreau = ViscosityModel.CarreauYasuda {
+            mu_zero: 12.0, mu_inf: 0.05, lambda_s: 2.0, n: 0.2, a: 2.0,
+        }
+        let loss_lo = gpu_shear_loss(0.001, carreau, 0.0)?
+        let loss_hi = gpu_shear_loss(2.0, carreau, 0.0)?
+        let loss_hi_newt_max = gpu_shear_loss(2.0, .Newtonian, 12.0)?
+        let loss_hi_newt_min = gpu_shear_loss(2.0, .Newtonian, 0.05)?
+        assert loss_lo > 0.01
+        assert loss_hi > 0.0 && loss_hi < 0.35 * loss_lo
+        assert loss_hi > loss_hi_newt_min && loss_hi < loss_hi_newt_max
+
+        // Shear-thickening (n > 1) increases damping at high shear and stays
+        // strictly finite when clamped to the explicit diffusion stability limit.
+        let thick = ViscosityModel.CarreauYasuda {
+            mu_zero: 0.4, mu_inf: 0.0, lambda_s: 1.0, n: 1.6, a: 2.0,
+        }
+        let t_lo = gpu_shear_loss(0.001, thick, 0.0)?
+        let t_hi = gpu_shear_loss(2.0, thick, 0.0)?
+        assert t_lo > 0.0 && t_hi > 2.0 * t_lo
+
+        let extreme = ViscosityModel.CarreauYasuda {
+            mu_zero: 1.0, mu_inf: 0.0, lambda_s: 1000.0, n: 3.0, a: 2.0,
+        }
+        let t_ext = gpu_shear_loss(2.0, extreme, 0.0)?
+        assert std.f64.is_finite(t_ext) && t_ext > 0.0 && t_ext < 1.0
+    }
+}
+
+test "bloodshot.gpu: degenerate Carreau matches Newtonian bit-for-bit and active Carreau is deterministic" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let base = full_particles(16, 0.005)
+        base.flip_blend = 0.25
+        base.viscosity = 0.056
+        let w = LiquidWorld.new(base)
+        w.push_box(v3(0.01, 0.0, 0.01), v3(0.05, 0.04, 0.05), v3(0.8, -0.2, 0.15))
+        let seed = copy_liquid(w)
+
+        let ref_ps = seed.clone()
+        let ref_st = step_liquid_gpu(mut ref_ps, base, [], 0.003)?
+
+        let degen: [ViscosityModel; 3] = [
+            .CarreauYasuda { mu_zero: 0.056, mu_inf: 0.056, lambda_s: 3.313, n: 0.3568, a: 2.0 },
+            .CarreauYasuda { mu_zero: 0.056, mu_inf: 0.00345, lambda_s: 3.313, n: 1.0, a: 2.0 },
+            .CarreauYasuda { mu_zero: 0.056, mu_inf: 0.00345, lambda_s: 0.0, n: 0.3568, a: 2.0 },
+        ]
+        for model in degen {
+            let cfg = base.clone()
+            cfg.viscosity = 0.0
+            cfg.viscosity_model = model
+            let ps = seed.clone()
+            let st = step_liquid_gpu(mut ps, cfg, [], 0.003)?
+            assert same_diagnostics(st, ref_st)
+            assert ps.len() == ref_ps.len()
+            for i in 0..ps.len() {
+                assert same_vector_bits(ps[i].position, ref_ps[i].position)
+                assert same_vector_bits(ps[i].velocity, ref_ps[i].velocity)
+                assert same_vector_bits(ps[i].c_x, ref_ps[i].c_x)
+                assert same_vector_bits(ps[i].c_y, ref_ps[i].c_y)
+                assert same_vector_bits(ps[i].c_z, ref_ps[i].c_z)
+            }
+        }
+
+        // Near-degenerate Carreau executes liquid_viscosity + liquid_diffuse_var
+        // and stays continuous with the Newtonian path.
+        let near_cfg = base.clone()
+        near_cfg.viscosity = 0.0
+        near_cfg.viscosity_model = .CarreauYasuda {
+            mu_zero: 0.056, mu_inf: 0.055999, lambda_s: 3.313, n: 0.3568, a: 2.0,
+        }
+        let near_ps = seed.clone()
+        let _ = step_liquid_gpu(mut near_ps, near_cfg, [], 0.003)?
+        assert gpu_all_finite(near_ps.view_of())
+        for i in 0..near_ps.len() {
+            assert near_ps[i].velocity.distance_sq(ref_ps[i].velocity) < 1.0e-8
+        }
+
+        // Active Carreau-Yasuda (with surface tension sharing BsSpR scratch)
+        // replays bit-identically across two runs.
+        let bio_cfg = base.clone()
+        bio_cfg.viscosity = 0.0
+        bio_cfg.viscosity_model = ViscosityModel.blood()
+        let a = seed.clone()
+        let b = seed.clone()
+        let sa = step_liquid_gpu(mut a, bio_cfg, [], 0.006)?
+        let sb = step_liquid_gpu(mut b, bio_cfg, [], 0.006)?
+        assert sa.substeps > 1 && same_diagnostics(sa, sb)
+        assert gpu_all_finite(a.view_of()) && a.len() == b.len()
+        for i in 0..a.len() {
+            assert same_vector_bits(a[i].position, b[i].position)
+            assert same_vector_bits(a[i].velocity, b[i].velocity)
+            assert same_vector_bits(a[i].c_x, b[i].c_x)
+            assert same_vector_bits(a[i].c_y, b[i].c_y)
+            assert same_vector_bits(a[i].c_z, b[i].c_z)
+        }
+    }
+}
+
+test "bloodshot.gpu: invalid Carreau, Casson, and sheet parameters fail without mutating particles" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let nan = 0.0f32 / 0.0f32
+        let inf = 1.0f32 / 0.0f32
+        let bad_models: [ViscosityModel; 7] = [
+            .CarreauYasuda { mu_zero: -0.1, mu_inf: 0.01, lambda_s: 1.0, n: 0.5, a: 2.0 },
+            .CarreauYasuda { mu_zero: 0.1, mu_inf: -0.01, lambda_s: 1.0, n: 0.5, a: 2.0 },
+            .CarreauYasuda { mu_zero: 0.1, mu_inf: 0.01, lambda_s: -1.0, n: 0.5, a: 2.0 },
+            .CarreauYasuda { mu_zero: 0.1, mu_inf: 0.01, lambda_s: 1.0, n: -0.5, a: 2.0 },
+            .CarreauYasuda { mu_zero: 0.1, mu_inf: 0.01, lambda_s: 1.0, n: 0.5, a: 0.0 },
+            .CarreauYasuda { mu_zero: nan, mu_inf: 0.01, lambda_s: inf, n: 0.5, a: 2.0 },
+            .Casson { yield_stress: 0.005, mu_inf: 0.0035, reg_rate: 0.01 },
+        ]
+        let p0 = ApicParticle { position: v3(0.04, 0.04, 0.04), velocity: v3(0.2, -0.1, 0.0) }
+        for model in bad_models {
+            let cfg = full_particles(8, 0.01)
+            cfg.viscosity_model = model
+            let ps: Vec<ApicParticle> = [p0]
+            let r = try step_liquid_gpu(mut ps, cfg, [], 0.001)
+            assert r.is_err() && ps.len() == 1 && same_vector_bits(ps[0].position, p0.position)
+        }
+        let scfg = full_particles(8, 0.01)
+        scfg.gpu_preserve_sheets = true
+        scfg.sheet_split_dist = -0.5
+        let ps: Vec<ApicParticle> = [p0]
+        let r = try step_liquid_gpu(mut ps, scfg, [], 0.001)
+        assert r.is_err() && ps.len() == 1 && same_vector_bits(ps[0].position, p0.position)
+    }
+}
+
+test "bloodshot.gpu: opt-in thin-sheet preservation conserves mass and momentum, obeys cap, and replays identically" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let dx: f32 = 0.02
+        let center = v3(0.16, 0.08, 0.16)
+        let spacing = 0.90 * dx
+        let seed: Vec<ApicParticle> = []
+        for iz in 0..7 {
+            for ix in 0..7 {
+                let rx = (ix.to_f32() - 3.0) * spacing
+                let rz = (iz.to_f32() - 3.0) * spacing
+                let idx = iz * 7 + ix
+                seed.push(ApicParticle {
+                    position: v3(center.x + rx, center.y, center.z + rz),
+                    velocity: v3(rx * 3.0 + 0.1, 0.0, rz * 3.0 - 0.05),
+                    mass: 0.6 + 0.2 * (idx % 5).to_f32(),
+                })
+            }
+        }
+        // Default gpu_preserve_sheets is false even when preserve_sheets is true.
+        let cfg_off = LiquidConfig {
+            nx: 16, ny: 8, nz: 16, dx,
+            gravity: v3(0.0, 0.0, 0.0),
+            surface_tension: 0.0,
+            narrow_band_cells: 0.0,
+            preserve_sheets: true,
+            sheet_split_dist: 0.70,
+            sheet_merge_dist: 0.15,
+            reseed_density: false,
+            max_particles: 200,
+        }
+        let off = seed.clone()
+        let st_off = step_liquid_gpu(mut off, cfg_off, [], 0.002)?
+        assert off.len() == 49 && st_off.sheet_splits == 0 && st_off.sheet_merges == 0
+        let (m_ref, px_ref, py_ref, pz_ref) = gpu_mass_momentum(off.view_of())
+
+        let cfg_on = cfg_off.clone()
+        cfg_on.gpu_preserve_sheets = true
+        let a = seed.clone()
+        let b = seed.clone()
+        let sa = step_liquid_gpu(mut a, cfg_on, [], 0.002)?
+        let sb = step_liquid_gpu(mut b, cfg_on, [], 0.002)?
+        assert sa.sheet_splits > 0 && a.len() > 49 && a.len() <= 200
+        assert same_diagnostics(sa, sb)
+        assert gpu_all_finite(a.view_of()) && a.len() == b.len()
+        for i in 0..a.len() {
+            assert same_vector_bits(a[i].position, b[i].position)
+            assert same_vector_bits(a[i].velocity, b[i].velocity)
+            assert same_vector_bits(a[i].c_x, b[i].c_x)
+            assert same_vector_bits(a[i].c_y, b[i].c_y)
+            assert same_vector_bits(a[i].c_z, b[i].c_z)
+            assert a[i].mass.to_bits() == b[i].mass.to_bits()
+        }
+        let (m_on, px_on, py_on, pz_on) = gpu_mass_momentum(a.view_of())
+        assert std.f64.abs(m_on - m_ref) < 1.0e-5 * m_ref
+        assert std.f64.abs(px_on - px_ref) < 1.0e-5 * (1.0 + std.f64.abs(px_ref))
+        assert std.f64.abs(py_on - py_ref) < 1.0e-5 * (1.0 + std.f64.abs(py_ref))
+        assert std.f64.abs(pz_on - pz_ref) < 1.0e-5 * (1.0 + std.f64.abs(pz_ref))
+
+        // Tight cap is strictly enforced.
+        let cfg_cap = cfg_on.clone()
+        cfg_cap.max_particles = 62
+        let capped = seed.clone()
+        let st_cap = step_liquid_gpu(mut capped, cfg_cap, [], 0.002)?
+        assert st_cap.sheet_splits > 0 && capped.len() <= 62 && gpu_all_finite(capped.view_of())
+
+        // Overcrowded cluster merges deterministically while conserving mass and momentum.
+        let cfg_mg = cfg_on.clone()
+        cfg_mg.sheet_merge_dist = 0.25
+        let base_p = v3(0.11, 0.07, 0.11)
+        let cluster: Vec<ApicParticle> = [
+            ApicParticle { position: base_p, velocity: v3(0.2, 0.0, 0.0), mass: 0.7 },
+            ApicParticle { position: base_p.add(v3(0.0005, 0.0, 0.0)), velocity: v3(0.2, 0.0, 0.0), mass: 0.9 },
+            ApicParticle { position: base_p.add(v3(0.001, 0.0004, 0.0)), velocity: v3(0.2, 0.0, 0.0), mass: 0.8 },
+            ApicParticle { position: base_p.add(v3(0.0012, 0.0004, 0.0002)), velocity: v3(0.2, 0.0, 0.0), mass: 1.0 },
+        ]
+        let cluster_off = cluster.clone()
+        let _ = step_liquid_gpu(mut cluster_off, cfg_off, [], 0.001)?
+        let st_mg = step_liquid_gpu(mut cluster, cfg_mg, [], 0.001)?
+        assert st_mg.sheet_merges > 0 && cluster.len() < 4 && gpu_all_finite(cluster.view_of())
+        let (mc0, pxc0, pyc0, pzc0) = gpu_mass_momentum(cluster_off.view_of())
+        let (mc1, pxc1, pyc1, pzc1) = gpu_mass_momentum(cluster.view_of())
+        assert std.f64.abs(mc1 - mc0) < 1.0e-5 * mc0
+        assert std.f64.abs(pxc1 - pxc0) < 1.0e-5
+        assert std.f64.abs(pyc1 - pyc0) < 1.0e-5
+        assert std.f64.abs(pzc1 - pzc0) < 1.0e-5
     }
 }
