@@ -88,6 +88,8 @@ static uint64_t image_open_slice(const uint8_t *path, uint64_t len,
   unsigned w = 0, h = 0, turn = 0;
   const bool is_jpeg = read_ok && bs_is_jpeg(data, size);
   if (is_jpeg) {
+    if (!bs_jpeg_primary(data, &size, 0u, 33554432u))
+      goto bad;
     turn = bs_jpeg_orientation(data, size);
     if (!turn || turn > 8)
       goto bad;
@@ -178,7 +180,7 @@ bool bs_image_decode_linear_rgba16f(const char *path, BsHalf **out_px,
   BsHalf *out = NULL;
   const bool is_jpeg = read_ok && bs_is_jpeg(data, size);
   if (is_jpeg) {
-    if (!bs_jpeg_valid(data, size, 16384u, 33554432u)) goto bad;
+    if (!bs_jpeg_primary(data, &size, 16384u, 33554432u)) goto bad;
     unsigned w = 0, h = 0, turn = bs_jpeg_orientation(data, size);
     if (!turn || turn > 8) goto bad;
     jpg = bs_jpeg_decode_rgba(data, size, 33554432u, &w, &h);

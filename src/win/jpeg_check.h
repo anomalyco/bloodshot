@@ -3,7 +3,7 @@
 // after the first scan of a progressive JPEG). Walk marker segments from SOI,
 // validate SOF/DRI/SOS framing and caller dimension/pixel caps, scan each
 // entropy-coded segment (handling FF 00 byte-stuffing, FF fill bytes, and
-// RST0..RST7), and require a trailing EOI at EOF with no heap allocation.
+// RST0..RST7), and require a structural EOI with no heap allocation.
 #ifndef BLOODSHOT_WIN_JPEG_CHECK_H
 #define BLOODSHOT_WIN_JPEG_CHECK_H
 
@@ -58,8 +58,11 @@ static inline bool bs_jpeg_scan_entropy(const uint8_t *data, size_t len,
   return false;
 }
 
-static inline bool bs_jpeg_valid(const uint8_t *data, size_t len,
-                                 uint32_t max_dim, uint64_t max_pixels) {
+// On success limit the decoder to the primary JPEG. Phone photos can append
+// another image or a movie after EOI; embedded thumbnails are inside segments.
+static inline bool bs_jpeg_primary(const uint8_t *data, size_t *size,
+                                   uint32_t max_dim, uint64_t max_pixels) {
+  const size_t len = *size;
   if (!bs_is_jpeg(data, len) || len < 4u)
     return false;
   bool saw_sof = false;
@@ -76,8 +79,12 @@ static inline bool bs_jpeg_valid(const uint8_t *data, size_t len,
     uint8_t marker = data[pos++];
     if (marker == 0x00u || marker == 0xD8u)
       return false;
-    if (marker == 0xD9u)
-      return saw_sof && saw_sos && pos == len;
+    if (marker == 0xD9u) {
+      if (!saw_sof || !saw_sos)
+        return false;
+      *size = pos;
+      return true;
+    }
     // Standalone markers without a length field (TEM, RST0..RST7).
     if (marker == 0x01u || (marker >= 0xD0u && marker <= 0xD7u))
       continue;

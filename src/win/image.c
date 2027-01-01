@@ -269,7 +269,7 @@ uint64_t bloodshot_image_open_slice(const uint8_t *path, uint64_t len,
       return bs_media_error("invalid, truncated or oversized PNG");
     }
   } else if (bs_is_jpeg(file, size) &&
-             !bs_jpeg_valid(file, size, 0x7FFFFFFFu, BS_IMAGE_MAX_PIXELS)) {
+             !bs_jpeg_primary(file, &size, 0x7FFFFFFFu, BS_IMAGE_MAX_PIXELS)) {
     free(file);
     return bs_media_error("invalid, truncated or oversized JPEG");
   } else if (bs_is_gif(file, size) &&
@@ -331,7 +331,7 @@ bool bs_image_decode_linear_rgba16f(const char *path, BsHalf **out_px,
     }
     exponent = bs_png_inverse_gamma(file, size);
   } else if (!bs_is_jpeg(file, size) ||
-             !bs_jpeg_valid(file, size, 16384u, BS_IMAGE_MAX_PIXELS)) {
+             !bs_jpeg_primary(file, &size, 16384u, BS_IMAGE_MAX_PIXELS)) {
     free(file);
     bs_err_set(err, cap, "invalid, truncated or unsupported PNG or JPEG frame");
     return false;

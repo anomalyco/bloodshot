@@ -5,6 +5,7 @@
 #include "maps.h"
 #include "../../gpu/pathtrace_map_abi.h"
 #include "../rows.h"
+#include "../../win/jpeg_check.h"
 #include <stdatomic.h>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -16,7 +17,6 @@
 #include <windows.h>
 #include <wincodec.h>
 #include "../../win/png_check.h"
-#include "../../win/jpeg_check.h"
 #else
 #include <libavcodec/avcodec.h>
 #include <libswscale/swscale.h>

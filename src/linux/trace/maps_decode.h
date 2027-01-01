@@ -73,7 +73,8 @@ static uint32_t *decode_view(const uint8_t *data,int len,unsigned *w,unsigned *h
   if (is_png && (!png_complete(data,(size_t)len) ||
                  !bs_png_valid(data,(size_t)len,BS_MAP_MAX_DIM,BS_MAP_MAX_TEXELS)))
     return NULL;
-  if (is_jpeg && !bs_jpeg_valid(data,(size_t)len,BS_MAP_MAX_DIM,BS_MAP_MAX_TEXELS))
+  size_t size=(size_t)len;
+  if (is_jpeg && !bs_jpeg_primary(data,&size,BS_MAP_MAX_DIM,BS_MAP_MAX_TEXELS))
     return NULL;
   HRESULT co=CoInitializeEx(NULL,COINIT_MULTITHREADED);
   bool uninit=SUCCEEDED(co);
@@ -89,7 +90,7 @@ static uint32_t *decode_view(const uint8_t *data,int len,unsigned *w,unsigned *h
                               &IID_IWICImagingFactory,(void **)&factory)) || !factory)
     goto done;
   if (FAILED(factory->lpVtbl->CreateStream(factory,&stream)) || !stream) goto done;
-  if (FAILED(stream->lpVtbl->InitializeFromMemory(stream,(BYTE *)(uintptr_t)data,(DWORD)len)))
+  if (FAILED(stream->lpVtbl->InitializeFromMemory(stream,(BYTE *)(uintptr_t)data,(DWORD)size)))
     goto done;
   if (FAILED(factory->lpVtbl->CreateDecoder(factory,fmt,NULL,&decoder)) || !decoder) goto done;
   if (FAILED(decoder->lpVtbl->Initialize(decoder,(IStream *)stream,WICDecodeMetadataCacheOnDemand)))
@@ -200,7 +201,9 @@ static uint32_t *decode_png(const uint8_t *data,size_t len,unsigned *w,unsigned 
 }
 static uint32_t *decode_view(const uint8_t *data,int len,unsigned *w,unsigned *h) {
   if (len>=8 && !png_sig_cmp(data,0,8)) return decode_png(data,(size_t)len,w,h);
-  if (len<3 || data[0]!=255 || data[1]!=216 || data[2]!=255) return NULL;
+  if (len<3) return NULL;
+  size_t size=(size_t)len;
+  if (!bs_jpeg_primary(data,&size,BS_MAP_MAX_DIM,BS_MAP_MAX_TEXELS)) return NULL;
   // libavcodec expects padding at the end of the bitstream. Never borrow the
   // following record as padding, even for an aligned JPEG buffer view.
   const AVCodec *codec=avcodec_find_decoder(AV_CODEC_ID_MJPEG);
@@ -212,8 +215,8 @@ static uint32_t *decode_view(const uint8_t *data,int len,unsigned *w,unsigned *h
   if (!codec || !ctx || !p || !f) goto done;
   ctx->max_pixels=BS_MAP_MAX_TEXELS;
   ctx->thread_count=1;
-  if (avcodec_open2(ctx,codec,NULL)<0 || av_new_packet(p,len)<0) goto done;
-  memcpy(p->data,data,len);
+  if (avcodec_open2(ctx,codec,NULL)<0 || av_new_packet(p,(int)size)<0) goto done;
+  memcpy(p->data,data,size);
   if (avcodec_send_packet(ctx,p)<0 || avcodec_receive_frame(ctx,f)<0 || f->width<=0 || f->height<=0 ||
   (uint32_t)f->width>BS_MAP_MAX_DIM || (uint32_t)f->height>BS_MAP_MAX_DIM || (uint64_t)f->width*f->height>BS_MAP_MAX_TEXELS)
     goto done;
