@@ -1,23 +1,25 @@
 /// Voice sidechain ducking (with optional lookahead) and active-RMS voice leveling.
 namespace bloodshot
 
-/// Configuration for automatic lookahead sidechain ducking inside `MixGraph`.
+/// Sidechain RMS detector attack time constant in milliseconds, shared by `duck_by` and
+/// `duck_by_lookahead` (preserves `MixGraph`'s 2.5 ms lookahead detector default so `duck_by`
+/// matches `duck_by_lookahead` with `lookahead_ms: 0.0` bit-for-bit).
+priv const DUCK_DETECTOR_ATTACK_MS: f32 = 2.5
+
+/// Sidechain RMS detector release time constant in seconds.
+priv const DUCK_DETECTOR_RELEASE_S: f64 = 0.018
+
+/// Active-speech silence floor in linear mean-square power (`10^(-45 / 10)`, i.e. `-45 dBFS`).
+priv const ACTIVE_RMS_FLOOR_POWER: f64 = 3.16227766e-5
+
+/// Configuration for sidechain ducking in `MixGraph`, `duck_by_lookahead`, and `duck_by`.
 /// `depth_db` specifies attenuation in dB (negative by convention, e.g. `-8.0`; public entry
-/// points normalize its magnitude via `.abs()`).
+/// points normalize its magnitude via `.abs()`). `lookahead_ms` defaults to `8.0` ms for
+/// `MixGraph` and `duck_by_lookahead`; `duck_by` always runs with zero lookahead.
 @derive(Copy)
 pub struct DuckConfig {
     pub depth_db: f32 = -8.0
     pub lookahead_ms: f32 = 8.0
-    pub attack_ms: f32 = 6.0
-    pub release_ms: f32 = 130.0
-    pub thresh_db: f32 = -34.0
-}
-
-/// Per-call options for zero-lookahead sidechain ducking via `duck_by`.
-/// `depth_db` specifies attenuation in dB (negative by convention, e.g. `-8.0`; normalized via `.abs()`).
-@derive(Copy)
-pub struct DuckOptions {
-    pub depth_db: f32 = -8.0
     pub attack_ms: f32 = 6.0
     pub release_ms: f32 = 130.0
     pub threshold_db: f32 = -34.0
@@ -32,12 +34,7 @@ priv struct DuckSpec {
     det_attack_ms: f32
     attack_ms: f32
     release_ms: f32
-    thresh_db: f32
-}
-
-@inline
-priv fn finite_sample(s: f32) -> f64 {
-    if (s.to_bits() & 0x7F80_0000u32) != 0x7F80_0000u32 { s.to_f64() } else { 0.0 }
+    threshold_db: f32
 }
 
 @inline
@@ -67,8 +64,8 @@ priv fn sidechain_box_power(samples: [f32], sc_frames: u64, probe_f: u64, ratio:
         let hi = std.f64.min((si + 1).to_f64(), pos1)
         let w = hi - lo
         if w > 0.0 {
-            let sl = finite_sample(samples[si * 2])
-            let sr_v = finite_sample(samples[si * 2 + 1])
+            let sl = audio_finite_sample_f64(samples[si * 2])
+            let sr_v = audio_finite_sample_f64(samples[si * 2 + 1])
             let pwr = (sl * sl + sr_v * sr_v) * 0.5
             if std.f64.is_finite(pwr) { acc += pwr * w }
         }
@@ -77,16 +74,16 @@ priv fn sidechain_box_power(samples: [f32], sc_frames: u64, probe_f: u64, ratio:
     if std.f64.is_finite(avg) { avg } else { 0.0 }
 }
 
-/// Smoothly ducks `target` (music/SFX bed) around `spec.thresh_db` using a 9 dB smoothstep soft
-/// knee (starting at `thresh_db - 3 dB` and reaching full depth at `thresh_db + 6 dB`).
+/// Smoothly ducks `target` (music/SFX bed) around `spec.threshold_db` using a 9 dB smoothstep soft
+/// knee (starting at `threshold_db - 3 dB` and reaching full depth at `threshold_db + 6 dB`).
 /// `spec.depth_db` must be a non-negative attenuation magnitude in dB (callers normalize sign at
-/// the public boundary); values `<= 0.0` or non-finite (and non-finite `thresh_db`) are a no-op.
+/// the public boundary); values `<= 0.0` or non-finite (and non-finite `threshold_db`) are a no-op.
 /// Non-finite sidechain samples are treated as silence so they never poison the detector envelope.
 /// All time constants are in ms.
 priv fn duck_by_impl(mut target: audio.Buffer, sidechain: audio.Buffer, spec: DuckSpec) {
     let depth_abs: f64 = spec.depth_db.to_f64()
     if !(depth_abs > 0.0) || !std.f64.is_finite(depth_abs) { return }
-    let thresh = spec.thresh_db.to_f64()
+    let thresh = spec.threshold_db.to_f64()
     if !std.f64.is_finite(thresh) { return }
     let t_frames = target.samples.len() / 2
     let sc_frames = sidechain.samples.len() / 2
@@ -97,17 +94,14 @@ priv fn duck_by_impl(mut target: audio.Buffer, sidechain: audio.Buffer, spec: Du
     let sr = t_sr.to_f64()
     let ratio = sc_sr.to_f64() / sr
     let la_ms = spec.lookahead_ms.to_f64()
-    let la_frames: u64 = if !std.f64.is_finite(la_ms) {
-        if la_ms > 0.0 { std.u64.MAX } else { 0 }
-    } else if la_ms <= 0.0 {
-        0
+    let la_frames: u64 = if la_ms > 0.0 {
+        audio_f64_to_u64_sat(la_ms * 0.001 * sr + 0.5)
     } else {
-        let la_raw = la_ms * 0.001 * sr + 0.5
-        if !std.f64.is_finite(la_raw) || la_raw >= 18446744073709551616.0 { std.u64.MAX } else { la_raw.to_u64() }
+        0u64
     }
 
     let det_att = std.f64.exp(-1.0 / std.num.max<f64>(finite_ms_or(spec.det_attack_ms, 0.0) * 0.001 * sr, 1.0))
-    let det_rel = std.f64.exp(-1.0 / std.num.max<f64>(0.018 * sr, 1.0))
+    let det_rel = std.f64.exp(-1.0 / std.num.max<f64>(DUCK_DETECTOR_RELEASE_S * sr, 1.0))
     let gr_att = std.f64.exp(-1.0 / std.num.max<f64>(finite_ms_or(spec.attack_ms, 0.1) * 0.001 * sr, 1.0))
     let gr_rel = std.f64.exp(-1.0 / std.num.max<f64>(finite_ms_or(spec.release_ms, 1.0) * 0.001 * sr, 1.0))
 
@@ -143,8 +137,8 @@ priv fn duck_by_impl(mut target: audio.Buffer, sidechain: audio.Buffer, spec: Du
             if sc_sr == t_sr {
                 if probe_f < sc_frames {
                     // Finite f32 samples widened to f64 cannot overflow when squared (max ~1.15e77).
-                    let sl = finite_sample(sidechain.samples[probe_f * 2])
-                    let sr_v = finite_sample(sidechain.samples[probe_f * 2 + 1])
+                    let sl = audio_finite_sample_f64(sidechain.samples[probe_f * 2])
+                    let sr_v = audio_finite_sample_f64(sidechain.samples[probe_f * 2 + 1])
                     sc_pwr = (sl * sl + sr_v * sr_v) * 0.5
                 }
             } else if sc_sr > t_sr {
@@ -155,11 +149,11 @@ priv fn duck_by_impl(mut target: audio.Buffer, sidechain: audio.Buffer, spec: Du
                     let si = pos.to_u64()
                     if si < sc_frames {
                         let frac = pos - si.to_f64()
-                        let l0 = finite_sample(sidechain.samples[si * 2])
-                        let r0 = finite_sample(sidechain.samples[si * 2 + 1])
+                        let l0 = audio_finite_sample_f64(sidechain.samples[si * 2])
+                        let r0 = audio_finite_sample_f64(sidechain.samples[si * 2 + 1])
                         let (sl, sr_v) = if si + 1 < sc_frames {
-                            let l1 = finite_sample(sidechain.samples[(si + 1) * 2])
-                            let r1 = finite_sample(sidechain.samples[(si + 1) * 2 + 1])
+                            let l1 = audio_finite_sample_f64(sidechain.samples[(si + 1) * 2])
+                            let r1 = audio_finite_sample_f64(sidechain.samples[(si + 1) * 2 + 1])
                             (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
                         } else {
                             (l0, r0)
@@ -203,51 +197,52 @@ priv fn duck_by_impl(mut target: audio.Buffer, sidechain: audio.Buffer, spec: Du
     }
 }
 
-/// Smoothly ducks `target` against `sidechain` with zero lookahead. `options.depth_db` is
-/// normalized to its magnitude (accepts either `-10.0` or `10.0` for 10 dB of attenuation).
-pub fn duck_by(mut target: audio.Buffer, sidechain: audio.Buffer, options: DuckOptions) {
+/// Smoothly ducks `target` against `sidechain` with zero lookahead (ignoring
+/// `config.lookahead_ms`). `config.depth_db` is normalized to its magnitude (accepts either
+/// `-10.0` or `10.0` for 10 dB of attenuation).
+pub fn duck_by(mut target: audio.Buffer, sidechain: audio.Buffer, config: DuckConfig) {
     duck_by_impl(mut target, sidechain, DuckSpec {
-        depth_db: options.depth_db.abs()
+        depth_db: config.depth_db.abs()
         lookahead_ms: 0.0
-        det_attack_ms: 3.0
-        attack_ms: options.attack_ms
-        release_ms: options.release_ms
-        thresh_db: options.threshold_db
+        det_attack_ms: DUCK_DETECTOR_ATTACK_MS
+        attack_ms: config.attack_ms
+        release_ms: config.release_ms
+        threshold_db: config.threshold_db
     })
 }
 
 /// Lookahead sidechain ducking: shifts sidechain RMS detection earlier by `config.lookahead_ms`
-/// (typically 8–10 ms) so foley/music attenuates *before* the first voice consonant hits.
-/// `config.depth_db` is normalized to its magnitude (accepts either `-10.0` or `10.0`).
+/// (default `8.0` ms, typically 8-10 ms) so foley/music attenuates *before* the first voice
+/// consonant hits. `config.depth_db` is normalized to its magnitude (accepts either `-10.0` or
+/// `10.0`).
 pub fn duck_by_lookahead(mut target: audio.Buffer, sidechain: audio.Buffer, config: DuckConfig) {
     duck_by_impl(mut target, sidechain, DuckSpec {
         depth_db: config.depth_db.abs()
         lookahead_ms: config.lookahead_ms
-        det_attack_ms: 2.5
+        det_attack_ms: DUCK_DETECTOR_ATTACK_MS
         attack_ms: config.attack_ms
         release_ms: config.release_ms
-        thresh_db: config.thresh_db
+        threshold_db: config.threshold_db
     })
 }
 
-/// Active-speech RMS in dBFS (ignoring frames quieter than `-45 dBFS` silence floor).
+/// Active-speech RMS in dBFS (ignoring frames quieter than the `-45 dBFS` silence floor).
 /// Non-finite samples are treated as silence so they never poison the accumulator.
 pub fn active_rms_dbfs(buf: audio.Buffer) -> f32 {
     let frames = buf.samples.len() / 2
-    if frames == 0 { return -120.0 }
-    let floor_pwr: f64 = 3.16227766e-5
+    if frames == 0 { return SILENT_DBFS }
     let acc: f64 = 0.0
     let active: u64 = 0
     for fi in 0..frames {
-        let l = finite_sample(buf.samples[fi * 2])
-        let r = finite_sample(buf.samples[fi * 2 + 1])
+        let l = audio_finite_sample_f64(buf.samples[fi * 2])
+        let r = audio_finite_sample_f64(buf.samples[fi * 2 + 1])
         let p = (l * l + r * r) * 0.5
-        if p >= floor_pwr && std.f64.is_finite(p) {
+        if p >= ACTIVE_RMS_FLOOR_POWER && std.f64.is_finite(p) {
             acc = acc + p
             active += 1
         }
     }
-    if active == 0 || !std.f64.is_finite(acc) { return -120.0 }
+    if active == 0 || !std.f64.is_finite(acc) { return SILENT_DBFS }
     linear_to_db(std.f64.sqrt(acc / active.to_f64()))
 }
 
