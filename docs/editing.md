@@ -209,8 +209,9 @@ frame match and decoding has finished. Otherwise it decodes as usual.
 
 This costs extra CPU and memory during playback. A seek, reload or piece
 request cancels pending work. Linear previews, multi-sample shutters and
-macOS skip preparation. To compare, restart without the variable and check
-the `frame_hash` and response time at each cut and on the following frame.
+macOS skip preparation. To compare, restart without the variable and replay
+the same sequence. Save each cut and the following frame to separate `.bgra`
+files, compare their bytes across runs and check `elapsed_ms` in the replies.
 
 ## Import a numbered image sequence
 
