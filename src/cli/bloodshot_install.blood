@@ -88,9 +88,8 @@ priv fn CmdResult.failure_reason(r: CmdResult) -> str {
     }
 }
 
-priv fn run_cmd_in(prog: str, cwd: str, args: Vec<str>) -> CmdResult needs { std.sys.Process } {
+priv fn run_cmd(prog: str, args: Vec<str>) -> CmdResult needs { std.sys.Process } {
     let cmd = std.sys.command(prog)
-    cmd.cwd = cwd.clone()
     cmd.args = args.clone()
     let ran = try { std.sys.Process.run_status(cmd)? } catch {
         std.sys.IoError { .. } => return .SpawnFailed
@@ -100,10 +99,6 @@ priv fn run_cmd_in(prog: str, cwd: str, args: Vec<str>) -> CmdResult needs { std
     } else {
         .Exited { status: ran.status, stderr: ran.stderr }
     }
-}
-
-priv fn run_cmd(prog: str, args: Vec<str>) -> bool needs { std.sys.Process } {
-    run_cmd_in(prog, "", args).is_ok()
 }
 
 priv fn make_temp_dir(parent: str, prefix: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
@@ -132,7 +127,7 @@ priv fn make_temp_dir(parent: str, prefix: str) -> Option<str> needs { std.sys.P
         return .None
     }
     let tmpl = std.path.join(parent, "$prefix.XXXXXX")
-    let .Ok { stdout: out } = run_cmd_in("mktemp", "", ["-d", tmpl]) else { return .None }
+    let .Ok { stdout: out } = run_cmd("mktemp", ["-d", tmpl]) else { return .None }
     let dir = trim_trailing_newlines(out)
     if dir.len() == 0 || !std.path.is_abs_in(flavor, dir) {
         if dir.len() > 0 && dir != parent { remove_tree_quiet(dir) }
@@ -311,25 +306,26 @@ priv fn verify_sha256_file(dir: str, name: str, expected: str) -> bool needs { s
     std.crypto.ct_eq(got, want)
 }
 
-priv fn verify_linux_signature(stage_dir: str, tarball_name: str, binary_sha: str, sig: ReleaseTarget) -> Option<str>
+priv fn verify_linux_signature(stage_dir: str, binary_sha: str, sig: ReleaseTarget, ua: str) -> Option<str>
     needs { std.sys.Fs, std.sys.Process } {
     if !is_valid_sha256(sig.sha256) { return .Some("invalid SHA-256 digest for Linux signature in manifest") }
     let .Some(sig_url) = resolve_download_url(sig.url) else {
         return .Some("rejected untrusted Linux signature URL in manifest")
     }
     let sig_path = std.path.join(stage_dir, "bloodshot.sig")
-    if !run_cmd("curl", [
+    let dl = run_cmd("curl", [
         "-fsSL",
         "--proto", "=https",
         "--tlsv1.2",
         "--proto-redir", "=https",
         "--retry", "2",
         "--max-time", "60",
-        "-A", user_agent(),
+        "-A", ua.clone(),
         "-o", sig_path.clone(),
         sig_url,
-    ]) {
-        return .Some("Linux signature download failed")
+    ])
+    if !dl.is_ok() {
+        return .Some("Linux signature download failed (${dl.failure_reason()})")
     }
     let st = try { std.sys.Fs.lstat(sig_path)? } catch {
         std.sys.IoError { .. } => return .Some("failed to inspect downloaded Linux signature")
@@ -353,23 +349,32 @@ priv fn verify_linux_signature(stage_dir: str, tarball_name: str, binary_sha: st
     try { std.sys.Fs.write_atomic(msg_path, msg)? } catch {
         std.sys.IoError { .. } => return .Some("failed to write Linux signature message")
     }
-    if !run_cmd("openssl", [
+    let verify = run_cmd("openssl", [
         "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", pem_path, "-in", msg_path, "-sigfile", sig_path,
-    ]) {
-        return .Some("Linux release signature does not verify")
+    ])
+    if !verify.is_ok() {
+        return .Some("Linux release signature does not verify (${verify.failure_reason()})")
     }
     .None
 }
 
-priv fn fetch_manifest(tmp_path: str) -> Option<ReleaseManifest> needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
-    let url = manifest_url()
-    let res = run_cmd_in("curl", "", [
+priv struct UpdateConfig {
+    current_version: str
+    channel: str
+    platform: HostPlatform
+    mode: UpdateMode
+}
+
+priv fn fetch_manifest(tmp_path: str, cfg: UpdateConfig) -> Option<ReleaseManifest>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let url = manifest_url(cfg.channel)
+    let res = run_cmd("curl", [
         "-fsS",
         "--proto", "=https",
         "--tlsv1.2",
         "--retry", "2",
         "--max-time", "30",
-        "-A", user_agent(),
+        "-A", user_agent(cfg.channel, cfg.current_version),
         "-o", tmp_path.clone(),
         url.clone(),
     ])
@@ -393,7 +398,24 @@ priv fn fetch_manifest(tmp_path: str) -> Option<ReleaseManifest> needs { std.sys
     .Some(parsed)
 }
 
-priv fn run_update(check_only: bool) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+priv fn run_update(mode: UpdateMode) -> u8
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    run_update_with(UpdateConfig {
+        current_version: BLOODSHOT_VERSION.clone()
+        channel: BLOODSHOT_CHANNEL.clone()
+        platform: current_host_platform()
+        mode
+    })
+}
+
+priv fn run_update_with(cfg: UpdateConfig) -> u8
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let label = host_target_label(cfg.platform)
+    if !is_supported_update_platform(cfg.platform) {
+        std.sys.Stdio.eprintln("bloodshot update: unsupported platform '$label' (supported: macos-arm64, linux-x64)")
+        return 1u8
+    }
+
     let .Some(manifest_dir) = make_temp_dir(temp_base_dir(), "bloodshot-update") else {
         std.sys.Stdio.eprintln("bloodshot update: failed to create temporary directory")
         return 1u8
@@ -401,26 +423,58 @@ priv fn run_update(check_only: bool) -> u8 needs { std.sys.Process, std.sys.Fs, 
     defer { remove_tree_quiet(manifest_dir) }
 
     let manifest_file = std.path.join(manifest_dir, "manifest.json")
-    let .Some(m) = fetch_manifest(manifest_file) else { return 1u8 }
+    let .Some(m) = fetch_manifest(manifest_file, cfg) else { return 1u8 }
     let latest = m.release.version
-    if latest == BLOODSHOT_VERSION {
-        let _ = bloodshot.write_stdout("up to date: bloodshot $BLOODSHOT_VERSION ($BLOODSHOT_CHANNEL)\n")
+    if parse_semver(latest).is_none() {
+        let shown = sanitize_cmd_stderr(latest)
+        std.sys.Stdio.eprintln("bloodshot update: invalid release version '$shown' in manifest")
+        return 1u8
+    }
+    let current = cfg.current_version
+    let channel = cfg.channel
+    if latest == current {
+        let _ = bloodshot.write_stdout("up to date: bloodshot $current ($channel)\n")
         return 0u8
     }
 
-    let host = host_targets(m.release.targets)
+    let is_local = current == "0.0.0-local"
+    if !is_local {
+        match compare_release_versions(current, latest) {
+            .Equal => {
+                let _ = bloodshot.write_stdout("up to date: bloodshot $current ($channel)\n")
+                return 0u8
+            }
+            .Incomparable => {
+                std.sys.Stdio.eprintln("bloodshot update: cannot compare release version '$latest' with installed '$current'")
+                return 1u8
+            }
+            .Older => {
+                if cfg.mode is .Check {
+                    let _ = bloodshot.write_stdout("up to date: bloodshot $current is newer than $latest ($channel)\n")
+                    return 0u8
+                }
+                if !(cfg.mode is .InstallAllowDowngrade) {
+                    std.sys.Stdio.eprintln("bloodshot update: refusing to downgrade bloodshot $current -> $latest ($channel); pass --allow-downgrade to override")
+                    return 1u8
+                }
+            }
+            .Newer => {}
+        }
+    }
+
+    let host = host_targets(m.release.targets, cfg.platform)
     let sig_opt = host.signature
     let .Some(target) = host.target else {
-        std.sys.Stdio.eprintln("bloodshot update: no ${host_target_label()} target in manifest for $latest")
+        std.sys.Stdio.eprintln("bloodshot update: no $label target in manifest for $latest")
         return 1u8
     }
 
-    if check_only {
-        let _ = bloodshot.write_stdout("update available: bloodshot $BLOODSHOT_VERSION -> $latest ($BLOODSHOT_CHANNEL)\n")
+    if cfg.mode is .Check {
+        let _ = bloodshot.write_stdout("update available: bloodshot $current -> $latest ($channel)\n")
         return 0u8
     }
 
-    if BLOODSHOT_VERSION == "0.0.0-local" {
+    if is_local {
         std.sys.Stdio.eprintln("bloodshot update: refusing to self-update a source build (0.0.0-local)")
         return 1u8
     }
@@ -480,19 +534,21 @@ priv fn run_update(check_only: bool) -> u8 needs { std.sys.Process, std.sys.Fs, 
     }
     defer { remove_tree_quiet(stage_dir) }
 
+    let ua = user_agent(channel, current)
     let tarball = std.path.join(stage_dir, "bloodshot.tar.gz")
-    if !run_cmd("curl", [
+    let dl = run_cmd("curl", [
         "-fsSL",
         "--proto", "=https",
         "--tlsv1.2",
         "--proto-redir", "=https",
         "--retry", "2",
         "--max-time", "120",
-        "-A", user_agent(),
+        "-A", ua.clone(),
         "-o", tarball.clone(),
         dl_url,
-    ]) {
-        std.sys.Stdio.eprintln("bloodshot update: download failed")
+    ])
+    if !dl.is_ok() {
+        std.sys.Stdio.eprintln("bloodshot update: download failed (${dl.failure_reason()})")
         return 1u8
     }
 
@@ -516,12 +572,12 @@ priv fn run_update(check_only: bool) -> u8 needs { std.sys.Process, std.sys.Fs, 
         return 1u8
     }
 
-    if std.os.target() is .Linux {
+    if cfg.platform.os is .Linux {
         let .Some(sig) = sig_opt else {
             std.sys.Stdio.eprintln("bloodshot update: no linux-x64-sig target in manifest for $latest")
             return 1u8
         }
-        if verify_linux_signature(stage_dir, "bloodshot.tar.gz", target.sha256, sig) is .Some(reason) {
+        if verify_linux_signature(stage_dir, target.sha256, sig, ua) is .Some(reason) {
             std.sys.Stdio.eprintln("bloodshot update: $reason")
             return 1u8
         }
@@ -532,7 +588,7 @@ priv fn run_update(check_only: bool) -> u8 needs { std.sys.Process, std.sys.Fs, 
         "--no-same-owner", "--no-same-permissions",
         "-xzf", tarball.clone(), "-C", stage_dir.clone(), "--", "bloodshot",
     ]
-    if std.os.target() is .Linux {
+    if cfg.platform.os is .Linux {
         match inspect_linux_bundle(tarball) {
             .Ok { plan } => {
                 for name in plan.libs { extract_args.push("lib/$name") }
@@ -545,8 +601,9 @@ priv fn run_update(check_only: bool) -> u8 needs { std.sys.Process, std.sys.Fs, 
             }
         }
     }
-    if !run_cmd("tar", extract_args) {
-        std.sys.Stdio.eprintln("bloodshot update: failed to extract release archive")
+    let ext = run_cmd("tar", extract_args)
+    if !ext.is_ok() {
+        std.sys.Stdio.eprintln("bloodshot update: failed to extract release archive (${ext.failure_reason()})")
         return 1u8
     }
 
@@ -562,10 +619,11 @@ priv fn run_update(check_only: bool) -> u8 needs { std.sys.Process, std.sys.Fs, 
         return 1u8
     }
 
-    if std.os.target() is .MacOs {
+    if cfg.platform.os is .MacOs {
         let req_arg = "-R=$UPDATE_REQUIREMENT"
-        if !run_cmd("codesign", ["--verify", "--strict", "--check-notarization", req_arg, staged.clone()]) {
-            std.sys.Stdio.eprintln("bloodshot update: codesign update requirement verification failed")
+        let cs = run_cmd("codesign", ["--verify", "--strict", "--check-notarization", req_arg, staged.clone()])
+        if !cs.is_ok() {
+            std.sys.Stdio.eprintln("bloodshot update: codesign update requirement verification failed (${cs.failure_reason()})")
             return 1u8
         }
     }
@@ -576,7 +634,7 @@ priv fn run_update(check_only: bool) -> u8 needs { std.sys.Process, std.sys.Fs, 
     }
 
     let bundle_rb = empty_bundle_rollback()
-    if std.os.target() is .Linux && (!bundle_plan.libs.is_empty() || bundle_plan.has_license) {
+    if cfg.platform.os is .Linux && (!bundle_plan.libs.is_empty() || bundle_plan.has_license) {
         let .Some(support_dir) = install_support_dir() else {
             std.sys.Stdio.eprintln("bloodshot update: failed to resolve support directory")
             return 1u8
@@ -601,7 +659,7 @@ priv fn run_update(check_only: bool) -> u8 needs { std.sys.Process, std.sys.Fs, 
     }
     commit_bundle(bundle_rb)
 
-    let _ = bloodshot.write_stdout("updated bloodshot $BLOODSHOT_VERSION -> $latest ($BLOODSHOT_CHANNEL)\n")
+    let _ = bloodshot.write_stdout("updated bloodshot $current -> $latest ($channel)\n")
     0u8
 }
 
