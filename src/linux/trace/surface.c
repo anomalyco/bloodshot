@@ -193,7 +193,7 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
     bool front=dot(t->front.z,r.d)<=0;
     V g=dot(t->g,r.d)>0 ? -t->g : t->g;
     Axes ff=front ? t->front : t->back;
-    const BsMatExt *fext=(o->ext && (o->ext->sheer || o->ext->fiber_tt)) ? o->ext : NULL;
+    const BsMatExt *fext=(o->ext && (o->ext->sheer || o->ext->fiber_tt || o->ext->diffuse_trans_color)) ? o->ext : NULL;
     V local=t->a+h.u*t->ab+h.v*t->ac;
     return (Surface){ff,ff,point(o->open,local),local,
       g,clip(m->base.xyz),m->emit.xyz,m->base.w,m->optic.y,0.f,m->emit.w,0,1.f,width,front,
@@ -350,7 +350,7 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
     return s;
   }
   s.coat=eff_coat;
-  if (ext_bits || s.weft_share>0.f || (ext && (ext->sheer || ext->fiber_tt))) { s.maps=w->maps; s.ext=ext; s.mask=mc; }
+  if (ext_bits || s.weft_share>0.f || (ext && (ext->sheer || ext->fiber_tt || ext->diffuse_trans_color))) { s.maps=w->maps; s.ext=ext; s.mask=mc; }
   V bump=rgb(0);
   float base_coat_rough=s.coat_rough;
   float aa=ext ? ext->specular_aa : 0.f;
@@ -575,6 +575,7 @@ V pt_diffuse(const World *w,unsigned id,float time,float width,Net n,unsigned ke
                        : ((peak(l->f0)>0 || l->ps>0 || l->coat>0) ? bound(l->ps+l->pc,.25f,.6f) : 0);
   if (uniform(salt^0x77ee963fu)<spec) {
     l->kd=rgb(0);
+    l->through=0.f;
     if (l->pf>0.f) {
       float gsum=l->ps+l->pc+l->pf;
       l->ps/=gsum;
@@ -591,6 +592,24 @@ V pt_diffuse(const World *w,unsigned id,float time,float width,Net n,unsigned ke
       }
     }
     return rgb(1/spec);
+  }
+  // Partition the diffuse base between local diffuse transmission (through)
+  // and Christensen-Burley subsurface reflection (1 - through) with an
+  // independent draw so scatter()'s z stays uncorrelated with the SSS radius.
+  if (l->through>0.f) {
+    if (uniform(salt^0x6b3e19c5u)<l->through) {
+      float dt_gain=1.f;
+      if (l->fuzz_weight>0.f) {
+        dt_gain*=1.f-l->fuzz_weight*l->fuzz_ltc.z;
+        l->fuzz_weight=0.f;
+        l->pf=0.f;
+      }
+      l->through=1.f;
+      l->ps=0.f;
+      l->pc=0.f;
+      return rgb(dt_gain/(1.f-spec));
+    }
+    l->through=0.f;
   }
   // Parameterize the three mean free paths by the same stratified
   // radius. The second projection below measures the tissue thickness.

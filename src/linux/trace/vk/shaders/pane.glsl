@@ -29,7 +29,7 @@ bool paneTerminal(Ray r,Hit h,bool sky,float width,out vec3 value,bool track,vec
     value=vec3(0);
     if (h.id==none) {
         if (!sky) return false;
-        value=escaped(r.d,0.,none,false,track,lgScale);
+        value=escaped(r.d,0.,none,false,false,track,lgScale);
         return true;
     }
     Object m=objects[h.id];

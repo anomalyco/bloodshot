@@ -251,7 +251,12 @@ Lobes pt_finish(const Material *m,const Surface *s,V view) {
     }
   }
   l.kd*=(1-s->metal)*s->ao;
-  float under=peak(l.kd);
+  if (ext && (ext->diffuse_trans_color>>24u)==1u) {
+    l.kt=pt_unpack_unorm4x8(ext->diffuse_trans_color).xyz*((1-s->metal)*s->ao);
+    l.has_kt=true;
+  }
+  V diff_w=(l.has_kt && l.through>0.f) ? mix(l.kd,l.kt,l.through) : l.kd;
+  float under=peak(diff_w);
   if (peak(l.f0) || l.coat || peak(l.tail) || has_fiber_cloth) {
     float r_alpha=sqrtf(alpha);
     V albedo=rgb(0);
@@ -322,7 +327,7 @@ Lobes pt_finish(const Material *m,const Surface *s,V view) {
       coat_r=l.coat*refl;
       trans=mix(rgb(1),l.return_path,l.coat);
     }
-    float wc=peak(coat_r),ws=peak(trans*albedo),wd=peak(trans*l.substrate*l.kd),wt=wc+ws+wd;
+    float wc=peak(coat_r),ws=peak(trans*albedo),wd=peak(trans*l.substrate*diff_w),wt=wc+ws+wd;
     under=wt;
     if (wt>1.e-6f) {
       l.pc=l.coat>0 ? bound(wc/wt,l.coat*lerp(.25f,.05f,coat_rough),.95f) : 0;
@@ -332,6 +337,7 @@ Lobes pt_finish(const Material *m,const Surface *s,V view) {
     }
     if (has_fiber_cloth && l.ps==0.f && l.pc==0.f) {
       l.kd*=l.substrate;
+      if (l.has_kt) l.kt*=l.substrate;
       l.substrate=rgb(1.f);
     }
   }
@@ -419,8 +425,11 @@ Response pt_eval(const Lobes *l,V dir) {
         r.diffuse=eon_diffuse(l->kd,l->diffuse_rough,d,v,nl,v.z)*l->substrate*coat*(1-l->through);
       } else {
         V kd=l->kd*l->substrate;
-        // Energy-conserving Beer-Lambert chromatic enrichment for backlit lamina.
-        if (nl<0 && l->through>0) kd*=pow3(clip(l->kd/hi(peak(l->kd),1.e-4f)),.42f);
+        if (nl<0 && l->through>0) {
+          if (l->has_kt) kd=l->kt*l->substrate;
+          // Energy-conserving Beer-Lambert chromatic enrichment for backlit lamina.
+          else kd*=pow3(clip(l->kd/hi(peak(l->kd),1.e-4f)),.42f);
+        }
         r.diffuse=kd*coat*diffuse;
       }
     } else {

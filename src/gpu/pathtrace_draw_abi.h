@@ -57,9 +57,11 @@ enum {
 };
 
 // Slot 78 (row 19 / lamp.z) holds diffuse_transmission in [0, 1] on ordinary
-// instances. Because subsurface cannot combine with diffuse_transmission,
-// negative values in [-2.9, -1.1] encode opt-in 3D Random-Walk SSS as
-// -(2.0 + anisotropy) with Henyey-Greenstein anisotropy in [-0.9, 0.9].
+// instances (compatible with Christensen-Burley subsurface diffusion).
+// Negative values in [-2.9, -1.1] encode opt-in 3D Random-Walk SSS as
+// -(2.0 + anisotropy) with Henyey-Greenstein anisotropy in [-0.9, 0.9];
+// BS_SSS_RW_DT_CONFLICT flags an invalid random-walk + diffuse_transmission pair.
+#define BS_SSS_RW_DT_CONFLICT (-4.0f)
 static inline bool bs_sss_random_walk_valid(float lamp_z) {
     return lamp_z >= -2.9f && lamp_z <= -1.1f;
 }
@@ -292,12 +294,16 @@ enum BsDrawFogSlot {
     BS_FOG_FREQUENCY = BS_DRAW_MEDIA_OFFSET + 3,
     BS_FOG_TIME_S = BS_DRAW_SCATTER_OFFSET,
     BS_FOG_LOOP_HZ = BS_DRAW_SCATTER_OFFSET + 1,
+    BS_FOG_MAX_DISTANCE_M = BS_DRAW_SCATTER_OFFSET + 2,
+    BS_FOG_ENV_CAM_R = BS_DRAW_SCATTER_OFFSET + 3, // gain - 1 (0 = default 1, -1 = hidden 0)
     BS_FOG_AIR_LOBE_G = BS_DRAW_FUZZ_OFFSET,
     BS_FOG_AIR_LOBE_WEIGHT = BS_DRAW_FUZZ_OFFSET + 1,
     BS_FOG_AIR_HEIGHT_FALLOFF = BS_DRAW_FUZZ_OFFSET + 2,
     BS_FOG_AIR_BASE_Y = BS_DRAW_FUZZ_OFFSET + 3,
     BS_FOG_AIR_LOOP_HZ = BS_DRAW_SURFACE_OFFSET,
     BS_FOG_AIR_FIREFLY = BS_DRAW_SURFACE_OFFSET + 1,
+    BS_FOG_ENV_CAM_G = BS_DRAW_SURFACE_OFFSET + 2,
+    BS_FOG_ENV_CAM_B = BS_DRAW_SURFACE_OFFSET + 3,
 };
 
 // Named float-slot indices inside a BS_DRAW_BURST_JET (104-float) record.

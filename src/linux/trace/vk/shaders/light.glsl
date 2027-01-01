@@ -64,6 +64,7 @@ bool lampHiddenField(Object m) {
 
 uint lampIgnore(Object m) {
     float k = m.finish.w;
+    if (k == 5.0) return (uint(m.offset.w) >> 1u) & 255u;
     return (k == 1.0 || k == 2.0 || k == 3.0 || k == 7.0 || k == 8.0) ? uint(m.cone.w) : 0u;
 }
 
@@ -192,7 +193,7 @@ vec3 envRadiance(vec3 d) {
     return skyTexel(q.y * cam.skySize.x + q.x).xyz * cam.env.y;
 }
 
-vec3 escaped(vec3 d, float pdf, uint back, bool terminal, bool track, vec3 lgScale) {
+vec3 escaped(vec3 d, float pdf, uint back, bool terminal, bool primary, bool track, vec3 lgScale) {
     vec3 sky = vec3(0.0);
     bool useEnv = terminal || back == none;
     if (!terminal) {
@@ -219,9 +220,13 @@ vec3 escaped(vec3 d, float pdf, uint back, bool terminal, bool track, vec3 lgSca
         if (lin) sv.xyz = skyBilinear(u, v);
         if (pdf > 0.0) {
             LightSample env = skyCellFrom(q.y, sv, skyTexel(idx + 1u).w, d);
-            sky += env.power * balance(pdf, env.pdf);
+            vec3 e = env.power;
+            if (hasFogAirExt && primary && !terminal) e *= envCamGain();
+            sky += e * balance(pdf, env.pdf);
         } else {
-            sky += sv.xyz * cam.env.y;
+            vec3 e = sv.xyz * cam.env.y;
+            if (hasFogAirExt && primary && !terminal) e *= envCamGain();
+            sky += e;
         }
     }
     if (hasGroups && track) lgAdd(0u, lgScale * sky);

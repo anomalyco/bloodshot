@@ -154,7 +154,7 @@ struct MatExt {
     uint sheer;            // unorm8x4: cover_warp, cover_weft, forward_g, forward_weight
     uint fiber_tt;         // unorm8x4: tt_weight, tt_roughness, r_weight, reserved=0
     uint fiber_tint;       // unorm8x4: rgb = linear TT dye tint, a = reserved=0
-    uint cloth_pad;        // reserved (0)
+    uint diffuse_trans_color; // unorm8x4: rgb = linear tint, a = 1 when set (0 = use albedo)
 };
 constant uint kMatExtWords = 60u;
 static_assert(sizeof(MatExt) == 240, "MatExt ABI");

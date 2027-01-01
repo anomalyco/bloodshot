@@ -120,7 +120,8 @@ float airAttenuation(vec3 p,vec3 d,float dist,uint seed) {
     uint n=uint(clamp(ceil(min(h.y*cam.dust.z,22.*depth*max(cam.dust.y,cam.extent.w))),2.,8.));
     return airComb(p+d*h.x,d*h.y,depth,seed,n);
 }
-float fogExtAt(uint i) { return uintBitsToFloat(cam.tree[cam.extBase-12u+i]); }
+float fogExtAt(uint i) { return uintBitsToFloat(cam.tree[cam.extBase-16u+i]); }
+vec3 envCamGain() { return vec3(fogExtAt(13u),fogExtAt(14u),fogExtAt(15u)); }
 vec4 fogExt3() { return vec4(fogExtAt(0u),fogExtAt(1u),fogExtAt(2u),fogExtAt(3u)); }
 vec2 fogExt4() { return vec2(fogExtAt(4u),fogExtAt(5u)); }
 vec4 airExt0() { return vec4(fogExtAt(6u),fogExtAt(7u),fogExtAt(8u),fogExtAt(9u)); }

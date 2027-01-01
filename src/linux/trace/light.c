@@ -195,7 +195,7 @@ V pt_escaped_direct(const World *w,V d,float pdf,PtLightGroups *lg,V lg_scale) {
   pt_lg_add(lg,0u,lg_scale*sky);
   return add_distant_disks(w,sky,d,pdf,lg,lg_scale);
 }
-V pt_escaped(const World *w,V d,float pdf,const float *bg,PtLightGroups *lg,V lg_scale) {
+V pt_escaped(const World *w,V d,float pdf,const float *bg,bool primary,PtLightGroups *lg,V lg_scale) {
   const float *c=w->c;
   V sky=bg ? load3(bg) : load3(c+BS_CAM_SKY_R);
   if (!bg && (c[BS_CAM_ZENITH_R] || c[BS_CAM_ZENITH_G] || c[BS_CAM_ZENITH_B]))
@@ -203,6 +203,7 @@ V pt_escaped(const World *w,V d,float pdf,const float *bg,PtLightGroups *lg,V lg
   if (!bg && w->dome) {
     float p;
     V e=pt_env(w,d,&p);
+    if (primary && w->env_cam.w>0.f) e*=w->env_cam.xyz;
     sky+=e*(pdf>0 ? mis(pdf,p) : 1);
   }
   pt_lg_add(lg,0u,lg_scale*sky);

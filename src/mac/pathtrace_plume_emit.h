@@ -240,7 +240,8 @@ static void collect_plume_key_and_lights(const BsTrace *frame,const BsObject *ob
             // Match lamp_ignore() in pathtrace_msl_common.metal.inc.
             bool hasIgn=point || o->finish.w==BS_DRAW_SOFTBOX || o->finish.w==BS_DRAW_STUDIO_LIGHT ||
                         o->finish.w==BS_DRAW_DIFFUSER || o->finish.w==BS_DRAW_SILK;
-            uint8_t ign=hasIgn ? (uint8_t)((uint32_t)o->cone.w & 255u) : 0u;
+            uint8_t ign=o->finish.w==BS_DRAW_SPOT ? (uint8_t)(((uint32_t)o->origin.w >> 1u) & 255u)
+                        : (hasIgn ? (uint8_t)((uint32_t)o->cone.w & 255u) : 0u);
             uint32_t objIdx=(uint32_t)j;
             for (int k=0;k<8 && power>0;++k) {
                 if (power<=ranked[k]) continue;

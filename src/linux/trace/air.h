@@ -36,7 +36,7 @@ static inline void pt_fog_miss(const World *w,Ray r,bool hazy,bool terminal,bool
                                bool in_med,bool seen,float gone,float fog_dist,
                                V *weight,V *sum,float *fog_op,PtMedia *eye,PtLightGroups *lg) {
   if (hazy)
-    pt_fog_veil(w,r,gone,hi(0.f,w->fog3.x-gone),0.f,seen,weight,sum,fog_op,eye,lg);
+    pt_fog_veil(w,r,hi(0.f,gone-fog_dist),hi(0.f,w->fog3.x-gone),fog_dist,seen,weight,sum,fog_op,eye,lg);
   else if (!terminal && fog_path && !in_med)
     pt_fog_veil(w,r,0.f,hi(0.f,w->fog3.x-fog_dist),fog_dist,false,weight,sum,fog_op,NULL,lg);
 }

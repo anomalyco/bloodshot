@@ -6,6 +6,7 @@ struct Closure {
     vec3 f0;
     vec3 f0Diel;
     vec3 kd;
+    vec3 kt;
     vec3 remaining;
     vec3 boost;
     vec3 view;
@@ -28,6 +29,7 @@ struct Closure {
     vec3 coatView;
     vec3 coatBoost;
     vec3 coatReturn;
+    bool hasKt;
     bool fiber;
 };
 
@@ -232,6 +234,8 @@ Closure finish(uint id, Surface s, vec3 view) {
     l.coatView = vec3(0.0, 0.0, 1.0);
     l.coatBoost = vec3(1.0);
     l.coatReturn = vec3(1.0);
+    l.kt = vec3(0.0);
+    l.hasKt = false;
     l.fiber = false;
 
     vec4 fin = objects[id].finish;
@@ -262,7 +266,15 @@ Closure finish(uint id, Surface s, vec3 view) {
         return l;
     }
     l.through = inst ? max(0.0, objects[id].lamp.z) : 0.0;
-    float under = peak(l.kd);
+    if (inst && l.through > 0.0 && cam.extBase != 0u) {
+        uint dtc = cam.tree[cam.extBase + 4u * id + 3u];
+        if ((dtc >> 24u) == 1u) {
+            l.kt = unpackUnorm4x8(dtc).xyz * s.ao;
+            l.hasKt = true;
+        }
+    }
+    vec3 diffW = l.hasKt ? mix(l.kd, l.kt, l.through) : l.kd;
+    float under = peak(diffW);
     if (hasGloss) {
         float n = objects[id].film.w;
         float f0 = sq((1.0 - n) / (1.0 + n));
@@ -293,7 +305,9 @@ Closure finish(uint id, Surface s, vec3 view) {
         l.tail = mix(l.tailDiel, 1.0, s.metal);
         l.f0 = mix(dielF0, s.base, s.metal) * wetScale;
         l.kd *= 1.0 - s.metal;
-        under = peak(l.kd);
+        if (l.hasKt) l.kt *= 1.0 - s.metal;
+        diffW = l.hasKt ? mix(l.kd, l.kt, l.through) : l.kd;
+        under = peak(diffW);
         if (peak(l.f0) > 0.0 || l.tail > 0.0 || l.coat > 0.0) {
             float aniso = objects[id].optic.x;
             float a = sqrt(1.0 - 0.92 * abs(aniso));
@@ -319,7 +333,7 @@ Closure finish(uint id, Surface s, vec3 view) {
             }
             float wc = peak(coatR);
             float ws = peak(trans * albedo);
-            float wd = peak(trans * l.remaining * l.kd);
+            float wd = peak(trans * l.remaining * diffW);
             float wt = wc + ws + wd;
             under = wt;
             if (wt > 1e-6) {
@@ -469,7 +483,11 @@ Response evaluate(Closure l, vec3 d, mat3 axes) {
             } else {
                 vec3 kd = l.kd * l.remaining;
                 if (wi.z < 0.0 && l.through > 0.0) {
-                    kd *= pow(saturate(l.kd / max(peak(l.kd), 1e-4)), vec3(0.42));
+                    if (l.hasKt) {
+                        kd = l.kt * l.remaining;
+                    } else {
+                        kd *= pow(saturate(l.kd / max(peak(l.kd), 1e-4)), vec3(0.42));
+                    }
                 }
                 e.matte = kd * diffuse;
             }
@@ -524,7 +542,7 @@ vec3 scatter(Closure l, Net n, uint key, float z, mat3 axes) {
 // When hasPrio is true, each slot packs (prio << 24u) | obj (w->count <= 2^24 in dispatch.c).
 struct MediumStack { uint id[8]; uint n; };
 MediumStack emptyMedia() { return MediumStack(uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u), 0u); }
-uint objPrio(uint id) { return (hasPrio && cam.extBase != 0u) ? (cam.tree[cam.extBase + 3u * id + 2u] & 0xffu) : 0u; }
+uint objPrio(uint id) { return (hasPrio && cam.extBase != 0u) ? (cam.tree[cam.extBase + 4u * id + 2u] & 0xffu) : 0u; }
 bool isDielectric(Object m, uint prio) {
     return m.medium.w > 1.0 || (hasPrio && prio > 0u && m.finish.w == 0.0 && m.medium.w == 1.0 && m.media.w == 0.0);
 }

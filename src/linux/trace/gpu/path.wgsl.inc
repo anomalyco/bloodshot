@@ -144,7 +144,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 if(firstSurf && cam.backdrop!=none) {
                     back=cam.backdrop+(p.y-cam.origin)*cam.size.x+p.x;
                 }
-                esc=weight*escape(r.d,pdf,back,weight,true);
+                esc=weight*escape(r.d,pdf,back,firstSurf && mask==1u,weight,true);
             }
             sample.light+=esc;
             if(hasMedia && firstSurf && mask==1u) {sample.sky=esc;}
@@ -263,7 +263,8 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
         }
         if(hasLocal && cam.fog0.x>0.) {
             if(hazy) {
-                let fog=analyticFog(select(r.o,r.o-sheerZ*r.d,sheerZ>0.),r.d,sheerZ+hit.t,0.,fogOp);
+                let unfogged=max(0.,sheerZ-fogDist);
+                let fog=analyticFog(select(r.o,r.o-unfogged*r.d,unfogged>0.),r.d,unfogged+hit.t,fogDist,fogOp);
                 if(fog.w>0.) {
                     let add=weight*(fog.w*fog.xyz);
                     sample.light+=add;lgAdd(0u,add);weight*=1.-fog.w;
@@ -550,6 +551,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                                 clamp(l.ps+l.pc+l.pf,.25,.9),fuzzRefl);
                 if(random01(salt^0x77ee963fu)<spec) {
                     l.kd=vec3f(0);
+                    l.through=0.;
                     if(fuzzRefl) {
                         let gsum=l.ps+l.pc+l.pf;
                         l.ps/=gsum;l.pc/=gsum;l.pf=max(0.,1.-l.ps-l.pc);
@@ -559,7 +561,16 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                         else {l.ps=1.;l.pc=0.;}
                     }
                     weight/=spec;
+                } else if(l.through>0. && random01(salt^0x6b3e19c5u)<l.through) {
+                    var dtGain=1.;
+                    if(hasFuzz && l.fuzzWeight>0.) {
+                        dtGain*=1.-l.fuzzWeight*l.fuzzLtc.z;
+                        l.fuzzWeight=0.;l.pf=0.;
+                    }
+                    weight*=dtGain/(1.-spec);
+                    l.through=1.;l.ps=0.;l.pc=0.;
                 } else {
+                    l.through=0.;
                     let event=diffusePatch(hit.id,s,time,width,draw(n,key+10u),salt);
                     var gain=event.gain;
                     let rw=m.lamp.z<=-1.;

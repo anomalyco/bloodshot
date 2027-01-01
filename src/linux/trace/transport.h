@@ -41,13 +41,13 @@ typedef struct {
 typedef struct {
   const Material *m;
   Axes frame,coat_frame;
-  V view,coat_view,kd,f0,f0_diel,boost,substrate,coat_boost,return_path,fuzz_color,fuzz_ltc;
+  V view,coat_view,kd,kt,f0,f0_diel,boost,substrate,coat_boost,return_path,fuzz_color,fuzz_ltc;
   V tail,tail_diel,weft_f0,weft_boost;
   V2 alpha,weft_alpha,fwd,weft_tt_scale;
   V4 coat_param;
   float diffuse_rough,fuzz_weight,pf,coat,film_nm,gloss,ps,pc,through,weft_share;
   uint8_t cloth_mode; // 0 = GGX, 1 = microcylinder warp (along V), 2 = weft (along U)
-  bool fiber;
+  bool has_kt,fiber;
   Fiber strand;
 } Lobes;
 typedef struct {
@@ -161,6 +161,7 @@ static inline bool pt_lamp_hidden_field(const Material *m) {
 }
 static inline unsigned pt_lamp_ignore(const Material *m) {
   float k=m->finish.w;
+  if (k==BS_DRAW_SPOT) return ((unsigned)m->origin.w>>1u)&255u;
   return (k==1 || k==2 || k==3 || k==7 || k==8) ? (unsigned)m->cone.w : 0u;
 }
 static inline float pt_filter_glossy_alpha(float prev,float lobe_alpha,float fg) {
@@ -243,7 +244,7 @@ Hit pt_panes(const World *w,Hit h,Ray *r,float time,Net n,unsigned depth,float p
              uint32_t *mask,V *weight,V *sum,float *pdf,V share,bool exterior,
              float fog_dist,float fog_op,V *eye_vol);
 V pt_escaped_direct(const World *w,V d,float pdf,PtLightGroups *lg,V lg_scale);
-V pt_escaped(const World *w,V d,float pdf,const float *bg,PtLightGroups *lg,V lg_scale);
+V pt_escaped(const World *w,V d,float pdf,const float *bg,bool primary,PtLightGroups *lg,V lg_scale);
 V pt_emitted(const World *w,const Object *o,V p,V outgoing);
 Source pt_propose(const World *w,V p,float a,float b,float select,bool last);
 V pt_visibility_from(const World *w,V p,V d,float length,float time,float start,unsigned ignore);

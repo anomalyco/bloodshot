@@ -261,7 +261,7 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
     const bool tiled = pass.prefix || (alignGrid ? sg.cols - (rx % sg.cols) : pacer.cols) < rw ||
                        (alignGrid ? sg.rows - (ry % sg.rows) : pacer.rows) < rh || isolateCb;
     auto traceExtra = frame->extra;
-    static_assert(sizeof(traceExtra) == 128, "TraceExtra ABI");
+    static_assert(sizeof(traceExtra) == 144, "TraceExtra ABI");
     float filterGlossy = frame->extra.fog2.z;
     if (!volume && !bs_trace_filter_glossy_env(&filterGlossy, err, cap)) return nil;
     traceExtra.fog2.z = filterGlossy;

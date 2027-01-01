@@ -297,12 +297,12 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
       if (m.finish.w==BS_DRAW_FOG) {
         float sky_dist=q[BS_FOG_SKY_DISTANCE_M],sky_blend=q[BS_FOG_SKY_BLEND];
         float fog_var=q[BS_FOG_VARIATION],fog_freq=q[BS_FOG_FREQUENCY];
-        float fog_time=q[BS_FOG_TIME_S],fog_loop=q[BS_FOG_LOOP_HZ];
+        float fog_time=q[BS_FOG_TIME_S],fog_loop=q[BS_FOG_LOOP_HZ],fog_max=q[BS_FOG_MAX_DISTANCE_M];
         if (fog || !(m.cone.x>=0) || !(m.cone.y>=0) || !isfinite(m.cone.z) || !(m.cone.w>=0) || !(m.lamp.x>=0) ||
             m.lamp.w!=sat(m.lamp.w) || !(fabsf(m.detail.z)<1) || !nonnegative(m.emit.xyz) ||
             !isfinite(sky_dist) || sky_dist<0 || !isfinite(sky_blend) || sky_blend<0 || sky_blend>1 ||
             !isfinite(fog_var) || fog_var<0 || fog_var>1 || !isfinite(fog_freq) || fog_freq<=0 ||
-            !isfinite(fog_time) || !isfinite(fog_loop) || fog_loop<0)
+            !isfinite(fog_time) || !isfinite(fog_loop) || fog_loop<0 || !isfinite(fog_max) || fog_max<0)
           return "invalid Scene3D fog settings";
         float lobe_g=q[BS_FOG_AIR_LOBE_G],lobe_w=q[BS_FOG_AIR_LOBE_WEIGHT];
         float air_fall=q[BS_FOG_AIR_HEIGHT_FALLOFF],air_base=q[BS_FOG_AIR_BASE_Y];
@@ -311,6 +311,9 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
             !isfinite(air_fall) || air_fall<0 || !isfinite(air_base) ||
             !isfinite(air_loop) || air_loop<0 || !isfinite(air_firefly) || air_firefly<0)
           return "invalid Scene3D air settings";
+        float env_r=q[BS_FOG_ENV_CAM_R],env_g=q[BS_FOG_ENV_CAM_G],env_b=q[BS_FOG_ENV_CAM_B];
+        if (!isfinite(env_r) || env_r<-1.f || !isfinite(env_g) || env_g<-1.f || !isfinite(env_b) || env_b<-1.f)
+          return "invalid Scene3D environment settings";
         fog=true;
       }
       if (m.finish.w==BS_DRAW_BURST_JET) {
@@ -388,7 +391,7 @@ static Box box_transform(Box b,Pose p) {
 }
 const char *pt_world(World *w,Scene *s,const float *c) {
   uint32_t count=(s->stride-CameraWords)/DrawWords;
-  *w=(World){.bank=&s->bank,.maps=s->maps,.c=c,.count=count,.fog3=(V4){0.f,0.f,0.f,0.02f},.reveal=s->reveal.mode!=0u};
+  *w=(World){.bank=&s->bank,.maps=s->maps,.c=c,.count=count,.fog3=(V4){0.f,0.f,0.f,0.02f},.env_cam=(V4){1.f,1.f,1.f,0.f},.reveal=s->reveal.mode!=0u};
   // Jitter already integrates a film pixel. Prefilter the remaining
   // stratum (two samples per axis), not another whole film pixel per ray.
   // The angular pitch multiplies forward depth, not slant distance. Keep
@@ -432,9 +435,11 @@ const char *pt_world(World *w,Scene *s,const float *c) {
       w->fog_sun_inscatter=m->lamp.x;
       w->fog_anisotropy=m->detail.z;
       w->fog3=m->media;
-      w->fog4=(V4){m->scatter.x,m->scatter.y,0.f,0.f};
+      w->fog4=(V4){m->scatter.x,m->scatter.y,m->scatter.z,0.f};
       w->air0=m->fuzz;
       w->air1=(V4){m->surface.x,m->surface.y,0.f,0.f};
+      float dr=m->scatter.w,dg=m->surface.z,db=m->surface.w;
+      w->env_cam=(V4){1.f+dr,1.f+dg,1.f+db,(dr!=0.f || dg!=0.f || db!=0.f) ? 1.f : 0.f};
     }
     if (kind==BS_DRAW_INSTANCE && !((uint32_t)m->origin.w&1u)) hidden=true;
     o->mask=field ? 0 : kind==BS_DRAW_BOUNCE_CARD ? scrim_bit(m) : hidden ? Shadow|Indirect : Primary|Shadow|Indirect;

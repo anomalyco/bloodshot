@@ -22,6 +22,7 @@ struct MeClo {
     weftF0:vec3f, weftBoost:vec3f,
     weftAlpha:vec2f, weftTtScale:vec2f, fwd:vec2f,
     weftShare:f32, clothMode:u32,
+    kt:vec3f, hasKt:bool,
 }
 struct MeFin { sw:f32, st:vec3f, baseIor:f32, aniso:f32, coatW:f32, coatIor:f32, fiberCloth:bool, }
 struct MeGloss { gloss:vec3f, diffScale:vec3f, pdf:f32, }
@@ -35,7 +36,7 @@ var<private> meVal:array<f32,23>;
 var<private> meCol:array<vec3f,3>;
 var<private> meWarp:f32;
 
-fn meRecOf(id:u32)->u32 {if(cam.extBase==0u) {return 0u;} return indexAt(indexAt(cam.extBase-select(1u,13u,hasFogAirExt))+id);}
+fn meRecOf(id:u32)->u32 {if(cam.extBase==0u) {return 0u;} return indexAt(indexAt(cam.extBase-select(1u,17u,hasFogAirExt))+id);}
 fn meU(rec:u32,off:u32)->u32 {return indexAt(rec+off);}
 fn meF(rec:u32,off:u32)->f32 {return bitcast<f32>(indexAt(rec+off));}
 fn meV4(rec:u32,off:u32)->vec4f {return vec4f(meF(rec,off),meF(rec,off+1u),meF(rec,off+2u),meF(rec,off+3u));}
@@ -474,7 +475,7 @@ fn meHgHemiSample(v:vec3f,g:f32,u:vec2f)->vec3f {
 // Closure hooks (mirrors src/linux/trace/bsdf.c).
 fn meCloReset(m:Object) {
     meClo=MeClo(m.coat,m.film.x,vec3f(0.),vec3f(0.),vec3f(0.),vec3f(1.),
-                vec2f(0.),vec2f(0.),vec2f(0.),0.,0u);
+                vec2f(0.),vec2f(0.),vec2f(0.),0.,0u,vec3f(0.),false);
 }
 fn meFinishInit(m:Object,l:ptr<function,Closure>)->MeFin {
     var sw=max(0.,m.surface.z);var st=saturate(m.spec_tint.xyz);
@@ -499,6 +500,8 @@ fn meFinishInit(m:Object,l:ptr<function,Closure>)->MeFin {
         fiberCloth=(meU(rec,57u)&0x00ff00ffu)!=0u;
         let sh=meU(rec,56u);
         if((sh&0xff000000u)!=0u) {let u=meUnpack4(sh);meClo.fwd=vec2f(min(u.z,.9),u.w);}
+        let dtc=meU(rec,59u);
+        if((dtc>>24u)==1u) {meClo.kt=meUnpack4(dtc).xyz;meClo.hasKt=true;}
     }
     meClo.coatParam=cp;meClo.filmNm=filmNm;
     return MeFin(sw,st,baseIor,aniso,coatW,cp.w,fiberCloth);
@@ -594,6 +597,10 @@ fn meFinishSpec(l:ptr<function,Closure>,s:Surface,mf:MeFin,f0Raw:f32,alpha:f32,r
     }
     return vec4f(albedo,1.);
 }
+fn meTransScale(scale:f32) {if(meClo.hasKt) {meClo.kt*=scale;}}
+fn meTransScale3(scale:vec3f) {if(meClo.hasKt) {meClo.kt*=scale;}}
+fn meDiffWeight(kd:vec3f,through:f32)->vec3f {if(meClo.hasKt && through>0.) {return mix(kd,meClo.kt,through);} return kd;}
+fn meTransKd(kd:vec3f,rem:vec3f)->vec3f {if(meClo.hasKt) {return meClo.kt*rem;} return (kd*rem)*pow(saturate(kd/max(peak(kd),1.e-4)),vec3f(.42));}
 fn meTransPdf(v:vec3f,d:vec3f,through:f32)->f32 {
     if(meClo.fwd.y>0.) {return through*mix(-d.z/pi,meHgHemiPdf(v,d,meClo.fwd.x),meClo.fwd.y);}
     return through*(-d.z/pi);

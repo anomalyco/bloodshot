@@ -243,7 +243,8 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
         const BsObject *m=i<frame->count ? list+i : spList+(i-frame->count);
         if (m->finish.w==BS_DRAW_LENS || m->finish.w==BS_DRAW_CRYO || m->finish.w==BS_DRAW_FOG) continue;
         thinGlass|=m->finish.w==BS_DRAW_INSTANCE && m->media.w>0;
-        shadowGroups|=m->finish.w>0 && m->cone.w>0;
+        shadowGroups|=(m->finish.w>0 && m->cone.w>0) ||
+            (m->finish.w==BS_DRAW_SPOT && (((uint32_t)m->origin.w>>1u)&255u)!=0u);
         srt|=m->closeOrigin.w==BS_MOTION_SRT;
         instanceMotion|=m->closeOrigin.w>0;
         diffuseTransmission|=m->finish.w==BS_DRAW_INSTANCE && m->lamp.z>0;

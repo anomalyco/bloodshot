@@ -3,17 +3,18 @@
 #include "../packet_layout.h"
 #include "../maps.h"
 
-enum { PageWidth=8192, MaxPages=8192, FogAirExtWords=12 };
+enum { PageWidth=8192, MaxPages=8192, FogAirExtWords=16 };
 static inline bool pt_has_fog_air_ext(const World *w) {
-  return w->fog3.x>0.f || w->fog3.y>0.f || w->fog3.z>0.f ||
-         w->air0.y>0.f || w->air0.z>0.f || w->air1.x>0.f || w->air1.y>0.f;
+  return w->fog3.x>0.f || w->fog3.y>0.f || w->fog3.z>0.f || w->fog4.z>0.f ||
+         w->air0.y>0.f || w->air0.z>0.f || w->air1.x>0.f || w->air1.y>0.f ||
+         w->env_cam.w>0.f;
 }
 static inline bool pt_mat_ext_full(const BsMatExt *ext) {
   return ext && (ext->present_bits ||
                  (ext->weather_flags&~(uint32_t)BS_WEATHER_TRIPLANAR) ||
                  ext->weave_warp || ext->weft_finish || ext->weft_anisotropy!=0.f ||
                  ext->sheer ||
-                 ext->fiber_tt || ext->fiber_tint);
+                 ext->fiber_tt || ext->fiber_tint || ext->diffuse_trans_color);
 }
 static inline bool pt_has_sheer_cover(const World *w) {
   for (unsigned j=0;j<w->count;j++) {

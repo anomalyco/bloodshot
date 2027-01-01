@@ -147,6 +147,7 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
     frame->extra.fog4=(simd_float4){0};
     frame->extra.air0=(simd_float4){0};
     frame->extra.air1=(simd_float4){0};
+    frame->extra.envCam=simd_make_float4(1.f,1.f,1.f,0.f);
     simd_float2 shift={0};
     bool hasFog=false, hasLens=false;
     for (NSUInteger k=0;k<count;++k) {
@@ -186,12 +187,12 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
             const float *ctl=q+BS_DRAW_CTL_OFFSET;
             float skyDist=q[BS_FOG_SKY_DISTANCE_M], skyBlend=q[BS_FOG_SKY_BLEND];
             float fogVar=q[BS_FOG_VARIATION], fogFreq=q[BS_FOG_FREQUENCY];
-            float fogTime=q[BS_FOG_TIME_S], fogLoop=q[BS_FOG_LOOP_HZ];
+            float fogTime=q[BS_FOG_TIME_S], fogLoop=q[BS_FOG_LOOP_HZ], fogMax=q[BS_FOG_MAX_DISTANCE_M];
             if (hasFog || !(ctl[0]>=0) || !(ctl[1]>=0) || !isfinite(ctl[2]) || !(ctl[3]>=0) || !(ctl[4]>=0) ||
                 !(ctl[7]>=0 && ctl[7]<=1) || !(fabsf(q[38])<1) || !(q[20]>=0) || !(q[21]>=0) || !(q[22]>=0) ||
                 !isfinite(skyDist) || skyDist<0 || !isfinite(skyBlend) || skyBlend<0 || skyBlend>1 ||
                 !isfinite(fogVar) || fogVar<0 || fogVar>1 || !isfinite(fogFreq) || fogFreq<=0 ||
-                !isfinite(fogTime) || !isfinite(fogLoop) || fogLoop<0)
+                !isfinite(fogTime) || !isfinite(fogLoop) || fogLoop<0 || !isfinite(fogMax) || fogMax<0)
                 return error(err,cap,"invalid Scene3D fog settings");
             float lobeG=q[BS_FOG_AIR_LOBE_G], lobeW=q[BS_FOG_AIR_LOBE_WEIGHT];
             float airFall=q[BS_FOG_AIR_HEIGHT_FALLOFF], airBase=q[BS_FOG_AIR_BASE_Y];
@@ -200,15 +201,19 @@ bool bs_trace_exposure(BsTrace *frame,const float *p,NSUInteger np,char *err,siz
                 !isfinite(airFall) || airFall<0 || !isfinite(airBase) ||
                 !isfinite(airLoop) || airLoop<0 || !isfinite(airFirefly) || airFirefly<0)
                 return error(err,cap,"invalid Scene3D air settings");
+            float envR=q[BS_FOG_ENV_CAM_R], envG=q[BS_FOG_ENV_CAM_G], envB=q[BS_FOG_ENV_CAM_B];
+            if (!isfinite(envR) || envR<-1.f || !isfinite(envG) || envG<-1.f || !isfinite(envB) || envB<-1.f)
+                return error(err,cap,"invalid Scene3D environment settings");
             hasFog=true;
             frame->extra.fog0=simd_make_float4(ctl[0],ctl[1],ctl[2],ctl[3]);
             frame->extra.fog1=simd_make_float4(q[20],q[21],q[22],ctl[7]);
             frame->extra.fog2.x=ctl[4];
             frame->extra.fog2.y=q[38];
             frame->extra.fog3=simd_make_float4(skyDist,skyBlend,fogVar,fogFreq);
-            frame->extra.fog4=simd_make_float4(fogTime,fogLoop,0.f,0.f);
+            frame->extra.fog4=simd_make_float4(fogTime,fogLoop,fogMax,0.f);
             frame->extra.air0=simd_make_float4(lobeG,lobeW,airFall,airBase);
             frame->extra.air1=simd_make_float4(airLoop,airFirefly,0.f,0.f);
+            frame->extra.envCam=simd_make_float4(1.f+envR,1.f+envG,1.f+envB,(envR!=0.f || envG!=0.f || envB!=0.f) ? 1.f : 0.f);
         }
         pyro |= q[BS_DRAW_KIND_SLOT]==BS_DRAW_PLUME && q[BS_PLUME_RESOLUTION]>0;
         leaf |= q[BS_DRAW_KIND_SLOT]==BS_DRAW_INSTANCE && q[BsCloseOffset+3]==4;

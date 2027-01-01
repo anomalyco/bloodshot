@@ -157,6 +157,7 @@ vec3 applySubsurface(uint id,float width,Net n,uint key,inout Surface s,inout Cl
                         : ((peak(l.f0)>0. || l.ps>0. || l.coat>0.) ? clamp(l.ps+l.pc,.25,.6) : 0.);
     if (number(hash32(salt^0x77ee963fu))<spec) {
         l.kd=vec3(0);
+        l.through=0.;
         if (fuzzRefl) {
             float gsum=l.ps+l.pc+l.pf;
             l.ps/=gsum; l.pc/=gsum; l.pf=max(0.,1.-l.ps-l.pc);
@@ -166,6 +167,20 @@ vec3 applySubsurface(uint id,float width,Net n,uint key,inout Surface s,inout Cl
             else { l.ps=1.; l.pc=0.; }
         }
         return vec3(1./spec);
+    }
+    if (l.through>0.) {
+        if (number(hash32(salt^0x6b3e19c5u))<l.through) {
+            float dtGain=1.;
+            if (hasFuzz && l.fuzzWeight>0.) {
+                dtGain*=1.-l.fuzzWeight*l.fuzzLtc.z;
+                l.fuzzWeight=0.;
+                l.pf=0.;
+            }
+            l.through=1.;
+            l.ps=0.; l.pc=0.;
+            return vec3(dtGain/(1.-spec));
+        }
+        l.through=0.;
     }
     Object m=objects[id];
     float mm=m.closeZ.w;

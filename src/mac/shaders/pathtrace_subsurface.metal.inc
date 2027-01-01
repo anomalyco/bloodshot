@@ -309,6 +309,7 @@ inline float tissue_surface_prob(Lobes m) {
 }
 inline void tissue_keep_surface(thread Lobes &m) {
     m.kd = 0;
+    m.through = 0.f;
     if (has_fuzz && m.pf > 0.f) {
         float gsum = m.ps + m.pc + m.pf;
         m.ps /= gsum;
