@@ -86,3 +86,41 @@ static int64_t movie_seek(void *opaque, int64_t offset, int whence) {
 #endif
   return result < 0 ? AVERROR(errno) : result;
 }
+
+// Limit speculative work independently of the size of the presentation
+// index. The byte allowance includes MOV headers, probing and seek reads.
+enum {
+  CursorBytes = 64 * 1024 * 1024,
+  CursorPackets = 256,
+  CursorPixels = 4096 * 2304,
+  CursorWork = 512 * 1024 * 1024
+};
+typedef struct {
+  int fd, stream;
+  unsigned w, h, orientation, threads;
+  uint64_t count;
+  AVRational time_base;
+  MovieFile file;
+  char path[BS_VIDEO_PATH_MAX];
+  atomic_bool cancel;
+  unsigned bytes_left;
+} CursorSource;
+
+static bool cursor_stopped(const CursorSource *source) {
+  return source && atomic_load_explicit(&source->cancel, memory_order_relaxed);
+}
+
+static int cursor_read(void *opaque, uint8_t *dst, int size) {
+  CursorSource *source = opaque;
+  if (cursor_stopped(source) || (unsigned)size > source->bytes_left)
+    return AVERROR_EXIT;
+  int n = movie_read((void *)(intptr_t)source->fd, dst, size);
+  if (n > 0) source->bytes_left -= (unsigned)n;
+  return n;
+}
+
+static int64_t cursor_seek(void *opaque, int64_t offset, int whence) {
+  CursorSource *source = opaque;
+  if (cursor_stopped(source)) return AVERROR_EXIT;
+  return movie_seek((void *)(intptr_t)source->fd, offset, whence);
+}
