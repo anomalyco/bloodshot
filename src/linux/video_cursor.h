@@ -18,7 +18,7 @@ static inline bool prepare_cursor(Movie *m, unsigned i) {
   m->warm = c;
   c->index = m->index;
   c->count = m->count;
-  if (!open_decoder(c, m->path, m) || !decode(c, i) ||
+  if (!open_decoder(c, m->path, m) || !decode(c, i, true) ||
       (c->frame->flags & AV_FRAME_FLAG_CORRUPT) || c->frame->decode_error_flags) {
     discard_cursor(m);
     return false;
@@ -33,7 +33,8 @@ static inline bool adopt_cursor(Movie *m, unsigned i) {
   Movie *c = m->warm;
   if (!c || c->last != i) return false;
   MovieFile now;
-  if (!movie_stat((int)(intptr_t)c->io->opaque, &now) || !movie_matches(&m->file, &now)) {
+  if (c->io->error < 0 || !movie_stat((int)(intptr_t)c->io->opaque, &now) ||
+      !movie_matches(&m->file, &now)) {
     discard_cursor(m);
     return false;
   }

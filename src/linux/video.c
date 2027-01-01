@@ -182,7 +182,7 @@ static bool open_decoder(Movie *m, const char *path, const Movie *source) {
   int result = avformat_open_input(&m->input, path, av_find_input_format("mov"),
                                    &options);
   av_dict_free(&options);
-  if (result < 0 || avformat_find_stream_info(m->input, NULL) < 0)
+  if (result < 0 || avformat_find_stream_info(m->input, NULL) < 0 || m->io->error < 0)
     return false;
   const AVCodec *codec = NULL;
   m->stream =
@@ -287,7 +287,7 @@ static bool open_movie(Movie *m, const char *path, uint64_t *meta) {
   int final_nidx = avformat_index_get_entries_count(s);
   uint64_t expected =
       final_nidx > 0 ? (uint64_t)final_nidx : (uint64_t)s->nb_frames;
-  if (result != AVERROR_EOF || !m->count || read != expected)
+  if (result != AVERROR_EOF || m->io->error < 0 || !m->count || read != expected)
     return false;
   qsort(m->storage, m->count, sizeof(Stamp), order);
   m->index = m->storage;
@@ -399,7 +399,7 @@ uint64_t bloodshot_video_ordinal(uint64_t id, uint64_t ns) {
   Movie *m = lookup(id);
   return m ? 1 + ordinal(m, ns) : 0;
 }
-static bool decode(Movie *m, unsigned i) {
+static bool decode(Movie *m, unsigned i, bool speculative) {
   if (m->last == i)
     return true;
   int64_t pts = m->index[i].pts;
@@ -443,6 +443,10 @@ static bool decode(Movie *m, unsigned i) {
     for (;;) {
       AVPacket *p = m->packet;
       int ret = av_read_frame(m->input, p);
+      // The demuxer may return a buffered packet or EOF after a read error.
+      // Never replace a healthy cursor with a damaged read-ahead queue.
+      if (speculative && (m->io->error < 0 || (ret >= 0 && (p->flags & AV_PKT_FLAG_CORRUPT))))
+        return false;
       if (ret == AVERROR_EOF) {
         m->drain = true;
         m->decoder->skip_frame = AVDISCARD_DEFAULT;
@@ -551,7 +555,7 @@ static Picture present(Movie *m,unsigned i) {
   }
   const Picture *p=back_step(m,i);
   if (p) {m->seen=i; return *p;}
-  if (!decode(m,i)) return (Picture){0};
+  if (!decode(m,i,false)) return (Picture){0};
   m->seen=i;
   return (Picture){m->pixels,m->frame_gen,i+1,associated(m)};
 }
