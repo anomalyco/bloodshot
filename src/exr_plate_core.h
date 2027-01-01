@@ -124,6 +124,7 @@ static inline bool bs_ep_fail(char *err, size_t cap, const char *fmt, ...) {
 }
 
 static inline char *bs_ep_dup_n(const uint8_t *p, uint64_t n) {
+    if (n >= SIZE_MAX) return NULL;
     if (n && (!p || memchr(p, 0, (size_t)n))) return NULL;
     char *s = malloc((size_t)n + 1);
     if (!s) return NULL;
@@ -376,6 +377,9 @@ static inline uint64_t bs_ep_open_seq(uint32_t kind, int64_t origin, uint64_t co
 #else
         ok = count > 0 && text[0] == '/' && bs_ep_parse_pattern(s, text, err, cap);
 #endif
+        if (ok && (count - 1 > (uint64_t)INT64_MAX ||
+                   (origin > 0 && (int64_t)(count - 1) > INT64_MAX - origin)))
+            ok = bs_ep_fail(err, cap, "EXR pattern frame range does not fit int64");
         if (ok && s->unsigned_conv && origin < 0)
             ok = bs_ep_fail(err, cap, "unsigned EXR pattern requires non-negative frame_origin");
     } else if (kind == BS_EP_LIST) {
@@ -433,8 +437,10 @@ static inline uint64_t bs_ep_open_stream(
     int64_t origin, uint64_t count, const uint32_t *cfg, uint64_t cfg_n,
     char *err, size_t cap) {
     if (!session || !session_n || session_n > 64 || !count || count > BS_PW_MAX_ARRAY_LEN ||
-        origin < -1048574 || origin + (int64_t)(count - 1) > 1048574 ||
-        layer_n >= BS_EP_LAYER_CAP || !cfg || cfg_n < 7 ||
+        origin < -1048574 || origin > 1048574 - (int64_t)(count - 1) ||
+        layer_n >= BS_EP_LAYER_CAP || (layer_n && (!layer || memchr(layer, 0, (size_t)layer_n))) ||
+        !cfg || cfg_n < 7 ||
+        cfg[3] > UINT8_MAX || cfg[4] > UINT8_MAX || cfg[5] > UINT8_MAX ||
         !bs_pw_enums_ok((uint8_t)cfg[3], (uint8_t)cfg[4], (uint8_t)cfg[5]) || cfg[5] == 0) {
         bs_ep_fail(err, cap, "invalid StreamPlateSpec arguments");
         return 0;
@@ -459,6 +465,7 @@ static inline uint64_t bs_ep_open_stream(
     s->scene = scene_n ? bs_ep_dup_n(scene, scene_n) : bs_ep_dup_n((const uint8_t *)"Scene", 5);
     s->camera = camera_n ? bs_ep_dup_n(camera, camera_n) : NULL;
     if (layer_n) memcpy(s->layer, layer, (size_t)layer_n);
+    s->layer[layer_n] = '\0';
     s->req_w = cfg[0];
     s->req_h = cfg[1];
     s->samples = cfg[2];

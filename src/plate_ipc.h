@@ -26,6 +26,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "plate_win_path.h"
+#else
+#include <pthread.h>
 #endif
 #include <stdarg.h>
 #include <stdbool.h>
@@ -177,69 +180,9 @@ static inline bool bs_plate_generation(const char *text, const char **end, uint6
     return true;
 }
 
-#if defined(_WIN32)
-static inline bool bs_plate_win_is_sep(char c) { return c == '/' || c == '\\'; }
-static inline bool bs_plate_win_is_alpha(char c) {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-}
-
-// Validates an absolute Windows file path slice: permits X:\, \, \\server\share\...,
-// \\?\X:\..., and \\?\UNC\server\share\...; rejects \\.\, \??\, other \\?\ namespaces,
-// non-drive ':' (ADS), control bytes, '..', and bare drive/UNC-share roots.
-static inline bool bs_plate_win_path_ok_n(const char *p, size_t len, size_t cap) {
-    if (!p || !len || len >= cap) return false;
-    if (len >= 3 && bs_plate_win_is_sep(p[0]) && p[1] == '?' && p[2] == '?' &&
-        (len == 3 || bs_plate_win_is_sep(p[3])))
-        return false;
-    size_t root = 0, colon = SIZE_MAX;
-    bool unc = false;
-    if (len >= 3 && bs_plate_win_is_sep(p[0]) && bs_plate_win_is_sep(p[1]) &&
-        (p[2] == '.' || p[2] == '?') && (len == 3 || bs_plate_win_is_sep(p[3]))) {
-        if (p[2] == '.') return false;
-        if (len >= 7 && bs_plate_win_is_alpha(p[4]) && p[5] == ':' && bs_plate_win_is_sep(p[6])) {
-            root = 7;
-            colon = 5;
-        } else if (len >= 8 && (p[4] == 'U' || p[4] == 'u') && (p[5] == 'N' || p[5] == 'n') &&
-                   (p[6] == 'C' || p[6] == 'c') && bs_plate_win_is_sep(p[7])) {
-            root = 8;
-            unc = true;
-        } else {
-            return false;
-        }
-    } else if (len >= 2 && bs_plate_win_is_sep(p[0]) && bs_plate_win_is_sep(p[1])) {
-        root = 2;
-        unc = true;
-    } else if (len >= 3 && bs_plate_win_is_alpha(p[0]) && p[1] == ':' && bs_plate_win_is_sep(p[2])) {
-        root = 3;
-        colon = 1;
-    } else if (bs_plate_win_is_sep(p[0])) {
-        root = 1;
-    } else {
-        return false;
-    }
-    if (unc && (len <= root || bs_plate_win_is_sep(p[root]))) return false;
-    for (size_t i = 0; i < len; i++) {
-        unsigned char byte = (unsigned char)p[i];
-        if (byte < 0x20 || byte == 0x7f || (byte == ':' && i != colon)) return false;
-    }
-    size_t comps = 0;
-    for (size_t i = root; i < len; ) {
-        while (i < len && bs_plate_win_is_sep(p[i])) i++;
-        size_t st = i;
-        while (i < len && !bs_plate_win_is_sep(p[i])) i++;
-        size_t clen = i - st;
-        if (!clen) break;
-        if (clen == 2 && p[st] == '.' && p[st + 1] == '.') return false;
-        if (unc && comps < 2 && clen == 1 && (p[st] == '.' || (comps == 0 && p[st] == '?')))
-            return false;
-        comps++;
-    }
-    return comps >= (unc ? 3u : 1u);
-}
-#endif
-
 // An absolute path of printable bytes: the project host's staging directory may hold spaces.
 static inline bool bs_plate_path_ok(const char *path) {
+    if (!path) return false;
     size_t len = strlen(path);
 #if defined(_WIN32)
     return bs_plate_win_path_ok_n(path, len, BS_PLATE_PATH_CAP);
@@ -259,13 +202,12 @@ static inline bool bs_plate_path_ok(const char *path) {
 // answer.path and answer.generation; a "H" reply echoes the generation that was sent.
 // I/O errors, timeouts and malformed replies shut down the socket to prevent desync; a framed
 // "E" refusal leaves the socket open so subsequent seeks can retry.
-static inline bool bs_plate_fetch(unsigned index, uint64_t picture, uint64_t generation,
-                                 BsPlateAnswer *answer, char *err, size_t cap) {
-    if (!answer) return bs_plate_error(err, cap, "missing stream plate answer");
-    memset(answer, 0, sizeof *answer);
-    if (err && cap) err[0] = '\0';
-    if (index > BS_PLATE_MAX_INDEX)
-        return bs_plate_error(err, cap, "stream sequence index %u is outside 0..%d", index, BS_PLATE_MAX_INDEX);
+// Shared across all TUs in the process so concurrent callers (e.g. exr_plate and linear_seq)
+// serialize sequential request/reply traffic on the single inherited BLOODSHOT_PLATE_FD socket.
+__attribute__((weak, visibility("hidden"))) pthread_mutex_t bs_plate_posix_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static inline bool bs_plate_fetch_locked(unsigned index, uint64_t picture, uint64_t generation,
+                                         BsPlateAnswer *answer, char *err, size_t cap) {
     struct timespec start;
     bool trace = generation && getenv("BLOODSHOT_PLATE_TRACE") && clock_gettime(CLOCK_MONOTONIC, &start) == 0;
     int fd = -1;
@@ -315,6 +257,19 @@ static inline bool bs_plate_fetch(unsigned index, uint64_t picture, uint64_t gen
     }
     return bs_plate_fail_shutdown(fd, err, cap, "malformed stream plate reply");
 }
+
+static inline bool bs_plate_fetch(unsigned index, uint64_t picture, uint64_t generation,
+                                  BsPlateAnswer *answer, char *err, size_t cap) {
+    if (!answer) return bs_plate_error(err, cap, "missing stream plate answer");
+    memset(answer, 0, sizeof *answer);
+    if (err && cap) err[0] = '\0';
+    if (index > BS_PLATE_MAX_INDEX)
+        return bs_plate_error(err, cap, "stream sequence index %u is outside 0..%d", index, BS_PLATE_MAX_INDEX);
+    pthread_mutex_lock(&bs_plate_posix_mu);
+    bool ok = bs_plate_fetch_locked(index, picture, generation, answer, err, cap);
+    pthread_mutex_unlock(&bs_plate_posix_mu);
+    return ok;
+}
 #else
 // On Windows, BLOODSHOT_PLATE_FD holds the decimal uintptr_t value of an inherited
 // overlapped duplex byte-mode named pipe HANDLE (PIPE_ACCESS_DUPLEX, FILE_FLAG_OVERLAPPED).
@@ -325,9 +280,12 @@ typedef struct {
     volatile LONG poisoned;
 } BsPlateWinState;
 
+// COMDAT-merged across every Windows TU that includes this header so the pipe lock
+// and poison flag stay unified (not duplicated per TU via a static inline local).
+__declspec(selectany) BsPlateWinState bs_plate_win_state_storage = {SRWLOCK_INIT, 0};
+
 static inline BsPlateWinState *bs_plate_win_state(void) {
-    static BsPlateWinState state = {SRWLOCK_INIT, 0};
-    return &state;
+    return &bs_plate_win_state_storage;
 }
 
 static inline bool bs_plate_win_shutdown(HANDLE pipe) {

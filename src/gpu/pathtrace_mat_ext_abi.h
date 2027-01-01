@@ -192,8 +192,17 @@ _Static_assert(offsetof(BsMatExt, matte_group) == 100u, "BsMatExt.matte_group of
 _Static_assert(offsetof(BsMatExt, triplanar_scale) == 104u, "BsMatExt.triplanar_scale offset");
 _Static_assert(offsetof(BsMatExt, weather_flags) == 108u, "BsMatExt.weather_flags offset");
 _Static_assert(offsetof(BsMatExt, ao) == 112u, "BsMatExt.ao offset");
+_Static_assert(offsetof(BsMatExt, mottle) == 128u, "BsMatExt.mottle offset");
+_Static_assert(offsetof(BsMatExt, top) == 144u, "BsMatExt.top offset");
+_Static_assert(offsetof(BsMatExt, grime) == 160u, "BsMatExt.grime offset");
+_Static_assert(offsetof(BsMatExt, weather_params) == 176u, "BsMatExt.weather_params offset");
+_Static_assert(offsetof(BsMatExt, grime_base_y) == 192u, "BsMatExt.grime_base_y offset");
+_Static_assert(offsetof(BsMatExt, top_threshold) == 196u, "BsMatExt.top_threshold offset");
+_Static_assert(offsetof(BsMatExt, streak_scale) == 200u, "BsMatExt.streak_scale offset");
 _Static_assert(offsetof(BsMatExt, dielectric_priority) == 204u, "BsMatExt.dielectric_priority offset");
 _Static_assert(offsetof(BsMatExt, weave_warp) == 208u, "BsMatExt.weave_warp offset");
+_Static_assert(offsetof(BsMatExt, weft_finish) == 212u, "BsMatExt.weft_finish offset");
+_Static_assert(offsetof(BsMatExt, weft_anisotropy) == 216u, "BsMatExt.weft_anisotropy offset");
 _Static_assert(offsetof(BsMatExt, specular_aa) == 220u, "BsMatExt.specular_aa offset");
 _Static_assert(offsetof(BsMatExt, sheer) == 224u, "BsMatExt.sheer offset");
 _Static_assert(offsetof(BsMatExt, fiber_tt) == 228u, "BsMatExt.fiber_tt offset");
