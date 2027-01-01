@@ -60,6 +60,24 @@ bool triHitBehind(uint id,uint tri,Ray r) {
 float nextRayT(float t) {
     return t<1.1754944e-38 ? 1.1754944e-38 : uintBitsToFloat(floatBitsToUint(t)+1u);
 }
+const uint ignoreMaskTag=0x80000000u;
+uint lampIgnoreSingle(Object m) {
+    float k=m.finish.w;
+    if (k==5.) return (uint(m.offset.w)>>1u)&255u;
+    return (k==1. || k==2. || k==3. || k==7. || k==8.) ? uint(m.cone.w) : 0u;
+}
+uint lampIgnoreMask(Object m) {
+    float k=m.finish.w;
+    if (k==1. || k==2. || k==3. || k==5. || k==7. || k==8.) return uint(m.fuzz.x)|(uint(m.fuzz.y)<<16u);
+    return 0u;
+}
+bool shadowGroupIgnored(uint skip,uint group) {
+    if (skip==0u || group==0u) return false;
+    if ((skip&ignoreMaskTag)==0u) return group==skip;
+    Object lm=objects[skip&~ignoreMaskTag];
+    if (group==lampIgnoreSingle(lm)) return true;
+    return group<=32u && ((lampIgnoreMask(lm)>>(group-1u))&1u)!=0u;
+}
 Hit traceRayOnce(Ray r,uint mask,float start,float end,uint skip,bool anyHit,inout bool skipped) {
     rayQueryEXT query;
     uint flags=anyHit ? gl_RayFlagsTerminateOnFirstHitEXT : 0u;
@@ -69,7 +87,7 @@ Hit traceRayOnce(Ray r,uint mask,float start,float end,uint skip,bool anyHit,ino
         uint id=rayQueryGetIntersectionInstanceCustomIndexEXT(query,false);
         if (!covered(id,rayQueryGetIntersectionPrimitiveIndexEXT(query,false),
                      rayQueryGetIntersectionBarycentricsEXT(query,false),r)) continue;
-        if (skip!=0u && objects[id].finish.w==0. && ((uint(objects[id].offset.w)>>1)&255u)==skip) {
+        if (skip!=0u && objects[id].finish.w==0. && shadowGroupIgnored(skip,(uint(objects[id].offset.w)>>1)&255u)) {
             skipped=true;
             continue;
         }

@@ -110,7 +110,8 @@ kernel void ae_r5_init(constant FireBox &s [[buffer(0)]], constant AetherUni &au
         float soft = max(abs(area), cell * cell * 4.0f);
         float gain = (area < 0.0f) ? (beam / (d2 + soft)) : (area * beam / (d2 + soft));
         uint ign = ((j < 4u ? shadowMeta.y : shadowMeta.z) >> ((j & 3u) * 8u)) & 255u;
-        if (ae_shadow_occluded(shadowTree, obj, shadowMeta, wp, ldir, dist, ign)) continue;
+        uint ignMask = ae_lamp_ignore_mask(obj[lightObj[j]]);
+        if (ae_shadow_occluded(shadowTree, obj, shadowMeta, wp, ldir, dist, ign, ignMask)) continue;
         pE += q.flux.xyz * (gain * exp(-ae_cone_tau(dMip, s, wp, ldir, dist)) * w0);
     }
     float fsScale = au.ext.look3.w;

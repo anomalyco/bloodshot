@@ -300,7 +300,7 @@ float3 visibility_skipped(World scene,device const Object *objects,device const 
             float eps=max(0x1p-19f,hdist*0x1p-18f);
             PathHit sh; bool sf=true;
             if (null_medium_solid_hit(scene,objects,bank,p,d,max(start,hdist-eps),min(end,past_pane(hdist)),2u,time,sh,sf) &&
-                !(ignore && objects[sh.instance_id].finish.w==0 && ((uint(objects[sh.instance_id].origin.w)>>1u)&255u)==ignore)) {
+                !(ignore && objects[sh.instance_id].finish.w==0 && shadow_group_ignored(objects,ignore,(uint(objects[sh.instance_id].origin.w)>>1u)&255u))) {
                 inst=sh.instance_id; hdist=sh.distance; front=sf;
                 h.primitive_id=sh.primitive_id; h.triangle_barycentric_coord=sh.triangle_barycentric_coord;
             }
@@ -312,7 +312,7 @@ float3 visibility_skipped(World scene,device const Object *objects,device const 
         }
         device const Object &o=objects[inst];
         uchar hitPrio=obj_dielectric_priority(bank,o);
-        if (ignore && o.finish.w==0 && ((uint(o.origin.w)>>1u)&255u)==ignore) {
+        if (ignore && o.finish.w==0 && shadow_group_ignored(objects,ignore,(uint(o.origin.w)>>1u)&255u)) {
             skipped=true;
             start=past_pane(hdist);
             if (start>=end) return toStar ? float3(0) : tau*last_stretch(scene,objects,bank,media,p,d,segStart,end,time,i);

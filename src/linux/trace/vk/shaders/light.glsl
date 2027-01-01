@@ -62,10 +62,9 @@ bool lampHiddenField(Object m) {
     return (k == 5.0 && m.lamp.w == 2.0) || ((k == 2.0 || k == 7.0) && m.lamp.w == 0.0);
 }
 
-uint lampIgnore(Object m) {
-    float k = m.finish.w;
-    if (k == 5.0) return (uint(m.offset.w) >> 1u) & 255u;
-    return (k == 1.0 || k == 2.0 || k == 3.0 || k == 7.0 || k == 8.0) ? uint(m.cone.w) : 0u;
+uint lampIgnore(Object m, uint id) {
+    if (lampIgnoreMask(m) != 0u) return ignoreMaskTag | id;
+    return lampIgnoreSingle(m);
 }
 
 // Approximate solid-angle sampling for near orthogonal panels (aperture.h).
@@ -411,7 +410,7 @@ LightSample proposeLight(vec3 p, vec3 ltP, vec3 ltN, float a, float b, float u, 
             dist = sqrt(d2);
             d = to / dist;
         }
-        return LightSample(d, dist, pointFlux(m, -d, d2) * gain, pick, true, uint(m.cone.w), m.lamp.w, grp, none);
+        return LightSample(d, dist, pointFlux(m, -d, d2) * gain, pick, true, lampIgnore(m, chosen.id), m.lamp.w, grp, none);
     }
     if (m.finish.w == 6.0) {
         float c = m.cone.x;
@@ -443,7 +442,7 @@ LightSample proposeLight(vec3 p, vec3 ltP, vec3 ltN, float a, float b, float u, 
     float pdf = uniformPanelPdf(m, pick, d, dist) * pt.w;
     if (pdf <= 0.0) return emptyLight();
     vec3 power = emittedObject(m, q, -d);
-    return LightSample(d, dist, power, pdf, lampHiddenField(m), lampIgnore(m), lampSpecScale(m), grp, none);
+    return LightSample(d, dist, power, pdf, lampHiddenField(m), lampIgnore(m, chosen.id), lampSpecScale(m), grp, none);
 }
 
 struct Split { vec3 total, diff; uint group; };

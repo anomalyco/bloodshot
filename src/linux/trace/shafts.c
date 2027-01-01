@@ -136,7 +136,7 @@ static V scatter(const World *w,Ray ray,Chord chord,unsigned seed,const float *e
         }
         if (peak(flux)<=0) continue;
       }
-      unsigned ignore=pt_lamp_ignore(m);
+      unsigned ignore=pt_lamp_ignore(m,w->lights[j]);
       flux*=pt_visibility_from(w,p,direction,distance,uniform(key+k),0,ignore);
       if (peak(flux)<=0) continue;
       unsigned path=hash32(key+k+0x321a);

@@ -311,7 +311,8 @@ bool bs_trace_spheres_parse(const float *spheres, uint64_t ns,
         o.nz = simd_make_float4(invT.columns[2], 0.0f);
         o.label = (simd_uint4){0u, bs_material_id(rec), 0u, 0u};
 
-        const uint32_t mask = ((uint32_t)o.origin.w & 1u) ? 0xffu : 0xfeu;
+        const uint32_t otag = (uint32_t)o.origin.w;
+        const uint32_t mask = ((otag & 1u) ? 0xffu : 0xfeu) & ((otag & BS_DRAW_CAMERA_ONLY_BIT) ? 1u : 0xffu);
         if (outClouds == 0u) firstMask = mask;
         else if (mask != firstMask) mixedMask = true;
         unionMask |= mask;

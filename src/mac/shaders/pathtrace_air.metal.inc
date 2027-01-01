@@ -149,7 +149,7 @@ kernel void scatter_air(Tree tree [[buffer(0)]],device const Vertex *vertices [[
                     inside>=0 && objects[inside].finish.w==0 && medium_lookup(bank,objects[inside].label.x) ? uint(inside)+1u : 0u;
             }
 #endif
-            flux*=visibility(scene,objects,bank,pos,l,dist,time,0,lamp_ignore(lamp));
+            flux*=visibility(scene,objects,bank,pos,l,dist,time,0,lamp_ignore(lamp,j));
             if (peak(flux)<=0) continue;
             uint2 streams=uint2(hash32(key+i+0x321au),hash32(stratum+i+257*j));
             if (localLight.w>0) {

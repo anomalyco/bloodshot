@@ -77,7 +77,7 @@ fn visibilityMed(r:Ray,dist:f32,time:f32,first:f32,skip:u32,star:u32,within:u32,
         }
         if(toStar && h.id==star) {done=true;doneT=h.t;doneK=k;break;}
         let m=objects[h.id];
-        if(skip!=0u && m.finish.w==0. && ((u32(m.offset.w)>>1u)&255u)==skip) {
+        if(skip!=0u && m.finish.w==0. && shadowGroupIgnored(skip,(u32(m.offset.w)>>1u)&255u)) {
             // Step through this source's own casing only.
             skipped=true;
         } else if(hasPane && m.finish.w==-6.) {
@@ -221,7 +221,7 @@ fn dust(p:vec3f,n:vec3f,thick:f32,time:f32,u:vec2f)->vec3f {
         var flux=vec3f(0);
         if(isPoint) {flux=pointFlux(m,-d,d2);}
         else {flux=emitted(id,at,-d)*min(tau,abs(dot(m.z.xyz,d))*m.nx.w/d2);}
-        if(peak(flux)>0.) {sum+=visibilityFrom(Ray(start,d),dist,time,0.,lampIgnore(m))*flux*m.lamp.x;}
+        if(peak(flux)>0.) {sum+=visibilityFrom(Ray(start,d),dist,time,0.,lampIgnore(m,id))*flux*m.lamp.x;}
     }
     return sum*(.25/pi);
 }

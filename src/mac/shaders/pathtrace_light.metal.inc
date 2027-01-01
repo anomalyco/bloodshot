@@ -41,7 +41,7 @@ float3 pane_dust(World scene,device const Object *objects,device const MapBank &
         float3 flux=isPoint ? point_flux(lamp,-l,dd,bank)
                             : emitted(lamp,point,-l,bank,width*invDist)*min(2*pi,abs(dot(lamp.z.xyz,l))*lamp.nx.w/dd);
         if (peak(flux)<=0) continue;
-        sum+=visibility(scene,objects,bank,start,l,dd*invDist,time,0,lamp_ignore(lamp))*flux*lamp.lamp.x;
+        sum+=visibility(scene,objects,bank,start,l,dd*invDist,time,0,lamp_ignore(lamp,j))*flux*lamp.lamp.x;
     }
     return sum*(.25f/pi);
 }
@@ -52,7 +52,7 @@ float3 pane_dust(World scene,device const Object *objects,device const MapBank &
 void pane_aperture(World scene,device const Object *objects,TieTable order,device const MapBank &bank,
                    float3 p,float3 mirror,float time,float pitch,float travel,
                    thread float3 &mass,thread float3 &light) {
-    PathHit h=first_hit(scene,objects,order,ray(p,mirror,0.f,INFINITY),7u,time);
+    PathHit h=first_hit(scene,objects,order,ray(p,mirror,0.f,INFINITY),4u,time);
     if (h.instance_id==~0u) return;
     device const Object &lamp=objects[h.instance_id];
     if (lamp.finish.w==4 || !(lamp.finish.w>0 ||
@@ -337,7 +337,7 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
                     r.origin=ray_origin(second ? back : p,n);
                     r.direction=mirror;
                     if (second) walked+=2*leg*inv;
-                    mask=7u;
+                    mask=4u;
                     pdf=0;
                 } else if (pick<a+b+c || t==0) {
                     weight*=pass*(sum/max(c,1e-20f));
@@ -358,7 +358,7 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
             if (coated) weight*=reflectHere ? R/max(chance,1e-8f) : (1-R)/max(1-chance,1e-8f);
             r.direction=normalize(reflectHere ? mirror : through);
             r.origin=ray_origin(p,reflectHere ? n : -n);
-            if (reflectHere) mask=7u;
+            if (reflectHere) mask=4u;
             pdf=0;
         }
         hit=first_hit(scene,objects,order,ray(r.origin,r.direction,0.f,INFINITY),mask,time);

@@ -21,7 +21,7 @@ vec3 paneDust(vec3 p,vec3 n,float thick,float a,float b) {
         vec3 d=delta/dist;
         vec3 flux=isPoint ? pointFlux(m,-d,d2)
                           : emitted(id,at,-d)*min(tau,abs(dot(m.z.xyz,d))*m.nx.w/d2);
-        if (peak(flux)>0.) sum+=visibilitySkipped(Ray(start,d),dist,lampIgnore(m)).xyz*flux*m.lamp.x;
+        if (peak(flux)>0.) sum+=visibilitySkipped(Ray(start,d),dist,lampIgnore(m,id)).xyz*flux*m.lamp.x;
     }
     return sum*(.25/pi);
 }

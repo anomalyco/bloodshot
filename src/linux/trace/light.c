@@ -261,9 +261,9 @@ static inline const Object *pick_emitter(const World *w,V lt_p,V lt_n,float u,fl
   *pick=o->pmf*(1-w->env_p);
   return o;
 }
-static Source panel(const Object *o,float pick,V p,float a,float b,V *at) {
+static Source panel(const World *w,const Object *o,float pick,V p,float a,float b,V *at) {
   Source light={.specular_scale=pt_lamp_specular_scale(&o->m),.delta=pt_lamp_hidden_field(&o->m),
-                .ignore=pt_lamp_ignore(&o->m),.group=pt_light_group(&o->m)};
+                .ignore=pt_lamp_ignore(&o->m,(uint32_t)(o-w->objects)),.group=pt_light_group(&o->m)};
   float density=1;
   *at=portal_draw(o,p,a,b,&density);
   V d=*at-p;
@@ -302,7 +302,7 @@ static Source propose(const World *w,V p,V lt_p,V lt_n,float a,float b,float sel
     light.specular_scale=m->lamp.w;
     light.pdf=pick;
     light.delta=true;
-    light.ignore=(unsigned)m->cone.w;
+    light.ignore=pt_lamp_ignore(m,(uint32_t)(o-w->objects));
   } else if (m->finish.w==6) {
     float cosine=m->cone.x;
     light.direction=-m->z.xyz;
@@ -326,7 +326,7 @@ static Source propose(const World *w,V p,V lt_p,V lt_n,float a,float b,float sel
     light.pdf=pick/hi(1.e-20f,TAU*height);
   } else {
     V at;
-    light=panel(o,pick,p,a,b,&at);
+    light=panel(w,o,pick,p,a,b,&at);
     if (light.length<1.e-8f) return light;
     light.radiance=pt_emitted(w,o,at,-light.direction);
     // Partly open the beam when seeding. No change to actual radiance.
@@ -380,7 +380,7 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
       return (has_med || media.n>0) ? tau*pt_medium_last_stretch(w,&media,p,d,seg_start,h.t,time,k,seed) : tau;
     }
     const Material *m=&o->m;
-    if (ignore && !m->finish.w && (((unsigned)m->origin.w>>1)&255u)==ignore) {
+    if (ignore && !m->finish.w && pt_shadow_group_ignored(w,ignore,((unsigned)m->origin.w>>1)&255u)) {
       // A source inside its own housing still sees every other caster.
       if (skipped) *skipped=true;
     } else if (m->finish.w==-6) {
@@ -491,7 +491,7 @@ static inline Source source(bool panels,const World *w,V p,V lt_p,V lt_n,V u,boo
     float pick=0;
     const Object *o=pick_emitter(w,lt_p,lt_n,u.z,&pick);
     if (!o) return (Source){0};
-    return panel(o,pick,p,u.x,u.y,&at);
+    return panel(w,o,pick,p,u.x,u.y,&at);
   }
   return propose(w,p,lt_p,lt_n,u.x,u.y,u.z,last,seed);
 }

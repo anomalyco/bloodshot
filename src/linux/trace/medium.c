@@ -3,6 +3,7 @@
 // Mirrors src/mac/pathtrace_medium_mac.m, src/mac/pathtrace_medium_box.h, and
 // bs_maps_upload_vol3d in src/mac/pathtrace_texture_mac.m.
 #include "medium.h"
+#include "transport.h"
 #include "maps.h"
 #include "air.h"
 #include "fire.h"
@@ -367,6 +368,7 @@ static bool is_analytic_null_box(const Object *o, const Bank *bank, V bmin, V bm
   if (pt_is_holdout(&o->m) || pt_alpha_binding(&o->m) != 0.f) return false;
   if (ext->dielectric_priority != 0u || ext->matte_group != 0u) return false;
   if ((((uint32_t)o->m.origin.w >> 1u) & 255u) != 0u) return false;
+  if (((uint32_t)o->m.origin.w & BS_DRAW_CAMERA_ONLY_BIT) != 0u) return false;
   const Span sp = bank->meshes[o->mesh].span;
   if ((sp.count & (MotionBit | GroomBit)) != 0u || sp.length != 36u) return false;
   if (!basis_is_orthogonal(o->open.b)) return false;
@@ -528,6 +530,7 @@ PtMediumStack pt_init_null_media(const World *w, V origin, uint32_t mask, float 
     const PtNullVol nv = w->null_vols[k];
     const Object *o = &w->objects[nv.inst];
     if (mask == Primary && ((uint32_t)o->m.origin.w & 1u) == 0u) continue;
+    if (mask != Primary && ((uint32_t)o->m.origin.w & BS_DRAW_CAMERA_ONLY_BIT) != 0u) continue;
     V lp, ld;
     hetero_to_local_ray(o, time, origin, v3(0.f, 0.f, 1.f), &lp, &ld);
     if (inside_box(lp, nv.bmin, nv.bmax))
@@ -586,7 +589,7 @@ void pt_null_medium_shadow_solid(const World *w, V p, V d, float start, float en
                         hi(start, h->t - eps), lo(end, h->t + eps));
   if (!found(sh)) return;
   const Object *so = &w->objects[sh.id];
-  if (ignore && so->m.finish.w == 0.f && (((unsigned)so->m.origin.w >> 1) & 255u) == ignore)
+  if (ignore && so->m.finish.w == 0.f && pt_shadow_group_ignored(w, ignore, ((unsigned)so->m.origin.w >> 1) & 255u))
     return;
   *h = sh;
 }
@@ -608,6 +611,7 @@ Ray pt_cross_null_medium(const World *w, Hit h, Ray r, uint32_t mask, float time
       if (nv.inst == h.id) continue;
       const Object *co = &w->objects[nv.inst];
       if (mask == Primary && ((uint32_t)co->m.origin.w & 1u) == 0u) continue;
+      if (mask != Primary && ((uint32_t)co->m.origin.w & BS_DRAW_CAMERA_ONLY_BIT) != 0u) continue;
       V lp, ln, ld;
       hetero_to_local_ray(co, time, v_prev, v3(0.f, 0.f, 1.f), &lp, &ld);
       hetero_to_local_ray(co, time, v_next, v3(0.f, 0.f, 1.f), &ln, &ld);

@@ -282,6 +282,7 @@ inline MediumStack init_null_media(device const Object *objects, device const Ma
         uint inst = as_type<uint>(lo4.w);
         device const Object &o = objects[inst];
         if (mask == 1u && ((uint(o.origin.w) & 1u) == 0u)) continue;
+        if (mask != 1u && ((uint(o.origin.w) & kCameraOnlyBit) != 0u)) continue;
         float3 lo, ld;
         hetero_to_local_ray(o, time, origin, float3(0.f, 0.f, 1.f), lo, ld);
         if (all(lo > lo4.xyz) && all(lo < hi4.xyz))
@@ -348,6 +349,7 @@ inline void cross_coplanar_null_media(device const Object *objects, device const
         if (inst == skipInst) continue;
         device const Object &co = objects[inst];
         if (mask == 1u && ((uint(co.origin.w) & 1u) == 0u)) continue;
+        if (mask != 1u && ((uint(co.origin.w) & kCameraOnlyBit) != 0u)) continue;
         float4 hi4 = entries[2u * k + 1u];
         float3 lp, ln, ld;
         hetero_to_local_ray(co, time, vPrev, float3(0.f, 0.f, 1.f), lp, ld);
@@ -473,7 +475,7 @@ __attribute__((noinline)) int eval_hetero_segment(
     width += tStop * spread;
     spread = max(spread, .35f);
     if (filterGlossy > 0.f) minAlpha = filter_glossy_alpha(minAlpha, .35f, filterGlossy);
-    mask = 7u;
+    mask = 4u;
     float3 p = segOrg + w.stop * r.direction, d = phase_sample(lobe, bs.xyz);
     r = ray(p, d, 0.f, INFINITY);
     last_gloss = 0;

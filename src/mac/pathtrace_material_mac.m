@@ -191,8 +191,9 @@ bool bs_material_validate(const BsObject *o, char *reason, size_t cap) {
     if (!bs_ge0(o->film.z))
         return bs_mat_fail(reason, cap, "film_sigma_nm=%g must be >= 0", o->film.z);
     if (kind == 0) {
-        if (!bs_integer(o->origin.w, 0, 8191))
-            return bs_mat_fail(reason, cap, "shadow_group/camera_visible/transparent_shadows/light_group tag=%g out of integer [0, 8191] (light_group must be 0..7)", o->origin.w);
+        float baseTag = o->origin.w >= (float)BS_DRAW_CAMERA_ONLY_BIT ? o->origin.w - (float)BS_DRAW_CAMERA_ONLY_BIT : o->origin.w;
+        if (!bs_integer(baseTag, 0, BS_DRAW_ORIGIN_TAG_MAX))
+            return bs_mat_fail(reason, cap, "shadow_group/camera_visible/transparent_shadows/light_group/camera_only tag=%g out of integer [0, 8191] (plus optional camera_only bit 262144; light_group must be 0..7)", o->origin.w);
         if (!bs_in(o->lamp.x, 0, 1))
             return bs_mat_fail(reason, cap, "print_mix=%g out of [0, 1]", o->lamp.x);
         if (!bs_in(o->lamp.y, 0, 1))
@@ -268,7 +269,9 @@ bool bs_material_validate(const BsObject *o, char *reason, size_t cap) {
         return bs_mat_fail(reason, cap, "panel_light ignore=%g out of integer [0, 255]", o->cone.w);
     if (kind == 6 && !(o->cone.x > 0 && o->cone.x <= 1))
         return bs_mat_fail(reason, cap, "directional cos(radius)=%g out of (0, 1]", o->cone.x);
-    if ((kind > 0 || kind == BS_DRAW_BOUNCE_CARD) && !bs_integer(o->origin.w, 0, 8191))
+    if (bs_draw_supports_ignore(kind) && (!bs_integer(o->fuzz.x, 0, 65535) || !bs_integer(o->fuzz.y, 0, 65535)))
+        return bs_mat_fail(reason, cap, "light ignore_mask=(%g, %g) out of integer [0, 65535]", o->fuzz.x, o->fuzz.y);
+    if ((kind > 0 || kind == BS_DRAW_BOUNCE_CARD) && !bs_integer(o->origin.w, 0, BS_DRAW_ORIGIN_TAG_MAX))
         return bs_mat_fail(reason, cap, "light_group tag=%g out of integer [0, 8191] (light_group must be 0..7)", o->origin.w);
     if (!(fabsf(o->optic.x) <= 1))
         return bs_mat_fail(reason, cap, "anisotropy=%g out of [-1, 1]", o->optic.x);

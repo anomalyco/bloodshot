@@ -77,8 +77,9 @@ bool pt_material_validate(const Material *m, char *reason, size_t cap) {
   if (m->film.z<0)
     return mat_fail(reason,cap,"film_sigma_nm=%g must be >= 0",m->film.z);
   if (kind==BS_DRAW_INSTANCE) {
-    if (!integer(m->origin.w,0,8191))
-      return mat_fail(reason,cap,"shadow_group/camera_visible/transparent_shadows/light_group tag=%g out of integer [0, 8191] (light_group must be 0..7)",m->origin.w);
+    float base_tag=m->origin.w>=(float)BS_DRAW_CAMERA_ONLY_BIT ? m->origin.w-(float)BS_DRAW_CAMERA_ONLY_BIT : m->origin.w;
+    if (!integer(base_tag,0,BS_DRAW_ORIGIN_TAG_MAX))
+      return mat_fail(reason,cap,"shadow_group/camera_visible/transparent_shadows/light_group/camera_only tag=%g out of integer [0, 8191] (plus optional camera_only bit 262144; light_group must be 0..7)",m->origin.w);
     if (m->lamp.x>1)
       return mat_fail(reason,cap,"print_mix=%g out of [0, 1]",m->lamp.x);
     if (!isfinite(m->lamp.y) || !(m->lamp.y>=0 && m->lamp.y<=1))
@@ -151,7 +152,9 @@ bool pt_material_validate(const Material *m, char *reason, size_t cap) {
     return mat_fail(reason,cap,"panel_light ignore=%g out of integer [0, 255]",m->cone.w);
   if (kind==BS_DRAW_DIRECTIONAL && !(m->cone.x>0 && m->cone.x<=1))
     return mat_fail(reason,cap,"directional cos(radius)=%g out of (0, 1]",m->cone.x);
-  if ((kind>0 || kind==BS_DRAW_BOUNCE_CARD) && !integer(m->origin.w,0,8191))
+  if (bs_draw_supports_ignore(kind) && (!integer(m->fuzz.x,0,65535) || !integer(m->fuzz.y,0,65535)))
+    return mat_fail(reason,cap,"light ignore_mask=(%g, %g) out of integer [0, 65535]",m->fuzz.x,m->fuzz.y);
+  if ((kind>0 || kind==BS_DRAW_BOUNCE_CARD) && !integer(m->origin.w,0,BS_DRAW_ORIGIN_TAG_MAX))
     return mat_fail(reason,cap,"light_group tag=%g out of integer [0, 8191] (light_group must be 0..7)",m->origin.w);
   if (!(fabsf(m->optic.x)<=1))
     return mat_fail(reason,cap,"anisotropy=%g out of [-1, 1]",m->optic.x);

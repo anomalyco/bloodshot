@@ -253,7 +253,7 @@ kernel void pick_pixel(Tree tree [[buffer(0)]],
                     flux = point_flux(lamp, -l, d2, bank) * sgain;
                     specScale = lamp.lamp.w;
                     pl = 1.f;
-                    ignore = uint(lamp.cone.w);
+                    ignore = lamp_ignore(lamp, j);
                 } else if (kind == 6u) {
                     float height = max(0.f, 1.f - lamp.cone.x);
                     l = cone_direction(-lamp.z.xyz, height, u);
@@ -279,7 +279,7 @@ kernel void pick_pixel(Tree tree [[buffer(0)]],
                     if (!receives(m, l)) continue;
                     flux = emitted(lamp, pt, -l, bank, m.footprint / dist);
                     specScale = lamp_specular_scale(lamp);
-                    ignore = lamp_ignore(lamp);
+                    ignore = lamp_ignore(lamp, j);
                     pl = pick_panel_pdf(lamp, pt, l, d2);
                 }
                 if (pl <= 0.f || !receives(m, l) || peak(flux) <= 0.f) continue;
