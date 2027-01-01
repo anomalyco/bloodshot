@@ -275,20 +275,26 @@ typedef struct {
   float bloom, halation, ca, amb_v, inv_r2, tooth_amt, grain_amt, sat_k;
   bool glow, pyramid, sep_hal, has_amb, has_grain_rgb;
 } CinemaJob;
-static inline RGB cinema_apply_sat(RGB c, float sat_k) {
-  RGB s = (RGB){clamp_unit_fin(c.r), clamp_unit_fin(c.g), clamp_unit_fin(c.b)};
+static inline RGB cinema_apply_sat(RGB c, float sat_k, float alpha) {
+  float a = clamp_unit_fin(alpha);
+  if (a <= 0.f) return c;
+  RGB s = (RGB){
+      fminf(a, clamp_unit_fin(c.r)),
+      fminf(a, clamp_unit_fin(c.g)),
+      fminf(a, clamp_unit_fin(c.b)),
+  };
   float y = dot(s, (RGB){.2126f, .7152f, .0722f});
   RGB d = s - y;
   float k = sat_k;
   if (k > 1.f) {
     float mx = fmaxf(d.r, fmaxf(d.g, d.b));
     float mn = fminf(d.r, fminf(d.g, d.b));
-    if (mx > 1.e-6f) k = fminf(k, (1.f - y) / mx);
+    if (mx > 1.e-6f) k = fminf(k, (a - y) / mx);
     if (mn < -1.e-6f) k = fminf(k, -y / mn);
     if (k < 1.f) k = 1.f;
   }
   RGB o = (RGB){y, y, y} + d * k;
-  return (RGB){clamp01_f(o.r), clamp01_f(o.g), clamp01_f(o.b)};
+  return (RGB){fminf(a, fmaxf(0.f, o.r)), fminf(a, fmaxf(0.f, o.g)), fminf(a, fmaxf(0.f, o.b))};
 }
 static void cinema_row(void *ctx, unsigned y) {
   const CinemaJob *j = ctx;
@@ -374,7 +380,7 @@ static void cinema_row(void *ctx, unsigned y) {
     float gain = 1.f / (1.f + falloff * r2);
     float gain2 = gain * gain;
     RGB cv = c * gain2;
-    if (has_sat) cv = cinema_apply_sat(cv, sat_k);
+    if (has_sat) cv = cinema_apply_sat(cv, sat_k, src_row[x].a);
     if (linear_direct) {
       // Stay in linear light for the deep canvas; the caller encodes once.
       row_rgba[4 * x + 0] = clamp_unit_fin(cv.r);

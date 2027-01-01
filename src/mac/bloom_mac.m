@@ -193,7 +193,7 @@ id<MTLTexture> bs_bloom_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src,
     return tail;
 }
 
-// Only the Metal canvas appends these controls. The 42-float portable grade,
+// Only the Metal canvas appends these controls. The 46-float portable grade,
 // including all original bloom and star defaults, remains a complete input.
 typedef struct {
     id<MTLComputePipelineState> prism, peaks, reduce, blur, emulsion, rays;

@@ -44,21 +44,24 @@ inline float3 cn_to_709(float3 c) {
                   4.5f * c, c < .0180539685f);
 }
 
-// Hue- and luminance-preserving saturation in display-linear Rec.709 [0, 1].
+// Hue- and luminance-preserving saturation in display-linear Rec.709 [0, alpha].
 // Shrinks chroma gain uniformly to the gamut boundary when sat_k > 1 would clip a channel.
-inline float3 cn_apply_saturation(float3 c, float sat_k) {
-    float3 s = saturate(cn_fin3(c));
+// Pass pixel alpha for premultiplied 2D RGB (alpha <= 0 leaves RGB unchanged), or 1.0f for opaque plates.
+inline float3 cn_apply_saturation(float3 c, float sat_k, float alpha) {
+    float a = cn_nonfin(alpha) ? 0.0f : saturate(alpha);
+    if (a <= 0.0f) return c;
+    float3 s = clamp(cn_fin3(c), 0.0f, a);
     float y = dot(s, float3(0.2126f, 0.7152f, 0.0722f));
     float3 d = s - y;
     float k = sat_k;
     if (k > 1.0f) {
         float mx = max(d.r, max(d.g, d.b));
         float mn = min(d.r, min(d.g, d.b));
-        if (mx > 1.0e-6f) k = min(k, (1.0f - y) / mx);
+        if (mx > 1.0e-6f) k = min(k, (a - y) / mx);
         if (mn < -1.0e-6f) k = min(k, -y / mn);
         k = max(k, 1.0f);
     }
-    return saturate(y + d * k);
+    return clamp(y + d * k, 0.0f, a);
 }
 
 // Soft-knee bright pass on the brightest channel: saturated ink blooms like white.
@@ -367,11 +370,11 @@ texture2d<float, access::read> ink [[texture(4)]],
         if (p.film2.x != 0.0f || p.film1.y > 0.0f) {
             negative = cn_print_chemistry(negative, p.film2.x, p.film1.y, p.film1.z);
         }
-        if (p.chroma.w != 1.0f) negative = cn_apply_saturation(negative, p.chroma.w);
+        if (p.chroma.w != 1.0f) negative = cn_apply_saturation(negative, p.chroma.w, 1.0f);
         col = title.rgb + negative * (1.0f - title.a);
         c0.a = 1.0f;
     } else if (p.chroma.w != 1.0f) {
-        col = cn_apply_saturation(col, p.chroma.w);
+        col = cn_apply_saturation(col, p.chroma.w, c0.a);
     }
     if (CN_FLOAT_OUT && !CN_TOOTH && p.optics.z <= 0.0f) {
         // Stay in linear light for the float canvas; film_output encodes and dithers once.
