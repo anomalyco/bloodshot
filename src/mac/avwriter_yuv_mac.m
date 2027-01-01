@@ -20,10 +20,8 @@
 // Past this line only a BLOODSHOT_EXPORT function is visible outside the linked image (err_shared.h).
 #pragma GCC visibility push(hidden)
 
-// High slot numbers stay disjoint from AVAssetWriter (0..15) and RGB48 capture (128..143).
+// Slot range (BS_AV_YUV_BASE, BS_AV_YUV_SLOTS) is defined in avwriter_internal.h.
 // Access is serialized by bs_cv_mu.
-enum { YUV_BASE = 160, YUV_SLOTS = 16 };
-
 typedef struct {
     uint64_t generation;
     uint32_t width;
@@ -40,18 +38,13 @@ typedef struct {
     uint32_t pad;
 } YuvParams;
 
-static YuvCapture yuv_slots[YUV_SLOTS];
-
-bool bs_yuv420_is_handle(uint64_t handle) {
-    const uint64_t low = handle & 0xFFuLL;
-    return low > (uint64_t)YUV_BASE && low <= (uint64_t)(YUV_BASE + YUV_SLOTS);
-}
+static YuvCapture yuv_slots[BS_AV_YUV_SLOTS];
 
 static YuvCapture *yuv_slot(uint64_t handle) {
     uint32_t index = 0;
     uint64_t gen = 0;
-    if (!bs_handle_split(handle, YUV_BASE + YUV_SLOTS, &index, &gen) || index < YUV_BASE) return NULL;
-    YuvCapture *c = &yuv_slots[index - YUV_BASE];
+    if (!bs_handle_split(handle, BS_AV_YUV_BASE + BS_AV_YUV_SLOTS, &index, &gen) || index < BS_AV_YUV_BASE) return NULL;
+    YuvCapture *c = &yuv_slots[index - BS_AV_YUV_BASE];
     return c->yuv && gen == c->generation ? c : NULL;
 }
 
@@ -122,7 +115,7 @@ uint64_t bs_yuv420_open(uint32_t w, uint32_t h) {
         if (!yuv_pipeline(err, sizeof(err))) {
             bs_av_set_error(err);
         } else {
-            for (uint32_t i = 0; i < YUV_SLOTS; ++i) {
+            for (uint32_t i = 0; i < BS_AV_YUV_SLOTS; ++i) {
                 YuvCapture *c = &yuv_slots[i];
                 if (c->yuv) continue;
                 if (bs_shared_buf_ensure(&c->yuv, bytes)) {
@@ -131,7 +124,7 @@ uint64_t bs_yuv420_open(uint32_t w, uint32_t h) {
                     c->height = h;
                     c->frame_ix = 0u;
                     c->captured = false;
-                    handle = bs_handle_make(YUV_BASE + i, c->generation);
+                    handle = bs_handle_make(BS_AV_YUV_BASE + i, c->generation);
                 } else {
                     *c = (YuvCapture){ .generation = c->generation };
                 }

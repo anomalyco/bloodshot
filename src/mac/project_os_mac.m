@@ -210,6 +210,41 @@ static void bs_icu_init(void) {
     g_u_isspace = (bs_u_bool_fn)dlsym(h, "u_isUWhiteSpace");
 }
 
+// Decodes one strict RFC 3629 UTF-8 scalar value from s[*idx..n), rejecting truncated sequences,
+// invalid continuation bytes, overlong encodings, UTF-16 surrogates, and values above U+10FFFF.
+static bool bs_utf8_next(const uint8_t *s, size_t n, size_t *idx, uint32_t *cp_out) {
+    const size_t i = *idx;
+    if (i >= n) return false;
+    const uint8_t b0 = s[i];
+    uint32_t cp = 0;
+    size_t step = 0;
+    if (b0 < 0x80u) {
+        cp = b0;
+        step = 1u;
+    } else if ((b0 & 0xE0u) == 0xC0u && i + 1u < n && (s[i + 1u] & 0xC0u) == 0x80u) {
+        cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(s[i + 1u] & 0x3Fu);
+        if (cp < 0x80u) return false;
+        step = 2u;
+    } else if ((b0 & 0xF0u) == 0xE0u && i + 2u < n && (s[i + 1u] & 0xC0u) == 0x80u &&
+               (s[i + 2u] & 0xC0u) == 0x80u) {
+        cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(s[i + 1u] & 0x3Fu) << 6) |
+             (uint32_t)(s[i + 2u] & 0x3Fu);
+        if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
+        step = 3u;
+    } else if ((b0 & 0xF8u) == 0xF0u && i + 3u < n && (s[i + 1u] & 0xC0u) == 0x80u &&
+               (s[i + 2u] & 0xC0u) == 0x80u && (s[i + 3u] & 0xC0u) == 0x80u) {
+        cp = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(s[i + 1u] & 0x3Fu) << 12) |
+             ((uint32_t)(s[i + 2u] & 0x3Fu) << 6) | (uint32_t)(s[i + 3u] & 0x3Fu);
+        if (cp < 0x10000u || cp > 0x10FFFFu) return false;
+        step = 4u;
+    } else {
+        return false;
+    }
+    *idx = i + step;
+    *cp_out = cp;
+    return true;
+}
+
 BLOODSHOT_EXPORT int64_t bloodshot_project_ubrk(uint32_t kind, const uint8_t *text, uint64_t text_n,
                                                 uint32_t *out, uint64_t out_cap) {
     pthread_once(&g_icu_once, bs_icu_init);
@@ -225,37 +260,23 @@ BLOODSHOT_EXPORT int64_t bloodshot_project_ubrk(uint32_t kind, const uint8_t *te
     }
     size_t i = 0, u = 0;
     while (i < (size_t)text_n) {
-        uint8_t b0 = text[i];
+        const size_t start = i;
         uint32_t cp = 0;
-        size_t step = 1;
-        if (b0 < 0x80u) { cp = b0; step = 1; }
-        else if ((b0 & 0xE0u) == 0xC0u && i + 1 < text_n) {
-            cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(text[i + 1] & 0x3Fu);
-            step = 2;
-        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < text_n) {
-            cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(text[i + 1] & 0x3Fu) << 6)
-               | (uint32_t)(text[i + 2] & 0x3Fu);
-            step = 3;
-        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < text_n) {
-            cp = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(text[i + 1] & 0x3Fu) << 12)
-               | ((uint32_t)(text[i + 2] & 0x3Fu) << 6) | (uint32_t)(text[i + 3] & 0x3Fu);
-            step = 4;
-        } else {
+        if (!bs_utf8_next(text, (size_t)text_n, &i, &cp)) {
             free(u16);
             free(map);
             return -1;
         }
         if (cp <= 0xFFFFu) {
-            map[u] = (uint32_t)i;
+            map[u] = (uint32_t)start;
             u16[u++] = (uint16_t)cp;
         } else {
             uint32_t v = cp - 0x10000u;
-            map[u] = (uint32_t)i;
+            map[u] = (uint32_t)start;
             u16[u++] = (uint16_t)(0xD800u | (v >> 10));
-            map[u] = (uint32_t)i;
+            map[u] = (uint32_t)start;
             u16[u++] = (uint16_t)(0xDC00u | (v & 0x3FFu));
         }
-        i += step;
     }
     map[u] = (uint32_t)text_n;
     int32_t status = 0;

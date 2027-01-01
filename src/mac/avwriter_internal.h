@@ -35,6 +35,42 @@
 // Raw GPU capture sessions for Blood's FFmpeg pipe (no AVAssetWriter, Aqua session or XPC).
 enum { BS_AV_CAPTURE_RGB48 = 3, BS_AV_CAPTURE_YUV420P = 4 };
 
+// Disjoint 0-based slot-index ranges packed into a handle's low byte as `idx + 1` (media_shared.h),
+// so valid low bytes live in 1..255 and no handle range can alias another or spill into the
+// generation bits.
+enum {
+    BS_MAX_WRITERS = 16u,
+    BS_AV_RGB_BASE = 128u,
+    BS_AV_RGB_SLOTS = 16u,
+    BS_AV_YUV_BASE = 160u,
+    BS_AV_YUV_SLOTS = 16u,
+    BS_AV_HANDLE_LOW_MAX = 0xFFu,
+};
+
+_Static_assert(BS_MAX_WRITERS > 0u && BS_AV_RGB_SLOTS > 0u && BS_AV_YUV_SLOTS > 0u,
+               "avwriter handle ranges must be non-empty");
+_Static_assert(BS_MAX_WRITERS <= BS_AV_RGB_BASE,
+               "AVAssetWriter and RGB48 capture handle ranges must be disjoint");
+_Static_assert(BS_AV_RGB_SLOTS <= BS_AV_HANDLE_LOW_MAX - BS_AV_RGB_BASE,
+               "RGB48 capture handle range overflows the low byte");
+_Static_assert(BS_AV_RGB_BASE + BS_AV_RGB_SLOTS <= BS_AV_YUV_BASE,
+               "RGB48 and YUV420P capture handle ranges must be disjoint");
+_Static_assert(BS_AV_YUV_SLOTS <= BS_AV_HANDLE_LOW_MAX - BS_AV_YUV_BASE,
+               "YUV420P capture handle range overflows the low byte");
+
+static inline bool bs_av_handle_in_range(uint64_t handle, uint32_t base, uint32_t slots) {
+    const uint64_t low = handle & (uint64_t)BS_AV_HANDLE_LOW_MAX;
+    return low > (uint64_t)base && low <= (uint64_t)(base + slots);
+}
+
+static inline bool bs_rgb16_is_handle(uint64_t handle) {
+    return bs_av_handle_in_range(handle, BS_AV_RGB_BASE, BS_AV_RGB_SLOTS);
+}
+
+static inline bool bs_yuv420_is_handle(uint64_t handle) {
+    return bs_av_handle_in_range(handle, BS_AV_YUV_BASE, BS_AV_YUV_SLOTS);
+}
+
 typedef enum {
     BS_AV_CODEC_H264 = 0,
     BS_AV_CODEC_HEVC = 1,
@@ -202,7 +238,6 @@ bool bs_raw_capture_close(uint64_t handle);
 
 // --- avwriter_yuv_mac.m
 
-bool bs_yuv420_is_handle(uint64_t handle);
 uint64_t bs_yuv420_open(uint32_t w, uint32_t h);
 bool bs_yuv420_close(uint64_t handle);
 bool bs_yuv420_receipt(uint64_t handle, uint8_t *digest);
