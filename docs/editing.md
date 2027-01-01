@@ -277,8 +277,12 @@ document intact. After the preview ends, render it:
 ./scripts/bloodshot project render target/wide.json --frame-hashes -o target/wide.mp4
 ```
 
-The live input supplies opaque pictures. Put sound on its own track. Clip
-`gain_db` accepts either a number in `-120..36` or a `transform.keys` list in
+The live input supplies opaque pictures. Put sound on its own track.
+`project render` and `project loudness` copy mono clips to both stereo channels
+at unity (`L = R = M`), just like `audio --stereo`. Stereo channels stay
+independent, and multichannel sources use FFmpeg’s stereo downmix.
+
+Clip `gain_db` accepts either a number in `-120..36` or a `transform.keys` list in
 clip-local project frames (`linear`, `hold`, `smooth`, or `bezier`, plus
 optional `audio_range` from `project audio-keys --tag-range`), interpolated in
 dB per 48 kHz sample after `speed`/`ramp` and before `fade_in`/`fade_out`. Each
