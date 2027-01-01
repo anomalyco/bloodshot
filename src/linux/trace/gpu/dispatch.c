@@ -153,6 +153,33 @@ static bool report_nonfinite_strip(const Pixel *out,size_t size,unsigned width,u
   }
   return false;
 }
+#ifdef __linux__
+// flush_batch has drained the dispatch and supplied a fresh encoder. Read
+// just one Pixel into its normal strip slot; the final read replaces it.
+static bool report_batch_pixel(Compute *g,TraceBuffers *b,WGPUCommandEncoder *enc,
+                               const Batch *batch,PtBatchPixel pos,Pixel *out) {
+  size_t row=pos.y-batch->origin;
+  bool final=batch->end==batch->count;
+  if (!final) {
+    if (!bs_read_rect(g,*enc,b->result,b->read,out,(size_t)batch->width*sizeof(Pixel),
+                      (size_t)pos.x*sizeof(Pixel),row,sizeof(Pixel),1)) return false;
+    wgpuCommandEncoderRelease(*enc);
+    *enc=wgpuDeviceCreateCommandEncoder(g->device,NULL);
+    if (!*enc) return false;
+  }
+  const Pixel *p=out+row*batch->width+pos.x;
+  V4 v=p->total;
+  char counts[96];
+  if (final) snprintf(counts,sizeof counts,"normalized samples=%u",p->samples);
+  else {
+    PtBatchCounts c=pt_batch_counts(p->samples);
+    snprintf(counts,sizeof counts,"sum samples=%u second=%u guide=%u",c.samples,c.second,c.guide);
+  }
+  fprintf(stderr,"trace: wgpu batch pixel x=%u y=%u batch=[%u,%u) budget=%u %s r=%.9g g=%.9g b=%.9g w=%.9g\n",
+          pos.x,pos.y,batch->first,batch->end,batch->count,counts,v.x,v.y,v.z,v.w);
+  return true;
+}
+#endif
 static const char *trace(Compute *g,TraceBuffers *b,uint64_t key,Exposure *e,
                          const Layout *layout,bool reveal_active) {
   const float *c=e->world->c;
@@ -220,6 +247,10 @@ static const char *trace(Compute *g,TraceBuffers *b,uint64_t key,Exposure *e,
   // filtering actually consume host-side guides or pre-denoise lobes.
   bool need_host_raw=!gpu_denoise || has_aov || reveal_active || aov_plane || groups;
   bool info=getenv("BLOODSHOT_GPU_INFO")!=NULL;
+#ifdef __linux__
+  PtBatchPixel pos;
+  bool watch=info && !split && pt_batch_pixel(getenv("BLOODSHOT_WGPU_BATCH_PIXEL"),e->width,e->height,&pos);
+#endif
   bool inspect_raw=info && need_host_raw;
   bool defer_out=gpu_denoise && has_aov;
   size_t n=(size_t)max_rows*e->width*planes*sizeof(Pixel);
@@ -365,6 +396,13 @@ static const char *trace(Compute *g,TraceBuffers *b,uint64_t key,Exposure *e,
         if (isfinite(dt) && dt>peak_ms) peak_ms=dt;
         pt_pacer_record(&pacer,packet.rows,step,dt);
       }
+#ifdef __linux__
+      // Keep the extra submission outside the pacer's measured interval.
+      if (watch && ok && pt_batch_contains(pos,y,packet.rows)) {
+        ok=report_batch_pixel(g,b,&enc,&packet,pos,out);
+        if (ok && packet.end<count) readback_bytes+=sizeof(Pixel);
+      }
+#endif
       if (!seen_min_spp || step<seen_min_spp) seen_min_spp=step;
       if (step>seen_max_spp) seen_max_spp=step;
       batches++;

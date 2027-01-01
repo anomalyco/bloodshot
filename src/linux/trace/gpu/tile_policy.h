@@ -19,6 +19,36 @@
 #define PT_BATCH_PROBE_PIXELS 16384u
 #define PT_BATCH_ROW_ALIGN 8u
 
+// Linux diagnostic: only an explicit, in-frame decimal X,Y selects a pixel.
+typedef struct { unsigned x,y; } PtBatchPixel;
+static inline bool pt_batch_pixel(const char *text,unsigned width,unsigned height,PtBatchPixel *pixel) {
+  if (!text) return false;
+  unsigned coord[2]={0};
+  for (unsigned i=0;i<2;i++) {
+    unsigned digits=0;
+    while (*text>='0' && *text<='9') {
+      unsigned digit=(unsigned)(*text++-'0');
+      if (++digits>10 || coord[i]>(UINT32_MAX-digit)/10u) return false;
+      coord[i]=coord[i]*10u+digit;
+    }
+    if (!digits || *text!=(i ? '\0' : ',')) return false;
+    if (!i) text++;
+  }
+  if (coord[0]>=width || coord[1]>=height) return false;
+  *pixel=(PtBatchPixel){coord[0],coord[1]};
+  return true;
+}
+
+static inline bool pt_batch_contains(PtBatchPixel pixel,unsigned origin,unsigned rows) {
+  return pixel.y>=origin && pixel.y-origin<rows;
+}
+
+// trace.wgsl.inc packs guide counts only until the final dispatch.
+typedef struct { unsigned samples,second,guide; } PtBatchCounts;
+static inline PtBatchCounts pt_batch_counts(uint32_t packed) {
+  return (PtBatchCounts){packed&2047u,(packed>>11)&1023u,(packed>>21)&1023u};
+}
+
 // Both src/linux/compute.c and src/win/gpu.h end Compute.adapter with
 // ", type=<WGPUAdapterType>" (optionally followed by space-separated tags).
 // Match the last occurrence so a driver description cannot spoof it.
