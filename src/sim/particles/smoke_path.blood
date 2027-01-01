@@ -1,0 +1,574 @@
+/// Deterministic, seamlessly looping smoke columns and curling wisps along a 3D
+/// polyline (`SmokePath`), lowering directly to `Puff` lists for `bake_billows`
+/// and `Volume.billows`.
+///
+/// Each of `count` puffs is spaced evenly in phase around `[0, 1)` and travels
+/// along an arc-length-parameterized Catmull-Rom spine (exact line segment for
+/// two points) with a parallel-transported orthonormal frame, a `C^1`
+/// birth-and-fade envelope, a travelling helical ribbon curl, and periodic
+/// divergence-free 3D curl-noise turbulence. Because every puff's state depends
+/// only on the wrapped unit phase `u = fract(phase)` and a fixed per-slot seed,
+/// `phase = 0` and `phase = 1` (and any `f32`-representable integer shift
+/// `phase + k` without rounding drift) produce byte-identical `Vec<Puff>` and
+/// `BillowVolume` outputs, while every puff fades
+/// smoothly to zero at both ends before wrapping.
+///
+/// Units: SI metres, radians; right-handed Y-up.
+namespace bloodshot
+
+priv const SMOKE_PATH_MAX_PUFFS: u32 = 4096u32
+priv const SMOKE_PATH_MAX_SAMPLES: u64 = 512u64
+priv const SMOKE_PATH_MIN_DENSITY: f64 = 1.0e-4
+priv const SMOKE_PATH_CURL_GAIN: f64 = 0.35
+priv const SMOKE_PATH_ORBIT_RADIUS: f64 = 0.35
+
+/// Periodic rising smoke column or delicate curling wisp along a 3D polyline.
+///
+/// Use `SmokePath.wisp` for a thin snuffed-candle or incense filament and
+/// `SmokePath.chimney` for a lazy rising chimney or doorway plume, then override
+/// fields with `SmokePath { ..SmokePath.wisp(pts) }`.
+pub struct SmokePath {
+    /// Ordered 3D control points (m) from emitter (`s = 0`) to dissipation (`s = 1`).
+    /// Needs at least two finite points with positive total arc length.
+    pub points: Vec<V3>
+    /// Number of evenly phase-spaced puffs along the loop (`0` emits nothing; clamped to `4096`).
+    pub count: u32 = 24u32
+    /// Puff radius at the emitter `s = 0` (m, `> 0`).
+    pub radius_start: f32 = 0.08
+    /// Puff radius at the dissipating tail `s = 1` (m, `> 0`).
+    pub radius_end: f32 = 0.45
+    /// Peak puff core density in `[0, 1]` before the birth/fade envelope.
+    pub density: f32 = 0.85
+    /// Fraction of path life in `(0, 1)` spent smoothly fading in from `s = 0`.
+    pub birth_frac: f32 = 0.14
+    /// Fraction of path life in `(0, 1)` spent smoothly fading out to `s = 1`.
+    pub fade_frac: f32 = 0.35
+    /// Extra elongation fraction along the displaced path tangent (`>= 0`, clamped to `64`).
+    pub stretch: f32 = 0.35
+    /// Travelling helical ribbon-curl amplitude (m, `>= 0`), ramping from `0` at `s = 0`.
+    pub curl_amp: f32 = 0.06
+    /// Helical curl revolutions over the full path length (signed for handedness).
+    pub curl_turns: f32 = 1.5
+    /// Divergence-free 3D curl-noise displacement amplitude (m, `>= 0`, strictly bounded).
+    pub turbulence: f32 = 0.08
+    /// Spatial frequency of the 3D curl-noise field (`1/m`, `> 0`).
+    pub turbulence_freq: f32 = 1.2
+    /// Total rigid puff roll angle (rad) accumulated from `s = 0` to `s = 1`.
+    pub roll_rad: f32 = 3.0
+    /// Dispersion `Puff.age` at `s = 0` in `[0, 1]`.
+    pub age_start: f32 = 0.05
+    /// Dispersion `Puff.age` at `s = 1` in `[0, 1]`.
+    pub age_end: f32 = 0.85
+    /// Integer number of full path transits per loop cycle (`>= 1`).
+    pub cycles: u32 = 1u32
+    /// Deterministic seed for per-puff roll axes, billow seeds, and curl noise.
+    pub seed: u32 = 1u32
+}
+
+/// Delicate curling snuffed-candle or incense wisp preset along `points` (m).
+pub fn SmokePath.wisp(points: [V3]) -> SmokePath {
+    SmokePath {
+        points: points.to_vec(),
+        count: 48u32,
+        radius_start: 0.006,
+        radius_end: 0.038,
+        density: 0.65,
+        birth_frac: 0.08,
+        fade_frac: 0.38,
+        stretch: 1.8,
+        curl_amp: 0.022,
+        curl_turns: 2.2,
+        turbulence: 0.018,
+        turbulence_freq: 6.5,
+        roll_rad: 2.0,
+        age_start: 0.15,
+        age_end: 0.90,
+    }
+}
+
+/// Lazy rising chimney or doorway smoke-column preset along `points` (m).
+pub fn SmokePath.chimney(points: [V3]) -> SmokePath {
+    SmokePath {
+        points: points.to_vec(),
+        count: 28u32,
+        radius_start: 0.18,
+        radius_end: 1.15,
+        density: 0.90,
+        birth_frac: 0.12,
+        fade_frac: 0.35,
+        stretch: 0.25,
+        curl_amp: 0.18,
+        curl_turns: 1.0,
+        turbulence: 0.32,
+        turbulence_freq: 0.55,
+        roll_rad: 3.5,
+        age_start: 0.05,
+        age_end: 0.85,
+    }
+}
+
+@derive(Copy)
+priv struct SpineFrame {
+    priv pos: V3
+    priv tangent: V3
+    priv normal: V3
+    priv binormal: V3
+}
+
+priv struct SpineTable {
+    priv frames: Vec<SpineFrame>
+    priv arc: Vec<f64>
+    priv total_len: f64
+}
+
+priv struct CleanSmokePath {
+    priv count: u32
+    priv r0: f64
+    priv r1: f64
+    priv density: f64
+    priv birth: f64
+    priv fade: f64
+    priv stretch: f64
+    priv curl_amp: f64
+    priv curl_turns: f64
+    priv turbulence: f64
+    priv turb_freq: f64
+    priv roll_rad: f64
+    priv age0: f64
+    priv age1: f64
+    priv cycles: f64
+    priv seed: u32
+}
+
+@inline
+priv fn wrap_unit_phase(x: f64) -> f64 {
+    let u = x - std.f64.floor(x)
+    if u >= 1.0 || u <= 0.0 { 0.0 } else { u }
+}
+
+@inline
+priv fn smooth_unit(t: f64) -> f64 {
+    let c = std.f64.clamp(t, 0.0, 1.0)
+    c * c * (3.0 - 2.0 * c)
+}
+
+@inline
+priv fn smooth_unit_deriv(t: f64) -> f64 {
+    if t <= 0.0 || t >= 1.0 { return 0.0 }
+    6.0 * t * (1.0 - t)
+}
+
+@inline
+priv fn unit_or(v: V3, fallback: V3) -> V3 {
+    let vx = v.x.to_f64()
+    let vy = v.y.to_f64()
+    let vz = v.z.to_f64()
+    let len = std.f64.sqrt(vx * vx + vy * vy + vz * vz)
+    if !std.f64.is_finite(len) || len < 1.0e-12 { return fallback }
+    v3((vx / len).to_f32(), (vy / len).to_f32(), (vz / len).to_f32())
+}
+
+@inline
+priv fn catmull_rom_point(p0: V3, p1: V3, p2: V3, p3: V3, t: f64) -> V3 {
+    let t2 = t * t
+    let t3 = t2 * t
+    let c0 = -0.5 * t + t2 - 0.5 * t3
+    let c1 = 1.0 - 2.5 * t2 + 1.5 * t3
+    let c2 = 0.5 * t + 2.0 * t2 - 1.5 * t3
+    let c3 = -0.5 * t2 + 0.5 * t3
+    v3(
+        (c0 * p0.x.to_f64() + c1 * p1.x.to_f64() + c2 * p2.x.to_f64() + c3 * p3.x.to_f64()).to_f32(),
+        (c0 * p0.y.to_f64() + c1 * p1.y.to_f64() + c2 * p2.y.to_f64() + c3 * p3.y.to_f64()).to_f32(),
+        (c0 * p0.z.to_f64() + c1 * p1.z.to_f64() + c2 * p2.z.to_f64() + c3 * p3.z.to_f64()).to_f32(),
+    )
+}
+
+@inline
+priv fn point_dist(a: V3, b: V3) -> f64 {
+    let dx = b.x.to_f64() - a.x.to_f64()
+    let dy = b.y.to_f64() - a.y.to_f64()
+    let dz = b.z.to_f64() - a.z.to_f64()
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+priv fn polyline_diag_and_len(pts: [V3]) -> (f64, f64) {
+    if pts.is_empty() { return (0.0, 0.0) }
+    let lox = pts[0].x.to_f64(); let hix = lox
+    let loy = pts[0].y.to_f64(); let hiy = loy
+    let loz = pts[0].z.to_f64(); let hiz = loz
+    let total: f64 = 0.0
+    for i in 1u64..pts.len() {
+        let p = pts[i]
+        let px = p.x.to_f64(); let py = p.y.to_f64(); let pz = p.z.to_f64()
+        lox = std.f64.min(lox, px); hix = std.f64.max(hix, px)
+        loy = std.f64.min(loy, py); hiy = std.f64.max(hiy, py)
+        loz = std.f64.min(loz, pz); hiz = std.f64.max(hiz, pz)
+        total += point_dist(pts[i - 1u64], p)
+    }
+    let dx = hix - lox; let dy = hiy - loy; let dz = hiz - loz
+    (std.f64.sqrt(dx * dx + dy * dy + dz * dz), total)
+}
+
+priv fn SmokePath.clean(sp: SmokePath) -> Option<CleanSmokePath> {
+    if sp.count == 0u32 { return .None }
+    if !std.f32.is_finite(sp.radius_start) || sp.radius_start <= 0.0f32 { return .None }
+    if !std.f32.is_finite(sp.radius_end) || sp.radius_end <= 0.0f32 { return .None }
+    if !std.f32.is_finite(sp.density) || sp.density <= 0.0f32 { return .None }
+    let count = std.num.min<u32>(sp.count, SMOKE_PATH_MAX_PUFFS)
+    let b0 = clamp_finite(sp.birth_frac, 0.01f32, 0.98f32, 0.14f32).to_f64()
+    let f0 = clamp_finite(sp.fade_frac, 0.01f32, 0.98f32, 0.35f32).to_f64()
+    let sum_bf = b0 + f0
+    let (birth, fade) = if sum_bf > 1.0 { (b0 / sum_bf, f0 / sum_bf) } else { (b0, f0) }
+    .Some(CleanSmokePath {
+        count,
+        r0: sp.radius_start.to_f64(),
+        r1: sp.radius_end.to_f64(),
+        density: std.f64.min(sp.density.to_f64(), 1.0),
+        birth,
+        fade,
+        stretch: clamp_finite(sp.stretch, 0.0f32, BILLOW_MAX_STRETCH.to_f32(), 0.0f32).to_f64(),
+        curl_amp: clamp_finite(sp.curl_amp, 0.0f32, 1.0e6f32, 0.0f32).to_f64(),
+        curl_turns: clamp_finite(sp.curl_turns, -64.0f32, 64.0f32, 0.0f32).to_f64(),
+        turbulence: clamp_finite(sp.turbulence, 0.0f32, 1.0e6f32, 0.0f32).to_f64(),
+        turb_freq: clamp_finite(sp.turbulence_freq, 1.0e-4f32, 1.0e4f32, 1.2f32).to_f64(),
+        roll_rad: clamp_finite(sp.roll_rad, -1.0e4f32, 1.0e4f32, 0.0f32).to_f64(),
+        age0: clamp_finite(sp.age_start, 0.0f32, 1.0f32, 0.05f32).to_f64(),
+        age1: clamp_finite(sp.age_end, 0.0f32, 1.0f32, 0.85f32).to_f64(),
+        cycles: std.num.max<u32>(sp.cycles, 1u32).to_f64(),
+        seed: sp.seed,
+    })
+}
+
+priv fn build_spine_table(points: [V3]) -> Option<SpineTable> {
+    if points.len() < 2u64 { return .None }
+    let ctrl = Vec.with_capacity<V3>(points.len())
+    for i in 0u64..points.len() {
+        let p = points[i]
+        if !billow_finite_v3(p) { return .None }
+        if ctrl.is_empty() || point_dist(ctrl[ctrl.len() - 1u64], p) > 1.0e-9 {
+            ctrl.push(p)
+        }
+    }
+    let m = ctrl.len()
+    if m < 2u64 { return .None }
+
+    let pts: Vec<V3> = []
+    if m == 2u64 {
+        pts.push(ctrl[0])
+        pts.push(ctrl[1])
+    } else if m > SMOKE_PATH_MAX_SAMPLES {
+        // Uniformly resample dense polylines by arc length so the spine table never
+        // exceeds SMOKE_PATH_MAX_SAMPLES while preserving both endpoints.
+        let raw_arc = Vec.with_capacity<f64>(m)
+        raw_arc.push(0.0)
+        let raw_total: f64 = 0.0
+        for i in 1u64..m {
+            raw_total += point_dist(ctrl[i - 1u64], ctrl[i])
+            if !std.f64.is_finite(raw_total) { return .None }
+            raw_arc.push(raw_total)
+        }
+        if raw_total <= 1.0e-9 { return .None }
+        pts.reserve(SMOKE_PATH_MAX_SAMPLES)
+        let denom = (SMOKE_PATH_MAX_SAMPLES - 1u64).to_f64()
+        let j: u64 = 0u64
+        for i in 0u64..SMOKE_PATH_MAX_SAMPLES {
+            if i == 0u64 {
+                pts.push(ctrl[0])
+            } else if i + 1u64 == SMOKE_PATH_MAX_SAMPLES {
+                pts.push(ctrl[m - 1u64])
+            } else {
+                let target = raw_total * (i.to_f64() / denom)
+                while j + 2u64 < m && raw_arc[j + 1u64] < target { j += 1u64 }
+                let seg_len = raw_arc[j + 1u64] - raw_arc[j]
+                let f = if seg_len > 1.0e-12 { ((target - raw_arc[j]) / seg_len).to_f32() } else { 0.0f32 }
+                let q = ctrl[j].add(ctrl[j + 1u64].sub(ctrl[j]).mul(f))
+                if !billow_finite_v3(q) { return .None }
+                pts.push(q)
+            }
+        }
+        // Guard against aliasing collapse (e.g. 1023 alternating A/B points where
+        // 512 equal arc-length samples land solely on A): fall back to picking the
+        // farthest point from the previous kept point inside each interior bucket.
+        let (in_diag, _) = polyline_diag_and_len(ctrl.view_of())
+        let (out_diag, out_len) = polyline_diag_and_len(pts.view_of())
+        if out_len <= 1.0e-9 || out_diag < 0.5 * in_diag {
+            pts.clear()
+            pts.push(ctrl[0])
+            let prev = ctrl[0]
+            let interior = m - 2u64
+            let buckets = SMOKE_PATH_MAX_SAMPLES - 2u64
+            for b in 0u64..buckets {
+                let b0 = 1u64 + (b * interior) / buckets
+                let b1 = 1u64 + ((b + 1u64) * interior) / buckets
+                let best = ctrl[b0]
+                let best_d = point_dist(prev, best)
+                for k in (b0 + 1u64)..b1 {
+                    let d = point_dist(prev, ctrl[k])
+                    if d > best_d {
+                        best = ctrl[k]
+                        best_d = d
+                    }
+                }
+                pts.push(best)
+                prev = best
+            }
+            pts.push(ctrl[m - 1u64])
+        }
+    } else {
+        let segs = m - 1u64
+        let sub = std.num.clamp<u64>((SMOKE_PATH_MAX_SAMPLES - 1u64) / segs, 1u64, 8u64)
+        pts.reserve(segs * sub + 1u64)
+        let first_ghost = v3(
+            2.0f32 * ctrl[0].x - ctrl[1].x,
+            2.0f32 * ctrl[0].y - ctrl[1].y,
+            2.0f32 * ctrl[0].z - ctrl[1].z,
+        )
+        let last_ghost = v3(
+            2.0f32 * ctrl[m - 1u64].x - ctrl[m - 2u64].x,
+            2.0f32 * ctrl[m - 1u64].y - ctrl[m - 2u64].y,
+            2.0f32 * ctrl[m - 1u64].z - ctrl[m - 2u64].z,
+        )
+        for seg in 0u64..segs {
+            let p0 = if seg == 0u64 { first_ghost } else { ctrl[seg - 1u64] }
+            let p1 = ctrl[seg]
+            let p2 = ctrl[seg + 1u64]
+            let p3 = if seg + 2u64 >= m { last_ghost } else { ctrl[seg + 2u64] }
+            for k in 0u64..sub {
+                let q = if k == 0u64 { p1 } else { catmull_rom_point(p0, p1, p2, p3, k.to_f64() / sub.to_f64()) }
+                if !billow_finite_v3(q) { return .None }
+                pts.push(q)
+            }
+        }
+        pts.push(ctrl[m - 1u64])
+    }
+
+    let n = pts.len()
+    let arc = Vec.with_capacity<f64>(n)
+    arc.push(0.0)
+    let total: f64 = 0.0
+    for i in 1u64..n {
+        total += point_dist(pts[i - 1u64], pts[i])
+        if !std.f64.is_finite(total) { return .None }
+        arc.push(total)
+    }
+    if total <= 1.0e-9 { return .None }
+
+    // Parallel-transport (Bishop) orthonormal frame: flip-free on straight and vertical paths.
+    let frames = Vec.with_capacity<SpineFrame>(n)
+    let prev_t = unit_or(pts[1].sub(pts[0]), v3(0.0, 1.0, 0.0))
+    let ref_axis = if std.f32.abs(prev_t.y) < 0.9f32 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) }
+    let prev_n = unit_or(prev_t.cross(ref_axis), v3(1.0, 0.0, 0.0))
+    for i in 0u64..n {
+        let raw_t = if i == 0u64 {
+            pts[1].sub(pts[0])
+        } else if i + 1u64 == n {
+            pts[n - 1u64].sub(pts[n - 2u64])
+        } else {
+            pts[i + 1u64].sub(pts[i - 1u64])
+        }
+        let tan = unit_or(raw_t, prev_t)
+        let proj = prev_n.dot(tan)
+        let cand_n = prev_n.sub(tan.mul(proj))
+        let nrm = unit_or(cand_n, unit_or(tan.cross(ref_axis), v3(1.0, 0.0, 0.0)))
+        let bin = unit_or(tan.cross(nrm), v3(0.0, 0.0, 1.0))
+        frames.push(SpineFrame { pos: pts[i], tangent: tan, normal: nrm, binormal: bin })
+        prev_t = tan
+        prev_n = nrm
+    }
+    .Some(SpineTable { frames, arc, total_len: total })
+}
+
+priv fn sample_spine(table: SpineTable, s: f64) -> SpineFrame {
+    let n = table.frames.len()
+    let target = std.f64.clamp(s, 0.0, 1.0) * table.total_len
+    let lo: u64 = 0u64
+    let hi: u64 = n - 1u64
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if table.arc[mid] <= target { lo = mid } else { hi = mid }
+    }
+    let seg_len = table.arc[hi] - table.arc[lo]
+    let f = if seg_len > 1.0e-12 { ((target - table.arc[lo]) / seg_len).to_f32() } else { 0.0f32 }
+    let a = table.frames[lo]
+    let b = table.frames[hi]
+    let pos = a.pos.add(b.pos.sub(a.pos).mul(f))
+    let tan = unit_or(a.tangent.add(b.tangent.sub(a.tangent).mul(f)), a.tangent)
+    let raw_n = a.normal.add(b.normal.sub(a.normal).mul(f))
+    let nrm = unit_or(raw_n.sub(tan.mul(raw_n.dot(tan))), a.normal)
+    let bin = unit_or(tan.cross(nrm), a.binormal)
+    SpineFrame { pos, tangent: tan, normal: nrm, binormal: bin }
+}
+
+@inline
+priv fn slot_signed(seed: u32, tag: u32) -> f64 {
+    let h = noise_pcg1(seed, tag)
+    ((h >> 8u32).to_f64() * (1.0 / 8388608.0)) - 1.0
+}
+
+priv fn eval_smoke_puffs(table: SpineTable, cfg: CleanSmokePath, phase: f32) -> Vec<Puff> {
+    if !std.f32.is_finite(phase) { return [] }
+    let u = wrap_unit_phase(phase.to_f64())
+    let (su, cu) = std.f64.sin_cos(std.f64.TAU * u)
+    let orb_x = SMOKE_PATH_ORBIT_RADIUS * cu
+    let orb_y = 0.0 - SMOKE_PATH_ORBIT_RADIUS * su
+    let orb_z = SMOKE_PATH_ORBIT_RADIUS * su
+    let curl_noise = Noise { seed: cfg.seed ^ 0x9e37_79b9u32 }
+    let n_f = cfg.count.to_f64()
+    let out = Vec.with_capacity<Puff>(cfg.count.to_u64())
+
+    for i in 0u32..cfg.count {
+        let s = wrap_unit_phase(u * cfg.cycles + i.to_f64() / n_f)
+        let env_in = if s < cfg.birth { smooth_unit(s / cfg.birth) } else { 1.0 }
+        let env_out = if s > 1.0 - cfg.fade { smooth_unit((1.0 - s) / cfg.fade) } else { 1.0 }
+        let dens = cfg.density * env_in * env_out
+        if !std.f64.is_finite(dens) || dens < SMOKE_PATH_MIN_DENSITY { continue }
+
+        let fr = sample_spine(table, s)
+        let px = fr.pos.x.to_f64()
+        let py = fr.pos.y.to_f64()
+        let pz = fr.pos.z.to_f64()
+        let tx = fr.tangent.x.to_f64() * table.total_len
+        let ty = fr.tangent.y.to_f64() * table.total_len
+        let tz = fr.tangent.z.to_f64() * table.total_len
+
+        // Travelling helical ribbon curl: stays anchored at s = 0, wraps with exact period 1 in u.
+        let ramp_t = s / 0.35
+        let ramp = smooth_unit(ramp_t)
+        if cfg.curl_amp > 0.0 {
+            let theta = std.f64.TAU * (cfg.curl_turns * s - u)
+            let (st, ct) = std.f64.sin_cos(theta)
+            let amp = cfg.curl_amp * ramp
+            let nx = fr.normal.x.to_f64()
+            let ny = fr.normal.y.to_f64()
+            let nz = fr.normal.z.to_f64()
+            let bx = fr.binormal.x.to_f64()
+            let by = fr.binormal.y.to_f64()
+            let bz = fr.binormal.z.to_f64()
+            px += amp * (ct * nx + st * bx)
+            py += amp * (ct * ny + st * by)
+            pz += amp * (ct * nz + st * bz)
+            // Align puff stretch with the displaced helical tangent.
+            let dramp = cfg.curl_amp * smooth_unit_deriv(ramp_t) / 0.35
+            let dtheta = std.f64.TAU * cfg.curl_turns * amp
+            tx += (dramp * ct - dtheta * st) * nx + (dramp * st + dtheta * ct) * bx
+            ty += (dramp * ct - dtheta * st) * ny + (dramp * st + dtheta * ct) * by
+            tz += (dramp * ct - dtheta * st) * nz + (dramp * st + dtheta * ct) * bz
+        }
+
+        // Periodic divergence-free 3D curl-noise meander, strictly clamped to `cfg.turbulence`.
+        if cfg.turbulence > 0.0 {
+            let c = curl_noise.curl3(
+                (px * cfg.turb_freq + orb_x).to_f32(),
+                (py * cfg.turb_freq + orb_y).to_f32(),
+                (pz * cfg.turb_freq + orb_z).to_f32(),
+            )
+            if std.f32.is_finite(c.x) && std.f32.is_finite(c.y) && std.f32.is_finite(c.z) {
+                let cx = c.x.to_f64() * SMOKE_PATH_CURL_GAIN
+                let cy = c.y.to_f64() * SMOKE_PATH_CURL_GAIN
+                let cz = c.z.to_f64() * SMOKE_PATH_CURL_GAIN
+                let clen = std.f64.sqrt(cx * cx + cy * cy + cz * cz)
+                let scale = if clen > 1.0 { 1.0 / clen } else { 1.0 }
+                let tamp = cfg.turbulence * ramp * scale
+                px += cx * tamp
+                py += cy * tamp
+                pz += cz * tamp
+            }
+        }
+
+        let pseed = billow_mix_seed(cfg.seed, i + 1u32)
+        let r = (cfg.r0 + (cfg.r1 - cfg.r0) * s) * (0.5 + 0.5 * env_in)
+        let dir = unit_or(v3(tx.to_f32(), ty.to_f32(), tz.to_f32()), fr.tangent)
+        let stretch = dir.mul(cfg.stretch.to_f32())
+        let ax = slot_signed(pseed, 101u32)
+        let ay = slot_signed(pseed, 107u32)
+        let az = slot_signed(pseed, 113u32)
+        let axis = unit_or(v3(ax.to_f32(), ay.to_f32(), az.to_f32()), fr.binormal)
+        let roll = axis.mul((cfg.roll_rad * s).to_f32())
+        let center = v3(px.to_f32(), py.to_f32(), pz.to_f32())
+        let rf = r.to_f32()
+        if !billow_finite_v3(center) || !billow_finite_v3(roll) || !billow_finite_v3(stretch) ||
+           !std.f32.is_finite(rf) || rf <= 0.0f32 {
+            continue
+        }
+        let age = (cfg.age0 + (cfg.age1 - cfg.age0) * s).to_f32()
+        out.push(Puff {
+            center,
+            radius: rf,
+            density: dens.to_f32(),
+            roll,
+            stretch,
+            age,
+            seed: pseed,
+        })
+    }
+    out
+}
+
+/// Evaluates the periodic `Puff` list along `sp` at normalized `phase` in `[0, 1)`.
+///
+/// Any finite `phase` wraps modulo `1.0` so `phase = 0.0` and `phase = 1.0` (and any
+/// integer shift exact in `f32`, without rounding drift at large magnitudes) return
+/// byte-identical puffs. Returns an empty `Vec` on non-finite
+/// `phase`, `count == 0`, or degenerate paths/radii/density.
+pub fn SmokePath.puffs(sp: SmokePath, phase: f32) -> Vec<Puff> {
+    let .Some(cfg) = sp.clean() else { return [] }
+    let .Some(table) = build_spine_table(sp.points.view_of()) else { return [] }
+    eval_smoke_puffs(table, cfg, phase)
+}
+
+/// Bakes `sp` at normalized `phase` in `[0, 1)` into a `BillowVolume` with a
+/// **phase-independent** bounding box so every frame of a loop shares identical
+/// `(lo, hi, nx, ny, nz)` without grid swimming or clipping, and `phase = 0.0`
+/// and `phase = 1.0` produce byte-identical voxel densities.
+///
+/// Fails with `Error` on a degenerate path, non-finite `phase`, invalid `voxel`,
+/// or when the resulting grid exceeds `bake_billows` voxel limits.
+pub fn SmokePath.bake(
+    sp: SmokePath, phase: f32, voxel: f32, spec: BillowSpec,
+) -> BillowVolume needs { std.tasks.Tasks } fails { Error } {
+    if !std.f32.is_finite(phase) || !std.f32.is_finite(voxel) || voxel <= 0.0f32 {
+        fail err(ErrorKind.InvalidInput, "SmokePath.bake: phase and voxel must be finite with voxel > 0")
+    }
+    let .Some(cfg) = sp.clean() else {
+        fail err(ErrorKind.InvalidInput, "SmokePath.bake: needs count > 0 and positive finite radii and density")
+    }
+    let .Some(table) = build_spine_table(sp.points.view_of()) else {
+        fail err(ErrorKind.InvalidInput, "SmokePath.bake: needs at least two finite points with positive arc length")
+    }
+    let cs = billow_clean_spec(spec)
+    let q_max = 1.0 + cs.relief.to_f64() * BILLOW_RELIEF_GAIN.to_f64() * (1.0 - BILLOW_GRAD_MEAN.to_f64()) + 1.0e-3
+    let xz_squash = if cs.floor_y is .Some(_) && cs.floor_squash > 0.0f32 {
+        1.0 / std.f64.sqrt(1.0 - BILLOW_MAX_SQUASH)
+    } else { 1.0 }
+    let disp = cfg.curl_amp + cfg.turbulence + voxel.to_f64()
+    let lox = std.f64.INFINITY
+    let loy = std.f64.INFINITY
+    let loz = std.f64.INFINITY
+    let hix = 0.0 - std.f64.INFINITY
+    let hiy = 0.0 - std.f64.INFINITY
+    let hiz = 0.0 - std.f64.INFINITY
+    for i in 0u64..table.frames.len() {
+        let s = table.arc[i] / table.total_len
+        let r = cfg.r0 + (cfg.r1 - cfg.r0) * s
+        let reach_y = r * (1.0 + cfg.stretch) * q_max + disp
+        let reach_xz = r * (1.0 + cfg.stretch) * q_max * xz_squash + disp
+        let p = table.frames[i].pos
+        let px = p.x.to_f64()
+        let py = p.y.to_f64()
+        let pz = p.z.to_f64()
+        lox = std.f64.min(lox, px - reach_xz)
+        loy = std.f64.min(loy, py - reach_y)
+        loz = std.f64.min(loz, pz - reach_xz)
+        hix = std.f64.max(hix, px + reach_xz)
+        hiy = std.f64.max(hiy, py + reach_y)
+        hiz = std.f64.max(hiz, pz + reach_xz)
+    }
+    if cs.floor_y is .Some(fy) {
+        let fyd = fy.to_f64()
+        if fyd > loy && fyd < hiy { loy = fyd }
+    }
+    let lo = v3(lox.to_f32(), loy.to_f32(), loz.to_f32())
+    let hi = v3(hix.to_f32(), hiy.to_f32(), hiz.to_f32())
+    let puffs = eval_smoke_puffs(table, cfg, phase)
+    bake_billows(puffs.view_of(), lo, hi, voxel, spec)?
+}

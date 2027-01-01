@@ -246,7 +246,7 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
       return "expected consecutive raw Scene3D history";
     if (s->bank.deform && (c[BS_CAM_HISTORY_COUNT] || c[BS_CAM_DI_CANDIDATES]))
       return "shutter meshes require spatial paths without guide reuse";
-    bool plume=false,contact=false,fog=false,burst=false;
+    bool plume=false,plume_loop=false,contact=false,fog=false,burst=false;
     unsigned jets=0;
     for (unsigned k=CameraWords;k<stride;k+=DrawWords) {
       const float *q=c+k;
@@ -308,8 +308,20 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
           return "invalid Scene3D vent drop or horizontal launch velocity";
         if (m.detail.w<0 || (m.detail.w && (!m.medium.y || !m.medium.z)))
           return "invalid Scene3D smoke trail duration, radius or extinction";
+        float loop_p=m.lamp.y, loop_b=m.lamp.z;
+        double loop_end=2.0*(double)loop_p+(double)loop_b;
+        if (!isfinite(loop_p) || loop_p<0.f || !isfinite(loop_b) || loop_b<0.f ||
+            (loop_p==0.f && loop_b!=0.f) ||
+            (loop_p>0.f && (loop_b<=0.f || loop_b>loop_p || loop_end>240.0)))
+          return "invalid Scene3D plume loop_period_s or loop_blend_s";
+        if (loop_p>0.f && (m.detail.w>0.f || m.finish.y>0.f))
+          return "Scene3D looping plume cannot combine with SmokeTrail3D";
+        if (loop_p>0.f && m.lamp.x>0.f && (double)m.lamp.x<loop_end)
+          return "Scene3D looping plume requires duration_s == 0 or >= 2 * loop_period_s + loop_blend_s";
+        plume_loop=loop_p>0.f;
+        bool age_ok=isfinite(m.cone.y) && (loop_p>0.f || m.cone.y+m.optic.y<=240);
         if ((!c[BS_CAM_AIR_BOX_ENABLED] && !m.finish.y) || m.x.x<=0 || m.cone.x<=0 || m.cone.z<0 || m.optic.w>9 || m.base.y<=0 ||
-            m.detail.x<24 || m.detail.x>176 || m.cone.y+m.optic.y>240 || !integer(m.cone.w,0,65535))
+            m.detail.x<24 || m.detail.x>176 || !age_ok || !integer(m.cone.w,0,65535))
           return "invalid Scene3D plume: need bounded air, positive height, radius and rise, 24-176 cells";
         plume=true;
       }
@@ -338,6 +350,7 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
       if (q[BS_DRAW_KIND_SLOT]!=BS_DRAW_INSTANCE || !q[BS_DRAW_FIRE_SLOT]) continue;
       Span span=s->bank.meshes[(unsigned)q[BS_DRAW_MESH_SLOT]].span;
       if (q[BS_DRAW_MOTION_SLOT] || (span.count&MotionBit)) return "Scene3D fuel and obstacles require fixed geometry";
+      if (plume_loop && q[BS_DRAW_FIRE_SLOT]==4) return "Scene3D looping plume cannot combine with burning foliage";
       if (q[BS_DRAW_FIRE_SLOT]==4 && (span.count%5 || span.length!=12ull*(span.count/5)))
         return "Scene3D foliage needs consecutive Mesh3D.leaf blades";
     }

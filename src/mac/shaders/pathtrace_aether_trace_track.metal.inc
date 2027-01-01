@@ -283,6 +283,8 @@ inline float ae_fine_g3(float3 p) {
 // Squaring g doubles spatial frequency, so each octave fades across fp / ell in [0.25, 0.50].
 inline float ae_skin_noise(float sigma, float3 wp, float cell2, float fp, float curlDetail, float age,
                            float4 look0 = float4(0.0f, 0.5f, 1.0f, 0.0f)) {
+    // Negative age marks a looping plume; skip the non-periodic world-space scroll fallback.
+    if (age < 0.0f) return sigma;
     uint dm = uint(look0.x + 0.5f);
     if (dm == 1u) return sigma;
     float skin = (1.0f - smoothstep(0.20f, 3.2f, sigma)) * smoothstep(0.002f, 0.10f, sigma);

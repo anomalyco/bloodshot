@@ -141,7 +141,7 @@ static bool distill_one(BsTrace *frame,const BsObject *source,const BsPlumeExt *
     // skip allocating fluid scratch grids, so never enable ae36 on coupled/impact
     // plumes. Single-plume aliases shared scratch; multi-plume retains pooled
     // per-slot coarse RGBA16F rest maps so subsequent solves cannot overwrite them.
-    bool want36=bs_plume_wants_ae36(sflags,rmode,coupled,curlDetail);
+    bool want36=bs_plume_wants_ae36(sflags,rmode,coupled,curlDetail) && !(source->lamp.y>0.f);
     if (want36) {
         if (sourceCount==1u) {
             bs_plume_release_rest36(sl);
@@ -165,7 +165,7 @@ static bool distill_one(BsTrace *frame,const BsObject *source,const BsPlumeExt *
                 fmaxf(0.f,age+shutter)/box.grid.w, 0.f, 0.f);
         }
     }
-    if (!bs_plume_expose(frame,sl,pi==0u,vertices,indices,box,age,shutter,err,cap)) {
+    if (!bs_plume_expose(frame,sl,pi==0u,vertices,indices,box,age,shutter,source->lamp.y,source->lamp.z,err,cap)) {
         bs_plume_slot_forget(slotIdx);
         return false;
     }
@@ -314,12 +314,16 @@ bool bs_trace_distill(BsTrace *frame,id<MTLBuffer> vertices,id<MTLBuffer> indice
     const BsObject *rawExts[BS_PLUME_MAX]={0};
     NSUInteger srcIdx[BS_PLUME_MAX]={0};
     uint32_t sourceCount=0, rawExtCount=0;
-    bool hasFireSurf=false;
+    bool hasFireSurf=false, hasFoliage=false, hasMovingObs=false;
     frame->cryo.lo.w=0;
     BsAetherUni fields={0};
     fields.pt1Flux=simd_make_float4(1,1,0,0);
     for (NSUInteger i=0;i<frame->count;++i) {
-        if (objects[i].finish.w==BS_DRAW_INSTANCE && objects[i].closeX.w>=2.f && objects[i].closeX.w<=4.f) hasFireSurf=true;
+        if (objects[i].finish.w==BS_DRAW_INSTANCE && objects[i].closeX.w>0.f) {
+            if (objects[i].closeX.w>=2.f && objects[i].closeX.w<=4.f) hasFireSurf=true;
+            if (objects[i].closeX.w==4.f) hasFoliage=true;
+            if (objects[i].closeOrigin.w>0.f || (objects[i].span.y&BsTwoPoses)) hasMovingObs=true;
+        }
         if (objects[i].finish.w==BS_DRAW_CRYO && !bs_cryo_add(&frame->cryo,objects+i,i,err,cap)) return false;
         if (objects[i].finish.w!=BS_DRAW_PLUME) continue;
         if (objects[i].detail.x==BS_PLUME_EXHAUST || objects[i].detail.x==BS_PLUME_STEAM_BOX) {
@@ -328,6 +332,9 @@ bool bs_trace_distill(BsTrace *frame,id<MTLBuffer> vertices,id<MTLBuffer> indice
         }
         if (objects[i].detail.x==BS_PLUME_EXCLUDE_BOX) {
             if (!add_exclude_box(&fields,objects+i,err,cap)) return false;
+            if (objects[i].cone.y>0.5f &&
+                (simd_length_squared(objects[i].fuzz.xyz)>0.f || simd_length_squared(objects[i].surface.xyz)>0.f))
+                hasMovingObs=true;
             continue;
         }
         if (objects[i].detail.x==BS_PLUME_EXT) {
@@ -377,7 +384,7 @@ bool bs_trace_distill(BsTrace *frame,id<MTLBuffer> vertices,id<MTLBuffer> indice
     }
     bool hasAirBox=c[BS_CAM_AIR_BOX_ENABLED]!=0.f;
     unsigned sflags[BS_PLUME_MAX]={0}, rmodes[BS_PLUME_MAX]={0};
-    bool coupled[BS_PLUME_MAX]={0}, anyCoupled=attached;
+    bool coupled[BS_PLUME_MAX]={0}, anyCoupled=attached, anyLoop=false;
     BsPlumeExt exts[BS_PLUME_MAX];
     for (uint32_t pi=0;pi<sourceCount;++pi) {
         if (!validate_plume(sources[pi],&fields,attached,hasAirBox,&sflags[pi],&rmodes[pi],&coupled[pi],err,cap))
@@ -388,13 +395,22 @@ bool bs_trace_distill(BsTrace *frame,id<MTLBuffer> vertices,id<MTLBuffer> indice
             exts[pi]=bs_plume_ext_default();
         }
         anyCoupled=anyCoupled || coupled[pi];
+        anyLoop=anyLoop || (sources[pi]->lamp.y>0.f);
+    }
+    if (anyLoop && hasFoliage) {
+        bs_err_set(err,cap,"Scene3D looping plume cannot combine with burning foliage");
+        return false;
+    }
+    if (anyLoop && hasMovingObs) {
+        bs_err_set(err,cap,"Scene3D looping plume cannot combine with moving fluid obstacles");
+        return false;
     }
     if (sourceCount>1u && anyCoupled) {
         bs_err_set(err,cap,"Scene3D coupled transport (exhaust, steam box, vapor, or D3 impact) supports one plume per frame");
         return false;
     }
-    uint64_t totalBytes=0;
-    bool checkDense=(sourceCount>1u);
+    uint64_t totalBytes=0, peakLoopBytes=0, peakLoopGasBytes=0;
+    bool checkDense=(sourceCount>1u || anyLoop);
     for (uint32_t pi=0;pi<sourceCount;++pi) {
         simd_float3 ctr, hlf; float fth=0.f;
         resolve_plume_domain(sources[pi],c,hasAirBox,&ctr,&hlf,&fth);
@@ -402,11 +418,19 @@ bool bs_trace_distill(BsTrace *frame,id<MTLBuffer> vertices,id<MTLBuffer> indice
         float resP=sources[pi]->detail.x;
         float sc=resP/simd_reduce_max(span);
         simd_float3 g=simd_make_float3(cells(span.x,sc),cells(span.y,sc),cells(span.z,sc));
-        bool retain36=(sourceCount>1u) && bs_plume_wants_ae36(sflags[pi],rmodes[pi],coupled[pi],sources[pi]->scatter.z);
+        bool isLoop=sources[pi]->lamp.y>0.f;
+        bool retain36=(sourceCount>1u) && !isLoop && bs_plume_wants_ae36(sflags[pi],rmodes[pi],coupled[pi],sources[pi]->scatter.z);
         uint64_t b=plume_vram_bytes(g,sflags[pi],BsPlumeAnchors,retain36);
         totalBytes=(b>UINT64_MAX-totalBytes) ? UINT64_MAX : (totalBytes+b);
+        if (isLoop) {
+            uint64_t gasB=0, loopB=plume_loop_scratch_bytes(g,&gasB);
+            if (loopB>peakLoopBytes) peakLoopBytes=loopB;
+            if (rmodes[pi]==0u && gasB>peakLoopGasBytes) peakLoopGasBytes=gasB;
+        }
         if (resP>176.f || sourceCount>1u || coupled[pi]) checkDense=true;
     }
+    totalBytes=(peakLoopBytes>UINT64_MAX-totalBytes) ? UINT64_MAX : (totalBytes+peakLoopBytes);
+    totalBytes=(peakLoopGasBytes>UINT64_MAX-totalBytes) ? UINT64_MAX : (totalBytes+peakLoopGasBytes);
     if (checkDense && !dense_safe(totalBytes,err,cap)) return false;
     if (!bs_plume_ready(err,cap)) return false;
     BsPlumeResult res[BS_PLUME_MAX]={0};

@@ -153,6 +153,16 @@ static uint64_t plume_vram_bytes(simd_float3 grid,unsigned flags,unsigned anchor
     return (count>UINT64_MAX/perCell) ? UINT64_MAX : count*perCell;
 }
 
+// Shared loop-crossfade scratch (allocated once at peak size across looping plumes):
+// two fine RGBA16F halves (g_loopA/B, 128 B/coarse cell) plus three coarse RGBA16F
+// textures (g_loopCoarseA/SkinB/Skin, 24 B/cell), and two extra coarse RGBA16F gas
+// textures (g_loopGasB/Gas, 16 B/cell) for legacy SingleScatter (rmode == 0).
+static uint64_t plume_loop_scratch_bytes(simd_float3 grid,uint64_t *outGas) {
+    uint64_t count=(uint64_t)grid.x*(uint64_t)grid.y*(uint64_t)grid.z;
+    if (outGas) *outGas=(count>UINT64_MAX/16u) ? UINT64_MAX : count*16u;
+    return (count>UINT64_MAX/152u) ? UINT64_MAX : count*152u;
+}
+
 static bool dense_safe(uint64_t totalBytes,char *err,size_t cap) {
     uint64_t budget=bs_metal_device().recommendedMaxWorkingSetSize;
     if (budget && totalBytes>budget*3/5) {
@@ -271,7 +281,9 @@ static void fill_aether_uni(BsAetherUni *u,const BsTrace *frame,const BsObject *
     u->ext = box->ext;
     u->mode = simd_make_float4((float)rmode, (float)sflags, (float)BsAetherMaxBounces, 1.0f);
     u->albedo = source->media;
-    u->optics = simd_make_float4(dropletUm, curlDetail, fmaxf(source->cone.z, 1.0f), age);
+    // Negative optics.w disables ae_skin_noise's non-periodic world-space scroll on looping plumes.
+    float skinAge = (source->lamp.y > 0.f) ? -1.0f : fmaxf(0.0f, age);
+    u->optics = simd_make_float4(dropletUm, curlDetail, fmaxf(source->cone.z, 1.0f), skinAge);
     simd_float3 horiz = simd_make_float3(fmaxf(c[BS_CAM_SKY_R], 0.0f), fmaxf(c[BS_CAM_SKY_G], 0.0f), fmaxf(c[BS_CAM_SKY_B], 0.0f));
     simd_float3 zen = simd_make_float3(fmaxf(c[BS_CAM_ZENITH_R], 0.0f), fmaxf(c[BS_CAM_ZENITH_G], 0.0f), fmaxf(c[BS_CAM_ZENITH_B], 0.0f));
     float dp = fmaxf(c[BS_CAM_DOME_POWER], 0.0f);
@@ -458,8 +470,25 @@ static bool validate_plume(const BsObject *source,const BsAetherUni *fields,bool
     bool bounded=hasAirBox || hasOwnBox || pitch>0;
     bool velOk=isfinite(source->base.x) && isfinite(source->base.y) && isfinite(source->base.z) &&
         (source->base.x!=0.f || source->base.y!=0.f || source->base.z!=0.f);
+    float loopP=source->lamp.y, loopB=source->lamp.z;
+    double loopEnd=2.0*(double)loopP+(double)loopB;
+    if (!isfinite(loopP) || loopP<0.f || !isfinite(loopB) || loopB<0.f ||
+        (loopP==0.f && loopB!=0.f) ||
+        (loopP>0.f && (impact || loopB<=0.f || loopB>loopP || loopEnd>240.0))) {
+        bs_err_set(err,cap,"Scene3D plume loop_period_s must be > 0 (no D3 impact), loop_blend_s in (0, period], and 2*period+blend <= 240 s");
+        return false;
+    }
+    if (loopP>0.f && (source->detail.w>0.f || pitch>0.f)) {
+        bs_err_set(err,cap,"Scene3D looping plume cannot combine with SmokeTrail3D");
+        return false;
+    }
+    if (loopP>0.f && source->lamp.x>0.f && (double)source->lamp.x<loopEnd) {
+        bs_err_set(err,cap,"Scene3D looping plume requires duration_s == 0 or >= 2 * loop_period_s + loop_blend_s");
+        return false;
+    }
+    bool ageOk=isfinite(age) && (loopP>0.f || age+shutter<=240);
     if (!bounded || source->x.x<=0 || source->cone.x<=0 || source->cone.z<0 ||
-        source->optic.w<0 || source->optic.w>9 || !velOk || resolution<24 || resolution>maxRes || age+shutter>240) {
+        source->optic.w<0 || source->optic.w>9 || !velOk || resolution<24 || resolution>maxRes || !ageOk) {
         bs_err_set(err,cap,
             "Scene3D plume needs a box, positive radius and height, finite nonzero velocity, burst 0–9, "
             "24–176 legacy / 24–485 Metal AetherVol cells and age at most 240 s");

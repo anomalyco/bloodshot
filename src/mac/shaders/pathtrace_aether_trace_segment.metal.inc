@@ -260,7 +260,7 @@ __attribute__((noinline)) void thermal_segment(World scene, device const Object 
                     cv.a = v.x;
                 }
                 if (!has36 && !comb && (steamOnly || peak(cv.rgb) <= 1e-4f) &&
-                    cv.a > 1e-4f && (mode == 2 || mode == 5) && au.optics.y > 0.5f && (uint(au.mode.y) & 8u) != 0u) {
+                    cv.a > 1e-4f && (mode == 2 || mode == 5) && au.optics.y > 0.5f && au.optics.w >= 0.0f && (uint(au.mode.y) & 8u) != 0u) {
                     cv.a = ae_skin_noise(cv.a, wp, cell2, max(fp, cell2), au.optics.y, au.optics.w, au.ext.look0);
                 }
                 float keep = (occupied && feather > 0.f) ? ae_box_feather(uvp, feather) : 1.f;

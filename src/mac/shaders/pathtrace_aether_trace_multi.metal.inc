@@ -64,7 +64,7 @@ inline void ae_eval_plume_sample(World scene, device const Object *objects, devi
         cv.a = v36.x;
     }
     if (!has36 && !comb && (steamOnly || peak(cv.rgb) <= 1e-4f) &&
-        cv.a > 1e-4f && (mode == 2 || mode == 5) && pd.optics.y > 0.5f && (sflags & 8u) != 0u) {
+        cv.a > 1e-4f && (mode == 2 || mode == 5) && pd.optics.y > 0.5f && pd.optics.w >= 0.0f && (sflags & 8u) != 0u) {
         cv.a = ae_skin_noise(cv.a, wp, cell2, max(fp, cell2), pd.optics.y, pd.optics.w, pd.ext.look0);
     }
     cv.a *= keep;

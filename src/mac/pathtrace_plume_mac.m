@@ -9,13 +9,14 @@
 #include <time.h>
 #pragma GCC visibility push(hidden)
 
-enum { Clear, Predict, React, Diverge, Poisson, Project, Refine, Cluster, Prefix, Gather, Illuminate, Pipelines };
+enum { Clear, Predict, React, Diverge, Poisson, Project, Refine, Cluster, Prefix, Gather, Illuminate, Blend, Pipelines };
 enum { TickHz=BsPlumeTickHz, Sweeps=12, Anchors=BsPlumeAnchors, Period=48 };
 static id<MTLComputePipelineState> kernel[Pipelines];
 static NSString *g_fireMsl;
 // Shared single-solve scratch textures (plumes integrate sequentially and finish
 // before the next slot begins; only single-plume ae36 retains spin..movingGas).
 static id<MTLTexture> g_advection, g_movingGas, g_spin, g_provisional, g_pressure[2], g_rhs;
+static id<MTLTexture> g_loopA, g_loopB, g_loopCoarseA, g_loopSkinB, g_loopSkin, g_loopGasB, g_loopGas;
 static BsTex3Pool g_plumePool = {
     .tag = "fluid", .maxEntries = 56u, .maxBytesCap = 768ull << 20, .minBytesFloor = 128ull << 20, .wsDiv = 32u
 };
@@ -110,6 +111,8 @@ void bs_fire_forget(void) {
     }
     g_advection=nil; g_movingGas=nil; g_spin=nil; g_provisional=nil;
     g_rhs=nil; g_pressure[0]=nil; g_pressure[1]=nil;
+    g_loopA=nil; g_loopB=nil; g_loopCoarseA=nil;
+    g_loopSkinB=nil; g_loopSkin=nil; g_loopGasB=nil; g_loopGas=nil;
     bs_tex3_pool_clear(&g_plumePool);
     g_slotsInit=true;
     bs_aether_forget();
@@ -132,9 +135,9 @@ void bs_plume_capture_steam_scratch(id<MTLTexture> __strong out[6]) {
 bool bs_plume_ready(char *err,size_t cap) {
     static NSString *const names[Pipelines]={
         @"empty_fire",@"predict_fire",@"react_fire",@"diverge_fire",@"poisson_fire",
-        @"project_fire",@"refine_fire",@"cluster_fire",@"prefix_fire",@"gather_fire",@"illuminate_fire"
+        @"project_fire",@"refine_fire",@"cluster_fire",@"prefix_fire",@"gather_fire",@"illuminate_fire",@"blend_fire"
     };
-    if (kernel[Illuminate]) return true;
+    if (kernel[Blend]) return true;
     return bs_plume_compile_pipelines("plume",names,Pipelines,kernel,err,cap);
 }
 
@@ -336,6 +339,8 @@ static bool copy_volume_half(id<MTLCommandBuffer> cb,id<MTLTexture> vol,char *er
     return true;
 }
 
+#include "pathtrace_plume_loop.h"
+
 static bool advance(BsPlumeSlot *sl,BsFireBox box,int target,BsPlumePipe *pipe,char *err,size_t cap) {
     if (pipe->curSolved==target) return true;
     // Reconstruct both endpoints of the containing interval. A periodic snapshot
@@ -468,7 +473,7 @@ static bool advance(BsPlumeSlot *sl,BsFireBox box,int target,BsPlumePipe *pipe,c
 }
 
 bool bs_plume_expose(BsTrace *frame,BsPlumeSlot *sl,bool updateLeaves,id<MTLBuffer> vertices,id<MTLBuffer> indices,
-                   BsFireBox box,float age,float shutter,char *err,size_t cap) {
+                   BsFireBox box,float age,float shutter,float loopPeriod,float loopBlend,char *err,size_t cap) {
     bool impact=(sl->solverFlags & BsPlumeImpact)!=0;
     bool coupled=(sl->solverFlags & BsPlumeCoupled)!=0;
     bool isFm=(sl->solverFlags & BsPlumeFlowMap)!=0;
@@ -478,12 +483,16 @@ bool bs_plume_expose(BsTrace *frame,BsPlumeSlot *sl,bool updateLeaves,id<MTLBuff
     bool ventOnly=box.streams.w>0 && !box.chemistry.y && !simd_reduce_max(box.power) && !(sl->solverFlags & BsPlumeSteamOnly);
     bool freezeTick=impact || ventOnly || (sl->aetherUni.micro.y>0 && coupled);
     float hz=box.streams.x>0 ? (float)(2*TickHz) : (float)TickHz;
-    float whens[2]={ fmaxf(0.f,age), fmaxf(0.f,age+shutter) };
+    BsPlumeLoopSample ls[2]={
+        bs_plume_loop_sample(age,loopPeriod,loopBlend),
+        bs_plume_loop_sample(age+shutter,loopPeriod,loopBlend),
+    };
+    float whens[2]={ ls[0].age_a, ls[1].age_a };
     float ticks[2]={ freezeTick ? 0.f : whens[0]*hz, freezeTick ? 0.f : whens[1]*hz };
     int ends[2]={ (int)ceilf(ticks[0]), (int)ceilf(ticks[1]) };
-    bool sameEndpoint=!impact && whens[0]==whens[1];
+    bool sameEndpoint=!impact && whens[0]==whens[1] && ls[0].age_b==ls[1].age_b && ls[0].weight_b==ls[1].weight_b;
     float maxDim=simd_reduce_max(box.grid.xyz);
-    bool saveHold=!impact && isFm && ends[1]>ends[0] && ends[0]>=1 &&
+    bool saveHold=!impact && !(loopPeriod>0.f) && isFm && ends[1]>ends[0] && ends[0]>=1 &&
                   maxDim<=256.f && (!coupled || maxDim<=176.f);
 
     BsPlumePipe pipe={ .curSolved=sl->solved, .pendingHold=-1 };
@@ -491,6 +500,19 @@ bool bs_plume_expose(BsTrace *frame,BsPlumeSlot *sl,bool updateLeaves,id<MTLBuff
     id<MTLCommandBuffer> sharedCb=nil;
 
     for (int t=impact ? 1 : 0;t<2;++t) {
+        bool needLoop=!impact && ls[t].weight_b>0.f && !(t==1 && sameEndpoint);
+        if (needLoop) {
+            float whenB=ls[t].age_b, tickB=freezeTick ? 0.f : whenB*hz;
+            int endB=(int)ceilf(tickB);
+            if (!advance(sl,box,endB,&pipe,err,cap)) goto fail;
+            box.clock=simd_make_float4(whenB,1.f+tickB-endB,t,box.streams.w>0 ? bs_plume_vent_drag : 0);
+            State *bb=sl->state+(endB&1), *ab=sl->state+(1-(endB&1));
+            id<MTLCommandBuffer> cbB=sharedCb ? sharedCb : [bs_metal_queue() commandBuffer];
+            sharedCb=nil;
+            if (!capture_loop_branch(cbB,frame,sl,&box,ab,bb,t,1.f+tickB-endB,t==1 || sameEndpoint,err,cap))
+                goto fail;
+            if (!pipe_submit(&pipe,cbB,"Scene3D fire loop branch",err,cap)) goto fail;
+        }
         float when=whens[t], tick=ticks[t];
         int end=ends[t];
         if (!impact && !advance(sl,box,end,&pipe,err,cap)) goto fail;
@@ -519,17 +541,13 @@ bool bs_plume_expose(BsTrace *frame,BsPlumeSlot *sl,bool updateLeaves,id<MTLBuff
             // Downstream mip, cluster, and thermal_at readers still sample both z-halves;
             // blit the identical t=0 half instead of rerunning 2x refinement.
             if (!copy_volume_half(cb,sl->volume,err,cap)) goto fail;
-        } else if (sl->renderMode > 0) {
-            if (!bs_aether_shade(cb, &(BsAetherShadeSpec){
-                    .frame = frame, .box = &box, .au = &sl->aetherUni, .shape = sl->shape,
-                    .flowA = a->flow, .flowB = b->flow, .gasA = a->gas, .gasB = b->gas,
-                    .restA0 = a->restA, .restB0 = a->restB, .restA1 = b->restA, .restB1 = b->restB,
-                    .bodyA = a->skin, .bodyB = b->skin, .volume = sl->volume, .scatter = sl->scatter,
-                    .lights = sl->lights, .halfIdx = t, .doLight = false,
-                }, err, cap)) goto fail;
         } else {
-            if (!run(cb,sl,Refine,&box,@[a->flow,b->flow,a->gas,b->gas,sl->volume,
-                                         a->restA,a->restB,b->restA,b->restB],err,cap)) goto fail;
+            if (!refine_plume_half(cb,frame,sl,&box,a,b,t,err,cap)) goto fail;
+            if (needLoop) {
+                NSUInteger zOff=(NSUInteger)t*(sl->volume.depth/2);
+                if (!blit_volume_slice(cb,sl->volume,zOff,g_loopA,err,cap) ||
+                    !dispatch_blend_fire(cb,g_loopA,g_loopB,sl->volume,ls[t].weight_b,(uint32_t)zOff,err,cap)) goto fail;
+            }
         }
         if (updateLeaves && !bs_fire_leaves(cb,frame,vertices,&box,a->skin,b->skin,
                                             impact?a->skin:a->ash,impact?b->skin:b->ash,err,cap)) goto fail;
@@ -539,6 +557,12 @@ bool bs_plume_expose(BsTrace *frame,BsPlumeSlot *sl,bool updateLeaves,id<MTLBuff
                 if (!run(cb,sl,Cluster,&box,@[sl->volume],err,cap) ||
                     !run(cb,sl,Prefix,&box,@[],err,cap) ||
                     !run(cb,sl,Gather,&box,@[],err,cap)) goto fail;
+            }
+            id<MTLTexture> skin0=a->skin, skin1=b->skin;
+            if (!impact && ls[1].weight_b>0.f && g_loopSkinB) {
+                if (!blend_loop_coarse(cb,a->skin,b->skin,1.f+tick-end,g_loopSkinB,ls[1].weight_b,g_loopSkin,err,cap))
+                    goto fail;
+                skin0=g_loopSkin; skin1=g_loopSkin;
             }
             if (sl->renderMode > 0) {
                 BsPlumeShadow shadow = {0};
@@ -550,7 +574,7 @@ bool bs_plume_expose(BsTrace *frame,BsPlumeSlot *sl,bool updateLeaves,id<MTLBuff
                 }
                 if (!bs_aether_shade(cb, &(BsAetherShadeSpec){
                         .frame = frame, .box = &box, .au = &sl->aetherUni, .shape = sl->shape,
-                        .bodyA = a->skin, .bodyB = b->skin, .volume = sl->volume, .scatter = sl->scatter,
+                        .bodyA = skin0, .bodyB = skin1, .volume = sl->volume, .scatter = sl->scatter,
                         .lights = sl->lights, .shadow = needShadow ? &shadow : NULL, .halfIdx = t, .doLight = true,
                         .copyPrefilter = (sl->rest36[0] != nil),
                     }, err, cap)) goto fail;
@@ -558,6 +582,23 @@ bool bs_plume_expose(BsTrace *frame,BsPlumeSlot *sl,bool updateLeaves,id<MTLBuff
                     if (!run(cb,sl,Prefix,&box,@[],err,cap) || !run(cb,sl,Gather,&box,@[],err,cap)) goto fail;
                 }
             } else {
+                id<MTLTexture> gas0=a->gas, gas1=b->gas;
+                if (!impact && ls[1].weight_b>0.f && g_loopGasB) {
+                    if (!blend_loop_coarse(cb,a->gas,b->gas,1.f+tick-end,g_loopGasB,ls[1].weight_b,g_loopGas,err,cap))
+                        goto fail;
+                    gas0=g_loopGas; gas1=g_loopGas;
+                } else if (!impact && loopPeriod>0.f) {
+                    // Keep smoke_t(gas1, ...) interpolated outside the overlap too so
+                    // fractional-tick (period + blend) * Hz boundaries never jump.
+                    MTLSize csz=bs_plume_cell_count(&box);
+                    if (!image(&g_loopGas,csz,MTLPixelFormatRGBA16Float)) {
+                        bs_err_set(err,cap,"Scene3D plume loop scratch allocation failed");
+                        goto fail;
+                    }
+                    if (!dispatch_blend_fire(cb,a->gas,b->gas,g_loopGas,1.f+tick-end,0u,err,cap))
+                        goto fail;
+                    gas0=g_loopGas; gas1=g_loopGas;
+                }
                 id<MTLComputeCommandEncoder> ce=bs_metal_compute(cb,"Scene3D fire illuminate",err,cap);
                 if (!ce) goto fail;
                 [ce setComputePipelineState:kernel[Illuminate]];
@@ -566,13 +607,13 @@ bool bs_plume_expose(BsTrace *frame,BsPlumeSlot *sl,bool updateLeaves,id<MTLBuff
                 if (frame->objects) [ce setBuffer:frame->objects offset:0 atIndex:3];
                 bs_maps_bind(ce);
                 [ce setBytes:sl->lightObj length:sizeof(sl->lightObj) atIndex:7];
-                id<MTLTexture> __unsafe_unretained texs[6]={a->gas,b->gas,a->skin,b->skin,sl->scatter,sl->volume};
+                id<MTLTexture> __unsafe_unretained texs[6]={gas0,gas1,skin0,skin1,sl->scatter,sl->volume};
                 for (NSUInteger j=0;j<6;++j) [ce setTexture:texs[j] atIndex:j];
                 [ce dispatchThreads:bs_plume_cell_count(&box) threadsPerThreadgroup:MTLSizeMake(4,4,4)];
                 [ce endEncoding];
             }
         }
-        if (t==0 && !impact && ends[0]==ends[1] && !logGpu) {
+        if (t==0 && !impact && ends[0]==ends[1] && !logGpu && !(ls[1].weight_b>0.f && !sameEndpoint)) {
             sharedCb=cb;
         } else {
             if (!pipe_submit(&pipe,cb,"Scene3D fire radiance",err,cap)) goto fail;

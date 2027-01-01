@@ -40,6 +40,7 @@ bool bs_plume_acquire_rest36(BsPlumeSlot *sl, MTLSize n, bool sameEndpoint,
                              id<MTLTexture> __strong out[6], char *err, size_t cap);
 bool bs_plume_expose(BsTrace *frame, BsPlumeSlot *sl, bool updateLeaves,
                      id<MTLBuffer> vertices, id<MTLBuffer> indices,
-                     BsFireBox box, float age, float shutter, char *err, size_t cap);
+                     BsFireBox box, float age, float shutter,
+                     float loopPeriod, float loopBlend, char *err, size_t cap);
 
 #pragma GCC visibility pop

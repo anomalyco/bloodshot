@@ -4,6 +4,7 @@
 // src/mac/pathtrace_internal.h, and union Material in src/linux/trace/world.h.
 #pragma once
 
+#include <math.h>
 #include <stddef.h>
 
 enum {
@@ -138,6 +139,8 @@ enum BsDrawPlumeSlot {
     BS_PLUME_SOOT = 74,
     BS_PLUME_SEED = 75,
     BS_PLUME_DURATION_S = 76,
+    BS_PLUME_LOOP_PERIOD_S = 77,
+    BS_PLUME_LOOP_BLEND_S = 78,
     BS_PLUME_ALBEDO_R = 80,
     BS_PLUME_ALBEDO_G = 81,
     BS_PLUME_ALBEDO_B = 82,
@@ -193,6 +196,38 @@ enum {
     BS_EXHAUST_MAX = 4, BS_STEAM_BOX_MAX = 8, BS_EXCLUDE_BOX_MAX = 16,
     BS_PLUME_MAX = 16,
 };
+
+// Shared periodic Plume3D sampling schedule for a single shutter endpoint.
+// Pre-rolls to (period + blend) so the incoming branch starts at >= period
+// (already developed), then applies a C^1 raised-cosine partition of unity
+// (w_a + w_b == 1) over the final `blend` seconds of [0, period) so mean
+// emission and extinction are conserved and t = k * period + u matches t = u.
+typedef struct {
+    float age_a;
+    float age_b;
+    float weight_b;
+} BsPlumeLoopSample;
+
+static inline BsPlumeLoopSample bs_plume_loop_sample(float raw_age, float period, float blend) {
+    if (!(period > 0.f)) {
+        float a = raw_age > 0.f ? raw_age : 0.f;
+        return (BsPlumeLoopSample){ a, a, 0.f };
+    }
+    const double p = (double)period;
+    const double b = blend > 0.f ? ((double)blend < p ? (double)blend : p) : 0.0;
+    double u = fmod((double)raw_age, p);
+    if (u < 0.0) u += p;
+    if (u >= p) u = 0.0;
+    const double start = p + b;
+    const double age_a = start + u;
+    if (b > 0.0 && u > p - b) {
+        double s = (u - (p - b)) / b;
+        if (s > 1.0) s = 1.0;
+        const double w_b = 0.5 * (1.0 - cos(3.14159265358979323846 * s));
+        return (BsPlumeLoopSample){ (float)age_a, (float)(u + b), (float)w_b };
+    }
+    return (BsPlumeLoopSample){ (float)age_a, (float)age_a, 0.f };
+}
 
 enum BsPlumeDetailMode {
     BS_PLUME_DETAIL_AUTO = 0,

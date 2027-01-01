@@ -464,3 +464,11 @@ kernel void illuminate_fire(constant FireBox &s [[buffer(0)]],device const CoalL
     float invEm=s.sky.w>1.f ? 1.f/s.sky.w : 1.f;
     glow.write(half4(min(float4(light*invEm,burnt),65000.f)),i);
 }
+// Energy-preserving linear blend of two periodic Plume3D loop branches
+// (weights (1 - w, w) from bs_plume_loop_sample's raised-cosine window).
+kernel void blend_fire(constant float &w [[buffer(0)]],constant uint &zOff [[buffer(1)]],
+                       Grid a [[texture(0)]],Grid b [[texture(1)]],Output out [[texture(2)]],
+                       uint3 i [[thread_position_in_grid]]) {
+    if (i.x>=a.get_width() || i.y>=a.get_height() || i.z>=a.get_depth()) return;
+    out.write(half4(mix(float4(a.read(i)),float4(b.read(i)),w)),uint3(i.x,i.y,i.z+zOff));
+}

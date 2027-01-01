@@ -62,6 +62,7 @@ static const char *identify(Scene *s,const World *w,const Material *m) {
   if (!key) return "cannot allocate Scene3D plume key";
   memcpy(key,m,sizeof *m);
   key[BS_PLUME_SHUTTER_S]=key[BS_PLUME_AGE_S]=key[BS_PLUME_SOOT]=0;
+  key[BS_PLUME_LOOP_PERIOD_S]=key[BS_PLUME_LOOP_BLEND_S]=0;
   key[BS_PLUME_RAD_R]=peak(m->emit.xyz)>0 ? 1.f : 0.f;
   key[BS_PLUME_RAD_G]=key[BS_PLUME_RAD_B]=0;
   key[BS_PLUME_ALBEDO_R]=key[BS_PLUME_ALBEDO_G]=key[BS_PLUME_ALBEDO_B]=key[BS_PLUME_ANISOTROPY]=0;
@@ -113,6 +114,7 @@ static const char *identify(Scene *s,const World *w,const Material *m) {
 const char *pt_ignite(Scene *s,World *w) {
   const Material *m=w->pilot;
   if (!m) return NULL;
+  V4 *heat_b=NULL,*gas_b=NULL,*skin_b=NULL;
   const char *err=identify(s,w,m);
   if (err) goto fail;
   Fire *f=w->fire=s->fire;
@@ -123,23 +125,71 @@ const char *pt_ignite(Scene *s,World *w) {
   f->breakup=m->detail.y;
   bool vent_only=f->slope && !f->soot && !peak(f->radiance);
   unsigned start=f->step;
+  size_t n=volume(f->box.n);
   for (int j=0;j<2;j++) {
-    float age=hi(0,m->cone.y+j*m->optic.y),tick=vent_only ? 0 : age*f->hz;
+    BsPlumeLoopSample ls=bs_plume_loop_sample(m->cone.y+j*m->optic.y,m->lamp.y,m->lamp.z);
+    bool same=j && !m->optic.y;
+    if (!same && ls.weight_b>0.f) {
+      if (!heat_b && !(heat_b=malloc(8ull*n*sizeof(V4)))) { err="cannot allocate Scene3D plume loop scratch"; goto fail; }
+      float tick_b=vent_only ? 0 : ls.age_b*f->hz;
+      unsigned end_b=ceilf(tick_b);
+      if ((err=fire_advance(f,end_b))) goto fail;
+      Instant at_b={f->state+((end_b+1)&1),f->state+(end_b&1),ls.age_b,1+tick_b-end_b,end_b};
+      fire_refine(f,at_b,j);
+      memcpy(heat_b,f->heat[j],8ull*n*sizeof(V4));
+      if (j || !m->optic.y) {
+        if (!gas_b && !(gas_b=malloc(n*sizeof(V4)))) { err="cannot allocate Scene3D plume loop scratch"; goto fail; }
+        if (f->fuel && !skin_b && !(skin_b=malloc(n*sizeof(V4)))) { err="cannot allocate Scene3D plume loop scratch"; goto fail; }
+        for (size_t i=0;i<n;i++) gas_b[i]=lerp4(at_b.previous->gas[i],at_b.now->gas[i],at_b.blend);
+        if (f->fuel) for (size_t i=0;i<n;i++) skin_b[i]=lerp4(at_b.previous->skin[i],at_b.now->skin[i],at_b.blend);
+      }
+    }
+    float age=ls.age_a,tick=vent_only ? 0 : age*f->hz;
     unsigned end=ceilf(tick);
     if ((err=fire_advance(f,end))) goto fail;
     Instant at={f->state+((end+1)&1),f->state+(end&1),age,1+tick-end,end};
-    if (j && !m->optic.y) memcpy(f->heat[1],f->heat[0],8ull*volume(f->box.n)*sizeof(V4));
-    else fire_refine(f,at,j);
+    if (same) {
+      memcpy(f->heat[1],f->heat[0],8ull*n*sizeof(V4));
+    } else {
+      fire_refine(f,at,j);
+      if (ls.weight_b>0.f)
+        for (size_t i=0;i<8ull*n;i++) f->heat[j][i]=lerp4(f->heat[j][i],heat_b[i],ls.weight_b);
+    }
     if (f->ash && (err=fire_blades(f,w,at,j))) goto fail;
-    if (j && (err=fire_lights(f,at,w))) goto fail;
+    if (j) {
+      if (ls.weight_b>0.f && gas_b) {
+        for (size_t i=0;i<n;i++) {
+          V4 ga=lerp4(at.previous->gas[i],at.now->gas[i],at.blend);
+          gas_b[i]=lerp4(ga,gas_b[i],ls.weight_b);
+        }
+        if (f->fuel && skin_b) for (size_t i=0;i<n;i++) {
+          V4 sa=lerp4(at.previous->skin[i],at.now->skin[i],at.blend);
+          skin_b[i]=lerp4(sa,skin_b[i],ls.weight_b);
+        }
+        State mix_st={.gas=gas_b,.skin=skin_b};
+        Instant mix_at={&mix_st,&mix_st,at.time,0.f,at.step};
+        if ((err=fire_lights(f,mix_at,w))) goto fail;
+      } else if (m->lamp.y>0.f) {
+        // Keep shadow_up/shadow_len sampling interpolated gas outside the
+        // overlap too so fractional-tick (period + blend) * Hz never jumps.
+        if (!gas_b && !(gas_b=malloc(n*sizeof(V4)))) { err="cannot allocate Scene3D plume loop scratch"; goto fail; }
+        for (size_t i=0;i<n;i++) gas_b[i]=lerp4(at.previous->gas[i],at.now->gas[i],at.blend);
+        State mix_prev={.gas=gas_b,.skin=at.previous->skin};
+        State mix_now={.gas=gas_b,.skin=at.now->skin};
+        Instant mix_at={&mix_prev,&mix_now,at.time,at.blend,at.step};
+        if ((err=fire_lights(f,mix_at,w))) goto fail;
+      } else if ((err=fire_lights(f,at,w))) goto fail;
+    }
   }
+  free(heat_b); free(gas_b); free(skin_b);
   if (getenv("BLOODSHOT_GPU_INFO")) {
-    Size3 n=f->box.n;
+    Size3 d=f->box.n;
     fprintf(stderr,"trace: CPU plume %ux%ux%u @%u Hz tick %u -> %u, %u anchors, %u clusters, %.7g power\n",
-            n.x,n.y,n.z,f->hz,start,f->step,f->limit,f->lamps,f->lights[f->lamps-1].cdf);
+            d.x,d.y,d.z,f->hz,start,f->step,f->limit,f->lamps,f->lights[f->lamps-1].cdf);
   }
   return NULL;
 fail:
+  free(heat_b); free(gas_b); free(skin_b);
   w->fire=NULL;
   pt_quench(s);
   return err;
