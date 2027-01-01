@@ -34,6 +34,7 @@
 #include <ws2tcpip.h>
 #include <afunix.h>
 #include <windows.h>
+#include "plate_win_path.h"
 #else
 #include <fcntl.h>
 #include <sys/un.h>
@@ -283,13 +284,11 @@ static inline bool bs_pw_recv_exact(int fd, uint8_t *buf, size_t len, uint64_t d
     return true;
 }
 
-// Send one encoded BKU1 request on a fresh AF_UNIX stream, skip 0x81 heartbeats, and return
-// the terminal reply body (caller frees *body_out) when its opcode equals expect_op.
-static inline bool bs_pw_roundtrip(const char *socket_path, const BsPwBuf *req, uint32_t id,
-                                     uint8_t expect_op, uint64_t timeout_ms, uint8_t **body_out,
-                                     size_t *len_out, char *err, size_t cap) {
-    *body_out = NULL;
-    *len_out = 0;
+typedef int BsPwSock;
+static inline void bs_pw_sock_close(BsPwSock s) { close(s); }
+
+static inline bool bs_pw_connect(const char *socket_path, uint64_t timeout_ms, BsPwSock *out,
+                                 uint64_t *deadline_out, char *err, size_t cap) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof addr);
     if (!socket_path || socket_path[0] != '/' || strlen(socket_path) >= sizeof addr.sun_path)
@@ -318,63 +317,13 @@ static inline bool bs_pw_roundtrip(const char *socket_path, const BsPwBuf *req, 
             int code = so_err ? so_err : errno;
             close(fd);
             return bs_pw_fail(err, cap, ready == 0 ? "BKU1 connect timed out"
-                                                     : "cannot connect to BKU1 socket: %s",
-                                strerror(code));
+                                                   : "cannot connect to BKU1 socket: %s",
+                              strerror(code));
         }
     }
-    if (!bs_pw_send_all(fd, req->data, req->len, deadline, err, cap)) {
-        close(fd);
-        return false;
-    }
-    for (;;) {
-        uint8_t raw[BS_PW_ENVELOPE_BYTES];
-        BsPwEnvelope env = {0};
-        if (!bs_pw_recv_exact(fd, raw, sizeof raw, deadline, err, cap) ||
-            !bs_pw_decode_envelope(raw, &env, err, cap)) {
-            close(fd);
-            return false;
-        }
-        if (env.flags != 0 || env.id != id) {
-            close(fd);
-            return bs_pw_fail(err, cap, "BKU1 reply has unexpected flags %u or id %u (expected %u)",
-                                env.flags, env.id, id);
-        }
-        if (env.op == BS_PW_REP_HEARTBEAT) {
-            if (env.body_bytes != 0) {
-                close(fd);
-                return bs_pw_fail(err, cap, "BKU1 heartbeat must have an empty body");
-            }
-            continue;
-        }
-        uint8_t *body = env.body_bytes ? malloc(env.body_bytes) : NULL;
-        if (env.body_bytes && !body) {
-            close(fd);
-            return bs_pw_fail(err, cap, "out of memory reading BKU1 reply");
-        }
-        if (env.body_bytes && !bs_pw_recv_exact(fd, body, env.body_bytes, deadline, err, cap)) {
-            free(body);
-            close(fd);
-            return false;
-        }
-        close(fd);
-        if (env.op == BS_PW_REP_ERROR) {
-            BsPwErrorRep rep = {0};
-            if (bs_pw_decode_error(body, env.body_bytes, &rep, err, cap)) {
-                bs_pw_fail(err, cap, "%s: %s", rep.code, rep.message);
-                bs_pw_error_free(&rep);
-            }
-            free(body);
-            return false;
-        }
-        if (env.op != expect_op) {
-            free(body);
-            return bs_pw_fail(err, cap, "unexpected BKU1 reply opcode 0x%02x (expected 0x%02x)",
-                                env.op, expect_op);
-        }
-        *body_out = body;
-        *len_out = env.body_bytes;
-        return true;
-    }
+    *out = fd;
+    *deadline_out = deadline;
+    return true;
 }
 #else
 static inline BOOL CALLBACK bs_pw_wsa_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
@@ -395,70 +344,11 @@ static inline uint64_t bs_pw_deadline(uint64_t timeout_ms) {
     return now > UINT64_MAX - timeout_ms ? UINT64_MAX : now + timeout_ms;
 }
 
-static inline bool bs_pw_is_sep(char c) { return c == '/' || c == '\\'; }
-static inline bool bs_pw_is_alpha(char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
-
 // Strips only \\?\<A-Za-z>:\ (to <A-Za-z>:\) and \\?\UNC\ (to \\), rejects all other
 // \\?\, \\.\, and \??\ prefixes, normalizes '/' to '\', and validates the AF_UNIX sun_path.
 static inline bool bs_pw_sock_path_norm(const char *p, char *out, size_t cap) {
-    if (!p || !out || !cap) return false;
-    size_t len = strlen(p);
-    if (!len) return false;
-    if (len >= 3 && bs_pw_is_sep(p[0]) && p[1] == '?' && p[2] == '?' &&
-        (len == 3 || bs_pw_is_sep(p[3])))
-        return false;
-    const char *src = p;
-    size_t src_len = len, prefix = 0;
-    if (len >= 3 && bs_pw_is_sep(p[0]) && bs_pw_is_sep(p[1]) &&
-        (p[2] == '.' || p[2] == '?') && (len == 3 || bs_pw_is_sep(p[3]))) {
-        if (p[2] == '.') return false;
-        if (len >= 7 && bs_pw_is_alpha(p[4]) && p[5] == ':' && bs_pw_is_sep(p[6])) {
-            src = p + 4;
-            src_len = len - 4;
-        } else if (len >= 8 && (p[4] == 'U' || p[4] == 'u') && (p[5] == 'N' || p[5] == 'n') &&
-                   (p[6] == 'C' || p[6] == 'c') && bs_pw_is_sep(p[7])) {
-            src = p + 8;
-            src_len = len - 8;
-            prefix = 2;
-        } else {
-            return false;
-        }
-    }
-    if (src_len > cap - 1 || prefix > cap - 1 - src_len) return false;
-    size_t slen = prefix + src_len;
-    if (!slen || slen >= cap) return false;
-    if (prefix == 2) { out[0] = '\\'; out[1] = '\\'; }
-    for (size_t i = 0; i < src_len; i++)
-        out[prefix + i] = src[i] == '/' ? '\\' : src[i];
-    out[slen] = '\0';
-    if (slen >= 3 && out[0] == '\\' && out[1] == '\\' && (out[2] == '.' || out[2] == '?') &&
-        (slen == 3 || out[3] == '\\'))
-        return false;
-    if (slen >= 3 && out[0] == '\\' && out[1] == '?' && out[2] == '?' &&
-        (slen == 3 || out[3] == '\\'))
-        return false;
-    bool drive = slen >= 3 && bs_pw_is_alpha(out[0]) && out[1] == ':' && out[2] == '\\';
-    bool unc = slen >= 2 && out[0] == '\\' && out[1] == '\\';
-    if (!drive && out[0] != '\\') return false;
-    if (unc && (slen < 3 || out[2] == '\\')) return false;
-    size_t colon = drive ? 1u : SIZE_MAX;
-    for (size_t i = 0; i < slen; i++) {
-        unsigned char c = (unsigned char)out[i];
-        if (c < 0x20 || c == 0x7f || (c == ':' && i != colon)) return false;
-    }
-    size_t comps = 0;
-    for (size_t i = drive ? 3u : (unc ? 2u : 1u); i < slen; ) {
-        while (i < slen && out[i] == '\\') i++;
-        size_t st = i;
-        while (i < slen && out[i] != '\\') i++;
-        size_t clen = i - st;
-        if (!clen) break;
-        if (clen == 2 && out[st] == '.' && out[st + 1] == '.') return false;
-        if (unc && comps < 2 && clen == 1 && out[st] == '.') return false;
-        comps++;
-    }
-    if (comps < (unc ? 3u : 1u)) return false;
-    return bs_pw_utf8_ok((const uint8_t *)out, slen);
+    if (!p || !bs_plate_win_path_norm_n(p, strlen(p), out, cap)) return false;
+    return bs_pw_utf8_ok((const uint8_t *)out, strlen(out));
 }
 
 // 1 when ready (or exceptfds fired on failed connect), 0 on timeout, -1 on Winsock error.
@@ -544,17 +434,14 @@ static inline bool bs_pw_recv_exact(SOCKET s, uint8_t *buf, size_t len, uint64_t
     return true;
 }
 
-// Send one encoded BKU1 request on a fresh AF_UNIX stream, skip 0x81 heartbeats, and return
-// the terminal reply body (caller frees *body_out) when its opcode equals expect_op.
-static inline bool bs_pw_roundtrip(const char *socket_path, const BsPwBuf *req, uint32_t id,
-                                   uint8_t expect_op, uint64_t timeout_ms, uint8_t **body_out,
-                                   size_t *len_out, char *err, size_t cap) {
-    *body_out = NULL;
-    *len_out = 0;
+typedef SOCKET BsPwSock;
+static inline void bs_pw_sock_close(BsPwSock s) { closesocket(s); }
+
+static inline bool bs_pw_connect(const char *socket_path, uint64_t timeout_ms, BsPwSock *out,
+                                 uint64_t *deadline_out, char *err, size_t cap) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof addr);
-    if (!req || (req->len && !req->data) ||
-        !bs_pw_sock_path_norm(socket_path, addr.sun_path, sizeof addr.sun_path))
+    if (!bs_pw_sock_path_norm(socket_path, addr.sun_path, sizeof addr.sun_path))
         return bs_pw_fail(err, cap, "invalid BKU1 socket path");
     if (!bs_pw_wsa_ready())
         return bs_pw_fail(err, cap, "cannot initialize Winsock for BKU1 socket");
@@ -595,8 +482,29 @@ static inline bool bs_pw_roundtrip(const char *socket_path, const BsPwBuf *req, 
                               why);
         }
     }
+    *out = s;
+    *deadline_out = deadline;
+    return true;
+}
+#endif
+
+// Send one encoded BKU1 request on a fresh AF_UNIX stream, skip 0x81 heartbeats, and return
+// the terminal reply body (caller frees *body_out) when its opcode equals expect_op.
+static inline bool bs_pw_roundtrip(const char *socket_path, const BsPwBuf *req, uint32_t id,
+                                   uint8_t expect_op, uint64_t timeout_ms, uint8_t **body_out,
+                                   size_t *len_out, char *err, size_t cap) {
+    if (body_out) *body_out = NULL;
+    if (len_out) *len_out = 0;
+    if (!body_out || !len_out)
+        return bs_pw_fail(err, cap, "missing BKU1 reply output");
+    if (!req || (req->len && !req->data))
+        return bs_pw_fail(err, cap, "invalid BKU1 request");
+    BsPwSock s;
+    uint64_t deadline = 0;
+    if (!bs_pw_connect(socket_path, timeout_ms, &s, &deadline, err, cap))
+        return false;
     if (!bs_pw_send_all(s, req->data, req->len, deadline, err, cap)) {
-        closesocket(s);
+        bs_pw_sock_close(s);
         return false;
     }
     for (;;) {
@@ -604,32 +512,32 @@ static inline bool bs_pw_roundtrip(const char *socket_path, const BsPwBuf *req, 
         BsPwEnvelope env = {0};
         if (!bs_pw_recv_exact(s, raw, sizeof raw, deadline, err, cap) ||
             !bs_pw_decode_envelope(raw, &env, err, cap)) {
-            closesocket(s);
+            bs_pw_sock_close(s);
             return false;
         }
         if (env.flags != 0 || env.id != id) {
-            closesocket(s);
+            bs_pw_sock_close(s);
             return bs_pw_fail(err, cap, "BKU1 reply has unexpected flags %u or id %u (expected %u)",
                               env.flags, env.id, id);
         }
         if (env.op == BS_PW_REP_HEARTBEAT) {
             if (env.body_bytes != 0) {
-                closesocket(s);
+                bs_pw_sock_close(s);
                 return bs_pw_fail(err, cap, "BKU1 heartbeat must have an empty body");
             }
             continue;
         }
         uint8_t *body = env.body_bytes ? malloc(env.body_bytes) : NULL;
         if (env.body_bytes && !body) {
-            closesocket(s);
+            bs_pw_sock_close(s);
             return bs_pw_fail(err, cap, "out of memory reading BKU1 reply");
         }
         if (env.body_bytes && !bs_pw_recv_exact(s, body, env.body_bytes, deadline, err, cap)) {
             free(body);
-            closesocket(s);
+            bs_pw_sock_close(s);
             return false;
         }
-        closesocket(s);
+        bs_pw_sock_close(s);
         if (env.op == BS_PW_REP_ERROR) {
             BsPwErrorRep rep = {0};
             if (bs_pw_decode_error(body, env.body_bytes, &rep, err, cap)) {
@@ -649,6 +557,5 @@ static inline bool bs_pw_roundtrip(const char *socket_path, const BsPwBuf *req, 
         return true;
     }
 }
-#endif
 
 #endif
