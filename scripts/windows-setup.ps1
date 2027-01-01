@@ -1019,10 +1019,11 @@ if ($NoPkg) {
             $prefix = "blood-$BloodSha"
             $extractMembers = @()
             foreach ($d in $PkgTopDirs) { $extractMembers += "$prefix/pkg/$d" }
-            if ($Force -or -not (Test-Path -LiteralPath (Join-Path $srcX "$prefix\pkg\abi\package.blood"))) {
+            # The workspace can add members without changing the Blood pin.
+            $pkgSrc = Join-Path $srcX "$prefix\pkg"
+            if ($Force -or -not (Test-ValidPkgDir $pkgSrc)) {
                 Expand-WithTar $srcTar $srcX $extractMembers
             }
-            $pkgSrc = Join-Path $srcX "$prefix\pkg"
         }
 
         $pkgStage = Join-Path $Win ".pkg-stage.$PID"
