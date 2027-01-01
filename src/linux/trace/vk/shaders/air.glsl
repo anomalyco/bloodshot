@@ -1,6 +1,6 @@
 // Value noise and participating Air3D transmittance (mirrors transport.h:pt_noise
 // and air.c:pt_chord/pt_density/pt_comb/rim_integral/pt_air). Single-scattering
-// shafts are composited afterward by pt_shafts() in integrate_render.h.
+// shafts reuse these functions after tracing in shafts.comp.
 float ptNoise(vec3 p) {
     vec3 a=floor(p),u=p-a;
     u=u*u*(3.-2.*u);

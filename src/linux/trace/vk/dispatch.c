@@ -1,5 +1,6 @@
 #include "internal.h"
 #include "denoise.h"
+#include "shafts.h"
 #include "../fuzz.h"
 #include "../../../gpu/light_tree.h"
 #include <stdio.h>
@@ -315,6 +316,19 @@ static const char *expose(Vulkan *v,VkDenoise *dn,Exposure *e,uint64_t owner,uns
   BS_CHECK(bs_vk_atlas(v,e->world,owner));
   BS_CHECK(frame(v,e,n,read_bytes,bits));
   if (gpu_denoise) vk_denoise_bind(v,dn);
+  unsigned lamps=shaft_lamps(e->world);
+  bool in_place=gpu_denoise && !media;
+  bool gpu_shafts=lamps!=0;
+  if (gpu_shafts) {
+    const Buffer *target=in_place ? &dn->diff[denoise_passes&1u] : NULL;
+    const char *error=shaft_prepare(v,e,bits,target);
+    if (error) {
+      bs_vk_free(v,&v->shaftRead);
+      gpu_shafts=false;
+      if (getenv("BLOODSHOT_GPU_INFO"))
+        fprintf(stderr,"trace: vulkan shafts falling back to CPU (%s)\n",error);
+    }
+  }
   BS_CHECK(bs_vk_submit(v));
 
   // Bound the work per queue submission, not just per dispatch. Fences
@@ -350,6 +364,12 @@ static const char *expose(Vulkan *v,VkDenoise *dn,Exposure *e,uint64_t owner,uns
           v->fn.CmdCopyBuffer(v->cmd,v->pixels.handle,v->read.handle,1,&copy);
           bs_vk_barrier(v,BS_TRANSFER,VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_READ_BIT);
         }
+        if (gpu_shafts) {
+          BS_CHECK(bs_vk_submit(v));
+          submitted++;
+          BS_CHECK(shaft_dispatch(v,e,lamps,in_place,&submitted));
+        }
+        if (gpu_denoise) vk_denoise_copy(v,dn,denoise_passes,need_host_raw,plane_bytes);
       }
       BS_CHECK(bs_vk_submit(v));
       submitted++;
@@ -403,10 +423,18 @@ static const char *expose(Vulkan *v,VkDenoise *dn,Exposure *e,uint64_t owner,uns
     readback_bytes=plane_bytes+VkDenoiseStatusBytes;
   }
   if (split && e->glossy && !e->denoised) e->has_glossy=true;
+  if (gpu_shafts) {
+    if (in_place) e->shafts_done=true;
+    else {
+      e->shafts_out=v->shaftRead.host;
+      readback_bytes+=plane_bytes;
+    }
+  }
   if (getenv("BLOODSHOT_GPU_INFO")) {
     const char *dn_mode=gpu_denoise ? "gpu" : (split ? "cpu" : "off");
-    fprintf(stderr,"trace: vulkan %ux%u, %u spp, %u dispatches, %u BLAS built, variant=%u, denoise=%s, readback=%zu B\n",
-            e->width,e->height,samples,submitted,built,bits,dn_mode,readback_bytes);
+    fprintf(stderr,"trace: vulkan %ux%u, %u spp, %u dispatches, %u BLAS built, variant=%u, denoise=%s, readback=%zu B, shafts=%s\n",
+            e->width,e->height,samples,submitted,built,bits,dn_mode,readback_bytes,
+            gpu_shafts ? "gpu" : (lamps ? "cpu" : "off"));
   }
   return NULL;
 }
@@ -485,6 +513,8 @@ const char *pt_vulkan(Scene *s,Exposure *e,bool force) {
     bs_vk_close(v);
     e->denoised=false;
     e->denoised_out=NULL;
+    e->shafts_done=false;
+    e->shafts_out=NULL;
   }
   return error;
 }

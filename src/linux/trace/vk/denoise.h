@@ -211,7 +211,6 @@ static void vk_denoise_record(Vulkan *v, VkDenoise *dn, const Exposure *e,
     v->fn.CmdDispatch(v->cmd, gx, gy, 1u);
   }
 
-  size_t plane = (size_t)e->width * e->height * sizeof(V4);
   bs_vk_barrier(v, BS_COMPUTE, VK_ACCESS_SHADER_WRITE_BIT,
                 BS_TRANSFER | VK_PIPELINE_STAGE_HOST_BIT,
                 VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT);
@@ -219,6 +218,9 @@ static void vk_denoise_record(Vulkan *v, VkDenoise *dn, const Exposure *e,
     VkBufferCopy raw = { 0, 0, raw_bytes };
     v->fn.CmdCopyBuffer(v->cmd, v->pixels.handle, v->read.handle, 1, &raw);
   }
+}
+
+static void vk_denoise_copy(Vulkan *v, VkDenoise *dn, unsigned passes, bool need_host_raw, size_t plane) {
   VkBuffer dst = need_host_raw ? dn->out_read.handle : v->read.handle;
   VkBufferCopy out = { 0, 0, plane };
   v->fn.CmdCopyBuffer(v->cmd, dn->diff[passes & 1u].handle, dst, 1, &out);

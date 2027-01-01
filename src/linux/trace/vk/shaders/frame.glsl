@@ -67,8 +67,13 @@ layout(std430,binding=2) readonly buffer Indices { uint indices[]; };
 layout(std430,binding=3) readonly buffer Vertices { Vertex vertices[]; };
 layout(std430,binding=4) readonly buffer Metadata { vec4 metadata[]; };
 layout(std430,binding=5) readonly buffer Tables { uint net[65536]; vec2 energy[39200]; float fuzz[3072]; } tables;
+#ifdef SHAFTS
+layout(std430,binding=6) buffer FogPixels { vec4 fogPixels[]; };
+layout(std430,binding=7) buffer ShaftPlate { vec4 aux[]; };
+#else
 layout(std430,binding=6) buffer OutputPixels { Pixel pixels[]; };
 layout(std430,binding=7) readonly buffer Backdrop { vec4 aux[]; };
+#endif
 layout(binding=8) uniform accelerationStructureEXT scene;
 layout(binding=9) uniform sampler2D atlas;
 layout(push_constant) uniform Tile { uint origin,rows,first,end; } tile;

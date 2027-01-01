@@ -107,6 +107,9 @@ typedef struct {
   VkPipelineCache cache;
   VkShaderModule shader;
   Pipeline pipelines[Variants];
+  Pipeline shafts;
+  VkDescriptorSet shaftSet;
+  Buffer shaftRead;
   uint64_t tick;
   Geometry geo;
   Atlas atlas;
@@ -148,6 +151,7 @@ void bs_vk_free_atlas(Vulkan *v);
 const char *bs_vk_pipeline(Vulkan *v,unsigned bits,VkPipeline *p);
 void bs_vk_free_pipeline(Vulkan *v);
 void bs_vk_bind(Vulkan *v);
+const char *bs_vk_shafts(Vulkan *v,unsigned bits,const Buffer *plate);
 const char *bs_vk_cache(Vulkan *v,uint64_t hash);
 void bs_vk_save(Vulkan *v,uint64_t hash);
 #pragma GCC visibility pop
