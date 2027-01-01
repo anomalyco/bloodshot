@@ -338,6 +338,33 @@ In both cases `BLOODSHOT_TRACE=auto` (the default) falls back to CPU.
 Forcing `BLOODSHOT_TRACE=wgpu` reports an error. Set `BLOODSHOT_GPU_INFO=1`
 to check which backend ran.
 
+### Inspect one Linux wgpu pixel across sample batches
+
+With denoising off and `BLOODSHOT_GPU_INFO=1`, set `BLOODSHOT_WGPU_BATCH_PIXEL=X,Y`
+to a zero-based frame coordinate. Unset, malformed and out-of-frame coordinates
+produce no batch pixel logs or extra transfers. For #1326, run on the affected
+adapter with default driver settings:
+
+```sh
+BLOODSHOT_GPU_INFO=1 BLOODSHOT_WGPU_BATCH_PIXEL=9,3 BLOOD_TEST_TIMEOUT_MS=120000 \
+  ./scripts/bloodshot test --engine native --show-output \
+  bloodshot.sph_sss_wgpu_fractional_metallic_matches_cpu
+```
+
+Report the `trace: wgpu batch pixel` lines, adapter, variant, batch summary
+and any non-finite diagnostics. `batch=[first,end)` gives zero-based dispatch
+bounds. `budget` is the dispatch sample ceiling; `samples` is the pixel's
+assigned count, which can exceed the work completed so far. `sum` shows
+cumulative RGB and the fourth accumulator, with unpacked second-hit and guide
+counts. `normalized` uses the final shader output (exposed RGB and, for this
+fixture, variance). A zero final `w` does not establish finite RGB.
+
+The probe reuses the final readback. Each earlier batch in the selected strip
+adds one synchronous 96-byte read after the dispatch drains, outside the
+pacer's measured interval. This can still change timing, adaptive batch
+boundaries and reproducibility. The shader variant and sample budget stay
+unchanged. A single-batch run shows only the normalized result.
+
 ## Standalone CLI (macOS arm64 and Linux x86_64)
 
 The signed, notarized macOS build and the ed25519-signed Linux build ship from
