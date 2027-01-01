@@ -469,6 +469,36 @@ check_linux_stamps_routes_c() (
   echo "linux stamps/routes C23: 2 harnesses passed"
 )
 
+# Compile and run the standalone C23 unit harness for src/linux/trace/fire/* without requiring
+# the Blood compiler (Linux-only because fire/clock.c uses pthread_barrier_t; `bloodshot test
+# --only tools/` also runs it via tools/linux_fire_tests.blood).
+check_linux_fire_c() (
+  if [[ $WINDOWS == 1 || $OSTYPE != linux* ]]; then
+    echo "skipped Linux fire C23 tests (Linux pthread_barrier_t harness)"
+    exit 0
+  fi
+  if ! command -v clang >/dev/null 2>&1; then
+    echo "skipped Linux fire C23 tests (clang not on PATH)"
+    exit 0
+  fi
+  mkdir -p "$ROOT/target"
+  work="$(mktemp -d "$ROOT/target/test-linux-fire-$$.XXXXXX")"
+  trap 'rm -rf "$work"' EXIT
+  clang -std=c23 -O2 -Wall -Wextra -Werror -I"$ROOT" \
+    "$ROOT/tools/linux_fire_harness.c" \
+    "$ROOT/src/linux/trace/fire/bed.c" \
+    "$ROOT/src/linux/trace/fire/clock.c" \
+    "$ROOT/src/linux/trace/fire/flow.c" \
+    "$ROOT/src/linux/trace/fire/leaf.c" \
+    "$ROOT/src/linux/trace/fire/lighting.c" \
+    "$ROOT/src/linux/trace/fire/pressure.c" \
+    "$ROOT/src/linux/trace/fire/rays.c" \
+    "$ROOT/src/linux/trace/fire/trail.c" \
+    "$ROOT/src/linux/rows.c" \
+    -lm -lpthread -o "$work/fire_harness"
+  "$work/fire_harness"
+)
+
 # Vendored pkg/ui headers stay byte-identical to the pinned pkg/ui snapshot when present.
 check_vendor_ui() {
   if [[ ! -d "$ROOT/pkg/ui" ]]; then

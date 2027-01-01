@@ -51,6 +51,7 @@ float pt_cone(const Lobes *l,V view,V d) {
 V pt_thermal(const World *w,const Surface *s,const Lobes *l,V view,Net n,unsigned depth,float time,bool last,V *diff_out) {
   if (diff_out) *diff_out=rgb(0);
   const Fire *f=w->fire;
+  if (!f || !f->lamps) return rgb(0);
   unsigned lo=0,right=f->lamps-1,dim=BounceDims+1+depth*BounceDims;
   float total=f->lights[right].cdf;
   if (!(total>0)) return rgb(0);

@@ -30,6 +30,7 @@ void pt_vent_bounds(float *c,unsigned words) {
 }
 static float vent(const Fire *f,V p,V uv,float elapsed) {
   float speed=sqrtf(dot2(f->velocity.xz,f->velocity.xz)),rise=f->velocity.y;
+  if (!(speed>0) || !(rise>0) || !(f->trail.y>0) || !(f->trail.z>0)) return 0;
   V2 axis=f->velocity.xz/speed;
   V2 q={dot2(p.xz,axis),p.y},kick={speed,-(rise+speed*f->slope)};
   float lateral=dot2(p.xz,perpendicular(axis)),life=(f->height-drag*kick.y)/rise;
@@ -85,7 +86,9 @@ float fire_trail(const Fire *f,V cell,float time) {
   if (trail.w<=0 || elapsed<=0) return 0;
   V p=f->box.o+cell*f->box.pitch-f->base;
   if (f->slope>0) return vent(f,p,cell/vec3(f->box.n),elapsed);
-  float h=f->height,z=p.y/h;
+  float h=f->height;
+  if (!(h>0) || !(f->velocity.y>0) || !(trail.y>0) || !(trail.z>0)) return 0;
+  float z=p.y/h;
   if (z<=0 || z>=1) return 0;
   float travel=z*(1+.33f*z)*h/f->velocity.y,born=(elapsed-travel)/trail.y;
   if (born<=0 || born>=1) return 0;

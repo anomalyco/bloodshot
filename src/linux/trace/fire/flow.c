@@ -158,7 +158,9 @@ float fire_reach(const Fire *f,V ray) {
 static float blast(const Fire *f,V delta,V *v,float age) {
   if (!f->burst || age>=.121f) return 0;
   float kick=f->breakup;
-  float radius=f->radius+(.53f+.49f*kick)*f->burst*age,r=norm(delta)/radius;
+  float radius=f->radius+(.53f+.49f*kick)*f->burst*age;
+  if (!(radius>0)) return 0;
+  float r=norm(delta)/radius;
   if (r>=1.73f) return 0;
   V dir=delta/sqrtf(hi(1.e-6f,dot(delta,delta)));
   float angle=noise(dir*2.43f+(float)(f->seed%43));
@@ -202,7 +204,7 @@ void fire_react(const Slab *s) {
   Size3 n=f->box.n;
   float dt=f->dt;
   V step=dt/f->box.pitch;
-  float age=s->tick*dt,life=bound(f->height/f->velocity.y,.072f,5);
+  float age=s->tick*dt,life=f->velocity.y>0 ? bound(f->height/f->velocity.y,.072f,5) : 5;
   float on=f->duration>0 ? 1-smooth(.68f,1,age/f->duration) : 1;
   float limit=hi(4.9f,1.12f*f->burst);
   bool cold=peak(f->radiance)==0;
@@ -230,7 +232,7 @@ void fire_react(const Slab *s) {
     V v=u.xyz,delta=p-f->base;
     float temp=u.w,oxygen=1-sat(gas.w),smoke=gas.y,vapor=gas.x;
     float dry=rand1(f->seed+x+631*y+136117*z);
-    float pilot=on*(1-smooth(.12f,1,norm(delta)/f->radius));
+    float pilot=f->radius>0 ? on*(1-smooth(.12f,1,norm(delta)/f->radius)) : 0;
     float front=f->jets ? jet_sweep(f,&taps,delta,&v,f->rhs+i) : blast(f,delta,&v,age);
     pilot*=(f->jets ? .46f : 1)*(1-.731f*f->breakup);
     float feed=hi(pilot,!cold && f->fuel ? kindle(s,i,p,temp,oxygen,dry,age,pre_decay) : 0)+front;
@@ -246,7 +248,7 @@ void fire_react(const Slab *s) {
       vapor=(vapor-mass)*v_decay;
       float rich=sat(.91f*vapor+.74f*(1-oxygen));
       temp=lo(1.46f,temp+1.22f*mass)*expf(-dt*(1.21f+.68f*temp)/life);
-      hot=hi(gas.z*expf(-dt*(2.41f+2.45f*oxygen)/life),sat(mass/(dt*4.16f)));
+      hot=hi(gas.z*expf(-dt*(2.41f+2.45f*oxygen)/life),dt>0 ? sat(mass/(dt*4.16f)) : 0);
       oxygen=sat(oxygen-.941f*mass+dt*(1-oxygen)*.482f);
       smoke=(smoke+mass*(.184f+.613f*rich))*expf(-dt*.781f*temp*oxygen);
       v.y+=dt*(8.82f*lo(1.139f,temp)-.14f*smoke);

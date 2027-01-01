@@ -165,13 +165,16 @@ static void illuminate(void *ptr,unsigned z) {
 const char *fire_lights(Fire *f,Instant at,const World *w) {
   Size3 dims=f->box.n,n={dims.x/4,dims.y/4,dims.z/4},tiles={(n.x+5)/6,(n.y+5)/6,(n.z+5)/6};
   Light s={.f=f,.at=at,.w=w,.n=n,.tiles=tiles};
-  s.coarse=malloc(volume(tiles)*sizeof(Coal));
-  if (!s.coarse) return "cannot allocate Scene3D thermal sources";
+  size_t tile_count=volume(tiles);
+  if (tile_count) {
+    s.coarse=malloc(tile_count*sizeof(Coal));
+    if (!s.coarse) return "cannot allocate Scene3D thermal sources";
+  }
   s.soot_step=f->soot/7;
   bs_rows(n.z,cluster,&s);
   coarsen(&s);
-  for (unsigned i=0;i<volume(tiles);i++)
-    if (!(s.coarse[i].cdf<1.e-7f)) s.coarse[s.active_coarse++]=s.coarse[i];
+  for (size_t i=0;i<tile_count;i++)
+    if (s.coarse[i].cdf>=1.e-7f) s.coarse[s.active_coarse++]=s.coarse[i];
   float acc=0;
   for (unsigned i=0;i<f->lamps;i++) {
     acc+=f->lights[i].cdf;
