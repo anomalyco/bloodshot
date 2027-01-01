@@ -56,8 +56,8 @@ static V shading(Axes inv,V n,V g) {
 }
 static bool eligible(const World *w,const Object *o) {
   const Material *m=&o->m;
-  return !o->moves && !o->canopy && !(w->fire && m->close_x.w>=2) && w->bank->meshes[o->mesh].flat &&
-      !(w->bank->meshes[o->mesh].span.count&PaintBit) && m->finish.w==0 && m->cone.w!=6 &&
+  return m->finish.w==0 && !o->moves && !o->canopy && !(w->fire && m->close_x.w>=2) &&
+      w->bank->meshes[o->mesh].flat && !(w->bank->meshes[o->mesh].span.count&PaintBit) && m->cone.w!=6 &&
       !m->maps.x && !m->maps.y && !m->maps.z && !m->pbr.x && !m->pbr.y && !m->pbr.z && !m->scatter.w &&
       !m->aux_maps.x && !m->aux_maps.y && !m->aux_maps.z &&
       !m->finish.y && !m->detail.w && !m->z.w && !m->x.w &&

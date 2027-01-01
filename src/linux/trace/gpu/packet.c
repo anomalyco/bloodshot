@@ -146,11 +146,14 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   *p=(Layout){.words=FuzzWords,.vertices=bank->packed_nv/8,.mat_ext=has_ext,.fog_air_ext=has_fa};
   // Align the final BLAS as well as the end of the bank. If a pose
   // replaces it, its first leaf never shares a texel with the prefix.
-  size_t last=bank->ns/4-1;
-  for (size_t j=0;j<last;j++)
-    size_mesh(p,bank->meshes+j);
-  p->words=aligned(p->words);
-  size_mesh(p,bank->meshes+last);
+  size_t meshes=bank->ns/4;
+  if (meshes) {
+    size_t last=meshes-1;
+    for (size_t j=0;j<last;j++)
+      size_mesh(p,bank->meshes+j);
+    p->words=aligned(p->words);
+    size_mesh(p,bank->meshes+last);
+  }
   p->words=aligned(p->words);
   for (unsigned j=0;j<w->count;j++) {
     const Mesh *m=w->objects[j].canopy;
@@ -240,7 +243,7 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
                              DrawPacket *draws,Batch *batch) {
   const Bank *bank=w->bank;
   size_t meshes=bank->ns/4;
-  size_t nodes=(p->nodes ? p->nodes : 1)*sizeof(Node),words=p->words*4,vertices=p->vertices*32;
+  size_t nodes=(p->nodes ? p->nodes : 1)*sizeof(Node),words=(p->words ? p->words : 4)*4,vertices=(p->vertices ? p->vertices : 1)*32;
   // Three residency states: exact bank, identical prefix (including
   // indices and mesh ranges) with new pose, or full replacement. The
   // prefix stamp is the version at its last change. The device may have
@@ -248,20 +251,25 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
   uint64_t prev_bank=b->bank_version;
   bool replace=b->bank_version<bank->prefix || p->paged!=(b->nodes.view!=NULL) ||
                nodes>b->nodes.capacity || words>b->indices.capacity || vertices>b->vertices.capacity;
-  size_t first=replace ? 0 : b->bank_version==bank->version ? meshes : meshes-1;
+  size_t first=replace ? 0 : (b->bank_version==bank->version || !meshes) ? meshes : meshes-1;
   Stream s={.eye=load3(w->c)};
   if (replace) {
     b->bank_version=0;
-    uint32_t *roots=realloc(b->roots,meshes*4);
-    if (!roots) return "cannot allocate mesh roots";
-    b->roots=roots;
-    const Mesh *last=bank->meshes+meshes-1;
-    size_t n=last->span.length/3;
-    if (n && n<=512 && meshes>1) {
-      size_t extra=2*n-1-last->tree.used;
-      size_t limit=p->paged ? (size_t)PageWidth*table_max_rows()*16 : (size_t)table_storage_limit();
-      nodes=with_slack(nodes,extra*sizeof(Node),limit);
-      words=with_slack(words,aligned(extra/2)*4,limit);
+    if (meshes) {
+      uint32_t *roots=realloc(b->roots,meshes*4);
+      if (!roots) return "cannot allocate mesh roots";
+      b->roots=roots;
+      const Mesh *last=bank->meshes+meshes-1;
+      size_t n=last->span.length/3;
+      if (n && n<=512 && meshes>1) {
+        size_t extra=2*n-1-last->tree.used;
+        size_t limit=p->paged ? (size_t)PageWidth*table_max_rows()*16 : (size_t)table_storage_limit();
+        nodes=with_slack(nodes,extra*sizeof(Node),limit);
+        words=with_slack(words,aligned(extra/2)*4,limit);
+      }
+    } else {
+      free(b->roots);
+      b->roots=NULL;
     }
     if (!pt_reserve(g,&b->nodes,p->paged,nodes) || !pt_reserve(g,&b->indices,p->paged,words) ||
         !pt_reserve(g,&b->vertices,p->paged,vertices)) return "cannot reserve Scene3D geometry";
@@ -299,12 +307,17 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
     b->node_count=s.base+s.nn;
     s.nw=aligned(s.nw);
     b->index_count=s.offset+s.nw;
+  } else if (replace) {
+    b->node_count=s.base+s.nn;
+    s.nw=aligned(s.nw);
+    b->index_count=s.offset+s.nw;
+    b->pose_word=b->index_count;
   }
   size_t next=bank->packed_nv/8;
   for (unsigned j=0;j<w->count;j++) {
     const Object *o=w->objects+j;
     const Mesh *mesh=o->canopy;
-    if (!mesh) { draws[j].mesh=b->roots[o->mesh]; continue; }
+    if (!mesh) { draws[j].mesh=o->mesh<meshes ? b->roots[o->mesh] : 0u; continue; }
     // Instances can share a rest mesh but not a pose: move both endpoints
     // together and use absolute indices just like any other swept BLAS.
     draws[j].mesh=s.base+s.nn;
@@ -601,8 +614,9 @@ const char *pt_pack(Compute *gpu,TraceBuffers *b,const World *w,const Layout *pl
   batch->sky=plan->sky; batch->env_p=w->env_p;
   batch->sw=w->dome ? w->dome->width : 1;
   batch->sh=w->dome ? w->dome->height : 1;
-  size_t total_draws=(size_t)w->count+w->sphere_clouds,bytes=total_draws*sizeof(DrawPacket);
-  DrawPacket *packet=malloc(bytes);
+  size_t total_draws=(size_t)w->count+w->sphere_clouds;
+  size_t alloc_draws=total_draws ? total_draws : 1u,bytes=alloc_draws*sizeof(DrawPacket);
+  DrawPacket *packet=calloc(alloc_draws,sizeof(DrawPacket));
   if (!packet) return "cannot stage Scene3D draw packets";
   err=hierarchy(gpu,b,w,plan,packet,batch);
   if (err) { free(packet); return err; }
@@ -617,7 +631,7 @@ const char *pt_pack(Compute *gpu,TraceBuffers *b,const World *w,const Layout *pl
     uint32_t prio=(o->ext && o->m.finish.w==0.f) ? (o->ext->dielectric_priority&0xffu) : 0u;
     uint32_t matte=(o->ext && o->m.finish.w==0.f) ? (o->ext->matte_group&3u) : 0u;
     p->mask=(o->mask&0xffu)|(matte<<16u)|(prio<<24u);
-    p->span=is_sp ? 0u : (o->canopy ? o->canopy->span.count : w->bank->meshes[o->mesh].span.count);
+    p->span=is_sp ? 0u : (o->canopy ? o->canopy->span.count : (o->mesh<w->bank->ns/4 ? w->bank->meshes[o->mesh].span.count : 0u));
     p->light=(!is_sp && (j<w->light_count || j>=w->count-w->mists)) ? w->lights[j] : 0;
   }
   bool ok=bs_upload(gpu,&b->objects,packet,bytes);

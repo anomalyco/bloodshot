@@ -14,12 +14,15 @@
 // stochastic transport still traverses the motion tree at each sample time.
 BsAccel bs_trace_guide_tree(id<MTLCommandBuffer> cb, const BsTrace *frame, NSArray<BsAccel> *meshes,
                             char *err, size_t cap) {
-    id<MTLBuffer> buf = bs_trace_shared(NULL, frame->count * sizeof(MTLAccelerationStructureInstanceDescriptor));
+    NSArray<BsAccel> *instanced = frame->burnMeshes ?: meshes;
+    const NSUInteger instCount = instanced.count ? frame->count : 0u;
+    id<MTLBuffer> buf = bs_trace_shared(NULL, (instCount ? instCount : 1u) * sizeof(MTLAccelerationStructureInstanceDescriptor));
     if (!buf) { if (err && cap) bs_err_set(err, cap, "Scene3D mid-shutter TLAS allocation failed"); return nil; }
+    if (!instCount) memset(buf.contents, 0, sizeof(MTLAccelerationStructureInstanceDescriptor));
     MTLAccelerationStructureInstanceDescriptor *out = buf.contents;
     const MTLAccelerationStructureMotionInstanceDescriptor *src = frame->descriptors.contents;
     const BsObject *objects = frame->objects.contents;
-    for (NSUInteger i = 0; i < frame->count; ++i) {
+    for (NSUInteger i = 0; i < instCount; ++i) {
         out[i] = (MTLAccelerationStructureInstanceDescriptor){
             .options = src[i].options,
             .mask = src[i].mask,
@@ -30,8 +33,8 @@ BsAccel bs_trace_guide_tree(id<MTLCommandBuffer> cb, const BsTrace *frame, NSArr
             memcpy(&out[i].transformationMatrix.columns[j], &pose.columns[j], 3 * sizeof(float));
     }
     MTLInstanceAccelerationStructureDescriptor *desc = [MTLInstanceAccelerationStructureDescriptor descriptor];
-    desc.instancedAccelerationStructures = frame->burnMeshes ?: meshes;
-    desc.instanceCount = frame->count;
+    desc.instancedAccelerationStructures = instanced;
+    desc.instanceCount = instCount;
     desc.instanceDescriptorBuffer = buf;
     desc.usage = MTLAccelerationStructureUsagePreferFastBuild;
     return bs_trace_build(cb, desc, err, cap);

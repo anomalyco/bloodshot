@@ -81,11 +81,12 @@ static bool build_split_tlas(id<MTLCommandBuffer> cb, BsTrace *frame, NSArray<Ac
 static Accel build_exposure_tlas(id<MTLCommandBuffer> cb, BsTrace *frame, bool staticTree,
                                  bool wantSplit, bool needUnified, char *err, size_t cap) {
     NSArray<Accel> *instanced = frame->burnMeshes ?: meshes;
-    if (wantSplit && !build_split_tlas(cb, frame, instanced, err, cap)) return nil;
+    const NSUInteger instCount = instanced.count ? frame->count : 0u;
+    if (instCount && wantSplit && !build_split_tlas(cb, frame, instanced, err, cap)) return nil;
     if (frame->staticTree && !needUnified) return frame->movingTree;
     MTLInstanceAccelerationStructureDescriptor *desc = [MTLInstanceAccelerationStructureDescriptor descriptor];
     desc.instancedAccelerationStructures = instanced;
-    desc.instanceCount = frame->count;
+    desc.instanceCount = instCount;
     desc.instanceDescriptorBuffer = frame->descriptors;
     if (frame->transforms) {
         desc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeMotion;

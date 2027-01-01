@@ -52,8 +52,10 @@ bool bs_trace_pick(BsTrace *frame, uint32_t w, uint32_t h, uint32_t px, uint32_t
         !bs_groom_expand(cb, frame, bank.vertices, bank.indices, bank.meshes, err, cap))
         return false;
 
+    NSArray<BsAccel> *instanced = frame->burnMeshes ?: bank.meshes;
+    if (instanced.count == 0) return true;
     MTLInstanceAccelerationStructureDescriptor *desc = [MTLInstanceAccelerationStructureDescriptor descriptor];
-    desc.instancedAccelerationStructures = frame->burnMeshes ?: bank.meshes;
+    desc.instancedAccelerationStructures = instanced;
     desc.instanceCount = frame->count;
     desc.instanceDescriptorBuffer = frame->descriptors;
     if (frame->transforms) {

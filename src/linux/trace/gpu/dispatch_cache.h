@@ -118,7 +118,8 @@ static uint64_t capability(const Exposure *e) {
     const Object *o=&w->objects[j];
     const Material *m=&o->m;
     const BsMatExt *me=o->ext;
-    bool painted=j<w->count && ((o->canopy ? o->canopy : &w->bank->meshes[o->mesh])->span.count&PaintBit)!=0u;
+    bool painted=j<w->count && (o->canopy ? (o->canopy->span.count&PaintBit)!=0u
+                                          : (o->mask && (w->bank->meshes[o->mesh].span.count&PaintBit)!=0u));
     if (painted) key|=PaintOn;
     if (m->finish.w==BS_DRAW_FOG) continue;
     if (m->finish.w==BS_DRAW_PLUME) { key|=FireOn; continue; }

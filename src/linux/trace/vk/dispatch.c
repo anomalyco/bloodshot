@@ -118,7 +118,7 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
     bool prio_diel=!m->finish.w && o->ext && o->ext->dielectric_priority>0u &&
                    m->medium.w==1.f && m->media.w==0.f;
     if ((m->medium.w>1 || prio_diel) && (peak(m->scatter.xyz)>0 || (!alpha && m->optic.w>0))) key|=ScatterOn;
-    if (w->bank->meshes[o->mesh].span.count&PaintBit) key|=Painted|GlossOn;
+    if (o->mask && (w->bank->meshes[o->mesh].span.count&PaintBit)) key|=Painted|GlossOn;
     if (alpha) key|=MapsOn|AlphaOn;
     if (m->maps.x || m->maps.y || m->maps.z || m->pbr.x || m->pbr.y || m->pbr.z ||
         m->scatter.w || (!m->finish.w && (m->aux_maps.x || m->aux_maps.y)) || m->y.w) key|=MapsOn;
@@ -223,9 +223,10 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
     .fog0=w->fog0,.fog1=w->fog1};
   memcpy(b.camera,w->c,sizeof b.camera);
   size_t bytes=w->count*sizeof(DrawPacket);
+  size_t draw_bytes=bytes ? bytes : sizeof(DrawPacket);
   BS_CHECK(bs_vk_buffer(v,&v->frame,cam_bytes+bytes,VK_BUFFER_USAGE_TRANSFER_SRC_BIT,true));
   BS_CHECK(bs_vk_buffer(v,&v->camera,cam_bytes,BS_STORAGE|VK_BUFFER_USAGE_TRANSFER_DST_BIT,false));
-  BS_CHECK(bs_vk_buffer(v,&v->draws,bytes,BS_STORAGE|VK_BUFFER_USAGE_TRANSFER_DST_BIT,false));
+  BS_CHECK(bs_vk_buffer(v,&v->draws,draw_bytes,BS_STORAGE|VK_BUFFER_USAGE_TRANSFER_DST_BIT,false));
   memcpy(v->frame.host,&b,sizeof b);
   if (lt) memcpy((char *)v->frame.host+sizeof b,w->light_tree,lt);
   else memset((char *)v->frame.host+sizeof b,0,16);
@@ -254,7 +255,7 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
   DrawPacket *objects=(DrawPacket *)((char *)v->frame.host+cam_bytes);
   for (unsigned j=0;j<w->count;j++) {
     const Object *o=w->objects+j;
-    Span s=w->bank->meshes[o->mesh].span;
+    Span s=o->mesh<w->bank->ns/4 ? w->bank->meshes[o->mesh].span : (Span){0};
     // Store the local index and vertex bases plus the raw
     // span flags in mask: traversal already uses the mask from the TLAS.
     DrawPacket d={.m=o->m,.mesh=s.index,.mask=s.count,.span=s.start,
@@ -266,7 +267,7 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
   }
   VkBufferCopy cam={0,0,cam_bytes},draws={cam_bytes,0,bytes};
   v->fn.CmdCopyBuffer(v->cmd,v->frame.handle,v->camera.handle,1,&cam);
-  v->fn.CmdCopyBuffer(v->cmd,v->frame.handle,v->draws.handle,1,&draws);
+  if (bytes) v->fn.CmdCopyBuffer(v->cmd,v->frame.handle,v->draws.handle,1,&draws);
   bs_vk_barrier(v,BS_TRANSFER,VK_ACCESS_TRANSFER_WRITE_BIT,BS_COMPUTE,VK_ACCESS_SHADER_READ_BIT);
   BS_CHECK(bs_vk_buffer(v,&v->aux,(e->backdrop ? count : 1)*sizeof(V4),BS_STORAGE,true));
   if (e->backdrop) memcpy(v->aux.host,e->backdrop,count*sizeof(V4));

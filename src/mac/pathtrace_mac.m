@@ -93,6 +93,30 @@ static NSData *exposure_slots(const uint32_t *s, NSUInteger meshCount,
 static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUInteger ni,
                      const uint32_t *s, NSUInteger ns, const BsVertexPatch *pose,
                      const float *p, NSUInteger stride, NSUInteger records, char *err, size_t cap) {
+    if (!nv && !ni && !ns && !pose) {
+        if (meshes && ranges.length == 0 && vertices && indices) return true;
+        id<MTLBuffer> vb = shared(NULL, 32);
+        id<MTLBuffer> ib = shared(NULL, 16);
+        if (!vb || !ib) return error(err, cap, "Scene3D geometry allocation failed");
+        memset(vb.contents, 0, 32);
+        memset(ib.contents, 0, 16);
+        bs_history_forget();
+        bs_fire_forget();
+        ++geomGen;
+        ++groomGen;
+        bs_trace_tlas_invalidate();
+        bs_groom_forget();
+        slots = [NSData data];
+        vertices = vb;
+        indices = ib;
+        indexGen = ++indexGenSeq;
+        meshes = @[];
+        ranges = [NSData data];
+        meshMeta = [NSData data];
+        posedMask = [NSData data];
+        dyn_evict_lru(++g_dyn_stamp, 0u);
+        return true;
+    }
     if (!v || !i || !s || !nv || !ni || !ns || nv % 8 || ns % 4 || ns > UINT32_MAX || nv > UINT32_MAX || ni > UINT32_MAX)
         return error(err, cap, "Scene3D needs interleaved vertices, triangle indices and mesh ranges");
     const NSUInteger meshCount = ns / 4, last = ns - 4, cut = (NSUInteger)s[last] * 8;
@@ -230,7 +254,7 @@ static bool geometry(const float *v, NSUInteger nv, const uint32_t *i, NSUIntege
         for (NSUInteger m = 0; m < posedMask.length; ++m)
             if (pm[m]) { prevClean = false; break; }
     }
-    bool growth = meshes && !pose && prevClean && ranges.length < ns*4 &&
+    bool growth = meshes && ranges.length > 0 && !pose && prevClean && ranges.length < ns*4 &&
         vertices.length <= cut*4 && indices.length <= ni*4 &&
         !memcmp(ranges.bytes, s, ranges.length) && !memcmp(slots.bytes, map, slots.length) &&
         !memcmp(indices.contents, i, indices.length) &&
@@ -330,6 +354,7 @@ static void detail_budget(float *c) {
 bool bs_trace_prepare(BsTrace *frame, const float *v, uint64_t nv, const uint32_t *i, uint64_t ni,
                       const uint32_t *s, uint64_t ns, const uint32_t *maps, uint64_t nm,
                       const float *p, uint64_t np, const BsVertexPatch *pose, char *err, size_t cap) {
+    frame->active = false;
     if (!bs_metal_device().supportsRaytracing)
         return error(err, cap, "Scene3D requires a Metal device with ray tracing");
     if (!p || np < BsCameraFloats || np > UINT32_MAX ||
@@ -337,9 +362,7 @@ bool bs_trace_prepare(BsTrace *frame, const float *v, uint64_t nv, const uint32_
         p[BS_CAM_HISTORY_EXTRA]>BsMaxHistory || floorf(p[BS_CAM_HISTORY_EXTRA])!=p[BS_CAM_HISTORY_EXTRA])
         return error(err, cap, "Scene3D needs a camera and a valid history window");
     NSUInteger records = (NSUInteger)p[BS_CAM_HISTORY_EXTRA]+1;
-    if (np%records == 0 && np/records == BsCameraFloats)
-        return error(err, cap, "Scene3D needs at least one instance");
-    if (np%records || (np/records)<BsCameraFloats+BsInstanceFloats ||
+    if (np%records || (np/records)<BsCameraFloats ||
         (np/records-BsCameraFloats)%BsInstanceFloats)
         return error(err, cap, "inconsistent Scene3D exposure sizes");
     frame->mergePatches = nil; frame->mergeRest = nil;
