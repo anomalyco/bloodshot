@@ -8,10 +8,26 @@ typedef struct {
   Instant at;
   V4 *out;
 } Refine;
+// Wien-limit Planck RGB fit for incandescent soot, normalized to unit red at
+// t_high_k. Exponents are c2/lambda_r (~610 nm) and channel-relative
+// c2*(1/lambda - 1/lambda_r) for green (~526 nm) and blue (~437 nm), in K.
+static const float k_planck_red_k=23587.f;
+static const float k_planck_green_delta_k=3757.f;
+static const float k_planck_blue_delta_k=9320.f;
+static const float k_planck_green_gain=2.024f;
+static const float k_planck_blue_gain=4.12f;
+static const float k_carbon_min_k=1190.f;
+static const float k_carbon_max_k=2310.f;
+static const float k_jet_min_k=1170.f;
+static const float k_jet_max_k=2945.f;
+static V planck_rgb(float t_low_k,float t_high_k,float t) {
+  float inv=1/lerp(t_low_k,t_high_k,t);
+  float red=expf(k_planck_red_k*(1.f/t_high_k-inv));
+  return red*v3(1,k_planck_green_gain*expf(-k_planck_green_delta_k*inv),
+                k_planck_blue_gain*expf(-k_planck_blue_delta_k*inv));
+}
 static V carbon(float t) {
-  float inv=1/lerp(1190,2310,t);
-  float red=expf(23587*(1.f/2310-inv));
-  return red*v3(1,2.024f*expf(-3757*inv),4.12f*expf(-9320*inv));
+  return planck_rgb(k_carbon_min_k,k_carbon_max_k,t);
 }
 static V4 detail(V p) {
   V d=v3(noise(.179f*p),noise(.203f*p.yzx+27.31f),noise(.173f*p.zxy+1.113f))-.5f;
@@ -57,9 +73,8 @@ static void sheet(const Refine *job,V pos,V a,V b,float mix_rest,V4 pattern,
     float coat=grade*release*oxygen*(1-.65f*rich);
     float tracer=(.12f+3.38f*exposed)*film+coat*(.167f+.541f*exposed);
     float mist=(.029f+.119f*exposed)*release*(1-.893f*rich);
-    float intensity=sat(.589f+.19f*heat0+.143f*release+.266f*fold+.108f*ridge+.129f*contact);
-    float inv=1/lerp(1170,2945,intensity);
-    V hue=expf(23587*(1.f/2945-inv))*v3(1,2.024f*expf(-3757*inv),4.12f*expf(-9320*inv));
+    float jet_intensity=sat(.589f+.19f*heat0+.143f*release+.266f*fold+.108f*ridge+.129f*contact);
+    V hue=planck_rgb(k_jet_min_k,k_jet_max_k,jet_intensity);
     float power=(tracer+mist)*fresh*(.278f+.722f*release)*quench;
     burn=hue*power*(.974f+4.097f*contact)+carbon(.83f)*fresh*release*.017f*exposed;
     smoke=lerp(raw.y,gas.y,.414f)*f->soot*lerp(1.621f,.647f,exposed)+(1.64f-.861f*contact)*release*rich;

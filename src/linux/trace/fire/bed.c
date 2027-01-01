@@ -37,7 +37,7 @@ static void fronts(Fire *f,Bed *b) {
     b->cell[j].w=FLT_MAX;
     if (c.y+c.z<=0 || c.x>=1) continue;
     float d=norm(center(box,j)-f->base);
-    if (d<=f->radius && peak(f->radiance)>0) earlier(b,j,.09f*d/f->radius);
+    if (f->radius>0 && d<=f->radius && peak(f->radiance)>0) earlier(b,j,.09f*d/f->radius);
   }
   while (b->used) {
     unsigned j=pop(b);

@@ -24,7 +24,7 @@ void fire_rhs(const Slab *s) {
     float expansion=.023f*s->after->gas[i].z;
     if (f->jets) {
       expansion+=1.238f*f->burst*f->rhs[i]*f->box.pitch.y/hi(.051f,f->radius);
-    } else if (f->burst>0 && drive>0) {
+    } else if (f->burst>0 && drive>0 && radius>0) {
       V p=center(f->box,i)-f->base;
       float d=norm(p),reach=1;
       if (f->breakup && d<radius*1.47f) reach=fire_reach(f,p/hi(1.e-5f,d));

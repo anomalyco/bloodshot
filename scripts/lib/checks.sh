@@ -290,6 +290,8 @@ check_sizes_and_hygiene() {
   check_hygiene
   "$banner" "Linux stamps/routes C23 regression tests (stamps.c, routes.h, isolation.h)"
   check_linux_stamps_routes_c
+  "$banner" "Linux CPU fire/plume C23 unit tests (src/linux/trace/fire/*)"
+  check_linux_fire_c
 }
 
 # Enforces the lint ratchet: only `unwired_export` warnings (up to `unwired_cap`) and
