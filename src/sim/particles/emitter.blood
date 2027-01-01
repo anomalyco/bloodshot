@@ -10,10 +10,12 @@ namespace bloodshot
 
 priv const EMITTER_S_TO_NS: f64 = 1.0e9
 priv const EMITTER_STEP_S: f32 = 1.0f32 / 60.0f32
+/// Step-count cap for the semi-implicit fallback when non-analytic forces (`Wind`, `Plane`,
+/// `Collide`) are active. At `EMITTER_STEP_S = 1/60 s`, ages past `8 s` widen `dt` to
+/// `age_s / EMITTER_MAX_STEPS` so stateless sampling stays bounded.
 priv const EMITTER_MAX_STEPS: u32 = 480u32
 priv const EMITTER_MAX_LOOP_CYCLES: u32 = 64u32
 priv const EMITTER_MAX_TRAIL_BURSTS: u64 = 4096u64
-priv const EMITTER_INV_U24: f32 = 1.0f32 / 16777216.0f32
 
 /// One sampled particle in world space (SI units, right-handed Y-up).
 /// Exceeds the 64-byte `Copy` budget; duplicate explicitly with `.clone()`.
@@ -32,6 +34,10 @@ pub struct Particle {
 }
 
 /// Pure force or contact constraint applied during stateless `Emitter` integration.
+///
+/// Streams containing only `Gravity`, `Buoyancy`, and `Drag` integrate in closed form at any
+/// age (no step cap). Adding `Wind`, `Plane`, or `Collide` switches to semi-implicit stepping
+/// at `1/60 s`, capped at `480` steps (so `dt` widens past `8 s`).
 pub enum Force {
     /// Constant acceleration (m/s^2), e.g. `v3(0.0, -9.81, 0.0)`.
     Gravity(V3)
@@ -151,7 +157,7 @@ pub struct Emitter {
 @inline
 priv fn Emitter.rand01(seed: u64, lane: u64) -> f32 {
     let h = std.hash.mix64(seed ^ std.hash.mix64(lane ^ 0x9e37_79b9_7f4a_7c15u64))
-    ((h >> 40) & 0xFF_FFFFu64).to_f32() * EMITTER_INV_U24
+    particle_u(h)
 }
 
 @inline
@@ -204,30 +210,51 @@ priv fn Emitter.resolve_contact(pos: V3, vel: V3, n: V3, dist: f32, bounce: f32,
     (p, vt.mul(keep).add(n.mul(-vn * e)))
 }
 
+/// Integrate one particle from `(pos0, vel0)` over `age_s`.
+///
+/// When only constant accelerations (`Gravity`, `Buoyancy`) and linear `Drag` are present,
+/// solves `dv/dt = a - k*v` exactly in `f64` via `particle_integrals` (including the zero-drag
+/// limit and arbitrary ages past `8 s`). When any non-analytic force (`Wind`, `Plane`,
+/// `Collide`) is active, falls back to semi-implicit stepping at `EMITTER_STEP_S` capped at
+/// `EMITTER_MAX_STEPS` (`dt` widens to `age_s / EMITTER_MAX_STEPS` past `8 s`).
 priv fn Emitter.integrate(
     pos0: V3, vel0: V3, birth_ns: i64, age_s: f32, forces: [Force],
 ) -> (V3, V3) {
-    if !(age_s > 0.0f32) || forces.len() == 0 {
-        return (pos0.add(vel0.mul(std.f32.max(age_s, 0.0f32))), vel0)
+    if !(age_s > 0.0f32) || !std.f32.is_finite(age_s) {
+        return (field_clean_v3(pos0), field_clean_v3(vel0))
     }
-    // Fast exact path when only constant accelerations are present.
+    if forces.len() == 0 {
+        return (field_clean_v3(pos0.add(vel0.mul(age_s))), field_clean_v3(vel0))
+    }
     let const_acc = v3(0.0, 0.0, 0.0)
-    let only_const = true
+    let const_drag: f64 = 0.0
+    let only_analytic = true
     for i in 0..forces.len() {
         match forces[i] {
             .Gravity(g) => { const_acc = const_acc.add(field_clean_v3(g)) }
             .Buoyancy { accel, up } => {
                 const_acc = const_acc.add(field_unit_or(up, v3(0.0, 1.0, 0.0)).mul(field_finite_or(accel, 0.0f32)))
             }
-            _ => { only_const = false }
+            .Drag(k) => { const_drag += std.f32.max(field_finite_or(k, 0.0f32), 0.0f32).to_f64() }
+            _ => { only_analytic = false }
         }
     }
-    if only_const {
-        let p = pos0.add(vel0.mul(age_s)).add(const_acc.mul(0.5f32 * age_s * age_s))
-        let v = vel0.add(const_acc.mul(age_s))
+    if only_analytic {
+        let (a, b, decay) = particle_integrals(age_s.to_f64(), const_drag)
+        let p = v3(
+            (pos0.x.to_f64() + vel0.x.to_f64() * a + const_acc.x.to_f64() * b).to_f32(),
+            (pos0.y.to_f64() + vel0.y.to_f64() * a + const_acc.y.to_f64() * b).to_f32(),
+            (pos0.z.to_f64() + vel0.z.to_f64() * a + const_acc.z.to_f64() * b).to_f32(),
+        )
+        let v = v3(
+            (vel0.x.to_f64() * decay + const_acc.x.to_f64() * a).to_f32(),
+            (vel0.y.to_f64() * decay + const_acc.y.to_f64() * a).to_f32(),
+            (vel0.z.to_f64() * decay + const_acc.z.to_f64() * a).to_f32(),
+        )
         return (field_clean_v3(p), field_clean_v3(v))
     }
 
+    let drag = const_drag.to_f32()
     let max_dt = std.f32.max(EMITTER_STEP_S, age_s / EMITTER_MAX_STEPS.to_f32())
     let pos = pos0
     let vel = vel0
@@ -239,13 +266,8 @@ priv fn Emitter.integrate(
         if !(dt > 0.0f32) { break }
         let t_cur = std.time.Duration { ns: std.i64.saturating_add(birth_ns, Emitter.secs_to_ns(elapsed)) }
         let acc = const_acc
-        let drag: f32 = 0.0f32
         for i in 0..forces.len() {
-            match forces[i] {
-                .Drag(k) => { drag += std.f32.max(field_finite_or(k, 0.0f32), 0.0f32) }
-                .Wind(wf) => { acc = acc.add(wf.at(pos, t_cur)) }
-                _ => {}
-            }
+            if forces[i] is .Wind(wf) { acc = acc.add(wf.at(pos, t_cur)) }
         }
         vel = vel.add(acc.mul(dt))
         if drag > 0.0f32 { vel = vel.mul(std.f32.exp(-drag * dt)) }
