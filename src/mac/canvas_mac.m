@@ -175,7 +175,7 @@ static bool cv_arm_base(const BsCanvasBaseSpec *s) {
             bs_cv_fail("MacroLens params shorter than 16 floats in canvas_arm_base");
         else if ((s->tails & BS_TAIL_CINEMA) != 0u && (!s->cinema_ptr ||
                  (s->cinema_len != BS_CINEMA_SLOTS && s->cinema_len != BS_PRINT_SLOTS)))
-            bs_cv_fail("CinemaGrade expects 42 floats or 48 with Metal print optics");
+            bs_cv_fail("CinemaGrade expects 46 floats or 52 with Metal print optics");
         else if (cv_valid_rects(s->rects_ptr, s->rects_len, s->rect_count) && cv_ensure_textures(s->width, s->height)) {
             bs_cv_replay_owner(s->ui_host, s->width, s->height, s->tails);
             g_cv.width = s->width; g_cv.height = s->height;
@@ -183,6 +183,10 @@ static bool cv_arm_base(const BsCanvasBaseSpec *s) {
             if ((s->tails & BS_TAIL_LENS) != 0u) memcpy(g_cv.lens_params, s->lens_ptr, sizeof(g_cv.lens_params));
             memset(g_cv.cinema_params, 0, sizeof(g_cv.cinema_params));
             g_cv.cinema_params[BS_CINEMA_STAR] = BS_CINEMA_STAR_INHERIT;
+            g_cv.cinema_params[BS_CINEMA_HAL_TINT_R] = BS_CINEMA_HAL_TINT_INHERIT;
+            g_cv.cinema_params[BS_CINEMA_HAL_TINT_G] = BS_CINEMA_HAL_TINT_INHERIT;
+            g_cv.cinema_params[BS_CINEMA_HAL_TINT_B] = BS_CINEMA_HAL_TINT_INHERIT;
+            g_cv.cinema_params[BS_CINEMA_SATURATION] = 1.0f;
             if ((s->tails & BS_TAIL_CINEMA) != 0u)
                 memcpy(g_cv.cinema_params, s->cinema_ptr, s->cinema_len * sizeof(float));
             g_cv.cinema_seed = s->cinema_seed;

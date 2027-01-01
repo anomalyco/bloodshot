@@ -15,15 +15,16 @@ struct BsCinemaGpu {
     float4 film1;
     float4 film2;
     float4 camera;
+    float4 chroma;
 };
 struct BsCinemaBlurGpu {
     float4 dir;
     uint4 d;
     float taps[96];
 };
-static_assert(sizeof(BsCinemaGpu) == 192 && __builtin_offsetof(BsCinemaGpu, d) == 96 &&
+static_assert(sizeof(BsCinemaGpu) == 208 && __builtin_offsetof(BsCinemaGpu, d) == 96 &&
     __builtin_offsetof(BsCinemaGpu, q) == 112 && __builtin_offsetof(BsCinemaGpu, film0) == 128 &&
-    __builtin_offsetof(BsCinemaGpu, camera) == 176, "BsCinemaGpu ABI");
+    __builtin_offsetof(BsCinemaGpu, camera) == 176 && __builtin_offsetof(BsCinemaGpu, chroma) == 192, "BsCinemaGpu ABI");
 static_assert(sizeof(BsCinemaBlurGpu) == 416 && __builtin_offsetof(BsCinemaBlurGpu, taps) == 32, "BsCinemaBlurGpu ABI");
 
 constexpr sampler lin_clamp(coord::normalized, address::clamp_to_edge, filter::linear);
@@ -41,6 +42,23 @@ inline float3 cn_to_709(float3 c) {
     c = saturate(cn_fin3(c));
     return select(1.099296827f * powr(c, float3(.45f)) - .099296827f,
                   4.5f * c, c < .0180539685f);
+}
+
+// Hue- and luminance-preserving saturation in display-linear Rec.709 [0, 1].
+// Shrinks chroma gain uniformly to the gamut boundary when sat_k > 1 would clip a channel.
+inline float3 cn_apply_saturation(float3 c, float sat_k) {
+    float3 s = saturate(cn_fin3(c));
+    float y = dot(s, float3(0.2126f, 0.7152f, 0.0722f));
+    float3 d = s - y;
+    float k = sat_k;
+    if (k > 1.0f) {
+        float mx = max(d.r, max(d.g, d.b));
+        float mn = min(d.r, min(d.g, d.b));
+        if (mx > 1.0e-6f) k = min(k, (1.0f - y) / mx);
+        if (mn < -1.0e-6f) k = min(k, -y / mn);
+        k = max(k, 1.0f);
+    }
+    return saturate(y + d * k);
 }
 
 // Soft-knee bright pass on the brightest channel: saturated ink blooms like white.
@@ -307,8 +325,9 @@ texture2d<float, access::read> ink [[texture(4)]],
         float2 halfUV = warped ? (sample_uv * size / (2.0f * float2(bloom.get_width(), bloom.get_height())))
                                : ((float2(gid) + 0.5f) / (2.0f * float2(bloom.get_width(), bloom.get_height())));
         float4 light = cn_fin4(bloom.sample(lin_clamp, halfUV, level(0.0f)));
-        float3 red = mix(float3(1,.095f,.035f),float3(1,.025f,.009f),stock.x);
-        if (CN_LINEAR && p.film2.y > 0.0f) red = mix(red, float3(1.0f, 0.14f, 0.028f), p.film2.y * 0.55f);
+        bool customHal = p.chroma.x >= 0.0f;
+        float3 red = customHal ? p.chroma.xyz : mix(float3(1,.095f,.035f),float3(1,.025f,.009f),stock.x);
+        if (!customHal && CN_LINEAR && p.film2.y > 0.0f) red = mix(red, float3(1.0f, 0.14f, 0.028f), p.film2.y * 0.55f);
         // When a dedicated halation threshold is set, keep light.a isolated from the bloom-thresholded RGB channel.
         float stain = p.look.z > 0.0f ? light.a : mix(light.a,.3f*light.a+.7f*light.r,stock.x);
         col += light.rgb * p.bloom.z + red * (stain * p.bloom.w);
@@ -317,9 +336,10 @@ texture2d<float, access::read> ink [[texture(4)]],
         float3 tail = tail4.rgb;
         // Bloom: a tight core and a tail twice as wide, the shape of a lens's point spread.
         col += mix(cn_fin3(bloom.sample(lin_clamp, quv, level(0.0f)).rgb), tail, 0.45f) * p.bloom.z;
-        // Halation: highlight energy scattered back through the film base into the red layer.
+        // Halation: highlight energy scattered back through the film base (defaults to warm red).
         float hstain = p.look.z > 0.0f ? tail4.a : dot(tail, float3(0.55f, 0.35f, 0.10f));
-        col += float3(1.0f, 0.26f, 0.08f) * (hstain * p.bloom.w);
+        float3 htint = p.chroma.x >= 0.0f ? p.chroma.xyz : float3(1.0f, 0.26f, 0.08f);
+        col += htint * (hstain * p.bloom.w);
     }
     if (CN_LINEAR && !optical && p.pos.w >= 1.0f) {
         if (p.look.w > 0.0f) col += cn_fin3(aperture(spikes,hal,sample_uv,p.pos.w-1,size,stock.x,p.q.z!=0)) * p.look.w;
@@ -347,8 +367,11 @@ texture2d<float, access::read> ink [[texture(4)]],
         if (p.film2.x != 0.0f || p.film1.y > 0.0f) {
             negative = cn_print_chemistry(negative, p.film2.x, p.film1.y, p.film1.z);
         }
+        if (p.chroma.w != 1.0f) negative = cn_apply_saturation(negative, p.chroma.w);
         col = title.rgb + negative * (1.0f - title.a);
         c0.a = 1.0f;
+    } else if (p.chroma.w != 1.0f) {
+        col = cn_apply_saturation(col, p.chroma.w);
     }
     if (CN_FLOAT_OUT && !CN_TOOTH && p.optics.z <= 0.0f) {
         // Stay in linear light for the float canvas; film_output encodes and dithers once.

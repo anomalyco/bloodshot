@@ -40,11 +40,11 @@ enum {
   BS_PRINT_THRESHOLD,
   BS_PRINT_SLOTS
 };
-_Static_assert(BS_PRINT_SLOTS == 48, "print cinema packet");
+_Static_assert(BS_PRINT_SLOTS == 52, "print cinema packet");
 
 #pragma GCC visibility push(hidden)
 bool bs_bloom(Raster *light, Raster src, const float *grade, bool linear);
-// Applies optional 48-float scene-linear print optics without mutating src.
+// Applies optional 52-float scene-linear print optics without mutating src.
 // Leaves out->px NULL on a no-op (all print strengths zero); caller frees out->px.
 bool bs_print_linear(Raster *out, Raster src, const float *params);
 #pragma GCC visibility pop

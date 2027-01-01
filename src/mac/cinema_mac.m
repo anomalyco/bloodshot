@@ -18,7 +18,7 @@
 //                               and paper tooth (screen) pinned to the frame, luminance-weighted
 //                               monochrome grain and white-noise TPDF dither.
 //
-// Slot layout, clamp limits, and `BsCinemaGpu` live in `src/gpu/cinema_abi.h` (42 floats,
+// Slot layout, clamp limits, and `BsCinemaGpu` live in `src/gpu/cinema_abi.h` (46 floats,
 // matching `CinemaGrade.gpu_params` in `src/shading/grade/cinema.blood`).
 //
 // A block with every strength at zero returns without touching the frame. The device, queue and
@@ -210,7 +210,7 @@ static void cn_encode_blur(
     [ce memoryBarrierWithScope:MTLBarrierScopeTextures];
 }
 
-// `params_ptr` must point to a full `BS_CINEMA_SLOTS` (42-float) block.
+// `params_ptr` must point to a full `BS_CINEMA_SLOTS` (46-float) block.
 static bool cn_prepare_gpu(
     const float *params_ptr,
     uint32_t width,
@@ -242,9 +242,15 @@ static bool cn_prepare_gpu(
         ? params_ptr[BS_CINEMA_STAR] : BS_CINEMA_STAR_INHERIT;
     const float star = (linear && !optical)
         ? (raw_star >= 0.0f ? cn_clamp(raw_star, 0.0f, BS_CINEMA_STAR_MAX) : bloom) : 0.0f;
+    const float sat_k = isfinite(params_ptr[BS_CINEMA_SATURATION])
+        ? cn_clamp(params_ptr[BS_CINEMA_SATURATION], 0.0f, BS_CINEMA_SATURATION_MAX) : 1.0f;
+    const bool custom_hal = isfinite(params_ptr[BS_CINEMA_HAL_TINT_R]) && params_ptr[BS_CINEMA_HAL_TINT_R] >= 0.0f;
+    const float htr = custom_hal ? cn_clamp(params_ptr[BS_CINEMA_HAL_TINT_R], 0.0f, BS_CINEMA_HAL_TINT_MAX) : BS_CINEMA_HAL_TINT_INHERIT;
+    const float htg = custom_hal ? cn_clamp(params_ptr[BS_CINEMA_HAL_TINT_G], 0.0f, BS_CINEMA_HAL_TINT_MAX) : BS_CINEMA_HAL_TINT_INHERIT;
+    const float htb = custom_hal ? cn_clamp(params_ptr[BS_CINEMA_HAL_TINT_B], 0.0f, BS_CINEMA_HAL_TINT_MAX) : BS_CINEMA_HAL_TINT_INHERIT;
     const bool glow = bloom > 0.0f || halation > 0.0f || veil > 0.0f || coating > 0.0f || star > 0.0f;
     const bool lit = ar > 0.0f || ag > 0.0f || ab > 0.0f;
-    if (!linear && !glow && !lit && ca <= 0.0f && vignette <= 0.0f && grain <= 0.0f && tooth <= 0.0f) return false;
+    if (!linear && !glow && !lit && ca <= 0.0f && vignette <= 0.0f && grain <= 0.0f && tooth <= 0.0f && sat_k == 1.0f) return false;
     const uint32_t qw = (width + 3u) / 4u;
     const uint32_t qh = (height + 3u) / 4u;
     // Above display white the threshold is the low edge of a scene-linear
@@ -299,6 +305,7 @@ static bool cn_prepare_gpu(
             linear ? cn_clamp(params_ptr[BS_CINEMA_FLICKER], 0.0f, BS_CINEMA_FLICKER_MAX) : 0.0f,
         },
         .camera = { optical ? 1.0f : 0.0f, opt_veil, opt_ev, opt_curve },
+        .chroma = { htr, htg, htb, sat_k },
     };
     return true;
 }
@@ -497,7 +504,7 @@ bool bs_cinema_encode_tex(
 }
 
 // Grades the finished frame `bgra` in place (tight premultiplied BGRA8, `width x height`) through
-// the 42-float block `params` with film grain seeded by `grain_seed`. Returns 1 on success, also
+// the 46-float block `params` with film grain seeded by `grain_seed`. Returns 1 on success, also
 // when every strength is zero (the frame is then left byte for byte as it was). Blood lowers each
 // `[T]` / `mut [T]` argument to `(T *ptr, uint64_t len)`.
 BLOODSHOT_EXPORT uint64_t bloodshot_cinema_post_slice(
@@ -519,7 +526,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_cinema_post_slice(
         } else if (!bgra_ptr || bgra_len < need) {
             bs_err_set(g_cn_err, sizeof(g_cn_err), "CinemaGrade BGRA slice shorter than width * height * 4");
         } else if (!params_ptr || params_len != (uint64_t)BS_CINEMA_SLOTS) {
-            bs_err_set(g_cn_err, sizeof(g_cn_err), "CinemaGrade params slice must be 42 floats");
+            bs_err_set(g_cn_err, sizeof(g_cn_err), "CinemaGrade params slice must be 46 floats");
         } else {
             BsCinemaGpu g;
             bool glow = false;

@@ -268,13 +268,28 @@ typedef struct {
   uint8_t *dst_bgra;
   float *dst_rgba;
   const float *amb_x;
-  RGB amb_rgb;
+  RGB amb_rgb, hal_tint;
   GrainRgbSpec grgb;
   unsigned w, h, grain_a, grain_b;
   float inv_w, inv_h, aspect, r2_scale, falloff;
-  float bloom, halation, ca, amb_v, inv_r2, tooth_amt, grain_amt;
+  float bloom, halation, ca, amb_v, inv_r2, tooth_amt, grain_amt, sat_k;
   bool glow, pyramid, sep_hal, has_amb, has_grain_rgb;
 } CinemaJob;
+static inline RGB cinema_apply_sat(RGB c, float sat_k) {
+  RGB s = (RGB){clamp_unit_fin(c.r), clamp_unit_fin(c.g), clamp_unit_fin(c.b)};
+  float y = dot(s, (RGB){.2126f, .7152f, .0722f});
+  RGB d = s - y;
+  float k = sat_k;
+  if (k > 1.f) {
+    float mx = fmaxf(d.r, fmaxf(d.g, d.b));
+    float mn = fminf(d.r, fminf(d.g, d.b));
+    if (mx > 1.e-6f) k = fminf(k, (1.f - y) / mx);
+    if (mn < -1.e-6f) k = fminf(k, -y / mn);
+    if (k < 1.f) k = 1.f;
+  }
+  RGB o = (RGB){y, y, y} + d * k;
+  return (RGB){clamp01_f(o.r), clamp01_f(o.g), clamp01_f(o.b)};
+}
 static void cinema_row(void *ctx, unsigned y) {
   const CinemaJob *j = ctx;
   // Copy scalars into locals so uint8_t writes to row_bgra cannot alias them.
@@ -283,10 +298,12 @@ static void cinema_row(void *ctx, unsigned y) {
   const float inv_w = j->inv_w, aspect = j->aspect, r2_scale = j->r2_scale;
   const float falloff = j->falloff, bloom = j->bloom, halation = j->halation;
   const float ca = j->ca, tooth_amt = j->tooth_amt, grain_amt = j->grain_amt;
+  const float sat_k = j->sat_k;
+  const RGB hal_tint = j->hal_tint;
   const bool glow = j->glow, pyramid = j->pyramid, sep_hal = j->sep_hal;
   const bool has_amb = j->has_amb, has_grain_rgb = j->has_grain_rgb;
   const bool has_ca = ca > 0.f, has_bloom = bloom > 0.f, has_hal = halation > 0.f;
-  const bool has_tooth = tooth_amt != 0.f, has_grain = grain_amt > 0.f;
+  const bool has_tooth = tooth_amt != 0.f, has_grain = grain_amt > 0.f, has_sat = sat_k != 1.f;
   const float *restrict amb_x = j->amb_x;
   const size_t row_off = (size_t)y * w;
   const Pixel *restrict src_row = src.v + row_off;
@@ -343,7 +360,7 @@ static void cinema_row(void *ctx, unsigned y) {
       // dimensions. Lens stretch never widens the red film stain.
       Pixel light = edge(core, (fx + .5f) * .5f - .5f, py_half);
       if (has_bloom) c += light.rgb * bloom;
-      if (has_hal) c += (RGB){1.f, .095f, .035f} * (light.a * halation);
+      if (has_hal) c += hal_tint * (light.a * halation);
     } else if (glow) {
       float a = (fx + .5f) * .25f - .5f;
       Pixel far4 = edge(tail, a, py_qtr);
@@ -351,24 +368,26 @@ static void cinema_row(void *ctx, unsigned y) {
         c += (edge(core, a, py_qtr).rgb * .55f + far4.rgb * .45f) * bloom;
       if (has_hal) {
         float hstain = sep_hal ? far4.a : dot(far4.rgb, (RGB){.55f, .35f, .10f});
-        c += (RGB){1.f, .26f, .08f} * (hstain * halation);
+        c += hal_tint * (hstain * halation);
       }
     }
     float gain = 1.f / (1.f + falloff * r2);
     float gain2 = gain * gain;
+    RGB cv = c * gain2;
+    if (has_sat) cv = cinema_apply_sat(cv, sat_k);
     if (linear_direct) {
       // Stay in linear light for the deep canvas; the caller encodes once.
-      row_rgba[4 * x + 0] = clamp_unit_fin(c.r * gain2);
-      row_rgba[4 * x + 1] = clamp_unit_fin(c.g * gain2);
-      row_rgba[4 * x + 2] = clamp_unit_fin(c.b * gain2);
+      row_rgba[4 * x + 0] = clamp_unit_fin(cv.r);
+      row_rgba[4 * x + 1] = clamp_unit_fin(cv.g);
+      row_rgba[4 * x + 2] = clamp_unit_fin(cv.b);
       row_rgba[4 * x + 3] = src_row[x].a;
       continue;
     }
     if (row_bgra) {
-      c = encode_srgb_px((Pixel){c.r * gain2, c.g * gain2, c.b * gain2, 0.f}).rgb;
+      c = encode_srgb_px((Pixel){cv.r, cv.g, cv.b, 0.f}).rgb;
     } else {
       for (int k = 0; k < 3; k++)
-        c[k] = bs_lin_to_srgb(c[k] * gain2);
+        c[k] = bs_lin_to_srgb(cv[k]);
     }
     if (has_tooth) {
       float t4, t9;
@@ -416,8 +435,11 @@ static uint64_t cinema_post_run(uint8_t *dst_bgra, float *dst_rgba, uint32_t w,
   bool has_hal = gp[BS_CINEMA_HALATION] > 0.f;
   bool sep_hal = has_hal && isfinite(gp[BS_CINEMA_HAL_THRESHOLD]) && gp[BS_CINEMA_HAL_THRESHOLD] > 0.f;
   bool glow = gp[BS_CINEMA_BLOOM] > 0.f || has_hal;
+  float sat_k = isfinite(gp[BS_CINEMA_SATURATION])
+      ? fminf(BS_CINEMA_SATURATION_MAX, fmaxf(0.f, gp[BS_CINEMA_SATURATION])) : 1.f;
   if (!glow && !gp[BS_CINEMA_CA] && !gp[BS_CINEMA_VIGNETTE] && !gp[BS_CINEMA_GRAIN] &&
-      !gp[BS_CINEMA_AMB_STRENGTH] && gp[BS_CINEMA_TOOTH] <= BS_CINEMA_TOOTH_MIN)
+      !gp[BS_CINEMA_AMB_STRENGTH] && gp[BS_CINEMA_TOOTH] <= BS_CINEMA_TOOTH_MIN &&
+      sat_k == 1.f)
     return 1;
   if (bs_consume_fault())
     return reject("CinemaGrade compute encoder unavailable");
@@ -493,19 +515,28 @@ static uint64_t cinema_post_run(uint8_t *dst_bgra, float *dst_rgba, uint32_t w,
   GrainRgbSpec grgb = {0};
   if (gp[BS_CINEMA_GRAIN] > 0.f && has_grain_rgb)
     grain_rgb_init(&grgb, (float)w, gsz, gch, seed);
+  bool custom_hal = isfinite(gp[BS_CINEMA_HAL_TINT_R]) && gp[BS_CINEMA_HAL_TINT_R] >= 0.f;
+  RGB hal_tint = custom_hal
+      ? (RGB){
+            fminf(BS_CINEMA_HAL_TINT_MAX, gp[BS_CINEMA_HAL_TINT_R]),
+            isfinite(gp[BS_CINEMA_HAL_TINT_G]) ? fminf(BS_CINEMA_HAL_TINT_MAX, fmaxf(0.f, gp[BS_CINEMA_HAL_TINT_G])) : 0.f,
+            isfinite(gp[BS_CINEMA_HAL_TINT_B]) ? fminf(BS_CINEMA_HAL_TINT_MAX, fmaxf(0.f, gp[BS_CINEMA_HAL_TINT_B])) : 0.f,
+        }
+      : (pyramid ? (RGB){1.f, .095f, .035f} : (RGB){1.f, .26f, .08f});
   unsigned grain_a = hash32(seed);
   CinemaJob job = {
       .src = src, .core = core, .tail = tail,
       .dst_bgra = dst_bgra, .dst_rgba = dst_rgba, .amb_x = amb_x,
       .amb_rgb = (RGB){gp[BS_CINEMA_AMB_R], gp[BS_CINEMA_AMB_G], gp[BS_CINEMA_AMB_B]} *
                  gp[BS_CINEMA_AMB_STRENGTH],
+      .hal_tint = hal_tint,
       .grgb = grgb,
       .w = w, .h = h, .grain_a = grain_a, .grain_b = grain_a ^ 0x85ebca6bu,
       .inv_w = inv_w, .inv_h = inv_h, .aspect = aspect,
       .r2_scale = 4.f / (aspect * aspect + 1.f), .falloff = falloff,
       .bloom = gp[BS_CINEMA_BLOOM], .halation = gp[BS_CINEMA_HALATION],
       .ca = gp[BS_CINEMA_CA], .amb_v = gp[BS_CINEMA_AMB_V], .inv_r2 = inv_r2,
-      .tooth_amt = gp[BS_CINEMA_TOOTH], .grain_amt = gp[BS_CINEMA_GRAIN],
+      .tooth_amt = gp[BS_CINEMA_TOOTH], .grain_amt = gp[BS_CINEMA_GRAIN], .sat_k = sat_k,
       .glow = glow, .pyramid = pyramid, .sep_hal = sep_hal,
       .has_amb = has_amb, .has_grain_rgb = has_grain_rgb,
   };

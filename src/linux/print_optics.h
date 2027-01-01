@@ -318,6 +318,12 @@ static bool print_apply_halation(Raster sum, Raster exposed, const float *p, flo
       { 1.f, .28f, .065f, .30f },
       { 1.f, .095f, .032f, .15f },
   };
+  const bool custom_hal = isfinite(p[BS_CINEMA_HAL_TINT_R]) && p[BS_CINEMA_HAL_TINT_R] >= 0.f;
+  const float custom_rgb[3] = {
+      custom_hal ? print_clamp_pos(p[BS_CINEMA_HAL_TINT_R], BS_CINEMA_HAL_TINT_MAX) : 0.f,
+      custom_hal ? print_clamp_pos(p[BS_CINEMA_HAL_TINT_G], BS_CINEMA_HAL_TINT_MAX) : 0.f,
+      custom_hal ? print_clamp_pos(p[BS_CINEMA_HAL_TINT_B], BS_CINEMA_HAL_TINT_MAX) : 0.f,
+  };
   float raw_th = p[BS_CINEMA_HAL_THRESHOLD] > 0.f ? p[BS_CINEMA_HAL_THRESHOLD] : p[BS_CINEMA_THRESHOLD];
   if (!isfinite(raw_th)) raw_th = raw_th > 0.f ? BS_CINEMA_THRESHOLD_MAX : 0.f;
   float key = raw_th > 1.f ? raw_th : bs_srgb_to_lin(fmaxf(0.f, raw_th));
@@ -366,7 +372,8 @@ static bool print_apply_halation(Raster sum, Raster exposed, const float *p, flo
     }
     print_blur_h(bx, cur, w0, taps, ntaps);
     print_blur_v(by, bx, cur.w, cur.h, w0, taps, ntaps);
-    V tint = v3(hal * dye[j][0] * dye[j][3], hal * dye[j][1] * dye[j][3], hal * dye[j][2] * dye[j][3]);
+    const float *dye_rgb = custom_hal ? custom_rgb : dye[j];
+    V tint = v3(hal * dye_rgb[0] * dye[j][3], hal * dye_rgb[1] * dye[j][3], hal * dye_rgb[2] * dye[j][3]);
     print_emulsion(sum, by, cur.w, cur.h, tint);
     free(bx);
     free(by);
