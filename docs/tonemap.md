@@ -19,7 +19,15 @@ to floating-point RGB with 100 nit nominal white, converts primaries to
 BT.709, applies Hable with a fixed 1000 nit peak and desaturation disabled,
 then encodes limited-range BT.709 with ordered dithering. Very bright and
 out-of-gamut colors can clip. This is a fixed SDR interpretation; it ignores
-mastering, HDR10+ and Dolby Vision adjustments and needs a usable base layer.
+mastering, content light levels, HDR10+, Dolby Vision and HDR Vivid adjustments
+and needs a usable base layer. Conform removes these frame metadata types
+before linearization and preserves display rotation. FFmpeg 6.1.1 accepts
+numeric Dolby Vision and HDR Vivid types even though `ffmpeg -h filter=sidedata`
+omits their names.
+
+When ffprobe omits the ProRes stream range, conform requires every decoded
+frame to report limited range (`tv`). It also checks every SDR output frame.
+Other input codecs still require an explicit stream range.
 
 * Local MOV/MP4, one progressive square-pixel video (4:2:0 8/10-bit or
   4:2:2 10-bit), even dimensions 16–4096, quarter-turn rotation. Auxiliary
