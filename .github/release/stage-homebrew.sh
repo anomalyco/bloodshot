@@ -54,9 +54,7 @@ class Bloodshot < Formula
     depends_on "fontconfig"
     depends_on "freetype"
     depends_on "fribidi"
-    depends_on "glu"
     depends_on "harfbuzz"
-    depends_on "libexif"
     depends_on "libpng"
     depends_on "libx11"
     depends_on "libxcb"
@@ -81,8 +79,8 @@ class Bloodshot < Formula
     else
       libexec.install "bloodshot"
       libs = %w[
-        cairo ffmpeg fontconfig freetype fribidi glu harfbuzz
-        libexif libpng libx11 libxcb libxkbcommon wayland zlib
+        cairo ffmpeg fontconfig freetype fribidi harfbuzz
+        libpng libx11 libxcb libxkbcommon wayland zlib
       ]
       env = { LD_LIBRARY_PATH: libs.map { |name| formula_opt_lib(name).to_s }.join(":") }
       (bin/"bloodshot").write_env_script libexec/"bloodshot", env

@@ -78,6 +78,9 @@ bin_dyn=$(readelf -d "$extract/bloodshot") || die "Could not inspect dynamic sec
 if grep -q '(NEEDED).*\[libwgpu_native\.so' <<< "$bin_dyn"; then
   die "bloodshot dynamically links libwgpu_native.so instead of static libwgpu_native.a."
 fi
+if grep -qE '\(NEEDED\).*\[lib(GLU|exif)\.so' <<< "$bin_dyn"; then
+  die "bloodshot dynamically links libGLU or libexif, which many machines don't have."
+fi
 for lib in "${ffmpeg_libs[@]}"; do
   # shellcheck disable=SC2016
   check_runpath "$extract/lib/$lib" '$ORIGIN'
