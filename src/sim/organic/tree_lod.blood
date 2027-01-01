@@ -1,0 +1,386 @@
+/// Coverage-preserving distance level-of-detail (LOD) for `BotanicalTree`.
+///
+/// For mid (~40–70 m) and far (~70–100+ m) trees, fine lateral twigs are pruned
+/// and bark tube rings/subdivisions are lowered while nearby leaves are grouped
+/// into bounded 3D voxel clusters and emitted as area-compensated crossed
+/// 2-diamond foliage sprays (4 triangles per spray, 8 vertices). Keeping the
+/// original skeleton `nodes` intact preserves the approximate crown silhouette
+/// (with coverage-preserving sprays) and keeps `BotanicalTree.pose_at` wind sway valid at every LOD tier.
+///
+/// Units: SI metres and radians, right-handed Y-up. Pure and deterministic.
+namespace bloodshot
+
+/// Distance level-of-detail tier for `TreeSpec.lod` and `BotanicalTree.at_lod`.
+@derive(Copy, Eq)
+pub enum TreeLod {
+    /// Full hero skeleton, bark rings, and individual cambered leaves (0–40 m).
+    Full
+    /// Mid-distance (~40–70 m): pruned fine twigs, lower-side bark, and
+    /// clustered area-compensated foliage sprays.
+    Mid
+    /// Far-distance (~70–100+ m): trunk and main boughs only, compact bark, and
+    /// larger clustered foliage sprays preserving canopy silhouette coverage.
+    Far
+}
+
+@derive(Copy)
+priv struct CanopyLodPolicy {
+    priv min_order_prune: u32
+    priv min_branch_r: f32
+    priv trunk_r_frac: f32
+    priv max_sides: u32
+    priv cell_span_frac: f32
+    priv cell_min_m: f32
+    priv cell_max_m: f32
+    priv max_per_cluster: u32
+    priv min_width_ratio: f32
+    priv area_gain: f32
+}
+
+priv struct CanopyLeafCluster {
+    priv pos_sum: V3
+    priv fwd_sum: V3
+    priv up_sum: V3
+    priv area_sum: f32
+    priv ratio_sum: f32
+    priv tint_sum: f32
+    priv scorch_sum: f32
+    priv count: u32
+    priv node: u32
+    priv seed: u32
+    priv fallback_fwd: V3
+    priv fallback_up: V3
+}
+
+priv fn canopy_lod_policy(lod: TreeLod) -> CanopyLodPolicy {
+    match lod {
+        .Full => CanopyLodPolicy {
+            min_order_prune: 99u32,
+            min_branch_r: 0.0,
+            trunk_r_frac: 0.0,
+            max_sides: 12u32,
+            cell_span_frac: 0.0,
+            cell_min_m: 0.1,
+            cell_max_m: 0.1,
+            max_per_cluster: 1u32,
+            min_width_ratio: 0.1,
+            area_gain: 1.0,
+        }
+        .Mid => CanopyLodPolicy {
+            min_order_prune: 2u32,
+            min_branch_r: 0.016,
+            trunk_r_frac: 0.09,
+            max_sides: 6u32,
+            cell_span_frac: 0.09,
+            cell_min_m: 0.35,
+            cell_max_m: 1.25,
+            max_per_cluster: 5u32,
+            min_width_ratio: 0.45,
+            area_gain: 1.18,
+        }
+        .Far => CanopyLodPolicy {
+            min_order_prune: 1u32,
+            min_branch_r: 0.028,
+            trunk_r_frac: 0.16,
+            max_sides: 5u32,
+            cell_span_frac: 0.17,
+            cell_min_m: 0.65,
+            cell_max_m: 2.20,
+            max_per_cluster: 14u32,
+            min_width_ratio: 0.58,
+            area_gain: 1.32,
+        }
+    }
+}
+
+// Approximate ratio of actual emitted blade surface area to `length * width`
+// for each `LeafShapeKind` in `tree_foliage.blood`.
+priv fn canopy_lod_shape_area_factor(shape: LeafShapeKind) -> f32 {
+    match shape {
+        .Lobed => 0.66
+        .Palmate => 0.72
+        .Ovate => 0.60
+        .Lanceolate => 0.56
+        .NeedleCluster => 0.68
+    }
+}
+
+priv fn canopy_lod_filter_chains(nodes: [TreeNode], chains: [BotanicalChain], policy: CanopyLodPolicy) -> Vec<BotanicalChain> {
+    let trunk_r = 0.0f32
+    for i in 0..nodes.len() {
+        if nodes[i].order == 0u32 && nodes[i].pipe_radius > trunk_r {
+            trunk_r = nodes[i].pipe_radius
+        }
+    }
+    let cutoff = std.f32.max(policy.min_branch_r, trunk_r * policy.trunk_r_frac)
+    let kept: Vec<BotanicalChain> = []
+    for ci in 0..chains.len() {
+        let ch = chains[ci]
+        if ch.nodes.len() < 2 { continue }
+        let first_idx = ch.nodes[if ch.is_lateral { 1u64 } else { 0u64 }].to_u64()
+        let base_r = nodes[first_idx].pipe_radius
+        if ch.is_lateral && ch.order >= policy.min_order_prune && base_r < cutoff {
+            continue
+        }
+        kept.push(ch.clone())
+    }
+    kept
+}
+
+priv fn canopy_lod_cell_key(p: V3, origin: V3, inv_cell: f32) -> u64 {
+    let ix = std.num.min<u64>(std.f32.floor(std.f32.max(0.0, (p.x - origin.x) * inv_cell)).to_u64(), 0xfffffu64)
+    let iy = std.num.min<u64>(std.f32.floor(std.f32.max(0.0, (p.y - origin.y) * inv_cell)).to_u64(), 0xfffffu64)
+    let iz = std.num.min<u64>(std.f32.floor(std.f32.max(0.0, (p.z - origin.z) * inv_cell)).to_u64(), 0xfffffu64)
+    (ix << 40u64) | (iy << 20u64) | iz
+}
+
+priv fn canopy_lod_rank(lod: TreeLod) -> u32 {
+    match lod {
+        .Full => 0u32
+        .Mid => 1u32
+        .Far => 2u32
+    }
+}
+
+priv fn canopy_lod_cluster_leaves(
+    leaves: [LeafInstance],
+    shape: LeafShapeKind,
+    source_lod: TreeLod,
+    policy: CanopyLodPolicy,
+) -> Vec<LeafInstance> {
+    let n = leaves.len()
+    if n == 0 { return [] }
+    let bmin = leaves[0].position
+    let bmax = bmin
+    for i in 1..n {
+        bmin = bmin.min(leaves[i].position)
+        bmax = bmax.max(leaves[i].position)
+    }
+    let span = std.f32.max(bmax.x - bmin.x, std.f32.max(bmax.y - bmin.y, bmax.z - bmin.z))
+    let cell = std.f32.max(policy.cell_min_m, std.f32.min(policy.cell_max_m, span * policy.cell_span_frac))
+    let inv_cell = 1.0 / cell
+    // Already-reduced trees store crossed 2-diamond sprays (area = L * W) that
+    // already carry `source_lod`'s `area_gain`; divide it out so stepping
+    // Mid -> Far never compounds area compensation.
+    let src_policy = canopy_lod_policy(source_lod)
+    let area_factor = if source_lod == .Full {
+        canopy_lod_shape_area_factor(shape)
+    } else {
+        1.0 / src_policy.area_gain
+    }
+    let cap_per_cluster = if source_lod == .Full {
+        policy.max_per_cluster
+    } else {
+        std.num.max<u32>(2u32, (policy.max_per_cluster + src_policy.max_per_cluster - 1u32) / src_policy.max_per_cluster)
+    }
+
+    let clusters: Vec<CanopyLeafCluster> = []
+    let active_of_cell = Map.new<u64, u64>()
+    for i in 0..n {
+        let lf = leaves[i]
+        let key = canopy_lod_cell_key(lf.position, bmin, inv_cell)
+        let area = std.f32.max(1.0e-6, lf.length * lf.width * area_factor)
+        let ratio = if lf.length > 1.0e-5 { lf.width / lf.length } else { 0.5 }
+        let slot: Option<u64> = match active_of_cell.lookup(key) {
+            .Some(idx) => if clusters[idx].count < cap_per_cluster { .Some(idx) } else { .None }
+            .None => .None
+        }
+        if slot is .Some(idx) {
+            clusters[idx].pos_sum = clusters[idx].pos_sum.add(lf.position)
+            clusters[idx].fwd_sum = clusters[idx].fwd_sum.add(lf.forward)
+            clusters[idx].up_sum = clusters[idx].up_sum.add(lf.up)
+            clusters[idx].area_sum += area
+            clusters[idx].ratio_sum += ratio
+            clusters[idx].tint_sum += lf.tint
+            clusters[idx].scorch_sum += lf.scorch
+            clusters[idx].count += 1u32
+        } else {
+            let new_idx = clusters.len()
+            clusters.push(CanopyLeafCluster {
+                pos_sum: lf.position,
+                fwd_sum: lf.forward,
+                up_sum: lf.up,
+                area_sum: area,
+                ratio_sum: ratio,
+                tint_sum: lf.tint,
+                scorch_sum: lf.scorch,
+                count: 1u32,
+                node: lf.node,
+                seed: lf.seed,
+                fallback_fwd: lf.forward,
+                fallback_up: lf.up,
+            })
+            active_of_cell.insert(key, new_idx)
+        }
+    }
+
+    // Each crossed 2-diamond spray has total triangle area `2 * (0.5 * L * W) = L * W`.
+    let out = Vec.with_capacity<LeafInstance>(clusters.len())
+    for i in 0..clusters.len() {
+        let c = clusters[i]
+        let inv_n = 1.0 / c.count.to_f32()
+        let pos = c.pos_sum.mul(inv_n)
+        let fwd = botanical_safe_unit(c.fwd_sum, botanical_safe_unit(c.fallback_fwd, v3(0.0, 0.0, 1.0)))
+        let up_raw = botanical_safe_unit(c.up_sum, botanical_safe_unit(c.fallback_up, v3(0.0, 1.0, 0.0)))
+        let side_raw = fwd.cross(up_raw)
+        let side = if side_raw.length() > 1.0e-5 { side_raw.unit() } else { botanical_perpendicular(fwd) }
+        let up = side.cross(fwd).unit()
+        let w_ratio = std.f32.max(policy.min_width_ratio, std.f32.min(1.15, c.ratio_sum * inv_n))
+        let target_area = c.area_sum * policy.area_gain
+        let length = std.f32.max(0.01, std.f32.sqrt(target_area / w_ratio))
+        let width = std.f32.max(0.005, length * w_ratio)
+        out.push(LeafInstance {
+            position: pos,
+            forward: fwd,
+            up,
+            length,
+            width,
+            tint: ui.clamp01(c.tint_sum * inv_n),
+            scorch: ui.clamp01(c.scorch_sum * inv_n),
+            azimuth_rad: 0.0,
+            node: c.node,
+            seed: c.seed,
+        })
+    }
+    out
+}
+
+// Emit a crossed 2-diamond foliage spray (8 verts, 4 tris) centered around
+// `spray.position` so the canopy holds silhouette volume from every view angle.
+priv fn canopy_lod_build_sprays(
+    sprays: [LeafInstance],
+    camber: f32,
+    scorch_vals: [f32],
+    keep_vals: [bool],
+    curl_gain: f32,
+) -> BotanicalFoliageBuild {
+    let build = BotanicalFoliageBuild { mesh: Mesh3D {}, leaf_of_vert: [] }
+    let cam = botanical_clamp_finite(camber, 0.02, 0.5, 0.14)
+    let cg = botanical_clamp_finite(curl_gain, 0.0, 1.0, 0.0)
+    let has_keep = keep_vals.len() == sprays.len()
+    let has_scorch = scorch_vals.len() == sprays.len()
+    for i in 0..sprays.len() {
+        if has_keep && !keep_vals[i] { continue }
+        let sp = sprays[i]
+        let sc = if has_scorch { ui.clamp01(scorch_vals[i]) } else { ui.clamp01(sp.scorch) }
+        let eff_cam = std.f32.min(0.85, cam + cg * sc)
+        let len = sp.length * (1.0 - 0.18 * sc)
+        let wid = sp.width * (1.0 - 0.22 * sc)
+        let fwd = botanical_safe_unit(sp.forward, v3(0.0, 0.0, 1.0))
+        let side_raw = fwd.cross(sp.up)
+        let side = if side_raw.length() > 1.0e-6 { side_raw.unit() } else { botanical_perpendicular(fwd) }
+        let up = side.cross(fwd).unit()
+        let hl = 0.5 * len
+        let hw = 0.5 * wid
+        let u_mid = ui.clamp01(sp.tint * (1.0 - 0.75 * sc))
+        let leaf_idx = i.to_u32()
+        for ci in 0..2u64 {
+            // Roll the two diamonds ±0.58 rad (~66° apart) for isotropic coverage.
+            let roll = if ci == 0 { -0.58f32 } else { 0.58f32 }
+            let cr = std.f32.cos(roll)
+            let sr = std.f32.sin(roll)
+            let cside = side.mul(cr).add(up.mul(sr))
+            let cup_n = up.mul(cr).sub(side.mul(sr))
+            let yaw_off = if ci == 0 { -0.18f32 } else { 0.18f32 }
+            let cfwd = botanical_safe_unit(fwd.add(cside.mul(yaw_off)), fwd)
+            let arch = len * eff_cam * 0.45
+            let p_base = sp.position.sub(cfwd.mul(hl)).sub(cup_n.mul(arch * 0.3))
+            let p_left = sp.position.sub(cside.mul(hw)).add(cup_n.mul(arch))
+            let p_right = sp.position.add(cside.mul(hw)).add(cup_n.mul(arch))
+            let p_tip = sp.position.add(cfwd.mul(hl)).sub(cup_n.mul(arch * 0.5))
+            let base = build.mesh.positions.len()
+            botanical_push_leaf_vert(mut build, leaf_idx, p_base, cup_n.sub(cfwd.mul(0.2)), u_mid, 0.0)
+            botanical_push_leaf_vert(mut build, leaf_idx, p_left, cup_n.add(cside.mul(0.25)), ui.clamp01(u_mid - 0.08), 0.5)
+            botanical_push_leaf_vert(mut build, leaf_idx, p_right, cup_n.sub(cside.mul(0.25)), ui.clamp01(u_mid + 0.08), 0.5)
+            botanical_push_leaf_vert(mut build, leaf_idx, p_tip, cup_n.add(cfwd.mul(0.25)), ui.clamp01(u_mid + 0.10), 1.0)
+            // Outward-CCW toward `cup_n` (`cside × cfwd = cup_n`).
+            build.mesh.triangle(base, base + 2, base + 1)
+            build.mesh.triangle(base + 1, base + 2, base + 3)
+        }
+    }
+    build
+}
+
+priv struct CanopyLodBuildArgs {
+    priv pipe: PipeModelOptions
+    priv bark: BarkMeshOptions
+    priv shape: LeafShapeKind
+    priv camber: f32
+    priv source_lod: TreeLod
+    priv lod: TreeLod
+}
+
+priv fn canopy_lod_assemble(
+    move nodes: Vec<TreeNode>,
+    raw_leaves: [LeafInstance],
+    args: CanopyLodBuildArgs,
+) -> BotanicalTree {
+    let policy = canopy_lod_policy(args.lod)
+    let bmin = if nodes.is_empty() { v3(0.0, 0.0, 0.0) } else { nodes[0].position }
+    let bmax = bmin
+    for i in 1..nodes.len() {
+        bmin = bmin.min(nodes[i].position)
+        bmax = bmax.max(nodes[i].position)
+    }
+    let chains = botanical_extract_chains(nodes)
+    let kept_chains = canopy_lod_filter_chains(nodes, chains, policy)
+    let lod_bark = BarkMeshOptions {
+        max_sides: std.num.min<u32>(std.num.max<u32>(3u32, args.bark.max_sides), policy.max_sides),
+        min_sides: 3u32,
+        subdivisions: 1u32,
+        ridge_depth: 0.0,
+        ..args.bark
+    }
+    let bark_build = botanical_extrude_bark(nodes, kept_chains, args.pipe, lod_bark)
+    let sprays = canopy_lod_cluster_leaves(raw_leaves, args.shape, args.source_lod, policy)
+    let empty_f: Vec<f32> = []
+    let empty_b: Vec<bool> = []
+    let fol_build = canopy_lod_build_sprays(sprays, args.camber, empty_f, empty_b, 0.0)
+    BotanicalTree {
+        nodes,
+        leaves: sprays,
+        bark: bark_build.mesh,
+        foliage: fol_build.mesh,
+        bounds_min: bmin,
+        bounds_max: bmax,
+        height_m: std.f32.max(0.0, bmax.y - bmin.y),
+        leaf_shape: args.shape,
+        leaf_camber: args.camber,
+        lod: args.lod,
+        pipe_options: args.pipe,
+        bark_options: args.bark,
+        bark_binds: bark_build.binds,
+        foliage_leaf_of_vert: fol_build.leaf_of_vert,
+    }
+}
+
+priv fn botanical_build_tree_lod(buds: [Bud3D], spec: TreeSpec) -> BotanicalTree {
+    let nodes = botanical_build_nodes(buds, spec.pipe)
+    let chains = botanical_extract_chains(nodes)
+    let raw_leaves = botanical_place_leaves(nodes, chains, spec.foliage)
+    canopy_lod_assemble(move nodes, raw_leaves, CanopyLodBuildArgs {
+        pipe: spec.pipe,
+        bark: spec.bark,
+        shape: spec.foliage.shape,
+        camber: spec.foliage.camber,
+        source_lod: .Full,
+        lod: spec.lod,
+    })
+}
+
+/// Derive a coverage-preserving `Mid` or `Far` `BotanicalTree` from an existing
+/// grown tree without re-running space colonization, preserving the tree's
+/// authored pipe-model and bark options. Reduced trees cannot recover finer
+/// detail: returns a clone when `lod` is not coarser than `tree.lod` (so
+/// repeated calls are idempotent and `Mid -> Far` never compounds area gain).
+pub fn BotanicalTree.at_lod(tree: BotanicalTree, lod: TreeLod) -> BotanicalTree {
+    if canopy_lod_rank(lod) <= canopy_lod_rank(tree.lod) { return tree.clone() }
+    canopy_lod_assemble(tree.nodes.clone(), tree.leaves, CanopyLodBuildArgs {
+        pipe: tree.pipe_options,
+        bark: tree.bark_options,
+        shape: tree.leaf_shape,
+        camber: tree.leaf_camber,
+        source_lod: tree.lod,
+        lod,
+    })
+}

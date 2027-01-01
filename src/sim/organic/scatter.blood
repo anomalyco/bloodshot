@@ -1,0 +1,523 @@
+/// Deterministic, area-weighted surface scatter over any `Mesh3D`.
+///
+/// Supports `PoissonDisk` (minimum-spacing dart throwing accelerated by a flat
+/// chained 3D spatial hash) and `Clumped` (two-stage parent-cluster + on-surface
+/// child sampling for natural wild groupings), with slope, height, AABB bounds,
+/// spherical/box exclusion zones, per-vertex weights, an optional per-point
+/// density callback, normal-alignment blend, random tilt/yaw, uniform scale
+/// range, variant index, and deterministic per-instance seed.
+///
+/// Units: SI metres and radians, right-handed Y-up. Pure and deterministic.
+namespace bloodshot
+
+/// Placement distribution policy for `Mesh3D.scatter`.
+@derive(Copy)
+pub enum ScatterMode {
+    /// Enforce at least `min_spacing_m` Euclidean distance between every pair
+    /// of accepted instances (`<= 0` disables spacing rejection).
+    PoissonDisk { min_spacing_m: f32 }
+    /// Two-stage parent-cluster + on-surface child sampling for natural wild
+    /// groupings. `min_spacing_m` enforces minimum spacing among all accepted
+    /// instances (`<= 0` allows overlap).
+    Clumped {
+        cluster_count: u32
+        cluster_radius_m: f32
+        min_spacing_m: f32
+    }
+}
+
+/// Region where `Mesh3D.scatter` must not place any instance.
+@derive(Copy)
+pub enum ScatterExclusion {
+    /// Exclude points within `radius_m` of `center` (inclusive).
+    Sphere { center: V3, radius_m: f32 }
+    /// Exclude points inside an axis-aligned bounding box (inclusive).
+    Box { bounds: Bounds }
+}
+
+/// One placed surface-scatter instance ready for `Scene3D.instance` or
+/// `Assembly.scatter` (64 bytes, `Copy`).
+@derive(Copy)
+pub struct ScatterSample {
+    /// Right-handed pose combining position, aligned/tilted/yawed orientation
+    /// (`+Y` up), and uniform instance scale.
+    pub transform: Transform3D
+    /// Uniform scale factor baked into `transform`.
+    pub scale: f32
+    /// Chosen prototype variant index in `0..max(1, variant_count)`.
+    pub variant: u32
+    /// Deterministic per-instance seed for downstream tint or wind phase.
+    pub seed: u64
+}
+
+/// Declarative specification for `Mesh3D.scatter`.
+pub struct SurfaceScatterSpec {
+    /// Target maximum number of emitted instances.
+    pub count: u32 = 64
+    /// Placement distribution (`PoissonDisk` or `Clumped`).
+    pub mode: ScatterMode = .PoissonDisk { min_spacing_m: 0.25 }
+    /// Minimum surface `normal.y` (cosine of max slope from `+Y`, in `[-1, 1]`).
+    pub min_normal_y: f32 = 0.0
+    /// Maximum surface `normal.y` (in `[-1, 1]`).
+    pub max_normal_y: f32 = 1.0
+    /// Optional minimum `y` height in metres.
+    pub min_height_m: Option<f32> = .None
+    /// Optional maximum `y` height in metres.
+    pub max_height_m: Option<f32> = .None
+    /// Optional axis-aligned bounding box restricting accepted sample positions.
+    pub bounds: Option<Bounds> = .None
+    /// Spherical and box exclusion zones (inclusive).
+    pub exclusions: Vec<ScatterExclusion> = []
+    /// Optional per-vertex density weights in `[0, 1]` (applied when
+    /// `vertex_weights.len() == mesh.positions.len()`).
+    pub vertex_weights: Vec<f32> = []
+    /// Optional capture-free per-point `(position, unit_normal) -> weight` mask
+    /// in `[0, 1]` (clamped; `<= 0` rejects, `>= 1` always accepts).
+    pub density: Option<fn(V3, V3) -> f32> = .None
+    /// Blend between world `+Y` (`0.0`) and the surface normal (`1.0`).
+    pub align_to_normal: f32 = 0.25
+    /// Maximum random tilt away from the aligned up axis in radians (`0..=π/2`).
+    pub max_tilt_rad: f32 = 0.12
+    /// Maximum random yaw around the aligned up axis in radians (`0..=2π`).
+    pub max_yaw_rad: f32 = 6.2831853
+    /// Minimum uniform instance scale (clamped `>= 0.0001`).
+    pub scale_min: f32 = 0.8
+    /// Maximum uniform instance scale (clamped `>= scale_min`).
+    pub scale_max: f32 = 1.2
+    /// Number of prototype variants (`0` is treated as `1`).
+    pub variant_count: u32 = 1
+    /// Candidate draw budget multiplier per requested instance (clamped `1..=256`).
+    pub max_attempts_per_sample: u32 = 32
+    /// Deterministic RNG seed.
+    pub seed: u64 = 1
+}
+
+@derive(Copy)
+priv struct ScatterCandidate {
+    priv pos: V3
+    priv normal: V3
+    priv weight: f32
+}
+
+priv struct ScatterTriTable {
+    priv tris: Vec<u32>
+    priv cdf: Vec<f64>
+    priv total: f64
+    priv bmin: V3
+    priv bmax: V3
+    priv has_normals: bool
+    priv has_weights: bool
+}
+
+// Flat chained 3D spatial hash storing `index + 1` (`0` = empty) for O(1)
+// minimum-distance queries without per-cell heap allocations.
+priv struct ScatterSpatialHash {
+    priv origin: V3
+    priv cell: f64
+    priv min_d2: f64
+    priv mask: u64
+    priv head: Vec<u32>
+    priv next: Vec<u32>
+    priv points: Vec<V3>
+}
+
+priv fn scatter_next_u64(mut state: u64) -> u64 {
+    let out = botanical_hash_u64(state)
+    state = state.wrapping_add(0x9e37_79b9_7f4a_7c15u64)
+    out
+}
+
+priv fn scatter_clean_spacing(min_spacing_m: f32) -> f32 {
+    if std.f32.is_finite(min_spacing_m) && min_spacing_m > 0.0 { min_spacing_m } else { 0.0 }
+}
+
+priv fn scatter_cap_for_spacing(want: u64, table: ScatterTriTable, spacing: f32) -> u64 {
+    if spacing <= 0.0 || want <= 1u64 { return want }
+    let dx = table.bmax.x.to_f64() - table.bmin.x.to_f64()
+    let dy = table.bmax.y.to_f64() - table.bmin.y.to_f64()
+    let dz = table.bmax.z.to_f64() - table.bmin.z.to_f64()
+    let d = spacing.to_f64()
+    if dx * dx + dy * dy + dz * dz < d * d { 1u64 } else { want }
+}
+
+priv fn scatter_next_f64(mut state: u64) -> f64 {
+    (scatter_next_u64(mut state) >> 11u64).to_f64() * (1.0 / 9007199254740992.0)
+}
+
+priv fn scatter_next_f32(mut state: u64) -> f32 {
+    scatter_next_f64(mut state).to_f32()
+}
+
+priv fn scatter_v3_finite(v: V3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+priv fn scatter_weight_clean(w: f32) -> f32 {
+    if std.f32.is_finite(w) { ui.clamp01(w) } else { 0.0 }
+}
+
+priv fn scatter_cdf_pick(cdf: [f64], target: f64) -> u64 {
+    let lo = 0u64
+    let hi = cdf.len() - 1
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if cdf[mid] <= target { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn scatter_hash_new(origin: V3, min_spacing: f32, expected: u64) -> ScatterSpatialHash {
+    if !(min_spacing > 0.0) || !std.f32.is_finite(min_spacing) {
+        return ScatterSpatialHash {
+            origin,
+            cell: 0.0,
+            min_d2: 0.0,
+            mask: 0u64,
+            head: [],
+            next: [],
+            points: [],
+        }
+    }
+    let cap = 64u64
+    let want = std.num.min<u64>(std.num.max<u64>(64u64, expected.saturating_mul(2u64)), 1u64 << 20u64)
+    while cap < want { cap = cap << 1u64 }
+    let d = min_spacing.to_f64()
+    ScatterSpatialHash {
+        origin,
+        cell: d,
+        min_d2: d * d,
+        mask: cap - 1,
+        head: Vec.filled<u32>(cap, 0u32),
+        next: Vec.with_capacity<u32>(expected),
+        points: Vec.with_capacity<V3>(expected),
+    }
+}
+
+priv fn scatter_cell_coord(delta: f64, cell: f64) -> u64 {
+    let f = std.f64.floor(delta / cell)
+    if f <= 0.0 || !std.f64.is_finite(f) { return 0u64 }
+    if f >= 1.0e9 { return 1_000_000_000u64 }
+    f.to_u64()
+}
+
+priv fn scatter_bucket_of(cx: u64, cy: u64, cz: u64, mask: u64) -> u64 {
+    let h = cx.wrapping_mul(0x9e3779b185ebca87) ^
+        cy.wrapping_mul(0xc2b2ae3d27d4eb4f) ^
+        cz.wrapping_mul(0x165667b19e3779f9)
+    botanical_hash_u64(h) & mask
+}
+
+priv fn scatter_hash_has_near(grid: ScatterSpatialHash, p: V3) -> bool {
+    if grid.min_d2 <= 0.0 { return false }
+    let cx = scatter_cell_coord(p.x.to_f64() - grid.origin.x.to_f64(), grid.cell)
+    let cy = scatter_cell_coord(p.y.to_f64() - grid.origin.y.to_f64(), grid.cell)
+    let cz = scatter_cell_coord(p.z.to_f64() - grid.origin.z.to_f64(), grid.cell)
+    let x0 = if cx == 0 { 0u64 } else { cx - 1 }
+    let y0 = if cy == 0 { 0u64 } else { cy - 1 }
+    let z0 = if cz == 0 { 0u64 } else { cz - 1 }
+    let px = p.x.to_f64()
+    let py = p.y.to_f64()
+    let pz = p.z.to_f64()
+    for ix in x0..=(cx + 1) {
+        for iy in y0..=(cy + 1) {
+            for iz in z0..=(cz + 1) {
+                let slot = grid.head[scatter_bucket_of(ix, iy, iz, grid.mask)]
+                while slot != 0u32 {
+                    let idx = (slot - 1u32).to_u64()
+                    let q = grid.points[idx]
+                    let dx = px - q.x.to_f64()
+                    let dy = py - q.y.to_f64()
+                    let dz = pz - q.z.to_f64()
+                    if dx * dx + dy * dy + dz * dz < grid.min_d2 { return true }
+                    slot = grid.next[idx]
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn scatter_hash_insert(mut grid: ScatterSpatialHash, p: V3) {
+    if grid.min_d2 <= 0.0 { return }
+    let cx = scatter_cell_coord(p.x.to_f64() - grid.origin.x.to_f64(), grid.cell)
+    let cy = scatter_cell_coord(p.y.to_f64() - grid.origin.y.to_f64(), grid.cell)
+    let cz = scatter_cell_coord(p.z.to_f64() - grid.origin.z.to_f64(), grid.cell)
+    let b = scatter_bucket_of(cx, cy, cz, grid.mask)
+    let idx = grid.points.len().to_u32()
+    grid.next.push(grid.head[b])
+    grid.points.push(p)
+    grid.head[b] = idx + 1u32
+}
+
+priv fn scatter_tri_aabb_ok(lo: V3, hi: V3, spec: SurfaceScatterSpec) -> bool {
+    if spec.min_height_m is .Some(ymin) {
+        if std.f32.is_finite(ymin) && hi.y < ymin { return false }
+    }
+    if spec.max_height_m is .Some(ymax) {
+        if std.f32.is_finite(ymax) && lo.y > ymax { return false }
+    }
+    if spec.bounds is .Some(box) {
+        if box.is_empty() { return false }
+        let blo = box.lo()
+        let bhi = box.hi()
+        if hi.x < blo.x || lo.x > bhi.x || hi.y < blo.y || lo.y > bhi.y || hi.z < blo.z || lo.z > bhi.z {
+            return false
+        }
+    }
+    true
+}
+
+priv fn scatter_build_table(mesh: Mesh3D, spec: SurfaceScatterSpec) -> ScatterTriTable {
+    let nv = mesh.positions.len()
+    let ni = mesh.indices.len()
+    let has_normals = mesh.normals.len() == nv
+    let has_weights = spec.vertex_weights.len() == nv && nv > 0
+    let tris: Vec<u32> = []
+    let cdf: Vec<f64> = []
+    let total = 0.0f64
+    let bmin = v3(0.0, 0.0, 0.0)
+    let bmax = v3(0.0, 0.0, 0.0)
+    let has_any = false
+    let tri_count = ni / 3
+    for ti in 0..tri_count {
+        let ia = mesh.indices[ti * 3].to_u64()
+        let ib = mesh.indices[ti * 3 + 1].to_u64()
+        let ic = mesh.indices[ti * 3 + 2].to_u64()
+        if ia >= nv || ib >= nv || ic >= nv { continue }
+        let a = mesh.positions[ia]
+        let b = mesh.positions[ib]
+        let c = mesh.positions[ic]
+        if !scatter_v3_finite(a) || !scatter_v3_finite(b) || !scatter_v3_finite(c) { continue }
+        let lo = a.min(b).min(c)
+        let hi = a.max(b).max(c)
+        if !scatter_tri_aabb_ok(lo, hi, spec) { continue }
+        let area = 0.5 * b.sub(a).cross(c.sub(a)).length().to_f64()
+        if !(area > 1.0e-18) || !std.f64.is_finite(area) { continue }
+        let w = if has_weights {
+            let wa = scatter_weight_clean(spec.vertex_weights[ia])
+            let wb = scatter_weight_clean(spec.vertex_weights[ib])
+            let wc = scatter_weight_clean(spec.vertex_weights[ic])
+            std.f32.max(wa, std.f32.max(wb, wc)).to_f64()
+        } else {
+            1.0f64
+        }
+        if w <= 0.0 { continue }
+        total += area * w
+        tris.push(ti.to_u32())
+        cdf.push(total)
+        if !has_any {
+            bmin = lo
+            bmax = hi
+            has_any = true
+        } else {
+            bmin = bmin.min(lo)
+            bmax = bmax.max(hi)
+        }
+    }
+    ScatterTriTable { tris, cdf, total, bmin, bmax, has_normals, has_weights }
+}
+
+priv fn scatter_eval_bary(
+    mesh: Mesh3D,
+    table: ScatterTriTable,
+    weights: [f32],
+    tri_idx: u64,
+    bary: V3,
+) -> ScatterCandidate {
+    let ia = mesh.indices[tri_idx * 3].to_u64()
+    let ib = mesh.indices[tri_idx * 3 + 1].to_u64()
+    let ic = mesh.indices[tri_idx * 3 + 2].to_u64()
+    let a = mesh.positions[ia]
+    let b = mesh.positions[ib]
+    let c = mesh.positions[ic]
+    let pos = a.mul(bary.x).add(b.mul(bary.y)).add(c.mul(bary.z))
+    let face_n = botanical_safe_unit(b.sub(a).cross(c.sub(a)), v3(0.0, 1.0, 0.0))
+    let normal = if table.has_normals {
+        let na = mesh.normals[ia]
+        let nb = mesh.normals[ib]
+        let nc = mesh.normals[ic]
+        let interp = na.mul(bary.x).add(nb.mul(bary.y)).add(nc.mul(bary.z))
+        botanical_safe_unit(interp, face_n)
+    } else {
+        face_n
+    }
+    let weight = if table.has_weights {
+        let wa = scatter_weight_clean(weights[ia])
+        let wb = scatter_weight_clean(weights[ib])
+        let wc = scatter_weight_clean(weights[ic])
+        let wmax = std.f32.max(wa, std.f32.max(wb, wc))
+        let wi = wa * bary.x + wb * bary.y + wc * bary.z
+        if wmax > 0.0 { ui.clamp01(wi / wmax) } else { 0.0 }
+    } else {
+        1.0f32
+    }
+    ScatterCandidate { pos, normal, weight }
+}
+
+priv fn scatter_sample_tri_bary(mut rng: u64) -> V3 {
+    let r1 = std.f32.sqrt(scatter_next_f32(mut rng))
+    let r2 = scatter_next_f32(mut rng)
+    v3(1.0 - r1, r1 * (1.0 - r2), r1 * r2)
+}
+
+priv fn scatter_is_excluded(p: V3, exclusions: [ScatterExclusion]) -> bool {
+    for i in 0..exclusions.len() {
+        match exclusions[i] {
+            .Sphere { center, radius_m } => {
+                if std.f32.is_finite(radius_m) && radius_m >= 0.0 && scatter_v3_finite(center) {
+                    let dx = p.x.to_f64() - center.x.to_f64()
+                    let dy = p.y.to_f64() - center.y.to_f64()
+                    let dz = p.z.to_f64() - center.z.to_f64()
+                    let rr = radius_m.to_f64()
+                    if dx * dx + dy * dy + dz * dz <= rr * rr { return true }
+                }
+            }
+            .Box { bounds } => {
+                if bounds.contains(p) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn scatter_accepts_candidate(cand: ScatterCandidate, spec: SurfaceScatterSpec, mut rng: u64) -> bool {
+    if !scatter_v3_finite(cand.pos) || !scatter_v3_finite(cand.normal) { return false }
+    let ny_lo = botanical_clamp_finite(spec.min_normal_y, -1.0, 1.0, 0.0)
+    let ny_hi = botanical_clamp_finite(spec.max_normal_y, -1.0, 1.0, 1.0)
+    if cand.normal.y < ny_lo || cand.normal.y > ny_hi { return false }
+    if spec.min_height_m is .Some(ymin) {
+        if std.f32.is_finite(ymin) && cand.pos.y < ymin { return false }
+    }
+    if spec.max_height_m is .Some(ymax) {
+        if std.f32.is_finite(ymax) && cand.pos.y > ymax { return false }
+    }
+    if spec.bounds is .Some(box) {
+        if !box.contains(cand.pos) { return false }
+    }
+    if scatter_is_excluded(cand.pos, spec.exclusions) { return false }
+    if cand.weight < 1.0 && scatter_next_f32(mut rng) >= cand.weight { return false }
+    if spec.density is .Some(mask_fn) {
+        let dw = scatter_weight_clean(mask_fn(cand.pos, cand.normal))
+        if dw <= 0.0 { return false }
+        if dw < 1.0 && scatter_next_f32(mut rng) >= dw { return false }
+    }
+    true
+}
+
+priv fn scatter_make_sample(cand: ScatterCandidate, spec: SurfaceScatterSpec, mut rng: u64) -> ScatterSample {
+    let inst_seed = scatter_next_u64(mut rng)
+    let blend = botanical_clamp_finite(spec.align_to_normal, 0.0, 1.0, 0.25)
+    let up_raw = v3(0.0, 1.0 - blend, 0.0).add(cand.normal.mul(blend))
+    let up = if up_raw.length() > 1.0e-5 { up_raw.unit() } else { cand.normal }
+    let max_tilt = botanical_clamp_finite(spec.max_tilt_rad, 0.0, 0.5 * std.f32.PI, 0.12)
+    let max_yaw = botanical_clamp_finite(spec.max_yaw_rad, 0.0, std.f32.TAU, std.f32.TAU)
+    let yaw = botanical_unit_f32(inst_seed ^ 0x11) * max_yaw
+    let tilt_az = botanical_unit_f32(inst_seed ^ 0x23) * std.f32.TAU
+    let tilt_ang = botanical_unit_f32(inst_seed ^ 0x37) * max_tilt
+    let s_lo = botanical_clamp_finite(spec.scale_min, 0.0001, 1.0e4, 0.8)
+    let s_hi = botanical_clamp_finite(spec.scale_max, s_lo, 1.0e4, std.f32.max(s_lo, 1.2))
+    let scale = s_lo + (s_hi - s_lo) * botanical_unit_f32(inst_seed ^ 0x4d)
+    let vc = std.num.max<u32>(1u32, spec.variant_count).to_u64()
+    let variant = (botanical_hash_u64(inst_seed ^ 0x5f) % vc).to_u32()
+    let pose = Transform3D.align_y(cand.pos, up)
+        .yaw(tilt_az)
+        .pitch(tilt_ang)
+        .yaw(yaw - tilt_az)
+        .scaled(scale, scale, scale)
+    ScatterSample { transform: pose, scale, variant, seed: inst_seed }
+}
+
+/// Scatter up to `spec.count` deterministic, instancing-ready `ScatterSample`s
+/// across the surface of `mesh`.
+pub fn Mesh3D.scatter(mesh: Mesh3D, spec: SurfaceScatterSpec) -> Vec<ScatterSample> {
+    let want = spec.count.to_u64()
+    if want == 0 || mesh.positions.is_empty() || mesh.indices.len() < 3 { return [] }
+    let table = scatter_build_table(mesh, spec)
+    if table.tris.is_empty() || table.total <= 0.0 { return [] }
+
+    let mult = std.num.clamp<u32>(spec.max_attempts_per_sample, 1u32, 256u32).to_u64()
+    let budget = want.saturating_mul(mult)
+    let rng = botanical_hash_u64(spec.seed ^ 0x6a09e667f3bcc908)
+    let out = Vec.with_capacity<ScatterSample>(want)
+
+    match spec.mode {
+        .PoissonDisk { min_spacing_m } => {
+            let spacing = scatter_clean_spacing(min_spacing_m)
+            let goal = scatter_cap_for_spacing(want, table, spacing)
+            let grid = scatter_hash_new(table.bmin, spacing, goal)
+            let attempts = 0u64
+            while out.len() < goal && attempts < budget {
+                attempts += 1
+                let pick = scatter_cdf_pick(table.cdf, scatter_next_f64(mut rng) * table.total)
+                let ti = table.tris[pick].to_u64()
+                let cand = scatter_eval_bary(mesh, table, spec.vertex_weights, ti, scatter_sample_tri_bary(mut rng))
+                if scatter_hash_has_near(grid, cand.pos) { continue }
+                if !scatter_accepts_candidate(cand, spec, mut rng) { continue }
+                scatter_hash_insert(mut grid, cand.pos)
+                out.push(scatter_make_sample(cand, spec, mut rng))
+            }
+        }
+        .Clumped { cluster_count, cluster_radius_m, min_spacing_m } => {
+            let spacing = scatter_clean_spacing(min_spacing_m)
+            let goal = scatter_cap_for_spacing(want, table, spacing)
+            let k_want = std.num.clamp<u64>(cluster_count.to_u64(), 1u64, goal)
+            let radius = botanical_clamp_finite(cluster_radius_m, 0.0005, 1.0e5, 0.5)
+            let clusters = Vec.with_capacity<ScatterCluster>(k_want)
+            let parent_budget = k_want.saturating_mul(mult)
+            let pa = 0u64
+            while clusters.len() < k_want && pa < parent_budget {
+                pa += 1
+                let pick = scatter_cdf_pick(table.cdf, scatter_next_f64(mut rng) * table.total)
+                let ti = table.tris[pick].to_u64()
+                let cand = scatter_eval_bary(mesh, table, spec.vertex_weights, ti, scatter_sample_tri_bary(mut rng))
+                if !scatter_accepts_candidate(cand, spec, mut rng) { continue }
+                clusters.push(ScatterCluster { center: cand.pos, normal: cand.normal })
+            }
+            if clusters.is_empty() { return out }
+            let tgrid = scatter_build_tri_grid(mesh, table, radius)
+            let grid = scatter_hash_new(table.bmin, spacing, goal)
+            let quotas = Vec.filled<u64>(clusters.len(), 0u64)
+            for _ in 0..goal {
+                let ci = scatter_next_u64(mut rng) % clusters.len()
+                quotas[ci] += 1u64
+            }
+            let buf = ScatterLocalBuf {
+                center: v3(0.0, 0.0, 0.0),
+                normal: v3(0.0, 1.0, 0.0),
+                radius,
+                tris: [],
+                cdf: [],
+                total: 0.0,
+                use_projection: false,
+                use_global: tgrid.use_global,
+            }
+            let attempts = 0u64
+            let carry = 0u64
+            for pass in 0..2u64 {
+                if out.len() >= goal || attempts >= budget { break }
+                for ci in 0..clusters.len() {
+                    if out.len() >= goal || attempts >= budget { break }
+                    let want_c = if pass == 0u64 { quotas[ci] } else { std.num.min<u64>(carry, goal - out.len()) }
+                    if want_c == 0u64 { continue }
+                    scatter_fill_local_buf(mesh, table, tgrid, clusters[ci], mut buf)
+                    let got_c = 0u64
+                    let cap_c = std.num.min<u64>(budget - attempts, want_c.saturating_mul(mult))
+                    let used_c = 0u64
+                    while got_c < want_c && used_c < cap_c && out.len() < goal {
+                        used_c += 1u64
+                        attempts += 1u64
+                        let drawn = scatter_draw_cluster_child(mesh, table, spec, buf, mut rng)
+                        let .Some(cand) = drawn else { continue }
+                        if scatter_hash_has_near(grid, cand.pos) { continue }
+                        if !scatter_accepts_candidate(cand, spec, mut rng) { continue }
+                        scatter_hash_insert(mut grid, cand.pos)
+                        out.push(scatter_make_sample(cand, spec, mut rng))
+                        got_c += 1u64
+                    }
+                    if pass == 0u64 { carry += want_c - got_c } else { carry -= got_c }
+                }
+            }
+        }
+    }
+    out
+}

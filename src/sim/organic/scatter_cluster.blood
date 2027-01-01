@@ -1,0 +1,420 @@
+/// Bounded-memory spatial indexing and single-buffer local sampling for
+/// `ScatterMode.Clumped` in `Mesh3D.scatter`.
+///
+/// Stores only 24-byte `ScatterCluster` anchors (`O(K)`), builds at most one
+/// `O(T)` centroid spatial hash (skipped when `radius >= 0.45 * diag`, sharing
+/// the global CDF directly), and reuses a single `ScatterLocalBuf` across all
+/// clusters so overlapping clusters never retain `O(K * T)` vectors.
+namespace bloodshot
+
+@derive(Copy)
+priv struct ScatterCluster {
+    priv center: V3
+    priv normal: V3
+}
+
+@derive(Copy)
+priv struct ScatterBvhNode {
+    priv lo: V3
+    priv hi: V3
+    /// Leaf (`count > 0`): start index in `large_tris`.
+    /// Internal (`count == 0`): left child index (right child is `first + 1`).
+    priv first: u32
+    priv count: u32
+}
+
+@derive(Copy)
+priv struct ScatterBvhItem {
+    priv lo: V3
+    priv hi: V3
+    priv entry: u32
+}
+
+// Single O(T) centroid spatial hash over eligible triangles for `Clumped` mode,
+// paired with a flat-array AABB BVH over oversized triangles (`half-extent > 0.99 * radius`)
+// so small cluster radii on coarse terrain are typically O(log L + hits) per cluster (O(L) worst case for heavily overlapping bounds).
+priv struct ScatterTriGrid {
+    priv origin: V3
+    priv cell: f64
+    priv mask: u64
+    priv head: Vec<u32>
+    priv next: Vec<u32>
+    priv large_tris: Vec<u32>
+    priv large_bvh: Vec<ScatterBvhNode>
+    priv use_global: bool
+}
+
+// Single scratch buffer reused across clusters (never retained per cluster).
+priv struct ScatterLocalBuf {
+    priv center: V3
+    priv normal: V3
+    priv radius: f32
+    priv tris: Vec<u32>
+    priv cdf: Vec<f64>
+    priv total: f64
+    priv use_projection: bool
+    priv use_global: bool
+}
+
+priv fn scatter_tri_weight(table: ScatterTriTable, entry: u64) -> f64 {
+    if entry == 0u64 { table.cdf[0] } else { table.cdf[entry] - table.cdf[entry - 1] }
+}
+
+priv fn scatter_build_tri_grid(mesh: Mesh3D, table: ScatterTriTable, radius: f32) -> ScatterTriGrid {
+    let dx = table.bmax.x.to_f64() - table.bmin.x.to_f64()
+    let dy = table.bmax.y.to_f64() - table.bmin.y.to_f64()
+    let dz = table.bmax.z.to_f64() - table.bmin.z.to_f64()
+    let diag = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    let r64 = radius.to_f64()
+    let n = table.tris.len()
+    // When a cluster covers most/all of the mesh, share the global CDF directly
+    // (zero extra memory and O(log T) sampling per draw).
+    if r64 >= diag * 0.45 || n <= 32u64 {
+        return ScatterTriGrid {
+            origin: table.bmin,
+            cell: 0.0,
+            mask: 0u64,
+            head: [],
+            next: [],
+            large_tris: [],
+            large_bvh: [],
+            use_global: r64 >= diag * 0.45,
+        }
+    }
+    let cap = 64u64
+    let want = std.num.min<u64>(std.num.max<u64>(64u64, n), 1u64 << 20u64)
+    while cap < want { cap = cap << 1u64 }
+    let mask = cap - 1
+    let cell = r64 * 2.0
+    let max_half = r64 * 0.99
+    let head = Vec.filled<u32>(cap, 0u32)
+    let next = Vec.filled<u32>(n, 0u32)
+    let large_tris: Vec<u32> = []
+    for i in 0..n {
+        let base = table.tris[i].to_u64() * 3
+        let a = mesh.positions[mesh.indices[base].to_u64()]
+        let b = mesh.positions[mesh.indices[base + 1].to_u64()]
+        let c = mesh.positions[mesh.indices[base + 2].to_u64()]
+        let lo = a.min(b).min(c)
+        let hi = a.max(b).max(c)
+        let hx = 0.5 * (hi.x.to_f64() - lo.x.to_f64())
+        let hy = 0.5 * (hi.y.to_f64() - lo.y.to_f64())
+        let hz = 0.5 * (hi.z.to_f64() - lo.z.to_f64())
+        if hx > max_half || hy > max_half || hz > max_half {
+            large_tris.push(i.to_u32())
+        } else {
+            let mx = 0.5 * (lo.x.to_f64() + hi.x.to_f64()) - table.bmin.x.to_f64()
+            let my = 0.5 * (lo.y.to_f64() + hi.y.to_f64()) - table.bmin.y.to_f64()
+            let mz = 0.5 * (lo.z.to_f64() + hi.z.to_f64()) - table.bmin.z.to_f64()
+            let bk = scatter_bucket_of(
+                scatter_cell_coord(mx, cell),
+                scatter_cell_coord(my, cell),
+                scatter_cell_coord(mz, cell),
+                mask,
+            )
+            next[i] = head[bk]
+            head[bk] = i.to_u32() + 1u32
+        }
+    }
+    let large_bvh = scatter_build_large_bvh(mesh, table, mut large_tris)
+    ScatterTriGrid { origin: table.bmin, cell, mask, head, next, large_tris, large_bvh, use_global: false }
+}
+
+priv fn scatter_aabb_hits_sphere(lo: V3, hi: V3, center: V3, r2: f64) -> bool {
+    let clamped = center.clamp(lo, hi)
+    let dx = clamped.x.to_f64() - center.x.to_f64()
+    let dy = clamped.y.to_f64() - center.y.to_f64()
+    let dz = clamped.z.to_f64() - center.z.to_f64()
+    dx * dx + dy * dy + dz * dz <= r2
+}
+
+priv fn scatter_bvh_axis(v: V3, axis: u32) -> f32 {
+    if axis == 0u32 { v.x } else if axis == 1u32 { v.y } else { v.z }
+}
+
+priv fn scatter_bvh_span_bounds(items: [ScatterBvhItem], start: u64, end: u64) -> (V3, V3) {
+    let lo = items[start].lo
+    let hi = items[start].hi
+    for i in (start + 1)..end {
+        lo = lo.min(items[i].lo)
+        hi = hi.max(items[i].hi)
+    }
+    (lo, hi)
+}
+
+// Iterative midpoint-split AABB BVH (depth capped at 48 so a 64-entry stack
+// suffices for allocation-free traversal). Reorders `large_tris` in place.
+priv fn scatter_build_large_bvh(mesh: Mesh3D, table: ScatterTriTable, mut large_tris: Vec<u32>) -> Vec<ScatterBvhNode> {
+    let n = large_tris.len()
+    if n <= 16u64 { return [] }
+    let items = Vec.with_capacity<ScatterBvhItem>(n)
+    for i in 0..n {
+        let entry = large_tris[i]
+        let base = table.tris[entry.to_u64()].to_u64() * 3
+        let a = mesh.positions[mesh.indices[base].to_u64()]
+        let b = mesh.positions[mesh.indices[base + 1].to_u64()]
+        let c = mesh.positions[mesh.indices[base + 2].to_u64()]
+        items.push(ScatterBvhItem { lo: a.min(b).min(c), hi: a.max(b).max(c), entry })
+    }
+    let (rlo, rhi) = scatter_bvh_span_bounds(items, 0u64, n)
+    let nodes = Vec.with_capacity<ScatterBvhNode>(n / 2u64 + 4u64)
+    nodes.push(ScatterBvhNode { lo: rlo, hi: rhi, first: 0u32, count: n.to_u32() })
+    let work: Vec<(u32, u32)> = [(0u32, 0u32)]
+    while !work.is_empty() {
+        let (ni_u32, depth) = work.pop() catch { NotFound {} => break }
+        let ni = ni_u32.to_u64()
+        let start = nodes[ni].first.to_u64()
+        let count = nodes[ni].count.to_u64()
+        if count <= 8u64 || depth >= 48u32 { continue }
+        let end = start + count
+        let c0 = items[start].lo.add(items[start].hi).mul(0.5)
+        let clo = c0
+        let chi = c0
+        for i in (start + 1)..end {
+            let cm = items[i].lo.add(items[i].hi).mul(0.5)
+            clo = clo.min(cm)
+            chi = chi.max(cm)
+        }
+        let ex = chi.x - clo.x
+        let ey = chi.y - clo.y
+        let ez = chi.z - clo.z
+        let axis = if ex >= ey && ex >= ez { 0u32 } else if ey >= ez { 1u32 } else { 2u32 }
+        let ext = scatter_bvh_axis(chi, axis) - scatter_bvh_axis(clo, axis)
+        let mid = start + count / 2u64
+        if ext > 1.0e-12 {
+            let split = 0.5 * (scatter_bvh_axis(clo, axis) + scatter_bvh_axis(chi, axis))
+            let l = start
+            let r = end
+            while l < r {
+                let cm = 0.5 * (scatter_bvh_axis(items[l].lo, axis) + scatter_bvh_axis(items[l].hi, axis))
+                if cm < split {
+                    l += 1u64
+                } else {
+                    r -= 1u64
+                    let tmp = items[l]
+                    items[l] = items[r]
+                    items[r] = tmp
+                }
+            }
+            if l > start && l < end { mid = l }
+        }
+        let (llo, lhi) = scatter_bvh_span_bounds(items, start, mid)
+        let (rlo2, rhi2) = scatter_bvh_span_bounds(items, mid, end)
+        let left_idx = nodes.len().to_u32()
+        nodes.push(ScatterBvhNode { lo: llo, hi: lhi, first: start.to_u32(), count: (mid - start).to_u32() })
+        nodes.push(ScatterBvhNode { lo: rlo2, hi: rhi2, first: mid.to_u32(), count: (end - mid).to_u32() })
+        nodes[ni].first = left_idx
+        nodes[ni].count = 0u32
+        work.push((left_idx, depth + 1u32))
+        work.push((left_idx + 1u32, depth + 1u32))
+    }
+    for i in 0..n { large_tris[i] = items[i].entry }
+    nodes
+}
+
+priv fn scatter_query_large_tris(
+    mesh: Mesh3D,
+    table: ScatterTriTable,
+    tgrid: ScatterTriGrid,
+    mut buf: ScatterLocalBuf,
+    mut max_tri_w: f64,
+) {
+    let global_cutoff = std.num.max<u64>(64u64, table.tris.len() / 2u64)
+    if tgrid.large_bvh.is_empty() {
+        for li in 0..tgrid.large_tris.len() {
+            scatter_push_local_tri(mesh, table, tgrid.large_tris[li].to_u64(), mut buf, mut max_tri_w)
+            if buf.tris.len() > global_cutoff {
+                buf.tris.clear()
+                buf.cdf.clear()
+                buf.use_global = true
+                return
+            }
+        }
+        return
+    }
+    let r2 = buf.radius.to_f64() * buf.radius.to_f64()
+    let stack: [u32; 64] = [0u32; 64]
+    let sp = 1u64
+    stack[0] = 0u32
+    while sp > 0u64 {
+        sp -= 1u64
+        let node = tgrid.large_bvh[stack[sp].to_u64()]
+        if !scatter_aabb_hits_sphere(node.lo, node.hi, buf.center, r2) { continue }
+        if node.count > 0u32 {
+            let start = node.first.to_u64()
+            let end = start + node.count.to_u64()
+            for li in start..end {
+                scatter_push_local_tri(mesh, table, tgrid.large_tris[li].to_u64(), mut buf, mut max_tri_w)
+                if buf.tris.len() > global_cutoff {
+                    buf.tris.clear()
+                    buf.cdf.clear()
+                    buf.use_global = true
+                    return
+                }
+            }
+        } else if sp + 2u64 <= 64u64 {
+            stack[sp] = node.first
+            stack[sp + 1u64] = node.first + 1u32
+            sp += 2u64
+        }
+    }
+}
+
+priv fn scatter_push_local_tri(
+    mesh: Mesh3D,
+    table: ScatterTriTable,
+    entry: u64,
+    mut buf: ScatterLocalBuf,
+    mut max_tri_w: f64,
+) {
+    let ti = table.tris[entry]
+    let base = ti.to_u64() * 3
+    let a = mesh.positions[mesh.indices[base].to_u64()]
+    let b = mesh.positions[mesh.indices[base + 1].to_u64()]
+    let c = mesh.positions[mesh.indices[base + 2].to_u64()]
+    let clamped = buf.center.clamp(a.min(b).min(c), a.max(b).max(c))
+    let r2 = buf.radius.to_f64() * buf.radius.to_f64()
+    let dx = clamped.x.to_f64() - buf.center.x.to_f64()
+    let dy = clamped.y.to_f64() - buf.center.y.to_f64()
+    let dz = clamped.z.to_f64() - buf.center.z.to_f64()
+    if dx * dx + dy * dy + dz * dz <= r2 {
+        let w = scatter_tri_weight(table, entry)
+        buf.total += w
+        buf.tris.push(ti)
+        buf.cdf.push(buf.total)
+        if w > max_tri_w { max_tri_w = w }
+    }
+}
+
+priv fn scatter_fill_local_buf(
+    mesh: Mesh3D,
+    table: ScatterTriTable,
+    tgrid: ScatterTriGrid,
+    cl: ScatterCluster,
+    mut buf: ScatterLocalBuf,
+) {
+    buf.center = cl.center
+    buf.normal = cl.normal
+    buf.tris.clear()
+    buf.cdf.clear()
+    buf.total = 0.0
+    buf.use_projection = false
+    buf.use_global = tgrid.use_global
+    if buf.use_global { return }
+    let max_tri_w = 0.0f64
+    let n = table.tris.len()
+    let global_cutoff = std.num.max<u64>(64u64, n / 2u64)
+    if tgrid.head.is_empty() {
+        for i in 0..n {
+            scatter_push_local_tri(mesh, table, i, mut buf, mut max_tri_w)
+        }
+    } else {
+        let cx = scatter_cell_coord(cl.center.x.to_f64() - tgrid.origin.x.to_f64(), tgrid.cell)
+        let cy = scatter_cell_coord(cl.center.y.to_f64() - tgrid.origin.y.to_f64(), tgrid.cell)
+        let cz = scatter_cell_coord(cl.center.z.to_f64() - tgrid.origin.z.to_f64(), tgrid.cell)
+        let x0 = if cx == 0 { 0u64 } else { cx - 1 }
+        let y0 = if cy == 0 { 0u64 } else { cy - 1 }
+        let z0 = if cz == 0 { 0u64 } else { cz - 1 }
+        // Deduplicate colliding hash buckets across the <= 27 neighbor probes
+        // so a triangle is never pushed into the local CDF twice.
+        let seen: [u64; 27] = [0u64; 27]
+        let seen_n = 0u64
+        for ix in x0..=(cx + 1) {
+            for iy in y0..=(cy + 1) {
+                for iz in z0..=(cz + 1) {
+                    let bk = scatter_bucket_of(ix, iy, iz, tgrid.mask)
+                    let dup = for si in 0..seen_n {
+                        if seen[si] == bk { break true }
+                    } else { false }
+                    if dup { continue }
+                    seen[seen_n] = bk
+                    seen_n += 1u64
+                    let slot = tgrid.head[bk]
+                    while slot != 0u32 {
+                        let entry = (slot - 1u32).to_u64()
+                        scatter_push_local_tri(mesh, table, entry, mut buf, mut max_tri_w)
+                        if buf.tris.len() > global_cutoff {
+                            buf.tris.clear()
+                            buf.cdf.clear()
+                            buf.use_global = true
+                            return
+                        }
+                        slot = tgrid.next[entry]
+                    }
+                }
+            }
+        }
+        scatter_query_large_tris(mesh, table, tgrid, mut buf, mut max_tri_w)
+        if buf.use_global { return }
+    }
+    let disk_area = std.f32.PI.to_f64() * buf.radius.to_f64() * buf.radius.to_f64()
+    buf.use_projection = buf.tris.len() <= 32 || (max_tri_w > disk_area * 2.0 && buf.tris.len() <= 128)
+}
+
+priv fn scatter_draw_cluster_child(
+    mesh: Mesh3D,
+    table: ScatterTriTable,
+    spec: SurfaceScatterSpec,
+    buf: ScatterLocalBuf,
+    mut rng: u64,
+) -> Option<ScatterCandidate> {
+    let radius = buf.radius
+    let r2 = radius.to_f64() * radius.to_f64()
+    if !buf.use_global && (buf.tris.is_empty() || buf.total <= 0.0) { return .None }
+    if !buf.use_global && buf.use_projection {
+        let t_axis = botanical_perpendicular(buf.normal)
+        let b_axis = buf.normal.cross(t_axis).unit()
+        let rad = radius * std.f32.pow(scatter_next_f32(mut rng), 0.72)
+        let ang = std.f32.TAU * scatter_next_f32(mut rng)
+        let target = buf.center.add(t_axis.mul(rad * std.f32.cos(ang))).add(b_axis.mul(rad * std.f32.sin(ang)))
+        let best_tri = buf.tris[0].to_u64()
+        let best_bary = v3(1.0, 0.0, 0.0)
+        let best_d2 = 1.0e30f32
+        let found = false
+        for i in 0..buf.tris.len() {
+            let ti = buf.tris[i].to_u64()
+            let a = mesh.positions[mesh.indices[ti * 3].to_u64()]
+            let b = mesh.positions[mesh.indices[ti * 3 + 1].to_u64()]
+            let c = mesh.positions[mesh.indices[ti * 3 + 2].to_u64()]
+            let .Some(bary) = pin_closest(PinFace { a, b, c }, target) else { continue }
+            let pt = a.mul(bary.x).add(b.mul(bary.y)).add(c.mul(bary.z))
+            let d2 = pt.distance_sq(target)
+            if !found || d2 < best_d2 {
+                found = true
+                best_d2 = d2
+                best_tri = ti
+                best_bary = bary
+            }
+        }
+        if !found { return .None }
+        let cand = scatter_eval_bary(mesh, table, spec.vertex_weights, best_tri, best_bary)
+        let dx = cand.pos.x.to_f64() - buf.center.x.to_f64()
+        let dy = cand.pos.y.to_f64() - buf.center.y.to_f64()
+        let dz = cand.pos.z.to_f64() - buf.center.z.to_f64()
+        if dx * dx + dy * dy + dz * dz > r2 { return .None }
+        if table.has_weights {
+            let ia = mesh.indices[best_tri * 3].to_u64()
+            let ib = mesh.indices[best_tri * 3 + 1].to_u64()
+            let ic = mesh.indices[best_tri * 3 + 2].to_u64()
+            let raw_w = scatter_weight_clean(spec.vertex_weights[ia]) * best_bary.x +
+                scatter_weight_clean(spec.vertex_weights[ib]) * best_bary.y +
+                scatter_weight_clean(spec.vertex_weights[ic]) * best_bary.z
+            return .Some(ScatterCandidate { weight: ui.clamp01(raw_w), ..cand })
+        }
+        return .Some(cand)
+    }
+    let ti = if buf.use_global {
+        table.tris[scatter_cdf_pick(table.cdf, scatter_next_f64(mut rng) * table.total)].to_u64()
+    } else {
+        buf.tris[scatter_cdf_pick(buf.cdf, scatter_next_f64(mut rng) * buf.total)].to_u64()
+    }
+    let cand = scatter_eval_bary(mesh, table, spec.vertex_weights, ti, scatter_sample_tri_bary(mut rng))
+    let dx = cand.pos.x.to_f64() - buf.center.x.to_f64()
+    let dy = cand.pos.y.to_f64() - buf.center.y.to_f64()
+    let dz = cand.pos.z.to_f64() - buf.center.z.to_f64()
+    let d2 = dx * dx + dy * dy + dz * dz
+    if d2 > r2 { return .None }
+    let falloff = (1.0 - d2 / r2).to_f32()
+    if scatter_next_f32(mut rng) > falloff { return .None }
+    .Some(cand)
+}
