@@ -39,10 +39,13 @@ static V gather(const Probe *grid,const float *c,V p,V normal) {
   }
   return sum/hi(.001f,total);
 }
-V pt_indirect(const Probe *grid,const float *c,V p,V normal,float through) {
-  V light=(1-through)*gather(grid,c,p,normal);
-  if (through) light+=through*gather(grid,c,p,-normal);
-  return light;
+V pt_indirect(const Probe *grid,const float *c,V p,V normal,const Lobes *l) {
+  V kd=pt_probe_albedo(l);
+  V front=(1-l->through)*gather(grid,c,p,normal);
+  if (!l->through) return kd*front;
+  V back=l->through*gather(grid,c,p,-normal);
+  if (l->has_kt) return kd*front+pt_probe_trans_albedo(l)*back;
+  return kd*(front+back);
 }
 static V background(const World *w,V direction) {
   const float *c=w->c;
@@ -62,9 +65,11 @@ static V received(const Lattice *lattice,Ray r,Hit hit,float time,unsigned seed)
   Surface s=pt_surface(w,hit,r,time,.125f*hit.t,basis(r.d),false,false);
   Lobes l=pt_finish(m,&s,-r.d);
   V value=s.emission;
-  V kd=pt_probe_albedo(&l);
   if (w->light_count) {
-    l.kd=kd; l.substrate=rgb(1);
+    V kd=pt_probe_albedo(&l);
+    if (l.has_kt) l.kt=pt_probe_trans_albedo(&l);
+    l.kd=kd;
+    l.substrate=rgb(1);
     l.ps=0;
     l.pc=0;
     l.coat=0;
@@ -73,7 +78,7 @@ static V received(const Lattice *lattice,Ray r,Hit hit,float time,unsigned seed)
     V u=v3(uniform(seed+1),uniform(seed+2),w->env_p+(1-w->env_p)*uniform(seed+3));
     value+=pt_connect(w,pt_proposal(w,&s,&l,u,true),1-w->env_p,time,seed+331,&s,&l,NULL);
   }
-  if (lattice->prev) value+=kd*pt_indirect(lattice->prev,w->c,s.p,s.frame.z,l.through);
+  if (lattice->prev) value+=pt_indirect(lattice->prev,w->c,s.p,s.frame.z,&l);
   return value;
 }
 static void cell(void *ptr,unsigned index) {

@@ -491,6 +491,13 @@ float3 probe_albedo(Lobes m) {
     }
     return a;
 }
+float3 probe_trans_albedo(Lobes m) {
+    float4 cp=has_mat_ext ? m.coatParam : m.material->coat;
+    float3 a=m.kt*m.substrate;
+    if (m.coat>0) a*=mix(float3(1),m.returnPath*coat_path(cp,2.f/3),m.coat);
+    if (has_fuzz && m.fuzzWeight>0.f) a*=1.f-m.fuzzWeight*m.fuzzLtc.z;
+    return a;
+}
 float3 scatter(Lobes m, float3 view, float3 r) {
     if (is_fiber(m)) return fiber_scatter(m.strand,m.frame.b,r);
     Frame f = m.frame;

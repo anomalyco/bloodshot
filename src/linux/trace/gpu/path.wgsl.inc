@@ -390,6 +390,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
             }
             var ga=s.base;
             if(!glass) {
+                if(hasMatExt) {ga=meGuideBase(m,s);}
                 if(s.ao<1.) {ga*=mix(s.ao,1.,s.metal);}
                 if(hasFuzz && m.finish.w==0.) {
                     let fp=meFuzzParams(m);
@@ -611,7 +612,9 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
             probeW=probeWeight(s.point,s.axes[2]);
             if(probeW>0.) {
                 if(l.ps>0.) {l.ps=mix(l.ps,1.-l.pc,probeW);}
-                cached=diffuseAlbedo(l)*indirect(s,l,u32(cam.probes.w)-1u)*probeW;
+                let pkd=diffuseAlbedo(l);
+                let pkt=select(pkd,transAlbedo(l),hasMatExt && l.through>0. && meHasKt());
+                cached=indirect(s,l,pkd,pkt,u32(cam.probes.w)-1u)*probeW;
             }
         }
         let hasDirect=cam.lights!=0u || cam.envP>0.;

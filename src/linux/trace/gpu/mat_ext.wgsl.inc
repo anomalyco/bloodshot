@@ -405,6 +405,20 @@ fn meFuzzParams(m:Object)->vec4f {
     return vec4f(fc,fw);
 }
 fn meFuzzRough(m:Object)->f32 {if(hasMaps && (meCur.bits&(1u<<10u))!=0u) {return saturate(meApply1(10u,m.surface.x));} return m.surface.x;}
+fn meGuideBase(m:Object,s:Surface)->vec3f {
+    var ga=s.base;
+    let rec=meCur.rec;
+    if(rec!=0u && m.finish.w==0. && m.lamp.z>=0. && !(hasFiber && s.strand.y!=0.)) {
+        let dtc=meU(rec,59u);
+        if((dtc>>24u)==1u) {
+            var through=m.lamp.z;
+            if(hasMaps && (meCur.bits&(1u<<15u))!=0u) {through=saturate(meApply1(15u,through));}
+            let w=through*(1.-s.metal);
+            if(w>0.) {ga=mix(ga,meUnpack4(dtc).xyz,w);}
+        }
+    }
+    return ga;
+}
 fn meCoatParam(id:u32)->vec4f {return meClo.coatParam;}
 fn meFilmNm(id:u32)->f32 {return meClo.filmNm;}
 
@@ -599,6 +613,9 @@ fn meFinishSpec(l:ptr<function,Closure>,s:Surface,mf:MeFin,f0Raw:f32,alpha:f32,r
 }
 fn meTransScale(scale:f32) {if(meClo.hasKt) {meClo.kt*=scale;}}
 fn meTransScale3(scale:vec3f) {if(meClo.hasKt) {meClo.kt*=scale;}}
+fn meHasKt()->bool {return meClo.hasKt;}
+fn meKt()->vec3f {return meClo.kt;}
+fn meSetKt(kt:vec3f) {meClo.kt=kt;}
 fn meDiffWeight(kd:vec3f,through:f32)->vec3f {if(meClo.hasKt && through>0.) {return mix(kd,meClo.kt,through);} return kd;}
 fn meTransKd(kd:vec3f,rem:vec3f)->vec3f {if(meClo.hasKt) {return meClo.kt*rem;} return (kd*rem)*pow(saturate(kd/max(peak(kd),1.e-4)),vec3f(.42));}
 fn meTransPdf(v:vec3f,d:vec3f,through:f32)->f32 {

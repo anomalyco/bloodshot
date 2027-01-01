@@ -143,7 +143,7 @@ static Guide pinpoint(const Exposure *e,Ray r,Lens l,Hit h,Echo *b) {
     reflected(w,r,s,&g,b);
   } else {
     if (!m->finish.w && !peak(s.emission)) {
-      V ga=s.base;
+      V ga=pt_guide_diffuse_base(m,&s);
       if (s.ao<1.f) ga*=lerp(s.ao,1.f,s.metal);
       float fw=pt_fuzz_weight(m,&s);
       if (fw>0.f) {

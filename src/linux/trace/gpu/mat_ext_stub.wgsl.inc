@@ -24,6 +24,7 @@ fn meTrRough(tr:f32)->f32 {return tr;}
 fn meSpecWeight(sw:f32)->f32 {return sw;}
 fn meFuzzParams(m:Object)->vec4f {return vec4f(saturate(m.fuzz.xyz),m.fuzz.w);}
 fn meFuzzRough(m:Object)->f32 {return m.surface.x;}
+fn meGuideBase(m:Object,s:Surface)->vec3f {return s.base;}
 fn meCoatParam(id:u32)->vec4f {return objects[id].coat;}
 fn meFilmNm(id:u32)->f32 {return objects[id].film.x;}
 fn meCloReset(m:Object) {}
@@ -31,6 +32,9 @@ fn meFinishInit(m:Object,l:ptr<function,Closure>)->MeFin {return MeFin(max(0.,m.
 fn meFinishSpec(l:ptr<function,Closure>,s:Surface,mf:MeFin,f0:f32,alpha:f32,rough:f32,coatAdd:f32)->vec4f {return vec4f(0.);}
 fn meTransScale(scale:f32) {}
 fn meTransScale3(scale:vec3f) {}
+fn meHasKt()->bool {return false;}
+fn meKt()->vec3f {return vec3f(0.);}
+fn meSetKt(kt:vec3f) {}
 fn meDiffWeight(kd:vec3f,through:f32)->vec3f {return kd;}
 fn meTransKd(kd:vec3f,rem:vec3f)->vec3f {return kd*rem;}
 fn meTransPdf(v:vec3f,d:vec3f,through:f32)->f32 {return through*(-d.z/pi);}

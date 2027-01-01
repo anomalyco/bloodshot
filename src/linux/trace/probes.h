@@ -7,7 +7,8 @@ typedef struct Probe {
 } Probe;
 #pragma GCC visibility push(hidden)
 V pt_probe_albedo(const Lobes *l);
-V pt_indirect(const Probe *grid,const float *c,V p,V normal,float through);
+V pt_probe_trans_albedo(const Lobes *l);
+V pt_indirect(const Probe *grid,const float *c,V p,V normal,const Lobes *l);
 const char *pt_bake(Exposure *e);
 static inline float pt_probe_weight(const float *c,V p,V normal) {
   if (!c[BS_CAM_PROBE_ITERS]) return 0.f;

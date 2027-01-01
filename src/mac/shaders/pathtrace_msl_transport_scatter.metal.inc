@@ -11,7 +11,8 @@
         }
         Lobes m=finish(surf,o,v,bank);
         if (subject && !is_fiber(m)) {
-            guide.diffuse=m.kd;
+            guide.diffuse=(has_mat_ext && has_diffuse_transmission && m.hasKt && m.through>0.f)
+                ? mix(m.kd,m.kt,m.through) : m.kd;
             float nv=saturate(dot(v,n));
             float3 F=mix(m.f0,float3(1),m.tail*pow5(1-nv));
             if (m.coat>0) {
@@ -96,7 +97,7 @@
         if (has_water && surf.water>0) {
             water=surf.water*dielectric_boundary(dot(surf.level,v),1/1.333f).reflectance;
         }
-        float3 kd=probeW>0.f ? probe_albedo(m)*probeLight(probes,cam,pos,n)*probeW : float3(0);
+        float3 kd=probeW>0.f ? probeIndirect(probes,cam,pos,n,m)*probeW : float3(0);
         if (has_photons && extra.fog2.w>0.f && (!primary || surfDepth>0 || reflectedPane || inside>=0) && !is_fiber(m) && any(m.kd>0.f))
             kd+=probe_albedo(m)*caustic_hash_lookup(causticHash,pos,surf.geometric,extra.fog2.w);
         if (key_light(cam)) {

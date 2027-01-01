@@ -16,6 +16,12 @@ fn diffuseAlbedo(l:Closure)->vec3f {
     if(hasFuzz && l.fuzzWeight>0.) {let fr=l.fuzzWeight*l.fuzzLtc.z;kd*=1.-fr;if(hasMatExt) {kd+=l.fuzzColor*fr;}}
     return kd;
 }
+fn transAlbedo(l:Closure)->vec3f {
+    var kt=meKt()*l.remaining;
+    if(hasCoat && l.coat>0.) {kt*=mix(vec3f(1),l.coatReturn*coatPath(l.id,2./3.),l.coat);}
+    if(hasFuzz && l.fuzzWeight>0.) {kt*=1.-l.fuzzWeight*l.fuzzLtc.z;}
+    return kt;
+}
 fn gather(p:vec3f,normal0:vec3f,iteration:u32)->vec3f {
     let coord=(p-cam.lattice.xyz)/cam.lattice.w+.16*normal0;
     let pos=clamp(coord,vec3f(0),cam.probes.xyz-1.0001);
@@ -47,14 +53,16 @@ fn gather(p:vec3f,normal0:vec3f,iteration:u32)->vec3f {
     }
     return sum/max(.001,total);
 }
-fn indirect(s:Surface,l:Closure,iteration:u32)->vec3f {
+fn indirect(s:Surface,l:Closure,kd:vec3f,kt:vec3f,iteration:u32)->vec3f {
+    let tinted=hasMatExt && l.through>0. && meHasKt();
     var light=vec3f(0);
     let count=select(1u,2u,l.through>0.);
     for(var i=0u;i<count;i++) {
         let norm=select(s.axes[2],-s.axes[2],i>0u);
-        light+=select(1.-l.through,l.through,i>0u)*gather(s.point,norm,iteration);
+        let g=select(1.-l.through,l.through,i>0u)*gather(s.point,norm,iteration);
+        light+=select(g,select(kd,kt,i>0u)*g,tinted);
     }
-    return light;
+    return select(kd*light,light,tinted);
 }
 fn receive(r:Ray,hit:Hit,time:f32,key:u32)->vec3f {
     if(hit.id==none) {
@@ -78,8 +86,14 @@ fn receive(r:Ray,hit:Hit,time:f32,key:u32)->vec3f {
     let s=surface(hit,r,time,.125*hit.t,basis(r.d),false,false);
     var l=finish(hit.id,s,-r.d);
     let kd=diffuseAlbedo(l);
+    let kt=select(kd,transAlbedo(l),hasMatExt && meHasKt());
     var value=s.emission;
     if(cam.lights>0u) {
+        if(hasMatExt && meHasKt()) {
+            var ktc=meKt()*l.remaining;
+            if(hasCoat && l.coat>0.) {ktc*=mix(vec3f(1),l.coatReturn*coatPath(l.id,2./3.),l.coat);}
+            meSetKt(ktc);
+        }
         l.kd=kd;
         l.remaining=vec3f(1);
         l.ps=0.;
@@ -88,7 +102,7 @@ fn receive(r:Ray,hit:Hit,time:f32,key:u32)->vec3f {
         let u=vec3f(random01(key+1u),random01(key+2u),cam.envP+(1.-cam.envP)*random01(key+3u));
         value+=connect(candidate(s,l,u,true),1.-cam.envP,time,key+331u,s,l).total;
     }
-    if(cam.iteration>0u) {value+=kd*indirect(s,l,cam.iteration-1u);}
+    if(cam.iteration>0u) {value+=indirect(s,l,kd,kt,cam.iteration-1u);}
     return value;
 }
 @compute @workgroup_size(4,4,4)

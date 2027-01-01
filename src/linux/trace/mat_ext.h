@@ -277,6 +277,19 @@ static inline V pt_fuzz_color(const Material *m, const Surface *s) {
   return fc;
 }
 
+static inline V pt_guide_diffuse_base(const Material *m, const Surface *s) {
+  V ga = s->base;
+  if (m->finish.w == 0.f && s->strand.y == 0.f && s->ext &&
+      (s->ext->diffuse_trans_color >> 24u) == 1u && m->lamp.z >= 0.f) {
+    float through = m->lamp.z;
+    if (s->ext->present_bits & (1u << BS_MAT_EXT_DIFFUSE_TRANSMISSION))
+      through = sat(pt_mask_apply1(s->maps, s->ext->slots[BS_MAT_EXT_DIFFUSE_TRANSMISSION], through, s->mask));
+    float w = through * (1.f - s->metal);
+    if (w > 0.f) ga = mix(ga, pt_unpack_unorm4x8(s->ext->diffuse_trans_color).xyz, w);
+  }
+  return ga;
+}
+
 static inline float pt_plasma_hash(uint32_t k) {
   k ^= k >> 16;
   k *= 0x7feb352du;
