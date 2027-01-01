@@ -191,12 +191,24 @@ download() {
 mkdir -p "$ROOT/.toolchain"
 chmod go-w "$ROOT/.toolchain"
 STAGE="$ROOT/.toolchain/.install-${REV}"
-if ! mkdir -m 700 "$STAGE"; then
+create_stage() {
+  if [[ $IS_WIN == 1 ]]; then
+    # Git Bash can create the directory then fail on -m. Acquire the lock
+    # with plain mkdir and set its mode only after installing the cleanup trap.
+    (umask 077 && mkdir "$STAGE")
+  else
+    mkdir -m 700 "$STAGE"
+  fi
+}
+if ! create_stage; then
   echo "install-toolchain.sh: check for another setup before removing $STAGE" >&2
   exit 1
 fi
 TMP_DL=""
 trap 'rm -rf "$STAGE" ${TMP_DL:+"$TMP_DL"}' EXIT
+if [[ $IS_WIN == 1 ]]; then
+  chmod 700 "$STAGE"
+fi
 
 if [[ $COPY_PKG == 1 && ( -e "$ROOT/pkg" || -L "$ROOT/pkg" ) ]]; then
   if is_link_or_junction "$ROOT/pkg" || ! has_packages "$ROOT"; then
