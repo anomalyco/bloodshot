@@ -35,7 +35,7 @@ var<private> meVal:array<f32,23>;
 var<private> meCol:array<vec3f,3>;
 var<private> meWarp:f32;
 
-fn meRecOf(id:u32)->u32 {if(cam.extBase==0u) {return 0u;} return indexAt(indexAt(cam.extBase-select(1u,13u,hasFogAirExt))+id);}
+fn meRecOf(id:u32)->u32 {if(cam.extBase==0u) {return 0u;} return indexAt(indexAt(cam.extBase-select(1u,17u,hasFogAirExt))+id);}
 fn meU(rec:u32,off:u32)->u32 {return indexAt(rec+off);}
 fn meF(rec:u32,off:u32)->f32 {return bitcast<f32>(indexAt(rec+off));}
 fn meV4(rec:u32,off:u32)->vec4f {return vec4f(meF(rec,off),meF(rec,off+1u),meF(rec,off+2u),meF(rec,off+3u));}

@@ -178,7 +178,7 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0,uint sampleCoun
                     }
                 }
                 uint back=depth==0u && cam.backdrop!=none ? pixel : none;
-                vec3 esc=p.weight*escaped(r.d,pdf,back,terminal,hasGroups,p.weight);
+                vec3 esc=p.weight*escaped(r.d,pdf,back,terminal,depth==0u && p.mask==1u,hasGroups,p.weight);
                 result.light+=esc;
                 if (hasMedia && depth==0u && p.mask==1u) result.sky=esc;
                 break;

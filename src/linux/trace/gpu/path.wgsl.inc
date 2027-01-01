@@ -144,7 +144,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 if(firstSurf && cam.backdrop!=none) {
                     back=cam.backdrop+(p.y-cam.origin)*cam.size.x+p.x;
                 }
-                esc=weight*escape(r.d,pdf,back,weight,true);
+                esc=weight*escape(r.d,pdf,back,firstSurf && mask==1u,weight,true);
             }
             sample.light+=esc;
             if(hasMedia && firstSurf && mask==1u) {sample.sky=esc;}

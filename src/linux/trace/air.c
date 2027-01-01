@@ -381,6 +381,7 @@ V pt_fog(const World *w,V origin,V dir,float t_hit,float prior_dist,float prior_
   *step_op=0.f;
   float density=w->fog0.x,falloff=w->fog0.y,base_y=w->fog0.z,t0=hi(0.f,w->fog0.w-prior_dist);
   float max_op=w->fog1.w;
+  if (w->fog4.z>0.f) t_hit=lo(t_hit,hi(0.f,w->fog4.z-prior_dist));
   if (density<=0.f || max_op<=0.f || prior_op>=max_op || t_hit<=t0) return rgb(0);
   float variation=w->fog3.z,raw,mean_shade=1.f;
   if (variation<=0.f) {

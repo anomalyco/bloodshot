@@ -41,7 +41,7 @@ static bool terminal(const World *w,Ray r,Hit h,float time,bool sky,float width,
                      PtLightGroups *lg,V lg_scale) {
   if (!found(h)) {
     if (!sky) return false;
-    *value=pt_escaped(w,r.d,0,NULL,lg,lg_scale);
+    *value=pt_escaped(w,r.d,0,NULL,false,lg,lg_scale);
     return true;
   }
   const Object *o=w->objects+h.id;

@@ -1,7 +1,7 @@
 // Packs deduplicated BsMatExt records and a per-draw (mesh + SphereCloud3D)
 // absolute-word-offset lookup table into the existing wgpu data[] stream
 // immediately before the optional FogAirExtWords block and batch->ext_base.
-// A single trailing word at ext_base - (fog_air_ext ? 13 : 1) holds the table
+// A single trailing word at ext_base - (fog_air_ext ? 17 : 1) holds the table
 // start offset, keeping Batch at 512 B, 0 new bindings, and existing
 // (triplanar_scale, specular_aa), FogAirExt, and Medium3D offsets unchanged.
 // Included solely by packet.c.

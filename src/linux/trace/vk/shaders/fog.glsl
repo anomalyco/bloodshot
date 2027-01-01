@@ -113,6 +113,7 @@ vec3 fogHorizonSky(vec3 dir) {
 vec4 fog(Ray r,float t,float walked,float prior) {
     float density=cam.fog0.x,falloff=cam.fog0.y,baseY=cam.fog0.z;
     float start=max(0.,cam.fog0.w-walked),maxOp=cam.fog1.w;
+    if (hasFogAirExt) { float maxD=fogExtAt(12u); if (maxD>0.) t=min(t,max(0.,maxD-walked)); }
     if (density<=0. || maxOp<=0. || prior>=maxOp || t<=start) return vec4(0);
     vec4 f3=hasFogAirExt ? fogExt3() : vec4(0);
     float variation=hasFogAirExt ? f3.z : 0.;

@@ -32,8 +32,16 @@ inline void eval_ray_miss(device const MapBank &bank, device const Object *objec
                           float last_pdf, bool receiver, bool caustic, uint2 airKey,
                           float3 weight, float3 diffuse_part,
                           thread Light &result, thread EyeSample &eye, thread LightGroups *lg) {
-    float3 flux=terminal ? env_miss(env,cdf,cam,r.direction,last_pdf) : (!surfDepth && primary && backdrop) ? sky
-        : sky_radiance(cam,r.direction)+env_miss(env,cdf,cam,r.direction,last_pdf);
+    float3 flux;
+    if (terminal) {
+        flux=env_miss(env,cdf,cam,r.direction,last_pdf);
+    } else if (!surfDepth && primary && backdrop) {
+        flux=sky;
+    } else {
+        float3 domeFlux=env_miss(env,cdf,cam,r.direction,last_pdf);
+        if (primary && !surfDepth && mask==1u && extra.envCam.w>0.f) domeFlux*=extra.envCam.rgb;
+        flux=sky_radiance(cam,r.direction)+domeFlux;
+    }
     float tr=(surfDepth && inside<0) ? air_transmittance_ext(cam,extra,r.origin,r.direction,cam.air.w,airKey) : 1.f;
     if (write_light_groups) lg_add(lg,0u,weight*(flux*tr));
     if (has_lights && has_dir_lights) {

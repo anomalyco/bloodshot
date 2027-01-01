@@ -390,6 +390,7 @@ float3 analytic_fog(constant TraceExtra &extra, device const Object *objects, ui
     opacity = 0.f;
     float density = extra.fog0.x, falloff = extra.fog0.y, baseY = extra.fog0.z, t0 = max(0.f, extra.fog0.w - priorDist);
     float maxOp = extra.fog1.w;
+    if (extra.fog4.z > 0.f) tHit = min(tHit, max(0.f, extra.fog4.z - priorDist));
     if (density <= 0.f || maxOp <= 0.f || priorOp >= maxOp || tHit <= t0) return float3(0.f);
     float variation = extra.fog3.z;
     float raw, meanShade = 1.f;

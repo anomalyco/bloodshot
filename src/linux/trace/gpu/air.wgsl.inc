@@ -105,7 +105,8 @@ fn attenuation(p:vec3f,d:vec3f,dist:f32,seed:u32)->f32 {
     let n=u32(clamp(ceil(min(span*cam.dust.z,22.*depth*max(cam.dust.y,cam.extent.w))),2.,8.));
     return comb(p+d*start,d*span,depth,seed,n,false);
 }
-fn fogExtAt(i:u32)->f32 {return bitcast<f32>(indexAt(cam.extBase-12u+i));}
+fn fogExtAt(i:u32)->f32 {return bitcast<f32>(indexAt(cam.extBase-16u+i));}
+fn envCamGain()->vec3f {return vec3f(fogExtAt(13u),fogExtAt(14u),fogExtAt(15u));}
 fn fogExt3()->vec4f {return vec4f(fogExtAt(0u),fogExtAt(1u),fogExtAt(2u),fogExtAt(3u));}
 fn fogExt4()->vec2f {return vec2f(fogExtAt(4u),fogExtAt(5u));}
 fn airExt0()->vec4f {return vec4f(fogExtAt(6u),fogExtAt(7u),fogExtAt(8u),fogExtAt(9u));}
@@ -331,9 +332,11 @@ fn fogHorizonSky(dir:vec3f)->vec3f {
     }
     return sky;
 }
-fn analyticFog(origin:vec3f,dir:vec3f,tHit:f32,priorDist:f32,priorOp:f32)->vec4f {
+fn analyticFog(origin:vec3f,dir:vec3f,tHitIn:f32,priorDist:f32,priorOp:f32)->vec4f {
     let density=cam.fog0.x;let falloff=cam.fog0.y;let baseY=cam.fog0.z;let t0=max(0.,cam.fog0.w-priorDist);
     let maxOp=cam.fog1.w;
+    var tHit=tHitIn;
+    if(hasFogAirExt) {let maxD=fogExtAt(12u);if(maxD>0.) {tHit=min(tHit,max(0.,maxD-priorDist));}}
     if(density<=0. || maxOp<=0. || priorOp>=maxOp || tHit<=t0) {return vec4f(0);}
     var f3=vec4f(0);
     if(hasFogAirExt) {f3=fogExt3();}

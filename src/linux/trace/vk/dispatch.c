@@ -33,10 +33,11 @@ static bool world_has_mat_ext(const World *w,unsigned bits) {
   }
   return false;
 }
-enum { FogAirExtWords=12 };
+enum { FogAirExtWords=16 };
 static bool has_fog_air_ext(const World *w) {
-  return w->fog3.x>0.f || w->fog3.y>0.f || w->fog3.z>0.f ||
-         w->air0.y>0.f || w->air0.z>0.f || w->air1.x>0.f || w->air1.y>0.f;
+  return w->fog3.x>0.f || w->fog3.y>0.f || w->fog3.z>0.f || w->fog4.z>0.f ||
+         w->air0.y>0.f || w->air0.z>0.f || w->air1.x>0.f || w->air1.y>0.f ||
+         w->env_cam.w>0.f;
 }
 static unsigned max_samples(const World *w) {
   unsigned n=(unsigned)w->c[BS_CAM_SPP];
@@ -134,7 +135,7 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   // Keep shadow behavior, fog, and dispersion tied to the scene (DispersionOn
   // disables autoClearShadow), even on this variant.
   // Keep MatteOn/MediaOn/GroupsOn, FogAirExtOn, StellarOn, and FiberOn tied to
-  // the exposure/scene (optional AOV planes, 12-word Fog/Air3D prefix, and
+  // the exposure/scene (optional AOV planes, 16-word Fog/Air3D/env prefix, and
   // stellar meter / limb budget).
   if (e->control&Generic) key|=MapsOn|GlossOn|GlassOn|CoatOn|SunOn|AlphaOn|Painted|HoldoutOn|TriOn|SpecAaOn|FuzzOn|PomOn|PrintOn|CamMotionOn|ScatterOn|MistOn|PrioOn|AirOn|SkinOn|PaneOn|DetailOn|RockOn;
   *bits=key;
@@ -201,8 +202,8 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
   }
   // Keep cam.tree[] non-empty for std430 runtime-array binding and keep
   // DrawPacket staging 16-byte aligned (bs_light_tree_buffer_size is 64B-aligned).
-  // When active, store the 12 extended Fog/Air3D floats (fog3, fog4.xy, air0,
-  // air1.xy) immediately before ext_base, then per-draw (triplanar_scale,
+  // When active, store the 16 extended Fog/Air3D/env floats (fog3, fog4.xy, air0,
+  // air1.xy, fog4.z, env_cam.xyz) immediately before ext_base, then per-draw (triplanar_scale,
   // specular_aa, prio|(matte_group<<8)) triples so ext_base != 0 always implies
   // w->count valid triples with no extra binding or Batch layout change.
   size_t tail=lt ? lt : 16;
@@ -230,7 +231,8 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
   else memset((char *)v->frame.host+sizeof b,0,16);
   if (has_fa) {
     const float fa[FogAirExtWords]={w->fog3.x,w->fog3.y,w->fog3.z,w->fog3.w,w->fog4.x,w->fog4.y,
-                                    w->air0.x,w->air0.y,w->air0.z,w->air0.w,w->air1.x,w->air1.y};
+                                    w->air0.x,w->air0.y,w->air0.z,w->air0.w,w->air1.x,w->air1.y,
+                                    w->fog4.z,w->env_cam.x,w->env_cam.y,w->env_cam.z};
     memcpy((char *)v->frame.host+sizeof b+tail,fa,sizeof fa);
   }
   if (has_ext) {

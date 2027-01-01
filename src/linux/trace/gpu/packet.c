@@ -328,10 +328,11 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
     if (me_err) { free(s.nodes); free(s.words); return me_err; }
   }
   if (p->fog_air_ext) {
-    // Store (fog3, fog4.xy, air0, air1.xy) immediately before batch->ext_base
-    // so Batch stays 512 B and texture/medium offsets at ext_base are unchanged.
+    // Store (fog3, fog4.xy, air0, air1.xy, fog4.z, env_cam.xyz) immediately before
+    // batch->ext_base so Batch stays 512 B and texture/medium offsets are unchanged.
     const float fa[FogAirExtWords]={w->fog3.x,w->fog3.y,w->fog3.z,w->fog3.w,w->fog4.x,w->fog4.y,
-                                    w->air0.x,w->air0.y,w->air0.z,w->air0.w,w->air1.x,w->air1.y};
+                                    w->air0.x,w->air0.y,w->air0.z,w->air0.w,w->air1.x,w->air1.y,
+                                    w->fog4.z,w->env_cam.x,w->env_cam.y,w->env_cam.z};
     memcpy(s.words+s.nw,fa,sizeof fa);
     s.nw+=FogAirExtWords;
   }

@@ -135,11 +135,12 @@ typedef struct {
     simd_float4 fog2;    // sun_inscatter, anisotropy, filter_glossy, caustic_cell
     simd_float4 pupil;   // barrel clip, inverse squeeze, focal plane slopes (right, up)
     simd_float4 fog3;    // sky_distance_m, sky_blend, variation, frequency
-    simd_float4 fog4;    // time_s, loop_hz, 0, 0
+    simd_float4 fog4;    // time_s, loop_hz, max_distance_m (0 = unbounded), 0
     simd_float4 air0;    // lobe_g, lobe_weight, height_falloff, base_y
     simd_float4 air1;    // loop_hz, firefly_limit (0 = off), tri_behind_bound (0 = always), 0
+    simd_float4 envCam;  // primary camera-ray Environment3D RGB gain (tint * scale), w = active (0/1)
 } BsTraceExtra;
-static_assert(sizeof(BsTraceExtra) == 128, "TraceExtra ABI");
+static_assert(sizeof(BsTraceExtra) == 144, "TraceExtra ABI");
 
 typedef struct {
     id<MTLBuffer> objects, descriptors, transforms, distribution, lightTree;
