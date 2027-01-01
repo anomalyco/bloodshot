@@ -77,6 +77,10 @@ static void blur_note_step(uint32_t flags, bool ok) {
     pthread_mutex_unlock(&g_blur_mu);
 }
 
+void bs_blur_end_phase(void) {
+    blur_note_step(BS_BLUR_LAST, true);
+}
+
 // The shared prelude (metal_shared.m) once, in front of the shutter's kernels.
 static NSString *blur_msl(void) {
     static NSString *src = nil;

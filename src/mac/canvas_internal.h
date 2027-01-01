@@ -256,6 +256,13 @@ typedef struct {
     uint8_t key[32];
 } BsScene3DCache;
 
+// A mixed shutter develops each side with the grade of its last tap.
+typedef struct {
+    bool seen, first, separated;
+    float weight, params[BS_PRINT_SLOTS];
+    uint32_t seed;
+} BsShutterGrade;
+
 typedef struct {
     // The frame, from canvas_begin and canvas_arm_base.
     BsAvTarget av;                 // av.dst nil: the frame stays on the canvas
@@ -306,6 +313,8 @@ typedef struct {
     id<MTLTexture> film_background; // its copy after the first paint, while a shutter reuses it
     id<MTLTexture> batch_target;   // cleared on every native draw, never shared with UI
     id<MTLTexture> blur_accum;
+    BsShutterGrade hdr_grade, flat_grade;
+    id<MTLTexture> flat_sum;       // allocated only when both kinds of tap occur
     id<MTLTexture> blur_minmax;
     BsParticles particles;
     BsPuppet puppet;
@@ -337,6 +346,8 @@ bool bs_film_prepare(BsCanvas *cv, char *err, size_t cap);
 bool bs_film_load(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> src, char *err, size_t cap);
 bool bs_film_layer(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> src, char *err, size_t cap);
 bool bs_film_tails(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> hud, char *err, size_t cap);
+bool bs_film_mixed(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> src, bool barrier, char *err, size_t cap);
+void bs_blur_end_phase(void);
 id<MTLTexture> bs_film_finished(const BsCanvas *cv);
 enum { BS_FILM_VIDEO_PREMUL = 1u, BS_FILM_VIDEO_LINEAR = 2u, BS_FILM_VIDEO_ALPHA = 4u, BS_FILM_VIDEO_BT709 = 8u };
 bool bs_canvas_deep_active(void);

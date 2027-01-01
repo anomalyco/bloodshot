@@ -241,12 +241,15 @@ Encoder                                   AVAssetWriter (H.264, HEVC, ProRes 444
 
 - **Scene-linear plates.** A custom base stamp with a reflected `device half4 *` at buffer 0
   writes a cleared RGBA16F radiance background (`1` = diffuse white; optional snapshot at buffer
-  2, mipmapped data map at texture 0). Keep the plate present across the shutter. `hdr_mac.m`
+  2, mipmapped data map at texture 0). `hdr_mac.m`
   integrates it into RGBA32F separately from the transparent Stage overlay (BGRA8 stamps,
   pre-comps, MacroLens). With bloom enabled, the plate feeds the Dual-Kawase pyramid, red
   emulsion, and diffraction directly (`bloom_threshold > 1` starts the knee in scene radiance).
   Resolve applies AgX, composites the premultiplied overlay in display-linear light, then encodes
-  and dithers once.
+  and dithers once. If a plate starts or ends during a shutter, Metal accumulates flat taps
+  separately. Each side is normalized by its shutter weight and developed with its last tap's
+  grade. The two premultiplied display-linear pictures are combined with their original weights;
+  an EXR negative retains only the weighted scene radiance.
 - **Recorded fields (`FieldSpec`).** Registered in `Scene.fields` (e.g. `Watershed.carve`), a
   field bakes deterministically on first compile in `shader_custom_mac.m` so an isolated seek
   matches a sequential render. For a watershed, the bake builds riverbed, rocks, direct light,

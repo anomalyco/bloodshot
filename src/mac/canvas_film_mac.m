@@ -242,6 +242,7 @@ bool bs_film_sample_plate(const BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTex
 
 id<MTLTexture> bs_film_finished(const BsCanvas *cv) {
     if (!cv->film_ready) return nil;
+    if (cv->hdr_grade.seen && cv->flat_grade.seen) return cv->flat_sum;
     if (cv->film_graded) return cv->film_layer;
     return cv->blur_on ? cv->blur_accum : cv->film;
 }
@@ -273,6 +274,58 @@ static bool film_output(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> sr
     return film_pass(cb, FILM_BGRA, src, av->dst ?: cv->frame.unorm, nil, &premultiplied, sizeof(premultiplied), w, h, err, cap);
 }
 
+static bool film_sum(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst,
+                     float weight, bool first, char *err, size_t cap) {
+    const struct { float weight; uint32_t first; } u = { weight, first };
+    return film_pass(cb, FILM_SUM, src, dst, nil, &u, sizeof(u), dst.width, dst.height, err, cap);
+}
+
+// A flat tap is already display light. Treating it as title coverage would leak
+// radiance through transparent pixels and attenuate the plate twice under AgX.
+bool bs_film_mixed(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> src, bool barrier, char *err, size_t cap) {
+    BsShutterGrade *hdr = &cv->hdr_grade, *flat = &cv->flat_grade;
+    const uint32_t w = cv->width, h = cv->height;
+    if (cv->linear) {
+        if (!bs_exposure_add(cb, &cv->exposure, src, cv->blur_accum, cv->blur_weight, hdr->first, err, cap)) return false;
+    } else {
+        if (cv->deep) {
+            if (!film_sum(cb, src, cv->flat_sum, cv->blur_weight, flat->first, err, cap)) return false;
+        } else if (!bs_blur_encode_step(cb, src, cv->flat_sum, cv->blur_minmax, nil, w, h,
+                                        cv->blur_weight, flat->first ? BS_BLUR_FIRST : 0u, barrier, err, cap)) return false;
+    }
+    if (!(cv->blur_flags & BS_BLUR_LAST)) return true;
+    if (!cv->deep) bs_blur_end_phase();
+    if (!(hdr->weight > 0 && flat->weight > 0) || !isfinite(hdr->weight) || !isfinite(flat->weight)) {
+        bs_err_set(err, cap, "invalid mixed shutter weights");
+        return false;
+    }
+    if (!bs_canvas_texture_ensure(cv, &cv->film, BS_CANVAS_GROUP) ||
+        !bs_canvas_texture_ensure(cv, &cv->film_layer, BS_CANVAS_GROUP)) {
+        bs_err_set(err, cap, "failed allocating mixed shutter grade textures");
+        return false;
+    }
+    // Normalize each conditional exposure before nonlinear grading, then restore
+    // its original kernel mass. A no-op flat grade can keep its exact 32-bit sum.
+    bool noop = false;
+    if (!film_sum(cb, cv->flat_sum, cv->film, 1 / flat->weight, true, err, cap) ||
+        !bs_cinema_encode_tex(cb, cv->film, nil, cv->film_layer, w, h, flat->params, flat->seed, false, &noop, err, cap) ||
+        (!noop && !film_sum(cb, cv->film_layer, cv->flat_sum, flat->weight, true, err, cap))) return false;
+
+    // Reuse the consumed title texture for the developed plate. The weighted
+    // radiance in blur_accum remains available for a scene-linear EXR read.
+    id<MTLTexture> ink = cv->exposure.ink_sum;
+    if (!film_sum(cb, cv->blur_accum, cv->film, 1 / hdr->weight, true, err, cap) ||
+        !film_sum(cb, ink, cv->film_layer, 1 / hdr->weight, true, err, cap) ||
+        !bs_cinema_encode_tex(cb, cv->film, cv->film_layer, ink, w, h, hdr->params, hdr->seed, hdr->separated, NULL, err, cap) ||
+        !film_sum(cb, ink, cv->flat_sum, hdr->weight, false, err, cap)) return false;
+    // A shallow RGB48 target normally defers grading until capture. Both sides
+    // are already graded here, so write Rec.709 directly before any BGRA8 rounding.
+    if (cv->av.signal) cv->av.output = BS_OUT_RGB48;
+    if (cv->deep || cv->av.signal) return film_output(cv, cb, cv->flat_sum, err, cap);
+    const uint32_t premultiplied = cv != &bs_cv_canvases[0];
+    return film_pass(cb, FILM_BGRA, cv->flat_sum, cv->frame.unorm, nil, &premultiplied, sizeof(premultiplied), w, h, err, cap);
+}
+
 bool bs_film_tails(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> hud, char *err, size_t cap) {
     if ((cv->tails & BS_TAIL_LENS) != 0u) {
         // All layers are done, so film_layer is free; swap so cv->film holds the linear lensed
@@ -285,6 +338,8 @@ bool bs_film_tails(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> hud, ch
         cv->film = cv->film_layer;
         cv->film_layer = tmp;
     }
+    if (cv->hdr_grade.seen && cv->flat_grade.seen)
+        return bs_film_mixed(cv, cb, cv->film, false, err, cap);
     if (cv->linear) {
         id<MTLTexture> plate = cv->exposure.plate.tex;
         id<MTLTexture> ink = cv->film;
@@ -306,11 +361,7 @@ bool bs_film_tails(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> hud, ch
     }
     id<MTLTexture> src = cv->film;
     if (cv->blur_on) {
-        const struct {
-            float weight;
-            uint32_t first;
-        } u = { cv->blur_weight, (cv->blur_flags & BS_BLUR_FIRST) != 0u };
-        if (!film_pass(cb, FILM_SUM, cv->film, cv->blur_accum, nil, &u, sizeof(u), cv->width, cv->height, err, cap)) return false;
+        if (!film_sum(cb, cv->film, cv->blur_accum, cv->blur_weight, (cv->blur_flags & BS_BLUR_FIRST) != 0u, err, cap)) return false;
         if (!(cv->blur_flags & BS_BLUR_LAST)) return true;
         src = cv->blur_accum;
     }

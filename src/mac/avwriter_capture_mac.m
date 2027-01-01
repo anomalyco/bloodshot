@@ -154,10 +154,12 @@ static void rgb_bytes(const uint8_t *bgra, uint8_t *dst, size_t count) {
 static bool rgb_resolve(RgbCapture *c, const BsCanvas *cv) {
     const uint32_t w = (uint32_t)c->ui.width, h = (uint32_t)c->ui.height;
     if (cv->av.dst != c->ui || w != cv->width || h != cv->height) return false;
-    if (c->deep) {
-        // The float canvas already encoded linear light straight into c->signal (film_rgb48).
+    if (c->deep || (cv->hdr_grade.seen && cv->flat_grade.seen)) {
+        // Mixed shutters also finish in float. Their ink scratch has been consumed,
+        // and the last tap's grade cannot describe the developed mixture.
         const bool emits = !cv->blur_on || (cv->blur_flags & BS_BLUR_LAST) != 0u;
-        return cv->deep && emits && cv->tails_done && cv->av.output == BS_OUT_RGB48 && cv->av.signal == c->signal;
+        return cv->deep == c->deep && emits && cv->tails_done &&
+               cv->av.output == BS_OUT_RGB48 && cv->av.signal == c->signal;
     }
     // Recover the original inputs, never the 8-bit display resolve. With
     // a shutter, both scene and title integral already live in HDR textures.
@@ -305,10 +307,9 @@ bool bs_av_stage_target(uint64_t av_handle, BsAvTarget *target, char *err_buf, s
     if (rgb) {
         rgb->captured = false;
         target->dst = rgb->ui;
-        if (rgb->deep) {
-            target->output = BS_OUT_RGB48;
-            target->signal = rgb->signal;
-        }
+        // A shallow canvas can select the direct signal later if its shutter mixes plates and ink.
+        target->signal = rgb->signal;
+        if (rgb->deep) target->output = BS_OUT_RGB48;
         return true;
     }
     BsAvWriter *s = bs_av_slot_acquire(av_handle);

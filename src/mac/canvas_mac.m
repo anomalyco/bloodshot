@@ -77,6 +77,8 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_begin(uint64_t av_handle, uint32_t bl
     bool ok = false;
     @autoreleasepool {
         if (!blur_on || (blur_flags & BS_BLUR_FIRST)) {
+            g_cv.hdr_grade = (BsShutterGrade){0};
+            g_cv.flat_grade = (BsShutterGrade){0};
             bs_cv_discard_locked();
             bs_cv_reset_replay(!blur_on);
             bs_fx_filtered_reset(&g_cv.fx.picture, !blur_on);
@@ -351,7 +353,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_finish(void) {
         }
         if (!ok || emits) bs_cv_reset_replay(!ok);
         bs_cv_end_frame_locked(ok);
-        g_cv.negative_ready = ok && emits && g_cv.linear;
+        g_cv.negative_ready = ok && emits && (g_cv.linear || g_cv.hdr_grade.seen);
         g_cv.film_ready = ok && emits && g_cv.deep;
     }
     pthread_mutex_unlock(&bs_cv_mu);

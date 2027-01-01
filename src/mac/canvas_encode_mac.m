@@ -118,6 +118,27 @@ static bool cv_select_isolation(id<MTLCommandBuffer> cb, uint32_t group) {
 // directly when it is the frame's last, else `g_cv.alt`, which becomes the frame.
 bool bs_cv_encode_tails(id<MTLCommandBuffer> cb, id<MTLTexture> base, id<MTLTexture> hud) {
     if (g_cv.isolation.active && !cv_select_isolation(cb, 0)) return false;
+    if (g_cv.blur_on) {
+        BsShutterGrade *grade = g_cv.linear ? &g_cv.hdr_grade : &g_cv.flat_grade;
+        grade->first = !grade->seen;
+        grade->seen = true;
+        grade->weight += g_cv.blur_weight;
+        grade->separated = g_cv.trace.count && !g_cv.trace.camera[65] && g_cv.trace.camera[66] > 0;
+        memcpy(grade->params, g_cv.cinema_params, sizeof(grade->params));
+        grade->seed = g_cv.cinema_seed;
+        if (grade->first && g_cv.hdr_grade.seen && g_cv.flat_grade.seen) {
+            // The prefix is already summed. Keep blur_accum scene-linear for negative export.
+            if (!bs_canvas_texture_ensure(&g_cv, &g_cv.flat_sum, BS_CANVAS_SUM)) {
+                bs_cv_fail("failed allocating mixed shutter sum");
+                return false;
+            }
+            if (g_cv.linear) {
+                id<MTLTexture> prefix = g_cv.blur_accum;
+                g_cv.blur_accum = g_cv.flat_sum;
+                g_cv.flat_sum = prefix;
+            }
+        }
+    }
     if (g_cv.deep) {
         g_cv.tails_done = bs_film_tails(&g_cv, cb, hud, bs_cv_err, sizeof(bs_cv_err));
         return g_cv.tails_done;
@@ -140,7 +161,12 @@ bool bs_cv_encode_tails(id<MTLCommandBuffer> cb, id<MTLTexture> base, id<MTLText
                                 cache, g_cv.blur_flags, bs_cv_err, sizeof(bs_cv_err))) return false;
         cv_wrote(dst, av_dst, &cur, &in_av);
     }
-    if (g_cv.linear) {
+    const bool mixed = g_cv.hdr_grade.seen && g_cv.flat_grade.seen;
+    if (mixed) {
+        if (!bs_film_mixed(&g_cv, cb, cur ?: g_cv.frame.srgb, !cur, bs_cv_err, sizeof(bs_cv_err))) return false;
+        in_av = g_cv.av.output == BS_OUT_RGB48;
+        cur = nil; // other targets transfer from frame as usual
+    } else if (g_cv.linear) {
         id<MTLTexture> plate = g_cv.exposure.plate.tex;
         id<MTLTexture> ink = cur ? cur : g_cv.frame.srgb;
         if (g_cv.blur_on) {
@@ -171,7 +197,7 @@ bool bs_cv_encode_tails(id<MTLCommandBuffer> cb, id<MTLTexture> base, id<MTLText
                                  g_cv.blur_weight, g_cv.blur_flags, cur == nil, bs_cv_err, sizeof(bs_cv_err))) return false;
         if (dst) cv_wrote(dst, av_dst, &cur, &in_av);
     }
-    if (run_cinema && !g_cv.linear) {
+    if (run_cinema && !g_cv.linear && !mixed) {
         id<MTLTexture> dst = av_dst ? av_dst : g_cv.alt.unorm;
         bool noop = false;
         if (!bs_cinema_encode_tex(cb, cur ? cur : g_cv.frame.srgb, nil, dst, w, h, g_cv.cinema_params,
@@ -252,10 +278,6 @@ bool bs_cv_encode_flush(id<MTLCommandBuffer> cb, uint32_t mode, id<MTLTexture> s
         }
         bool exr = g_cv.exr_handle != 0;
         bool linear = plate.count > 0 || traced || cards || exr;
-        if (g_cv.blur_on && !(g_cv.blur_flags & BS_BLUR_FIRST) && g_cv.linear != linear) {
-            bs_cv_fail("keep the HDR plate active for every sample of a shutter");
-            return false;
-        }
         g_cv.linear = linear;
         BsExposure *base = traced ? &g_cv.backdrop : &g_cv.exposure;
         const bool has_backdrop = plate.count > 0 || exr || plate.denoise;

@@ -212,7 +212,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_read_rgba16(uint8_t *out, uint64_t le
 static bool cv_negative_locked(uint32_t w, uint32_t h, const uint8_t *path, uint64_t n) {
     char *err = bs_cv_err;
     const size_t cap = sizeof(bs_cv_err);
-    if (!g_cv.negative_ready || !g_cv.step_ok || !g_cv.linear || g_cv.width != w || g_cv.height != h ||
+    if (!g_cv.negative_ready || !g_cv.step_ok || g_cv.width != w || g_cv.height != h ||
         !bs_cv_submit_locked()) {
         bs_cv_fail("no completed scene-linear plate to export");
         return false;
