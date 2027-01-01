@@ -1,6 +1,6 @@
 // Builds the standalone Bloodshot CLI from source.
 //
-// Uses the pinned official Blood 0.0.29 compiler and std-store from
+// Uses the pinned official Blood 0.0.30 compiler and std-store from
 // anomalyco/blood GitHub Releases plus the matching pkg/ source snapshot.
 const version = thorn.version ?? "0.1.0"
 const mac = thorn.platform === "darwin-arm64"
@@ -8,12 +8,12 @@ if (!mac && thorn.platform !== "linux-amd64") throw new Error("bloodshot support
 
 const sysrootRelease = "https://github.com/anomalyco/bloodshot/releases/download/toolchain-0.0.16-6c2d55e2c"
 const sourceRelease = `https://github.com/anomalyco/bloodshot/releases/download/v${version}`
-const bloodVer = "0.0.29"
-const bloodSha = "e81cbcb1b714fe58b5f7105029795fb684385674"
+const bloodVer = "0.0.30"
+const bloodSha = "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
 const toolchainUrl = `https://github.com/anomalyco/blood/releases/download/v${bloodVer}/blood-${bloodVer}-${mac ? "macos-arm64" : "linux-x86_64"}.tar.gz`
 const toolchainSha = mac
-  ? "f9d08c66232ecf20ac9b57653e9556fd1f21e956e72cae2ba7cf829e303e7e86"
-  : "9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083"
+  ? "302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed"
+  : "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"
 
 const toolchain = thorn.build({
   name: "bloodshot-toolchain",
@@ -32,7 +32,7 @@ const bloodPkg = thorn.build({
   version: bloodVer,
   source: {
     url: `https://github.com/anomalyco/blood/archive/${bloodSha}.tar.gz`,
-    sha256: "90adacb565a097a8334c38196e44e5acce0dad83fdae1f8d8205342981e063e9",
+    sha256: "39f95ef60700209a4df1aeeafbdec9ff245df5aa92a552646ff920bee9222ed2",
     strip: 1,
   },
   script: String.raw`
