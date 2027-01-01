@@ -361,6 +361,105 @@ priv fn DustSim.open_density_weight(s: DustSim, gx: f32, gy: f32, gz: f32) -> f3
     wx * wy * wz
 }
 
+@derive(Copy, Eq)
+priv enum DustDensityMode {
+    OpenFluid
+    WithSolids
+}
+
+/// Shared two-pass clamped MacCormack kernel for open-boundary and/or solid-masked density.
+/// Pass 1 writes `fwd` and records `(lo, hi)` in `(bwd, out)`, using `lo > hi` (`1.0, 0.0`)
+/// to mark solid cells and forward traces crossing an open face so Pass 2 reverts them to
+/// `fwd` directly. In `.WithSolids` mode, `(0.0, 1.0)` marks interior fluid cells whose
+/// correction runs through `correct_fluid_density`.
+priv fn advect_dust_density_bounded(
+    s: DustSim, src: [f32], u: [f32], v: [f32], w: [f32], dt: f32,
+    mode: DustDensityMode, mut fwd: Vec<f32>, mut bwd: Vec<f32>, mut out: Vec<f32>,
+) {
+    let solid = s.solid.view_of()
+    let has_solid = mode == .WithSolids
+    let open = s.open_bounds
+    let (sx, sy, sz) = (s.nx, s.ny, s.nz)
+    let dc = DustGridDims.new(sx, sy, sz)
+    let du = DustGridDims.new(sx + 1u64, sy, sz)
+    let dv = DustGridDims.new(sx, sy + 1u64, sz)
+    let dw = DustGridDims.new(sx, sy, sz + 1u64)
+    let dth = dt / s.cell_m
+    for z in 0u64..sz {
+        let pz = z.to_i32().to_f32() + 0.5f32
+        for y in 0u64..sy {
+            let py = y.to_i32().to_f32() + 0.5f32
+            let row = (z * sy + y) * sx
+            for x in 0u64..sx {
+                let idx = row + x
+                if has_solid && solid[idx] != 0u8 {
+                    fwd[idx] = 0.0f32; bwd[idx] = 1.0f32; out[idx] = 0.0f32
+                    continue
+                }
+                let px = x.to_i32().to_f32() + 0.5f32
+                let v0 = DustSim.node_vel(.Cell, sx, sy, sz, u, v, w, x, y, z)
+                let (bx, by, bz) = DustSim.trace_rk2_from(du, dv, dw, u, v, w, px, py, pz, v0, dth)
+                let (gx, gy, gz) = (bx - 0.5f32, by - 0.5f32, bz - 0.5f32)
+                let wt = if open { s.open_density_weight(gx, gy, gz) } else { 1.0f32 }
+                if wt <= 0.0f32 {
+                    fwd[idx] = 0.0f32; bwd[idx] = 1.0f32; out[idx] = 0.0f32
+                } else if has_solid {
+                    fwd[idx] = wt * sample_fluid_density(src, solid, sx, sy, sz, gx, gy, gz)
+                    if wt < 1.0f32 {
+                        bwd[idx] = 1.0f32; out[idx] = 0.0f32
+                    } else {
+                        bwd[idx] = 0.0f32; out[idx] = 1.0f32
+                    }
+                } else if wt < 1.0f32 {
+                    fwd[idx] = wt * dc.sample(src, gx, gy, gz)
+                    bwd[idx] = 1.0f32; out[idx] = 0.0f32
+                } else {
+                    let (val, lo, hi) = dc.sample_minmax(src, gx, gy, gz)
+                    fwd[idx] = wt * val; bwd[idx] = lo; out[idx] = hi
+                }
+            }
+        }
+    }
+    let fwd_v = fwd.view_of()
+    let neg_dth = -dth
+    for z in 0u64..sz {
+        let pz = z.to_i32().to_f32() + 0.5f32
+        for y in 0u64..sy {
+            let py = y.to_i32().to_f32() + 0.5f32
+            let row = (z * sy + y) * sx
+            for x in 0u64..sx {
+                let idx = row + x
+                let lo = bwd[idx]
+                let hi = out[idx]
+                let fv = fwd_v[idx]
+                if lo > hi || lo.to_bits() == hi.to_bits() {
+                    out[idx] = fv
+                    continue
+                }
+                let px = x.to_i32().to_f32() + 0.5f32
+                let v0 = DustSim.node_vel(.Cell, sx, sy, sz, u, v, w, x, y, z)
+                let (rx, ry, rz) = DustSim.trace_rk2_from(du, dv, dw, u, v, w, px, py, pz, v0, neg_dth)
+                let (rgx, rgy, rgz) = (rx - 0.5f32, ry - 0.5f32, rz - 0.5f32)
+                if open && s.open_density_weight(rgx, rgy, rgz) < 1.0f32 {
+                    out[idx] = fv
+                    continue
+                }
+                if has_solid {
+                    let (bx, by, bz) = DustSim.trace_rk2_from(du, dv, dw, u, v, w, px, py, pz, v0, dth)
+                    out[idx] = correct_fluid_density(
+                        src, fwd_v, solid, (sx, sy, sz),
+                        src[idx], fv, (bx - 0.5f32, by - 0.5f32, bz - 0.5f32), (rgx, rgy, rgz),
+                    )
+                } else {
+                    let bv = dc.sample(fwd_v, rgx, rgy, rgz)
+                    let corr = fv + 0.5f32 * (src[idx] - bv)
+                    out[idx] = DustSim.clamp_corr(corr, lo, hi, fv)
+                }
+            }
+        }
+    }
+}
+
 /// Clamped MacCormack advection for cell-centred dust density. Traces crossing an open
 /// face sample `0.0` ambient air and revert to first-order semi-Lagrangian (Selle et al.
 /// 2008). When interior solids are present, sampling uses fluid-only Neumann weights and
@@ -374,124 +473,12 @@ priv fn advect_dust_density(
     let has_solid = for i in 0u64..solid.len() {
         if solid[i] != 0u8 { break true }
     } else { false }
-    let open = s.open_bounds
-    if !open && !has_solid {
+    if !s.open_bounds && !has_solid {
         advect_dust_maccormack(s, src, .Cell, u, v, w, dt, mut fwd, mut bwd, mut out)
         return
     }
-    let (sx, sy, sz) = (s.nx, s.ny, s.nz)
-    let dc = DustGridDims.new(sx, sy, sz)
-    let du = DustGridDims.new(sx + 1u64, sy, sz)
-    let dv = DustGridDims.new(sx, sy + 1u64, sz)
-    let dw = DustGridDims.new(sx, sy, sz + 1u64)
-    let dth = dt / s.cell_m
-    if !has_solid {
-        // Open-boundary, solid-free fast path: cache (lo, hi) in (bwd, out), using
-        // lo > hi to mark traces that crossed an open face and revert to fwd.
-        for z in 0u64..sz {
-            let pz = z.to_i32().to_f32() + 0.5f32
-            for y in 0u64..sy {
-                let py = y.to_i32().to_f32() + 0.5f32
-                let row = (z * sy + y) * sx
-                for x in 0u64..sx {
-                    let idx = row + x
-                    let px = x.to_i32().to_f32() + 0.5f32
-                    let v0 = DustSim.node_vel(.Cell, sx, sy, sz, u, v, w, x, y, z)
-                    let (bx, by, bz) = DustSim.trace_rk2_from(du, dv, dw, u, v, w, px, py, pz, v0, dth)
-                    let (gx, gy, gz) = (bx - 0.5f32, by - 0.5f32, bz - 0.5f32)
-                    let wt = s.open_density_weight(gx, gy, gz)
-                    if wt <= 0.0f32 {
-                        fwd[idx] = 0.0f32; bwd[idx] = 1.0f32; out[idx] = 0.0f32
-                    } else if wt < 1.0f32 {
-                        fwd[idx] = wt * dc.sample(src, gx, gy, gz)
-                        bwd[idx] = 1.0f32; out[idx] = 0.0f32
-                    } else {
-                        let (val, lo, hi) = dc.sample_minmax(src, gx, gy, gz)
-                        fwd[idx] = wt * val; bwd[idx] = lo; out[idx] = hi
-                    }
-                }
-            }
-        }
-        let fwd_v = fwd.view_of()
-        let neg_dth = -dth
-        for z in 0u64..sz {
-            let pz = z.to_i32().to_f32() + 0.5f32
-            for y in 0u64..sy {
-                let py = y.to_i32().to_f32() + 0.5f32
-                let row = (z * sy + y) * sx
-                for x in 0u64..sx {
-                    let idx = row + x
-                    let lo = bwd[idx]
-                    let hi = out[idx]
-                    let fv = fwd_v[idx]
-                    if lo > hi || lo.to_bits() == hi.to_bits() {
-                        out[idx] = fv
-                        continue
-                    }
-                    let px = x.to_i32().to_f32() + 0.5f32
-                    let v0 = DustSim.node_vel(.Cell, sx, sy, sz, u, v, w, x, y, z)
-                    let (rx, ry, rz) = DustSim.trace_rk2_from(du, dv, dw, u, v, w, px, py, pz, v0, neg_dth)
-                    let (rgx, rgy, rgz) = (rx - 0.5f32, ry - 0.5f32, rz - 0.5f32)
-                    if s.open_density_weight(rgx, rgy, rgz) < 1.0f32 {
-                        out[idx] = fv
-                        continue
-                    }
-                    let bv = dc.sample(fwd_v, rgx, rgy, rgz)
-                    let corr = fv + 0.5f32 * (src[idx] - bv)
-                    out[idx] = DustSim.clamp_corr(corr, lo, hi, fv)
-                }
-            }
-        }
-        return
-    }
-    for z in 0u64..sz {
-        let pz = z.to_i32().to_f32() + 0.5f32
-        for y in 0u64..sy {
-            let py = y.to_i32().to_f32() + 0.5f32
-            let row = (z * sy + y) * sx
-            for x in 0u64..sx {
-                let idx = row + x
-                if solid[idx] != 0u8 { fwd[idx] = 0.0f32; continue }
-                let px = x.to_i32().to_f32() + 0.5f32
-                let v0 = DustSim.node_vel(.Cell, sx, sy, sz, u, v, w, x, y, z)
-                let (bx, by, bz) = DustSim.trace_rk2_from(du, dv, dw, u, v, w, px, py, pz, v0, dth)
-                let (gx, gy, gz) = (bx - 0.5f32, by - 0.5f32, bz - 0.5f32)
-                let wt = if open { s.open_density_weight(gx, gy, gz) } else { 1.0f32 }
-                fwd[idx] = if wt <= 0.0f32 { 0.0f32 } else { wt * sample_fluid_density(src, solid, sx, sy, sz, gx, gy, gz) }
-            }
-        }
-    }
-    let fwd_v = fwd.view_of()
-    let neg_dth = -dth
-    for z in 0u64..sz {
-        let pz = z.to_i32().to_f32() + 0.5f32
-        for y in 0u64..sy {
-            let py = y.to_i32().to_f32() + 0.5f32
-            let row = (z * sy + y) * sx
-            for x in 0u64..sx {
-                let idx = row + x
-                if solid[idx] != 0u8 { out[idx] = 0.0f32; continue }
-                let px = x.to_i32().to_f32() + 0.5f32
-                let v0 = DustSim.node_vel(.Cell, sx, sy, sz, u, v, w, x, y, z)
-                let (bx, by, bz) = DustSim.trace_rk2_from(du, dv, dw, u, v, w, px, py, pz, v0, dth)
-                let (gx, gy, gz) = (bx - 0.5f32, by - 0.5f32, bz - 0.5f32)
-                if open && s.open_density_weight(gx, gy, gz) < 1.0f32 {
-                    out[idx] = fwd_v[idx]
-                    continue
-                }
-                let (rx, ry, rz) = DustSim.trace_rk2_from(du, dv, dw, u, v, w, px, py, pz, v0, neg_dth)
-                let (rgx, rgy, rgz) = (rx - 0.5f32, ry - 0.5f32, rz - 0.5f32)
-                if open && s.open_density_weight(rgx, rgy, rgz) < 1.0f32 {
-                    out[idx] = fwd_v[idx]
-                    continue
-                }
-                out[idx] = correct_fluid_density(
-                    src, fwd_v, solid, (sx, sy, sz),
-                    src[idx], fwd_v[idx], (gx, gy, gz), (rgx, rgy, rgz),
-                )
-            }
-        }
-    }
+    let mode: DustDensityMode = if has_solid { .WithSolids } else { .OpenFluid }
+    advect_dust_density_bounded(s, src, u, v, w, dt, mode, mut fwd, mut bwd, mut out)
 }
 
 /// Advects `(rest_x, rest_y, rest_z)` in one shared RK2 backtrace and stencil for
