@@ -1,0 +1,486 @@
+/// Hermetic tests for `XpbdWorld` self-collision adjacency/cache determinism,
+/// BVH-accelerated static triangle-mesh colliders, layered cloth-on-cloth drape
+/// (`Mesh3D.drape_over` and `XpbdWorld`), v5 codec round-trip, zero warm-step
+/// allocations, and directable `ClothFoldGuide` creases, pleats, and targets.
+namespace bloodshot
+
+priv fn fixture_closed_box_mesh(lo: V3, hi: V3) -> Mesh3D {
+    let m = Mesh3D {}
+    let corners = [
+        v3(lo.x, lo.y, lo.z), v3(hi.x, lo.y, lo.z), v3(hi.x, hi.y, lo.z), v3(lo.x, hi.y, lo.z),
+        v3(lo.x, lo.y, hi.z), v3(hi.x, lo.y, hi.z), v3(hi.x, hi.y, hi.z), v3(lo.x, hi.y, hi.z),
+    ]
+    // Outward CCW quads with split vertices (also exercises UV-seam/hard-normal welding).
+    let faces = [
+        (4u64, 5u64, 6u64, 7u64, v3(0.0, 0.0, 1.0)),
+        (1u64, 0u64, 3u64, 2u64, v3(0.0, 0.0, -1.0)),
+        (0u64, 4u64, 7u64, 3u64, v3(-1.0, 0.0, 0.0)),
+        (5u64, 1u64, 2u64, 6u64, v3(1.0, 0.0, 0.0)),
+        (3u64, 7u64, 6u64, 2u64, v3(0.0, 1.0, 0.0)),
+        (0u64, 1u64, 5u64, 4u64, v3(0.0, -1.0, 0.0)),
+    ]
+    for (a, b, c, d, n) in faces {
+        let base = m.positions.len()
+        m.vertex(corners[a], n, 0.0, 0.0)
+        m.vertex(corners[b], n, 1.0, 0.0)
+        m.vertex(corners[c], n, 1.0, 1.0)
+        m.vertex(corners[d], n, 0.0, 1.0)
+        m.triangle(base, base + 1, base + 2)
+        m.triangle(base, base + 2, base + 3)
+    }
+    m
+}
+
+/// Non-primitive closed watertight concave stepped L-block (10 faces, outward CCW):
+/// x in [-0.25, 0.25], z in [-0.20, 0.20]; left half (x <= 0) rises to y = 0.20,
+/// right half (x >= 0) is a lower step at y = 0.10, base at y = 0.0.
+priv fn fixture_stepped_l_block() -> Mesh3D {
+    let m = Mesh3D {}
+    let z0: f32 = -0.20
+    let z1: f32 = 0.20
+    // 6-vertex L-profile in XY, CCW when viewed from +Z:
+    let prof = [
+        (-0.25f32, 0.0f32), (0.25f32, 0.0f32), (0.25f32, 0.10f32),
+        (0.0f32, 0.10f32), (0.0f32, 0.20f32), (-0.25f32, 0.20f32),
+    ]
+    // Front (+Z) and back (-Z) caps (4 triangles each).
+    for (x, y) in prof { m.vertex(v3(x, y, z1), v3(0.0, 0.0, 1.0), 0.0, 0.0) }
+    for (x, y) in prof { m.vertex(v3(x, y, z0), v3(0.0, 0.0, -1.0), 0.0, 0.0) }
+    let cap_tris = [(0u64, 1u64, 2u64), (0u64, 2u64, 3u64), (0u64, 3u64, 4u64), (0u64, 4u64, 5u64)]
+    for (a, b, c) in cap_tris {
+        m.triangle(a, b, c)
+        m.triangle(6 + a, 6 + c, 6 + b)
+    }
+    // 6 side quads connecting front edge (i -> j) to back edge (6+i -> 6+j).
+    for i in 0..6u64 {
+        let j = (i + 1) % 6
+        m.triangle(i, 6 + i, 6 + j)
+        m.triangle(i, 6 + j, j)
+    }
+    m
+}
+
+/// Non-primitive closed pitched-roof prism (wedge/tent) with outward CCW winding.
+priv fn fixture_roof_prism(hx: f32, hz: f32, y0: f32, y_peak: f32) -> Mesh3D {
+    let m = Mesh3D {}
+    let n = v3(0.0, 1.0, 0.0)
+    m.vertex(v3(-hx, y0, hz), n, 0.0, 0.0)
+    m.vertex(v3(hx, y0, hz), n, 1.0, 0.0)
+    m.vertex(v3(0.0, y_peak, hz), n, 0.5, 1.0)
+    m.vertex(v3(-hx, y0, -hz), n, 0.0, 0.0)
+    m.vertex(v3(hx, y0, -hz), n, 1.0, 0.0)
+    m.vertex(v3(0.0, y_peak, -hz), n, 0.5, 1.0)
+    // Front (+Z) and back (-Z)
+    m.triangle(0, 1, 2)
+    m.triangle(3, 5, 4)
+    // Bottom (-Y)
+    m.triangle(0, 3, 4); m.triangle(0, 4, 1)
+    // Right slope (+X, +Y)
+    m.triangle(1, 4, 5); m.triangle(1, 5, 2)
+    // Left slope (-X, +Y)
+    m.triangle(0, 2, 5); m.triangle(0, 5, 3)
+    m
+}
+
+/// Row-major horizontal +Y-up cloth grid for `Mesh3D.drape_over`.
+priv fn fixture_drape_grid(cols: u64, rows: u64, width: f32, depth: f32, y: f32) -> Mesh3D {
+    let m = Mesh3D {}
+    let up = v3(0.0, 1.0, 0.0)
+    for r in 0..rows {
+        let vf = r.to_f32() / (rows - 1).to_f32()
+        let z = (vf - 0.5) * depth
+        for c in 0..cols {
+            let uf = c.to_f32() / (cols - 1).to_f32()
+            let x = (uf - 0.5) * width
+            m.vertex(v3(x, y, z), up, uf, vf)
+        }
+    }
+    for r in 0..(rows - 1) {
+        for c in 0..(cols - 1) {
+            let a = r * cols + c
+            let b = a + 1
+            let d = a + cols
+            let e = d + 1
+            m.triangle(a, d, e)
+            m.triangle(a, e, b)
+        }
+    }
+    m
+}
+
+/// Tilted open quad ramp sloping down along `+X` (outward normal in `(+X, +Y)`).
+priv fn fixture_tilted_ramp(half: f32, angle_rad: f32) -> Mesh3D {
+    let m = Mesh3D {}
+    let ca = std.f32.cos(angle_rad)
+    let sa = std.f32.sin(angle_rad)
+    let n = v3(sa, ca, 0.0)
+    m.vertex(v3(-half * ca, half * sa, -half), n, 0.0, 0.0)
+    m.vertex(v3(half * ca, -half * sa, -half), n, 1.0, 0.0)
+    m.vertex(v3(half * ca, -half * sa, half), n, 1.0, 1.0)
+    m.vertex(v3(-half * ca, half * sa, half), n, 0.0, 1.0)
+    m.triangle(0, 3, 2)
+    m.triangle(0, 2, 1)
+    m
+}
+
+priv fn assert_mesh_finite(m: Mesh3D) {
+    for i in 0..m.positions.len() {
+        assert vector_finite(m.positions[i])
+        assert vector_finite(m.normals[i])
+    }
+}
+
+priv fn check_grid_adj_parity(cols: u32, rows: u32) {
+    let w = XpbdWorld.new(XpbdConfig { substeps: 1, self_collision: true })
+    let body = w.add_cloth_grid(ClothGridSpec { cols, rows, width: 0.5, depth: 0.5 }, ClothMaterial.linen())
+    rebuild_xpbd_adjacency(mut w)
+    let rec = w.bodies[body.id.to_u64()]
+    let n = w.particles.len()
+    for i in 0..n {
+        for j in 0..n {
+            if i == j { continue }
+            let fast = grid_near_neighbors(rec, i, j)
+            let exact = csr_near_neighbors(w, i, j)
+            assert fast is .Some(v) && v == exact
+        }
+    }
+}
+
+test "bloodshot.xpbd.self: O(1) union-jack grid adjacency matches CSR exhaustively" {
+    check_grid_adj_parity(6, 6)
+    check_grid_adj_parity(1, 4)
+    check_grid_adj_parity(2, 3)
+    check_grid_adj_parity(3, 1)
+}
+
+priv fn run_stacked_sheets(resume_at: u32) -> (XpbdWorld, XpbdBody, XpbdBody, u64) fails { Error } {
+    let w = XpbdWorld.new(XpbdConfig { substeps: 8, solver_iters: 1, self_collision: true, damping: 0.2 })
+    let _ = w.push_collider(XpbdCollider {
+        shape: .Plane { normal: v3(0.0, 1.0, 0.0), offset: 0.0 },
+        friction: 0.5,
+    })
+    let mat = ClothMaterial { thickness: 0.008, ..ClothMaterial.linen() }
+    let b0 = w.add_cloth_grid(ClothGridSpec { center: v3(0.0, 0.02, 0.0), width: 0.4, depth: 0.4, cols: 8, rows: 8 }, mat)
+    let b1 = w.add_cloth_grid(ClothGridSpec { center: v3(0.015, 0.06, 0.01), width: 0.36, depth: 0.36, cols: 8, rows: 8 }, mat)
+    let self_hits: u64 = 0
+    for f in 0..24u32 {
+        if resume_at > 0 && f == resume_at {
+            let snap = w.encode_state()
+            w = XpbdWorld.decode_state(snap.view_of())?
+        }
+        let st = w.step(1.0 / 60.0)
+        self_hits += st.self_contacts.to_u64()
+    }
+    (w, b0, b1, self_hits)
+}
+
+test "bloodshot.xpbd.self: stacked sheets stay separated, deterministic, and resume bit-exact" {
+    let (wa, b0, b1, hits_a) = run_stacked_sheets(0)?
+    let (wb, _, _, _) = run_stacked_sheets(0)?
+    let (wr, _, _, _) = run_stacked_sheets(10)?
+    assert hits_a > 0
+    let ea = wa.encode_state()
+    assert std.bytes.eq(ea.view_of(), wb.encode_state().view_of())
+    assert std.bytes.eq(ea.view_of(), wr.encode_state().view_of())
+
+    let m0 = wa.to_mesh(b0)
+    let m1 = wa.to_mesh(b1)
+    assert_mesh_finite(m0)
+    assert_mesh_finite(m1)
+    // Upper sheet rests cleanly above lower sheet (no vertex pushed below floor + lower thickness).
+    for i in 0..m1.positions.len() {
+        assert m1.positions[i].y >= 0.008
+    }
+    // Lower sheet stays on the floor underneath.
+    for i in 0..m0.positions.len() {
+        assert m0.positions[i].y >= 0.003 && m0.positions[i].y < 0.015
+    }
+}
+
+test "bloodshot.xpbd.mesh_contact: validation, sanitization, and size bounds" {
+    assert std.mem.size_of<ClothMeshColliderSpec>() <= 64
+    assert std.mem.size_of<ClothFoldGuide>() <= 64
+    let w = XpbdWorld.new(XpbdConfig {})
+    assert (try w.push_mesh_collider(Mesh3D {}, ClothMeshColliderSpec {})).is_err()
+
+    let bad_len = Mesh3D {}
+    bad_len.vertex(v3(0.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), 0.0, 0.0)
+    bad_len.vertex(v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), 1.0, 0.0)
+    bad_len.vertex(v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 0.0), 0.0, 1.0)
+    bad_len.indices.push(0); bad_len.indices.push(1)
+    assert (try w.push_mesh_collider(bad_len, ClothMeshColliderSpec {})).is_err()
+
+    let bad_oob = bad_len.clone()
+    bad_oob.indices.push(9)
+    assert (try w.push_mesh_collider(bad_oob, ClothMeshColliderSpec {})).is_err()
+
+    let bad_deg = bad_len.clone()
+    bad_deg.indices.push(1)
+    assert (try w.push_mesh_collider(bad_deg, ClothMeshColliderSpec {})).is_err()
+
+    let zero_area = Mesh3D {}
+    zero_area.vertex(v3(0.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), 0.0, 0.0)
+    zero_area.vertex(v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), 1.0, 0.0)
+    zero_area.vertex(v3(2.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), 1.0, 1.0)
+    zero_area.triangle(0, 1, 2)
+    assert (try w.push_mesh_collider(zero_area, ClothMeshColliderSpec {})).is_err()
+
+    let bad_nan = fixture_tilted_ramp(0.2, 0.0)
+    bad_nan.positions[0] = v3(std.f32.NAN, 0.0, 0.0)
+    assert (try w.push_mesh_collider(bad_nan, ClothMeshColliderSpec {})).is_err()
+
+    let ok = fixture_tilted_ramp(0.2, 0.0)
+    let id = w.push_mesh_collider(ok, ClothMeshColliderSpec {
+        thickness: -3.0, friction: 99.0, static_friction: std.f32.NAN, side: .TwoSided,
+    })?
+    assert id == 0
+    assert w.mesh_colliders[0].spec.thickness == 0.0
+    assert w.mesh_colliders[0].spec.friction == 2.0
+    assert w.mesh_colliders[0].spec.static_friction == 2.0
+}
+
+test "bloodshot.xpbd.mesh_contact: cloth rests on concave L-block and roof prism without tunneling or warm allocs" {
+    let lblock = fixture_stepped_l_block()
+    let w = XpbdWorld.new(XpbdConfig { substeps: 10, solver_iters: 1, self_collision: false, damping: 0.3 })
+    let _ = w.push_collider(XpbdCollider { shape: .Plane { normal: v3(0.0, 1.0, 0.0), offset: 0.0 }, friction: 0.5 })
+    let thick: f32 = 0.003
+    let _ = w.push_mesh_collider(lblock, ClothMeshColliderSpec { thickness: thick, friction: 0.5, static_friction: 0.6, side: .Closed })?
+    let mat = ClothMaterial { thickness: 0.004, ..ClothMaterial.linen() }
+    let body = w.add_cloth_grid(ClothGridSpec {
+        center: v3(0.0, 0.25, 0.0), width: 0.44, depth: 0.30, cols: 14, rows: 10,
+    }, mat)
+    let total_hits: u64 = 0
+    let warm_allocs: u64 = 0
+    for f in 0..40u32 {
+        let a0 = std.perf.heap_allocs()
+        let st = w.step(1.0 / 60.0)
+        if f >= 10 { warm_allocs += std.perf.heap_allocs() - a0 }
+        total_hits += st.solid_contacts.to_u64()
+    }
+    assert total_hits > 0
+    assert warm_allocs == 0
+    let out = w.to_mesh(body)
+    assert_mesh_finite(out)
+
+    // Verify every vertex is outside the concave L-block (with tiny float tolerance).
+    let qsc = meshcol_scratch_with_capacity(w.mesh_colliders[0].col.bvh.nodes.len(), 0)
+    let req = (mat.thickness * 0.5 + thick).to_f64()
+    let min_left_y: f32 = 10.0
+    let min_right_y: f32 = 10.0
+    for i in 0..out.positions.len() {
+        let p = out.positions[i]
+        let .Some(hit) = meshcol_query_point(w.mesh_colliders[0].col, v3_to_space(p), MESHCOL_DIST_CAP, 0.0, mut qsc) else {
+            assert false; return
+        }
+        assert hit.signed_dist >= req - 2.5e-3
+        if p.x < -0.06 && std.f32.abs(p.z) < 0.10 && p.y < min_left_y { min_left_y = p.y }
+        if p.x > 0.08 && std.f32.abs(p.z) < 0.10 && p.y < min_right_y { min_right_y = p.y }
+    }
+    // Left side stays perched on the upper step (y=0.20); right side drapes down toward the lower step (y=0.10).
+    assert min_left_y >= 0.20
+    assert min_right_y >= 0.10 && min_right_y < 0.17
+
+    // Also test a sharp pitched-roof prism (no ridge tunneling).
+    let wp = XpbdWorld.new(XpbdConfig { substeps: 10, solver_iters: 1, self_collision: false, damping: 0.2 })
+    let _ = wp.push_mesh_collider(fixture_roof_prism(0.25, 0.25, 0.0, 0.20), ClothMeshColliderSpec {
+        thickness: 0.002, friction: 0.5, side: .Closed,
+    })?
+    let bp = wp.add_cloth_grid(ClothGridSpec {
+        center: v3(0.0, 0.24, 0.0), width: 0.36, depth: 0.24, cols: 10, rows: 6,
+    }, mat)
+    for _ in 0..30 { let _ = wp.step(1.0 / 60.0) }
+    let mp = wp.to_mesh(bp)
+    assert_mesh_finite(mp)
+    let qsp = meshcol_scratch_with_capacity(wp.mesh_colliders[0].col.bvh.nodes.len(), 0)
+    for i in 0..mp.positions.len() {
+        let .Some(hit) = meshcol_query_point(wp.mesh_colliders[0].col, v3_to_space(mp.positions[i]), MESHCOL_DIST_CAP, 0.0, mut qsp) else {
+            assert false; return
+        }
+        assert hit.signed_dist >= 0.0
+    }
+}
+
+priv fn run_ramp_slide(mu: f32) -> f32 fails { Error } {
+    let w = XpbdWorld.new(XpbdConfig { substeps: 8, self_collision: false, air_density: 0.0, damping: 0.0 })
+    let _ = w.push_mesh_collider(fixture_tilted_ramp(1.0, 0.35), ClothMeshColliderSpec {
+        thickness: 0.002, friction: mu, static_friction: mu, side: .TwoSided,
+    })?
+    let mat = ClothMaterial { friction: 0.9, thickness: 0.004, ..ClothMaterial.linen() }
+    let b = w.add_cloth_grid(ClothGridSpec {
+        center: v3(0.0, 0.08, 0.0), width: 0.2, depth: 0.2, cols: 4, rows: 4,
+    }, mat)
+    for _ in 0..35 { let _ = w.step(1.0 / 60.0) }
+    let m = w.to_mesh(b)
+    let sx: f32 = 0.0
+    for i in 0..m.positions.len() { sx += m.positions[i].x }
+    sx / m.positions.len().to_f32()
+}
+
+test "bloodshot.xpbd.mesh_contact: Coulomb friction slows sliding on tilted mesh ramp" {
+    let x_slick = run_ramp_slide(0.0)?
+    let x_grip = run_ramp_slide(1.2)?
+    assert x_slick > x_grip + 0.08
+}
+
+test "bloodshot.xpbd.mesh_contact: v5 codec round-trip and layered TwoSided anti-tunneling" {
+    // Plain world without mesh colliders or fold targets keeps v3 header.
+    let plain = XpbdWorld.new(XpbdConfig {})
+    let _ = plain.add_cloth_grid(ClothGridSpec { cols: 2, rows: 2 }, ClothMaterial.linen())
+    let p_bytes = plain.encode_state()
+    assert std.bytes.load_u32_le(p_bytes.view_of(), 8) == 3u32
+
+    // World with a TwoSided sheet collider and a soft fold target encodes v5 and resumes bit-exact.
+    let w = XpbdWorld.new(XpbdConfig { substeps: 6, self_collision: false, damping: 0.2 })
+    let sheet = fixture_drape_grid(7, 7, 0.8, 0.8, 0.10)
+    let _ = w.push_mesh_collider(sheet, ClothMeshColliderSpec {
+        thickness: 0.005, friction: 0.4, side: .TwoSided,
+    })?
+    let mat = ClothMaterial { thickness: 0.004, ..ClothMaterial.linen() }
+    let blanket = w.add_cloth_grid(ClothGridSpec {
+        center: v3(0.0, 0.22, 0.0), width: 0.4, depth: 0.4, cols: 6, rows: 6,
+        velocity: v3(0.0, -4.0, 0.0),
+    }, mat)
+    assert w.apply_fold_guide(blanket, .Target { vertex: blanket.first_vertex, position: v3(-0.2, 0.16, -0.2), compliance: 0.05 }) == 1
+    for _ in 0..8 { let _ = w.step(1.0 / 60.0) }
+    let snap = w.encode_state()
+    assert std.bytes.load_u32_le(snap.view_of(), 8) == 5u32
+    let resumed = XpbdWorld.decode_state(snap.view_of())?
+    for _ in 0..16 {
+        let _ = w.step(1.0 / 60.0)
+        let _ = resumed.step(1.0 / 60.0)
+    }
+    assert std.bytes.eq(w.encode_state().view_of(), resumed.encode_state().view_of())
+    let bm = w.to_mesh(blanket)
+    assert_mesh_finite(bm)
+    for i in 0..bm.positions.len() {
+        assert bm.positions[i].y >= 0.105
+    }
+}
+
+test "bloodshot.drape_over: layered sheet and blanket over closed box stay separated and deterministic" {
+    let box_mesh = fixture_closed_box_mesh(v3(-0.25, -0.20, -0.25), v3(0.25, 0.10, 0.25))
+    let sheet_a = fixture_drape_grid(11, 11, 0.70, 0.70, 0.14)
+    let sheet_b = sheet_a.clone()
+    let cfg = Drape3D { columns: 11, gravity: v3(0.0, -0.008, 0.0), steps: 90, passes: 8 }
+    let box_obs = [DrapeObstacle {
+        mesh: box_mesh.clone(),
+        spec: ClothMeshColliderSpec { thickness: 0.006, friction: 0.45, side: .Closed },
+    }]
+    sheet_a.drape_over(cfg, [], box_obs, [])?
+    sheet_b.drape_over(cfg, [], box_obs, [])?
+    assert_mesh_finite(sheet_a)
+    for i in 0..sheet_a.positions.len() {
+        assert sheet_a.positions[i].x.to_bits() == sheet_b.positions[i].x.to_bits()
+        assert sheet_a.positions[i].y.to_bits() == sheet_b.positions[i].y.to_bits()
+        assert sheet_a.positions[i].z.to_bits() == sheet_b.positions[i].z.to_bits()
+    }
+    // Now drape a blanket over BOTH the box and the already-draped sheet.
+    let blanket = fixture_drape_grid(9, 9, 0.44, 0.44, 0.20)
+    let gap: f32 = 0.012
+    let layer_obs = [
+        DrapeObstacle { mesh: box_mesh, spec: ClothMeshColliderSpec { thickness: 0.006, friction: 0.45, side: .Closed } },
+        DrapeObstacle { mesh: sheet_a.clone(), spec: ClothMeshColliderSpec { thickness: gap, friction: 0.5, side: .TwoSided } },
+    ]
+    blanket.drape_over(Drape3D { columns: 9, gravity: v3(0.0, -0.008, 0.0), steps: 90, passes: 8 }, [], layer_obs, [])?
+    assert_mesh_finite(blanket)
+
+    let sheet_col = build_cloth_mesh_collider(sheet_a, ClothMeshColliderSpec { thickness: 0.0, side: .TwoSided })?
+    let qsc = meshcol_scratch_with_capacity(sheet_col.col.bvh.nodes.len(), 0)
+    for i in 0..blanket.positions.len() {
+        let p = blanket.positions[i]
+        let .Some(hit) = meshcol_query_point(sheet_col.col, v3_to_space(p), MESHCOL_DIST_CAP, 0.0, mut qsc) else {
+            assert false; return
+        }
+        assert p.y.to_f64() > hit.point.y
+        assert hit.dist >= gap.to_f64() - 1.5e-3
+    }
+}
+
+priv fn run_guided_crease(angle: f32) -> f32 {
+    let w = XpbdWorld.new(XpbdConfig {
+        gravity: v3(0.0, 0.0, 0.0), substeps: 10, solver_iters: 2,
+        self_collision: false, air_density: 0.0, damping: 1.5,
+    })
+    let b = w.add_cloth_grid(ClothGridSpec {
+        center: v3(0.0, 0.0, 0.0), width: 0.4, depth: 0.2, cols: 4, rows: 2,
+    }, ClothMaterial.linen())
+    let matched = w.apply_fold_guide(b, .Crease {
+        origin: v3(0.0, 0.0, 0.0), axis: v3(0.0, 0.0, 1.0),
+        width: 0.03, angle_rad: angle, compliance: 10.0,
+    })
+    assert matched == 2
+    for _ in 0..45 { let _ = w.step(1.0 / 60.0) }
+    let m = w.to_mesh(b)
+    assert_mesh_finite(m)
+    let y_mid = m.positions[5 + 2].y
+    let y_wings = 0.5 * (m.positions[5 + 1].y + m.positions[5 + 3].y)
+    y_wings - y_mid
+}
+
+priv fn run_soft_target_pull(comp: f32) -> f32 {
+    let wt = XpbdWorld.new(XpbdConfig { substeps: 8, self_collision: false, damping: 2.0 })
+    let bt = wt.add_cloth_grid(ClothGridSpec { center: v3(0.0, 0.0, 0.0), width: 0.2, depth: 0.2, cols: 2, rows: 2 }, ClothMaterial.linen())
+    assert wt.apply_fold_guide(bt, .Target { vertex: 999, position: v3(0.0, 0.2, 0.0), compliance: comp }) == 0
+    assert wt.apply_fold_guide(bt, .Target { vertex: 4, position: v3(0.0, 0.2, 0.0), compliance: comp }) == 1
+    for _ in 0..30 { let _ = wt.step(1.0 / 60.0) }
+    wt.to_mesh(bt).positions[4].distance(v3(0.0, 0.2, 0.0))
+}
+
+test "bloodshot.xpbd.folds: crease, alternating pleats, and soft positional targets" {
+    let valley_lift = run_guided_crease(1.2)
+    let mountain_lift = run_guided_crease(-1.2)
+    assert valley_lift > 0.025
+    assert mountain_lift < -0.025
+
+    // 2. Alternating accordion pleats across X.
+    let wp = XpbdWorld.new(XpbdConfig {
+        gravity: v3(0.0, 0.0, 0.0), substeps: 10, solver_iters: 2,
+        self_collision: false, air_density: 0.0, damping: 2.0,
+    })
+    let bp = wp.add_cloth_grid(ClothGridSpec {
+        center: v3(0.0, 0.0, 0.0), width: 0.8, depth: 0.2, cols: 8, rows: 2,
+    }, ClothMaterial.linen())
+    let pm = wp.apply_fold_guide(bp, .Pleats {
+        origin: v3(0.0, 0.0, 0.0), across: v3(1.0, 0.0, 0.0),
+        spacing: 0.2, width: 0.03, angle_rad: 1.1, compliance: 10.0,
+    })
+    assert pm >= 6
+    for _ in 0..45 { let _ = wp.step(1.0 / 60.0) }
+    let mp = wp.to_mesh(bp)
+    assert_mesh_finite(mp)
+    // Middle row (stride 9): x=-0.2 (col 2, k=-1 mountain), x=0 (col 4, k=0 valley), x=+0.2 (col 6, k=+1 mountain).
+    let y_m1 = mp.positions[9 + 2].y
+    let y_0 = mp.positions[9 + 4].y
+    let y_p1 = mp.positions[9 + 6].y
+    assert y_m1 > y_0 + 0.02
+    assert y_p1 > y_0 + 0.02
+
+    // 3. Soft positional target: stiffer compliance pulls closer than softer compliance.
+    assert run_soft_target_pull(1.0e-4) < run_soft_target_pull(0.5)
+}
+
+test "bloodshot.drape_over: guided crease and soft target retention" {
+    let m = fixture_drape_grid(5, 3, 0.4, 0.2, 0.0)
+    let folds = [
+        ClothFoldGuide.Crease {
+            origin: v3(0.0, 0.0, 0.0), axis: v3(0.0, 0.0, 1.0),
+            width: 0.03, angle_rad: -1.1, compliance: 0.05,
+        },
+    ]
+    m.drape_over(Drape3D { columns: 5, gravity: v3(0.0, 0.0, 0.0), bend_compliance: 20.0, steps: 80, passes: 8 }, [], [], folds)?
+    assert_mesh_finite(m)
+    // Mountain ridge at col 2 rises above adjacent cols 1 and 3.
+    let ridge = m.positions[5 + 2].y
+    let flanks = 0.5 * (m.positions[5 + 1].y + m.positions[5 + 3].y)
+    assert ridge > flanks + 0.02
+
+    // Soft target lifts center vertex; out-of-range target fails cleanly.
+    let mt = fixture_drape_grid(3, 3, 0.2, 0.2, 0.0)
+    assert (try mt.drape_over(Drape3D { columns: 3, steps: 4 }, [], [], [
+        .Target { vertex: 99, position: v3(0.0, 0.1, 0.0), compliance: 0.01 },
+    ])).is_err()
+    mt.drape_over(Drape3D { columns: 3, gravity: v3(0.0, 0.0, 0.0), steps: 40, passes: 6 }, [], [], [
+        .Target { vertex: 4, position: v3(0.0, 0.15, 0.0), compliance: 0.01 },
+    ])?
+    assert mt.positions[4].y > 0.12
+}

@@ -85,6 +85,163 @@ priv struct DrapeHinge {
     lambda: f32 = 0.0
 }
 
+/// Static triangle-mesh obstacle (furniture, character, or an already-draped
+/// cloth layer) passed to `Mesh3D.drape_over`.
+pub struct DrapeObstacle {
+    pub mesh: Mesh3D
+    pub spec: ClothMeshColliderSpec = ClothMeshColliderSpec {}
+}
+
+@derive(Copy)
+priv struct DrapeCrease {
+    priv a: u64
+    priv b: u64
+    priv c: u64
+    priv d: u64
+    priv rest_angle: f32
+    priv alpha: f32
+    priv lambda: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct DrapeTarget {
+    priv vertex: u64
+    priv position: V3
+    priv alpha: f32
+    priv lambda: f32 = 0.0
+}
+
+priv struct DrapeExtras {
+    priv colliders: Vec<XpbdMeshCollider> = []
+    priv query: MeshColScratch = MeshColScratch { node_stack: [], pair_stack: [], hits: [] }
+    priv creases: Vec<DrapeCrease> = []
+    priv targets: Vec<DrapeTarget> = []
+}
+
+priv fn drape_mesh_contact(prev: V3, p: V3, mc: XpbdMeshCollider, mut qsc: MeshColScratch) -> V3 {
+    let .Some(ct) = query_static_mesh_contact(mc.col, prev, p, mc.spec.thickness, mut qsc) else {
+        return p
+    }
+    let n = ct.normal
+    let out = p.add(n.mul(ct.pen))
+    let fs = mc.spec.static_friction
+    if fs > 0.0 {
+        let dx = out.sub(prev)
+        let dx_t = dx.sub(n.mul(dx.dot(n)))
+        let len_t = dx_t.length()
+        if len_t > 1.0e-9 && std.f32.is_finite(len_t) {
+            if len_t <= fs * ct.pen {
+                out = out.sub(dx_t)
+            } else {
+                out = out.sub(dx_t.mul(std.num.min<f32>(mc.spec.friction * ct.pen / len_t, 1.0)))
+            }
+        }
+    }
+    if drape_finite(out) { out } else { p }
+}
+
+priv fn drape_project_crease(mut cr: DrapeCrease, mut p: Vec<V3>, w: [f32], first: bool) {
+    if first { cr.lambda = 0.0 }
+    let (wa, wb, wc, wd) = (w[cr.a], w[cr.b], w[cr.c], w[cr.d])
+    if !(wa + wb + wc + wd > 0.0) { return }
+    let (pa, pb, pc, pd) = (p[cr.a], p[cr.b], p[cr.c], p[cr.d])
+    let e = pb.sub(pa)
+    let e2 = e.dot(e)
+    if !(e2 > 1.0e-14) || !std.f32.is_finite(e2) { return }
+    let e_len = std.f32.sqrt(e2)
+    let ec = pc.sub(pa)
+    let ed = pd.sub(pa)
+    let n0 = e.cross(ec)
+    let n1 = ed.cross(e)
+    let (l0, l1) = (n0.length(), n1.length())
+    if !(l0 > 1.0e-10) || !(l1 > 1.0e-10) { return }
+    let (u0, u1) = (n0.mul(1.0 / l0), n1.mul(1.0 / l1))
+    let phi = std.f32.atan2(u1.cross(u0).dot(e.mul(1.0 / e_len)), u0.dot(u1))
+    if !std.f32.is_finite(phi) { return }
+    let diff = wrap_angle_pi(phi - cr.rest_angle)
+    if std.f32.abs(diff) < 1.0e-7 { return }
+    let min_l = 0.02 * e2
+    let gc = u0.mul(e_len / std.num.max<f32>(l0, min_l))
+    let gd = u1.mul(e_len / std.num.max<f32>(l1, min_l))
+    let t0 = ec.dot(e) / e2
+    let t1 = ed.dot(e) / e2
+    let ga = gc.mul(-(1.0 - t0)).sub(gd.mul(1.0 - t1))
+    let gb = gc.mul(-t0).sub(gd.mul(t1))
+    let w_grad = wa * ga.dot(ga) + wb * gb.dot(gb) + wc * gc.dot(gc) + wd * gd.dot(gd)
+    let denom = w_grad + cr.alpha
+    if !(denom > 1.0e-20) || !std.f32.is_finite(denom) { return }
+    let dlam = -(diff + cr.alpha * cr.lambda) / denom
+    if !std.f32.is_finite(dlam) { return }
+    cr.lambda += dlam
+    if wa > 0.0 { p[cr.a] = pa.add(ga.mul(wa * dlam)) }
+    if wb > 0.0 { p[cr.b] = pb.add(gb.mul(wb * dlam)) }
+    if wc > 0.0 { p[cr.c] = pc.add(gc.mul(wc * dlam)) }
+    if wd > 0.0 { p[cr.d] = pd.add(gd.mul(wd * dlam)) }
+}
+
+priv fn drape_project_target(mut tg: DrapeTarget, mut p: Vec<V3>, w: [f32], first: bool) {
+    if first { tg.lambda = 0.0 }
+    let wi = w[tg.vertex]
+    if !(wi > 0.0) { return }
+    let d = p[tg.vertex].sub(tg.position)
+    let len = d.length()
+    if !(len > 1.0e-8) || !std.f32.is_finite(len) { return }
+    let denom = wi + tg.alpha
+    if !(denom > 1.0e-20) { return }
+    let dlam = -(len + tg.alpha * tg.lambda) / denom
+    if !std.f32.is_finite(dlam) { return }
+    tg.lambda += dlam
+    p[tg.vertex] = p[tg.vertex].add(d.mul((wi * dlam) / len))
+}
+
+priv fn drape_build_folds(
+    m: Mesh3D, pattern: [V3], ids: [u64], folds: [ClothFoldGuide], mut extras: DrapeExtras,
+) fails { Error } {
+    if folds.is_empty() { return }
+    let has_hinge = false
+    for g in folds {
+        match g {
+            .Target { vertex, position, compliance } => {
+                let vi = vertex.to_u64()
+                if vi >= pattern.len() || !drape_finite(position) ||
+                    !std.f32.is_finite(compliance) || compliance < 0.0 {
+                    fail err(ErrorKind.Verify, "drape: invalid positional fold target")
+                }
+                extras.targets.push(DrapeTarget { vertex: vi, position, alpha: compliance })
+            }
+            .Crease | .Pleats => { has_hinge = true }
+        }
+    }
+    if !has_hinge { return }
+    let seen = Map.new<u64, (u64, u64, u64)>()
+    let paired = Set.new<u64>()
+    for k in 0..m.indices.len() / 3 {
+        let t0 = ids[m.indices[k * 3].to_u64()]
+        let t1 = ids[m.indices[k * 3 + 1].to_u64()]
+        let t2 = ids[m.indices[k * 3 + 2].to_u64()]
+        if t0 == t1 || t1 == t2 || t2 == t0 { continue }
+        for (eu, ev, eopp) in [(t0, t1, t2), (t1, t2, t0), (t2, t0, t1)] {
+            let key = xpbd_edge_key(eu.to_u32(), ev.to_u32())
+            if paired.contains(key) { continue }
+            if seen.lookup(key) is .Some((a, b, c)) {
+                if c == eopp { continue }
+                let _ = paired.insert(key)
+                let chosen: Option<(f32, f32)> = .None
+                for g in folds {
+                    if evaluate_hinge_fold_guide(g, pattern[a], pattern[b]) is .Some(hit) {
+                        chosen = .Some(hit)
+                    }
+                }
+                if chosen is .Some((rest_angle, alpha)) {
+                    extras.creases.push(DrapeCrease { a, b, c, d: eopp, rest_angle, alpha })
+                }
+            } else {
+                seen.insert(key, (eu, ev, eopp))
+            }
+        }
+    }
+}
+
 priv struct DrapeNet {
     weights: Vec<f32>
     yarns: Vec<DrapeYarn>
@@ -314,7 +471,7 @@ priv fn drape_bend(mut h: DrapeHinge, mut p: Vec<V3>, w: [f32], bend: DrapeBendS
 }
 
 priv fn drape_relax(mut net: DrapeNet, mut p: Vec<V3>, pattern: [V3], guides: [DrapePoint3D],
-                       pitch: f32, d: Drape3D) {
+                       pitch: f32, d: Drape3D, mut extras: DrapeExtras) {
     let previous = p.clone()
     let elastic = 2.0*std.f32.sin(d.yield_rad*0.5)
     let gravity = d.gravity.mul(pitch)
@@ -354,8 +511,23 @@ priv fn drape_relax(mut net: DrapeNet, mut p: Vec<V3>, pattern: [V3], guides: [D
                 let j = if back { edges-1-k } else { k }
                 drape_stretch(mut net.yarns[j],mut p,w,load,first)
             }
+            let n_cr = extras.creases.len()
+            for k in 0..n_cr {
+                let j = if back { n_cr-1-k } else { k }
+                drape_project_crease(mut extras.creases[j],mut p,w,first)
+            }
+            for k in 0..extras.targets.len() {
+                drape_project_target(mut extras.targets[k],mut p,w,first)
+            }
+            let n_mc = extras.colliders.len()
             for i in 0..p.len() {
-                if w[i] > 0.0 { p[i] = drape_contact(p[i],guides[i].support) }
+                if w[i] > 0.0 {
+                    let cur = drape_contact(p[i],guides[i].support)
+                    for mi in 0..n_mc {
+                        cur = drape_mesh_contact(previous[i],cur,extras.colliders[mi],mut extras.query)
+                    }
+                    p[i] = cur
+                }
             }
         }
     }
@@ -389,6 +561,38 @@ priv fn drape_normals(m: Mesh3D, p: [V3], ids: [u64]) -> Vec<V3> fails { Error }
 /// to each mesh row but just columns guides, omitting the repeated endpoint.
 /// The complete triangle list supplies the winding for the final normals.
 pub fn Mesh3D.drape(mut m: Mesh3D, d: Drape3D, points: [DrapePoint3D]) fails { Error } {
+    let extras = DrapeExtras {}
+    drape_execute(mut m, d, points, [], mut extras)?
+}
+
+/// Relax a tailored, row-major `Mesh3D` like `Mesh3D.drape` while colliding
+/// against static BVH-accelerated `obstacles` (furniture, characters, or an
+/// already-draped sheet with `side: .TwoSided` for layered cloth) and applying
+/// directable `folds` (creases, alternating pleats, and soft positional targets).
+///
+/// Fold-guide `compliance` values use `Drape3D`'s dimensionless `alpha / h^2`
+/// units (smaller is stiffer).
+pub fn Mesh3D.drape_over(
+    mut m: Mesh3D, d: Drape3D, points: [DrapePoint3D],
+    obstacles: [DrapeObstacle], folds: [ClothFoldGuide],
+) fails { Error } {
+    let extras = DrapeExtras {}
+    for i in 0..obstacles.len() {
+        let mc = build_cloth_mesh_collider(obstacles[i].mesh, obstacles[i].spec)?
+        let nodes = mc.col.bvh.nodes.len()
+        if nodes > 0 {
+            extras.query.node_stack.clear()
+            extras.query.node_stack.reserve(nodes)
+        }
+        extras.colliders.push(move mc)
+    }
+    drape_execute(mut m, d, points, folds, mut extras)?
+}
+
+priv fn drape_execute(
+    mut m: Mesh3D, d: Drape3D, points: [DrapePoint3D],
+    folds: [ClothFoldGuide], mut extras: DrapeExtras,
+) fails { Error } {
     drape_controls(d)?
     let n = m.positions.len()
     let cols = d.columns
@@ -452,7 +656,8 @@ pub fn Mesh3D.drape(mut m: Mesh3D, d: Drape3D, points: [DrapePoint3D]) fails { E
             p[i] = p[i].add(normal[i].mul(0.01*pitch*imperfection))
         }
     }
-    drape_relax(mut net,mut p,pattern,guides,pitch,d)
+    drape_build_folds(m,pattern,ids,folds,mut extras)?
+    drape_relax(mut net,mut p,pattern,guides,pitch,d,mut extras)
     let normals = drape_normals(m,p,ids)?
     for i in 0..n {
         m.positions[i] = p[ids[i]]
