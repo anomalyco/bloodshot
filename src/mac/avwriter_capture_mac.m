@@ -25,7 +25,6 @@
 // a linear plate. Keep one compatible UI target and its 16-bit signal.
 // Access is serialized by bs_cv_mu; high slot numbers cannot alias an AV
 // session. Reuse a completed signal for stills, never a pending frame.
-enum { RGB_BASE = 128, RGB_SLOTS = 16 };
 typedef struct {
     uint64_t generation;
     id<MTLTexture> ui, srgb, signal;
@@ -34,13 +33,13 @@ typedef struct {
     bool captured;
     bool deep;
 } RgbCapture;
-static RgbCapture rgb_slots[RGB_SLOTS];
+static RgbCapture rgb_slots[BS_AV_RGB_SLOTS];
 
 static RgbCapture *rgb_slot(uint64_t handle) {
     uint32_t index;
     uint64_t gen;
-    if (!bs_handle_split(handle, RGB_BASE + RGB_SLOTS, &index, &gen) || index < RGB_BASE) return NULL;
-    RgbCapture *c = &rgb_slots[index-RGB_BASE];
+    if (!bs_handle_split(handle, BS_AV_RGB_BASE + BS_AV_RGB_SLOTS, &index, &gen) || index < BS_AV_RGB_BASE) return NULL;
+    RgbCapture *c = &rgb_slots[index - BS_AV_RGB_BASE];
     return c->pixels && gen == c->generation ? c : NULL;
 }
 
@@ -80,13 +79,13 @@ static uint64_t bs_rgb16_open(uint32_t w, uint32_t h, bool deep) {
     uint64_t handle = 0;
     pthread_mutex_lock(&bs_cv_mu);
     @autoreleasepool {
-        for (uint32_t i = 0; i < RGB_SLOTS; ++i) {
+        for (uint32_t i = 0; i < BS_AV_RGB_SLOTS; ++i) {
             RgbCapture *c = &rgb_slots[i];
             if (c->pixels) continue;
             if (rgb_alloc(c,w,h)) {
                 c->deep = deep;
                 c->generation = bs_handle_next_gen(c->generation);
-                handle = bs_handle_make(RGB_BASE+i,c->generation);
+                handle = bs_handle_make(BS_AV_RGB_BASE + i, c->generation);
             } else *c = (RgbCapture){ .generation = c->generation };
             break;
         }
@@ -95,8 +94,8 @@ static uint64_t bs_rgb16_open(uint32_t w, uint32_t h, bool deep) {
     return handle;
 }
 
-bool bs_rgb16_close(uint64_t handle) {
-    if ((handle & 255) <= RGB_BASE || (handle & 255) > RGB_BASE + RGB_SLOTS) return false;
+static bool bs_rgb16_close(uint64_t handle) {
+    if (!bs_rgb16_is_handle(handle)) return false;
     pthread_mutex_lock(&bs_cv_mu);
     RgbCapture *c = rgb_slot(handle);
     if (c) *c = (RgbCapture){ .generation = c->generation };
@@ -216,26 +215,40 @@ static bool rgb_resolve(RgbCapture *c, const BsCanvas *cv) {
 // write_frame supplies BGRA; a canvas capture supplies its staged signal.
 static bool rgb_receipt(uint64_t handle, const uint8_t *bgra, uint64_t length,
                         uint8_t *out, uint64_t capacity, uint8_t *digest) {
+    const uint64_t hex_bytes = 2uLL * CC_SHA256_DIGEST_LENGTH;
     pthread_mutex_lock(&bs_cv_mu);
     RgbCapture *c = rgb_slot(handle);
-    const size_t count = c ? c->ui.width*c->ui.height : 0;
-    const bool payload = capacity == 64 + count*6;
+    if (!c) {
+        pthread_mutex_unlock(&bs_cv_mu);
+        return false;
+    }
+    const uint64_t count = (uint64_t)c->ui.width * (uint64_t)c->ui.height;
+    const uint64_t rgb48_bytes = count * 6uLL;
+    const uint64_t bgra_bytes = count * 4uLL;
+    const bool header_only = (capacity == hex_bytes);
+    const bool with_payload = (count > 0uLL &&
+                               rgb48_bytes <= UINT64_MAX - hex_bytes &&
+                               capacity == hex_bytes + rgb48_bytes);
     bool ok = false;
-    if (c && c->deep && bgra && length > 0) {
+    if (c->deep && bgra && length > 0uLL) {
         bs_av_set_error("this encoder takes only frames from the float canvas");
-    } else if (payload && count && bgra && length >= 4*count) {
-        rgb_bytes(bgra,out+64,count);
-        ok = CC_SHA256(out+64,(CC_LONG)(6*count),digest) != NULL;
-    } else if (c && c->captured && (capacity == 64 || payload)) {
-        CC_SHA256_CTX ctx;
-        ok = CC_SHA256_Init(&ctx);
-        const size_t row = c->signal.width*2;
-        for (size_t y=0; ok && y<c->signal.height; ++y) {
-            const uint8_t *p = (uint8_t *)c->pixels.contents+y*c->stride;
-            if (payload) memcpy(out+64+y*row,p,row);
-            ok = CC_SHA256_Update(&ctx,p,(CC_LONG)row);
+    } else if (!header_only && !with_payload) {
+        bs_av_set_error("RGB48 receipt buffer must be 64 bytes or 64 + width*height*6 bytes");
+    } else if (with_payload && bgra && length >= bgra_bytes) {
+        if (rgb48_bytes <= (uint64_t)UINT32_MAX) {
+            rgb_bytes(bgra, out + hex_bytes, (size_t)count);
+            ok = CC_SHA256(out + hex_bytes, (CC_LONG)rgb48_bytes, digest) != NULL;
         }
-        if (ok) ok = CC_SHA256_Final(digest,&ctx);
+    } else if (c->captured) {
+        CC_SHA256_CTX ctx;
+        const size_t row = c->signal.width * 2u;
+        ok = row <= UINT32_MAX && CC_SHA256_Init(&ctx);
+        for (size_t y = 0; ok && y < c->signal.height; ++y) {
+            const uint8_t *p = (const uint8_t *)c->pixels.contents + y * c->stride;
+            if (with_payload) memcpy(out + hex_bytes + y * row, p, row);
+            ok = CC_SHA256_Update(&ctx, p, (CC_LONG)row);
+        }
+        if (ok) ok = CC_SHA256_Final(digest, &ctx);
     }
     pthread_mutex_unlock(&bs_cv_mu);
     return ok;
@@ -408,7 +421,7 @@ bool bs_av_encode_straight(id<MTLCommandBuffer> cb, id<MTLTexture> src_unorm, id
 }
 
 bool bs_av_linear_receipt(uint64_t av_handle, uint32_t w, uint32_t h, bool verify, char *err_buf, size_t err_cap) {
-    if (!av_handle || !w || !h || bs_yuv420_is_handle(av_handle) || (av_handle & 255) > RGB_BASE) return false;
+    if (!av_handle || !w || !h || bs_yuv420_is_handle(av_handle) || bs_rgb16_is_handle(av_handle)) return false;
     BsAvWriter *s = bs_av_slot_acquire(av_handle);
     CVPixelBufferRef pb = (s && !s->failed && s->output == BS_OUT_BGRA8 && !s->straight_alpha &&
                            s->width == w && s->height == h) ? s->staged_pb : NULL;
@@ -487,7 +500,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_encoder_sha256(uint64_t handle, const uint8_
         if (!bgra || !length || length > UINT32_MAX || !CC_SHA256(bgra, (CC_LONG)length, digest)) return 0;
     } else if (bs_yuv420_is_handle(handle)) {
         if (!bs_yuv420_receipt(handle, digest)) return 0;
-    } else if ((handle & 255) > RGB_BASE) {
+    } else if (bs_rgb16_is_handle(handle)) {
         if (!rgb_receipt(handle,bgra,length,hex,capacity,digest)) return 0;
     } else {
         BsAvWriter *s = bs_av_slot_acquire(handle);

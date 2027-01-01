@@ -14,7 +14,6 @@
 // Past this line only a BLOODSHOT_EXPORT function is visible outside the linked image (err_shared.h).
 #pragma GCC visibility push(hidden)
 
-#define BS_MAX_WRITERS 16u
 #define BS_DEFAULT_TIMEOUT_MS 10000LL
 
 // Guards which slots are taken, their generations and the last error. It is never held across a
