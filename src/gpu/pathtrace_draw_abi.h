@@ -24,6 +24,10 @@ enum {
     BS_DRAW_SPEC_TINT_OFFSET = 100,
     BS_DRAW_HOLDOUT_BIT = 1 << 16, // abs(pbr.w) - 1 = alpha map binding + optional holdout bit
     BS_DRAW_TRANSPARENT_SHADOWS_BIT = 1 << 9, // origin.w bit 9 on BS_DRAW_INSTANCE (tinted dielectric shadows)
+    BS_DRAW_CAMERA_ONLY_BIT = 1 << 18, // origin.w bit 18 on BS_DRAW_INSTANCE (above unmasked u8 light_group bits 10..17)
+    BS_DRAW_ORIGIN_TAG_MAX = 8191, // max origin.w without BS_DRAW_CAMERA_ONLY_BIT (light_group 0..7)
+    BS_DRAW_IGNORE_MASK_LO_SLOT = BS_DRAW_FUZZ_OFFSET, // slot 88 (fuzz.x): light ignore_mask & 0xffff
+    BS_DRAW_IGNORE_MASK_HI_SLOT = BS_DRAW_FUZZ_OFFSET + 1, // slot 89 (fuzz.y): light ignore_mask >> 16
     BS_DRAW_DIFFUSE_TRANSMISSION_SLOT = 78, // row 19 / lamp.z
 };
 
@@ -111,6 +115,16 @@ enum BsDrawKind {
 #endif
     BS_DRAW_KIND_MAX = BS_DRAW_POINT_LIGHT,
 };
+
+// Shadow-group exclusion applies to panel, spot, and point lights.
+// Single-group ignore (1..255) lives in cone.w (or origin.w bits 1..8 for spot);
+// 32-bit ignore_mask (bit g-1 = shadow_group g for g in 1..=32) lives in fuzz.xy
+// as two exact integer u16 halves in [0, 65535].
+static inline bool bs_draw_supports_ignore(float kind) {
+    return kind == BS_DRAW_SOFTBOX || kind == BS_DRAW_STUDIO_LIGHT ||
+           kind == BS_DRAW_DIFFUSER || kind == BS_DRAW_SPOT ||
+           kind == BS_DRAW_SILK || kind == BS_DRAW_POINT_LIGHT;
+}
 
 // Named float-slot indices inside a BS_DRAW_PLUME (104-float) record.
 enum BsDrawPlumeSlot {

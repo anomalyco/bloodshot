@@ -102,7 +102,7 @@ float3 stellar_flux(device const Object &,float3,float3);
 
 // One unbiased conditional irradiance sample (scaled by lamp.x scatter gain,
 // before phase and visibility) from a scene lamp in objects[0..cam.limits.y).
-inline bool ae_sample_lamp(device const Object &light, device const MapBank &bank,
+inline bool ae_sample_lamp(device const Object &light, uint id, device const MapBank &bank,
                            float3 p, thread uint &rng,
                            thread float3 &E, thread float3 &d, thread float &dist, thread uint &ignore) {
     if (light.lamp.x <= 0.0f) return false;
@@ -130,10 +130,10 @@ inline bool ae_sample_lamp(device const Object &light, device const MapBank &ban
         dist = sqrt(d2); d = v / dist;
         if (light.finish.w == 8) {
             E = point_flux(light, -d, d2, bank);
-            ignore = uint(light.cone.w);
+            ignore = lamp_ignore(light, id);
         } else {
             E = emitted(light, x, -d, bank, 0.0f) * (abs(dot(d, light.z.xyz)) * light.nx.w / d2);
-            ignore = lamp_ignore(light);
+            ignore = lamp_ignore(light, id);
         }
     }
     E *= light.lamp.x;
@@ -176,7 +176,7 @@ __attribute__((noinline)) float3 ae_nee_box(World scene, device const Object *ob
                 invP = 1.0f / (float(kCdfPicks) * pSel);
             }
             float3 E, d; float dist; uint ignore;
-            if (!ae_sample_lamp(obj[j], bank, p, rng, E, d, dist, ignore)) continue;
+            if (!ae_sample_lamp(obj[j], j, bank, p, rng, E, d, dist, ignore)) continue;
             float ph = ae_phase_eval_p(dot(rd, d), phase, relax);
             if (ph <= 1e-6f) continue;
             float3 vis = visibility(scene, obj, bank, p, d, dist, time, 0.0f, ignore, false);

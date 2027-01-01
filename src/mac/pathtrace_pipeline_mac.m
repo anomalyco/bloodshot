@@ -244,7 +244,8 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
         if (m->finish.w==BS_DRAW_LENS || m->finish.w==BS_DRAW_CRYO || m->finish.w==BS_DRAW_FOG) continue;
         thinGlass|=m->finish.w==BS_DRAW_INSTANCE && m->media.w>0;
         shadowGroups|=(m->finish.w>0 && m->cone.w>0) ||
-            (m->finish.w==BS_DRAW_SPOT && (((uint32_t)m->origin.w>>1u)&255u)!=0u);
+            (m->finish.w==BS_DRAW_SPOT && (((uint32_t)m->origin.w>>1u)&255u)!=0u) ||
+            (bs_draw_supports_ignore(m->finish.w) && (m->fuzz.x>0.f || m->fuzz.y>0.f));
         srt|=m->closeOrigin.w==BS_MOTION_SRT;
         instanceMotion|=m->closeOrigin.w>0;
         diffuseTransmission|=m->finish.w==BS_DRAW_INSTANCE && m->lamp.z>0;

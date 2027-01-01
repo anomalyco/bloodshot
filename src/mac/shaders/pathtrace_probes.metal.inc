@@ -84,7 +84,7 @@ kernel void bake_probes(Tree tree [[buffer(0)]],device const Vertex *vertices [[
         uint2 stream=uint2(seed,hash32(2*id+(k>>5)));
         float time=uniform01(seed);
         World scene={tree,objects,{vertices,indices,&bank,seed}};
-        auto hit=forward_visible_hit(test,ray(origin,d,0.f,INFINITY),scene,7u,time);
+        auto hit=forward_visible_hit(test,ray(origin,d,0.f,INFINITY),scene,4u,time);
         float3 L=0;
         float dist=limit;
         if (hit.type==intersection_type::none) {

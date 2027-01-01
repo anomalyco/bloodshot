@@ -198,9 +198,15 @@ inline float3 ae_wrenninge_octaves(float tau, float3 w0, float ms) {
 // Fast scene-wide opaque shadow query for baked uncoupled plume lighting
 // (ae_direct_l01 and ae_r5_init). meta.x = active, meta.yz = packed per-light
 // ignore shadow_group bytes (0..255), meta.w = any caster has shadow_group != 0.
+inline uint ae_lamp_ignore_mask(device const Object &lamp) {
+    float k = lamp.finish.w;
+    if (k == 1.0f || k == 2.0f || k == 3.0f || k == 5.0f || k == 7.0f || k == 8.0f)
+        return uint(lamp.fuzz.x) | (uint(lamp.fuzz.y) << 16u);
+    return 0u;
+}
 inline bool ae_shadow_occluded(metal::raytracing::instance_acceleration_structure tree,
                                device const Object *obj, uint4 meta,
-                               float3 p, float3 d, float dist, uint ignore) {
+                               float3 p, float3 d, float dist, uint ignore, uint ignoreMask = 0u) {
     if (meta.x == 0u) return false;
     uint bits = as_type<uint>(dist);
     if (bits <= 16u || bits > 0x7f800000u) return false;
@@ -209,7 +215,7 @@ inline bool ae_shadow_occluded(metal::raytracing::instance_acceleration_structur
     if (end <= 0.0f) return false;
     metal::raytracing::intersector<metal::raytracing::triangle_data, metal::raytracing::instancing> q;
     q.assume_geometry_type(metal::raytracing::geometry_type::triangle);
-    if (ignore == 0u || meta.w == 0u) {
+    if ((ignore == 0u && ignoreMask == 0u) || meta.w == 0u) {
         q.accept_any_intersection(true);
         auto h = q.intersect(metal::raytracing::ray(p, d, 0.0f, end), tree, 2u);
         return h.type != metal::raytracing::intersection_type::none;
@@ -220,7 +226,9 @@ inline bool ae_shadow_occluded(metal::raytracing::instance_acceleration_structur
         auto h = q.intersect(metal::raytracing::ray(p, d, start, end), tree, 2u);
         if (h.type == metal::raytracing::intersection_type::none) return false;
         device const Object &o = obj[h.instance_id];
-        if (o.finish.w == 0.0f && ((uint(o.origin.w) >> 1u) & 255u) == ignore) {
+        uint g = (uint(o.origin.w) >> 1u) & 255u;
+        if (o.finish.w == 0.0f && g != 0u &&
+            (g == ignore || (g <= 32u && ((ignoreMask >> (g - 1u)) & 1u) != 0u))) {
             start = h.distance + max(0x1p-19f, h.distance * 0x1p-18f);
             if (start >= end) return false;
             continue;
@@ -313,7 +321,8 @@ kernel void ae_direct_l01(constant FireBox &s [[buffer(0)]], constant AetherUni 
         float soft = max(abs(area), cell * cell * 4.0f);
         float gain = (area < 0.0f) ? (beam / (d2 + soft)) : (area * beam / (d2 + soft));
         uint ign = ((j < 4u ? shadowMeta.y : shadowMeta.z) >> ((j & 3u) * 8u)) & 255u;
-        float tauL = ae_shadow_occluded(shadowTree, obj, shadowMeta, p, ld, dist, ign)
+        uint ignMask = ae_lamp_ignore_mask(obj[lightObj[j]]);
+        float tauL = ae_shadow_occluded(shadowTree, obj, shadowMeta, p, ld, dist, ign, ignMask)
             ? 128.0f : ae_cone_tau(dMip, s, p, ld, dist, extCap, blockSolid);
         float trL = (tauL < 18.0f) ? exp(-tauL) : 0.0f;
         float3 e = q.flux.xyz * (gain * w0);

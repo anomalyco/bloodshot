@@ -99,11 +99,28 @@ fn lampHiddenField(m:Object)->bool {
     let k=m.finish.w;
     return (k==5. && m.lamp.w==2.) || ((k==2. || k==7.) && m.lamp.w==0.);
 }
-fn lampIgnore(m:Object)->u32 {
+const ignoreMaskTag:u32=0x80000000u;
+fn lampIgnoreSingle(m:Object)->u32 {
     let k=m.finish.w;
     if(k==5.) {return (u32(m.offset.w)>>1u)&255u;}
     if(k==1. || k==2. || k==3. || k==7. || k==8.) {return u32(m.cone.w);}
     return 0u;
+}
+fn lampIgnoreMask(m:Object)->u32 {
+    let k=m.finish.w;
+    if(k==1. || k==2. || k==3. || k==5. || k==7. || k==8.) {return u32(m.fuzz.x)|(u32(m.fuzz.y)<<16u);}
+    return 0u;
+}
+fn lampIgnore(m:Object,id:u32)->u32 {
+    if(lampIgnoreMask(m)!=0u) {return ignoreMaskTag|id;}
+    return lampIgnoreSingle(m);
+}
+fn shadowGroupIgnored(skip:u32,group:u32)->bool {
+    if(skip==0u || group==0u) {return false;}
+    if((skip&ignoreMaskTag)==0u) {return group==skip;}
+    let lm=objects[skip&~ignoreMaskTag];
+    if(group==lampIgnoreSingle(lm)) {return true;}
+    return group<=32u && ((lampIgnoreMask(lm)>>(group-1u))&1u)!=0u;
 }
 // Conservative, unbiased local importance picking for 2..16 lights. Mirrors
 // src/linux/trace/light_pick.h so away-facing spotlights, one-sided studio
@@ -475,7 +492,7 @@ fn propose(p:vec3f,ltP:vec3f,ltN:vec3f,a:f32,b:f32,u:f32,last:bool,pilot:bool)->
             dist=sqrt(d2);
             d=to/dist;
         }
-        return Light(d,dist,pointFlux(m,-d,d2)*gain,pick,true,none,u32(m.cone.w),m.lamp.w,grp);
+        return Light(d,dist,pointFlux(m,-d,d2)*gain,pick,true,none,lampIgnore(m,id),m.lamp.w,grp);
     }
     if(m.finish.w==6.) {
         let c=m.cone.x;
@@ -493,7 +510,7 @@ fn propose(p:vec3f,ltP:vec3f,ltN:vec3f,a:f32,b:f32,u:f32,last:bool,pilot:bool)->
     // Keep a partly closed projector selectable for neighbours.
     var power=emitted(id,q,-d);
     if(pilot && m.finish.w==5.) {power=mix(power,m.emit.xyz,.5);}
-    return Light(d,length0,power,uniformPanelPdf(m,pick,d,length0)*point.w,lampHiddenField(m),none,lampIgnore(m),lampSpecScale(m),grp);
+    return Light(d,length0,power,uniformPanelPdf(m,pick,d,length0)*point.w,lampHiddenField(m),none,lampIgnore(m,id),lampSpecScale(m),grp);
 }
 struct Split { total:vec3f, diff:vec3f, group:u32, }
 struct Candidate { p:vec3f, d:vec3f, flux:vec3f, diff:vec3f, distance:f32, star:u32, skip:u32, misW:f32, diffW:f32, group:u32, }

@@ -74,6 +74,7 @@ fn medInitNull(origin:vec3f,mask:u32,time:f32)->MediumStack {
     for(var k=0u;k<n;k++) {
         let nv=medLoadNull(k);
         if(mask==1u && (u32(objects[nv.inst].offset.w)&1u)==0u) {continue;}
+        if(mask!=1u && (u32(objects[nv.inst].offset.w)&262144u)!=0u) {continue;}
         let lr=medLocalRay(nv.inst,time,origin,vec3f(0,0,1));
         if(medInsideBox(lr.o,nv.bmin,nv.bmax)) {mediumPush(&st,nv.inst);}
     }
@@ -111,7 +112,7 @@ fn medNullShadowSolid(p:vec3f,d:vec3f,start:f32,end:f32,time:f32,ignore:u32,h:Hi
     let sh=traverse(Ray(p,d),time,nearestShadow|medSkipNull,max(start,h.t-eps),min(end,h.t+eps));
     if(sh.id==none) {return h;}
     let sm=objects[sh.id];
-    if(ignore!=0u && sm.finish.w==0. && ((u32(sm.offset.w)>>1u)&255u)==ignore) {return h;}
+    if(ignore!=0u && sm.finish.w==0. && shadowGroupIgnored(ignore,(u32(sm.offset.w)>>1u)&255u)) {return h;}
     return sh;
 }
 fn medCrossNull(h:Hit,r:Ray,mask:u32,time:f32,media:ptr<function,MediumStack>,inside:ptr<function,u32>)->Ray {
@@ -127,6 +128,7 @@ fn medCrossNull(h:Hit,r:Ray,mask:u32,time:f32,media:ptr<function,MediumStack>,in
             let nv=medLoadNull(k);
             if(nv.inst==h.id) {continue;}
             if(mask==1u && (u32(objects[nv.inst].offset.w)&1u)==0u) {continue;}
+            if(mask!=1u && (u32(objects[nv.inst].offset.w)&262144u)!=0u) {continue;}
             let lp=medLocalRay(nv.inst,time,vPrev,vec3f(0,0,1)).o;
             let ln=medLocalRay(nv.inst,time,vNext,vec3f(0,0,1)).o;
             let wasIn=medInsideBox(lp,nv.bmin,nv.bmax);
@@ -170,7 +172,7 @@ fn medCrossNullShadow(hitId:u32,enter:bool,p:vec3f,d:vec3f,tPrev:f32,tNext:f32,t
             } else {
                 let co=objects[nv.inst];
                 if((co.mask&2u)==0u) {continue;}
-                if(ignore!=0u && ((u32(co.offset.w)>>1u)&255u)==ignore) {continue;}
+                if(ignore!=0u && shadowGroupIgnored(ignore,(u32(co.offset.w)>>1u)&255u)) {continue;}
                 let sp=medBoxSpan(nv.inst,nv.bmin,nv.bmax,p,d,time,-medInf,medInf);
                 if(!sp.ok) {continue;}
                 let wasIn=sp.t0<=tPrev && tPrev<sp.t1;
@@ -189,6 +191,7 @@ fn medNextNullSeg(origin:vec3f,dir:vec3f,mask:u32,time:f32,curIn:f32,tEnd:f32)->
     if(n==1u) {
         let nv=medLoadNull(0u);
         if(mask==1u && (u32(objects[nv.inst].offset.w)&1u)==0u) {return MedSeg();}
+        if(mask!=1u && (u32(objects[nv.inst].offset.w)&262144u)!=0u) {return MedSeg();}
         let sp=medBoxSpan(nv.inst,nv.bmin,nv.bmax,origin,dir,time,curT,tEnd);
         if(!sp.ok) {return MedSeg();}
         return MedSeg(true,nv.inst,sp.t0,sp.t1);
@@ -199,6 +202,7 @@ fn medNextNullSeg(origin:vec3f,dir:vec3f,mask:u32,time:f32,curIn:f32,tEnd:f32)->
         for(var k=0u;k<n;k++) {
             let nv=medLoadNull(k);
             if(mask==1u && (u32(objects[nv.inst].offset.w)&1u)==0u) {continue;}
+            if(mask!=1u && (u32(objects[nv.inst].offset.w)&262144u)!=0u) {continue;}
             let sp=medBoxSpan(nv.inst,nv.bmin,nv.bmax,origin,dir,time,0.,tEnd);
             if(!sp.ok || sp.t1<=curT) {continue;}
             if(sp.t0<=curT) {
@@ -426,7 +430,7 @@ fn medVisibility(boxId:u32,p:vec3f,d:vec3f,dist:f32,time:f32,ignore:u32,scatterS
                 } else {
                     let ho=objects[h.id];
                     let hd=isDielectric(ho,objPrio(h.id));
-                    let passable=(ignore!=0u && ho.finish.w==0. && ((u32(ho.offset.w)>>1u)&255u)==ignore) ||
+                    let passable=(ignore!=0u && ho.finish.w==0. && shadowGroupIgnored(ignore,(u32(ho.offset.w)>>1u)&255u)) ||
                                  ho.finish.w==-6. || ho.finish.w==-4. || medIsNull(h.id) ||
                                  (ho.finish.w==0. && (u32(ho.offset.w)&512u)!=0u && hd && ho.lamp.w>0.) ||
                                  (clearShadow && hd && ho.optic.z==0.) ||

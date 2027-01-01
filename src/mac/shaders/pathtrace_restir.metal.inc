@@ -93,7 +93,7 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
             flux=point_flux(lamp,-l,d2,bank)*gain;
             specularScale=lamp.lamp.w;
             pl=p_sel;
-            ignore=uint(lamp.cone.w);
+            ignore=lamp_ignore(lamp,j);
             last=true; // A point has no competing BSDF sample.
         } else if (has_dir_lights && lamp.finish.w==6) {
             float height=max(0.f,1-lamp.cone.x);
@@ -125,7 +125,7 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
             flux=emitted(lamp,point,-l,bank,m.footprint/dist);
             pl=light_pdf_with_pmf(lamp,point,l,d2,p_sel);
             specularScale=lamp_specular_scale(lamp);
-            ignore=lamp_ignore(lamp);
+            ignore=lamp_ignore(lamp,j);
             if (lamp_is_hidden_field(lamp)) last=true; // no competing aperture
         }
     }
@@ -190,7 +190,7 @@ auto guide_hit(Pinhole scene,
 // A reflection sees the common set and only its owner's private cards.
 // A transmission keeps the incoming ray's visibility on both interfaces.
 uint reflected_visibility(device const Object &o) {
-    return 7u|(4u<<uint(o.closeY.w));
+    return 4u|(4u<<uint(o.closeY.w));
 }
 // The pinhole path has no Sobol/Fresnel lottery. Follow a smooth reflected
 // ray, or Snell transmission through every interface including an exiting
@@ -337,7 +337,7 @@ float pane_air_depth(Pinhole scene,device const Object *objects,device const Map
             float T=peak(pp.tau)*clean, R=peak(pp.rho)*clean;
             if (R>T && R>max(0.f,1.f-T-R)) {
                 ro=ray_origin(ro+rd*t,po.z.xyz); rd=reflect(rd,po.z.xyz);
-                walked+=t; thru*=R; mask=7u; tMin=0.f;
+                walked+=t; thru*=R; mask=4u; tMin=0.f;
             } else if ((thru*=T)<0.01f) break;
         }
         auto h=guide_hit(scene,objects,ro,rd,true,mask,tMin);

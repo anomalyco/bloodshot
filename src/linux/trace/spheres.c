@@ -266,7 +266,8 @@ static const char *sp_parse(const float *spheres, uint64_t ns,
       err = "SphereCloud3D packed sphere count overflow";
       break;
     }
-    const uint32_t mask = ((uint32_t)m.origin.w & 1u) ? 0xffu : 0xfeu;
+    const uint32_t otag = (uint32_t)m.origin.w;
+    const uint32_t mask = ((otag & 1u) ? 0xffu : 0xfeu) & ((otag & BS_DRAW_CAMERA_ONLY_BIT) ? 1u : 0xffu);
     if (out_clouds == 0u) first_mask = mask;
     else if (mask != first_mask) mixed_mask = true;
     union_mask |= mask;

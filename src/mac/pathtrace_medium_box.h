@@ -20,6 +20,7 @@ static inline bool bs_is_analytic_null_box(const BsObject *o, const BsMatExt *ex
     if (ext->dielectric_priority != 0u || ext->matte_group != 0u) return false;
     if (fabsf(o->pbr.w) > BS_DRAW_HOLDOUT_BIT || bs_alpha_binding(o) != 0.f) return false;
     if ((((uint32_t)o->origin.w >> 1u) & 255u) != 0u) return false;
+    if (((uint32_t)o->origin.w & BS_DRAW_CAMERA_ONLY_BIT) != 0u) return false;
     if ((o->span.y & (BS_SPAN_MOVING | BS_SPAN_GROOM)) != 0u || o->span.w != 36u) return false;
     if (!bs_basis_is_orthogonal(o->x.xyz, o->y.xyz, o->z.xyz)) return false;
     if (o->closeOrigin.w > 0.f) {

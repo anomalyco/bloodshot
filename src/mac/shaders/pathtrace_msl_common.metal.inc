@@ -46,11 +46,33 @@ float probe_weight(constant Camera &c, float3 pos, float3 n) {
     float3 clamped = clamp(coord, float3(0.f), upper);
     return 1.f - smoothstep(.5f, 1.5f, length(coord - clamped));
 }
-uint lamp_ignore(device const Object &lamp) {
-    if (!has_shadow_groups) return 0u;
+// Tagged shadow-ignore token: 0 = none, 1..255 = single shadow_group,
+// kIgnoreMaskTag | obj_idx = light carries a 32-bit ignore_mask in fuzz.xy
+// (bit g-1 = shadow_group g for g in 1..=32), unioned with its single ignore.
+constant uint kIgnoreMaskTag = 0x80000000u;
+constant uint kCameraOnlyBit = 1u << 18u;
+inline uint lamp_ignore_single(device const Object &lamp) {
     float k = lamp.finish.w;
     if (k == 5) return (uint(lamp.origin.w) >> 1u) & 255u;
     return (k == 1 || k == 2 || k == 3 || k == 7 || k == 8) ? uint(lamp.cone.w) : 0u;
+}
+inline uint lamp_ignore_mask(device const Object &lamp) {
+    float k = lamp.finish.w;
+    if (k == 1 || k == 2 || k == 3 || k == 5 || k == 7 || k == 8)
+        return uint(lamp.fuzz.x) | (uint(lamp.fuzz.y) << 16u);
+    return 0u;
+}
+inline uint lamp_ignore(device const Object &lamp, uint id) {
+    if (!has_shadow_groups) return 0u;
+    if (lamp_ignore_mask(lamp) != 0u) return kIgnoreMaskTag | id;
+    return lamp_ignore_single(lamp);
+}
+inline bool shadow_group_ignored(device const Object *objects, uint ignore, uint group) {
+    if (!has_shadow_groups || !ignore || !group) return false;
+    if ((ignore & kIgnoreMaskTag) == 0u) return group == ignore;
+    device const Object &lamp = objects[ignore & ~kIgnoreMaskTag];
+    if (group == lamp_ignore_single(lamp)) return true;
+    return group <= 32u && ((lamp_ignore_mask(lamp) >> (group - 1u)) & 1u) != 0u;
 }
 constant uint kLightGroupCount = 8u;
 struct LightGroups { float3 g[kLightGroupCount]; };

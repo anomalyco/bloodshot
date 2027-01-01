@@ -427,6 +427,7 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     }
     if (kind==BS_DRAW_INSTANCE && !((uint32_t)m->origin.w&1u)) hidden=true;
     o->mask=field ? 0 : kind==BS_DRAW_BOUNCE_CARD ? scrim_bit(m) : hidden ? Shadow|Indirect : Primary|Shadow|Indirect;
+    if (kind==BS_DRAW_INSTANCE && ((uint32_t)m->origin.w&BS_DRAW_CAMERA_ONLY_BIT)) o->mask&=Primary;
     bool panel_light=kind==BS_DRAW_SOFTBOX || kind==BS_DRAW_STUDIO_LIGHT ||
                      kind==BS_DRAW_DIFFUSER || kind==BS_DRAW_SILK;
     if (panel_light && m->cone.y>0.f) o->mask&=~(uint32_t)Shadow;

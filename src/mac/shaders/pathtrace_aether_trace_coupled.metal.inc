@@ -169,7 +169,7 @@ inline float3 ae_reference_nee(World scene,device const Object *obj,device const
     float3 L=0;
     for (uint j=0;j<uint(cam.limits.y);++j) {
         float3 E,d; float dist; uint ignore;
-        if (!ae_sample_lamp(obj[j],bank,p,rng,E,d,dist,ignore)) continue;
+        if (!ae_sample_lamp(obj[j],j,bank,p,rng,E,d,dist,ignore)) continue;
         E*=ae_dual_hg(dot(rd,d),lobes);
         if (peak(E)>0) L+=E*ae_connection(scene,obj,bank,map,maj,cam,au,q,p,d,dist,time,ignore,rng);
     }

@@ -45,7 +45,7 @@ void pt_cross_null_medium_shadow(const World *w, uint32_t hit_id, bool enter,
       } else {
         const Object *co = &w->objects[nv.inst];
         if (!(co->mask & Shadow)) continue;
-        if (ignore && (((uint32_t)co->m.origin.w >> 1u) & 255u) == ignore) continue;
+        if (ignore && pt_shadow_group_ignored(w, ignore, ((uint32_t)co->m.origin.w >> 1u) & 255u)) continue;
         float s0 = 0.f, s1 = 0.f;
         if (!null_box_span(co, nv.bmin, nv.bmax, p, d, time, -INFINITY, INFINITY, &s0, &s1))
           continue;
@@ -69,6 +69,7 @@ static bool next_null_box_seg(const World *w, V origin, V dir, uint32_t mask, fl
     const uint32_t inst = entries[0].inst;
     const Object *o = &w->objects[inst];
     if (mask == Primary && ((uint32_t)o->m.origin.w & 1u) == 0u) return false;
+    if (mask != Primary && ((uint32_t)o->m.origin.w & BS_DRAW_CAMERA_ONLY_BIT) != 0u) return false;
     if (!null_box_span(o, entries[0].bmin, entries[0].bmax, origin, dir, time,
                        cur_t, t_end, out_t0, out_t1))
       return false;
@@ -83,6 +84,7 @@ static bool next_null_box_seg(const World *w, V origin, V dir, uint32_t mask, fl
       const uint32_t inst = entries[k].inst;
       const Object *o = &w->objects[inst];
       if (mask == Primary && ((uint32_t)o->m.origin.w & 1u) == 0u) continue;
+      if (mask != Primary && ((uint32_t)o->m.origin.w & BS_DRAW_CAMERA_ONLY_BIT) != 0u) continue;
       float s0, s1;
       if (!null_box_span(o, entries[k].bmin, entries[k].bmax, origin, dir, time,
                          0.f, t_end, &s0, &s1))
@@ -427,7 +429,7 @@ static V medium_visibility(const World *w, uint32_t box, V p, V d, float dist, f
       const Object *ho = &w->objects[h.id];
       const uint8_t hp = pt_obj_prio(ho);
       const bool passable =
-          (ignore && ho->m.finish.w == 0.f && (((unsigned)ho->m.origin.w >> 1) & 255u) == ignore) ||
+          (ignore && ho->m.finish.w == 0.f && pt_shadow_group_ignored(w, ignore, ((unsigned)ho->m.origin.w >> 1) & 255u)) ||
           ho->m.finish.w == -6.f || ho->m.finish.w == -4.f ||
           (!pt_is_sphere_hit(w, h.id) && ho->null_med) ||
           (ho->m.finish.w == 0.f && ((uint32_t)ho->m.origin.w & BS_DRAW_TRANSPARENT_SHADOWS_BIT) &&

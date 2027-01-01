@@ -201,7 +201,8 @@ inline void cross_null_medium_shadow(device const Object *objects, device const 
                 nowIn = enter;
             } else {
                 device const Object &co = objects[inst];
-                if (ignore && ((uint(co.origin.w) >> 1u) & 255u) == ignore) continue;
+                if ((uint(co.origin.w) & kCameraOnlyBit) != 0u) continue;
+                if (ignore && shadow_group_ignored(objects, ignore, (uint(co.origin.w) >> 1u) & 255u)) continue;
                 float s0 = 0.f, s1 = 0.f;
                 if (!null_box_span(co, lo4.xyz, hi4.xyz, p, d, time, -INFINITY, INFINITY, s0, s1))
                     continue;
@@ -231,6 +232,7 @@ inline bool next_null_box_seg(device const Object *objects, device const MapBank
         uint inst = as_type<uint>(lo4.w);
         device const Object &o = objects[inst];
         if (mask == 1u && ((uint(o.origin.w) & 1u) == 0u)) return false;
+        if (mask != 1u && ((uint(o.origin.w) & kCameraOnlyBit) != 0u)) return false;
         if (!null_box_span(o, lo4.xyz, hi4.xyz, origin, dir, time, curT, tEnd, outT0, outT1)) return false;
         outInst = inst;
         return true;
@@ -244,6 +246,7 @@ inline bool next_null_box_seg(device const Object *objects, device const MapBank
             uint inst = as_type<uint>(lo4.w);
             device const Object &o = objects[inst];
             if (mask == 1u && ((uint(o.origin.w) & 1u) == 0u)) continue;
+            if (mask != 1u && ((uint(o.origin.w) & kCameraOnlyBit) != 0u)) continue;
             float s0, s1;
             if (!null_box_span(o, lo4.xyz, hi4.xyz, origin, dir, time, 0.f, tEnd, s0, s1)) continue;
             if (s1 <= curT) continue;

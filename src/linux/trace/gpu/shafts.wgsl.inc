@@ -160,7 +160,7 @@ fn shaftScatter(ray:Ray,cStart:f32,cEnd:f32,seed:u32)->vec3f {
                 }
                 if(peak(flux)<=0.) {continue;}
             }
-            flux*=visibilityFrom(Ray(p,direction),distance,random01(key+k),0.,lampIgnore(m));
+            flux*=visibilityFrom(Ray(p,direction),distance,random01(key+k),0.,lampIgnore(m,id));
             if(peak(flux)<=0.) {continue;}
             let path=hash32(key+k+0x321au);
             if(hasLocal && cam.mists!=0u) {

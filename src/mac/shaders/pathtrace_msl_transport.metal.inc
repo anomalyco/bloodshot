@@ -114,7 +114,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
             last_dist=0;
             shadow_hits=0u;
             launch={float3(0),float3(0),0};
-            mask=7u;
+            mask=4u;
             media=init_null_media(objects,bank,r.origin,mask,time);
             inside=medium_top(media);
             apparent=sp.walked;
@@ -385,7 +385,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 width+=length*spread;
                 spread=max(spread,.35f);
                 if (filterGlossy>0.f) minAlpha=filter_glossy_alpha(minAlpha,.35f,filterGlossy);
-                mask=7u;
+                mask=4u;
                 float3 d=phase_direction(r.direction,medium.detail.z,bs.xy);
                 r=ray(r.origin+length*r.direction,d,0.f,INFINITY);
                 last_gloss=0;

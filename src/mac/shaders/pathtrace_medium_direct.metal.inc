@@ -198,7 +198,7 @@ inline float3 medium_visibility(World scene,device const Object *objects,device 
                 uchar hp=obj_dielectric_priority(bank,ho);
                 device const MatExt *se=(has_mat_ext && !isSphere && ho.finish.w==0 && ho.medium.w<=1.f)
                     ? mat_ext_lookup(bank,ho.label.x) : nullptr;
-                bool passable=(ignore && ho.finish.w==0 && ((uint(ho.origin.w)>>1u)&255u)==ignore) ||
+                bool passable=(ignore && ho.finish.w==0 && shadow_group_ignored(objects,ignore,(uint(ho.origin.w)>>1u)&255u)) ||
                     ho.finish.w==-6 || ho.finish.w==-4 ||
                     (!isSphere && ho.finish.w==0 && ho.medium.w==1.f && medium_lookup(bank,ho.label.x)!=nullptr) ||
                     (has_transparent_shadows(ho) && obj_is_dielectric(ho,hp) && ho.lamp.w>0.f) ||

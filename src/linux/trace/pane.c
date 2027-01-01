@@ -33,7 +33,7 @@ static V dust(const World *w,V p,V n,float thick,float time,float a,float b) {
     V d=delta/length;
     V flux=point ? pt_point_flux(w->maps,m,-d,d2)
                  : pt_emitted(w,o,at,-d)*lo(TAU,fabsf(dot(m->z.xyz,d))*o->area/d2);
-    if (peak(flux)>0) sum+=pt_visibility_from(w,start,d,length,time,0,pt_lamp_ignore(m))*flux*m->lamp.x;
+    if (peak(flux)>0) sum+=pt_visibility_from(w,start,d,length,time,0,pt_lamp_ignore(m,w->lights[j]))*flux*m->lamp.x;
   }
   return sum*(.25f/PI);
 }

@@ -159,10 +159,32 @@ static inline bool pt_lamp_hidden_field(const Material *m) {
   float k=m->finish.w;
   return (k==5 && m->lamp.w==2) || ((k==2 || k==7) && m->lamp.w==0);
 }
-static inline unsigned pt_lamp_ignore(const Material *m) {
+// Tagged shadow-ignore token: 0 = none, 1..255 = single shadow_group,
+// PT_IGNORE_MASK_TAG | obj_idx = light carries a 32-bit ignore_mask in fuzz.xy
+// (bit g-1 = shadow_group g for g in 1..=32), unioned with its single ignore.
+enum { PT_IGNORE_MASK_TAG = 0x80000000u };
+static inline unsigned pt_lamp_ignore_single(const Material *m) {
   float k=m->finish.w;
   if (k==BS_DRAW_SPOT) return ((unsigned)m->origin.w>>1u)&255u;
   return (k==1 || k==2 || k==3 || k==7 || k==8) ? (unsigned)m->cone.w : 0u;
+}
+static inline uint32_t pt_lamp_ignore_mask(const Material *m) {
+  return bs_draw_supports_ignore(m->finish.w)
+      ? ((uint32_t)m->fuzz.x | ((uint32_t)m->fuzz.y<<16u)) : 0u;
+}
+static inline bool pt_lamp_has_ignore(const Material *m) {
+  return pt_lamp_ignore_single(m)!=0u || pt_lamp_ignore_mask(m)!=0u;
+}
+static inline unsigned pt_lamp_ignore(const Material *m,uint32_t id) {
+  if (pt_lamp_ignore_mask(m)!=0u) return PT_IGNORE_MASK_TAG|id;
+  return pt_lamp_ignore_single(m);
+}
+static inline bool pt_shadow_group_ignored(const World *w,unsigned ignore,unsigned group) {
+  if (!ignore || !group) return false;
+  if (!(ignore&PT_IGNORE_MASK_TAG)) return group==ignore;
+  const Material *lm=&w->objects[ignore&~PT_IGNORE_MASK_TAG].m;
+  if (group==pt_lamp_ignore_single(lm)) return true;
+  return group<=32u && ((pt_lamp_ignore_mask(lm)>>(group-1u))&1u)!=0u;
 }
 static inline float pt_filter_glossy_alpha(float prev,float lobe_alpha,float fg) {
   if (fg<=0.f) return prev;

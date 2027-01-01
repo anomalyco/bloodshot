@@ -209,7 +209,7 @@ static void pick_eval_lights(const World *w, const Surface *surf, const Lobes *m
           flux = pt_point_flux(w->maps, lm, -l, d2) * sgain;
           spec_scale = lm->lamp.w;
           pl = 1.f;
-          ignore = (unsigned)lm->cone.w;
+          ignore = pt_lamp_ignore(lm, lid);
         } else if (kind == 6u) {
           float cosine = lm->cone.x;
           float height = hi(0.f, 1.f - cosine);
@@ -239,7 +239,7 @@ static void pick_eval_lights(const World *w, const Surface *surf, const Lobes *m
           if (pt_studio_backface(lm, -l) || !pick_receives(m, l)) continue;
           flux = pt_emitted(w, lamp, pt, -l);
           spec_scale = pt_lamp_specular_scale(lm);
-          ignore = pt_lamp_ignore(lm);
+          ignore = pt_lamp_ignore(lm, lid);
           pl = density * d2 / hi(1.e-15f, fabsf(dot(l, lm->z.xyz)) * lamp->area);
         }
         if (pl <= 0.f || !pick_receives(m, l) || peak(flux) <= 0.f) continue;
