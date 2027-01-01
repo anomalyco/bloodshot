@@ -389,9 +389,11 @@ Encoder                                   AVAssetWriter (H.264, HEVC, ProRes 444
   subtracts the affine endpoint trend, and corrects the exponential with a sampled-pivot
   U-statistic (first two orders share three pivots; higher products use independent combs; short
   thin-air rays use fewer taps and weighted roulette sharing order per stratum, never rotations).
-  Uniform media use Beer directly. The post-denoise half-resolution `Air3D` scatter pass uses
+  Uniform media use Beer directly. Metal applies bounded `Air3D` extinction to each camera
+  ray before spatial or temporal accumulation. The additive half-resolution scatter pass uses
   bounded `[0, 1]` stratified transmittance and drops non-finite or negative RGB strata, while
-  multi-spp transport and chart measurements stay unbiased. Corona emission keeps clipped asinh quadrature;
+  indirect rays and chart measurements retain the unbiased estimator for ordinary heterogeneous air.
+  Corona emission keeps clipped asinh quadrature;
   `Corona3D.extinction` opts into attenuation along the visible column and photosphere rays.
   Metal `Plume3D` volumetric transport (`pathtrace_aether_mac.m`, `pathtrace_aether_shade.h`,
   `src/mac/shaders/pathtrace_aether_refine.metal.inc`) accepts an optional 104-float `BS_PLUME_EXT`

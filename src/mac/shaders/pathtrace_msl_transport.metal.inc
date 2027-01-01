@@ -134,6 +134,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         uint thinCrossings=0;
         bool fogPath=primary;
         float fogDist=0.f, fogOp=0.f;
+        float airLeft=cam.air.w;
 #if !BS_SURFACE_ONLY
         // While a path has only crossed the faces of open-air volumes the eye still looks straight on:
         // `depth==airCrossings`, with `aired` metres of that line behind the ray.
@@ -193,7 +194,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                             ? medium_sim_scale(phase_lobe(*preHm,objects[pIdx],r.direction),heteroScatters) : 1.f;
                         float3 dd=0, dg=0;
                         preW=walk_medium(bank,*preHm,preLo,preLd,preReach,randomKey^0x51a7c3e5u,false,false,false,
-                                         diffuse_part,preWeight,dd,dg,preSim);
+                                         diffuse_part,preWeight,dd,dg,r,AirSegment{},preSim);
                         preInst=uint(pIdx);
                         preTried=true;
                         preWalked=preW.stop>0.f;
@@ -215,12 +216,19 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
         // continuation get different streams even when they share a vertex.
         uint stratum=(pixel.x>>2)+65537u*(pixel.y>>2)+uint(cam.temporal.x)*0xdf1e5u;
         uint2 airKey=uint2(randomKey,hash32(stratum+(s>>4)*479u+depth*313u));
-        // Save the first interface before pane traversal or a steam guide can replace it.
+        // Extinguish each camera sample before accumulation (including flat
+        // refill and temporal history). Split reflections inherit the path
+        // up to the interface and restart at surfDepth zero. Later exterior
+        // bounces already handle extinction at the hit or environment miss.
+        bool eyeAir=has_volumetrics && cam.air.x+cam.air.y>0.f && !surfDepth &&
+                    (inside<0 || objects[inside].medium.w==1.f);
+        // With active air, open volumes always use TLAS hulls. Pay to the
+        // event selected inside the hull, or to its exit on transmission.
+        bool deferAir=eyeAir && has_null_medium_tlas && inside>=0 && scene.coverage.within!=0u;
+        AirSegment air={&cam,eyeAir ? &extra : nullptr,airLeft,airKey,0.f};
         if (write_primary && primary && !surfDepth) {
-            float seg=hit.instance_id==~0u ? 1e30f : hit.distance;
             eyeRay.distance=hit.instance_id==~0u ? 1e30f : aired+hit.distance;
-            float tr=air_transmittance_ext(cam,extra,r.origin,r.direction,seg,airKey);
-            eyeRay.transmission=!depth ? tr : eyeRay.transmission*tr;
+            if (!depth) eyeRay.transmission=1.f;
         }
         float4 volHit = float4(0.0f);
         if (has_panes || has_thermal || has_cryo || (has_local_light && localLight.w>0)) {
@@ -241,7 +249,8 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 (write_volume && primary && !surfDepth) ? &eye.volume : nullptr,
                 write_primary && primary && !surfDepth ? &eyeRay.transmission : nullptr,
                 (has_local_light && extra.fog0.x>0.f) ? &extra : nullptr,hazy ? aired : fogDist,fogOp,env,cdf,
-                (has_thermal && primary && !surfDepth) ? &volTr : nullptr);
+                (has_thermal && primary && !surfDepth) ? &volTr : nullptr,
+                air,eyeAir ? &air : nullptr,deferAir);
             if (last_pdf==0.f) shadow_hits=0u;
             if (write_light_groups) lg_add(lg,0u,(result.glossy+glint)-prevPane);
             if (!wasRefl && reflectedPane) { last_gloss=float3(1.f); guideChain=false; }
@@ -260,7 +269,12 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                     else if (volHit.w > 0.0f) { guide.normal = volHit.xyz; guide.depth = aired + volHit.w; }
                 }
             }
+        } else if (eyeAir && !deferAir) {
+            weight*=air_to(air,r,hit.instance_id==~0u ? cam.air.w : hit.distance);
+            if (write_primary && primary) eyeRay.transmission=lum(weight);
         }
+        if (eyeAir && hit.instance_id!=~0u)
+            airLeft=max(0.f,air.reach-max(0.f,hit.distance-air.start));
 #if !BS_SURFACE_ONLY
         if (has_hetero_medium && !has_null_medium_tlas && inside<0 && analytic_null_media(bank)) {
             float segEnd=preScatter ? preW.stop : (hit.instance_id==~0u ? INFINITY : hit.distance);
@@ -291,7 +305,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                     uint wk=seg==0u ? (randomKey^0x51a7c3e5u) : hash32(randomKey^(seg*0x9e3779b9u)^0x51a7c3e5u);
                     action=eval_hetero_segment(scene,objects,bank,cam,extra,env,cdf,hot,cold,bInst,*hm,s0,s1-s0,aired,
                         wk,randomKey,airKey,mVars,mBs,time,filterGlossy,primary,terminal,hazy,surfDepth,
-                        reuse,preW,preWeight,r,mask,weight,diffuse_part,result,eye,eyeRay,fogOp,
+                        reuse,preW,preWeight,AirSegment{},r,mask,weight,diffuse_part,result,eye,eyeRay,fogOp,
                         width,spread,minAlpha,last_gloss,last_pdf,last_dist,fireMirror,last_lt_pos,last_lt_n,
                         guideChain,fogPath,receiver,caustic,heteroScatters,limit,lg);
                     if (action!=0) break;
@@ -337,7 +351,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
                 bool reuse=preScatter || (preTried && preW.stop<0.f && hit.distance<=preReach && all(preWeight==weight));
                 int action=eval_hetero_segment(scene,objects,bank,cam,extra,env,cdf,hot,cold,uint(inside),*hm,0.f,hit.distance,aired,
                     randomKey^0x51a7c3e5u,randomKey,airKey,vars,bs,time,filterGlossy,primary,terminal,hazy,surfDepth,
-                    reuse,preW,preWeight,r,mask,weight,diffuse_part,result,eye,eyeRay,fogOp,
+                    reuse,preW,preWeight,deferAir ? air : AirSegment{},r,mask,weight,diffuse_part,result,eye,eyeRay,fogOp,
                     width,spread,minAlpha,last_gloss,last_pdf,last_dist,fireMirror,last_lt_pos,last_lt_n,
                     guideChain,fogPath,receiver,caustic,heteroScatters,limit,lg);
                 if (action==1) { shadow_hits=0u; BS_PATH_CONTINUE; }

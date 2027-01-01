@@ -399,7 +399,7 @@ __attribute__((noinline)) int eval_hetero_segment(
     uint medInst, device const HeteroMedium &hm, float t0, float segLen, float gone,
     uint walkKey, uint randomKey, uint2 airKey, float4 vars, float4 bs, float time, float filterGlossy,
     bool primary, bool terminal, bool hazy, uint surfDepth,
-    bool reusePre, thread const Stretch &preW, float3 preWeight,
+    bool reusePre, thread const Stretch &preW, float3 preWeight, AirSegment air,
     thread ray &r, thread uint &mask, thread float3 &weight, float3 diffuse_part,
     thread Light &result, thread EyeSample &eye, thread PrimaryRay &eyeRay, thread float &fogOp,
     thread float &width, thread float &spread, thread float &minAlpha,
@@ -424,9 +424,17 @@ __attribute__((noinline)) int eval_hetero_segment(
         hetero_to_local_ray(medium, time, segOrg, r.direction, lo, ld);
         float3 medEmit = float3(0);
         w = walk_medium(bank, hm, lo, ld, segLen, walkKey, gather, terminal, hazy,
-                        diffuse_part, weight, result.diffuse, result.glossy, simScale,
+                        diffuse_part, weight, result.diffuse, result.glossy, r, air, simScale,
                         write_light_groups ? &medEmit : nullptr);
         lg_add(lg, object_light_group(medium), medEmit);
+    }
+    // Emission was scored at each collision. The continuing path pays
+    // once to its own stop; the independent gather below may lie beyond it.
+    if (air.extra) {
+        float tr=air_to(air,r,t0+(w.stop>=0.f ? w.stop : segLen));
+        weight*=tr;
+        if (write_transmittance && primary && mask==1u) eye.transmittance*=tr;
+        if (write_primary && primary) eyeRay.transmission*=tr;
     }
     float3 eyeOrg = r.origin - gone * r.direction;
     float front = 0.f;
@@ -457,6 +465,7 @@ __attribute__((noinline)) int eval_hetero_segment(
             front = 0.f;
             if (hazy) analytic_fog(extra, objects, uint(cam.limits.y), eyeOrg, r.direction, gone + t0 + w.at, front);
             mdScale = (1.f - front) * w.sum * w.part;
+            if (air.extra) mdScale*=air_to(air,r,t0+w.at);
         } else {
             // Match NEE transmittance to the outgoing bounce's scatter scale so MIS stays
             // energy-conserving across the transition into the similarity regime.

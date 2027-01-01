@@ -584,10 +584,12 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
             device const Object &star=objects[j];
             if (star.finish.w!=4) continue;
             uint strata=temporal || cam.tuning.z>0 || cam.limits.z>0 ? 1u:count;
+            // These two sources bypass path() and join before sample deposit.
+            AirSegment starAir={&cam,has_volumetrics ? &traceExtra : nullptr,cam.air.w,uint2(hash32(seed+s),seed),0.f};
+            ray eye(lens.eye+offset,dir,0.f,INFINITY);
             if (any(star.cone.xyz>0)) {
-                ray eye(lens.eye+offset,dir,0.f,INFINITY);
                 float limit=g.instance==~0u ? eye.max_distance : g.depth;
-                float3 corona=finite3(coronal_radiance(star,cam,eye,limit,s%strata,strata,hash32(seed+s),slice,slices));
+                float3 corona=finite3(coronal_radiance(star,cam,eye,limit,s%strata,strata,hash32(seed+s),slice,slices,starAir));
                 if (traceExtra.pupil.x>0) corona*=shot.flux;
                 if (write_volume) eyeSum.volume+=corona;
                 if (write_light_groups) lg_add(&lgSum,object_light_group(star),corona);
@@ -595,6 +597,7 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
             }
             if (!slice && star.cone.w>0 && g.instance==~0u) {
                 float3 stars=finite3(star.cone.w*stellar_sky(dir,2*lens.slope/size.y,star.finish.y));
+                stars*=air_to(starAir,eye,cam.air.w);
                 if (traceExtra.pupil.x>0) stars*=shot.flux;
                 if (write_sky) eyeSum.sky+=stars;
                 if (write_light_groups) lg_add(&lgSum,0u,stars);

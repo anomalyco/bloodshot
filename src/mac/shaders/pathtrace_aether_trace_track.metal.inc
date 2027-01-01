@@ -534,7 +534,7 @@ __attribute__((noinline)) void ae_walk_box(World scene, device const Object *obj
                         AePhase phase, float3 w0, ray r, float end, float time, thread uint &rng, int first,
                         bool staticVol, thread float3 &power, thread float3 &radiance,
                         float feather = 0.0f, constant float4 *excl = nullptr, uint exclCount = 0u,
-                        float shadowDens = 1.0f, float lightScale = 1.0f) {
+                        float shadowDens = 1.0f, float lightScale = 1.0f, AirSegment air = {}) {
     int maxB = clamp(int(au.mode.z + 0.5f), 1, 256);
     float3 rp = r.origin, rd = r.direction;
     float rEnd = end;
@@ -549,6 +549,7 @@ __attribute__((noinline)) void ae_walk_box(World scene, device const Object *obj
             return;
         }
         float3 xp = rp + rd * tHit;
+        if (b == 0) thru *= air_to(air,r,tHit);
         if (cell.a > 1e-5f && (uint(au.mode.y) & 32u) == 0u) {
             float emS = ((uint(au.mode.y) & 64u) == 0u && au.pt0Flux.w > 1.0f) ? au.pt0Flux.w : 1.0f;
             if (b == 0 && lightScale != 1.0f) emS *= lightScale;

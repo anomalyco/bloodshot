@@ -296,7 +296,7 @@ inline void ae_sources(AeMaps m,ThermalGrid phi,AetherUni au,float3 uv,float3 d,
 inline float3 ae_reference(World scene,device const Object *obj,device const MapBank &bank,AeDome env,
                            ThermalGrid map,ThermalGrid maj,constant Camera &cam,AetherUni au,CryoRay q,
                            ray r,float end,float time,thread uint &rng,
-                           thread bool &escape) {
+                           thread bool &escape,AirSegment air) {
     float3 p=r.origin,d=r.direction,L=0,weight=1,lobes=ae_lobes(au);
     escape=true;
     for (int b=0;b<int(au.mode.z);++b) {
@@ -306,6 +306,7 @@ inline float3 ae_reference(World scene,device const Object *obj,device const Map
         escape=false;
         if (ratio==0 || peak(au.albedo.rgb)==0) break;
         if (b) weight*=visibility(scene,obj,bank,p,d,t,time,0,0,false);
+        else weight*=air_to(air,r,t);
         weight*=ratio*exp(-ae_other_tau(obj,au,q,p,d,t,time));
         if (peak(weight)<=0) break;
         p+=t*d;
@@ -340,7 +341,7 @@ inline void ae_coupled_segment(World scene,device const Object *obj,device const
                                ThermalGrid map,ThermalGrid soot,ThermalGrid dir,ThermalGrid maj,
                                ThermalGrid phi,AeMaps mx,AetherUni au,constant Camera &cam,
                                ray r,float end,float time,float u,uint seed,thread float3 &power,
-                               thread float3 &radiance,thread float4 *volHit) {
+                               thread float3 &radiance,thread float4 *volHit,AirSegment air) {
     float2 gas=air_chord(cam,r.origin,r.direction,end);
     bool cold=has_cryo && q.mask, steam=gas.y>gas.x;
     float t=steam ? gas.x : end, finish=gas.y;
@@ -360,7 +361,7 @@ inline void ae_coupled_segment(World scene,device const Object *obj,device const
     uint rng=hash32(seed^as_type<uint>(u))|1u;
     if (steam && (mode==3 || mode==4)) {
         bool escape;
-        radiance+=power*ae_reference(scene,obj,bank,mx.env,map,maj,cam,au,q,r,end,time,rng,escape);
+        radiance+=power*ae_reference(scene,obj,bank,mx.env,map,maj,cam,au,q,r,end,time,rng,escape,air);
         // Without other media a delta track also estimates transmission.
         if (mode==3 && !mask && !cold) { if (!escape) power=0; return; }
     }
@@ -437,21 +438,22 @@ inline void ae_coupled_segment(World scene,device const Object *obj,device const
                 }
                 float prior=T;
                 float w=ae_integral(h,sigma,T);
-                L+=w*j;
+                float eyeT=air_to(air,r,mid);
+                L+=w*j*eyeT;
                 if (project) {
                     // Sum any number of terminal forward events analytically.
                     // Hybrid already scored the unmodified first collision
                     // with NEE. Only its forward continuations are missing.
                     float r=ae_integral(h,sigma-straight*gasSigma,beamT);
-                    L+=r*beam+(mode==4 ? r-w : r)*first;
+                    L+=(r*beam+(mode==4 ? r-w : r)*first)*eyeT;
                 }
                 if (sample) {
                     float sig=sigma-gasSigma;
                     if (occupied) sig+=ae_average(map,start,start+part*du,time).y;
                     w=prior*h*exp(-part*sig);
                 }
-                L+=w*emission;
-                L+=ae_integral(h,sigma-delta,tailT)*tail;
+                L+=w*emission*(sample ? air_to(air,r,t+part) : eyeT);
+                L+=ae_integral(h,sigma-delta,tailT)*tail*eyeT;
                 moment+=(prior-T)*mid; guide+=prior-T;
                 t=next;
             }
@@ -463,7 +465,7 @@ inline void ae_coupled_segment(World scene,device const Object *obj,device const
     // Its unresolved forward events transmit with tailT. The surface
     // tracer already contributes T*sky on a miss. Keep the physical T
     // for other sources, surface shading and the transmission AOV.
-    if (mode!=3 && end==INFINITY) L+=(tailT-T)*au.skyRad.rgb;
+    if (mode!=3 && end==INFINITY) L+=(tailT-T)*au.skyRad.rgb*air_to(air,r,end);
     if (volHit!=nullptr && guide>.25f) *volHit=float4(-r.direction,moment/guide);
     radiance+=power*L;
     power*=T;

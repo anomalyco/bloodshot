@@ -5,16 +5,16 @@ __attribute__((noinline)) void thermal_segment(World scene, device const Object 
                      ThermalGrid r5Ord, texture1d<float,access::sample> r5Lut,
                      constant AetherUni &au, constant Camera &cam, ray r, float end, float time, float u,
                      uint seed, thread float3 &power, thread float3 &radiance,
-                     AeMaps mx, float pitch, thread float4 *volHit = nullptr, bool sceneLight = false) {
+                     AeMaps mx, float pitch, thread float4 *volHit = nullptr, bool sceneLight = false, AirSegment air = {}) {
     uint pc = has_thermal ? plume_count(bank) : 0u;
     if (pc > 1u) {
         thermal_segment_multi(scene, objects, bank, q, map, soot, sootDir, au, cam, r, end, time, u, seed,
-                              power, radiance, pitch, volHit, mx.lut, sceneLight);
+                              power, radiance, pitch, volHit, mx.lut, sceneLight, air);
         return;
     }
     if ((uint(au.mode.y)&64u)!=0u) {
         ae_coupled_segment(scene,objects,bank,q,map,soot,sootDir,maj,r5Ord,mx,au,cam,r,end,time,u,seed,
-                           power,radiance,volHit);
+                           power,radiance,volHit,air);
         return;
     }
     // Single non-coupled plumes with per-plume bounds publish slot 0 so Air3D's
@@ -72,7 +72,7 @@ __attribute__((noinline)) void thermal_segment(World scene, device const Object 
             float tau = ds * cell.a;
             float tr = exp(-tau);
             float span = tau < .001f ? ds * (1 - .5f * tau) : (1 - tr) / max(1e-8f, cell.a);
-            light += cell.rgb * (T * span);
+            light += cell.rgb * (T * span) * air_to(air,r,range.x+(float(k)+u)*ds);
             T *= tr;
         }
         radiance += power * light;
@@ -93,7 +93,7 @@ __attribute__((noinline)) void thermal_segment(World scene, device const Object 
     uint nLights = uint(cam.limits.y);
     if (!cold && mode == 3) {
         ae_walk_box(scene,objects,bank,nLights,map,maj,boxC,boxE,ae_light_from_uni(au),phase,w0,r,end,time,rng,0,staticVol,
-                    power,radiance,feather,au.excl,exclN,au.ext.look1.w,sceneLight ? au.ext.look4.y : 1.0f);
+                    power,radiance,feather,au.excl,exclN,au.ext.look1.w,sceneLight ? au.ext.look4.y : 1.0f,air);
         return;
     }
 
@@ -107,6 +107,7 @@ __attribute__((noinline)) void thermal_segment(World scene, device const Object 
             return; // ray passed cleanly through volume!
         }
         float3 xp = r.origin + r.direction * tHit;
+        power *= air_to(air,r,tHit);
         if (cell.a > 1e-5f && (uint(au.mode.y) & 32u) == 0u) {
             float emGain = (sceneLight && au.ext.look4.y != 1.0f) ? (emScale * au.ext.look4.y) : emScale;
             radiance += power * (cell.rgb * emGain / cell.a);
@@ -486,12 +487,13 @@ __attribute__((noinline)) void thermal_segment(World scene, device const Object 
                     float tr = exp(-tau);
                     float absorb = 1.0f - tr;
                     float wStep = T * absorb;
+                    float eyeT = air_to(air,r,tm);
                     if (steamOnly) {
-                        light += wStep * l0;
+                        light += wStep * l0 * eyeT;
                     } else {
                         float spanInt = (tau < 0.001f) ? ds * (1.0f - 0.5f * tau) : (absorb / cv.a);
                         float3 em = (sceneLight && au.ext.look4.y != 1.0f) ? (cv.rgb * au.ext.look4.y) : cv.rgb;
-                        light += T * (l0 * absorb + em * spanInt);
+                        light += T * (l0 * absorb + em * spanInt) * eyeT;
                     }
                     if (volHit != nullptr && wStep > 1e-4f) {
                         float tMid = tc + ds * (tau > 1e-3f ? (1.0f / tau - tr / max(absorb, 1e-6f)) : (0.5f - tau / 12.0f));

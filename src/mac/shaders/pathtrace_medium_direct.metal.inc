@@ -224,7 +224,7 @@ struct Stretch {
 constant float kGatherCollisions=16.f;
 Stretch walk_medium(device const MapBank &bank,device const HeteroMedium &m,float3 lo,float3 ld,float reach,uint key,
                     bool gather,bool terminal,bool apart,float3 share,thread float3 &weight,
-                    thread float3 &diffuse,thread float3 &glossy,float scatterScale=1.f,
+                    thread float3 &diffuse,thread float3 &glossy,ray r,AirSegment air,float scatterScale=1.f,
                     thread float3 *emitSum=nullptr) {
     Stretch w={-1.f,weight,float3(0),0.f,0.f,float3(0),float3(0),0.f,0.f};
     uint steps=m.meta.y;
@@ -262,6 +262,7 @@ Stretch walk_medium(device const MapBank &bank,device const HeteroMedium &m,floa
             }
         }
         float3 glow=weight*(h.e/maj);
+        if (emit && air.extra) glow*=air_to(air,r,t);
         if (apart) { w.glow+=glow; w.mid+=t*peak(glow); w.heft+=peak(glow); }
         else {
             diffuse+=glow*share; glossy+=glow*(1-share);
@@ -280,6 +281,7 @@ Stretch walk_medium(device const MapBank &bank,device const HeteroMedium &m,floa
         float3 keep=max(1.f-(terminal ? (h.s+h.a)/maj : h.a/(maj-h.s)),0.f);
         if (apart) {
             float3 gone=weight*(1.f-keep);
+            if (air.extra) gone*=air_to(air,r,t);
             w.lost+=gone; w.mid+=t*peak(gone); w.heft+=peak(gone);
         }
         weight*=keep;

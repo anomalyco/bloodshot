@@ -332,15 +332,13 @@ kernel void composite_air(texture2d<half,access::read> src [[texture(0)]],
                           texture2d<half,access::read> fog [[texture(2)]],
                           texture2d<half,access::write> dst [[texture(3)]],
                           texture2d<half,access::read_write> volume [[texture(4)]],
-                          texture2d<half,access::read_write> sky [[texture(5)]],
-                          texture2d<half,access::read_write> transmission [[texture(6)]],
                           uint2 p [[thread_position_in_grid]]) {
     if (p.x>=dst.get_width() || p.y>=dst.get_height()) return;
     int2 end=int2(fog.get_width()-1,fog.get_height()-1);
     float z=float(geo.read(p).w);
     if (!air_fin1(z) || z<0.f) z=0.f;
     float invZ=1.f/max(.001f,.033f*z);
-    float4 sum=0;
+    float3 sum=0;
     float norm=0;
     for (int y=-2;y<=2;++y)
     for (int x=-2;x<=2;++x) {
@@ -350,16 +348,15 @@ kernel void composite_air(texture2d<half,access::read> src [[texture(0)]],
         if (!air_fin1(depth) || !all((as_type<uint4>(s)&0x7fffffffu)<0x7f800000u)) continue;
         float2 d=float2(q)-.5f*float2(p);
         float w=exp2(-.34f*dot(d,d)-min(20.f,abs(z-depth)*invZ));
-        sum+=w*s;
+        sum+=w*s.rgb;
         norm+=w;
     }
-    float4 air=norm>0.f ? sum/norm : float4(0.f,0.f,0.f,1.f);
-    air=float4(air_pos3(air.rgb),air_fin1(air.w) ? clamp(air.w,0.f,1.f) : 1.f);
-    if (!is_null_texture(volume)) volume.write(half4(half3(air_pos3(air.rgb+air.w*air_pos3(float3(volume.read(p).rgb)))),1),p);
-    if (!is_null_texture(sky)) sky.write(half4(half3(air_pos3(air.w*air_pos3(float3(sky.read(p).rgb)))),1),p);
-    if (!is_null_texture(transmission)) transmission.write(half4(half3(air_pos3(air.w*air_pos3(float3(transmission.read(p).rgb)))),1),p);
+    // Fog alpha guides soften_air only. Beauty and eye AOVs already
+    // contain each path's extinction; only in-scattering remains.
+    float3 air=norm>0.f ? air_pos3(sum/norm) : float3(0.f);
+    if (!is_null_texture(volume)) volume.write(half4(half3(air_pos3(air+air_pos3(float3(volume.read(p).rgb)))),1),p);
     float4 plate=float4(src.read(p));
-    float3 lit=air_pos3(air.rgb+air.w*air_pos3(plate.rgb));
+    float3 lit=air_pos3(air+air_pos3(plate.rgb));
     float alpha=air_fin1(plate.w) ? clamp(plate.w,0.f,65000.f) : 0.f;
     dst.write(half4(half3(lit),half(alpha)),p);
 }

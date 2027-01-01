@@ -255,7 +255,7 @@ __attribute__((noinline)) void thermal_segment_multi(World scene, device const O
                            ThermalGrid map0, ThermalGrid soot0, ThermalGrid sootDir0,
                            constant AetherUni &au, constant Camera &cam, ray r, float end, float time, float u,
                            uint seed, thread float3 &power, thread float3 &radiance,
-                           float pitch, thread float4 *volHit, AeLut lut = {}, bool sceneLight = false) {
+                           float pitch, thread float4 *volHit, AeLut lut = {}, bool sceneLight = false, AirSegment air = {}) {
     device const PlumeTable *tbl = plume_table(bank);
     uint count = min(tbl->header.x, kPlumeMax);
     float2 chords[16];
@@ -354,7 +354,7 @@ __attribute__((noinline)) void thermal_segment_multi(World scene, device const O
                 float tr = exp(-tau);
                 float absorb = 1.0f - tr;
                 float spanInt = (tau < 0.001f) ? ds * (1.0f - 0.5f * tau) : (absorb / max(sigmaSum, 1e-8f));
-                light += T * (srcSum * spanInt);
+                light += T * (srcSum * spanInt) * air_to(air,r,tm);
                 float wStep = T * absorb;
                 if (volHit != nullptr && wStep > 1e-4f) {
                     float tMid = tc + ds * (tau > 1e-3f ? (1.0f / tau - tr / max(absorb, 1e-6f)) : (0.5f - tau / 12.0f));

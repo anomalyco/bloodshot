@@ -214,7 +214,7 @@ float photosphere_T(device const Object &star,constant Camera &cam,float3 origin
 // loop into trace_paths can drop individual color channels on a whole SIMD
 // group on Apple M5 (matching path() in pathtrace_msl_transport.metal.inc).
 __attribute__((noinline)) float3 coronal_radiance(device const Object &star,constant Camera &cam,ray eye,float limit,uint s,uint strata,uint seed,uint shard,
-    uint stride) {
+    uint stride,AirSegment air) {
     float R=star.x.x;
     float3 o=(eye.origin-star.origin.xyz)/R;
     float mid=-dot(o,eye.direction);
@@ -240,7 +240,8 @@ __attribute__((noinline)) float3 coronal_radiance(device const Object &star,cons
         if (activity>0 && activity<1) colour=mix(colour,magnetic_emissivity(q,d,star.cone.xyz),activity);
         if (has_medium && star.optic.w>0)
             colour*=comb_transmission<true>(cam,p+lo*d,(z-lo)*d,(z-lo)*star.optic.w,8,uint2(hash32(seed+j)));
-        scatter+=colour*sqrt(width*width+z*z);
+        // z is measured from closest approach in stellar radii.
+        scatter+=colour*sqrt(width*width+z*z)*air_to(air,eye,max(0.f,(mid+z)*R));
     }
     return scatter*(dx*lum(star.emit.rgb)*star.base.x);
 }

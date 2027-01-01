@@ -432,9 +432,7 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
         [ce setTexture:guide atIndex:1];
         [ce setTexture:fog atIndex:2];
         [ce setTexture:plate->tex atIndex:3];
-        // Always bind (clearing unused slots 4..6 to nil): otherwise composite_air's
-        // read_write transmission [[texture(6)]] can alias scatter_air's HDRI dome.
-        bs_trace_aov_bind(ce, aov.mask & ~BsAovMatte, 4);
+        bs_trace_aov_bind(ce, aov.mask & BsAovVolume, 4);
         if (!bs_metal_dispatch(ce,w,h)) return false;
         if (gpuInfo && !(cb = timed_flush(cb, "Scene3D air", stageT0, &airMs, err, cap))) return false;
     }

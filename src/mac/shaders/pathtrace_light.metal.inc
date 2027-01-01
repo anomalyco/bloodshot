@@ -51,14 +51,17 @@ float3 pane_dust(World scene,device const Object *objects,device const MapBank &
 // Removing exactly this mass from the lottery avoids counting the lamp twice.
 void pane_aperture(World scene,device const Object *objects,TieTable order,device const MapBank &bank,
                    float3 p,float3 mirror,float time,float pitch,float travel,
-                   thread float3 &mass,thread float3 &light) {
+                   thread float3 &mass,thread float3 &light,AirSegment air) {
     PathHit h=first_hit(scene,objects,order,ray(p,mirror,0.f,INFINITY),7u,time);
     if (h.instance_id==~0u) return;
     device const Object &lamp=objects[h.instance_id];
     if (lamp.finish.w==4 || !(lamp.finish.w>0 ||
         (lamp.medium.w<=1 && !lamp.pbr.y && any(lamp.emit.rgb>0)))) return;
     float angle=pitch*(1+travel/max(h.distance,1e-6f));
-    light+=mass*emitted(lamp,p+mirror*h.distance,-mirror,bank,angle)*lamp_specular_scale(lamp);
+    // This shortcut consumes the reflected branch. The incoming weight
+    // covers the lens to the pane; trace only the outgoing lamp leg here.
+    float tr=air_to(air,ray(p,mirror,0.f,INFINITY),h.distance);
+    light+=mass*emitted(lamp,p+mirror*h.distance,-mirror,bank,angle)*lamp_specular_scale(lamp)*tr;
     mass=0;
 }
 
@@ -166,10 +169,18 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
                 thread float *transmission = nullptr,
                 constant TraceExtra *fogExtra = nullptr,float fogDist = 0.f,float fogOp = 0.f,
                 texture2d<half,access::sample> env = {},device const float *cdf = nullptr,
-                thread float *volTr = nullptr) {
+                thread float *volTr = nullptr,AirSegment eyeAir = {},thread AirSegment *lastAir = nullptr,
+                bool deferAir = false) {
     float walked=0;
+    bool exterior=true;
     [[unroll(1)]] for (uint i=0;i<32;++i) {
         float end=hit.instance_id==~0u ? INFINITY : hit.distance;
+        AirSegment air=eyeAir;
+        // Each exterior leg gets the same distance cap as pane_aperture
+        // and an explicit split. Glass chords pay only the pane's own Beer.
+        if (i) air.reach=cam.air.w;
+        if (!exterior) air.extra=nullptr;
+        if (i && air.extra) air.key.x=hash32(eyeAir.key.x+i);
         float3 before=volume;
         if (has_local_light && fields.y>0 && (!depth || (depth==1 && pdf==0))) {
             float u=nested(net.c,seed+0x391b31u+i*7177u,s).x;
@@ -177,10 +188,10 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
             float3 sh=sb>0.f ? fog_horizon_sky(cam,env,cdf,r.direction) : float3(0.f);
 #if !BS_SURFACE_ONLY
             mist_segment(objects,fields,r,end,time,u,weight,volume,aether.excl,uint(aether.gndRad.w),
-                         fogExtra,uint(cam.limits.y),fogDist+walked,fogOp,sh,sb);
+                         fogExtra,uint(cam.limits.y),fogDist+walked,fogOp,sh,sb,air);
 #else
             mist_segment(objects,fields,r,end,time,u,weight,volume,nullptr,0u,
-                         fogExtra,uint(cam.limits.y),fogDist+walked,fogOp,sh,sb);
+                         fogExtra,uint(cam.limits.y),fogDist+walked,fogOp,sh,sb,air);
 #endif
         }
         bool atPane = hit.instance_id!=~0u && objects[hit.instance_id].finish.w==-4.f;
@@ -195,7 +206,7 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
             uint vseed = seed ^ (s * 0x85ebca6bu) ^ (i * 0x27d4eb2fu) ^ 0x517cc1b7u;
             // A whole-steam memo cannot represent the order or attenuated
             // sources along a cold chord. Misses still take the original path.
-            if (!q.mask && !depth && !i && memo!=nullptr && volHit!=nullptr && (uint(aether.mode.y)&64u)==0u && plume_count(bank)<=1u && ae_memo_eligible(aether) && !atPane) {
+            if (!air.extra && !q.mask && !depth && !i && memo!=nullptr && volHit!=nullptr && (uint(aether.mode.y)&64u)==0u && plume_count(bank)<=1u && ae_memo_eligible(aether) && !atPane) {
                 float2 chord;
                 if (plume_count(bank) == 1u) {
                     device const PlumeGpuDesc &pd0 = plume_table(bank)->slot[0];
@@ -225,10 +236,10 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
             } else if (!depth || pdf==0) {
                 if (has_thermal && plume_count(bank) > 1u)
                     thermal_segment_multi(scene,objects,bank,q,hot,soot,sootDir,aether,cam,r,end,time,u,vseed,
-                                          weight,volume,pitch,(!depth && !i) ? volHit : nullptr,mx.lut,depth>0u);
+                                          weight,volume,pitch,(!depth && !i) ? volHit : nullptr,mx.lut,depth>0u,air);
                 else
                     thermal_segment(scene,objects,bank,q,hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,cam,r,end,time,u,vseed,
-                                    weight,volume,mx,pitch,(!depth && !i) ? volHit : nullptr,depth>0u);
+                                    weight,volume,mx,pitch,(!depth && !i) ? volHit : nullptr,depth>0u,air);
             } else if (any(mirrorShare>0)) {
                 float3 reflected=0;
                 thermal_segment(scene,objects,bank,q,hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,cam,r,end,time,u,vseed,
@@ -242,8 +253,17 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
         // Pane highlights share the glossy accumulator. Capture only
         // emission and in-scattering earned on this camera segment.
         if (write_volume && eyeVolume && mask==1u) *eyeVolume+=volume-before;
-        // On the first camera segment, weight contains only mist, cryo and thermal extinction.
-        if (write_primary && !i && transmission) *transmission*=lum(weight);
+        // Sources above used their own distances. Only continuing light
+        // crosses the entire segment to this pane, surface or sky.
+        if (lastAir && !atPane) {
+            // Keep the final leg for volume events and the remaining
+            // distance across null boundaries after the ray is rewound.
+            *lastAir=air;
+            lastAir->start=walked;
+        }
+        if (air.extra && (atPane || !deferAir)) weight*=air_to(air,r,end);
+        if (write_primary && !i && transmission)
+            *transmission=air.extra ? lum(weight) : *transmission*lum(weight);
         if (!atPane) {
             if (i) {
                 r.origin-=walked*r.direction;
@@ -279,6 +299,7 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
         float leg=entry ? o.cone.x/max(1e-6f,f.cos_t) : 0.f;
         float3 rear=p+leg*through;
         float3 back=rear+leg*reflect(through,n);
+        exterior=false;
         if (entry && o.cone.y>0 && pane_inset(o,rear) && pane_inset(o,back)) {
             if (o.cone.z>0) {
                 float2 slope=nested(net.b,seed+0xf2de6u+depth*457u+i*0xb713u,s).zw;
@@ -293,8 +314,11 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
             float3 tail=(1-R)*R*R*D*D;
             if (!depth && !(fogExtra && fogExtra->fog0.x>0.f)) {
                 float3 light=0;
-                pane_aperture(scene,objects,order,bank,ray_origin(p,n),mirror,time,pitch,walked,front,light);
-                pane_aperture(scene,objects,order,bank,ray_origin(back,n),mirror,time,pitch,walked+2*leg*inv,ghost,light);
+                AirSegment reflected=eyeAir;
+                reflected.reach=cam.air.w;
+                reflected.key.x=hash32(air.key.x+1u);
+                pane_aperture(scene,objects,order,bank,ray_origin(p,n),mirror,time,pitch,walked,front,light,reflected);
+                pane_aperture(scene,objects,order,bank,ray_origin(back,n),mirror,time,pitch,walked+2*leg*inv,ghost,light,reflected);
                 specular+=weight*light;
             }
             float a=peak(front), b=peak(ghost), c=peak(pass), t=peak(tail);
@@ -321,6 +345,7 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
                     weight*=pass*(ct/max(c,1e-20f));
                     r.origin=ray_origin(rear,-n);
                     walked+=leg*inv;
+                    exterior=true;
                 } else {
                     weight*=tail*(ct/t);
                     r.origin=ray_origin(back,-n);
@@ -336,6 +361,7 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
                     weight*=(second ? ghost : front)*(sum/max(1e-20f,second ? b : a));
                     r.origin=ray_origin(second ? back : p,n);
                     r.direction=mirror;
+                    exterior=true;
                     if (second) walked+=2*leg*inv;
                     mask=7u;
                     pdf=0;
@@ -343,6 +369,7 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
                     weight*=pass*(sum/max(c,1e-20f));
                     r.origin=ray_origin(rear,-n);
                     walked+=leg*inv;
+                    exterior=true;
                 } else {
                     weight*=tail*(sum/t);
                     r.origin=ray_origin(back,-n);
@@ -355,6 +382,7 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
             // the next real interface, including total internal reflection.
             float chance=coated ? saturate(lum(R)) : f.reflectance;
             bool reflectHere=f.cos_t<=0 || u<chance;
+            exterior=reflectHere==entry;
             if (coated) weight*=reflectHere ? R/max(chance,1e-8f) : (1-R)/max(1-chance,1e-8f);
             r.direction=normalize(reflectHere ? mirror : through);
             r.origin=ray_origin(p,reflectHere ? n : -n);

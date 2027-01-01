@@ -253,6 +253,7 @@ id<MTLCommandBuffer> bs_photon_shoot(id<MTLCommandBuffer> cb, BsAccel tree, BsTr
                 [pce setTexture:g_photonGeo atIndex:1];
                 [pce setBuffer:g_caustics offset:0 atIndex:10];
                 [pce setBuffer:g_causticHash offset:0 atIndex:11];
+                [pce setBytes:&frame->extra length:sizeof(frame->extra) atIndex:13];
             } else {
                 [pce memoryBarrierWithScope:MTLBarrierScopeBuffers];
             }
