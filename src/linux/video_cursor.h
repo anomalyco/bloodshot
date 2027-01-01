@@ -24,12 +24,16 @@ static void prepare_cursor(CursorJob *job) {
   CursorSource *source = &job->source;
   if (cursor_stopped(source)) {
     movie_close_fd(source->fd);
+    avcodec_parameters_free(&source->parameters);
     return;
   }
   // open_decoder consumes the descriptor on every path. Restore normal
   // callbacks before either close or adoption: no AVIO pointer may escape
   // into the foreground referencing the job or its cancellation flag.
-  bool ok = open_decoder(c, source->path, source) && decode(c, job->ordinal, source);
+  bool ok = open_decoder(c, source->path, source);
+  avcodec_parameters_free(&source->parameters);
+  ok = ok && decode(c, job->ordinal, source);
+  if (c->input) c->input->interrupt_callback = (AVIOInterruptCB){0};
   if (c->io) {
     c->io->opaque = (void *)(intptr_t)source->fd;
     c->io->read_packet = movie_read;
@@ -103,7 +107,7 @@ static inline bool hint_cursor(const Movie *m, unsigned i, uint64_t timeline) {
   cancel_cursor();
   if (pending_cursor || !m || !m->reader_id || !m->io || !m->inter ||
       i >= m->count || m->w * m->h > CursorPixels ||
-      m->decoder->codec_id != AV_CODEC_ID_H264)
+      m->decoder->codec_id != AV_CODEC_ID_H264 || !cursor_tables_fit(m->input))
     return false;
   // Fragmented and trimmed streams may need a full demuxer scan.
   const AVStream *s = m->input->streams[m->stream];
@@ -129,9 +133,11 @@ static inline bool hint_cursor(const Movie *m, unsigned i, uint64_t timeline) {
   memcpy(source->path, m->path, strlen(m->path) + 1);
   source->bytes_left = CursorBytes;
   atomic_init(&source->cancel, false);
-  source->fd = movie_reopen(m->io);
+  source->parameters = cursor_parameters(s->codecpar);
+  source->fd = source->parameters ? movie_reopen(m->io) : -1;
   if (source->fd < 0 || !cursor_start(job)) {
     if (source->fd >= 0) movie_close_fd(source->fd);
+    avcodec_parameters_free(&source->parameters);
     free(job);
     return false;
   }
