@@ -5,10 +5,12 @@
 
 #import "canvas_internal.h"
 #import "pathtrace_cache.h"
+#import "pathtrace_frame_internal.h"
 #import "pathtrace_oidn.h"
 #import "../gpu/pathtrace_overrides.h"
 #import <CommonCrypto/CommonDigest.h>
 
+#include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -225,6 +227,25 @@ static bool viewerRequest;
 static uint32_t viewerMode, viewerStart;
 static uint64_t viewerBank;
 
+// A prior sky-only or subset exposure leaves unreferenced meshes unmapped in
+// exposure_slots; re-prepare whenever any referenced non-groom mesh lacks a BLAS.
+static bool cv_slots_resident(const float *p, uint64_t np) {
+    const BsTraceBank bank = bs_trace_bank();
+    NSData *slots = bs_trace_bank_slots();
+    const NSUInteger meshCount = bank.ranges.length / 16u;
+    if (slots.length != meshCount * sizeof(uint32_t)) return false;
+    const uint32_t *ranges = bank.ranges.bytes;
+    const uint32_t *map = slots.bytes;
+    for (uint64_t k = BsCameraFloats; k < np; k += BsInstanceFloats) {
+        const float idf = p[k + BS_DRAW_MESH_SLOT];
+        if (!(idf >= 0.f && idf < (float)meshCount && floorf(idf) == idf)) continue;
+        const NSUInteger m = (NSUInteger)idf;
+        if ((ranges[4u * m + 1u] & BsGroom) != 0u) continue;
+        if (map[m] == UINT32_MAX) return false;
+    }
+    return true;
+}
+
 static bool cv_prepare_trace(const float *v, uint64_t nv, const uint32_t *i, uint64_t ni,
                              const uint32_t *s, uint64_t ns, const uint32_t *maps, uint64_t nm,
                              const float *p, uint64_t np, const BsVertexPatch *pose) {
@@ -232,7 +253,7 @@ static bool cv_prepare_trace(const float *v, uint64_t nv, const uint32_t *i, uin
                  np <= UINT32_MAX && (np - BsCameraFloats) % BsInstanceFloats == 0 &&
                  !p[BS_CAM_HISTORY_COUNT] && !p[BS_CAM_HISTORY_EXTRA];
     viewerRequest = false;
-    if (fixed && viewerBank && viewerBank == bs_trace_bank().gen)
+    if (fixed && viewerBank && viewerBank == bs_trace_bank().gen && cv_slots_resident(p, np))
         return bs_trace_exposure(&g_cv.trace, p, np, bs_cv_err, sizeof(bs_cv_err));
     viewerBank = 0;
     bool ok = bs_trace_prepare(&g_cv.trace, v, nv, i, ni, s, ns, maps, nm, p, np, pose, bs_cv_err, sizeof(bs_cv_err));
