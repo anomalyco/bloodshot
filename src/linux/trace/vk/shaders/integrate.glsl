@@ -357,7 +357,15 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0,uint sampleCoun
                     result.normalZ.w=apparent;
                     if (result.id!=paneImage) result.id=hit.id;
                 }
-                vec3 tint=s.base*mix(s.ao,1.,s.metal);
+                vec3 ga=s.base;
+                if (!isGlass && m.finish.w==0. && m.lamp.z>0. && cam.extBase!=0u && !(hasFiber && s.strand.y!=0.)) {
+                    uint dtc=cam.tree[cam.extBase+4u*hit.id+3u];
+                    if ((dtc>>24u)==1u) {
+                        float w=m.lamp.z*(1.-s.metal);
+                        if (w>0.) ga=mix(ga,unpackUnorm4x8(dtc).xyz,w);
+                    }
+                }
+                vec3 tint=ga*mix(s.ao,1.,s.metal);
                 if (hasFuzz && !isGlass && m.finish.w==0. && m.fuzz.w>0.) {
                     float ef=fuzzLtc(max(1.e-5,saturate(dot(-r.d,s.axes[2]))),clamp(m.surface.x,.01,1.)).z;
                     tint=mix(tint,saturate(m.fuzz.xyz)*s.ao,saturate(saturate(m.fuzz.w)*ef));

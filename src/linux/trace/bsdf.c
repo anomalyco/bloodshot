@@ -135,6 +135,12 @@ V pt_probe_albedo(const Lobes *l) {
   }
   return kd;
 }
+V pt_probe_trans_albedo(const Lobes *l) {
+  V kt=l->kt*l->substrate;
+  if (l->coat>0) kt*=mix(rgb(1),l->return_path*coat_path(l->coat_param,2.f/3),l->coat);
+  if (l->fuzz_weight>0.f) kt*=1.f-l->fuzz_weight*l->fuzz_ltc.z;
+  return kt;
+}
 static V return_path(V4 cp,float mu,V albedo,V fraction) {
   float n=cp.w,ct;
   float hemi=hi(0,logf((10893*n-1438.2f)/(-774.4f*n*n+10212*n+1)));

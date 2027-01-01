@@ -287,7 +287,7 @@ static inline __attribute__((always_inline)) V path(
       if (!first_surf) { g->z=apparent; if (g->id!=PaneImage) g->id=h.id; }
       if (glass) g->tint=rgb(1);
       else {
-        V ga=s.base;
+        V ga=pt_guide_diffuse_base(m,&s);
         if (s.ao<1.f) ga*=lerp(s.ao,1.f,s.metal);
         if (m->finish.w==0) {
           float fw=pt_fuzz_weight(m,&s);
@@ -357,7 +357,7 @@ static inline __attribute__((always_inline)) V path(
     float probe_w=(!simple && e->grid) ? pt_probe_weight(c,s.p,s.frame.z) : 0.f;
     if (probe_w>0.f) {
       if (l.ps>0) l.ps=lerp(l.ps,1-l.pc,probe_w);
-      cached=pt_probe_albedo(&l)*pt_indirect(e->grid,c,s.p,s.frame.z,l.through)*probe_w;
+      cached=pt_indirect(e->grid,c,s.p,s.frame.z,&l)*probe_w;
     }
     bool has_direct=w->light_count>0 || w->env_p>0;
     bool final_mis=depth>sheer_skip && depth+1==limit && has_direct && (l.ps+l.pc)>0 && probe_w<1.f && !w->fire;

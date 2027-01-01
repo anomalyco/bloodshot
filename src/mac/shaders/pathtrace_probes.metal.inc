@@ -39,6 +39,17 @@ float3 probeLight(device const Probe *field,constant Camera &cam,float3 pos,floa
     return sum/max(total,.001f);
 }
 
+float3 probeIndirect(device const Probe *field,constant Camera &cam,float3 pos,float3 n,Lobes m) {
+    float3 kd=probe_albedo(m);
+    if (has_diffuse_transmission && m.through>0.f) {
+        float3 front=(1.f-m.through)*probeLight(field,cam,pos,n);
+        float3 back=m.through*probeLight(field,cam,pos,-n);
+        if (has_mat_ext && m.hasKt) return kd*front+probe_trans_albedo(m)*back;
+        return kd*(front+back);
+    }
+    return kd*probeLight(field,cam,pos,n);
+}
+
 // Integrate the directional key separately from RIS. Its cast shadow never
 // gets averaged into a noisy sky or area-light estimate by the spatial filter.
 Response solar(World scene,device const Object *objects,device const MapBank &bank,constant Camera &cam,
@@ -107,7 +118,9 @@ kernel void bake_probes(Tree tree [[buffer(0)]],device const Vertex *vertices [[
                 float3 n=s.frame.n, p=ray_origin_err(rawPos,s.geometric,s.err);
                 if (o.pbr.y>0) L=s.emission;
                 Lobes m=finish(s,o,-d,bank);
-                m.kd=probe_albedo(m);
+                float3 pkd=probe_albedo(m);
+                if (has_mat_ext && has_diffuse_transmission && m.hasKt) m.kt=probe_trans_albedo(m);
+                m.kd=pkd;
                 m.substrate=float3(1);
                 m.ps=0;
                 m.pc=0;
@@ -131,7 +144,7 @@ kernel void bake_probes(Tree tree [[buffer(0)]],device const Vertex *vertices [[
                         L+=visibility(scene,objects,bank,light_origin(m,p,a.dir),a.dir,a.distance,time,0.f,a.ignore)*a.f.diffuse*
                             (1-cam.env.w)*transmittance(cam,p,a.dir,a.distance,stream+331u);
                 }
-                if (iteration) L+=m.kd*probeLight(prev,cam,p,n);
+                if (iteration) L+=probeIndirect(prev,cam,p,n,m);
                 L*=transmittance(cam,origin,d,hit.distance,stream+61);
             }
         }

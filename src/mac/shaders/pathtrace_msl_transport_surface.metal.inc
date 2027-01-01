@@ -315,6 +315,15 @@
             if (!surfDepth && glassBumped) keepGlassNormal=true;
             float3 ga=clear ? float3(1) : surf.base;
             if (!clear) {
+                if (has_mat_ext && has_diffuse_transmission && hitExt &&
+                    (hitExt->diffuse_trans_color>>24u)==1u && o.lamp.z>=0.f &&
+                    (!has_fiber || surf.strand.y==0.f)) {
+                    float through=o.lamp.z;
+                    if (hitEb & kExtDiffTrans)
+                        through=saturate(mask_apply1(bank,hitExt->diffuse_transmission,through,surf.mask));
+                    float w=through*(1.f-surf.metallic);
+                    if (w>0.f) ga=mix(ga,unpack_unorm4x8_to_float(hitExt->diffuse_trans_color).rgb,w);
+                }
                 if (surf.ao<1.f) ga*=mix(surf.ao,1.f,surf.metallic);
                 if (has_fuzz && o.finish.w==0) {
                     float fw=o.fuzz.w;
