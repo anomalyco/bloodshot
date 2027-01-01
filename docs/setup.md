@@ -218,8 +218,31 @@ Options and overrides:
   override individual downloads with local prefixes. `-Force` re-extracts and
   re-stages `target\win` and `pkg/`; `-NoPkg` leaves `pkg/` untouched;
   `-SkipVerify` skips the `deps_check.exe` and `DelayImport` check.
-- If you override `BLOOD_CACHE_DIR`, point it at a native Windows path outside
-  the checkout.
+- **Checkout on exFAT:** point `BLOODSHOT_STAGE_ROOT` at a writable directory
+  on NTFS. The wrappers create private build directories there and publish
+  completed executables and `.cpu` markers under `target` on the checkout drive.
+  By default ordinary builds stage under `target`. Relative stage paths are
+  resolved from the checkout root, including for nested tools.
+
+  ```powershell
+  $env:BLOODSHOT_STAGE_ROOT = 'C:\Bloodshot Build\stage'
+  $env:BLOOD_CACHE_DIR = 'C:\Bloodshot Build\cache'
+  .\scripts\windows-setup.ps1
+  .\scripts\bloodshot.cmd build copper_relay
+  ```
+
+  `BLOOD_CACHE_DIR` controls the compiler cache separately. If overriding it,
+  use a native Windows path on NTFS outside the checkout. Set it in each
+  session; setup does not save it. `BLOOD_DB` takes precedence over this cache.
+  In Git Bash you can use `export BLOODSHOT_STAGE_ROOT='/c/Bloodshot Build/stage'`.
+- Setup saves nonempty `BLOODSHOT_STAGE_ROOT` and `BLOOD_CPU` values as defaults
+  in both generated environment files. A nonempty value in the calling shell
+  wins. To clear saved defaults, unset them and rerun setup from a fresh shell.
+  Leaving `BLOOD_CPU` unset keeps automatic CPU detection.
+- If a build stops during publication, it may leave a `.publish.lock` directory
+  beside the executable. Wait for other builds to finish and retry. Only after
+  confirming no build is active, run the `rmdir` command printed by the wrapper
+  in Git Bash to remove that exact empty directory. Never delete it recursively.
 
 Setup writes `target\win\env.ps1` and `target\win\env.sh` (both set `BLOOD_CC`
 and preserve caller-set `BLOOD_BIN` and `BLOOD_STD_STORE`). `bloodshot`,

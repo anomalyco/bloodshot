@@ -51,16 +51,82 @@ bs_cpu_matches() {
   [[ ${WINDOWS:-0} != 1 ]] || [[ -f "$1.cpu" && "$(<"$1.cpu")" == "${BLOOD_CPU:-x86-64-v3}" ]]
 }
 
-bs_publish_binary() {
-  if [[ ${WINDOWS:-0} == 1 ]]; then
-    printf '%s\n' "${BLOOD_CPU:-x86-64-v3}" > "$1.cpu" || return 1
-    rm -f "$2.cpu" || return 1
-    mv -f "$1" "$2" || return 1
-    mv -f "$1.cpu" "$2.cpu"
-  else
-    mv -f "$1" "$2"
+# Resolve before entering a nested workspace. Relative overrides always start
+# at the checkout, even when the launcher was called from another directory.
+bs_build_stage() {
+  local base="${BLOODSHOT_STAGE_ROOT:-${2:-$ROOT/target}}"
+  if [[ ${WINDOWS:-0} == 1 && ( "$base" == [A-Za-z]:* || "$base" == *\\* ) ]]; then
+    base="$(cygpath -u -- "$base")" || return 1
+  fi
+  [[ -n "$base" ]] || return 1
+  [[ "$base" == /* ]] || base="$ROOT/$base"
+  mkdir -p "$base" || return 1
+  mktemp -d "${base%/}/$1"
+}
+
+reject_dir_bin() {
+  local bin="$1"
+  if [[ -d "$bin" ]]; then
+    echo "bloodshot: cannot write binary $bin: path is a directory (move or remove it and retry)" >&2
+    return 1
   fi
 }
+
+# GNU mv can refuse directory targets even if one appeared after the check.
+# BSD mv has no -T; -h also guards against symlinks to directories.
+bs_replace_file() {
+  reject_dir_bin "$2" || return 1
+  if [[ $OSTYPE == darwin* ]]; then
+    mv -fh "$1" "$2"
+  else
+    mv -fT "$1" "$2"
+  fi
+}
+
+# Standalone launchers do not hold the checkout compiler lock. Serialize
+# the two renames so concurrent writers cannot mix CPUs. Invalidate first
+# so an interrupted commit is always treated as stale.
+bs_publish_windows() (
+  reject_dir_bin "$2.cpu" || return 1
+  printf '%s\n' "${BLOOD_CPU:-x86-64-v3}" > "$1.cpu" || return 1
+  publish_lock="$2.publish.lock"
+  if ! mkdir "$publish_lock"; then
+    if [[ -d "$publish_lock" ]]; then
+      echo "bloodshot: publication locked; wait for other builds to finish and retry." >&2
+      printf 'Only after confirming no build is active, remove the empty lock in Git Bash: rmdir %q\n' "$publish_lock" >&2
+    fi
+    return 1
+  fi
+  trap 'rmdir "$publish_lock"' EXIT
+  reject_dir_bin "$2" || return 1
+  rm -f "$2.cpu" || return 1
+  bs_replace_file "$1" "$2" || return 1
+  bs_replace_file "$1.cpu" "$2.cpu"
+)
+
+# A cross-volume mv can copy directly over a good executable. Finish the
+# copy in a private directory beside the destination before committing it.
+bs_publish_binary() (
+  local src="$1" bin="$2" dir="${2%/*}"
+  shift 2
+  [[ -f "$src" ]] || { echo "bloodshot: missing build output $src" >&2; return 1; }
+  reject_dir_bin "$bin" || return 1
+  if [[ -n ${BLOODSHOT_STAGE_ROOT:-} || "${src%/*}" != "$dir/"* ]]; then
+    publish_dir="$(mktemp -d "$dir/.publish.XXXXXX")" || return 1
+    trap 'rm -rf "$publish_dir"' EXIT
+    cp "$src" "$publish_dir/${bin##*/}" || return 1
+    src="$publish_dir/${bin##*/}"
+  fi
+  if [[ $# -gt 0 ]] && inputs_changed "$@"; then
+    echo "bloodshot: inputs changed while building ${bin##*/}; run the command again" >&2
+    return 1
+  fi
+  if [[ ${WINDOWS:-0} == 1 ]]; then
+    bs_publish_windows "$src" "$bin"
+  else
+    bs_replace_file "$src" "$bin"
+  fi
+)
 
 bs_resolve_blood() {
   local root="${1:-${ROOT:-}}"

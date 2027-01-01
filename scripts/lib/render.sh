@@ -260,9 +260,10 @@ run_golden() {
   # the host stays independent of the leaves and no production entry point changes.
   mkdir -p target/golden goldens
   runner="$ROOT/target/golden/runner$BIN_SUFFIX"
-  scratch="$(mktemp -d "$ROOT/target/golden/.run.XXXXXXXX")"
-  scratch_cache="$(mktemp -d "${TMPDIR:-/tmp}/bloodshot-golden-cache.XXXXXX")"
+  scratch="$(bs_build_stage .run.XXXXXXXX "$ROOT/target/golden")"
+  scratch_cache=""
   trap cleanup_golden EXIT
+  scratch_cache="$(mktemp -d "${TMPDIR:-/tmp}/bloodshot-golden-cache.XXXXXX")"
   if needs_rebuild "$runner" "$ROOT/scripts/bloodshot" "$ROOT/scripts/lib"; then
     require_linux_ui_headers || return 1
     : > "$scratch/started"

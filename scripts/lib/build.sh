@@ -101,14 +101,6 @@ is_blood_binary() {
   is_exec_file "$1" && bs_cpu_matches "$1"
 }
 
-reject_dir_bin() {
-  local bin="$1"
-  if [[ -d "$bin" ]]; then
-    echo "bloodshot: cannot write binary $bin: path is a directory (move or remove it and retry)" >&2
-    return 1
-  fi
-}
-
 needs_rebuild() {
   local bin="$1"
   shift
@@ -120,13 +112,8 @@ needs_rebuild() {
 publish_build() {
   local built="$1" bin="$2" start="$3"
   shift 3
-  if inputs_changed "$start" "$@"; then
-    echo "bloodshot: inputs changed while building ${bin##*/}; run the command again" >&2
-    return 1
-  fi
-  reject_dir_bin "$bin" || return 1
-  mkdir -p "${bin%/*}"
-  bs_publish_binary "$built" "$bin"
+  mkdir -p "${bin%/*}" || return 1
+  bs_publish_binary "$built" "$bin" "$start" "$@"
 }
 
 # Keep ordinary builds and proofs behind the same lock and publication
@@ -219,12 +206,12 @@ compile_example() (
   # incremental build/object caches warm (`--frozen` skips writing receipts and misses
   # every cache; a preceding `load .` uses a separate store).
   # Private to this subshell. Bash 3.2 can unwind locals before EXIT on a failed substitution.
-  stage="$(mktemp -d "$ROOT/target/.compile.XXXXXX")"
+  stage="$(bs_build_stage .compile.XXXXXX)" || return 1
   trap 'rm -rf "$stage"; release_compiler_lock' EXIT
   : > "$stage/started"
   if [[ $cmd == frames ]]; then frames_workspace; fi
   win_delayload_env
-  compile_step build "$EXAMPLE_ENTRY" -o "$stage/$EXAMPLE_NAME"
+  compile_step build "$EXAMPLE_ENTRY" -o "$stage/$EXAMPLE_NAME" || return 1
   # clang and lld-link append .exe on Windows whatever -o says.
   built="$stage/$EXAMPLE_NAME"
   [[ -f "$built" ]] || built="$stage/$EXAMPLE_NAME$BIN_SUFFIX"
@@ -233,7 +220,7 @@ compile_example() (
     [[ "${EXAMPLE_FILE:-}" == "$ROOT/src/cli/"* ]] && rebuild_target="${EXAMPLE_FILE#"$ROOT"/}"
     reject_linux_ui_stub_bin "$built" "$EXAMPLE_NAME" "./scripts/bloodshot build $rebuild_target" || return 1
   fi
-  publish_build "$built" "$EXAMPLE_BIN" "$stage/started" "${EXAMPLE_INPUTS[@]}"
+  publish_build "$built" "$EXAMPLE_BIN" "$stage/started" "${EXAMPLE_INPUTS[@]}" || return 1
   # Only the lock winner reports a build, and only after atomic publication.
   if [[ "$cmd" == warmup ]]; then echo built >&3; fi
 )
@@ -277,10 +264,10 @@ build_tool() {
     if is_blood_binary "$bin" && [[ ! "$ROOT/tools" -nt "$bin" ]] && ! inputs_changed "$bin" "${inputs[@]}"; then
       exit 0
     fi
-    stage="$(mktemp -d "$ROOT/target/.compile.XXXXXX")"
+    stage="$(bs_build_stage .compile.XXXXXX)" || exit 1
     trap 'rm -rf "$stage"; release_compiler_lock' EXIT
     : > "$stage/started"
-    "$BLOOD" build "tools.${name}.main" -o "$stage/tool-${name}"
+    "$BLOOD" build "tools.${name}.main" -o "$stage/tool-${name}" || exit 1
     built="$stage/tool-${name}"
     [[ -f "$built" ]] || built="$stage/tool-${name}${BIN_SUFFIX}"
     publish_build "$built" "$bin" "$stage/started" "${inputs[@]}"
@@ -326,33 +313,36 @@ bs_launcher_stale() {
 # Nested tool workspaces (workdir != ROOT) unset BLOOD_DB; root-workspace builds
 # forward BLOOD_DB via --db. Pass a non-empty rebuild_cmd for Linux UI binaries
 # to hold the compiler lock and reject the headerless pkg/ui/linux stub.
+# Remaining arguments are the same inputs passed to bs_launcher_stale.
 bs_build_launcher() (
-  local tag="$1" name="$2" workdir="$3" entry="$4" rebuild_cmd="${5:-}"
+  local tag="$1" name="$2" workdir="$3" entry="$4" rebuild_cmd="$5"
+  shift 5
+  [[ $# -gt 0 ]] || { echo "bloodshot: missing launcher inputs for $name" >&2; return 1; }
   local bin="$ROOT/target/${name}${BIN_SUFFIX:-}"
   local -a db_args=()
   reject_dir_bin "$bin" || return 1
   mkdir -p "$ROOT/target"
-  stage="$(mktemp -d "$ROOT/target/.${tag}-build.XXXXXX")"
+  stage="$(bs_build_stage ".${tag}-build.XXXXXX")" || return 1
   trap 'rm -rf "$stage"' EXIT
+  : > "$stage/started" || return 1
+  built="$stage/${name}${BIN_SUFFIX:-}"
   if [[ "$workdir" == "$ROOT" && -n "${BLOOD_DB:-}" ]]; then
     db_args=(--db "$BLOOD_DB")
   fi
   (
-    cd "$workdir"
+    cd "$workdir" || exit 1
     if [[ "$workdir" != "$ROOT" ]]; then
       unset BLOOD_DB
     elif [[ -n "$rebuild_cmd" && "${OSTYPE:-}" == linux* ]]; then
-      lock_compiler
+      lock_compiler || exit 1
     fi
-    "$BLOOD" ${db_args[@]+"${db_args[@]}"} build "$entry" -o "$stage/$name" >&2
-  )
-  built="$stage/$name"
-  [[ -f "$built" ]] || built="$stage/${name}${BIN_SUFFIX:-}"
+    "$BLOOD" ${db_args[@]+"${db_args[@]}"} build "$entry" -o "$built" >&2
+  ) || return 1
   if [[ -n "$rebuild_cmd" && "${OSTYPE:-}" == linux* ]]; then
-    reject_linux_ui_stub_bin "$built" "$name" "$rebuild_cmd"
+    reject_linux_ui_stub_bin "$built" "$name" "$rebuild_cmd" || return 1
   fi
   reject_dir_bin "$bin" || return 1
-  bs_publish_binary "$built" "$bin"
+  bs_publish_binary "$built" "$bin" "$stage/started" "$@"
 )
 
 # The project audio worker is a standalone C filter, not a Blood entry point.
@@ -373,7 +363,7 @@ build_varispeed() (
     echo "bloodshot: no C compiler for scripts/project/varispeed.c (set CC)" >&2
     exit 1
   fi
-  stage="$(mktemp -d "$ROOT/target/.compile.XXXXXX")"
+  stage="$(bs_build_stage .compile.XXXXXX)" || return 1
   trap 'rm -rf "$stage"; release_compiler_lock' EXIT
   local -a runtime=(-lm)
   # The MSVC CRT has libm but not the compiler helpers for signed 128-bit clocks.
@@ -381,8 +371,8 @@ build_varispeed() (
     runtime=(--target=x86_64-pc-windows-msvc -fuse-ld=lld -fms-runtime-lib=dll --rtlib=compiler-rt)
   fi
   : > "$stage/started"
-  "$cc" -std=c23 -Wall -Wextra -Werror -O3 "$src" "${runtime[@]}" -o "$stage/project_varispeed$BIN_SUFFIX"
-  publish_build "$stage/project_varispeed$BIN_SUFFIX" "$bin" "$stage/started" "$src"
+  "$cc" -std=c23 -Wall -Wextra -Werror -O3 "$src" "${runtime[@]}" -o "$stage/project_varispeed$BIN_SUFFIX" || return 1
+  publish_build "$stage/project_varispeed$BIN_SUFFIX" "$bin" "$stage/started" "$src" || return 1
   if [[ "$cmd" == warmup ]]; then echo built >&3; fi
 )
 

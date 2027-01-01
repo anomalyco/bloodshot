@@ -76,7 +76,6 @@ if [[ "$TARGET" == "windows-x64" ]]; then
   CACHE_DIR="$(mktemp -d "${TMP_BASE%/}/bloodshot-release-cache.XXXXXX")"
   chmod 700 "$CACHE_DIR"
   export BLOOD_CACHE_DIR="$(cygpath -w "$CACHE_DIR")"
-  STAGE_DIR="$(mktemp -d "${TMP_BASE%/}/bloodshot-release-stage.XXXXXX")"
 else
   bash "$ROOT/scripts/install-toolchain.sh"
   BLOOD_SHA="$(tr -d '[:space:]' < "$ROOT/scripts/BLOOD_SHA")"
@@ -106,6 +105,10 @@ restore() {
 trap restore EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+if [[ "$TARGET" == windows-* ]]; then
+  STAGE_DIR="$(bs_build_stage bloodshot-release-stage.XXXXXX "$TMP_BASE")"
+fi
 
 if [[ "$TARGET" == linux-* ]]; then
   require_linux_ui_headers
