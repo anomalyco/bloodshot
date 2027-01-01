@@ -527,5 +527,44 @@ hits the persistent EXR cache with zero renders. On `project render`, Bloodshot
 preflights the exact needed frames and batches them through `RenderSequence`.
 Replies include `cache_stats`, `stream_renders`, `stream_cached` and `frame_hash`.
 
+### Freeze only the pictures used by an edit
+
+By default `freeze` seals the full declared source, including handles for later
+trimming. To keep only the pictures the linear renderer selects for source `a`:
+
+```sh
+./scripts/bloodshot project freeze edit.json -o review --used-only --media a
+```
+
+`--used-only` plans only selected top-level live sources. It applies the
+picture clock, scalar speed or ramp to each clip and skips disabled video
+and zero opacity (including animated `transform.opacity` on the clip's local
+clock). It keeps pictures covered by other layers. It combines repeated
+pictures and skips sources with no pictures left.
+
+Planning allows 100,000 timeline samples across the selection, counting
+repeated clips and ramp durations. A speed-zero hold costs one sample, or
+the number of opacity keys plus two endpoint checks for animated opacity.
+Each source can use up to **950 distinct pictures**. This keeps one sorted,
+cache-enabled `RenderSequence` request, generation check and sequence digest
+per source. The cap budgets 4,096 bytes per path plus record overhead and
+256 KiB for the digest and header within BKU1's 4 MiB reply limit. Larger
+replies still fail protocol validation. Both planning limits are checked
+before contacting any producer and apply only to `--used-only`.
+
+Use a new or empty output directory. Bloodshot stages and validates all
+takes privately before publishing them. A copy or validation failure leaves
+the directory empty for retry.
+
+For example, `frame_origin: 1`, `frames: 12`, `in: 4`, `duration: 3` seals
+`frame_0005.exr` through `frame_0007.exr` with `available: [5,8]`. Import
+`review/a/take.json` with `project import-take` to start a three-picture
+project at `in: 0`. If cuts or retiming leave gaps, each continuous run gets
+its own validated `review/a/from_<first>/take.json`. The JSON receipt lists
+these under `takes.a.runs` with individual `take`, `available`, `frames` and
+`manifest_sha256` fields; cache and render counts cover the source as a whole.
+As with a full freeze, the bundles contain source pictures. The original
+timeline, effects, and sound remain in `edit.json`.
+
 The `BKU1` wire codec and IPC helpers live in `src/project/plate/plate_wire*.blood` and
 `src/project/plate/plate_ipc.blood`.

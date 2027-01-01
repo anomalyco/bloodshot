@@ -1,0 +1,87 @@
+/// Bound timeline work separately from the number of pictures sent over BKU1.
+namespace bloodshot
+
+priv const FREEZE_SAMPLE_LIMIT: i64 = 100_000
+// One request keeps one generation and sequence digest. Reserve 256 KiB for the
+// header and digest, then allow a 4096-byte path plus frame, length and cache bit.
+priv const FREEZE_REPLY_LIMIT: u64 = 950u64
+
+priv fn freeze_opacity(value: PJson, field: str) -> ProjectTransform fails { ProjError } {
+    let keys = proj_pack_keys_json(value, field, proj_range(0.0, 1.0, "0", "1"))?
+    let wire = proj_json_encode(PJson.Arr([proj_pk_curve("opacity", move keys)]))?
+    let curves = try { std.json.decode<Vec<ProjectCurve>>(wire)? } catch {
+        std.json.Bad { at, .. } => fail proj_problem("invalid", field, "invalid opacity curve at byte $at")
+    }
+    try { compile_project_transform(move curves)? } catch {
+        Error { detail, .. } => fail proj_problem("invalid", field, detail)
+    }
+}
+
+/// Use the linear host's local opacity clock and the EXR picture selector. A
+/// stationary picture needs only an opacity witness. Easing stays within its
+/// endpoint values, so inspect the keys inside the clip and both trimmed ends.
+priv fn freeze_samples(clip: PJson, field: str, mut remaining: i64) -> Vec<i64> fails { ProjError } {
+    let base = (pjson_as_f64(pjson_get(clip, "opacity") ?? PJson.Int(1)) ?? 1.0).to_f32()
+    if base <= 0.0f32 || !pjson_get_bool(clip, "video", true) { return [] }
+    let transform = pjson_get(clip, "transform") ?? PJson.Null
+    let opacity = pjson_get(transform, "opacity") ?? PJson.Int(1)
+    let animated = pjson_arr_len(opacity) > 1
+    let alpha = freeze_opacity(opacity, "$field.transform.opacity")?
+    if !animated && base * alpha.sample(0.0).opacity <= 0.0f32 { return [] }
+    let hold = (pjson_get_str(clip, "speed") ?? "1") == "0"
+    let duration = pjson_get_i64(clip, "duration") ?? 0
+    let count = if !hold { duration } else if animated { pjson_arr_len(opacity).to_i64() + 2 } else { 1i64 }
+    proj_require(count <= remaining, field,
+        "--used-only supports up to $FREEZE_SAMPLE_LIMIT selected timeline samples; shorten the edit")?
+    remaining -= count
+    let first = pjson_get_i64(clip, "at") ?? 0
+    let frames: Vec<i64> = []
+    if hold && animated && opacity is .Arr(keys) {
+        if base * alpha.sample(0.0).opacity > 0.0f32 || base * alpha.sample((duration - 1).to_f64()).opacity > 0.0f32 {
+            frames.push(first)
+            return frames
+        }
+        for k in 0..keys.len() {
+            let at = pjson_get_i64(keys[k], "at") ?? 0
+            if at >= 0 && at < duration && base * alpha.sample(at.to_f64()).opacity > 0.0f32 {
+                frames.push(first)
+                break
+            }
+        }
+        return frames
+    }
+    for local in 0..count.to_u64() {
+        if animated && base * alpha.sample(local.to_f64()).opacity <= 0.0f32 { continue }
+        frames.push(first + local.to_i64())
+    }
+    frames
+}
+
+priv fn used_freeze_frames(doc: PJson, src: ProjMediaMetadata, mut remaining: i64) -> Vec<i64> fails { ProjError } {
+    let rate = proj_rate_of(doc)?
+    let origin = pjson_get_i64(src.json, "frame_origin") ?? 0
+    let .Obj(entries) = doc else { fail proj_failed("expected a project") }
+    let .Some(slot) = pjson_find(entries.view_of(), "clips") else { fail proj_failed("missing clips") }
+    let .Arr(items) = entries[slot].value else { fail proj_problem("invalid", "clips", "expected an array") }
+    let seen = Set.new<i64>()
+    let frames: Vec<i64> = []
+    for i in 0..items.len() {
+        let c = items[i]
+        if (pjson_get_str(c, "src") ?? "") != src.id { continue }
+        let samples = freeze_samples(c, "clips[$i]", mut remaining)?
+        if samples.len() == 0 { continue }
+        let pics = select_exr_pictures(c, src, rate, samples.view_of(), "clips[$i]")?
+        for j in 0..pics.len() {
+            let f = origin + pics[j]
+            if seen.contains(f) { continue }
+            proj_require(frames.len() < FREEZE_REPLY_LIMIT && frames.len() < PROJ_BW_MAX_ARRAY_LEN,
+                "media.${src.id}.frames", "--used-only supports up to $FREEZE_REPLY_LIMIT distinct pictures per source (BKU1 reply limit)")?
+            let _ = seen.insert(f)
+            frames.push(f)
+        }
+    }
+    frames.sort_by { a: i64, b: i64 =>
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    }
+    frames
+}
