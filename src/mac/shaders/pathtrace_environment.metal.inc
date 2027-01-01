@@ -1,6 +1,4 @@
 using Dome = texture2d<half,access::sample>;
-// Check exponent bits directly so MTLMathModeFast cannot fold away the guard.
-bool trace_finite(float x) { return (as_type<uint>(x)&0x7f800000u)!=0x7f800000u; }
 uint cdf_stride(uint n) { return n+2+min(n,1024u); }
 uint cdf_cell(device const float *cdf, uint n, thread float &u) {
     // Keep u strictly below 1 so binary search never lands on a trailing

@@ -19,7 +19,6 @@ static_assert(sizeof(AdaptParams) == 64, "AdaptParams ABI");
 
 #ifdef BS_ADAPT_STANDALONE
 // Standalone adapt_step compiles without pathtrace_msl_common/transport.
-static inline bool finite1(float v) { return (as_type<uint>(v) & 0x7fffffffu) < 0x7f800000u; }
 static inline float lum(float3 c) { return dot(c, float3(.2126f, .7152f, .0722f)); }
 static inline float sq(float x) { return x * x; }
 static inline float4 moment(float3 c) { return float4(c, dot(c, c) / 3); }

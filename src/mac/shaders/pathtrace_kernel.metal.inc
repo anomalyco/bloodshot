@@ -463,7 +463,7 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
         if (!finite1(g.depth)) g.depth=60000.f;
         if (!finite1(g.rough)) g.rough=-1.f;
         g.specular=finite3(g.specular);
-        if (studio_mis && g.cover && !all((as_type<uint4>(g.window)&0x7fffffffu)<0x7f800000u))
+        if (studio_mis && g.cover && !all(trace_finite4(g.window)))
             g.window=float4(0,0,0,60000.f);
         if (write_light_groups) {
             float invL=(has_dispersion && lanes>1u) ? (1.f/float(lanes)) : 1.f;

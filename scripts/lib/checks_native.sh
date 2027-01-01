@@ -434,8 +434,49 @@ check_shader_incs() {
         ;;
     esac
   done <<< "$stats"
+  # Reject raw isfinite/isnan/isinf calls in Metal path-tracer shaders (ignoring comments):
+  # libraries compiled with options:nil use MTLMathModeFast, which can fold them away.
+  local fm_hits=""
+  fm_hits="$(env LC_ALL=C ROOT_PREFIX="$ROOT/" awk '
+    function relpath(p) {
+      return (index(p, prefix) == 1) ? substr(p, length(prefix) + 1) : p
+    }
+    BEGIN { prefix = ENVIRON["ROOT_PREFIX"] }
+    FNR == 1 { in_blk = 0 }
+    {
+      line = $0
+      if (in_blk) {
+        p = index(line, "*/")
+        if (p == 0) next
+        line = substr(line, p + 2)
+        in_blk = 0
+      }
+      while ((p = index(line, "/*")) > 0) {
+        sl = index(line, "//")
+        if (sl > 0 && sl < p) break
+        rest = substr(line, p + 2)
+        q = index(rest, "*/")
+        if (q > 0) {
+          line = substr(line, 1, p - 1) " " substr(rest, q + 2)
+        } else {
+          line = substr(line, 1, p - 1)
+          in_blk = 1
+          break
+        }
+      }
+      sub(/\/\/.*/, "", line)
+      if (line ~ /(^|[^A-Za-z0-9_])(isfinite|isnan|isinf)[[:space:]]*\(/) {
+        printf "%s:%d: %s\n", relpath(FILENAME), FNR, $0
+      }
+    }
+  ' "$ROOT"/src/mac/shaders/pathtrace_*.metal.inc)" || bad=1
+  if [[ -n "$fm_hits" ]]; then
+    printf '%s\n' "$fm_hits" >&2
+    echo "inc: raw isfinite/isnan/isinf in src/mac/shaders/pathtrace_*.metal.inc; use trace_finite/trace_finite3/trace_finite4 from pathtrace_finite.metal.inc" >&2
+    bad=1
+  fi
   [[ $bad -eq 0 ]] || return 1
-  echo "inc: $count non-vendor .inc files under src/ and tools/, largest $largest lines (budget $budget)"
+  echo "inc: $count non-vendor .inc files under src/ and tools/, largest $largest lines (budget $budget); no raw isfinite/isnan/isinf in pathtrace_*.metal.inc"
 }
 
 # Compile and run the standalone C23 regression harnesses for src/linux/stamps.c, routes.h and

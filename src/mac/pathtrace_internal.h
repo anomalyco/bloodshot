@@ -429,6 +429,7 @@ static inline unsigned bs_traversal(const BsTrace *f) {
 NSString *bs_trace_traversal_msl(unsigned motion);
 bool bs_trace_studio(BsTrace *frame,const float *v,const uint32_t *ix,float power);
 NSString *bs_trace_panel_msl(void);
+NSString *bs_trace_finite_msl(void);
 NSString *bs_trace_msl(unsigned motion);
 NSString *bs_trace_ray_msl(unsigned motion);
 NSString *bs_trace_surface_msl(unsigned motion);
