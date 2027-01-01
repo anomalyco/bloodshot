@@ -1,0 +1,179 @@
+/// Static glTF morph targets. Merge replacements into each target before
+/// weighting it, directly in the primitive's original vertex order.
+namespace bloodshot
+
+@derive(Copy)
+priv struct GlbPose { mesh: u64, node: Option<u64> = .None }
+
+priv fn default_poses(doc: GlbRoot) -> Vec<GlbPose> {
+    let poses: Vec<GlbPose> = []
+    for mesh in 0..doc.meshes.len() { poses.push(GlbPose { mesh }) }
+    poses
+}
+
+@derive(Eq, Hash)
+priv struct GlbPoseKey { mesh: u64, weights: Vec<u32> }
+
+priv fn validate_weights(weights: Option<Vec<f32>>) fails { Error } {
+    if weights is .Some(values) {
+        if values.len() == 0 { fail err(ErrorKind.Io,"glTF: empty morph weights") }
+    }
+}
+
+priv fn morph_weights(weights: Option<Vec<f32>>, empty: [f32]) -> [f32] from { weights, empty } {
+    if weights is .Some(values) { values.view_of() } else { empty }
+}
+
+// Intern ordered target lists and weight vectors independently. The geometry
+// cache stores two IDs per stream, never a copy of every target for every pose.
+@derive(Copy, Eq, Hash)
+priv struct GlbMorphKey { targets: u64, vector: u64 }
+
+priv fn intern_morph<T: std.Eq + std.Hash + std.Clone>(mut table: Map<Vec<T>,u64>, values: Vec<T>) -> u64 {
+    if table.get_cloned(values) is .Some(id) { return id }
+    let id = table.len()
+    table.insert(values.clone(),id)
+    id
+}
+
+// Canonicalize signed zero and the implicit all-zero vector. Validate
+// explicit lengths before lookup so an invalid all-zero override cannot hide.
+priv fn weight_bits(weights: [f32]) -> Vec<u32> {
+    let n = weights.len
+    while n > 0 && weights[n-1] == 0.0 { n -= 1 }
+    let bits: Vec<u32> = []
+    for w in weights[0..n] { bits.push(if w == 0.0 { 0u32 } else { w.to_bits() }) }
+    bits
+}
+
+// Keep one slot per source mesh (including unplaced meshes for validation).
+// The first placement selects its pose; only distinct poses need more slots.
+// Hash each explicit vector once and reuse a slot for inherited weights.
+priv fn scene_poses(doc: GlbRoot, placed: [GlbPlace]) -> (Vec<GlbPose>, Vec<u64>) fails { Error } {
+    let poses = default_poses(doc)
+    let slots: Vec<u64> = []
+    let used: Set<u64> = Set.new()
+    let inherited: Map<u64,u64> = Map.new()
+    let known: Map<GlbPoseKey,u64> = Map.new()
+    let empty: [f32; 0] = []
+    for draw in placed {
+        let mesh = draw.index
+        let explicit = morph_weights(doc.nodes[draw.node].weights,empty)
+        if explicit.len == 0 {
+            if inherited.get_cloned(mesh) is .Some(slot) {
+                slots.push(slot)
+                continue
+            }
+        } else if doc.meshes[mesh].primitives.len() == 0 ||
+            explicit.len != doc.meshes[mesh].primitives[0].targets.len() {
+            fail err(ErrorKind.Io,"glTF: inconsistent morph target or weight count")
+        }
+        let weights = if explicit.len == 0 { morph_weights(doc.meshes[mesh].weights,empty) } else { explicit }
+        let key = GlbPoseKey { mesh, weights: weight_bits(weights) }
+        let slot = if known.get_cloned(key) is .Some(id) { id } else {
+            let pose = GlbPose { mesh, node: if explicit.len == 0 { .None } else { .Some(draw.node) } }
+            let id = if used.insert(mesh) { mesh } else { poses.len() }
+            if id == poses.len() { poses.push(pose) } else { poses[id] = pose }
+            known.insert(key,id)
+            id
+        }
+        if explicit.len == 0 { inherited.insert(mesh,slot) }
+        slots.push(slot)
+    }
+    (poses,slots)
+}
+
+@derive(Copy, Eq, Hash, std.Json)
+priv struct GlbTarget {
+    POSITION: Option<u64>, NORMAL: Option<u64>, TANGENT: Option<u64>
+}
+@derive(Copy, std.Json)
+priv struct GlbSparseIndices { bufferView: u64, byteOffset: u64 = 0, componentType: u64 }
+@derive(Copy, std.Json)
+priv struct GlbSparseValues { bufferView: u64, byteOffset: u64 = 0 }
+@derive(Copy, std.Json)
+priv struct GlbSparse { count: u64, indices: GlbSparseIndices, values: GlbSparseValues }
+
+// Both streams are tightly packed. Check offsets by subtraction before
+// forming an absolute address, including for external buffers and BIN padding.
+priv fn sparse_stream(doc: GlbRoot, bufs: GltfBuffers, id: u64, offset: u64,
+                      count: u64, bytes: u64, channels: u64) -> GlbStream fails { Error } {
+    if id >= doc.bufferViews.len() { fail err(ErrorKind.Io,"glTF: sparse bufferView out of range") }
+    let v = doc.bufferViews[id]
+    if v.buffer >= bufs.lengths.len() || v.byteStride.is_some() || v.target.is_some() {
+        fail err(ErrorKind.Io,"glTF: invalid sparse bufferView")
+    }
+    let size = bufs.lengths[v.buffer]
+    let step = channels*bytes
+    if v.byteOffset > size || v.byteLength > size-v.byteOffset ||
+        offset > v.byteLength || count > (v.byteLength-offset)/step ||
+        offset%bytes != 0 || v.byteOffset%bytes != 0 {
+        fail err(ErrorKind.Io,"glTF: sparse stream out of bounds or misaligned")
+    }
+    GlbStream { buffer: v.buffer, start: v.byteOffset+offset, step, count, bytes, channels }
+}
+
+priv fn blend_delta(mut dest: Vec<V3>, i: u64, delta: V3, weight: f32) fails { Error } {
+    let value = dest[i].add(delta.mul(weight))
+    if !std.f32.is_finite(value.x) || !std.f32.is_finite(value.y) || !std.f32.is_finite(value.z) {
+        fail err(ErrorKind.Io,"glTF: non-finite morph result")
+    }
+    dest[i] = value
+}
+
+priv fn blend_target(doc: GlbRoot, bin: [u8], files: [GltfFile], bufs: GltfBuffers,
+                     id: u64, weight: f32, mut dest: Vec<V3>) fails { Error } {
+    if id >= doc.accessors.len() { fail err(ErrorKind.Io,"glTF: morph accessor out of range") }
+    let a = doc.accessors[id]
+    if a.count != dest.len() || a.componentType != 5126 || a.type != "VEC3" || a.normalized ||
+        (a.bufferView is .None && a.byteOffset.is_some()) {
+        fail err(ErrorKind.Io,"glTF: invalid morph accessor")
+    }
+    let base: Option<GlbStream> = if a.bufferView.is_some() {
+        .Some(base_stream(doc,a,"VEC3",bufs)?)
+    } else { .None }
+    // The cursor covers only gaps between sparse entries. No dense scratch
+    // storage or scan of implicit zeros, even for a zero-weight target.
+    let cursor = 0u64
+    if a.sparse is .Some(s) {
+        if s.count == 0 || s.count > a.count { fail err(ErrorKind.Io,"glTF: invalid sparse count") }
+        let ct = s.indices.componentType
+        if ct != 5121 && ct != 5123 && ct != 5125 { fail err(ErrorKind.Io,"glTF: invalid sparse index type") }
+        let bytes = if ct == 5121 { 1u64 } else if ct == 5123 { 2u64 } else { 4u64 }
+        let ix = sparse_stream(doc,bufs,s.indices.bufferView,s.indices.byteOffset,s.count,bytes,1)?
+        let values = sparse_stream(doc,bufs,s.values.bufferView,s.values.byteOffset,s.count,4,3)?
+        let indices = gltfuri_buffer_bytes(bufs,bin,files,ix.buffer)
+        let data = gltfuri_buffer_bytes(bufs,bin,files,values.buffer)
+        for j in 0..s.count {
+            let i = glb_uint(indices,ix.start+j*bytes,bytes)
+            if i < cursor || i >= a.count { fail err(ErrorKind.Io,"glTF: unordered or out-of-range sparse index") }
+            if base is .Some(b) {
+                let src = gltfuri_buffer_bytes(bufs,bin,files,b.buffer)
+                for k in cursor..i { blend_delta(mut dest,k,glb_vec(src,b,k)?,weight)? }
+            }
+            blend_delta(mut dest,i,glb_vec(data,values,j)?,weight)?
+            cursor = i+1
+        }
+    }
+    if base is .Some(b) {
+        let src = gltfuri_buffer_bytes(bufs,bin,files,b.buffer)
+        for k in cursor..a.count { blend_delta(mut dest,k,glb_vec(src,b,k)?,weight)? }
+    }
+}
+
+priv fn apply_morphs(doc: GlbRoot, bin: [u8], files: [GltfFile], bufs: GltfBuffers,
+                     prim: GlbPrimitive, weights: [f32], mut mesh: Mesh3D) fails { Error } {
+    for i in 0..prim.targets.len() {
+        let t = prim.targets[i]
+        let weight = if weights.len == 0 { 0.0f32 } else { weights[i] }
+        // The base importer ignores TANGENT; its deltas likewise have no effect.
+        if t.TANGENT is .None && t.POSITION is .None && t.NORMAL is .None {
+            fail err(ErrorKind.Io,"glTF: unsupported morph target")
+        }
+        if t.POSITION is .Some(id) { blend_target(doc,bin,files,bufs,id,weight,mut mesh.positions)? }
+        if t.NORMAL is .Some(id) {
+            if prim.attributes.NORMAL is .None { fail err(ErrorKind.Io,"glTF: morph NORMAL requires base NORMAL") }
+            blend_target(doc,bin,files,bufs,id,weight,mut mesh.normals)?
+        }
+    }
+}
