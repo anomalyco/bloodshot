@@ -169,6 +169,15 @@ const char *pt_ignite(Scene *s,World *w) {
         State mix_st={.gas=gas_b,.skin=skin_b};
         Instant mix_at={&mix_st,&mix_st,at.time,0.f,at.step};
         if ((err=fire_lights(f,mix_at,w))) goto fail;
+      } else if (m->lamp.y>0.f) {
+        // Keep shadow_up/shadow_len sampling interpolated gas outside the
+        // overlap too so fractional-tick (period + blend) * Hz never jumps.
+        if (!gas_b && !(gas_b=malloc(n*sizeof(V4)))) { err="cannot allocate Scene3D plume loop scratch"; goto fail; }
+        for (size_t i=0;i<n;i++) gas_b[i]=lerp4(at.previous->gas[i],at.now->gas[i],at.blend);
+        State mix_prev={.gas=gas_b,.skin=at.previous->skin};
+        State mix_now={.gas=gas_b,.skin=at.now->skin};
+        Instant mix_at={&mix_prev,&mix_now,at.time,at.blend,at.step};
+        if ((err=fire_lights(f,mix_at,w))) goto fail;
       } else if ((err=fire_lights(f,at,w))) goto fail;
     }
   }

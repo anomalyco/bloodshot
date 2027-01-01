@@ -587,6 +587,17 @@ bool bs_plume_expose(BsTrace *frame,BsPlumeSlot *sl,bool updateLeaves,id<MTLBuff
                     if (!blend_loop_coarse(cb,a->gas,b->gas,1.f+tick-end,g_loopGasB,ls[1].weight_b,g_loopGas,err,cap))
                         goto fail;
                     gas0=g_loopGas; gas1=g_loopGas;
+                } else if (!impact && loopPeriod>0.f) {
+                    // Keep smoke_t(gas1, ...) interpolated outside the overlap too so
+                    // fractional-tick (period + blend) * Hz boundaries never jump.
+                    MTLSize csz=bs_plume_cell_count(&box);
+                    if (!image(&g_loopGas,csz,MTLPixelFormatRGBA16Float)) {
+                        bs_err_set(err,cap,"Scene3D plume loop scratch allocation failed");
+                        goto fail;
+                    }
+                    if (!dispatch_blend_fire(cb,a->gas,b->gas,g_loopGas,1.f+tick-end,0u,err,cap))
+                        goto fail;
+                    gas0=g_loopGas; gas1=g_loopGas;
                 }
                 id<MTLComputeCommandEncoder> ce=bs_metal_compute(cb,"Scene3D fire illuminate",err,cap);
                 if (!ce) goto fail;
