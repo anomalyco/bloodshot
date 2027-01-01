@@ -175,16 +175,25 @@ static bool open_decoder(Movie *m, const char *path, CursorSource *source) {
   if (!m->input) return false;
   m->input->pb = m->io;
   m->input->flags |= AVFMT_FLAG_CUSTOM_IO;
-  if (source) m->input->max_probe_packets = CursorPackets;
+  if (source) {
+    m->input->interrupt_callback = (AVIOInterruptCB){cursor_interrupt, source};
+    m->input->max_streams = CursorStreams;
+    m->input->max_index_size = CursorSamples * sizeof(AVIndexEntry);
+  }
   AVDictionary *options = NULL;
   av_dict_set(&options, "protocol_whitelist", "file", 0);
   int result = avformat_open_input(&m->input, path, av_find_input_format("mov"),
                                    &options);
   av_dict_free(&options);
-  if (result < 0 || cursor_stopped(source) ||
-      avformat_find_stream_info(m->input, NULL) < 0 || m->io->error < 0 ||
-      cursor_stopped(source))
+  if (result < 0 || cursor_stopped(source) || m->io->error < 0)
     return false;
+  // A second stream-info probe can decode arbitrary packets and unrelated
+  // tracks. The worker uses the validated foreground parameters instead.
+  if (source) {
+    if (!cursor_tables_fit(m->input)) return false;
+  } else if (avformat_find_stream_info(m->input, NULL) < 0 || m->io->error < 0) {
+    return false;
+  }
   const AVCodec *codec = NULL;
   m->stream =
       av_find_best_stream(m->input, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
@@ -201,12 +210,20 @@ static bool open_decoder(Movie *m, const char *path, CursorSource *source) {
       (s->duration < 0 && s->duration != AV_NOPTS_VALUE) ||
       s->nb_frames < 0 || s->nb_frames > MAX_PICTURES)
     return false;
-  if (source && (m->stream != source->stream || m->w != source->w ||
-                 m->h != source->h || m->orientation != source->orientation ||
-                 p->codec_id != AV_CODEC_ID_H264 || s->nb_frames != (int64_t)source->count ||
-                 avformat_index_get_entries_count(s) != (int)source->count ||
-                 av_cmp_q(s->time_base, source->time_base)))
-    return false;
+  if (source) {
+    const AVCodecParameters *known = source->parameters;
+    if (m->stream != source->stream || m->w != source->w ||
+        m->h != source->h || m->orientation != source->orientation ||
+        p->codec_id != AV_CODEC_ID_H264 || s->nb_frames != (int64_t)source->count ||
+        avformat_index_get_entries_count(s) != (int)source->count ||
+        av_cmp_q(s->time_base, source->time_base) || p->codec_tag != known->codec_tag ||
+        p->extradata_size != known->extradata_size || !p->extradata ||
+        memcmp(p->extradata, known->extradata, known->extradata_size))
+      return false;
+    // The stream's color fallback and decoder must both see the probed
+    // values, including SPS-derived properties absent from the MOV header.
+    if (avcodec_parameters_copy(p, known) < 0) return false;
+  }
   m->packet = av_packet_alloc();
   m->frame = av_frame_alloc();
   m->decoder = avcodec_alloc_context3(codec);

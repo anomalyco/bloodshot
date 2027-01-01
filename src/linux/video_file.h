@@ -87,9 +87,12 @@ static int64_t movie_seek(void *opaque, int64_t offset, int whence) {
   return result < 0 ? AVERROR(errno) : result;
 }
 
-// Limit speculative work independently of the size of the presentation
-// index. The byte allowance includes MOV headers, probing and seek reads.
+// Bound the MOV sample tables before a second demuxer is allowed to open.
+// The byte allowance includes MOV headers and seek reads.
 enum {
+  CursorStreams = 16,
+  CursorSamples = 1 << 18,
+  CursorParameterBytes = 1 << 16,
   CursorBytes = 64 * 1024 * 1024,
   CursorPackets = 256,
   CursorPixels = 4096 * 2304,
@@ -100,6 +103,7 @@ typedef struct {
   unsigned w, h, orientation, threads;
   uint64_t count;
   AVRational time_base;
+  AVCodecParameters *parameters;
   MovieFile file;
   char path[BS_VIDEO_PATH_MAX];
   atomic_bool cancel;
@@ -108,6 +112,43 @@ typedef struct {
 
 static bool cursor_stopped(const CursorSource *source) {
   return source && atomic_load_explicit(&source->cancel, memory_order_relaxed);
+}
+
+static int cursor_interrupt(void *opaque) {
+  return cursor_stopped(opaque);
+}
+
+// nb_frames includes raw samples removed by edit lists; the seek index
+// can instead be larger after edits. Unknown counts are ineligible.
+static bool cursor_tables_fit(const AVFormatContext *input) {
+  if (!input->nb_streams || input->nb_streams > CursorStreams) return false;
+  int64_t left = CursorSamples;
+  for (unsigned i = 0; i < input->nb_streams; ++i) {
+    const AVStream *stream = input->streams[i];
+    int entries = avformat_index_get_entries_count(stream);
+    if (stream->nb_frames <= 0 || entries <= 0) return false;
+    left -= stream->nb_frames > entries ? stream->nb_frames : entries;
+    if (left < 0) return false;
+  }
+  return true;
+}
+
+// Only avc1 with out-of-band decoder configuration. Bound the foreground
+// copy as well as the worker: side data can contain large opaque blobs.
+static AVCodecParameters *cursor_parameters(const AVCodecParameters *p) {
+  if (p->codec_id != AV_CODEC_ID_H264 || p->codec_tag != MKTAG('a','v','c','1') ||
+      p->extradata_size < 7 ||
+      p->extradata_size > CursorParameterBytes || !p->extradata || p->extradata[0] != 1 ||
+      p->nb_coded_side_data < 0 || p->nb_coded_side_data > 32)
+    return NULL;
+  size_t left = CursorParameterBytes - p->extradata_size;
+  for (int i = 0; i < p->nb_coded_side_data; ++i) {
+    if (p->coded_side_data[i].size > left) return NULL;
+    left -= p->coded_side_data[i].size;
+  }
+  AVCodecParameters *copy = avcodec_parameters_alloc();
+  if (copy && avcodec_parameters_copy(copy, p) < 0) avcodec_parameters_free(&copy);
+  return copy;
 }
 
 static int cursor_read(void *opaque, uint8_t *dst, int size) {
