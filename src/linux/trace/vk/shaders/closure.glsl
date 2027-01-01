@@ -524,7 +524,7 @@ vec3 scatter(Closure l, Net n, uint key, float z, mat3 axes) {
 // When hasPrio is true, each slot packs (prio << 24u) | obj (w->count <= 2^24 in dispatch.c).
 struct MediumStack { uint id[8]; uint n; };
 MediumStack emptyMedia() { return MediumStack(uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u), 0u); }
-uint objPrio(uint id) { return (hasPrio && cam.extBase != 0u) ? (cam.tree[cam.extBase + 3u * id + 2u] & 0xffu) : 0u; }
+uint objPrio(uint id) { return (hasPrio && cam.extBase != 0u) ? (cam.tree[drawExt(id) + 2u] & 0xffu) : 0u; }
 bool isDielectric(Object m, uint prio) {
     return m.medium.w > 1.0 || (hasPrio && prio > 0u && m.finish.w == 0.0 && m.medium.w == 1.0 && m.media.w == 0.0);
 }

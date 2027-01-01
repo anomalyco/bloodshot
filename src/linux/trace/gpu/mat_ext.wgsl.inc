@@ -37,6 +37,11 @@ var<private> meWarp:f32;
 
 fn meRecOf(id:u32)->u32 {if(cam.extBase==0u) {return 0u;} return indexAt(indexAt(cam.extBase-select(1u,13u,hasFogAirExt))+id);}
 fn meU(rec:u32,off:u32)->u32 {return indexAt(rec+off);}
+fn meToon(id:u32)->vec4u {
+    let rec=meRecOf(id);
+    if(rec==0u) {return vec4u(0u);}
+    return vec4u(meU(rec,60u),meU(rec,61u),meU(rec,62u),meU(rec,63u));
+}
 fn meF(rec:u32,off:u32)->f32 {return bitcast<f32>(indexAt(rec+off));}
 fn meV4(rec:u32,off:u32)->vec4f {return vec4f(meF(rec,off),meF(rec,off+1u),meF(rec,off+2u),meF(rec,off+3u));}
 fn meSlot(rec:u32,k:u32)->u32 {return indexAt(rec+1u+k);}

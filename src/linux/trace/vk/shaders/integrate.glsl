@@ -277,7 +277,8 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0,uint sampleCoun
                 }
                 if (guideChain && peak(sigmaA)>0.) guideTint*=exp(-sigmaA*hit.t);
             }
-            if (m.finish.w>0. || (!terminal && m.medium.w<=1. && m.pbr.y==0. && peak(m.emit.xyz)>0.)) {
+            bool toon=depth==0u && p.mask==1u && hasPrint && m.finish.w==0. && cam.extBase!=0u && cam.tree[drawExt(hit.id)+6u]!=0u;
+            if (m.finish.w>0. || (!toon && !terminal && m.medium.w<=1. && m.pbr.y==0. && peak(m.emit.xyz)>0.)) {
                 if (hasGlass && p.receiver && p.caustic && p.inside==none && autoClearShadow()) break;
                 float mis=1.;
                 if (pdf>0. && m.finish.w>0. && (!hasStellar || m.finish.w!=4.)) {
@@ -319,7 +320,7 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0,uint sampleCoun
                 p.ray=Ray(surfOffset(s,-s.geometric),r.d);
                 continue;
             }
-            if (m.pbr.y!=0. || (solid && m.finish.w==0. && m.media.w>0. && peak(m.emit.xyz)>0.)) {
+            if (!toon && (m.pbr.y!=0. || (solid && m.finish.w==0. && m.media.w>0. && peak(m.emit.xyz)>0.))) {
                 vec3 em=s.emission;
                 float ss=1.,ds=1.;
                 if (m.finish.w==-3.) {
@@ -364,6 +365,31 @@ Result integrate(Lens lens,float time,vec2 pos,uint pixel,Net n0,uint sampleCoun
                 }
                 if (hasGlass && depth>0u && guideChain) tint*=guideTint;
                 result.tintRough=isGlass ? vec4(1,1,1,-.5) : vec4(max(tint,vec3(.002)),s.rough);
+                if (toon) {
+                    uint slot=drawExt(hit.id);
+                    float softness=uintBitsToFloat(cam.tree[slot+5u]);
+                    float band=0.;
+                    for (uint j=0u;j<cam.lights;j++) {
+                        uint id=objects[j].light;
+                        if (objects[id].finish.w!=6. || peak(objects[id].emit.xyz)<=0.) continue;
+                        vec3 d=-objects[id].z.xyz;
+                        float nl=dot(s.axes[2],d);
+                        if (nl>0.) {
+                            bool strandHit=hasFiber && s.strand.y!=0.;
+                            Ray shadow=Ray(strandHit ? fiberOrigin(s,d) : surfOffset(s,s.geometric),d);
+                            float bias=strandHit ? fiberExit(s,hit.id,shadow,1.e5,2u) : 0.;
+                            float hitT;
+                            band=saturate(peak(visibilityFrom(shadow,bias,1.e5,0u,none,hitT).xyz));
+                            if (softness>0.) band*=smoothstep(0.,softness,nl);
+                        }
+                        break;
+                    }
+                    vec3 ink=mix(unpackUnorm4x8(cam.tree[slot+4u]).xyz,unpackUnorm4x8(cam.tree[slot+3u]).xyz,band);
+                    vec3 stamp=p.weight*printNegative(s.base*ink)/max(1.e-5,cam.quality.w);
+                    result.light+=stamp;
+                    if (hasGroups) lgAdd(0u,stamp);
+                    break;
+                }
                 if (depth==0u && hasPrint && m.finish.w==0. && m.lamp.x>0.) {
                     vec3 ink=m.cone.xyz;
                     if (hasMaps && m.maps.x!=0.) ink*=s.base/max(m.base.xyz,vec3(1.e-5));

@@ -71,6 +71,33 @@ let gpu_med = med.to_medium3d(vol_id, bounds)
 
 **Ripple a window.** [Scene3D.pane](../../../src/scene/scene3d.blood) takes a panel mesh and `Pane3D` with `center`, full edge vectors `u`, `v` and `thickness`. `Pane3D.slope_rms_deg` is RMS tilt per axis in **degrees**, 0–5, default 0. It spreads the reflection while the view through the pane stays sharp. Compare 0° and 1°. For smooth glass, try `Trace3D.split_glass: true`: the [front split](../../../src/mac/shaders/pathtrace_light.metal.inc) requires slope ≤0.002 radians (about 0.115°).
 
+### Two-colour directional shading
+
+```blood
+s.directional(panel, v3(-0.8, 0.0, -0.6), 0.0, v3(1.0, 1.0, 1.0))
+s.instance(mesh, pose, Material3D {
+    albedo: v3(1.0, 1.0, 1.0),
+    toon: .Some(Toon { lit: v3(0.95, 0.6, 0.3), shade: v3(0.2, 0.12, 0.25), softness: 0.08 })
+})
+```
+
+Use white albedo for the authored colours. Each tint (linear RGB, clamped and
+quantized to 8 bits per channel) multiplies resolved albedo including maps,
+vertex paint and hair bundle colour. The first nonzero directional light in
+draw order selects the lit side. Its brightness and colour do not tint the ink.
+The shadow ray aims at the centre of the disk even for a large sun; partial
+visibility blends by the strongest transmitted channel. With no sun the
+surface stays in shade. `softness` spans 0 to 1 in the normal/light dot
+product, starting at grazing incidence. Zero gives a hard edge.
+
+Holdouts retain their normal behaviour. On a camera hit toon takes precedence
+over `print_mix` and replaces the physical surface response using the same
+exposure compensation as print. Transmission through `Pane3D` preserves
+the ink and attenuates it by the pane absorption. Reflections (including
+pane reflections) and bounced rays still see the physical material.
+Backend restrictions on the underlying geometry and
+material still apply.
+
 ### Clear thin glass on wgpu
 
 For a single thin canopy mesh, try these settings on the `Scene3D.instance` material and the shot's trace:
@@ -201,11 +228,11 @@ On MetalRT, Linux/Windows CPU, `wgpu` and Vulkan, `alpha_map` uses linear R as a
 
 ## Shader-time weathering, crevice AO and triplanar maps
 
-Prefer `Material3D.weather` ([`Weathering`](../../../src/shading/materials/weathering.blood)) and `Material3D.triplanar_scale` before CPU-baking extra 2D grime or mottle maps. Both pack into the deduplicated `BsMatExt` side-table (**240 B / 60 words**, 16-byte aligned; zero bytes and bit-identical at defaults). The Linux/Windows CPU tracer supports all **23/23** `MaterialMasks3D` slots (`slots[23]`), lazy linear RGBA alpha mipmaps (`.a()` masks including `weave.warp`, allocating no extra memory for opaque maps), scalar and masked `transmission_roughness`, `matte_group`, `specular_aa`, `weave_warp`/`weft_*`, `dielectric_priority`, `triplanar_scale`, `wetness_mesh_uv`, and all 6 weathering flags. Together with `medium_id` (`Medium3D` / `Vol3D` including `skin_frost`, dual-lobe HG, and `light_sampling`), the `Weave` sheer/microcylinder words (`sheer`, `fiber_tt`, `fiber_tint`), and validated-zero reserved `cloth_pad`, Linux/Windows CPU covers all **60/60** `BsMatExt` words (reserved bits rejected on all hosts and CPU `--lint`), plus analytic `SphereCloud3D` (including `Droplet` motion/stretch/tint, per-sphere quaternion `rotations`, and the 9 PBR maps).
+Prefer `Material3D.weather` ([`Weathering`](../../../src/shading/materials/weathering.blood)) and `Material3D.triplanar_scale` before CPU-baking extra 2D grime or mottle maps. Both pack into the deduplicated `BsMatExt` side-table (**256 B / 64 words**, 16-byte aligned; zero bytes and bit-identical at defaults). The Linux/Windows CPU tracer supports all **23/23** `MaterialMasks3D` slots (`slots[23]`), lazy linear RGBA alpha mipmaps (`.a()` masks including `weave.warp`, allocating no extra memory for opaque maps), scalar and masked `transmission_roughness`, `matte_group`, `specular_aa`, `weave_warp`/`weft_*`, `dielectric_priority`, `triplanar_scale`, `wetness_mesh_uv`, and all 6 weathering flags. Together with `toon`, `medium_id` (`Medium3D` / `Vol3D` including `skin_frost`, dual-lobe HG, and `light_sampling`), the `Weave` sheer/microcylinder words (`sheer`, `fiber_tt`, `fiber_tint`), and validated-zero reserved `cloth_pad`, Linux/Windows CPU covers all **64/64** `BsMatExt` words (reserved bits rejected on all hosts and CPU `--lint`), plus analytic `SphereCloud3D` (including `Droplet` motion/stretch/tint, per-sphere quaternion `rotations`, and the 9 PBR maps).
 
-`wgpu` supports all **23/23** `MaterialMasks3D` slots, all six weathering flags, `triplanar_scale`, `specular_aa`, `dielectric_priority`, `matte_group`, `wetness_mesh_uv`, `weave` including sheer porosity and microcylinder cloth, active mesh `Medium3D` / `Vol3D`, `Material3D.holdout` and analytic `SphereCloud3D` surface hooks. A visible object carrying `medium_id` triggers [CPU fallback under `auto`](../../../docs/setup.md#wgpu-media-and-fallback) if it is a sphere cloud or a mesh without an attached medium table. The CPU tracer ignores sphere `medium_id`.
+`wgpu` supports `toon`, all **23/23** `MaterialMasks3D` slots, all six weathering flags, `triplanar_scale`, `specular_aa`, `dielectric_priority`, `matte_group`, `wetness_mesh_uv`, `weave` including sheer porosity and microcylinder cloth, active mesh `Medium3D` / `Vol3D`, `Material3D.holdout` and analytic `SphereCloud3D` surface hooks. A visible object carrying `medium_id` triggers [CPU fallback under `auto`](../../../docs/setup.md#wgpu-media-and-fallback) if it is a sphere cloud or a mesh without an attached medium table. The CPU tracer ignores sphere `medium_id`.
 
-Vulkan supports world-space `triplanar_scale`, `specular_aa`, `dielectric_priority` and `matte_group` (plus OpenPBR LTC fuzz, `Material3D.fiber`, subsurface scattering via Burley diffusion and `subsurface_random_walk`, parallax occlusion mapping via `height_map`/`height_scale`, straight print ink, `Material3D.holdout` including printed holdouts, painted `alpha_map` cutouts, 3-band Cauchy `dispersion`, homogeneous glass volume scattering, participating `Air3D`, static `Mist3D`, `Pane3D`, `Scene3D.optical_shell`, `Scene3D.star`, and procedural surface detail including `Grain3D` grain/agate/knit/weave, `wear`, scalar `weathering`, `wetness` and `wetness_map`), and rejects all other active `MatExt` fields (including `wetness_mesh_uv`, `Material3D.weather`, masks and `weave`), `Medium3D` and `SphereCloud3D`.
+Vulkan supports `toon`, world-space `triplanar_scale`, `specular_aa`, `dielectric_priority` and `matte_group` (plus OpenPBR LTC fuzz, `Material3D.fiber`, subsurface scattering via Burley diffusion and `subsurface_random_walk`, parallax occlusion mapping via `height_map`/`height_scale`, straight print ink, `Material3D.holdout` including printed holdouts, painted `alpha_map` cutouts, 3-band Cauchy `dispersion`, homogeneous glass volume scattering, participating `Air3D`, static `Mist3D`, `Pane3D`, `Scene3D.optical_shell`, `Scene3D.star`, and procedural surface detail including `Grain3D` grain/agate/knit/weave, `wear`, scalar `weathering`, `wetness` and `wetness_map`), and rejects all other active `MatExt` fields (including `wetness_mesh_uv`, `Material3D.weather`, masks and `weave`), `Medium3D` and `SphereCloud3D`.
 
 - **World-space triplanar PBR maps:** set `triplanar_scale > 0.0` (tiles per world-space scene unit, e.g. `0.5` for a 2 m tile) to sample `albedo_map`, `roughness_map`, `metallic_roughness_map`, `metallic_map`, `emissive_map`, `ao_map`, `normal_map`, `coat_roughness_map`, `coat_normal_map` and `wetness_map` without UV stretching on boxes, extrusions and bevels, with blended normal reorientation. POM is skipped when active; `alpha_map` stays in mesh UVs. Set `wetness_mesh_uv: true` to keep `wetness_map` in unscaled (`1.0`) mesh UVs even when `triplanar_scale > 0.0` or `uv_scale != 1.0` (e.g. a clamped `[0, 1]` puddle or condensation mask over tiled stone or glass).
 - **Ray-traced crevice AO:** set `weather.ao_strength` (`0..1`, default `0.0` — distinct from `Material3D.ao_strength`, which scales the baked 2D `ao_map`), `ao_radius` (world units, e.g. `0.15`) and `ao_color` (linear RGB multiplier, default `(0.06, 0.045, 0.035)`). Fires 2 short cosine-hemisphere rays on primary hits and 1 on the first bounce, darkening crevices, lifting roughness toward `0.92` and dulling metalness. AO rays use transparency-aware shadow visibility, so `transparent_shadows: true` glass, clear thin-wall/non-dispersive glass, `Pane3D`, `optical_shell`, open-air `Vol3D` and `alpha_map` cutouts or faint mist attenuate instead of fully darkening surfaces right behind them.

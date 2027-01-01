@@ -92,7 +92,9 @@
         // can see a sampled screen via MIS, but cannot buy another glass
         // reflection or an unregistered emissive surface past the budget.
         if (terminal && screen && !(studio_mis && last_pdf>0 && o.ny.w>0)) break;
-        if (o.finish.w>0 || screen || (!terminal && o.medium.w<=1 && !o.pbr.y && any(o.emit.rgb>0))) {
+        device const MatExt *hitExt=(has_mat_ext && o.finish.w==0) ? mat_ext_lookup(bank,o.label.x) : nullptr;
+        bool toon=primary && !surfDepth && mask==1u && has_mat_ext && hitExt && hitExt->toon;
+        if (o.finish.w>0 || screen || (!toon && !terminal && o.medium.w<=1 && !o.pbr.y && any(o.emit.rgb>0))) {
             if (!studio_mis && !screen && receiver && caustic && ((has_photons && o.finish.w==5 && o.lamp.z>0 && cam.reuse.z>0) ||
                 (has_glass && has_filter && spatial_filter(cam) && winsorize(cam) && !has_dispersion && !has_photons &&
                     uint(cam.quality.y)>=4u))) break;
@@ -178,14 +180,13 @@
         }
 #endif
         bool subject=!surfDepth || (eyeChain && o.finish.w!=-6);
-        if (o.pbr.y>0 || (has_thermal && o.closeX.w==4) || (has_glass && o.finish.w==0 && o.medium.w>1 && o.media.w>0 && any(o.emit.rgb>0))) {
+        if (!toon && (o.pbr.y>0 || (has_thermal && o.closeX.w==4) || (has_glass && o.finish.w==0 && o.medium.w>1 && o.media.w>0 && any(o.emit.rgb>0)))) {
             // A visible emissive texel is deterministic, even when the
             // illumination of the supporting surface is very noisy.
             if (subject && studio_mis && protect) glint+=weight*surf.emission;
             else add_light(result,weight*surf.emission,diffuse_part);
             lg_add(lg,object_light_group(o),weight*surf.emission);
         }
-        device const MatExt *hitExt=(has_mat_ext && o.finish.w==0) ? mat_ext_lookup(bank,o.label.x) : nullptr;
         uint hitEb=(has_mat_ext && hitExt) ? hitExt->present_bits : 0u;
         uchar hitPrio=(has_mat_ext && hitExt) ? uchar(hitExt->dielectric_priority&0xffu) : uchar(0);
         bool solid=has_glass && obj_is_dielectric(o,hitPrio);
@@ -346,6 +347,32 @@
         if (!smoothCover) guideChain=false;
         if (!surfDepth && has_fiber && surf.strand.y!=0 && spatial_filter(cam) && !temporal_filter(cam) && (!has_thermal || volTr>=0.5f))
             guide.normal=fiber_guide_normal(cam,time,r.direction,surf.frame.b);
+        if (toon) {
+            float band=0.f;
+            for (uint j=0;j<uint(cam.limits.y);++j) {
+                device const Object &sun=objects[j];
+                if (sun.finish.w!=6 || peak(sun.emit.rgb)<=0) continue;
+                float3 d=-sun.z.xyz;
+                float nl=dot(surf.frame.n,d);
+                if (nl>0.f) {
+                    float3 org=ray_origin_err(pos,surf.geometric,surf.err);
+                    float start=0.f;
+                    if (has_fiber && surf.strand.y!=0) {
+                        Lobes fiber=finish(surf,o,v,bank);
+                        org=light_origin(fiber,pos,d);
+                        start=fiber_exit(scene,objects,fiber,org,d,1e5f,time,2u);
+                    }
+                    band=saturate(peak(visibility(scene,objects,bank,org,d,1e5f,time,start,0u,clear_shadows(cam))));
+                    if (hitExt->toon_softness>0) band*=smoothstep(0.f,hitExt->toon_softness,nl);
+                }
+                break;
+            }
+            float3 tint=mix(unpack_unorm4x8_to_float(hitExt->toon_shade).rgb,
+                            unpack_unorm4x8_to_float(hitExt->toon_lit).rgb,band);
+            float3 stamp=weight*print_radiance(surf.base*tint)/max(cam.quality.w,.00001f);
+            result.glossy+=stamp; lg_add(lg,0u,stamp);
+            break;
+        }
         if (!surfDepth && o.finish.w==0 && o.lamp.x>0) {
             float3 plate=o.cone.xyz;
             if (o.maps.x>0) plate*=surf.base/max(o.base.rgb,.00001f);

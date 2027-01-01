@@ -22,6 +22,28 @@
 // additional silhouettes of the underlying image. Their radiance belongs
 // in the estimator, not the transmitted-surface coverage mask.
 static const uint32_t PaneImage=UINT32_MAX-2;
+
+// Sample the disk centre once, independently of the stochastic light picker.
+static V toon_ink(const World *w,const Object *o,const Surface *s,float time) {
+  const BsMatExt *e=o->ext;
+  float band=0.f;
+  for (unsigned j=0;j<w->light_count;j++) {
+    const Material *sun=&w->objects[w->lights[j]].m;
+    if (sun->finish.w!=BS_DRAW_DIRECTIONAL || peak(sun->emit.xyz)<=0) continue;
+    V d=-sun->z.xyz;
+    float nl=dot(s->frame.z,d);
+    if (nl>0) {
+      bool fiber=s->strand.y!=0.f;
+      V p=fiber ? pt_fiber_origin(s,d) : pt_offset(s,s->geometric);
+      float start=fiber ? pt_fiber_exit(w,s,&o->m,(Ray){p,d},time,1.e5f,Shadow) : 0.f;
+      V vis=pt_visibility_from(w,p,d,1.e5f,time,start,0u);
+      band=sat(peak(vis))*(e->toon_softness>0 ? smooth(0.f,e->toon_softness,nl) : 1.f);
+    }
+    break;
+  }
+  return s->base*mix(pt_unpack_unorm4x8(e->toon_shade).xyz,pt_unpack_unorm4x8(e->toon_lit).xyz,band);
+}
+
 // Two CPU variants from one estimator. A one-event exposure in clear
 // air without transmissive volumes needn't carry a medium or indirect
 // state through the primary loop. Dispatch only after DI/grid setup.
@@ -180,7 +202,9 @@ static inline __attribute__((always_inline)) V path(
         continue;
       }
     }
-    if (m->finish.w>0 || (!terminal && m->medium.w<=1 && !m->pbr.y && peak(m->emit.xyz)>0)) {
+    // Pane reflections change the ray mask without consuming a surface bounce.
+    bool toon=first_surf && mask==Primary && m->finish.w==0 && o->ext && o->ext->toon;
+    if (m->finish.w>0 || (!toon && !terminal && m->medium.w<=1 && !m->pbr.y && peak(m->emit.xyz)>0)) {
       // The explicit forward estimator owns E→opaque→transmission(s)→spot.
       if (receiver && caustic && !inside && ((m->finish.w==BS_DRAW_SPOT && m->lamp.z && c[BS_CAM_PHOTONS]) ||
           pt_clear_shadow(w))) break;
@@ -240,7 +264,7 @@ static inline __attribute__((always_inline)) V path(
         s.coat_frame.y=dot(cb,s.coat_frame.y)<0 ? -cb : cb;
       } else s.coat_frame=s.frame;
     }
-    if (m->pbr.y || o->canopy || (solid && m->finish.w==0 && m->media.w>0 && peak(m->emit.xyz)>0)) {
+    if (!toon && (m->pbr.y || o->canopy || (solid && m->finish.w==0 && m->media.w>0 && peak(m->emit.xyz)>0))) {
       V em=s.emission;
       float ss=1.f,ds=1.f;
       if (m->finish.w==-3) {
@@ -301,6 +325,12 @@ static inline __attribute__((always_inline)) V path(
         g->tint=vmax(ga,rgb(.002f));
       }
       g->rough=glass ? -.5f : s.rough;
+      if (toon) {
+        V stamp=weight*negative(toon_ink(w,o,&s,time))/hi(1.e-5f,c[BS_CAM_EXPOSURE]);
+        sum+=stamp;
+        pt_lg_add(lg,0u,stamp);
+        break;
+      }
       if (first_surf && m->finish.w==0 && m->lamp.x>0) {
         V ink=m->cone.xyz;
         if (m->maps.x) ink*=s.base/vmax(m->base.xyz,rgb(1.e-5f));

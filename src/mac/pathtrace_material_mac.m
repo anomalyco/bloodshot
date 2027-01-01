@@ -462,6 +462,8 @@ bool bs_trace_mat_ext_parse(const uint32_t *exts, uint64_t nexts,
             return bs_trace_err(err, cap, "invalid Scene3D Weave warp mask");
         if (!bs_in(e->weft_anisotropy, 0, 1) || !bs_in(e->specular_aa, 0, 1))
             return bs_trace_err(err, cap, "Scene3D MatExt weft_anisotropy or specular_aa out of [0, 1]");
+        if (!bs_mat_ext_toon_valid(e))
+            return bs_trace_err(err, cap, "invalid Scene3D Toon tint, softness or enable flag");
         if (!bs_mat_ext_cloth_valid(e))
             return bs_trace_err(err, cap, "Scene3D MatExt reserved cloth bits set");
         woven |= e->weave_warp != 0u;

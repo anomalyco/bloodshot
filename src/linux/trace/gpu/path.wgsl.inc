@@ -286,7 +286,10 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
             if(sk.w>0.) {if(firstSurf) {if(sample.id!=paneImage) {sample.id=none;} sheerSkip++;sheerZ+=hit.t;}
                 width+=spread*hit.t;if(pdf>0.) {lastDist+=hit.t;} r.o=sk.xyz;thinCross++;maxDepth++;continue;}
         }
-        if(m.finish.w>0. || (!terminal && m.medium.w<=1. && m.pbr.y==0. && peak(m.emit.xyz)>0.)) {
+        // A gap leaves the next visible surface eligible for camera ink.
+        var toon=vec4u(0u);
+        if(firstSurf && mask==1u && hasMatExt && m.finish.w==0.) {toon=meToon(hit.id);}
+        if(m.finish.w>0. || (toon.w==0u && !terminal && m.medium.w<=1. && m.pbr.y==0. && peak(m.emit.xyz)>0.)) {
             // The forward pass owns E→opaque→glass→tagged spot.
             if(receiver && caustic && inside==none &&
                ((m.finish.w==5. && m.lamp.z>0. && cam.reuse.z>0.) ||
@@ -342,7 +345,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 s.coatAxes=tangent(cvn,s.coatAxes[0],s.coatAxes[1]);
             } else {s.coatAxes=s.axes;}
         }
-        if(m.pbr.y!=0. || (hasFire && m.closeX.w==4. && m.finish.w==0.) || (solid && m.finish.w==0. && m.media.w>0. && peak(m.emit.xyz)>0.)) {
+        if(toon.w==0u && (m.pbr.y!=0. || (hasFire && m.closeX.w==4. && m.finish.w==0.) || (solid && m.finish.w==0. && m.media.w>0. && peak(m.emit.xyz)>0.))) {
             var em=s.emission;
             var ss=1.;
             var ds=1.;
@@ -397,6 +400,31 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 if(hasGlass && !firstSurf && guideChain) {ga*=guideTint;}
             }
             sample.tintRough=select(vec4f(max(ga,vec3f(.002)),s.rough),vec4f(1,1,1,-.5),glass);
+            if(toon.w!=0u) {
+                var band=0.;
+                for(var j=0u;j<cam.lights;j++) {
+                    let sun=objects[objects[j].light];
+                    if(sun.finish.w!=6. || peak(sun.emit.xyz)<=0.) {continue;}
+                    let d=-sun.z.xyz;
+                    let nl=dot(s.axes[2],d);
+                    if(nl>0.) {
+                        var org=surfOffset(s,s.geometric);
+                        var start=0.;
+                        if(hasFiber && s.strand.y!=0.) {
+                            org=fiberOrigin(s,d);
+                            start=fiberExit(s,hit.id,Ray(org,d),time,1.e5,2u);
+                        }
+                        band=saturate(peak(visibilityFrom(Ray(org,d),1.e5,time,start,0u)));
+                        let softness=bitcast<f32>(toon.z);
+                        if(softness>0.) {band*=smoothstep(0.,softness,nl);}
+                    }
+                    break;
+                }
+                let tint=mix(unpack4x8unorm(toon.y).xyz,unpack4x8unorm(toon.x).xyz,band);
+                let stamp=weight*negative(s.base*tint)/max(1.e-5,cam.quality.w);
+                sample.light+=stamp;lgAdd(0u,stamp);
+                break;
+            }
             if(firstSurf && hasDetail && m.finish.w==0. && m.lamp.x>0.) {
                 var ink=m.cone.xyz;
                 if(m.maps.x!=0.) {ink*=s.base/max(m.base.xyz,vec3f(1.e-5));}

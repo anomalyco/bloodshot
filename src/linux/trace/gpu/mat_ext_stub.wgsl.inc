@@ -3,6 +3,7 @@ const hasMatExt=false;
 struct MeFin { sw:f32, st:vec3f, baseIor:f32, aniso:f32, coatW:f32, coatIor:f32, fiberCloth:bool, }
 struct MeGloss { gloss:vec3f, diffScale:vec3f, pdf:f32, }
 fn meSurfReset(id:u32,m:Object) {}
+fn meToon(id:u32)->vec4u {return vec4u(0u);}
 fn meHasWeather()->bool {return false;}
 fn meHasBit(bit:u32)->bool {return false;}
 fn meHasUv()->bool {return false;}

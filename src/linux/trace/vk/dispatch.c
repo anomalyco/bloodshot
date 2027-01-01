@@ -11,7 +11,7 @@
 #endif
 
 static bool mat_ext_unsupported(const BsMatExt *ext,bool visible) {
-  // World-space triplanar_scale, specular_aa, dielectric_priority, and matte_group run on Vulkan.
+  // Triplanar scale, specular AA, priority, matte group and toon run on Vulkan.
   return ext && (ext->present_bits ||
                  (ext->weather_flags&~(uint32_t)BS_WEATHER_TRIPLANAR) ||
                  (visible && ext->medium_id) ||
@@ -21,11 +21,12 @@ static bool mat_ext_unsupported(const BsMatExt *ext,bool visible) {
 static bool world_has_mat_ext(const World *w,unsigned bits) {
   bool want_map=(bits&MapsOn) && (bits&(TriOn|SpecAaOn));
   bool want_prio=(bits&PrioOn)!=0u,want_matte=(bits&MatteOn)!=0u;
-  if (!want_map && !want_prio && !want_matte) return false;
+  if (!want_map && !want_prio && !want_matte && !(bits&PrintOn)) return false;
   for (unsigned j=0;j<w->count;j++) {
     const Object *o=w->objects+j;
     const BsMatExt *ext=o->m.finish.w==0.f ? o->ext : NULL;
     if (!ext) continue;
+    if (ext->toon) return true;
     if (want_prio && ext->dielectric_priority>0u) return true;
     if (want_matte && ext->matte_group>0u) return true;
     if (want_map && (((ext->weather_flags&BS_WEATHER_TRIPLANAR) && ext->triplanar_scale>0.f) ||
@@ -33,7 +34,7 @@ static bool world_has_mat_ext(const World *w,unsigned bits) {
   }
   return false;
 }
-enum { FogAirExtWords=12 };
+enum { FogAirExtWords=12, DrawExtBytes=7*4 };
 static bool has_fog_air_ext(const World *w) {
   return w->fog3.x>0.f || w->fog3.y>0.f || w->fog3.z>0.f ||
          w->air0.y>0.f || w->air0.z>0.f || w->air1.x>0.f || w->air1.y>0.f;
@@ -122,6 +123,7 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
     if (m->maps.x || m->maps.y || m->maps.z || m->pbr.x || m->pbr.y || m->pbr.z ||
         m->scatter.w || (!m->finish.w && (m->aux_maps.x || m->aux_maps.y)) || m->y.w) key|=MapsOn;
     if (!m->finish.w && o->ext) {
+      if (o->ext->toon) key|=PrintOn;
       if ((o->ext->weather_flags&BS_WEATHER_TRIPLANAR) && o->ext->triplanar_scale>0.f) key|=TriOn;
       if (o->ext->specular_aa>0.f) key|=SpecAaOn;
       if (o->ext->dielectric_priority>0u) { key|=PrioOn; if (prio_diel) key|=GlassOn; }
@@ -165,7 +167,7 @@ static const char *capacity(const Vulkan *v,const Exposure *e,unsigned bits) {
   bool has_fa=(bits&FogAirExtOn)!=0u;
   size_t fa_bytes=has_fa ? (size_t)FogAirExtWords*4u : 0u;
   bool has_ext=world_has_mat_ext(w,bits) || has_fa;
-  size_t ext_bytes=has_ext ? (((size_t)w->count*12u+15u)&~(size_t)15u) : 0;
+  size_t ext_bytes=has_ext ? (((size_t)w->count*DrawExtBytes+15u)&~(size_t)15u) : 0;
   if (limit<sizeof(Batch) || tail>limit-sizeof(Batch) ||
       fa_bytes>limit-sizeof(Batch)-tail ||
       ext_bytes>limit-sizeof(Batch)-tail-fa_bytes ||
@@ -203,13 +205,12 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
   // DrawPacket staging 16-byte aligned (bs_light_tree_buffer_size is 64B-aligned).
   // When active, store the 12 extended Fog/Air3D floats (fog3, fog4.xy, air0,
   // air1.xy) immediately before ext_base, then per-draw (triplanar_scale,
-  // specular_aa, prio|(matte_group<<8)) triples so ext_base != 0 always implies
-  // w->count valid triples with no extra binding or Batch layout change.
+  // specular_aa, prio|(matte_group<<8), four toon words). See drawExt in frame.glsl.
   size_t tail=lt ? lt : 16;
   bool has_fa=(bits&FogAirExtOn)!=0u;
   size_t fa_bytes=has_fa ? (size_t)FogAirExtWords*4u : 0u;
   bool has_ext=world_has_mat_ext(w,bits) || has_fa;
-  size_t ext_bytes=has_ext ? (((size_t)w->count*12u+15u)&~(size_t)15u) : 0;
+  size_t ext_bytes=has_ext ? (((size_t)w->count*DrawExtBytes+15u)&~(size_t)15u) : 0;
   size_t cam_bytes=sizeof(Batch)+tail+fa_bytes+ext_bytes;
   Batch b={.width=e->width,.height=e->height,.mode=e->control|(e->guide ? 0x80000000u : 0u),.count=max_samples(w),
     .stellar=w->stellar ? 1u : 0u,.orbit=w->orbit ? (uint32_t)(w->orbit-w->objects) : UINT32_MAX,
@@ -241,12 +242,14 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
       float tri=(ext && (ext->weather_flags&BS_WEATHER_TRIPLANAR)) ? ext->triplanar_scale : 0.f;
       float aa=ext ? ext->specular_aa : 0.f;
       uint32_t prio=ext ? ((ext->dielectric_priority&0xffu)|((ext->matte_group&3u)<<8u)) : 0u;
-      char *slot=dst+(size_t)j*12u;
+      char *slot=dst+(size_t)j*DrawExtBytes;
       memcpy(slot,&tri,4);
       memcpy(slot+4,&aa,4);
       memcpy(slot+8,&prio,4);
+      if (ext) memcpy(slot+12,(const char *)ext+offsetof(BsMatExt,toon_lit),16);
+      else memset(slot+12,0,16);
     }
-    size_t used=(size_t)w->count*12u;
+    size_t used=(size_t)w->count*DrawExtBytes;
     if (ext_bytes>used) memset(dst+used,0,ext_bytes-used);
   }
   DrawPacket *objects=(DrawPacket *)((char *)v->frame.host+cam_bytes);

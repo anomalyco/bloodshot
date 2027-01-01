@@ -62,6 +62,8 @@ layout(std430,binding=0) readonly buffer Camera {
     vec4 fog0,fog1;
     uint tree[];
 } cam;
+
+uint drawExt(uint id) { return cam.extBase + 7u * id; }
 layout(std430,binding=1) readonly buffer Instances { Object objects[]; };
 layout(std430,binding=2) readonly buffer Indices { uint indices[]; };
 layout(std430,binding=3) readonly buffer Vertices { Vertex vertices[]; };

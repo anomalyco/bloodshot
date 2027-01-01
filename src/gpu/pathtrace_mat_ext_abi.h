@@ -80,7 +80,7 @@ enum {
 
 enum {
     BS_MAT_EXT_PRESENT_MASK = ((1u << BS_MAT_EXT_SLOTS) - 1u),
-    BS_MAT_EXT_WORDS        = 60u, // 240 bytes (15 x 16B): masks + medium/matte + triplanar/weathering + weave + cloth
+    BS_MAT_EXT_WORDS        = 64u, // 256 bytes (16 x 16B), last row is camera toon ink
     BS_MAT_EXT_HEADER_WORDS = 4u,  // drawCount, extCount, extOffsetWords, reserved
     BS_MAT_EXT_MAX_COUNT    = 65536u,
     BS_MATTE_GROUP_MAX      = 3u,  // 0 = none, 1 = R, 2 = G, 3 = B
@@ -138,6 +138,9 @@ typedef struct {
     uint32_t fiber_tt;        // unorm8x4: tt_weight, tt_roughness, r_weight, reserved=0 (0 = off)
     uint32_t fiber_tint;      // unorm8x4: rgb = linear TT dye tint, a = reserved=0
     uint32_t cloth_pad;       // reserved (must be 0)
+    uint32_t toon_lit, toon_shade; // linear RGB unorm8, high byte reserved
+    float toon_softness;
+    uint32_t toon;
 } BsMatExt;
 
 // Heterogeneous 3D solid medium record (mirrors `Medium3D` in `src/gpu/tex3d.blood`
@@ -179,8 +182,14 @@ static inline bool bs_mat_ext_cloth_valid(const BsMatExt *e) {
 
 _Static_assert(BS_MASK_VALID_MASK == 0x007fffffu, "BS_MASK_VALID_MASK must cover bits 0..22");
 _Static_assert(BS_MAT_EXT_SLOTS == 23, "BS_MAT_EXT_SLOTS must be 23");
-_Static_assert(BS_MAT_EXT_WORDS == 60u, "BS_MAT_EXT_WORDS must be 60");
-_Static_assert(sizeof(BsMatExt) == BS_MAT_EXT_WORDS * sizeof(uint32_t), "BsMatExt must be 240 bytes");
+static inline bool bs_mat_ext_toon_valid(const BsMatExt *e) {
+    return ((e->toon_lit | e->toon_shade) >> 24) == 0u && e->toon <= 1u &&
+           e->toon_softness >= 0.f && e->toon_softness <= 1.f;
+}
+
+_Static_assert(offsetof(BsMatExt, toon_lit) == 240u && offsetof(BsMatExt, toon) == 252u, "Toon offsets");
+_Static_assert(BS_MAT_EXT_WORDS == 64u, "BS_MAT_EXT_WORDS must be 64");
+_Static_assert(sizeof(BsMatExt) == BS_MAT_EXT_WORDS * sizeof(uint32_t), "BsMatExt must be 256 bytes");
 _Static_assert(sizeof(BsMatExt) % 16u == 0u, "BsMatExt must be 16-byte aligned");
 _Static_assert(offsetof(BsMatExt, slots) == 4u, "BsMatExt.slots offset");
 _Static_assert(offsetof(BsMatExt, medium_id) == 96u, "BsMatExt.medium_id offset");
