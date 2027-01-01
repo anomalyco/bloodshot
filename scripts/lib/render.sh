@@ -51,7 +51,7 @@ EOF
   build_if_needed src/cli/picture_host.blood
   cd "$ROOT"
   export BLOODSHOT_PROJECT_HOST="$EXAMPLE_BIN"
-  exec "$BLOOD" run tools/picture_check.blood -- "$@"
+  exec "$BLOOD" run tools.picture_check.main -- "$@"
 }
 
 run_track() {

@@ -261,6 +261,7 @@ build_tool() {
   local name="$1" f
   local bin="$ROOT/target/tool-${name}${BIN_SUFFIX}"
   local -a inputs=("$ROOT/tools/package.blood" "$ROOT/tools/${name}.blood")
+  [[ -f "$ROOT/tools/common.blood" ]] && inputs+=("$ROOT/tools/common.blood")
   for f in "$ROOT/tools/${name}_"*.blood; do
     [[ -f "$f" && "$f" != *_tests.blood ]] && inputs+=("$f")
   done
