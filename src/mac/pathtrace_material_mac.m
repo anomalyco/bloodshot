@@ -167,8 +167,8 @@ bool bs_material_validate(const BsObject *o, char *reason, size_t cap) {
         if (o->medium.w > 1 && o->lamp.w >= 1)
             return bs_mat_fail(reason, cap,
                 "subsurface cannot combine with full dielectric transmission (ior=%g, transmission=%g)", o->medium.w, o->lamp.w);
-        if (o->lamp.z > 0)
-            return bs_mat_fail(reason, cap, "subsurface cannot combine with diffuse_transmission");
+        if (o->lamp.z == BS_SSS_RW_DT_CONFLICT)
+            return bs_mat_fail(reason, cap, "subsurface_random_walk cannot combine with diffuse_transmission");
         if (o->emit.w >= 1.0f && !(o->pbr.x > 0) && !(o->pbr.z > 0))
             return bs_mat_fail(reason, cap, "subsurface cannot combine with metallic=%g", o->emit.w);
         if (o->x.w > 0)
@@ -464,6 +464,8 @@ bool bs_trace_mat_ext_parse(const uint32_t *exts, uint64_t nexts,
             return bs_trace_err(err, cap, "Scene3D MatExt weft_anisotropy or specular_aa out of [0, 1]");
         if (!bs_mat_ext_cloth_valid(e))
             return bs_trace_err(err, cap, "Scene3D MatExt reserved cloth bits set");
+        if (!bs_mat_ext_dt_color_valid(e))
+            return bs_trace_err(err, cap, "Scene3D MatExt diffuse_transmission_color out of [0, 1]");
         woven |= e->weave_warp != 0u;
         hasSheer |= (e->sheer & BS_MAT_EXT_SHEER_COVER_MASK) != 0u;
         weatherUnion |= wantWeather;

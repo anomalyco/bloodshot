@@ -126,7 +126,7 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) 
         bool inst=m.finish.w==0.;
         float triScale=0.;
         if ((hasTriplanar || hasSpecAa) && inst && cam.extBase!=0u) {
-            uint slot=cam.extBase+3u*h.id;
+            uint slot=cam.extBase+4u*h.id;
             if (hasTriplanar) triScale=uintBitsToFloat(cam.tree[slot]);
             if (hasSpecAa) aa=uintBitsToFloat(cam.tree[slot+1u]);
         }

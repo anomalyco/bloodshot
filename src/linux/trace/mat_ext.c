@@ -101,6 +101,8 @@ static const char *me_parse(const uint32_t *exts, uint64_t nexts,
       return "Scene3D MatExt weft_anisotropy or specular_aa out of [0, 1]";
     if (!bs_mat_ext_cloth_valid(&e))
       return "Scene3D MatExt reserved cloth bits set";
+    if (!bs_mat_ext_dt_color_valid(&e))
+      return "Scene3D MatExt diffuse_transmission_color out of [0, 1]";
     uint32_t actual = 0u;
     for (unsigned k = 0; k < BS_MAT_EXT_SLOTS; ++k) {
       const uint32_t ref = e.slots[k];

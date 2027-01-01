@@ -57,9 +57,11 @@ enum {
 };
 
 // Slot 78 (row 19 / lamp.z) holds diffuse_transmission in [0, 1] on ordinary
-// instances. Because subsurface cannot combine with diffuse_transmission,
-// negative values in [-2.9, -1.1] encode opt-in 3D Random-Walk SSS as
-// -(2.0 + anisotropy) with Henyey-Greenstein anisotropy in [-0.9, 0.9].
+// instances (compatible with Christensen-Burley subsurface diffusion).
+// Negative values in [-2.9, -1.1] encode opt-in 3D Random-Walk SSS as
+// -(2.0 + anisotropy) with Henyey-Greenstein anisotropy in [-0.9, 0.9];
+// BS_SSS_RW_DT_CONFLICT flags an invalid random-walk + diffuse_transmission pair.
+#define BS_SSS_RW_DT_CONFLICT (-4.0f)
 static inline bool bs_sss_random_walk_valid(float lamp_z) {
     return lamp_z >= -2.9f && lamp_z <= -1.1f;
 }
