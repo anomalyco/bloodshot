@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Syncs upstream blood pkg/{abi,gpu,ui,audio,color,image,timeline,noise,math,materials,motion,text,xml} (19 workspace packages incl. nested ui/*, audio/sfx, and text/font)
-# into gitignored ./pkg (never forked or committed) and installs/builds a matching sealed
-# .blood/std-store from blood's std/. Only a blood checkout is needed.
+# into gitignored ./pkg (never forked or committed), refreshes the 11 vendored pkg/ui headers in
+# src/vendor/ui/, and installs/builds a matching sealed .blood/std-store from blood's std/.
+# Only a blood checkout is needed.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 UPDATE_PIN=0
@@ -80,6 +81,32 @@ fi
 
 TOP_DIRS=(abi gpu ui audio color image timeline noise math materials motion text xml)
 PACKAGES=(abi gpu ui ui/authority ui/doc ui/handoff ui/render_plan ui/tokens audio audio/sfx color image timeline noise math materials motion text/font xml)
+# Keep in sync with check_vendor_ui in scripts/lib/checks_native.sh.
+VENDOR_UI_FILES=(
+  ui_host_table.h
+  ui_host_abi.h
+  ui_host_abi_gen.h
+  mac/ui_abi.h
+  mac/ui_types.h
+  mac/shaders_msl.h
+  mac/ui_types.metal.inc
+  mac/shaders.metal.inc
+  linux/ui_linux.h
+  win/ui_win.h
+  win/dwrite_c.h
+)
+
+# Fail closed before touching pkg/ or src/vendor/ui/ if any expected vendored header is missing.
+missing_vendor=0
+for f in "${VENDOR_UI_FILES[@]}"; do
+  if [[ ! -f "$BLOOD_DIR/pkg/ui/$f" ]]; then
+    echo "sync-upstream: missing expected upstream header $BLOOD_DIR/pkg/ui/$f" >&2
+    missing_vendor=1
+  fi
+done
+if [[ "$missing_vendor" -ne 0 ]]; then
+  exit 1
+fi
 
 mkdir -p "$ROOT/pkg" "$ROOT/.blood"
 chmod -R u+w "$ROOT/pkg" 2>/dev/null || true
@@ -118,6 +145,20 @@ for p in "${PACKAGES[@]}"; do
   ' "$manifest" > "$tmp_manifest"
   mv -f "$tmp_manifest" "$manifest"
 done
+# Refresh only the 11 vendored pkg/ui headers so src/vendor/ui/README.md (and any other file)
+# stays untouched.
+for f in "${VENDOR_UI_FILES[@]}"; do
+  src_hdr="$ROOT/pkg/ui/$f"
+  dst_hdr="$ROOT/src/vendor/ui/$f"
+  if [[ ! -f "$src_hdr" ]]; then
+    echo "sync-upstream: missing copied header $src_hdr" >&2
+    exit 1
+  fi
+  mkdir -p "$(dirname "$dst_hdr")"
+  cp -f "$src_hdr" "$dst_hdr.tmp"
+  chmod 0644 "$dst_hdr.tmp"
+  mv -f "$dst_hdr.tmp" "$dst_hdr"
+done
 # Keep package files read-only, but leave directories user-writable so rm -rf and worktree removal succeed.
 find "$ROOT/pkg" -type d -exec chmod u+w {} +
 case "${OSTYPE:-$(uname -s 2>/dev/null || echo unknown)}" in
@@ -141,4 +182,4 @@ if [[ "$UPDATE_PIN" -eq 1 ]]; then
   printf '%s\n' "$ACTUAL_SHA" > "$PIN_FILE"
   echo "sync-upstream: pinned scripts/BLOOD_SHA to $ACTUAL_SHA"
 fi
-echo "sync-upstream: synced read-only 19 consolidated pkg/* members and sealed .blood/std-store from $BLOOD_DIR"
+echo "sync-upstream: synced read-only 19 consolidated pkg/* members, ${#VENDOR_UI_FILES[@]} src/vendor/ui headers, and sealed .blood/std-store from $BLOOD_DIR"
