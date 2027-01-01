@@ -235,6 +235,29 @@ linear-sRGB `RGBA16F` (11-bit significand), including PNG alpha and `tRNS`.
   use the sRGB curve for PNG `sRGB` or `gAMA` near 0.45455. Other supported explicit
   `gAMA` values use a power curve. Profiled images can therefore differ across hosts.
 
+## Keep SVG motion targets across revisions
+
+```sh
+./scripts/bloodshot project svg cut.json --input mark.svg --prefix mark \
+  --element-ids --track 0 --duration 24 --emit-ops > target/mark.json
+```
+
+Plan each revision against the same base project with the same prefix. With
+`--element-ids`, a circle with `id="Left"` produces clip `mark.id.Left` and
+source `mark.id.Left.path`. Replay clip edits against `mark.id.Left` even if
+another shape moves ahead of it. Fill and stroke share that clip. A transform
+on Left creates group `mark.g.id.Left`; a named `<g>` follows the same rule.
+Tracks still follow paint order. Without the flag, IDs remain positional
+(`mark.p001`, `mark.g001`).
+
+IDs are case-sensitive across the SVG root, groups and shapes. Unique names
+of 1–64 ASCII letters, digits, dots, dashes or underscores appear verbatim.
+Other nonempty unique names use `mark.hash.` plus the SHA-256 hex digest of
+the UTF-8 name. Missing or empty IDs keep positional names; **all** occurrences
+of a duplicate get positional names such as `mark.dup002` or `mark.g.dup001`.
+Rename those elements before reusing motion. A collision with an existing
+clip, source or group in its respective namespace fails the plan.
+
 ## Cut a live shot into a timeline
 
 The native project player can cut a registered `motion.take/1` producer like footage
