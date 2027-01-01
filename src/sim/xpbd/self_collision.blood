@@ -2,8 +2,9 @@
 /// particle-particle thickness separation (cloth, softbodies, rods) plus
 /// vertex-triangle and edge-edge (`self_collision_edge.blood`) cloth-cloth
 /// separation with previous-step side tracking, curved-solid shock propagation,
-/// and tangential Coulomb friction. Skips 1-ring and 2-ring topological
-/// neighbors so rest-pose cloth never pushes itself apart.
+/// tangential Coulomb friction, and a frame-scoped Verlet-skin candidate cache
+/// (`self_collision_cache.blood`). Skips 1-ring and 2-ring topological neighbors
+/// so rest-pose cloth never pushes itself apart.
 namespace bloodshot
 
 priv const MAX_TRI_QUERY_CELLS: i64 = 256
@@ -15,6 +16,17 @@ priv struct SelfContactState {
     priv cfg_mu: f32
     priv h: f32
     priv push_used: Vec<f32>
+    priv mesh_query: MeshColScratch
+}
+
+/// Packed triangle query bounds for `visit_triangle_cell` (48 bytes, `Copy`).
+@derive(Copy)
+priv struct TriQuery {
+    priv ti: u64
+    priv ia: u64
+    priv ib: u64
+    priv ic: u64
+    priv bounds: EdgeBounds
 }
 
 /// Combine per-material friction `sqrt(fa * fb)` scaled by `cfg.self_friction / 0.25`
@@ -33,192 +45,54 @@ priv fn supported_inv_mass(inv_mass: f32, support_n: V3, push_dir: V3) -> f32 {
     if inv_mass > 0.0 && support_n.dot(push_dir) < -0.25 { 0.0 } else { inv_mass }
 }
 
-/// True when pushing a point of `radius` along `push_dir` would drive it into
-/// an analytic collider within `margin`. Covers curved-solid triangle/edge
-/// contacts whose vertices hover outside the SDF (so `supported[]` is zero),
-/// preventing the post-self solid pass from popping a lower layer back through
-/// a thin upper layer.
-priv fn solid_blocks_self_point(w: XpbdWorld, p: V3, radius: f32, margin: f32, push_dir: V3) -> bool {
-    let limit = radius + margin
+/// True when pushing `p` along `push_dir` would drive it into an analytic or
+/// static-mesh collider within `limit` (`radius + margin`). Covers curved-solid
+/// triangle/edge contacts whose vertices hover outside the SDF.
+priv fn solid_blocks_self_point(
+    w: XpbdWorld, p: V3, limit: f32, push_dir: V3, mut qsc: MeshColScratch,
+) -> bool {
     for ci in 0..w.colliders.len() {
-        let c = clone_xpbd_collider(w.colliders[ci])
-        let rot = c.rotation.normalized()
-        let (d, n_local) = shape_signed_distance(c.shape, rot.inv_rotate(p.sub(c.position)))
-        if d <= limit && std.f32.is_finite(d) {
-            let n_world = rot.rotate(n_local)
-            if n_world.dot(push_dir) < -0.25 { return true }
+        let pos = w.colliders[ci].position
+        let shape = w.colliders[ci].shape
+        let raw_rot = w.colliders[ci].rotation
+        let is_id = raw_rot.x == 0.0 && raw_rot.y == 0.0 && raw_rot.z == 0.0
+        if is_id {
+            let (d, n_local) = shape_signed_distance(shape, p.sub(pos))
+            if d <= limit && std.f32.is_finite(d) && n_local.dot(push_dir) < -0.25 { return true }
+        } else {
+            let rot = raw_rot.normalized()
+            let (d, n_local) = shape_signed_distance(shape, rot.inv_rotate(p.sub(pos)))
+            if d <= limit && std.f32.is_finite(d) && rot.rotate(n_local).dot(push_dir) < -0.25 {
+                return true
+            }
         }
+    }
+    if !w.mesh_colliders.is_empty() {
+        return mesh_colliders_block_point(w, p, limit, push_dir, mut qsc)
     }
     false
 }
 
 @inline
-priv fn effective_self_inv_mass(w: XpbdWorld, idx: u64, support_n: V3, margin: f32, push_dir: V3) -> f32 {
+priv fn effective_self_inv_mass(
+    w: XpbdWorld, idx: u64, support_n: V3, push_and_margin: (V3, f32), mut qsc: MeshColScratch,
+) -> f32 {
+    let (push_dir, margin) = push_and_margin
     let p = w.particles[idx]
     let wi = supported_inv_mass(p.inv_mass, support_n, push_dir)
-    if wi > 0.0 && !w.colliders.is_empty() && solid_blocks_self_point(w, p.pos, p.radius, margin, push_dir) {
+    if wi > 0.0 && (!w.colliders.is_empty() || !w.mesh_colliders.is_empty()) &&
+        solid_blocks_self_point(w, p.pos, p.radius + margin, push_dir, mut qsc) {
         0.0
     } else {
         wi
     }
 }
 
-/// Fixed-order counting-sort spatial hash over particle indices (zero hash-map
-/// iteration-order nondeterminism).
-priv struct SpatialGrid {
-    priv cx: Vec<i32> = []
-    priv cy: Vec<i32> = []
-    priv cz: Vec<i32> = []
-    priv counts: Vec<u32> = []
-    priv cursor: Vec<u32> = []
-    priv entries: Vec<u32> = []
-    priv mask: u64 = 0
-    priv inv_cell: f32 = 1.0
-}
-
-@inline
-@overflow(wrap)
-priv fn spatial_hash_cell(ix: i32, iy: i32, iz: i32, mask: u64) -> u64 {
-    let hx = (ix.to_i64() + 2000000i64).to_u64() * 92837111u64
-    let hy = (iy.to_i64() + 2000000i64).to_u64() * 689287499u64
-    let hz = (iz.to_i64() + 2000000i64).to_u64() * 283923481u64
-    (hx ^ hy ^ hz) & mask
-}
-
-@inline
-priv fn spatial_cell_coord(v: f32, inv_cell: f32) -> i32 {
-    let s = clamp_f32(std.f32.floor(v * inv_cell), -1000000.0, 1000000.0)
-    s.to_i64().to_i32()
-}
-
-priv fn SpatialGrid.rebuild(mut g: SpatialGrid, w: XpbdWorld, cell: f32, cloth_only: bool) {
-    let n = w.particles.len()
-    let inv_cell = 1.0 / cell
-    let table_size: u64 = 64
-    while table_size < n * 2 && table_size < 65536 { table_size *= 2 }
-    let mask = table_size - 1
-
-    fill_scratch_vec(mut g.cx, n, 0i32)
-    fill_scratch_vec(mut g.cy, n, 0i32)
-    fill_scratch_vec(mut g.cz, n, 0i32)
-    fill_scratch_vec(mut g.counts, table_size + 1, 0u32)
-    for i in 0..n {
-        let p = w.particles[i]
-        if !(p.radius > 0.0) { continue }
-        if cloth_only && w.bodies[p.body.to_u64()].kind != .Cloth { continue }
-        let ix = spatial_cell_coord(p.pos.x, inv_cell)
-        let iy = spatial_cell_coord(p.pos.y, inv_cell)
-        let iz = spatial_cell_coord(p.pos.z, inv_cell)
-        g.cx[i] = ix
-        g.cy[i] = iy
-        g.cz[i] = iz
-        let h = spatial_hash_cell(ix, iy, iz, mask)
-        g.counts[h] += 1
-    }
-    let start: u32 = 0
-    for b in 0..table_size {
-        let c = g.counts[b]
-        g.counts[b] = start
-        start += c
-    }
-    g.counts[table_size] = start
-    fill_scratch_vec(mut g.entries, start.to_u64(), 0u32)
-    if g.cursor.len() == table_size + 1 {
-        for b in 0..=table_size { g.cursor[b] = g.counts[b] }
-    } else {
-        g.cursor.clear()
-        for b in 0..=table_size { g.cursor.push(g.counts[b]) }
-    }
-    for i in 0..n {
-        let p = w.particles[i]
-        if !(p.radius > 0.0) { continue }
-        if cloth_only && w.bodies[p.body.to_u64()].kind != .Cloth { continue }
-        let h = spatial_hash_cell(g.cx[i], g.cy[i], g.cz[i], mask)
-        g.entries[g.cursor[h].to_u64()] = i.to_u32()
-        g.cursor[h] += 1
-    }
-    g.mask = mask
-    g.inv_cell = inv_cell
-}
-
-/// Rebuild sorted CSR 1-ring adjacency from active distance constraints.
-priv fn XpbdWorld.rebuild_adjacency(mut w: XpbdWorld) {
-    let n = w.particles.len()
-    let deg = Vec.filled<u32>(n, 0)
-    for i in 0..w.dists.len() {
-        let d = w.dists[i]
-        if !d.active { continue }
-        deg[d.a.to_u64()] += 1
-        deg[d.b.to_u64()] += 1
-    }
-    w.adj_offsets.clear()
-    let total: u32 = 0
-    for i in 0..n {
-        w.adj_offsets.push(total)
-        total += deg[i]
-    }
-    w.adj_offsets.push(total)
-    w.adj_neighbors = Vec.filled<u32>(total.to_u64(), 0)
-    let cursor = w.adj_offsets.clone()
-    for i in 0..w.dists.len() {
-        let d = w.dists[i]
-        if !d.active { continue }
-        let ia = d.a.to_u64()
-        let ib = d.b.to_u64()
-        w.adj_neighbors[cursor[ia].to_u64()] = d.b
-        cursor[ia] += 1
-        w.adj_neighbors[cursor[ib].to_u64()] = d.a
-        cursor[ib] += 1
-    }
-    // Insertion-sort each small neighbor list for fast 2-pointer 2-ring checks.
-    for i in 0..n {
-        let lo = w.adj_offsets[i].to_u64()
-        let hi = w.adj_offsets[i + 1].to_u64()
-        let k = lo + 1
-        while k < hi {
-            let val = w.adj_neighbors[k]
-            let j = k
-            while j > lo && w.adj_neighbors[j - 1] > val {
-                w.adj_neighbors[j] = w.adj_neighbors[j - 1]
-                j -= 1
-            }
-            w.adj_neighbors[j] = val
-            k += 1
-        }
-    }
-    w.topo_dirty = false
-}
-
-/// Namespace-private 1-ring/2-ring check shared with `self_collision_edge.blood`.
-@inline
-priv fn particles_near_neighbors(w: XpbdWorld, i: u64, j: u64) -> bool {
-    w.are_near_neighbors(i, j)
-}
-
-/// True if `i` and `j` share an edge (1-ring) or a common neighbor (2-ring).
-priv fn XpbdWorld.are_near_neighbors(w: XpbdWorld, i: u64, j: u64) -> bool {
-    if w.particles[i].body != w.particles[j].body { return false }
-    let i_lo = w.adj_offsets[i].to_u64()
-    let i_hi = w.adj_offsets[i + 1].to_u64()
-    let j_lo = w.adj_offsets[j].to_u64()
-    let j_hi = w.adj_offsets[j + 1].to_u64()
-    let ju = j.to_u32()
-    let a = i_lo
-    let b = j_lo
-    while a < i_hi {
-        let na = w.adj_neighbors[a]
-        if na == ju { return true }
-        while b < j_hi && w.adj_neighbors[b] < na { b += 1 }
-        if b < j_hi && w.adj_neighbors[b] == na { return true }
-        a += 1
-    }
-    false
-}
-
-/// Deterministic spatial-hash self-collision: particle-particle pass followed
-/// by cloth vertex-triangle pass so offset sheets and deep folds cannot slip
-/// through the gaps between vertex spheres.
-priv fn solve_xpbd_self(mut w: XpbdWorld, h: f32, supported: [V3], mut sc: XpbdScratch) -> u32 {
+/// Deterministic spatial-hash self-collision: VV, cloth VT, and cloth EE passes,
+/// reusing a frame-scoped COM-shifted Verlet-skin candidate cache across substeps.
+priv fn solve_xpbd_self(
+    mut w: XpbdWorld, h: f32, supported: [V3], mut sc: XpbdScratch, rem_substeps: u32,
+) -> u32 {
     let n = w.particles.len()
     if n < 2 { return 0 }
     let max_r: f32 = 0.0
@@ -233,68 +107,161 @@ priv fn solve_xpbd_self(mut w: XpbdWorld, h: f32, supported: [V3], mut sc: XpbdS
     if !(max_r > 1.0e-6) { return 0 }
     let topo_rebuilt = w.topo_dirty
     if topo_rebuilt {
-        w.rebuild_adjacency()
+        rebuild_xpbd_adjacency(mut w)
         sc.self_edges.topo_valid = false
+        sc.self_cache.valid = false
+        sc.self_fast_verts.clear()
+        sc.self_fast_verts.reserve(n)
     }
+    let has_cloth_tris = max_cloth_r > 1.0e-6 && !w.tris.is_empty()
+    let edge_grid = std.mem.replace(mut sc.self_edges, EdgeGrid {})
+    if has_cloth_tris {
+        sync_xpbd_edge_topology(mut edge_grid, w, topo_rebuilt)
+    }
+    let cache = std.mem.replace(mut sc.self_cache, SelfPairCache {})
+    let ne = if has_cloth_tris { edge_grid.edge_a.len() } else { 0u64 }
+    let nt = if has_cloth_tris { w.tris.len() } else { 0u64 }
+    sync_self_pair_cache(mut cache, n, nt, ne, w.tear_count)
 
     let push_used = std.mem.replace(mut sc.self_push_used, [])
     fill_scratch_vec(mut push_used, n, 0.0f32)
+    let mesh_q = std.mem.replace(mut sc.mesh_query, meshcol_scratch_new())
     let state = SelfContactState {
         cfg_mu: std.num.max<f32>(w.cfg.self_friction, 0.0),
         h,
         push_used: move push_used,
+        mesh_query: move mesh_q,
     }
     let grid = std.mem.replace(mut sc.self_grid, SpatialGrid {})
-    let hits = w.solve_particle_self(max_r, supported, mut grid, mut state)
-    if max_cloth_r > 1.0e-6 && !w.tris.is_empty() {
-        let fast_verts = std.mem.replace(mut sc.self_fast_verts, [])
-        hits += w.solve_cloth_triangle_self(max_cloth_r, supported, mut grid, mut fast_verts, mut state)
-        sc.self_fast_verts = move fast_verts
-        let edge_grid = std.mem.replace(mut sc.self_edges, EdgeGrid {})
-        hits += solve_xpbd_cloth_edges(mut w, max_cloth_r, topo_rebuilt, supported, mut edge_grid, state)
-        sc.self_edges = move edge_grid
-    }
-    sc.self_grid = move grid
-    sc.self_push_used = std.mem.replace(mut state.push_used, [])
-    hits
-}
-
-priv fn XpbdWorld.visit_particle_cell(mut w: XpbdWorld, grid: SpatialGrid, i: u64,
-    nx: i32, ny: i32, nz: i32, supported: [V3], mut state: SelfContactState) -> u32 {
-    let bucket = spatial_hash_cell(nx, ny, nz, grid.mask)
-    let lo = grid.counts[bucket].to_u64()
-    let hi = grid.counts[bucket + 1].to_u64()
+    let fast_verts = std.mem.replace(mut sc.self_fast_verts, [])
     let hits: u32 = 0
-    for e in lo..hi {
-        let j = grid.entries[e].to_u64()
-        if j <= i { continue }
-        if grid.cx[j] != nx || grid.cy[j] != ny || grid.cz[j] != nz { continue }
-        if w.resolve_self_pair(i, j, supported, mut state) { hits += 1 }
+
+    if cache.valid && self_pair_cache_holds(cache, w) {
+        let vv_hits: u32 = 0
+        for k in 0..cache.vv_pairs.len() {
+            let (i, j) = unpack_self_pair(cache.vv_pairs[k])
+            if w.resolve_self_pair_nonadj(i, j, supported, mut state) { vv_hits += 1 }
+        }
+        hits += vv_hits
+        if has_cloth_tris {
+            let vt_hits: u32 = 0
+            // Recheck actual cumulative particle drift against ref_pos after any VV correction.
+            if vv_hits == 0 || self_pair_cache_holds(cache, w) {
+                for k in 0..cache.vt_pairs.len() {
+                    let (ti, ip) = unpack_self_pair(cache.vt_pairs[k])
+                    let tr = w.tris[ti]
+                    if w.resolve_vt_nonadj(ip, tr.a.to_u64(), tr.b.to_u64(), tr.c.to_u64(), supported, mut state) {
+                        vt_hits += 1
+                    }
+                }
+            } else {
+                cache.valid = false
+                cache.recording = false
+                let avg_e = cloth_rms_edge_length(w)
+                vt_hits = w.solve_cloth_triangle_self(max_cloth_r, avg_e, supported, mut grid, mut fast_verts, mut cache, mut state)
+            }
+            hits += vt_hits
+            // Recheck actual cumulative particle drift against ref_pos after any VT correction.
+            if cache.valid && (vt_hits == 0 || self_pair_cache_holds(cache, w)) {
+                hits += replay_xpbd_cloth_edges(mut w, edge_grid, cache.ee_pairs.view_of(), supported, mut state)
+            } else {
+                cache.valid = false
+                cache.recording = false
+                hits += solve_xpbd_cloth_edges(mut w, max_cloth_r, supported, mut edge_grid, mut cache, mut state)
+            }
+        }
+    } else {
+        let avg_e = if has_cloth_tris { cloth_rms_edge_length(w) } else { 0.0 }
+        let _ = begin_self_pair_cache(mut cache, w, rem_substeps, avg_e, max_r)
+        let vv_hits = w.solve_particle_self(max_r, supported, mut grid, mut cache, mut state)
+        hits += vv_hits
+        if has_cloth_tris {
+            if cache.recording && vv_hits > 0 && !self_pair_cache_holds(cache, w) {
+                cache.recording = false
+                cache.overflow = true
+            }
+            let vt_hits = w.solve_cloth_triangle_self(max_cloth_r, avg_e, supported, mut grid, mut fast_verts, mut cache, mut state)
+            hits += vt_hits
+            if cache.recording && vt_hits > 0 && !self_pair_cache_holds(cache, w) {
+                cache.recording = false
+                cache.overflow = true
+            }
+            hits += solve_xpbd_cloth_edges(mut w, max_cloth_r, supported, mut edge_grid, mut cache, mut state)
+        }
+        cache.valid = cache.recording && !cache.overflow
+        cache.recording = false
     }
+
+    sc.self_fast_verts = move fast_verts
+    sc.self_grid = move grid
+    sc.self_edges = move edge_grid
+    sc.self_cache = move cache
+    sc.self_push_used = std.mem.replace(mut state.push_used, [])
+    sc.mesh_query = std.mem.replace(mut state.mesh_query, meshcol_scratch_new())
     hits
 }
 
-priv fn XpbdWorld.solve_particle_self(mut w: XpbdWorld, max_r: f32, supported: [V3],
-    mut grid: SpatialGrid, mut state: SelfContactState) -> u32 {
-    let cell = std.num.max<f32>(2.0 * max_r, 1.0e-4)
-    grid.rebuild(w, cell, false)
+priv fn XpbdWorld.solve_particle_self(
+    mut w: XpbdWorld, max_r: f32, supported: [V3],
+    mut grid: SpatialGrid, mut cache: SelfPairCache, mut state: SelfContactState,
+) -> u32 {
+    let rec = cache.recording
+    let skin2 = if rec { 2.0 * cache.half_skin } else { 0.0 }
+    let reach = 2.0 * max_r + skin2
+    // Cell = 2 * reach spans at most 2 cells per axis; visiting only cells
+    // lexicographically >= (ix, iy, iz) cuts 27 probes down to ~4.5 per particle.
+    let cell = std.num.max<f32>(2.0 * reach, 1.0e-4)
+    let mode: GridBuildMode = if rec { .AllRef } else { .AllCurrent }
+    rebuild_spatial_grid(mut grid, w, cell, mode, cache.ref_pos.view_of())
+    let inv_cell = grid.inv_cell
     let hits: u32 = 0
     for i in 0..w.particles.len() {
-        if !(w.particles[i].radius > 0.0) { continue }
-        let (ix, iy, iz) = (grid.cx[i], grid.cy[i], grid.cz[i])
-        for dx in [-1i32, 0i32, 1i32] {
-            for dy in [-1i32, 0i32, 1i32] {
-                for dz in [-1i32, 0i32, 1i32] {
-                    hits += w.visit_particle_cell(grid, i, ix + dx, iy + dy, iz + dz, supported, mut state)
+        let ri = w.particles[i].radius
+        if !(ri > 0.0) { continue }
+        let pi = if rec { cache.ref_pos[i] } else { w.particles[i].pos }
+        let (cix, ciy, ciz) = (grid.cx[i], grid.cy[i], grid.cz[i])
+        let ix1 = spatial_cell_coord(pi.x + reach, inv_cell)
+        let iy0 = spatial_cell_coord(pi.y - reach, inv_cell)
+        let iy1 = spatial_cell_coord(pi.y + reach, inv_cell)
+        let iz0 = spatial_cell_coord(pi.z - reach, inv_cell)
+        let iz1 = spatial_cell_coord(pi.z + reach, inv_cell)
+        let nx = cix
+        while nx <= ix1 {
+            let ny = if nx == cix { ciy } else { iy0 }
+            while ny <= iy1 {
+                let nz = if nx == cix && ny == ciy { ciz } else { iz0 }
+                while nz <= iz1 {
+                    let bucket = spatial_hash_cell(nx, ny, nz, grid.mask)
+                    let lo = grid.counts[bucket].to_u64()
+                    let hi = grid.counts[bucket + 1].to_u64()
+                    let same = nx == cix && ny == ciy && nz == ciz
+                    for e in lo..hi {
+                        let j = grid.entries[e].to_u64()
+                        if same && j <= i { continue }
+                        if grid.cx[j] != nx || grid.cy[j] != ny || grid.cz[j] != nz { continue }
+                        let pj = if rec { cache.ref_pos[j] } else { w.particles[j].pos }
+                        let lim = ri + w.particles[j].radius + skin2
+                        let (dx, dy, dz) = (pj.x - pi.x, pj.y - pi.y, pj.z - pi.z)
+                        let d2 = dx * dx + dy * dy + dz * dz
+                        if !(d2 <= lim * lim) { continue }
+                        let (a, b) = if i < j { (i, j) } else { (j, i) }
+                        if particles_near_neighbors(w, a, b) { continue }
+                        if rec { record_vv_pair(mut cache, a, b) }
+                        if w.resolve_self_pair_nonadj(a, b, supported, mut state) { hits += 1 }
+                    }
+                    nz += 1
                 }
+                ny += 1
             }
+            nx += 1
         }
     }
     hits
 }
 
-priv fn XpbdWorld.resolve_self_pair(mut w: XpbdWorld, i: u64, j: u64, supported: [V3],
-    mut state: SelfContactState) -> bool {
+priv fn XpbdWorld.resolve_self_pair_nonadj(
+    mut w: XpbdWorld, i: u64, j: u64, supported: [V3], mut state: SelfContactState,
+) -> bool {
     let pi = w.particles[i]
     let pj = w.particles[j]
     if !(pi.inv_mass + pj.inv_mass > 0.0) { return false }
@@ -302,12 +269,10 @@ priv fn XpbdWorld.resolve_self_pair(mut w: XpbdWorld, i: u64, j: u64, supported:
     let diff = pj.pos.sub(pi.pos)
     let d2 = diff.dot(diff)
     if !(d2 < min_d * min_d) || !std.f32.is_finite(d2) { return false }
-    if w.are_near_neighbors(i, j) { return false }
 
     let diff_prev = pj.prev.sub(pi.prev)
     let dp2 = diff_prev.dot(diff_prev)
     let (n, pen) = if diff.dot(diff_prev) < 0.0 && dp2 > 1.0e-14 && std.f32.is_finite(dp2) {
-        // Particles swapped sides in one substep: push back to the original side.
         let dir = diff_prev.mul(1.0 / std.f32.sqrt(dp2))
         (dir, min_d - diff.dot(dir))
     } else {
@@ -316,15 +281,14 @@ priv fn XpbdWorld.resolve_self_pair(mut w: XpbdWorld, i: u64, j: u64, supported:
         (dir, min_d - d)
     }
     let margin = pen + 1.0e-4
-    let wi = effective_self_inv_mass(w, i, supported[i], margin, n.mul(-1.0))
-    let wj = effective_self_inv_mass(w, j, supported[j], margin, n)
+    let wi = effective_self_inv_mass(w, i, supported[i], (n.mul(-1.0), margin), mut state.mesh_query)
+    let wj = effective_self_inv_mass(w, j, supported[j], (n, margin), mut state.mesh_query)
     if !(wi + wj > 0.0) { wi = pi.inv_mass; wj = pj.inv_mass }
     let inv_w = 1.0 / (wi + wj)
     let (fi, fj) = (wi * inv_w, wj * inv_w)
     let pos_i = pi.pos.sub(n.mul(pen * fi))
     let pos_j = pj.pos.add(n.mul(pen * fj))
 
-    // Split-impulse: cancel approaching relative normal velocity and apply per-material friction.
     let v_rel = pj.vel.sub(pi.vel)
     let vn = v_rel.dot(n)
     if vn < 0.0 {
@@ -355,127 +319,128 @@ priv fn XpbdWorld.resolve_self_pair(mut w: XpbdWorld, i: u64, j: u64, supported:
     true
 }
 
-priv fn XpbdWorld.visit_triangle_cell(mut w: XpbdWorld, grid: SpatialGrid,
-    ia: u64, ib: u64, ic: u64, nx: i32, ny: i32, nz: i32,
-    supported: [V3], mut state: SelfContactState) -> u32 {
-    let bucket = spatial_hash_cell(nx, ny, nz, grid.mask)
-    let lo = grid.counts[bucket].to_u64()
-    let hi = grid.counts[bucket + 1].to_u64()
-    let hits: u32 = 0
-    for e in lo..hi {
-        let ip = grid.entries[e].to_u64()
-        if grid.cx[ip] != nx || grid.cy[ip] != ny || grid.cz[ip] != nz { continue }
-        if w.resolve_vertex_triangle(ip, ia, ib, ic, supported, mut state) { hits += 1 }
-    }
-    hits
-}
-
-priv fn XpbdWorld.scan_triangle_aabb(mut w: XpbdWorld, entries: [u32],
-    ia: u64, ib: u64, ic: u64, lo: V3, hi: V3,
-    supported: [V3], mut state: SelfContactState) -> u32 {
-    let hits: u32 = 0
-    for e in 0..entries.len() {
-        let ip = entries[e].to_u64()
-        let p = w.particles[ip].pos
-        if p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y || p.z < lo.z || p.z > hi.z { continue }
-        if w.resolve_vertex_triangle(ip, ia, ib, ic, supported, mut state) { hits += 1 }
-    }
-    hits
-}
-
-priv fn XpbdWorld.solve_cloth_triangle_self(mut w: XpbdWorld, max_cloth_r: f32,
-    supported: [V3], mut grid: SpatialGrid, mut fast_verts: Vec<u32>,
-    mut state: SelfContactState) -> u32 {
-    let edge_sum: f64 = 0.0
-    let edge_cnt: u64 = 0
-    for ti in 0..w.tris.len() {
-        let tr = w.tris[ti]
-        if w.bodies[tr.body.to_u64()].kind != .Cloth { continue }
-        let pa = w.particles[tr.a.to_u64()].pos
-        let pb = w.particles[tr.b.to_u64()].pos
-        let pc = w.particles[tr.c.to_u64()].pos
-        let l0 = pa.distance(pb)
-        let l1 = pb.distance(pc)
-        let l2 = pc.distance(pa)
-        if std.f32.is_finite(l0 + l1 + l2) {
-            edge_sum += (l0 + l1 + l2).to_f64()
-            edge_cnt += 3
-        }
-    }
-    if edge_cnt == 0 { return 0 }
-    let max_disp: f32 = 0.0
-    for i in 0..w.particles.len() {
-        let p = w.particles[i]
-        if !(p.radius > 0.0) || w.bodies[p.body.to_u64()].kind != .Cloth { continue }
-        let dp = p.pos.distance(p.prev)
-        if std.f32.is_finite(dp) && dp > max_disp { max_disp = dp }
-    }
-    let avg_edge = (edge_sum / edge_cnt.to_f64()).to_f32()
-    let base_cell = std.num.max<f32>(std.num.max<f32>(avg_edge * 1.25, 2.0 * max_cloth_r), 1.0e-4)
-    let cell = std.num.max<f32>(base_cell, std.num.min<f32>(max_disp, base_cell * 4.0))
-    let base_pad = std.num.max<f32>(2.0 * max_cloth_r, std.num.min<f32>(4.0 * max_cloth_r, cell * 0.5))
-    grid.rebuild(w, cell, true)
-    if grid.entries.is_empty() { return 0 }
-    let sweep_pad = max_disp + 2.0 * max_cloth_r
-    let pad = if grid.entries.len() <= MAX_FALLBACK_SCAN {
-        std.num.max<f32>(base_pad, sweep_pad)
+@inline
+priv fn XpbdWorld.test_tri_candidate(
+    mut w: XpbdWorld, q: TriQuery, ip: u64, supported: [V3],
+    mut cache: SelfPairCache, mut state: SelfContactState,
+) -> bool {
+    if ip == q.ia || ip == q.ib || ip == q.ic { return false }
+    if cache.recording {
+        if !point_in_bounds(cache.ref_pos[ip], q.bounds) { return false }
+        if tri_near_neighbor(w, ip, q.ia, q.ib, q.ic) { return false }
+        record_vt_pair(mut cache, q.ti, ip)
     } else {
-        std.num.max<f32>(base_pad, std.num.min<f32>(sweep_pad, cell * 2.0))
+        if !segment_overlaps_bounds(w.particles[ip].pos, w.particles[ip].prev, q.bounds) { return false }
+        if tri_near_neighbor(w, ip, q.ia, q.ib, q.ic) { return false }
     }
-    // On large meshes, track any outlier vertices moving farther than the clipped pad
-    // so they are never silently missed by the spatial-hash query.
+    w.resolve_vt_nonadj(ip, q.ia, q.ib, q.ic, supported, mut state)
+}
+
+priv fn XpbdWorld.scan_triangle_entries(
+    mut w: XpbdWorld, entries: [u32], count: u64, q: TriQuery,
+    supported: [V3], mut cache: SelfPairCache, mut state: SelfContactState,
+) -> u32 {
+    let hits: u32 = 0
+    for e in 0..count {
+        if w.test_tri_candidate(q, entries[e].to_u64(), supported, mut cache, mut state) { hits += 1 }
+    }
+    hits
+}
+
+priv fn XpbdWorld.solve_cloth_triangle_self(
+    mut w: XpbdWorld, max_cloth_r: f32, avg_edge: f32, supported: [V3],
+    mut grid: SpatialGrid, mut fast_verts: Vec<u32>,
+    mut cache: SelfPairCache, mut state: SelfContactState,
+) -> u32 {
+    if !(avg_edge > 0.0) { return 0 }
+    let rec = cache.recording
+    let skin2 = if rec { 2.0 * cache.half_skin } else { 0.0 }
+    let max_hd: f32 = 0.0
+    if !rec {
+        let max_d2: f32 = 0.0
+        for i in 0..w.particles.len() {
+            let p = w.particles[i]
+            if !(p.radius > 0.0) || w.bodies[p.body.to_u64()].kind != .Cloth { continue }
+            let (dx, dy, dz) = (p.pos.x - p.prev.x, p.pos.y - p.prev.y, p.pos.z - p.prev.z)
+            let d2 = dx * dx + dy * dy + dz * dz
+            if std.f32.is_finite(d2) && d2 > max_d2 { max_d2 = d2 }
+        }
+        max_hd = 0.5 * std.f32.sqrt(max_d2)
+    }
+    let base_cell = std.num.max<f32>(std.num.max<f32>(avg_edge * 1.25, 2.0 * max_cloth_r + skin2), 1.0e-4)
+    let cell = if rec { base_cell } else { std.num.max<f32>(base_cell, std.num.min<f32>(max_hd * 2.0, base_cell * 4.0)) }
+    let mode: GridBuildMode = if rec { .ClothRef } else { .ClothMidpoint }
+    rebuild_spatial_grid(mut grid, w, cell, mode, cache.ref_pos.view_of())
+    let n_ent = grid.entry_count
+    if n_ent == 0 { return 0 }
+
+    let base_pad = 2.0 * max_cloth_r
+    let sweep_pad = if rec { base_pad + skin2 } else { max_hd + base_pad }
+    let pad = if rec || n_ent <= MAX_FALLBACK_SCAN {
+        sweep_pad
+    } else {
+        std.num.max<f32>(base_pad, std.num.min<f32>(sweep_pad, cell * 1.5))
+    }
     fast_verts.clear()
-    if sweep_pad > pad {
-        let limit = pad - 2.0 * max_cloth_r
-        for e in 0..grid.entries.len() {
+    if !rec && sweep_pad > pad {
+        let lim = 2.0 * (pad - base_pad)
+        let lim2 = lim * lim
+        for e in 0..n_ent {
             let ip = grid.entries[e]
             let p = w.particles[ip.to_u64()]
-            if p.pos.distance(p.prev) > limit { fast_verts.push(ip) }
+            let (dx, dy, dz) = (p.pos.x - p.prev.x, p.pos.y - p.prev.y, p.pos.z - p.prev.z)
+            if dx * dx + dy * dy + dz * dz > lim2 { fast_verts.push(ip) }
         }
     }
 
     let hits: u32 = 0
+    let inv_cell = grid.inv_cell
     for ti in 0..w.tris.len() {
         let tr = w.tris[ti]
         if w.bodies[tr.body.to_u64()].kind != .Cloth { continue }
         let (ia, ib, ic) = (tr.a.to_u64(), tr.b.to_u64(), tr.c.to_u64())
-        let (pa, pb, pc) = (w.particles[ia].pos, w.particles[ib].pos, w.particles[ic].pos)
-        let (qa, qb, qc) = (w.particles[ia].prev, w.particles[ib].prev, w.particles[ic].prev)
-        let min_x = std.num.min<f32>(std.num.min<f32>(pa.x, std.num.min<f32>(pb.x, pc.x)), std.num.min<f32>(qa.x, std.num.min<f32>(qb.x, qc.x)))
-        let max_x = std.num.max<f32>(std.num.max<f32>(pa.x, std.num.max<f32>(pb.x, pc.x)), std.num.max<f32>(qa.x, std.num.max<f32>(qb.x, qc.x)))
-        let min_y = std.num.min<f32>(std.num.min<f32>(pa.y, std.num.min<f32>(pb.y, pc.y)), std.num.min<f32>(qa.y, std.num.min<f32>(qb.y, qc.y)))
-        let max_y = std.num.max<f32>(std.num.max<f32>(pa.y, std.num.max<f32>(pb.y, pc.y)), std.num.max<f32>(qa.y, std.num.max<f32>(qb.y, qc.y)))
-        let min_z = std.num.min<f32>(std.num.min<f32>(pa.z, std.num.min<f32>(pb.z, pc.z)), std.num.min<f32>(qa.z, std.num.min<f32>(qb.z, qc.z)))
-        let max_z = std.num.max<f32>(std.num.max<f32>(pa.z, std.num.max<f32>(pb.z, pc.z)), std.num.max<f32>(qa.z, std.num.max<f32>(qb.z, qc.z)))
-        let ix0 = spatial_cell_coord(min_x - pad, grid.inv_cell)
-        let ix1 = spatial_cell_coord(max_x + pad, grid.inv_cell)
-        let iy0 = spatial_cell_coord(min_y - pad, grid.inv_cell)
-        let iy1 = spatial_cell_coord(max_y + pad, grid.inv_cell)
-        let iz0 = spatial_cell_coord(min_z - pad, grid.inv_cell)
-        let iz1 = spatial_cell_coord(max_z + pad, grid.inv_cell)
-        let cells = (ix1 - ix0 + 1).to_i64() * (iy1 - iy0 + 1).to_i64() * (iz1 - iz0 + 1).to_i64()
-        let lo = v3(min_x - sweep_pad, min_y - sweep_pad, min_z - sweep_pad)
-        let hi = v3(max_x + sweep_pad, max_y + sweep_pad, max_z + sweep_pad)
-        if cells > MAX_TRI_QUERY_CELLS && (grid.entries.len() <= MAX_FALLBACK_SCAN || grid.entries.len().to_i64() <= cells) {
-            hits += w.scan_triangle_aabb(grid.entries.view_of(), ia, ib, ic, lo, hi, supported, mut state)
-            continue
+        let r_tri = std.num.max<f32>(w.particles[ia].radius, std.num.max<f32>(w.particles[ib].radius, w.particles[ic].radius))
+        let (min_x, max_x, min_y, max_y, min_z, max_z) = if rec {
+            let (ra, rb, rc) = (cache.ref_pos[ia], cache.ref_pos[ib], cache.ref_pos[ic])
+            (
+                std.num.min<f32>(ra.x, std.num.min<f32>(rb.x, rc.x)),
+                std.num.max<f32>(ra.x, std.num.max<f32>(rb.x, rc.x)),
+                std.num.min<f32>(ra.y, std.num.min<f32>(rb.y, rc.y)),
+                std.num.max<f32>(ra.y, std.num.max<f32>(rb.y, rc.y)),
+                std.num.min<f32>(ra.z, std.num.min<f32>(rb.z, rc.z)),
+                std.num.max<f32>(ra.z, std.num.max<f32>(rb.z, rc.z)),
+            )
+        } else {
+            let (pa, pb, pc) = (w.particles[ia].pos, w.particles[ib].pos, w.particles[ic].pos)
+            let (qa, qb, qc) = (w.particles[ia].prev, w.particles[ib].prev, w.particles[ic].prev)
+            (
+                std.num.min<f32>(std.num.min<f32>(pa.x, std.num.min<f32>(pb.x, pc.x)), std.num.min<f32>(qa.x, std.num.min<f32>(qb.x, qc.x))),
+                std.num.max<f32>(std.num.max<f32>(pa.x, std.num.max<f32>(pb.x, pc.x)), std.num.max<f32>(qa.x, std.num.max<f32>(qb.x, qc.x))),
+                std.num.min<f32>(std.num.min<f32>(pa.y, std.num.min<f32>(pb.y, pc.y)), std.num.min<f32>(qa.y, std.num.min<f32>(qb.y, qc.y))),
+                std.num.max<f32>(std.num.max<f32>(pa.y, std.num.max<f32>(pb.y, pc.y)), std.num.max<f32>(qa.y, std.num.max<f32>(qb.y, qc.y))),
+                std.num.min<f32>(std.num.min<f32>(pa.z, std.num.min<f32>(pb.z, pc.z)), std.num.min<f32>(qa.z, std.num.min<f32>(qb.z, qc.z))),
+                std.num.max<f32>(std.num.max<f32>(pa.z, std.num.max<f32>(pb.z, pc.z)), std.num.max<f32>(qa.z, std.num.max<f32>(qb.z, qc.z))),
+            )
         }
-        if cells > MAX_TRI_QUERY_CELLS {
-            // Huge mesh with an oversized swept box: fall back to the tight current-pose AABB.
-            let cx0 = std.num.min<f32>(pa.x, std.num.min<f32>(pb.x, pc.x)) - base_pad
-            let cx1 = std.num.max<f32>(pa.x, std.num.max<f32>(pb.x, pc.x)) + base_pad
-            let cy0 = std.num.min<f32>(pa.y, std.num.min<f32>(pb.y, pc.y)) - base_pad
-            let cy1 = std.num.max<f32>(pa.y, std.num.max<f32>(pb.y, pc.y)) + base_pad
-            let cz0 = std.num.min<f32>(pa.z, std.num.min<f32>(pb.z, pc.z)) - base_pad
-            let cz1 = std.num.max<f32>(pa.z, std.num.max<f32>(pb.z, pc.z)) + base_pad
-            ix0 = spatial_cell_coord(cx0, grid.inv_cell); ix1 = spatial_cell_coord(cx1, grid.inv_cell)
-            iy0 = spatial_cell_coord(cy0, grid.inv_cell); iy1 = spatial_cell_coord(cy1, grid.inv_cell)
-            iz0 = spatial_cell_coord(cz0, grid.inv_cell); iz1 = spatial_cell_coord(cz1, grid.inv_cell)
-            let tight = (ix1 - ix0 + 1).to_i64() * (iy1 - iy0 + 1).to_i64() * (iz1 - iz0 + 1).to_i64()
-            if tight > MAX_FALLBACK_SCAN.to_i64() {
-                hits += w.scan_triangle_aabb(grid.entries.view_of(), ia, ib, ic, lo, hi, supported, mut state)
-                continue
-            }
+        let bpad = r_tri + max_cloth_r + skin2
+        let q = TriQuery {
+            ti, ia, ib, ic,
+            bounds: EdgeBounds {
+                min_x: min_x - bpad, min_y: min_y - bpad, min_z: min_z - bpad,
+                max_x: max_x + bpad, max_y: max_y + bpad, max_z: max_z + bpad,
+            },
+        }
+        let qpad = if rec { bpad } else { pad }
+        let ix0 = spatial_cell_coord(min_x - qpad, inv_cell)
+        let ix1 = spatial_cell_coord(max_x + qpad, inv_cell)
+        let iy0 = spatial_cell_coord(min_y - qpad, inv_cell)
+        let iy1 = spatial_cell_coord(max_y + qpad, inv_cell)
+        let iz0 = spatial_cell_coord(min_z - qpad, inv_cell)
+        let iz1 = spatial_cell_coord(max_z + qpad, inv_cell)
+        let cells = (ix1 - ix0 + 1).to_i64() * (iy1 - iy0 + 1).to_i64() * (iz1 - iz0 + 1).to_i64()
+        if cells > MAX_TRI_QUERY_CELLS && (n_ent <= MAX_FALLBACK_SCAN || n_ent.to_i64() <= cells || cells > MAX_FALLBACK_SCAN.to_i64()) {
+            hits += w.scan_triangle_entries(grid.entries.view_of(), n_ent, q, supported, mut cache, mut state)
+            continue
         }
         let ix = ix0
         while ix <= ix1 {
@@ -483,7 +448,21 @@ priv fn XpbdWorld.solve_cloth_triangle_self(mut w: XpbdWorld, max_cloth_r: f32,
             while iy <= iy1 {
                 let iz = iz0
                 while iz <= iz1 {
-                    hits += w.visit_triangle_cell(grid, ia, ib, ic, ix, iy, iz, supported, mut state)
+                    let bucket = spatial_hash_cell(ix, iy, iz, grid.mask)
+                    let lo = grid.counts[bucket].to_u64()
+                    let hi = grid.counts[bucket + 1].to_u64()
+                    for e in lo..hi {
+                        let sb = grid.sorted_bounds[e]
+                        if sb.max_x < q.bounds.min_x || sb.min_x > q.bounds.max_x ||
+                            sb.max_y < q.bounds.min_y || sb.min_y > q.bounds.max_y ||
+                            sb.max_z < q.bounds.min_z || sb.min_z > q.bounds.max_z { continue }
+                        let ip = grid.entries[e].to_u64()
+                        if ip == ia || ip == ib || ip == ic { continue }
+                        if grid.cx[ip] != ix || grid.cy[ip] != iy || grid.cz[ip] != iz { continue }
+                        if tri_near_neighbor(w, ip, ia, ib, ic) { continue }
+                        if rec { record_vt_pair(mut cache, ti, ip) }
+                        if w.resolve_vt_nonadj(ip, ia, ib, ic, supported, mut state) { hits += 1 }
+                    }
                     iz += 1
                 }
                 iy += 1
@@ -491,20 +470,33 @@ priv fn XpbdWorld.solve_cloth_triangle_self(mut w: XpbdWorld, max_cloth_r: f32,
             ix += 1
         }
         if !fast_verts.is_empty() {
-            hits += w.scan_triangle_aabb(fast_verts.view_of(), ia, ib, ic, lo, hi, supported, mut state)
+            hits += w.scan_triangle_entries(fast_verts.view_of(), fast_verts.len(), q, supported, mut cache, mut state)
         }
     }
     hits
 }
 
-priv fn XpbdWorld.resolve_vertex_triangle(mut w: XpbdWorld, ip: u64, ia: u64, ib: u64, ic: u64,
-    supported: [V3], mut state: SelfContactState) -> bool {
-    if ip == ia || ip == ib || ip == ic { return false }
+priv fn XpbdWorld.resolve_vt_nonadj(
+    mut w: XpbdWorld, ip: u64, ia: u64, ib: u64, ic: u64,
+    supported: [V3], mut state: SelfContactState,
+) -> bool {
     let pp = w.particles[ip]
     let pa = w.particles[ia]
     let pb = w.particles[ib]
     let pc = w.particles[ic]
     if !(pp.inv_mass + pa.inv_mass + pb.inv_mass + pc.inv_mass > 0.0) { return false }
+
+    // Fast swept-AABB reject (also prunes stale Verlet-skin candidates before Voronoi math).
+    let r_pad = pp.radius + std.num.max<f32>(pa.radius, std.num.max<f32>(pb.radius, pc.radius))
+    let tbox = EdgeBounds {
+        min_x: std.num.min<f32>(std.num.min<f32>(pa.pos.x, std.num.min<f32>(pb.pos.x, pc.pos.x)), std.num.min<f32>(pa.prev.x, std.num.min<f32>(pb.prev.x, pc.prev.x))) - r_pad,
+        min_y: std.num.min<f32>(std.num.min<f32>(pa.pos.y, std.num.min<f32>(pb.pos.y, pc.pos.y)), std.num.min<f32>(pa.prev.y, std.num.min<f32>(pb.prev.y, pc.prev.y))) - r_pad,
+        min_z: std.num.min<f32>(std.num.min<f32>(pa.pos.z, std.num.min<f32>(pb.pos.z, pc.pos.z)), std.num.min<f32>(pa.prev.z, std.num.min<f32>(pb.prev.z, pc.prev.z))) - r_pad,
+        max_x: std.num.max<f32>(std.num.max<f32>(pa.pos.x, std.num.max<f32>(pb.pos.x, pc.pos.x)), std.num.max<f32>(pa.prev.x, std.num.max<f32>(pb.prev.x, pc.prev.x))) + r_pad,
+        max_y: std.num.max<f32>(std.num.max<f32>(pa.pos.y, std.num.max<f32>(pb.pos.y, pc.pos.y)), std.num.max<f32>(pa.prev.y, std.num.max<f32>(pb.prev.y, pc.prev.y))) + r_pad,
+        max_z: std.num.max<f32>(std.num.max<f32>(pa.pos.z, std.num.max<f32>(pb.pos.z, pc.pos.z)), std.num.max<f32>(pa.prev.z, std.num.max<f32>(pb.prev.z, pc.prev.z))) + r_pad,
+    }
+    if !segment_overlaps_bounds(pp.pos, pp.prev, tbox) { return false }
 
     let (ba, bb, bc) = closest_bary_on_triangle(pa.pos, pb.pos, pc.pos, pp.pos)
     let q = pa.pos.mul(ba).add(pb.pos.mul(bb)).add(pc.pos.mul(bc))
@@ -513,22 +505,13 @@ priv fn XpbdWorld.resolve_vertex_triangle(mut w: XpbdWorld, ip: u64, ia: u64, ib
     let d2 = diff.dot(diff)
     if !std.f32.is_finite(d2) { return false }
     let near_d = 2.0 * min_d
-    let is_near = d2 < near_d * near_d
     let q_prev = pa.prev.mul(ba).add(pb.prev.mul(bb)).add(pc.prev.mul(bc))
-    if !is_near {
-        // O(1) swept-displacement reject: a crossing vertex cannot end farther
-        // from the triangle than its relative substep travel plus thickness.
+    if !(d2 < near_d * near_d) {
         let rel = pp.pos.sub(pp.prev).sub(q.sub(q_prev))
         let rel2 = rel.dot(rel)
         if !std.f32.is_finite(rel2) || !(rel2 > min_d * min_d) { return false }
         let reach = std.f32.sqrt(rel2) + min_d
         if !(d2 < reach * reach) { return false }
-    }
-
-    if pp.body == pa.body {
-        if w.are_near_neighbors(ip, ia) || w.are_near_neighbors(ip, ib) || w.are_near_neighbors(ip, ic) {
-            return false
-        }
     }
 
     let cr = pb.pos.sub(pa.pos).cross(pc.pos.sub(pa.pos))
@@ -537,15 +520,10 @@ priv fn XpbdWorld.resolve_vertex_triangle(mut w: XpbdWorld, ip: u64, ia: u64, ib
     let cr_prev_len = cr_prev.length()
     let n_prev_opt = if cr_prev_len > 1.0e-10 && std.f32.is_finite(cr_prev_len) {
         cr_prev.mul(1.0 / cr_prev_len)
-    } else {
-        v3(0.0, 1.0, 0.0)
-    }
+    } else { v3(0.0, 1.0, 0.0) }
     let n_tri = if cr_len > 1.0e-10 && std.f32.is_finite(cr_len) {
         cr.mul(1.0 / cr_len)
-    } else {
-        n_prev_opt
-    }
-    // Evaluate previous-step side against the previous-step triangle normal so rotating tris do not flip.
+    } else { n_prev_opt }
     let n_prev = if cr_prev_len > 1.0e-10 && std.f32.is_finite(cr_prev_len) { n_prev_opt } else { n_tri }
     let s_prev = pp.prev.sub(q_prev).dot(n_prev)
     let s_cur = diff.dot(n_tri)
@@ -554,10 +532,6 @@ priv fn XpbdWorld.resolve_vertex_triangle(mut w: XpbdWorld, ip: u64, ia: u64, ib
     let crossed = if !opposite {
         false
     } else {
-        // Verify the swept vertex hit the thickened interpolated triangle
-        // (including shared-edge seams and convex-ridge wedges) at the
-        // plane-crossing fraction so oblique outside passes still skip while
-        // thin-layer edge-seam crossings are never pushed to the wrong side.
         let tc = clamp_f32(s_prev / (s_prev - s_cur), 0.0, 1.0)
         let p_c = pp.prev.add(pp.pos.sub(pp.prev).mul(tc))
         let a_c = pa.prev.add(pa.pos.sub(pa.prev).mul(tc))
@@ -568,20 +542,15 @@ priv fn XpbdWorld.resolve_vertex_triangle(mut w: XpbdWorld, ip: u64, ia: u64, ib
         let cd = p_c.sub(q_c)
         let md_c = pp.radius + cba * pa.radius + cbb * pb.radius + cbc * pc.radius
         if cd.dot(cd) <= md_c * md_c {
-            ba = cba
-            bb = cbb
-            bc = cbc
+            ba = cba; bb = cbb; bc = cbc
             q = pa.pos.mul(ba).add(pb.pos.mul(bb)).add(pc.pos.mul(bc))
             q_prev = pa.prev.mul(ba).add(pb.prev.mul(bb)).add(pc.prev.mul(bc))
             min_d = md_c
             diff = pp.pos.sub(q)
             true
-        } else {
-            false
-        }
+        } else { false }
     }
     if !crossed && !(d2 < min_d * min_d) { return false }
-    // Deduplicate non-crossed vertex-corner hits already resolved by the VV pass.
     if !crossed && (ba > 0.9999 || bb > 0.9999 || bc > 0.9999) { return false }
 
     let (n, pen) = if crossed {
@@ -589,31 +558,25 @@ priv fn XpbdWorld.resolve_vertex_triangle(mut w: XpbdWorld, ip: u64, ia: u64, ib
         (dir, min_d - diff.dot(dir))
     } else {
         let d = std.f32.sqrt(d2)
-        let dir = if d > 1.0e-7 {
-            diff.mul(1.0 / d)
-        } else if s_prev >= 0.0 {
-            n_tri
-        } else {
-            n_tri.mul(-1.0)
-        }
+        let dir = if d > 1.0e-7 { diff.mul(1.0 / d) } else if s_prev >= 0.0 { n_tri } else { n_tri.mul(-1.0) }
         (dir, min_d - d)
     }
     if !(pen > 0.0) || !std.f32.is_finite(pen) { return false }
 
     let neg_n = n.mul(-1.0)
     let margin = pen + 1.0e-4
-    let wp = effective_self_inv_mass(w, ip, supported[ip], margin, n)
+    let wp = effective_self_inv_mass(w, ip, supported[ip], (n, margin), mut state.mesh_query)
     let rq = ba * pa.radius + bb * pb.radius + bc * pc.radius
     let tri_mid = pa.pos.add(pb.pos).add(pc.pos).mul(1.0 / 3.0)
     let r_mid = (pa.radius + pb.radius + pc.radius) * (1.0 / 3.0)
-    let (wa, wb, wc) = if solid_blocks_self_point(w, q, rq, margin, neg_n) ||
-        solid_blocks_self_point(w, tri_mid, r_mid, margin, neg_n) {
+    let (wa, wb, wc) = if solid_blocks_self_point(w, q, rq + margin, neg_n, mut state.mesh_query) ||
+        solid_blocks_self_point(w, tri_mid, r_mid + margin, neg_n, mut state.mesh_query) {
         (0.0f32, 0.0f32, 0.0f32)
     } else {
         (
-            effective_self_inv_mass(w, ia, supported[ia], margin, neg_n),
-            effective_self_inv_mass(w, ib, supported[ib], margin, neg_n),
-            effective_self_inv_mass(w, ic, supported[ic], margin, neg_n),
+            effective_self_inv_mass(w, ia, supported[ia], (neg_n, margin), mut state.mesh_query),
+            effective_self_inv_mass(w, ib, supported[ib], (neg_n, margin), mut state.mesh_query),
+            effective_self_inv_mass(w, ic, supported[ic], (neg_n, margin), mut state.mesh_query),
         )
     }
     let denom = wp + wa * ba * ba + wb * bb * bb + wc * bc * bc
@@ -630,13 +593,10 @@ priv fn XpbdWorld.resolve_vertex_triangle(mut w: XpbdWorld, ip: u64, ia: u64, ib
         kp *= s; ka *= s; kb *= s; kc *= s
     }
 
-    // Cap cumulative non-crossed proximity push per vertex so shared-edge fans cannot puff out.
     let push_pen = if !crossed && kp > 1.0e-4 {
         let rem = std.num.max<f32>(min_d - state.push_used[ip], 0.0)
         std.num.min<f32>(pen, rem / kp)
-    } else {
-        pen
-    }
+    } else { pen }
     let corr = n.mul(push_pen)
     let dv = v3(0.0, 0.0, 0.0)
     let vq = pa.vel.mul(ba).add(pb.vel.mul(bb)).add(pc.vel.mul(bc))

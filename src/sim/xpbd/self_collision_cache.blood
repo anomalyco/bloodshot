@@ -1,0 +1,507 @@
+/// Frame-scoped, fixed-capacity, zero-warm-allocation Verlet-skin candidate-pair
+/// cache and O(1) grid-adjacency helpers for `XpbdWorld` self-collision.
+///
+/// The cache is invalidated at the start of every `XpbdWorld.step`, so it reuses
+/// broadphase work strictly across substeps within a single frame and keeps
+/// `SimCache` encode/decode resume 100% bit-identical. Pair-list capacities
+/// depend only on mesh topology `(np, nt, ne)` and are reserved once on topology
+/// sync; if a dense fold ever reaches capacity, `overflow` flips and the solver
+/// falls back to direct spatial-hash resolution with zero heap allocations.
+namespace bloodshot
+
+priv const SELF_CACHE_MIN_CAP: u64 = 64
+priv const SELF_CACHE_MAX_VV: u64 = 262_144
+priv const SELF_CACHE_MAX_VT: u64 = 524_288
+priv const SELF_CACHE_MAX_EE: u64 = 524_288
+
+/// Reusable per-frame Verlet-skin broadphase cache (no serialized codec state).
+priv struct SelfPairCache {
+    priv ref_pos: Vec<V3> = []
+    priv ref_cm: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv vv_pairs: Vec<u64> = []
+    priv vt_pairs: Vec<u64> = []
+    priv ee_pairs: Vec<u64> = []
+    priv vv_cap: u64 = 0
+    priv vt_cap: u64 = 0
+    priv ee_cap: u64 = 0
+    priv half_skin: f32 = 0.0
+    priv valid: bool = false
+    priv overflow: bool = false
+    priv recording: bool = false
+    priv sized: bool = false
+    priv cached_np: u64 = 0
+    priv cached_nt: u64 = 0
+    priv cached_ne: u64 = 0
+    priv cached_tears: u32 = 0
+}
+
+@inline
+priv fn pack_self_pair(a: u64, b: u64) -> u64 {
+    (a << 32) | (b & 0xffff_ffffu64)
+}
+
+@inline
+priv fn unpack_self_pair(key: u64) -> (u64, u64) {
+    (key >> 32, key & 0xffff_ffffu64)
+}
+
+/// Ensure `buf.len() == len` without overwriting existing slots when the length
+/// already matches (callers overwrite every slot they read).
+@inline
+priv fn ensure_scratch_len<T: Copy>(mut buf: Vec<T>, len: u64, move val: T) {
+    if buf.len() == len { return }
+    buf.clear()
+    for _ in 0..len { buf.push(val) }
+}
+
+/// Reserve a fixed-capacity pair buffer once without shrinking on reuse.
+@inline
+priv fn reserve_pair_buf(mut buf: Vec<u64>, cap: u64) {
+    buf.clear()
+    buf.reserve(cap)
+}
+
+/// Pre-size all Verlet-skin buffers strictly from topology counts so warm
+/// `XpbdWorld.step` calls never allocate on the heap.
+priv fn sync_self_pair_cache(mut c: SelfPairCache, np: u64, nt: u64, ne: u64, tears: u32) {
+    if c.sized && c.cached_np == np && c.cached_nt == nt && c.cached_ne == ne && c.cached_tears == tears {
+        return
+    }
+    let vv_cap = std.num.clamp<u64>(np * 2, SELF_CACHE_MIN_CAP, SELF_CACHE_MAX_VV)
+    let vt_cap = if nt == 0 { 0u64 } else { std.num.clamp<u64>(nt * 2, SELF_CACHE_MIN_CAP, SELF_CACHE_MAX_VT) }
+    let ee_cap = if ne == 0 { 0u64 } else { std.num.clamp<u64>(ne * 2, SELF_CACHE_MIN_CAP, SELF_CACHE_MAX_EE) }
+    ensure_scratch_len(mut c.ref_pos, np, v3(0.0, 0.0, 0.0))
+    reserve_pair_buf(mut c.vv_pairs, vv_cap)
+    reserve_pair_buf(mut c.vt_pairs, vt_cap)
+    reserve_pair_buf(mut c.ee_pairs, ee_cap)
+    c.vv_cap = vv_cap
+    c.vt_cap = vt_cap
+    c.ee_cap = ee_cap
+    c.valid = false
+    c.overflow = false
+    c.recording = false
+    c.sized = true
+    c.cached_np = np
+    c.cached_nt = nt
+    c.cached_ne = ne
+    c.cached_tears = tears
+}
+
+@inline
+priv fn record_vv_pair(mut c: SelfPairCache, i: u64, j: u64) {
+    if !c.recording || c.overflow { return }
+    if c.vv_pairs.len() < c.vv_cap {
+        c.vv_pairs.push(pack_self_pair(i, j))
+    } else {
+        c.overflow = true
+    }
+}
+
+@inline
+priv fn record_vt_pair(mut c: SelfPairCache, ti: u64, ip: u64) {
+    if !c.recording || c.overflow { return }
+    if c.vt_pairs.len() < c.vt_cap {
+        c.vt_pairs.push(pack_self_pair(ti, ip))
+    } else {
+        c.overflow = true
+    }
+}
+
+@inline
+priv fn record_ee_pair(mut c: SelfPairCache, ea: u64, eb: u64) {
+    if !c.recording || c.overflow { return }
+    if c.ee_pairs.len() < c.ee_cap {
+        c.ee_pairs.push(pack_self_pair(ea, eb))
+    } else {
+        c.overflow = true
+    }
+}
+
+/// True when `p` participates in self-collision drift tracking: either it has
+/// positive collision radius or it belongs to a cloth body (zero-thickness cloth
+/// triangles still act as VT targets for positive-radius cloth vertices).
+@inline
+priv fn self_cache_tracks_particle(w: XpbdWorld, p: XpbdParticle) -> bool {
+    p.radius > 0.0 || w.bodies[p.body.to_u64()].kind == .Cloth
+}
+
+/// Mean swept-midpoint position of all drift-tracked particles.
+priv fn collidable_midpoint_mean(w: XpbdWorld) -> (V3, u64) {
+    let (sx, sy, sz) = (0.0f64, 0.0f64, 0.0f64)
+    let cnt: u64 = 0
+    for i in 0..w.particles.len() {
+        let p = w.particles[i]
+        if !self_cache_tracks_particle(w, p) { continue }
+        sx += 0.5 * (p.pos.x.to_f64() + p.prev.x.to_f64())
+        sy += 0.5 * (p.pos.y.to_f64() + p.prev.y.to_f64())
+        sz += 0.5 * (p.pos.z.to_f64() + p.prev.z.to_f64())
+        cnt += 1
+    }
+    if cnt == 0 { return (v3(0.0, 0.0, 0.0), 0) }
+    let inv = 1.0 / cnt.to_f64()
+    let cm = v3((sx * inv).to_f32(), (sy * inv).to_f32(), (sz * inv).to_f32())
+    if vector_finite(cm) { (cm, cnt) } else { (v3(0.0, 0.0, 0.0), 0) }
+}
+
+/// Check whether every tracked particle's actual swept segment `[prev, pos]`
+/// (including cumulative mid-substep VV/VT corrections and zero-radius cloth
+/// vertices) still lies inside `B(ref_pos[i] + shift, half_skin)` for the
+/// uniform COM translation `shift = cur_cm - ref_cm`. Safe to call both while
+/// replaying (`c.valid`) and mid-build (`c.recording`).
+priv fn self_pair_cache_holds(c: SelfPairCache, w: XpbdWorld) -> bool {
+    if c.overflow || !(c.half_skin > 0.0) { return false }
+    let n = w.particles.len()
+    if c.ref_pos.len() != n { return false }
+    let (cm, cnt) = collidable_midpoint_mean(w)
+    if cnt == 0 { return false }
+    let tx = cm.x - c.ref_cm.x
+    let ty = cm.y - c.ref_cm.y
+    let tz = cm.z - c.ref_cm.z
+    let lim2 = c.half_skin * c.half_skin
+    for i in 0..n {
+        let p = w.particles[i]
+        if !self_cache_tracks_particle(w, p) { continue }
+        let r = c.ref_pos[i]
+        let (rx, ry, rz) = (r.x + tx, r.y + ty, r.z + tz)
+        let (dx0, dy0, dz0) = (p.pos.x - rx, p.pos.y - ry, p.pos.z - rz)
+        if !(dx0 * dx0 + dy0 * dy0 + dz0 * dz0 <= lim2) { return false }
+        let (dx1, dy1, dz1) = (p.prev.x - rx, p.prev.y - ry, p.prev.z - rz)
+        if !(dx1 * dx1 + dy1 * dy1 + dz1 * dz1 <= lim2) { return false }
+    }
+    true
+}
+
+/// Decide whether to record a new Verlet-skin candidate list for the remaining
+/// substeps of this frame. Snapshots `ref_pos[i] = 0.5 * (pos + prev)` and
+/// returns `(half_skin, max_half_disp)`; `half_skin == 0` selects a direct pass.
+priv fn begin_self_pair_cache(
+    mut c: SelfPairCache, w: XpbdWorld, rem_substeps: u32, avg_edge: f32, max_r: f32,
+) -> (f32, f32) {
+    c.valid = false
+    c.overflow = false
+    c.recording = false
+    c.half_skin = 0.0
+    c.vv_pairs.clear()
+    c.vt_pairs.clear()
+    c.ee_pairs.clear()
+    if rem_substeps < 2 || !c.sized { return (0.0, 0.0) }
+    let n = w.particles.len()
+    let (cm, cnt) = collidable_midpoint_mean(w)
+    if cnt == 0 { return (0.0, 0.0) }
+
+    // Mean substep displacement so rigid translation (e.g. free fall) cancels out.
+    let (msx, msy, msz) = (0.0f64, 0.0f64, 0.0f64)
+    let max_d2: f32 = 0.0
+    for i in 0..n {
+        let p = w.particles[i]
+        if !self_cache_tracks_particle(w, p) { continue }
+        let (dx, dy, dz) = (p.pos.x - p.prev.x, p.pos.y - p.prev.y, p.pos.z - p.prev.z)
+        let d2 = dx * dx + dy * dy + dz * dz
+        if !std.f32.is_finite(d2) { return (0.0, 0.0) }
+        if d2 > max_d2 { max_d2 = d2 }
+        msx += dx.to_f64(); msy += dy.to_f64(); msz += dz.to_f64()
+    }
+    let inv = 1.0 / cnt.to_f64()
+    let (mx, my, mz) = ((msx * inv).to_f32(), (msy * inv).to_f32(), (msz * inv).to_f32())
+    let max_rel2: f32 = 0.0
+    for i in 0..n {
+        let p = w.particles[i]
+        if !self_cache_tracks_particle(w, p) { continue }
+        let rx = (p.pos.x - p.prev.x) - mx
+        let ry = (p.pos.y - p.prev.y) - my
+        let rz = (p.pos.z - p.prev.z) - mz
+        let r2 = rx * rx + ry * ry + rz * rz
+        if r2 > max_rel2 { max_rel2 = r2 }
+    }
+    let max_half_disp = 0.5 * std.f32.sqrt(max_d2)
+    let max_rel_step = std.f32.sqrt(max_rel2)
+    let skin_cap = if avg_edge > 0.0 {
+        std.num.max<f32>(0.35 * avg_edge, 2.0 * max_r)
+    } else {
+        4.0 * max_r
+    }
+    // Only pay the inflated broadphase when the skin is expected to survive >= 2 extra substeps.
+    if !(max_half_disp + 1.5 * max_rel_step < skin_cap) { return (0.0, max_half_disp) }
+    let horizon = std.num.min<u32>(rem_substeps - 1, 6).to_f32()
+    let wanted = max_half_disp + max_rel_step * horizon * 1.15
+    let floor_s = std.num.max<f32>(max_half_disp * 1.05 + 1.0e-5, 1.5 * max_r)
+    let half_skin = clamp_f32(wanted, floor_s, skin_cap)
+    if !(half_skin > max_half_disp) || !std.f32.is_finite(half_skin) { return (0.0, max_half_disp) }
+
+    for i in 0..n {
+        let p = w.particles[i]
+        c.ref_pos[i] = V3 {
+            x: 0.5 * (p.pos.x + p.prev.x),
+            y: 0.5 * (p.pos.y + p.prev.y),
+            z: 0.5 * (p.pos.z + p.prev.z),
+        }
+    }
+    c.ref_cm = cm
+    c.half_skin = half_skin
+    c.recording = true
+    (half_skin, max_half_disp)
+}
+
+/// Root-mean-square cloth triangle edge length using a single `sqrt`.
+priv fn cloth_rms_edge_length(w: XpbdWorld) -> f32 {
+    let sum2: f64 = 0.0
+    let cnt: u64 = 0
+    for ti in 0..w.tris.len() {
+        let tr = w.tris[ti]
+        if w.bodies[tr.body.to_u64()].kind != .Cloth { continue }
+        let pa = w.particles[tr.a.to_u64()].pos
+        let pb = w.particles[tr.b.to_u64()].pos
+        let pc = w.particles[tr.c.to_u64()].pos
+        let (ax, ay, az) = (pb.x - pa.x, pb.y - pa.y, pb.z - pa.z)
+        let (bx, by, bz) = (pc.x - pb.x, pc.y - pb.y, pc.z - pb.z)
+        let (cx, cy, cz) = (pa.x - pc.x, pa.y - pc.y, pa.z - pc.z)
+        let s = (ax * ax + ay * ay + az * az) + (bx * bx + by * by + bz * bz) + (cx * cx + cy * cy + cz * cz)
+        if std.f32.is_finite(s) {
+            sum2 += s.to_f64()
+            cnt += 3
+        }
+    }
+    if cnt == 0 { 0.0 } else { std.f64.sqrt(sum2 / cnt.to_f64()).to_f32() }
+}
+
+/// Exact O(1) 1-ring/2-ring test for an untorn `add_cloth_grid` union-jack body.
+/// Returns `.None` when the body is not a regular grid (caller falls back to CSR).
+@inline
+priv fn grid_near_neighbors(rec: XpbdBodyRecord, i: u64, j: u64) -> Option<bool> {
+    let .Some(stride) = rec.grid_stride else { return .None }
+    let s = stride.to_u64()
+    if s < 2 { return .None }
+    let fv = rec.first_vertex.to_u64()
+    let li = i - fv
+    let lj = j - fv
+    let (ix, iz) = (li % s, li / s)
+    let (jx, jz) = (lj % s, lj / s)
+    let dx = if ix >= jx { ix - jx } else { jx - ix }
+    let dz = if iz >= jz { iz - jz } else { jz - iz }
+    if dx > 2 || dz > 2 { return .Some(false) }
+    if dx < 2 || dz < 2 { return .Some(true) }
+    // Both `(x+2, z+2)` and `(x+2, z-2)` share their midpoint diagonal iff `x + z` is even.
+    .Some(((ix + iz) & 1) == 0)
+}
+
+/// Which particle positions `SpatialGrid.rebuild` hashes.
+@derive(Copy, Eq)
+priv enum GridBuildMode {
+    AllCurrent
+    AllRef
+    ClothMidpoint
+    ClothRef
+}
+
+/// Fixed-order counting-sort spatial hash over particle indices (zero hash-map
+/// iteration-order nondeterminism; zero warm-step heap allocations).
+priv struct SpatialGrid {
+    priv cx: Vec<i32> = []
+    priv cy: Vec<i32> = []
+    priv cz: Vec<i32> = []
+    priv counts: Vec<u32> = []
+    priv cursor: Vec<u32> = []
+    priv entries: Vec<u32> = []
+    priv sorted_bounds: Vec<EdgeBounds> = []
+    priv entry_count: u64 = 0
+    priv mask: u64 = 0
+    priv inv_cell: f32 = 1.0
+}
+
+@inline
+@overflow(wrap)
+priv fn spatial_hash_cell(ix: i32, iy: i32, iz: i32, mask: u64) -> u64 {
+    let hx = (ix.to_i64() + 2000000i64).to_u64() * 92837111u64
+    let hy = (iy.to_i64() + 2000000i64).to_u64() * 689287499u64
+    let hz = (iz.to_i64() + 2000000i64).to_u64() * 283923481u64
+    (hx ^ hy ^ hz) & mask
+}
+
+@inline
+priv fn spatial_cell_coord(v: f32, inv_cell: f32) -> i32 {
+    let s = clamp_f32(std.f32.floor(v * inv_cell), -1000000.0, 1000000.0)
+    s.to_i64().to_i32()
+}
+
+@inline
+priv fn point_in_bounds(p: V3, b: EdgeBounds) -> bool {
+    p.x >= b.min_x && p.x <= b.max_x &&
+        p.y >= b.min_y && p.y <= b.max_y &&
+        p.z >= b.min_z && p.z <= b.max_z
+}
+
+@inline
+priv fn segment_overlaps_bounds(p: V3, q: V3, b: EdgeBounds) -> bool {
+    let (x0, x1) = if p.x <= q.x { (p.x, q.x) } else { (q.x, p.x) }
+    if x1 < b.min_x || x0 > b.max_x { return false }
+    let (y0, y1) = if p.y <= q.y { (p.y, q.y) } else { (q.y, p.y) }
+    if y1 < b.min_y || y0 > b.max_y { return false }
+    let (z0, z1) = if p.z <= q.z { (p.z, q.z) } else { (q.z, p.z) }
+    z1 >= b.min_z && z0 <= b.max_z
+}
+
+priv fn rebuild_spatial_grid(
+    mut g: SpatialGrid, w: XpbdWorld, cell: f32, mode: GridBuildMode, ref_pos: [V3],
+) {
+    let n = w.particles.len()
+    let inv_cell = 1.0 / cell
+    let table_size: u64 = 64
+    while table_size < n * 2 && table_size < 65536 { table_size *= 2 }
+    let mask = table_size - 1
+    let cloth_only = mode == .ClothMidpoint || mode == .ClothRef
+
+    ensure_scratch_len(mut g.cx, n, 0i32)
+    ensure_scratch_len(mut g.cy, n, 0i32)
+    ensure_scratch_len(mut g.cz, n, 0i32)
+    ensure_scratch_len(mut g.entries, n, 0u32)
+    if cloth_only { ensure_scratch_len(mut g.sorted_bounds, n, EdgeBounds {}) }
+    fill_scratch_vec(mut g.counts, table_size + 1, 0u32)
+    ensure_scratch_len(mut g.cursor, table_size + 1, 0u32)
+    for i in 0..n {
+        let p = w.particles[i]
+        if !(p.radius > 0.0) { continue }
+        if cloth_only && w.bodies[p.body.to_u64()].kind != .Cloth { continue }
+        let (px, py, pz) = match mode {
+            .AllCurrent => (p.pos.x, p.pos.y, p.pos.z)
+            .ClothMidpoint => (0.5 * (p.pos.x + p.prev.x), 0.5 * (p.pos.y + p.prev.y), 0.5 * (p.pos.z + p.prev.z))
+            .AllRef | .ClothRef => {
+                let r = ref_pos[i]
+                (r.x, r.y, r.z)
+            }
+        }
+        let ix = spatial_cell_coord(px, inv_cell)
+        let iy = spatial_cell_coord(py, inv_cell)
+        let iz = spatial_cell_coord(pz, inv_cell)
+        g.cx[i] = ix
+        g.cy[i] = iy
+        g.cz[i] = iz
+        g.counts[spatial_hash_cell(ix, iy, iz, mask)] += 1
+    }
+    let start: u32 = 0
+    for b in 0..table_size {
+        let c = g.counts[b]
+        g.counts[b] = start
+        g.cursor[b] = start
+        start += c
+    }
+    g.counts[table_size] = start
+    g.cursor[table_size] = start
+    for i in 0..n {
+        let p = w.particles[i]
+        if !(p.radius > 0.0) { continue }
+        if cloth_only && w.bodies[p.body.to_u64()].kind != .Cloth { continue }
+        let h = spatial_hash_cell(g.cx[i], g.cy[i], g.cz[i], mask)
+        let dst = g.cursor[h].to_u64()
+        g.entries[dst] = i.to_u32()
+        if mode == .ClothMidpoint {
+            g.sorted_bounds[dst] = EdgeBounds {
+                min_x: if p.pos.x <= p.prev.x { p.pos.x } else { p.prev.x },
+                min_y: if p.pos.y <= p.prev.y { p.pos.y } else { p.prev.y },
+                min_z: if p.pos.z <= p.prev.z { p.pos.z } else { p.prev.z },
+                max_x: if p.pos.x >= p.prev.x { p.pos.x } else { p.prev.x },
+                max_y: if p.pos.y >= p.prev.y { p.pos.y } else { p.prev.y },
+                max_z: if p.pos.z >= p.prev.z { p.pos.z } else { p.prev.z },
+            }
+        } else if mode == .ClothRef {
+            let r = ref_pos[i]
+            g.sorted_bounds[dst] = EdgeBounds {
+                min_x: r.x, min_y: r.y, min_z: r.z,
+                max_x: r.x, max_y: r.y, max_z: r.z,
+            }
+        }
+        g.cursor[h] += 1
+    }
+    g.entry_count = start.to_u64()
+    g.mask = mask
+    g.inv_cell = inv_cell
+}
+
+/// Rebuild sorted CSR 1-ring adjacency from active distance constraints.
+priv fn rebuild_xpbd_adjacency(mut w: XpbdWorld) {
+    let n = w.particles.len()
+    let deg = Vec.filled<u32>(n, 0)
+    for i in 0..w.dists.len() {
+        let d = w.dists[i]
+        if !d.active { continue }
+        deg[d.a.to_u64()] += 1
+        deg[d.b.to_u64()] += 1
+    }
+    w.adj_offsets.clear()
+    let total: u32 = 0
+    for i in 0..n {
+        w.adj_offsets.push(total)
+        total += deg[i]
+    }
+    w.adj_offsets.push(total)
+    w.adj_neighbors = Vec.filled<u32>(total.to_u64(), 0)
+    let cursor = w.adj_offsets.clone()
+    for i in 0..w.dists.len() {
+        let d = w.dists[i]
+        if !d.active { continue }
+        let ia = d.a.to_u64()
+        let ib = d.b.to_u64()
+        w.adj_neighbors[cursor[ia].to_u64()] = d.b
+        cursor[ia] += 1
+        w.adj_neighbors[cursor[ib].to_u64()] = d.a
+        cursor[ib] += 1
+    }
+    for i in 0..n {
+        let lo = w.adj_offsets[i].to_u64()
+        let hi = w.adj_offsets[i + 1].to_u64()
+        let k = lo + 1
+        while k < hi {
+            let val = w.adj_neighbors[k]
+            let j = k
+            while j > lo && w.adj_neighbors[j - 1] > val {
+                w.adj_neighbors[j] = w.adj_neighbors[j - 1]
+                j -= 1
+            }
+            w.adj_neighbors[j] = val
+            k += 1
+        }
+    }
+    w.topo_dirty = false
+}
+
+/// Namespace-private 1-ring/2-ring check shared with `self_collision_edge.blood`.
+@inline
+priv fn particles_near_neighbors(w: XpbdWorld, i: u64, j: u64) -> bool {
+    xpbd_are_near_neighbors(w, i, j)
+}
+
+/// CSR-only 1-ring/2-ring check (also used by tests to verify `grid_near_neighbors`).
+priv fn csr_near_neighbors(w: XpbdWorld, i: u64, j: u64) -> bool {
+    if w.particles[i].body != w.particles[j].body { return false }
+    let i_lo = w.adj_offsets[i].to_u64()
+    let i_hi = w.adj_offsets[i + 1].to_u64()
+    let j_lo = w.adj_offsets[j].to_u64()
+    let j_hi = w.adj_offsets[j + 1].to_u64()
+    let ju = j.to_u32()
+    let a = i_lo
+    let b = j_lo
+    while a < i_hi {
+        let na = w.adj_neighbors[a]
+        if na == ju { return true }
+        while b < j_hi && w.adj_neighbors[b] < na { b += 1 }
+        if b < j_hi && w.adj_neighbors[b] == na { return true }
+        a += 1
+    }
+    false
+}
+
+/// True if `i` and `j` share an edge (1-ring) or a common neighbor (2-ring).
+@inline
+priv fn xpbd_are_near_neighbors(w: XpbdWorld, i: u64, j: u64) -> bool {
+    let bi = w.particles[i].body
+    if bi != w.particles[j].body { return false }
+    if w.tear_count == 0 {
+        if grid_near_neighbors(w.bodies[bi.to_u64()], i, j) is .Some(near) { return near }
+    }
+    csr_near_neighbors(w, i, j)
+}
+
+@inline
+priv fn tri_near_neighbor(w: XpbdWorld, ip: u64, ia: u64, ib: u64, ic: u64) -> bool {
+    if w.particles[ip].body != w.particles[ia].body { return false }
+    xpbd_are_near_neighbors(w, ip, ia) || xpbd_are_near_neighbors(w, ip, ib) || xpbd_are_near_neighbors(w, ip, ic)
+}
