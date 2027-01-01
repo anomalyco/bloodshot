@@ -16,6 +16,8 @@ pub struct GpuLiquidStats {
     pub pressure_iters: u32
     pub max_div: f32
     pub max_speed: f32
+    pub sheet_splits: u32 = 0
+    pub sheet_merges: u32 = 0
 }
 
 priv fn wall_bit(closed: bool, bit: u32) -> u32 {
@@ -44,18 +46,44 @@ priv fn pack_obstacle(c: LiquidCollider, mut data: Vec<f32>) fails { Error } {
 /// Advance a full particle set by `dt` seconds on Metal (2..512 cells per
 /// axis). Use the same SI units, staggered grid and affine rows as `LiquidWorld`.
 /// The caller supplies collider poses at the start of each step. Particle order
-/// and mass are preserved except for outflow through open faces. Failure leaves
-/// the input untouched, including when Metal is unavailable.
+/// and mass are preserved except for outflow through open faces (and opt-in
+/// thin-sheet split/merge when `config.gpu_preserve_sheets` is `true`). Failure
+/// leaves the input untouched, including when Metal is unavailable.
 ///
-/// This path always keeps the bulk particles. Seeding, sheet maintenance,
-/// Eulerian interior advection and two-way impulse logging belong to `LiquidWorld`.
-/// Tension uses a capillary-limited explicit pressure jump; Newtonian viscosity
-/// uses a stability-limited diffusion step. Pressure tolerance is in 1/s.
+/// This path always keeps the bulk particles. Seeding, Eulerian interior
+/// advection and two-way impulse logging belong to `LiquidWorld`. Tension uses
+/// a capillary-limited explicit pressure jump; `.Newtonian` and `.CarreauYasuda`
+/// viscosity use a stability-limited explicit diffusion step (with `n > 1`
+/// shear-thickening clamped to the explicit diffusion ceiling). Pressure
+/// tolerance is in 1/s.
 pub fn step_liquid_gpu(
     mut particles: Vec<ApicParticle>, config: LiquidConfig, colliders: [LiquidCollider], dt: f32,
 ) -> GpuLiquidStats needs { Host } fails { Error } {
-    if !(config.viscosity_model is .Newtonian) || config.implicit_tension || config.adhesion != 0.0 {
-        fail Error { kind: .Host, detail: "Metal liquid requires Newtonian viscosity, explicit tension and zero adhesion" }
+    let (visc_mode, mu_zero, mu_inf, lambda_s, visc_n, visc_a) = match config.viscosity_model {
+        .Newtonian => (0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 2.0f32)
+        .CarreauYasuda { mu_zero, mu_inf, lambda_s, n, a } => {
+            if !std.f32.is_finite(mu_zero) || !std.f32.is_finite(mu_inf) ||
+                !std.f32.is_finite(lambda_s) || !std.f32.is_finite(n) || !std.f32.is_finite(a) ||
+                mu_zero < 0.0 || mu_inf < 0.0 || lambda_s < 0.0 || n < 0.0 || a < 1.0e-3 {
+                fail Error { kind: .Host, detail: "Invalid Carreau-Yasuda viscosity parameters" }
+            }
+            (1.0f32, mu_zero, mu_inf, lambda_s, n, a)
+        }
+        .Casson => fail Error {
+            kind: .Host,
+            detail: "Metal liquid requires Newtonian or Carreau-Yasuda viscosity, explicit tension and zero adhesion",
+        }
+    }
+    if config.implicit_tension || config.adhesion != 0.0 {
+        fail Error {
+            kind: .Host,
+            detail: "Metal liquid requires Newtonian or Carreau-Yasuda viscosity, explicit tension and zero adhesion",
+        }
+    }
+    if config.gpu_preserve_sheets && (!std.f32.is_finite(config.sheet_split_dist) ||
+        config.sheet_split_dist < 0.0 || !std.f32.is_finite(config.sheet_merge_dist) ||
+        config.sheet_merge_dist < 0.0) {
+        fail Error { kind: .Host, detail: "Invalid thin-sheet distance parameters" }
     }
     if particles.len() > config.max_particles || particles.len() > 0x0fff_ffff {
         fail Error { kind: .Host, detail: "Metal liquid particle capacity exceeded" }
@@ -74,7 +102,7 @@ pub fn step_liquid_gpu(
         config.surface_tension, radius, config.flip_blend, config.viscosity,
         dt, config.cfl, config.max_substeps.to_f32(), config.extrapolate_layers.to_f32(),
         config.pressure_tol, config.max_pressure_iters.to_f32(), if config.use_apic { 1.0f32 } else { 0.0f32 }, config.wall_no_slip,
-        config.contact_angle_rad,
+        config.contact_angle_rad, visc_mode, mu_zero, mu_inf, lambda_s, visc_n, visc_a,
     ]
     // V3 has no C layout promise. Pack exactly 16 floats per particle.
     let count = particles.len()
@@ -107,10 +135,16 @@ pub fn step_liquid_gpu(
         }
     }
     particles.truncate(kept)
+    let (sheet_splits, sheet_merges) = if config.gpu_preserve_sheets {
+        liquid_preserve_thin_sheets_sparse(mut particles, config, colliders, dt)
+    } else {
+        (0u32, 0u32)
+    }
     GpuLiquidStats {
         active_bricks: stats[0].to_u32(), buffer_bytes: stats[1].to_u64(),
         peak_pressure_pa: stats[2].to_f32(), liquid_cells: stats[3].to_u32(),
         substeps: stats[4].to_u32(), pressure_iters: stats[5].to_u32(),
         max_div: stats[6].to_f32(), max_speed: stats[7].to_f32(),
+        sheet_splits, sheet_merges,
     }
 }
