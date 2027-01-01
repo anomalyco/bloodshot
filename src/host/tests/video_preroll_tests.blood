@@ -1,0 +1,147 @@
+/// Linux preview cut preparation through the same Host entry points as the
+/// resident player. Either a ready cursor or foreground decode must be exact.
+namespace bloodshot
+
+priv fn encode_preroll_movie(raw: str, path: str, invert: bool)
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    // Fixed B pattern and a single GOP. The second movie reverses the luma
+    // of every frame, so a stale reader cannot pass on ordinal alone.
+    let filter = if invert { "negate" } else { "null" }
+    assert run_ffmpeg_ok([
+        "-nostdin", "-y", "-v", "error",
+        "-f", "rawvideo", "-pix_fmt", "gray", "-s", "128x64", "-framerate", "25",
+        "-i", raw.clone(), "-vf", filter, "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-crf", "10", "-g", "96", "-sc_threshold", "0", "-bf", "2",
+        "-x264-params", "b-adapt=0", "-movflags", "+faststart", path.clone()
+    ])?
+}
+
+priv fn preroll_reference(path: str, invert: bool) -> std.bytes.Bytes needs { Host } fails { Error } {
+    let video = VideoSource.open(path)?
+    defer video.close()
+    let n = video.info.frame_bytes()
+    assert n == 128 * 64 * 4 && video.info.frame_count == 96
+    let frames = std.bytes.Bytes.zeroed(n * 96)
+    for i in 0..96 {
+        let dst = frames.slice_mut(i * n, (i + 1) * n)
+        assert video.frame_bgra(ms(i * 40), mut dst)? == i
+        assert picture_number(dst) == (if invert { 255 - i } else { i })
+    }
+    frames
+}
+
+priv fn check_preroll_picture(handle: u64, reference: [u8], frame: u64, picture: u64) needs { Host } {
+    Host.video_preroll_frame(frame)
+    let n = 128u64 * 64 * 4
+    let actual = std.bytes.Bytes.zeroed(n)
+    let dst = actual.slice_mut(0, n)
+    assert Host.video_frame_bgra(handle, ms(picture * 40), mut dst) == picture + 1
+    for i in 0..n { assert dst[i] == reference[picture * n + i] }
+}
+
+// The Linux worker reopens /proc/self/fd synchronously and retains the second
+// descriptor until adoption or discard. Count only this test's unique inode.
+priv fn preroll_descriptors(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(id) = std.sys.Fs.stat(path)?.file_id() else { assert false; return 0 }
+    let count = 0u64
+    let entries = std.sys.Fs.list("/proc/self/fd")?
+    for entry in entries {
+        // The directory descriptor itself disappears when list returns.
+        let fd = "/proc/self/fd/${entry.name}"
+        let stat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(fd))?) }
+            catch { std.sys.IoError { .. } => .None }
+        if stat is .Some(s) && s.file_id() == .Some(id) { count += 1 }
+    }
+    count
+}
+
+priv fn check_preroll_cuts(path: str, reference: [u8]) needs { Host, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let video = VideoSource.open(path)?
+    defer video.close()
+    let handle = video.handle
+    check_preroll_picture(handle, reference, 0, 0)
+    for frame in 1..24 {
+        check_preroll_picture(handle, reference, frame, frame)
+        Host.video_preroll_hint(handle, ms(70 * 40), 24)
+    }
+    assert preroll_descriptors(path)? == 2
+    // An earlier layer on this same reader must not consume the cut's cursor.
+    check_preroll_picture(handle, reference, 24, 24)
+    check_preroll_picture(handle, reference, 24, 70)
+    for frame in 25..48 {
+        check_preroll_picture(handle, reference, frame, 70 + frame - 24)
+        Host.video_preroll_hint(handle, ms(19 * 40), 48)
+    }
+    check_preroll_picture(handle, reference, 48, 19)
+    check_preroll_picture(handle, reference, 49, 20)
+    // A seek cancels the prior plan before setting the new timeline frame.
+    Host.video_preroll_hint(handle, ms(80 * 40), 60)
+    Host.video_preroll_cancel()
+    check_preroll_picture(handle, reference, 3, 3)
+    check_preroll_picture(handle, reference, 4, 4)
+    // Reload keeps the reader and changes the in-point at the same cut.
+    Host.video_preroll_hint(handle, ms(79 * 40), 8)
+    Host.video_preroll_cancel()
+    check_preroll_picture(handle, reference, 5, 5)
+    for frame in 6..8 {
+        check_preroll_picture(handle, reference, frame, frame)
+        Host.video_preroll_hint(handle, ms(43 * 40), 8)
+    }
+    check_preroll_picture(handle, reference, 8, 43)
+    check_preroll_picture(handle, reference, 9, 44)
+}
+
+priv fn close_hinted_movie(path: str) needs { Host, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let video = VideoSource.open(path)?
+    defer video.close()
+    Host.video_preroll_frame(10)
+    Host.video_preroll_hint(video.handle, ms(94 * 40), 11)
+    assert preroll_descriptors(path)? == 2
+    // Close without cancel: the worker borrows this reader's presentation index.
+}
+
+test "video preroll: same-reader B-frame cuts, cancellation, reload and close preserve full pictures" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("video-preroll")
+        let root = "target/video_preroll_${pid}_${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let raw = "$root/frames.gray"
+        let a = "$root/a.mp4"
+        let b = "$root/b.mp4"
+        write_numbered_gray_frames(raw, 96)?
+        encode_preroll_movie(raw, a, false)?
+        encode_preroll_movie(raw, b, true)?
+        Host.video_backstep_cache(0u32)
+        assert Host.video_preroll_enabled() == 0u32
+        let original = preroll_reference(a, false)?
+        let inverted = preroll_reference(b, true)?
+        Host.video_backstep_cache(1u32)
+        defer {
+            Host.video_preroll_cancel()
+            Host.video_backstep_cache(0u32)
+        }
+        check_preroll_cuts(a, original.view_of())?
+        assert preroll_descriptors(a)? == 0
+        close_hinted_movie(a)?
+        assert preroll_descriptors(a)? == 0
+        // Reuse the slot and exact timeline/ordinal pair with different pixels.
+        let replacement = VideoSource.open(b)?
+        defer replacement.close()
+        check_preroll_picture(replacement.handle, inverted.view_of(), 11, 94)
+        check_preroll_picture(replacement.handle, inverted.view_of(), 12, 95)
+        // Across readers the same ordinal must still resolve against the
+        // requested movie. Continue through drain and back across the GOP.
+        let incoming = VideoSource.open(a)?
+        defer incoming.close()
+        for frame in 13..37 {
+            check_preroll_picture(replacement.handle, inverted.view_of(), frame, frame)
+            Host.video_preroll_hint(incoming.handle, ms(94 * 40), 37)
+        }
+        check_preroll_picture(replacement.handle, inverted.view_of(), 37, 94)
+        check_preroll_picture(incoming.handle, original.view_of(), 37, 94)
+        check_preroll_picture(incoming.handle, original.view_of(), 38, 95)
+        check_preroll_picture(incoming.handle, original.view_of(), 39, 0)
+    }
+}
